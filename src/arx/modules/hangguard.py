@@ -294,8 +294,7 @@ def note_worker_hang(at: str, mount: dict) -> None:
           "detail": tr("reading {path} as root did not finish in time ({mount}, {fstype}): the helper process was "
                        "discarded and Arx will not read that filesystem again{aborted}", path=at, mount=point,
                        fstype=mount.get("fstype"), aborted=tr("; its FUSE connection was aborted") if aborted else ""),
-          "why": tr("a thread stuck in the kernel cannot be killed from Python; whoever serves that filesystem can "
-                    "leave a part of Arx blind"),
+          "why": tr("a read that never finishes is set aside so the rest of Arx keeps working"),
           "target": {"thread": "fsworker", "wait": "worker", "path": at, "mount": point,
                      "uid": fusefence.owner_of(mount), "aborted": aborted},
           "fp_key": f"sensor_hung|{point}|worker"}
@@ -311,10 +310,10 @@ def _remedy(name: str, kind: str, where: str, path: str | None, mount: dict | No
     from arx.modules import fusefence
     aborted = False
     point = mount["point"] if mount else None
-    # Solo un FUSE o un sistema de ficheros de red queda fuera para Arx: un disco local lento (o saturado a propósito)
-    # nunca, ni la raíz: dejar de leer «/» sería cegarse uno mismo, justo lo que querría quien satura la E/S
+    # Solo se marca un FUSE o un sistema de ficheros de red: un disco local lento (o saturado a propósito) nunca, ni
+    # la raíz
     user_fuse = mount is not None and fusefence.is_fuse(mount) and fusefence.untrusted({**mount, "point": None})
-    # ronda 2 (N6): un FUSE de root que deja colgado a Arx tampoco se vuelve a leer (no se aborta: solo se avisa)
+    # ronda 2 (N6): un FUSE de root que deja colgado a Arx también se marca (no se aborta: solo se avisa)
     remote = mount is not None and point not in ("/", None) and (user_fuse or fusefence.markable(mount))
     waiting = (fusefence.waiting(mount) or 0) if mount is not None and fusefence.is_fuse(mount) else 0
     # revisión L4 ronda 2 (N6): solo el FUSE de un usuario se aborta. El de root o un fuseblk (lxcfs, ntfs-3g) es del
@@ -346,8 +345,7 @@ def _remedy(name: str, kind: str, where: str, path: str | None, mount: dict | No
                     at=f", {path}" if path else "", mount=point or tr("that filesystem"))
     return {"sev": "med" if mount is not None and not remote else "high", "kind": "sensor_hung",
             "item": point or name, "detail": detail,
-            "why": tr("a thread stuck in the kernel cannot be killed from Python; whoever serves that filesystem can "
-                      "leave a part of Arx blind"),
+            "why": tr("a read that never finishes is set aside so the rest of Arx keeps working"),
             "target": {"thread": name, "wait": kind, "where": where, "path": path, "mount": point, "uid": owner,
                        "aborted": aborted},
             "fp_key": f"sensor_hung|{point or name}|{kind}"}

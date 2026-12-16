@@ -193,11 +193,28 @@ sec = config.load_secrets()
 sec['telegram_bot_token'] = 'T'
 sec['telegram_totp'] = totp.new_secret()
 config.save_secrets(sec)"
+# 0.1.2 (01-H2, S5): eso se escribió a mano, sin cuenta; el dueño lo hace suyo (si no, el gate no da por buena la
+# configuración y `config set channels.loosen code`, más abajo, no la atestiguaría: cambia también lo de notify)
+printf '%s\n%s\ny\n' "$KEY" "$(acode)" | docker exec -i -e ARX_ACCOUNT="$ACCT" "$VIC" arx protect adopt 2>/dev/null | tail -1
 v systemctl start arx
 wait_for 15 v systemctl is-active -q arx
 inject() { a curl -s -X POST -d "{\"chat\": $1, \"text\": \"$2\"}" http://localhost:8081/inject >/dev/null; }
 said() { local s; s=$(a curl -s http://localhost:8081/sent); grep -q "$1" <<<"$s"; }   # primero la salida (pipefail)
-code() { acode; }   # rc14: el chat actúa como el superadmin: sus códigos
+# 0.1.2 (01-M2): el chat ya no actúa como el superadmin. Sin cuenta propia solo lee y endurece; con un subadmin
+# dedicado (invitado, dado de alta y ligado), lo que afloja es una petición que se confirma en otro sitio (aquí, en
+# el servidor con la cuenta del lab), salvo que el dueño elija `channels.loosen code`.
+TG=tg-ops
+TGKEY="una clave larga del chat del laboratorio"
+TGWIN=$(mktemp)
+code() {   # un código NUEVO del subadmin del chat (cada código vale una vez)
+  local w; w=$(( $(date +%s) / 30 ))
+  if [ "$w" = "$(cat "$TGWIN" 2>/dev/null)" ]; then sleep $(( 30 - $(date +%s) % 30 + 1 )); w=$(( $(date +%s) / 30 )); fi
+  echo "$w" > "$TGWIN"
+  vpy "import base64, time
+from arx import totp
+$(lab_secret_py "$TG")
+print(totp._code(base64.b32decode(secret), int(time.time() // 30)))"
+}
 inject 666 "/status"
 sleep 5
 if said "Waiting on your"; then fail "a un desconocido no se le contesta"; else pass "a un desconocido no se le contesta"; fi
@@ -211,11 +228,31 @@ if wait_for 70 find_cron; then pass "la persistencia queda pendiente ($PEND)"; e
 # no el grupo («cron changed»); se busca por el fichero, que no depende de la redacción ni del idioma
 if wait_for 15 said "cron.d/persistencia"; then pass "la alerta llega al chat"; else fail "la alerta llega al chat"; fi
 inject 4242 "/authorize $PEND 000000"
+if wait_for 15 said "not linked to an Arx account of its own"; then pass "sin cuenta propia, el chat no afloja (y dice cómo ligarla)"; else fail "sin cuenta propia, el chat no afloja (y dice cómo ligarla)"; fi
+# el subadmin del chat: la cuenta del lab lo invita, él completa su alta (su clave y su autenticador) y se liga
+ENR=$(acct account invite "$TG" --role subadmin --perms read,operate,decide | sed -nE 's/.*\(valid 48 h, once\): ([A-Z0-9-]+).*/\1/p')
+vpy "import base64, time
+from arx import accounts, totp
+ok, why, secret, seed = accounts.enroll('$TG', '$ENR', '$TGKEY')
+assert ok, why
+import os
+fd = os.open('/root/lab-totp-$TG', os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600); os.write(fd, secret.encode()); os.close(fd)
+print(accounts.check_code('$TG', totp._code(base64.b32decode(secret), int(time.time() // 30)), perm='activate'))" >/dev/null
+date +%s | awk '{print int($1/30)}' > "$TGWIN"     # ese código ya se usó para activarla
+acct account channel telegram "$TG" >/dev/null
+check "el chat actúa como su propio subadmin" bash -c "docker exec $VIC arx account | grep -q 'telegram acts as $TG'"
+inject 4242 "/authorize $PEND 000000"
 if wait_for 15 said "already used"; then pass "con un código falso no se hace nada"; else fail "con un código falso no se hace nada"; fi
 if v test -f /etc/cron.d/persistencia; then pass "el fichero sigue ahí tras el código falso"; else fail "el fichero sigue ahí tras el código falso"; fi
 inject 4242 "/authorize $PEND $(code)"
-if wait_for 15 said "Authorized"; then pass "con el código bueno, se ejecuta"; else fail "con el código bueno, se ejecuta"; fi
-if v test -f /etc/cron.d/persistencia; then fail "la persistencia desapareció del sistema"; else pass "la persistencia desapareció del sistema"; fi
+if wait_for 15 said "Asked, not done yet"; then pass "con el código bueno, queda como petición (se confirma en otro sitio)"; else fail "con el código bueno, queda como petición (se confirma en otro sitio)"; fi
+if v test -f /etc/cron.d/persistencia; then pass "y aún no se hizo nada"; else fail "y aún no se hizo nada"; fi
+CID=$(a curl -s http://localhost:8081/sent | grep -oE 'sudo arx confirm [0-9a-f]{6}' | tail -1 | awk '{print $4}')
+acct confirm "$CID" | tail -1
+if v test -f /etc/cron.d/persistencia; then fail "confirmada en el servidor, la persistencia desapareció"; else pass "confirmada en el servidor, la persistencia desapareció"; fi
+# con `channels.loosen code` (una decisión del dueño, con su cuenta) basta el código del chat, y se hace DENTRO del
+# servicio
+acct config set channels.loosen code | tail -1
 # Autorizar desde el chat ocurre DENTRO del servicio. Con ProtectHome no podría tocar /root ni /home.
 if v systemd-run --quiet --wait -p ProtectHome=read-only touch /root/.ssh/control 2>/dev/null; then
   fail "control: ProtectHome debería impedir escribir en /root (la prueba no probaría nada)"
@@ -227,7 +264,8 @@ find_key() { PEND=$(docker exec "$VIC" arx authorize 2>/dev/null | grep -E '^\s+
 if wait_for 70 find_key; then pass "la llave plantada queda pendiente ($PEND)"; else fail "la llave plantada queda pendiente"; fi
 inject 4242 "/authorize $PEND $(code)"   # code espera a la ventana siguiente: el anterior ya está usado
 gone() { ! docker exec "$VIC" grep -q intruso /root/.ssh/authorized_keys; }
-if wait_for 15 gone; then pass "autorizado desde el chat, la llave plantada ya no está"; else fail "autorizado desde el chat, la llave plantada ya no está"; fi
+if wait_for 15 gone; then pass "con channels.loosen code, autorizado desde el chat, la llave plantada ya no está"; else fail "con channels.loosen code, autorizado desde el chat, la llave plantada ya no está"; fi
+rm -f "$TGWIN"
 check "la legítima sigue" v grep -q legitima /root/.ssh/authorized_keys
 v systemctl stop arx
 

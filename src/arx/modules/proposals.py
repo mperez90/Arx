@@ -149,7 +149,12 @@ def all_proposals(now: datetime | None = None) -> list[dict]:
         confine = landlock.proposals()
     except Exception:
         confine = []
-    return _ssh_proposals() + execs + confine + kernel + _repeat_proposals(now)
+    try:
+        from arx.modules import bootlock   # decisión 0.1.2: el lockdown del núcleo, solo si el operador lo aprueba
+        boot = bootlock.proposals()
+    except Exception:
+        boot = []
+    return _ssh_proposals() + execs + confine + kernel + boot + _repeat_proposals(now)
 
 
 def _print_score() -> None:
@@ -261,10 +266,10 @@ def revert_ssh(pid: str) -> str:
 def run(action: str = "list", pid: str | None = None) -> int:
 
     if action == "list":
-        from arx.modules import hardening, noexec
+        from arx.modules import bootlock, hardening, noexec
         props = all_proposals()
         from arx.modules import landlock
-        applied = _applied() + noexec.applied() + landlock.applied() + hardening.sysctl_applied()
+        applied = _applied() + noexec.applied() + landlock.applied() + hardening.sysctl_applied() + bootlock.applied()
         _print_score()
         if not props and not applied:
             print(tr("Arx has nothing to propose right now."))
@@ -276,8 +281,14 @@ def run(action: str = "list", pid: str | None = None) -> int:
                      id=p['id'], title=p['title'], why=p['why']))
             if p.get("kind") == "posture" and p["id"] == "ssh-no-password" and not p.get("admin_with_key"):
                 print(tr("      ⚠ not possible today: no admin account has an SSH key"))
+            for note in p.get("notes") or ():
+                print("      · " + note)
+            if p.get("blocked"):
+                print(tr("      ⚠ not possible today: {why}", why=p["blocked"]))
         for a in applied:
             print(tr("  applied: {a}  ·  undo with:  arx proposals revert {a}", a=a))
+            if a == bootlock.PID and (st := bootlock.status()):
+                print("      · " + st)
         if props:
             print(tr("\nApply one with:  arx proposals apply <id>\n"))
         return 0
@@ -293,6 +304,9 @@ def run(action: str = "list", pid: str | None = None) -> int:
         msg = landlock.revert(str(pid)) if action == "revert" else landlock.apply(str(pid))
     elif str(pid).startswith("sysctl:"):
         msg = hardening.revert_sysctl(str(pid)) if action == "revert" else hardening.apply_sysctl(str(pid))
+    elif str(pid).startswith("boot:"):   # decisión 0.1.2: el lockdown del núcleo (tras reiniciar)
+        from arx.modules import bootlock
+        msg = bootlock.revert(str(pid)) if action == "revert" else bootlock.apply(str(pid))
     elif action == "revert":
         msg = revert_ssh(str(pid))
     elif pid in _SSH_FIXES:

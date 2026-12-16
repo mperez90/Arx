@@ -220,7 +220,7 @@ test("votos (0.1.2, 02-H12): ≤ 100 por prefijo y día aunque cada llave esté 
     jurors.push(j);
     assert.equal((await post(env, "/network/v1/beat", bodies.beat(j), j, { ip: "203.0.113.5" })).status, 200);
   }
-  publishPanels(env, Object.fromEntries(Array.from({ length: 120 },
+  await publishPanels(env, Object.fromEntries(Array.from({ length: 120 },
     (_, i) => [i.toString(16).padStart(64, "0"), jurors.map((j) => j.pub)])));
   let n = 0;
   for (const j of jurors.slice(0, 2)) {
@@ -264,7 +264,7 @@ test("votos (0.1.2, 02-H12, segunda vuelta): solo vota quien está en el panel p
     assert.equal((await post(env, "/network/v1/beat", bodies.beat(k), k, { ip: "203.0.113.5" })).status, 200);
   }
   await post(env, "/network/v1/beat", bodies.beat(sleepy, NOW - 3 * D), sleepy, { ip: "203.0.113.5", now: NOW - 3 * D });
-  publishPanels(env, { [caseId]: [member.pub, sleepy.pub] });
+  await publishPanels(env, { [caseId]: [member.pub, sleepy.pub] });
   const out = await post(env, "/network/v1/vote", bodies.vote(outsider, caseId), outsider, { ip: "203.0.113.5" });
   assert.deepEqual([out.status, out.body.error], [403, "not on the panel"]);
   const old = await post(env, "/network/v1/vote", bodies.vote(sleepy, caseId), sleepy, { ip: "203.0.113.5" });
@@ -283,7 +283,7 @@ test("votos (0.1.2, 02-H12, segunda vuelta): un panel publicado después se ve s
   await post(env, "/network/v1/beat", bodies.beat(juror), juror, { ip: "203.0.113.5" });
   const early = await post(env, "/network/v1/vote", bodies.vote(juror, caseId), juror, { ip: "203.0.113.5" });
   assert.equal(early.status, 403);
-  publishPanels(env, { [caseId]: [juror.pub] });
+  await publishPanels(env, { [caseId]: [juror.pub] });
   const r = await post(env, "/network/v1/vote", bodies.vote(juror, caseId, NOW + 1), juror,
     { ip: "203.0.113.5", now: NOW + 1 });
   assert.equal(r.status, 200);

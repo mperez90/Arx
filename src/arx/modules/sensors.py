@@ -537,8 +537,8 @@ def auditd_space_findings(statvfs=os.statvfs) -> list[dict]:
         out.append({"sev": "high", "kind": "audit_blind",
                     "fp_key": f"audit_blind|suspended|{time.strftime('%Y-%m-%d', time.gmtime())}",
                     "detail": tr("auditd stopped writing its log: {msg}", msg=msg),
-                    "why": tr("with the disk of its log full, auditd suspends logging: authorship, canaries and denied "
-                              "reads go blind; filling the disk is a way to blind Arx")})
+                    "why": tr("with the disk of its log full, auditd suspends logging: free space there so that "
+                              "authorship, canaries and denied reads are recorded again")})
     try:
         st = statvfs(AUDIT_LOG_DIR)
     except (OSError, AttributeError):
@@ -1460,10 +1460,9 @@ def _container_scan_now(proc_root: str) -> list[dict]:
     moved = [{"pid": pid, "exe": exe, "box": pid_box[parent]["box"], "image": pid_box[parent]["image"],
               "start": start, "parent": parent}
              for pid, parent, start, exe in outside if parent in pid_box]
-    # ronda 3 (S10): con un doble fork o setsid el padre pasa a ser el shim o systemd y lo de arriba no lo ve. Un proceso
-    # fuera de todo cgroup de contenedor que comparte un espacio de nombres PROPIO de un contenedor (no el del host:
-    # montajes, pids, red, uts, ipc o cgroup) es de ese contenedor y ha salido de él. Con todos los del host (un
-    # contenedor privilegiado con pid, red, ipc y uts del host que además entró en los montajes del host), no se ve.
+    # ronda 3 (S10): con un doble fork o setsid el padre pasa a ser el shim o systemd; por eso se miran también los
+    # espacios de nombres. Un proceso fuera de todo cgroup de contenedor que comparte un espacio de nombres PROPIO de
+    # un contenedor (no el del host: montajes, pids, red, uts, ipc o cgroup) es de ese contenedor y ha salido de él.
     seen = {m["pid"] for m in moved}
     owners = _container_namespaces(proc_root, pid_box)
     for pid, parent, start, exe in outside:
@@ -2128,7 +2127,7 @@ _SSHD_COMM_ALL = ["_COMM=sshd", "+", "_COMM=sshd-session", "+", "_COMM=sshd-auth
 # `_EXE` del binario de verdad; sin journald (auth.log, que escribe cualquiera con `logger`) no se leen.
 _LOCAL_AUTH_COMM = ["_COMM=sudo", "_COMM=su"]
 # B100 (ATT&CK): con el disco lleno, auditd deja de escribir y lo dice una vez («suspending logging»); Arx
-# seguía viendo el proceso y sus reglas, y la autoría quedaba ciega 45 min. Llenar el disco es una forma de cegarlo.
+# seguía viendo el proceso y sus reglas, y la autoría quedaba ciega 45 min.
 _AUDITD_COMM = ["_COMM=auditd"]
 _AUDITD_EXES = {"/usr/sbin/auditd", "/sbin/auditd"}
 _AUDITD_SUSPEND_RE = re.compile(r"suspending logging|no space left on logging partition|disk (?:is )?full|"

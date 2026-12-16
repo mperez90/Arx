@@ -40,6 +40,13 @@ fi
 # la llave para rpm: sin subclaves revocadas (rpm 4.16 no importa una llave con una revocada, S-H5)
 "$PY" "$ROOT/packaging/pgp.py" rpm-key "$KEYRING_ASC" "$TOP/stage/RPM-GPG-KEY-arx"
 install -m 0644 "$ROOT/packaging/retired-keys.txt" "$TOP/stage/retired-fingerprints"
+install -m 0644 "$ROOT/packaging/maintainers.allowed" "$TOP/stage/maintainers"   # L3-4 (relsig)
+# revisión A5: la rotación firmada, si las llaves cambiaron (vacía si no: rpm necesita el fichero en %files)
+if [ -f "$ROOT/packaging/maintainers.allowed.sig" ]; then
+  install -m 0644 "$ROOT/packaging/maintainers.allowed.sig" "$TOP/stage/maintainers.sig"
+else
+  : > "$TOP/stage/maintainers.sig"
+fi
 gzip -9n -c "$ROOT/packaging/arx.1" > "$TOP/stage/arx.1.gz"
 cat > "$TOP/stage/arx" <<'EOF'
 #!/bin/sh
@@ -84,6 +91,8 @@ install -D -m 0755 $TOP/stage/arx %{buildroot}/usr/bin/arx
 install -D -m 0644 $TOP/stage/arx.1.gz %{buildroot}/usr/share/man/man1/arx.1.gz
 install -D -m 0644 $TOP/stage/RPM-GPG-KEY-arx %{buildroot}/usr/lib/arx/keys/RPM-GPG-KEY-arx
 install -D -m 0644 $TOP/stage/retired-fingerprints %{buildroot}/usr/lib/arx/keys/retired-fingerprints
+install -D -m 0644 $TOP/stage/maintainers %{buildroot}/usr/lib/arx/keys/maintainers
+install -D -m 0644 $TOP/stage/maintainers.sig %{buildroot}/usr/lib/arx/keys/maintainers.sig
 
 %files
 /usr/lib/arx/arx.pyz
@@ -91,6 +100,8 @@ install -D -m 0644 $TOP/stage/retired-fingerprints %{buildroot}/usr/lib/arx/keys
 /usr/share/man/man1/arx.1.gz
 /usr/lib/arx/keys/RPM-GPG-KEY-arx
 /usr/lib/arx/keys/retired-fingerprints
+/usr/lib/arx/keys/maintainers
+/usr/lib/arx/keys/maintainers.sig
 %dir /usr/lib/arx
 %dir /usr/lib/arx/keys
 
@@ -238,17 +249,20 @@ if [ "\$1" -eq 0 ]; then
   [ "\$rc" = 3 ] && exit 1
 fi
 if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
-  rc=0; /usr/bin/arx service uninstall >/dev/null 2>&1 || rc=\$?
+  rc=0; ARX_PKG_SCRIPT=1 /usr/bin/arx service uninstall >/dev/null 2>&1 || rc=\$?
   if [ "\$rc" = 3 ]; then
     echo "arx: self-protection is on. Open it with your word first:  sudo arx protect unlock  (or: arx protect off)" >&2
     exit 1
   fi
   if [ "\$rc" != 0 ]; then
-    systemctl disable --now arx arx-gate arx-firewall 2>/dev/null || true
+    systemctl disable --now arx arx-dnsearly arx-gate arx-firewall 2>/dev/null || true
     rm -f /etc/systemd/system/arx.service /etc/systemd/system/arx-firewall.service \\
       /etc/systemd/system/arx-down.service /etc/systemd/system/arx-revive.service \\
       /etc/systemd/system/arx-revive.timer /etc/systemd/system/arx-maintenance.slice \\
-      /etc/systemd/system/arx-gate.service /etc/audit/rules.d/50-arx.rules
+      /etc/systemd/system/arx-gate.service /etc/systemd/system/arx-dnsearly.service \\
+      /etc/audit/rules.d/50-arx.rules
+    rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d 2>/dev/null || true
+    rm -f /var/lib/arx/dns_early.json
     systemctl daemon-reload 2>/dev/null || true
   fi
 fi

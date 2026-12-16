@@ -293,6 +293,27 @@ def strip_revoked(data: bytes) -> bytes:
 strip_revoked_subkeys = strip_revoked     # el nombre de antes (también quita las primarias revocadas)
 
 
+def strip_dead(data: bytes, now: float) -> bytes:
+    """0.1.2 · lim-confianza (L3-4): el llavero sin lo revocado NI lo caducado a la hora `now` (la de confianza,
+    trusttime). rpm 4.x no mira la caducidad de una subclave ni aprende revocaciones: lo que no esté en su base, no lo
+    acepta. Si no queda ninguna subclave de firma viva, error (mejor que dejar una caducada)."""
+    keys = parse(data)
+    dead = {s.fpr for k in keys for s in k.subkeys if not s.alive(now)}
+    revoked_keys = {k.fpr for k in keys if k.revoked}
+    if not any(s.alive(now) and s.can_sign() for k in keys if k.fpr not in revoked_keys for s in k.subkeys) and \
+            not any(k.can_sign() and k.alive(now) for k in keys):
+        raise PGPError("no signing key left alive at that time")
+    out, skip_key, skip = [], False, False
+    for tag, body, raw in raw_packets(data):
+        if tag == 6:
+            skip_key = skip = _key_material(body)[0] in revoked_keys
+        elif tag == 14:
+            skip = skip_key or _key_material(body)[0] in dead
+        if not skip:
+            out.append(raw)
+    return b"".join(out)
+
+
 def armor(data: bytes) -> str:
     """Un bloque «PGP PUBLIC KEY BLOCK» (RFC 4880 §6.2) con su suma CRC-24."""
     b64 = base64.b64encode(data).decode("ascii")

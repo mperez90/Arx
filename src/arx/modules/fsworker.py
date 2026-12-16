@@ -7,7 +7,7 @@ que no contesta (ni SIGKILL lo saca cuando su demonio ya leyó la petición), un
 hilo de Python no se puede matar. La raíz es no hacer esa E/S en un hilo de Arx: la hace un proceso aparte, de un solo
 uso por petición si hace falta, y el hilo de Arx solo espera su respuesta por una tubería CON PLAZO. Si no contesta a
 tiempo, el trabajador se mata y se tira (si ni así muere, se abandona: es otro proceso, no un hilo de Arx), el montaje
-que lo retuvo queda fuera para Arx (fusefence) y la respuesta es «no se sabe».
+que lo retuvo se marca (fusefence) y la respuesta es «no se sabe».
 
 Además, dentro del trabajador todo se abre con `fusefence.safe_open` (tramo a tramo, sin llegar nunca al demonio de un
 FUSE que no es de fiar): lo normal es que ni siquiera haga falta matarlo.
@@ -36,9 +36,9 @@ MAX_REPLY = 16 << 20
 INPROC = False         # solo las pruebas: la misma lógica en el propio proceso (para poder sustituir piezas)
 # Revisión 0.1.2 (gatefix5): arx-gate no crea procesos (gate._forbid_processes y su filtro seccomp). Allí el trabajador
 # es un HILO del gate con el mismo plazo y los mismos latidos (forbid_processes): quien pregunta nunca espera más que el
-# plazo y el montaje que no contestó queda fuera para Arx, como con un proceso; como mucho MAX_STUCK hilos esperando a
-# la vez (TasksMax=16 en la unidad). El hilo no entra en ningún FUSE (fusefence.worker_thread) y las esperas de NFS,
-# CIFS o 9p ceden a SIGKILL: el gate siempre puede salir.
+# plazo y el montaje que no contestó se marca, como con un proceso; como mucho MAX_STUCK hilos esperando a
+# la vez (los hilos cuentan en el TasksMax de la unidad). El hilo no entra en ningún FUSE (fusefence.worker_thread) y
+# las esperas de NFS, CIFS o 9p ceden a SIGKILL: el gate siempre puede salir.
 NO_PROCESSES = False
 MAX_STUCK = 2
 _tl = threading.local()   # en modo hilo: lo que el hilo trabajador va diciendo (montaje, latido) a quien espera
@@ -277,7 +277,7 @@ def _spawn():
 def _discard(p, at: str | None, mount: dict | None = None) -> None:
     """El trabajador no contestó: se mata y se tira (si ni SIGKILL lo saca, se abandona: es otro proceso, no un hilo de
     Arx). El montaje en el que entró (el que dijo él por su mnt_id; si no llegó a decirlo, el del texto de la ruta, sin
-    tocar el sistema de ficheros) queda fuera para Arx y se dice en el acto."""
+    tocar el sistema de ficheros) se marca y se dice en el acto."""
     for act in (lambda: p.send_signal(signal.SIGKILL), p.stdin.close, p.stdout.close):
         try:
             act()
@@ -287,7 +287,7 @@ def _discard(p, at: str | None, mount: dict | None = None) -> None:
 
 
 def _fence(at: str | None, mount: dict | None) -> None:
-    """El montaje que dejó sin respuesta a un trabajador (proceso o hilo) queda fuera para Arx y se dice."""
+    """El montaje que dejó sin respuesta a un trabajador (proceso o hilo) se marca y se dice."""
     if (not at and not mount) or (at and not at.startswith("/") and not mount):
         return   # un nombre de máquina (resolve), no una ruta: no hay montaje que dejar fuera
     try:

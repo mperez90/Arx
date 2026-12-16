@@ -1,11 +1,11 @@
 """Arx · confianza en un paquete: pruebas por capas que el código puntúa y que el modelo puede ampliar.
 
-Para el caso que la procedencia sola no ve: una versión firmada, del repositorio legítimo, con código
-malicioso dentro (xz, 2024). Ninguna prueba sola lo caza; juntas cierran casi todas las puertas:
+Para una versión firmada, del repositorio legítimo, con código malicioso dentro (xz, 2024): varias pruebas que se
+suman:
 
   · firma del repositorio, y ficheros intactos según dpkg (`dpkg --verify`, el paquete entero);
-  · los ficheros instalados contra el `.deb` oficial, bajado de nuevo con apt (la firma la comprueba apt):
-    un root que falsifique la base de dpkg no engaña a esta;
+  · los ficheros instalados contra el `.deb` oficial, bajado de nuevo con apt (la firma la comprueba apt),
+    no contra la base de dpkg;
   · OSV (api.osv.dev): versiones conocidas como vulnerables o maliciosas. Para xz 5.6.1 devuelve
     "Malicious code was discovered" (comprobado);
   · los scripts que el paquete ejecuta como root al instalarse, con el analizador estático;
@@ -262,7 +262,7 @@ def _conffiles(pkg: str) -> set[str]:
 
 def check_repository_copy(f: dict) -> dict:
     """Bajar otra vez el `.deb` oficial (apt comprueba su firma) y comparar fichero a fichero lo instalado.
-    No se fía de la base de dpkg, que un root puede rehacer. En un host rpm: el .rpm oficial (dnf download) con su
+    La referencia es el paquete oficial, no la base de dpkg. En un host rpm: el .rpm oficial (dnf download) con su
     firma comprobada (rpmkeys), contra los digests de su cabecera firmada."""
     if pkgdb.backend() == "rpm":
         return _rpm_repository_copy(f)

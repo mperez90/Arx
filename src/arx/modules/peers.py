@@ -219,6 +219,14 @@ def beat(cfg: dict | None, post=None, now: float | None = None, ai: bool | None 
     has_ai = peerreview.ai_ready(cfg) if ai is None else ai
     obj = {"ctx": "arx-beat-v1", "net": s["net"], "at": int(now), "node": ident["node"], "x25519": ident["x25519"],
            "ai": bool(has_ai), "participate": s["participate"], "version": str(__version__)[:32]}
+    if s["participate"]:   # 0.1.2 · lim-confianza (L3-3): el compromiso de las series que ve este host (beaconstats)
+        try:
+            from arx.modules import beacon
+            root = beacon.obs_commit(ident["secret"], int(now))
+        except Exception:  # noqa: BLE001 - el latido sale igual sin compromiso
+            root = None
+        if root:
+            obj["obs"] = root
     sealed = _attestation(s, ident, int(now), fetch_att)
     if sealed:
         obj["attest"] = sealed

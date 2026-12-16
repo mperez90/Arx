@@ -6,7 +6,7 @@
   · Un destino nuevo empieza por el final: no recibe el historial (salvo que se pida con `backfill`).
   · Fallo transitorio: espera creciente (2 s … 5 min, o lo que diga Retry-After). Fallo permanente de un evento: se
     cuenta como descartado y se sigue; de toda la tanda (un chat o el correo), lo mismo con la tanda.
-  · Fallo abierto: nada de esto lanza hacia el guardián.
+  · Nada de esto lanza hacia el guardián.
 """
 from __future__ import annotations
 
@@ -225,7 +225,7 @@ class Worker(threading.Thread):
                 break   # el estado cambió de sitio (pruebas): este hilo ya no es de nadie
             try:
                 more = self.step()
-            except Exception as e:   # fallo abierto: el destino se queda, el guardián sigue
+            except Exception as e:   # el destino se queda, el guardián sigue
                 more = False
                 try:
                     update_state(self.name_, last_error=f"{type(e).__name__}: {e}"[:200], last_try=time.time())

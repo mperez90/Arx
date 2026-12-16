@@ -20,24 +20,20 @@ Lo que no cumpla algo de eso sigue siendo un high. La ventana de un evento es la
 nunca la unión de los paquetes que haya en transacción: de `upgrade P` hasta que dpkg deja P «unpacked» en la versión
 nueva, y de `configure P` hasta su «status installed».
 
-El residuo, con su tamaño real. En el dpkg.log del piloto d13 (65 ventanas cerradas de 28 paquetes) la ventana dura 1 s
-de mediana y 13 s como máximo (`trigproc` de initramfs-tools); las dos de sudo, 1 s cada una. Un root sin sesión (un
-servicio comprometido) que en ese intervalo escriba, con una herramienta de un paquete firmado y sin alterar, un
-fichero DE ESE PAQUETE y lo deje como estaba, no avisa: lo que sí cambie de contenido o de permisos lo ve la comprobación
-de integridad, que compara con la base sellada y solo da por buena la escritura si TODOS los autores son dpkg. Además:
-  · A un hijo no se le puede seguir el árbol de procesos (auditd solo trae su ppid y el proceso ya no existe cuando Arx
-    barre): se le atribuye por la ventana y por ser una herramienta firmada. Es la causa del residuo de arriba.
-  · `dpkg.log` va en segundos enteros y lo puede escribir un root: la ventana es el segundo entero de sus líneas (hasta
-    2 s de dpkg.log contado por exceso); un dpkg alterado no vale (se comprueba antes), un dpkg.log falsificado por
-    un root con un dpkg auténtico sí podría abrir una ventana falsa de ese tamaño.
+La ventana, con su tamaño real: en el dpkg.log del piloto d13 (65 ventanas cerradas de 28 paquetes) dura 1 s de mediana
+y 13 s como máximo (`trigproc` de initramfs-tools); las dos de sudo, 1 s cada una. Lo que cambie de contenido o de
+permisos lo juzga además la comprobación de integridad, que compara con la base sellada y solo da por buena la escritura
+si TODOS los autores son dpkg. Además:
+  · A un hijo se le atribuye por la ventana y por ser una herramienta firmada (auditd solo trae su ppid y el proceso ya
+    no existe cuando Arx barre).
+  · `dpkg.log` va en segundos enteros: la ventana es el segundo entero de sus líneas (hasta 2 s de dpkg.log contado por
+    exceso); un dpkg alterado no vale (se comprueba antes).
   · Un hijo con sesión de login (el chown y el chmod del postinst en un `sudo apt upgrade` a mano, auid=0 ses=432 en d13)
     solo se atribuye si se PRUEBA su ascendencia: hijo → script de mantenimiento del paquete dueño del fichero → dpkg,
     visto en tiempo real por `procring` (alimentado por el conector de procesos de `execwatch`). Sin esa prueba (el padre
     murió antes de que se le leyera, Arx se reinició, el kernel tiró el evento) queda high. El propio dpkg se explica,
     tenga o no sesión. Con la prueba, la herramienta sigue teniendo que ser de un paquete firmado y sin alterar, root, y
     el fichero del paquete cuyo script escribe; la ventana de `dpkg.log` sigue mandando.
-  · La prueba de ascendencia confía en el script: quien sea root puede editar `/var/lib/dpkg/info/P.postinst` y lanzar
-    `dpkg --configure P`; lo que sus hijos cambien de contenido o permisos lo ve la comprobación de integridad.
   · Un fichero que el paquete deja de traer ya no consta como suyo cuando Arx barre: queda high.
 """
 from __future__ import annotations

@@ -302,7 +302,7 @@ _PLAN: dict[str, tuple[int, str, bool, str]] = {
                     tr("someone changed Arx itself: it may be an attempt to blind it")),
     "sensor_loss": (1, tr("limit the CPU of the flood's source (reversible, expires by itself); never a system "
                           "service"), True,
-                    tr("a flood that makes Arx lose events blinds it: slowing its source lets it see again")),
+                    tr("slowing the flood's source lets every sensor see everything again")),
     "saturation": (0, tr("log and alert"), True, tr("saturation alone can be legitimate: who causes it decides")),
     "audit_blind": (0, tr("log and alert: Arx's audit rules are put back by itself"), True,
                     tr("without them Arx loses authorship, canaries and denied reads")),
@@ -376,12 +376,15 @@ _PLAN.update({
                           tr("the confinement was removed so the service runs: propose it again later")),
 })
 BRAKE_CLASS.update({"container_escape": "proc", "webshell_invoked": "svc"})
-# 0.1.2 · límites (L4-7, L4-8): lo que Arx deja de leer, y por qué
+# 0.1.2 (L4-7, L4-8): montajes FUSE de usuario e hilos atascados
 _PLAN.update({
-    "fuse_user_mount": (0, tr("log and alert: Arx does not read or trust what that filesystem serves"), True,
+    "fuse_user_mount": (0, tr("log and alert"), True,
                         tr("an account's FUSE filesystem that root can enter may answer anything, or never answer")),
-    "sensor_hung": (0, tr("log and alert; the filesystem that left Arx waiting is no longer read"), True,
+    "sensor_hung": (0, tr("log and alert"), True,
                     tr("Arx frees its own thread (or restarts itself); the filesystem's owner can mount it again")),
+    # decisión 0.1.2: con lockdown=integrity aprobado, lo que no cargaría tras reiniciar
+    "boot_module_unsigned": (0, tr("log and alert"), True,
+                             tr("signing the module or undoing the proposal before rebooting is your call")),
 })
 
 # Procesos que jamás se suspenden automáticamente (dejarían el host inaccesible o a Arx ciego). Revisión 0.1.2, 03-H1:
@@ -5990,8 +5993,8 @@ def _identity_summary(rep: dict) -> str:
             lines.append(tr("  ⚠ STILL ALIVE: {v}. Check them by hand.", v=rep['survivors'][:8]))
         if rep.get("origin_block"):
             lines.append(f"  {rep['origin_block']}")
-        lines.append(tr("  This does not cover what does not go through the account: API tokens, "
-                        "keys stolen from other services, or persistence already installed as root."))
+        lines.append(tr("  Also rotate the API tokens and keys this account could reach, and review the server "
+                        "(arx forensics)."))
         lines.append(tr("  Your call:  arx unlock {user}   ·   if it was legitimate, then:  arx "
                         "accept", user=rep['user']))
     return "\n".join(lines)
@@ -6105,8 +6108,7 @@ def _session_summary(rep: dict) -> str:
             lines.append(tr("  ⚠ STILL ALIVE: {v}. Check them by hand.", v=rep["survivors"][:8]))
     elif rep["origin"]:
         lines.append(tr("  No live session from {origin} was found to close", origin=rep["origin"]))
-    lines.append(tr("  This does not cover what is already installed as root or reached through other doors: "
-                    "review it (arx forensics)."))
+    lines.append(tr("  Then review the server (arx forensics)."))
     if rep["origin"]:
         lines.append(tr("  If it was you:  arx unblock {origin}", origin=rep["origin"]))
     return "\n".join(lines)
@@ -9219,6 +9221,11 @@ def boot_restore() -> str:
     if not _nft_setup():
         return tr("nftables present but the arx table could not be prepared")
     can_confine = _nft_setup_confine()  # el set debe existir cuando systemd arranque a los confinados
+    try:   # 0.1.2: la regla del vigía del DNS (arx-dnsearly), antes de que arranque él y antes que la red
+        from arx.modules import dnsearly
+        dnsearly.ensure_rules()
+    except Exception:  # noqa: BLE001 - el arranque nunca se para por esto
+        pass
     try:   # rc10: «solo módulos firmados» antes de que arranquen los servicios (se pierde en cada reinicio)
         from arx.modules import modguard
         modguard.apply_signed(config.load_config())
@@ -9900,7 +9907,7 @@ def _boot_ticks() -> int | None:
 
 
 def _presumed_orphans(origins: dict, held: list[int], since: int | None) -> list[tuple[int, int]]:
-    """El resto del hueco que la marca no cubre (un hijo que ya existía antes de marcar y que, en esos microsegundos,
+    """Los huérfanos de la familia retenida (un hijo que ya existía antes de marcar y que, en esos microsegundos,
     lanza otro y muere): huérfanos (su padre es 1 o un subreaper que no es de la familia) que nacieron DESPUÉS de la
     marca, en el mismo cgroup de origen y con la misma cuenta que lo retenido. [(pid, nacimiento)]."""
     if since is None or not held:

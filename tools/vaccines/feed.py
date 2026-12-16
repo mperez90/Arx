@@ -258,10 +258,17 @@ REVOCATIONS_MAX_IDS = 2000
 _EXPIRING_IDS = ("decoy.", "net.")
 
 
+# 0.1.2 · lim-confianza (L3-3): la lista caduca (`expires`). Un Arx que ya vio una lista con fecha deja de aplicar los
+# canales delegados (señuelos, red) cuando vence la última que tiene: quien retenga la nueva (el NAS y el relevo a la vez)
+# solo gana hasta ese día. La maestra la vuelve a firmar con frecuencia (refresh-revocations.sh, launchd cada 3 días)
+# y la publica por las dos vías: en el NAS (dentro de los paquetes) y en el relevo (publish_request).
+REVOCATIONS_VALID_DAYS = 14
+
+
 def revocations(secret: bytes, previous: dict | None = None, pubkey: str | None = None,
                 decoy_revoked: list[str] | None = None, network_revoked: list[str] | None = None,
                 revoked: list[str] | None = None, now: datetime | None = None,
-                retain_days: int = REVOCATION_RETAIN_DAYS) -> dict:
+                retain_days: int = REVOCATION_RETAIN_DAYS, valid_days: int | None = REVOCATIONS_VALID_DAYS) -> dict:
     """02-H6: la lista firmada de todo lo retirado. Acumulativa (incluye lo de la anterior: una llave retirada no
     vuelve) y con serial = anterior + 1; sin lo que ya no puede volver a valer (`REVOCATION_RETAIN_DAYS`). ValueError
     si algo no tiene forma, la anterior no es de esta llave o la lista pasaría de los topes."""
@@ -301,7 +308,43 @@ def revocations(secret: bytes, previous: dict | None = None, pubkey: str | None 
     live = set().union(*keep.values())
     body = {"kind": "revocations", "serial": serial, "issued": _iso(now), **{k: sorted(v) for k, v in keep.items()},
             "since": {x: since.get(x, today) for x in sorted(live)}}
+    if valid_days:
+        if not 1 <= int(valid_days) <= 60:
+            raise ValueError("revocations: --valid-days between 1 and 60")
+        body["expires"] = _iso(now + timedelta(days=int(valid_days)))
     return consensus.seal(body, secret)
+
+
+def publish_request(secret: bytes, sealed: dict, net: str = "prod", now: datetime | None = None) -> dict:
+    """L3-3: el sobre con que la maestra sube su lista al relevo (POST /network/v1/revocations): lo firma la propia
+    maestra (el relevo solo admite su llave) y lleva dentro la lista sellada, que es lo que el relevo sirve tal cual."""
+    if net not in ("prod", "lab"):
+        raise ValueError("net is prod or lab")
+    pub = ed25519.public_key(secret).hex()
+    if consensus.unseal(sealed, pub) is None:
+        raise ValueError("the revocations file is not signed by this master key")
+    obj = {"ctx": "arx-revocations-v1", "net": net, "at": int((now or _now()).timestamp()), "node": pub,
+           "revocations": sealed}
+    return {"node": pub, **consensus.seal(obj, secret)}
+
+
+def post_json(url: str, body: dict, timeout: int = 20) -> tuple[int, dict]:
+    import urllib.error
+    import urllib.request
+    if not url.startswith("https://") and not url.startswith("http://127.0.0.1"):
+        raise ValueError("the relay URL must be https")
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", "User-Agent": "arx-vaccines"})
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as r:
+            raw, status = r.read(1 << 20), r.status
+    except urllib.error.HTTPError as e:
+        raw, status = e.read(65536), e.code
+    try:
+        out = json.loads(raw or b"{}")
+    except ValueError:
+        out = {}
+    return status, out if isinstance(out, dict) else {}
 
 
 def verify(sealed: dict, pubkey: str) -> dict | None:
@@ -427,6 +470,11 @@ def main(argv: list[str] | None = None) -> int:
     rv.add_argument("--revoke", action="append", default=[], help="a vaccine id")
     rv.add_argument("--keychain", action="store_true", help="read the master key from the keychain (else stdin)")
     rv.add_argument("--out", required=True)
+    rv.add_argument("--valid-days", type=int, default=REVOCATIONS_VALID_DAYS,
+                    help="the list expires after this many days (L3-3; it must be signed again before then)")
+    rv.add_argument("--publish", metavar="URL", help="also upload it to the relay (…/network/v1/revocations), signed "
+                    "by the master key in the same read")
+    rv.add_argument("--net", default="prod", choices=("prod", "lab"))
     rv.add_argument("--ledger", help="the history of revoked keys it adds to (default: $ARX_REVOKED_LEDGER or the "
                                      "arx-vaccines folder)")
     c = sub.add_parser("candidates")
@@ -533,15 +581,23 @@ def main(argv: list[str] | None = None) -> int:
             with open(a.previous, encoding="utf-8") as f:
                 prev = json.load(f)
         secret = keychain_secret() if a.keychain else _read_secret()
-        sealed = revocations(secret, prev, a.pubkey, a.revoke_decoy_key, a.revoke_network_key, a.revoke)
+        sealed = revocations(secret, prev, a.pubkey, a.revoke_decoy_key, a.revoke_network_key, a.revoke,
+                             valid_days=a.valid_days)
         body = verify(sealed, ed25519.public_key(secret).hex())
+        request = publish_request(secret, sealed, a.net) if a.publish else None
         old = verify(prev, a.pubkey or ed25519.public_key(secret).hex()) if prev else {}
         # el historial ANTES que la lista: lo que la compactación saca de la lista no se pierde para `delegate`
         _ledger_add([k for b in (old or {}, body) for k in (b.get("decoy_revoked") or []) +
                      (b.get("network_revoked") or [])], a.ledger)
         _write_json(a.out, sealed)
         print(f"revocations {body['serial']}: {len(body['decoy_revoked'])} decoy key(s), "
-              f"{len(body['network_revoked'])} network key(s), {len(body['revoked'])} vaccine(s) → {a.out}")
+              f"{len(body['network_revoked'])} network key(s), {len(body['revoked'])} vaccine(s) → {a.out}"
+              + (f", valid until {body['expires']}" if body.get("expires") else ""))
+        if request is not None:
+            status, out = post_json(a.publish, request)
+            print(f"relay: {status} {json.dumps(out)[:200]}")
+            if not 200 <= status < 300:
+                return 1
         return 0
     if a.cmd == "candidates":
         inds = []

@@ -17,7 +17,7 @@ avisa en 2 s); esto cubre todo lo demás (sesiones, contenedores, procesos suelt
     paquete que registra es el SYN, sin datos). Cuando una intrusión se confirma, sus destinos son el C2 que hay que
     cortar (señuelo, 9-dic: el cron del bot llamaba a su servidor cada 30 min y nada lo cortaba).
 
-Fallo abierto: sin NFLOG (un kernel sin nfnetlink_log, un contenedor sin permisos) todo sigue como antes, por barrido.
+Sin NFLOG (un kernel sin nfnetlink_log, un contenedor sin permisos) todo sigue como antes, por barrido.
 """
 from __future__ import annotations
 
@@ -362,7 +362,7 @@ def sweeps(now: float | None = None) -> list[dict]:
 
 
 # ── 0.1.2 · cobertura-red (revisión 0.1.2, 06-H12): SSH saliente ──────────────
-# Dos formas de saltar que el barrido de arriba no ve porque son pocas máquinas: una cuenta de persona que en 10 min abre
+# Dos movimientos laterales con pocas máquinas, que se miran aparte: una cuenta de persona que en 10 min abre
 # SSH a 3 o más máquinas INTERNAS distintas (prueba llaves o contraseñas robadas en la red privada) y una cuenta de
 # servicio (www-data, postgres…) que abre SSH a cualquier sitio: un servidor web no hace SSH, quien lo hace es el
 # intruso que ya ejecuta como él. Lo que se vio mientras Arx aprendía (un jenkins que despliega por SSH, un backup) es lo

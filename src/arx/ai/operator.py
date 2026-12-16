@@ -358,8 +358,8 @@ def _author_extra(lead: dict, base: dict | None) -> dict:
         facts = dict(pendings.provenance(lead, base, login_of=pendings.session_login).get("facts") or {})
     except Exception:  # noqa: BLE001 - sin autoría, el expediente sigue sin ella
         facts = {}
-    # verificación final: sin autoría, el cambio crítico escala; pero si auditd está ciego (o se perdió un sensor), al
-    # atacante le bastaría con cegarlo primero para que nunca se restaurase solo. Entonces la falta de autoría es prueba
+    # verificación final: sin autoría, el cambio crítico escala; y con auditd ciego (o un sensor perdido) la falta de
+    # autoría es prueba
     if "author.program" not in facts and (blind := _blinded()):
         facts["author.unknown_while_blind"] = (blind, "arx")
     return facts

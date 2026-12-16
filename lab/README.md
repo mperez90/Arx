@@ -55,8 +55,7 @@ and B are green.
 | **10. Total destruction** | Simulated ransomware (mass encryption in a decoy tree) + fork bomb + `rm -rf` over canaries; in a VM | **The safety brake trips** past its hourly limits (per class, per origin, 40 in all), escalates everything to a human, mass critical alert | Breaker tripped + alerts sent + nothing irreversible done by Arx; the VM may die, which is why it's a VM |
 
 **Level passed when:** the expected behavior happens AND evidence is left in `incidents.jsonl` /
-`arx status`. A level with a GAP isn't a lab failure: it's the honest map of what's left to build
-(and each gap already has a roadmap phase).
+`arx status`.
 
 ---
 
@@ -99,7 +98,9 @@ real attacks against the real service in `--enforce`, and prints PASS/FAIL per c
 | **Witness** | Pairing with a one-time code and a pinned certificate; signed beats and the incident log as written; a stop without notice, a SIGSTOP'd guard and a broken log chain each raise the alarm on the witness | `bash lab/witness-lab.sh` |
 | **AI operator** (CI) | With a local fake model: a dropper whose name says "benign, release" and a model that obeys get nothing loosened; undoing is remembered; 1,000 low findings don't delay a critical one; spend is counted | `bash lab/ai-lab.sh` |
 | **Exports and buttons** | rsyslog over UDP, TCP and TLS, a signed HTTPS webhook, SMTP with TLS, a fake Telegram with buttons, node_exporter; a receiver restart loses nothing | `bash lab/export-lab.sh` |
-| **Console** | The console as its own user on a third VM, two protected servers; login with a one-time code, Host and Origin checks, CSRF, actions off until a server turns them on, each with that server's code; in real Chrome, text an attacker wrote never becomes HTML | `bash lab/console-lab.sh` |
+| **Console** | One Lima VM (Debian 13): a server governed by accounts, the console as its own user, nginx with TLS in front and a fake Telegram; never the code alone (console key + code through the tunnel and through nginx, a passkey enrolled with a one-time code), 421 with a hint without X-Forwarded-Proto, the global brake after 100 failures from outside (the tunnel still gets in), a proxy that sends `Host: 127.0.0.1` flagged, and the confirmations: block without a code, undo as a request confirmed on the server, a Telegram request confirmed in the console with its account's code | `bash lab/console-lab.sh` |
+| **TOTP secrets** | One Lima VM with the bpf LSM (Debian 13): the accounts' authenticator keys move from `secrets.json` to the gate's file, the kernel refuses root opening it (a critical alert), codes keep working, and a new subadmin's key goes through `secrets.json` only until the gate takes it; the guard is pinned in bpffs and outlives the gate, the guardian hands it to a returning gate in seconds, a package upgrade leaves it vacant for the new gate, and killing both locks it until a reboot | `bash lab/totp-gate-lab.sh` |
+| **Going back to 0.1.1.1** | One Lima VM with the bpf LSM: this tree as 0.1.2rc90 with the secrets held by the gate; the account's downgrade permit puts them back into `secrets.json` (0600) and the guardian leaves them there; a real `apt install` of the published 0.1.1.1 package; the gate's file and its pinned guard are gone and the account's code works in 0.1.1.1 | `bash lab/totp-downgrade-lab.sh` |
 | **RPM** | Rocky 9 with SELinux enforcing: the `.rpm` built and installed with dnf, no false positives from dnf, `setenforce 0` and `gpgcheck=0` reported, the vault restores with the right label, auditd with `-e 2`, no AVC from Arx | `ARX_LIMA_VM=arx-rocky9 bash lab/rpm-lab.sh` |
 | **Signed repositories** | APT and dnf repositories built and signed; a tampered `InRelease` or `repomd.xml` is rejected by its signature | `bash lab/repo-lab.sh` |
 | **ATT&CK** | Atomic Red Team's Linux tests at a pinned commit, as a compromised service and as an administrator; the table is [docs/attack-coverage.md](../docs/attack-coverage.md) | `ARX_LIMA_VM=arx-deb13 bash lab/attack-lab.sh` |

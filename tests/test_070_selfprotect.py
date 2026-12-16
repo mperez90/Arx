@@ -195,8 +195,8 @@ class GateSocket(Base):
     def _accounts(self):
         """rc14: un superadmin y un subadmin sin «maintain», creados antes de arrancar el gate."""
         from arx import accounts
+        self.addCleanup(setattr, accounts, "SCRYPT_N", accounts.SCRYPT_N)
         accounts.SCRYPT_N = 2 ** 10
-        self.addCleanup(setattr, accounts, "SCRYPT_N", 2 ** 15)
         with mock.patch.object(accounts, "_record", lambda *a, **k: None), \
                 mock.patch.object(accounts, "_notify", lambda *a: None):
             ok, _, secret, _seed = accounts.init_superadmin("mperez", "M", "una frase larga de verdad")
@@ -217,14 +217,14 @@ class GateSocket(Base):
         self.assertEqual(self.handle(k, {"op": "unlock", "account": "luis", "key": "otra frase larga distinta",
                                          "code": "000000"})["why"], "account", "sin «maintain»")
         self.assertEqual(self.handle(k, {"op": "unlock", "account": "mperez", "key": "mala",
-                                         "code": self._code(secret)})["why"], "key")
+                                         "code": self._code(secret)})["why"], "denied")   # 0.1.2: no dice cuál
         # el MISMO código dos veces: calcularlo otra vez podía caer en la ventana de 30 s siguiente y dar uno nuevo,
         # válido (en la CI, KeyError 'why': el segundo abría)
         code = self._code(secret)
         r = self.handle(k, {"op": "unlock", "account": "mperez", "key": "una frase larga de verdad", "code": code})
         self.assertTrue(r["ok"])
         self.assertEqual(self.handle(k, {"op": "unlock", "account": "mperez", "key": "una frase larga de verdad",
-                                         "code": code})["why"], "code", "un código, una vez")
+                                         "code": code})["why"], "used", "un código, una vez")
         st = self.handle(k, {"op": "status"})
         pol = selfprotect.StopPolicy(self.cfg)
         with mock.patch.object(selfprotect, "shutting_down", lambda: False), \
@@ -256,18 +256,21 @@ class GateSocket(Base):
         with mock.patch.object(accounts, "_record", lambda *a, **kw: None), \
                 mock.patch.object(accounts, "_notify", lambda *a: None):
             accounts.passwd("mperez", "otra clave nueva y bastante larga")
-        self.assertEqual(self.handle(k, {**creds, "code": self._code(secret)})["why"], "account",
-                         "la clave de antes ya no abre: se cambió tras un robo")
+        # 0.1.2 (01-H2): lo que hay en disco ni da ni quita. La clave nueva no abre hasta que quien la cambió, con la
+        # de la foto, hace que el gate la adopte (con el gate en marcha, `arx account passwd` lo anuncia él solo:
+        # tests/test_0112_cuentas_gate.py); desde ese momento la de antes ya no abre
         self.assertEqual(self.handle(k, {**creds, "key": "otra clave nueva y bastante larga",
-                                         "code": self._code(secret, 30)})["why"], "account", "la nueva, aún no")
+                                         "code": self._code(secret, -30)})["why"], "denied", "la nueva, aún no")
         r = self.handle(k, {**creds, "op": "refresh", "code": self._code(secret)})
         self.assertTrue(r["ok"], "quien la cambió, con la de su foto, hace que la adopte")
+        self.assertEqual(self.handle(k, {**creds, "code": self._code(secret, 30)})["why"], "denied",
+                         "la clave de antes ya no abre: se cambió tras un robo")
         self.assertTrue(self.handle(k, {**creds, "key": "otra clave nueva y bastante larga",
                                         "code": self._code(secret, 30)})["ok"])
         for _ in range(5):
             self.handle(k, {**creds, "key": "mala", "code": "000000"})
         self.assertEqual(self.handle(k, {**creds, "key": "otra clave nueva y bastante larga",
-                                         "code": "000000"})["why"], "locked", "5 fallos: 15 min sin probar")
+                                         "code": "000000"})["why"], "locked", "fallos seguidos: a esperar")
 
     def test_a_refresh_never_adds_an_account_written_behind_the_gates_back(self):
         """Revisión de pista D (HZ#3): con una cuenta válida, el refresh adoptaba lo que root hubiera escrito en
@@ -356,7 +359,13 @@ class Uninstall(Base):
             os.makedirs(os.path.join(root, unit))
             with open(os.path.join(root, unit, "cgroup.procs"), "w") as f:
                 f.write(pids)
-        self.assertEqual(selfprotect.arx_procs(root), {100: 1, 101: 1, 200: 2})
+        # 0.1.2 (S2): estar en el cgroup no basta; son el MainPID de systemd y su descendencia (verificación N2: por
+        # /proc, no por el cgroup; N4: los hijos con su propio rol)
+        mains = {"arx.service": 100, "arx-gate.service": 200}
+        ppid = {100: 1, 101: 100, 200: 1}
+        with mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: mains.get(unit)), \
+                mock.patch.object(selfprotect, "_children", lambda pid: [c for c, p in ppid.items() if p == pid]):
+            self.assertEqual(selfprotect.arx_procs(root), {100: 1, 101: bpflsm.ROLE_CHILD, 200: 2})
 
 
 if __name__ == "__main__":

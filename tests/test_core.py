@@ -4259,7 +4259,7 @@ class ExecFanWatchTests(unittest.TestCase):
         self.assertEqual(len(self.x._snapshots), 2)
         self.assertEqual(self.x._state["dropped"], 3)
 
-    def test_a_failed_permission_response_closes_the_whole_group_fail_open(self):
+    def test_a_failed_permission_response_closes_the_whole_group(self):
         with mock.patch.object(self.x.os, "write", return_value=0), \
                 mock.patch.object(self.x, "_close") as close:
             self.assertFalse(self.x._respond(10, 7))
@@ -4428,7 +4428,7 @@ class ExecFanWatchTests(unittest.TestCase):
         rows = self.x.discover_mounts(text)
         self.assertEqual([r[1] for r in rows], ["/", "/dev/shm", "/mnt/space here"])
 
-    def test_a_stalled_reader_closes_the_group_and_degrades_fail_open(self):
+    def test_a_stalled_reader_closes_the_group_and_degrades(self):
         self.x._state["last_progress"] = 1.0
         with mock.patch.object(self.x.time, "monotonic", return_value=20.0), \
                 mock.patch.object(self.x, "_close") as close:
@@ -6315,7 +6315,9 @@ class SelfProtectionTests(unittest.TestCase):
             self.assertEqual(self.s.refresh_maintenance(), 0)
         now = open(self.unit).read()
         self.assertIn("OOMScoreAdjust=-900", now)
-        self.assertIn(f"ExecStart={exe} guard --enforce", now)
+        # verificación de c0dbcc0: y el intérprete, en modo aislado (-I)
+        self.assertIn("ExecStart=/usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz guard --enforce", now)
+        self.assertIn("UnsetEnvironment=LD_PRELOAD", now)
 
     def test_an_upgrade_never_rewrites_a_unit_someone_changed(self):
         text = open(self.unit).read() + "# local change\n"
@@ -6955,7 +6957,9 @@ class TelegramTests(unittest.TestCase):
 
     def test_mute_silences_all_but_critical(self):
         from arx import notify
-        self._say("/callar 2")
+        self.assertIn("código", self._say("/callar 2"))   # 0.1.2 (01-L2): silenciar pide el código también sin cuentas
+        self.assertFalse(notify.muted(self.now))
+        self._say(f"/callar 2 {self._code()}")
         self.assertTrue(notify.muted(self.now))
         with mock.patch.object(notify, "muted", lambda now=None: True):
             self.assertFalse(notify.worth_alerting("high", {}))
@@ -7014,10 +7018,11 @@ class ProposalTests(unittest.TestCase):
         self.effective = {"passwordauthentication": "yes", "permitrootlogin": "no"}
         self.dropin = os.path.join(self.d, "00-arx.conf")
         test = self
-        from arx.modules import hardening, landlock
+        from arx.modules import bootlock, hardening, landlock
         for obj, name, value in ((proposals, "_sshd_effective", lambda: dict(test.effective)),
                                  (hardening, "sysctl_proposals", lambda: []),   # no el kernel de quien prueba
                                  (landlock, "proposals", lambda: []),           # ni sus servicios (0.1.2)
+                                 (bootlock, "proposals", lambda: []),           # ni su arranque (0.1.2)
                                  (proposals, "_includes_dropins", lambda: True),
                                  (proposals, "_reload_sshd", lambda: True),
                                  (proposals, "_admin_with_key", lambda: "ana"),
@@ -7640,6 +7645,14 @@ exit 0
         self.assertLess(calls.index("arx service refresh-maintenance"), calls.index("start arx.service"))
         self.assertEqual(self.state(), "active")
         self.assertFalse(os.path.exists(self.mark))
+
+    def test_a_refused_removal_restarts_nothing(self):
+        """Relevo de cuentas 0.1.2: el prerm se niega a quitar Arx sin permiso y dpkg llama a «postinst abort-remove».
+        Reiniciaba arx-gate (refresh-maintenance): un reinicio sin explicación y el gate sin contestar unos segundos."""
+        for arg in ("abort-remove", "abort-deconfigure"):
+            r = self.run_script("postinst", arg)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertNotIn("arx service refresh-maintenance", self.calls(), arg)
 
     def test_a_pending_auto_restart_counts_as_running(self):
         self.state("activating")

@@ -83,14 +83,23 @@ export const bodies = {
 
 export const wrapFor = (pub) => ({ [pub]: { eph: "cd".repeat(32), key: "ef".repeat(48) } });
 
-// 0.1.2 (02-H12): lo que publicaría la autoridad (un cubo): el índice con `buckets` y la página con el panel de cada caso
-export function publishPanels(env, panels, at = NOW) {
-  const index = { delegation: {}, panels: { payload: b64encode(new TextEncoder().encode(JSON.stringify({ buckets: 1 }))),
-    sig: "00" } };
-  const page = { ctx: "arx-panels-page-v1", bucket: 0, buckets: 1,
-    panels: Object.entries(panels).map(([caseId, nodes]) => ({ case_id: caseId, panel: nodes.map((n) => ({ node: n })) })) };
+// 0.1.2 (02-H12): lo que publicaría la autoridad (un cubo): el índice con `buckets` y la página con el panel de cada caso.
+// 0.1.2 · lim-confianza (L3-3): el índice va firmado de verdad por la llave de la autoridad (NAS_PUBKEY del entorno; si
+// no hay, una de prueba que pasa a serlo) con el sha256 de la página, como lo firma authority.py: el relevo lo comprueba.
+export async function publishPanels(env, panels, at = NOW) {
+  if (!env._nas) {
+    env._nas = await keypair();
+    if (!env.NAS_PUBKEY) env.NAS_PUBKEY = env._nas.pub;
+  }
+  const nas = env.NAS_PUBKEY === env._nas.pub ? env._nas : null;
+  const page = JSON.stringify({ ctx: "arx-panels-page-v1", bucket: 0, buckets: 1,
+    panels: Object.entries(panels).map(([caseId, nodes]) => ({ case_id: caseId, panel: nodes.map((n) => ({ node: n })) })) });
+  const body = { ctx: "arx-panels-v1", kind: "network-panels", net: env.NET, serial: at, buckets: 1,
+    pages: [hex(new Uint8Array(createHash("sha256").update(page).digest()))] };
+  const index = { delegation: {}, panels: nas ? await seal(body, nas) : { payload: b64encode(new TextEncoder().encode(
+    JSON.stringify(body))), sig: "00".repeat(64) } };
   const put = env.DB.db.prepare("INSERT INTO published (name, body, sha256, at, rx_at) VALUES (?, ?, 'x', ?, ?) " +
     "ON CONFLICT(name) DO UPDATE SET body = excluded.body, at = excluded.at");
   put.run("network-panels.json", JSON.stringify(index), at, at);
-  put.run("network-panels-1.json", JSON.stringify(page), at, at);
+  put.run("network-panels-1.json", page, at, at);
 }

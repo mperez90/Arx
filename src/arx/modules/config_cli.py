@@ -49,6 +49,15 @@ def _schema() -> dict[str, dict]:
     s: dict[str, dict] = {
         "observe_only": {"type": "bool", "default": False, "harden": [False],
                          "doc": tr("test mode: nothing automatic at all, not even what is unequivocal")},
+        # 0.1.2 (01-M2): lo que afloja pedido desde Telegram o la consola, ¿se confirma por otro camino (confirm) o
+        # basta el código del canal (code, lo de antes)? Volver a «code» afloja: pide una cuenta
+        "accounts.require_key": {"type": "bool", "default": False, "harden": [True],
+                                 "doc": tr("what is critical needs the signature of a key for every account (an account "
+                                           "without a key then does nothing critical; on for a new install)")},
+        "channels.loosen": {"type": "choice", "choices": ["confirm", "code"], "default": "confirm",
+                            "harden": ["confirm"],
+                            "doc": tr("what loosens, asked from Telegram or the console: confirmed from somewhere else "
+                                      "(confirm) or done with the channel's code alone (code)")},
         "autonomy.mode": {"type": "choice", "choices": ["autonomous", "assisted"], "default": "autonomous",
                           "harden": ["autonomous"],
                           "doc": tr("a confirmed intrusion: contained at once (autonomous) or after asking you (assisted)")},
@@ -142,6 +151,22 @@ def _schema() -> dict[str, dict]:
                              "doc": tr("at most this many incident queries to the model a day")},
         "log_keep_files": {"type": "int", "min": 1, "max": 240, "default": _d("logchain", "ROTATE_KEEP", 12),
                            "doc": tr("set-aside incident log files kept (the log rotates itself, sealed)")},
+        "log_keep_compact_mb": {"type": "int", "min": 0, "max": 65536,   # 0.1.2 · lim-confianza (L3-7)
+                                "default": _d("logchain", "COMPACT_KEEP_BYTES", 256 << 20) // (1 << 20),
+                                "doc": tr("MiB of compacted incident log files kept (the serious incidents of old "
+                                          "files); 0 removes old files whole, as before 0.1.2")},
+        "protect.tpm_strict": {"type": "bool", "default": False, "harden": [True],   # tercera revisión de L3 (T1)
+                               "doc": tr("the kernel denies the TPM to whatever is neither Arx nor a known TPM user "
+                                         "(systemd, crypttab, tpm2-abrmd…); off, it is only warned (arx doctor lists "
+                                         "the other TPM users here)")},
+        "pkgseal.snapshot": {"type": "bool", "default": False,   # revisión de L3 (R9): opción explícita (privacidad)
+                             "doc": tr("check package versions that no signed index keeps any more against the "
+                                       "distribution's archives (snapshot.debian.org, Launchpad, snapshot.ubuntu.com); "
+                                       "those services learn which versions this server runs")},
+        "log.public_anchor": {"type": "bool", "default": True, "harden": [True],   # 0.1.2 · lim-confianza (L3-2)
+                              "doc": tr("anchor the public key of the incident log's seal off this server, at the Arx "
+                                        "network relay (only hashes leave; whoever takes this server later cannot "
+                                        "rewrite what was certified)")},
         "llm_min_interval_s": {"type": "int", "min": 0, "max": 3600, "default": _d("guard", "LLM_MIN_INTERVAL_S", 300),
                                "doc": tr("what is new within this many seconds goes to the model in one query")},
         "llm_lock_min_confidence": {"type": "int", "min": 0, "max": 100,
@@ -305,10 +330,11 @@ def _hardens(spec: dict, new) -> bool:
     return new in (spec.get("harden") or [])
 
 
-def _word_ok(cfg: dict) -> bool:
-    """rc14: una cuenta con «configure», su clave y su código (sin cuentas todavía, la palabra de siempre)."""
+def _word_ok(cfg: dict, key: str = "", value=None) -> bool:
+    """rc14: una cuenta con «configure», su clave y su código (sin cuentas todavía, la palabra de siempre). Verificación
+    S5/C7: la acción nombra la clave y el valor; el gate solo da por buena la configuración que cambia eso."""
     from arx import accounts
-    return accounts.authorize("configure", "config") is not None
+    return accounts.authorize("configure", f"config set {key} {_show(value)}" if key else "config") is not None
 
 
 def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bool, str]:
@@ -329,7 +355,13 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
     old, present = _get(cfg, key)
     if present and old == new and raw is not None:
         return True, tr("{key} was already {v}", key=key, v=_show(new))
-    if not _hardens(spec, new) and not (word_ok or (lambda: _word_ok(cfg)))():
+    if key == "accounts.require_key" and new is True:
+        from arx import accounts
+        if (names := accounts.keyless()):
+            # verificación O-N2: activarlo con cuentas críticas sin llave las dejaba fuera de lo crítico
+            return False, tr("accounts.require_key cannot be turned on while {names} have no key: each of them first:  "
+                             "sudo arx account key add", names=", ".join(names))
+    if not _hardens(spec, new) and not (word_ok or (lambda: _word_ok(cfg, key, new)))():
         return False, tr("nothing was changed")
     cfg = config.load_config()   # tras la palabra: otro pudo cambiarla mientras tanto
     if raw is None:

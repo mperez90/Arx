@@ -342,8 +342,8 @@ def stat_proc_exe(pid: int) -> os.stat_result | None:
 
 
 # ── abrir sin llegar nunca al demonio de un FUSE que no es de fiar (revisión L4, A1) ─────────────────────────────────
-# `risky(ruta)` mira el TEXTO de la ruta: un enlace simbólico del usuario (o un enlace mágico de /proc) hacia su FUSE
-# pasa sin verse, y el `open` que lo sigue ya pregunta al demonio. `safe_open` resuelve tramo a tramo como el núcleo, pero
+# `risky(ruta)` mira el TEXTO de la ruta; para los enlaces (simbólicos del usuario o mágicos de /proc) está
+# `safe_open`, que resuelve tramo a tramo como el núcleo, pero
 # mirando el montaje de cada directorio (por su mnt_id, sin preguntar) ANTES de buscar dentro de él y el de cada tramo
 # antes de su `fstat`: un enlace simbólico se lee (readlink de un enlace no pregunta al demonio de su destino) y se sigue
 # a mano; un enlace mágico (/proc/<pid>/exe, /proc/<pid>/fd/N) se abre con O_PATH (no pregunta) y se mira su montaje.
@@ -617,8 +617,7 @@ def findings(now: float | None = None) -> list[dict]:
             continue
         out.append({"sev": "med", "kind": "fuse_user_mount", "item": m["point"],
                     "detail": tr("the account with uid {uid} mounted a FUSE filesystem ({fstype}) at {point} that root "
-                                 "can enter (allow_other): Arx does not read or trust what it serves", uid=owner_of(m),
-                                 fstype=m["fstype"], point=m["point"]),
+                                 "can enter (allow_other)", uid=owner_of(m), fstype=m["fstype"], point=m["point"]),
                     "why": tr("whoever serves a FUSE filesystem chooses what root sees there (owners, contents) and can "
                               "leave a reader waiting forever"),
                     "target": {"path": m["point"], "fstype": m["fstype"], "uid": owner_of(m), "source": m["source"],

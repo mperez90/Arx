@@ -13,6 +13,7 @@ import shutil
 import stat
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -594,18 +595,31 @@ class Keys(Base):
             t.join()
         self.assertEqual(len({k for _, k in got}), 1)
 
+    def _tpm(self, fail_create=None):
+        """Fusión con L3: tpmseal habla con el TPM él mismo (ya no con systemd-creds): un TPM de mentira con su
+        criptografía (tests/_tpm2fake.py). `fail_create`: mientras devuelva True, TPM2_Create falla."""
+        import contextlib
+        import struct
+        from _tpm2fake import FakeTPM2
+        fake = FakeTPM2()
+
+        def raw(_t, cmd):
+            if fail_create is not None and fail_create() and struct.unpack(">I", cmd[6:10])[0] == tpmseal.CC_CREATE:
+                return struct.pack(">HII", tpmseal.TPM_ST_NO_SESSIONS, 10, 0x101)
+            return fake.raw(cmd)
+        st = contextlib.ExitStack()
+        st.enter_context(mock.patch.object(tpmseal, "TEST_DEVICE", "/dev/fake-tpmrm0"))
+        st.enter_context(mock.patch.object(tpmseal._Tpm, "__enter__", lambda t: t))
+        st.enter_context(mock.patch.object(tpmseal._Tpm, "_raw", raw))
+        return st
+
     def test_r5_tpm_sealing_when_available(self):
-        fake = os.path.join(self.tmp, "systemd-creds")
-        with open(fake, "w") as f:
-            f.write("#!/bin/sh\ncase \"$1\" in has-tpm2) exit 0;; encrypt) printf 'TPM:'; base64;; "
-                    "decrypt) sed 's/^TPM://' | base64 -d;; esac\n")
-        os.chmod(fake, 0o755)
-        with mock.patch.dict(os.environ, {"ARX_SYSTEMD_CREDS": fake}):
+        with self._tpm():
             tpmseal._state["available"] = None
             self.assertTrue(tpmseal.available())
             kid, k = ce.current_key()
             raw = open(ce._keys_path(), "rb").read()
-            self.assertTrue(raw.startswith(b"arx-sealed-v1 tpm2\n"))
+            self.assertTrue(raw.startswith(b"arx-sealed-v2 tpm2\n"))
             self.assertNotIn(k.hex().encode(), raw)
             self.assertEqual(ce.key_for(kid), k)
         tpmseal._state["available"] = False
@@ -613,13 +627,8 @@ class Keys(Base):
 
     def test_t1_the_sealed_keyring_never_downgrades(self):
         """PoC T1: un fallo pasajero del TPM no deja el llavero en claro: se queda el sellado y no hay llave nueva."""
-        fake = os.path.join(self.tmp, "systemd-creds")
         flag = os.path.join(self.tmp, "tpm-broken")
-        with open(fake, "w") as f:
-            f.write(f"#!/bin/sh\ncase \"$1\" in has-tpm2) exit 0;; encrypt) [ -e {flag} ] && exit 1; printf 'TPM:'; "
-                    "base64;; decrypt) sed 's/^TPM://' | base64 -d;; esac\n")
-        os.chmod(fake, 0o755)
-        with mock.patch.dict(os.environ, {"ARX_SYSTEMD_CREDS": fake}):
+        with self._tpm(fail_create=lambda: os.path.exists(flag)):
             tpmseal._state["available"] = None
             self.plant()
             kid0 = ce.keyring()["current"]
@@ -627,17 +636,13 @@ class Keys(Base):
             open(flag, "w").close()
             self.assertIsNone(ce._new_key())
             self.assertEqual((ce.keyring()["mode"], ce.keyring()["current"]), ("tpm2", kid0))
-            self.assertTrue(open(ce._keys_path(), "rb").read().startswith(b"arx-sealed-v1 tpm2"))
+            self.assertTrue(open(ce._keys_path(), "rb").read().startswith(b"arx-sealed-v2 tpm2"))
         tpmseal._state["available"] = None
 
     def test_t1_plain_key_with_a_tpm_is_reported(self):
         self.plant()
-        fake = os.path.join(self.tmp, "systemd-creds")
-        with open(fake, "w") as f:
-            f.write("#!/bin/sh\ncase \"$1\" in has-tpm2) exit 0;; esac\nexit 1\n")
-        os.chmod(fake, 0o755)
         ce._tpm_memo["at"] = 0.0
-        with mock.patch.dict(os.environ, {"ARX_SYSTEMD_CREDS": fake}):
+        with self._tpm():
             tpmseal._state["available"] = None
             kinds = [f["fp_key"] for f in ce.findings(now=self.now)]
         tpmseal._state["available"] = None
@@ -962,14 +967,21 @@ class Final(Base):
         ops, t = self.ops, time.time()
         ops._add_window(4242, t - 100, None, guard=True)   # el guardián anterior: latió por última vez a t - 60 y murió
         ops._beat_window(4242, t - 60)
-        with mock.patch.object(ops, "BEAT_S", 0.2):
+        beaten = threading.Event()
+        real_beat = ops._beat_window
+
+        def beat(pid, at):
+            real_beat(pid, at)
+            beaten.set()
+        with mock.patch.object(ops, "BEAT_S", 0.2), mock.patch.object(ops, "_beat_window", beat):
             stop = ops.serve(lambda op, a: (0, []), _stop_for_tests=True)
             self.addCleanup(stop)
             w = [x for x in ops._read()["windows"] if x["pid"] == 4242][0]
             self.assertEqual(w["to"], t - 60)
             self.assertTrue(ops.own(4242, t - 70))
             self.assertFalse(ops.own(4242, t - 30))          # su pid, ya muerto, en manos de otro: no es de Arx
-            time.sleep(1.0)
+            # el latido lo da su hilo: se espera a que lo dé (no un tiempo fijo, que con la máquina cargada no basta)
+            self.assertTrue(beaten.wait(30))
             me = [x for x in ops._read()["windows"] if x["pid"] == os.getpid() and x.get("guard")][0]
             self.assertGreater(me["beat"], me["from"])       # el de ahora late
 

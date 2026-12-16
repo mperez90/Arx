@@ -359,6 +359,12 @@ def _await_authors(found: list[dict], sealed: dict) -> None:
     _wake_in("author", wait)
 
 
+def _proposal_change(path: str, group: str, before, after, added, removed) -> bool:
+    """Decisión 0.1.2: el cambio de la línea de arranque que dejó una propuesta aprobada (lockdown=integrity), una vez."""
+    from arx.modules import bootlock
+    return bootlock.expected_boot_change(path, group, before, after, added, removed)
+
+
 def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
     """Ficheros críticos contra la base sellada, fichero a fichero (B77).
 
@@ -432,13 +438,16 @@ def _integrity_drift(base: dict, include_suid: bool) -> list[dict]:
     found, adopt = integrity.drift(files, now_files, own, vault_read=response.vault_copy,
                                    skip=skip | skip_legacy, writers=sensors.authors_of,
                                    package_wrote=_package_wrote, package_enabled=_package_enabled,
-                                   package_content=_package_content)
+                                   package_content=_package_content, expected=_proposal_change)
+    from arx.modules import bootlock
+    _quietly(bootlock.settle, None)   # lo esperado de la propuesta vale para esta comparación, no para siempre
     _quietly(lambda: _await_authors(found, files), None)
     if adopt:
         baseline.adopt_integrity_files(adopt)
         files.update(adopt)
         for path, st in adopt.items():
-            response.record({"kind": "package_update_adopted" if st.get("by_package") else "own_artifact_adopted",
+            response.record({"kind": "package_update_adopted" if st.get("by_package") else
+                             "proposal_change_adopted" if st.get("by_proposal") else "own_artifact_adopted",
                              "detail": path})
     findings += burst.coalesce(found)  # los cambios seguidos de un mismo fichero son UN incidente (rc4)
     known_suid = (base.get("sets") or {}).get("suid_binaries")
@@ -1437,8 +1446,10 @@ _protect_cfg: list = [None]   # la configuración con la que arrancó el guardi�
 
 
 def _selfprotect_keep() -> list[dict]:
-    from arx.modules import selfprotect
-    return selfprotect.keep_dropin(_protect_cfg[0]) if _protect_cfg[0] is not None else []
+    from arx.modules import dnsearly, selfprotect
+    out = selfprotect.keep_dropin(_protect_cfg[0]) if _protect_cfg[0] is not None else []
+    # 0.1.2: el vigía del DNS desde el arranque (otro proceso): quien intentó pararlo, o si dejó de escribir
+    return out + _quietly(dnsearly.findings, [])
 
 
 _vulns_running = threading.Event()
@@ -1563,6 +1574,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += vitals.take_findings()   # la salud del guardián: disco, sensores, detectores, estado corrupto
     findings += hangguard.take_findings()   # 0.1.2 · límites (L4-8): un hilo colgado en el núcleo, dónde y qué se hizo
     findings += _quietly(fusefence.findings, [])   # L4-7: un FUSE de usuario con allow_other que root podría leer
+    from arx.modules import bootlock   # decisión 0.1.2: con lockdown aprobado, un módulo sin firma antes de reiniciar
+    findings += _quietly(bootlock.findings, [])
     sets = base.get("sets") or {}  # uid 0 cuesta un 0,002 %: cada barrido, sin depender de los eventos (RV de Q)
     uid0 = _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), None)
     findings += uid0 or []
@@ -1579,6 +1592,12 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += _quietly(lambda: sensors.audit_rules_check(
         lambda: [c["path"] for c in canaries._load().get("canaries", [])]), [])
     findings += _quietly(lambda: vaccines.findings(known=sets.get("intel_allow") or ()), [])
+    from arx.modules import pkgseal   # 0.1.2 · lim-confianza (L3-1, L3-4): manifiestos y llaves de los repositorios
+    findings += _quietly(lambda: pkgseal.findings(known=sets.get("pkg_trust") or ()), [])
+    from arx.modules import trusttime   # L3-4: un reloj por detrás de una hora firmada ya vista
+    findings += _quietly(trusttime.findings, [])
+    from arx import relsig   # revisión A5: las llaves del mantenedor, fijadas; cambiadas sin rotación firmada
+    findings += _quietly(relsig.findings, [])
     findings += _quietly(lambda: profile.sweep(enforce=enforce, cfg=cfg), [])
     findings += _quietly(lambda: flood.sweep(bool(protect), cfg), [])   # B1: inundaciones (inequívoco: sin --enforce)
     _quietly(lambda: _gate_admins(None), None)   # B2: quién administra (el modo del gate, del disco: cambia en marcha)
@@ -2910,7 +2929,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         print(tr("⚠ Baseline from an earlier version: executables are not watched until you "
                  "re-learn.\n  (arx learn several times and then arx learn --seal)"))
 
-    # best-effort: refresca la caché; nunca bloquea el arranque (fallar-abierto). Con el disco lleno escribir la caché
+    # best-effort: refresca la caché; nunca bloquea el arranque. Con el disco lleno escribir la caché
     # lanza (escritura estricta, 0.1.2): el arranque sigue, sin un bucle de reinicios
     _quietly(lic.validate, None)
     _quietly(_publish_console_tier, False)
@@ -3022,6 +3041,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _protect_cfg[0] = cfg
         _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record).install()
                  if selfprotect.settings(cfg)["enabled"] else None, None)
+        if response._is_linux_root():   # verificación de 0c8abc4: el relevo de los secretos al gate que vuelve, en segundos
+            _quietly(selfprotect.start_secrets_relay, None)
     if not once:
         _gate_admins_bg[0] = True            # 04-M6: quién administra (para el gate), en su hilo, no en el del barrido
         sensors.defer_window_writes(True)    # 04-B4: las ventanas de autenticación, a disco cada minuto como mucho
@@ -3061,6 +3082,13 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 _spawn(vaccines.update_safely, "arx-vaccines")          # la capa rápida no espera a la red
             if not once and _quietly(lambda: peers.due(cfg_now), False):   # rc11: red por pares
                 _spawn(peers.participate_safely, "arx-peers", cfg)
+            if not once and response._is_linux_root():   # 0.1.2 · lim-confianza (L3-1): manifiestos contra lo firmado
+                from arx.modules import pkgseal
+                if _quietly(pkgseal.due, False):
+                    _spawn(pkgseal.update_safely, "arx-pkgseal")
+                from arx.modules import extanchor   # L3-2: la pública del sello del registro, fuera desde el minuto 1
+                if _quietly(lambda: extanchor.due(cfg_now), False):
+                    _spawn(extanchor.publish_safely, "arx-extanchor")
             if not once and _quietly(lambda: _canary_echo_due(cfg_now), False):   # 0.1.2 · canarios: el eco externo
                 from arx.modules import canaryecho
                 _spawn(canaryecho.sync_safely, "arx-canary-echo", cfg_now)
@@ -3096,6 +3124,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                 _quietly(lambda: repokeys.upkeep_due(record=response.record), [])
             _quietly(lambda: _ai_notices(cfg), None)
             _quietly(lambda: _ai_health_notices(cfg_now), None)   # B106: proveedor caído o de vuelta
+            from arx.modules import confirm   # 0.1.2 (decisión a): aflojar desde un canal es pedir; se dice una vez
+            _quietly(lambda: confirm.upgrade_notice(cfg_now), None)
             full = _needs_full(woken, last_full)
             if full:
                 last_full = time.monotonic()
@@ -3165,7 +3195,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                     fleet.report(fresh)
                     reported.update((f.get("kind"), f.get("detail")) for f in fresh)
             except Exception:
-                pass  # la consola nunca bloquea la defensa local (falla-abierto)
+                pass  # la consola nunca bloquea la defensa local
         if once:
             break
         _note_sweep_cost(_cpu_now() - cpu0, woken)

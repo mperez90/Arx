@@ -106,7 +106,7 @@ jobs:
         run: sudo bash lab/ai-lab.sh
       - name: Lab del testigo (latido firmado, registro sellado, SIGSTOP, parada sin anunciar; testigo HTTPS local)
         run: sudo bash lab/witness-lab.sh
-      - name: Lab del gate (fanotify de permiso solo en zonas escribibles; fallo abierto; 20 arranques sin cuelgue)
+      - name: Lab del gate (fanotify de permiso solo en zonas escribibles; gate congelado o muerto; 20 arranques sin cuelgue)
         run: sudo bash lab/gate-lab.sh
       - name: Labs de límites 0.1.2 (un FUSE de usuario que no contesta; mover sin copiar lo que no cabe en el vault)
         run: |
@@ -226,8 +226,12 @@ jobs:
             python3 packaging/pgp.py dearmor packaging/arx-archive-keyring.asc "$RUNNER_TEMP/keyring.gpg"
             gpgv --keyring "$RUNNER_TEMP/keyring.gpg" signed/SHA256SUMS.asc signed/SHA256SUMS
             (cd signed && sha256sum -c SHA256SUMS)
-            cmp dist/arx_all.deb signed/arx_all.deb && cmp dist/arx.pyz signed/arx.pyz
-            cp signed/arx.noarch.rpm signed/install.sh signed/SHA256SUMS signed/SHA256SUMS.asc dist/
+            cmp dist/arx.pyz signed/arx.pyz
+            # L3-4: el .deb publicado puede llevar la declaración del mantenedor (_arx-release): mismos miembros que el
+            # que construyó la CI, y es ese el que se publica
+            python3 -c "import sys; sys.path.insert(0, 'src'); from arx import relsig; \
+              sys.exit(relsig.deb_digest('dist/arx_all.deb') != relsig.deb_digest('signed/arx_all.deb'))"
+            cp signed/arx_all.deb signed/arx.noarch.rpm signed/install.sh signed/SHA256SUMS signed/SHA256SUMS.asc dist/
           else
             cp packaging/install.sh dist/
             (cd dist && sha256sum arx_all.deb arx.noarch.rpm arx.pyz install.sh > SHA256SUMS)
@@ -437,6 +441,40 @@ jobs:
           python3 packaging/pgp.py ci-signers "$RUNNER_TEMP/throwaway.asc" >> "$GITHUB_ENV"
           echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
           echo "ARX_REPO_KEYRING=$RUNNER_TEMP/throwaway.asc" >> "$GITHUB_ENV"
+      - name: Maintainer's release statement, signed off GitHub (L3-4; required once a release ships a maintainer key)
+        # La declaración (release.json y su firma: ssh-keygen -Y sign con la llave FIDO2 del mantenedor) va en el mensaje
+        # de la etiqueta anotada que crea el mantenedor tras construir en su máquina (release-statement.py tag-message).
+        # Se comprueba con las llaves de la versión ESTABLE ANTERIOR (cambiar las del tag no autoriza nada sin una rotación
+        # firmada por una vigente) y contra lo que esta CI construyó; se mete en el .deb (_arx-release) y se publica en
+        # Pages para los clientes rpm. Cada Arx con una llave de mantenedor la exige al actualizarse.
+        if: steps.kind.outputs.publish == 'true'
+        run: |
+          set -euo pipefail
+          git fetch --tags --force --quiet origin
+          prev=$(python3 packaging/release-statement.py previous-tag "$GITHUB_REF_NAME")
+          : > "$RUNNER_TEMP/maintainers.prev"
+          [ -n "$prev" ] && git show "$prev:packaging/maintainers.allowed" > "$RUNNER_TEMP/maintainers.prev" 2>/dev/null || true
+          if ! grep -qE '^(sk-|ssh-|ecdsa-)' "$RUNNER_TEMP/maintainers.prev"; then
+            echo "no maintainer key in $prev: the statement is not required yet (L3-4)"; exit 0
+          fi
+          mkdir -p "$RUNNER_TEMP/stmt"
+          git for-each-ref "refs/tags/$GITHUB_REF_NAME" --format='%(contents)' > "$RUNNER_TEMP/stmt/tag.txt"
+          python3 packaging/release-statement.py from-tag "$RUNNER_TEMP/stmt/tag.txt" "$RUNNER_TEMP/stmt" || {
+            echo "::error::the tag carries no release statement signed by the maintainer"; exit 1; }
+          # revisión A5: la rotación va también en el paquete (packaging/maintainers.allowed.sig, en el commit): cada Arx
+          # instalado solo cambia las llaves que fijó si la trae firmada por una de ellas
+          rot="$RUNNER_TEMP/stmt/maintainers.allowed.sig"
+          [ -f packaging/maintainers.allowed.sig ] && rot=packaging/maintainers.allowed.sig
+          python3 packaging/release-statement.py verify --statement "$RUNNER_TEMP/stmt/release.json" \
+            --sig "$RUNNER_TEMP/stmt/release.json.sig" --maintainers "$RUNNER_TEMP/maintainers.prev" \
+            --current-maintainers packaging/maintainers.allowed --rotation-sig "$rot" \
+            --version "${GITHUB_REF_NAME#v}" dist/arx_all.deb dist/arx.noarch.rpm dist/arx.pyz packaging/install.sh
+          python3 packaging/release-statement.py embed --statement "$RUNNER_TEMP/stmt/release.json" \
+            --sig "$RUNNER_TEMP/stmt/release.json.sig" dist/arx_all.deb
+          mkdir -p "$RUNNER_TEMP/releases"
+          cp "$RUNNER_TEMP/stmt/release.json" "$RUNNER_TEMP/releases/${GITHUB_REF_NAME#v}.json"
+          cp "$RUNNER_TEMP/stmt/release.json.sig" "$RUNNER_TEMP/releases/${GITHUB_REF_NAME#v}.json.sig"
+          echo "ARX_STATEMENTS=$RUNNER_TEMP/releases" >> "$GITHUB_ENV"
       - name: Build, sign and verify (packaging/build-repos.sh checks its own signatures)
         run: |
           ARX_REPO_URL="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}" \
@@ -444,6 +482,7 @@ jobs:
           printf '%s\n' '<!doctype html><meta charset="utf-8"><title>Arx packages</title>' \
             '<p>Signed APT and dnf repositories of Arx. Instructions: the manual, section 3.2.</p>' > site/index.html
           python3 packaging/pgp.py show site/arx-archive-keyring.asc | tee site/FINGERPRINT.txt
+          if [ -n "${ARX_STATEMENTS:-}" ]; then mkdir -p site/releases && cp "$ARX_STATEMENTS"/* site/releases/; fi
       - name: The signed .rpm verifies with rpm 4.16 (EL9, the oldest rpm Arx supports)
         # el rpm del runner (6.x) ve firmas que rpm 4.16 no ve: lo que cuenta es el de los clientes (revisión 0.1.2)
         run: |

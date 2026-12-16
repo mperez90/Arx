@@ -49,6 +49,10 @@ except ImportError:  # pragma: no cover
     fcntl = None
 
 DEFAULT_PORT = 8445
+# Tercera revisión de L3 (T3): lo que este testigo sabe hacer y el servidor necesita saber. «kd2»: verificar la llave
+# del registro con la derivación v2 (0.1.2, sin la cabeza); un servidor no pasa a ella hasta que TODOS sus testigos la
+# anuncian (uno ≤ 0.1.1.1 no la anuncia y daría por falsificada cada línea)
+CAPS = ("kd2",)
 SILENT_FACTOR = 3
 MIN_SILENT_S = 150
 RESTART_GRACE_S = 180
@@ -67,6 +71,7 @@ CONSOLE_RESULTS_MAX = 50
 CONSOLE_ACTION_TTL_S = 600      # lo que un host no recogió en 10 min caduca (el código ya no valdría)
 PAIR_TTL_S = 900
 PAIR_FAILS = 10                 # códigos equivocados por IP en 10 minutos
+SKELETON_PAGE_MAX = 2000        # revisión C1: certificados por página del esqueleto (sin tope en total)
 MAX_CONCURRENT = 32
 CONN_TIMEOUT_S = 15
 MONITOR_EVERY_S = 10
@@ -148,6 +153,29 @@ def _take_code(base: Path, code: str, now: float) -> bool:
 
 
 # ── el testigo ───────────────────────────────────────────────────────────────
+SOON_S = 10                 # con la pantalla abierta, cada cuánto vuelve el servidor (soon_hint)
+SCREEN_ACTIVE_S = 120       # la pantalla refresca cada 15 s: dos minutos sin nada es que nadie mira
+
+
+def _auth_went_back(old, new) -> bool:
+    """¿El resumen del verificador del gate bajó de un arranque al siguiente?"""
+    if not (isinstance(old, dict) and isinstance(new, dict)):
+        return False
+    if old.get("governs") and not new.get("governs"):
+        return True
+    for k in ("counters", "sk"):
+        a, b = old.get(k) or {}, new.get(k) or {}
+        if not (isinstance(a, dict) and isinstance(b, dict)):
+            continue
+        for name, v in a.items():
+            try:
+                if int(b.get(name, -1)) < int(v):
+                    return True
+            except (TypeError, ValueError):
+                continue
+    return False
+
+
 def _lines_from(path, start: int = 0):
     """(línea sin salto, offset tras ella) desde `start`, sin cargar el fichero."""
     with open(path, "rb") as f:
@@ -159,6 +187,9 @@ def _lines_from(path, start: int = 0):
 
 
 class Witness:
+    anchor_fetch = None   # L3-2: quién pregunta al relevo por el ancla de una cadena (las pruebas lo sustituyen)
+    node_fetch = None     # revisión A6: y por las cadenas que registró la llave de red de un nodo
+
     def __init__(self, base: Path | None = None, notify_fn=None, now_fn=None, quiet: bool = False):
         self.base = base or base_dir()
         (self.base / "agents").mkdir(parents=True, exist_ok=True)
@@ -168,6 +199,7 @@ class Witness:
         self.quiet = quiet
         self.agents = self._load()
         self._fails: dict[str, list[float]] = {}
+        self._screen_at = 0.0          # la última petición con sesión en la pantalla (soon_hint)
         c = config.read_json(self.base / "console.json", {})
         self.console = c if isinstance(c, dict) and c.get("enabled") else None
 
@@ -219,6 +251,12 @@ class Witness:
 
     # emparejar
     def pair(self, body: dict, ip: str = "?") -> tuple[int, dict]:
+        status, out = self._pair(body, ip)
+        if isinstance(out, dict):
+            out["caps"] = list(CAPS)
+        return status, out
+
+    def _pair(self, body: dict, ip: str = "?") -> tuple[int, dict]:
         now = self.now()
         fails = [t for t in self._fails.get(ip, []) if now - t < 600]
         if len(fails) >= PAIR_FAILS:
@@ -240,6 +278,21 @@ class Witness:
         if not proved:
             self._fails[ip] = fails + [now]
             return 403, {"ok": False, "error": "no proof of key"}
+        node = body.get("node")
+        if node is not None:
+            # revisión A6: el emparejamiento lo firma también la llave de red del nodo (la del relevo): así el testigo
+            # pregunta al relevo por TODAS las cadenas de ese nodo y por sus puntos de control
+            pubh = body.get("public") if isinstance(body.get("public"), dict) else {}
+            try:
+                node_ok = _hex(node, 64) and _hex(body.get("node_sig"), 128) and ed25519.verify(
+                    bytes.fromhex(node), witness.pair_node_message(body.get("code") or "", pub, pubh.get("id"),
+                                                                   pubh.get("pk0")),
+                    bytes.fromhex(body["node_sig"]))
+            except (ValueError, TypeError):
+                node_ok = False
+            if not node_ok:
+                self._fails[ip] = fails + [now]
+                return 403, {"ok": False, "error": "no proof of node key"}
         if not _take_code(self.base, str(body.get("code") or ""), now):
             self._fails[ip] = fails + [now]
             return 403, {"ok": False, "error": tr("unknown or expired pairing code")}
@@ -258,6 +311,12 @@ class Witness:
             interval = max(15, min(600, int(body.get("interval") or 60)))
         except (TypeError, ValueError):
             interval = 60
+        public = self._public_history(body)   # 0.1.2 · lim-confianza (L3-2)
+        if public and isinstance(body.get("cert_last"), dict) and isinstance(body["cert_last"].get("next"), str):
+            # revisión C1: los certificados que lleguen en los latidos los firma la pública que anunció el último del
+            # esqueleto (el esqueleto, por páginas, demuestra que se llega a él desde pk0)
+            chain["pk"] = body["cert_last"]["next"]
+            chain["pk0"] = public["pk0"]
         with self.lock:
             old = self.agents.get(aid)
             a = {"id": aid, "pub": pub, "host": host[:128], "paired": _iso(now), "interval": interval,
@@ -267,15 +326,137 @@ class Witness:
                 a["copy_lines"] = old.get("copy_lines", 0)
             if self.console is not None:
                 a["console"] = True
+            if public:
+                a["public"] = public
             self.agents[aid] = a
             self._save()
             self.alert(a, "med", None, tr("now under this witness (paired{again})",
                                           again=tr(" again") if old else ""))
+            if public and not public.get("ok"):
+                self.alert(a, "crit", "public_history", tr("its incident log before this pairing does not match the "
+                                                           "public seal it started with: that history was rewritten "
+                                                           "({why})", why=printable(str(public.get("why")))[:160]))
+            elif public and public.get("published") is False:
+                self.alert(a, "crit", "public_anchor", tr("the public key of its incident log is not the one the Arx "
+                                                          "network relay received when the log started: the log was "
+                                                          "replaced before this pairing"))
+            if public and public.get("replaced"):
+                self.alert(a, "crit", "chain_replaced", tr("this server's network key registered {n} other incident "
+                                                           "log(s) before this one: its log was replaced (deleted and "
+                                                           "started over) before this pairing",
+                                                           n=len(public["replaced"])))
+            old_chain = ((old or {}).get("chain") or {}).get("id")
+            if old and old_chain and chain.get("id") and old_chain != chain["id"]:
+                self.alert(a, "crit", "repair_other_chain", tr("paired again with ANOTHER incident log chain than the "
+                                                               "one this witness already watched: the log was replaced"))
+            if public and public.get("ok") and not public.get("complete"):
+                self.event(a, tr("checking the incident log history before this pairing: {n} of {t} certificates",
+                                 n=public.get("checked_n", 0), t=public.get("total", 0)))
         return 200, {"ok": True, "agent": aid, "witness": os.uname().nodename if hasattr(os, "uname") else "witness",
                      **({"console": True} if self.console is not None else {})}
 
+    def _public_history(self, body: dict) -> dict | None:
+        """L3-2 y revisión C1/A6: lo anterior a emparejarse. Con la pública inicial del sello público (`public`) y sus
+        certificados de época (`certs`: la primera página; el resto llega en los latidos, sin tope), comprueba que esa
+        historia es la que se firmó entonces, desde el primero; con el relevo de la red de Arx, que la pública es la que
+        recibió él al empezar, que sus puntos de control casan con los certificados y que el registro no está detrás
+        de ellos; y, con la llave de red del nodo, que no registró antes otra cadena. None si no lo trae."""
+        pub, certs = body.get("public"), body.get("certs")
+        if not isinstance(pub, dict) or not _hex(pub.get("id"), 32) or not _hex(pub.get("pk0"), 64):
+            return None
+        certs = certs if isinstance(certs, list) else []
+        try:
+            total = max(len(certs), int(body.get("certs_total") or len(certs)))
+        except (TypeError, ValueError):
+            total = len(certs)
+        anchor = body.get("anchor") if isinstance(body.get("anchor"), dict) else {}
+        head_seq = anchor.get("seq") if isinstance(anchor.get("seq"), int) else None
+        got = self.anchor_fetch(pub["id"]) if self.anchor_fetch else None   # el servicio (serve) pregunta al relevo
+        points = [p for p in (got or {}).get("points") or [] if isinstance(p, dict)] if isinstance(got, dict) else []
+        rep = logchain.verify_skeleton(certs, pub["pk0"], pub["id"], points=points, head_seq=head_seq,
+                                       complete=len(certs) >= total)
+        out = {"id": pub["id"], "pk0": pub["pk0"], "ok": bool(rep.get("ok")), "why": rep.get("why"),
+               "certified_to": rep.get("certified_to"), "from_start": True, "restarts": rep.get("restarts", 0),
+               "checked": _iso(self.now()), "total": total, "checked_n": len(certs),
+               "complete": len(certs) >= total, "skel": rep.get("state"), "matched": rep.get("matched", 0)}
+        if points:
+            out["points"] = points[-500:]
+        last = body.get("cert_last")
+        if out["complete"] and isinstance(last, dict) and certs and certs[-1] != last:
+            out.update(ok=False, why="the last certificate it announced is not the last one of its history")
+        if isinstance(got, dict) and _hex(got.get("pk0"), 64):
+            out["published"] = got["pk0"] == pub["pk0"]
+            out["published_at"] = got.get("rx_at")
+        # revisión de L3 (R7): la llave de red que cuenta es la que el relevo tiene como dueña de la cadena, no la que dice
+        # el servidor; si no coinciden, es otro nodo diciendo que es este
+        node = got.get("node") if isinstance(got, dict) and _hex(got.get("node"), 64) else body.get("node")
+        if isinstance(got, dict) and _hex(got.get("node"), 64) and _hex(body.get("node"), 64) \
+                and got["node"] != body["node"]:
+            out.update(ok=False, why="the Arx network relay has this log under another node key")
+        if _hex(node, 64) and self.node_fetch:
+            listed = self.node_fetch(node)
+            chains = [c for c in (listed or {}).get("chains") or [] if isinstance(c, dict)] \
+                if isinstance(listed, dict) else []
+            mine = next((c for c in chains if c.get("chain") == pub["id"]), None)
+            others = [c.get("chain") for c in chains if c.get("chain") != pub["id"]
+                      and (mine is None or (c.get("rx_at") or 0) <= (mine.get("rx_at") or 0))]
+            out["node"] = node
+            if others:
+                out["replaced"] = others[:20]
+        return out
+
+    def _skeleton_page(self, a: dict, page) -> dict | None:
+        """Revisión C1: una página más del esqueleto de certificados (en el latido), desde donde se quedó la anterior."""
+        pubh = a.get("public") or {}
+        if not isinstance(page, dict) or not pubh or pubh.get("complete") or not pubh.get("ok"):
+            return None
+        certs = page.get("certs")
+        if page.get("from") != pubh.get("checked_n") or not isinstance(certs, list) or not certs \
+                or len(certs) > SKELETON_PAGE_MAX:
+            return {"skel_next": pubh.get("checked_n")}
+        lo, hi = certs[0].get("seq") if isinstance(certs[0], dict) else None, \
+            certs[-1].get("seq") if isinstance(certs[-1], dict) else None
+        pts = [p for p in pubh.get("points") or [] if isinstance(lo, int) and isinstance(hi, int)
+               and lo <= p.get("seq", -1) <= hi]
+        rep = logchain.verify_skeleton(certs, pubh["pk0"], pubh["id"], points=pts, state=pubh.get("skel"),
+                                       complete=int(pubh.get("checked_n") or 0) + len(certs) >= int(pubh.get("total")
+                                                                                                  or 0))
+        pubh["skel"] = rep.get("state")
+        pubh["checked_n"] = int(pubh.get("checked_n") or 0) + len(certs)
+        pubh["certified_to"] = rep.get("certified_to")
+        pubh["matched"] = int(pubh.get("matched") or 0) + rep.get("matched", 0)
+        if not rep.get("ok"):
+            pubh.update(ok=False, why=rep.get("why"))
+            self.alert(a, "crit", "public_history", tr("its incident log before this pairing does not match the "
+                                                       "public seal it started with: that history was rewritten "
+                                                       "({why})", why=printable(str(rep.get("why")))[:160]))
+        elif pubh["checked_n"] >= int(pubh.get("total") or 0):
+            pubh["complete"] = True
+            last_seq = (rep.get("last") or {}).get("seq")
+            if isinstance(last_seq, int) and any(isinstance(p, dict) and isinstance(p.get("seq"), int)
+                                                 and p["seq"] > last_seq for p in pubh.get("points") or []):
+                pubh.update(ok=False, why="the history ends before a checkpoint the Arx network relay already has")
+                self.alert(a, "crit", "public_history", tr("its incident log before this pairing does not match the "
+                                                           "public seal it started with: that history was rewritten "
+                                                           "({why})", why=pubh["why"]))
+            elif (a.get("chain") or {}).get("pk") and (rep.get("last") or {}).get("next") != a["chain"]["pk"]:
+                pubh.update(ok=False, why="the last certificate it announced is not the last one of its history")
+                self.alert(a, "crit", "public_history", tr("its incident log before this pairing does not match the "
+                                                           "public seal it started with: that history was rewritten "
+                                                           "({why})", why=pubh["why"]))
+            else:
+                self.event(a, tr("the incident log history before this pairing checks out: {n} certificates",
+                                 n=pubh["checked_n"]))
+        return {"skel_next": pubh["checked_n"]}
+
     # latido
     def beat(self, body: dict, ip: str | None = None) -> tuple[int, dict]:
+        status, out = self._beat(body, ip)
+        if isinstance(out, dict):
+            out["caps"] = list(CAPS)   # T3: lo que sabe este testigo (el servidor pasa a kd2 cuando todos lo saben)
+        return status, out
+
+    def _beat(self, body: dict, ip: str | None = None) -> tuple[int, dict]:
         aid = body.get("agent")
         with self.lock:
             a = self.agents.get(aid) if _hex(aid, 32) else None
@@ -312,9 +493,12 @@ class Witness:
                 return status, out
             notes = self._transitions(a, p, now, was_silent, gone_for)
             status, out = self._entries(a, p, now)
-            a["last"] = {k: p.get(k) for k in ("boot_id", "pid", "started", "state", "why", "version", "enforce",
-                                               "sensors", "watch", "guard", "pause", "at", "chain", "uptime_s",
-                                               "unsealed_waiting")}
+            if p.get("skel") is not None:
+                out.update(self._skeleton_page(a, p.get("skel")) or {})
+            self._gate_transition(a, p)
+            a["last"] = self._keep_gate(a, p, {k: p.get(k) for k in (
+                "boot_id", "pid", "started", "state", "why", "version", "enforce", "sensors", "watch", "guard", "pause",
+                "at", "chain", "uptime_s", "unsealed_waiting", "gate")})
             if isinstance(p.get("interval"), int):
                 a["interval"] = max(15, min(600, p["interval"]))
             if (decl := outscan.clean_declared(p.get("ports"))) is not None:
@@ -328,6 +512,8 @@ class Witness:
                 acts = self._console_out(a, now)
                 if acts:
                     out["actions"] = acts
+                if (soon := self.soon_hint()):
+                    out["soon"] = soon
             self._save()
             out["notes"] = notes
             return status, out
@@ -354,6 +540,16 @@ class Witness:
         a["console_queue"] = []
         return [{k: q[k] for k in ("id", "action", "ref", "code")} for q in queue]
 
+    def screen_seen(self) -> None:
+        """La pantalla de la consola se está usando (una petición con sesión)."""
+        self._screen_at = self.now()
+
+    def soon_hint(self) -> int | None:
+        """Lab de la consola (0.1.2): un código tecleado en la pantalla («Confirmar», o deshacer sin cuentas) lo
+        comprueba el servidor al recoger la acción, en su latido siguiente; con 60 s por defecto (a veces dos latidos)
+        ya había caducado. Mientras alguien mira la pantalla, se le pide al servidor que vuelva a los SOON_S."""
+        return SOON_S if self.now() - self._screen_at < SCREEN_ACTIVE_S else None
+
     def queue_action(self, aid: str, action: str, ref: str, code: str) -> tuple[bool, str]:
         """Desde la pantalla: una acción para un host. La consola no la valida más que en forma: quien decide es el
         host, con su propio código TOTP."""
@@ -370,6 +566,36 @@ class Witness:
             q.append({"id": qid, "action": action, "ref": ref, "code": code, "t": self.now()})
             self._save()
             return True, qid
+
+    @staticmethod
+    def _keep_gate(a: dict, p: dict, last: dict) -> dict:
+        """Verificación S-N5: un latido sin gate (el de arranque, antes de la 0.1.2) no borra el último que se vio."""
+        if not isinstance(last.get("gate"), dict) and isinstance((a.get("last") or {}).get("gate"), dict):
+            last["gate"] = a["last"]["gate"]
+        return last
+
+    def _gate_transition(self, a: dict, p: dict) -> None:
+        """0.1.2 (S3): el gate de ese servidor volvió de un reinicio con OTRAS cuentas. En el servidor lo avisa el
+        guardián; aquí queda además lo que se vio antes, y eso no lo borra nadie.
+        Verificación S-N9/O-N8: también si vuelve dando por buena otra configuración, otro modo u otra pausa (escritos
+        con él parado), o con su verificador hacia atrás (contadores de códigos o de llaves que bajan, la marca de
+        que el servidor se gobierna con cuentas quitada)."""
+        old, new = (a.get("last") or {}).get("gate"), p.get("gate")
+        if not (isinstance(old, dict) and isinstance(new, dict)):
+            return
+        if not (old.get("started") and new.get("started") and old.get("started") != new.get("started")):
+            return
+        if old.get("accounts") != new.get("accounts"):
+            self.alert(a, "crit", None, tr("its gate was restarted and came back with different Arx accounts: someone "
+                                           "with root may have given themselves an account"))
+            return
+        if _auth_went_back(old.get("auth"), new.get("auth")):
+            self.alert(a, "crit", None, tr("its gate was restarted and came back with its record of used codes set back "
+                                           "(or without the mark that the server is governed by Arx accounts): someone "
+                                           "with root edited it while the gate was stopped"))
+        if old.get("files") and new.get("files") and old.get("files") != new.get("files"):
+            self.alert(a, "high", None, tr("its gate was restarted and now trusts a different configuration, mode or "
+                                           "pause than before: they may have been written while it was stopped"))
 
     def _transitions(self, a: dict, p: dict, now: float, was_silent: bool, gone_for: float) -> list[str]:
         last = a.get("last") or {}
@@ -487,6 +713,10 @@ class Witness:
         v = logchain.Verifier(keys, keys_for=chain["id"], chain_id=chain["id"], seq=chain.get("seq"),
                               head=chain.get("head"))
         v.ep = chain.get("ep")
+        # revisión C1/C4: los certificados que llegan, con la pública que toca, y la cadena `keep` de lo recibido
+        v.pk = chain.get("pk") if _hex(chain.get("pk"), 64) else None
+        v.first_pk = chain.get("pk0")
+        v.keep = chain.get("keep") if _hex(chain.get("keep"), 64) else None
         gap_alert = self._resync(a, v, chain, p, lines)
         accepted: list[str] = []
         group: list[str] = []
@@ -522,6 +752,13 @@ class Witness:
                 os.close(fd)
             a["copy_lines"] = a.get("copy_lines", 0) + len(accepted)
             chain["seq"], chain["head"], chain["ep"] = v.seq, v.head, v.ep
+            if v.pk is not None:
+                chain["pk"] = v.pk
+            if v.keep is not None:
+                chain["keep"] = v.keep
+            for g in accepted:   # revisión C4: una compactación que dice qué conservó, contra la copia de aquí
+                if '"log_compacted"' in g:
+                    self._check_compacted(a, g)
             if not v.problems:
                 for g in accepted:
                     self._maybe_rootkit(a, g)
@@ -580,6 +817,40 @@ class Witness:
         v.seq, v.head = rs["seq"], rs["head"]
         return have + 1, rs["seq"]
 
+    def _check_compacted(self, a: dict, text: str) -> None:
+        """Revisión C4: el servidor dice que compactó un fichero (seq de/hasta y el sha256 de lo que quedó). El testigo
+        aplica la misma regla (logchain._keep_line) a su copia de esas líneas y lo compara: una «compactación» que quitó
+        algo grave no casa. Solo si la copia tiene todo el tramo (emparejado antes)."""
+        obj = logchain.parse(text.encode("utf-8", "surrogatepass")) or {}
+        lo, hi, want = obj.get("seq_from"), obj.get("seq_to"), obj.get("kept_sha256")
+        if not isinstance(lo, int) or not isinstance(hi, int) or not _hex(want, 64) or hi < lo:
+            return
+        try:
+            kept, seen, first, inside = [], set(), True, False
+            for raw, _off in _lines_from(self._copy_path(a["id"])):
+                _cid, seq = _seq(raw)
+                if seq is not None:
+                    if seq > hi:
+                        break
+                    inside = lo <= seq <= hi
+                    if not inside or seq in seen:
+                        continue
+                    seen.add(seq)
+                elif not inside:
+                    continue
+                if logchain._keep_line(raw, first):
+                    kept.append(raw)
+                first = False
+        except OSError:
+            return
+        if len(seen) != hi - lo + 1:
+            return   # la copia no tiene todo el tramo: no se puede juzgar desde aquí
+        got = hashlib.sha256(b"".join(x + b"\n" for x in kept)).hexdigest()
+        if got != want:
+            self.alert(a, "crit", f"compacted:{lo}-{hi}", tr("its incident log says it compacted lines {a}-{b}, but "
+                                                             "what it kept is not what the rule keeps from the copy "
+                                                             "here: something serious was removed", a=lo, b=hi))
+
     def _check_removed(self, a: dict, text: str, now: float) -> None:
         """Revisión R-N1: en el servidor, un borrado de root con la llave de ahora y la retención no se distinguen. El
         testigo sí: tiene las líneas. Coteja el rango que dice el `log_rotated` (cuántas, su sha256, la cabeza de la
@@ -591,6 +862,10 @@ class Witness:
         lo, hi = rng
         chain_id = obj.get("removed_chain")
         want_n = obj.get("removed_lines")
+        # L3-7 (y lo que vio la revisión): de un fichero compactado solo quedó lo que la regla conserva; la copia de
+        # aquí tiene todo, así que en esos tramos se cuenta y se resume solo lo que esa misma regla conserva
+        packed = [r for r in obj.get("removed_compacted") or [] if isinstance(r, list) and len(r) == 2
+                  and all(isinstance(x, int) for x in r)]
         # la copia, por tramos de cadena: un génesis (`id`) abre uno nuevo; una continuación (`cont`, primera línea de
         # cada fichero apartado) pone nombre al tramo sin nombre del principio (lo de antes de la primera rotación)
         # sin releer la copia entera cada vez: la retención borra en orden, así que se sigue desde donde acabó el
@@ -617,6 +892,8 @@ class Witness:
                 if isinstance(seq, int) and seq > hi and segs[-1]["n"] and segs[-1]["id"] in (chain_id, None):
                     break   # pasado el rango en su tramo: lo de después no hace falta leerlo
                 if not isinstance(seq, int) or not lo <= seq <= hi:
+                    continue
+                if any(a0 <= seq <= b0 for a0, b0 in packed) and not logchain.keeps(line):
                     continue
                 g = segs[-1]
                 g["h"].update(raw + b"\n")
@@ -785,7 +1062,7 @@ class Witness:
                         alerts += self.alert(
                             a, "high", f"hidden_port:{port}",
                             tr("port {p}/tcp answers from outside, but the server does not list it among its own: a "
-                               "backdoor a rootkit hides from inside, or a port forwarded somewhere Arx cannot see. "
+                               "backdoor a rootkit hides from inside, or a port forwarded to another machine. "
                                "Check it from another machine: nc -vz {addr} {p}  ·  if it is yours:  arx witness "
                                "port-ok {host} {p}", p=port, addr=addr, host=printable(a.get("host") or aid)[:40]),
                             throttle=HIDDEN_REALERT_S)
@@ -819,8 +1096,35 @@ TIER_FILE = f"{TIER_DIR}/tier.json"
 TIER_TTL_S = 15 * 86400          # lo que root dijo vale como la gracia de la licencia (14 días) y un margen
 
 
-# los puertos que contestan desde fuera y son tuyos (un reenvío que el servidor no ve): en su propio fichero, porque los
+# los puertos que contestan desde fuera y son tuyos (un reenvío a otra máquina): en su propio fichero, porque los
 # escribe la CLI mientras el servicio guarda agents.json
+ANCHOR_URL = "https://telemetry.adsyslabs.com/network/v1/anchor/"
+
+
+def _fetch_anchor(chain_id: str) -> dict | None:
+    """El ancla de esa cadena en el relevo de la red de Arx (L3-2), o None (sin red, sin ancla). Nunca lanza."""
+    import urllib.request
+    try:
+        req = urllib.request.Request(ANCHOR_URL + chain_id, headers={"User-Agent": "arx-witness"})
+        with urllib.request.urlopen(req, timeout=5) as r:   # https fijo; lo que diga solo se compara
+            data = json.loads(r.read(1 << 20) or b"{}")
+        return data if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _fetch_node(node: str) -> dict | None:
+    """Revisión A6: las cadenas que registró esa llave de red en el relevo, o None. Nunca lanza."""
+    import urllib.request
+    try:
+        req = urllib.request.Request(ANCHOR_URL + "node/" + node, headers={"User-Agent": "arx-witness"})
+        with urllib.request.urlopen(req, timeout=5) as r:
+            data = json.loads(r.read(1 << 20) or b"{}")
+        return data if isinstance(data, dict) else None
+    except Exception:  # noqa: BLE001
+        return None
+
+
 def ports_ok(base: Path, aid: str) -> set[int]:
     d = config.read_json(base / "ports_ok.json", {})
     v = d.get(aid) if isinstance(d, dict) else None
@@ -1075,6 +1379,8 @@ def serve(listen: str | None = None, base: Path | None = None, ready=None) -> in
     base = base or base_dir()
     pin = ensure_cert(base)
     w = Witness(base)
+    w.anchor_fetch = _fetch_anchor   # L3-2: el servicio compara la pública inicial con la que recibió el relevo
+    w.node_fetch = _fetch_node       # revisión A6: y las cadenas que registró antes la llave de red del nodo
     host, port = parse_listen(listen)
     cls = Server
     if ":" in host:
