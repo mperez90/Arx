@@ -12,7 +12,7 @@ import time
 from arx import runcmd
 from arx.i18n import tr
 from arx.modules import procsig, vitals
-from arx.modules.response import _base, _core, confinement
+from arx.modules.response import _base, actuators, confinement, policy
 
 
 HOLD_STOP_S = 20   # lo que se espera a que systemd pare la zona antes de matarla
@@ -225,7 +225,7 @@ def _live_tasks(pid: int) -> list[int]:
     try:
         tids = sorted(int(t) for t in os.listdir(f"/proc/{pid}/task") if t.isdigit())
     except (OSError, ValueError):
-        return [pid] if _core._proc_state(pid) not in ("Z", "X", "") else []
+        return [pid] if actuators._proc_state(pid) not in ("Z", "X", "") else []
     live = []
     for tid in tids[:4096]:
         stat_ = _task_field(pid, tid, "stat")
@@ -279,7 +279,7 @@ def _freeze_held(revert: dict) -> list[str]:
     dentro). Devuelve las celdas (vacío si aquí no se puede: sigue el SIGSTOP)."""
     births = revert.get("births") if isinstance(revert.get("births"), dict) else {}
     pids = [p for p in revert.get("pids") or [] if isinstance(p, int) and not isinstance(p, bool) and p > 1
-            and p != os.getpid() and not _core._is_own_process(p)]
+            and p != os.getpid() and not actuators._is_own_process(p)]
     if not pids or not _can_freeze():
         return []
     area = _hold_area()
@@ -317,7 +317,7 @@ def _freeze_held(revert: dict) -> list[str]:
         extra += _hold_marked(mark)
         extra += _presumed_orphans(origins, held, revert.get("hold_marked_at"))
     for c, b in extra:
-        if not isinstance(c, int) or c in held or c <= 1 or _core._is_own_process(c):
+        if not isinstance(c, int) or c in held or c <= 1 or actuators._is_own_process(c):
             continue
         b = b if isinstance(b, int) else procsig.birth_of(c)
         if not isinstance(b, int) or procsig.birth_of(c) != b:
@@ -398,7 +398,7 @@ def _release_cells(revert: dict) -> set[int]:
 
 def _hold(finding: dict, revert: dict) -> str:
     """Si esta suspensión se retiene (`_hold_worthy`), al congelador. Lo que añadir al estado («y congelado»)."""
-    if not _core._hold_worthy(finding, revert):
+    if not policy._hold_worthy(finding, revert):
         return ""
     if isinstance(finding.get("_hold_mark"), int):   # 0.1.2 · lim-kernel (L1-8): la marca del núcleo
         revert["hold_mark"] = finding["_hold_mark"]
@@ -414,7 +414,7 @@ def _prepare_hold(finding: dict) -> None:
     Desde este instante, todo lo que lancen esos procesos la hereda ANTES de correr: un hijo que haga doble fork y quede
     huérfano en el microsegundo entre el SIGSTOP y la celda sigue siendo de la familia, aunque el conector de procesos
     no haya contado aún su fork. Sin linaje (sin BTF), queda lo de siempre (padre de nacimiento y /proc)."""
-    if not _core._hold_worthy(finding, {"tool": "sigstop"}):
+    if not policy._hold_worthy(finding, {"tool": "sigstop"}):
         return
     if _can_freeze():
         _hold_area()
@@ -493,12 +493,12 @@ def _presumed_orphans(origins: dict, held: list[int], since: int | None) -> list
     for cg in cgs:
         unit = _unit_pids(cg)   # revisión de L1 (#21): el proceso principal que systemd relanzó no es un huérfano
         for pid in _cgroup_procs(cg)[:4096]:
-            if pid in held or pid <= 1 or pid in unit or _core._is_own_process(pid):
+            if pid in held or pid <= 1 or pid in unit or actuators._is_own_process(pid):
                 continue
             birth = procsig.birth_of(pid)
             if not isinstance(birth, int) or birth < since:
                 continue
-            ppid = _core._ppid_of(pid)
+            ppid = policy._ppid_of(pid)
             if ppid is None:
                 continue
             if ppid != 1 and ppid in held:
@@ -564,7 +564,7 @@ def _pid_held(pid: int, revert: dict) -> bool:
         return False
     for tid in live:
         stat_ = _task_field(pid, tid, "stat")
-        state = stat_.rsplit(")", 1)[1].split()[0] if ")" in stat_ else _core._proc_state(pid)
+        state = stat_.rsplit(")", 1)[1].split()[0] if ")" in stat_ else actuators._proc_state(pid)
         if state in ("T", "t"):
             continue
         cg = _task_cgroup(pid, tid) or (confinement._cgroup_of(pid) if tid == pid else "")

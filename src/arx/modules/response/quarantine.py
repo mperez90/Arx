@@ -18,7 +18,7 @@ from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import procsig
 from arx.redact import printable
-from arx.modules.response import _base, _core, confinement, vault
+from arx.modules.response import _base, actuators, confinement, policy, vault
 
 
 _ZEROS = bytes(1 << 20)
@@ -1150,8 +1150,8 @@ def _kill_and_quarantine(finding: dict) -> str:
     if not exe.startswith("/"):
         return tr("no resolved executable path: nothing is killed by name")
     births: dict = {}
-    given = _core._given_pids(target, exe, births)
-    base = _core.protected_target(exe, given)
+    given = actuators._given_pids(target, exe, births)
+    base = policy.protected_target(exe, given)
     if base:
         return tr("critical process ({base}): never killed", base=base)
     base = exe.rsplit("/", 1)[-1]
@@ -1159,8 +1159,8 @@ def _kill_and_quarantine(finding: dict) -> str:
     if given is None and (confinement.shared_exe(exe) or system):
         return tr("{base} is a shared or system program: nothing is ended by its name, only the concrete processes "
                   "Arx held", base=base)
-    pids = [p for p in (given if given is not None else _core._pids_for_exe(exe, births))
-            if p > 1 and p != os.getpid() and not _core._is_own_process(p)]
+    pids = [p for p in (given if given is not None else actuators._pids_for_exe(exe, births))
+            if p > 1 and p != os.getpid() and not actuators._is_own_process(p)]
     parts = []
     if system:
         parts.append(tr("lives in a system directory: the file is not touched"))
@@ -1188,7 +1188,7 @@ def _kill_and_quarantine(finding: dict) -> str:
             parts.append(kept_text(q, exe))
         else:
             parts.append(tr("copy kept in quarantine: {q}", q=os.path.basename(q)))
-    killed = sum(_base._signal(pid, signal.SIGKILL, **_core._identity_of(exe, births, pid)) for pid in pids)
+    killed = sum(_base._signal(pid, signal.SIGKILL, **actuators._identity_of(exe, births, pid)) for pid in pids)
     parts.insert(0, tr("{killed} process(es) terminated", killed=killed) if pids else tr("no process left alive"))
     return " · ".join(parts)
 

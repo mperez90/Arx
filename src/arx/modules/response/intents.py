@@ -12,7 +12,7 @@ import subprocess
 from arx import config, obstime, runcmd
 from arx.i18n import tr
 from arx.modules import procsig, vitals
-from arx.modules.response import _base, _core, accounts_lock, confinement, freezer, nft
+from arx.modules.response import _base, accounts_lock, actuators, blocking, confinement, freezer, nft
 
 
 # ── write-ahead (revisión 0.1.2, 03-H8) ──────────────────────────────────────────────────────────────────────────
@@ -151,7 +151,7 @@ def _write_excl(d, name: str, raw: bytes, durable: bool) -> bool:
 def _write_intent(finding: dict, revert, ttl_min: int | None, decision: str | None, group: str | None) -> str | None:
     """Anota la intención (03-H8) en su fichero suelto. Devuelve su marca, o None si no cupo en ningún sitio."""
     token = secrets.token_hex(8)
-    rec = _core._block_record(finding, revert, ttl_min, _base._now(), decision, group)
+    rec = blocking._block_record(finding, revert, ttl_min, _base._now(), decision, group)
     rec.update(intent=token, intent_pid=os.getpid(), intent_boot=obstime._readings()[2])
     if (birth := _own_birth()) is not None:
         rec["intent_birth"] = birth
@@ -248,7 +248,7 @@ class _WriteAhead:
         dec = self.decision if decision is _KEEP or self.degraded else decision
         grp = self.group if group is _KEEP else group
         try:
-            _core.register_block(self.finding, rv, ttl_min=ttl, now=now, decision=dec, group=grp)
+            blocking.register_block(self.finding, rv, ttl_min=ttl, now=now, decision=dec, group=grp)
         except OSError:
             if self.recorded:
                 raise   # la intención sigue en su sitio: la reconcilia reconcile_intents
@@ -280,7 +280,7 @@ class _write_ahead:
             _drop_intent(w.token)
             return False
         try:
-            rec = {**_core._block_record(w.finding, w.revert, w.ttl_min, _base._now(), w.decision, w.group), "intent": w.token}
+            rec = {**blocking._block_record(w.finding, w.revert, w.ttl_min, _base._now(), w.decision, w.group), "intent": w.token}
             applied, rv = _intent_applied(rec)
             if applied is True:
                 w.commit(rv)
@@ -424,7 +424,7 @@ def _intent_applied(b: dict, view=None) -> tuple[bool | None, dict]:
     if tool == "sigstop":
         if not _base._is_linux_root():
             return None, rv
-        held = [p for p, h in _core._held_alive(b) if h]
+        held = [p for p, h in blocking._held_alive(b) if h]
         return (True, {**rv, "pids": held}) if held else (False, rv)
     if tool == "confine":
         if not _base._is_linux_root():
@@ -445,7 +445,7 @@ def _intent_applied(b: dict, view=None) -> tuple[bool | None, dict]:
             if st:
                 scopes.append(sc)
             unknown |= st is None
-        held = [p for p, h in _core._held_alive({"revert": {"pids": rv.get("stopped") or [], "births": {}}}) if h]
+        held = [p for p, h in blocking._held_alive({"revert": {"pids": rv.get("stopped") or [], "births": {}}}) if h]
         frozen = [c for c in rv.get("frozen_cgroups") or [] if isinstance(c, str) and freezer._cgroup_frozen(c)]
         if not (units or scopes or held or frozen):
             return (None if unknown else False), rv   # revisión N7: netlink falló: sin confirmar, no «no está»
@@ -455,7 +455,7 @@ def _intent_applied(b: dict, view=None) -> tuple[bool | None, dict]:
         return got, rv
     if tool == "cpuquota":
         unit = str(rv.get("unit") or "")
-        if not _core._UNIT_NAME_RE.match(unit) or not _base._is_linux_root():
+        if not actuators._UNIT_NAME_RE.match(unit) or not _base._is_linux_root():
             return None, rv
         try:
             out = (runcmd.run(["systemctl", "show", "-p", "CPUQuotaPerSecUSec", "--value", unit],
@@ -466,8 +466,8 @@ def _intent_applied(b: dict, view=None) -> tuple[bool | None, dict]:
     if tool in ("ufw", "ufw_ip"):
         # una intención es siempre de 0.1.2 o posterior: su regla es la del comentario «arx», nunca una igual del
         # administrador (revisión N1, vm_ufw T7: adoptarla haría que al vencer se borrara la del administrador)
-        rv = {**rv, "comment": _core.UFW_COMMENT}
-        return _core._ufw_has_rule(rv), rv
+        rv = {**rv, "comment": actuators.UFW_COMMENT}
+        return actuators._ufw_has_rule(rv), rv
     if tool == "pkg_rollback":
         from arx.modules import vulns
         return vulns.upgrade_applied(rv), rv
@@ -486,7 +486,7 @@ def reconcile_intents(now=None) -> list[dict]:
         return []
     view = nft._NftView()
     out = []
-    registered = [x.get("revert") for x in _core._load_blocks() if isinstance(x, dict)]
+    registered = [x.get("revert") for x in blocking._load_blocks() if isinstance(x, dict)]
     covered = {p for rv0 in registered for p in _stopped_of(rv0)}
     for b in stale:
         applied, rv = _intent_applied(b, view)
@@ -508,13 +508,13 @@ def reconcile_intents(now=None) -> list[dict]:
             nb.update(expires_at=None, hold=True, held_at=_base._iso(now))
             nb.pop("exp_o", None)
         with config.locked():
-            blocks = _core._load_blocks()
+            blocks = blocking._load_blocks()
             blocks.append(nb)
-            _core._save_blocks(blocks)
+            blocking._save_blocks(blocks)
         _drop_intent(b["intent"])
         if hot:
             try:
-                _core._hold_pending(nb)
+                blocking._hold_pending(nb)
             except Exception as _err:  # noqa: BLE001 - el registro ya está; el pendiente se puede pedir a mano
                 vitals.swallowed("response.reconcile_intents", _err)
                 pass

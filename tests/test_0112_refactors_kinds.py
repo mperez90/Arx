@@ -137,8 +137,8 @@ class EveryKindIsCatalogued(unittest.TestCase):
                         branched.add(c.value)
                     elif isinstance(c, (ast.Tuple, ast.Set, ast.List)):
                         branched |= {e.value for e in c.elts if isinstance(e, ast.Constant)}
-                    elif isinstance(c, ast.Name):
-                        branched |= set(getattr(response, c.id))
+                    elif isinstance(c, (ast.Name, ast.Attribute)):   # KERNEL_COVER_CONTAIN o policy.KERNEL_COVER_CONTAIN
+                        branched |= set(getattr(response, c.id if isinstance(c, ast.Name) else c.attr))
         tier1 = {k for k, s in kinds.FINDING_KINDS.items() if s.plan and s.plan.tier == 1}
         self.assertEqual(tier1 - branched, set())
 

@@ -12,7 +12,7 @@ import time
 from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import procid, recon, vitals
-from arx.modules.response import _base, _core, freezer, intents, nft
+from arx.modules.response import _base, actuators, blocking, freezer, intents, nft, policy
 
 
 # ── confinamiento (decisión E): el programa sigue, pero no sale a la red ──────
@@ -90,7 +90,7 @@ def _exec_escape(arg: str) -> str:
 def _unpin_confinement(name: str) -> None:
     """Quita lo que Arx puso para que el confinamiento sobreviva a los reinicios: sus drop-ins y, de una versión
     anterior, su entrada de NFTSet= en el control de systemd (sin tocar las del administrador: revisión N2)."""
-    if not _core._UNIT_NAME_RE.match(name):
+    if not actuators._UNIT_NAME_RE.match(name):
         return
     changed = False
     for target in (os.path.join(_SYSTEMD_DIR, f"{name}.d", _CONFINE_DROPIN),
@@ -163,7 +163,7 @@ def _pin_ssh_live(levels: set[int]) -> None:
                                  capture_output=True, text=True, timeout=15).stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return
-    ports = "{ " + ", ".join(str(p) for p in sorted(_core.ssh_ports())) + " }"
+    ports = "{ " + ", ".join(str(p) for p in sorted(policy.ssh_ports())) + " }"
     for level in sorted(levels):
         set_name = _CONFINE_SETS.get(level)
         if not set_name or f"{_SSH_LIVE_MARK}-{level}" in listing:
@@ -433,7 +433,7 @@ def release_all_confinements() -> int:
     n = 0
     with config.locked():
         keep = []
-        for b in _core._load_blocks():
+        for b in blocking._load_blocks():
             revert = b.get("revert")
             if isinstance(revert, dict) and revert.get("tool") == "confine":
                 _release_confinement(revert)
@@ -442,14 +442,14 @@ def release_all_confinements() -> int:
                 # tercera ronda (O-N3): lo retenido, igual: sin Arx nadie lo soltaría (las celdas solo se descongelan
                 # escribiendo a mano en cgroup.freeze, y parar la zona lo mata). Vuelve a su cgroup y sigue
                 try:
-                    _core._apply_revert(revert)
+                    actuators._apply_revert(revert)
                 except Exception as _err:  # noqa: BLE001 - una reversión que falla no puede dejar a medias la desinstalación
                     vitals.swallowed("response.release_all_confinements", _err)
                     pass
                 n += 1
             else:
                 keep.append(b)
-        _core._save_blocks(keep)
+        blocking._save_blocks(keep)
     freezer._stop_hold_area()   # y la zona, con su guardián
     for unit in _pinned_units():  # huérfanos: un estado borrado no puede dejar servicios sin red para siempre
         _unpin_confinement(unit)
@@ -628,7 +628,7 @@ def _confine_plan(pids: list[int]) -> dict:
     plan = {"tool": "confine", "exe": None, "units": [], "scopes": []}
     # revisión independiente: lo que ya confina OTRO bloqueo no entra en el plan (si se adoptara y se deshiciera, se
     # llevaría por delante el confinamiento del otro)
-    taken = {str(e.get("path")) for b in _core._load_blocks() if isinstance(b, dict) and not b.get("intent")
+    taken = {str(e.get("path")) for b in blocking._load_blocks() if isinstance(b, dict) and not b.get("intent")
              and isinstance(b.get("revert"), dict) and b["revert"].get("tool") == "confine"
              for e in (b["revert"].get("units") or []) + (b["revert"].get("scopes") or []) if isinstance(e, dict)}
     for pid in pids:
@@ -748,17 +748,17 @@ def _extend_containment(blk: dict) -> int:
     if tool == "sigstop" and exe.startswith(baseline._SYSTEM_DIRS):
         return 0   # 03-H12: los procesos nuevos de un programa del sistema no se suspenden «por ser ese programa»
     births: dict = {}
-    pids = [p for p in _core._pids_for_exe(exe, births) if p > 1 and p != os.getpid() and not _core._is_own_process(p)]
+    pids = [p for p in actuators._pids_for_exe(exe, births) if p > 1 and p != os.getpid() and not actuators._is_own_process(p)]
     new = []
     if tool == "sigstop":
         for pid in pids:
             if pid in (revert.get("pids") or []):
                 continue
-            if _base._signal(pid, signal.SIGSTOP, **_core._identity_of(exe, births, pid)):
+            if _base._signal(pid, signal.SIGSTOP, **actuators._identity_of(exe, births, pid)):
                 new.append(pid)
         revert["pids"] = list(revert.get("pids") or []) + new
-        if _core._births_json(births, new):  # su SIGCONT, por nacimiento
-            revert["births"] = {**(revert.get("births") or {}), **_core._births_json(births, new)}
+        if actuators._births_json(births, new):  # su SIGCONT, por nacimiento
+            revert["births"] = {**(revert.get("births") or {}), **actuators._births_json(births, new)}
         if new and blk.get("hold"):   # 03-H10: lo retenido, retenido de verdad también para los nuevos (su celda)
             part = {**revert, "pids": new, "frozen": [], "origins": {}}
             if freezer._freeze_held(part):
@@ -776,14 +776,14 @@ def _extend_containment(blk: dict) -> int:
                 new.append(pid)
                 continue
             # no se pudo confinar: suspendido hasta que decidas, nunca libre y con red
-            if not _base._signal(pid, signal.SIGSTOP, **_core._identity_of(exe, births, pid)):
+            if not _base._signal(pid, signal.SIGSTOP, **actuators._identity_of(exe, births, pid)):
                 continue
             revert["stopped"] = list(revert.get("stopped") or []) + [pid]
             new.append(pid)
     if new:
         with config.locked():   # 03-H7
-            _core._save_blocks([{**b, "revert": revert} if b.get("fp") == blk.get("fp") else b
-                          for b in _core._load_blocks()])
+            blocking._save_blocks([{**b, "revert": revert} if b.get("fp") == blk.get("fp") else b
+                          for b in blocking._load_blocks()])
         _base.record({"kind": "containment_extended", "detail": blk.get("detail"), "result": new})
     return len(new)
 
@@ -795,7 +795,7 @@ def _restore_confinements(report: dict | None = None) -> int:
     report = report if report is not None else {}
     report.setdefault("failed", 0)
     asked: set = set()  # varios bloqueos pueden recordar el mismo confinamiento: una pregunta a nft por cada uno
-    for b in _core._load_blocks():
+    for b in blocking._load_blocks():
         revert = b.get("revert")
         if not (isinstance(revert, dict) and revert.get("tool") == "confine") or b.get("intent"):
             continue   # 03-H8: lo que aún es una intención lo decide quien la anotó o reconcile_intents
@@ -831,7 +831,7 @@ def _restore_confinements(report: dict | None = None) -> int:
                 if _nft_cgroup("add", _CONFINE_SETS[2], path):
                     restored += 1
     live = set()
-    for b in _core._load_blocks():  # con ssh confinado, la excepción de sesiones vivas vuelve también
+    for b in blocking._load_blocks():  # con ssh confinado, la excepción de sesiones vivas vuelve también
         r = b.get("revert")
         if not (isinstance(r, dict) and r.get("tool") == "confine"):
             continue
@@ -871,7 +871,7 @@ def _confine_unit(unit: str, cgroup: str, finding: dict) -> tuple[str, dict | No
         # ni set-property, ni daemon-reload otra vez.
         revert = {"tool": "confine", "exe": None, "units": [{"unit": unit, "path": cgroup, "set": set_name}],
                   "scopes": []}
-        _core.register_block(finding, revert, ttl_min=None)
+        blocking.register_block(finding, revert, ttl_min=None)
         return tr("{unit} was already confined; nothing re-applied", unit=unit), revert
     entry = {"unit": unit, "path": cgroup, "set": set_name}
     if is_ssh:  # sin salida, pero con DNS y sus servidores de autenticación; la entrada, intacta

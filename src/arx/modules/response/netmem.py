@@ -8,7 +8,7 @@ import time
 from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import recon, selfnet, vitals
-from arx.modules.response import _base, _core, intents, nft
+from arx.modules.response import _base, blocking, intents, nft, policy, tier1
 
 
 # ── reincidencia de orígenes de red y redes que atacan desde varias direcciones ──────────────────────────────────
@@ -55,7 +55,7 @@ def _strike(ip: str, now) -> dict:
         ips = _fresh(st.get("ip"), t, _base.REPEAT_MEMORY_S)
         e = ips.pop(str(ip), None) or {"n": 0}
         ips[str(ip)] = {"n": int(e.get("n") or 0) + 1, "last": t,   # al final: lo más antiguo es lo que se poda
-                        **({"lo": m} if (m := _core._obs_for(t)) else {})}
+                        **({"lo": m} if (m := blocking._obs_for(t)) else {})}
         st = {"ip": dict(list(ips.items())[-5000:]), "net": _fresh(st.get("net"), t, _base.REPEAT_MEMORY_S)}
         config.write_json(_strikes_path(), st, soft=True)
     return st
@@ -85,7 +85,7 @@ def _untouchable_reason(ip: str) -> str | None:
     why = selfnet.untouchable(ip)
     if why:
         return tr("untouchable IP: {why}", why=why)
-    if (selfnet.canon(ip) or ip) in _core._never_block_ips():
+    if (selfnet.canon(ip) or ip) in policy._never_block_ips():
         return tr("untouchable IP (the host's own or with an active operator session)")
     return None
 
@@ -95,7 +95,7 @@ def _untouchable_peer(ip: str) -> str | None:
     why = selfnet.untouchable(ip)
     if why:
         return tr("the peer is untouchable: {why}", why=why)
-    if (selfnet.canon(ip) or ip) in _core._never_block_ips():
+    if (selfnet.canon(ip) or ip) in policy._never_block_ips():
         return tr("the peer is untouchable (the host's own or an operator session)")
     return None
 
@@ -440,9 +440,9 @@ def _net_protected(net: str, cfg: dict | None) -> str | None:
             except ValueError:
                 return False
 
-    if any(inside(ip) for ip in _core._never_block_ips()):
+    if any(inside(ip) for ip in policy._never_block_ips()):
         return tr("an address of this host, of the operator or one Arx itself needs is in it")
-    if any(inside(x) for x in _core._out_of_bounds(cfg if cfg is not None else config.load_config())):
+    if any(inside(x) for x in policy._out_of_bounds(cfg if cfg is not None else config.load_config())):
         return tr("it is marked out-of-bounds")
     if any(inside(ip) for ip in _known_origins()):
         return tr("someone this server knows logged in from it")
@@ -460,7 +460,7 @@ def _net_offender(ip: str, now, cfg: dict | None, st: dict) -> str | None:
     if len(members) < _base.NET_AGG_MIN:
         return None
     if any(isinstance(b.get("revert"), dict) and b["revert"].get("tool") == "nft_net" and b["revert"].get("net") == net
-           and not ((exp := _base._parse_dt(b.get("expires_at"))) and exp <= now) for b in _core._load_blocks()):
+           and not ((exp := _base._parse_dt(b.get("expires_at"))) and exp <= now) for b in blocking._load_blocks()):
         return None
     reason = _net_protected(net, cfg)
     if reason:
@@ -483,7 +483,7 @@ def _net_offender(ip: str, now, cfg: dict | None, st: dict) -> str | None:
         cur = config.read_json(_strikes_path(), {}) or {}
         nets = cur.setdefault("net", {})
         nets[net] = {"n": int((nets.get(net) or e).get("n") or 0) + 1, "last": t,
-                     **({"lo": m} if (m := _core._obs_for(t)) else {})}
+                     **({"lo": m} if (m := blocking._obs_for(t)) else {})}
         config.write_json(_strikes_path(), cur, soft=True)
     _base.record({"kind": "net_blocked", "sev": "high", "detail": f["detail"], "net": net, "ttl_min": ttl})
     return tr("its whole network {net} blocked too: {n} addresses in 24 h ({d})", net=net, n=len(members),
@@ -502,14 +502,14 @@ def _net_block(finding: dict, cfg: dict | None, now, ttl_min: int | None) -> tup
     """Bloquea un origen de red con el plazo que le toca por reincidencia, y su red si ataca desde varias direcciones."""
     ip = str((finding.get("target") or {}).get("ip") or "")
     if finding.get("kind") not in _base.ESCALATE_KINDS or syn_only(finding):
-        return _core._execute_tier1(finding, cfg, ttl_min=_base.DEFAULT_TTL_MIN)
+        return tier1._execute_tier1(finding, cfg, ttl_min=_base.DEFAULT_TTL_MIN)
     if (finding.get("target") or {}).get("web_log"):
         # verificación final (nuevo 3): lo que sale de un registro que la cuenta web puede escribir lo puede inventar un
         # webshell con la IP de un visitante conectado: plazo fijo, sin reincidencia y sin bloquear su red
-        return _core._execute_tier1(finding, cfg, ttl_min=_base.DEFAULT_TTL_MIN)
+        return tier1._execute_tier1(finding, cfg, ttl_min=_base.DEFAULT_TTL_MIN)
     if (finding.get("target") or {}).get("slow") and ttl_min:
         ttl_min = max(int(ttl_min), slow_ttl(ip, now))   # B105: a quien prueba cada hora, 60 min no le hacen nada
-    status, revert = _core._execute_tier1(finding, cfg, ttl_min=ttl_min)
+    status, revert = tier1._execute_tier1(finding, cfg, ttl_min=ttl_min)
     if revert and ip and not revert.get("existing"):   # 07-#7: lo que ya estaba bloqueado no es reincidencia
         st = _strike(ip, now)
         if (net := _net_offender(ip, now, cfg, st)):

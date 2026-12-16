@@ -12,7 +12,7 @@ from arx import config
 from arx.i18n import tr
 from arx.modules import procid, recon, selfnet, vitals
 from arx.redact import printable
-from arx.modules.response import _base, _core, accounts_lock, intents, netmem, nft
+from arx.modules.response import _base, accounts_lock, intents, netmem, nft, policy, tier1
 
 
 # el C2 de una intrusión confirmada: SIN plazo (decisión de Mauricio, 2026-12-10: a los 7 días volverían, y con algo
@@ -51,7 +51,7 @@ def _c2_keep(ip: str, port: int, uid: int | None = None, pids=(), since: float |
     if c is None:
         return tr("not an IP address"), False
     if (why := netmem._untouchable_peer(c)):
-        return why, selfnet.arx_destination(c) and (selfnet.canon(c) or c) not in _core._never_block_ips()
+        return why, selfnet.arx_destination(c) and (selfnet.canon(c) or c) not in policy._never_block_ips()
     mine, inodes, units = _actor_tree(pids)
     try:
         flows = recon.connection_owners()
@@ -281,12 +281,12 @@ def block_source(ip: str, by: str, detail: str | None = None, cfg: dict | None =
     f = {"kind": "auth_bruteforce", "sev": "high", "target": {"ip": str(addr)}, "by_operator": by,
          "fp_key": f"operator_block|{addr}", "detail": detail or tr("origin blocked by you: {ip}", ip=str(addr))}
     cfg = cfg if cfg is not None else config.load_config()
-    reason = _core.protected_reason(f, cfg)
+    reason = policy.protected_reason(f, cfg)
     if reason:
         return False, tr("{ip} is not blocked: {reason}", ip=str(addr), reason=reason)
     if not _base._is_linux_root():
         return False, tr("only the service (root on Linux) can block")
-    status, revert = _core._execute_tier1(f, cfg)
+    status, revert = tier1._execute_tier1(f, cfg)
     _base.record({"kind": "operator_block", "sev": "info", "detail": f["detail"], "target": {"ip": str(addr)}, "by": by,
             "result": status})
     return bool(revert), status
@@ -398,7 +398,7 @@ def _close_ssh_session(user: str, origin: str) -> tuple[list[dict], list[int]]:
         births: dict[int, int] = {}
         pids = _tree(roots, births) - spared
         for pid in pids:
-            closed.setdefault(pid, {"pid": pid, "cmd": printable(_core._proc_title(pid).strip())})
+            closed.setdefault(pid, {"pid": pid, "cmd": printable(policy._proc_title(pid).strip())})
         # el nacimiento es el de la pasada que armó el árbol; sin tabla de procesos (nada que comprobar) no hay identidad
         accounts_lock._stop_and_kill({pid: births.get(pid) for pid in sorted(pids) if not births or pid in births})
         time.sleep(0.2)
@@ -439,8 +439,8 @@ def contain_session(finding: dict, decided_by: str, reason: str, cfg: dict | Non
     llega aquí, ni con --enforce (ver `apply_verdicts`)."""
     user, _, origin = str((finding.get("target") or {}).get("user") or "").partition("@")
     # primero el origen: que no vuelva a entrar mientras se cierra (solo si está probado: L2-11)
-    block = accounts_lock._block_origin(origin, user, cfg, locked=False) if not origin or _core._origin_proven(user, origin, finding) \
-        else _core._unproven_text(origin)
+    block = accounts_lock._block_origin(origin, user, cfg, locked=False) if not origin or policy._origin_proven(user, origin, finding) \
+        else policy._unproven_text(origin)
     closed, survivors = _close_ssh_session(user, origin)
     rep = {"user": user, "origin": origin, "reason": reason, "decided_by": decided_by,
            "detail": finding.get("detail"), "origin_block": block, "closed": closed, "survivors": survivors}
@@ -471,8 +471,8 @@ def contain_identity(finding: dict, decided_by: str, verdict: dict | None = None
         # 0.1.2 · lim-red (L2-11): solo la intrusión confirmada pide el origen sin plazo (`indefinite_origin`), y sus IP
         # ya salen de _verified_origins; lo autorizado (una persona o el modelo) se comprueba ahora
         rep["origin_block"] = accounts_lock._block_origin(origin, user, cfg, indefinite=indefinite_origin) \
-            if not origin or origin_proven or indefinite_origin or _core._origin_proven(user, origin, finding) \
-            else _core._unproven_text(origin)
+            if not origin or origin_proven or indefinite_origin or policy._origin_proven(user, origin, finding) \
+            else policy._unproven_text(origin)
     rep["summary"] = _identity_summary(rep)
     _base.record({"kind": "identity_contained" if locked else "identity_refused", "sev": finding.get("sev"),
             "detail": finding.get("detail"), "result": rep["summary"], "decided_by": decided_by,
@@ -558,14 +558,14 @@ def logind_sessions(uid: int | None = None, root: str | None = None) -> list[dic
 def _sshd_session_from(uid: int, user: str, origin: str) -> bool:
     """El kernel: una conexión ESTABLECIDA a un puerto de SSH desde ese origen, cuyo dueño es el sshd del sistema
     (identidad verificable, 03-H1) sirviendo a esa cuenta."""
-    ssh = _core.ssh_ports()
+    ssh = policy.ssh_ports()
     for c in recon.connection_owners():
         pid = c.get("pid")
         if c.get("state") != "ESTABLISHED" or c.get("local_port") not in ssh or not isinstance(pid, int) \
                 or selfnet.canon(c.get("remote_ip")) != origin \
                 or (c.get("exe") or "").rsplit("/", 1)[-1] not in _base._SSHD_EXES:
             continue
-        if _sshd_serves(pid, user, uid) and _core._verified_sshd(pid, c.get("exe")):
+        if _sshd_serves(pid, user, uid) and policy._verified_sshd(pid, c.get("exe")):
             return True
     return False
 
@@ -577,7 +577,7 @@ def _logind_session_from(uid: int, origin: str) -> bool:
         if not origin:
             return True
         if sess["remote"] and sess["service"] == "sshd" and sess["remote_host"] == origin \
-                and _core._verified_sshd(sess["leader"]):
+                and policy._verified_sshd(sess["leader"]):
             return True
     return False
 
@@ -623,7 +623,7 @@ def session_origin_of_pid(pid, uid: int | None = None) -> str | None:
         return None
     for sess in logind_sessions(luid):
         if sess.get("audit") == sid and sess["remote"] and sess["service"] == "sshd" \
-                and selfnet.canon(sess["remote_host"]) and _core._verified_sshd(sess["leader"]):
+                and selfnet.canon(sess["remote_host"]) and policy._verified_sshd(sess["leader"]):
             return selfnet.canon(sess["remote_host"])
     return None
 
@@ -637,11 +637,11 @@ def session_origins(user: str) -> set[str]:
         uid = pwd.getpwnam(user).pw_uid
     except KeyError:
         return set()
-    out = {c["remote_ip"] for c in _core._sshd_session_conns()
+    out = {c["remote_ip"] for c in policy._sshd_session_conns()
            if isinstance(c.get("pid"), int) and _sshd_serves(c["pid"], user, uid)}
     for sess in logind_sessions(uid):
         if sess["remote"] and sess["service"] == "sshd" and selfnet.canon(sess["remote_host"]) \
-                and _core._verified_sshd(sess["leader"]):
+                and policy._verified_sshd(sess["leader"]):
             out.add(sess["remote_host"])
     return out
 
@@ -654,4 +654,4 @@ def _sshd_serves(pid: int, user: str, uid: int) -> bool:
         return True
     if owner != 0:
         return False
-    return re.match(rf"sshd(?:-session)?: {re.escape(user)} \[priv\]", _core._proc_title(pid)) is not None
+    return re.match(rf"sshd(?:-session)?: {re.escape(user)} \[priv\]", policy._proc_title(pid)) is not None

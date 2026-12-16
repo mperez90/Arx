@@ -15,7 +15,7 @@ from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import admins, procsig, selfnet, vitals
 from arx.redact import printable
-from arx.modules.response import _base, _core, confinement, identity, intents, nft
+from arx.modules.response import _base, actuators, blocking, confinement, findings_store, identity, intents, nft, policy, tier1, tier2
 
 
 SHADOW_PATH = "/etc/shadow"
@@ -44,7 +44,7 @@ def _shadow_entry(user: str) -> list[str] | None:
 def _orphan_refs() -> tuple[set, set, set]:
     """(unidades confinadas, reglas de ufw, comentarios de exfil) que nombra algún bloqueo o intención: lo que NO es
     huérfano. Se relee justo antes de cada borrado (revisión N8: un bloqueo nuevo pudo llegar entre medias)."""
-    blocks = [b for b in _core._load_blocks() if isinstance(b, dict)] + intents._load_intents()
+    blocks = [b for b in blocking._load_blocks() if isinstance(b, dict)] + intents._load_intents()
     units, ufw_refs, tags = set(), set(), set()
     for b in blocks:
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
@@ -75,7 +75,7 @@ def sweep_orphans() -> list[dict]:
     for name in (confinement._CONFINE_DROPIN, confinement._NFTSET_DROPIN):
         for path in sorted(glob.glob(os.path.join(confinement._SYSTEMD_DIR, "*.d", name))):
             unit = os.path.basename(os.path.dirname(path))[:-2]
-            if not _core._UNIT_NAME_RE.match(unit) or not _still_orphan("unit", unit):
+            if not actuators._UNIT_NAME_RE.match(unit) or not _still_orphan("unit", unit):
                 continue
             with contextlib.suppress(OSError):
                 with open(path, encoding="utf-8", errors="replace") as fh:
@@ -89,7 +89,7 @@ def sweep_orphans() -> list[dict]:
     # NFTSet= de una versión anterior (set-property): sin las líneas de Arx, el resto del administrador intacto
     for path in sorted(glob.glob(os.path.join(confinement._SYSTEMD_CONTROL_DIR, "*.d", "50-NFTSet.conf"))):
         unit = os.path.basename(os.path.dirname(path))[:-2]
-        if _core._UNIT_NAME_RE.match(unit) and _still_orphan("unit", unit) and confinement._strip_arx_nftset(unit):
+        if actuators._UNIT_NAME_RE.match(unit) and _still_orphan("unit", unit) and confinement._strip_arx_nftset(unit):
             reload = True
             out.append({"what": "nftset", "unit": unit})
     if reload:
@@ -139,7 +139,7 @@ def _sweep_ufw() -> list[dict]:
         if not _still_orphan("ufw", ref):
             continue
         try:
-            r = runcmd.run(["ufw", "delete", *argv, "comment", _core.UFW_COMMENT], capture_output=True, text=True,
+            r = runcmd.run(["ufw", "delete", *argv, "comment", actuators.UFW_COMMENT], capture_output=True, text=True,
                                timeout=15)
         except (OSError, subprocess.TimeoutExpired):
             continue
@@ -176,7 +176,7 @@ def orphan_account_locks() -> list[dict]:
             rows = [line.rstrip("\n").split(":") for line in f]
     except OSError:
         return []
-    mine = {b["revert"].get("user") for b in _core._load_blocks() if _core._is_account_lock(b)}
+    mine = {b["revert"].get("user") for b in blocking._load_blocks() if blocking._is_account_lock(b)}
     out = []
     for fields in rows:
         if len(fields) < 8 or fields[0] in mine or fields[0] == "root":
@@ -326,12 +326,12 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
     if user == "root" or (uid == 0 and not allow_uid0) or (system and not _login_shell(user)):
         return False, tr("system account ({user}, uid {uid}): never locked automatically",
                          user=user, uid=uid)
-    if user in _core._out_of_bounds(config.load_config()):
+    if user in policy._out_of_bounds(config.load_config()):
         return False, tr("account '{user}' marked out-of-bounds: not locked", user=user)
     if not shutil.which("usermod"):
         return False, tr("no usermod on this host: no safe account-lock executor")
     state = _shadow_state(user)
-    prior = next((b for b in _core._load_blocks() if _core._is_account_lock(b) and b["revert"].get("user") == user), None)
+    prior = next((b for b in blocking._load_blocks() if blocking._is_account_lock(b) and b["revert"].get("user") == user), None)
     if prior and (state is None or _still_locked(state, prior)):
         # bloquear otra vez guardaría "bloqueada" como estado previo y nunca se restauraría
         return True, tr("account '{user}' was already locked by Arx. Your call:  arx unlock {user}",
@@ -350,12 +350,12 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
     base_revert = {"tool": "usermod", "user": user, "uid": uid, "was_locked": was_locked, "expire": expire,
                    **({"system": True} if system else {}), **({"samba": True} if prior and prior["revert"].get("samba")
                                                               else {})}
-    intent = _core._intend_block(finding, base_revert)   # R-N6: en disco antes de cerrarla, o no se cierra
+    intent = policy._intend_block(finding, base_revert)   # R-N6: en disco antes de cerrarla, o no se cierra
     if intent is None:
         return False, tr("could not write the record of the account lock to disk (disk full?): '{user}' was NOT "
                          "locked, so it can never stay locked without Arx knowing how to open it", user=user)
     argv = ["usermod", "-L", *(["-e", "1"] if not system or keys else []), user]
-    _core.note_own_write(shutil.which("usermod") or "usermod")
+    actuators.note_own_write(shutil.which("usermod") or "usermod")
     try:
         r = runcmd.run(argv, capture_output=True, text=True, timeout=15)
     except subprocess.TimeoutExpired:
@@ -370,12 +370,12 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
         _base.record({"kind": "lock_reapplied", "sev": "high", "detail": tr("account '{user}' was locked by Arx and is "
                                                                        "open again: locked again", user=user)})
         with config.locked():   # 03-H7
-            _core._save_blocks([b for b in _core._load_blocks() if not (_core._is_account_lock(b) and b["revert"].get("user") == user
+            blocking._save_blocks([b for b in blocking._load_blocks() if not (blocking._is_account_lock(b) and b["revert"].get("user") == user
                                                             and b.get("intent") != intent)])
     # Samba autentica con su propia base: sin esto, un PC infectado vuelve a entrar. Al volver a cerrarla, lo que Arx
     # ya deshabilitó la primera vez sigue siendo suyo (unlock lo devuelve)
     samba = _samba_disable(user) or bool(prior and prior["revert"].get("samba"))
-    _core.register_block(finding, {"tool": "usermod", "user": user, "uid": uid,
+    blocking.register_block(finding, {"tool": "usermod", "user": user, "uid": uid,
                              "was_locked": was_locked, "expire": expire,
                              **({"system": True} if system else {}), **({"samba": True} if samba else {})},
                    ttl_min=None, replaces=intent)
@@ -551,14 +551,14 @@ def _block_origin(origin: str, user: str, cfg: dict | None, locked: bool = True,
     if not locked:
         f["fp_key"] = f"auth_bruteforce|origen de la sesión cerrada de {user}: {origin}"
         f["detail"] = tr("origin of the session closed for {user}: {origin}", user=user, origin=origin)
-    reason = _core.protected_reason(f, cfg)
+    reason = policy.protected_reason(f, cfg)
     if reason:
         return tr("its IP {origin} is not blocked: {reason}", origin=origin, reason=reason)
     if indefinite:
         f["group"] = f"intrusion:{user}"
-    status, revert = _core._execute_tier1(f, cfg, ttl_min=None if indefinite else _base.DEFAULT_TTL_MIN)
+    status, revert = tier1._execute_tier1(f, cfg, ttl_min=None if indefinite else _base.DEFAULT_TTL_MIN)
     if revert and not revert.get("existing"):   # 07-#7: lo que ya estaba bloqueado no gasta freno
-        _core._note_action(finding=f)
+        blocking._note_action(finding=f)
     return status
 
 
@@ -641,7 +641,7 @@ def apply_verdicts(pairs: list[tuple[dict, dict]], verdicts: list[dict], enforce
                 continue
             if v["verdict"] not in ("threat", "suspicion") or v["confidence"] < threshold:
                 continue
-            st = _core.load_findings()
+            st = findings_store.load_findings()
             item = str((finding.get("target") or {}).get("user") or "")
             user, _, origin = item.partition("@")
             refusal = _verdict_refusal(user, origin, st.get(v["id"]), enforce, cfg, now)
@@ -651,7 +651,7 @@ def apply_verdicts(pairs: list[tuple[dict, dict]], verdicts: list[dict], enforce
                        "verdict": v, "detail": finding.get("detail"), "lock": refusal,
                        "closed": [], "survivors": [], "origin_block": None}
                 rep["summary"] = identity._identity_summary(rep) + tr("\n  Still waiting on you:  arx "
-                                                             "authorize {v}", v=_core.pending_id_of(v['id']))
+                                                             "authorize {v}", v=tier2.pending_id_of(v['id']))
                 _base.record({"kind": "identity_refused", "sev": finding.get("sev"), "detail": finding.get("detail"),
                         "result": rep["summary"], "verdict": v})
                 reports.append(rep)
@@ -661,14 +661,14 @@ def apply_verdicts(pairs: list[tuple[dict, dict]], verdicts: list[dict], enforce
                 # el modelo nunca actúa sobre root ni la última cuenta de administración, ni con --enforce: eso
                 # solo lo hace una persona con su palabra (`arx authorize`), y se le dice cómo
                 rep["summary"] += tr("\n  To block its origin and close that session:  arx authorize {v}",
-                                     v=_core.pending_id_of(v["id"]))
+                                     v=tier2.pending_id_of(v["id"]))
             if rep["locked"]:
                 config.write_json(_llm_locks_path(), _recent_llm_locks(now) + [_base._iso(now)])
-                _core._save_pending([p for p in _core._load_pending() if not _core.pending_is(p, v["id"])])
+                tier2._save_pending([p for p in tier2._load_pending() if not tier2.pending_is(p, v["id"])])
                 if v["id"] in st:
                     st[v["id"]]["status"] = tr("locked by model verdict → your call: arx unlock "
                                                "{user}", user=user)
-                    _core._save_findings(st)
+                    findings_store._save_findings(st)
             reports.append(rep)
     return reports
 
@@ -678,7 +678,7 @@ def locked_accounts() -> list[dict]:
     es un recordatorio, pero solo una persona la desbloquea."""
     return [{"user": b["revert"].get("user"), "since": b.get("applied_at"), "detail": b.get("detail"),
              **({"kept_by": b["kept_by"], "kept_at": b.get("kept_at")} if b.get("kept_by") else {})}
-            for b in _core._load_blocks() if _core._is_account_lock(b)]
+            for b in blocking._load_blocks() if blocking._is_account_lock(b)]
 
 
 def keep_account_locked(user: str, by: str, now=None) -> tuple[bool, str]:
@@ -686,13 +686,13 @@ def keep_account_locked(user: str, by: str, now=None) -> tuple[bool, str]:
     una decisión (sin recordatorios). Endurece: no pide palabra."""
     now = now or _base._now()
     with config.locked():
-        blocks = _core._load_blocks()
-        mine = [b for b in blocks if _core._is_account_lock(b) and b["revert"].get("user") == user]
+        blocks = blocking._load_blocks()
+        mine = [b for b in blocks if blocking._is_account_lock(b) and b["revert"].get("user") == user]
         if not mine:
             return False, tr("Arx has not locked account {user}.", user=user)
         for b in mine:
             b.update(kept_by=str(by)[:40], kept_at=_base._iso(now))
-        _core._save_blocks(blocks)
+        blocking._save_blocks(blocks)
     _base.record({"kind": "account_kept_locked", "sev": "info", "user": user, "by": str(by)[:40],
             "detail": tr("account {user} stays locked by decision of {by}", user=user, by=str(by)[:40])})
     return True, tr("account {user} stays locked; it is no longer waiting for a decision", user=user)
@@ -701,14 +701,14 @@ def keep_account_locked(user: str, by: str, now=None) -> tuple[bool, str]:
 def unkeep_account(user: str) -> tuple[bool, str]:
     """Deshace «mantener bloqueada»: la cuenta sigue bloqueada y vuelve a esperar una decisión."""
     with config.locked():
-        blocks = _core._load_blocks()
-        mine = [b for b in blocks if _core._is_account_lock(b) and b["revert"].get("user") == user]
+        blocks = blocking._load_blocks()
+        mine = [b for b in blocks if blocking._is_account_lock(b) and b["revert"].get("user") == user]
         if not mine:
             return False, tr("Arx has not locked account {user}.", user=user)
         for b in mine:
             b.pop("kept_by", None)
             b.pop("kept_at", None)
-        _core._save_blocks(blocks)
+        blocking._save_blocks(blocks)
     return True, tr("account {user} is still locked and waiting for your decision again", user=user)
 
 
@@ -719,27 +719,27 @@ def unlock_account(user: str) -> str | None:
     mismo hallazgo, ni se vuelve a pedir autorización para ello.
     """
     with config.locked():
-        blocks = _core._load_blocks()
-        mine = [b for b in blocks if _core._is_account_lock(b) and b["revert"].get("user") == user]
+        blocks = blocking._load_blocks()
+        mine = [b for b in blocks if blocking._is_account_lock(b) and b["revert"].get("user") == user]
         if not mine:
             return None
-        done = _core._apply_revert(mine[0]["revert"]) if _base._is_linux_root() else tr("ready to run on the target")
-        if _core.revert_failed(done):
+        done = actuators._apply_revert(mine[0]["revert"]) if _base._is_linux_root() else tr("ready to run on the target")
+        if blocking.revert_failed(done):
             return done  # sigue bloqueada: no se finge
         # su IP de origen tampoco debe seguir cerrada una hora más; lo que alguien decidió mantener o hacer
         # permanente es otra decisión, sobre esa IP: se respeta (se levanta con arx blocks lift)
         origin = [b for b in blocks if b.get("origin_of") == user and b.get("decision") not in ("kept", "permanent")]
         for b in origin:
             if _base._is_linux_root():
-                _core._apply_revert(b.get("revert"))
-        _core._save_blocks([b for b in blocks if b not in mine and b not in origin])
-        _core._note_reverted(mine, "unlock")
-        st = _core.load_findings()
+                actuators._apply_revert(b.get("revert"))
+        blocking._save_blocks([b for b in blocks if b not in mine and b not in origin])
+        blocking._note_reverted(mine, "unlock")
+        st = findings_store.load_findings()
         for e in st.values():
             if e.get("kind") == "login_users" and str(e.get("item", "")).partition("@")[0] == user:
                 e["human_cleared"] = True
-        _core._save_findings(st)
-        _core._save_pending([p for p in _core._load_pending() if not (
+        findings_store._save_findings(st)
+        tier2._save_pending([p for p in tier2._load_pending() if not (
             p.get("kind") == "login_users"
             and str((p.get("target") or {}).get("user", "")).partition("@")[0] == user)])
     # B100 (señuelo, 11-dic): la prueba que tenía la cuenta queda juzgada; fuera del bloqueo del estado (ver intrusion)

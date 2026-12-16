@@ -16,7 +16,7 @@ from datetime import timedelta
 from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import selfnet, vitals
-from arx.modules.response import _base, _core, confinement, identity, intents, netmem
+from arx.modules.response import _base, actuators, blocking, confinement, decide, identity, intents, netmem
 
 
 # ── ejecución Tier 1 ─────────────────────────────────────────────────────────
@@ -305,7 +305,7 @@ def lift_untouchable(now=None) -> list[dict]:
     una intrusión o un bloqueo permanente no se levantan nunca solos (_never_lift: se avisa, una vez al día). El aviso es
     medio y nombra el destino de Arx y la IP compartida."""
     now = now or _base._now()
-    blocks = _core._load_blocks()
+    blocks = blocking._load_blocks()
     hits = []
     for b in blocks:
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
@@ -318,7 +318,7 @@ def lift_untouchable(now=None) -> list[dict]:
         return []
     lifted, notices = [], []
     with config.locked():
-        blocks = _core._load_blocks()
+        blocks = blocking._load_blocks()
         for b, ip, why in hits:
             cur = next((x for x in blocks if x.get("fp") == b.get("fp") and x.get("revert") == b.get("revert")), None)
             if cur is None:
@@ -328,13 +328,13 @@ def lift_untouchable(now=None) -> list[dict]:
                     cur["shared_notice"] = _base._iso(now)[:10]   # un aviso al día, no uno por barrido
                     notices.append(("kept", cur, ip, why))
                 continue
-            if _base._is_linux_root() and _core._apply_revert(cur.get("revert")) is None:
+            if _base._is_linux_root() and actuators._apply_revert(cur.get("revert")) is None:
                 continue   # no se pudo quitar del kernel: sigue y se reintenta en el barrido siguiente
             blocks.remove(cur)
             lifted.append(cur)
             notices.append(("lifted", cur, ip, why))
         if notices:
-            _core._save_blocks(blocks)
+            blocking._save_blocks(blocks)
     for what, b, ip, why in notices:
         ip, why = str(ip or ""), str(why or "")
         if what == "lifted":
@@ -364,7 +364,7 @@ def renew_native(now=None) -> int:
         until = _base._parse_dt(b.get("native_until"))
         return until is None or until - now <= timedelta(minutes=_base.LONG_NATIVE_MIN - _base.RENEW_AFTER_MIN)
 
-    todo = [b for b in _core._load_blocks() if due(b)]
+    todo = [b for b in blocking._load_blocks() if due(b)]
     if not todo:
         return 0
     # 04-M1/M2: una lectura de la tabla y las renovaciones FUERA del cerrojo de estado (eran un `nft get` y un `nft -f`
@@ -394,14 +394,14 @@ def renew_native(now=None) -> int:
     renewed = 0
     if done:
         with config.locked():
-            blocks = _core._load_blocks()
+            blocks = blocking._load_blocks()
             for b in blocks:
                 if (b.get("fp"), repr(b.get("revert"))) in done and due(b):
                     b["native_until"] = _base._iso(now + timedelta(minutes=_base.LONG_NATIVE_MIN))
-                    b["nat_o"] = _core._obs_for(now + timedelta(minutes=_base.LONG_NATIVE_MIN))
+                    b["nat_o"] = blocking._obs_for(now + timedelta(minutes=_base.LONG_NATIVE_MIN))
                     renewed += 1
             if renewed:
-                _core._save_blocks(blocks)
+                blocking._save_blocks(blocks)
     for b in failed:
         _base.record({"kind": "renew_failed", "sev": "high", "detail": b.get("detail"), "reverted": b.get("revert"),
                 "result": tr("Arx could not renew this block in the firewall {n} times in a row: if it is not fixed "
@@ -421,7 +421,7 @@ def _ip_blocked_until(ip: str, now=None, tools=("nft_ip", "ufw_ip")):
     solo el bloqueo pleno)."""
     now = now or _base._now()
     best = None
-    for b in _core._load_blocks():
+    for b in blocking._load_blocks():
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
         if rv.get("tool") not in tools or str(rv.get("ip")) != str(ip):
             continue
@@ -438,7 +438,7 @@ def _already_blocked(ip: str, ttl_min: int | None, tools=("nft_ip", "ufw_ip"), n
     bloquear. Una petición con plazo nunca acorta ni alarga un bloqueo vigente: es el mismo ataque visto otra vez (la
     huella de la fuerza bruta cambia con el número de fallos), y si vuelve cuando el bloqueo vence, la escalera sube
     entonces. Solo una petición sin plazo (el origen de una intrusión confirmada) sustituye a uno con plazo."""
-    cur = _ip_blocked_until(ip, now or _core._decision_now(), tools=tools)
+    cur = _ip_blocked_until(ip, now or decide._decision_now(), tools=tools)
     if cur is None or (cur != "forever" and not ttl_min):
         return None
     return cur
@@ -645,15 +645,15 @@ def restore_kernel_blocks(now=None) -> dict | None:
         return None
     # revisión N5: el arranque temprano (arx service restore, antes de la red) repone sin haber pasado por la vuelta del
     # guardián: primero, los plazos reanclados al tiempo observado (tras días apagada, la pared diría «vencido»)
-    if _core._clock_noted[0] is None or time.monotonic() - _core._clock_noted[0] > 10:
+    if blocking._clock_noted[0] is None or time.monotonic() - blocking._clock_noted[0] > 10:
         try:
-            _core.note_clock()
+            blocking.note_clock()
         except Exception as _err:  # noqa: BLE001 - reponer no depende de esto
             vitals.swallowed("response.restore_kernel_blocks", _err)
             pass
     now = now or _base._now()
-    _core.ensure_permanent(now)
-    _core.upgrade_blocks(now)
+    blocking.ensure_permanent(now)
+    blocking.upgrade_blocks(now)
     renew_native(now)   # 03-H5: lo que sigue sin plazo para Arx, renovado en el kernel antes de que caduque allí
     try:
         selfnet.destinations()   # 03-H2: los destinos de Arx, resueltos al arrancar y cada hora (en segundo plano)
@@ -663,7 +663,7 @@ def restore_kernel_blocks(now=None) -> dict | None:
         pass
     # 03-H8: lo que aún es una intención no se repone (si la acción falla, quedaría en el kernel sin registro): la
     # decide quien la anotó o, si murió, reconcile_intents
-    blocks = [b for b in _core._load_blocks() if isinstance(b, dict) and not b.get("intent")]
+    blocks = [b for b in blocking._load_blocks() if isinstance(b, dict) and not b.get("intent")]
     confines = [b for b in blocks if isinstance(b.get("revert"), dict) and b["revert"].get("tool") == "confine"]
     # lo que caduca y aún no caducó, y lo que espera una decisión sin plazo (el C2 y el origen de una intrusión): un
     # reinicio no puede devolverle su canal al atacante
@@ -730,7 +730,7 @@ def restore_kernel_blocks(now=None) -> dict | None:
         # arriba y aquí (otro proceso: la CLI, Telegram, la consola), no se repone ni se anuncia un firewall vaciado
         # (lab de red, u24: el C2 que el operador acababa de soltar volvía a la lista con un aviso alto falso)
         with config.locked():
-            if not any(x.get("fp") == b.get("fp") and x.get("revert") == b.get("revert") for x in _core._load_blocks()):
+            if not any(x.get("fp") == b.get("fp") and x.get("revert") == b.get("revert") for x in blocking._load_blocks()):
                 continue
             if _nft_has(name, element) is not False:   # sin saberlo, no se anuncia que desapareció
                 continue
@@ -748,12 +748,12 @@ def restore_kernel_blocks(now=None) -> dict | None:
                 continue
             restored += r.returncode == 0 and not expected
             if r.returncode == 0 and exp is None:
-                fresh = _core._load_blocks()
+                fresh = blocking._load_blocks()
                 for x in fresh:
                     if x.get("fp") == b.get("fp") and x.get("revert") == b.get("revert"):
                         x["native_until"] = _base._iso(now + timedelta(minutes=_base.LONG_NATIVE_MIN))
-                        x["nat_o"] = _core._obs_for(now + timedelta(minutes=_base.LONG_NATIVE_MIN))
-                _core._save_blocks(fresh)
+                        x["nat_o"] = blocking._obs_for(now + timedelta(minutes=_base.LONG_NATIVE_MIN))
+                blocking._save_blocks(fresh)
     if gen is not None and restored == missing and not report["failed"]:  # todo en su sitio: la generación de después
         _kernel_verified.update(gen=_ruleset_generation(), sig=sig, at=mono)
     if not missing:
@@ -1036,7 +1036,7 @@ def sync_c2u_peers() -> bool:
     if not listing or "set c2u_peer4 " not in listing:
         return False
     peers = {4: set(), 6: set()}
-    for b in _core.blocks_in_force():
+    for b in blocking.blocks_in_force():
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
         if rv.get("tool") == "nft_c2u":
             try:

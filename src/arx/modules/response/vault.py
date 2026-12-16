@@ -12,7 +12,7 @@ from arx import config
 from arx.i18n import tr
 from arx.modules import vitals
 from arx.redact import printable
-from arx.modules.response import _base, _core, quarantine
+from arx.modules.response import _base, actuators, quarantine, tier2
 
 
 # ── vault: respaldo de ficheros críticos y cuarentena ─────────────────────────
@@ -251,8 +251,8 @@ def _restore_from_vault(key: str, current_files: list[str] | None = None, only: 
     `current_files` se puede inyectar en pruebas; por defecto se deriva de la clave.
     """
     manifest = config.read_json(_vault_manifest_path(), {})
-    own = _core._arx_own_paths()
-    _core.note_own_write(os.path.realpath(sys.executable), self_write=True)   # lo que escribe este proceso no es un intruso
+    own = tier2._arx_own_paths()
+    actuators.note_own_write(os.path.realpath(sys.executable), self_write=True)   # lo que escribe este proceso no es un intruso
     if only is not None and only in own:
         return tr("'{path}' belongs to Arx itself: it is not restored or quarantined", path=only)
     if only is not None:  # B77: la alerta es de un fichero; se restaura ese y nada más
