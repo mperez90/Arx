@@ -351,7 +351,8 @@ def _vfs_of(ino: int, timeout: float = DIAG_TIMEOUT_S) -> tuple[int, int] | None
 
 
 def _pid1_holds(ino: int, proc: str = "/proc") -> bool | None:
-    """¿Ese socket es uno de los descriptores de PID 1? None si no se pueden leer (sin permiso de ptrace sobre PID 1)."""
+    """¿Ese socket es uno de los descriptores de PID 1? None si no se pueden leer: sin permiso de ptrace sobre PID 1, la
+    lista de /proc/1/fd sí se ve (es de root) pero cada enlace da EACCES."""
     want = f"socket:[{ino}]"
     try:
         names = os.listdir(f"{proc}/1/fd")
@@ -361,8 +362,10 @@ def _pid1_holds(ino: int, proc: str = "/proc") -> bool | None:
         try:
             if os.readlink(f"{proc}/1/fd/{name}") == want:
                 return True
+        except PermissionError:
+            return None
         except OSError:
-            continue
+            continue                    # cerrado entre medias
     return False
 
 

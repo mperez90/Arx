@@ -237,6 +237,19 @@ class WhoseDescriptor(_Clean):
         self.assertFalse(sdbus._pid1_holds(4243, proc))
         self.assertIsNone(sdbus._pid1_holds(4242, os.path.join(self.d, "nada")))
 
+    def test_without_ptrace_over_pid_1_the_list_is_seen_but_not_the_links(self):
+        """Como el vigía (sin CAP_SYS_PTRACE): /proc/1/fd se lista, pero cada enlace da EACCES. Eso es no poder
+        saberlo, no un «no es de PID 1»."""
+        proc = os.path.join(self.d, "proc")
+        os.makedirs(os.path.join(proc, "1", "fd"))
+        os.symlink("socket:[4242]", os.path.join(proc, "1", "fd", "7"))
+        with mock.patch.object(sdbus.os, "readlink", side_effect=PermissionError(13, "Permission denied")):
+            self.assertIsNone(sdbus._pid1_holds(4242, proc))
+        gone = [FileNotFoundError(2, "gone"), "socket:[4242]"]
+        with mock.patch.object(sdbus.os, "listdir", lambda p: ["3", "7"]), \
+                mock.patch.object(sdbus.os, "readlink", side_effect=gone):
+            self.assertTrue(sdbus._pid1_holds(4242, proc))        # uno cerrado entre medias no corta la búsqueda
+
 
 @unittest.skipUnless(LINUX and hasattr(socket, "AF_NETLINK"), "sock_diag: Linux")
 class SockDiag(_Clean):
