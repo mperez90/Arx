@@ -19,7 +19,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import config  # noqa: E402
-from arx.modules import bpflsm, selfprotect, service  # noqa: E402
+from arx.modules import bpflsm, gate, selfprotect, service  # noqa: E402
 
 
 class Base(unittest.TestCase):
@@ -34,6 +34,7 @@ class Base(unittest.TestCase):
         p = mock.patch.object(selfprotect, "SHUTDOWN_MARK", os.path.join(self.d, "shutdown-seen"))
         p.start()
         self.addCleanup(p.stop)
+        self.addCleanup(gate._rested.clear)
         self.addCleanup(config._rest.update, on=False)   # el reposo del disco de un apagado es de todo el proceso
 
 

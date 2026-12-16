@@ -43,6 +43,8 @@ class _Clean(unittest.TestCase):
     """Lo que es de todo el proceso (el reposo del disco del gate, lo que vio sdbus) empieza y acaba limpio."""
 
     def setUp(self):
+        from arx.modules import gate
+        self.addCleanup(gate._rested.clear)
         self.addCleanup(config._rest.update, on=False)
         self.addCleanup(sdbus._bus.update, vfs=None, foreign=None)
         sdbus._bus.update(vfs=None, foreign=None)

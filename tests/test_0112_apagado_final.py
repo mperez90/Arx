@@ -38,6 +38,7 @@ class _Clean(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
+        self.addCleanup(gate._rested.clear)
         self.addCleanup(config._rest.update, on=False)
         self.addCleanup(sdbus._bus.update, vfs=None, foreign=None)
         sdbus._bus.update(vfs=None, foreign=None)
@@ -539,6 +540,8 @@ class UninstallingForgetsTheWatch(_Gate):
         self.assertEqual(dnsearly.findings(), [])
 
     def test_the_uninstall_tells_the_gate_before_stopping_it(self):
+        class Enough(Exception):
+            """Lo que la desinstalación hace después de parar el gate no se prueba aquí."""
         order = []
         with mock.patch.object(service, "_systemd_available", lambda: True), \
                 mock.patch.object(service, "_is_root", lambda: True), \
@@ -551,12 +554,9 @@ class UninstallingForgetsTheWatch(_Gate):
                                   {"ok": True}), \
                 mock.patch.object(service, "_gate_holds_removal", lambda: False), \
                 mock.patch.object(service, "DNSEARLY_UNIT_PATH", self.unit), \
-                mock.patch.object(service.maintenance, "stop_all", lambda: None), \
-                mock.patch.object(service.shutil, "which", lambda x: None):
-            try:
+                mock.patch.object(service.maintenance, "stop_all", side_effect=Enough):
+            with self.assertRaises(Enough):
                 service.uninstall()
-            except Exception:  # noqa: BLE001 - lo que viene después no importa aquí
-                pass
         ops = [o for o in order if o[0] in ("gate", "systemctl")]
         forget = ops.index(("gate", "forget_dns_watch"))
         stop_gate = next(i for i, o in enumerate(ops) if o[0] == "systemctl" and "arx-gate" in o)
