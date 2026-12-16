@@ -148,9 +148,10 @@ class WhatArxWritesIsRegistered(unittest.TestCase):
                 e = statefile.lookup(name, w)
                 if e is not None:
                     writers.setdefault(e, set()).update(mods)
-        # un directorio no cuenta: dentro escribe cada uno lo suyo (en .run, la capa de cualquiera; en vault, response)
+        # .run no cuenta: es la capa en /run de config, donde escribe cualquiera por su cuenta con el disco lleno (o
+        # la reserva y los cerrojos sin /run); los demás directorios, sí
         wrong = sorted(f"{e.where}:{e.name}: dueño {e.owner}, lo escriben {', '.join(sorted(mods))}"
-                       for e, mods in writers.items() if e.shape != "dir" and not {e.owner, *e.also} & mods)
+                       for e, mods in writers.items() if e.name != ".run" and not {e.owner, *e.also} & mods)
         self.assertEqual(wrong, [])
 
 
@@ -200,7 +201,10 @@ class ResponseFilesGoThroughTheRegistry(unittest.TestCase):
                         and node.args:
                     arg = node.args[0]
                     name = getattr(arg.func, "attr", getattr(arg.func, "id", "")) if isinstance(arg, ast.Call) else ""
-                    if name in self.PATH_FUNCS or (isinstance(arg, ast.BinOp) and "OWN_WRITES" in ast.unparse(arg)):
+                    handle = name == "path" and isinstance(arg.func, ast.Attribute) and \
+                        getattr(arg.func.value, "attr", getattr(arg.func.value, "id", "")) in self.HANDLES
+                    if name in self.PATH_FUNCS or handle or \
+                            (isinstance(arg, ast.BinOp) and "OWN_WRITES" in ast.unparse(arg)):
                         left.append(f"{os.path.basename(path)}:{node.lineno}")
         self.assertEqual(left, [])
 

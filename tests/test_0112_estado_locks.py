@@ -256,7 +256,7 @@ HANDLE_FUNCS = {"_actions_file": "actions"}
 
 
 def _handle_kind(call, method):
-    """El fichero vigilado de `<entrada>.read(…)` / `<entrada>.write(…)`, o None."""
+    """El fichero vigilado de `<entrada>.read(…)` / `<entrada>.write(…)` / `<entrada>.path(…)`, o None."""
     f = call.func
     if not (isinstance(f, ast.Attribute) and f.attr == method):
         return None
@@ -308,6 +308,8 @@ def unlocked_state_writes(root: str) -> list[str]:
                     a = _name(st.value)
                     if a in PATHS and not (a in local and isinstance(st.value.func, ast.Name)):
                         var_kind[(fn.name, st.targets[0].id)] = PATHS[a]
+                    elif (h := _handle_kind(st.value, "path")) is not None:   # p = BLOCKS_FILE.path()
+                        var_kind[(fn.name, st.targets[0].id)] = h
 
         def func_of(node):
             cur = node
@@ -329,6 +331,8 @@ def unlocked_state_writes(root: str) -> list[str]:
                     a = _name(arg)
                     if a in PATHS and not (a in local and isinstance(arg.func, ast.Name)):
                         return PATHS[a]
+                    if (h := _handle_kind(arg, "path")) is not None:   # write_json(BLOCKS_FILE.path(), …)
+                        return h
                 if isinstance(arg, ast.Name) and (fn := func_of(call)) is not None:
                     return var_kind.get((fn.name, arg.id))
             return None
@@ -400,9 +404,16 @@ class Structural(unittest.TestCase):
                         response.BLOCKS_FILE.write(blocks + [x], soft=True)
                 def acciones_sin_cerrojo(x, budget):
                     response._actions_file(budget).write([x], part=budget or None)
+                def por_su_ruta(x):
+                    config.write_json(response.BLOCKS_FILE.path(), [x], soft=True)
+                def por_su_ruta_en_variable(x):
+                    p = response.BLOCKS_FILE.path()
+                    config.write_json(p, [x], soft=True)
             """))
         got = unlocked_state_writes(d)
-        self.assertEqual(len(got), 4, got)
+        self.assertEqual(len(got), 6, got)
+        self.assertTrue(any("por_su_ruta:" in g and "sin cerrojo" in g for g in got), got)
+        self.assertTrue(any("por_su_ruta_en_variable" in g and "sin cerrojo" in g for g in got), got)
         self.assertTrue(any("por_el_registro:" in g and "sin releer" in g for g in got), got)
         self.assertTrue(any("acciones_sin_cerrojo" in g and "sin cerrojo" in g for g in got), got)
         self.assertTrue(any("leer_soltar_escribir" in g and "released" in g for g in got))

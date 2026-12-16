@@ -612,10 +612,20 @@ def boot_restore() -> str:
     except Exception as _err:  # noqa: BLE001 - el arranque nunca se para por esto
         vitals.swallowed("response.boot_restore", _err)
         pass
-    reset = nft.restore_kernel_blocks()
-    confined = _restore_confinements() if can_confine else 0
-    msg = tr("containment back in the kernel: {blocks} · confinements: {confined}",
-             blocks=(reset or {}).get("detail") or tr("nothing was missing"), confined=confined)
+    # revisión de T4 (M1): cada paso por su cuenta; si uno falla, el otro se hace igual, se cuenta y se dice
+    broken = tr("could not be checked (an error inside Arx, counted in arx doctor)")
+    try:
+        reset = nft.restore_kernel_blocks()
+        blocks = (reset or {}).get("detail") or tr("nothing was missing")
+    except Exception as _err:  # noqa: BLE001 - el arranque nunca se para por esto
+        vitals.swallowed("response.boot_restore", _err)
+        blocks = broken
+    try:
+        confined = _restore_confinements() if can_confine else 0
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response.boot_restore", _err)
+        confined = broken
+    msg = tr("containment back in the kernel: {blocks} · confinements: {confined}", blocks=blocks, confined=confined)
     _base.record({"kind": "boot_restore", "detail": msg})
     return msg
 

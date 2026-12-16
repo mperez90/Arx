@@ -67,7 +67,7 @@ def _read_findings() -> dict:
     # con el disco lleno (0.1.2, G2) lo nuevo está en la capa en memoria de config, no en el fichero: la firma no cambia
     if sig is not None and c.get("data") is not None and sig == c.get("sig") and not config.has_overlay(path):
         return dict(c["data"])
-    data = FINDINGS_FILE.read()
+    data = FINDINGS_FILE.read(path=path)
     c["sig"], c["data"] = sig, data
     return dict(data)
 

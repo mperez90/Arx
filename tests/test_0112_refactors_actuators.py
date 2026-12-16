@@ -115,13 +115,24 @@ class TheProperties(unittest.TestCase):
         self.assertEqual(self.by("self_expiring"), set(response._NFT_ELEMENT))
         self.assertEqual(self.by("renewable"), set(response._NFT_ELEMENT) - {"nft_flood"})
         self.assertEqual(self.by("never_lifts"), {"nft_c2", "nft_c2u", "nft_c2s"})
-        self.assertEqual({t: a.setup for t, a in response.REGISTRY.items() if a.setup},
-                         {"nft_net": "_nft_setup_net", "nft_scan": "_nft_setup_scan"})
+        self.assertEqual({t for t, a in response.REGISTRY.items() if a.setup is not None}, {"nft_net", "nft_scan"})
         self.assertEqual(response._PERSISTENT_TOOLS, frozenset(self.by("persistent")))
         self.assertEqual(response._LIFTABLE_TOOLS, frozenset(self.by("liftable")))
-        for a in response.REGISTRY.values():
-            if a.setup:
-                self.assertTrue(callable(getattr(response, a.setup)), a.setup)
+
+    def test_the_nft_setup_is_found_in_nft_itself_and_late_bound(self):
+        """La preparación la da nft (SETUPS), no un nombre en texto: en el módulo que la llama, y lo que se sustituya
+        en nft llega."""
+        nftmod = vars(sys.modules["arx.modules.response.nft"])
+        self.assertEqual(set(nftmod["SETUPS"]), {"nft_net", "nft_scan"})
+        self.assertTrue(set(nftmod["SETUPS"]) <= set(response.REGISTRY))
+        for name in ("_nft_setup_net", "_nft_setup_scan"):
+            self.assertTrue(callable(nftmod.get(name)), name)
+        seen = []
+        with mock.patch.object(response, "_nft_setup_net", lambda: seen.append("net") or True), \
+                mock.patch.object(response, "_nft_setup_scan", lambda: seen.append("scan") or True):
+            response.REGISTRY["nft_net"].setup()
+            response.REGISTRY["nft_scan"].setup()
+        self.assertEqual(seen, ["net", "scan"])
 
     def test_where_an_intent_goes(self):
         for tool in ("usermod", "confine", "ufw", "ufw_ip", "pkg_rollback"):
@@ -199,6 +210,83 @@ class TheResponders(unittest.TestCase):
                       {"kind": "reverse_shell", "target": {"port": 4444}}, {"kind": "rootkit_process", "target": {}},
                       {"kind": "no_such_kind"}):
                 self.assertEqual(response._execute_tier1(f), response._proposal(), f)
+
+
+class PuttingBlocksBack(unittest.TestCase):
+    """restore_kernel_blocks y boot_restore (revisión de T4, M1): la preparación de la red y del escaneo, y bloqueo a
+    bloqueo: si uno falla, los demás vuelven igual, y el fallo se cuenta y se dice."""
+
+    def setUp(self):
+        import shutil
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        for k, sub in (("ARX_STATE_DIR", "state"), ("ARX_CONFIG_DIR", "cfg")):
+            p = mock.patch.dict(os.environ, {k: os.path.join(d, sub)})
+            p.start()
+            self.addCleanup(p.stop)
+        self.calls, self.setups, self.swallowed = [], [], []
+        test = self
+
+        def fake_run(argv, **kw):
+            test.calls.append(" ".join(argv))
+            return mock.Mock(stdout="", stderr="", returncode=1 if argv[:2] == ["nft", "get"] else 0)
+        from arx.modules import vitals
+        for obj, name, value in ((response, "_is_linux_root", lambda: True), (response, "_nft_setup", lambda: True),
+                                 (response, "_nft_available", lambda: True),
+                                 (response, "_nft_setup_net", lambda: test.setups.append("net") or True),
+                                 (response, "_nft_setup_scan", lambda: test.setups.append("scan") or True),
+                                 (response.subprocess, "run", fake_run),
+                                 (response.shutil, "which", lambda c: f"/usr/sbin/{c}"),
+                                 (vitals, "swallowed", lambda where, err: test.swallowed.append((where, err)))):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        from datetime import datetime, timezone
+        self.now = datetime.now(timezone.utc).replace(microsecond=0)
+        for rv in ({"tool": "nft_scan", "ip": "203.0.113.8"}, {"tool": "nft_net", "net": "198.51.100.0/24"},
+                   {"tool": "nft_ip", "ip": "203.0.113.7"}):
+            response.register_block({"detail": rv["tool"]}, rv, ttl_min=30, now=self.now)
+
+    def added(self):
+        return [c for c in self.calls if c.startswith("nft add element")]
+
+    def test_the_net_and_scan_sets_are_prepared_first_and_every_block_comes_back(self):
+        from datetime import timedelta
+        found = response.restore_kernel_blocks(now=self.now + timedelta(minutes=5))
+        self.assertEqual(self.setups, ["net", "scan"])   # en el orden del registro
+        self.assertEqual(len(self.added()), 3, self.added())
+        self.assertIn("3 de 3", found["detail"])
+
+    def test_one_block_that_fails_does_not_keep_the_others_out(self):
+        from datetime import timedelta
+        real = response.of
+
+        class Broken:
+            setup = None
+
+            def reapply(self, rv, timeout):
+                raise RuntimeError("roto")
+
+        def of(rv):
+            return Broken() if isinstance(rv, dict) and rv.get("tool") == "nft_net" and self.setups else real(rv)
+        with mock.patch.object(response, "of", of):
+            found = response.restore_kernel_blocks(now=self.now + timedelta(minutes=5))
+        self.assertEqual(len(self.added()), 2, self.added())   # el de la IP y el del escaneo vuelven
+        self.assertTrue(any(where == "response.restore_kernel_blocks" and isinstance(err, RuntimeError)
+                            for where, err in self.swallowed))
+        self.assertIn("1 bloqueo(s) no se pudieron comprobar ni reponer", found["detail"])
+
+    def test_boot_restore_puts_back_confinements_even_if_the_blocks_fail(self):
+        def broken(now=None):
+            raise RuntimeError("roto")
+        with mock.patch.object(response, "restore_kernel_blocks", broken), \
+                mock.patch.object(response, "_nft_setup_confine", lambda: True), \
+                mock.patch.object(response, "_restore_confinements", lambda report=None: 2):
+            msg = response.boot_restore()
+        self.assertIn("no se pudo comprobar", msg)
+        self.assertIn("2", msg)
+        self.assertTrue(any(where == "response.boot_restore" for where, _e in self.swallowed))
 
 
 if __name__ == "__main__":

@@ -354,7 +354,11 @@ class Actuator:
     renewable = False       # su plazo largo en el kernel se renueva y se repone si falta (no la marca de una
     #                         inundación, que gobierna el kernel)
     never_lifts = False     # un corte de C2: nunca se levanta solo (_never_lift)
-    setup = None            # la preparación de nft que necesita antes de reponerse (el nombre de la función de nft)
+
+    @property
+    def setup(self):
+        """La preparación de nft que necesita antes de reponerse (nft.SETUPS), o None."""
+        return nft.SETUPS.get(self.tool)
 
     def argv(self, rv: dict) -> list[str] | None:
         """La orden que la deshace, validada (None si algo no encaja)."""
@@ -375,10 +379,8 @@ class _NftElement(Actuator):
 
     self_expiring = True
 
-    def __init__(self, tool: str, liftable: bool = False, renewable: bool = True, never_lifts: bool = False,
-                 setup: str | None = None):
-        self.tool, self.liftable, self.renewable, self.never_lifts, self.setup = \
-            tool, liftable, renewable, never_lifts, setup
+    def __init__(self, tool: str, liftable: bool = False, renewable: bool = True, never_lifts: bool = False):
+        self.tool, self.liftable, self.renewable, self.never_lifts = tool, liftable, renewable, never_lifts
 
     def argv(self, rv):
         # 03-H13: el mismo elemento que se puso, de la misma función estricta (sin texto libre ni zona IPv6)
@@ -647,8 +649,8 @@ class _Usermod(Actuator):
 # los elementos de nft en el orden de nft._NFT_ELEMENT (la prueba de R1 lo comprueba)
 NFT_TOOLS = ("nft", "nft_ip", "nft_c2", "nft_c2u", "nft_c2s", "nft_c2u_peer", "nft_tarpit", "nft_flood", "nft_ctr_iso",
              "nft_net", "nft_scan")
-_NFT_PROPS = {"nft_ip": {"liftable": True}, "nft_scan": {"liftable": True, "setup": "_nft_setup_scan"},
-              "nft_tarpit": {"liftable": True}, "nft_net": {"liftable": True, "setup": "_nft_setup_net"},
+_NFT_PROPS = {"nft_ip": {"liftable": True}, "nft_scan": {"liftable": True},
+              "nft_tarpit": {"liftable": True}, "nft_net": {"liftable": True},
               "nft_c2": {"liftable": True, "never_lifts": True}, "nft_c2u": {"never_lifts": True},
               "nft_c2s": {"never_lifts": True},
               # la marca de una inundación la gobierna el kernel: cae cuando PARA y Arx no la renueva ni la repone
@@ -680,12 +682,13 @@ def note_own_write(tool: str, self_write: bool = False, at: float | None = None)
     """Antes de que Arx escriba un fichero de identidad: `tool` lanzado por este proceso (o, con `self_write`, este
     mismo proceso escribiendo)."""
     at = time.time() if at is None else at
+    path = OWN_WRITES_FILE.path()
     with config.locked("own-writes"):
-        items = OWN_WRITES_FILE.read([])
+        items = OWN_WRITES_FILE.read([], path=path)
         items = [e for e in items if isinstance(e, dict) and at - float(e.get("at") or 0) < OWN_WRITES_TTL_S] \
             if isinstance(items, list) else []
         items.append({("pid" if self_write else "ppid"): os.getpid(), "tool": os.path.basename(tool), "at": at})
-        OWN_WRITES_FILE.write(items[-64:], soft=True)
+        OWN_WRITES_FILE.write(items[-64:], soft=True, path=path)
 
 
 def own_write(pid, ppid, exe, at) -> bool:

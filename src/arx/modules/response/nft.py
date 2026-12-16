@@ -10,7 +10,6 @@ import shutil
 import socket
 import struct
 import subprocess
-import sys
 import time
 from datetime import timedelta
 
@@ -183,6 +182,10 @@ _NFT_ELEMENT = {"nft": lambda r: (f"block_{_proto_of(r)}", str(_port_of(r))),
                 "nft_ctr_iso": lambda r: (f"ctr_iso{_ip_of(r).version}", str(_ip_of(r))),
                 "nft_net": lambda r: (f"block_net{_net_of(r).version}", str(_net_of(r))),
                 "nft_scan": lambda r: (f"scan_block{_ip_of(r).version}", str(_ip_of(r)))}
+
+# 05-B R1b: la preparación de los sets que la necesitan antes de reponer sus elementos, por herramienta (el registro la
+# da como `setup`). Con enlace tardío: lo que una prueba sustituya en nft también llega, y ruff ve los nombres
+SETUPS = {"nft_net": lambda: _nft_setup_net(), "nft_scan": lambda: _nft_setup_scan()}
 
 
 def _element_of(r) -> tuple[str, str]:
@@ -696,10 +699,14 @@ def restore_kernel_blocks(now=None) -> dict | None:
         return None
     report = {"failed": 0}
     if confines:
-        if not confinement._nft_setup_confine():
+        try:   # revisión de T4 (M1): un error al reponer los confinamientos no deja fuera los bloqueos
+            if not confinement._nft_setup_confine():
+                report["failed"] += 1
+            elif (n := confinement._restore_confinements(report)):
+                _base.record({"kind": "confinement_restored", "detail": tr("{n} confinement(s) put back", n=n)})
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("response.restore_kernel_blocks", _err)
             report["failed"] += 1
-        elif (n := confinement._restore_confinements(report)):
-            _base.record({"kind": "confinement_restored", "detail": tr("{n} confinement(s) put back", n=n)})
     if not active:
         if gen is not None and not report["failed"]:
             _kernel_verified.update(gen=_ruleset_generation(), sig=sig, at=mono)
@@ -715,48 +722,69 @@ def restore_kernel_blocks(now=None) -> dict | None:
     v["epoch"] = _tracking["epoch"]
     tools = {b["revert"].get("tool") for b, _exp in active}
     for act in actuators.REGISTRY.values():   # en el orden del registro: la red, después el escaneo
-        if act.setup and act.tool in tools:
-            getattr(sys.modules[__name__], act.setup)()   # por el módulo: lo que una prueba sustituya, también
-    missing, restored = 0, 0
+        if act.setup is not None and act.tool in tools:
+            try:
+                act.setup()
+            except Exception as _err:  # noqa: BLE001 - sin su set, sus bloqueos no se reponen y se cuentan abajo
+                vitals.swallowed("response.restore_kernel_blocks", _err)
+    missing, restored, broken = 0, 0, 0
     view = _NftView()   # 04-M1: una lectura de la tabla para todos, no un `nft get` por bloqueo
     for b, exp in active:
+        # bloqueo a bloqueo (revisión de T4, M1): un error con uno no deja a los demás fuera del kernel
         try:
-            name, element = _element_of(b["revert"])
-        except ValueError:
-            continue
-        if view.has(name, element):
-            continue
-        # Bajo el MISMO cerrojo que «deshacer» y releyendo el registro: si una persona lo levantó entre la lectura de
-        # arriba y aquí (otro proceso: la CLI, Telegram, la consola), no se repone ni se anuncia un firewall vaciado
-        # (lab de red, u24: el C2 que el operador acababa de soltar volvía a la lista con un aviso alto falso)
-        with config.locked():
-            if not any(x.get("fp") == b.get("fp") and x.get("revert") == b.get("revert") for x in blocking._load_blocks()):
-                continue
-            if _nft_has(name, element) is not False:   # sin saberlo, no se anuncia que desapareció
-                continue
-            # 03-H5: lo que espera una decisión lleva el plazo largo en el kernel; si se fue porque ese plazo venció
-            # (Arx estuvo parado más de una semana), faltar es lo esperado: se repone sin anunciar un firewall vaciado
-            until = _base._parse_dt(b.get("native_until")) if exp is None else None
-            expected = until is not None and until <= now + timedelta(seconds=_base.KERNEL_GRACE_S)
-            missing += not expected
-            timeout = _native_timeout(max(1, int((exp - now).total_seconds() // 60) + 1)) if exp else \
-                _native_timeout(None)
             try:
-                r = actuators.of(b["revert"]).reapply(b["revert"], timeout)
-            except (OSError, subprocess.TimeoutExpired):
+                name, element = _element_of(b["revert"])
+            except ValueError:
                 continue
-            restored += r.returncode == 0 and not expected
-            if r.returncode == 0 and exp is None:
-                fresh = blocking._load_blocks()
-                for x in fresh:
-                    if x.get("fp") == b.get("fp") and x.get("revert") == b.get("revert"):
-                        x["native_until"] = _base._iso(now + timedelta(minutes=_base.LONG_NATIVE_MIN))
-                        x["nat_o"] = blocking._obs_for(now + timedelta(minutes=_base.LONG_NATIVE_MIN))
-                blocking._save_blocks(fresh)
-    if gen is not None and restored == missing and not report["failed"]:  # todo en su sitio: la generación de después
+            if view.has(name, element):
+                continue
+            # Bajo el MISMO cerrojo que «deshacer» y releyendo el registro: si una persona lo levantó entre la lectura de
+            # arriba y aquí (otro proceso: la CLI, Telegram, la consola), no se repone ni se anuncia un firewall vaciado
+            # (lab de red, u24: el C2 que el operador acababa de soltar volvía a la lista con un aviso alto falso)
+            with config.locked():
+                if not any(x.get("fp") == b.get("fp") and x.get("revert") == b.get("revert") for x in blocking._load_blocks()):
+                    continue
+                if _nft_has(name, element) is not False:   # sin saberlo, no se anuncia que desapareció
+                    continue
+                # 03-H5: lo que espera una decisión lleva el plazo largo en el kernel; si se fue porque ese plazo venció
+                # (Arx estuvo parado más de una semana), faltar es lo esperado: se repone sin anunciar un firewall vaciado
+                until = _base._parse_dt(b.get("native_until")) if exp is None else None
+                expected = until is not None and until <= now + timedelta(seconds=_base.KERNEL_GRACE_S)
+                missing += not expected
+                timeout = _native_timeout(max(1, int((exp - now).total_seconds() // 60) + 1)) if exp else \
+                    _native_timeout(None)
+                try:
+                    r = actuators.of(b["revert"]).reapply(b["revert"], timeout)
+                except (OSError, subprocess.TimeoutExpired):
+                    continue
+                restored += r.returncode == 0 and not expected
+                if r.returncode == 0 and exp is None:
+                    fresh = blocking._load_blocks()
+                    for x in fresh:
+                        if x.get("fp") == b.get("fp") and x.get("revert") == b.get("revert"):
+                            x["native_until"] = _base._iso(now + timedelta(minutes=_base.LONG_NATIVE_MIN))
+                            x["nat_o"] = blocking._obs_for(now + timedelta(minutes=_base.LONG_NATIVE_MIN))
+                    blocking._save_blocks(fresh)
+        except Exception as _err:  # noqa: BLE001 - se cuenta, se dice abajo y el barrido siguiente lo reintenta
+            vitals.swallowed("response.restore_kernel_blocks", _err)
+            broken += 1
+    if gen is not None and restored == missing and not report["failed"] and not broken:   # todo en su sitio
         _kernel_verified.update(gen=_ruleset_generation(), sig=sig, at=mono)
+    if broken:   # además de lo que faltaba (si faltaba algo): lo que no se pudo comprobar ni reponer
+        found = _restore_found(flushed, restored, missing) if missing else None
+        note = tr("{n} block(s) could not be checked or put back in the kernel: an error inside Arx (counted in arx "
+                  "doctor)", n=broken)
+        if found is None:
+            return {"sev": "high", "kind": "firewall_reset", "fp_key": f"firewall_reset|sin reponer: {broken}",
+                    "detail": note, "why": tr("the others were put back; the next sweep tries these again")}
+        return {**found, "detail": f"{found['detail']} · {note}"}
     if not missing:
         return None
+    return _restore_found(flushed, restored, missing)
+
+
+def _restore_found(flushed: bool, restored: int, missing: int) -> dict:
+    """El hallazgo de lo que faltaba en el kernel: un firewall vaciado (reinicio o flush) o elementos que se fueron."""
     if flushed:
         return {"sev": "high", "kind": "firewall_reset",
                 "fp_key": f"firewall_reset|el firewall se vació (reinicio o flush): {restored} de {missing} bloqueos repuestos",

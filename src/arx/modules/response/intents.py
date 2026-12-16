@@ -69,7 +69,7 @@ def _own_birth() -> int | None:
 
 def _tool_of(revert) -> str | None:
     """La herramienta de una reversión, solo si es un nombre (texto). Revisión 0.1.2, 05-B P2: las tablas por herramienta
-    (_NFT_ELEMENT, _PERSISTENT_TOOLS) son diccionarios y conjuntos; con un valor que no es texto en el registro (una
+    (_NFT_ELEMENT, actuators.REGISTRY) son diccionarios; con un valor que no es texto en el registro (una
     lista, un objeto) la consulta lanzaba TypeError y cortaba el bucle que la hacía: en expire_blocks, los bloqueos ya
     retirados del registro que venían detrás se quedaban sin deshacer. Ahora es una herramienta desconocida, como
     cualquier otro nombre que Arx no conoce."""
