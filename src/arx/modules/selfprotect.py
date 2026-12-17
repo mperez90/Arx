@@ -3579,8 +3579,19 @@ class Keeper:
             return {"ok": False, "why": "word" if self.word else "no_accounts"}
         self.accts = disk
         self._persist_auth()
+        self._baseline_files()
         self._event("self_accounts_adopted", peer=pid, accounts=sorted(disk["accounts"]))
         return {"ok": True, "adopted": True, "refused": []}
+
+    def _baseline_files(self) -> None:
+        """Las primeras cuentas: desde ahora se vigila lo que hay. Sin cuentas no se vigilaba nada (watch_files), y lo que
+        el guardián escribió mientras tanto no se le podía anunciar a un gate sin cuentas."""
+        for key in [k for k in WATCHED if k != "accounts"]:
+            try:
+                self.files[key] = read_watched(key)
+            except Exception:  # noqa: BLE001
+                self.files[key] = None
+        self.watch = {}
 
     def _attest(self, key: str) -> dict:
         """¿Lo que hay en disco es lo que alguien con cuenta dejó? Lo pregunta el guardián antes de obedecer una
@@ -3791,6 +3802,7 @@ class Keeper:
         if not snap.get("accounts"):
             return {"ok": False, "why": "no_accounts"}
         self.accts = snap
+        self._baseline_files()
         with self.lock:
             self.events.append({"at": time.time(), "action": "self_accounts_adopted", "peer": pid,
                                 "accounts": sorted(snap["accounts"])})
