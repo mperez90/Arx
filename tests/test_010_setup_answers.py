@@ -34,6 +34,9 @@ class Answers(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(self.d, "s")
         os.environ["ARX_CONFIG_DIR"] = os.path.join(self.d, "c")
+        # los códigos ya usados que recuerda el proceso (accounts._MEM) son de otras pruebas: aquí no cuentan
+        for box in accounts._MEM.values():
+            box.clear()
         for target, name, value in ((telegram, "bot_name", self._no_network), (telegram, "detect_chat_id", self._no_network)):
             p = mock.patch.object(target, name, value)
             p.start()

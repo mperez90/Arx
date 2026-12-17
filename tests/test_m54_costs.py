@@ -223,7 +223,7 @@ class RepeatedFindingsAreCountedNotRewritten(unittest.TestCase):
         for path in files:
             with open(path, encoding="utf-8") as f:
                 text += f.read()
-        self.assertIn("atexit.register(flush_seen)", text)
+        self.assertIn("atexit.register(flush_seen, timeout=EXIT_LOCK_S)", text)   # al salir, con plazo para el cerrojo
 
 
 # ── (1b) guard._prepare: un hallazgo verificado e idéntico no se vuelve a enriquecer ─────────────────────────

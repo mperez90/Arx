@@ -208,6 +208,9 @@ def _time_budget(seconds: float):
     if threading.current_thread() is not threading.main_thread() or not hasattr(signal, "SIGALRM"):
         yield
         return
+    if signal.getsignal(signal.SIGALRM) in (signal.SIG_DFL, None) and signal.getitimer(signal.ITIMER_REAL)[0] > 0:
+        yield   # 0.1.2 · apagado: ese reloj ya es el plazo de una salida (selfprotect._exit_deadline): no se toca
+        return
     cpu0, wall0 = time.thread_time(), time.monotonic()
 
     def _expired(*_):

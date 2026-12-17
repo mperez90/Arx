@@ -9534,6 +9534,31 @@ ES = {
         "sigue con el código de antes de la actualización ({age})",
     "it moves to the new code by itself when the guard watches DNS (at most in 15 min):  systemctl status arx":
         "pasa al código nuevo él solo cuando el guardián mira el DNS (como mucho en 15 min):  systemctl status arx",
+    "the unit of Arx's DNS watch is missing ({path}): Arx installed it":
+        "falta la unidad del vigía de DNS de Arx ({path}): Arx la había instalado",
+    "without it the DNS watch does not start at the next boot; to put it back:  sudo arx service refresh-maintenance":
+        "sin ella el vigía de DNS no arranca en el próximo arranque; para volver a ponerla:  sudo arx service "
+        "refresh-maintenance",
+    "a shutdown started and was cancelled: Arx is back ({units})":
+        "un apagado empezó y se canceló: Arx ha vuelto ({units})",
+    "a shutdown was cancelled and part of Arx is not back: {missing}":
+        "un apagado se canceló y parte de Arx no ha vuelto: {missing}",
+    "Arx tried to start it again for 5 min; to start it by hand:  sudo systemctl start {units}":
+        "Arx intentó arrancarlo durante 5 min; para arrancarlo a mano:  sudo systemctl start {units}",
+    "a shutdown that is cancelled halfway is unusual: if it was not you, look at who started it":
+        "un apagado que se cancela a medias no es lo normal: si no fuiste tú, mira quién lo empezó",
+    "a shutdown has been going on for more than 5 min without finishing; Arx is back on guard meanwhile":
+        "un apagado lleva más de 5 min sin terminar; Arx vuelve a vigilar mientras tanto",
+    "a shutdown has been going on for more than 5 min without finishing":
+        "un apagado lleva más de 5 min sin terminar",
+    "while a shutdown is pending, the services it stopped stay stopped: if it was not you, look at who started it and which unit has not stopped yet":
+        "mientras un apagado no termina, lo que ya paró sigue parado: si no fuiste tú, mira quién lo empezó y qué unidad "
+        "no se ha parado todavía",
+    "what answers on systemd's private socket (/run/systemd/private) is not systemd: Arx does not take its answers":
+        "lo que contesta en el socket privado de systemd (/run/systemd/private) no es systemd: Arx no da por buenas sus "
+        "respuestas",
+    "systemd's answers decide when Arx lets itself be stopped; nobody legitimate puts something else in its place":
+        "lo que contesta systemd decide cuándo se deja parar Arx; nadie legítimo pone otra cosa en su lugar",
     "DNS watch: stopping ({why})":
         "vigía de DNS: se para ({why})",
     "watch the DNS answers this host receives, from boot (systemd runs it)":

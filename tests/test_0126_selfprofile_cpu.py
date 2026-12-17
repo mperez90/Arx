@@ -51,7 +51,11 @@ class CpuWeighted(unittest.TestCase):
         self.assertEqual(len(head), 1, report)
         self.assertIn("ms of CPU", head[0])
         ms = float(head[0].split(": ", 1)[1].split(" ms", 1)[0])
-        self.assertGreater(ms, 100)                       # ~50 muestras × 10 ms, menos la primera
+        # cada muestra le da 10 ms (la primera solo fija el punto de partida): lo que reparte es lo que gastó, sean
+        # cuantas sean las muestras que dio tiempo a tomar en ese segundo (con la máquina cargada, menos de 50)
+        samples = ticks[spin.ident] // 10_000_000
+        self.assertGreaterEqual(samples, 2)
+        self.assertEqual(ms, (samples - 1) * 10.0)
         self.assertIn("spin_here", report.split(head[0], 1)[1])
         self.assertNotIn("## thread arx-test-idle", report)
 

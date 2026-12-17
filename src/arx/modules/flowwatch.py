@@ -30,6 +30,8 @@ import threading
 import time
 from array import array
 
+from arx.modules import vitals
+
 NETLINK_SOCK_DIAG, SOCK_DIAG_BY_FAMILY = 4, 20
 NLM_F_REQUEST, NLM_F_DUMP = 0x1, 0x300
 NLMSG_ERROR, NLMSG_DONE = 2, 3
@@ -797,6 +799,57 @@ def _socket_inodes(pid: int, proc: str) -> list[int]:
     return out
 
 
+# 0.1.2: `sh -c «un comando»` (bash, y dash en algunas distribuciones) se convierte en ese comando en el mismo proceso, y
+# una orden corta termina enseguida: cuando el aviso de netlink de la shell se atiende, /proc ya puede decir el comando
+# (o nada). El exec de cada shell lo apunta el aviso de fanotify (execfanwatch), que el núcleo encola antes; aquí se
+# consulta cuando /proc ya no dice una shell (el proceso terminó, o hizo otro exec hace un momento).
+REEXEC_S = 10.0
+EXECS_SEEN_MAX = 4096
+_execs_seen: "collections.OrderedDict[int, float]" = collections.OrderedDict()   # pid → su último exec (netlink)
+_shell_noted: "collections.OrderedDict[int, float]" = collections.OrderedDict()  # pid → cuándo se miró su shell
+
+
+def _seen(table: "collections.OrderedDict[int, float]", pid: int, mono: float) -> float | None:
+    prev = table.pop(pid, None)
+    table[pid] = mono
+    while len(table) > EXECS_SEEN_MAX:
+        table.popitem(last=False)
+    return prev
+
+
+def _start_ticks(pid: int, proc: str) -> int | None:
+    try:
+        with open(f"{proc}/{pid}/stat", "rb") as f:
+            return int(f.read(1024).decode("ascii", "replace").rsplit(")", 1)[1].split()[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _shell_before(pid: int, proc: str, since: float) -> tuple[str, int | None, int | None] | None:
+    """(shell, padre, uid) del exec de una shell que este proceso hizo justo antes (lo apuntó fanotify), o None."""
+    try:
+        from arx.modules import execfanwatch
+        return execfanwatch.shell_exec(pid, start=_start_ticks(pid, proc), since=since)
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("flowwatch._shell_before", _err)
+        return None
+
+
+def _parent(pid: int, proc: str, known: int | None) -> int | None:
+    """El padre: el de /proc; si el proceso ya terminó, el que se apuntó en su exec o el de su aviso de fork."""
+    got = _ppid(pid, proc)
+    if got:
+        return got
+    if known:
+        return known
+    try:
+        from arx.modules import born
+        return born.parent_of(pid)
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("flowwatch._parent", _err)
+        return None
+
+
 def _note_arrivals(socks, owners: dict, base: str, now: float, proc: str) -> dict | None:
     """De un volcado, los sockets de los antecesores que acaban de recibir algo: se anotan. El primero, o None."""
     from arx.modules import selfnet
@@ -835,19 +888,39 @@ def _note_arrivals(socks, owners: dict, base: str, now: float, proc: str) -> dic
 def note_exec(pid: int, proc: str = "/proc", now: float | None = None, socks=None) -> dict | None:
     """Del hilo de exec: si `pid` es una shell o un intérprete y a un antecesor suyo acaba de llegarle algo por un socket
     de salida, se anota (sin juzgar: lo juzga el barrido). Acotado por segundo."""
+    mono = time.monotonic()
+    prev = _seen(_execs_seen, pid, mono)
     try:
         base = os.path.basename(os.readlink(f"{proc}/{pid}/exe").removesuffix(" (deleted)"))
     except OSError:
-        return None
-    if not _CMD_RE.match(base):
-        return None
-    mono = time.monotonic()
+        base = None
+    parent = uid = None
+    if base is not None and _CMD_RE.match(base):
+        _seen(_shell_noted, pid, mono)
+    else:
+        # /proc ya no dice una shell: el proceso ya terminó (nada en /proc) o hizo otro exec hace un momento. Si aquel
+        # exec fue el de una shell, lo dice su aviso del núcleo (fanotify); se mira una vez por proceso
+        noted = _shell_noted.get(pid)
+        if noted is not None and mono - noted <= REEXEC_S:
+            return None
+        if base is not None and (prev is None or mono - prev > REEXEC_S):
+            return None
+        if mono - _cmd_budget["t"] < 1.0 and _cmd_budget["n"] >= CMD_CHECKS_TOTAL_S:
+            return None   # el presupuesto de este segundo, gastado: ni se pregunta al lector
+        shell = _shell_before(pid, proc, mono)
+        if shell is None:
+            return None
+        _seen(_shell_noted, pid, mono)
+        base, parent, uid = shell
     if mono - _cmd_budget["t"] >= 1.0:
         _cmd_budget.update(t=mono, n=0, by={})
     try:
         uid = os.stat(f"{proc}/{pid}").st_uid
     except OSError:
-        return None
+        if uid is None:   # terminó justo después de leer su ejecutable: su padre y su usuario, los de su aviso
+            shell = _shell_before(pid, proc, mono)
+            if shell is not None:
+                parent, uid = shell[1], shell[2]
     if _cmd_budget["n"] >= CMD_CHECKS_TOTAL_S or _cmd_budget["by"].get(uid, 0) >= CMD_CHECKS_PER_S:
         return None
     _cmd_budget["n"] += 1
@@ -857,8 +930,8 @@ def note_exec(pid: int, proc: str = "/proc", now: float | None = None, socks=Non
         _cmd_fds.update(t=mono, pids={})
     owners: dict[int, int] = {}
     cur = pid
-    for _ in range(CMD_ANCESTORS):
-        cur = _ppid(cur, proc)
+    for i in range(CMD_ANCESTORS):
+        cur = _parent(cur, proc, parent) if i == 0 else _ppid(cur, proc)
         if not cur or cur <= 1:
             break
         inodes = _cmd_fds["pids"].get(cur)
