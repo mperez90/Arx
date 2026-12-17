@@ -139,6 +139,15 @@ def _record_pin(kind: str, text: str, detail: str, sev: str = "info", sig: str |
     prev = _pin_mem.get(str(_r._incidents_path())) or {}
     _pin_mem[str(_r._incidents_path())] = {"text": text, "at": None, "mem": True,
                                            **({"incoherent": True} if prev.get("incoherent") else {})}
+    _write_copy(text)
+
+
+def _write_copy(text: str) -> None:
+    """La copia fijada (maintainers.pinned) la escribe el guardián, y se lo dice al gate: un cambio en un fichero vigilado
+    que no hace el guardián es un aviso crítico. Otra orden de arx se queda con el registro y su memoria."""
+    from arx import config
+    if not config.in_service():
+        return
     p = _pinned_path()
     try:
         tmp = p.with_suffix(".tmp")
@@ -175,6 +184,8 @@ def pinned(record: bool = True) -> dict:
                                                        n=len(disk_keys)))
         return {"keys": disk_keys, "state": "fresh", "why": None}
     keys = read_maintainers(anchor)
+    if copy is None and logged and logged.get("text") and not logged.get("incoherent"):
+        _write_copy(logged["text"])   # fijadas por otra orden de arx: el guardián deja la copia
     why = None
     state = "ok"
     if logged and logged.get("incoherent"):
