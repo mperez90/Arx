@@ -20,12 +20,27 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-_TMP = tempfile.mkdtemp(prefix="arx-campofp-")
-os.environ["ARX_CONFIG_DIR"] = os.path.join(_TMP, "cfg")
-os.environ["ARX_STATE_DIR"] = os.path.join(_TMP, "state")
+_TMP = ""
+_ENV = ("ARX_CONFIG_DIR", "ARX_STATE_DIR")
+_saved: dict = {}
+
+
+def setUpModule():
+    """El estado y la configuración de estas pruebas, solo mientras corren (las demás no heredan un directorio borrado)."""
+    global _TMP
+    _TMP = tempfile.mkdtemp(prefix="arx-campofp-")
+    for k in _ENV:
+        _saved[k] = os.environ.get(k)
+    os.environ["ARX_CONFIG_DIR"] = os.path.join(_TMP, "cfg")
+    os.environ["ARX_STATE_DIR"] = os.path.join(_TMP, "state")
 
 
 def tearDownModule():
+    for k in _ENV:
+        if _saved.get(k) is None:
+            os.environ.pop(k, None)
+        else:
+            os.environ[k] = _saved[k]
     shutil.rmtree(_TMP, ignore_errors=True)
 
 
@@ -195,6 +210,7 @@ class B111a_AShortGateRestartIsNotAStoppedGate(unittest.TestCase):
         selfprotect._gate_seen.clear()
         selfprotect._gate_seen.update(started=1000.0, accounts="a1", tainted=False, down=False)
         self.addCleanup(selfprotect._gate_seen.clear)
+        self.addCleanup(accounts._forget_gate)      # un gate que contesta queda «visto»: las demás empiezan sin él
         for p in (mock.patch.object(accounts, "governs_mark", return_value=True),
                   mock.patch.object(selfprotect, "_totp_ident", return_value=(64768, 1234)),
                   mock.patch.object(bpflsm, "secret_sets", return_value=[]),
