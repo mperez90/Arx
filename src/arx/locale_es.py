@@ -58,14 +58,14 @@ ES = {
         "actualizar el slice de mantenimiento tras actualizar el paquete",
     "dpkg --verify did not complete":
         "dpkg --verify no terminó correctamente",
-    "Arx could not run dpkg --verify; file integrity is unknown":
-        "Arx no pudo ejecutar dpkg --verify; la integridad es desconocida",
+    "Arx could not run {tool}; file integrity is unknown":
+        "Arx no pudo ejecutar {tool}; la integridad es desconocida",
     "a failed verification must not be reported as clean":
         "una verificación fallida no debe informarse como limpia",
-    "Arx could not run dpkg --verify in its isolated maintenance slice; file integrity is unknown":
-        "Arx no pudo ejecutar dpkg --verify en su slice aislado de mantenimiento; la integridad es desconocida",
-    "without an isolated dpkg, Arx must not report a clean self-check":
-        "sin un dpkg aislado, Arx no debe informar de una autocomprobación limpia",
+    "Arx could not run {tool} in its isolated maintenance slice; file integrity is unknown":
+        "Arx no pudo ejecutar {tool} en su slice aislado de mantenimiento; la integridad es desconocida",
+    "without an isolated {tool}, Arx must not report a clean self-check":
+        "sin un {tool} aislado, Arx no debe informar de una autocomprobación limpia",
     "changed since installed: {files}":
         "cambiado desde que se instaló: {files}",
     "apt is not available":
@@ -8141,6 +8141,8 @@ ES = {
         'privilegiado, compartiendo los procesos del host, con el socket del runtime o el disco del host dentro: una orden lleva a un intruso del contenedor al host. Si se desplegó así a propósito: arx accept',
     "a process of container {cid} ({image}) is outside it, in the host's {what}: {exe} (pid {pid})":
         'un proceso del contenedor {cid} ({image}) está fuera de él, en el {what} del host: {exe} (pid {pid})',
+    "a process the kernel saw run inside a container or a chroot (cgroup {cgroup}) is outside it, in the host's {what}: {exe} (pid {pid})":
+        'un proceso que el núcleo vio ejecutar dentro de un contenedor o de un chroot (cgroup {cgroup}) está fuera de él, en el {what} del host: {exe} (pid {pid})',
     "from there it sees and changes the host's files as the host: a container escape (nsenter, a mounted host disk, a runtime socket). With --enforce the container is frozen whole":
         'desde ahí ve y cambia los ficheros del host como el host: una huida del contenedor (nsenter, el disco del host montado, un socket del runtime). Con --enforce el contenedor se congela entero',
     'inside container {cid} ({image}) someone ran {exe}: {argv}':

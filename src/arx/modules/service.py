@@ -21,7 +21,7 @@ from pathlib import Path
 
 from arx import config, runcmd
 from arx.i18n import tr
-from arx.modules import maintenance, provenance
+from arx.modules import maintenance, pkgdb, provenance
 
 UNIT_PATH = "/etc/systemd/system/arx.service"
 EARLY_UNIT_PATH = "/etc/systemd/system/arx-firewall.service"
@@ -685,16 +685,20 @@ def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
     rc, unavailable = 0, False
     inside = maintenance._in_arx_service()
     # Lo que `dpkg --verify` da por alerta (md5 distinto y ficheros que faltan) se prueba en proceso contra el
-    # `arx.md5sums` de dpkg: cero scopes cada 5 minutos. Solo lo que no se puede probar así recurre a dpkg.
+    # `arx.md5sums` de dpkg (en un host rpm, contra los digests de su cabecera firmada): cero scopes cada 5 minutos.
+    # Solo lo que no se puede probar así recurre a la herramienta del sistema de paquetes del host, en el slice de
+    # mantenimiento (B110: en Rocky 9 era siempre dpkg).
+    rpm_host = pkgdb.backend() == "rpm"
+    tool = "rpm -V" if rpm_host else "dpkg --verify"
     verified = provenance.verify_package("arx")
     out = ""
     changed = []
     if verified is not None:
         changed = [*verified[0], *verified[1]]
     else:
+        argv = ["rpm", "-V", "--nodeps", "--noscripts", "arx"] if rpm_host else ["dpkg", "--verify", "arx"]
         try:
-            result = runcmd.run(["dpkg", "--verify", "arx"], capture_output=True,
-                                     text=True, timeout=30, via="maintenance")
+            result = runcmd.run(argv, capture_output=True, text=True, timeout=30, via="maintenance")
             out, rc = result.stdout or "", result.returncode
         except maintenance.SlotBusy:
             return findings  # otro auxiliar ocupaba la ranura: la prueba se repite en la próxima vuelta
@@ -703,22 +707,58 @@ def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
         except subprocess.TimeoutExpired:
             out, unavailable = "", True
         except OSError:
-            # Una CLI en macOS o un host sin dpkg no declara integridad: simplemente no hace esta prueba.
+            # Una CLI en macOS o un host sin su sistema de paquetes no declara integridad: no hace esta prueba.
             out, unavailable = "", inside
-        changed = [line.split()[-1] for line in out.splitlines() if len(line) > 2 and line[2] == "5"]
-        changed += [line.split(None, 1)[1].strip() for line in out.splitlines() if line.startswith("missing ")]
+        if rpm_host:
+            parsed = rpm_verify_changes(out)
+            # `rpm -V` sale con 1 si algún atributo difiere (una fecha, un permiso): lo que cuenta es su salida entera
+            if parsed is None or rc not in (0, 1):
+                unavailable = True
+            else:
+                changed, rc = parsed, 0
+        else:
+            changed = [line.split()[-1] for line in out.splitlines() if len(line) > 2 and line[2] == "5"]
+            changed += [line.split(None, 1)[1].strip() for line in out.splitlines() if line.startswith("missing ")]
     if changed:
         findings.append(_tamper(tr("Arx's own files differ from its package: {files}", files=", ".join(changed[:3])),
                                 f"code|{','.join(changed)}"))
     elif unavailable or rc != 0:
-        detail = (tr("Arx could not run dpkg --verify in its isolated maintenance slice; "
-                     "file integrity is unknown") if inside else
-                  tr("Arx could not run dpkg --verify; file integrity is unknown"))
-        why = (tr("without an isolated dpkg, Arx must not report a clean self-check") if inside else
+        detail = (tr("Arx could not run {tool} in its isolated maintenance slice; file integrity is unknown",
+                     tool=tool) if inside else
+                  tr("Arx could not run {tool}; file integrity is unknown", tool=tool))
+        why = (tr("without an isolated {tool}, Arx must not report a clean self-check", tool=tool) if inside else
                tr("a failed verification must not be reported as clean"))
         findings.append({"sev": "high", "kind": "self_check_unavailable", "detail": detail,
-                         "why": why, "fp_key": "self_check_unavailable|dpkg"})
+                         "why": why, "fp_key": f"self_check_unavailable|{'rpm' if rpm_host else 'dpkg'}"})
     return findings
+
+
+# La salida de `rpm -V`: nueve marcas (S M 5 D L U G T P, «.» igual, «?» no se pudo mirar) o «missing», el atributo
+# del fichero (c config, d doc, g ghost, l licencia, r léeme, a artefacto) y la ruta
+_RPM_V_LINE = re.compile(r"^(missing|[.?SM5DLUGTP]{9}) +([cdglra ]) (/.*)$")
+
+
+def rpm_verify_changes(out: str) -> list[str] | None:
+    """Lo que `rpm -V` da por cambiado en los ficheros del paquete (el digest distinto, el destino de un enlace o que
+    falte), sin %config ni %ghost (los cambia su dueño o el programa), como la prueba en proceso. None si una línea no
+    tiene esa forma o un digest no se pudo leer («?»): eso no prueba nada."""
+    changed = []
+    for line in (out or "").splitlines():
+        if not line.strip():
+            continue
+        m = _RPM_V_LINE.match(line)
+        if not m:
+            return None
+        flags, attr, path = m.groups()
+        if attr in ("c", "g"):
+            continue
+        if flags.startswith("missing"):
+            changed.append(path)
+        elif flags[2] == "?":
+            return None
+        elif flags[2] == "5" or flags[4] == "L":
+            changed.append(path)
+    return changed
 
 
 PACKAGED_PYZ = "/usr/lib/arx/arx.pyz"

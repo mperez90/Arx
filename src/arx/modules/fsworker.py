@@ -269,7 +269,8 @@ atexit.register(_close_idle)
 def _spawn():
     import arx
     root = os.path.dirname(os.path.dirname(os.path.abspath(arx.__file__)))
-    env = {k: v for k, v in os.environ.items() if k in ("ARX_LANG", "PATH")}
+    # ARX_STATE_DIR: el trabajador reconoce los ficheros que el núcleo guarda para el gate en el mismo estado (B111b)
+    env = {k: v for k, v in os.environ.items() if k in ("ARX_LANG", "PATH", "ARX_STATE_DIR")}
     return subprocess.Popen([sys.executable, "-I", "-S", "-c", _BOOT, root], stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, cwd="/", bufsize=0)
 

@@ -529,6 +529,40 @@ def lineage_findings(events) -> list[dict]:
     return []
 
 
+CGROUP_FS = "/sys/fs/cgroup"
+
+
+def _cgroup_id(cg_text: str, root: str | None = None) -> int | None:
+    """El id (inodo) del cgroup v2 que dice /proc/<pid>/cgroup, o None."""
+    path = next((ln[3:].strip() for ln in (cg_text or "").splitlines() if ln.startswith("0::")), None)
+    if path is None:
+        return None
+    try:
+        return os.stat(os.path.join(root or CGROUP_FS, path.strip("/"))).st_ino
+    except OSError:
+        return None
+
+
+def host_chroot(pid: int, mark: dict, cg_text: str, proc: str = PROC, host: dict | None = None) -> bool:
+    """¿Un proceso marcado que vive en una jaula chroot del propio host? Muchos servicios se encierran así sin espacio
+    de montaje propio (dhcpcd y su separación de privilegios en /usr/lib/dhcpcd, named, postfix, ntpd): el núcleo los
+    marca por su raíz ajena y comparten el espacio de montaje del host desde siempre, así que estar en él no es salir.
+    Lo es si comparte el espacio de pids del host (el de un contenedor no se deja nunca: lo que venga de uno sigue en
+    él), su raíz no es la del host (con ella, está fuera) y sigue en el cgroup donde el núcleo lo marcó (salir de él es
+    lo que hace quien escapó)."""
+    host = host or host_ns(proc)
+    if not host.get("pid") or _ns(pid, "pid", proc) != host["pid"]:
+        return False
+    try:
+        st = os.stat(f"{proc}/{pid}/root/")
+    except OSError:
+        return False
+    if not host.get("root") or (st.st_dev, st.st_ino) == host["root"]:
+        return False
+    marked = int(mark.get("cgroup") or 0)
+    return marked <= 1 or _cgroup_id(cg_text) == marked
+
+
 def lineage_candidates(marks, proc: str = PROC, host: dict | None = None, in_box=None) -> list[dict]:
     """Del barrido: los procesos marcados por el núcleo que hoy están fuera (raíz o espacio de montaje del host) y ya
     no cuelgan del cgroup de un contenedor (lo que sí cuelga lo ve la regla de siempre). Aunque no hayan ejecutado nada
@@ -543,7 +577,10 @@ def lineage_candidates(marks, proc: str = PROC, host: dict | None = None, in_box
         where = escaped(pid, proc, host)
         if not where:
             continue
-        if containers.identify(_read(f"{proc}/{pid}/cgroup")):
+        cg_text = _read(f"{proc}/{pid}/cgroup")
+        if containers.identify(cg_text):
+            continue
+        if where == "mnt" and host_chroot(pid, m, cg_text, proc, host):
             continue
         try:
             exe = os.readlink(f"{proc}/{pid}/exe").removesuffix(" (deleted)")
@@ -662,7 +699,13 @@ _state: dict = {"accepted": set()}
 
 
 def _image(d: dict) -> str:
-    return str(d.get("image") or f"{(d.get('box') or {}).get('runtime')}:{str((d.get('box') or {}).get('id'))[:12]}")
+    """La imagen; sin ella, el runtime y el id; de un cgroup que ningún runtime reclama, su ruta (B109: «None:…»)."""
+    box = d.get("box") or {}
+    if d.get("image"):
+        return str(d["image"])
+    if box.get("runtime"):
+        return f"{box['runtime']}:{str(box.get('id'))[:12]}"
+    return str(box.get("cgroup") or box.get("id"))
 
 
 def keys(d: dict) -> tuple[str, set]:
@@ -901,7 +944,12 @@ def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, 
                 "item": f"{item}|shell:{os.path.basename(exe)}" if shell else item,
                 "detail": tr("a process of container {cid} ({image}) is outside it, in the host's {what}: {exe} "
                              "(pid {pid})", cid=str(box.get("id"))[:12], image=item, what=what, exe=exe,
-                             pid=ev.get("pid")),
+                             pid=ev.get("pid"))
+                if box.get("runtime") or ev.get("image") or ref.get("image") else
+                # B109: un cgroup que ningún runtime reclama (o que ya no existe): lo que se sabe es lo del núcleo
+                tr("a process the kernel saw run inside a container or a chroot (cgroup {cgroup}) is outside it, in "
+                   "the host's {what}: {exe} (pid {pid})", cgroup=box.get("cgroup") or str(box.get("id")), what=what,
+                   exe=exe, pid=ev.get("pid")),
                 "why": (tr("from there it sees and changes the host's files as the host: a container escape (nsenter, "
                            "a mounted host disk, a runtime socket). With --enforce the container is frozen whole")
                         if drift else
