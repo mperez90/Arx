@@ -9564,6 +9564,21 @@ ES = {
         "sumados en esta cuenta",
     "that many events while a shutdown is pending is unusual: look at what was running on the server then":
         "tantos eventos mientras un apagado no termina no es lo normal: mira qué se ejecutaba entonces en el servidor",
+    "Arx's gate: {paths} is not the directory of this boot (it was unmounted and has not come back); Arx writes nothing in its place and keeps what it would write in memory and in /run until it is mounted again":
+        "gate de Arx: {paths} no es el directorio de este arranque (se desmontó y no ha vuelto); Arx no escribe nada en "
+        "su lugar y guarda lo que escribiría en memoria y en /run hasta que vuelva a montarse",
+    "after a cancelled shutdown, {paths} took more than {s} s to be mounted again; meanwhile Arx's gate wrote nothing in its place and kept what it had to write, now written in order":
+        "tras un apagado cancelado, {paths} tardó más de {s} s en volver a montarse; mientras, el gate de Arx no "
+        "escribió nada en su lugar y guardó lo que tenía que escribir, ya escrito en orden",
+    "a shutdown cancelled after unmounting leaves the empty directory of the root disk in place of Arx's: if it was not you, look at who started and cancelled it":
+        "un apagado cancelado después de desmontar deja el directorio vacío del disco raíz en lugar del de Arx: si no "
+        "fuiste tú, mira quién lo empezó y lo canceló",
+    "{paths} is not the directory of this boot: it was unmounted and has not come back. Arx writes nothing in its place and keeps what it would write in memory and in /run until it is mounted again":
+        "{paths} no es el directorio de este arranque: se desmontó y no ha vuelto. Arx no escribe nada en su lugar y "
+        "guarda lo que escribiría en memoria y en /run hasta que vuelva a montarse",
+    "a shutdown cancelled after unmounting leaves the empty directory of the root disk in place of Arx's; mount it again (for example:  sudo systemctl start local-fs.target) and Arx writes everything in order":
+        "un apagado cancelado después de desmontar deja el directorio vacío del disco raíz en lugar del de Arx; vuelve "
+        "a montarlo (por ejemplo:  sudo systemctl start local-fs.target) y Arx lo escribe todo en orden",
     "DNS watch: stopping ({why})":
         "vigía de DNS: se para ({why})",
     "watch the DNS answers this host receives, from boot (systemd runs it)":

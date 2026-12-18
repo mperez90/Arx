@@ -1442,6 +1442,7 @@ class Keeper:
         self.shutdown_jobs: frozenset = frozenset()   # los trabajos de ese apagado (unos nuevos son otro apagado)
         self.returning: dict | None = None     # tras una cancelación: lo que vuelve, y cuándo se mira otra vez
         self.jobless_since: float | None = None   # desde cuándo no queda nada que vaya a terminar el apagado seguido
+        self.away_told = False                 # ya dijo que los directorios de Arx no han vuelto a montarse
         self.watch_path = watch_path
         self.events: list[dict] = list(getattr(self, "_early_events", []))   # lo que vio _load_auth al arrancar
         self.lock = threading.Lock()
@@ -1940,6 +1941,8 @@ class Keeper:
             if self._resume_at is not None:
                 self._resume(now)
                 return
+            if not self.shutdown and config.rest_held() is not None:
+                self._rest_back()
             if self.returning is not None:
                 self._follow_return(now)
             if not self.shutdown:
@@ -1988,6 +1991,24 @@ class Keeper:
                 started = self._start_units(units, "ignore-dependencies")
             if first or started:
                 self._event("self_shutdown_stuck", started=started, units=units, since=self.shutdown_at)
+
+    def _rest_back(self) -> None:
+        """El apagado ya no sigue, pero los directorios de Arx no son los de este arranque (se desmontaron y aún no han
+        vuelto): el disco sigue en reposo, nada se escribe en el disco raíz y lo apartado espera en memoria y en /run.
+        En cuanto vuelven, se escribe todo en orden. Si pasan REMOUNT_WAIT_S, lo dice (al diario, y en un evento que se
+        escribe cuando vuelven)."""
+        self._rest(False)
+        held = config.rest_held()
+        if held is None:
+            self.away_told = False
+            return
+        if held >= REMOUNT_WAIT_S and not self.away_told:
+            self.away_told = True
+            away = config.places_away()
+            print("  ⚠ " + tr("Arx's gate: {paths} is not the directory of this boot (it was unmounted and has not come "
+                             "back); Arx writes nothing in its place and keeps what it would write in memory and in "
+                             "/run until it is mounted again", paths=", ".join(away)), flush=True)
+            self._event("self_disk_away", paths=away, waited=int(held))
 
     def _jobless(self, now: float, pending: bool | None) -> bool:
         """¿Lleva LATE_CANCEL_S sin nada que vaya a terminar el apagado (ningún destino de apagado con su servicio por
@@ -2144,10 +2165,14 @@ class Keeper:
                 pass
 
     def _rest(self, on: bool) -> None:
-        """El disco, en reposo (lo que se escribiría espera en memoria) o de vuelta (se escribe lo que esperaba)."""
+        """El disco, en reposo (lo que se escribiría espera en memoria) o de vuelta (se escribe lo que esperaba). Vuelve
+        solo con los directorios de Arx tal como estaban en este arranque (config.places_away); si no, sigue en reposo y
+        el hilo que sigue los apagados lo vuelve a pedir en cada vuelta (ver _rest_back)."""
         if config.disk_resting() == bool(on):
             return
         config.disk_rest(on)
+        if not on and config.disk_resting():
+            return
         if not on:
             from arx.modules import gate as _gate
             _gate.flush_rested()
@@ -3440,11 +3465,13 @@ class Keeper:
             return False   # en memoria sigue valiendo: guardarlo es para después de un reinicio
 
     def _state_writable(self) -> bool:
-        """¿El directorio de estado sigue siendo el de cuando arrancó el gate (no se desmontó) y se puede escribir?"""
+        """¿El directorio de estado sigue siendo el de este arranque (no se desmontó: config.places_away, o sin ella el
+        dispositivo de cuando arrancó el gate) y se puede escribir?"""
         d = config.existing_state_dir()
         try:
-            return d is not None and os.stat(d).st_dev == self._state_dev and os.access(d, os.W_OK)
-        except OSError:
+            same = not config.places_away() if config.places_known() else os.stat(d).st_dev == self._state_dev
+            return d is not None and same and os.access(d, os.W_OK)
+        except (OSError, TypeError):
             return False
 
     def _grant_check(self, req: dict, pid) -> dict:
@@ -4200,6 +4227,9 @@ FOLLOW_S = 1.0
 SHUTDOWN_STUCK_S = 300.0
 STUCK_RETRY_S = 30.0      # después, lo que siga parado (un trabajo de parada que aún esperaba) se vuelve a arrancar
 LATE_CANCEL_S = 30.0
+# Tras un apagado, el disco vuelve cuando los directorios de Arx vuelven a estar montados; si en REMOUNT_WAIT_S no
+# vuelven, se dice (el gate al diario, el guardián por los canales)
+REMOUNT_WAIT_S = 120.0
 # El guardián y el vigía arrancados a mitad de un apagado vuelven a escribir cuando el apagado ya no sigue: al momento
 # con el gestor en running o degraded; con el gestor aún en «stopping», si se mantiene PENDING_CONFIRM_S (ShutdownWait)
 PENDING_CONFIRM_S = 1.0
@@ -4406,6 +4436,25 @@ class ShutdownWait:
         if self.clear_since is None:
             self.clear_since = now
         return now - self.clear_since >= PENDING_CONFIRM_S
+
+
+def gate_places() -> None:
+    """El gate, al arrancar y antes de escribir nada: si sigue un apagado que seguía el anterior (su marca), el disco
+    reposa desde ya; los directorios donde escribe Arx, los de este arranque: los que dejó en /run el gate anterior si
+    sigue ese apagado, o los de ahora, que deja en /run para el guardián y el vigía."""
+    mark = Keeper._shutdown_mark()
+    if mark is not None:
+        config.disk_rest(True)
+    ref = config.published_places() if mark is not None else None
+    config.remember_places(ref)
+    if ref is None:
+        config.publish_places()
+
+
+def service_places() -> None:
+    """El guardián y el vigía, al arrancar: los directorios de este arranque, los que dejó el gate en /run (o, sin gate,
+    los de ahora)."""
+    config.remember_places(config.published_places())
 
 
 def stuck_key(mono: float | None = None) -> str:
@@ -4972,6 +5021,15 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("that many events while a shutdown is pending is unusual: look at what was running "
                                   "on the server then"),
                         "fp_key": f"self_tamper|rest_overflow|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_disk_away":   # 0.1.2 · apagado: los directorios de Arx tardaron en volver a montarse
+            paths = ", ".join(str(x) for x in (e.get("paths") or []))
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("after a cancelled shutdown, {paths} took more than {s} s to be mounted again; "
+                                     "meanwhile Arx's gate wrote nothing in its place and kept what it had to write, "
+                                     "now written in order", paths=paths, s=e.get("waited")),
+                        "why": tr("a shutdown cancelled after unmounting leaves the empty directory of the root disk "
+                                  "in place of Arx's: if it was not you, look at who started and cancelled it"),
+                        "fp_key": f"self_tamper|disk_away|{paths}|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_systemd_bus":   # 0.1.2 · apagado
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("what answers on systemd's private socket (/run/systemd/private) is not systemd: "

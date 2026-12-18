@@ -2072,6 +2072,7 @@ def run_service(cfg: dict | None = None) -> int:
         print(tr("The gate needs Linux (fanotify)."))
         return 1
     from arx.modules import provenance, selfprofile, selfprotect
+    selfprotect.gate_places()   # antes de escribir nada: el reposo de un apagado que sigue, y los directorios de Arx
     mode = effective_mode(cfg)
     from arx.modules import ransomcanary
     if mode == "off" and not settings(cfg)["files"] and not selfprotect.settings(cfg)["enabled"] \
@@ -2526,6 +2527,8 @@ Description=Arx gate - stops what services and containers try to run from writab
 # the shutdown stopped.
 DefaultDependencies=no
 After=local-fs.target sysinit.target
+# No mount dependency on /var/lib/arx: requiring that mount would stop the gate when a shutdown unmounts it. Before
+# writing again after a shutdown, the gate checks that Arx's directories are the ones of this boot.
 # Before logins and scheduled jobs: the kernel shield arms before anyone can get root its way (only ordering: if the
 # gate does not start, they start anyway).
 Before=ssh.service sshd.service cron.service crond.service systemd-user-sessions.service

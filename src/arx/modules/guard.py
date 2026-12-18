@@ -2909,6 +2909,24 @@ def _pending_shutdown_notice(cfg: dict) -> None:
                      name="arx-shutdown-notice", daemon=True).start()
 
 
+def _disk_away_notice(cfg: dict) -> None:
+    """Los directorios donde escribe Arx no han vuelto a montarse tras un apagado cancelado: a la consola y a los canales
+    (sin esperar por ellos); al registro, cuando vuelvan."""
+    from arx import notify
+    from arx.modules import response
+    paths = ", ".join(config.places_away())
+    text = tr("{paths} is not the directory of this boot: it was unmounted and has not come back. Arx writes nothing in "
+              "its place and keeps what it would write in memory and in /run until it is mounted again", paths=paths)
+    print("  ⚠ " + text, flush=True)
+    response.handle({"kind": "self_tamper", "sev": "high", "detail": text,
+                     "why": tr("a shutdown cancelled after unmounting leaves the empty directory of the root disk in "
+                               "place of Arx's; mount it again (for example:  sudo systemctl start local-fs.target) "
+                               "and Arx writes everything in order"),
+                     "fp_key": f"self_tamper|disk_away|{paths}|{int(time.time()) // 3600}"})
+    threading.Thread(target=lambda: _quietly(lambda: notify.send(text, cfg, budget_s=30.0), None),
+                     name="arx-disk-away-notice", daemon=True).start()
+
+
 def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: bool = False,
         verbose: bool = False) -> int:
     if hasattr(sys.stdout, "reconfigure"):  # bajo systemd, sin esto el journal queda vacío
@@ -2921,11 +2939,17 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         return _chat(cfg)
     # 0.1.2 · apagado: arrancado mientras hay un apagado sin terminar (lo arranca el gate cuando lleva más de 5 min): no
     # retiene /var/log ni /var/lib/arx, que se van a desmontar. Sin el seguidor del diario y con lo que escribiría en el
-    # disco en memoria; vigila y avisa por lo que no toca el disco. Si el apagado se cancela, vuelve a lo de siempre.
-    pending = bool(not once and response._is_linux_root() and _quietly(shutdown_pending, False))
+    # disco en memoria; vigila y avisa por lo que no toca el disco. Si el apagado se cancela, vuelve a lo de siempre en
+    # cuanto los directorios donde escribe Arx son otra vez los de este arranque (los que dejó el gate en /run): tras un
+    # apagado cancelado después de desmontarlos, en su sitio está el directorio del disco raíz, y ahí no escribe nada.
+    service = bool(not once and response._is_linux_root())
+    pending = bool(service and _quietly(shutdown_pending, False))
     from arx.modules import selfprotect
     pending_wait = selfprotect.ShutdownWait()
-    if pending:
+    if service:
+        _quietly(selfprotect.service_places, None)
+    resting = pending or bool(service and _quietly(config.places_away, []))
+    if resting:
         config.disk_rest(True)
     if not once and response._is_linux_root():
         # 0.1.2 · lim-red (L2-6, L2-7): desde el primer socket, los canales de Arx llevan su marca y ningún bloqueo de
@@ -2937,7 +2961,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         from arx.modules import auditnl as _auditnl, landlock as _landlock   # revisión #7: restos de una prueba cortada
         _quietly(lambda: _auditnl.remove_key(_landlock.TRIAL_KEY), 0)
         _quietly(_auditnl.restore_held, 0)   # y un «-a task,never» que una prueba cortada dejó quitado
-        if not pending:   # 0.1.2 · apagado: temporales de una salida a mitad de una escritura
+        if not resting:   # 0.1.2 · apagado: temporales de una salida a mitad de una escritura
             _quietly(config.clean_orphan_temps, 0)
         # 0.1.2 · lim-red (L2-8): la memoria de pares entrantes, puertos públicos y flujos, la de antes del reinicio
         _quietly(response.load_net_memory, 0)
@@ -3044,7 +3068,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         print(tr("  auditd (SUID/SGID, ptrace, denied reads): {mode}", mode=tr("seen as auditd writes them")
                  if _quietly(lambda: auditwake.start(_wakeup), False) else tr("each sweep")))
         # M5.4b: un `journalctl -f`, no uno por barrido (con un apagado sin terminar, no: tiene abierto el diario)
-        following = False if pending else _quietly(sensors.follow_start, False)
+        following = False if resting else _quietly(sensors.follow_start, False)
         print(tr("  SSH log: {mode}", mode=tr("followed live (journal)") if following else tr("read each sweep")))
         from arx.modules import crowdsec
         if _quietly(crowdsec.start, False):
@@ -3116,11 +3140,18 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _quietly(lambda: _pending_shutdown_notice(cfg), None)
     # B1 (revisión 0.1.2, 04-B1): lo ya enviado a la consola en esta sesión, acotado (crecía sin fin con la flota)
     reported = _Recent(REPORTED_MAX)
+    away_told = False
     while True:
         if pending and _quietly(pending_wait.over, False):
-            pending = False             # el apagado se canceló: el disco y el seguidor del diario, otra vez
+            pending = False             # el apagado se canceló
+        if resting and not pending:     # el disco y el seguidor del diario, otra vez: con los directorios de este arranque
             config.disk_rest(False)
-            _quietly(sensors.follow_start, False)
+            if not config.disk_resting():
+                resting = False
+                _quietly(sensors.follow_start, False)
+            elif not away_told and (config.rest_held() or 0) >= selfprotect.REMOUNT_WAIT_S:
+                away_told = True
+                _quietly(lambda: _disk_away_notice(cfg), None)
         # Revisión 0.1.2, 04-A1/A3: la cabecera del bucle estaba FUERA del try. Con el disco lleno, el primer bloqueo
         # que vencía (expire_blocks → registro → ENOSPC) mataba al servicio; systemd lo rearrancaba y el arranque volvía
         # a escribir: un bucle de reinicios cada 10 s, ciego y sin un aviso. Ahora cada paso de la cabecera va por su

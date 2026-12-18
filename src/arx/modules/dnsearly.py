@@ -688,9 +688,15 @@ def run_service(cfg: dict | None = None) -> int:
     w = Watch()
     # 0.1.2 · apagado: arrancado con un apagado sin terminar (lo arranca el gate cuando lleva más de 5 min): escucha sin
     # escribir su estado en el disco, que se va a desmontar; si el apagado se cancela, vuelve a guardarlo
+    # (y si sus directorios no son los de este arranque, tampoco: se desmontaron y no han vuelto; los que dejó el gate)
+    try:
+        selfprotect.service_places()
+    except Exception as _err:  # noqa: BLE001 - sin poder saberlo, los de ahora
+        vitals.swallowed("dnsearly.run_service.places", _err)
     pending = _shutdown_pending()
     pending_wait = selfprotect.ShutdownWait()
-    if pending:
+    resting = pending or bool(config.places_away())
+    if resting:
         config.disk_rest(True)
     last_pending = time.monotonic()
     # la vuelta del hilo principal y lo que hace el hilo que decide la parada (anotar una parada negada, la salida), de
@@ -733,11 +739,13 @@ def run_service(cfg: dict | None = None) -> int:
         while True:
             with stepping:
                 w.step()
-            if pending and time.monotonic() - last_pending >= PENDING_EVERY_S:
+            if resting and time.monotonic() - last_pending >= PENDING_EVERY_S:
                 last_pending = time.monotonic()
-                if _shutdown_over(pending_wait):
+                if pending and _shutdown_over(pending_wait):
                     pending = False
+                if not pending:          # con los directorios de este arranque (config.places_away)
                     config.disk_rest(False)
+                    resting = config.disk_resting()
             if time.monotonic() - last_dog >= WATCHDOG_EVERY_S:
                 last_dog = time.monotonic()
                 gate._sd_notify("WATCHDOG=1")
@@ -950,6 +958,8 @@ After=local-fs.target arx-firewall.service
 Before=network-pre.target cloud-init-local.service arx.service shutdown.target
 Wants=network-pre.target
 Conflicts=shutdown.target
+# The directory where it writes its state, mounted before it starts (also after a cancelled shutdown that unmounted it).
+RequiresMountsFor=/var/lib/arx /var/log/arx
 StartLimitIntervalSec=300
 StartLimitBurst=30
 

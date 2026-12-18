@@ -416,18 +416,153 @@ _WRITE_STRIPES = tuple(threading.RLock() for _ in range(64))
 # 0.1.2 · apagado: el gate sigue vivo hasta el final de un apagado. Mientras se desmontan los sistemas de ficheros, lo
 # que escribiría en el disco espera en memoria (lo `soft`, en la capa de siempre; lo demás no se escribe y lo dice con
 # EROFS; lo que no cabe en memoria, en RestSpool) y se escribe cuando el apagado se cancela, también después de
-# alcanzar shutdown.target. /run no cuenta: se desmonta lo último.
-_rest = {"on": False}
+# alcanzar shutdown.target. /run no cuenta: se desmonta lo último. El disco vuelve solo con los directorios donde escribe
+# Arx tal como estaban en este arranque (places_away): tras desmontarlos, en su sitio queda el directorio del disco raíz,
+# y ahí no se escribe nada; el reposo sigue hasta que vuelven a estar montados.
+_rest = {"on": False, "held": None}
 
 
 def disk_rest(on: bool) -> int:
-    """Pone o quita el reposo del disco de este proceso. Al quitarlo, escribe lo que esperaba; devuelve cuántos."""
-    _rest["on"] = bool(on)
-    return 0 if on else flush_overlays()
+    """Pone o quita el reposo del disco de este proceso. Al quitarlo, si sus directorios siguen siendo los de este
+    arranque, escribe lo que esperaba y devuelve cuántos; si no, el reposo sigue (rest_held dice desde cuándo) y quien lo
+    quería quitar lo vuelve a pedir más tarde."""
+    if on:
+        _rest.update(on=True, held=None)
+        return 0
+    if _rest["on"] and places_away():
+        if _rest["held"] is None:
+            _rest["held"] = time.monotonic()
+        return 0
+    _rest.update(on=False, held=None)
+    return flush_overlays()
 
 
 def disk_resting() -> bool:
     return _rest["on"]
+
+
+def rest_held() -> float | None:
+    """Cuántos segundos lleva el disco sin poder volver porque sus directorios no son los de este arranque; None si no."""
+    held = _rest.get("held")
+    return None if not _rest["on"] or held is None else max(0.0, time.monotonic() - held)
+
+
+# Los directorios donde escribe Arx (el de estado y el de registro), con su identidad en este arranque: st_dev, st_ino y
+# el f_fsid de su sistema de ficheros (en ext4 y btrfs sale de su UUID: el mismo aunque al volver a montarlo cambie el
+# dispositivo, como un loop). El gate la toma al arrancar y la deja en /run (PLACES_FILE) para el guardián y el vigía;
+# un gate que vuelve a arrancar a mitad de un apagado usa la que dejó el anterior.
+PLACES_FILE = "disk-places.json"
+_places: dict = {"ref": None}
+
+
+def log_dir() -> Path:
+    return Path(os.environ.get("ARX_LOG_DIR") or "/var/log/arx")
+
+
+def _place_id(path) -> dict | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    try:
+        fsid = int(os.statvfs(path).f_fsid)
+    except (OSError, AttributeError, ValueError):
+        fsid = 0
+    return {"dev": st.st_dev, "ino": st.st_ino, "fsid": fsid}
+
+
+def place_paths() -> list[str]:
+    """El directorio de estado y el de registro, los que existen."""
+    out = []
+    d = existing_state_dir()
+    if d is not None:
+        out.append(str(d))
+    if log_dir().is_dir():
+        out.append(str(log_dir()))
+    return out
+
+
+def remember_places(ref: dict | None = None) -> dict:
+    """Los directorios donde escribe este proceso, tal como están ahora, o `ref` (los que dejó el gate)."""
+    _places["ref"] = dict(ref) if ref else {p: _place_id(p) for p in place_paths()}
+    return dict(_places["ref"])
+
+
+def forget_places() -> None:
+    _places["ref"] = None
+
+
+def places_known() -> bool:
+    return bool(_places["ref"])
+
+
+def places_away() -> list[str]:
+    """De los directorios recordados, los que ya no son los de este arranque (desmontados, o con otra cosa en su sitio).
+    El mismo directorio: el mismo inodo, en el mismo dispositivo o en el mismo sistema de ficheros (f_fsid)."""
+    ref = _places["ref"]
+    if not ref:
+        return []
+    away = []
+    for path, want in ref.items():
+        if not isinstance(want, dict):
+            continue
+        now = _place_id(path)
+        same = now is not None and now["ino"] == want.get("ino") and (
+            now["dev"] == want.get("dev") or (bool(want.get("fsid")) and now["fsid"] == want.get("fsid")))
+        if not same:
+            away.append(path)
+    return away
+
+
+def publish_places() -> bool:
+    """En el gate: deja en /run la identidad de los directorios de este arranque (de root, sin acceso para nadie más)."""
+    d = run_dir()
+    ref = _places["ref"]
+    if d is None or not ref:
+        return False
+    tmp = d / f".{PLACES_FILE}.{os.getpid()}.{secrets.token_hex(4)}"
+    try:
+        d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump({"places": ref}, f)
+        os.replace(tmp, d / PLACES_FILE)
+        return True
+    except OSError:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
+        return False
+
+
+def published_places() -> dict | None:
+    """La identidad que dejó el gate en /run, si es un fichero normal del mismo dueño (root) y tiene la forma de siempre."""
+    d = run_dir()
+    if d is None:
+        return None
+    try:
+        fd = os.open(d / PLACES_FILE, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if st.st_mode & 0o170000 != 0o100000 or st.st_size > 65536 or \
+                (hasattr(os, "geteuid") and st.st_uid != os.geteuid()) or st.st_mode & 0o022:
+            return None
+        got = json.loads(os.read(fd, 65536).decode("utf-8", "replace"))
+    except (OSError, ValueError):
+        return None
+    finally:
+        os.close(fd)
+    places = got.get("places") if isinstance(got, dict) else None
+    if not isinstance(places, dict) or not places:
+        return None
+    out = {}
+    for path, want in places.items():
+        if not isinstance(path, str) or not (want is None or (isinstance(want, dict) and all(
+                isinstance(want.get(k), int) for k in ("dev", "ino", "fsid")))):
+            return None
+        out[path] = want
+    return out
 
 
 def _rests(path) -> bool:

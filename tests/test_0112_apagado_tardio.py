@@ -9,7 +9,10 @@
     memoria espera en /run/arx, y lo que tampoco cabe ahí se cuenta en un evento propio;
   · un gate que arranca con la marca de un apagado reposa desde el arranque hasta su primera vuelta;
   · el aviso «un apagado lleva más de 5 min sin terminar» lleva la misma huella en el gate y en el guardián;
-  · cada conexión nueva al socket privado de systemd comprueba también su único socket en escucha."""
+  · cada conexión nueva al socket privado de systemd comprueba también su único socket en escucha;
+  · tras un apagado cancelado, el disco vuelve solo con los directorios de estado y de registro de este arranque: en su
+    lugar no se escribe nada, lo apartado espera, y si no vuelven a tiempo se dice; las unidades del guardián y del
+    vigía montan esos directorios antes de arrancar."""
 import json
 import os
 import sys
@@ -363,6 +366,176 @@ class TheStuckNoticeIsSaidOnce(t._Gate):
         keys = [f["fp_key"] for f in selfprotect.findings(self.events("self_shutdown_stuck"))]
         self.assertEqual(len(set(keys)), 2)
         self.assertEqual(keys[1], selfprotect.stuck_key())          # la marca sigue al apagado de ahora
+
+
+class ArxDirectoriesAfterACancelledShutdown(t._Gate):
+    """Un apagado cancelado después de desmontar el directorio de estado: en su sitio queda el directorio del disco raíz
+    (otro inodo). Aquí, desmontar es cambiarlo de sitio y poner otro vacío; volver a montarlo, devolverlo."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.dict(os.environ, {"ARX_RUN_DIR": os.path.join(self.d, "run")})   # /run: fuera de lo que se monta
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(config.forget_places)
+        self.addCleanup(gate._rest_over.update, n=0)
+        self.addCleanup(config._rest.update, held=None)
+        self.s = os.path.join(self.d, "s")
+        config.remember_places()
+        self.assertEqual(list(config.remember_places()), [self.s])
+
+    def unmount(self):
+        os.rename(self.s, self.s + ".montado")
+        os.mkdir(self.s)
+
+    def mount(self):
+        os.rmdir(self.s)
+        os.rename(self.s + ".montado", self.s)
+
+    def test_the_gate_writes_nothing_in_its_place_and_everything_once_it_is_back(self):
+        self.begin(100.0)
+        gate._append_events([{"action": "deny", "i": 0}])
+        self.unmount()
+        self.follow([], "running", 101.0)                          # cancelado
+        self.assertFalse(self.k.shutdown)
+        self.assertTrue(config.disk_resting())                      # el disco sigue en reposo
+        self.assertIsNotNone(config.rest_held())
+        gate._append_events([{"action": "deny", "i": 1}])
+        for now in (102.0, 103.0, 104.0):
+            self.follow([], "running", now)
+        self.assertEqual(os.listdir(self.s), [])                    # nada en el directorio del disco raíz
+        self.assertFalse(self.k._state_writable())                  # ni el contador de un código
+        self.mount()
+        self.follow([], "running", 105.0)
+        self.assertFalse(config.disk_resting())
+        self.assertIsNone(config.rest_held())
+        self.assertEqual([r["i"] for r in _lines(gate.events_path())], [0, 1])
+
+    def test_if_it_does_not_come_back_in_time_it_is_said(self):
+        self.begin(100.0)
+        self.unmount()
+        with mock.patch.object(selfprotect, "REMOUNT_WAIT_S", 0.0), mock.patch("builtins.print") as said:
+            self.follow([], "running", 101.0)
+            self.follow([], "running", 102.0)
+            self.follow([], "running", 103.0)
+        self.assertEqual(len([c for c in said.call_args_list if "no es el directorio de este arranque" in
+                              str(c)]), 1)                          # una vez
+        self.assertEqual(os.listdir(self.s), [])
+        ev = self.events("self_disk_away")
+        self.assertEqual(ev[0]["paths"], [self.s])
+        f = selfprotect.findings(ev)
+        self.assertEqual((f[0]["sev"], f[0]["kind"]), ("high", "self_tamper"))
+        self.assertIn("tardó más de 0 s en volver a montarse", f[0]["detail"])
+
+    def test_a_gate_that_starts_again_in_its_place_keeps_resting(self):
+        self.begin(time.monotonic() - 10)
+        config.publish_places()
+        config.forget_places()
+        config._rest["on"] = False
+        self.unmount()
+        selfprotect.gate_places()                                    # con la marca: los del gate anterior
+        self.assertTrue(config.disk_resting())
+        self.assertEqual(config.places_away(), [self.s])
+        k2 = selfprotect.Keeper({"protect": {"enabled": True}})
+        self.k = k2
+        with mock.patch.object(selfprotect, "shutting_down", lambda: False):
+            self.follow([], "running")
+        self.assertTrue(config.disk_resting())
+        self.mount()
+        self.follow([], "running")
+        self.assertFalse(config.disk_resting())
+
+
+class TheDirectoriesOfThisBoot(t._Clean):
+    def setUp(self):
+        super().setUp()
+        for p in (mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(self.d, "s"),
+                                               "ARX_LOG_DIR": os.path.join(self.d, "log"),
+                                               "ARX_RUN_DIR": os.path.join(self.d, "run"),
+                                               "ARX_CONFIG_DIR": os.path.join(self.d, "c")}),
+                  mock.patch.object(selfprotect, "SHUTDOWN_MARK", os.path.join(self.d, "shutdown-seen"))):
+            p.start()
+            self.addCleanup(p.stop)
+        os.makedirs(os.path.join(self.d, "s"))
+        os.makedirs(os.path.join(self.d, "log"))
+        self.addCleanup(config.forget_places)
+        self.addCleanup(config._rest.update, on=False, held=None)
+
+    def test_the_state_and_log_directories(self):
+        got = config.remember_places()
+        self.assertEqual(sorted(got), sorted([os.path.join(self.d, "s"), os.path.join(self.d, "log")]))
+        self.assertEqual(config.places_away(), [])
+        os.rename(os.path.join(self.d, "log"), os.path.join(self.d, "log.x"))
+        self.assertEqual(config.places_away(), [os.path.join(self.d, "log")])   # sin él, tampoco es el de antes
+
+    def test_the_same_filesystem_mounted_again_on_another_device_is_the_same(self):
+        s = os.path.join(self.d, "s")
+        config.remember_places({s: {"dev": 1, "ino": 2, "fsid": 99}})
+        for now, away in (({"dev": 7, "ino": 2, "fsid": 99}, []), ({"dev": 7, "ino": 2, "fsid": 98}, [s]),
+                          ({"dev": 1, "ino": 3, "fsid": 99}, [s]), (None, [s])):
+            with mock.patch.object(config, "_place_id", lambda p, n=now: n):
+                self.assertEqual(config.places_away(), away, now)
+        config.remember_places({s: {"dev": 1, "ino": 2, "fsid": 0}})
+        with mock.patch.object(config, "_place_id", lambda p: {"dev": 7, "ino": 2, "fsid": 0}):
+            self.assertEqual(config.places_away(), [s])              # sin f_fsid, solo el mismo dispositivo
+
+    def test_the_disk_comes_back_only_with_them(self):
+        config.remember_places()
+        config.disk_rest(True)
+        with mock.patch.object(config, "places_away", lambda: ["/x"]):
+            config.disk_rest(False)
+            self.assertTrue(config.disk_resting())
+            self.assertIsNotNone(config.rest_held())
+        config.disk_rest(False)
+        self.assertFalse(config.disk_resting())
+        self.assertIsNone(config.rest_held())
+
+    def test_the_guard_and_the_watch_take_the_ones_the_gate_left(self):
+        selfprotect.gate_places()                                    # sin marca: los de ahora, en /run
+        self.assertFalse(config.disk_resting())
+        ref = config.published_places()
+        self.assertEqual(sorted(ref), sorted([os.path.join(self.d, "s"), os.path.join(self.d, "log")]))
+        config.forget_places()
+        os.rename(os.path.join(self.d, "s"), os.path.join(self.d, "s.x"))
+        os.makedirs(os.path.join(self.d, "s"))
+        selfprotect.service_places()
+        self.assertEqual(config.places_away(), [os.path.join(self.d, "s")])
+
+    def test_what_the_gate_left_is_only_taken_from_its_owner(self):
+        selfprotect.gate_places()
+        path = os.path.join(self.d, "run", config.PLACES_FILE)
+        self.assertIsNotNone(config.published_places())
+        os.chmod(path, 0o666)
+        self.assertIsNone(config.published_places())
+        os.chmod(path, 0o600)
+        with open(path, "w") as f:
+            json.dump({"places": {"/x": {"dev": "1", "ino": 2, "fsid": 3}}}, f)
+        self.assertIsNone(config.published_places())
+        with mock.patch.object(os, "geteuid", lambda: os.getuid() + 1):
+            self.assertIsNone(config.published_places())
+
+    def test_the_guard_says_so_through_its_channels(self):
+        from arx import notify
+        from arx.modules import response
+        s = os.path.join(self.d, "s")
+        config.remember_places({s: {"dev": 1, "ino": 2, "fsid": 3}})
+        handled, sent = [], threading.Event()
+        with mock.patch.object(response, "handle", lambda f, **kw: handled.append(f) or {}), \
+                mock.patch.object(notify, "send", lambda text, cfg=None, budget_s=None: sent.set() or {}), \
+                mock.patch("builtins.print"):
+            guard._disk_away_notice({})
+            self.assertTrue(sent.wait(5))
+        self.assertEqual((handled[0]["sev"], handled[0]["kind"]), ("high", "self_tamper"))
+        self.assertIn(f"{s} no es el directorio de este arranque", handled[0]["detail"])
+        self.assertIn("local-fs.target", handled[0]["why"])
+
+    def test_the_units_of_the_guard_and_the_watch_mount_them_first(self):
+        from arx.modules import dnsearly, service
+        want = "RequiresMountsFor=/var/lib/arx /var/log/arx"
+        self.assertIn(want, service.unit_text("/usr/bin/arx").splitlines())
+        self.assertIn(want, dnsearly.unit_text("/usr/bin/arx").splitlines())
+        # el gate no: un Requires= sobre el montaje lo pararía cuando un apagado lo desmonta
+        self.assertFalse([x for x in gate.unit_text("/usr/bin/arx").splitlines() if x.startswith("RequiresMountsFor")])
 
 
 class EachNewConnectionChecksItsListener(t._Clean):
