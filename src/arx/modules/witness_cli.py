@@ -262,7 +262,7 @@ def run(args: argparse.Namespace) -> int:
     st = witness.status()
     print(tr("\n▸ Arx: external witness"))
     if not st["targets"]:
-        print(tr("  witnesses      none: if someone stops Arx, only its own alert reports it (arx witness add)"))
+        print(tr("  witnesses      none: add one and another machine also tells you if Arx stops (arx witness add)"))
     for t in st["targets"]:
         state = tr("✓ ok") if not t.get("last_error") else "✗ " + printable(t.get("last_error"))[:120]
         print(f"  {printable(t.get('name') or t['url'])[:40]:40} {state}")

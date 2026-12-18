@@ -3071,7 +3071,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         ws = witness.settings(cfg)
         print(tr("  external witness: {v}", v=tr("{n} witness(es), a signed beat every {s} s",
                                                   n=len(ws["targets"]), s=ws["interval_s"]) if ws["targets"]
-                 else tr("none (arx witness add): if someone stops Arx, only its own alert reports it")))
+                 else tr("none (arx witness add): add one and another machine also tells you if Arx stops")))
     if not once and response._is_linux_root():  # W11: los incidentes hacia fuera (SIEM, chats, correo, métricas)
         from arx import export
         n_sinks = _quietly(lambda: len(export.start(cfg).workers), 0)
