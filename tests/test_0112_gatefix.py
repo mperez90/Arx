@@ -292,6 +292,7 @@ class ServiceOrder(unittest.TestCase):
                 self.extra_fds = None
 
             serve = rec("keeper.serve")
+            start_follow = rec("keeper.start_follow")
             sync = rec("keeper.sync")
             poll = rec("keeper.poll", [])
             close = rec("keeper.close")
@@ -325,7 +326,7 @@ class ServiceOrder(unittest.TestCase):
                    mock.patch.object(gate, "_no_core_dumps", rec("no_core")),
                    mock.patch.object(gate, "_forbid_processes", rec("no_processes")),
                    # gatefix4: el filtro seccomp no se quita nunca: en el proceso de la suite, jamás
-                   mock.patch.object(gate, "_seccomp_no_processes", lambda: rec("seccomp")() or True),
+                   mock.patch.object(gate, "_seccomp_no_processes", lambda netlink=None: rec("seccomp")() or True),
                    mock.patch.object(gate, "_save_status", lambda g: None),
                    mock.patch.object(gate, "_append_events", lambda *a, **k: None),
                    mock.patch.object(gate, "effective_mode", lambda cfg=None: "observe"),

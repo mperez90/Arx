@@ -10,7 +10,6 @@ import subprocess
 import sys
 import tempfile
 import textwrap
-import threading
 import time
 import unittest
 from unittest import mock
@@ -417,99 +416,22 @@ class StoreFile(unittest.TestCase):
 
 
 # ── el apagado, sin procesos ─────────────────────────────────────────────────
-class SystemdBus(unittest.TestCase):
-    """El gestor de systemd por su socket privado (D-Bus sin bus): AUTH EXTERNAL, BEGIN, ListJobs."""
+class ShutdownCheck(unittest.TestCase):
+    """El vigía decide como el guardián (selfprotect.shutting_down, por el socket de systemd, sin procesos); si no se
+    pudo leer, le vale lo que diga el gate, que lo comprueba él mismo."""
 
-    def setUp(self):
-        self.d = tempfile.mkdtemp(prefix="sb", dir="/tmp" if os.path.isdir("/tmp") else None)
-        self.addCleanup(shutil.rmtree, self.d, True)
-        self.path = os.path.join(self.d, "private")
-        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
-        self.srv.bind(self.path)
-        self.srv.listen(1)
-        self.addCleanup(self.srv.close)
-        self.got = {}
-
-    def _serve(self, body: bytes, ok=b"OK 0123456789abcdef\r\n"):
-        def run():
-            c, _ = self.srv.accept()
-            with c:
-                buf = b""
-                while b"\r\n" not in buf:
-                    buf += c.recv(1)
-                self.got["auth"] = buf
-                c.sendall(ok)
-                data = b""
-                while True:
-                    chunk = c.recv(4096)
-                    if not chunk:
-                        return
-                    data += chunk
-                    if data.startswith(b"BEGIN\r\n") and len(data) >= 7 + 16:
-                        msg = data[7:]
-                        flen = struct.unpack_from("<I", msg, 12)[0]
-                        total = 16 + flen + ((-(16 + flen)) % 8)
-                        if len(msg) >= total:
-                            break
-                self.got["msg"] = msg[:total]
-
-                def message(kind, payload, serial):
-                    fields = bytes([5, 1]) + b"u\0" + struct.pack("<I", 1)
-                    out = struct.pack("<cBBBIII", b"l", kind, 1, 1, len(payload), serial, len(fields)) + fields
-                    return out + b"\0" * ((-len(out)) % 8) + payload
-                # systemd manda señales por la conexión privada antes de la respuesta (medido en Debian 13)
-                c.sendall(message(4, b"\x05" * 37, 5) + message(4, b"", 6) + message(2, body, 7))
-        t = threading.Thread(target=run, daemon=True)
-        t.start()
-        return t
-
-    @staticmethod
-    def _fields(msg: bytes) -> dict:
-        flen = struct.unpack_from("<I", msg, 12)[0]
-        out, off = {}, 16
-        while off < 16 + flen:
-            off += (-off) % 8
-            code, slen = msg[off], msg[off + 1]
-            sig = msg[off + 2:off + 2 + slen].decode()
-            off += 2 + slen + 1
-            off += (-off) % 4
-            n = struct.unpack_from("<I", msg, off)[0]
-            out[code] = (sig, msg[off + 4:off + 4 + n].decode())
-            off += 4 + n + 1
-        return out
-
-    def test_a_method_call_the_manager_understands(self):
-        t = self._serve(b"\x00" * 8 + b"reboot.target\x00start\x00")
-        body = dnsearly._dbus_call("/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "ListJobs",
-                                   sock_path=self.path)
-        t.join(5)
-        self.assertEqual(self.got["auth"], b"\0AUTH EXTERNAL " + str(os.geteuid()).encode().hex().encode() + b"\r\n")
-        msg = self.got["msg"]
-        self.assertEqual(msg[:4], b"l\x01\x00\x01")
-        self.assertEqual(struct.unpack_from("<I", msg, 4)[0], 0)          # sin argumentos
-        self.assertEqual(self._fields(msg), {1: ("o", "/org/freedesktop/systemd1"),
-                                             2: ("s", "org.freedesktop.systemd1.Manager"), 3: ("s", "ListJobs"),
-                                             6: ("s", "org.freedesktop.systemd1")})
-        self.assertIn(b"reboot.target", body)
-
-    def test_a_reboot_job_is_a_shutdown_and_an_ordinary_one_is_not(self):
-        with mock.patch.object(dnsearly, "_dbus_call", lambda *a, **k: b"\x01reboot.target\x00start"):
-            self.assertTrue(dnsearly.shutting_down())
-        with mock.patch.object(dnsearly, "_dbus_call", lambda *a, **k: b"\x01apt-daily.service\x00start"):
-            self.assertFalse(dnsearly.shutting_down())
+    def test_it_follows_the_guard_check(self):
+        for verdict in (True, False):
+            with mock.patch.object(selfprotect, "shutting_down", lambda v=verdict: v):
+                self.assertIs(dnsearly.shutting_down(), verdict)
 
     def test_without_an_answer_it_asks_the_gate(self):
-        with mock.patch.object(dnsearly, "_dbus_call", lambda *a, **k: None), \
+        with mock.patch.object(selfprotect, "shutting_down", lambda: None), \
                 mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {"shutdown": True}):
             self.assertTrue(dnsearly.shutting_down())
-        with mock.patch.object(dnsearly, "_dbus_call", lambda *a, **k: None), \
+        with mock.patch.object(selfprotect, "shutting_down", lambda: None), \
                 mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None):
-            self.assertFalse(dnsearly.shutting_down())
-
-    def test_a_refused_authentication_gives_nothing(self):
-        t = self._serve(b"", ok=b"REJECTED EXTERNAL\r\n")
-        self.assertIsNone(dnsearly._dbus_call("/", "x.y", "Z", sock_path=self.path, timeout=2.0))
-        t.join(1)
+            self.assertIsNone(dnsearly.shutting_down())
 
 
 # ── la autoprotección ────────────────────────────────────────────────────────

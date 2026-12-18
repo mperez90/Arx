@@ -1859,11 +1859,35 @@ def _sd_notify(msg: str) -> None:
             _notify_sock[0] = None
 
 
+REST_EVENTS_MAX = 4096
+_rested: list = []   # lo que se anotaría mientras el disco reposa (un apagado): (ruta o None, entradas)
+_rested_lock = threading.RLock()   # el paso del reposo a escribir y cada anotación, de uno en uno
+
+
+def flush_rested() -> int:
+    """Lo anotado durante el reposo del disco, ya escrito (el apagado se canceló)."""
+    with _rested_lock:
+        held, _rested[:] = list(_rested), []
+        for path, items in held:
+            _append_events(items, path)
+    return sum(len(items) for _path, items in held)
+
+
 def _append_events(items: list[dict], path=None) -> None:
     """Lo decidido, a gate_events.jsonl (el guardián lo lee por cursor y lo convierte en hallazgos), o las aperturas
-    sensibles a gate_files.jsonl. Fuera del camino de la respuesta: en el hilo que anota."""
+    sensibles a gate_files.jsonl. Fuera del camino de la respuesta: en el hilo que anota. Con el disco en reposo (un
+    apagado), espera en memoria (acotado)."""
     if not items:
         return
+    with _rested_lock:
+        if config.disk_resting():
+            if sum(len(x) for _p, x in _rested) < REST_EVENTS_MAX:
+                _rested.append((path, list(items)))
+            return
+        _write_events(items, path)
+
+
+def _write_events(items: list[dict], path=None) -> None:
     path = path or events_path()
     try:
         if os.path.exists(path) and os.path.getsize(path) > EVENTS_MAX_BYTES:
@@ -1886,7 +1910,10 @@ def _proc_start() -> int | None:
 
 def _save_status(g: Gate) -> None:
     """El estado (para `arx gate` y el guardián). Solo cuando cambia: la vida del gate la dice su pid y su arranque,
-    no una escritura periódica (medido: 0,09 % de CPU en reposo con fsync cada 30 s)."""
+    no una escritura periódica (medido: 0,09 % de CPU en reposo con fsync cada 30 s). Con el disco en reposo (un
+    apagado), después."""
+    if config.disk_resting():
+        return
     sig = (g.mode, len(g.file_marks), g.dir_marks, tuple(sorted(g.zones)), len(g.failed), tuple(sorted(g.counts.items())),
            bool(_seccomp_state.get("on")), len(_refused_where),
            g.bpf is not None, g.bpf_why, len(g.kernel_cgroups()), getattr(g, "brake", None) is not None,
@@ -2047,6 +2074,7 @@ def _verifier_only(cfg: dict | None) -> int:
     selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
     keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
     keeper.serve()
+    keeper.start_follow()
     keeper.sync()
     _sd_notify("READY=1")
     print(tr("▸ Arx gate: only the account checks and self-protection (the rest is off or unavailable here)"),
@@ -2125,6 +2153,7 @@ def run_service(cfg: dict | None = None) -> int:
         keeper.on_window = g.authorship.sync
         keeper.authored = g.authorship.lookup
         keeper.serve()
+        keeper.start_follow()
         keeper.sync()
 
         def watchdog():
@@ -2153,7 +2182,7 @@ def run_service(cfg: dict | None = None) -> int:
                 while g.files:
                     reads.append(g.files.popleft())
                 _append_events(reads, files_path())
-                if any(e.get("action") == "avalanche" for e in items):
+                if any(e.get("action") == "avalanche" for e in items) and not config.disk_resting():
                     st = config.read_json(_state_path(), {}) or {}
                     st["avalanche"] = {"at": time.time(), "count": max(e.get("count", 0) for e in items)}
                     config.write_json(_state_path(), st)
@@ -2190,6 +2219,8 @@ def run_service(cfg: dict | None = None) -> int:
                     g.brake_poll(force=True)
             if time.monotonic() - last_self >= 2.0:   # B4: quién es Arx (un guardián reiniciado tiene otro pid)
                 last_self = time.monotonic()
+                if _leave_if_final(g):
+                    break
                 try:                                  # rc12: `arx profile --gate`, medido dentro del gate
                     selfprofile.maybe_start(gate=True)
                 except Exception as _err:  # noqa: BLE001 - perfilar nunca tumba el gate
@@ -2264,6 +2295,18 @@ def run_service(cfg: dict | None = None) -> int:
     return 0
 
 
+def _leave_if_final(g) -> bool:
+    """0.1.2 · apagado: el gate no entra en la transacción del apagado y sigue contestando mientras se para lo demás.
+    Cuando PID 1 ya es systemd-shutdown (el final, sin vuelta atrás) sale como con SIGTERM: suelta sus grupos en orden.
+    En un soft-reboot, PID 1 no pasa a systemd-shutdown: el SIGTERM con el que termina lo que queda lo saca igual."""
+    from arx.modules import selfprotect
+    if not selfprotect.pid1_shutting_down():
+        return False
+    g.stop_signal = signal.SIGTERM
+    g.stop.set()
+    return True
+
+
 def _watch_stop(g: Gate, exit_=os._exit) -> bool:
     """El vigía, ya pedido parar: True si el bucle empezó a soltar los grupos en STOP_BUDGET_S y acabó en
     RELEASE_BUDGET_S. Si no, suelta él el grupo de permiso (nada queda pendiente) y sale: con 0
@@ -2290,7 +2333,7 @@ def _barriers() -> None:
     _no_core_dumps()
     selfprotect.prepare_gate()
     _forbid_processes()
-    if not _seccomp_state.get("on") and not _seccomp_no_processes():
+    if not _seccomp_state.get("on") and not _seccomp_no_processes(netlink=NETLINK_SOCK_DIAG):
         print(tr("⚠ gate: the kernel barrier against new processes is not in place ({why}); the Python one is",
                  why=_seccomp_state["why"]), flush=True)
 
@@ -2356,13 +2399,14 @@ X32_BIT = 0x40000000
 # bits (i386 y ARM EABI), para un intérprete de 32 bits (también sobre un núcleo de 64, en compatibilidad)
 SECCOMP_ABIS = {
     "x86_64": (0xC000003E, 317, {"fork": 57, "vfork": 58, "execve": 59, "execveat": 322, "clone": 56,
-                                 "clone3": 435, "ptrace": 101, "process_vm_readv": 310, "process_vm_writev": 311}),
+                                 "clone3": 435, "ptrace": 101, "process_vm_readv": 310, "process_vm_writev": 311,
+                                 "socket": 41}),
     "aarch64": (0xC00000B7, 277, {"execve": 221, "execveat": 281, "clone": 220, "clone3": 435, "ptrace": 117,
-                                  "process_vm_readv": 270, "process_vm_writev": 271}),
+                                  "process_vm_readv": 270, "process_vm_writev": 271, "socket": 198}),
     "i386": (0x40000003, 354, {"fork": 2, "vfork": 190, "execve": 11, "execveat": 358, "clone": 120, "clone3": 435,
                                "ptrace": 26, "process_vm_readv": 347, "process_vm_writev": 348}),
     "arm": (0x40000028, 383, {"fork": 2, "vfork": 190, "execve": 11, "execveat": 387, "clone": 120, "clone3": 435,
-                              "ptrace": 26, "process_vm_readv": 376, "process_vm_writev": 377}),
+                              "ptrace": 26, "process_vm_readv": 376, "process_vm_writev": 377, "socket": 281}),
 }
 SECCOMP_ARCHES = SECCOMP_ABIS   # el nombre de gatefix4
 DENIED_CALLS = ("fork", "vfork", "execve", "execveat", "ptrace", "process_vm_readv", "process_vm_writev")
@@ -2402,9 +2446,14 @@ def interpreter_abi(exe: str = "/proc/self/exe", maxsize: int | None = None,
     return abi, None
 
 
-def seccomp_program(machine: str) -> bytes | None:
+AF_NETLINK = 16
+NETLINK_SOCK_DIAG = 4
+
+
+def seccomp_program(machine: str, netlink: int | None = None) -> bytes | None:
     """El programa BPF clásico del filtro (struct sock_filter[]) para una ABI de SECCOMP_ABIS, o None si no se
-    conoce."""
+    conoce. Con `netlink`, un socket AF_NETLINK solo de ese protocolo (el gate: NETLINK_SOCK_DIAG); en una ABI cuyo
+    socket() no es una llamada propia (i386 lo pasa por socketcall), sin ese filtro."""
     spec = SECCOMP_ABIS.get(machine)
     if spec is None:
         return None
@@ -2417,12 +2466,20 @@ def seccomp_program(machine: str) -> bytes | None:
     if machine == "x86_64":
         prog.append(("jge", X32_BIT, "eperm", None))
     prog += [("jeq", nr, "eperm", None) for nr in deny]
-    prog += [("jeq", calls["clone3"], "enosys", None), ("jeq", calls["clone"], "clone", None),
-             ("ret", SECCOMP_RET_ALLOW),
+    sock = netlink is not None and "socket" in calls
+    prog += [("jeq", calls["clone3"], "enosys", None), ("jeq", calls["clone"], "clone", None)]
+    if sock:
+        prog.append(("jeq", calls["socket"], "socket", None))
+    prog += [("ret", SECCOMP_RET_ALLOW),
              # clone: args[0] (las flags; sus 32 bits bajos, en little-endian) — los saltos de BPF solo van hacia delante
              ("label", "clone"), ("ld", 16), ("jset", CLONE_THREAD, "thread", "eperm"),
-             ("label", "thread"), ("ret", SECCOMP_RET_ALLOW),
-             ("label", "eperm"), ("ret", eperm),
+             ("label", "thread"), ("ret", SECCOMP_RET_ALLOW)]
+    if sock:
+        # socket(dominio, tipo, protocolo): args[0] en 16 y args[2] en 32 (sus 32 bits bajos)
+        prog += [("label", "socket"), ("ld", 16), ("jeq", AF_NETLINK, "netlink", "allow"),
+                 ("label", "netlink"), ("ld", 32), ("jeq", netlink, "allow", "eperm"),
+                 ("label", "allow"), ("ret", SECCOMP_RET_ALLOW)]
+    prog += [("label", "eperm"), ("ret", eperm),
              ("label", "enosys"), ("ret", enosys)]
     labels, idx = {}, 0
     for ins in prog:
@@ -2448,12 +2505,12 @@ def seccomp_program(machine: str) -> bytes | None:
     return b"".join(out)
 
 
-def _seccomp_no_processes() -> bool:
+def _seccomp_no_processes(netlink: int | None = None) -> bool:
     """Pone el filtro en todos los hilos del proceso (TSYNC, y LOG: cada negativa al registro de auditoría). ¿Quedó
     puesto? Sin él (una ABI que no se conoce o que no casa con el núcleo, un núcleo sin seccomp), queda la red de
-    Python y se dice."""
+    Python y se dice. `netlink`: el único protocolo netlink que puede abrir (el gate)."""
     abi, why = interpreter_abi()
-    prog = seccomp_program(abi) if abi else None
+    prog = seccomp_program(abi, netlink) if abi else None
     if prog is None:
         _seccomp_state.update(on=False, why=why or f"unknown ABI {abi}", abi=abi)
         return False
@@ -2504,10 +2561,16 @@ def _unset_env() -> str:
 def unit_text(exec_start: str) -> str:
     return f"""[Unit]
 Description=Arx gate - stops what services and containers try to run from writable places, before it runs
-After=local-fs.target
+# Outside the shutdown transaction: it keeps answering while the other units stop, and leaves at the very end (when PID 1
+# hands over to systemd-shutdown, or when a soft-reboot stops what is left); if a shutdown is cancelled it starts what
+# the shutdown stopped.
+DefaultDependencies=no
+After=local-fs.target sysinit.target
 # Before logins and scheduled jobs: the kernel shield arms before anyone can get root its way (only ordering: if the
 # gate does not start, they start anyway).
 Before=ssh.service sshd.service cron.service crond.service systemd-user-sessions.service
+# Before the guard: at boot it is up before the guard starts.
+Before=arx.service
 
 [Service]
 Type=notify
@@ -2563,7 +2626,8 @@ ProtectKernelModules=true
 ProtectKernelLogs=true
 ProtectClock=true
 ProtectHostname=true
-RestrictAddressFamilies=AF_UNIX
+# AF_NETLINK, for sock_diag: who answers on systemd's private socket (the other end has to be one of PID 1's sockets)
+RestrictAddressFamilies=AF_UNIX AF_NETLINK
 RestrictNamespaces=true
 RestrictRealtime=true
 RestrictSUIDSGID=true

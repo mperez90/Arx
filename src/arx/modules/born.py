@@ -64,6 +64,13 @@ def feed(data: bytes, now: float | None = None) -> None:
             _state["events"] += 1
 
 
+def parent_of(tgid: int) -> int | None:
+    """De quién nació (el aviso de fork del núcleo), aunque ya no esté en /proc; None si no se vio nacer."""
+    with _lock:
+        e = _alive.get(tgid)
+        return e.get("parent") if e else None
+
+
 def _add(tgid: int, now: float, parent: int | None) -> dict:
     e = {"at": now, "parent": parent, "exec": None}
     _alive[tgid] = e

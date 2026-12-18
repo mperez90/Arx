@@ -1335,15 +1335,29 @@ def gate_silent() -> bool:
     return (gate_was_ruling() or governs_mark()) and not gate_rules()
 
 
+ANNOUNCE_RETRY_S = (0.5, 1.0, 2.0)   # el guardián recién arrancado: lo que el gate puede tardar en reconocerlo
+
+
 def announce(file: str, targets=None) -> dict | None:
     """Le dice al gate que este proceso, con el pase que tiene, acaba de cambiar ese fichero (y, en cuentas, cuáles):
-    el gate lo adopta si quien tiene el pase puede hacer ese cambio. Sin gate con cuentas, nada."""
-    if not _GATE["seen"]:
+    el gate lo adopta si quien tiene el pase puede hacer ese cambio. Sin gate con cuentas, nada.
+
+    Actualizar 0.1.2: no hace falta haber hablado antes con el gate. El guardián recién arrancado escribe sus ficheros
+    (pkgseal-keys.gpg, trusttime.json…) en sus primeros barridos; antes se los callaba y el gate los daba por cambiados
+    por otro. Y si el gate aún no lo reconoce como el guardián (acaba de arrancar), se lo vuelve a decir unos segundos."""
+    if not _GATE["seen"] and not gate_rules():
         return None
     req = {"op": "wrote", "file": file, "grant": _GATE["grant"]}
     if targets is not None:
         req["targets"] = sorted({str(t) for t in targets})
-    return _ask_gate(req, timeout=10.0)
+    r = _ask_gate(req, timeout=10.0)
+    if config.in_service():
+        for wait in ANNOUNCE_RETRY_S:
+            if r is None or r.get("ok") or r.get("why") != "grant":
+                break
+            time.sleep(wait)
+            r = _ask_gate(req, timeout=10.0)
+    return r
 
 
 _ATTEST: dict = {}

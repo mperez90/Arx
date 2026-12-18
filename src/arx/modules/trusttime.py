@@ -80,8 +80,11 @@ def observe(ts: float | None, source: str) -> bool:
         if log_it:
             _mem["logged"] = float(ts)
     try:
-        config.write_json(_path(), {"t": float(ts), "src": str(source)[:80], "seen_at": local})
-        _announce()
+        # el fichero lo escribe el guardián (y se lo dice al gate); otra orden de arx deja la marca en su memoria y en
+        # el registro: un cambio en un fichero vigilado que no hace el guardián es un aviso crítico del gate
+        if config.in_service():
+            config.write_json(_path(), {"t": float(ts), "src": str(source)[:80], "seen_at": local})
+            _announce()
     except OSError:
         pass
     if log_it:

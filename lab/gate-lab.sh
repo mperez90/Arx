@@ -236,7 +236,13 @@ as_service shadow3 /bin/cat /etc/shadow >/dev/null
 T_N=$(python3 -c "import time; print(round(time.time() - $T0, 2))")
 echo "    sin gate y con el guardián congelado: ${T_N}s"
 check "sin gate, tampoco (notificación)" python3 -c "import sys; sys.exit(0 if $T_N < 3 else 1)"
-kill -CONT "$GUARD"; kill "$GUARD" 2>/dev/null; wait "$GUARD" 2>/dev/null
+kill -CONT "$GUARD"
+# lo que decidió el gate lo convierte el guardián en incidentes en un barrido: se le deja seguir hasta que estén (con
+# la máquina cargada, su primer barrido completo puede llegar después de lo anterior); como mucho 3 min
+gate_incidents() { grep -q gate_denied "$ARX_STATE_DIR/incidents.jsonl" 2>/dev/null \
+    && grep -q gate_would_deny "$ARX_STATE_DIR/incidents.jsonl" && grep -q gate_avalanche "$ARX_STATE_DIR/incidents.jsonl"; }
+for _ in $(seq 180); do gate_incidents && break; sleep 1; done
+kill "$GUARD" 2>/dev/null; wait "$GUARD" 2>/dev/null
 
 step "NoExecPaths (la propuesta de arx proposals): el kernel lo para, sin Arx en medio"
 cat > /etc/systemd/system/arxlab-ne.service <<UNIT

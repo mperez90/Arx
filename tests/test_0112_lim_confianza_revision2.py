@@ -93,7 +93,8 @@ class R1_MaintainersAndTrusttime(unittest.TestCase):
             f.write(k1)
         with mock.patch.object(relsig, "MAINTAINERS", m), mock.patch.object(relsig, "ROTATION_SIG", m + ".sig"):
             relsig._pin_mem.clear()
-            self.assertTrue(relsig.enforced())
+            with mock.patch.object(config, "in_service", lambda: True):   # el guardián deja la copia
+                self.assertTrue(relsig.enforced())
             response.record({"kind": "maintainers_pinned", "sev": "info", "text": k2})   # root
             with open(m, "w") as f:
                 f.write(k2)

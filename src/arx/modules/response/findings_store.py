@@ -217,19 +217,27 @@ def _flush_batch(entries: dict) -> None:
         _save_findings(cur)
 
 
-def flush_seen() -> None:
-    """Vuelca a disco las vistas que esperaban (no hace nada si no hay)."""
+EXIT_LOCK_S = 3.0      # al salir, lo que se espera al cerrojo del estado (lo demás de la salida también tiene plazo)
+
+
+def flush_seen(timeout: float | None = None) -> None:
+    """Vuelca a disco las vistas que esperaban (no hace nada si no hay). Con `timeout`, si el cerrojo del estado no
+    llega a tiempo, se quedan sin volcar (las vuelve a ver el barrido siguiente)."""
     if not _pending_seen:
         return
-    with config.locked():
-        st = FINDINGS_FILE.read()
-        _merge_pending(st)
-        FINDINGS_FILE.write(st, soft=True)
-        _pending_seen.clear()
-        _seen_flushed[0] = _mono()
+    try:
+        with config.locked(timeout=timeout):
+            st = FINDINGS_FILE.read()
+            _merge_pending(st)
+            FINDINGS_FILE.write(st, soft=True)
+            _pending_seen.clear()
+            _seen_flushed[0] = _mono()
+    except config.LockTimeout:
+        if timeout is None:
+            raise
 
 
-atexit.register(flush_seen)
+atexit.register(flush_seen, timeout=EXIT_LOCK_S)
 
 
 # Un hallazgo de ESTADO (un fichero desviado, un SUID nuevo, una cuenta con uid 0) sale en cada barrido que lo mira

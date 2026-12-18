@@ -215,6 +215,103 @@ class Pinning(unittest.TestCase):
         self.assertRegex(r.stdout.strip(), r"^rockylinux/rockylinux:9@sha256:[0-9a-f]{64}$")
         self.assertNotEqual(subprocess.run(["sh", tool, "nope"], capture_output=True).returncode, 0)
 
+    def test_the_apt_index_goes_with_the_images(self):
+        """El índice de apt de las imágenes de Debian y Ubuntu, fijado en los snapshots a una fecha junto a los digests."""
+        snap = re.search(r"(?m)^ARG APT_SNAPSHOT=(\S+)$", read(".github/ci-images/Dockerfile")).group(1)
+        self.assertRegex(snap, r"^\d{8}T\d{6}Z$")
+        tool = os.path.join(ROOT, "scripts", "ci-apt")
+        out = subprocess.run(["sh", tool, "snapshot"], capture_output=True, text=True)
+        self.assertEqual((out.returncode, out.stdout.strip()), (0, snap))
+        pre = subprocess.run(["sh", tool, "prelude"], capture_output=True, text=True).stdout
+        self.assertIn("snapshot.debian.org/archive/debian/$_snap/", pre)
+        self.assertIn(f"_snap={snap}", pre)
+        args = subprocess.run(["sh", tool, "docker-args"], capture_output=True, text=True).stdout.strip()
+        self.assertRegex(args, r"^(|-v /\S+:/etc/arx-ci/ca\.crt:ro)$")
+        self.assertNotEqual(subprocess.run(["sh", tool, "nope"], capture_output=True).returncode, 0)
+
+    def test_every_apt_in_a_debian_or_ubuntu_container_uses_it(self):
+        for rel in ("packaging/in-builder.sh", "lab/chain-lab.sh", "lab/lib.sh", "lab/docker-lab.sh",
+                    "lab/systemd/lib.sh"):
+            text = read(rel)
+            self.assertIn("scripts/ci-apt prelude", text, rel)
+            self.assertIn("scripts/ci-apt docker-args", text, rel)
+        self.assertIn('sh -c "$APT_PIN"', read("lab/systemd/Dockerfile"))
+        self.assertIn("scripts/ci-apt build-args", read("lab/systemd/lib.sh"))
+        loop = ""
+        seen = 0
+        for line in read(".github/workflows/ci.yml").splitlines():
+            m = re.search(r"for img in ([^;]+);", line)
+            loop = m.group(1) if m else loop
+            if "docker run" in line and re.search(r"ci-image (ubuntu|debian)|ci-image \$img", line):
+                if "$img" in line and not re.search(r"ubuntu|debian", loop):
+                    continue
+                seen += 1
+                self.assertIn("scripts/ci-apt docker-args", line, line)
+        self.assertGreaterEqual(seen, 1)
+
+    @unittest.skipUnless(shutil.which("sed") and b"GNU" in subprocess.run(["sed", "--version"], capture_output=True)
+                         .stdout, "GNU sed y date, como en las imágenes")
+    def test_the_prelude_rewrites_the_sources_once_and_refuses_an_image_newer_than_the_date(self):
+        snap = subprocess.run(["sh", os.path.join(ROOT, "scripts", "ci-apt"), "snapshot"], capture_output=True,
+                              text=True).stdout.strip()
+        pre = subprocess.run(["sh", os.path.join(ROOT, "scripts", "ci-apt"), "prelude"], capture_output=True,
+                             text=True).stdout
+        import calendar
+        import time
+        t_snap = calendar.timegm(time.strptime(snap, "%Y%m%dT%H%M%SZ"))
+
+        def root(image_at):
+            d = tempfile.mkdtemp()
+            self.addCleanup(shutil.rmtree, d, True)
+            for sub in ("etc/apt/sources.list.d", "etc/apt/apt.conf.d", "etc/arx-ci", "var/lib/dpkg"):
+                os.makedirs(os.path.join(d, sub))
+            with open(os.path.join(d, "etc/apt/sources.list"), "w") as f:
+                f.write("deb http://archive.ubuntu.com/ubuntu/ jammy main\n"
+                        "deb http://security.ubuntu.com/ubuntu/ jammy-security main\n")
+            with open(os.path.join(d, "etc/apt/sources.list.d/debian.sources"), "w") as f:
+                f.write("Types: deb\nURIs: http://deb.debian.org/debian\nSuites: trixie trixie-updates\n\n"
+                        "Types: deb\nURIs: http://deb.debian.org/debian-security\nSuites: trixie-security\n")
+            with open(os.path.join(d, "etc/apt/sources.list.d/old.list"), "w") as f:
+                f.write("deb http://deb.debian.org/debian bullseye main\n")
+            with open(os.path.join(d, "etc/apt/sources.list.d/arx.sources"), "w") as f:
+                f.write("Types: deb\nURIs: http://host.docker.internal/arx\nSuites: stable\n")
+            open(os.path.join(d, "etc/arx-ci/ca.crt"), "w").close()
+            st = os.path.join(d, "var/lib/dpkg/status")
+            open(st, "w").close()
+            os.utime(st, (image_at, image_at))
+            text = (pre.replace("/etc/apt", d + "/etc/apt").replace("/etc/arx-ci", d + "/etc/arx-ci")
+                    .replace("/var/lib/dpkg", d + "/var/lib/dpkg"))
+            return d, text
+
+        d, text = root(t_snap - 86400)
+        r = subprocess.run(["sh", "-c", text], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(read(os.path.join(d, "etc/apt/sources.list")),
+                         f"deb https://snapshot.ubuntu.com/ubuntu/{snap}/ jammy main\n"
+                         f"deb https://snapshot.ubuntu.com/ubuntu/{snap}/ jammy-security main\n")
+        deb = read(os.path.join(d, "etc/apt/sources.list.d/debian.sources"))
+        self.assertIn(f"URIs: http://snapshot.debian.org/archive/debian/{snap}/\nCheck-Valid-Until: no\n", deb)
+        self.assertIn(f"URIs: http://snapshot.debian.org/archive/debian-security/{snap}/\nCheck-Valid-Until: no\n", deb)
+        self.assertEqual(read(os.path.join(d, "etc/apt/sources.list.d/old.list")),
+                         f"deb [check-valid-until=no] http://snapshot.debian.org/archive/debian/{snap}/ bullseye main\n")
+        # la caducidad de los Release se sigue comprobando en todo lo demás (el repositorio de Arx de los casos)
+        self.assertEqual(read(os.path.join(d, "etc/apt/sources.list.d/arx.sources")),
+                         "Types: deb\nURIs: http://host.docker.internal/arx\nSuites: stable\n")
+        conf = read(os.path.join(d, "etc/apt/apt.conf.d/80-arx-ci-snapshot"))
+        self.assertNotIn("Valid-Until", conf)
+        self.assertIn("Acquire::https::snapshot.ubuntu.com::CaInfo", conf)
+        # una segunda vez (la imagen del lab de la cadena, guardada con curl y con dpkg ya tocado): nada
+        os.utime(os.path.join(d, "var/lib/dpkg/status"), None)
+        before = read(os.path.join(d, "etc/apt/sources.list"))
+        self.assertEqual(subprocess.run(["sh", "-c", text], capture_output=True).returncode, 0)
+        self.assertEqual(read(os.path.join(d, "etc/apt/sources.list")), before)
+        # una imagen más nueva que la fecha: se para y dice qué subir
+        d2, text2 = root(t_snap + 86400)
+        r = subprocess.run(["sh", "-c", text2], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("raise APT_SNAPSHOT", r.stderr)
+        self.assertIn("http://deb.debian.org/debian\n", read(os.path.join(d2, "etc/apt/sources.list.d/debian.sources")))
+
     def test_the_image_of_arx_is_pinned_too(self):
         self.assertRegex(read("Dockerfile"), r"(?m)^FROM python:3\.12-slim@sha256:[0-9a-f]{64}$")
 

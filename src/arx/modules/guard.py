@@ -2889,6 +2889,24 @@ def _learning_step(base: dict, cfg: dict, once: bool) -> tuple[bool, dict]:
     return True, base
 
 
+def shutdown_pending() -> bool:
+    """¿El gestor está apagándose (SystemState «stopping»)? Por su socket privado, comprobado."""
+    from arx import sdbus
+    return sdbus.system_state() == "stopping"
+
+
+def _pending_shutdown_notice(cfg: dict) -> None:
+    """El aviso de un arranque con un apagado sin terminar: a la consola y a los canales (sin esperar por ellos); al
+    registro, cuando vuelva el disco."""
+    from arx import notify
+    from arx.modules import response
+    text = tr("a shutdown has been going on for more than 5 min without finishing; Arx is back on guard meanwhile")
+    print("  ⚠ " + text, flush=True)
+    response.record({"kind": "self_tamper", "sev": "high", "detail": text})
+    threading.Thread(target=lambda: _quietly(lambda: notify.send(text, cfg, budget_s=30.0), None),
+                     name="arx-shutdown-notice", daemon=True).start()
+
+
 def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: bool = False,
         verbose: bool = False) -> int:
     if hasattr(sys.stdout, "reconfigure"):  # bajo systemd, sin esto el journal queda vacío
@@ -2899,6 +2917,12 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         return 1
     if chat:
         return _chat(cfg)
+    # 0.1.2 · apagado: arrancado mientras hay un apagado sin terminar (lo arranca el gate cuando lleva más de 5 min): no
+    # retiene /var/log ni /var/lib/arx, que se van a desmontar. Sin el seguidor del diario y con lo que escribiría en el
+    # disco en memoria; vigila y avisa por lo que no toca el disco. Si el apagado se cancela, vuelve a lo de siempre.
+    pending = bool(not once and response._is_linux_root() and _quietly(shutdown_pending, False))
+    if pending:
+        config.disk_rest(True)
     if not once and response._is_linux_root():
         # 0.1.2 · lim-red (L2-6, L2-7): desde el primer socket, los canales de Arx llevan su marca y ningún bloqueo de
         # Arx los toca (las cadenas aceptan lo marcado en cabeza), sepa o no Arx que esa IP es suya
@@ -2909,6 +2933,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         from arx.modules import auditnl as _auditnl, landlock as _landlock   # revisión #7: restos de una prueba cortada
         _quietly(lambda: _auditnl.remove_key(_landlock.TRIAL_KEY), 0)
         _quietly(_auditnl.restore_held, 0)   # y un «-a task,never» que una prueba cortada dejó quitado
+        if not pending:   # 0.1.2 · apagado: temporales de una salida a mitad de una escritura
+            _quietly(config.clean_orphan_temps, 0)
         # 0.1.2 · lim-red (L2-8): la memoria de pares entrantes, puertos públicos y flujos, la de antes del reinicio
         _quietly(response.load_net_memory, 0)
         _quietly(_netnew.load_memory, 0)
@@ -2918,6 +2944,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # 04-A1: con el disco lleno, una escritura de estado devuelve False y se avisa una vez, en vez de matar al
         # servicio (desde el arranque: también lo que se escribe antes del bucle)
         config.degrade_when_unwritable(True)
+        # actualizar 0.1.2: desde el arranque, lo que escribe en los ficheros vigilados se lo dice al gate (antes, hasta
+        # que hablaba con él por otra cosa, el gate daba por cambiado por otro lo de sus primeros barridos)
+        from arx import accounts as _accounts
+        _quietly(_accounts.gate_rules, False)
         from arx.modules import service
         _quietly(service.clear_upgrade_mark, False)
         # 03-H8: lo que quedó anotado como intención sin confirmar (el servicio murió entre actuar y registrar), y lo
@@ -3009,7 +3039,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         from arx.modules import auditwake   # W12: SUID/SGID, ptrace y lecturas negadas, cuando auditd las escribe
         print(tr("  auditd (SUID/SGID, ptrace, denied reads): {mode}", mode=tr("seen as auditd writes them")
                  if _quietly(lambda: auditwake.start(_wakeup), False) else tr("each sweep")))
-        following = _quietly(sensors.follow_start, False)  # M5.4b: un `journalctl -f`, no uno por barrido
+        # M5.4b: un `journalctl -f`, no uno por barrido (con un apagado sin terminar, no: tiene abierto el diario)
+        following = False if pending else _quietly(sensors.follow_start, False)
         print(tr("  SSH log: {mode}", mode=tr("followed live (journal)") if following else tr("read each sweep")))
         from arx.modules import crowdsec
         if _quietly(crowdsec.start, False):
@@ -3053,7 +3084,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     if not once:   # B4: el SIGTERM se decide (apagado, actualización de Arx o tu palabra); sin protección, como siempre
         from arx.modules import selfprotect
         _protect_cfg[0] = cfg
-        _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record).install()
+        from arx.modules import hangguard as _hangguard
+        _unit = "arx.service" if _hangguard.in_service() else None   # también con cgroup v1
+        _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record, unit=_unit).install()
                  if selfprotect.settings(cfg)["enabled"] else None, None)
         if response._is_linux_root():   # verificación de 0c8abc4: el relevo de los secretos al gate que vuelve, en segundos
             _quietly(selfprotect.start_secrets_relay, None)
@@ -3068,15 +3101,22 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
                                  _quietly(_dnstunnel.save_long, False)))
         # 0.1.2 · estado (revisión N11): lo observado, guardado también al parar (si no, hasta 5 min por parada); con el
         # SIGTERM por defecto el proceso moría sin pasar por atexit: sin la autoprotección, sale como un exit normal
+        # (0.1.2 · apagado: por el mismo camino que con ella, desde su hilo y sin interrumpir al principal)
         from arx import obstime
         atexit.register(lambda: _quietly(obstime.save_now, None))
         import signal as _signal
         if response._is_linux_root() and threading.current_thread() is threading.main_thread() and \
                 _signal.getsignal(_signal.SIGTERM) in (_signal.SIG_DFL, None):
-            _signal.signal(_signal.SIGTERM, lambda *_a: sys.exit(0))
+            _quietly(lambda: selfprotect.StopPolicy({}, unit=_unit).install(), None)
+    if pending:
+        _quietly(lambda: _pending_shutdown_notice(cfg), None)
     # B1 (revisión 0.1.2, 04-B1): lo ya enviado a la consola en esta sesión, acotado (crecía sin fin con la flota)
     reported = _Recent(REPORTED_MAX)
     while True:
+        if pending and not _quietly(shutdown_pending, True):
+            pending = False             # el apagado se canceló: el disco y el seguidor del diario, otra vez
+            config.disk_rest(False)
+            _quietly(sensors.follow_start, False)
         # Revisión 0.1.2, 04-A1/A3: la cabecera del bucle estaba FUERA del try. Con el disco lleno, el primer bloqueo
         # que vencía (expire_blocks → registro → ENOSPC) mataba al servicio; systemd lo rearrancaba y el arranque volvía
         # a escribir: un bucle de reinicios cada 10 s, ciego y sin un aviso. Ahora cada paso de la cabecera va por su

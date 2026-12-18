@@ -26,6 +26,7 @@ import signal
 import socket
 import struct
 import sys
+import threading
 import time
 
 from arx import config
@@ -39,6 +40,8 @@ COPY_RANGE = 512
 RL_SET = "dnse_rl"
 RLQ_SET = "dnse_rlq"
 UNIT = "arx-dnsearly.service"
+EXIT_BUDGET_S = 7.0    # una salida aceptada, por debajo de su TimeoutStopSec (10 s)
+STOP_DEADLINE_S = 9.0  # del SIGTERM a haber salido, decidir incluido: por debajo de su TimeoutStopSec (10 s)
 UNIT_PATH = "/etc/systemd/system/arx-dnsearly.service"
 STORE = "dns_early.json"
 FORMAT = 1
@@ -306,96 +309,16 @@ def guard_watching(now: float | None = None) -> bool:
 
 
 # ── el apagado, sin lanzar procesos ──────────────────────────────────────────
-SYSTEMD_PRIVATE = "/run/systemd/private"
-
-
-def _dbus_call(path: str, iface: str, member: str, sock_path: str = SYSTEMD_PRIVATE,
-               timeout: float = 2.0) -> bytes | None:
-    """Una llamada sin argumentos al gestor de systemd por su socket privado (el que usa `systemctl` como root). El
-    cuerpo de la respuesta, o None."""
-    def pad(buf: bytes, n: int) -> bytes:
-        return buf + b"\0" * ((-len(buf)) % n)
-    fields = b""
-    for code, sig, val in ((1, b"o", path), (2, b"s", iface), (3, b"s", member), (6, b"s", "org.freedesktop.systemd1")):
-        raw = val.encode()
-        fields = pad(fields, 8) + bytes([code, 1]) + sig + b"\0" + struct.pack("<I", len(raw)) + raw + b"\0"
-    msg = pad(struct.pack("<cBBBIII", b"l", 1, 0, 1, 0, 1, len(fields)) + fields, 8)
-    try:
-        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
-            s.settimeout(timeout)
-            s.connect(sock_path)
-            s.sendall(b"\0AUTH EXTERNAL " + str(os.geteuid()).encode().hex().encode() + b"\r\n")
-            line = b""
-            while not line.endswith(b"\r\n") and len(line) < 512:
-                chunk = s.recv(1)
-                if not chunk:
-                    return None
-                line += chunk
-            if not line.startswith(b"OK "):
-                return None
-            # el mensaje va cuando systemd ya leyó el BEGIN (medido en systemd 257: si llegan juntos, no contesta). Su
-            # lectura se ve en la cola de salida de este socket (SIOCOUTQ = 0)
-            s.sendall(b"BEGIN\r\n")
-            if not _peer_read(s, timeout):
-                return None
-            s.sendall(msg)
-            # systemd también manda señales por esta conexión (PropertiesChanged…): se saltan hasta la respuesta
-            data, read = b"", 0
-            while read < 1 << 24:
-                while len(data) < 16:
-                    chunk = s.recv(65536)
-                    if not chunk:
-                        return None
-                    data += chunk
-                    read += len(chunk)
-                end = "<" if data[:1] == b"l" else ">"
-                body_len, _serial, flen = struct.unpack_from(end + "III", data, 4)
-                need = 16 + flen + ((-(16 + flen)) % 8) + body_len
-                if need > 1 << 22:
-                    return None
-                while len(data) < need:
-                    chunk = s.recv(65536)
-                    if not chunk:
-                        return None
-                    data += chunk
-                    read += len(chunk)
-                kind, body, data = data[1], data[need - body_len:need], data[need:]
-                if kind == 2:   # METHOD_RETURN: la única llamada de esta conexión
-                    return body
-                if kind == 3:   # ERROR
-                    return None
-            return None
-    except (OSError, struct.error):
-        return None
-
-
-def _peer_read(s: socket.socket, timeout: float) -> bool:
-    """¿Ha leído el otro extremo todo lo enviado por este socket Unix? Espera (sondeando su cola) hasta `timeout`."""
-    import fcntl
-    import termios
-    buf = bytearray(4)
-    end = time.monotonic() + timeout
-    while True:
-        try:
-            fcntl.ioctl(s.fileno(), getattr(termios, "TIOCOUTQ", 0x5411), buf)
-        except OSError:
-            return True   # sin la cola a la vista, se manda como siempre
-        if struct.unpack("=i", bytes(buf))[0] == 0:
-            return True
-        if time.monotonic() >= end:
-            return False
-        time.sleep(0.002)
-
-
-def shutting_down() -> bool:
-    """¿Hay un apagado o un reinicio en curso? Los trabajos de systemd, preguntados por su socket (sin `systemctl`); si
-    no contesta, lo que sepa el gate (el guardián se lo dice al irse en un apagado)."""
+def shutting_down() -> bool | None:
+    """¿Hay un apagado o un reinicio en curso? Lo mismo que el guardián (selfprotect.shutting_down: los trabajos de
+    systemd por su socket, sin lanzar procesos, o PID 1 ya es systemd-shutdown); si no se pudieron leer, lo que sepa el
+    gate, que lo comprueba él mismo. None si nadie lo pudo decir: quien decide vuelve a mirar."""
     from arx.modules import selfprotect
-    body = _dbus_call("/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager", "ListJobs")
-    if body is not None:
-        return bool(selfprotect.SHUTDOWN_TARGETS.search(body.decode("latin-1")))
+    down = selfprotect.shutting_down()
+    if down is not None:
+        return down
     st = selfprotect.ask_gate({"op": "status"}, timeout=1.5) or {}
-    return bool(st.get("shutdown"))
+    return True if st.get("shutdown") else None
 
 
 # ── el vigía (arx-dnsearly.service) ──────────────────────────────────────────
@@ -711,7 +634,7 @@ def _close_quiet(s) -> None:
 
 # todo lo que usa el bucle, cargado antes de empezar: el código instalado puede cambiar bajo este proceso (una
 # actualización) y lo que se cargara después vendría de otra versión
-PRELOAD = ("fcntl", "termios", "arx.config", "arx.i18n", "arx.locale_es", "arx.accounts", "arx.modules.dnswatch",
+PRELOAD = ("fcntl", "termios", "arx.sdbus", "arx.config", "arx.i18n", "arx.locale_es", "arx.accounts", "arx.modules.dnswatch",
            "arx.modules.netcover", "arx.modules.dnstunnel", "arx.modules.selfnet", "arx.modules.flowwatch",
            "arx.modules.selfprotect", "arx.modules.upgrade_permit", "arx.modules.gate", "arx.modules.pkgdb",
            "arx.modules.fsworker", "arx.modules.safepath", "arx.modules.response")
@@ -725,6 +648,19 @@ def _preload() -> None:
         except Exception:  # noqa: BLE001 - lo que no esté (otro sistema) no impide escuchar
             continue
     tr("on")
+
+
+PENDING_EVERY_S = 5.0   # arrancado con un apagado sin terminar: cada cuánto se mira si sigue
+
+
+def _shutdown_pending() -> bool:
+    """¿El gestor está apagándose (SystemState «stopping»)?"""
+    from arx import sdbus
+    try:
+        return sdbus.system_state() == "stopping"
+    except Exception as _err:  # noqa: BLE001 - sin poder saberlo, como siempre
+        vitals.swallowed("dnsearly._shutdown_pending", _err)
+        return False
 
 
 def run_service(cfg: dict | None = None) -> int:
@@ -741,7 +677,38 @@ def run_service(cfg: dict | None = None) -> int:
         print(tr("⚠ DNS watch: the kernel barrier against new processes is not in place ({why})",
                  why=gate._seccomp_state["why"]), flush=True)
     w = Watch()
-    policy = selfprotect.StopPolicy(cfg, record=w.refused_stop, shutdown=shutting_down, live_settings=True)
+    # 0.1.2 · apagado: arrancado con un apagado sin terminar (lo arranca el gate cuando lleva más de 5 min): escucha sin
+    # escribir su estado en el disco, que se va a desmontar; si el apagado se cancela, vuelve a guardarlo
+    pending = _shutdown_pending()
+    if pending:
+        config.disk_rest(True)
+    last_pending = time.monotonic()
+    # la vuelta del hilo principal y lo que hace el hilo que decide la parada (anotar una parada negada, la salida), de
+    # uno en uno; el mismo hilo puede volver a tomarlo (sin hilo que decida, el manejador corre dentro de una vuelta)
+    stepping = threading.RLock()
+
+    def refused(entry: dict) -> None:
+        got = stepping.acquire(timeout=2)
+        try:
+            w.refused_stop(entry)
+        finally:
+            if got:
+                stepping.release()
+
+    def leaving(why: str) -> None:
+        """Lo último antes de salir (desde el hilo que decide la parada): la vuelta que esté a medias termina antes (como
+        mucho 2 s), y el hilo principal ya no empieza otra."""
+        stepping.acquire(timeout=2)
+        print(tr("DNS watch: stopping ({why})", why=why), flush=True)
+        try:
+            w._drain_answers()
+            w.close()
+            w.persist(force=True)
+        except Exception as _err:  # noqa: BLE001 - salir no depende de poder guardar
+            vitals.swallowed("dnsearly.run_service.leaving", _err)
+    policy = selfprotect.StopPolicy(cfg, record=refused, shutdown=shutting_down, live_settings=True,
+                                    unit=UNIT, on_leave=leaving, exit_budget=EXIT_BUDGET_S,
+                                    stop_deadline=STOP_DEADLINE_S)
     policy.install()
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     last_dog = float("-inf")
@@ -754,7 +721,13 @@ def run_service(cfg: dict | None = None) -> int:
         print(tr("DNS watch: {state}", state=tr("listening") if w.span is not None else
                  (w.bound_error or tr("waiting for its rule in the inet arx table"))), flush=True)
         while True:
-            w.step()
+            with stepping:
+                w.step()
+            if pending and time.monotonic() - last_pending >= PENDING_EVERY_S:
+                last_pending = time.monotonic()
+                if not _shutdown_pending():
+                    pending = False
+                    config.disk_rest(False)
             if time.monotonic() - last_dog >= WATCHDOG_EVERY_S:
                 last_dog = time.monotonic()
                 gate._sd_notify("WATCHDOG=1")
@@ -762,10 +735,7 @@ def run_service(cfg: dict | None = None) -> int:
                 w.restart = w.restart or "code"
                 print(tr("DNS watch: new Arx code installed; restarting while the guard watches DNS"), flush=True)
                 return 0
-    except SystemExit:
-        print(tr("DNS watch: stopping ({why})", why=getattr(policy, "left", None) or "?"), flush=True)
-        raise
-    finally:
+    finally:   # salir por la parada lo hace `leaving`, desde el hilo que la decide
         w._drain_answers()
         w.close()
         w.persist(force=True)
@@ -884,11 +854,56 @@ def before() -> tuple[float, frozenset] | None:
 _told: dict = {"refused": None}
 
 
+def sealed() -> bool:
+    """¿Lo instaló Arx? Su unidad está en lo que Arx selló de sí mismo (self.json), que solo cambia Arx al instalarlo
+    (arx service install, la actualización del paquete) o al quitarlo."""
+    from arx import config
+    d = config.existing_state_dir()   # solo se mira: sin crear el directorio de estado
+    if d is None:
+        return False
+    try:
+        return UNIT_PATH in (config.read_json(d / "self.json", {}) or {})
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def present() -> bool:
+    """¿Está el vigía en este host según el disco? Su unidad, o lo que selló Arx al instalarlo."""
+    return os.path.exists(UNIT_PATH) or sealed()
+
+
+def installed(ask: bool = True) -> bool:
+    """¿Hay vigía del DNS en este host? Su unidad, lo que selló Arx al instalarlo o el estado sellado del gate, que lo
+    recuerda desde que lo vio instalado hasta una retirada de Arx con su permiso: mientras uno lo diga, sigue en la
+    identidad, en el barrido y en los drop-ins de la autoprotección. En el gate se mira su memoria; fuera, con `ask`, se
+    le pregunta."""
+    if present():
+        return True
+    from arx.modules import selfprotect
+    known = selfprotect._dns_known.get("gate")
+    if known is not None:
+        return bool(known)
+    if not ask:
+        return False
+    st = selfprotect.ask_gate({"op": "status"}, timeout=1.5) or {}
+    return bool(st.get("dnsearly"))
+
+
 def findings(now: float | None = None) -> list[dict]:
-    """Para el guardián: alguien intentó parar el vigía sin una cuenta, o el vigía instalado no se mueve."""
+    """Para el guardián: alguien intentó parar el vigía sin una cuenta, el vigía instalado no se mueve, o falta su
+    unidad."""
     now = time.time() if now is None else now
-    if not os.path.exists(UNIT_PATH):
+    if not installed():
         return []
+    from arx.modules import service
+    if not os.path.exists(UNIT_PATH):
+        if not os.path.exists(service.UNIT_PATH):   # Arx ya no está instalado: nada que echar en falta
+            return []
+        return [{"sev": "high", "kind": "self_tamper",
+                 "detail": tr("the unit of Arx's DNS watch is missing ({path}): Arx installed it", path=UNIT_PATH),
+                 "why": tr("without it the DNS watch does not start at the next boot; to put it back:  sudo arx service "
+                           "refresh-maintenance"),
+                 "fp_key": f"self_tamper|dnsearly|unit|{int(now) // 3600}"}]
     data = store()
     out = []
     refused = data["refused"] if data and data["same_boot"] else 0

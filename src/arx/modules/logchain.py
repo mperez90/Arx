@@ -882,7 +882,11 @@ def _qkey(entry: dict):
 def record(path: Path, entry: dict) -> dict:
     """Lo que usa `response.record`: sellada; si la cadena falla, sin sellar (la siguiente la ata); en el servicio, si no
     cabe en el disco o el cerrojo no llega, a una cola en memoria de QUEUE_MAX que se vuelca en orden en cuanto se
-    puede. Devuelve la información de la línea, {"queued": True} si espera, o {} si se escribió sin sellar."""
+    puede. Devuelve la información de la línea, {"queued": True} si espera, o {} si se escribió sin sellar. Con el
+    disco en reposo (un apagado sin terminar), a la cola también."""
+    if config.disk_resting():
+        _enqueue(entry)
+        return {"queued": True}
     flush_queued(path)
     if _queue and config.in_service():   # aún no cabe lo de antes: esto va detrás, para no desordenar
         _enqueue(entry)
@@ -1861,9 +1865,12 @@ def tick(now: float | None = None, path: Path | None = None) -> int | None:
     """Cada minuto, desde el hilo del latido: la llave avanza aunque no haya incidentes (una llave vieja no se queda
     en disco días esperando a la siguiente línea) y se comprueba que el fichero sigue como Arx lo dejó (lo que alguien
     tocó se anota y sale al testigo enseguida). Devuelve la época."""
+    if config.disk_resting():
+        return None                     # con el disco en reposo, la llave avanza cuando vuelva
     if path is None:
         from arx.modules import response
         path = response._incidents_path()
+    flush_queued(path)
     info = append(path, None, now)
     if info.get("tamper"):
         written.set()

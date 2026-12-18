@@ -675,7 +675,8 @@ def filter_memdev(off: dict, fds: dict, sleepable: bool = False) -> list:
         out += [("jeq_imm", 7, val, "md_record")]
     out += [("ja", "allow")]
     if "LOCKDOWN_KCORE" in deny:
-        out += ["md_LOCKDOWN_KCORE", *exempt(off, fds, X_KCORE, "mdk_x", "mdk"),
+        # B108: el propio Arx (arx.service, arx-gate.service) lee /proc/kcore para comprobar el texto del núcleo
+        out += ["md_LOCKDOWN_KCORE", *_arx_itself(fds, "allow", "mdk"), *exempt(off, fds, X_KCORE, "mdk_x", "mdk"),
                 *_policy(fds, F_MEMDEV, C_SERVICE | C_NONADMIN, "mdk"), ("ja", "md_end"),
                 "mdk_x", *_exempted(fds, F_MEMDEV, "mdkx", "md_end")]
     if "LOCKDOWN_DEV_MEM" in deny:

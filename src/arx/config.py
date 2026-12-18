@@ -21,6 +21,7 @@ import errno
 import hashlib
 import json
 import os
+import re
 import secrets
 import threading
 import time
@@ -85,6 +86,15 @@ def config_path() -> Path:
 
 def secrets_path() -> Path:
     return config_dir() / "secrets.json"
+
+
+def existing_state_dir() -> Path | None:
+    """El directorio de estado si ya existe, sin crearlo (para quien solo mira algo de él)."""
+    env = os.environ.get("ARX_STATE_DIR")
+    for p in ([Path(env)] if env else [Path("/var/lib/arx"), Path.home() / ".arx" / "state"]):
+        if p.is_dir():
+            return p
+    return None
 
 
 def state_dir() -> Path:
@@ -401,6 +411,26 @@ _overlay: dict[str, tuple[bytes, tuple | None]] = {}
 # R-N3 (0.1.2): un cerrojo por fichero (por franjas: memoria fija) que comparten write_json y el volcado de la capa. Sin
 # él, una escritura de otro hilo entre la lectura de la capa y el volcado se perdía (el volcado escribía lo de antes)
 _WRITE_STRIPES = tuple(threading.RLock() for _ in range(64))
+
+
+# 0.1.2 · apagado: el gate sigue vivo hasta el final de un apagado. Mientras se desmontan los sistemas de ficheros, lo
+# que escribiría en el disco espera en memoria (lo `soft`, en la capa de siempre; lo demás no se escribe y lo dice con
+# EROFS) y se escribe si el apagado se cancela o se queda a medias. /run no cuenta: se desmonta lo último.
+_rest = {"on": False}
+
+
+def disk_rest(on: bool) -> int:
+    """Pone o quita el reposo del disco de este proceso. Al quitarlo, escribe lo que esperaba; devuelve cuántos."""
+    _rest["on"] = bool(on)
+    return 0 if on else flush_overlays()
+
+
+def disk_resting() -> bool:
+    return _rest["on"]
+
+
+def _rests(path) -> bool:
+    return _rest["on"] and not str(path).startswith("/run/")
 
 
 def _write_lock(key: str) -> threading.RLock:
@@ -780,7 +810,7 @@ def _keep_backup(path: Path) -> None:
             os.unlink(tmp)
 
 
-def write_json(path: Path, data, soft: bool = False) -> bool:
+def write_json(path: Path, data, soft: bool = False, despite_rest: bool = False) -> bool:
     """Escritura atómica: temporal 0600 en el mismo dir → fsync → rename → fsync del directorio. Si el contenido es el
     que este proceso dejó y el fichero no ha cambiado desde entonces (otro proceso, la CLI, pudo tocarlo), no se
     escribe. Los ficheros críticos (BACKUP_NAMES) guardan antes la versión anterior como `.bak`.
@@ -789,10 +819,11 @@ def write_json(path: Path, data, soft: bool = False) -> bool:
     `soft=True` en el servicio: entonces devuelve False y `data` queda en memoria (read_json la devuelve) hasta que una
     escritura salga bien o el fichero cambie. `soft` es para lo que puede esperar: memoria de lo ya visto, contadores
     que se rehacen, cachés. Lo que protege (un código de un solo uso, un offset que evita repetir una orden, un permiso
-    que se gasta) nunca es `soft`: si no se guarda, quien llama no debe seguir."""
+    que se gasta) nunca es `soft`: si no se guarda, quien llama no debe seguir. `despite_rest`: también con el disco
+    en reposo (lo poco que no puede esperar: el contador de un código de un solo uso)."""
     path = Path(path)
     with _write_lock(str(path)):
-        ok, wrote = _write_json_locked(path, data, soft)
+        ok, wrote = _write_json_locked(path, data, soft, despite_rest)
     if wrote:
         _notify_written(path)
     return ok
@@ -806,7 +837,55 @@ def _notify_written(path: Path) -> None:
             pass
 
 
-def _write_json_locked(path: Path, data, soft: bool) -> tuple[bool, bool]:
+_ORPHAN_TMP = re.compile(r"^\..+\.(\d+)\.[0-9a-f]{8}\.tmp$")
+
+
+def clean_orphan_temps(dirs=None) -> int:
+    """Borra los temporales de escritura (`.<fichero>.<pid>.<hex>.tmp`) cuyo proceso ya no vive: los deja una salida a
+    mitad de una escritura. Devuelve cuántos."""
+    n = 0
+    for d in dirs if dirs is not None else (state_dir(),):
+        try:
+            names = os.listdir(d)
+        except OSError:
+            continue
+        for name in names:
+            m = _ORPHAN_TMP.match(name)
+            if not m:
+                continue
+            pid = int(m.group(1))
+            if pid == os.getpid():
+                continue
+            try:
+                os.kill(pid, 0)
+                continue                        # su proceso sigue: la escritura puede estar en curso
+            except ProcessLookupError:
+                pass
+            except OSError:
+                continue                        # existe (sin permiso para señalarlo): no es huérfano
+            with contextlib.suppress(OSError):
+                os.unlink(os.path.join(d, name))
+                n += 1
+    return n
+
+
+def quiesce_writes(budget: float, stripes=None) -> None:
+    """Para salir con os._exit: toma (como mucho en `budget` segundos) los cerrojos de escritura de este proceso y el
+    del registro encadenado, y los deja tomados. Lo que se estaba escribiendo termina; lo nuevo espera a la salida."""
+    end = time.monotonic() + max(0.0, budget)
+    for lock in _WRITE_STRIPES if stripes is None else stripes:
+        left = end - time.monotonic()
+        if left <= 0 or not lock.acquire(timeout=left):
+            break
+    try:
+        cm = locked("logchain", timeout=max(0.05, end - time.monotonic()))
+        cm.__enter__()                          # se queda tomado: el proceso sale con él
+    except Exception as _err:  # noqa: BLE001 - sin el cerrojo, se sale igual
+        from arx.modules import vitals
+        vitals.swallowed("config.quiesce_writes", _err)
+
+
+def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False) -> tuple[bool, bool]:
     """write_json con el cerrojo de ese fichero ya tomado. Devuelve (quedó con `data`, se escribió ahora)."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     # sin sangría: en Python ≤ 3.12 `indent` obliga al codificador en Python puro (el doble de lento en u24, con el
@@ -817,6 +896,11 @@ def _write_json_locked(path: Path, data, soft: bool) -> tuple[bool, bool]:
     except UnicodeEncodeError:  # ruta no UTF-8 de un atacante: se escapa (ida y vuelta exacta)
         raw = json.dumps(data).encode("ascii")
     key, digest = str(path), hashlib.sha256(raw).digest()
+    if _rests(path) and not despite_rest:
+        if not soft:
+            raise OSError(errno.EROFS, "disk at rest during a shutdown", key)
+        _remember_unwritten(key, raw, path)
+        return True, False
     prev = _last_written.get(key)
     if prev is not None and prev[0] == digest and prev[1] is not None and prev[1] == _file_sig(path):
         if _overlay:   # lo del disco vuelve a ser lo de ahora: lo que esperaba en memoria ya no vale

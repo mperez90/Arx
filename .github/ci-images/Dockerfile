@@ -2,6 +2,10 @@
 # lista que Dependabot (ecosistema docker, .github/dependabot.yml) mantiene al día, etiqueta y digest, y de la que cada
 # job lee la referencia exacta con scripts/ci-image <nombre>. Una etiqueta sola («fedora:latest») cambia de contenido
 # sin que nadie lo revise; un digest no. Cambiar de versión mayor (Fedora 46, Rocky 10) es a mano, aquí.
+# El índice de apt de las imágenes de Debian y Ubuntu, fijado también: lo que instalan sale de los snapshots de esta
+# fecha (scripts/ci-apt), no del archivo del día. Se sube a la vez que los digests, nunca a una fecha anterior a la de
+# una imagen (scripts/ci-apt lo comprueba en cada contenedor).
+ARG APT_SNAPSHOT=20261216T000000Z
 FROM node:24-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS node
 FROM rockylinux/rockylinux:9@sha256:bb5755f96bec05ff26165e779ec843d7167544be9e50770508f307019a6d05c4 AS rocky9
 FROM almalinux:10@sha256:ccf217024b3d5e268cc208d1edb384a1edee6359370cf6ea1ecbc42254e57375 AS alma10

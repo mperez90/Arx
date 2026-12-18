@@ -788,7 +788,8 @@ class G_MaintainersFileDeleted(unittest.TestCase):
 
     def test_deleting_the_file_keeps_the_check_and_is_critical(self):
         from arx.modules import upgrade_permit
-        self.assertTrue(self.relsig.enforced())          # primer uso: se fijan
+        with mock.patch.object(config, "in_service", lambda: True):   # el guardián deja la copia
+            self.assertTrue(self.relsig.enforced())      # primer uso: se fijan
         self.assertEqual(self.relsig.pinned()["state"], "ok")
         self.assertFalse(upgrade_permit.genuine(self.fake, "9.9")[0])
         os.unlink(self.m)   # root
