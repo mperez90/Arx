@@ -64,6 +64,7 @@ class _Tracked(unittest.TestCase):
         self.libc = FakeLibc()
         self.t = opwrites.Tracker(-1, self.libc, own_pid=1)   # sin cola de verdad
         self.t.keeper = self.keeper
+        self.addCleanup(self.t.clear)   # suelta los descriptores de las marcas (lo confirmado sigue marcado)
         fake_proc(self.proc, OPERATOR, 1000, 7)        # la sesión que abrió la ventana
         fake_proc(self.proc, OTHER_SESSION, 1000, 9)   # la misma persona, otra sesión
         fake_proc(self.proc, SERVICE, 4294967295, 4294967295)   # un servicio: sin inicio de sesión
