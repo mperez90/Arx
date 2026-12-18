@@ -534,22 +534,44 @@ CGROUP_FS = "/sys/fs/cgroup"
 
 def _cgroup_id(cg_text: str, root: str | None = None) -> int | None:
     """El id (inodo) del cgroup v2 que dice /proc/<pid>/cgroup, o None."""
-    path = next((ln[3:].strip() for ln in (cg_text or "").splitlines() if ln.startswith("0::")), None)
+    path = _cgroup_path(cg_text)
     if path is None:
         return None
     try:
-        return os.stat(os.path.join(root or CGROUP_FS, path.strip("/"))).st_ino
+        return os.stat(os.path.join(root or CGROUP_FS, path)).st_ino
     except OSError:
         return None
+
+
+def _cgroup_path(cg_text: str) -> str | None:
+    return next((ln[3:].strip().strip("/") for ln in (cg_text or "").splitlines() if ln.startswith("0::")), None)
+
+
+SIBLINGS_MAX = 64
+
+
+def _cgroup_has_own_mnt(path: str, host_mnt: str, proc: str = PROC) -> bool:
+    """¿Algún proceso de ese cgroup (v2) vive en un espacio de montaje que no es el del host? El de un contenedor: sus
+    demás procesos siguen en el suyo aunque uno haya entrado en el del host. Un servicio en su chroot, no."""
+    text = _read(os.path.join(CGROUP_FS, path, "cgroup.procs"), 1 << 16)
+    for tok in text.split()[:SIBLINGS_MAX]:
+        if tok.isdigit():
+            mnt = _ns(int(tok), "mnt", proc)
+            if mnt and mnt != host_mnt:
+                return True
+    return False
 
 
 def host_chroot(pid: int, mark: dict, cg_text: str, proc: str = PROC, host: dict | None = None) -> bool:
     """¿Un proceso marcado que vive en una jaula chroot del propio host? Muchos servicios se encierran así sin espacio
     de montaje propio (dhcpcd y su separación de privilegios en /usr/lib/dhcpcd, named, postfix, ntpd): el núcleo los
     marca por su raíz ajena y comparten el espacio de montaje del host desde siempre, así que estar en él no es salir.
-    Lo es si comparte el espacio de pids del host (el de un contenedor no se deja nunca: lo que venga de uno sigue en
-    él), su raíz no es la del host (con ella, está fuera) y sigue en el cgroup donde el núcleo lo marcó (salir de él es
-    lo que hace quien escapó)."""
+
+    Para darlo por un chroot del host hace falta todo esto: comparte el espacio de pids del host (el de un contenedor no
+    se deja nunca: lo que venga de uno sigue en él), su raíz no es la del host (con ella, está fuera), Arx no lo vio
+    nacer en un contenedor (born) y su cgroup lo confirma: el mismo donde el núcleo lo marcó cuando la marca lo trae
+    (salir de él es lo que hace quien escapó) y sin procesos en otro espacio de montaje (los demás de un contenedor
+    siguen en el suyo). Con cgroup v1 o una marca sembrada sin cgroup, lo que dice born."""
     host = host or host_ns(proc)
     if not host.get("pid") or _ns(pid, "pid", proc) != host["pid"]:
         return False
@@ -559,8 +581,17 @@ def host_chroot(pid: int, mark: dict, cg_text: str, proc: str = PROC, host: dict
         return False
     if not host.get("root") or (st.st_dev, st.st_ino) == host["root"]:
         return False
+    try:
+        from arx.modules import born
+        if born.birth_box(pid, _start_of(pid, proc)):
+            return False
+    except Exception:  # noqa: BLE001 - sin el libro de nacimientos no se exime a nadie
+        return False
     marked = int(mark.get("cgroup") or 0)
-    return marked <= 1 or _cgroup_id(cg_text) == marked
+    if marked > 1 and _cgroup_id(cg_text) != marked:
+        return False
+    path = _cgroup_path(cg_text)
+    return not (path and host.get("mnt") and _cgroup_has_own_mnt(path, host["mnt"], proc))
 
 
 def lineage_candidates(marks, proc: str = PROC, host: dict | None = None, in_box=None) -> list[dict]:

@@ -370,9 +370,21 @@ def _signed_header(h, repos: dict, imported: set) -> tuple[bool, str]:
 
 def verify_package(pkg: str, root: str = "") -> tuple[list[str], list[str]] | None:
     """(cambiados, que faltan) de todas sus versiones instaladas; None si no se puede saber."""
-    headers = _headers(pkg)
-    if not headers or any(header_verified(h) is None for h in headers):
-        return None   # una cabecera sin firma comprobada no prueba nada (sus digests los escribe root)
+    return verify_package_why(pkg, root)[0]
+
+
+def verify_package_why(pkg: str, root: str = "") -> tuple[tuple[list[str], list[str]] | None, str | None]:
+    """(lo de `verify_package`, por qué no se pudo probar): «unverified» si hay cabecera pero su firma no se comprobó
+    (sus digests los escribe root: `rpm -V` leería esos mismos); «unreadable» si la base no se pudo leer."""
+    try:
+        db = rpmdb.db()
+        headers = db.headers_of(pkg.partition(":")[0]) if db else []
+    except (rpmdb.NoAnswer, rpmdb.HeaderError):
+        return None, "unreadable"
+    if not headers:
+        return None, "unreadable"
+    if any(header_verified(h) is None for h in headers):
+        return None, "unverified"
     changed, missing = [], []
 
     def alt(path):   # revisión A3: solo cabeceras con firma comprobada pueden excusar un fichero que difiere
@@ -384,8 +396,8 @@ def verify_package(pkg: str, root: str = "") -> tuple[list[str], list[str]] | No
             changed += [p for p in c if p not in changed]
             missing += [p for p in m if p not in missing]
     except (rpmdb.HeaderError, OSError):
-        return None
-    return changed, missing
+        return None, "unreadable"
+    return (changed, missing), None
 
 
 def intact(path: str, pkg: str, variants=None) -> bool | None:

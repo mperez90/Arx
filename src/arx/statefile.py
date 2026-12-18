@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -328,12 +329,16 @@ def outside(filename: str) -> str | None:
 # fsworker al calcular una huella, el operador IA al mirar un fichero) se lo niega el núcleo y sale como un intento:
 # los recorridos de Arx no los abren. Se reconocen por su inodo, sea cual sea la ruta por la que se llegue.
 _GUARDED = tuple(e for e in _ENTRIES if e.kernel_guarded)
+# Solo los nombres que escribe Arx (revisión B5): los dos ficheros, el apartado con el nombre de su conjunto fijado
+# (gate-totp.json.locked-arx-sec-<ns>: bpflsm.PIN_PREFIX) y sus escrituras a medio hacer, las del gate y tpmseal
+# (.<nombre>.<pid>.tmp y .old) y las de config.write_json (.<nombre>.<pid>.<8 hex>.tmp)
+_GUARDED_NAME = re.compile(r"^(?:gate-totp\.json(?:\.locked-arx-sec-\d+)?|tpm-auth\.key|"
+                           r"\.(?:gate-totp\.json|tpm-auth\.key)\.\d+(?:\.[0-9a-f]{8})?\.(?:tmp|old))$")
 
 
 def _guarded_name(filename: str) -> bool:
-    """¿Es uno de ellos, o su escritura a medio hacer (.gate-totp.json.<pid>.tmp, .<nombre>.old)?"""
-    bare = filename.lstrip(".")
-    return any(e.matches(bare) or (not e.family and bare.startswith(e.name + ".")) for e in _GUARDED)
+    """¿Es uno de ellos, o su escritura a medio hacer?"""
+    return bool(_GUARDED_NAME.match(filename))
 
 
 def kernel_guarded_ids() -> set[tuple[int, int]]:

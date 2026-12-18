@@ -440,13 +440,15 @@ def check_self(c: dict) -> dict:
     findings = service.self_check()
     tamper = [f for f in findings if f.get("kind") == "self_tamper"]
     if tamper:
+        cmd = ("dnf reinstall ./arx.noarch.rpm" if service.host_pkg_kind() == "rpm"
+               else "apt install --reinstall ./arx_all.deb")
         return _check("self", FAIL, tr("Arx itself was changed: {what}", what=tamper[0].get("detail", "")),
-                      tr("reinstall it from a source you trust (apt install --reinstall ./arx_all.deb) and look at what "
-                         "changed it:  arx forensics"))
+                      tr("reinstall it from a source you trust ({cmd}) and look at what changed it:  arx forensics",
+                         cmd=cmd))
     unavailable = [f for f in findings if f.get("kind") == "self_check_unavailable"]
     if unavailable:
         return _check("self", WARN, unavailable[0].get("detail", tr("the integrity check could not run")),
-                      "sudo arx service refresh-maintenance")
+                      unavailable[0].get("fix") or "sudo arx service refresh-maintenance")
     if not config.read_json(config.state_dir() / "self.json", {}):
         return _check("self", WARN, tr("Arx's units are not sealed: nothing is checking that Arx itself was not changed"),
                       "sudo arx service install")

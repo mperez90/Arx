@@ -106,6 +106,39 @@ class B109_AChrootOfTheHostIsNotAnEscape(unittest.TestCase):
         (ev,) = self.candidates(self.proc_entry(cgroup="system.slice/other.service"), cgroup=987654321)
         self.assertEqual((ev["escaped"], ev["box"]["id"]), ("lineage", "cgroup-987654321"))
 
+    def test_born_in_a_container_it_is_never_exempt(self):
+        from arx.modules import born
+        with mock.patch.object(born, "birth_box", return_value="c" * 64):
+            (ev,) = self.candidates(self.proc_entry())
+        self.assertEqual(ev["escaped"], "lineage")
+
+    def test_hostpid_setns_and_chroot_without_exec_out_of_its_cgroup(self):
+        """Revisión B1: con cgroup v1 o una marca sembrada sin cgroup (1 o 0), un proceso de un contenedor con hostPID
+        que entra en el montaje del host y hace chroot a un directorio suyo, sin ejecutar nada, y sale de su cgroup:
+        Arx lo vio nacer en el contenedor, así que cuenta."""
+        from arx.modules import born
+        pid = self.proc_entry(cgroup="system.slice/other.service", exe="/usr/local/bin/helper")
+        with mock.patch.object(born, "birth_box", return_value="c" * 64):
+            for marked in (1, 0):
+                (ev,) = self.candidates(pid, cgroup=marked)
+                self.assertEqual(ev["escaped"], "lineage", marked)
+
+    def test_without_a_cgroup_in_the_mark_a_chroot_service_is_exempt(self):
+        """cgroup v1 puro: la marca del núcleo trae 1; born no lo vio nacer en ningún contenedor."""
+        self.assertEqual(self.candidates(self.proc_entry(), cgroup=1), [])
+
+    def test_a_cgroup_with_processes_in_another_mount_namespace_is_a_containers(self):
+        """Un runtime que identify no reconoce, con hostPID: el proceso entró en el montaje del host y sigue en su
+        cgroup, pero los demás del contenedor siguen en el suyo."""
+        pid = self.proc_entry()
+        other = os.path.join(self.proc, "800", "ns")
+        os.makedirs(other)
+        os.symlink("mnt:[4026532555]", os.path.join(other, "mnt"))
+        with open(os.path.join(self.cgfs, "system.slice", "networking.service", "cgroup.procs"), "w") as f:
+            f.write(f"800\n{pid}\n")
+        (ev,) = self.candidates(pid)
+        self.assertEqual(ev["escaped"], "lineage")
+
     def test_its_own_mount_namespace_is_not_an_escape(self):
         self.assertEqual(self.candidates(self.proc_entry(mnt="mnt:[4026532001]")), [])
 
@@ -140,7 +173,7 @@ class B110_TheSelfCheckUsesTheHostsPackageTool(unittest.TestCase):
         self.s, self.m = service, maintenance
         self.runs = []
         for p in (mock.patch.object(service, "_runs_from_package", return_value=True),
-                  mock.patch.object(provenance, "verify_package", return_value=None),
+                  mock.patch.object(provenance, "verify_package_why", return_value=(None, "unreadable")),
                   mock.patch.object(pkgdb, "backend", return_value="rpm"),
                   mock.patch.object(maintenance, "_in_arx_service", return_value=True)):
             p.start()
@@ -149,6 +182,7 @@ class B110_TheSelfCheckUsesTheHostsPackageTool(unittest.TestCase):
     def check(self, out="", rc=0, exc=None):
         def run(argv, **kw):
             self.runs.append(list(argv))
+            self.kw = kw
             if exc is not None:
                 raise exc
             return _R(out, rc)
@@ -159,6 +193,17 @@ class B110_TheSelfCheckUsesTheHostsPackageTool(unittest.TestCase):
         self.assertEqual(self.check(), [])
         self.assertEqual(self.runs, [["rpm", "-V", "--nodeps", "--noscripts", "arx"]])
         self.assertTrue(self.m._is_heavy(self.runs[0]))
+        self.assertEqual((self.kw["env"]["LC_ALL"], self.kw["env"]["LANG"]), ("C", "C"))   # rpm traduce «missing»
+
+    def test_an_rpm_host_with_a_bdb_or_ndb_database_says_rpm(self):
+        from arx.modules import pkgdb
+        which = {"rpm": "/usr/bin/rpm"}
+        with mock.patch.object(pkgdb, "backend", return_value="none"), \
+                mock.patch.object(self.s.shutil, "which", lambda n: which.get(n)):
+            self.assertEqual(self.s.host_pkg_kind(), "rpm")
+            (f,) = self.check(exc=self.m.MaintenanceUnavailable("no scope"))
+        self.assertEqual(self.runs[0][:2], ["rpm", "-V"])
+        self.assertNotIn("dpkg", f["detail"] + f["why"])
 
     def test_config_files_and_dates_are_not_changes(self):
         out = "S.5....T.  c /etc/arx/arx.conf\n.......T.    /usr/lib/arx/arx.pyz\nmissing   g /var/lib/arx/x\n"
@@ -175,7 +220,10 @@ class B110_TheSelfCheckUsesTheHostsPackageTool(unittest.TestCase):
         self.assertEqual(f["kind"], "self_tamper")
 
     def test_what_rpm_could_not_read_proves_nothing(self):
-        for out, rc in (("..?......    /usr/lib/arx/arx.pyz\n", 1), ("package arx is not installed\n", 1), ("", 2)):
+        for out, rc in (("..?......    /usr/lib/arx/arx.pyz\n", 1), ("....?....    /usr/bin/arx\n", 1),
+                        ("?????????  c /etc/arx/arx.conf\n", 1),
+                        ("missing     /usr/lib/arx/arx.pyz (Permission denied)\n", 1),
+                        ("package arx is not installed\n", 1), ("falta     /usr/bin/arx\n", 1), ("", 2)):
             (f,) = self.check(out, rc)
             self.assertEqual((f["kind"], f["sev"]), ("self_check_unavailable", "high"), out)
             self.assertIn("rpm -V", f["detail"])
@@ -194,10 +242,104 @@ class B110_TheSelfCheckUsesTheHostsPackageTool(unittest.TestCase):
             self.assertEqual(self.check(), [])
         self.assertEqual(self.runs, [["dpkg", "--verify", "arx"]])
 
+    def test_a_file_another_package_replaced_is_not_a_change(self):
+        self.assertEqual(self.check("S.5....T.    /usr/bin/arx (replaced)\n", rc=1), [])
+
     def test_the_parser(self):
         self.assertEqual(self.s.rpm_verify_changes(""), [])
         self.assertEqual(self.s.rpm_verify_changes("S.5....T.    /usr/share/doc/a b.txt\n"), ["/usr/share/doc/a b.txt"])
         self.assertIsNone(self.s.rpm_verify_changes("error: rpmdb open failed\n"))
+
+
+class M1_AnUnverifiedHeaderOrManifestIsNeverClean(unittest.TestCase):
+    """Root escribe la base de paquetes: una cabecera sin firma comprobada o un md5sums que no es el sellado no prueban
+    nada, y `rpm -V` o `dpkg --verify` leerían eso mismo. Solo si la base no se puede leer se recurre a ellos."""
+
+    def setUp(self):
+        from arx.modules import maintenance, pkgdb, service
+        self.s, self.m, self.pkgdb = service, maintenance, pkgdb
+        self.runs = []
+        for p in (mock.patch.object(service, "_runs_from_package", return_value=True),
+                  mock.patch.object(maintenance, "_in_arx_service", return_value=True),
+                  mock.patch.object(maintenance, "run", lambda argv, **kw: self.runs.append(argv) or _R())):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def self_check(self, backend, why):
+        from arx.modules import provenance
+        with mock.patch.object(self.pkgdb, "backend", return_value=backend), \
+                mock.patch.object(provenance, "verify_package_why", return_value=(None, why)):
+            return self.s.self_check(dropin_dirs=())
+
+    def test_an_rpm_header_without_a_verified_signature(self):
+        (f,) = self.self_check("rpm", "unverified")
+        self.assertEqual((f["kind"], f["sev"]), ("self_check_unavailable", "high"))
+        self.assertIn("firma", f["detail"])
+        self.assertEqual((f["fp_key"], f["fix"]), ("self_check_unavailable|unverified|rpm", "sudo dnf reinstall arx"))
+        self.assertEqual(self.runs, [], "rpm -V leería la misma cabecera")
+
+    def test_a_dpkg_manifest_that_is_not_the_sealed_one(self):
+        (f,) = self.self_check("dpkg", "unverified")
+        self.assertIn("arx.md5sums", f["detail"])
+        self.assertEqual(f["fp_key"], "self_check_unavailable|unverified|dpkg")
+        self.assertEqual(self.runs, [], "dpkg --verify leería el mismo manifiesto")
+
+    def test_an_unreadable_database_falls_back_to_the_tool(self):
+        self.assertEqual(self.self_check("rpm", "unreadable"), [])
+        self.assertEqual(self.runs[0][:2], ["rpm", "-V"])
+
+    def test_rpmtrust_says_why(self):
+        from arx.modules import rpmdb, rpmtrust
+
+        class _Db:
+            def __init__(self, heads):
+                self.heads = heads
+
+            def headers_of(self, name):
+                return self.heads
+
+        with mock.patch.object(rpmdb, "db", return_value=_Db([object()])), \
+                mock.patch.object(rpmtrust, "header_verified", return_value=None):
+            self.assertEqual(rpmtrust.verify_package_why("arx"), (None, "unverified"))
+        with mock.patch.object(rpmdb, "db", side_effect=rpmdb.NoAnswer("busy")):
+            self.assertEqual(rpmtrust.verify_package_why("arx"), (None, "unreadable"))
+        with mock.patch.object(rpmdb, "db", return_value=_Db([])):
+            self.assertEqual(rpmtrust.verify_package_why("arx"), (None, "unreadable"))
+
+    def test_provenance_says_why_on_dpkg(self):
+        import hashlib
+
+        from arx.modules import pkgseal, provenance
+        d = tempfile.mkdtemp(dir=_TMP)
+        root, info = os.path.join(d, "root"), os.path.join(d, "info")
+        os.makedirs(os.path.join(root, "usr", "bin"))
+        os.makedirs(info)
+        with open(os.path.join(root, "usr", "bin", "arx"), "wb") as f:
+            f.write(b"arx")
+        with open(os.path.join(info, "arx.md5sums"), "w") as f:
+            f.write(f"{hashlib.md5(b'arx').hexdigest()}  usr/bin/arx\n")
+        with mock.patch.object(self.pkgdb, "backend", return_value="dpkg"), \
+                mock.patch.object(provenance, "PKG_ROOT", root), mock.patch.object(provenance, "DPKG_INFO", info):
+            with mock.patch.object(pkgseal, "manifest_ok", return_value=False):
+                self.assertEqual(provenance.verify_package_why("arx"), (None, "unverified"))
+                self.assertIsNone(provenance.verify_package("arx"))
+            with mock.patch.object(pkgseal, "manifest_ok", return_value=True):
+                self.assertEqual(provenance.verify_package_why("arx"), (([], []), None))
+        with mock.patch.object(self.pkgdb, "backend", return_value="dpkg"), \
+                mock.patch.object(provenance, "DPKG_INFO", os.path.join(d, "none")):
+            self.assertEqual(provenance.verify_package_why("arx"), (None, "unreadable"))
+
+    def test_doctor_proposes_the_hosts_package_tool(self):
+        from arx.modules import doctor
+        tamper = [{"kind": "self_tamper", "detail": "x"}]
+        with mock.patch.object(self.s, "self_check", return_value=tamper):
+            with mock.patch.object(self.s, "host_pkg_kind", return_value="rpm"):
+                self.assertIn("dnf reinstall", str(doctor.check_self({})))
+            with mock.patch.object(self.s, "host_pkg_kind", return_value="dpkg"):
+                self.assertIn("apt install --reinstall", str(doctor.check_self({})))
+        unverified = [{"kind": "self_check_unavailable", "detail": "x", "fix": "sudo dnf reinstall arx"}]
+        with mock.patch.object(self.s, "self_check", return_value=unverified):
+            self.assertIn("sudo dnf reinstall arx", str(doctor.check_self({})))
 
 
 # ── B111a ──────────────────────────────────────────────────────────────────────────────────────────────────────────
@@ -227,8 +369,12 @@ class B111a_AShortGateRestartIsNotAStoppedGate(unittest.TestCase):
         self.assertLessEqual(delay, self.sp.GATE_SILENT_GRACE_S + 1)
 
     def test_the_grace_covers_a_normal_restart(self):
-        # parar (TimeoutStopSec=5s) + RestartSec=2 + arrancar (TimeoutStartSec=30)
-        self.assertGreaterEqual(self.sp.GATE_SILENT_GRACE_S, 5 + 2 + 30)
+        # el del watchdog: WatchdogSec=10 + parar (TimeoutStopSec=5s) + RestartSec=2 + arrancar (TimeoutStartSec=30)
+        from arx.modules import gate
+        unit = gate.unit_text("/usr/bin/arx")
+        for line in ("WatchdogSec=10s", "TimeoutStopSec=5s", "RestartSec=2", "TimeoutStartSec=30"):
+            self.assertIn(line, unit)
+        self.assertGreater(self.sp.GATE_SILENT_GRACE_S, 10 + 5 + 2 + 30)
 
     def test_a_gate_back_within_the_grace_gives_no_down_alert(self):
         self.assertEqual(self.sp.gate_restart_findings(None), [])
@@ -265,7 +411,7 @@ class B111b_ArxDoesNotOpenWhatTheKernelGuardsForTheGate(unittest.TestCase):
         self.state = str(config.state_dir())
         os.makedirs(self.state, exist_ok=True)
         self.files = {}
-        for name in ("gate-totp.json", "tpm-auth.key", "gate-totp.json.locked-7", "pkgseal.json"):
+        for name in ("gate-totp.json", "tpm-auth.key", "gate-totp.json.locked-arx-sec-7", "pkgseal.json"):
             path = os.path.join(self.state, name)
             fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             os.write(fd, b'{"x": 1}' * 100)
@@ -286,7 +432,7 @@ class B111b_ArxDoesNotOpenWhatTheKernelGuardsForTheGate(unittest.TestCase):
         from arx import statefile
         self.assertEqual(sorted(e.name for e in statefile._ENTRIES if e.kernel_guarded),
                          ["gate-totp.json", "gate-totp.json.locked-{}", "tpm-auth.key"])
-        for name in ("gate-totp.json", "tpm-auth.key", "gate-totp.json.locked-7"):
+        for name in ("gate-totp.json", "tpm-auth.key", "gate-totp.json.locked-arx-sec-7"):
             self.assertTrue(self.guarded(self.files[name]), name)
         self.assertFalse(self.guarded(self.files["pkgseal.json"]))
         self.assertTrue(statefile._guarded_name(".gate-totp.json.4242.tmp"))
@@ -336,6 +482,21 @@ class B111b_ArxDoesNotOpenWhatTheKernelGuardsForTheGate(unittest.TestCase):
         with mock.patch.object(ransomware.os, "open", side_effect=AssertionError("no debía abrirlo")):
             self.assertIsNone(ransomware.looks_encrypted(self.files["gate-totp.json"]))
             self.assertIsNone(ransomware.destroyed_system(self.files["tpm-auth.key"]))
+
+    def test_only_the_names_arx_writes(self):
+        """Revisión B5: un enlace duro con un nombre parecido no saca a otro fichero de las huellas."""
+        from arx import statefile
+        from arx.modules import bpflsm
+        self.assertIn(f"locked-{bpflsm.PIN_PREFIX}", statefile._GUARDED_NAME.pattern.replace("\\", ""))
+        for name in (".gate-totp.json.x", "gate-totp.json.bak", ".tpm-auth.key", "gate-totp.json.locked-7"):
+            self.assertFalse(statefile._guarded_name(name), name)
+            alias = os.path.join(self.state, name)
+            os.link(self.files["pkgseal.json"], alias)
+            self.addCleanup(os.unlink, alias)
+        self.assertFalse(self.guarded(self.files["pkgseal.json"]))
+        for name in (".gate-totp.json.4242.tmp", ".gate-totp.json.4242.old", ".tpm-auth.key.9.tmp",
+                     ".gate-totp.json.4242.0a1b2c3d.tmp"):
+            self.assertTrue(statefile._guarded_name(name), name)
 
     def test_a_file_with_other_permissions_is_not_one_of_them(self):
         path = self.files["gate-totp.json"]

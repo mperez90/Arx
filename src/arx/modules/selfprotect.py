@@ -5487,9 +5487,11 @@ def gate_beat(ask: bool = False) -> dict:
 
 
 # B111a: un reinicio legítimo del gate (needrestart tras actualizar Python, systemd tras un fallo) lo deja sin contestar
-# unos segundos: parar (TimeoutStopSec=5s), RestartSec=2 y, como mucho, TimeoutStartSec=30 hasta READY. El aviso de un
-# gate parado sale cuando lleva sin contestar más que eso; mientras, el barrido siguiente se adelanta a ese momento.
-GATE_SILENT_GRACE_S = 45.0
+# unos segundos. Lo más largo es el del watchdog: congelado, WatchdogSec=10s hasta que systemd lo da por colgado, parar
+# (TimeoutStopSec=5s), RestartSec=2 y, como mucho, TimeoutStartSec=30 hasta READY: 47 s (needrestart, 37 s). El aviso
+# de un gate parado sale cuando lleva sin contestar más que eso, con margen; mientras, el barrido se adelanta a ese
+# momento.
+GATE_SILENT_GRACE_S = 60.0
 
 
 def _gate_silent_too_long(now: float | None = None) -> bool:

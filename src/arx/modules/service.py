@@ -685,20 +685,32 @@ def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
     rc, unavailable = 0, False
     inside = maintenance._in_arx_service()
     # Lo que `dpkg --verify` da por alerta (md5 distinto y ficheros que faltan) se prueba en proceso contra el
-    # `arx.md5sums` de dpkg (en un host rpm, contra los digests de su cabecera firmada): cero scopes cada 5 minutos.
-    # Solo lo que no se puede probar así recurre a la herramienta del sistema de paquetes del host, en el slice de
-    # mantenimiento (B110: en Rocky 9 era siempre dpkg).
-    rpm_host = pkgdb.backend() == "rpm"
-    tool = "rpm -V" if rpm_host else "dpkg --verify"
-    verified = provenance.verify_package("arx")
+    # `arx.md5sums` que Arx selló (en un host rpm, contra los digests de su cabecera firmada): cero scopes cada 5 minutos.
+    # Solo si la base no se pudo leer se recurre a la herramienta del sistema de paquetes del host, en el slice de
+    # mantenimiento (B110: en Rocky 9 era siempre dpkg). Un manifiesto o una cabecera que están pero no se verifican no
+    # prueban nada, tampoco con esa herramienta (lee lo mismo): se dice por qué y nunca sale «limpio» (revisión M1).
+    kind = host_pkg_kind()
+    tool = "rpm -V" if kind == "rpm" else "dpkg --verify"
+    verified, cause = provenance.verify_package_why("arx")
     out = ""
     changed = []
     if verified is not None:
         changed = [*verified[0], *verified[1]]
+    elif cause == "unverified":
+        what = (tr("the rpm database's header for arx carries no signature Arx could verify") if kind == "rpm" else
+                tr("dpkg's checksum list for arx (arx.md5sums) is not the one Arx sealed from the signed package"))
+        findings.append({"sev": "high", "kind": "self_check_unavailable",
+                         "detail": tr("Arx did not take its own files as intact: {what}", what=what),
+                         "why": tr("root writes the package database: only a verified signature makes it proof. Reinstall "
+                                   "Arx from its signed repository"),
+                         "fix": "sudo dnf reinstall arx" if kind == "rpm" else "sudo apt install --reinstall arx",
+                         "fp_key": f"self_check_unavailable|unverified|{kind}"})
+        return findings
     else:
-        argv = ["rpm", "-V", "--nodeps", "--noscripts", "arx"] if rpm_host else ["dpkg", "--verify", "arx"]
+        argv = ["rpm", "-V", "--nodeps", "--noscripts", "arx"] if kind == "rpm" else ["dpkg", "--verify", "arx"]
+        env = {**os.environ, "LC_ALL": "C", "LANG": "C"}   # revisión B4: rpm traduce «missing» («falta»)
         try:
-            result = runcmd.run(argv, capture_output=True, text=True, timeout=30, via="maintenance")
+            result = runcmd.run(argv, capture_output=True, text=True, timeout=30, via="maintenance", env=env)
             out, rc = result.stdout or "", result.returncode
         except maintenance.SlotBusy:
             return findings  # otro auxiliar ocupaba la ranura: la prueba se repite en la próxima vuelta
@@ -709,7 +721,7 @@ def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
         except OSError:
             # Una CLI en macOS o un host sin su sistema de paquetes no declara integridad: no hace esta prueba.
             out, unavailable = "", inside
-        if rpm_host:
+        if kind == "rpm":
             parsed = rpm_verify_changes(out)
             # `rpm -V` sale con 1 si algún atributo difiere (una fecha, un permiso): lo que cuenta es su salida entera
             if parsed is None or rc not in (0, 1):
@@ -729,19 +741,30 @@ def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
         why = (tr("without an isolated {tool}, Arx must not report a clean self-check", tool=tool) if inside else
                tr("a failed verification must not be reported as clean"))
         findings.append({"sev": "high", "kind": "self_check_unavailable", "detail": detail,
-                         "why": why, "fp_key": f"self_check_unavailable|{'rpm' if rpm_host else 'dpkg'}"})
+                         "why": why, "fp_key": f"self_check_unavailable|{kind}"})
     return findings
 
 
+def host_pkg_kind() -> str:
+    """«rpm» o «dpkg»: el sistema de paquetes del host. Un rpm con base BDB o ndb (pkgdb no la lee: «none») sigue siendo
+    un host rpm."""
+    backend = pkgdb.backend()
+    if backend == "none" and shutil.which("rpm") and not shutil.which("dpkg"):
+        return "rpm"
+    return "rpm" if backend == "rpm" else "dpkg"
+
+
 # La salida de `rpm -V`: nueve marcas (S M 5 D L U G T P, «.» igual, «?» no se pudo mirar) o «missing», el atributo
-# del fichero (c config, d doc, g ghost, l licencia, r léeme, a artefacto) y la ruta
+# del fichero (c config, d doc, g ghost, l licencia, r léeme, a artefacto), la ruta y, a veces, una nota entre
+# paréntesis: el error de lstat («(Permission denied)») o «(replaced)», un fichero que sustituyó otro paquete
 _RPM_V_LINE = re.compile(r"^(missing|[.?SM5DLUGTP]{9}) +([cdglra ]) (/.*)$")
 
 
 def rpm_verify_changes(out: str) -> list[str] | None:
-    """Lo que `rpm -V` da por cambiado en los ficheros del paquete (el digest distinto, el destino de un enlace o que
-    falte), sin %config ni %ghost (los cambia su dueño o el programa), como la prueba en proceso. None si una línea no
-    tiene esa forma o un digest no se pudo leer («?»): eso no prueba nada."""
+    """Lo que `rpm -V` (con LC_ALL=C) da por cambiado en los ficheros del paquete (el digest distinto, el destino de un
+    enlace o que falte), sin %config ni %ghost (los cambia su dueño o el programa) ni lo que sustituyó otro paquete,
+    como la prueba en proceso. None si una línea no tiene esa forma, si algo no se pudo mirar («?» en cualquier marca)
+    o si lstat falló por otra cosa que no existir: eso no prueba nada."""
     changed = []
     for line in (out or "").splitlines():
         if not line.strip():
@@ -750,13 +773,16 @@ def rpm_verify_changes(out: str) -> list[str] | None:
         if not m:
             return None
         flags, attr, path = m.groups()
+        note = None
+        if path.endswith(")") and " (" in path:
+            path, _, note = path[:-1].rpartition(" (")
+        if note == "replaced":
+            continue
+        if note is not None or "?" in flags:
+            return None
         if attr in ("c", "g"):
             continue
-        if flags.startswith("missing"):
-            changed.append(path)
-        elif flags[2] == "?":
-            return None
-        elif flags[2] == "5" or flags[4] == "L":
+        if flags == "missing" or flags[2] == "5" or flags[4] == "L":
             changed.append(path)
     return changed
 
