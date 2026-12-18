@@ -2498,10 +2498,13 @@ ES = {
         ' · {n} marca(s) fallaron',
     'fanotify could not watch everything: run Arx as root on the host, not in a container':
         'fanotify no pudo vigilarlo todo: ejecuta Arx como root en el host, no en un contenedor',
-    'auditd is not installed: identity files, canaries and denied reads are not seen':
-        'auditd no está instalado: no se ven los ficheros de identidad, los señuelos ni las lecturas denegadas',
-    'auditd is not running: identity files, canaries, denied reads and authorship are lost':
-        'auditd no está corriendo: se pierden los ficheros de identidad, los señuelos, las lecturas denegadas y la autoría',
+    'auditd is not installed: install it and Arx also sees who opens identity files, canaries and denied reads':
+        'auditd no está instalado: instálalo y Arx también ve quién abre los ficheros de identidad, los señuelos y las '
+        'lecturas denegadas',
+    'auditd is not running: start it and Arx also sees who opens identity files, canaries and denied reads, and who '
+    'wrote what':
+        'auditd no está en marcha: arráncalo y Arx también ve quién abre los ficheros de identidad, los señuelos y las '
+        'lecturas denegadas, y quién escribió qué',
     'auditd is running; its rules cannot be read without root':
         'auditd corre; sus reglas no se pueden leer sin root',
     'run doctor with sudo':
@@ -2566,16 +2569,16 @@ ES = {
         'reinstálalo desde una fuente de confianza (apt install --reinstall ./arx_all.deb) y mira qué lo cambió:  arx forensics',
     'the integrity check could not run':
         'la comprobación de integridad no pudo ejecutarse',
-    "Arx's units are not sealed: nothing is checking that Arx itself was not changed":
-        'las unidades de Arx no están selladas: nadie comprueba que Arx mismo no haya sido modificado',
+    "Arx's units are not sealed yet: seal them and Arx checks on every sweep that it was not changed":
+        'las unidades de Arx aún no están selladas: séllalas y Arx comprueba en cada barrido que no lo han cambiado',
     'units sealed and intact':
         'unidades selladas e intactas',
     'files match their package':
         'los ficheros coinciden con su paquete',
     'file check skipped: this is not the packaged copy':
         'comprobación de ficheros omitida: no es la copia del paquete',
-    'the revive timer is not active: if the guard dies, nothing brings it back':
-        'el temporizador de reanimación no está activo: si el guardián muere, nada lo devuelve',
+    'the revive timer is not active: turn it on and the guard is brought back if it ever dies':
+        'el temporizador de reanimación no está activo: actívalo y el guardián vuelve si alguna vez se cae',
     'revive timer active':
         'temporizador de reanimación activo',
     'no model configured: Arx works without one (it only loses the second opinion on new logins)':
@@ -3586,8 +3589,8 @@ ES = {
         'No se pudo emparejar: {e}',
     "✓ Paused until {until} UTC. Every witness has been told (and tells you, in case it wasn't you).":
         '✓ En pausa hasta las {until} UTC. Todos los testigos lo saben (y te lo avisan, por si no fuiste tú).',
-    '  witnesses      none: if someone stops Arx, only its own alert reports it (arx witness add)':
-        '  testigos       ninguno: si alguien para Arx, solo lo cuenta su propio aviso (arx witness add)',
+    '  witnesses      none: add one and another machine also tells you if Arx stops (arx witness add)':
+        '  testigos       ninguno: añade uno y otra máquina también te avisa si Arx se para (arx witness add)',
     '✓ ok':
         '✓ bien',
     '      last beat accepted {ago} · log sent up to seq {seq} · {n} lines in total':
@@ -3790,8 +3793,8 @@ ES = {
         '  testigo externo: {v}',
     '{n} witness(es), a signed beat every {s} s':
         '{n} testigo(s), un latido firmado cada {s} s',
-    'none (arx witness add): if someone stops Arx, only its own alert reports it':
-        'ninguno (arx witness add): si alguien para Arx, solo lo cuenta su propio aviso',
+    'none (arx witness add): add one and another machine also tells you if Arx stops':
+        'ninguno (arx witness add): añade uno y otra máquina también te avisa si Arx se para',
     'Incident log: sealed chain {id} · line {seq} · {state}':
         'Registro de incidentes: cadena sellada {id} · línea {seq} · {state}',
     'intact':
@@ -3800,8 +3803,8 @@ ES = {
         '⚠ {p} problema(s), {t} manipulación(es) anotadas (arx log verify)',
     'Arx is being upgraded':
         'Arx se está actualizando',
-    'no external witness: if someone stops or freezes Arx, only its own alert reports it':
-        'sin testigo externo: si alguien para o congela Arx, solo lo cuenta su propio aviso',
+    'no external witness configured: pair one so another machine also tells you if Arx stops':
+        'sin testigo externo: empareja uno y otra máquina también te avisa si Arx se para',
     'another host:  sudo arx witness install  ·  here:  sudo arx witness add …  (or a dead-man URL:  sudo arx witness deadman <url>)':
         'en otro host:  sudo arx witness install  ·  aquí:  sudo arx witness add …  (o una URL dead-man:  sudo arx witness deadman <url>)',
     'incident log sealed and intact ({n} lines)':

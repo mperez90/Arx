@@ -317,13 +317,13 @@ def _net_watch_problems(w: dict) -> list[str]:
 def check_auditd(c: dict) -> dict:
     from arx.modules import canaries, pkgdb, sensors
     if not shutil.which("auditctl"):
-        return _check("auditd", FAIL, tr("auditd is not installed: identity files, canaries and denied reads are not seen"),
+        return _check("auditd", FAIL, tr("auditd is not installed: install it and Arx also sees who opens identity files, canaries and denied reads"),
                       "sudo dnf install audit" if pkgdb.backend() == "rpm" else "sudo apt-get install auditd")
     if _systemd():
         out = _run(["systemctl", "is-active", "auditd"])
         if out is None or out[1].strip() != "active":
-            return _check("auditd", FAIL, tr("auditd is not running: identity files, canaries, denied reads and authorship "
-                                             "are lost"), "sudo systemctl enable --now auditd")
+            return _check("auditd", FAIL, tr("auditd is not running: start it and Arx also sees who opens identity files, "
+                                             "canaries and denied reads, and who wrote what"), "sudo systemctl enable --now auditd")
     if not _is_root():
         return _check("auditd", WARN, tr("auditd is running; its rules cannot be read without root"),
                       tr("run doctor with sudo"))
@@ -448,7 +448,7 @@ def check_self(c: dict) -> dict:
         return _check("self", WARN, unavailable[0].get("detail", tr("the integrity check could not run")),
                       "sudo arx service refresh-maintenance")
     if not config.read_json(config.state_dir() / "self.json", {}):
-        return _check("self", WARN, tr("Arx's units are not sealed: nothing is checking that Arx itself was not changed"),
+        return _check("self", WARN, tr("Arx's units are not sealed yet: seal them and Arx checks on every sweep that it was not changed"),
                       "sudo arx service install")
     parts = [tr("units sealed and intact")]
     parts.append(tr("files match their package") if service._runs_from_package()
@@ -456,7 +456,7 @@ def check_self(c: dict) -> dict:
     if _systemd() and os.path.exists(REVIVE_TIMER):
         out = _run(["systemctl", "is-active", "arx-revive.timer"])
         if out is None or out[1].strip() != "active":
-            return _check("self", WARN, tr("the revive timer is not active: if the guard dies, nothing brings it back"),
+            return _check("self", WARN, tr("the revive timer is not active: turn it on and the guard is brought back if it ever dies"),
                           "sudo arx service install")
         parts.append(tr("revive timer active"))
     return _check("self", OK, " · ".join(parts))
@@ -611,7 +611,7 @@ def check_witness(c: dict) -> dict:
             fixes.append(tr("sudo arx log verify  (and compare with your witness:  arx witness verify)"))
     if not st["targets"] and not st["deadman"].get("url"):
         status = _worst(status, WARN)
-        parts.append(tr("no external witness: if someone stops or freezes Arx, only its own alert reports it"))
+        parts.append(tr("no external witness configured: pair one so another machine also tells you if Arx stops"))
         fixes.append(tr("another host:  sudo arx witness install  ·  here:  sudo arx witness add …  "
                         "(or a dead-man URL:  sudo arx witness deadman <url>)"))
     now = c["now"].timestamp()

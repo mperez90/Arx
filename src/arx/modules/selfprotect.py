@@ -128,7 +128,32 @@ def read_watched(key: str) -> dict | None:
         except OSError:
             return None
         return {"sha256": hashlib.sha256(data).hexdigest()} if data else None
-    d = config.read_json(_watched_path(key), {})
+    return _project(key, config.read_json(_watched_path(key), {}))
+
+
+def _read_raw(key: str) -> bytes | None:
+    try:
+        return _watched_path(key).read_bytes()
+    except OSError:
+        return None
+
+
+def _raw_sha(raw: bytes | None) -> str | None:
+    return hashlib.sha256(raw).hexdigest() if raw is not None else None
+
+
+def _project_raw(key: str, raw: bytes | None) -> dict | None:
+    """read_watched de unos bytes ya leídos (los mismos cuya huella se comprueba)."""
+    if key in SERVICE_ONLY:
+        return {"sha256": hashlib.sha256(raw).hexdigest()} if raw else None
+    try:
+        d = json.loads(raw.decode("utf-8")) if raw else {}
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return _project(key, d)
+
+
+def _project(key: str, d) -> dict | None:
     if not isinstance(d, dict) or not d:
         return None
     if key == "mode":
@@ -3464,7 +3489,12 @@ class Keeper:
                 self._event("self_accounts_adopted", peer=pid, accounts=sorted(new.get("accounts") or {}),
                             by=g["account"] if g else "arx")
             return {"ok": True, "adopted": changed, "refused": refused}
-        cur = read_watched(key)
+        # revisión global (M2): se adopta lo que quien anuncia escribió, no lo que haya en el disco al atenderlo (otro
+        # pudo renombrar encima su fichero entretanto): el anuncio lleva la huella de lo escrito y tiene que coincidir
+        raw = _read_raw(key)
+        if not isinstance(req.get("sha256"), str) or req["sha256"] != _raw_sha(raw):
+            return {"ok": False, "why": "changed"}
+        cur = _project_raw(key, raw)
         # revisión 0.1.2 (S1): solo un pase COMPLETO (con la clave, y la firma si la cuenta tiene llaves) de su
         # permiso. Un pase de solo código (un canal) no da por buena una pausa, un «observar» ni una configuración:
         # lo que afloja un canal lo hace el guardián tras la confirmación
@@ -3511,11 +3541,14 @@ class Keeper:
         names = sorted(n for n in set(disk["accounts"]) | set(mine.get("accounts") or {})
                        if disk["accounts"].get(n) != (mine.get("accounts") or {}).get(n)
                        or disk["secrets"].get(n) != (mine.get("secrets") or {}).get(n))
+        raws = {k: _read_raw(k) for k in ("config", "mode", "pause")}
         out = {"ok": True, "accounts": names,
                "doc": [k for k in accounts.DOC_FIELDS if disk["doc"].get(k) != (mine.get("doc") or {}).get(k)],
-               "config": config_suspicious(self.files.get("config"), read_watched("config"))}
+               "config": config_suspicious(self.files.get("config"), _project_raw("config", raws["config"])),
+               # M2: la huella de lo que se enseña; adoptar solo vale si el fichero sigue siendo eso
+               "sha256": {k: _raw_sha(r) for k, r in raws.items()}}
         for key in ("mode", "pause"):
-            cur = read_watched(key)
+            cur = _project_raw(key, raws[key])
             out[key] = cur if cur != self.files.get(key) and not _hardens_state(key, cur) else None
         return out
 
@@ -5229,7 +5262,7 @@ def adopt_cmd(ask=None) -> int:
     refused = []
     for key in ("config", "mode", "pause"):     # con el pase «configure» de arriba
         if d.get(key):
-            r = accounts.announce(key) or {}
+            r = accounts.announce(key, sha256=(d.get("sha256") or {}).get(key)) or {}
             if not r.get("ok"):
                 refused.append(key)
     if d.get("accounts") or d.get("doc"):

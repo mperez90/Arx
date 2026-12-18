@@ -156,7 +156,7 @@ def _write_copy(text: str) -> None:
             f.write(text)
         os.replace(tmp, p)
         from arx import accounts
-        accounts.announce("maintainers")
+        accounts.announce("maintainers", sha256=hashlib.sha256(text.encode("ascii")).hexdigest())
     except Exception:  # noqa: BLE001 - el registro manda; el fichero es una copia
         pass
 
