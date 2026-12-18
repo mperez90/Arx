@@ -14,6 +14,7 @@ import json
 import os
 import sys
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -330,11 +331,17 @@ class AGateThatStartsWithTheMark(t._Gate):
 
 
 class TheStuckNoticeIsSaidOnce(t._Gate):
+    """Con el reloj monotónico de verdad: la marca nunca guarda un comienzo posterior a ahora."""
+
+    def setUp(self):
+        super().setUp()
+        self.t0 = time.monotonic() - 2 * selfprotect.SHUTDOWN_STUCK_S - 100
+
     def test_the_gate_and_the_guard_give_it_the_same_key(self):
         from arx.modules import response
         from arx.modules.response import policy
-        self.begin(100.0)
-        self.follow(t.REAL, "stopping", STUCK)
+        self.begin(self.t0)
+        self.follow(t.REAL, "stopping", self.t0 + selfprotect.SHUTDOWN_STUCK_S + 1)
         gate_f = selfprotect.findings(self.events("self_shutdown_stuck"))[0]
         handled, sent = [], threading.Event()
         from arx import notify
@@ -347,11 +354,12 @@ class TheStuckNoticeIsSaidOnce(t._Gate):
         self.assertEqual(policy.fingerprint(handled[0]), policy.fingerprint(gate_f))
 
     def test_another_shutdown_has_another_key(self):
-        self.begin(100.0)
-        self.follow(t.REAL, "stopping", STUCK)
+        stuck = self.t0 + selfprotect.SHUTDOWN_STUCK_S + 1
+        self.begin(self.t0)
+        self.follow(t.REAL, "stopping", stuck)
         new = {u: 100 + i for i, (u, _k) in enumerate(t.REAL)}
-        self.follow(t.REAL, "stopping", STUCK + 5, ids=new)
-        self.follow(t.REAL, "stopping", STUCK + 5 + selfprotect.SHUTDOWN_STUCK_S + 1, ids=new)
+        self.follow(t.REAL, "stopping", stuck + 5, ids=new)
+        self.follow(t.REAL, "stopping", stuck + 5 + selfprotect.SHUTDOWN_STUCK_S + 1, ids=new)
         keys = [f["fp_key"] for f in selfprotect.findings(self.events("self_shutdown_stuck"))]
         self.assertEqual(len(set(keys)), 2)
         self.assertEqual(keys[1], selfprotect.stuck_key())          # la marca sigue al apagado de ahora
