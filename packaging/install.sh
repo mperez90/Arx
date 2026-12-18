@@ -44,7 +44,7 @@ ARX_RELEASES=https://github.com/mperez90/Arx/releases/latest/download
 ARX_KEY_FPRS="BE3213E2D5C9AF816C30283CD9443626F449916A"
 # S-H7: la versión de este instalador (la de su release; pgp.py sync la pone). Nunca instala una release más vieja,
 # tampoco en una instalación nueva (sin Arx instalado no hay otra con la que comparar).
-ARX_MIN_VERSION="0.1.1.1"
+ARX_MIN_VERSION="0.1.2rc3"
 
 # La llave de los repositorios de Arx (packaging/arx-archive-keyring.asc, puesta aquí por packaging/pgp.py sync): la
 # raíz de confianza de este instalador (05-A1). Entera, con sus revocaciones: apt, gpgv y sqv.
