@@ -1839,6 +1839,20 @@ def flush_rested() -> int:
     return kept
 
 
+def spill_rested() -> int:
+    """El disco sigue en reposo sin fecha de vuelta (los directorios de Arx no han vuelto a montarse): lo que esperaba en
+    memoria pasa a /run/arx, delante de lo que ya esté ahí. Devuelve cuántas entradas."""
+    with _rested_lock:
+        if not _rested or not config.disk_resting():
+            return 0
+        recs = [{"f": path is not None and str(path) == str(files_path()), "e": list(items)} for path, items in _rested]
+        if not _rest_spool.give_back(recs):
+            return 0
+        n = sum(len(items) for _path, items in _rested)
+        _rested[:] = []
+        return n
+
+
 def _append_events(items: list[dict], path=None) -> None:
     """Lo decidido, a gate_events.jsonl (el guardián lo lee por cursor y lo convierte en hallazgos), o las aperturas
     sensibles a gate_files.jsonl. Fuera del camino de la respuesta: en el hilo que anota. Con el disco en reposo (un

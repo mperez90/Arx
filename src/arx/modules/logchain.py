@@ -972,6 +972,34 @@ def _spool_one(entry: dict, key, now: float) -> bool:
     return True
 
 
+def spill_queue() -> int:
+    """El disco sigue en reposo sin fecha de vuelta (los directorios de Arx no han vuelto a montarse): la cola pasa a
+    /run/arx, delante de lo que ya esté ahí, con sus repeticiones, y lo que se repita después se sigue agrupando con
+    ella. Devuelve cuántas líneas."""
+    with _queue_lock:
+        if not _queue or not config.disk_resting():
+            return 0
+        recs, keys = [], []
+        for item in _queue:
+            _spooled["seq"] += 1
+            sid = f"{_SPOOL_RUN}-{_spooled['seq']}"
+            rec = {"id": sid, "when": item["when"], "entry": item["entry"]}
+            if item["n"] > 1:
+                rec["rep"] = [item["n"] - 1, item["last"]]
+            recs.append(rec)
+            keys.append((item["key"], sid, item["last"], _rank(item["entry"])))
+        if not _rest_spool.give_back(recs):
+            return 0
+        _queue.clear()
+        _qindex.clear()
+        _spooled["on"] = True
+        for key, sid, last, rank in keys:
+            if key in _spooled["keys"] or len(_spooled["keys"]) < SPOOL_KEYS_MAX:
+                _spooled["keys"].setdefault(key, sid)
+                _spooled["reps"].setdefault(_spooled["keys"][key], [0, last, rank])
+        return len(recs)
+
+
 def _spool_waiting() -> bool:
     """¿Hay algo apartado en /run/arx? (también lo que dejó ahí un arranque anterior del guardián: se mira una vez)"""
     if not _spooled["looked"]:

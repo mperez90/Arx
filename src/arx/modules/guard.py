@@ -3149,9 +3149,12 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
             if not config.disk_resting():
                 resting = False
                 _quietly(sensors.follow_start, False)
-            elif not away_told and (config.rest_held() or 0) >= selfprotect.REMOUNT_WAIT_S:
-                away_told = True
-                _quietly(lambda: _disk_away_notice(cfg), None)
+            else:                       # sin fecha de vuelta: lo que espera en memoria, a /run
+                from arx.modules import logchain
+                _quietly(logchain.spill_queue, 0)
+                if not away_told and (config.rest_held() or 0) >= selfprotect.REMOUNT_WAIT_S:
+                    away_told = True
+                    _quietly(lambda: _disk_away_notice(cfg), None)
         # Revisión 0.1.2, 04-A1/A3: la cabecera del bucle estaba FUERA del try. Con el disco lleno, el primer bloqueo
         # que vencía (expire_blocks → registro → ENOSPC) mataba al servicio; systemd lo rearrancaba y el arranque volvía
         # a escribir: un bucle de reinicios cada 10 s, ciego y sin un aviso. Ahora cada paso de la cabecera va por su

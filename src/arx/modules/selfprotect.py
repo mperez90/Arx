@@ -2172,6 +2172,8 @@ class Keeper:
             return
         config.disk_rest(on)
         if not on and config.disk_resting():
+            from arx.modules import gate as _gate
+            _gate.spill_rested()        # sin fecha de vuelta: lo que esperaba en memoria, a /run
             return
         if not on:
             from arx.modules import gate as _gate

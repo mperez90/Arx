@@ -317,6 +317,23 @@ class WhatTheGuardSetsAsideIsWrittenInOrder(t._Clean):
         self.assertEqual((row["detail"], row["repeats"], row["late"]), ("antes", 3, True))
 
 
+    def test_without_a_date_to_come_back_the_queue_goes_to_run(self):
+        config.disk_rest(True)
+        for i in range(2):
+            logchain.record(self.log, {"kind": "incident", "sev": "low", "detail": f"d{i}", "fp_key": f"k{i}"})
+        logchain.record(self.log, {"kind": "incident", "sev": "low", "detail": "d0", "fp_key": "k0"})
+        self.assertEqual(logchain.spill_queue(), 2)
+        self.assertEqual(len(logchain._queue), 0)
+        logchain.record(self.log, {"kind": "incident", "sev": "low", "detail": "d0", "fp_key": "k0"})   # agrupada
+        logchain.record(self.log, {"kind": "incident", "sev": "low", "detail": "d2", "fp_key": "k2"})
+        self.assertEqual(len(logchain._queue), 0)                    # detrás de lo de /run
+        config.disk_rest(False)
+        self.assertEqual(logchain.flush_queued(self.log), 3)
+        rows = self.rows()
+        self.assertEqual([r["detail"] for r in rows], ["d0", "d1", "d2"])
+        self.assertEqual(rows[0]["repeats"], 3)
+
+
 class AGateThatStartsWithTheMark(t._Gate):
     def test_it_rests_until_its_first_round_decides(self):
         self.begin(100.0)
@@ -400,6 +417,8 @@ class ArxDirectoriesAfterACancelledShutdown(t._Gate):
         self.assertFalse(self.k.shutdown)
         self.assertTrue(config.disk_resting())                      # el disco sigue en reposo
         self.assertIsNotNone(config.rest_held())
+        self.assertEqual(gate._rested, [])                          # lo de memoria, ya en /run
+        self.assertTrue(gate._rest_spool.pending())
         gate._append_events([{"action": "deny", "i": 1}])
         for now in (102.0, 103.0, 104.0):
             self.follow([], "running", now)

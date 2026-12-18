@@ -658,13 +658,14 @@ class RestSpool:
                 continue
         return out
 
-    def give_back(self, items: list) -> None:
-        """Lo que no se pudo escribir vuelve al principio del fichero, en su orden."""
+    def give_back(self, items: list) -> bool:
+        """Lo que no se pudo escribir (o lo que esperaba en memoria) va al principio del fichero, en su orden. True si
+        quedó en él."""
         if not items:
-            return
+            return True
         p = self.path()
         if p is None:
-            return
+            return False
         data = b"".join((json.dumps(x, ensure_ascii=False, default=str) + "\n").encode("utf-8", "backslashreplace")
                         for x in items)
         with self._lock:
@@ -684,9 +685,11 @@ class RestSpool:
                     fh.write(data + after)
                 os.replace(tmp, p)
                 self._size[str(p)] = len(data) + len(after)
+                return True
             except OSError:
                 with contextlib.suppress(OSError):
                     os.unlink(tmp)
+                return False
 
 
 def _write_lock(key: str) -> threading.RLock:
