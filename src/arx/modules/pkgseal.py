@@ -101,12 +101,12 @@ def _save(store: dict) -> None:
     _announce("pkgseal")
 
 
-def _announce(key: str) -> None:
+def _announce(key: str, sha256: str | None = None) -> None:
     """Revisión C2: el guardián le dice al gate que ese fichero de estado lo acaba de escribir él (un cambio que nadie
-    anuncia es un aviso crítico del gate)."""
+    anuncia es un aviso crítico del gate), con la huella de lo que escribió."""
     try:
         from arx import accounts
-        accounts.announce(key)
+        accounts.announce(key, sha256=sha256)
     except Exception:  # noqa: BLE001 - sin gate con cuentas no hay a quién decírselo
         pass
 
@@ -322,10 +322,11 @@ def _keep_keys(files: list[str]) -> None:
         p = config.state_dir() / "pkgseal-keys.gpg"
         tmp = p.with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        data = b"".join(blobs)
         with os.fdopen(fd, "wb") as fh:
-            fh.write(b"".join(blobs))
+            fh.write(data)
         os.replace(tmp, p)
-        _announce("pkgseal-keys")
+        _announce("pkgseal-keys", hashlib.sha256(data).hexdigest())
 
 
 def _owned_and_verified(path: str, store: dict) -> str | None:

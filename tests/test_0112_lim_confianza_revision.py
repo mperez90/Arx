@@ -327,7 +327,7 @@ class GateWatchesTheSeal(unittest.TestCase):
     def test_an_account_cannot_adopt_them_but_the_guardian_can(self):
         from arx import accounts
         from arx.modules import selfprotect
-        (config.state_dir() / "pkgseal.json").write_text('{"v": 2}')
+        config.write_json(config.state_dir() / "pkgseal.json", {"v": 2})   # como el guardián: recuerda lo escrito
         with self.g.as_guardian(), mock.patch.dict(accounts._GATE, {"seen": True, "grant": None}):
             self.assertTrue(accounts.announce("pkgseal")["ok"])
         self.g.watch()

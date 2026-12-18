@@ -1338,7 +1338,7 @@ def gate_silent() -> bool:
 ANNOUNCE_RETRY_S = (0.5, 1.0, 2.0)   # el guardián recién arrancado: lo que el gate puede tardar en reconocerlo
 
 
-def announce(file: str, targets=None) -> dict | None:
+def announce(file: str, targets=None, sha256: str | None = None) -> dict | None:
     """Le dice al gate que este proceso, con el pase que tiene, acaba de cambiar ese fichero (y, en cuentas, cuáles):
     el gate lo adopta si quien tiene el pase puede hacer ese cambio. Sin gate con cuentas, nada.
 
@@ -1350,6 +1350,14 @@ def announce(file: str, targets=None) -> dict | None:
     req = {"op": "wrote", "file": file, "grant": _GATE["grant"]}
     if targets is not None:
         req["targets"] = sorted({str(t) for t in targets})
+    if file != "accounts":
+        # revisión global (M2): la huella de lo que este proceso escribió (config.write_json la recuerda); el gate solo
+        # lo adopta si el fichero sigue siendo eso
+        if sha256 is None:
+            from arx.modules import selfprotect
+            sha256 = config.written_sha256(selfprotect._watched_path(file))
+        if sha256 is not None:
+            req["sha256"] = sha256
     r = _ask_gate(req, timeout=10.0)
     if config.in_service():
         for wait in ANNOUNCE_RETRY_S:

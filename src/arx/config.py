@@ -829,6 +829,12 @@ def write_json(path: Path, data, soft: bool = False, despite_rest: bool = False)
     return ok
 
 
+def written_sha256(path) -> str | None:
+    """La huella (sha256) de lo último que este proceso escribió en `path` con write_json, si lo recuerda."""
+    prev = _last_written.get(str(Path(path)))
+    return prev[0].hex() if prev else None
+
+
 def _notify_written(path: Path) -> None:
     for obs in list(_write_observers):
         try:
