@@ -2772,9 +2772,10 @@ ES = {
         'registrar y avisar: Arx repone él mismo sus reglas de auditoría',
     'without them Arx loses authorship, canaries and denied reads':
         'sin ellas Arx pierde la autoría, los señuelos y las lecturas denegadas',
-    'auditd is not running: writes to identity files, canaries, denied reads and authorship are not seen':
-        'auditd no está en marcha: no se ven las escrituras en ficheros de identidad, los señuelos, las lecturas '
-        'denegadas ni la autoría',
+    'auditd is not running: start it and Arx also sees writes to identity files, canaries, denied reads and who '
+    'wrote what':
+        'auditd no está en marcha: arráncalo y Arx también ve las escrituras en ficheros de identidad, los señuelos, '
+        'las lecturas denegadas y quién escribió qué',
     'stopping auditd is a classic step to blind a host; it can also be an admin':
         'parar auditd es un paso clásico para dejar ciego un servidor; también puede ser un administrador',
     "auditd restarted and dropped Arx's audit rules: {n} put back":
@@ -8628,8 +8629,10 @@ ES = {
         '{name} vuelve a funcionar tras fallar {n} vez/veces',
     '{name} failed {n} of its last {m} runs ({error}): what it watches is not seen until it works again':
         '{name} falló {n} de sus últimas {m} vueltas ({error}): lo que vigila no se ve hasta que vuelva a funcionar',
-    "Arx's audit rules could not be loaded ({error}): writes to identity files, canaries, denied reads and authorship are not seen until they load; Arx retries every {m} min":
-        'no se pudieron cargar las reglas de audit de Arx ({error}): las escrituras en ficheros de identidad, los cebos, las lecturas negadas y la autoría no se ven hasta que carguen; Arx lo reintenta cada {m} min',
+    "Arx's audit rules could not be loaded ({error}): Arx retries every {m} min, and once they load it also sees "
+    "writes to identity files, canaries, denied reads and who wrote what":
+        'no se pudieron cargar las reglas de audit de Arx ({error}): Arx lo reintenta cada {m} min, y en cuanto carguen '
+        'también ve las escrituras en ficheros de identidad, los cebos, las lecturas negadas y quién escribió qué',
     "auditctl hanging or failing leaves auditd without Arx's rules while everything else looks fine":
         'un auditctl colgado o que falla deja auditd sin las reglas de Arx mientras todo lo demás parece en orden',
     'a copy of {path} in /run/arx/overlay was not left there by Arx (only its memory-only state files go there): discarded without reading it':

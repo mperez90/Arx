@@ -829,10 +829,25 @@ def write_json(path: Path, data, soft: bool = False, despite_rest: bool = False)
     return ok
 
 
-def written_sha256(path) -> str | None:
-    """La huella (sha256) de lo último que este proceso escribió en `path` con write_json, si lo recuerda."""
+def changed_since_written(path, within_s: float = 60.0) -> bool:
+    """¿Este proceso escribió `path` hace menos de `within_s` y otro lo cambió después?"""
     prev = _last_written.get(str(Path(path)))
-    return prev[0].hex() if prev else None
+    if not prev or prev[1] is None:
+        return False
+    try:
+        age = time.time() - prev[1][3] / 1e9
+    except (TypeError, IndexError):
+        return False
+    return 0 <= age <= within_s and prev[1] != _file_sig(Path(path))
+
+
+def written_sha256(path) -> str | None:
+    """La huella (sha256) de lo último que este proceso escribió en `path` con write_json, si lo recuerda y el fichero
+    sigue siendo ese (si otro lo cambió después, no se da una huella vieja)."""
+    prev = _last_written.get(str(Path(path)))
+    if not prev or prev[1] is None or prev[1] != _file_sig(Path(path)):
+        return None
+    return prev[0].hex()
 
 
 def _notify_written(path: Path) -> None:

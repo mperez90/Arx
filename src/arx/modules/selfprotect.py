@@ -3455,14 +3455,21 @@ class Keeper:
         service = is_service(pid)
         w = self.watch.setdefault(key, {"sig": None, "since": 0.0, "told": None})
         if key == "accounts":
-            try:
-                disk = accounts.snapshot(held=self._held())
-            except Exception:  # noqa: BLE001
-                return {"ok": False, "why": "snapshot"}
             if not self.accts.get("accounts"):
+                try:
+                    disk = accounts.snapshot(held=self._held())
+                except Exception:  # noqa: BLE001
+                    return {"ok": False, "why": "snapshot"}
                 return self._first_accounts(disk, pid)
             if not g and not service:
                 return {"ok": False, "why": "grant"}
+            # G1: lo que quien anuncia escribió (accounts.json y secrets.json con su huella), no lo que haya al atenderlo
+            try:
+                disk = self._announced_accounts(req.get("sha256"))
+            except Exception:  # noqa: BLE001
+                return {"ok": False, "why": "snapshot"}
+            if disk is None:
+                return {"ok": False, "why": "changed"}
             if g and g.get("first_key") and not service:
                 return self._first_key_only(g, disk, w, key)
             targets = req.get("targets") if isinstance(req.get("targets"), list) else []
@@ -3489,20 +3496,22 @@ class Keeper:
                 self._event("self_accounts_adopted", peer=pid, accounts=sorted(new.get("accounts") or {}),
                             by=g["account"] if g else "arx")
             return {"ok": True, "adopted": changed, "refused": refused}
+        # revisión 0.1.2 (S1): solo un pase COMPLETO (con la clave, y la firma si la cuenta tiene llaves) de su
+        # permiso. Un pase de solo código (un canal) no da por buena una pausa, un «observar» ni una configuración:
+        # lo que afloja un canal lo hace el guardián tras la confirmación. G2: primero quién anuncia, después la huella
+        need = {"config": ("configure", "maintain"), "mode": ("decide",), "pause": ("maintain",),
+                "remote": ("configure", "accounts"), "pkgseal": (), "pkgseal-keys": (), "trusttime": (),
+                "maintainers": ()}[key]
+        if not (service or bool(g and g["full"] and g["perm"] in need)):
+            return {"ok": False, "why": "grant"}
         # revisión global (M2): se adopta lo que quien anuncia escribió, no lo que haya en el disco al atenderlo (otro
         # pudo renombrar encima su fichero entretanto): el anuncio lleva la huella de lo escrito y tiene que coincidir
         raw = _read_raw(key)
         if not isinstance(req.get("sha256"), str) or req["sha256"] != _raw_sha(raw):
             return {"ok": False, "why": "changed"}
         cur = _project_raw(key, raw)
-        # revisión 0.1.2 (S1): solo un pase COMPLETO (con la clave, y la firma si la cuenta tiene llaves) de su
-        # permiso. Un pase de solo código (un canal) no da por buena una pausa, un «observar» ni una configuración:
-        # lo que afloja un canal lo hace el guardián tras la confirmación
-        need = {"config": ("configure", "maintain"), "mode": ("decide",), "pause": ("maintain",),
-                "remote": ("configure", "accounts"), "pkgseal": (), "pkgseal-keys": (), "trusttime": (),
-                "maintainers": ()}[key]
-        ok = service or bool(g and g["full"] and g["perm"] in need)
-        if ok and not service and key == "config":
+        ok = True
+        if not service and key == "config":
             # verificación S5/C7: el pase vale para lo que nombra su acción. La firma de «config set lang» no atestigua
             # channels.loosen = code
             ok = not config_outside_op(g["op"], self.files.get("config"), cur)
@@ -3510,6 +3519,32 @@ class Keeper:
             self.files[key] = cur
             w.update(sig=_watch_sig(key), since=0.0, told=None)
         return {"ok": ok, **({} if ok else {"why": "grant"})}
+
+    def _announced_accounts(self, want) -> dict | None:
+        """G1: la foto de las cuentas de los bytes que declara el anuncio: accounts.json y secrets.json se leen una vez y
+        solo valen con la huella declarada (si no coincide, None); de un fichero que el anuncio no declara se toma lo que
+        ya tiene el gate."""
+        from arx import accounts
+        want = want if isinstance(want, dict) else {}
+        parsed = {}
+        for name, path in (("accounts", config.config_dir() / "accounts.json"), ("secrets", config.secrets_path())):
+            if name not in want:
+                continue
+            try:
+                raw = path.read_bytes()
+            except OSError:
+                raw = None
+            if not isinstance(want[name], str) or want[name] != _raw_sha(raw):
+                return None
+            try:
+                parsed[name] = json.loads(raw.decode("utf-8")) if raw else {}
+            except (ValueError, UnicodeDecodeError):
+                return None
+        secrets_data = parsed.get("secrets", {})
+        if "accounts" in parsed:
+            return accounts.snapshot(held=self._held(), data=parsed["accounts"], secrets_data=secrets_data)
+        return accounts.snapshot(held=self._held(), secrets_data=secrets_data, photos=self.accts.get("accounts") or {},
+                                 doc=self.accts.get("doc") or {})
 
     def _first_key_only(self, g: dict, disk: dict, w: dict, key: str) -> dict:
         """Verificación O-N2: el pase de la primera llave (con el código, por accounts.require_key) solo adopta llaves
@@ -3537,16 +3572,25 @@ class Keeper:
         g = self._grant(req.get("grant"), pid)
         if not g or not g["full"] or g["perm"] != "configure" or not g["op"].startswith(USES["diff"]):
             return {"ok": False, "why": "grant"}
-        disk, mine = accounts.snapshot(held=self._held()), self.accts
+        raws = {k: _read_raw(k) for k in ("config", "mode", "pause")}
+        acc_raw = {}
+        for name, path in (("accounts", config.config_dir() / "accounts.json"), ("secrets", config.secrets_path())):
+            try:
+                acc_raw[name] = path.read_bytes()
+            except OSError:
+                acc_raw[name] = None
+        # G1: lo que se enseña sale de esos mismos bytes, y su huella viaja con el diff para adoptar solo eso
+        disk = self._announced_accounts({k: _raw_sha(r) for k, r in acc_raw.items() if r is not None}) or \
+            accounts.snapshot(held=self._held())
+        mine = self.accts
         names = sorted(n for n in set(disk["accounts"]) | set(mine.get("accounts") or {})
                        if disk["accounts"].get(n) != (mine.get("accounts") or {}).get(n)
                        or disk["secrets"].get(n) != (mine.get("secrets") or {}).get(n))
-        raws = {k: _read_raw(k) for k in ("config", "mode", "pause")}
         out = {"ok": True, "accounts": names,
                "doc": [k for k in accounts.DOC_FIELDS if disk["doc"].get(k) != (mine.get("doc") or {}).get(k)],
                "config": config_suspicious(self.files.get("config"), _project_raw("config", raws["config"])),
                # M2: la huella de lo que se enseña; adoptar solo vale si el fichero sigue siendo eso
-               "sha256": {k: _raw_sha(r) for k, r in raws.items()}}
+               "sha256": {k: _raw_sha(r) for k, r in {**raws, **acc_raw}.items()}}
         for key in ("mode", "pause"):
             cur = _project_raw(key, raws[key])
             out[key] = cur if cur != self.files.get(key) and not _hardens_state(key, cur) else None
@@ -5271,7 +5315,9 @@ def adopt_cmd(ask=None) -> int:
         print(tr("Changes to the accounts: your account again, for managing accounts."))
         if accounts.authorize_creds("accounts", "protect adopt accounts", ask=ask) is None:
             return 1
-        r = accounts.announce("accounts", d.get("accounts") or []) or {}
+        r = accounts.announce("accounts", d.get("accounts") or [],
+                              sha256={k: v for k, v in (d.get("sha256") or {}).items()
+                                      if k in ("accounts", "secrets") and v}) or {}
         refused += r.get("refused") or []
     from arx.modules import response
     response.record({"kind": "self_adopted", "sev": "high", "by": creds[0],

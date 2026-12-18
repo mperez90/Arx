@@ -295,8 +295,8 @@ def _rules_missing_finding() -> list[dict]:
         return []
     lf["reported"] = True
     return [{"sev": "high", "kind": "audit_rules_missing", "fp_key": f"audit_rules_missing|{lf['since']}",
-             "detail": tr("Arx's audit rules could not be loaded ({error}): writes to identity files, canaries, denied "
-                          "reads and authorship are not seen until they load; Arx retries every {m} min",
+             "detail": tr("Arx's audit rules could not be loaded ({error}): Arx retries every {m} min, and once they load "
+                          "it also sees writes to identity files, canaries, denied reads and who wrote what",
                           error=lf.get("error") or "?", m=AUDIT_RULES_CHECK_S // 60),
              "why": tr("auditctl hanging or failing leaves auditd without Arx's rules while everything else looks "
                        "fine")}]
@@ -601,8 +601,8 @@ def audit_rules_check_inner(canary_paths, mono: float, w: dict) -> list[dict]:
         if w["down_n"] != AUDITD_DOWN_CHECKS:
             return []
         return [{"sev": "high", "kind": "audit_blind", "fp_key": f"audit_blind|down|{w['down_since']}",
-                 "detail": tr("auditd is not running: writes to identity files, canaries, denied reads and "
-                              "authorship are not seen"),
+                 "detail": tr("auditd is not running: start it and Arx also sees writes to identity files, "
+                              "canaries, denied reads and who wrote what"),
                  "why": tr("stopping auditd is a classic step to blind a host; it can also be an admin")}]
     first, was_down = w["checked"] is None, w["down_n"] > 0
     restarted = w["ident"] is not None and ident != w["ident"]
