@@ -2145,12 +2145,7 @@ class Keeper:
 
     @staticmethod
     def _shutdown_mark() -> float | None:
-        """El apagado que seguía el gate anterior en este mismo arranque (o antes de un soft-reboot): su comienzo."""
-        try:
-            with open(SHUTDOWN_MARK, encoding="utf-8") as f:
-                return min(float(json.load(f).get("mono")), time.monotonic())
-        except (OSError, ValueError, TypeError, AttributeError):
-            return None
+        return shutdown_mark()
 
     def _still_stuck(self) -> bool:
         """¿Sigue el apagado que ya se dio por atascado (los mismos trabajos)? Unos trabajos nuevos son otro apagado."""
@@ -4445,11 +4440,20 @@ class ShutdownWait:
         return now - self.clear_since >= PENDING_CONFIRM_S
 
 
+def shutdown_mark() -> float | None:
+    """El apagado que seguía el gate anterior en este mismo arranque (o antes de un soft-reboot): su comienzo."""
+    try:
+        with open(SHUTDOWN_MARK, encoding="utf-8") as f:
+            return min(float(json.load(f).get("mono")), time.monotonic())
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
 def gate_places() -> None:
     """El gate, al arrancar y antes de escribir nada: si sigue un apagado que seguía el anterior (su marca), el disco
     reposa desde ya; los directorios donde escribe Arx, los de este arranque: los que dejó en /run el gate anterior si
     sigue ese apagado, o los de ahora, que deja en /run para el guardián y el vigía."""
-    mark = Keeper._shutdown_mark()
+    mark = shutdown_mark()
     if mark is not None:
         config.disk_rest(True)
     ref = config.published_places() if mark is not None else None
@@ -4492,7 +4496,7 @@ def stuck_key(mono: float | None = None) -> str:
     arrancó: el comienzo de ese apagado (reloj monotónico, el mismo en todo el sistema), de la marca de /run si no se da.
     Sin ella, la hora."""
     if mono is None:
-        mono = Keeper._shutdown_mark()
+        mono = shutdown_mark()
     if mono is None:
         return f"self_tamper|shutdown_stuck|h{int(time.time()) // 3600}"
     return f"self_tamper|shutdown_stuck|{int(mono)}"
