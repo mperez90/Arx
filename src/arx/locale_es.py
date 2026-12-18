@@ -9573,6 +9573,8 @@ ES = {
     "a shutdown cancelled after unmounting leaves the empty directory of the root disk in place of Arx's: if it was not you, look at who started and cancelled it":
         "un apagado cancelado después de desmontar deja el directorio vacío del disco raíz en lugar del de Arx: si no "
         "fuiste tú, mira quién lo empezó y lo canceló",
+    "Arx's gate: waiting for {paths} to be mounted again before reading its state":
+        "gate de Arx: espera a que {paths} vuelva a montarse antes de leer su estado",
     "{paths} is not the directory of this boot: it was unmounted and has not come back. Arx writes nothing in its place and keeps what it would write in memory and in /run until it is mounted again":
         "{paths} no es el directorio de este arranque: se desmontó y no ha vuelto. Arx no escribe nada en su lugar y "
         "guarda lo que escribiría en memoria y en /run hasta que vuelva a montarse",

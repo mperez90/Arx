@@ -1473,8 +1473,10 @@ class Keeper:
     def _sync_totp(self) -> None:
         """Escribe el fichero de secretos si cambió lo que tiene, y le dice al núcleo cuál es (su inodo cambia en cada
         escritura). Revisión de L3; verificación de 0c8abc4: nunca mientras no puede leer el de antes, nunca sin el
-        núcleo si el núcleo debe guardarlo, y el inodo se mira en cada repaso (uno cambiado o borrado se reescribe)."""
-        if self.totp_wait:
+        núcleo si el núcleo debe guardarlo, y el inodo se mira en cada repaso (uno cambiado o borrado se reescribe).
+        Nada mientras el disco reposa (un apagado, o sus directorios aún sin volver a montarse): un fichero que ya no se ve
+        porque se desmontó no es uno cambiado, y en su lugar no se escribe; se mira otra vez cuando vuelve el disco."""
+        if self.totp_wait or config.disk_resting():
             return
         if self._secrets_expected() and self.sec is None:
             return
@@ -2168,6 +2170,9 @@ class Keeper:
         """El disco, en reposo (lo que se escribiría espera en memoria) o de vuelta (se escribe lo que esperaba). Vuelve
         solo con los directorios de Arx tal como estaban en este arranque (config.places_away); si no, sigue en reposo y
         el hilo que sigue los apagados lo vuelve a pedir en cada vuelta (ver _rest_back)."""
+        if on and config.disk_resting():
+            config.disk_rest(True)      # otro apagado: lo que esperaba a sus directorios empieza a contar de nuevo
+            return
         if config.disk_resting() == bool(on):
             return
         config.disk_rest(on)
@@ -4451,6 +4456,29 @@ def gate_places() -> None:
     config.remember_places(ref)
     if ref is None:
         config.publish_places()
+
+
+PLACES_WAIT_S = 25.0   # dentro de TimeoutStartSec=30 de arx-gate.service
+
+
+def wait_places(wait_s: float = PLACES_WAIT_S, sleep=time.sleep) -> bool:
+    """Un gate que arranca con los directorios de Arx desmontados (un apagado cancelado después de desmontarlos) no lee
+    ni escribe nada de ellos hasta que vuelven: ni su estado ni los secretos de las cuentas. Mientras espera, si ningún
+    apagado sigue, arranca arx.service con «replace», que los monta antes (RequiresMountsFor=). True si volvieron; si no,
+    el gate sale con error y systemd lo vuelve a arrancar (Restart=on-failure), que espera otra vez."""
+    deadline = time.monotonic() + wait_s
+    asked = False
+    while config.places_away():
+        if not asked and shutdown_pending() is False:
+            from arx import sdbus
+            asked = True
+            print(tr("Arx's gate: waiting for {paths} to be mounted again before reading its state",
+                     paths=", ".join(config.places_away())), flush=True)
+            sdbus.start_unit("arx.service", mode="replace")
+        if time.monotonic() >= deadline:
+            return False
+        sleep(1.0)
+    return True
 
 
 def service_places() -> None:

@@ -446,6 +446,14 @@ class ArxDirectoriesAfterACancelledShutdown(t._Gate):
         self.assertEqual((f[0]["sev"], f[0]["kind"]), ("high", "self_tamper"))
         self.assertIn("tardó más de 0 s en volver a montarse", f[0]["detail"])
 
+    def test_while_the_disk_rests_the_secrets_file_is_not_looked_at_nor_written(self):
+        self.begin(100.0)
+        self.k.totp_inode = (1, 2)                                   # el de antes, que ya no se ve (desmontado)
+        with mock.patch.object(self.k, "_write_totp", side_effect=AssertionError("no se escribe")):
+            self.k._sync_totp()
+        self.assertEqual(self.events("self_totp_replaced"), [])
+        self.assertEqual(self.k.totp_inode, (1, 2))
+
     def test_a_gate_that_starts_again_in_its_place_keeps_resting(self):
         self.begin(time.monotonic() - 10)
         config.publish_places()
@@ -547,6 +555,23 @@ class TheDirectoriesOfThisBoot(t._Clean):
         self.assertEqual((handled[0]["sev"], handled[0]["kind"]), ("high", "self_tamper"))
         self.assertIn(f"{s} no es el directorio de este arranque", handled[0]["detail"])
         self.assertIn("local-fs.target", handled[0]["why"])
+
+    def test_a_gate_that_starts_without_them_reads_nothing_until_they_are_back(self):
+        seq = [["/var/lib/arx"], ["/var/lib/arx"], []]
+        started = []
+        with mock.patch.object(config, "places_away", lambda: seq.pop(0) if len(seq) > 1 else seq[0]), \
+                mock.patch.object(selfprotect, "shutdown_pending", lambda: False), \
+                mock.patch.object(sdbus, "start_unit", lambda unit, mode="replace", path=None:
+                                  started.append((unit, mode)) or True), \
+                mock.patch("builtins.print"):
+            self.assertTrue(selfprotect.wait_places(wait_s=60, sleep=lambda s: None))
+        self.assertEqual(started, [("arx.service", "replace")])      # una vez: systemd los monta antes de arrancarlo
+        with mock.patch.object(config, "places_away", lambda: ["/var/lib/arx"]), \
+                mock.patch.object(selfprotect, "shutdown_pending", lambda: True), \
+                mock.patch.object(sdbus, "start_unit", side_effect=AssertionError("con un apagado, nada")):
+            self.assertFalse(selfprotect.wait_places(wait_s=0, sleep=lambda s: None))
+        with mock.patch.object(config, "places_away", lambda: []):
+            self.assertTrue(selfprotect.wait_places(wait_s=0))
 
     def test_the_units_of_the_guard_and_the_watch_mount_them_first(self):
         from arx.modules import dnsearly, service

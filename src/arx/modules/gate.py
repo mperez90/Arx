@@ -2087,6 +2087,8 @@ def run_service(cfg: dict | None = None) -> int:
         return 1
     from arx.modules import provenance, selfprofile, selfprotect
     selfprotect.gate_places()   # antes de escribir nada: el reposo de un apagado que sigue, y los directorios de Arx
+    if not selfprotect.wait_places():
+        return 1                # sus directorios siguen sin montarse: systemd lo vuelve a arrancar y espera otra vez
     mode = effective_mode(cfg)
     from arx.modules import ransomcanary
     if mode == "off" and not settings(cfg)["files"] and not selfprotect.settings(cfg)["enabled"] \
