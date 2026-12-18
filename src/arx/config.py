@@ -415,7 +415,8 @@ _WRITE_STRIPES = tuple(threading.RLock() for _ in range(64))
 
 # 0.1.2 · apagado: el gate sigue vivo hasta el final de un apagado. Mientras se desmontan los sistemas de ficheros, lo
 # que escribiría en el disco espera en memoria (lo `soft`, en la capa de siempre; lo demás no se escribe y lo dice con
-# EROFS) y se escribe si el apagado se cancela o se queda a medias. /run no cuenta: se desmonta lo último.
+# EROFS; lo que no cabe en memoria, en RestSpool) y se escribe cuando el apagado se cancela, también después de
+# alcanzar shutdown.target. /run no cuenta: se desmonta lo último.
 _rest = {"on": False}
 
 
@@ -431,6 +432,126 @@ def disk_resting() -> bool:
 
 def _rests(path) -> bool:
     return _rest["on"] and not str(path).startswith("/run/")
+
+
+# Lo que un proceso aparta durante el reposo del disco y ya no le cabe en memoria va, en orden, a un fichero de su
+# directorio de ejecución (/run/arx: tmpfs, no retiene nada de lo que se desmonta), hasta REST_SPOOL_MAX_BYTES. Quien lo
+# aparta lo escribe en orden cuando vuelve el disco; también lo que dejó ahí un arranque anterior del mismo proceso.
+REST_SPOOL_MAX_BYTES = 8 << 20
+
+
+class RestSpool:
+    """Líneas JSON en `run_dir()/name`, en orden de llegada y con un tope de bytes. Solo se lee un fichero normal del
+    mismo dueño (root); lo que quien las lee no pudo escribir vuelve al fichero, delante de lo que llegue después."""
+
+    def __init__(self, name: str, max_bytes: int | None = None) -> None:
+        self.name = name
+        self.max_bytes = max_bytes
+        self._size: dict = {}           # ruta → bytes que lleva (se mira una vez por ruta)
+        self._lock = threading.Lock()
+
+    def path(self) -> Path | None:
+        d = run_dir()
+        return None if d is None else d / self.name
+
+    def _cap(self) -> int:
+        return REST_SPOOL_MAX_BYTES if self.max_bytes is None else self.max_bytes
+
+    def add(self, obj) -> bool:
+        """Una línea más. False si no cabe o no se pudo escribir (quien llama lo cuenta)."""
+        p = self.path()
+        if p is None:
+            return False
+        line = (json.dumps(obj, ensure_ascii=False, default=str) + "\n").encode("utf-8", "backslashreplace")
+        with self._lock:
+            key = str(p)
+            size = self._size.get(key)
+            if size is None:
+                try:
+                    size = os.lstat(p).st_size
+                except OSError:
+                    size = 0
+            if size + len(line) > self._cap():
+                self._size[key] = size
+                return False
+            try:
+                p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0)
+                             | getattr(os, "O_CLOEXEC", 0), 0o600)
+                try:
+                    os.write(fd, line)
+                finally:
+                    os.close(fd)
+            except OSError:
+                return False
+            self._size[key] = size + len(line)
+            return True
+
+    def pending(self) -> bool:
+        p = self.path()
+        if p is None:
+            return False
+        try:
+            return os.lstat(p).st_size > 0
+        except OSError:
+            return False
+
+    def take(self) -> list:
+        """Lo apartado, en orden, y el fichero vacío. Una línea que no se lee se salta."""
+        p = self.path()
+        if p is None:
+            return []
+        with self._lock:
+            self._size.pop(str(p), None)
+            try:
+                fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+            except OSError:
+                return []
+            try:
+                st = os.fstat(fd)
+                mine = st.st_mode & 0o170000 == 0o100000 and (not hasattr(os, "geteuid") or st.st_uid == os.geteuid())
+                raw = os.read(fd, self._cap() + (1 << 20)) if mine else b""
+            finally:
+                os.close(fd)
+            with contextlib.suppress(OSError):
+                os.unlink(p)
+        out = []
+        for line in raw.splitlines():
+            try:
+                out.append(json.loads(line))
+            except ValueError:
+                continue
+        return out
+
+    def give_back(self, items: list) -> None:
+        """Lo que no se pudo escribir vuelve al principio del fichero, en su orden."""
+        if not items:
+            return
+        p = self.path()
+        if p is None:
+            return
+        data = b"".join((json.dumps(x, ensure_ascii=False, default=str) + "\n").encode("utf-8", "backslashreplace")
+                        for x in items)
+        with self._lock:
+            try:
+                fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+                try:
+                    after = os.read(fd, self._cap() + (1 << 20))
+                finally:
+                    os.close(fd)
+            except OSError:
+                after = b""
+            tmp = p.with_name(f".{p.name}.{os.getpid()}.{secrets.token_hex(4)}")
+            try:
+                p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                with os.fdopen(fd, "wb") as fh:
+                    fh.write(data + after)
+                os.replace(tmp, p)
+                self._size[str(p)] = len(data) + len(after)
+            except OSError:
+                with contextlib.suppress(OSError):
+                    os.unlink(tmp)
 
 
 def _write_lock(key: str) -> threading.RLock:

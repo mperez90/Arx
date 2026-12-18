@@ -654,12 +654,21 @@ PENDING_EVERY_S = 5.0   # arrancado con un apagado sin terminar: cada cuánto se
 
 
 def _shutdown_pending() -> bool:
-    """¿El gestor está apagándose (SystemState «stopping»)?"""
-    from arx import sdbus
+    """¿Arranca con un apagado en curso? Lo mismo que decide el gate (selfprotect.shutdown_pending)."""
+    from arx.modules import selfprotect
     try:
-        return sdbus.system_state() == "stopping"
+        return selfprotect.shutdown_pending() is True
     except Exception as _err:  # noqa: BLE001 - sin poder saberlo, como siempre
         vitals.swallowed("dnsearly._shutdown_pending", _err)
+        return False
+
+
+def _shutdown_over(wait) -> bool:
+    """¿Ya no sigue el apagado con el que arrancó? (selfprotect.ShutdownWait)"""
+    try:
+        return wait.over()
+    except Exception as _err:  # noqa: BLE001 - sin poder saberlo, sigue como está
+        vitals.swallowed("dnsearly._shutdown_over", _err)
         return False
 
 
@@ -680,6 +689,7 @@ def run_service(cfg: dict | None = None) -> int:
     # 0.1.2 · apagado: arrancado con un apagado sin terminar (lo arranca el gate cuando lleva más de 5 min): escucha sin
     # escribir su estado en el disco, que se va a desmontar; si el apagado se cancela, vuelve a guardarlo
     pending = _shutdown_pending()
+    pending_wait = selfprotect.ShutdownWait()
     if pending:
         config.disk_rest(True)
     last_pending = time.monotonic()
@@ -725,7 +735,7 @@ def run_service(cfg: dict | None = None) -> int:
                 w.step()
             if pending and time.monotonic() - last_pending >= PENDING_EVERY_S:
                 last_pending = time.monotonic()
-                if not _shutdown_pending():
+                if _shutdown_over(pending_wait):
                     pending = False
                     config.disk_rest(False)
             if time.monotonic() - last_dog >= WATCHDOG_EVERY_S:

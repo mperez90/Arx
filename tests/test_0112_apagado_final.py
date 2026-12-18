@@ -1,9 +1,9 @@
 """0.1.2 · apagado: Arx sigue el apagado hasta el final.
 
   · el gate no entra en la transacción del apagado y lo sigue el apagado en su propio hilo (nunca en el que contesta a fanotify); mientras tanto no escribe en el
-    disco; si el apagado se cancela, o sigue a medias SHUTDOWN_STUCK_S con PID 1 todavía systemd, vuelve a escribir,
-    arranca lo que el apagado paró (a medias, sin sus dependencias) y lo avisa; y lo retoma si él mismo vuelve a
-    arrancar;
+    disco; si el apagado se cancela, vuelve a escribir, arranca lo que el apagado paró y lo avisa; si sigue a medias
+    SHUTDOWN_STUCK_S con PID 1 todavía systemd, arranca lo que paró (sin sus dependencias) y lo avisa; y lo retoma si
+    él mismo vuelve a arrancar;
   · en el socket privado de systemd, quien contesta tiene que ser systemd: el extremo del otro lado es de PID 1 o, para
     quien no puede leer los descriptores de PID 1, es el socket que el gate comprobó;
   · PID 1 ya es systemd-shutdown se sabe también por su nombre;
@@ -158,8 +158,8 @@ class WhoAnswers(_Clean):
         self.assertEqual(sdbus.verified(), (5, 9))
         self.assertIsNone(sdbus.foreign())
         self.assertEqual(self.asked, [(5, 9)])
-        self.assertIsNone(self.check())                     # la misma identidad: el volcado no se repite
-        self.assertEqual(self.asked, [])
+        self.assertIsNone(self.check())                     # cada conexión nueva mira también su socket en escucha
+        self.assertEqual(self.asked, [(5, 9)])
 
     def test_another_listener_with_that_name_is_not_systemd(self):
         """Una unidad .socket (con Accept=yes PID 1 guarda la conexión aceptada) escucha con el mismo nombre que el de
@@ -564,7 +564,7 @@ class WhileItShutsDownTheGateDoesNotWrite(_Gate):
         config._rest["on"] = False
         k2 = selfprotect.Keeper({"protect": {"enabled": True}})
         self.assertFalse(k2.shutdown)                        # se decide en la primera vuelta, no al arrancar
-        self.assertFalse(config.disk_resting())
+        self.assertTrue(config.disk_resting())               # y hasta entonces el disco reposa
         self.k = k2
         with mock.patch.object(selfprotect, "shutting_down", lambda: True):
             self.follow(REAL, "stopping")
@@ -1066,7 +1066,7 @@ class TheGuardStartedDuringAShutdown(_Clean):
         from arx import notify
         from arx.modules import guard, response
         recorded, sent = [], threading.Event()
-        with mock.patch.object(response, "record", lambda e: recorded.append(e)), \
+        with mock.patch.object(response, "handle", lambda e, **kw: recorded.append(e) or {}), \
                 mock.patch.object(notify, "send", lambda text, cfg=None, budget_s=None: sent.set() or {}), \
                 mock.patch("builtins.print"):
             guard._pending_shutdown_notice({})
@@ -1074,8 +1074,12 @@ class TheGuardStartedDuringAShutdown(_Clean):
         self.assertEqual(recorded[0]["detail"], "un apagado lleva más de 5 min sin terminar; Arx vuelve a vigilar "
                                                 "mientras tanto")
 
-    def test_it_knows_from_the_manager(self):
+    def test_it_knows_from_what_will_end_the_shutdown(self):
         from arx.modules import guard
-        for state, want in (("stopping", True), ("running", False), (None, False)):
-            with mock.patch.object(sdbus, "system_state", lambda path=None, s=state: s):
-                self.assertIs(guard.shutdown_pending(), want)
+        late = [("reboot.target", "start"), ("systemd-reboot.service", "start"), ("final.target", "start")]
+        for jobs, want in ((REAL, True), (late, True), ([], False), ([("shutdown.target", "start")], False),
+                           (None, False)):
+            with mock.patch.object(selfprotect, "pid1_shutting_down", lambda: False), \
+                    mock.patch.object(sdbus, "list_jobs", lambda path=None, ids=False, j=jobs: j), \
+                    mock.patch.object(sdbus, "system_state", lambda path=None: "stopping"):
+                self.assertIs(guard.shutdown_pending(), want, jobs)

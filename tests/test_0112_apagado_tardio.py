@@ -1,0 +1,377 @@
+"""0.1.2 · apagado: un apagado cancelado después de alcanzar shutdown.target, y lo que se aparta durante el reposo.
+
+  · el gate da por cancelado el apagado que sigue cuando durante LATE_CANCEL_S ya no queda nada que lo vaya a terminar
+    (un destino de apagado con su servicio), aunque el gestor siga en «stopping»: vuelve a escribir y arranca lo que el
+    apagado paró con «replace» (arx.service aplica así su Conflicts=shutdown.target y el gestor vuelve a running);
+  · el guardián y el vigía arrancados a mitad de un apagado deciden «sigue» igual que el gate, y vuelven a escribir
+    cuando ya no sigue;
+  · lo que el gate y el guardián apartan durante el reposo del disco se escribe en orden al acabar: lo que no cabe en
+    memoria espera en /run/arx, y lo que tampoco cabe ahí se cuenta en un evento propio;
+  · un gate que arranca con la marca de un apagado reposa desde el arranque hasta su primera vuelta;
+  · el aviso «un apagado lleva más de 5 min sin terminar» lleva la misma huella en el gate y en el guardián;
+  · cada conexión nueva al socket privado de systemd comprueba también su único socket en escucha."""
+import json
+import os
+import sys
+import threading
+import unittest
+from unittest import mock
+
+os.environ["ARX_LANG"] = "es"
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(__file__))
+
+import test_0112_apagado_final as t  # noqa: E402
+
+from arx import config, sdbus  # noqa: E402
+from arx.modules import gate, guard, logchain, selfprotect  # noqa: E402
+
+LATE = [("reboot.target", "start"), ("systemd-reboot.service", "start"), ("final.target", "start")]
+UP = {"arx.service": "active", "arx-dnsearly.service": "active"}
+STUCK = 100.0 + selfprotect.SHUTDOWN_STUCK_S + 1
+
+
+def _lines(path):
+    with open(path) as f:
+        return [json.loads(x) for x in f]
+
+
+class ACancelAfterShutdownTarget(t._Gate):
+    """El reinicio se cancela con shutdown.target ya alcanzado: no queda ningún trabajo y el gestor dice «stopping»
+    hasta que algo pare shutdown.target."""
+
+    def test_the_gate_and_the_guard_write_again_and_arx_comes_back_with_its_dependencies(self):
+        self.begin(100.0)
+        self.assertTrue(config.disk_resting())
+        self.follow([], "stopping", STUCK)
+        for step in range(600, 24 * 3600, 600):                    # un día de vueltas
+            self.follow([], "stopping", STUCK + step, units=UP)
+        self.assertFalse(self.k.shutdown)
+        self.assertFalse(config.disk_resting())                     # el gate vuelve a escribir
+        self.assertEqual(self.modes, {"replace"})                   # nada arrancó sin sus dependencias
+        self.assertEqual(self.started, ["arx.service"])             # una vez: para shutdown.target
+        path = os.path.join(self.d, "s", "gate-events.jsonl")
+        for i in range(gate.REST_EVENTS_MAX + 50):
+            gate._append_events([{"action": "deny", "i": i}], path)
+        self.assertEqual(len(_lines(path)), gate.REST_EVENTS_MAX + 50)   # todo llega al guardián
+        # el guardián arrancado entonces ve que nada va a terminar ese apagado
+        with mock.patch.object(sdbus, "list_jobs", lambda path=None, ids=False: []), \
+                mock.patch.object(sdbus, "system_state", lambda path=None: "stopping"):
+            self.assertFalse(guard.shutdown_pending())
+            wait = selfprotect.ShutdownWait()
+            self.assertFalse(wait.over(0.0))
+            self.assertTrue(wait.over(selfprotect.PENDING_CONFIRM_S))
+
+    def test_what_the_shutdown_stopped_comes_back_and_it_is_said(self):
+        self.begin(100.0)
+        self.follow([], "stopping", 110.0)
+        self.follow([], "stopping", 110.0 + selfprotect.LATE_CANCEL_S - 1)
+        self.assertTrue(self.k.shutdown)                            # aún dentro de su plazo
+        self.assertTrue(config.disk_resting())
+        self.assertEqual(self.started, [])
+        self.follow([], "stopping", 110.0 + selfprotect.LATE_CANCEL_S)
+        self.assertFalse(self.k.shutdown)
+        self.assertFalse(config.disk_resting())
+        self.assertEqual(self.started, ["arx.service", "arx-dnsearly.service"])
+        self.assertEqual(self.modes, {"replace"})
+        self.follow([], "running", 200.0, units=UP)
+        ev = self.events("self_shutdown_cancelled")
+        self.assertEqual(ev[0]["started"], ["arx.service", "arx-dnsearly.service"])
+        self.assertEqual(self.events("self_shutdown_stuck"), [])
+
+    def test_a_start_that_fails_is_tried_again_while_the_manager_still_says_stopping(self):
+        self.start_ok = False
+        self.begin(100.0)
+        self.follow([], "stopping", 110.0)
+        self.follow([], "stopping", 110.0 + selfprotect.LATE_CANCEL_S)
+        self.assertEqual(len(self.started), 2)
+        self.start_ok = True
+        self.follow([], "stopping", self.k.returning["next"])
+        self.assertEqual(len(self.started), 4)
+        self.follow(LATE, "stopping", self.k.returning["next"] + 60)
+        self.assertEqual(len(self.started), 4)                      # con un apagado pendiente, nada
+
+    def test_given_up_as_stuck_and_cancelled_afterwards_it_ends_too(self):
+        self.begin(100.0)
+        self.follow(t.REAL, "stopping", STUCK)
+        self.assertEqual(self.modes, {"ignore-dependencies"})
+        self.assertTrue(config.disk_resting())
+        self.follow([], "stopping", STUCK + 1, units=UP)
+        self.follow([], "stopping", STUCK + 1 + selfprotect.LATE_CANCEL_S, units=UP)
+        self.assertFalse(self.k.shutdown)
+        self.assertFalse(config.disk_resting())
+        self.assertEqual(self.started[2:], ["arx.service"])          # en marcha: «replace» aplica sus dependencias
+        self.assertIn("replace", self.modes)
+
+    def test_while_something_will_still_end_it_it_goes_on(self):
+        self.begin(100.0)
+        for now in (150.0, 250.0, STUCK):
+            self.follow(LATE, "stopping", now)
+        self.assertTrue(self.k.shutdown)
+        self.assertTrue(config.disk_resting())
+        self.assertEqual(self.modes, {"ignore-dependencies"})       # un apagado lento: a medias, como siempre
+        self.assertEqual(len(self.events("self_shutdown_stuck")), 1)
+
+    def test_without_reading_the_jobs_it_is_not_a_cancel(self):
+        self.begin(100.0)
+        for now in (150.0, 250.0, 1000.0, 5000.0):
+            self.follow(None, "stopping", now)
+        self.assertTrue(self.k.shutdown)
+        self.assertTrue(config.disk_resting())
+        self.assertNotIn("replace", self.modes)                     # a medias, como siempre (sin «replace»)
+
+    def test_while_the_jobs_cannot_be_read_it_is_halfway_and_once_read_it_ends(self):
+        self.begin(100.0)
+        self.follow([], "stopping", 150.0)
+        self.follow(None, "stopping", STUCK)
+        self.assertEqual(self.modes, {"ignore-dependencies"})       # a medias: Arx vigila mientras tanto
+        self.assertTrue(config.disk_resting())
+        self.follow([], "stopping", STUCK + 1, units=UP)
+        self.assertFalse(self.k.shutdown)                           # nada lo termina desde hace más de su plazo
+        self.assertFalse(config.disk_resting())
+        self.assertIn("replace", self.modes)
+
+    def test_nothing_left_to_end_it_is_not_a_shutdown_stuck_halfway(self):
+        self.begin(100.0)
+        self.follow([], "stopping", STUCK - 10)
+        self.follow([], "stopping", STUCK)
+        self.follow([], "stopping", STUCK - 10 + selfprotect.LATE_CANCEL_S)
+        self.assertEqual(self.events("self_shutdown_stuck"), [])
+        self.assertNotIn("ignore-dependencies", self.modes)
+        self.assertFalse(self.k.shutdown)
+
+
+class TheGuardAndTheWatchDecideLikeTheGate(t._Clean):
+    def pending(self, jobs, state="stopping", pid1=False):
+        with mock.patch.object(selfprotect, "pid1_shutting_down", lambda: pid1), \
+                mock.patch.object(sdbus, "list_jobs", lambda path=None, ids=False: jobs), \
+                mock.patch.object(sdbus, "system_state", lambda path=None: state):
+            return selfprotect.shutdown_pending()
+
+    def test_what_will_end_a_shutdown(self):
+        self.assertIs(self.pending(t.REAL), True)
+        self.assertIs(self.pending(LATE), True)                      # shutdown.target ya alcanzado
+        self.assertIs(self.pending([]), False)
+        self.assertIs(self.pending([("shutdown.target", "start"), ("final.target", "start")]), False)
+        self.assertIsNone(self.pending(None))
+        self.assertIs(self.pending(None, pid1=True), True)
+
+    def test_back_to_running_it_is_over_at_once_and_stopping_after_a_moment(self):
+        w = selfprotect.ShutdownWait()
+        with mock.patch.object(selfprotect, "pid1_shutting_down", lambda: False), \
+                mock.patch.object(sdbus, "list_jobs", lambda path=None, ids=False: []), \
+                mock.patch.object(sdbus, "system_state", lambda path=None: "running"):
+            self.assertTrue(w.over(5.0))
+        w = selfprotect.ShutdownWait()
+        jobs = {"now": []}
+        with mock.patch.object(selfprotect, "pid1_shutting_down", lambda: False), \
+                mock.patch.object(sdbus, "list_jobs", lambda path=None, ids=False: jobs["now"]), \
+                mock.patch.object(sdbus, "system_state", lambda path=None: "stopping"):
+            self.assertFalse(w.over(10.0))
+            jobs["now"] = t.REAL                                      # vuelve a haber un apagado: desde cero
+            self.assertFalse(w.over(10.5))
+            jobs["now"] = []
+            self.assertFalse(w.over(11.0))
+            self.assertFalse(w.over(11.0 + selfprotect.PENDING_CONFIRM_S / 2))
+            self.assertTrue(w.over(11.0 + selfprotect.PENDING_CONFIRM_S))
+            jobs["now"] = None
+            self.assertFalse(selfprotect.ShutdownWait().over(20.0))   # sin leerlos, sigue
+
+    def test_the_watch_starts_resting_with_the_same_answer(self):
+        from arx.modules import dnsearly
+        for jobs, want in ((t.REAL, True), (LATE, True), ([], False), (None, False)):
+            with mock.patch.object(selfprotect, "pid1_shutting_down", lambda: False), \
+                    mock.patch.object(sdbus, "list_jobs", lambda path=None, ids=False, j=jobs: j), \
+                    mock.patch.object(sdbus, "system_state", lambda path=None: "stopping"):
+                self.assertIs(dnsearly._shutdown_pending(), want, jobs)
+                self.assertIs(guard.shutdown_pending(), want, jobs)
+
+
+class WhatTheGateSetsAsideIsWrittenInOrder(t._Gate):
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(gate._rest_over.update, n=0)
+        gate._rest_over["n"] = 0
+        self.path = gate.events_path()
+
+    def test_beyond_its_memory_it_waits_in_run_and_then_it_is_counted(self):
+        self.begin(100.0)
+        with mock.patch.object(gate, "REST_EVENTS_MAX", 3), mock.patch.object(config, "REST_SPOOL_MAX_BYTES", 400):
+            for i in range(20):
+                gate._append_events([{"action": "deny", "i": i}], self.path)
+            self.assertFalse(os.path.exists(self.path))
+            self.assertTrue(os.path.exists(gate._rest_spool.path()))  # en /run/arx, no en el disco
+            self.follow([], "running", 101.0)
+        rows = _lines(self.path)
+        kept = [r["i"] for r in rows if r["action"] == "deny"]
+        self.assertEqual(kept, list(range(len(kept))))               # en orden, sin huecos
+        self.assertGreater(len(kept), 3)
+        over = [r for r in rows if r["action"] == "self_rest_overflow"]
+        self.assertEqual((over[0]["n"], over[0]["kept"]), (20 - len(kept), len(kept)))
+        self.assertEqual(rows[-1]["action"], "self_rest_overflow")
+        self.assertFalse(os.path.exists(gate._rest_spool.path()))
+        f = selfprotect.findings(over)
+        self.assertEqual((f[0]["sev"], f[0]["kind"]), ("high", "self_tamper"))
+        self.assertIn(f"{len(kept)} evento(s)", f[0]["detail"])
+
+    def test_the_files_it_saw_go_back_to_their_own_file(self):
+        files = gate.files_path()
+        self.begin(100.0)
+        with mock.patch.object(gate, "REST_EVENTS_MAX", 1):
+            gate._append_events([{"action": "deny", "i": 0}], self.path)
+            gate._append_events([{"path": "/etc/shadow"}], files)
+            gate._append_events([{"action": "deny", "i": 1}])
+            self.follow([], "running", 101.0)
+        with open(files) as f:
+            self.assertEqual([json.loads(x)["path"] for x in f], ["/etc/shadow"])
+        with open(self.path) as f:
+            self.assertEqual([json.loads(x)["i"] for x in f], [0, 1])
+
+    def test_what_a_previous_gate_left_in_run_is_written_first(self):
+        self.assertTrue(gate._rest_spool.add({"f": False, "e": [{"action": "deny", "i": "antes"}]}))
+        self.begin(100.0)
+        gate._append_events([{"action": "deny", "i": "ahora"}])
+        self.follow([], "running", 101.0)
+        self.assertEqual([r["i"] for r in _lines(gate.events_path())], ["antes", "ahora"])
+
+
+class WhatTheGuardSetsAsideIsWrittenInOrder(t._Clean):
+    def setUp(self):
+        super().setUp()
+        for p in (mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(self.d, "s"),
+                                               "ARX_CONFIG_DIR": os.path.join(self.d, "c")}),
+                  mock.patch.object(logchain, "QUEUE_MAX", 3)):
+            p.start()
+            self.addCleanup(p.stop)
+        os.makedirs(os.path.join(self.d, "s"))
+        self.log = os.path.join(self.d, "s", "incidents.jsonl")
+        before = list(logchain._queue)
+        self.addCleanup(lambda: (logchain._queue.clear(), logchain._queue.extend(before), logchain._qindex.clear()))
+        logchain._queue.clear()
+        logchain._qindex.clear()
+        logchain._queue_dropped[0] = 0
+        self.addCleanup(logchain._spooled.update, on=False, keys={}, reps={})
+        logchain._spooled.update(on=False, looked=True, keys={}, reps={})
+
+    def rows(self):
+        with open(self.log) as f:
+            return [r for r in (json.loads(x) for x in f) if r.get("kind") == "incident"]
+
+    def test_nothing_is_written_while_the_disk_rests_and_nothing_is_left_out_after(self):
+        config.disk_rest(True)
+        for i in range(8):
+            logchain.record(self.log, {"kind": "incident", "sev": "low", "detail": f"d{i}", "fp_key": f"k{i}"})
+        for _ in range(4):                                           # una apartada que se repite
+            logchain.record(self.log, {"kind": "incident", "sev": "low", "detail": "d6", "fp_key": "k6"})
+        self.assertEqual(logchain.flush_queued(self.log), 0)          # el barrido no escribe con el disco en reposo
+        self.assertFalse(os.path.exists(self.log))
+        self.assertTrue(logchain._rest_spool.pending())
+        config.disk_rest(False)
+        self.assertEqual(logchain.flush_queued(self.log), 8)
+        rows = self.rows()
+        self.assertEqual([r["detail"] for r in rows], [f"d{i}" for i in range(8)])
+        self.assertTrue(all(r["late"] for r in rows))
+        self.assertEqual(rows[6]["repeats"], 5)
+        self.assertFalse(logchain._rest_spool.pending())
+        self.assertEqual(logchain.queued()["dropped"], 0)
+
+    def test_a_more_serious_one_with_the_same_key_gets_its_own_line(self):
+        config.disk_rest(True)
+        for i in range(3):
+            logchain.record(self.log, {"kind": "incident", "sev": "low", "detail": f"d{i}", "fp_key": f"k{i}"})
+        logchain.record(self.log, {"kind": "incident", "sev": "low", "detail": "x", "fp_key": "kx"})
+        logchain.record(self.log, {"kind": "incident", "sev": "crit", "detail": "x", "fp_key": "kx"})
+        config.disk_rest(False)
+        logchain.flush_queued(self.log)
+        self.assertEqual([r["sev"] for r in self.rows()][-2:], ["low", "crit"])
+
+    def test_what_could_not_be_written_waits_for_the_next_round(self):
+        config.disk_rest(True)
+        for i in range(6):
+            logchain.record(self.log, {"kind": "incident", "sev": "low", "detail": f"d{i}", "fp_key": f"k{i}"})
+        config.disk_rest(False)
+        real, calls = logchain.append, {"n": 0}
+
+        def once_locked(path, entry, now=None):
+            calls["n"] += 1
+            if calls["n"] == 5:
+                raise config.LockTimeout(110, "cerrojo")
+            return real(path, entry, now)
+        with mock.patch.object(logchain, "append", once_locked):
+            self.assertEqual(logchain.flush_queued(self.log), 4)
+        self.assertTrue(logchain._rest_spool.pending())
+        logchain.flush_queued(self.log)
+        self.assertEqual([r["detail"] for r in self.rows()], [f"d{i}" for i in range(6)])
+
+
+    def test_what_a_previous_guard_left_in_run_is_written_too(self):
+        entry = {"kind": "incident", "sev": "high", "detail": "antes", "fp_key": "k-antes"}
+        self.assertTrue(logchain._rest_spool.add({"id": "otro-1", "when": 1.0, "entry": entry, "rep": [2, 2.0]}))
+        logchain._spooled["looked"] = False
+        self.assertEqual(logchain.flush_queued(self.log), 1)
+        row = self.rows()[0]
+        self.assertEqual((row["detail"], row["repeats"], row["late"]), ("antes", 3, True))
+
+
+class AGateThatStartsWithTheMark(t._Gate):
+    def test_it_rests_until_its_first_round_decides(self):
+        self.begin(100.0)
+        config._rest["on"] = False
+        k2 = selfprotect.Keeper({"protect": {"enabled": True}})
+        self.assertTrue(config.disk_resting())
+        gate._append_events([{"action": "deny", "i": 0}])
+        self.assertFalse(os.path.exists(gate.events_path()))
+        self.k = k2
+        with mock.patch.object(selfprotect, "shutting_down", lambda: False):
+            self.follow([], "running")
+        self.assertFalse(config.disk_resting())
+        self.assertEqual([r["i"] for r in _lines(gate.events_path())], [0])
+        self.assertFalse(os.path.exists(self.mark))
+
+
+class TheStuckNoticeIsSaidOnce(t._Gate):
+    def test_the_gate_and_the_guard_give_it_the_same_key(self):
+        from arx.modules import response
+        from arx.modules.response import policy
+        self.begin(100.0)
+        self.follow(t.REAL, "stopping", STUCK)
+        gate_f = selfprotect.findings(self.events("self_shutdown_stuck"))[0]
+        handled, sent = [], threading.Event()
+        from arx import notify
+        with mock.patch.object(response, "handle", lambda f, **kw: handled.append(f) or {}), \
+                mock.patch.object(notify, "send", lambda text, cfg=None, budget_s=None: sent.set() or {}), \
+                mock.patch("builtins.print"):
+            guard._pending_shutdown_notice({})
+            self.assertTrue(sent.wait(5))
+        self.assertEqual(handled[0]["fp_key"], gate_f["fp_key"])
+        self.assertEqual(policy.fingerprint(handled[0]), policy.fingerprint(gate_f))
+
+    def test_another_shutdown_has_another_key(self):
+        self.begin(100.0)
+        self.follow(t.REAL, "stopping", STUCK)
+        new = {u: 100 + i for i, (u, _k) in enumerate(t.REAL)}
+        self.follow(t.REAL, "stopping", STUCK + 5, ids=new)
+        self.follow(t.REAL, "stopping", STUCK + 5 + selfprotect.SHUTDOWN_STUCK_S + 1, ids=new)
+        keys = [f["fp_key"] for f in selfprotect.findings(self.events("self_shutdown_stuck"))]
+        self.assertEqual(len(set(keys)), 2)
+        self.assertEqual(keys[1], selfprotect.stuck_key())          # la marca sigue al apagado de ahora
+
+
+class EachNewConnectionChecksItsListener(t._Clean):
+    check = t.WhoAnswers.check
+
+    def test_with_the_identity_already_known(self):
+        self.assertIsNone(self.check())
+        self.assertIsNone(self.check())
+        self.assertEqual(self.asked, [(5, 9)])                       # también en la segunda conexión
+        with self.assertRaises(sdbus.Foreign):
+            self.check(unique=False)                                 # la misma identidad, y otro con ese nombre
+        self.assertEqual(sdbus.foreign()["why"], "listener")
+        sdbus._bus["foreign"] = None
+        with self.assertRaises(sdbus.Error) as ctx:
+            self.check(unique=None)
+        self.assertNotIsInstance(ctx.exception, sdbus.Foreign)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -2890,19 +2890,21 @@ def _learning_step(base: dict, cfg: dict, once: bool) -> tuple[bool, dict]:
 
 
 def shutdown_pending() -> bool:
-    """¿El gestor está apagándose (SystemState «stopping»)? Por su socket privado, comprobado."""
-    from arx import sdbus
-    return sdbus.system_state() == "stopping"
+    """¿Arranca con un apagado en curso? Lo mismo que decide el gate (selfprotect.shutdown_pending: queda algo que lo
+    vaya a terminar, o PID 1 ya es systemd-shutdown), por el socket privado de systemd, comprobado."""
+    from arx.modules import selfprotect
+    return selfprotect.shutdown_pending() is True
 
 
 def _pending_shutdown_notice(cfg: dict) -> None:
     """El aviso de un arranque con un apagado sin terminar: a la consola y a los canales (sin esperar por ellos); al
-    registro, cuando vuelva el disco."""
+    registro, cuando vuelva el disco. Con la huella del aviso del gate para ese mismo apagado (selfprotect.stuck_key):
+    cuando el gate vuelve a escribir, el suyo ya está visto y no sale otra vez."""
     from arx import notify
-    from arx.modules import response
+    from arx.modules import response, selfprotect
     text = tr("a shutdown has been going on for more than 5 min without finishing; Arx is back on guard meanwhile")
     print("  ⚠ " + text, flush=True)
-    response.record({"kind": "self_tamper", "sev": "high", "detail": text})
+    response.handle({"kind": "self_tamper", "sev": "high", "detail": text, "fp_key": selfprotect.stuck_key()})
     threading.Thread(target=lambda: _quietly(lambda: notify.send(text, cfg, budget_s=30.0), None),
                      name="arx-shutdown-notice", daemon=True).start()
 
@@ -2921,6 +2923,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     # retiene /var/log ni /var/lib/arx, que se van a desmontar. Sin el seguidor del diario y con lo que escribiría en el
     # disco en memoria; vigila y avisa por lo que no toca el disco. Si el apagado se cancela, vuelve a lo de siempre.
     pending = bool(not once and response._is_linux_root() and _quietly(shutdown_pending, False))
+    from arx.modules import selfprotect
+    pending_wait = selfprotect.ShutdownWait()
     if pending:
         config.disk_rest(True)
     if not once and response._is_linux_root():
@@ -3113,7 +3117,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     # B1 (revisión 0.1.2, 04-B1): lo ya enviado a la consola en esta sesión, acotado (crecía sin fin con la flota)
     reported = _Recent(REPORTED_MAX)
     while True:
-        if pending and not _quietly(shutdown_pending, True):
+        if pending and _quietly(pending_wait.over, False):
             pending = False             # el apagado se canceló: el disco y el seguidor del diario, otra vez
             config.disk_rest(False)
             _quietly(sensors.follow_start, False)

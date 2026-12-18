@@ -578,8 +578,9 @@ def path_identity(path: str | None = None) -> tuple[int, int] | None:
 
 def _check_peer(s: socket.socket, deadline: float | None = None, proc: str = "/proc") -> None:
     """Que quien contesta en el socket privado sea systemd. Con permiso sobre PID 1: el extremo del otro lado es suyo y
-    de nadie más, y entró por su único socket en escucha llamado PRIVATE (eso se mira de nuevo solo si cambió la
-    identidad). Sin él: el socket es el que el gate comprobó. Si no se puede saber, Error; si no lo es, Foreign."""
+    de nadie más, y entró por su único socket en escucha llamado PRIVATE (las dos cosas, en cada conexión nueva: la
+    conexión comprobada se conserva, así que es un volcado de sock_diag por conexión). Sin él: el socket es el que el
+    gate comprobó. Si no se puede saber, Error; si no lo es, Foreign."""
     deadline = time.monotonic() + DEADLINE_S if deadline is None else deadline
     peer = _peer_inode(s, _left(deadline))
     if peer is None:
@@ -591,12 +592,11 @@ def _check_peer(s: socket.socket, deadline: float | None = None, proc: str = "/p
     if held:
         if vfs is None:
             raise Error("diag")
-        if vfs != _bus["vfs"]:
-            unique = _unique_listener(vfs, proc, _left(deadline))
-            if unique is None:
-                raise Error("unverified")
-            if not unique:
-                raise _foreign("listener", peer=peer)
+        unique = _unique_listener(vfs, proc, _left(deadline))
+        if unique is None:
+            raise Error("unverified")
+        if not unique:
+            raise _foreign("listener", peer=peer)
         other = _held_elsewhere(peer, proc)
         if other is None:
             raise Error("unverified")

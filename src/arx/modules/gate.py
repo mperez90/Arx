@@ -1818,27 +1818,41 @@ def _sd_notify(msg: str) -> None:
 REST_EVENTS_MAX = 4096
 _rested: list = []   # lo que se anotaría mientras el disco reposa (un apagado): (ruta o None, entradas)
 _rested_lock = threading.RLock()   # el paso del reposo a escribir y cada anotación, de uno en uno
+# lo que pasa de REST_EVENTS_MAX, en orden, a /run/arx (config.RestSpool); lo que tampoco cabe ahí, contado
+_rest_spool = config.RestSpool("gate-rest.jsonl")
+_rest_over = {"n": 0}
 
 
 def flush_rested() -> int:
-    """Lo anotado durante el reposo del disco, ya escrito (el apagado se canceló)."""
+    """Lo anotado durante el reposo del disco, ya escrito y en orden (el apagado se canceló): lo de memoria, lo que
+    esperaba en /run (también lo de un gate anterior) y, si hubo más, cuántos, en un evento propio."""
     with _rested_lock:
         held, _rested[:] = list(_rested), []
-        for path, items in held:
+        spooled = [(files_path() if x.get("f") else None, x.get("e")) for x in _rest_spool.take()
+                   if isinstance(x, dict) and isinstance(x.get("e"), list)]
+        over, _rest_over["n"] = _rest_over["n"], 0
+        for path, items in held + spooled:
             _append_events(items, path)
-    return sum(len(items) for _path, items in held)
+        kept = sum(len(items) for _path, items in held + spooled)
+        if over:
+            _append_events([{"at": time.time(), "action": "self_rest_overflow", "n": over, "kept": kept}])
+    return kept
 
 
 def _append_events(items: list[dict], path=None) -> None:
     """Lo decidido, a gate_events.jsonl (el guardián lo lee por cursor y lo convierte en hallazgos), o las aperturas
     sensibles a gate_files.jsonl. Fuera del camino de la respuesta: en el hilo que anota. Con el disco en reposo (un
-    apagado), espera en memoria (acotado)."""
+    apagado), espera: en memoria hasta REST_EVENTS_MAX y después en /run/arx, en orden."""
     if not items:
         return
     with _rested_lock:
         if config.disk_resting():
-            if sum(len(x) for _p, x in _rested) < REST_EVENTS_MAX:
+            if not _rest_over["n"] and sum(len(x) for _p, x in _rested) < REST_EVENTS_MAX and \
+                    not _rest_spool.pending():
                 _rested.append((path, list(items)))
+            elif _rest_over["n"] or not _rest_spool.add({"f": path is not None and str(path) == str(files_path()),
+                                                          "e": list(items)}):
+                _rest_over["n"] += len(items)
             return
         _write_events(items, path)
 

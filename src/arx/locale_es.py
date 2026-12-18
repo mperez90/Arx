@@ -9559,6 +9559,11 @@ ES = {
         "respuestas",
     "systemd's answers decide when Arx lets itself be stopped; nobody legitimate puts something else in its place":
         "lo que contesta systemd decide cuándo se deja parar Arx; nadie legítimo pone otra cosa en su lugar",
+    "during a shutdown, Arx's gate set aside {kept} event(s), written in order when its disk came back, and {n} more summed up in this count":
+        "durante un apagado, el gate de Arx apartó {kept} evento(s), escritos en orden al volver su disco, y {n} más "
+        "sumados en esta cuenta",
+    "that many events while a shutdown is pending is unusual: look at what was running on the server then":
+        "tantos eventos mientras un apagado no termina no es lo normal: mira qué se ejecutaba entonces en el servidor",
     "DNS watch: stopping ({why})":
         "vigía de DNS: se para ({why})",
     "watch the DNS answers this host receives, from boot (systemd runs it)":
