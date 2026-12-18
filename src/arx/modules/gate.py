@@ -1541,42 +1541,42 @@ class Gate:
             read_at = time.monotonic()
             if tracker is not None:
                 tracker.busy = True   # B101: eventos leídos sin atender (opwrites.Tracker.settled)
-            try:
-                data = os.read(self.fd, 64 * 1024)
-            except OSError as e:
+            try:   # R3: `busy` se quita aunque algo se escape del lote
+                try:
+                    data = os.read(self.fd, 64 * 1024)
+                except OSError as e:
+                    if e.errno in (errno.EAGAIN, errno.EINTR):
+                        return
+                    raise
+                if len(data) < 60 * 1024:   # no llenó el búfer: la cola quedó vacía en esa lectura
+                    drained_at = read_at
+                for mask, efd, pid in parse(data):
+                    if efd < 0:
+                        if mask & FAN_Q_OVERFLOW:
+                            self.counts["overflow"] += 1
+                            if self.authorship is not None:
+                                self.authorship.clear()   # B101: lo que no se vio no se sabe
+                        continue
+                    try:
+                        if pid == self.pid:
+                            # lo que abre o ejecuta el propio gate no espera a nada ni se juzga (nunca a sí mismo)
+                            if mask & PERM_EVENTS:
+                                self._respond(efd, True)
+                        elif mask & FAN_OPEN_EXEC_PERM:
+                            self.handle(efd, pid)
+                        elif mask & FAN_OPEN_PERM and self.canaries and self._is_canary(efd):
+                            self.handle_canary(efd, pid)
+                        elif mask & FAN_OPEN_PERM:
+                            self.handle_file(efd, pid)
+                        elif mask & (FAN_CLOSE_WRITE | FAN_MODIFY):
+                            self._script_closed(efd, pid, mask)   # B101: nadie espera respuesta
+                        else:
+                            self._respond(efd, True)   # cualquier otra cosa: permitir (nunca dejar a nadie esperando)
+                    finally:
+                        os.close(efd)
+            finally:
                 if tracker is not None:
                     tracker.busy = False
-                if e.errno in (errno.EAGAIN, errno.EINTR):
-                    return
-                raise
-            if len(data) < 60 * 1024:   # no llenó el búfer: la cola quedó vacía en esa lectura
-                drained_at = read_at
-            for mask, efd, pid in parse(data):
-                if efd < 0:
-                    if mask & FAN_Q_OVERFLOW:
-                        self.counts["overflow"] += 1
-                        if self.authorship is not None:
-                            self.authorship.clear()   # B101: lo que no se vio no se sabe
-                    continue
-                try:
-                    if pid == self.pid:
-                        # lo que abre o ejecuta el propio gate no espera a nada ni se juzga (nunca a sí mismo)
-                        if mask & PERM_EVENTS:
-                            self._respond(efd, True)
-                    elif mask & FAN_OPEN_EXEC_PERM:
-                        self.handle(efd, pid)
-                    elif mask & FAN_OPEN_PERM and self.canaries and self._is_canary(efd):
-                        self.handle_canary(efd, pid)
-                    elif mask & FAN_OPEN_PERM:
-                        self.handle_file(efd, pid)
-                    elif mask & (FAN_CLOSE_WRITE | FAN_MODIFY):
-                        self._script_closed(efd, pid, mask)   # B101: nadie espera respuesta
-                    else:
-                        self._respond(efd, True)   # cualquier otra cosa: permitir (nunca dejar a nadie esperando)
-                finally:
-                    os.close(efd)
-            if tracker is not None:
-                tracker.busy = False
         if self.authorship is not None and self.authorship.candidates:
             # B101: lo cerrado se confirma cuando la cola está leída hasta después de cerrarse (vacía ahora, o vaciada
             # por una lectura posterior a ese cierre)
@@ -2630,6 +2630,8 @@ ReadOnlyPaths=-/sys/module -/sys/power -/sys/firmware -/sys/firmware/efi/efivars
 ReadOnlyPaths=/sys/fs/cgroup
 InaccessiblePaths=-/proc/kallsyms -/proc/kcore
 ReadWritePaths=/var/lib/arx -/sys/fs/bpf
+# B101: one open descriptor for each script file it keeps marked (up to 512), well within this limit.
+LimitNOFILE=8192
 # What the gate holds (the secrets of the accounts' codes) is locked in memory: never written to swap.
 LimitMEMLOCK=infinity
 ProtectHome=read-only

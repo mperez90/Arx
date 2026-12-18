@@ -83,6 +83,26 @@ class P2ChangeRunAndRestore(t.TheServiceRunsIt):
         self.assertIsNone(self.runs())
 
 
+class SharedMappingStillOpen(t.TheServiceRunsIt):
+    """Revisión de los arreglos (R1, la prueba de concepto al revés): una escritura por un mapeo compartido no da
+    eventos hasta soltarlo; con el fichero abierto para escribir por otro, lo confirmado no cuenta."""
+
+    def test_with_someone_else_holding_it_open_for_writing_it_does_not_count(self):
+        good = "print('versión 2')\n"
+        self.deploy()
+        self.assertIsNotNone(self.runs())
+        opwrites.clear()
+        self.writer_open = True                     # su mapeo: abierto para escribir, sin ningún evento
+        self.put(self.script, PAYLOAD)
+        self.put(self.script, good)
+        self.assertIsNone(self.runs())
+        self.writer_open = False                    # aunque después lo suelte: quedó anulado
+        opwrites.clear()
+        self.assertIsNone(self.runs())
+        st = os.stat(self.script)
+        self.assertNotIn((st.st_dev, st.st_ino), self.t.inode_fds)
+
+
 class TheLowOnes(t._Tracked):
     def test_writes_of_the_session_itself_do_not_void_its_own_deployment(self):
         self.opens(t.OPERATOR)
@@ -122,6 +142,39 @@ class TheLowOnes(t._Tracked):
         with mock.patch.object(opwrites, "boot_now", lambda: b):
             self.deploy()
         self.assertEqual(self.authored()["account"], "ana")
+
+    def test_empty_when_opened_is_checked_again_with_the_mark_in_place(self):
+        self.modes[t.OPERATOR] = "write"            # sin O_TRUNC: solo cuenta si estaba vacío
+        efd = os.open(self.script, os.O_RDONLY)
+        try:
+            empty_then = types.SimpleNamespace(st_mode=os.fstat(efd).st_mode, st_dev=os.fstat(efd).st_dev,
+                                               st_ino=os.fstat(efd).st_ino, st_size=0)
+            self.t.on_open(efd, t.OPERATOR, self.now, self.proc, st=empty_then)   # ya no lo está al marcarlo
+        finally:
+            os.close(efd)
+        self.assertEqual(self.t.pending, {})
+        self.assertEqual(self.t.inode_fds, {})
+
+    def test_the_marks_stay_within_the_limit_of_descriptors(self):
+        import resource
+        with mock.patch.object(resource, "getrlimit", lambda what: (300, 4096)):
+            self.assertEqual(opwrites.fd_cap(), 44)
+        self.assertIn("LimitNOFILE=8192", gate.unit_text("/usr/bin/arx"))
+
+    def test_busy_is_cleared_even_if_something_escapes_the_batch(self):
+        import struct
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        ev = struct.pack("=IBBHQii", 24, gate.FANOTIFY_METADATA_VERSION, 0, 24, gate.FAN_MODIFY, 987654, 4242)
+        os.write(w, ev)
+        g = gate.Gate.__new__(gate.Gate)
+        g.fd, g.dirwatch_fd, g.bait_fd, g.wake_fd, g.pid = r, -1, -1, -1, os.getpid()
+        g.counts, g.pending_since, g.readers, g.stopped_pids = __import__("collections").Counter(), 0.0, {}, set()
+        g.authorship = types.SimpleNamespace(busy=False, candidates={}, on_close=lambda *a, **k: None)
+        with self.assertRaises(OSError):         # el descriptor del evento no existe: os.close falla
+            g.loop_once()
+        self.assertFalse(g.authorship.busy)
 
     def test_the_watchdog_sees_what_a_close_reads(self):
         g = gate.Gate.__new__(gate.Gate)

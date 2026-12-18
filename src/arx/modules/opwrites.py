@@ -272,6 +272,19 @@ def mode_of(kind: str, flags: int) -> str:
     return "write" if (flags & O_ACCMODE) in (1, 2) else "read"
 
 
+def fd_cap() -> int:
+    """Cuántos inodos puede tener marcados el gate: PENDING_MAX + AUTHORED_MAX, y nunca más de lo que deja su
+    RLIMIT_NOFILE con margen (LimitNOFILE de arx-gate.service) para lo demás."""
+    try:
+        import resource
+        soft = resource.getrlimit(resource.RLIMIT_NOFILE)[0]
+    except (ImportError, OSError, ValueError):
+        soft = 1024
+    if soft == getattr(__import__("resource"), "RLIM_INFINITY", -1) or soft < 0:
+        soft = 1 << 20
+    return max(0, min(PENDING_MAX + AUTHORED_MAX, soft - 256))
+
+
 def boot_now() -> float:
     """El reloj de las ventanas: desde el arranque, sin saltos de la hora del sistema (CLOCK_BOOTTIME)."""
     clock = getattr(time, "CLOCK_BOOTTIME", None)
@@ -417,7 +430,7 @@ class Tracker:
     def _mark_inode(self, efd: int, key: tuple[int, int]) -> bool:
         if key in self.inode_fds:
             return True
-        if len(self.inode_fds) >= PENDING_MAX + AUTHORED_MAX:   # los descriptores del gate, acotados (LimitNOFILE)
+        if len(self.inode_fds) >= fd_cap():   # los descriptores del gate, acotados por su límite real
             return False
         try:
             fd2 = os.dup(efd)
@@ -505,9 +518,20 @@ class Tracker:
             if pk in self.pending:   # el mismo proceso lo abre dos veces para escribir: no se sabe cuál cierra cuándo
                 self.pending[pk]["contested"] = True
                 return
+            newly = key not in self.inode_fds
             if len(self.pending) >= PENDING_MAX or not self._mark_inode(efd, key):
                 self.counts["pending_skipped"] += 1
                 return
+            if mode != "replace":   # R2: vacío también con la marca ya puesta (nadie escribió entre medias sin verse)
+                try:
+                    empty = os.fstat(efd).st_size == 0
+                except OSError:
+                    empty = False
+                if not empty:
+                    if newly:
+                        self._unmark_inode(key)
+                    self.counts["pending_skipped"] += 1
+                    return
             self.pending[pk] = {"account": win["account"], "loginuid": ident[0], "ses": ident[1],
                                 "since": win["since"], "opened": now, "contested": False}
             self.counts["pending"] += 1
@@ -579,6 +603,15 @@ class Tracker:
             rec = self.authored.get(key)
             if rec is None or not 0 <= now - rec["at"] <= KEEP_S:
                 return None
+            # R1: una escritura por un mapeo compartido no da eventos hasta soltarlo. Una lease de lectura sobre el
+            # inodo solo se concede si nadie lo tiene abierto para escribir (ni mapeado con escritura): si no se
+            # concede, no cuenta y queda anulado
+            fd2 = self.inode_fds.get(key)
+            if fd2 is None or not _lease(fd2, True):
+                self.counts["writer_open"] += 1
+                self._taint(key)
+                return None
+            _lease(fd2, False)
             return dict(rec)
 
     def settled(self) -> bool:
