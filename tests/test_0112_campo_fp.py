@@ -196,11 +196,17 @@ class B110_TheSelfCheckUsesTheHostsPackageTool(unittest.TestCase):
         self.assertEqual((self.kw["env"]["LC_ALL"], self.kw["env"]["LANG"]), ("C", "C"))   # rpm traduce «missing»
 
     def test_an_rpm_host_with_a_bdb_or_ndb_database_says_rpm(self):
-        from arx.modules import pkgdb
-        which = {"rpm": "/usr/bin/rpm"}
-        with mock.patch.object(pkgdb, "backend", return_value="none"), \
-                mock.patch.object(self.s.shutil, "which", lambda n: which.get(n)):
-            self.assertEqual(self.s.host_pkg_kind(), "rpm")
+        from arx.modules import pkgdb, rpmdb
+        d = tempfile.mkdtemp(dir=_TMP)
+        with mock.patch.object(pkgdb, "backend", return_value="none"), mock.patch.object(rpmdb, "DB_DIRS", (d,)):
+            self.assertEqual(self.s.host_pkg_kind(), "dpkg")          # sin ninguna base: lo de siempre
+            for name in ("Packages", "Packages.db"):
+                with open(os.path.join(d, name), "wb"):
+                    pass
+                self.assertEqual(self.s.host_pkg_kind(), "rpm", name)
+                os.unlink(os.path.join(d, name))
+            with open(os.path.join(d, "Packages"), "wb"):
+                pass
             (f,) = self.check(exc=self.m.MaintenanceUnavailable("no scope"))
         self.assertEqual(self.runs[0][:2], ["rpm", "-V"])
         self.assertNotIn("dpkg", f["detail"] + f["why"])

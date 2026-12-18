@@ -745,13 +745,19 @@ def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
     return findings
 
 
+RPM_OTHER_DBS = ("Packages", "Packages.db")   # la base de rpm en BDB (EL8 y anteriores) o en ndb (openSUSE)
+
+
 def host_pkg_kind() -> str:
-    """«rpm» o «dpkg»: el sistema de paquetes del host. Un rpm con base BDB o ndb (pkgdb no la lee: «none») sigue siendo
-    un host rpm."""
+    """«rpm» o «dpkg»: el sistema de paquetes del host. Un rpm con base BDB o ndb (pkgdb solo lee la de sqlite: «none»)
+    sigue siendo un host rpm."""
     backend = pkgdb.backend()
-    if backend == "none" and shutil.which("rpm") and not shutil.which("dpkg"):
+    if backend in ("rpm", "dpkg"):
+        return backend
+    from arx.modules import rpmdb
+    if any(os.path.isfile(os.path.join(d, n)) for d in rpmdb.DB_DIRS for n in RPM_OTHER_DBS):
         return "rpm"
-    return "rpm" if backend == "rpm" else "dpkg"
+    return "dpkg"
 
 
 # La salida de `rpm -V`: nueve marcas (S M 5 D L U G T P, «.» igual, «?» no se pudo mirar) o «missing», el atributo
