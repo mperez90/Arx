@@ -9,17 +9,20 @@ Quién lo escribió lo dice el kernel, en el momento de abrirlo. Mientras hay un
 (las de sus programas y scripts en ExecStart y su WorkingDirectory, y /usr/local/bin y /usr/local/sbin). Con el proceso
 retenido en esa apertura, lee su loginuid y su sesión de auditoría (/proc/<pid>/loginuid y /sessionid, con un pidfd
 que asegura que siguen siendo de ese proceso) y la apertura que está pidiendo (/proc/<pid>/syscall y la ruta que nombra:
-para escribir y en ese mismo inodo). Si es la sesión que abrió la ventana, ese inodo queda pendiente de su cierre y se
-marca para ver cualquier otro cierre tras escribir en él.
+para escribirlo entero, en ese mismo inodo: con O_TRUNC, creat, o un fichero vacío al abrirlo). Si es la sesión que
+abrió la ventana, ese inodo queda pendiente de su cierre y se marca para ver cualquier otra escritura en él
+(FAN_CLOSE_WRITE y FAN_MODIFY).
 
-El cierre tras escribir (FAN_CLOSE_WRITE) de ese mismo proceso lo confirma si nadie más lo tiene abierto para escribir
-(una lease de lectura del kernel, que solo se concede así) y nadie más lo cerró tras escribir entretanto: se guarda su
-contenido (sha256 y tamaño) por (dispositivo, inodo), una vez leída la cola de eventos hasta ese momento. Un temporal
-renombrado encima (rsync, `sed -i`, un `install`) conserva el inodo y su contenido: cuenta igual. Otro inodo no.
+El cierre tras escribir de ese mismo proceso lo confirma si nadie más lo tiene abierto para escribir (una lease de
+lectura del kernel, que solo se concede así) y nadie más escribió en él entretanto: se guarda su contenido (sha256 y
+tamaño) por (dispositivo, inodo), una vez leída la cola de eventos hasta ese momento. Un temporal renombrado encima
+(rsync, `sed -i`, un `install`) conserva el inodo y su contenido: cuenta igual. Otro inodo no. Lo confirmado sigue
+marcado mientras cuenta: una escritura de cualquier otro proceso lo anula, aunque el contenido vuelva a ser el mismo.
 
-Cuando un servicio va a ejecutar un script recién escrito, el guardián pregunta al gate por ese inodo y lee el contenido
-que hay ahora: cuenta como de esa cuenta si es el mismo inodo, con el mismo contenido. Sin ventana, otra sesión, una
-ventana ya cerrada, otro contenido u otro inodo: se para como siempre.
+Cuando un servicio va a ejecutar un script recién escrito, el guardián pregunta al gate por ese inodo (el gate contesta
+con su cola leída y atendida hasta ese momento) y lee el contenido que hay ahora: cuenta como de esa cuenta si es el
+mismo inodo, con el mismo contenido. Sin ventana, otra sesión, una ventana ya cerrada, otro contenido u otro inodo: se
+para como siempre. Las ventanas se miden con el reloj desde el arranque.
 """
 from __future__ import annotations
 
@@ -29,12 +32,13 @@ import fcntl
 import hashlib
 import os
 import re
+import select
 import stat as statmod
 import threading
 import time
 
 KEEP_S = 900 + 60       # lo confirmado cuenta lo que dura «recién escrito» (execwatch.FRESH_SCRIPT_S) y un margen
-AUTHORED_MAX = 1024
+AUTHORED_MAX = 256       # cada inodo confirmado lleva su marca (un descriptor en el gate) mientras cuenta
 PENDING_MAX = 256
 HASH_MAX_BYTES = 8 * 1024 * 1024   # un script; lo que pase de aquí no es un script que lea un intérprete
 OPEN_BUDGET_S = 0.05    # lo que puede retener el gate una apertura para anotarla; pasado, se permite sin anotarla
@@ -48,6 +52,8 @@ UNSET = 4294967295      # loginuid y sessionid sin asignar (un proceso que no vi
 
 FAN_MARK_ADD, FAN_MARK_REMOVE, FAN_MARK_ONLYDIR = 0x1, 0x2, 0x8
 FAN_OPEN_PERM, FAN_CLOSE_WRITE, FAN_EVENT_ON_CHILD = 0x00010000, 0x00000008, 0x08000000
+FAN_MODIFY = 0x00000002
+INODE_MASK = FAN_CLOSE_WRITE | FAN_MODIFY   # lo pendiente y lo confirmado: cualquier escritura de otro lo anula
 DIR_MASK = FAN_OPEN_PERM | FAN_EVENT_ON_CHILD
 F_SETLEASE = getattr(fcntl, "F_SETLEASE", 1024)
 O_ACCMODE, O_TRUNC = 0o3, 0o1000
@@ -220,8 +226,8 @@ def _resolves_to(pid: int, dirfd: int | None, name: str, key: tuple[int, int], p
 
 def open_mode(pid: int, key: tuple[int, int], proc: str = "/proc", calls: dict | None = None,
               settle_s: float = SETTLE_S) -> str | None:
-    """«write» si el proceso, retenido en esta apertura, está pidiendo abrir ese inodo para escribir (o truncarlo);
-    «read» si lo pide solo para leer; None si no se puede saber con exactitud (ningún hilo, o más de uno, abriendo ese
+    """mode_of de la apertura que el proceso, retenido, está pidiendo sobre ese inodo; None si no se puede saber con
+    exactitud (ningún hilo, o más de uno, abriendo ese
     mismo inodo, o una llamada que no nombra una ruta)."""
     calls = _calls() if calls is None else calls
     if not calls:
@@ -254,9 +260,22 @@ def _open_modes(pid: int, key: tuple[int, int], proc: str, calls: dict) -> tuple
         name = _mem_string(pid, int(tid), sc[1 + path_i], proc)
         if not name or not _resolves_to(pid, sc[1 + dir_i] if dir_i is not None else None, name, key, proc):
             continue
-        flags = sc[1 + flags_i] if flags_i is not None else 0
-        modes.append("write" if kind == "creat" or (flags & O_ACCMODE) in (1, 2) or flags & O_TRUNC else "read")
+        modes.append(mode_of(kind, sc[1 + flags_i] if flags_i is not None else 0))
     return modes, running
+
+
+def mode_of(kind: str, flags: int) -> str:
+    """«replace»: la apertura deja el contenido entero en manos de quien abre (creat, o para escribir con O_TRUNC);
+    «write»: para escribir sin vaciarlo (añadir, escribir en el sitio, touch); «read»."""
+    if kind == "creat" or ((flags & O_ACCMODE) in (1, 2) and flags & O_TRUNC):
+        return "replace"
+    return "write" if (flags & O_ACCMODE) in (1, 2) else "read"
+
+
+def boot_now() -> float:
+    """El reloj de las ventanas: desde el arranque, sin saltos de la hora del sistema (CLOCK_BOOTTIME)."""
+    clock = getattr(time, "CLOCK_BOOTTIME", None)
+    return time.clock_gettime(clock) if clock is not None else time.monotonic()
 
 
 def plainly_reading(pid: int, proc: str = "/proc", calls: dict | None = None) -> bool:
@@ -347,12 +366,17 @@ class Tracker:
         self.authored: collections.OrderedDict = collections.OrderedDict()   # (dev, ino) → lo confirmado
         self.not_session: dict[int, float] = {}   # pid → cuándo se vio que no es la sesión de ninguna ventana abierta
         self.unmarked_at = 0.0
+        self.busy = False          # el bucle del gate tiene eventos leídos sin atender
         self.counts = collections.Counter()
 
     # las ventanas, de la autoprotección (mismo proceso)
     def windows(self, now: float) -> list[dict]:
+        """Las abiertas ahora, por su reloj desde el arranque (b_since, b_until) si lo traen."""
         ws = list(getattr(self.keeper, "windows", None) or []) if self.keeper is not None else []
-        return [w for w in ws if isinstance(w, dict) and w.get("since", 0) <= now < w.get("until", 0)]
+        nb = boot_now()
+        return [w for w in ws if isinstance(w, dict) and (
+            w["b_since"] <= nb < w["b_until"] if isinstance(w.get("b_until"), (int, float))
+            and isinstance(w.get("b_since"), (int, float)) else w.get("since", 0) <= now < w.get("until", 0))]
 
     def _window_of(self, ident, now: float) -> dict | None:
         return next((w for w in self.windows(now) if (w.get("loginuid"), w.get("ses")) == tuple(ident)), None)
@@ -388,26 +412,29 @@ class Tracker:
                     self._drop_pending(pk)
             for key in [k for k, r in self.authored.items() if not 0 <= now - r["at"] <= KEEP_S]:
                 self.authored.pop(key, None)
+                self._unmark_inode(key)
 
     def _mark_inode(self, efd: int, key: tuple[int, int]) -> bool:
         if key in self.inode_fds:
             return True
+        if len(self.inode_fds) >= PENDING_MAX + AUTHORED_MAX:   # los descriptores del gate, acotados (LimitNOFILE)
+            return False
         try:
             fd2 = os.dup(efd)
         except OSError:
             return False
-        if self.libc.fanotify_mark(self.fd, FAN_MARK_ADD, FAN_CLOSE_WRITE, fd2, None) != 0:
+        if self.libc.fanotify_mark(self.fd, FAN_MARK_ADD, INODE_MASK, fd2, None) != 0:
             os.close(fd2)
             return False
         self.inode_fds[key] = fd2
         return True
 
     def _unmark_inode(self, key: tuple[int, int]) -> None:
-        if any(k[1:] == key for k in self.pending) or key in self.candidates:
-            return
+        if any(k[1:] == key for k in self.pending) or key in self.candidates or key in self.authored:
+            return   # revisión global (B101-2): lo confirmado sigue vigilado mientras cuenta
         fd2 = self.inode_fds.pop(key, None)
         if fd2 is not None:
-            self.libc.fanotify_mark(self.fd, FAN_MARK_REMOVE, FAN_CLOSE_WRITE, fd2, None)
+            self.libc.fanotify_mark(self.fd, FAN_MARK_REMOVE, INODE_MASK, fd2, None)
             os.close(fd2)
 
     def _drop_pending(self, pk: tuple[int, int, int]) -> None:
@@ -415,7 +442,8 @@ class Tracker:
         self._unmark_inode(pk[1:])
 
     def _taint(self, key: tuple[int, int]) -> None:
-        """Otro proceso cerró ese inodo tras escribir: nada de lo pendiente ni de lo confirmado en él cuenta."""
+        """Otro proceso escribió en ese inodo: nada de lo pendiente ni de lo confirmado en él cuenta, aunque el contenido
+        vuelva a ser el de antes."""
         for pk in [k for k in self.pending if k[1:] == key]:
             self.pending.pop(pk, None)
         self.candidates.pop(key, None)
@@ -429,6 +457,7 @@ class Tracker:
             self.pending.clear()
             self.candidates.clear()
             self.authored.clear()
+            self.busy = False
             for key in list(self.inode_fds):
                 self._unmark_inode(key)
             self.counts["cleared"] += 1
@@ -466,7 +495,10 @@ class Tracker:
         finally:
             alive = _still_there(pidfd)
         win = self._window_of(ident, now)
-        if not alive or again != ident or mode != "write" or win is None or time.monotonic() - t0 > OPEN_BUDGET_S:
+        # revisión global (B101-1): solo una apertura que deja el contenido entero en manos de la sesión (O_TRUNC,
+        # creat, o un fichero vacío al abrirlo); abrir para añadir o escribir en el sitio confirmaría lo que ya había
+        whole = mode == "replace" or (mode == "write" and st.st_size == 0)
+        if not alive or again != ident or not whole or win is None or time.monotonic() - t0 > OPEN_BUDGET_S:
             return
         with self.lock:
             pk = (pid, *key)
@@ -480,8 +512,8 @@ class Tracker:
                                 "since": win["since"], "opened": now, "contested": False}
             self.counts["pending"] += 1
 
-    def on_close(self, efd: int, pid: int, now: float | None = None) -> None:
-        """Un cierre tras escribir de un inodo marcado."""
+    def on_close(self, efd: int, pid: int, now: float | None = None, mask: int = FAN_CLOSE_WRITE) -> None:
+        """Un cierre tras escribir (o una escritura, FAN_MODIFY) de un inodo marcado."""
         now = time.time() if now is None else now
         with self.lock:
             if not self.inode_fds:
@@ -493,6 +525,10 @@ class Tracker:
             key = (st.st_dev, st.st_ino)
             if key not in self.inode_fds:
                 return
+            if not mask & FAN_CLOSE_WRITE:   # una escritura: de quien lo abrió en la sesión, sigue; de otro, lo anula
+                if (pid, *key) not in self.pending:
+                    self._taint(key)
+                return
             p = self.pending.pop((pid, *key), None)
             if p is None:
                 self._taint(key)
@@ -503,6 +539,7 @@ class Tracker:
                 snap = _snapshot(efd, st.st_size)
             if snap is None:
                 self.counts["not_confirmed"] += 1
+                self.authored.pop(key, None)   # escrito otra vez y sin confirmar: lo de antes ya no es lo que hay
                 self._unmark_inode(key)
                 return
             self.candidates[key] = {"account": win["account"], "loginuid": p["loginuid"], "ses": p["ses"],
@@ -521,9 +558,9 @@ class Tracker:
                 self.authored.pop(key, None)
                 self.authored[key] = rec
                 while len(self.authored) > AUTHORED_MAX:
-                    self.authored.popitem(last=False)
+                    old, _rec = self.authored.popitem(last=False)
+                    self._unmark_inode(old)
                 self.counts["authored"] += 1
-                self._unmark_inode(key)
 
     # la pregunta del guardián (hilo de la autoprotección)
     def lookup(self, dev, ino, now: float | None = None) -> dict | None:
@@ -531,14 +568,27 @@ class Tracker:
             return None
         key = (dev, ino)
         deadline = time.monotonic() + CANDIDATE_WAIT_S
-        while key in self.candidates and time.monotonic() < deadline:
-            time.sleep(0.005)
+        # revisión global (B101-2): se contesta con la cola del gate leída y atendida hasta ahora (una escritura de otro
+        # en ese inodo, justo antes del exec, ya lo anuló); si no da tiempo, no cuenta
+        while key in self.candidates or not self.settled():
+            if time.monotonic() >= deadline:
+                return None
+            time.sleep(0.002)
         now = time.time() if now is None else now
         with self.lock:
             rec = self.authored.get(key)
             if rec is None or not 0 <= now - rec["at"] <= KEEP_S:
                 return None
             return dict(rec)
+
+    def settled(self) -> bool:
+        """¿Todo lo que el núcleo encoló hasta ahora está leído y atendido? La cola vacía y, después, ningún lote a
+        medias (el bucle marca `busy` antes de leer y lo quita al acabar el lote)."""
+        try:
+            pending_events = self.fd >= 0 and bool(select.select([self.fd], [], [], 0)[0])
+        except (OSError, ValueError):
+            pending_events = False
+        return not pending_events and not self.busy
 
     def status(self) -> dict:
         with self.lock:

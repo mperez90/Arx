@@ -73,6 +73,7 @@ FAN_MARK_FLUSH, FAN_MARK_MOUNT = 0x80, 0x10
 FAN_ACCESS_PERM = 0x00020000
 PERM_EVENTS = FAN_OPEN_PERM | FAN_ACCESS_PERM | FAN_OPEN_EXEC_PERM
 FAN_CLOSE_WRITE = 0x00000008
+FAN_MODIFY = 0x00000002
 BAIT_WATCH_S = 600.0       # lo que se vigila la carpeta de un cebo leído (= ransomware.BAIT_MEMORY_S)
 BAIT_READERS_MAX = 256
 FAN_MARK_FILESYSTEM_ADD = 0x1 | 0x100
@@ -1298,15 +1299,19 @@ class Gate:
             self.files.append(rec)
             self.written.set()
 
-    def _script_closed(self, efd: int, pid: int) -> None:
-        """B101: un script de servicio cerrado tras escribir (una notificación: nadie espera respuesta)."""
+    def _script_closed(self, efd: int, pid: int, mask: int = FAN_CLOSE_WRITE) -> None:
+        """B101: un script de servicio escrito o cerrado tras escribir (una notificación: nadie espera respuesta). Lo que
+        lee corre en el hilo que contesta los permisos: el vigía lo mira como a cualquier decisión."""
         if self.authorship is None:
             return
+        self.pending_since = time.monotonic()
         try:
-            self.authorship.on_close(efd, pid)
+            self.authorship.on_close(efd, pid, mask=mask)
         except Exception as _err:  # noqa: BLE001 - un evento raro no para el gate
             vitals.swallowed("gate.Gate._script_closed", _err)
             self.counts["errors"] += 1
+        finally:
+            self.pending_since = 0.0
 
     def _is_canary(self, efd: int) -> bool:
         try:
@@ -1531,11 +1536,16 @@ class Gate:
                     with selfprofile.section(f"gate.wake.{name}"):
                         pass
         drained_at = None
+        tracker = self.authorship
         if self.fd in r:
             read_at = time.monotonic()
+            if tracker is not None:
+                tracker.busy = True   # B101: eventos leídos sin atender (opwrites.Tracker.settled)
             try:
                 data = os.read(self.fd, 64 * 1024)
             except OSError as e:
+                if tracker is not None:
+                    tracker.busy = False
                 if e.errno in (errno.EAGAIN, errno.EINTR):
                     return
                 raise
@@ -1559,12 +1569,14 @@ class Gate:
                         self.handle_canary(efd, pid)
                     elif mask & FAN_OPEN_PERM:
                         self.handle_file(efd, pid)
-                    elif mask & FAN_CLOSE_WRITE:
-                        self._script_closed(efd, pid)   # B101: nadie espera respuesta
+                    elif mask & (FAN_CLOSE_WRITE | FAN_MODIFY):
+                        self._script_closed(efd, pid, mask)   # B101: nadie espera respuesta
                     else:
                         self._respond(efd, True)   # cualquier otra cosa: permitir (nunca dejar a nadie esperando)
                 finally:
                     os.close(efd)
+            if tracker is not None:
+                tracker.busy = False
         if self.authorship is not None and self.authorship.candidates:
             # B101: lo cerrado se confirma cuando la cola está leída hasta después de cerrarse (vacía ahora, o vaciada
             # por una lectura posterior a ese cierre)

@@ -1689,10 +1689,12 @@ sudo arx protect lock                    # cierra la ventana al terminar (o deja
   retiene un instante cada apertura en esas carpetas y lee el inicio de sesión y la sesión del proceso que abre el
   fichero para escribir. Cuando ese proceso lo cierra, el gate guarda el fichero y su contenido. Quién abrió la ventana,
   y desde qué sesión, también lo guarda el gate. Las dos cosas tienen que coincidir.
-- Copiar a un temporal y renombrarlo encima (`rsync`, `sed -i`, `install`) cuenta igual: el fichero renombrado es el
-  que escribió tu sesión.
-- Cuando el servicio ejecuta el script, Arx comprueba que es el mismo fichero, con el mismo contenido. Un fichero
-  escrito desde otra sesión, con la ventana ya cerrada, o cambiado después por otro se para como siempre.
+- Tu sesión escribe el fichero entero: una copia (`cp`, `install`), una redirección (`>`) o un temporal renombrado
+  encima (`rsync`, `sed -i`), que cuenta igual porque el fichero renombrado es el que escribió tu sesión. Añadir al
+  final de un fichero o hacerle `touch` no lo hace tuyo.
+- Cuando el servicio ejecuta el script, Arx comprueba que es el mismo fichero, con el mismo contenido, y que nadie más
+  ha escrito en él desde entonces. Un fichero escrito desde otra sesión, con la ventana ya cerrada, o cambiado después
+  por otro se para como siempre.
 - Si Arx paró tu despliegue, el aviso lo dice en una línea: `sudo arx accept <id>` con tu cuenta le devuelve el
   servicio, y desde entonces ese servicio puede ejecutar scripts así.
 

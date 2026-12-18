@@ -2985,6 +2985,27 @@ class Keeper:
 
     def _handle(self, c: socket.socket) -> None:
         pid = _peer_pid(c)
+        # revisión global (B101-5): el proceso que conectó, fijado al aceptar (SO_PEERPIDFD o un pidfd ya): lo que se
+        # lea de él después (su sesión, tras comprobar sus credenciales) es suyo o no se lee
+        if getattr(self, "_tl", None) is None:
+            self._tl = threading.local()
+        pidfd = _peer_pidfd(c, pid)
+        self._tl.peer = (pid, pidfd)
+        try:
+            self._handle_request(c, pid)
+        finally:
+            self._tl.peer = None
+            if pidfd is not None:
+                try:
+                    os.close(pidfd)
+                except OSError:
+                    pass
+
+    def _peer_pidfd_of(self, pid):
+        peer = getattr(getattr(self, "_tl", None), "peer", None)
+        return peer[1] if peer and peer[0] == pid else None
+
+    def _handle_request(self, c: socket.socket, pid) -> None:
         # gatefix (revisión): sin copiar lo leído en cada trozo (bytearray) y con un plazo para TODA la petición, no
         # por trozo: un cliente que manda un byte cada 4 s no retiene el hilo del socket del gate. Revisión de gatefix
         # (1): 16 KiB para todos (una firma SSHSIG armada cabe de sobra) y REQUEST_MAX solo para el guardián verificado
@@ -3930,13 +3951,19 @@ class Keeper:
         self.last_window = until or time.time()
         # B101: quién la abrió, de lo que el kernel dice del proceso que lo pidió (su loginuid y su sesión de
         # auditoría); cerrarla (o abrir otra) acaba la anterior ahora
-        now = time.time()
+        from arx.modules import opwrites
+        now, nb = time.time(), opwrites.boot_now()
         for w in self.windows:
             w["until"] = min(w["until"], now)
-        ident = _session_of(pid) if account and until > now else None
+            if isinstance(w.get("b_until"), (int, float)):
+                w["b_until"] = min(w["b_until"], nb)
+        ident = _session_of(pid, self._peer_pidfd_of(pid) if hasattr(self, "_peer_pidfd_of") else None) \
+            if account and until > now else None
         if ident:
+            # revisión global (B101-6): también por el reloj desde el arranque (b_*), que no salta con la hora
             self.windows = (self.windows + [{"account": account, "loginuid": ident[0], "ses": ident[1], "since": now,
-                                             "until": until}])[-WINDOWS_KEPT:]
+                                             "until": until, "b_since": nb,
+                                             "b_until": nb + max(0.0, until - now)}])[-WINDOWS_KEPT:]
         if (hook := getattr(self, "on_window", None)) is not None:
             try:
                 hook()   # el gate marca (o deja de marcar) antes de que la ventana se dé por abierta (o cerrada)
@@ -4055,12 +4082,40 @@ def _peer_pid(c: socket.socket) -> int | None:
 WINDOWS_KEPT = 16          # B101: las ventanas de cuenta que se recuerdan, con su sesión
 
 
-def _session_of(pid) -> tuple[int, int] | None:
-    """(loginuid, sessionid) de quien pide la ventana, del kernel (opwrites.audit_ids), comprobado con un pidfd: lo
-    leído es de ese proceso. None si no viene de un inicio de sesión."""
+def _peer_pidfd(c: socket.socket, pid) -> int | None:
+    """Un pidfd del proceso al otro lado del socket: SO_PEERPIDFD (el de connect, núcleo ≥ 6.5) o, si no, pidfd_open del
+    pid de SO_PEERCRED al aceptar. None si no se puede."""
+    try:
+        fd = c.getsockopt(socket.SOL_SOCKET, SO_PEERPIDFD)
+        if isinstance(fd, int) and fd >= 0:
+            return fd
+    except (OSError, ValueError):
+        pass
     if not isinstance(pid, int) or pid <= 0:
         return None
     from arx.modules import opwrites
+    fd = opwrites._pidfd(pid)
+    return fd if isinstance(fd, int) and fd >= 0 else None
+
+
+SO_PEERPIDFD = 77
+
+
+def _session_of(pid, pidfd: int | None = None) -> tuple[int, int] | None:
+    """(loginuid, sessionid) de quien pide la ventana, del kernel (opwrites.audit_ids), comprobado con un pidfd: lo
+    leído es de ese proceso. Con `pidfd` (el de la conexión, tomado al aceptarla), ese; si no, uno ahora. None si no
+    viene de un inicio de sesión."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    from arx.modules import opwrites
+    if pidfd is not None:
+        ident = opwrites.audit_ids(pid)
+        try:
+            import signal as _signal
+            _signal.pidfd_send_signal(pidfd, 0)
+        except (OSError, AttributeError):
+            return None
+        return ident
     pidfd = opwrites._pidfd(pid)
     if pidfd is None:
         return None

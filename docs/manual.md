@@ -1675,10 +1675,12 @@ sudo arx protect lock                    # close the window when you are done (o
   every opening in those directories for an instant and reads the login and the session of the process that opens
   the file for writing. When that process closes the file, the gate keeps the file and its content. Who opened the
   window, and from which session, is held by the gate too. Both have to match.
-- Copying to a temporary file and renaming it into place (`rsync`, `sed -i`, `install`) counts the same: the renamed
-  file is the one your session wrote.
-- When the service runs the script, Arx checks that it is the same file, with the same content. A file written from
-  another session, after the window closed, or changed afterwards by anyone else is stopped as usual.
+- Your session writes the whole file: a copy (`cp`, `install`), a redirection (`>`), or a temporary file renamed into
+  place (`rsync`, `sed -i`), which counts the same because the renamed file is the one your session wrote. Appending to
+  a file or touching it does not make it yours.
+- When the service runs the script, Arx checks that it is the same file, with the same content, and that nobody else
+  wrote to it since. A file written from another session, after the window closed, or changed afterwards by anyone
+  else is stopped as usual.
 - If Arx stopped your deployment, the alert says so in one line: `sudo arx accept <id>` with your account gives the
   service back, and from then on that service may run scripts that way.
 

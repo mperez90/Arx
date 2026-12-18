@@ -62,7 +62,7 @@ class _Tracked(unittest.TestCase):
         self.keeper = types.SimpleNamespace(windows=[{"account": "ana", "loginuid": 1000, "ses": 7,
                                                       "since": self.now - 10, "until": self.now + 300}])
         self.libc = FakeLibc()
-        self.t = opwrites.Tracker(99, self.libc, own_pid=1)
+        self.t = opwrites.Tracker(-1, self.libc, own_pid=1)   # sin cola de verdad
         self.t.keeper = self.keeper
         fake_proc(self.proc, OPERATOR, 1000, 7)        # la sesión que abrió la ventana
         fake_proc(self.proc, OTHER_SESSION, 1000, 9)   # la misma persona, otra sesión
@@ -71,9 +71,9 @@ class _Tracked(unittest.TestCase):
         self.modes: dict[int, str | None] = {}
         self.writer_open = False          # alguien más lo tiene abierto para escribir (la lease no se concede)
         for obj, name, value in (
-                (opwrites, "open_mode", lambda pid, key, proc="/proc": self.modes.get(pid, "write")),
+                (opwrites, "open_mode", lambda pid, key, proc="/proc": self.modes.get(pid, "replace")),
                 (opwrites, "_pidfd", lambda pid: -1),
-                (opwrites, "plainly_reading", lambda pid, proc="/proc": self.modes.get(pid, "write") == "read"),
+                (opwrites, "plainly_reading", lambda pid, proc="/proc": self.modes.get(pid, "replace") == "read"),
                 (opwrites, "_lease", lambda fd, on: not (on and self.writer_open))):
             p = mock.patch.object(obj, name, value)
             p.start()
@@ -118,7 +118,9 @@ class TheGateSeesWhoWrites(_Tracked):
         with open(self.script, "rb") as f:
             self.assertEqual(rec["sha256"], hashlib.sha256(f.read()).hexdigest())
         self.assertEqual(rec["size"], os.path.getsize(self.script))
-        self.assertEqual(self.libc.removed_inodes()[-1][1], opwrites.FAN_CLOSE_WRITE)   # confirmado: sin su marca
+        st = os.stat(self.script)
+        self.assertIn((st.st_dev, st.st_ino), self.t.inode_fds)   # confirmado: sigue vigilado mientras cuenta
+        self.assertEqual(self.libc.removed_inodes(), [])
 
     def test_without_a_window_it_does_not(self):
         self.keeper.windows = []
@@ -348,18 +350,19 @@ class OpenMode(unittest.TestCase):
     def mode(self):
         return opwrites.open_mode(4242, self.key, self.proc, calls=self.CALLS)
 
-    def test_open_for_writing_or_truncating_is_write(self):
-        for flags in (0o1, 0o2, 0o1101, 0o1000):
+    def test_open_for_writing_with_or_without_emptying_it(self):
+        for flags, want in ((0o1, "write"), (0o2, "write"), (0o1101, "replace"), (0o1002, "replace"),
+                            (0o2001, "write"), (0o1000, "read")):
             self.thread(4242, 257, 0xFFFFFFFFFFFFFF9C, self.ADDR, flags)
-            self.assertEqual(self.mode(), "write", oct(flags))
+            self.assertEqual(self.mode(), want, oct(flags))
 
     def test_open_for_reading_is_read(self):
         self.thread(4242, 257, 0xFFFFFFFFFFFFFF9C, self.ADDR, 0o0)
         self.assertEqual(self.mode(), "read")
 
-    def test_creat_is_write_and_a_relative_path_resolves_from_its_cwd(self):
+    def test_creat_replaces_and_a_relative_path_resolves_from_its_cwd(self):
         self.thread(4242, 85, self.ADDR, path="app/x.py")
-        self.assertEqual(self.mode(), "write")
+        self.assertEqual(self.mode(), "replace")
 
     def test_a_path_that_is_another_file_is_not_known(self):
         other = os.path.join(self.rootfs, "opt", "app", "y.py")
@@ -509,7 +512,7 @@ class TheGateKeepsWhoOpenedIt(unittest.TestCase):
     def test_an_account_window_records_its_session_and_closing_it_ends_it(self):
         k = self.keeper()
         until = time.time() + 300
-        with mock.patch.object(selfprotect, "_session_of", lambda pid: (1000, 7)), \
+        with mock.patch.object(selfprotect, "_session_of", lambda pid, pidfd=None: (1000, 7)), \
                 mock.patch.object(selfprotect.config, "load_config", lambda: {}):
             r = selfprotect.Keeper._unlock_until(k, until, 4242, "unlock", account="ana")
             self.assertTrue(r["session"])
@@ -521,7 +524,7 @@ class TheGateKeepsWhoOpenedIt(unittest.TestCase):
             r = selfprotect.Keeper._unlock_until(k, until, 4242, "unlock")   # la palabra, sin cuenta: no se anota
             self.assertFalse(r["session"])
             self.assertEqual(len(k.windows), 1)
-        with mock.patch.object(selfprotect, "_session_of", lambda pid: None), \
+        with mock.patch.object(selfprotect, "_session_of", lambda pid, pidfd=None: None), \
                 mock.patch.object(selfprotect.config, "load_config", lambda: {}):
             r = selfprotect.Keeper._unlock_until(k, until, 4242, "unlock", account="ana")   # sin sesión de inicio
             self.assertFalse(r["session"])
@@ -554,7 +557,7 @@ class TheGateAnswersByInode(_Gate):
     def test_unlocking_with_an_account_says_whether_it_took_the_session(self):
         self.start()
         for ident in ((1000, 7), None):
-            with mock.patch.object(selfprotect, "_session_of", lambda pid, ident=ident: ident):
+            with mock.patch.object(selfprotect, "_session_of", lambda pid, pidfd=None, ident=ident: ident):
                 creds = self.login("mperez", KEY, "maintain", "protect unlock", creds=True)
                 r = self.ask({"op": "unlock", **creds.gate})
             self.assertTrue(r["ok"])
