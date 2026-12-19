@@ -83,7 +83,7 @@ for name in ("latido", "política", "zonas"):
         if name == "latido":
             b.map_update(fd, struct.pack("<I", 0), struct.pack("<Q", 1 << 62))
         else:
-            b.map_delete(fd, next(iter(b.map_items(fd, 8 if name == "política" else 4, 4, 1)), b"\0" * 8))
+            b._elem(b.BPF_MAP_DELETE_ELEM, fd, next(iter(b.map_items(fd, 8 if name == "política" else 4, 4, 1)), b"\0" * 8))
         check(f"{name}: un descriptor de lectura no deja escribir ni borrar", False)
     except OSError as e:
         check(f"{name}: un descriptor de lectura no deja escribir ni borrar", True, e.strerror)

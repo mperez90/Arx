@@ -29,7 +29,7 @@ for name, fd, ks in (("latido", e.hb_fd, 4), ("política", e.protect_fd, 8), ("z
         if name == "latido":
             b.map_update(ro, struct.pack("<I", 0), struct.pack("<Q", 1 << 62))
         else:
-            b.map_delete(ro, next(iter(b.map_items(ro, ks, 4, 4))))
+            b._elem(b.BPF_MAP_DELETE_ELEM, ro, next(iter(b.map_items(ro, ks, 4, 4))))
         check(f"{name}: una llamada con el descriptor de lectura no escribe ni borra", False)
     except OSError as x:
         check(f"{name}: una llamada con el descriptor de lectura no escribe ni borra", True, x.strerror)
@@ -41,7 +41,9 @@ for name, fd, ks in (("latido", e.hb_fd, 4), ("política", e.protect_fd, 8), ("z
         os.close(pfd)
         check(f"{name}: un programa BPF no escribe a través de él", False, "el verificador lo aceptó")
     except OSError as x:
-        check(f"{name}: un programa BPF no escribe a través de él", True, (str(x).splitlines() or [""])[-1][-70:])
+        why = next((ln.strip() for ln in str(x).splitlines() if "forbidden" in ln or "read-only" in ln),
+                   (str(x).splitlines() or [""])[0][:70])
+        check(f"{name}: un programa BPF no escribe a través de él", True, why[:80])
     os.close(ro)
 # control: el mapa de lo negado (sin la bandera) sí lo escribiría un programa
 mid = b.map_info(e.denied_fd)["id"]

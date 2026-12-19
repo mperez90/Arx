@@ -80,6 +80,8 @@ check "el gate nuevo fijó su backend en el conjunto ($(ls -d /sys/fs/bpf/arx-se
 check "y el servicio sigue sin ejecutar desde /dev/shm" denied
 echo "  revisión G1/G2 (mapas del gate y «ids»):"
 check "lo de los mapas del gate y «ids»" python3 "$DIR/rdonly_check.py"
+echo "  revisión G1, la pieza del núcleo (un backend aparte, sin modguard que guarde sus ids):"
+check "un descriptor de lectura no escribe el latido ni vacía la política o las zonas" python3 "$DIR/rdonly_standalone.py"
 
 # 3. SIGKILL al gate
 acct protect unlock
