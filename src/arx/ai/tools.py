@@ -235,6 +235,12 @@ def file(args: dict, ctx: dict) -> list[tuple]:
     st = fsworker.stat(path, follow=False)
     if not st:
         return [(f"file[{path}].exists", False, "kernel")]
+    from arx import statefile
+    target = fsworker.stat(path) if stat.S_ISLNK(st["mode"]) else st
+    if target and statefile.kernel_guarded(target["dev"], target["ino"], target["mode"], target["uid"]):
+        # B111b: los secretos que el núcleo guarda para el gate; ni su huella (abrirlo sería un intento de leerlos)
+        return [(f"file[{path}]", "Arx's own secrets: only Arx's gate opens them, the kernel refuses everyone else",
+                 dos.META)]
     mode = st["mode"]
     facts = [(f"file[{path}].type", "link" if stat.S_ISLNK(mode) else "regular" if stat.S_ISREG(mode)
               else "other", "kernel"),

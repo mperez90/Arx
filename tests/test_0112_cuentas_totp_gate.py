@@ -512,6 +512,8 @@ class V0c8_TheGuardianHandsOver(_Held):
     def test_the_gate_down_with_the_file_there_is_critical(self):
         self.held_and_scrubbed()
         selfprotect._gate_seen["down"] = False
+        # B111a: callado más que un reinicio normal (antes, un reinicio de needrestart ya era «parado»)
+        selfprotect._gate_seen["silent_since"] = time.monotonic() - selfprotect.GATE_SILENT_GRACE_S - 1
         with mock.patch.object(bpflsm, "secret_sets", lambda root=None: []):
             f = selfprotect.gate_restart_findings(None)
         self.assertEqual(f[0]["sev"], "crit")

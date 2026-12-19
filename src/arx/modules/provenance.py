@@ -177,36 +177,43 @@ def verify_package(pkg: str, root: str | None = None) -> tuple[list[str], list[s
     """(ficheros cambiados, ficheros que faltan) del paquete, contra el `.md5sums` que guardó dpkg y sin lanzar nada.
 
     Es lo que `dpkg --verify` da por alerta (el md5 distinto y `missing`), sin el scope de systemd que cada llamada
-    abre. Rutas absolutas. None si no se puede PROBAR (sin `.md5sums`, una línea que dpkg no escribiría, un fichero
-    que no es regular o no se puede leer): quien lo usa tiene que recurrir a `dpkg --verify`, no darlo por limpio.
-    En un host rpm, contra los digests de la cabecera (como `rpm -V`, en proceso)."""
+    abre. Rutas absolutas. None si no se puede PROBAR (sin `.md5sums`, uno que no es el sellado, una línea que dpkg no
+    escribiría, un fichero que no es regular o no se puede leer): eso nunca es «limpio». En un host rpm, contra los
+    digests de la cabecera firmada (como `rpm -V`, en proceso). El porqué, en `verify_package_why`."""
+    return verify_package_why(pkg, root)[0]
+
+
+def verify_package_why(pkg: str, root: str | None = None) -> tuple[tuple[list[str], list[str]] | None, str | None]:
+    """(lo de `verify_package`, por qué no se pudo probar): None si se probó; «unverified» si el manifiesto o la cabecera
+    están pero no son lo verificado (un `.md5sums` que no es el que Arx selló, una cabecera sin firma comprobada: los
+    escribe root, y `dpkg --verify` o `rpm -V` leerían eso mismo); «unreadable» si la base no se pudo leer."""
     if pkgdb.backend() == "rpm":
         from arx.modules import rpmtrust
-        return rpmtrust.verify_package(pkg, root="" if not root or root == "/" else root.rstrip("/"))
+        return rpmtrust.verify_package_why(pkg, root="" if not root or root == "/" else root.rstrip("/"))
     root = root or PKG_ROOT
     try:
         sums = next(s for s in _md5sums_files(pkg) if os.path.isfile(s))
         if (root in ("/", PKG_ROOT)) and _sealed_manifest(pkg, sums) is False:
-            return None   # 0.1.2 (L3-1): un manifiesto que no es el sellado no prueba nada
+            return None, "unverified"   # 0.1.2 (L3-1): un manifiesto que no es el sellado no prueba nada
         with open(sums, encoding="utf-8", errors="replace") as f:
             lines = f.read().splitlines()
     except (StopIteration, OSError):
-        return None
+        return None, "unreadable"
     from arx.modules import aptchain
     parsed = aptchain.parse_md5sums("\n".join(lines))   # revisión A2: el único lector, estricto
     if not parsed:
-        return None
+        return None, "unreadable"
     changed, missing, checked = [], [], 0
     for rel, digest in parsed.items():
         path = os.path.join(root, rel)
         if not os.path.lexists(path):
             missing.append("/" + rel)
         elif (current := _md5_file(path)) is None:
-            return None
+            return None, "unreadable"
         elif current != digest:
             changed.append("/" + rel)
         checked += 1
-    return (changed, missing) if checked else None
+    return ((changed, missing), None) if checked else (None, "unreadable")
 
 
 # La prueba de integridad (el md5 del fichero contra el `.md5sums` del paquete) de un hallazgo que se repite barrido tras barrido

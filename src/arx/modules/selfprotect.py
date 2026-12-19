@@ -5519,15 +5519,44 @@ def gate_beat(ask: bool = False) -> dict:
     return {k: _gate_seen.get(k) for k in ("started", "accounts", "files", "auth")}
 
 
+# B111a: un reinicio legítimo del gate (needrestart tras actualizar Python, systemd tras un fallo) lo deja sin contestar
+# unos segundos. Lo más largo es el del watchdog: congelado, WatchdogSec=10s hasta que systemd lo da por colgado, parar
+# (TimeoutStopSec=5s), RestartSec=2 y, como mucho, TimeoutStartSec=30 hasta READY: 47 s (needrestart, 37 s). El aviso
+# de un gate parado sale cuando lleva sin contestar más que eso, con margen; mientras, el barrido se adelanta a ese
+# momento.
+GATE_SILENT_GRACE_S = 60.0
+
+
+def _gate_silent_too_long(now: float | None = None) -> bool:
+    """¿Lleva el gate sin contestar más que un reinicio? La primera vez que calla se apunta la hora y se pide un barrido
+    para cuando venza el margen; contestar lo pone a cero (gate_restart_findings)."""
+    now = time.monotonic() if now is None else now
+    since = _gate_seen.get("silent_since")
+    if since is None:
+        _gate_seen["silent_since"] = since = now
+    left = GATE_SILENT_GRACE_S - (now - since)
+    if left <= 0:
+        return True
+    try:
+        from arx.modules import guard
+        guard._wake_in("gate_silent", left + 1.0)
+    except Exception as _err:  # noqa: BLE001 - sin adelanto, lo mira el barrido de siempre
+        vitals.swallowed("selfprotect._gate_silent_too_long", _err)
+    return False
+
+
 def gate_restart_findings(st: dict | None) -> list[dict]:
     """En cada barrido del guardián: el gate que contesta, ¿es el que seguía? Avisa (una vez) si:
       · vuelve de un reinicio con OTRAS cuentas (crítico; desde entonces no se deja parar por sus ventanas);
       · al arrancar el guardián, las cuentas no son las de la última vez (crítico) o es la primera vez que el gate
         las comprueba (alto, con la lista: lo que se escribió antes de esta versión entra así);
-      · el gate deja de contestar después de haber mandado (alto)."""
+      · el gate deja de contestar después de haber mandado, más tiempo que un reinicio normal (alto; crítico con el
+        fichero de los secretos en el disco)."""
     from arx import accounts
     if not st or not st.get("started"):
         if (_gate_seen.get("started") is not None or accounts.governs_mark()) and not _gate_seen.get("down"):
+            if not _gate_silent_too_long():
+                return []
             _gate_seen["down"] = True
             if _totp_ident() is not None:
                 return [_secrets_down_finding()]
@@ -5538,6 +5567,7 @@ def gate_restart_findings(st: dict | None) -> list[dict]:
                                "loosens is refused)", cmd=accounts.gate_fix()),
                      "fp_key": f"self_tamper|gate_down|{int(time.time()) // 3600}"}]
         return []
+    _gate_seen.pop("silent_since", None)             # contesta: el próximo silencio cuenta desde cero
     if st.get("totp_wait"):
         # verificación de 0c8abc4, punto 2: el gate (re)arrancado no lee los secretos hasta que el guardián le pasa el
         # conjunto fijado. Mientras, su huella de cuentas no está completa: no se compara (ni se desconfía por ello)

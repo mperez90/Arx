@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import fnmatch
 import os
+import re
 from dataclasses import dataclass
 from pathlib import Path
 from types import MappingProxyType
@@ -45,6 +46,7 @@ class StateFile:
     version: int = 1
     migrations: tuple[Callable[[Any], Any], ...] = ()   # de la versión i a la i+1, en orden
     also: tuple[str, ...] = ()      # otros módulos que también lo escriben
+    kernel_guarded: bool = False    # el núcleo solo deja abrirlo al gate (o al guardián): ningún recorrido de Arx lo lee
 
     @property
     def family(self) -> bool:
@@ -174,8 +176,9 @@ _ENTRIES = (
     StateFile("forensics", "forensics", shape="dir"),
     StateFile("gate-auth.json", "selfprotect"),
     StateFile("gate-seen.json", "selfprotect"),
-    StateFile("gate-totp.json", "selfprotect"),
-    StateFile("gate-totp.json.locked-{}", "selfprotect"),     # el de un gate anterior cuyo guardián sigue en bpffs
+    StateFile("gate-totp.json", "selfprotect", kernel_guarded=True),
+    # el de un gate anterior cuyo guardián sigue en bpffs
+    StateFile("gate-totp.json.locked-{}", "selfprotect", kernel_guarded=True),
     StateFile("gate-totp.key", "selfprotect", shape="bin"),
     StateFile("gate_admins.json", "gate"),
     StateFile("gate_cursor.json", "gate"),
@@ -267,7 +270,7 @@ _ENTRIES = (
     StateFile("telemetry.json", "telemetry", run_overlay=True),
     StateFile("tier1_actions-{}.json", "response", locked=True, run_overlay=True),
     StateFile("tier1_actions.json", "response", locked=True, run_overlay=True),
-    StateFile("tpm-auth.key", "tpmseal", shape="bin"),
+    StateFile("tpm-auth.key", "tpmseal", shape="bin", kernel_guarded=True),
     StateFile("triage.json", "triage"),
     StateFile("trust.json", "trust", run_overlay=True),
     StateFile("trusttime.json", "trusttime"),
@@ -318,6 +321,68 @@ OUTSIDE = (
 def outside(filename: str) -> str | None:
     """El motivo si el nombre tiene la forma de algo de OUTSIDE; None si no."""
     return next((why for pat, why in OUTSIDE if fnmatch.fnmatchcase(filename, pat.replace("{}", "*"))), None)
+
+
+# ── B111b: lo que el núcleo guarda para el gate ──────────────────────────────────────────────────────────────────────
+# Los secretos de los códigos de las cuentas (y los apartados de un gate anterior) solo los abre el gate; el valor de
+# autorización del TPM, el gate y el guardián. Cualquier otro proceso de Arx que intente abrirlos (el trabajador de
+# fsworker al calcular una huella, el operador IA al mirar un fichero) se lo niega el núcleo y sale como un intento:
+# los recorridos de Arx no los abren. Se reconocen por su inodo, sea cual sea la ruta por la que se llegue.
+_GUARDED = tuple(e for e in _ENTRIES if e.kernel_guarded)
+# Solo los nombres que escribe Arx (revisión B5): los dos ficheros, el apartado con el nombre de su conjunto fijado
+# (gate-totp.json.locked-arx-sec-<ns>: bpflsm.PIN_PREFIX) y sus escrituras a medio hacer, las del gate y tpmseal
+# (.<nombre>.<pid>.tmp y .old) y las de config.write_json (.<nombre>.<pid>.<8 hex>.tmp)
+_GUARDED_NAME = re.compile(r"^(?:gate-totp\.json(?:\.locked-arx-sec-\d+)?|tpm-auth\.key|"
+                           r"\.(?:gate-totp\.json|tpm-auth\.key)\.\d+(?:\.[0-9a-f]{8})?\.(?:tmp|old))$")
+
+
+def _guarded_name(filename: str) -> bool:
+    """¿Es uno de ellos, o su escritura a medio hacer?"""
+    return bool(_GUARDED_NAME.match(filename))
+
+
+def kernel_guarded_ids() -> set[tuple[int, int]]:
+    """(dispositivo, inodo) de los ficheros que el núcleo guarda para el gate, tal como están ahora en el estado."""
+    base = config.existing_state_dir()   # sin crearlo: quien solo mira no deja nada
+    out: set[tuple[int, int]] = set()
+    if base is None:
+        return out
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return out
+    for n in names:
+        if _guarded_name(n):
+            try:
+                st = os.lstat(os.path.join(base, n))
+            except OSError:
+                continue
+            out.add((st.st_dev, st.st_ino))
+    return out
+
+
+def kernel_guarded(dev: int, ino: int, mode: int, uid: int) -> bool:
+    """¿Ese fichero (lo que da su stat) es uno de los que el núcleo guarda para el gate? Solo puede serlo un fichero
+    regular de Arx (su mismo dueño, sin permisos para nadie más) en el sistema de ficheros del estado."""
+    import stat as _stat
+    if not _stat.S_ISREG(mode) or mode & 0o077 or uid != (os.geteuid() if hasattr(os, "geteuid") else uid):
+        return False
+    base = config.existing_state_dir()
+    try:
+        if base is None or os.stat(base).st_dev != dev:
+            return False
+    except OSError:
+        return False
+    return (dev, ino) in kernel_guarded_ids()
+
+
+def guarded_path(path: str) -> bool:
+    """`kernel_guarded` de una ruta, sin abrirla (lstat: lo mismo que ve un open con O_NOFOLLOW)."""
+    try:
+        st = os.lstat(path)
+    except (OSError, ValueError, TypeError):
+        return False
+    return kernel_guarded(st.st_dev, st.st_ino, st.st_mode, st.st_uid)
 
 
 def covers(filename: str, where: str = "state") -> bool:

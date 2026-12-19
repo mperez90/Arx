@@ -58,14 +58,22 @@ ES = {
         "actualizar el slice de mantenimiento tras actualizar el paquete",
     "dpkg --verify did not complete":
         "dpkg --verify no terminó correctamente",
-    "Arx could not run dpkg --verify; file integrity is unknown":
-        "Arx no pudo ejecutar dpkg --verify; la integridad es desconocida",
+    "Arx could not run {tool}; file integrity is unknown":
+        "Arx no pudo ejecutar {tool}; la integridad es desconocida",
     "a failed verification must not be reported as clean":
         "una verificación fallida no debe informarse como limpia",
-    "Arx could not run dpkg --verify in its isolated maintenance slice; file integrity is unknown":
-        "Arx no pudo ejecutar dpkg --verify en su slice aislado de mantenimiento; la integridad es desconocida",
-    "without an isolated dpkg, Arx must not report a clean self-check":
-        "sin un dpkg aislado, Arx no debe informar de una autocomprobación limpia",
+    "Arx could not run {tool} in its isolated maintenance slice; file integrity is unknown":
+        "Arx no pudo ejecutar {tool} en su slice aislado de mantenimiento; la integridad es desconocida",
+    "without an isolated {tool}, Arx must not report a clean self-check":
+        "sin un {tool} aislado, Arx no debe informar de una autocomprobación limpia",
+    "Arx did not take its own files as intact: {what}":
+        "Arx no dio sus propios ficheros por intactos: {what}",
+    "the rpm database's header for arx carries no signature Arx could verify":
+        "la cabecera de arx en la base de rpm no lleva una firma que Arx haya podido verificar",
+    "dpkg's checksum list for arx (arx.md5sums) is not the one Arx sealed from the signed package":
+        "la lista de sumas de arx de dpkg (arx.md5sums) no es la que Arx selló del paquete firmado",
+    "root writes the package database: only a verified signature makes it proof. Reinstall Arx from its signed repository":
+        "la base de paquetes la escribe root: solo una firma verificada la convierte en prueba. Reinstala Arx desde su repositorio firmado",
     "changed since installed: {files}":
         "cambiado desde que se instaló: {files}",
     "apt is not available":
@@ -2565,8 +2573,8 @@ ES = {
         'actualizada hace {age}',
     'Arx itself was changed: {what}':
         'Arx mismo fue modificado: {what}',
-    'reinstall it from a source you trust (apt install --reinstall ./arx_all.deb) and look at what changed it:  arx forensics':
-        'reinstálalo desde una fuente de confianza (apt install --reinstall ./arx_all.deb) y mira qué lo cambió:  arx forensics',
+    'reinstall it from a source you trust ({cmd}) and look at what changed it:  arx forensics':
+        'reinstálalo desde una fuente de confianza ({cmd}) y mira qué lo cambió:  arx forensics',
     'the integrity check could not run':
         'la comprobación de integridad no pudo ejecutarse',
     "Arx's units are not sealed yet: seal them and Arx checks on every sweep that it was not changed":
@@ -8144,6 +8152,8 @@ ES = {
         'privilegiado, compartiendo los procesos del host, con el socket del runtime o el disco del host dentro: una orden lleva a un intruso del contenedor al host. Si se desplegó así a propósito: arx accept',
     "a process of container {cid} ({image}) is outside it, in the host's {what}: {exe} (pid {pid})":
         'un proceso del contenedor {cid} ({image}) está fuera de él, en el {what} del host: {exe} (pid {pid})',
+    "a process the kernel saw run inside a container or a chroot (cgroup {cgroup}) is outside it, in the host's {what}: {exe} (pid {pid})":
+        'un proceso que el núcleo vio ejecutar dentro de un contenedor o de un chroot (cgroup {cgroup}) está fuera de él, en el {what} del host: {exe} (pid {pid})',
     "from there it sees and changes the host's files as the host: a container escape (nsenter, a mounted host disk, a runtime socket). With --enforce the container is frozen whole":
         'desde ahí ve y cambia los ficheros del host como el host: una huida del contenedor (nsenter, el disco del host montado, un socket del runtime). Con --enforce el contenedor se congela entero',
     'inside container {cid} ({image}) someone ran {exe}: {argv}':
