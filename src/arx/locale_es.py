@@ -9080,6 +9080,8 @@ ES = {
         "{n} programas cargados",
     "what did not load leaves that limit open on this server; send this report (arx doctor --json) and look at: sudo arx protect modules status":
         "lo que no cargó deja ese límite abierto en este servidor; manda este informe (arx doctor --json) y mira: sudo arx protect modules status",
+    "{h} loaded in a lesser variant (the kernel refused the full one) → {why}":
+        "{h} cargó en una variante menor (el núcleo rechazó la completa) → {why}",
     "the kernel shield is incomplete: {parts}":
         "el escudo del núcleo está incompleto: {parts}",
     "what did not load or no longer answers leaves that limit open again on this server":

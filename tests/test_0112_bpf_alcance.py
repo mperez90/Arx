@@ -21,7 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.modules import bindtrace, bpflsm, doctor, kbrake, kguard, kshield, modguard, selfprotect  # noqa: E402
-from test_0112_lim_kernel import FDS, OFF  # noqa: E402
+from test_0112_lim_kernel import OFF  # noqa: E402
 
 
 def cfg_problems(code: bytes) -> list[str]:
@@ -97,11 +97,151 @@ class AnyFds(dict):
 
 
 FULL_OFF = AnyOff(OFF)
-# Los mapas de kshield (ShieldMaps) se crean todos a la vez o el escudo no carga: lo opcional de verdad son los de kguard
-# (credexp sin linaje, fcaps sin ctime) y, para los ganchos que no son del escudo, también los del escudo.
-SHIELD_MAPS = ("exempt", "hashes", "anon_ok", "swapdevs", "arxcg", "agents", "suid_ok", "suid_aux")
-BARE = {k: v for k, v in FDS.items() if k not in SHIELD_MAPS + ("credexp", "fcaps", "pending")}
-BARE_SHIELD = {k: v for k, v in FDS.items() if k not in ("credexp", "fcaps", "pending")}
+
+
+def _keys(fn) -> tuple:
+    """Los nombres de mapa de un fds_dict (o del dict literal que arma un __init__), leídos de su código: si producción
+    añade un mapa, esta prueba lo recorre sin que nadie se acuerde de añadirlo aquí."""
+    import inspect
+    import re
+    return tuple(dict.fromkeys(re.findall(r'"([a-z_]+)":\s*self\.', inspect.getsource(fn))))
+
+
+# Lo que pasa producción (revisión rev-kshield-gatepin, S1): kguard.KernelCover arma sus mapas propios, los de la sesión
+# (SessionMaps), los del escudo (ShieldMaps, todos o ninguno), del linaje solo credexp y shield_state, y «pending» cuando
+# carga el rastreador de commit_creds (solo con linaje); «fcaps» falta cuando el verificador rechaza la exención
+OWN = _keys(kguard.KernelCover.__init__)
+SESSION = _keys(kguard.SessionMaps.fds_dict)
+SHIELD = _keys(kshield.ShieldMaps.fds_dict)
+LINEAGE = _keys(kshield.Lineage.fds_dict)
+
+
+def _fds(names, base=3) -> dict:
+    return {k: base + i for i, k in enumerate(names)}
+
+
+def kguard_fdsets():
+    """Cada combinación que KernelCover puede pasar: escudo (sí/no) × linaje (sí/no) × pending (solo con linaje) ×
+    fcaps (sí/no)."""
+    import itertools
+    for shield, lineage, pending, fcaps in itertools.product((True, False), repeat=4):
+        if pending and not lineage:
+            continue
+        d = _fds(OWN + tuple(k for k in SESSION if k != "fcaps"))
+        if fcaps:
+            d["fcaps"] = 90
+        if shield:
+            d.update(_fds(SHIELD, 40))
+        if lineage:
+            d.update(credexp=60, shield_state=61)
+        if pending:
+            d["pending"] = 62
+        yield f"escudo={shield} linaje={lineage} pending={pending} fcaps={fcaps}", d, shield, lineage
+
+
+# lockdown_reason como los dan los núcleos con el gancho (5.11-5.13 aún sin los dos de BPF)
+LOCKDOWNS = {"completo": OFF["lockdown"],
+             "5.11-5.13": {k: v for k, v in OFF["lockdown"].items() if "BPF" not in k}}
+
+
+def sweep() -> tuple[list, list]:
+    """Todos los programas en todas sus variantes de producción. ([(qué, problemas)], [(qué, excepción)])."""
+    bad, errs = [], []
+
+    def run(what, build):
+        try:
+            code = build()
+        except Exception as e:  # noqa: BLE001 - se cuenta como fallo, nunca se traga
+            errs.append((what, f"{type(e).__name__}: {e}"))
+            return
+        p = cfg_problems(code)
+        if p:
+            bad.append((what, p[:3]))
+
+    # kguard (con los filtros del escudo dentro), todas las combinaciones
+    for hook in kguard.HOOKS:
+        for name, fds, shield, lineage in kguard_fdsets():
+            if hook in kguard.SHIELD_HOOKS and not shield:
+                continue                                  # sin sus mapas, el escudo no se carga
+            if hook == "credexec" and not lineage:
+                continue                                  # «needs the lineage tracepoints»
+            for sleepable in ((True, False) if hook in kshield.SLEEPABLE else (False,)):
+                for task_btf in ((True,) if hook in kguard.SHIELD_HOOKS else (True, False)):
+                    for lname, lk in (LOCKDOWNS.items() if hook == "memdev" else (("", OFF["lockdown"]),)):
+                        off = {**OFF, "lockdown": lk}
+                        run(f"kguard {hook} [{name}] dormible={sleepable} btf={task_btf} {lname}",
+                            lambda h=hook, o=off, f=fds, s=sleepable, t=task_btf:
+                            kguard.program(h, o, {**f, "_sleepable": s}, t))
+        if hook == "setgroups":
+            for name, fds, *_ in kguard_fdsets():
+                run(f"kguard setgroups fentry [{name}]",
+                    lambda f=fds: kguard.program("setgroups", OFF, {**f, "_fentry": True}, True))
+    # cada desplazamiento opcional ausente, uno a uno, con todos los mapas
+    full = next(d for _n, d, s, lin in kguard_fdsets() if s and lin and "pending" in d and "fcaps" in d)
+    for key in [k for k in OFF if k not in ("hooks", "arg", "lockdown")]:
+        off = {**OFF, key: None}
+        for hook in kguard.HOOKS:
+            if hook in kshield.FILTERS and key in kshield.needs(hook):
+                continue                                  # sin él, ese programa no se ensambla ni se intenta
+            for sleepable in ((True, False) if hook in kshield.SLEEPABLE else (False,)):
+                what = f"kguard {hook} sin {key} dormible={sleepable}"
+                try:
+                    code = kguard.program(hook, off, {**full, "_sleepable": sleepable}, True)
+                except (TypeError, struct.error) as e:
+                    # un desplazamiento obligatorio de un gancho que no es del escudo: kguard.offsets ni lo engancha
+                    # (los del escudo dicen los suyos en kshield.needs: ahí, cualquier fallo cuenta)
+                    if hook in kshield.FILTERS:
+                        errs.append((what, f"{type(e).__name__}: {e}"))
+                    continue
+                p = cfg_problems(code)
+                if p:
+                    bad.append((what, p[:3]))
+    # el linaje con SUS mapas de producción (Lineage.fds_dict: lineage_cnt y pending siempre)
+    lin = _fds(LINEAGE, 60)
+    for name in ("fork_program", "exit_program", "exec_program"):
+        for label, fds in (("producción", lin), ("sin lineage_cnt", {k: v for k, v in lin.items() if k != "lineage_cnt"}),
+                           ("sin pending", {k: v for k, v in lin.items() if k != "pending"})):
+            for off_label, off in (("off", OFF), ("todo", FULL_OFF)):
+                run(f"{name} [{label}] {off_label}", lambda n=name, f=fds, o=off: getattr(kshield, n)(o, f))
+    # los rastreadores con los mapas de kguard de cada combinación que los carga
+    for name, fds, shield, lineage in kguard_fdsets():
+        if lineage:
+            for build in ("track_exec_program", "track_setuid_program"):
+                for off_label, off in (("off", OFF), ("con bprm_executable", {**OFF, "bprm_executable": 48}),
+                                       ("todo", FULL_OFF)):
+                    run(f"{build} [{name}] {off_label}", lambda b_=build, f=fds, o=off: getattr(kshield, b_)(o, f))
+        if shield:
+            run(f"agent_mark [{name}]", lambda f=fds: kshield.agent_mark_program(OFF, f))
+            run(f"agent_free [{name}]", lambda f=fds: kshield.agent_free_program(f))
+    run("track_commit", lambda: kshield.track_commit_program({"credexp": 9, "pending": 10}))
+    for vname, (_func, kind, arg) in kshield.VALUABLE_HOOKS.items():
+        for fds in ({"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "exempt": 8},
+                    {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7}):
+            run(f"{vname} exempt={'exempt' in fds}", lambda f=fds, k=kind, a=arg: kshield.valuable_program(FULL_OFF, f, k, a))
+    for dirs in ((0,), (0, 2), None):
+        run(f"pin_guard {dirs}", lambda d=dirs: kshield.pin_guard_program(FULL_OFF, AnyFds(_fds(LINEAGE)), d))
+    # bpflsm
+    off, m = AnyOff(), AnyFds()
+    run("gate tmpfs", lambda: bpflsm.program(off, 3, 4, 5))
+    for build in (bpflsm.cgfile_program, bpflsm.mkdir_program):
+        run(build.__name__, lambda b_=build: b_(off, 3, 4, 5, 6))
+    run("arxfile", lambda: bpflsm.arxfile_program(off, 3, 4, 5))
+    for exes in (None, 7):
+        run(f"devfile exes={exes}", lambda e=exes: bpflsm.devfile_program(off, 3, 4, 5, 6, e))
+    for build in (bpflsm.kill_program, bpflsm.ptrace_program):
+        run(build.__name__, lambda b_=build: b_(off, 3, 4, 5))
+    for _hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
+        run(build.__name__, lambda b_=build: b_(off, m))
+    # kbrake (cada gancho tiene que ensamblarse: un fallo cuenta), modguard, bindtrace
+    koff = AnyOff({"hooks": AnyOff(), "arg": AnyOff()})
+    for hook in kbrake.HOOKS:
+        run(f"kbrake {hook}", lambda h=hook: kbrake.program(h, koff, 3, 4, 5, 6))
+    for hook in ("read", "load"):
+        run(f"modguard {hook}", lambda h=hook: modguard.load_program(h, koff, 3, 4))
+    run("modguard bpf", lambda: modguard.bpf_program(koff, 3, 4, 5))
+    run("modguard bpf con cargas", lambda: modguard.bpf_program(koff, 3, 4, 5, 6, AnyFds(), 7, 8))
+    run("bindtrace", lambda: bindtrace.program(koff, 3))
+    return bad, errs
 
 
 class Analyzer(unittest.TestCase):
@@ -124,80 +264,60 @@ class Analyzer(unittest.TestCase):
 
 
 class EveryProgram(unittest.TestCase):
-    def check(self, what: str, code: bytes):
-        self.assertEqual(cfg_problems(code), [], what)
+    def test_production_map_names_are_read(self):
+        """Los juegos de mapas salen del código de producción, con lo que la revisión echó en falta."""
+        self.assertIn("pending", LINEAGE)
+        self.assertIn("lineage_cnt", LINEAGE)
+        self.assertIn("fcaps", SESSION)
+        self.assertTrue({"state", "log", "sgids"} <= set(OWN), OWN)
+        self.assertTrue({"exempt", "hashes", "anon_ok"} <= set(SHIELD), SHIELD)
 
-    def test_kguard_and_shield_hooks_all_variants(self):
-        for hook in kguard.HOOKS:
-            bare = BARE_SHIELD if hook in kshield.FILTERS else BARE
-            if hook == "credexec":        # solo carga con el linaje (kguard: «needs the lineage tracepoints»)
-                bare = {**BARE_SHIELD, "credexp": FDS["credexp"], "shield_state": FDS["shield_state"]}
-            for off_name, off in (("off", OFF), ("todo", FULL_OFF)):
-                for fds_name, fds in (("mapas", FDS), ("sin opcionales", bare)):
-                    for sleepable in (True, False):
-                        for task_btf in (True, False):
-                            self.check(f"{hook} {off_name} {fds_name} dormible={sleepable} btf={task_btf}",
-                                       kguard.program(hook, off, {**fds, "_sleepable": sleepable}, task_btf))
-        self.check("setgroups fentry", kguard.program("setgroups", OFF, {**FDS, "_fentry": True}))
-
-    def test_shield_filters_by_name(self):
-        """Todos los FILTERS de kshield (los que kguard envuelve), uno a uno."""
-        self.assertTrue(set(kshield.FILTERS) <= set(kguard.HOOKS))
-        for hook in kshield.FILTERS:
-            for sleepable in (True, False):
-                self.check(f"{hook} dormible={sleepable}", kguard.program(hook, OFF, {**FDS, "_sleepable": sleepable}))
+    def test_every_variant_of_every_program_is_clean(self):
+        bad, errs = sweep()
+        self.assertEqual(errs, [])
+        self.assertEqual(bad, [])
 
     def test_runtime_exception_without_hash_has_no_dead_block(self):
         """El caso que se escapó: sin dormir (o sin `hashes`) y con la excepción por inodo para quien administra."""
+        fds = next(d for _n, d, s, lin in kguard_fdsets() if s and lin)
         for hook in kshield.SLEEPABLE:
-            for fds in ({**FDS, "_sleepable": False}, {k: v for k, v in FDS.items() if k != "hashes"}):
-                self.check(hook, kguard.program(hook, OFF, fds))
+            for f in ({**fds, "_sleepable": False}, {k: v for k, v in fds.items() if k != "hashes"}):
+                self.assertEqual(cfg_problems(kguard.program(hook, OFF, f)), [], hook)
 
-    def test_shield_trackers_and_lineage(self):
-        for build in (kshield.fork_program, kshield.exit_program, kshield.exec_program):   # el linaje: con sus mapas
-            for off in (OFF, FULL_OFF):
-                self.check(build.__name__, build(off, FDS))
-        for build in (kshield.track_exec_program, kshield.track_setuid_program, kshield.agent_mark_program):
-            for off in (OFF, FULL_OFF, {**OFF, "bprm_executable": 48}):
-                for fds in (FDS, {**BARE_SHIELD, "credexp": FDS["credexp"]}):   # los rastreadores llevan credexp
-                    self.check(build.__name__, build(off, fds))
-        for fds in (FDS, BARE_SHIELD):
-            self.check("agent_free", kshield.agent_free_program(fds))
-            self.check("track_commit", kshield.track_commit_program({**fds, "credexp": 9, "pending": 10}))
-        for name, (_func, kind, arg) in kshield.VALUABLE_HOOKS.items():
-            for fds in ({"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "exempt": 8},
-                        {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7}):
-                self.check(name, kshield.valuable_program(FULL_OFF, fds, kind, arg))
-        for dirs in ((0,), (0, 2), None):
-            self.check(f"pin_guard {dirs}", kshield.pin_guard_program(FULL_OFF, AnyFds(FDS), dirs))
 
-    def test_bpflsm_programs(self):
-        off = AnyOff()
-        m = AnyFds()
-        self.check("gate tmpfs", bpflsm.program(off, 3, 4, 5))
-        for build in (bpflsm.cgfile_program, bpflsm.mkdir_program):
-            self.check(build.__name__, build(off, 3, 4, 5, 6))
-        self.check("arxfile", bpflsm.arxfile_program(off, 3, 4, 5))
-        for exes in (None, 7):
-            self.check(f"devfile exes={exes}", bpflsm.devfile_program(off, 3, 4, 5, 6, exes))
-        for build in (bpflsm.kill_program, bpflsm.ptrace_program):
-            self.check(build.__name__, build(off, 3, 4, 5))
-        for _hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
-            self.check(build.__name__, build(off, m))
+class SweepCatchesWhatTheReviewMeasured(unittest.TestCase):
+    """La revisión metió un bloque muerto en tres variantes de producción y la prueba anterior pasaba. Esta no."""
 
-    def test_kbrake_modguard_bindtrace(self):
-        off = AnyOff({"hooks": AnyOff(), "arg": AnyOff()})
-        for hook in kbrake.HOOKS:
-            try:
-                code = kbrake.program(hook, off, 3, 4, 5, 6)
-            except (KeyError, TypeError):
-                continue
-            self.check(f"kbrake {hook}", code)
-        for hook in ("read", "load"):
-            self.check(f"modguard {hook}", modguard.load_program(hook, off, 3, 4))
-        self.check("modguard bpf", modguard.bpf_program(off, 3, 4, 5))
-        self.check("modguard bpf con cargas", modguard.bpf_program(off, 3, 4, 5, 6, AnyFds(), 7, 8))
-        self.check("bindtrace", bindtrace.program(off, 3))
+    def found(self, needle: str) -> list:
+        bad, _errs = sweep()
+        return [w for w, _p in bad if needle in w]
+
+    def test_dead_block_in_the_lineage_with_lineage_cnt(self):
+        real = kshield._count_failed
+
+        def dead(fds, slot, done):
+            out = real(fds, slot, done)
+            return out + [("ja", done), bpflsm.mov_imm(0, 7)] if out else out
+        with mock.patch.object(kshield, "_count_failed", dead):
+            self.assertTrue(self.found("[producción]"))
+
+    def test_dead_block_in_exit_program_with_pending(self):
+        real = kshield.exit_program
+
+        def dead(off, fds):
+            code = real(off, fds)
+            return code + bpflsm.mov_imm(0, 7) if "pending" in fds else code
+        with mock.patch.object(kshield, "exit_program", dead):
+            self.assertTrue(self.found("exit_program [producción]"))
+
+    def test_dead_block_in_setuid_with_pending(self):
+        real = kshield.setuid_track
+
+        def dead(off, fds):
+            out = real(off, fds)
+            return out + [("ja", "dead_x"), bpflsm.mov_imm(0, 7), "dead_x"] if "pending" in fds else out
+        with mock.patch.object(kshield, "setuid_track", dead):
+            self.assertTrue(self.found("kguard setuid [escudo=True linaje=True pending=True"))
 
 
 class NotSilent(unittest.TestCase):
@@ -237,10 +357,55 @@ class NotSilent(unittest.TestCase):
 
     def test_gate_silent_or_shield_off_is_not_a_false_alarm(self):
         self.assertEqual(self.doc(None)["status"], doctor.OK)
-        c = self.doc({"kcover": None, "kcover_why": "the bpf LSM is not active"})
+        c = self.doc({"kcover": None, "kcover_why": "the bpf LSM is not active", "kcover_failed": False})
         self.assertEqual(c["status"], doctor.OK)
         self.assertIn("bpf LSM", c["detail"])
 
+    def test_nothing_of_the_shield_loaded_because_it_failed_is_a_warning(self):
+        """Revisión S2.1: KernelCover entero falló (kcover None con su motivo): no es «apagado»."""
+        why = "BpfError: [Errno 0] no kernel-cover program could load: memexec: unreachable insn 66"
+        c = self.doc({"kcover": None, "kcover_why": why, "kcover_failed": True})
+        self.assertEqual(c["status"], doctor.WARN)
+        self.assertIn("unreachable insn 66", c["detail"])
+
+    def test_a_hook_loaded_in_a_lesser_variant_is_a_warning(self):
+        """Revisión S2.2: cargado solo apuntando («nolu») porque el verificador rechazó la variante completa."""
+        st = {"kcover": ["setuid", "memexec"], "kcover_missing": {}, "lineage": ["fork"],
+              "kcover_degraded": {"setuid": "loaded without the login session (only records): Permission denied"},
+              "shield_verified": {"ok": 3, "total": 3, "bad": [], "canary": True}}
+        c = self.doc(st)
+        self.assertEqual(c["status"], doctor.WARN)
+        self.assertIn("setuid", c["detail"])
+        self.assertIn("only records", c["detail"])
+
+    def test_the_five_minute_finding_says_it_too(self):
+        from arx.modules import kcover
+        for st, needle in (({"kcover": None, "kcover_why": "no kernel-cover program could load", "kcover_failed": True},
+                            "kernel_cover"),
+                           ({"kcover": ["setuid"], "kcover_missing": {}, "lineage": ["fork"],
+                             "kcover_degraded": {"setuid": "only records"},
+                             "shield_verified": {"ok": 1, "total": 1, "bad": [], "canary": True}}, "setuid")):
+            kcover._state.pop("shield_at", None)
+            kcover._state.pop("shield_sig", None)
+            with mock.patch.object(selfprotect, "ask_gate", return_value=st):
+                f = kcover.shield_health(1e9)
+            self.assertEqual([x["kind"] for x in f], ["kernel_shield_degraded"], st)
+            self.assertIn(needle, f[0]["detail"] + str(f[0]["target"]))
+        kcover._state.pop("shield_at", None)
+        with mock.patch.object(selfprotect, "ask_gate", return_value={"kcover": None, "kcover_why": "off"}):
+            self.assertEqual(kcover.shield_health(2e9), [])          # apagado: no aplica, ningún hallazgo
+
+    def test_which_lesser_variants_count(self):
+        from arx.modules import kguard
+        kc = mock.Mock(loaded={"setuid": True, "ptrace": True, "memexec": True, "blk": True},
+                       modes={"setuid": "full", "ptrace": "nolu", "memexec": "full", "blk": "nolu"},
+                       why={"setuid": "loaded without the exemption for learned file capabilities",
+                            "ptrace": "loaded without the login session (only records): EACCES",
+                            "memexec": "loaded without the content check of runtimes"})
+        got = selfprotect.kguard_degraded(kc)
+        self.assertEqual(sorted(got), ["ptrace", "setuid"])           # blk: nolu por el núcleo (< 5.11), sin motivo
+        self.assertIn("setuid", kguard.CREDENTIAL_HOOKS)
+        self.assertEqual(selfprotect.kguard_degraded(None), {})
 
 if __name__ == "__main__":
     unittest.main()

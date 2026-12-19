@@ -219,15 +219,17 @@ def shield_health(now: float) -> list[dict]:
         return []
     from arx.modules import selfprotect
     st = selfprotect.ask_gate({"op": "status"}, timeout=2.0) or {}
-    if not st or st.get("kcover") is None:
-        _state["shield"] = None
+    if not st or (st.get("kcover") is None and not st.get("kcover_failed")):
+        _state["shield"] = None          # apagado o sin LSM bpf: no aplica (lo dice `arx protect`)
         return []
     rep = shield_report(st)
     missing, bad, canary, full = rep["missing"], rep["bad"], rep["canary"], rep["full"]
+    degraded = rep["degraded"]
     _state["shield"] = {"loaded": rep["loaded"], "verified": rep["verified"], "total": rep["total"],
-                        "missing": sorted(missing), "canary": canary, **({"full": full} if full else {})}
-    sig = (tuple(sorted(missing)), tuple(bad), canary is False, tuple(sorted(full)))
-    if not missing and not bad and canary is not False and not full:
+                        "missing": sorted(missing), "canary": canary, **({"full": full} if full else {}),
+                        **({"degraded": sorted(degraded)} if degraded else {})}
+    sig = (tuple(sorted(missing)), tuple(bad), canary is False, tuple(sorted(full)), tuple(sorted(degraded)))
+    if not missing and not bad and canary is not False and not full and not degraded:
         _state["shield_sig"] = sig
         return []
     if sig == _state.get("shield_sig"):
@@ -237,14 +239,18 @@ def shield_health(now: float) -> list[dict]:
     return [{"kind": "kernel_shield_degraded", "sev": "med",
              "detail": tr("the kernel shield is incomplete: {parts}", parts="; ".join(parts)),
              "why": tr("what did not load or no longer answers leaves that limit open again on this server"),
-             "target": {"missing": missing, "bad": bad, "canary": canary, "full": full},
-             "fp_key": f"kernel_shield_degraded|{'|'.join(sorted(missing) + bad)}|{canary is False}"}]
+             "target": {"missing": missing, "bad": bad, "canary": canary, "full": full, "degraded": degraded},
+             "fp_key": f"kernel_shield_degraded|{'|'.join(sorted(missing) + bad + sorted(degraded))}|"
+                       f"{canary is False}"}]
 
 
 def shield_report(st: dict) -> dict:
     """Del estado del gate: lo que este núcleo tiene y no cargó (con su porqué), enlaces que ya no son los suyos, el
-    canario de credforge y las marcas que no cupieron. Lo comparten el hallazgo de cada 5 min y `arx doctor`."""
+    canario de credforge y las marcas que no cupieron. Lo comparten el hallazgo de cada 5 min y `arx doctor`. Si no
+    cargó nada porque falló (no porque esté apagado), eso es lo que falta; lo cargado en una variante menor, aparte."""
     missing = dict(st.get("kcover_missing") or {})
+    if st.get("kcover") is None and st.get("kcover_failed"):
+        missing["kernel_cover"] = str(st.get("kcover_why") or "?")
     if st.get("lineage") is None and st.get("lineage_why"):
         missing["lineage"] = str(st.get("lineage_why"))
     elif st.get("lineage") is not None:
@@ -261,12 +267,15 @@ def shield_report(st: dict) -> dict:
                                                           "from memory", why=r.get("why") or "?")
     ver = st.get("shield_verified") or {}
     return {"missing": missing, "bad": list(ver.get("bad") or []), "canary": ver.get("canary"), "full": full,
-            "loaded": len(st.get("kcover") or []), "verified": ver.get("ok"), "total": ver.get("total")}
+            "loaded": len(st.get("kcover") or []), "verified": ver.get("ok"), "total": ver.get("total"),
+            "degraded": {str(h): str(w) for h, w in (st.get("kcover_degraded") or {}).items()}}
 
 
 def shield_parts(rep: dict) -> list[str]:
     """Lo que falta del escudo, en frases (cada una con su porqué)."""
     parts = [tr("missing: {h} → {why}", h=h, why=str(w)[:120]) for h, w in sorted(rep["missing"].items())]
+    parts += [tr("{h} loaded in a lesser variant (the kernel refused the full one) → {why}", h=h, why=str(w)[:120])
+              for h, w in sorted((rep.get("degraded") or {}).items())]
     parts += [tr("link no longer its own: {h}", h=h) for h in rep["bad"]]
     if rep["canary"] is False:
         parts.append(tr("the credential canary was not refused"))
