@@ -62,13 +62,16 @@ class B109_AChrootOfTheHostIsNotAnEscape(unittest.TestCase):
         st = os.stat(self.hostroot)
         self.host = {"pid": self.HOST_PID, "mnt": self.HOST_MNT, "root": (st.st_dev, st.st_ino)}
         self.marked = os.stat(os.path.join(self.cgfs, "system.slice", "networking.service")).st_ino
+        from arx.modules import born
         for p in (mock.patch.object(ctrescape, "CGROUP_FS", self.cgfs),
-                  mock.patch.object(ctrescape, "cgroup_path_of", return_value=None)):
+                  mock.patch.object(ctrescape, "cgroup_path_of", return_value=None),
+                  mock.patch.dict(born._state, {"since": None, "lost": 0, "events": 0}),   # born sin escuchar
+                  mock.patch.dict(born._alive, clear=True)):
             p.start()
             self.addCleanup(p.stop)
 
     def proc_entry(self, pid=745, pidns=HOST_PID, mnt=HOST_MNT, root=None, cgroup="system.slice/networking.service",
-                   exe="/usr/sbin/dhcpcd"):
+                   exe="/usr/sbin/dhcpcd", v1=False, start=1485):
         base = os.path.join(self.proc, str(pid))
         os.makedirs(os.path.join(base, "ns"))
         os.symlink(pidns, os.path.join(base, "ns", "pid"))
@@ -76,7 +79,9 @@ class B109_AChrootOfTheHostIsNotAnEscape(unittest.TestCase):
         os.symlink(root or self.jail, os.path.join(base, "root"))
         os.symlink(exe, os.path.join(base, "exe"))
         with open(os.path.join(base, "cgroup"), "w") as f:
-            f.write(f"0::/{cgroup}\n")
+            f.write(f"1:name=systemd:/{cgroup}\n2:cpu,cpuacct:/{cgroup}\n" if v1 else f"0::/{cgroup}\n")
+        with open(os.path.join(base, "stat"), "w") as f:      # el campo 22, su inicio en ticks
+            f.write(f"{pid} (x) S " + " ".join(["0"] * 18) + f" {start} 0 0\n")
         return pid
 
     def candidates(self, pid, cgroup=None):
@@ -123,9 +128,73 @@ class B109_AChrootOfTheHostIsNotAnEscape(unittest.TestCase):
                 (ev,) = self.candidates(pid, cgroup=marked)
                 self.assertEqual(ev["escaped"], "lineage", marked)
 
-    def test_without_a_cgroup_in_the_mark_a_chroot_service_is_exempt(self):
-        """cgroup v1 puro: la marca del núcleo trae 1; born no lo vio nacer en ningún contenedor."""
-        self.assertEqual(self.candidates(self.proc_entry(), cgroup=1), [])
+    def born_watching(self, pid, start, since_before_s=10.0, lost_after=False):
+        """born escuchando desde `since_before_s` antes de que naciera ESE proceso, con su aviso de fork."""
+        from arx.modules import born
+        saved = (dict(born._state), dict(born._alive))
+        self.addCleanup(lambda: (born._state.clear(), born._state.update(saved[0]), born._alive.clear(),
+                                 born._alive.update(saved[1])))
+        birth = start / born.CLK_TCK - born._boot_offset_ns() / 1e9
+        born._state["since"] = birth - since_before_s
+        born._alive[pid] = {"at": birth + 0.002, "parent": 1, "exec": None}
+        if lost_after:
+            born.lost(now=birth + 5.0)
+
+    def test_v1_with_born_without_the_birth_it_is_told_for_what_it_is(self):
+        """cgroup v1 puro (la marca trae 1, o 0 si se sembró sin cgroup) y Arx no escuchaba cuando nació: no se exime.
+        El aviso dice que corre en un chroot del host, su jaula y su cgroup, y se acepta en un paso (solo ese programa
+        en esa jaula y ese cgroup)."""
+        pid = self.proc_entry(v1=True)
+        for marked in (1, 0):
+            (ev,) = self.candidates(pid, cgroup=marked)
+            self.assertEqual((ev["escaped"], ev["chroot"], ev["box"]["cgroup"]),
+                             ("lineage_chroot", self.jail, "system.slice/networking.service"))
+        item = f"chroot|system.slice/networking.service|{self.jail}|/usr/sbin/dhcpcd"
+        self.assertEqual(ev["image"], item)
+        mark = [{"pid": pid, "cgroup": 1, "birth_ns": 1}]
+        with mock.patch.object(self.c, "host_ns", return_value=self.host):
+            found, _ = self.c.sweep(False, {}, self.proc, procs=[], peers=lambda: b"", moved=[], lineage=mark)
+            (f,) = [f for f in found if f["kind"] == "container_escape"]
+            self.assertEqual((f["sev"], f["item"], f["set"]), ("high", item, "container_escape"))
+            for what in ("chroot del host", self.jail, "cgroup system.slice/networking.service", "/usr/sbin/dhcpcd"):
+                self.assertIn(what, f["detail"])
+            self.assertIn("arx accept", f["why"])
+            self.assertNotIn("None", f["detail"])
+            accepted, _ = self.c.sweep(False, {"container_escape": {item: 1}}, self.proc, procs=[],
+                                       peers=lambda: b"", moved=[], lineage=mark)
+        self.assertEqual([f for f in accepted if f["kind"] == "container_escape"], [])
+
+    def test_v1_with_born_watching_since_before_its_birth_it_is_exempt(self):
+        pid = self.proc_entry(v1=True)
+        self.born_watching(pid, 1485)
+        for marked in (1, 0):
+            self.assertEqual(self.candidates(pid, cgroup=marked), [])
+
+    def test_born_counts_only_complete_and_from_before(self):
+        from arx.modules import born
+        pid = self.proc_entry(v1=True)
+        self.born_watching(pid, 1485, since_before_s=-5.0)          # empezó a escuchar después de que naciera
+        self.assertFalse(born.watched_birth(pid, 1485))
+        self.assertEqual(self.candidates(pid, cgroup=1)[0]["escaped"], "lineage_chroot")
+
+    def test_born_after_a_loss_of_events_does_not_count(self):
+        from arx.modules import born
+        pid = self.proc_entry(v1=True)
+        self.born_watching(pid, 1485, lost_after=True)               # el núcleo tiró avisos después de nacer
+        self.assertFalse(born.watched_birth(pid, 1485))
+        self.assertEqual(self.candidates(pid, cgroup=1)[0]["escaped"], "lineage_chroot")
+
+    def test_born_without_its_fork_or_for_another_process_does_not_count(self):
+        from arx.modules import born
+        self.born_watching(745, 1485)
+        born._alive[745]["parent"] = None                             # visto solo por su exec
+        self.assertFalse(born.watched_birth(745, 1485))
+        born._alive[745]["parent"] = 1
+        self.assertTrue(born.watched_birth(745, 1485))
+        self.assertFalse(born.watched_birth(745, None))
+        self.assertFalse(born.watched_birth(745, 1485 + born.CLK_TCK * 60))   # otro proceso con ese número
+        born._alive.pop(745)
+        self.assertFalse(born.watched_birth(745, 1485))
 
     def test_a_cgroup_with_processes_in_another_mount_namespace_is_a_containers(self):
         """Un runtime que identify no reconoce, con hostPID: el proceso entró en el montaje del host y sigue en su

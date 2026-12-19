@@ -201,6 +201,23 @@ def birth_box(pid: int, start: int | None) -> str | None:
         return e["box"]
 
 
+def watched_birth(pid: int, start: int | None) -> bool:
+    """¿Vio el libro nacer a ESE proceso (pid e inicio en ticks) con el conector completo? Solo si escuchaba desde antes
+    de su nacimiento sin que el núcleo tirara avisos desde entonces (`lost` adelanta `since`) y tiene su aviso de fork.
+    Entonces, si nació de un proceso de un contenedor, su marca lo dice; si no, no la tiene."""
+    if start is None:
+        return False
+    birth = start / CLK_TCK - _boot_offset_ns() / 1e9   # su nacimiento en el reloj monotónico (/proc: CLOCK_BOOTTIME)
+    with _lock:
+        since = _state["since"]
+        e = _alive.get(pid)
+        if since is None or e is None or e.get("stale") or e.get("parent") is None:
+            return False
+        at = e.get("at")
+    # el aviso de fork llega después del nacimiento (truncado a ticks: un tick de tolerancia)
+    return since < birth and isinstance(at, (int, float)) and at >= birth - 1.0 / CLK_TCK
+
+
 def lost(now: float | None = None) -> None:
     """El kernel tiró avisos: lo que se daba por vivo ya no se puede probar. Las marcas de contenedor se quedan, por
     comprobar (cada una dice con qué proceso va)."""
