@@ -35,6 +35,7 @@ import re
 import secrets
 import time
 import unicodedata
+from pathlib import Path
 
 from arx import config, obstime, sshsig, throttle, totp
 from arx.i18n import lang, tr
@@ -73,14 +74,54 @@ def _path():
 
 
 def load() -> dict:
-    d = config.read_json(_path(), {}) or {}
+    d = read_with_base("accounts", _path()) or {}
     d = d if isinstance(d, dict) else {}
     d.setdefault("accounts", {})
     return d
 
 
 def _save(d: dict) -> None:
+    vouch_base("accounts")
     config.write_json(_path(), d)
+
+
+# ── la base de lo que una orden escribe (revisión C1) ─────────────────────────
+# Cada orden de cuentas (y de `arx remote`) lee el fichero, cambia lo suyo y lo escribe entero; el gate adopta la entrada
+# entera de la cuenta declarada. Lo que alguien pusiera a mano antes de que la orden leyera viajaría con su cambio.
+# Antes de escribir, el gate avala que los bytes que la orden leyó son los que él reconoce; si no, no se escribe.
+class BaseRefused(Exception):
+    """La orden iba a escribir sobre un fichero con cambios que el gate no reconoce: no se escribió nada."""
+
+
+_BASE: dict = {}
+
+
+def read_with_base(key: str, path, default=None):
+    """config.read_json, y la huella de los bytes de los que salió (si son los mismos que leyó read_json)."""
+    try:
+        raw = Path(path).read_bytes()
+    except OSError:
+        raw = None
+    d = config.read_json(path, {} if default is None else default)
+    try:
+        same = raw is None or config._parse(raw) == d
+    except ValueError:
+        same = False
+    _BASE[key] = (hashlib.sha256(raw).hexdigest() if raw is not None else None) if same else "unknown"
+    return d
+
+
+def vouch_base(key: str) -> None:
+    """Antes de escribir `key` (accounts, remote): ¿el gate reconoce los bytes que esta orden leyó? Si contesta que no,
+    BaseRefused (y el gate ya lo avisa). Solo con un pase: lo que se escribe sin pase el gate no lo adopta (lo que
+    endurece lo toma por su cuenta). Sin gate que mande, o el guardián, como siempre."""
+    if config.in_service() or not _GATE.get("grant") or not (_GATE["seen"] or gate_rules()):
+        return
+    r = _ask_gate({"op": "base", "file": key, "sha256": _BASE.get(key, "unknown")}, timeout=5.0)
+    if r is not None and "same" in r and not r["same"]:
+        what = ", ".join(str(x) for x in (r.get("what") or [])[:6]) or key
+        raise BaseRefused(tr("the file holds changes Arx's gate does not recognize ({what}): nothing was written. "
+                             "If they are yours:  sudo arx protect adopt", what=what))
 
 
 def exist() -> bool:

@@ -103,6 +103,53 @@ class SharedMappingStillOpen(t.TheServiceRunsIt):
         self.assertNotIn((st.st_dev, st.st_ino), self.t.inode_fds)
 
 
+class ReleasedBetweenTheQueueAndTheLease(t.TheServiceRunsIt):
+    """N1 (la prueba de concepto de la revisión, al revés): el otro suelta su mapeo entre «la cola está vacía» y la
+    lease; su cierre queda en la cola. Se contesta solo con ese cierre ya atendido."""
+
+    def test_a_close_queued_just_before_the_lease_is_handled_before_answering(self):
+        good = "print('versión 2')\n"
+        self.deploy()
+        self.assertIsNotNone(self.runs())
+        opwrites.clear()
+        self.writer_open = True                    # mapeado con escritura por el servicio
+        self.put(self.script, PAYLOAD)
+        self.put(self.script, good)
+        queue, real = [], self.t.settled
+
+        def kernel_and_loop():
+            if queue:                              # en la cola: lo ve quien mire después
+                if self.t.lock.locked():           # el bucle del gate aún no lo ha leído
+                    return False
+                self.closes(queue.pop())           # el bucle lo lee y lo atiende
+                return real()
+            ok = real()
+            if ok and self.writer_open:            # justo después de mirar, el munmap del otro:
+                queue.append(t.SERVICE)            # su cierre se encola…
+                self.writer_open = False           # …y después deja de estar abierto para escribir
+            return ok
+
+        self.t.settled = kernel_and_loop
+        self.assertIsNone(self.runs())
+        st = os.stat(self.script)
+        self.assertNotIn((st.st_dev, st.st_ino), self.t.authored)
+
+
+class TheSessionRewritingIt(t._Tracked):
+    def test_a_question_while_the_session_rewrites_it_keeps_its_open_pending(self):
+        """N2: la lease no se concede porque la propia sesión lo tiene abierto; lo confirmado de antes deja de contar,
+        y lo que ahora escribe la sesión se confirma al cerrarlo."""
+        self.deploy()
+        self.opens(t.OPERATOR)                     # lo vuelve a desplegar
+        self.writer_open = True
+        self.assertIsNone(self.authored())
+        self.assertEqual(len(self.t.pending), 1)
+        self.writer_open = False
+        self.closes(t.OPERATOR)
+        self.t.drained()
+        self.assertEqual(self.authored()["account"], "ana")
+
+
 class TheLowOnes(t._Tracked):
     def test_writes_of_the_session_itself_do_not_void_its_own_deployment(self):
         self.opens(t.OPERATOR)

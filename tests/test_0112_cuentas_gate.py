@@ -72,15 +72,16 @@ class RootWritesAnAccount(_Gate):
 
     def test_it_does_not_slip_in_with_the_next_legitimate_change(self):
         """El intruso se escribe como «admin» (lo que el superadmin SÍ puede crear) y espera a que el superadmin cambie
-        algo. Cada operación declara qué cuentas tocó: el gate adopta esas y nada más."""
+        algo. Revisión C1: la orden no escribe encima de lo que el gate no reconoce (lo avisa y manda a protect adopt)."""
         self.start()
         self.intruder(role="admin")
         self.assertEqual(self.login("mperez", KEY, "accounts", "account passwd"), "mperez")
-        self.assertTrue(accounts.passwd("mperez", "una clave nueva y bien larga")[0])
+        with self.assertRaises(accounts.BaseRefused):
+            accounts.passwd("mperez", "una clave nueva y bien larga")
         self.assertNotIn("intruso", self.k.accts["accounts"])
-        self.assertEqual(self.login("mperez", "una clave nueva y bien larga"), "mperez", "su cambio sí se adoptó")
+        self.assertEqual(self.login("mperez", KEY), "mperez", "sigue la clave de antes")
         self.assertIsNone(self.login("intruso", "la clave larga del intruso"))
-        self.assertTrue(self.tampered(), "y se avisa: con ese cambio venía otro que nadie declaró")
+        self.assertTrue(self.tampered(), "y se avisa")
 
     def test_opening_the_window_adopts_nothing_either(self):
         """Hasta la 0.1.1, una apertura válida adoptaba TODO lo que hubiera en disco."""

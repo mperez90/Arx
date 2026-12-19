@@ -592,27 +592,45 @@ class Tracker:
             return None
         key = (dev, ino)
         deadline = time.monotonic() + CANDIDATE_WAIT_S
-        # revisión global (B101-2): se contesta con la cola del gate leída y atendida hasta ahora (una escritura de otro
-        # en ese inodo, justo antes del exec, ya lo anuló); si no da tiempo, no cuenta
-        while key in self.candidates or not self.settled():
+        now = time.time() if now is None else now
+        while True:
+            # revisión global (B101-2): se contesta con la cola del gate leída y atendida hasta ahora (una escritura de
+            # otro en ese inodo, justo antes del exec, ya lo anuló); si no da tiempo, no cuenta
+            while key in self.candidates or not self.settled():
+                if time.monotonic() >= deadline:
+                    return None
+                time.sleep(0.002)
+            with self.lock:
+                rec = self.authored.get(key)
+                if rec is None or not 0 <= now - rec["at"] <= KEEP_S:
+                    return None
+                # R1: una escritura por un mapeo compartido no da eventos hasta soltarlo. Una lease de lectura sobre el
+                # inodo solo se concede si nadie lo tiene abierto para escribir (ni mapeado con escritura): si no se
+                # concede, no cuenta y queda anulado
+                fd2 = self.inode_fds.get(key)
+                if fd2 is None or not _lease(fd2, True):
+                    self.counts["writer_open"] += 1
+                    self._void(key)
+                    return None
+                try:
+                    # N1: con la lease puesta, otra vez la cola: un cierre encolado justo antes de concederse (el núcleo
+                    # encola el cierre y después deja de contarlo como abierto para escribir) ya se habrá atendido
+                    if self.settled():
+                        return dict(rec)
+                finally:
+                    _lease(fd2, False)
             if time.monotonic() >= deadline:
                 return None
             time.sleep(0.002)
-        now = time.time() if now is None else now
-        with self.lock:
-            rec = self.authored.get(key)
-            if rec is None or not 0 <= now - rec["at"] <= KEEP_S:
-                return None
-            # R1: una escritura por un mapeo compartido no da eventos hasta soltarlo. Una lease de lectura sobre el
-            # inodo solo se concede si nadie lo tiene abierto para escribir (ni mapeado con escritura): si no se
-            # concede, no cuenta y queda anulado
-            fd2 = self.inode_fds.get(key)
-            if fd2 is None or not _lease(fd2, True):
-                self.counts["writer_open"] += 1
-                self._taint(key)
-                return None
-            _lease(fd2, False)
-            return dict(rec)
+
+    def _void(self, key: tuple[int, int]) -> None:
+        """Lo confirmado de ese inodo deja de contar. Si la propia sesión de la ventana lo tiene abierto (lo está
+        reescribiendo), lo pendiente sigue: su cierre ya exige la lease (N2); si no, se anula todo."""
+        if any(k[1:] == key for k in self.pending):
+            self.authored.pop(key, None)
+            self.counts["voided"] += 1
+        else:
+            self._taint(key)
 
     def settled(self) -> bool:
         """¿Todo lo que el núcleo encoló hasta ahora está leído y atendido? La cola vacía y, después, ningún lote a

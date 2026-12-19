@@ -138,6 +138,25 @@ def _read_raw(key: str) -> bytes | None:
         return None
 
 
+def _read_raw_sig(path) -> tuple[bytes | None, tuple | None]:
+    """Los bytes de un fichero y su firma para el vigilante (como _watch_sig), del mismo descriptor (revisión C2: lo
+    que se adopta y la firma que el vigilante da por conocida son el mismo fichero)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return None, None
+    try:
+        st = os.fstat(fd)
+        chunks = []
+        while chunk := os.read(fd, 1 << 20):
+            chunks.append(chunk)
+        return b"".join(chunks), (st.st_ino, st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None, None
+    finally:
+        os.close(fd)
+
+
 def _raw_sha(raw: bytes | None) -> str | None:
     return hashlib.sha256(raw).hexdigest() if raw is not None else None
 
@@ -3080,6 +3099,8 @@ class Keeper:
             reply = self._grant_check(req, pid)
         elif op == "wrote":
             reply = self._wrote(req, pid)
+        elif op == "base":   # C1: la base de lo que una orden va a escribir
+            reply = self._base(req)
         elif op == "attest":
             reply = self._attest(str(req.get("file") or ""))
         elif op == "permit" and has_accounts:
@@ -3496,13 +3517,13 @@ class Keeper:
                 return {"ok": False, "why": "grant"}
             # G1: lo que quien anuncia escribió (accounts.json y secrets.json con su huella), no lo que haya al atenderlo
             try:
-                disk = self._announced_accounts(req.get("sha256"))
+                disk, sigs = self._announced_accounts_sig(req.get("sha256"))
             except Exception:  # noqa: BLE001
                 return {"ok": False, "why": "snapshot"}
             if disk is None:
                 return {"ok": False, "why": "changed"}
             if g and g.get("first_key") and not service:
-                return self._first_key_only(g, disk, w, key)
+                return self._first_key_only(g, disk, w, key, sigs)
             targets = req.get("targets") if isinstance(req.get("targets"), list) else []
             new, refused = accounts.adopt(self.accts, disk, g["account"] if g else None, g["perm"] if g else None,
                                           self.auth, service=service, targets=targets,
@@ -3518,7 +3539,7 @@ class Keeper:
                        (new.get("secrets") or {}).get(n)]
             self.accts = new
             self._persist_auth()
-            w.update(sig=_watch_sig(key), since=0.0)
+            w.update(sig=sigs, since=0.0)   # C2: la firma de los bytes adoptados (lo no declarado, a volver a mirar)
             if self.totp_wait and g and g.get("factor") == "seed" and g["account"] in renewed:
                 self._abandon_locked(g["account"])   # rehizo su código con sus 12 palabras: salida sin reiniciar
             if refused:
@@ -3537,7 +3558,7 @@ class Keeper:
             return {"ok": False, "why": "grant"}
         # revisión global (M2): se adopta lo que quien anuncia escribió, no lo que haya en el disco al atenderlo (otro
         # pudo renombrar encima su fichero entretanto): el anuncio lleva la huella de lo escrito y tiene que coincidir
-        raw = _read_raw(key)
+        raw, sig = _read_raw_sig(_watched_path(key))
         if not isinstance(req.get("sha256"), str) or req["sha256"] != _raw_sha(raw):
             return {"ok": False, "why": "changed"}
         cur = _project_raw(key, raw)
@@ -3548,36 +3569,75 @@ class Keeper:
             ok = not config_outside_op(g["op"], self.files.get("config"), cur)
         if ok:
             self.files[key] = cur
-            w.update(sig=_watch_sig(key), since=0.0, told=None)
+            w.update(sig=(sig,), since=0.0, told=None)
         return {"ok": ok, **({} if ok else {"why": "grant"})}
 
     def _announced_accounts(self, want) -> dict | None:
+        return self._announced_accounts_sig(want)[0]
+
+    def _announced_accounts_sig(self, want) -> tuple[dict | None, tuple]:
         """G1: la foto de las cuentas de los bytes que declara el anuncio: accounts.json y secrets.json se leen una vez y
         solo valen con la huella declarada (si no coincide, None); de un fichero que el anuncio no declara se toma lo que
-        ya tiene el gate."""
+        ya tiene el gate. Y la firma de cada fichero leído, del mismo descriptor (C2; None el no declarado)."""
         from arx import accounts
         want = want if isinstance(want, dict) else {}
-        parsed = {}
-        for name, path in (("accounts", config.config_dir() / "accounts.json"), ("secrets", config.secrets_path())):
+        parsed, sigs = {}, [None, None]
+        for i, (name, path) in enumerate((("accounts", config.config_dir() / "accounts.json"),
+                                          ("secrets", config.secrets_path()))):
             if name not in want:
                 continue
-            try:
-                raw = path.read_bytes()
-            except OSError:
-                raw = None
+            raw, sigs[i] = _read_raw_sig(path)
             if not isinstance(want[name], str) or want[name] != _raw_sha(raw):
-                return None
+                return None, tuple(sigs)
             try:
                 parsed[name] = json.loads(raw.decode("utf-8")) if raw else {}
             except (ValueError, UnicodeDecodeError):
-                return None
+                return None, tuple(sigs)
         secrets_data = parsed.get("secrets", {})
         if "accounts" in parsed:
-            return accounts.snapshot(held=self._held(), data=parsed["accounts"], secrets_data=secrets_data)
+            return accounts.snapshot(held=self._held(), data=parsed["accounts"], secrets_data=secrets_data), tuple(sigs)
         return accounts.snapshot(held=self._held(), secrets_data=secrets_data, photos=self.accts.get("accounts") or {},
-                                 doc=self.accts.get("doc") or {})
+                                 doc=self.accts.get("doc") or {}), tuple(sigs)
 
-    def _first_key_only(self, g: dict, disk: dict, w: dict, key: str) -> dict:
+    def _base(self, req: dict) -> dict:
+        """C1: antes de que una orden escriba accounts.json o remote.json, ¿los bytes que leyó (su huella) son los que el
+        gate reconoce? Si no, no debe escribir encima: se avisa (crítico, una vez por contenido) y se contesta que no."""
+        key = str(req.get("file") or "")
+        want = req.get("sha256")
+        if key == "accounts":
+            if not self.accts.get("accounts"):
+                return {"ok": True, "same": True}    # sin cuentas en la foto no hay nada que avalar
+            disk = self._announced_accounts({"accounts": want}) if isinstance(want, str) else None
+            if disk is None:
+                return {"ok": True, "same": False, "what": ["accounts.json"]}
+            mine = self.accts
+            what = sorted(n for n in set(disk["accounts"]) | set(mine.get("accounts") or {})
+                          if disk["accounts"].get(n) != (mine.get("accounts") or {}).get(n)) + \
+                [k for k in sorted(set(disk.get("doc") or {}) | set(mine.get("doc") or {}))
+                 if (disk.get("doc") or {}).get(k) != (mine.get("doc") or {}).get(k)]
+            if what:
+                self._tell_tampered("accounts", disk, what)
+            return {"ok": True, "same": not what, "what": what[:12]}
+        if key == "remote":
+            raw = _read_raw("remote")
+            if want != _raw_sha(raw):
+                return {"ok": True, "same": False, "what": ["remote.json"]}
+            cur = _project_raw("remote", raw)
+            same = cur == self.files.get("remote") or _remote_hardens(self.files.get("remote"), cur)
+            if not same:
+                self._tell_tampered("remote", cur, ["remote.json"])
+            return {"ok": True, "same": same, "what": [] if same else ["remote.json"]}
+        return {"ok": False, "why": "file"}
+
+    def _tell_tampered(self, key: str, cur, what: list) -> None:
+        """El aviso crítico de un fichero cambiado sin cuenta, una vez por contenido (el mismo que el del vigilante)."""
+        w = self.watch.setdefault(key, {"sig": None, "since": 0.0, "told": None})
+        digest = hashlib.sha256(json.dumps(cur, sort_keys=True, default=str).encode()).hexdigest()
+        if w.get("told") != digest:
+            w["told"] = digest
+            self._event("self_state_tampered", file=key, what=[str(x)[:60] for x in what[:12]])
+
+    def _first_key_only(self, g: dict, disk: dict, w: dict, key: str, sigs=None) -> dict:
         """Verificación O-N2: el pase de la primera llave (con el código, por accounts.require_key) solo adopta llaves
         nuevas en la propia cuenta; cualquier otro cambio, nada."""
         name = g["account"]
@@ -3593,7 +3653,7 @@ class Keeper:
         new = {**self.accts, "accounts": {**self.accts["accounts"], name: {**mine, "keys": theirs["keys"]}}}
         self.accts = new
         self._persist_auth()
-        w.update(sig=_watch_sig(key), since=0.0)
+        w.update(sig=sigs if sigs is not None else _watch_sig(key), since=0.0)
         self._event("self_accounts_adopted", peer=g.get("pid"), accounts=sorted(new.get("accounts") or {}), by=name)
         return {"ok": True, "adopted": True, "refused": []}
 

@@ -1670,8 +1670,8 @@ def _channel_findings(st: dict, tracked: dict, now: float) -> list[dict]:
                         "detail": tr("canary echo key missing or changed: {n} bait(s) cannot open their echo",
                                      n=len(broken) or int(st.get("rejected") or 0)),
                         "why": tr("canary.keys was deleted, replaced or no longer opens on this machine, or echoes "
-                                  "arrive that it cannot open: a use of those baits would go unseen. If you did not do "
-                                  "it, someone with root touched Arx's state. Plant new ones:  sudo arx canaries rotate "
+                                  "arrive that it cannot open: plant new baits and their use is reported again. If you "
+                                  "did not do it, someone with root touched Arx's state:  sudo arx canaries rotate "
                                   "--new-key"),
                         "fp_key": f"canary_echo_key|{len(broken)}|{int(st.get('rejected') or 0)}"})
     for k, d in (st.get("drops") or {}).items():   # H2: usos que el relevo no guardó (inundado)
