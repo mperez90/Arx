@@ -107,10 +107,13 @@ def _names(gate: bool) -> tuple[str, str, str]:
         (REQUEST, "profile-", "profile-last.json")
 
 
-def request(seconds: int, gate: bool = False) -> dict:
-    """Lo que hace `arx profile`: deja la petición para el guardián (o el gate) en marcha."""
-    seconds = max(10, min(int(seconds), MAX_SECONDS))
+def request(seconds: int, gate: bool = False, memory: bool = False) -> dict:
+    """Lo que hace `arx profile`: deja la petición para el guardián (o el gate) en marcha. `memory`: qué memoria crece
+    (tracemalloc) en vez de en qué se gasta la CPU."""
+    seconds = max(10, min(int(seconds), MEMORY_MAX_SECONDS if memory else MAX_SECONDS))
     req = {"seconds": seconds, "at": time.time()}
+    if memory:
+        req["memory"] = True
     config.write_json(_path(_names(gate)[0]), req)
     return req
 
@@ -131,8 +134,8 @@ def maybe_start(gate: bool = False) -> bool:
     except OSError:
         pass
     _running.set()
-    threading.Thread(target=_run, args=(int(req["seconds"]),), kwargs={"gate": gate}, name="arx-profile",
-                     daemon=True).start()
+    threading.Thread(target=_run, args=(int(req["seconds"]),), kwargs={"gate": gate, "memory": bool(req.get("memory"))},
+                     name="arx-profile", daemon=True).start()
     return True
 
 
@@ -241,12 +244,12 @@ def _count_spawns(counter: collections.Counter, lock: threading.Lock, callers: c
     return original, init
 
 
-def _run(seconds: int, gate: bool = False) -> None:
+def _run(seconds: int, gate: bool = False, memory: bool = False) -> None:
     _req, prefix, last = _names(gate)
     try:
-        report = measure(seconds)
+        report = measure_memory(seconds) if memory else measure(seconds)
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-        path = _path(f"{prefix}{stamp}.txt")
+        path = _path(f"{prefix}{'mem-' if memory else ''}{stamp}.txt")
         path.write_text(report, encoding="utf-8")
         os.chmod(path, 0o600)
         config.write_json(_path(last), {"file": str(path), "at": time.time()}, soft=True)
@@ -387,6 +390,107 @@ def measure(seconds: int, hz: int = SAMPLE_HZ, cpu_ns=_thread_cpu_ns) -> str:
     return "\n".join(lines) + "\n"
 
 
+# ── memoria (campo 0.1.2rc3, H1) ─────────────────────────────────────────────
+# `arx profile --memory`: qué crece dentro del proceso, por línea de código. tracemalloc se enciende al empezar (si no
+# lo estaba ya, p. ej. con PYTHONTRACEMALLOC en un laboratorio) y solo ve lo reservado desde entonces: justo lo que
+# crece. Al final: la diferencia por línea y por pila entre la primera y la última instantánea, los objetos de cada
+# tipo que hay de más (gc), los hilos por nombre y la memoria del proceso y de su cgroup a cada minuto. Cuesta memoria
+# mientras dura (las pilas de lo reservado): por eso tiene su propio tope de tiempo y se apaga al acabar.
+MEMORY_MAX_SECONDS = 4 * 3600
+MEMORY_FRAMES = 12
+MEMORY_TOP = 40
+MEMORY_TRACES = 12
+
+
+def _status_kb() -> dict[str, int]:
+    out = {}
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                key, _sep, rest = line.partition(":")
+                if key in ("VmRSS", "RssAnon", "RssFile", "VmHWM", "Threads"):
+                    out[key] = int(rest.split()[0])
+    except (OSError, ValueError, IndexError):
+        pass
+    return out
+
+
+def _type_counts() -> collections.Counter:
+    import gc
+    c: collections.Counter = collections.Counter()
+    for o in gc.get_objects():
+        c[type(o).__qualname__] += 1
+    return c
+
+
+def _mem_line(t0: float) -> str:
+    import tracemalloc
+    from arx.modules import vitals
+    st, own = _status_kb(), vitals.own_memory()
+    traced = tracemalloc.get_traced_memory()[0] >> 10 if tracemalloc.is_tracing() else 0
+    cg = (f" · cgroup anon {own['anon'] >> 20} MiB file {own['file'] >> 20} MiB"
+          if own.get("anon") is not None else "")
+    return (f"  +{int(time.time() - t0):>6} s  rss {st.get('VmRSS', 0) >> 10} MiB  anon {st.get('RssAnon', 0) >> 10} MiB"
+            f"  traced {traced >> 10} MiB  threads {st.get('Threads', 0)}{cg}")
+
+
+def measure_memory(seconds: int, frames: int = MEMORY_FRAMES, step_s: float = 60.0) -> str:
+    """Mide `seconds` y devuelve el informe de qué memoria creció."""
+    import gc
+    import tracemalloc
+    started = not tracemalloc.is_tracing()
+    if started:
+        tracemalloc.start(frames)
+    try:
+        t0 = time.time()
+        gc.collect()
+        types0, snap0 = _type_counts(), tracemalloc.take_snapshot()
+        curve = [_mem_line(t0)]
+        end = t0 + seconds
+        while time.time() < end:
+            time.sleep(max(0.0, min(step_s, end - time.time())))
+            curve.append(_mem_line(t0))
+        gc.collect()
+        types1, snap1 = _type_counts(), tracemalloc.take_snapshot()
+        names = collections.Counter(t.name.rstrip("0123456789-_") or t.name for t in threading.enumerate())
+        garbage = len(gc.garbage)
+    finally:
+        if started:
+            tracemalloc.stop()
+    flt = (tracemalloc.Filter(False, tracemalloc.__file__), tracemalloc.Filter(False, __file__))
+    snap0, snap1 = snap0.filter_traces(flt), snap1.filter_traces(flt)
+    by_line = snap1.compare_to(snap0, "lineno")
+    by_tb = snap1.compare_to(snap0, "traceback")
+    grew = sum(d.size_diff for d in by_line)
+    lines = [f"Arx · memoria durante {seconds} s (tracemalloc, {frames} marcos{'' if started else ', ya encendido'})",
+             f"  crecimiento trazado: {grew / 1048576:+.2f} MiB en {sum(d.count_diff for d in by_line):+d} bloques"
+             f" · gc.garbage {garbage}", "", "Memoria a cada paso:", *curve, "",
+             f"Lo que más creció, por línea (top {MEMORY_TOP}):"]
+    for d in by_line[:MEMORY_TOP]:
+        fr = d.traceback[0]
+        lines.append(f"  {d.size_diff / 1024:+10.1f} KiB {d.count_diff:+8d} bloques  ({d.size / 1024:.1f} KiB)  "
+                     f"{_short(fr.filename)}:{fr.lineno}")
+    lines += ["", f"Las pilas que más crecieron (top {MEMORY_TRACES}):"]
+    for d in by_tb[:MEMORY_TRACES]:
+        lines.append(f"  {d.size_diff / 1024:+10.1f} KiB {d.count_diff:+8d} bloques")
+        for fr in list(d.traceback)[-8:]:
+            lines.append(f"      {_short(fr.filename)}:{fr.lineno}")
+    diff = sorted(((types1[k] - types0.get(k, 0), k) for k in types1), reverse=True)
+    lines += ["", "Objetos de más, por tipo (gc):"]
+    lines += [f"  {n:+9d}  {k}  ({types1[k]})" for n, k in diff[:25] if n > 0]
+    lines += ["", "Hilos vivos al acabar: " + ", ".join(f"{k}×{v}" for k, v in names.most_common())]
+    return "\n".join(lines) + "\n"
+
+
+def _short(path: str) -> str:
+    """De la ruta, lo que dice el módulo (arx/modules/x.py, o el de la biblioteca estándar): nada del host."""
+    path = str(path)
+    i = path.rfind("/arx/")
+    if i >= 0:
+        return path[i + 1:]
+    return "/".join(path.split("/")[-2:])
+
+
 def last_report(gate: bool = False) -> tuple[str | None, str | None]:
     """(texto del último informe, error) para `arx profile`."""
     meta = config.read_json(_path(_names(gate)[2]), {}) or {}
@@ -402,7 +506,7 @@ def last_report(gate: bool = False) -> tuple[str | None, str | None]:
 SYSTEMCTL_TIMEOUT_S = 15
 
 
-def run_cli(seconds: int, wait: bool = True, gate: bool = False) -> int:
+def run_cli(seconds: int, wait: bool = True, gate: bool = False, memory: bool = False) -> int:
     from arx.i18n import tr
     if not (hasattr(os, "geteuid") and os.geteuid() == 0):
         print(tr("arx profile needs root (it reads Arx's state)"))
@@ -423,7 +527,7 @@ def run_cli(seconds: int, wait: bool = True, gate: bool = False) -> int:
         return 1
     last = _names(gate)[2]
     before = (config.read_json(_path(last), {}) or {}).get("at", 0)
-    req = request(seconds, gate=gate)
+    req = request(seconds, gate=gate, memory=memory)
     print(tr("profile requested for {s} s: the gate starts it within 2 s", s=req["seconds"]) if gate else
           tr("profile requested for {s} s: the guard starts it at its next sweep (30 s at most)", s=req["seconds"]))
     if not wait:

@@ -2863,6 +2863,8 @@ ES = {
         'el gate (arx-gate.service) no está en marcha: no hay nada que medir',
     'profile requested for {s} s: the gate starts it within 2 s':
         'perfilado pedido para {s} s: el gate lo empieza en 2 s como mucho',
+    'what memory grows instead of where the CPU goes (tracemalloc, by line of code)':
+        'qué memoria crece en vez de en qué se gasta la CPU (tracemalloc, por línea de código)',
     ' · {v} from verified nodes': ' · {v} de nodos verificados',
     '  verified node  {v}': '  nodo verificado {v}',
     'off (network.attest = off)': 'apagada (network.attest = off)',

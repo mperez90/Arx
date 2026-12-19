@@ -606,6 +606,84 @@ def _bak_diff_text(diff: dict) -> str:
               date=diff["bak"], known=diff["known"], diff="; ".join(parts))
 
 
+# ── la memoria del propio proceso (campo 0.1.2rc3, H1) ───────────────────────
+CGROUP_ROOT = "/sys/fs/cgroup"
+
+
+def _read(path: str) -> str | None:
+    try:
+        with open(path, encoding="ascii", errors="replace") as f:
+            return f.read(65536)
+    except OSError:
+        return None
+
+
+def own_cgroup(proc: str = "/proc/self/cgroup", root: str | None = None) -> str | None:
+    """El directorio del cgroup v2 de este proceso (`0::/system.slice/arx.service`), o None (v1, fuera de Linux)."""
+    text = _read(proc)
+    for line in (text or "").splitlines():
+        if line.startswith("0::"):
+            rel = line[3:].strip()
+            if rel and "\n" not in rel and ".." not in rel.split("/"):
+                return (root or CGROUP_ROOT) + rel
+    return None
+
+
+def _kv(text: str | None) -> dict[str, str]:
+    out = {}
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            out[parts[0]] = parts[1]
+    return out
+
+
+def _int(v) -> int | None:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _pressure(text: str | None) -> dict:
+    """memory.pressure: {"some": {"avg10": .., "avg60": .., "total": µs}, "full": {...}}."""
+    out: dict = {}
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if not parts or parts[0] not in ("some", "full"):
+            continue
+        vals = {}
+        for p in parts[1:]:
+            k, _sep, v = p.partition("=")
+            try:
+                vals[k] = float(v) if k != "total" else int(v)
+            except ValueError:
+                continue
+        out[parts[0]] = vals
+    return out
+
+
+def own_memory(cg: str | None = None) -> dict:
+    """La memoria de este proceso según su cgroup: actual, anónima y de ficheros, los topes (memory.high y memory.max;
+    None = sin tope), los eventos de tope alcanzado y la presión (PSI). Lo que no se pueda leer queda en None."""
+    cg = cg or own_cgroup()
+    out: dict = {"cgroup": cg, "current": None, "anon": None, "file": None, "high": None, "max": None,
+                 "events_high": None, "events_max": None, "oom_kill": None, "pressure": {}}
+    if not cg:
+        return out
+    out["current"] = _int((_read(f"{cg}/memory.current") or "").strip())
+    stat = _kv(_read(f"{cg}/memory.stat"))
+    out["anon"], out["file"] = _int(stat.get("anon")), _int(stat.get("file"))
+    for key in ("high", "max"):
+        raw = (_read(f"{cg}/memory.{key}") or "").strip()
+        out[key] = None if raw in ("", "max") else _int(raw)
+    ev = _kv(_read(f"{cg}/memory.events"))
+    out["events_high"], out["events_max"], out["oom_kill"] = (_int(ev.get("high")), _int(ev.get("max")),
+                                                               _int(ev.get("oom_kill")))
+    out["pressure"] = _pressure(_read(f"{cg}/memory.pressure"))
+    return out
+
+
 # ── todo junto ───────────────────────────────────────────────────────────────
 def status() -> dict:
     """Para watch.json: lo que lee `arx doctor` y `arx status`."""
