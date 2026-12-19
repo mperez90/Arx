@@ -108,6 +108,7 @@ LEARNING_KINDS = frozenset({
     "hidden_mount", "system_binary_modified", "bpf_load",
     # revisión 0.1.2 (04-A1/A2/A3/M8): la salud del propio guardián no depende de lo normal del servidor
     "disk_full", "disk_low", "sensor_down", "detector_failed", "state_corrupt", "log_flooded",
+    "own_memory",   # campo 0.1.2rc3 (H1): su memoria cerca del tope
     # revisión de L1 (#7): el escudo del núcleo incompleto se avisa también al aprender
     "kernel_shield_degraded",
     # 0.1.2 · canarios (idea A): el eco externo de un cebo no depende de lo normal del servidor
@@ -2838,6 +2839,60 @@ def _vitals_tick() -> None:
         _quietly(lambda rec=rec: response.record(rec), None)
 
 
+# ── la memoria propia (campo 0.1.2rc3, H1) ───────────────────────────────────
+# Un hilo propio, no el barrido: ahogado por memoria, el barrido es justo lo que se frena. Mira el cgroup cada
+# vitals.MEM_CHECK_S; si toca, el guardián se reinicia él mismo de forma ordenada: lo apunta en el registro, avisa por
+# los canales, deja la marca para su ExecStopPost (no es una parada) y sale por el mismo camino que una parada
+# (atexit: la memoria de red, la de DNS, las ventanas de autenticación y el tiempo observado se guardan). systemd lo
+# vuelve a arrancar a los RestartSec (Restart=always); si no pudiera, arx-revive.timer.
+_memwatch_on = [False]
+
+
+def _memwatch_start(cfg: dict) -> bool:
+    if _memwatch_on[0] or not vitals.own_cgroup():
+        return False
+    _memwatch_on[0] = True
+
+    def loop() -> None:
+        while True:
+            time.sleep(vitals.MEM_CHECK_S)
+            try:
+                act = vitals.check_memory()
+            except Exception as _err:  # noqa: BLE001 - un fallo al leer el cgroup no tumba nada
+                vitals.swallowed("guard._memwatch", _err)
+                continue
+            if act:
+                _memory_restart(cfg, act)
+                return
+
+    threading.Thread(target=loop, name="arx-memwatch", daemon=True).start()
+    return True
+
+
+def _memory_restart(cfg: dict, act: dict, exit_now=None) -> None:
+    """El reinicio ordenado por memoria: registro, aviso, marca y salida (la hace `exit_now`; en las pruebas, otra)."""
+    import socket
+    from arx.modules import selfprotect, service
+    m = act.get("reading") or {}
+    n = vitals.memory_restart_done()
+    mem = vitals.memory_text(m)
+    detail = tr("Arx restarted itself in an orderly way because of its memory ({mem}); what it keeps when stopping "
+                "was saved and systemd starts it again in seconds", mem=mem)
+    if n >= 3:
+        detail += " · " + tr("{n} restarts in 6 h: its memory keeps growing (see arx doctor)", n=n)
+    _quietly(lambda: response.record({"kind": "self_memory_restart", "sev": "crit" if n >= 3 else "high",
+                                      "detail": detail, "reason": act.get("reason"), "anon": m.get("anon"),
+                                      "cap": vitals.memory_limit(m), "events_high": m.get("events_high"),
+                                      "pressure_full_avg60": vitals._full60(m), "restarts_6h": n}), None)
+    _quietly(service.mark_memory_restart, False)
+    print("  ⚠ " + detail, flush=True)
+    if notify.channels(cfg):
+        _quietly(lambda: notify.send(tr("♻ {host}: {detail}", host=socket.gethostname(), detail=detail), cfg,
+                                     budget_s=20.0), None)
+    _quietly(persist_watch_status, None)
+    (exit_now or selfprotect.exit_now)(0)
+
+
 def _sweep_failed(e: BaseException, cfg: dict) -> None:
     """A3: un barrido entero falló. Al tercero seguido, aviso directo por los canales (sin pasar por el barrido, que es
     lo que falla) y al registro."""
@@ -3073,6 +3128,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _register_sensors(_wakeup)
         if hangguard.in_service():   # L4-8: quien vigila a los hilos (y saca al que se queda en el núcleo); solo
             _quietly(hangguard.start, None)   # en el servicio de systemd, como root en Linux
+            _quietly(lambda: _memwatch_start(cfg), False)   # campo 0.1.2rc3 (H1): su memoria, antes del tope
             _quietly(response.reapply_overmounts, None)   # revisión L4 ronda 3: lo tapado vuelve a taparse al arrancar
         _quietly(persist_watch_status, None)
         _quietly(_canary_ops_start, None)   # 0.1.2 · canarios (X1): lo de la CLI con los cebos, aquí; su pid, apuntado

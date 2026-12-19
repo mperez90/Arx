@@ -614,6 +614,22 @@ PLANNED_STOP = "/run/arx/planned-stop"
 PLANNED_STOP_S = 300
 # El preinst la deja al parar un Arx activo antes de reemplazar su zipapp; el postinst lo arranca si sigue.
 UPGRADE_MARK = "/run/arx/package-upgrade-active"
+# Campo 0.1.2rc3 (H1): el guardián se reinicia él mismo por su memoria (ya lo registró y avisó): su ExecStopPost no
+# lo cuenta como una parada.
+MEMORY_RESTART = "/run/arx/memory-restart"
+
+
+def mark_memory_restart() -> bool:
+    try:
+        os.makedirs(os.path.dirname(MEMORY_RESTART), mode=0o755, exist_ok=True)
+        fd = os.open(MEMORY_RESTART, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.write(fd, f"{time.time():.0f}\n".encode())
+        finally:
+            os.close(fd)
+        return True
+    except OSError:
+        return False
 
 
 def clear_upgrade_mark(env=None) -> bool:
@@ -950,6 +966,14 @@ def stopped(env=None, notify_send=None) -> int:
     if planned:  # una marca vieja no se traga una parada de verdad
         # la deja la desinstalación o una actualización del paquete (que además deja su marca y vuelve a arrancarlo)
         _final_beat("upgrade" if os.path.exists(UPGRADE_MARK) else "uninstall")
+        return 0
+    try:   # campo 0.1.2rc3 (H1): el reinicio por memoria que el propio guardián ya registró y avisó
+        memory = time.time() - os.stat(MEMORY_RESTART).st_mtime < PLANNED_STOP_S
+        os.unlink(MEMORY_RESTART)
+    except OSError:
+        memory = False
+    if memory and env.get("SERVICE_RESULT", "success") == "success":
+        _final_beat("memory")
         return 0
     from arx.modules import response, witness
     pause = witness.pause_info()

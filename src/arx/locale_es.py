@@ -2865,6 +2865,27 @@ ES = {
         'perfilado pedido para {s} s: el gate lo empieza en 2 s como mucho',
     'what memory grows instead of where the CPU goes (tracemalloc, by line of code)':
         'qué memoria crece en vez de en qué se gasta la CPU (tracemalloc, por línea de código)',
+    # campo 0.1.2rc3 (H1): la memoria del propio guardián
+    "Arx restarted itself in an orderly way because of its memory ({mem}); what it keeps when stopping was saved and "
+    "systemd starts it again in seconds":
+        "Arx se reinició solo, de forma ordenada, por su memoria ({mem}); lo que guarda al parar quedó guardado y "
+        "systemd lo vuelve a arrancar en segundos",
+    '{n} restarts in 6 h: its memory keeps growing (see arx doctor)':
+        '{n} reinicios en 6 h: su memoria sigue creciendo (mira arx doctor)',
+    '♻ {host}: {detail}': '♻ {host}: {detail}',
+    'Arx restarts itself in an orderly way before its cap; to profile what grows:  sudo arx profile --memory '
+    '--seconds 3600':
+        'Arx se reinicia solo, de forma ordenada, antes de llegar a su tope; para ver qué crece:  sudo arx profile '
+        '--memory --seconds 3600',
+    "the guard's memory: {used} MB of its {cap} MB cap": 'la memoria del guardián: {used} MB de su tope de {cap} MB',
+    "the guard's memory: {used} MB": 'la memoria del guardián: {used} MB',
+    'it waits for memory {p} % of the time': 'espera a la memoria el {p} % del tiempo',
+    'near its cap the kernel slows the guard down and its alerts arrive late; at the cap Arx restarts itself in an '
+    'orderly way (what it keeps when stopping is saved)':
+        'cerca de su tope el núcleo frena al guardián y sus avisos llegan tarde; en el tope Arx se reinicia solo, de '
+        'forma ordenada (lo que guarda al parar queda guardado)',
+    'the guard restarted itself {n} time(s) in 6 h because of its memory (last: {at})':
+        'el guardián se reinició solo {n} vez/veces en 6 h por su memoria (la última: {at})',
     ' · {v} from verified nodes': ' · {v} de nodos verificados',
     '  verified node  {v}': '  nodo verificado {v}',
     'off (network.attest = off)': 'apagada (network.attest = off)',

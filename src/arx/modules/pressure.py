@@ -115,8 +115,31 @@ def _leaves() -> list[str]:
     return out
 
 
+def _unreclaimable(rel: str) -> int | None:
+    """Campo 0.1.2rc3 (H1): la memoria que se atribuye es la que no se puede devolver sin swap (anónima y tmpfs, de
+    memory.stat). memory.current cuenta también la caché de ficheros: el aviso de saturación culpaba a «user.slice
+    1494 MB», que era la caché de leer un informe. Sin memory.stat, memory.current."""
+    try:
+        with open(os.path.join(CGROUP_ROOT, rel, "memory.stat")) as f:
+            text = f.read()
+    except OSError:
+        return None
+    vals = {}
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) == 2 and parts[0] in ("anon", "shmem"):
+            try:
+                vals[parts[0]] = int(parts[1])
+            except ValueError:
+                return None
+    return sum(vals.values()) if "anon" in vals else None
+
+
 def _read_stat(rel: str, kind: str) -> int | None:
-    """cpu: usage_usec · io: bytes leídos y escritos (todos los discos) · memory: bytes en uso."""
+    """cpu: usage_usec · io: bytes leídos y escritos (todos los discos) · memory: bytes que no se pueden devolver
+    (anónima + tmpfs; sin memory.stat, en uso)."""
+    if kind == "memory" and (v := _unreclaimable(rel)) is not None:
+        return v
     try:
         with open(os.path.join(CGROUP_ROOT, rel, _STAT_FILES[kind])) as f:
             text = f.read()
