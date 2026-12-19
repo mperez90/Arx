@@ -105,6 +105,7 @@ class Sections(Base):
              "detail": "cuenta con uid 0 distinta de root: toor", "target": {"user": "toor"}, "_t": NOW,
              "status": "Arx contuvo por sí mismo una intrusión.\n    21:10 · impacto"}
         g = report.from_guard(self.owners, NOW, [e])
+        self.assertEqual(g[0]["source_kind"], "intrusion")
         self.assertEqual(g[0]["evidence"]["arx"], "Arx contuvo por sí mismo una intrusión.")
         self.assertIn("arx explain intrusion:alice", g[0]["todo"])
         t = [report._item("intrusions", "crit", "cuenta con uid 0 distinta de root: toor"),
@@ -213,6 +214,8 @@ class Assemble(Base):
         self.assertFalse(report.relates({"source": "triage.accounts"}))
         self.assertFalse(report.relates({"source": "users"}))
         self.assertTrue(report.relates({"source": "triage.processes"}))
+        self.assertFalse(report.relates({"source": "guard", "source_kind": "uid0_account"}))   # ya es su señal
+        self.assertTrue(report.relates({"source": "guard", "source_kind": "intrusion"}))
 
     def test_a_note_of_how_it_looked_is_still_clean_a_check_that_failed_is_not(self):
         acc = {"total": 0, "by_level": {}, "notable": []}

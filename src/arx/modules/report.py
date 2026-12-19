@@ -82,6 +82,7 @@ GUARD_KINDS = {
     "ports": frozenset({"listen_ports"}),
 }
 GUARD_DAYS = 7
+ACCOUNT_KINDS = frozenset({"uid0_account", "account_new_powerful"})   # lo que el guardián dice de la cuenta misma
 # las señales que, en una cuenta de nivel 3-4, son algo que mirar hoy (alto); las demás, un vistazo (medio)
 STRONG_SIGNALS = frozenset({"new_account", "uid0_other", "key_after_seal", "group_new", "empty_password", "dormant",
                             "new_origin"})
@@ -117,12 +118,13 @@ def _iso(t: float | None) -> str | None:
 
 def _item(section: str, sev: str, title: str, why: str = "", evidence: dict | None = None,
           certainty: str | None = None, todo: str | None = None, source: str = "", accounts=(),
-          ref: str | None = None) -> dict:
+          ref: str | None = None, source_kind: str | None = None) -> dict:
     """Un hallazgo del informe: qué, por qué importa, su evidencia, su certeza y qué hacer."""
     return {"section": section, "sev": sev, "title": str(title)[:400], "why": str(why or "")[:400],
             "evidence": {k: v for k, v in (evidence or {}).items() if v not in (None, "", [], {})},
             "certainty": certainty or CERTAINTY.get(sev, "medium"), "todo": todo or tr(TODO[section]),
-            "source": source, "accounts": sorted(set(a for a in accounts if a)), **({"ref": ref} if ref else {})}
+            "source": source, "accounts": sorted(set(a for a in accounts if a)), **({"ref": ref} if ref else {}),
+            **({"source_kind": source_kind} if source_kind else {})}
 
 
 # ── a quién pertenece algo ───────────────────────────────────────────────────
@@ -276,7 +278,7 @@ def from_guard(owners: _Owners, now: float | None = None, incidents: list[dict] 
         ref = fp if len(fp) <= 40 and not re.fullmatch(r"[0-9a-f]{11,}", fp) else fp[:10]   # «intrusion:alice» entero
         items.append(_item(sec, e["sev"], e.get("detail") or "", e.get("why") or "", ev, cert,
                            todo=tr("See what the guard saw and did:  arx explain {id}", id=ref),
-                           source="guard", accounts=who, ref=ref))
+                           source="guard", accounts=who, ref=ref, source_kind=str(e.get("finding_kind") or "")))
     return items
 
 
@@ -509,7 +511,8 @@ def build(moment: str = "request", ai: bool = False, cfg: dict | None = None, no
 def relates(item: dict) -> bool:
     """¿Cuenta este hallazgo como «relacionado» con las cuentas que nombra? Lo que ya es una señal de la propia cuenta
     (uid 0, contraseña vacía, llaves recientes: el triaje de cuentas; y lo que sale del inventario) no se repite."""
-    return item.get("source") not in ("triage.accounts", "users")
+    return item.get("source") not in ("triage.accounts", "users") \
+        and item.get("source_kind") not in ACCOUNT_KINDS
 
 
 def _guarded(fn, default):
