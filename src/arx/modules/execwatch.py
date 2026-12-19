@@ -899,6 +899,12 @@ def writable_script(ev: dict) -> str | None:
             age = fresh_unowned_script(path, f"/proc/{ev.get('pid')}/root")
             if age is None:
                 return None
+            # lo escribió una persona de Arx con la ventana de su cuenta abierta, desde la sesión que la abrió: es su
+            # despliegue y no se para (lo dice el registro: script_authorized)
+            from arx.modules import opwrites
+            if (who := opwrites.authorized(real, root=f"/proc/{ev.get('pid')}/root")) is not None:
+                ev["script_authorized"] = {**who, "script": path, "age": age}
+                return None
             ev["script_fresh"] = age   # B101: bajado y ejecutado, aunque no sea en /tmp
             ev["script_root"] = script_root(ev.get("pid"))
             return path

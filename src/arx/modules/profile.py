@@ -222,12 +222,22 @@ def _nft_raw(*args: str) -> str | None:
     return r.stdout if r.returncode == 0 else None
 
 
+_nft_failed: set[tuple] = set()   # las lecturas cuya última vez `nft` no contestó
+
+
 def _nft_out(*args: str) -> str:
-    """La salida de `nft`, «» si falla. `list set` y `list table` se leen una vez por barrido: cada lectura de un set
-    con elementos de cgroup cuesta CPU en proporción a sus elementos, y la tabla los lleva todos."""
+    """La salida de `nft`, «» si falla (y queda en _nft_failed). `list set` y `list table` se leen una vez por barrido:
+    cada lectura de un set con elementos de cgroup cuesta CPU en proporción a sus elementos, y la tabla los lleva
+    todos."""
     if args[:2] in (("list", "set"), ("list", "table")) or args[:3] == ("-t", "list", "table"):
-        return sweepcache.memo(("nft", *args), lambda: _nft_raw(*args)) or ""
-    return _nft_raw(*args) or ""
+        out = sweepcache.memo(("nft", *args), lambda: _nft_raw(*args))
+    else:
+        out = _nft_raw(*args)
+    if out is None:
+        _nft_failed.add(args)
+    else:
+        _nft_failed.discard(args)
+    return out or ""
 
 
 # ── kernel: la pista, la lista permitida y el corte ──────────────────────────
@@ -551,8 +561,29 @@ def _cg_name(cg_id: int, names: dict[int, str]) -> str:
 
 class _Read(tuple):
     """Un elemento leído de un set: la tupla de siempre y, si vino por netlink, su clave en bruto (`raw`), con la que el
-    kernel lo borra. El número de un cgroup que ya no existe no se puede escribir para `nft`."""
+    kernel lo borra. El número de un cgroup que ya no existe no se puede escribir para `nft`. `age`: cuántos segundos
+    hace que el kernel lo anotó (su timeout menos lo que le queda), si se sabe."""
     raw: bytes | None = None
+    age: float | None = None
+
+
+_NFT_DURATION_RE = re.compile(r"(\d+)(ms|d|h|m|s)")
+_ELEMENT_TAIL_RE = re.compile(r"\s*timeout ([0-9dhms]+) expires ([0-9dhms]+)")
+
+
+def _nft_seconds(text: str) -> float | None:
+    """«1h», «59m17s361ms», «1d»… en segundos (lo que escribe `nft list set`); None si no lo es."""
+    parts = _NFT_DURATION_RE.findall(text or "")
+    if not parts or "".join(n + u for n, u in parts) != text:
+        return None
+    unit = {"d": 86400, "h": 3600, "m": 60, "s": 1, "ms": 0.001}
+    return sum(int(n) * unit[u] for n, u in parts)
+
+
+def _age(timeout_s, expires_s) -> float | None:
+    if isinstance(timeout_s, (int, float)) and isinstance(expires_s, (int, float)) and 0 <= expires_s <= timeout_s:
+        return float(timeout_s - expires_s)
+    return None
 
 
 def _read(values: tuple, raw: bytes) -> _Read:
@@ -561,8 +592,9 @@ def _read(values: tuple, raw: bytes) -> _Read:
     return item
 
 
-def _elements(set_name: str) -> list[tuple[str, str, str, int]]:
-    """(cgroup, protocolo, destino, puerto). El cgroup sale como número si ya no existe."""
+def _elements(set_name: str, strict: bool = False) -> list[tuple[str, str, str, int]] | None:
+    """(cgroup, protocolo, destino, puerto). El cgroup sale como número si ya no existe. Con `strict`, None si no se
+    pudo leer (ni netlink ni `nft`), distinto de un set vacío."""
     if _NL_EGRESS.match(set_name):
         raw = _nl_elements(set_name)
         if raw is not None:
@@ -571,16 +603,28 @@ def _elements(set_name: str) -> list[tuple[str, str, str, int]]:
             for e in ([] if raw is nftnl.ABSENT else raw):
                 k = nftnl.egress_key(e["key"], v6)
                 if k:
-                    out.append(_read((_cg_name(k[0], names), k[1], k[2], k[3]), e["key"]))
+                    item = _read((_cg_name(k[0], names), k[1], k[2], k[3]), e["key"])
+                    t_ms, x_ms = e.get("timeout_ms"), e.get("expires_ms")
+                    item.age = _age(t_ms / 1000, x_ms / 1000) if isinstance(t_ms, int) and isinstance(x_ms, int) \
+                        else None
+                    out.append(item)
             return out
     out = []
-    for m in _ELEMENT_RE.finditer(_nft_out("list", "set", "inet", "arx", set_name)):
-        out.append((m.group(1) or m.group(2), m.group(3), m.group(4), int(m.group(5))))
+    args = ("list", "set", "inet", "arx", set_name)
+    text = _nft_out(*args)
+    if strict and not text and args in _nft_failed:
+        return None
+    for m in _ELEMENT_RE.finditer(text):
+        item = _Read((m.group(1) or m.group(2), m.group(3), m.group(4), int(m.group(5))))
+        if (tail := _ELEMENT_TAIL_RE.match(text, m.end())):
+            item.age = _age(_nft_seconds(tail.group(1)), _nft_seconds(tail.group(2)))
+        out.append(item)
     return out
 
 
-def _elements_ports(set_name: str) -> list[tuple[str, str, int]]:
-    """(cgroup, protocolo, puerto) de un `seenp`. El cgroup sale como número si ya no existe."""
+def _elements_ports(set_name: str, strict: bool = False) -> list[tuple[str, str, int]] | None:
+    """(cgroup, protocolo, puerto) de un `seenp`. El cgroup sale como número si ya no existe. Con `strict`, None si no
+    se pudo leer."""
     raw = _nl_elements(set_name)
     if raw is not None:
         names = _live_cgroups()
@@ -590,8 +634,11 @@ def _elements_ports(set_name: str) -> list[tuple[str, str, int]]:
             if k:
                 out.append(_read((_cg_name(k[0], names), k[1], k[2]), e["key"]))
         return out
-    return [(m.group(1) or m.group(2), m.group(3), int(m.group(4)))
-            for m in _PORT_ELEMENT_RE.finditer(_nft_out("list", "set", "inet", "arx", set_name))]
+    args = ("list", "set", "inet", "arx", set_name)
+    text = _nft_out(*args)
+    if strict and not text and args in _nft_failed:
+        return None
+    return [(m.group(1) or m.group(2), m.group(3), int(m.group(4))) for m in _PORT_ELEMENT_RE.finditer(text)]
 
 
 def _dead_members(raw, live: dict) -> list[bytes] | None:
@@ -820,6 +867,16 @@ def _new_subject(path: str, now: datetime, cfg: dict) -> dict | None:
         return None
     return {"unit": unit, "first_seen": _iso(now), "observe_until": _iso(now + span),
             "status": "observing", "dest": {}, "package": pkg, "version": version, "extensions": []}
+
+
+def _noted_at(item, s: dict, now: datetime) -> datetime:
+    """Al terminar la observación, lo que se lee cuenta desde que el kernel lo anotó (no desde esta lectura), y nunca
+    antes de que empezara la observación: así lo que el servicio hizo desde el principio no parece nuevo al final."""
+    age = getattr(item, "age", None)
+    if not isinstance(age, (int, float)) or age <= 0:
+        return now
+    start = _parse(s.get("first_seen")) or now
+    return max(start, now - timedelta(seconds=age))
 
 
 def _extension_reasons(s: dict, path: str, now: datetime, intel: list[str]) -> list[str]:
@@ -1438,13 +1495,21 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
         with _sec("profile.read_events"):
             findings += _read_events(subjects, now, cfg)
         active = vaccines._active()
-        # lo aprendido (seen) es lo caro de leer: cada SEEN_EVERY_S, o ya si hay un servicio nuevo o hubo un corte
-        learn_now = bool(fresh) or _cadence.pop("seen_now", None) is not None
+        # lo aprendido (seen) es lo caro de leer: cada SEEN_EVERY_S, o ya si hay un servicio nuevo o hubo un corte; y
+        # cuando un servicio termina su observación en este barrido: lo que aprendió se lee antes de decidir su perfil
+        # (con una observación más corta que SEEN_EVERY_S, sin esto podía empezar a vigilar sin nada aprendido)
+        ending = {p for p, x in subjects.items()
+                  if x.get("status") == "observing" and (u := _parse(x.get("observe_until"))) and now >= u}
+        learn_now = bool(fresh) or bool(ending) or _cadence.pop("seen_now", None) is not None
+        unread = False   # la lectura de lo aprendido falló: quien termina ahora espera al barrido siguiente
         for fam in (("4", "6") if learn_now or _due("seen", SEEN_EVERY_S, now) else ()):
             _cadence["seen"] = now.timestamp()
-            seen = _elements(f"seen{fam}")
+            seen = _elements(f"seen{fam}", strict=True)
+            if seen is None:
+                unread, seen = True, []
             by_id = {i: p for p, x in subjects.items() for i in x.get("ids") or []}
-            for cg, proto, ip, port in seen:
+            for item in seen:
+                cg, proto, ip, port = item
                 # un servicio reiniciado sale como número: se atribuye por su historial de cgroups, como en
                 # `novel` y `denied` (HZ#97c-1 de Q: lo leído ya no vuelve en la lectura siguiente)
                 path = cg if cg in subjects else by_id.get(cg)
@@ -1453,7 +1518,8 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
                     continue
                 key = f"{proto}|{_net_of(ip)}|{port}"
                 if s["status"] == "observing":
-                    d = s["dest"].setdefault(key, {"first": _iso(now), "n": 0})
+                    d = s["dest"].setdefault(key, {"first": _iso(_noted_at(item, s, now) if path in ending else now),
+                                                   "n": 0})
                     d["last"], d["n"] = _iso(now), d["n"] + 1
                     if vaccines._vaccine_for_ip(ip, active):
                         s.setdefault("intel", [])
@@ -1467,7 +1533,9 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
             _forget_read(f"seen{fam}", seen)
             # los servicios por puertos (B78-b): cualquier dirección en ese puerto, que es lo que `_allowed` produce en
             # modo puertos. En vigilancia no hay hallazgo: el corte y el aviso son de `denied` y `novel`.
-            seenp = _elements_ports(f"seenp{fam}")
+            seenp = _elements_ports(f"seenp{fam}", strict=True)
+            if seenp is None:
+                unread, seenp = True, []
             for cg, proto, port in seenp:
                 path = cg if cg in subjects else by_id.get(cg)
                 s = subjects.get(path) if path else None
@@ -1479,6 +1547,8 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
         for path, s in subjects.items():
             until = _parse(s.get("observe_until"))
             if s["status"] != "observing" or not until or now < until:
+                continue
+            if unread:   # sin lo último aprendido no se decide su perfil: se vuelve a leer en el barrido siguiente
                 continue
             reasons = _extension_reasons(s, path, now, s.pop("intel", []))
             if reasons:
@@ -1779,6 +1849,8 @@ def _exec_finding(ev: dict, why: str) -> dict:
         sev, harm = "high", [tr("a service ran a script it had just written or downloaded, from no package")]
         detail = tr("{unit} ran {script} with {exe}: written {s} s before and installed by no package (downloaded "
                     "and run?)", unit=unit, script=ev.get("script") or "?", exe=exe, s=ev["script_fresh"])
+        detail += " · " + tr("if it is your deployment: arx accept, with your account; to deploy without stopping the "
+                             "service, open Arx's window first (arx protect unlock) and write it from that session")
         if ev.get("script_alert_only"):
             sev, harm = "med", []
     elif why == "tmp_script":
@@ -1925,6 +1997,32 @@ def _caps_findings(now_mono: float | None = None) -> list[dict]:
     return out
 
 
+_authorized_noted: dict[tuple, float] = {}   # (unidad, dev, ino, ventana) → cuándo se anotó
+
+
+def _note_authorized_script(ev: dict) -> None:
+    """B101: un servicio ejecuta un script recién escrito que escribió una persona de Arx con la ventana de su cuenta
+    abierta, desde la sesión que la abrió (opwrites): no se para; queda en el registro quién y cuándo, una vez por
+    servicio, inodo y ventana."""
+    from arx.modules import opwrites, response
+    a = ev["script_authorized"]
+    now = time.time()
+    key = (ev.get("unit"), a.get("dev"), a.get("ino"), a.get("since"))
+    if key in _authorized_noted:
+        return
+    for k in [k for k, t in _authorized_noted.items() if not 0 <= now - t <= opwrites.KEEP_S]:
+        _authorized_noted.pop(k, None)
+    if len(_authorized_noted) >= 4096:
+        _authorized_noted.clear()
+    _authorized_noted[key] = now
+    response.record({"kind": "script_authorized", "sev": "info",
+                     "detail": tr("{unit} ran {script}, written {s} s before by the account {account} with Arx's window "
+                                  "open, from the session that opened it: allowed", unit=ev["unit"].rsplit("/", 1)[-1],
+                                  script=a.get("script") or "?", s=a.get("age"), account=a.get("account")),
+                     "target": {"pid": ev.get("pid"), "unit": ev.get("unit"), "script": a.get("script"),
+                                "account": a.get("account"), "loginuid": a.get("loginuid"), "session": a.get("ses")}})
+
+
 def _exec_events(subjects: dict, now: datetime, cfg: dict, st: dict | None = None) -> list[dict]:
     """Aprende lo que lanza cada servicio mientras se le observa; después, lo nuevo se aísla y se avisa."""
     from arx.modules import execwatch
@@ -1959,6 +2057,8 @@ def _exec_events(subjects: dict, now: datetime, cfg: dict, st: dict | None = Non
             why = "tmp_script"
         else:
             why = None
+        if ev.get("script_authorized"):
+            _note_authorized_script(ev)
         if not why and s and not (_EXEC_FREE.match(s["unit"]) or _OBSERVE_ONLY.match(s["unit"])):
             phase = _exec_phase(s, now, cfg)
             known = set(s.setdefault("execs", []))

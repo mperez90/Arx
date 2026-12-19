@@ -73,6 +73,7 @@ FAN_MARK_FLUSH, FAN_MARK_MOUNT = 0x80, 0x10
 FAN_ACCESS_PERM = 0x00020000
 PERM_EVENTS = FAN_OPEN_PERM | FAN_ACCESS_PERM | FAN_OPEN_EXEC_PERM
 FAN_CLOSE_WRITE = 0x00000008
+FAN_MODIFY = 0x00000002
 BAIT_WATCH_S = 600.0       # lo que se vigila la carpeta de un cebo leído (= ransomware.BAIT_MEMORY_S)
 BAIT_READERS_MAX = 256
 FAN_MARK_FILESYSTEM_ADD = 0x1 | 0x100
@@ -672,6 +673,8 @@ class Gate:
         self.files: collections.deque = collections.deque(maxlen=4096)
         self.file_marks: list[str] = []
         self.file_failed: list[str] = []
+        self.sensitive: set[tuple[int, int]] = set()   # (dispositivo, inodo) de cada fichero sensible marcado
+        self.authorship = None    # B101 (opwrites.Tracker): quién escribe los scripts de los servicios con una ventana
         self.root = ""
         self.avalanched = 0.0          # cuándo se volvió a observar por una avalancha (0: no)
         self.rewalk_due = False
@@ -805,13 +808,18 @@ class Gate:
         """Los ficheros sensibles (shadow, sudoers, llaves): quién los abre, con la apertura retenida lo justo para
         leer su identidad. Un fichero reescrito (passwd) es otro inodo: se vuelve a marcar en cada repaso."""
         from arx.modules import filewatch
-        marked, failed = [], []
+        marked, failed, keys = [], [], set()
         for path in filewatch.sensitive_files():
             if self.libc.fanotify_mark(self.fd, FAN_MARK_ADD, FAN_OPEN_PERM, AT_FDCWD, path.encode()) == 0:
                 marked.append(path)
+                try:
+                    st = os.stat(path)
+                    keys.add((st.st_dev, st.st_ino))
+                except OSError:
+                    pass
             else:
                 failed.append(f"{path}: {os.strerror(ctypes.get_errno())}")
-        self.file_marks, self.file_failed = marked, failed
+        self.file_marks, self.file_failed, self.sensitive = marked, failed, keys
         return len(marked)
 
     def mark_canaries(self) -> int:
@@ -1260,12 +1268,24 @@ class Gate:
                                     FAN_CLOSE_WRITE | FAN_EVENT_ON_CHILD, AT_FDCWD, d.encode())
 
     def handle_file(self, efd: int, pid: int) -> None:
-        """Una apertura sensible: identidad y permitir, siempre. Nunca se deniega una lectura."""
+        """Una apertura sensible, o una en las carpetas de los scripts de los servicios con una ventana de cuenta
+        abierta (B101, opwrites): identidad y permitir, siempre. Nunca se deniega una apertura."""
         self.pending_since = time.monotonic()
         rec = None
         try:
-            path = _fd_path(efd)
-            if pid != os.getpid():
+            sensitive = True
+            tracker = self.authorship
+            if tracker is not None and tracker.recent():
+                st = os.fstat(efd)
+                if tracker.active():
+                    try:
+                        tracker.on_open(efd, pid, st=st)
+                    except Exception as _err:  # noqa: BLE001 - anotar nunca retiene ni deniega la apertura
+                        vitals.swallowed("gate.Gate.handle_file", _err)
+                # con las carpetas de los scripts marcadas (o recién desmarcadas), solo lo sensible se anota
+                sensitive = (st.st_dev, st.st_ino) in self.sensitive
+            path = _fd_path(efd) if sensitive else ""
+            if sensitive and pid != os.getpid():
                 rec = file_identity(pid, self.root)
             if rec is not None:
                 rec.update(file=path, at=time.time())
@@ -1278,6 +1298,20 @@ class Gate:
         if rec is not None:
             self.files.append(rec)
             self.written.set()
+
+    def _script_closed(self, efd: int, pid: int, mask: int = FAN_CLOSE_WRITE) -> None:
+        """B101: un script de servicio escrito o cerrado tras escribir (una notificación: nadie espera respuesta). Lo que
+        lee corre en el hilo que contesta los permisos: el vigía lo mira como a cualquier decisión."""
+        if self.authorship is None:
+            return
+        self.pending_since = time.monotonic()
+        try:
+            self.authorship.on_close(efd, pid, mask=mask)
+        except Exception as _err:  # noqa: BLE001 - un evento raro no para el gate
+            vitals.swallowed("gate.Gate._script_closed", _err)
+            self.counts["errors"] += 1
+        finally:
+            self.pending_since = 0.0
 
     def _is_canary(self, efd: int) -> bool:
         try:
@@ -1501,33 +1535,55 @@ class Gate:
                 if f >= 0 and f in r:
                     with selfprofile.section(f"gate.wake.{name}"):
                         pass
+        drained_at = None
+        tracker = self.authorship
         if self.fd in r:
-            try:
-                data = os.read(self.fd, 64 * 1024)
-            except OSError as e:
-                if e.errno in (errno.EAGAIN, errno.EINTR):
-                    return
-                raise
-            for mask, efd, pid in parse(data):
-                if efd < 0:
-                    if mask & FAN_Q_OVERFLOW:
-                        self.counts["overflow"] += 1
-                    continue
+            read_at = time.monotonic()
+            if tracker is not None:
+                tracker.busy = True   # B101: eventos leídos sin atender (opwrites.Tracker.settled)
+            try:   # R3: `busy` se quita aunque algo se escape del lote
                 try:
-                    if pid == self.pid:
-                        # lo que abre o ejecuta el propio gate no espera a nada ni se juzga (nunca a sí mismo)
-                        if mask & PERM_EVENTS:
-                            self._respond(efd, True)
-                    elif mask & FAN_OPEN_EXEC_PERM:
-                        self.handle(efd, pid)
-                    elif mask & FAN_OPEN_PERM and self.canaries and self._is_canary(efd):
-                        self.handle_canary(efd, pid)
-                    elif mask & FAN_OPEN_PERM:
-                        self.handle_file(efd, pid)
-                    else:
-                        self._respond(efd, True)   # cualquier otra cosa: permitir (nunca dejar a nadie esperando)
-                finally:
-                    os.close(efd)
+                    data = os.read(self.fd, 64 * 1024)
+                except OSError as e:
+                    if e.errno in (errno.EAGAIN, errno.EINTR):
+                        return
+                    raise
+                if len(data) < 60 * 1024:   # no llenó el búfer: la cola quedó vacía en esa lectura
+                    drained_at = read_at
+                for mask, efd, pid in parse(data):
+                    if efd < 0:
+                        if mask & FAN_Q_OVERFLOW:
+                            self.counts["overflow"] += 1
+                            if self.authorship is not None:
+                                self.authorship.clear()   # B101: lo que no se vio no se sabe
+                        continue
+                    try:
+                        if pid == self.pid:
+                            # lo que abre o ejecuta el propio gate no espera a nada ni se juzga (nunca a sí mismo)
+                            if mask & PERM_EVENTS:
+                                self._respond(efd, True)
+                        elif mask & FAN_OPEN_EXEC_PERM:
+                            self.handle(efd, pid)
+                        elif mask & FAN_OPEN_PERM and self.canaries and self._is_canary(efd):
+                            self.handle_canary(efd, pid)
+                        elif mask & FAN_OPEN_PERM:
+                            self.handle_file(efd, pid)
+                        elif mask & (FAN_CLOSE_WRITE | FAN_MODIFY):
+                            self._script_closed(efd, pid, mask)   # B101: nadie espera respuesta
+                        else:
+                            self._respond(efd, True)   # cualquier otra cosa: permitir (nunca dejar a nadie esperando)
+                    finally:
+                        os.close(efd)
+            finally:
+                if tracker is not None:
+                    tracker.busy = False
+        if self.authorship is not None and self.authorship.candidates:
+            # B101: lo cerrado se confirma cuando la cola está leída hasta después de cerrarse (vacía ahora, o vaciada
+            # por una lectura posterior a ese cierre)
+            if not select.select([self.fd], [], [], 0)[0]:
+                self.authorship.drained()
+            elif drained_at is not None:
+                self.authorship.drained(before=drained_at)
         if self.bait_fd >= 0 and self.bait_fd in r:
             try:
                 data = os.read(self.bait_fd, 64 * 1024)
@@ -2100,6 +2156,14 @@ def run_service(cfg: dict | None = None) -> int:
             fd for fd in (getattr(g.bpf, k, None) for k in ("protect_fd", "denied_fd", "zones_fd", "prog_fd",
                                                               "link_fd"))
             if isinstance(fd, int) and fd >= 0]
+        # B101: quién escribe los scripts de los servicios con una ventana de cuenta abierta (lo marca la autoprotección
+        # al abrirse la ventana, antes de contestar); una lease de lectura que alguien rompa no avisa con SIGIO
+        from arx.modules import opwrites
+        signal.signal(signal.SIGIO, signal.SIG_IGN)
+        g.authorship = opwrites.Tracker(g.fd, g.libc, g.pid)
+        g.authorship.keeper = keeper
+        keeper.on_window = g.authorship.sync
+        keeper.authored = g.authorship.lookup
         keeper.serve()
         keeper.start_follow()
         keeper.sync()
@@ -2178,6 +2242,8 @@ def run_service(cfg: dict | None = None) -> int:
                     g.brake_poll()                    # rc9: soltar lo reanudado, renovar lo frenado
                 with sec("gate.2s.keeper_sync"):
                     keeper.sync()
+                with sec("gate.2s.authorship"):
+                    g.authorship.sync()           # B101: una ventana que caducó deja de marcar
                 with sec("gate.2s.keeper_poll"):
                     got = keeper.poll()
                 if got:
@@ -2564,6 +2630,8 @@ ReadOnlyPaths=-/sys/module -/sys/power -/sys/firmware -/sys/firmware/efi/efivars
 ReadOnlyPaths=/sys/fs/cgroup
 InaccessiblePaths=-/proc/kallsyms -/proc/kcore
 ReadWritePaths=/var/lib/arx -/sys/fs/bpf
+# B101: one open descriptor for each script file it keeps marked (up to 512), well within this limit.
+LimitNOFILE=8192
 # What the gate holds (the secrets of the accounts' codes) is locked in memory: never written to swap.
 LimitMEMLOCK=infinity
 ProtectHome=read-only
@@ -2579,7 +2647,7 @@ RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
 SystemCallArchitectures=native
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_KILL
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_KILL CAP_LEASE
 # Revisión B3 (L3): sin volcados de memoria (el estado del gate y los secretos que maneja)
 LimitCORE=0
 

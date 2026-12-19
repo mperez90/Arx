@@ -1654,6 +1654,36 @@ show the pause while it lasts.
 A pause is not the same as stopping Arx. To stop it for real (for example, to reboot into maintenance),
 there is `arx protect unlock` and stopping the service (section 11.16).
 
+### 7.14 Deploying your own scripts with `--enforce`
+
+When a service runs a script that was written a few minutes ago and that no package installed (your application in
+`/opt`, a script in `/usr/local` or `/srv`), Arx suspends that process, leaves it without network and tells you. Your
+own deployments go through your account:
+
+```bash
+sudo arx protect unlock --minutes 15     # the window, with your account (maintain: key and code)
+sudo cp myapp.py /opt/myapp/myapp.py     # the new version, from this same session
+sudo systemctl restart myapp             # it runs, and Arx does not stop it
+sudo arx protect lock                    # close the window when you are done (or let it expire)
+```
+
+- What you write **from the session that opened the window, while it is open**, in the directories where your
+  services keep their scripts, counts as yours: the directory of each program and script that a unit of yours names
+  in its `Exec…` lines, its `WorkingDirectory`, and `/usr/local/bin` and `/usr/local/sbin`. The service that runs it
+  keeps running, and the incident log records who wrote it and when (`script_authorized`).
+- Who wrote each file comes from the kernel, at the moment of opening it: while the window is open, Arx's gate holds
+  every opening in those directories for an instant and reads the login and the session of the process that opens
+  the file for writing. When that process closes the file, the gate keeps the file and its content. Who opened the
+  window, and from which session, is held by the gate too. Both have to match.
+- Your session writes the whole file: a copy (`cp`, `install`), a redirection (`>`), or a temporary file renamed into
+  place (`rsync`, `sed -i`), which counts the same because the renamed file is the one your session wrote. Appending to
+  a file or touching it does not make it yours.
+- When the service runs the script, Arx checks that it is the same file, with the same content, and that nobody else
+  wrote to it since. A file written from another session, after the window closed, or changed afterwards by anyone
+  else is stopped as usual.
+- If Arx stopped your deployment, the alert says so in one line: `sudo arx accept <id>` with your account gives the
+  service back, and from then on that service may run scripts that way.
+
 ## 8. When an alert arrives
 
 Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md). In short:

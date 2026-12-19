@@ -1446,6 +1446,11 @@ class Keeper:
         self.sg = None
         self.why: str | None = None
         self.unlocked_until = 0.0              # reloj de pared, para contestar
+        # B101: las últimas ventanas abiertas por una cuenta, con la sesión (loginuid, sessionid) que las abrió y cuándo
+        # estuvieron abiertas: lo que esa sesión escribe en ese tiempo es de esa cuenta (opwrites, en el gate)
+        self.windows: list[dict] = []
+        self.on_window = None     # el gate, al abrirse o cerrarse una ventana y antes de contestar (Tracker.sync)
+        self.authored = None      # el gate: lo confirmado de un inodo (opwrites.Tracker.lookup)
         self.last_window = 0.0                 # cuándo se cerró (o se cierra) la última ventana
         self.shutdown = False                  # un apagado de verdad en curso (comprobado aquí)
         self.shutdown_power = False            # el guardián se va por ese apagado: systemd puede con él hasta que salga
@@ -3005,6 +3010,27 @@ class Keeper:
 
     def _handle(self, c: socket.socket) -> None:
         pid = _peer_pid(c)
+        # revisión global (B101-5): el proceso que conectó, fijado al aceptar (SO_PEERPIDFD o un pidfd ya): lo que se
+        # lea de él después (su sesión, tras comprobar sus credenciales) es suyo o no se lee
+        if getattr(self, "_tl", None) is None:
+            self._tl = threading.local()
+        pidfd = _peer_pidfd(c, pid)
+        self._tl.peer = (pid, pidfd)
+        try:
+            self._handle_request(c, pid)
+        finally:
+            self._tl.peer = None
+            if pidfd is not None:
+                try:
+                    os.close(pidfd)
+                except OSError:
+                    pass
+
+    def _peer_pidfd_of(self, pid):
+        peer = getattr(getattr(self, "_tl", None), "peer", None)
+        return peer[1] if peer and peer[0] == pid else None
+
+    def _handle_request(self, c: socket.socket, pid) -> None:
         # gatefix (revisión): sin copiar lo leído en cada trozo (bytearray) y con un plazo para TODA la petición, no
         # por trozo: un cliente que manda un byte cada 4 s no retiene el hilo del socket del gate. Revisión de gatefix
         # (1): 16 KiB para todos (una firma SSHSIG armada cabe de sobra) y REQUEST_MAX solo para el guardián verificado
@@ -3034,6 +3060,11 @@ class Keeper:
         if op in ("authorize", "code") and self.accts.get("accounts"):
             with self.heavy:                      # scrypt, fuera del cerrojo del estado y de pocos en pocos
                 reply = self._authorize(req, pid, code_only=op == "code")
+        elif op == "authored" and is_service(pid):
+            # B101: el guardián pregunta por un inodo (fuera del cerrojo del estado: puede esperar a que el gate lea su
+            # cola hasta el cierre de ese fichero)
+            lookup = getattr(self, "authored", None)
+            reply = {"ok": True, "authored": lookup(req.get("dev"), req.get("ino")) if lookup else None}
         else:
             with self.state_lock:
                 reply = self._dispatch(op, req, pid)
@@ -3995,6 +4026,26 @@ class Keeper:
     def _unlock_until(self, until: float, pid, what: str, account: str | None = None) -> dict:
         self.unlocked_until = until
         self.last_window = until or time.time()
+        # B101: quién la abrió, de lo que el kernel dice del proceso que lo pidió (su loginuid y su sesión de
+        # auditoría); cerrarla (o abrir otra) acaba la anterior ahora
+        from arx.modules import opwrites
+        now, nb = time.time(), opwrites.boot_now()
+        for w in self.windows:
+            w["until"] = min(w["until"], now)
+            if isinstance(w.get("b_until"), (int, float)):
+                w["b_until"] = min(w["b_until"], nb)
+        ident = _session_of(pid, self._peer_pidfd_of(pid) if hasattr(self, "_peer_pidfd_of") else None) \
+            if account and until > now else None
+        if ident:
+            # revisión global (B101-6): también por el reloj desde el arranque (b_*), que no salta con la hora
+            self.windows = (self.windows + [{"account": account, "loginuid": ident[0], "ses": ident[1], "since": now,
+                                             "until": until, "b_since": nb,
+                                             "b_until": nb + max(0.0, until - now)}])[-WINDOWS_KEPT:]
+        if (hook := getattr(self, "on_window", None)) is not None:
+            try:
+                hook()   # el gate marca (o deja de marcar) antes de que la ventana se dé por abierta (o cerrada)
+            except Exception as _err:  # noqa: BLE001 - la ventana se abre igual
+                vitals.swallowed("selfprotect.Keeper._unlock_until", _err)
         if self.sg is not None:
             self.sg.unlock(time.monotonic_ns() + int(max(0.0, until - time.time()) * 1e9) if until else 0)
         if what == "unlock":   # también se adopta la palabra de ahora (la cambiaste con la de antes)
@@ -4006,7 +4057,7 @@ class Keeper:
         with self.lock:
             self.events.append({"at": time.time(), "action": f"self_{what}", "peer": pid, "until": until,
                                 **({"account": account} if account else {})})
-        return {"ok": True, "until": until}
+        return {"ok": True, "until": until, "session": bool(ident)}
 
     def close(self) -> None:
         _dns_known["gate"] = None
@@ -4103,6 +4154,53 @@ def _peer_pid(c: socket.socket) -> int | None:
         return struct.unpack("3i", raw)[0]
     except OSError:
         return None
+
+
+WINDOWS_KEPT = 16          # B101: las ventanas de cuenta que se recuerdan, con su sesión
+
+
+def _peer_pidfd(c: socket.socket, pid) -> int | None:
+    """Un pidfd del proceso al otro lado del socket: SO_PEERPIDFD (el de connect, núcleo ≥ 6.5) o, si no, pidfd_open del
+    pid de SO_PEERCRED al aceptar. None si no se puede."""
+    try:
+        fd = c.getsockopt(socket.SOL_SOCKET, SO_PEERPIDFD)
+        if isinstance(fd, int) and fd >= 0:
+            return fd
+    except (OSError, ValueError):
+        pass
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    from arx.modules import opwrites
+    fd = opwrites._pidfd(pid)
+    return fd if isinstance(fd, int) and fd >= 0 else None
+
+
+SO_PEERPIDFD = 77
+
+
+def _session_of(pid, pidfd: int | None = None) -> tuple[int, int] | None:
+    """(loginuid, sessionid) de quien pide la ventana, del kernel (opwrites.audit_ids), comprobado con un pidfd: lo
+    leído es de ese proceso. Con `pidfd` (el de la conexión, tomado al aceptarla), ese; si no, uno ahora. None si no
+    viene de un inicio de sesión."""
+    if not isinstance(pid, int) or pid <= 0:
+        return None
+    from arx.modules import opwrites
+    if pidfd is not None:
+        ident = opwrites.audit_ids(pid)
+        try:
+            import signal as _signal
+            _signal.pidfd_send_signal(pidfd, 0)
+        except (OSError, AttributeError):
+            return None
+        return ident
+    pidfd = opwrites._pidfd(pid)
+    if pidfd is None:
+        return None
+    try:
+        ident = opwrites.audit_ids(pid)
+    finally:
+        alive = opwrites._still_there(pidfd)
+    return ident if alive else None
 
 
 def _comm(pid) -> str | None:
@@ -5430,6 +5528,9 @@ def run(args) -> int:
             return 1
         print(tr("✓ Open for {m} min: you can stop or restart Arx now (systemctl stop|restart arx). It closes by "
                  "itself; to close it now:  arx protect lock", m=minutes))
+        if r.get("session"):
+            print(tr("  The scripts you write from this session while it is open, where your services keep theirs, "
+                     "count as yours: a service that runs them is not stopped."))
         return 0
     cfg.setdefault("protect", {})["enabled"] = False
     config.save_config(cfg)
