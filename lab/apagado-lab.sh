@@ -509,6 +509,8 @@ SH
 vsh "chmod 755 /var/lib/arxlab-once.sh; rm -f /var/lib/arxlab-once.txt; \
   systemd-run --unit=arxlab-once -p DefaultDependencies=no --collect /bin/sh /var/lib/arxlab-once.sh" >/dev/null 2>&1
 sleep 75
+# sin la dependencia del lab antes de reiniciar: en el arranque siguiente arx.service arranca como siempre
+vsh "rm -f /etc/systemd/system/arx.service.d/99-arxlab-once.conf /etc/systemd/system/arxlab-dep.service; systemctl daemon-reload"
 limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1
 within 180 running || true
 ONCE=$(vsh "cat /var/lib/arxlab-once.txt 2>/dev/null" | tr '\n' ' ')
@@ -516,7 +518,6 @@ echo "  D7, lo que pasó (arranque anterior):"
 vsh "journalctl -b -1 -o short-monotonic --no-pager -u arx -u arxlab-dep -u arx-gate 2>/dev/null | \
   grep -E 'Start|Stop|Failed|Dependency|arxlab|Deactivated|canceled' | tail -14; \
   grep -a 'self_shutdown' /var/lib/arx/gate_events.jsonl | tail -3 | cut -c1-200" | sed 's/^/    /'
-vsh "rm -f /etc/systemd/system/arx.service.d/99-arxlab-once.conf /etc/systemd/system/arxlab-dep.service; systemctl daemon-reload"
 echo "  D7: tras cancelar (arx, el primer arranque): $ONCE"
 once_ok() { set -- $ONCE; [ "${1:-}" = active ] && [ "${2:-}" = fallo-una-vez ]; }
 check "D7: el primer arranque falla y el gate lo vuelve a arrancar" once_ok
@@ -631,7 +632,8 @@ $post
 { echo "\$AT"; echo "\$P"; systemctl is-active arx; systemctl show -p MainPID --value arx; systemctl is-active arx-dnsearly
   echo "\$G"; systemctl show -p MainPID --value arx-gate; systemctl is-system-running; systemctl is-active shutdown.target
   mounted; rootside; echo "\$C0"; denied; echo "\$MID"
-  grep -c '"self_disk_away"' /var/lib/arx/gate_events.jsonl 2>/dev/null || echo 0; } > $f
+  grep -c '"self_disk_away"' /var/lib/arx/gate_events.jsonl 2>/dev/null || echo 0
+  { systemctl list-jobs --no-legend; systemctl list-units --no-legend --state=active emergency.target; } | grep -c emergency; } > $f
 sync
 SH
   vsh "chmod 755 /var/lib/arxlab-$1.sh; rm -f $f; \
@@ -650,7 +652,7 @@ SH
 late_ok() {   # $1: cómo estaba /var/lib/arx al cancelar (montado | desmontado)
   local want=$1
   set -- $LATE9
-  [ "$#" -ge 17 ] || return 1
+  [ "$#" -ge 18 ] && [ "${18}" = 0 ] || return 1                # y ningún modo de emergencia
   local at=$1 mnt=$2 p0=$3 arx=$4 p1=$5 dns=$6 g0=$7 g1=$8 sys=$9 shut=${10} m=${11} root=${12} c0=${13} c1=${14}
   [ "$at" = active ] && [ "$mnt" = "$want" ] && [ "$arx" = active ] && [ "$p1" != 0 ] && [ "$p0" != "$p1" ] && \
     [ "$dns" = active ] && [ "$g0" = "$g1" ] && echo "$sys" | grep -qE 'running|degraded' && [ "$shut" = inactive ] && \
@@ -665,7 +667,7 @@ echo "  D10 (umount.target alcanzado, /var/lib/arx desmontado): $LATE9"
 check "D10: Arx vuelve con /var/lib/arx montado otra vez; lo apartado, en él; nada en el disco raíz" late_ok desmontado
 latecancel d11 umount.target 200
 echo "  D11 (como D10, y el montaje no vuelve hasta que el lab lo devuelve): $LATE9"
-d11_ok() { set -- $LATE9; [ "$#" -ge 17 ] && [ "${2:-}" = desmontado ] && [ "${15:-}" = active ] && [ "${16:-x}" = 0 ] && \
+d11_ok() { set -- $LATE9; [ "$#" -ge 18 ] && [ "${18}" = 0 ] && [ "${2:-}" = desmontado ] && [ "${15:-}" = active ] && [ "${16:-x}" = 0 ] && \
            [ "${12:-x}" = 0 ] && [ "${11:-}" = montado ] && [ "${14:-0}" -gt "${13:-0}" ] && [ "${17:-0}" -ge 1 ] && \
            [ "${4:-}" = active ]; }
 check "D11: sin el montaje, el guardián arranca igual y nada va al disco raíz; al volver, lo apartado y el aviso, en él" d11_ok
@@ -679,7 +681,8 @@ vsh "rm -f /etc/systemd/system/arxlab-final.service /etc/systemd/system/var-log-
 # el gate arranca, y Arx sigue en marcha sobre el de ahora
 within 60 v systemctl is-active -q arx || true
 vsh "truncate -s 1G /srv/arxlab/arxlib2.img && mkfs.ext4 -q -F /srv/arxlab/arxlib2.img && mkdir -p /mnt/arxlab-c && \
-  mount -o loop /srv/arxlab/arxlib2.img /mnt/arxlab-c && cp -a /var/lib/arx/. /mnt/arxlab-c/ && umount /mnt/arxlab-c && \
+  mount -o loop /srv/arxlab/arxlib2.img /mnt/arxlab-c && { cp -a /var/lib/arx/. /mnt/arxlab-c/ 2>/dev/null; true; } && \
+  umount /mnt/arxlab-c && \
   sed -i 's#^/srv/arxlab/arxlib.img /var/lib/arx#/srv/arxlab/arxlib2.img /var/lib/arx#' /etc/fstab && systemctl daemon-reload"
 v systemctl --no-block soft-reboot >/dev/null 2>&1
 sleep 30

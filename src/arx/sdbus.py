@@ -827,6 +827,11 @@ def manager_property(name: str, path: str = PRIVATE):
     return _call(MANAGER[0], "org.freedesktop.DBus.Properties", "Get", "ss", [MANAGER[1], name], "v", path=path)
 
 
+def stop_unit(unit: str, mode: str = "replace", path: str = PRIVATE) -> bool:
+    """Para una unidad (StopUnit), sin lanzar ningún proceso. True si systemd aceptó el trabajo."""
+    return isinstance(_call(*MANAGER, "StopUnit", "ss", [unit, mode], "o", path=path), str)
+
+
 def start_unit(unit: str, mode: str = "replace", path: str = PRIVATE) -> bool:
     """Arranca una unidad (StartUnit), sin lanzar ningún proceso. True si systemd aceptó el trabajo."""
     return isinstance(_call(*MANAGER, "StartUnit", "ss", [unit, mode], "o", path=path), str)

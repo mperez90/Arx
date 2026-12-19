@@ -449,7 +449,7 @@ class _Gate(_Clean):
             self.addCleanup(p.stop)
         os.makedirs(os.path.join(self.d, "s"))
         self.addCleanup(selfprotect.forget_identity)
-        self.started, self.states, self.modes = [], {}, set()
+        self.started, self.states, self.modes, self.stopped = [], {}, set(), []
         self.start_ok = True
         self.k = selfprotect.Keeper({"protect": {"enabled": True}})
 
@@ -461,6 +461,8 @@ class _Gate(_Clean):
                 mock.patch.object(sdbus, "system_state", lambda path=None: state), \
                 mock.patch.object(sdbus, "start_unit", lambda unit, mode="replace", path=None:
                                   self.started.append(unit) or self.modes.add(mode) or self.start_ok), \
+                mock.patch.object(sdbus, "stop_unit", lambda unit, mode="replace", path=None:
+                                  self.stopped.append(unit) or self.start_ok), \
                 mock.patch.object(selfprotect, "_unit_state",
                                   lambda u: "inactive" if states.get(u, "inactive") == "procs" else
                                   states.get(u, "inactive")), \

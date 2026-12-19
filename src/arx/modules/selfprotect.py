@@ -2110,13 +2110,13 @@ class Keeper:
 
     def _settle_manager(self) -> None:
         """Un apagado cancelado después de alcanzar shutdown.target deja al gestor en «stopping»: shutdown.target sigue
-        activo y nada lo va a terminar. arx.service lleva Conflicts=shutdown.target (sus dependencias por defecto):
-        arrancarlo con «replace» las aplica, también si ya está en marcha (arrancado sin ellas a mitad del apagado);
-        systemd para shutdown.target y el gestor vuelve a running o degraded. Solo con nada pendiente que termine un
-        apagado (un reinicio de verdad usa replace-irreversibly: ningún «replace» lo cancela)."""
+        activo y nada lo va a terminar. Se para (StopUnit con «replace», sin arrastrar nada más) y el gestor vuelve a
+        running o degraded; las unidades de Arx, con Conflicts=shutdown.target por sus dependencias por defecto, ya no
+        chocan con él. Solo con nada pendiente que termine un apagado (un reinicio de verdad usa replace-irreversibly:
+        ningún «replace» lo cancela)."""
         from arx import sdbus
         if sdbus.system_state() == "stopping" and shutdown_pending() is False:
-            self._start_units(["arx.service"], "replace")
+            sdbus.stop_unit("shutdown.target", mode="replace")
 
     def _follow_return(self, now: float) -> None:
         """Devolviendo: lo que aún no está en marcha se arranca, con una espera que crece (RETURN_FIRST_S, el doble cada
@@ -2137,10 +2137,12 @@ class Keeper:
                         missing=pending)
             return
         ready = [u for u in pending if _unit_state(u) != "deactivating"]
-        # ningún apagado en curso, comprobado (tras una cancelación tardía el gestor puede seguir en «stopping» hasta el
-        # primer «replace»: entonces basta con que nada pendiente vaya a terminar un apagado)
+        # ningún apagado en curso, comprobado (tras una cancelación tardía el gestor puede seguir en «stopping» hasta que
+        # se para shutdown.target: entonces basta con que nada pendiente vaya a terminar un apagado)
         if ready and (shutdown_cancelled() or (r.get("late") and shutdown_pending() is False)):
-            self._start_units(ready, "replace")
+            mode = return_mode()
+            if mode == "replace" or now - r["since"] >= MOUNT_GRACE_S:
+                self._start_units(ready, mode)
         r["next"] = now + r["delay"]
         r["delay"] = min(r["delay"] * 2, RETURN_STEP_MAX_S)
 
@@ -4553,6 +4555,45 @@ def active_mounts(paths: list[str]) -> list[str]:
             if (sdbus.show(unit, ("ActiveState",)) or {}).get("ActiveState") == "active":
                 out.append(unit)
     return out
+
+
+def local_fs_ready() -> bool:
+    """¿Puede arrancarse algo con «replace» sin arrastrar un local-fs.target que falle? En marcha, o con todo lo que
+    requiere (sus montajes) en marcha. Sin poder saberlo, sí (como siempre)."""
+    from arx import sdbus
+    props = sdbus.show("local-fs.target", ("ActiveState", "Requires"))
+    if not props or props.get("ActiveState") in ("active", None):
+        return True
+    req = [u for u in str(props.get("Requires") or "").split() if u]
+    if not req:
+        return True
+    got = sdbus.show_many(tuple(req), ("ActiveState",)) or {}
+    return all((got.get(u) or {}).get("ActiveState") == "active" for u in req)
+
+
+def request_local_mounts() -> list[str]:
+    """Con local-fs.target parado (un apagado cancelado después de desmontar), los montajes que requiere y no están, uno
+    a uno con «replace»: lo que haría arrancarlo, sin arrancarlo (si uno falla, local-fs.target fallaría y su
+    OnFailure= pondría el sistema en modo de emergencia). Devuelve los que pidió."""
+    from arx import sdbus
+    props = sdbus.show("local-fs.target", ("ActiveState", "Requires")) or {}
+    if props.get("ActiveState") in ("active", "activating", None):
+        return []
+    req = [u for u in str(props.get("Requires") or "").split() if u.endswith(".mount")]
+    got = sdbus.show_many(tuple(req), ("ActiveState",)) or {} if req else {}
+    return [u for u in req if (got.get(u) or {}).get("ActiveState") not in ("active", "activating")
+            and sdbus.start_unit(u, mode="replace")]
+
+
+MOUNT_GRACE_S = 10.0   # tras una cancelación, lo que se espera a los montajes antes de arrancar sin arrastrar nada
+
+
+def return_mode() -> str:
+    """Cómo arrancar lo que vuelve tras una cancelación: «replace» (con sus dependencias, también la red) si local-fs.target
+    está en marcha o puede volver sin fallar; si no, «ignore-requirements»: solo lo de Arx, sin arrastrar un
+    local-fs.target que fallaría. Antes se piden los montajes de este arranque y los que local-fs.target requiere."""
+    request_local_mounts()
+    return "replace" if local_fs_ready() else "ignore-requirements"
 
 
 def request_mounts() -> list[str]:

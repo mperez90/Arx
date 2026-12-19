@@ -53,8 +53,9 @@ class ACancelAfterShutdownTarget(t._Gate):
             self.follow([], "stopping", STUCK + step, units=UP)
         self.assertFalse(self.k.shutdown)
         self.assertFalse(config.disk_resting())                     # el gate vuelve a escribir
-        self.assertEqual(self.modes, {"replace"})                   # nada arrancó sin sus dependencias
-        self.assertEqual(set(self.started), {"arx.service"})        # para shutdown.target (y otra vez si sigue)
+        self.assertNotIn("ignore-dependencies", self.modes)          # nada arrancó sin sus dependencias
+        self.assertEqual(self.started, [])                          # ya estaban en marcha
+        self.assertEqual(set(self.stopped), {"shutdown.target"})    # el gestor sale de «stopping» (y otra vez si sigue)
         path = os.path.join(self.d, "s", "gate-events.jsonl")
         for i in range(gate.REST_EVENTS_MAX + 50):
             gate._append_events([{"action": "deny", "i": i}], path)
@@ -106,8 +107,8 @@ class ACancelAfterShutdownTarget(t._Gate):
         self.follow([], "stopping", STUCK + 1 + selfprotect.LATE_CANCEL_S, units=UP)
         self.assertFalse(self.k.shutdown)
         self.assertFalse(config.disk_resting())
-        self.assertEqual(self.started[2:], ["arx.service"])          # en marcha: «replace» aplica sus dependencias
-        self.assertIn("replace", self.modes)
+        self.assertEqual(self.started[2:], [])                      # ya en marcha
+        self.assertIn("shutdown.target", self.stopped)               # el gestor sale de «stopping»
 
     def test_while_something_will_still_end_it_it_goes_on(self):
         self.begin(100.0)
@@ -135,7 +136,7 @@ class ACancelAfterShutdownTarget(t._Gate):
         self.follow([], "stopping", STUCK + 1, units=UP)
         self.assertFalse(self.k.shutdown)                           # nada lo termina desde hace más de su plazo
         self.assertFalse(config.disk_resting())
-        self.assertIn("replace", self.modes)
+        self.assertIn("shutdown.target", self.stopped)
 
     def test_nothing_left_to_end_it_is_not_a_shutdown_stuck_halfway(self):
         self.begin(100.0)
@@ -688,17 +689,52 @@ class TheReplaceIsAskedAgain(t._Gate):
         self.follow(t.REAL, "stopping", STUCK)               # atascado: el guardián arranca sin dependencias
         self.start_ok = False
         self.follow([], "stopping", STUCK + 1, units=UP)
-        self.follow([], "stopping", STUCK + 1 + selfprotect.LATE_CANCEL_S, units=UP)   # el «replace» falla
-        tried = len(self.started)
+        self.follow([], "stopping", STUCK + 1 + selfprotect.LATE_CANCEL_S, units=UP)   # parar shutdown.target falla
+        tried = len(self.stopped)
         self.start_ok = True
         for step in range(5, 600, 5):
             self.follow([], "stopping", STUCK + 1 + selfprotect.LATE_CANCEL_S + step, units=UP)
-        self.assertGreater(len(self.started), tried)
-        self.assertEqual(set(self.started[tried:]), {"arx.service"})
-        n = len(self.started)
+        self.assertGreater(len(self.stopped), tried)
+        self.assertEqual(set(self.stopped), {"shutdown.target"})
+        n = len(self.stopped)
         self.follow([], "running", STUCK + 1000, units=UP)   # el gestor ya en marcha: no se pide más
         self.follow([], "running", STUCK + 2000, units=UP)
-        self.assertEqual(len(self.started), n)
+        self.assertEqual(len(self.stopped), n)
+
+
+class LocalFileSystemsAreNotDraggedIn(t._Gate):
+    """Tras una cancelación tardía, local-fs.target está parado. Arrancar a Arx con «replace» lo arrastraría, y si uno de
+    sus montajes falla, su OnFailure= pondría el sistema en modo de emergencia: primero se piden sus montajes uno a uno;
+    solo con todos en marcha, «replace»; si no, «ignore-requirements»."""
+
+    def show(self, unit, props, path=None):
+        if unit == "local-fs.target":
+            return {"ActiveState": "inactive", "Requires": "-.mount var-lib-arx.mount"}
+        return {"ActiveState": self.mounts.get(unit, "inactive"), "LoadState": "loaded"}
+
+    def show_many(self, units, props, path=None):
+        return {u: self.show(u, props) for u in units}
+
+    def cancel(self, at):
+        with mock.patch.object(sdbus, "show", self.show), mock.patch.object(sdbus, "show_many", self.show_many):
+            self.follow([], "running", at)
+
+    def test_with_a_mount_that_does_not_come_back_arx_starts_without_dragging_them(self):
+        self.mounts = {"-.mount": "active", "var-lib-arx.mount": "failed"}
+        self.begin(100.0)
+        self.cancel(101.0)
+        self.assertEqual(self.started, ["var-lib-arx.mount"])         # su montaje, solo, sin local-fs.target
+        self.cancel(101.0 + selfprotect.MOUNT_GRACE_S)
+        self.assertIn("arx.service", self.started)
+        self.assertIn("ignore-requirements", self.modes)
+        self.assertNotIn("local-fs.target", self.started)
+
+    def test_with_its_mounts_back_it_is_replace(self):
+        self.mounts = {"-.mount": "active", "var-lib-arx.mount": "active"}
+        self.begin(100.0)
+        self.cancel(101.0)
+        self.assertIn("arx.service", self.started)
+        self.assertEqual(self.modes, {"replace"})
 
 
 class TheDirectoriesOfThisBoot(t._Clean):
