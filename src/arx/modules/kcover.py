@@ -222,6 +222,28 @@ def shield_health(now: float) -> list[dict]:
     if not st or st.get("kcover") is None:
         _state["shield"] = None
         return []
+    rep = shield_report(st)
+    missing, bad, canary, full = rep["missing"], rep["bad"], rep["canary"], rep["full"]
+    _state["shield"] = {"loaded": rep["loaded"], "verified": rep["verified"], "total": rep["total"],
+                        "missing": sorted(missing), "canary": canary, **({"full": full} if full else {})}
+    sig = (tuple(sorted(missing)), tuple(bad), canary is False, tuple(sorted(full)))
+    if not missing and not bad and canary is not False and not full:
+        _state["shield_sig"] = sig
+        return []
+    if sig == _state.get("shield_sig"):
+        return []
+    _state["shield_sig"] = sig
+    parts = shield_parts(rep)
+    return [{"kind": "kernel_shield_degraded", "sev": "med",
+             "detail": tr("the kernel shield is incomplete: {parts}", parts="; ".join(parts)),
+             "why": tr("what did not load or no longer answers leaves that limit open again on this server"),
+             "target": {"missing": missing, "bad": bad, "canary": canary, "full": full},
+             "fp_key": f"kernel_shield_degraded|{'|'.join(sorted(missing) + bad)}|{canary is False}"}]
+
+
+def shield_report(st: dict) -> dict:
+    """Del estado del gate: lo que este núcleo tiene y no cargó (con su porqué), enlaces que ya no son los suyos, el
+    canario de credforge y las marcas que no cupieron. Lo comparten el hallazgo de cada 5 min y `arx doctor`."""
     missing = dict(st.get("kcover_missing") or {})
     if st.get("lineage") is None and st.get("lineage_why"):
         missing["lineage"] = str(st.get("lineage_why"))
@@ -238,29 +260,20 @@ def shield_health(now: float) -> list[dict]:
                                                           "its image shipped ({why}): it may not start containers "
                                                           "from memory", why=r.get("why") or "?")
     ver = st.get("shield_verified") or {}
-    bad = list(ver.get("bad") or [])
-    canary = ver.get("canary")
-    _state["shield"] = {"loaded": len(st.get("kcover") or []), "verified": ver.get("ok"), "total": ver.get("total"),
-                        "missing": sorted(missing), "canary": canary, **({"full": full} if full else {})}
-    sig = (tuple(sorted(missing)), tuple(bad), canary is False, tuple(sorted(full)))
-    if not missing and not bad and canary is not False and not full:
-        _state["shield_sig"] = sig
-        return []
-    if sig == _state.get("shield_sig"):
-        return []
-    _state["shield_sig"] = sig
-    parts = [tr("missing: {h} → {why}", h=h, why=str(w)[:120]) for h, w in sorted(missing.items())]
-    parts += [tr("link no longer its own: {h}", h=h) for h in bad]
-    if canary is False:
+    return {"missing": missing, "bad": list(ver.get("bad") or []), "canary": ver.get("canary"), "full": full,
+            "loaded": len(st.get("kcover") or []), "verified": ver.get("ok"), "total": ver.get("total")}
+
+
+def shield_parts(rep: dict) -> list[str]:
+    """Lo que falta del escudo, en frases (cada una con su porqué)."""
+    parts = [tr("missing: {h} → {why}", h=h, why=str(w)[:120]) for h, w in sorted(rep["missing"].items())]
+    parts += [tr("link no longer its own: {h}", h=h) for h in rep["bad"]]
+    if rep["canary"] is False:
         parts.append(tr("the credential canary was not refused"))
-    if full:
+    if rep["full"]:
         parts.append(tr("kernel marks that did not fit (map full): holds {h}, containers {c}",
-                        h=full.get("holds_full", 0), c=full.get("ctrs_full", 0)))
-    return [{"kind": "kernel_shield_degraded", "sev": "med",
-             "detail": tr("the kernel shield is incomplete: {parts}", parts="; ".join(parts)),
-             "why": tr("what did not load or no longer answers leaves that limit open again on this server"),
-             "target": {"missing": missing, "bad": bad, "canary": canary, "full": full},
-             "fp_key": f"kernel_shield_degraded|{'|'.join(sorted(missing) + bad)}|{canary is False}"}]
+                        h=rep["full"].get("holds_full", 0), c=rep["full"].get("ctrs_full", 0)))
+    return parts
 
 
 SNAP_EVERY_S = 3600
