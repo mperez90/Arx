@@ -87,6 +87,13 @@ def _scope_launch(argv: list[str], cwd: str | None, env: dict | None) -> tuple[l
     runner = shutil.which("systemd-run")
     if not runner:
         raise MaintenanceUnavailable("systemd-run is unavailable inside arx.service")
+    # 0.1.2 · apagado: con el disco en reposo (un apagado en curso, o los directorios de Arx aún sin volver a montarse
+    # tras uno cancelado) no se crea ningún scope: su BindsTo=arx.service arrastraría las dependencias de arx.service
+    # (sysinit.target, local-fs.target), y con un montaje que no puede volver, local-fs.target fallaría y su OnFailure=
+    # pondría el sistema en modo de emergencia. La operación espera a que vuelva el disco.
+    from arx import config
+    if config.disk_resting():
+        raise MaintenanceUnavailable("the disk is at rest (a shutdown, or Arx's directories not mounted yet)")
     if cwd is None:
         try:
             cwd = os.getcwd()

@@ -879,6 +879,21 @@ class TheDirectoriesOfThisBoot(t._Clean):
         self.assertFalse([x for x in gate.unit_text("/usr/bin/arx").splitlines() if x.startswith("RequiresMountsFor")])
 
 
+class NoMaintenanceScopeWhileTheDiskRests(t._Clean):
+    """Un scope de mantenimiento lleva BindsTo=arx.service: crearlo arrastraría las dependencias de arx.service
+    (local-fs.target), así que mientras el disco reposa no se crea."""
+
+    def test_it_waits_for_the_disk(self):
+        from arx.modules import maintenance
+        with mock.patch.object(maintenance.shutil, "which", lambda name: "/usr/bin/systemd-run"):
+            config.disk_rest(True)
+            with self.assertRaises(maintenance.MaintenanceUnavailable):
+                maintenance._scope_launch(["dpkg-query", "-S", "/x"], "/", {})
+            config.disk_rest(False)
+            argv, scope = maintenance._scope_launch(["dpkg-query", "-S", "/x"], "/", {})
+        self.assertIn("--scope", argv)
+
+
 class EachNewConnectionChecksItsListener(t._Clean):
     check = t.WhoAnswers.check
 

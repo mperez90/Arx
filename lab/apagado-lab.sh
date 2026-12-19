@@ -609,9 +609,10 @@ latecancel() {   # $1: d9 | d10 | d11; $2: hasta qué destino se espera antes de
     ln -sf /etc/systemd/system/arxlab-final.service /etc/systemd/system/final.target.wants/; systemctl daemon-reload"
   local here=/
   [ "$1" = d9 ] && here=/var/lib/arx
-  [ "$1" = d11 ] && { pre="mv /srv/arxlab/arxlib.img /srv/arxlab/arxlib.img.away"; \
-    post="$(printf '%s\n' 'sleep 5' 'mv /srv/arxlab/arxlib.img.away /srv/arxlab/arxlib.img' \
-      'systemctl start var-lib-arx.mount' 'sleep 15' 'systemctl start arx.service arx-dnsearly.service' 'sleep 20')"; }
+  # la imagen de /var/lib/arx en fstab (la que sea), fuera mientras tanto; al devolverla, sin esperar a nada (--no-block)
+  [ "$1" = d11 ] && { pre="IMG=\$(awk '\$2 == \"/var/lib/arx\" {print \$1}' /etc/fstab); mv \"\$IMG\" \"\$IMG.away\""; \
+    post="$(printf '%s\n' 'sleep 5' 'mv "$IMG.away" "$IMG"' 'systemctl start --no-block var-lib-arx.mount' 'sleep 15' \
+      'systemctl start --no-block arx.service arx-dnsearly.service' 'sleep 20')"; }
   limactl shell "$VM" sudo tee "/var/lib/arxlab-$1.sh" >/dev/null <<SH
 #!/bin/sh
 count() { n=\$(grep -c "\$1" /var/lib/arx/gate_events.jsonl 2>/dev/null); echo "\${n:-0}"; }   # una sola cifra, también 0
