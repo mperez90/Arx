@@ -614,7 +614,8 @@ latecancel() {   # $1: d9 | d10 | d11; $2: hasta qué destino se espera antes de
       'systemctl start var-lib-arx.mount' 'sleep 15' 'systemctl start arx.service arx-dnsearly.service' 'sleep 20')"; }
   limactl shell "$VM" sudo tee "/var/lib/arxlab-$1.sh" >/dev/null <<SH
 #!/bin/sh
-denied() { grep -c '"self_denied"' /var/lib/arx/gate_events.jsonl 2>/dev/null || echo 0; }
+count() { n=\$(grep -c "\$1" /var/lib/arx/gate_events.jsonl 2>/dev/null); echo "\${n:-0}"; }   # una sola cifra, también 0
+denied() { count '"self_denied"'; }
 rootside() { mkdir -p /mnt/arxlab-root && mount --bind / /mnt/arxlab-root && \
   { find /mnt/arxlab-root/var/lib/arx -newer /var/lib/arxlab-$1.start | wc -l; umount /mnt/arxlab-root; }; }
 mounted() { mountpoint -q /var/lib/arx && echo montado || echo desmontado; }
@@ -634,7 +635,7 @@ $post
 { echo "\$AT"; echo "\$P"; systemctl is-active arx; systemctl show -p MainPID --value arx; systemctl is-active arx-dnsearly
   echo "\$G"; systemctl show -p MainPID --value arx-gate; systemctl is-system-running; systemctl is-active shutdown.target
   mounted; rootside; echo "\$C0"; denied; echo "\$MID"
-  grep -c '"self_disk_away"' /var/lib/arx/gate_events.jsonl 2>/dev/null || echo 0
+  count '"self_disk_away"'
   { systemctl list-jobs --no-legend; systemctl list-units --no-legend --state=active emergency.target; } | grep -c emergency; } > $f
 sync
 SH
