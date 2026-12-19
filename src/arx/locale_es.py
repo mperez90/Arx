@@ -8152,6 +8152,10 @@ ES = {
         'privilegiado, compartiendo los procesos del host, con el socket del runtime o el disco del host dentro: una orden lleva a un intruso del contenedor al host. Si se desplegó así a propósito: arx accept',
     "a process of container {cid} ({image}) is outside it, in the host's {what}: {exe} (pid {pid})":
         'un proceso del contenedor {cid} ({image}) está fuera de él, en el {what} del host: {exe} (pid {pid})',
+    "{exe} (pid {pid}) runs locked in a chroot of the host ({root}), in cgroup {cgroup}. The kernel marked it for that root, and it started before Arx was watching, so its birth cannot show that it did not come from a container":
+        "{exe} (pid {pid}) corre encerrado en un chroot del host ({root}), en el cgroup {cgroup}. El núcleo lo marcó por esa raíz, y arrancó antes de que Arx escuchara, así que su nacimiento no puede mostrar que no venga de un contenedor",
+    "a service that locks itself in a chroot (dhcpcd, named, postfix) looks like this when it started before Arx was watching. If this one is yours: arx accept (it accepts only this program, in this chroot and this cgroup)":
+        "un servicio que se encierra en un chroot (dhcpcd, named, postfix) se ve así cuando arrancó antes de que Arx escuchara. Si este es tuyo:  arx accept (acepta solo este programa, en este chroot y en este cgroup)",
     "a process the kernel saw run inside a container or a chroot (cgroup {cgroup}) is outside it, in the host's {what}: {exe} (pid {pid})":
         'un proceso que el núcleo vio ejecutar dentro de un contenedor o de un chroot (cgroup {cgroup}) está fuera de él, en el {what} del host: {exe} (pid {pid})',
     "from there it sees and changes the host's files as the host: a container escape (nsenter, a mounted host disk, a runtime socket). With --enforce the container is frozen whole":
