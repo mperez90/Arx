@@ -228,6 +228,38 @@ class V4WhatWasReadAndWrittenTravelsWithTheRequest(_Gate):
                           "content": accounts._BASE[("accounts", id(d))][1]})
         self.assertTrue(r["same"])
 
+    def test_a_large_accounts_file_fits_in_the_vouch(self):
+        import socket
+        import threading
+        self.start()
+        self.assertEqual(self.login("mperez", KEY, "accounts", "account passwd"), "mperez")
+        with config.locked("accounts"):
+            d = accounts.load()
+            pristine = accounts._BASE[("accounts", id(d))][1]
+        pristine = {**pristine, "padding": "x" * (64 * 1024)}       # más de lo que vale una petición cualquiera
+        a, b = socket.socketpair()
+        out, data = {}, b""
+        a.settimeout(5)
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: self.pid):
+            t = threading.Thread(target=lambda: self.k._handle(b), daemon=True)
+            t.start()
+            try:
+                a.sendall((json.dumps({"op": "base", "file": "accounts", "grant": accounts._GATE["grant"],
+                                       "content": pristine}) + "\n").encode())
+                while not data.endswith(b"\n"):
+                    chunk = a.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                out = json.loads(data.decode() or "{}")
+            except OSError:
+                pass
+            finally:
+                a.close()
+                t.join(5)
+                b.close()
+        self.assertTrue(out.get("same"), out)
+
     def test_a_vouch_without_a_pass_is_not_answered(self):
         self.start()
         r = self.ask({"op": "base", "file": "accounts", "content": accounts.load(), "changed": True})

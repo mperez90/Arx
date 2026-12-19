@@ -57,9 +57,10 @@ UNLOCK_MAX_MIN = 30
 # lo más que se lee de una petición al socket del gate. Antes 4 KiB: el estado del guardián (hasta 4096 pids
 # escalados, 1024 sesiones y, desde gatefix, quién administra) no cabía y llegaba cortado, sin poder leerse
 REQUEST_MAX = 1 << 20
-# lo que vale para cualquiera (revisión de gatefix, condición 1): cabe lo que una orden de cuentas manda de lo que leyó
-# o escribió (V4: accounts.json y secrets.json enteros); como mucho CLIENTS_MAX a la vez
-REQUEST_SMALL = 256 * 1024
+REQUEST_SMALL = 16384      # lo que vale para cualquiera (revisión de gatefix, condición 1)
+# V4: el aval y el anuncio llevan lo que la orden leyó o escribió (accounts.json y secrets.json enteros): esas peticiones
+# pueden llegar a REQUEST_MAX, como las del guardián
+CONTENT_OPS = (b'{"op": "base"', b'{"op": "wrote"')
 REQUEST_DEADLINE_S = 5.0     # lo que puede tardar en llegar una petición entera
 STALE_GUARD_S = 14 * 60
 PKG_TOOLS = ("dpkg", "rpm", "dnf", "dnf-3", "dnf5", "yum", "microdnf", "apt", "apt-get", "unattended-upgr",
@@ -3076,7 +3077,8 @@ class Keeper:
             if not chunk:
                 break
             data += chunk
-            if len(data) >= limit == REQUEST_SMALL and not data.endswith(b"\n") and is_service(pid):
+            if len(data) >= limit == REQUEST_SMALL and not data.endswith(b"\n") and \
+                    (bytes(data[:16]).startswith(CONTENT_OPS) or is_service(pid)):
                 limit = REQUEST_MAX
         try:
             req = json.loads(bytes(data).decode("utf-8", "replace") or "{}")
