@@ -743,9 +743,9 @@ nivel más alto que alcanza por cualquier camino, y dice cuál es:
 
 | Nivel | Nombre | Qué significa | Qué lo da, por ejemplo |
 |---|---|---|---|
-| 4 | Crítico | Puede hacer cualquier cosa en el servidor, como el administrador. | uid 0; sudo de todo, del gestor de paquetes o de systemctl (los dos permiten actuar como administrador) o de un programa que abre una shell de administrador; doas; polkit como administradora; los grupos docker, lxd, incus-admin, libvirt o disk; poder cambiar sudoers, las unidades de systemd, el cron del sistema, `/etc/passwd` o los programas que ejecuta root; un programa set-uid que no instaló ningún paquete; una capacidad que convierte un programa en el administrador; cambiar el código de un servicio que corre como administrador |
-| 3 | Alto | Puede instalar programas o cambiar la configuración del sistema. | sudo de una orden acotada que no llega a administrador (reiniciar un servicio, por ejemplo); reglas de polkit para instalar software o gestionar servicios; los grupos adm, systemd-journal o shadow; capacidades peligrosas en programas que puede ejecutar; cambiar el código de la web o de un servicio que no corre como administrador |
-| 2 | Medio | Puede dejar programas funcionando a su nombre y abrir servicios. | entrar con contraseña o con llave SSH, su propio crontab, sus servicios con linger, contenedores sin root |
+| 4 | Crítico | Puede hacer cualquier cosa en el servidor, como el administrador. | uid 0; sudo de todo, del gestor de paquetes o de systemctl (los dos permiten actuar como administrador), de un programa que abre una shell de administrador o como un grupo con poder; doas; polkit como administradora, de todo, de systemd o de instalar software sin firma; los grupos docker, lxd, incus-admin, libvirt, disk, kmem o microk8s; poder cambiar, por sus permisos o por un ACL, sudoers, las unidades de systemd, el cron del sistema y lo que ejecuta, PAM, `/etc/passwd` o los programas que ejecuta root; un programa set-uid que no instaló ningún paquete, o que deja actuar a quien lo ejecuta; una capacidad que convierte un programa en el administrador; cambiar el código de un servicio que corre como administrador, o una carpeta por encima de él; cambiar la carpeta o las llaves SSH de otra cuenta crítica |
+| 3 | Alto | Puede instalar programas o cambiar la configuración del sistema. | sudo de una orden acotada que no llega a administrador (reiniciar un servicio, por ejemplo); reglas de polkit para instalar software; los grupos adm, systemd-journal o shadow; capacidades peligrosas en programas que puede ejecutar; cambiar el código de la web o de un servicio que no corre como administrador |
+| 2 | Medio | Puede dejar programas funcionando a su nombre y abrir servicios. | entrar con contraseña o con llave SSH (también las que da un programa, con `AuthorizedKeysCommand`), su propio crontab, sus servicios con linger, contenedores sin root, el grupo kvm (la virtualización del servidor, con sus propios permisos) |
 | 1 | Bajo | Puede entrar, pero no dejar nada en marcha ni ganar más permisos. | una shell restringida, una llave SSH que solo ejecuta una orden fija, una cuenta de servicio que solo corre su servicio |
 | 0 | Sin acceso | No puede entrar ni actuar. | bloqueada, sin shell de entrada, sin llaves ni contraseña |
 
@@ -768,14 +768,19 @@ enseña:
 - una cuenta inactiva durante meses que de pronto vuelve a entrar;
 - una contraseña vacía, o una cuenta de nivel 3-4 que puede entrar por SSH solo con contraseña (sin segundo factor);
 - un grupo con poder en el que no estaba al sellar la línea base;
+- un sudo que no contestó por ella (lo que le da sudo no se cuenta entonces, y Arx lo dice);
 - su relación con un hallazgo del informe (un minero que corre como ella, un fichero suyo en una carpeta del sistema).
 
-Lo que lee Arx: `passwd`, `shadow` (solo si la contraseña está puesta, bloqueada, vacía o caducada), el `sudo -l` de cada
-cuenta que pueden nombrar las reglas de sudoers, `doas.conf`, las reglas de polkit, los grupos, `authorized_keys`
-(huellas y opciones), la configuración efectiva de `sshd`, los accesos del journal y de `wtmp`, las capacidades de los
-ficheros, los programas set-uid, las rutas sensibles en las que puede escribir cada cuenta, los crontab, linger, los
-contenedores sin root, y los procesos y puertos que tiene cada cuenta ahora. Los hashes de las contraseñas y las llaves
-privadas nunca se enseñan ni se guardan.
+Lo que lee Arx: `passwd` y las cuentas del directorio (LDAP, sssd) hasta donde se pueden listar, más las que se ven
+aquí; `shadow` (solo si la contraseña está puesta, bloqueada, vacía o caducada); el `sudo -l` de cada cuenta que pueden
+nombrar las reglas de sudoers (listas, alias, grupos, includes y drop-ins enlazados, como los lee sudo; una regla para
+todas las cuentas se pregunta una vez); `doas.conf`; las reglas de polkit; los grupos; `authorized_keys` (huellas y
+opciones) y `AuthorizedKeysCommand`; la configuración efectiva de `sshd`; los accesos del journal y de `wtmp`; las
+capacidades de los ficheros y los programas set-uid; las rutas sensibles en las que puede escribir cada cuenta, por sus
+permisos o por un ACL; lo que root ejecuta desde servicios, temporizadores, sockets y cron; los crontab, linger, los
+contenedores sin root, y los procesos y puertos que tiene cada cuenta ahora. `passwd`, `shadow`, `group` y sudoers se
+leen enteros; si alguno es demasiado grande, Arx lo dice. Los hashes de las contraseñas, las llaves privadas y las
+contraseñas escritas en una regla de sudo nunca se enseñan, ni se guardan, ni van a la IA.
 
 `arx users explain <cuenta>` es el análisis a fondo: qué le da su nivel, su línea de tiempo (cuándo la vio Arx, su
 contraseña y sus llaves, sus accesos), lo que no encaja con la línea base y una recomendación. Con un proveedor de IA

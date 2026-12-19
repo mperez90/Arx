@@ -361,7 +361,7 @@ class Build(Base):
             self.assertIsNone(report.after_seal())
         self.assertIn("sudo arx report", "".join(c.args[0] for c in out.write.call_args_list))
         with mock.patch.object(report, "_is_root", lambda: True), mock.patch.object(sys, "platform", "linux"), \
-                mock.patch.object(report, "build", lambda moment: full_report()) as _b, \
+                mock.patch.object(report, "build", lambda moment, ai=False: full_report()) as _b, \
                 mock.patch("sys.stdout") as out:
             out.isatty.return_value = False
             self.assertEqual(report.after_seal(), full_report()["summary"]["sentence"])
@@ -382,6 +382,99 @@ class Build(Base):
         with mock.patch("sys.stdout") as out:
             self.assertEqual(cli.main(["report"]), 2)
         self.assertIn("necesita root", "".join(c.args[0] for c in out.write.call_args_list))
+
+
+class ReviewReport(Base):
+    """Los casos de la revisión independiente de F1 que tocan el informe."""
+
+    def test_rootkit_and_kernel_findings_keep_their_evidence(self):
+        found = [{"check": "rootkits", "sev": "crit", "kind": "rootkit_port", "detail": "puerto escondido",
+                  "target": {"proto": "tcp", "port": 31337}},
+                 {"check": "rootkits", "sev": "crit", "kind": "rootkit_bpf", "detail": "BPF escondido",
+                  "target": {"prog_id": 42, "pids": [7, 8], "comm": "kthreadd"}},
+                 {"check": "rootkits", "sev": "crit", "kind": "rootkit_hook", "detail": "gancho",
+                  "target": {"func": "filldir64", "line": "x"}},
+                 {"check": "kernel", "sev": "crit", "kind": "kernel_module_new", "detail": "taint",
+                  "target": {"taint": 4096}}]
+        items, _n = report.from_triage(found, self.owners)
+        evs = [i["evidence"] for i in items]
+        self.assertEqual(evs[0], {"port": 31337, "proto": "tcp"})
+        self.assertEqual(evs[1], {"prog_id": 42, "pids": "7, 8", "comm": "kthreadd"})
+        self.assertEqual(evs[2], {"func": "filldir64", "line": "x"})
+        self.assertEqual(evs[3], {"taint": 4096})
+
+    def test_an_existing_file_is_replaced_by_a_new_0600_one(self):
+        path = os.path.join(self.d, "r.md")
+        with open(path, "w") as f:
+            f.write("de otro")
+        os.chmod(path, 0o644)
+        before = os.stat(path).st_ino
+        report._write(path, b"informe")
+        st = os.stat(path)
+        self.assertEqual((st.st_mode & 0o777, open(path).read()), (0o600, "informe"))
+        self.assertNotEqual(st.st_ino, before)   # un fichero nuevo: quien tuviera abierto el viejo no lee nada
+        target = os.path.join(self.d, "target")
+        with open(target, "w") as f:
+            f.write("intacto")
+        link = os.path.join(self.d, "link.md")
+        os.symlink(target, link)
+        report._write(link, b"informe")
+        self.assertEqual(open(target).read(), "intacto")   # el enlace se sustituye; su destino no se toca
+        self.assertFalse(os.path.islink(link))
+        self.assertEqual([n for n in os.listdir(self.d) if n.endswith(".tmp")], [])
+
+    def test_one_fact_counts_once_a_fresh_vps(self):
+        """El VPS recién creado: la llave del administrador de hace una hora sale una vez, no dos."""
+        tri = [{"check": "accounts", "sev": "med", "kind": "integrity", "detail": "/home/admin/.ssh/authorized_keys "
+                "cambió hace 0 día(s)", "why": "", "target": {"path": "/home/admin/.ssh/authorized_keys"}}]
+        items, _n = report.from_triage(tri, self.owners)
+        acc = self.acc("admin", 4, [("keys_recent", "sus llaves cambiaron hace 0 días")])
+        acc["signals"][0]["evidence"] = {"file": "/home/admin/.ssh/authorized_keys"}
+        _sum, acc_items = report.accounts_part([acc], items)
+        self.assertEqual(acc_items, [])
+        r = report.assemble(items, {}, [], {"total": 1, "by_level": {"4": 1}, "notable": []}, "setup", {}, NOW)
+        self.assertEqual(r["summary"]["sentence"], "Nada indica una intrusión; 1 cosa(s) merecen un vistazo.")
+
+    def test_ports_that_could_not_be_read_are_not_clean(self):
+        with mock.patch("arx.modules.users.read_passwd", lambda root="", problems=None: [{"name": "root", "uid": 0}]), \
+                mock.patch("arx.modules.users.context", lambda **k: {"related": {}, "problems": []}), \
+                mock.patch("arx.modules.users.inventory", lambda ctx, note=True: []), \
+                mock.patch.object(report, "unpackaged", lambda owners: ([], [])), \
+                mock.patch.object(report, "ports", lambda owners, base: (_ for _ in ()).throw(OSError("x"))), \
+                mock.patch.object(report, "_incidents", lambda now=None: []):
+            rep = report.build(triage_found=[], now=NOW)
+        self.assertNotIn("ports", [c["id"] for c in rep["clean"]])
+        self.assertEqual(next(s for s in rep["sections"] if s["id"] == "ports")["errors"],
+                         ["no se pudieron leer los puertos en escucha"])
+
+    def test_what_the_inventory_could_not_read_is_said(self):
+        problem = "/etc/passwd pasa de 64 MiB: …"
+        with mock.patch("arx.modules.users.read_passwd", lambda root="", problems=None: []), \
+                mock.patch("arx.modules.users.context", lambda **k: {"related": {}, "problems": [problem]}), \
+                mock.patch("arx.modules.users.inventory", lambda ctx, note=True: []), \
+                mock.patch.object(report, "unpackaged", lambda owners: ([], [])), \
+                mock.patch.object(report, "ports", lambda owners, base: ([{"port": "tcp 22 all"}], [])), \
+                mock.patch.object(report, "_incidents", lambda now=None: []):
+            rep = report.build(triage_found=[], now=NOW)
+        sec = next(s for s in rep["sections"] if s["id"] == "accounts")
+        self.assertEqual(sec["errors"], [problem])
+        self.assertEqual([(f["sev"], f["title"]) for f in sec["findings"]], [("high", problem)])
+
+    def test_the_automatic_reports_are_written_by_the_ai_if_there_is_one(self):
+        seen = []
+        with mock.patch.object(report, "_is_root", lambda: True), mock.patch.object(sys, "platform", "linux"), \
+                mock.patch.object(report, "_ai_configured", lambda cfg=None: True), \
+                mock.patch.object(report, "build", lambda moment, ai=False: seen.append((moment, ai)) or full_report()), \
+                mock.patch("sys.stdout") as out:
+            out.isatty.return_value = False
+            report.after_setup()
+            report.after_seal()
+        self.assertEqual(seen, [("setup", True), ("seal", True)])
+
+    def test_the_pdf_has_no_stray_italic_marks(self):
+        pdf = report.to_pdf("# t\n\n*2026-12-19 10:00 UTC · tras la instalación · Arx 0.1.3*\n- uno\n")
+        self.assertIn(b"(2026-12-19 10:00 UTC", pdf)
+        self.assertNotIn(b"(*2026", pdf)
 
 
 if __name__ == "__main__":

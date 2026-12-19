@@ -9805,11 +9805,9 @@ ES = {
     "it reads the system logs, where passwords and keys sometimes appear":
         "lee los registros del sistema, donde a veces aparecen contraseñas y claves",
     "it reads the whole system journal, where passwords and keys sometimes appear":
-        "lee el diario entero del sistema, donde a veces aparecen contraseñas y claves",
+        "lee el journal entero del sistema, donde a veces aparecen contraseñas y claves",
     "it can read the encrypted passwords of every account":
         "puede leer las contraseñas cifradas de todas las cuentas",
-    "it can run virtual machines":
-        "puede ejecutar máquinas virtuales",
     "it cannot log in and runs nothing":
         "no puede entrar y no ejecuta nada",
     "{way} (and {n} other way(s))":
@@ -9874,10 +9872,6 @@ ES = {
         "\n  Hechos en los que se apoya: {ids} (verlos:  arx users explain {name} --json)",
     "doas lets it act as administrator":
         "doas le deja actuar como administrador",
-    "it can change {paths}, which the system runs or trusts as administrator":
-        "puede cambiar {paths}, que el sistema ejecuta o da por bueno como administrador",
-    "it can create files in {paths}, which the system runs or trusts as administrator":
-        "puede crear ficheros en {paths}, que el sistema ejecuta o da por buenos como administrador",
     "it can run {paths}, which runs as administrator (set-uid) and was installed by no package":
         "puede ejecutar {paths}, que corre como administrador (set-uid) y no lo instaló ningún paquete",
     "its own services keep running when it is not logged in (linger)":
@@ -9916,8 +9910,6 @@ ES = {
         "Nada que hacer: Arx la sigue vigilando.",
     "it can run anything as administrator with sudo{np}{via}":
         "puede ejecutar cualquier cosa como administrador con sudo{np}{via}",
-    "polkit treats it as an administrator ({file})":
-        "polkit la trata como administradora ({file})",
     "it can run {path}, which has the capability {caps} and can turn into the administrator":
         "puede ejecutar {path}, que tiene la capacidad {caps} y puede convertirse en el administrador",
     "it can run {path}, which has the capability {caps}":
@@ -9966,8 +9958,6 @@ ES = {
         "acceso desde {origin}{how}",
     "with sudo it can run {cmd}{np}, which can open an administrator shell":
         "con sudo puede ejecutar {cmd}{np}, que permite abrir una shell de administrador",
-    "a polkit rule lets it do any administrative task ({file})":
-        "una regla de polkit le deja hacer cualquier tarea de administración ({file})",
     "it can log in without a password (its password is empty)":
         "puede entrar sin contraseña (la tiene vacía)",
     "it can log in only to run a fixed command (SSH key with command=)":
@@ -9980,8 +9970,6 @@ ES = {
         "{n} llave(s) SSH (SSH no la deja entrar)",
     "with sudo it can use the package manager ({cmd}){np}, which lets it act as the administrator":
         "con sudo puede usar el gestor de paquetes ({cmd}){np}, que permite actuar como administrador",
-    "a polkit rule lets it install software ({file})":
-        "una regla de polkit le deja instalar software ({file})",
     "SSH key {fp} was added after the baseline was sealed":
         "la llave SSH {fp} se añadió después de sellar la línea base",
     "password locked":
@@ -9992,10 +9980,6 @@ ES = {
         "con sudo puede manejar los servicios ({cmd}){np}, que permite actuar como administrador",
     "with sudo it can run as administrator: {cmd}{np}":
         "con sudo puede ejecutar como administrador: {cmd}{np}",
-    "a polkit rule lets it manage services ({file})":
-        "una regla de polkit le deja gestionar servicios ({file})",
-    "a polkit rule lets it do some system tasks ({file})":
-        "una regla de polkit le deja hacer algunas tareas del sistema ({file})",
     "the connections of every process, shells talking to the outside, addresses the vaccines flag, the access log of the last 14 days and what the guard saw in the last 7 days":
         "las conexiones de cada proceso, shells que hablan con fuera, direcciones que señalan las vacunas, el registro de accesos de los últimos 14 días y lo que vio el guardián en los últimos 7",
     "every running program, by its name and its command line, and what the guard saw in the last 7 days":
@@ -10192,4 +10176,55 @@ ES = {
         "{title} · nada grave; {n} que conviene conocer",
     "{n} for your information ({where}): {names}":
         "{n} a título informativo ({where}): {names}",
+    # 0.1.3 · F1, revisión independiente (rev-013-f1)
+    "it can start a privileged pod, which sees the whole server":
+        "puede arrancar un pod con privilegios, que ve el servidor entero",
+    "it can read and write the kernel's memory":
+        "puede leer y escribir la memoria del núcleo",
+    "it can use the server's virtualization to run virtual machines with its own permissions; it does not give the administrator's":
+        "puede usar la virtualización del servidor para ejecutar máquinas virtuales con sus propios permisos; no da los del administrador",
+    " (a rule for every account)":
+        " (una regla para todas las cuentas)",
+    "{path} is larger than {mb} MiB: Arx read only the first {mb} MiB, and an account or a rule after that is not in this inventory":
+        "{path} pasa de {mb} MiB: Arx leyó solo los primeros {mb} MiB, y una cuenta o una regla de más allá no está en este inventario",
+    "polkit treats it as an administrator ({file}){who}":
+        "polkit la trata como administradora ({file}){who}",
+    "a polkit rule lets it do what the administrator does: run programs, manage services or install unsigned software ({file}){who}":
+        "una regla de polkit le deja hacer lo que hace el administrador: ejecutar programas, manejar servicios o instalar software sin firma ({file}){who}",
+    "a polkit rule lets it install software ({file}){who}":
+        "una regla de polkit le deja instalar software ({file}){who}",
+    "the directory accounts ({src}) cannot be listed one by one here: Arx shows those it sees on this server (logins, processes, home folders)":
+        "las cuentas del directorio ({src}) no se pueden listar una a una aquí: Arx enseña las que ve en este servidor (accesos, procesos, carpetas de /home)",
+    "it can change {paths}, something the system runs or trusts as the administrator":
+        "puede cambiar {paths}, algo que el sistema ejecuta o da por bueno como administrador",
+    "it can create files in {paths}, where the system runs or trusts what it finds as the administrator":
+        "puede crear ficheros en {paths}, donde el sistema ejecuta o da por bueno lo que encuentra, como administrador",
+    "it can change {path}, which root runs from {file}":
+        "puede cambiar {path}, que root ejecuta desde {file}",
+    "sudo did not answer for it: what sudo gives it is not counted, and its level may be higher":
+        "sudo no contestó por ella: lo que le da sudo no está contado, y su nivel puede ser más alto",
+    "any group":
+        "cualquier grupo",
+    "it can log in with the SSH keys a program gives ({cmd})":
+        "puede entrar con las llaves SSH que da un programa ({cmd})",
+    "with sudo it can act as {user}, a {level} account":
+        "con sudo puede actuar como {user}, una cuenta de nivel {level}",
+    "SSH keys from a program":
+        "llaves SSH de un programa",
+    "more than {n} sensitive files: those after {path} were not checked":
+        "más de {n} ficheros sensibles: los de después de {path} no se comprobaron",
+    "it can run {path}, which runs as administrator (set-uid) and lets whoever runs it act as administrator":
+        "puede ejecutar {path}, que corre como administrador (set-uid) y deja actuar como administrador a quien lo ejecuta",
+    "it can log in with its directory password":
+        "puede entrar con su contraseña del directorio",
+    "it can change {path}, of {user}, a {level} account":
+        "puede cambiar {path}, de {user}, una cuenta de nivel {level}",
+    "directory password":
+        "contraseña del directorio",
+    "with sudo it can act as the group {group}{np}":
+        "con sudo puede actuar como el grupo {group}{np}",
+    "the listening ports could not be read":
+        "no se pudieron leer los puertos en escucha",
+    "an account Arx did not read is an account it cannot judge":
+        "una cuenta que Arx no leyó es una cuenta que no puede valorar",
 }

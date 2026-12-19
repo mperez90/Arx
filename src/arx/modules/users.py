@@ -1,37 +1,50 @@
 """Arx · users — quién puede entrar o actuar en este servidor, cuánto daño podría hacer y qué la hace sospechosa
-(0.1.3, F1; diseño en DevelopDocs/coord/0.1.3-diseno-informe-usuarios.md, §4).
+(0.1.3, F1; diseño en DevelopDocs/coord/0.1.3-diseno-informe-usuarios.md, §4, con las decisiones del 2026-12-19).
 
 Solo lectura: nada de lo que hace este módulo cambia el sistema. Lo único que escribe es su propio estado
 (`users-known.json`: cuándo vio Arx cada cuenta por primera vez y la foto de las cuentas al sellar la línea base).
 
-Por cada cuenta del sistema (passwd), un NIVEL DE PELIGRO: cuánto daño podría hacer si la usara un intruso. Es el más
-alto que alcanza por cualquier camino:
+Por cada cuenta (passwd y, donde se puede enumerar, las de NSS: LDAP, sssd), un NIVEL DE PELIGRO: cuánto daño podría
+hacer si la usara un intruso. Es el más alto que alcanza por cualquier camino:
 
-  4 Crítico     uid 0; sudo de todo, del gestor de paquetes o de systemctl (con ellos se llega a root: el paginador,
-                un .deb preparado, un gancho Pre-Invoke, systemctl edit o una unidad propia) o de un programa que abre
-                una shell de root (admins.grant_is_root); doas; polkit de administrador o de todo; grupos docker, lxd, incus-admin, libvirt o disk; poder escribir donde el
-                sistema ejecuta o confía como root (sudoers, unidades, cron del sistema, /etc/passwd, el PATH de
-                root…); un set-uid de root que no instaló ningún paquete; una capacidad que da root en un intérprete; el
-                código de un servicio que corre como root.
+  4 Crítico     uid 0; sudo de todo, del gestor de paquetes o de systemctl con lo que quiera (con ellos se llega a
+                root: el paginador, un .deb preparado, un gancho Pre-Invoke, systemctl edit, una unidad propia) o de un
+                programa que abre una shell de root (admins.grant_is_root); sudo como un grupo con poder; doas; polkit
+                de administrador, de todo, de systemd o de instalar sin firma; grupos docker, lxd, incus-admin,
+                libvirt, disk, kmem o microk8s; poder escribir (por permisos o por ACL) donde el sistema ejecuta o
+                confía como root (sudoers, unidades, cron del sistema y lo que ejecuta, el PATH de root, PAM…); un
+                set-uid de root que no instaló ningún paquete o que deja actuar a quien lo ejecuta; una capacidad que
+                da root; el código de un servicio que corre como root (o una carpeta por encima de él); poder cambiar
+                el directorio o las llaves de otra cuenta crítica.
   3 Alto        sudo de una orden acotada que no llega a root (también una del gestor de paquetes o de systemctl con
-                sus argumentos fijos, como reiniciar un servicio); polkit de instalar o de servicios;
-                grupos adm, systemd-journal o shadow; capacidades peligrosas; el código de la web o de un servicio.
-  2 Medio       entrar con contraseña o con llave; crontab propio; linger; contenedores sin root; grupo kvm.
+                sus argumentos fijos, como reiniciar un servicio); polkit de instalar o de servicios; grupos adm,
+                systemd-journal o shadow; capacidades peligrosas; el código de la web o de un servicio que no corre
+                como root.
+  2 Medio       entrar con contraseña o con llave (también las que da AuthorizedKeysCommand); crontab propio; linger;
+                contenedores sin root; el grupo kvm (la virtualización, con sus propios permisos).
   1 Bajo        entrar solo a una shell restringida o a una orden fija; cuenta de servicio que solo corre lo suyo.
   0 Sin acceso  nada de lo anterior.
 
 Lo que da poder a la propia cuenta (uid 0, sudo, doas, polkit, sus grupos) cuenta siempre. Lo que da poder a
-cualquiera que pueda ejecutar algo (un fichero sensible escribible, un set-uid o una capacidad) cuenta para las cuentas
-que pueden actuar (nivel 1 o más por sus accesos).
+cualquiera que pueda ejecutar algo (un fichero sensible escribible, un set-uid, una capacidad, una regla de polkit para
+todos) cuenta para las cuentas que pueden actuar (nivel 1 o más por sus accesos). Lo que no depende de la cuenta se
+calcula una vez (`host_index`), con una caché de stat.
+
+`sudo -l` se pregunta solo a quien las reglas de sudoers pueden nombrar (listas, alias, grupos, uids, includes
+relativos y drop-ins enlazados, como los lee sudo); una regla para ALL se resuelve una vez, con una cuenta que no nombra
+nada más. Con reglas que no se entienden del todo, o de un directorio (LDAP, sss), a todas, en paralelo y con
+presupuesto; a la que no se pudo preguntar se le dice.
 
 Lo que solo se ve desde root (shadow, `sudo -l` de otra cuenta, los authorized_keys de cada una) se lee como root: las
-órdenes lo exigen. De shadow solo se mira el estado (bloqueada, vacía, caducada): el hash nunca sale de la función que
-lo lee. De las llaves, la huella y las opciones; nunca la llave.
+órdenes lo exigen. passwd, shadow, group y sudoers se leen enteros (hasta READ_CAP; si un fichero lo pasa, se dice).
+De shadow y del campo de contraseña de passwd solo se mira el estado (puesta, bloqueada, vacía, caducada): el hash
+nunca sale de la función que lo lee. De las llaves, la huella y las opciones; nunca la llave. Las contraseñas que lleve
+una regla de sudo (`mysql -p…`) salen tapadas.
 
 Las señales (§4) van aparte del nivel: cuenta nueva desde la línea base o desde que Arx vigila las cuentas, uid 0 que
-no es root, uid repetido, llave añadida hace poco o después de sellar, un origen de red que Arx no conocía para ella,
-inactiva y de pronto activa, contraseña sin segundo factor en una cuenta de nivel 3-4, grupo con poder que no tenía al
-sellar, y lo que el informe relaciona con ella.
+no es root, uid repetido, contraseña vacía, llave añadida hace poco o después de sellar, un origen de red que Arx no
+conocía para ella, inactiva y de pronto activa, contraseña sin segundo factor en una cuenta de nivel 3-4, grupo con
+poder que no tenía al sellar, sudo al que no se pudo preguntar, y lo que el informe relaciona con ella.
 
 El guardián avisa una vez de cada cuenta nueva que llegue a nivel 3-4 (decisión 5 de §9, valor recomendado).
 """
@@ -44,6 +57,7 @@ import os
 import re
 import shutil
 import stat
+import struct
 import sys
 import time
 
@@ -74,12 +88,15 @@ GROUP_POWER = {
     "docker": (4, N_("it can start a container with the whole disk of the server inside")),
     "lxd": (4, N_("it can start a container with the whole disk of the server inside")),
     "incus-admin": (4, N_("it can start a container with the whole disk of the server inside")),
+    "microk8s": (4, N_("it can start a privileged pod, which sees the whole server")),
     "libvirt": (4, N_("it can start a virtual machine with the server's disk")),
     "disk": (4, N_("it can read and write the disk directly, bypassing every permission")),
+    "kmem": (4, N_("it can read and write the kernel's memory")),
     "adm": (3, N_("it reads the system logs, where passwords and keys sometimes appear")),
     "systemd-journal": (3, N_("it reads the whole system journal, where passwords and keys sometimes appear")),
     "shadow": (3, N_("it can read the encrypted passwords of every account")),
-    "kvm": (2, N_("it can run virtual machines")),
+    "kvm": (2, N_("it can use the server's virtualization to run virtual machines with its own permissions; it does "
+                  "not give the administrator's")),
 }
 POWER_GROUPS = frozenset(GROUP_POWER) | {"sudo", "wheel", "admin", "root"}
 PKG_TOOLS = frozenset({"apt", "apt-get", "aptitude", "dpkg", "dnf", "yum", "rpm", "zypper", "pacman", "snap",
@@ -88,36 +105,60 @@ SERVICE_TOOLS = frozenset({"systemctl", "service"})
 TWO_FACTOR_PAM = ("pam_google_authenticator", "pam_oath", "pam_u2f", "pam_duo", "pam_yubico", "pam_radius",
                   "pam_totp", "pam_mfa", "pam_2fa")
 # Donde el sistema ejecuta o confía como root: escribir aquí (o crear ficheros en estos directorios) es ser root
-SENSITIVE_FILES = ("/etc/sudoers", "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow", "/etc/crontab",
-                   "/etc/anacrontab", "/etc/ld.so.preload", "/etc/ld.so.conf", "/etc/profile", "/etc/bash.bashrc",
-                   "/etc/environment", "/etc/rc.local", "/etc/ssh/sshd_config", "/etc/doas.conf",
-                   "/root/.ssh/authorized_keys", "/root/.ssh/authorized_keys2", "/root/.bashrc", "/root/.profile")
+SENSITIVE_FILES = ("/etc/sudoers", "/etc/sudo.conf", "/etc/passwd", "/etc/shadow", "/etc/group", "/etc/gshadow",
+                   "/etc/crontab", "/etc/anacrontab", "/etc/ld.so.preload", "/etc/ld.so.conf", "/etc/profile",
+                   "/etc/bash.bashrc", "/etc/environment", "/etc/rc.local", "/etc/ssh/sshd_config", "/etc/doas.conf",
+                   "/etc/sysctl.conf", "/etc/apt/sources.list", "/etc/nsswitch.conf",
+                   "/root/.ssh/authorized_keys", "/root/.ssh/authorized_keys2", "/root/.bashrc", "/root/.profile",
+                   "/var/spool/cron/crontabs/root", "/var/spool/cron/root")
 SENSITIVE_DIRS = ("/etc", "/etc/sudoers.d", "/etc/cron.d", "/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly",
                   "/etc/cron.monthly", "/etc/systemd/system", "/run/systemd/system", "/lib/systemd/system",
-                  "/usr/lib/systemd/system", "/etc/ld.so.conf.d", "/etc/profile.d", "/etc/pam.d", "/etc/init.d",
-                  "/etc/update-motd.d", "/etc/apt/apt.conf.d", "/etc/modprobe.d", "/etc/udev/rules.d",
-                  "/etc/logrotate.d", "/etc/polkit-1/rules.d", "/etc/ssh/sshd_config.d", "/root", "/root/.ssh",
-                  "/usr", "/usr/bin", "/usr/sbin", "/usr/local", "/usr/local/bin", "/usr/local/sbin", "/usr/lib",
-                  "/bin", "/sbin", "/lib")
-SENSITIVE_MAX = 6000          # entradas como mucho (los ficheros de primer nivel de esos directorios)
+                  "/usr/lib/systemd/system", "/etc/systemd/system-generators", "/usr/lib/systemd/system-generators",
+                  "/lib/systemd/system-generators", "/etc/ld.so.conf.d", "/etc/profile.d", "/etc/pam.d",
+                  "/etc/security", "/etc/init.d", "/etc/update-motd.d", "/etc/apt/apt.conf.d",
+                  "/etc/apt/sources.list.d", "/etc/yum.repos.d", "/etc/modprobe.d", "/etc/udev/rules.d",
+                  "/etc/logrotate.d", "/etc/sysctl.d", "/etc/polkit-1/rules.d", "/etc/ssh/sshd_config.d",
+                  "/etc/NetworkManager/dispatcher.d", "/etc/network/if-up.d", "/etc/network/if-down.d",
+                  "/etc/network/if-pre-up.d", "/etc/network/if-post-down.d", "/root", "/root/.ssh",
+                  "/var/spool/cron", "/usr", "/usr/bin", "/usr/sbin", "/usr/local", "/usr/local/bin",
+                  "/usr/local/sbin", "/usr/lib", "/usr/libexec", "/bin", "/sbin", "/lib", "/lib64", "/usr/lib64")
+SENSITIVE_GLOBS = ("/lib/*/security", "/usr/lib/*/security", "/lib/security", "/usr/lib/security",
+                   "/lib64/security", "/usr/lib64/security")   # los módulos de PAM
+SENSITIVE_MAX = 50000         # entradas: muchas más de las que tiene un servidor; si se pasa, se dice
 INTERPRETERS = frozenset({"python", "perl", "ruby", "node", "nodejs", "php", "bash", "sh", "dash", "zsh", "ksh",
                           "lua", "java", "tclsh", "env"})
 ROOT_CAPS = frozenset({"cap_setuid", "cap_setgid", "cap_sys_admin", "cap_sys_module", "cap_setfcap",
                        "cap_dac_override", "cap_chown", "cap_fowner", "cap_sys_ptrace", "cap_sys_rawio", "cap_bpf"})
+# lo que un programa sabe hacer (execcaps) y lo hace un escape: ejecutar, escribir, cargar, un modo interactivo
+ESCAPE_CAPS = frozenset({"exec", "write", "load", "interactive", "editor", "pager"})
+# set-uid hechos para serlo: preguntan la contraseña o hacen una sola cosa (los demás, si escapan, son root)
+AUTH_SUID = frozenset({"sudo", "sudoedit", "su", "passwd", "chsh", "chfn", "gpasswd", "newgrp", "sg", "mount",
+                       "umount", "pkexec", "ping", "ping6", "fusermount", "fusermount3", "ssh-keysign",
+                       "dbus-daemon-launch-helper", "polkit-agent-helper-1", "Xorg.wrap", "Xorg", "unix_chkpwd",
+                       "chage", "expiry", "crontab", "at", "newuidmap", "newgidmap", "mount.nfs", "mount.cifs",
+                       "mount.ecryptfs_private", "userhelper", "doas", "snap-confine", "chrome-sandbox", "ntfs-3g",
+                       "lxc-user-nic", "pppd", "exim4", "sendmail", "staprun", "traceroute6.iputils",
+                       "vmware-user-suid-wrapper", "cockpit-session", "usernetctl", "suexec", "write", "wall",
+                       "dotlockfile", "utempter", "pam_timestamp_check", "grub2-set-bootflag", "Xvfb"})
 UNIT_DIRS = ("/etc/systemd/system", "/run/systemd/system", "/lib/systemd/system", "/usr/lib/systemd/system")
 UNIT_EXEC = ("execstart", "execstartpre", "execstartpost", "execreload", "execstop", "execstoppost")
-POLKIT_RULES = ("/etc/polkit-1/rules.d", "/usr/share/polkit-1/rules.d")
+POLKIT_RULES = ("/etc/polkit-1/rules.d", "/run/polkit-1/rules.d", "/usr/local/share/polkit-1/rules.d",
+                "/usr/share/polkit-1/rules.d")
 POLKIT_PKLA = ("/etc/polkit-1/localauthority", "/var/lib/polkit-1/localauthority")
 POLKITD = ("/usr/lib/polkit-1/polkitd", "/usr/libexec/polkitd", "/usr/lib/policykit-1/polkitd")
-ACCESS_CODES = frozenset({"login_password", "login_empty", "login_key", "login_restricted", "login_forced", "crontab",
-                          "linger", "rootless", "service"})
+ACCESS_CODES = frozenset({"login_password", "login_empty", "login_key", "login_key_command", "login_restricted",
+                          "login_forced", "crontab", "linger", "rootless", "service"})
+NSS_REMOTE = ("sss", "ldap", "winbind", "nis", "nisplus", "db", "systemd-homed", "extrausers")
 RECENT_KEYS_S = 14 * 86400
 DORMANT_S = 60 * 86400
 ACTIVE_AGAIN_S = 14 * 86400
 NEW_ORIGIN_S = 30 * 86400
 LOGIN_DAYS = 90
-MAX_READ = 512 * 1024
+MAX_READ = 512 * 1024         # lo pequeño (unidades, reglas de polkit, /proc)
+READ_CAP = 64 << 20           # passwd, shadow, group, sudoers, authorized_keys: enteros hasta aquí; si no, se dice
 SUDO_TIMEOUT_S = 5
+SUDO_BUDGET_S = 8.0           # todas las consultas a `sudo -l` de un inventario, en paralelo (objetivo: < 10 s)
+SUDO_WORKERS = 8
 _NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,63}\$?$")
 
 
@@ -139,21 +180,47 @@ def _live(root: str) -> bool:
     return not root
 
 
-def _read(path: str, limit: int = MAX_READ) -> str | None:
-    """Un fichero regular, sin seguir un enlace en el último tramo y sin colgarse en un FIFO."""
+# ── leer ficheros ────────────────────────────────────────────────────────────
+def read_text(path: str, follow: bool = False, cap: int = READ_CAP) -> tuple[str | None, bool]:
+    """(texto, ¿pasaba del tope?) de un fichero regular, leído entero por bloques. Sin seguir un enlace en el último
+    tramo salvo `follow` y sin colgarse en un FIFO. Lo que pase de `cap` no se lee, y se devuelve True para decirlo."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
+    if not follow:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
-                     | getattr(os, "O_NOCTTY", 0))
+        fd = os.open(path, flags)
     except OSError:
-        return None
+        return None, False
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None
-        return os.read(fd, limit).decode("utf-8", "replace")
+            return None, False
+        parts, size = [], 0
+        while size <= cap:
+            chunk = os.read(fd, min(1 << 20, cap + 1 - size))
+            if not chunk:
+                break
+            parts.append(chunk)
+            size += len(chunk)
+        data = b"".join(parts)
+        over = len(data) > cap
+        return data[:cap].decode("utf-8", "replace"), over
     except OSError:
-        return None
+        return None, False
     finally:
         os.close(fd)
+
+
+def _read(path: str, limit: int = MAX_READ, follow: bool = False) -> str | None:
+    return read_text(path, follow=follow, cap=limit)[0]
+
+
+def _whole(ctx_problems: list | None, root: str, path: str, follow: bool = False) -> str | None:
+    """Un fichero que tiene que leerse entero; si pasa del tope, lo apunta en los problemas del inventario."""
+    text, over = read_text(root + path, follow=follow, cap=READ_CAP)
+    if over and ctx_problems is not None:
+        ctx_problems.append(tr("{path} is larger than {mb} MiB: Arx read only the first {mb} MiB, and an account or "
+                               "a rule after that is not in this inventory", path=path, mb=READ_CAP >> 20))
+    return text
 
 
 def _lstat(path: str):
@@ -171,9 +238,20 @@ def _listdir(path: str) -> list[str]:
 
 
 # ── cuentas, contraseñas y grupos ────────────────────────────────────────────
-def read_passwd(root: str = "") -> list[dict]:
+def _pw_state(field: str) -> str:
+    """El estado del campo de contraseña (de passwd o de shadow), sin guardarlo: «set», «locked», «empty», «shadow»."""
+    if field == "x":
+        return "shadow"
+    if field == "":
+        return "empty"
+    if field[:1] in ("!", "*") or field == "NP":
+        return "locked"
+    return "set"
+
+
+def read_passwd(root: str = "", problems: list | None = None) -> list[dict]:
     out = []
-    for line in (_read(root + "/etc/passwd") or "").splitlines():
+    for line in (_whole(problems, root, "/etc/passwd") or "").splitlines():
         p = line.split(":")
         if len(p) < 7 or not p[0] or line.startswith(("#", "+", "-")):
             continue
@@ -181,14 +259,15 @@ def read_passwd(root: str = "") -> list[dict]:
             uid, gid = int(p[2]), int(p[3])
         except ValueError:
             continue
-        out.append({"name": p[0], "uid": uid, "gid": gid, "home": p[5], "shell": p[6]})
+        out.append({"name": p[0], "uid": uid, "gid": gid, "home": p[5], "shell": p[6], "pw": _pw_state(p[1]),
+                    "source": "files"})
     return out
 
 
-def read_shadow(root: str = "", today: int | None = None) -> dict[str, dict] | None:
+def read_shadow(root: str = "", today: int | None = None, problems: list | None = None) -> dict[str, dict] | None:
     """{cuenta: estado} de /etc/shadow, sin el hash: «set», «locked», «empty»; si la cuenta caducó; None si no se
     puede leer. El campo de la contraseña no sale de aquí."""
-    text = _read(root + "/etc/shadow")
+    text = _whole(problems, root, "/etc/shadow")
     if text is None:
         return None
     today = int(time.time() // 86400) if today is None else today
@@ -197,19 +276,18 @@ def read_shadow(root: str = "", today: int | None = None) -> dict[str, dict] | N
         p = line.split(":")
         if len(p) < 2 or not p[0]:
             continue
-        field = p[1]
-        state = "empty" if field == "" else "locked" if field[:1] in ("!", "*") or field in ("x", "NP") else "set"
+        state = _pw_state(p[1])
         expire = p[7] if len(p) > 7 else ""
         lastchg = p[2] if len(p) > 2 else ""
-        out[p[0]] = {"password": state,
+        out[p[0]] = {"password": "locked" if state == "shadow" else state,
                      "expired": expire.isdigit() and int(expire) <= today,
                      "changed": int(lastchg) * 86400 if lastchg.isdigit() and int(lastchg) > 0 else None}
     return out
 
 
-def read_groups(root: str = "") -> dict[str, tuple[int, list[str]]]:
+def read_groups(root: str = "", problems: list | None = None) -> dict[str, tuple[int, list[str]]]:
     out: dict[str, tuple[int, list[str]]] = {}
-    for line in (_read(root + "/etc/group") or "").splitlines():
+    for line in (_whole(problems, root, "/etc/group") or "").splitlines():
         p = line.split(":")
         if len(p) < 4 or not p[0]:
             continue
@@ -217,61 +295,145 @@ def read_groups(root: str = "") -> dict[str, tuple[int, list[str]]]:
             gid = int(p[2])
         except ValueError:
             continue
-        out[p[0]] = (gid, [m for m in p[3].strip().split(",") if m])
+        out[p[0]] = (gid, [m.strip() for m in p[3].strip().split(",") if m.strip()])
     return out
 
 
-def groups_of(acc: dict, groups: dict) -> list[str]:
-    return sorted(g for g, (gid, members) in groups.items() if acc["name"] in members or gid == acc["gid"])
+def group_index(groups: dict) -> dict:
+    """{"members": {cuenta: {grupos}}, "by_gid": {gid: nombre}}: una pasada para todas las cuentas."""
+    members: dict[str, set] = {}
+    by_gid: dict[int, str] = {}
+    for g, (gid, names) in groups.items():
+        by_gid.setdefault(gid, g)
+        for n in names:
+            members.setdefault(n, set()).add(g)
+    return {"members": members, "by_gid": by_gid}
+
+
+def groups_of(acc: dict, groups: dict, index: dict | None = None) -> list[str]:
+    index = index or group_index(groups)
+    out = set(index["members"].get(acc["name"]) or ())
+    if acc["gid"] in index["by_gid"]:
+        out.add(index["by_gid"][acc["gid"]])
+    out |= set(acc.get("nss_groups") or ())
+    return sorted(out)
+
+
+def _nss_sources(root: str, db: str) -> list[str]:
+    m = re.search(rf"(?m)^\s*{db}:\s*(.*)$", _read(root + "/etc/nsswitch.conf") or "")
+    return [w for w in re.split(r"\s+", m.group(1).strip()) if w and not w.startswith("[")] if m else ["files"]
+
+
+def nss_accounts(known: set[str], extra_names=(), extra_uids=()) -> list[dict]:
+    """Las cuentas que NSS da y passwd no (LDAP, sssd…): las que se pueden enumerar y, una a una, las que se ven aquí
+    (accesos, procesos, directorios de /home)."""
+    import pwd
+    out, seen = [], set(known)
+
+    def add(p):
+        if p.pw_name in seen:
+            return
+        seen.add(p.pw_name)
+        out.append({"name": p.pw_name, "uid": p.pw_uid, "gid": p.pw_gid, "home": p.pw_dir, "shell": p.pw_shell,
+                    "pw": "directory", "source": "nss"})
+    try:
+        for p in pwd.getpwall():
+            add(p)
+    except Exception:  # noqa: BLE001 - un NSS que falla no tapa a passwd
+        pass
+    for name in extra_names:
+        if name not in seen and _NAME_RE.match(str(name)):
+            try:
+                add(pwd.getpwnam(name))
+            except (KeyError, OSError):
+                continue
+    for uid in extra_uids:
+        try:
+            add(pwd.getpwuid(int(uid)))
+        except (KeyError, OSError, ValueError):
+            continue
+    return out
+
+
+def _nss_groups(acc: dict) -> list[str]:
+    import grp
+    try:
+        gids = os.getgrouplist(acc["name"], acc["gid"])
+    except (OSError, KeyError):
+        return []
+    names = []
+    for g in gids:
+        try:
+            names.append(grp.getgrgid(g).gr_name)
+        except KeyError:
+            continue
+    return names
 
 
 # ── sudo ─────────────────────────────────────────────────────────────────────
-def _sudoers_texts(root: str) -> list[tuple[str, str]] | None:
-    """(fichero, texto) de sudoers y sus drop-ins (`@includedir`/`#includedir`, `@include`); None si no se puede leer
-    el principal (sin root)."""
-    main = root + "/etc/sudoers"
-    if not os.path.exists(main):
+_INCLUDE = re.compile(r"^\s*[@#]include(dir)?\s+(.+?)\s*$")
+
+
+def _include_target(target: str, including: str) -> str:
+    """El fichero de un include como lo busca sudo 1.9: comillas fuera, %h es el nombre corto del servidor y, si es
+    relativo, junto al fichero que lo incluye."""
+    import socket
+    target = target.strip().strip('"')
+    target = target.replace("%%", "\0").replace("%h", socket.gethostname().split(".")[0]).replace("\0", "%")
+    return target if target.startswith("/") else os.path.normpath(os.path.join(os.path.dirname(including), target))
+
+
+def sudoers_texts(root: str = "", problems: list | None = None) -> list[tuple[str, str]] | None:
+    """(fichero, texto) de sudoers y de lo que incluye (`@include`/`#include` con rutas relativas y %h,
+    `@includedir`/`#includedir`, cuyos ficheros pueden ser enlaces: sudo los sigue), enteros. None si el principal no
+    se puede leer (sin root)."""
+    if not os.path.exists(root + "/etc/sudoers"):
         return []
-    text = _read(main)
+    text = _whole(problems, root, "/etc/sudoers")
     if text is None:
         return None
     out, seen, todo = [], set(), [("/etc/sudoers", text)]
-    while todo and len(seen) < 128:
+    while todo and len(seen) < 256:
         path, body = todo.pop(0)
         if path in seen:
             continue
         seen.add(path)
         out.append((path, body))
         for line in body.splitlines():
-            m = re.match(r"^\s*[@#]include(dir)?\s+(\S+)", line)
+            m = _INCLUDE.match(line)
             if not m:
                 continue
-            target = m.group(2)
+            target = _include_target(m.group(2), path)
             if m.group(1):
                 for name in _listdir(root + target):
                     if name.endswith("~") or "." in name:
                         continue   # sudo ignora los que terminan en ~ o llevan un punto
-                    sub = _read(f"{root}{target}/{name}")
+                    sub = _whole(problems, root, f"{target}/{name}", follow=True)
                     if sub is not None:
                         todo.append((f"{target}/{name}", sub))
             else:
-                sub = _read(root + target)
+                sub = _whole(problems, root, target, follow=True)
                 if sub is not None:
                     todo.append((target, sub))
     return out
 
 
-def sudo_scope(root: str = "") -> dict | None:
-    """A quién pueden nombrar las reglas de sudoers: {"all": bool, "users", "groups", "uids"}. Así `sudo -l` se pregunta
-    solo por quien puede tener algo (cada consulta deja una línea en el registro). None: preguntar por todas (sudoers
-    ilegible, o reglas de un directorio: LDAP o SSSD)."""
-    nss = _read(root + "/etc/nsswitch.conf") or ""
-    if re.search(r"(?m)^\s*sudoers:.*\b(?:ldap|sss)\b", nss):
+def _idents(text: str) -> list[str]:
+    return [x for x in re.split(r"\s*,\s*", text.strip()) if x]
+
+
+def sudo_scope(root: str = "", problems: list | None = None) -> dict | None:
+    """A quién pueden nombrar las reglas de sudoers: {"everyone", "unknown", "users", "groups", "uids", "gids"}.
+    `everyone`: hay una regla para ALL (se resuelve una vez); `unknown`: algo que no se entiende del todo (se pregunta a
+    todas). None: sudoers ilegible o reglas de un directorio (LDAP, sss): a todas."""
+    if any(s in ("ldap", "sss") for s in _nss_sources(root, "sudoers")):
         return None
-    texts = _sudoers_texts(root)
+    texts = sudoers_texts(root, problems)
     if texts is None:
         return None
-    scope = {"all": False, "users": set(), "groups": set(), "uids": set()}
+    scope = {"everyone": False, "unknown": False, "users": set(), "groups": set(), "uids": set(), "gids": set()}
+    aliases: dict[str, list[str]] = {}
+    specs: list[str] = []
     for _path, body in texts:
         joined = re.sub(r"\\\n", " ", body)
         for line in joined.splitlines():
@@ -279,34 +441,58 @@ def sudo_scope(root: str = "") -> dict | None:
             if not st or (st.startswith("#") and not re.match(r"#\d", st)) or st.startswith("@include"):
                 continue   # un comentario (pero «#1000» es un uid) o un include
             s = re.sub(r"\s#(?!\d).*$", "", st)
-            if s.startswith(("Defaults", "Host_Alias", "Cmnd_Alias", "Cmd_Alias", "Runas_Alias")):
+            if s.startswith(("Host_Alias", "Cmnd_Alias", "Cmd_Alias", "Runas_Alias")):
                 continue
             if s.startswith("User_Alias"):
-                scope["all"] = True   # los alias se resuelven con `sudo -l` de cada cuenta
+                for part in s[len("User_Alias"):].split(":"):
+                    name, eq, members = part.partition("=")
+                    if eq:
+                        aliases[name.strip()] = _idents(members)
+                continue
+            if s.startswith("Defaults"):
+                m = re.match(r"^Defaults:(\S+)", re.sub(r"\s*,\s*", ",", s))
+                if m:   # lo que cambia los Defaults de unas cuentas: su `sudo -l` puede ser otro
+                    specs.append(m.group(1))
                 continue
             if "=" not in s:
+                scope["unknown"] = True   # una línea que no entendemos: a todas
                 continue
-            who = s.split(None, 1)[0] if s.split() else ""
-            for ident in who.split(","):
-                ident = ident.strip().lstrip("!")
-                if ident == "ALL" or ident.startswith(("+", "%:", "%+")):
-                    scope["all"] = True
-                elif ident.startswith("%#"):
-                    scope["uids"].add("g" + ident[2:])
-                elif ident.startswith("%"):
-                    scope["groups"].add(ident[1:].strip('"'))
-                elif ident.startswith("#"):
-                    scope["uids"].add(ident[1:])
-                elif ident:
-                    scope["users"].add(ident.strip('"'))
+            pre = re.sub(r"\s*,\s*", ",", s.split("=", 1)[0]).split()
+            if len(pre) < 2 or '"' in s.split("=", 1)[0]:
+                scope["unknown"] = True
+                continue
+            specs.append(pre[0])
+
+    def add(ident: str, depth: int = 0):
+        ident = ident.strip().lstrip("!")
+        if not ident:
+            return
+        if ident in aliases and depth < 8:
+            for sub in aliases[ident]:
+                add(sub, depth + 1)
+        elif ident == "ALL":
+            scope["everyone"] = True
+        elif ident.startswith(("+", "%:", "%+")) or "\\" in ident:
+            scope["unknown"] = True   # netgroups, grupos de fuera de Unix, nombres con escapes
+        elif ident.startswith("%#"):
+            scope["gids"].add(ident[2:])
+        elif ident.startswith("%"):
+            scope["groups"].add(ident[1:])
+        elif ident.startswith("#"):
+            scope["uids"].add(ident[1:])
+        elif re.fullmatch(r"[A-Z][A-Z0-9_]*", ident):
+            scope["unknown"] = True   # un alias que no está definido
+        else:
+            scope["users"].add(ident)
+    for spec in specs:
+        for ident in spec.split(","):
+            add(ident)
     return scope
 
 
-def _in_sudo_scope(acc: dict, groups: list[str], gids: set[int], scope: dict | None) -> bool:
-    if scope is None or scope["all"]:
-        return True
+def _named(acc: dict, groups: list[str], gids: set[int], scope: dict) -> bool:
     return acc["name"] in scope["users"] or str(acc["uid"]) in scope["uids"] or bool(set(groups) & scope["groups"]) \
-        or any(f"g{g}" in scope["uids"] for g in gids)
+        or any(str(g) in scope["gids"] for g in gids)
 
 
 def sudo_list(name: str) -> str | None:
@@ -327,6 +513,46 @@ def sudo_list(name: str) -> str | None:
     return None
 
 
+def resolve_sudo(ctx: dict, accounts: list[dict], first=()) -> dict[str, str | None]:
+    """{cuenta: salida de `sudo -l`, o None si no se pudo preguntar}; las que las reglas no pueden nombrar no están.
+    Una regla para ALL se pregunta una vez (con una cuenta que nada más nombra) y vale para las demás. Las consultas van
+    en paralelo, con presupuesto (SUDO_BUDGET_S); `first`: las que se preguntan antes (las que pueden actuar)."""
+    if not ctx["has_sudo"]:
+        return {}
+    scope, ask = ctx["sudo_scope"], ctx["sudo"]
+    gi = ctx["group_index"]
+    named, rest = [], []
+    for acc in accounts:
+        if acc["uid"] == 0:
+            continue
+        groups = groups_of(acc, ctx["groups"], gi)
+        gids = {ctx["groups"][g][0] for g in groups if g in ctx["groups"]} | {acc["gid"]}
+        if scope is None or scope["unknown"] or _named(acc, groups, gids, scope):
+            named.append(acc["name"])
+        else:
+            rest.append(acc["name"])
+    out: dict[str, str | None] = {}
+    if scope is not None and scope["everyone"] and rest:
+        shared = ask(rest[0])   # quien no nombra nada más: lo que da la regla para ALL, igual para todas
+        for name in rest:
+            out[name] = shared
+    pri = set(first)
+    named.sort(key=lambda n: n not in pri)
+    if len(named) <= 1 or not ctx["live"]:
+        deadline = time.monotonic() + SUDO_BUDGET_S
+        for name in named:
+            out[name] = ask(name) if time.monotonic() < deadline else None
+        return out
+    from concurrent.futures import ThreadPoolExecutor, wait
+    pool = ThreadPoolExecutor(max_workers=SUDO_WORKERS)
+    futures = {pool.submit(ask, name): name for name in named}
+    done, _pending = wait(futures, timeout=SUDO_BUDGET_S)
+    for fut, name in futures.items():
+        out[name] = fut.result() if fut in done and not fut.exception() else None
+    pool.shutdown(wait=False, cancel_futures=True)
+    return out
+
+
 def _prog(cmd: str) -> tuple[str, str]:
     """(ruta, nombre genérico) del programa de una concesión: «/usr/bin/pip3 install» → («/usr/bin/pip3», «pip»)."""
     from arx.modules import admins
@@ -336,12 +562,23 @@ def _prog(cmd: str) -> tuple[str, str]:
     return first, re.sub(r"[\d.]+$", "", base) or base
 
 
+def _free_args(cmd: str) -> bool:
+    """¿Deja la regla elegir los argumentos? Sin ninguno, con comodines o con una expresión regular: sí; `""`, no."""
+    from arx.modules import admins
+    args = admins._words(cmd.strip())[1:]
+    if args == ['""']:
+        return False
+    return not args or any(admins._WILDCARD.search(a) or (a.startswith("^") and a.endswith("$")) for a in args)
+
+
 def sudo_grants(output: str) -> list[dict]:
-    """Las concesiones de `sudo -l` que se ejecutan como root: [{cmd, nopasswd, root}], con las etiquetas (NOPASSWD,
-    NOEXEC, SETENV) heredadas dentro de cada lista como en sudoers, y `root` decidido por admins.grant_is_root
-    (¿equivale a root?). El gestor de paquetes o systemctl con argumentos libres es root siempre; con los argumentos
+    """Las concesiones de `sudo -l`: [{cmd, nopasswd, root, program, as_users, as_groups}], con las etiquetas
+    (NOPASSWD, NOEXEC, SETENV) heredadas dentro de cada lista como en sudoers. `root` (como root, ¿equivale a root?) lo
+    decide admins.grant_is_root; el gestor de paquetes o systemctl con argumentos libres es root siempre, y con los
     fijos, lo que diga grant_is_root (dpkg -i, apt changelog o systemctl status sí; systemctl restart nginx, no). Las
-    negadas (`!orden`) y las de otra cuenta que no sea root, fuera."""
+    de otra cuenta o de un grupo van en as_users / as_groups. Las negadas (`!orden`), fuera. La orden se guarda con las
+    contraseñas tapadas (`mysql -p…`)."""
+    from arx import redact
     from arx.modules import admins
     if "may run the following" not in (output or ""):
         return []
@@ -352,9 +589,13 @@ def sudo_grants(output: str) -> list[dict]:
         m = re.match(r"\s*\(([^)]*)\)\s*(.*)$", line)
         if not m:
             continue
-        runas = m.group(1).split(":")[0].replace(" ", "").split(",")
-        if not ({"ALL", "root"} & set(runas)) or "!root" in runas or "!#0" in runas:
-            continue
+        users_part, _sep, groups_part = m.group(1).partition(":")
+        runas = [u for u in users_part.replace(" ", "").split(",") if u]
+        as_groups = [g for g in groups_part.replace(" ", "").split(",") if g and not g.startswith("!")]
+        as_root = bool({"ALL", "root", "#0"} & set(runas)) and "!root" not in runas and "!#0" not in runas
+        as_users = [] if as_root else [u for u in runas if not u.startswith("!")]
+        if not runas and not as_groups:
+            as_root = True   # «()»: como root
         noexec, setenv, nopasswd = g_noexec, g_env, False
         for raw in admins._split_cmds(m.group(2)):
             c = raw.strip()
@@ -372,27 +613,22 @@ def sudo_grants(output: str) -> list[dict]:
             if not c or c.startswith("!"):
                 continue
             first, name = _prog(c)
-            if c == "ALL":
-                root = True
-            elif (name in PKG_TOOLS or name in SERVICE_TOOLS) and _free_args(c):
-                root = True   # el gestor de paquetes o systemctl con lo que quiera: root (decisión del 2026-12-19)
-            else:   # con los argumentos fijos, solo si escapa (dpkg -i, apt changelog, systemctl status: lo decide admins)
-                p_noexec, p_env = per.get(first, (False, False))
-                try:
-                    root = admins.grant_is_root(c, noexec=noexec or p_noexec, setenv=setenv or p_env, env_keep=keep)
-                except Exception:  # noqa: BLE001 - lo que no se pudo decidir cuenta como root (dirección segura)
+            root = False
+            if as_root:
+                if c == "ALL":
                     root = True
-            out.append({"cmd": c[:300], "nopasswd": nopasswd, "root": bool(root), "program": name})
+                elif (name in PKG_TOOLS or name in SERVICE_TOOLS) and _free_args(c):
+                    root = True   # el gestor de paquetes o systemctl con lo que quiera: root (decisión del 2026-12-19)
+                else:
+                    p_noexec, p_env = per.get(first, (False, False))
+                    try:
+                        root = admins.grant_is_root(c, noexec=noexec or p_noexec, setenv=setenv or p_env,
+                                                    env_keep=keep)
+                    except Exception:  # noqa: BLE001 - lo que no se pudo decidir cuenta como root (dirección segura)
+                        root = True
+            out.append({"cmd": redact.scrub(c)[:300], "nopasswd": nopasswd, "root": bool(root), "program": name,
+                        "as_root": as_root, "as_users": as_users, "as_groups": as_groups})
     return out
-
-
-def _free_args(cmd: str) -> bool:
-    """¿Deja la regla elegir los argumentos? Sin ninguno, con comodines o con una expresión regular: sí; `""`, no."""
-    from arx.modules import admins
-    args = admins._words(cmd.strip())[1:]
-    if args == ['""']:
-        return False
-    return not args or any(admins._WILDCARD.search(a) or (a.startswith("^") and a.endswith("$")) for a in args)
 
 
 def _sudo_paths(grants: list[dict], groups: list[str]) -> list[dict]:
@@ -400,24 +636,33 @@ def _sudo_paths(grants: list[dict], groups: list[str]) -> list[dict]:
     out = []
     for g in grants:
         np = tr(", without a password") if g["nopasswd"] else ""
+        ev = {"cmd": g["cmd"], "nopasswd": g["nopasswd"]}
+        if g.get("as_groups") and not g.get("as_root"):
+            power = [x for x in g["as_groups"] if x == "ALL" or x in GROUP_POWER]
+            for grp_name in power[:1]:
+                level = 4 if grp_name == "ALL" else GROUP_POWER[grp_name][0]
+                what = tr("any group") if grp_name == "ALL" else grp_name
+                if level >= 3:
+                    out.append(_path(level, "sudo_as_group", tr("with sudo it can act as the group {group}{np}",
+                                                                group=what, np=np), **ev, group=grp_name))
+            continue
+        if not g.get("as_root"):
+            continue   # como otra cuenta: lo decide la pasada de los caminos que pasan por otra cuenta
         if g["cmd"] == "ALL":
             out.append(_path(4, "sudo_all", tr("it can run anything as administrator with sudo{np}{via}", np=np,
-                                               via=tr(" (group {group})", group=via) if via else ""),
-                             cmd="ALL", nopasswd=g["nopasswd"]))
+                                               via=tr(" (group {group})", group=via) if via else ""), **ev))
         elif g["root"] and g["program"] in PKG_TOOLS:
             out.append(_path(4, "sudo_packages", tr("with sudo it can use the package manager ({cmd}){np}, which lets "
-                                                    "it act as the administrator", cmd=g["cmd"], np=np),
-                             cmd=g["cmd"], nopasswd=g["nopasswd"]))
+                                                    "it act as the administrator", cmd=g["cmd"], np=np), **ev))
         elif g["root"] and g["program"] in SERVICE_TOOLS:
             out.append(_path(4, "sudo_services", tr("with sudo it can manage the services ({cmd}){np}, which lets it "
-                                                    "act as the administrator", cmd=g["cmd"], np=np),
-                             cmd=g["cmd"], nopasswd=g["nopasswd"]))
+                                                    "act as the administrator", cmd=g["cmd"], np=np), **ev))
         elif g["root"]:
             out.append(_path(4, "sudo_shell", tr("with sudo it can run {cmd}{np}, which can open an administrator "
-                                                 "shell", cmd=g["cmd"], np=np), cmd=g["cmd"], nopasswd=g["nopasswd"]))
+                                                 "shell", cmd=g["cmd"], np=np), **ev))
         else:   # una orden acotada que no llega a root (también «systemctl restart nginx» o «apt-get update»)
             out.append(_path(3, "sudo_command", tr("with sudo it can run as administrator: {cmd}{np}", cmd=g["cmd"],
-                                                   np=np), cmd=g["cmd"], nopasswd=g["nopasswd"]))
+                                                   np=np), **ev))
     return out
 
 
@@ -440,25 +685,33 @@ def _doas_paths(name: str, groups: list[str], root: str) -> list[dict]:
 # ── polkit ───────────────────────────────────────────────────────────────────
 _PK_USER = re.compile(r"""subject\.user\s*===?\s*["']([^"']+)["']""")
 _PK_GROUP = re.compile(r"""subject\.isInGroup\(\s*["']([^"']+)["']\s*\)""")
-_PK_IDENT = re.compile(r"""unix-(user|group):([A-Za-z0-9_.@$-]+)""")
+_PK_IDENT = re.compile(r"""unix-(user|group|netgroup):([A-Za-z0-9_.@$*-]+)""")
 _PK_ACTION = re.compile(r"""["'](org\.[A-Za-z0-9_.-]+)["']""")
+_PK_LIST = re.compile(r"""\[([^\]]*)\]\s*\.\s*(?:indexOf|includes)\s*\(\s*subject\.user\s*\)""")
+_PK_SUBJECT = re.compile(r"subject\.(\w+)")
+_PK_NEUTRAL = {"user", "isInGroup", "local", "active", "pid", "session", "seat", "system_unit"}
 
 
 def _polkit_scope(actions: list[str]) -> str:
-    if not actions or any(a in ("*", "org.freedesktop.policykit.exec") or a.startswith("org.freedesktop.policykit.exec")
-                          for a in actions):
+    """Qué deja hacer una regla: «all» (cualquier cosa, pkexec, systemd o instalar sin firma: root), «packages»,
+    «other»."""
+    if not actions:
         return "all"
+    for a in actions:
+        if a in ("*", "org.freedesktop.") or a.startswith(("org.freedesktop.policykit.exec", "org.freedesktop.systemd1")):
+            return "all"   # pkexec; systemd-run o systemctl link: una unidad transitoria como root
+        if "packagekit" in a and ("untrusted" in a or a.endswith("packagekit.") or a.endswith("*")):
+            return "all"   # instalar lo que no está firmado
     if any("packagekit" in a for a in actions):
         return "packages"
-    if any(a.startswith("org.freedesktop.systemd1") for a in actions):
-        return "units"
     return "other"
 
 
 def polkit_rules(root: str = "") -> list[dict]:
-    """Las reglas de polkit que dan algo sin pedir la clave de root: [{file, users, groups, admin, scope}]. Las de
-    JavaScript se leen por su forma (quién, qué acciones y si devuelven YES o AUTH_SELF); las .pkla, por sus campos.
-    Sin polkitd instalado no cuentan."""
+    """Las reglas de polkit que dan algo sin pedir la clave de root: [{file, users, groups, everyone, admin, scope}].
+    Las de JavaScript se leen por su forma (quién, qué acciones y si devuelven YES o AUTH_SELF); una sin condición de
+    sujeto, o con una que no se entiende, vale para todos. Las .pkla, por sus campos (`unix-user:*` es todos). Sin
+    polkitd instalado no cuentan."""
     if not any(os.path.exists(root + p) for p in POLKITD):
         return []
     out = []
@@ -469,19 +722,25 @@ def polkit_rules(root: str = "") -> list[dict]:
             text = _read(f"{root}{d}/{name}") or ""
             for kind, block in re.findall(r"polkit\.(addAdminRule|addRule)\s*\((.*?)(?=polkit\.add(?:Admin)?Rule\s*\(|\Z)",
                                           text, re.S):
+                ids = _PK_IDENT.findall(block)
                 if kind == "addAdminRule":
-                    ids = _PK_IDENT.findall(block)
                     out.append({"file": f"{d}/{name}", "users": sorted({n for t, n in ids if t == "user"}),
-                                "groups": sorted({n for t, n in ids if t == "group"}), "admin": True, "scope": "all"})
+                                "groups": sorted({n for t, n in ids if t == "group"}), "admin": True, "scope": "all",
+                                "everyone": any(n == "*" for _t, n in ids) or any(t == "netgroup" for t, _n in ids)})
                     continue
                 if not re.search(r"polkit\.Result\.(?:YES|AUTH_SELF(?:_KEEP)?)\b", block):
                     continue
                 users, grps = set(_PK_USER.findall(block)), set(_PK_GROUP.findall(block))
-                for t, n in _PK_IDENT.findall(block):
+                for lst in _PK_LIST.findall(block):
+                    users |= set(re.findall(r"""["']([^"']+)["']""", lst))
+                for t, n in ids:
                     (users if t == "user" else grps).add(n)
-                if users or grps:
-                    out.append({"file": f"{d}/{name}", "users": sorted(users), "groups": sorted(grps), "admin": False,
-                                "scope": _polkit_scope(_PK_ACTION.findall(block))})
+                subjects = set(_PK_SUBJECT.findall(block))
+                unclear = bool(subjects - _PK_NEUTRAL) or ("subject.user" in block and not users
+                                                           and not _PK_LIST.search(block))
+                everyone = "*" in users or unclear or not (users or grps)
+                out.append({"file": f"{d}/{name}", "users": sorted(users - {"*"}), "groups": sorted(grps),
+                            "admin": False, "everyone": everyone, "scope": _polkit_scope(_PK_ACTION.findall(block))})
     for d in POLKIT_PKLA:
         for sub, _dirs, files in os.walk(root + d):
             for name in sorted(files):
@@ -497,32 +756,38 @@ def polkit_rules(root: str = "") -> list[dict]:
                     ids = _PK_IDENT.findall(fields.get("identity", ""))
                     if ids:
                         out.append({"file": os.path.join(sub, name)[len(root):],
-                                    "users": sorted({n for t, n in ids if t == "user"}),
-                                    "groups": sorted({n for t, n in ids if t == "group"}), "admin": False,
+                                    "users": sorted({n for t, n in ids if t == "user" and n != "*"}),
+                                    "groups": sorted({n for t, n in ids if t == "group" and n != "*"}), "admin": False,
+                                    "everyone": any(n == "*" for _t, n in ids) or any(t == "netgroup" for t, _n in ids),
                                     "scope": _polkit_scope([a.strip() for a in fields.get("action", "").split(";")
                                                             if a.strip()])})
     return out
 
 
+def _polkit_path(r: dict, everyone: bool = False) -> dict | None:
+    f = r["file"]
+    who = tr(" (a rule for every account)") if everyone else ""
+    if r["admin"]:
+        return _path(4, "polkit_admin", tr("polkit treats it as an administrator ({file}){who}", file=f, who=who),
+                     file=f)
+    if r["scope"] == "all":
+        return _path(4, "polkit_all", tr("a polkit rule lets it do what the administrator does: run programs, manage "
+                                         "services or install unsigned software ({file}){who}", file=f, who=who),
+                     file=f)
+    if r["scope"] == "packages":
+        return _path(3, "polkit_packages", tr("a polkit rule lets it install software ({file}){who}", file=f, who=who),
+                     file=f)
+    return None   # las demás (poner el nombre del servidor, la hora…) no le dan un nivel
+
+
 def _polkit_paths(name: str, groups: list[str], rules: list[dict]) -> list[dict]:
     out = []
     for r in rules:
-        if name not in r["users"] and not set(groups) & set(r["groups"]):
+        if r["everyone"] or (name not in r["users"] and not set(groups) & set(r["groups"])):
             continue
-        f = r["file"]
-        if r["admin"]:
-            out.append(_path(4, "polkit_admin", tr("polkit treats it as an administrator ({file})", file=f), file=f))
-        elif r["scope"] == "all":
-            out.append(_path(4, "polkit_all", tr("a polkit rule lets it do any administrative task ({file})", file=f),
-                             file=f))
-        elif r["scope"] == "packages":
-            out.append(_path(3, "polkit_packages", tr("a polkit rule lets it install software ({file})", file=f),
-                             file=f))
-        elif r["scope"] == "units":
-            out.append(_path(3, "polkit_services", tr("a polkit rule lets it manage services ({file})", file=f),
-                             file=f))
-        # las demás (poner el nombre del servidor, la hora…) no cambian lo que la cuenta puede hacer en el sentido de
-        # los niveles: no le dan uno
+        p = _polkit_path(r)
+        if p:
+            out.append(p)
     return out
 
 
@@ -584,9 +849,11 @@ def sshd_settings(root: str = "") -> dict | None:
     d.setdefault("permitrootlogin", "prohibit-password")
     d.setdefault("authorizedkeysfile", ".ssh/authorized_keys .ssh/authorized_keys2")
     d.setdefault("authenticationmethods", "any")
+    d.setdefault("authorizedkeyscommand", "none")
     pam = (_read(root + "/etc/pam.d/sshd") or "")
     d["two_factor_pam"] = any(m in pam for m in TWO_FACTOR_PAM)
-    return {k: v.lower() if isinstance(v, str) and k != "authorizedkeysfile" else v for k, v in d.items()}
+    return {k: v.lower() if isinstance(v, str) and k not in ("authorizedkeysfile", "authorizedkeyscommand") else v
+            for k, v in d.items()}
 
 
 def ssh_lets_in(name: str, groups: list[str], sshd: dict | None) -> bool:
@@ -622,7 +889,12 @@ def ssh_password_alone(name: str, sshd: dict | None) -> bool:
     return any(set(m.split(",")) <= {"password", *(["keyboard-interactive"] if kbd else [])} for m in methods)
 
 
-def _key_files(acc: dict, sshd: dict | None) -> list[str]:
+def _key_command(sshd: dict | None) -> str | None:
+    cmd = str((sshd or {}).get("authorizedkeyscommand") or "none").strip()
+    return None if not cmd or cmd.lower() == "none" else cmd
+
+
+def key_files(acc: dict, sshd: dict | None) -> list[str]:
     pats = str((sshd or {}).get("authorizedkeysfile") or ".ssh/authorized_keys .ssh/authorized_keys2").split()
     out = []
     for p in pats:
@@ -636,14 +908,17 @@ def _key_files(acc: dict, sshd: dict | None) -> list[str]:
 
 def authorized_keys(acc: dict, sshd: dict | None, root: str = "") -> list[dict]:
     """Las llaves que sshd aceptaría para la cuenta: huella, tipo, opciones (por su nombre), si fijan una orden y desde
-    dónde; con el fichero y su fecha. Nunca la llave."""
+    dónde; con el fichero y su fecha. Nunca la llave. El fichero se lee entero y siguiendo un enlace, como sshd."""
     from arx.modules import cfgsem
     out = []
-    for path in _key_files(acc, sshd):
-        st = _lstat(root + path)
-        if st is None or not stat.S_ISREG(st.st_mode):
+    for path in key_files(acc, sshd):
+        try:
+            st = os.stat(root + path)
+        except OSError:
             continue
-        parsed = cfgsem.authorized_keys(_read(root + path) or "")
+        if not stat.S_ISREG(st.st_mode):
+            continue
+        parsed = cfgsem.authorized_keys(read_text(root + path, follow=True)[0] or "")
         for e in (parsed.canon or ()) if parsed.ok else ():
             if len(e) < 4 or e[0] != "key":
                 continue
@@ -759,7 +1034,7 @@ def listening(proc: str = "/proc") -> dict[int, list[str]]:
     return out
 
 
-# ── servicios: quién los corre y qué código ejecutan ─────────────────────────
+# ── servicios y cron: quién los corre y qué código ejecutan ──────────────────
 def _unit_file(name: str, root: str) -> str | None:
     for d in UNIT_DIRS:
         p = f"{root}{d}/{name}"
@@ -768,15 +1043,54 @@ def _unit_file(name: str, root: str) -> str | None:
     return None
 
 
+def _unit_texts(name: str, root: str) -> list[str]:
+    base = name
+    if "@" in name:   # una instancia (getty@tty1.service) se lee de su plantilla (getty@.service)
+        stem, _sep, rest = name.partition("@")
+        inst, _dot, suffix = rest.rpartition(".")
+        if inst:
+            base = f"{stem}@.{suffix}"
+    path = _unit_file(base, root) or _unit_file(name, root)
+    if not path:
+        return []
+    texts = [_read(path) or ""]
+    for d in UNIT_DIRS:   # los drop-ins de cualquier sitio (un .d en /etc para una unidad de /lib)
+        drop = f"{root}{d}/{base}.d"
+        texts += [_read(f"{drop}/{n}") or "" for n in _listdir(drop) if n.endswith(".conf")]
+    return texts
+
+
+def _unit_key(texts: list[str], key: str) -> str | None:
+    for text in texts:
+        for line in text.splitlines():
+            kw, _, val = line.strip().partition("=")
+            if kw.strip().lower() == key and val.strip():
+                return val.strip()
+    return None
+
+
 def _enabled_units(root: str) -> set[str]:
-    out = set()
-    for d in (root + "/etc/systemd/system",):
-        for sub in _listdir(d):
-            if sub.endswith((".wants", ".requires")):
-                out |= {n for n in _listdir(f"{d}/{sub}") if n.endswith(".service")}
+    """Los servicios habilitados o en marcha, y los que arrancan sus temporizadores y sus sockets."""
+    out, triggers = set(), set()
+    d = root + "/etc/systemd/system"
+    for sub in _listdir(d):
+        if sub.endswith((".wants", ".requires")):
+            for n in _listdir(f"{d}/{sub}"):
+                if n.endswith(".service"):
+                    out.add(n)
+                elif n.endswith((".timer", ".socket")):
+                    triggers.add(n)
     for n in _listdir(root + "/sys/fs/cgroup/system.slice"):
         if n.endswith(".service"):
             out.add(n)   # lo que corre ahora
+    for t in sorted(triggers):
+        texts = _unit_texts(t, root)
+        unit = _unit_key(texts, "unit") or _unit_key(texts, "service")
+        if not unit:
+            stem = t.rsplit(".", 1)[0]
+            accept = (_unit_key(texts, "accept") or "").lower() in ("yes", "true", "1")
+            unit = f"{stem}@.service" if t.endswith(".socket") and accept else f"{stem}.service"
+        out.add(unit)
     return out
 
 
@@ -796,20 +1110,13 @@ def _exec_code(value: str) -> list[str]:
 
 
 def units(root: str = "") -> list[dict]:
-    """Las unidades de servicio activas o habilitadas: [{unit, user, code}] (user None = root)."""
+    """Las unidades de servicio activas, habilitadas o que arrancan sus temporizadores y sockets: [{unit, user, code}]
+    (user None = root)."""
     out = []
     for name in sorted(_enabled_units(root)):
-        if "@" in name and name.split("@", 1)[1] != ".service":
-            base = name.split("@", 1)[0] + "@.service"
-        else:
-            base = name
-        path = _unit_file(base, root) or _unit_file(name, root)
-        if not path:
+        texts = _unit_texts(name, root)
+        if not texts:
             continue
-        texts = [_read(path) or ""]
-        for d in UNIT_DIRS:   # los drop-ins de cualquier sitio (un .d en /etc para una unidad de /lib)
-            drop = f"{root}{d}/{base}.d"
-            texts += [_read(f"{drop}/{n}") or "" for n in _listdir(drop) if n.endswith(".conf")]
         user, code = None, []
         for text in texts:
             for line in text.splitlines():
@@ -826,61 +1133,82 @@ def units(root: str = "") -> list[dict]:
     return out
 
 
-# ── lo escribible, set-uid y capacidades ─────────────────────────────────────
-def sensitive_entries(root: str = "") -> list[tuple[str, os.stat_result]]:
-    """(ruta, lstat) de lo sensible: los ficheros, los directorios y sus ficheros de primer nivel. Sin enlaces."""
-    out: list[tuple[str, os.stat_result]] = []
-    for p in SENSITIVE_FILES:
-        st = _lstat(root + p)
-        if st is not None and stat.S_ISREG(st.st_mode):
-            out.append((p, st))
-    dirs = []
-    for d in SENSITIVE_DIRS:   # primero todos los directorios: el tope solo recorta su contenido
-        st = _lstat(root + d)
-        if st is not None and stat.S_ISDIR(st.st_mode):
-            out.append((d, st))
-            dirs.append(d)
-    for d in dirs:
-        if d in ("/etc", "/usr", "/usr/lib", "/lib", "/usr/local", "/root"):
-            continue   # el directorio sí; su contenido entero no (los ficheros que importan ya están arriba)
-        for name in _listdir(root + d):
-            if len(out) >= SENSITIVE_MAX:
-                return out
-            sub = f"{d}/{name}"
-            st2 = _lstat(root + sub)
-            if st2 is not None and (stat.S_ISREG(st2.st_mode) or stat.S_ISDIR(st2.st_mode) and name.endswith(".d")):
-                out.append((sub, st2))
+_CRON_TOKEN = re.compile(r"""(?<![\w./:-])(/(?!/)[\w./@+,:%-]+)""")   # rutas; no lo de una URL (http://…)
+
+
+def cron_root_code(root: str = "") -> list[dict]:
+    """Lo que root ejecuta desde cron: las rutas de las órdenes de /etc/crontab y /etc/cron.d con usuario root, y las
+    del crontab de root. [{file, path}]."""
+    out, seen = [], set()
+
+    def take(file: str, cmd: str):
+        for tok in _CRON_TOKEN.findall(cmd):
+            tok = tok.rstrip(",;:")
+            if tok.startswith(("/dev/", "/proc/", "/sys/")) or tok in seen:
+                continue
+            seen.add(tok)
+            out.append({"file": file, "path": tok})
+    system = ["/etc/crontab", *(f"/etc/cron.d/{n}" for n in _listdir(root + "/etc/cron.d"))]
+    for file in system:
+        for line in (_read(root + file) or "").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*=", s):
+                continue
+            parts = s.split(None, 2 if s.startswith("@") else 6)
+            user, cmd = (parts[1], parts[2]) if s.startswith("@") and len(parts) == 3 else \
+                (parts[5], parts[6]) if len(parts) == 7 else (None, None)
+            if user == "root" and cmd:
+                take(file, cmd)
+    for file in ("/var/spool/cron/crontabs/root", "/var/spool/cron/root"):
+        for line in (_read(root + file) or "").splitlines():
+            s = line.strip()
+            if not s or s.startswith("#") or re.match(r"^[A-Za-z_][A-Za-z0-9_]*\s*=", s):
+                continue
+            parts = s.split(None, 1 if s.startswith("@") else 5)
+            if len(parts) in (2, 6):
+                take(file, parts[-1])
     return out
 
 
-def can_write(st: os.stat_result, uid: int, gids: set[int]) -> bool:
+# ── permisos: modo, ACL, set-uid y capacidades ───────────────────────────────
+ACL_USER, ACL_GROUP_OBJ, ACL_GROUP, ACL_MASK = 0x02, 0x04, 0x08, 0x10
+
+
+def parse_acl(raw: bytes) -> dict | None:
+    """Las escrituras que da un ACL POSIX (system.posix_acl_access): {"users": {uid}, "groups": {gid}, "group_obj": bool},
+    con la máscara aplicada. None si no es un ACL que se entienda."""
+    if len(raw) < 4 or (len(raw) - 4) % 8:
+        return None
+    entries = [struct.unpack_from("<HHI", raw, off) for off in range(4, len(raw), 8)]
+    mask = next((perm for tag, perm, _i in entries if tag == ACL_MASK), 7)
+    return {"users": {i for tag, perm, i in entries if tag == ACL_USER and perm & mask & 2},
+            "groups": {i for tag, perm, i in entries if tag == ACL_GROUP and perm & mask & 2},
+            "group_obj": any(tag == ACL_GROUP_OBJ and perm & mask & 2 for tag, perm, _i in entries)}
+
+
+def acl_of(path: str) -> dict | None:
+    if not hasattr(os, "getxattr"):
+        return None
+    try:
+        raw = os.getxattr(path, "system.posix_acl_access", follow_symlinks=False)
+    except OSError:
+        return None
+    return parse_acl(raw)
+
+
+def can_write(st: os.stat_result, uid: int, gids: set[int], acl: dict | None = None) -> bool:
     """¿Puede la cuenta cambiar este fichero (o crear ficheros en este directorio)? Su dueño, siempre (puede darse el
-    permiso); su grupo o cualquiera, con el bit de escritura."""
+    permiso); su grupo o cualquiera, con el bit de escritura; y quien nombre un ACL con escritura."""
     if uid == 0:
         return False
     if st.st_uid == uid:
         return True
-    if st.st_gid in gids and st.st_mode & 0o020:
+    if acl is not None:
+        if uid in acl["users"] or gids & acl["groups"] or (st.st_gid in gids and acl["group_obj"]):
+            return True
+    elif st.st_gid in gids and st.st_mode & 0o020:
         return True
     return bool(st.st_mode & 0o002)
-
-
-def writable_code(root: str, path: str, uid: int, gids: set[int]) -> bool:
-    """¿Puede la cuenta cambiar este programa? El fichero de verdad (un enlace no tiene permisos propios: /bin → usr/bin
-    es 0777 para lstat), su directorio y el directorio del enlace. Un directorio con el bit pegajoso (/tmp) no deja
-    sustituir lo que es de otro."""
-    full = root + path
-    real = os.path.realpath(full)
-    for cand in (real, os.path.dirname(real), os.path.dirname(full)):
-        try:
-            st = os.stat(cand)
-        except OSError:
-            continue
-        if stat.S_ISDIR(st.st_mode) and st.st_mode & stat.S_ISVTX:
-            continue
-        if can_write(st, uid, gids):
-            return True
-    return False
 
 
 def can_run(st: os.stat_result, uid: int, gids: set[int]) -> bool:
@@ -891,8 +1219,9 @@ def can_run(st: os.stat_result, uid: int, gids: set[int]) -> bool:
     return bool(st.st_mode & 0o001)
 
 
-def suid_unpackaged() -> list[tuple[str, os.stat_result]]:
-    """Los set-uid de root que no son de ningún paquete ni de Arx (el mismo recorrido acotado que el triaje)."""
+def suid_root() -> list[tuple[str, os.stat_result, str | None]]:
+    """Los set-uid de root (el mismo recorrido acotado que el triaje), con su paquete (None: de ninguno; «?»: no se
+    supo). Sin los de Arx."""
     from arx.modules import pkgdb, recon, triage
     scan = recon.suid_scan()
     if not scan:
@@ -900,14 +1229,14 @@ def suid_unpackaged() -> list[tuple[str, os.stat_result]]:
     paths = scan[1]
     try:
         owners = pkgdb.owners(paths) if paths else {}
-    except Exception:  # noqa: BLE001 - sin base de paquetes no se acusa a nadie
-        return []
+    except Exception:  # noqa: BLE001 - sin base de paquetes no se acusa a nadie por no tener paquete
+        owners = {p: "?" for p in paths}
     own = {os.path.realpath(p) for p in triage._arx_paths()}
     out = []
     for p in paths:
         st = _lstat(p)
-        if st is not None and st.st_uid == 0 and owners.get(p) is None and os.path.realpath(p) not in own:
-            out.append((p, st))
+        if st is not None and st.st_uid == 0 and os.path.realpath(p) not in own:
+            out.append((p, st, owners.get(p)))
     return out
 
 
@@ -916,13 +1245,27 @@ def file_caps() -> dict[str, str]:
     return recon.file_caps() or {}
 
 
+def _escapes(path: str, root: str = "") -> bool:
+    """¿Deja actuar a quien lo ejecuta con sus privilegios? Un intérprete o una shell, o lo que execcaps dice que
+    ejecuta, escribe, carga o tiene un modo interactivo (vim, gdb, find…)."""
+    from arx.modules import admins, execcaps
+    name = admins._program_name(path)
+    if name in INTERPRETERS or name in admins.SHELLS or re.sub(r"[\d.]+$", "", name) in INTERPRETERS:
+        return True
+    try:
+        return bool(execcaps.caps(root + path, name) & ESCAPE_CAPS)
+    except Exception:  # noqa: BLE001 - lo que no se pudo mirar cuenta como que escapa (dirección segura)
+        return True
+
+
 # ── el contexto: lo que se lee una vez para todas ────────────────────────────
 def context(root: str = "", now: float | None = None, **given) -> dict:
     """Todo lo que hace falta para valorar las cuentas. Con `root` (un árbol de pruebas) nada se lanza ni se mira en
     /proc: lo que no se dé en `given` queda vacío."""
     now = time.time() if now is None else now
     live = _live(root)
-    ctx: dict = {"root": root, "now": now, "live": live}
+    problems: list[str] = list(given.get("problems") or [])
+    ctx: dict = {"root": root, "now": now, "live": live, "problems": problems}
 
     def get(key, fn, empty):
         if key in given:
@@ -933,26 +1276,47 @@ def context(root: str = "", now: float | None = None, **given) -> dict:
             return fn()
         except Exception:  # noqa: BLE001 - una fuente que falla no tapa a las demás
             return empty
-    ctx["accounts"] = given.get("accounts") or read_passwd(root)
-    ctx["shadow"] = given["shadow"] if "shadow" in given else read_shadow(root, int(now // 86400))
-    ctx["groups"] = given.get("groups") or read_groups(root)
-    ctx["sudo"] = given.get("sudo") or (sudo_list if live else (lambda name: None))
-    ctx["sudo_scope"] = given["sudo_scope"] if "sudo_scope" in given else sudo_scope(root)
-    ctx["has_sudo"] = given.get("has_sudo", bool(shutil.which("sudo")) if live else True)
-    ctx["polkit"] = given["polkit"] if "polkit" in given else polkit_rules(root)
-    ctx["sshd"] = given["sshd"] if "sshd" in given else sshd_settings(root)
+    accounts = given.get("accounts") or read_passwd(root, problems)
+    ctx["shadow"] = given["shadow"] if "shadow" in given else read_shadow(root, int(now // 86400), problems)
+    ctx["groups"] = given.get("groups") or read_groups(root, problems)
     ctx["logins"] = given["logins"] if "logins" in given else (
         merge_logins(journal_logins(), wtmp_logins()) if live else {})
     ctx["procs"] = get("procs", processes, {})
+    if live and "accounts" not in given:
+        homes = [n for n in _listdir("/home") if os.path.isdir(f"/home/{n}")]
+        extra = nss_accounts({a["name"] for a in accounts}, extra_names=[*ctx["logins"], *homes],
+                             extra_uids=[u for u in ctx["procs"] if u not in {a["uid"] for a in accounts}])
+        accounts += extra
+        remote = [s for s in _nss_sources(root, "passwd") if s in NSS_REMOTE]
+        if remote and not extra:
+            problems.append(tr("the directory accounts ({src}) cannot be listed one by one here: Arx shows those it "
+                               "sees on this server (logins, processes, home folders)", src=", ".join(remote)))
+        if [s for s in _nss_sources(root, "group") if s in NSS_REMOTE]:
+            for a in accounts:
+                a["nss_groups"] = _nss_groups(a)
+        else:
+            for a in extra:
+                a["nss_groups"] = _nss_groups(a)
+    ctx["accounts"] = accounts
+    ctx["group_index"] = group_index(ctx["groups"])
+    ctx["sudo"] = given.get("sudo") or (sudo_list if live else (lambda name: None))
+    ctx["sudo_scope"] = given["sudo_scope"] if "sudo_scope" in given else sudo_scope(root, problems)
+    ctx["has_sudo"] = given.get("has_sudo", bool(shutil.which("sudo")) if live else True)
+    ctx["polkit"] = given["polkit"] if "polkit" in given else polkit_rules(root)
+    ctx["sshd"] = given["sshd"] if "sshd" in given else sshd_settings(root)
     ctx["ports"] = get("ports", listening, {})
     ctx["units"] = given["units"] if "units" in given else units(root)
-    ctx["sensitive"] = given["sensitive"] if "sensitive" in given else sensitive_entries(root)
-    ctx["suid"] = get("suid", suid_unpackaged, [])
+    ctx["cron"] = given["cron"] if "cron" in given else cron_root_code(root)
+    ctx["sensitive"] = given["sensitive"] if "sensitive" in given else sensitive_entries(root, problems)
+    ctx["suid"] = get("suid", suid_root, [])
     ctx["caps"] = get("caps", file_caps, {})
+    ctx["acl"] = given.get("acl") or (acl_of if live else (lambda path: None))
+    ctx["escapes"] = given.get("escapes") or (lambda path: _escapes(path, root))
     ctx["webroots"] = given["webroots"] if "webroots" in given else _webroots(root)
     ctx["base"] = given["base"] if "base" in given else _baseline()
     ctx["known"] = given["known"] if "known" in given else load_known()
     ctx["related"] = given.get("related") or {}
+    ctx["sudo_out"] = given.get("sudo_out")
     ctx["uids"] = {}
     for a in ctx["accounts"]:
         ctx["uids"].setdefault(a["uid"], []).append(a["name"])
@@ -975,9 +1339,161 @@ def _baseline() -> dict:
         return {}
 
 
-# ── valorar una cuenta ───────────────────────────────────────────────────────
-def _path(level: int, code: str, text: str, **evidence) -> dict:
-    return {"level": level, "code": code, "text": text, **({"evidence": evidence} if evidence else {})}
+def sensitive_entries(root: str = "", problems: list | None = None) -> list[tuple[str, os.stat_result]]:
+    """(ruta, lstat) de lo sensible: los ficheros, los directorios y sus ficheros de primer nivel. Sin enlaces. Si pasa
+    de SENSITIVE_MAX, se dice."""
+    out: list[tuple[str, os.stat_result]] = []
+    for p in SENSITIVE_FILES:
+        st = _lstat(root + p)
+        if st is not None and stat.S_ISREG(st.st_mode):
+            out.append((p, st))
+    dirs = []
+    extra = sorted({p[len(root):] for pat in SENSITIVE_GLOBS for p in glob.glob(root + pat)})
+    for d in (*SENSITIVE_DIRS, *extra):   # primero todos los directorios: el tope solo recorta su contenido
+        st = _lstat(root + d)
+        if st is not None and stat.S_ISDIR(st.st_mode) and d not in dirs:
+            out.append((d, st))
+            dirs.append(d)
+    for d in dirs:
+        if d in ("/etc", "/usr", "/usr/lib", "/lib", "/lib64", "/usr/lib64", "/usr/local", "/root", "/var/spool/cron"):
+            continue   # el directorio sí; su contenido entero no (los ficheros que importan ya están arriba)
+        for name in _listdir(root + d):
+            if len(out) >= SENSITIVE_MAX:
+                if problems is not None:
+                    problems.append(tr("more than {n} sensitive files: those after {path} were not checked",
+                                       n=SENSITIVE_MAX, path=d))
+                return out
+            sub = f"{d}/{name}"
+            st2 = _lstat(root + sub)
+            if st2 is not None and (stat.S_ISREG(st2.st_mode) or stat.S_ISDIR(st2.st_mode) and name.endswith(".d")):
+                out.append((sub, st2))
+    return out
+
+
+# ── lo que no depende de la cuenta, una vez ──────────────────────────────────
+class _Index:
+    """Objetivos escribibles indexados por quién puede escribirlos (dueño, grupo con escritura, todos, ACL), con caché
+    de stat: el coste no crece con las cuentas."""
+
+    def __init__(self, acl_fn):
+        self.targets: list[dict] = []
+        self.owner: dict[int, list[int]] = {}
+        self.group: dict[int, list[int]] = {}
+        self.world: list[int] = []
+        self.acl_user: dict[int, list[int]] = {}
+        self.acl_group: dict[int, list[int]] = {}
+        self._acl = acl_fn
+        self._stat: dict[str, os.stat_result | None] = {}
+
+    def stat(self, path: str, follow: bool = True):
+        key = ("S" if follow else "L") + path
+        if key not in self._stat:
+            try:
+                self._stat[key] = os.stat(path) if follow else os.lstat(path)
+            except OSError:
+                self._stat[key] = None
+        return self._stat[key]
+
+    def add(self, full: str, st, target: dict, sticky_ok: bool = True) -> None:
+        if st is None or (not sticky_ok and stat.S_ISDIR(st.st_mode) and st.st_mode & stat.S_ISVTX):
+            return
+        i = len(self.targets)
+        self.targets.append(target)
+        if st.st_uid != 0:
+            self.owner.setdefault(st.st_uid, []).append(i)
+        acl = self._acl(full)
+        if acl is not None:
+            for u in acl["users"]:
+                self.acl_user.setdefault(u, []).append(i)
+            for g in acl["groups"]:
+                self.acl_group.setdefault(g, []).append(i)
+            if acl["group_obj"]:
+                self.group.setdefault(st.st_gid, []).append(i)
+        elif st.st_mode & 0o020:
+            self.group.setdefault(st.st_gid, []).append(i)
+        if st.st_mode & 0o002:
+            self.world.append(i)
+
+    def writable(self, uid: int, gids: set[int]) -> list[dict]:
+        if uid == 0:
+            return []
+        hit = set(self.owner.get(uid, ())) | set(self.world) | set(self.acl_user.get(uid, ()))
+        for g in gids:
+            hit |= set(self.group.get(g, ())) | set(self.acl_group.get(g, ()))
+        return [self.targets[i] for i in sorted(hit)]
+
+
+def _ancestors(path: str) -> list[str]:
+    """Las carpetas por encima de una ruta, sin «/». Se para también donde dirname ya no avanza («//» es «//»)."""
+    out, cur = [], os.path.dirname(path)
+    while cur and cur not in ("/", "//") and len(out) < 64:
+        out.append(cur)
+        nxt = os.path.dirname(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return out
+
+
+def host_index(ctx: dict) -> dict:
+    """Lo que da poder a cualquiera que pueda escribirlo o ejecutarlo, calculado una vez: las rutas sensibles, el código
+    de los servicios y de cron (con sus carpetas por encima), la web, los set-uid y las capacidades."""
+    if ctx.get("_host") is not None:
+        return ctx["_host"]
+    root = ctx["root"]
+    idx = _Index(ctx["acl"])
+    for p, st in ctx["sensitive"]:
+        idx.add(root + p, st, {"kind": "dir" if stat.S_ISDIR(st.st_mode) else "file", "path": p, "level": 4})
+    if ctx["sshd"]:
+        root_acc = next((a for a in ctx["accounts"] if a["uid"] == 0 and a["name"] == "root"), None)
+        for kf in key_files(root_acc, ctx["sshd"]) if root_acc else []:
+            for cand in (kf, os.path.dirname(kf)):
+                idx.add(root + cand, idx.stat(root + cand, follow=False),
+                        {"kind": "dir" if cand != kf else "file", "path": cand, "level": 4})
+
+    def code(path: str, level: int, kind: str, **extra):
+        full = root + path
+        real = os.path.realpath(full)
+        cands = [real, *_ancestors(real)]
+        if real != full:
+            cands += [os.path.dirname(full), *_ancestors(os.path.dirname(full))]
+        for cand in dict.fromkeys(cands):
+            if cand in ("/", root, root + "/") or (root and not cand.startswith(root + "/")):
+                continue   # en un árbol de pruebas, solo lo de dentro
+            idx.add(cand, idx.stat(cand), {"kind": kind, "path": path, "level": level,
+                                           "via": cand[len(root):] if root and cand.startswith(root) else cand,
+                                           **extra}, sticky_ok=False)
+    for u in ctx["units"]:
+        for c in u["code"]:
+            code(c, 4 if u["user"] is None else 3, "unit_root" if u["user"] is None else "unit", unit=u["unit"])
+    for c in ctx["cron"]:
+        code(c["path"], 4, "cron_root", file=c["file"])
+    for web in ctx["webroots"]:
+        idx.add(root + web, idx.stat(root + web), {"kind": "web", "path": web, "level": 3})
+        for name in _listdir(root + web)[:2000]:
+            st2 = idx.stat(f"{root}{web}/{name}", follow=False)
+            if st2 is not None and stat.S_ISREG(st2.st_mode):
+                idx.add(f"{root}{web}/{name}", st2, {"kind": "web", "path": web, "level": 3})
+    run: list[dict] = []
+    for p, st, pkg in ctx["suid"]:
+        if pkg is None:
+            run.append({"kind": "suid_unpackaged", "path": p, "st": st, "level": 4})
+        elif os.path.basename(p) not in AUTH_SUID and ctx["escapes"](p):
+            run.append({"kind": "suid_escape", "path": p, "st": st, "level": 4})
+    from arx.modules import recon
+    dangerous_caps = frozenset(recon.DANGEROUS_CAPS)
+    for path, caps in sorted(ctx["caps"].items()):
+        st = idx.stat(root + path, follow=False)
+        names = set(caps.split(","))
+        dangerous = names & dangerous_caps
+        if st is None or not dangerous:
+            continue
+        root_like = bool(dangerous & ROOT_CAPS) and ctx["escapes"](path)
+        run.append({"kind": "caps_root" if root_like else "caps_dangerous", "path": path, "st": st,
+                    "level": 4 if root_like else 3, "caps": sorted(dangerous)})
+    everyone = [r for r in ctx["polkit"] if r["everyone"]]
+    ctx["_host"] = {"index": idx, "run": run, "polkit": everyone}
+    return ctx["_host"]
 
 
 def _short(paths: list[str], n: int = 2) -> str:
@@ -985,75 +1501,79 @@ def _short(paths: list[str], n: int = 2) -> str:
     return shown + (tr(" and {n} more", n=len(paths) - n) if len(paths) > n else "")
 
 
-def _gids(groups: list[str], all_groups: dict) -> set[int]:
-    return {all_groups[g][0] for g in groups if g in all_groups}
-
-
 def _host_paths(acc: dict, gids: set[int], ctx: dict) -> list[dict]:
-    """Lo que da poder a cualquiera que pueda ejecutar algo como esta cuenta."""
-    uid, root, out = acc["uid"], ctx["root"], []
-    files = [p for p, st in ctx["sensitive"] if not stat.S_ISDIR(st.st_mode) and can_write(st, uid, gids)]
-    dirs = [p for p, st in ctx["sensitive"] if stat.S_ISDIR(st.st_mode) and can_write(st, uid, gids)]
+    """Lo que da poder a cualquiera que pueda ejecutar algo como esta cuenta (con el índice de host_index)."""
+    host = host_index(ctx)
+    uid, out = acc["uid"], []
+    hits = host["index"].writable(uid, gids)
+    files = sorted({t["path"] for t in hits if t["kind"] == "file"})
+    dirs = sorted({t["path"] for t in hits if t["kind"] == "dir"})
     if files:
-        out.append(_path(4, "write_sensitive", tr("it can change {paths}, which the system runs or trusts as "
+        out.append(_path(4, "write_sensitive", tr("it can change {paths}, something the system runs or trusts as the "
                                                   "administrator", paths=_short(files)), paths=files[:20]))
     if dirs:
-        out.append(_path(4, "write_sensitive_dir", tr("it can create files in {paths}, which the system runs or trusts "
-                                                      "as administrator", paths=_short(dirs)), paths=dirs[:20]))
-    suid = [p for p, st in ctx["suid"] if can_run(st, uid, gids)]
-    if suid:
-        out.append(_path(4, "suid_unpackaged", tr("it can run {paths}, which runs as administrator (set-uid) and was "
-                                                  "installed by no package", paths=_short(suid)), paths=suid[:20]))
-    for path, caps in sorted(ctx["caps"].items()):
-        st = _lstat(root + path)
-        names = set(caps.split(","))
-        dangerous = names & _dangerous_caps()
-        if st is None or not dangerous or not can_run(st, uid, gids):
+        out.append(_path(4, "write_sensitive_dir", tr("it can create files in {paths}, where the system runs or trusts "
+                                                      "what it finds as the administrator", paths=_short(dirs)),
+                         paths=dirs[:20]))
+    seen_units = set()
+    for t in hits:
+        if t["kind"] in ("unit_root", "unit") and t["unit"] not in seen_units:
+            seen_units.add(t["unit"])
+            if t["kind"] == "unit_root":
+                out.append(_path(4, "service_root_code", tr("it can change {path}, which the service {unit} runs as "
+                                                            "administrator", path=t["path"], unit=t["unit"]),
+                                 path=t["path"], unit=t["unit"], via=t["via"]))
+            else:
+                out.append(_path(3, "service_code", tr("it can change {path}, which the service {unit} runs",
+                                                       path=t["path"], unit=t["unit"]),
+                                 path=t["path"], unit=t["unit"], via=t["via"]))
+    cron = {t["path"]: t for t in hits if t["kind"] == "cron_root"}
+    for path, t in list(cron.items())[:3]:
+        out.append(_path(4, "cron_root_code", tr("it can change {path}, which root runs from {file}", path=path,
+                                                 file=t["file"]), path=path, file=t["file"], via=t["via"]))
+    for web in sorted({t["path"] for t in hits if t["kind"] == "web"}):
+        out.append(_path(3, "web_code", tr("it can change the code of the website in {path}", path=web), path=web))
+    for r in host["run"]:
+        if not can_run(r["st"], uid, gids):
             continue
-        prog = re.sub(r"[\d.]+$", "", os.path.basename(path))
-        if prog in INTERPRETERS and names & ROOT_CAPS:
+        if r["kind"] == "suid_unpackaged":
+            out.append(_path(4, "suid_unpackaged", tr("it can run {paths}, which runs as administrator (set-uid) and "
+                                                      "was installed by no package", paths=r["path"]), paths=[r["path"]]))
+        elif r["kind"] == "suid_escape":
+            out.append(_path(4, "suid_escape", tr("it can run {path}, which runs as administrator (set-uid) and lets "
+                                                  "whoever runs it act as administrator", path=r["path"]),
+                             path=r["path"]))
+        elif r["kind"] == "caps_root":
             out.append(_path(4, "caps_root", tr("it can run {path}, which has the capability {caps} and can turn into "
-                                                "the administrator", path=path, caps=",".join(sorted(dangerous))),
-                             path=path, caps=sorted(dangerous)))
+                                                "the administrator", path=r["path"], caps=",".join(r["caps"])),
+                             path=r["path"], caps=r["caps"]))
         else:
-            out.append(_path(3, "caps_dangerous", tr("it can run {path}, which has the capability {caps}", path=path,
-                                                     caps=",".join(sorted(dangerous))), path=path,
-                             caps=sorted(dangerous)))
-    for u in ctx["units"]:
-        mine = [code for code in u["code"] if writable_code(root, code, uid, gids)]
-        if not mine:
-            continue
-        if u["user"] is None:
-            out.append(_path(4, "service_root_code", tr("it can change {path}, which the service {unit} runs as "
-                                                        "administrator", path=mine[0], unit=u["unit"]),
-                             path=mine[0], unit=u["unit"]))
-        else:
-            out.append(_path(3, "service_code", tr("it can change {path}, which the service {unit} runs", path=mine[0],
-                                                   unit=u["unit"]), path=mine[0], unit=u["unit"]))
-    for web in ctx["webroots"]:
-        st = _lstat(root + web)
-        writable = st is not None and can_write(st, uid, gids)
-        if not writable:
-            for name in _listdir(root + web)[:300]:
-                st2 = _lstat(f"{root}{web}/{name}")
-                if st2 is not None and stat.S_ISREG(st2.st_mode) and can_write(st2, uid, gids):
-                    writable = True
-                    break
-        if writable:
-            out.append(_path(3, "web_code", tr("it can change the code of the website in {path}", path=web), path=web))
+            out.append(_path(3, "caps_dangerous", tr("it can run {path}, which has the capability {caps}",
+                                                     path=r["path"], caps=",".join(r["caps"])),
+                             path=r["path"], caps=r["caps"]))
+    for r in host["polkit"]:
+        p = _polkit_path(r, everyone=True)
+        if p:
+            out.append(p)
     return out
 
 
-def _dangerous_caps() -> frozenset:
-    from arx.modules import recon
-    return frozenset(recon.DANGEROUS_CAPS)
+# ── valorar una cuenta ───────────────────────────────────────────────────────
+def _path(level: int, code: str, text: str, **evidence) -> dict:
+    return {"level": level, "code": code, "text": text, **({"evidence": evidence} if evidence else {})}
 
 
 def _access(acc: dict, groups: list[str], ctx: dict) -> tuple[dict, list[dict]]:
     """(resumen de acceso, caminos de acceso) de la cuenta."""
     root = ctx["root"]
     sh = (ctx["shadow"] or {}).get(acc["name"]) if ctx["shadow"] is not None else None
-    pw = sh["password"] if sh else ("unknown" if ctx["shadow"] is None else "none")
+    own = acc.get("pw", "shadow")
+    if sh:
+        pw = sh["password"]
+    elif own not in ("shadow",):
+        pw = own   # el campo de passwd (vacío, un hash o «directory» para las de NSS)
+    else:
+        pw = "unknown" if ctx["shadow"] is None else "none"
     expired = bool(sh and sh["expired"])
     shell = os.path.basename(acc["shell"] or "")
     shell_kind = "none" if shell in NOLOGIN_SHELLS else "restricted" if shell in RESTRICTED_SHELLS else "login"
@@ -1062,10 +1582,13 @@ def _access(acc: dict, groups: list[str], ctx: dict) -> tuple[dict, list[dict]]:
     keys = authorized_keys(acc, sshd, root) if sshd else []
     usable = [k for k in keys if ssh_ok]
     free_keys = [k for k in usable if not k["forced"]]
+    akc = _key_command(sshd) if ssh_ok else None
     paths: list[dict] = []
     if not expired and shell_kind == "login":
         if pw == "set":
             paths.append(_path(2, "login_password", tr("it can log in with a password")))
+        elif pw == "directory":
+            paths.append(_path(2, "login_password", tr("it can log in with its directory password")))
         elif pw == "empty":
             paths.append(_path(2, "login_empty", tr("it can log in without a password (its password is empty)")))
         if free_keys:
@@ -1074,7 +1597,10 @@ def _access(acc: dict, groups: list[str], ctx: dict) -> tuple[dict, list[dict]]:
         elif usable:
             paths.append(_path(1, "login_forced", tr("it can log in only to run a fixed command (SSH key with "
                                                      "command=)")))
-    elif not expired and shell_kind == "restricted" and (pw in ("set", "empty") or usable):
+        if akc:
+            paths.append(_path(2, "login_key_command", tr("it can log in with the SSH keys a program gives ({cmd})",
+                                                          cmd=os.path.basename(akc.split()[0])), command=akc[:200]))
+    elif not expired and shell_kind == "restricted" and (pw in ("set", "empty", "directory") or usable or akc):
         paths.append(_path(1, "login_restricted", tr("it can log in, but only to a restricted shell ({shell})",
                                                      shell=shell)))
     name = acc["name"]
@@ -1098,15 +1624,25 @@ def _access(acc: dict, groups: list[str], ctx: dict) -> tuple[dict, list[dict]]:
                                             names=_short(sorted(set(procs)), 3))))
     shown = [{**{k2: v for k2, v in k.items() if k2 != "mtime"}, "added": _iso(k["mtime"])} for k in keys][:20]
     summary = {"password": pw, "expired": expired, "shell": acc["shell"], "shell_kind": shell_kind,
-               "ssh_allowed": ssh_ok, "keys": shown, "key_files": sorted({k["file"] for k in keys})}
+               "ssh_allowed": ssh_ok, "keys": shown, "key_files": sorted({k["file"] for k in keys}),
+               "key_command": bool(akc)}
     return summary, paths
+
+
+def _gids_of(groups: list[str], ctx: dict, acc: dict) -> set[int]:
+    return {ctx["groups"][g][0] for g in groups if g in ctx["groups"]} | {acc["gid"]}
 
 
 def assess(acc: dict, ctx: dict, host_paths: bool = True) -> dict:
     """Una cuenta: su nivel, los caminos que se lo dan (del más alto al más bajo), su acceso, lo que hace ahora y sus
-    señales."""
-    groups = groups_of(acc, ctx["groups"])
-    gids = _gids(groups, ctx["groups"]) | {acc["gid"]}
+    señales. Fuera de `inventory`, `sudo -l` se pregunta aquí."""
+    a = _assess_paths(acc, ctx, host_paths)
+    return finish(a, acc, ctx)
+
+
+def _assess_paths(acc: dict, ctx: dict, host_paths: bool = True) -> dict:
+    groups = groups_of(acc, ctx["groups"], ctx["group_index"])
+    gids = _gids_of(groups, ctx, acc)
     paths: list[dict] = []
     if acc["uid"] == 0:
         paths.append(_path(4, "uid0", tr("it is the administrator account (root)") if acc["name"] == "root"
@@ -1117,10 +1653,16 @@ def assess(acc: dict, ctx: dict, host_paths: bool = True) -> dict:
             paths.append(_path(level, f"group_{g}", tr("it is in the {group} group: {what}", group=g, what=tr(what)),
                                group=g))
     grants: list[dict] = []
-    if acc["uid"] != 0 and ctx["has_sudo"] and _in_sudo_scope(acc, groups, gids, ctx["sudo_scope"]):
-        out = ctx["sudo"](acc["name"])
-        grants = sudo_grants(out or "")
-        paths += _sudo_paths(grants, groups)
+    sudo_unknown = False
+    if acc["uid"] != 0 and ctx["has_sudo"]:
+        outs = ctx.get("sudo_out")
+        if outs is None:
+            outs = resolve_sudo(ctx, [acc])
+        if acc["name"] in outs:
+            out = outs[acc["name"]]
+            sudo_unknown = out is None
+            grants = sudo_grants(out or "")
+            paths += _sudo_paths(grants, groups)
     if acc["uid"] != 0:
         paths += _doas_paths(acc["name"], groups, ctx["root"])
         paths += _polkit_paths(acc["name"], groups, ctx["polkit"])
@@ -1129,17 +1671,23 @@ def assess(acc: dict, ctx: dict, host_paths: bool = True) -> dict:
     can_act = any(p["code"] in ACCESS_CODES for p in paths)
     if host_paths and can_act and acc["uid"] != 0:
         paths += _host_paths(acc, gids, ctx)
-    paths.sort(key=lambda p: -p["level"])
-    level = paths[0]["level"] if paths else 0
-    a = {"name": acc["name"], "uid": acc["uid"], "gid": acc["gid"], "home": acc["home"], "shell": acc["shell"],
-         "level": level, "level_name": level_name(level), "phrase": tr(LEVEL_PHRASES[level]),
-         "because": because(paths), "paths": paths, "groups": groups,
-         "power_groups": sorted(set(groups) & POWER_GROUPS), "sudo": grants, "access": access,
-         "logins": _login_summary(ctx["logins"].get(acc["name"]) or []),
-         "activity": {"processes": len(_mine(ctx, acc, ctx["procs"])),
-                      "programs": sorted(set(_mine(ctx, acc, ctx["procs"])))[:10],
-                      "ports": _mine(ctx, acc, ctx["ports"])[:10]}}
+    return {"name": acc["name"], "uid": acc["uid"], "gid": acc["gid"], "home": acc["home"], "shell": acc["shell"],
+            "source": acc.get("source", "files"), "paths": paths, "groups": groups, "_gids": sorted(gids),
+            "power_groups": sorted(set(groups) & POWER_GROUPS), "sudo": grants, "sudo_unknown": sudo_unknown,
+            "access": access, "can_act": can_act,
+            "logins": _login_summary(ctx["logins"].get(acc["name"]) or []),
+            "activity": {"processes": len(_mine(ctx, acc, ctx["procs"])),
+                         "programs": sorted(set(_mine(ctx, acc, ctx["procs"])))[:10],
+                         "ports": _mine(ctx, acc, ctx["ports"])[:10]}}
+
+
+def finish(a: dict, acc: dict, ctx: dict) -> dict:
+    """El nivel, la frase, el camino que lo da y las señales, con los caminos ya completos."""
+    a["paths"].sort(key=lambda p: -p["level"])
+    level = a["paths"][0]["level"] if a["paths"] else 0
+    a.update(level=level, level_name=level_name(level), phrase=tr(LEVEL_PHRASES[level]), because=because(a["paths"]))
     a["signals"] = signals(a, acc, ctx)
+    a.pop("_gids", None)
     return a
 
 
@@ -1164,6 +1712,53 @@ def _login_summary(items: list[dict]) -> dict:
     return {"count": len(items), "first": _iso(items[0]["t"]), "last": _iso(last["t"]), "last_origin": last["origin"],
             "last_method": last["method"], "origins": sorted({i["origin"] for i in items})[:20],
             "methods": sorted({i["method"] for i in items if i["method"]})}
+
+
+def _through_others(drafts: list[dict], ctx: dict) -> bool:
+    """Los caminos que pasan por otra cuenta: sudo como otra cuenta, o poder cambiar el directorio o las llaves de una
+    cuenta de nivel 3-4. Devuelve si algún nivel cambió."""
+    levels = {d["name"]: max((p["level"] for p in d["paths"]), default=0) for d in drafts}
+    changed = False
+    by_name = {d["name"]: d for d in drafts}
+    for d in drafts:
+        for g in d["sudo"]:
+            if g.get("as_root") or not g.get("as_users"):
+                continue
+            names = [n for n in by_name if n not in ("root", d["name"]) and by_name[n]["uid"] != 0] \
+                if "ALL" in g["as_users"] else [n for n in g["as_users"] if n in by_name and n != d["name"]]
+            best = max(names, key=lambda n: levels.get(n, 0), default=None)
+            if best is None or levels.get(best, 0) < 2:
+                continue
+            if any(p["code"] == "sudo_as_user" and (p.get("evidence") or {}).get("user") == best for p in d["paths"]):
+                continue
+            d["paths"].append(_path(levels[best], "sudo_as_user", tr("with sudo it can act as {user}, a {level} "
+                                                                     "account", user=best,
+                                                                     level=level_name(levels[best]).lower()),
+                                    user=best, cmd=g["cmd"]))
+            changed = True
+    high = [d for d in drafts if levels[d["name"]] >= 3 and d["uid"] != 0 and d["home"] not in ("", "/")]
+    if high:
+        root = ctx["root"]
+        idx = _Index(ctx["acl"])
+        for h in high:
+            acc = {"name": h["name"], "uid": h["uid"], "home": h["home"]}
+            for cand in dict.fromkeys([h["home"], f"{h['home']}/.ssh", *key_files(acc, ctx["sshd"])]):
+                idx.add(root + cand, idx.stat(root + cand, follow=False), {"kind": "home", "path": cand,
+                                                                          "of": h["name"]}, sticky_ok=False)
+        for d in drafts:
+            if not d["can_act"] or d["uid"] == 0:
+                continue
+            for t in idx.writable(d["uid"], set(d["_gids"])):
+                lvl = levels.get(t["of"], 0)
+                if t["of"] == d["name"] or lvl <= levels[d["name"]]:
+                    continue
+                d["paths"].append(_path(lvl, "account_home", tr("it can change {path}, of {user}, a {level} account",
+                                                                path=t["path"], user=t["of"],
+                                                                level=level_name(lvl).lower()),
+                                        path=t["path"], user=t["of"]))
+                levels[d["name"]] = lvl
+                changed = True
+    return changed
 
 
 # ── señales ──────────────────────────────────────────────────────────────────
@@ -1193,6 +1788,9 @@ def signals(a: dict, acc: dict, ctx: dict) -> list[dict]:
                                          others=", ".join(others[:5]))))
     if a["access"]["password"] == "empty":
         out.append(_sig("empty_password", tr("its password is empty: anyone can log in as it")))
+    if a.get("sudo_unknown"):
+        out.append(_sig("sudo_unknown", tr("sudo did not answer for it: what sudo gives it is not counted, and its "
+                                           "level may be higher")))
     keys = a["access"]["keys"]
     files = {}
     for k in keys:
@@ -1213,7 +1811,7 @@ def signals(a: dict, acc: dict, ctx: dict) -> list[dict]:
             for k in keys:
                 if k["file"] == f and k["fingerprint"] not in known_fps:
                     out.append(_sig("key_after_seal", tr("SSH key {fp} was added after the baseline was sealed",
-                                                         fp=k["fingerprint"]), fingerprint=k["fingerprint"]))
+                                                         fp=k["fingerprint"]), fingerprint=k["fingerprint"], file=f))
     items = ctx["logins"].get(name) or []
     learned = set(((base.get("sets") or {}).get("login_users") or {}))
     if learned:
@@ -1235,7 +1833,7 @@ def signals(a: dict, acc: dict, ctx: dict) -> list[dict]:
         if gap > DORMANT_S and now - when < ACTIVE_AGAIN_S:
             out.append(_sig("dormant", tr("it was inactive for {d} days and became active again on {day}",
                                           d=int(gap // 86400), day=_day(when))))
-    if a["level"] >= 3 and a["access"]["password"] in ("set", "empty") and not a["access"]["expired"] \
+    if a["level"] >= 3 and a["access"]["password"] in ("set", "empty", "directory") and not a["access"]["expired"] \
             and a["access"]["shell_kind"] == "login" and a["access"]["ssh_allowed"] \
             and ssh_password_alone(name, ctx["sshd"]):
         out.append(_sig("password_no_2fa", tr("it can log in over SSH with just a password (no second factor)")))
@@ -1269,7 +1867,17 @@ def inventory(ctx: dict | None = None, note: bool = True) -> list[dict]:
     ctx = context() if ctx is None else ctx
     if note and ctx["live"] and _is_root():
         ctx["known"] = note_seen(ctx["accounts"], ctx["now"])
-    out = [assess(acc, ctx) for acc in ctx["accounts"]]
+    if ctx.get("sudo_out") is None and ctx["has_sudo"]:
+        # primero las que pueden entrar o corren algo: si el presupuesto no da para todas, son las que importan
+        first = [a["name"] for a in ctx["accounts"]
+                 if os.path.basename(a["shell"] or "") not in NOLOGIN_SHELLS or a["uid"] in ctx["procs"]]
+        ctx["sudo_out"] = resolve_sudo(ctx, ctx["accounts"], first)
+    drafts = [_assess_paths(acc, ctx) for acc in ctx["accounts"]]
+    for _round in range(3):
+        if not _through_others(drafts, ctx):
+            break
+    by_name = {a["name"]: a for a in ctx["accounts"]}
+    out = [finish(d, by_name[d["name"]], ctx) for d in drafts]
     out.sort(key=lambda a: (-a["level"], -len(a["signals"]), a["uid"] != 0, a["name"]))
     return out
 
@@ -1286,6 +1894,9 @@ def _is_root() -> bool:
 
 
 # ── lo que Arx recuerda de las cuentas ───────────────────────────────────────
+KNOWN_LOCK = "users-known"
+
+
 def _known_path():
     return config.state_dir() / "users-known.json"
 
@@ -1297,32 +1908,34 @@ def load_known() -> dict:
 
 def note_seen(accounts: list[dict], now: float | None = None, window=None) -> dict:
     """Apunta las cuentas que Arx no conocía (cuándo las vio y si había una pausa de mantenimiento de una cuenta de
-    Arx). La primera vez, todas son las de partida. Las que ya no existen se olvidan (si vuelven, son nuevas)."""
+    Arx). La primera vez, todas son las de partida. Las que ya no existen se olvidan (si vuelven, son nuevas). Con el
+    cerrojo entre procesos: la CLI y el guardián lo reescriben."""
     now = time.time() if now is None else now
-    k = load_known()
-    acc = k.get("accounts") if isinstance(k.get("accounts"), dict) else {}
-    first = not k.get("seeded_at")
-    changed = first
-    if first:
-        k["seeded_at"] = _iso(now)
-    names = set()
-    win = None
-    for a in accounts:
-        names.add(a["name"])
-        e = acc.get(a["name"])
-        if isinstance(e, dict) and e.get("uid") == a["uid"]:
-            continue
-        if not first and win is None:
-            win = (window() if window else _window()) or {}
-        acc[a["name"]] = {"uid": a["uid"], "first_seen": _iso(now), "initial": first,
-                          **({"window": win} if win else {})}
-        changed = True
-    for gone in [n for n in acc if n not in names]:
-        del acc[gone]
-        changed = True
-    k["accounts"] = acc
-    if changed:
-        config.write_json(_known_path(), k)
+    with config.locked(KNOWN_LOCK):
+        k = load_known()
+        acc = k.get("accounts") if isinstance(k.get("accounts"), dict) else {}
+        first = not k.get("seeded_at")
+        changed = first
+        if first:
+            k["seeded_at"] = _iso(now)
+        names = set()
+        win = None
+        for a in accounts:
+            names.add(a["name"])
+            e = acc.get(a["name"])
+            if isinstance(e, dict) and e.get("uid") == a["uid"]:
+                continue
+            if not first and win is None:
+                win = (window() if window else _window()) or {}
+            acc[a["name"]] = {"uid": a["uid"], "first_seen": _iso(now), "initial": first,
+                              **({"window": win} if win else {})}
+            changed = True
+        for gone in [n for n in acc if n not in names]:
+            del acc[gone]
+            changed = True
+        k["accounts"] = acc
+        if changed:
+            config.write_json(_known_path(), k)
     return k
 
 
@@ -1339,51 +1952,73 @@ def _window() -> dict | None:
 def seal_snapshot(accounts: list[dict], now: float | None = None) -> None:
     """La foto de las cuentas al sellar la línea base: lo que después cuenta como «nuevo» (cuentas, grupos, llaves)."""
     now = time.time() if now is None else now
-    k = load_known()
-    k["sealed_at"] = _iso(now)
-    k["sealed"] = {a["name"]: {"uid": a["uid"], "level": a["level"], "power_groups": a["power_groups"],
-                               "keys": [x["fingerprint"] for x in a["access"]["keys"]]} for a in accounts}
-    config.write_json(_known_path(), k)
+    with config.locked(KNOWN_LOCK):
+        k = load_known()
+        k["sealed_at"] = _iso(now)
+        k["sealed"] = {a["name"]: {"uid": a["uid"], "level": a["level"], "power_groups": a["power_groups"],
+                                   "keys": [x["fingerprint"] for x in a["access"]["keys"]]} for a in accounts}
+        config.write_json(_known_path(), k)
 
 
 # ── el aviso del guardián: una cuenta nueva de nivel 3-4 ─────────────────────
 _last_sig: list = [None]
+_includes: list = [None, []]   # (firma de admins, ficheros que incluye sudoers): se releen solo cuando cambia aquella
 
 
 def _signature(root: str = "") -> tuple:
+    """La firma de todo lo que decide el poder de una cuenta: passwd, group, sudoers y lo que incluye (también fuera de
+    sudoers.d), doas, pam su (la de admins) y las reglas de polkit (.rules y .pkla). Solo stat: lo que incluye sudoers
+    se vuelve a leer cuando cambia sudoers."""
     from arx.modules import admins
+    base = admins.signature()
+    if _includes[0] != base:
+        try:
+            _includes[1] = [root + p for p, _t in (sudoers_texts(root) or [])]
+        except Exception:  # noqa: BLE001
+            _includes[1] = []
+        _includes[0] = base
     extra = []
-    for d in POLKIT_RULES:
-        for name in _listdir(root + d)[:128]:
-            st = _lstat(f"{root}{d}/{name}")
-            extra.append((name, st.st_mtime_ns if st else None))
-    return admins.signature() + tuple(extra)
+    paths = [f"{root}{d}/{n}" for d in POLKIT_RULES for n in _listdir(root + d)[:128]]
+    for d in POLKIT_PKLA:
+        for sub, _dirs, files in os.walk(root + d):
+            paths += [os.path.join(sub, n) for n in files[:128]]
+    paths += _includes[1]
+    paths.append(root + "/etc/nsswitch.conf")
+    for p in sorted(set(paths)):
+        st = _lstat(p)
+        extra.append((p, (st.st_mtime_ns, st.st_size, st.st_ino) if st else None))
+    return base + tuple(extra)
 
 
-def new_account_findings(ctx_factory=None, now: float | None = None) -> list[dict]:
+def new_account_findings(ctx_factory=None, now: float | None = None, base: dict | None = None) -> list[dict]:
     """Para el barrido del guardián: las cuentas nuevas (desde la línea base o desde que Arx vigila las cuentas) que
-    llegan a nivel 3-4, una vez cada una. Solo cuando cambian passwd, group, sudoers, doas o polkit; solo mira lo que
-    da poder a la propia cuenta (uid 0, sudo, doas, polkit, sus grupos)."""
+    llegan a nivel 3-4, una vez cada una. Solo cuando cambia lo que decide el poder (`_signature`); solo mira lo que da
+    poder a la propia cuenta (uid 0, sudo, doas, polkit, sus grupos). La firma se guarda cuando el cálculo terminó: si
+    falla, se vuelve a intentar en el barrido siguiente. `base`: la del barrido (no se vuelve a leer)."""
     sig = _signature()
     if sig == _last_sig[0]:
         return []
-    _last_sig[0] = sig
     now = time.time() if now is None else now
+    extra = {} if base is None else {"base": base}
     ctx = (ctx_factory or (lambda: context(now=now, logins={}, procs={}, ports={}, suid=[], caps={}, sensitive=[],
-                                           webroots=[])))()
+                                           webroots=[], cron=[], **extra)))()
     k = note_seen(ctx["accounts"], now)
     sealed = k.get("sealed") if k.get("sealed_at") else None
-    out, changed = [], False
+    fresh = []
     for acc in ctx["accounts"]:
         e = (k.get("accounts") or {}).get(acc["name"]) or {}
         is_new = (sealed is not None and acc["name"] not in sealed) or (sealed is None and not e.get("initial"))
-        if not is_new or e.get("alerted"):
-            continue
+        if is_new and not e.get("alerted"):
+            fresh.append(acc)
+    out, alerted = [], {}
+    if fresh:
+        ctx["sudo_out"] = resolve_sudo(ctx, fresh)
+    for acc in fresh:
         a = assess(acc, {**ctx, "known": k}, host_paths=False)
         if a["level"] < ALERT_LEVEL:
             continue
-        e["alerted"] = _iso(now)
-        changed = True
+        e = (k.get("accounts") or {}).get(acc["name"]) or {}
+        alerted[acc["name"]] = acc["uid"]
         win = e.get("window") or {}
         out.append({"sev": LEVEL_SEV[a["level"]], "kind": "account_new_powerful",
                     "detail": tr("new account {user} ({level}): {because}", user=acc["name"],
@@ -1394,8 +2029,15 @@ def new_account_findings(ctx_factory=None, now: float | None = None) -> list[dic
                                     "look at it with  arx users explain {user}", user=acc["name"])),
                     "target": {"user": acc["name"], "uid": acc["uid"], "level": a["level"]},
                     "fp_key": f"account_new_powerful|{acc['name']}|{acc['uid']}"})
-    if changed:
-        config.write_json(_known_path(), k)
+    if alerted:
+        with config.locked(KNOWN_LOCK):   # releído dentro: la CLI pudo escribir entre medias
+            k2 = load_known()
+            for name, uid in alerted.items():
+                e = (k2.get("accounts") or {}).get(name)
+                if isinstance(e, dict) and e.get("uid") == uid:
+                    e["alerted"] = _iso(now)
+            config.write_json(_known_path(), k2)
+    _last_sig[0] = sig
     return out
 
 
@@ -1414,6 +2056,8 @@ def _access_line(a: dict) -> str:
     else:
         if acc["password"] == "set":
             bits.append(tr("password"))
+        elif acc["password"] == "directory":
+            bits.append(tr("directory password"))
         elif acc["password"] == "empty":
             bits.append(tr("EMPTY password"))
         elif acc["password"] == "locked":
@@ -1422,6 +2066,8 @@ def _access_line(a: dict) -> str:
         if n:
             bits.append(tr("{n} SSH key(s)", n=n) if acc["ssh_allowed"] else tr("{n} SSH key(s) (SSH does not let it "
                                                                               "in)", n=n))
+        if acc.get("key_command"):
+            bits.append(tr("SSH keys from a program"))
     lg = a["logins"]
     if lg.get("count"):
         bits.append(tr("last login {day} from {origin}", day=(lg.get("last") or "")[:10],
@@ -1447,13 +2093,17 @@ def run_cli(as_json: bool = False, show_all: bool = False) -> int:
     if not _is_root():
         print(tr("arx users needs root (it reads /etc/shadow, sudo of every account and their SSH keys)"))
         return 2
-    accounts = inventory(context(related=_related_from_last()))
+    ctx = context(related=_related_from_last())
+    accounts = inventory(ctx)
     if as_json:
-        _raw().write(json.dumps(accounts, ensure_ascii=False, indent=1) + "\n")
+        _raw().write(json.dumps({"accounts": accounts, "problems": ctx["problems"]}, ensure_ascii=False,
+                                indent=1) + "\n")
         return 0
     c = counts(accounts)
     print(tr("▸ Arx: accounts and permissions ({n} accounts · nothing is changed)", n=len(accounts)))
     print("  " + " · ".join(f"{_paint(LEVEL_COLOR[lv], level_name(lv))} {c[lv]}" for lv in LEVELS))
+    for p in ctx["problems"]:
+        print("  " + _paint("93", "⚠ " + printable(p)))
     print()
     quiet = []
     for a in accounts:
@@ -1535,7 +2185,8 @@ def timeline(a: dict, ctx: dict) -> list[tuple[float, str]]:
 
 
 def dossier(a: dict, ctx: dict):
-    """El expediente de la cuenta para el operador IA, con la procedencia de cada dato (ai.dossier)."""
+    """El expediente de la cuenta para el operador IA, con la procedencia de cada dato (ai.dossier). Las órdenes de
+    sudo ya van con las contraseñas tapadas."""
     from arx.ai import dossier as ds
     d = ds.Dossier()
     W = ds.ATTACKER
@@ -1636,12 +2287,10 @@ def explain_cli(name: str, ai: bool = True, as_json: bool = False) -> int:
         print(tr("arx users needs root (it reads /etc/shadow, sudo of every account and their SSH keys)"))
         return 2
     ctx = context(related=_related_from_last())
-    acc = next((x for x in ctx["accounts"] if x["name"] == name), None)
-    if acc is None:
+    if not any(x["name"] == name for x in ctx["accounts"]):
         print(tr("There is no account {name} on this server. See them all with:  arx users", name=printable(name)))
         return 1
-    ctx["known"] = note_seen(ctx["accounts"], ctx["now"])
-    a = assess(acc, ctx)
+    a = next(x for x in inventory(ctx) if x["name"] == name)
     ex = (explain_ai(a, ctx) if ai else None) or explain_template(a, ctx)
     if as_json:
         _raw().write(json.dumps({"account": a, "explanation": ex}, ensure_ascii=False, indent=1) + "\n")

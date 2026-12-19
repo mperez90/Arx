@@ -8,7 +8,12 @@
 #   · un minero de prueba inofensivo (una copia de sleep llamada xmrig, desde /tmp), una tarea de persistencia que baja y
 #     ejecuta (a una dirección de documentación, no llega a nada), una llave SSH añadida y un programa suelto en
 #     /usr/bin;
-#   · tras sellar, una cuenta nueva con sudo: el guardián avisa (account_new_powerful) y el inventario la señala.
+#   · tras sellar, una cuenta nueva con sudo: el guardián avisa (account_new_powerful) y el inventario la señala;
+#   · los casos de la revisión independiente (rev-013-f1): una lista «carol, dave» en sudoers, un @include relativo
+#     (erin), un drop-in enlazado (frank), un script que root ejecuta desde cron y es de la cuenta (grace), el grupo kvm
+#     (henry, Medio), un ACL sobre un fichero que root ejecuta (ivan), una contraseña vacía en passwd sin línea en
+#     shadow (evil), sudo como el grupo docker (hugo), una regla de polkit de systemd (jack), un -o sobre un fichero
+#     que ya existía y era de otro, un set-uid añadido a /usr/bin/find, y el tiempo del inventario.
 # Las salidas de `arx users` y `arx report` quedan en $OUT (por defecto lab-out/ junto a este árbol).
 #   bash lab/users-report-lab.sh                     # crea la VM u013f1-d13 si no existe (Debian 13 en caché)
 #   ARX_LIMA_VICTIM=otra-d13 bash lab/users-report-lab.sh
@@ -29,6 +34,10 @@ v() { limactl shell "$VM" sudo "$@"; }
 vb() { limactl shell "$VM" sudo bash -c "$1"; }
 # py <expresión sobre `d`> <fichero json de la VM>: evalúa en la VM y sale 0 si es verdad
 py() { vb "python3 -c 'import json,sys; d=json.load(open(\"$2\")); sys.exit(0 if ($1) else 1)'"; }
+# users_json <fichero de la VM>: `arx users --json` y, al lado, solo la lista de cuentas (<fichero>.list)
+users_json() { vb "arx users --json > $1 2>/dev/null; python3 -c 'import json; json.dump(json.load(open(\"$1\"))[\"accounts\"], open(\"$1.list\", \"w\"))'"; }
+level_is() { py "{a[\"name\"]: a[\"level\"] for a in d}[\"$1\"] == $2" "$3"; }
+code_is() { py "\"$2\" in [p[\"code\"] for p in next(a for a in d if a[\"name\"] == \"$1\")[\"paths\"]]" "$3"; }
 cleanup() { [ "${ARX_LAB_DELETE:-0}" = 1 ] && limactl delete -f "$VM" >/dev/null 2>&1; true; }
 trap cleanup EXIT
 
@@ -42,7 +51,7 @@ check "la VM responde" v true
 
 step "dependencias y este árbol en la VM"
 vb 'export DEBIAN_FRONTEND=noninteractive; apt-get -o DPkg::Lock::Timeout=300 update -qq >/dev/null 2>&1
-    apt-get -o DPkg::Lock::Timeout=300 install -y -qq nftables auditd openssh-server >/dev/null 2>&1
+    apt-get -o DPkg::Lock::Timeout=300 install -y -qq nftables auditd openssh-server acl polkitd >/dev/null 2>&1
     systemctl enable --now auditd >/dev/null 2>&1; true'
 vb "rm -rf /tmp/arxsrc && mkdir -p /tmp/arxsrc"
 COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf - src packaging 2>/dev/null | limactl shell "$VM" sudo tar xf - -C /tmp/arxsrc
@@ -54,8 +63,31 @@ vb 'set -e
   getent group docker >/dev/null || groupadd -r docker
   # sin rangos subordinados (la imagen de Lima ya los gastó en su usuario)
   add() { id "$1" >/dev/null 2>&1 || useradd -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0 -m -s "$2" "$1"; }
-  for u in deploy admin1 ops logger alice bob; do add "$u" /bin/bash; done
+  for u in deploy admin1 ops logger alice bob carol dave erin frank grace henry ivan hugo jack; do add "$u" /bin/bash; done
   add rbuser /bin/rbash
+  for u in carol dave erin frank grace ivan hugo jack; do echo "$u:Lab-$u-2026!" | chpasswd; done
+  passwd -l henry >/dev/null
+  # R2: una lista, un @include relativo y un drop-in enlazado (sudo los sigue)
+  echo "carol, dave ALL=(root) NOPASSWD: /usr/bin/systemctl" > /etc/sudoers.d/91-lab-list
+  echo "@include ../sudoers-lab.local" > /etc/sudoers.d/92-lab-inc
+  echo "erin ALL=(ALL) ALL" > /etc/sudoers-lab.local
+  echo "frank ALL=(root) /usr/bin/apt" > /etc/sudoers-lab.link
+  ln -sf /etc/sudoers-lab.link /etc/sudoers.d/93-lab-link
+  echo "hugo ALL=(:docker) ALL" > /etc/sudoers.d/94-lab-group
+  chmod 440 /etc/sudoers.d/9[1-4]-lab-* /etc/sudoers-lab.local /etc/sudoers-lab.link
+  visudo -c >/dev/null
+  # M3: un script que root ejecuta desde cron y es de grace; un ACL de ivan sobre un fichero que root ejecuta
+  install -d -m 755 /opt/lab && printf "#!/bin/sh\ntrue\n" > /opt/lab/backup.sh && chmod 755 /opt/lab/backup.sh
+  chown grace /opt/lab/backup.sh
+  echo "* * * * * root /opt/lab/backup.sh >/dev/null 2>&1" > /etc/cron.d/lab-backup
+  printf "# lab\n" > /etc/profile.d/lab-acl.sh && setfacl -m u:ivan:rw /etc/profile.d/lab-acl.sh
+  getent group kvm >/dev/null || groupadd -r kvm
+  usermod -aG kvm henry
+  # M2: una cuenta con la contraseña vacía en passwd y sin línea en shadow
+  grep -q "^evil:" /etc/passwd || echo "evil::1900:1900::/home/evil:/bin/bash" >> /etc/passwd
+  # M1: una regla de polkit que deja a jack manejar unidades de systemd
+  printf "polkit.addRule(function(action, subject) {\n  if (action.id == \"org.freedesktop.systemd1.manage-units\" && subject.user == \"jack\") { return polkit.Result.YES; }\n});\n" \
+    > /etc/polkit-1/rules.d/10-lab.rules
   usermod -aG docker deploy; usermod -aG sudo admin1; usermod -aG adm logger
   echo "alice:Lab-alice-2026!" | chpasswd; echo "admin1:Lab-admin1-2026!" | chpasswd; echo "rbuser:Lab-rb-2026!" | chpasswd
   echo "ops:Lab-ops-2026!" | chpasswd; echo "logger:Lab-logger-2026!" | chpasswd
@@ -99,24 +131,39 @@ check "y el informe ve el minero" grep -q "xmrig" "$OUT/setup.txt"
 check "el informe de la instalación quedó guardado" py 'd["moment"] == "setup"' /var/lib/arx/report.json
 
 step "arx users (inventario) y arx users --json"
+T0=$(date +%s%N)
 v env ARX_COLOR=never arx users > "$OUT/users.txt" 2>&1
-vb "arx users --json > /tmp/users.json 2>/dev/null"
+T1=$(date +%s%N)
+echo "  (arx users: $(( (T1 - T0) / 1000000 )) ms, con el viaje a la VM)"
+users_json /tmp/users.json
 v cat /tmp/users.json > "$OUT/users.json"
 cat "$OUT/users.txt"
+U=/tmp/users.json.list
 # alice corre el minero: el guardián confirma la intrusión y bloquea su contraseña (le queda el proceso: nivel 1)
 check "alice: nivel 2, o 1 si el guardián ya la bloqueó por el minero" \
-    py '{a["name"]: a["level"] for a in d}["alice"] in (1, 2)' /tmp/users.json
-for pair in root:4 toor:4 deploy:4 admin1:4 ops:4 logger:3 bob:2 rbuser:1 www-data:1 daemon:0; do
+    py '{a["name"]: a["level"] for a in d}["alice"] in (1, 2)' $U
+for pair in root:4 toor:4 deploy:4 admin1:4 ops:4 logger:3 bob:2 rbuser:1 www-data:1 daemon:0 \
+            carol:4 dave:4 erin:4 frank:4 grace:4 henry:2 ivan:4 evil:2 hugo:4 jack:4; do
   name=${pair%%:*}; lvl=${pair##*:}
-  check "$name: nivel $lvl" py "{a[\"name\"]: a[\"level\"] for a in d}[\"$name\"] == $lvl" /tmp/users.json
+  check "$name: nivel $lvl" level_is "$name" "$lvl" $U
 done
-check "deploy, por el grupo docker" py 'next(a for a in d if a["name"] == "deploy")["paths"][0]["code"] == "group_docker"' /tmp/users.json
-check "ops, por sudo del gestor de paquetes (Crítico: con apt se llega a root)" py 'next(a for a in d if a["name"] == "ops")["paths"][0]["code"] == "sudo_packages"' /tmp/users.json
-check "admin1, por sudo de todo (grupo sudo)" py 'next(a for a in d if a["name"] == "admin1")["paths"][0]["code"] == "sudo_all"' /tmp/users.json
-check "www-data corre su servicio" py 'next(a for a in d if a["name"] == "www-data")["paths"][0]["code"] == "service"' /tmp/users.json
-check "bob: la llave añadida es una señal" py '"keys_recent" in [s["code"] for s in next(a for a in d if a["name"] == "bob")["signals"]]' /tmp/users.json
-check "toor: uid 0 que no es root" py '"uid0_other" in [s["code"] for s in next(a for a in d if a["name"] == "toor")["signals"]]' /tmp/users.json
-check "alice: relacionada con el minero que corre como ella" py '"related" in [s["code"] for s in next(a for a in d if a["name"] == "alice")["signals"]]' /tmp/users.json
+check "carol, de una lista «carol, dave»: sudo de systemctl (Crítico)" code_is carol sudo_services $U
+check "dave, de la misma lista" code_is dave sudo_services $U
+check "erin, por un @include relativo" code_is erin sudo_all $U
+check "frank, por un drop-in enlazado" code_is frank sudo_packages $U
+check "grace, por el script que root ejecuta desde cron" code_is grace cron_root_code $U
+check "henry, por el grupo kvm (Medio)" code_is henry group_kvm $U
+check "ivan, por un ACL sobre un fichero que root ejecuta" code_is ivan write_sensitive $U
+check "evil: contraseña vacía en passwd" py '"empty_password" in [s["code"] for s in next(a for a in d if a["name"] == "evil")["signals"]]' $U
+check "hugo, por sudo como el grupo docker" code_is hugo sudo_as_group $U
+check "jack, por la regla de polkit de systemd" code_is jack polkit_all $U
+check "deploy, por el grupo docker" py 'next(a for a in d if a["name"] == "deploy")["paths"][0]["code"] == "group_docker"' $U
+check "ops, por sudo del gestor de paquetes (Crítico: con apt se llega a root)" py 'next(a for a in d if a["name"] == "ops")["paths"][0]["code"] == "sudo_packages"' $U
+check "admin1, por sudo de todo (grupo sudo)" py 'next(a for a in d if a["name"] == "admin1")["paths"][0]["code"] == "sudo_all"' $U
+check "www-data corre su servicio" py 'next(a for a in d if a["name"] == "www-data")["paths"][0]["code"] == "service"' $U
+check "bob: la llave añadida es una señal" py '"keys_recent" in [s["code"] for s in next(a for a in d if a["name"] == "bob")["signals"]]' $U
+check "toor: uid 0 que no es root" py '"uid0_other" in [s["code"] for s in next(a for a in d if a["name"] == "toor")["signals"]]' $U
+check "alice: relacionada con el minero que corre como ella" py '"related" in [s["code"] for s in next(a for a in d if a["name"] == "alice")["signals"]]' $U
 check "ningún hash ni llave en la salida" sh -c "! grep -qF -e 'AAAAC3Nza' -e '\$6\$' -e '\$y\$' '$OUT/users.json'"
 
 step "arx report (terminal, Markdown, JSON y PDF)"
@@ -142,6 +189,10 @@ check "cada hallazgo con evidencia, certeza y qué hacer" py 'all(f["certainty"]
 check "lo limpio dice qué se miró" py 'all(c["checked"] for c in d["clean"])' /root/report.json
 check "el PDF es un PDF" bash -c "head -c 8 '$OUT/report.pdf' | grep -q '%PDF-1.4'"
 check "el fichero pedido es 0600" vb "test \"\$(stat -c %a /root/report.pdf)\" = 600"
+vb "rm -f /tmp/lab-report.md; runuser -u bob -- sh -c 'echo de-bob > /tmp/lab-report.md; chmod 644 /tmp/lab-report.md'
+    arx report --no-ai --format md -o /tmp/lab-report.md >/dev/null 2>&1"
+check "-o sobre un fichero que ya existía y era de otro: uno nuevo, de root y 0600" \
+    vb "test \"\$(stat -c '%U %a' /tmp/lab-report.md)\" = 'root 600' && grep -q '^# ' /tmp/lab-report.md"
 check "Markdown con sus secciones" grep -q "^## Mineros" "$OUT/report.md"
 
 step "sellar la línea base: el informe otra vez, ya con lo aprendido, y la foto de las cuentas"
@@ -158,14 +209,20 @@ vb "id intruder >/dev/null 2>&1 || useradd -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0
 check "el guardián avisa de la cuenta nueva de nivel 4 (account_new_powerful)" \
     vb "for i in \$(seq 90); do grep -q account_new_powerful /var/lib/arx/incidents.jsonl 2>/dev/null && exit 0; sleep 2; done; exit 1"
 v env ARX_COLOR=never arx users > "$OUT/users-after-seal.txt" 2>&1
-vb "arx users --json > /tmp/u2.json 2>/dev/null"
+users_json /tmp/u2.json
 v cat /tmp/u2.json > "$OUT/users-after-seal.json"
-check "intruder: Crítico, cuenta nueva desde el sellado" py 'next(a for a in d if a["name"] == "intruder")["level"] == 4 and "new_account" in [s["code"] for s in next(a for a in d if a["name"] == "intruder")["signals"]]' /tmp/u2.json
-check "y sin segundo factor con contraseña por SSH" py '"password_no_2fa" in [s["code"] for s in next(a for a in d if a["name"] == "intruder")["signals"]]' /tmp/u2.json
+check "intruder: Crítico, cuenta nueva desde el sellado" py 'next(a for a in d if a["name"] == "intruder")["level"] == 4 and "new_account" in [s["code"] for s in next(a for a in d if a["name"] == "intruder")["signals"]]' /tmp/u2.json.list
+check "y sin segundo factor con contraseña por SSH" py '"password_no_2fa" in [s["code"] for s in next(a for a in d if a["name"] == "intruder")["signals"]]' /tmp/u2.json.list
 v env ARX_COLOR=never arx users explain intruder --no-ai > "$OUT/explain-intruder.txt" 2>&1
 check "arx users explain (plantilla)" grep -q "Recomendación" "$OUT/explain-intruder.txt"
 grep -A4 "intruder ·" "$OUT/users-after-seal.txt" | head -5
 v env ARX_COLOR=never arx report --no-ai > "$OUT/report-after-seal.txt" 2>&1
+
+step "un set-uid añadido a un programa de paquete (find): cualquiera que pueda actuar es root"
+vb "chmod u+s /usr/bin/find"
+users_json /tmp/u3.json
+check "bob, por /usr/bin/find con set-uid (Crítico)" code_is bob suid_escape /tmp/u3.json.list
+vb "chmod u-s /usr/bin/find"
 
 step "resultado"
 echo "  $PASS ✓ · $FAIL ✗   (salidas en $OUT)"

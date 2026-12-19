@@ -730,9 +730,9 @@ highest level the account reaches by any path, and says which path it is:
 
 | Level | Name | What it means | What gives it, for example |
 |---|---|---|---|
-| 4 | Critical | It can do anything on the server, like the administrator. | uid 0; sudo for everything, for the package manager or systemctl (both let it act as the administrator) or for a program that opens an administrator shell; doas; polkit as administrator; the docker, lxd, incus-admin, libvirt or disk groups; being able to change sudoers, systemd units, the system cron, `/etc/passwd` or the programs root runs; a set-uid program no package installed; a capability that turns a program into the administrator; changing the code of a service that runs as the administrator |
-| 3 | High | It can install programs or change the system configuration. | sudo on a fixed command that does not reach the administrator (restarting one service, for example); polkit rules to install software or manage services; the adm, systemd-journal or shadow groups; dangerous capabilities on programs it can run; changing the code of the website or of a service that does not run as the administrator |
-| 2 | Medium | It can leave programs running in its name and open services. | logging in with a password or an SSH key, its own crontab, its own services with linger, containers without root |
+| 4 | Critical | It can do anything on the server, like the administrator. | uid 0; sudo for everything, for the package manager or systemctl (both let it act as the administrator), for a program that opens an administrator shell, or as a powerful group; doas; polkit as administrator, for everything, for systemd or to install unsigned software; the docker, lxd, incus-admin, libvirt, disk, kmem or microk8s groups; being able to change, by its permissions or by an ACL, sudoers, systemd units, the system cron and what it runs, PAM, `/etc/passwd` or the programs root runs; a set-uid program no package installed, or one that lets whoever runs it act; a capability that turns a program into the administrator; changing the code of a service that runs as the administrator, or a folder above it; changing the home folder or the SSH keys of another critical account |
+| 3 | High | It can install programs or change the system configuration. | sudo on a fixed command that does not reach the administrator (restarting one service, for example); polkit rules to install software; the adm, systemd-journal or shadow groups; dangerous capabilities on programs it can run; changing the code of the website or of a service that does not run as the administrator |
+| 2 | Medium | It can leave programs running in its name and open services. | logging in with a password or an SSH key (also the keys a program gives, with `AuthorizedKeysCommand`), its own crontab, its own services with linger, containers without root, the kvm group (the server's virtualization, with its own permissions) |
 | 1 | Low | It can log in, but cannot leave anything running or gain more permissions. | a restricted shell, an SSH key that only runs a fixed command, a service account that only runs its service |
 | 0 | No access | It cannot log in or act. | locked, no login shell, no keys or password |
 
@@ -754,13 +754,18 @@ deploy · Critical — "It can do anything on the server, like the administrator
 - an account inactive for months that is suddenly active again;
 - an empty password, or a level 3-4 account that can log in over SSH with just a password (no second factor);
 - a powerful group it was not in when the baseline was sealed;
+- sudo that did not answer for it (what sudo gives it is then not counted, and Arx says so);
 - a link to a finding of the report (a miner running as it, a file of its in a system folder).
 
-What Arx reads: `passwd`, `shadow` (only whether the password is set, locked, empty or expired), `sudo -l` of each
-account the sudoers rules can name, `doas.conf`, polkit rules, the groups, `authorized_keys` (fingerprints and
-options), the effective `sshd` configuration, the logins in the journal and in `wtmp`, file capabilities, set-uid
-programs, the sensitive paths each account can write, crontabs, linger, containers without root, and the processes and
-ports each account has now. Password hashes and private keys are never shown or saved.
+What Arx reads: `passwd` and the accounts of the directory (LDAP, sssd) as far as they can be listed, plus those seen
+here; `shadow` (only whether the password is set, locked, empty or expired); `sudo -l` of each account the sudoers
+rules can name (lists, aliases, groups, includes and linked drop-ins, as sudo reads them; a rule for every account is
+asked once); `doas.conf`; polkit rules; the groups; `authorized_keys` (fingerprints and options) and
+`AuthorizedKeysCommand`; the effective `sshd` configuration; the logins in the journal and in `wtmp`; file
+capabilities and set-uid programs; the sensitive paths each account can write, by its permissions or by an ACL; what
+root runs from services, timers, sockets and cron; crontabs, linger, containers without root, and the processes and
+ports each account has now. `passwd`, `shadow`, `group` and sudoers are read whole; if one is too large, Arx says so.
+Password hashes, private keys and passwords written in a sudo rule are never shown, saved or sent to the AI.
 
 `arx users explain <account>` is the in-depth look: what gives it its level, its timeline (when Arx saw it, its password
 and keys, its logins), what does not fit the baseline and a recommendation. With an AI provider configured, your AI

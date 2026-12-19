@@ -82,6 +82,8 @@ GUARD_KINDS = {
     "ports": frozenset({"listen_ports"}),
 }
 GUARD_DAYS = 7
+EVIDENCE_KEYS = ("local", "package", "module", "files", "port", "proto", "via", "prog_id", "pids", "comm", "func",
+                 "line", "taint", "letters", "dir", "names", "pattern", "unit", "image", "container")
 ACCOUNT_KINDS = frozenset({"uid0_account", "account_new_powerful"})   # lo que el guardián dice de la cuenta misma
 # las señales que, en una cuenta de nivel 3-4, son algo que mirar hoy (alto); las demás, un vistazo (medio)
 STRONG_SIGNALS = frozenset({"new_account", "uid0_other", "key_after_seal", "group_new", "empty_password", "dormant",
@@ -188,9 +190,12 @@ def _evidence(target: dict, owners: _Owners) -> tuple[dict, list[str]]:
     ips = t.get("ips") or ([t["ip"]] if isinstance(t.get("ip"), str) else [])
     if ips:
         ev["origin"] = ", ".join(str(i) for i in list(ips)[:5])
-    for k in ("local", "package", "module", "files"):
-        if t.get(k):
-            ev[k] = t[k] if not isinstance(t[k], list) else ", ".join(str(x) for x in t[k][:5])
+    for k in EVIDENCE_KEYS:   # lo de un rootkit o del núcleo: puerto, programa BPF, gancho, marca del núcleo…
+        v = t.get(k)
+        if v not in (None, "", [], {}):
+            ev[k] = v if not isinstance(v, (list, tuple)) else ", ".join(str(x) for x in v[:8])
+    if t.get("at") and "date" not in ev:
+        ev["date"] = str(t["at"])[:20]
     return ev, [w for w in who if w and w != "root"]
 
 
@@ -223,7 +228,7 @@ def from_triage(found: list[dict], owners: _Owners) -> tuple[list[dict], dict[st
         if f.get("check") == "accounts" and f.get("sev") == "med":
             cert = "low"   # una llave cambiada hace poco es un hecho; que sea de un intruso, una sospecha
         items.append(_item(sec, str(f.get("sev") or "med"), f.get("detail") or "", f.get("why") or "", ev, cert,
-                           source=f"triage.{f.get('check')}", accounts=who))
+                           source=f"triage.{f.get('check')}", accounts=who, source_kind=str(f.get("kind") or "")))
     return items, notes
 
 
@@ -449,9 +454,29 @@ def ports(owners: _Owners, base: dict | None = None, rows: list[dict] | None = N
     return listing, items
 
 
-def accounts_part(accounts: list[dict]) -> tuple[dict, list[dict]]:
-    """(resumen del inventario, hallazgos: las cuentas con señales)."""
+def _said_by_triage(items: list[dict]) -> set[tuple[str, str]]:
+    """Lo que el triaje de cuentas ya dijo y no se cuenta dos veces: (fichero, «keys_recent») de una llave reciente,
+    (cuenta, «uid0_other») de una cuenta con uid 0 y (cuenta, «empty_password») de una contraseña vacía."""
+    out = set()
+    for it in items:
+        if it.get("source") != "triage.accounts":
+            continue
+        ev, kind = it["evidence"], it.get("source_kind")
+        f = str(ev.get("file") or "")
+        if f.endswith(("/authorized_keys", "/authorized_keys2")):
+            out.add((f, "keys_recent"))
+        elif kind == "uid0_account" and ev.get("account"):
+            out.add((ev["account"], "uid0_other"))
+        elif kind == "login_users" and ev.get("account"):
+            out.add((ev["account"], "empty_password"))
+    return out
+
+
+def accounts_part(accounts: list[dict], triage_items: list[dict] | None = None) -> tuple[dict, list[dict]]:
+    """(resumen del inventario, hallazgos: las cuentas con señales). Lo que el triaje ya dijo de la misma cuenta y el
+    mismo fichero (una llave reciente, uid 0, una contraseña vacía) no se repite aquí."""
     from arx.modules import users
+    said = _said_by_triage(triage_items or [])
     c = users.counts(accounts)
     notable = [a for a in accounts if a["level"] >= 3 or a["signals"]]
     summary = {"total": len(accounts), "by_level": {str(k): v for k, v in c.items()},
@@ -460,15 +485,20 @@ def accounts_part(accounts: list[dict]) -> tuple[dict, list[dict]]:
                             "signals": [s["text"] for s in a["signals"]]} for a in notable[:40]]}
     items = []
     for a in accounts:
-        own = [s for s in a["signals"] if s["code"] != "related"]
+        own = [s for s in a["signals"] if s["code"] != "related" and (a["name"], s["code"]) not in said
+               and (str((s.get("evidence") or {}).get("file")), s["code"]) not in said]
         if not own:
             continue
         strong = any(s["code"] in STRONG_SIGNALS for s in own)
         sev = "high" if a["level"] >= 3 and strong else "med"
+        ev = {"account": a["name"], "uid": a["uid"]}
+        for s in own:   # la evidencia de cada señal: el fichero, la huella, el origen, el grupo
+            for k, v in (s.get("evidence") or {}).items():
+                ev.setdefault({"file": "file", "fingerprint": "fingerprint", "origin": "origin",
+                               "group": "group"}.get(k, k), v)
         items.append(_item("accounts", sev, tr("account {name} ({level}): {signals}", name=a["name"],
                                                level=a["level_name"], signals="; ".join(s["text"] for s in own[:4])),
-                           a["because"], {"account": a["name"], "uid": a["uid"]},
-                           certainty="medium", source="users", accounts=[a["name"]]))
+                           a["because"], ev, certainty="medium", source="users", accounts=[a["name"]]))
     return summary, items
 
 
@@ -488,7 +518,10 @@ def build(moment: str = "request", ai: bool = False, cfg: dict | None = None, no
     items += loose
     for t in n:
         notes.setdefault("unpackaged", []).append(t)
-    listing, port_items = _guarded(lambda: ports(owners, base), ([], []))
+    listing, port_items = _guarded(lambda: ports(owners, base), None) or (None, [])
+    if listing is None or (not listing and not os.access("/proc/net/tcp", os.R_OK)):
+        notes.setdefault("ports", []).append("!" + tr("the listening ports could not be read"))
+        listing = []
     items += port_items
     related: dict[str, list[str]] = {}
     for it in items:
@@ -497,8 +530,12 @@ def build(moment: str = "request", ai: bool = False, cfg: dict | None = None, no
                 related.setdefault(a, []).append(it["title"])
     ctx = users.context(now=now, related=related, base=base)
     accounts = users.inventory(ctx)
-    acc_summary, acc_items = accounts_part(accounts)
+    acc_summary, acc_items = accounts_part(accounts, items)
     items += acc_items
+    for problem in ctx.get("problems") or []:   # nada se calla: lo que no se pudo leer entero, se dice
+        notes.setdefault("accounts", []).append("!" + problem)
+        items.append(_item("accounts", "high", problem, tr("an account Arx did not read is an account it cannot judge"),
+                           certainty="high", source="users"))
     if moment == "seal" and _is_root():
         users.seal_snapshot(accounts, now)
     rep = assemble(items, notes, listing, acc_summary, moment, base, now)
@@ -867,7 +904,10 @@ def to_pdf(md: str, title: str = "Arx") -> bytes:
     styles = {"h1": ("F2", 15), "h2": ("F2", 12), "p": ("F1", 9)}
     lines: list[tuple[str, str]] = []
     for raw in md.splitlines():
-        text = re.sub(r"\\([\\`*_\[\]<>|#])", r"\1", raw.replace("**", ""))
+        line = raw.replace("**", "")
+        if len(line) > 1 and line.startswith("*") and line.endswith("*") and not line.startswith("* "):
+            line = line[1:-1]   # la cursiva de una línea entera (la fecha y la versión)
+        text = re.sub(r"\\([\\`*_\[\]<>|#])", r"\1", line)
         if raw.startswith("# "):
             style, text = "h1", text[2:]
         elif raw.startswith("## "):
@@ -923,9 +963,25 @@ def _raw():
 
 
 def _write(path: str, data: bytes) -> None:
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(data)
+    """Un fichero nuevo (O_EXCL, 0600) en la misma carpeta y después rename: nunca se escribe dentro de uno que ya
+    existía (pudo crearlo otro, con otros permisos, para leer el informe) ni a través de un enlace."""
+    import secrets
+    folder = os.path.dirname(os.path.abspath(path)) or "."
+    tmp = os.path.join(folder, f".{os.path.basename(path)}.{secrets.token_hex(6)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def _ai_configured(cfg: dict | None = None) -> bool:
@@ -980,7 +1036,7 @@ def after_setup() -> None:
     print()
     try:
         print(tr("▸ Arx is reviewing this server (it changes nothing; it takes a minute)…"), flush=True)
-        emit(build(moment="setup"))
+        emit(build(moment="setup", ai=_ai_configured()))
     except Exception as e:  # noqa: BLE001 - la configuración ya está guardada: el informe se repite con arx report
         print(tr("   ⚠ The report could not finish ({e}). Repeat it with:  arx report", e=type(e).__name__))
 
@@ -992,7 +1048,7 @@ def after_seal() -> str | None:
         print(tr("The report with what Arx learned:  sudo arx report"))
         return None
     try:
-        rep = build(moment="seal")
+        rep = build(moment="seal", ai=_ai_configured())
     except Exception as e:  # noqa: BLE001
         print(tr("   ⚠ The report could not finish ({e}). Repeat it with:  arx report", e=type(e).__name__))
         return None
