@@ -78,6 +78,8 @@ sleep 5
 check "dpkg -i del paquete nuevo (rc=$RC)" [ "$RC" = 0 ]
 check "el gate nuevo fijó su backend en el conjunto ($(ls -d /sys/fs/bpf/arx-sec-* 2>/dev/null | tr '\n' ' '))" [ "$(pins)" -ge 1 ]
 check "y el servicio sigue sin ejecutar desde /dev/shm" denied
+echo "  revisión G1/G2 (mapas del gate y «ids»):"
+check "lo de los mapas del gate y «ids»" python3 "$DIR/rdonly_check.py"
 
 # 3. SIGKILL al gate
 acct protect unlock
@@ -93,6 +95,8 @@ for _ in $(seq 60); do systemctl is-active -q arx-gate && [ "$(pins)" -ge 1 ] &&
 sleep 20
 check "el gate vuelto lo fija otra vez" [ "$(pins)" -ge 1 ]
 check "y sigue negando" denied
+check "lo que el núcleo negó sin gate llegó al registro (G4)" \
+    grep -q -E "while the gate was not running|mientras el gate no corr" /var/lib/arx/gate_events.jsonl
 
 # 4. el gate no vuelve: el latido se apaga y deja de negar solo
 if [ "${GRACE:-0}" = 1 ]; then
@@ -109,7 +113,30 @@ if [ "${GRACE:-0}" = 1 ]; then
     for _ in $(seq 60); do systemctl is-active -q arx-gate && break; sleep 1; done
     sleep 25
     check "con el gate de vuelta, niega otra vez" denied
+    check "tras fijar tres veces sobre el mismo conjunto, «ids» no se acumula y se pudo fijar (G2)" \
+        python3 "$DIR/rdonly_check.py"
+    check "sin motivo de «no fijado» en el estado" python3 -c "import json, sys
+b = json.load(open('/var/lib/arx/gate_state.json')).get('backend') or {}
+sys.exit(0 if b.get('pinned') and not b.get('pin_why') and not b.get('beat_why') else 1)"
 fi
+
+# parar el gate con la ventana de una cuenta: lo fijado se va con él (el núcleo deja de negar al momento)
+acct protect unlock
+systemctl stop arx-gate; sleep 2
+check "parado con permiso ($(systemctl is-active arx-gate)): nada fijado" [ "$(pins)" = 0 ]
+check "y el servicio ejecuta al momento" runs
+# G5: un backend creado en un espacio de nombres de tiempo (+1000 s en el reloj monótono) niega igual
+CG=$(stat -c %i /sys/fs/cgroup/system.slice/imp-svc.service); rm -f /run/imp-timens.ready
+unshare --time --monotonic 1000 --fork python3 "$DIR/timens.py" "$CG" & TP=$!
+for _ in $(seq 40); do [ -f /run/imp-timens.ready ] && break; sleep 0.5; done
+check "con el reloj desplazado en su espacio de tiempo, el latido vale y niega (G5)" denied
+wait "$TP"; sleep 1
+check "y al soltarlo, deja de negar" runs
+systemctl start arx-gate
+for _ in $(seq 60); do systemctl is-active -q arx-gate && [ "$(pins)" -ge 1 ] && break; sleep 1; done
+sleep 20
+check "arrancado otra vez: fijado y negando" bash -c '[ "$(ls /sys/fs/bpf/arx-sec-*/g_link 2>/dev/null | wc -l)" -ge 1 ]'
+check "y niega" denied
 
 # 5. salidas legítimas
 if [ "$FINAL" = off ]; then

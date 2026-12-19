@@ -61,7 +61,9 @@ LOG_SIZE = 1 << 20
 # latido durante este plazo (el gate no vuelve: Arx quitado a la fuerza, un fallo que se repite) deja de negar
 GATE_GRACE_S = 300
 GATE_GRACE_NS = GATE_GRACE_S * 1_000_000_000
-GATE_PINS = ("g_link", "g_protect", "g_denied", "g_zones", "g_hb")
+# Solo lo que alguien abre por ruta: el enlace (mantiene vivo el programa y sus mapas) y lo negado (el gate siguiente lo
+# lee antes de quitarlo). La política y el latido no se fijan: sin ruta, solo se llega por id, y eso lo niega modguard
+GATE_PINS = ("g_link", "g_denied")
 
 
 # ── BTF ──────────────────────────────────────────────────────────────────────
@@ -587,12 +589,15 @@ class Enforcer:
             self.off = offsets(BTF(f.read()))
         if self.off is None:
             raise BpfError(0, tr("this kernel's BTF lacks what the program needs"))
-        self.protect_fd = map_create(8, 4, MAX_PROTECT, b"arx_protect")
+        # revisión de gatepin (G1): el programa solo LEE la política y el latido: BPF_F_RDONLY_PROG, como los mapas del
+        # conjunto (c0dbcc0: un programa BPF escribía a través de un descriptor de solo lectura). `denied` lo escribe
+        self.protect_fd = map_create(8, 4, MAX_PROTECT, b"arx_protect", flags=BPF_F_RDONLY_PROG)
         self.denied_fd = map_create(8, 16, MAX_DENIED, b"arx_denied")
-        self.zones_fd = map_create(4, 4, MAX_ZONES, b"arx_zones")
+        self.zones_fd = map_create(4, 4, MAX_ZONES, b"arx_zones", flags=BPF_F_RDONLY_PROG)
         self.hb_fd = -1
+        self.mono_offset_ns = timens_monotonic_offset_ns()
         try:
-            self.hb_fd = map_create(4, 8, 1, b"arx_gate_hb", BPF_MAP_TYPE_ARRAY)
+            self.hb_fd = map_create(4, 8, 1, b"arx_gate_hb", BPF_MAP_TYPE_ARRAY, flags=BPF_F_RDONLY_PROG)
             self.beat()
             self.prog_fd, self.log = prog_load(program(self.off, self.protect_fd, self.denied_fd, self.zones_fd,
                                                        self.hb_fd), self.off["hook"])
@@ -640,26 +645,31 @@ class Enforcer:
         return out
 
     def beat(self) -> None:
-        """El latido del gate (CLOCK_MONOTONIC, el reloj de bpf_ktime_get_ns): lo llama el gate cada segundo."""
+        """El latido del gate, en el reloj de bpf_ktime_get_ns (CLOCK_MONOTONIC del espacio de tiempo inicial: dentro de
+        un espacio de nombres de tiempo se le quita su desplazamiento, G5). Lo llama el gate cada segundo; lanza si no
+        se pudo escribir (el gate lo dice y lo reintenta)."""
         if self.hb_fd >= 0:
-            map_update(self.hb_fd, struct.pack("<I", 0), struct.pack("<Q", time.monotonic_ns()))
+            now = time.monotonic_ns() - self.mono_offset_ns
+            map_update(self.hb_fd, struct.pack("<I", 0), struct.pack("<Q", now))
 
-    def pin_into(self, path: str) -> dict:
-        """0.1.2 (gatepin): fija enlace y mapas dentro del conjunto protegido de la autoprotección. Lo que protege ese
-        conjunto lo protege a él: nadie más que el gate o el guardián registrados lo quita, lo mueve, desmonta bpffs ni
-        pide sus mapas para escribir (sus ids, devueltos aquí, van a «ids» del conjunto). Muerto el gate, el núcleo
-        sigue negando mientras dure el plazo del latido; el gate siguiente lo sustituye por el suyo."""
+    def gate_ids(self) -> dict:
+        """Los ids de lo que se fija (para «ids» del conjunto ANTES de fijarlo: G3)."""
+        return {"g_denied": map_info(self.denied_fd)["id"]}
+
+    def pin_into(self, path: str) -> None:
+        """0.1.2 (gatepin): fija el enlace (y lo negado) dentro del conjunto protegido de la autoprotección. Lo que
+        protege ese conjunto lo protege a él: nadie más que el gate o el guardián registrados lo quita, lo mueve ni
+        desmonta bpffs; lo negado, solo para leer (sus ids van antes a «ids»: gate_ids). Muerto el gate, el núcleo sigue
+        negando mientras dure el plazo del latido; el gate siguiente lee lo negado y lo sustituye por lo suyo."""
         done = []
         try:
-            for name, fd in zip(GATE_PINS, (self.link_fd, self.protect_fd, self.denied_fd, self.zones_fd, self.hb_fd)):
+            for name, fd in zip(GATE_PINS, (self.link_fd, self.denied_fd)):
                 obj_pin(fd, os.path.join(path, name))
                 done.append(name)
         except BaseException:
             drop_gate_pins(path, done)
             raise
         self.pinned = path
-        return {name: map_info(fd)["id"] for name, fd in zip(GATE_PINS[1:], (self.protect_fd, self.denied_fd,
-                                                                               self.zones_fd, self.hb_fd))}
 
     def unpin(self) -> None:
         """Quita lo fijado (el gate deja de decidir en el núcleo: modo observar, otro backend, permisos por ruta)."""
@@ -1508,6 +1518,35 @@ def file_key(kdev: int, ino: int) -> bytes:
     return struct.pack("<QII", int(ino), int(kdev) & 0xFFFFFFFF, 0)
 
 
+def timens_monotonic_offset_ns(path: str = "/proc/self/timens_offsets") -> int:
+    """El desplazamiento de CLOCK_MONOTONIC de este espacio de nombres de tiempo (0 en el inicial o sin timens)."""
+    try:
+        with open(path) as f:
+            for line in f:
+                p = line.split()
+                if len(p) == 3 and p[0] in ("monotonic", "1"):
+                    return int(p[1]) * 1_000_000_000 + int(p[2])
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+def stale_denials(path: str) -> tuple[list[dict], int | None]:
+    """Lo que negó el núcleo con el backend que fijó otro gate (lo lee el gate siguiente antes de quitarlo: G4):
+    ([{cgroup, n, ino}], id del mapa). Solo lectura; ([], None) si no hay o no se pudo abrir."""
+    try:
+        fd = obj_get(os.path.join(path, "g_denied"), BPF_F_RDONLY)
+    except OSError:
+        return [], None
+    try:
+        mid = map_info(fd)["id"]
+        out = [{"cgroup": struct.unpack("<Q", k)[0], "n": struct.unpack("<QQ", v)[0],
+                "ino": struct.unpack("<QQ", v)[1]} for k, v in map_items(fd, 8, 16).items()]
+        return out, mid
+    finally:
+        os.close(fd)
+
+
 def drop_gate_pins(path: str, names=GATE_PINS) -> None:
     """0.1.2 (gatepin): quita del conjunto lo fijado del gate (lo de un gate anterior, o el propio al dejar el núcleo).
     Solo lo deja el núcleo al gate registrado o con el conjunto vacante."""
@@ -1616,10 +1655,33 @@ class SecretGuard:
 
     def guard_ids(self, ids: dict) -> None:
         """0.1.2 (gatepin): mapas de fuera del conjunto fijados en él (los del gate): solo el registrado los pide para
-        escribir (sec_map_program mira «ids»)."""
-        for name, mid in ids.items():
-            map_update(self.fds["ids"], struct.pack("<I", int(mid)), struct.pack("<I", 1))
-            self.ids[name] = int(mid)
+        escribir (sec_map_program mira «ids»). Si uno no entra, se deshace lo que entró y lanza."""
+        done = []
+        try:
+            for name, mid in ids.items():
+                map_update(self.fds["ids"], struct.pack("<I", int(mid)), struct.pack("<I", 1))
+                done.append(name)
+                self.ids[name] = int(mid)
+        except BaseException:
+            for name in done:
+                map_delete(self.fds["ids"], struct.pack("<I", int(ids[name])))
+                self.ids.pop(name, None)
+            raise
+
+    def prune_ids(self, keep=()) -> int:
+        """Revisión de gatepin (G2): fuera de «ids» todo lo que no es del conjunto ni está en `keep` (lo del backend
+        de ahora): los de backends anteriores, de este gate o de otro, no se acumulan hasta llenarlo. Cuántos quitó."""
+        own = {int(v) for k, v in self.ids.items() if k in SEC_MAPS}
+        want = own | {int(x) for x in keep}
+        gone = 0
+        for k in list(map_items(self.fds["ids"], 4, 4, MAX_IDS)):
+            mid = struct.unpack("<I", k)[0]
+            if mid not in want:
+                map_delete(self.fds["ids"], k)
+                gone += 1
+        for name in [n for n, v in self.ids.items() if n not in SEC_MAPS and int(v) not in want]:
+            self.ids.pop(name, None)
+        return gone
 
     def set_who(self, entries) -> None:
         """Exactamente esos registrados: {(tgid, rol, comienzo en ticks)}."""

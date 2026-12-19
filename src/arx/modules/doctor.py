@@ -959,6 +959,29 @@ def check_tpm(c: dict) -> dict:
                                 "monotonic counter") + extra)
 
 
+def check_gate_pin(c: dict) -> dict:
+    """0.1.2 (gatepin): con el backend bpf-lsm en el núcleo y la autoprotección, el backend queda fijado en su conjunto
+    (sigue negando si el gate muere) y el gate escribe su latido. Si no pudo fijarlo o no escribe el latido, se dice."""
+    from arx.modules import gate
+    st = config.read_json(gate._state_path(), {}) or {}
+    b = st.get("backend") or {}
+    if not b.get("kernel"):
+        return _check("gate_pin", OK, tr("the gate does not decide in the kernel here (bpf-lsm backend off)"))
+    problems = []
+    if b.get("pin_why"):
+        problems.append(tr("not pinned in the self-protection set: {why}", why=str(b["pin_why"])[:160]))
+    if b.get("beat_why"):
+        problems.append(tr("heartbeat not written: {why}", why=str(b["beat_why"])[:160]))
+    if problems:
+        return _check("gate_pin", WARN, "; ".join(problems),
+                      tr("if the gate dies the kernel stops denying at once (or soon): look at  arx gate status  and "
+                         "journalctl -u arx-gate"))
+    if b.get("pinned"):
+        return _check("gate_pin", OK, tr("bpf-lsm backend pinned in the self-protection set (heartbeat {s} s)",
+                                         s=gate.GRACE_S()))
+    return _check("gate_pin", OK, tr("bpf-lsm backend lives with the gate (self-protection off or not pinned yet)"))
+
+
 def check_log_anchor(c: dict) -> dict:
     """0.1.2 · lim-confianza (L3-2): la pública del sello del registro está fuera del servidor desde el principio."""
     from arx.modules import extanchor
@@ -1072,7 +1095,7 @@ def check_dns_boot(c: dict) -> dict:
     return _check("dns_boot", OK, " · ".join(parts))
 
 
-CHECKS = (("version", check_version), ("service", check_service), ("exec_watch", check_exec_watch),
+CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", check_gate_pin), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),

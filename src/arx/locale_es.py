@@ -9070,6 +9070,30 @@ ES = {
         "enlace que ya no es el suyo: {h}",
     "the credential canary was not refused":
         "el canario de credenciales no se negó",
+    " · denied in the kernel while the gate was not running":
+        " · negado en el núcleo mientras el gate no corría",
+    "▸ gate: the kernel heartbeat is written again":
+        "▸ gate: el latido del núcleo se vuelve a escribir",
+    "⚠ gate: the kernel heartbeat could not be written ({e}); retrying every second. If it keeps failing, the kernel stops denying in {s} s":
+        "⚠ gate: no se pudo escribir el latido del núcleo ({e}); se reintenta cada segundo. Si sigue fallando, el núcleo deja de negar en {s} s",
+    "  pinned         in the self-protection set: if the gate dies, the kernel keeps denying for up to {s} s":
+        "  fijado         en el conjunto de la autoprotección: si el gate muere, el núcleo sigue negando hasta {s} s",
+    "  pinned         no: {why}":
+        "  fijado         no: {why}",
+    "  heartbeat      not written: {why}":
+        "  latido         sin escribir: {why}",
+    "the gate does not decide in the kernel here (bpf-lsm backend off)":
+        "el gate no decide en el núcleo aquí (backend bpf-lsm apagado)",
+    "not pinned in the self-protection set: {why}":
+        "sin fijar en el conjunto de la autoprotección: {why}",
+    "heartbeat not written: {why}":
+        "latido sin escribir: {why}",
+    "if the gate dies the kernel stops denying at once (or soon): look at  arx gate status  and journalctl -u arx-gate":
+        "si el gate muere, el núcleo deja de negar al momento (o enseguida): mira  arx gate status  y journalctl -u arx-gate",
+    "bpf-lsm backend pinned in the self-protection set (heartbeat {s} s)":
+        "backend bpf-lsm fijado en el conjunto de la autoprotección (latido de {s} s)",
+    "bpf-lsm backend lives with the gate (self-protection off or not pinned yet)":
+        "el backend bpf-lsm vive con el gate (autoprotección apagada o aún sin fijar)",
     "the kernel shield is incomplete: {parts}":
         "el escudo del núcleo está incompleto: {parts}",
     "what did not load or no longer answers leaves that limit open again on this server":
