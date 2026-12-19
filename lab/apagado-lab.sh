@@ -504,13 +504,15 @@ sleep 1
 systemctl cancel
 sleep 60
 { systemctl is-active arx; test -e /run/arxlab-once && echo fallo-una-vez || echo sin-fallo; } > /var/lib/arxlab-once.txt
+# sin la dependencia del lab antes del reinicio siguiente (tras la cancelación ssh no vuelve: se quita desde aquí), para
+# que en ese arranque arx.service arranque como siempre
+rm -f /etc/systemd/system/arx.service.d/99-arxlab-once.conf /etc/systemd/system/arxlab-dep.service
+systemctl daemon-reload
 sync
 SH
 vsh "chmod 755 /var/lib/arxlab-once.sh; rm -f /var/lib/arxlab-once.txt; \
   systemd-run --unit=arxlab-once -p DefaultDependencies=no --collect /bin/sh /var/lib/arxlab-once.sh" >/dev/null 2>&1
 sleep 75
-# sin la dependencia del lab antes de reiniciar: en el arranque siguiente arx.service arranca como siempre
-vsh "rm -f /etc/systemd/system/arx.service.d/99-arxlab-once.conf /etc/systemd/system/arxlab-dep.service; systemctl daemon-reload"
 limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1
 within 180 running || true
 ONCE=$(vsh "cat /var/lib/arxlab-once.txt 2>/dev/null" | tr '\n' ' ')
