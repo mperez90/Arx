@@ -159,7 +159,7 @@ def _malware_place(path: str) -> bool:
     for p in parts[:-1]:
         cur += "/" + p
         try:
-            st = os.lstat(cur)
+            st = os.stat(cur)   # el directorio de verdad: un enlace (/bin → usr/bin) siempre dice 0777
         except OSError:
             return False
         if st.st_mode & 0o002 and not st.st_mode & 0o1000:

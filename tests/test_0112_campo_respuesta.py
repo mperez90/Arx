@@ -295,6 +295,19 @@ class NeverProposeTheIntrusionAsNormal(Isolated):
     def ids(self, now=None):
         return {p["id"] for p in proposals._repeat_proposals(now or datetime(2026, 12, 19, 21, tzinfo=timezone.utc))}
 
+    def test_a_link_in_the_path_is_judged_by_its_target(self):
+        """/bin → usr/bin en Ubuntu: un enlace simbólico siempre tiene modo 0777, el directorio al que apunta no."""
+        self.patch(proposals, "_MALWARE_PLACES", ())   # el directorio temporal puede estar bajo /tmp: aquí no cuenta
+        real = os.path.join(self.tmp, "real")
+        os.makedirs(real)
+        os.chmod(real, 0o755)
+        os.symlink(real, os.path.join(self.tmp, "link"))
+        self.assertFalse(proposals._malware_place(os.path.join(self.tmp, "link", "tool")))
+        os.chmod(real, 0o777)
+        self.assertTrue(proposals._malware_place(os.path.join(self.tmp, "link", "tool")))
+        os.chmod(real, 0o1777)   # con el bit pegajoso (lo de /tmp), cada uno solo toca lo suyo
+        self.assertFalse(proposals._malware_place(os.path.join(self.tmp, "link", "tool")))
+
     def test_the_decoy_list_is_retired_and_what_is_normal_stays(self):
         st = {f"m{i}": _entry(item) for i, item in enumerate(self.MALWARE)}
         st["unit"] = _entry("user@34.service", kind="services")
@@ -333,7 +346,7 @@ class NeverProposeTheIntrusionAsNormal(Isolated):
 
     def test_what_arrived_high_what_arx_acted_on_or_what_is_gone_is_never_proposed(self):
         st = {"high": _entry("/bin/sh", sev="high"), "acted": _entry("/bin/sh", blocked_before=True),
-              "gone": _entry("/opt/arx-prueba-que-no-existe/bin/x"), "pend": _entry("/bin/sh"),
+              "gone": _entry("/usr/lib/arx-prueba-que-no-existe/x"), "pend": _entry("/bin/sh"),
               "q": _entry("/srv/app/bin/tool"), "grave": _entry("/bin/sh")}
         response._save_findings(st)
         response._save_pending([{"id": "p1", "fp": "pend", "kind": "executables", "detail": "x"}])
