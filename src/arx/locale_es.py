@@ -9070,6 +9070,16 @@ ES = {
         "enlace que ya no es el suyo: {h}",
     "the credential canary was not refused":
         "el canario de credenciales no se negó",
+    "not checked: the gate does not answer (see the service check)":
+        "sin comprobar: el gate no contesta (mira la comprobación del servicio)",
+    "kernel shield not active: {why}":
+        "escudo del núcleo sin activar: {why}",
+    "the gate did not load it":
+        "el gate no lo cargó",
+    "{n} programs loaded":
+        "{n} programas cargados",
+    "what did not load leaves that limit open on this server; send this report (arx doctor --json) and look at: sudo arx protect modules status":
+        "lo que no cargó deja ese límite abierto en este servidor; manda este informe (arx doctor --json) y mira: sudo arx protect modules status",
     "the kernel shield is incomplete: {parts}":
         "el escudo del núcleo está incompleto: {parts}",
     "what did not load or no longer answers leaves that limit open again on this server":
