@@ -134,8 +134,8 @@ def maybe_start(gate: bool = False) -> bool:
     except OSError:
         pass
     _running.set()
-    threading.Thread(target=_run, args=(int(req["seconds"]),), kwargs={"gate": gate, "memory": bool(req.get("memory"))},
-                     name="arx-profile", daemon=True).start()
+    kwargs = {"gate": gate, **({"memory": True} if req.get("memory") else {})}
+    threading.Thread(target=_run, args=(int(req["seconds"]),), kwargs=kwargs, name="arx-profile", daemon=True).start()
     return True
 
 

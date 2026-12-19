@@ -2859,7 +2859,7 @@ def _memwatch_start(cfg: dict) -> bool:
             try:
                 act = vitals.check_memory()
             except Exception as _err:  # noqa: BLE001 - un fallo al leer el cgroup no tumba nada
-                vitals.swallowed("guard._memwatch", _err)
+                vitals.swallowed("guard._memwatch_start.loop", _err)
                 continue
             if act:
                 _memory_restart(cfg, act)

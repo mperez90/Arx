@@ -215,6 +215,7 @@ _ENTRIES = (
     StateFile("logchain.sign", "logchain", shape="bin"),
     StateFile("maintainers.pinned", "selfprotect", shape="bin"),
     StateFile("maturation-hwm.json", "baseline", run_overlay=True),
+    StateFile("memory-restarts.json", "vitals"),   # campo 0.1.2rc3 (H1): reinicios por memoria (sobreviven al reinicio)
     StateFile("mode.json", "telegram"),
     StateFile("modguard.json", "modguard"),
     StateFile("net_strikes.json", "response", locked=True, run_overlay=True),
