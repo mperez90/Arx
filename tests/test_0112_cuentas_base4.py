@@ -161,7 +161,7 @@ class W1TheBodyOnlyAfterThePass(_Raw):
         with mock.patch.object(selfprotect, "_own_limit", lambda name: 512 * mib if name == "memory.max" else None):
             n = selfprotect.heavy_max()
         self.assertLessEqual(selfprotect.BASE_MIB + selfprotect.BODY_MIB * selfprotect.BODIES_MAX +
-                             n * selfprotect.SCRYPT_MIB, 512)
+                             selfprotect.WATCH_MIB + n * selfprotect.SCRYPT_MIB, 512)
 
 
 class W1UnderLoad(_Gate):

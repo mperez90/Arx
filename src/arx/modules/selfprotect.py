@@ -67,6 +67,12 @@ BODY_MAX = 16 << 20
 BODY_MIB = 64
 BODIES_MAX = 1
 NUMBER_CHARS_MAX = 64      # las cifras de un número en una petición (un entero enorme retiene el GIL al leerlo)
+BODY_SLOT_WAIT_S = 2.0     # lo que se espera el hueco de un cuerpo antes de contestar «busy» (menos que el cliente)
+# lo más que el gate lee de cada fichero vigilado y lo que puede ocupar en memoria una vez leído (WATCH_MIB, que
+# heavy_max también descuenta): Arx nunca los escribe tan grandes. Lo que no cabe no se lee: es un aviso crítico
+WATCH_CAPS = {"accounts.json": 4 << 20, "secrets.json": 1 << 20, "config.json": 512 << 10, "remote.json": 512 << 10,
+              "mode.json": 64 << 10, "pause.json": 64 << 10}
+WATCH_MIB = 64
 REQUEST_DEADLINE_S = 5.0     # lo que puede tardar en llegar una petición entera
 STALE_GUARD_S = 14 * 60
 PKG_TOOLS = ("dpkg", "rpm", "dnf", "dnf-3", "dnf5", "yum", "microdnf", "apt", "apt-get", "unattended-upgr",
@@ -132,14 +138,76 @@ def _watch_sig(key: str) -> tuple:
 
 
 def read_watched(key: str) -> dict | None:
-    """Lo que decide de ese fichero, o None si no está (o está vacío): el modo, la pausa o la configuración entera."""
+    """Lo que decide de ese fichero, o None si no está (o está vacío): el modo, la pausa o la configuración entera.
+    {"too_large": tamaño} si pasa de lo que el gate lee (WATCH_CAPS, WATCH_MIB)."""
     if key in SERVICE_ONLY:   # C2: su huella (el sello y las llaves pueden ser grandes; lo que importa es si cambió)
+        h, size = hashlib.sha256(), 0
         try:
-            data = _watched_path(key).read_bytes()
+            with open(_watched_path(key), "rb") as f:
+                for chunk in iter(lambda: f.read(1 << 20), b""):
+                    h.update(chunk)
+                    size += len(chunk)
         except OSError:
             return None
-        return {"sha256": hashlib.sha256(data).hexdigest()} if data else None
-    return _project(key, config.read_json(_watched_path(key), {}))
+        return {"sha256": h.hexdigest()} if size else None
+    try:
+        return _project(key, read_capped(_watched_path(key)))
+    except TooLarge as e:
+        return {"too_large": e.size}
+
+
+class TooLarge(Exception):
+    """Un fichero vigilado más grande de lo que el gate lee (WATCH_CAPS) o de lo que ocuparía (WATCH_MIB)."""
+
+    def __init__(self, size: int):
+        super().__init__(size)
+        self.size = size
+
+
+def read_capped(path):
+    """Un fichero vigilado, como config.read_json pero sin pasar de WATCH_CAPS al leerlo ni de WATCH_MIB una vez leído
+    (TooLarge, sin leer el resto). Ausente, ilegible o que no es JSON: {}."""
+    path = Path(path)
+    cap = WATCH_CAPS.get(path.name, REQUEST_MAX)
+    raw, size = None, None
+    if config._overlay:
+        raw = config._overlaid(path)
+    if raw is None and not config._degrade[0] and config._run_has_overlays():
+        raw = config._run_overlaid(path)
+    if raw is None:
+        try:
+            with open(path, "rb") as f:
+                raw = f.read(cap + 1)
+                if len(raw) > cap:
+                    size = os.fstat(f.fileno()).st_size
+        except OSError:
+            return {}
+    if size is not None or len(raw) > cap or _body_mib(raw) > WATCH_MIB:
+        raise TooLarge(size or len(raw))
+    if not raw:
+        return {}
+    try:
+        return loads_request(raw.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return {}
+
+
+DIFFER_NAME = re.compile(r"[a-z0-9._-]{1,32}")
+
+
+def _names(items) -> list[str]:
+    """De lo que manda una orden para un aviso (qué cuentas o equipos cambiaron), solo lo que puede ser un nombre de
+    cuenta, un id de equipo o una clave del fichero; lo demás, «?». Como mucho doce."""
+    out = []
+    for x in items[:12] if isinstance(items, list) else []:
+        name = x if isinstance(x, str) and DIFFER_NAME.fullmatch(x) else "?"
+        if name not in out:
+            out.append(name)
+    return out
+
+
+def _too_large(cur) -> bool:
+    return isinstance(cur, dict) and "too_large" in cur
 
 
 def _read_raw(key: str) -> bytes | None:
@@ -207,6 +275,8 @@ def _remote_hardens(prev: dict | None, cur: dict | None) -> bool:
     rompecristales, no (eso lo tiene que anunciar alguien con cuenta)."""
     if cur is None:
         return True
+    if _too_large(cur):
+        return False
     prev = prev or {"devices": {}}
     for i, d in (cur.get("devices") or {}).items():
         old = (prev.get("devices") or {}).get(i)
@@ -228,7 +298,7 @@ def _remote_differ(prev: dict | None, cur: dict | None) -> list[str]:
 def _hardens_state(key: str, cur: dict | None) -> bool:
     """¿Lo que hay ahora solo endurece? Sin fichero no hay pausa ni modo «observar»; «proteger» endurece. Borrar el sello
     de los paquetes, sus llaves o la hora de confianza NO endurece nada (C2)."""
-    if key in SERVICE_ONLY:
+    if key in SERVICE_ONLY or _too_large(cur):
         return False
     if cur is None:
         return True
@@ -1172,7 +1242,7 @@ def heavy_max() -> int:
     limit = _own_limit("memory.max")
     if limit is None:
         return Keeper.HEAVY_MAX
-    return max(1, min(Keeper.HEAVY_MAX, (limit // (1024 * 1024) - BASE_MIB - BODY_MIB) // SCRYPT_MIB))
+    return max(1, min(Keeper.HEAVY_MAX, (limit // (1024 * 1024) - BASE_MIB - BODY_MIB - WATCH_MIB) // SCRYPT_MIB))
 
 
 class _nolock:
@@ -3108,7 +3178,7 @@ class Keeper:
         if "body" in req:
             why = self._body_why(req, pid)
             if why is None:
-                slot = self.bodies.acquire(timeout=max(0.0, until - time.monotonic()))
+                slot = self.bodies.acquire(timeout=max(0.0, min(BODY_SLOT_WAIT_S, until - time.monotonic())))
                 why = None if slot else "busy"
             if why is None:
                 content, why = self._read_body(c, req["body"], rest, until)
@@ -3154,10 +3224,12 @@ class Keeper:
             return None, "body"
         raw = bytes(data)
         del data
+        if not raw.isascii():
+            return None, "body"   # el cliente lo manda siempre en ASCII (json.dumps escapa lo demás)
         if _body_mib(raw) > BODY_MIB:
             return None, "big"
         try:
-            return loads_request(raw.decode("utf-8", "replace")), None
+            return loads_request(raw.decode("ascii")), None
         except (ValueError, RecursionError):
             return None, "body"
 
@@ -3772,7 +3844,7 @@ class Keeper:
             seen = self._under_lock = {}
         if not 0 <= now - seen.get(key, 0.0) < CHANGED_UNDER_LOCK_EVERY_S:
             seen[key] = now
-            what = [str(x)[:60] for x in differ[:12]] if isinstance(differ, list) and differ else [f"{key}.json"]
+            what = _names(differ) or [f"{key}.json"]
             self._event("self_state_tampered", file=key, what=what, under_lock=True)
 
     def _tell_tampered(self, key: str, cur, what: list) -> None:
@@ -3913,6 +3985,8 @@ class Keeper:
         if key not in ("config", "mode", "pause", "remote"):
             return {"ok": False, "why": "file"}
         cur = read_watched(key)
+        if _too_large(cur):
+            return {"ok": True, "same": False, "accounts": bool(self.accts.get("accounts"))}
         if key == "remote":
             return {"ok": True, "same": cur == self.files.get(key) or _remote_hardens(self.files.get(key), cur),
                     "accounts": bool(self.accts.get("accounts"))}
@@ -4055,8 +4129,16 @@ class Keeper:
             if sig == w["sig"] and not w["since"]:
                 continue
             w["sig"] = sig
+            big = None
             if key == "accounts":
-                cur = accounts.snapshot(held=self._held())
+                try:
+                    cur = accounts.snapshot(held=self._held(), data=read_capped(config.config_dir() / "accounts.json"),
+                                            secrets_data=read_capped(config.secrets_path()))
+                except TooLarge as e:
+                    big = e.size
+            if key == "accounts" and big is not None:
+                cur, same, what = {"too_large": big}, False, []
+            elif key == "accounts":
                 same = cur == self.accts
                 what = sorted(n for n in set(cur["accounts"]) | set(self.accts.get("accounts") or {})
                               if cur["accounts"].get(n) != (self.accts.get("accounts") or {}).get(n)
@@ -4066,7 +4148,9 @@ class Keeper:
                 cur = read_watched(key)
                 same = cur == self.files.get(key)
                 what = []
-                if not same and key == "config":
+                if _too_large(cur):
+                    big = cur["too_large"]
+                elif not same and key == "config":
                     what = config_suspicious(self.files.get(key), cur)
                     if not what:                      # solo endurece, o es contabilidad: se adopta sin más
                         self.files[key], same = cur, True
@@ -4088,7 +4172,8 @@ class Keeper:
             digest = hashlib.sha256(json.dumps(cur, sort_keys=True, default=str).encode()).hexdigest()
             if w["told"] != digest:
                 w["told"] = digest
-                self._event("self_state_tampered", file=key, what=[str(x)[:60] for x in what[:12]])
+                self._event("self_state_tampered", file=key, what=[str(x)[:60] for x in what[:12]],
+                            **({"too_large": big} if big is not None else {}))
 
     def _accounts_status(self) -> dict | None:
         """Quién administra en los mapas del núcleo (gatefix): cuántas cuentas, y cuántas dijo el guardián."""
@@ -4492,9 +4577,10 @@ def loads_request(text: str):
 
 
 def _body_mib(raw: bytes) -> float:
-    """Lo que ocupará en memoria, como mucho, un cuerpo una vez parseado: sus bytes, su texto y cada valor."""
+    """Lo que ocupará en memoria, como mucho, un JSON una vez parseado: sus bytes, su texto, sus cadenas, cada valor y
+    1 MiB de margen. En ASCII cada carácter es un byte en el texto y en las cadenas; si no, hasta cuatro en cada uno."""
     values = raw.count(b",") + raw.count(b":") + raw.count(b"[") + raw.count(b"{") + 1
-    return (3 * len(raw) + 96 * values) / (1 << 20)
+    return ((3 if raw.isascii() else 10) * len(raw) + 96 * values) / (1 << 20) + 1.0
 
 
 def _line(s: socket.socket, limit: int) -> dict:
@@ -4514,8 +4600,10 @@ def exchange(s: socket.socket, req: dict, limit: int = 8192) -> dict:
         s.sendall((json.dumps(req) + "\n").encode())
         return _line(s, limit)
     body = json.dumps(req["content"]).encode()
-    head = {**{k: v for k, v in req.items() if k != "content"}, "body": len(body)}
-    s.sendall((json.dumps(head) + "\n").encode())
+    head = (json.dumps({**{k: v for k, v in req.items() if k != "content"}, "body": len(body)}) + "\n").encode()
+    if len(head) > REQUEST_SMALL:
+        return {"ok": False, "why": "head"}   # no cabe en lo que el gate lee de una cabecera: no se manda
+    s.sendall(head)
     reply = _line(s, limit)
     if reply == {"send": True}:
         s.sendall(body)
@@ -5328,7 +5416,11 @@ def findings(events: list[dict]) -> list[dict]:
                      "gate-auth.json": tr("the gate state (gate-auth.json)")}
             what = ", ".join(str(x) for x in e.get("what") or []) or "—"
             out.append({"sev": "crit", "kind": "self_tamper",
-                        "detail": tr("{file} was rewritten while an Arx command was changing it ({what}), and no Arx "
+                        "detail": tr("{file} is much larger than anything Arx writes there ({size}): self-protection "
+                                     "did not read it and keeps what it holds", file=names.get(e.get("file"), "?"),
+                                     size=f"{_int(e.get('too_large')) / (1 << 20):.1f} MiB")
+                        if e.get("too_large") else
+                        tr("{file} was rewritten while an Arx command was changing it ({what}), and no Arx "
                                      "process explains it: self-protection decided with what the command had read",
                                      file=names.get(e.get("file"), "?"), what=what)
                         if e.get("under_lock") else
@@ -5727,7 +5819,8 @@ def _revert_left(plan: dict) -> list[str]:
     left = []
     grant = accounts._GATE.get("grant")
     if plan["accounts"] is not None:
-        r = ask_gate({"op": "base", "file": "accounts", "grant": grant, "content": accounts.load()}, timeout=5.0) or {}
+        r = ask_gate({"op": "base", "file": "accounts", "grant": grant,
+                      "content": accounts.base_view("accounts", accounts.load())}, timeout=5.0) or {}
         if r.get("why") == "grant":
             return ["?"]
         if not r.get("same"):

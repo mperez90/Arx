@@ -128,18 +128,48 @@ def _base_path(key: str):
     return _path() if key == "accounts" else config.config_dir() / "remote.json"
 
 
+def base_view(key: str, d) -> dict:
+    """Lo que el gate compara de accounts.json o remote.json (X1): de cada cuenta, sus campos de la foto, y lo que decide
+    del documento; de cada equipo, sus REMOTE_FIELDS. Es lo que viaja con el aval y el anuncio, nunca el fichero."""
+    d = d if isinstance(d, dict) else {}
+    if key == "accounts":
+        box = d.get("accounts") if isinstance(d.get("accounts"), dict) else {}
+        return {"accounts": {n: _photo_of(a) for n, a in box.items() if isinstance(a, dict)},
+                **{k: d[k] for k in DOC_FIELDS if d.get(k)}}
+    from arx.modules import selfprotect
+    return selfprotect._project("remote", d) or {"devices": {}}
+
+
+DIFFER_MAX = 12
+
+
 def _differ(key: str, read: dict, now: bytes | None) -> list[str]:
-    """Qué entradas (cuentas o equipos, y lo demás del fichero) difieren entre lo que la orden leyó y lo que hay ahora."""
+    """Qué cuentas o equipos (y qué de lo que decide el documento) difieren entre lo que la orden leyó y lo que hay
+    ahora: como mucho DIFFER_MAX nombres, de 60 caracteres como mucho cada uno."""
     try:
         cur = config._parse(now) if now is not None else {}
     except ValueError:
         return []
-    cur = cur if isinstance(cur, dict) else {}
+    a, b = base_view(key, read), base_view(key, cur)
     box = "accounts" if key == "accounts" else "devices"
-    a, b = read.get(box) or {}, cur.get(box) or {}
-    a, b = (a if isinstance(a, dict) else {}), (b if isinstance(b, dict) else {})
-    out = sorted(str(n) for n in set(a) | set(b) if a.get(n) != b.get(n))
-    return (out + sorted(str(k) for k in set(read) | set(cur) if k != box and read.get(k) != cur.get(k)))[:12]
+    out = sorted(str(n)[:60] for n in set(a[box]) | set(b[box]) if a[box].get(n) != b[box].get(n))
+    out += [k for k in DOC_FIELDS if key == "accounts" and a.get(k) != b.get(k)]
+    return out[:DIFFER_MAX]
+
+
+def _gate_refusal(r: dict | None) -> str:
+    """Por qué el gate no avaló, en palabras de la orden."""
+    why = (r or {}).get("why")
+    if why == "grant":
+        return tr("Arx's gate no longer recognizes this command's pass (it expired): nothing was written. Run it again")
+    if why == "busy":
+        return tr("Arx's gate is busy with another command: nothing was written. Try again in a moment")
+    if why == "big":
+        return tr("what Arx's gate has to check is larger than it accepts at once: nothing was written")
+    if why in ("body", "head"):
+        return tr("Arx's gate did not accept the request as it came: nothing was written. Try again")
+    return tr("Arx's gate did not answer, and these files only change with it: nothing was written. Try again in a "
+              "moment (is arx-gate running?)")
 
 
 def vouch_base(key: str, d: dict) -> None:
@@ -163,16 +193,12 @@ def vouch_base(key: str, d: dict) -> None:
         changed = sha != hashlib.sha256(now).hexdigest()
     except OSError:
         now, changed = None, sha is not None
-    req = {"op": "base", "file": key, "grant": _GATE["grant"], "content": pristine, "changed": changed}
+    req = {"op": "base", "file": key, "grant": _GATE["grant"], "content": base_view(key, pristine), "changed": changed}
     if changed:
         req["differ"] = _differ(key, pristine, now)
     r = _ask_gate(req, timeout=5.0)
-    if r is not None and r.get("why") == "grant":
-        raise BaseRefused(tr("Arx's gate no longer recognizes this command's pass (it expired): nothing was written. "
-                             "Run it again"))
     if r is None or "same" not in r:
-        raise BaseRefused(tr("Arx's gate did not answer, and these files only change with it: nothing was written. "
-                             "Try again in a moment (is arx-gate running?)"))
+        raise BaseRefused(_gate_refusal(r))
     if not r["same"]:
         what = ", ".join(str(x) for x in (r.get("what") or [])[:6]) or key
         raise BaseRefused(tr("the file holds changes Arx's gate does not recognize ({what}): nothing was written. "
@@ -1475,7 +1501,7 @@ def announce(file: str, targets=None, sha256=None) -> dict | None:
         content = {}
         for name, path in (("accounts", _path()), ("secrets", config.secrets_path())):
             if (got := config.written_content(path)) is not None:
-                content[name] = got
+                content[name] = base_view("accounts", got) if name == "accounts" else got   # X1: lo que se compara
                 sent.append(path)
         if isinstance(content.get("secrets"), dict) and targets is not None:
             # de secrets.json, solo los secretos de las cuentas que la orden declara (el resto lo escriben otras partes
@@ -1485,7 +1511,7 @@ def announce(file: str, targets=None, sha256=None) -> dict | None:
         req["content"] = content
     elif file in ("config", "mode", "pause", "remote") and sha256 is None \
             and (got := config.written_content(selfprotect._watched_path(file))) is not None:
-        req["content"] = got     # V4: lo escrito, tal cual
+        req["content"] = base_view("remote", got) if file == "remote" else got     # V4: lo escrito (X1: lo que decide)
         sent.append(selfprotect._watched_path(file))
     else:
         # revisión global (M2): la huella de lo que este proceso escribió (config.write_json la recuerda); el gate solo

@@ -1005,6 +1005,21 @@ class LockTimeout(TimeoutError):
     """No se obtuvo el cerrojo en el plazo."""
 
 
+WRITE_LOCK_WAIT_S = 10.0
+
+
+@contextlib.contextmanager
+def locked_briefly(name: str):
+    """El cerrojo de un fichero que se escribe y se anuncia al gate (config.json, mode.json), esperándolo como mucho
+    WRITE_LOCK_WAIT_S: si otro proceso lo retiene más, se escribe igual y el gate compara después el disco."""
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(locked(name, timeout=WRITE_LOCK_WAIT_S))
+        except LockTimeout:
+            pass
+        yield
+
+
 def _held_locks() -> dict:
     d = getattr(_held, "locks", None)
     if d is None:
@@ -1188,7 +1203,7 @@ def save_config(d: dict) -> None:
     """Tras cambiar algo que da o quita acceso, se escribe dos veces: así el `.bak` ya es la versión nueva, y un
     fichero dañado justo después no devuelve la palabra o el modo de antes (revisión G2)."""
     path = config_path()
-    with locked("config"):   # escribir y anunciarlo al gate (el observador de write_json), en orden entre procesos
+    with locked_briefly("config"):   # escribir y anunciarlo al gate (el observador de write_json), en orden
         before = read_json(path, {}) if path.exists() else {}
         write_json(path, d)
         if any((before or {}).get(k) != d.get(k) for k in CREDENTIAL_KEYS):

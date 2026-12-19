@@ -546,7 +546,7 @@ def _mode_path():
 
 
 def set_mode(mode: str) -> None:
-    with config.locked("mode"):   # escribir y anunciarlo al gate, en orden entre procesos
+    with config.locked_briefly("mode"):   # escribir y anunciarlo al gate, en orden entre procesos
         config.write_json(_mode_path(), {"mode": mode, "at": time.time()})
 
 
