@@ -76,9 +76,14 @@ class _Raw(_Gate):
                 pass
             finally:
                 t.join(10)
+                for end in (a, b):
+                    try:
+                        end.shutdown(socket.SHUT_RDWR)   # despierta al hilo que aún manda
+                    except OSError:
+                        pass
+                sender.join(10)
                 b.close()
                 a.close()
-                sender.join(10)
         return lines, max(seen or [0])
 
 
@@ -284,11 +289,9 @@ class W3DevicesUnderTheirLock(_Gate):
         def load():
             d = real()
             if "t" not in other:                         # otro proceso de Arx (la sesión de ese equipo), justo ahora
-                def wrong():
-                    with mock.patch.object(remote, "_record", lambda *a, **k: None), \
-                            mock.patch.object(remote, "_write_keys", lambda d: None):
-                        for _ in range(remote.WRONG_WORDS_MAX):
-                            remote._wrong_word(did)
+                def wrong():                             # lo que hace la sesión de ese equipo (sin parchear nada)
+                    for _ in range(remote.WRONG_WORDS_MAX):
+                        remote._wrong_word(did)
                 other["t"] = threading.Thread(target=wrong)
                 other["t"].start()
                 other["t"].join(0.3)
@@ -297,7 +300,7 @@ class W3DevicesUnderTheirLock(_Gate):
         with mock.patch.object(remote, "load", load), mock.patch.object(remote, "_write_keys", lambda d: None), \
                 mock.patch.object(remote, "_record", lambda *a, **k: None):
             ok, second = remote.add_device("sobremesa", TestKey("dos").line, account="mperez")
-        other["t"].join(10)
+            other["t"].join(10)                          # dentro de los parches: el otro hilo los usa
         self.assertTrue(ok, second)
         self.assertTrue(other["waited"])
         devs = real()["devices"]
