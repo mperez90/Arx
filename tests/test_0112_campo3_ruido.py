@@ -258,6 +258,20 @@ class TheGatesOwnCanary(unittest.TestCase):
             self.assertEqual([f["kind"] for f in kguard.findings([self.ev()])], ["uid_elevation"])
 
 
+class DoctorSaysCredexec(unittest.TestCase):
+    """H14: si credexec no carga, arx doctor lo dice con su porqué (la comprobación kshield de kshieldfix)."""
+
+    def test_credexec_missing_is_a_warning_with_its_reason(self):
+        from arx.modules import doctor
+        st = {"kcover": ["setuid", "memexec"], "kcover_missing": {"credexec": tr("needs the lineage tracepoints")},
+              "lineage": ["exec", "exit", "fork"]}
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=None: st):
+            c = doctor.check_kshield({"cfg": {}})
+        self.assertEqual(c["status"], doctor.WARN)
+        self.assertIn("credexec", c["detail"])
+        self.assertIn("linaje", c["detail"])
+
+
 class WritesWhileTheGateRestarts(_Tmp):
     def setUp(self):
         super().setUp()
