@@ -1325,12 +1325,22 @@ def _sudoers_names() -> frozenset:
     return _sudoers_cache["names"]
 
 
+_sudo_said: dict = {}   # cuenta → (firma de admins, monotonic, respuesta)
+SUDO_SAID_MAX = 1024
+
+
 def _sudo_says_admin(name: str, now: float | None = None) -> bool | None:
     """`sudo -n -l -U`: lo que de verdad concede sudo (también reglas de LDAP). None si no se pudo (o se gastó el
-    cupo de la hora)."""
+    cupo de la hora). Campo 0.1.2rc3 (H2): la respuesta se guarda con la firma de `admins` (sudoers y lo que incluye,
+    passwd, group, nsswitch.conf): con todo local, hasta que cambie; con un directorio, una hora como mucho."""
     if not shutil.which("sudo"):
         return None
+    from arx.modules import admins
     now = time.monotonic() if now is None else now
+    sig = admins.signature()
+    hit = _sudo_said.get(name)
+    if hit and hit[0] == sig and (not admins.network_sources() or 0 <= now - hit[1] < GATE_ADMINS_EVERY_S):
+        return hit[2]
     _sudo_runs[:] = [t for t in _sudo_runs if now - t < 3600]
     if len(_sudo_runs) >= GATE_SUDO_PER_HOUR:
         return None
@@ -1340,9 +1350,13 @@ def _sudo_says_admin(name: str, now: float | None = None) -> bool | None:
                            env={**os.environ, "LC_ALL": "C"})
     except (OSError, subprocess.TimeoutExpired):
         return None
-    if "may run the following" in (r.stdout or ""):
-        return True
-    return False if r.returncode in (0, 1) else None
+    said = True if "may run the following" in (r.stdout or "") else False if r.returncode in (0, 1) else None
+    if said is not None:
+        _sudo_said.pop(name, None)
+        _sudo_said[name] = (sig, now, said)
+        while len(_sudo_said) > SUDO_SAID_MAX:
+            _sudo_said.pop(next(iter(_sudo_said)))
+    return said
 
 
 def _is_admin_uid(uid: int) -> bool:

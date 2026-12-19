@@ -14,8 +14,11 @@ Una sola implementación, para la respuesta y para la cobertura del kernel. Por 
   3. `doas.conf` (`permit` a la cuenta o a uno de sus grupos);
   4. `sudo -n -l -U <cuenta>`, sin filtro de uid, con plazo.
 
-El resultado se guarda por cuenta mientras no cambien sudoers, sudoers.d, doas.conf, group, passwd ni pam.d/su
-(y ADMIN_TTL_S como mucho). Sin dependencias de response ni de guard.
+El resultado se guarda por cuenta mientras no cambien sudoers, sudoers.d (y lo que incluyan), doas.conf, group, passwd,
+pam.d/su ni nsswitch.conf. Campo 0.1.2rc3 (H2): con ADMIN_TTL_S para todo, cada cuenta con shell volvía a `sudo -l`
+cada 10 min (17 cuentas: unos 2.400 al día, cada uno por PAM). Ahora ese plazo solo vale cuando la respuesta puede
+cambiar sin tocar ningún fichero: cuentas, grupos o reglas de sudo de un directorio (sss, ldap, winbind… en
+nsswitch.conf). Con todo local, la firma basta. Sin dependencias de response ni de guard.
 
 `use_sudo=False` (revisión 0.1.2, gatefix: lo usa arx-gate) se queda en 1-3, sin lanzar ningún proceso: lo que solo
 sabría `sudo -l` queda en None. El gate no puede preguntar a sudo: para leer sudoers (0440), sudo pasa a la cuenta 1
@@ -46,11 +49,16 @@ DOAS_CONF = ("/etc/doas.conf", "/usr/local/etc/doas.conf")
 SUDOERS = ("/etc/sudoers",)
 SUDOERS_D = ("/etc/sudoers.d",)
 WATCHED = ("/etc/group", "/etc/passwd")
-ADMIN_TTL_S = 600.0
+NSSWITCH = "/etc/nsswitch.conf"
+USERDB = ("/etc/userdb", "/run/userdb")   # registros JSON de systemd-userdb (nss-systemd): también locales
+ADMIN_TTL_S = 600.0                       # solo con cuentas, grupos o sudo de un directorio (ver `network_sources`)
+# fuentes de NSS que se responden desde este host (lo demás puede cambiar sin tocar un fichero de aquí)
+LOCAL_NSS = frozenset({"files", "compat", "systemd", "altfiles"})
+NSS_DATABASES = ("passwd", "group", "initgroups", "sudoers")
 SUDO_TIMEOUT_S = 5
 _NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,63}\$?$")
 _lock = threading.Lock()
-_cache: dict[str, tuple] = {}            # cuenta → (firma, monotonic, resultado)
+_cache: dict[str, tuple] = {}            # cuenta → (firma, monotonic, resultado, plazo o None: sin plazo)
 _pending: set[str] = set()               # cuentas que se están preguntando en segundo plano
 
 
@@ -62,12 +70,78 @@ def _stat_sig(path: str):
     return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
 
 
+_INCLUDE_RE = re.compile(r"^\s*[#@](include|includedir)\s+(\S+)")
+_includes_seen: dict = {"sig": None, "paths": ()}
+_nss_seen: dict = {"sig": None, "network": True}
+
+
+def _includes(files: list[str]) -> tuple[str, ...]:
+    """Lo que sudoers incluye fuera de sudoers.d (`@include`, `#includedir`, `%h` = el nombre del host): también entra
+    en la firma. Se relee solo si cambian los ficheros que lo dicen."""
+    sig = tuple((f, _stat_sig(f)) for f in files)
+    if sig == _includes_seen["sig"]:
+        return _includes_seen["paths"]
+    host = os.uname().nodename.split(".", 1)[0] if hasattr(os, "uname") else ""
+    own = {os.path.normpath(d) for d in (*SUDOERS, *SUDOERS_D)}
+    out: list[str] = []
+    for f in files:
+        try:
+            with open(f, encoding="utf-8", errors="replace") as fh:
+                lines = fh.read(1 << 20).splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            m = _INCLUDE_RE.match(line)
+            if not m:
+                continue
+            path = m.group(2).strip('"').replace("%h", host)
+            if not os.path.isabs(path):
+                path = os.path.join(os.path.dirname(f), path)
+            path = os.path.normpath(path)
+            if path in own or path in out:
+                continue
+            out.append(path)
+            if m.group(1) == "includedir":
+                out += sorted(glob.glob(os.path.join(path, "*")))[:256]
+    _includes_seen.update(sig=sig, paths=tuple(out[:512]))
+    return _includes_seen["paths"]
+
+
+def network_sources(path: str | None = None) -> bool:
+    """¿Cuentas, grupos o reglas de sudo pueden venir de un directorio (sss, ldap, winbind, nis…)? Sin nsswitch.conf
+    legible, sí (lo prudente: la respuesta guardada caduca)."""
+    path = path or NSSWITCH
+    sig = (path, _stat_sig(path))
+    if sig == _nss_seen["sig"]:
+        return _nss_seen["network"]
+    network = True
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read(65536)
+        network = False
+        for line in text.splitlines():
+            db, sep, rest = line.split("#", 1)[0].partition(":")
+            if not sep or db.strip() not in NSS_DATABASES:
+                continue
+            for src in re.sub(r"\[[^]]*\]", " ", rest).split():
+                if src not in LOCAL_NSS:
+                    network = True
+    except OSError:
+        network = True
+    _nss_seen.update(sig=sig, network=network)
+    return network
+
+
 def signature() -> tuple:
     """La firma de todo lo que decide quién administra: si cambia, nada de lo guardado vale."""
-    paths = [*SUDOERS, *PAM_SU, *DOAS_CONF, *WATCHED]
+    paths = [*SUDOERS, *PAM_SU, *DOAS_CONF, *WATCHED, NSSWITCH, *USERDB]
+    sudoers = [p for p in SUDOERS]
     for d in SUDOERS_D:
         paths.append(d)
-        paths += sorted(glob.glob(os.path.join(d, "*")))[:256]
+        inside = sorted(glob.glob(os.path.join(d, "*")))[:256]
+        paths += inside
+        sudoers += inside
+    paths += _includes(sudoers)
     return tuple((p, _stat_sig(p)) for p in paths)
 
 
@@ -548,7 +622,7 @@ def account_is_admin(name: str, uid: int | None = None, *, block: bool = True, s
     sig, now = (signature() if sig is None else sig), time.monotonic()
     with _lock:
         hit = _cache.get(name)
-        if hit and hit[0] == sig and 0 <= now - hit[1] < ADMIN_TTL_S:
+        if hit and hit[0] == sig and (hit[3] is None or 0 <= now - hit[1] < hit[3]):
             return hit[2]
     if not block:
         _ask_later(name, uid, sig, use_sudo)
@@ -562,11 +636,12 @@ def account_is_admin(name: str, uid: int | None = None, *, block: bool = True, s
             hit = _cache.get(name)
             prev = hit[2] if hit and hit[0] == sig else None
             value = prev if prev is not None else (bool(value) and value)
-            _cache[name] = (sig, time.monotonic() - ADMIN_TTL_S + DOUBT_RETRY_S, value)
+            _cache[name] = (sig, time.monotonic(), value, DOUBT_RETRY_S)
         return value
+    ttl = ADMIN_TTL_S if network_sources() else None   # todo local: vale mientras no cambie la firma
     with _lock:
         if value is not None:
-            _cache[name] = (sig, time.monotonic(), value)
+            _cache[name] = (sig, time.monotonic(), value, ttl)
             while len(_cache) > 4096:
                 _cache.pop(next(iter(_cache)))
     return value
@@ -588,18 +663,22 @@ def _ask_later(name: str, uid: int | None, sig: tuple, use_sudo: bool = True) ->
     threading.Thread(target=run, name="arx-admins", daemon=True).start()
 
 
+NO_LOGIN_SHELLS = frozenset({"nologin", "false", "sync", "halt", "shutdown", ""})
+
+
 def admin_names() -> set[str]:
     """Las cuentas LOCALES que administran (las que enumera passwd): uid 0, y las que pueden entrar al sistema (con
-    shell de entrada) o tienen uid ≥ 1000 y `account_is_admin` dice que sí. Para «la última cuenta de
-    administración» y lo que necesita una lista; la decisión de una sesión concreta va por `account_is_admin`."""
+    shell de entrada) y `account_is_admin` dice que sí. Para «la última cuenta de administración» y lo que necesita una
+    lista; la decisión de una sesión concreta va por `account_is_admin`. Campo 0.1.2rc3 (H2): una cuenta sin shell de
+    entrada (nobody, 65534, o una de servicio con uid ≥ 1000) no abre sesión para administrar: ya no se le pregunta a
+    sudo por ella."""
     import pwd
     out = set()
     for p in pwd.getpwall():
         if p.pw_uid == 0:
             out.add(p.pw_name)
             continue
-        shell = os.path.basename(p.pw_shell or "")
-        if p.pw_uid < 1000 and shell in ("nologin", "false", "sync", "halt", "shutdown", ""):
+        if os.path.basename(p.pw_shell or "") in NO_LOGIN_SHELLS:
             continue
         if account_is_admin(p.pw_name, p.pw_uid):
             out.add(p.pw_name)
