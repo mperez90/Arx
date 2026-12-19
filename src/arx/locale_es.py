@@ -7250,9 +7250,9 @@ ES = {
     "arx protect revert":
         "los ficheros de Arx solo cambian a través de Arx. Si fuiste tú, hazlo tuyo:  sudo arx protect adopt  · si no "
         "fuiste tú:  sudo arx protect revert",
-    "{file} was rewritten while an Arx command was changing it, and no Arx process explains it: self-protection "
-    "decided with what the command had read":
-        "{file} se reescribió mientras una orden de Arx lo cambiaba, y ningún proceso de Arx lo explica: la "
+    "{file} was rewritten while an Arx command was changing it ({what}), and no Arx process explains it: "
+    "self-protection decided with what the command had read":
+        "{file} se reescribió mientras una orden de Arx lo cambiaba ({what}), y ningún proceso de Arx lo explica: la "
         "autoprotección decidió con lo que la orden había leído",
     'Make these changes yours? [y/N] ':
         '¿Hacer tuyos estos cambios? [s/N] ',
@@ -8683,6 +8683,9 @@ ES = {
     "see it as it is now.":
         'Lo que tiene la autoprotección, o lo que hay en disco, cambió mientras contestabas: no se repuso nada. Vuelve a '
         'ejecutarlo para verlo como está ahora.',
+    "Put back, but the pass expired before Arx's gate could confirm it: run  sudo arx protect revert  again to check it":
+        'Repuesto, pero el pase caducó antes de que el gate de Arx pudiera confirmarlo: vuelve a ejecutar  sudo arx '
+        'protect revert  para comprobarlo',
     "Put back, but what is on disk is not yet what self-protection holds: {what}":
         'Repuesto, pero lo que hay en disco aún no es lo que tiene la autoprotección: {what}',
     "✓ Put back: what is on disk is again what self-protection holds.":

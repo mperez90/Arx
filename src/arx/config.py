@@ -1188,10 +1188,11 @@ def save_config(d: dict) -> None:
     """Tras cambiar algo que da o quita acceso, se escribe dos veces: así el `.bak` ya es la versión nueva, y un
     fichero dañado justo después no devuelve la palabra o el modo de antes (revisión G2)."""
     path = config_path()
-    before = read_json(path, {}) if path.exists() else {}
-    write_json(path, d)
-    if any((before or {}).get(k) != d.get(k) for k in CREDENTIAL_KEYS):
-        _copy_backup(path)
+    with locked("config"):   # escribir y anunciarlo al gate (el observador de write_json), en orden entre procesos
+        before = read_json(path, {}) if path.exists() else {}
+        write_json(path, d)
+        if any((before or {}).get(k) != d.get(k) for k in CREDENTIAL_KEYS):
+            _copy_backup(path)
 
 
 def _copy_backup(path: Path) -> None:

@@ -128,6 +128,20 @@ def _base_path(key: str):
     return _path() if key == "accounts" else config.config_dir() / "remote.json"
 
 
+def _differ(key: str, read: dict, now: bytes | None) -> list[str]:
+    """Qué entradas (cuentas o equipos, y lo demás del fichero) difieren entre lo que la orden leyó y lo que hay ahora."""
+    try:
+        cur = config._parse(now) if now is not None else {}
+    except ValueError:
+        return []
+    cur = cur if isinstance(cur, dict) else {}
+    box = "accounts" if key == "accounts" else "devices"
+    a, b = read.get(box) or {}, cur.get(box) or {}
+    a, b = (a if isinstance(a, dict) else {}), (b if isinstance(b, dict) else {})
+    out = sorted(str(n) for n in set(a) | set(b) if a.get(n) != b.get(n))
+    return (out + sorted(str(k) for k in set(read) | set(cur) if k != box and read.get(k) != cur.get(k)))[:12]
+
+
 def vouch_base(key: str, d: dict) -> None:
     """Antes de escribir `key` (accounts, remote): ¿el gate reconoce lo que esta orden leyó? Solo con un pase: lo que se
     escribe sin pase el gate no lo adopta (lo que endurece lo toma por su cuenta). Sin gate que mande, o el guardián,
@@ -148,9 +162,11 @@ def vouch_base(key: str, d: dict) -> None:
         now = _base_path(key).read_bytes()
         changed = sha != hashlib.sha256(now).hexdigest()
     except OSError:
-        changed = sha is not None
-    r = _ask_gate({"op": "base", "file": key, "grant": _GATE["grant"], "content": pristine, "changed": changed},
-                  timeout=5.0)
+        now, changed = None, sha is not None
+    req = {"op": "base", "file": key, "grant": _GATE["grant"], "content": pristine, "changed": changed}
+    if changed:
+        req["differ"] = _differ(key, pristine, now)
+    r = _ask_gate(req, timeout=5.0)
     if r is not None and r.get("why") == "grant":
         raise BaseRefused(tr("Arx's gate no longer recognizes this command's pass (it expired): nothing was written. "
                              "Run it again"))
@@ -1485,9 +1501,9 @@ def announce(file: str, targets=None, sha256=None) -> dict | None:
                 break
             time.sleep(wait)
             r = _ask_gate(req, timeout=10.0)
-    if r is not None:
+    if r is not None and r.get("ok"):
         for path in sent:
-            config.forget_written(path)   # anunciado: lo siguiente que se anuncie es lo que se escriba después
+            config.forget_written(path)   # tomado: lo siguiente que se anuncie es lo que se escriba después
     return r
 
 
