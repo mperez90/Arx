@@ -142,6 +142,7 @@ BY_KIND: dict[str, tuple[str, ...]] = {
     "sgid_new": ("T1548.001",),
     "file_caps_new": ("T1548",),
     "uid0_account": ("T1136.001",),
+    "account_new_powerful": ("T1136.001", "T1098"),
     "mac_weakened": ("T1685",),
     "firewall_reset": ("T1686",),
     "firewall_weakened": ("T1686",),

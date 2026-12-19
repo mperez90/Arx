@@ -48,6 +48,19 @@ places, shells with a channel out, persistence that downloads and runs code, uid
 programs that no longer match their package, SUID from no package, hidden or unsigned kernel modules. What it finds is
 never learned as normal. Exit code 2: something serious.
 .TP
+.BR "report " [ "\-\-format text|md|json|pdf" ] " " [ "\-o \fIfile\fP" ] " " [ \-\-no\-ai ]
+What Arx finds on this server, in plain words: intrusions and attacks in progress, miners, backdoors and persistence,
+rootkits, files no package installed, ports and accounts, each with its evidence, its certainty and what to do, and
+what is clean. Changes nothing. Written by itself at the end of
+.B setup
+and when the baseline is sealed; the last one is kept in /var/lib/arx/report.json.
+.TP
+.BR "users " [ \-\-all ] " " [ \-\-json ] " | users explain \fIaccount\fP " [ \-\-no\-ai ]
+Every account that can log in or act, with its danger level (4 Critical, 3 High, 2 Medium, 1 Low, 0 No access), the
+path that gives it and the signals that make it suspicious.
+.B explain
+is one account in depth: its timeline, what does not fit and a recommendation. Changes nothing.
+.TP
 .BR "recon " [ "\-\-json \fIpath\fP" ] " " [ \-\-no\-save ]
 Read-only map of the host: hardware, packages, services, ports, users, SUID, cron, network.
 Saves the inventory as JSON unless

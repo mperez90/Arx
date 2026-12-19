@@ -9749,4 +9749,447 @@ ES = {
         "      ⚠ hoy no se puede: {why}",
     "arx proposals apply {pid} (read first what it changes in: arx proposals; it takes effect after a reboot)":
         "arx proposals apply {pid} (antes lee qué cambia en: arx proposals; entra en vigor al reiniciar)",
+    # ── 0.1.3 · F1: arx users y arx report ─────────────────────────────────────────────────────────────────────────────
+    "a new account may be one you created: look at it (arx users explain) and decide":
+        "una cuenta nueva puede ser una que acabas de crear: mírala (arx users explain) y decide",
+    "who can log in or act on this server, how much harm each account could do and what looks suspicious (nothing is changed)":
+        "quién puede entrar o actuar en este servidor, cuánto daño podría hacer cada cuenta y qué parece sospechoso (no cambia nada)",
+    "also the accounts that cannot log in or act":
+        "también las cuentas que no pueden entrar ni actuar",
+    "one account in depth: what it can do, its timeline, what does not fit and a recommendation (with your AI if there is one)":
+        "una cuenta a fondo: qué puede hacer, su línea de tiempo, lo que no encaja y una recomendación (con tu IA si la hay)",
+    "the account name":
+        "el nombre de la cuenta",
+    "Arx's template, without asking the AI":
+        "la plantilla de Arx, sin preguntar a la IA",
+    "what Arx finds on this server: intrusions, miners, backdoors, rootkits, files no package installed, ports and accounts, and what is clean":
+        "lo que Arx encuentra en este servidor: intrusiones, mineros, puertas traseras, rootkits, ficheros que no instaló ningún paquete, puertos y cuentas, y lo que está limpio",
+    "text (default), md, json or pdf":
+        "text (por defecto), md, json o pdf",
+    "write it to a file (0600) instead of the screen":
+        "escribirlo en un fichero (0600) en vez de en la pantalla",
+    "Report: {sentence} (arx report)":
+        "Informe: {sentence} (arx report)",
+    "level|Critical":
+        "Crítico",
+    "level|High":
+        "Alto",
+    "level|Medium":
+        "Medio",
+    "level|Low":
+        "Bajo",
+    "level|No access":
+        "Sin acceso",
+    "It can do anything on the server, like the administrator.":
+        "Puede hacer cualquier cosa en el servidor, como el administrador.",
+    "It can install programs or change the system configuration.":
+        "Puede instalar programas o cambiar la configuración del sistema.",
+    "It can leave programs running in its name and open services.":
+        "Puede dejar programas funcionando a su nombre y abrir servicios.",
+    "It can log in, but cannot leave anything running or gain more permissions.":
+        "Puede entrar, pero no dejar nada en marcha ni ganar más permisos.",
+    "It cannot log in or act.":
+        "No puede entrar ni actuar.",
+    "Access: {what}":
+        "Acceso: {what}",
+    "{name} · {level} — \"{phrase}\", because {because}.":
+        "{name} · {level} — «{phrase}», porque {because}.",
+    "{name} has danger level {level} ({level_name}). {phrase} Reason: {because}.":
+        "{name} tiene nivel de peligro {level} ({level_name}). {phrase} Motivo: {because}.",
+    "it can start a container with the whole disk of the server inside":
+        "puede arrancar un contenedor con el disco entero del servidor dentro",
+    "it can start a virtual machine with the server's disk":
+        "puede arrancar una máquina virtual con el disco del servidor",
+    "it can read and write the disk directly, bypassing every permission":
+        "puede leer y escribir el disco directamente, saltándose todos los permisos",
+    "it reads the system logs, where passwords and keys sometimes appear":
+        "lee los registros del sistema, donde a veces aparecen contraseñas y claves",
+    "it reads the whole system journal, where passwords and keys sometimes appear":
+        "lee el diario entero del sistema, donde a veces aparecen contraseñas y claves",
+    "it can read the encrypted passwords of every account":
+        "puede leer las contraseñas cifradas de todas las cuentas",
+    "it can run virtual machines":
+        "puede ejecutar máquinas virtuales",
+    "it cannot log in and runs nothing":
+        "no puede entrar y no ejecuta nada",
+    "{way} (and {n} other way(s))":
+        "{way} (y {n} camino(s) más)",
+    "▸ Arx: accounts and permissions ({n} accounts · nothing is changed)":
+        "▸ Arx: cuentas y permisos ({n} cuentas · no se cambia nada)",
+    "\n  An account in depth:  arx users explain <account>":
+        "\n  Una cuenta a fondo:  arx users explain <cuenta>",
+    "If you do not recognise this account or its logins, treat it as compromised: change its password, remove the SSH keys that are not yours and take away what gives it power (its group or its sudo rule). Then check what it left with  arx report.":
+        "Si no reconoces esta cuenta o sus accesos, trátala como comprometida: cambia su contraseña, retira las llaves SSH que no sean tuyas y quítale lo que le da poder (su grupo o su regla de sudo). Después revisa lo que dejó con  arx report.",
+    "▸ Arx: the account {name} in depth (nothing is changed)":
+        "▸ Arx: la cuenta {name} a fondo (no se cambia nada)",
+    "by your AI ({model})":
+        "por tu IA ({model})",
+    "from Arx's template (no AI configured or no answer)":
+        "con la plantilla de Arx (no hay IA configurada o no contestó)",
+    "\n  In plain words, {by}:":
+        "\n  En llano, {by}:",
+    "\n  What does not fit:":
+        "\n  Lo que no encaja:",
+    "\n  Recommendation:":
+        "\n  Recomendación:",
+    ", without a password":
+        ", sin contraseña",
+    "doas lets it run some commands as administrator":
+        "doas le deja ejecutar algunas órdenes como administrador",
+    " and {n} more":
+        " y {n} más",
+    "the baseline was sealed":
+        "sellar la línea base",
+    "Arx started watching the accounts":
+        "que Arx empezara a vigilar las cuentas",
+    ", during the maintenance pause opened by {by}":
+        ", durante la pausa de mantenimiento que abrió {by}",
+    ", outside any Arx account window":
+        ", fuera de cualquier ventana de una cuenta de Arx",
+    "expired account":
+        "cuenta caducada",
+    "last login {day} from {origin}":
+        "último acceso {day} desde {origin}",
+    "listens on {ports}":
+        "escucha en {ports}",
+    "arx users needs root (it reads /etc/shadow, sudo of every account and their SSH keys)":
+        "arx users necesita root (lee /etc/shadow, el sudo de cada cuenta y sus llaves SSH)",
+    "\n  {n} account(s) cannot log in or act: {names}":
+        "\n  {n} cuenta(s) no pueden entrar ni actuar: {names}",
+    "  (see them all with  arx users --all)":
+        "  (verlas todas:  arx users --all)",
+    "Nothing about it looks unusual.":
+        "Nada en ella parece fuera de lo normal.",
+    "{n} thing(s) about it do not fit.":
+        "{n} cosa(s) de ella no encajan.",
+    "Check that the signals are yours (a key you added, a login you made). If they are not, change its password and remove the keys you do not know.":
+        "Comprueba que las señales son tuyas (una llave que añadiste, un acceso que hiciste). Si no lo son, cambia su contraseña y retira las llaves que no conozcas.",
+    "There is no account {name} on this server. See them all with:  arx users":
+        "No hay ninguna cuenta {name} en este servidor. Míralas todas con:  arx users",
+    "\n  What gives it that level:":
+        "\n  Lo que le da ese nivel:",
+    "\n  Timeline:":
+        "\n  Línea de tiempo:",
+    "\n  Facts it relied on: {ids} (see them with  arx users explain {name} --json)":
+        "\n  Hechos en los que se apoya: {ids} (verlos:  arx users explain {name} --json)",
+    "doas lets it act as administrator":
+        "doas le deja actuar como administrador",
+    "it can change {paths}, which the system runs or trusts as administrator":
+        "puede cambiar {paths}, que el sistema ejecuta o da por bueno como administrador",
+    "it can create files in {paths}, which the system runs or trusts as administrator":
+        "puede crear ficheros en {paths}, que el sistema ejecuta o da por buenos como administrador",
+    "it can run {paths}, which runs as administrator (set-uid) and was installed by no package":
+        "puede ejecutar {paths}, que corre como administrador (set-uid) y no lo instaló ningún paquete",
+    "its own services keep running when it is not logged in (linger)":
+        "sus propios servicios siguen en marcha aunque no haya entrado (linger)",
+    "it runs containers without root":
+        "ejecuta contenedores sin root",
+    "it runs the service {unit}":
+        "ejecuta el servicio {unit}",
+    "it appeared after {ref} (first seen {day}){how}":
+        "apareció después de {ref} (vista por primera vez el {day}){how}",
+    "it has uid 0 but it is not root":
+        "tiene uid 0 pero no es root",
+    "its uid {uid} is also used by {others}":
+        "su uid {uid} también lo usa {others}",
+    "its password is empty: anyone can log in as it":
+        "su contraseña está vacía: cualquiera puede entrar como ella",
+    "it can log in over SSH with just a password (no second factor)":
+        "puede entrar por SSH solo con contraseña (sin segundo factor)",
+    "related to a finding of the report: {detail}":
+        "relacionada con un hallazgo del informe: {detail}",
+    "new account {user} ({level}): {because}":
+        "cuenta nueva {user} ({level}): {because}",
+    "no login shell":
+        "sin shell de entrada",
+    "none now":
+        "ninguno ahora",
+    "Arx saw the account for the first time":
+        "Arx vio la cuenta por primera vez",
+    "its password was set or changed":
+        "se puso o cambió su contraseña",
+    "first login in the records, from {origin}":
+        "primer acceso en los registros, desde {origin}",
+    "It has a lot of power and nothing unusual. Make sure it still needs it; if not, take away its group or its sudo rule.":
+        "Tiene mucho poder y nada fuera de lo normal. Asegúrate de que lo sigue necesitando; si no, quítale el grupo o la regla de sudo.",
+    "Nothing to do: Arx keeps watching it.":
+        "Nada que hacer: Arx la sigue vigilando.",
+    "it can run anything as administrator with sudo{np}{via}":
+        "puede ejecutar cualquier cosa como administrador con sudo{np}{via}",
+    "polkit treats it as an administrator ({file})":
+        "polkit la trata como administradora ({file})",
+    "it can run {path}, which has the capability {caps} and can turn into the administrator":
+        "puede ejecutar {path}, que tiene la capacidad {caps} y puede convertirse en el administrador",
+    "it can run {path}, which has the capability {caps}":
+        "puede ejecutar {path}, que tiene la capacidad {caps}",
+    "it can change {path}, which the service {unit} runs as administrator":
+        "puede cambiar {path}, que el servicio {unit} ejecuta como administrador",
+    "it can change {path}, which the service {unit} runs":
+        "puede cambiar {path}, que ejecuta el servicio {unit}",
+    "it can change the code of the website in {path}":
+        "puede cambiar el código de la web en {path}",
+    "it can log in with a password":
+        "puede entrar con contraseña",
+    "it can log in with {n} SSH key(s)":
+        "puede entrar con {n} llave(s) SSH",
+    "it can log in, but only to a restricted shell ({shell})":
+        "puede entrar, pero solo a una shell restringida ({shell})",
+    "it has its own scheduled tasks (crontab)":
+        "tiene tareas programadas propias (crontab)",
+    "it runs {n} program(s) now ({names})":
+        "ejecuta {n} programa(s) ahora ({names})",
+    "it is the administrator account (root)":
+        "es la cuenta del administrador (root)",
+    "it has uid 0: it is the administrator under another name":
+        "tiene uid 0: es el administrador con otro nombre",
+    "it is in the {group} group: {what}":
+        "está en el grupo {group}: {what}",
+    "its SSH keys changed {d} day(s) ago ({file})":
+        "sus llaves SSH cambiaron hace {d} día(s) ({file})",
+    "it logged in from {origin}, a network Arx had not seen for it ({day})":
+        "entró desde {origin}, una red que Arx no le conocía ({day})",
+    "it was inactive for {d} days and became active again on {day}":
+        "estuvo {d} días inactiva y volvió a entrar el {day}",
+    "it is now in the {group} group, which it was not in when the baseline was sealed":
+        "ahora está en el grupo {group}, en el que no estaba al sellar la línea base",
+    "it was created during the maintenance pause opened by {by}: check it is the one you expected (arx users explain {user})":
+        "se creó durante la pausa de mantenimiento que abrió {by}: comprueba que es la que esperabas (arx users explain {user})",
+    "an account with this much power that nobody announced is how an intruder stays: look at it with  arx users explain {user}":
+        "una cuenta con tanto poder que nadie anunció es como se queda un intruso: mírala con  arx users explain {user}",
+    "password":
+        "contraseña",
+    "Signals: {list}":
+        "Señales: {list}",
+    "{file} was last changed":
+        "última modificación de {file}",
+    "login from {origin}{how}":
+        "acceso desde {origin}{how}",
+    "with sudo it can run {cmd}{np}, which can open an administrator shell":
+        "con sudo puede ejecutar {cmd}{np}, que permite abrir una shell de administrador",
+    "a polkit rule lets it do any administrative task ({file})":
+        "una regla de polkit le deja hacer cualquier tarea de administración ({file})",
+    "it can log in without a password (its password is empty)":
+        "puede entrar sin contraseña (la tiene vacía)",
+    "it can log in only to run a fixed command (SSH key with command=)":
+        "puede entrar solo para ejecutar una orden fija (llave SSH con command=)",
+    "EMPTY password":
+        "contraseña VACÍA",
+    "{n} SSH key(s)":
+        "{n} llave(s) SSH",
+    "{n} SSH key(s) (SSH does not let it in)":
+        "{n} llave(s) SSH (SSH no la deja entrar)",
+    "with sudo it can use the package manager ({cmd}){np}":
+        "con sudo puede usar el gestor de paquetes ({cmd}){np}",
+    "a polkit rule lets it install software ({file})":
+        "una regla de polkit le deja instalar software ({file})",
+    "SSH key {fp} was added after the baseline was sealed":
+        "la llave SSH {fp} se añadió después de sellar la línea base",
+    "password locked":
+        "contraseña bloqueada",
+    " (group {group})":
+        " (grupo {group})",
+    "with sudo it can start and stop services ({cmd}){np}":
+        "con sudo puede arrancar y parar servicios ({cmd}){np}",
+    "with sudo it can run as administrator: {cmd}{np}":
+        "con sudo puede ejecutar como administrador: {cmd}{np}",
+    "a polkit rule lets it manage services ({file})":
+        "una regla de polkit le deja gestionar servicios ({file})",
+    "a polkit rule lets it do some system tasks ({file})":
+        "una regla de polkit le deja hacer algunas tareas del sistema ({file})",
+    "the connections of every process, shells talking to the outside, addresses the vaccines flag, the access log of the last 14 days and what the guard saw in the last 7 days":
+        "las conexiones de cada proceso, shells que hablan con fuera, direcciones que señalan las vacunas, el registro de accesos de los últimos 14 días y lo que vio el guardián en los últimos 7",
+    "every running program, by its name and its command line, and what the guard saw in the last 7 days":
+        "cada programa en marcha, por su nombre y su línea de órdenes, y lo que vio el guardián en los últimos 7 días",
+    "cron, systemd, shell start-up files, rc.local, ld.so.preload, repositories, sshd, accounts with uid 0, empty passwords, recent SSH keys and set-uid programs":
+        "cron, systemd, los ficheros de inicio de la shell, rc.local, ld.so.preload, repositorios, sshd, cuentas con uid 0, contraseñas vacías, llaves SSH recientes y programas set-uid",
+    "the system programs against their packages, kernel modules and taint, kernel hooks, hidden processes, BPF programs and hidden ports":
+        "los programas del sistema contra sus paquetes, los módulos y las marcas del núcleo, los ganchos del núcleo, procesos escondidos, programas BPF y puertos escondidos",
+    "the programs in the system folders (bin, sbin, libexec, cron, init.d, profile.d, motd) against the package database":
+        "los programas de las carpetas del sistema (bin, sbin, libexec, cron, init.d, profile.d, motd) contra la base de paquetes",
+    "every listening port, the program and the account behind it, and whether it was in the baseline":
+        "cada puerto en escucha, el programa y la cuenta que hay detrás, y si estaba en la línea base",
+    "every account: how much harm it could do and what looks suspicious":
+        "cada cuenta: cuánto daño podría hacer y qué parece sospechoso",
+    "If you do not recognise it, treat the server as compromised: change the passwords of the accounts involved and look at each one with  arx users explain <account>.":
+        "Si no lo reconoces, trata el servidor como comprometido: cambia las contraseñas de las cuentas implicadas y mira cada una con  arx users explain <cuenta>.",
+    "Someone is using this server to mine for their own profit: find how they got in (the accounts and backdoors sections) and remove the miner and whatever starts it.":
+        "Alguien usa este servidor para minar en su provecho: busca cómo entró (las secciones de cuentas y de puertas traseras) y quita el minero y lo que lo arranca.",
+    "Check that each item is yours. If it is not, it is how the attacker comes back: remove it and change the passwords of the accounts that can write there.":
+        "Comprueba que cada elemento es tuyo. Si no lo es, es por donde vuelve el atacante: quítalo y cambia las contraseñas de las cuentas que pueden escribir ahí.",
+    "A rootkit hides the attacker from the system's own tools. The safe way out is to reinstall the server and restore your data from a backup.":
+        "Un rootkit esconde al atacante de las propias herramientas del sistema. La salida segura es reinstalar el servidor y recuperar tus datos de una copia.",
+    "If you did not put it there, look at it with  arx scan <file>  before it runs again.":
+        "Si no lo pusiste tú, analízalo con  arx scan <fichero>  antes de que vuelva a ejecutarse.",
+    "If you do not know the program that opened it, stop it and find out who started it.":
+        "Si no conoces el programa que lo abrió, páralo y averigua quién lo arrancó.",
+    "Look at it in depth with  arx users explain <account>: if you do not recognise it, change its password and take away what gives it power.":
+        "Mírala a fondo con  arx users explain <cuenta>: si no la reconoces, cambia su contraseña y quítale lo que le da poder.",
+    "after the installation":
+        "tras la instalación",
+    "after sealing the baseline":
+        "tras sellar la línea base",
+    "on request":
+        "a petición",
+    "Intrusions and attacks in progress":
+        "Intrusiones y ataques en curso",
+    "Miners":
+        "Mineros",
+    "Backdoors and persistence":
+        "Puertas traseras y persistencias",
+    "Rootkits":
+        "Rootkits",
+    "Files no package installed":
+        "Ficheros que no instaló ningún paquete",
+    "Ports":
+        "Puertos",
+    "Accounts":
+        "Cuentas",
+    "There are {n} thing(s) to look at today.":
+        "Hay {n} cosa(s) que mirar hoy.",
+    "{total} accounts: {crit} can do anything on the server and {high} can install programs or change the configuration.":
+        "{total} cuentas: {crit} pueden hacer cualquier cosa en el servidor y {high} pueden instalar programas o cambiar la configuración.",
+    "file":
+        "fichero",
+    "process":
+        "proceso",
+    "origin":
+        "origen",
+    "date":
+        "fecha",
+    "owner":
+        "dueño",
+    "port":
+        "puerto",
+    "package":
+        "paquete",
+    "points to":
+        "apunta a",
+    "address":
+        "dirección",
+    "response:":
+        "respuesta:",
+    "module":
+        "módulo",
+    "files":
+        "ficheros",
+    "bytes":
+        "bytes",
+    "▸ Arx report · {host} · {at} · {moment}":
+        "▸ Informe de Arx · {host} · {at} · {moment}",
+    "  Repeat it:  arx report  ·  one account in depth:  arx users explain <account>  ·  save it:  arx report --format pdf -o report.pdf":
+        "  Repetirlo:  arx report  ·  una cuenta a fondo:  arx users explain <cuenta>  ·  guardarlo:  arx report --format pdf -o informe.pdf",
+    "critical {crit} · high {high} · medium {med} · low {low}":
+        "críticos {crit} · altos {high} · medios {med} · bajos {low}",
+    "Nothing points to an intrusion; {n} thing(s) are worth a look.":
+        "Nada indica una intrusión; {n} cosa(s) merecen un vistazo.",
+    "I found nothing that points to an intrusion.":
+        "No he encontrado nada que indique una intrusión.",
+    "{section}: {n} to look at; the most important: {title}":
+        "{section}: {n} que mirar; lo más importante: {title}",
+    "Accounts ({n}): {levels}":
+        "Cuentas ({n}): {levels}",
+    "arx report needs root (it reads every process, /etc/shadow, the kernel and every account)":
+        "arx report necesita root (lee todos los procesos, /etc/shadow, el núcleo y todas las cuentas)",
+    "▸ Arx is reviewing this server (it changes nothing; it takes a minute)…":
+        "▸ Arx está revisando este servidor (no cambia nada; tarda un minuto)…",
+    "✓ Report saved in {path} (0600)":
+        "✓ Informe guardado en {path} (0600)",
+    "\nThe report of what Arx finds on this server:  sudo arx report":
+        "\nEl informe de lo que Arx encuentra en este servidor:  sudo arx report",
+    "The report with what Arx learned:  sudo arx report":
+        "El informe con lo que Arx aprendió:  sudo arx report",
+    "Report after sealing: {sentence} (see it:  arx report)":
+        "Informe tras sellar: {sentence} (verlo:  arx report)",
+    "the package database could not be read: the files were not compared":
+        "no se pudo leer la base de paquetes: los ficheros no se compararon",
+    "account {name} ({level}): {signals}":
+        "cuenta {name} ({level}): {signals}",
+    "the check could not run":
+        "la comprobación no pudo hacerse",
+    "high":
+        "alta",
+    "medium":
+        "media",
+    "low":
+        "baja",
+    "what to do: {todo}":
+        "qué hacer: {todo}",
+    "In plain words, by your AI ({model}):":
+        "En llano, por tu IA ({model}):",
+    "In plain words:":
+        "En llano:",
+    "What is clean (checked, nothing found):":
+        "Lo que está limpio (comprobado, sin hallazgos):",
+    "Arx report":
+        "Informe de Arx",
+    "Nothing found. Checked: {what}.":
+        "Nada encontrado. Se comprobó: {what}.",
+    "In plain words":
+        "En llano",
+    "   ⚠ The report could not finish ({e}). Repeat it with:  arx report":
+        "   ⚠ El informe no pudo terminar ({e}). Repítelo con:  arx report",
+    "See what the guard saw and did:  arx explain {id}":
+        "Mira lo que vio e hizo el guardián:  arx explain {id}",
+    "{path} points to {target}, a place anyone can write":
+        "{path} apunta a {target}, un sitio en el que cualquiera escribe",
+    "a program in the system folders that anyone can replace runs whatever they put there":
+        "un programa de las carpetas del sistema que cualquiera puede sustituir ejecuta lo que pongan ahí",
+    "{exe} listens on {port} and no package installed it":
+        "{exe} escucha en {port} y no lo instaló ningún paquete",
+    "a listener nobody installed is a door someone opened by hand":
+        "algo que escucha y que nadie instaló es una puerta que alguien abrió a mano",
+    "{title} · {n} to look at":
+        "{title} · {n} que mirar",
+    "{title} · nothing found":
+        "{title} · nada encontrado",
+    "certainty: {c} · what to do: {todo}":
+        "certeza: {c} · qué hacer: {todo}",
+    "… and {n} more (all of them:  arx report --format json)":
+        "… y {n} más (todos:  arx report --format json)",
+    "listening now ({n}):":
+        "en escucha ahora ({n}):",
+    "What is clean":
+        "Lo que está limpio",
+    "Could not write {path} ({e})":
+        "No se pudo escribir {path} ({e})",
+    "{path} was installed by hand (no package)":
+        "{path} se instaló a mano (sin paquete)",
+    "programs installed by hand usually live here; check you know it":
+        "aquí suelen estar los programas instalados a mano; comprueba que lo conoces",
+    "{path} is in a system folder but no package installed it":
+        "{path} está en una carpeta del sistema pero no lo instaló ningún paquete",
+    "what the distribution installs comes from a package; a loose program here is either yours or someone else's":
+        "lo que instala la distribución viene de un paquete; un programa suelto aquí o es tuyo o es de otro",
+    "{port} listens to everyone and was not there when the baseline was sealed ({program})":
+        "{port} escucha a todo el mundo y no estaba al sellar la línea base ({program})",
+    "a new door to the outside: check it is a service you started":
+        "una puerta nueva hacia fuera: comprueba que es un servicio que arrancaste tú",
+    "evidence: {ev}":
+        "evidencia: {ev}",
+    " · in the baseline":
+        " · en la línea base",
+    " · new since the baseline":
+        " · nuevo desde la línea base",
+    "certainty":
+        "certeza",
+    "what to do":
+        "qué hacer",
+    "program":
+        "programa",
+    "baseline":
+        "línea base",
+    "new":
+        "nuevo",
+    "because":
+        "porque",
+    "why it matters":
+        "por qué importa",
+    "evidence":
+        "evidencia",
+    "no package":
+        "sin paquete",
+    "{title} · nothing serious; {n} worth knowing":
+        "{title} · nada grave; {n} que conviene conocer",
+    "{n} for your information ({where}): {names}":
+        "{n} a título informativo ({where}): {names}",
 }

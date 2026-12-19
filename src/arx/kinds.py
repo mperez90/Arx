@@ -297,6 +297,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     # decisión 0.1.2: con lockdown=integrity aprobado, lo que no cargaría tras reiniciar
     "boot_module_unsigned": (0, N_("log and alert"), True,
                              N_("signing the module or undoing the proposal before rebooting is your call")),
+    # 0.1.3 (F1): una cuenta nueva que puede instalar programas o hacerlo todo; F1 solo avisa (contener es F3)
+    "account_new_powerful": (0, N_("log and alert"), True,
+                             N_("a new account may be one you created: look at it (arx users explain) and decide")),
 }
 
 # la clase del freno de cada tipo que puede llevar una acción automática

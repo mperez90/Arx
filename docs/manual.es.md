@@ -88,8 +88,8 @@ servidor, ni enviar nada a ningún sitio que no hayas configurado.
 
 ### 1.4 Protegido desde el minuto cero
 
-Arx protege un servidor desde que se instala. Primero comprueba que no esté ya comprometido (`arx triage`) y después
-vigila y aprende a la vez:
+Arx protege un servidor desde que se instala. Primero comprueba que no esté ya comprometido (`arx triage`, dentro del
+informe de lo que encuentra: `arx report`) y después vigila y aprende a la vez:
 
 - **Lo inequívoco se contiene desde el primer minuto**, con o sin `--enforce`: una intrusión confirmada, un
   ransomware, una reverse shell, un programa que corre desde memoria, un minero, una webshell, la fuerza bruta, un
@@ -115,9 +115,10 @@ sudo sh install.sh
 # 2. Configurar: idioma, tu cuenta de superadmin y, si quieres, un modelo y Telegram (sección 5.1)
 sudo arx setup
 
-# 3. Termina con «¿Empezar a proteger ya?» (sí): una comprobación de que el servidor no está ya comprometido
-#    (arx triage) y el servicio 24/7, que contiene lo inequívoco desde ya y aprende lo normal de aquí, sellando la
-#    línea base solo (a los 3 días por defecto). A mano: sudo arx triage && sudo arx service install
+# 3. Termina con «¿Empezar a proteger ya?» (sí): el informe de lo que Arx encuentra (arx report, con la comprobación
+#    de que el servidor no está ya comprometido) y el servicio 24/7, que contiene lo inequívoco desde ya y aprende lo
+#    normal de aquí, sellando la línea base solo (a los 3 días por defecto). A mano: sudo arx report && sudo arx
+#    service install
 
 # 4. Mirar el servidor una vez, y comprobar que de verdad funciona todo
 sudo arx recon
@@ -661,7 +662,7 @@ todavía usa la palabra de autorización, las respuestas deben traerla (`"word"`
 ### 5.1.1 `arx triage`: ¿está ya comprometido este servidor?
 
 ```bash
-sudo arx triage            # una comprobación de una vez; `arx setup` la hace antes de proteger
+sudo arx triage            # una comprobación de una vez; `arx setup` la hace dentro del informe (5.1.2)
 sudo arx triage --json     # los hallazgos en JSON
 ```
 
@@ -692,6 +693,97 @@ comprobación no necesita línea base. Busca lo que un ataque deja en un servido
 Lo que encuentra nunca se aprende como normal. El guardián contiene lo inequívoco en su primer barrido, como siempre. Si
 se sustituyó el núcleo o un programa del sistema, la salida segura es reinstalar y recuperar tus datos de una copia. El
 código de salida 2 indica que hubo algo grave.
+
+### 5.1.2 `arx report`: lo que Arx encontró en este servidor, en llano
+
+```bash
+sudo arx report                               # en la terminal
+sudo arx report --format pdf -o informe.pdf   # para guardarlo o enviarlo (también md y json)
+sudo arx report --no-ai                       # con la redacción de Arx, sin preguntar a tu IA
+```
+
+El informe junta lo que encuentran los detectores de Arx y lo dice en llano, para alguien que no es experto en
+seguridad. No cambia nada en el servidor. Arx lo escribe solo dos veces:
+
+- al terminar `arx setup`: la primera revisión completa, sin esperar a la línea base (incluye la comprobación de 5.1.1);
+- al sellar la línea base (`arx learn --seal`, o sola al acabar el aprendizaje automático): la segunda versión, ya con
+  lo aprendido.
+
+Y siempre que lo pidas. Sus secciones:
+
+| Sección | Qué mira |
+|---|---|
+| Resumen | una frase («No he encontrado nada que indique una intrusión» / «Hay 2 cosa(s) que mirar hoy») y el número de hallazgos por gravedad |
+| Intrusiones y ataques en curso | las conexiones de cada proceso, shells que hablan con fuera, direcciones que señalan las vacunas, el registro de accesos de los últimos 14 días y lo que vio el guardián en los últimos 7 |
+| Mineros | cada programa en marcha, por su nombre y su línea de órdenes, y lo que vio el guardián |
+| Puertas traseras y persistencias | cron, systemd, los ficheros de inicio de la shell, `rc.local`, `ld.so.preload`, repositorios, `sshd`, cuentas con uid 0, contraseñas vacías, llaves SSH recientes y programas set-uid |
+| Rootkits | los programas del sistema contra sus paquetes, los módulos y las marcas del núcleo, los ganchos del núcleo, procesos escondidos, programas BPF y puertos escondidos |
+| Ficheros que no instaló ningún paquete | los programas de las carpetas del sistema (`bin`, `sbin`, `libexec`, cron, `init.d`, `profile.d`, motd) contra la base de paquetes, con su sha256 |
+| Puertos | cada puerto en escucha, el programa y la cuenta que hay detrás, su paquete y si estaba en la línea base |
+| Cuentas | el resumen de `arx users` (5.1.3): las cuentas críticas y altas, y las que tienen señales |
+| Lo que está limpio | lo que se comprobó y salió limpio, para que se vea qué se miró |
+
+Cada hallazgo lleva su evidencia (fichero, proceso, cuenta, origen, fecha), la certeza de Arx (alta, media o baja) y qué
+hacer. Con un proveedor de IA configurado, la parte «En llano» la escribe tu IA a partir de esos mismos hallazgos: los
+explica y los cita por su id (R1, R2…), y un punto que no cita nada de la lista se descarta. Sin IA, Arx la escribe con
+su plantilla. El último informe se guarda en `/var/lib/arx/report.json`; el fichero que pidas con `-o` se escribe
+legible solo por root (0600).
+
+### 5.1.3 `arx users`: quién puede hacer qué en este servidor
+
+```bash
+sudo arx users                   # cada cuenta que puede entrar o actuar, la más peligrosa primero
+sudo arx users --all             # también las que no pueden entrar ni actuar
+sudo arx users explain deploy    # una cuenta a fondo
+sudo arx users --json
+```
+
+Cada cuenta del servidor tiene un **nivel de peligro**: cuánto daño podría hacer si la usara un intruso. Arx toma el
+nivel más alto que alcanza por cualquier camino, y dice cuál es:
+
+| Nivel | Nombre | Qué significa | Qué lo da, por ejemplo |
+|---|---|---|---|
+| 4 | Crítico | Puede hacer cualquier cosa en el servidor, como el administrador. | uid 0; sudo de todo, o de un programa que abre una shell de administrador; doas; polkit como administradora; los grupos docker, lxd, incus-admin, libvirt o disk; poder cambiar sudoers, las unidades de systemd, el cron del sistema, `/etc/passwd` o los programas que ejecuta root; un programa set-uid que no instaló ningún paquete; una capacidad que convierte un programa en el administrador |
+| 3 | Alto | Puede instalar programas o cambiar la configuración del sistema. | sudo del gestor de paquetes, de systemctl o de una orden concreta; reglas de polkit para instalar software o gestionar servicios; los grupos adm, systemd-journal o shadow; capacidades peligrosas en programas que puede ejecutar; cambiar el código de la web o de un servicio |
+| 2 | Medio | Puede dejar programas funcionando a su nombre y abrir servicios. | entrar con contraseña o con llave SSH, su propio crontab, sus servicios con linger, contenedores sin root |
+| 1 | Bajo | Puede entrar, pero no dejar nada en marcha ni ganar más permisos. | una shell restringida, una llave SSH que solo ejecuta una orden fija, una cuenta de servicio que solo corre su servicio |
+| 0 | Sin acceso | No puede entrar ni actuar. | bloqueada, sin shell de entrada, sin llaves ni contraseña |
+
+Cada cuenta es una ficha corta:
+
+```
+deploy · Crítico — «Puede hacer cualquier cosa en el servidor, como el administrador», porque está en el grupo docker: puede arrancar un contenedor con el disco entero del servidor dentro.
+    Acceso: contraseña bloqueada · 1 llave(s) SSH · último acceso 2026-12-18 desde 203.0.113.5
+    Señales: sus llaves SSH cambiaron hace 3 día(s) (/home/deploy/.ssh/authorized_keys)
+```
+
+Las **señales** van aparte del nivel: una cuenta de nivel bajo puede ser sospechosa y una crítica puede ser normal. Arx
+enseña:
+
+- una cuenta que apareció después de sellar la línea base (o después de que Arx empezara a vigilar las cuentas), y si
+  fue durante la pausa de mantenimiento de una cuenta de Arx;
+- uid 0 que no es root, o un uid que comparten dos cuentas;
+- llaves SSH cambiadas hace poco, o una llave añadida después de sellar la línea base;
+- un acceso desde una red que Arx no le conocía a esa cuenta;
+- una cuenta inactiva durante meses que de pronto vuelve a entrar;
+- una contraseña vacía, o una cuenta de nivel 3-4 que puede entrar por SSH solo con contraseña (sin segundo factor);
+- un grupo con poder en el que no estaba al sellar la línea base;
+- su relación con un hallazgo del informe (un minero que corre como ella, un fichero suyo en una carpeta del sistema).
+
+Lo que lee Arx: `passwd`, `shadow` (solo si la contraseña está puesta, bloqueada, vacía o caducada), el `sudo -l` de cada
+cuenta que pueden nombrar las reglas de sudoers, `doas.conf`, las reglas de polkit, los grupos, `authorized_keys`
+(huellas y opciones), la configuración efectiva de `sshd`, los accesos del journal y de `wtmp`, las capacidades de los
+ficheros, los programas set-uid, las rutas sensibles en las que puede escribir cada cuenta, los crontab, linger, los
+contenedores sin root, y los procesos y puertos que tiene cada cuenta ahora. Los hashes de las contraseñas y las llaves
+privadas nunca se enseñan ni se guardan.
+
+`arx users explain <cuenta>` es el análisis a fondo: qué le da su nivel, su línea de tiempo (cuándo la vio Arx, su
+contraseña y sus llaves, sus accesos), lo que no encaja con la línea base y una recomendación. Con un proveedor de IA
+configurado lo escribe tu IA a partir de un expediente de hechos que Arx comprobó, cada uno con su procedencia; sin IA,
+Arx lo escribe con su plantilla.
+
+Mientras vigila, Arx te avisa una vez cuando una **cuenta nueva llega a nivel 3 o 4**: una cuenta creada después de la
+línea base que puede instalar programas o hacerlo todo.
 
 ### 5.2 `arx recon`: el mapa del servidor
 
@@ -4011,6 +4103,8 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx explain` | `[<id>] [--json]` | toda la historia de un incidente |
 | `arx blocks` | `[keep\|permanent\|share\|lift <ref>] [--preview]` | lo que una intrusión dejó bloqueado sin plazo: mantener, permanente, compartir con la red, levantar (cuenta) |
 | `arx triage` | `[--json]` | ¿este servidor ya está comprometido? (sección 5.1.1) |
+| `arx report` | `[--format text\|md\|json\|pdf] [-o <fichero>] [--no-ai]` | lo que Arx encuentra en este servidor, en llano, y lo que está limpio (sección 5.1.2) |
+| `arx users` | `[--all] [--json]`, `explain <cuenta> [--no-ai] [--json]` | quién puede entrar o actuar, su nivel de peligro y sus señales (sección 5.1.3) |
 | `arx ai` | `status`, `level <sev>=<0-3>…`, `shadow on\|off`, `history [-n N]`, `label <id> tp\|fp\|unsure`, `decisions [--forget F]`, `spend`, `learned [add <fp>] [--forget F]`, `pending [list\|run\|show [<id>]\|undo <id>\|choose <id> <n>]`, `key set\|remove\|test <provider> [--model M] [--stdin] [--no-test]` | el operador IA y lo que decide sobre los pendientes (sección 7.9) |
 | `arx account` | `list`, `init <nombre>`, `invite <nombre> --role admin\|subadmin [--perms …]`, `enroll <nombre>`, `remove <nombre>`, `perms <nombre> <permisos>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <nombre>`, `reopen <nombre> [canal]`, `key [list\|add\|remove]`, `channel telegram\|console [<nombre>]` | las cuentas de Arx: superadmin, admins y subadmins (sección 7.12) |
 | `arx config` | `show [--all]`, `keys`, `get <clave>`, `set <clave> <valor>`, `unset <clave>`, `--json` | toda la configuración por consola (sección 7.11) |

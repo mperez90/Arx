@@ -87,7 +87,7 @@ anywhere you did not configure.
 ### 1.4 Protected from minute zero
 
 Arx protects a server from the moment it is installed. It first checks that the server is not already compromised
-(`arx triage`), then guards and learns at the same time:
+(`arx triage`, inside the report of what it finds: `arx report`), then guards and learns at the same time:
 
 - **What is unequivocal is contained from the first minute**, with or without `--enforce`: a confirmed intrusion,
   ransomware, a reverse shell, a program running from memory, a miner, a webshell, brute force, a scan, a flood and a
@@ -112,9 +112,10 @@ sudo sh install.sh
 # 2. Configure: language, your superadmin account, and optionally a model and Telegram (section 5.1)
 sudo arx setup
 
-# 3. It ends with «Start protecting now?» (yes): a check that the server is not already compromised
-#    (arx triage), then the 24/7 service, which contains the unequivocal at once and learns what is normal here,
-#    sealing the baseline by itself (3 days by default). By hand: sudo arx triage && sudo arx service install
+# 3. It ends with «Start protecting now?» (yes): the report of what Arx finds (arx report, with the check that the
+#    server is not already compromised), then the 24/7 service, which contains the unequivocal at once and learns
+#    what is normal here, sealing the baseline by itself (3 days by default). By hand: sudo arx report && sudo arx
+#    service install
 
 # 4. Look at the server once, and check that everything really works
 sudo arx recon
@@ -651,7 +652,7 @@ code. An answers file is only for a first install: once accounts exist, Arx refu
 ### 5.1.1 `arx triage`: is this server already compromised?
 
 ```bash
-sudo arx triage            # a one-time check; `arx setup` runs it before protecting
+sudo arx triage            # a one-time check; `arx setup` runs it inside the report (5.1.2)
 sudo arx triage --json     # the findings as JSON
 ```
 
@@ -679,6 +680,94 @@ normal. This check needs no baseline. It looks for what an attack leaves on a Li
 What it finds is never learned as normal. The guard contains what is unequivocal in its first sweep, as always. If a
 kernel or system program was replaced, the safe way out is to reinstall and restore your data from a backup. Exit
 code 2 means there was something serious.
+
+### 5.1.2 `arx report`: what Arx found on this server, in plain words
+
+```bash
+sudo arx report                              # in the terminal
+sudo arx report --format pdf -o report.pdf   # to keep it or send it (also md and json)
+sudo arx report --no-ai                      # Arx's own wording, without asking your AI
+```
+
+The report brings together what Arx's detectors find and says it plainly, for someone who is not a security expert.
+It changes nothing on the server. Arx writes it by itself twice:
+
+- at the end of `arx setup`: the first full review, without waiting for the baseline (it includes the check of 5.1.1);
+- when the baseline is sealed (`arx learn --seal`, or by itself at the end of the automatic learning): the second
+  version, with what Arx learned.
+
+And whenever you ask for it. Its sections:
+
+| Section | What it looks at |
+|---|---|
+| Summary | one sentence («I found nothing that points to an intrusion» / «There are 2 thing(s) to look at today») and the number of findings by severity |
+| Intrusions and attacks in progress | the connections of every process, shells talking to the outside, addresses the vaccines flag, the access log of the last 14 days and what the guard saw in the last 7 days |
+| Miners | every running program, by its name and command line, and what the guard saw |
+| Backdoors and persistence | cron, systemd, shell start-up files, `rc.local`, `ld.so.preload`, repositories, `sshd`, uid 0 accounts, empty passwords, recent SSH keys and set-uid programs |
+| Rootkits | the system programs against their packages, kernel modules and taint, kernel hooks, hidden processes, BPF programs and hidden ports |
+| Files no package installed | the programs in the system folders (`bin`, `sbin`, `libexec`, cron, `init.d`, `profile.d`, motd) against the package database, with their sha256 |
+| Ports | every listening port, the program and account behind it, its package and whether it was in the baseline |
+| Accounts | the summary of `arx users` (5.1.3): the critical and high accounts and the ones with signals |
+| What is clean | what was checked and came out clean, so you see what was looked at |
+
+Each finding carries its evidence (file, process, account, origin, date), how certain Arx is (high, medium or low) and
+what to do. With an AI provider configured, the «In plain words» part is written by your AI from those same findings:
+it explains them and cites them by their id (R1, R2…), and a point that cites nothing listed is dropped. Without AI,
+Arx writes it from its own template. The last report is kept in `/var/lib/arx/report.json`; a file you ask for with
+`-o` is written readable only by root (0600).
+
+### 5.1.3 `arx users`: who can do what on this server
+
+```bash
+sudo arx users                   # every account that can log in or act, the most dangerous first
+sudo arx users --all             # also the ones that cannot log in or act
+sudo arx users explain deploy    # one account in depth
+sudo arx users --json
+```
+
+Every account on the server gets a **danger level**: how much harm it could do if an intruder used it. Arx takes the
+highest level the account reaches by any path, and says which path it is:
+
+| Level | Name | What it means | What gives it, for example |
+|---|---|---|---|
+| 4 | Critical | It can do anything on the server, like the administrator. | uid 0; sudo for everything, or for a program that opens an administrator shell; doas; polkit as administrator; the docker, lxd, incus-admin, libvirt or disk groups; being able to change sudoers, systemd units, the system cron, `/etc/passwd` or the programs root runs; a set-uid program no package installed; a capability that turns a program into the administrator |
+| 3 | High | It can install programs or change the system configuration. | sudo on the package manager, on systemctl or on a fixed command; polkit rules to install software or manage services; the adm, systemd-journal or shadow groups; dangerous capabilities on programs it can run; changing the code of the website or of a service |
+| 2 | Medium | It can leave programs running in its name and open services. | logging in with a password or an SSH key, its own crontab, its own services with linger, containers without root |
+| 1 | Low | It can log in, but cannot leave anything running or gain more permissions. | a restricted shell, an SSH key that only runs a fixed command, a service account that only runs its service |
+| 0 | No access | It cannot log in or act. | locked, no login shell, no keys or password |
+
+Each account is a short card:
+
+```
+deploy · Critical — "It can do anything on the server, like the administrator", because it is in the docker group: it can start a container with the whole disk of the server inside.
+    Access: password locked · 1 SSH key(s) · last login 2026-12-18 from 203.0.113.5
+    Signals: its SSH keys changed 3 day(s) ago (/home/deploy/.ssh/authorized_keys)
+```
+
+**Signals** go apart from the level: a low account can be suspicious and a critical one can be normal. Arx shows:
+
+- an account that appeared after the baseline was sealed (or after Arx started watching the accounts), and whether it
+  was during the maintenance pause of an Arx account;
+- uid 0 that is not root, or a uid shared by two accounts;
+- SSH keys changed recently, or a key added after the baseline was sealed;
+- a login from a network Arx had not seen for that account;
+- an account inactive for months that is suddenly active again;
+- an empty password, or a level 3-4 account that can log in over SSH with just a password (no second factor);
+- a powerful group it was not in when the baseline was sealed;
+- a link to a finding of the report (a miner running as it, a file of its in a system folder).
+
+What Arx reads: `passwd`, `shadow` (only whether the password is set, locked, empty or expired), `sudo -l` of each
+account the sudoers rules can name, `doas.conf`, polkit rules, the groups, `authorized_keys` (fingerprints and
+options), the effective `sshd` configuration, the logins in the journal and in `wtmp`, file capabilities, set-uid
+programs, the sensitive paths each account can write, crontabs, linger, containers without root, and the processes and
+ports each account has now. Password hashes and private keys are never shown or saved.
+
+`arx users explain <account>` is the in-depth look: what gives it its level, its timeline (when Arx saw it, its password
+and keys, its logins), what does not fit the baseline and a recommendation. With an AI provider configured, your AI
+writes it from a dossier of facts Arx verified, each with its source; without AI, Arx writes it from its template.
+
+While it guards, Arx tells you once when a **new account reaches level 3 or 4**: an account created after the baseline
+that can install programs or do anything.
 
 ### 5.2 `arx recon`: map the server
 
@@ -3947,6 +4036,8 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx explain` | `[<id>] [--json]` | the whole story of an incident |
 | `arx blocks` | `[keep\|permanent\|share\|lift <ref>] [--preview]` | what an intrusion left blocked with no time limit: keep, make permanent, share with the network, lift (an account: section 7.12) |
 | `arx triage` | `[--json]` | is this server already compromised? (section 5.1.1) |
+| `arx report` | `[--format text\|md\|json\|pdf] [-o <file>] [--no-ai]` | what Arx finds on this server, in plain words, and what is clean (section 5.1.2) |
+| `arx users` | `[--all] [--json]`, `explain <account> [--no-ai] [--json]` | who can log in or act, their danger level and their signals (section 5.1.3) |
 | `arx ai` | `status`, `level <sev>=<0-3>…`, `shadow on\|off`, `history [-n N]`, `label <id> tp\|fp\|unsure`, `decisions [--forget F]`, `spend`, `learned [add <fp>] [--forget F]`, `pending [list\|run\|show [<id>]\|undo <id>\|choose <id> <n>]`, `key set\|remove\|test <provider> [--model M] [--stdin] [--no-test]` | the AI operator and what it decides about pending items (section 7.9) |
 | `arx account` | `list`, `init <name>`, `invite <name> --role admin\|subadmin [--perms …]`, `enroll <name>`, `remove <name>`, `perms <name> <perms>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <name>`, `reopen <name> [channel]`, `key [list\|add\|remove]`, `channel telegram\|console [<name>]` | the Arx accounts: superadmin, admins and subadmins (section 7.12) |
 | `arx config` | `show [--all]`, `keys`, `get <key>`, `set <key> <value>`, `unset <key>`, `--json` | every setting from the console (section 7.11) |

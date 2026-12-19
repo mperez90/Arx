@@ -112,7 +112,9 @@ LEARNING_KINDS = frozenset({
     "kernel_shield_degraded",
     # 0.1.2 · canarios (idea A): el eco externo de un cebo no depende de lo normal del servidor
     "canary_echo", "canary_echo_hijack", "canary_echo_stale", "canary_echo_key", "canary_echo_flooded",
-    "canary_key_read"})
+    "canary_key_read",
+    # 0.1.3 (F1): una cuenta nueva con mucho poder se avisa también mientras Arx aprende
+    "account_new_powerful"})
 _last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
 
 
@@ -1591,6 +1593,8 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     sets = base.get("sets") or {}  # uid 0 cuesta un 0,002 %: cada barrido, sin depender de los eventos (RV de Q)
     uid0 = _quietly(lambda: sensors.detect_uid0_accounts(known=sets.get("uid0_accounts") or ()), None)
     findings += uid0 or []
+    from arx.modules import users   # 0.1.3 (F1, §9-5): una cuenta nueva de nivel 3-4, una vez (solo si cambian las cuentas)
+    findings += _quietly(users.new_account_findings, [])
     try:   # 0.1.2 · lim-kernel: con --enforce y la base madura, kshield niega también a los servicios no aprendidos
         from arx.modules import kcover
         kcover.set_shield_mode(bool(enforce) and bool((base.get("meta") or {}).get("sealed"))

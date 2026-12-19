@@ -47,6 +47,8 @@ KIND_ACTIONS: dict[str, tuple[str, ...]] = {
     "falco": (), "auditd": (),
     # 0.1.2 · canarios: el eco de un cebo usado fuera; la IA no bloquea a nadie por él (puede ser el administrador)
     "canary_echo": (), "canary_echo_hijack": (),
+    # 0.1.3 (F1): una cuenta nueva con poder solo se avisa; puede ser la que acabas de crear
+    "account_new_powerful": (),
 }
 ALWAYS = ("none", "keep", "escalate", "release")
 
