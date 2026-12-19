@@ -40,6 +40,7 @@ Los scripts que lee un intérprete y las librerías que se cargan los juzgan los
 from __future__ import annotations
 
 import collections
+import contextlib
 import ctypes
 import errno
 import fnmatch
@@ -681,6 +682,8 @@ class Gate:
         self.last_walk = 0.0
         self.tops: list[str] = []
         self.bpf = None                # backend bpf-lsm (bpflsm.Enforcer) si está activo
+        self.keeper = None             # la autoprotección (su conjunto fijado guarda también el backend: gatepin)
+        self.bpf_pin_why: str | None = None
         self.bpf_why: str | None = None
         self.bpf_denied = 0
         self.bpf_polled = 0.0
@@ -713,16 +716,12 @@ class Gate:
         from arx.modules import bpflsm
         want = self.mode == "prevent" and settings(self.cfg)["backend"] == "bpf-lsm" and not self.root
         if not want:
-            if self.bpf is not None:
-                self.bpf.close()
-                self.bpf = None
+            self._bpf_drop()
             self.bpf_why = None if settings(self.cfg)["backend"] != "bpf-lsm" else tr("only in prevent mode")
             return
         if any(not a.get("unit") and a.get("uid") is None for a in self.policy.allow):
             # también si aparecen con el backend ya cargado: el núcleo no sabe de rutas, y negaría lo que permitiste
-            if self.bpf is not None:
-                self.bpf.close()
-                self.bpf = None
+            self._bpf_drop()
             self.bpf_why = tr("there are allows without a service (by path or hash): the kernel cannot match them; "
                               "scope them with --unit, or stay on fanotify")
             return
@@ -745,9 +744,47 @@ class Gate:
             self.bpf.set_zones(kernel_zone_devs(self.zones))
             self.bpf.protect({**service_cgroups(skip=own), **user_cgroups(users)})
         except OSError as e:     # el mapa no se pudo poner al día: mejor fanotify que una protección a medias
-            self.bpf.close()
-            self.bpf = None
+            self._bpf_drop()
             self.bpf_why = f"{type(e).__name__}: {str(e)[:200]}"
+            return
+        self._bpf_pin()
+
+    def _bpf_drop(self) -> None:
+        """El gate deja de decidir en el núcleo (por la política): primero lo fijado, después los descriptores."""
+        if self.bpf is None:
+            return
+        bpf, self.bpf = self.bpf, None
+        try:
+            bpf.unpin()
+        except OSError as e:
+            self.bpf_pin_why = f"unpin: {type(e).__name__}: {str(e)[:160]}"
+        bpf.close()
+
+    def _bpf_pin(self) -> None:
+        """0.1.2 (gatepin): con la autoprotección y su conjunto fijado, el backend se fija dentro: si el gate muere,
+        se cuelga o lo matan, el núcleo sigue negando con la última política mientras dure el latido (GATE_GRACE_S), y
+        el gate siguiente pone el suyo. Lo de un gate anterior en ese conjunto se quita antes (su política es vieja)."""
+        from arx.modules import bpflsm
+        sec = getattr(self.keeper, "sec", None)
+        if self.bpf is None:
+            # sin backend en el núcleo (observar, fanotify, permisos por ruta): lo que dejó un gate anterior en el
+            # conjunto, fuera ya (no esperar al plazo del latido)
+            if sec is not None and sec.pinned and sec.path and not getattr(self, "_stale_dropped", False):
+                with contextlib.suppress(OSError):
+                    bpflsm.drop_gate_pins(sec.path)
+                    self._stale_dropped = True
+            return
+        if sec is None or not sec.pinned or not sec.path:
+            self.bpf.pinned = None           # sin conjunto (o se quitó con lo suyo dentro): vive con el gate
+            return
+        if self.bpf.pinned == sec.path:
+            return
+        try:
+            bpflsm.drop_gate_pins(sec.path)
+            sec.guard_ids(self.bpf.pin_into(sec.path))
+            self.bpf_pin_why = None
+        except OSError as e:
+            self.bpf_pin_why = f"{type(e).__name__}: {str(e)[:160]}"
 
     def _kernel_users(self) -> set[int]:
         """B2: las cuentas sin administración con sesión, cuyo exec desde un tmpfs decide el núcleo. Sin la lista de
@@ -773,6 +810,10 @@ class Gate:
         if self.bpf is None or time.monotonic() - self.bpf_polled < 1.0:
             return
         self.bpf_polled = time.monotonic()
+        try:
+            self.bpf.beat()                  # gatepin: vivo y contestando; sin esto, lo fijado deja de negar solo
+        except OSError:
+            pass
         try:
             got = self.bpf.denials()
         except OSError:
@@ -1929,6 +1970,7 @@ def _save_status(g: Gate) -> None:
     sig = (g.mode, len(g.file_marks), g.dir_marks, tuple(sorted(g.zones)), len(g.failed), tuple(sorted(g.counts.items())),
            bool(_seccomp_state.get("on")), len(_refused_where),
            g.bpf is not None, g.bpf_why, len(g.kernel_cgroups()), getattr(g, "brake", None) is not None,
+           getattr(g.bpf, "pinned", None), getattr(g, "bpf_pin_why", None),
            getattr(g, "brake_why", None), getattr(g, "brake_denied", 0),
            vitals.silenced_status(0)["total"].bit_length())   # 05-B R7: al doblarse lo apartado, no en cada uno
     if getattr(g, "_saved_sig", None) == sig:
@@ -1944,7 +1986,9 @@ def _save_status(g: Gate) -> None:
         "failed": g.failed[:20], "counts": dict(g.counts),
         "backend": {"name": settings(g.cfg)["backend"], "kernel": g.bpf is not None, "why": g.bpf_why,
                     "protected": len({*g.bpf.protected.values()}) if g.bpf is not None else 0,
-                    "denied": g.bpf_denied},
+                    "denied": g.bpf_denied,
+                    # gatepin: fijado en el conjunto de la autoprotección (sigue negando si el gate muere)
+                    "pinned": bool(getattr(g.bpf, "pinned", None)), "pin_why": getattr(g, "bpf_pin_why", None)},
         "brake": {"on": getattr(g, "brake", None) is not None, "why": getattr(g, "brake_why", None),
                   "hooks": list(getattr(getattr(g, "brake", None), "hooks", []) or []),
                   "denied": getattr(g, "brake_denied", 0)},
@@ -2077,6 +2121,16 @@ def keeps_verifier() -> bool:
     return accounts.exist() or accounts.governs_mark()
 
 
+def _drop_stale_gate_pins(keeper) -> None:
+    """0.1.2 (gatepin): lo que un gate anterior fijó en el conjunto de la autoprotección, fuera (este gate no decide
+    exec en el núcleo). El núcleo solo lo deja al gate registrado; si aún no lo está, el plazo del latido lo apaga."""
+    from arx.modules import bpflsm
+    sec = getattr(keeper, "sec", None)
+    if sec is not None and sec.pinned and sec.path:
+        with contextlib.suppress(OSError):
+            bpflsm.drop_gate_pins(sec.path)
+
+
 def _verifier_only(cfg: dict | None) -> int:
     """Lo mínimo del gate cuando lo demás está apagado o no puede arrancar aquí: el socket de las cuentas y la
     autoprotección (si el núcleo la admite), con su vigía de systemd."""
@@ -2088,6 +2142,7 @@ def _verifier_only(cfg: dict | None) -> int:
     keeper.serve()
     keeper.start_follow()
     keeper.sync()
+    _drop_stale_gate_pins(keeper)    # gatepin: sin bloqueo previo, nada del gate anterior sigue negando
     _sd_notify("READY=1")
     print(tr("▸ Arx gate: only the account checks and self-protection (the rest is off or unavailable here)"),
           flush=True)
@@ -2151,10 +2206,11 @@ def run_service(cfg: dict | None = None) -> int:
         selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
         selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
         keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
+        g.keeper = keeper
         # los programas del freno y del backend también son de Arx: nadie fuera de Arx los pide por su id (modguard)
         keeper.extra_fds = lambda: list(getattr(g.brake, "fds", None) or []) + [
             fd for fd in (getattr(g.bpf, k, None) for k in ("protect_fd", "denied_fd", "zones_fd", "prog_fd",
-                                                              "link_fd"))
+                                                              "link_fd", "hb_fd"))
             if isinstance(fd, int) and fd >= 0]
         # B101: quién escribe los scripts de los servicios con una ventana de cuenta abierta (lo marca la autoprotección
         # al abrirse la ventana, antes de contestar); una lease de lectura que alguien rompa no avisa con SIGIO
@@ -2167,6 +2223,7 @@ def run_service(cfg: dict | None = None) -> int:
         keeper.serve()
         keeper.start_follow()
         keeper.sync()
+        g._bpf_pin()
 
         def watchdog():
             """Vigía: una respuesta que tarda más de STALL_S suelta el grupo, para que el sistema no espere. Y al
@@ -2273,6 +2330,7 @@ def run_service(cfg: dict | None = None) -> int:
                 new_mode = effective_mode(g.cfg)
                 if new_mode == "off" and g.mode != "off":
                     # apagado el bloqueo previo: las marcas de zonas se quitan empezando de nuevo (solo ficheros)
+                    g._bpf_drop()  # gatepin: lo fijado tampoco sigue negando (os._exit no pasa por el finally)
                     g.release()   # gatefix: el grupo de permiso primero, con lo pendiente contestado
                     _append_events(list(g.queue))
                     _save_status(g)

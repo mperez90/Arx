@@ -57,6 +57,11 @@ MAX_PROTECT = 4096
 MAX_DENIED = 4096
 MAX_ZONES = 256
 LOG_SIZE = 1 << 20
+# 0.1.2 (gatepin): fijado en el conjunto protegido, el programa del gate sigue negando mientras el gate lata; sin
+# latido durante este plazo (el gate no vuelve: Arx quitado a la fuerza, un fallo que se repite) deja de negar
+GATE_GRACE_S = 300
+GATE_GRACE_NS = GATE_GRACE_S * 1_000_000_000
+GATE_PINS = ("g_link", "g_protect", "g_denied", "g_zones", "g_hb")
 
 
 # ── BTF ──────────────────────────────────────────────────────────────────────
@@ -249,7 +254,25 @@ def assemble(parts: list) -> bytes:
     return bytes(out)
 
 
-def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int) -> bytes:
+def _s32(v: int) -> int:
+    """Los 32 bits de un inmediato, con su patrón (insn los empaqueta con signo)."""
+    return v - (1 << 32) if v > 0x7FFFFFFF else v
+
+
+def _beat_ok(hb_fd: int | None) -> list:
+    """0.1.2 (gatepin): solo se niega si el gate latió hace menos de GATE_GRACE_S. Fijado, el programa sigue
+    enganchado aunque el gate muera; si el gate no vuelve, deja de negar solo (nada niega para siempre sin Arx).
+    Usa r0-r3; con el latido viejo, a «allow»."""
+    if hb_fd is None:
+        return []
+    return [st_w(10, -36, 0), ld_map_fd(1, hb_fd), mov_reg(2, 10), add_imm(2, -36), call(HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, "allow"),
+            ldx_dw(3, 0, 0), call(HELPER_KTIME), insn(0x1F, 0, 3),        # r0 = ahora − latido (sub64 reg)
+            insn(0x18, 2, 0, 0, _s32(GATE_GRACE_NS & 0xFFFFFFFF)), insn(0, 0, 0, 0, _s32(GATE_GRACE_NS >> 32)),
+            ("jgt_reg", 0, 2, "allow")]
+
+
+def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int, hb_fd: int | None = None) -> bytes:
     """El programa LSM. r6 = ctx; r7 = inodo; r8 = cgroup de la UNIDAD de quien ejecuta.
 
     Solo los tmpfs que vigila el gate (los de escritura para todos: su s_dev en el mapa `zones`): un memfd vive en el
@@ -291,6 +314,7 @@ def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int) -> bytes:
         call(HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "allow"),            # no es un servicio protegido
         "hit",
+        *_beat_ok(hb_fd),
         ld_map_fd(1, denied_fd),
         mov_reg(2, 10), add_imm(2, -8),
         call(HELPER_MAP_LOOKUP),
@@ -566,15 +590,19 @@ class Enforcer:
         self.protect_fd = map_create(8, 4, MAX_PROTECT, b"arx_protect")
         self.denied_fd = map_create(8, 16, MAX_DENIED, b"arx_denied")
         self.zones_fd = map_create(4, 4, MAX_ZONES, b"arx_zones")
+        self.hb_fd = -1
         try:
-            self.prog_fd, self.log = prog_load(program(self.off, self.protect_fd, self.denied_fd, self.zones_fd),
-                                               self.off["hook"])
+            self.hb_fd = map_create(4, 8, 1, b"arx_gate_hb", BPF_MAP_TYPE_ARRAY)
+            self.beat()
+            self.prog_fd, self.log = prog_load(program(self.off, self.protect_fd, self.denied_fd, self.zones_fd,
+                                                       self.hb_fd), self.off["hook"])
             self.link_fd = attach(self.prog_fd)
         except BaseException:
-            for fd in (self.protect_fd, self.denied_fd, self.zones_fd, getattr(self, "prog_fd", -1)):
+            for fd in (self.protect_fd, self.denied_fd, self.zones_fd, self.hb_fd, getattr(self, "prog_fd", -1)):
                 if fd >= 0:
                     os.close(fd)
             raise
+        self.pinned: str | None = None            # el conjunto protegido donde quedó fijado (gatepin)
         self.protected: dict[int, str] = {}       # cgroup id → unidad
         self.zones: set[int] = set()              # dev_t del núcleo de los tmpfs vigilados
         self.seen: dict[int, int] = {}            # cgroup id → veces ya contadas
@@ -611,9 +639,38 @@ class Enforcer:
                 out.append({"cgroup": cg, "unit": self.protected.get(cg), "n": new, "ino": ino})
         return out
 
+    def beat(self) -> None:
+        """El latido del gate (CLOCK_MONOTONIC, el reloj de bpf_ktime_get_ns): lo llama el gate cada segundo."""
+        if self.hb_fd >= 0:
+            map_update(self.hb_fd, struct.pack("<I", 0), struct.pack("<Q", time.monotonic_ns()))
+
+    def pin_into(self, path: str) -> dict:
+        """0.1.2 (gatepin): fija enlace y mapas dentro del conjunto protegido de la autoprotección. Lo que protege ese
+        conjunto lo protege a él: nadie más que el gate o el guardián registrados lo quita, lo mueve, desmonta bpffs ni
+        pide sus mapas para escribir (sus ids, devueltos aquí, van a «ids» del conjunto). Muerto el gate, el núcleo
+        sigue negando mientras dure el plazo del latido; el gate siguiente lo sustituye por el suyo."""
+        done = []
+        try:
+            for name, fd in zip(GATE_PINS, (self.link_fd, self.protect_fd, self.denied_fd, self.zones_fd, self.hb_fd)):
+                obj_pin(fd, os.path.join(path, name))
+                done.append(name)
+        except BaseException:
+            drop_gate_pins(path, done)
+            raise
+        self.pinned = path
+        return {name: map_info(fd)["id"] for name, fd in zip(GATE_PINS[1:], (self.protect_fd, self.denied_fd,
+                                                                               self.zones_fd, self.hb_fd))}
+
+    def unpin(self) -> None:
+        """Quita lo fijado (el gate deja de decidir en el núcleo: modo observar, otro backend, permisos por ruta)."""
+        if self.pinned:
+            path, self.pinned = self.pinned, None
+            drop_gate_pins(path)
+
     def close(self) -> None:
-        """Suelta el enlace: el núcleo deja de preguntar al programa (todo abierto)."""
-        for name in ("link_fd", "prog_fd", "protect_fd", "denied_fd", "zones_fd"):
+        """Suelta los descriptores. Sin fijar, el enlace se suelta y el núcleo deja de preguntar al programa; fijado en
+        el conjunto, sigue decidiendo mientras dure el latido o hasta que se quite el conjunto."""
+        for name in ("link_fd", "prog_fd", "protect_fd", "denied_fd", "zones_fd", "hb_fd"):
             fd = getattr(self, name, -1)
             if fd >= 0:
                 try:
@@ -1451,6 +1508,16 @@ def file_key(kdev: int, ino: int) -> bytes:
     return struct.pack("<QII", int(ino), int(kdev) & 0xFFFFFFFF, 0)
 
 
+def drop_gate_pins(path: str, names=GATE_PINS) -> None:
+    """0.1.2 (gatepin): quita del conjunto lo fijado del gate (lo de un gate anterior, o el propio al dejar el núcleo).
+    Solo lo deja el núcleo al gate registrado o con el conjunto vacante."""
+    for n in names:
+        try:
+            os.unlink(os.path.join(path, n))
+        except FileNotFoundError:
+            pass
+
+
 def discard_set(path: str) -> None:
     """Quita un conjunto fijado (los ficheros y el directorio). Solo lo deja el núcleo si está vacante o si quien lo
     pide es el gate registrado en él; si no, BpfError/OSError (EPERM)."""
@@ -1546,6 +1613,13 @@ class SecretGuard:
         g.files = {(struct.unpack("<QII", k)[1], struct.unpack("<QII", k)[0])
                    for k in map_items(fds["files"], 16, 4, MAX_SEC_FILES)}
         return g
+
+    def guard_ids(self, ids: dict) -> None:
+        """0.1.2 (gatepin): mapas de fuera del conjunto fijados en él (los del gate): solo el registrado los pide para
+        escribir (sec_map_program mira «ids»)."""
+        for name, mid in ids.items():
+            map_update(self.fds["ids"], struct.pack("<I", int(mid)), struct.pack("<I", 1))
+            self.ids[name] = int(mid)
 
     def set_who(self, entries) -> None:
         """Exactamente esos registrados: {(tgid, rol, comienzo en ticks)}."""

@@ -1,0 +1,130 @@
+#!/bin/bash
+# Dentro de la VM, como root (lo llama lab/gatepin-lab.sh): gatepin con paquetes de verdad.
+#   run.sh OLD.deb NEW.deb ETIQUETA FINAL     FINAL = remove (desinstalar con permiso) | off (arx protect off)
+# 1. OLD instalado desde cero: cuenta del lab, guardia --enforce, gate en prevent con backend bpf-lsm, autoprotección;
+#    un servicio de prueba (imp-svc) intenta ejecutar desde /dev/shm.
+# 2. dpkg -i NEW: el gate nuevo fija su backend en el conjunto de la autoprotección.
+# 3. SIGKILL al gate (con la ventana de la cuenta abierta): mientras vuelve, el núcleo sigue negando; vuelto, otra vez fijado.
+# 4. (GRACE=1) el gate no vuelve (enmascarado): sigue negando y, pasado GATE_GRACE_S sin latido, deja de negar solo.
+# 5. FINAL: desinstalar con el permiso de retirada, o apagar la autoprotección: nada del gate queda fijado ni negando.
+set -u
+OLD=$1; NEW=$2; TAG=$3; FINAL=${4:-remove}
+DIR=$(cd "$(dirname "$0")" && pwd)
+ACCT=labadmin; KEY="una clave larga del laboratorio"
+OK=0; BAD=0
+pass() { echo "  ✓ $*"; OK=$((OK + 1)); }
+fail() { echo "  ✗ $*"; BAD=$((BAD + 1)); }
+check() { local d="$1"; shift; if "$@"; then pass "$d"; else fail "$d"; fi; }
+acct() { bash "$DIR/acct.sh" "$@" >/tmp/gp-acct.log 2>&1; }
+gpid() { systemctl show -p MainPID --value arx-gate; }
+pins() { ls /sys/fs/bpf/arx-sec-*/g_link 2>/dev/null | wc -l; }
+
+clean_slate() {
+    if [ -e /etc/systemd/system/arx.service.d/50-arx-protect.conf ] && command -v arx >/dev/null; then
+        acct protect off
+    fi
+    systemctl disable --now arx arx-gate arx-firewall >/dev/null 2>&1
+    pkill -9 -f "[a]rx.pyz" 2>/dev/null
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1
+    rm -rf /etc/arx /var/lib/arx /etc/ld.so.preload /etc/systemd/system/arx*.service /etc/systemd/system/arx*.timer \
+        /etc/systemd/system/arx-maintenance.slice /etc/systemd/system/*.service.d/9[01]-arx-*.conf \
+        /etc/systemd/system/arx.service.d /run/arx /usr/lib/arx /run/systemd/system/arx-gate.service
+    nft delete table inet arx 2>/dev/null; systemctl daemon-reload; systemctl reset-failed >/dev/null 2>&1
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1
+    rm -rf /usr/lib/arx
+}
+
+svc_up() {
+    systemctl stop imp-svc >/dev/null 2>&1; systemctl reset-failed imp-svc >/dev/null 2>&1
+    mkdir -p /run/imp-runner; rm -f /run/imp-runner/*; mkfifo /run/imp-runner/imp-svc.fifo
+    systemd-run --quiet --unit=imp-svc python3 "$DIR/unit_runner.py" imp-svc
+    cp /bin/true /dev/shm/imp-true; chmod 755 /dev/shm/imp-true
+}
+
+svc_exec() {   # código de salida de /dev/shm/imp-true lanzado por imp-svc (0 = corrió; 201 = EPERM)
+    local id=$RANDOM$RANDOM
+    timeout 10 bash -c "echo '{\"id\": \"$id\", \"argv\": [\"/dev/shm/imp-true\"]}' > /run/imp-runner/imp-svc.fifo" || { echo X; return; }
+    for _ in $(seq 100); do
+        [ -f /run/imp-runner/imp-svc.$id.rc ] && { cat /run/imp-runner/imp-svc.$id.rc; rm -f /run/imp-runner/imp-svc.$id.rc; return; }
+        sleep 0.05
+    done
+    echo T
+}
+
+denied() { [ "$(svc_exec)" = 201 ] || [ "$(svc_exec)" = 213 ]; }
+runs() { [ "$(svc_exec)" = 0 ]; }
+
+echo "── $TAG → $(dpkg-deb -f "$NEW" Version) (final: $FINAL)"
+clean_slate
+DEBIAN_FRONTEND=noninteractive dpkg -i "$OLD" >/tmp/gp-old.log 2>&1 || { fail "no se instaló $TAG"; tail -3 /tmp/gp-old.log; exit 1; }
+( umask 077; printf '{"lang": "en", "admin_name": "%s", "admin_key": "%s", "baseline_days": 1, "tier": "core", "min_sev": "high", "ip_response": "block", "require_key": false}\n' \
+    "$ACCT" "$KEY" > /root/answers.json )
+arx setup --answers /root/answers.json >/dev/null 2>&1; rm -f /root/answers.json /root/lab-totp-$ACCT
+bash "$DIR/acct.sh" status >/dev/null 2>&1   # guarda el secreto de la cuenta antes de que el gate se lo quede
+arx recon >/dev/null 2>&1; arx learn >/dev/null 2>&1; arx learn >/dev/null 2>&1; arx learn --seal >/dev/null 2>&1
+arx service install --enforce >/dev/null 2>&1
+svc_up
+acct gate on; sleep 3
+acct gate backend bpf-lsm
+acct gate prevent --force
+arx protect on >/dev/null 2>&1 || acct protect on
+sleep 20
+echo "  antes: $(dpkg-query -W -f '${Version}' arx) · gate $(systemctl is-active arx-gate) · $(arx gate status 2>/dev/null | grep -m1 -i -E 'kernel|backend' | sed 's/^ *//')"
+check "con $TAG, el servicio no ejecuta desde /dev/shm" denied
+
+DEBIAN_FRONTEND=noninteractive timeout 400 dpkg -i "$NEW" >/tmp/gp-new.log 2>&1; RC=$?
+for _ in $(seq 60); do systemctl is-active -q arx-gate && [ "$(pins)" -ge 1 ] && break; sleep 1; done
+sleep 5
+check "dpkg -i del paquete nuevo (rc=$RC)" [ "$RC" = 0 ]
+check "el gate nuevo fijó su backend en el conjunto ($(ls -d /sys/fs/bpf/arx-sec-* 2>/dev/null | tr '\n' ' '))" [ "$(pins)" -ge 1 ]
+check "y el servicio sigue sin ejecutar desde /dev/shm" denied
+
+# 3. SIGKILL al gate
+acct protect unlock
+G=$(gpid); kill -9 "$G"; T0=$(date +%s.%N)
+ran=0; tries=0
+for _ in $(seq 30); do
+    systemctl is-active -q arx-gate && [ "$(gpid)" != "$G" ] && [ "$(gpid)" != 0 ] && break
+    r=$(svc_exec); tries=$((tries + 1)); [ "$r" = 0 ] && ran=$((ran + 1))
+done
+echo "  SIGKILL al gate $G: $tries intentos mientras volvía, $ran corrieron"
+check "con el gate muerto, nada corrió" [ "$ran" = 0 ]
+for _ in $(seq 60); do systemctl is-active -q arx-gate && [ "$(pins)" -ge 1 ] && break; sleep 1; done
+sleep 20
+check "el gate vuelto lo fija otra vez" [ "$(pins)" -ge 1 ]
+check "y sigue negando" denied
+
+# 4. el gate no vuelve: el latido se apaga y deja de negar solo
+if [ "${GRACE:-0}" = 1 ]; then
+    acct protect unlock
+    systemctl mask --runtime arx-gate >/dev/null 2>&1
+    G=$(gpid); kill -9 "$G"; sleep 5
+    check "gate enmascarado y muerto ($(systemctl is-active arx-gate)): el núcleo sigue negando" denied
+    sleep 300
+    for _ in $(seq 30); do runs && break; sleep 2; done
+    check "pasado el plazo del latido sin gate, deja de negar solo" runs
+    systemctl unmask --runtime arx-gate >/dev/null 2>&1; systemctl start arx-gate
+    for _ in $(seq 60); do systemctl is-active -q arx-gate && break; sleep 1; done
+    sleep 25
+    check "con el gate de vuelta, niega otra vez" denied
+fi
+
+# 5. salidas legítimas
+if [ "$FINAL" = off ]; then
+    acct protect off; sleep 5
+    check "arx protect off: nada del gate queda fijado" [ "$(pins)" = 0 ]
+    check "y el gate vivo sigue negando (sin fijar, como en 0.1.2)" denied
+    acct gate observe; sleep 20
+    check "arx gate observe: deja de negar" runs
+else
+    acct authorize-upgrade --remove
+    DEBIAN_FRONTEND=noninteractive timeout 300 apt-get -o DPkg::Lock::Timeout=300 remove -y -qq arx >/tmp/gp-rm.log 2>&1; RC=$?
+    sleep 3
+    check "desinstalar con el permiso (rc=$RC)" [ "$RC" = 0 ]
+    check "no queda nada del gate fijado en bpffs ($(ls /sys/fs/bpf 2>/dev/null | tr '\n' ' '))" [ "$(pins)" = 0 ]
+    check "y el servicio vuelve a ejecutar desde /dev/shm" runs
+fi
+systemctl stop imp-svc >/dev/null 2>&1; rm -f /dev/shm/imp-true
+clean_slate
+echo "RESULTADO $TAG: $OK bien, $BAD mal"
+[ "$BAD" = 0 ]
