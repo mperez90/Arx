@@ -372,6 +372,12 @@ def take_corrupt_events() -> list[dict]:
 # es lo que ya hay, y el fichero sigue siendo el que dejamos nosotros, no se toca el disco.
 WRITE_MEMORY_MAX = 256
 _last_written: dict[str, tuple[bytes, tuple | None]] = {}
+# revisión de cuentasfix2 (V4): lo que este proceso escribió en los ficheros que se anuncian al gate, para mandárselo tal
+# cual (el gate decide con eso, sin volver a leer el fichero). Se olvida al anunciarlo, y lo escrito
+# hace más de WRITTEN_FRESH_S (lo que dura el pase de una orden) ya no es de la orden que anuncia.
+ANNOUNCED_NAMES = ("accounts.json", "secrets.json", "config.json", "mode.json", "pause.json", "remote.json")
+WRITTEN_FRESH_S = 120.0
+_written_raw: dict[str, tuple[bytes, float]] = {}
 
 
 def _file_sig(path: Path) -> tuple | None:
@@ -829,16 +835,20 @@ def write_json(path: Path, data, soft: bool = False, despite_rest: bool = False)
     return ok
 
 
-def changed_since_written(path, within_s: float = 60.0) -> bool:
-    """¿Este proceso escribió `path` hace menos de `within_s` y otro lo cambió después?"""
-    prev = _last_written.get(str(Path(path)))
-    if not prev or prev[1] is None:
-        return False
+def written_content(path):
+    """Lo que este proceso escribió en `path` (de ANNOUNCED_NAMES) desde que lo anunció por última vez, hace menos de
+    WRITTEN_FRESH_S, ya leído como JSON; None si nada."""
+    got = _written_raw.get(str(Path(path)))
+    if got is None or not 0 <= time.monotonic() - got[1] <= WRITTEN_FRESH_S:
+        return None
     try:
-        age = time.time() - prev[1][3] / 1e9
-    except (TypeError, IndexError):
-        return False
-    return 0 <= age <= within_s and prev[1] != _file_sig(Path(path))
+        return _parse(got[0])
+    except ValueError:
+        return None
+
+
+def forget_written(path) -> None:
+    _written_raw.pop(str(Path(path)), None)
 
 
 def written_sha256(path) -> str | None:
@@ -961,6 +971,8 @@ def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False)
     if key not in _last_written and len(_last_written) >= WRITE_MEMORY_MAX:
         _last_written.pop(next(iter(_last_written)))  # acotado: lo más antiguo se olvida y se vuelve a escribir una vez
     _last_written[key] = (digest, _file_sig(path))
+    if path.name in ANNOUNCED_NAMES:
+        _written_raw[key] = (raw, time.monotonic())
     return True, True
 
 
