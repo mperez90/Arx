@@ -26,6 +26,7 @@ import secrets
 import stat
 import shutil
 import subprocess
+import sys
 import time
 from pathlib import Path
 
@@ -734,6 +735,7 @@ def _audit_poll(now: float | None = None) -> None:
     if state is None:
         return
     keyed: dict[str, str] = {}
+    logins: dict[str, list[str]] = {}
     if any(text.startswith("type=SOFTWARE_UPDATE") for text in lines):
         from arx.modules import pkgtx  # perezoso: pkgtx importa este módulo
         try:
@@ -747,9 +749,19 @@ def _audit_poll(now: float | None = None) -> None:
             if k and e and (k.group(1) in AUDIT_KEYS or k.group(1) == CANARYKEY_KEY):
                 keyed[e.group(0)] = k.group(1)
         elif text.startswith("type=LOGIN "):   # 0.1.2 · cobertura-kernel (S5): quién cambia un loginuid (sin regla)
-            queue = _audit_pending.setdefault("arx_login", [])
-            queue.append([text])
-            del queue[:-AUDIT_QUEUE_MAX]
+            # H9 (campo rc3): con el SYSCALL de su mismo evento (el `exe` lo pone el núcleo en ese instante); solo el
+            # LOGIN, de un cron o un sshd que ya habían salido salía «?»
+            e = _AUDIT_EVENT.search(text)
+            if e:
+                logins[e.group(0)] = [text]
+    if logins:
+        for text in lines:
+            e = _AUDIT_EVENT.search(text) if text.startswith("type=SYSCALL") else None
+            if e and e.group(0) in logins:
+                logins[e.group(0)].append(text)
+        queue = _audit_pending.setdefault("arx_login", [])
+        queue.extend(logins.values())
+        del queue[:-AUDIT_QUEUE_MAX]
     if keyed:
         grouped: dict[str, list[str]] = {}
         for text in lines:
@@ -1051,6 +1063,10 @@ def hidden_modules(loaded: dict, sys_root: str = "/sys") -> list[str]:
 
 
 _NETFILTER = ("nft_", "nf_", "nfnetlink", "nf_tables")
+# H16 (campo rc3): lo que el núcleo carga a demanda cuando el propio Arx pregunta por sus sockets (sock_diag: ctrescape
+# por AF_UNIX; flowwatch y rootcheck por TCP). Del árbol y firmado, como los de netfilter: no es un módulo nuevo del
+# sistema vigilado. Uno de fuera del árbol o sin firma con ese nombre sigue siendo crítico.
+ARX_AUTOLOADED = frozenset({"unix_diag", "inet_diag", "tcp_diag", "sock_diag"})
 
 
 def detect_kernel_modules(known=(), proc_root: str = "/proc", sys_root: str = "/sys",
@@ -1063,7 +1079,7 @@ def detect_kernel_modules(known=(), proc_root: str = "/proc", sys_root: str = "/
     for name, flags in sorted(loaded.items()):
         if name in known:
             continue
-        if name.startswith(_NETFILTER) and not set(flags) & _TAINT_BAD:
+        if (name.startswith(_NETFILTER) or name in ARX_AUTOLOADED) and not set(flags) & _TAINT_BAD:
             # netfilter del propio árbol, firmado: lo carga cualquier regla de nftables a demanda (las de Arx, las de
             # firewalld). Uno fuera de árbol o sin firmar con ese nombre sigue siendo crítico (Rocky 9)
             continue
@@ -1839,6 +1855,13 @@ def _slow_reasons(s: dict) -> list[str]:
     return out
 
 
+def user_label(user) -> str:
+    """El usuario más probado, para un texto: «(vacío)» si el atacante mandó un nombre vacío (salía «usuario más
+    probado: », H20 del campo rc3)."""
+    u = str(user if user is not None else "")
+    return u if u.strip() else tr("(empty)")
+
+
 def _slow_finding(ip: str, s: dict, reasons: list[str], now: float) -> dict:
     fails, conns, span = _slow_totals(s)
     users = s.get("users") or {}
@@ -1848,7 +1871,7 @@ def _slow_finding(ip: str, s: dict, reasons: list[str], now: float) -> dict:
         "sev": "high", "kind": "auth_bruteforce",
         "detail": tr("slow brute force from {ip}: {fails} rejected credentials in {conns} connections over {hours} h "
                      "({reasons}; most tried user: {user})", ip=ip, fails=fails, conns=conns, hours=int(span),
-                     reasons="; ".join(reasons), user=user),
+                     reasons="; ".join(reasons), user=user_label(user)),
         "fp_key": f"auth_bruteforce|lenta|{ip}",
         "why": tr("an attacker that spreads its attempts over the day: far too many rejected credentials, connections "
                   "without a login or invented account names in 24 hours for anyone who is not guessing · if this address "
@@ -2146,6 +2169,25 @@ AUDIT_SPACE_MIN_BYTES = 100 << 20   # por debajo de esto auditd (admin_space_lef
 _LOCAL_AUTH_EXES = {"/usr/bin/sudo", "/bin/sudo", "/usr/bin/su", "/bin/su", "/usr/sbin/su"}
 _LOCAL_AUTH_MAX = 2000
 _local_auth: list[tuple[str, str]] = []   # (comm, mensaje) pendientes para el barrido
+# H4 (campo 0.1.2rc3): con `logging = systemd`, Samba escribe sus «Auth:» en el journal y no en /var/log/samba. Van por
+# el mismo seguidor, por su `_EXE` (sus procesos hijos se llaman «smbd[<ip>]»: `_COMM` no sirve), y solo si el binario
+# existe (sin Samba, el filtro del journal queda como siempre). Solo la línea de autenticación: authsvc la juzga.
+SMBD_EXES = ("/usr/sbin/smbd", "/usr/sbin/samba", "/usr/local/samba/sbin/smbd", "/usr/local/samba/sbin/samba")
+_SMB_MAX = 5000
+_smb_lines: list[str] = []
+
+
+def _smbd_match() -> list[str]:
+    """La parte del filtro de journalctl para Samba: «_EXE=… +» delante del resto (en OR con él), o nada sin Samba (ni
+    fuera de Linux: macOS trae su propio /usr/sbin/smbd)."""
+    exes = [p for p in SMBD_EXES if os.path.exists(p)] if sys.platform.startswith("linux") else []
+    return [*(f"_EXE={p}" for p in exes), "+"] if exes else []
+
+
+def take_smb_lines() -> list[str]:
+    """Las líneas de autenticación de Samba que llegaron por el journal desde la última vez (authsvc)."""
+    got, _smb_lines[:] = list(_smb_lines), []
+    return got
 
 
 # 0.1.2 (contención-identidad, revisión S3): los «Accepted …» que escribió el sshd de ROOT desde su propia unidad
@@ -2180,7 +2222,9 @@ def _sshd_entries(out: str, stamped: bool = False) -> list:
 
 # Revisión 0.1.2, 04-B7: el seguidor guardaba cada línea JSON entera del journal (~1 KB con todos sus campos): 20.000
 # en cola eran ~20 MB. Solo hacen falta estos campos; el cursor se guarda aparte (el de la última línea en cola).
-_ENTRY_FIELDS = ("MESSAGE", "_EXE", "_COMM", "__REALTIME_TIMESTAMP")
+# `_UID` y `_SYSTEMD_UNIT` también: sin ellos, lo que llegaba por el seguidor nunca valía como acceso del sshd de root
+# en su unidad (vouched, S3), solo lo leído por barrido
+_ENTRY_FIELDS = ("MESSAGE", "_EXE", "_COMM", "_UID", "_SYSTEMD_UNIT", "__REALTIME_TIMESTAMP")
 
 
 def _compact(e: dict) -> dict:
@@ -2198,6 +2242,10 @@ def _sshd_entries_from(entries: list[dict], stamped: bool = False) -> list:
         if not isinstance(msg, str):
             continue
         exe = e.get("_EXE")
+        if exe in SMBD_EXES:   # H4: Samba en el journal, nunca como línea de sshd
+            if str(e.get("_UID")) == "0" and "Auth: [" in msg and len(_smb_lines) < _SMB_MAX:
+                _smb_lines.append(msg)
+            continue
         if e.get("_COMM") == "auditd":
             if exe in _AUDITD_EXES and _AUDITD_SUSPEND_RE.search(msg) and len(_auditd_alarm) < 10:
                 _auditd_alarm.append(msg[:200])
@@ -2274,7 +2322,8 @@ _follow: dict = {"proc": None, "lines": [], "lost": 0, "cursor": None, "started"
 
 def _follow_cmd(cursor_text: str | None) -> list[str]:
     start = [f"--after-cursor={cursor_text}"] if cursor_text else ["-n", "0"]
-    return ["journalctl", "--no-pager", "-q", "-f", "-o", "json", *_LOCAL_AUTH_COMM, *_AUDITD_COMM, *start, *_SSHD_COMM]
+    return ["journalctl", "--no-pager", "-q", "-f", "-o", "json", *_smbd_match(), *_LOCAL_AUTH_COMM, *_AUDITD_COMM,
+            *start, *_SSHD_COMM]
 
 
 # P0-2 (plan definitivo de 0.1.0): un acceso aceptado o un sudo/su fallido despiertan al guardián en el acto. Antes,
@@ -2412,8 +2461,8 @@ def follow_status() -> dict:
 
 def _journal_newest_ts() -> float | None:
     """La hora de la última línea que el journal tiene de los programas que sigue el seguidor."""
-    out = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "-n", "1", *_LOCAL_AUTH_COMM, *_AUDITD_COMM,
-                      *_SSHD_COMM], timeout=10)
+    out = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "-n", "1", *_smbd_match(), *_LOCAL_AUTH_COMM,
+                      *_AUDITD_COMM, *_SSHD_COMM], timeout=10)
     newest = None
     for raw in (out or "").splitlines():
         try:
@@ -2507,7 +2556,7 @@ def _journal_sshd_lines(follow: bool = True) -> list[str] | None:
     if follow and (got := _follow_drain()) is not None:
         return got
     base = ["journalctl", "--no-pager", "-q", "-o", "cat"]
-    match = [*_SSHD_COMM, *_LOCAL_AUTH_COMM]
+    match = [*_smbd_match(), *_SSHD_COMM, *_LOCAL_AUTH_COMM]
     cursor = config.state_dir() / "journal-sshd.cursor"
     fresh = config.state_dir() / "journal-sshd.fresh"  # sshd aún no había escrito nada
     try:
@@ -2659,7 +2708,7 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             fired.append({
                 "sev": "high", "kind": "auth_bruteforce",
                 "detail": tr("{fails} authentication failures from {ip} (most tried user: {user})",
-                             fails=e['fails'], ip=ip, user=user),
+                             fails=e['fails'], ip=ip, user=user_label(user)),
                 "fp_key": f"auth_bruteforce|{e['fails']} fallos de autenticación desde {ip} "
                           f"(usuario más probado: {user})",
                 "why": tr("brute force against the remote access service"),
@@ -2834,7 +2883,7 @@ def internal_bruteforce(ip: str, e: dict, user: str) -> list[dict]:
             "sev": ctx["sev"], "kind": "attack_tool",
             "detail": tr("password guessing against this server's own SSH from inside: {exe} (pid {v}, {who}), "
                          "{fails} failures from {ip} (most tried user: {user})", exe=exe, v=", ".join(map(str, ps)),
-                         who=ctx["who"], fails=e["fails"], ip=ip, user=user),
+                         who=ctx["who"], fails=e["fails"], ip=ip, user=user_label(user)),
             "why": tr("no service and no normal account tries passwords against its own server: a program here is "
                       "attacking (to reach other accounts, or other machines from this one)"),
             "target": {"exe": exe, "pids": ps, "category": "brute", "user": ctx.get("user"),

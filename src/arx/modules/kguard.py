@@ -1910,8 +1910,8 @@ def findings(events: list[dict]) -> list[dict]:
     from arx.modules import privwatch, selfprotect
     out = []
     for e in events:
-        if e.get("action") != "kcover":
-            continue
+        if e.get("action") != "kcover" or e.get("own"):
+            continue   # H14 (campo rc3): lo del propio gate (su canario de credforge) no es un hallazgo
         hook, who = e.get("hook"), _who(e)
         lu = e.get("loginuid")
         cls = e.get("class") or ("admin" if e.get("admin") else "unknown")

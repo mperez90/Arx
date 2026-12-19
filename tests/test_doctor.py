@@ -30,7 +30,8 @@ IDS = ["version", "service", "exec_watch", "file_watch", "vitals", "auditd", "ma
        "fuse",     # 0.1.2 · límites (L4-7): user_allow_other deja a un usuario montar un FUSE que root lee
        "packages", "log_anchor",   # 0.1.2 · lim-confianza (L3-1, L3-2): manifiestos y ancla externa del registro
        "tpm",                      # revisión de L3 (R6): el estado del gate sellado al TPM y la atadura de arranque
-       "dns_boot"]                 # 0.1.2: el vigía del DNS desde el arranque (arx-dnsearly)
+       "dns_boot",                 # 0.1.2: el vigía del DNS desde el arranque (arx-dnsearly)
+       "kernel_shield"]            # campo rc3 (H14): lo que el gate cargó del escudo del núcleo y lo que no
 
 
 def _isolate():

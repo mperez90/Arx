@@ -28,6 +28,7 @@ contra las llaves fijadas). Aquí solo se fijan las llaves (anchors) para las do
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import os
@@ -39,6 +40,7 @@ from arx import config
 from arx.i18n import tr
 
 STATUS = "/var/lib/dpkg/status"
+_REAL_STATUS = STATUS
 STATE = "pkgseal.json"
 SPOOL = "pkgdebs"
 DOWNLOAD_BUDGET = 256 * 1024 * 1024     # bytes al día para bajar .deb que no están en ninguna caché
@@ -49,6 +51,23 @@ PENDING_MAX_S = 24 * 3600               # A1: más que esto sin poder verificar 
 KEYRING_FILES_MAX = 128                 # M4: llaveros que se miran por pasada
 REVERIFY_PER_RUN = 8                    # R1: paquetes «firmados» que se vuelven a probar contra su .deb por pasada
 _rv_started = [False]                   # la primera pasada de este proceso: lo sensible, todo
+# H6 (campo rc3, u24): una pasada a mitad de una transacción de dpkg veía el `.md5sums` nuevo con la versión vieja de
+# status (lo nuevo está aún en updates/) y daba un `manifest_tamper` crítico falso. Se espera a que dpkg termine: su
+# cerrojo retenido por un gestor de paquetes de verdad, su diario updates/ sin aplicar o una acción abierta en dpkg.log.
+# Como mucho BUSY_MAX_S: un cerrojo retenido sin fin no deja los paquetes sin juzgar.
+DPKG_LOCKS = ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock")
+UPDATES_DIR = "/var/lib/dpkg/updates"
+BUSY_MAX_S = 1800
+_busy_since = [0.0]
+# H12 (campo rc3): el paquete de Arx no viene de la distribución. Sin su repositorio (ARX_FROM=release, un .deb a mano)
+# se quedaba «pendiente» para siempre y salía en alto a las 24 h. Se verifica con la declaración firmada por su
+# mantenedor (relsig): la que lleva dentro el .deb, o la de su versión en Pages. Una versión sin declaración (una
+# candidata o una compilación propia) se dice en bajo, tal cual.
+SELF = "arx"
+SELF_RECHECK_S = 24 * 3600              # una versión sin declaración se vuelve a mirar una vez al día
+SELF_DOWNLOAD_MAX = 64 * 1024 * 1024
+SELF_RELEASE_URL = "https://github.com/mperez90/Arx/releases/download/v{version}/{name}"
+_SELF_HW = [True]                       # solo llaves FIDO2 con toque (las pruebas usan llaves de fichero)
 EVERY_S = 6 * 3600                      # repaso aunque dpkg no haya cambiado (verificar lo pendiente)
 # lo más sensible se verifica primero (la puerta de entrada y lo que juzga a los demás)
 PRIORITY = ("openssh-server", "openssh-client", "sudo", "login", "passwd", "libpam-modules", "libpam-runtime",
@@ -383,6 +402,42 @@ def _record_for(store: dict, pkg: str) -> dict | None:
     return hits[0] if len(hits) == 1 else None
 
 
+def dpkg_busy(updates: str = UPDATES_DIR, locks=DPKG_LOCKS) -> str | None:
+    """¿Está dpkg a mitad de una transacción? Por qué («updates», «lock», «dpkg.log») o None."""
+    try:
+        if any(n.isdigit() for n in os.listdir(updates)):
+            return "updates"
+    except OSError:
+        pass
+    try:
+        from arx.modules.response import policy
+        if policy._package_manager_running(locks=locks):
+            return "lock"
+    except Exception:  # noqa: BLE001 - sin /proc/locks legible, lo dicen los otros dos
+        pass
+    try:
+        from arx.modules import pkgtx
+        if pkgtx.open_now():
+            return "dpkg.log"
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
+def _unsettled(gen0, status_path: str | None) -> bool:
+    """¿Cambió la base de dpkg desde el principio de la pasada, o está a medias ahora? Con otro status (un árbol de
+    prueba), solo lo primero: el dpkg de esta máquina no es el suyo."""
+    if status_path is not None:
+        return False
+    try:
+        from arx.modules import pkgdb
+        if pkgdb.generation() != gen0:
+            return True
+    except Exception:  # noqa: BLE001
+        return True
+    return STATUS == _REAL_STATUS and dpkg_busy() is not None
+
+
 def due(now: float | None = None) -> bool:
     if _backend() not in ("dpkg", "rpm"):
         return False
@@ -392,7 +447,15 @@ def due(now: float | None = None) -> bool:
         gen = pkgdb.generation()
     except Exception:  # noqa: BLE001
         gen = None
-    return _last[1] != gen or not _last[0] or now - _last[0] >= EVERY_S
+    if not (_last[1] != gen or not _last[0] or now - _last[0] >= EVERY_S):
+        return False
+    if _backend() == "dpkg" and dpkg_busy():
+        if not _busy_since[0]:
+            _busy_since[0] = now
+        if now - _busy_since[0] < BUSY_MAX_S:
+            return False   # H6: dpkg a medias; la pasada, cuando termine
+    _busy_since[0] = 0.0
+    return True
 
 
 def update_safely(record=None) -> None:
@@ -504,7 +567,8 @@ def update(record=None, now: float | None = None, download: bool = True, status_
                 rec = dict(rec)
                 rec.pop("bad", None)
                 pkgs[key] = rec
-            if rec.get("lvl") in ("tofu", "pending") or (relook and rec.get("lvl") in ("local", "launchpad")):
+            if rec.get("lvl") in ("tofu", "pending") or (relook and rec.get("lvl") in ("local", "launchpad")) or \
+                    (rec.get("lvl") == "self_unsigned" and now - float(rec.get("tried") or 0) >= SELF_RECHECK_S):
                 todo.append(key)
         elif rec.get("ver") == s["version"]:
             # el manifiesto cambió sin cambiar la versión: solo vale si es el del .deb firmado (una reinstalación)
@@ -556,10 +620,18 @@ def update(record=None, now: float | None = None, download: bool = True, status_
     records = aptchain.signed_records(certs, wanted, known) if todo and certs else {}
     budget = _budget(store, now)
     verified = mismatched = 0
+    before_recs = {k: pkgs[k] for k in todo}
+    try:
+        from arx.modules import pkgdb
+        gen0 = pkgdb.generation()
+    except Exception:  # noqa: BLE001
+        gen0 = None
     for key in todo:
         s = inst[key]
         lvl, deb = _verify_one(s, records.get((s["name"], s["arch"], s["version"])), download, budget,
                                s["name"] in known, certs, pkgs[key].get("seen"))
+        if s["name"] == SELF and lvl in (None, "local"):   # H12: sin un índice firmado que lo sirva, con su firma
+            lvl, deb = _verify_self(s, download, budget, pkgs[key])
         rec = dict(pkgs[key])
         rec["tried"] = int(now)
         changed = rec.pop("changed", None)
@@ -584,6 +656,14 @@ def update(record=None, now: float | None = None, download: bool = True, status_
                 rec["lvl"] = "mismatch"
             rec.pop("txn", None)
             mismatched += 1
+        elif lvl == "unsigned":   # H12: Arx de una versión sin declaración firmada (candidata o compilación propia)
+            rec.pop("txn", None)
+            if changed:
+                rec["bad"] = {"kind": "tamper", "md5": changed["md5"], "at": int(now)}
+            else:
+                rec["lvl"] = "self_unsigned"
+                if (rec.get("bad") or {}).get("kind") == "unverified":
+                    rec.pop("bad", None)
         elif lvl == "local":
             rec.pop("txn", None)
             if changed:
@@ -602,6 +682,16 @@ def update(record=None, now: float | None = None, download: bool = True, status_
                               **({"nospace": True} if aptchain.deb_filename(s["name"], s["version"], s["arch"])
                                  in _skipped() else {})}
         pkgs[key] = rec
+    # H6: si dpkg empezó otra transacción mientras se verificaba (la base cambió o está a medias), un manifiesto
+    # «cambiado sin cambiar de versión» de esta pasada puede ser solo lo que dpkg aún no terminó: no se dice todavía;
+    # la pasada se repite en cuanto dpkg acabe (con `left`, en un minuto)
+    deferred = [k for k in todo if (pkgs[k].get("bad") or {}).get("kind") == "tamper"
+                and (pkgs[k].get("bad") or {}).get("at") == int(now)
+                and (before_recs[k].get("bad") or {}).get("kind") != "tamper"]
+    if deferred and _unsettled(gen0, status_path):
+        for k in deferred:
+            pkgs[k] = before_recs[k]
+        left += len(deferred)
     for key, rec in pkgs.items():
         bad = rec.get("bad")
         if bad and _bad_item(key, rec) in accepted:   # aceptado con cuenta: ese contenido pasa a ser el sellado
@@ -816,6 +906,105 @@ def _verify_one(s: dict, recs: list | None, download: bool, budget: list[int],
     return "unavailable", None
 
 
+def _self_statement(version: str, download: bool, rec: dict) -> tuple[bytes, str] | None:
+    """La declaración firmada de esa versión de Arx (de la caché o de Pages). Una versión que no la tenía no se vuelve a
+    pedir a la red hasta SELF_RECHECK_S (lo dice `rec`)."""
+    from arx import relsig
+    cached = relsig.statement_for(version, fetch=False)
+    if cached is not None or not download:
+        return cached
+    told = rec.get("self") if isinstance(rec.get("self"), dict) else {}
+    if told.get("ver") == version and time.time() - float(told.get("at") or 0) < SELF_RECHECK_S:
+        return None
+    return relsig.statement_for(version, fetch=True)
+
+
+def _self_download(st: tuple[bytes, str], s: dict, keys: list, budget: list[int]) -> str | None:
+    """El .deb de esa versión de Arx que nombra su declaración, de la publicación en GitHub; solo se queda si es el que
+    firmó el mantenedor. Ruta del fichero (quien llama lo borra) o None."""
+    import urllib.request
+
+    from arx import relsig
+    parsed = relsig.parse_statement(st[0])
+    if parsed is None:
+        return None
+    names = [n for n in parsed[0]["artifacts"] if re.fullmatch(r"arx_[0-9A-Za-z.~+%-]{1,60}_(?:all|" + re.escape(
+        s["arch"]) + r")\.deb", str(n))]
+    tmpdir = config.state_dir() / "pkgdebs-dl"
+    try:
+        os.makedirs(tmpdir, mode=0o700, exist_ok=True)
+    except OSError:
+        return None
+    for name in names[:2]:
+        dest = str(tmpdir / f"self-{hashlib.sha256(name.encode()).hexdigest()[:16]}.deb")
+        url = SELF_RELEASE_URL.format(version=s["version"], name=name)
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Arx"})
+            with urllib.request.urlopen(req, timeout=30) as r, \
+                    open(dest, "wb", opener=lambda p, f: os.open(p, f, 0o600)) as out:
+                n = 0
+                while chunk := r.read(1 << 20):
+                    n += len(chunk)
+                    if n > min(SELF_DOWNLOAD_MAX, budget[1]):
+                        raise OSError("too big")
+                    out.write(chunk)
+            budget[1] -= n
+        except Exception:  # noqa: BLE001 - sin red o sin la publicación: se intenta en la pasada siguiente
+            with contextlib.suppress(OSError):
+                os.unlink(dest)
+            continue
+        if relsig.verify_package(dest, st[0], st[1], keys=keys, version=s["version"], hardware=_SELF_HW[0])[0]:
+            return dest
+        with contextlib.suppress(OSError):
+            os.unlink(dest)
+    return None
+
+
+def _verify_self(s: dict, download: bool, budget: list[int], rec: dict) -> tuple[str | None, str | None]:
+    """H12: (nivel, sha256 del .deb) del paquete de Arx contra la declaración firmada por su mantenedor. «signed» o
+    «mismatch» (contra un .deb que la declaración nombra), «unsigned» (esa versión no tiene declaración: una candidata o
+    una compilación propia), «unavailable» (la tiene, pero su .deb no está a mano ni se pudo bajar) o None."""
+    from arx import relsig
+    from arx.modules import aptchain
+    try:
+        keys = relsig.load_maintainers()
+    except Exception:  # noqa: BLE001
+        keys = []
+    data, _p = aptchain.installed_md5sums(s["name"], s["arch"])
+    st, asked = None, False
+    for deb in aptchain.local_debs(s["name"], s["version"], s["arch"]):
+        cand = relsig.embedded(str(deb))
+        if cand is None:
+            if not asked:
+                st, asked = _self_statement(s["version"], download, rec), True
+            cand = st
+        if cand is None or not keys:
+            continue
+        if relsig.verify_package(str(deb), cand[0], cand[1], keys=keys, version=s["version"],
+                                 hardware=_SELF_HW[0])[0]:
+            m = aptchain.deb_manifest(deb)
+            if m:
+                if str(deb).startswith(str(spool_dir())):
+                    _used_debs.add(str(deb))
+                return aptchain.compare(m, data, s["conffiles"]), m["sha256"]
+    if not asked:
+        st = _self_statement(s["version"], download, rec)
+    rec["self"] = {"ver": s["version"], "at": int(time.time()), "statement": st is not None}
+    if st is None:
+        return "unsigned", None
+    if not keys or not download:
+        return "unavailable", None
+    got = _self_download(st, s, keys, budget)
+    if got is None:
+        return "unavailable", None
+    try:
+        m = aptchain.deb_manifest(got)
+        return (aptchain.compare(m, data, s["conffiles"]), m["sha256"]) if m else ("unavailable", None)
+    finally:
+        with contextlib.suppress(OSError):
+            os.unlink(got)
+
+
 def _skipped() -> set:
     """Los .deb que el gancho de dpkg no pudo guardar por falta de sitio (pkgdebs/.skipped)."""
     try:
@@ -953,7 +1142,19 @@ def origin(pkg: str) -> str | None:
     if (rec.get("bad") or {}).get("kind") in ("mismatch", "unverified"):
         return "mismatch" if rec["bad"]["kind"] == "mismatch" else None
     lvl = rec.get("lvl")
+    if lvl == "self_unsigned":   # H12: Arx sin declaración firmada: ningún índice firmado lo sirve
+        return "local"
     return lvl if lvl in ("signed", "launchpad", "local", "mismatch") else None
+
+
+def self_unsigned_finding(version, item: str | None = None) -> dict:
+    """H12: Arx instalado de una versión sin declaración firmada por su mantenedor (bajo: es lo que es una candidata)."""
+    return {"sev": "low", "kind": "self_unsigned_build", "set": "pkg_trust", "item": item or f"self_unsigned|{version}",
+            "detail": tr("Arx {ver} comes from a package without a release statement signed by its maintainer (a release "
+                         "candidate or a build of your own): Arx checks its own files against what it recorded when "
+                         "it was installed, not against that signature", ver=version),
+            "why": tr("stable versions carry their maintainer's signature and Arx verifies them; a candidate does not"),
+            "target": {"package": SELF, "version": version}, "fp_key": f"self_unsigned_build|{version}"}
 
 
 def findings(known=None) -> list[dict]:
@@ -982,6 +1183,9 @@ def findings(known=None) -> list[dict]:
         bad = rec.get("bad") or {}
         item = _bad_item(key, rec)
         if item in known:
+            continue
+        if rec.get("lvl") == "self_unsigned" and not bad:
+            out.append(self_unsigned_finding(rec.get("ver"), item))
             continue
         if bad.get("kind") == "unsigned":
             out.append({"sev": "high", "kind": "pkg_replaced_unsigned", "set": "pkg_trust", "item": item,

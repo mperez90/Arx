@@ -244,9 +244,10 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
         if s.get("mark") == selfnet.OWN_MARK:
             # revisión #1: la marca de Arx en un socket que no es de Arx (CAP_NET_RAW basta para ponerla desde 5.17)
             own = _own_socket_inodes() if own is None else own
-            if s.get("inode") and str(s["inode"]) not in own and len(_foreign_marks) < 64:
+            if s.get("inode") and str(s["inode"]) not in own and not _arx_cgroup(s.get("cgroup")) \
+                    and len(_foreign_marks) < 64:
                 _foreign_marks.append({"uid": s.get("uid"), "inode": s.get("inode"), "dst": s.get("dst"),
-                                       "port": s.get("dport"), "netns": s.get("netns")})
+                                       "port": s.get("dport"), "netns": s.get("netns"), "cgroup": s.get("cgroup")})
             continue
         if s.get("sport") in listening or _skip(s["dst"], s["dport"]):
             continue
@@ -431,6 +432,18 @@ def _dns_saw_opening(cookies, now: float | None = None) -> bool:
 _foreign_marks: list[dict] = []
 
 
+def _arx_cgroup(cg_id) -> bool:
+    """H11 (campo rc3): ¿es el socket del cgroup del servicio de Arx (o de uno de sus hijos)? Lo dice el id del cgroup
+    que trae el propio socket (INET_DIAG, 5.7+), como exige la exención de nft. Un socket de Arx ya cerrado (la descarga
+    de un .deb de pkgseal) no estaba en /proc/self/fd cuando se miraba, y salía «? marca su conexión con la de Arx»."""
+    if not cg_id:
+        return False
+    from arx.modules import selfnet
+    mine = selfnet.own_cgroup()
+    path = _cgroup_path(cg_id) if mine else None
+    return bool(path) and (path == mine or path.startswith(mine + "/"))
+
+
 def _own_socket_inodes() -> set[str]:
     out = set()
     try:
@@ -480,10 +493,14 @@ def foreign_mark_findings(now: float | None = None) -> list[dict]:
     while _foreign_marks:
         e = _foreign_marks.pop(0)
         pid = _owner_pid(e.get("inode"))
+        if pid is None and not e.get("cgroup") and e.get("uid") == os.geteuid():
+            continue   # H11: de la cuenta de Arx, ya sin dueño y sin su cgroup: se cerró (la descarga de un .deb)
         try:
             exe = os.readlink(f"/proc/{pid}/exe") if pid else "?"
         except OSError:
             exe = "?"
+        if pid is None:
+            exe = _cgroup_path(e.get("cgroup")) or "?"   # sin dueño vivo, su cgroup dice de qué servicio era
         key = f"{e.get('uid')}|{exe}"
         if key in told and now - told[key] < 3600:
             continue

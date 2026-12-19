@@ -505,6 +505,23 @@ def unwritable() -> dict:
     return out
 
 
+_soft_failures: dict[tuple[str, int | None], int] = {}
+
+
+def _note_soft_failure(path: Path, err: OSError) -> None:
+    """Una línea por fichero y error (no por vuelta): qué no se pudo escribir y que espera en memoria."""
+    k = (str(path), getattr(err, "errno", None))
+    first = k not in _soft_failures
+    if first and len(_soft_failures) >= 64:
+        _soft_failures.pop(next(iter(_soft_failures)))
+    _soft_failures[k] = _soft_failures.get(k, 0) + 1
+    if first:
+        from arx.i18n import tr
+        name = errno.errorcode.get(k[1] or 0, type(err).__name__)
+        print(tr("  ⚠ {path} could not be written ({err}): it waits in memory and is written on the next turn",
+                 path=path.name, err=name), flush=True)
+
+
 def _remember_unwritten(key: str, raw: bytes, path: Path) -> None:
     sig = _file_sig(path)
     evicted = []
@@ -948,6 +965,13 @@ def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False)
     except OSError as e:
         if note_unwritable(path, e) and soft and _degrade[0]:
             _remember_unwritten(key, raw, path)
+            return False, False
+        if soft and _degrade[0]:
+            # H17 (campo rc3): lo que puede esperar tampoco se pierde por un fallo de otro tipo (el gate reiniciándose
+            # tras una actualización: «persist_watch_status falló (OSError)»): queda en memoria y la vuelta siguiente
+            # del guardián (flush_overlays) lo vuelve a escribir
+            _remember_unwritten(key, raw, path)
+            _note_soft_failure(path, e)
             return False, False
         raise
     _fsync_dir(path.parent)

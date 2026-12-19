@@ -289,6 +289,14 @@ def windows() -> dict[str, list[dict]]:
     return _windows_cache["windows"]
 
 
+def open_now(now: float | None = None) -> bool:
+    """¿Hay en dpkg.log (o en el de dnf) una acción de paquete empezada hace menos de DEFER_MAX_S que aún no ha
+    cerrado? (H6, campo rc3: lo que lee dpkg a medias no se juzga)"""
+    now = time.time() if now is None else now
+    return any(w.get("t1") is None and "pid" not in w and 0 <= now - float(w.get("t0") or 0) < DEFER_MAX_S
+               for ws in windows().values() for w in ws)
+
+
 def transaction(name: str, ts: float, pids=None) -> dict | None:
     """La ventana del paquete que cubre el instante `ts` (el segundo entero de su línea final: dpkg.log no tiene más
     resolución), o None. Una ventana cerrada que cubre gana; si solo hay una abierta (`t1` None: sin línea final), esa.

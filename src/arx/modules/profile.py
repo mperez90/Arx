@@ -1283,9 +1283,10 @@ def _updates(subjects: dict, cfg: dict, now: datetime, check_versions: bool = Tr
                     # medio, no alto: casi siempre es una actualización legítima (unattended-upgrades) que pasa en
                     # segundos, y un aviso alto por cada una es ruido (piloto C, u24: rsyslog). El corte se hace
                     # igual (el nivel lo da el tipo, no la gravedad); lo alto o crítico es el veredicto, si falla
+                    # H20 (campo rc3): esta contención se levanta sola al pasar las pruebas: el texto lo dice
                     findings.append({**base, "sev": "med", "fp_key": key, "detail": tr(
                         "{unit}: {pkg} {version} was just updated; no outbound network while its trust is checked",
-                        unit=s["unit"], pkg=p, version=pv)})
+                        unit=s["unit"], pkg=p, version=pv), "target": {**base["target"], "until_trusted": True}})
                 continue
             if t["trusted"]:
                 lifted = bool(held.pop(key, None) and response.forget(response.fingerprint({"fp_key": key})))

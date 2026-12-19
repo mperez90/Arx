@@ -1506,6 +1506,7 @@ class Keeper:
         self.kc_sync_lock = threading.Lock()
         self.lin = None                         # 0.1.2 · lim-kernel: el linaje (marcas que el núcleo hereda en fork)
         self.lin_why: str | None = None
+        self.lin_lock = threading.Lock()        # H14: lo cargan el repaso y el hilo arx-kcover, el primero que llegue
 
     def _held(self) -> dict:
         return dict(self.accts.get("secrets") or {})
@@ -2402,7 +2403,15 @@ class Keeper:
 
     def _sync_lineage(self) -> None:
         """0.1.2 · lim-kernel (L1-3, L1-8, L1-9): los tracepoints del linaje, con o sin LSM bpf (solo BTF y root). Se
-        cargan antes que la cobertura del núcleo: credforge comparte su cuenta de credenciales."""
+        cargan antes que la cobertura del núcleo: credforge comparte su cuenta de credenciales.
+
+        H14 (campo rc3): el hilo arx-kcover construía la cobertura antes de que el repaso llegara aquí, sin linaje, y
+        `credexec` no cargaba nunca (en las cuatro máquinas). Ahora ese hilo lo carga él mismo antes (con este cerrojo,
+        una sola vez), y si el linaje llega después, la cobertura se rehace con él."""
+        with self.lin_lock:
+            self._sync_lineage_locked()
+
+    def _sync_lineage_locked(self) -> None:
         if self.lin is not None or not self.retry["lineage"].ready():
             return
         if not (os.path.exists("/sys/kernel/btf/vmlinux") and hasattr(os, "geteuid") and os.geteuid() == 0):
@@ -2609,6 +2618,26 @@ class Keeper:
                 kc.close()
             self.kc_why = tr("off in the configuration (kernel.guard)")
             return
+        if self.kc is not None and self.kc_wants_lineage(self.kc):
+            # H14: se construyó sin el linaje (no había cargado aún) y ahora está: se rehace con él, la nueva antes de
+            # soltar la vieja (sin hueco en lo que niega)
+            old_kc = self.kc
+            try:
+                self.kc = kguard.KernelCover(maps=self._session_maps(), lineage=self.lin)
+            except (OSError, ValueError) as e:
+                self.kc = old_kc
+                self.kc_lin_retry = time.monotonic()
+                print(tr("⚠ gate: the kernel cover could not be rebuilt with the process lineage ({e})",
+                         e=f"{type(e).__name__}: {str(e)[:200]}"), flush=True)
+            else:
+                old_kc.close()
+                self._shield_refresh()
+                self.kc_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.kc.why.items()) or None
+                at = getattr(self, "_kc_at", None)
+                if isinstance(at, dict):
+                    at["mounted"] = -1e9
+                print(tr("▸ gate: kernel cover (bpf-lsm): {hooks}", hooks=", ".join(sorted(self.kc.loaded))),
+                      flush=True)
         if self.kc is None:
             ok, why = bpflsm.available()
             if not ok:
@@ -2617,6 +2646,7 @@ class Keeper:
             maps = self._session_maps()
             if maps is None or not self.retry["kcover"].ready():
                 return
+            self._sync_lineage()   # H14: el linaje antes que la cobertura (credexec lo necesita al cargar)
             try:
                 self.kc = kguard.KernelCover(maps=maps, lineage=self.lin)
                 self.retry["kcover"].ok()
@@ -2638,6 +2668,17 @@ class Keeper:
                                else kguard.CREDENTIAL_HOOKS + kguard.SHIELD_HOOKS if mode == "enforce" else ())
         except OSError as e:
             self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
+
+    KC_LIN_RETRY_S = 300.0
+
+    def kc_wants_lineage(self, kc) -> bool:
+        """¿Hay que rehacer la cobertura con el linaje? Si se hizo sin él, el linaje ya está y el núcleo trae el gancho
+        de credexec (un intento fallido se repite cada KC_LIN_RETRY_S)."""
+        if self.lin is None or getattr(kc, "lineage", None) is not None or "credexec" in getattr(kc, "loaded", {}):
+            return False
+        if (getattr(kc, "why", None) or {}).get("credexec") != tr("needs the lineage tracepoints"):
+            return False   # no cargó por otra cosa (sin BTF de la tarea, sin sus mapas): el linaje no lo arregla
+        return time.monotonic() - float(getattr(self, "kc_lin_retry", -1e9)) >= self.KC_LIN_RETRY_S
 
     def _shield_refresh(self) -> None:
         """0.1.2 · lim-kernel: las excepciones de kshield por ejecutable (runtimes, agentes, herramientas de disco y de
@@ -2783,6 +2824,10 @@ class Keeper:
                     if seq != kc.last_seq:
                         kc.last_seq = seq
                         got = [kguard.act(ev) for ev in kc.drain()]
+                        me = os.getpid()
+                        for ev in got:   # H14: lo del propio gate (el canario de credforge cada 10 min) se dice suyo
+                            if ev.get("pid") == me:   # aquí, vivo: si el gate se reinicia antes de que el guardián
+                                ev["own"] = True      # lo lea, su pid ya no estaría entre los de Arx
                         self._learn_self_clones(kc, got)
                     self._classify_root(kc)
                     self._valuable_tick(kc)

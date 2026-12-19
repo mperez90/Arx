@@ -204,13 +204,17 @@ TasksMax=64
 
 
 def revive_unit_text() -> str:
-    """Solo si quedó en fallo: una parada hecha a mano no se deshace."""
+    """Solo si quedó en fallo: una parada hecha a mano no se deshace. H19 (campo rc3): cada 15 min, con Arx sano, systemd
+    escribía tres líneas («Starting…», «Skipped due to 'exec-condition'», «Condition check resulted in…»: 312 al día).
+    `LogLevelMax=notice` las calla (systemd aplica el nivel también a lo que él mismo escribe de la unidad); lo que
+    falla (warning o más) sigue saliendo, y el arranque de arx.service lo escribe su propia unidad."""
     systemctl = shutil.which("systemctl") or "/usr/bin/systemctl"
     return f"""[Unit]
 Description=Arx - start it again if it is down after a failure
 
 [Service]
 Type=oneshot
+LogLevelMax=notice
 ExecCondition={systemctl} is-failed -q arx.service
 ExecStart={systemctl} reset-failed arx.service
 ExecStart={systemctl} start arx.service
@@ -691,9 +695,15 @@ def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
     # prueban nada, tampoco con esa herramienta (lee lo mismo): se dice por qué y nunca sale «limpio» (revisión M1).
     kind = host_pkg_kind()
     tool = "rpm -V" if kind == "rpm" else "dpkg --verify"
-    verified, cause = provenance.verify_package_why("arx")
+    verified, cause = provenance.verify_package_why("arx", self_unsigned_ok=True)
     out = ""
     changed = []
+    if cause == "self_unsigned":
+        # H12 (campo rc3): un .rpm de Arx sin declaración firmada por su mantenedor (una candidata): se dice en bajo y
+        # sus ficheros se comprueban igual contra su cabecera
+        from arx import __version__
+        from arx.modules import pkgseal
+        findings.append(pkgseal.self_unsigned_finding(__version__))
     if verified is not None:
         changed = [*verified[0], *verified[1]]
     elif cause == "unverified":

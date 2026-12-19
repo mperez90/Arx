@@ -231,7 +231,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                 N_("a domain this service never used: its connection is cut by the behavior profile")),
     "update_check": (0, N_("log and alert"), True,
                      N_("an update many services load: checked first, cut only with an untrusted verdict")),
-    "untrusted_update": (1, N_("confine the service: no outbound network, it keeps running (until you decide)"),
+    "untrusted_update": (1, N_("confine the service: no outbound network, it keeps running (it comes back when the "
+                               "update passes the trust checks; if it fails them, until you decide)"),
                          True, N_("a signed update below the minimum trust: cutting its network stops a backdoor "
                                   "from calling home without stopping the service")),
     "profile_extended": (0, N_("log and alert"), True, N_("Arx keeps observing while it has doubts")),
@@ -354,7 +355,7 @@ _NO_PLAN = (
     "modules_signed", "pkg_manifest_sealed", "pkg_replaced_unsigned", "pkg_seal_tampered", "pkg_unverified",
     "privileged_files", "recovery", "remote_breakglass", "repo_key_untrusted", "repo_unauthenticated",
     "root_unexplained", "self_accounts", "self_authorized", "self_check_unavailable", "self_permit",
-    "self_secrets_read", "sensitive_denied", "suid_scope_added", "unverified_change", "valuable_brake",
+    "self_secrets_read", "self_unsigned_build", "sensitive_denied", "suid_scope_added", "unverified_change", "valuable_brake",
     "valuable_no_snapshot", "valuable_refused", "web_inprocess_code"
 )
 

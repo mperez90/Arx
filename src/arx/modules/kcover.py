@@ -426,10 +426,20 @@ PAM_PROGRAMS = frozenset({"sshd", "sshd-session", "sshd-auth", "login", "cron", 
                           "usermin", "dropbear", "openvpn", "guacd"})
 
 
+# un script que abre sesiones con pam_loginuid (Webmin, Usermin): su intérprete es el ejecutable y su nombre, el comm
+SCRIPT_PAM = frozenset({"miniserv.pl", "usermin"})
+_LOCAL_DIRS = ("/usr/local/bin/", "/usr/local/sbin/", "/usr/local/lib/", "/opt/")   # Teleport, Webmin: de root también
+_SCRIPT_INTERPRETERS = re.compile(r"^(?:perl[\d.]*|python[\d.]*)$")
+
+
 def login_records(events=None) -> list[dict]:
     """Los registros type=LOGIN de auditd (el núcleo los escribe cada vez que cambia un loginuid): de algo que no es un
     programa de inicio de sesión (PAM), medio. Un servicio o un webshell que escribe 0 o la cuenta de otro en
-    /proc/self/loginuid se hace pasar por una sesión (revisión 0.1.2, S5)."""
+    /proc/self/loginuid se hace pasar por una sesión (revisión 0.1.2, S5).
+
+    H9 (campo rc3): quién fue lo dice el SYSCALL del mismo evento (`exe`, del núcleo en ese instante); /proc solo si no
+    llegó, y entonces puede que el proceso ya no exista. Lo que no se sabe quién fue no es medio: bajo, «sin identificar»
+    (un cron o un sshd que salió antes del barrido salían «?» en medio, y la IA los leía como amenaza)."""
     from arx.modules import sensors
     out = []
     for ev in (sensors._audit_new("arx_login") if events is None else events):
@@ -440,20 +450,35 @@ def login_records(events=None) -> list[dict]:
         pid, old, new = _int(f.get("pid")), _int(f.get("old-auid")), _int(f.get("auid"))
         if pid is None or old == new:
             continue
-        exe = ""
-        try:
-            exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
-        except OSError:
-            pass
-        comm = os.path.basename(exe) or (f.get("comm") or "")
-        if comm in PAM_PROGRAMS or (f.get("comm") or "") in PAM_PROGRAMS:   # un script (Webmin): su comm
+        sc = next(({k: sensors._audit_value(k, v) for k, v in sensors._AUDIT_FIELD.findall(r)}
+                   for r in ev[1:] if r.startswith("type=SYSCALL")), {})
+        exe = str(sc.get("exe") or "").removesuffix(" (deleted)") if _int(sc.get("pid")) == pid else ""
+        if not exe.startswith("/"):
+            exe = ""
+            try:
+                exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
+            except OSError:
+                pass
+        comm = str(sc.get("comm") or f.get("comm") or "") if exe else ""
+        from arx.modules import procid
+        if exe.startswith(procid.SYSTEM_DIRS + _LOCAL_DIRS) and (os.path.basename(exe) in PAM_PROGRAMS or (
+                comm in SCRIPT_PAM and _SCRIPT_INTERPRETERS.match(os.path.basename(exe)))):
+            continue   # un programa de inicio de sesión del sistema (no uno con su nombre en /tmp)
+        olds = "-" if old in (None, 4294967295) else old
+        if not exe:
+            out.append({"kind": "self_tamper", "sev": "low",
+                        "detail": tr("a process (pid {pid}) changed its login session (loginuid) from {old} to {new} "
+                                     "and ended before Arx could tell which program it was", pid=pid, old=olds, new=new),
+                        "why": tr("the kernel did not say which program it was (its audit record arrived alone) and "
+                                  "the process no longer exists: it is not known whether it was a login program"),
+                        "target": {"pid": pid, "exe": "", "old_loginuid": old, "loginuid": new},
+                        "fp_key": f"self_tamper|loginuid|?|{new}"})
             continue
         # tercera ronda (O-N4): medio; escribir un loginuid ya no hace a nadie administrador (fuera de su user-<lu>.slice
         # cuenta como servicio: S5)
         out.append({"kind": "self_tamper", "sev": "med",
                     "detail": tr("{exe} (pid {pid}) changed its login session (loginuid) from {old} to {new}, and it "
-                                 "is not a login program", exe=exe or comm or "?", pid=pid,
-                                 old="-" if old in (None, 4294967295) else old, new=new),
+                                 "is not a login program", exe=exe, pid=pid, old=olds, new=new),
                     "why": tr("the login session is how Arx tells an administrator from someone who is not; a "
                               "service that sets its own is trying to pass for someone else"),
                     "target": {"pid": pid, "exe": exe, "old_loginuid": old, "loginuid": new},

@@ -57,6 +57,20 @@ def _baseline_path():
 
 
 # ── instantánea de comportamiento ────────────────────────────────────────────
+def _arx_own(cgroup_text: str | None) -> bool:
+    """¿Es ese /proc/<pid>/cgroup el del servicio de Arx o el de su slice de mantenimiento? (el mismo criterio que
+    response._is_own_process: los cgroups de Arx solo los cambia root)."""
+    line = next((ln for ln in (cgroup_text or "").splitlines() if ln.startswith("0::")), None)
+    if line is None:
+        return False
+    from arx.modules import containers
+    from arx.modules.response import _base
+    cg, own = line[3:].strip().strip("/"), containers.own_root()
+    if own and cg.startswith(own + "/"):
+        cg = cg[len(own) + 1:]
+    return bool(_base._OWN_CGROUP_RE.match(cg))
+
+
 def _executables() -> list[str]:
     """Rutas de los binarios en ejecución. Linux: /proc/<pid>/exe (no falsificable por
     nombre). Sin /proc (macOS/dev): `ps -axo comm=`, que allí ya da la ruta. Lo que corre dentro de un contenedor no:
@@ -75,6 +89,8 @@ def _executables() -> list[str]:
         for pid in pids:
             if pid in boxed:
                 continue
+            if live and _arx_own(proctable.cgroup_text(pid)):
+                continue   # H16 (campo rc3): lo que lanza Arx (sus scopes de mantenimiento: systemd-run) no es del sistema
             if live:
                 exe = proctable.exe_link(pid)
             else:

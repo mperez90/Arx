@@ -38,6 +38,7 @@ INPROCESS = re.compile(r"(?:libphp[0-9.]*\.so|mod_php[0-9]*\.so|mod_perl\.so|mod
                        r"ngx_http_perl_module\.so|libluajit[^/]*\.so|mod_ruby\.so|mod_passenger\.so)")
 WEB_PORTS = (80, 443, 8080, 8443)
 FAN_MODIFY, FAN_CLOSE_WRITE, FAN_OPEN, FAN_Q_OVERFLOW = 0x2, 0x8, 0x20, 0x4000
+FAN_CLOSE_NOWRITE = 0x10   # H13 (campo rc3): quien lo abrió solo para leer lo cierra así
 FAN_EVENT_ON_CHILD = 0x08000000
 FAN_MARK_ADD, FAN_MARK_DONT_FOLLOW, FAN_MARK_ONLYDIR = 0x1, 0x4, 0x8
 WRITE_ACCMODE = os.O_WRONLY | os.O_RDWR
@@ -92,7 +93,8 @@ def watch(paths, libc=None, now: float | None = None) -> int:
         if d in _state["dirs"] or len(_state["dirs"]) >= MARKS_MAX:
             continue
         rc = libc.fanotify_mark(_state["fd"], FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW | FAN_MARK_ONLYDIR,
-                                FAN_MODIFY | FAN_CLOSE_WRITE | FAN_OPEN | FAN_EVENT_ON_CHILD, webrce.AT_FDCWD, d.encode())
+                                FAN_MODIFY | FAN_CLOSE_WRITE | FAN_OPEN | FAN_CLOSE_NOWRITE | FAN_EVENT_ON_CHILD,
+                                webrce.AT_FDCWD, d.encode())
         if rc == 0:
             _state["dirs"][d] = {"since": now}
             n += 1
@@ -351,6 +353,7 @@ def drain(now: float | None = None) -> int:
         return 0
     now = time.time() if now is None else now
     n = 0
+    batch: list[tuple[int, str, int]] = []
     while True:
         try:
             data = os.read(fd, 64 * 1024)
@@ -387,9 +390,28 @@ def drain(now: float | None = None) -> int:
             real = path.removesuffix(" (deleted)")
             for p in list(_state["marked"]):
                 if real == p or real.startswith(p + "."):   # también el rotado (access.log.1) mientras se escribe
-                    note_event(pid, p, now, opened=bool(mask & FAN_OPEN) and not mask & (FAN_MODIFY | FAN_CLOSE_WRITE))
+                    batch.append((pid, p, mask))
                     break
+    judge_batch(batch, now)
     return n
+
+
+def judge_batch(batch: list[tuple[int, str, int]], now: float) -> None:
+    """H13 (campo rc3): los avisos de una lectura de la cola, juntos por (proceso, registro). Una apertura de un proceso
+    que ya salió no se podía ver por /proc y contaba como «escribió»: el `awk` del informe, que solo lee, salía como
+    registro falsificado. Ahora lo dice el resto de sus avisos de la misma lectura (el cierre de un proceso que sale
+    se encola antes de que deje de existir): con FAN_MODIFY o FAN_CLOSE_WRITE escribió; con solo FAN_CLOSE_NOWRITE lo
+    abrió para leer; sin cierre todavía y vivo, como siempre (/proc)."""
+    masks: dict[tuple[int, str], int] = {}
+    for pid, p, mask in batch:
+        masks[(pid, p)] = masks.get((pid, p), 0) | mask
+    for (pid, p), mask in masks.items():
+        if mask & (FAN_MODIFY | FAN_CLOSE_WRITE):
+            note_event(pid, p, now)
+        elif mask & FAN_OPEN and mask & FAN_CLOSE_NOWRITE:
+            continue   # abrir y cerrar sin escribir: un lector
+        elif mask & FAN_OPEN:
+            note_event(pid, p, now, opened=True)
 
 
 # ── lo que preguntan authsvc y webrce ────────────────────────────────────────

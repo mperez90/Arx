@@ -27,7 +27,7 @@ import time
 
 from arx import __version__, term
 from arx.redact import printable
-from arx.i18n import tr
+from arx.i18n import N_, tr
 
 
 def cmd_setup(args: argparse.Namespace) -> int:
@@ -493,21 +493,59 @@ def cmd_status(args: argparse.Namespace) -> int:
         recent = [r for r in pendings.records(100) if str(r.get("at", "")) >= cut]
         print(tr("  AI on pending  {mode} · {n} analyzed in 24 h · {w} waiting more than {h} h   (arx ai pending)",
                  mode=ps["mode"], n=len(recent), w=len(pendings.collect(cfg)), h=int(ps["after_h"])))
-    inc = config.state_dir() / "incidents.jsonl"
-    try:
-        lines = inc.read_text().splitlines()[-5:]
-    except OSError:
-        lines = []
-    if lines:
+    recent, internal = recent_incidents(config.state_dir() / "incidents.jsonl")
+    if recent:
         print(tr("  recent incidents:"))
-        for line in lines:
-            try:
-                e = json.loads(line)
-                print(f"    {e.get('at', '')[:19]}  {printable(e.get('detail') or e.get('kind'))}")
-            except ValueError:
-                pass
+        for e in recent:
+            print(f"    {str(e.get('at', ''))[:19]}  {printable(e.get('detail') or e.get('kind'))}")
+    if internal:
+        print(tr("    (and Arx's own records of the last 24 h: {what})",
+                 what=", ".join(f"{tr(label)} ×{n}" for label, n in sorted(internal.items()))))
     print()
     return 0
+
+
+# H19 (campo rc3): lo que Arx anota de sí mismo (cada cierre de época del sello público, unos 170 al día en el servidor
+# de pruebas, el sello de los paquetes, las vacunas) llenaba «incidentes recientes»: va aparte, contado
+INTERNAL_KINDS = {"log_epoch": N_("public seal of the log"), "pkg_manifest_sealed": N_("package seal"),
+                  "maintainers_pinned": N_("maintainer keys"), "maintainers_rotated": N_("maintainer keys"),
+                  "log_rotated": N_("log rotation"), "log_compacted": N_("log compaction"),
+                  "vaccine_applied": N_("vaccines")}
+RECENT_TAIL_BYTES = 512 * 1024
+
+
+def recent_incidents(path, n: int = 5, now: float | None = None) -> tuple[list[dict], dict[str, int]]:
+    """(los `n` últimos incidentes, {etiqueta de lo interno: cuántos en 24 h}), del final del registro (no entero)."""
+    import json
+    import os
+    from datetime import datetime, timezone
+    now = time.time() if now is None else now
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - RECENT_TAIL_BYTES))
+            data = f.read()
+    except OSError:
+        return [], {}
+    lines = data.decode("utf-8", "replace").splitlines()[1 if size > RECENT_TAIL_BYTES else 0:]
+    shown: list[dict] = []
+    internal: dict[str, int] = {}
+    cut = datetime.fromtimestamp(now - 86400, timezone.utc).isoformat(timespec="seconds")
+    for line in reversed(lines):
+        try:
+            e = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(e, dict):
+            continue
+        label = INTERNAL_KINDS.get(str(e.get("kind")))
+        if label is not None:
+            if str(e.get("at", "")) >= cut:
+                internal[label] = internal.get(label, 0) + 1
+        elif len(shown) < n:
+            shown.append(e)
+    return list(reversed(shown)), internal
 
 
 def cmd_authorize(args: argparse.Namespace) -> int:

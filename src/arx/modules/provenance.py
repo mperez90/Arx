@@ -183,13 +183,16 @@ def verify_package(pkg: str, root: str | None = None) -> tuple[list[str], list[s
     return verify_package_why(pkg, root)[0]
 
 
-def verify_package_why(pkg: str, root: str | None = None) -> tuple[tuple[list[str], list[str]] | None, str | None]:
+def verify_package_why(pkg: str, root: str | None = None,
+                       self_unsigned_ok: bool = False) -> tuple[tuple[list[str], list[str]] | None, str | None]:
     """(lo de `verify_package`, por qué no se pudo probar): None si se probó; «unverified» si el manifiesto o la cabecera
     están pero no son lo verificado (un `.md5sums` que no es el que Arx selló, una cabecera sin firma comprobada: los
-    escribe root, y `dpkg --verify` o `rpm -V` leerían eso mismo); «unreadable» si la base no se pudo leer."""
+    escribe root, y `dpkg --verify` o `rpm -V` leerían eso mismo); «unreadable» si la base no se pudo leer. En rpm, el
+    de Arx de una versión sin declaración firmada: «self_unsigned» (ver rpmtrust)."""
     if pkgdb.backend() == "rpm":
         from arx.modules import rpmtrust
-        return rpmtrust.verify_package_why(pkg, root="" if not root or root == "/" else root.rstrip("/"))
+        return rpmtrust.verify_package_why(pkg, root="" if not root or root == "/" else root.rstrip("/"),
+                                           self_unsigned_ok=self_unsigned_ok)
     root = root or PKG_ROOT
     try:
         sums = next(s for s in _md5sums_files(pkg) if os.path.isfile(s))
@@ -378,6 +381,10 @@ def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
         return False, tr("what is installed is not what the distribution signed for that version")
     if sealed == "local" and installed_only:
         return False, tr("the installed version is not served by a signed repository")
+    if pkgdb.NO_PROCESSES:
+        # H18 (campo rc3): el gate no lanza procesos (ni `apt-cache policy`): lo que no verificó aún el sello de los
+        # paquetes (lo hace el guardián, en segundo plano) no cuenta todavía como firmado; se vuelve a preguntar después
+        return False, tr("not verified against the signature yet (the guard does it in the background)")
     # «local» sin installed_only: que el índice ya no liste la versión instalada (salió una más nueva) no la hace suelta
     # (B43); lo decide la tabla de apt como siempre (lo vio el laboratorio de CI con un openssh-server sin actualizar)
 

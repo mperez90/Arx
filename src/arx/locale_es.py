@@ -9749,4 +9749,71 @@ ES = {
         "      ⚠ hoy no se puede: {why}",
     "arx proposals apply {pid} (read first what it changes in: arx proposals; it takes effect after a reboot)":
         "arx proposals apply {pid} (antes lee qué cambia en: arx proposals; entra en vigor al reiniciar)",
+    # campo 0.1.2rc3 (detección): H4, H6, H9, H12, H14, H17, H18, H19, H20
+    "  ⚠ {path} could not be written ({err}): it waits in memory and is written on the next turn":
+        "  ⚠ no se pudo escribir {path} ({err}): espera en memoria y se escribe en la vuelta siguiente",
+    "confine the service: no outbound network, it keeps running (it comes back when the update passes the trust "
+    "checks; if it fails them, until you decide)":
+        "confinar el servicio: sin red de salida, sigue funcionando (la recupera cuando la actualización pasa las "
+        "pruebas de confianza; si no las pasa, hasta que decidas)",
+    "public seal of the log":
+        "sello público del registro",
+    "package seal":
+        "sello de los paquetes",
+    "maintainer keys":
+        "llaves del mantenedor",
+    "log rotation":
+        "rotación del registro",
+    "log compaction":
+        "compactación del registro",
+    "vaccines":
+        "vacunas",
+    "    (and Arx's own records of the last 24 h: {what})":
+        "    (y lo que Arx anotó de sí mismo en 24 h: {what})",
+    "⚠ gate: the kernel cover could not be rebuilt with the process lineage ({e})":
+        "⚠ gate: no se pudo rehacer la cobertura del núcleo con el linaje de procesos ({e})",
+    "(empty)":
+        "(vacío)",
+    "network channel":
+        "canal de la red",
+    "decoy channel":
+        "canal de los señuelos",
+    "{vid} updated (+{n})":
+        "{vid} actualizada (+{n})",
+    "{channel}: {what}":
+        "{channel}: {what}",
+    "Arx {ver} comes from a package without a release statement signed by its maintainer (a release candidate or a "
+    "build of your own): Arx checks its own files against what it recorded when it was installed, not against that "
+    "signature":
+        "Arx {ver} viene de un paquete sin declaración de publicación firmada por su mantenedor (una candidata o una "
+        "compilación propia): Arx comprueba sus propios ficheros contra lo que anotó al instalarse, no contra esa "
+        "firma",
+    "stable versions carry their maintainer's signature and Arx verifies them; a candidate does not":
+        "las versiones estables llevan la firma de su mantenedor y Arx la verifica; una candidata no la lleva",
+    "a process (pid {pid}) changed its login session (loginuid) from {old} to {new} and ended before Arx could tell "
+    "which program it was":
+        "un proceso (pid {pid}) cambió su sesión de inicio (loginuid) de {old} a {new} y terminó antes de que Arx "
+        "pudiera saber qué programa era",
+    "the kernel did not say which program it was (its audit record arrived alone) and the process no longer exists: "
+    "it is not known whether it was a login program":
+        "el núcleo no dijo qué programa era (su registro de auditoría llegó solo) y el proceso ya no existe: no se "
+        "sabe si era un programa de inicio de sesión",
+    "not verified against the signature yet (the guard does it in the background)":
+        "aún sin verificar contra la firma (lo hace el guardián en segundo plano)",
+    "{n} kernel program(s) loaded, shields included: {shields}":
+        "{n} programa(s) en el núcleo, escudos incluidos: {shields}",
+    "the gate is not running: nothing to check here (see «service»)":
+        "el gate no está en marcha: aquí no hay nada que comprobar (ver «service»)",
+    "the gate did not say why":
+        "el gate no dijo por qué",
+    "the kernel cover is not active: {why}":
+        "la cobertura del núcleo no está activa: {why}",
+    "{n} kernel program(s) loaded; not loaded: {parts}":
+        "{n} programa(s) en el núcleo; sin cargar: {parts}",
+    "restart the gate so it loads them again:  sudo systemctl restart arx-gate":
+        "reinicia el gate para que los vuelva a cargar:  sudo systemctl restart arx-gate",
+    "confined without outbound network: {what}. It keeps running; its network comes back by itself when the update "
+    "passes the trust checks (if it fails them, you decide)":
+        "confinado sin red saliente: {what}. Sigue funcionando; recupera la red solo cuando la actualización pasa las "
+        "pruebas de confianza (si no las pasa, decides tú)",
 }

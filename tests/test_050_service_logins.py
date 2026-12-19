@@ -32,6 +32,10 @@ class _Logs(unittest.TestCase):
         p = mock.patch.object(recon, "local_ips", lambda: {"127.0.0.1", "::1"})
         p.start()
         self.addCleanup(p.stop)
+        # campo rc3 (H10): un acceso web es de una cuenta del fichero de contraseñas de la web (no de esta máquina)
+        p = mock.patch.object(authsvc, "web_users", lambda configs=None: {"ana", "luis"})
+        p.start()
+        self.addCleanup(p.stop)
         self.scan(learning=True)
 
     def scan(self, learning=False, known=()):

@@ -88,6 +88,9 @@ def _reserve_fp(fp: str):
                 os.close(fd)
 
 
+ALREADY_BLOCKED_MED = frozenset({"auth_bruteforce", "port_scan"})
+
+
 def handle(finding: dict, enforce: bool = False, authorized: bool = False,
            cfg: dict | None = None, now=None) -> dict:
     """Decide y registra la respuesta a un hallazgo (ver `_handle`)."""
@@ -322,6 +325,12 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             outcome["pending_id"] = pid
             status = tr("PENDING (id {pid}): authorize with: arx authorize {pid}", pid=pid)
         outcome["status"] = status
+        rv = outcome.get("revert") if isinstance(outcome.get("revert"), dict) else {}
+        if rv.get("existing") and finding.get("kind") in ALREADY_BLOCKED_MED and outcome.get("sev") == "high":
+            # H19 (campo rc3): el escaneo o la fuerza bruta de una IP que ya estaba bloqueada (unos 130 altos al día en
+            # el servidor de pruebas) no es una amenaza nueva: medio. Se apunta la gravedad del hallazgo
+            outcome["sev"], outcome["sev_found"] = "med", "high"
+            finding["sev"] = "med"   # y así lo ven el aviso, la consola y la IA que vienen detrás (guard)
 
         changed = entry.get("status") != status
         entry["status"] = status

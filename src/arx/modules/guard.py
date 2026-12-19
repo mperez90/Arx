@@ -20,6 +20,7 @@ con el análisis del motor si lo hubo. Nada se repite cada barrido.
 from __future__ import annotations
 
 import copy
+import errno
 import functools
 import glob
 import hashlib
@@ -645,7 +646,10 @@ def _quietly(fn, default):
             out = fn()
     except Exception as e:
         name = _detector_name(fn)
-        print(tr("  ⚠ {fn} failed ({name}); the rest continues.", fn=name, name=type(e).__name__))
+        err = errno.errorcode.get(e.errno) if isinstance(e, OSError) and isinstance(e.errno, int) else None
+        # H17: con el código del error del sistema («OSError EBUSY»): «OSError» solo no dice qué pasó
+        print(tr("  ⚠ {fn} failed ({name}); the rest continues.", fn=name,
+                 name=type(e).__name__ + (f" {err}" if err else "")))
         vitals.detector_result(label, name, e)
         return default
     vitals.detector_result(label, "", None)

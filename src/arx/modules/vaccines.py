@@ -1105,14 +1105,17 @@ def update_network(fetch=None, pubkey: str | None = None, cfg: dict | None = Non
             if status != "valid":
                 out["rejected"].append({"id": vid, "status": status, "reason": reason})
                 continue
+            if vid in applied:
+                out.setdefault("renewed", []).append(vid)
             applied[vid] = v
             out["applied"].append(vid)
         for vid in [k for k, a in applied.items() if a.get("channel") == "network" and k not in keep]:
             del applied[vid]
             out["withdrawn"].append(vid)
-        if out["applied"] or out["withdrawn"]:
+        fresh = _tell_applied(st, out, now, applied, tr("network channel"))
+        if fresh or out["withdrawn"]:
             response.record({"kind": "vaccine_applied", "detail": tr("network channel: {n} applied, {w} withdrawn",
-                                                                     n=len(out["applied"]), w=len(out["withdrawn"]))})
+                                                                     n=len(fresh), w=len(out["withdrawn"]))})
         st["network_verified"] = fresh
         st["network_serial"], st["network_delegation_serial"] = serial, d["serial"]
         st["network_issued"] = _iso(issued)
@@ -1284,6 +1287,8 @@ def update_decoy(fetch=None, pubkey: str | None = None, cfg: dict | None = None,
                                      "result": reason})
                 continue
             exp = consensus._parse(v.get("expires"))
+            if vid in applied:
+                out.setdefault("renewed", []).append(vid)
             applied[vid] = {"version": v.get("version") if type(v.get("version")) is int else 0,
                             "description": str(v.get("description") or "")[:500], "attack": v.get("attack") or [],
                             "iocs": v["iocs"], "rules": [], "expires": _iso(min(exp, limit) if exp else limit),
@@ -1293,14 +1298,40 @@ def update_decoy(fetch=None, pubkey: str | None = None, cfg: dict | None = None,
             response.record({"kind": "vaccine_rejected", "sev": "high",
                              "detail": tr("decoy channel: {n} address(es) left out, the channel already has {m} live "
                                           "on this host", n=len(out["over_cap"]), m=DECOY_MAX_LIVE_IPS)})
-        if out["applied"]:
+        fresh = _tell_applied(st, out, now, applied, tr("decoy channel"))
+        if fresh:
             response.record({"kind": "vaccine_applied", "detail": tr("decoy channel: {n} vaccine(s) applied ({ids})",
-                                                                     n=len(out["applied"]),
-                                                                     ids=", ".join(out["applied"])[:200])})
+                                                                     n=len(fresh), ids=", ".join(fresh)[:200])})
         st["decoy_serial"], st["decoy_delegation_serial"] = serial, d["serial"]
         _save(st)
     _reset_index()
     return out
+
+
+def _tell_applied(st: dict, out: dict, now: datetime, applied: dict, channel: str) -> list[str]:
+    """H19 (campo rc3): una línea por vacuna y día. Lo nuevo lo dice quien llama (devuelve sus ids); la misma vacuna
+    renovada (el canal de los señuelos se vuelve a firmar cada hora: 28 líneas al día con el mismo id) solo la primera
+    vez de cada día, con las renovaciones que lleva desde la línea anterior («actualizada (+N)»)."""
+    renewed = set(out.get("renewed") or ())
+    fresh = [v for v in out.get("applied") or [] if v not in renewed]
+    told = st.setdefault("told", {})
+    today = now.astimezone(timezone.utc).date().isoformat()
+    say = []
+    for vid in sorted(renewed):
+        t = told.get(vid) if isinstance(told.get(vid), dict) else {}
+        if t.get("day") == today:
+            told[vid] = {"day": today, "n": int(t.get("n") or 0) + 1}
+        else:
+            say.append(tr("{vid} updated (+{n})", vid=vid, n=int(t.get("n") or 0) + 1))
+            told[vid] = {"day": today, "n": 0}
+    for vid in fresh:
+        told[vid] = {"day": today, "n": 0}
+    for vid in [k for k in told if k not in applied]:
+        del told[vid]
+    if say:
+        response.record({"kind": "vaccine_applied", "detail": tr("{channel}: {what}", channel=channel,
+                                                                 what=", ".join(say)[:300])})
+    return fresh
 
 
 def _live_decoy_ips(applied: dict, now: datetime, but: str | None = None) -> int:

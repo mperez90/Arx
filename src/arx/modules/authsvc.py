@@ -6,8 +6,12 @@ fichero, que solo se reescribe si algo cambió):
 
   · nginx / Apache: respuestas 401 por IP (formato combined/common, el de por defecto);
   · vsftpd: `FAIL LOGIN: Client "<ip>"` (el último de la línea: el usuario lo manda el cliente);
-  · Samba: solo la auditoría JSON (`log level = 1 auth_json_audit:3`). La de texto no: el usuario y la estación los
-    manda el atacante y podrían colar otra «remote host [...]» en la misma línea.
+  · Samba: la auditoría JSON (`log level = 1 auth_json_audit:3`) y la línea «Auth:» de texto, la que escribe con su
+    configuración de serie (Ubuntu y Debian: `log file = /var/log/samba/log.%m`, un fichero por cliente). En el texto el
+    dominio, la cuenta y la estación los manda quien se conecta: cada marca del servidor («] at [», «] status [»,
+    «] remote host [»…) tiene que salir UNA vez y en su orden, o la línea se podría leer de dos formas y se descarta
+    entera. El nombre del fichero (`%m`) tampoco se cree: la IP sale de la línea. Si smbd escribe en el journal
+    (`logging = systemd`), lo que llega de su binario de verdad por el seguidor de sensors cuenta igual.
 
 Una ráfaga desde una IP es `auth_bruteforce` (como SSH): Tier 1 bloquea esa IP, de forma temporal. Nunca una IP propia
 ni interna: detrás de un proxy inverso todas las peticiones llegan desde él, y bloquearlo tiraría la web entera.
@@ -51,13 +55,28 @@ THRESHOLD = {"http": 20, "ftp": 6, "smb": 8, "pg": 8}
 SOURCES = {
     "http": ("/var/log/nginx/*access*.log", "/var/log/apache2/*access*.log", "/var/log/httpd/*access_log"),
     "ftp": ("/var/log/vsftpd.log",),
-    "smb": ("/var/log/samba/log.smbd", "/var/log/samba/log.samba"),
+    # todos los ficheros de Samba (con `log.%m`, uno por cliente; sin él, log.smbd o log.samba): lo de cada línea
+    # decide, no el nombre
+    "smb": ("/var/log/samba/log.*",),
     # Debian/Ubuntu (pg_ctlcluster); RHEL y derivados (logging_collector en el directorio de datos); jsonlog
     "pg": ("/var/log/postgresql/postgresql-*.log", "/var/log/postgresql/*.json",
            "/var/lib/pgsql/data/log/postgresql-*.log", "/var/lib/pgsql/*/data/log/postgresql-*.log",
            "/var/lib/pgsql/data/log/*.json", "/var/lib/pgsql/*/data/log/*.json",
            "/var/lib/postgresql/*/main/log/*.json"),
 }
+# H10 (campo rc3): nginx escribe `$remote_user` con lo que mande el cliente en la cabecera Authorization, aunque la ruta
+# no pida contraseña: «admin» en «/» (pública, 200) salía como un acceso desde un sitio nuevo (y tras unos 401, como
+# una credencial adivinada, crítico). Un 2xx/3xx con usuario solo es un acceso si la cuenta está en un fichero de
+# contraseñas de la configuración de la web, o si la ruta está bajo un prefijo que pidió contraseña (un 401 sin ella).
+WEB_CONFIGS = ("/etc/nginx/nginx.conf", "/etc/nginx/conf.d/*.conf", "/etc/nginx/sites-enabled/*",
+               "/etc/apache2/apache2.conf", "/etc/apache2/sites-enabled/*", "/etc/apache2/conf-enabled/*",
+               "/etc/httpd/conf/httpd.conf", "/etc/httpd/conf.d/*.conf")
+_USER_FILE_RE = re.compile(r"""^[ \t]*(?:auth_basic_user_file|AuthUserFile)[ \t]+("[^"\n]+"|'[^'\n]+'|[^;\s]+)""",
+                           re.I | re.M)
+_HTTP_PATH_RE = re.compile(r'^[0-9a-fA-F.:]+ \S+ \S{1,64} \[[^\]]{1,64}\] "[A-Z]{3,10} (/[^ "?]{0,2048})')
+WEB_FILES_MAX = 32
+PREFIXES_MAX = 256
+_web_users_mem: dict = {"sig": None, "users": None}
 GUESSED_AFTER = 5          # fallos de esa IP en la ventana antes del éxito: credencial adivinada…
 GUESSED_USERS = 3          # …o menos fallos pero probando varias cuentas (nadie legítimo se equivoca de cuenta tanto)
 ORIGINS_MAX = 64           # orígenes recordados por cuenta y servicio
@@ -74,10 +93,24 @@ _PG_AUTH_MSG = re.compile(r"connection authorized: user=(.{1,64}?) database=.*")
 PG_BIND_TTL_S = 90         # authentication_timeout (60 s por defecto) y margen: lo que tarda una autenticación
 PG_STATE_MAX = 4096
 _HTTP_RE = re.compile(r"^([0-9a-fA-F.:]+) \S+ (\S{1,64}) \[[^\]]{1,64}\] \"[^\"]{0,8192}\" 401 ")
+_HTTP_CHALLENGE_RE = re.compile(r"^[0-9a-fA-F.:]+ \S+ - \[[^\]]{1,64}\] \"[^\"]{0,8192}\" 401 ")
 _FTP_RE = re.compile(r"\[pid \d+\] \[(.{0,64})\] FAIL LOGIN: Client \"(?:::ffff:)?([0-9a-fA-F.:]+)\"\s*$")
 _SMB_FAIL = {"NT_STATUS_WRONG_PASSWORD", "NT_STATUS_NO_SUCH_USER", "NT_STATUS_LOGON_FAILURE",
              "NT_STATUS_ACCOUNT_LOCKED_OUT", "NT_STATUS_ACCOUNT_DISABLED"}
 _SMB_ADDR_RE = re.compile(r"^ipv[46]:(.+):\d+$")
+# Samba en texto: las marcas que escribe el servidor, en su orden. Entre ellas, lo del cliente (dominio y cuenta tras
+# «user», la estación) y lo del servidor (la hora, el método, el estado, la dirección).
+_SMB_MARKS = ("] user [", "] at [", "] with [", "] status [", "] workstation [", "] remote host [")
+_SMB_TAILS = ("] mapped to [", "] became [")
+_SMB_LOCAL = "]. local host ["
+_SMB_STATUS_RE = re.compile(r"^NT_STATUS_[A-Z_]{2,48}$")
+# la cabecera de cada mensaje de Samba en un fichero: «[2026/12/17 03:59:09.503525,  2] auth/auth_log.c:858(…)»
+_SMB_HEAD_RE = re.compile(r"^\[(\d{4})/(\d\d)/(\d\d) (\d\d):(\d\d):(\d\d)(?:\.\d{1,6})?, +\d+")
+# lo que no es el registro vivo de un cliente: lo que rotan logrotate o el propio Samba (`max log size`: log.X.old)
+_SMB_ROTATED_RE = re.compile(r"(?:\.old|\.gz|\.xz|\.bz2|\.zst|-\d{8})$|^log\.(?:smbd|nmbd|samba|winbindd|wb-[^/]*)\.\d+$")
+SMB_FILES_MAX = 20000      # ficheros de Samba que se miran (uno por cliente que se conectó alguna vez)
+SMB_CURSOR_KEEP_S = 7 * 86400   # el cursor de un cliente callado tanto tiempo se olvida (si vuelve, se lee por su hora)
+FRESH_SLACK_S = 7200       # al leer un fichero nuevo por la hora de sus líneas: margen (cambio de hora, reloj)
 
 
 def _cursor_path():
@@ -88,8 +121,62 @@ def _window_path():
     return config.state_dir() / "sensor-window-authsvc.json"
 
 
-def _new_lines(paths: list[str], cursors: dict) -> tuple[list[tuple[str, str]], bool]:
-    """(ruta, línea) añadidas desde la última vez; la primera vez de cada log arranca al final. ¿Cambió algún cursor?"""
+def _read_from(path: str, off: int, whole: bool = False) -> tuple[bytes, int]:
+    """(bytes completos desde `off`, hasta dónde llegan). `whole`: un fichero ya cerrado (rotado), también su última
+    línea sin salto."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(off)
+            data = f.read(READ_MAX)
+    except OSError:
+        return b"", off
+    cut = len(data) if whole and len(data) < READ_MAX else data.rfind(b"\n") + 1
+    return data[:cut], off + cut
+
+
+def _rotated_rest(path: str, cur: dict) -> bytes:
+    """Lo que quedaba por leer del registro de antes de una rotación (logrotate lo deja en `.1`; Samba, al llegar a su
+    `max log size`, en `.old`): sin esto, las líneas entre el último barrido y la rotación no se contaban."""
+    for rot in (path + ".old", path + ".1"):
+        try:
+            st = os.stat(rot)
+        except OSError:
+            continue
+        if st.st_ino == cur.get("ino") and st.st_size > int(cur.get("off") or 0):
+            return _read_from(rot, int(cur.get("off") or 0), whole=True)[0]
+    return b""
+
+
+def _smb_stamp(line: str) -> float | None:
+    """La hora (local del servidor, como la escribe Samba) de una cabecera de mensaje de Samba, o None."""
+    m = _SMB_HEAD_RE.match(line)
+    if not m:
+        return None
+    try:
+        return time.mktime(tuple(int(x) for x in m.groups()) + (0, 0, -1))
+    except (OverflowError, ValueError):
+        return None
+
+
+def _since(lines: list[str], cutoff: float) -> list[str]:
+    """De un fichero que no tenía cursor (un cliente nuevo, o uno callado cuyo cursor se olvidó): solo los mensajes de
+    después de `cutoff` por la hora de su cabecera. Lo de antes de la primera cabecera no tiene hora: fuera."""
+    out, keep = [], False
+    for line in lines:
+        ts = _smb_stamp(line)
+        if ts is not None:
+            keep = ts >= cutoff
+        if keep:
+            out.append(line)
+    return out
+
+
+def _new_lines(paths: list[str], cursors: dict, fresh_since: float | None = None,
+               stamped: bool = False) -> tuple[list[tuple[str, str]], bool]:
+    """(ruta, línea) añadidas desde la última vez; ¿cambió algún cursor? Un registro que se ve por primera vez arranca
+    al final, salvo con `fresh_since` (la hora del barrido anterior de un directorio que ya se miraba: el fichero es de
+    un cliente nuevo, o de uno callado cuyo cursor se olvidó): entonces se lee, y con `stamped` solo lo de después de
+    esa hora según la cabecera de cada mensaje."""
     out, changed = [], False
     for path in paths:
         try:
@@ -100,20 +187,79 @@ def _new_lines(paths: list[str], cursors: dict) -> tuple[list[tuple[str, str]], 
         if cur and cur.get("ino") == st.st_ino and cur.get("off") == st.st_size:
             continue  # nada nuevo: ni se abre
         changed = True
+        if cur is None and fresh_since is None:
+            cursors[path] = {"ino": st.st_ino, "off": st.st_size, "m": int(st.st_mtime)}
+            continue
+        rest = b""
         if cur is None:
-            cursors[path] = {"ino": st.st_ino, "off": st.st_size}
-            continue
-        off = cur.get("off", 0) if cur.get("ino") == st.st_ino and st.st_size >= cur.get("off", 0) else 0
-        try:
-            with open(path, "rb") as f:
-                f.seek(off)
-                data = f.read(READ_MAX)
-        except OSError:
-            continue
-        cut = data.rfind(b"\n") + 1
-        cursors[path] = {"ino": st.st_ino, "off": off + cut}
-        out += [(path, line) for line in data[:cut].decode("utf-8", "replace").splitlines()]
+            off = max(0, st.st_size - READ_MAX)
+        elif cur.get("ino") == st.st_ino and st.st_size >= int(cur.get("off") or 0):
+            off = int(cur.get("off") or 0)
+        else:
+            off = 0
+            if cur.get("ino") != st.st_ino:
+                rest = _rotated_rest(path, cur)
+        data, end = _read_from(path, off)
+        cursors[path] = {"ino": st.st_ino, "off": end, "m": int(st.st_mtime)}
+        lines = (rest + data).decode("utf-8", "replace").splitlines()
+        if cur is None and stamped:
+            lines = _since(lines, fresh_since - FRESH_SLACK_S)
+        out += [(path, line) for line in lines]
     return out, changed
+
+
+def _smb_paths(patterns, cursors: dict, now: float) -> tuple[list[str], float | None]:
+    """Los registros de Samba (todos los de cada cliente, sin los rotados) y la hora del último barrido en que cambió
+    alguno (None la primera vez: entonces todo arranca al final). Un fichero sin cursor es de un cliente que apareció
+    después de esa hora, o de uno callado cuyo cursor se olvidó (más de SMB_CURSOR_KEEP_S): sus líneas de antes de esa
+    hora son de hace días y no se cuentan otra vez."""
+    paths = sorted(p for pat in patterns for p in glob.glob(pat)
+                   if not _SMB_ROTATED_RE.search(os.path.basename(p)) and os.path.isfile(p))[:SMB_FILES_MAX]
+    mark = cursors.get("@smb") if isinstance(cursors.get("@smb"), dict) else None
+    fresh = float(mark["t"]) if mark and isinstance(mark.get("t"), (int, float)) else None
+    live = set(paths)
+    import fnmatch
+    for k in [k for k, v in cursors.items() if not k.startswith("@") and any(fnmatch.fnmatch(k, pat) for pat in patterns)
+              and (k not in live or now - float((v or {}).get("m") or now) > SMB_CURSOR_KEEP_S)]:
+        del cursors[k]   # se escribe con el siguiente cambio; hasta entonces, cada barrido lo vuelve a quitar
+    return paths, fresh
+
+
+def smb_text(line: str) -> dict | None:
+    """Una línea «Auth:» de Samba en texto: {status, ip, user, became} o None. Cada marca del servidor sale UNA vez y
+    en su orden (si no, lo que mandó el cliente en su cuenta o su estación traía otra y la línea se podría leer de dos
+    formas). La cuenta es la que pidió el cliente; `became`, la que le dio el servidor al entrar."""
+    s = line.strip()
+    if not s.startswith("Auth: [") or s.count("Auth: [") != 1 or s.count(_SMB_LOCAL) != 1:
+        return None
+    pos = []
+    for mark in _SMB_MARKS:
+        if s.count(mark) != 1:
+            return None
+        pos.append(s.index(mark))
+    tails = [t for t in _SMB_TAILS if t in s]
+    if len(tails) != 1 or s.count(tails[0]) != 1:
+        return None
+    pos += [s.index(tails[0]), s.index(_SMB_LOCAL)]
+    if pos != sorted(pos) or not s.endswith("]"):
+        return None
+    marks = [*_SMB_MARKS, tails[0]]
+    field = {m: s[pos[i] + len(m):pos[i + 1]] for i, m in enumerate(marks)}
+    status = field["] status ["]
+    addr = _SMB_ADDR_RE.match(field["] remote host ["])
+    if not _SMB_STATUS_RE.match(status) or not addr:
+        return None
+    import ipaddress
+    try:
+        ip = str(ipaddress.ip_address(addr.group(1).strip("[]")))
+    except ValueError:
+        return None
+    who = field["] user ["].split("]\\[")
+    became = None
+    if tails[0] == "] became [":
+        b = field["] became ["].split("] [", 1)[0].split("]\\[")
+        became = b[1][:64] if len(b) == 2 else None
+    return {"status": status, "ip": ip, "user": who[1][:64] if len(who) == 2 else "?", "became": became}
 
 
 def pg_line(line: str) -> dict | None:
@@ -225,7 +371,8 @@ def _parse(service: str, line: str) -> tuple[str, str] | None:
         return (m.group(2), m.group(1)) if m else None
     brace = line.find("{")
     if brace < 0 or '"Authentication"' not in line:
-        return None
+        t = smb_text(line)
+        return (t["ip"], t["user"] or "?") if t and t["status"] in _SMB_FAIL else None
     try:
         a = json.loads(line[brace:]).get("Authentication") or {}
     except (ValueError, AttributeError):
@@ -249,7 +396,10 @@ def _parse_ok(service: str, line: str) -> tuple[str, str] | None:
         return None          # va por `_pg_event`
     brace = line.find("{")
     if brace < 0 or '"Authentication"' not in line:
-        return None
+        t = smb_text(line)
+        # sin cuenta (una sesión anónima o de invitado) o con una que se lee de dos formas: no es un acceso de nadie
+        ok = t and t["status"] == "NT_STATUS_OK" and t["user"] not in ("", "?") and t["became"]
+        return (t["ip"], t["user"]) if ok else None
     try:
         a = json.loads(line[brace:]).get("Authentication") or {}
     except (ValueError, AttributeError):
@@ -258,6 +408,59 @@ def _parse_ok(service: str, line: str) -> tuple[str, str] | None:
     if a.get("status") != "NT_STATUS_OK" or not m or not a.get("clientAccount"):
         return None
     return m.group(1).strip("[]"), str(a.get("clientAccount"))[:64]
+
+
+def _read_small(path: str, limit: int = 1 << 20) -> str:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read(limit)
+    except OSError:
+        return ""
+
+
+def web_users(configs=WEB_CONFIGS) -> set[str] | None:
+    """Las cuentas de los ficheros de contraseñas (`auth_basic_user_file`, `AuthUserFile`) de la configuración de nginx y
+    Apache, o None si la configuración no nombra ninguno (o no se lee). En caché mientras no cambie ningún fichero."""
+    cfgs = sorted({p for pat in configs for p in glob.glob(pat)})[:WEB_FILES_MAX]
+    found: list[str] = []
+    for c in cfgs:
+        base = "/etc/nginx" if c.startswith("/etc/nginx") else "/etc/httpd" if c.startswith("/etc/httpd") else \
+            "/etc/apache2"
+        for m in _USER_FILE_RE.finditer(_read_small(c)):
+            f = m.group(1).strip("\"'")
+            found.append(f if f.startswith("/") else os.path.join(base, f))
+    files = sorted(set(found))[:WEB_FILES_MAX]
+    sig = []
+    for p in cfgs + files:
+        try:
+            st = os.stat(p)
+            sig.append((p, st.st_ino, st.st_size, st.st_mtime_ns))
+        except OSError:
+            sig.append((p, None))
+    if _web_users_mem["sig"] == sig:
+        return _web_users_mem["users"]
+    users: set[str] | None = None
+    for p in files:
+        text = _read_small(p)
+        if text:
+            users = (users or set()) | {ln.split(":", 1)[0] for ln in text.splitlines()
+                                        if ":" in ln and not ln.lstrip().startswith("#")}
+    _web_users_mem.update(sig=sig, users=users)
+    return users
+
+
+def http_prefix(line: str) -> str | None:
+    """«/documentos» de «GET /documentos/a.pdf»; «/» de la raíz. None si la línea no trae una petición legible."""
+    m = _HTTP_PATH_RE.match(line)
+    if not m:
+        return None
+    seg = m.group(1).lstrip("/").split("/", 1)[0]
+    return "/" + seg if seg else "/"
+
+
+def _http_access(user: str, prefix: str | None, users: set[str] | None, prefixes: dict) -> bool:
+    """¿Es de verdad un acceso con contraseña? (H10)"""
+    return (users is not None and user in users) or (prefix is not None and prefix in prefixes)
 
 
 def origin_net(ip: str) -> str | None:
@@ -306,15 +509,31 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
            if now - v.get("start", v.get("t", 0)) <= WINDOW_S}
     own = None
     fired, touched = [], False
+    prefixes = origins.get("@http_prefixes") if isinstance(origins.get("@http_prefixes"), dict) else {}
+    users = web_users() if "http" in sources else None
+    if users is not None:   # H10: lo aprendido de quien no tiene cuenta en la web (una cabecera de más) se olvida
+        for acct in [a for a in origins if a.startswith("http|") and a[5:] not in users]:
+            del origins[acct]
+            origins_changed = True
     for service, patterns in sources.items():
-        paths = sorted({p for pat in patterns for p in glob.glob(pat)})[:LOGS_MAX]
+        fresh = None
+        if service == "smb":   # H4 (campo rc3): un fichero por cliente, y uno nuevo se lee desde el principio
+            paths, fresh = _smb_paths(patterns, cursors, now)
+        else:
+            paths = sorted({p for pat in patterns for p in glob.glob(pat)})[:LOGS_MAX]
         if service == "http":   # 0.1.2 · lim-red (L2-3): el núcleo dirá quién escribió este tramo de cada registro
             from arx.modules import weblog
             weblog.watch(paths)
             for p in paths:
                 weblog.note_read(p, now)
-        lines, changed = _new_lines(paths, cursors)
+        lines, changed = _new_lines(paths, cursors, fresh_since=fresh, stamped=service == "smb")
+        if service == "smb" and changed:
+            cursors["@smb"] = {"t": now}   # la hora con la que se leerá un fichero que aparezca después
         touched = touched or changed
+        if service == "smb" and sources is SOURCES:   # smbd en el journal (`logging = systemd`), por el seguidor
+            from arx.modules import sensors
+            got = sensors.take_smb_lines()
+            lines += [("journal", line) for line in got]
         if service == "http":   # B1: la capa 7 del freno de inundaciones cuenta las mismas líneas, sin releerlas
             from arx.modules import flood
             from arx.modules import webrce   # 0.1.2 · cobertura-red (06-H10): webshells en uso, 404, ataques
@@ -334,6 +553,15 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
             else:
                 ok = _parse_ok(service, line)
                 got = None if ok else _parse(service, line)
+            if service == "http":
+                prefix = http_prefix(line)
+                if ok and not _http_access(ok[1], prefix, users, prefixes):
+                    ok = None   # H10: un usuario en una ruta que no pidió contraseña: ni acceso ni fallo
+                elif not ok and not got and prefix and _HTTP_CHALLENGE_RE.match(line):
+                    if prefix not in prefixes and len(prefixes) >= PREFIXES_MAX:
+                        prefixes.pop(min(prefixes, key=prefixes.get))
+                    origins_changed = origins_changed or prefix not in prefixes
+                    prefixes[prefix] = now   # esa ruta pide contraseña (401 sin ella)
             if ok:
                 ip, user = ok
                 if own is None:
@@ -366,6 +594,7 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
                 e["ports"] = (e.get("ports") or [])[-15:] + [port]
             touched = True
             if e["fails"] >= THRESHOLD[service] and not e.get("fired"):
+                from arx.modules import sensors
                 e["fired"] = True
                 top = max(e["users"], key=e["users"].get)
                 # PostgreSQL: lo que se bloquea lo confirma el núcleo (una conexión de esa IP y ese puerto), no el log
@@ -380,7 +609,7 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
                 fired.append({
                     "sev": "high", "kind": "auth_bruteforce",
                     "detail": tr("{fails} failed logins to {service} from {ip} (most tried user: {user})",
-                                 fails=e["fails"], service=service.upper(), ip=ip, user=top),
+                                 fails=e["fails"], service=service.upper(), ip=ip, user=sensors.user_label(top)),
                     "why": tr("brute force against {service}: nobody legitimate fails this often from one place",
                               service=service.upper()),
                     "target": {"ip": ip, "user": top, "service": service, "fails": e["fails"],   # 02-H3
@@ -397,6 +626,8 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
                       "make Arx blame or block an address of their choice: nothing from them is acted upon"),
             "target": {"service": "pg", "pid": inj["pid"], "claimed": inj["ips"]},
             "fp_key": f"log_injection|pg|{inj['pid']}|{'|'.join(inj['ips'])}"})
+    if prefixes:
+        origins["@http_prefixes"] = prefixes
     if pg_changed:
         config.write_json(_pg_state_path(), pg, soft=True)
     if touched:

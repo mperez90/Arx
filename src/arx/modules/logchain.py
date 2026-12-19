@@ -912,7 +912,10 @@ def _record_one(path: Path, entry: dict) -> dict:
         append_unsealed(path, entry, f"{type(first).__name__}: {first}")
         return {}
     except OSError as e:
-        if service and config.note_unwritable(path, e):
+        # H17 (campo rc3): en el servicio, un incidente que no se pudo escribir por lo que sea (el disco lleno, o el
+        # gate reiniciándose) espera en la cola en orden, como con el disco lleno; no se pierde
+        if service:
+            config.note_unwritable(path, e)
             _enqueue(entry)
             return {"queued": True}
         raise

@@ -677,6 +677,11 @@ def _confine(exe: str, pids: list[int], finding: dict) -> tuple[str, dict | None
             return "", None, left
         w.commit(revert)
     what = [u["unit"] for u in revert["units"]] + [f"pid {s['pid']}" for s in revert["scopes"]]
+    if (finding.get("target") or {}).get("until_trusted"):
+        # H20 (campo rc3): una actualización que se está probando: su red vuelve sola si pasa (lo de smbd tras libtalloc2)
+        return (tr("confined without outbound network: {what}. It keeps running; its network comes back by itself "
+                   "when the update passes the trust checks (if it fails them, you decide)", what=", ".join(what))), \
+            revert, left
     return (tr("confined without outbound network: {what}. It keeps running; it does not expire, "
                "you decide", what=", ".join(what))), revert, left
 

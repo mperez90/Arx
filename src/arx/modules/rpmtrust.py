@@ -368,14 +368,67 @@ def _signed_header(h, repos: dict, imported: set) -> tuple[bool, str]:
     return False, tr("signed with key {k}, which this system does not trust", k=signer)
 
 
+# H12 (campo rc3): el paquete de Arx no lo firma un repositorio de la distribución, y sin el de Arx (ARX_FROM=release)
+# su cabecera no se podía comprobar con ninguna llave fijada: «no se toma por intacto», en alto. Su prueba es la
+# declaración firmada por su mantenedor (relsig): el resumen de la región inmutable de la cabecera de cada .rpm.
+SELF_PKG = "arx"
+SELF_TTL_S = 6 * 3600
+_self_mem: dict = {}
+_SELF_HW = [True]
+
+
+def _self_statement(version: str):
+    import time
+
+    from arx import relsig
+    now = time.monotonic()
+    hit = _self_mem.get(version)
+    if hit is not None and 0 <= now - hit[0] < SELF_TTL_S:
+        return hit[1]
+    st = relsig.statement_for(version, fetch=True)
+    if len(_self_mem) > 16:
+        _self_mem.clear()
+    _self_mem[version] = (now, st)
+    return st
+
+
+def self_header(h) -> str | None:
+    """La cabecera instalada de Arx contra la declaración firmada de su versión: «signed» (es la de un .rpm que la
+    declaración nombra), «unsigned» (esa versión no tiene declaración: una candidata o una compilación propia) o None
+    (la tiene y no es esta cabecera, o no se puede comprobar)."""
+    from arx import relsig
+    try:
+        region, version = h.signed_region(), h.str("VERSION")
+    except (AttributeError, rpmdb.HeaderError):
+        return None
+    if region is None or not version:
+        return None
+    st = _self_statement(version)
+    if st is None:
+        return "unsigned"
+    parsed = relsig.parse_statement(st[0])
+    try:
+        keys = relsig.load_maintainers()
+    except Exception:  # noqa: BLE001
+        keys = []
+    if parsed is None or not keys or relsig.verify_signature(parsed[1], st[1], keys, hardware=_SELF_HW[0]) is None:
+        return None
+    digest = hashlib.sha256(region).hexdigest()
+    return "signed" if any(isinstance(a, dict) and a.get("header_sha256") == digest
+                           for a in parsed[0]["artifacts"].values()) else None
+
+
 def verify_package(pkg: str, root: str = "") -> tuple[list[str], list[str]] | None:
     """(cambiados, que faltan) de todas sus versiones instaladas; None si no se puede saber."""
     return verify_package_why(pkg, root)[0]
 
 
-def verify_package_why(pkg: str, root: str = "") -> tuple[tuple[list[str], list[str]] | None, str | None]:
+def verify_package_why(pkg: str, root: str = "", self_unsigned_ok: bool = False) -> tuple[tuple[list[str], list[str]] | None,
+                                                                                         str | None]:
     """(lo de `verify_package`, por qué no se pudo probar): «unverified» si hay cabecera pero su firma no se comprobó
-    (sus digests los escribe root: `rpm -V` leería esos mismos); «unreadable» si la base no se pudo leer."""
+    (sus digests los escribe root: `rpm -V` leería esos mismos); «unreadable» si la base no se pudo leer. El de Arx,
+    también con la declaración de su mantenedor (H12); «self_unsigned» si es de una versión sin ella, y con
+    `self_unsigned_ok` (su propia comprobación, que lo dice en bajo) se comprueban igual sus ficheros con su cabecera."""
     try:
         db = rpmdb.db()
         headers = db.headers_of(pkg.partition(":")[0]) if db else []
@@ -383,8 +436,16 @@ def verify_package_why(pkg: str, root: str = "") -> tuple[tuple[list[str], list[
         return None, "unreadable"
     if not headers:
         return None, "unreadable"
-    if any(header_verified(h) is None for h in headers):
-        return None, "unverified"
+    unsure = [h for h in headers if header_verified(h) is None]
+    cause = None
+    if unsure:
+        mine = [self_header(h) for h in unsure] if pkg.partition(":")[0] == SELF_PKG else [None]
+        if "unsigned" in mine and all(m in ("signed", "unsigned") for m in mine):
+            cause = "self_unsigned"
+            if not self_unsigned_ok:
+                return None, cause
+        elif not all(m == "signed" for m in mine):
+            return None, "unverified"
     changed, missing = [], []
 
     def alt(path):   # revisión A3: solo cabeceras con firma comprobada pueden excusar un fichero que difiere
@@ -397,7 +458,7 @@ def verify_package_why(pkg: str, root: str = "") -> tuple[tuple[list[str], list[
             missing += [p for p in m if p not in missing]
     except (rpmdb.HeaderError, OSError):
         return None, "unreadable"
-    return (changed, missing), None
+    return (changed, missing), cause
 
 
 def intact(path: str, pkg: str, variants=None) -> bool | None:
