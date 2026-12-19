@@ -2501,6 +2501,10 @@ class SlowLayer:
         _quietly(lambda: intel.annotate([f for f, _o in batch], wait_s=3.0), None)  # el expediente, con su reputación
         groups = sorted(explain.group_findings(batch), key=lambda g: explain._SEV_ORDER.get(g["sev"], 9))
         groups = [g for g in groups if not operator.settled({"members": g["members"]})]   # ya resuelto: sin modelo
+        # H15 (campo de rc3): lo leve sin ninguna acción posible (web_attack, web_scan: solo se registran) no va al
+        # modelo, tampoco al análisis de texto de abajo: ni puede cambiar nada ni aporta, y agotaba cada día el
+        # presupuesto de lo leve. Lo grave va siempre
+        groups = [g for g in groups if g["sev"] in ("crit", "high") or operator.worth_judging(g["members"])]
         if not groups:
             return None, [], []
         started, low, serious_n, skipped, why = time.monotonic(), 0, 0, 0, set()

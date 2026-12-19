@@ -39,9 +39,12 @@ class Rules(unittest.TestCase):
         self.assertIn("meta skuid . ip daddr . tcp dport", rule4)            # el usuario en la clave
         self.assertIn('log prefix "arxnew:" group 8', rule4)
         self.assertIn("ct state new", rule4)
+        self.assertIn("tcp flags & (fin | syn | rst | ack) == syn", rule4)   # H7: solo el SYN que abre
         present = ("set seen_new4 {\n set seen_new6 {\n"
-                   'meta skuid . ip daddr . tcp dport != @seen_new4 limit rate 20/second log prefix "arxnew:" group 8\n'
-                   'meta skuid . ip6 daddr . tcp dport != @seen_new6 limit rate 20/second log prefix "arxnew:" group 8\n')
+                   'tcp flags & (fin | syn | rst | ack) == syn meta skuid . ip daddr . tcp dport != @seen_new4 limit '
+                   'rate 20/second log prefix "arxnew:" group 8\n'
+                   'tcp flags syn / fin,syn,rst,ack meta skuid . ip6 daddr . tcp dport != @seen_new6 limit rate '
+                   '20/second log prefix "arxnew:" group 8\n')
         self.assertEqual(netnew.rules_text(present), "")
 
     def test_the_old_destination_only_rules_are_retired(self):

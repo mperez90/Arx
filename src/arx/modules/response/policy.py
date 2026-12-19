@@ -557,10 +557,16 @@ def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:
                           "never blocks it")
         if kind == "auth_bruteforce" and target.get("slow") and (target.get("known") or ip in netmem._baseline_origins()):
             # B105: la fuerza bruta lenta desde una dirección por la que alguien entra de verdad es, casi siempre, un
-            # programa suyo con una contraseña vieja (o su equipo tomado): se avisa, no se le cierra la puerta sola.
-            # Una ráfaga desde esa misma dirección sí se bloquea, como siempre
+            # programa suyo con una contraseña vieja (o su equipo tomado): se avisa, no se le cierra la puerta sola
             return tr("someone this server knows logs in from that IP: a slow stream of failures there is usually a "
                       "stale password in a script, or their machine compromised; alert only, check that machine")
+        if kind in ("auth_bruteforce", "credential_guessed") and (target.get("known") or ip in netmem._baseline_origins()):
+            # H3 (campo de rc3): con el bloqueo /32 fuera del freno, nada frena ya el corte de un origen verificado; y el
+            # origen de un acceso que la base sellada aprendió (o que entró con llave en las últimas 24 h) nunca se corta
+            # solo, tampoco por una ráfaga: dejaría fuera a quien administra. Una sesión viva sin más no basta (la de un
+            # intruso con una credencial débil también lo es)
+            return tr("someone this server knows logs in from that IP (a login the sealed baseline learned, or one "
+                      "with a key): Arx alerts and does not cut it on its own; check that machine")
     if kind == "reverse_shell":
         ip = selfnet.canon(target.get("ip")) or str(target.get("ip") or "")
         if ip and (why := netmem._untouchable_peer(ip)):

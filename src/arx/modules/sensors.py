@@ -1859,6 +1859,107 @@ def _slow_finding(ip: str, s: dict, reasons: list[str], now: float) -> dict:
     }
 
 
+# ── H21: fuerza bruta repartida por debajo del umbral ────────────────────────────
+# Campo de rc3 (señuelo, 19-dic): 1.445 contraseñas fallidas de 560 direcciones; 616 de ellas, de 554 direcciones con 7
+# fallos como mucho cada una, sin un solo aviso: ni la ventana de 10 min ni la memoria de 24 h por dirección ven una
+# campaña que se reparte. Se mira el conjunto, en la misma memoria de 24 h (las credenciales rechazadas las escribe sshd
+# tras una conexión TCP completa: no se falsifican): con al menos CAMPAIGN_MIN_IPS direcciones por debajo de todos los
+# umbrales y nombres de cuenta que prueban a la vez al menos CAMPAIGN_SHARED_IPS de ellas, es una campaña. Se avisa una
+# vez al día (cuántas direcciones, qué cuentas prueban a la vez y desde qué redes), y mientras dure baja el umbral por
+# dirección, solo con criterio verificado: una dirección que ya sumó CAMPAIGN_IP_FAILS credenciales rechazadas Y se
+# comporta como la campaña (probó un nombre de la campaña que aquí no existe, o dos de sus nombres) se bloquea como un
+# origen lento. Quien probó una vez su propia cuenta no lo hace; quien entró desde ahí con llave o la base sellada
+# conoce, tampoco (response.protected_reason). Sus redes, si llegan a tres direcciones bloqueadas, caen enteras por
+# la regla de siempre (response._net_offender).
+CAMPAIGN_MIN_IPS = 20
+CAMPAIGN_SHARED_IPS = 5
+CAMPAIGN_IP_FAILS = 3
+CAMPAIGN_EVERY_S = 60.0     # el conjunto se recalcula como mucho cada minuto (con 4.096 direcciones, unos ms)
+CAMPAIGN_NAMES_SHOWN = 6
+_campaign: dict = {"at": float("-inf"), "state": None}
+
+
+def _campaign_state(slow: dict, win: dict, own: set, now: float) -> dict | None:
+    """La campaña de las últimas 24 h, o None: {"ips": direcciones por debajo del umbral, "fails", "names": {nombre:
+    direcciones}, "common": nombres de la campaña, "nets": {red: direcciones}}."""
+    below, fails, names, nets = 0, 0, {}, {}
+    for ip, s in slow.items():
+        if not isinstance(s, dict) or s.get("ok") or ip in own:
+            continue
+        f, _conns, _span = _slow_totals(s)
+        if f <= 0 or _slow_reasons(s) or (win.get(ip) or {}).get("fired"):
+            continue
+        below += 1
+        fails += f
+        for name in set(s.get("users") or {}) | set(s.get("invalid") or {}):
+            names[name] = names.get(name, 0) + 1
+        try:
+            a = ipaddress.ip_address(ip)
+            if a.is_global:
+                net = str(ipaddress.ip_network(f"{a}/{24 if a.version == 4 else 64}", strict=False))
+                nets[net] = nets.get(net, 0) + 1
+        except ValueError:
+            pass
+    common = {n for n, k in names.items() if k >= CAMPAIGN_SHARED_IPS}
+    if below < CAMPAIGN_MIN_IPS or not common:
+        return None
+    return {"ips": below, "fails": fails, "names": {n: names[n] for n in common}, "common": common, "nets": nets}
+
+
+def _campaign_member(s: dict, common: set) -> bool:
+    """¿Esta dirección se comporta como la campaña, con prueba suficiente para bloquearla?"""
+    fails, _conns, _span = _slow_totals(s)
+    if fails < CAMPAIGN_IP_FAILS or s.get("ok"):
+        return False
+    invalid = set(s.get("invalid") or {})
+    tried = set(s.get("users") or {}) | invalid
+    return bool(invalid & common) or len(tried & common) >= 2
+
+
+def campaign_findings(slow: dict, win: dict, batch_ips: list, now: float, own: set | None = None) -> list[dict]:
+    """El aviso de la campaña (uno al día) y el bloqueo de las direcciones de este lote que se comportan como ella."""
+    own = own if own is not None else _own_addresses()
+    if now - _campaign["at"] >= CAMPAIGN_EVERY_S or _campaign["at"] > now:
+        _campaign["state"], _campaign["at"] = _campaign_state(slow, win, own, now), now
+    st = _campaign["state"]
+    if not st:
+        return []
+    out = []
+    shown = sorted(st["names"], key=lambda n: (-st["names"][n], n))[:CAMPAIGN_NAMES_SHOWN]
+    top = sorted((n for n, k in st["nets"].items() if k >= 2), key=lambda n: (-st["nets"][n], n))[:4]
+    day = time.strftime("%Y-%m-%d", time.gmtime(now))
+    if _campaign.get("told") != day:   # el aviso, una vez al día (su huella también es del día)
+        _campaign["told"] = day
+        out.append({
+            "sev": "med", "kind": "ssh_campaign",
+            "detail": tr("distributed SSH brute force: {n} addresses with {fails} rejected credentials in 24 h, each "
+                         "below the per-address threshold (accounts tried from many addresses: {users}{nets})",
+                         n=st["ips"], fails=st["fails"], users=", ".join(shown),
+                         nets=tr("; networks with most addresses: {nets}",
+                                 nets=", ".join(f"{n} ({st['nets'][n]})" for n in top)) if top else ""),
+            "why": tr("one campaign spread over many addresses so that none reaches the threshold; Arx blocks each "
+                      "address that has already failed {k} times and behaves like the campaign, and the networks with "
+                      "three of them blocked · with SSH keys only, a campaign like this cannot work:  arx proposals",
+                      k=CAMPAIGN_IP_FAILS),
+            "target": {"ips": st["ips"], "fails": st["fails"], "users": shown, "nets": top},
+            "fp_key": f"ssh_campaign|{day}",
+        })
+    for ip in batch_ips:
+        s = slow.get(ip)
+        if not isinstance(s, dict) or ip in own or (win.get(ip) or {}).get("fired") or _slow_reasons(s):
+            continue   # lo de su umbral ya lo avisa la ráfaga o lo lento
+        if s.get("fired") and now - float(s["fired"]) < SLOW_REFIRE_S:
+            continue
+        if not _campaign_member(s, st["common"]):
+            continue
+        s["fired"], s["touched"] = now, True
+        f = _slow_finding(ip, s, [tr("part of a distributed campaign of {n} addresses", n=st["ips"])], now)
+        f["target"]["campaign"] = True
+        f["fp_key"] = f"auth_bruteforce|campaña|{ip}"
+        out.append(f)
+    return out
+
+
 def login_finding(item: str, access: dict | None = None) -> dict:
     """Un acceso `cuenta@origen` que la base no conoce (mismo hallazgo venga de donde venga).
 
@@ -2663,13 +2764,17 @@ def read_auth_log(now: float | None = None) -> list[dict]:
                 "fp_key": f"auth_bruteforce|{e['fails']} fallos de autenticación desde {ip} "
                           f"(usuario más probado: {user})",
                 "why": tr("brute force against the remote access service"),
-                "target": {"ip": ip, "user": user, "fails": e["fails"]},   # 02-H3: lo contado es la prueba
+                # 02-H3: lo contado es la prueba. H3: si desde ahí alguien entró con llave en 24 h, se dice (no se corta)
+                "target": {"ip": ip, "user": user, "fails": e["fails"],
+                           **({"known": True} if (slow.get(ip) or {}).get("ok") else {})},
             })
     # B105: lo lento. Solo las IP de las que llegó algo en este lote, y como mucho una vez por hora cada una; la
     # ráfaga de arriba, si la hubo, ya se avisó y se bloqueó (el mismo origen con la huella de la ráfaga)
+    batch_ips = []
     for ip, s in slow.items():
         if not s.pop("new", False):
             continue
+        batch_ips.append(ip)
         if (win.get(ip) or {}).get("fired"):
             continue   # su ráfaga ya se avisó y se bloqueó en los últimos 10 min: el mismo origen no se avisa dos veces
         reasons = _slow_reasons(s)
@@ -2685,6 +2790,9 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             fired += internal_bruteforce(ip, e, max(users, key=lambda u: int(users[u][0])) if users else "?")
             continue
         fired.append(_slow_finding(ip, s, reasons, now))
+    if batch_ips:   # H21: la campaña repartida entre muchas direcciones, cada una por debajo de su umbral
+        own = own if own is not None else _own_addresses()
+        fired += campaign_findings(slow, win, batch_ips, now, own)
     _win_write("auth", win, force=bool(fired))
     if slow_changed or any(s.get("touched") for s in slow.values()):
         for s in slow.values():

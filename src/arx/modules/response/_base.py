@@ -74,7 +74,20 @@ MAX_TIER1_PER_HOUR = 40   # techo total: Arx nunca se desboca, venga de donde ve
 CRIT_RESERVE = 3          # cupo extra por clase, solo para hallazgos críticos
 PER_ORIGIN_LIMIT = 3      # una misma unidad, programa o cuenta no recibe más que esto por hora (las IP no: ver abajo)
 BRAKE_CLASS = {k: s.brake for k, s in kinds.FINDING_KINDS.items() if s.brake}   # la clase de cada tipo: arx.kinds
-CLASS_LIMIT = {"net": 20, "proc": 10, "svc": 6, "other": 6}
+CLASS_LIMIT = {"net": 20, "scan": 20, "proc": 10, "svc": 6, "other": 6}
+# H3 (campo de rc3, 19-dic): el cupo «net» lo compartían la fuerza bruta y los escaneos, y un escaneo se falsifica con
+# SYN sueltos: con unos SYN con la IP de 20 terceros en una hora, la fuerza bruta de verdad dejaba de bloquearse (13
+# atacantes sin bloquear; los bloqueó la IA minutos después). Ahora cada cosa gasta su propio cupo:
+#   · «ip»: el bloqueo /32, reversible y con caducidad, de un origen con prueba que no se falsifica (fallos de
+#     autenticación sobre una conexión TCP completa, una contraseña adivinada, una vacuna validada vista con una
+#     conexión completa). Quien la provoca solo consigue que se bloqueen las direcciones que controla: tiene un cupo
+#     propio y grande y no cuenta para el techo total;
+#   · «scan»: lo que solo tiene SYN (escaneos, una vacuna vista solo en la pista de SYN), en su cupo de siempre, aparte:
+#     ni gasta el de la fuerza bruta ni el de lo local, y nunca llega a quien este host tiene por legítimo;
+#   · el techo total (MAX_TIER1_PER_HOUR) queda para lo que actúa sobre el propio host: procesos, unidades, cuentas,
+#     puertos.
+VERIFIED_IP_LIMIT = 300
+OWN_QUOTAS = ("ip", "scan")
 LLM_LOCK_MIN_CONFIDENCE = 70   # "sospecha considerable": por debajo, decide el humano
 MAX_LLM_LOCKS_PER_HOUR = 2     # freno propio: el modelo puede estar siendo manipulado
 

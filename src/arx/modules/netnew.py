@@ -41,6 +41,7 @@ RATE = "20/second burst 50 packets"
 EGRESS_PREFIX = "arxegr:"
 EGRESS_RATE = "5/second burst 10 packets"
 SEEN_TTL = "10m"
+SYN_ONLY = "tcp flags & (fin | syn | rst | ack) == syn"   # H7: el primer paquete de una conexión que se abre
 OLD_SETS = ("seen_out4", "seen_out6")    # los de 0.1.0rc2 (solo destino, una hora): se retiran al instalar
 WAKE_GAP_S = 5.0          # como mucho un despertar cada 5 s (y solo del barrido ligero: guard.LIGHT_WAKES)
 
@@ -52,6 +53,28 @@ KEEP_S = 24 * 3600
 MAX_UIDS, MAX_PER_UID = 256, 512
 _recent: "OrderedDict[int, OrderedDict[tuple[str, int], float]]" = OrderedDict()
 _recent_lock = threading.Lock()
+
+
+_TCP_FIN, _TCP_SYN, _TCP_RST, _TCP_ACK = 0x01, 0x02, 0x04, 0x10
+
+
+def _pure_syn(payload: bytes | None) -> bool | None:
+    """H7: ¿el paquete es el SYN que abre una conexión (sin ACK, FIN ni RST)? None si no se puede saber (sin cabecera
+    TCP completa en lo copiado). Lo registraba también una regla anterior sin el SYN (la retransmisión de una conexión
+    entrante que conntrack ya no tenía); hasta que se cambia, el lector lo descarta."""
+    if not payload:
+        return None
+    v = payload[0] >> 4
+    if v == 4 and len(payload) >= 20 and payload[9] == 6:
+        off = (payload[0] & 0x0F) * 4
+    elif v == 6 and len(payload) >= 40 and payload[6] == 6:
+        off = 40
+    else:
+        return None
+    if len(payload) < off + 14:
+        return None
+    flags = payload[off + 13]
+    return flags & (_TCP_FIN | _TCP_SYN | _TCP_RST | _TCP_ACK) == _TCP_SYN
 
 
 def _dest(payload: bytes | None) -> tuple[str | None, int | None]:
@@ -100,7 +123,7 @@ def scan(data: bytes) -> tuple[list[tuple[int | None, str | None, int | None]], 
                 elif t == dnswatch.NFULA_PAYLOAD:
                     payload = body
                 a += (alen + 3) & ~3
-            if ours:
+            if ours and _pure_syn(payload) is not False:
                 out.append((uid, *_dest(payload)))
         off += (length + 3) & ~3
     return out, egress
@@ -539,10 +562,21 @@ def rules_text(present: str) -> str:
     handles (`nft -a list table inet arx`): las reglas y conjuntos de antes (solo destino) se retiran."""
     import re
     lines = []
+    current = set()   # los conjuntos que ya tienen su regla con el SYN
     for line in present.splitlines():
-        if f'prefix "{PREFIX}"' in line and any(f"@{o}" in line for o in OLD_SETS):
-            m = re.search(r"# handle (\d+)", line)
+        if f'prefix "{PREFIX}"' not in line:
+            continue
+        m = re.search(r"# handle (\d+)", line)
+        if any(f"@{o}" in line for o in OLD_SETS):
             if m:
+                lines.append(f"delete rule inet arx output handle {m.group(1)}")
+            continue
+        for sset in ("seen_new4", "seen_new6"):
+            if f"@{sset} " not in line:
+                continue
+            if "tcp flags" in line:
+                current.add(sset)
+            elif m:   # H7: la regla de antes, sin el SYN: se cambia por la de ahora
                 lines.append(f"delete rule inet arx output handle {m.group(1)}")
     for old in OLD_SETS:
         if f"set {old} " in present:
@@ -551,12 +585,15 @@ def rules_text(present: str) -> str:
         if f"set {sset} " not in present:
             lines.append(f"add set inet arx {sset} {{ typeof meta skuid . {fam} daddr . tcp dport; "
                          f"flags timeout, dynamic; timeout {SEEN_TTL}; size 65536; }}")
-        if f"@{sset} " not in present:
+        if sset not in current:
             # el límite ANTES de anotar el destino: lo que llega en plena tormenta no queda como «visto» sin
-            # haberse registrado (se registrará cuando baje)
+            # haberse registrado (se registrará cuando baje). H7 (campo de rc3): solo el SYN de una conexión que ABRE
+            # este host. Con `ct state new` solo, tras un bloqueo de Arx conntrack perdía el flujo de una conexión
+            # ENTRANTE y la retransmisión de sshd (root, hacia el puerto efímero del atacante) entraba a mitad de
+            # camino como «nueva» (nf_conntrack_tcp_loose): la caza con IA la contó como un C2 de root
             lines.append(
-                f"add rule inet arx output ct state new meta l4proto tcp meta skuid . {fam} daddr . tcp dport "
-                f"!= @{sset} limit rate {RATE} update @{sset} {{ meta skuid . {fam} daddr . tcp dport }} "
+                f"add rule inet arx output ct state new meta l4proto tcp {SYN_ONLY} meta skuid . {fam} daddr . "
+                f"tcp dport != @{sset} limit rate {RATE} update @{sset} {{ meta skuid . {fam} daddr . tcp dport }} "
                 f'log prefix "{PREFIX}" group {GROUP}')
     return "\n".join(lines) + ("\n" if lines else "")
 

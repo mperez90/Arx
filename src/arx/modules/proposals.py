@@ -24,7 +24,7 @@ from arx.redact import printable
 
 SSHD_DROPIN_DIR = "/etc/ssh/sshd_config.d"
 SSHD_DROPIN = f"{SSHD_DROPIN_DIR}/00-arx-hardening.conf"
-MIN_SEEN = 20        # barridos
+MIN_SEEN = 20        # barridos (y además MIN_DAYS días distintos: H5)
 MIN_DAYS = 3
 # Lo que escribe cada propuesta y cómo se comprueba con `sshd -T`
 _SSH_FIXES = {
@@ -80,6 +80,11 @@ def _bruteforce_seen() -> int:
     return sum(e.get("kind") == "auth_bruteforce" for e in response.load_findings().values())
 
 
+def _campaign_days() -> int:
+    """H21: días con una campaña de fuerza bruta repartida por debajo del umbral (una entrada por día)."""
+    return sum(e.get("kind") == "ssh_campaign" for e in response.load_findings().values())
+
+
 def _applied() -> list[str]:
     try:
         with open(SSHD_DROPIN, encoding="utf-8") as f:
@@ -106,32 +111,193 @@ def _ssh_proposals() -> list[dict]:
                         "why": tr("nobody forwarded an SSH agent here in days; a forwarded agent can be used by "
                                   "anyone who reaches root on this server to log into your other servers")})
             continue
-        out.append({"id": pid, "kind": "posture", "title": tr(fix["title"]),
-                    "why": (tr("you have had {attacks} brute-force attack(s): with this they could "
-                               "no longer work", attacks=attacks)
-                            if attacks else tr("keeps a weak or stolen password from being enough "
-                                               "to get in")),
+        why = (tr("you have had {attacks} brute-force attack(s): with this they could "
+                  "no longer work", attacks=attacks)
+               if attacks else tr("keeps a weak or stolen password from being enough "
+                                  "to get in"))
+        if pid == "ssh-no-password" and (days := _campaign_days()):
+            # H21: una campaña repartida no se bloquea entera (solo lo que se prueba); sin contraseñas no tiene nada que hacer
+            why += tr(" · and {days} day(s) of a distributed campaign that keeps each address below the threshold: "
+                      "without passwords it cannot get in, whatever its size", days=days)
+        out.append({"id": pid, "kind": "posture", "title": tr(fix["title"]), "why": why,
                     "admin_with_key": _admin_with_key()})
     return out
+
+
+# H5 (campo de rc3, señuelo): «aceptar como normal» se proponía para el malware de la intrusión (el binario del bot,
+# re-detectado cada hora: «visto 5.539 veces»; /tmp/cache, /var/tmp/KTdZQwaa, /dev/shm/.x/network, la unidad de la
+# cuenta comprometida). Bastaba un `arx proposals apply <id>` para meterlo en la base. Ahora solo se propone lo que se
+# vio en MIN_DAYS días distintos (no barridos), que nunca llegó con gravedad alta, y que no está atado a nada de esto:
+#   · un incidente: una intrusión o una historia de ataque (la marca de la entrada, sus huellas en el registro de
+#     incidentes y en las historias abiertas), algo sobre lo que Arx actuó o espera la palabra de alguien;
+#   · una cuenta contenida (bloqueada por Arx, o contenida por una intrusión);
+#   · la cuarentena;
+#   · una ruta típica de malware: las zonas que cualquiera escribe (/tmp, /var/tmp, /dev/shm, /run/user…), un nombre o
+#     un directorio oculto, un directorio que cualquiera puede escribir; o una ruta que ya no existe.
+_NEVER_NORMALIZE = ("login_users", "login_known", "uid0_account", "suid_new", "integrity", "intel_ip")
+_MALWARE_PLACES = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/", "/run/shm/", "/run/lock/", "/var/crash/",
+                   "/dev/mqueue/", "/var/lib/php/sessions/")
+_USER_UNIT_RE = re.compile(r"^user(?:-runtime-dir)?@(\d+)\.service$")
+INCIDENTS_TAIL = 8 << 20     # lo más reciente del registro de incidentes que se mira (solo si hay candidatas)
+_SEV_RANK = {"info": 0, "low": 1, "med": 2, "high": 3, "crit": 4}
+
+
+def _item_path(e: dict) -> str | None:
+    item = str(e.get("item") or "")
+    return item if item.startswith("/") else None
+
+
+def _malware_place(path: str) -> bool:
+    """¿Una ruta típica de malware? Las zonas que cualquiera escribe, un componente oculto o un directorio que cualquiera
+    puede escribir (sin el bit pegajoso, que es lo de /tmp, ya en la lista)."""
+    if path.startswith(_MALWARE_PLACES):
+        return True
+    parts = [p for p in path.split("/") if p]
+    if any(p.startswith(".") for p in parts):
+        return True
+    cur = ""
+    for p in parts[:-1]:
+        cur += "/" + p
+        try:
+            st = os.lstat(cur)
+        except OSError:
+            return False
+        if st.st_mode & 0o002 and not st.st_mode & 0o1000:
+            return True
+    return False
+
+
+def _account_of(e: dict) -> str | None:
+    """La cuenta a la que pertenece el elemento: la unidad de systemd de un usuario (user@1001.service)."""
+    m = _USER_UNIT_RE.match(str(e.get("item") or ""))
+    if not m:
+        return None
+    import pwd
+    try:
+        return pwd.getpwuid(int(m.group(1))).pw_name
+    except (KeyError, ValueError, OverflowError):
+        return m.group(1)
+
+
+def _incident_context() -> dict:
+    """Lo que ata un hallazgo a un incidente, leído una vez: bloqueos y pendientes, cuentas contenidas, cuarentena,
+    historias abiertas y lo grave del registro de incidentes reciente."""
+    from arx.modules import intrusion
+    ctx = {"acted": set(), "accounts": set(), "quarantined": set(), "story": set(), "grave": set(), "texts": []}
+    try:
+        for b in response._load_blocks():
+            if b.get("fp"):
+                ctx["acted"].add(str(b["fp"]))
+            rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+            if response._is_account_lock(b) and rv.get("user"):
+                ctx["accounts"].add(str(rv["user"]))
+            if b.get("origin_of"):
+                ctx["accounts"].add(str(b["origin_of"]))
+        for p in response._load_pending():
+            if p.get("fp"):
+                ctx["acted"].add(str(p["fp"]))
+    except Exception:  # noqa: BLE001 - sin saberlo, nada se propone de más: lo de abajo sigue
+        pass
+    try:
+        ctx["quarantined"] = {str(q.get("origin")) for q in response.list_quarantine() if q.get("origin")}
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        for user, actor in (intrusion.load().get("actors") or {}).items():
+            if actor.get("contained_at"):
+                ctx["accounts"].add(str(user))
+            for sg in (actor.get("signals") or []) + (actor.get("history") or []):
+                if isinstance(sg, dict) and sg.get("fp"):
+                    ctx["story"].add(str(sg["fp"]))
+    except Exception:  # noqa: BLE001
+        pass
+    _scan_incidents(ctx)
+    return ctx
+
+
+def _scan_incidents(ctx: dict) -> None:
+    """Del final del registro de incidentes: las huellas que llegaron con gravedad alta o crítica, y de cada intrusión o
+    historia de ataque, sus cuentas, sus huellas y su texto (en él se busca la ruta de lo que se iba a proponer)."""
+    import json
+
+    path = response._incidents_path()
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            f.seek(max(0, size - INCIDENTS_TAIL))
+            data = f.read()
+    except OSError:
+        return
+    for raw in data.splitlines():
+        if not (b'"crit"' in raw or b'"high"' in raw or b'"story"' in raw or b'"intrusion"' in raw):
+            continue
+        try:
+            e = json.loads(raw)
+        except ValueError:
+            continue
+        if not isinstance(e, dict) or e.get("kind") != "incident":
+            continue
+        if e.get("sev") in ("high", "crit") and e.get("fp"):
+            ctx["grave"].add(str(e["fp"]))
+        if e.get("finding_kind") in ("intrusion", "story"):
+            t = e.get("target") if isinstance(e.get("target"), dict) else {}
+            if t.get("user"):
+                ctx["accounts"].add(str(t["user"]).partition("@")[0])
+            ctx["story"].update(str(x) for x in e.get("fps") or () if x)
+            ctx["texts"].append("\n".join(str(x) for x in [e.get("detail"), e.get("status"), *(e.get("story") or [])]))
+
+
+def not_normal_reason(fp: str, e: dict, ctx: dict) -> str | None:
+    """Por qué este hallazgo no se propone como normal (None: se puede proponer)."""
+    if e.get("kind") in _NEVER_NORMALIZE:
+        return tr("who logs in or what gives root is never made normal by repetition")
+    if _SEV_RANK.get(e.get("sev"), 0) >= _SEV_RANK["high"] or fp in ctx["grave"]:
+        return tr("it arrived with high severity")
+    if e.get("incident") or fp in ctx["story"]:
+        return tr("it is part of an intrusion or an attack story")
+    if e.get("blocked_before") or fp in ctx["acted"]:
+        return tr("Arx acted on it or it waits for someone's word")
+    who = _account_of(e)
+    if who and who in ctx["accounts"]:
+        return tr("it belongs to the contained account {user}", user=who)
+    path = _item_path(e)
+    if path:
+        if path in ctx["quarantined"]:
+            return tr("it is in quarantine")
+        if _malware_place(path):
+            return tr("it lives where malware lives (a place anyone can write, or a hidden one)")
+        if not os.path.lexists(path):
+            return tr("it no longer exists")
+        if len(path) >= 6 and any(path in t for t in ctx["texts"]):
+            return tr("it is part of an intrusion or an attack story")
+    return None
 
 
 def _repeat_proposals(now: datetime | None = None) -> list[dict]:
     now = now or datetime.now(timezone.utc)
     cutoff = now - timedelta(days=MIN_DAYS)
-    out = []
+    cand = []
     for fp, e in response.load_findings().items():
-        if not e.get("set") or e.get("kind") in ("login_users", "login_known", "uid0_account", "suid_new", "integrity",
-                                              "intel_ip"):
+        if not isinstance(e, dict) or not e.get("set") or e.get("kind") in _NEVER_NORMALIZE:
             continue  # quién entra o qué da root no se normaliza porque lleve días ahí
         try:
             first = datetime.fromisoformat(str(e.get("first_seen")))
         except ValueError:
             continue
-        if e.get("seen", 0) >= MIN_SEEN and first <= cutoff:
-            out.append({"id": fp, "kind": "normalize", "title": tr("accept as normal: {v}",
-                                                                    v=printable(e.get('item'))),
-                        "why": tr("seen {seen} times since {v}, with nobody reviewing it",
-                                  seen=e['seen'], v=str(e.get('first_seen'))[:10])})
+        # H5: días distintos, no barridos (una entrada de antes de contarlos espera a tenerlos)
+        if e.get("seen", 0) >= MIN_SEEN and int(e.get("days") or 0) >= MIN_DAYS and first <= cutoff:
+            cand.append((fp, e))
+    if not cand:
+        return []
+    ctx = _incident_context()
+    out = []
+    for fp, e in cand:
+        if not_normal_reason(fp, e, ctx):
+            continue
+        out.append({"id": fp, "kind": "normalize", "title": tr("accept as normal: {v}", v=printable(e.get('item'))),
+                    "why": tr("seen on {days} different days since {v}, with nobody reviewing it",
+                              days=int(e.get("days") or 0), v=str(e.get('first_seen'))[:10])})
     return out
 
 

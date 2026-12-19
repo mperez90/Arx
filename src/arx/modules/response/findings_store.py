@@ -197,7 +197,31 @@ def findings_batch():
                     st["entries"].setdefault(fp, v)
 
 
-_KEEP_FLAGS = ("blocked_before", "human_cleared")
+_KEEP_FLAGS = ("blocked_before", "human_cleared", "incident")
+
+
+def mark_incident(fps, why: str) -> int:
+    """H5 (campo de rc3): estos hallazgos quedan atados a un incidente (una intrusión contenida, una historia de ataque):
+    nunca se proponen como «normales» por repetirse. La marca dura lo que dure la entrada (se conserva al reescribirla) y
+    solo la quita aceptar u olvidar el hallazgo. Devuelve cuántas entradas se marcaron."""
+    wanted = {str(fp) for fp in fps or () if fp}
+    if not wanted:
+        return 0
+    batch = _batch_state()
+    for fp in wanted & set(batch["entries"]):   # lo de este barrido que aún no está en disco
+        e, existed = batch["entries"][fp]
+        batch["entries"][fp] = ({**e, "incident": why}, existed)
+    with config.locked():
+        st = _read_findings()
+        hit = [fp for fp in wanted if isinstance(st.get(fp), dict) and st[fp].get("incident") != why]
+        if not hit:
+            return 0
+        st = dict(st)
+        for fp in hit:
+            st[fp] = {**st[fp], "incident": why}   # una copia: la entrada de la caché no se toca
+        _merge_pending(st)
+        _save_findings(st)
+    return len(hit)
 
 
 def _flush_batch(entries: dict) -> None:

@@ -101,8 +101,12 @@ again. Exceptions it learns need your explicit confirmation, are narrow and expi
 
 Guardrails that hold whoever decides: never your SSH port, PID 1, Arx itself, root, the last account that can
 administer the host, or an authenticated SSH session seen to persist. The safety brake counts by class (network 20,
-processes 10, services 6 an hour) and by origin (3 for the same unit, program or account), with a ceiling of 40 and a
-reserve for critical findings; an attacker's IP is never rationed.
+processes 10, services 6 an hour) and by origin (3 for the same unit, program or account), with a ceiling of 40 for
+what acts on the host itself and a reserve for critical findings. Blocking an attacker's address has quotas of its own
+that never take from the rest: a reversible /32 block with an expiry, backed by proof that cannot be forged (failed
+logins over a completed TCP connection, a guessed password, a validated vaccine), up to 300 an hour; a port scan, which
+anyone can forge with SYN packets, up to 20 an hour. When a quota runs out, the finding says which one. The gateway, the
+operator's session and the origin of a login the sealed baseline learned are never cut, not even by a burst.
 
 ## 3. Proof of origin and behavior
 

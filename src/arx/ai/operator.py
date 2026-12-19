@@ -111,6 +111,35 @@ _STEP_SCHEMA = {
 }
 
 
+def step_schema(kind: str | None = None) -> dict:
+    """H15 (campo de rc3): la acción, solo entre las que existen para este tipo de hallazgo. El modelo proponía
+    «bloquear» un web_attack (que solo se registra), el código lo rechazaba y el aviso decía «no actué: esa acción no
+    existe»: un juicio pagado para nada y un mensaje que se contradice."""
+    if not kind:
+        return _STEP_SCHEMA
+    allowed = [a for a in ver.ACTIONS if a in ver.allowed_actions(kind)]
+    return {**_STEP_SCHEMA, "properties": {**_STEP_SCHEMA["properties"],
+                                           "action": {"type": "string", "enum": allowed}}}
+
+
+def actionable(kind: str | None) -> bool:
+    """¿Hay para este tipo alguna acción que de verdad haga algo (contener, bloquear, restaurar…)? Sin ella, el modelo
+    solo puede «mantener» o «preguntarte»: con lo leve no aporta nada que la capa determinista no diga ya."""
+    return bool(ver.KIND_ACTIONS.get(str(kind or "")))
+
+
+def worth_judging(members) -> bool:
+    """H15: lo leve solo va al modelo si alguno de sus miembros tiene una acción posible (la historia de una IP que
+    además ataca con algo bloqueable, por ejemplo) o algo que la capa determinista hizo y se podría soltar. Lo que ni se
+    puede cambiar ni aporta no gasta el presupuesto de lo leve, que se agotaba a diario."""
+    for m in members or ():
+        if not (isinstance(m, (list, tuple)) and len(m) == 2 and isinstance(m[0], dict)):
+            continue
+        if actionable(m[0].get("kind")) or (isinstance(m[1], dict) and m[1].get("revert")):
+            return True
+    return False
+
+
 def system_prompt() -> str:
     return (
         "You are the operator of Arx, the defensive guardian of this server. You investigate one incident and decide "
@@ -429,7 +458,7 @@ def judge(incident: dict, base: dict | None, cfg: dict, eng_factory=None, now: f
         obj = None
         for i in range(steps):
             try:
-                obj, prov, _how = eng.ask_json(messages, redact.fenced(system_prompt(), fence), _STEP_SCHEMA,
+                obj, prov, _how = eng.ask_json(messages, redact.fenced(system_prompt(), fence), step_schema(kind),
                                                name="step")
             except engine.BudgetExhausted:
                 return None   # no salió: no gasta un paso de la hora

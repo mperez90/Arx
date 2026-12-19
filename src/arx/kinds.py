@@ -286,6 +286,10 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                             N_("code injected into an existing page: taking it out also takes the page down, so it "
                                "is your call")),
     "web_scan": (0, N_("log and alert"), True, N_("a scan of the site is noise until something answers it")),
+    # H21 (campo de rc3): la fuerza bruta SSH repartida por debajo del umbral; lo que se bloquea son sus direcciones
+    "ssh_campaign": (0, N_("log and alert; each address of the campaign with enough proof is blocked on its own"), True,
+                     N_("blocking a whole campaign by its pattern would also cut whoever mistypes a password once: "
+                        "only addresses that already failed several times like the campaign are blocked")),
     "web_attack": (0, N_("log"), True, N_("attack attempts are recorded for that address's story")),
     "landlock_reverted": (0, N_("log and alert"), True,
                           N_("the confinement was removed so the service runs: propose it again later")),

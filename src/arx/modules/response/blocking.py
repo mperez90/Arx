@@ -11,7 +11,7 @@ import time
 from datetime import datetime, timedelta, timezone
 
 from arx import config, obstime, statefile
-from arx.i18n import tr
+from arx.i18n import N_, tr
 from arx.modules import vitals
 from arx.modules.response import _base, accounts_lock, actuators, confinement, decide, findings_store, freezer, intents, netmem, nft, policy, quarantine, tier2
 
@@ -856,8 +856,28 @@ def _actions_path(budget: str = ""):
     return _actions_file(budget).path(budget or None)
 
 
+def verified_origin(finding: dict | None) -> bool:
+    """H3: ¿el bloqueo /32 de un origen cuya prueba no se falsifica? Fallos de autenticación que el demonio escribe tras
+    una conexión TCP completa, una contraseña adivinada o una vacuna validada vista con una conexión completa. Nunca lo
+    que solo tiene SYN, lo que sale de un registro que el cliente o la cuenta web pueden escribir, una red entera ni el
+    origen de una intrusión (ese no caduca)."""
+    f = finding or {}
+    t = f.get("target") if isinstance(f.get("target"), dict) else {}
+    if f.get("kind") not in _base.ESCALATE_KINDS or not t.get("ip") or t.get("net") or f.get("origin_of"):
+        return False
+    return not (netmem.syn_only(f) or t.get("web_log") or t.get("unverified") or t.get("not_blocked"))
+
+
 def brake_class(finding: dict | None) -> str:
-    return _base.BRAKE_CLASS.get((finding or {}).get("kind"), "other")
+    """El cupo que gasta la acción: el de su tipo (arx.kinds), salvo en la red, donde manda la prueba (H3): «ip» si no
+    se falsifica, «scan» si solo hay SYN."""
+    cls = _base.BRAKE_CLASS.get((finding or {}).get("kind"), "other")
+    if cls == "net" and finding:
+        if netmem.syn_only(finding):
+            return "scan"
+        if verified_origin(finding):
+            return "ip"
+    return cls
 
 
 def brake_origin(finding: dict | None) -> str:
@@ -887,23 +907,56 @@ def recent_actions(now=None, budget: str = "") -> list[str]:
     return [e.get("at") for e in _action_entries(now, budget)]
 
 
-def breaker_tripped(now=None, sev: str | None = None, finding: dict | None = None) -> bool:
-    """¿Se frena esta acción? Sin hallazgo, solo el techo total (lo que muestran status y Telegram)."""
+def brake_state(now=None, sev: str | None = None, finding: dict | None = None) -> dict | None:
+    """El cupo agotado que frena esta acción, {"quota", "n", "limit"} (más "origin" si es el de un origen), o None si no
+    se frena. Sin hallazgo, solo el techo total de lo local (lo que muestran status y Telegram)."""
     entries = _action_entries(now)
     reserve = _base.CRIT_RESERVE if sev == "crit" else 0
-    if len(entries) >= _base.MAX_TIER1_PER_HOUR + reserve:
-        return True
+    cls = brake_class(finding) if finding is not None else None
+    if cls in _base.OWN_QUOTAS:
+        # H3: los cupos propios de la red. Ni cuentan para el techo total ni los frena: un escaneo falsificado no deja
+        # sin bloquear la fuerza bruta, y ninguno de los dos deja sin contener un proceso
+        limit = (_base.VERIFIED_IP_LIMIT if cls == "ip" else _base.CLASS_LIMIT["scan"]) + reserve
+        n = sum(1 for e in entries if e.get("cls") == cls)
+        return {"quota": cls, "n": n, "limit": limit} if n >= limit else None
+    local = [e for e in entries if e.get("cls") not in _base.OWN_QUOTAS]
+    if len(local) >= _base.MAX_TIER1_PER_HOUR + reserve:
+        return {"quota": "total", "n": len(local), "limit": _base.MAX_TIER1_PER_HOUR + reserve}
     if finding is None:
-        return False
-    cls, origin = brake_class(finding), brake_origin(finding)
-    if sum(1 for e in entries if e.get("cls") == cls) >= _base.CLASS_LIMIT.get(cls, _base.CLASS_LIMIT["other"]) + reserve:
-        return True
+        return None
+    origin = brake_origin(finding)
+    limit = _base.CLASS_LIMIT.get(cls, _base.CLASS_LIMIT["other"]) + reserve
+    n = sum(1 for e in entries if e.get("cls") == cls)
+    if n >= limit:
+        return {"quota": cls, "n": n, "limit": limit}
     # El límite por origen acota el daño de un falso positivo en algo LOCAL (una unidad, un programa, una cuenta). A la IP
     # de un atacante no se le aplica: volver a cortarla no añade riesgo, y frenarla dejaba sin contener la cuarta fase
     # de un ataque encadenado desde una sola IP (lab 6b de la 0.1.0: escaneo, fuerza bruta, shell bash, shell python).
     if not origin or origin.startswith("ip:"):
-        return False
-    return sum(1 for e in entries if e.get("origin") == origin) >= _base.PER_ORIGIN_LIMIT + reserve
+        return None
+    n = sum(1 for e in entries if e.get("origin") == origin)
+    limit = _base.PER_ORIGIN_LIMIT + reserve
+    return {"quota": "origin", "origin": origin, "n": n, "limit": limit} if n >= limit else None
+
+
+def breaker_tripped(now=None, sev: str | None = None, finding: dict | None = None) -> bool:
+    """¿Se frena esta acción? Sin hallazgo, solo el techo total de lo local (lo que muestran status y Telegram)."""
+    return brake_state(now, sev, finding) is not None
+
+
+_QUOTA_TEXT = {"ip": N_("blocks of addresses with verified evidence"),
+               "scan": N_("blocks for port scans (SYN packets anyone can forge)"),
+               "net": N_("other network actions"), "proc": N_("actions on processes"),
+               "svc": N_("actions on services"), "other": N_("other actions"),
+               "total": N_("automatic actions on this host")}
+
+
+def quota_text(state: dict | None) -> str:
+    """El nombre del cupo agotado, para el estado del hallazgo (H3: nombraba la IP como si ella lo hubiera agotado)."""
+    st = state or {}
+    if st.get("quota") == "origin":
+        return tr("actions on {origin}", origin=st.get("origin") or "?")
+    return tr(_QUOTA_TEXT.get(str(st.get("quota")), _QUOTA_TEXT["other"]))
 
 
 def _note_action(now=None, budget: str = "", finding: dict | None = None) -> None:
