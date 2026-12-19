@@ -74,30 +74,33 @@ def _path():
 
 
 def load() -> dict:
-    d = read_with_base("accounts", _path()) or {}
+    d, raw, same = read_with_base(_path())
     d = d if isinstance(d, dict) else {}
     d.setdefault("accounts", {})
+    note_base("accounts", d, raw, same)
     return d
 
 
-def _save(d: dict) -> None:
-    vouch_base("accounts")
+def _save(d: dict, vouch: bool = True) -> None:
+    if vouch:
+        vouch_base("accounts", d)
     config.write_json(_path(), d)
 
 
 # ── la base de lo que una orden escribe (revisión C1) ─────────────────────────
 # Cada orden de cuentas (y de `arx remote`) lee el fichero, cambia lo suyo y lo escribe entero; el gate adopta la entrada
 # entera de la cuenta declarada. Lo que alguien pusiera a mano antes de que la orden leyera viajaría con su cambio.
-# Antes de escribir, el gate avala que los bytes que la orden leyó son los que él reconoce; si no, no se escribe.
+# Antes de escribir, el gate avala que lo que la orden leyó es lo que él reconoce; si no, no se escribe.
 class BaseRefused(Exception):
-    """La orden iba a escribir sobre un fichero con cambios que el gate no reconoce: no se escribió nada."""
+    """La orden iba a escribir sobre un fichero que el gate no reconoce (o el gate no contestó): no se escribió nada."""
 
 
-_BASE: dict = {}
+BASE_KEEP = 16
+_BASE: dict = {}    # (fichero, id del diccionario que devolvió la lectura) → (huella de esos bytes, copia de lo leído)
 
 
-def read_with_base(key: str, path, default=None):
-    """config.read_json, y la huella de los bytes de los que salió (si son los mismos que leyó read_json)."""
+def read_with_base(path, default=None):
+    """(config.read_json, los bytes leídos, ¿son los mismos de los que salió?)."""
     try:
         raw = Path(path).read_bytes()
     except OSError:
@@ -107,21 +110,68 @@ def read_with_base(key: str, path, default=None):
         same = raw is None or config._parse(raw) == d
     except ValueError:
         same = False
-    _BASE[key] = (hashlib.sha256(raw).hexdigest() if raw is not None else None) if same else "unknown"
+    return d, raw, same
+
+
+def note_base(key: str, d: dict, raw, same: bool) -> None:
+    """Revisión de cuentasfix2: la base va atada a ESA lectura (el diccionario que la orden cambiará), no al fichero."""
+    import copy
+    sha = (hashlib.sha256(raw).hexdigest() if raw is not None else None) if same else "unknown"
+    _BASE.pop((key, id(d)), None)
+    _BASE[(key, id(d))] = (sha, copy.deepcopy(d))
+    while len(_BASE) > BASE_KEEP:
+        _BASE.pop(next(iter(_BASE)))
+
+
+def _base_path(key: str):
+    return _path() if key == "accounts" else config.config_dir() / "remote.json"
+
+
+def _normal(key: str, d) -> dict:
+    d = d if isinstance(d, dict) else {}
+    d.setdefault("accounts" if key == "accounts" else "devices", {})
     return d
 
 
-def vouch_base(key: str) -> None:
-    """Antes de escribir `key` (accounts, remote): ¿el gate reconoce los bytes que esta orden leyó? Si contesta que no,
-    BaseRefused (y el gate ya lo avisa). Solo con un pase: lo que se escribe sin pase el gate no lo adopta (lo que
-    endurece lo toma por su cuenta). Sin gate que mande, o el guardián, como siempre."""
+VOUCH_RETRY_S = (0.0, 0.2, 0.5)
+
+
+def vouch_base(key: str, d: dict) -> None:
+    """Antes de escribir `key` (accounts, remote): ¿el gate reconoce lo que esta orden leyó? Solo con un pase: lo que se
+    escribe sin pase el gate no lo adopta (lo que endurece lo toma por su cuenta). Sin gate que mande, o el guardián,
+    como siempre.
+      · el gate lo reconoce: se escribe;
+      · tiene cambios que el gate no reconoce: BaseRefused (y el gate lo avisa);
+      · el fichero cambió mientras la orden trabajaba (otros bytes): se relee y, si su contenido sigue siendo lo que la
+        orden leyó, se avala por ese contenido; si no, BaseRefused («cambió mientras trabajaba»; el gate lo anota);
+      · el gate no contesta: BaseRefused. Las cuentas solo cambian con el gate."""
     if config.in_service() or not _GATE.get("grant") or not (_GATE["seen"] or gate_rules()):
         return
-    r = _ask_gate({"op": "base", "file": key, "sha256": _BASE.get(key, "unknown")}, timeout=5.0)
-    if r is not None and "same" in r and not r["same"]:
-        what = ", ".join(str(x) for x in (r.get("what") or [])[:6]) or key
-        raise BaseRefused(tr("the file holds changes Arx's gate does not recognize ({what}): nothing was written. "
-                             "If they are yours:  sudo arx protect adopt", what=what))
+    sha, pristine = _BASE.get((key, id(d)), ("unknown", None))
+    for wait in VOUCH_RETRY_S:
+        if wait:
+            time.sleep(wait)
+        r = _ask_gate({"op": "base", "file": key, "sha256": sha}, timeout=5.0)
+        if r is None or "same" not in r:
+            raise BaseRefused(tr("Arx's gate did not answer, and these files only change with it: nothing was written. "
+                                 "Try again in a moment (is arx-gate running?)"))
+        if r["same"]:
+            return
+        if r.get("why") != "changed":
+            what = ", ".join(str(x) for x in (r.get("what") or [])[:6]) or key
+            raise BaseRefused(tr("the file holds changes Arx's gate does not recognize ({what}): nothing was written. "
+                                 "If they are yours:  sudo arx protect adopt  · if not:  sudo arx protect revert",
+                                 what=what))
+        try:
+            raw = _base_path(key).read_bytes()
+            now = _normal(key, config._parse(raw))
+        except (OSError, ValueError):
+            break
+        if pristine is None or now != pristine:
+            break
+        sha = hashlib.sha256(raw).hexdigest()   # el mismo contenido en otros bytes: se avala por contenido
+    raise BaseRefused(tr("the file changed while this command was working on it: nothing was written. Arx's gate has "
+                         "recorded it; try again"))
 
 
 def exist() -> bool:
@@ -476,7 +526,7 @@ def _activate_if_pending(name: str) -> None:
         a["status"] = "active"
         if not _persist(d):
             return
-    announce("accounts", [name])
+        announce("accounts", [name])   # K5: con el cerrojo, antes de que otra orden lea
 
 
 def check_code(name: str, code: str, now: float | None = None, channel: str = LOCAL,
@@ -620,7 +670,7 @@ def key_add(name: str, line: str, label: str = "", pin: bool = False) -> tuple[b
                                    "label": " ".join(str(label or k["comment"] or "").split())[:40],
                                    "pin": bool(pin), "added_at": _iso(_now())}]
         _save(d)
-    announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
+        announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_key_added", "high", tr("account {name}: key {id} enrolled ({type}, {fp})", name=name, id=kid,
                                             type=k["type"], fp=k["fp"]), account=name, key=kid)
     _notify(tr("🔑 Arx: the account {name} enrolled a key ({type}, {fp}). From now on its critical actions need a "
@@ -640,8 +690,8 @@ def key_remove(name: str, kid: str) -> tuple[bool, str]:
             return False, tr("the account {name} has no key {id}", name=name, id=kid)
         a["keys"] = keep
         _save(d)
-    if (bad := _took([name])):
-        return bad
+        if (bad := _took([name])):
+            return bad
     _record("account_key_removed", "high", tr("account {name}: key {id} removed ({n} left)", name=name, id=kid,
                                               n=len(keep)), account=name, key=kid)
     _notify(tr("🔑 Arx: a key of the account {name} was removed ({n} left).", name=name, n=len(keep))
@@ -830,7 +880,7 @@ def bind_channel(channel: str, name: str) -> tuple[bool, str]:
                              "arx account invite {c}-ops --role subadmin --perms read,operate,decide", c=channel)
         d.setdefault("channels", {})[channel] = name
         _save(d)
-    announce("accounts", [])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
+        announce("accounts", [])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_channel", "med", tr("{c} now acts as the account {name}", c=channel, name=name),
             account=name, channel=channel)
     return True, tr("{c} now acts as the account {name}: its codes and its permissions.", c=channel, name=name)
@@ -963,7 +1013,7 @@ def invite(actor_name: str, name: str, display: str, role: str, perms, now: floa
                                "status": "invited", "invite": hash_pw(code.replace("-", "")),
                                "invite_until": now + INVITE_TTL_S, "created_at": _iso(now), "created_by": actor_name}
         _save(d)
-    announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
+        announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_invited", "med", tr("account {name} ({role}) invited by {actor}", name=name, role=role,
                                           actor=actor_name), account=name, role=role, by=actor_name)
     _notify(tr("👤 Arx: {actor} invited {name} as {role}.", actor=actor_name, name=name, role=role))
@@ -1002,9 +1052,10 @@ def enroll(name: str, code: str, pw: str, language: str | None = None,
         a.update(pw=hash_pw(pw), seed=_seed_hash(seed_entropy(" ".join(seed))), status="pending")
         for k in ("invite", "invite_until", "invite_fails"):
             a.pop(k, None)
+        vouch_base("accounts", d)   # K2: el aval, antes de la primera escritura de la orden (el secreto)
         _set_secret(name, secret)
         _save(d)
-    announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
+        announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_enrolled", "med", tr("account {name} completed its enrollment", name=name), account=name)
     # revisión rc14 (pista D, B7): quien invita ve el código de alta; que todos sepan cuándo se completó, por si no fue
     # la persona invitada (entonces no puede entrar y debe pedir otra invitación)
@@ -1034,7 +1085,7 @@ def add(actor_name: str, name: str, display: str, role: str, perms, pw: str,
         d["accounts"][name] = a
         _set_secret(name, secret)
         _save(d)
-    announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
+        announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_created", "med", tr("account {name} created as {role} by {actor}", name=name, role=role,
                                           actor=actor_name), account=name, role=role, by=actor_name)
     _notify(tr("👤 Arx: {actor} created the account {name} ({role}).", actor=actor_name, name=name, role=role))
@@ -1049,17 +1100,25 @@ def remove(actor_name: str, name: str) -> tuple[bool, str]:
             return False, tr("no account {name}", name=name)
         if not actor or not can_manage(actor, target):
             return False, tr("{actor} cannot remove {name}", actor=actor_name, name=name)
+        # K2: los avales de la orden, antes de su primera escritura (también el de sus equipos de arx remote)
+        from arx.modules import remote
+        rd = remote.load()
+        if any(dev.get("account") == name for dev in rd["devices"].values()):
+            vouch_base("remote", rd)
         d["accounts"].pop(name)
         for c in [c for c, n in (d.get("channels") or {}).items() if n == name]:
             d["channels"].pop(c)          # el canal vuelve a solo leer y endurecer (revisión 0.1.2, 01-M2)
         _save(d)
-    _set_secret(name, None)
-    if (bad := _took([name])):
-        return bad
-    _drop_devices_of(name)
+        _set_secret(name, None)
+        if (bad := _took([name])):   # K5: con el cerrojo
+            return bad
+    kept = _drop_devices_of(name)
     _record("account_removed", "med", tr("account {name} removed by {actor}", name=name, actor=actor_name),
             account=name, by=actor_name)
     _notify(tr("👤 Arx: {actor} removed the account {name}.", actor=actor_name, name=name))
+    if kept:
+        return True, tr("account {name} removed, but its remote devices were not ({ids}):  sudo arx remote remove <id>",
+                        name=name, ids=", ".join(kept))
     return True, tr("account {name} removed", name=name)
 
 
@@ -1075,22 +1134,28 @@ def set_perms(actor_name: str, name: str, perms) -> tuple[bool, str]:
         old = list(target.get("perms") or [])
         target["perms"] = perms
         _save(d)
-    announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
+        announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_perms", "med", tr("permissions of {name}: {old} → {new} (by {actor})", name=name,
                                         old=",".join(old) or "—", new=",".join(perms) or "—", actor=actor_name),
             account=name, by=actor_name)
     return True, tr("permissions of {name}: {p}", name=name, p=", ".join(perms) or "—")
 
 
-def _drop_devices_of(name: str) -> None:
+def _drop_devices_of(name: str) -> list[str]:
+    """Quita los equipos de arx remote de esa cuenta; devuelve los que no se pudieron quitar (K2: se dice, no se calla)."""
+    from arx.modules import remote
     try:
-        from arx.modules import remote
         d = remote.load()
-        gone = [did for did, dev in d["devices"].items() if dev.get("account") == name]
-        for did in gone:
-            remote.remove_device(did)
-    except Exception:  # noqa: BLE001
-        pass
+    except Exception as _err:  # noqa: BLE001
+        return ["?"]
+    kept = []
+    for did in [did for did, dev in d["devices"].items() if dev.get("account") == name]:
+        try:
+            if not remote.remove_device(did):
+                kept.append(did)
+        except Exception:  # noqa: BLE001 - BaseRefused o el disco: queda dicho en lo que devuelve la orden
+            kept.append(did)
+    return kept
 
 
 # ── sucesión ─────────────────────────────────────────────────────────────────
@@ -1105,7 +1170,7 @@ def transfer_start(owner_name: str, to: str, now: float | None = None) -> tuple[
             return False, tr("the role goes to an active admin account")
         d["transfer"] = {"from": owner_name, "to": to, "at": now, "until": now + TRANSFER_TTL_S}
         _save(d)
-    announce("accounts", [])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
+        announce("accounts", [])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_transfer_started", "high", tr("{o} offered the superadmin role to {t}", o=owner_name, t=to))
     _notify(tr("👑 Arx: {o} offered the superadmin role to {t}. It takes effect when {t} accepts (24 h).",
                o=owner_name, t=to))
@@ -1133,7 +1198,7 @@ def transfer_accept(to: str, now: float | None = None) -> tuple[bool, str]:
         d.pop("transfer", None)
         d.pop("claims", None)
         _save(d)
-    announce("accounts", [to, tr_["from"]])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
+        announce("accounts", [to, tr_["from"]])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_transfer_done", "high", tr("{t} is now the superadmin (handed over by {o})", t=to, o=tr_["from"]))
     _notify(tr("👑 Arx: {t} is now the superadmin; {o} stays as admin.", t=to, o=tr_["from"]))
     return True, tr("you are now the superadmin; {o} stays as admin", o=tr_["from"])
@@ -1155,7 +1220,7 @@ def claim(admin_name: str, now: float | None = None) -> tuple[bool, str]:
             c["since"] = now
             c["since_o"] = obstime.mark_at(now)   # 0.1.2 · estado (R): las 72 h, también en tiempo observado
         _save(d)
-    announce("accounts", [])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
+        announce("accounts", [])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     due = c.get("since")
     _record("account_claim", "high", tr("{a} asked for the superadmin role ({n}/{m})", a=admin_name, n=len(c["by"]),
                                         m=EMERGENCY_ADMINS))
@@ -1172,7 +1237,7 @@ def veto(owner_name: str) -> tuple[bool, str]:
             return False, tr("only the superadmin can veto")
         had = d.pop("claims", None)
         _save(d)
-    announce("accounts", [])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
+        announce("accounts", [])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     if not had:
         return False, tr("nobody is asking for the role")
     _record("account_claim_vetoed", "high", tr("the superadmin {o} vetoed the claim for the role", o=owner_name))
@@ -1212,7 +1277,7 @@ def process_claims(now: float | None = None) -> str | None:
         d["accounts"][new]["role"] = "superadmin"
         d.pop("claims", None)
         _save(d)
-    announce("accounts", [new])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
+        announce("accounts", [new])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_succession", "crit", tr("emergency succession: {n} is now the superadmin", n=new))
     _notify(tr("👑 Arx: emergency succession done, {n} is now the superadmin.", n=new))
     return new
@@ -1252,10 +1317,11 @@ def recover(name: str, seed_text: str, new_pw: str, language: str | None = None)
         # alta la nueva (la semilla no está en el servidor: root solo no puede usar este camino para quitarlas)
         for k in ("fails", "locked_until", "keys", "nonces"):   # y los campos del bloqueo único de antes de la 0.1.2
             a.pop(k, None)
+        vouch_base("accounts", d)   # K2: el aval, antes de la primera escritura de la orden (el secreto)
         _set_secret(name, secret)
         _save(d)
-    if (bad := _took([name])):
-        return bad + (None, None)
+        if (bad := _took([name])):   # K5: con el cerrojo
+            return bad + (None, None)
     _record("account_recovered", "high", tr("account {name} recovered with its seed: new key, new code, new seed",
                                             name=name), account=name)
     _notify(tr("🔑 Arx: the account {name} was recovered with its seed (new key, new authenticator code, new seed). "
@@ -1275,8 +1341,8 @@ def passwd(name: str, new_pw: str) -> tuple[bool, str]:
             return False, tr("no account {name}", name=name)
         d["accounts"][name]["pw"] = hash_pw(new_pw)
         _save(d)
-    if (bad := _took([name])):
-        return bad
+        if (bad := _took([name])):
+            return bad
     _record("account_passwd", "med", tr("account {name} changed its security key", name=name), account=name)
     return True, tr("security key changed")
 
@@ -1613,9 +1679,9 @@ def _store_rehash(name: str, new: dict) -> None:
                 return
             a["pw"] = new
             _save(d)
-    except OSError:
+            announce("accounts", [name])   # K5: con el cerrojo
+    except (OSError, BaseRefused):
         return
-    announce("accounts", [name])
     _record("account_rehashed", "info", tr("account {name}: security key stored again with the current scrypt cost",
                                            name=name), account=name)
 

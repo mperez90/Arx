@@ -437,10 +437,22 @@ class FilesWrittenByHand(_Gate):
         with self.as_guardian():
             self.assertTrue(accounts.gate_rules())            # el guardián ya habló con el gate (cada barrido)
             accounts._GATE["grant"] = None
-            config.save_config({**config.load_config(), "network": {"node": "abc"}})
+            config.save_config({**config.load_config(), "telemetry": {"consent": "no"}})
         self.watch()
         self.watch(after=selfprotect.WATCH_GRACE_S + 1)
         self.assertEqual(self.tampered(), [])
+
+    def test_but_the_guardian_does_not_loosen_the_configuration(self):
+        """Revisión de cuentasfix2 (K4): de lo que escribe el guardián en la configuración solo se adopta lo que no pide
+        cuenta; un cambio a mano que viaje con su escritura avisa."""
+        self.watch()
+        with self.as_guardian():
+            self.assertTrue(accounts.gate_rules())
+            accounts._GATE["grant"] = None
+            config.save_config({**config.load_config(), "network": {"node": "abc"}})
+        self.watch()
+        self.watch(after=selfprotect.WATCH_GRACE_S + 1)
+        self.assertEqual([t["what"] for t in self.tampered()], [["network.node"]])
 
     def test_a_decide_pass_does_not_launder_the_configuration(self):
         self.watch()

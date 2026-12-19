@@ -146,7 +146,7 @@ class _Gate(unittest.TestCase):
         self.k = selfprotect.Keeper(config.load_config())
         return self.k
 
-    def ask(self, req, timeout=None, path=None):
+    def ask(self, req, timeout=None, path=None, limit=None):
         if self.k is None:
             return None
         a, b = socket.socketpair()

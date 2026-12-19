@@ -81,15 +81,16 @@ def _queue_path():
 
 def load() -> dict:
     from arx import accounts
-    d = accounts.read_with_base("remote", _registry_path()) or {}   # C1: la base que el gate avala antes de escribir
+    d, raw, same = accounts.read_with_base(_registry_path())   # C1: la base que el gate avala antes de escribir
     d = d if isinstance(d, dict) else {}
     d.setdefault("devices", {})
+    accounts.note_base("remote", d, raw, same)
     return d
 
 
 def _save(d: dict) -> None:
     from arx import accounts
-    accounts.vouch_base("remote")
+    accounts.vouch_base("remote", d)
     config.write_json(_registry_path(), d)
     try:   # 0.1.2 · lim-confianza (L3-6): el gate adopta el cambio si quien lo hace tiene un pase que lo permite
         from arx import accounts

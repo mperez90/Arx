@@ -8646,9 +8646,38 @@ ES = {
         'no se pudieron cargar las reglas de audit de Arx ({error}): Arx lo reintenta cada {m} min, y en cuanto carguen '
         'también ve las escrituras en ficheros de identidad, los cebos, las lecturas negadas y quién escribió qué',
     "the file holds changes Arx's gate does not recognize ({what}): nothing was written. If they are yours:  sudo arx "
-    "protect adopt":
+    "protect adopt  · if not:  sudo arx protect revert":
         'el fichero tiene cambios que el gate de Arx no reconoce ({what}): no se escribió nada. Si son tuyos:  sudo arx '
-        'protect adopt',
+        'protect adopt  · si no:  sudo arx protect revert',
+    "Arx's gate did not answer, and these files only change with it: nothing was written. Try again in a moment (is "
+    "arx-gate running?)":
+        'el gate de Arx no contestó, y estos ficheros solo cambian con él: no se escribió nada. Prueba otra vez en un '
+        'momento (¿está en marcha arx-gate?)',
+    "the file changed while this command was working on it: nothing was written. Arx's gate has recorded it; try again":
+        'el fichero cambió mientras esta orden trabajaba con él: no se escribió nada. El gate de Arx lo ha anotado; '
+        'prueba otra vez',
+    "account {name} removed, but its remote devices were not ({ids}):  sudo arx remote remove <id>":
+        'cuenta {name} borrada, pero sus equipos de arx remote no ({ids}):  sudo arx remote remove <id>',
+    "put back what Arx's gate holds in the files that were changed by hand (an account with configure)":
+        'volver a lo que tiene el gate de Arx en los ficheros cambiados a mano (una cuenta con configure)',
+    "Nothing to put back: the gate is not checking the Arx accounts here.":
+        'Nada que reponer: aquí el gate no comprueba las cuentas de Arx.',
+    "Put back as self-protection holds it:":
+        'Se repone como lo tiene la autoprotección:',
+    "Put these back? [y/N] ":
+        '¿Reponerlo? [s/N] ',
+    "Nothing was put back.":
+        'No se repuso nada.',
+    "Put back, but the gate did not take: {what}":
+        'Repuesto, pero el gate no lo tomó: {what}',
+    "✓ Put back: what is on disk is again what self-protection holds.":
+        '✓ Repuesto: lo que hay en disco vuelve a ser lo que tiene la autoprotección.',
+    "authenticator secrets not taken by the gate: {v}":
+        'secretos del autenticador que el gate no tomó: {v}',
+    "{file}: as self-protection holds it":
+        '{file}: como lo tiene la autoprotección',
+    "accounts: {v}":
+        'cuentas: {v}',
     "auditctl hanging or failing leaves auditd without Arx's rules while everything else looks fine":
         'un auditctl colgado o que falla deja auditd sin las reglas de Arx mientras todo lo demás parece en orden',
     'a copy of {path} in /run/arx/overlay was not left there by Arx (only its memory-only state files go there): discarded without reading it':
