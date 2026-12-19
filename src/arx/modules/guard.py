@@ -2939,6 +2939,42 @@ def _pending_shutdown_notice(cfg: dict) -> None:
                      name="arx-shutdown-notice", daemon=True).start()
 
 
+PLACES_POLL_S = 5.0
+_early_policy: list = []   # la decisión del SIGTERM, puesta ya mientras espera a sus directorios
+
+
+def _wait_for_places(cfg: dict) -> None:
+    """Arrancado con los directorios de Arx desmontados (un apagado cancelado después de desmontarlos, un montaje que
+    no vuelve): antes de poner en marcha nada, espera a que vuelvan, sin escribir nada en su lugar, con el vigía de
+    systemd al día; a los REMOUNT_WAIT_S lo dice por la consola y por los canales. El gate pide sus montajes mientras."""
+    from arx import notify
+    from arx.modules import gate as _gate, hangguard as _hangguard, response, selfprotect
+    config.disk_rest(True)
+    # mientras espera, un SIGTERM se decide como siempre (apagado, actualización de Arx o tu palabra)
+    if selfprotect.settings(cfg)["enabled"] and threading.current_thread() is threading.main_thread():
+        _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record, unit="arx.service" if
+                                                _hangguard.in_service() else None).install(), None)
+        _early_policy.append(True)
+    print(tr("Arx: {paths} is not mounted; waiting for it before starting (nothing is written in its place)",
+             paths=", ".join(config.places_away())), flush=True)
+    t0 = time.monotonic()
+    told = None
+    while config.places_away():
+        _gate._sd_notify("WATCHDOG=1")
+        if told is None and time.monotonic() - t0 >= selfprotect.REMOUNT_WAIT_S:
+            paths = ", ".join(config.places_away())
+            told = tr("{paths} is not the directory of this boot: it was unmounted and has not come back. Arx writes "
+                      "nothing in its place and keeps what it would write in memory and in /run until it is mounted "
+                      "again", paths=paths)
+            print("  ⚠ " + told, flush=True)
+            _quietly(lambda: notify.send(told, cfg, budget_s=30.0), None)
+        time.sleep(PLACES_POLL_S)
+    config.disk_rest(False)
+    if told is not None:              # ya con el disco: al registro
+        _quietly(lambda: response.handle({"kind": "self_tamper", "sev": "high", "detail": told,
+                                          "fp_key": f"self_tamper|disk_away|{int(time.time()) // 3600}"}), None)
+
+
 def _disk_away_notice(cfg: dict) -> None:
     """Los directorios donde escribe Arx no han vuelto a montarse tras un apagado cancelado: a la consola y a los canales
     (sin esperar por ellos); al registro, cuando vuelvan."""
@@ -2978,6 +3014,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     pending_wait = selfprotect.ShutdownWait()
     if service:
         _quietly(selfprotect.service_places, None)
+        if _quietly(config.places_away, []):
+            _quietly(lambda: _wait_for_places(cfg), None)
     resting = pending or bool(service and _quietly(config.places_away, []))
     if resting:
         config.disk_rest(True)
@@ -3144,8 +3182,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _protect_cfg[0] = cfg
         from arx.modules import hangguard as _hangguard
         _unit = "arx.service" if _hangguard.in_service() else None   # también con cgroup v1
-        _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record, unit=_unit).install()
-                 if selfprotect.settings(cfg)["enabled"] else None, None)
+        if not _early_policy:          # ya puesta si arrancó esperando a sus directorios (_wait_for_places)
+            _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record, unit=_unit).install()
+                     if selfprotect.settings(cfg)["enabled"] else None, None)
         if response._is_linux_root():   # verificación de 0c8abc4: el relevo de los secretos al gate que vuelve, en segundos
             _quietly(selfprotect.start_secrets_relay, None)
     if not once:

@@ -844,6 +844,28 @@ class TheDirectoriesOfThisBoot(t._Clean):
         self.assertIn(f"{s} no es el directorio de este arranque", handled[0]["detail"])
         self.assertIn("mount -a", handled[0]["why"])
 
+    def test_a_guard_that_starts_without_them_waits_for_them_and_says_so(self):
+        """Antes de poner en marcha nada que escriba: espera (el disco en reposo), late para systemd y, a su tiempo,
+        lo dice por la consola y los canales; con el disco de vuelta, al registro."""
+        from arx import notify
+        from arx.modules import response
+        seq = [["/var/lib/arx"]] * 3 + [[]]
+        dog, sent, handled = [], [], []
+        with mock.patch.object(config, "places_away", lambda: seq.pop(0) if len(seq) > 1 else seq[0]), \
+                mock.patch.object(selfprotect, "REMOUNT_WAIT_S", 0.0), \
+                mock.patch.object(gate, "_sd_notify", lambda m: dog.append(m)), \
+                mock.patch.object(guard.time, "sleep", lambda s: None), \
+                mock.patch.object(notify, "send", lambda text, cfg=None, budget_s=None: sent.append(text) or {}), \
+                mock.patch.object(response, "handle", lambda f, **kw: handled.append(f) or {}), \
+                mock.patch.object(selfprotect, "settings", lambda cfg: {"enabled": False}), \
+                mock.patch("builtins.print"):
+            guard._wait_for_places({})
+        self.assertFalse(config.disk_resting())
+        self.assertIn("WATCHDOG=1", dog)
+        self.assertEqual(len(sent), 1)                                   # una vez
+        self.assertIn("no es el directorio de este arranque", sent[0])
+        self.assertEqual(handled[0]["sev"], "high")
+
     def test_a_gate_that_starts_without_them_reads_nothing_until_they_are_back(self):
         seq = [["/var/lib/arx"], ["/var/lib/arx"], []]
         asked = []

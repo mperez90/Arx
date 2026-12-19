@@ -9582,6 +9582,8 @@ ES = {
     "nothing legitimate swaps Arx's directories while it runs (restoring a copy is done with Arx stopped): look at who did it and what is missing from the one before":
         "nada legítimo cambia los directorios de Arx mientras está en marcha (una copia se restaura con Arx parado): "
         "mira quién lo hizo y qué falta del de antes",
+    "Arx: {paths} is not mounted; waiting for it before starting (nothing is written in its place)":
+        "Arx: {paths} no está montado; espera a que lo esté antes de arrancar (no se escribe nada en su lugar)",
     "DNS watch: its directory is not mounted yet; starting again to see it when it is back":
         "vigía de DNS: su directorio aún no está montado; vuelve a arrancar para verlo cuando vuelva",
     "a shutdown is in progress: Arx's gate takes codes again when it ends or is cancelled":
