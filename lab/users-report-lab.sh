@@ -2,7 +2,7 @@
 # 0.1.3 · F1: `arx users` y `arx report` en una VM de verdad (Debian 13 de Lima), sobre un servidor ya «tocado» antes de
 # instalar Arx. Se preparan cuentas de cada nivel y lo que un intruso deja, se instala el paquete construido con este
 # árbol y se comprueba que el informe (al terminar `arx setup`, al sellar y a petición) y el inventario lo ven bien:
-#   · cuentas: root y toor (uid 0) y deploy (grupo docker) y admin1 (sudo de todo) → Crítico; ops (sudo apt) y logger
+#   · cuentas: root y toor (uid 0), deploy (grupo docker), admin1 (sudo de todo) y ops (sudo apt) → Crítico; logger
 #     (grupo adm) → Alto; alice (contraseña) y bob (una llave añadida) → Medio; rbuser (rbash) y www-data (corre un
 #     servicio) → Bajo; daemon → Sin acceso;
 #   · un minero de prueba inofensivo (una copia de sleep llamada xmrig, desde /tmp), una tarea de persistencia que baja y
@@ -106,12 +106,12 @@ cat "$OUT/users.txt"
 # alice corre el minero: el guardián confirma la intrusión y bloquea su contraseña (le queda el proceso: nivel 1)
 check "alice: nivel 2, o 1 si el guardián ya la bloqueó por el minero" \
     py '{a["name"]: a["level"] for a in d}["alice"] in (1, 2)' /tmp/users.json
-for pair in root:4 toor:4 deploy:4 admin1:4 ops:3 logger:3 bob:2 rbuser:1 www-data:1 daemon:0; do
+for pair in root:4 toor:4 deploy:4 admin1:4 ops:4 logger:3 bob:2 rbuser:1 www-data:1 daemon:0; do
   name=${pair%%:*}; lvl=${pair##*:}
   check "$name: nivel $lvl" py "{a[\"name\"]: a[\"level\"] for a in d}[\"$name\"] == $lvl" /tmp/users.json
 done
 check "deploy, por el grupo docker" py 'next(a for a in d if a["name"] == "deploy")["paths"][0]["code"] == "group_docker"' /tmp/users.json
-check "ops, por sudo del gestor de paquetes" py 'next(a for a in d if a["name"] == "ops")["paths"][0]["code"] == "sudo_packages"' /tmp/users.json
+check "ops, por sudo del gestor de paquetes (Crítico: con apt se llega a root)" py 'next(a for a in d if a["name"] == "ops")["paths"][0]["code"] == "sudo_packages"' /tmp/users.json
 check "admin1, por sudo de todo (grupo sudo)" py 'next(a for a in d if a["name"] == "admin1")["paths"][0]["code"] == "sudo_all"' /tmp/users.json
 check "www-data corre su servicio" py 'next(a for a in d if a["name"] == "www-data")["paths"][0]["code"] == "service"' /tmp/users.json
 check "bob: la llave añadida es una señal" py '"keys_recent" in [s["code"] for s in next(a for a in d if a["name"] == "bob")["signals"]]' /tmp/users.json

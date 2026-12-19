@@ -9978,8 +9978,8 @@ ES = {
         "{n} llave(s) SSH",
     "{n} SSH key(s) (SSH does not let it in)":
         "{n} llave(s) SSH (SSH no la deja entrar)",
-    "with sudo it can use the package manager ({cmd}){np}":
-        "con sudo puede usar el gestor de paquetes ({cmd}){np}",
+    "with sudo it can use the package manager ({cmd}){np}, which lets it act as the administrator":
+        "con sudo puede usar el gestor de paquetes ({cmd}){np}, que permite actuar como administrador",
     "a polkit rule lets it install software ({file})":
         "una regla de polkit le deja instalar software ({file})",
     "SSH key {fp} was added after the baseline was sealed":
@@ -9988,8 +9988,8 @@ ES = {
         "contraseña bloqueada",
     " (group {group})":
         " (grupo {group})",
-    "with sudo it can start and stop services ({cmd}){np}":
-        "con sudo puede arrancar y parar servicios ({cmd}){np}",
+    "with sudo it can manage the services ({cmd}){np}, which lets it act as the administrator":
+        "con sudo puede manejar los servicios ({cmd}){np}, que permite actuar como administrador",
     "with sudo it can run as administrator: {cmd}{np}":
         "con sudo puede ejecutar como administrador: {cmd}{np}",
     "a polkit rule lets it manage services ({file})":

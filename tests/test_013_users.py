@@ -44,10 +44,25 @@ SUDO = {
 }
 
 
+# lo que execcaps diría del programa en un Debian (su página de manual): systemctl y apt paginan
+FAKE_CAPS = {"systemctl": {"pager", "pagersecure"}, "apt": {"pager"}, "apt-get": {"pager"}}
+
+
+def hermetic_admins(test):
+    """admins.grant_is_root con su lógica de verdad, sin mirar el disco de quien corre la suite."""
+    from arx.modules import admins, execcaps
+    for patch in (mock.patch.object(admins, "_others_can_write", lambda path: False),
+                  mock.patch.object(execcaps, "caps", lambda path, name=None: set(FAKE_CAPS.get(name, ()))),
+                  mock.patch.object(execcaps, "systemd_version", lambda: None)):
+        patch.start()
+        test.addCleanup(patch.stop)
+
+
 class Tree(unittest.TestCase):
     """Un servidor de mentira con una cuenta de cada nivel."""
 
     def setUp(self):
+        hermetic_admins(self)
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
         old = {k: os.environ.get(k) for k in ("ARX_STATE_DIR", "ARX_CONFIG_DIR")}
@@ -126,7 +141,7 @@ class Levels(Tree):
         inv = self.inv()
         expect = {
             "root": (4, "uid0"), "toor": (4, "uid0"), "deploy": (4, "group_docker"), "admin1": (4, "sudo_all"),
-            "vimmer": (4, "sudo_shell"), "ops": (3, "sudo_packages"), "svc": (3, "sudo_services"),
+            "vimmer": (4, "sudo_shell"), "ops": (4, "sudo_packages"), "svc": (3, "sudo_command"),
             "logger": (3, "group_adm"), "pkuser": (3, "polkit_packages"), "alice": (2, "login_password"),
             "bob": (2, "login_key"), "cronny": (2, "crontab"), "lingerer": (2, "linger"), "nopass": (2, "login_empty"),
             "pgonly": (2, "login_password"), "git": (1, "login_restricted"), "www-data": (1, "service"),
@@ -152,6 +167,8 @@ class Levels(Tree):
         self.assertIn("(grupo sudo)", inv["admin1"]["because"])
         self.assertIn("/usr/bin/apt", inv["ops"]["because"])
         self.assertIn("sin contraseña", inv["ops"]["because"])   # NOPASSWD se hereda en la lista
+        self.assertIn("que permite actuar como administrador", inv["ops"]["because"])
+        self.assertIn("/usr/bin/systemctl restart nginx", inv["svc"]["because"])   # acotada: Alto
         self.assertEqual(len(inv["ops"]["sudo"]), 2)
         self.assertTrue(all(g["nopasswd"] for g in inv["ops"]["sudo"]))
         self.assertEqual(inv["pgonly"]["sudo"], [])               # como otra cuenta que no es root: no da poder
@@ -471,13 +488,38 @@ class Explain(Tree):
 
 
 class Parsing(unittest.TestCase):
+    def setUp(self):
+        hermetic_admins(self)
+
     def test_sudo_grants_keep_the_tags_through_the_list(self):
         out = ("Matching Defaults entries for x on h:\n    env_reset\n\nUser x may run the following commands on h:\n"
                "    (root) NOPASSWD: /usr/bin/apt, /usr/bin/dnf\n    (ALL : ALL) ALL\n    (postgres) ALL\n"
                "    (root) !/usr/bin/su\n")
         g = users.sudo_grants(out)
         self.assertEqual([(x["cmd"], x["nopasswd"], x["root"]) for x in g],
-                         [("/usr/bin/apt", True, False), ("/usr/bin/dnf", True, False), ("ALL", False, True)])
+                         [("/usr/bin/apt", True, True), ("/usr/bin/dnf", True, True), ("ALL", False, True)])
+
+    def test_the_package_manager_and_systemctl_reach_root_unless_the_command_is_fixed(self):
+        """Decisión del 2026-12-19: sudo sobre apt, dpkg, dnf, yum, rpm o systemctl es Crítico (paginador, un .deb
+        preparado, Pre-Invoke, systemctl edit, una unidad propia). Alto, solo lo acotado que no llega a root."""
+        cases = {"/usr/bin/apt": (4, "sudo_packages"), "/usr/bin/dpkg": (4, "sudo_packages"),
+                 "/usr/bin/dnf *": (4, "sudo_packages"), "/usr/bin/yum": (4, "sudo_packages"),
+                 "/usr/bin/rpm": (4, "sudo_packages"), "/usr/bin/systemctl": (4, "sudo_services"),
+                 "/usr/bin/systemctl *": (4, "sudo_services"),
+                 "/usr/bin/dpkg -i /srv/pkgs/app.deb": (4, "sudo_packages"),        # la pregunta del conffile: shell
+                 "/usr/bin/apt-get changelog nginx": (4, "sudo_packages"),          # el paginador
+                 "/usr/bin/systemctl status nginx": (4, "sudo_services"),           # el paginador de status
+                 "/usr/bin/systemctl restart nginx": (3, "sudo_command"),           # acotada, sin shell
+                 "/usr/bin/apt-get update": (3, "sudo_command"),
+                 "/usr/local/bin/backup.sh --daily": (3, "sudo_command")}
+        for cmd, (level, code) in cases.items():
+            out = f"User x may run the following commands on h:\n    (root) {cmd}\n"
+            paths = users._sudo_paths(users.sudo_grants(out), [])
+            self.assertEqual((paths[0]["level"], paths[0]["code"]), (level, code), cmd)
+        pkg = users._sudo_paths(users.sudo_grants("User x may run the following commands on h:\n    (root) "
+                                                  "/usr/bin/apt\n"), [])[0]["text"]
+        self.assertEqual(pkg, "con sudo puede usar el gestor de paquetes (/usr/bin/apt), que permite actuar como "
+                              "administrador")
         self.assertEqual(users.sudo_grants("Sorry, user x is not allowed to run sudo on h.\n"), [])
 
     def test_sudo_scope_reads_uids_groups_and_drop_ins(self):

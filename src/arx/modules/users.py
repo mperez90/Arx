@@ -7,12 +7,14 @@ Solo lectura: nada de lo que hace este módulo cambia el sistema. Lo único que 
 Por cada cuenta del sistema (passwd), un NIVEL DE PELIGRO: cuánto daño podría hacer si la usara un intruso. Es el más
 alto que alcanza por cualquier camino:
 
-  4 Crítico     uid 0; sudo de todo o de un programa que abre una shell de root (admins.grant_is_root); doas; polkit
-                de administrador o de todo; grupos docker, lxd, incus-admin, libvirt o disk; poder escribir donde el
+  4 Crítico     uid 0; sudo de todo, del gestor de paquetes o de systemctl (con ellos se llega a root: el paginador,
+                un .deb preparado, un gancho Pre-Invoke, systemctl edit o una unidad propia) o de un programa que abre
+                una shell de root (admins.grant_is_root); doas; polkit de administrador o de todo; grupos docker, lxd, incus-admin, libvirt o disk; poder escribir donde el
                 sistema ejecuta o confía como root (sudoers, unidades, cron del sistema, /etc/passwd, el PATH de
                 root…); un set-uid de root que no instaló ningún paquete; una capacidad que da root en un intérprete; el
                 código de un servicio que corre como root.
-  3 Alto        sudo del gestor de paquetes, de systemctl o de una orden concreta; polkit de instalar o de servicios;
+  3 Alto        sudo de una orden acotada que no llega a root (también una del gestor de paquetes o de systemctl con
+                sus argumentos fijos, como reiniciar un servicio); polkit de instalar o de servicios;
                 grupos adm, systemd-journal o shadow; capacidades peligrosas; el código de la web o de un servicio.
   2 Medio       entrar con contraseña o con llave; crontab propio; linger; contenedores sin root; grupo kvm.
   1 Bajo        entrar solo a una shell restringida o a una orden fija; cuenta de servicio que solo corre lo suyo.
@@ -337,7 +339,9 @@ def _prog(cmd: str) -> tuple[str, str]:
 def sudo_grants(output: str) -> list[dict]:
     """Las concesiones de `sudo -l` que se ejecutan como root: [{cmd, nopasswd, root}], con las etiquetas (NOPASSWD,
     NOEXEC, SETENV) heredadas dentro de cada lista como en sudoers, y `root` decidido por admins.grant_is_root
-    (¿equivale a root?). Las negadas (`!orden`) y las de otra cuenta que no sea root, fuera."""
+    (¿equivale a root?). El gestor de paquetes o systemctl con argumentos libres es root siempre; con los argumentos
+    fijos, lo que diga grant_is_root (dpkg -i, apt changelog o systemctl status sí; systemctl restart nginx, no). Las
+    negadas (`!orden`) y las de otra cuenta que no sea root, fuera."""
     from arx.modules import admins
     if "may run the following" not in (output or ""):
         return []
@@ -370,9 +374,9 @@ def sudo_grants(output: str) -> list[dict]:
             first, name = _prog(c)
             if c == "ALL":
                 root = True
-            elif name in PKG_TOOLS or name in SERVICE_TOOLS:
-                root = False   # su propio camino: el gestor de paquetes o systemctl (§4, nivel 3)
-            else:
+            elif (name in PKG_TOOLS or name in SERVICE_TOOLS) and _free_args(c):
+                root = True   # el gestor de paquetes o systemctl con lo que quiera: root (decisión del 2026-12-19)
+            else:   # con los argumentos fijos, solo si escapa (dpkg -i, apt changelog, systemctl status: lo decide admins)
                 p_noexec, p_env = per.get(first, (False, False))
                 try:
                     root = admins.grant_is_root(c, noexec=noexec or p_noexec, setenv=setenv or p_env, env_keep=keep)
@@ -380,6 +384,15 @@ def sudo_grants(output: str) -> list[dict]:
                     root = True
             out.append({"cmd": c[:300], "nopasswd": nopasswd, "root": bool(root), "program": name})
     return out
+
+
+def _free_args(cmd: str) -> bool:
+    """¿Deja la regla elegir los argumentos? Sin ninguno, con comodines o con una expresión regular: sí; `""`, no."""
+    from arx.modules import admins
+    args = admins._words(cmd.strip())[1:]
+    if args == ['""']:
+        return False
+    return not args or any(admins._WILDCARD.search(a) or (a.startswith("^") and a.endswith("$")) for a in args)
 
 
 def _sudo_paths(grants: list[dict], groups: list[str]) -> list[dict]:
@@ -391,16 +404,18 @@ def _sudo_paths(grants: list[dict], groups: list[str]) -> list[dict]:
             out.append(_path(4, "sudo_all", tr("it can run anything as administrator with sudo{np}{via}", np=np,
                                                via=tr(" (group {group})", group=via) if via else ""),
                              cmd="ALL", nopasswd=g["nopasswd"]))
+        elif g["root"] and g["program"] in PKG_TOOLS:
+            out.append(_path(4, "sudo_packages", tr("with sudo it can use the package manager ({cmd}){np}, which lets "
+                                                    "it act as the administrator", cmd=g["cmd"], np=np),
+                             cmd=g["cmd"], nopasswd=g["nopasswd"]))
+        elif g["root"] and g["program"] in SERVICE_TOOLS:
+            out.append(_path(4, "sudo_services", tr("with sudo it can manage the services ({cmd}){np}, which lets it "
+                                                    "act as the administrator", cmd=g["cmd"], np=np),
+                             cmd=g["cmd"], nopasswd=g["nopasswd"]))
         elif g["root"]:
             out.append(_path(4, "sudo_shell", tr("with sudo it can run {cmd}{np}, which can open an administrator "
                                                  "shell", cmd=g["cmd"], np=np), cmd=g["cmd"], nopasswd=g["nopasswd"]))
-        elif g["program"] in PKG_TOOLS:
-            out.append(_path(3, "sudo_packages", tr("with sudo it can use the package manager ({cmd}){np}",
-                                                    cmd=g["cmd"], np=np), cmd=g["cmd"], nopasswd=g["nopasswd"]))
-        elif g["program"] in SERVICE_TOOLS:
-            out.append(_path(3, "sudo_services", tr("with sudo it can start and stop services ({cmd}){np}",
-                                                    cmd=g["cmd"], np=np), cmd=g["cmd"], nopasswd=g["nopasswd"]))
-        else:
+        else:   # una orden acotada que no llega a root (también «systemctl restart nginx» o «apt-get update»)
             out.append(_path(3, "sudo_command", tr("with sudo it can run as administrator: {cmd}{np}", cmd=g["cmd"],
                                                    np=np), cmd=g["cmd"], nopasswd=g["nopasswd"]))
     return out
