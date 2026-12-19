@@ -115,9 +115,14 @@ if [ "${GRACE:-0}" = 1 ]; then
     check "con el gate de vuelta, niega otra vez" denied
     check "tras fijar tres veces sobre el mismo conjunto, «ids» no se acumula y se pudo fijar (G2)" \
         python3 "$DIR/rdonly_check.py"
-    check "sin motivo de «no fijado» en el estado" python3 -c "import json, sys
-b = json.load(open('/var/lib/arx/gate_state.json')).get('backend') or {}
-sys.exit(0 if b.get('pinned') and not b.get('pin_why') and not b.get('beat_why') else 1)"
+    # el estado del gate se reescribe como mucho una vez por minuto: se espera a que lo diga
+    check "el estado dice fijado, sin motivo de «no fijado» ni fallo del latido" python3 -c "import json, sys, time
+for _ in range(45):
+    b = json.load(open('/var/lib/arx/gate_state.json')).get('backend') or {}
+    if b.get('pinned') and not b.get('pin_why') and not b.get('beat_why'):
+        sys.exit(0)
+    time.sleep(2)
+print('   ', b); sys.exit(1)"
 fi
 
 # parar el gate con la ventana de una cuenta: lo fijado se va con él (el núcleo deja de negar al momento)
@@ -140,8 +145,10 @@ check "y niega" denied
 
 # 5. salidas legítimas
 if [ "$FINAL" = off ]; then
-    acct protect off; sleep 5
-    check "arx protect off: nada del gate queda fijado" [ "$(pins)" = 0 ]
+    acct protect off
+    # el gate ve la configuración nueva en su repaso (hasta 15 s) y quita el conjunto entero
+    for _ in $(seq 40); do [ "$(pins)" = 0 ] && break; sleep 1; done
+    check "arx protect off: nada del gate queda fijado ($(ls /sys/fs/bpf 2>/dev/null | tr '\n' ' '))" [ "$(pins)" = 0 ]
     check "y el gate vivo sigue negando (sin fijar, como en 0.1.2)" denied
     acct gate observe; sleep 20
     check "arx gate observe: deja de negar" runs
