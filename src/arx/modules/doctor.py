@@ -1073,48 +1073,13 @@ def check_dns_boot(c: dict) -> dict:
     return _check("dns_boot", OK, " · ".join(parts))
 
 
-def check_kernel_shield(c: dict) -> dict:
-    """H14 (campo rc3): lo que el gate cargó del escudo del núcleo y lo que no, con su porqué. `credexec` (las
-    credenciales falsificadas) no cargaba en ninguna máquina y nada lo decía aquí."""
-    from arx.modules import kguard, selfprotect
-    if kguard.settings(c["cfg"])["mode"] == "off":
-        return _check("kernel_shield", OK, tr("off in the configuration (kernel.guard)"))
-    st = selfprotect.ask_gate({"op": "status"}, timeout=1.5) or {}
-    if not st:
-        return _check("kernel_shield", OK, tr("the gate is not running: nothing to check here (see «service»)"))
-    if st.get("kcover") is None:
-        why = st.get("kcover_why") or tr("the gate did not say why")
-        return _check("kernel_shield", OK if not _bpf_lsm() else WARN, tr("the kernel cover is not active: {why}",
-                                                                            why=why),
-                      "" if not _bpf_lsm() else "sudo systemctl restart arx-gate")
-    missing = {str(k): str(v) for k, v in (st.get("kcover_missing") or {}).items()}
-    if st.get("lineage") is None and st.get("lineage_why"):
-        missing["lineage"] = str(st["lineage_why"])
-    n = len(st.get("kcover") or [])
-    if missing:
-        parts = "; ".join(f"{h} ({w[:100]})" for h, w in sorted(missing.items()))
-        return _check("kernel_shield", WARN, tr("{n} kernel program(s) loaded; not loaded: {parts}", n=n, parts=parts),
-                      tr("restart the gate so it loads them again:  sudo systemctl restart arx-gate"))
-    shields = [h for h in kguard.SHIELD_HOOKS if h in (st.get("kcover") or [])]
-    return _check("kernel_shield", OK, tr("{n} kernel program(s) loaded, shields included: {shields}", n=n,
-                                          shields=", ".join(shields) or "—"))
-
-
-def _bpf_lsm() -> bool:
-    from arx.modules import bpflsm
-    try:
-        return bool(bpflsm.available()[0])
-    except Exception:  # noqa: BLE001
-        return False
-
-
 CHECKS = (("version", check_version), ("service", check_service), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
-          ("tpm", check_tpm), ("dns_boot", check_dns_boot), ("kernel_shield", check_kernel_shield))
+          ("tpm", check_tpm), ("dns_boot", check_dns_boot))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

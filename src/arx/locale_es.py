@@ -9800,18 +9800,6 @@ ES = {
         "sabe si era un programa de inicio de sesión",
     "not verified against the signature yet (the guard does it in the background)":
         "aún sin verificar contra la firma (lo hace el guardián en segundo plano)",
-    "{n} kernel program(s) loaded, shields included: {shields}":
-        "{n} programa(s) en el núcleo, escudos incluidos: {shields}",
-    "the gate is not running: nothing to check here (see «service»)":
-        "el gate no está en marcha: aquí no hay nada que comprobar (ver «service»)",
-    "the gate did not say why":
-        "el gate no dijo por qué",
-    "the kernel cover is not active: {why}":
-        "la cobertura del núcleo no está activa: {why}",
-    "{n} kernel program(s) loaded; not loaded: {parts}":
-        "{n} programa(s) en el núcleo; sin cargar: {parts}",
-    "restart the gate so it loads them again:  sudo systemctl restart arx-gate":
-        "reinicia el gate para que los vuelva a cargar:  sudo systemctl restart arx-gate",
     "confined without outbound network: {what}. It keeps running; its network comes back by itself when the update "
     "passes the trust checks (if it fails them, you decide)":
         "confinado sin red saliente: {what}. Sigue funcionando; recupera la red solo cuando la actualización pasa las "

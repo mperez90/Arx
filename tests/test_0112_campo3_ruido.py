@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import cli, config  # noqa: E402
 from arx.i18n import tr  # noqa: E402
-from arx.modules import authsvc, doctor, logchain, recon, response, selfprotect, sensors, service, vaccines  # noqa: E402,E501
+from arx.modules import authsvc, logchain, recon, response, selfprotect, sensors, service, vaccines  # noqa: E402,E501
 
 
 class _Tmp(unittest.TestCase):
@@ -256,33 +256,6 @@ class TheGatesOwnCanary(unittest.TestCase):
         with mock.patch.object(kshield, "_own", lambda pid: False):
             self.assertEqual(kguard.findings([self.ev(own=True)]), [])
             self.assertEqual([f["kind"] for f in kguard.findings([self.ev()])], ["uid_elevation"])
-
-
-class DoctorKernelShield(unittest.TestCase):
-    def check(self, status, mode="enforce", lsm=True):
-        from arx.modules import kguard
-        with mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=None: status), \
-                mock.patch.object(kguard, "settings", lambda cfg: {"mode": mode, "strict": False}), \
-                mock.patch.object(doctor, "_bpf_lsm", lambda: lsm):
-            return doctor.check_kernel_shield({"cfg": {}})
-
-    def test_what_did_not_load_is_a_warning_with_its_reason(self):
-        c = self.check({"kcover": ["setuid", "memexec"], "kcover_missing": {
-            "credexec": "necesita los tracepoints del linaje"}, "lineage": ["exec", "exit", "fork"]})
-        self.assertEqual(c["status"], doctor.WARN)
-        self.assertIn("credexec (necesita los tracepoints del linaje)", c["detail"])
-        self.assertIn("systemctl restart arx-gate", c["fix"])
-
-    def test_everything_loaded(self):
-        c = self.check({"kcover": ["setuid", "credexec", "memexec"], "kcover_missing": {}, "lineage": ["exec"]})
-        self.assertEqual(c["status"], doctor.OK)
-        self.assertIn("credexec", c["detail"])
-
-    def test_off_or_without_gate(self):
-        self.assertEqual(self.check({}, mode="off")["status"], doctor.OK)
-        self.assertEqual(self.check(None)["status"], doctor.OK)
-        self.assertEqual(self.check({"kcover": None, "kcover_why": "x"})["status"], doctor.WARN)
-        self.assertEqual(self.check({"kcover": None, "kcover_why": "x"}, lsm=False)["status"], doctor.OK)
 
 
 class WritesWhileTheGateRestarts(_Tmp):
