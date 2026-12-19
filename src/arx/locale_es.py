@@ -8641,12 +8641,47 @@ ES = {
         'puede que otro programa tenga ese grupo NFLOG (¿ulogd?):  sudo ss -A netlink  ·  Arx lo reintenta solo; si sigue:  sudo systemctl restart arx',
     '{name} works again after failing {n} time(s)':
         '{name} vuelve a funcionar tras fallar {n} vez/veces',
-    '{name} failed {n} of its last {m} runs ({error}): what it watches is not seen until it works again':
-        '{name} falló {n} de sus últimas {m} vueltas ({error}): lo que vigila no se ve hasta que vuelva a funcionar',
+    '{name} failed {n} of its last {m} runs ({error}): Arx keeps retrying it, and what it watches is back in view as '
+    'soon as it works again':
+        '{name} falló {n} de sus últimas {m} vueltas ({error}): Arx lo sigue reintentando, y lo que vigila vuelve a verse '
+        'en cuanto funcione',
     "Arx's audit rules could not be loaded ({error}): Arx retries every {m} min, and once they load it also sees "
     "writes to identity files, canaries, denied reads and who wrote what":
         'no se pudieron cargar las reglas de audit de Arx ({error}): Arx lo reintenta cada {m} min, y en cuanto carguen '
         'también ve las escrituras en ficheros de identidad, los cebos, las lecturas negadas y quién escribió qué',
+    "the file holds changes Arx's gate does not recognize ({what}): nothing was written. If they are yours:  sudo arx "
+    "protect adopt  · if not:  sudo arx protect revert":
+        'el fichero tiene cambios que el gate de Arx no reconoce ({what}): no se escribió nada. Si son tuyos:  sudo arx '
+        'protect adopt  · si no:  sudo arx protect revert',
+    "Arx's gate did not answer, and these files only change with it: nothing was written. Try again in a moment (is "
+    "arx-gate running?)":
+        'el gate de Arx no contestó, y estos ficheros solo cambian con él: no se escribió nada. Prueba otra vez en un '
+        'momento (¿está en marcha arx-gate?)',
+    "the file changed while this command was working on it: nothing was written. Arx's gate has recorded it; try again":
+        'el fichero cambió mientras esta orden trabajaba con él: no se escribió nada. El gate de Arx lo ha anotado; '
+        'prueba otra vez',
+    "account {name} removed, but its remote devices were not ({ids}):  sudo arx remote remove <id>":
+        'cuenta {name} borrada, pero sus equipos de arx remote no ({ids}):  sudo arx remote remove <id>',
+    "put back what Arx's gate holds in the files that were changed by hand (an account with configure)":
+        'volver a lo que tiene el gate de Arx en los ficheros cambiados a mano (una cuenta con configure)',
+    "Nothing to put back: the gate is not checking the Arx accounts here.":
+        'Nada que reponer: aquí el gate no comprueba las cuentas de Arx.',
+    "Put back as self-protection holds it:":
+        'Se repone como lo tiene la autoprotección:',
+    "Put these back? [y/N] ":
+        '¿Reponerlo? [s/N] ',
+    "Nothing was put back.":
+        'No se repuso nada.',
+    "Put back, but the gate did not take: {what}":
+        'Repuesto, pero el gate no lo tomó: {what}',
+    "✓ Put back: what is on disk is again what self-protection holds.":
+        '✓ Repuesto: lo que hay en disco vuelve a ser lo que tiene la autoprotección.',
+    "authenticator secrets not taken by the gate: {v}":
+        'secretos del autenticador que el gate no tomó: {v}',
+    "{file}: as self-protection holds it":
+        '{file}: como lo tiene la autoprotección',
+    "accounts: {v}":
+        'cuentas: {v}',
     "auditctl hanging or failing leaves auditd without Arx's rules while everything else looks fine":
         'un auditctl colgado o que falla deja auditd sin las reglas de Arx mientras todo lo demás parece en orden',
     'a copy of {path} in /run/arx/overlay was not left there by Arx (only its memory-only state files go there): discarded without reading it':
@@ -9351,8 +9386,12 @@ ES = {
         'sin un canal de ecos firmado y fresco desde el {when} UTC: el uso de un cebo no llegaría a este servidor (relevo o autoridad caídos, un filtro de red, o alguien reteniendo el canal). Míralo:  sudo arx canaries echo',
     'canary echo key missing or changed: {n} bait(s) cannot open their echo':
         'falta o cambió la llave del eco de los canarios: {n} cebo(s) no pueden abrir su eco',
-    "canary.keys was deleted, replaced or no longer opens on this machine, or echoes arrive that it cannot open: a use of those baits would go unseen. If you did not do it, someone with root touched Arx's state. Plant new ones:  sudo arx canaries rotate --new-key":
-        'canary.keys se borró, se cambió o ya no abre en esta máquina, o llegan ecos que no puede abrir: el uso de esos cebos pasaría sin verse. Si no fuiste tú, alguien con root tocó el estado de Arx. Planta otros:  sudo arx canaries rotate --new-key',
+    "canary.keys was deleted, replaced or no longer opens on this machine, or echoes arrive that it cannot open: "
+    "plant new baits and their use is reported again. If you did not do it, someone with root touched Arx's state:  "
+    "sudo arx canaries rotate --new-key":
+        'canary.keys se borró, se cambió o ya no abre en esta máquina, o llegan ecos que no puede abrir: planta cebos '
+        'nuevos y su uso vuelve a avisarse. Si no fuiste tú, alguien con root tocó el estado de Arx:  '
+        'sudo arx canaries rotate --new-key',
     'relay flooded: {n} use(s) of {path} were not recorded':
         'relevo inundado: {n} uso(s) de {path} no se guardaron',
     "the first uses of a bait always arrive; these came after them, while someone was flooding the relay's limits. The bait is in use: treat it as an intrusion":

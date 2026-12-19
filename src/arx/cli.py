@@ -198,8 +198,12 @@ def cmd_config(args: argparse.Namespace) -> int:
 
 
 def cmd_account(args: argparse.Namespace) -> int:
-    from arx import accounts_cli
-    return accounts_cli.run(args)
+    from arx import accounts, accounts_cli
+    try:
+        return accounts_cli.run(args)
+    except accounts.BaseRefused as e:
+        print("⚠ " + str(e))
+        return 1
 
 
 def cmd_pause(args: argparse.Namespace) -> int:
@@ -282,8 +286,13 @@ def cmd_resume(_args: argparse.Namespace) -> int:
 
 
 def cmd_remote(args: argparse.Namespace) -> int:
+    from arx import accounts
     from arx.modules import remote
-    return remote.run(args)
+    try:
+        return remote.run(args)
+    except accounts.BaseRefused as e:
+        print("⚠ " + str(e))
+        return 1
 
 
 def cmd_notify(args: argparse.Namespace) -> int:
