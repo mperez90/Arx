@@ -549,24 +549,22 @@ check "D7b: tras cancelar en cualquier momento, Arx en marcha" cancels_ok
 # anota). Lo lanza una unidad sin dependencias por defecto y deja lo que ve en /var/lib (el disco raíz); /var/lib/arx va
 # en un sistema de ficheros propio, y lo que haya quedado escrito en el disco raíz bajo /var/lib/arx desde que empezó el
 # caso se mira con un montaje de / sin lo que lleva encima.
-#   · D9: entre shutdown.target y final.target, con /var/lib/arx aún montado (una unidad del lab lo retiene);
+#   · D9: entre shutdown.target y final.target, con /var/lib/arx aún montado (el propio caso trabaja dentro de él, y
+#     desmontarlo no puede);
 #   · D10: después de umount.target (/var/lib/arx ya desmontado): Arx vuelve, systemd lo monta antes y lo apartado se
 #     escribe en él;
 #   · D11: como D10, pero el montaje no puede volver: el gate no escribe nada en su lugar y lo dice; al volver el
 #     montaje, lo escribe todo.
-vsh "printf '[Unit]\nDescription=lab: retiene /var/lib/arx durante el apagado\nDefaultDependencies=no\nRequiresMountsFor=/var/lib/arx\nConflicts=umount.target\nBefore=umount.target\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\nExecStop=/bin/sleep 150\nTimeoutStopSec=200\n' \
-  > /etc/systemd/system/arxlab-keep.service; \
-  printf '[Unit]\nDescription=lab: retiene el apagado después de umount.target\nDefaultDependencies=no\nAfter=umount.target\nBefore=final.target\n[Service]\nType=oneshot\nExecStart=/bin/sleep 150\nTimeoutStartSec=200\n' \
+vsh "printf '[Unit]\nDescription=lab: retiene el apagado después de umount.target\nDefaultDependencies=no\nAfter=umount.target\nBefore=final.target\n[Service]\nType=oneshot\nExecStart=/bin/sleep 150\nTimeoutStartSec=200\n' \
   > /etc/systemd/system/arxlab-final.service; systemctl daemon-reload"
 latecancel() {   # $1: d9 | d10 | d11; $2: hasta qué destino se espera antes de cancelar; $3: segundos tras cancelar
   local f="/var/lib/arxlab-$1.txt" pre="" post=""
   within 60 v systemctl is-active -q arx || true
   sleep 20
-  case "$1" in
-    d9) v systemctl start arxlab-keep.service ;;
-    *) vsh "mkdir -p /etc/systemd/system/final.target.wants; \
-        ln -sf /etc/systemd/system/arxlab-final.service /etc/systemd/system/final.target.wants/; systemctl daemon-reload" ;;
-  esac
+  vsh "mkdir -p /etc/systemd/system/final.target.wants; \
+    ln -sf /etc/systemd/system/arxlab-final.service /etc/systemd/system/final.target.wants/; systemctl daemon-reload"
+  local here=/
+  [ "$1" = d9 ] && here=/var/lib/arx
   [ "$1" = d11 ] && { pre="mv /srv/arxlab/arxlib.img /srv/arxlab/arxlib.img.away"; \
     post="$(printf '%s\n' 'sleep 5' 'mv /srv/arxlab/arxlib.img.away /srv/arxlab/arxlib.img' \
       'systemctl start var-lib-arx.mount' 'sleep 15' 'systemctl start arx.service arx-dnsearly.service' 'sleep 20')"; }
@@ -578,6 +576,7 @@ rootside() { mkdir -p /mnt/arxlab-root && mount --bind / /mnt/arxlab-root && \
 mounted() { mountpoint -q /var/lib/arx && echo montado || echo desmontado; }
 P=\$(systemctl show -p MainPID --value arx); G=\$(systemctl show -p MainPID --value arx-gate); C0=\$(denied)
 touch /var/lib/arxlab-$1.start
+cd $here
 systemctl start --no-block reboot.target
 for i in \$(seq 240); do [ "\$(systemctl is-active $2)" = active ] && break; sleep 0.5; done
 AT="\$(systemctl is-active $2) \$(mounted)"
@@ -596,22 +595,23 @@ sync
 SH
   vsh "chmod 755 /var/lib/arxlab-$1.sh; rm -f $f; \
     systemd-run --unit=arxlab-$1 -p DefaultDependencies=no --collect /bin/sh /var/lib/arxlab-$1.sh" >/dev/null 2>&1
-  sleep $(( $3 + 120 ))
+  sleep $(( $3 + 170 ))
   limactl stop -f "$VM" >/dev/null 2>&1
   cp "$HOME/.lima/$VM/serialv.log" "$SERIAL_DIR/$1.log" 2>/dev/null
   limactl start "$VM" >/dev/null 2>&1
   within 180 running || true
   LATE9=$(vsh "cat $f 2>/dev/null" | tr '\n' ' ')
-  vsh "systemctl stop arxlab-keep.service >/dev/null 2>&1; rm -f /etc/systemd/system/final.target.wants/arxlab-final.service; \
-    systemctl daemon-reload" || true
+  vsh "rm -f /etc/systemd/system/final.target.wants/arxlab-final.service; systemctl daemon-reload" || true
 }
 # lo que deja cada caso: destino y montaje al cancelar; pid del guardián antes; arx, su pid, el vigía; el gate antes y
 # después; el sistema; shutdown.target; el montaje; lo nuevo en el disco raíz bajo /var/lib/arx; las negativas anotadas
 # antes y después; (D11: arx y lo nuevo en el disco raíz antes de devolver el montaje); avisos de montaje que no vuelve
 late_ok() {   # $1: cómo estaba /var/lib/arx al cancelar (montado | desmontado)
-  set -- $LATE9 "$1"
+  local want=$1
+  set -- $LATE9
+  [ "$#" -ge 17 ] || return 1
   local at=$1 mnt=$2 p0=$3 arx=$4 p1=$5 dns=$6 g0=$7 g1=$8 sys=$9 shut=${10} m=${11} root=${12} c0=${13} c1=${14}
-  [ "$at" = active ] && [ "$mnt" = "${18}" ] && [ "$arx" = active ] && [ "$p1" != 0 ] && [ "$p0" != "$p1" ] && \
+  [ "$at" = active ] && [ "$mnt" = "$want" ] && [ "$arx" = active ] && [ "$p1" != 0 ] && [ "$p0" != "$p1" ] && \
     [ "$dns" = active ] && [ "$g0" = "$g1" ] && echo "$sys" | grep -qE 'running|degraded' && [ "$shut" = inactive ] && \
     [ "$m" = montado ] && [ "$root" = 0 ] && [ "$c1" -gt "$c0" ]
 }
@@ -624,13 +624,13 @@ echo "  D10 (umount.target alcanzado, /var/lib/arx desmontado): $LATE9"
 check "D10: Arx vuelve con /var/lib/arx montado otra vez; lo apartado, en él; nada en el disco raíz" late_ok desmontado
 latecancel d11 umount.target 200
 echo "  D11 (como D10, y el montaje no vuelve hasta que el lab lo devuelve): $LATE9"
-d11_ok() { set -- $LATE9; [ "${2:-}" = desmontado ] && [ "${15:-}" != active ] && [ "${16:-x}" = 0 ] && \
+d11_ok() { set -- $LATE9; [ "$#" -ge 17 ] && [ "${2:-}" = desmontado ] && [ "${15:-}" != active ] && [ "${16:-x}" = 0 ] && \
            [ "${12:-x}" = 0 ] && [ "${11:-}" = montado ] && [ "${14:-0}" -gt "${13:-0}" ] && [ "${17:-0}" -ge 1 ] && \
            [ "${4:-}" = active ]; }
 check "D11: sin el montaje, nada en el disco raíz; al volver, lo apartado y el aviso, en él; Arx en marcha" d11_ok
 AWAY_TEXT="is not the directory of this boot (it was unmounted and has not come back)"
 check "D11: y el gate lo dice en el diario mientras tanto («${AWAY_TEXT}»)" grep -aq "$AWAY_TEXT" "$SERIAL_DIR/d11.log"
-vsh "rm -f /etc/systemd/system/arxlab-keep.service /etc/systemd/system/arxlab-final.service; systemctl daemon-reload"
+vsh "rm -f /etc/systemd/system/arxlab-final.service; systemctl daemon-reload"
 
 # D8: un apagado de verdad que tarda más de 5 min (una unidad tarda 400 s en pararse): a los 5 min el gate avisa y
 # arranca al guardián, que vigila sin retener lo que se va a desmontar: /var/log y /var/lib/arx se desmontan sin «busy»
