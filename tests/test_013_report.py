@@ -136,7 +136,8 @@ class Unpackaged(Base):
                 f.write("x")
             os.chmod(os.path.join(d, name), mode)
         os.symlink("/dev/shm/.k", os.path.join(d, "kworker"))
-        os.symlink(os.path.join(d, "ls"), os.path.join(d, "dir"))
+        # un enlace a un sitio que no escribe cualquiera: no cuenta (el temporal de la suite puede estar en /tmp)
+        os.symlink("/usr/bin/env", os.path.join(d, "dir"))
         pkgs = {os.path.join(d, "ls"): "coreutils", os.path.join(d, "dropper"): None}
         items, notes = report.unpackaged(self.owners, dirs=(d,), package_owners=lambda paths: {p: pkgs.get(p)
                                                                                                 for p in paths},
