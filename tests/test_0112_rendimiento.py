@@ -146,6 +146,97 @@ class OwnMemory(StateDir):
         self.assertTrue(any("se reinició solo 1 vez" in w for w in warn), warn)
 
 
+class GlibcAllocator(StateDir):
+    """Lo que crecía era sobre todo memoria ya liberada que glibc retenía (una arena por hilo, umbral dinámico de mmap):
+    dos arenas, umbrales fijos y malloc_trim cada 5 min; antes de reiniciar por memoria, primero se recorta."""
+
+    class FakeLibc:
+        def __init__(self):
+            self.opts, self.trims = [], 0
+
+        def mallopt(self, opt, val):
+            self.opts.append((opt, val))
+            return 1
+
+        def malloc_trim(self, pad):
+            self.trims += 1
+            return 1
+
+    def setUp(self):
+        super().setUp()
+        self.libc = self.FakeLibc()
+        saved = dict(vitals._malloc)
+        self.addCleanup(lambda: vitals._malloc.update(saved))
+        vitals._malloc.update(libc=self.libc, tuned=None, at=None, trims=0, released=0, last_released=0)
+
+    def test_two_arenas_and_fixed_thresholds(self):
+        self.assertTrue(vitals.tune_malloc())
+        self.assertEqual(dict(self.libc.opts), {vitals.M_ARENA_MAX: 2, vitals.M_MMAP_THRESHOLD: 128 * 1024,
+                                                vitals.M_TRIM_THRESHOLD: 128 * 1024})
+
+    def test_trim_every_five_minutes_and_what_it_gave_back(self):
+        rss = iter([300 * MB, 260 * MB, 260 * MB, 255 * MB])
+        with mock.patch.object(vitals, "_rss_anon", lambda: next(rss)):
+            self.assertEqual(vitals.trim_malloc(now=0.0), 40 * MB)
+            self.assertIsNone(vitals.trim_malloc(now=100.0))                 # aún no toca
+            self.assertEqual(vitals.trim_malloc(now=vitals.MALLOC_TRIM_S + 1), 5 * MB)
+        self.assertEqual(self.libc.trims, 2)
+        self.assertEqual(vitals.malloc_status()["released"], 45 * MB)
+
+    def test_without_glibc_nothing(self):
+        vitals._malloc["libc"] = False
+        self.assertFalse(vitals.tune_malloc())
+        self.assertIsNone(vitals.trim_malloc(force=True))
+
+    def test_a_trim_that_is_enough_avoids_the_restart(self):
+        high = self.cgroup(360 * MB, name="high")
+        low = self.cgroup(200 * MB, name="low")
+        m = vitals.own_memory(high)
+        m["cgroup"] = low                                                     # tras recortar, se relee: 200 MB
+        rss = iter([360 * MB, 200 * MB])                                       # el recorte devolvió 160 MB
+        with mock.patch.object(vitals, "_rss_anon", lambda: next(rss)):
+            self.assertIsNone(vitals.check_memory(m, now=1000.0, uptime=3600.0))
+        self.assertEqual(self.libc.trims, 1)
+        self.assertEqual(vitals.memory_status()["level"], "ok")
+
+
+class ForgetWhatExpired(unittest.TestCase):
+    """Tablas con plazo que solo se podaban al llegar al tope: tras una ráfaga de exec se quedaban llenas para siempre."""
+
+    def test_exec_identities_shells_and_rejected(self):
+        from arx.modules import execfanwatch as fw
+        for table in (fw._identities, fw._shells, fw._rejected):
+            saved = list(table.items())
+            self.addCleanup(lambda t=table, s=saved: (t.clear(), t.update(s)))
+            table.clear()
+        for pid in range(1000):
+            fw._identities[pid] = (0.0, {})
+            fw._shells[pid] = (0.0, "sh", 1, 1, 0)
+        fw._expire(fw._identities, fw.IDENTITY_TTL_S, now=100.0)
+        fw._expire(fw._shells, fw.SHELL_TTL_S, now=100.0)
+        self.assertEqual((len(fw._identities), len(fw._shells)), (0, 0))
+        fw._rejected.update({1: 99.0, 2: 99.5})
+        fw._expire(fw._rejected, fw.REJECTED_TTL_S, now=100.0, stamp=lambda v: v)
+        self.assertEqual(list(fw._rejected), [1, 2])                            # aún valen
+
+    def test_flow_exec_tables(self):
+        from arx.modules import flowwatch
+        import collections
+        t = collections.OrderedDict((pid, 0.0) for pid in range(1000))
+        flowwatch._seen(t, 5000, flowwatch.REEXEC_S + 1.0)
+        self.assertEqual(list(t), [5000])
+
+    def test_probe_inodes_go_after_the_grace(self):
+        from arx.modules import rootcheck
+        rootcheck._probe_inodes.update(range(65000))
+        self.addCleanup(rootcheck._probe_inodes.clear)
+        rootcheck._probe.update(active=False, until=1000.0)
+        rootcheck.forget_probes(now=999.0)
+        self.assertEqual(len(rootcheck._probe_inodes), 65000)                  # dentro de la gracia, siguen
+        rootcheck.forget_probes(now=1001.0)
+        self.assertEqual(len(rootcheck._probe_inodes), 0)
+
+
 class OrderlyRestart(StateDir):
     def test_records_marks_notifies_saves_and_exits(self):
         records, sent, exits = [], [], []

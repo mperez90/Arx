@@ -2857,6 +2857,7 @@ def _memwatch_start(cfg: dict) -> bool:
         while True:
             time.sleep(vitals.MEM_CHECK_S)
             try:
+                vitals.trim_malloc()   # cada 5 min, lo que glibc retiene libre vuelve al sistema
                 act = vitals.check_memory()
             except Exception as _err:  # noqa: BLE001 - un fallo al leer el cgroup no tumba nada
                 vitals.swallowed("guard._memwatch_start.loop", _err)
@@ -2980,6 +2981,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         verbose: bool = False) -> int:
     if hasattr(sys.stdout, "reconfigure"):  # bajo systemd, sin esto el journal queda vacío
         sys.stdout.reconfigure(line_buffering=True)
+    if not once and hangguard.in_service():   # campo 0.1.2rc3 (H1): el asignador, antes de que arranque ningún hilo
+        _quietly(vitals.tune_malloc, False)
     cfg = config.load_config()
     if not cfg:
         print(tr("Arx is not configured. Run:  arx setup"))

@@ -812,6 +812,13 @@ _shell_noted: "collections.OrderedDict[int, float]" = collections.OrderedDict() 
 def _seen(table: "collections.OrderedDict[int, float]", pid: int, mono: float) -> float | None:
     prev = table.pop(pid, None)
     table[pid] = mono
+    # campo 0.1.2rc3 (H1): lo de hace más de REEXEC_S ya no cuenta (quien lo lee lo compara con REEXEC_S): se olvida, no
+    # solo al llegar al tope; tras una ráfaga de exec la tabla se quedaba con EXECS_SEEN_MAX entradas para siempre
+    while table:
+        first = next(iter(table.values()))
+        if mono - first <= REEXEC_S:
+            break
+        table.popitem(last=False)
     while len(table) > EXECS_SEEN_MAX:
         table.popitem(last=False)
     return prev

@@ -551,6 +551,14 @@ def own_probe(inode: int, now: float | None = None) -> bool:
     return inode in _probe_inodes and (_probe["active"] or now < _probe["until"])
 
 
+def forget_probes(now: float | None = None) -> None:
+    """Campo 0.1.2rc3 (H1): pasada la gracia, los inodos de prueba no sirven a nadie (own_probe ya no los cree). Eran
+    unos 65.500 enteros, ~4 MB, que se quedaban hasta la pasada profunda siguiente."""
+    now = time.time() if now is None else now
+    if _probe_inodes and not _probe["active"] and now >= _probe["until"]:
+        _probe_inodes.clear()
+
+
 def _busy(proto: str, port: int) -> bool:
     """¿Ocupado? Un bind de prueba en todas las direcciones (v6 con v4), con SO_REUSEADDR: lo que esté en TIME_WAIT
     no cuenta; un oyente o un socket conectado con ese puerto local, sí."""
@@ -1041,6 +1049,7 @@ def check_files(dirs=None, raw_fn=None, list_fn=os.listdir, pause: float = 0.5) 
 def sweep(now: float | None = None, force: str | None = None) -> list[dict]:
     """Lo que toca en este barrido. `force`: light/medium/deep (arx triage y las pruebas)."""
     from arx.modules.selfprofile import section
+    forget_probes()
     now = time.monotonic() if now is None else now
     with section("rootcheck.taint"):
         out = check_taint()

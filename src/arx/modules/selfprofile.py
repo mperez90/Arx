@@ -434,6 +434,32 @@ def _mem_line(t0: float) -> str:
             f"  traced {traced >> 10} MiB  threads {st.get('Threads', 0)}{cg}")
 
 
+def _mallinfo() -> dict | None:
+    """Lo que glibc tiene en sus arenas (mallinfo2, glibc ≥ 2.33): reservado, en uso, libre y en mmap."""
+    import ctypes
+    from arx.modules import vitals
+    lib = vitals._glibc()
+    if lib is None or not hasattr(lib, "mallinfo2"):
+        return None
+
+    class _MI(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_size_t) for n in ("arena", "ordblks", "smblks", "hblks", "hblkhd", "usmblks",
+                                                     "fsmblks", "uordblks", "fordblks", "keepcost")]
+    try:
+        lib.mallinfo2.restype = _MI
+        mi = lib.mallinfo2()
+    except (OSError, AttributeError, ctypes.ArgumentError):
+        return None
+    return {"heap": mi.arena, "in_use": mi.uordblks, "free": mi.fordblks, "mmapped": mi.hblkhd}
+
+
+def _mallinfo_line(mi: dict | None) -> str:
+    if not mi:
+        return "  glibc: sin mallinfo2"
+    return (f"  glibc: arenas {mi['heap'] >> 20} MiB (en uso {mi['in_use'] >> 20} MiB, libre {mi['free'] >> 20} MiB)"
+            f" · mmap {mi['mmapped'] >> 20} MiB")
+
+
 def measure_memory(seconds: int, frames: int = MEMORY_FRAMES, step_s: float = 60.0) -> str:
     """Mide `seconds` y devuelve el informe de qué memoria creció."""
     import gc
@@ -454,9 +480,14 @@ def measure_memory(seconds: int, frames: int = MEMORY_FRAMES, step_s: float = 60
         types1, snap1 = _type_counts(), tracemalloc.take_snapshot()
         names = collections.Counter(t.name.rstrip("0123456789-_") or t.name for t in threading.enumerate())
         garbage = len(gc.garbage)
+        overhead = tracemalloc.get_tracemalloc_memory()
     finally:
         if started:
             tracemalloc.stop()
+    from arx.modules import vitals
+    mi_before = _mallinfo()
+    released = vitals.trim_malloc(force=True)
+    mi_after = _mallinfo()
     flt = (tracemalloc.Filter(False, tracemalloc.__file__), tracemalloc.Filter(False, __file__))
     snap0, snap1 = snap0.filter_traces(flt), snap1.filter_traces(flt)
     by_line = snap1.compare_to(snap0, "lineno")
@@ -464,7 +495,10 @@ def measure_memory(seconds: int, frames: int = MEMORY_FRAMES, step_s: float = 60
     grew = sum(d.size_diff for d in by_line)
     lines = [f"Arx · memoria durante {seconds} s (tracemalloc, {frames} marcos{'' if started else ', ya encendido'})",
              f"  crecimiento trazado: {grew / 1048576:+.2f} MiB en {sum(d.count_diff for d in by_line):+d} bloques"
-             f" · gc.garbage {garbage}", "", "Memoria a cada paso:", *curve, "",
+             f" · gc.garbage {garbage} · lo que costó tracemalloc: {overhead >> 20} MiB",
+             _mallinfo_line(mi_before),
+             f"  malloc_trim al acabar: {(released or 0) >> 20} MiB devueltos al sistema", _mallinfo_line(mi_after),
+             "", "Memoria a cada paso:", *curve, "",
              f"Lo que más creció, por línea (top {MEMORY_TOP}):"]
     for d in by_line[:MEMORY_TOP]:
         fr = d.traceback[0]

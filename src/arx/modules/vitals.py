@@ -23,6 +23,11 @@ la cuenta y se dice, una vez por episodio:
     memory.events y la presión de memoria). Cerca del tope, `own_memory` (medio); en el tope o ahogándose, se
     reinicia él mismo de forma ordenada (lo que guarda al parar, guardado; aviso a los canales) antes de que el núcleo
     lo frene: con MemoryHigh y sin swap, el núcleo vacía sus páginas de código y los avisos tardaban minutos.
+  · el asignador de glibc (campo 0.1.2rc3, H1): medido en el lab, la mayor parte de lo que crecía no eran objetos
+    de Python vivos sino memoria ya liberada que glibc retenía, repartida en una arena por hilo (25 hilos: diez arenas
+    con 2-21 MB cada una) y en el montón tras los picos de lectura (índices de apt, JSON del estado). `tune_malloc`
+    deja dos arenas y un umbral fijo para mmap (lo grande vuelve al sistema al liberarlo); `trim_malloc` devuelve
+    cada 5 min las páginas libres (malloc_trim).
 
 Todo vive en memoria (con el disco lleno también funciona) y sale a `watch.json` para `arx doctor` y `arx status`. Un
 episodio lleva su fecha en la huella: el siguiente vuelve a avisar, el mismo no se repite aunque `findings.json` no se
@@ -30,9 +35,11 @@ pueda escribir.
 """
 from __future__ import annotations
 
+import ctypes
 import errno
 import itertools
 import os
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -688,6 +695,87 @@ def own_memory(cg: str | None = None) -> dict:
     return out
 
 
+# ── glibc: arenas, umbral de mmap y malloc_trim ──────────────────────────────
+M_TRIM_THRESHOLD, M_MMAP_THRESHOLD, M_ARENA_MAX = -1, -3, -8   # malloc.h de glibc
+MALLOC_ARENAS = 2                # el principal y uno para los hilos (con el GIL apenas compiten por él)
+MALLOC_MMAP_BYTES = 128 * 1024   # fijo: desactiva el umbral dinámico, que dejaba los búferes grandes en el montón
+MALLOC_TRIM_S = 300.0
+_malloc: dict = {"libc": None, "tuned": None, "at": None, "trims": 0, "released": 0, "last_released": 0}
+
+
+def _glibc():
+    """La libc del proceso si es glibc (mallopt, malloc_trim); None en otra (musl) o fuera de Linux."""
+    if _malloc["libc"] is None:
+        lib = False
+        if sys.platform.startswith("linux"):
+            try:
+                h = ctypes.CDLL(None, use_errno=True)
+                h.gnu_get_libc_version.restype = ctypes.c_char_p
+                h.gnu_get_libc_version()
+                h.mallopt.argtypes, h.mallopt.restype = [ctypes.c_int, ctypes.c_int], ctypes.c_int
+                h.malloc_trim.argtypes, h.malloc_trim.restype = [ctypes.c_size_t], ctypes.c_int
+                lib = h
+            except (OSError, AttributeError):
+                lib = False
+        _malloc["libc"] = lib
+    return _malloc["libc"] or None
+
+
+def tune_malloc() -> bool:
+    """Al arrancar el guardián, antes de sus hilos: dos arenas y umbrales fijos de mmap y de recorte."""
+    lib = _glibc()
+    if lib is None:
+        _malloc["tuned"] = False
+        return False
+    ok = True
+    for opt, val in ((M_ARENA_MAX, MALLOC_ARENAS), (M_MMAP_THRESHOLD, MALLOC_MMAP_BYTES),
+                     (M_TRIM_THRESHOLD, MALLOC_MMAP_BYTES)):
+        try:
+            ok = lib.mallopt(opt, val) == 1 and ok
+        except (OSError, ctypes.ArgumentError):
+            ok = False
+    _malloc["tuned"] = ok
+    return ok
+
+
+def _rss_anon() -> int | None:
+    try:
+        with open("/proc/self/status", encoding="ascii", errors="replace") as f:
+            for line in f:
+                if line.startswith("RssAnon:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def trim_malloc(now: float | None = None, force: bool = False) -> int | None:
+    """malloc_trim(0) cada MALLOC_TRIM_S (o ya, con `force`): las páginas libres de todas las arenas vuelven al
+    sistema. Devuelve los bytes de memoria anónima que bajó (None si no tocaba o no hay glibc)."""
+    lib = _glibc()
+    now = time.monotonic() if now is None else now
+    if lib is None or (not force and _malloc["at"] is not None and now - _malloc["at"] < MALLOC_TRIM_S):
+        return None
+    _malloc["at"] = now
+    before = _rss_anon()
+    try:
+        lib.malloc_trim(0)
+    except (OSError, ctypes.ArgumentError):
+        return None
+    after = _rss_anon()
+    released = max(0, before - after) if before is not None and after is not None else 0
+    with _lock:
+        _malloc["trims"] += 1
+        _malloc["released"] += released
+        _malloc["last_released"] = released
+    return released
+
+
+def malloc_status() -> dict:
+    with _lock:
+        return {k: _malloc[k] for k in ("tuned", "trims", "released", "last_released")}
+
+
 # Medido en el señuelo (rc3, 40 h): memoria anónima de 416 MB con memory.high en 384 MB, «full» del 85 %, 8 millones
 # de eventos de tope, detección SSH de 232 s y `arx status` diciendo «bien». Los umbrales son fracciones del tope
 # efectivo (el menor de memory.high y memory.max) y de la presión «full» (todas las tareas del cgroup esperando).
@@ -805,6 +893,13 @@ def check_memory(m: dict | None = None, now: float | None = None, uptime: float 
                 "fp_key": f"own_memory|{_episode(now)}"})
     if level != "restart":
         return None
+    if trim_malloc(force=True):   # lo que glibc retenía, devuelto: si con eso basta, no hace falta reiniciar
+        m = own_memory(m.get("cgroup")) if m.get("cgroup") else m
+        level, reason = memory_level(m)
+        with _lock:
+            _mem.update(reading=m, level=level, reason=reason)
+        if level != "restart":
+            return None
     hist = _history(now)
     if uptime < MEM_MIN_UPTIME_S:
         with _lock:
@@ -827,7 +922,7 @@ def memory_status() -> dict:
     m.pop("cgroup", None)
     hist = _history(time.time())
     return {**m, "cap": memory_limit(m), "level": level, "reason": reason, "held": held,
-            "restarts_6h": len(hist), "last_restart": _iso(max(hist)) if hist else None}
+            "restarts_6h": len(hist), "last_restart": _iso(max(hist)) if hist else None, "malloc": malloc_status()}
 
 
 def memory_problems(m: dict | None) -> tuple[list[str], list[str]]:

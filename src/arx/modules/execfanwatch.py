@@ -90,6 +90,17 @@ PROGRESS_WAIT_S = 0.02
 _command_re: list = [None]
 
 
+def _expire(table: collections.OrderedDict, ttl: float, now: float, stamp=lambda v: v[0]) -> None:
+    """Campo 0.1.2rc3 (H1): lo que ya no vale (más viejo que su plazo) se olvida, no solo al llegar al tope. En orden de
+    llegada, lo caducado está al principio. Antes estas tablas se quedaban llenas (miles de entradas) para siempre
+    tras cualquier ráfaga de exec."""
+    while table:
+        v = next(iter(table.values()))
+        if now - stamp(v) <= ttl:
+            break
+        table.popitem(last=False)
+
+
 def parse(data: bytes) -> list[tuple[int, int, int]]:
     """(máscara, fd, pid) de cada evento de un bloque leído de fanotify."""
     out, off = [], 0
@@ -185,7 +196,10 @@ def _snapshot(efd: int, pid: int, root: str) -> dict | None:
     match = _service_match(cg)
     if not match:
         if cg:  # leído y no es de un servicio: netlink no tiene que esperar un aviso que nunca se guardará
-            _rejected[pid] = time.monotonic()
+            now = time.monotonic()
+            _rejected.pop(pid, None)
+            _rejected[pid] = now
+            _expire(_rejected, REJECTED_TTL_S, now, stamp=lambda v: v)
             if len(_rejected) > REJECTED_MAX:
                 _rejected.popitem(last=False)
         return None
@@ -209,7 +223,9 @@ def _snapshot(efd: int, pid: int, root: str) -> dict | None:
         "_captured_ns": time.monotonic_ns(), "_root": root,
     }
     _identities.pop(pid, None)
-    _identities[pid] = (time.monotonic(), {k: v for k, v in ev.items() if k not in ("exe", "_captured_ns")})
+    now = time.monotonic()
+    _identities[pid] = (now, {k: v for k, v in ev.items() if k not in ("exe", "_captured_ns")})
+    _expire(_identities, IDENTITY_TTL_S, now)
     while len(_identities) > IDENTITY_MAX:
         _identities.popitem(last=False)
     return ev
@@ -478,6 +494,7 @@ def _note_shell(efd: int, pid: int) -> None:
     with _lock:
         _shells.pop(pid, None)
         _shells[pid] = rec
+        _expire(_shells, SHELL_TTL_S, rec[0])
         while len(_shells) > SHELLS_MAX:
             _shells.popitem(last=False)
 
