@@ -1338,7 +1338,7 @@ def gate_silent() -> bool:
 ANNOUNCE_RETRY_S = (0.5, 1.0, 2.0)   # el guardián recién arrancado: lo que el gate puede tardar en reconocerlo
 
 
-def announce(file: str, targets=None, sha256: str | None = None) -> dict | None:
+def announce(file: str, targets=None, sha256=None) -> dict | None:
     """Le dice al gate que este proceso, con el pase que tiene, acaba de cambiar ese fichero (y, en cuentas, cuáles):
     el gate lo adopta si quien tiene el pase puede hacer ese cambio. Sin gate con cuentas, nada.
 
@@ -1350,7 +1350,18 @@ def announce(file: str, targets=None, sha256: str | None = None) -> dict | None:
     req = {"op": "wrote", "file": file, "grant": _GATE["grant"]}
     if targets is not None:
         req["targets"] = sorted({str(t) for t in targets})
-    if file != "accounts":
+    if file == "accounts":
+        # G1: las huellas de accounts.json y secrets.json que este proceso escribió; el gate solo adopta esos bytes, y
+        # de un fichero que no declara no toma nada
+        if not isinstance(sha256, dict):
+            sha256 = {}
+            for name, path in (("accounts", _path()), ("secrets", config.secrets_path())):
+                if config.changed_since_written(path):
+                    return {"ok": False, "why": "changed"}   # otro lo cambió tras escribirlo: nada que anunciar
+                if (h := config.written_sha256(path)) is not None:
+                    sha256[name] = h
+        req["sha256"] = {k: v for k, v in sha256.items() if k in ("accounts", "secrets") and isinstance(v, str)}
+    else:
         # revisión global (M2): la huella de lo que este proceso escribió (config.write_json la recuerda); el gate solo
         # lo adopta si el fichero sigue siendo eso
         if sha256 is None:
@@ -1908,7 +1919,8 @@ def _photo_of(a: dict) -> dict:
     return out
 
 
-def snapshot(held: dict | None = None, prefer_held: bool = False) -> dict:
+def snapshot(held: dict | None = None, prefer_held: bool = False, data: dict | None = None,
+             secrets_data: dict | None = None, photos: dict | None = None, doc: dict | None = None) -> dict:
     """Lo que el gate guarda al arrancar: claves (hash), roles, permisos, llaves públicas, semillas e invitaciones
     (hash), los secretos TOTP y lo que decide la sucesión y los canales. Un root que edite después accounts.json no abre
     nada con eso: el gate solo adopta lo que cambia quien tiene autoridad para cambiarlo (`adopt`).
@@ -1917,18 +1929,27 @@ def snapshot(held: dict | None = None, prefer_held: bool = False) -> dict:
     secrets.json solo está lo nuevo (un alta, una recuperación) hasta que el guardián lo quita al ver que el gate lo
     tiene. `held`: los que tiene el gate. Un secreto que ya no está en el disco es el que tiene el gate (no un cambio);
     uno que está y es distinto, sí es un cambio, y lo adopta quien puede (`adopt`). Al arrancar el gate
-    (`prefer_held`), manda lo suyo: reescribir secrets.json y reiniciar el gate no cambia un secreto."""
-    d = load()
-    sec = config.load_secrets().get("accounts_totp") or {}
+    (`prefer_held`), manda lo suyo: reescribir secrets.json y reiniciar el gate no cambia un secreto.
+
+    G1: `data` y `secrets_data`, lo ya leído (los bytes cuya huella comprobó el gate) en vez de leer los ficheros;
+    `photos` y `doc`, las cuentas tal como las tiene el gate (de un accounts.json que el anuncio no declara)."""
+    if photos is None:
+        d = load() if data is None else (data if isinstance(data, dict) else {})
+        d.setdefault("accounts", {})
+    else:
+        d = {"accounts": {}}
+    sec = ((config.load_secrets() if secrets_data is None else secrets_data) or {}).get("accounts_totp") or {}
     held = held if isinstance(held, dict) else {}
-    accts = {n: _photo_of(a) for n, a in d["accounts"].items() if isinstance(a, dict)}
+    accts = dict(photos) if photos is not None else \
+        {n: _photo_of(a) for n, a in d["accounts"].items() if isinstance(a, dict)}
     secrets = {}
     for n in accts:
         disk, mine = sec.get(n), held.get(n)
         pick = (mine or disk) if prefer_held else (disk or mine)
         if isinstance(pick, str) and pick:
             secrets[n] = pick
-    return {"accounts": accts, "secrets": secrets, "doc": {k: d.get(k) for k in DOC_FIELDS if d.get(k)}}
+    return {"accounts": accts, "secrets": secrets,
+            "doc": dict(doc or {}) if photos is not None else {k: d.get(k) for k in DOC_FIELDS if d.get(k)}}
 
 
 def snapshot_print(snap: dict | None) -> str | None:
