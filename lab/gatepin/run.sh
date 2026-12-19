@@ -97,12 +97,14 @@ check "y sigue negando" denied
 # 4. el gate no vuelve: el latido se apaga y deja de negar solo
 if [ "${GRACE:-0}" = 1 ]; then
     acct protect unlock
-    systemctl mask --runtime arx-gate >/dev/null 2>&1
-    G=$(gpid); kill -9 "$G"; sleep 5
-    check "gate enmascarado y muerto ($(systemctl is-active arx-gate)): el núcleo sigue negando" denied
+    G=$(gpid); kill -9 "$G"
+    # que no vuelva: enmascarada, y la vuelta que systemd ya tenía programada, cancelada (sigue siendo una muerte:
+    # el gate no pasó por ninguna salida)
+    systemctl mask --runtime arx-gate >/dev/null 2>&1; systemctl stop arx-gate >/dev/null 2>&1; sleep 3
+    check "gate muerto y sin volver ($(systemctl is-active arx-gate)): el núcleo sigue negando" denied
     sleep 300
     for _ in $(seq 30); do runs && break; sleep 2; done
-    check "pasado el plazo del latido sin gate, deja de negar solo" runs
+    check "pasado el plazo del latido sin gate ($(systemctl is-active arx-gate)), deja de negar solo" runs
     systemctl unmask --runtime arx-gate >/dev/null 2>&1; systemctl start arx-gate
     for _ in $(seq 60); do systemctl is-active -q arx-gate && break; sleep 1; done
     sleep 25
