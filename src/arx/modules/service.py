@@ -85,9 +85,9 @@ def unit_text(exec_start: str, enforce: bool = False) -> str:
 Description=Arx - autonomous defensive agent
 After=network-online.target
 Wants=network-online.target
-# Its state and log directories, mounted before it starts (also when the gate brings it back after a cancelled shutdown
-# that unmounted them).
-RequiresMountsFor=/var/lib/arx /var/log/arx
+# After the mounts of its state and log directories, when they have their own (only order: a mount that fails does not
+# keep it from starting; then it waits for them and says so, and the gate asks systemd to mount them again).
+After=var.mount var-lib.mount var-lib-arx.mount var-log.mount var-log-arx.mount
 StartLimitIntervalSec=600
 StartLimitBurst=10
 # every failure runs this, including a scheduled restart: arx-down records the real systemd state

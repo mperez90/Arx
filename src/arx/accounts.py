@@ -1514,6 +1514,11 @@ def _gate_why(name: str, channel: str, r: dict | None) -> str:
     if why == "challenge":
         return tr("that signature is for another challenge or another action, or it came too late: run the command "
                   "again and sign the new challenge")
+    if why == "shutting_down":
+        return tr("a shutdown is in progress: Arx's gate takes codes again when it ends or is cancelled")
+    if why == "disk_away":
+        return tr("Arx's state directory is not mounted: Arx's gate takes codes again as soon as it is mounted (for "
+                  "example:  sudo mount -a)")
     return tr("wrong security key or code")
 
 

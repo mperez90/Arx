@@ -33,6 +33,7 @@ import collections
 import errno
 import hashlib
 import hmac
+import itertools
 import json
 import os
 import secrets
@@ -874,6 +875,7 @@ _rest_spool = config.RestSpool("rest-incidents.jsonl")
 _spooled: dict = {"on": False, "looked": False, "seq": 0, "keys": {}, "reps": {}}
 _SPOOL_RUN = os.urandom(4).hex()   # las líneas de este proceso (las de un arranque anterior no llevan sus repeticiones)
 SPOOL_KEYS_MAX = 4096
+_arrival = itertools.count(1)       # el orden de llegada, en la cola y en /run (dos con la misma hora no se cruzan)
 _SEV_ORDER = {"info": 0, "low": 1, "med": 2, "medium": 2, "high": 3, "crit": 4}
 
 
@@ -946,7 +948,7 @@ def _enqueue(entry: dict) -> None:
             del _queue[low]
             _qindex.pop(gone["key"], None)
             _queue_dropped[0] += gone["n"]
-        item = {"when": now, "entry": dict(entry), "n": 1, "last": now, "key": key}
+        item = {"when": now, "entry": dict(entry), "n": 1, "last": now, "key": key, "seq": next(_arrival)}
         _queue.append(item)
         _qindex[key] = item
 
@@ -963,7 +965,7 @@ def _spool_one(entry: dict, key, now: float) -> bool:
         return True
     sp["seq"] += 1
     sid = f"{_SPOOL_RUN}-{sp['seq']}"
-    if not _rest_spool.add({"id": sid, "when": now, "entry": entry}):
+    if not _rest_spool.add({"id": sid, "when": now, "seq": next(_arrival), "run": _SPOOL_RUN, "entry": entry}):
         return False
     sp["on"] = True
     if key in sp["keys"] or len(sp["keys"]) < SPOOL_KEYS_MAX:
@@ -974,22 +976,22 @@ def _spool_one(entry: dict, key, now: float) -> bool:
 
 def spill_queue() -> int:
     """El disco sigue en reposo sin fecha de vuelta (los directorios de Arx no han vuelto a montarse): la cola pasa a
-    /run/arx, delante de lo que ya esté ahí, con sus repeticiones, y lo que se repita después se sigue agrupando con
-    ella. Devuelve cuántas líneas."""
+    /run/arx, si aún no hay nada ahí y cabe en su tope, con sus repeticiones, y lo que se repita después se sigue
+    agrupando con ella. Devuelve cuántas líneas."""
     with _queue_lock:
-        if not _queue or not config.disk_resting():
-            return 0
+        if not _queue or not config.disk_resting() or _spooled["on"]:
+            return 0                    # lo que ya va a /run es más nuevo que la cola: la cola se queda donde está
         recs, keys = [], []
         for item in _queue:
             _spooled["seq"] += 1
             sid = f"{_SPOOL_RUN}-{_spooled['seq']}"
-            rec = {"id": sid, "when": item["when"], "entry": item["entry"]}
+            rec = {"id": sid, "when": item["when"], "seq": item.get("seq", 0), "run": _SPOOL_RUN, "entry": item["entry"]}
             if item["n"] > 1:
                 rec["rep"] = [item["n"] - 1, item["last"]]
             recs.append(rec)
             keys.append((item["key"], sid, item["last"], _rank(item["entry"])))
-        if not _rest_spool.give_back(recs):
-            return 0
+        if not _rest_spool.give_back(recs, cap=True):
+            return 0                    # no cabe en su tope: la cola decide y cuenta lo que no cabe, como siempre
         _queue.clear()
         _qindex.clear()
         _spooled["on"] = True
@@ -1048,90 +1050,96 @@ def _flush(path: Path) -> int:
             _queue_dropped[0] -= dropped
         written_n += 1
     serious = False
+    # lo apartado en /run/arx (con el disco en reposo) y la cola, en el orden en que llegaron; el fichero de /run se
+    # deja solo con lo que aún no se pudo escribir
+    spool: list = []
+    use_spool = _spooled["on"] and not config.disk_resting()
+    if use_spool:
+        with _queue_lock:
+            reps = _spooled["reps"]
+            _spooled.update(on=False, keys={}, reps={})
+        spool = [x for x in _rest_spool.peek() if isinstance(x, dict) and isinstance(x.get("entry"), dict)]
+        for x in spool:
+            r = reps.get(x.get("id"))
+            if r and r[0]:
+                had = x.get("rep") if isinstance(x.get("rep"), list) else [0, r[1]]
+                x["rep"] = [int(had[0] or 0) + r[0], r[1]]
+    j = 0
     while True:
         with _queue_lock:
-            if not _queue:
-                break
-            item = _queue[0]
-        e = item["entry"]
-        line = {**e, "late": True, "late_s": int(max(0, time.time() - item["when"]))}
-        if item["n"] > 1:
-            line.update(repeats=item["n"],
-                        last_at=datetime.fromtimestamp(item["last"], timezone.utc).isoformat(timespec="seconds"))
-        try:
-            append(path, line)
-        except config.LockTimeout:
+            item = _queue[0] if _queue else None
+        x = spool[j] if j < len(spool) else None
+        if item is None and x is None:
             break
-        except OSError as err:
-            if config.note_unwritable(path, err):
-                break
-            if not _unsealed_or_stop(path, line, err):
-                break
-        except Exception as err:  # noqa: BLE001 - R8: un fallo de la cadena no deja la cola atascada para siempre
-            if not _unsealed_or_stop(path, line, err):
-                break
-        with _queue_lock:
-            if _queue and _queue[0] is item:
-                _queue.popleft()
-                _qindex.pop(item["key"], None)
+        from_spool = x is not None and (item is None or _spool_seq(x) <= item.get("seq", 0))
+        if from_spool:
+            e, line = x["entry"], _spool_line(x)
+        else:
+            e = item["entry"]
+            line = {**e, "late": True, "late_s": int(max(0, time.time() - item["when"]))}
+            if item["n"] > 1:
+                line.update(repeats=item["n"],
+                            last_at=datetime.fromtimestamp(item["last"], timezone.utc).isoformat(timespec="seconds"))
+        if not _append_late(path, line):
+            break
+        if from_spool:
+            j += 1
+        else:
+            with _queue_lock:
+                if _queue and _queue[0] is item:
+                    _queue.popleft()
+                    _qindex.pop(item["key"], None)
         written_n += 1
         serious = serious or _rank(e) >= _SEV_ORDER["high"]
-    if not _queue and _spooled["on"] and not config.disk_resting():
-        n, grave = _flush_spool(path)
-        written_n += n
-        serious = serious or grave
+    if use_spool:
+        rest = spool[j:]
+        if not _rest_spool.keep(rest) or rest:
+            with _queue_lock:
+                _spooled["on"] = True
     if serious:
         written.set()
     return written_n
 
 
-def _flush_spool(path: Path) -> tuple[int, bool]:
-    """Lo apartado en /run/arx, detrás de la cola y en su orden. Lo que no se pudo escribir vuelve al fichero (con sus
-    repeticiones) y sale en la vuelta siguiente."""
-    with _queue_lock:
-        reps = _spooled["reps"]
-        _spooled.update(on=False, keys={}, reps={})
-    items = [x for x in _rest_spool.take() if isinstance(x, dict) and isinstance(x.get("entry"), dict)]
-    for x in items:
-        r = reps.get(x.get("id"))
-        if r and r[0]:
-            had = x.get("rep") if isinstance(x.get("rep"), list) else [0, r[1]]
-            x["rep"] = [int(had[0] or 0) + r[0], r[1]]
-    n, serious = 0, False
-    for i, x in enumerate(items):
-        e = x["entry"]
-        try:
-            when = float(x.get("when") or time.time())
-        except (TypeError, ValueError):
-            when = time.time()
-        line = {**e, "late": True, "late_s": int(max(0, time.time() - when))}
-        rep = x.get("rep")
-        if isinstance(rep, list) and len(rep) == 2 and rep[0]:
-            try:
-                line.update(repeats=int(rep[0]) + 1,
-                            last_at=datetime.fromtimestamp(float(rep[1]), timezone.utc).isoformat(timespec="seconds"))
-            except (TypeError, ValueError, OverflowError, OSError):
-                pass
-        try:
-            append(path, line)
-        except config.LockTimeout:
-            return _spool_back(items[i:], n, serious)
-        except OSError as err:
-            if config.note_unwritable(path, err) or not _unsealed_or_stop(path, line, err):
-                return _spool_back(items[i:], n, serious)
-        except Exception as err:  # noqa: BLE001 - como en la cola: un fallo de la cadena no la deja atascada
-            if not _unsealed_or_stop(path, line, err):
-                return _spool_back(items[i:], n, serious)
-        n += 1
-        serious = serious or _rank(e) >= _SEV_ORDER["high"]
-    return n, serious
+def _spool_seq(x: dict) -> int:
+    """El orden de llegada de una línea de /run; las de un arranque anterior del guardián, antes que todo lo de este."""
+    seq = x.get("seq")
+    return seq if isinstance(seq, int) and not isinstance(seq, bool) and x.get("run") == _SPOOL_RUN else -1
 
 
-def _spool_back(rest: list, n: int, serious: bool) -> tuple[int, bool]:
-    _rest_spool.give_back(rest)
-    with _queue_lock:
-        _spooled["on"] = True
-    return n, serious
+def _spool_when(x: dict) -> float:
+    try:
+        return float(x.get("when") or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _spool_line(x: dict) -> dict:
+    line = {**x["entry"], "late": True, "late_s": int(max(0, time.time() - (_spool_when(x) or time.time())))}
+    rep = x.get("rep")
+    if isinstance(rep, list) and len(rep) == 2 and rep[0]:
+        try:
+            line.update(repeats=int(rep[0]) + 1,
+                        last_at=datetime.fromtimestamp(float(rep[1]), timezone.utc).isoformat(timespec="seconds"))
+        except (TypeError, ValueError, OverflowError, OSError):
+            pass
+    return line
+
+
+def _append_late(path: Path, line: dict) -> bool:
+    """Una línea que esperaba: sellada, o sin sellar si la cadena falla por algo que no es el disco (R8). False si no se
+    pudo escribir (se para y se reintenta luego)."""
+    try:
+        append(path, line)
+        return True
+    except config.LockTimeout:
+        return False
+    except OSError as err:
+        if config.note_unwritable(path, err):
+            return False
+        return _unsealed_or_stop(path, line, err)
+    except Exception as err:  # noqa: BLE001 - R8: un fallo de la cadena no deja la cola atascada para siempre
+        return _unsealed_or_stop(path, line, err)
 
 
 def _unsealed_or_stop(path: Path, line: dict, err: Exception) -> bool:

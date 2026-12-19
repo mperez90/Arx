@@ -447,49 +447,73 @@ def rest_held() -> float | None:
     return None if not _rest["on"] or held is None else max(0.0, time.monotonic() - held)
 
 
-# Los directorios donde escribe Arx (el de estado y el de registro), con su identidad en este arranque: st_dev, st_ino y
-# el f_fsid de su sistema de ficheros (en ext4 y btrfs sale de su UUID: el mismo aunque al volver a montarlo cambie el
-# dispositivo, como un loop). El gate la toma al arrancar y la deja en /run (PLACES_FILE) para el guardián y el vigía;
-# un gate que vuelve a arrancar a mitad de un apagado usa la que dejó el anterior.
+# Los directorios donde escribe Arx (el de estado y el de registro) y el sistema de ficheros donde estaban en este
+# arranque: su dispositivo y su f_fsid (en ext4 y btrfs sale de su UUID: el mismo aunque al volver a montarlo cambie el
+# dispositivo, como un loop). De un directorio que no existe, el de su antecesor más cercano. «Fuera» es que ya no
+# está en ese sistema de ficheros (se desmontó y en su sitio queda el directorio del disco raíz); un directorio borrado
+# o sustituido en el mismo sistema de ficheros no está fuera: es otra cosa (places_check), y Arx sigue escribiendo. El
+# gate la toma al arrancar y la deja en /run (PLACES_FILE), con el sistema de ficheros de / y la cuenta de soft-reboots
+# del gestor: el guardián y el vigía usan esa, y un gate que vuelve a arrancar mientras el disco no ha vuelto, también
+# (si / o esa cuenta cambiaron, ya no vale: es otro arranque).
 PLACES_FILE = "disk-places.json"
-_places: dict = {"ref": None}
+_places: dict = {"ref": None, "mounts": []}   # y las unidades de montaje que los cubrían, en marcha en ese arranque
 
 
 def log_dir() -> Path:
     return Path(os.environ.get("ARX_LOG_DIR") or "/var/log/arx")
 
 
-def _place_id(path) -> dict | None:
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    try:
-        fsid = int(os.statvfs(path).f_fsid)
-    except (OSError, AttributeError, ValueError):
-        fsid = 0
-    return {"dev": st.st_dev, "ino": st.st_ino, "fsid": fsid}
+def _fs_id(path) -> dict | None:
+    """{dev, fsid, ino}: el sistema de ficheros donde está `path` (o su antecesor más cercano que exista) y el inodo del
+    propio directorio (None si no existe)."""
+    p = os.path.abspath(str(path))
+    own = True
+    while True:
+        try:
+            st = os.stat(p)
+            try:
+                fsid = int(os.statvfs(p).f_fsid)
+            except (OSError, AttributeError, ValueError):
+                fsid = 0
+            return {"dev": st.st_dev, "fsid": fsid, "ino": st.st_ino if own else None}
+        except OSError:
+            parent = os.path.dirname(p)
+            if parent == p:
+                return None
+            p, own = parent, False
+
+
+def _same_fs(now: dict | None, want: dict | None) -> bool:
+    if not isinstance(now, dict) or not isinstance(want, dict):
+        return False
+    return now.get("dev") == want.get("dev") or (bool(want.get("fsid")) and now.get("fsid") == want.get("fsid"))
 
 
 def place_paths() -> list[str]:
-    """El directorio de estado y el de registro, los que existen."""
+    """El directorio de estado y el de registro (este, también si aún no existe: se mira dónde estaría)."""
     out = []
     d = existing_state_dir()
     if d is not None:
         out.append(str(d))
-    if log_dir().is_dir():
-        out.append(str(log_dir()))
+    out.append(str(log_dir()))
     return out
 
 
-def remember_places(ref: dict | None = None) -> dict:
-    """Los directorios donde escribe este proceso, tal como están ahora, o `ref` (los que dejó el gate)."""
-    _places["ref"] = dict(ref) if ref else {p: _place_id(p) for p in place_paths()}
+def remember_places(ref: dict | None = None, mounts: list | None = None) -> dict:
+    """Los directorios donde escribe este proceso, tal como están ahora, o `ref` (los que dejó el gate); `mounts`, las
+    unidades de montaje que los cubrían y estaban en marcha (las que el gate vuelve a pedir si se desmontan)."""
+    _places["ref"] = {k: dict(v) if isinstance(v, dict) else v for k, v in ref.items()} if ref else \
+        {p: _fs_id(p) for p in place_paths()}
+    _places["mounts"] = [str(u) for u in (mounts or [])]
     return dict(_places["ref"])
 
 
+def places_mounts() -> list[str]:
+    return list(_places["mounts"])
+
+
 def forget_places() -> None:
-    _places["ref"] = None
+    _places.update(ref=None, mounts=[])
 
 
 def places_known() -> bool:
@@ -497,25 +521,45 @@ def places_known() -> bool:
 
 
 def places_away() -> list[str]:
-    """De los directorios recordados, los que ya no son los de este arranque (desmontados, o con otra cosa en su sitio).
-    El mismo directorio: el mismo inodo, en el mismo dispositivo o en el mismo sistema de ficheros (f_fsid)."""
+    """De los directorios recordados, los que ya no están en el sistema de ficheros de este arranque (desmontados)."""
     ref = _places["ref"]
     if not ref:
         return []
-    away = []
+    return [path for path, want in ref.items() if isinstance(want, dict) and not _same_fs(_fs_id(path), want)]
+
+
+def places_check() -> dict:
+    """{"away": [...], "gone": [...], "replaced": [...]}: fuera (desmontados), y, de los que siguen en su sistema de
+    ficheros, los que ya no existen y los que son otro directorio (otro inodo) desde la última vez. Lo que se ve borrado
+    o sustituido se recuerda como está ahora: se dice una vez."""
+    out: dict = {"away": [], "gone": [], "replaced": []}
+    ref = _places["ref"]
+    if not ref:
+        return out
     for path, want in ref.items():
         if not isinstance(want, dict):
             continue
-        now = _place_id(path)
-        same = now is not None and now["ino"] == want.get("ino") and (
-            now["dev"] == want.get("dev") or (bool(want.get("fsid")) and now["fsid"] == want.get("fsid")))
-        if not same:
-            away.append(path)
-    return away
+        now = _fs_id(path)
+        if not _same_fs(now, want):
+            out["away"].append(path)
+            continue
+        ino = now.get("ino")
+        if want.get("ino") is not None and ino is None:
+            out["gone"].append(path)
+        elif want.get("ino") is not None and ino != want.get("ino"):
+            out["replaced"].append(path)
+        want["ino"] = ino
+    return out
 
 
-def publish_places() -> bool:
-    """En el gate: deja en /run la identidad de los directorios de este arranque (de root, sin acceso para nadie más)."""
+def _root_id() -> dict | None:
+    got = _fs_id("/")
+    return None if got is None else {"dev": got["dev"], "fsid": got["fsid"]}
+
+
+def publish_places(soft: int | None = None) -> bool:
+    """En el gate: deja en /run la identidad de los directorios de este arranque, con la de / y la cuenta de soft-reboots
+    del gestor (de root, sin acceso para nadie más)."""
     d = run_dir()
     ref = _places["ref"]
     if d is None or not ref:
@@ -525,7 +569,7 @@ def publish_places() -> bool:
         d.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"places": ref}, f)
+            json.dump({"places": ref, "mounts": _places["mounts"], "root": _root_id(), "soft": soft}, f)
         os.replace(tmp, d / PLACES_FILE)
         return True
     except OSError:
@@ -534,8 +578,15 @@ def publish_places() -> bool:
         return False
 
 
-def published_places() -> dict | None:
-    """La identidad que dejó el gate en /run, si es un fichero normal del mismo dueño (root) y tiene la forma de siempre."""
+def published_places(soft: int | None = None) -> dict | None:
+    """La identidad que dejó el gate en /run, si es un fichero normal del mismo dueño (root), tiene la forma de siempre y
+    es de este arranque: el mismo sistema de ficheros en / y, si se sabe, la misma cuenta de soft-reboots."""
+    doc = published_doc(soft)
+    return None if doc is None else doc["places"]
+
+
+def published_doc(soft: int | None = None) -> dict | None:
+    """{"places", "mounts"} de lo que dejó el gate en /run (ver published_places)."""
     d = run_dir()
     if d is None:
         return None
@@ -553,16 +604,25 @@ def published_places() -> dict | None:
         return None
     finally:
         os.close(fd)
-    places = got.get("places") if isinstance(got, dict) else None
+    if not isinstance(got, dict):
+        return None
+    if got.get("root") is not None and not _same_fs(_root_id(), got.get("root")):
+        return None
+    if soft is not None and isinstance(got.get("soft"), int) and got["soft"] != soft:
+        return None
+    places = got.get("places")
     if not isinstance(places, dict) or not places:
         return None
     out = {}
     for path, want in places.items():
         if not isinstance(path, str) or not (want is None or (isinstance(want, dict) and all(
-                isinstance(want.get(k), int) for k in ("dev", "ino", "fsid")))):
+                isinstance(want.get(k), int) for k in ("dev", "fsid")) and
+                (want.get("ino") is None or isinstance(want.get("ino"), int)))):
             return None
         out[path] = want
-    return out
+    mounts = got.get("mounts")
+    mounts = [m for m in mounts if isinstance(m, str) and m.endswith(".mount")] if isinstance(mounts, list) else []
+    return {"places": out, "mounts": mounts}
 
 
 def _rests(path) -> bool:
@@ -631,25 +691,28 @@ class RestSpool:
         except OSError:
             return False
 
-    def take(self) -> list:
-        """Lo apartado, en orden, y el fichero vacío. Una línea que no se lee se salta."""
-        p = self.path()
-        if p is None:
-            return []
-        with self._lock:
-            self._size.pop(str(p), None)
-            try:
-                fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
-            except OSError:
-                return []
-            try:
-                st = os.fstat(fd)
-                mine = st.st_mode & 0o170000 == 0o100000 and (not hasattr(os, "geteuid") or st.st_uid == os.geteuid())
-                raw = os.read(fd, self._cap() + (1 << 20)) if mine else b""
-            finally:
-                os.close(fd)
-            with contextlib.suppress(OSError):
-                os.unlink(p)
+    def _read(self, p: Path) -> bytes:
+        """El fichero entero, si es un fichero normal del mismo dueño (root); si no, nada."""
+        try:
+            fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        except OSError:
+            return b""
+        try:
+            st = os.fstat(fd)
+            if st.st_mode & 0o170000 != 0o100000 or (hasattr(os, "geteuid") and st.st_uid != os.geteuid()):
+                return b""
+            chunks = []
+            while True:
+                got = os.read(fd, 1 << 20)
+                if not got:
+                    break
+                chunks.append(got)
+            return b"".join(chunks)
+        finally:
+            os.close(fd)
+
+    @staticmethod
+    def _parse(raw: bytes) -> list:
         out = []
         for line in raw.splitlines():
             try:
@@ -658,38 +721,73 @@ class RestSpool:
                 continue
         return out
 
-    def give_back(self, items: list) -> bool:
-        """Lo que no se pudo escribir (o lo que esperaba en memoria) va al principio del fichero, en su orden. True si
-        quedó en él."""
+    def peek(self) -> list:
+        """Lo apartado, en orden, sin quitarlo (se quita con keep una vez escrito). Una línea que no se lee se salta."""
+        p = self.path()
+        if p is None:
+            return []
+        with self._lock:
+            return self._parse(self._read(p))
+
+    def keep(self, items: list) -> bool:
+        """Deja en el fichero solo `items` (lo que aún no se pudo escribir), o lo borra si no queda nada."""
+        p = self.path()
+        if p is None:
+            return False
+        with self._lock:
+            self._size.pop(str(p), None)
+            if not items:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(p)
+                return True
+            return self._write(p, self._lines(items))
+
+    def take(self) -> list:
+        """Lo apartado, en orden, y el fichero vacío. Una línea que no se lee se salta."""
+        p = self.path()
+        if p is None:
+            return []
+        with self._lock:
+            self._size.pop(str(p), None)
+            raw = self._read(p)
+            with contextlib.suppress(OSError):
+                os.unlink(p)
+        return self._parse(raw)
+
+    @staticmethod
+    def _lines(items: list) -> bytes:
+        return b"".join((json.dumps(x, ensure_ascii=False, default=str) + "\n").encode("utf-8", "backslashreplace")
+                        for x in items)
+
+    def _write(self, p: Path, data: bytes) -> bool:
+        tmp = p.with_name(f".{p.name}.{os.getpid()}.{secrets.token_hex(4)}")
+        try:
+            p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "wb") as fh:
+                fh.write(data)
+            os.replace(tmp, p)
+            self._size[str(p)] = len(data)
+            return True
+        except OSError:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp)
+            return False
+
+    def give_back(self, items: list, cap: bool = False) -> bool:
+        """Lo que no se pudo escribir (o lo que esperaba en memoria) va al principio del fichero, en su orden. Con `cap`,
+        solo si todo cabe en el tope. True si quedó en él."""
         if not items:
             return True
         p = self.path()
         if p is None:
             return False
-        data = b"".join((json.dumps(x, ensure_ascii=False, default=str) + "\n").encode("utf-8", "backslashreplace")
-                        for x in items)
+        data = self._lines(items)
         with self._lock:
-            try:
-                fd = os.open(p, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
-                try:
-                    after = os.read(fd, self._cap() + (1 << 20))
-                finally:
-                    os.close(fd)
-            except OSError:
-                after = b""
-            tmp = p.with_name(f".{p.name}.{os.getpid()}.{secrets.token_hex(4)}")
-            try:
-                p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                with os.fdopen(fd, "wb") as fh:
-                    fh.write(data + after)
-                os.replace(tmp, p)
-                self._size[str(p)] = len(data) + len(after)
-                return True
-            except OSError:
-                with contextlib.suppress(OSError):
-                    os.unlink(tmp)
+            after = self._read(p)
+            if cap and len(data) + len(after) > self._cap():
                 return False
+            return self._write(p, data + after)
 
 
 def _write_lock(key: str) -> threading.RLock:

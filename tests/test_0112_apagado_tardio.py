@@ -15,6 +15,7 @@
     vigía montan esos directorios antes de arrancar."""
 import json
 import os
+import shutil
 import sys
 import threading
 import time
@@ -53,7 +54,7 @@ class ACancelAfterShutdownTarget(t._Gate):
         self.assertFalse(self.k.shutdown)
         self.assertFalse(config.disk_resting())                     # el gate vuelve a escribir
         self.assertEqual(self.modes, {"replace"})                   # nada arrancó sin sus dependencias
-        self.assertEqual(self.started, ["arx.service"])             # una vez: para shutdown.target
+        self.assertEqual(set(self.started), {"arx.service"})        # para shutdown.target (y otra vez si sigue)
         path = os.path.join(self.d, "s", "gate-events.jsonl")
         for i in range(gate.REST_EVENTS_MAX + 50):
             gate._append_events([{"action": "deny", "i": i}], path)
@@ -91,9 +92,10 @@ class ACancelAfterShutdownTarget(t._Gate):
         self.assertEqual(len(self.started), 2)
         self.start_ok = True
         self.follow([], "stopping", self.k.returning["next"])
-        self.assertEqual(len(self.started), 4)
+        self.assertGreaterEqual(len(self.started), 4)
+        n = len(self.started)
         self.follow(LATE, "stopping", self.k.returning["next"] + 60)
-        self.assertEqual(len(self.started), 4)                      # con un apagado pendiente, nada
+        self.assertEqual(len(self.started), n)                      # con un apagado pendiente, nada
 
     def test_given_up_as_stuck_and_cancelled_afterwards_it_ends_too(self):
         self.begin(100.0)
@@ -195,6 +197,7 @@ class WhatTheGateSetsAsideIsWrittenInOrder(t._Gate):
     def setUp(self):
         super().setUp()
         self.addCleanup(gate._rest_over.update, n=0)
+        self.addCleanup(lambda: getattr(gate, "_backlog", {}).update(on=None))
         gate._rest_over["n"] = 0
         self.path = gate.events_path()
 
@@ -230,6 +233,20 @@ class WhatTheGateSetsAsideIsWrittenInOrder(t._Gate):
             self.assertEqual([json.loads(x)["path"] for x in f], ["/etc/shadow"])
         with open(self.path) as f:
             self.assertEqual([json.loads(x)["i"] for x in f], [0, 1])
+
+    def test_if_writing_fails_when_the_disk_comes_back_it_is_kept_and_tried_again(self):
+        self.begin(100.0)
+        for i in range(5):
+            gate._append_events([{"action": "deny", "i": i}])
+        os.makedirs(self.path)                               # la escritura falla al volver (como ENOSPC o EROFS)
+        self.follow([], "running", 101.0)
+        self.assertFalse(config.disk_resting())
+        self.assertTrue(gate._rest_spool.pending())          # lo apartado sigue en /run
+        gate._append_events([{"action": "deny", "i": 5}])    # y lo que llega después, detrás
+        os.rmdir(self.path)
+        self.follow([], "running", 102.0)
+        self.assertEqual([r["i"] for r in _lines(self.path)], list(range(6)))
+        self.assertFalse(gate._rest_spool.pending())
 
     def test_what_a_previous_gate_left_in_run_is_written_first(self):
         self.assertTrue(gate._rest_spool.add({"f": False, "e": [{"action": "deny", "i": "antes"}]}))
@@ -308,6 +325,26 @@ class WhatTheGuardSetsAsideIsWrittenInOrder(t._Clean):
         self.assertEqual([r["detail"] for r in self.rows()], [f"d{i}" for i in range(6)])
 
 
+    def test_what_goes_to_run_keeps_its_cap_and_its_order_and_what_does_not_fit_is_counted(self):
+        mid = "x" * 1000
+        with mock.patch.object(config, "REST_SPOOL_MAX_BYTES", 4096):
+            config.disk_rest(True)
+            total = 60
+            for i in range(total):
+                logchain.record(self.log, {"kind": "incident", "sev": "low", "detail": f"{i:04d}{mid}",
+                                           "fp_key": f"k{i}"})
+                if i % 3 == 2:
+                    logchain.spill_queue()                   # lo que hace el bucle del guardián en cada vuelta
+            path = logchain._rest_spool.path()
+            self.assertLessEqual(os.path.getsize(path) if os.path.exists(path) else 0, 4096)   # su tope
+            config.disk_rest(False)
+            logchain.flush_queued(self.log)
+        got = [int(r["detail"][:4]) for r in self.rows()]
+        self.assertEqual(got, sorted(got))                   # en el orden en que llegaron
+        with open(self.log) as f:
+            over = [r for r in (json.loads(x) for x in f) if r.get("kind") == "log_queue_overflow"]
+        self.assertEqual(len(got) + over[0]["dropped"], total)   # lo que no cupo, contado
+
     def test_what_a_previous_guard_left_in_run_is_written_too(self):
         entry = {"kind": "incident", "sev": "high", "detail": "antes", "fp_key": "k-antes"}
         self.assertTrue(logchain._rest_spool.add({"id": "otro-1", "when": 1.0, "entry": entry, "rep": [2, 2.0]}))
@@ -385,30 +422,47 @@ class TheStuckNoticeIsSaidOnce(t._Gate):
         self.assertEqual(keys[1], selfprotect.stuck_key())          # la marca sigue al apagado de ahora
 
 
-class ArxDirectoriesAfterACancelledShutdown(t._Gate):
-    """Un apagado cancelado después de desmontar el directorio de estado: en su sitio queda el directorio del disco raíz
-    (otro inodo). Aquí, desmontar es cambiarlo de sitio y poner otro vacío; volver a montarlo, devolverlo."""
+class _Places(t._Gate):
+    """Los directorios de Arx en un sistema de ficheros propio. Aquí, desmontar es dejar en su sitio otro directorio
+    vacío, en otro sistema de ficheros (el disco raíz); volver a montarlo, devolver el de antes."""
 
     def setUp(self):
         super().setUp()
-        p = mock.patch.dict(os.environ, {"ARX_RUN_DIR": os.path.join(self.d, "run")})   # /run: fuera de lo que se monta
+        p = mock.patch.dict(os.environ, {"ARX_RUN_DIR": os.path.join(self.d, "run"),     # /run: fuera de lo que se monta
+                                         "ARX_LOG_DIR": os.path.join(self.d, "log")})
         p.start()
         self.addCleanup(p.stop)
         self.addCleanup(config.forget_places)
         self.addCleanup(gate._rest_over.update, n=0)
+        self.addCleanup(lambda: getattr(gate, "_backlog", {}).update(on=None))
         self.addCleanup(config._rest.update, held=None)
         self.s = os.path.join(self.d, "s")
+        self.away = False
+        name = "_fs_id" if hasattr(config, "_fs_id") else "_place_id"
+        real = getattr(config, name)
+
+        def seen(path):
+            got = real(path)
+            if got is not None and self.away and (str(path) == self.s or str(path).startswith(self.s + os.sep)):
+                got = dict(got, dev=got["dev"] + 7777, fsid=(got.get("fsid") or 0) + 7777)
+            return got
+        p = mock.patch.object(config, name, seen)
+        p.start()
+        self.addCleanup(p.stop)
         config.remember_places()
-        self.assertEqual(list(config.remember_places()), [self.s])
 
     def unmount(self):
         os.rename(self.s, self.s + ".montado")
         os.mkdir(self.s)
+        self.away = True
 
     def mount(self):
         os.rmdir(self.s)
         os.rename(self.s + ".montado", self.s)
+        self.away = False
 
+
+class ArxDirectoriesAfterACancelledShutdown(_Places):
     def test_the_gate_writes_nothing_in_its_place_and_everything_once_it_is_back(self):
         self.begin(100.0)
         gate._append_events([{"action": "deny", "i": 0}])
@@ -472,6 +526,180 @@ class ArxDirectoriesAfterACancelledShutdown(t._Gate):
         self.follow([], "running")
         self.assertFalse(config.disk_resting())
 
+    def test_while_it_waits_for_them_a_code_is_refused_for_that_reason(self):
+        self.begin(100.0)
+        self.unmount()
+        self.follow([], "running", 101.0)
+        self.assertEqual(self.k._rest_why(), "disk_away")
+        self.assertEqual(self.k._authorize({"account": "x", "perm": "stop"}, 1)["why"], "disk_away")
+        from arx import accounts
+        self.assertIn("no está montado", accounts._gate_why("x", accounts.LOCAL, {"why": "disk_away"}))
+        self.assertIn("apagado en curso", accounts._gate_why("x", accounts.LOCAL, {"why": "shutting_down"}))
+
+
+class AGateThatStartsAgainBeforeTheDiskIsBack(_Places):
+    """Cancelado después de desmontar: mientras el disco no vuelve, la marca sigue en /run, y un gate que vuelve a
+    arrancar entonces reposa y usa los directorios de este arranque, no lo que haya en su sitio."""
+
+    def test_it_keeps_resting_and_writes_nothing_in_their_place(self):
+        self.begin(100.0)
+        config.publish_places()                              # lo que dejó el gate al arrancar
+        ref = config.published_places()
+        self.unmount()
+        self.follow([], "running", 101.0)                    # cancelado
+        self.assertTrue(config.disk_resting())
+        self.assertTrue(os.path.exists(self.mark))           # la marca sigue mientras el disco no vuelve
+        config.forget_places()                               # otro proceso: el gate que rearranca
+        config._rest.update(on=False, held=None)
+        selfprotect.gate_places()
+        self.assertTrue(config.disk_resting())
+        self.assertEqual(config.places_away(), [self.s])
+        self.assertFalse(selfprotect.wait_places(wait_s=0, sleep=lambda s: None))
+        self.assertEqual(config.published_places(), ref)     # lo de /run no cambia
+        gate._append_events([{"action": "deny", "i": 0}])
+        self.assertEqual(os.listdir(self.s), [])             # nada en el directorio del disco raíz
+        self.mount()
+        config.forget_places()
+        selfprotect.service_places()                         # el guardián que arranca cuando vuelve
+        self.assertEqual(config.places_away(), [])
+
+    def test_once_the_disk_is_back_the_mark_goes(self):
+        self.begin(100.0)
+        self.unmount()
+        self.follow([], "running", 101.0)
+        self.assertTrue(os.path.exists(self.mark))
+        self.mount()
+        self.follow([], "running", 102.0)
+        self.assertFalse(os.path.exists(self.mark))
+
+
+class ADirectoryDeletedOrReplacedInPlace(_Places):
+    """Sin desmontar nada (el mismo sistema de ficheros): no es un reposo. Arx sigue escribiendo, vuelve a crear lo
+    borrado y lo dice en crítico."""
+
+    def test_a_replaced_state_directory_is_not_a_rest(self):
+        config.publish_places()
+        os.rename(self.s, self.s + ".viejo")                 # p. ej. restaurar una copia del directorio
+        shutil.copytree(self.s + ".viejo", self.s)
+        self.begin(100.0)
+        self.follow([], "running", 101.0)                    # un apagado cancelado cualquiera
+        for now in range(102, 102 + 3600, 600):
+            self.follow([], "running", float(now), units=UP)
+        self.assertFalse(config.disk_resting())              # el gate vuelve a escribir
+        self.assertNotIn(self.k._authorize({"account": "mperez", "perm": "stop"}, 1)["why"],
+                         ("shutting_down", "disk_away"))
+        config.forget_places()
+        config._rest.update(on=False, held=None)
+        selfprotect.service_places()                         # y el guardián que arranca
+        self.assertEqual(config.places_away(), [])
+        config.disk_rest(True)
+        config.disk_rest(False)
+        self.assertFalse(config.disk_resting())
+        f = guard._places_findings()
+        self.assertEqual([(x["sev"], x["kind"]) for x in f], [("crit", "self_tamper")])
+        self.assertIn("se sustituyó por otro directorio", f[0]["detail"])
+        self.assertEqual(guard._places_findings(), [])       # una vez
+
+    def test_a_deleted_log_directory_is_created_again_and_said(self):
+        log = os.path.join(self.d, "log")
+        os.makedirs(log)
+        config.remember_places()
+        selfprotect.gate_places()
+        shutil.rmtree(log)
+        config.forget_places()
+        selfprotect.service_places()
+        self.assertEqual(config.places_away(), [])           # no es un reposo
+        config.disk_rest(True)
+        config.disk_rest(False)
+        self.assertFalse(config.disk_resting())
+        f = guard._places_findings()
+        self.assertTrue(os.path.isdir(log))                  # vuelto a crear, con sus permisos
+        self.assertEqual(os.stat(log).st_mode & 0o777, 0o750)
+        self.assertEqual([(x["sev"], x["kind"]) for x in f], [("crit", "self_tamper")])
+        self.assertIn("se borró con Arx en marcha", f[0]["detail"])
+        self.assertEqual(guard._places_findings(), [])
+
+
+class TheGateAsksForTheMounts(_Places):
+    def setUp(self):
+        super().setUp()
+        # las unidades de montaje que cubrían sus directorios en este arranque (las que toma el gate al arrancar)
+        config.remember_places(None, [selfprotect.mount_unit_name(self.s)])
+
+    def test_only_the_mounts_of_this_boot_are_asked_for(self):
+        """Una unidad de montaje que aparece después para esas rutas (p. ej. una que no puede montarse) no se pide."""
+        seen = {selfprotect.mount_unit_name(self.s): "active", selfprotect.mount_unit_name(self.d + "/log"): "inactive"}
+        with mock.patch.object(sdbus, "show", lambda unit, props, path=None:
+                               {"ActiveState": seen.get(unit, "inactive"),
+                                "LoadState": "loaded" if unit in seen else "not-found"}):
+            self.assertEqual(selfprotect.active_mounts([self.s, self.d + "/log"]), [selfprotect.mount_unit_name(self.s)])
+            asked = []
+            with mock.patch.object(sdbus, "start_unit", lambda u, mode="replace", path=None: asked.append(u) or True):
+                self.assertEqual(selfprotect.request_mounts(), [])  # la suya ya está en marcha; la otra no es suya
+            self.assertEqual(asked, [])
+
+    def show(self, unit, props, path=None):
+        return {"LoadState": "loaded" if unit == selfprotect.mount_unit_name(self.s) else "not-found",
+                "ActiveState": "inactive"}
+
+    def test_cancelled_with_the_guard_on_and_the_mount_away_it_is_asked_for(self):
+        self.begin(100.0)
+        self.follow(t.REAL, "stopping", STUCK)               # atascado: el guardián arranca sin dependencias
+        self.unmount()
+        self.started.clear()
+        with mock.patch.object(sdbus, "show", self.show):
+            for step in range(1, 120, 5):
+                self.follow([], "running", STUCK + step, units=UP)
+        self.assertFalse(self.k.shutdown)
+        self.assertTrue(config.disk_resting())
+        self.assertIn(selfprotect.mount_unit_name(self.s), self.started)   # lo único que pide: su montaje
+        self.assertNotIn("arx.service", self.started)
+
+    def test_what_it_asks_for(self):
+        config.disk_rest(True)
+        self.unmount()
+        asked = []
+        with mock.patch.object(sdbus, "show", self.show), \
+                mock.patch.object(sdbus, "start_unit", lambda u, mode="replace", path=None: asked.append(u) or True):
+            self.assertEqual(selfprotect.request_mounts(), [selfprotect.mount_unit_name(self.s)])
+        self.assertEqual(asked, [selfprotect.mount_unit_name(self.s)])
+
+    def test_once_it_is_back_what_had_not_come_back_is_started_again(self):
+        self.start_ok = False                                # arx.service no arranca mientras tanto
+        self.begin(100.0)
+        self.unmount()
+        self.follow([], "stopping", 110.0)
+        at = 110.0 + selfprotect.LATE_CANCEL_S
+        for step in range(0, int(selfprotect.RETURN_MAX_S) + 60, 5):
+            self.follow([], "stopping", at + step)
+        self.assertIsNone(self.k.returning)
+        tried = [u for u in self.started if u == "arx-dnsearly.service"]
+        self.mount()
+        self.start_ok = True
+        for step in range(400, 800, 30):
+            self.follow([], "stopping", at + step)
+        self.assertFalse(config.disk_resting())
+        self.assertGreater(len([u for u in self.started if u == "arx-dnsearly.service"]), len(tried))
+
+
+class TheReplaceIsAskedAgain(t._Gate):
+    def test_while_the_manager_still_says_stopping(self):
+        self.begin(100.0)
+        self.follow(t.REAL, "stopping", STUCK)               # atascado: el guardián arranca sin dependencias
+        self.start_ok = False
+        self.follow([], "stopping", STUCK + 1, units=UP)
+        self.follow([], "stopping", STUCK + 1 + selfprotect.LATE_CANCEL_S, units=UP)   # el «replace» falla
+        tried = len(self.started)
+        self.start_ok = True
+        for step in range(5, 600, 5):
+            self.follow([], "stopping", STUCK + 1 + selfprotect.LATE_CANCEL_S + step, units=UP)
+        self.assertGreater(len(self.started), tried)
+        self.assertEqual(set(self.started[tried:]), {"arx.service"})
+        n = len(self.started)
+        self.follow([], "running", STUCK + 1000, units=UP)   # el gestor ya en marcha: no se pide más
+        self.follow([], "running", STUCK + 2000, units=UP)
+        self.assertEqual(len(self.started), n)
+
 
 class TheDirectoriesOfThisBoot(t._Clean):
     def setUp(self):
@@ -488,23 +716,31 @@ class TheDirectoriesOfThisBoot(t._Clean):
         self.addCleanup(config.forget_places)
         self.addCleanup(config._rest.update, on=False, held=None)
 
-    def test_the_state_and_log_directories(self):
+    def test_the_state_and_log_directories_and_their_filesystem(self):
         got = config.remember_places()
         self.assertEqual(sorted(got), sorted([os.path.join(self.d, "s"), os.path.join(self.d, "log")]))
         self.assertEqual(config.places_away(), [])
         os.rename(os.path.join(self.d, "log"), os.path.join(self.d, "log.x"))
-        self.assertEqual(config.places_away(), [os.path.join(self.d, "log")])   # sin él, tampoco es el de antes
+        self.assertEqual(config.places_away(), [])           # sin él, sigue en el mismo sistema de ficheros
+        self.assertEqual(config.places_check()["gone"], [os.path.join(self.d, "log")])
 
     def test_the_same_filesystem_mounted_again_on_another_device_is_the_same(self):
         s = os.path.join(self.d, "s")
         config.remember_places({s: {"dev": 1, "ino": 2, "fsid": 99}})
-        for now, away in (({"dev": 7, "ino": 2, "fsid": 99}, []), ({"dev": 7, "ino": 2, "fsid": 98}, [s]),
-                          ({"dev": 1, "ino": 3, "fsid": 99}, [s]), (None, [s])):
-            with mock.patch.object(config, "_place_id", lambda p, n=now: n):
+        for now, away in (({"dev": 7, "ino": 2, "fsid": 99}, []), ({"dev": 7, "ino": 3, "fsid": 99}, []),
+                          ({"dev": 7, "ino": 2, "fsid": 98}, [s]), ({"dev": 1, "ino": 5, "fsid": 0}, []),
+                          (None, [s])):
+            with mock.patch.object(config, "_fs_id", lambda p, n=now: n):
                 self.assertEqual(config.places_away(), away, now)
         config.remember_places({s: {"dev": 1, "ino": 2, "fsid": 0}})
-        with mock.patch.object(config, "_place_id", lambda p: {"dev": 7, "ino": 2, "fsid": 0}):
-            self.assertEqual(config.places_away(), [s])              # sin f_fsid, solo el mismo dispositivo
+        with mock.patch.object(config, "_fs_id", lambda p: {"dev": 7, "ino": 2, "fsid": 0}):
+            self.assertEqual(config.places_away(), [s])      # sin f_fsid, solo el mismo dispositivo
+
+    def test_a_missing_directory_is_where_its_parent_is(self):
+        missing = os.path.join(self.d, "log", "no", "esta")
+        got = config._fs_id(missing)
+        parent = config._fs_id(os.path.join(self.d, "log"))
+        self.assertEqual((got["dev"], got["fsid"], got["ino"]), (parent["dev"], parent["fsid"], None))
 
     def test_the_disk_comes_back_only_with_them(self):
         config.remember_places()
@@ -523,15 +759,21 @@ class TheDirectoriesOfThisBoot(t._Clean):
         ref = config.published_places()
         self.assertEqual(sorted(ref), sorted([os.path.join(self.d, "s"), os.path.join(self.d, "log")]))
         config.forget_places()
-        os.rename(os.path.join(self.d, "s"), os.path.join(self.d, "s.x"))
-        os.makedirs(os.path.join(self.d, "s"))
-        selfprotect.service_places()
-        self.assertEqual(config.places_away(), [os.path.join(self.d, "s")])
+        real = config._fs_id
+        with mock.patch.object(config, "_fs_id", lambda p: (dict(real(p), dev=1, fsid=1)
+                                                             if str(p).startswith(os.path.join(self.d, "s")) else
+                                                             real(p))):
+            selfprotect.service_places()
+            self.assertEqual(config.places_away(), [os.path.join(self.d, "s")])
 
-    def test_what_the_gate_left_is_only_taken_from_its_owner(self):
+    def test_what_the_gate_left_is_only_taken_from_its_owner_and_this_boot(self):
         selfprotect.gate_places()
+        config.publish_places(soft=3)
         path = os.path.join(self.d, "run", config.PLACES_FILE)
         self.assertIsNotNone(config.published_places())
+        with mock.patch.object(config, "_root_id", lambda: {"dev": -1, "fsid": -1}, create=True):
+            self.assertIsNone(config.published_places())             # otra raíz (un soft-reboot a otra imagen)
+        self.assertIsNone(config.published_places(soft=5))           # otra cuenta de soft-reboots
         os.chmod(path, 0o666)
         self.assertIsNone(config.published_places())
         os.chmod(path, 0o600)
@@ -540,6 +782,16 @@ class TheDirectoriesOfThisBoot(t._Clean):
         self.assertIsNone(config.published_places())
         with mock.patch.object(os, "geteuid", lambda: os.getuid() + 1):
             self.assertIsNone(config.published_places())
+
+    def test_a_mark_of_another_boot_does_not_make_the_gate_wait(self):
+        selfprotect.gate_places()
+        with open(selfprotect.SHUTDOWN_MARK, "w") as f:
+            json.dump({"mono": 1.0}, f)
+        config.forget_places()
+        with mock.patch.object(config, "_root_id", lambda: {"dev": -1, "fsid": -1}, create=True):
+            selfprotect.gate_places()
+        self.assertFalse(config.disk_resting())                      # la referencia de antes no vale: la de ahora
+        self.assertEqual(config.places_away(), [])
 
     def test_the_guard_says_so_through_its_channels(self):
         from arx import notify
@@ -554,31 +806,40 @@ class TheDirectoriesOfThisBoot(t._Clean):
             self.assertTrue(sent.wait(5))
         self.assertEqual((handled[0]["sev"], handled[0]["kind"]), ("high", "self_tamper"))
         self.assertIn(f"{s} no es el directorio de este arranque", handled[0]["detail"])
-        self.assertIn("local-fs.target", handled[0]["why"])
+        self.assertIn("mount -a", handled[0]["why"])
 
     def test_a_gate_that_starts_without_them_reads_nothing_until_they_are_back(self):
         seq = [["/var/lib/arx"], ["/var/lib/arx"], []]
-        started = []
+        asked = []
         with mock.patch.object(config, "places_away", lambda: seq.pop(0) if len(seq) > 1 else seq[0]), \
                 mock.patch.object(selfprotect, "shutdown_pending", lambda: False), \
-                mock.patch.object(sdbus, "start_unit", lambda unit, mode="replace", path=None:
-                                  started.append((unit, mode)) or True), \
+                mock.patch.object(selfprotect, "request_mounts", lambda: asked.append(1) or []), \
                 mock.patch("builtins.print"):
             self.assertTrue(selfprotect.wait_places(wait_s=60, sleep=lambda s: None))
-        self.assertEqual(started, [("arx.service", "replace")])      # una vez: systemd los monta antes de arrancarlo
+        self.assertEqual(asked, [1])                                  # una vez: sus montajes
         with mock.patch.object(config, "places_away", lambda: ["/var/lib/arx"]), \
                 mock.patch.object(selfprotect, "shutdown_pending", lambda: True), \
-                mock.patch.object(sdbus, "start_unit", side_effect=AssertionError("con un apagado, nada")):
+                mock.patch.object(selfprotect, "request_mounts", side_effect=AssertionError("con un apagado, nada")):
             self.assertFalse(selfprotect.wait_places(wait_s=0, sleep=lambda s: None))
         with mock.patch.object(config, "places_away", lambda: []):
             self.assertTrue(selfprotect.wait_places(wait_s=0))
 
-    def test_the_units_of_the_guard_and_the_watch_mount_them_first(self):
+    def test_the_mount_units_of_a_path(self):
+        self.assertEqual(selfprotect.mount_units_for("/var/lib/arx"), ["var.mount", "var-lib.mount",
+                                                                       "var-lib-arx.mount"])
+        self.assertEqual(selfprotect.mount_unit_name("/srv/my-data"), "srv-my\\x2ddata.mount")
+        self.assertEqual(selfprotect.mount_unit_name("/"), "-.mount")
+
+    def test_the_units_only_go_after_the_mounts(self):
+        """Ni el guardián ni el vigía dependen de un montaje para arrancar: si falla, arrancan igual y esperan a sus
+        directorios (el gate pide los montajes)."""
         from arx.modules import dnsearly, service
-        want = "RequiresMountsFor=/var/lib/arx /var/log/arx"
-        self.assertIn(want, service.unit_text("/usr/bin/arx").splitlines())
-        self.assertIn(want, dnsearly.unit_text("/usr/bin/arx").splitlines())
-        # el gate no: un Requires= sobre el montaje lo pararía cuando un apagado lo desmonta
+        for text in (service.unit_text("/usr/bin/arx"), dnsearly.unit_text("/usr/bin/arx")):
+            lines = text.splitlines()
+            self.assertFalse([x for x in lines if x.startswith(("RequiresMountsFor", "Requires=", "BindsTo="))
+                              and "mount" in x])
+            self.assertTrue([x for x in lines if x.startswith("After=") and "var-lib-arx.mount" in x])
+        self.assertFalse([x for x in dnsearly.unit_text("/usr/bin/arx").splitlines() if "var-log" in x])
         self.assertFalse([x for x in gate.unit_text("/usr/bin/arx").splitlines() if x.startswith("RequiresMountsFor")])
 
 

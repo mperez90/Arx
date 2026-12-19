@@ -18,7 +18,10 @@
 #     arranque del guardián falla, vuelve y el aviso dice lo que volvió; un apagado de verdad de más de 5 min desmonta
 #     /var/log y /var/lib/arx sin «busy» aunque Arx vigile mientras tanto; un reinicio cancelado después de alcanzar
 #     shutdown.target, antes y después de desmontar /var/lib/arx: Arx vuelve, lo apartado se escribe en su montaje y
-#     nada en el disco raíz; si el montaje no vuelve, el gate no escribe nada en su lugar y lo dice;
+#     nada en el disco raíz; si el montaje no vuelve, el guardián arranca igual, nadie escribe en su lugar y lo dicen;
+#     sin ningún apagado, /var/log/arx borrado o sustituido no deja a nadie en reposo (se vuelve a crear y se avisa);
+#     un montaje con nofail que falla o una unidad de montaje rota no impiden que Arx arranque; tras un soft-reboot que
+#     deja /var/lib/arx en otra imagen, el gate arranca;
 #   · de la consola de cada apagado: cuánto dura entero y que nada se cuelga ni se fuerza (desmontar, volver a solo
 #     lectura, procesos que hay que matar, el diario). /var/log y /var/lib/arx van en sistemas de ficheros propios:
 #     cada apagado los desmonta.
@@ -129,7 +132,8 @@ vsh "DEBIAN_FRONTEND=noninteractive apt-get -o Acquire::Retries=5 -qq update >/d
      DEBIAN_FRONTEND=noninteractive apt-get -qq install -y ./dist/arx_all.deb >/dev/null 2>&1"
 check "el paquete instala arx" vsh "dpkg-query -W -f='\${Status}' arx | grep -q 'install ok installed'"
 # /var/log y /var/lib/arx en sistemas de ficheros propios (como en un servidor con /var aparte): cada apagado los desmonta
-vsh "mkdir -p /srv/arxlab /mnt/arxlab-a /mnt/arxlab-b /var/lib/arx && truncate -s 1G /srv/arxlab/varlog.img /srv/arxlab/arxlib.img && \
+vsh "mkdir -p /srv/arxlab /mnt/arxlab-a /mnt/arxlab-b /var/lib/arx && mkdir -p -m 750 /var/log/arx && \
+     truncate -s 1G /srv/arxlab/varlog.img /srv/arxlab/arxlib.img && \
      mkfs.ext4 -q -F /srv/arxlab/varlog.img && mkfs.ext4 -q -F /srv/arxlab/arxlib.img && \
      mount -o loop /srv/arxlab/varlog.img /mnt/arxlab-a && cp -a /var/log/. /mnt/arxlab-a/ && umount /mnt/arxlab-a && \
      mount -o loop /srv/arxlab/arxlib.img /mnt/arxlab-b && cp -a /var/lib/arx/. /mnt/arxlab-b/ && umount /mnt/arxlab-b && \
@@ -544,6 +548,43 @@ echo "  D7b: (espera antes de cancelar, arx 40 s después): ${CANCELS}"
 cancels_ok() { [ "$(echo "$CANCELS" | grep -o ' active' | wc -l | tr -d ' ')" = 5 ]; }
 check "D7b: tras cancelar en cualquier momento, Arx en marcha" cancels_ok
 
+# E1: sin ningún apagado, /var/log/arx se borra y después se sustituye por otro: no es un reposo. Arx sigue escribiendo,
+# vuelve a crear lo borrado con sus permisos y lo avisa en crítico
+within 60 v systemctl is-active -q arx || true
+sleep 20
+v rm -rf /var/log/arx
+gone_back() { v test -d /var/log/arx && [ "$(vsh "stat -c %a /var/log/arx")" = 750 ]; }
+check "E1: /var/log/arx borrado con Arx en marcha: lo vuelve a crear con sus permisos" within 150 gone_back
+said_gone() { vsh "grep -q 'was deleted while Arx was running' /var/lib/arx/incidents.jsonl"; }
+check "E1: y lo avisa en crítico" within 150 said_gone
+vsh "mv /var/log/arx /var/log/arx.old && mkdir -m 750 /var/log/arx"
+said_repl() { vsh "grep -q 'was replaced by another directory while Arx was running' /var/lib/arx/incidents.jsonl"; }
+check "E1: sustituido por otro: lo avisa en crítico" within 150 said_repl
+no_rest() { ! vsh "journalctl -b --no-pager -u arx -u arx-gate | grep -q 'is not the directory of this boot'"; }
+check "E1: y nadie queda en reposo (ni un aviso de directorio desmontado)" no_rest
+vsh "rm -rf /var/log/arx.old"
+
+# E2: /var/lib/arx con nofail y un montaje que falla en el arranque: el guardián, el vigía y el gate arrancan igual
+vsh "sed -i 's#^/srv/arxlab/arxlib.img /var/lib/arx ext4 loop 0 0#/srv/arxlab/arxlib.img /var/lib/arx ext4 loop,nofail 0 0#' \
+  /etc/fstab && mv /srv/arxlab/arxlib.img /srv/arxlab/arxlib.img.away"
+limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1; within 180 running || true
+check "E2: el montaje de /var/lib/arx no está" bash -c "! limactl shell $VM sudo mountpoint -q /var/lib/arx"
+check "E2: el guardián, el vigía y el gate arrancan igual" within 120 v systemctl is-active -q arx arx-dnsearly arx-gate
+vsh "mv /srv/arxlab/arxlib.img.away /srv/arxlab/arxlib.img && \
+  sed -i 's#^/srv/arxlab/arxlib.img /var/lib/arx ext4 loop,nofail 0 0#/srv/arxlab/arxlib.img /var/lib/arx ext4 loop 0 0#' /etc/fstab"
+limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1; within 180 running || true
+check "E2: con el montaje de vuelta, Arx en marcha sobre él" bash -c "limactl shell $VM sudo mountpoint -q /var/lib/arx && \
+  limactl shell $VM sudo systemctl is-active -q arx arx-gate"
+
+# E3: una unidad de montaje rota para /var/log/arx (que nadie pide): Arx arranca igual, y sigue así en D10, donde el
+# gate pide los montajes de este arranque y no ese
+vsh "printf '[Unit]\nDescription=lab: montaje roto\n[Mount]\nWhat=/dev/disk/by-label/arxlab-no-existe\nWhere=/var/log/arx\nType=ext4\n' \
+  > /etc/systemd/system/var-log-arx.mount; systemctl daemon-reload"
+limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1; within 180 running || true
+check "E3: con una unidad de montaje rota para /var/log/arx, Arx arranca igual" \
+  within 120 v systemctl is-active -q arx arx-dnsearly arx-gate
+check "E3: y esa unidad no la pide nadie" bash -c "! limactl shell $VM sudo systemctl is-active -q var-log-arx.mount"
+
 # D9-D11: un reinicio cancelado después de alcanzar shutdown.target (ya no queda ningún trabajo y el gestor sigue en
 # «stopping»). Mientras el disco del gate reposa, un intento de leer la memoria del gate (el núcleo lo niega y el gate lo
 # anota). Lo lanza una unidad sin dependencias por defecto y deja lo que ve en /var/lib (el disco raíz); /var/lib/arx va
@@ -624,13 +665,31 @@ echo "  D10 (umount.target alcanzado, /var/lib/arx desmontado): $LATE9"
 check "D10: Arx vuelve con /var/lib/arx montado otra vez; lo apartado, en él; nada en el disco raíz" late_ok desmontado
 latecancel d11 umount.target 200
 echo "  D11 (como D10, y el montaje no vuelve hasta que el lab lo devuelve): $LATE9"
-d11_ok() { set -- $LATE9; [ "$#" -ge 17 ] && [ "${2:-}" = desmontado ] && [ "${15:-}" != active ] && [ "${16:-x}" = 0 ] && \
+d11_ok() { set -- $LATE9; [ "$#" -ge 17 ] && [ "${2:-}" = desmontado ] && [ "${15:-}" = active ] && [ "${16:-x}" = 0 ] && \
            [ "${12:-x}" = 0 ] && [ "${11:-}" = montado ] && [ "${14:-0}" -gt "${13:-0}" ] && [ "${17:-0}" -ge 1 ] && \
            [ "${4:-}" = active ]; }
-check "D11: sin el montaje, nada en el disco raíz; al volver, lo apartado y el aviso, en él; Arx en marcha" d11_ok
+check "D11: sin el montaje, el guardián arranca igual y nada va al disco raíz; al volver, lo apartado y el aviso, en él" d11_ok
 AWAY_TEXT="is not the directory of this boot (it was unmounted and has not come back)"
 check "D11: y el gate lo dice en el diario mientras tanto («${AWAY_TEXT}»)" grep -aq "$AWAY_TEXT" "$SERIAL_DIR/d11.log"
-vsh "rm -f /etc/systemd/system/arxlab-final.service; systemctl daemon-reload"
+GUARD_AWAY="is not the directory of this boot: it was unmounted and has not come back"
+check "D11: y el guardián también («${GUARD_AWAY}»)" grep -aq "$GUARD_AWAY" "$SERIAL_DIR/d11.log"
+vsh "rm -f /etc/systemd/system/arxlab-final.service /etc/systemd/system/var-log-arx.mount; systemctl daemon-reload"
+
+# E4: un soft-reboot que deja /var/lib/arx en otro sistema de ficheros (otra imagen): lo de /run es de antes y ya no vale;
+# el gate arranca, y Arx sigue en marcha sobre el de ahora
+within 60 v systemctl is-active -q arx || true
+vsh "truncate -s 1G /srv/arxlab/arxlib2.img && mkfs.ext4 -q -F /srv/arxlab/arxlib2.img && mkdir -p /mnt/arxlab-c && \
+  mount -o loop /srv/arxlab/arxlib2.img /mnt/arxlab-c && cp -a /var/lib/arx/. /mnt/arxlab-c/ && umount /mnt/arxlab-c && \
+  sed -i 's#^/srv/arxlab/arxlib.img /var/lib/arx#/srv/arxlab/arxlib2.img /var/lib/arx#' /etc/fstab && systemctl daemon-reload"
+v systemctl --no-block soft-reboot >/dev/null 2>&1
+sleep 30
+within 240 running || true
+check "E4: tras el soft-reboot, /var/lib/arx es la otra imagen" bash -c \
+  "limactl shell $VM sudo findmnt -n -o SOURCE /var/lib/arx | grep -q loop && \
+   limactl shell $VM sudo losetup -j /srv/arxlab/arxlib2.img | grep -q loop"
+check "E4: el gate, el guardián y el vigía, en marcha" within 120 v systemctl is-active -q arx-gate arx arx-dnsearly
+no_wait() { ! vsh "journalctl -b --no-pager -u arx-gate | grep -q 'waiting for .* to be mounted again'"; }
+check "E4: el gate no espera a la imagen de antes" no_wait
 
 # D8: un apagado de verdad que tarda más de 5 min (una unidad tarda 400 s en pararse): a los 5 min el gate avisa y
 # arranca al guardián, que vigila sin retener lo que se va a desmontar: /var/log y /var/lib/arx se desmontan sin «busy»

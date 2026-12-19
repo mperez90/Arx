@@ -1823,30 +1823,63 @@ _rest_spool = config.RestSpool("gate-rest.jsonl")
 _rest_over = {"n": 0}
 
 
+_backlog = {"on": None}   # queda algo apartado sin escribir (en memoria o en /run); None: aún no se ha mirado
+
+
+def _record(items: list, path=None) -> dict:
+    return {"f": path is not None and str(path) == str(files_path()), "e": list(items)}
+
+
+def _has_backlog() -> bool:
+    if _backlog["on"] is None:
+        _backlog["on"] = bool(_rested) or _rest_spool.pending()
+    return bool(_backlog["on"])
+
+
 def flush_rested() -> int:
-    """Lo anotado durante el reposo del disco, ya escrito y en orden (el apagado se canceló): lo de memoria, lo que
-    esperaba en /run (también lo de un gate anterior) y, si hubo más, cuántos, en un evento propio."""
+    """Lo anotado durante el reposo del disco, escrito en orden en cuanto el disco vuelve: lo de memoria, lo que
+    esperaba en /run (también lo de un gate anterior) y, si hubo más, cuántos, en un evento propio. Lo que no se pudo
+    escribir (un disco lleno o de solo lectura en ese momento) se queda en /run, en su orden, y se vuelve a intentar;
+    el fichero de /run se vacía cuando ya está escrito. Devuelve cuántas entradas escribió."""
     with _rested_lock:
-        held, _rested[:] = list(_rested), []
-        spooled = [(files_path() if x.get("f") else None, x.get("e")) for x in _rest_spool.take()
-                   if isinstance(x, dict) and isinstance(x.get("e"), list)]
-        over, _rest_over["n"] = _rest_over["n"], 0
-        for path, items in held + spooled:
-            _append_events(items, path)
-        kept = sum(len(items) for _path, items in held + spooled)
-        if over:
-            _append_events([{"at": time.time(), "action": "self_rest_overflow", "n": over, "kept": kept}])
-    return kept
+        if config.disk_resting():
+            return 0
+        pending = list(_rested) + [(files_path() if x.get("f") else None, x["e"]) for x in _rest_spool.peek()
+                                   if isinstance(x, dict) and isinstance(x.get("e"), list)]
+        written = 0
+        for i, (path, items) in enumerate(pending):
+            if not _write_events(items, path):
+                rest = pending[i:]
+                if _rest_spool.keep([_record(it, p) for p, it in rest]):
+                    _rested[:] = []
+                else:
+                    _rested[:] = rest
+                _backlog["on"] = True
+                return written
+            written += len(items)
+        _rested[:] = []
+        _rest_spool.keep([])
+        _backlog["on"] = False
+        over = _rest_over["n"]
+        if over and _write_events([{"at": time.time(), "action": "self_rest_overflow", "n": over, "kept": written}]):
+            _rest_over["n"] = 0
+    return written
+
+
+def retry_backlog() -> int:
+    """Lo que quedó sin escribir al volver el disco, otra vez (lo llama el hilo que sigue los apagados)."""
+    if config.disk_resting() or not _has_backlog():
+        return 0
+    return flush_rested()
 
 
 def spill_rested() -> int:
     """El disco sigue en reposo sin fecha de vuelta (los directorios de Arx no han vuelto a montarse): lo que esperaba en
-    memoria pasa a /run/arx, delante de lo que ya esté ahí. Devuelve cuántas entradas."""
+    memoria pasa a /run/arx, delante de lo que ya esté ahí, si cabe en su tope. Devuelve cuántas entradas."""
     with _rested_lock:
         if not _rested or not config.disk_resting():
             return 0
-        recs = [{"f": path is not None and str(path) == str(files_path()), "e": list(items)} for path, items in _rested]
-        if not _rest_spool.give_back(recs):
+        if not _rest_spool.give_back([_record(items, path) for path, items in _rested], cap=True):
             return 0
         n = sum(len(items) for _path, items in _rested)
         _rested[:] = []
@@ -1856,22 +1889,31 @@ def spill_rested() -> int:
 def _append_events(items: list[dict], path=None) -> None:
     """Lo decidido, a gate_events.jsonl (el guardián lo lee por cursor y lo convierte en hallazgos), o las aperturas
     sensibles a gate_files.jsonl. Fuera del camino de la respuesta: en el hilo que anota. Con el disco en reposo (un
-    apagado), espera: en memoria hasta REST_EVENTS_MAX y después en /run/arx, en orden."""
+    apagado), espera: en memoria hasta REST_EVENTS_MAX y después en /run/arx, en orden. Lo que no se pudo escribir, y lo
+    que llega detrás, espera igual en /run, en su orden, hasta que se puede."""
     if not items:
         return
     with _rested_lock:
         if config.disk_resting():
+            _backlog["on"] = True
             if not _rest_over["n"] and sum(len(x) for _p, x in _rested) < REST_EVENTS_MAX and \
                     not _rest_spool.pending():
                 _rested.append((path, list(items)))
-            elif _rest_over["n"] or not _rest_spool.add({"f": path is not None and str(path) == str(files_path()),
-                                                          "e": list(items)}):
+            elif _rest_over["n"] or not _rest_spool.add(_record(items, path)):
                 _rest_over["n"] += len(items)
             return
-        _write_events(items, path)
+        if _has_backlog():
+            flush_rested()
+        if not _has_backlog() and _write_events(items, path):
+            return
+        if _rest_spool.add(_record(items, path)):
+            _backlog["on"] = True
+        else:
+            _rest_over["n"] += len(items)
 
 
-def _write_events(items: list[dict], path=None) -> None:
+def _write_events(items: list[dict], path=None) -> bool:
+    """True si quedó escrito."""
     path = path or events_path()
     try:
         if os.path.exists(path) and os.path.getsize(path) > EVENTS_MAX_BYTES:
@@ -1880,8 +1922,9 @@ def _write_events(items: list[dict], path=None) -> None:
         with os.fdopen(fd, "a", encoding="utf-8", errors="backslashreplace") as f:
             for e in items:
                 f.write(json.dumps(e, ensure_ascii=False, default=str) + "\n")
+        return True
     except OSError:
-        pass
+        return False
 
 
 def _proc_start() -> int | None:

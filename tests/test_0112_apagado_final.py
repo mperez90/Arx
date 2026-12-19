@@ -39,7 +39,8 @@ class _Clean(unittest.TestCase):
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
         self.addCleanup(gate._rested.clear)
-        self.addCleanup(config._rest.update, on=False)
+        self.addCleanup(gate._backlog.update, on=None)
+        self.addCleanup(config._rest.update, on=False, held=None)
         self.addCleanup(sdbus._bus.update, vfs=None, foreign=None)
         sdbus._bus.update(vfs=None, foreign=None)
         config._rest["on"] = False

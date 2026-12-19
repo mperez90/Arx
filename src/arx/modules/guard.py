@@ -1207,7 +1207,37 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(ransomware.take, [])                          # W6: cifrado masivo (el vigía ya congeló)
     out += _quietly(_recovery_take, [])                           # B3: las versiones para recuperar lo cifrado
     out += _quietly(lambda: _selfprotect_keep(), [])              # B4: el drop-in que niega systemctl stop
+    out += _quietly(_places_findings, [])                         # 0.1.2 · apagado: sus directorios, borrados o cambiados
     out += _quietly(_vulns_tick, [])                              # C1: vulnerabilidades conocidas (cada día)
+    return out
+
+
+def _places_findings() -> list[dict]:
+    """Los directorios donde escribe Arx, borrados o sustituidos en su sitio sin desmontar nada: no es un reposo, es
+    otra cosa. Uno borrado se vuelve a crear con sus permisos; los dos se avisan en crítico, y Arx sigue en marcha."""
+    got = config.places_check()
+    out = []
+    for path in got["gone"]:
+        mode = 0o750 if path == str(config.log_dir()) else 0o700
+        try:
+            os.makedirs(path, mode=mode, exist_ok=True)
+            os.chmod(path, mode)
+        except OSError as _err:
+            vitals.swallowed("guard._places_findings", _err)
+        out.append({"kind": "self_tamper", "sev": "crit",
+                    "detail": tr("{path}, where Arx writes, was deleted while Arx was running: Arx created it again "
+                                 "and goes on", path=path),
+                    "why": tr("nothing legitimate deletes Arx's directories while it runs: look at who did it"),
+                    "fp_key": f"self_tamper|place_gone|{path}|{int(time.time()) // 3600}"})
+    for path in got["replaced"]:
+        out.append({"kind": "self_tamper", "sev": "crit",
+                    "detail": tr("{path}, where Arx writes, was replaced by another directory while Arx was running; "
+                                 "Arx goes on writing there", path=path),
+                    "why": tr("nothing legitimate swaps Arx's directories while it runs (restoring a copy is done with "
+                              "Arx stopped): look at who did it and what is missing from the one before"),
+                    "fp_key": f"self_tamper|place_replaced|{path}|{int(time.time()) // 3600}"})
+    if got["gone"]:
+        config.places_check()           # el que se acaba de crear es el de ahora
     return out
 
 
@@ -2920,7 +2950,7 @@ def _disk_away_notice(cfg: dict) -> None:
     print("  ⚠ " + text, flush=True)
     response.handle({"kind": "self_tamper", "sev": "high", "detail": text,
                      "why": tr("a shutdown cancelled after unmounting leaves the empty directory of the root disk in "
-                               "place of Arx's; mount it again (for example:  sudo systemctl start local-fs.target) "
+                               "place of Arx's; mount it again (for example:  sudo mount -a) "
                                "and Arx writes everything in order"),
                      "fp_key": f"self_tamper|disk_away|{paths}|{int(time.time()) // 3600}"})
     threading.Thread(target=lambda: _quietly(lambda: notify.send(text, cfg, budget_s=30.0), None),

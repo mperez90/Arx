@@ -9573,14 +9573,30 @@ ES = {
     "a shutdown cancelled after unmounting leaves the empty directory of the root disk in place of Arx's: if it was not you, look at who started and cancelled it":
         "un apagado cancelado después de desmontar deja el directorio vacío del disco raíz en lugar del de Arx: si no "
         "fuiste tú, mira quién lo empezó y lo canceló",
+    "{path}, where Arx writes, was deleted while Arx was running: Arx created it again and goes on":
+        "{path}, donde escribe Arx, se borró con Arx en marcha: Arx lo volvió a crear y sigue",
+    "nothing legitimate deletes Arx's directories while it runs: look at who did it":
+        "nada legítimo borra los directorios de Arx mientras está en marcha: mira quién lo hizo",
+    "{path}, where Arx writes, was replaced by another directory while Arx was running; Arx goes on writing there":
+        "{path}, donde escribe Arx, se sustituyó por otro directorio con Arx en marcha; Arx sigue escribiendo ahí",
+    "nothing legitimate swaps Arx's directories while it runs (restoring a copy is done with Arx stopped): look at who did it and what is missing from the one before":
+        "nada legítimo cambia los directorios de Arx mientras está en marcha (una copia se restaura con Arx parado): "
+        "mira quién lo hizo y qué falta del de antes",
+    "DNS watch: its directory is not mounted yet; starting again to see it when it is back":
+        "vigía de DNS: su directorio aún no está montado; vuelve a arrancar para verlo cuando vuelva",
+    "a shutdown is in progress: Arx's gate takes codes again when it ends or is cancelled":
+        "hay un apagado en curso: el gate de Arx vuelve a tomar códigos cuando termine o se cancele",
+    "Arx's state directory is not mounted: Arx's gate takes codes again as soon as it is mounted (for example:  sudo mount -a)":
+        "el directorio de estado de Arx no está montado: el gate de Arx vuelve a tomar códigos en cuanto se monte (por "
+        "ejemplo:  sudo mount -a)",
     "Arx's gate: waiting for {paths} to be mounted again before reading its state":
         "gate de Arx: espera a que {paths} vuelva a montarse antes de leer su estado",
     "{paths} is not the directory of this boot: it was unmounted and has not come back. Arx writes nothing in its place and keeps what it would write in memory and in /run until it is mounted again":
         "{paths} no es el directorio de este arranque: se desmontó y no ha vuelto. Arx no escribe nada en su lugar y "
         "guarda lo que escribiría en memoria y en /run hasta que vuelva a montarse",
-    "a shutdown cancelled after unmounting leaves the empty directory of the root disk in place of Arx's; mount it again (for example:  sudo systemctl start local-fs.target) and Arx writes everything in order":
+    "a shutdown cancelled after unmounting leaves the empty directory of the root disk in place of Arx's; mount it again (for example:  sudo mount -a) and Arx writes everything in order":
         "un apagado cancelado después de desmontar deja el directorio vacío del disco raíz en lugar del de Arx; vuelve "
-        "a montarlo (por ejemplo:  sudo systemctl start local-fs.target) y Arx lo escribe todo en orden",
+        "a montarlo (por ejemplo:  sudo mount -a) y Arx lo escribe todo en orden",
     "DNS watch: stopping ({why})":
         "vigía de DNS: se para ({why})",
     "watch the DNS answers this host receives, from boot (systemd runs it)":

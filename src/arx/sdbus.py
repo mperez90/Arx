@@ -822,6 +822,11 @@ def system_state(path: str = PRIVATE) -> str | None:
     return got if isinstance(got, str) else None
 
 
+def manager_property(name: str, path: str = PRIVATE):
+    """Una propiedad del gestor (p. ej. SoftRebootsCount); None si no se pudo o no la tiene."""
+    return _call(MANAGER[0], "org.freedesktop.DBus.Properties", "Get", "ss", [MANAGER[1], name], "v", path=path)
+
+
 def start_unit(unit: str, mode: str = "replace", path: str = PRIVATE) -> bool:
     """Arranca una unidad (StartUnit), sin lanzar ningún proceso. True si systemd aceptó el trabajo."""
     return isinstance(_call(*MANAGER, "StartUnit", "ss", [unit, mode], "o", path=path), str)

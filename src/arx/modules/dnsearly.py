@@ -746,6 +746,11 @@ def run_service(cfg: dict | None = None) -> int:
                 if not pending:          # con los directorios de este arranque (config.places_away)
                     config.disk_rest(False)
                     resting = config.disk_resting()
+                    if resting and (config.rest_held() or 0) >= selfprotect.REMOUNT_WAIT_S:
+                        # su espacio de montajes se fijó al arrancar: uno nuevo, para ver el montaje cuando vuelva
+                        print(tr("DNS watch: its directory is not mounted yet; starting again to see it when it is "
+                                 "back"), flush=True)
+                        return 0
             if time.monotonic() - last_dog >= WATCHDOG_EVERY_S:
                 last_dog = time.monotonic()
                 gate._sd_notify("WATCHDOG=1")
@@ -958,8 +963,9 @@ After=local-fs.target arx-firewall.service
 Before=network-pre.target cloud-init-local.service arx.service shutdown.target
 Wants=network-pre.target
 Conflicts=shutdown.target
-# The directory where it writes its state, mounted before it starts (also after a cancelled shutdown that unmounted it).
-RequiresMountsFor=/var/lib/arx /var/log/arx
+# After the mounts of the directory where it writes its state, when it has its own (only order: a mount that fails does
+# not keep it from starting).
+After=var.mount var-lib.mount var-lib-arx.mount
 StartLimitIntervalSec=300
 StartLimitBurst=30
 

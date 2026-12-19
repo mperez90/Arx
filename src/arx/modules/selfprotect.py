@@ -1443,6 +1443,8 @@ class Keeper:
         self.returning: dict | None = None     # tras una cancelación: lo que vuelve, y cuándo se mira otra vez
         self.jobless_since: float | None = None   # desde cuándo no queda nada que vaya a terminar el apagado seguido
         self.away_told = False                 # ya dijo que los directorios de Arx no han vuelto a montarse
+        self.mounts_next: tuple | None = None  # cuándo se vuelven a pedir sus montajes (y la espera de ahora)
+        self.settle: dict | None = None        # tras una cancelación tardía: cuándo se repite el «replace»
         self.watch_path = watch_path
         self.events: list[dict] = list(getattr(self, "_early_events", []))   # lo que vio _load_auth al arrancar
         self.lock = threading.Lock()
@@ -1945,6 +1947,11 @@ class Keeper:
                 return
             if not self.shutdown and config.rest_held() is not None:
                 self._rest_back()
+            if not self.shutdown and self.settle is not None:
+                self._settle_again(now)
+            if not self.shutdown and not config.disk_resting():
+                from arx.modules import gate as _gate
+                _gate.retry_backlog()   # lo que no se pudo escribir al volver el disco, otra vez
             if self.returning is not None:
                 self._follow_return(now)
             if not self.shutdown:
@@ -2001,9 +2008,22 @@ class Keeper:
         escribe cuando vuelven)."""
         self._rest(False)
         held = config.rest_held()
+        now = time.monotonic()
         if held is None:
             self.away_told = False
+            self.mounts_next = None
+            self._unmark()
+            # lo que el apagado paró y aún no ha vuelto (p. ej. lo que no pudo arrancar mientras faltaban), otra vez
+            if self.returning is None and shutdown_pending() is False:
+                from arx import sdbus
+                self._begin_return(now, late=sdbus.system_state() == "stopping")
             return
+        # mientras tanto, si ningún apagado sigue, se piden sus montajes (con una espera que crece)
+        if self.mounts_next is None or now >= self.mounts_next[0]:
+            delay = RETURN_FIRST_S if self.mounts_next is None else min(self.mounts_next[1] * 2, RETURN_STEP_MAX_S)
+            self.mounts_next = (now + delay, delay)
+            if shutdown_pending() is False:
+                request_mounts()
         if held >= REMOUNT_WAIT_S and not self.away_told:
             self.away_told = True
             away = config.places_away()
@@ -2051,25 +2071,42 @@ class Keeper:
         if down:
             self._shutdown_begins(min(mono, now))
             return
-        try:
-            os.unlink(SHUTDOWN_MARK)
-        except OSError:
-            pass
-        self._rest(False)               # lo apartado desde que arrancó, al disco
+        self._rest(False)               # lo apartado desde que arrancó, al disco (si sus directorios están)
+        self._unmark()
 
     def _begin_return(self, now: float, at_once: bool = True, late: bool = False) -> None:
         """Tras una cancelación: lo de return_units() que no está en marcha se devuelve (ver _follow_return). Si todo
         estaba en marcha, nada que hacer ni que decir. Sin `at_once`, desde la siguiente vuelta del hilo que lo sigue.
         `late`: cancelado después de alcanzar shutdown.target (ver _settle_manager)."""
         wanted = [u for u in return_units() if not unit_alive(u)]
+        if config.rest_held() is not None and shutdown_pending() is False:
+            request_mounts()            # antes que las unidades (que van después de sus montajes, solo en orden)
+            self.mounts_next = (now + RETURN_FIRST_S, RETURN_FIRST_S)
         if late and "arx.service" not in wanted:
             self._settle_manager()
+        if late:                        # y si el gestor sigue en «stopping», otra vez más tarde (ver _settle_again)
+            self.settle = {"next": now + RETURN_FIRST_S, "delay": RETURN_FIRST_S}
         if not wanted:
             self.returning = None
             return
         self.returning = {"since": now, "next": now, "delay": RETURN_FIRST_S, "wanted": wanted, "late": late}
         if at_once:
             self._follow_return(now)
+
+    def _settle_again(self, now: float) -> None:
+        """Tras una cancelación tardía: mientras el gestor siga en «stopping» sin nada pendiente que termine un apagado,
+        el «replace» de arx.service se repite, con una espera que crece (RETURN_FIRST_S, el doble cada vez, hasta
+        RETURN_STEP_MAX_S)."""
+        from arx import sdbus
+        st = self.settle
+        if st is None or now < st["next"]:
+            return
+        if sdbus.system_state() != "stopping":
+            self.settle = None
+            return
+        self._settle_manager()
+        st["delay"] = min(st["delay"] * 2, RETURN_STEP_MAX_S)
+        st["next"] = now + st["delay"]
 
     def _settle_manager(self) -> None:
         """Un apagado cancelado después de alcanzar shutdown.target deja al gestor en «stopping»: shutdown.target sigue
@@ -2114,7 +2151,7 @@ class Keeper:
                 self.shutdown = True
                 self.shutdown_at = time.monotonic() if now is None else now
                 self.stuck_at = self.jobless_since = None
-                self.returning = None
+                self.returning = self.settle = None
                 self.shutdown_jobs = shutdown_job_ids()
                 self._mark(self.shutdown_at)
             self._rest(True)
@@ -2136,12 +2173,20 @@ class Keeper:
             self.shutdown_power = False
             self.shutdown_at = self.stuck_at = self.jobless_since = None
             self.shutdown_jobs = frozenset()
-            try:
-                os.unlink(SHUTDOWN_MARK)
-            except OSError:
-                pass
             self._allow_systemd()
             self._rest(False)
+            self._unmark()
+
+    def _unmark(self) -> None:
+        """La marca del apagado se borra cuando el disco ya ha vuelto. Mientras los directorios de Arx no vuelvan a
+        montarse, se queda: un gate que vuelve a arrancar en ese tiempo reposa desde el arranque y usa los directorios
+        que dejó el anterior en /run, no lo que haya en su sitio (ver gate_places)."""
+        if config.rest_held() is not None:
+            return
+        try:
+            os.unlink(SHUTDOWN_MARK)
+        except OSError:
+            pass
 
     @staticmethod
     def _shutdown_mark() -> float | None:
@@ -2170,16 +2215,16 @@ class Keeper:
             return
         if config.disk_resting() == bool(on):
             return
-        config.disk_rest(on)
-        if not on and config.disk_resting():
-            from arx.modules import gate as _gate
-            _gate.spill_rested()        # sin fecha de vuelta: lo que esperaba en memoria, a /run
-            return
-        if not on:
-            from arx.modules import gate as _gate
-            _gate.flush_rested()
-            if self._auth_dirty:
-                self._persist_auth()
+        from arx.modules import gate as _gate
+        with _gate._rested_lock:        # quitar el reposo y escribir lo apartado, sin que nada se cuele en medio
+            config.disk_rest(on)
+            if not on and config.disk_resting():
+                _gate.spill_rested()    # sin fecha de vuelta: lo que esperaba en memoria, a /run
+                return
+            if not on:
+                _gate.flush_rested()
+        if not on and self._auth_dirty:
+            self._persist_auth()
 
     @staticmethod
     def _start_units(units: list[str], mode: str) -> list[str]:
@@ -3265,7 +3310,7 @@ class Keeper:
         # tras un reinicio valdría otra vez)
         resting = config.disk_resting()
         if resting and not self._state_writable():
-            return {"ok": False, "why": "shutting_down", "wait": 0}
+            return {"ok": False, "why": self._rest_why(), "wait": 0}
         why, info = accounts.verify_request(self.accts, self.auth, {**req, "account": name, "perm": perm,
                                                                     "channel": channel,
                                                                     "mode": "code" if code_only else None},
@@ -3283,7 +3328,7 @@ class Keeper:
         if not self._persist_auth(now=resting) and resting:
             with self.state_lock:
                 self.grants.pop(token, None)
-            return {"ok": False, "why": "shutting_down", "wait": 0}
+            return {"ok": False, "why": self._rest_why(), "wait": 0}
         self._event("self_authorized", peer=pid, account=name, channel=channel, perm=perm, factor=info.get("factor"),
                     what=str(info.get("action") or "")[:120])
         rehash = info.get("rehash")
@@ -3894,7 +3939,7 @@ class Keeper:
         name = str(req.get("account") or "")[:32]
         resting = config.disk_resting()
         if resting and not self._state_writable():
-            return "shutting_down", name   # 0.1.2 · apagado: ver _authorize
+            return self._rest_why(), name   # 0.1.2 · apagado: ver _authorize
         why, _info = accounts.verify_request(self.accts, self.auth, {**req, "account": name, "perm": perm,
                                                                      "channel": accounts.LOCAL, "mode": None},
                                              lock=self.state_lock, require_key=self._require_key())
@@ -3902,8 +3947,12 @@ class Keeper:
             self._event("self_auth_refused", peer=pid, comm=_comm(pid) if pid else None, account=name,
                         channel=accounts.LOCAL, why=why, perm=perm)
         elif resting and not self._persist_auth(now=True):
-            return "shutting_down", name
+            return self._rest_why(), name
         return why, name
+
+    def _rest_why(self) -> str:
+        """Por qué el gate no toma ahora un código: un apagado en curso, o sus directorios aún sin volver a montarse."""
+        return "shutting_down" if self.shutdown or config.rest_held() is None else "disk_away"
 
     def _refresh_accounts(self, req: dict, pid) -> dict:
         """rc14 (B1): tras cambiar SU clave, quien lo hizo, con las credenciales de la foto de antes, hace que el gate
@@ -4450,16 +4499,76 @@ def shutdown_mark() -> float | None:
 
 
 def gate_places() -> None:
-    """El gate, al arrancar y antes de escribir nada: si sigue un apagado que seguía el anterior (su marca), el disco
-    reposa desde ya; los directorios donde escribe Arx, los de este arranque: los que dejó en /run el gate anterior si
-    sigue ese apagado, o los de ahora, que deja en /run para el guardián y el vigía."""
+    """El gate, al arrancar y antes de escribir nada: si sigue un apagado que seguía el anterior, o el disco aún no ha
+    vuelto (su marca), el disco reposa desde ya; los directorios donde escribe Arx, los de este arranque: los que dejó en
+    /run el gate anterior en ese caso (si son de este arranque: la misma raíz y la misma cuenta de soft-reboots), o los
+    de ahora, que deja en /run para el guardián y el vigía."""
+    from arx import sdbus
+    soft = sdbus.manager_property("SoftRebootsCount")
+    soft = soft if isinstance(soft, int) and not isinstance(soft, bool) else None
     mark = shutdown_mark()
+    doc = config.published_doc(soft) if mark is not None else None
+    if mark is not None and doc is None:
+        mark = None                     # de otro arranque (otra raíz o un soft-reboot): no vale
     if mark is not None:
         config.disk_rest(True)
-    ref = config.published_places() if mark is not None else None
-    config.remember_places(ref)
-    if ref is None:
-        config.publish_places()
+    if doc is not None:
+        config.remember_places(doc["places"], doc["mounts"])
+    else:
+        config.remember_places(None, active_mounts(config.place_paths()))
+        config.publish_places(soft)
+
+
+def mount_unit_name(path: str) -> str:
+    """El nombre de la unidad de montaje de systemd para `path` (lo que hace `systemd-escape --path --suffix=mount`)."""
+    p = os.path.normpath("/" + str(path)).strip("/")
+    if not p:
+        return "-.mount"
+    out = []
+    for i, ch in enumerate(p):
+        if ch == "/":
+            out.append("-")
+        elif (ch.isascii() and ch.isalnum()) or ch in ":_" or (ch == "." and i > 0):
+            out.append(ch)
+        else:
+            out.extend(f"\\x{b:02x}" for b in ch.encode("utf-8"))
+    return "".join(out) + ".mount"
+
+
+def mount_units_for(path: str) -> list[str]:
+    """Las unidades de montaje que pueden hacer falta para llegar a `path`: la suya y las de cada antecesor salvo /
+    (como RequiresMountsFor=), de la más corta a la más larga."""
+    parts = [x for x in os.path.normpath("/" + str(path)).split("/") if x]
+    return [mount_unit_name("/" + "/".join(parts[:i])) for i in range(1, len(parts) + 1)]
+
+
+def active_mounts(paths: list[str]) -> list[str]:
+    """De las unidades de montaje que cubren esas rutas, las que están en marcha ahora (las de este arranque)."""
+    from arx import sdbus
+    out = []
+    for place in paths:
+        for unit in mount_units_for(place):
+            if unit in out:
+                continue
+            if (sdbus.show(unit, ("ActiveState",)) or {}).get("ActiveState") == "active":
+                out.append(unit)
+    return out
+
+
+def request_mounts() -> list[str]:
+    """Pide a systemd, con «replace», los montajes que cubrían los directorios de Arx en este arranque y ya no están en
+    marcha: tras un apagado cancelado después de desmontarlos, los vuelve a montar (y para umount.target, con el que
+    chocan). Solo esos: una unidad de montaje que aparezca después para esas rutas no se pide. Las unidades de Arx no
+    dependen de ellos: si un montaje falla, Arx arranca igual y espera a sus directorios. Devuelve las que pidió."""
+    from arx import sdbus
+    asked = []
+    for unit in config.places_mounts():
+        props = sdbus.show(unit, ("LoadState", "ActiveState")) or {}
+        if props.get("LoadState") != "loaded" or props.get("ActiveState") in ("active", "activating"):
+            continue
+        if sdbus.start_unit(unit, mode="replace"):
+            asked.append(unit)
+    return asked
 
 
 PLACES_WAIT_S = 25.0   # dentro de TimeoutStartSec=30 de arx-gate.service
@@ -4468,17 +4577,16 @@ PLACES_WAIT_S = 25.0   # dentro de TimeoutStartSec=30 de arx-gate.service
 def wait_places(wait_s: float = PLACES_WAIT_S, sleep=time.sleep) -> bool:
     """Un gate que arranca con los directorios de Arx desmontados (un apagado cancelado después de desmontarlos) no lee
     ni escribe nada de ellos hasta que vuelven: ni su estado ni los secretos de las cuentas. Mientras espera, si ningún
-    apagado sigue, arranca arx.service con «replace», que los monta antes (RequiresMountsFor=). True si volvieron; si no,
-    el gate sale con error y systemd lo vuelve a arrancar (Restart=on-failure), que espera otra vez."""
+    apagado sigue, pide sus montajes (request_mounts). True si volvieron; si no, el gate sale con error y systemd lo
+    vuelve a arrancar (Restart=on-failure), que espera otra vez."""
     deadline = time.monotonic() + wait_s
     asked = False
     while config.places_away():
         if not asked and shutdown_pending() is False:
-            from arx import sdbus
             asked = True
             print(tr("Arx's gate: waiting for {paths} to be mounted again before reading its state",
                      paths=", ".join(config.places_away())), flush=True)
-            sdbus.start_unit("arx.service", mode="replace")
+            request_mounts()
         if time.monotonic() >= deadline:
             return False
         sleep(1.0)
@@ -4487,8 +4595,11 @@ def wait_places(wait_s: float = PLACES_WAIT_S, sleep=time.sleep) -> bool:
 
 def service_places() -> None:
     """El guardián y el vigía, al arrancar: los directorios de este arranque, los que dejó el gate en /run (o, sin gate,
-    los de ahora)."""
-    config.remember_places(config.published_places())
+    o si son de otro arranque, los de ahora)."""
+    from arx import sdbus
+    soft = sdbus.manager_property("SoftRebootsCount")
+    doc = config.published_doc(soft if isinstance(soft, int) and not isinstance(soft, bool) else None)
+    config.remember_places(*((doc["places"], doc["mounts"]) if doc else (None, None)))
 
 
 def stuck_key(mono: float | None = None) -> str:
