@@ -51,6 +51,8 @@ class VM:
             elif code == 0x07:
                 r[dst] = (r[dst] + imm) & M64
             elif code == 0x1F:
+                if r[src] is None:
+                    raise AssertionError(f"r{src} leído tras una llamada (el verificador: !read_ok)")
                 r[dst] = (r[dst] - r[src]) & M64
             elif code in (0x79, 0x61):
                 r[dst] = self.mem.get(r[src] + off, 0) & (M64 if code == 0x79 else 0xFFFFFFFF)
@@ -76,6 +78,8 @@ class VM:
                 pc += off
             elif code == 0x85:
                 r[0] = self.helper(imm, r)
+                for i in range(1, 6):                 # una llamada no conserva r1-r5 (como el verificador)
+                    r[i] = None
             elif code == 0x95:
                 v = r[0]
                 return v - (1 << 64) if v >= 1 << 63 else v

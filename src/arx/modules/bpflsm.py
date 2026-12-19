@@ -262,12 +262,12 @@ def _s32(v: int) -> int:
 def _beat_ok(hb_fd: int | None) -> list:
     """0.1.2 (gatepin): solo se niega si el gate latió hace menos de GATE_GRACE_S. Fijado, el programa sigue
     enganchado aunque el gate muera; si el gate no vuelve, deja de negar solo (nada niega para siempre sin Arx).
-    Usa r0-r3; con el latido viejo, a «allow»."""
+    Usa r0-r3 y r9 (el programa no la usa); con el latido viejo, a «allow»."""
     if hb_fd is None:
         return []
     return [st_w(10, -36, 0), ld_map_fd(1, hb_fd), mov_reg(2, 10), add_imm(2, -36), call(HELPER_MAP_LOOKUP),
             ("jeq_imm", 0, 0, "allow"),
-            ldx_dw(3, 0, 0), call(HELPER_KTIME), insn(0x1F, 0, 3),        # r0 = ahora − latido (sub64 reg)
+            ldx_dw(9, 0, 0), call(HELPER_KTIME), insn(0x1F, 0, 9),        # r0 = ahora − latido (r9 sobrevive)
             insn(0x18, 2, 0, 0, _s32(GATE_GRACE_NS & 0xFFFFFFFF)), insn(0, 0, 0, 0, _s32(GATE_GRACE_NS >> 32)),
             ("jgt_reg", 0, 2, "allow")]
 
