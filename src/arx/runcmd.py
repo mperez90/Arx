@@ -281,7 +281,7 @@ def _userdb_may_add(name: str, gid: int | None = None) -> bool:
         except OSError:
             return True
         for n in names:
-            if n in (f"{name}.group", f"{gid}.group"):
+            if n.endswith(f":{name}.membership") or n in (f"{name}.group", f"{gid}.group"):
                 return True
             if n.endswith(".group") and _userdb_group_record(os.path.join(d, n), name, gid):
                 return True
