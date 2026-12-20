@@ -2916,16 +2916,22 @@ ES = {
     "protect it":
         'un cgroup de encima también limita al guardián; con el driver de cgroups systemd de kubelet, Arx lo '
         'compararía, lo repondría y lo protegería',
-    "{who} writes the limits of system.slice outside systemd: Arx warns about them but neither puts them back nor "
-    "protects them in the kernel; the guard's own limits, as always":
-        '{who} escribe los límites de system.slice fuera de systemd: Arx avisa de ellos, pero ni los repone ni los '
-        'protege en el núcleo; los del propio guardián, como siempre',
-    "the limits of system.slice are written by {who} outside systemd: Arx warns about them but neither puts them back "
-    "nor protects them in the kernel (with kubelet's systemd cgroup driver it would); the guard's own limits, as "
-    "always":
-        'los límites de system.slice los escribe {who} fuera de systemd: Arx avisa de ellos, pero ni los repone ni los '
-        'protege en el núcleo (con el driver de cgroups systemd de kubelet lo haría); los del propio guardián, como '
-        'siempre',
+    "{who} writes memory.max and pids.max of system.slice outside systemd: Arx warns about them but neither puts them "
+    "back nor protects them in the kernel; the rest, and the guard's own limits, as always":
+        '{who} escribe memory.max y pids.max de system.slice fuera de systemd: Arx avisa de ellos, pero ni los repone ni '
+        'los protege en el núcleo; el resto, y los límites del propio guardián, como siempre',
+    "memory.max and pids.max of system.slice are written by {who} outside systemd: Arx warns about them but neither "
+    "puts them back nor protects them in the kernel (with kubelet's systemd cgroup driver it would; "
+    "protect.slice_writer none turns it off); the rest, and the guard's own limits, as always":
+        'memory.max y pids.max de system.slice los escribe {who} fuera de systemd: Arx avisa de ellos, pero ni los '
+        'repone ni los protege en el núcleo (con el driver de cgroups systemd de kubelet lo haría; protect.slice_writer '
+        'none lo quita); el resto, y los límites del propio guardián, como siempre',
+    "who writes memory.max and pids.max of system.slice outside systemd: auto (a real kubelet with the cgroupfs "
+    "driver), kubelet (said here) or none; those two are then warned about instead of put back and guarded in the "
+    "kernel":
+        'quién escribe memory.max y pids.max de system.slice fuera de systemd: auto (un kubelet de verdad con el driver '
+        'cgroupfs), kubelet (dicho aquí) o none; esos dos se avisan entonces en vez de reponerse y guardarse en el '
+        'núcleo',
     "systemd thaws {slice} every time it starts a service; the kernel holds that write from pid 1 so nobody can freeze "
     "Arx through the slice ({n} time(s)). systemd logs «Failed to thaw slice»: it is expected":
         'systemd descongela {slice} cada vez que arranca un servicio; el núcleo le retiene esa escritura a pid 1 para '

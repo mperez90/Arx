@@ -1006,23 +1006,27 @@ def _cgfiles_key(root: str) -> tuple | None:
     return tuple(key)
 
 
-def arx_cgfiles(root: str = CGROUP, now: float | None = None) -> dict[int, int]:
+_cgfiles_mode: list = [None]   # en el gate: protect.slice_writer de la configuración que tiene por buena (sync)
+
+
+def arx_cgfiles(root: str = CGROUP, now: float | None = None, writer_mode: str | None = None) -> dict[int, int]:
     """{inodo: rol} de los ficheros de control (kill, freeze, procs, threads) de los cgroups de Arx (también los de
     dentro) y de kill/freeze de system.slice, que los contiene a todos. rc12: el gate lo pide cada 2 s con la
     autoprotección puesta; los mismos cgroups (sin nada dentro) no se recorren otra vez antes de CGFILES_EVERY_S."""
     now = time.monotonic() if now is None else now
+    writer_mode = _cgfiles_mode[0] if writer_mode is None else writer_mode
     key = _cgfiles_key(root)
     if key is not None:
-        key = (key, bool(vitals.slice_writer()))   # kubelet (cgroupfs) que llega o se va: se vuelve a recorrer
+        key = (key, bool(vitals.slice_writer(mode=writer_mode)))   # kubelet que llega o se va: se vuelve a recorrer
     c = _cgfiles_cache
     if key is not None and key == c["key"] and c["value"] is not None and 0 <= now - c["at"] < CGFILES_EVERY_S:
         return dict(c["value"])
-    value = _arx_cgfiles(root)
+    value = _arx_cgfiles(root, writer_mode)
     c.update(key=key, at=now, value=dict(value))
     return value
 
 
-def _arx_cgfiles(root: str) -> dict[int, int]:
+def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
     from arx.modules import bpflsm
     out: dict[int, int] = {}
     for unit, role in PROTECTED_UNITS:
@@ -1046,11 +1050,13 @@ def _arx_cgfiles(root: str) -> dict[int, int]:
     # revisión R6c: los topes de system.slice (y de los cgroups de encima, mientras sean del sistema de ficheros de
     # cgroups) también limitan al guardián: con el rol que pid 1 puede tocar, como los suyos (systemd los vuelve a
     # aplicar); nadie más
-    # con kubelet (driver cgroupfs) escribiendo la reserva del sistema en system.slice, no: es legítimo y estable,
-    # y el núcleo se lo negaría (vitals.slice_writer; se avisa sin reponer y lo dice arx doctor)
-    d = "" if vitals.slice_writer() else root.rstrip("/")
+    # con kubelet (driver cgroupfs) escribiendo la reserva del sistema en system.slice, memory.max y pids.max no: lo que
+    # kubelet escribe es legítimo y estable, y el núcleo se lo negaría (vitals.slice_writer; se avisa sin reponer y lo
+    # dice arx doctor). memory.high y memory.swap.max, siempre
+    skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer(mode=writer_mode) else set()
+    d = root.rstrip("/")
     while d and os.path.exists(os.path.join(d, "cgroup.controllers")):
-        for name in bpflsm.CG_ATTR_FILES:
+        for name in (n for n in bpflsm.CG_ATTR_FILES if n not in skip):
             try:
                 out.setdefault(os.stat(os.path.join(d, name)).st_ino, bpflsm.ROLE_GATE)
             except OSError:
@@ -2407,6 +2413,7 @@ class Keeper:
             with section("keeper.procs"):
                 self.sg.protect(procs)
             with section("keeper.cgfiles"):
+                _cgfiles_mode[0] = self._slice_writer_mode()   # protect.slice_writer, de la configuración buena
                 self.sg.protect_files(arx_cgfiles())
                 self._sync_arx_files()
                 if getattr(self.sg, "tpm_guarded", False):
@@ -2449,6 +2456,11 @@ class Keeper:
             pass
         if hasattr(self.sg, "protect_arx_files"):
             self.sg.protect_arx_files(files)
+
+    def _slice_writer_mode(self) -> str:
+        """`protect.slice_writer`, de la configuración que el gate tiene por buena (aflojarlo pide cuenta)."""
+        good = self.files.get("config") if isinstance(getattr(self, "files", None), dict) else None
+        return vitals.slice_mode(good or self.cfg)
 
     def _tpm_strict(self) -> bool:
         """`protect.tpm_strict`, de la configuración que el gate tiene por buena (endurecer; aflojarlo pide cuenta)."""

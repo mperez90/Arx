@@ -950,8 +950,9 @@ def check_caps(m: dict, unit_caps=None, slice_caps=None) -> dict:
     if who and _slice_writer["told"] != who:   # dicho una vez: menos protección en los slices, y por qué
         _slice_writer["told"] = who
         _queue({"sev": "med", "kind": "self_tamper", "item": "system.slice",
-                "detail": tr("{who} writes the limits of system.slice outside systemd: Arx warns about them but neither "
-                             "puts them back nor protects them in the kernel; the guard's own limits, as always", who=who),
+                "detail": tr("{who} writes memory.max and pids.max of system.slice outside systemd: Arx warns about them "
+                             "but neither puts them back nor protects them in the kernel; the rest, and the guard's own "
+                             "limits, as always", who=who),
                 "why": tr("a cgroup above the guard limits it too; with kubelet's systemd cgroup driver Arx would "
                           "compare, put back and protect it"),
                 "fp_key": f"self_tamper|slicewriter|{who}"})
@@ -1012,9 +1013,28 @@ SLICE_WRITER_S = 60.0
 _slice_writer: dict = {"at": float("-inf"), "who": None, "told": None}
 
 
-def _kubelet_driver(pid: str, proc: str) -> str:
-    """El driver de cgroups de un kubelet: --cgroup-driver, o cgroupDriver en su --config (por omisión, cgroupfs:
-    el valor por defecto de KubeletConfiguration)."""
+SLICE_WRITER_KEYS = ("max", "pids_max")   # lo que kubelet escribe en system.slice (system-reserved): memory.max y pids.max
+
+
+def _root_only(path: str) -> bool:
+    """¿El fichero y cada directorio por encima son de root y nadie más puede escribirlos? (un /tmp/kubelet, no)"""
+    try:
+        p = os.path.realpath(path)
+        while True:
+            st = os.stat(p)
+            if st.st_uid != 0 or st.st_mode & 0o022:
+                return False
+            up = os.path.dirname(p)
+            if up == p:
+                return True
+            p = up
+    except OSError:
+        return False
+
+
+def _kubelet_driver(pid: str, proc: str) -> str | None:
+    """El driver de cgroups de un kubelet, dicho por él: --cgroup-driver, o cgroupDriver en su --config (un fichero
+    solo de root). None si no lo dice: no se supone (revisión N1)."""
     raw = _read(f"{proc}/{pid}/cmdline") or ""
     args = [a for a in raw.split("\0") if a]
     conf = None
@@ -1027,21 +1047,57 @@ def _kubelet_driver(pid: str, proc: str) -> str:
             else:
                 continue
             if flag == "--cgroup-driver":
-                return val.strip()
+                return val.strip() or None
             conf = val
-    for line in (_read(conf) or "").splitlines() if conf else []:
+    if not conf or not _root_only(conf):
+        return None
+    for line in (_read(conf) or "").splitlines():
         k, _, v = line.strip().partition(":")
         if k.strip() == "cgroupDriver":
-            return v.strip().strip("\"'") or "cgroupfs"
-    return "cgroupfs"
+            return v.strip().strip("\"'") or None
+    return None
 
 
-def slice_writer(proc: str = "/proc", now: float | None = None) -> str | None:
+def _real_kubelet(pid: str, proc: str) -> bool:
+    """Un kubelet de verdad, no un proceso con ese nombre (revisión N1): de root, su ejecutable y los directorios de
+    encima solo de root, y en el cgroup de kubelet.service."""
+    status = _kv((_read(f"{proc}/{pid}/status") or "").replace(":\t", " ").replace(":", " "))
+    if status.get("Uid") != "0":
+        return False
+    try:
+        exe = os.readlink(f"{proc}/{pid}/exe")
+    except OSError:
+        return False
+    if exe.endswith(" (deleted)") or not _root_only(exe):
+        return False
+    cg = next((ln[3:].strip() for ln in (_read(f"{proc}/{pid}/cgroup") or "").splitlines() if ln.startswith("0::")),
+              None)
+    return cg == "/system.slice/kubelet.service"
+
+
+def slice_mode(cfg: dict | None = None) -> str:
+    """`protect.slice_writer`: «auto» (un kubelet de verdad con el driver cgroupfs), «kubelet» (lo dice quien tiene
+    cuenta) o «none» (nunca). Aflojarlo pide cuenta; el gate lo lee de la configuración que tiene por buena."""
+    if cfg is None:
+        try:
+            cfg = config.load_config()
+        except (OSError, SystemExit, ValueError):
+            cfg = {}
+    mode = ((cfg or {}).get("protect") or {}).get("slice_writer")
+    return mode if mode in ("auto", "kubelet", "none") else "auto"
+
+
+def slice_writer(proc: str = "/proc", now: float | None = None, mode: str | None = None) -> str | None:
     """Quien escribe de forma legítima y estable los topes de system.slice sin pasar por systemd: kubelet con el driver
-    cgroupfs (su reserva para el sistema, system-reserved, sobre /system.slice). Con él, los topes de los slices de
-    encima del guardián se avisan pero no se reponen ni se guardan en el núcleo (pelearían con kubelet cada 10 s); los
-    del propio guardián, como siempre. Con el driver systemd, kubelet pasa por pid 1 y no hace falta. None si nadie.
-    Se mira como mucho cada SLICE_WRITER_S."""
+    cgroupfs (su reserva para el sistema, system-reserved, sobre /system.slice). Con él, memory.max y pids.max de los
+    slices de encima se avisan pero no se reponen ni se guardan en el núcleo (pelearían con kubelet cada 10 s);
+    memory.high y memory.swap.max, como siempre, y los topes del propio guardián también. Con el driver systemd,
+    kubelet pasa por pid 1 y no hace falta. None si nadie. Lo automático se mira como mucho cada SLICE_WRITER_S."""
+    mode = slice_mode() if mode is None else mode
+    if mode == "none":
+        return None
+    if mode == "kubelet":
+        return "kubelet (protect.slice_writer)"
     now = time.monotonic() if now is None else now
     if 0 <= now - _slice_writer["at"] < SLICE_WRITER_S:
         return _slice_writer["who"]
@@ -1053,7 +1109,7 @@ def slice_writer(proc: str = "/proc", now: float | None = None) -> str | None:
     for pid in pids:
         if (_read(f"{proc}/{pid}/comm") or "").strip() != "kubelet":
             continue
-        if _kubelet_driver(pid, proc) == "cgroupfs":
+        if _real_kubelet(pid, proc) and _kubelet_driver(pid, proc) == "cgroupfs":
             who = "kubelet (cgroupfs)"
             break
     _slice_writer.update(at=now, who=who)
@@ -1082,12 +1138,13 @@ def _check_caps_above(m: dict, slice_caps=None) -> dict:
                 known = st["caps"] = fresh
         if known is None:
             continue    # sin systemd no se sabe qué debería tener: nada con qué comparar
-        writer = slice_writer()
         for key, cur in list(caps.items()):
             if not _lower(cur, known.get(key), key):
                 continue
             name = f"{unit}/{_CAP_FILES[key]}"
-            if writer:   # lo escribe kubelet (cgroupfs) fuera de systemd: se dice, sin reponer ni pelear con él
+            writer = slice_writer() if key in SLICE_WRITER_KEYS else None
+            if writer:   # lo escribe kubelet (cgroupfs) fuera de systemd: se dice, sin
+                # reponer ni pelear con él; memory.high y memory.swap.max no los escribe: esos, como siempre
                 tag = ("writer", name, cur)
                 if tag not in _caps["told"]:
                     _caps["told"].add(tag)
@@ -1303,9 +1360,10 @@ def memory_problems(m: dict | None) -> tuple[list[str], list[str]]:
         return [], []
     bad, warn = _memory_problems(m)
     if m.get("slice_writer"):   # revisión de R6c: por qué los topes de system.slice no se reponen ni se protegen
-        warn = warn + [tr("the limits of system.slice are written by {who} outside systemd: Arx warns about them but "
-                          "neither puts them back nor protects them in the kernel (with kubelet's systemd cgroup "
-                          "driver it would); the guard's own limits, as always", who=m["slice_writer"])]
+        warn = warn + [tr("memory.max and pids.max of system.slice are written by {who} outside systemd: Arx warns "
+                          "about them but neither puts them back nor protects them in the kernel (with kubelet's "
+                          "systemd cgroup driver it would; protect.slice_writer none turns it off); the rest, and the "
+                          "guard's own limits, as always", who=m["slice_writer"])]
     return bad, warn
 
 

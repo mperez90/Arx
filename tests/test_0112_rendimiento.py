@@ -615,52 +615,90 @@ class CapsArxInstallsAndCapsAbove(StateDir):
         self.assertEqual(sdbus.type_iface("session-4.scope"), "org.freedesktop.systemd1.Scope")
         self.assertEqual(sdbus.type_iface("ssh.socket"), "org.freedesktop.systemd1.Socket")
 
-    def proc(self, **kubelets):
-        """Un /proc con los procesos dados: {pid: (comm, argumentos)}."""
+    def proc(self, procs: dict, uid="0", cgroup="/system.slice/kubelet.service"):
+        """Un /proc con los procesos dados: {pid: (comm, argumentos, ejecutable)}."""
+        import shutil as _sh
         p = os.path.join(self.d, "proc")
-        for pid, (comm, args) in kubelets.items():
+        _sh.rmtree(p, True)
+        for pid, (comm, args, exe) in procs.items():
             os.makedirs(os.path.join(p, pid))
-            with open(os.path.join(p, pid, "comm"), "w") as f:
-                f.write(comm + "\n")
-            with open(os.path.join(p, pid, "cmdline"), "w") as f:
-                f.write("\0".join(args) + "\0")
+            for name, text in (("comm", comm + "\n"), ("cmdline", "\0".join(args) + "\0"),
+                               ("status", f"Name:\t{comm}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+                               ("cgroup", f"0::{cgroup}\n")):
+                with open(os.path.join(p, pid, name), "w") as f:
+                    f.write(text)
+            os.symlink(exe, os.path.join(p, pid, "exe"))
         return p
 
-    def test_kubelet_with_the_cgroupfs_driver_writes_the_slice(self):
-        conf_systemd = os.path.join(self.d, "k-systemd.yaml")
+    def test_a_process_named_kubelet_is_not_kubelet(self):
+        """Revisión N1: `cp /bin/sleep /tmp/kubelet; /tmp/kubelet 1d` no cambia nada: el ejecutable no es solo de root
+        (aquí, ni de root), y sin decir su driver no se supone cgroupfs."""
+        fake = os.path.join(self.d, "kubelet")
+        open(fake, "w").close()
+        for args in ([fake, "1d"], [fake, "--cgroup-driver=cgroupfs"]):
+            vitals.reset()
+            self.assertIsNone(vitals.slice_writer(proc=self.proc({"4242": ("kubelet", args, fake)}), mode="auto"))
+        self.assertFalse(vitals._root_only(fake))
+        self.assertFalse(vitals._root_only("/tmp"))                         # un directorio que escribe cualquiera
+
+    def test_a_real_kubelet_says_its_driver(self):
+        conf = os.path.join(self.d, "config.yaml")
+        exe = "/usr/bin/kubelet"
+        with open(conf, "w") as f:
+            f.write("kind: KubeletConfiguration\ncgroupDriver: cgroupfs\n")
+        conf_systemd = os.path.join(self.d, "config-systemd.yaml")
         with open(conf_systemd, "w") as f:
             f.write("kind: KubeletConfiguration\ncgroupDriver: systemd\n")
-        import shutil as _sh
-        cases = ((["/usr/bin/kubelet", "--cgroup-driver=cgroupfs"], "kubelet (cgroupfs)"),
-                 (["/usr/bin/kubelet", "--config", conf_systemd], None),
-                 (["/usr/bin/kubelet"], "kubelet (cgroupfs)"),          # el valor por omisión de kubelet
-                 (["/usr/bin/kubelet", "--cgroup-driver", "systemd"], None))
-        for args, want in cases:
-            vitals.reset()
-            _sh.rmtree(os.path.join(self.d, "proc"), True)
-            self.assertEqual(vitals.slice_writer(proc=self.proc(**{"4242": ("kubelet", args)})), want, args)
-        vitals.reset()
-        _sh.rmtree(os.path.join(self.d, "proc"), True)
-        self.assertIsNone(vitals.slice_writer(proc=self.proc(**{"7": ("sshd", ["sshd"])})))
+        cases = (([exe, "--cgroup-driver=cgroupfs"], "kubelet (cgroupfs)"),
+                 ([exe, "--config", conf], "kubelet (cgroupfs)"),
+                 ([exe, "--config", conf_systemd], None),
+                 ([exe], None),                                    # sin decirlo, no se supone
+                 ([exe, "--cgroup-driver", "systemd"], None))
+        with mock.patch.object(vitals, "_root_only", lambda path: True):
+            for args, want in cases:
+                vitals.reset()
+                self.assertEqual(vitals.slice_writer(proc=self.proc({"4242": ("kubelet", args, exe)}), mode="auto"),
+                                 want, args)
+            for uid, cg in (("1000", "/system.slice/kubelet.service"), ("0", "/user.slice/session-3.scope")):
+                vitals.reset()
+                p = self.proc({"4242": ("kubelet", [exe, "--cgroup-driver=cgroupfs"], exe)}, uid=uid, cgroup=cg)
+                self.assertIsNone(vitals.slice_writer(proc=p, mode="auto"), (uid, cg))
 
-    def test_with_kubelet_cgroupfs_the_slice_is_said_not_put_back(self):
-        sl, cg = self.tree({"memory.high": str(60 * MB), "memory.max": "max", "pids.max": "max"})
+    def test_the_setting_decides_before_any_guess(self):
+        """protect.slice_writer: «kubelet» lo fija quien tiene cuenta; «none» lo quita aunque haya un kubelet."""
+        exe = "/usr/bin/kubelet"
+        p = self.proc({"4242": ("kubelet", [exe, "--cgroup-driver=cgroupfs"], exe)})
+        with mock.patch.object(vitals, "_root_only", lambda path: True):
+            self.assertIsNone(vitals.slice_writer(proc=p, mode="none"))
+        self.assertEqual(vitals.slice_writer(proc=self.proc({}), mode="kubelet"), "kubelet (protect.slice_writer)")
+        self.assertEqual(vitals.slice_mode({"protect": {"slice_writer": "kubelet"}}), "kubelet")
+        self.assertEqual(vitals.slice_mode({"protect": {"slice_writer": "x"}}), "auto")
+        from arx.modules import selfprotect
+        old = {"protect": {"enabled": True}}
+        self.assertEqual(selfprotect.config_suspicious(old, {"protect": {"enabled": True, "slice_writer": "kubelet"}}),
+                         ["protect.slice_writer"])                         # aflojar pide cuenta
+        self.assertEqual(selfprotect.config_suspicious(old, {"protect": {"enabled": True, "slice_writer": "none"}}),
+                         [])                                                # endurecer, no
+
+    def test_with_kubelet_only_what_it_writes_is_said_not_put_back(self):
+        sl, cg = self.tree({"memory.high": str(60 * MB), "memory.max": str(500 * MB), "pids.max": "max"})
         vitals.take_findings()
-        with mock.patch.object(vitals, "slice_writer", lambda proc="/proc", now=None: "kubelet (cgroupfs)"):
+        with mock.patch.object(vitals, "slice_writer", lambda proc="/proc", now=None, mode=None: "kubelet (cgroupfs)"):
             vitals.check_memory(vitals.own_memory(cg), now=1.0, uptime=3600.0, unit_caps=lambda: self.UNIT,
                                 slice_caps=lambda unit: {"high": None, "max": None, "pids_max": None,
                                                          "swap_max": None})
             status = vitals.memory_status()
-        found = vitals.take_findings()
-        self.assertEqual({(f["sev"], f["item"]) for f in found if f["kind"] == "self_tamper"},
-                         {("med", "system.slice/memory.high"), ("med", "system.slice")})
-        self.assertNotIn("crit", [f["sev"] for f in found])
+        found = {(f["sev"], f["item"]) for f in vitals.take_findings() if f["kind"] == "self_tamper"}
+        self.assertIn(("med", "system.slice/memory.max"), found)           # lo de kubelet: dicho, sin reponer
+        self.assertIn(("crit", "system.slice/memory.high"), found)         # lo que kubelet no escribe: como siempre
+        with open(os.path.join(sl, "memory.max")) as f:
+            self.assertEqual(f.read().strip(), str(500 * MB))
         with open(os.path.join(sl, "memory.high")) as f:
-            self.assertEqual(f.read().strip(), str(60 * MB))                    # no se pelea con kubelet
+            self.assertEqual(f.read().strip(), "max")
         _bad, warn = vitals.memory_problems({**status, "anon": 1 * MB, "high": 402653184, "max": 536870912})
-        self.assertTrue(any("kubelet (cgroupfs)" in w and "fuera de systemd" in w for w in warn), warn)
+        self.assertTrue(any("kubelet (cgroupfs)" in w and "memory.max y pids.max" in w for w in warn), warn)
 
-    def test_with_kubelet_cgroupfs_the_kernel_leaves_the_slice_alone(self):
+    def test_with_kubelet_the_kernel_leaves_only_what_it_writes(self):
         from arx.modules import bpflsm, selfprotect
         root = os.path.join(self.d, "lsm2")
         sl = os.path.join(root, "system.slice")
@@ -668,13 +706,19 @@ class CapsArxInstallsAndCapsAbove(StateDir):
         os.makedirs(unit)
         for d in (root, sl):
             open(os.path.join(d, "cgroup.controllers"), "w").close()
-        for name in ("memory.high", "pids.max"):
+        for name in ("memory.high", "memory.max", "memory.swap.max", "pids.max"):
             open(os.path.join(sl, name), "w").close()
             open(os.path.join(unit, name), "w").close()
-        with mock.patch.object(vitals, "slice_writer", lambda proc="/proc", now=None: "kubelet (cgroupfs)"):
-            got = selfprotect._arx_cgfiles(sl)
-        self.assertNotIn(os.stat(os.path.join(sl, "memory.high")).st_ino, got)   # el de system.slice, no
-        self.assertEqual(got.get(os.stat(os.path.join(unit, "memory.high")).st_ino), bpflsm.ROLE_GATE)  # el suyo, sí
+        got = selfprotect._arx_cgfiles(sl, writer_mode="kubelet")
+        ino = {n: os.stat(os.path.join(sl, n)).st_ino for n in ("memory.high", "memory.max", "memory.swap.max",
+                                                                 "pids.max")}
+        self.assertNotIn(ino["memory.max"], got)                            # lo que kubelet escribe, no
+        self.assertNotIn(ino["pids.max"], got)
+        self.assertEqual(got.get(ino["memory.high"]), bpflsm.ROLE_GATE)    # lo demás, sí
+        self.assertEqual(got.get(ino["memory.swap.max"]), bpflsm.ROLE_GATE)
+        self.assertEqual(got.get(os.stat(os.path.join(unit, "memory.max")).st_ino), bpflsm.ROLE_GATE)  # el suyo, sí
+        none = selfprotect._arx_cgfiles(sl, writer_mode="none")
+        self.assertEqual(none.get(ino["memory.max"]), bpflsm.ROLE_GATE)
 
     def test_the_kernel_keeps_the_slice_caps_like_the_guards(self):
         from arx.modules import bpflsm, selfprotect
