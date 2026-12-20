@@ -932,6 +932,31 @@ def is_service(pid) -> bool:
     return bool(procs) and pid == procs[0]          # el primero del linaje es el MainPID comprobado
 
 
+FRESH_WAIT_S = 1.0   # lo que el gate espera, como mucho, a releer lo de systemd ante un guardián que aún no reconoce
+
+
+def is_service_now(pid, wait: float = FRESH_WAIT_S) -> bool:
+    """is_service, y si no cuadra y quien habla puede ser el guardián recién (re)arrancado (hijo de pid 1 y en el cgroup
+    de arx.service): relee lo de systemd en el acto, sin esperar al repaso siguiente ni al plazo de «sin resolver», y
+    vuelve a mirar. Así el gate lo reconoce desde su primer anuncio. La comprobación es la misma de siempre."""
+    if is_service(pid):
+        return True
+    if pid is None:
+        return False
+    st = _stat(pid)
+    if not st or st[0] != 1 or _proc_cgroup(pid) != _unit_cgroup("arx.service"):
+        return False
+    _unresolved.pop("arx.service", None)
+    if _unit_cache["on"]:
+        before = _unit_cache["at"].get("arx.service")
+        refresh_soon()
+        until = time.monotonic() + wait
+        while _unit_cache["at"].get("arx.service") == before and time.monotonic() < until:
+            time.sleep(0.05)
+        _unresolved.pop("arx.service", None)
+    return is_service(pid)
+
+
 _identity_seen: dict = {}
 
 
@@ -3708,7 +3733,7 @@ class Keeper:
         if key not in WATCHED:
             return {"ok": False, "why": "file"}
         g = self._grant(req.get("grant"), pid)
-        service = is_service(pid)
+        service = is_service_now(pid)   # un guardián recién arrancado: reconocido desde su primer anuncio
         if req.get("intent"):
             # antes de escribir un fichero de SERVICE_ONLY, el guardián (y solo él) dice la huella de lo que va a escribir
             digest = req.get("sha256")

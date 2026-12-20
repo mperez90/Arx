@@ -483,9 +483,13 @@ def update(record=None, now: float | None = None, download: bool = True, status_
     events = []
     # 1) llaves
     disk = current_anchors()
+    keep_first = None
     if first and not anchors:   # C2: solo la primera vez de verdad (nunca tras un sello borrado o reescrito)
         anchors = {fpr: {"files": files, "how": "tofu", "since": int(now)} for fpr, files in disk.items()}
-        _keep_keys(sorted({f for files in disk.values() for f in files}))
+        # la copia de las llaves, DESPUÉS del sello en el registro: una copia sin sello es rastro de un sello borrado
+        # (bound la da por manipulada). Escrita antes, una primera pasada cortada (el guardián reiniciado al poner la
+        # autoprotección, una actualización) dejaba la copia sin sello y el guardián siguiente daba el crítico
+        keep_first = sorted({f for files in disk.values() for f in files})
     else:
         for fpr, files in disk.items():
             if fpr in anchors:
@@ -675,6 +679,8 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         response.record(entry)
         _save(store, said=True)
         _remember_seal(entry, saved=True)
+        if keep_first is not None:
+            _keep_keys(keep_first)
     elif store != before:
         _save(store)
     # R2: lo que aún espera a verificarse (una transacción sin probar) no sale nunca del depósito

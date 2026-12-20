@@ -261,5 +261,97 @@ class TheGateIsKnownBeforeConnecting(unittest.TestCase):
         self.assertEqual(asked, [])
 
 
+class TheGateKnowsTheGuardianFromItsFirstWord(unittest.TestCase):
+    """El guardián recién arrancado: si el gate aún no lo reconoce (su foto de systemd es de antes, o lo dio por «sin
+    resolver» hace un momento), relee lo de systemd en el acto antes de rechazarlo. Solo para quien puede serlo."""
+
+    def gate_cache(self):
+        cache = {"on": True, "data": {}, "at": {"arx.service": 1.0}}
+        woke = []
+
+        def soon():
+            woke.append(1)
+            cache["at"]["arx.service"] = cache["at"]["arx.service"] + 1.0
+        return cache, woke, soon
+
+    def test_a_new_guardian_is_recognized_at_its_first_announcement(self):
+        cache, woke, soon = self.gate_cache()
+        seen = iter([False, True])
+        selfprotect._unresolved["arx.service"] = time.monotonic()
+        self.addCleanup(selfprotect._unresolved.pop, "arx.service", None)
+        with mock.patch.object(selfprotect, "is_service", lambda pid: next(seen)), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, 12345)), \
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx.service"), \
+                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit: "/system.slice/arx.service"), \
+                mock.patch.object(selfprotect, "_unit_cache", cache), \
+                mock.patch.object(selfprotect, "refresh_soon", soon):
+            self.assertTrue(selfprotect.is_service_now(4242))
+        self.assertEqual(woke, [1])
+        self.assertNotIn("arx.service", selfprotect._unresolved)
+
+    def test_someone_else_is_not_worth_asking_systemd(self):
+        cache, woke, soon = self.gate_cache()
+        with mock.patch.object(selfprotect, "is_service", lambda pid: False), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (777, 12345)), \
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx.service"), \
+                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit: "/system.slice/arx.service"), \
+                mock.patch.object(selfprotect, "_unit_cache", cache), \
+                mock.patch.object(selfprotect, "refresh_soon", soon):
+            self.assertFalse(selfprotect.is_service_now(4242))
+        with mock.patch.object(selfprotect, "is_service", lambda pid: False), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, 12345)), \
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/user.slice/session-1.scope"), \
+                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit: "/system.slice/arx.service"), \
+                mock.patch.object(selfprotect, "_unit_cache", cache), \
+                mock.patch.object(selfprotect, "refresh_soon", soon):
+            self.assertFalse(selfprotect.is_service_now(4242))
+        self.assertEqual(woke, [])
+
+    def test_the_announcement_uses_it(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k._grant = lambda grant, pid: None
+        with mock.patch.object(selfprotect, "is_service", lambda pid: False), \
+                mock.patch.object(selfprotect, "is_service_now", lambda pid: True):
+            r = k._wrote({"file": "pkgseal", "intent": True, "sha256": "0" * 64}, 4242)
+        self.assertEqual(r, {"ok": True})
+
+
+class AFirstPassCutShortLeavesNoTrace(unittest.TestCase):
+    """La primera pasada de pkgseal cortada antes de sellar (el guardián reiniciado al poner la autoprotección, o una
+    actualización): la copia de las llaves se escribe después del sello, así que el guardián siguiente empieza de cero
+    sin dar el sello por manipulado."""
+
+    def setUp(self):
+        import _pgptest
+        from test_0112_lim_confianza_manifiestos import Repo, SSHD, make_deb
+        self.r = Repo(self, _pgptest.Key(b"\x07" * 32))
+        deb = make_deb("openssh-server", "1:9.2p1-2", "amd64", SSHD)
+        self.r.publish(deb, "openssh-server", "1:9.2p1-2", "amd64")
+        self.r.install(deb, "openssh-server", "1:9.2p1-2", "amd64")
+        self.restart()
+
+    def restart(self):
+        pkgseal._seal_mem.clear()
+        pkgseal._bind.update(key=None)
+        pkgseal._mem.update(sig=None, store=None)
+
+    def test_cut_before_the_seal(self):
+        with mock.patch.object(pkgseal, "_accepted", side_effect=RuntimeError("cortada")):
+            with self.assertRaises(RuntimeError):
+                self.r.update()
+        self.assertFalse((config.state_dir() / "pkgseal-keys.gpg").exists())
+        self.restart()
+        self.assertEqual(pkgseal.bound(), "fresh")
+        self.r.update()
+        self.assertNotIn("pkg_seal_tampered", self.r.kinds())
+        self.assertEqual(pkgseal.bound(), "ok")
+        self.assertTrue((config.state_dir() / "pkgseal-keys.gpg").exists())
+
+    def test_keys_without_a_seal_are_still_tampering(self):
+        """Lo que sigue siendo manipulación: la copia de las llaves sin sello (el sello borrado del registro)."""
+        (config.state_dir() / "pkgseal-keys.gpg").write_bytes(b"llavero")
+        self.assertEqual(pkgseal.bound(), "tampered")
+
+
 if __name__ == "__main__":
     unittest.main()
