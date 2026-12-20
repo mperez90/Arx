@@ -1067,6 +1067,10 @@ def uninstall() -> int:
                  "apt remove arx  (or dnf remove arx)"))
     else:
         systemctl("disable", "--now", "arx-gate", check=False)
+        try:   # 0.1.2 (gatepin): el relevo de una actualización que siguiera esperando, y lo que quede sin nadie
+            selfprotect.release_relay()
+        except Exception:  # noqa: BLE001
+            pass
         try:   # revisión de L1 (#11): sin el gate, el linaje que dejó clavado en bpffs se suelta (y sus rastreadores)
             from arx.modules import kshield
             kshield.PinStore(create=False).clear()

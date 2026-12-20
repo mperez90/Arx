@@ -47,9 +47,29 @@ def gate_maps(pid):
     return out
 
 
+def set_ids():
+    """Los ids que guarda el conjunto (los del backend incluidos): el latido tiene la misma forma que otro mapa del gate
+    (arx_mod_seq, de modguard), así que se elige entre los que el conjunto guarda."""
+    out = set()
+    for d in glob.glob("/sys/fs/bpf/arx-sec-*"):
+        try:
+            fd = b.obj_get(os.path.join(d, "ids"), b.BPF_F_RDONLY)
+        except OSError:
+            continue
+        try:
+            out |= {struct.unpack("<I", k)[0] for k in b.map_items(fd, 4, 4, b.MAX_IDS)}
+        finally:
+            os.close(fd)
+    return out
+
+
+GUARDED = set_ids()
+
+
 def pick(maps, mtype, ks, vs, n):
-    return [m for m in maps if int(m.get("map_type", -1)) == mtype and int(m.get("key_size", -1)) == ks
-            and int(m.get("value_size", -1)) == vs and int(m.get("max_entries", -1)) == n]
+    got = [m for m in maps if int(m.get("map_type", -1)) == mtype and int(m.get("key_size", -1)) == ks
+           and int(m.get("value_size", -1)) == vs and int(m.get("max_entries", -1)) == n]
+    return sorted(got, key=lambda m: int(m.get("map_id", 0)) not in GUARDED)
 
 
 pid = gate_pid()

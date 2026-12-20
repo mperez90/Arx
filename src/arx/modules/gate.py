@@ -735,7 +735,9 @@ class Gate:
                 self.bpf_why = why
                 return
             try:
-                self.bpf = bpflsm.Enforcer()
+                with self._creating():
+                    self.bpf = bpflsm.Enforcer()
+                    self._guard_new_backend()
                 self.bpf_why = None
                 print(tr("▸ gate: exec from tmpfs by services decided in the kernel (bpf-lsm, experimental)"), flush=True)
             except (OSError, ValueError) as e:
@@ -773,14 +775,39 @@ class Gate:
     def bpf_exit(self, reason: str | None) -> None:
         """Al salir: con permiso (la ventana de una cuenta, la protección apagada, quitar o bajar Arx) lo fijado también
         se quita y el núcleo deja de negar al momento. En una transacción del paquete, una muerte o una parada sin
-        razón, el núcleo mantiene la protección para el gate que vuelve."""
+        razón, el núcleo mantiene la protección para el gate que vuelve. «alone»: una transacción del paquete sin nadie
+        más de Arx registrado en el conjunto (sin guardián no hay relevo): también se quita, porque nadie apuntaría lo
+        que el núcleo negara."""
         if self.bpf is None:
             return
-        if reason in ("window", "off", "remove"):
+        if reason in ("window", "off", "remove", "alone"):
             self._bpf_drop()
         else:
             bpf, self.bpf = self.bpf, None
             bpf.close()
+
+    def _creating(self):
+        """Revisión Z2: los objetos BPF del gate se crean con el guardián de módulos sin dar mapas por id (Keeper.creating);
+        sin autoprotección, como siempre."""
+        keeper = getattr(self, "keeper", None)
+        return keeper.creating() if keeper is not None and hasattr(keeper, "creating") else contextlib.nullcontext()
+
+    def _guard_new_backend(self) -> None:
+        """Revisión Z2: los ids del backend recién creado, en «ids» del conjunto en cuanto existen (antes de fijar)."""
+        sec = getattr(getattr(self, "keeper", None), "sec", None)
+        if sec is None or self.bpf is None:
+            return
+        with contextlib.suppress(OSError):
+            sec.guard_ids(self.bpf.gate_ids())
+
+    def pin_due(self) -> bool:
+        """¿Hay que pasar por _bpf_pin ya? (el conjunto llegó por un relevo, o en él queda lo de un gate anterior)."""
+        sec = getattr(getattr(self, "keeper", None), "sec", None)
+        if sec is None or not sec.pinned or not sec.path:
+            return False
+        if self.bpf is not None:
+            return getattr(self.bpf, "pinned", None) != sec.path
+        return os.path.exists(os.path.join(sec.path, "g_link"))
 
     def _drop_stale_pins(self, sec) -> None:
         """Lo que fijó otro gate (o este antes de reiniciarse) en el conjunto: lo que negó el núcleo y nadie contó va al
@@ -1023,7 +1050,8 @@ class Gate:
                     self.brake_why = why
                     return
                 try:
-                    self.brake = kbrake.Brake()
+                    with self._creating():
+                        self.brake = kbrake.Brake()
                     self.brake_why = None
                     print(tr("▸ gate: kernel brake ready (bpf-lsm): what is stopped for ransomware cannot write a byte "
                              "more"), flush=True)
@@ -2298,8 +2326,6 @@ def run_service(cfg: dict | None = None) -> int:
         g.root = provenance.system_root()
         if ransomware_on(cfg):
             g.mark_data()   # rc8: el camino rápido contra lo destruido (notificación: no retiene a nadie)
-        g.bpf_sync()
-        g.brake_sync()
         selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
         selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
         keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
@@ -2320,6 +2346,9 @@ def run_service(cfg: dict | None = None) -> int:
         keeper.serve()
         keeper.start_follow()
         keeper.sync()
+        # revisión Z2: el backend y el freno, con la autoprotección ya puesta: sus mapas nacen guardados (ver _creating)
+        g.bpf_sync()
+        g.brake_sync()
         g._bpf_pin()
 
         def watchdog():
@@ -2396,6 +2425,9 @@ def run_service(cfg: dict | None = None) -> int:
                     g.brake_poll()                    # rc9: soltar lo reanudado, renovar lo frenado
                 with sec("gate.2s.keeper_sync"):
                     keeper.sync()
+                if g.pin_due():                       # gatepin: un conjunto recién adoptado (relevo) o lo de antes
+                    with sec("gate.2s.bpf_pin"):
+                        g._bpf_pin()
                 with sec("gate.2s.authorship"):
                     g.authorship.sync()           # B101: una ventana que caducó deja de marcar
                 with sec("gate.2s.keeper_poll"):
@@ -2455,6 +2487,8 @@ def run_service(cfg: dict | None = None) -> int:
             if keeper is not None:
                 with contextlib.suppress(Exception):
                     reason = keeper._exit_reason()
+                    if reason == "package" and keeper.last_out():
+                        reason = "alone"
             g.bpf_exit(reason)
         brake, g.brake = g.brake, None   # al salir, el estado dice que ya no hay freno (nadie espera su confirmación)
         if brake is not None:

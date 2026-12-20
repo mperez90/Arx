@@ -255,13 +255,15 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
     """Verificación de 0c8abc4, punto 2 (en curso): los cinco programas del conjunto fijado se ensamblan con los
     saltos dentro del programa y llevan su marca (el núcleo los verifica en el lab)."""
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
-           "map_id": 9}
+           "map_id": 9, "tgid": 10}
     MAPS = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8}
 
     def test_jumps_stay_inside_and_the_marks_are_there(self):
         import struct
+        # gatepin (relevo): task_kill apunta la señal misma (en r7 desde el contexto), no una marca
         marks = {"open": bpflsm.SECRET_MARK, "unlink": bpflsm.PIN_MARK, "rename": bpflsm.PIN_MARK,
-                 "umount": bpflsm.PIN_MARK, "map": bpflsm.MAPW_MARK}
+                 "umount": bpflsm.PIN_MARK, "map": bpflsm.MAPW_MARK, "kill": -bpflsm.EPERM,
+                 "ptrace": bpflsm.PTRACE_MARK}
         for hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
             code = build(self.OFF, self.MAPS)
             n = len(code) // 8

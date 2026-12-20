@@ -6,7 +6,9 @@
 # 2. dpkg -i NEW: el gate nuevo fija su backend en el conjunto de la autoprotección.
 # 3. SIGKILL al gate (con la ventana de la cuenta abierta): mientras vuelve, el núcleo sigue negando; vuelto, otra vez fijado.
 # 4. (GRACE=1) el gate no vuelve (enmascarado): sigue negando y, pasado GATE_GRACE_S sin latido, deja de negar solo.
-# 5. FINAL: desinstalar con el permiso de retirada, o apagar la autoprotección: nada del gate queda fijado ni negando.
+# 5. reinstalar con sondas (quitar lo fijado, pedir lo negado): el relevo sujeta el conjunto, lo negado llega al registro
+#    y el gate nuevo adopta el mismo conjunto; arranque en frío con una sonda que pide los mapas del gate para escribir.
+# 6. FINAL: desinstalar con el permiso de retirada, o apagar la autoprotección: nada del gate queda fijado ni negando.
 set -u
 OLD=$1; NEW=$2; TAG=$3; FINAL=${4:-remove}
 DIR=$(cd "$(dirname "$0")" && pwd)
@@ -154,22 +156,77 @@ sleep 20
 check "arrancado otra vez: fijado y negando" bash -c '[ "$(ls /sys/fs/bpf/arx-sec-*/g_link 2>/dev/null | wc -l)" -ge 1 ]'
 check "y niega" denied
 
-# reinstalar el paquete (una transacción de Arx) con el servicio intentándolo sin parar: lo que el núcleo negó en el
-# hueco entre gates llega al registro (el conjunto vacante se lee antes de descartarlo, o el gate nuevo lo lee al
-# sustituirlo)
-before=$(grep -c -E "while the gate was not running|mientras el gate no corr" /var/lib/arx/gate_events.jsonl 2>/dev/null)
+# reinstalar el paquete (una actualización de Arx) con el servicio intentándolo sin parar. El guardián deja el relevo
+# registrado en el conjunto: nadie de fuera quita lo fijado ni pide lo negado (sondas), el núcleo sigue negando y lo
+# negado durante la sustitución llega al registro; el gate nuevo adopta el MISMO conjunto y lo dice con su texto
+arx protect lock >/dev/null 2>&1; sleep 3          # sin ventana abierta: una actualización, no una parada con permiso
+SET0=$(ls -d /sys/fs/bpf/arx-sec-* 2>/dev/null | head -1)
+GATE0=$(gpid)
+before=$(grep -c '"relay": true' /var/lib/arx/gate_events.jsonl 2>/dev/null)
+T0=$(date '+%Y-%m-%d %H:%M:%S')
 ( for _ in $(seq 400); do svc_exec >/dev/null; sleep 0.05; done ) & LOOP=$!
-cp -r /usr/lib/arx /var/tmp/gp/arx-lib 2>/dev/null   # el sondeo sigue teniendo bpflsm mientras dpkg cambia el paquete
+cp -r /usr/lib/arx /var/tmp/gp/arx-lib 2>/dev/null   # las sondas siguen teniendo bpflsm mientras dpkg cambia el paquete
 python3 "$DIR/vacancy_probe.py" /tmp/gp-vacancy 40 /var/tmp/gp/arx-lib/arx.pyz & PROBE=$!
+python3 "$DIR/unpin_probe.py" /tmp/gp-unpin 40 & UNPIN=$!
+python3 "$DIR/relay_probe.py" /tmp/gp-relay 40 /var/tmp/gp/arx-lib/arx.pyz & RPROBE=$!
 DEBIAN_FRONTEND=noninteractive timeout 400 dpkg -i "$NEW" >/tmp/gp-re.log 2>&1; RC=$?
-for _ in $(seq 60); do systemctl is-active -q arx-gate && [ "$(pins)" -ge 1 ] && break; sleep 1; done
-kill $LOOP 2>/dev/null; wait $LOOP 2>/dev/null; wait $PROBE; sleep 20
-after=$(grep -c -E "while the gate was not running|mientras el gate no corr" /var/lib/arx/gate_events.jsonl 2>/dev/null)
+for _ in $(seq 60); do systemctl is-active -q arx-gate && [ "$(gpid)" != "$GATE0" ] && [ "$(pins)" -ge 1 ] && break; sleep 1; done
+kill $LOOP 2>/dev/null; wait $LOOP 2>/dev/null; wait $PROBE; wait $UNPIN; wait $RPROBE; sleep 20
+after=$(grep -c '"relay": true' /var/lib/arx/gate_events.jsonl 2>/dev/null)
 read -r reached gotfd < /tmp/gp-vacancy
+read -r utries uremoved < /tmp/gp-unpin
+read -r rtries rgot rseen < /tmp/gp-relay
+said=$(journalctl -u arx-gate --no-pager --since "$T0" 2>/dev/null | grep -o -E "while the gate was being replaced the kernel stopped [0-9]+ attempt|durante la sustitución del gate el núcleo frenó [0-9]+ intento" | tail -1)
+relayed=$(python3 -c "import json; s = json.load(open('/run/arx/gate-relay.json')); print(s.get('phase'), (s.get('gap') or {}).get('n'))" 2>/dev/null)
+journalctl -u arx-gate-relay --no-pager --since "$T0" 2>/dev/null | grep -E "arx-gate-relay" | tail -4 | cut -c1-220 | sed 's/^/    · /'
 check "reinstalar (rc=$RC): fijado otra vez y negando" bash -c '[ "$(ls /sys/fs/bpf/arx-sec-*/g_link 2>/dev/null | wc -l)" -ge 1 ]'
+check "y el servicio sigue sin ejecutar desde /dev/shm" denied
+check "el gate nuevo adoptó el mismo conjunto ($SET0 → $(ls -d /sys/fs/bpf/arx-sec-* 2>/dev/null | tr '\n' ' '))" \
+    bash -c "[ -n '$SET0' ] && [ -e '$SET0/g_link' ] && [ \"\$(ls -d /sys/fs/bpf/arx-sec-* | wc -l)\" = 1 ]"
+# pasado al gate, el relevo ya no está en «who» (lo quitó el gate) y su unidad se fue (si una sonda lo mató justo
+# después de pasarlo, no quedó nada suyo que sujetar: por eso no se mira solo su «done»)
+gone=$(python3 -c "import json, os, sys; sys.path.insert(0, '/var/tmp/gp/arx-lib/arx.pyz')
+from arx.modules import bpflsm as b
+s = json.load(open('/run/arx/gate-relay.json'))
+fd = b.obj_get(os.path.join(s['set'], 'who'), b.BPF_F_RDONLY)
+try:
+    b._elem(b.BPF_MAP_LOOKUP_ELEM, fd, b.who_key(s['pid'], b.ROLE_RELAY, s['start']), bytes(4)); print('sigue')
+except OSError:
+    print('fuera')" 2>/dev/null)
+check "el relevo pasó el conjunto y se fue (estado: $relayed; en «who»: $gone; unidad: $(systemctl is-active arx-gate-relay 2>/dev/null))" \
+    bash -c "[ '$gone' = fuera ] && ! systemctl is-active -q arx-gate-relay"
+check "durante la transacción, nadie de fuera quita ni mueve lo fijado ($utries intentos, $uremoved quitados)" \
+    bash -c "[ '${uremoved:-1}' = 0 ] && [ '${utries:-0}' -gt 0 ]"
+[ -s /tmp/gp-relay.log ] && sort /tmp/gp-relay.log | uniq -c | sed 's/^/    · conseguido: /'
+check "mientras el relevo sujeta el conjunto, nadie de fuera lo mata, lo para ni lo traza, ni por su cgroup ni con systemctl ($rtries intentos en $rseen vistas, $rgot conseguidos)" \
+    bash -c "[ '${rgot:-1}' = 0 ] && [ '${rseen:-0}' -gt 0 ]"
 check "durante la transacción, nadie de fuera consigue lo negado (llegó al mapa $reached veces, lo consiguió $gotfd)" \
     bash -c "[ '${gotfd:-1}' = 0 ] && [ '${reached:-0}' -gt 0 ]"
-echo "  lo negado entre gates que llegó al registro: ${before:-0} → ${after:-0} (por el relevo; de un conjunto vacante no se hereda)"
+check "lo negado durante la sustitución llegó al registro del gate (${before:-0} → ${after:-0} entradas del relevo)" \
+    bash -c "[ '${after:-0}' -gt '${before:-0}' ]"
+check "y el gate nuevo lo dice con su texto («$said»)" bash -c "[ -n '$said' ] && ! echo '$said' | grep -q -E ' 0 (attempt|intento)'"
+for _ in $(seq 30); do grep -q '"sig": 250' /var/lib/arx/gate_events.jsonl 2>/dev/null && break; sleep 2; done
+check "los intentos de quitar lo fijado quedaron apuntados (el gate nuevo lee los del conjunto)" \
+    grep -q '"sig": 250' /var/lib/arx/gate_events.jsonl
+check "y los de pedir lo negado por su id durante el hueco, también" grep -q '"sig": 249' /var/lib/arx/gate_events.jsonl
+check "la cuenta sigue comprobando su código con el gate nuevo (los secretos pasaron con el conjunto)" acct protect unlock
+
+# revisión Z2: arranque en frío (ventana de la cuenta; gate y guardián fuera, conjunto descartado): mientras nacen el
+# conjunto, el backend y lo demás, nadie de fuera consigue un mapa del gate por su id para escribir
+systemctl stop arx-gate arx >/dev/null 2>&1; sleep 2
+python3 "$DIR/coldstart_probe.py" /tmp/gp-cold 45 /var/tmp/gp/arx-lib/arx.pyz & COLD=$!
+sleep 1
+systemctl start arx-gate; systemctl start arx
+for _ in $(seq 60); do systemctl is-active -q arx-gate && [ "$(pins)" -ge 1 ] && break; sleep 1; done
+wait $COLD
+G=$(gpid)
+live=$(grep -h '^map_id:' /proc/"$G"/fdinfo/* 2>/dev/null | awk '{print $2}' | sort -u)
+grabbed=$(grep -v '^#' /tmp/gp-cold | awk '{print $1}')
+leaked=$(comm -12 <(echo "$live" | sort) <(echo "$grabbed" | sort) | tr '\n' ' ')
+echo "    · $(head -1 /tmp/gp-cold); mapas arx_* conseguidos para escribir: $(grep -vc '^#' /tmp/gp-cold) (ninguno puede ser del gate)"
+check "arranque en frío: ningún mapa que usa el gate se consiguió para escribir (${leaked:-ninguno})" [ -z "$leaked" ]
+check "y el gate arrancado fija y niega" bash -c '[ "$(ls /sys/fs/bpf/arx-sec-*/g_link 2>/dev/null | wc -l)" -ge 1 ]'
+check "y niega" denied
 
 # 5. salidas legítimas
 if [ "$FINAL" = off ]; then

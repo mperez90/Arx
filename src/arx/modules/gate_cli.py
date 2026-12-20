@@ -54,6 +54,8 @@ def register(sub) -> None:
     pl = s.add_parser("log", help=tr("what it decided last"))
     pl.add_argument("--n", type=int, default=30)
     s.add_parser("run", help=tr("the service (systemd runs it)"))
+    pr = s.add_parser("relay", help=tr("keeps the gate's protection during a package update (the guardian runs it)"))
+    pr.add_argument("--set", dest="relay_set", required=True)
 
 
 def _word(cfg: dict, perm: str = "configure", action: str = "gate") -> bool:
@@ -120,6 +122,9 @@ def run(args: argparse.Namespace) -> int:
     cmd = getattr(args, "gate_cmd", None) or "status"
     if cmd == "run":
         return gate.run_service()
+    if cmd == "relay":
+        from arx.modules import gaterelay
+        return gaterelay.run(args.relay_set)
     cfg = config.load_config() or {}
     s = gate.settings(cfg)
     if cmd == "on":

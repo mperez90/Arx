@@ -903,9 +903,14 @@ def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fil
 # nadie lee los secretos hasta reiniciar el servidor (falla cerrado). Cada intento negado cuenta en `tries`, también con
 # el gate parado: el siguiente lo lee y avisa.
 SEC_HOOKS = {"open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink", "rename": "bpf_lsm_inode_rename",
-             "umount": "bpf_lsm_sb_umount", "map": "bpf_lsm_bpf_map"}
+             "umount": "bpf_lsm_sb_umount", "map": "bpf_lsm_bpf_map", "kill": "bpf_lsm_task_kill",
+             "ptrace": "bpf_lsm_ptrace_access_check"}
 SEC_MAPS = ("who", "files", "pins", "ids", "occupied", "tries")
-SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map")
+SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace")
+# 0.1.2 (gatepin): el relevo del gate en una actualización (gaterelay) se registra con su propio rol: pide los mapas del
+# conjunto como el guardián, y nadie de fuera (ni pid 1) lo mata, lo para ni lo traza (sec_kill/sec_ptrace)
+ROLE_RELAY = 5
+RELAY_OK_SIGNALS = (0, 17, 18, 23, 28, 15, 2)   # las inofensivas, y SIGTERM y SIGINT (decide él: StopPolicy)
 PIN_MARK = 250             # 250 = quitar, mover o desmontar lo fijado de los secretos (252 es el TPM, L3)
 MAPW_MARK = 249            # 249 = pedir un descriptor para escribir en sus mapas (251 es tpm-auth.key, L3)
 NSEC_PER_TICK = 10_000_000  # /proc da el comienzo en ticks de USER_HZ = 100
@@ -922,7 +927,7 @@ def sec_offsets(btf: BTF) -> dict | None:
                 "f_inode": btf.member("file", "f_inode"), "i_ino": btf.member("inode", "i_ino"),
                 "i_sb": btf.member("inode", "i_sb"), "s_dev": btf.member("super_block", "s_dev"),
                 "d_inode": btf.member("dentry", "d_inode"), "mnt_sb": btf.member("vfsmount", "mnt_sb"),
-                "map_id": btf.member("bpf_map", "id")})
+                "map_id": btf.member("bpf_map", "id"), "tgid": btf.member("task_struct", "tgid")})
     return out if all(v is not None for v in out.values()) else None
 
 
@@ -1292,8 +1297,58 @@ def sec_map_program(off: dict, m: dict) -> bytes:
         ("ja", "who"),
         "strict",                              # lo negado del gate: para leer o escribir, solo el registrado
         "who",
-        *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD), "allow"),
+        *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), "allow"),
         mov_imm(7, MAPW_MARK),
+        *_sec_tail(m["tries"]),
+    ])
+
+
+def _sec_target_relay(off: dict, who_fd: int, task_reg: int, no: str) -> list:
+    """¿El proceso `task_reg` (un task_struct del contexto) es el relevo registrado? Si no, salta a `no`. Deja su tgid
+    en r8."""
+    return [
+        ldx_w(8, task_reg, off["tgid"]),
+        stx_w(10, 8, -16),
+        st_w(10, -12, ROLE_RELAY),
+        ldx_dw(2, task_reg, off["group_leader"]),
+        ldx_dw(3, 2, off["start"]),
+        div_imm(3, NSEC_PER_TICK),
+        stx_dw(10, 3, -8),
+        ld_map_fd(1, who_fd), mov_reg(2, 10), add_imm(2, -16),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, no),
+        call(HELPER_PID_TGID), rsh_imm(0, 32),
+        ("jeq_reg", 0, 8, no),                 # él mismo
+    ]
+
+
+def sec_kill_program(off: dict, m: dict) -> bytes:
+    """task_kill: al relevo registrado solo le llegan de fuera las señales inofensivas, SIGTERM y SIGINT (las decide
+    él, como el guardián); SIGKILL, SIGSTOP y las demás, solo de un proceso registrado en el conjunto (tampoco pid 1:
+    `systemctl kill -s KILL` no lo saca; una parada de verdad le llega como SIGTERM)."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_w(7, 6, 16),                       # la señal (tercer argumento)
+        *[("jeq_imm", 7, sig, "allow") for sig in RELAY_OK_SIGNALS],
+        ldx_dw(1, 6, 0),                       # el destino
+        *_sec_target_relay(off, m["who"], 1, "allow"),
+        *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), "allow"),
+        *_sec_tail(m["tries"]),
+    ])
+
+
+def sec_ptrace_program(off: dict, m: dict) -> bytes:
+    """ptrace_access_check: adjuntarse al relevo (ptrace, /proc/<pid>/mem, process_vm_writev) solo desde un proceso
+    registrado en el conjunto; leer (ps, /proc/<pid>/exe) no se toca."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(2, 6, 8),                       # mode
+        and_imm(2, PTRACE_MODE_ATTACH),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(1, 6, 0),                       # el destino
+        *_sec_target_relay(off, m["who"], 1, "allow"),
+        *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), "allow"),
+        mov_imm(7, PTRACE_MARK),
         *_sec_tail(m["tries"]),
     ])
 
@@ -1302,7 +1357,9 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("unlink", "l_unlink", sec_pin_program, b"arx_sec_unlink"),
                 ("rename", "l_rename", sec_pin_program, b"arx_sec_rename"),
                 ("umount", "l_umount", sec_umount_program, b"arx_sec_umount"),
-                ("map", "l_map", sec_map_program, b"arx_sec_map"))
+                ("map", "l_map", sec_map_program, b"arx_sec_map"),
+                ("kill", "l_kill", sec_kill_program, b"arx_sec_kill"),
+                ("ptrace", "l_ptrace", sec_ptrace_program, b"arx_sec_ptrace"))
 
 
 def kill_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int) -> bytes:
@@ -1560,9 +1617,10 @@ def map_take(fd: int, key: bytes, value_size: int) -> bytes:
     return got[:value_size]
 
 
-def _gate_denied_fd(path: str) -> int | None:
-    """Desde el enlace fijado del gate: su programa y, de sus mapas, el de lo negado (para leer). Solo lo consigue el
-    registrado en el conjunto (o, vacante, para leer). None si no hay enlace o no se pudo."""
+def gate_map_fd(path: str, name: bytes, flags: int = BPF_F_RDONLY) -> int | None:
+    """Desde el enlace fijado del gate: su programa y, de sus mapas, el que se llama `name` (para leer, o con flags=0
+    para leer y escribir). Solo lo consigue el registrado en el conjunto (el programa del conjunto mira «ids»). None si
+    no hay enlace o no se pudo."""
     try:
         lfd = obj_get(os.path.join(path, "g_link"))            # un enlace solo se abre O_RDWR (no da más poder)
     except OSError:
@@ -1586,16 +1644,42 @@ def _gate_denied_fd(path: str) -> int | None:
         os.close(pfd)
     for mid in list(ids)[:min(n, 16)]:
         try:
-            mfd = _sys(BPF_MAP_GET_FD_BY_ID, _attr([(0, "I", mid), (8, "I", BPF_F_RDONLY)]))
+            mfd = _sys(BPF_MAP_GET_FD_BY_ID, _attr([(0, "I", mid), (8, "I", flags)]))
         except OSError:
             continue
         try:
-            if map_info(mfd)["name"] == "arx_denied":
+            if map_info(mfd)["name"] == name.decode():
                 return mfd
         except OSError:
             pass
         os.close(mfd)
     return None
+
+
+def _gate_denied_fd(path: str) -> int | None:
+    """Lo negado del gate fijado, para leer (gate_map_fd)."""
+    return gate_map_fd(path, b"arx_denied")
+
+
+# gatepin, relevo en una actualización: un latido «en el futuro» hace que el programa fijado deje de negar ya (resta
+# sin signo: ahora − latido da la vuelta y pasa de GATE_GRACE_NS). Lo escribe quien suelta el conjunto sin dejar a
+# nadie que apunte lo negado (el guardián si no pudo dejar el relevo, el relevo al irse sin pasarlo)
+BEAT_RELEASED = 1 << 63
+
+
+def take_denials(fd: int) -> list[dict]:
+    """Lo negado con el backend fijado, consumido (cada entrada se lee y se borra en una llamada): [{cgroup, n, ino}].
+    Pide un descriptor para escribir (el relevo, registrado)."""
+    out = []
+    for k in list(map_items(fd, 8, 16)):
+        try:
+            v = map_take(fd, k, 16)
+        except OSError:
+            continue
+        n, ino = struct.unpack("<QQ", v[:16])
+        if n > 0:
+            out.append({"cgroup": struct.unpack("<Q", k)[0], "n": int(n), "ino": int(ino)})
+    return out
 
 
 def stale_denials(path: str) -> tuple[list[dict], int | None]:
@@ -1772,9 +1856,16 @@ class SecretGuard:
         self.set_files(self.files | {(int(kdev), int(ino))})
 
     def vacate(self, me: tuple[int, int, int]) -> bool:
-        """Se va `me` por una salida aceptada: fuera su registro y, si no queda nadie, vacante. ¿Quedó vacante?"""
+        """Se va `me` por una salida aceptada: fuera su registro y, si no queda nadie, vacante. ¿Quedó vacante?
+        Lo que queda se mira en el mapa, no en lo que este proceso recuerda: el guardián que se va a la vez (gate y
+        guardián parados juntos con la ventana de una cuenta) ya quitó el suyo, y con lo recordado el conjunto
+        quedaba ocupado sin nadie (lab de gatepin: el gate siguiente esperaba para siempre)."""
         self.set_who(self.who - {me})
-        if self.who:
+        try:
+            left = map_items(self.fds["who"], 16, 4, MAX_WHO)
+        except OSError:
+            left = self.who
+        if left:
             return False
         map_delete(self.fds["occupied"], struct.pack("<I", 0))
         return True
