@@ -643,9 +643,10 @@ class TheHuntDoesNotInventAC2(Isolated):
         netnew.remember(0, "103.214.74.137", 48664, self.now - 50)     # el mismo puerto, ya con la regla del SYN: se ve
         netnew.remember(0, "103.214.74.137", 50050, self.now - 300)    # un C2 en un puerto alto de esa IP: se ve
         netnew.remember(0, "198.18.7.7", 50050, self.now - 300)        # la de un escaneo (se falsifica): se ve
-        netnew.remember(33, "103.214.74.137", 21294, self.now - 300)   # otra cuenta que no es sshd: se ve
+        other = os.getuid() or 1   # una cuenta que existe en cualquier sistema (www-data no está en RHEL)
+        netnew.remember(other, "103.214.74.137", 21294, self.now - 300)   # otra cuenta que no es sshd: se ve
         netnew.remember(0, "198.51.100.77", 443, self.now - 20)
-        self.assertIn("103.214.74.137:21294", self.dests())   # el de la cuenta 33 sigue a la vista
+        self.assertIn("103.214.74.137:21294", self.dests())   # el de la otra cuenta sigue a la vista
         root = [v for f in hunter.build(events=[], now=self.now)[0].facts
                 if f["name"] == "account root: new outbound destinations (24 h)" for v in f["value"]]
         self.assertNotIn("103.214.74.137:21294", root)
