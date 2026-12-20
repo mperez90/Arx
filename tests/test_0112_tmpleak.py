@@ -136,8 +136,8 @@ import time  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from arx import accounts, totp  # noqa: E402
-from arx.modules import (fanfd, gate, guard, opwrites, provenance, ransomcanary, selfprofile,  # noqa: E402,F401
-                         selfprotect, vitals)
+from arx.modules import (execwatch, fanfd, gate, guard, opwrites, provenance, ransomcanary,  # noqa: E402,F401
+                         selfprofile, selfprotect, sensors, vitals)
 
 
 class _Exit(BaseException):
@@ -882,6 +882,12 @@ class CountersThatCannotBeSaved(_AccountsGate):
     """P5: _persist_auth que no podía guardar los contadores de códigos usados y los fallos no lo decía a nadie; un
     reinicio del gate antes de guardarlos dejaba reutilizar un código ya gastado dentro de su ventana."""
 
+    def setUp(self):
+        for k in ("ARX_STATE_DIR", "ARX_CONFIG_DIR"):   # _Gate las cambia: se devuelven como estaban
+            self.addCleanup(lambda k=k, v=os.environ.get(k): os.environ.pop(k, None) if v is None
+                            else os.environ.__setitem__(k, v))
+        super().setUp()
+
     def full(self):
         real = config.write_json
 
@@ -952,6 +958,158 @@ class CountersThatCannotBeSaved(_AccountsGate):
         with mock.patch.object(accounts, "_boot_counter", lambda now=None: step):
             self.start()
         self.assertGreaterEqual(self.k.auth["counters"]["mperez"], step)
+
+
+class AnEventsPidThatIsAnotherProcess(unittest.TestCase):
+    """Lo que se lee de /proc/<pid> por un evento (en el barrido, segundos después) solo vale si el pid sigue siendo ese
+    proceso: el inicio en ticks antes y después de leer, como hizo flakeexec con el entorno de un comando de claves."""
+
+    def ev(self, **over):
+        return {"pid": 4194500, "start": 100, "exe": "/usr/bin/bash", "argv": ["bash", "x.sh"], "ppid": None,
+                "unit": "system.slice/app.service", "parent_title": "", **over}
+
+    def births(self, *starts):
+        it = iter(starts)
+        return mock.patch.object(execwatch, "_stat", lambda pid: (1, next(it, starts[-1])))
+
+    def test_a_relative_script_is_read_only_from_the_same_process(self):
+        links = {"/proc/4194500/cwd": "/tmp"}
+        with mock.patch.object(execwatch.os, "readlink", lambda p: links[p]), \
+                mock.patch.object(execwatch, "script_root", lambda pid, start=None: "host"):
+            with self.births(100):
+                self.assertEqual(execwatch.writable_script(self.ev()), "/tmp/x.sh")
+            with self.births(200):                       # su pid ya es de otro: su directorio no dice nada
+                self.assertIsNone(execwatch.writable_script(self.ev()))
+            with self.births(100, 200):                  # y si pasa a serlo mientras se lee, tampoco
+                self.assertIsNone(execwatch.writable_script(self.ev()))
+            ev = self.ev()
+            ev.pop("start")                              # sin inicio no se puede comprobar: como antes
+            self.assertEqual(execwatch.writable_script(ev), "/tmp/x.sh")
+
+    def test_where_its_script_lives_only_from_the_same_process(self):
+        read = []
+
+        def readlink(p):
+            read.append(p)
+            return "mnt:[1]"
+        from arx.modules import fsworker
+        root = os.stat("/")
+        with mock.patch.object(execwatch.os, "readlink", readlink), \
+                mock.patch.object(fsworker, "stat", lambda p: {"dev": root.st_dev, "ino": root.st_ino}):
+            with self.births(200):
+                self.assertEqual(execwatch.script_root(4194500, 100), "unknown")
+            self.assertEqual(read, [])                   # ni lo mira
+            with self.births(100):
+                self.assertEqual(execwatch.script_root(4194500, 100), "host")
+            with self.births(100, 200):                  # reutilizado mientras se miraba
+                self.assertEqual(execwatch.script_root(4194500, 100), "unknown")
+
+    def test_its_input_only_from_the_same_process(self):
+        ev = self.ev(argv=["bash"], parent_title="sh -c curl x | bash")
+        with mock.patch.object(execwatch.os, "readlink", lambda p: "/dev/null"):
+            with self.births(100):
+                self.assertIsNone(execwatch._piped(ev))  # el mismo, y su entrada no es una tubería: no
+            with self.births(200):                       # otro: como si no se pudiera ver (manda el título)
+                self.assertEqual(execwatch._piped(ev), "| sh -c curl x | bash")
+            with self.births(100, 200):                  # y si pasa a serlo mientras se lee, igual
+                self.assertEqual(execwatch._piped(ev), "| sh -c curl x | bash")
+
+    def test_the_unit_of_an_audited_pid_only_if_it_is_still_that_process(self):
+        with mock.patch.object(sensors, "_unit_of_pid", lambda pid: "app.service"):
+            with mock.patch.object(sensors, "_start_ticks", lambda pid: 10), \
+                    mock.patch.object(sensors, "_started_epoch", lambda t: 900.0):
+                self.assertEqual(sensors._unit_of_event(4194500, 1000.0), "app.service")
+            with mock.patch.object(sensors, "_start_ticks", lambda pid: 10), \
+                    mock.patch.object(sensors, "_started_epoch", lambda t: 2000.0):
+                self.assertIsNone(sensors._unit_of_event(4194500, 1000.0))   # empezó después del evento: es otro
+            ticks = iter([10, 11])
+            with mock.patch.object(sensors, "_start_ticks", lambda pid: next(ticks)), \
+                    mock.patch.object(sensors, "_started_epoch", lambda t: 900.0):
+                self.assertIsNone(sensors._unit_of_event(4194500, 1000.0))   # reutilizado mientras se leía
+            with mock.patch.object(sensors, "_start_ticks", lambda pid: None):
+                self.assertEqual(sensors._unit_of_event(4194500, 1000.0), "app.service")   # sin /proc: como antes
+
+    def test_the_audit_time_reaches_the_check(self):
+        seen = []
+        lines = ['type=SYSCALL msg=audit(1700000000.123:42): arch=c000003e syscall=257 success=no exit=-13 '
+                 'pid=4194500 auid=4294967295 uid=33 exe="/usr/bin/cat"',
+                 'type=PATH msg=audit(1700000000.123:42): item=0 name="/etc/shadow"']
+        with mock.patch.object(sensors, "_unit_of_event", lambda pid, at: seen.append((pid, at))):
+            sensors.read_denied_opens(lines)
+        self.assertEqual(seen, [("4194500", 1700000000.123)])
+
+
+class AnEventsParentAndAFindingsProcess(unittest.TestCase):
+    """El mismo criterio para el padre de un evento (¿un gestor de paquetes?) y para el proceso de un hallazgo (¿de qué
+    cuenta es?): un pid reutilizado no habla por el de antes."""
+
+    def test_a_parent_born_after_its_child_is_another_process(self):
+        from arx.modules import procring
+        ev = {"pid": 4194500, "start": 100, "ppid": 4194501}
+        asked = []
+
+        def manager(pid):
+            asked.append(pid)
+            return True
+        with mock.patch.object(procring, "package_manager", manager):
+            with mock.patch.object(execwatch, "_stat", lambda pid: (1, 50)):
+                self.assertTrue(execwatch._parent_is_manager(ev))
+            asked.clear()
+            with mock.patch.object(execwatch, "_stat", lambda pid: (1, 150)):
+                self.assertFalse(execwatch._parent_is_manager(ev))       # nació después que su hijo: otro
+            self.assertEqual(asked, [])
+            births = iter([(1, 50), (1, 60)])
+            with mock.patch.object(execwatch, "_stat", lambda pid: next(births)):
+                self.assertFalse(execwatch._parent_is_manager(ev))       # reutilizado mientras se miraba
+            with mock.patch.object(execwatch, "_stat", lambda pid: None):
+                self.assertTrue(execwatch._parent_is_manager(ev))        # sin /proc: como antes
+            self.assertTrue(execwatch._parent_is_manager({"pid": 1, "ppid": 4194501}))   # sin inicio: como antes
+        self.assertFalse(execwatch._parent_is_manager({"pid": 1, "start": 5}))
+
+    def test_the_account_of_a_findings_process_comes_from_that_process(self):
+        from arx.modules import intrusion, procsig
+        f = {"kind": "cryptominer", "target": {"pid": 4194502, "start": 10}}
+        with mock.patch.object(intrusion, "_owner_of_pid", lambda pid: "ana"):
+            for births, want in (([10, 10], "ana"), ([11], None), ([None, None], "ana"), ([10, 11], None)):
+                it = iter(births)
+                with mock.patch.object(procsig, "birth_of", lambda pid: next(it)):
+                    self.assertEqual(intrusion.actor_of(f)[0], want, births)
+            with mock.patch.object(procsig, "birth_of", lambda pid: 99):
+                self.assertEqual(intrusion.actor_of({"kind": "cryptominer", "target": {"pid": 4194502}})[0], "ana")
+
+
+class TheFakeProcIsolation(unittest.TestCase):
+    """tests/_fakeproc: un pid inventado no tiene /proc; este proceso, sus hilos, sus hijos y el 1 sí (los de verdad)."""
+
+    def test_only_what_belongs_to_the_test_is_real(self):
+        import _fakeproc
+        self.assertTrue(_fakeproc._gone("/proc/4194300/environ"))   # por encima de PID_MAX_LIMIT: nunca de nadie
+        self.assertFalse(_fakeproc._gone(f"/proc/{os.getpid()}/stat"))
+        self.assertFalse(_fakeproc._gone("/proc/1/comm"))
+        self.assertFalse(_fakeproc._gone("/proc/self/stat"))
+        self.assertFalse(_fakeproc._gone("/etc/hostname"))
+
+    @unittest.skipUnless(os.path.isdir("/proc/self"), "sin /proc")
+    def test_a_child_of_the_test_is_real(self):
+        import _fakeproc
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.assertFalse(_fakeproc._gone(f"/proc/{child.pid}/stat"))
+
+    def test_inside_an_isolated_test_a_made_up_pid_has_no_proc(self):
+        import _fakeproc
+        _fakeproc.isolate(self)
+        for path in ("/proc/4194300/environ", "/proc/4194300"):
+            with self.assertRaises(FileNotFoundError):
+                open(path, "rb")
+            with self.assertRaises(FileNotFoundError):
+                os.stat(path)
+        self.assertFalse(os.path.exists("/proc/4194300/exe"))
+        self.assertFalse(os.access("/proc/4194300/exe", os.R_OK))
+        with mock.patch("builtins.open", mock.mock_open(read_data="x")):   # los dobles de la prueba, por encima
+            with open("/proc/4194300/comm") as f:
+                self.assertEqual(f.read(), "x")
 
 
 class TheRunnerSaysWhatIsInside(unittest.TestCase):

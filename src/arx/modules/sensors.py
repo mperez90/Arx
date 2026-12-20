@@ -961,6 +961,42 @@ def _unit_of_pid(pid: str) -> str | None:
     return None
 
 
+_AUDIT_TIME = re.compile(r"msg=audit\(([\d.]+):\d+\)")
+
+
+def _start_ticks(pid) -> int | None:
+    """El inicio del proceso en ticks desde el arranque (/proc/<pid>/stat), o None si no está."""
+    try:
+        with open(f"/proc/{int(pid)}/stat", encoding="ascii", errors="replace") as f:
+            return int(f.read().rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, IndexError, TypeError):
+        return None
+
+
+def _started_epoch(ticks: int) -> float | None:
+    try:
+        with open("/proc/stat", encoding="ascii") as f:
+            btime = next(int(line.split()[1]) for line in f if line.startswith("btime "))
+        return btime + ticks / os.sysconf("SC_CLK_TCK")
+    except (OSError, StopIteration, ValueError, IndexError, AttributeError):
+        return None
+
+
+def _unit_of_event(pid, at: float | None) -> str | None:
+    """La unidad del proceso de un registro de auditoría, solo si su pid sigue siendo ese proceso: el registro se lee
+    en el barrido (segundos o minutos después) y su pid puede ser ya de otro. Como en execwatch, el inicio en ticks
+    antes y después de leer, y que empezara antes del evento; si su pid es ya de otro, ninguna unidad (no la de otro)."""
+    first = _start_ticks(pid)
+    if first is not None and at is not None:
+        born = _started_epoch(first)
+        if born is not None and born > at + 1:
+            return None            # el proceso de ahora con ese pid empezó después del evento: es otro
+    unit = _unit_of_pid(pid)
+    if first is not None and _start_ticks(pid) != first:
+        return None                # se reutilizó mientras se leía
+    return unit
+
+
 def read_denied_opens(lines: list[str] | None = None) -> list[dict]:
     """Intentos DENEGADOS de abrir un fichero sensible (B50): fanotify no los ve; auditd sí."""
     import pwd
@@ -970,10 +1006,12 @@ def read_denied_opens(lines: list[str] | None = None) -> list[dict]:
         m = _AUDIT_SERIAL.search(line)
         if not m:
             continue
-        rec = events.setdefault(m.group(1), {"syscall": None, "names": [], "cwd": ""})
+        rec = events.setdefault(m.group(1), {"syscall": None, "names": [], "cwd": "", "at": None})
         fields = {k: _audit_value(k, v) for k, v in _AUDIT_FIELD.findall(line)}
         if line.startswith("type=SYSCALL"):
             rec["syscall"] = fields
+            t = _AUDIT_TIME.search(line)
+            rec["at"] = float(t.group(1)) if t else None
         elif line.startswith("type=PATH") and fields.get("name"):
             rec["names"].append(fields["name"])
         elif line.startswith("type=CWD"):
@@ -993,7 +1031,7 @@ def read_denied_opens(lines: list[str] | None = None) -> list[dict]:
             who = pwd.getpwuid(int(uid)).pw_name
         except (KeyError, ValueError):
             who = f"uid {uid}"
-        unit = _unit_of_pid(pid)
+        unit = _unit_of_event(pid, rec["at"])
         out.append({
             "sev": "high", "kind": "sensitive_denied",
             "detail": tr("{who} tried to open {file} and the kernel denied it ({exe}, pid {pid}{unit})",

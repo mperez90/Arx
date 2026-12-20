@@ -370,6 +370,41 @@ def _same_birth(pid: int, start: int) -> bool:
     return bool(st) and st[1] == start
 
 
+def _parent_is_manager(ev: dict) -> bool:
+    """¿Lo lanzó un gestor de paquetes (su script no se acusa)? Su padre solo cuenta si sigue siendo un proceso nacido
+    antes que él: un padre nace antes que su hijo, y uno nacido después es otro que reutiliza su pid (el padre de un
+    evento que se mira en el barrido puede haber terminado). El inicio en ticks antes y después de mirarlo."""
+    ppid, start = ev.get("ppid"), ev.get("start")
+    if not ppid:
+        return False
+    if not isinstance(start, int) or isinstance(start, bool):
+        return procring.package_manager(ppid)
+    try:
+        ppid = int(ppid)
+    except (TypeError, ValueError):
+        return False
+    before = _stat(ppid)
+    if before is not None and before[1] > start:
+        return False
+    if not procring.package_manager(ppid):
+        return False
+    after = _stat(ppid)
+    return before is None or (after is not None and after[1] == before[1])
+
+
+def _same_as_event(ev: dict) -> bool:
+    """¿El pid del evento sigue siendo ese proceso? Con su inicio en el evento («start»), se comprueba (ticks de
+    /proc/<pid>/stat), antes y después de leer de él lo que sea: un evento se mira también en el barrido, cuando su pid
+    puede ser ya de otro. Sin «start», no se puede: como antes."""
+    start = ev.get("start")
+    if not isinstance(start, int) or isinstance(start, bool):
+        return True
+    try:
+        return _same_birth(int(ev.get("pid")), start)
+    except (TypeError, ValueError):
+        return False
+
+
 def same_process(pid: int, exe: str, start: int) -> bool:
     st = _stat(pid)
     try:
@@ -856,21 +891,31 @@ def _piped(ev: dict) -> str | None:
     if not _PIPED_RE.search(title):
         return None
     try:   # si se puede ver, su entrada tiene que ser una tubería (no un `bash` cualquiera de ese mismo padre)
-        if not os.readlink(f"/proc/{ev['pid']}/fd/0").startswith("pipe:"):
-            return None
+        # (solo la de ESE proceso: la de otro que ya tenga su pid no dice nada de él, como si no se pudiera ver)
+        if _same_as_event(ev):
+            fd0 = os.readlink(f"/proc/{ev['pid']}/fd/0")
+            if _same_as_event(ev) and not fd0.startswith("pipe:"):
+                return None
     except (OSError, KeyError, TypeError):
         pass
     return "| " + " ".join(title.split())[:200]
 
 
-def script_root(pid) -> str:
+def script_root(pid, start: int | None = None) -> str:
     """«host» si el proceso ve el mismo sistema de ficheros que Arx (mismo espacio de montajes y misma raíz), «own» si
     no (un contenedor, un chroot, un servicio con PrivateTmp), «unknown» si ya no se puede saber. Se mira al detectarlo,
-    mientras vive: después, la ruta de su script en el host puede ser OTRO fichero (tercera ronda, S-7)."""
+    mientras vive: después, la ruta de su script en el host puede ser OTRO fichero (tercera ronda, S-7). Con `start`
+    (su inicio en ticks), solo de ese proceso: si su pid ya es de otro, o pasa a serlo mientras se mira, «unknown»."""
+    def same() -> bool:
+        return not isinstance(start, int) or isinstance(start, bool) or _same_birth(int(pid), start)
     try:
+        if not same():
+            return "unknown"
         same_ns = os.readlink(f"/proc/{pid}/ns/mnt") == os.readlink("/proc/self/ns/mnt")
         from arx.modules import fsworker   # revisión L4 ronda 2 (N8): la raíz de otro, por el trabajador
         a, b = fsworker.stat(f"/proc/{int(pid)}/root"), os.stat("/")
+        if not same():
+            return "unknown"
     except (OSError, TypeError, ValueError):
         return "unknown"
     if a is None:
@@ -887,25 +932,33 @@ def writable_script(ev: dict) -> str | None:
     script, inline = _script_argument(interp, ev.get("argv") or [])
     if inline:
         return None
-    ppid = ev.get("ppid")
     if not script or _FD_SCRIPT_RE.match(script):
         piped = _piped(ev)
-        return None if not piped or (ppid and procring.package_manager(ppid)) else piped
+        return None if not piped or _parent_is_manager(ev) else piped
+    # lo que sale de /proc/<pid> (su directorio de trabajo, su raíz) solo vale si sigue siendo ESE proceso, antes y
+    # después de leerlo: un evento también se mira en el barrido, y su pid puede ser ya de otro (como _injected_env)
     if not script.startswith("/"):
         try:
-            script = os.path.join(os.readlink(f"/proc/{ev['pid']}/cwd"), script)
+            cwd = os.readlink(f"/proc/{ev['pid']}/cwd") if _same_as_event(ev) else None
         except (OSError, KeyError, TypeError):
             return None
+        if cwd is None or not _same_as_event(ev):
+            return None
+        script = os.path.join(cwd, script)
     path = os.path.normpath(script)
     if not _in_writable_zone(path):
         try:   # un enlace en /usr/local/bin que lleva a /tmp cuenta como /tmp (visto desde la raíz del proceso)
             from arx.modules import fsworker   # ronda 2 (N8): por el trabajador, nunca dentro del FUSE de otro
+            if not _same_as_event(ev):
+                return None
             real = fsworker.realpath(f"/proc/{int(ev['pid'])}/root{path}") or path   # sin resolver: su ruta, como antes
             real = real.split(f"/proc/{ev['pid']}/root", 1)[-1] or real
         except (OSError, KeyError, TypeError, ValueError):
             return None
+        if not _same_as_event(ev):
+            return None
         if not _in_writable_zone(real):
-            if ppid and procring.package_manager(ppid):
+            if _parent_is_manager(ev):
                 return None
             age = fresh_unowned_script(path, f"/proc/{ev.get('pid')}/root")
             if age is None:
@@ -914,14 +967,18 @@ def writable_script(ev: dict) -> str | None:
             # despliegue y no se para (lo dice el registro: script_authorized)
             from arx.modules import opwrites
             if (who := opwrites.authorized(real, root=f"/proc/{ev.get('pid')}/root")) is not None:
+                if not _same_as_event(ev):
+                    return None
                 ev["script_authorized"] = {**who, "script": path, "age": age}
                 return None
+            if not _same_as_event(ev):
+                return None    # lo de su raíz (el script reciente, sin dueño) se leyó de otro proceso
             ev["script_fresh"] = age   # B101: bajado y ejecutado, aunque no sea en /tmp
-            ev["script_root"] = script_root(ev.get("pid"))
+            ev["script_root"] = script_root(ev.get("pid"), ev.get("start"))
             return path
-    if ppid and procring.package_manager(ppid):
+    if _parent_is_manager(ev):
         return None
-    ev["script_root"] = script_root(ev.get("pid"))
+    ev["script_root"] = script_root(ev.get("pid"), ev.get("start"))
     return path
 
 
