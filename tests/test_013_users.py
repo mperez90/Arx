@@ -1096,8 +1096,12 @@ class Minor(Tree):
         flagged = sorted(p["evidence"]["path"] for p in inv["alice"]["paths"] if p["code"] == "suid_escape")
         self.assertEqual(flagged, ["/usr/bin/find", "/usr/bin/helper", "/usr/local/bin/bwrap"])
 
+    origin: dict = {}
+    extra_status: dict = {}
+
     def sealed_host(self, sealed):
-        """Un dpkg de mentira (su carpeta info) con bubblewrap, y lo que pkgseal dice de cada .md5sums."""
+        """Un dpkg de mentira (su carpeta info) con bubblewrap, y lo que pkgseal dice de cada .md5sums (y de su
+        origen: «signed» si no se dice otra cosa)."""
         import hashlib
         from arx.modules import aptchain, pkgdb, pkgseal
         info = os.path.join(self.d, "dpkg-info")
@@ -1105,12 +1109,24 @@ class Minor(Tree):
         bwrap = self.write("usr/bin/bwrap", "bubblewrap de verdad", 0o4755)
         with open(os.path.join(info, "bubblewrap.md5sums"), "w") as f:
             f.write(f"{hashlib.md5(b'bubblewrap de verdad').hexdigest()}  {bwrap.lstrip('/')}\n")
+        sums = os.path.join(info, "bubblewrap.md5sums")
+        # dpkg lo tiene instalado (su status) y pkgseal, en su registro, con el .md5sums de ahora (salvo `sealed` vacío:
+        # nada sellado todavía)
+        status = {"name": "bubblewrap", "arch": "arm64", "version": "0.11.0-2", "conffiles": {}}
+        with open(sums, "rb") as fh:
+            rec = {"ver": "0.11.0-2", "md5": pkgseal._digest(fh.read()), "lvl": "signed"}
+        store = {"pkgs": {"bubblewrap:arm64": rec}} if sealed else {}
         for obj, name, value in ((aptchain, "DPKG_INFO", info), (pkgdb, "backend", lambda: "dpkg"),
-                                 (pkgseal, "manifest_ok", lambda pkg, path=None: sealed.get(pkg))):
+                                 (pkgseal, "manifest_ok", lambda pkg, path=None: sealed.get(pkg)),
+                                 (pkgseal, "origin", lambda pkg: self.origin.get(pkg, "signed")),
+                                 (pkgseal, "_status_for", lambda pkg: dict(status) if pkg.startswith("bubblewrap")
+                                  else self.extra_status.get(pkg)),
+                                 (pkgseal, "load", lambda: store)):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
         users._claims_memo.clear()
+        self.store, self.status = store, status
         return bwrap, info
 
     def test_with_dpkg_silent_the_sealed_reference_decides(self):
@@ -1153,6 +1169,26 @@ class Minor(Tree):
             f.write(f"{hashlib.md5(b'#!/bin/sh -p').hexdigest()}  {fake.lstrip('/')}\n")
         self.assertIsNone(users.packaged_setuid(fake, "bubblewrap"))
 
+    def test_a_shell_copied_under_a_helper_name_is_forged_even_if_it_does_not_seem_to_escape(self):
+        """El laboratorio: sh -p copiado como /usr/local/bin/bwrap, por su nombre, no parece dejar actuar (execcaps mira
+        el de bwrap). Un ayudante con nombre de los hechos para ser set-uid se comprueba siempre: no es el fichero de
+        su paquete → suid_forged, nivel 4."""
+        import hashlib
+        _bwrap, info = self.sealed_host({"bubblewrap": False})
+        fake = self.write("usr/local/bin/bwrap", "#!/bin/sh -p", 0o4755)
+        with open(os.path.join(info, "bubblewrap.md5sums"), "a") as f:
+            f.write(f"{hashlib.md5(b'#!/bin/sh -p').hexdigest()}  {fake.lstrip('/')}\n")
+        suid = [("/usr/local/bin/bwrap", os.lstat(fake), "bubblewrap")]
+        real = lambda path, pkg: users.packaged_setuid(self.root + path, pkg)   # noqa: E731
+        bob = self.inv(suid=suid, escapes=lambda path: False, packaged_setuid=real)["bob"]
+        self.assertEqual(bob["level"], 4)
+        self.assertIn("suid_forged", [p["code"] for p in bob["paths"]])
+        # un set-uid de paquete que ni es un ayudante ni deja actuar: como antes, nada
+        other = self.write("usr/bin/lsx", "x", 0o4755)
+        bob = self.inv(suid=[("/usr/bin/lsx", os.lstat(other), "coreutils")], escapes=lambda path: False,
+                       packaged_setuid=real)["bob"]
+        self.assertEqual(bob["level"], 2)
+
     def test_z1_rpm_needs_the_header_signature_checked(self):
         from arx.modules import pkgdb, rpmdb, rpmtrust
         path = self.write("usr/bin/su", "su de verdad", 0o4755)
@@ -1181,6 +1217,17 @@ class Minor(Tree):
         with mock.patch.object(rpmtrust, "header_verified", lambda h: object()):
             self.assertIs(users.packaged_setuid(path, "util-linux"), True)
 
+    def test_a_first_use_seal_not_yet_verified_is_not_enough(self):
+        """Sellado al primer uso («tofu»), sin verificar aún contra la firma: un .md5sums editado antes de instalar Arx
+        se sellaría así. No exime: sin comprobar (arx report lo juzga al momento contra el repositorio firmado)."""
+        bwrap, _info = self.sealed_host({"bubblewrap": True})
+        self.store["pkgs"]["bubblewrap:arm64"]["lvl"] = "tofu"
+        self.origin = {"bubblewrap": None}
+        self.assertIsNone(users.packaged_setuid(bwrap, "bubblewrap"))
+        self.assertEqual(users.UNCHECKED_WHY[bwrap], "unverified")
+        self.origin = {"bubblewrap": "local"}
+        self.assertIsNone(users.packaged_setuid(bwrap, "bubblewrap"))
+
     def test_without_a_sealed_record_it_is_a_note_not_a_critical(self):
         bwrap, _info = self.sealed_host({})                                   # pkgseal aún no juzgó bubblewrap
         self.assertIsNone(users.packaged_setuid(bwrap, "?"))
@@ -1203,8 +1250,14 @@ class Minor(Tree):
         with open(os.path.join(info, "bubblewrap.md5sums"), "w") as f:
             f.write(f"{good}  {rel}\n")
         from arx.modules import pkgseal
+        status = {"name": "bubblewrap", "arch": "amd64", "version": "1", "conffiles": {}}
         with mock.patch.object(aptchain, "DPKG_INFO", info), mock.patch.object(pkgdb, "backend", lambda: "dpkg"), \
-                mock.patch.object(pkgseal, "manifest_ok", lambda pkg, path=None: True):
+                mock.patch.object(pkgseal, "manifest_ok", lambda pkg, path=None: True), \
+                mock.patch.object(pkgseal, "origin", lambda pkg: "signed"), \
+                mock.patch.object(pkgseal, "_status_for", lambda pkg: dict(status) if pkg.startswith("bubblewrap")
+                                  or pkg == "mine" else None), \
+                mock.patch.object(pkgseal, "load", lambda: {"pkgs": {"bubblewrap": {"ver": "1"}, "bubblewrap:amd64":
+                                                                    {"ver": "1"}, "mine": {"ver": "1"}}}):
             self.assertTrue(users.packaged_setuid(bwrap, "bubblewrap"))
             self.assertTrue(users.packaged_setuid(bwrap, "bubblewrap:amd64"))
             users._claims_memo.clear()
@@ -1231,6 +1284,156 @@ class Minor(Tree):
         self.assertNotIn("password_no_2fa", codes)
         self.write("etc/ssh/sshd_config", "PasswordAuthentication yes\nPermitEmptyPasswords yes\n")
         self.assertIn("password_no_2fa", [s["code"] for s in self.inv()["nopass"]["signals"]])
+
+
+class Rev013f1e(Tree):
+    """rev-013-f1e: W1 (con root no se provoca «sin comprobar») y W2 (una cuenta escondida en una línea enorme)."""
+
+    origin: dict = {}
+    extra_status: dict = {}
+    sealed_host = Minor.sealed_host
+
+    def test_w1a_a_md5sums_of_an_invented_package_is_nobody(self):
+        import hashlib
+        _bwrap, info = self.sealed_host({"bubblewrap": True})
+        fake = self.write("usr/local/bin/bwrap", "#!/bin/sh -p", 0o4755)
+        with open(os.path.join(info, "inventado.md5sums"), "w") as f:
+            f.write(f"{hashlib.md5(b'#!/bin/sh -p').hexdigest()}  {fake.lstrip('/')}\n")
+        users._claims_memo.clear()
+        self.assertIs(users.packaged_setuid(fake, "?"), False)              # ni en el status ni en el registro: escape
+        self.assertIs(users.packaged_setuid(fake, "inventado"), False)
+        self.assertIs(users.verify_claim_now(fake, "inventado"), False)     # ni el informe lo deja «sin comprobar»
+
+    def test_w1b_a_version_raised_by_hand_without_a_transaction_is_tampering(self):
+        import hashlib
+        _bwrap, info = self.sealed_host({"bubblewrap": None})               # manifest_ok: «no sé» (otra versión)
+        fake = self.write("usr/local/bin/bwrap", "#!/bin/sh -p", 0o4755)
+        with open(os.path.join(info, "bubblewrap.md5sums"), "a") as f:
+            f.write(f"{hashlib.md5(b'#!/bin/sh -p').hexdigest()}  {fake.lstrip('/')}\n")
+        self.status["version"] = "9.9"                                      # subida a mano en el status
+        with mock.patch.object(users, "_package_manager_running", lambda proc="/proc": False):
+            self.assertIs(users.packaged_setuid(fake, "bubblewrap"), False)
+        users._tx_memo.clear()
+        with mock.patch.object(users, "_package_manager_running", lambda proc="/proc": True):   # dpkg en marcha
+            self.assertIsNone(users.packaged_setuid(fake, "bubblewrap"))
+            self.assertEqual(users.UNCHECKED_WHY[fake], "transaction")
+
+    def test_w1_each_reason_has_its_own_text(self):
+        texts = {w: users.unchecked_text(w, "/x") for w in ("nodpkg", "transaction", "unverified", "unsealed", "offline")}
+        self.assertEqual(len(set(texts.values())), 5)
+        self.assertIn("no contestó", texts["nodpkg"])
+        self.assertNotIn("no contestó", texts["transaction"])
+
+    def test_w2_an_account_hidden_in_a_huge_gecos_is_seen_with_its_signal(self):
+        gecos = "g" * (17 << 20)
+        with open(os.path.join(self.root, "etc/passwd"), "a") as f:
+            f.write(f"oculta:x:0:0:{gecos}:/root:/bin/bash\n")
+        with open(os.path.join(self.root, "etc/group"), "a") as f:     # y miembro de docker al final de otra enorme
+            f.write("docker2:x:998:" + ",".join(f"n{i}" for i in range(2_000_000)) + ",oculta\n")
+        accs = {a["name"]: a for a in users.read_passwd(self.root)}
+        self.assertIn("oculta", accs)
+        self.assertEqual((accs["oculta"]["uid"], accs["oculta"]["shell"]), (0, "/bin/bash"))
+        groups = users.read_groups(self.root, {"oculta", "bob"})
+        self.assertIn("oculta", groups["docker2"][1])
+        inv = self.inv()
+        self.assertIn("long_line", [g["code"] for g in inv["oculta"]["signals"]])
+        self.assertIn("uid0_other", [g["code"] for g in inv["oculta"]["signals"]])
+
+    def test_w2_a_huge_sudoers_line_asks_every_account(self):
+        with open(os.path.join(self.root, "etc/sudoers.d/97-big"), "w") as f:
+            f.write("User_Alias BIG = " + ", ".join(f"u{i}" for i in range(2_000_000)) + ", oculta\nBIG ALL=(ALL) ALL\n")
+        self.assertTrue(users.sudo_scope(self.root)["unknown"])
+
+
+class VerifyNow(Tree):
+    """rev-013-f1d (decisión del coordinador): lo que lo sellado aún no juzgó (el informe tras instalar) se juzga al
+    momento contra la cadena firmada del repositorio (Release → Packages → .deb), simulada aquí; sin red, el informe lo
+    dice como algo que mirar, sin subir a nadie de nivel."""
+
+    def chain(self, deb_md5sums: bytes | None, records: bool = True):
+        """Nada sellado; el repositorio firmado trae bubblewrap y su .deb trae `deb_md5sums` (None: sin red)."""
+        import hashlib
+        from arx.modules import aptchain, pkgdb, pkgseal
+        info = os.path.join(self.d, "dpkg-info")
+        os.makedirs(info, exist_ok=True)
+        self.bwrap = self.write("usr/local/bin/bwrap", "#!/bin/sh -p", 0o4755)      # la PoC del revisor
+        self.sums = os.path.join(info, "bubblewrap.md5sums")
+        good = f"{hashlib.md5(b'bubblewrap de verdad').hexdigest()}  usr/bin/bwrap\n".encode()
+        with open(self.sums, "wb") as f:
+            f.write(good + f"{hashlib.md5(b'#!/bin/sh -p').hexdigest()}  {self.bwrap.lstrip('/')}\n".encode())
+        status = {"name": "bubblewrap", "arch": "arm64", "version": "0.11.0-2", "conffiles": {}}
+        key = ("bubblewrap", "arm64", "0.11.0-2")
+        rec = {"sha256": "ab" * 32, "release": "r", "filename": "f.deb", "size": 1}
+        for obj, name, value in (
+                (aptchain, "DPKG_INFO", info), (pkgdb, "backend", lambda: "dpkg"),
+                (pkgseal, "manifest_ok", lambda pkg, path=None: None),               # nada sellado todavía
+                (pkgseal, "_status_for", lambda pkg: dict(status) if pkg.startswith("bubblewrap") else None),
+                (pkgseal, "load", lambda: {}), (pkgseal, "current_anchors", lambda: {"F" * 40: ["/etc/apt/k.gpg"]}),
+                (pkgseal, "anchor_certs", lambda store, pinned=None: [object()]),
+                (aptchain, "signed_records", lambda certs, wanted, known=None: (
+                    known.add("bubblewrap") if known is not None and records else None) or (
+                    {key: [rec]} if records else {})),
+                (aptchain, "installed_md5sums", lambda name, arch: (open(self.sums, "rb").read(), self.sums)),
+                (aptchain, "local_debs", lambda name, ver, arch: ["/cache/bubblewrap.deb"] if deb_md5sums else []),
+                (aptchain, "deb_manifest", lambda path: {"sha256": "ab" * 32, "md5sums_raw": deb_md5sums}),
+                (aptchain, "download", lambda *a, **k: None)):
+            patch = mock.patch.object(obj, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        users._claims_memo.clear()
+        return good
+
+    def inv_now(self, pkg="bubblewrap"):
+        suid = [("/usr/local/bin/bwrap", os.lstat(self.bwrap), pkg)]
+        real = lambda path, p: users.packaged_setuid(self.root + path, p)   # noqa: E731 - las rutas del árbol
+        now = lambda path, p: users.verify_claim_now(self.root + path, p)   # noqa: E731
+        ctx = self.ctx(suid=suid, escapes=lambda path: True, packaged_setuid=real, verify_now=now)
+        return ctx, {a["name"]: a for a in users.inventory(ctx, note=False)}
+
+    def test_the_reviewer_poc_in_setup_is_level_4_against_the_signed_chain(self):
+        good = self.chain(deb_md5sums=None)
+        self.chain(deb_md5sums=good)               # el .deb firmado no trae la línea añadida a mano
+        ctx, inv = self.inv_now()
+        self.assertEqual(inv["bob"]["level"], 4)
+        self.assertIn("suid_escape", [p["code"] for p in inv["bob"]["paths"]])
+        self.assertEqual(ctx["unchecked_setuid"], [])
+
+    def test_without_network_the_report_says_it_could_not_check_it(self):
+        from arx.modules import report
+        self.chain(deb_md5sums=None, records=False)                   # sin índices a mano ni red
+        ctx, inv = self.inv_now()
+        self.assertEqual(inv["bob"]["level"], 2)                      # no sube a nadie
+        self.assertEqual(ctx["unchecked_setuid"], [("/usr/local/bin/bwrap", "bubblewrap", "offline")])
+        items = report.unchecked_items(ctx)
+        self.assertEqual(len(items), 1)
+        self.assertIn("dice ser de bubblewrap; Arx aún no ha podido comprobarlo", items[0]["title"])
+        self.assertEqual((items[0]["section"], items[0]["sev"]), ("accounts", "med"))
+        self.assertFalse([n for n in ctx["notes"] if "bwrap" in n])   # algo que mirar, no una nota escondida
+
+    def test_a_legitimate_helper_whose_package_is_the_signed_one_is_exempt(self):
+        import hashlib
+        self.chain(deb_md5sums=None)
+        legit = self.write("usr/local/bin/bwrap", "bubblewrap de verdad", 0o4755)
+        with open(self.sums, "wb") as f:
+            f.write(f"{hashlib.md5(b'bubblewrap de verdad').hexdigest()}  {legit.lstrip('/')}\n".encode())
+        signed = open(self.sums, "rb").read()
+        self.chain(deb_md5sums=signed)
+        with open(self.sums, "wb") as f:   # chain() lo reescribe: el instalado, el mismo que el firmado
+            f.write(signed)
+        with open(self.bwrap, "w") as f:
+            f.write("bubblewrap de verdad")
+        ctx, inv = self.inv_now()
+        self.assertNotIn("suid_escape", [p["code"] for p in inv["bob"]["paths"]])
+        self.assertEqual(ctx["unchecked_setuid"], [])
+
+    def test_arx_users_uses_the_seal_and_does_not_go_to_the_network(self):
+        self.chain(deb_md5sums=None)
+        suid = [("/usr/local/bin/bwrap", os.lstat(self.bwrap), "bubblewrap")]
+        real = lambda path, p: users.packaged_setuid(self.root + path, p)   # noqa: E731
+        with mock.patch.object(users, "verify_claim_now", side_effect=AssertionError("arx users fue a la red")):
+            ctx = self.ctx(suid=suid, escapes=lambda path: True, packaged_setuid=real)
+            {a["name"]: a for a in users.inventory(ctx, note=False)}
+        self.assertTrue([n for n in ctx["notes"] if "bwrap" in n])     # en arx users, la nota de siempre
 
 
 class FakeEngine:

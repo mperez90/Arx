@@ -143,6 +143,13 @@ vb 'set -e
 check "el minero de prueba corre (copia de sleep llamada xmrig)" vb "pgrep -x xmrig >/dev/null"
 check "las cuentas existen" vb "id deploy && id admin1 && id ops && id rbuser && grep -q ^toor: /etc/passwd >/dev/null"
 
+step "rev-013-f1d: un set-uid plantado ANTES de Arx (la PoC del revisor: sh -p como bwrap, con su línea en el .md5sums)"
+vb 'D=/var/lib/dpkg/info; cp /bin/sh /usr/local/bin/bwrap && chmod 4755 /usr/local/bin/bwrap
+    cp $D/bubblewrap.list /root/bw-pre.list && cp $D/bubblewrap.md5sums /root/bw-pre.md5sums
+    echo /usr/local/bin/bwrap >> $D/bubblewrap.list
+    echo "$(md5sum /usr/local/bin/bwrap | cut -d" " -f1)  usr/local/bin/bwrap" >> $D/bubblewrap.md5sums'
+check "plantado: dpkg lo da por de bubblewrap" vb "dpkg -S /usr/local/bin/bwrap 2>/dev/null | grep -q bubblewrap"
+
 step "Arx: el paquete de este árbol y arx setup desatendido (con «empezar a proteger ya»)"
 vb 'systemctl disable --now arx arx-gate arx-firewall 2>/dev/null; pkill -9 -f "[a]rx.pyz" 2>/dev/null
   DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1
@@ -158,6 +165,11 @@ v cat /root/setup.out > "$OUT/setup.txt"
 check "arx setup termina con el informe" grep -q "Informe de Arx" "$OUT/setup.txt"
 check "y el informe ve el minero" grep -q "xmrig" "$OUT/setup.txt"
 check "el informe de la instalación quedó guardado" py 'd["moment"] == "setup"' /var/lib/arx/report.json
+check "rev-013-f1d: en el informe de setup, juzgado al momento contra el repositorio firmado: no es el de su paquete (Crítico)" \
+    py 'any(p["code"] in ("suid_forged", "suid_escape") and p["evidence"].get("path") == "/usr/local/bin/bwrap" and a["level"] == 4 for a in d["accounts_full"] for p in a["paths"])' /var/lib/arx/report.json
+vb 'D=/var/lib/dpkg/info; cp /root/bw-pre.list $D/bubblewrap.list; cp /root/bw-pre.md5sums $D/bubblewrap.md5sums
+    rm -f /usr/local/bin/bwrap'
+check "y retirado: el resto del laboratorio, sin él" vb "test ! -e /usr/local/bin/bwrap && ! grep -q usr/local/bin/bwrap /var/lib/dpkg/info/bubblewrap.md5sums"
 
 step "sssd caído: un directorio de cuentas configurado que no contesta"
 vb "systemctl stop sssd 2>/dev/null; systemctl mask sssd >/dev/null 2>&1

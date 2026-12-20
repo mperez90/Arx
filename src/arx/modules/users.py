@@ -167,6 +167,7 @@ KEYS_LARGE = 1 << 20          # un authorized_keys de más de 1 MiB es muy raro:
 SSHD_MAX_LINE = 16 * 1024     # OpenSSH, SSH_MAX_PUBKEY_BYTES: una línea más larga sshd no la toma por una llave
 READ_CHUNK = 1 << 16
 ROOT_MAX_LINE = 16 << 20       # passwd, group, shadow, sudoers: una línea de más de 16 MiB no la escribe nada normal
+LONG_KEEP = 64 << 10           # de una línea así, su principio y su final (los campos de los extremos)
 LONG_LINES: dict[str, int] = {}   # {fichero: líneas así} de lo leído en este inventario (se dice como hecho del servidor)
 MAX_LINK_HOPS = 40           # como el núcleo (ELOOP): más saltos y el enlace no lleva a ningún sitio
 LATE_JOIN_S = 5.0             # al vencer un presupuesto: lo que se espera a lo que se acaba de matar
@@ -230,10 +231,22 @@ def _read(path: str, limit: int | None = None, follow: bool = False) -> str | No
     return read_text(path, follow=follow, cap=limit)[0]
 
 
-def _open_lines(path: str, follow: bool = False):
+class LongLine(str):
+    """Una línea de más de ROOT_MAX_LINE de un fichero de root: su principio y su final (donde están los campos que
+    importan: el nombre y la shell en passwd; con `wanted`, los miembros que son cuentas, de toda la línea), sin
+    juntarla entera. `size`: lo que medía."""
+    size = 0
+
+
+_TOKENS = re.compile(rb"[,:\s]")
+
+
+def _open_lines(path: str, follow: bool = False, wanted: set | None = None):
     """Las líneas (sin el salto) de un fichero regular que se lee entero (passwd, shadow, group, sudoers): por bloques,
     sin tenerlo nunca entero en memoria, sin seguir un enlace en el último tramo salvo `follow` y sin colgarse en un
-    FIFO. None si no se puede abrir; si no, un iterador que cierra el fichero al acabar."""
+    FIFO. Una línea de más de ROOT_MAX_LINE no se junta: sale como LongLine, con su principio y su final, y con `wanted`
+    (nombres de cuenta) también los de en medio que lo sean (los miembros de un grupo); se anota en LONG_LINES. None si
+    no se puede abrir; si no, un iterador que cierra el fichero al acabar."""
     flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
     if not follow:
         flags |= getattr(os, "O_NOFOLLOW", 0)
@@ -249,13 +262,42 @@ def _open_lines(path: str, follow: bool = False):
         os.close(fd)
         return None
 
+    def start_long(pieces: list[bytes]) -> dict:
+        LONG_LINES[path] = LONG_LINES.get(path, 0) + 1
+        long = {"head": b"", "tail": b"", "size": 0, "found": set(), "carry": b""}
+        for piece in pieces:   # trozo a trozo: sin juntar lo ya leído
+            if len(long["head"]) < LONG_KEEP:
+                take = LONG_KEEP - len(long["head"])
+                long["head"] += piece[:take]
+                long["size"] += min(len(piece), take)
+                piece = piece[take:]
+                if len(long["head"]) >= LONG_KEEP:   # lo que el principio dejó a medias sigue en lo de en medio
+                    long["carry"] = _TOKENS.split(long["head"])[-1][-256:]
+            if piece:
+                feed(long, piece)
+        return long
+
+    def feed(long: dict, piece: bytes) -> None:
+        long["size"] += len(piece)
+        if wanted:
+            toks = _TOKENS.split(long["carry"] + piece)
+            long["carry"] = toks.pop() if toks else b""
+            if len(long["carry"]) > 256:
+                long["carry"] = b""   # un nombre de cuenta no mide eso
+            for t in toks:
+                if t and t.decode("utf-8", "replace") in wanted:
+                    long["found"].add(t)
+        long["tail"] = (long["tail"] + piece)[-LONG_KEEP:]
+
+    def finish(long: dict) -> LongLine:
+        mid = b"," + b",".join(sorted(long["found"])) + b"," if long["found"] else b"\0"
+        out = LongLine((long["head"] + mid + long["tail"]).decode("utf-8", "replace"))
+        out.size = long["size"]
+        return out
+
     def lines():
         pending: list[bytes] = []
-        size, skipping = 0, False   # una línea de más de ROOT_MAX_LINE se descarta sin juntarla (y se anota)
-
-        def too_long():
-            LONG_LINES.setdefault(path, 0)
-            LONG_LINES[path] += 1
+        size, long = 0, None
         try:
             while True:
                 try:
@@ -265,32 +307,24 @@ def _open_lines(path: str, follow: bool = False):
                 if not chunk:
                     break
                 parts = chunk.split(b"\n")
-                if len(parts) == 1:
-                    if not skipping:
-                        pending.append(chunk)
-                        size += len(chunk)
-                        if size > ROOT_MAX_LINE:
-                            pending, size, skipping = [], 0, True
-                            too_long()
-                    continue
-                if not skipping:
-                    pending.append(parts[0])
-                    if size + len(parts[0]) <= ROOT_MAX_LINE:
-                        yield b"".join(pending).decode("utf-8", "replace")
+                for i, part in enumerate(parts):
+                    if long is not None:
+                        feed(long, part)
+                    elif size + len(part) > ROOT_MAX_LINE:
+                        long, pending, size = start_long(pending + [part]), [], 0
                     else:
-                        too_long()
-                skipping = False
-                for ln in parts[1:-1]:
-                    if len(ln) <= ROOT_MAX_LINE:
-                        yield ln.decode("utf-8", "replace")
-                    else:
-                        too_long()
-                pending = [parts[-1]] if parts[-1] else []
-                size = len(parts[-1])
-                if size > ROOT_MAX_LINE:
-                    pending, size, skipping = [], 0, True
-                    too_long()
-            if pending and not skipping:
+                        pending.append(part)
+                        size += len(part)
+                    if i < len(parts) - 1:   # aquí acaba una línea
+                        if long is not None:
+                            yield finish(long)
+                            long = None
+                        else:
+                            yield b"".join(pending).decode("utf-8", "replace")
+                            pending, size = [], 0
+            if long is not None:
+                yield finish(long)
+            elif pending and any(pending):
                 yield b"".join(pending).decode("utf-8", "replace")
         finally:
             os.close(fd)
@@ -333,8 +367,10 @@ def read_passwd(root: str = "") -> list[dict]:
             uid, gid = int(p[2]), int(p[3])
         except ValueError:
             continue
-        out.append({"name": p[0], "uid": uid, "gid": gid, "home": p[5], "shell": p[6], "pw": _pw_state(p[1]),
-                    "source": "files"})
+        home, shell = (p[-2], p[-1]) if isinstance(line, LongLine) else (p[5], p[6])   # de una enorme, su final
+        out.append({"name": p[0], "uid": uid, "gid": gid, "home": home, "shell": shell, "pw": _pw_state(p[1]),
+                    "source": "files",
+                    **({"long_line": {"file": "/etc/passwd", "size": line.size}} if isinstance(line, LongLine) else {})})
     return out
 
 
@@ -359,9 +395,10 @@ def read_shadow(root: str = "", today: int | None = None) -> dict[str, dict] | N
     return out
 
 
-def read_groups(root: str = "") -> dict[str, tuple[int, list[str]]]:
+def read_groups(root: str = "", wanted: set | None = None) -> dict[str, tuple[int, list[str]]]:
+    """{grupo: (gid, miembros)}. `wanted`: los nombres de cuenta (de una línea enorme salen los miembros que lo son)."""
     out: dict[str, tuple[int, list[str]]] = {}
-    for line in _open_lines(root + "/etc/group") or ():
+    for line in _open_lines(root + "/etc/group", wanted=wanted) or ():
         p = line.split(":")
         if len(p) < 4 or not p[0]:
             continue
@@ -610,6 +647,10 @@ def sudoers_lines(root: str = ""):
             yield path, None
             joined = ""
             for raw in lines:
+                if isinstance(raw, LongLine):   # una línea enorme va sola (sudo_scope la trata aparte)
+                    joined = ""
+                    yield path, raw
+                    continue
                 if raw.endswith("\\"):
                     joined += raw[:-1] + " "
                     continue
@@ -653,6 +694,9 @@ def sudo_scope(root: str = "") -> dict | None:
     specs: set[str] = set()   # distintas: miles de reglas iguales no ocupan más
     for _path, line in walk:
         if line is None:
+            continue
+        if isinstance(line, LongLine):
+            scope["unknown"] = True   # una regla o un alias de más de 16 MiB: se pregunta a todas
             continue
         st = line.strip()
         if not st or (st.startswith("#") and not re.match(r"#\d", st)) or st.startswith("@include"):
@@ -1670,21 +1714,198 @@ def packaged_setuid(path: str, pkg: str | None = None) -> bool | None:
         return None
 
 
+UNCHECKED_WHY: dict[str, str] = {}   # {ruta: por qué quedó sin comprobar} de este inventario (el texto de cada caso)
+
+
 def _judge_claims(path: str, claims: list[tuple[str, str, str]]) -> bool | None:
-    """Lo que dicen los .md5sums que listan esa ruta exacta, creídos solo si son los que Arx selló o verificó contra la
-    firma (pkgseal.manifest_ok is True): root puede escribirlos. True: uno sellado la lista con la huella que tiene el
-    fichero (y es de los hechos para ser set-uid); False: ninguno la lista, la huella no cuadra o no es el sellado;
-    None: la lista uno que lo sellado aún no juzgó."""
+    """Lo que dicen los .md5sums que listan esa ruta exacta. Solo cuentan los de paquetes que dpkg tiene instalados
+    (su status) y que pkgseal tiene en su registro (si ya hizo su primera pasada): root puede escribir un .md5sums de un
+    paquete inventado. True: uno sellado y verificado contra la firma la lista con la huella que tiene el fichero (y es
+    de los hechos para ser set-uid). None (sin comprobar, con su porqué en UNCHECKED_WHY): sellado al primer uso y aún
+    sin verificar, nada sellado todavía, o el pendiente de sellar de una transacción de dpkg de verdad. False (escape):
+    lo demás, también una versión del status que no casa con lo sellado sin transacción en curso (manipulación)."""
     if not claims or os.path.basename(path) not in AUTH_SUID:
         return False   # nadie la reclama, o no es de los hechos para ser set-uid: nunca se exime
-    unknown = False
+    try:
+        from arx.modules import pkgseal
+        store = pkgseal.load()
+        registered = bool(store.get("pkgs"))
+    except Exception:  # noqa: BLE001
+        pkgseal, store, registered = None, {}, False
+    why = None
     for name, want, md5file in claims:
+        st = _status_of(name)
+        if st is None:
+            continue   # dpkg no lo tiene instalado: no es dueño de nada
+        rec = pkgseal._record_for(store, name) if registered and pkgseal is not None else None
+        if registered and rec is None:
+            continue   # pkgseal no lo conoce
         ok = _sealed_ok(name, md5file)
-        if ok is None:
-            unknown = True
-        elif ok is True:
+        if ok is True:
             return _md5_of(path) == want
-    return None if unknown else False
+        if ok is False:
+            continue
+        if not registered:
+            why = why or "unsealed"      # nada sellado aún (antes de la primera pasada de pkgseal)
+        elif rec.get("ver") == st.get("version") and rec.get("lvl") not in ("pending",) and \
+                _manifest_matches(name, md5file):
+            why = why or "unverified"    # sellado al primer uso, aún sin verificar contra la firma
+        elif _real_transaction(st, md5file):
+            why = "transaction"          # el pendiente de sellar de una transacción de dpkg de verdad
+        # si no: otra versión u otro .md5sums sin transacción que lo explique: manipulación (escape)
+    if why:
+        UNCHECKED_WHY[path] = why
+        return None
+    return False
+
+
+def _status_of(name: str) -> dict | None:
+    try:
+        from arx.modules import pkgseal
+        return pkgseal._status_for(name)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _manifest_matches(name: str, md5file: str) -> bool:
+    """¿El .md5sums de hoy es el que pkgseal selló (aunque aún no lo haya verificado contra la firma)?"""
+    try:
+        from arx.modules import pkgseal
+        rec = pkgseal._record_for(pkgseal.load(), name) or {}
+        with open(md5file, "rb") as fh:
+            return bool(rec.get("md5")) and pkgseal._digest(fh.read()) == rec.get("md5")
+    except Exception:  # noqa: BLE001
+        return False
+
+
+_tx_memo: dict = {}
+
+
+def _real_transaction(st: dict, md5file: str) -> bool:
+    """¿Viene ese .md5sums de una transacción de paquetes de verdad? Un gestor de paquetes en marcha ahora (por el
+    fichero que corre, como kguard.package_transaction), o el .deb de esa versión a mano (el depósito de Arx o la caché
+    de apt) con ese mismo manifiesto. Una versión del status cambiada a mano no tiene ni lo uno ni lo otro."""
+    if "running" not in _tx_memo:
+        _tx_memo["running"] = _package_manager_running()
+    if _tx_memo["running"]:
+        return True
+    try:
+        from arx.modules import aptchain
+        with open(md5file, "rb") as fh:
+            data = fh.read()
+        for deb in aptchain.local_debs(st["name"], st["version"], st["arch"]):
+            m = aptchain.deb_manifest(deb)
+            if m and aptchain.compare(m, data, st.get("conffiles")) == "signed":
+                return True
+    except Exception:  # noqa: BLE001
+        pass
+    return False
+
+
+def _package_manager_running(proc: str = "/proc") -> bool:
+    try:
+        from arx.modules import kguard
+        pids = [int(n) for n in os.listdir(proc) if n.isdigit()]
+    except Exception:  # noqa: BLE001
+        return False
+    for pid in pids:
+        try:
+            if kguard.package_transaction(pid, proc=proc, depth=1):
+                return True
+        except Exception:  # noqa: BLE001
+            continue
+    return False
+
+
+VERIFY_NOW_BYTES = 64 << 20   # lo que se puede bajar para juzgar al momento el paquete de un set-uid (un .deb)
+
+
+def verify_claim_now(path: str, pkg: str | None) -> bool | None:
+    """Lo sellado aún no juzgó el paquete que reclama este set-uid (el informe tras instalar, antes de la primera pasada
+    de pkgseal): se juzga ahora solo ese paquete, como lo haría pkgseal, contra la cadena firmada de su repositorio
+    (Release → Packages → .deb). True: su .md5sums es el firmado y la huella del fichero cuadra; False: no es el
+    firmado o no cuadra (escape); None: no se pudo (sin red, o esa versión ya no está en el repositorio). Solo en
+    arx report (también el de setup y el del sellado): arx users usa lo sellado. En rpm decide la cabecera firmada."""
+    if os.path.basename(path) not in AUTH_SUID:
+        return False
+    try:
+        from arx.modules import pkgdb
+        if pkgdb.backend() == "rpm":
+            return None
+    except Exception:  # noqa: BLE001
+        return None
+    names = [x.strip() for x in (pkg or "").split(",") if x.strip() and x.strip() != "?"]
+    if not names:
+        names = sorted({n for n, _w, _f in _claims_for([path]).get(path) or []})
+    names = [n for n in names if _status_of(n) is not None]   # un paquete que dpkg no tiene no es dueño de nada
+    unknown = False
+    for name in names:
+        lvl = _signed_level(name)
+        if lvl == "mismatch":
+            return False
+        if lvl != "signed":
+            unknown = True
+            continue
+        for md5file in _md5sums_of(name):
+            want = _md5_line(md5file, path)
+            if want is not None:
+                return _md5_of(path) == want
+    if unknown:
+        UNCHECKED_WHY[path] = "offline"   # el repositorio firmado no se pudo consultar ahora
+        return None
+    return False
+
+
+_signed_memo: dict = {}
+
+
+def prime_signed_levels(names: list[str]) -> None:
+    """Los paquetes que el informe tiene que juzgar al momento, juntos: una sola pasada por los índices firmados."""
+    names = [n for n in dict.fromkeys(x.strip() for name in names for x in (name or "").split(",")) if n and n != "?"
+             and n not in _signed_memo]
+    if not names:
+        return
+    try:
+        from arx.modules import aptchain, pkgseal
+        status = {n: pkgseal._status_for(n) for n in names}
+        certs = _anchor_certs_now()
+        wanted = {(s["name"], s["arch"], s["version"]) for s in status.values() if s}
+        known: set = set()
+        recs = aptchain.signed_records(certs, wanted, known) if certs and wanted else {}
+        budget = [0, VERIFY_NOW_BYTES]
+        for n, s in status.items():
+            if s is None or not certs:
+                _signed_memo[n] = None
+                continue
+            key = (s["name"], s["arch"], s["version"])
+            lvl, _sha = pkgseal._verify_one(s, recs.get(key), True, budget, s["name"] in known)
+            _signed_memo[n] = lvl if lvl in ("signed", "mismatch") else None
+    except Exception:  # noqa: BLE001 - sin red o un índice raro: no se sabe
+        for n in names:
+            _signed_memo.setdefault(n, None)
+
+
+def _anchor_certs_now() -> list:
+    """Las llaves fijadas por pkgseal, o las de los llaveros de apt si aún no hay sello (lo que fijaría la primera
+    pasada)."""
+    from arx.modules import pkgseal
+    store = pkgseal.load()
+    pinned = pkgseal.pinned_fprs(store)
+    if pinned:
+        return pkgseal.anchor_certs(store, pinned)
+    disk = {fpr: {"files": files} for fpr, files in pkgseal.current_anchors().items()}
+    return pkgseal.anchor_certs({"anchors": disk}, set(disk))
+
+
+def _signed_level(name: str) -> str | None:
+    """«signed» o «mismatch» del paquete instalado `name` contra lo firmado (pkgseal._verify_one con las llaves
+    fijadas, o las de los llaveros de apt si aún no hay sello: lo que la primera pasada fijaría); None si no se sabe."""
+    if name not in _signed_memo:
+        prime_signed_levels([name])
+    return _signed_memo.get(name)
+
+
+verify_claim_now.prime = prime_signed_levels   # type: ignore[attr-defined]
 
 
 def _sealed_setuid(path: str) -> bool | None:
@@ -1695,10 +1916,40 @@ def _sealed_setuid(path: str) -> bool | None:
     return _judge_claims(path, _claims_for([path]).get(path) or [])
 
 
+def unchecked_text(why: str, paths: str) -> str:
+    """Por qué quedaron sin comprobar estos set-uid, con lo que pasa después."""
+    if why == "nodpkg":
+        return tr("the package database did not answer for these set-uid programs; they are checked again on the "
+                  "next run: {paths}", paths=paths)
+    if why == "transaction":
+        return tr("these set-uid programs come from a package update still being sealed; they are checked again when "
+                  "it is: {paths}", paths=paths)
+    if why == "unverified":
+        return tr("these set-uid programs belong to packages Arx sealed on first use and has not yet verified against "
+                  "the signed repository; arx report checks them now: {paths}", paths=paths)
+    if why == "offline":
+        return tr("the signed repository could not be reached to check these set-uid programs; they are checked "
+                  "again on the next package pass: {paths}", paths=paths)
+    return tr("Arx has not sealed the packages of these set-uid programs yet (its first package pass comes shortly); "
+              "arx report checks them now: {paths}", paths=paths)
+
+
+def _claimer(path: str, pkg: str | None) -> str:
+    """El paquete que dice ser el dueño (con dpkg-query sin contestar, los que lo reclaman en sus .md5sums)."""
+    if pkg and pkg != "?":
+        return pkg
+    return ", ".join(sorted({n for n, _w, _f in _claims_for([path]).get(path) or []})) or "?"
+
+
 def _sealed_ok(pkg: str, md5file: str) -> bool | None:
+    """¿Es ese .md5sums el que Arx selló Y verificó contra la firma? True/False; None si aún no lo sabe. Un sello del
+    primer uso sin verificar todavía («tofu») no basta: un .md5sums editado antes de instalar Arx se sellaría así."""
     try:
         from arx.modules import pkgseal
-        return pkgseal.manifest_ok(pkg, md5file)
+        ok = pkgseal.manifest_ok(pkg, md5file)
+        if ok is True and pkgseal.origin(pkg) not in ("signed", "launchpad"):
+            return None
+        return ok
     except Exception:  # noqa: BLE001 - sin sello legible no se juzga
         return None
 
@@ -1801,6 +2052,9 @@ def context(root: str = "", now: float | None = None, **given) -> dict:
     live = _live(root)
     notes: list[str] = list(given.get("notes") or [])
     LONG_LINES.clear()
+    _signed_memo.clear()   # lo juzgado al momento contra lo firmado vale para este inventario
+    UNCHECKED_WHY.clear()
+    _tx_memo.clear()
     ctx: dict = {"root": root, "now": now, "live": live, "notes": notes}
 
     def get(key, fn, empty):
@@ -1814,7 +2068,7 @@ def context(root: str = "", now: float | None = None, **given) -> dict:
             return empty
     accounts = given.get("accounts") or read_passwd(root)
     ctx["shadow"] = given["shadow"] if "shadow" in given else read_shadow(root, int(now // 86400))
-    ctx["groups"] = given.get("groups") or read_groups(root)
+    ctx["groups"] = given.get("groups") or read_groups(root, {a["name"] for a in accounts})
     ctx["logins"] = given["logins"] if "logins" in given else (
         merge_logins(journal_logins(), wtmp_logins()) if live else {})
     ctx["procs"] = get("procs", processes, {})
@@ -1856,6 +2110,7 @@ def context(root: str = "", now: float | None = None, **given) -> dict:
                                                 else (lambda st, acc: True))
     ctx["escapes"] = given.get("escapes") or (lambda path: _escapes(path, root))
     ctx["packaged_setuid"] = given.get("packaged_setuid") or packaged_setuid
+    ctx["verify_now"] = given.get("verify_now")   # arx report: verify_claim_now (lo que lo sellado aún no juzgó)
     ctx["webroots"] = given["webroots"] if "webroots" in given else _webroots(root)
     ctx["base"] = given["base"] if "base" in given else _baseline()
     ctx["known"] = given["known"] if "known" in given else load_known()
@@ -2019,18 +2274,40 @@ def host_index(ctx: dict) -> dict:
     run: list[dict] = []
     unchecked: list[str] = []
     by_design = ctx.get("packaged_setuid") or packaged_setuid
+    judged = []
+    asked = [p for p, _st, pkg in ctx["suid"] if pkg == "?"]
+    if asked and by_design is packaged_setuid:
+        _claims_for(asked)   # dpkg-query no contestó: una sola pasada por los .md5sums para todas
     for p, st, pkg in ctx["suid"]:
         if pkg is None:
             run.append({"kind": "suid_unpackaged", "path": p, "st": st, "level": 4})
-        elif ctx["escapes"](p):
-            verdict = by_design(p, pkg)   # eximido solo el fichero verificado de su paquete
-            if verdict is None:
-                unchecked.append(p)        # sin comprobar: una nota, y se juzga otra vez en la pasada siguiente
-            elif verdict is not True:
-                run.append({"kind": "suid_escape", "path": p, "st": st, "level": 4})
-    if unchecked:
-        ctx.setdefault("notes", []).append(tr("the package database did not answer for these set-uid programs; they are checked "
-                               "again on the next run: {paths}", paths=", ".join(unchecked)))
+            continue
+        # un ayudante con nombre de los hechos para ser set-uid se comprueba siempre (sh -p copiado como «bwrap» no
+        # parece escapar por su nombre); los demás, si dejan actuar a quien los ejecuta
+        named, escapes = os.path.basename(p) in AUTH_SUID, ctx["escapes"](p)
+        if named or escapes:
+            judged.append((p, st, pkg, named, escapes, by_design(p, pkg)))
+    verify = ctx.get("verify_now")
+    if verify and hasattr(verify, "prime"):   # el informe: los paquetes por juzgar, en una sola pasada por los índices
+        verify.prime(sorted({pkg for _p, _st, pkg, _n, _e, v in judged if v is None}))
+    for p, st, pkg, named, escapes, verdict in judged:
+        if verdict is None and verify:
+            verdict = verify(p, pkg)   # el informe: su paquete, juzgado ahora contra lo firmado
+        if verdict is True:
+            continue
+        if verdict is None:   # sin comprobar: no sube a nadie; se juzga otra vez después
+            why = UNCHECKED_WHY.get(p) or UNCHECKED_WHY.get(ctx["root"] + p) or ("nodpkg" if pkg == "?" else "unsealed")
+            unchecked.append((p, _claimer(p, pkg), why))
+        elif escapes:
+            run.append({"kind": "suid_escape", "path": p, "st": st, "level": 4})
+        else:   # dice ser un ayudante de un paquete y no es el fichero que el paquete instaló
+            run.append({"kind": "suid_forged", "path": p, "st": st, "level": 4})
+    ctx["unchecked_setuid"] = unchecked
+    if unchecked and not ctx.get("verify_now"):   # en el informe va como algo que mirar (report.unchecked_items)
+        for why in ("nodpkg", "transaction", "unverified", "unsealed", "offline"):
+            paths = ", ".join(p for p, _pkg, w in unchecked if w == why)
+            if paths:
+                ctx.setdefault("notes", []).append(unchecked_text(why, paths))
     from arx.modules import recon
     dangerous_caps = frozenset(recon.DANGEROUS_CAPS)
     for path, caps in sorted(ctx["caps"].items()):
@@ -2090,6 +2367,9 @@ def _host_paths(acc: dict, gids: set[int], ctx: dict) -> list[dict]:
         if r["kind"] == "suid_unpackaged":
             out.append(_path(4, "suid_unpackaged", tr("it can run {paths}, which runs as administrator (set-uid) and "
                                                       "was installed by no package", paths=r["path"]), paths=[r["path"]]))
+        elif r["kind"] == "suid_forged":
+            out.append(_path(4, "suid_forged", tr("it can run {path}, which runs as administrator (set-uid) and is not "
+                                                  "the file its package installed", path=r["path"]), path=r["path"]))
         elif r["kind"] == "suid_escape":
             out.append(_path(4, "suid_escape", tr("it can run {path}, which runs as administrator (set-uid) and lets "
                                                   "whoever runs it act as administrator", path=r["path"]),
@@ -2365,6 +2645,10 @@ def signals(a: dict, acc: dict, ctx: dict) -> list[dict]:
                                          others=", ".join(others[:5]))))
     if a["access"]["password"] == "empty":
         out.append(_sig("empty_password", tr("its password is empty: anyone can log in as it")))
+    if acc.get("long_line"):   # una cuenta escondida en una línea enorme (un GECOS de megas): glibc la acepta
+        ll = acc["long_line"]
+        out.append(_sig("long_line", tr("its line in {file} measures {mb} MiB, far above anything normal",
+                                        file=ll["file"], mb=round(ll["size"] / (1 << 20), 1)), file=ll["file"]))
     if a.get("sudo_unknown"):
         out.append(_sig("sudo_unknown", tr("sudo did not answer for it; check it with  sudo -l -U {name}", name=name)))
     keys = a["access"]["keys"]

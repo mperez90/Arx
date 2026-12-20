@@ -468,6 +468,21 @@ def _said_by_triage(items: list[dict]) -> set[tuple[str, str]]:
     return out
 
 
+def unchecked_items(ctx: dict) -> list[dict]:
+    """Los set-uid que dicen ser de un paquete que Arx aún no ha podido comprobar (sin red, o esa versión ya no está en
+    el repositorio firmado): algo que mirar, sin subir a nadie de nivel. pkgseal los vuelve a juzgar en su pasada."""
+    from arx.modules import users
+    out = []
+    for path, pkg, why in ctx.get("unchecked_setuid") or []:
+        out.append(_item("accounts", "med", tr("{path}: a program with privileges that says it belongs to {pkg}; Arx "
+                                               "has not been able to check it yet", path=path, pkg=pkg),
+                         users.unchecked_text(why, path),
+                         {"file": path, "package": pkg}, certainty="low",
+                         todo=tr("Check it with  dpkg --verify {pkg}  (rpm -V on RHEL); Arx checks it again in its "
+                                 "next package pass.", pkg=pkg.split(",")[0].strip()), source="users"))
+    return out
+
+
 def accounts_part(accounts: list[dict], triage_items: list[dict] | None = None) -> tuple[dict, list[dict]]:
     """(resumen del inventario, hallazgos: las cuentas con señales). Lo que el triaje ya dijo de la misma cuenta y el
     mismo fichero (una llave reciente, uid 0, una contraseña vacía) no se repite aquí."""
@@ -532,10 +547,11 @@ def build(moment: str = "request", ai: bool = False, cfg: dict | None = None, no
         if relates(it):
             for a in it["accounts"]:
                 related.setdefault(a, []).append(it["title"])
-    ctx = users.context(now=now, related=related, base=base)
+    # lo que lo sellado aún no juzgó (el informe tras instalar), juzgado al momento contra el repositorio firmado
+    ctx = users.context(now=now, related=related, base=base, verify_now=users.verify_claim_now)
     accounts = users.inventory(ctx)
     acc_summary, acc_items = accounts_part(accounts, items)
-    items += acc_items
+    items += acc_items + unchecked_items(ctx)
     for note in ctx.get("notes") or []:   # hechos del servidor que conviene saber (un directorio de cuentas): notas
         notes.setdefault("accounts", []).append(note)
     if moment == "seal" and _is_root():

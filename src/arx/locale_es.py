@@ -10228,6 +10228,22 @@ ES = {
         "{file} apunta a {target}, dentro de su carpeta, que no es un fichero regular suyo: sshd sigue ese enlace",
     "{file} has {n} line(s) of more than {mb} MiB, far above anything normal":
         "{file} tiene {n} línea(s) de más de {mb} MiB, muy por encima de lo normal",
+    "{path}: a program with privileges that says it belongs to {pkg}; Arx has not been able to check it yet":
+        "{path}: un programa con privilegios que dice ser de {pkg}; Arx aún no ha podido comprobarlo",
+    "Check it with  dpkg --verify {pkg}  (rpm -V on RHEL); Arx checks it again in its next package pass.":
+        "Compruébalo con  dpkg --verify {pkg}  (rpm -V en RHEL); Arx lo vuelve a comprobar en su próxima pasada por los paquetes.",
+    "it can run {path}, which runs as administrator (set-uid) and is not the file its package installed":
+        "puede ejecutar {path}, que corre como administrador (set-uid) y no es el fichero que instaló su paquete",
+    "Arx has not sealed the packages of these set-uid programs yet (its first package pass comes shortly); arx report checks them now: {paths}":
+        "Arx aún no ha sellado los paquetes de estos programas set-uid (su primera pasada por los paquetes llega enseguida); arx report los comprueba ahora: {paths}",
+    "these set-uid programs come from a package update still being sealed; they are checked again when it is: {paths}":
+        "estos programas set-uid vienen de una actualización de paquetes que aún se está sellando; se vuelven a comprobar cuando acabe: {paths}",
+    "these set-uid programs belong to packages Arx sealed on first use and has not yet verified against the signed repository; arx report checks them now: {paths}":
+        "estos programas set-uid son de paquetes que Arx selló en el primer uso y aún no ha verificado contra el repositorio firmado; arx report los comprueba ahora: {paths}",
+    "the signed repository could not be reached to check these set-uid programs; they are checked again on the next package pass: {paths}":
+        "no se pudo consultar el repositorio firmado para comprobar estos programas set-uid; se vuelven a comprobar en la próxima pasada por los paquetes: {paths}",
+    "its line in {file} measures {mb} MiB, far above anything normal":
+        "su línea en {file} mide {mb} MiB, muy por encima de lo normal",
     "its SSH keys are behind a link: {file} → {target}":
         "sus llaves SSH están detrás de un enlace: {file} → {target}",
     "it can log in with the SSH keys of {file}, a link that sshd follows (to {target})":
