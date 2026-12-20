@@ -26,8 +26,9 @@
 #     con /var/lib/arx como montaje de red, el gate lo pide sin arrastrar network-online.target ni local-fs.target; con
 #     el montaje fuera 16 min y el temporizador de rearranque instalado, ni el temporizador ni el guardián muerto con la
 #     ventana abierta (arx-down.service) llevan al modo de emergencia, y el diario de sshd se sigue leyendo sin auth.log;
-#     otro sistema de ficheros encima de /var/lib/arx o de /etc/arx (con un estado falso), con Arx en marcha y al volver
-#     a arrancar, no se toma; con el disco en reposo, una cuarentena y una copia no escriben en /var/lib/arx; tras un
+#     otro sistema de ficheros encima de /var/lib/arx o de /etc/arx (con un estado falso), o otro directorio del mismo
+#     disco (un bind), con Arx en marcha, al volver a arrancar y montado y quitado deprisa, no se toma; un apagado
+#     pedido y cancelado se dice en crítico una vez; con el disco en reposo, una cuarentena y una copia no escriben en /var/lib/arx; tras un
 #     soft-reboot que deja /var/lib/arx en otra imagen, el gate arranca;
 #   · de la consola de cada apagado: cuánto dura entero y que nada se cuelga ni se fuerza (desmontar, volver a solo
 #     lectura, procesos que hay que matar, el diario). /var/log y /var/lib/arx van en sistemas de ficheros propios:
@@ -611,7 +612,7 @@ vsh "rm -rf /var/log/arx.old"
 # encima tampoco espera ni queda en reposo
 within 60 v systemctl is-active -q arx || true
 v mount -t tmpfs -o mode=750 arxlab-encima /var/log/arx
-COVERED="there is another filesystem mounted over /var/log/arx"
+COVERED="there is something mounted over /var/log/arx"
 said_cov() { vsh "grep '$COVERED' /var/lib/arx/incidents.jsonl | grep -q '\"sev\": *\"crit\"'"; }
 check "E5: otro sistema de ficheros sobre /var/log/arx con Arx en marcha: lo avisa en crítico" within 150 said_cov
 gate_cov() { vsh "grep -q '\"self_place_covered\"' /var/lib/arx/gate_events.jsonl"; }
@@ -643,7 +644,7 @@ LOOP6=$(vsh "losetup -j /srv/arxlab/arxlib.img | cut -d: -f1 | head -1")
 vsh "mkdir -p /mnt/arxlab-real6 && mount $LOOP6 /mnt/arxlab-real6"
 G6=$(gate_pid); P6=$(guard_pid)
 vsh "mount -t tmpfs -o mode=700 arxlab-encima6 /var/lib/arx && printf '{\"mode\": \"observe\"}\n' > /var/lib/arx/mode.json"
-COVERED6="there is another filesystem mounted over /var/lib/arx"
+COVERED6="there is something mounted over /var/lib/arx"
 real_said6() { vsh "grep '$COVERED6' /mnt/arxlab-real6/incidents.jsonl | grep -q '\"sev\": *\"crit\"'"; }
 check "E6: otro sistema de ficheros sobre /var/lib/arx: lo avisa en crítico, en su directorio (debajo)" within 150 real_said6
 nothing_on_top6() { [ "$(vsh "ls -A /var/lib/arx" | tr '\n' ' ')" = "mode.json " ]; }
@@ -666,6 +667,9 @@ below6() { vsh "test \$(stat -c %Y /mnt/arxlab-real6/gate_state.json) -ge $T6" &
 check "E6: y siguen en su directorio: el gate que arranca escribe debajo, y en lo de encima nada de Arx" below6
 no_wait6() { ! vsh "journalctl --since @$T6 -u arx -u arx-gate --no-pager | grep -q 'is not the directory of this boot'"; }
 check "E6: sin quedarse esperando ni en reposo" no_wait6
+root6() { local g; g=$(gate_pid); vsh "nsenter -t $g -m findmnt -n -o FSROOT,FSTYPE,OPTIONS --mountpoint /var/lib/arx | tail -1"; }
+gate_root6() { local r; r=$(root6); case "$r" in "/ ext4 rw"*) return 0;; *) echo "    gate: $r"; return 1;; esac; }
+check "E6: en el espacio de montajes del gate, /var/lib/arx es la raíz de su montaje (el suyo, de escritura)" gate_root6
 acct protect lock >/dev/null 2>&1 || true
 vsh "umount /var/lib/arx; umount /mnt/arxlab-real6"
 
@@ -685,7 +689,7 @@ sleep 20
 v systemctl restart arx-gate
 gate7() { local g; g=$(gate_pid); [ "$g" != "$G7" ] && [ "$g" != 0 ] && v systemctl is-active -q arx-gate && secrets_back; }
 check "E7: y el gate, con los secretos de los códigos de vuelta" within 90 gate7
-COVERED7="there is another filesystem mounted over /etc/arx"
+COVERED7="there is something mounted over /etc/arx"
 said7() { vsh "grep '$COVERED7' /var/lib/arx/incidents.jsonl | grep -q '\"sev\": *\"crit\"'"; }
 check "E7: otro sistema de ficheros sobre /etc/arx: lo avisa en crítico" within 150 said7
 left7=$(( 200 - ($(vsh "date +%s") - T7) )); [ "$left7" -gt 0 ] && sleep "$left7"   # la ventana, ya cerrada
@@ -695,6 +699,144 @@ sleep 8
 check "E7: con la ventana cerrada, la protección sigue puesta: el SIGTERM no para al guardián (pid $P7b)" \
   test "$(guard_pid)" = "$P7b"
 vsh "umount /etc/arx; rm -rf /run/arxlab-etc"
+
+# E9: otro directorio del MISMO disco montado sobre /var/lib/arx (mount --bind, con un estado falso dentro): el mismo
+# dispositivo, otro montaje. Como otro sistema de ficheros: lo avisan en crítico, no lo toman, lo que escriben va a su
+# directorio (debajo) y, en el espacio de montajes del gate, /var/lib/arx vuelve a ser la raíz de su montaje
+within 60 v systemctl is-active -q arx || true
+UNL9=$(acct protect unlock --minutes 10 2>&1 | grep -m1 'Open for')
+echo "  E9, la ventana: $UNL9"
+LOOP9=$(vsh "losetup -j /srv/arxlab/arxlib.img | cut -d: -f1 | head -1")
+vsh "mkdir -p /mnt/arxlab-real9 && mount $LOOP9 /mnt/arxlab-real9 && mkdir -p -m 700 /mnt/arxlab-real9/.arxlab-falso9 && \
+     printf '{\"mode\": \"observe\"}\n' > /mnt/arxlab-real9/.arxlab-falso9/mode.json"
+COVERED9="there is something mounted over /var/lib/arx"
+covered9() { vsh "grep '$COVERED9' /mnt/arxlab-real9/incidents.jsonl 2>/dev/null | grep -c '\"sev\": *\"crit\"' || true" | tail -1; }
+C9=$(covered9); G9=$(gate_pid); P9=$(guard_pid)
+vsh "mount --bind /mnt/arxlab-real9/.arxlab-falso9 /var/lib/arx"
+said9() { [ "$(covered9)" -gt "${C9:-0}" ]; }
+check "E9: otro directorio del mismo disco sobre /var/lib/arx: lo avisa en crítico, en su directorio (debajo)" within 150 said9
+nothing_on_top9() { [ "$(vsh "ls -A /var/lib/arx" | tr '\n' ' ')" = "mode.json " ]; }
+sleep 30
+kept9() { [ "$(gate_pid)" = "$G9" ] && nothing_on_top9; }
+check "E9: el gate no vuelve a arrancar por ello (pid $G9) y en lo de encima no escribe nada" kept9
+# en el espacio de montajes del gate: arriba, la raíz del sistema de ficheros de /var/lib/arx, de lectura y escritura
+root9() { local g; g=$(gate_pid); vsh "nsenter -t $g -m findmnt -n -o FSROOT,OPTIONS --mountpoint /var/lib/arx | tail -1"; }
+gate_root9() { local r; r=$(root9); case "$r" in "/ rw"*) return 0;; *) echo "    gate: $r"; return 1;; esac; }
+check "E9: en el gate, /var/lib/arx sigue siendo la raíz de su montaje (el de ReadWritePaths), de escritura" gate_root9
+T9=$(vsh "date +%s")
+v kill -KILL "$P9"
+guard9() { local p; p=$(guard_pid); [ "$p" != "$P9" ] && [ "$p" != 0 ] && v systemctl is-active -q arx; }
+check "E9: el guardián, muerto con la ventana abierta, vuelve a arrancar con él encima" within 60 guard9
+sleep 20
+v systemctl restart arx-gate
+gate9() { local g; g=$(gate_pid); [ "$g" != "$G9" ] && [ "$g" != 0 ] && v systemctl is-active -q arx-gate && secrets_back; }
+check "E9: y el gate, reiniciado con él encima, con los secretos de los códigos de vuelta" within 90 gate9
+sleep 60
+below9() { vsh "test \$(stat -c %Y /mnt/arxlab-real9/gate_state.json) -ge $T9" && nothing_on_top9; }
+check "E9: el gate que arranca con él encima escribe debajo, y en lo de encima nada de Arx" below9
+check "E9: y en su espacio de montajes, /var/lib/arx es otra vez la raíz de su montaje, de escritura" gate_root9
+no_wait9() { ! vsh "journalctl --since @$T9 -u arx -u arx-gate --no-pager | grep -q 'is not the directory of this boot'"; }
+check "E9: sin quedarse esperando ni en reposo" no_wait9
+acct protect lock >/dev/null 2>&1 || true
+vsh "umount /var/lib/arx; rm -rf /mnt/arxlab-real9/.arxlab-falso9"
+
+# E10: otro directorio del mismo disco montado sobre /etc/arx con una configuración falsa (la protección, quitada), con
+# Arx en marcha y al volver a arrancar: no se toma. Con la ventana ya cerrada, la protección sigue puesta
+within 60 v systemctl is-active -q arx || true
+UNL10=$(acct protect unlock --minutes 3 2>&1 | grep -m1 'Open for')
+echo "  E10, la ventana: $UNL10"
+T10=$(vsh "date +%s"); G10=$(gate_pid); P10=$(guard_pid)
+vsh "mkdir -p -m 700 /etc/arxlab-falso10 && printf '{\"lang\": \"en\", \"protect\": {\"enabled\": false}}\n' \
+     > /etc/arxlab-falso10/config.json && mount --bind /etc/arxlab-falso10 /etc/arx"
+v kill -KILL "$P10"
+guard10() { local p; p=$(guard_pid); [ "$p" != "$P10" ] && [ "$p" != 0 ] && v systemctl is-active -q arx; }
+check "E10: el guardián vuelve a arrancar con él encima" within 60 guard10
+sleep 20
+v systemctl restart arx-gate
+gate10() { local g; g=$(gate_pid); [ "$g" != "$G10" ] && [ "$g" != 0 ] && v systemctl is-active -q arx-gate && secrets_back; }
+check "E10: y el gate, con los secretos de los códigos de vuelta" within 90 gate10
+COVERED10="there is something mounted over /etc/arx"
+said10() { [ "$(vsh "grep '$COVERED10' /var/lib/arx/incidents.jsonl | grep '\"sev\": *\"crit\"' | wc -l")" -gt 0 ] && \
+           vsh "find /var/lib/arx/incidents.jsonl -newermt @$T10 | grep -q ."; }
+check "E10: otro directorio del mismo disco sobre /etc/arx: lo avisa en crítico" within 150 said10
+etc10() { local g; g=$(gate_pid); ! vsh "nsenter -t $g -m findmnt -n -o FSROOT --target /etc/arx | grep -q arxlab-falso10"; }
+check "E10: en el espacio de montajes del gate, /etc/arx es el suyo" etc10
+left10=$(( 200 - ($(vsh "date +%s") - T10) )); [ "$left10" -gt 0 ] && sleep "$left10"   # la ventana, ya cerrada
+P10b=$(guard_pid)
+v systemctl kill -s TERM --kill-whom=main arx
+sleep 8
+check "E10: con la ventana cerrada, la protección sigue puesta: el SIGTERM no para al guardián (pid $P10b)" \
+  test "$(guard_pid)" = "$P10b"
+vsh "umount /etc/arx; rm -rf /etc/arxlab-falso10"
+
+# E11: montado y quitado una y otra vez sobre /var/lib/arx (otro directorio del mismo disco), deprisa, durante 2 min con
+# Arx en marcha: en lo de encima no escribe nada, y lo suyo sigue llegando a su directorio
+within 60 v systemctl is-active -q arx || true
+LOOP11=$(vsh "losetup -j /srv/arxlab/arxlib.img | cut -d: -f1 | head -1")
+vsh "mkdir -p /mnt/arxlab-real11 && mount $LOOP11 /mnt/arxlab-real11 && mkdir -p -m 700 /mnt/arxlab-real11/.arxlab-falso11 && \
+     touch /mnt/arxlab-real11/.arxlab-falso11/.marca"
+G11=$(gate_pid); T11=$(vsh "date +%s")
+vsh 'end=$(($(date +%s) + 120)); n=0; while [ $(date +%s) -lt $end ]; do
+       mount --bind /mnt/arxlab-real11/.arxlab-falso11 /var/lib/arx && n=$((n + 1)); sleep 0.4
+       umount -l /var/lib/arx; sleep 0.3; done; echo "  E11: $n veces montado y quitado"'
+NEW11=$(vsh "find /mnt/arxlab-real11/.arxlab-falso11 -mindepth 1 ! -name .marca | wc -l")
+echo "  E11: en lo de encima, de Arx: $NEW11 $(vsh 'ls -A /mnt/arxlab-real11/.arxlab-falso11' | tr '\n' ' ')"
+check "E11: montado y quitado una y otra vez: en lo de encima no escribe nada" test "$NEW11" = 0
+sleep 30
+mine11() { v systemctl is-active -q arx arx-gate && [ "$(gate_pid)" = "$G11" ] && \
+           vsh "test \$(stat -c %Y /mnt/arxlab-real11/gate_state.json) -ge $T11"; }
+check "E11: y lo suyo sigue llegando a su directorio (el mismo gate, pid $G11)" within 120 mine11
+vsh "rm -rf /mnt/arxlab-real11/.arxlab-falso11; umount /mnt/arxlab-real11"
+
+# E12: un apagado pedido y cancelado (systemctl start poweroff.target, con una unidad que tarda en pararse y lo sujeta;
+# systemctl cancel a los 10 s): arx.service se para con el sistema parándose, y vuelve en el mismo arranque. Lo dice en
+# crítico una vez (al volver el guardián o, si vuelve con el sistema aún parándose, la comprobación de los 10 min, que
+# no arrastra nada al arrancar). Lo mira un guion de la VM; el lab lo lee tras reiniciarla (sshd no vuelve solo)
+within 60 v systemctl is-active -q arx || true
+sleep 20
+vsh "printf '[Unit]\nDescription=lab: tarda en pararse\n[Service]\nType=oneshot\nRemainAfterExit=yes\nExecStart=/bin/true\nExecStop=/bin/sleep 25\n' \
+  > /etc/systemd/system/arxlab-slowstop.service; systemctl daemon-reload; systemctl start arxlab-slowstop.service"
+limactl shell "$VM" sudo tee /var/lib/arxlab-d4.sh >/dev/null <<'SH'
+#!/bin/sh
+out=/var/lib/arxlab-d4.txt
+said() { grep -c 'did not happen\|no ocurrió' /var/lib/arx/incidents.jsonl 2>/dev/null || echo 0; }
+checks() { for t in $(systemctl list-units --all --type=timer --plain --no-legend 'run-r*' | awk '{print $1}'); do
+             u=$(systemctl show -p Unit --value "$t")
+             systemctl show -p ExecStart --value "$u" | grep -q shutdown-check && \
+               echo "$t conflicts=[$(systemctl show -p Conflicts --value "$t")]"; done | tr '\n' ' '; }
+echo "antes $(said)" > $out
+systemctl start --no-block poweroff.target
+sleep 10
+echo "parando $(systemctl is-active arx) $(test -e /run/arx/stopped-for-shutdown.json && echo marca || echo sin-marca) $(checks)" >> $out
+systemctl cancel
+sleep 120
+echo "vuelta $(systemctl is-active arx) $(systemctl is-system-running) $(said) $(checks)" >> $out
+sync
+sleep 540
+echo "despues $(systemctl is-active arx) $(systemctl is-system-running) $(said) $(test -e /run/arx/stopped-for-shutdown.json && echo marca || echo sin-marca) $(checks)" >> $out
+sync
+SH
+vsh "chmod 755 /var/lib/arxlab-d4.sh; rm -f /var/lib/arxlab-d4.txt; \
+  systemd-run --unit=arxlab-d4 -p DefaultDependencies=no --collect /bin/sh /var/lib/arxlab-d4.sh" >/dev/null 2>&1
+sleep 700
+limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1
+within 180 running || true
+D4OUT=$(vsh "cat /var/lib/arxlab-d4.txt 2>/dev/null")
+echo "$D4OUT" | sed 's/^/  E12: /'
+d4_line() { echo "$D4OUT" | awk -v k="$1" '$1 == k'; }
+stopped12() { set -- $(d4_line parando); [ "${2:-}" != active ] && [ "${3:-}" = marca ] && echo "$*" | grep -q 'run-r' && \
+              ! echo "$*" | grep -q 'conflicts=\[[^]]*shutdown.target'; }
+check "E12: parado con el sistema parándose: su marca y la comprobación de los 10 min, que el apagado no para" stopped12
+back12() { set -- $(d4_line vuelta); [ "${2:-}" = active ] && echo "${3:-}" | grep -qE 'running|degraded'; }
+check "E12: tras cancelarlo, Arx otra vez en marcha y el sistema en marcha" back12
+once12() { local a b; a=$(d4_line antes | awk '{print $2}'); set -- $(d4_line despues)
+           [ "${2:-}" = active ] && echo "${3:-}" | grep -qE 'running|degraded' && [ "${4:-0}" -eq $(( ${a:-0} + 1 )) ] && \
+           [ "${5:-}" = sin-marca ] && ! echo "$*" | grep -q 'run-r'; }
+check "E12: el apagado que no ocurrió, dicho en crítico una vez; la comprobación ya corrió y nada más" once12
+crit12() { vsh "grep 'did not happen\|no ocurrió' /var/lib/arx/incidents.jsonl | tail -1 | grep -q '\"sev\": *\"crit\"'"; }
+check "E12: y el aviso es crítico" crit12
+vsh "systemctl disable --now arxlab-slowstop.service >/dev/null 2>&1; rm -f /etc/systemd/system/arxlab-slowstop.service \
+  /var/lib/arxlab-d4.sh /var/lib/arxlab-d4.txt; systemctl daemon-reload"
 
 # E8: con el disco en reposo, una cuarentena y una copia de recuperación (el código de Arx, en un proceso de root que
 # reposa como el guardián): nada se escribe en /var/lib/arx, tampoco lo que va relativo a un descriptor de directorio
