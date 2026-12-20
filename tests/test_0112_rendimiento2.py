@@ -6,10 +6,12 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import collections  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 import textwrap  # noqa: E402
 import threading  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -104,11 +106,66 @@ class TheGuardStopHandlerWithoutItsThread(unittest.TestCase):
             selfprotect.poll_stop()
         self.assertEqual(self.left, [(0, threading.current_thread().name)])
 
+    def test_with_its_thread_the_handler_takes_no_lock(self):
+        """R2: con el hilo vivo, el manejador solo apunta y escribe un byte en la tubería (antes Event.set, que toma su
+        cerrojo, y ahora el barrido también toca lo apuntado desde el hilo principal)."""
+        pol = selfprotect.StopPolicy(CFG)
+        pol.install()
+        self.addCleanup(pol.close)
+        self.assertTrue(pol._thread.is_alive())
+        with pol._take:                           # lo que tendría el hilo principal en ese instante
+            done = []
+            t = threading.Thread(target=lambda: (pol.on_term(15, None), done.append(1)))
+            t.start()
+            t.join(2)
+            self.assertEqual(done, [1])            # el manejador volvió sin esperar a nadie
+        self.assertTrue(self.done.wait(5))         # y el hilo que decide, despierto por la tubería, decidió
+        self.assertEqual(self.left, [(0, "arx-stop")])
+
+    def test_a_refusal_is_counted_once(self):
+        """R2: el barrido y el vigía de la memoria llaman a poll a la vez, sin hilo que decida: se decide una vez."""
+        pol = self.installed_without_thread(starts=True)
+        calls = []
+
+        def handle(watch=True):
+            calls.append(watch)
+            time.sleep(0.1)
+            return False
+        pol._pending = True
+        with mock.patch.object(pol, "handle", handle), mock.patch.object(pol, "_start", lambda: None):
+            ts = [threading.Thread(target=pol.poll) for _ in range(2)]
+            for t in ts:
+                t.start()
+            for t in ts:
+                t.join(2)
+        self.assertEqual(calls, [False])
+
     def test_a_dead_thread_comes_back_without_a_signal(self):
         pol = self.installed_without_thread(starts=True)
         pol.poll()
         self.assertTrue(pol._thread is not None and pol._thread.is_alive())
         self.assertEqual(self.left, [])
+
+
+class TheTargetIsOnlyTheCallerForProcesses(unittest.TestCase):
+    """En los programas del LSM cuyo «destino» es un inodo (ficheros de control de cgroup, mkdir) o un número de
+    dispositivo, no hay «el propio proceso»: un proceso con ese pid (buscado a base de fork) pasaba. Sí en los de
+    procesos (señales, ptrace), donde el destino es un tgid."""
+
+    @staticmethod
+    def self_check(code: bytes) -> bool:
+        """¿Lleva un «jeq r9, r8» (quien lo intenta == el destino)?"""
+        return any(code[i] == 0x1D and code[i + 1] == (8 << 4 | 9) for i in range(0, len(code), 8))
+
+    def test_files_and_devices_have_no_caller_shortcut(self):
+        from arx.modules import bpflsm
+        off = {"f_mode": 1, "f_inode": 2, "i_sb": 3, "i_ino": 4, "s_magic": 5, "i_rdev": 6, "kill": 1, "ptrace": 2,
+               "tgid": 100}
+        for build in (bpflsm.cgfile_program, bpflsm.mkdir_program):
+            self.assertFalse(self.self_check(build(off, 3, 4, 5, 6)), build.__name__)
+        self.assertFalse(self.self_check(bpflsm.devfile_program(collections.defaultdict(lambda: 8, off), 3, 4, 5, 6)))
+        for build in (bpflsm.kill_program, bpflsm.ptrace_program):
+            self.assertTrue(self.self_check(build(off, 3, 4, 5)), build.__name__)
 
 
 if __name__ == "__main__":

@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import signal
 import socket
 import struct
@@ -1011,6 +1012,8 @@ def arx_cgfiles(root: str = CGROUP, now: float | None = None) -> dict[int, int]:
     autoprotección puesta; los mismos cgroups (sin nada dentro) no se recorren otra vez antes de CGFILES_EVERY_S."""
     now = time.monotonic() if now is None else now
     key = _cgfiles_key(root)
+    if key is not None:
+        key = (key, bool(vitals.slice_writer()))   # kubelet (cgroupfs) que llega o se va: se vuelve a recorrer
     c = _cgfiles_cache
     if key is not None and key == c["key"] and c["value"] is not None and 0 <= now - c["at"] < CGFILES_EVERY_S:
         return dict(c["value"])
@@ -1043,7 +1046,9 @@ def _arx_cgfiles(root: str) -> dict[int, int]:
     # revisión R6c: los topes de system.slice (y de los cgroups de encima, mientras sean del sistema de ficheros de
     # cgroups) también limitan al guardián: con el rol que pid 1 puede tocar, como los suyos (systemd los vuelve a
     # aplicar); nadie más
-    d = root.rstrip("/")
+    # con kubelet (driver cgroupfs) escribiendo la reserva del sistema en system.slice, no: es legítimo y estable,
+    # y el núcleo se lo negaría (vitals.slice_writer; se avisa sin reponer y lo dice arx doctor)
+    d = "" if vitals.slice_writer() else root.rstrip("/")
     while d and os.path.exists(os.path.join(d, "cgroup.controllers")):
         for name in bpflsm.CG_ATTR_FILES:
             try:
@@ -5090,13 +5095,14 @@ class StopPolicy:
         self.why_refused: str | None = None
         self.undecided = False   # el último decide() no pudo leer los trabajos de systemd
         self.left: str | None = None
-        self._term = threading.Event()
         self._thread: threading.Thread | None = None
         self._leaving = threading.Lock()
         self._pid = os.getpid()
         self._closed = False
         self._installed = False   # su manejador de SIGTERM, puesto (install)
-        self._pending = False     # R7b: un SIGTERM sin hilo que decida, apuntado para `poll`
+        self._pending = False     # un SIGTERM apuntado por el manejador, por decidir (el hilo o `poll`)
+        self._take = threading.Lock()          # tomar lo apuntado: una sola vez, lo decida quien lo decida (R2)
+        self._wake: tuple[int, int] | None = None   # la tubería que despierta al hilo que decide (install)
 
     def decide(self) -> str | None:
         """Por qué puede irse («shutdown», «package», «unlocked», «off»), o None."""
@@ -5175,27 +5181,66 @@ class StopPolicy:
         return out
 
     def on_term(self, signum, frame) -> None:
-        """El manejador de SIGTERM (en el hilo principal): solo avisa al hilo que decide. Sin ese hilo (no pudo
-        arrancar, o murió), solo la apunta (R7b): decidir lee la configuración, pregunta al gate y a systemd y escribe,
-        y nada de eso va dentro de un manejador (un cerrojo que el hilo principal ya tuviera lo dejaba colgado). La
-        decide `poll`, desde el barrido o el vigía de la memoria, que también vuelve a arrancar el hilo. Sin instalar
-        (nadie la llama como manejador: las pruebas), se decide aquí mismo."""
+        """El manejador de SIGTERM (en el hilo principal): solo apunta la señal y despierta al hilo que decide con un
+        byte por su tubería (os.write: sin cerrojos; revisión R2, antes Event.set, que toma el suyo). Decidir lee la
+        configuración, pregunta al gate y a systemd y escribe: nada de eso va dentro de un manejador. Sin ese hilo (no
+        pudo arrancar, o murió) lo decide `poll`, desde el barrido o el vigía de la memoria, que también lo vuelve a
+        arrancar (R7b). Sin instalar (nadie la llama como manejador: las pruebas), se decide aquí mismo."""
         if os.getpid() != self._pid:   # un hijo de un fork (una comprobación de un instante): no es quien decide
             os._exit(128 + signal.SIGTERM)
             return
         self._term_at = time.monotonic()   # el plazo de systemd cuenta desde esta señal
-        t = self._thread
-        if t is not None and t.is_alive():
-            self._term.set()
+        if not self._installed:
+            self.handle(watch=False)
             return
-        if self._installed:
-            self._pending = True
+        self._pending = True
+        self._poke()
+
+    def _poke(self) -> None:
+        """Un byte por la tubería: el hilo que decide se despierta (sin cerrojos; vale dentro de un manejador)."""
+        w = self._wake
+        if w is not None:
+            try:
+                os.write(w[1], b"\0")
+            except OSError:
+                pass   # llena (ya hay uno esperando) o cerrada: el hilo mira lo apuntado igual, cada segundo
+
+    def _take_pending(self) -> bool:
+        """Lo apuntado, tomado una vez: si el barrido y el vigía de la memoria (o el hilo) llegan a la vez, una
+        negativa no se cuenta dos veces."""
+        with self._take:
+            got, self._pending = self._pending, False
+        return got
+
+    def _woken(self, timeout: float) -> bool:
+        """Espera `timeout` o hasta que llegue algo: un SIGTERM nuevo o el cierre (un byte en la tubería, lo apuntado).
+        True si llegó; no lo consume (lo recoge el bucle del hilo)."""
+        if self._pending or self._closed:
+            return True
+        w = self._wake
+        ready = False
+        if w is None:
+            time.sleep(timeout)
+        else:
+            try:
+                ready = bool(select.select([w[0]], [], [], timeout)[0])
+            except (OSError, ValueError):
+                time.sleep(timeout)
+        return ready or self._pending or self._closed
+
+    def _drain(self) -> None:
+        w = self._wake
+        if w is None:
             return
-        self.handle(watch=False)
+        try:
+            while os.read(w[0], 64):
+                pass
+        except OSError:
+            pass
 
     def poll(self) -> None:
         """Fuera del manejador (el barrido, el vigía de la memoria): el hilo que decide, vivo otra vez si murió; y un
-        SIGTERM que llegó sin él, decidido (por el hilo si ya arrancó; si no, aquí)."""
+        SIGTERM apuntado, decidido: por el hilo (despertado por la tubería) o, si no hay hilo, aquí."""
         if not self._installed or self._closed or os.getpid() != self._pid:
             return
         t = self._thread
@@ -5204,10 +5249,9 @@ class StopPolicy:
             t = self._thread
         if not self._pending:
             return
-        self._pending = False
         if t is not None and t.is_alive():
-            self._term.set()
-        else:
+            self._poke()
+        elif self._take_pending():
             self.handle(watch=False)
 
     def handle(self, watch: bool = True) -> bool:
@@ -5244,7 +5288,7 @@ class StopPolicy:
         no deja nada que esperar. Un SIGTERM nuevo corta la espera (se atiende aparte)."""
         unit = self.unit or own_unit()
         end = time.monotonic() + STOP_RECHECK_MAX_S
-        while time.monotonic() < end and not self._term.wait(STOP_RECHECK_S):
+        while time.monotonic() < end and not self._woken(STOP_RECHECK_S):
             why = self.decide()
             if why:
                 self.leave(why)
@@ -5257,7 +5301,7 @@ class StopPolicy:
                 recorded = True
             if unit is None or not stop_pending(jobs, unit):
                 return False
-        if not recorded and not self._term.is_set():
+        if not recorded and not self._pending:
             self._refused_note()
         return False
 
@@ -5282,10 +5326,12 @@ class StopPolicy:
 
     def _loop(self) -> None:
         while not self._closed:
-            self._term.wait()
-            self._term.clear()
+            self._woken(1.0)       # la tubería lo despierta en el acto; sin ella, mira lo apuntado cada segundo
+            self._drain()
             if self._closed:
                 return
+            if not self._take_pending():
+                continue
             try:
                 self.handle()
             except Exception as _err:  # noqa: BLE001 - un fallo al decidir no se lleva el hilo: se sigue mirando
@@ -5298,10 +5344,14 @@ class StopPolicy:
         self._closed = True
         with contextlib.suppress(ValueError):
             _POLICIES.remove(self)
-        self._term.set()
+        self._poke()
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(2)
         self._thread = None
+        w, self._wake = self._wake, None
+        for fd in w or ():
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
     def _start(self) -> None:
         try:
@@ -5312,6 +5362,13 @@ class StopPolicy:
             self._thread = None
 
     def install(self) -> None:
+        try:
+            r, w = os.pipe()
+            for fd in (r, w):
+                os.set_blocking(fd, False)
+            self._wake = (r, w)
+        except OSError:
+            self._wake = None   # sin tubería, el hilo mira lo apuntado cada segundo
         self._start()
         self._installed = True
         _POLICIES.append(self)

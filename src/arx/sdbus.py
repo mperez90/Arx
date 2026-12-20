@@ -737,6 +737,20 @@ def _text(name: str, v) -> str:
     return ""
 
 
+# la interfaz del tipo de unidad, por su sufijo: ahí viven las propiedades de recursos (MemoryHigh, TasksMax…) y las
+# propias del tipo (MainPID en Service, Listen en Socket). Revisión R1 de rendimiento: preguntar siempre por Service
+# dejaba sin respuesta a un slice (system.slice: sus topes están en …systemd1.Slice)
+_TYPE_IFACES = {"service": "Service", "slice": "Slice", "scope": "Scope", "socket": "Socket", "mount": "Mount",
+                "swap": "Swap", "timer": "Timer", "path": "Path", "automount": "Automount", "device": "Device",
+                "target": "Target"}
+
+
+def type_iface(unit: str) -> str:
+    """«arx.service» → org.freedesktop.systemd1.Service; «system.slice» → …Slice (sin sufijo conocido, Service)."""
+    kind = unit.rsplit(".", 1)[-1] if "." in unit else ""
+    return "org.freedesktop.systemd1." + _TYPE_IFACES.get(kind, "Service")
+
+
 def _show_once(units: tuple[str, ...], props: tuple[str, ...], path: str, deadline: float) -> dict:
     out = {}
     with _session(path, deadline) as (s, nxt):
@@ -745,7 +759,7 @@ def _show_once(units: tuple[str, ...], props: tuple[str, ...], path: str, deadli
             got = _get_all(s, nxt(), obj, "org.freedesktop.systemd1.Unit", deadline)
             if any(p not in got for p in props):
                 try:
-                    got = {**_get_all(s, nxt(), obj, "org.freedesktop.systemd1.Service", deadline), **got}
+                    got = {**_get_all(s, nxt(), obj, type_iface(unit), deadline), **got}
                 except Refused:
                     pass
             out[unit] = {p: _text(p, got[p]) for p in props if p in got}

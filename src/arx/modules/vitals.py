@@ -946,6 +946,15 @@ def check_caps(m: dict, unit_caps=None, slice_caps=None) -> dict:
     m = _check_own_caps(m, unit_caps)
     m = _check_caps_above(m, slice_caps)
     _check_factory_caps(m)
+    who = slice_writer() if m.get("above") is not None else None
+    if who and _slice_writer["told"] != who:   # dicho una vez: menos protección en los slices, y por qué
+        _slice_writer["told"] = who
+        _queue({"sev": "med", "kind": "self_tamper", "item": "system.slice",
+                "detail": tr("{who} writes the limits of system.slice outside systemd: Arx warns about them but neither "
+                             "puts them back nor protects them in the kernel; the guard's own limits, as always", who=who),
+                "why": tr("a cgroup above the guard limits it too; with kubelet's systemd cgroup driver Arx would "
+                          "compare, put back and protect it"),
+                "fp_key": f"self_tamper|slicewriter|{who}"})
     return m
 
 
@@ -999,6 +1008,58 @@ def _lowered_note(m: dict | None) -> str | None:
     return tr("its cap is below the {cap} MB Arx installs: it was lowered", cap=_mb(min(want)))
 
 
+SLICE_WRITER_S = 60.0
+_slice_writer: dict = {"at": float("-inf"), "who": None, "told": None}
+
+
+def _kubelet_driver(pid: str, proc: str) -> str:
+    """El driver de cgroups de un kubelet: --cgroup-driver, o cgroupDriver en su --config (por omisión, cgroupfs:
+    el valor por defecto de KubeletConfiguration)."""
+    raw = _read(f"{proc}/{pid}/cmdline") or ""
+    args = [a for a in raw.split("\0") if a]
+    conf = None
+    for i, a in enumerate(args):
+        for flag in ("--cgroup-driver", "--config"):
+            if a == flag and i + 1 < len(args):
+                val = args[i + 1]
+            elif a.startswith(flag + "="):
+                val = a.split("=", 1)[1]
+            else:
+                continue
+            if flag == "--cgroup-driver":
+                return val.strip()
+            conf = val
+    for line in (_read(conf) or "").splitlines() if conf else []:
+        k, _, v = line.strip().partition(":")
+        if k.strip() == "cgroupDriver":
+            return v.strip().strip("\"'") or "cgroupfs"
+    return "cgroupfs"
+
+
+def slice_writer(proc: str = "/proc", now: float | None = None) -> str | None:
+    """Quien escribe de forma legítima y estable los topes de system.slice sin pasar por systemd: kubelet con el driver
+    cgroupfs (su reserva para el sistema, system-reserved, sobre /system.slice). Con él, los topes de los slices de
+    encima del guardián se avisan pero no se reponen ni se guardan en el núcleo (pelearían con kubelet cada 10 s); los
+    del propio guardián, como siempre. Con el driver systemd, kubelet pasa por pid 1 y no hace falta. None si nadie.
+    Se mira como mucho cada SLICE_WRITER_S."""
+    now = time.monotonic() if now is None else now
+    if 0 <= now - _slice_writer["at"] < SLICE_WRITER_S:
+        return _slice_writer["who"]
+    who = None
+    try:
+        pids = [p for p in os.listdir(proc) if p.isdigit()]
+    except OSError:
+        pids = []
+    for pid in pids:
+        if (_read(f"{proc}/{pid}/comm") or "").strip() != "kubelet":
+            continue
+        if _kubelet_driver(pid, proc) == "cgroupfs":
+            who = "kubelet (cgroupfs)"
+            break
+    _slice_writer.update(at=now, who=who)
+    return who
+
+
 def _check_caps_above(m: dict, slice_caps=None) -> dict:
     """R6c: los topes de los cgroups de encima (system.slice…) frente a los de su unidad, por sdbus. Uno más bajo que el
     de su unidad: crítico (una vez por valor) y se repone. Solo se pregunta a systemd por los que tienen algún tope."""
@@ -1021,10 +1082,25 @@ def _check_caps_above(m: dict, slice_caps=None) -> dict:
                 known = st["caps"] = fresh
         if known is None:
             continue    # sin systemd no se sabe qué debería tener: nada con qué comparar
+        writer = slice_writer()
         for key, cur in list(caps.items()):
             if not _lower(cur, known.get(key), key):
                 continue
             name = f"{unit}/{_CAP_FILES[key]}"
+            if writer:   # lo escribe kubelet (cgroupfs) fuera de systemd: se dice, sin reponer ni pelear con él
+                tag = ("writer", name, cur)
+                if tag not in _caps["told"]:
+                    _caps["told"].add(tag)
+                    _queue({"sev": "med", "kind": "self_tamper", "item": name,
+                            "detail": tr("the limit {file} above the guard is lower than its unit ({cur} instead of "
+                                         "{want}); {who} writes it outside systemd, so Arx does not put it back",
+                                         file=name, cur=_cap_text(key, cur), want=_cap_text(key, known.get(key)),
+                                         who=writer),
+                            "why": tr("a cgroup above the guard limits it too; with kubelet's systemd cgroup driver Arx "
+                                      "would compare, put back and protect it"),
+                            "target": {"file": os.path.join(d, _CAP_FILES[key]), "found": cur, "unit": known.get(key)},
+                            "fp_key": f"self_tamper|memcap-writer|{name}|{cur}"})
+                continue
             tag = (name, cur)
             if tag not in _caps["told"]:
                 _caps["told"].add(tag)
@@ -1217,13 +1293,23 @@ def memory_status() -> dict:
     hist = _history()
     last = max((float(e.get("wall") or 0) for e in hist), default=0.0)
     return {**m, "cap": memory_limit(m), "level": level, "reason": reason, "held": held,
-            "restarts_recent": len(hist), "last_restart": _iso(last) if last else None, "malloc": malloc_status()}
+            "restarts_recent": len(hist), "last_restart": _iso(last) if last else None, "malloc": malloc_status(),
+            "slice_writer": slice_writer()}
 
 
 def memory_problems(m: dict | None) -> tuple[list[str], list[str]]:
     """(graves, avisos) de una lectura de memoria (la de watch.json o una en vivo del cgroup de arx.service)."""
     if not isinstance(m, dict):
         return [], []
+    bad, warn = _memory_problems(m)
+    if m.get("slice_writer"):   # revisión de R6c: por qué los topes de system.slice no se reponen ni se protegen
+        warn = warn + [tr("the limits of system.slice are written by {who} outside systemd: Arx warns about them but "
+                          "neither puts them back nor protects them in the kernel (with kubelet's systemd cgroup "
+                          "driver it would); the guard's own limits, as always", who=m["slice_writer"])]
+    return bad, warn
+
+
+def _memory_problems(m: dict) -> tuple[list[str], list[str]]:
     level = memory_level(m)[0] if m.get("anon") is not None or m.get("pressure") else "ok"
     if level == "restart":
         return [memory_text(m)], []
@@ -1283,6 +1369,7 @@ def reset() -> None:
         _mem.update(reading=None, level="ok", reason=None, episode=None, clear_since=None, pending=None, held=None,
                     episode_sev=None)
         _caps.update(unit=None, first=None, told=set(), asked=None, above={})
+        _slice_writer.update(at=float("-inf"), who=None, told=None)
 
 
 # ── para `arx status` y `arx doctor` ─────────────────────────────────────────

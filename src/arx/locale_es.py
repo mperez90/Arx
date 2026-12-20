@@ -2908,6 +2908,24 @@ ES = {
         'nadie lo bajó a propósito: systemctl show {where}',
     '{n} recent restarts: its cap was lowered below what Arx installs (see arx doctor)':
         '{n} reinicios recientes: su tope está por debajo del que pone Arx (mira arx doctor)',
+    "the limit {file} above the guard is lower than its unit ({cur} instead of {want}); {who} writes it outside "
+    "systemd, so Arx does not put it back":
+        'el límite {file} de encima del guardián es más bajo que el de su unidad ({cur} en vez de {want}); lo escribe '
+        '{who} fuera de systemd, así que Arx no lo repone',
+    "a cgroup above the guard limits it too; with kubelet's systemd cgroup driver Arx would compare, put back and "
+    "protect it":
+        'un cgroup de encima también limita al guardián; con el driver de cgroups systemd de kubelet, Arx lo '
+        'compararía, lo repondría y lo protegería',
+    "{who} writes the limits of system.slice outside systemd: Arx warns about them but neither puts them back nor "
+    "protects them in the kernel; the guard's own limits, as always":
+        '{who} escribe los límites de system.slice fuera de systemd: Arx avisa de ellos, pero ni los repone ni los '
+        'protege en el núcleo; los del propio guardián, como siempre',
+    "the limits of system.slice are written by {who} outside systemd: Arx warns about them but neither puts them back "
+    "nor protects them in the kernel (with kubelet's systemd cgroup driver it would); the guard's own limits, as "
+    "always":
+        'los límites de system.slice los escribe {who} fuera de systemd: Arx avisa de ellos, pero ni los repone ni los '
+        'protege en el núcleo (con el driver de cgroups systemd de kubelet lo haría); los del propio guardián, como '
+        'siempre',
     'its cap is below the {cap} MB Arx installs: it was lowered':
         'su tope está por debajo de los {cap} MB que pone Arx: lo bajaron',
     'the guard received {sig} and ignored it: only a stop that Arx decides ends it':
