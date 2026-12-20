@@ -91,6 +91,11 @@ USES = {"unlock": ("protect-unlock", "protect-off"), "unlock_modules": ("protect
 GRANTS_MAX = 64
 PERMIT_TTL_S = 15 * 60
 WATCH_GRACE_S = 6.0        # lo que se espera a que quien cambió un fichero se lo anuncie al gate antes de avisar
+# Lo que el guardián dice que VA a escribir en un fichero que solo escribe él (SERVICE_ONLY): su huella vale hasta
+# EXPECT_S; si el disco pasa a tener justo eso, es suyo, llegue cuando llegue su anuncio de después (un guardián
+# ocupado, o un gate que tarda en contestarle o en reconocerlo: con solo WATCH_GRACE_S salía un crítico falso).
+EXPECT_S = 120.0
+EXPECT_MAX = 8
 # 0.1.2 · lim-confianza (L3-6): también los equipos de `arx remote` (remote.json): root añadía un equipo «de confianza»
 # a mano y el canal le obedecía; ahora un cambio que no anuncie alguien con cuenta es un aviso crítico y lo sensible
 # por ese canal solo vale con la lista que el gate reconoce.
@@ -1563,6 +1568,7 @@ class Keeper:
             except Exception:  # noqa: BLE001
                 self.files[key] = None
         self.watch: dict = {}
+        self.expect: dict = {}       # fichero de SERVICE_ONLY → {huella: monotonic} que el guardián anunció antes de escribir
         self.sg = None
         self.why: str | None = None
         self.unlocked_until = 0.0              # reloj de pared, para contestar
@@ -3681,6 +3687,19 @@ class Keeper:
         return {"ok": True, "account": g["account"], "perm": perm, "channel": g["channel"], "factor": g["factor"],
                 "full": g["full"]}
 
+    def _expected(self, key: str, cur) -> bool:
+        """¿`cur` (la huella de lo que hay en disco) es algo que el guardián anunció que iba a escribir, hace menos de
+        EXPECT_S? Vale una vez."""
+        now = time.monotonic()
+        exp = (getattr(self, "expect", None) or {}).get(key) or {}
+        for h in [h for h, t in exp.items() if not 0 <= now - t < EXPECT_S]:
+            exp.pop(h, None)
+        digest = cur.get("sha256") if isinstance(cur, dict) else None
+        if isinstance(digest, str) and digest in exp:
+            exp.pop(digest, None)
+            return True
+        return False
+
     def _wrote(self, req: dict, pid) -> dict:
         """Quien cambió un fichero lo anuncia con su pase (o es el guardián). Se adopta lo que esa cuenta puede cambiar;
         lo demás se queda como estaba y se avisa."""
@@ -3690,6 +3709,19 @@ class Keeper:
             return {"ok": False, "why": "file"}
         g = self._grant(req.get("grant"), pid)
         service = is_service(pid)
+        if req.get("intent"):
+            # antes de escribir un fichero de SERVICE_ONLY, el guardián (y solo él) dice la huella de lo que va a escribir
+            digest = req.get("sha256")
+            if not service:
+                return {"ok": False, "why": "grant"}
+            if key not in SERVICE_ONLY or not (isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
+                return {"ok": False, "why": "file"}
+            exp = self.__dict__.setdefault("expect", {}).setdefault(key, {})
+            exp.pop(digest, None)
+            exp[digest] = time.monotonic()
+            while len(exp) > EXPECT_MAX:
+                exp.pop(next(iter(exp)))
+            return {"ok": True}
         w = self.watch.setdefault(key, {"sig": None, "since": 0.0, "told": None})
         if key == "accounts":
             if not self.accts.get("accounts"):
@@ -4185,6 +4217,8 @@ class Keeper:
                         what = _remote_differ(self.files.get(key), cur)
                 elif not same and _hardens_state(key, cur):
                     self.files[key], same = cur, True
+                elif not same and key in SERVICE_ONLY and self._expected(key, cur):
+                    self.files[key], same = cur, True   # lo que el guardián anunció antes de escribirlo
             if same:
                 w.update(since=0.0, told=None)
                 continue
@@ -5448,6 +5482,9 @@ def findings(events: list[dict]) -> list[dict]:
                                      "process explains it: self-protection decided with what the command had read",
                                      file=names.get(e.get("file"), "?"), what=what)
                         if e.get("under_lock") else
+                        tr("{file} changed and it was not Arx's guardian, the only one that writes it: "
+                           "self-protection does not take it", file=names.get(e.get("file"), "?"))
+                        if e.get("file") in SERVICE_ONLY and not e.get("by") else
                         tr("{file} changed without an Arx account behind the change ({what}): "
                            "self-protection does not take it", file=names.get(e.get("file"), "?"), what=what)
                         if not e.get("by") else

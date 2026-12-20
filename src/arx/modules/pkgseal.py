@@ -94,6 +94,7 @@ def root_of(store: dict) -> str:
 
 
 def _save(store: dict) -> None:
+    _announce_intent("pkgseal", hashlib.sha256(config.serialized(store)).hexdigest())
     config.write_json(_path(), store)
     with _lock:
         _mem.update(sig=None, store=None)
@@ -107,6 +108,16 @@ def _announce(key: str, sha256: str | None = None) -> None:
     try:
         from arx import accounts
         accounts.announce(key, sha256=sha256)
+    except Exception:  # noqa: BLE001 - sin gate con cuentas no hay a quién decírselo
+        pass
+
+
+def _announce_intent(key: str, sha256: str) -> None:
+    """Y antes de escribirlo, la huella de lo que va a escribir: el gate lo reconoce aunque el anuncio de después llegue
+    tarde (un guardián ocupado, un gate que tarda en contestar)."""
+    try:
+        from arx import accounts
+        accounts.announce_intent(key, sha256)
     except Exception:  # noqa: BLE001 - sin gate con cuentas no hay a quién decírselo
         pass
 
@@ -320,13 +331,21 @@ def _keep_keys(files: list[str]) -> None:
             continue
     if blobs:
         p = config.state_dir() / "pkgseal-keys.gpg"
+        data = b"".join(blobs)
+        digest = hashlib.sha256(data).hexdigest()
+        try:   # lo mismo que ya hay: ni se reescribe (cada pasada lo cambiaba de inodo y el gate tenía que mirarlo)
+            with open(p, "rb") as fh:
+                if hashlib.sha256(fh.read(len(data) + 1)).hexdigest() == digest:
+                    return
+        except OSError:
+            pass
+        _announce_intent("pkgseal-keys", digest)
         tmp = p.with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        data = b"".join(blobs)
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
         os.replace(tmp, p)
-        _announce("pkgseal-keys", hashlib.sha256(data).hexdigest())
+        _announce("pkgseal-keys", digest)
 
 
 def _owned_and_verified(path: str, store: dict) -> str | None:

@@ -83,7 +83,9 @@ def observe(ts: float | None, source: str) -> bool:
         # el fichero lo escribe el guardián (y se lo dice al gate); otra orden de arx deja la marca en su memoria y en
         # el registro: un cambio en un fichero vigilado que no hace el guardián es un aviso crítico del gate
         if config.in_service():
-            config.write_json(_path(), {"t": float(ts), "src": str(source)[:80], "seen_at": local})
+            data = {"t": float(ts), "src": str(source)[:80], "seen_at": local}
+            _announce_intent(data)
+            config.write_json(_path(), data)
             _announce()
     except OSError:
         pass
@@ -102,6 +104,16 @@ def _announce() -> None:
     try:
         from arx import accounts
         accounts.announce("trusttime")
+    except Exception:  # noqa: BLE001 - sin gate con cuentas no hay a quién decírselo
+        pass
+
+
+def _announce_intent(data: dict) -> None:
+    """Antes de escribirlo, la huella de lo que se va a escribir (el gate lo reconoce aunque el anuncio llegue tarde)."""
+    try:
+        import hashlib
+        from arx import accounts
+        accounts.announce_intent("trusttime", hashlib.sha256(config.serialized(data)).hexdigest())
     except Exception:  # noqa: BLE001 - sin gate con cuentas no hay a quién decírselo
         pass
 

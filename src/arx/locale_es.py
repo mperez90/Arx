@@ -7260,6 +7260,8 @@ ES = {
         "autoprotección decidió con lo que la orden había leído",
     'Make these changes yours? [y/N] ':
         '¿Hacer tuyos estos cambios? [s/N] ',
+    "{file} changed and it was not Arx's guardian, the only one that writes it: self-protection does not take it":
+        '{file} cambió y no fue el guardián de Arx, el único que lo escribe: la autoprotección no lo toma',
     '{file} changed without an Arx account behind the change ({what}): self-protection does not take it':
         '{file} cambió sin una cuenta de Arx detrás del cambio ({what}): la autoprotección no lo toma',
     '{file}: the account {by} made a change, and with it came others that account cannot make ({what}): self-protection does not take those':

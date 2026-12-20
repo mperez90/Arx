@@ -1533,6 +1533,17 @@ def announce(file: str, targets=None, sha256=None) -> dict | None:
     return r
 
 
+def announce_intent(file: str, sha256: str) -> dict | None:
+    """Antes de escribir un fichero que solo escribe el guardián (pkgseal.json, pkgseal-keys.gpg, trusttime.json,
+    maintainers.pinned): la huella de lo que va a escribir. El gate reconoce ese contenido aunque el anuncio de después
+    (`announce`) le llegue tarde; lo que escriba otro sigue siendo un aviso crítico. Solo el guardián del servicio."""
+    if not config.in_service():
+        return None
+    if not _GATE["seen"] and not gate_rules():
+        return None
+    return _ask_gate({"op": "wrote", "file": file, "intent": True, "sha256": sha256}, timeout=5.0)
+
+
 _ATTEST: dict = {}
 UNATTESTED_ALARM_S = 10.0     # lo que se espera al anuncio de quien escribió antes de dar por huérfano el fichero
 

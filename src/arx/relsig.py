@@ -150,13 +150,15 @@ def _write_copy(text: str) -> None:
         return
     p = _pinned_path()
     try:
+        from arx import accounts
+        digest = hashlib.sha256(text.encode("ascii")).hexdigest()
+        accounts.announce_intent("maintainers", digest)   # antes: el gate lo reconoce aunque el anuncio llegue tarde
         tmp = p.with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="ascii") as f:
             f.write(text)
         os.replace(tmp, p)
-        from arx import accounts
-        accounts.announce("maintainers", sha256=hashlib.sha256(text.encode("ascii")).hexdigest())
+        accounts.announce("maintainers", sha256=digest)
     except Exception:  # noqa: BLE001 - el registro manda; el fichero es una copia
         pass
 
