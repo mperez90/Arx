@@ -3299,7 +3299,8 @@ class Keeper:
             return True
         try:
             return pid in (_main_pid("arx.service"), _relay_main())
-        except Exception:  # noqa: BLE001
+        except Exception as _err:  # noqa: BLE001 - sin saberlo, como cualquier otro cliente
+            vitals.swallowed("selfprotect.Keeper._priority_peer", _err)
             return False
 
     def _serve_one(self, c: socket.socket, slots) -> None:

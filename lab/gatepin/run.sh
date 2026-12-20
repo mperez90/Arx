@@ -264,13 +264,16 @@ downs0=$(grep -c 'gate_down' /var/lib/arx/incidents.jsonl 2>/dev/null)
 python3 "$DIR/hog.py" /run/arx/gate.sock 48 100 & HOG=$!
 sleep 5
 GP=$(systemctl show -p MainPID --value arx)
-acct protect unlock; RC1=$?
+# antes que nada, sin ventana de verdad: el SIGTERM al guardián (el falso dice que está abierta)
 systemctl kill -s TERM arx >/dev/null 2>&1; sleep 5
-check "N1: con los huecos del gate ocupados, la cuenta no se va al relevo falso (rc=$RC1; al falso le llegó: $(wc -l < /tmp/gp-fake-relay.log 2>/dev/null || echo 0))" \
-    bash -c '! grep -q -E "authorize|auth_begin|\"key\"" /tmp/gp-fake-relay.log 2>/dev/null'
-check "N1: y el guardián no se deja parar por la ventana del falso (sigue el $GP)" \
+check "N1: el guardián no se deja parar por la ventana del falso (sigue el $GP)" \
     bash -c "systemctl is-active -q arx && [ \"\$(systemctl show -p MainPID --value arx)\" = '$GP' ]"
 check "N1: ni hay permiso de retirada por el falso" bash -c '! arx authorize-upgrade --check remove >/dev/null 2>&1'
+# la cuenta, con los huecos ocupados (el gate cierra cada conexión ociosa a los 5 s y el ocupante la reabre: a veces
+# entra y a veces no); a dónde vaya, nunca al falso
+acct protect unlock; RC1=$?
+check "N1: con los huecos del gate ocupados, la cuenta no se va al relevo falso (rc=$RC1; al falso le llegó: $(cat /tmp/gp-fake-relay.log 2>/dev/null | wc -l))" \
+    bash -c '! grep -q -E "authorize|auth_begin|\"key\"" /tmp/gp-fake-relay.log 2>/dev/null'
 wait $HOG
 downs1=$(grep -c 'gate_down' /var/lib/arx/incidents.jsonl 2>/dev/null)
 check "N1: con los huecos ocupados 100 s, el guardián siguió teniendo respuesta del gate (gate_down: ${downs0:-0} → ${downs1:-0})" \

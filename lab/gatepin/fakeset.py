@@ -29,7 +29,7 @@ elif cmd == "register":
     fd = b.obj_get(os.path.join(PATH, "who"))
     b.map_update(fd, b.who_key(pid, role, start), struct.pack("<I", 1))
     os.close(fd)
-elif cmd == "remove":
+elif cmd == "remove" and os.path.isdir(PATH):   # el gate pudo descartarlo ya (vacante)
     for n in os.listdir(PATH):
         os.unlink(os.path.join(PATH, n))
     os.rmdir(PATH)
