@@ -183,16 +183,14 @@ def verify_package(pkg: str, root: str | None = None) -> tuple[list[str], list[s
     return verify_package_why(pkg, root)[0]
 
 
-def verify_package_why(pkg: str, root: str | None = None,
-                       self_unsigned_ok: bool = False) -> tuple[tuple[list[str], list[str]] | None, str | None]:
+def verify_package_why(pkg: str, root: str | None = None) -> tuple[tuple[list[str], list[str]] | None, str | None]:
     """(lo de `verify_package`, por qué no se pudo probar): None si se probó; «unverified» si el manifiesto o la cabecera
     están pero no son lo verificado (un `.md5sums` que no es el que Arx selló, una cabecera sin firma comprobada: los
     escribe root, y `dpkg --verify` o `rpm -V` leerían eso mismo); «unreadable» si la base no se pudo leer. En rpm, el
     de Arx de una versión sin declaración firmada: «self_unsigned» (ver rpmtrust)."""
     if pkgdb.backend() == "rpm":
         from arx.modules import rpmtrust
-        return rpmtrust.verify_package_why(pkg, root="" if not root or root == "/" else root.rstrip("/"),
-                                           self_unsigned_ok=self_unsigned_ok)
+        return rpmtrust.verify_package_why(pkg, root="" if not root or root == "/" else root.rstrip("/"))
     root = root or PKG_ROOT
     try:
         sums = next(s for s in _md5sums_files(pkg) if os.path.isfile(s))

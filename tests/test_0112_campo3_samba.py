@@ -97,11 +97,14 @@ class PerClientText(_Dir):
         self.write("log.192.168.1.5", *self.attempts(20, ip="192.168.1.5"))
         self.assertEqual(self.scan(), [])
 
-    def test_rotated_and_compressed_files_are_not_read_as_clients(self):
-        self.write(f"log.{IP}.old", *self.attempts(20))
-        self.write("log.smbd.1", *self.attempts(20))
-        self.write("log.nmbd.2.gz", *self.attempts(20))
+    def test_compressed_files_are_skipped_by_their_content_not_their_name(self):
+        """M3 (revisión): el nombre NetBIOS lo elige el cliente («x.gz», «x.old»): lo comprimido se reconoce por dentro."""
+        import gzip
+        with open(os.path.join(self.dir, "log.nmbd.2.gz"), "wb") as f:
+            f.write(gzip.compress(("\n".join(self.attempts(20)) + "\n").encode()))
         self.assertEqual(self.scan(), [])
+        self.write("log.x.gz", *self.attempts(20, ip=IP2))
+        self.assertEqual([f["target"]["ip"] for f in self.scan()], [IP2])
 
 
 class ForgedFields(_Dir):
@@ -129,13 +132,13 @@ class ForgedFields(_Dir):
                 "[NTLMv2] status [NT_STATUS_NO_SUCH_USER] workstation [] remote host [ipv4:176.119.176.242:64454] "
                 "mapped to []\\[administrator]. local host [ipv4:2.28.13.109:445] ")
         self.assertEqual(authsvc.smb_text(line), {"status": "NT_STATUS_NO_SUCH_USER", "ip": "176.119.176.242",
-                                                  "user": "administrator", "became": None})
+                                                  "user": "administrator", "became": None, "port": "64454"})
         ok = ("  Auth: [SMB2,(null)] user [HIDROTALVAR]\\[proyectos] at [Mon, 07 Dec 2026 16:40:02.679064 CET] with "
               "[NTLMv2] status [NT_STATUS_OK] workstation [HTV-PC239] remote host [ipv4:10.20.1.51:51682] became "
               "[HTV-FS01]\\[proyectos] [S-1-5-21-2803813339-4269722178-1265593070-1005]. local host "
               "[ipv4:10.20.0.15:445] ")
         self.assertEqual(authsvc.smb_text(ok), {"status": "NT_STATUS_OK", "ip": "10.20.1.51", "user": "proyectos",
-                                                "became": "proyectos"})
+                                                "became": "proyectos", "port": "51682"})
 
 
 class Successes(_Dir):
@@ -193,12 +196,20 @@ class Journal(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def entry(self, exe="/usr/sbin/smbd", uid="0", comm="smbd[198.51.10", msg=None):
-        return {"MESSAGE": msg or auth()[1].strip(), "_EXE": exe, "_UID": uid, "_COMM": comm}
+    def entry(self, exe="/usr/sbin/smbd", uid="0", comm="smbd[198.51.10", msg=None, pid="7"):
+        return {"MESSAGE": msg or auth()[1], "_EXE": exe, "_UID": uid, "_COMM": comm, "_PID": pid}
+
+    def pair(self, **kw):
+        """Cada línea de Samba es una entrada del journal: la cabecera y luego el mensaje, del mismo proceso."""
+        msg = kw.pop("msg", None)
+        h, body = auth(**kw) if msg is None else (auth()[0], msg)
+        return [self.entry(msg=h), self.entry(msg=body)]
 
     def test_only_the_real_binary_as_root(self):
-        lines = sensors._sshd_entries_from([self.entry(), self.entry(uid="1000"), self.entry(exe="/tmp/smbd"),
-                                            self.entry(msg="smbd version 4.19.5 started.")])
+        sensors._smb_partial.clear()
+        lines = sensors._sshd_entries_from([*self.pair(), self.entry(msg=auth()[0], uid="1000"),
+                                            self.entry(uid="1000"), self.entry(msg=auth()[0], exe="/tmp/smbd"),
+                                            self.entry(exe="/tmp/smbd"), self.entry(msg="smbd version 4.19.5 started.")])
         self.assertEqual(lines, [])                # nunca como líneas de sshd
         got = sensors.take_smb_lines()
         self.assertEqual(len(got), 1)
@@ -220,7 +231,7 @@ class Journal(unittest.TestCase):
 
     def test_follower_entries_keep_uid_and_unit(self):
         e = sensors._compact({"MESSAGE": "x", "_UID": "0", "_SYSTEMD_UNIT": "ssh.service", "_PID": "1", "OTHER": 1})
-        self.assertEqual(e, {"MESSAGE": "x", "_UID": "0", "_SYSTEMD_UNIT": "ssh.service"})
+        self.assertEqual(e, {"MESSAGE": "x", "_UID": "0", "_SYSTEMD_UNIT": "ssh.service", "_PID": "1"})
 
     def test_the_scan_counts_journal_lines(self):
         tmp = tempfile.mkdtemp()
@@ -228,7 +239,8 @@ class Journal(unittest.TestCase):
         with mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(tmp, "s")}), \
                 mock.patch.object(recon, "local_ips", lambda: set()), \
                 mock.patch.object(authsvc, "SOURCES", {"smb": (os.path.join(tmp, "none", "log.*"),)}):
-            sensors._sshd_entries_from([self.entry(msg=auth(port=p)[1].strip()) for p in range(8)])
+            sensors._smb_partial.clear()
+            sensors._sshd_entries_from([e for p in range(8) for e in self.pair(port=p)])
             out = authsvc.scan(now=time.time(), learning=False, known=set())
         self.assertEqual([(f["kind"], f["target"]["ip"]) for f in out], [("auth_bruteforce", IP)])
 

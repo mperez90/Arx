@@ -2184,6 +2184,62 @@ def _smbd_match() -> list[str]:
     return [*(f"_EXE={p}" for p in exes), "+"] if exes else []
 
 
+_smb_partial: dict[str, tuple[str, str]] = {}   # _PID → ("head", "") | ("cont", trozos) | ("maybe", mensaje)
+_SMB_PARTIAL_MAX = 64 * 1024
+_SMB_CHUNK = 4090   # Samba corta cada trozo a los 4095 bytes: uno así de largo puede seguir
+
+
+def _smb_put(pid: str, kind: str, text: str) -> None:
+    while len(_smb_partial) >= 256:
+        _smb_partial.pop(next(iter(_smb_partial)))
+    _smb_partial[pid] = (kind, text)
+
+
+def _smb_judge(msg: str) -> None:
+    from arx.modules import authsvc
+    if ("Auth: [" in msg or '"Authentication"' in msg) and len(_smb_lines) < _SMB_MAX and authsvc.smb_event(msg):
+        _smb_lines.append(msg)
+
+
+def _smb_journal(pid: str, msg: str) -> None:
+    """A1 y B1 (revisión), lo mismo que con el fichero de texto. En el journal, cada línea de Samba es una entrada: la
+    cabecera («[fecha, nivel] auth/auth_log.c:N(log_authentication_event_human_readable)», en la columna 0) y luego el
+    mensaje (dos espacios delante). Solo cuenta la entrada que sigue, en el mismo proceso, a esa cabecera: lo que otra
+    parte de Samba escribe con la cuenta del cliente sin escapar (los DEBUG de auth.c y ntlmssp con un salto de línea en
+    la cuenta) llega sangrado y detrás de otra cabecera, y la línea JSON que sigue a la «Auth:» ya no cuenta dos veces.
+    Un mensaje de más de 4095 bytes sigue en la entrada siguiente (« +>» al final del trozo, o como entrada propia): se
+    une antes de juzgar, y un trozo que puede seguir no se juzga hasta saber que no sigue (el primer trozo de una cuenta
+    de 4 KB ya no pasa por una línea entera). Solo se guardan los fallos y los accesos con cuenta: miles de sesiones
+    anónimas no llenan el cupo antes que las contraseñas probadas. Lo que diga se confirma con el núcleo antes de
+    bloquear a nadie (authsvc)."""
+    from arx.modules import authsvc
+    msg = msg.rstrip("\n")
+    kind, text = _smb_partial.pop(pid, ("", ""))
+    if kind == "maybe":
+        if msg.strip() == "+>":
+            _smb_put(pid, "cont", text)
+            return
+        _smb_judge(text)   # acabó justo ahí
+        kind = ""
+    if kind == "cont" and msg.startswith("  "):
+        text = text + msg[2:]
+    elif authsvc.smb_head(msg):
+        _smb_put(pid, "head", "")
+        return
+    elif kind == "head" and msg.startswith("  "):
+        text = msg
+    else:
+        return   # sin su cabecera delante, o lo pendiente no siguió (no se juzga a medias)
+    if len(text) > _SMB_PARTIAL_MAX:
+        return
+    if text.endswith(" +>"):
+        _smb_put(pid, "cont", text[:-3])
+    elif len(msg.encode("utf-8", "replace")) >= _SMB_CHUNK:
+        _smb_put(pid, "maybe", text)
+    else:
+        _smb_judge(text)
+
+
 def take_smb_lines() -> list[str]:
     """Las líneas de autenticación de Samba que llegaron por el journal desde la última vez (authsvc)."""
     got, _smb_lines[:] = list(_smb_lines), []
@@ -2224,7 +2280,7 @@ def _sshd_entries(out: str, stamped: bool = False) -> list:
 # en cola eran ~20 MB. Solo hacen falta estos campos; el cursor se guarda aparte (el de la última línea en cola).
 # `_UID` y `_SYSTEMD_UNIT` también: sin ellos, lo que llegaba por el seguidor nunca valía como acceso del sshd de root
 # en su unidad (vouched, S3), solo lo leído por barrido
-_ENTRY_FIELDS = ("MESSAGE", "_EXE", "_COMM", "_UID", "_SYSTEMD_UNIT", "__REALTIME_TIMESTAMP")
+_ENTRY_FIELDS = ("MESSAGE", "_EXE", "_COMM", "_UID", "_SYSTEMD_UNIT", "_PID", "__REALTIME_TIMESTAMP")
 
 
 def _compact(e: dict) -> dict:
@@ -2243,8 +2299,8 @@ def _sshd_entries_from(entries: list[dict], stamped: bool = False) -> list:
             continue
         exe = e.get("_EXE")
         if exe in SMBD_EXES:   # H4: Samba en el journal, nunca como línea de sshd
-            if str(e.get("_UID")) == "0" and "Auth: [" in msg and len(_smb_lines) < _SMB_MAX:
-                _smb_lines.append(msg)
+            if str(e.get("_UID")) == "0":
+                _smb_journal(str(e.get("_PID") or ""), msg)
             continue
         if e.get("_COMM") == "auditd":
             if exe in _AUDITD_EXES and _AUDITD_SUSPEND_RE.search(msg) and len(_auditd_alarm) < 10:

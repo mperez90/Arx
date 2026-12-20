@@ -9792,22 +9792,8 @@ ES = {
         "{vid} actualizada (+{n})",
     "{channel}: {what}":
         "{channel}: {what}",
-    "Arx {ver} comes from a package without a release statement signed by its maintainer (a release candidate or a "
-    "build of your own): Arx checks its own files against what it recorded when it was installed, not against that "
-    "signature":
-        "Arx {ver} viene de un paquete sin declaración de publicación firmada por su mantenedor (una candidata o una "
-        "compilación propia): Arx comprueba sus propios ficheros contra lo que anotó al instalarse, no contra esa "
-        "firma",
     "stable versions carry their maintainer's signature and Arx verifies them; a candidate does not":
         "las versiones estables llevan la firma de su mantenedor y Arx la verifica; una candidata no la lleva",
-    "a process (pid {pid}) changed its login session (loginuid) from {old} to {new} and ended before Arx could tell "
-    "which program it was":
-        "un proceso (pid {pid}) cambió su sesión de inicio (loginuid) de {old} a {new} y terminó antes de que Arx "
-        "pudiera saber qué programa era",
-    "the kernel did not say which program it was (its audit record arrived alone) and the process no longer exists: "
-    "it is not known whether it was a login program":
-        "el núcleo no dijo qué programa era (su registro de auditoría llegó solo) y el proceso ya no existe: no se "
-        "sabe si era un programa de inicio de sesión",
     "not verified against the signature yet (the guard does it in the background)":
         "aún sin verificar contra la firma (lo hace el guardián en segundo plano)",
     "confined without outbound network: {what}. It keeps running; its network comes back by itself when the update "
@@ -9844,4 +9830,29 @@ ES = {
     "proposals revert {pid}":
         "añade una línea a [global] en {conf} (o {audit} al log level que ya tengas); se deshace con:  arx proposals "
         "revert {pid}",
+    # campo 0.1.2rc3: arreglos de la revisión de detección (A3, M1, M4, M5, M6, B5)
+    "Arx {ver} comes from a package whose version has no release statement signed by its maintainer (its publication "
+    "says so: a release candidate or a build of your own)":
+        "Arx {ver} viene de un paquete cuya versión no tiene declaración de publicación firmada por su mantenedor (lo "
+        "dice su publicación: una candidata o una compilación propia)",
+    "a process (pid {pid}), already ended, changed its login session (loginuid) from {old} to {new}":
+        "un proceso (pid {pid}), ya terminado, cambió su sesión de inicio (loginuid) de {old} a {new}",
+    "the login session is how Arx tells an administrator from someone who is not; which program did this is not "
+    "recorded":
+        "la sesión de inicio es como Arx distingue a quien administra de quien no; qué programa lo hizo no quedó "
+        "registrado",
+    "files not checked: this build of Arx carries no signature from its maintainer":
+        "ficheros sin comprobar: esta compilación de Arx no lleva la firma de su mantenedor",
+    "Arx could not write {files} since {at}":
+        "Arx no pudo escribir {files} desde {at}",
+    "Arx could not write {file} ({code}) since {at}: it keeps it in memory and tries again on every turn, but a "
+    "restart would lose it":
+        "Arx no pudo escribir {file} ({code}) desde {at}: lo guarda en memoria y lo vuelve a intentar en cada vuelta, "
+        "pero un reinicio lo perdería",
+    "a failing disk or a file someone made immutable stops Arx from keeping what it sees":
+        "un disco que falla o un fichero que alguien hizo inmutable impide a Arx guardar lo que ve",
+    " · it keeps failing although it was blocked: the block does not cover the way it comes in (a container's "
+    "published port, another protocol)":
+        " · sigue fallando aunque estaba bloqueada: el bloqueo no cubre el camino por el que entra (un puerto publicado "
+        "de un contenedor, otro protocolo)",
 }

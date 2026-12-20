@@ -143,9 +143,15 @@ class _Maintainer(unittest.TestCase):
         with open(self.keyfile + ".pub") as f:
             self.pub = f.read()
         self.keys = relsig.read_maintainers(self.pub)
-        offline = relsig.statement_for
+        # Pages, sin red: lo de la caché, y si no está, lo que diga la prueba (404 = «absent», sin red = «unknown»)
+        self.pages = "absent"
+        offline = relsig.statement_status
+
+        def status(v, fetch=True):
+            got = offline(v, fetch=False)
+            return got if got[0] == "found" or not fetch else (self.pages, None)
         for target, name, value in ((relsig, "load_maintainers", lambda path=None: self.keys),
-                                    (relsig, "statement_for", lambda v, fetch=True: offline(v, fetch=False)),
+                                    (relsig, "statement_status", status), (relsig, "_STATEMENT_HW", [False]),
                                     (pkgseal, "_SELF_HW", [False]), (rpmtrust, "_SELF_HW", [False]),
                                     (rpmtrust, "_self_mem", {})):
             p = mock.patch.object(target, name, value)
@@ -176,6 +182,14 @@ class OwnPackageDeb(_Maintainer):
         self.r = Repo(self, _pgptest.Key(b"\x0c" * 32))
         self.r.update()   # el primer sello (vacío): lo que se instala después es una transacción
 
+    def update(self):
+        """Una pasada que puede preguntar a Pages (la de Repo no baja nada): lo que conteste lo pone self.pages."""
+        self.r.records = []
+        pkgseal._mem.update(sig=None, store=None)
+        with mock.patch.object(pkgseal, "snapshot_enabled", lambda: False):
+            pkgseal.update(record=self.r.records.append, download=True)
+        pkgseal._mem.update(sig=None, store=None)
+
     def put(self, version, files=ARX, statement=True, installed=None):
         deb = make_deb("arx", version, "all", files)
         path = os.path.join(self.r.d, "cache", aptchain.deb_filename("arx", version, "all"))
@@ -194,7 +208,7 @@ class OwnPackageDeb(_Maintainer):
 
     def test_a_candidate_without_statement_is_low_and_never_waits_as_unverified(self):
         self.put("0.1.3~rc3", statement=False)
-        self.r.update()
+        self.update()
         st = pkgseal.load()
         self.assertEqual(st["pkgs"]["arx:all"]["lvl"], "self_unsigned")
         out = pkgseal.findings(known=())
@@ -214,10 +228,10 @@ class OwnPackageDeb(_Maintainer):
 
     def test_a_rewritten_checksum_list_of_a_candidate_is_still_tamper(self):
         self.put("0.1.3~rc3", statement=False)
-        self.r.update()
+        self.update()
         with open(os.path.join(self.r.d, "info", "arx.md5sums"), "a") as f:
             f.write(hashlib.md5(b"x").hexdigest() + "  usr/lib/arx/extra.py\n")
-        self.r.update()
+        self.update()
         self.assertIn("manifest_tamper", self.r.kinds())
 
     def test_a_file_key_is_not_a_maintainer_in_production(self):
@@ -253,7 +267,7 @@ class OwnPackageRpm(_Maintainer):
         with mock.patch.object(rpmtrust.rpmdb, "db", lambda: db), \
                 mock.patch.object(rpmtrust, "header_verified", lambda h, certs=None: None), \
                 mock.patch.object(rpmtrust.rpmdb, "verify", lambda h, root="", alt=None: ([], [])):
-            return rpmtrust.verify_package_why("arx"), rpmtrust.verify_package_why("arx", self_unsigned_ok=True)
+            return rpmtrust.verify_package_why("arx")
 
     def test_the_header_the_maintainer_signed(self):
         region = b"immutable header region"
@@ -262,13 +276,16 @@ class OwnPackageRpm(_Maintainer):
         with mock.patch.object(relsig, "rpm_digests",
                                lambda p: {"header_sha256": hashlib.sha256(region).hexdigest(), "payload_sha256": "x"}):
             self.publish_statement("0.1.3", {"arx-0.1.3-1.noarch.rpm": rpm})
-        self.assertEqual(self.verify(_Header(region, "0.1.3")), ((([], []), None), (([], []), None)))
-        self.assertEqual(self.verify(_Header(b"another header", "0.1.3"))[0], (None, "unverified"))
+        self.assertEqual(self.verify(_Header(region, "0.1.3")), (([], []), None))
+        self.assertEqual(self.verify(_Header(b"another header", "0.1.3")), (None, "unverified"))
 
-    def test_a_candidate_rpm_is_said_low_and_its_files_still_checked(self):
-        plain, own = self.verify(_Header(b"rc header", "0.1.3~rc3"))
-        self.assertEqual(plain, (None, "self_unsigned"))
-        self.assertEqual(own, (([], []), "self_unsigned"))
+    def test_a_candidate_rpm_is_said_low_and_its_files_are_not_taken_as_intact(self):
+        """A3 (revisión): sin firma verificada, su cabecera (que root reescribe) no dice si los ficheros están intactos."""
+        self.assertEqual(self.verify(_Header(b"rc header", "0.1.3~rc3")), (None, "self_unsigned"))
+
+    def test_without_reaching_pages_an_rpm_is_unverified_not_a_candidate(self):
+        self.pages = "unknown"
+        self.assertEqual(self.verify(_Header(b"rewritten by root", "0.1.3")), (None, "unverified"))
 
     def test_other_packages_are_not_judged_by_arx_statements(self):
         db = mock.Mock()

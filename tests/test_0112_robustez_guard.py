@@ -375,7 +375,7 @@ class JournalFollowerHealth(Base):
         self.assertEqual(len(sensors._follow["lines"]), 3)
         # campo rc3: y la unidad y la cuenta (vouched: el «Accepted» del sshd de root en su unidad)
         self.assertEqual(set(sensors._follow["lines"][0]), {"MESSAGE", "_EXE", "_COMM", "__REALTIME_TIMESTAMP",
-                                                            "_SYSTEMD_UNIT"})
+                                                            "_SYSTEMD_UNIT", "_PID"})
         self.assertEqual(sensors._follow["cursor"], "s=1;i=9")
 
 

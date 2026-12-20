@@ -56,8 +56,10 @@ def ftp(ok=True, ip=IP, user="ana"):
 
 
 def smb(status="NT_STATUS_OK", ip=IP, user="ana"):
-    return "  " + json.dumps({"type": "Authentication", "Authentication": {
-        "status": status, "remoteAddress": f"ipv4:{ip}:51234", "clientAccount": user}})
+    # campo rc3 (A1 de la revisión): cada mensaje, detrás de la cabecera que escribe Samba
+    return ("[2026/12/08 10:00:00.000000,  2] ../../lib/audit_logging/audit_logging.c:97(audit_log_json)\n  "
+            + json.dumps({"type": "Authentication", "Authentication": {
+                "status": status, "remoteAddress": f"ipv4:{ip}:51234", "clientAccount": user}}))
 
 
 class Origins(_Logs):

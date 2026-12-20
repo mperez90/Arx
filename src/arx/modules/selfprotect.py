@@ -2406,8 +2406,8 @@ class Keeper:
         cargan antes que la cobertura del núcleo: credforge comparte su cuenta de credenciales.
 
         H14 (campo rc3): el hilo arx-kcover construía la cobertura antes de que el repaso llegara aquí, sin linaje, y
-        `credexec` no cargaba nunca (en las cuatro máquinas). Ahora ese hilo lo carga él mismo antes (con este cerrojo,
-        una sola vez), y si el linaje llega después, la cobertura se rehace con él."""
+        `credexec` no cargaba nunca (en las cuatro máquinas). Ahora, en cuanto el linaje está, la cobertura se rehace
+        con él (la nueva antes de soltar la vieja); el cerrojo, por si dos hilos lo cargan a la vez."""
         with self.lin_lock:
             self._sync_lineage_locked()
 
@@ -2646,8 +2646,7 @@ class Keeper:
             maps = self._session_maps()
             if maps is None or not self.retry["kcover"].ready():
                 return
-            self._sync_lineage()   # H14: el linaje antes que la cobertura (credexec lo necesita al cargar)
-            try:
+            try:   # B4 (revisión): sin esperar al linaje (los demás ganchos, ya); si llega después, se rehace con él
                 self.kc = kguard.KernelCover(maps=maps, lineage=self.lin)
                 self.retry["kcover"].ok()
                 self._shield_refresh()

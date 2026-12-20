@@ -378,6 +378,8 @@ _SELF_HW = [True]
 
 
 def _self_statement(version: str):
+    """(«found»|«absent»|«unknown», declaración). Solo lo que Pages contestó se recuerda (SELF_TTL_S); que no se pudiera
+    preguntar se vuelve a intentar la vez siguiente."""
     import time
 
     from arx import relsig
@@ -385,11 +387,12 @@ def _self_statement(version: str):
     hit = _self_mem.get(version)
     if hit is not None and 0 <= now - hit[0] < SELF_TTL_S:
         return hit[1]
-    st = relsig.statement_for(version, fetch=True)
-    if len(_self_mem) > 16:
-        _self_mem.clear()
-    _self_mem[version] = (now, st)
-    return st
+    got = relsig.statement_status(version, fetch=True)
+    if got[0] != "unknown":
+        if len(_self_mem) > 16:
+            _self_mem.clear()
+        _self_mem[version] = (now, got)
+    return got
 
 
 def self_header(h) -> str | None:
@@ -403,9 +406,11 @@ def self_header(h) -> str | None:
         return None
     if region is None or not version:
         return None
-    st = _self_statement(version)
+    status, st = _self_statement(version)
+    if status == "absent":
+        return "unsigned"   # A3 (revisión): solo si Pages dijo que esa versión no tiene declaración
     if st is None:
-        return "unsigned"
+        return None
     parsed = relsig.parse_statement(st[0])
     try:
         keys = relsig.load_maintainers()
@@ -423,12 +428,11 @@ def verify_package(pkg: str, root: str = "") -> tuple[list[str], list[str]] | No
     return verify_package_why(pkg, root)[0]
 
 
-def verify_package_why(pkg: str, root: str = "", self_unsigned_ok: bool = False) -> tuple[tuple[list[str], list[str]] | None,
-                                                                                         str | None]:
+def verify_package_why(pkg: str, root: str = "") -> tuple[tuple[list[str], list[str]] | None, str | None]:
     """(lo de `verify_package`, por qué no se pudo probar): «unverified» si hay cabecera pero su firma no se comprobó
     (sus digests los escribe root: `rpm -V` leería esos mismos); «unreadable» si la base no se pudo leer. El de Arx,
-    también con la declaración de su mantenedor (H12); «self_unsigned» si es de una versión sin ella, y con
-    `self_unsigned_ok` (su propia comprobación, que lo dice en bajo) se comprueban igual sus ficheros con su cabecera."""
+    también con la declaración de su mantenedor (H12); «self_unsigned» si Pages dice que su versión no la tiene (una
+    candidata): sus ficheros no se pueden comprobar contra nada firmado."""
     try:
         db = rpmdb.db()
         headers = db.headers_of(pkg.partition(":")[0]) if db else []
@@ -441,10 +445,9 @@ def verify_package_why(pkg: str, root: str = "", self_unsigned_ok: bool = False)
     if unsure:
         mine = [self_header(h) for h in unsure] if pkg.partition(":")[0] == SELF_PKG else [None]
         if "unsigned" in mine and all(m in ("signed", "unsigned") for m in mine):
-            cause = "self_unsigned"
-            if not self_unsigned_ok:
-                return None, cause
-        elif not all(m == "signed" for m in mine):
+            # A3 (revisión): una cabecera sin firma verificada no dice si los ficheros están intactos (root la reescribe)
+            return None, "self_unsigned"
+        if not all(m == "signed" for m in mine):
             return None, "unverified"
     changed, missing = [], []
 

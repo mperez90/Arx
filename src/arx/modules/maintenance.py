@@ -148,6 +148,21 @@ class MaintenanceProcess:
         if not self._released:
             self._released = True
             self._lock.release()
+        self._reap()
+
+    def _reap(self) -> None:
+        """M4 (revisión): al acabar, lo que el ayudante dejó vivo en su scope (un demonio que arrancó un postinst por su
+        cuenta) se mata: un scope de mantenimiento no sobrevive a su orden. Sin lanzar nada: el cgroup del scope."""
+        if not self._scope or self._scope_stopped:
+            return
+        try:
+            with open(os.path.join(CGROUP_ROOT, SLICE, self._scope, "cgroup.procs"), encoding="ascii") as fh:
+                alive = fh.read().split()
+        except OSError:
+            self._scope_stopped = True   # ya no existe (--collect lo quitó al quedarse vacío)
+            return
+        if alive:
+            self._scope_stopped = _kill_cgroup(self._scope)
 
     def _stop_scope(self) -> bool:
         if not self._scope:

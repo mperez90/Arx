@@ -216,10 +216,16 @@ class CredexecOrder(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def test_the_lineage_loads_before_the_cover(self):
+    def test_the_cover_does_not_wait_for_the_lineage_and_is_rebuilt_with_it(self):
+        """B4 (revisión): los demás ganchos, ya; credexec, en cuanto el linaje está (la nueva antes de soltar la vieja)."""
         self.k._sync_kcover()
-        self.assertEqual(len(_FakeCover.built), 1)
+        first = self.k.kc
+        self.assertNotIn("credexec", first.loaded)
+        self.k._sync_lineage()
+        self.k._sync_kcover()
+        self.assertEqual(len(_FakeCover.built), 2)
         self.assertIn("credexec", self.k.kc.loaded)
+        self.assertTrue(first.closed)
 
     def test_a_cover_built_without_the_lineage_is_rebuilt_when_it_arrives(self):
         self.lineage_ok[0] = False

@@ -445,6 +445,33 @@ _LOCAL_DIRS = ("/usr/local/bin/", "/usr/local/sbin/", "/usr/local/lib/", "/opt/"
 _SCRIPT_INTERPRETERS = re.compile(r"^(?:perl[\d.]*|python[\d.]*)$")
 
 
+def _cgroup_text(pid: int) -> str:
+    try:
+        with open(f"/proc/{int(pid)}/cgroup", encoding="utf-8", errors="replace") as fh:
+            return fh.read(4096)
+    except (OSError, ValueError):
+        return ""
+
+
+def _login_program(exe: str, comm: str, uid, pid: int) -> bool:
+    """M1 (revisión): ¿es un programa de inicio de sesión de verdad? pam_loginuid corre siempre como root: el registro
+    LOGIN tiene que traer uid=0 (un webshell de www-data con el nombre de sshd, LD_PRELOAD en un binario del sistema o
+    un python con prctl, no). Y además: en un directorio del sistema; en /opt o /usr/local, un fichero de root que nadie
+    más puede cambiar (ni su directorio); Webmin y Usermin (un script de perl, por su nombre), dentro de su unidad."""
+    from arx.modules import procid
+    if str(uid) != "0" or not exe:
+        return False
+    base = os.path.basename(exe)
+    if comm in SCRIPT_PAM and _SCRIPT_INTERPRETERS.match(base) and exe.startswith(procid.SYSTEM_DIRS):
+        cg = _cgroup_text(pid)
+        return any(f"/{u}.service" in cg for u in ("webmin", "usermin"))
+    if base not in PAM_PROGRAMS:
+        return False
+    if exe.startswith(procid.SYSTEM_DIRS):
+        return True
+    return exe.startswith(_LOCAL_DIRS) and procid.trusted_file(exe) is not None
+
+
 def login_records(events=None) -> list[dict]:
     """Los registros type=LOGIN de auditd (el núcleo los escribe cada vez que cambia un loginuid): de algo que no es un
     programa de inicio de sesión (PAM), medio. Un servicio o un webshell que escribe 0 o la cuenta de otro en
@@ -473,17 +500,15 @@ def login_records(events=None) -> list[dict]:
             except OSError:
                 pass
         comm = str(sc.get("comm") or f.get("comm") or "") if exe else ""
-        from arx.modules import procid
-        if exe.startswith(procid.SYSTEM_DIRS + _LOCAL_DIRS) and (os.path.basename(exe) in PAM_PROGRAMS or (
-                comm in SCRIPT_PAM and _SCRIPT_INTERPRETERS.match(os.path.basename(exe)))):
-            continue   # un programa de inicio de sesión del sistema (no uno con su nombre en /tmp)
+        if _login_program(exe, comm, f.get("uid"), pid):
+            continue   # un programa de inicio de sesión del sistema, como root (no uno con su nombre en /tmp)
         olds = "-" if old in (None, 4294967295) else old
         if not exe:
             out.append({"kind": "self_tamper", "sev": "low",
-                        "detail": tr("a process (pid {pid}) changed its login session (loginuid) from {old} to {new} "
-                                     "and ended before Arx could tell which program it was", pid=pid, old=olds, new=new),
-                        "why": tr("the kernel did not say which program it was (its audit record arrived alone) and "
-                                  "the process no longer exists: it is not known whether it was a login program"),
+                        "detail": tr("a process (pid {pid}), already ended, changed its login session (loginuid) "
+                                     "from {old} to {new}", pid=pid, old=olds, new=new),
+                        "why": tr("the login session is how Arx tells an administrator from someone who is not; which "
+                                  "program did this is not recorded"),
                         "target": {"pid": pid, "exe": "", "old_loginuid": old, "loginuid": new},
                         "fp_key": f"self_tamper|loginuid|?|{new}"})
             continue

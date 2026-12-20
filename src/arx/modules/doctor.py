@@ -453,8 +453,11 @@ def check_self(c: dict) -> dict:
         return _check("self", WARN, tr("Arx's units are not sealed yet: seal them and Arx checks on every sweep that it was not changed"),
                       "sudo arx service install")
     parts = [tr("units sealed and intact")]
-    parts.append(tr("files match their package") if service._runs_from_package()
-                 else tr("file check skipped: this is not the packaged copy"))
+    if any(f.get("kind") == "self_unsigned_build" for f in findings) and service.host_pkg_kind() == "rpm":
+        parts.append(tr("files not checked: this build of Arx carries no signature from its maintainer"))
+    else:
+        parts.append(tr("files match their package") if service._runs_from_package()
+                     else tr("file check skipped: this is not the packaged copy"))
     if _systemd() and os.path.exists(REVIVE_TIMER):
         out = _run(["systemctl", "is-active", "arx-revive.timer"])
         if out is None or out[1].strip() != "active":

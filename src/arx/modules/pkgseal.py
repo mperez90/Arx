@@ -688,10 +688,22 @@ def update(record=None, now: float | None = None, download: bool = True, status_
     deferred = [k for k in todo if (pkgs[k].get("bad") or {}).get("kind") == "tamper"
                 and (pkgs[k].get("bad") or {}).get("at") == int(now)
                 and (before_recs[k].get("bad") or {}).get("kind") != "tamper"]
+    redeferred: set = set()
     if deferred and _unsettled(gen0, status_path):
+        # A2 (revisión): cada paquete se aplaza como mucho BUSY_MAX_S desde la primera vez (dpkg «a medias» para siempre
+        # lo puede fingir root: un updates/0000, un apt parado con SIGSTOP); pasado ese tiempo se dice, con el motivo
         for k in deferred:
-            pkgs[k] = before_recs[k]
-        left += len(deferred)
+            since = float(before_recs[k].get("deferred_since") or now)
+            if now - since < BUSY_MAX_S:
+                pkgs[k] = {**before_recs[k], "deferred_since": since}
+                redeferred.add(k)
+                left += 1
+            else:
+                pkgs[k] = {**pkgs[k], "bad": {**pkgs[k]["bad"], "busy": True}}
+                pkgs[k].pop("deferred_since", None)
+    for k in todo:   # juzgado (o sin nada que aplazar): el plazo empieza de nuevo la próxima vez
+        if "deferred_since" in pkgs[k] and k not in redeferred:
+            pkgs[k] = {kk: vv for kk, vv in pkgs[k].items() if kk != "deferred_since"}
     for key, rec in pkgs.items():
         bad = rec.get("bad")
         if bad and _bad_item(key, rec) in accepted:   # aceptado con cuenta: ese contenido pasa a ser el sellado
@@ -906,17 +918,19 @@ def _verify_one(s: dict, recs: list | None, download: bool, budget: list[int],
     return "unavailable", None
 
 
-def _self_statement(version: str, download: bool, rec: dict) -> tuple[bytes, str] | None:
-    """La declaración firmada de esa versión de Arx (de la caché o de Pages). Una versión que no la tenía no se vuelve a
-    pedir a la red hasta SELF_RECHECK_S (lo dice `rec`)."""
+def _self_statement(version: str, download: bool, rec: dict) -> tuple[str, tuple[bytes, str] | None]:
+    """(«found»|«absent»|«unknown», declaración) de esa versión de Arx: de la caché o de Pages. Que Pages dijera que no
+    la tiene (404) se recuerda SELF_RECHECK_S (lo dice `rec`); que no se pudiera preguntar, no se recuerda: no prueba
+    nada (A3 de la revisión)."""
     from arx import relsig
-    cached = relsig.statement_for(version, fetch=False)
-    if cached is not None or not download:
-        return cached
+    status, st = relsig.statement_status(version, fetch=False)
+    if (status == "found" and relsig._verifies(*st)) or not download:
+        return status, st   # una copia de la caché que no verifica se vuelve a bajar (B3)
     told = rec.get("self") if isinstance(rec.get("self"), dict) else {}
-    if told.get("ver") == version and time.time() - float(told.get("at") or 0) < SELF_RECHECK_S:
-        return None
-    return relsig.statement_for(version, fetch=True)
+    if told.get("ver") == version and told.get("status") == "absent" and \
+            time.time() - float(told.get("at") or 0) < SELF_RECHECK_S:
+        return "absent", None
+    return relsig.statement_status(version, fetch=True)
 
 
 def _self_download(st: tuple[bytes, str], s: dict, keys: list, budget: list[int]) -> str | None:
@@ -962,8 +976,10 @@ def _self_download(st: tuple[bytes, str], s: dict, keys: list, budget: list[int]
 
 def _verify_self(s: dict, download: bool, budget: list[int], rec: dict) -> tuple[str | None, str | None]:
     """H12: (nivel, sha256 del .deb) del paquete de Arx contra la declaración firmada por su mantenedor. «signed» o
-    «mismatch» (contra un .deb que la declaración nombra), «unsigned» (esa versión no tiene declaración: una candidata o
-    una compilación propia), «unavailable» (la tiene, pero su .deb no está a mano ni se pudo bajar) o None."""
+    «mismatch» (contra un .deb que la declaración nombra), «unsigned» (Pages dice que esa versión no tiene declaración:
+    una candidata o una compilación propia), «unavailable» (la tiene, pero su .deb no está a mano ni se pudo bajar) o
+    None (no se sabe: sin red, o un .deb que traía declaración y no verificó, o una versión que ya la tuvo; queda
+    pendiente, como cualquier paquete sin verificar). A3 (revisión): «unsigned» solo con el 404 de Pages."""
     from arx import relsig
     from arx.modules import aptchain
     try:
@@ -971,12 +987,13 @@ def _verify_self(s: dict, download: bool, budget: list[int], rec: dict) -> tuple
     except Exception:  # noqa: BLE001
         keys = []
     data, _p = aptchain.installed_md5sums(s["name"], s["arch"])
-    st, asked = None, False
+    status, st, asked, claimed = "unknown", None, False, False
     for deb in aptchain.local_debs(s["name"], s["version"], s["arch"]):
         cand = relsig.embedded(str(deb))
+        claimed = claimed or cand is not None
         if cand is None:
             if not asked:
-                st, asked = _self_statement(s["version"], download, rec), True
+                (status, st), asked = _self_statement(s["version"], download, rec), True
             cand = st
         if cand is None or not keys:
             continue
@@ -986,12 +1003,18 @@ def _verify_self(s: dict, download: bool, budget: list[int], rec: dict) -> tuple
             if m:
                 if str(deb).startswith(str(spool_dir())):
                     _used_debs.add(str(deb))
+                rec["self"] = {"ver": s["version"], "at": int(time.time()), "status": "found"}
                 return aptchain.compare(m, data, s["conffiles"]), m["sha256"]
     if not asked:
-        st = _self_statement(s["version"], download, rec)
-    rec["self"] = {"ver": s["version"], "at": int(time.time()), "statement": st is not None}
-    if st is None:
+        status, st = _self_statement(s["version"], download, rec)
+    told = rec.get("self") if isinstance(rec.get("self"), dict) else {}
+    had = told.get("ver") == s["version"] and told.get("status") == "found"
+    if status != "unknown":
+        rec["self"] = {"ver": s["version"], "at": int(time.time()), "status": "found" if had else status}
+    if status == "absent" and not claimed and not had:
         return "unsigned", None
+    if status != "found":
+        return None, None   # no se sabe: pendiente (un .deb con una declaración que no verifica tampoco es «sin firma»)
     if not keys or not download:
         return "unavailable", None
     got = _self_download(st, s, keys, budget)
@@ -1150,9 +1173,9 @@ def origin(pkg: str) -> str | None:
 def self_unsigned_finding(version, item: str | None = None) -> dict:
     """H12: Arx instalado de una versión sin declaración firmada por su mantenedor (bajo: es lo que es una candidata)."""
     return {"sev": "low", "kind": "self_unsigned_build", "set": "pkg_trust", "item": item or f"self_unsigned|{version}",
-            "detail": tr("Arx {ver} comes from a package without a release statement signed by its maintainer (a release "
-                         "candidate or a build of your own): Arx checks its own files against what it recorded when "
-                         "it was installed, not against that signature", ver=version),
+            "detail": tr("Arx {ver} comes from a package whose version has no release statement signed by its "
+                         "maintainer (its publication says so: a release candidate or a build of your own)",
+                         ver=version),
             "why": tr("stable versions carry their maintainer's signature and Arx verifies them; a candidate does not"),
             "target": {"package": SELF, "version": version}, "fp_key": f"self_unsigned_build|{version}"}
 

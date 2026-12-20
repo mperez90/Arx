@@ -134,7 +134,8 @@ class AcceptedSessionsFromTheLogs(unittest.TestCase):
         log = os.path.join(self.tmp, "log.x")
         open(log, "w").close()
         src = {"smb": (log,)}
-        line = (f"  Auth: [SMB2,(null)] user [W]\\[ana] at [Thu, 17 Dec 2026 03:59:09.5 CET] with [NTLMv2] status "
+        line = ("[2026/12/17 03:59:09.503525,  3] ../../auth/auth_log.c:876(log_authentication_event_human_readable)\n"
+                f"  Auth: [SMB2,(null)] user [W]\\[ana] at [Thu, 17 Dec 2026 03:59:09.5 CET] with [NTLMv2] status "
                 f"[NT_STATUS_OK] workstation [PC] remote host [ipv4:{OFFICE}:1] became [S]\\[ana] [S-1-5-21-1]. "
                 f"local host [ipv4:{HOST}:445]")
         with mock.patch.object(recon, "local_ips", lambda: {HOST}):

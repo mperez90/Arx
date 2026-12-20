@@ -472,6 +472,9 @@ def note_unwritable(path, err: OSError) -> bool:
 def _note_written(path=None) -> None:
     """Esa ruta ya se escribió: deja de contar como no escrita. «Disco lleno» acaba cuando no queda ninguna (vitals
     añade la histéresis: sitio de sobra y nada nuevo que falle)."""
+    if _write_failures and path is not None:
+        with _events_lock:
+            _write_failures.pop(str(path), None)
     if _unwritable["since"] is None and not _unwritable_paths:
         return
     with _events_lock:
@@ -505,21 +508,38 @@ def unwritable() -> dict:
     return out
 
 
-_soft_failures: dict[tuple[str, int | None], int] = {}
+_write_failures: dict[str, dict] = {}   # ruta → {"errno", "since", "last", "fails", "told"}: lo que no es «disco lleno»
+WRITE_FAILURES_MAX = 64
+WRITE_TELL_AGAIN_S = 3600
 
 
 def _note_soft_failure(path: Path, err: OSError) -> None:
-    """Una línea por fichero y error (no por vuelta): qué no se pudo escribir y que espera en memoria."""
-    k = (str(path), getattr(err, "errno", None))
-    first = k not in _soft_failures
-    if first and len(_soft_failures) >= 64:
-        _soft_failures.pop(next(iter(_soft_failures)))
-    _soft_failures[k] = _soft_failures.get(k, 0) + 1
-    if first:
+    """M5 (revisión): un fallo de escritura que no es «disco lleno» (EIO de un disco que falla, EPERM de un chattr +i)
+    también lo ve vitals (`write_failures`), con su antigüedad; se dice al empezar y otra vez cada hora mientras siga, y
+    se olvida en cuanto ese fichero se escribe bien."""
+    now = time.time()
+    key, code = str(path), getattr(err, "errno", None)
+    with _events_lock:
+        e = _write_failures.get(key)
+        if e is None:
+            if len(_write_failures) >= WRITE_FAILURES_MAX:
+                _write_failures.pop(next(iter(_write_failures)))
+            e = _write_failures[key] = {"since": now, "fails": 0, "told": None}
+        e.update(errno=code, last=now, fails=int(e["fails"]) + 1)
+        tell = e["told"] is None or now - float(e["told"]) >= WRITE_TELL_AGAIN_S
+        if tell:
+            e["told"] = now
+    if tell:
         from arx.i18n import tr
-        name = errno.errorcode.get(k[1] or 0, type(err).__name__)
+        name = errno.errorcode.get(code or 0, type(err).__name__)
         print(tr("  ⚠ {path} could not be written ({err}): it waits in memory and is written on the next turn",
                  path=path.name, err=name), flush=True)
+
+
+def write_failures() -> dict[str, dict]:
+    """Lo que no se pudo escribir por algo que no es el disco lleno, y aún no se ha escrito bien."""
+    with _events_lock:
+        return {k: dict(v) for k, v in _write_failures.items()}
 
 
 def _remember_unwritten(key: str, raw: bytes, path: Path) -> None:

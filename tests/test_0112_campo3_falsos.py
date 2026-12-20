@@ -51,10 +51,14 @@ class LoginUid(unittest.TestCase):
         self.assertIn("/usr/sbin/php-fpm8.3", got[0]["detail"])
 
     def test_a_name_does_not_exempt_a_program(self):
-        """El comm lo pone el propio proceso (prctl): «cron» desde /tmp no es cron; «miniserv.pl» solo desde perl."""
-        got = kcover.login_records([[login(), syscall(exe="/tmp/.x/cron", comm="cron")],
-                                    [login(serial=3), syscall(exe="/usr/bin/perl", comm="miniserv.pl", serial=3)]])
-        self.assertEqual([f["target"]["exe"] for f in got], ["/tmp/.x/cron"])
+        """El comm lo pone el propio proceso (prctl): «cron» desde /tmp no es cron; «miniserv.pl» solo desde perl y
+        dentro de la unidad de Webmin (M1 de la revisión)."""
+        evs = [[login(), syscall(exe="/tmp/.x/cron", comm="cron")],
+               [login(serial=3), syscall(exe="/usr/bin/perl", comm="miniserv.pl", serial=3)]]
+        with mock.patch.object(kcover, "_cgroup_text", lambda pid: "0::/system.slice/webmin.service\n"):
+            self.assertEqual([f["target"]["exe"] for f in kcover.login_records(evs)], ["/tmp/.x/cron"])
+        with mock.patch.object(kcover, "_cgroup_text", lambda pid: "0::/system.slice/nginx.service\n"):
+            self.assertEqual([f["target"]["exe"] for f in kcover.login_records(evs)], ["/tmp/.x/cron", "/usr/bin/perl"])
 
     def test_without_its_syscall_and_already_gone_it_is_low(self):
         got = kcover.login_records([[login()]])

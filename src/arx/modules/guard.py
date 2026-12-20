@@ -2824,6 +2824,7 @@ def _vitals_tick() -> None:
     _quietly(lambda: logchain.flush_queued(response._incidents_path()), 0)
     _quietly(config.flush_overlays, 0)
     _quietly(vitals.check_disk, None)
+    _quietly(vitals.check_writes, None)   # M5: lo que no se pudo escribir por otra cosa que el disco lleno
     _quietly(vitals.check_state, None)
     _quietly(vitals.check_sensors, None)
     for rec in vitals.take_records():

@@ -89,6 +89,18 @@ def _reserve_fp(fp: str):
 
 
 ALREADY_BLOCKED_MED = frozenset({"auth_bruteforce", "port_scan"})
+BLOCK_LAG_S = 600   # lo que puede tardar en leerse una línea de antes del bloqueo (barrido de respaldo y diario)
+
+
+def _block_age(ip: str, now) -> float | None:
+    """Segundos desde el bloqueo más reciente de esa IP según el registro de bloqueos de Arx, o None."""
+    ages = []
+    for b in blocking._load_blocks():
+        rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+        t = _base._parse_dt(b.get("applied_at")) if rv.get("ip") == ip else None
+        if t is not None:
+            ages.append((now - t).total_seconds())
+    return min(ages) if ages else None
 
 
 def handle(finding: dict, enforce: bool = False, authorized: bool = False,
@@ -328,9 +340,18 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
         rv = outcome.get("revert") if isinstance(outcome.get("revert"), dict) else {}
         if rv.get("existing") and finding.get("kind") in ALREADY_BLOCKED_MED and outcome.get("sev") == "high":
             # H19 (campo rc3): el escaneo o la fuerza bruta de una IP que ya estaba bloqueada (unos 130 altos al día en
-            # el servidor de pruebas) no es una amenaza nueva: medio. Se apunta la gravedad del hallazgo
-            outcome["sev"], outcome["sev_found"] = "med", "high"
-            finding["sev"] = "med"   # y así lo ven el aviso, la consola y la IA que vienen detrás (guard)
+            # el servidor de pruebas) no es una amenaza nueva: medio. Se apunta la gravedad del hallazgo.
+            # M6 (revisión): la fuerza bruta solo si el bloqueo es reciente (lo leído puede ser de antes de él); si la
+            # IP sigue fallando mucho después, el bloqueo no cubre ese camino (un puerto de un contenedor, otro
+            # protocolo): alto, y se dice. Un escaneo se ve en paquetes ya descartados: siempre medio
+            age = _block_age(str(rv.get("ip") or (finding.get("target") or {}).get("ip") or ""), now)
+            if finding.get("kind") == "port_scan" or (age is not None and age <= BLOCK_LAG_S):
+                outcome["sev"], outcome["sev_found"] = "med", "high"
+                finding["sev"] = "med"   # y así lo ven el aviso, la consola y la IA que vienen detrás (guard)
+            else:
+                status += tr(" · it keeps failing although it was blocked: the block does not cover the way it "
+                             "comes in (a container's published port, another protocol)")
+                outcome["status"] = status
 
         changed = entry.get("status") != status
         entry["status"] = status

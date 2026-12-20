@@ -466,9 +466,30 @@ def disk_status() -> dict:
         d = dict(_disk)
     u = config.unwritable()
     ep = d.get("episode")
+    other = config.write_failures()
     return {"free": d["free"], "size": d["size"], "inodes_free": d["inodes_free"], "low": d["low"],
             "full": ep is not None or bool(u.get("paths")), "full_since": _iso(ep) if ep else None,
-            "write_failures": u.get("fails") or 0, "files_pending": len(u.get("paths") or {})}
+            "write_failures": u.get("fails") or 0, "files_pending": len(u.get("paths") or {}),
+            "write_failed": {os.path.basename(k): errno.errorcode.get(v.get("errno") or 0, "?")
+                             for k, v in sorted(other.items())[:10]},
+            "write_failed_since": _iso(min(float(v["since"]) for v in other.values())) if other else None}
+
+
+WRITE_FAIL_TELL_S = 3600
+
+
+def check_writes(now: float | None = None) -> None:
+    """M5 (revisión): lo que Arx no pudo escribir por algo que no es el disco lleno (un disco que da EIO, un fichero
+    con chattr +i): un aviso alto al empezar y cada hora mientras siga; lo que se escribe bien se olvida."""
+    now = time.time() if now is None else now
+    for path, e in sorted(config.write_failures().items()):
+        code = errno.errorcode.get(e.get("errno") or 0, "?")
+        _queue({"sev": "high", "kind": "state_write_failed", "item": path,
+                "detail": tr("Arx could not write {file} ({code}) since {at}: it keeps it in memory and tries again on "
+                             "every turn, but a restart would lose it", file=path, code=code, at=_iso(e.get("since"))),
+                "why": tr("a failing disk or a file someone made immutable stops Arx from keeping what it sees"),
+                "target": {"file": path, "errno": code, "fails": e.get("fails")},
+                "fp_key": f"state_write_failed|{path}|{code}|{int(now // WRITE_FAIL_TELL_S)}"})
 
 
 # ── estado corrupto (M8) ─────────────────────────────────────────────────────
@@ -653,6 +674,9 @@ def problems(v: dict | None) -> tuple[list[str], list[str]]:
         elif int(d.get("in_a_row", d.get("failing")) or 0):
             warn.append(tr("{name} failed last time ({error})", name=name, error=d.get("error")))
     disk = v.get("disk") or {}
+    if disk.get("write_failed"):
+        bad.append(tr("Arx could not write {files} since {at}", files=", ".join(
+            f"{k} ({c})" for k, c in sorted(disk["write_failed"].items())), at=disk.get("write_failed_since")))
     if disk.get("full"):
         bad.append(tr("Arx could not write its state since {at}", at=disk.get("full_since")))
     elif disk.get("low"):

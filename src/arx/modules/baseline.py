@@ -71,6 +71,33 @@ def _arx_own(cgroup_text: str | None) -> bool:
     return bool(_base._OWN_CGROUP_RE.match(cg))
 
 
+def _service_cgroup(cgroup_text: str | None) -> bool:
+    """¿Es ese /proc/<pid>/cgroup el del servicio del guardián (system.slice/arx.service)?"""
+    line = next((ln for ln in (cgroup_text or "").splitlines() if ln.startswith("0::")), None)
+    if line is None:
+        return False
+    from arx.modules import containers
+    cg, own = line[3:].strip().strip("/"), containers.own_root()
+    if own and cg.startswith(own + "/"):
+        cg = cg[len(own) + 1:]
+    return cg == "system.slice/arx.service" or cg.startswith("system.slice/arx.service/")
+
+
+def _launched_by_arx(pid: int) -> bool:
+    """M4 (revisión): fuera de la muestra solo lo que lanzó Arx: un proceso de sus cgroups (el servicio o el slice de
+    mantenimiento) cuyo padre es el guardián (su cgroup de servicio). Lo que root meta en arx-maintenance.slice con su
+    propio systemd-run tiene otro padre: cuenta como cualquier otro."""
+    from arx.modules import proctable
+    if not _arx_own(proctable.cgroup_text(pid)):
+        return False
+    st = proctable.stat_fields(pid)
+    try:
+        ppid = int(st[1]) if st else 0
+    except (ValueError, IndexError):
+        return False
+    return ppid > 1 and _service_cgroup(proctable.cgroup_text(ppid))
+
+
 def _executables() -> list[str]:
     """Rutas de los binarios en ejecución. Linux: /proc/<pid>/exe (no falsificable por
     nombre). Sin /proc (macOS/dev): `ps -axo comm=`, que allí ya da la ruta. Lo que corre dentro de un contenedor no:
@@ -89,7 +116,7 @@ def _executables() -> list[str]:
         for pid in pids:
             if pid in boxed:
                 continue
-            if live and _arx_own(proctable.cgroup_text(pid)):
+            if live and _launched_by_arx(pid):
                 continue   # H16 (campo rc3): lo que lanza Arx (sus scopes de mantenimiento: systemd-run) no es del sistema
             if live:
                 exe = proctable.exe_link(pid)
