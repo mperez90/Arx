@@ -764,8 +764,13 @@ check "D10n: /var/lib/arx, montaje de red (quiere network-online.target)" \
 check "D10n: al arrancar, montado, sin ciclos de orden y con el gate, el vigía y el guardián en marcha" \
   vsh "mountpoint -q /var/lib/arx && ! journalctl -b _PID=1 --no-pager -q | grep -qi 'ordering cycle' && \
        systemctl is-active -q arx-gate arx-dnsearly arx"
-check "D10n: el vigía, que arranca antes que la red, espera a los directorios del gate y vuelve a arrancar para verlos" \
-  within 60 vsh "journalctl -b -u arx-dnsearly --no-pager -q | grep -q 'the mount of its directory arrived after it started'"
+# el vigía arranca antes que la red (y que el montaje): hasta que el gate publica sus directorios, nada en el disco raíz
+boot_root_clean() { vsh "mkdir -p /mnt/arxlab-b0 && mount --bind / /mnt/arxlab-b0 && \
+  n=\$(find /mnt/arxlab-b0/var/lib/arx -newermt @\$(( \$(date +%s) - \$(cut -d. -f1 /proc/uptime) )) | wc -l); \
+  umount /mnt/arxlab-b0; [ \"\$n\" = 0 ]"; }
+check "D10n: el vigía, que arranca antes que la red, no escribe nada en el disco raíz bajo /var/lib/arx" boot_root_clean
+check "D10n: y escribe en el montaje en cuanto el gate publica sus directorios" \
+  within 120 vsh "test \$(stat -c %Y /var/lib/arx/dns_early.json) -gt \$(( \$(date +%s) - \$(cut -d. -f1 /proc/uptime) ))"
 check "D10n: y nadie lo toma por otro sistema de ficheros montado encima" \
   vsh "! grep self_place_covered /var/lib/arx/gate_events.jsonl | grep -q /var/lib/arx"
 latecancel d10n umount.target 90
