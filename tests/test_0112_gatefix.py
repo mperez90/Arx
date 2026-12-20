@@ -348,6 +348,13 @@ class ServiceOrder(unittest.TestCase):
         self.assertLess(calls.index("READY=1"), calls.index("loop_once"))
         self.assertEqual(calls[calls.index("loop_once") + 2], "release")   # tras la vuelta (bpf_poll), lo primero
 
+    def test_the_writer_is_done_when_the_service_returns(self):
+        """El escritor esperaba hasta un minuto a despertar y escribía después: en la suite, en el directorio de estado
+        de otra prueba (la CI dejó su temporal a medio borrar); en el servicio, con el proceso ya saliendo."""
+        import threading
+        self.run_service()
+        self.assertEqual([t.name for t in threading.enumerate() if t.name == "arx-gate-writer" and t.is_alive()], [])
+
     def test_a_failure_while_starting_still_releases(self):
         calls = self.run_service(keeper_fails=True)
         self.assertIn("release", calls)

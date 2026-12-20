@@ -103,6 +103,7 @@ RELEASE_BUDGET_S = 2.0         # …y lo que puede tardar en soltarlos; si no, e
 BRAKE_IDLE_S = 60.0           # rc12: sin nada frenado, el repaso completo del freno, una vez por minuto
 POLL_MS = 2000                 # los eventos despiertan al instante; esto solo marca el paso del vigía de systemd
 WATCHDOG_PING_S = 2.0          # WatchdogSec=10s: cinco avisos de margen
+WRITER_STOP_S = 5.0            # al parar: lo que se espera al escritor (lo último que tenía en cola, a disco)
 REMARK_EVERY_S = 15            # ¿cambió la configuración? (por su fecha, sin leerla si no cambió)
 REMARK_FILES_S = 120           # ficheros sensibles reescritos (otro inodo) y zonas nuevas: un repaso cada 2 min
 MAX_DIR_MARKS = 4000           # directorios de /tmp y /var/tmp marcados uno a uno
@@ -2141,6 +2142,7 @@ def run_service(cfg: dict | None = None) -> int:
         _sd_notify("READY=1")
         return 0
     keeper = None
+    writer_thread: list = []
     # gatefix: desde aquí, cualquier salida (un error al arrancar incluido) suelta los grupos en orden (finally)
     try:
         g.root = provenance.system_root()
@@ -2203,7 +2205,8 @@ def run_service(cfg: dict | None = None) -> int:
                     last_status = time.time()
 
         threading.Thread(target=watchdog, name="arx-gate-watchdog", daemon=True).start()
-        threading.Thread(target=writer, name="arx-gate-writer", daemon=True).start()
+        writer_thread.append(threading.Thread(target=writer, name="arx-gate-writer", daemon=True))
+        writer_thread[0].start()
         _stop_on_signals(g)
         # gatefix: las marcas de PERMISO, lo último antes del bucle. Hasta aquí nadie espera al gate (arrancar el
         # backend, el freno y la autoprotección lleva su tiempo); desde aquí, cada apertura retenida tiene quien la
@@ -2302,6 +2305,11 @@ def run_service(cfg: dict | None = None) -> int:
             brake.close()
         if keeper is not None:
             keeper.close()
+        # el escritor, despierto ya y esperado: lo suyo se escribe ahora, en vida del gate, y no hasta un minuto
+        # después (cuando el proceso ya salió, o en el directorio de estado de otro)
+        g.written.set()
+        if writer_thread:
+            writer_thread[0].join(WRITER_STOP_S)
         _append_events(_kernel_paths(list(g.queue)))
         _save_status(g)
     return 0

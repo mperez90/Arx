@@ -56,6 +56,20 @@ def _first_writable(candidates: list[Path], private: bool) -> Path:
 # un 25 % de la CPU del barrido (Path.home() bajo systemd, sin HOME, consulta la base de usuarios cada vez), más un
 # mkdir y un chmod. Se vuelve a resolver si cambia la variable o si el directorio ya no existe.
 _dirs: dict[tuple, Path] = {}
+# Los directorios de ARX_STATE_DIR / ARX_CONFIG_DIR que este proceso ya usó. Si después desaparecen CON la carpeta de
+# encima, alguien quitó todo el árbol (una desinstalación, el temporal de una prueba que acabó): lo que llegue tarde
+# (un hilo, lo que se guarda al salir) no lo vuelve a crear entero. Solo se rehace el último tramo, como siempre que
+# se borra el directorio mismo. Aparte de `_dirs`, que se puede vaciar para volver a resolver.
+_used_env_dirs: set[str] = set()
+
+
+def _env_dir(env: str) -> Path:
+    p = Path(env)
+    if str(p) in _used_env_dirs and not p.parent.is_dir():
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(p.parent))
+    p = _first_writable([p], True)
+    _used_env_dirs.add(str(p))
+    return p
 
 
 def _resolved(kind: str, env_name: str, system: str, home_tail: tuple) -> Path:
@@ -65,7 +79,7 @@ def _resolved(kind: str, env_name: str, system: str, home_tail: tuple) -> Path:
     if hit is not None and hit.is_dir():
         return hit
     if env:
-        p = _first_writable([Path(env)], True)
+        p = _env_dir(env)
     else:
         try:  # el del sistema primero: Path.home() solo si no se puede
             p = _first_writable([Path(system)], True)
