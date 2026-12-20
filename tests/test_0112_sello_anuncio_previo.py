@@ -224,11 +224,13 @@ class TheGateIsKnownBeforeConnecting(unittest.TestCase):
     y una comprobación lenta por systemd ya no la deja fuera de plazo."""
 
     def test_asked_before_connecting(self):
+        import shutil
         import socket
         import tempfile
         order = []
-        sock = os.path.join(tempfile.mkdtemp(), "gate.sock")
-        self.addCleanup(lambda: os.path.exists(sock) and os.unlink(sock))
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        sock = os.path.join(d, "gate.sock")
         open(sock, "w").close()
 
         class _Sock:
