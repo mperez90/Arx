@@ -21,6 +21,8 @@ su módulo; la misma prueba lleva la lista cerrada de esos sitios.
 from __future__ import annotations
 
 import os
+import re
+import stat
 import subprocess
 
 
@@ -64,11 +66,58 @@ SYSTEMD_CONF = ("/etc/systemd/system.conf", "/run/systemd/system.conf.d", "/etc/
                 "/usr/lib/systemd/system.conf.d")
 
 
-def _kv(path: str) -> dict:
-    """KEY=valor de un fichero como /etc/environment o /etc/default/locale (comillas fuera, sin «export»)."""
-    out: dict[str, str] = {}
+def _root_owned(st) -> bool:
+    return st.st_uid == 0
+
+
+def _open_trusted(path: str):
+    """El fichero abierto (texto) si es un fichero normal de root que nadie más puede escribir; si no, None. Solo de un
+    fichero así se toma el proxy o el idioma del sistema (lo de otro dueño o con escritura de grupo u otros se ignora:
+    doctor lo dice, untrusted_env_files). B2 (rev-sudopath3): sin seguir enlaces (O_NOFOLLOW) y comprobado sobre el
+    mismo descriptor que después se lee: nadie lo cambia entre mirar y leer."""
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or not _root_owned(st) or st.st_mode & 0o022:
+            os.close(fd)
+            return None
+        return os.fdopen(fd, encoding="utf-8", errors="replace")
+    except OSError:
+        os.close(fd)
+        return None
+
+
+def _trusted(path: str) -> bool:
+    """¿Es de root y nadie más puede escribirlo (y no es un enlace)? Ver _open_trusted."""
+    f = _open_trusted(path)
+    if f is None:
+        return False
+    f.close()
+    return True
+
+
+def untrusted_env_files() -> list[str]:
+    """Los ficheros de donde Arx tomaría el proxy o el idioma del sistema y que ignora (no son de root, o el grupo u
+    otros pueden escribirlos)."""
+    out = []
+    for path in (ENVIRONMENT_FILE, *LOCALE_FILES, *_systemd_conf_files()):
+        if os.path.isfile(path) and not _trusted(path):
+            out.append(path)
+    return out
+
+
+def _kv(path: str) -> dict:
+    """KEY=valor de un fichero como /etc/environment o /etc/default/locale (comillas fuera, sin «export»); nada si no
+    es de fiar (_trusted)."""
+    out: dict[str, str] = {}
+    f = _open_trusted(path)
+    if f is None:
+        return out
+    try:
+        with f:
             for line in f:
                 line = line.strip()
                 if not line or line.startswith("#"):
@@ -86,9 +135,7 @@ def _kv(path: str) -> dict:
     return out
 
 
-def _systemd_default_environment() -> dict:
-    """Lo de DefaultEnvironment= de systemd (system.conf y sus .d), en el orden en que systemd lo lee."""
-    import shlex
+def _systemd_conf_files() -> list[str]:
     files = []
     for p in SYSTEMD_CONF:
         if os.path.isdir(p):
@@ -98,10 +145,20 @@ def _systemd_default_environment() -> dict:
                 pass
         elif os.path.isfile(p):
             files.append(p)
+    return files
+
+
+def _systemd_default_environment() -> dict:
+    """Lo de DefaultEnvironment= de systemd (system.conf y sus .d), en el orden en que systemd lo lee; de cada fichero,
+    solo si es de fiar (_trusted)."""
+    import shlex
     out: dict[str, str] = {}
-    for path in files:
+    for path in _systemd_conf_files():
+        f = _open_trusted(path)
+        if f is None:
+            continue
         try:
-            with open(path, encoding="utf-8", errors="replace") as f:
+            with f:
                 text = f.read()
         except OSError:
             continue
@@ -144,11 +201,155 @@ def query_env(**extra) -> dict:
     return {"PATH": SYSTEM_PATH, "LC_ALL": "C", **system_proxy(), **extra}
 
 
+USR_LOCAL = ("/usr/local", "/usr/local/sbin", "/usr/local/bin")
+USR_LOCAL_ENTRIES_MAX = 4000   # lo que se mira de dentro de /usr/local/{s,}bin (un lstat por entrada)
+NSSWITCH = "/etc/nsswitch.conf"
+GROUP_FILE, GSHADOW_FILE, PAM_GROUP_CONF = "/etc/group", "/etc/gshadow", "/etc/security/group.conf"
+_LOCAL_NSS = ("files", "compat", "systemd", "altfiles")
+
+
+def _read_lines(path: str) -> list[str] | None:
+    """Las líneas de un fichero; [] si no está; None si está y no se puede leer."""
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read().splitlines()
+    except FileNotFoundError:
+        return []
+    except OSError:
+        return None
+
+
+def _group_list_complete(name: str) -> bool:
+    """Q2 (rev-sudopath3): ¿se sabe quién está en este grupo? Solo si la base «group» de NSS es local (sin LDAP, sssd
+    ni NIS, que no enumeran), el grupo está en /etc/group, nadie entra en él con newgrp (sin contraseña de grupo en
+    /etc/gshadow) y pam_group no lo da al entrar (/etc/security/group.conf). Lo que no se pueda leer cuenta como que
+    no se sabe."""
+    nss = _read_lines(NSSWITCH)
+    if nss is None:
+        return False
+    line = next((ln.split("#", 1)[0] for ln in nss if ln.split("#", 1)[0].strip().startswith("group:")), "")
+    sources = re.sub(r"\[[^\]]*\]", " ", line.split(":", 1)[1] if ":" in line else "").split() or ["files"]
+    if any(s not in _LOCAL_NSS for s in sources):
+        return False
+    groups = _read_lines(GROUP_FILE)
+    if not groups:
+        return False
+    if "compat" in sources and any(ln.startswith(("+", "-")) for ln in groups):
+        return False                       # compat con «+»: entradas de NIS
+    entry = next((ln.split(":") for ln in groups if ln.split(":", 1)[0] == name), None)
+    if entry is None:
+        return False
+    shadow = _read_lines(GSHADOW_FILE)
+    if shadow is None:
+        return False
+    sh = next((ln.split(":") for ln in shadow if ln.split(":", 1)[0] == name), None)
+    pw = sh[1] if sh and len(sh) > 1 else (entry[1] if len(entry) > 1 and entry[1] != "x" else "")
+    if pw and not pw.startswith(("!", "*")):
+        return False                       # con contraseña de grupo: newgrp deja entrar a quien la sepa
+    pam = _read_lines(PAM_GROUP_CONF)
+    if pam is None:
+        return False
+    for ln in pam:
+        ln = ln.split("#", 1)[0].strip()
+        if ln and name in re.split(r"[\s,]+", ln.rsplit(";", 1)[-1].strip()):
+            return False                   # pam_group lo da al entrar
+    return True
+
+
+def _group_members(gid: int) -> tuple[str, set]:
+    """(nombre, miembros que no son root) de un grupo; {"?"} si no se puede saber que no tiene a nadie (Q2)."""
+    import grp
+    import pwd
+    try:
+        g = grp.getgrgid(gid)
+        members = set(g.gr_mem) | {p.pw_name for p in pwd.getpwall() if p.pw_gid == gid}
+        name = g.gr_name
+    except (KeyError, OSError):
+        return str(gid), {"?"}
+    members.discard("root")
+    if not members and not _group_list_complete(name):
+        members = {"?"}
+    return name, members
+
+
+def mode_writers(path: str, st) -> list[str]:
+    """Quién que no sea root puede escribir algo con ese stat: «path: uid N», «path: o+w», «path: g+w grupo (…)»."""
+    out = []
+    if st.st_uid != 0:
+        out.append(f"{path}: uid {st.st_uid}")
+    if st.st_mode & 0o002:
+        out.append(f"{path}: o+w")
+    if st.st_mode & 0o020:
+        name, members = _group_members(st.st_gid)
+        if members:
+            out.append(f"{path}: g+w {name} ({', '.join(sorted(members)[:5])})")
+    return out
+
+
+def chain_writers(path: str, label: str | None = None) -> list[str]:
+    """mode_writers de `path` y de cada carpeta de encima, hasta /: quien pueda escribir en una de ellas puede cambiarlo
+    de sitio y poner otro en su lugar."""
+    out, cur = [], os.path.abspath(path)
+    while True:
+        try:
+            out += mode_writers(cur if label is None else f"{label} ({cur})", os.lstat(cur))
+        except OSError:
+            pass
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return out
+        cur = parent
+
+
+def usr_local_writers() -> list[str]:
+    """Quién que no sea root puede escribir en /usr/local, /usr/local/sbin o /usr/local/bin («dueño uid 1000», «grupo
+    staff (ana)», «otros»), o en lo que hay dentro de las dos últimas (B3, rev-sudopath3: un fichero, o adónde lleva un
+    enlace, con sus carpetas): con alguno, el gestor de paquetes no los lleva en su PATH (un programa de ahí lo
+    ejecutaría un script de mantenedor como root). Un grupo con escritura solo no cuenta si se sabe que no tiene a nadie
+    (Q2: _group_list_complete)."""
+    out = []
+    for d in USR_LOCAL:
+        try:
+            st = os.stat(d)
+        except OSError:
+            continue
+        out += mode_writers(d, st)
+    seen = 0
+    for d in USR_LOCAL[1:]:
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for n in names:
+            seen += 1
+            if seen > USR_LOCAL_ENTRIES_MAX:
+                return out + [f"{d}: more than {USR_LOCAL_ENTRIES_MAX} entries (not all looked at)"]
+            p = os.path.join(d, n)
+            try:
+                lst = os.lstat(p)
+            except OSError:
+                continue
+            if stat.S_ISLNK(lst.st_mode):
+                target = os.path.realpath(p)
+                if not target.startswith(tuple(x + "/" for x in USR_LOCAL[1:])):
+                    out += chain_writers(target, label=f"{p} →")
+                else:
+                    try:
+                        out += mode_writers(f"{p} → {target}", os.lstat(target))
+                    except OSError:
+                        pass
+            else:
+                out += mode_writers(p, lst)
+    return out
+
+
 def admin_env(**extra) -> dict:
     """Para lo que cambia el sistema (apt-get, dpkg, dnf, update-grub, grubby), como lo lanzaría la distribución:
-    PKG_PATH (sus scripts y ganchos encuentran lo de /usr/local), el idioma del sistema, el proxy del sistema y sin
-    preguntas (DEBIAN_FRONTEND, NEEDRESTART_MODE=l: needrestart solo lista; quien quiere reiniciar lo pide)."""
-    return {"PATH": PKG_PATH, **system_locale(), **system_proxy(), "DEBIAN_FRONTEND": "noninteractive",
+    PKG_PATH (sus scripts y ganchos encuentran lo de /usr/local) si solo root puede escribir en /usr/local (si no, las
+    carpetas del sistema, y doctor lo dice), el idioma del sistema, el proxy del sistema y sin preguntas
+    (DEBIAN_FRONTEND, NEEDRESTART_MODE=l: needrestart solo lista; quien quiere reiniciar lo pide)."""
+    path = SYSTEM_PATH if usr_local_writers() else PKG_PATH
+    return {"PATH": path, **system_locale(), **system_proxy(), "DEBIAN_FRONTEND": "noninteractive",
             "NEEDRESTART_MODE": "l", **extra}
 
 

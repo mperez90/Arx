@@ -2973,7 +2973,8 @@ sensitive-file watchers, auditd and its rules, the isolation of helpers, the bas
 was not changed, the model, the alert channels, the improvement program, SELinux and AppArmor (`mac`: the
 mode, any domain made permissive, how many profiles enforce, and whether the policy denied Arx anything) and
 the host (clock, disk, nftables, cgroup v2, and each program Arx uses that is only outside the system folders,
-such as a docker from snap or a zfs built by hand, with what Arx does not do because of it), and that the key of Arx's repository on this server is the one of this
+such as a docker from snap or a zfs built by hand, with what Arx does not do because of it; a file the system proxy
+or language would come from that is not only root's; and whether only root can write in /usr/local), and that the key of Arx's repository on this server is the one of this
 version (`repo_keys`). Each problem comes with the one command that fixes it. Exit code: 0 everything
 ok, 1 warnings, 2 failures, so it can run from cron or a monitor.
 

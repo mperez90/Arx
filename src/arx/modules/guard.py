@@ -1494,16 +1494,19 @@ def _vulns_tick() -> list[dict]:
     from arx.modules import maintenance, vulns
     cfg = config.load_config()
     if vulns.settings(cfg)["enabled"] and vulns.due() and not _vulns_running.is_set() and sensors._is_root():
+        from arx.modules import service
         exe = runcmd.tool("arx")
-        if exe:
+        base = [exe] if exe else service.arx_command()   # con pip, arx vive en /usr/local/bin: el módulo de Arx
+        if base:
             _vulns_running.set()
 
             def go():
                 try:
-                    argv = [exe, "vulns", "update"]
+                    argv = [*base, "vulns", "update"]
                     launch, _scope = maintenance._scope_launch(argv, "/", None) if maintenance._in_arx_service() \
                         else (argv, None)
-                    runcmd.run(launch, env=maintenance._launcher_env(), capture_output=True, timeout=3600)
+                    # Q1 (rev-sudopath3): desde /, como el servicio; nunca el directorio de quien lanzó el guardián
+                    runcmd.run(launch, env=maintenance._launcher_env(), capture_output=True, timeout=3600, cwd="/")
                 except Exception as _err:  # noqa: BLE001 - mañana otra vez
                     vitals.swallowed("guard._vulns_tick.go", _err)
                     pass

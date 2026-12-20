@@ -149,7 +149,7 @@ class LabSystemd_UninstallingKeepsThePermit(unittest.TestCase):
                 mock.patch.object(profile, "release_all", lambda: None), \
                 mock.patch.object(response, "release_all_confinements", lambda: 0), \
                 mock.patch.object(upgrade_permit, "_gate_permit", lambda what, to=None: (True, permit)), \
-                mock.patch.object(service.shutil, "which", lambda c: None), mock.patch.object(runcmd, "tool", lambda c: None), mock.patch("sys.stdout"):
+                mock.patch.object(runcmd, "tool", lambda c: None), mock.patch("sys.stdout"):
             service.uninstall()
         return calls
 

@@ -13,7 +13,6 @@ import hashlib
 import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -73,7 +72,50 @@ def _default_exec() -> str:
         # ni sitecustomize del sistema. Arx solo usa la biblioteca estándar (el arsenal, si está, solo añade órdenes
         # a la CLI, que no corre con -S)
         return f"{sys.executable or '/usr/bin/python3'} -I -S {argv0}"
-    return shutil.which("arx") or f"{sys.executable} -m arx.cli"
+    return " ".join(arx_command())
+
+
+def arx_command() -> list[str]:
+    """Cómo se lanza Arx a sí mismo como root sin el PATH del proceso: el .pyz con el intérprete que corre ahora, el
+    arx de las carpetas del sistema, o (una instalación con pip, con arx en /usr/local/bin) el módulo con ese mismo
+    intérprete. Q1 (rev-sudopath3): el módulo con -I, como el .pyz: `python -m` pone el directorio actual delante en
+    la ruta de módulos y sudo lo conserva (con un cd a un sitio con su propio arx/cli.py, la orden que permite la regla
+    de sudo ejecutaba ese código como root); -I deja site-packages, donde instala pip, y quita el directorio actual, el
+    site del usuario y las variables PYTHON*."""
+    argv0 = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else ""
+    if argv0.endswith(".pyz"):
+        return [sys.executable or "/usr/bin/python3", "-I", "-S", argv0]
+    exe = runcmd.tool("arx")
+    return [exe] if exe else [sys.executable or "/usr/bin/python3", "-I", "-m", "arx.cli"]
+
+
+INSTALL_ENTRIES_MAX = 20000   # lo que se mira del árbol del paquete de Arx (un lstat por entrada)
+
+
+def install_writers(argv: list[str] | None = None, pkg: str | None = None) -> list[str]:
+    """B1 (rev-sudopath3): con una instalación con pip (arx_command lanza el módulo), quién que no sea root puede
+    escribir el intérprete o el paquete de Arx, lo que hay dentro o una carpeta de encima (un venv de otro usuario,
+    /usr/local/lib/python3.X/dist-packages de root:staff 2775 en Debian): esa persona sería root por la regla de sudo de
+    `arx remote` y el ExecStart. Vacío si no es una instalación con pip o si solo root puede."""
+    argv = arx_command() if argv is None else argv
+    if argv[1:3] != ["-I", "-m"]:
+        return []
+    if pkg is None:
+        import arx
+        pkg = os.path.dirname(os.path.realpath(arx.__file__))
+    out = runcmd.chain_writers(os.path.realpath(argv[0])) + runcmd.chain_writers(pkg)
+    seen = 0
+    for top, dirs, files in os.walk(pkg):   # __pycache__ también: lo que el intérprete carga en lugar del .py
+        for n in dirs + files:
+            seen += 1
+            if seen > INSTALL_ENTRIES_MAX:
+                return list(dict.fromkeys(out + [f"{pkg}: more than {INSTALL_ENTRIES_MAX} entries (not all looked at)"]))
+            p = os.path.join(top, n)
+            try:
+                out += runcmd.mode_writers(p, os.lstat(p))
+            except OSError:
+                continue
+    return list(dict.fromkeys(out))
 
 
 # Verificación de c0dbcc0 (media): lo que meterían código en Arx desde el entorno que systemd pasa a sus servicios

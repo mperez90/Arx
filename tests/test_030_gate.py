@@ -406,7 +406,7 @@ class Unit(unittest.TestCase):
                 mock.patch.object(maintenance, "stop_all", lambda: None), \
                 mock.patch.object(profile, "release_all", lambda: None), \
                 mock.patch.object(response, "release_all_confinements", lambda: 0), \
-                mock.patch.object(service.shutil, "which", lambda c: None), mock.patch.object(runcmd, "tool", lambda c: None), mock.patch("sys.stdout"):
+                mock.patch.object(runcmd, "tool", lambda c: None), mock.patch("sys.stdout"):
             service.uninstall()
         self.assertIn(["systemctl", "disable", "--now", "arx-gate"], calls)
 

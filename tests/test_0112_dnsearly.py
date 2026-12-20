@@ -582,7 +582,7 @@ class Unit(unittest.TestCase):
                 mock.patch.object(service, "_units", lambda: ()), \
                 mock.patch.object(service, "DNSEARLY_UNIT_PATH", os.path.join(d, "u")), \
                 mock.patch.object(service.maintenance, "stop_all", lambda: None), \
-                mock.patch.object(service.shutil, "which", lambda c: None), mock.patch.object(runcmd, "tool", lambda c: None), \
+                mock.patch.object(runcmd, "tool", lambda c: None), \
                 mock.patch("sys.stdout"):
             from arx.modules import gate as g, profile, response, sensors
             with mock.patch.object(g, "UNIT_PATH", os.path.join(d, "g")), \
