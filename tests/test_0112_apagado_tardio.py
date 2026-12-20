@@ -1361,6 +1361,22 @@ class TheWatchWaitsForTheGatesDirectories(t._Clean):
         self.assertFalse(seen["resting"][0])
         self.assertTrue(seen["resting"][-1])
 
+    def test_before_each_write_it_looks_at_its_directory(self):
+        from arx.modules import dnsearly
+        path = os.path.join(self.d, "dns_early.json")
+        w = dnsearly.Watch(path=path, now=lambda: 1000.0)
+        self.addCleanup(config.disk_rest, False)
+        self.addCleanup(config._rest.update, held=None)
+        with mock.patch.object(config, "places_differ", lambda: ["/var/lib/arx"]), \
+                mock.patch.object(config, "places_away", lambda: ["/var/lib/arx"]):
+            self.assertFalse(w.persist(force=True))          # desmontado (p. ej. en un apagado): nada en su lugar
+        self.assertFalse(os.path.exists(path))
+        self.assertTrue(config.disk_resting())
+        config.disk_rest(False)
+        with mock.patch.object(config, "places_differ", lambda: []):
+            self.assertTrue(w.persist(force=True))
+        self.assertTrue(os.path.exists(path))
+
     def test_without_a_gate_it_waits_a_while_and_takes_its_own(self):
         from arx.modules import dnsearly
         n = int(dnsearly.GATE_WAIT_S / dnsearly.PENDING_EVERY_S) + 6

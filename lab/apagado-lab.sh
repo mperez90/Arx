@@ -780,6 +780,10 @@ net_ok() { set -- $LATE9; [ "${19:-}" = inactive ] && [ "${20:-}" = inactive ]; 
 check "D10n: sin arrastrar network-online.target ni local-fs.target" net_ok
 vsh "sed -i 's#^\(/srv/arxlab/arxlib.img /var/lib/arx ext4 \)loop,_netdev 0 0#\1loop 0 0#' /etc/fstab"
 limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1; within 180 running || true
+# ese apagado, con /var/lib/arx aún de red: se desmonta antes de que se pare el vigía (que no va después de él)
+root_since() { vsh "mkdir -p /mnt/arxlab-b1 && mount --bind / /mnt/arxlab-b1 && \
+  n=\$(find /mnt/arxlab-b1/var/lib/arx -newer /var/lib/arxlab-$1.start | wc -l); umount /mnt/arxlab-b1; [ \"\$n\" = 0 ]"; }
+check "D10n: y en el apagado con /var/lib/arx de red, nada en el disco raíz bajo él" root_since d10n
 latecancel d11 umount.target 200
 echo "  D11 (como D10, y el montaje no vuelve hasta que el lab lo devuelve): $LATE9"
 d11_ok() { set -- $LATE9; [ "$#" -ge 18 ] && [ "${18}" = 0 ] && [ "${2:-}" = desmontado ] && [ "${15:-}" = active ] && [ "${16:-x}" = 0 ] && \

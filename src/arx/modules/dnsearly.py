@@ -577,6 +577,11 @@ class Watch:
         if not (force or due):
             return False
         self.saved = now
+        # su directorio no va después de los montajes (ver unit_text): uno que se desmonta con el vigía en marcha (un
+        # montaje de red, en un apagado) se ve aquí, antes de escribir, y lo que queda en su lugar no se toca
+        if config.places_differ() and _away_now():
+            config.disk_rest(True)
+            return False
         try:
             config.write_json(self.path, self.snapshot())
         except (OSError, TypeError, ValueError):
