@@ -53,6 +53,7 @@ from __future__ import annotations
 
 import fnmatch
 import glob
+import hashlib
 import json
 import errno
 import os
@@ -1699,9 +1700,14 @@ def packaged_setuid(path: str, pkg: str | None = None) -> bool | None:
             for h in base.headers_listing(path):
                 for f in h.files():
                     if f.path == path and f.mode & stat.S_ISUID and f.digest:
-                        if rpmtrust.header_verified(h) is None:
+                        v = rpmtrust.header_verified(h)
+                        if v is None:
                             return None   # la base la escribe root: sin la firma de la cabecera comprobada, no prueba
-                        return rpmdb._digest(path, h.digest_algo()) == f.digest
+                        same = rpmdb._digest(path, h.digest_algo()) == f.digest
+                        if same and not _rpm_signer_official(v.primary):
+                            UNCHECKED_WHY[path] = "thirdparty"   # U2: firmada, pero no por la distribución
+                            return None
+                        return same
             return False
         if not pkg:
             return False
@@ -1712,6 +1718,12 @@ def packaged_setuid(path: str, pkg: str | None = None) -> bool | None:
         return _judge_claims(path, claims)
     except Exception:  # noqa: BLE001 - sin respuesta de la base: sin comprobar
         return None
+
+
+def _rpm_signer_official(fpr: str) -> bool:
+    from arx import archivekeys
+    from arx.modules import pkgseal
+    return _official_fpr(fpr, pkgseal.load(), archivekeys.host_distro())
 
 
 UNCHECKED_WHY: dict[str, str] = {}   # {ruta: por qué quedó sin comprobar} de este inventario (el texto de cada caso)
@@ -1742,18 +1754,31 @@ def _judge_claims(path: str, claims: list[tuple[str, str, str]]) -> bool | None:
             continue   # pkgseal no lo conoce
         ok = _sealed_ok(name, md5file)
         if ok is True:
-            return _md5_of(path) == want
+            official = _signer_official(name, store) if pkgseal is not None else None
+            if official is True:
+                return _md5_of(path) == want
+            # U2: verificado, pero no con una llave de la distribución (o sin apuntar con cuál): sin comprobar, nunca
+            # exento; y si el fichero no es el de su línea, escape como siempre
+            if _md5_of(path) == want:
+                why = why or ("thirdparty" if official is False else "unverified")
+            continue
         if ok is False:
             continue
         # sin comprobar solo si el fichero es el que dice su línea: si no, es otro fichero (escape, suid_forged)
         if _md5_of(path) != want:
             continue
+        relaundered = rec is not None and rec.get("lvl") == "local" and rec.get("prev")
         if not registered:
             why = why or "unsealed"      # nada sellado aún (antes de la primera pasada de pkgseal)
-        elif rec.get("ver") == st.get("version") and rec.get("lvl") not in ("pending",) and \
+        elif rec.get("ver") == st.get("version") and rec.get("lvl") not in ("pending",) and not relaundered and \
                 _manifest_matches(name, md5file):
-            why = why or "unverified"    # sellado al primer uso, aún sin verificar contra la firma
+            # sellado al primer uso, aún sin verificar contra la firma; o instalado antes de Arx en una versión que ya
+            # no sirve ningún índice firmado
+            why = why or ("retired" if rec.get("lvl") == "local" else "unverified")
         else:
+            # rev-013-f1g (lab de U1): una versión nueva que ningún índice firmado sirve («local» con la de antes
+            # apuntada) es lo que deja pkgseal tras una versión subida a mano: como si no hubiera pasado, solo la explica
+            # una transacción de verdad
             tx = _real_transaction(st, md5file)
             if tx == "verified":
                 return True              # su .deb, a mano y firmado, trae ese .md5sums: y el fichero cuadra
@@ -1786,15 +1811,21 @@ def _manifest_matches(name: str, md5file: str) -> bool:
 
 
 _tx_memo: dict = {}
+TX_MAX_S = 1800.0   # una transacción que dura más que esto ya no explica nada (U1): es escape
+TX_STATES = frozenset({"half-installed", "unpacked", "half-configured", "triggers-awaited", "triggers-pending"})
+DPKG_LOCK = "/var/lib/dpkg/lock-frontend"
 
 
-def _real_transaction(st: dict, md5file: str) -> str | None:
-    """¿Viene ese .md5sums de una transacción de paquetes de verdad? «writing»: un gestor de paquetes en marcha (por el
-    fichero que corre, como kguard.package_transaction) está escribiendo justo ese paquete (por sus descriptores
-    abiertos o por su línea de órdenes). «verified»: el .deb de esa versión, a mano (el depósito de Arx o la caché de
-    apt), es el que firma el repositorio y trae ese mismo manifiesto. None: ni lo uno ni lo otro (una versión del status
-    cambiada a mano)."""
-    if _package_manager_writing(st["name"]):
+def _real_transaction(st: dict, md5file: str, now: float | None = None) -> str | None:
+    """¿Viene ese .md5sums de una transacción de paquetes de verdad? «writing» (U1, rev-013-f1g), las tres cosas a la
+    vez: el paquete a medias en el status de dpkg (desempaquetado, a medio configurar…), un gestor de paquetes en marcha
+    (por el fichero que corre, como kguard.package_transaction) que lo tiene entre manos y el cerrojo de dpkg tomado por
+    él (o por quien lo lanzó), y todo eso desde hace menos de TX_MAX_S: por el arranque de ese proceso y por lo que Arx
+    recuerda de cuándo vio esa versión a medias. Un apt o un dpkg de verdad parados en una pregunta o en un FIFO no
+    cumplen la primera; uno que lleva horas, la última. «verified»: el .deb de esa versión, a mano (el depósito de Arx
+    o la caché de apt), es el que firma el repositorio y trae ese mismo manifiesto. None: ni lo uno ni lo otro (una
+    versión del status cambiada a mano)."""
+    if st.get("state") in TX_STATES and _package_manager_writing(st["name"]) and _tx_fresh(st, md5file, now):
         return "writing"
     try:
         from arx.modules import aptchain
@@ -1813,8 +1844,79 @@ def _real_transaction(st: dict, md5file: str) -> str | None:
         return None
 
 
+def _tx_fresh(st: dict, md5file: str, now: float | None = None) -> bool:
+    """¿Lleva esa versión a medias menos de TX_MAX_S, según lo que recuerda Arx? La primera vez que la ve se apunta
+    (users-tx.json, solo como root); un gestor de paquetes vuelto a lanzar no reinicia la cuenta."""
+    now = time.time() if now is None else now
+    try:
+        with open(md5file, "rb") as fh:
+            digest = hashlib.sha256(fh.read(4 << 20)).hexdigest()[:24]
+    except OSError:
+        return False
+    key = f"{st['name']}|{st['version']}|{digest}"
+    path = config.state_dir() / "users-tx.json"
+    seen = config.read_json(path, {}) or {}
+    seen = {k: v for k, v in seen.items() if isinstance(v, (int, float)) and now - v < 86400} \
+        if isinstance(seen, dict) else {}
+    first = seen.get(key)
+    if first is None:
+        first = seen[key] = now
+        if _is_root():
+            try:
+                config.write_json(path, seen)
+            except OSError:
+                return False   # sin poder apuntarlo, no hay plazo que contar: no explica nada
+    return now - first < TX_MAX_S
+
+
+def _lock_holders(proc: str = "/proc", lock: str | None = None) -> set[int]:
+    """Los procesos que tienen tomado el cerrojo de dpkg (/proc/locks, por su inodo; no los que esperan)."""
+    try:
+        ino = os.stat(lock or DPKG_LOCK).st_ino
+        text = _read(f"{proc}/locks", 1 << 20) or ""
+    except OSError:
+        return set()
+    out = set()
+    for line in text.splitlines():
+        parts = line.split()
+        if "->" in parts or len(parts) < 6:
+            continue   # «->»: espera el cerrojo, no lo tiene
+        try:
+            if int(parts[5].rsplit(":", 1)[1]) == ino and int(parts[4]) > 0:
+                out.add(int(parts[4]))
+        except (IndexError, ValueError):
+            continue
+    return out
+
+
+def _proc_age(pid: int, proc: str = "/proc") -> float | None:
+    """Segundos desde que arrancó el proceso (su starttime en /proc/<pid>/stat contra /proc/uptime)."""
+    try:
+        start = int((_read(f"{proc}/{pid}/stat") or "").rsplit(")", 1)[1].split()[19])
+        uptime = float((_read(f"{proc}/uptime") or "").split()[0])
+        return uptime - start / os.sysconf("SC_CLK_TCK")
+    except (IndexError, ValueError, OSError):
+        return None
+
+
+def _holder_of(pid: int, holders: set[int], proc: str = "/proc") -> int | None:
+    """El proceso que tiene el cerrojo: él mismo o uno de los que lo lanzaron (apt lo toma y dpkg trabaja debajo)."""
+    p = pid
+    for _ in range(8):
+        if p in holders:
+            return p
+        try:
+            p = int((_read(f"{proc}/{p}/stat") or "").rsplit(")", 1)[1].split()[1])
+        except (IndexError, ValueError):
+            return None
+        if p <= 1:
+            return None
+    return None
+
+
 def _package_manager_writing(name: str, proc: str = "/proc") -> bool:
-    """¿Hay un gestor de paquetes en marcha que tenga entre manos el paquete `name`? Sus ficheros de dpkg abiertos
+    """¿Hay un gestor de paquetes en marcha que tenga entre manos el paquete `name`, con el cerrojo de dpkg tomado (él
+    o quien lo lanzó) y desde hace menos de TX_MAX_S? Lo tiene entre manos: sus ficheros de dpkg abiertos
     (/var/lib/dpkg/info/<paquete>.*), su .deb abierto o nombrado en su línea de órdenes, o el paquete por su nombre."""
     if ("writing", name) in _tx_memo:
         return _tx_memo[("writing", name)]
@@ -1824,8 +1926,13 @@ def _package_manager_writing(name: str, proc: str = "/proc") -> bool:
         pids = [int(n) for n in os.listdir(proc) if n.isdigit()]
     except Exception:  # noqa: BLE001
         pids, kguard = [], None
+    holders = _lock_holders(proc) if pids else set()
     info = (f"/var/lib/dpkg/info/{name}.", f"/var/lib/dpkg/info/{name}:")
     for pid in pids:
+        holder = _holder_of(pid, holders, proc) if holders else None
+        age = _proc_age(holder, proc) if holder else None
+        if age is None or age >= TX_MAX_S:
+            continue   # sin el cerrojo de dpkg, o con él desde hace demasiado: no es una transacción que explique nada
         try:
             if not kguard.package_transaction(pid, proc=proc, depth=1):
                 continue
@@ -1895,9 +2002,8 @@ def verify_claim_now(path: str, pkg: str | None) -> bool | None:
 VERIFY_NOW_S = 25.0             # todo lo que se juzga al momento en un informe (descargas incluidas)
 VERIFY_NOW_BYTES = 64 << 20     # lo que se puede bajar para eso (unos .deb)
 _signed_memo: dict = {}         # {paquete: (nivel o None, porqué)}
-KEYRING_PACKAGES = ("debian-archive-keyring", "debian-ports-archive-keyring", "ubuntu-keyring",
-                    "ubuntu-cloud-keyring", "raspbian-archive-keyring", "devuan-keyring", "kali-archive-keyring")
-UNKNOWN_KEYS: list[str] = []    # llaveros de apt que no instaló un paquete de llaveros de la distribución (este informe)
+UNKNOWN_KEYS: dict[str, list[str]] = {}   # {huella: llaveros} de apt que no son de la distribución (este informe)
+ANCHOR_WHY: list = [None]       # «unknown_distro»: una distribución de la que Arx no trae las llaves de sus archivos
 
 
 def prime_signed_levels(names: list[str]) -> None:
@@ -1924,7 +2030,7 @@ def prime_signed_levels(names: list[str]) -> None:
     budget, offline = [0, VERIFY_NOW_BYTES], [False]
     for n, s in status.items():
         if s is None or not certs:
-            _signed_memo[n] = (None, "norepo")
+            _signed_memo[n] = (None, ANCHOR_WHY[0] or "norepo")
             continue
         left = deadline - time.monotonic()
         if left <= 0:
@@ -1953,45 +2059,89 @@ def prime_signed_levels(names: list[str]) -> None:
 
 
 def _anchor_certs_now() -> list:
-    """Las llaves con que se juzga al momento: las fijadas por pkgseal o, si aún no hay sello, solo las que instalan los
-    paquetes de llaveros de la distribución (debian-archive-keyring, ubuntu-keyring…), con la huella de su .md5sums o
-    de sus conffiles. Una llave de otro sitio (plantada antes de instalar Arx) no sirve para eximir: queda en
-    UNKNOWN_KEYS para que el informe la diga."""
+    """Las llaves con que se juzga al momento (U2, rev-013-f1g): solo las oficiales de los archivos de esta distribución,
+    que trae Arx dentro de su paquete firmado (archivekeys), y las que haya añadido después un paquete de llaves de la
+    distribución ya verificado (la rotación). Lo que guardan dpkg o rpm de los llaveros no cuenta: root lo reescribe
+    antes de instalar Arx. Con el sello, de las fijadas; sin él, de las del disco. Una llave de otro sitio (un
+    repositorio de terceros, o una plantada) no sirve para eximir un set-uid: queda en UNKNOWN_KEYS para que el informe
+    la diga. Una distribución de la que Arx no trae llaves: ninguna (ANCHOR_WHY, «sin comprobar» con su texto)."""
+    from arx import archivekeys
     from arx.modules import pkgseal
     store = pkgseal.load()
+    distro = archivekeys.host_distro()
+    ANCHOR_WHY[0] = None if distro else "unknown_distro"
     pinned = pkgseal.pinned_fprs(store)
+    disk = pkgseal.current_anchors()
     if pinned:
-        return pkgseal.anchor_certs(store, pinned)
-    good = _distro_keyring_files()
-    disk = {}
-    for fpr, files in pkgseal.current_anchors().items():
-        ok = [f for f in files if f in good]
-        if ok:
-            disk[fpr] = {"files": ok}
+        for fpr in sorted(pinned):
+            if not _official_fpr(fpr, store, distro):
+                UNKNOWN_KEYS.setdefault(fpr, list(disk.get(fpr) or (store.get("anchors") or {}).get(fpr, {})
+                                                  .get("files") or []))
+        good = {f for f in pinned if _official_fpr(f, store, distro)}
+        return pkgseal.anchor_certs(store, good) if good else []
+    ok = {}
+    for fpr, files in disk.items():
+        if archivekeys.official(fpr, distro):
+            ok[fpr] = {"files": files}
         else:
-            UNKNOWN_KEYS.extend(f for f in files if f not in UNKNOWN_KEYS)
-    return pkgseal.anchor_certs({"anchors": disk}, set(disk)) if disk else []
+            UNKNOWN_KEYS.setdefault(fpr, list(files))
+    return pkgseal.anchor_certs({"anchors": ok}, set(ok)) if ok else []
 
 
-def _distro_keyring_files() -> set[str]:
-    """Los llaveros que instaló un paquete de llaveros de la distribución, con la huella que guarda dpkg (su .md5sums,
-    o el md5 de sus conffiles en el status)."""
-    out = set()
-    for name in KEYRING_PACKAGES:
-        st = _status_of(name)
-        if st is None:
-            continue
-        for path, md5 in (st.get("conffiles") or {}).items():
-            if md5 and _md5_of(path) == md5:
-                out.add(path)
-        for md5file in _md5sums_of(name):
-            for line in _open_lines(md5file) or ():
-                digest, _sp, fname = line.partition("  ")
-                path = "/" + fname
-                if "/keyrings/" in path or "/trusted.gpg.d/" in path:
-                    if _md5_of(path) == digest.strip().lower():
-                        out.add(path)
+def _official_fpr(fpr: str | None, store: dict, distro: str | None) -> bool:
+    """¿Vale `fpr` como firmante de la distribución? Una de las oficiales de sus archivos (archivekeys) o una que fijó
+    pkgseal porque la trajo un paquete de llaves de la distribución ya verificado («package:<paquete>»)."""
+    from arx import archivekeys
+    if archivekeys.official(fpr, distro):
+        return True
+    how = str(((store.get("anchors") or {}).get(fpr or "") or {}).get("how") or "")
+    return how.startswith("package:") and archivekeys.keyring_package(how.split(":", 1)[1], distro)
+
+
+def _signer_official(name: str, store: dict) -> bool | None:
+    """¿Lo que pkgseal verificó del paquete `name` lo firmó la distribución? True/False; None si el registro no dice
+    quién (sellado antes de que pkgseal lo apuntara: se vuelve a verificar en sus pasadas)."""
+    from arx import archivekeys
+    from arx.modules import pkgseal
+    rec = pkgseal._record_for(store, name) or {}
+    signer = rec.get("signer")
+    if not signer:
+        return None
+    distro = archivekeys.host_distro()
+    if signer == "launchpad":   # la biblioteca de Launchpad por TLS: el ancla de Canonical
+        return distro == "ubuntu"
+    return _official_fpr(signer, store, distro)
+
+
+def unknown_keys_report() -> list[dict]:
+    """Las llaves de UNKNOWN_KEYS con los repositorios configurados cuyo índice firman (U3): una de un repositorio de
+    terceros (Docker, NodeSource…) es una nota; una que no firma ninguno, algo que mirar."""
+    if not UNKNOWN_KEYS:
+        return []
+    from arx.modules import aptchain
+    out = []
+    for fpr, files in sorted(UNKNOWN_KEYS.items()):
+        repos: list[str] = []
+        certs = []
+        for f in files:
+            certs += aptchain.keyring_certs(f, {fpr})
+        if certs:
+            for rp in aptchain.release_files()[:200]:
+                try:
+                    rel = aptchain.load_release(rp, certs)
+                except Exception:  # noqa: BLE001 - un índice raro no tapa a los demás
+                    rel = None
+                if rel is not None:
+                    repos.append(_repo_name(rel))
+        out.append({"fpr": fpr, "files": files, "repos": list(dict.fromkeys(repos))})
     return out
+
+
+def _repo_name(rel) -> str:
+    """Cómo se llama un repositorio para quien lo lee: su Origin y su Suite, o el nombre del índice."""
+    f = getattr(rel, "fields", {}) or {}
+    name = " ".join(x for x in (f.get("origin"), f.get("suite") or f.get("codename")) if x)
+    return printable(name or os.path.basename(getattr(rel, "path", "") or "").rsplit("_", 1)[0])[:80]
 
 
 def _signed_level(name: str) -> tuple[str | None, str | None]:
@@ -2033,8 +2183,14 @@ def unchecked_text(why: str, paths: str) -> str:
         return tr("the installed version of the package of these set-uid programs is no longer in its signed "
                   "repository: {paths}", paths=paths)
     if why == "norepo":
-        return tr("the package of these set-uid programs comes from a repository Arx cannot check against a "
-                  "signature: {paths}", paths=paths)
+        return tr("the package of these set-uid programs comes from a repository without a trusted signature: {paths}",
+                  paths=paths)
+    if why == "thirdparty":
+        return tr("the package of these set-uid programs is signed by a third-party repository, not by your "
+                  "distribution: {paths}", paths=paths)
+    if why == "unknown_distro":
+        return tr("these set-uid programs come from a distribution whose archive keys do not ship with Arx; they stay "
+                  "unchecked: {paths}", paths=paths)
     return tr("Arx has not sealed the packages of these set-uid programs yet (its first package pass comes shortly); "
               "arx report checks them now: {paths}", paths=paths)
 
@@ -2159,6 +2315,7 @@ def context(root: str = "", now: float | None = None, **given) -> dict:
     LONG_LINES.clear()
     _signed_memo.clear()   # lo juzgado al momento contra lo firmado vale para este inventario
     UNKNOWN_KEYS.clear()
+    ANCHOR_WHY[0] = None
     UNCHECKED_WHY.clear()
     _tx_memo.clear()
     ctx: dict = {"root": root, "now": now, "live": live, "notes": notes}
@@ -2409,9 +2566,10 @@ def host_index(ctx: dict) -> dict:
         else:   # dice ser un ayudante de un paquete y no es el fichero que el paquete instaló
             run.append({"kind": "suid_forged", "path": p, "st": st, "level": 4})
     ctx["unchecked_setuid"] = unchecked
-    ctx["unknown_keys"] = list(dict.fromkeys(UNKNOWN_KEYS)) if verify else []
+    ctx["unknown_keys"] = unknown_keys_report() if verify else []
     if unchecked and not ctx.get("verify_now"):   # en el informe va como algo que mirar (report.unchecked_items)
-        for why in ("nodpkg", "transaction", "unverified", "unsealed", "offline", "timeout", "retired", "norepo"):
+        for why in ("nodpkg", "transaction", "unverified", "unsealed", "offline", "timeout", "retired", "norepo",
+                    "thirdparty", "unknown_distro"):
             paths = ", ".join(p for p, _pkg, w in unchecked if w == why)
             if paths:
                 ctx.setdefault("notes", []).append(unchecked_text(why, paths))

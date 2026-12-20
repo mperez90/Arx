@@ -24,9 +24,11 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import archivekeys  # noqa: E402
 from arx.modules import users  # noqa: E402
 
 NOW = 1_800_000_000.0
+DEB = "04B54C3CDCA79751B16BC6B5225629DF75B188BD"   # Debian Archive Automatic Signing Key (13/trixie), de archivekeys
 ME, MYGID = os.getuid(), os.getgid()
 
 
@@ -54,9 +56,11 @@ FAKE_CAPS = {"systemctl": {"pager", "pagersecure"}, "apt": {"pager"}, "apt-get":
 def hermetic_admins(test):
     """admins.grant_is_root con su lógica de verdad, sin mirar el disco de quien corre la suite."""
     from arx.modules import admins, execcaps
+    test.real_distro = archivekeys.host_distro
     for patch in (mock.patch.object(admins, "_others_can_write", lambda path: False),
                   mock.patch.object(execcaps, "caps", lambda path, name=None: set(FAKE_CAPS.get(name, ()))),
-                  mock.patch.object(execcaps, "systemd_version", lambda: None)):
+                  mock.patch.object(execcaps, "systemd_version", lambda: None),
+                  mock.patch.object(archivekeys, "host_distro", lambda root="": "debian")):
         patch.start()
         test.addCleanup(patch.stop)
 
@@ -1279,7 +1283,7 @@ class Minor(Tree):
         # nada sellado todavía)
         status = {"name": "bubblewrap", "arch": "arm64", "version": "0.11.0-2", "conffiles": {}}
         with open(sums, "rb") as fh:
-            rec = {"ver": "0.11.0-2", "md5": pkgseal._digest(fh.read()), "lvl": "signed"}
+            rec = {"ver": "0.11.0-2", "md5": pkgseal._digest(fh.read()), "lvl": "signed", "signer": DEB}
         store = {"pkgs": {"bubblewrap:arm64": rec}} if sealed else {}
         for obj, name, value in ((aptchain, "DPKG_INFO", info), (pkgdb, "backend", lambda: "dpkg"),
                                  (pkgseal, "manifest_ok", lambda pkg, path=None: sealed.get(pkg)),
@@ -1377,10 +1381,19 @@ class Minor(Tree):
             patch = mock.patch.object(obj, name, value)
             patch.start()
             self.addCleanup(patch.stop)
-        with mock.patch.object(rpmtrust, "header_verified", lambda h: None):
-            self.assertIsNone(users.packaged_setuid(path, "util-linux"))       # sin la firma comprobada: no prueba
-        with mock.patch.object(rpmtrust, "header_verified", lambda h: object()):
-            self.assertIs(users.packaged_setuid(path, "util-linux"), True)
+        from types import SimpleNamespace
+        from arx.modules import pkgseal
+        red_hat = SimpleNamespace(primary="567E347AD0044ADE55BA8A5F199E2F91FD431D51")   # release key 2
+        with mock.patch.object(archivekeys, "host_distro", lambda root="": "rhel"), \
+                mock.patch.object(pkgseal, "load", lambda: {}):
+            with mock.patch.object(rpmtrust, "header_verified", lambda h: None):
+                self.assertIsNone(users.packaged_setuid(path, "util-linux"))   # sin la firma comprobada: no prueba
+            with mock.patch.object(rpmtrust, "header_verified", lambda h: red_hat):
+                self.assertIs(users.packaged_setuid(path, "util-linux"), True)
+            # U2: firmada y entera, pero por una llave que no es de la distribución (fijada, de un tercero): sin comprobar
+            with mock.patch.object(rpmtrust, "header_verified", lambda h: SimpleNamespace(primary="AB" * 20)):
+                self.assertIsNone(users.packaged_setuid(path, "util-linux"))
+                self.assertEqual(users.UNCHECKED_WHY[path], "thirdparty")
 
     def test_a_first_use_seal_not_yet_verified_is_not_enough(self):
         """Sellado al primer uso («tofu»), sin verificar aún contra la firma: un .md5sums editado antes de instalar Arx
@@ -1421,8 +1434,9 @@ class Minor(Tree):
                 mock.patch.object(pkgseal, "origin", lambda pkg: "signed"), \
                 mock.patch.object(pkgseal, "_status_for", lambda pkg: dict(status) if pkg.startswith("bubblewrap")
                                   or pkg == "mine" else None), \
-                mock.patch.object(pkgseal, "load", lambda: {"pkgs": {"bubblewrap": {"ver": "1"}, "bubblewrap:amd64":
-                                                                    {"ver": "1"}, "mine": {"ver": "1"}}}):
+                mock.patch.object(pkgseal, "load", lambda: {"pkgs": {
+                    "bubblewrap": {"ver": "1", "signer": DEB}, "bubblewrap:amd64": {"ver": "1", "signer": DEB},
+                    "mine": {"ver": "1", "signer": DEB}}}):
             self.assertTrue(users.packaged_setuid(bwrap, "bubblewrap"))
             self.assertTrue(users.packaged_setuid(bwrap, "bubblewrap:amd64"))
             users._claims_memo.clear()
@@ -1479,12 +1493,136 @@ class Rev013f1e(Tree):
         with mock.patch.object(users, "_package_manager_writing", lambda name, proc="/proc": False):
             self.assertIs(users.packaged_setuid(fake, "bubblewrap"), False)
         users._tx_memo.clear()
-        # V1: un gestor de paquetes escribiendo JUSTO ese paquete, y el fichero es el de su línea: sin comprobar
-        with mock.patch.object(users, "_package_manager_writing", lambda name, proc="/proc": name == "bubblewrap"):
+        writing = mock.patch.object(users, "_package_manager_writing", lambda name, proc="/proc": name == "bubblewrap")
+        # U1: un apt o un dpkg de verdad parados (en la pregunta, en un FIFO): el paquete sigue «installed» en el status
+        self.status["state"] = "installed"
+        with writing:
+            self.assertIs(users.packaged_setuid(fake, "bubblewrap"), False)
+        # V1: el paquete a medias, un gestor de paquetes escribiendo JUSTO ese paquete, y el fichero es el de su línea:
+        # sin comprobar
+        self.status["state"] = "unpacked"
+        root = mock.patch.object(users, "_is_root", lambda: True)   # lo que Arx recuerda, solo como root
+        root.start()
+        self.addCleanup(root.stop)
+        with writing:
             self.assertIsNone(users.packaged_setuid(fake, "bubblewrap"))
             self.assertEqual(users.UNCHECKED_WHY[fake], "transaction")
         with mock.patch.object(users, "_package_manager_writing", lambda name, proc="/proc": name == "otro"):
             self.assertIs(users.packaged_setuid(fake, "bubblewrap"), False)   # escribe otro paquete: no vale
+        # U1: Arx vio esa versión a medias hace más de TX_MAX_S (aunque el gestor se vuelva a lanzar): escape
+        tx = users.config.read_json(users.config.state_dir() / "users-tx.json", {})
+        self.assertEqual(len(tx), 1)
+        users.config.write_json(users.config.state_dir() / "users-tx.json",
+                                {k: time.time() - users.TX_MAX_S - 5 for k in tx})
+        with writing:
+            self.assertIs(users.packaged_setuid(fake, "bubblewrap"), False)
+
+    def test_u2_the_seal_exempts_only_what_the_distribution_signed(self):
+        """U2 con el sello: el registro de pkgseal dice con qué llave se verificó el paquete; solo eximen las de los
+        archivos de la distribución (o una que trajo después su paquete de llaves, ya verificado)."""
+        bwrap, _info = self.sealed_host({"bubblewrap": True})
+        rec = self.store["pkgs"]["bubblewrap:arm64"]
+        self.assertIs(users.packaged_setuid(bwrap, "bubblewrap"), True)          # Debian: exento
+        rec["signer"] = "D" * 40                                                 # un tercero fijado al primer uso
+        self.assertIsNone(users.packaged_setuid(bwrap, "bubblewrap"))
+        self.assertEqual(users.UNCHECKED_WHY[bwrap], "thirdparty")
+        self.assertIn("lo firma un repositorio de terceros", users.unchecked_text("thirdparty", "/x"))
+        self.store["anchors"] = {"D" * 40: {"how": "package:debian-archive-keyring"}}   # la rotación de Debian
+        self.assertIs(users.packaged_setuid(bwrap, "bubblewrap"), True)
+        rec.pop("signer")                                                        # sellado antes de apuntarlo
+        self.assertIsNone(users.packaged_setuid(bwrap, "bubblewrap"))
+        self.assertEqual(users.UNCHECKED_WHY[bwrap], "unverified")
+        rec["signer"] = "launchpad"                                              # Launchpad solo vale en Ubuntu
+        self.assertIsNone(users.packaged_setuid(bwrap, "bubblewrap"))
+        with mock.patch.object(archivekeys, "host_distro", lambda root="": "ubuntu"):
+            self.assertIs(users.packaged_setuid(bwrap, "bubblewrap"), True)
+        with open(bwrap, "w") as f:                                              # y otro fichero: escape, como siempre
+            f.write("#!/bin/sh -p")
+        rec["signer"] = "D" * 40
+        self.store.pop("anchors")
+        self.assertIs(users.packaged_setuid(bwrap, "bubblewrap"), False)
+
+    def test_u2_the_package_list_of_official_keys(self):
+        self.assertEqual(archivekeys.label(DEB), "Debian Archive Automatic Signing Key (13/trixie)")
+        for distro in ("debian", "ubuntu", "rhel", "rocky", "almalinux", "fedora", "amzn"):
+            self.assertTrue(archivekeys.OFFICIAL[distro], distro)
+            for fpr in archivekeys.OFFICIAL[distro]:
+                self.assertRegex(fpr, r"^([0-9A-F]{40}|[0-9A-F]{64})$")
+        osr = self.write("etc/os-release", 'NAME="Rocky Linux"\nID="rocky"\nID_LIKE="rhel centos fedora"\n')
+        with mock.patch.object(archivekeys, "host_distro", self.real_distro):   # la de verdad, sobre el árbol
+            self.assertEqual(archivekeys.host_distro(self.root), "rocky")
+            with open(osr, "w") as f:
+                f.write("ID=linuxmint\nID_LIKE=ubuntu\n")
+            self.assertIsNone(archivekeys.host_distro(self.root))             # no reconocida: sin comprobar
+
+    def test_a_raised_version_that_the_seal_marked_local_is_still_tampering(self):
+        """Lab de U1: tras una versión subida a mano, la pasada de pkgseal la deja «local» (ningún índice firmado la
+        sirve) con la de antes apuntada; eso no la blanquea: sin transacción de verdad, escape. Lo instalado antes de
+        Arx en una versión retirada (local, sin otra antes), sin comprobar con su texto."""
+        import hashlib
+        _bwrap, info = self.sealed_host({"bubblewrap": None})
+        fake = self.write("usr/local/bin/bwrap", "#!/bin/sh -p", 0o4755)
+        sums = os.path.join(info, "bubblewrap.md5sums")
+        with open(sums, "a") as f:
+            f.write(f"{hashlib.md5(b'#!/bin/sh -p').hexdigest()}  {fake.lstrip('/')}\n")
+        from arx.modules import pkgseal
+        with open(sums, "rb") as fh:
+            md5 = pkgseal._digest(fh.read())
+        self.status["version"] = "9.9"
+        self.store["pkgs"]["bubblewrap:arm64"] = {"ver": "9.9", "md5": md5, "lvl": "local", "prev": "0.11.0-2",
+                                                  "prev_lvl": "signed"}
+        self.origin = {"bubblewrap": "local"}
+        with mock.patch.object(users, "_package_manager_writing", lambda name, proc="/proc": False):
+            self.assertIs(users.packaged_setuid(fake, "bubblewrap"), False)
+            self.store["pkgs"]["bubblewrap:arm64"].pop("prev")
+            users.UNCHECKED_WHY.clear()
+            self.assertIsNone(users.packaged_setuid(fake, "bubblewrap"))
+            self.assertEqual(users.UNCHECKED_WHY[fake], "retired")
+
+    def test_u1_the_dpkg_lock_held_by_the_manager_and_for_less_than_the_limit(self):
+        """U1: el cerrojo de dpkg (/proc/locks, por su inodo) lo tiene el gestor o quien lo lanzó (apt sobre dpkg), y
+        ese proceso arrancó hace menos de TX_MAX_S. Un /proc de mentira."""
+        from arx.modules import kguard
+        proc = os.path.join(self.d, "proc")
+        lock = self.write("var/lib/dpkg/lock-frontend", "")
+        ino = os.stat(lock).st_ino
+        clk = os.sysconf("SC_CLK_TCK")
+
+        def task(pid, ppid, started_s, argv):
+            os.makedirs(os.path.join(proc, str(pid), "fd"), exist_ok=True)
+            fields = ["S", str(ppid)] + ["0"] * 17 + [str(int(started_s * clk))]
+            with open(os.path.join(proc, str(pid), "stat"), "w") as f:
+                f.write(f"{pid} (x) " + " ".join(fields) + " 0 0\n")
+            with open(os.path.join(proc, str(pid), "cmdline"), "w") as f:
+                f.write("\0".join(argv) + "\0")
+        os.makedirs(proc, exist_ok=True)
+        with open(os.path.join(proc, "uptime"), "w") as f:
+            f.write("10000.00 1.00\n")
+        task(500, 1, 9900, ["apt-get", "install", "--reinstall", "bubblewrap"])   # apt: tiene el cerrojo
+        task(501, 500, 9950, ["dpkg", "--unpack", "/var/cache/apt/archives/bubblewrap_0.11_arm64.deb"])
+        locks = os.path.join(proc, "locks")
+
+        def holders(text):
+            with open(locks, "w") as f:
+                f.write(text)
+            users._tx_memo.clear()
+        self.addCleanup(users._tx_memo.clear)
+        with mock.patch.object(users, "DPKG_LOCK", lock), \
+                mock.patch.object(kguard, "package_transaction", lambda pid, proc="/proc", depth=1: True):
+            holders(f"1: POSIX  ADVISORY  WRITE 500 fd:01:{ino} 0 EOF\n")
+            self.assertEqual(users._lock_holders(proc, lock), {500})
+            self.assertEqual(users._holder_of(501, {500}, proc), 500)
+            self.assertAlmostEqual(users._proc_age(500, proc), 100, delta=1)
+            self.assertTrue(users._package_manager_writing("bubblewrap", proc))
+            holders(f"1: POSIX  ADVISORY  WRITE 777 fd:01:{ino} 0 EOF\n1: -> POSIX  ADVISORY  WRITE 500 fd:01:{ino} 0 "
+                    "EOF\n")   # lo tiene otro; apt solo espera
+            self.assertFalse(users._package_manager_writing("bubblewrap", proc))
+            holders("")   # nadie tiene el cerrojo
+            self.assertFalse(users._package_manager_writing("bubblewrap", proc))
+            holders(f"1: POSIX  ADVISORY  WRITE 500 fd:01:{ino} 0 EOF\n")
+            task(500, 1, 10000 - users.TX_MAX_S - 60, ["apt-get", "install", "--reinstall", "bubblewrap"])
+            users._tx_memo.clear()
+            self.assertFalse(users._package_manager_writing("bubblewrap", proc))   # más de TX_MAX_S con el cerrojo
 
     def test_v1_a_replaced_helper_in_a_first_use_seal_is_forged_not_unchecked(self):
         """rev-013-f1f, V1: /usr/bin/bwrap sustituido por sh -p en un paquete sellado al primer uso y sin verificar:
@@ -1533,7 +1671,8 @@ class VerifyNow(Tree):
     momento contra la cadena firmada del repositorio (Release → Packages → .deb), simulada aquí; sin red, el informe lo
     dice como algo que mirar, sin subir a nadie de nivel."""
 
-    distro_keys = ("/etc/apt/k.gpg",)   # la llave del llavero de la distribución (debian-archive-keyring)
+    anchor_fpr = DEB   # la llave del disco: la de los archivos de Debian (archivekeys)
+    extra: dict = {}
 
     def chain(self, deb_md5sums: bytes | None, records: bool = True):
         """Nada sellado; el repositorio firmado trae bubblewrap y su .deb trae `deb_md5sums` (None: sin red)."""
@@ -1552,10 +1691,12 @@ class VerifyNow(Tree):
         for obj, name, value in (
                 (aptchain, "DPKG_INFO", info), (pkgdb, "backend", lambda: "dpkg"),
                 (pkgseal, "manifest_ok", lambda pkg, path=None: None),               # nada sellado todavía
-                (pkgseal, "_status_for", lambda pkg: dict(status) if pkg.startswith("bubblewrap") else None),
-                (pkgseal, "load", lambda: {}), (pkgseal, "current_anchors", lambda: {"F" * 40: ["/etc/apt/k.gpg"]}),
+                (pkgseal, "_status_for", lambda pkg: dict(status) if pkg.startswith("bubblewrap")
+                 else self.extra.get(pkg)),
+                (pkgseal, "load", lambda: {}),
+                (pkgseal, "current_anchors", lambda: {self.anchor_fpr: ["/etc/apt/k.gpg"]}),
                 (pkgseal, "anchor_certs", lambda store, pinned=None: [object()] if store.get("anchors") else []),
-                (users, "_distro_keyring_files", lambda: set(self.distro_keys)),
+                (aptchain, "release_files", lambda: []),
                 (aptchain, "signed_records", lambda certs, wanted, known=None: (
                     known.add("bubblewrap") if known is not None and records else None) or (
                     {key: [rec]} if records else {})),
@@ -1601,13 +1742,14 @@ class VerifyNow(Tree):
         from arx.modules import report
         good = self.chain(deb_md5sums=None)
         self.chain(deb_md5sums=good + b"")
-        self.distro_keys = ()                        # la única llave, de ningún paquete de llaveros de la distribución
+        self.anchor_fpr = "F" * 40                   # la única llave, ninguna de las de los archivos de Debian
         ctx, inv = self.inv_now()
         self.assertEqual(inv["bob"]["level"], 2)    # sin llaves de fiar: no se exime ni se condena
         self.assertEqual(ctx["unchecked_setuid"], [("/usr/local/bin/bwrap", "bubblewrap", "norepo")])
-        self.assertEqual(ctx["unknown_keys"], ["/etc/apt/k.gpg"])
+        self.assertEqual(ctx["unknown_keys"], [{"fpr": "F" * 40, "files": ["/etc/apt/k.gpg"], "repos": []}])
         titles = [i["title"] for i in report.unchecked_items(ctx)]
-        self.assertTrue(any("1 llavero(s) de apt que no instaló ningún paquete de llaveros" in t for t in titles), titles)
+        self.assertTrue(any("1 llave(s) de apt que no son de tu distribución ni firman ninguno de tus repositorios"
+                            in t for t in titles), titles)
 
     def test_v2_a_mirror_that_does_not_answer_stops_at_the_deadline(self):
         from arx.modules import pkgseal
@@ -1649,6 +1791,68 @@ class VerifyNow(Tree):
         ctx, inv = self.inv_now()
         self.assertNotIn("suid_escape", [p["code"] for p in inv["bob"]["paths"]])
         self.assertEqual(ctx["unchecked_setuid"], [])
+
+    def test_u2_a_key_added_to_the_md5sums_of_the_keyring_package_is_not_official(self):
+        """U2: antes del primer sello solo valen las llaves de los archivos de la distribución que trae Arx; lo que
+        guarda dpkg de debian-archive-keyring (que root reescribe antes de instalar Arx) no hace oficial a nadie."""
+        good = self.chain(deb_md5sums=None)
+        self.chain(deb_md5sums=good)
+        self.anchor_fpr = "C" * 40   # en un llavero que el .md5sums de debian-archive-keyring da por suyo
+        self.extra = {"debian-archive-keyring": {"name": "debian-archive-keyring", "arch": "all", "version": "1",
+                                                 "conffiles": {"/etc/apt/k.gpg": "x"}}}
+        ctx, inv = self.inv_now()
+        self.assertEqual(inv["bob"]["level"], 2)
+        self.assertEqual(ctx["unchecked_setuid"], [("/usr/local/bin/bwrap", "bubblewrap", "norepo")])
+        self.assertEqual([k["fpr"] for k in ctx["unknown_keys"]], ["C" * 40])
+        self.anchor_fpr = DEB        # la de verdad: la PoC, juzgada contra la cadena firmada (Crítico)
+        users._signed_memo.clear()
+        ctx, inv = self.inv_now()
+        self.assertEqual(inv["bob"]["level"], 4)
+
+    def test_u2_a_distribution_without_keys_in_arx_stays_unchecked_with_its_text(self):
+        self.chain(deb_md5sums=None)
+        with mock.patch.object(archivekeys, "host_distro", lambda root="": None):
+            ctx, inv = self.inv_now()
+        self.assertEqual(inv["bob"]["level"], 2)
+        self.assertEqual(ctx["unchecked_setuid"], [("/usr/local/bin/bwrap", "bubblewrap", "unknown_distro")])
+        self.assertIn("cuyas llaves de archivo no trae Arx", users.unchecked_text("unknown_distro", "/x"))
+
+    def test_u2_after_the_first_seal_only_the_distribution_keys_among_the_pinned_ones(self):
+        """Con el sello: de las fijadas, las de los archivos (o una que trajo un paquete de llaves de la distribución
+        ya verificado); una fijada al primer uso que no es de la distribución no sirve para eximir."""
+        from arx.modules import pkgseal
+        self.chain(deb_md5sums=None)
+        used = []
+
+        def certs(store, pinned=None):
+            used.append(set(pinned or ()))
+            return [object()] if pinned else []
+        store = {"anchors": {DEB: {"files": ["/a"], "how": "tofu"}, "D" * 40: {"files": ["/b"], "how": "tofu"},
+                             "E" * 40: {"files": ["/c"], "how": "package:debian-archive-keyring"},
+                             "9" * 40: {"files": ["/d"], "how": "package:docker-ce"}}}
+        with mock.patch.object(pkgseal, "load", lambda: store), \
+                mock.patch.object(pkgseal, "pinned_fprs", lambda st=None: set(store["anchors"])), \
+                mock.patch.object(pkgseal, "anchor_certs", certs):
+            users.UNKNOWN_KEYS.clear()
+            users._anchor_certs_now()
+        self.assertEqual(used, [{DEB, "E" * 40}])
+        self.assertEqual(sorted(users.UNKNOWN_KEYS), ["9" * 40, "D" * 40])
+
+    def test_u3_the_key_of_a_third_party_repository_is_a_note(self):
+        from types import SimpleNamespace
+        from arx.modules import aptchain, report
+        self.chain(deb_md5sums=None)
+        self.anchor_fpr = "D" * 40
+        docker = SimpleNamespace(fields={"origin": "Docker", "suite": "trixie"}, path="/x_InRelease")
+        with mock.patch.object(aptchain, "release_files", lambda: ["/x_InRelease"]), \
+                mock.patch.object(aptchain, "keyring_certs", lambda path, want=None: [object()]), \
+                mock.patch.object(aptchain, "load_release", lambda path, certs: docker):
+            ctx, _inv = self.inv_now()
+        self.assertEqual(ctx["unknown_keys"], [{"fpr": "D" * 40, "files": ["/etc/apt/k.gpg"], "repos": ["Docker trixie"]}])
+        items = report.unchecked_items(ctx)
+        self.assertFalse([i for i in items if "llave(s) de apt" in i["title"]])
+        self.assertTrue([n for n in ctx["notes"] if n.startswith("Docker trixie firma con su propia llave")], ctx["notes"])
+        self.assertIn("sin una firma de confianza", users.unchecked_text("norepo", "/x"))   # U3: habla del repositorio
 
     def test_arx_users_uses_the_seal_and_does_not_go_to_the_network(self):
         self.chain(deb_md5sums=None)

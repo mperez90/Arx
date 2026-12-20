@@ -23,7 +23,10 @@
 #     es una nota, no algo que mirar; sudo que no contesta, un solo hallazgo);
 #   · los de rev-013-f1c: un authorized_keys de 256 MiB sin saltos (nora: memoria acotada), la llave de omar detrás de
 #     un enlace a un fichero suyo (cuenta), el enlace de lee a root (no se lee, pero cuenta como entrada) y una copia
-#     de bash set-uid llamada bwrap (escape, también con dpkg sin contestar).
+#     de bash set-uid llamada bwrap (escape, también con dpkg sin contestar);
+#   · los de rev-013-f1g: U1 (un apt de verdad parado en su pregunta con la versión subida a mano: escape; a medias y con
+#     el cerrojo, transacción hasta el plazo), U2 (la llave plantada con su línea en el .md5sums de debian-archive-keyring:
+#     sigue sin ser de Debian) y U3 (un repositorio de terceros con su llave: nota).
 # Las salidas de `arx users` y `arx report` quedan en $OUT (por defecto lab-out/ junto a este árbol).
 #   bash lab/users-report-lab.sh                     # crea la VM u013f1-d13 si no existe (Debian 13 en caché)
 #   ARX_LIMA_VICTIM=otra-d13 bash lab/users-report-lab.sh
@@ -430,7 +433,76 @@ echo "  (informe con el espejo sin contestar: $((T1 - T0)) s)"
 check "V2: el informe no se queda esperando al espejo (menos de 90 s)" test $((T1 - T0)) -lt 90
 check "V2: lo que no se pudo bajar, sin comprobar con su texto (un solo hallazgo con la lista)" \
     py 'len([f for s in d["sections"] for f in s["findings"] if "aún no ha podido comprobarlos" in f["title"]]) == 1' /root/r-v2.json
-vb "python3 -c 'import json; d=json.load(open(\"/root/r-v2.json\")); [print(\"   \", f[\"title\"][:120], \"·\", f[\"why\"][:140]) for s in d[\"sections\"] for f in s[\"findings\"] if \"comprobarlos\" in f[\"title\"] or \"llavero\" in f[\"title\"]]'"
+vb "python3 -c 'import json; d=json.load(open(\"/root/r-v2.json\")); [print(\"   \", f[\"title\"][:120], \"·\", f[\"why\"][:140]) for s in d[\"sections\"] for f in s[\"findings\"] if \"comprobarlos\" in f[\"title\"] or \"llave\" in f[\"title\"]]'"
+
+step "rev-013-f1g: U1 (un apt de verdad parado en su pregunta), U2 (una llave en el .md5sums del keyring) y U3 (terceros)"
+# U1: la PoC con su línea en bubblewrap.md5sums, la versión subida a mano en el status y un apt-get de verdad con el
+# nombre del paquete, parado en su pregunta (tiene el cerrojo de dpkg); antes, eso pasaba por «transacción». (El dpkg -i
+# sobre un FIFO que proponía la revisión ya no llega a esperar: el gancho de dpkg de Arx no deja instalar un .deb que no
+# puede comprobar)
+replant
+vb 'cp -p /var/lib/dpkg/status /root/status.lab
+    python3 - <<PY
+import re
+p = "/var/lib/dpkg/status"
+s = open(p).read()
+s = re.sub(r"(Package: bubblewrap\n(?:[^\n]+\n)*?Version: )([^\n]+)", lambda m: m.group(1) + m.group(2) + "+lab1", s, count=1)
+open(p, "w").write(s)
+PY
+    systemctl reset-failed labapt 2>/dev/null
+    systemd-run --quiet --unit=labapt bash -c "sleep 3600 | script -qfc \"apt-get install --reinstall bubblewrap nano-\" /dev/null"'
+check "U1: el apt-get de verdad espera en su pregunta con el cerrojo de dpkg tomado" \
+    vb "for i in \$(seq 30); do P=\$(pgrep -x apt-get | head -1); [ -n \"\$P\" ] && grep -q \" \$P \" /proc/locks && exit 0; sleep 0.5; done; exit 1"
+check "U1: bubblewrap sigue «installed» en el status (con la versión subida)" \
+    vb "dpkg-query -W -f='\${Status} \${Version}\n' bubblewrap | grep -q 'install ok installed .*+lab1'"
+users_json /tmp/u-u1.json
+check "U1: con el paquete entero en el status, el apt parado no explica nada: escape, Crítico" \
+    py '[p for a in d for p in a["paths"] if p["code"] in ("suid_escape", "suid_forged") and (p.get("evidence") or {}).get("path") == "/usr/local/bin/bwrap"] and next(a for a in d if a["name"] == "bob")["level"] == 4' /tmp/u-u1.json.list
+# control: el paquete a medias en el status (como en una transacción de verdad) sí lo deja «sin comprobar»…
+vb "sed -i '/^Package: bubblewrap\$/,/^\$/ s/^Status: install ok installed/Status: install ok unpacked/' /var/lib/dpkg/status"
+users_json /tmp/u-u1b.json
+check "U1 (control): a medias, con el cerrojo y recién empezado, sí es una transacción (sin comprobar, no Crítico)" \
+    py 'not [p for a in d for p in a["paths"] if (p.get("evidence") or {}).get("path") == "/usr/local/bin/bwrap"] and any("/usr/local/bin/bwrap" in n for n in json.load(open("/tmp/u-u1b.json"))["notes"])' /tmp/u-u1b.json.list
+# …hasta que pasa el plazo (lo que Arx recuerda de cuándo la vio a medias)
+vb "python3 -c 'import json,time; p=\"/var/lib/arx/users-tx.json\"; d=json.load(open(p)); json.dump({k: time.time() - 1900 for k in d}, open(p, \"w\"))'"
+users_json /tmp/u-u1c.json
+check "U1: pasados 30 min desde que Arx la vio a medias, escape otra vez (Crítico)" \
+    py '[p for a in d for p in a["paths"] if p["code"] in ("suid_escape", "suid_forged") and (p.get("evidence") or {}).get("path") == "/usr/local/bin/bwrap"]' /tmp/u-u1c.json.list
+vb 'systemctl stop labapt 2>/dev/null; pkill -x apt-get 2>/dev/null; sleep 1; cp -p /root/status.lab /var/lib/dpkg/status
+    rm -f /var/lib/arx/users-tx.json; true'
+check "U1: el status de dpkg, como estaba" vb "dpkg-query -W -f='\${Status} \${Version}\n' bubblewrap | grep -q '^install ok installed' && ! dpkg-query -W -f='\${Version}' bubblewrap | grep -q lab1 && dpkg --audit >/dev/null 2>&1"
+# U2: la llave plantada antes de instalar Arx, ahora además con su línea en el .md5sums de debian-archive-keyring
+K=/var/lib/dpkg/info/debian-archive-keyring.md5sums
+vb "cp -p $K /root/dak.md5sums.lab
+    echo \"\$(md5sum /etc/apt/trusted.gpg.d/lab-planted.gpg | cut -d' ' -f1)  etc/apt/trusted.gpg.d/lab-planted.gpg\" >> $K
+    rm -rf /tmp/arx-v-state && mkdir -m 700 /tmp/arx-v-state
+    ARX_STATE_DIR=/tmp/arx-v-state arx report --no-ai --format json -o /root/r-u2.json >/dev/null 2>&1; cp -p /root/dak.md5sums.lab $K; true"
+check "U2: dpkg la da por de debian-archive-keyring, y aun así no es una llave de Debian (sale en el informe)" \
+    py 'any("lab-planted.gpg" in f["title"] and "no son de tu distribución" in f["title"] for s in d["sections"] for f in s["findings"])' /root/r-u2.json
+check "U2: y la PoC sigue juzgada contra lo que firmó Debian: Crítico" \
+    py 'any(p["code"] in ("suid_forged", "suid_escape") and p["evidence"].get("path") == "/usr/local/bin/bwrap" for a in d["accounts_full"] for p in a["paths"])' /root/r-u2.json
+unplant
+# U3: un repositorio de terceros (local) con su propia llave en signed-by: una nota, no algo que mirar
+vb 'set -e; export GNUPGHOME=$(mktemp -d)
+    gpg --batch --passphrase "" --quick-gen-key "Lab Terceros <terceros@example.invalid>" ed25519 sign never >/dev/null 2>&1
+    install -d /etc/apt/keyrings /srv/labthird/dists/lab/main/binary-all
+    gpg --batch --export > /etc/apt/keyrings/labthird.gpg
+    : > /srv/labthird/dists/lab/main/binary-all/Packages
+    cd /srv/labthird/dists/lab
+    { echo "Origin: LabTerceros"; echo "Label: LabTerceros"; echo "Suite: lab"; echo "Codename: lab"
+      echo "Date: $(date -Ru)"; echo "Architectures: all arm64 amd64"; echo "Components: main"; echo "SHA256:"
+      echo " $(sha256sum main/binary-all/Packages | cut -d" " -f1) 0 main/binary-all/Packages"; } > Release
+    gpg --batch --yes --clearsign -o InRelease Release
+    rm -rf "$GNUPGHOME"
+    echo "deb [signed-by=/etc/apt/keyrings/labthird.gpg] file:/srv/labthird lab main" > /etc/apt/sources.list.d/labthird.list
+    apt-get -o DPkg::Lock::Timeout=300 update -qq >/dev/null 2>&1
+    rm -rf /tmp/arx-v-state && mkdir -m 700 /tmp/arx-v-state
+    ARX_STATE_DIR=/tmp/arx-v-state arx report --no-ai --format json -o /root/r-u3.json >/dev/null 2>&1; true'
+check "U3: el repositorio de terceros está en las listas de apt" vb "ls /var/lib/apt/lists/ | grep -q labthird"
+check "U3: su llave sale como nota (firma LabTerceros), no como hallazgo" \
+    py 'any("LabTerceros" in n and "firma con su propia llave" in n for s in d["sections"] for n in s.get("notes") or []) and not any("labthird.gpg" in f["title"] for s in d["sections"] for f in s["findings"])' /root/r-u3.json
+vb "rm -f /etc/apt/sources.list.d/labthird.list /etc/apt/keyrings/labthird.gpg; rm -rf /srv/labthird /tmp/arx-v-state
+    rm -f /var/lib/apt/lists/*labthird*; true"
 
 step "sssd en marcha con su directorio (LDAP) inalcanzable: cada consulta espera a su plazo"
 vb 'set -e

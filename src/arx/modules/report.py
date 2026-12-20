@@ -472,7 +472,8 @@ def _said_by_triage(items: list[dict]) -> set[tuple[str, str]]:
 def unchecked_items(ctx: dict) -> list[dict]:
     """Los set-uid que dicen ser de un paquete que Arx aún no ha podido comprobar: un solo hallazgo con la lista y el
     porqué de cada uno, sin subir a nadie de nivel (pkgseal los vuelve a juzgar en su pasada). Y las llaves de apt que
-    no instaló un paquete de llaveros de la distribución, que no sirven para eximir nada."""
+    no son de la distribución, que no sirven para eximir nada: las de un repositorio de terceros, como nota; las que no
+    firman ninguno de los repositorios configurados, como algo que mirar."""
     from arx.modules import users
     out = []
     unchecked = ctx.get("unchecked_setuid") or []
@@ -491,13 +492,21 @@ def unchecked_items(ctx: dict) -> list[dict]:
                          todo=tr("Check them with  dpkg --verify <package>  (rpm -V on RHEL), for example  dpkg --verify "
                                  "{pkg}; Arx checks them again in its next package pass.", pkg=first_pkg),
                          source="users"))
-    keys = ctx.get("unknown_keys") or []
-    if keys:
-        out.append(_item("accounts", "med", tr("{n} apt key file(s) that no keyring package of your distribution "
-                                               "installed: {files}", n=len(keys), files=", ".join(keys[:10])),
+    keys = [k for k in ctx.get("unknown_keys") or [] if isinstance(k, dict)]
+    for k in keys:   # U3: la llave de un repositorio de terceros (Docker, NodeSource…) es una nota, no algo que mirar
+        if k.get("repos"):
+            ctx.setdefault("notes", []).append(tr(
+                "{repos} signs with its own key ({fpr}), not with your distribution's: Arx does not take it as proof "
+                "for set-uid programs", repos=", ".join(k["repos"][:3]), fpr=str(k["fpr"])[-16:]))
+    loose = [k for k in keys if not k.get("repos")]
+    if loose:
+        files = list(dict.fromkeys(f for k in loose for f in k.get("files") or [])) or [k["fpr"] for k in loose]
+        out.append(_item("accounts", "med", tr("{n} apt key(s) that are not your distribution's and sign none of your "
+                                               "repositories: {files}", n=len(loose), files=", ".join(files[:10])),
                          tr("a key planted before Arx was installed would make a forged package look signed; Arx does "
                             "not use these to check set-uid programs"),
-                         {"files": ", ".join(keys[:50])}, certainty="medium",
+                         {"files": ", ".join(files[:50]), "names": ", ".join(k["fpr"] for k in loose[:20])},
+                         certainty="medium",
                          todo=tr("Check where each one comes from (the repository that asked you to add it); remove the "
                                  "ones you do not recognise."), source="users"))
     return out

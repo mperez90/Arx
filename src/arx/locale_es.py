@@ -10244,12 +10244,18 @@ ES = {
         "comprobar estos programas set-uid contra el repositorio firmado tardó demasiado ahora; se vuelven a comprobar en la próxima pasada por los paquetes: {paths}",
     "the installed version of the package of these set-uid programs is no longer in its signed repository: {paths}":
         "la versión instalada del paquete de estos programas set-uid ya no está en su repositorio firmado: {paths}",
-    "the package of these set-uid programs comes from a repository Arx cannot check against a signature: {paths}":
-        "el paquete de estos programas set-uid viene de un repositorio que Arx no puede comprobar contra una firma: {paths}",
+    "the package of these set-uid programs comes from a repository without a trusted signature: {paths}":
+        "el paquete de estos programas set-uid viene de un repositorio sin una firma de confianza: {paths}",
+    "the package of these set-uid programs is signed by a third-party repository, not by your distribution: {paths}":
+        "el paquete de estos programas set-uid lo firma un repositorio de terceros, no tu distribución: {paths}",
+    "these set-uid programs come from a distribution whose archive keys do not ship with Arx; they stay unchecked: {paths}":
+        "estos programas set-uid vienen de una distribución cuyas llaves de archivo no trae Arx; quedan sin comprobar: {paths}",
+    "{repos} signs with its own key ({fpr}), not with your distribution's: Arx does not take it as proof for set-uid programs":
+        "{repos} firma con su propia llave ({fpr}), no con la de tu distribución: Arx no la toma como prueba para los programas set-uid",
+    "{n} apt key(s) that are not your distribution's and sign none of your repositories: {files}":
+        "{n} llave(s) de apt que no son de tu distribución ni firman ninguno de tus repositorios: {files}",
     "{n} program(s) with privileges that say they belong to a package; Arx has not been able to check them yet: {paths}":
         "{n} programa(s) con privilegios que dicen ser de un paquete; Arx aún no ha podido comprobarlos: {paths}",
-    "{n} apt key file(s) that no keyring package of your distribution installed: {files}":
-        "{n} llavero(s) de apt que no instaló ningún paquete de llaveros de tu distribución: {files}",
     "a key planted before Arx was installed would make a forged package look signed; Arx does not use these to check set-uid programs":
         "una llave plantada antes de instalar Arx haría pasar por firmado un paquete falso; Arx no las usa para comprobar los programas set-uid",
     "Check them with  dpkg --verify <package>  (rpm -V on RHEL), for example  dpkg --verify {pkg}; Arx checks them again in its next package pass.":

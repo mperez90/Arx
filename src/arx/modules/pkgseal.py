@@ -226,7 +226,7 @@ def read_status(path: str | None = None) -> dict:
                 conf[parts[0]] = parts[1]
         arch = f.get("architecture", "")
         out[f"{f['package']}:{arch}"] = {"name": f["package"], "arch": arch, "version": f.get("version", ""),
-                                        "conffiles": conf}
+                                        "conffiles": conf, "state": st[2]}
     return out
 
 
@@ -573,6 +573,15 @@ def update(record=None, now: float | None = None, download: bool = True, status_
             if changed:
                 rec.update(md5=changed["md5"], cf=changed["cf"])
             rec.update(lvl=lvl, deb=deb, at=int(now))
+            # 0.1.3 (U2): con qué llave (la primaria que firmó su índice); el juicio de los set-uid solo acepta las de
+            # la distribución. Launchpad (TLS, el ancla de Canonical) no tiene llave; un archivo histórico, tampoco aquí
+            signer = "launchpad" if lvl == "launchpad" else next(
+                (r.get("signer") for r in records.get((s["name"], s["arch"], s["version"])) or []
+                 if r.get("sha256") == deb and r.get("signer")), None)
+            if signer:
+                rec["signer"] = signer
+            else:
+                rec.pop("signer", None)
             rec.pop("bad", None)
             rec.pop("txn", None)
             verified += 1
