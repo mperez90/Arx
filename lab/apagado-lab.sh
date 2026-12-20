@@ -709,11 +709,14 @@ echo "  E9, la ventana: $UNL9"
 LOOP9=$(vsh "losetup -j /srv/arxlab/arxlib.img | cut -d: -f1 | head -1")
 vsh "mkdir -p /mnt/arxlab-real9 && mount $LOOP9 /mnt/arxlab-real9 && mkdir -p -m 700 /mnt/arxlab-real9/.arxlab-falso9 && \
      printf '{\"mode\": \"observe\"}\n' > /mnt/arxlab-real9/.arxlab-falso9/mode.json"
+# el aviso, una vez por hora y directorio (el de E6 pudo ser en esta hora): lo que lo prueba es el evento del gate,
+# nuevo, y el aviso crítico de /var/lib/arx en su directorio
 COVERED9="there is something mounted over /var/lib/arx"
-covered9() { vsh "grep '$COVERED9' /mnt/arxlab-real9/incidents.jsonl 2>/dev/null | grep -c '\"sev\": *\"crit\"' || true" | tail -1; }
+covered9() { vsh "grep '\"self_place_covered\"' /mnt/arxlab-real9/gate_events.jsonl 2>/dev/null | grep -c '/var/lib/arx' || true" | tail -1; }
 C9=$(covered9); G9=$(gate_pid); P9=$(guard_pid)
 vsh "mount --bind /mnt/arxlab-real9/.arxlab-falso9 /var/lib/arx"
-said9() { [ "$(covered9)" -gt "${C9:-0}" ]; }
+said9() { [ "$(covered9)" -gt "${C9:-0}" ] && \
+          vsh "grep '$COVERED9' /mnt/arxlab-real9/incidents.jsonl | grep -q '\"sev\": *\"crit\"'"; }
 check "E9: otro directorio del mismo disco sobre /var/lib/arx: lo avisa en crítico, en su directorio (debajo)" within 150 said9
 nothing_on_top9() { [ "$(vsh "ls -A /var/lib/arx" | tr '\n' ' ')" = "mode.json " ]; }
 sleep 30
@@ -746,6 +749,8 @@ within 60 v systemctl is-active -q arx || true
 UNL10=$(acct protect unlock --minutes 3 2>&1 | grep -m1 'Open for')
 echo "  E10, la ventana: $UNL10"
 T10=$(vsh "date +%s"); G10=$(gate_pid); P10=$(guard_pid)
+cov10() { vsh "grep '\"self_place_covered\"' /var/lib/arx/gate_events.jsonl 2>/dev/null | grep -c '/etc/arx' || true" | tail -1; }
+C10=$(cov10)
 vsh "mkdir -p -m 700 /etc/arxlab-falso10 && printf '{\"lang\": \"en\", \"protect\": {\"enabled\": false}}\n' \
      > /etc/arxlab-falso10/config.json && mount --bind /etc/arxlab-falso10 /etc/arx"
 v kill -KILL "$P10"
@@ -756,8 +761,7 @@ v systemctl restart arx-gate
 gate10() { local g; g=$(gate_pid); [ "$g" != "$G10" ] && [ "$g" != 0 ] && v systemctl is-active -q arx-gate && secrets_back; }
 check "E10: y el gate, con los secretos de los códigos de vuelta" within 90 gate10
 COVERED10="there is something mounted over /etc/arx"
-said10() { [ "$(vsh "grep '$COVERED10' /var/lib/arx/incidents.jsonl | grep '\"sev\": *\"crit\"' | wc -l")" -gt 0 ] && \
-           vsh "find /var/lib/arx/incidents.jsonl -newermt @$T10 | grep -q ."; }
+said10() { [ "$(cov10)" -gt "${C10:-0}" ] && vsh "grep '$COVERED10' /var/lib/arx/incidents.jsonl | grep -q '\"sev\": *\"crit\"'"; }
 check "E10: otro directorio del mismo disco sobre /etc/arx: lo avisa en crítico" within 150 said10
 etc10() { local g; g=$(gate_pid); ! vsh "nsenter -t $g -m findmnt -n -r -o FSROOT --target /etc/arx | grep -q arxlab-falso10"; }
 check "E10: en el espacio de montajes del gate, /etc/arx es el suyo" etc10

@@ -997,7 +997,7 @@ def _schedule_shutdown_check(after_s: int = SHUTDOWN_CHECK_S) -> bool:
                         "--timer-property=DefaultDependencies=no", "--property=DefaultDependencies=no",
                         *_default_exec().split(), "service", "shutdown-check"],
                        capture_output=True, text=True, timeout=10)
-        return r.returncode == 0
+        return getattr(r, "returncode", None) == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
 
