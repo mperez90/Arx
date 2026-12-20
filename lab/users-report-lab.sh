@@ -56,7 +56,7 @@ check "la VM responde" v true
 
 step "dependencias y este árbol en la VM"
 vb 'export DEBIAN_FRONTEND=noninteractive; apt-get -o DPkg::Lock::Timeout=300 update -qq >/dev/null 2>&1
-    apt-get -o DPkg::Lock::Timeout=300 install -y -qq nftables auditd openssh-server acl polkitd sssd >/dev/null 2>&1
+    apt-get -o DPkg::Lock::Timeout=300 install -y -qq nftables auditd openssh-server acl polkitd sssd libsss-sudo >/dev/null 2>&1
     systemctl enable --now auditd >/dev/null 2>&1; true'
 vb "rm -rf /tmp/arxsrc && mkdir -p /tmp/arxsrc"
 COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf - src packaging 2>/dev/null | limactl shell "$VM" sudo tar xf - -C /tmp/arxsrc
@@ -86,15 +86,6 @@ vb 'set -e
   chown grace /opt/lab/backup.sh
   echo "* * * * * root /opt/lab/backup.sh > /var/log/lab-app.log 2>&1" > /etc/cron.d/lab-backup
   touch /var/log/lab-app.log && chown mona /var/log/lab-app.log   # una redirección: no es código que root ejecute
-  # X1: un FIFO en el sitio de las llaves de kim, y un enlace de lee al authorized_keys de root
-  install -d -m 700 -o kim -g kim /home/kim/.ssh && rm -f /home/kim/.ssh/authorized_keys && mkfifo /home/kim/.ssh/authorized_keys
-  chown kim /home/kim/.ssh/authorized_keys
-  install -d -m 700 /root/.ssh && cat /root/lab-intruder-key.pub > /root/.ssh/authorized_keys.lab && chmod 600 /root/.ssh/authorized_keys.lab
-  install -d -m 700 -o lee -g lee /home/lee/.ssh && ln -sfn /root/.ssh/authorized_keys.lab /home/lee/.ssh/authorized_keys
-  # un FIFO con un escritor esperando hace de /dev/watchdog: si alguien lo abriera, el escritor lo apuntaría
-  rm -f /tmp/fake-watchdog /tmp/fake-watchdog.opened; mkfifo /tmp/fake-watchdog
-  systemd-run --quiet --unit=labwatchdog sh -c "exec 3>/tmp/fake-watchdog; echo abierto > /tmp/fake-watchdog.opened"
-  ln -sfn /tmp/fake-watchdog /home/kim/.ssh/authorized_keys2
   printf "# lab\n" > /etc/profile.d/lab-acl.sh && setfacl -m u:ivan:rw /etc/profile.d/lab-acl.sh
   getent group kvm >/dev/null || groupadd -r kvm
   usermod -aG kvm henry
@@ -114,6 +105,17 @@ vb 'set -e
   ssh-keygen -q -t ed25519 -N "" -C intruso -f /root/lab-intruder-key <<<y >/dev/null
   cp /root/lab-intruder-key.pub /home/bob/.ssh/authorized_keys; chown bob:bob /home/bob/.ssh/authorized_keys
   chmod 600 /home/bob/.ssh/authorized_keys
+  # X1: un FIFO en el sitio de las llaves de kim, y un enlace de lee al authorized_keys de root
+  install -d -m 700 -o kim -g kim /home/kim/.ssh && rm -f /home/kim/.ssh/authorized_keys && mkfifo /home/kim/.ssh/authorized_keys
+  chown kim:kim /home/kim/.ssh/authorized_keys
+  install -d -m 700 /root/.ssh && cat /root/lab-intruder-key.pub > /root/.ssh/authorized_keys.lab && chmod 600 /root/.ssh/authorized_keys.lab
+  install -d -m 700 -o lee -g lee /home/lee/.ssh && ln -sfn /root/.ssh/authorized_keys.lab /home/lee/.ssh/authorized_keys
+  chown -h lee:lee /home/lee/.ssh/authorized_keys
+  # un FIFO con un escritor esperando hace de /dev/watchdog: si alguien lo abriera, el escritor lo apuntaría
+  systemctl stop labwatchdog 2>/dev/null || true; systemctl reset-failed labwatchdog 2>/dev/null || true
+  rm -f /tmp/fake-watchdog /tmp/fake-watchdog.opened; mkfifo /tmp/fake-watchdog
+  systemd-run --quiet --unit=labwatchdog sh -c "exec 3>/tmp/fake-watchdog; echo abierto > /tmp/fake-watchdog.opened"
+  ln -sfn /tmp/fake-watchdog /home/kim/.ssh/authorized_keys2 && chown -h kim:kim /home/kim/.ssh/authorized_keys2
   printf "[Unit]\nDescription=lab service\n[Service]\nUser=www-data\nExecStart=/usr/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n" \
     > /etc/systemd/system/labsvc.service
   systemctl daemon-reload; systemctl enable --now labsvc >/dev/null 2>&1
@@ -179,7 +181,8 @@ check "evil: contraseña vacía en passwd" py '"empty_password" in [s["code"] fo
 check "hugo, por sudo como el grupo docker" code_is hugo sudo_as_group $U
 check "jack, por la regla de polkit de systemd" code_is jack polkit_all $U
 check "kim: el FIFO de sus llaves ni cuelga ni da llaves" py 'next(a for a in d if a["name"] == "kim")["access"]["keys"] == []' $U
-check "el falso /dev/watchdog nunca se abrió" vb "test ! -e /tmp/fake-watchdog.opened"
+check "el falso /dev/watchdog nunca se abrió (y su escritor sigue esperando)" \
+    vb "test ! -e /tmp/fake-watchdog.opened && systemctl is-active -q labwatchdog"
 check "lee: el enlace al authorized_keys de root no se sigue" py 'next(a for a in d if a["name"] == "lee")["access"]["keys"] == []' $U
 check "mona: una redirección de cron a su fichero no es código de root" no_code mona cron_root_code $U
 check "el directorio (sss) es una nota" py '"sss" in " ".join(json.load(open("/tmp/users.json"))["notes"])' $U
@@ -252,6 +255,33 @@ vb "chmod u+s /usr/bin/find"
 users_json /tmp/u3.json
 check "bob, por /usr/bin/find con set-uid (Crítico)" code_is bob suid_escape /tmp/u3.json.list
 vb "chmod u-s /usr/bin/find"
+
+step "sssd en marcha con su directorio (LDAP) inalcanzable: cada consulta espera a su plazo"
+vb 'set -e
+  install -d -m 711 /etc/sssd
+  printf "[sssd]\ndomains = lab\nservices = nss, pam, sudo\n[domain/lab]\nid_provider = ldap\nauth_provider = ldap\nsudo_provider = ldap\nldap_uri = ldap://192.0.2.10\nldap_search_base = dc=lab,dc=invalid\nldap_network_timeout = 4\nldap_opt_timeout = 4\n" > /etc/sssd/sssd.conf
+  chmod 600 /etc/sssd/sssd.conf
+  nft list table inet labdrop >/dev/null 2>&1 || { nft add table inet labdrop
+    nft add chain inet labdrop out "{ type filter hook output priority 0; }"
+    nft add rule inet labdrop out ip daddr 192.0.2.10 drop; }
+  systemctl unmask sssd >/dev/null 2>&1; systemctl restart sssd; sss_cache -E 2>/dev/null || true; true'
+check "sssd en marcha y el directorio sin contestar" vb "systemctl is-active -q sssd && ! timeout 3 bash -c '</dev/tcp/192.0.2.10/389' 2>/dev/null"
+MS=$(vb 's=$(date +%s%N); arx users --json > /tmp/u-ldap.json 2>/dev/null; e=$(date +%s%N); echo $(( (e - s) / 1000000 ))' | tr -dc 0-9)
+echo "  (arx users con el directorio colgado: ${MS:-?} ms, medido en la VM)"
+v cat /tmp/u-ldap.json > "$OUT/users-ldap-down.json"
+check "arx users termina en menos de 30 s" test "${MS:-999999}" -lt 30000
+check "la nota del directorio (sss)" py '"sss" in " ".join(d["notes"])' /tmp/u-ldap.json
+check "las cuentas de siempre, con su nivel" py '{a["name"]: a["level"] for a in d["accounts"]}["admin1"] == 4 and {a["name"]: a["level"] for a in d["accounts"]}["daemon"] == 0' /tmp/u-ldap.json
+v arx report --no-ai --format json -o /root/report-ldap.json >/dev/null 2>&1
+v cat /root/report-ldap.json > "$OUT/report-ldap-down.json"
+check "el informe: sudo que no contesta es como mucho un hallazgo" py 'len([f for s in d["sections"] for f in s["findings"] if "contestó" in f["title"]]) <= 1' /root/report-ldap.json
+check "el informe: el directorio, nota y no hallazgo" py 'any("sss" in n for s in d["sections"] if s["id"] == "accounts" for n in s["notes"]) and not any("sss" in f["title"] for s in d["sections"] for f in s["findings"])' /root/report-ldap.json
+vb "python3 -c 'import json; d=json.load(open(\"/root/report-ldap.json\")); [print(\"  ·\", f[\"title\"]) for s in d[\"sections\"] for f in s[\"findings\"] if \"contestó\" in f[\"title\"]]'"
+
+step "control del falso /dev/watchdog: abrirlo sí lo apunta (la prueba de arriba no es vacía)"
+check "todo el laboratorio sin abrirlo" vb "test ! -e /tmp/fake-watchdog.opened"
+vb "timeout 5 cat /tmp/fake-watchdog >/dev/null 2>&1; true"
+check "al abrirlo, el escritor lo apunta" vb "for i in \$(seq 10); do test -e /tmp/fake-watchdog.opened && exit 0; sleep 0.5; done; exit 1"
 
 step "resultado"
 echo "  $PASS ✓ · $FAIL ✗   (salidas en $OUT)"
