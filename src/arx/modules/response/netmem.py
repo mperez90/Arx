@@ -510,28 +510,33 @@ def _net_offender(ip: str, now, cfg: dict | None, st: dict) -> str | None:
               d=_span_text(ttl))
 
 
-def _when_full(finding: dict, ip: str, cfg: dict | None, now) -> tuple[str, dict | None]:
-    """N1: el techo de bloqueos automáticos está lleno de prueba igual o más fuerte. El nuevo se agrega a su red, con
-    plazo corto, si es clara (en IPv6, varios /64 del mismo /48 ya bloqueados; en IPv4, varias direcciones de su /24) y
-    no hay dentro nada legítimo de este host; si no, espera vigilado. Nunca se suelta uno que ya está."""
+def _when_full(finding: dict, ip: str, cfg: dict | None, now, ttl_min: int | None = None) -> tuple[str, dict | None]:
+    """N1/R1/R2: el techo de bloqueos automáticos está lleno de prueba igual o más fuerte. Nunca se suelta uno que ya
+    está, y esperar no es pasar:
+      · si su red ya tiene varias direcciones bloqueadas (en IPv6, su propio /64: es de un mismo sitio; en IPv4, su /24,
+        como siempre) y nada legítimo de este host dentro, se bloquea esa red con plazo corto;
+      · si no, sus conexiones SSH nuevas pasan por un freno por dirección en el núcleo (fuera del techo de los /32)."""
     try:
         a = ipaddress.ip_address(ip)
     except ValueError:
         return tr("automatic blocks are at their ceiling with stronger evidence: this address is watched, not blocked "
                   "yet"), None
-    prefix = 48 if a.version == 6 else 24
-    net = ipaddress.ip_network(f"{a}/{prefix}", strict=False)
-    for b in blocking._blocks_for_reading():   # su red ya está bloqueada: nada más que hacer
+    net = ipaddress.ip_network(f"{a}/{64 if a.version == 6 else 24}", strict=False)
+    for b in blocking._blocks_for_reading():   # ya frenada, o su red ya bloqueada: nada más que hacer
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
         exp = _base._parse_dt(b.get("expires_at"))
-        if rv.get("tool") == "nft_net" and (exp is None or exp > now):
+        if exp is not None and exp <= now:
+            continue
+        if rv.get("tool") == "nft_sshslow" and str(rv.get("ip")) == str(a):
+            return tr("already slowed down in the kernel"), {**rv, "existing": True}
+        if rv.get("tool") == "nft_net":
             try:
                 if a in ipaddress.ip_network(str(rv.get("net"))):
                     return tr("already covered by the block of its network {net}", net=str(rv.get("net"))), \
                         {**rv, "existing": True}
             except ValueError:
                 continue
-    members = []
+    members = 0
     for b in blocking._blocks_for_reading():
         if not blocking._evictable(b):
             continue
@@ -539,15 +544,12 @@ def _when_full(finding: dict, ip: str, cfg: dict | None, now) -> tuple[str, dict
             m = ipaddress.ip_address(str((b.get("revert") or {}).get("ip")))
         except ValueError:
             continue
-        if m.version == a.version and m in net:
-            members.append(m)
-    groups = {ipaddress.ip_network(f"{m}/64", strict=False) for m in members} if a.version == 6 else set(members)
-    if a.is_global and len(groups) >= _base.NET_AGG_MIN - 1 and not _net_protected(str(net), cfg) \
+        members += m.version == a.version and m in net
+    if a.is_global and members >= _base.NET_AGG_MIN - 1 and not _net_protected(str(net), cfg) \
             and nft._nft_available() and nft._nft_setup_net():
-        f = {"kind": "auth_bruteforce", "sev": "high", "target": {"net": str(net), "ips": [str(m) for m in members[:16]]},
-             "fp_key": f"net_full|{net}",
+        f = {"kind": "auth_bruteforce", "sev": "high", "target": {"net": str(net)}, "fp_key": f"net_full|{net}",
              "detail": tr("network {net}: blocked as a whole for a short time, the automatic blocks are at their "
-                          "ceiling ({n} of its addresses already in)", net=str(net), n=len(members))}
+                          "ceiling ({n} of its addresses already in)", net=str(net), n=members)}
         rv = {"tool": "nft_net", "net": str(net)}
         with intents._write_ahead(f, rv, _base.DEFAULT_TTL_MIN) as w:
             r = nft._nft_put_rv(rv, w.ttl_min)
@@ -558,6 +560,16 @@ def _when_full(finding: dict, ip: str, cfg: dict | None, now) -> tuple[str, dict
                           "ttl_min": _base.DEFAULT_TTL_MIN})
             return tr("covered by the block of its network {net} for a short time (the automatic blocks are at their "
                       "ceiling)", net=str(net)), rv
+    if nft._nft_available() and nft._nft_setup_sshslow():
+        ttl = int(ttl_min or _base.DEFAULT_TTL_MIN)
+        rv = {"tool": "nft_sshslow", "ip": str(a)}
+        with intents._write_ahead(finding, rv, ttl) as w:
+            r = nft._nft_put_rv(rv, w.ttl_min)
+            if r.returncode == 0:
+                w.commit(now=now)
+        if r.returncode == 0:
+            return tr("automatic blocks are at their ceiling with stronger evidence: new SSH connections from this "
+                      "address are slowed down in the kernel ({d})", d=_span_text(ttl)), rv
     return tr("automatic blocks are at their ceiling with stronger evidence: this address is watched, not blocked yet"), None
 
 
@@ -596,7 +608,7 @@ def _net_block(finding: dict, cfg: dict | None, now, ttl_min: int | None) -> tup
         # su fuerza. Con el techo lleno de prueba igual o más fuerte, se agrega a su red o espera
         strength = blocking.proof_strength(finding)
         if not blocking.make_room(now, strength):
-            return _when_full(finding, ip, cfg, now)
+            return _when_full(finding, ip, cfg, now, ttl_min)
         finding = {**finding, "evictable": strength}
     status, revert = tier1._execute_tier1(finding, cfg, ttl_min=ttl_min)
     if revert and ip and not revert.get("existing"):   # 07-#7: lo que ya estaba bloqueado no es reincidencia

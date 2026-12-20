@@ -77,13 +77,19 @@ def _evictable(b: dict) -> bool:
 
 
 def proof_strength(finding: dict | None) -> int:
-    """Lo que pesa la prueba de una fuerza bruta automática: sus fallos y, más, los nombres de cuenta que no existen."""
+    """Lo que pesa la prueba de una fuerza bruta automática. R1 (revisión de la pista de respuesta): que no se infle
+    barato: los fallos cuentan por órdenes de magnitud (doblarlos suma uno) y los nombres de cuenta que no existen,
+    hasta unos pocos. Para pesar más que un atacante corriente hace falta un volumen que solo se consigue haciendo de
+    verdad lo que la prueba dice, y aun así nada que ya esté se suelta por uno igual de fuerte."""
     t = (finding or {}).get("target") if isinstance((finding or {}).get("target"), dict) else {}
     try:
-        fails = int(t.get("fails") or 0)
+        fails = max(0, int(t.get("fails") or 0))
     except (TypeError, ValueError):
         fails = 0
-    return max(0, fails) + 3 * len(t.get("invalid_users") or [])
+    return fails.bit_length() + min(len(t.get("invalid_users") or []), STRENGTH_INVALID_MAX)
+
+
+STRENGTH_INVALID_MAX = 4
 
 
 def make_room(now=None, strength: int = 0) -> bool:

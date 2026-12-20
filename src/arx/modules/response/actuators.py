@@ -648,8 +648,8 @@ class _Usermod(Actuator):
 
 # los elementos de nft en el orden de nft._NFT_ELEMENT (la prueba de R1 lo comprueba)
 NFT_TOOLS = ("nft", "nft_ip", "nft_c2", "nft_c2u", "nft_c2s", "nft_c2u_peer", "nft_tarpit", "nft_flood", "nft_ctr_iso",
-             "nft_net", "nft_scan")
-_NFT_PROPS = {"nft_ip": {"liftable": True}, "nft_scan": {"liftable": True},
+             "nft_net", "nft_scan", "nft_sshslow")
+_NFT_PROPS = {"nft_ip": {"liftable": True}, "nft_scan": {"liftable": True}, "nft_sshslow": {"liftable": True},
               "nft_tarpit": {"liftable": True}, "nft_net": {"liftable": True},
               "nft_c2": {"liftable": True, "never_lifts": True}, "nft_c2u": {"never_lifts": True},
               "nft_c2s": {"never_lifts": True},

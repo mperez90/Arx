@@ -1896,6 +1896,40 @@ CAMPAIGN_NAMES_SHOWN = 6
 _campaign: dict = {"at": float("-inf"), "state": None}
 
 
+def _blocked_now():
+    """R1: ¿está bloqueada esta dirección ahora (un /32 vigente o su red)? Se lee el registro de Arx una sola vez por
+    lectura del log, y solo si hace falta."""
+    memo: dict = {}
+
+    def check(ip: str) -> bool:
+        if "blocks" not in memo:
+            try:
+                from arx.modules import response
+                memo["blocks"] = list(response._load_blocks())
+                memo["now"] = response._now()
+            except Exception:  # noqa: BLE001 - sin saberlo, se da por no bloqueada: lo lento la sigue mirando
+                memo["blocks"], memo["now"] = [], None
+        try:
+            a = ipaddress.ip_address(ip)
+        except ValueError:
+            return False
+        for b in memo["blocks"]:
+            rv = b.get("revert") if isinstance(b, dict) and isinstance(b.get("revert"), dict) else {}
+            exp = b.get("expires_at")
+            if exp and memo["now"] is not None and str(exp) <= memo["now"].isoformat(timespec="seconds"):
+                continue
+            if rv.get("tool") in ("nft_ip", "ufw_ip") and str(rv.get("ip")) == str(a):
+                return True
+            if rv.get("tool") == "nft_net":
+                try:
+                    if a in ipaddress.ip_network(str(rv.get("net"))):
+                        return True
+                except ValueError:
+                    continue
+        return False
+    return check
+
+
 def source_ports(ips) -> dict[str, set[int]]:
     """M7: los puertos de origen con los que cada una de estas direcciones habló con sshd en las últimas 24 h."""
     slow = _win_read("auth_slow", {}) or {}
@@ -2774,6 +2808,7 @@ def read_auth_log(now: float | None = None) -> list[dict]:
                    src_port=port)
     fired = []
     own = None
+    burst_now: set = set()   # las direcciones cuya ráfaga se avisa en este lote
     for ip, e in win.items():   # los fallos de la ventana: los de antes y los que llegan justo después (retardo de sshd)
         for user, at in list((e.get("ok") or {}).items()):
             if now - at <= GUESSED_LATE_S and e.get("fails", 0) >= GUESSED_AFTER \
@@ -2790,8 +2825,15 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             # conexión puede estar en el lote siguiente (revisión de corrección). Se espera un lote, y solo uno
             e["key_waited"] = True
             continue
-        if e["fails"] >= AUTH_THRESHOLD and not e.get("fired"):
-            e["fired"] = True  # una alerta por IP y ventana; la dedup de response hace el resto
+        # R1 (revisión de la pista de respuesta): la ráfaga vuelve a avisar cada vez que sus fallos doblan el escalón
+        # anterior. Antes avisaba una vez por ventana dando por hecho que se había bloqueado; si no se bloqueó (un
+        # origen conocido, el techo lleno), el atacante seguía sin que nada se volviera a mirar. La huella cambia con los
+        # fallos, y lo que ya está bloqueado no se bloquea dos veces (response._already_blocked)
+        again = e.get("fired") and e["fails"] >= int(e.get("next") or 2 * AUTH_THRESHOLD)
+        if e["fails"] >= AUTH_THRESHOLD and (not e.get("fired") or again):
+            e["next"] = 2 * int(e.get("next") or AUTH_THRESHOLD) if e.get("fired") else 2 * AUTH_THRESHOLD
+            e["fired"] = True  # una alerta por IP y escalón; la dedup de response hace el resto
+            burst_now.add(ip)
             user = max(e["users"], key=e["users"].get)
             own = own if own is not None else _own_addresses()
             if ip in own and (inside := internal_bruteforce(ip, e, user)):
@@ -2811,14 +2853,16 @@ def read_auth_log(now: float | None = None) -> list[dict]:
                            **_known_of(slow.get(ip))},
             })
     # B105: lo lento. Solo las IP de las que llegó algo en este lote, y como mucho una vez por hora cada una; la
-    # ráfaga de arriba, si la hubo, ya se avisó y se bloqueó (el mismo origen con la huella de la ráfaga)
+    # ráfaga de arriba, si la hubo, ya se avisó (el mismo origen con la huella de la ráfaga)
     batch_ips = []
+    blocked = _blocked_now()
     for ip, s in slow.items():
         if not s.pop("new", False):
             continue
         batch_ips.append(ip)
-        if (win.get(ip) or {}).get("fired"):
-            continue   # su ráfaga ya se avisó y se bloqueó en los últimos 10 min: el mismo origen no se avisa dos veces
+        if ip in burst_now or ((win.get(ip) or {}).get("fired") and blocked(ip)):
+            continue   # su ráfaga se acaba de avisar (la respuesta va con ella), o ya está bloqueada: no se avisa dos veces
+        # R1: si su ráfaga no se bloqueó (un origen conocido, el techo lleno), lo lento la sigue mirando
         reasons = _slow_reasons(s)
         if not reasons or (s.get("fired") and now - float(s["fired"]) < SLOW_REFIRE_S):
             continue

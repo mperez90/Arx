@@ -9833,4 +9833,14 @@ ES = {
         "cubierta por el bloqueo de su red {net} por poco tiempo (los bloqueos automáticos están en su techo)",
     "already covered by the block of its network {net}":
         "ya cubierta por el bloqueo de su red {net}",
+    "                 ⚠ the block sets could not be rebuilt with their element ceiling: {error}  ·  arx doctor":
+        "                 ⚠ los sets de bloqueo no se pudieron rehacer con su techo de elementos: {error}  ·  arx doctor",
+    "the block sets could not be rebuilt with their element ceiling ({tries} tries, last {at}): {error}":
+        "los sets de bloqueo no se pudieron rehacer con su techo de elementos ({tries} intentos, el último {at}): {error}",
+    "Arx retries every hour; send this line to support if it keeps failing":
+        "Arx lo reintenta cada hora; si sigue fallando, envía esta línea al soporte",
+    "already slowed down in the kernel":
+        "ya frenada en el núcleo",
+    "automatic blocks are at their ceiling with stronger evidence: new SSH connections from this address are slowed down in the kernel ({d})":
+        "los bloqueos automáticos están en su techo con pruebas más fuertes: las conexiones SSH nuevas desde esta dirección se frenan en el núcleo ({d})",
 }

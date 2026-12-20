@@ -16,7 +16,7 @@ from datetime import timedelta
 from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import selfnet, vitals
-from arx.modules.response import _base, actuators, blocking, confinement, decide, identity, intents, netmem
+from arx.modules.response import _base, actuators, blocking, confinement, decide, identity, intents, netmem, policy
 
 
 # ── ejecución Tier 1 ─────────────────────────────────────────────────────────
@@ -181,11 +181,13 @@ _NFT_ELEMENT = {"nft": lambda r: (f"block_{_proto_of(r)}", str(_port_of(r))),
                 "nft_flood": lambda r: (f"{_flood_set(r)}{_ip_of(r).version}", str(_ip_of(r))),
                 "nft_ctr_iso": lambda r: (f"ctr_iso{_ip_of(r).version}", str(_ip_of(r))),
                 "nft_net": lambda r: (f"block_net{_net_of(r).version}", str(_net_of(r))),
-                "nft_scan": lambda r: (f"scan_block{_ip_of(r).version}", str(_ip_of(r)))}
+                "nft_scan": lambda r: (f"scan_block{_ip_of(r).version}", str(_ip_of(r))),
+                "nft_sshslow": lambda r: (f"sshslow{_ip_of(r).version}", str(_ip_of(r)))}
 
 # 05-B R1b: la preparación de los sets que la necesitan antes de reponer sus elementos, por herramienta (el registro la
 # da como `setup`). Con enlace tardío: lo que una prueba sustituya en nft también llega, y ruff ve los nombres
-SETUPS = {"nft_net": lambda: _nft_setup_net(), "nft_scan": lambda: _nft_setup_scan()}
+SETUPS = {"nft_net": lambda: _nft_setup_net(), "nft_scan": lambda: _nft_setup_scan(),
+          "nft_sshslow": lambda: _nft_setup_sshslow()}
 
 
 def _element_of(r) -> tuple[str, str]:
@@ -780,6 +782,8 @@ def restore_kernel_blocks(now=None) -> dict | None:
         return {**found, "detail": f"{found['detail']} · {note}"}
     if not missing:
         return None
+    if restored == missing and not flushed and time.monotonic() - _migration["done_at"] < MIGRATION_QUIET_S:
+        return None   # R4: lo que se coló durante una migración propia, ya repuesto: no es un borrado
     return _restore_found(flushed, restored, missing)
 
 
@@ -880,7 +884,8 @@ def _ruleset_generation() -> int | None:
 # (restore_kernel_blocks, desde el registro).
 _BLOCK_SETS = {"block_ipv4": "ipv4_addr", "block_ipv6": "ipv6_addr"}
 MIGRATE_RETRY_S = 3600.0
-_migration = {"tried": float("-inf")}
+MIGRATION_QUIET_S = 900.0   # R4: lo que falte justo después de una migración propia se repone sin anunciarlo
+_migration = {"tried": float("-inf"), "done_at": float("-inf")}
 _MIGRATE_CHUNK = 500
 _DUR_RE = re.compile(r"(\d+)(ms|d|h|m|s)")
 
@@ -964,13 +969,47 @@ def _rules_naming(listing: str, names) -> dict[str, list[tuple[int, str, bool]]]
     return out
 
 
+def _registry_elements(name: str, now=None) -> dict[str, int | None]:
+    """R4: lo que el registro de Arx (bloqueos vigentes e intenciones aún sin registrar) tiene en este set, con lo que
+    le queda: la migración lo incluye, así que nada de lo que se añadía a la vez se pierde."""
+    now = now or _base._now()
+    out: dict[str, int | None] = {}
+    for b in list(blocking._load_blocks()) + list(intents._load_intents()):
+        rv = b.get("revert") if isinstance(b, dict) and isinstance(b.get("revert"), dict) else None
+        if rv is None or intents._tool_of(rv) not in ("nft_ip",):
+            continue
+        try:
+            set_name, elem = _element_of(rv)
+        except ValueError:
+            continue
+        if set_name != name:
+            continue
+        exp = _base._parse_dt(b.get("native_until") or b.get("expires_at"))
+        left = None if exp is None else int((exp - now).total_seconds()) + 60 * _base.NATIVE_MARGIN_MIN
+        if left is None or left > 0:
+            out[elem] = left if left is None or elem not in out or out[elem] is None else max(left, out[elem])
+    return out
+
+
+def _sized(count: int) -> int:
+    """R3: el techo del set: el de siempre, o lo que haya con margen (una potencia de dos, al menos el doble): un host
+    con más elementos que el techo nunca se queda sin él."""
+    return max(_base.NFT_SET_SIZE, 1 << max(0, (2 * count - 1).bit_length()))
+
+
 def migrate_block_sets(listing: str | None = None) -> bool | None:
-    """Recrea con techo (NFT_SET_SIZE) los sets de bloqueo que no lo tienen. True si se migró, False si nft lo rechazó
-    o no se pudo leer lo que había, None si no hacía falta."""
+    """Recrea con techo los sets de bloqueo que no lo tienen. True si se migró, False si nft lo rechazó o no se pudo
+    leer lo que había, None si no hacía falta. Bajo el cerrojo del estado (R4): quien va a añadir un bloqueo anota antes
+    su intención con él, y lo anotado entra en la transacción."""
     terse = _table_listing() if listing is None else listing
     todo = _needs_size(terse or "")
     if not todo:
         return None
+    with config.locked():
+        return _migrate(todo)
+
+
+def _migrate(todo: list[str]) -> bool:
     try:
         full = runcmd.run(["nft", "-a", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True,
                           timeout=30).stdout or ""
@@ -995,22 +1034,53 @@ def migrate_block_sets(listing: str | None = None) -> bool | None:
                              else f"insert rule inet arx {chain} {text_g}")
             anchor, group = handle, []
     for n in todo:
+        merged = {addr: left for addr, left in elements[n] if left is None or left > 0}
+        for addr, left in _registry_elements(n).items():   # R4: lo que se estaba añadiendo a la vez
+            if addr not in merged or (merged[addr] is not None and (left is None or left > merged[addr])):
+                merged[addr] = left
         script.append(f"delete set inet arx {n}")
-        script.append(f"add set inet arx {n} {{ type {_BLOCK_SETS[n]}; flags timeout; size {_base.NFT_SET_SIZE}; }}")
-        items = [f"{addr} timeout {left}s" if left else addr for addr, left in elements[n] if left is None or left > 0]
+        script.append(f"add set inet arx {n} {{ type {_BLOCK_SETS[n]}; flags timeout; size {_sized(len(merged))}; }}")
+        items = [f"{addr} timeout {left}s" if left else addr for addr, left in merged.items()]
         for i in range(0, len(items), _MIGRATE_CHUNK):
             script.append(f"add element inet arx {n} {{ {', '.join(items[i:i + _MIGRATE_CHUNK])} }}")
     script += readd
     try:
         r = runcmd.run(["nft", "-f", "-"], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=60)
-    except (OSError, subprocess.TimeoutExpired):
+    except (OSError, subprocess.TimeoutExpired) as e:
+        _migration_failed(str(e))
         return False
     from arx.modules import sweepcache
     sweepcache.forget(("nft",))
     if r.returncode != 0:
-        vitals.swallowed("response.migrate_block_sets", RuntimeError((r.stderr or "").strip()[:200]))
+        _migration_failed((r.stderr or "").strip())
         return False
+    _migration["done_at"] = time.monotonic()
+    try:
+        _migration_state().unlink()
+    except OSError:
+        pass
     return True
+
+
+def _migration_state():
+    return config.state_dir() / "nft-migration.json"
+
+
+def _migration_failed(err: str) -> None:
+    """R3: un rechazo se dice en `arx status` y en `arx doctor`, con lo que contestó nft (y se reintenta cada hora)."""
+    vitals.swallowed("response.migrate_block_sets", RuntimeError(err[:200]))
+    prev = config.read_json(_migration_state(), {}) or {}
+    try:
+        config.write_json(_migration_state(), {"error": err[:400], "at": _base._iso(_base._now()),
+                                               "tries": int(prev.get("tries") or 0) + 1})
+    except OSError as _err:   # sin sitio para anotarlo, queda en el contador de arx doctor
+        vitals.swallowed("response.migrate_block_sets", _err)
+
+
+def migration_problem() -> dict | None:
+    """El último rechazo de la migración de los sets de bloqueo, si sigue sin resolverse: {error, at, tries}."""
+    st = config.read_json(_migration_state(), {}) or {}
+    return st if isinstance(st, dict) and st.get("error") else None
 
 
 def _nft_setup() -> bool:
@@ -1300,6 +1370,40 @@ def _run_nft_cmds(cmds: list[list[str]], own: bool = False) -> bool:
     finally:
         if cmds:
             sweepcache.forget(("nft",))
+
+
+SSHSLOW_RATE = "2/minute burst 2 packets"   # conexiones SSH nuevas por origen frenado
+
+
+def _nft_setup_sshslow() -> bool:
+    """R1 (revisión de la pista de respuesta): el freno de SSH por origen. Lo que no cabe ya en el techo de bloqueos
+    automáticos no se queda sin nada: sus conexiones SSH nuevas pasan por un límite por dirección en el núcleo (un set
+    con plazo y techo propios, fuera del de los bloqueos /32). Los puertos de SSH, en un set que se pone al día."""
+    if not _nft_setup():
+        return False
+    listing = _table_listing()
+    if listing is None:
+        return False
+    ports = sorted(p for p in policy.ssh_ports() if isinstance(p, int) and 0 < p < 65536) or [22]
+    script = []
+    for fam in ("4", "6"):
+        if f"set sshslow{fam} " not in listing:
+            script.append(f"add set inet arx sshslow{fam} {{ type ipv{fam}_addr; flags timeout; "
+                          f"size {_base.NFT_SET_SIZE}; }}")
+    if "set sshports " not in listing:
+        script.append("add set inet arx sshports { type inet_service; }")
+    script += ["flush set inet arx sshports", f"add element inet arx sshports {{ {', '.join(map(str, ports))} }}"]
+    if "@sshslow4" not in _nft_chain(listing, "input"):
+        for fam, addr in (("4", "ip"), ("6", "ip6")):
+            script.append(f"add rule inet arx input ct state new tcp dport @sshports {addr} saddr @sshslow{fam} "
+                          f"meter arx_sshs{fam} {{ {addr} saddr limit rate over {SSHSLOW_RATE} }} drop")
+    try:
+        r = runcmd.run(["nft", "-f", "-"], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    from arx.modules import sweepcache
+    sweepcache.forget(("nft",))
+    return r.returncode == 0
 
 
 def _nft_setup_net() -> bool:

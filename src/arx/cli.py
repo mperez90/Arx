@@ -413,6 +413,9 @@ def cmd_status(args: argparse.Namespace) -> int:
               tr("  kernel brake   not available: {why}", why=str(brake.get("why") or "—")[:120]))
     print(tr("  T1 blocks      {n} active", n=len(response._load_blocks()))
           + (tr("   ⚠ SAFETY BRAKE active") if response.breaker_tripped() else ""))
+    if (mig := response.migration_problem()):   # R3: los sets de bloqueo de antes, sin su techo
+        print(tr("                 ⚠ the block sets could not be rebuilt with their element ceiling: {error}  ·  "
+                 "arx doctor", error=str(mig.get("error") or "?")[:160]))
     for q in response.exhausted_quotas():   # B3: también los cupos propios de la red
         if q.get("quota") != "total":
             print(tr("                 ⚠ hourly quota used up: {quota} ({n} of {limit})", quota=response.quota_text(q),
