@@ -267,12 +267,21 @@ def note_first_start() -> None:
         pass
 
 
+def _config_present() -> bool:
+    """¿Hay configuración de Arx que pasar? (sin crear /etc/arx: en una instalación nueva aún no existe)"""
+    env = os.environ.get("ARX_CONFIG_DIR")
+    return os.path.isdir(env) if env else os.path.isdir("/etc/arx")
+
+
 def command() -> int:
-    """`arx migrate-state` (el postinst): solo durante la instalación del paquete de Arx."""
+    """`arx migrate-state` (el postinst): solo durante la instalación del paquete de Arx. W5: también en una instalación
+    nueva (sin configuración aún), para dejar dicho que el primer arranque del gate es una primera vez."""
     if not in_package_transaction():
         print("arx migrate-state: only while the Arx package is being installed", file=sys.stderr)
         return 1
     note_first_start()
+    if not _config_present():
+        return 0
     return run()
 
 

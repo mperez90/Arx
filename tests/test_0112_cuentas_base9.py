@@ -298,12 +298,19 @@ class W5TheStateGoneWhileTheGateWasStopped(_Restart):
         self.assertEqual(self.k.auth_seal, "gone")
         self._nothing_loosening_was_taken()
 
-    def test_without_the_tpm_and_without_its_key_the_installed_version_and_the_accounts_are_enough(self):
-        self._gone_and_changed(key_too=True)
-        (config.state_dir() / state_migrate.MARK).write_text("0.1.2\n")
+    def test_accounts_and_the_mark_of_the_version_are_also_there_on_a_first_start(self):
+        """Una instalación desde el código (o una nueva antes de que el paquete lo dijera): las cuentas y la marca de la
+        versión, sin estado ni su llave. Es una primera vez, no un aviso."""
+        self.start()
+        sd = config.state_dir()
+        for name in (accounts.GATE_STATE, selfprotect.GATE_SEAL + ".tpmkey"):
+            os.unlink(sd / name)
+        (sd / state_migrate.MARK).write_text("0.1.2\n")
+        tpmseal._keys.clear()
         self.restart()
-        self.assertEqual(self.k.auth_seal, "gone")
-        self._nothing_loosening_was_taken()
+        self.assertEqual(self.k.auth_seal, "empty")
+        self.assertEqual([e for e in self.k.events if e["action"] == "self_state_gone"], [])
+        self.assertFalse(self.k.auth.get("prudent"))
 
     def test_with_the_tpm_and_its_sealed_key_it_is_forged(self):
         self._gone_and_changed(tpm=True)
@@ -363,6 +370,15 @@ class W5TheStateGoneWhileTheGateWasStopped(_Restart):
             self.assertEqual(state_migrate.command(), 1)                          # fuera de la instalación, no
         self.assertFalse(mark.exists())
         self.assertEqual(state_migrate.FIRST_MARK, selfprotect.FIRST_MARK)
+
+    def test_a_new_install_is_told_without_creating_the_configuration(self):
+        conf = os.path.join(self.tmp, "sin-configurar")
+        with mock.patch.dict(os.environ, {"ARX_CONFIG_DIR": conf}), \
+                mock.patch.object(state_migrate, "in_package_transaction", lambda: True), \
+                mock.patch.object(state_migrate, "run", lambda out=None: self.fail("nada que pasar")):
+            self.assertEqual(state_migrate.command(), 0)
+        self.assertTrue((config.state_dir() / state_migrate.FIRST_MARK).exists())
+        self.assertFalse(os.path.exists(conf))
 
     def test_what_only_hardens_is_kept(self):
         self.sealed_once()

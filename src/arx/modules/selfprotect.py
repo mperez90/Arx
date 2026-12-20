@@ -297,30 +297,18 @@ def _present(path) -> bool:
 
 
 def _state_traces() -> bool:
-    """W5: ¿quedan rastros de que este gate ya tuvo su estado? Su llave, o que esta versión se instaló (su marca) en un
-    servidor que se gobierna con cuentas o con la autoprotección."""
-    from arx import tpmseal, state_migrate
-    try:
-        if _present(tpmseal._key_path(GATE_SEAL)):
-            return True
-        if not _present(config.state_dir() / state_migrate.MARK):
-            return False
-        if _present(config.config_dir() / "accounts.json"):
-            return True
-        try:
-            cfg = read_capped(config.config_path())
-        except (ValueError, RecursionError):
-            cfg = None
-        cfg = cfg if isinstance(cfg, dict) else {}
-        return bool(cfg.get("accounts_since")) or (cfg.get("protect") or {}).get("enabled") is True
-    except OSError:
-        return False
+    """W5: ¿quedan rastros de que este gate ya tuvo su estado? Su llave (tpmseal la escribe junto al estado la primera
+    vez que lo sella, con TPM o sin él; el estado solo existe si el gate gobierna con cuentas o con el contador del TPM).
+    accounts_since, accounts.json o la marca de la versión también están en un primer arranque de verdad (una
+    instalación nueva, desde una versión sin estado del gate, o desde el código): no lo distinguen."""
+    from arx import tpmseal
+    return _present(tpmseal._key_path(GATE_SEAL))
 
 
 def _missing_verdict() -> str:
     """W5: gate-auth.json no está (o está vacío). Una primera vez de verdad (la dejó dicha el paquete) es «empty». Si no:
-    con TPM, en una máquina que ya selló, «forged»; con o sin TPM, con rastros de que este gate ya tuvo su estado,
-    «gone» (desapareció con el gate parado)."""
+    con TPM, en una máquina que ya selló, «forged»; con o sin TPM, con rastros de que este gate ya tuvo su estado (su
+    llave), «gone» (desapareció con el gate parado)."""
     from arx import tpmseal
     if _first_start_marked():
         return "empty"

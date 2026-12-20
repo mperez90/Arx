@@ -216,10 +216,9 @@ if [ -n "\$CHANGED" ]; then
 fi
 MARK=/run/arx/package-upgrade-active
 # 0.1.2 (U1): los ficheros que vigila el gate, a la forma que lee el cargador estricto, ANTES de cualquier otra orden
-# de la versión nueva (refresh-maintenance ya lee config.json). Lo que no se pueda pasar se dice aquí.
-if [ -d /etc/arx ]; then
-  /usr/bin/arx migrate-state || true
-fi
+# de la versión nueva (refresh-maintenance ya lee config.json). Lo que no se pueda pasar se dice aquí. W5: también en
+# una instalación nueva (sin /etc/arx aún): deja dicho que el primer arranque del gate es una primera vez.
+/usr/bin/arx migrate-state || true
 if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
   /usr/bin/arx service refresh-maintenance >/dev/null 2>&1 || true
   if [ -f "\$MARK" ]; then
