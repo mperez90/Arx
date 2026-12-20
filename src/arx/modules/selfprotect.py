@@ -5530,17 +5530,48 @@ def _umount_detach(point: str) -> bool:
 def detach_over(path: str, want: dict, tries: int = 8) -> bool:
     """Lo montado encima de `path` que no es su sistema de ficheros de este arranque (`want`), fuera, solo en el espacio
     de montajes de este proceso (nunca en el del sistema): uno a uno, desde arriba, hasta ver otra vez el suyo. True si
-    al final `path` está en `want`."""
+    al final `path` está en `want`. Si el proceso arrancó con lo de encima ya puesto, el montaje con el que systemd le
+    dejaba escribir en su directorio de estado (ReadWritePaths=) era el de lo de encima, y lo de debajo queda de solo
+    lectura: ese, otra vez de lectura y escritura, como lo dejaba systemd."""
     if not own_mount_ns():
         return False
     for _ in range(tries):
         now = config._fs_id(path)
         if config._same_fs(now, want):
-            return True
+            break
         point = config.mount_point(path)
         if point is None or point == "/" or not _umount_detach(point):
             return False
-    return config._same_fs(config._fs_id(path), want)
+    if not config._same_fs(config._fs_id(path), want):
+        return False
+    state = config.existing_state_dir()
+    if state is not None and os.path.abspath(str(state)) == os.path.abspath(path) and not os.access(path, os.W_OK):
+        _remount_rw(path)
+    return True
+
+
+# statvfs → mount(2): lo que se conserva al volver a montar de lectura y escritura (MS_REMOUNT|MS_BIND cambia los
+# indicadores de ese montaje por exactamente los que se le pasan)
+_KEEP_FLAGS = ((getattr(os, "ST_NOSUID", 2), 2), (getattr(os, "ST_NODEV", 4), 4), (getattr(os, "ST_NOEXEC", 8), 8),
+               (getattr(os, "ST_NOATIME", 1024), 1024), (getattr(os, "ST_NODIRATIME", 2048), 2048),
+               (getattr(os, "ST_RELATIME", 4096), 1 << 21))
+MS_REMOUNT, MS_BIND = 32, 4096
+
+
+def _remount_rw(path: str) -> bool:
+    """El montaje de `path`, en el espacio de montajes de este proceso, de lectura y escritura (con sus nosuid, nodev,
+    noexec y los de la hora de acceso, como estaban)."""
+    import ctypes
+    try:
+        st = os.statvfs(path)
+        flags = MS_REMOUNT | MS_BIND
+        for st_flag, ms_flag in _KEEP_FLAGS:
+            if st.f_flag & st_flag:
+                flags |= ms_flag
+        libc = ctypes.CDLL(None, use_errno=True)
+        return libc.mount(b"none", os.fsencode(path), None, ctypes.c_ulong(flags), None) == 0
+    except (OSError, AttributeError):
+        return False
 
 
 def republish_places() -> None:

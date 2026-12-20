@@ -1020,6 +1020,48 @@ class TheConfigurationUnderAnotherFilesystem(t._Clean):
         self.assertEqual(config.load_config(), {"protect": {"enabled": False}})
 
 
+class BeforeWritingItLooks(_Places):
+    """Con el disco en marcha, antes de escribir en un directorio de Arx se mira si sigue siendo el de este arranque:
+    lo que se escribiría encima de otro sistema de ficheros no llega ahí ni en el rato hasta la vuelta siguiente."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(config._rest_guard.update, roots=())
+        self.addCleanup(config._cover_judged.update, at=float("-inf"), away=[])
+        config.enforce_rest([self.s])
+
+    def test_taken_off_it_writes_in_its_own(self):
+        self.away, self.unit_up = True, True
+
+        def detach(path, want, tries=8):
+            self.away = False
+            return True
+        with mock.patch.object(sdbus, "show_many", lambda names, props, path=None:
+                               {u: {"ActiveState": "active"} for u in names}), \
+                mock.patch.object(selfprotect, "detach_over", detach):
+            with open(os.path.join(self.s, "nuevo.json"), "w") as f:
+                f.write("{}")
+        self.assertEqual(config.take_covered(), [self.s])     # y lo dice
+
+    def test_if_it_cannot_it_does_not_write_there(self):
+        self.away = True
+        with mock.patch.object(sdbus, "show_many", lambda names, props, path=None:
+                               {u: {"ActiveState": "active"} for u in names}), \
+                mock.patch.object(selfprotect, "detach_over", lambda path, want, tries=8: False):
+            with self.assertRaises(OSError):
+                open(os.path.join(self.s, "nuevo.json"), "w")
+        self.assertFalse(os.path.exists(os.path.join(self.s, "nuevo.json")))
+
+    def test_started_with_it_on_top_its_state_directory_is_writable_again(self):
+        want = config._fs_id(self.s)
+        remounted = []
+        with mock.patch.object(selfprotect, "own_mount_ns", lambda: True), \
+                mock.patch.object(selfprotect.os, "access", lambda path, mode, *a, **kw: False), \
+                mock.patch.object(selfprotect, "_remount_rw", lambda path: remounted.append(path) or True):
+            self.assertTrue(selfprotect.detach_over(self.s, want))
+        self.assertEqual(remounted, [self.s])
+
+
 class TwoViewsOfTheDisk(_AccountsGate):
     """Con dos vistas del disco (otro sistema de ficheros encima en una), el gate contesta sobre lo que leyó quien
     pregunta: lo que el gate no ha visto no se da por bueno."""

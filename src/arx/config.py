@@ -537,10 +537,42 @@ def _under_rest(p: str) -> bool:
     return not (run is not None and (p == str(run) or p.startswith(str(run) + os.sep)))
 
 
+_judging = threading.local()
+_cover_judged: dict = {"at": float("-inf"), "away": []}
+
+
+def _cover_check(event: str, args: tuple) -> None:
+    """Con el disco en marcha, antes de escribir en un directorio de Arx: si ya no está en su sistema de ficheros de
+    este arranque (otro encima, o desmontado), se juzga en el momento (places_away: lo de encima, quitado de delante en
+    el espacio de montajes del proceso). Si sigue fuera, no se escribe: lo que se escribiría en su lugar no llega ahí ni
+    en el rato hasta la vuelta siguiente del proceso."""
+    if getattr(_judging, "on", False):
+        return
+    targets = [p for p in (_absolute(x, fd) for x, fd in _rest_paths(event, args)) if p is not None and _under_rest(p)]
+    if not targets or not _raw_away():
+        return
+    now = time.monotonic()
+    if now - _cover_judged["at"] < 1.0:          # juzgado hace nada (el juicio pregunta a systemd): lo mismo
+        away = _cover_judged["away"]
+    else:
+        _judging.on = True
+        try:
+            away = places_away()
+        finally:
+            _judging.on = False
+        _cover_judged.update(at=now, away=list(away))
+    for p in targets:
+        if any(p == a or p.startswith(a + os.sep) for a in away):
+            raise OSError(errno.EROFS, "Arx's directory is not the one of this boot", p)
+
+
 def _rest_audit(event: str, args: tuple) -> None:
-    if not _rest["on"] or event not in _REST_EVENTS or getattr(_despite, "on", False):
+    if event not in _REST_EVENTS or getattr(_despite, "on", False):
         return
     if not _rest_guard["roots"]:
+        return
+    if not _rest["on"]:
+        _cover_check(event, args)
         return
     for path, dir_fd in _rest_paths(event, args):
         p = _absolute(path, dir_fd)
