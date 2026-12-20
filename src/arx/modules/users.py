@@ -54,6 +54,7 @@ from __future__ import annotations
 import fnmatch
 import glob
 import json
+import errno
 import os
 import re
 import shutil
@@ -165,6 +166,8 @@ LOGIN_DAYS = 90
 KEYS_LARGE = 1 << 20          # un authorized_keys de más de 1 MiB es muy raro: se dice como hecho de la cuenta
 SSHD_MAX_LINE = 16 * 1024     # OpenSSH, SSH_MAX_PUBKEY_BYTES: una línea más larga sshd no la toma por una llave
 READ_CHUNK = 1 << 16
+ROOT_MAX_LINE = 16 << 20       # passwd, group, shadow, sudoers: una línea de más de 16 MiB no la escribe nada normal
+LONG_LINES: dict[str, int] = {}   # {fichero: líneas así} de lo leído en este inventario (se dice como hecho del servidor)
 MAX_LINK_HOPS = 40           # como el núcleo (ELOOP): más saltos y el enlace no lleva a ningún sitio
 LATE_JOIN_S = 5.0             # al vencer un presupuesto: lo que se espera a lo que se acaba de matar
 NSS_BUDGET_S = 5.0            # enumerar un directorio (LDAP, sssd) que tarda: lo que llegue en ese tiempo
@@ -248,6 +251,11 @@ def _open_lines(path: str, follow: bool = False):
 
     def lines():
         pending: list[bytes] = []
+        size, skipping = 0, False   # una línea de más de ROOT_MAX_LINE se descarta sin juntarla (y se anota)
+
+        def too_long():
+            LONG_LINES.setdefault(path, 0)
+            LONG_LINES[path] += 1
         try:
             while True:
                 try:
@@ -258,14 +266,31 @@ def _open_lines(path: str, follow: bool = False):
                     break
                 parts = chunk.split(b"\n")
                 if len(parts) == 1:
-                    pending.append(chunk)
+                    if not skipping:
+                        pending.append(chunk)
+                        size += len(chunk)
+                        if size > ROOT_MAX_LINE:
+                            pending, size, skipping = [], 0, True
+                            too_long()
                     continue
-                pending.append(parts[0])
-                yield b"".join(pending).decode("utf-8", "replace")
+                if not skipping:
+                    pending.append(parts[0])
+                    if size + len(parts[0]) <= ROOT_MAX_LINE:
+                        yield b"".join(pending).decode("utf-8", "replace")
+                    else:
+                        too_long()
+                skipping = False
                 for ln in parts[1:-1]:
-                    yield ln.decode("utf-8", "replace")
+                    if len(ln) <= ROOT_MAX_LINE:
+                        yield ln.decode("utf-8", "replace")
+                    else:
+                        too_long()
                 pending = [parts[-1]] if parts[-1] else []
-            if pending:
+                size = len(parts[-1])
+                if size > ROOT_MAX_LINE:
+                    pending, size, skipping = [], 0, True
+                    too_long()
+            if pending and not skipping:
                 yield b"".join(pending).decode("utf-8", "replace")
         finally:
             os.close(fd)
@@ -1118,6 +1143,12 @@ def _keys_from_fd(fd: int) -> list[tuple]:
     keys: dict[tuple, None] = {}
     tail, skipping = b"", False
     while True:
+        hole = _hole_here(fd)   # un hueco (fichero disperso) son ceros, sin saltos: se salta sin leerlo
+        if hole:
+            if skipping or len(tail) + hole > SSHD_MAX_LINE:
+                tail, skipping = b"", True
+            else:
+                tail += b"\0" * hole
         chunk = os.read(fd, READ_CHUNK)
         if not chunk:
             data, tail = (b"" if skipping else tail), b""
@@ -1143,6 +1174,26 @@ def _keys_from_fd(fd: int) -> list[tuple]:
             return list(keys)
 
 
+def _hole_here(fd: int) -> int:
+    """Si la posición del fichero cae en un hueco: cuántos bytes tiene (y la posición pasa al final del hueco); si no,
+    0. Con SEEK_DATA: un fichero disperso de varios TiB no se lee entero. Donde no se puede preguntar, 0."""
+    seek_data = getattr(os, "SEEK_DATA", None)
+    if seek_data is None:
+        return 0
+    try:
+        pos = os.lseek(fd, 0, os.SEEK_CUR)
+        try:
+            data = os.lseek(fd, pos, seek_data)
+        except OSError as e:
+            if e.errno != errno.ENXIO:     # ENXIO: lo que queda hasta el final es un hueco
+                os.lseek(fd, pos, os.SEEK_SET)
+                return 0
+            data = os.lseek(fd, 0, os.SEEK_END)
+        return max(0, data - pos)
+    except OSError:
+        return 0
+
+
 def open_account_file(root: str, path: str, acc: dict, owner_ok=None) -> tuple[int, os.stat_result] | None:
     """(fd, stat) de un fichero que controla una cuenta (sus authorized_keys), leído como root sin darle a la cuenta
     nada que no podría leer ella: bajo su carpeta, sin seguir ningún enlace; solo un fichero regular (nunca un FIFO,
@@ -1159,6 +1210,14 @@ def open_account_file(root: str, path: str, acc: dict, owner_ok=None) -> tuple[i
         os.close(fd)
         return None
     return fd, st
+
+
+def _fuse_risky(path: str) -> bool:
+    try:
+        from arx.modules import fusefence
+        return bool(fusefence.risky(path))
+    except Exception:  # noqa: BLE001 - sin la tabla de montajes, se mira como siempre
+        return False
 
 
 def _link_target(root: str, path: str, acc: dict) -> tuple[str | None, str | None]:
@@ -1178,6 +1237,8 @@ def _link_target(root: str, path: str, acc: dict) -> tuple[str | None, str | Non
             done = os.path.dirname(done) if done not in ("", "/") else ""
             continue
         cand = f"{done}/{part}" if done != "/" else f"/{part}"
+        if _fuse_risky(cand):
+            return None, first or cand   # un FUSE de un usuario podría no contestar nunca: no se toca
         st = _lstat(root + cand)
         if st is None:
             return None, first
@@ -1226,7 +1287,8 @@ def authorized_keys(acc: dict, sshd: dict | None, root: str = "", owner_ok=None,
                     got = None
             if got is None:
                 if files is not None:
-                    files.append({"file": path, "target": target, "read": False, "size": None})
+                    files.append({"file": path, "target": target, "read": False, "size": None,
+                                  "inside": real is not None})
                 continue
             linked = target
         fd, st = got
@@ -1573,53 +1635,131 @@ def suid_root() -> list[tuple[str, os.stat_result, str | None]]:
     return out
 
 
-def packaged_setuid(path: str, pkg: str | None = None) -> bool:
-    """¿Es ESTE fichero el set-uid que instala su paquete? True solo si su paquete dueño (`pkg`; nunca «?», sin
-    respuesta de la base) lo lista en esa ruta exacta y la huella del fichero es la que guarda la base de paquetes:
-    con rpm, el modo set-uid y su resumen; con dpkg (que no guarda modos), un nombre de los hechos para ser set-uid
-    (AUTH_SUID) y la línea de su .md5sums. Lo demás, False: nunca se exime por el nombre solo."""
-    if not pkg or pkg == "?":
-        return False
+def packaged_setuid(path: str, pkg: str | None = None) -> bool | None:
+    """¿Es ESTE fichero el set-uid que instala su paquete? True: se exime; False: no; None: sin comprobar (lo sellado
+    aún no juzgó el paquete, la firma de la cabecera no se pudo comprobar o la base no contestó): se anota, sin subir a
+    nadie de nivel, y se vuelve a juzgar en la pasada siguiente.
+
+    Con rpm, la cabecera que lista esa ruta, con su firma comprobada (rpmtrust): el modo set-uid y el resumen. Con dpkg
+    (que no guarda modos), un nombre de los hechos para ser set-uid (AUTH_SUID) y la línea de esa ruta en un .md5sums
+    que es el que Arx selló o verificó contra la firma (pkgseal.manifest_ok is True), con la huella del fichero: un
+    .md5sums editado a mano no exime nada. Si dpkg-query no contestó («?»), el dueño sale de los .md5sums que reclaman
+    esa ruta, con la misma regla."""
     try:
         from arx.modules import pkgdb
         if pkgdb.backend() == "rpm":
-            from arx.modules import rpmdb
+            from arx.modules import rpmdb, rpmtrust
             base = rpmdb.db()
-            for h in (base.headers_listing(path) if base is not None else ()):
+            if base is None:
+                return None
+            for h in base.headers_listing(path):
                 for f in h.files():
                     if f.path == path and f.mode & stat.S_ISUID and f.digest:
+                        if rpmtrust.header_verified(h) is None:
+                            return None   # la base la escribe root: sin la firma de la cabecera comprobada, no prueba
                         return rpmdb._digest(path, h.digest_algo()) == f.digest
             return False
-        return os.path.basename(path) in AUTH_SUID and _dpkg_md5_ok(path, pkg)
-    except Exception:  # noqa: BLE001 - sin respuesta de la base, no se exime
+        if not pkg:
+            return False
+        if pkg == "?":
+            return _sealed_setuid(path)
+        claims = [(name, want, md5file) for name in (x.strip() for x in pkg.split(",") if x.strip())
+                  for md5file in _md5sums_of(name) for want in [_md5_line(md5file, path)] if want is not None]
+        return _judge_claims(path, claims)
+    except Exception:  # noqa: BLE001 - sin respuesta de la base: sin comprobar
+        return None
+
+
+def _judge_claims(path: str, claims: list[tuple[str, str, str]]) -> bool | None:
+    """Lo que dicen los .md5sums que listan esa ruta exacta, creídos solo si son los que Arx selló o verificó contra la
+    firma (pkgseal.manifest_ok is True): root puede escribirlos. True: uno sellado la lista con la huella que tiene el
+    fichero (y es de los hechos para ser set-uid); False: ninguno la lista, la huella no cuadra o no es el sellado;
+    None: la lista uno que lo sellado aún no juzgó."""
+    if not claims:
         return False
+    unknown = False
+    for name, want, md5file in claims:
+        ok = _sealed_ok(name, md5file)
+        if ok is None:
+            unknown = True
+        elif ok is True:
+            return os.path.basename(path) in AUTH_SUID and _md5_of(path) == want
+    return None if unknown else False
 
 
-def _dpkg_md5_ok(path: str, pkg: str) -> bool:
-    """¿La línea de `path` en el .md5sums de su paquete dice la huella que tiene el fichero?"""
+def _sealed_setuid(path: str) -> bool | None:
+    """dpkg-query no contestó: lo que dice lo sellado. True: un paquete cuyo .md5sums es el sellado (pkgseal) lista esa
+    ruta exacta con la huella que tiene el fichero (y es de los hechos para ser set-uid); False: ningún paquete la
+    reclama, la huella no cuadra o el .md5sums no es el sellado; None: lo reclama un paquete que lo sellado aún no
+    juzgó."""
+    return _judge_claims(path, _claims_for([path]).get(path) or [])
+
+
+def _sealed_ok(pkg: str, md5file: str) -> bool | None:
+    try:
+        from arx.modules import pkgseal
+        return pkgseal.manifest_ok(pkg, md5file)
+    except Exception:  # noqa: BLE001 - sin sello legible no se juzga
+        return None
+
+
+def _md5sums_of(name: str) -> list[str]:
     import glob
+
+    from arx.modules import aptchain
+    base = name.split(":")[0]
+    out = [f"{aptchain.DPKG_INFO}/{name}.md5sums"]   # «libc6:arm64» (Multi-Arch: same) o «nginx»
+    out += [f"{aptchain.DPKG_INFO}/{base}.md5sums"] if ":" in name else \
+        sorted(glob.glob(f"{aptchain.DPKG_INFO}/{glob.escape(base)}:*.md5sums"))
+    return [p for p in dict.fromkeys(out) if os.path.isfile(p)]
+
+
+def _md5_line(md5file: str, path: str) -> str | None:
+    rel = path.lstrip("/")
+    for line in _open_lines(md5file) or ():
+        digest, _sp, fname = line.partition("  ")
+        if fname == rel:
+            return digest.strip().lower()
+    return None
+
+
+_claims_memo: dict = {}
+
+
+def _claims_for(paths: list[str]) -> dict[str, list[tuple[str, str, str]]]:
+    """{ruta: [(paquete, md5, .md5sums)]} de los .md5sums que reclaman esas rutas exactas, en una sola pasada por
+    todos (solo cuando dpkg-query no contesta). Se recuerda mientras no cambie la carpeta de dpkg."""
+    import glob
+
+    from arx.modules import aptchain
+    try:
+        sig = (aptchain.DPKG_INFO, os.stat(aptchain.DPKG_INFO).st_mtime_ns)
+    except OSError:
+        return {}
+    wanted = {p.lstrip("/"): p for p in paths}
+    memo = _claims_memo.get(sig) or {}
+    missing = {rel: p for rel, p in wanted.items() if p not in memo}
+    if missing:
+        found: dict[str, list] = {p: [] for p in missing.values()}
+        for md5file in sorted(glob.glob(f"{aptchain.DPKG_INFO}/*.md5sums")):
+            name = os.path.basename(md5file)[:-len(".md5sums")]
+            for line in _open_lines(md5file) or ():
+                digest, _sp, fname = line.partition("  ")
+                if fname in missing:
+                    found[missing[fname]].append((name, digest.strip().lower(), md5file))
+        memo = {**memo, **found}
+        _claims_memo.clear()
+        _claims_memo[sig] = memo
+    return {p: memo.get(p, []) for p in paths}
+
+
+def _md5_of(path: str) -> str | None:
     import hashlib
 
-    from arx.modules import aptchain, safepath
-    rel = path.lstrip("/")
-    want = None
-    for name in (x.strip().split(":")[0] for x in pkg.split(",") if x.strip()):
-        for md5file in [f"{aptchain.DPKG_INFO}/{name}.md5sums", *sorted(glob.glob(f"{aptchain.DPKG_INFO}/{name}:*.md5sums"))]:
-            lines = _open_lines(md5file)
-            for line in lines or ():
-                digest, _sp, fname = line.partition("  ")
-                if fname == rel:
-                    want = digest.strip().lower()
-                    break
-            if want:
-                break
-        if want:
-            break
-    if not want:
-        return False
+    from arx.modules import safepath
     got = safepath.open_regular(path)
     if got is None:
-        return False
+        return None
     fd, _st = got
     h = hashlib.md5(usedforsecurity=False)
     try:
@@ -1629,10 +1769,10 @@ def _dpkg_md5_ok(path: str, pkg: str) -> bool:
                 break
             h.update(chunk)
     except OSError:
-        return False
+        return None
     finally:
         os.close(fd)
-    return h.hexdigest() == want
+    return h.hexdigest()
 
 
 def file_caps() -> dict[str, str]:
@@ -1660,6 +1800,7 @@ def context(root: str = "", now: float | None = None, **given) -> dict:
     now = time.time() if now is None else now
     live = _live(root)
     notes: list[str] = list(given.get("notes") or [])
+    LONG_LINES.clear()
     ctx: dict = {"root": root, "now": now, "live": live, "notes": notes}
 
     def get(key, fn, empty):
@@ -1723,6 +1864,10 @@ def context(root: str = "", now: float | None = None, **given) -> dict:
     ctx["uids"] = {}
     for a in ctx["accounts"]:
         ctx["uids"].setdefault(a["uid"], []).append(a["name"])
+    for path, n in sorted(LONG_LINES.items()):   # un hecho del servidor: líneas que nada normal escribe
+        notes.append(tr("{file} has {n} line(s) of more than {mb} MiB, far above anything normal",
+                        file=path[len(root):] if root and path.startswith(root) else path, n=n,
+                        mb=ROOT_MAX_LINE >> 20))
     return ctx
 
 
@@ -1872,12 +2017,20 @@ def host_index(ctx: dict) -> dict:
             if st2 is not None and stat.S_ISREG(st2.st_mode):
                 idx.add(f"{root}{web}/{name}", st2, {"kind": "web", "path": web, "level": 3})
     run: list[dict] = []
+    unchecked: list[str] = []
     by_design = ctx.get("packaged_setuid") or packaged_setuid
     for p, st, pkg in ctx["suid"]:
         if pkg is None:
             run.append({"kind": "suid_unpackaged", "path": p, "st": st, "level": 4})
-        elif ctx["escapes"](p) and by_design(p, pkg) is not True:   # eximido solo el fichero verificado de su paquete
-            run.append({"kind": "suid_escape", "path": p, "st": st, "level": 4})
+        elif ctx["escapes"](p):
+            verdict = by_design(p, pkg)   # eximido solo el fichero verificado de su paquete
+            if verdict is None:
+                unchecked.append(p)        # sin comprobar: una nota, y se juzga otra vez en la pasada siguiente
+            elif verdict is not True:
+                run.append({"kind": "suid_escape", "path": p, "st": st, "level": 4})
+    if unchecked:
+        ctx.setdefault("notes", []).append(tr("the package database did not answer for these set-uid programs; they are checked "
+                               "again on the next run: {paths}", paths=", ".join(unchecked)))
     from arx.modules import recon
     dangerous_caps = frozenset(recon.DANGEROUS_CAPS)
     for path, caps in sorted(ctx["caps"].items()):
@@ -2226,6 +2379,10 @@ def signals(a: dict, acc: dict, ctx: dict) -> list[dict]:
         if info.get("target") and info.get("read"):
             out.append(_sig("keys_linked", tr("its SSH keys are behind a link: {file} → {target}", file=f,
                                               target=info["target"]), file=f, target=info["target"]))
+        elif info.get("target") and info.get("inside"):
+            out.append(_sig("keys_link_not_file", tr("{file} points to {target}, inside its folder, which is not a "
+                                                     "regular file of its own: sshd follows that link", file=f,
+                                                     target=info["target"]), file=f, target=info["target"]))
         elif info.get("target"):
             out.append(_sig("keys_link_elsewhere", tr("{file} points to {target}, outside its folder or of another "
                                                       "owner: sshd follows that link", file=f,

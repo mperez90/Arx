@@ -14,6 +14,7 @@ import base64  # noqa: E402
 import hashlib  # noqa: E402
 import json  # noqa: E402
 import shutil  # noqa: E402
+import stat  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
@@ -875,7 +876,7 @@ class Rev013f1c(Tree):
         os.symlink("../.cache/k", path)
         bob = self.inv(own_only=lambda st, acc: False)["bob"]
         self.assertEqual(bob["access"]["keys"], [])
-        self.assertIn("keys_link_elsewhere", [g["code"] for g in bob["signals"]])
+        self.assertIn("keys_link_not_file", [g["code"] for g in bob["signals"]])
 
     def test_y2_a_link_to_a_fifo_inside_its_home_is_never_opened(self):
         import threading
@@ -901,7 +902,7 @@ class Rev013f1c(Tree):
         t.join(10)
         self.assertFalse(t.is_alive(), "se colgó")
         self.assertFalse(opened.wait(0.3), "el FIFO se abrió")
-        self.assertIn("keys_link_elsewhere", [g["code"] for g in out[0]["signals"]])
+        self.assertIn("keys_link_not_file", [g["code"] for g in out[0]["signals"]])   # dentro de su carpeta: su texto
         os.close(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK))
 
     def test_y4_no_sudo_is_left_alive_after_the_inventory(self):
@@ -951,6 +952,74 @@ class Rev013f1c(Tree):
         self.write("etc/sudoers.d/91-cont", "carol, \\\n  dave ALL=(root) /usr/bin/systemctl\n")
         scope = users.sudo_scope(self.root)
         self.assertTrue({"carol", "dave"} <= scope["users"])
+
+
+class Rev013f1d(Tree):
+    """rev-013-f1d: Z2 (los huecos de un authorized_keys disperso no se leen) y Z3 (una línea enorme de un fichero de
+    root se descarta sin juntarla; un FUSE en el camino de un enlace no se toca)."""
+
+    def test_z2_a_sparse_key_file_of_64_gib_is_quick(self):
+        line, fp = key_line(b"tras-64-gib")
+        path = os.path.join(self.root, "home/bob/.ssh/authorized_keys")
+        with open(path, "wb") as f:
+            f.write(b"# al principio\n")
+            f.truncate(64 << 30)
+            f.seek(64 << 30)
+            f.write(("\n" + line + "\n").encode())
+        acc = {"name": "bob", "uid": 1005, "gid": 1005, "home": "/home/bob", "shell": "/bin/bash"}
+        t = time.monotonic()
+        keys = users.authorized_keys(acc, {}, self.root)
+        took = time.monotonic() - t
+        self.assertEqual([k["fingerprint"] for k in keys], [fp])
+        if hasattr(os, "SEEK_DATA"):
+            self.assertLess(took, 5, f"{took:.1f} s")
+
+    def test_z2_a_hole_inside_a_key_line_spoils_only_that_line(self):
+        line, fp = key_line(b"buena")
+        path = os.path.join(self.root, "home/bob/.ssh/authorized_keys")
+        with open(path, "wb") as f:
+            f.write(b"ssh-ed25519 AAAA")             # una línea que sigue en el hueco: no es una llave
+            f.truncate(8 << 20)
+            f.seek(8 << 20)
+            f.write(("\n" + line + "\n").encode())
+        acc = {"name": "bob", "uid": 1005, "gid": 1005, "home": "/home/bob", "shell": "/bin/bash"}
+        self.assertEqual([k["fingerprint"] for k in users.authorized_keys(acc, {}, self.root)], [fp])
+
+    def test_z3_a_huge_line_in_a_root_file_is_dropped_without_gathering_it(self):
+        import tracemalloc
+        with open(os.path.join(self.root, "etc/passwd"), "a") as f:
+            f.write("x" * (24 << 20) + "\n")
+            f.write("late:x:1500:1500::/home/late:/bin/bash\n")
+        tracemalloc.start()
+        try:
+            names = [a["name"] for a in users.read_passwd(self.root)]
+            peak = tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+        self.assertIn("late", names)
+        self.assertLess(peak, 20 << 20, f"pico de {peak >> 20} MiB")
+        ctx = self.ctx()
+        self.assertTrue(any("/etc/passwd" in n and "MiB" in n for n in ctx["notes"]), ctx["notes"])
+
+    def test_z3_a_link_through_a_fuse_mount_is_not_touched(self):
+        from arx.modules import fusefence
+        line, _fp = key_line(b"en-fuse")
+        self.write("home/bob/.cache/k", line + "\n")
+        path = os.path.join(self.root, "home/bob/.ssh/authorized_keys")
+        os.remove(path)
+        os.symlink("../.cache/k", path)
+        touched = []
+        real_lstat = users._lstat
+
+        def lstat(p):
+            touched.append(p)
+            return real_lstat(p)
+        with mock.patch.object(fusefence, "risky", lambda p: {"point": "/home/bob/.cache"} if p.startswith(
+                "/home/bob/.cache") else None), mock.patch.object(users, "_lstat", lstat):
+            real, target = users._link_target(self.root, "/home/bob/.ssh/authorized_keys",
+                                              {"name": "bob", "uid": 1005, "home": "/home/bob"})
+        self.assertIsNone(real)
+        self.assertFalse([p for p in touched if "/.cache" in p], touched)
 
 
 class Minor(Tree):
@@ -1020,6 +1089,101 @@ class Minor(Tree):
         flagged = sorted(p["evidence"]["path"] for p in inv["alice"]["paths"] if p["code"] == "suid_escape")
         self.assertEqual(flagged, ["/usr/bin/find", "/usr/bin/helper", "/usr/local/bin/bwrap"])
 
+    def sealed_host(self, sealed):
+        """Un dpkg de mentira (su carpeta info) con bubblewrap, y lo que pkgseal dice de cada .md5sums."""
+        import hashlib
+        from arx.modules import aptchain, pkgdb, pkgseal
+        info = os.path.join(self.d, "dpkg-info")
+        os.makedirs(info, exist_ok=True)
+        bwrap = self.write("usr/bin/bwrap", "bubblewrap de verdad", 0o4755)
+        with open(os.path.join(info, "bubblewrap.md5sums"), "w") as f:
+            f.write(f"{hashlib.md5(b'bubblewrap de verdad').hexdigest()}  {bwrap.lstrip('/')}\n")
+        for obj, name, value in ((aptchain, "DPKG_INFO", info), (pkgdb, "backend", lambda: "dpkg"),
+                                 (pkgseal, "manifest_ok", lambda pkg, path=None: sealed.get(pkg))):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        users._claims_memo.clear()
+        return bwrap, info
+
+    def test_with_dpkg_silent_the_sealed_reference_decides(self):
+        """dpkg-query colgado («?»): el dueño sale de los .md5sums que reclaman la ruta y solo vale el sellado."""
+        bwrap, info = self.sealed_host({"bubblewrap": True})
+        self.assertIs(users.packaged_setuid(bwrap, "?"), True)                 # el legítimo: no es un escape
+        fake = self.write("usr/local/bin/bwrap", "una copia de bash", 0o4755)
+        self.assertIs(users.packaged_setuid(fake, "?"), False)                 # nadie lo reclama: escape
+        with open(bwrap, "w") as f:
+            f.write("una copia de bash")
+        users._claims_memo.clear()
+        self.assertIs(users.packaged_setuid(bwrap, "?"), False)                # la ruta sí, la huella no: escape
+
+    def test_a_hand_edited_md5sums_whitens_nothing(self):
+        import hashlib
+        _bwrap, info = self.sealed_host({"bubblewrap": False})                # pkgseal: no es el .md5sums sellado
+        fake = self.write("usr/local/bin/bwrap", "una copia de bash", 0o4755)
+        with open(os.path.join(info, "bubblewrap.md5sums"), "a") as f:
+            f.write(f"{hashlib.md5(b'una copia de bash').hexdigest()}  {fake.lstrip('/')}\n")
+        users._claims_memo.clear()
+        self.assertIs(users.packaged_setuid(fake, "bubblewrap"), False)        # con dpkg contestando
+        self.assertIs(users.packaged_setuid(fake, "?"), False)                 # y sin él
+
+    def test_z1_a_line_added_by_hand_to_the_md5sums_does_not_whiten_a_foreign_setuid(self):
+        """La prueba del revisor (rev-013-f1d, Z1): un sh -p set-uid como /usr/local/bin/bwrap, apuntado como de
+        bubblewrap y con su línea en bubblewrap.md5sums. Con lo sellado, ese .md5sums ya no es el sellado: escape,
+        nivel 4. Sin nada sellado aún, no se exime: queda sin comprobar (una nota)."""
+        import hashlib
+        _bwrap, info = self.sealed_host({"bubblewrap": False})
+        fake = self.write("usr/local/bin/bwrap", "#!/bin/sh -p", 0o4755)
+        with open(os.path.join(info, "bubblewrap.md5sums"), "a") as f:
+            f.write(f"{hashlib.md5(b'#!/bin/sh -p').hexdigest()}  {fake.lstrip('/')}\n")
+        suid = [("/usr/local/bin/bwrap", os.lstat(fake), "bubblewrap")]
+        real = lambda path, pkg: users.packaged_setuid(self.root + path, pkg)   # noqa: E731 - las rutas del árbol
+        bob = self.inv(suid=suid, escapes=lambda path: True, packaged_setuid=real)["bob"]
+        self.assertEqual(bob["level"], 4)
+        self.assertIn("suid_escape", [p["code"] for p in bob["paths"]])
+        self.sealed_host({})                                                   # nada sellado todavía
+        with open(os.path.join(info, "bubblewrap.md5sums"), "a") as f:
+            f.write(f"{hashlib.md5(b'#!/bin/sh -p').hexdigest()}  {fake.lstrip('/')}\n")
+        self.assertIsNone(users.packaged_setuid(fake, "bubblewrap"))
+
+    def test_z1_rpm_needs_the_header_signature_checked(self):
+        from arx.modules import pkgdb, rpmdb, rpmtrust
+        path = self.write("usr/bin/su", "su de verdad", 0o4755)
+
+        class F:
+            def __init__(self):
+                self.path, self.mode, self.digest = path, stat.S_IFREG | stat.S_ISUID | 0o755, "d"
+
+        class H:
+            def files(self):
+                return [F()]
+
+            def digest_algo(self):
+                return "sha256"
+
+        class Db:
+            def headers_listing(self, p):
+                return [H()]
+        for obj, name, value in ((pkgdb, "backend", lambda: "rpm"), (rpmdb, "db", lambda: Db()),
+                                 (rpmdb, "_digest", lambda p, algo: "d")):
+            patch = mock.patch.object(obj, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+        with mock.patch.object(rpmtrust, "header_verified", lambda h: None):
+            self.assertIsNone(users.packaged_setuid(path, "util-linux"))       # sin la firma comprobada: no prueba
+        with mock.patch.object(rpmtrust, "header_verified", lambda h: object()):
+            self.assertIs(users.packaged_setuid(path, "util-linux"), True)
+
+    def test_without_a_sealed_record_it_is_a_note_not_a_critical(self):
+        bwrap, _info = self.sealed_host({})                                   # pkgseal aún no juzgó bubblewrap
+        self.assertIsNone(users.packaged_setuid(bwrap, "?"))
+        suid = [("/usr/bin/bwrap", os.lstat(bwrap), "?")]
+        ctx = self.ctx(suid=suid, escapes=lambda path: True, packaged_setuid=lambda path, pkg: None)
+        inv = {a["name"]: a for a in users.inventory(ctx, note=False)}
+        self.assertNotIn("suid_escape", [p["code"] for a in inv.values() for p in a["paths"]])
+        self.assertEqual(inv["bob"]["level"], 2)
+        self.assertTrue(any("/usr/bin/bwrap" in n for n in ctx["notes"]), ctx["notes"])
+
     def test_the_package_fingerprint_decides_the_exemption(self):
         """Con dpkg: un nombre de los hechos para ser set-uid, en la ruta que lista su paquete, y su .md5sums cuadra."""
         import hashlib
@@ -1031,10 +1195,13 @@ class Minor(Tree):
         good = hashlib.md5(b"bubblewrap de verdad").hexdigest()
         with open(os.path.join(info, "bubblewrap.md5sums"), "w") as f:
             f.write(f"{good}  {rel}\n")
-        with mock.patch.object(aptchain, "DPKG_INFO", info), mock.patch.object(pkgdb, "backend", lambda: "dpkg"):
+        from arx.modules import pkgseal
+        with mock.patch.object(aptchain, "DPKG_INFO", info), mock.patch.object(pkgdb, "backend", lambda: "dpkg"), \
+                mock.patch.object(pkgseal, "manifest_ok", lambda pkg, path=None: True):
             self.assertTrue(users.packaged_setuid(bwrap, "bubblewrap"))
             self.assertTrue(users.packaged_setuid(bwrap, "bubblewrap:amd64"))
-            self.assertFalse(users.packaged_setuid(bwrap, "?"))                    # dpkg no contestó: nunca
+            users._claims_memo.clear()
+            self.assertTrue(users.packaged_setuid(bwrap, "?"))                     # dpkg no contestó: lo sellado decide
             self.assertFalse(users.packaged_setuid(bwrap, None))
             self.assertFalse(users.packaged_setuid(bwrap, "otro"))                 # no es la ruta de ese paquete
             with open(bwrap, "w") as f:

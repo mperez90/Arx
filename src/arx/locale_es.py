@@ -10221,6 +10221,13 @@ ES = {
         "este servidor también toma cuentas de un directorio ({src}): las que entran o actúan aquí se valoran como las demás",
     "sudo did not answer for it; check it with  sudo -l -U {name}":
         "sudo no contestó por ella; compruébalo con  sudo -l -U {name}",
+    "the package database did not answer for these set-uid programs; they are checked again on the next run: {paths}":
+        "la base de paquetes no contestó por estos programas set-uid; se vuelven a comprobar en la pasada siguiente: "
+        "{paths}",
+    "{file} points to {target}, inside its folder, which is not a regular file of its own: sshd follows that link":
+        "{file} apunta a {target}, dentro de su carpeta, que no es un fichero regular suyo: sshd sigue ese enlace",
+    "{file} has {n} line(s) of more than {mb} MiB, far above anything normal":
+        "{file} tiene {n} línea(s) de más de {mb} MiB, muy por encima de lo normal",
     "its SSH keys are behind a link: {file} → {target}":
         "sus llaves SSH están detrás de un enlace: {file} → {target}",
     "it can log in with the SSH keys of {file}, a link that sshd follows (to {target})":

@@ -279,14 +279,21 @@ step "Y3: una copia de bash set-uid llamada bwrap, con dpkg contestando y con dp
 vb "cp /bin/bash /usr/local/bin/bwrap && chmod 4755 /usr/local/bin/bwrap"
 users_json /tmp/u4.json
 check "la copia de bash (/usr/local/bin/bwrap), de ningún paquete: set-uid sin paquete (Crítico)" py '[p for a in d for p in a["paths"] if p["code"] == "suid_unpackaged" and "/usr/local/bin/bwrap" in p["evidence"]["paths"]]' /tmp/u4.json.list
-vb "cp /var/lib/dpkg/info/bubblewrap.list /root/bubblewrap.list.lab && echo /usr/local/bin/bwrap >> /var/lib/dpkg/info/bubblewrap.list"
+check "pkgseal ya selló bubblewrap (el guardián, en segundo plano)" \
+    vb "for i in \$(seq 120); do grep -q '\"bubblewrap' /var/lib/arx/pkgseal.json 2>/dev/null && exit 0; sleep 2; done; exit 1"
+M=/var/lib/dpkg/info
+vb "cp $M/bubblewrap.list /root/bubblewrap.list.lab && cp $M/bubblewrap.md5sums /root/bubblewrap.md5sums.lab
+    echo /usr/local/bin/bwrap >> $M/bubblewrap.list
+    echo \"\$(md5sum /usr/local/bin/bwrap | cut -d' ' -f1)  usr/local/bin/bwrap\" >> $M/bubblewrap.md5sums"
 users_json /tmp/u4b.json
-vb "cp /root/bubblewrap.list.lab /var/lib/dpkg/info/bubblewrap.list"
-check "apuntada en bubblewrap.list: es de un paquete, pero su huella no es la de ese paquete: escape" py '[p for a in d for p in a["paths"] if p["code"] == "suid_escape" and p["evidence"]["path"] == "/usr/local/bin/bwrap"]' /tmp/u4b.json.list
+vb "cp /root/bubblewrap.list.lab $M/bubblewrap.list && cp /root/bubblewrap.md5sums.lab $M/bubblewrap.md5sums"
+check "Z1: apuntada en bubblewrap.list y con su línea en el .md5sums (editado a mano): escape, nivel 4" py '[p for a in d for p in a["paths"] if p["code"] == "suid_escape" and p["evidence"]["path"] == "/usr/local/bin/bwrap"] and next(a for a in d if a["name"] == "bob")["level"] == 4' /tmp/u4b.json.list
 vb "mv /usr/bin/dpkg-query /usr/bin/dpkg-query.lab && printf '#!/bin/sh\nsleep 600\n' > /usr/bin/dpkg-query && chmod 755 /usr/bin/dpkg-query"
 users_json /tmp/u5.json
 vb "mv -f /usr/bin/dpkg-query.lab /usr/bin/dpkg-query; rm -f /usr/local/bin/bwrap; pkill -f '[s]leep 600' 2>/dev/null; true"
 check "con dpkg sin contestar («?»), tampoco se exime" py '[p for a in d for p in a["paths"] if p["code"] == "suid_escape" and p["evidence"]["path"] == "/usr/local/bin/bwrap"]' /tmp/u5.json.list
+check "con dpkg sin contestar, los set-uid de los paquetes no son escapes (lo sellado o una nota)" py 'not [p for a in d for p in a["paths"] if p["code"] == "suid_escape" and p["evidence"]["path"] != "/usr/local/bin/bwrap"]' /tmp/u5.json.list
+vb "python3 -c 'import json; [print(\"  ·\", n) for n in json.load(open(\"/tmp/u5.json\"))[\"notes\"]]'"
 check "Y4: ningún sudo queda vivo tras el inventario" vb "! pgrep -f '[s]udo -n -l -U' >/dev/null"
 
 step "sssd en marcha con su directorio (LDAP) inalcanzable: cada consulta espera a su plazo"
