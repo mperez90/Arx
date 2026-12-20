@@ -3642,34 +3642,6 @@ class Keeper:
             self._event("self_state_tampered", file="gate-auth.json", what=["gate-auth.json"], by=None)
             self._persist_auth()
 
-    def _persist_auth(self, now: bool = False) -> bool:
-        """Lo que hay que conservar del verificador, en /var/lib/arx (el gate puede escribir ahí). También la marca de
-        que este servidor se gobierna con cuentas: el prerm, otro proceso, la mira si el gate no contesta (S4). En el
-        reposo del disco de un apagado espera, salvo con `now` (un código gastado): entonces se escribe ya, si el
-        directorio de estado sigue siendo el de siempre. True si quedó escrito."""
-        from arx import accounts
-        if config.disk_resting() and not (now and self._state_writable()):
-            self._auth_dirty = True       # en el reposo de un apagado: al disco cuando acabe
-            return False
-        self._auth_dirty = False
-        try:
-            from arx import tpmseal
-            with self.state_lock if hasattr(self, "state_lock") else _nolock():
-                d = {"governs": bool(self.accts.get("accounts")), "dnsearly": bool(getattr(self, "dns_watch", False)),
-                     **{k: self.auth.get(k) or {} for k in ("counters", "fails", "sk_counters")},
-                     **({"prudent": self.auth["prudent"]} if self.auth.get("prudent") else {})}
-            d = tpmseal.state_seal(GATE_SEAL, d, nv=getattr(self, "_auth_nv", None))
-            path = config.state_dir() / accounts.GATE_STATE
-            config.write_json(path, d, despite_rest=now)
-            self._auth_sig = hashlib.sha256(path.read_bytes()).hexdigest()
-            self._auth_saved()
-            return True
-        except (OSError, TypeError, ValueError) as e:
-            self._auth_dirty = self._auth_dirty or config.disk_resting()
-            if not config.disk_resting():   # en el reposo de un apagado, lo que no puede esperar ya falla cerrado
-                self._auth_unsaved(e)
-            return False   # en memoria sigue valiendo: guardarlo es para después de un reinicio
-
     def _auth_unsaved(self, err: BaseException) -> None:
         """P5 (revisión de tmpleak): los contadores de códigos usados y los fallos no se pudieron guardar (sin sitio, solo
         lectura…), fuera del reposo de un apagado. En memoria siguen valiendo; tras un reinicio del gate, no. Se dice una
@@ -3713,6 +3685,34 @@ class Keeper:
             if w:
                 out["writer"] = w
         return out
+
+    def _persist_auth(self, now: bool = False) -> bool:
+        """Lo que hay que conservar del verificador, en /var/lib/arx (el gate puede escribir ahí). También la marca de
+        que este servidor se gobierna con cuentas: el prerm, otro proceso, la mira si el gate no contesta (S4). En el
+        reposo del disco de un apagado espera, salvo con `now` (un código gastado): entonces se escribe ya, si el
+        directorio de estado sigue siendo el de siempre. True si quedó escrito."""
+        from arx import accounts
+        if config.disk_resting() and not (now and self._state_writable()):
+            self._auth_dirty = True       # en el reposo de un apagado: al disco cuando acabe
+            return False
+        self._auth_dirty = False
+        try:
+            from arx import tpmseal
+            with self.state_lock if hasattr(self, "state_lock") else _nolock():
+                d = {"governs": bool(self.accts.get("accounts")), "dnsearly": bool(getattr(self, "dns_watch", False)),
+                     **{k: self.auth.get(k) or {} for k in ("counters", "fails", "sk_counters")},
+                     **({"prudent": self.auth["prudent"]} if self.auth.get("prudent") else {})}
+            d = tpmseal.state_seal(GATE_SEAL, d, nv=getattr(self, "_auth_nv", None))
+            path = config.state_dir() / accounts.GATE_STATE
+            config.write_json(path, d, despite_rest=now)
+            self._auth_saved()
+            self._auth_sig = hashlib.sha256(path.read_bytes()).hexdigest()
+            return True
+        except (OSError, TypeError, ValueError) as e:
+            self._auth_dirty = self._auth_dirty or config.disk_resting()
+            if not config.disk_resting():   # en el reposo de un apagado, lo que no puede esperar ya falla cerrado
+                self._auth_unsaved(e)
+            return False   # en memoria sigue valiendo: guardarlo es para después de un reinicio
 
     def _state_writable(self) -> bool:
         """¿El directorio de estado sigue siendo el de cuando arrancó el gate (no se desmontó) y se puede escribir?"""
