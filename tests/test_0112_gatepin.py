@@ -202,7 +202,7 @@ class Pins(unittest.TestCase):
         e, pinned = self.enforcer(), []
         with mock.patch.object(bpflsm, "obj_pin", lambda fd, path: pinned.append((fd, os.path.basename(path)))), \
                 mock.patch.object(bpflsm, "map_info", lambda fd: {"id": 100 + fd}):
-            self.assertEqual(e.gate_ids(), {"g_denied": 114})
+            self.assertEqual(e.gate_ids(), {"g_denied": 114, "g_protect": 113, "g_zones": 115, "g_hb": 116})
             e.pin_into("/sys/fs/bpf/arx-sec-1")
         self.assertEqual(pinned, [(11, "g_link")])
         self.assertEqual(bpflsm.GATE_PINS, ("g_link",))
@@ -248,8 +248,8 @@ class Pins(unittest.TestCase):
         g = bpflsm.SecretGuard("/p", {"ids": 5}, {}, True)
         done = []
         with mock.patch.object(bpflsm, "map_update", lambda fd, k, v: done.append(struct.unpack("<I", v)[0])):
-            g.guard_ids({"g_denied": 113})
-        self.assertEqual(done, [bpflsm.IDS_ANY_FD])
+            g.guard_ids({"g_denied": 113, "g_hb": 116})
+        self.assertEqual(done, [bpflsm.IDS_ANY_FD, 1])
         code = bpflsm.sec_map_program({"map_id": 48, "group_leader": 1, "start": 2}, AnyFds())
         imms = {struct.unpack("<i", code[i + 4:i + 8])[0] for i in range(0, len(code), 8) if code[i] == 0x15}
         self.assertIn(bpflsm.IDS_ANY_FD, imms)
@@ -404,8 +404,23 @@ class SetMapGuard(unittest.TestCase):
         self.assertEqual(self.decide(bpflsm.IDS_ANY_FD, False, False, False), "deny")
         self.assertEqual(self.decide(bpflsm.IDS_ANY_FD, True, False, False), "deny")
         self.assertEqual(self.decide(bpflsm.IDS_ANY_FD, False, False, True), "allow")
-        self.assertEqual(self.decide(bpflsm.IDS_ANY_FD, False, True, False), "allow")   # vacante: leer antes de quitar
-        self.assertEqual(self.decide(bpflsm.IDS_ANY_FD, True, True, False), "deny")     # vacante: nunca escribir
+        self.assertEqual(self.decide(bpflsm.IDS_ANY_FD, False, True, False), "deny")    # vacante: nadie, ni para leer
+        self.assertEqual(self.decide(bpflsm.IDS_ANY_FD, True, True, False), "deny")     # (observación de la revisión)
+
+    def test_without_the_gate_nobody_writes_its_maps_by_id(self):
+        """V1: la política, las zonas y el latido no tienen ruta, pero se piden por id; con el gate muerto modguard ya
+        no está y solo queda el programa del conjunto, que guarda lo que está en «ids»: los cuatro mapas del gate."""
+        e = bpflsm.Enforcer.__new__(bpflsm.Enforcer)
+        e.protect_fd, e.denied_fd, e.zones_fd, e.hb_fd = 13, 14, 15, 16
+        with mock.patch.object(bpflsm, "map_info", lambda fd: {"id": 50 + fd}):
+            ids = e.gate_ids()
+        values = {name: (bpflsm.IDS_ANY_FD if name == "g_denied" else 1) for name in ids}
+        for name in ("g_hb", "g_protect", "g_zones"):
+            self.assertIn(name, ids)
+            self.assertEqual(self.decide(values[name], write=True, vacant=False, registered=False), "deny", name)
+            self.assertEqual(self.decide(values[name], write=True, vacant=True, registered=False), "deny", name)
+            self.assertEqual(self.decide(values[name], write=False, vacant=False, registered=False), "allow", name)
+            self.assertEqual(self.decide(values[name], write=True, vacant=False, registered=True), "allow", name)
 
 
 class _Kernel:
@@ -499,7 +514,8 @@ class GateUsesTheSet(unittest.TestCase):
             self.stale["exists"] = n > 1 and n % 2 == 0      # la mitad, tras la muerte de un gate (fijado ajeno)
             self.g._bpf_pin()
             self.assertIsNone(self.g.bpf_pin_why, n)
-            self.assertEqual(self.ids(), own | {1000 + e.denied_fd}, n)
+            self.assertEqual(self.ids(), own | {1000 + fd for fd in (e.denied_fd, e.protect_fd, e.zones_fd,
+                                                                    e.hb_fd)}, n)
             if n % 3 == 0:
                 self.g._bpf_drop()                             # observar: lo fijado y su id, fuera
                 self.assertEqual(self.ids(), own)

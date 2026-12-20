@@ -9094,6 +9094,8 @@ ES = {
         "backend bpf-lsm fijado en el conjunto de la autoprotección: el núcleo mantiene la protección mientras el gate vuelve",
     "bpf-lsm backend lives with the gate (self-protection off or not pinned yet)":
         "el backend bpf-lsm vive con el gate (autoprotección apagada o aún sin fijar)",
+    "▸ gate: the kernel kept the protection while the previous gate was being replaced":
+        "▸ gate: el núcleo mantuvo la protección mientras se sustituía el gate anterior",
     "the kernel shield is incomplete: {parts}":
         "el escudo del núcleo está incompleto: {parts}",
     "what did not load or no longer answers leaves that limit open again on this server":

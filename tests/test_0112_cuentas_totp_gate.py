@@ -728,8 +728,8 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
         self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied"})
 
     def test_a_vacant_set_gives_no_write_descriptor(self):
-        """Ejecutado (0.1.2 · gatepin: el programa mira `occupied` solo para dejar LEER lo negado del gate con el
-        conjunto vacante; un descriptor para escribir, vacante, nunca)."""
+        """Ejecutado (0.1.2 · gatepin: un descriptor para escribir, vacante, nunca; lo negado del gate, ni para
+        leer)."""
         sys.path.insert(0, os.path.dirname(__file__))
         from test_0112_gatepin import SetMapGuard
         g = SetMapGuard()

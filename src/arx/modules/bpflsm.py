@@ -659,8 +659,12 @@ class Enforcer:
             map_update(self.hb_fd, struct.pack("<I", 0), struct.pack("<Q", now))
 
     def gate_ids(self) -> dict:
-        """Los ids de lo que se fija (para «ids» del conjunto ANTES de fijarlo: G3)."""
-        return {"g_denied": map_info(self.denied_fd)["id"]}
+        """Los ids de los mapas del gate, para «ids» del conjunto ANTES de fijar (G3). Todos, aunque no tengan ruta: se
+        pueden pedir por id, y el programa del conjunto (que sigue con el gate muerto, a diferencia de modguard) solo
+        guarda lo que está en «ids» (V1). Lo negado con IDS_ANY_FD; la política, las zonas y el latido, para escribir
+        solo el registrado (para leer no sirve de nada: BPF_F_RDONLY_PROG)."""
+        return {"g_denied": map_info(self.denied_fd)["id"], "g_protect": map_info(self.protect_fd)["id"],
+                "g_zones": map_info(self.zones_fd)["id"], "g_hb": map_info(self.hb_fd)["id"]}
 
     def pin_into(self, path: str) -> None:
         """0.1.2 (gatepin): fija el enlace (y lo negado) dentro del conjunto protegido de la autoprotección. Lo que
@@ -1270,7 +1274,7 @@ def sec_map_program(off: dict, m: dict) -> bytes:
     """bpf_map: un descriptor para escribir en un mapa del conjunto (su id en `ids`) solo el gate o el guardián
     registrados. Vacante, nadie (verificación de c0dbcc0, baja: un conjunto vacante solo se descarta). Para leer,
     cualquiera, salvo lo marcado IDS_ANY_FD (lo negado del gate, que su programa escribe: un descriptor de lectura
-    bastaría para escribirlo desde otro programa): ese, ni para leer, salvo el registrado o, para leer, vacante."""
+    bastaría para escribirlo desde otro programa): ese, solo el registrado, también vacante (nadie)."""
     return assemble([
         mov_reg(6, 1),
         ldx_dw(1, 6, 0),                       # bpf_map
@@ -1286,9 +1290,7 @@ def sec_map_program(off: dict, m: dict) -> bytes:
         ("jeq_imm", 9, IDS_ANY_FD, "strict"),
         ("jeq_imm", 2, 0, "allow"),            # para leer: cualquiera
         ("ja", "who"),
-        "strict",
-        ("jne_imm", 2, 0, "who"),              # para escribir: solo el registrado
-        *_sec_vacant(m["occupied"], "allow"),  # para leer, vacante: el gate siguiente lo lee antes de descartarlo
+        "strict",                              # lo negado del gate: para leer o escribir, solo el registrado
         "who",
         *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD), "allow"),
         mov_imm(7, MAPW_MARK),

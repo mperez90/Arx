@@ -159,13 +159,17 @@ check "y niega" denied
 # sustituirlo)
 before=$(grep -c -E "while the gate was not running|mientras el gate no corr" /var/lib/arx/gate_events.jsonl 2>/dev/null)
 ( for _ in $(seq 400); do svc_exec >/dev/null; sleep 0.05; done ) & LOOP=$!
+cp -r /usr/lib/arx /var/tmp/gp/arx-lib 2>/dev/null   # el sondeo sigue teniendo bpflsm mientras dpkg cambia el paquete
+python3 "$DIR/vacancy_probe.py" /tmp/gp-vacancy 40 /var/tmp/gp/arx-lib/arx.pyz & PROBE=$!
 DEBIAN_FRONTEND=noninteractive timeout 400 dpkg -i "$NEW" >/tmp/gp-re.log 2>&1; RC=$?
 for _ in $(seq 60); do systemctl is-active -q arx-gate && [ "$(pins)" -ge 1 ] && break; sleep 1; done
-kill $LOOP 2>/dev/null; wait $LOOP 2>/dev/null; sleep 20
+kill $LOOP 2>/dev/null; wait $LOOP 2>/dev/null; wait $PROBE; sleep 20
 after=$(grep -c -E "while the gate was not running|mientras el gate no corr" /var/lib/arx/gate_events.jsonl 2>/dev/null)
+read -r reached gotfd < /tmp/gp-vacancy
 check "reinstalar (rc=$RC): fijado otra vez y negando" bash -c '[ "$(ls /sys/fs/bpf/arx-sec-*/g_link 2>/dev/null | wc -l)" -ge 1 ]'
-check "lo negado entre gates durante la transacción llegó al registro (${before:-0} → ${after:-0})" \
-    [ "${after:-0}" -gt "${before:-0}" ]
+check "durante la transacción, nadie de fuera consigue lo negado (llegó al mapa $reached veces, lo consiguió $gotfd)" \
+    bash -c "[ '${gotfd:-1}' = 0 ] && [ '${reached:-0}' -gt 0 ]"
+echo "  lo negado entre gates que llegó al registro: ${before:-0} → ${after:-0} (por el relevo; de un conjunto vacante no se hereda)"
 
 # 5. salidas legítimas
 if [ "$FINAL" = off ]; then

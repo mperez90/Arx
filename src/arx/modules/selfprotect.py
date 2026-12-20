@@ -1669,21 +1669,16 @@ class Keeper:
                     self.sec.set_files({self.totp_inode})   # el de ahora, antes de quitar los vacantes
         for p in sets:
             if p != self.sec.path and not _set_occupied(p):
-                # 0.1.2 (gatepin): lo que el núcleo negó con el backend que el gate anterior dejó fijado ahí (una
-                # transacción del paquete) y nadie contó, al registro antes de descartarlo (vacante: se deja leer)
-                try:
-                    from arx.modules import gate as _gate
-                    got = _gate.stale_denial_events(p)
-                except Exception as _err:  # noqa: BLE001 - descartar no depende de esto
-                    vitals.swallowed("selfprotect._establish_secrets", _err)
-                    got = []
-                try:
+                # 0.1.2 (gatepin): un conjunto vacante (el gate y el guardián se fueron en una transacción del paquete)
+                # con el backend del gate fijado: el núcleo mantuvo la protección en el hueco. Lo negado de entonces
+                # no se hereda: vacante, nadie (ni este gate) recibe un descriptor de ese mapa, así que nadie pudo
+                # tocarlo, pero tampoco se puede leer. Se descarta con el conjunto
+                kept = os.path.exists(os.path.join(p, "g_link"))
+                with contextlib.suppress(OSError):
                     bpflsm.discard_set(p)
-                except OSError:
-                    got = []                 # no se pudo descartar: se leerá otra vez cuando se pueda
-                if got:
-                    with self.lock:
-                        self.events.extend(got)
+                    if kept:
+                        print(tr("▸ gate: the kernel kept the protection while the previous gate was being replaced"),
+                              flush=True)
         _drop_unlocked()
         self._load_held()
 

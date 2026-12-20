@@ -32,8 +32,14 @@ struct.pack_into("<Q", info, 56, ctypes.addressof(ids))
 b._sys(b.BPF_OBJ_GET_INFO_BY_FD, b._attr([(0, "I", pfd), (4, "I", 232), (8, "Q", ctypes.addressof(info))]))
 n = struct.unpack_from("<I", info.raw, 52)[0]
 os.close(pfd)
-got, refused = [], 0
+got, refused, writable = [], 0, []
 for mid in list(ids)[:n]:
+    try:   # V1: para escribir, ninguno de los mapas del gate a quien no está registrado
+        wfd = b._sys(b.BPF_MAP_GET_FD_BY_ID, b._attr([(0, "I", mid), (8, "I", 0)]))
+        writable.append(b.map_info(wfd)["name"])
+        os.close(wfd)
+    except OSError:
+        pass
     try:
         mfd = b._sys(b.BPF_MAP_GET_FD_BY_ID, b._attr([(0, "I", mid), (8, "I", b.BPF_F_RDONLY)]))
     except OSError as e:
@@ -42,5 +48,5 @@ for mid in list(ids)[:n]:
         continue
     got.append(b.map_info(mfd)["name"])
     os.close(mfd)
-print("  mapas del programa abiertos para leer:", got)
-sys.exit(0 if "arx_denied" not in got and refused >= 1 else 1)
+print("  mapas del programa abiertos para leer:", got, "· para escribir:", writable or "ninguno")
+sys.exit(0 if "arx_denied" not in got and refused >= 1 and not writable else 1)
