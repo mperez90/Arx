@@ -75,6 +75,9 @@ if not s and e.exists():
 print(totp._code(base64.b32decode(s), $w))"
 }
 acct() { local c; c=$(acode); printf '%s\n%s\n' "$KEY" "$c" | limactl shell "$VM" sudo env ARX_ACCOUNT="$ACCT" arx "$@"; }
+# el gate tiene los secretos de los códigos (no espera a que se los devuelva el guardián)
+secrets_back() { [ "$(vpy "from arx.modules import selfprotect
+print((selfprotect.ask_gate({'op': 'status'}) or {}).get('totp_wait'))" 2>/dev/null | tail -1)" = False ]; }
 
 # lo que tardó la ÚLTIMA parada de arx.service en el arranque anterior (la del apagado), según su diario: «s», o «no»
 # si no llegó a pararse limpia
@@ -641,12 +644,15 @@ sleep 30
 check "E6: el gate no vuelve a arrancar por ello (pid $G6) y en lo de encima no escribe nada" kept6
 echo "  E6, en lo de encima: $(vsh 'ls -A /var/lib/arx' | tr '\n' ' ')"
 T6=$(vsh "date +%s")
+# primero el guardián y después el gate (sin TPM, los secretos de los códigos viven en la memoria de los dos: el
+# guardián que vuelve los toma del gate, y el gate que vuelve, del guardián)
 v kill -KILL "$P6"
+guard6() { local p; p=$(guard_pid); [ "$p" != "$P6" ] && [ "$p" != 0 ] && v systemctl is-active -q arx; }
+check "E6: el guardián, muerto con la ventana abierta, vuelve a arrancar con él encima" within 60 guard6
+sleep 20
 v systemctl restart arx-gate
-back6() { local p g; p=$(guard_pid); g=$(gate_pid); [ "$p" != "$P6" ] && [ "$p" != 0 ] && [ "$g" != "$G6" ] && \
-          [ "$g" != 0 ] && v systemctl is-active -q arx arx-gate; }
-check "E6: el guardián (muerto con la ventana abierta) y el gate (reiniciado) vuelven a arrancar con él encima" \
-  within 90 back6
+gate6() { local g; g=$(gate_pid); [ "$g" != "$G6" ] && [ "$g" != 0 ] && v systemctl is-active -q arx-gate && secrets_back; }
+check "E6: y el gate, reiniciado con él encima, con los secretos de los códigos de vuelta" within 90 gate6
 sleep 60
 below6() { vsh "test \$(stat -c %Y /mnt/arxlab-real6/gate_state.json) -ge $T6" && nothing_on_top6; }
 check "E6: y siguen en su directorio: el gate que arranca escribe debajo, y en lo de encima nada de Arx" below6
@@ -665,10 +671,12 @@ T7=$(vsh "date +%s"); G7=$(gate_pid); P7=$(guard_pid)
 vsh "mkdir -p /run/arxlab-etc && printf '{\"lang\": \"en\", \"protect\": {\"enabled\": false}}\n' > /run/arxlab-etc/config.json && \
      mount -t tmpfs -o mode=700 arxlab-encima7 /etc/arx && cp /run/arxlab-etc/config.json /etc/arx/config.json"
 v kill -KILL "$P7"
+guard7() { local p; p=$(guard_pid); [ "$p" != "$P7" ] && [ "$p" != 0 ] && v systemctl is-active -q arx; }
+check "E7: el guardián vuelve a arrancar con él encima" within 60 guard7
+sleep 20
 v systemctl restart arx-gate
-back7() { local p g; p=$(guard_pid); g=$(gate_pid); [ "$p" != "$P7" ] && [ "$p" != 0 ] && [ "$g" != "$G7" ] && \
-          [ "$g" != 0 ] && v systemctl is-active -q arx arx-gate; }
-check "E7: el guardián y el gate vuelven a arrancar con él encima" within 90 back7
+gate7() { local g; g=$(gate_pid); [ "$g" != "$G7" ] && [ "$g" != 0 ] && v systemctl is-active -q arx-gate && secrets_back; }
+check "E7: y el gate, con los secretos de los códigos de vuelta" within 90 gate7
 COVERED7="there is another filesystem mounted over /etc/arx"
 said7() { vsh "grep '$COVERED7' /var/lib/arx/incidents.jsonl | grep -q '\"sev\": *\"crit\"'"; }
 check "E7: otro sistema de ficheros sobre /etc/arx: lo avisa en crítico" within 150 said7
