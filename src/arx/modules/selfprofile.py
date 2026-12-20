@@ -266,6 +266,11 @@ def _run(seconds: int, gate: bool = False, memory: bool = False) -> None:
         _running.clear()
 
 
+# el reloj y la espera de las medidas (aparte: las pruebas los cambian sin tocar el módulo time del proceso)
+_clock = time.monotonic
+_sleep = time.sleep
+
+
 def measure(seconds: int, hz: int = SAMPLE_HZ, cpu_ns=_thread_cpu_ns) -> str:
     """Mide `seconds` y devuelve el informe de texto. `cpu_ns(ident)`: el reloj de CPU de un hilo (las pruebas)."""
     me = threading.get_ident()
@@ -275,7 +280,7 @@ def measure(seconds: int, hz: int = SAMPLE_HZ, cpu_ns=_thread_cpu_ns) -> str:
     lock = threading.Lock()
     original, wrapped = _count_spawns(spawns, lock, callers)
     subprocess.Popen.__init__ = wrapped
-    t0, c0, tc0 = time.monotonic(), _process_cpu(), _threads_cpu()
+    t0, c0, tc0 = _clock(), _process_cpu(), _threads_cpu()
     samples: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     leaves: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     busy_samples: collections.Counter = collections.Counter()
@@ -293,49 +298,62 @@ def measure(seconds: int, hz: int = SAMPLE_HZ, cpu_ns=_thread_cpu_ns) -> str:
         with lock:
             writes[(os.path.basename(str(path)), _caller(3))] += 1
     config._write_observers.append(on_write)
-    try:
-        end = t0 + seconds
-        while time.monotonic() < end:
-            for ident, frame in sys._current_frames().items():
-                if ident == me:
+
+    def take() -> None:
+        nonlocal idents
+        for ident, frame in sys._current_frames().items():
+            if ident == me:
+                continue
+            name = idents.get(ident)
+            if name is None:
+                idents = {t.ident: t.name for t in threading.enumerate()}
+                name = idents.get(ident, f"thread-{ident}")
+            total_samples[name] += 1
+            if clocked:
+                ns = cpu_ns(ident)
+                if ns is None:
                     continue
-                name = idents.get(ident)
-                if name is None:
-                    idents = {t.ident: t.name for t in threading.enumerate()}
-                    name = idents.get(ident, f"thread-{ident}")
-                total_samples[name] += 1
-                if clocked:
-                    ns = cpu_ns(ident)
-                    if ns is None:
-                        continue
-                    delta = ns - last_ns.get(ident, ns)
+                delta = ns - last_ns.get(ident, ns)
+                last_ns[ident] = ns
+                if delta <= 0:
+                    last_stack[ident] = None   # no gastó: ni se recorre su pila
+                    continue
+                stack = _frames_key(frame)
+                target = _charged(stack, last_stack.get(ident))
+                last_stack[ident] = None if _idle(stack) else stack
+                if target is None:
+                    unseen[name] += delta
+                    continue
+                weight = delta
+            else:
+                target = _frames_key(frame)
+                if _idle(target):
+                    continue
+                weight = 1
+            busy_samples[name] += weight
+            leaves[name][target[-1]] += weight
+            for fn in dict.fromkeys(target):
+                samples[name][fn] += weight
+
+    try:
+        if clocked:
+            # el punto de partida de cada hilo, al empezar: con la máquina cargada, el muestreo puede tomar una sola
+            # muestra (o ninguna) en la ventana, y lo gastado antes de la primera se perdía entero
+            for ident in sys._current_frames():
+                if ident != me and (ns := cpu_ns(ident)) is not None:
                     last_ns[ident] = ns
-                    if delta <= 0:
-                        last_stack[ident] = None   # no gastó: ni se recorre su pila
-                        continue
-                    stack = _frames_key(frame)
-                    target = _charged(stack, last_stack.get(ident))
-                    last_stack[ident] = None if _idle(stack) else stack
-                    if target is None:
-                        unseen[name] += delta
-                        continue
-                    weight = delta
-                else:
-                    target = _frames_key(frame)
-                    if _idle(target):
-                        continue
-                    weight = 1
-                busy_samples[name] += weight
-                leaves[name][target[-1]] += weight
-                for fn in dict.fromkeys(target):
-                    samples[name][fn] += weight
-            time.sleep(period)
+        end = t0 + seconds
+        while _clock() < end:
+            take()
+            _sleep(period)
+        if clocked:
+            take()   # y lo gastado desde la última muestra hasta el final de la ventana
     finally:
         subprocess.Popen.__init__ = original
         sections = _sections_stop()
         if on_write in config._write_observers:
             config._write_observers.remove(on_write)
-    wall = time.monotonic() - t0
+    wall = _clock() - t0
     c1, tc1 = _process_cpu(), _threads_cpu()
     names.update({t.native_id: t.name for t in threading.enumerate() if getattr(t, "native_id", None)})
     tck = _clk()
@@ -428,11 +446,6 @@ def _type_counts() -> collections.Counter:
     for o in gc.get_objects():
         c[type(o).__qualname__] += 1
     return c
-
-
-# el reloj y la espera de la medida de memoria (aparte: las pruebas los cambian sin tocar el módulo time del proceso)
-_clock = time.monotonic
-_sleep = time.sleep
 
 
 def _mem_line(t0: float) -> str:

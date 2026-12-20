@@ -176,7 +176,7 @@ class _Gate(unittest.TestCase):
 
     def watch(self, after=0.0):
         """Un repaso del gate, `after` segundos más tarde."""
-        self.k.watch_files(time.time() + after)
+        self.k.watch_files(time.monotonic() + after)
 
     def tampered(self):
         return [e for e in self.k.events if e["action"] == "self_state_tampered"]

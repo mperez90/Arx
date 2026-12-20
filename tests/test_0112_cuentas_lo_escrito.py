@@ -52,7 +52,7 @@ class TheAccountsTakenAreTheOnesWritten(_Gate):
         self.assertEqual(self.k.accts["accounts"]["luis"]["pw"], before["pw"])     # su clave no viaja
         self.assertEqual(self.k.accts["accounts"]["luis"]["perms"], ["read"])      # lo que la orden escribió, sí
         self.k.watch_files()
-        self.k.watch_files(__import__("time").time() + selfprotect.WATCH_GRACE_S + 1)
+        self.k.watch_files(__import__("time").monotonic() + selfprotect.WATCH_GRACE_S + 1)
         self.assertTrue([e for e in self.k.events if e["action"] == "self_state_tampered"])
 
     def test_renamed_over_after_the_command_looked_the_gate_does_not_take_it(self):
