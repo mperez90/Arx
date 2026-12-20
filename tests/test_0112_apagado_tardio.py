@@ -464,7 +464,10 @@ class _Places(t._Gate):
         def units(names, props, path=None):
             return {u: {"ActiveState": "inactive" if self.away and u == self.unit else "active"} for u in names}
         for p in (mock.patch.object(sdbus, "show_many", units),
-                  mock.patch.object(selfprotect, "shutdown_seen", lambda: True, create=True)):
+                  mock.patch.object(selfprotect, "shutdown_seen", lambda: True, create=True),
+                  # lo que ve PID 1 (/proc/1/mountinfo): aquí, nada (los «montajes» de la prueba son de mentira)
+                  mock.patch.object(selfprotect, "HOST_MOUNTINFO", os.path.join(self.d, "sin-mountinfo"),
+                                    create=True)):
             p.start()
             self.addCleanup(p.stop)
         config.remember_places(None, [self.unit])
@@ -1107,7 +1110,8 @@ class TheDirectoriesOfThisBoot(t._Clean):
                                                "ARX_LOG_DIR": os.path.join(self.d, "log"),
                                                "ARX_RUN_DIR": os.path.join(self.d, "run"),
                                                "ARX_CONFIG_DIR": os.path.join(self.d, "c")}),
-                  mock.patch.object(selfprotect, "SHUTDOWN_MARK", os.path.join(self.d, "shutdown-seen"))):
+                  mock.patch.object(selfprotect, "SHUTDOWN_MARK", os.path.join(self.d, "shutdown-seen")),
+                  mock.patch.object(selfprotect, "HOST_MOUNTINFO", os.path.join(self.d, "sin-mountinfo"))):
             p.start()
             self.addCleanup(p.stop)
         os.makedirs(os.path.join(self.d, "s"))
