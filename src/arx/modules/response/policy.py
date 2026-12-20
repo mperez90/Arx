@@ -248,20 +248,39 @@ def ssh_ports() -> set[int]:
 
 
 _LISTEN_RE = re.compile(r"^Listen=(?:\S*:)?(\d{1,5}) \(Stream\)\s*$", re.M)
-_ssh_socket_cache: dict = {"at": None, "v": frozenset()}
+_ssh_socket_cache: dict = {"at": None, "v": frozenset(), "sig": None}
+# Campo 0.1.2rc3 (H2): `ssh_ports` se pide en cada barrido, y con 10 s de plazo eran dos `systemctl show` por minuto en
+# reposo. Lo que escucha ssh.socket solo cambia si cambian sus unidades (o el drop-in que genera
+# sshd-socket-generator desde sshd_config en Ubuntu): con la misma firma de esos ficheros, la respuesta vale
+# SSH_SOCKET_TTL_S; si cambian, se vuelve a preguntar en el acto.
+SSH_SOCKET_TTL_S = 300.0
+SSH_SOCKET_UNIT_DIRS = ("/etc/systemd/system", "/run/systemd/system", "/run/systemd/generator",
+                        "/run/systemd/generator.late", "/usr/lib/systemd/system", "/lib/systemd/system")
+
+
+def _ssh_socket_sig() -> tuple:
+    out = []
+    for d in SSH_SOCKET_UNIT_DIRS:
+        for name in ("ssh.socket", "sshd.socket", "ssh.socket.d", "sshd.socket.d", "sockets.target.wants"):
+            try:
+                st = os.stat(os.path.join(d, name))
+                out.append((d, name, st.st_ino, st.st_mtime_ns, st.st_size))
+            except OSError:
+                continue
+    return tuple(out)
 
 
 def _ssh_socket_ports() -> set[int]:
     """Revisión S9: con ssh.socket (Ubuntu ≥ 22.10) quien escucha es el PID 1 y el puerto lo dice la unidad de socket
     (`ListenStream=`), que puede no coincidir con sshd_config. Lo que systemd dice que escucha para ssh.socket o
     sshd.socket."""
-    now = time.monotonic()
+    now, sig = time.monotonic(), _ssh_socket_sig()
     at = _ssh_socket_cache["at"]
-    if at is not None and 0 <= now - at < SSHD_LISTEN_TTL_S:
+    if at is not None and 0 <= now - at < SSH_SOCKET_TTL_S and sig == _ssh_socket_cache["sig"]:
         return set(_ssh_socket_cache["v"])
     out = recon._run(["systemctl", "show", "-p", "Listen", "ssh.socket", "sshd.socket"]) or ""
     ports = {int(p) for p in _LISTEN_RE.findall(out) if 0 < int(p) < 65536}
-    _ssh_socket_cache.update(at=now, v=frozenset(ports))
+    _ssh_socket_cache.update(at=now, v=frozenset(ports), sig=sig)
     return ports
 
 

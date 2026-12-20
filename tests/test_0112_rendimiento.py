@@ -500,6 +500,33 @@ class NftWithoutUselessProcesses(unittest.TestCase):
             self.assertEqual(len(self.argv), 1)
 
 
+class SshSocketPortsWithoutSystemctlEachSweep(unittest.TestCase):
+    """`ssh_ports` se pide en cada barrido: con 10 s de plazo eran dos `systemctl show` por minuto en reposo."""
+
+    def test_asked_again_only_when_its_units_change_or_after_five_minutes(self):
+        from arx.modules.response import policy
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        clock, calls = [1000.0], []
+        out = "Listen=[::]:2022 (Stream)\n"
+        saved = dict(policy._ssh_socket_cache)
+        self.addCleanup(lambda: policy._ssh_socket_cache.update(saved))
+        policy._ssh_socket_cache.update(at=None, sig=None)
+        with mock.patch.object(policy, "SSH_SOCKET_UNIT_DIRS", (d,)), \
+                mock.patch.object(policy.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(policy.recon, "_run", lambda argv, **k: calls.append(argv) or out):
+            for _ in range(9):                         # 4,5 min de barridos
+                self.assertEqual(policy._ssh_socket_ports(), {2022})
+                clock[0] += 30
+            self.assertEqual(len(calls), 1)
+            os.makedirs(os.path.join(d, "ssh.socket.d"))   # un drop-in nuevo: se pregunta ya
+            policy._ssh_socket_ports()
+            self.assertEqual(len(calls), 2)
+            clock[0] += policy.SSH_SOCKET_TTL_S + 1
+            policy._ssh_socket_ports()
+            self.assertEqual(len(calls), 3)
+
+
 # ── H2 · el reloj sin procesos cada minuto ───────────────────────────────────
 class ClockWithoutProcesses(unittest.TestCase):
     def setUp(self):
