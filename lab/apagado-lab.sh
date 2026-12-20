@@ -624,17 +624,17 @@ vsh "sed -i 's#^/srv/arxlab/arxlib.img /var/lib/arx ext4 loop 0 0#/srv/arxlab/ar
 limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1; within 180 running || true
 check "E2: el montaje de /var/lib/arx no está" bash -c "! limactl shell $VM sudo mountpoint -q /var/lib/arx"
 check "E2: el guardián, el vigía y el gate arrancan igual" within 120 v systemctl is-active -q arx arx-dnsearly arx-gate
-# E2b: ese /var/lib/arx (en el disco raíz), borrado y vuelto a crear con Arx en marcha: el gate ya no puede escribir en
-# el montaje que le dio systemd; vuelve a arrancar y lo que anota llega al directorio de ahora
+# E2b: ese /var/lib/arx (en el disco raíz), borrado y vuelto a crear con Arx en marcha: lo que anota el gate llega al
+# directorio de ahora (si el montaje que le dio systemd ya no es el de ahora, el gate vuelve a arrancar para escribir)
 sleep 20
 G2=$(gate_pid)
 vsh "rm -rf /var/lib/arx; mkdir -m 700 /var/lib/arx"
-gate_new() { local g; g=$(gate_pid); [ -n "$g" ] && [ "$g" != 0 ] && [ "$g" != "$G2" ] && v systemctl is-active -q arx-gate; }
-check "E2b: /var/lib/arx borrado y vuelto a crear: el gate vuelve a arrancar (antes, pid $G2)" within 120 gate_new
-sleep 5
+sleep 40
+G2b=$(gate_pid)
+echo "  E2b: el gate, pid $G2 antes y $G2b después ($( [ "$G2" = "$G2b" ] && echo 'el mismo: su vista seguía siendo la de ahora' || echo 'volvió a arrancar'))"
 vsh "dd if=/proc/\$(systemctl show -p MainPID --value arx-gate)/mem of=/dev/null bs=1 count=1 2>/dev/null; true"
-gate_writes() { vsh "grep -q '\"self_denied\"' /var/lib/arx/gate_events.jsonl"; }
-check "E2b: y lo que anota el gate llega a /var/lib/arx" within 60 gate_writes
+gate_writes() { v systemctl is-active -q arx-gate && vsh "grep -q '\"self_denied\"' /var/lib/arx/gate_events.jsonl"; }
+check "E2b: /var/lib/arx borrado y vuelto a crear: lo que anota el gate llega a él" within 60 gate_writes
 vsh "mv /srv/arxlab/arxlib.img.away /srv/arxlab/arxlib.img && \
   sed -i 's#^/srv/arxlab/arxlib.img /var/lib/arx ext4 loop,nofail 0 0#/srv/arxlab/arxlib.img /var/lib/arx ext4 loop 0 0#' /etc/fstab"
 limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1; within 180 running || true

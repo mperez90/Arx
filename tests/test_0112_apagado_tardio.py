@@ -1263,6 +1263,56 @@ class AMountStillToCome(t._Clean):
         self.assertTrue(seen["resting"] and all(seen["resting"]))   # hasta entonces, nada en su lugar
 
 
+class NothingStartsSysinitAgain(t._Clean):
+    """Tras un apagado cancelado después de parar sysinit.target, arrancar cualquier servicio con las dependencias por
+    defecto (también por D-Bus, como timedatectl con systemd-timedated) volvería a arrancar sysinit.target y
+    local-fs.target. Lo que Arx hace en marcha no lo provoca; y con el disco en reposo, ningún proceso que lanza escribe
+    en sus directorios."""
+
+    def test_whether_sysinit_is_up(self):
+        for got, want in (({"ActiveState": "active"}, True), ({"ActiveState": "inactive"}, False), ({}, None),
+                          (None, None)):
+            with mock.patch.object(sdbus, "show_many", lambda names, props, path=None, g=got:
+                                   None if g is None else {names[0]: g}):
+                self.assertIs(sdbus.sysinit_active(), want)
+
+    def test_the_clock_check_does_not_start_timedated(self):
+        from arx import obstime
+        ran = []
+        with mock.patch.object(sdbus, "sysinit_active", lambda path=None: False), \
+                mock.patch.object(obstime.runcmd, "run", lambda argv, **kw: ran.append(argv)):
+            self.assertIsNone(obstime._timedatectl())
+        self.assertEqual(ran, [])
+
+    def test_linger_goes_without_starting_logind(self):
+        from arx.modules import intrusion
+        d = os.path.join(self.d, "linger")
+        os.makedirs(d)
+        open(os.path.join(d, "intruso"), "w").close()
+        ran = []
+        with mock.patch.object(intrusion, "LINGER_DIR", d), \
+                mock.patch.object(intrusion, "_CRON_SPOOLS", ()), mock.patch.object(intrusion, "_AT_SPOOLS", ()), \
+                mock.patch.object(intrusion.pwd, "getpwnam", lambda u: mock.Mock(pw_uid=4242)), \
+                mock.patch.object(sdbus, "sysinit_active", lambda path=None: False), \
+                mock.patch.object(intrusion.runcmd, "run", lambda argv, **kw: ran.append(argv)):
+            out = intrusion._drop_jobs("intruso")
+        self.assertEqual(ran, [])
+        self.assertFalse(os.path.exists(os.path.join(d, "intruso")))
+        self.assertEqual(len(out), 1)
+
+    def test_while_the_disk_rests_journalctl_does_not_write_its_cursor(self):
+        from arx.modules import sensors
+        ran = []
+        self.addCleanup(config.disk_rest, False)
+        config.disk_rest(True)
+        with mock.patch.object(sensors.shutil, "which", lambda name: "/usr/bin/journalctl"), \
+                mock.patch.object(sensors.os.path, "exists", lambda p: True), \
+                mock.patch.object(sensors, "_follow_drain", lambda: None), \
+                mock.patch.object(sensors.runcmd, "run", lambda argv, **kw: ran.append(argv)):
+            self.assertIsNone(sensors._journal_sshd_lines())
+        self.assertEqual(ran, [])
+
+
 class NoMaintenanceScopeWhileTheDiskRests(t._Clean):
     """Un scope de mantenimiento lleva BindsTo=arx.service: crearlo arrastraría las dependencias de arx.service
     (local-fs.target), así que mientras el disco reposa no se crea."""

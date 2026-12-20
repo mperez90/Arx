@@ -837,6 +837,17 @@ def start_unit(unit: str, mode: str = "replace", path: str = PRIVATE) -> bool:
     return isinstance(_call(*MANAGER, "StartUnit", "ss", [unit, mode], "o", path=path), str)
 
 
+def sysinit_active(path: str = PRIVATE) -> bool | None:
+    """¿Está sysinit.target en marcha? Solo entonces arrancar un servicio con las dependencias por defecto (también por
+    activación de D-Bus, p. ej. timedatectl → systemd-timedated) no arrastra nada más. Tras un apagado cancelado después
+    de pararlo, no lo está: arrancar uno lo volvería a arrancar, con local-fs.target (y, con un montaje que no puede
+    volver, el modo de emergencia). None si no se pudo saber."""
+    got = show("sysinit.target", ("ActiveState",), path)
+    if not got or not got.get("ActiveState"):
+        return None
+    return got["ActiveState"] == "active"
+
+
 def show(unit: str, props: tuple[str, ...], path: str = PRIVATE) -> dict | None:
     """{propiedad: texto} de esas propiedades de la unidad, sin lanzar ningún proceso; None si no se pudo."""
     got = show_many((unit,), props, path)

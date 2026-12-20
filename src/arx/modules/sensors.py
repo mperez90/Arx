@@ -2506,6 +2506,10 @@ def _journal_sshd_lines(follow: bool = True) -> list[str] | None:
         return None
     if follow and (got := _follow_drain()) is not None:
         return got
+    if config.disk_resting():
+        # con el disco en reposo, journalctl escribiría su cursor (--cursor-file) en el directorio de estado; lo que
+        # llegue mientras tanto se lee desde el cursor cuando vuelva
+        return None
     base = ["journalctl", "--no-pager", "-q", "-o", "cat"]
     match = [*_SSHD_COMM, *_LOCAL_AUTH_COMM]
     cursor = config.state_dir() / "journal-sshd.cursor"
