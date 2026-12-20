@@ -910,6 +910,7 @@ SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l
 # 0.1.2 (gatepin): el relevo del gate en una actualización (gaterelay) se registra con su propio rol: pide los mapas del
 # conjunto como el guardián, y nadie de fuera (ni pid 1) lo mata, lo para ni lo traza (sec_kill/sec_ptrace)
 ROLE_RELAY = 5
+SEC_OPTIONAL = ("kill", "ptrace")   # si un núcleo no los acepta, el conjunto se crea igual (sin la guarda del relevo)
 RELAY_OK_SIGNALS = (0, 17, 18, 23, 28, 15, 2)   # las inofensivas, y SIGTERM y SIGINT (decide él: StopPolicy)
 PIN_MARK = 250             # 250 = quitar, mover o desmontar lo fijado de los secretos (252 es el TPM, L3)
 MAPW_MARK = 249            # 249 = pedir un descriptor para escribir en sus mapas (251 es tpm-auth.key, L3)
@@ -928,7 +929,7 @@ def sec_offsets(btf: BTF) -> dict | None:
                 "i_sb": btf.member("inode", "i_sb"), "s_dev": btf.member("super_block", "s_dev"),
                 "d_inode": btf.member("dentry", "d_inode"), "mnt_sb": btf.member("vfsmount", "mnt_sb"),
                 "map_id": btf.member("bpf_map", "id"), "tgid": btf.member("task_struct", "tgid")})
-    return out if all(v is not None for v in out.values()) else None
+    return out if all(v is not None for k, v in out.items() if k not in SEC_OPTIONAL) else None
 
 
 def _sec_who(off: dict, who_fd: int, roles: tuple, yes: str) -> list:
@@ -1749,7 +1750,14 @@ class SecretGuard:
             map_update(fds["occupied"], struct.pack("<I", 0), struct.pack("<I", 1))
             map_update(fds["who"], who_key(me[0], ROLE_GATE, me[1]), struct.pack("<I", 1))
             for hook, link, build, kname in SEC_PROGRAMS:
-                pfd, _log = prog_load(build(off, fds), off[hook], kname)
+                if off.get(hook) is None and hook in SEC_OPTIONAL:
+                    continue
+                try:
+                    pfd, _log = prog_load(build(off, fds), off[hook], kname)
+                except BpfError:
+                    if hook in SEC_OPTIONAL:
+                        continue          # sin la guarda del relevo, el conjunto sigue guardando sus secretos
+                    raise
                 fds["p_" + hook] = pfd
                 fds[link] = attach(pfd)
             if pin:
@@ -1760,7 +1768,8 @@ class SecretGuard:
                 map_update(fds["pins"], file_key(kdev, st.st_ino), struct.pack("<I", 1))
                 map_update(fds["pins"], file_key(kdev, 0), struct.pack("<I", 1))      # el bpffs entero: no se desmonta
                 for name in SEC_MAPS + SEC_LINKS:
-                    obj_pin(fds[name], os.path.join(path, name))
+                    if name in fds:
+                        obj_pin(fds[name], os.path.join(path, name))
         except BaseException:
             for fd in fds.values():
                 try:

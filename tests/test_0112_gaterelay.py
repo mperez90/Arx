@@ -213,6 +213,29 @@ class TheSetWhileTheRelayHoldsIt(unittest.TestCase):
         self.assertEqual(self.signal(self.OUTSIDER, 9, target=4444), "allow")   # otro proceso cualquiera
         self.assertEqual(self.signal(self.RELAY, 9), "allow")             # él mismo
 
+    def test_a_kernel_that_refuses_the_relay_guard_still_gets_the_set(self):
+        """Si el núcleo no acepta task_kill/ptrace del conjunto, el conjunto se crea igual (sus secretos guardados)."""
+        loaded = []
+
+        def prog_load(code, hook, name):
+            if name in (b"arx_sec_kill", b"arx_sec_ptrace"):
+                raise bpflsm.BpfError(22, "Invalid argument")
+            loaded.append(name)
+            return 100 + len(loaded), ""
+        off = dict(self.OFF, open=1, unlink=1, rename=1, umount=1, map=1, kill=1, ptrace=1, f_inode=3, mnt_sb=8)
+        with mock.patch("builtins.open", mock.mock_open(read_data=b"")), \
+                mock.patch.object(bpflsm, "BTF", lambda data: None), \
+                mock.patch.object(bpflsm, "sec_offsets", lambda btf: off), \
+                mock.patch.object(bpflsm, "map_create", lambda *a, **k: 50), \
+                mock.patch.object(bpflsm, "map_info", lambda fd: {"id": 7}), \
+                mock.patch.object(bpflsm, "map_update", lambda *a: None), \
+                mock.patch.object(bpflsm, "prog_load", prog_load), \
+                mock.patch.object(bpflsm, "attach", lambda fd: fd + 1000):
+            g = bpflsm.SecretGuard.create((1, 2), pin=False)
+        self.assertNotIn("l_kill", g.fds)
+        self.assertIn("l_map", g.fds)
+        self.assertEqual(len(loaded), 5)
+
     def test_nobody_outside_attaches_to_it(self):
         self.assertEqual(self.signal(self.OUTSIDER, 0, mark=bpflsm.PTRACE_MODE_ATTACH), "deny")
         self.assertEqual(self.signal(self.OUTSIDER, 0, mark=0x01), "allow")     # leer (ps, /proc/<pid>/exe)
