@@ -1974,10 +1974,11 @@ class N4OneReadOfThePackage(unittest.TestCase):
         with open(path, "wb") as f:
             f.write(b"x")
         snap = up.snapshot(path)
-        where = snap.path
+        where, memfd = snap.path, snap.fd is not None
         up.forget_snapshots()
-        if snap.fd is None:
+        if not memfd:
             self.assertFalse(os.path.exists(os.path.dirname(where)), "la copia aparte, borrada con su directorio")
+        self.assertIsNone(snap.fd)
         self.assertIsNone(up.snap_of(where))
 
     def test_the_copy_does_not_change_with_the_file(self):
