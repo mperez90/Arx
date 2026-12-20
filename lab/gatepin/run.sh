@@ -284,9 +284,12 @@ if [ "$FINAL" = hold ]; then
     check "M5: sin gate, la cuenta abre la ventana en el relevo" acct protect unlock
     check "M5: y queda apuntado" bash -c "grep -q 'self_unlock' /var/lib/arx/gate_events.jsonl"
     echo "  esperando el plazo del relevo ($(python3 -c 'import sys; sys.path.insert(0, "/usr/lib/arx/arx.pyz"); from arx.modules import gaterelay; print(int(gaterelay.RELAY_LATE_S))') s)…"
-    for _ in $(seq 140); do journalctl -u arx-gate-relay --no-pager 2>/dev/null | grep -q -E 'no verified gate after|ningún gate comprobado' && break; sleep 5; done
-    check "M5: vencido el plazo, el relevo avisa por su cuenta" bash -c \
-        "journalctl -u arx-gate-relay --no-pager | grep -q -E 'no verified gate after|ningún gate comprobado'"
+    # solo lo de este relevo (de este arranque y desde que empezó: el diario guarda los de antes)
+    SINCE=$(python3 -c "import json; print(int(json.load(open('/run/arx/gate-relay.json'))['since']))")
+    said() { journalctl -b -u arx-gate-relay --since "@$SINCE" --no-pager 2>/dev/null | \
+        grep -q -E 'no verified gate after|ningún gate comprobado'; }
+    for _ in $(seq 140); do said && break; sleep 5; done
+    check "M5: vencido el plazo, el relevo avisa por su cuenta" said
     late() { grep -q -E 'relay_late|did not come back after|no volvió tras' /var/lib/arx/incidents.jsonl 2>/dev/null; }
     for _ in $(seq 24); do late && break; sleep 5; done
     check "M5: y el guardián lo dice en crítico" late
