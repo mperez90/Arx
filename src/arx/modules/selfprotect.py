@@ -2037,14 +2037,20 @@ class Keeper:
 
     def _watch_own_view(self) -> None:
         """El directorio de estado, en el espacio de montajes del gate, es el que systemd le montó al arrancar
-        (ReadWritePaths=). Si se borra y se vuelve a crear con el gate en marcha, ese montaje desaparece y el gate ve el
-        de ahora de solo lectura: no puede escribir. Si sigue así VIEW_LOST_S, lo dice y vuelve a arrancar (un montaje
-        nuevo), como mucho una vez cada VIEW_RESTART_S."""
+        (ReadWritePaths=). Si se borra y se vuelve a crear con el gate en marcha, ese montaje puede desaparecer y el
+        gate ver el de ahora de solo lectura, o seguir con el borrado: ya no es el directorio del sistema (el que ve
+        PID 1). Si sigue así VIEW_LOST_S, lo dice y vuelve a arrancar (un montaje nuevo), como mucho una vez cada
+        VIEW_RESTART_S. Un sistema de ficheros que pasa a solo lectura para todos no es esto."""
         d = config.existing_state_dir()
         lost = False
         if d is not None:
             try:
-                lost = os.stat(d).st_nlink == 0 or not os.access(d, os.W_OK)
+                mine = os.stat(d)
+                lost = mine.st_nlink == 0
+                if not lost:
+                    host = os.stat("/proc/1/root" + os.path.abspath(str(d)))
+                    lost = (mine.st_dev, mine.st_ino) != (host.st_dev, host.st_ino) or \
+                        (not os.access(d, os.W_OK) and os.access("/proc/1/root" + os.path.abspath(str(d)), os.W_OK))
             except OSError:
                 lost = False
         now = time.monotonic()

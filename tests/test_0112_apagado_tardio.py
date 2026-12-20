@@ -643,12 +643,19 @@ class ADirectoryDeletedOrReplacedInPlace(_Places):
         real = os.access
         clock = [1000.0]
         cannot = [True]
+        host = "/proc/1/root" + os.path.abspath(self.s)       # el mismo directorio, como lo ve PID 1
 
         def access(path, mode, *a, **kw):
+            if str(path) == host:
+                return True
             if cannot[0] and str(path) == self.s and mode & os.W_OK:
                 return False                                  # el montaje que le dio systemd ya no es el de ahora
             return real(path, mode, *a, **kw)
-        with mock.patch.object(selfprotect.os, "access", access), \
+        real_stat = os.stat
+
+        def stat(path, *a, **kw):
+            return real_stat(self.s if str(path) == host else path, *a, **kw)
+        with mock.patch.object(selfprotect.os, "access", access), mock.patch.object(selfprotect.os, "stat", stat), \
                 mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]):
             self.k._watch_own_view()
             clock[0] += selfprotect.VIEW_LOST_S - 1
@@ -670,6 +677,37 @@ class ADirectoryDeletedOrReplacedInPlace(_Places):
         f = [x for x in selfprotect.findings(self.k.events) if "state_view" in x["fp_key"]]
         self.assertEqual([x["sev"] for x in f], ["crit"])
         self.assertIn("se borró y se volvió a crear", f[0]["detail"])
+
+    def test_another_directory_than_the_systems_is_a_lost_view_too(self):
+        clock = [1000.0]
+        host = "/proc/1/root" + os.path.abspath(self.s)
+        other = os.path.join(self.d, "otro")
+        os.makedirs(other)
+        real_stat = os.stat
+
+        def stat(path, *a, **kw):
+            return real_stat(other if str(path) == host else path, *a, **kw)   # PID 1 ve otro inodo
+        with mock.patch.object(selfprotect.os, "stat", stat), \
+                mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]):
+            self.k._watch_own_view()
+            clock[0] += selfprotect.VIEW_LOST_S + 1
+            self.k._watch_own_view()
+        self.assertTrue(self.k.restart_needed)
+
+    def test_read_only_for_everyone_is_not_a_lost_view(self):
+        clock = [1000.0]
+        host = "/proc/1/root" + os.path.abspath(self.s)
+        real_stat = os.stat
+
+        def stat(path, *a, **kw):
+            return real_stat(self.s if str(path) == host else path, *a, **kw)
+        with mock.patch.object(selfprotect.os, "stat", stat), \
+                mock.patch.object(selfprotect.os, "access", lambda path, mode, *a, **kw: not mode & os.W_OK), \
+                mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]):
+            for _ in range(4):
+                self.k._watch_own_view()
+                clock[0] += selfprotect.VIEW_LOST_S
+        self.assertFalse(self.k.restart_needed)            # p. ej. errors=remount-ro: no es una vista perdida
 
 
 class TheGateAsksForTheMounts(_Places):
