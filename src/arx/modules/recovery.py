@@ -556,6 +556,10 @@ def _restore_one(src: str, meta: dict | None, dest: str) -> bool:
     """Copia `src` a `dest` sin seguir enlaces de usuario en el camino (fichero temporal y renombrado), con su dueño,
     modo y fecha."""
     from arx.modules import safepath
+    try:
+        config.rest_check(dest)        # va relativo a un descriptor: la barrera del reposo, aquí
+    except OSError:
+        return False
     parent = safepath.open_parent(dest)
     if parent is None:
         return False
@@ -636,6 +640,8 @@ def _to_evidence(path: str, evidence: str, mount: str) -> bool:
         return False
     dst = os.path.join(evidence, rel)
     try:   # dentro de un directorio de root 0700: nadie más puede poner enlaces ahí
+        config.rest_check(dst)         # y con el disco en reposo, nada en los directorios de Arx
+        config.rest_check(path)
         os.makedirs(os.path.dirname(dst), mode=0o700, exist_ok=True)
     except OSError:
         return False

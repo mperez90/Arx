@@ -2397,6 +2397,9 @@ def run_service(cfg: dict | None = None) -> int:
     selfprotect.gate_places()   # antes de escribir nada: el reposo de un apagado que sigue, y los directorios de Arx
     if not selfprotect.wait_places():
         return 1                # sus directorios siguen sin montarse: systemd lo vuelve a arrancar y espera otra vez
+    # sus directorios ya juzgados (otro sistema de ficheros encima que no se esperaba se quita de delante en su espacio
+    # de montajes): la configuración, de su directorio y no de lo que hubiera encima
+    cfg = config.load_config() or cfg
     mode = effective_mode(cfg)
     from arx.modules import ransomcanary
     if mode == "off" and not settings(cfg)["files"] and not selfprotect.settings(cfg)["enabled"] \

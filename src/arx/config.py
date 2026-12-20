@@ -102,6 +102,15 @@ def secrets_path() -> Path:
     return config_dir() / "secrets.json"
 
 
+def existing_config_dir() -> Path | None:
+    """El directorio de configuración si ya existe, sin crearlo."""
+    env = os.environ.get("ARX_CONFIG_DIR")
+    for p in ([Path(env)] if env else [Path("/etc/arx"), Path.home() / ".arx"]):
+        if p.is_dir():
+            return p
+    return None
+
+
 def existing_state_dir() -> Path | None:
     """El directorio de estado si ya existe, sin crearlo (para quien solo mira algo de él)."""
     env = os.environ.get("ARX_STATE_DIR")
@@ -475,40 +484,83 @@ _rest_guard = {"on": False, "roots": ()}
 _despite = threading.local()
 
 
+_DIR_FD_AT = {"os.mkdir": ((0, 2),), "os.remove": ((0, 1),), "os.rmdir": ((0, 1),), "os.chmod": ((0, 2),),
+              "os.chown": ((0, 3),), "os.utime": ((0, 3),), "os.symlink": ((1, 2),),
+              "os.rename": ((0, 2), (1, 3)), "os.link": ((0, 2), (1, 3))}
+
+
 def _rest_paths(event: str, args: tuple) -> list:
-    """Las rutas que ese evento escribiría (vacío si no escribe)."""
+    """Las rutas que ese evento escribiría, con el descriptor de directorio al que son relativas si lo hay: [(ruta,
+    dir_fd)] (vacío si no escribe)."""
+    args = tuple(args)
     if event == "open":
-        path, mode, flags = (tuple(args) + (None, None, None))[:3]
+        path, mode, flags = (args + (None, None, None))[:3]
         writes = (isinstance(flags, int) and flags & _WRITE_FLAGS) or \
             (isinstance(mode, str) and any(c in mode for c in "wax+"))
-        return [path] if writes else []
+        return [(path, None)] if writes else []
+    if event in _DIR_FD_AT:
+        out = []
+        for i, j in _DIR_FD_AT[event]:
+            if i < len(args):
+                fd = args[j] if j < len(args) else None
+                out.append((args[i], fd if isinstance(fd, int) and fd >= 0 else None))
+        return out
     if event == "sqlite3.connect":
-        return [args[0]] if args else []
-    if event in ("os.rename", "os.link", "shutil.copyfile", "shutil.copytree", "shutil.move"):
-        return list(args[:2])
-    if event == "os.symlink":
-        return [args[1]] if len(args) > 1 else []
-    return [args[0]] if args else []
+        return [(args[0], None)] if args else []
+    if event in ("shutil.copyfile", "shutil.copytree", "shutil.move"):
+        return [(a, None) for a in args[:2]]
+    return [(args[0], None)] if args else []
+
+
+def _absolute(path, dir_fd: int | None) -> str | None:
+    """La ruta entera: relativa a un descriptor de directorio, lo que dice /proc/self/fd de él."""
+    if isinstance(path, int) or path is None:
+        return None
+    try:
+        p = os.fsdecode(path)
+    except (TypeError, ValueError):
+        return None
+    if dir_fd is not None and not os.path.isabs(p):
+        try:
+            base = os.readlink(f"/proc/self/fd/{dir_fd}")
+        except OSError:
+            return None
+        return os.path.normpath(os.path.join(base, p))
+    return os.path.abspath(p)
+
+
+def _under_rest(p: str) -> bool:
+    roots = _rest_guard["roots"]
+    if not any(p == r or p.startswith(r + os.sep) for r in roots):
+        return False
+    run = run_dir()
+    return not (run is not None and (p == str(run) or p.startswith(str(run) + os.sep)))
 
 
 def _rest_audit(event: str, args: tuple) -> None:
     if not _rest["on"] or event not in _REST_EVENTS or getattr(_despite, "on", False):
         return
-    roots = _rest_guard["roots"]
-    if not roots:
+    if not _rest_guard["roots"]:
         return
-    for path in _rest_paths(event, args):
-        if isinstance(path, int) or path is None:
-            continue
-        try:
-            p = os.path.abspath(os.fsdecode(path))
-        except (TypeError, ValueError):
-            continue
-        if any(p == r or p.startswith(r + os.sep) for r in roots):
-            run = run_dir()
-            if run is not None and (p == str(run) or p.startswith(str(run) + os.sep)):
-                continue
+    for path, dir_fd in _rest_paths(event, args):
+        p = _absolute(path, dir_fd)
+        if p is not None and _under_rest(p):
             raise OSError(errno.EROFS, "the disk is at rest", p)
+    held = _places.get("held") or []
+    if event == "open" and held and not _rest_paths(event, args):
+        p = _absolute(args[0] if args else None, None)
+        if p is not None and any(p == h or p.startswith(h + os.sep) for h in held):
+            raise OSError(errno.EACCES, "another filesystem is mounted over Arx's directory", p)
+
+
+def rest_check(path) -> None:
+    """Para quien escribe por descriptores (safepath, la cuarentena, las copias de recuperación): con el disco en
+    reposo, nada en los directorios de Arx. Lanza OSError (EROFS) como la barrera."""
+    if not _rest["on"] or not _rest_guard["on"] or getattr(_despite, "on", False):
+        return
+    p = _absolute(path, None)
+    if p is not None and _under_rest(p):
+        raise OSError(errno.EROFS, "the disk is at rest", p)
 
 
 def enforce_rest(roots: list[str] | None = None) -> None:
@@ -548,7 +600,7 @@ def rest_held() -> float | None:
 # del gestor: el guardián y el vigía usan esa, y un gate que vuelve a arrancar mientras el disco no ha vuelto, también
 # (si / o esa cuenta cambiaron, ya no vale: es otro arranque).
 PLACES_FILE = "disk-places.json"
-_places: dict = {"ref": None, "mounts": [], "judge": None, "covered": []}
+_places: dict = {"ref": None, "mounts": [], "judge": None, "covered": [], "stale": [], "expected": []}
 # mounts: las unidades de montaje que los cubrían, en marcha en ese arranque; judge: quien decide, de los que ya no están
 # en su sistema de ficheros, cuáles se desmontaron de verdad (una de esas unidades ya no está en marcha) y cuáles tienen
 # otro sistema de ficheros montado encima (las unidades siguen en marcha); covered: estos últimos, para avisar
@@ -585,23 +637,74 @@ def _same_fs(now: dict | None, want: dict | None) -> bool:
 
 
 def place_paths() -> list[str]:
-    """El directorio de estado y el de registro (este, también si aún no existe: se mira dónde estaría)."""
+    """El directorio de estado, el de registro (este, también si aún no existe: se mira dónde estaría) y el de
+    configuración (las cuentas y lo que decide)."""
     out = []
     d = existing_state_dir()
     if d is not None:
         out.append(str(d))
     out.append(str(log_dir()))
+    c = existing_config_dir()
+    if c is not None and str(c) not in out:
+        out.append(str(c))
     return out
 
 
-def remember_places(ref: dict | None = None, mounts: list | None = None) -> dict:
+def remember_places(ref: dict | None = None, mounts: list | None = None, expected: list | None = None) -> dict:
     """Los directorios donde escribe este proceso, tal como están ahora, o `ref` (los que dejó el gate); `mounts`, las
-    unidades de montaje que los cubrían y estaban en marcha (las que el gate vuelve a pedir si se desmontan)."""
+    unidades de montaje que los cubrían y estaban en marcha (las que el gate vuelve a pedir si se desmontan);
+    `expected`, los montajes que /etc/fstab declaraba para ellos y aún no estaban (uno de red, uno con nofail): los
+    únicos que, si llegan, se siguen."""
     _places["ref"] = {k: dict(v) if isinstance(v, dict) else v for k, v in ref.items()} if ref else \
         {p: _fs_id(p) for p in place_paths()}
     _places["mounts"] = [str(u) for u in (mounts or [])]
+    _places["expected"] = [str(m) for m in (expected or [])]
     _places["stale"] = []
     return dict(_places["ref"])
+
+
+def places_expected() -> list[str]:
+    return list(_places.get("expected") or [])
+
+
+def arrived(point: str) -> None:
+    """Un montaje esperado que ya llegó: desde ahora, lo que se monte ahí es como cualquier otro."""
+    _places["expected"] = [m for m in (_places.get("expected") or []) if m != point]
+
+
+def mount_point(path, info: str = "/proc/self/mountinfo") -> str | None:
+    """El punto de montaje del sistema de ficheros donde está `path` (o su antecesor más cercano que exista), visto
+    por este proceso: el más largo de los que lo cubren con su mismo dispositivo. None si no se puede saber."""
+    p = os.path.abspath(str(path))
+    while True:
+        try:
+            dev = os.stat(p).st_dev
+            break
+        except OSError:
+            parent = os.path.dirname(p)
+            if parent == p:
+                return None
+            p = parent
+    try:
+        with open(info, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    best = None
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        major, _, minor = parts[2].partition(":")
+        try:
+            if os.makedev(int(major), int(minor)) != dev:
+                continue
+        except (ValueError, OverflowError):
+            continue
+        mp = re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), parts[4])
+        if (p == mp or mp == "/" or p.startswith(mp.rstrip("/") + "/")) and (best is None or len(mp) >= len(best)):
+            best = mp
+    return best
 
 
 def places_ref() -> dict:
@@ -624,17 +727,19 @@ def places_mounts() -> list[str]:
 
 
 def forget_places() -> None:
-    _places.update(ref=None, mounts=[], judge=None, covered=[], stale=[])
+    _places.update(ref=None, mounts=[], judge=None, covered=[], stale=[], expected=[], held=[])
 
 
 def set_places_judge(judge) -> None:
-    """`judge(paths) -> (fuera, encima)`: de los directorios que ya no están en su sistema de ficheros, los que se
-    desmontaron de verdad y los que tienen otro sistema de ficheros montado encima."""
+    """`judge(paths) -> (fuera, encima, llegados)`: de los directorios que ya no están en su sistema de ficheros, los
+    que se desmontaron de verdad (o que este proceso no puede ver como eran), los que tenían otro sistema de ficheros
+    montado encima que no se esperaba, y aquellos a los que llegó un montaje esperado (ver remember_places)."""
     _places["judge"] = judge
 
 
 def take_covered() -> list[str]:
-    """Los directorios con otro sistema de ficheros encima vistos desde la última vez (ya tomados como los de ahora)."""
+    """Los directorios con otro sistema de ficheros encima que no se esperaba, vistos desde la última vez (nunca se
+    toman: ver _judged)."""
     out, _places["covered"] = list(_places["covered"]), []
     return out
 
@@ -647,20 +752,27 @@ def _raw_away() -> list[str]:
 
 
 def _judged(raw: list[str]) -> list[str]:
-    """De `raw`, los desmontados de verdad. Los que tienen otro sistema de ficheros encima no son un reposo: se toman
-    como los de ahora y quedan en `covered` para avisar."""
+    """De `raw`, los que están fuera: desmontados de verdad, o con otro sistema de ficheros encima que no se esperaba y
+    que este proceso no pudo quitarse de delante. Lo de encima nunca se toma como suyo (queda en `covered` para
+    avisar); un montaje esperado que llega, sí: desde entonces es su directorio."""
     judge = _places["judge"]
     if not raw or judge is None:
         return raw
     try:
-        away, covered = judge(raw)
+        got = judge(raw)
+        away, covered = got[0], got[1]
+        arrived = got[2] if len(got) > 2 else []
     except Exception:  # noqa: BLE001 - sin poder decidirlo, fuera (el disco reposa: nada se escribe en su lugar)
         return raw
+    ref = _places["ref"] or {}
+    for path in arrived:
+        if path in ref:
+            ref[path] = _fs_id(path)
     for path in covered:
-        if path in (_places["ref"] or {}):
-            _places["ref"][path] = _fs_id(path)
-            if path not in _places["covered"]:
-                _places["covered"].append(path)
+        if path in ref and path not in _places["covered"]:
+            _places["covered"].append(path)
+    # con otro encima que este proceso no pudo quitarse de delante: tampoco se lee de ahí (ver _rest_audit)
+    _places["held"] = [p for p in raw if p in away and p in covered]
     return [p for p in raw if p in away]
 
 
@@ -677,7 +789,16 @@ def places_known() -> bool:
 def places_away() -> list[str]:
     """De los directorios recordados, los que ya no están en el sistema de ficheros de este arranque porque se
     desmontaron (ver set_places_judge)."""
-    return _judged(_raw_away())
+    raw = _raw_away()
+    if not raw:
+        _places["held"] = []
+    return _judged(raw)
+
+
+def places_held() -> list[str]:
+    """Los directorios con otro sistema de ficheros encima que este proceso no pudo quitarse de delante: ni se lee ni
+    se escribe ahí."""
+    return list(_places.get("held") or [])
 
 
 def places_check() -> dict:
@@ -721,7 +842,8 @@ def publish_places(soft: int | None = None) -> bool:
         d.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"places": ref, "mounts": _places["mounts"], "root": _root_id(), "soft": soft}, f)
+            json.dump({"places": ref, "mounts": _places["mounts"], "expected": _places.get("expected") or [],
+                       "root": _root_id(), "soft": soft}, f)
         os.replace(tmp, d / PLACES_FILE)
         return True
     except OSError:
@@ -774,7 +896,9 @@ def published_doc(soft: int | None = None) -> dict | None:
         out[path] = want
     mounts = got.get("mounts")
     mounts = [m for m in mounts if isinstance(m, str) and m.endswith(".mount")] if isinstance(mounts, list) else []
-    return {"places": out, "mounts": mounts}
+    expected = got.get("expected")
+    expected = [m for m in expected if isinstance(m, str) and m.startswith("/")] if isinstance(expected, list) else []
+    return {"places": out, "mounts": mounts, "expected": expected}
 
 
 def _rests(path) -> bool:
@@ -1710,8 +1834,21 @@ def released(name: str = "state"):
         held[key] = [fd, 1]
 
 
+_config_kept: dict = {"v": None}
+
+
 def load_config() -> dict:
-    return read_json(config_path())
+    """config.json. Con otro sistema de ficheros encima del directorio de configuración que este proceso no pudo
+    quitarse de delante (places_held), lo último que leyó de él, no lo de encima."""
+    held = _places.get("held") or []
+    if held:
+        path = os.path.abspath(str(config_path()))
+        if any(path == h or path.startswith(h + os.sep) for h in held) and _config_kept["v"] is not None:
+            return dict(_config_kept["v"])
+    got = read_json(config_path())
+    if isinstance(got, dict) and not held:
+        _config_kept["v"] = dict(got)
+    return got
 
 
 CREDENTIAL_KEYS = ("auth_word", "accounts_since")

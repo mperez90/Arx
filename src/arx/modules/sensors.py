@@ -2656,8 +2656,10 @@ def _follow_drain() -> list[str] | None:
         _follow["paused_at"] = time.monotonic()
         return None
     if lines and last:  # el cursor avanza solo con lo consumido: una caída no pierde nada
-        _write_text_atomic(config.state_dir() / "journal-sshd.cursor", last)
-        (config.state_dir() / "journal-sshd.fresh").unlink(missing_ok=True)
+        where = _cursor_dir()          # con el disco en reposo, en /run (ver _cursor_dir)
+        if where is not None:
+            _write_text_atomic(where / "journal-sshd.cursor", last)
+            (where / "journal-sshd.fresh").unlink(missing_ok=True)
     return _sshd_entries_from(lines)
 
 
@@ -2674,14 +2676,15 @@ def _journal_sshd_lines(follow: bool = True) -> list[str] | None:
         return None
     if follow and (got := _follow_drain()) is not None:
         return got
-    if config.disk_resting():
-        # con el disco en reposo, journalctl escribiría su cursor (--cursor-file) en el directorio de estado; lo que
-        # llegue mientras tanto se lee desde el cursor cuando vuelva
+    if _journal_hold["on"]:
         return None
     base = ["journalctl", "--no-pager", "-q", "-o", "cat"]
     match = [*_SSHD_COMM, *_LOCAL_AUTH_COMM]
-    cursor = config.state_dir() / "journal-sshd.cursor"
-    fresh = config.state_dir() / "journal-sshd.fresh"  # sshd aún no había escrito nada
+    where = _cursor_dir()
+    if where is None:
+        return None
+    cursor = where / "journal-sshd.cursor"
+    fresh = where / "journal-sshd.fresh"  # sshd aún no había escrito nada
     try:
         if not cursor.exists() and not fresh.exists():  # arrancar al final: sin re-emitir la historia
             r = runcmd.run([*base, "-n", "1", "--show-cursor", *match],
@@ -2702,6 +2705,51 @@ def _journal_sshd_lines(follow: bool = True) -> list[str] | None:
         fresh.unlink(missing_ok=True)
         return None
     return _sshd_entries(r.stdout or "")
+
+
+_journal_hold = {"on": False}
+
+
+def hold_journal(on: bool) -> None:
+    """Con un apagado en curso, el diario no se lee (journalctl abriría /var/log, que se va a desmontar)."""
+    _journal_hold["on"] = bool(on)
+
+
+def _cursor_dir():
+    """Dónde va el cursor de journalctl (--cursor-file lo escribe el propio journalctl, un proceso aparte): en el
+    directorio de estado; con el disco en reposo, en /run/arx, empezando por el del directorio de estado (solo se lee).
+    Al volver el disco, el de /run pasa al directorio de estado, y se sigue desde él: nada se lee dos veces ni se
+    pierde."""
+    run = config.run_dir()
+    if config.disk_resting():
+        if run is None:
+            return None
+        try:
+            os.makedirs(run, mode=0o700, exist_ok=True)
+            if not (run / "journal-sshd.cursor").exists() and not (run / "journal-sshd.fresh").exists():
+                state = config.existing_state_dir()
+                seed = state / "journal-sshd.cursor" if state is not None else None
+                if seed is not None and seed.is_file():
+                    _write_text_atomic(run / "journal-sshd.cursor", seed.read_text(encoding="utf-8", errors="replace"))
+                elif state is not None and (state / "journal-sshd.fresh").exists():
+                    _write_text_atomic(run / "journal-sshd.fresh", "")
+        except OSError:
+            return None
+        return run
+    if run is not None and ((run / "journal-sshd.cursor").exists() or (run / "journal-sshd.fresh").exists()):
+        state = config.state_dir()
+        try:
+            if (run / "journal-sshd.cursor").exists():
+                _write_text_atomic(state / "journal-sshd.cursor",
+                                   (run / "journal-sshd.cursor").read_text(encoding="utf-8", errors="replace"))
+                (state / "journal-sshd.fresh").unlink(missing_ok=True)
+            else:
+                _write_text_atomic(state / "journal-sshd.fresh", "")
+            (run / "journal-sshd.cursor").unlink(missing_ok=True)
+            (run / "journal-sshd.fresh").unlink(missing_ok=True)
+        except OSError:
+            return None                   # el de /run se queda: la vuelta siguiente lo intenta otra vez
+    return config.state_dir()
 
 
 def read_auth_log(now: float | None = None) -> list[dict]:

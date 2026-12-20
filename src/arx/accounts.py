@@ -1545,7 +1545,12 @@ def attested(key: str, now: float | None = None) -> bool:
       · si este proceso ya lo vio mandar y ahora no contesta: no. Lo que afloja falla cerrado."""
     now = _now() if now is None else now
     digest = _file_digest(key)
-    r = _ask_gate({"op": "attest", "file": key}, timeout=3.0)
+    from arx.modules import selfprotect
+    try:   # lo que leyó este proceso: el gate contesta sobre eso (con dos vistas del disco, no sobre la suya)
+        seen = selfprotect.watched_print(selfprotect.read_watched(key))
+    except Exception:  # noqa: BLE001 - sin poder leerlo, que el gate no lo dé por bueno
+        seen = "?"
+    r = _ask_gate({"op": "attest", "file": key, "seen": seen}, timeout=3.0)
     if r is None:
         # revisión O4: el gate mandaba y ahora calla. Lo que ya dio por bueno (el mismo contenido) se sigue respetando
         # hasta que acabe; lo que no vio, no

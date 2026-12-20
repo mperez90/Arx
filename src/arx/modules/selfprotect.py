@@ -156,6 +156,13 @@ def read_watched(key: str) -> dict | None:
         return {"too_large": e.size}
 
 
+def watched_print(obj) -> str:
+    """La huella de lo que se leyó de un fichero vigilado (read_watched), la misma en el guardián y en el gate: con ella
+    el gate contesta sobre lo que leyó quien pregunta, no sobre su propia vista del disco."""
+    raw = json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"), default=str)
+    return hashlib.sha256(raw.encode("utf-8", "backslashreplace")).hexdigest()
+
+
 class TooLarge(Exception):
     """Un fichero vigilado más grande de lo que el gate lee (WATCH_CAPS) o de lo que ocuparía (WATCH_MIB)."""
 
@@ -1599,6 +1606,7 @@ class Keeper:
         self.places_next = 0.0                 # cuándo se mira otra vez si sus directorios siguen en su sitio
         self.view_lost_since: float | None = None   # desde cuándo no puede escribir en su directorio de estado
         self.restart_needed = False
+        self.view_pin: int | None = None       # el directorio de estado del gate, sujeto (ver _watch_own_view)
         self.timer_wait = False                # el temporizador de rearranque espera a local-fs.target (_timer_back)
         self.settle: dict | None = None        # tras una cancelación tardía: cuándo se repite el «replace»
         self.watch_path = watch_path
@@ -2164,16 +2172,21 @@ class Keeper:
 
     def _places_watch(self) -> None:
         """Con el disco en marcha: los directorios de Arx siguen en su sitio. Uno desmontado (sin ningún apagado: alguien
-        lo desmontó) deja el disco en reposo hasta que vuelva; uno con otro sistema de ficheros encima no es un reposo:
-        se dice (self_place_covered) y se toma como el de ahora."""
+        lo desmontó) deja el disco en reposo hasta que vuelva. Uno con otro sistema de ficheros encima que no se
+        esperaba se dice (self_place_covered) y no se toma: el gate se lo quita de delante en su espacio de montajes y
+        sigue con su directorio y su memoria (si no puede, el disco reposa). Un montaje esperado que llega (el de red de
+        /etc/fstab) se toma, y lo que el gate deja en /run para el guardián y el vigía, también."""
         if not config.places_known():
             return
+        before = (config.places_ref(), config.places_expected())
         if config.places_away():
             self._rest(True)
             self._rest(False)            # no vuelve hasta que estén: _rest_back lo vuelve a pedir y lo dice a su tiempo
         covered = config.take_covered()
         if covered:
             self._event("self_place_covered", paths=covered)
+        if (config.places_ref(), config.places_expected()) != before:
+            republish_places()
         self._watch_own_view()
 
     def _timer_back(self) -> None:
@@ -2187,21 +2200,21 @@ class Keeper:
             self.timer_wait = False
 
     def _watch_own_view(self) -> None:
-        """El directorio de estado, en el espacio de montajes del gate, es el que systemd le montó al arrancar
-        (ReadWritePaths=). Si se borra y se vuelve a crear con el gate en marcha, ese montaje puede desaparecer y el
-        gate ver el de ahora de solo lectura, o seguir con el borrado: ya no es el directorio del sistema (el que ve
-        PID 1). Si sigue así VIEW_LOST_S, lo dice y vuelve a arrancar (un montaje nuevo), como mucho una vez cada
-        VIEW_RESTART_S. Un sistema de ficheros que pasa a solo lectura para todos no es esto."""
+        """El directorio de estado del gate, sujeto desde que lo tiene (un descriptor abierto): si se borra con el gate en
+        marcha, ya no existe, y el gate vuelve a arrancar a los VIEW_LOST_S (como mucho una vez cada VIEW_RESTART_S) y lo
+        dice. Nada más lo hace volver a arrancar: otro sistema de ficheros encima no (ver _places_watch), ni uno que
+        pasa a solo lectura."""
         d = config.existing_state_dir()
         lost = False
-        if d is not None:
+        if self.view_pin is None and d is not None and not config.places_differ():
             try:
-                mine = os.stat(d)
-                lost = mine.st_nlink == 0
-                if not lost:
-                    host = os.stat("/proc/1/root" + os.path.abspath(str(d)))
-                    lost = (mine.st_dev, mine.st_ino) != (host.st_dev, host.st_ino) or \
-                        (not os.access(d, os.W_OK) and os.access("/proc/1/root" + os.path.abspath(str(d)), os.W_OK))
+                self.view_pin = os.open(d, getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0)
+                                        | getattr(os, "O_CLOEXEC", 0))
+            except OSError:
+                self.view_pin = None
+        if self.view_pin is not None:
+            try:
+                lost = os.fstat(self.view_pin).st_nlink == 0
             except OSError:
                 lost = False
         now = time.monotonic()
@@ -2213,7 +2226,7 @@ class Keeper:
             return
         if now - self.view_lost_since < VIEW_LOST_S or self.restart_needed:
             return
-        self._restart_for_view(str(d))
+        self._restart_for_view(str(d or config.place_paths()[0]))
 
     def _restart_for_view(self, path: str, said: bool = True) -> None:
         """Volver a arrancar con un espacio de montajes nuevo (systemd lo hace con lo de ahora), como mucho una vez cada
@@ -2233,8 +2246,7 @@ class Keeper:
                 f.write(str(int(time.time())))
         if said:
             self._event("self_state_view", path=path)
-            print("  ⚠ " + tr("Arx's gate: {path} was deleted and created again while it ran; it starts again to write "
-                             "in it", path=path), flush=True)
+            print("  ⚠ " + tr("Arx's gate: {path} was deleted while it ran; it starts again", path=path), flush=True)
         else:
             print(tr("Arx's gate: {path} was mounted again after it started; it starts again to see it", path=path),
                   flush=True)
@@ -3522,7 +3534,7 @@ class Keeper:
         elif op == "photo" and has_accounts:   # arx protect revert: lo que el gate reconoce, para volver a ello
             reply = self._photo(req, pid)
         elif op == "attest":
-            reply = self._attest(str(req.get("file") or ""))
+            reply = self._attest(str(req.get("file") or ""), req.get("seen"))
         elif op == "permit" and has_accounts:
             reply = self._permit(req, pid)
         elif op == "permit_check":
@@ -4242,12 +4254,16 @@ class Keeper:
                 self.files[key] = None
         self.watch = {}
 
-    def _attest(self, key: str) -> dict:
+    def _attest(self, key: str, seen=None) -> dict:
         """¿Lo que hay en disco es lo que alguien con cuenta dejó? Lo pregunta el guardián antes de obedecer una
-        pausa o el modo «observar»."""
+        pausa o el modo «observar». Con `seen` (la huella de lo que leyó quien pregunta: watched_print), solo si es
+        también lo que lee el gate: con dos vistas del disco (otro sistema de ficheros encima en una de ellas), lo que
+        el gate no ha visto no se da por bueno."""
         if key not in ("config", "mode", "pause", "remote"):
             return {"ok": False, "why": "file"}
         cur = read_watched(key)
+        if seen is not None and str(seen) != watched_print(cur):
+            return {"ok": True, "same": False, "accounts": bool(self.accts.get("accounts")), "why": "view"}
         if _too_large(cur):
             return {"ok": True, "same": False, "accounts": bool(self.accts.get("accounts"))}
         if key == "remote":
@@ -5237,7 +5253,9 @@ def gate_places() -> None:
     soft = sdbus.manager_property("SoftRebootsCount")
     soft = soft if isinstance(soft, int) and not isinstance(soft, bool) else None
     mark = valid_mark()
-    doc = config.published_doc(soft) if mark else None
+    # los de este arranque, si ya los dejó un gate anterior (en /run, que es de este arranque): uno que vuelve a
+    # arrancar no toma por suyo lo que alguien haya montado encima entre tanto
+    doc = config.published_doc(soft)
     if mark and doc is None:
         mark = False                    # de otro arranque (otra raíz o un soft-reboot): no vale
         with contextlib.suppress(OSError):
@@ -5245,10 +5263,11 @@ def gate_places() -> None:
     if mark:
         config.disk_rest(True)
     if doc is not None:
-        config.remember_places(doc["places"], doc["mounts"])
+        _remember_doc(doc)
     else:
-        config.remember_places(None, active_mounts(config.place_paths()))
-        config.publish_places(soft)
+        paths = config.place_paths()
+        config.remember_places(None, active_mounts(paths), _quiet_to_come(paths))
+    config.publish_places(soft)
     config.set_places_judge(judge_places)
 
 
@@ -5408,26 +5427,59 @@ def wait_places(wait_s: float = PLACES_WAIT_S, sleep=time.sleep) -> bool:
     return True
 
 
-def service_places() -> bool:
+def _remember_doc(doc: dict, only: list[str] | None = None) -> None:
+    """Los directorios que dejó el gate en /run (con los que falten en ellos, como están ahora: un gate de antes de que
+    se vigilara alguno). Con `only`, solo esos."""
+    places = dict(doc["places"])
+    for path in config.place_paths():
+        if path not in places:
+            places[path] = config._fs_id(path)
+    if only is not None:
+        places = {k: v for k, v in places.items() if k in only}
+    config.remember_places(places, doc["mounts"], doc.get("expected"))
+
+
+def service_places(only: list[str] | None = None) -> bool:
     """El guardián y el vigía, al arrancar: los directorios de este arranque, los que dejó el gate en /run (o, sin gate,
-    o si son de otro arranque, los de ahora). True si son los del gate."""
+    o si son de otro arranque, los de ahora). Con `only`, solo esos (el vigía: el directorio de estado, lo único donde
+    escribe). True si son los del gate."""
     from arx import sdbus
     soft = sdbus.manager_property("SoftRebootsCount")
     doc = config.published_doc(soft if isinstance(soft, int) and not isinstance(soft, bool) else None)
-    config.remember_places(*((doc["places"], doc["mounts"]) if doc else (None, None)))
+    if doc is not None:
+        _remember_doc(doc, only)
+    else:
+        paths = [p for p in config.place_paths() if only is None or p in only]
+        config.remember_places({p: config._fs_id(p) for p in paths} if only is not None else None, None,
+                               _quiet_to_come(paths))
     config.set_places_judge(judge_places)
     return doc is not None
 
 
-def judge_places(paths: list[str]) -> tuple[list[str], list[str]]:
-    """De los directorios que ya no están en su sistema de ficheros: (los desmontados de verdad, los que tienen otro
-    sistema de ficheros encima). Desmontado: una de las unidades de montaje que lo cubrían en este arranque ya no está
-    en marcha (o no se puede saber). Si todas siguen en marcha, nada se desmontó: hay otro sistema de ficheros montado
-    encima (alguien montó algo, o un montaje que llegó tarde), y eso no es un reposo."""
+def _quiet_to_come(paths: list[str]) -> list[str]:
+    try:
+        return mounts_to_come(paths)
+    except Exception as _err:  # noqa: BLE001 - sin poder leer /etc/fstab, ninguno se espera
+        vitals.swallowed("selfprotect.mounts_to_come", _err)
+        return []
+
+
+def judge_places(paths: list[str]) -> tuple[list[str], list[str], list[str]]:
+    """De los directorios que ya no están en su sistema de ficheros: (fuera, con otro encima, llegados).
+      · fuera: una de las unidades de montaje que lo cubrían en este arranque ya no está en marcha (o no se puede
+        saber): se desmontó;
+      · llegados: lo que lo cubre ahora es un montaje que /etc/fstab declaraba y aún no estaba (uno de red, uno con
+        nofail): es el directorio de este arranque desde ahora;
+      · si el sistema (PID 1) lo ve en su sistema de ficheros de este arranque y este proceso no, es la vista de este
+        proceso la que es de antes: fuera, hasta volver a arrancar (places_stale);
+      · cualquier otro sistema de ficheros encima no es de Arx: se dice (con otro encima) y no se toma nunca. Este
+        proceso se lo quita de delante en su propio espacio de montajes (el del sistema no se toca) y sigue con su
+        directorio; si no puede, fuera: nada se lee ni se escribe ahí."""
     from arx import sdbus
     recorded = config.places_mounts()
     ref = config.places_ref()
-    away, covered, stale = [], [], []
+    expected = config.places_expected()
+    away, covered, arrived, stale = [], [], [], []
     for path in paths:
         units = [u for u in mount_units_for(path) if u in recorded]
         got = sdbus.show_many(tuple(units), ("ActiveState",)) if units else {}
@@ -5435,16 +5487,85 @@ def judge_places(paths: list[str]) -> tuple[list[str], list[str]]:
             away.append(path)
             continue
         want = ref.get(path)
+        point = config.mount_point(path)
+        if point is not None and point in expected:
+            arrived.append(path)
+            config.arrived(point)
+            continue
         if isinstance(want, dict) and want.get("dev") is not None and host_dev(path) == want.get("dev"):
             # el sistema lo ve en su sistema de ficheros de este arranque: es la vista de este proceso la que es de
             # antes (arrancó con el directorio desmontado; su espacio de montajes no ve el montaje que volvió)
             away.append(path)
             stale.append(path)
-        else:
-            covered.append(path)
+            continue
+        covered.append(path)
+        if not (isinstance(want, dict) and detach_over(path, want)):
+            away.append(path)
     if stale:
         config.mark_stale(stale)
-    return away, covered
+    return away, covered, arrived
+
+
+MNT_DETACH = 2
+
+
+def own_mount_ns() -> bool:
+    """¿Tiene este proceso su propio espacio de montajes (el de su unidad), distinto del del sistema (PID 1)? Sin poder
+    saberlo, no."""
+    try:
+        return os.stat("/proc/self/ns/mnt").st_ino != os.stat("/proc/1/ns/mnt").st_ino
+    except OSError:
+        return False
+
+
+def _umount_detach(point: str) -> bool:
+    import ctypes
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        return libc.umount2(os.fsencode(point), MNT_DETACH) == 0
+    except (OSError, AttributeError):
+        return False
+
+
+def detach_over(path: str, want: dict, tries: int = 8) -> bool:
+    """Lo montado encima de `path` que no es su sistema de ficheros de este arranque (`want`), fuera, solo en el espacio
+    de montajes de este proceso (nunca en el del sistema): uno a uno, desde arriba, hasta ver otra vez el suyo. True si
+    al final `path` está en `want`."""
+    if not own_mount_ns():
+        return False
+    for _ in range(tries):
+        now = config._fs_id(path)
+        if config._same_fs(now, want):
+            return True
+        point = config.mount_point(path)
+        if point is None or point == "/" or not _umount_detach(point):
+            return False
+    return config._same_fs(config._fs_id(path), want)
+
+
+def republish_places() -> None:
+    """El gate: lo que deja en /run para el guardián y el vigía, al día (un montaje esperado que ya llegó)."""
+    from arx import sdbus
+    try:
+        soft = sdbus.manager_property("SoftRebootsCount")
+        config.publish_places(soft if isinstance(soft, int) and not isinstance(soft, bool) else None)
+    except Exception as _err:  # noqa: BLE001 - lo de /run se rehace en la vuelta siguiente
+        vitals.swallowed("selfprotect.republish_places", _err)
+
+
+def host_covered() -> list[str]:
+    """De los directorios recordados que este proceso ve en su sistema de ficheros de este arranque, los que el sistema
+    (PID 1) ve con otro encima: lo de encima sigue ahí (este proceso se lo quitó de delante en su espacio de montajes)."""
+    out = []
+    for path, want in config.places_ref().items():
+        if not isinstance(want, dict) or want.get("dev") is None:
+            continue
+        if not config._same_fs(config._fs_id(path), want):
+            continue
+        dev = host_dev(path)
+        if dev is not None and dev != want.get("dev"):
+            out.append(path)
+    return out
 
 
 _MOUNTINFO_ESC = re.compile(r"\\([0-7]{3})")
@@ -6040,20 +6161,20 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("that many events while a shutdown is pending is unusual: look at what was running "
                                   "on the server then"),
                         "fp_key": f"self_tamper|rest_overflow|{int(float(e.get('at') or 0)) // 3600}"})
-        elif a == "self_state_view":   # 0.1.2 · apagado: el directorio de estado, borrado y vuelto a crear
+        elif a == "self_state_view":   # 0.1.2 · apagado: el directorio de estado, borrado con el gate en marcha
             out.append({"sev": "crit", "kind": "self_tamper",
-                        "detail": tr("{path} was deleted and created again while Arx's gate ran; the gate started "
-                                     "again to write in it", path=e.get("path")),
+                        "detail": tr("{path} was deleted while Arx's gate ran; the gate started again",
+                                     path=e.get("path")),
                         "why": tr("nothing legitimate deletes Arx's directories while it runs: look at who did it"),
                         "fp_key": f"self_tamper|state_view|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_place_covered":   # 0.1.2 · apagado: otro sistema de ficheros montado sobre un directorio de Arx
             paths = ", ".join(str(x) for x in (e.get("paths") or []))
             out.append({"sev": "crit", "kind": "self_tamper",
-                        "detail": tr("there is another filesystem mounted over {paths}, where Arx writes: Arx takes it "
-                                     "as its directory from now on and goes on", paths=paths),
-                        "why": tr("nothing legitimate mounts something over Arx's directories while it runs (a mount "
-                                  "that arrives late after boot also shows like this): look at who mounted it and "
-                                  "what is under it"),
+                        "detail": tr("there is another filesystem mounted over {paths}, where Arx keeps its state: "
+                                     "it was not expected, and Arx neither takes it nor reads or writes in it; it goes "
+                                     "on with its own directory", paths=paths),
+                        "why": tr("nothing legitimate mounts something over Arx's directories while it runs: look "
+                                  "at who mounted it and what is in it"),
                         "fp_key": f"self_tamper|place_covered|{paths}|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_disk_away":   # 0.1.2 · apagado: los directorios de Arx tardaron en volver a montarse
             paths = ", ".join(str(x) for x in (e.get("paths") or []))
@@ -6505,7 +6626,7 @@ def _revert_left(plan: dict) -> list[str]:
         if not p.get("ok") or set(p.get("secrets_differ") or []) & set(plan["secrets"]):
             left.append("secrets")
     for key in plan["files"]:
-        r = ask_gate({"op": "attest", "file": key}, timeout=5.0) or {}
+        r = ask_gate({"op": "attest", "file": key, "seen": watched_print(read_watched(key))}, timeout=5.0) or {}
         if not r.get("same"):
             left.append(key)
     return left

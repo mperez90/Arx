@@ -27,8 +27,9 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 import test_0112_apagado_final as t  # noqa: E402
+from _cuentas_fake import _Gate as _AccountsGate  # noqa: E402
 
-from arx import config, sdbus  # noqa: E402
+from arx import accounts, config, sdbus  # noqa: E402
 from arx.modules import gate, guard, logchain, selfprotect, service  # noqa: E402
 
 LATE = [("reboot.target", "start"), ("systemd-reboot.service", "start"), ("final.target", "start")]
@@ -676,24 +677,21 @@ class ADirectoryDeletedOrReplacedInPlace(_Places):
         self.assertIn("se borró con Arx en marcha", f[0]["detail"])
         self.assertEqual(guard._places_findings(), [])
 
-    def test_a_gate_that_cannot_write_in_it_starts_again_and_says_so(self):
-        real = os.access
+    def test_a_gate_whose_state_directory_is_deleted_starts_again_and_says_so(self):
         clock = [1000.0]
-        cannot = [True]
-        host = "/proc/1/root" + os.path.abspath(self.s)       # el mismo directorio, como lo ve PID 1
+        deleted = [False]
+        real_fstat = os.fstat
 
-        def access(path, mode, *a, **kw):
-            if str(path) == host:
-                return True
-            if cannot[0] and str(path) == self.s and mode & os.W_OK:
-                return False                                  # el montaje que le dio systemd ya no es el de ahora
-            return real(path, mode, *a, **kw)
-        real_stat = os.stat
-
-        def stat(path, *a, **kw):
-            return real_stat(self.s if str(path) == host else path, *a, **kw)
-        with mock.patch.object(selfprotect.os, "access", access), mock.patch.object(selfprotect.os, "stat", stat), \
+        def fstat(fd, *a, **kw):
+            st = real_fstat(fd, *a, **kw)
+            if deleted[0] and fd == self.k.view_pin:          # el directorio sujeto ya no existe
+                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, 0) + tuple(st)[4:])
+            return st
+        with mock.patch.object(selfprotect.os, "fstat", fstat), \
                 mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]):
+            self.k._watch_own_view()
+            self.assertIsNotNone(self.k.view_pin)             # sujeto desde que lo tiene
+            deleted[0] = True
             self.k._watch_own_view()
             clock[0] += selfprotect.VIEW_LOST_S - 1
             self.k._watch_own_view()
@@ -702,20 +700,11 @@ class ADirectoryDeletedOrReplacedInPlace(_Places):
             self.k._watch_own_view()
             self.assertTrue(self.k.restart_needed)            # el gate vuelve a arrancar (gate.py: RESTART_EXIT)
             self.assertEqual([e["path"] for e in self.events("self_state_view")], [self.s])
-            k2 = selfprotect.Keeper({"protect": {"enabled": True}})   # el gate de después, con la misma vista
-            k2._watch_own_view()
-            clock[0] += selfprotect.VIEW_LOST_S + 1
-            k2._watch_own_view()
-            self.assertFalse(k2.restart_needed)               # una vez cada VIEW_RESTART_S
-            cannot[0] = False
-            self.k.restart_needed = False
-            self.k._watch_own_view()
-            self.assertIsNone(self.k.view_lost_since)
         f = [x for x in selfprotect.findings(self.k.events) if "state_view" in x["fp_key"]]
         self.assertEqual([x["sev"] for x in f], ["crit"])
-        self.assertIn("se borró y se volvió a crear", f[0]["detail"])
+        self.assertIn("se borró con el gate de Arx en marcha", f[0]["detail"])
 
-    def test_another_directory_than_the_systems_is_a_lost_view_too(self):
+    def test_another_directory_in_the_systems_view_does_not_make_it_start_again(self):
         clock = [1000.0]
         host = "/proc/1/root" + os.path.abspath(self.s)
         other = os.path.join(self.d, "otro")
@@ -723,23 +712,17 @@ class ADirectoryDeletedOrReplacedInPlace(_Places):
         real_stat = os.stat
 
         def stat(path, *a, **kw):
-            return real_stat(other if str(path) == host else path, *a, **kw)   # PID 1 ve otro inodo
+            return real_stat(other if str(path) == host else path, *a, **kw)   # PID 1 ve otro inodo (algo encima)
         with mock.patch.object(selfprotect.os, "stat", stat), \
                 mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]):
-            self.k._watch_own_view()
-            clock[0] += selfprotect.VIEW_LOST_S + 1
-            self.k._watch_own_view()
-        self.assertTrue(self.k.restart_needed)
+            for _ in range(4):
+                self.k._watch_own_view()
+                clock[0] += selfprotect.VIEW_LOST_S + 1
+        self.assertFalse(self.k.restart_needed)            # se queda con lo suyo (ver AnotherFilesystemOverIt)
 
     def test_read_only_for_everyone_is_not_a_lost_view(self):
         clock = [1000.0]
-        host = "/proc/1/root" + os.path.abspath(self.s)
-        real_stat = os.stat
-
-        def stat(path, *a, **kw):
-            return real_stat(self.s if str(path) == host else path, *a, **kw)
-        with mock.patch.object(selfprotect.os, "stat", stat), \
-                mock.patch.object(selfprotect.os, "access", lambda path, mode, *a, **kw: not mode & os.W_OK), \
+        with mock.patch.object(selfprotect.os, "access", lambda path, mode, *a, **kw: not mode & os.W_OK), \
                 mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]):
             for _ in range(4):
                 self.k._watch_own_view()
@@ -795,7 +778,12 @@ class AViewFromBeforeTheMountCameBack(_Places):
     def test_with_another_filesystem_for_pid_1_too_it_is_covered(self):
         self.host(os.makedev(7, 77))                           # PID 1 también ve otro: alguien montó algo encima
         self.away = True
-        self.assertEqual(config.places_away(), [])
+
+        def detach(path, want, tries=8):
+            self.away = False                                  # quitado de delante en su espacio de montajes
+            return True
+        with mock.patch.object(selfprotect, "detach_over", detach):
+            self.assertEqual(config.places_away(), [])
         self.assertEqual(config.places_stale(), [])
         self.assertEqual(config.take_covered(), [self.s])
 
@@ -864,8 +852,10 @@ class TheGateAsksForTheMounts(_Places):
 
 class AnotherFilesystemOverIt(_Places):
     """Sin desmontar nada (su unidad de montaje sigue en marcha), otro sistema de ficheros encima de un directorio de
-    Arx: alguien montó algo, o un montaje que llegó tarde. No es un reposo: se dice en crítico, se toma como el de ahora
-    y Arx sigue."""
+    Arx que no se esperaba: se dice en crítico, y no se toma nunca. Cada proceso se lo quita de delante en su propio
+    espacio de montajes (el del sistema no se toca) y sigue con su directorio; mientras siga ahí para el sistema, el
+    aviso se repite. Si no puede quitárselo, ni lee ni escribe ahí (el disco reposa). Solo se sigue un montaje
+    esperado: el que /etc/fstab declaraba para esa ruta y aún no estaba al arrancar."""
 
     def cover(self):
         self.away = True                                   # otro sistema de ficheros en la ruta…
@@ -874,6 +864,7 @@ class AnotherFilesystemOverIt(_Places):
     def setUp(self):
         super().setUp()
         self.unit_up = False
+        self.addCleanup(config._places.update, held=[])
 
         def units(names, props, path=None):                # …con su unidad de montaje aún en marcha
             return {u: {"ActiveState": "active" if self.unit_up or not self.away else "inactive"} for u in names}
@@ -881,39 +872,285 @@ class AnotherFilesystemOverIt(_Places):
         p.start()
         self.addCleanup(p.stop)
 
-    def test_the_guard_says_so_in_crit_takes_it_and_goes_on(self):
-        self.cover()
-        got = config.places_check()
-        self.assertEqual((got["away"], got["covered"]), ([], [self.s]))
-        self.assertFalse(config.disk_resting())
-        config.disk_rest(True)
-        config.disk_rest(False)
-        self.assertFalse(config.disk_resting())               # no es un reposo
-        self.away = False                                      # otra vez el de antes, y otra vez algo encima
-        config.remember_places(None, [self.unit])
-        self.cover()
-        f = guard._places_findings()
-        self.assertEqual([(x["sev"], x["kind"]) for x in f], [("crit", "self_tamper")])
-        self.assertIn("hay otro sistema de ficheros montado sobre", f[0]["detail"])
-        self.assertEqual(guard._places_findings(), [])        # ya es el de ahora: una vez
+    def detach(self, ok=True):
+        def detach_over(path, want, tries=8):
+            if ok:
+                self.away = False                          # en su espacio de montajes, otra vez el suyo
+            return ok
+        return mock.patch.object(selfprotect, "detach_over", detach_over)
 
-    def test_the_gate_says_so_and_does_not_rest(self):
+    def host_sees(self, covered):
+        ref = config.places_ref()[self.s]["dev"]
+        return mock.patch.object(selfprotect, "host_dev", lambda path: (ref + 7777) if covered and
+                                 str(path) == self.s else ref)
+
+    def test_the_guard_says_so_in_crit_keeps_its_own_and_says_it_again_while_it_is_there(self):
+        before = dict(config.places_ref()[self.s])
         self.cover()
-        self.follow([], "running", 100.0)
+        with self.detach(), self.host_sees(True):
+            got = config.places_check()
+            self.assertEqual((got["away"], got["covered"]), ([], [self.s]))
+            self.assertEqual(config.places_ref()[self.s]["dev"], before["dev"])   # no se toma
+            self.assertFalse(config.disk_resting())
+            f = guard._places_findings()
+            self.assertEqual([(x["sev"], x["kind"]) for x in f], [("crit", "self_tamper")])
+            self.assertIn("hay otro sistema de ficheros montado sobre", f[0]["detail"])
+            self.assertIn("no lo toma", f[0]["detail"])
+            self.assertEqual(len(guard._places_findings()), 1)   # sigue ahí para el sistema: otra vez (cada hora)
+        with self.host_sees(False):
+            self.assertEqual(guard._places_findings(), [])    # se fue: nada que decir
+
+    def test_if_it_cannot_take_it_off_it_neither_reads_nor_writes_there(self):
+        open(os.path.join(self.s, "mode.json"), "w").write("{}")
+        self.cover()
+        with self.detach(ok=False):
+            self.assertEqual(config.places_away(), [self.s])
+        self.assertEqual(config.places_held(), [self.s])
+        self.assertEqual(config.take_covered(), [self.s])
+        self.addCleanup(config._rest_guard.update, roots=())
+        config.enforce_rest([self.s])
+        config.disk_rest(True)
+        self.addCleanup(config.disk_rest, False)
+        with self.assertRaises(OSError):
+            open(os.path.join(self.s, "mode.json"))          # ni se lee…
+        with self.assertRaises(OSError):
+            open(os.path.join(self.s, "nuevo.json"), "w")    # …ni se escribe ahí
+
+    def test_the_gate_says_so_keeps_its_own_and_does_not_start_again(self):
+        self.cover()
+        with self.detach():
+            self.follow([], "running", 100.0)
         self.assertFalse(config.disk_resting())
+        self.assertFalse(self.k.restart_needed)
         ev = self.events("self_place_covered")
         self.assertEqual(ev[0]["paths"], [self.s])
         f = selfprotect.findings(ev)
         self.assertEqual((f[0]["sev"], f[0]["kind"]), ("crit", "self_tamper"))
 
-    def test_a_guard_that_starts_with_it_is_not_left_waiting(self):
+    def test_a_guard_that_starts_with_it_keeps_the_gates_directory(self):
         config.publish_places(0)
+        before = dict(config.places_ref()[self.s])
         self.cover()
         config.forget_places()
         with mock.patch.object(sdbus, "manager_property", lambda name, path=None: 0):
             selfprotect.service_places()                     # el guardián que arranca toma lo que dejó el gate
-        self.assertEqual(config.places_away(), [])           # ni espera ni reposa
+        with self.detach():
+            self.assertEqual(config.places_away(), [])       # ni espera ni reposa: el suyo, no lo de encima
         self.assertEqual(config.take_covered(), [self.s])
+        self.assertEqual(config.places_ref()[self.s]["dev"], before["dev"])
+
+    def test_a_gate_that_starts_again_keeps_the_directories_of_this_boot(self):
+        config.publish_places(0)
+        before = dict(config.places_ref()[self.s])
+        self.cover()
+        config.forget_places()
+        with mock.patch.object(sdbus, "manager_property", lambda name, path=None: 0):
+            selfprotect.gate_places()                        # sin marca de apagado: los de /run, de este arranque
+        self.assertEqual(config.places_ref()[self.s]["dev"], before["dev"])
+
+    def test_only_an_expected_mount_is_followed_and_only_once(self):
+        point = "/var/lib/arx"
+        config.remember_places(None, [self.unit], [point])
+        with mock.patch.object(config, "mount_point", lambda path, info=None: point):
+            self.cover()
+            self.assertEqual(config.places_away(), [])        # el de /etc/fstab que llegó: se sigue…
+            self.assertEqual(config.take_covered(), [])       # …sin aviso
+            self.assertEqual(config.places_ref()[self.s], config._fs_id(self.s))   # el suyo desde ahora
+            self.assertEqual(config.places_expected(), [])
+            ref = config._places["ref"][self.s]               # y lo que se monte después ahí, como cualquier otro
+            ref.update(dev=ref["dev"] + 1, fsid=ref["fsid"] + 1)
+            with self.detach(ok=False):
+                self.assertEqual(config.places_away(), [self.s])
+            self.assertEqual(config.take_covered(), [self.s])
+
+
+class TakingAnotherFilesystemOffInItsOwnMountNamespace(t._Clean):
+    """detach_over: lo de encima de un directorio de Arx, fuera, uno a uno desde arriba, solo en el espacio de montajes
+    del propio proceso y nunca en el del sistema; y mount_point, el punto de montaje de lo que se ve en una ruta."""
+
+    def test_the_mount_point_of_a_path_by_its_device(self):
+        info = os.path.join(self.d, "mountinfo")
+        dev = os.stat(self.d).st_dev
+        with open(info, "w") as f:
+            f.write("22 1 254:1 / / rw - ext4 /dev/vda1 rw\n")
+            f.write(f"40 22 {os.major(dev)}:{os.minor(dev)} / {os.path.dirname(self.d)} rw - tmpfs t rw\n")
+            f.write(f"41 22 {os.major(dev)}:{os.minor(dev)} / /otra rw - tmpfs t rw\n")
+        self.assertEqual(config.mount_point(os.path.join(self.d, "x", "y"), info), os.path.dirname(self.d))
+        self.assertIsNone(config.mount_point(self.d, os.path.join(self.d, "no-hay")))
+
+    def test_only_in_its_own_namespace_from_the_top_until_it_sees_its_own(self):
+        want = {"dev": 1, "fsid": 1}
+        seen = [{"dev": 3, "fsid": 3}, {"dev": 2, "fsid": 2}, {"dev": 1, "fsid": 1}]
+        points = ["/var/lib/arx", "/var/lib"]
+        taken = []
+        with mock.patch.object(selfprotect, "own_mount_ns", lambda: True), \
+                mock.patch.object(config, "_fs_id", lambda path: seen[len(taken)]), \
+                mock.patch.object(config, "mount_point", lambda path, info=None: points[len(taken)]), \
+                mock.patch.object(selfprotect, "_umount_detach", lambda point: taken.append(point) or True):
+            self.assertTrue(selfprotect.detach_over("/var/lib/arx", want))
+        self.assertEqual(taken, ["/var/lib/arx", "/var/lib"])       # lo de arriba primero, y nada más
+        with mock.patch.object(selfprotect, "own_mount_ns", lambda: False), \
+                mock.patch.object(selfprotect, "_umount_detach", lambda point: self.fail("el del sistema, no")):
+            self.assertFalse(selfprotect.detach_over("/var/lib/arx", want))
+        with mock.patch.object(selfprotect, "own_mount_ns", lambda: True), \
+                mock.patch.object(config, "_fs_id", lambda path: {"dev": 3, "fsid": 3}), \
+                mock.patch.object(config, "mount_point", lambda path, info=None: "/"), \
+                mock.patch.object(selfprotect, "_umount_detach", lambda point: self.fail("/ nunca")):
+            self.assertFalse(selfprotect.detach_over("/var/lib/arx", want))
+
+
+class TheConfigurationUnderAnotherFilesystem(t._Clean):
+    """Con otro sistema de ficheros encima del directorio de configuración que el proceso no pudo quitarse de delante,
+    la configuración es la última que leyó de su directorio, no la de encima."""
+
+    def test_the_last_one_read_is_kept(self):
+        c = os.path.join(self.d, "c")
+        os.makedirs(c)
+        p = mock.patch.dict(os.environ, {"ARX_CONFIG_DIR": c})
+        p.start()
+        self.addCleanup(p.stop)
+        self.addCleanup(config._places.update, held=[])
+        config.write_json(config.config_path(), {"protect": {"enabled": True}})
+        self.assertEqual(config.load_config(), {"protect": {"enabled": True}})
+        with open(config.config_path(), "w") as f:
+            f.write('{"protect": {"enabled": false}}')      # lo de encima
+        config._places["held"] = [os.path.abspath(c)]
+        self.assertEqual(config.load_config(), {"protect": {"enabled": True}})
+        config._places["held"] = []
+        self.assertEqual(config.load_config(), {"protect": {"enabled": False}})
+
+
+class TwoViewsOfTheDisk(_AccountsGate):
+    """Con dos vistas del disco (otro sistema de ficheros encima en una), el gate contesta sobre lo que leyó quien
+    pregunta: lo que el gate no ha visto no se da por bueno."""
+
+    def setUp(self):
+        saved = {k: os.environ.get(k) for k in ("ARX_STATE_DIR", "ARX_CONFIG_DIR")}
+
+        def restore():
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.addCleanup(restore)      # el arnés de las cuentas los cambia sin volver atrás (los vuelve el lanzador)
+        super().setUp()
+
+    def test_the_question_carries_what_the_guard_read(self):
+        mode = config.state_dir() / "mode.json"
+        config.write_json(mode, {"mode": "protect"})
+        self.start()                                         # la foto del gate: «protect»
+        mode.write_text('{"mode": "observe"}')               # lo que lee el guardián (lo de encima)
+        real = selfprotect.read_watched
+        asked = []
+        orig = accounts._ask_gate
+
+        def ask(req, timeout=3.0):
+            asked.append(dict(req))
+            if req.get("op") == "attest":                      # el gate lee su vista: «protect»
+                with mock.patch.object(selfprotect, "read_watched",
+                                       lambda key: {"mode": "protect"} if key == "mode" else real(key)):
+                    return orig(req, timeout=timeout)
+            return orig(req, timeout=timeout)
+        with mock.patch.object(accounts, "_ask_gate", ask):
+            self.assertFalse(accounts.attested("mode"))
+        self.assertEqual(asked[-1]["seen"], selfprotect.watched_print({"mode": "observe"}))
+
+
+class WhatIsWrittenThroughADirectoryDescriptor(t._Clean):
+    """La barrera del reposo también con lo que se escribe relativo a un descriptor de directorio, y en el punto común
+    de escritura (safepath, la cuarentena, las copias de recuperación)."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(config._rest_guard.update, roots=())
+        self.addCleanup(config._rest.update, on=False, held=None)
+        self.root = os.path.realpath(os.path.join(self.d, "estado"))
+        os.makedirs(self.root)
+        config.enforce_rest([self.root])
+        config.disk_rest(True)
+
+    def test_relative_to_a_directory_descriptor_it_is_denied(self):
+        dfd = os.open(self.root, os.O_RDONLY)
+        self.addCleanup(os.close, dfd)
+        real = os.readlink
+
+        def readlink(path, *a, **kw):
+            if str(path) == f"/proc/self/fd/{dfd}":
+                return self.root                              # lo que diría /proc en Linux
+            return real(path, *a, **kw)
+        with mock.patch.object(config.os, "readlink", readlink):
+            with self.assertRaises(OSError):
+                os.mkdir("cuarentena", 0o700, dir_fd=dfd)
+            with self.assertRaises(OSError):
+                os.rename("a", "b", src_dir_fd=dfd, dst_dir_fd=dfd)
+        self.assertEqual(os.listdir(self.root), [])
+
+    def test_the_common_writers_look_before_opening(self):
+        from arx.modules import recovery, safepath
+        target = os.path.join(self.root, "f")
+        self.assertFalse(safepath.write_file(target, b"x", 0o600))
+        self.assertEqual(safepath.replace_file(target, b"x", 0o600), "error")
+        self.assertFalse(recovery._restore_one(os.path.join(self.d, "src"), None, target))
+        self.assertEqual(os.listdir(self.root), [])
+        config.disk_rest(False)
+        self.assertTrue(safepath.write_file(target, b"x", 0o600))   # con el disco de vuelta, como siempre
+
+
+class SshWhileTheDiskRests(t._Clean):
+    """En reposo, el diario de sshd se sigue leyendo: el cursor de journalctl va a /run y, al volver el disco, al
+    directorio de estado. Con un apagado en curso no se lee (journalctl abriría /var/log)."""
+
+    def setUp(self):
+        super().setUp()
+        self.run = os.path.join(self.d, "run")
+        self.state = os.path.join(self.d, "s")
+        os.makedirs(self.state)
+        for p in (mock.patch.dict(os.environ, {"ARX_RUN_DIR": self.run, "ARX_STATE_DIR": self.state}),):
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(config._rest.update, on=False, held=None)
+        from arx.modules import sensors
+        self.sensors = sensors
+        self.addCleanup(sensors.hold_journal, False)
+
+    def run_journal(self):
+        calls = []
+
+        def run(argv, **kw):
+            calls.append(argv)
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        with mock.patch.object(self.sensors.shutil, "which", lambda name: "/usr/bin/journalctl"), \
+                mock.patch.object(self.sensors, "JOURNAL_SOCKET", self.d), \
+                mock.patch.object(self.sensors, "_follow_drain", lambda: None), \
+                mock.patch.object(self.sensors.runcmd, "run", run):
+            got = self.sensors._journal_sshd_lines()
+        return got, calls
+
+    def test_the_cursor_goes_to_run_and_comes_back(self):
+        with open(os.path.join(self.state, "journal-sshd.cursor"), "w") as f:
+            f.write("s=antes")
+        config.disk_rest(True)
+        got, calls = self.run_journal()
+        self.assertEqual(got, [])
+        cursor = [a for a in calls[0] if a.startswith("--cursor-file=")][0]
+        self.assertEqual(cursor, "--cursor-file=" + os.path.join(self.run, "journal-sshd.cursor"))
+        with open(os.path.join(self.run, "journal-sshd.cursor")) as f:
+            self.assertEqual(f.read(), "s=antes")              # empieza donde iba
+        with open(os.path.join(self.run, "journal-sshd.cursor"), "w") as f:
+            f.write("s=durante")                               # lo que avanzó journalctl en el reposo
+        config.disk_rest(False)
+        got, calls = self.run_journal()
+        with open(os.path.join(self.state, "journal-sshd.cursor")) as f:
+            self.assertEqual(f.read(), "s=durante")            # al volver, desde ahí
+        self.assertFalse(os.path.exists(os.path.join(self.run, "journal-sshd.cursor")))
+        self.assertIn("--cursor-file=" + os.path.join(self.state, "journal-sshd.cursor"), calls[0])
+
+    def test_with_a_shutdown_pending_it_is_not_read(self):
+        self.sensors.hold_journal(True)
+        got, calls = self.run_journal()
+        self.assertIsNone(got)
+        self.assertEqual(calls, [])
 
 
 class TheGuardWithItsDirectoriesAway(_Places):
@@ -925,7 +1162,7 @@ class TheGuardWithItsDirectoriesAway(_Places):
         sent, clock = [], {"t": 1000.0}
         with mock.patch.object(guard.time, "monotonic", lambda: clock["t"]), \
                 mock.patch.object(config.time, "monotonic", lambda: clock["t"]), \
-                mock.patch.object(selfprotect, "service_places", lambda: None), \
+                mock.patch.object(selfprotect, "service_places", lambda only=None: None), \
                 mock.patch.object(notify, "send", lambda text, cfg=None, budget_s=None: sent.append(text) or {}), \
                 mock.patch.object(response, "handle", lambda f, **kw: {}), mock.patch("builtins.print"):
             resting, told = guard._rest_round({}, None)       # se queda en reposo: aún no hay aviso
@@ -1051,7 +1288,6 @@ class TheShutdownMarkIsChecked(_Places):
         os.chmod(self.mark, 0o600)
 
     def test_a_mark_by_hand_does_not_make_the_gate_wait(self):
-        config.publish_places(0)
         self.write_mark(selfprotect._boot_id())
         self.unmount()
         config.forget_places()
@@ -1347,7 +1583,7 @@ class TheWatchWaitsForTheGatesDirectories(t._Clean):
                 mock.patch.object(gate, "_seccomp_no_processes", lambda: True), \
                 mock.patch.object(gate, "_sd_notify", lambda msg: None), \
                 mock.patch.object(selfprotect, "StopPolicy", Policy), \
-                mock.patch.object(selfprotect, "service_places", lambda: published(seen["steps"])), \
+                mock.patch.object(selfprotect, "service_places", lambda only=None: published(seen["steps"])), \
                 mock.patch.object(config, "enforce_rest", lambda roots=None: None), \
                 mock.patch.object(config, "places_away", away), \
                 mock.patch.object(config, "places_stale", stale), \
@@ -1469,8 +1705,7 @@ class TheStateDirectoryStillToBeMounted(t._Clean):
 class NothingStartsSysinitAgain(t._Clean):
     """Tras un apagado cancelado después de parar sysinit.target, arrancar cualquier servicio con las dependencias por
     defecto (también por D-Bus, como timedatectl con systemd-timedated) volvería a arrancar sysinit.target y
-    local-fs.target. Lo que Arx hace en marcha no lo provoca; y con el disco en reposo, ningún proceso que lanza escribe
-    en sus directorios."""
+    local-fs.target. Lo que Arx hace en marcha no lo provoca."""
 
     def test_whether_sysinit_is_up(self):
         for got, want in (({"ActiveState": "active"}, True), ({"ActiveState": "inactive"}, False), ({}, None),
@@ -1502,19 +1737,6 @@ class NothingStartsSysinitAgain(t._Clean):
         self.assertEqual(ran, [])
         self.assertFalse(os.path.exists(os.path.join(d, "intruso")))
         self.assertEqual(len(out), 1)
-
-    def test_while_the_disk_rests_journalctl_does_not_write_its_cursor(self):
-        from arx.modules import sensors
-        ran = []
-        self.addCleanup(config.disk_rest, False)
-        config.disk_rest(True)
-        with mock.patch.object(sensors.shutil, "which", lambda name: "/usr/bin/journalctl"), \
-                mock.patch.object(sensors.os.path, "exists", lambda p: True), \
-                mock.patch.object(sensors, "_follow_drain", lambda: None), \
-                mock.patch.object(sensors.runcmd, "run", lambda argv, **kw: ran.append(argv)):
-            self.assertIsNone(sensors._journal_sshd_lines())
-        self.assertEqual(ran, [])
-
 
 class NoMaintenanceScopeWhileTheDiskRests(t._Clean):
     """Un scope de mantenimiento lleva BindsTo=arx.service: crearlo arrastraría las dependencias de arx.service

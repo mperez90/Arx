@@ -680,6 +680,12 @@ def _shutdown_over(wait) -> bool:
 GATE_WAIT_S = 300.0   # al arrancar sin los directorios que publica el gate: lo más que se esperan
 
 
+def _own_places() -> list[str]:
+    """Lo que el vigía mira: su directorio de estado (lo único donde escribe) y el de configuración (lo que decide su
+    parada). Con otro sistema de ficheros encima del de configuración, sigue con lo último que leyó de él."""
+    return [str(d) for d in (config.existing_state_dir(), config.existing_config_dir()) if d is not None]
+
+
 def _away_now() -> bool:
     try:
         return bool(config.places_away())
@@ -692,7 +698,7 @@ def _quietly_places() -> bool:
     """¿Ya publicó el gate los directorios de este arranque? (los toma: selfprotect.service_places)"""
     from arx.modules import selfprotect
     try:
-        return selfprotect.service_places()
+        return selfprotect.service_places(_own_places())
     except Exception as _err:  # noqa: BLE001 - sin poder saberlo, aún no
         vitals.swallowed("dnsearly._quietly_places", _err)
         return False
@@ -719,7 +725,7 @@ def run_service(cfg: dict | None = None) -> int:
     # los publica, nada se escribe en su lugar
     awaiting = False
     try:
-        awaiting = not selfprotect.service_places()
+        awaiting = not selfprotect.service_places(_own_places())
         config.enforce_rest()            # con el disco en reposo, nada escribe en sus directorios por ningún camino
     except Exception as _err:  # noqa: BLE001 - sin poder saberlo, los de ahora
         vitals.swallowed("dnsearly.run_service.places", _err)
@@ -799,7 +805,8 @@ def run_service(cfg: dict | None = None) -> int:
                         print(tr("DNS watch: the mount of its directory arrived after it started; starting again "
                                  "to see it"), flush=True)
                         return 0
-                    if resting and (config.rest_held() or 0) >= selfprotect.REMOUNT_WAIT_S:
+                    if resting and (config.rest_held() or 0) >= selfprotect.REMOUNT_WAIT_S and \
+                            [p for p in config.places_away() if p not in config.places_held()]:
                         # su espacio de montajes se fijó al arrancar: uno nuevo, para ver el montaje cuando vuelva
                         print(tr("DNS watch: its directory is not mounted yet; starting again to see it when it is "
                                  "back"), flush=True)

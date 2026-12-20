@@ -126,11 +126,32 @@ def _set_caps(target, caps: bytes | None) -> None:
             pass
 
 
+def _fd_path(dirfd: int, name: str) -> str:
+    """La ruta de `dirfd/name` (lo que dice /proc/self/fd del directorio), o `name` si no se puede saber."""
+    try:
+        return os.path.join(os.readlink(f"/proc/self/fd/{dirfd}"), name)
+    except OSError:
+        return name
+
+
+def _may_write(path: str) -> bool:
+    """Lo que se escribe por aquí va relativo a un descriptor de directorio, que la barrera del reposo no ve por ruta:
+    se mira antes (config.rest_check)."""
+    from arx import config
+    try:
+        config.rest_check(path)
+    except OSError:
+        return False
+    return True
+
+
 def write_file(path: str, data, mode: int, exclusive: bool = False, owner: tuple[int, int] | None = None,
                label: str | None = None, caps: bytes | None = None) -> bool:
     """Escribe `data` (bytes, o un fichero abierto que se copia por bloques) en `path` (creándolo; con `exclusive`,
     solo si no existe) y le pone `mode` (y, si se dan, dueño y etiqueta SELinux) sobre el propio descriptor. False si
     la ruta no es de fiar o no se pudo. Nunca sigue un enlace en el último componente."""
+    if not _may_write(path):
+        return False
     hit = open_parent(path)
     if hit is None:
         return False
@@ -171,6 +192,8 @@ def replace_file(path: str, data, mode: int, owner: tuple[int, int] | None = Non
     «ok», «label» (sustituido, pero la etiqueta no se pudo poner), «unsafe» (la ruta pasa por un enlace que no es de
     fiar) o «error»."""
     import secrets
+    if not _may_write(path):
+        return "error"
     hit = open_parent(path)
     if hit is None:
         return "unsafe"
@@ -221,6 +244,8 @@ def replace_link(path: str, target: str, owner: tuple[int, int] | None = None) -
     /etc/pam.d/system-auth de authselect): enlace temporal en el mismo directorio y rename encima. «ok», «unsafe» o
     «error», como `replace_file`."""
     import secrets
+    if not _may_write(path):
+        return "error"
     hit = open_parent(path)
     if hit is None:
         return "unsafe"
@@ -259,6 +284,8 @@ def unlink(path: str, expect: tuple[int, int] | None = None) -> bool:
     """Borra `path` (el último componente tal cual, aunque sea un enlace) sin seguir enlaces por el camino. Con `expect`
     (dev, ino), solo si ese nombre sigue siendo ESE inodo: lo que se copió como evidencia es lo que sale de su sitio, no
     lo que alguien puso en su lugar entre medias (revisión 0.1.2, 03-H4)."""
+    if not _may_write(path):
+        return False
     hit = open_parent(path)
     if hit is None:
         return False
@@ -905,6 +932,8 @@ def move_out(path: str, expect: tuple[int, int], dst_dirfd: int, dst_name: str) 
     `expect`, con un `rename` (mismo montaje: sin copiar nada). «ok», «xdev» (otro montaje: hay que probar otra cosa) o
     «fail». Si entre mirar y mover alguien cambió el nombre por otro inodo, lo movido vuelve a su sitio y es «fail»
     (0.1.2 · límites, L4-6)."""
+    if not _may_write(path) or not _may_write(_fd_path(dst_dirfd, dst_name)):
+        return "fail"
     hit = open_parent(path)
     if hit is None:
         return "fail"

@@ -1218,13 +1218,16 @@ def _places_findings() -> list[dict]:
     se avisan en crítico, y Arx sigue en marcha (con lo de ahora como sus directorios)."""
     got = config.places_check()
     out = []
-    for path in got["covered"]:
+    from arx.modules import selfprotect
+    # lo de encima, mientras siga ahí (en la vista del sistema), se repite: una vez por hora
+    covered = list(got["covered"]) + [p for p in _quietly(selfprotect.host_covered, []) if p not in got["covered"]]
+    for path in covered:
         out.append({"kind": "self_tamper", "sev": "crit",
-                    "detail": tr("there is another filesystem mounted over {paths}, where Arx writes: Arx takes it as "
-                                 "its directory from now on and goes on", paths=path),
-                    "why": tr("nothing legitimate mounts something over Arx's directories while it runs (a mount that "
-                              "arrives late after boot also shows like this): look at who mounted it and what is "
-                              "under it"),
+                    "detail": tr("there is another filesystem mounted over {paths}, where Arx keeps its state: it was "
+                                 "not expected, and Arx neither takes it nor reads or writes in it; it goes on with "
+                                 "its own directory", paths=path),
+                    "why": tr("nothing legitimate mounts something over Arx's directories while it runs: look at who "
+                              "mounted it and what is in it"),
                     "fp_key": f"self_tamper|place_covered|{path}|{int(time.time()) // 3600}"})
     for path in got["gone"]:
         mode = 0o750 if path == str(config.log_dir()) else 0o700
@@ -3020,6 +3023,10 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     resting = pending or bool(service and _quietly(config.places_away, []))
     if resting:
         config.disk_rest(True)
+    if service and not resting:
+        # sus directorios ya juzgados (otro sistema de ficheros encima que no se esperaba se quita de delante en su
+        # espacio de montajes): la configuración, de su directorio y no de lo que hubiera encima
+        cfg = config.load_config() or cfg
     if not once and response._is_linux_root():
         # 0.1.2 · lim-red (L2-6, L2-7): desde el primer socket, los canales de Arx llevan su marca y ningún bloqueo de
         # Arx los toca (las cadenas aceptan lo marcado en cabeza), sepa o no Arx que esa IP es suya
@@ -3213,6 +3220,9 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     while True:
         if pending and _quietly(pending_wait.over, False):
             pending = False             # el apagado se canceló
+        # con un apagado en curso, journalctl no abre el diario de /var/log (que se va a desmontar); sin él, en reposo
+        # se sigue leyendo, con su cursor en /run (sensors._cursor_dir)
+        sensors.hold_journal(pending)
         if service and not resting and _quietly(config.places_away, []):
             resting = True              # uno de sus directorios se desmontó con todo en marcha: el disco, en reposo
             config.disk_rest(True)
