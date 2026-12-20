@@ -8,8 +8,11 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import hashlib  # noqa: E402
+import json  # noqa: E402
 import sys  # noqa: E402
+import threading  # noqa: E402
 import time  # noqa: E402
+import types  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -28,6 +31,10 @@ class _Sealing(_Gate):
         super().setUp()
         self.start()
         accounts._forget_gate()
+        pkgseal._unsaid[:] = [0.0, 0]
+        accounts._UNTAKEN.clear()
+        self.addCleanup(accounts._UNTAKEN.clear)
+        self.addCleanup(pkgseal._unsaid.__setitem__, slice(None), [0.0, 0])
 
     def guardian(self):
         return mock.patch.object(config, "in_service", lambda: True)
@@ -85,7 +92,7 @@ class EveryServiceFileIsSaidBefore(_Sealing):
 
     def test_maintainers(self):
         from arx import relsig
-        relsig._unsaid_copy["text"] = None
+        relsig._unsaid_copy.update(text=None, prev=None)
         with self.as_guardian(), self.guardian(), self.lose_after():
             relsig._write_copy("sk-ssh-ed25519@openssh.com AAAA m\n")
         self.assertTrue(relsig._pinned_path().exists())
@@ -164,6 +171,123 @@ class NotWrittenUntilTheGateTakesIt(_Sealing):
         self.assertEqual(said, ["pkgseal-keys"])
 
 
+class NotWrittenUntilTakenEitherForTimeOrTheLog(_Sealing):
+    """Revisión P2 (lo que faltaba probar): trusttime.json tampoco se escribe hasta que el gate toma su huella, y el
+    sello no se apunta en el registro sin ella (el registro nombraría una raíz que el disco no tiene)."""
+
+    def refused(self):
+        return mock.patch.object(accounts, "_announce_intent", lambda file, sha256: "wait")
+
+    def test_trusttime_waits_for_the_gate(self):
+        from arx.modules import trusttime
+        trusttime._mem.update(t=None, path=None, logged=None)
+        trusttime._unsaid["data"] = None
+        self.addCleanup(trusttime._mem.update, t=None, path=None, logged=None)
+        self.addCleanup(trusttime._unsaid.__setitem__, "data", None)
+        ts = time.time() - 60
+        with self.as_guardian(), self.guardian(), self.refused(), \
+                mock.patch("arx.modules.response.record", lambda e: None):
+            trusttime.observe(ts, "InRelease prueba")
+        self.assertFalse((config.state_dir() / "trusttime.json").exists())   # no se escribe
+        self.assertIsNotNone(trusttime._unsaid["data"])                        # queda pendiente
+        with self.as_guardian(), self.guardian(), mock.patch("arx.modules.response.record", lambda e: None):
+            trusttime.observe(ts, "InRelease prueba")                           # el gate ya la toma
+        self.assertTrue((config.state_dir() / "trusttime.json").exists())
+        self.assertIsNone(trusttime._unsaid["data"])
+        self.assertEqual(self.alarms(), [])
+
+    def test_the_seal_is_not_logged_without_the_gate(self):
+        import _pgptest
+        from test_0112_lim_confianza_manifiestos import Repo, SSHD, make_deb
+        r = Repo(self, _pgptest.Key(b"\x07" * 32))
+        deb = make_deb("openssh-server", "1:9.2p1-2", "amd64", SSHD)
+        r.publish(deb, "openssh-server", "1:9.2p1-2", "amd64")
+        r.install(deb, "openssh-server", "1:9.2p1-2", "amd64")
+        pkgseal._seal_mem.clear()
+        pkgseal._bind.update(key=None)
+        logged = []
+        with mock.patch("arx.modules.response.record", lambda e: logged.append(e.get("kind"))):
+            with self.refused():
+                res = r.update()
+            self.assertTrue(res.get("unsaid"))
+            self.assertNotIn("pkg_manifest_sealed", logged)                              # ni registro
+            self.assertFalse((config.state_dir() / "pkgseal.json").exists())             # ni fichero
+            self.assertFalse((config.state_dir() / "pkgseal-keys.gpg").exists())         # ni copia de las llaves
+            r.update()
+        self.assertIn("pkg_manifest_sealed", logged)
+        self.assertTrue((config.state_dir() / "pkgseal.json").exists())
+
+
+class APendingCopyOnlyExcusesThePreviousOne(_Sealing):
+    """Revisión S3: con la copia nueva de maintainers.pinned pendiente, en disco solo vale la anterior conocida; otra
+    copia distinta sigue siendo manipulación."""
+
+    def setUp(self):
+        super().setUp()
+        from arx import relsig
+        self.relsig = relsig
+        relsig._unsaid_copy.update(text=None, prev=None)
+        self.addCleanup(relsig._unsaid_copy.update, text=None, prev=None)
+
+    def pending(self, old, new):
+        """En disco la copia `old`; el registro ya dice `new`, que el gate aún no tomó."""
+        self.relsig._pinned_path().write_text(old)
+        with self.as_guardian(), self.guardian(), \
+                mock.patch.object(accounts, "_announce_intent", lambda file, sha256: "wait"):
+            self.relsig._write_copy(new)
+        self.assertEqual(self.relsig._unsaid_copy, {"text": new, "prev": old})
+
+    def state(self, new):
+        with mock.patch.object(self.relsig, "_logged_pin", lambda: {"text": new}), \
+                mock.patch.object(self.relsig, "_read_text", lambda p: (
+                    self.relsig._pinned_path().read_text() if str(p) == str(self.relsig._pinned_path()) else new)), \
+                mock.patch.object(self.relsig, "_write_copy", lambda text: None):
+            return self.relsig.pinned(record=False)["state"]
+
+    def test_the_previous_copy_is_not_tampering(self):
+        self.pending("sk-ssh-ed25519@openssh.com AAAA vieja\n", "sk-ssh-ed25519@openssh.com BBBB nueva\n")
+        self.assertNotEqual(self.state("sk-ssh-ed25519@openssh.com BBBB nueva\n"), "tampered")
+
+    def test_another_copy_is(self):
+        self.pending("sk-ssh-ed25519@openssh.com AAAA vieja\n", "sk-ssh-ed25519@openssh.com BBBB nueva\n")
+        self.relsig._pinned_path().write_text("sk-ssh-ed25519@openssh.com CCCC de otro\n")
+        self.assertEqual(self.state("sk-ssh-ed25519@openssh.com BBBB nueva\n"), "tampered")
+
+
+class WhatTheGateDoesNotTakeIsSaid(_Sealing):
+    """Revisión S2: si el gate sigue sin tomar la huella, la pasada vuelve cada vez más tarde (una primera pasada son
+    minutos de trabajo), y pasado un rato un hallazgo propio lo dice."""
+
+    def refused(self):
+        return mock.patch.object(accounts, "_announce_intent", lambda file, sha256: "wait")
+
+    def test_each_time_later(self):
+        waits = []
+        with self.refused():
+            for _ in range(8):
+                before = pkgseal.time.monotonic()
+                self.assertFalse(pkgseal._may_write("pkgseal", "0" * 64))
+                waits.append(round(pkgseal._unsaid[0] - before, -1))
+        self.assertEqual(waits, [60, 120, 240, 480, 960, 1920, 3600, 3600])
+        with mock.patch.object(accounts, "_announce_intent", lambda file, sha256: "ok"):
+            self.assertTrue(pkgseal._may_write("pkgseal", "0" * 64))
+        self.assertEqual(pkgseal._unsaid[1], 0)                           # tomada: de vuelta a 60 s
+
+    def test_after_a_while_a_finding_says_so(self):
+        with self.refused():
+            self.assertEqual(accounts.announce_intent("trusttime", "0" * 64), "wait")
+            self.assertEqual(accounts.announce_intent("pkgseal", "0" * 64), "wait")
+        now = pkgseal.time.monotonic()
+        self.assertEqual(accounts.untaken_findings(now=now + 60), [])     # un rato, todavía no
+        found = accounts.untaken_findings(now=now + accounts.UNTAKEN_ALARM_S + 1)
+        self.assertEqual([(f["kind"], f["sev"]) for f in found], [("self_writes_untaken", "high")])
+        self.assertIn("pkgseal, trusttime", found[0]["detail"])
+        with mock.patch.object(accounts, "_announce_intent", lambda file, sha256: "ok"):
+            accounts.announce_intent("pkgseal", "0" * 64)
+            accounts.announce_intent("trusttime", "0" * 64)
+        self.assertEqual(accounts.untaken_findings(now=now + accounts.UNTAKEN_ALARM_S + 1), [])
+
+
 class SomeoneElseIsStillCritical(_Sealing):
     def test_root_rewriting_the_seal_after_a_pass(self):
         with self.as_guardian(), self.guardian():
@@ -199,6 +323,24 @@ class SomeoneElseIsStillCritical(_Sealing):
                                + selfprotect.EXPECT_S + 1):
             config.write_json(config.state_dir() / "pkgseal.json", STORE)   # mucho después, con la misma huella
             self.assertEqual(self.alarms(), ["pkgseal"])
+
+    def test_at_most_eight_digests_and_only_digests(self):
+        with self.as_guardian(), self.guardian():
+            for i in range(selfprotect.EXPECT_MAX + 1):
+                self.assertEqual(self.ask({"op": "wrote", "file": "pkgseal", "intent": True,
+                                           "sha256": f"{i:064x}"}), {"ok": True})
+            self.assertEqual(self.ask({"op": "wrote", "file": "pkgseal", "intent": True, "sha256": "no-hex"}),
+                             {"ok": False, "why": "file"})
+        kept = self.k.expect["pkgseal"]
+        self.assertEqual(len(kept), selfprotect.EXPECT_MAX)
+        self.assertNotIn(f"{0:064x}", kept)                    # se va la más antigua
+
+    def test_only_from_the_service(self):
+        """Fuera del servicio (una orden de arx) no se anuncia nada antes: ni se pregunta al gate."""
+        asked = []
+        with mock.patch.object(accounts, "_ask_gate", lambda req, timeout=0: asked.append(req)):
+            self.assertEqual(accounts.announce_intent("pkgseal", "0" * 64), "none")
+        self.assertEqual(asked, [])
 
     def test_not_for_files_that_need_an_account(self):
         with self.as_guardian(), self.guardian():
@@ -267,6 +409,11 @@ class TheGateKnowsTheGuardianFromItsFirstWord(unittest.TestCase):
     """El guardián recién arrancado: si el gate aún no lo reconoce (su foto de systemd es de antes, o lo dio por «sin
     resolver» hace un momento), relee lo de systemd en el acto antes de rechazarlo. Solo para quien puede serlo."""
 
+    def setUp(self):
+        p = mock.patch.dict(selfprotect._fresh, {"at": float("-inf"), "busy": False})   # el tope, de cero
+        p.start()
+        self.addCleanup(p.stop)
+
     def gate_cache(self):
         cache = {"on": True, "data": {}, "at": {"arx.service": 1.0}}
         woke = []
@@ -309,13 +456,69 @@ class TheGateKnowsTheGuardianFromItsFirstWord(unittest.TestCase):
             self.assertFalse(selfprotect.is_service_now(4242))
         self.assertEqual(woke, [])
 
-    def test_the_announcement_uses_it(self):
+    def test_the_announcement_uses_it_before_the_state_lock(self):
+        """S1: la espera va antes del cerrojo del estado (lo necesita el repaso que contesta al núcleo)."""
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         k._grant = lambda grant, pid: None
+        k.state_lock = threading.RLock()
+        k.accts = {}
+        known, held = [False], []
+
+        def free():                               # desde otro hilo (el cerrojo es reentrante)
+            got = []
+            t = threading.Thread(target=lambda: got.append(
+                k.state_lock.acquire(blocking=False) and (k.state_lock.release() or True)))
+            t.start()
+            t.join(2)
+            return got[0]
+
+        def now(pid):
+            held.append(free())
+            known[0] = True                       # relee lo de systemd: desde ahora lo reconoce
+            return True
+        sent = []
+        conn = types.SimpleNamespace(sendall=sent.append)
+        with mock.patch.object(selfprotect, "is_service", lambda pid: known[0]), \
+                mock.patch.object(selfprotect, "is_service_now", now):
+            k._answer(conn, {"op": "wrote", "file": "pkgseal", "intent": True, "sha256": "0" * 64}, 4242)
+        self.assertEqual(held, [True])            # el cerrojo, libre mientras relee
+        self.assertEqual(json.loads(sent[0]), {"ok": True})
+
+    def test_many_requests_do_not_hold_up_the_sweep(self):
+        """S1: 32 peticiones seguidas de un proceso que cumple las dos condiciones (las pone root) no retienen el
+        cerrojo del estado, y solo la primera espera: un refresco por esta vía cada segundo como mucho."""
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k._grant = lambda grant, pid: None
+        k.state_lock = threading.RLock()
+        k.accts = {}
+        cache = {"on": True, "data": {}, "at": {"arx.service": 1.0}}   # nadie la refresca: cada espera, la entera
+        sent = []
+        conn = types.SimpleNamespace(sendall=sent.append)
+        worst, stop = [0.0], threading.Event()
+
+        def sweep():
+            while not stop.is_set():
+                t = time.monotonic()
+                with k.state_lock:
+                    worst[0] = max(worst[0], time.monotonic() - t)
+                time.sleep(0.01)
         with mock.patch.object(selfprotect, "is_service", lambda pid: False), \
-                mock.patch.object(selfprotect, "is_service_now", lambda pid: True):
-            r = k._wrote({"file": "pkgseal", "intent": True, "sha256": "0" * 64}, 4242)
-        self.assertEqual(r, {"ok": True})
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, 12345)), \
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx.service"), \
+                mock.patch.object(selfprotect, "_unit_cgroup", lambda unit: "/system.slice/arx.service"), \
+                mock.patch.object(selfprotect, "_unit_cache", cache), \
+                mock.patch.object(selfprotect, "refresh_soon", lambda: None):
+            t = threading.Thread(target=sweep, daemon=True)
+            t.start()
+            began = time.monotonic()
+            for _ in range(32):
+                k._answer(conn, {"op": "wrote", "file": "pkgseal", "intent": True, "sha256": "0" * 64}, 4242)
+            took = time.monotonic() - began
+            stop.set()
+            t.join(2)
+        self.assertEqual({json.loads(x)["why"] for x in sent}, {"grant"})
+        self.assertLess(took, selfprotect.FRESH_WAIT_S + 0.5)      # una espera, no 32
+        self.assertLess(worst[0], 0.2)                               # el repaso nunca esperó detrás
 
 
 class AFirstPassCutShortLeavesNoTrace(unittest.TestCase):

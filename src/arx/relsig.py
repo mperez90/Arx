@@ -142,7 +142,9 @@ def _record_pin(kind: str, text: str, detail: str, sev: str = "info", sig: str |
     _write_copy(text)
 
 
-_unsaid_copy: dict = {"text": None}   # la copia que un gate que manda aún no reconoció (no escrita)
+# la copia que un gate que manda aún no reconoció (no escrita) y la que había en disco cuando quedó pendiente (S3: solo
+# esa, la anterior conocida, no cuenta como manipulada mientras tanto)
+_unsaid_copy: dict = {"text": None, "prev": None}
 
 
 def _write_copy(text: str) -> None:
@@ -158,9 +160,11 @@ def _write_copy(text: str) -> None:
         # antes, la huella: el gate lo reconoce aunque el anuncio de después llegue tarde. Si un gate que manda no la
         # toma, no se escribe: queda pendiente y lo vuelve a intentar la consulta siguiente (pinned)
         if accounts.announce_intent("maintainers", digest) == "wait":
+            if _unsaid_copy["text"] is None:   # la del disco, la de cuando quedó pendiente (no la de cada reintento)
+                _unsaid_copy["prev"] = _read_text(p)
             _unsaid_copy["text"] = text
             return
-        _unsaid_copy["text"] = None
+        _unsaid_copy.update(text=None, prev=None)
         tmp = p.with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="ascii") as f:
@@ -204,7 +208,9 @@ def pinned(record: bool = True) -> dict:
     state = "ok"
     if logged and logged.get("incoherent"):
         state, why = "tampered", "the chained log holds pins or rotations that do not follow from the first one"
-    if copy is not None and logged and copy != logged.get("text") and _unsaid_copy["text"] != logged.get("text"):
+    waiting = _unsaid_copy["text"] is not None and _unsaid_copy["text"] == logged.get("text") \
+        and copy == _unsaid_copy["prev"] if logged else False   # la nueva, sin escribir: en disco sigue la anterior
+    if copy is not None and logged and copy != logged.get("text") and not waiting:
         state, why = "tampered", "the pinned copy is not the one in the chained log"
     if disk != anchor:
         sig = _read_text(ROTATION_SIG) or ""

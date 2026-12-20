@@ -354,7 +354,7 @@ _NO_PLAN = (
     "modules_signed", "pkg_manifest_sealed", "pkg_replaced_unsigned", "pkg_seal_tampered", "pkg_unverified",
     "privileged_files", "recovery", "remote_breakglass", "repo_key_untrusted", "repo_unauthenticated",
     "root_unexplained", "self_accounts", "self_authorized", "self_check_unavailable", "self_permit",
-    "self_secrets_read", "sensitive_denied", "suid_scope_added", "unverified_change", "valuable_brake",
+    "self_secrets_read", "self_writes_untaken", "sensitive_denied", "suid_scope_added", "unverified_change", "valuable_brake",
     "valuable_no_snapshot", "valuable_refused", "web_inprocess_code"
 )
 

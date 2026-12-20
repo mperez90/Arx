@@ -1533,7 +1533,37 @@ def announce(file: str, targets=None, sha256=None) -> dict | None:
     return r
 
 
+UNTAKEN_ALARM_S = 900.0   # revisión S2: tanto tiempo sin que el gate tome lo que el guardián tiene que escribir, se dice
+_UNTAKEN: dict = {}       # fichero → desde cuándo (monotónico) el gate no toma su huella
+
+
 def announce_intent(file: str, sha256: str) -> str:
+    """Ver _announce_intent. Y apunta desde cuándo el gate no toma lo de ese fichero (untaken_findings)."""
+    said = _announce_intent(file, sha256)
+    if said == "wait":
+        _UNTAKEN.setdefault(file, time.monotonic())
+    else:
+        _UNTAKEN.pop(file, None)
+    return said
+
+
+def untaken_findings(now: float | None = None) -> list[dict]:
+    """En cada barrido del guardián: lo que el gate lleva UNTAKEN_ALARM_S sin tomar (lo que solo escribe el guardián
+    se queda sin escribir mientras tanto). Alto: o el gate no reconoce al guardián, o no le contesta."""
+    now = time.monotonic() if now is None else now
+    late = sorted(f for f, since in _UNTAKEN.items() if now - since >= UNTAKEN_ALARM_S)
+    if not late:
+        return []
+    mins = int((now - min(_UNTAKEN[f] for f in late)) // 60)
+    return [{"sev": "high", "kind": "self_writes_untaken", "item": "|".join(late),
+             "detail": tr("Arx's gate has not taken what the guard has to write for {m} min ({files}): Arx keeps it "
+                          "unwritten and asks again later", m=mins, files=", ".join(late)),
+             "why": tr("the gate does not recognize the guard or does not answer it; until it does, the package seal "
+                       "and the trusted time are not updated: look at arx status and the gate's journal"),
+             "fp_key": f"self_writes_untaken|{'|'.join(late)}"}]
+
+
+def _announce_intent(file: str, sha256: str) -> str:
     """Antes de escribir un fichero que solo escribe el guardián (pkgseal.json, pkgseal-keys.gpg, trusttime.json,
     maintainers.pinned): la huella de lo que va a escribir. El gate reconoce ese contenido aunque el anuncio de después
     (`announce`) le llegue tarde; lo que escriba otro sigue siendo un aviso crítico. Solo el guardián del servicio.

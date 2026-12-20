@@ -7260,6 +7260,14 @@ ES = {
         "autoprotección decidió con lo que la orden había leído",
     'Make these changes yours? [y/N] ':
         '¿Hacer tuyos estos cambios? [s/N] ',
+    "Arx's gate has not taken what the guard has to write for {m} min ({files}): Arx keeps it unwritten and asks "
+    "again later":
+        'el gate de Arx lleva {m} min sin tomar lo que el guardián tiene que escribir ({files}): Arx no lo escribe y lo '
+        'vuelve a pedir más tarde',
+    "the gate does not recognize the guard or does not answer it; until it does, the package seal and the trusted time "
+    "are not updated: look at arx status and the gate's journal":
+        'el gate no reconoce al guardián o no le contesta; hasta entonces ni el sello de los paquetes ni la hora de '
+        'confianza se ponen al día: mira arx status y el diario del gate',
     "{file} changed and it was not Arx's guardian, the only one that writes it: self-protection does not take it":
         '{file} cambió y no fue el guardián de Arx, el único que lo escribe: la autoprotección no lo toma',
     '{file} changed without an Arx account behind the change ({what}): self-protection does not take it':

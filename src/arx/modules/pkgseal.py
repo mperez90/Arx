@@ -93,8 +93,9 @@ def root_of(store: dict) -> str:
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-RETRY_UNSAID_S = 60.0   # lo que no se pudo escribir porque el gate no tomó su huella, se reintenta tan pronto
-_unsaid = [0.0]         # monotonic desde el que la pasada vuelve a tocar (0: nada pendiente)
+RETRY_UNSAID_S = 60.0       # lo que no se pudo escribir porque el gate no tomó su huella, se reintenta tan pronto
+RETRY_UNSAID_MAX_S = 3600.0  # y, si sigue sin tomarla, cada vez más tarde (S2: una primera pasada son minutos)
+_unsaid = [0.0, 0]          # [monotonic desde el que la pasada vuelve a tocar (0: nada pendiente), vueltas seguidas]
 
 
 def _save(store: dict, said: bool = False) -> bool:
@@ -111,10 +112,14 @@ def _save(store: dict, said: bool = False) -> bool:
 
 
 def _may_write(key: str, digest: str) -> bool:
-    """La huella de lo que se va a escribir, al gate primero: «wait» = no escribir ahora (y la pasada vuelve pronto)."""
+    """La huella de lo que se va a escribir, al gate primero: «wait» = no escribir ahora. La pasada vuelve en
+    RETRY_UNSAID_S, y el doble cada vez que el gate sigue sin tomarla, hasta RETRY_UNSAID_MAX_S (revisión S2); si dura,
+    lo dice un hallazgo propio (accounts.untaken_findings)."""
     if _announce_intent(key, digest) == "wait":
-        _unsaid[0] = time.monotonic() + RETRY_UNSAID_S
+        _unsaid[1] += 1
+        _unsaid[0] = time.monotonic() + min(RETRY_UNSAID_MAX_S, RETRY_UNSAID_S * 2 ** min(_unsaid[1] - 1, 16))
         return False
+    _unsaid[1] = 0
     return True
 
 

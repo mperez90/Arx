@@ -932,13 +932,20 @@ def is_service(pid) -> bool:
     return bool(procs) and pid == procs[0]          # el primero del linaje es el MainPID comprobado
 
 
-FRESH_WAIT_S = 1.0   # lo que el gate espera, como mucho, a releer lo de systemd ante un guardián que aún no reconoce
+FRESH_WAIT_S = 1.0    # lo que el gate espera, como mucho, a releer lo de systemd ante un guardián que aún no reconoce
+FRESH_EVERY_S = 1.0   # y como mucho un refresco por esta vía cada tanto, pidan los que pidan (S1)
+_fresh: dict = {"at": float("-inf"), "busy": False}
+_fresh_lock = threading.Lock()
 
 
 def is_service_now(pid, wait: float = FRESH_WAIT_S) -> bool:
     """is_service, y si no cuadra y quien habla puede ser el guardián recién (re)arrancado (hijo de pid 1 y en el cgroup
     de arx.service): relee lo de systemd en el acto, sin esperar al repaso siguiente ni al plazo de «sin resolver», y
-    vuelve a mirar. Así el gate lo reconoce desde su primer anuncio. La comprobación es la misma de siempre."""
+    vuelve a mirar. Así el gate lo reconoce desde su primer anuncio. La comprobación es la misma de siempre.
+
+    Revisión S1: espera, así que va FUERA del cerrojo del estado (lo necesita el repaso que contesta al núcleo y late
+    para systemd): `_answer` la llama antes de tomarlo. Y como mucho un refresco cada FRESH_EVERY_S: root pone las dos
+    condiciones, y con muchas peticiones seguidas solo la primera espera."""
     if is_service(pid):
         return True
     if pid is None:
@@ -946,14 +953,22 @@ def is_service_now(pid, wait: float = FRESH_WAIT_S) -> bool:
     st = _stat(pid)
     if not st or st[0] != 1 or _proc_cgroup(pid) != _unit_cgroup("arx.service"):
         return False
-    _unresolved.pop("arx.service", None)
-    if _unit_cache["on"]:
-        before = _unit_cache["at"].get("arx.service")
-        refresh_soon()
-        until = time.monotonic() + wait
-        while _unit_cache["at"].get("arx.service") == before and time.monotonic() < until:
-            time.sleep(0.05)
+    with _fresh_lock:
+        if _fresh["busy"] or 0 <= time.monotonic() - _fresh["at"] < FRESH_EVERY_S:
+            return is_service(pid)    # otra petición lo está releyendo, o acaba de hacerlo: lo que haya
+        _fresh["busy"] = True
+    try:
         _unresolved.pop("arx.service", None)
+        if _unit_cache["on"]:
+            before = _unit_cache["at"].get("arx.service")
+            refresh_soon()
+            until = time.monotonic() + wait
+            while _unit_cache["at"].get("arx.service") == before and time.monotonic() < until:
+                time.sleep(0.05)
+            _unresolved.pop("arx.service", None)
+    finally:
+        with _fresh_lock:
+            _fresh.update(busy=False, at=time.monotonic())   # el tope cuenta desde que acabó
     return is_service(pid)
 
 
@@ -3297,6 +3312,10 @@ class Keeper:
             lookup = getattr(self, "authored", None)
             reply = {"ok": True, "authored": lookup(req.get("dev"), req.get("ino")) if lookup else None}
         else:
+            if op == "wrote":
+                # un guardián recién arrancado que el gate aún no reconoce: lo de systemd se relee aquí, antes del
+                # cerrojo del estado (S1), para que lo reconozca desde su primer anuncio
+                is_service_now(pid)
             with self.state_lock:
                 reply = self._dispatch(op, req, pid)
         c.sendall((json.dumps(reply) + "\n").encode())
@@ -3733,7 +3752,7 @@ class Keeper:
         if key not in WATCHED:
             return {"ok": False, "why": "file"}
         g = self._grant(req.get("grant"), pid)
-        service = is_service_now(pid)   # un guardián recién arrancado: reconocido desde su primer anuncio
+        service = is_service(pid)   # un guardián recién arrancado ya se releyó antes del cerrojo (_answer, S1)
         if req.get("intent"):
             # antes de escribir un fichero de SERVICE_ONLY, el guardián (y solo él) dice la huella de lo que va a escribir
             digest = req.get("sha256")
@@ -6720,6 +6739,8 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("selfprotect.keep_dropin", _err)
         pass
+    from arx import accounts
+    extra += accounts.untaken_findings()   # revisión S2: lo que el gate lleva rato sin tomar
     return extra + _keep_dropin(cfg_at_start)
 
 
