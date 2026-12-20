@@ -517,20 +517,39 @@ class SaturationBlamesWhatCannotBeGivenBack(unittest.TestCase):
 
 
 class MemoryProfile(unittest.TestCase):
+    def measure(self, seconds=2, step_s=0.5, baseline_s=0.0):
+        """measure_memory con un reloj propio: cada espera lo adelanta y hace crecer algo; contar los objetos de la foto
+        de partida tarda `baseline_s` (un proceso con muchos objetos vivos, como la suite entera)."""
+        now, hog = [0.0], []
+
+        def grow(s):
+            hog.append(bytearray(512 * 1024))   # lo que crece mientras se mide
+            now[0] += s
+        real_counts = selfprofile._type_counts
+
+        def slow_counts():
+            now[0] += baseline_s
+            return real_counts()
+        with mock.patch.object(selfprofile, "_clock", lambda: now[0]), mock.patch.object(selfprofile, "_sleep", grow), \
+                mock.patch.object(selfprofile, "_type_counts", slow_counts):
+            report = selfprofile.measure_memory(seconds, step_s=step_s)
+        return report, hog
+
     def test_the_report_names_the_line_that_grew(self):
         import tracemalloc
-        hog = []
-        real_sleep = selfprofile.time.sleep
-
-        def grow(_s):
-            hog.append(bytearray(512 * 1024))   # lo que crece mientras se mide
-            real_sleep(0)
-        with mock.patch.object(selfprofile.time, "sleep", grow):
-            report = selfprofile.measure_memory(2, step_s=0.5)
+        report, hog = self.measure()
+        self.assertEqual(len(hog), 4)                            # 2 s en pasos de 0,5 s
         self.assertFalse(tracemalloc.is_tracing())              # se apaga al acabar
         self.assertIn("test_0112_rendimiento.py", report.split("Las pilas")[0])
         self.assertIn("crecimiento trazado: +", report)
         self.assertNotIn(os.path.expanduser("~"), report)        # solo rutas de módulos
+
+    def test_a_slow_baseline_does_not_shorten_the_window(self):
+        """Con muchos objetos vivos la foto de partida tarda segundos: la ventana cuenta desde que está tomada (en la
+        suite entera tardaba 7 s y una medida de 2 s se quedaba sin ningún paso)."""
+        report, hog = self.measure(baseline_s=7.0)
+        self.assertEqual(len(hog), 4)
+        self.assertIn("test_0112_rendimiento.py", report.split("Las pilas")[0])
 
     def test_the_request_file_is_clamped_and_not_for_the_gate(self):
         """Revisión B1: la petición es un fichero; los segundos se recortan al leerla, y el gate no traza memoria."""

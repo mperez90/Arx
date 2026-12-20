@@ -430,6 +430,11 @@ def _type_counts() -> collections.Counter:
     return c
 
 
+# el reloj y la espera de la medida de memoria (aparte: las pruebas los cambian sin tocar el módulo time del proceso)
+_clock = time.monotonic
+_sleep = time.sleep
+
+
 def _mem_line(t0: float) -> str:
     import tracemalloc
     from arx.modules import vitals
@@ -437,7 +442,7 @@ def _mem_line(t0: float) -> str:
     traced = tracemalloc.get_traced_memory()[0] >> 10 if tracemalloc.is_tracing() else 0
     cg = (f" · cgroup anon {own['anon'] >> 20} MiB file {own['file'] >> 20} MiB"
           if own.get("anon") is not None else "")
-    return (f"  +{int(time.time() - t0):>6} s  rss {st.get('VmRSS', 0) >> 10} MiB  anon {st.get('RssAnon', 0) >> 10} MiB"
+    return (f"  +{int(_clock() - t0):>6} s  rss {st.get('VmRSS', 0) >> 10} MiB  anon {st.get('RssAnon', 0) >> 10} MiB"
             f"  traced {traced >> 10} MiB  threads {st.get('Threads', 0)}{cg}")
 
 
@@ -475,13 +480,15 @@ def measure_memory(seconds: int, frames: int = MEMORY_FRAMES, step_s: float = 60
     if started:
         tracemalloc.start(frames)
     try:
-        t0 = time.time()
         gc.collect()
         types0, snap0 = _type_counts(), tracemalloc.take_snapshot()
+        # la ventana empieza con la foto de partida ya tomada: en un proceso con muchos objetos vivos, recogerlos y
+        # contarlos lleva segundos, y contados dentro la medida quedaba más corta que lo pedido (o sin ningún paso)
+        t0 = _clock()
         curve = [_mem_line(t0)]
         end = t0 + seconds
-        while time.time() < end:
-            time.sleep(max(0.0, min(step_s, end - time.time())))
+        while _clock() < end:
+            _sleep(max(0.0, min(step_s, end - _clock())))
             curve.append(_mem_line(t0))
         gc.collect()
         types1, snap1 = _type_counts(), tracemalloc.take_snapshot()
