@@ -610,7 +610,7 @@ class AdminsBySignature(unittest.TestCase):
                    (grp, "getgrgid", lambda g: grp.struct_group((f"g{g}", "x", g, []))),
                    (grp, "getgrnam", lambda n: (_ for _ in ()).throw(KeyError(n))),
                    (admins.os, "getgrouplist", lambda name, gid: [gid]),
-                   (admins.subprocess, "run", run), (admins.shutil, "which", lambda c: "/usr/bin/sudo"),
+                   (admins.runcmd, "run", run), (admins.runcmd, "tool", lambda c: "/usr/bin/sudo"),
                    (admins, "PAM_SU", ()), (admins, "DOAS_CONF", ()), (admins, "SUDOERS", (self.sudoers,)),
                    (admins, "SUDOERS_D", (os.path.join(self.d, "sudoers.d"),)),
                    (admins, "USERDB", (os.path.join(self.d, "userdb"),)),
@@ -713,8 +713,8 @@ class AdminsBySignature(unittest.TestCase):
         guard._sudo_runs.clear()
         self.addCleanup(guard._sudo_said.clear)
         self.addCleanup(guard._sudo_runs.clear)
-        with mock.patch.object(guard.shutil, "which", return_value="/usr/bin/sudo"), \
-                mock.patch.object(guard.subprocess, "run", side_effect=lambda *a, **k: runs.append(1) or R()):
+        with mock.patch.object(guard.runcmd, "tool", return_value="/usr/bin/sudo"), \
+                mock.patch.object(guard.runcmd, "run", side_effect=lambda *a, **k: runs.append(1) or R()):
             got = [guard._sudo_says_admin_cached("bob", now=100.0 + i * 600) for i in range(5)]
             self.assertEqual(got, [False] * 5)
             self.assertEqual(len(runs), 1)
