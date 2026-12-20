@@ -1200,6 +1200,8 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     learning = not (base.get("meta") or {}).get("sealed") or baseline.in_maturation(base)
     out += _quietly(lambda: authsvc.scan(learning=learning, known=set(sets.get("service_logins") or ())), [])
     # W7: fuerza bruta contra web, FTP, Samba y PostgreSQL, y accesos con éxito desde orígenes nuevos
+    from arx.modules import smbwatch
+    out += _quietly(smbwatch.sweep, [])   # H4 (campo rc3): la de Samba que Samba no escribe, por sus conexiones
     out += _quietly(_gate_findings, [])                           # W5: lo que el gate paró (o habría parado)
     out += _quietly(lambda: _kcover(sets), [])                    # 0.1.2: escaladas, memoria, montajes, BPF, T1554
     out += _quietly(lambda: _mac(sets, snap), [])                 # W9: SELinux o AppArmor que dejan de defender

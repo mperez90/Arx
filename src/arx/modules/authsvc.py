@@ -570,6 +570,12 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
                     continue
                 f, origins_changed = _success(service, ip, user, origins, win, now, learning, known,
                                               origins_changed)
+                if service == "smb" and (f is None or f.get("kind") != "credential_guessed"):
+                    ok_ips = origins.setdefault("@smb_ok", {})   # smbwatch: una IP con sesión aceptada no es
+                    if len(ok_ips) >= SMB_OK_MAX and ip not in ok_ips:   # una fuerza bruta por sus conexiones
+                        ok_ips.pop(min(ok_ips, key=ok_ips.get))
+                    ok_ips[ip] = now
+                    origins_changed = True
                 if f:
                     if service == "pg" and not tcp_peer_seen(ip, port):
                         f["target"]["unverified"] = True
@@ -638,6 +644,25 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
     return fired
 
 
+SMB_OK_MAX = 1024
+SMB_OK_S = 86400
+
+
+def accepted_smb(now: float | None = None) -> set[str]:
+    """Las IP con un inicio de sesión aceptado en Samba en las últimas 24 h (si Samba escribe sus inicios de sesión)."""
+    now = time.time() if now is None else now
+    ok = (config.read_json(_origins_path(), {}) or {}).get("@smb_ok") or {}
+    return {ip for ip, t in ok.items() if isinstance(t, (int, float)) and now - t <= SMB_OK_S}
+
+
+def fired_ips(service: str, now: float | None = None) -> set[str]:
+    """Las IP de las que ya se avisó por fuerza bruta contra ese servicio en la ventana actual (por los registros)."""
+    now = time.time() if now is None else now
+    win = config.read_json(_window_path(), {}) or {}
+    return {k.split("|", 1)[1] for k, v in win.items() if k.startswith(f"{service}|") and isinstance(v, dict)
+            and v.get("fired") and now - float(v.get("start", v.get("t", 0)) or 0) <= WINDOW_S}
+
+
 def _base_state() -> tuple[bool, set]:
     from arx.modules import baseline
     base = baseline.load() or {}
@@ -670,7 +695,9 @@ def _success(service: str, ip: str, user: str, origins: dict, win: dict, now: fl
     if len(seen) >= ORIGINS_MAX:
         seen.pop(min(seen, key=seen.get))
     if len(origins) > ACCOUNTS_MAX:
-        origins.pop(next(iter(origins)))
+        oldest = next((k for k in origins if not k.startswith("@")), None)   # lo de «@» no es una cuenta
+        if oldest is not None:
+            origins.pop(oldest)
     seen[net] = now
     if learning:
         return None, True   # mientras madura la base: se aprende sin avisar

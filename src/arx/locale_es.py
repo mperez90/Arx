@@ -9814,4 +9814,34 @@ ES = {
     "passes the trust checks (if it fails them, you decide)":
         "confinado sin red saliente: {what}. Sigue funcionando; recupera la red solo cuando la actualización pasa las "
         "pruebas de confianza (si no las pasa, decides tú)",
+    # campo 0.1.2rc3 (H4, segunda parte): la fuerza bruta contra Samba por sus conexiones, y la auditoría propuesta
+    "Samba: write every login attempt, so Arx knows which accounts were tried (log level = 1 auth_audit:3)":
+        "Samba: que escriba cada intento de inicio de sesión, para que Arx sepa qué cuentas se probaron "
+        "(log level = 1 auth_audit:3)",
+    "{n} connections to Samba (SMB) from {ip} completed and closed within minutes, with no login accepted from "
+    "there: one connection per password tried":
+        "{n} conexiones a Samba (SMB) desde {ip} completas y cerradas en pocos minutos, sin ningún inicio de sesión "
+        "aceptado desde allí: una conexión por contraseña probada",
+    "brute force against SMB: Samba does not write failed logins with its configuration, so the kernel counted the "
+    "connections (complete TCP handshakes, which a forged address cannot do)":
+        "fuerza bruta contra SMB: con su configuración, Samba no escribe los inicios de sesión fallidos, así que el "
+        "núcleo contó las conexiones (saludos TCP completos, que una dirección falsificada no consigue)",
+    "Samba already writes its logins: nothing to change":
+        "Samba ya escribe sus inicios de sesión: no hay nada que cambiar",
+    "not applied: {conf} has no [global] section":
+        "no aplicado: {conf} no tiene sección [global]",
+    "not applied: Samba does not accept it (testparm). It was left as it was":
+        "no aplicado: Samba no lo acepta (testparm). Se ha dejado como estaba",
+    "done: Samba writes every login attempt from now on. Undo with:  arx proposals revert {pid}":
+        "hecho: desde ahora Samba escribe cada intento de inicio de sesión. Se deshace con:  arx proposals revert {pid}",
+    "with its configuration Samba does not write failed logins: Arx counts the connections of a brute force and "
+    "blocks it, but cannot tell which accounts were tried":
+        "con su configuración, Samba no escribe los inicios de sesión fallidos: Arx cuenta las conexiones de una fuerza "
+        "bruta y la bloquea, pero no puede saber qué cuentas se probaron",
+    ". Note: could not reload Samba, do it by hand":
+        ". Ojo: no se pudo recargar Samba, hazlo a mano",
+    "it adds one line to [global] in {conf} (or {audit} to the log level you already have); undo with:  arx "
+    "proposals revert {pid}":
+        "añade una línea a [global] en {conf} (o {audit} al log level que ya tengas); se deshace con:  arx proposals "
+        "revert {pid}",
 }

@@ -1,0 +1,368 @@
+"""Arx · smbwatch — la fuerza bruta contra Samba que Samba no escribe (campo 0.1.2rc3, H4).
+
+Con su configuración de serie, Samba 4.2x (Debian 13) no escribe ninguna línea de un inicio de sesión fallido: ni en
+/var/log/samba ni en el journal. authsvc no tiene nada que leer, y 3.000 contraseñas probadas en una hora pasaban sin
+un aviso. Esto lo ve sin configurar nada, por lo que hace una fuerza bruta contra SMB: una conexión por intento.
+
+Dos pasos, del más barato al que prueba algo:
+
+  · Núcleo (nftables, cadena `smb_in` de la tabla de Arx, desde input): cada conexión NUEVA a 139/445 desde una IP que
+    no es interna pasa por un medidor por origen (`smb_new{4,6}`, con tamaño y caducidad acotados); la IP que abre más
+    de METER_RATE (ráfaga METER_BURST) queda marcada en `smb_hot{4,6}` (HOT_MIN minutos). Esto solo cuenta SYN, que
+    cualquiera falsifica con la IP de otro: con eso no se bloquea a nadie.
+  · Prueba (el guardián, solo si hay alguna IP marcada): conntrack dice qué conexiones de esa IP llegaron a completarse
+    (ASSURED: el saludo TCP entero, que exige haber recibido el SYN-ACK del servidor; un SYN falsificado no lo consigue)
+    y ya se cerraron (una sesión de verdad se queda abierta). Con VERIFIED_MIN conexiones así en VERIFY_WINDOW_S, sin
+    ningún inicio de sesión aceptado desde esa IP en DAY_S (lo que authsvc vio, si Samba escribe algo), es una fuerza
+    bruta: `auth_bruteforce` alto sobre SMB, y Tier 1 bloquea la IP como cualquier otra fuerza bruta.
+
+Lo que no cuenta: las redes internas (la oficina, los contenedores), las IP del propio servidor, las que tienen un
+inicio de sesión aceptado y las conexiones que siguen abiertas (un cliente que monta sus unidades abre una o dos y las
+mantiene). Si authsvc ya avisó de esa IP por los registros, no se avisa dos veces.
+
+Saber qué cuentas se probaron solo lo puede decir Samba: `proposals()` ofrece activar su auditoría (lo enganchará
+proposals.py: ver la nota de `proposals`).
+"""
+from __future__ import annotations
+
+import ipaddress
+import os
+import re
+import shutil
+import subprocess
+import time
+
+from arx import config, runcmd
+from arx.i18n import N_, tr
+
+PORTS = (139, 445)
+CHAIN = "smb_in"
+METER_RATE = "10/minute"     # conexiones nuevas sostenidas desde una IP…
+METER_BURST = 20             # …o de golpe, antes de marcarla para mirarla
+METER_SIZE = 16384
+HOT_SIZE = 4096
+HOT_MIN = 10
+VERIFIED_MIN = 20            # conexiones completas y ya cerradas: un cliente de verdad no hace esto en minutos
+VERIFY_WINDOW_S = 900
+DAY_S = 86400
+PORTS_MAX = 512              # puertos de origen recordados por IP (lo contado)
+IPS_MAX = 256
+CLOSED_STATES = ("FIN_WAIT", "CLOSE_WAIT", "LAST_ACK", "TIME_WAIT", "CLOSE")
+INTERNAL = {4: ("10.0.0.0/8", "127.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16"),
+            6: ("::1/128", "fc00::/7", "fe80::/10")}
+_seen: dict[str, dict[int, float]] = {}   # ip → {puerto de origen: cuándo se vio completa y cerrada}
+
+
+def marker() -> str:
+    return f"arx-smb:{METER_RATE}:{METER_BURST}:{HOT_MIN}"
+
+
+def served() -> bool:
+    """¿Hay Samba en este servidor? Sin él, ni reglas ni lecturas."""
+    import sys
+
+    from arx.modules import sensors
+    return sys.platform.startswith("linux") and any(os.path.exists(p) for p in sensors.SMBD_EXES)
+
+
+def ensure_cmds(listing: str) -> list[list[str]]:
+    """Lo que falta en la tabla de Arx para el medidor (vacío si ya está como debe)."""
+    from arx.modules import response
+    T = ["nft", "add", "set", "inet", "arx"]
+    cmds: list[list[str]] = []
+    if "set smb_hot4 " not in listing:
+        for fam, typ in ((4, "ipv4_addr"), (6, "ipv6_addr")):
+            cmds += [T + [f"smb_new{fam}", "{", "type", f"{typ};", "size", f"{METER_SIZE};", "flags",
+                          "dynamic,timeout;", "timeout", "2m;", "}"],
+                     T + [f"smb_hot{fam}", "{", "type", f"{typ};", "size", f"{HOT_SIZE};", "flags",
+                          "dynamic,timeout;", "timeout", f"{HOT_MIN}m;", "}"]]
+    present = f"chain {CHAIN} " in listing
+    if not present:
+        cmds.append(["nft", "add", "chain", "inet", "arx", CHAIN])
+    if f"jump {CHAIN}" not in response._nft_chain(listing, "input"):
+        cmds.append(["nft", "add", "rule", "inet", "arx", "input", "jump", CHAIN])
+    if marker() not in listing:
+        if present:
+            cmds.append(["nft", "flush", "chain", "inet", "arx", CHAIN])
+        ports = "{ " + ", ".join(str(p) for p in PORTS) + " }"
+        for fam, ip in ((4, "ip"), (6, "ip6")):
+            nets = "{ " + ", ".join(INTERNAL[fam]) + " }"
+            cmds.append(["nft", "add", "rule", "inet", "arx", CHAIN, ip, "saddr", "!=", nets, "tcp", "dport", ports,
+                         "ct", "state", "new", "update", f"@smb_new{fam}", "{", ip, "saddr", "limit", "rate", "over",
+                         METER_RATE, "burst", str(METER_BURST), "packets", "}", "update", f"@smb_hot{fam}", "{", ip,
+                         "saddr", "}"] + (["comment", f'"{marker()}"'] if fam == 4 else []))
+    return cmds
+
+
+def ensure(listing: str | None = None, run=None) -> bool:
+    from arx.modules import response
+    run = run or (lambda c: response._run_nft_cmds(c, own=True))
+    if listing is None:
+        listing = response._table_listing()
+    if not listing:
+        return False
+    cmds = ensure_cmds(listing)
+    return run(cmds) if cmds else True
+
+
+def hot(read=None) -> list[str]:
+    """Las IP que el medidor del núcleo tiene marcadas ahora."""
+    from arx.modules import nftnl
+    read = read or nftnl.set_elements
+    out = []
+    for fam in (4, 6):
+        els = read(f"smb_hot{fam}")
+        if not isinstance(els, list):
+            continue
+        for e in els[:HOT_SIZE]:
+            key = e.get("key")
+            try:
+                if key and len(key) in (4, 16):
+                    out.append(str(ipaddress.ip_address(key)))
+            except ValueError:
+                continue
+    return out
+
+
+def completed(flows: list[dict], ips: set[str], local: set[str]) -> dict[str, set[int]]:
+    """{ip: puertos de origen} de las conexiones a Samba de esas IP que conntrack vio completas (ASSURED) y ya cerradas."""
+    out: dict[str, set[int]] = {}
+    for fl in flows:
+        src = str(fl.get("src") or "").removeprefix("::ffff:")
+        if src not in ips or fl.get("proto") != "tcp" or fl.get("dport") not in PORTS or not fl.get("assured"):
+            continue
+        if fl.get("state") not in CLOSED_STATES or (local and str(fl.get("dst") or "") not in local):
+            continue
+        out.setdefault(src, set()).add(int(fl.get("sport") or 0))
+    return out
+
+
+def _skip(ip: str, own: set[str], accepted: set[str], logged: set[str]) -> bool:
+    from arx.modules import authsvc
+    return ip in own or ip in accepted or ip in logged or authsvc._internal(ip, own)
+
+
+def sweep(now: float | None = None, flows=None, read=None, local=None, accepted=None, logged=None,
+          ensure_fn=None) -> list[dict]:
+    """El medidor en su sitio, lo marcado por el núcleo y, si hay algo, la prueba por conntrack."""
+    from arx.modules import authsvc, ctdump, recon, response
+    if not served() or not (response._is_linux_root() and response._nft_available()):
+        return []
+    now = time.time() if now is None else now
+    if not (ensure_fn or ensure)():
+        return []
+    candidates = hot(read)
+    for ip in [k for k, v in _seen.items() if not any(now - t <= VERIFY_WINDOW_S for t in v.values())]:
+        del _seen[ip]
+    if not candidates:
+        return []
+    own = set(recon.local_ips()) if local is None else set(local)
+    accepted = authsvc.accepted_smb(now) if accepted is None else set(accepted)
+    logged = authsvc.fired_ips("smb", now) if logged is None else set(logged)
+    ips = {ip for ip in candidates if not _skip(ip, own, accepted, logged)}
+    if not ips:
+        return []
+    got = completed(ctdump.flows() if flows is None else flows, ips, own)
+    out = []
+    for ip, ports in got.items():
+        mem = _seen.setdefault(ip, {})
+        for p in ports:
+            mem.setdefault(p, now)
+        for p in [p for p, t in mem.items() if now - t > VERIFY_WINDOW_S]:
+            del mem[p]
+        while len(mem) > PORTS_MAX:
+            mem.pop(next(iter(mem)))
+        if len(mem) >= VERIFIED_MIN:
+            out.append(finding(ip, len(mem)))
+    while len(_seen) > IPS_MAX:
+        _seen.pop(next(iter(_seen)))
+    return out
+
+
+def finding(ip: str, n: int) -> dict:
+    return {"sev": "high", "kind": "auth_bruteforce",
+            "detail": tr("{n} connections to Samba (SMB) from {ip} completed and closed within minutes, with no login "
+                         "accepted from there: one connection per password tried", n=n, ip=ip),
+            "why": tr("brute force against SMB: Samba does not write failed logins with its configuration, so the "
+                      "kernel counted the connections (complete TCP handshakes, which a forged address cannot do)"),
+            "target": {"ip": ip, "service": "smb", "fails": n, "user": "?", "kernel": True},
+            "fp_key": f"auth_bruteforce|smb-conn|{ip}"}
+
+
+# ── la propuesta: que Samba diga qué cuentas se probaron ──────────────────────
+# Preparada para proposals.py (la pista «respuesta» lo está cambiando; se engancha cuando entre):
+#   · all_proposals():        + smbwatch.proposals()
+#   · run("list"):            applied += smbwatch.applied()
+#   · run("apply"/"revert"):  si pid in smbwatch.PIDS → smbwatch.apply(pid) / smbwatch.revert(pid)
+PID = "smb-auth-audit"
+PIDS = (PID,)
+SMB_CONF = "/etc/samba/smb.conf"
+AUDIT = "auth_audit:3"
+STATE = "smb-audit.json"
+_MARK = "# Arx: login auditing approved by the operator. Undo it with: arx proposals revert smb-auth-audit"
+_GLOBAL_RE = re.compile(r"^\s*\[global\]\s*$", re.I)
+_SECTION_RE = re.compile(r"^\s*\[[^\]]+\]\s*$")
+_LEVEL_RE = re.compile(r"^(\s*(?:log|debug)\s*level\s*=\s*)(.*?)\s*$", re.I)
+TITLE = N_("Samba: write every login attempt, so Arx knows which accounts were tried (log level = 1 auth_audit:3)")
+
+
+def _state_path():
+    return config.state_dir() / STATE
+
+
+def _read(path: str) -> str | None:
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            return f.read(1 << 20)
+    except OSError:
+        return None
+
+
+def audited(text: str) -> bool:
+    """¿Escribe ya Samba sus inicios de sesión? auth_audit o auth_json_audit en el log level de [global], o un nivel
+    global de 3 o más (que ya escribe los fallos y los aciertos)."""
+    in_global = False
+    for line in text.splitlines():
+        if _SECTION_RE.match(line):
+            in_global = bool(_GLOBAL_RE.match(line))
+            continue
+        m = _LEVEL_RE.match(line) if in_global else None
+        if not m:
+            continue
+        words = m.group(2).split()
+        if any(re.fullmatch(r"auth_(?:json_)?audit:[2-9]\S*", w) for w in words):
+            return True
+        if words and words[0].isdigit() and int(words[0]) >= 3:
+            return True
+    return False
+
+
+def applied(conf: str = SMB_CONF) -> list[str]:
+    return [PID] if (config.read_json(_state_path(), {}) or {}).get("applied") and _MARK in (_read(conf) or "") \
+        else []
+
+
+def proposals(conf: str = SMB_CONF) -> list[dict]:
+    text = _read(conf)
+    if not served() or text is None or audited(text) or applied(conf):
+        return []
+    return [{"id": PID, "kind": "posture", "title": tr(TITLE),
+             "why": tr("with its configuration Samba does not write failed logins: Arx counts the connections of a "
+                       "brute force and blocks it, but cannot tell which accounts were tried"),
+             "notes": [tr("it adds one line to [global] in {conf} (or {audit} to the log level you already have); "
+                          "undo with:  arx proposals revert {pid}", conf=conf, audit=AUDIT, pid=PID)]}]
+
+
+def edited(text: str) -> tuple[str, str | None] | None:
+    """(smb.conf con la auditoría, la línea de log level de antes o None) o None si no hay [global]. Samba no admite
+    comentarios al final de una línea: la marca va en la suya, justo delante de la que cambia."""
+    lines = text.splitlines(keepends=True)
+    start = next((i for i, ln in enumerate(lines) if _GLOBAL_RE.match(ln)), None)
+    if start is None:
+        return None
+    end = next((i for i in range(start + 1, len(lines)) if _SECTION_RE.match(lines[i])), len(lines))
+    for i in range(start + 1, end):
+        m = _LEVEL_RE.match(lines[i])
+        if m:
+            old = lines[i] if lines[i].endswith("\n") else lines[i] + "\n"
+            lines[i:i + 1] = [f"   {_MARK}\n", f"{m.group(1)}{m.group(2)} {AUDIT}\n"]
+            return "".join(lines), old
+    lines[start + 1:start + 1] = [f"   {_MARK}\n", f"   log level = 1 {AUDIT}\n"]
+    return "".join(lines), None
+
+
+def restored(text: str, old: str | None) -> str:
+    """smb.conf como estaba: fuera la marca, y la línea que la sigue vuelve a ser la de antes (o se quita)."""
+    out, after_mark = [], False
+    for ln in text.splitlines(keepends=True):
+        if _MARK in ln:
+            after_mark = True
+            continue
+        if after_mark:
+            after_mark = False
+            if old is not None:
+                out.append(old)
+            continue
+        out.append(ln)
+    return "".join(out)
+
+
+def _write(path: str, text: str) -> None:
+    """Escritura atómica con los permisos de siempre; lo que escribe Arx por una propuesta aprobada no es un cambio
+    ajeno para la vigilancia de integridad (como el drop-in de sshd)."""
+    tmp = f"{path}.arx-new"
+    st = os.stat(path)
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write(text)
+    os.chmod(tmp, st.st_mode & 0o7777)
+    try:
+        os.chown(tmp, st.st_uid, st.st_gid)
+    except OSError:
+        pass
+    try:
+        from arx.modules import integrity
+        integrity.register_own(path, text)
+    except Exception:  # noqa: BLE001 - sin poder anotarlo, la vigilancia lo dirá
+        pass
+    os.replace(tmp, path)
+
+
+def _check(conf: str, run=None) -> bool:
+    """testparm acepta el fichero y lee su log level (testparm solo enseña el nivel global, no el de cada clase: lo que
+    se escribió lo dice el propio fichero)."""
+    run = run or runcmd.run
+    tp = shutil.which("testparm") or "/usr/bin/testparm"
+    try:
+        r = run([tp, "-s", "--parameter-name=log level", conf], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    level = (r.stdout or "").strip().splitlines()
+    return r.returncode == 0 and bool(level) and level[-1].split()[:1] != [] and level[-1].split()[0].isdigit() \
+        and audited(_read(conf) or "")
+
+
+def _reload(run=None) -> bool:
+    run = run or runcmd.run
+    for argv in (["smbcontrol", "smbd", "reload-config"], ["systemctl", "reload", "smbd"]):
+        try:
+            if run(argv, capture_output=True, text=True, timeout=30).returncode == 0:
+                return True
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+    return False
+
+
+def apply(pid: str = PID, conf: str = SMB_CONF, run=None) -> str:
+    from arx.modules import response
+    text = _read(conf)
+    if pid != PID or text is None:
+        return tr("unknown proposal {pid}", pid=pid)
+    if audited(text):
+        return tr("Samba already writes its logins: nothing to change")
+    got = edited(text)
+    if got is None:
+        return tr("not applied: {conf} has no [global] section", conf=conf)
+    new, old = got
+    _write(conf, new)
+    if not _check(conf, run):
+        _write(conf, text)
+        return tr("not applied: Samba does not accept it (testparm). It was left as it was")
+    config.write_json(_state_path(), {"applied": True, "old": old})
+    reloaded = _reload(run)
+    response.record({"kind": "proposal_applied", "detail": tr(TITLE), "result": f"log level … {AUDIT}"})
+    return tr("done: Samba writes every login attempt from now on. Undo with:  arx proposals revert {pid}", pid=PID) + \
+        ("" if reloaded else tr(". Note: could not reload Samba, do it by hand"))
+
+
+def revert(pid: str = PID, conf: str = SMB_CONF, run=None) -> str:
+    from arx.modules import response
+    st = config.read_json(_state_path(), {}) or {}
+    text = _read(conf)
+    if pid != PID or text is None or _MARK not in text:
+        return tr("proposal {pid} is not applied", pid=pid)
+    _write(conf, restored(text, st.get("old")))
+    config.write_json(_state_path(), {"applied": False})
+    reloaded = _reload(run)
+    response.record({"kind": "proposal_reverted", "detail": tr(TITLE)})
+    return tr("undone: {title}", title=tr(TITLE)) + ("" if reloaded else tr(". Note: could not reload Samba, do it by "
+                                                                          "hand"))

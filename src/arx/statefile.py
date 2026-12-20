@@ -234,6 +234,7 @@ _ENTRIES = (
     StateFile("pkgdebs-dl", "pkgseal", shape="dir"),
     StateFile("pkgseal-keys.gpg", "pkgseal", shape="bin"),
     StateFile("pkgseal.json", "pkgseal"),
+    StateFile("smb-audit.json", "smbwatch"),   # campo rc3 (H4): la propuesta de auditoría de Samba, aplicada o no
     StateFile("profile-gate-last.json", "selfprofile", run_overlay=True),
     StateFile("profile-gate-{}.txt", "selfprofile", shape="text"),
     StateFile("profile-gate.request", "selfprofile"),
