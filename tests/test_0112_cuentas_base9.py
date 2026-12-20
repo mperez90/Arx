@@ -9,9 +9,12 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import contextlib  # noqa: E402
+import io  # noqa: E402
 import json  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -20,7 +23,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import accounts, config, state_migrate, tpmseal  # noqa: E402
 from arx.modules import gate, selfprotect  # noqa: E402
-from _cuentas_fake import KEY, _Gate  # noqa: E402
+from _cuentas_fake import CLI, KEY, _Gate  # noqa: E402
 from test_0112_cuentas_base7 import as_tpm  # noqa: E402
 
 START = selfprotect.START_GRACE_S + 1
@@ -66,7 +69,21 @@ class W1TheCodeSecretIsTheGatesOwn(_Restart):
                 self.assertEqual(self.k.accts["secrets"]["mperez"], mine["mperez"])
 
 
-class W2AfterGoingBackOrRemovingWithAPermit(_Restart):
+class _Program(_Restart):
+    """El programa de Arx instalado (el .pyz: dispositivo, inodo, ctime), a mano: otra versión es otro."""
+
+    def setUp(self):
+        super().setUp()
+        self.prog = [1, 2, 3]
+        p = mock.patch.object(selfprotect, "_program_id", lambda: list(self.prog) if self.prog is not None else None)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def other_version_installed(self):
+        self.prog = [self.prog[0], self.prog[1] + 1, self.prog[2] + 1]
+
+
+class W2AfterGoingBackOrRemovingWithAPermit(_Program):
     def _permit_used(self, what="downgrade"):
         self.k.permits[what] = {"what": what, "to": "0.1.1.1" if what == "downgrade" else None, "by": "mperez",
                                 "until": __import__("time").time() + 600, "used_at": None, "gate": True}
@@ -78,6 +95,7 @@ class W2AfterGoingBackOrRemovingWithAPermit(_Restart):
                 self.sealed_once(tpm=tpm)
                 with self._tpm(tpm):
                     self._permit_used()
+                self.other_version_installed()
                 d = json.loads(accounts._path().read_text())
                 d["accounts"]["mperez"]["pw"] = accounts.hash_pw("una frase nueva tras el incidente")
                 accounts._path().write_text(json.dumps(d))                       # lo cambiado en la otra versión
@@ -102,6 +120,7 @@ class W2AfterGoingBackOrRemovingWithAPermit(_Restart):
     def test_also_after_removing_with_a_permit(self):
         self.sealed_once()
         self._permit_used("remove")
+        self.other_version_installed()                                            # quitado y puesto de nuevo
         cfg = json.loads(config.config_path().read_text())
         cfg.setdefault("channels", {})["loosen"] = "code"
         config.config_path().write_text(json.dumps(cfg))
@@ -187,37 +206,118 @@ class W3TheInstallationMustBeReal(_Gate):
             self.assertFalse(state_migrate._transaction_mark_is_mine())
 
 
-class AnAnnouncementThatDidNotReachARestartingGate(_Restart):
-    def test_the_guardian_relays_it_and_there_is_no_false_alarm(self):
+class _Born(_Restart):
+    """Cuándo arrancó cada proceso (lo que el gate ata a un pase): la orden de la prueba y, si hace falta, otros."""
+
+    def setUp(self):
+        super().setUp()
+        self.born = {CLI: 4242}
+        real = selfprotect._stat
+        p = mock.patch.object(selfprotect, "_stat",
+                              lambda pid: (1, self.born[pid]) if pid in self.born else real(pid))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def grant_sealed(self, action="config set channels.loosen"):
         self.sealed_once()
-        self.assertEqual(self.login("mperez", KEY, "configure", "config set channels.loosen"), "mperez")
-        token = accounts._GATE["grant"]
+        self.assertEqual(self.login("mperez", KEY, "configure", action), "mperez")
         self.k._persist_auth()                                                    # el pase, sellado por su huella
-        real = accounts._ask_gate
-        with mock.patch.object(accounts, "_ask_gate", lambda req, timeout=20.0:
-                               None if req.get("op") == "wrote" else real(req, timeout)):
-            config.save_config({**config.load_config(), "channels": {"loosen": "code"}})   # el gate no contesta
-        pending = json.loads((config.state_dir() / accounts.PENDING_FILE).read_text())
-        self.assertEqual(pending[0]["req"]["grant"], token)
-        self.restart()                                                            # el gate vuelve
-        self.watch()
-        with self.as_guardian():
-            self.assertEqual(accounts.relay_pending(), 1)                         # el guardián lo reenvía
+        return accounts._GATE["grant"]
+
+
+class Y5TheCommandRepeatsItsOwnAnnouncement(_Born):
+    def test_the_command_waits_for_the_gate_and_repeats_it_with_no_file_and_no_alarm(self):
+        token = self.grant_sealed()
+        self.assertNotIn(token, (config.state_dir() / accounts.GATE_STATE).read_text())   # nunca el pase
+        real, back = accounts._ask_gate, []
+
+        def ask(req, timeout=20.0):
+            if req.get("op") == "wrote" and not back:
+                return None                                                       # el gate se está reiniciando
+            return real(req, timeout)
+
+        def sleep(_s):
+            if not back:
+                back.append(True)
+                self.restart()                                                    # y vuelve
+        with mock.patch.object(accounts, "_ask_gate", ask), mock.patch.object(accounts, "_sleep", sleep), \
+                mock.patch.object(accounts, "ANNOUNCE_WAIT_S", 5.0), contextlib.redirect_stderr(io.StringIO()):
+            config.save_config({**config.load_config(), "channels": {"loosen": "code"}})
         self.assertEqual(self.k.files["config"].get("channels"), {"loosen": "code"})
+        self.watch()
         self.watch(after=START)
         self.assertEqual(self.stopped(), [])
-        self.assertFalse((config.state_dir() / accounts.PENDING_FILE).exists())
+        self.assertEqual([p.name for p in config.state_dir().iterdir() if "pending" in p.name], [])
 
-    def test_only_the_guardian_can_relay_it(self):
-        self.sealed_once()
-        self.assertEqual(self.login("mperez", KEY, "configure", "config set channels.loosen"), "mperez")
-        token = accounts._GATE["grant"]
-        self.k._persist_auth()
+    def test_a_gate_already_back_takes_it_from_the_same_command(self):
+        token = self.grant_sealed()
         self.restart()
-        self.pid = 7777
-        r = self.ask({"op": "wrote", "file": "config", "grant": token, "relay": True,
-                      "content": {**config.load_config(), "channels": {"loosen": "code"}}})
-        self.assertFalse(r.get("ok"))
+        accounts._see_gate()
+        accounts._GATE.update(grant=token, account="mperez")                     # la misma orden, con su pase
+        config.save_config({**config.load_config(), "channels": {"loosen": "code"}})
+        self.assertEqual(self.k.files["config"].get("channels"), {"loosen": "code"})
+        self.watch()
+        self.watch(after=START)
+        self.assertEqual(self.stopped(), [])
+
+    def test_only_the_same_process_can_use_the_pass_of_the_gate_before(self):
+        token = self.grant_sealed()
+        content = {**config.load_config(), "channels": {"loosen": "code"}}
+        config.config_path().write_text(json.dumps(content))
+        self.restart()
+        for pid, born in ((7777, 1), (CLI, 9999)):                                # otro proceso, o el pid reutilizado
+            with self.subTest(pid=pid, born=born):
+                saved, self.pid = dict(self.born), pid
+                self.born[pid] = born
+                r = self.ask({"op": "wrote", "file": "config", "grant": token, "relay": True, "content": content})
+                self.assertFalse(r.get("ok"))
+                self.born, self.pid = saved, CLI
+        r = self.ask({"op": "wrote", "file": "config", "grant": token, "relay": True, "content": content})
+        self.assertTrue(r.get("ok"))
+        self.assertEqual(self.k.files["config"].get("channels"), {"loosen": "code"})
+
+
+class Y2WhatChangedWhileStoppedIsToldAtStart(_Born):
+    def _loosen(self):
+        p = config.config_path()
+        good = p.read_text()
+        d = json.loads(good)
+        d["protect"] = {"enabled": False}
+        p.write_text(json.dumps(d))
+        return good
+
+    def test_without_a_pass_still_in_play_it_is_told_at_start_and_once(self):
+        self.sealed_once()
+        self._loosen()
+        self.restart()
+        self.assertEqual([e["file"] for e in self.stopped()], ["config"])
+        self.watch()
+        self.watch(after=START)
+        self.assertEqual(len(self.stopped()), 1)
+
+    def test_with_a_pass_still_in_play_it_waits_and_a_change_put_back_is_told_too(self):
+        self.grant_sealed()
+        good = self._loosen()
+        self.restart()
+        self.assertEqual(self.stopped(), [])                                      # su orden sigue viva: espera
+        self.watch()
+        config.config_path().write_text(good)                                    # devuelto, sin anuncio
+        self.watch(after=5)
+        told = self.stopped()
+        self.assertEqual([(e["file"], e.get("undone")) for e in told], [("config", True)])
+        self.watch(after=START)
+        self.watch(after=3600)
+        self.assertEqual(len(self.stopped()), 1)
+
+    def test_the_wait_counts_on_the_monotonic_clock(self):
+        self.grant_sealed()
+        self._loosen()
+        self.restart()
+        jump = time.time() + 86400                                                # la hora de pared salta un día
+        with mock.patch.object(selfprotect.time, "time", lambda: jump):
+            self.k.watch_files()
+            self.k.watch_files()
+        self.assertEqual(self.stopped(), [])
 
 
 class TheWitnessKnowsAboutWhatIsSealed(_Restart):
@@ -257,13 +357,15 @@ class TheWitnessKnowsAboutWhatIsSealed(_Restart):
                                           {"tpm": False, "sealed_start": None, "state": "key_lost"}), [])
 
 
-class W5TheStateGoneWhileTheGateWasStopped(_Restart):
-    """gate-auth.json borrado con el gate parado: un aviso crítico propio y, del disco, nada que afloje (con y sin TPM)."""
-
+class _FreshKeys(_Restart):
     def setUp(self):
         super().setUp()
         tpmseal._keys.clear()            # cada prueba, su máquina: la llave del estado se escribe en su directorio
         self.addCleanup(tpmseal._keys.clear)
+
+
+class W5TheStateGoneWhileTheGateWasStopped(_FreshKeys):
+    """gate-auth.json borrado con el gate parado: un aviso crítico propio y, del disco, nada que afloje (con y sin TPM)."""
 
     def _gone_and_changed(self, tpm=False, key_too=False):
         self.sealed_once(tpm=tpm)
@@ -299,18 +401,29 @@ class W5TheStateGoneWhileTheGateWasStopped(_Restart):
         self._nothing_loosening_was_taken()
 
     def test_accounts_and_the_mark_of_the_version_are_also_there_on_a_first_start(self):
-        """Una instalación desde el código (o una nueva antes de que el paquete lo dijera): las cuentas y la marca de la
-        versión, sin estado ni su llave. Es una primera vez, no un aviso."""
-        self.start()
-        sd = config.state_dir()
-        for name in (accounts.GATE_STATE, selfprotect.GATE_SEAL + ".tpmkey"):
-            os.unlink(sd / name)
-        (sd / state_migrate.MARK).write_text("0.1.2\n")
-        tpmseal._keys.clear()
+        """Las cuentas y la marca de la versión, sin estado, sin su llave y sin la anotación del registro: una
+        primera vez, no un aviso."""
+        (config.state_dir() / state_migrate.MARK).write_text("0.1.2\n")
         self.restart()
         self.assertEqual(self.k.auth_seal, "empty")
         self.assertEqual([e for e in self.k.events if e["action"] == "self_state_gone"], [])
         self.assertFalse(self.k.auth.get("prudent"))
+
+    def test_without_the_key_the_chained_log_says_it_was_sealed(self):
+        self.sealed_once()
+        sealed = [e for e in self.k.events if e["action"] == "self_state_sealed"]
+        self.assertEqual(len(sealed), 1)
+        gate.findings(sealed)                                                     # lo anota el guardián
+        self.assertTrue(selfprotect._chain_says_sealed())
+        gate.findings(sealed)                                                     # una vez
+        from arx.modules import logchain, response
+        self.assertEqual(len(logchain.records(response._incidents_path(), (selfprotect.STATE_SEALED_KIND,))), 1)
+        self.k._persist_auth()
+        self._gone_and_changed(key_too=True)
+        self.restart()
+        self.assertEqual(self.k.auth_seal, "gone")
+        self._nothing_loosening_was_taken()
+        self.assertEqual([e for e in self.k.events if e["action"] == "self_state_sealed"], [])   # ya anotado
 
     def test_with_the_tpm_and_its_sealed_key_it_is_forged(self):
         self._gone_and_changed(tpm=True)
@@ -339,46 +452,22 @@ class W5TheStateGoneWhileTheGateWasStopped(_Restart):
         self.assertEqual(self.k.auth_seal, "empty")
         self.assertEqual([e for e in self.k.events if e["action"] == "self_state_gone"], [])
 
-    def test_a_first_start_told_by_the_package_is_not_an_alarm_and_the_mark_is_spent(self):
-        self._gone_and_changed(tpm=True, key_too=True)                           # como un paquete puesto de nuevo
-        mark = config.state_dir() / selfprotect.FIRST_MARK
-        mark.write_text("0.1.2\n")
-        with mock.patch.object(tpmseal, "available", lambda: True), \
-                mock.patch.object(tpmseal, "_state_key", lambda name, create: (None, "plain")), \
-                mock.patch.object(tpmseal, "_nv_seen", lambda: 7):
-            self.restart(tpm=True)
-        self.assertEqual(self.k.auth_seal, "empty")
-        self.assertEqual([e for e in self.k.events if e["action"] == "self_state_gone"], [])
-        self.assertFalse(mark.exists())                                           # ya hay estado: la próxima, desapareció
-        tpmseal._keys.clear()
-        self.k._persist_auth()                                                    # (sin el doble del TPM: con su llave)
-        os.unlink(config.state_dir() / accounts.GATE_STATE)
+    def test_a_mark_planted_by_hand_decides_nothing(self):
+        self._gone_and_changed()
+        (config.state_dir() / ".gate-first").write_text("0.1.2\n")
         self.restart()
         self.assertEqual(self.k.auth_seal, "gone")
+        self._nothing_loosening_was_taken()
 
-    def test_the_package_leaves_the_mark_only_without_the_state_and_its_key(self):
-        mark = config.state_dir() / state_migrate.FIRST_MARK
-        state_migrate.note_first_start()
-        self.assertTrue(mark.exists())
-        mark.unlink()
-        self.sealed_once()
-        state_migrate.note_first_start()
-        self.assertFalse(mark.exists())
-        with mock.patch.object(state_migrate, "in_package_transaction", lambda: False):
-            os.unlink(config.state_dir() / accounts.GATE_STATE)
-            os.unlink(config.state_dir() / (selfprotect.GATE_SEAL + ".tpmkey"))
-            self.assertEqual(state_migrate.command(), 1)                          # fuera de la instalación, no
-        self.assertFalse(mark.exists())
-        self.assertEqual(state_migrate.FIRST_MARK, selfprotect.FIRST_MARK)
-
-    def test_a_new_install_is_told_without_creating_the_configuration(self):
-        conf = os.path.join(self.tmp, "sin-configurar")
-        with mock.patch.dict(os.environ, {"ARX_CONFIG_DIR": conf}), \
-                mock.patch.object(state_migrate, "in_package_transaction", lambda: True), \
-                mock.patch.object(state_migrate, "run", lambda out=None: self.fail("nada que pasar")):
-            self.assertEqual(state_migrate.command(), 0)
-        self.assertTrue((config.state_dir() / state_migrate.FIRST_MARK).exists())
-        self.assertFalse(os.path.exists(conf))
+    def test_with_the_tpm_it_is_asked_first(self):
+        self._gone_and_changed(key_too=True)
+        (config.state_dir() / ".gate-first").write_text("0.1.2\n")
+        asked = []
+        with mock.patch.object(tpmseal, "state_missing", lambda name: asked.append(name) or "forged"):
+            self.restart()
+        self.assertEqual(set(asked), {selfprotect.GATE_SEAL})                    # antes que nada
+        self.assertEqual(self.k.auth_seal, "forged")
+        self._nothing_loosening_was_taken()
 
     def test_what_only_hardens_is_kept(self):
         self.sealed_once()
@@ -391,6 +480,87 @@ class W5TheStateGoneWhileTheGateWasStopped(_Restart):
         self.assertEqual(self.k.files["config"]["modules"]["guard"], "enforce")
         self.assertNotIn("loosen", self.k.files["config"].get("channels") or {})
         self.assertFalse(self.ask({"op": "attest", "file": "config"})["same"])
+
+
+class Y3APermitUsedWithoutAnotherVersion(_Program):
+    def test_the_same_program_installed_the_mark_is_not_taken_and_it_is_told(self):
+        self.sealed_once()
+        self.k.permits["downgrade"] = {"what": "downgrade", "to": "0.1.1.1", "by": "mperez",
+                                       "until": time.time() + 600, "used_at": None, "gate": True}
+        self.ask({"op": "permit_check", "what": "downgrade", "to": "0.1.1.1"})   # la consulta; nadie baja
+        self.assertIn("reseal", json.loads((config.state_dir() / accounts.GATE_STATE).read_text()))
+        p = config.config_path()
+        d = json.loads(p.read_text())
+        d["protect"] = {"enabled": False}
+        p.write_text(json.dumps(d))
+        month = time.time() + 30 * 86400
+        with mock.patch.object(selfprotect.time, "time", lambda: month):
+            self.restart()
+        self.assertIs(self.k.files["config"]["protect"]["enabled"], True)        # se compara, como siempre
+        self.assertEqual([e["action"] for e in self.k.events if e["action"] == "self_reseal_unused"],
+                         ["self_reseal_unused"])
+        self.assertEqual([e["file"] for e in self.stopped()], ["config"])
+        self.assertNotIn("reseal", json.loads((config.state_dir() / accounts.GATE_STATE).read_text()))
+        f = selfprotect.findings([e for e in self.k.events if e["action"] == "self_reseal_unused"])
+        self.assertEqual([x["sev"] for x in f], ["med"])
+
+    def test_without_knowing_the_program_the_mark_is_not_taken(self):
+        self.prog = None
+        self.sealed_once()
+        self.k.permits["remove"] = {"what": "remove", "to": None, "by": "mperez", "until": time.time() + 600,
+                                    "used_at": None, "gate": True}
+        self.ask({"op": "permit_check", "what": "remove"})
+        with mock.patch.object(selfprotect, "_program_id", lambda: None):
+            self.assertFalse(selfprotect._reseal_valid({"what": "remove", "program": None}))
+
+
+class Y4WithoutAReferenceTheAccountsKeepTheirCredentials(_FreshKeys):
+    NEW = "una frase que puso otro, larga"
+
+    def _gone(self):
+        self.sealed_once()
+        os.unlink(config.state_dir() / accounts.GATE_STATE)
+
+    def test_an_account_whose_key_changed_is_not_taken(self):
+        self._gone()
+        d = json.loads(accounts._path().read_text())
+        d["accounts"]["mperez"]["pw"] = accounts.hash_pw(self.NEW)
+        accounts._path().write_text(json.dumps(d))
+        self.restart()
+        self.assertEqual(self.k.auth_seal, "gone")
+        self.assertNotIn("mperez", self.k.accts["accounts"])
+        self.assertIn("luis", self.k.accts["accounts"])
+        self.assertEqual([e["what"] for e in self.k.events if e.get("file") == "accounts"], [["mperez"]])
+        self.now += 60
+        self.assertIsNone(self.login("mperez", self.NEW, "accounts", "account key add"))
+
+    def test_nor_one_whose_keys_or_seed_changed(self):
+        summary = config._account_summary({"accounts": {"x": {"pw": {"h": 1}, "keys": [{"blob": "AAAA"}],
+                                                              "seed": {"h": 2}}}})["x"]
+        self.assertTrue(summary["keys"] and summary["seed"])
+        for field, value in (("keys", [{"id": "k1", "blob": "QUFBQQ==", "pin": False}]), ("seed", {"hash": "otra"})):
+            with self.subTest(field=field):
+                self._gone()
+                d = json.loads(accounts._path().read_text())
+                d["accounts"]["luis"][field] = value
+                accounts._path().write_text(json.dumps(d))
+                self.restart()
+                self.assertNotIn("luis", self.k.accts["accounts"])
+                d["accounts"]["luis"].pop(field, None)
+                accounts._path().write_text(json.dumps(d))
+
+    def test_without_the_summary_and_with_the_tpm_none_is_taken(self):
+        self._gone()
+        os.unlink(config.state_dir() / config.ACCOUNTS_SUMMARY)
+        with mock.patch.object(tpmseal, "available", lambda: True), \
+                mock.patch.object(tpmseal, "_state_key", lambda name, create: (b"k" * 32, "tpm2")), \
+                mock.patch.object(tpmseal, "_nv_seen", lambda: 3):
+            self.restart(tpm=True)
+        self.assertEqual(self.k.auth_seal, "forged")
+        self.assertEqual(self.k.accts["accounts"], {})
+        self.assertIsNotNone(self.k.accts_unknown)
+        f = selfprotect.findings([e for e in self.k.events if e.get("file") == "accounts"])
+        self.assertEqual([x["sev"] for x in f], ["crit"])
 
 
 if __name__ == "__main__":

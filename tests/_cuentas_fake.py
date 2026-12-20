@@ -123,6 +123,8 @@ class _Gate(unittest.TestCase):
                   mock.patch.object(accounts, "_notify", lambda text: self.sent.append(text)),
                   mock.patch.object(accounts, "_now", lambda: self.now),
                   mock.patch.object(selfprotect, "ask_gate", self.ask),
+                  # un gate que no contesta aquí es uno parado por la prueba: la orden no espera a que vuelva
+                  mock.patch.object(accounts, "ANNOUNCE_WAIT_S", 0.0),
                   mock.patch.object(selfprotect, "_procs_of",
                                     lambda unit, root=None: [GUARD] if unit == "arx.service" else [GATE]),
                   mock.patch.dict(os.environ, {"SSH_AUTH_SOCK": ""})):
@@ -174,7 +176,7 @@ class _Gate(unittest.TestCase):
 
     def watch(self, after=0.0):
         """Un repaso del gate, `after` segundos más tarde."""
-        self.k.watch_files(time.time() + after)
+        self.k.watch_files(time.monotonic() + after)
 
     def tampered(self):
         return [e for e in self.k.events if e["action"] == "self_state_tampered"]

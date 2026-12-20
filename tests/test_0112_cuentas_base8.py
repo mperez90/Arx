@@ -168,8 +168,9 @@ class ChangedWhileTheGateWasStopped(_Restart):
         self.restart(tpm=True)
         self.assertEqual(self.k.files["config"], good)
         self.assertFalse(self.ask({"op": "attest", "file": "config"})["same"])
+        told = [e for e in self.k.events if e["action"] == "self_state_tampered" and e.get("while_stopped")]
+        self.assertEqual([e["file"] for e in told], ["config"])                    # ya al arrancar: no hay anuncio pendiente
         self.watch()
-        self.assertFalse([e for e in self.k.events if e.get("while_stopped")])     # espera al anuncio que no llegó
         self.watch(after=START)
         told = [e for e in self.k.events if e["action"] == "self_state_tampered" and e.get("while_stopped")]
         self.assertEqual([e["file"] for e in told], ["config"])

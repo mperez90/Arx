@@ -3,8 +3,10 @@
 # mano a UTF-16 con una clave repetida y accounts.json con la marca BOM y una clave repetida (y su copia .bak con otra);
 # después, el paquete nuevo. Con DOWN (el paquete publicado de una versión anterior): bajar a ella con el permiso de la
 # cuenta, cambiar allí la configuración y la clave, y volver; el gate nuevo toma lo de esa versión sin avisos ni bloqueo.
-# Al final, con la autoprotección puesta: apagada a mano con el gate parado, el gate arranca con ella puesta y lo avisa;
-# y con su estado borrado con el gate parado, lo avisa en crítico y no toma lo que afloja. Lo llama
+# Una orden cuyo anuncio no llega porque el gate se reinicia lo repite ella misma. Al final, con la autoprotección
+# puesta: apagada a mano con el gate parado, el gate arranca con ella puesta y lo avisa; con su estado borrado con el
+# gate parado (también con una marca de «primera vez» puesta a mano), lo avisa en crítico y no toma lo que afloja; y un
+# permiso de bajar consultado sin bajar no hace que el arranque siguiente tome el disco. Lo llama
 # lab/migrate-upgrade-lab.sh.
 #   upgrade.sh deb|rpm OLD NEW [DOWN]
 set -u
@@ -12,6 +14,7 @@ KIND=$1; OLD=$2; NEW=$3; DOWN=${4:-}
 ACCT=labadmin
 KEY="una clave larga del laboratorio"
 NEWKEY="otra clave larga del laboratorio, la de la otra versión"
+CURKEY=$KEY
 PASS=0; FAIL=0
 ok() { echo "  ✓ $1"; PASS=$((PASS + 1)); }
 bad() { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
@@ -161,7 +164,7 @@ if [ -n "$DOWN" ]; then
     check "allí, la configuración cambiada con la cuenta" grep -q '"assisted"' /etc/arx/config.json
     c=$(fresh)
     R=$(printf '%s\n%s\n%s\n%s\n' "$KEY" "$c" "$NEWKEY" "$NEWKEY" | ARX_LANG=en ARX_ACCOUNT="$ACCT" arx account passwd 2>&1)
-    check "allí, la clave de la cuenta cambiada" grep -q "✓" <<<"$R"
+    check "allí, la clave de la cuenta cambiada" grep -q "✓" <<<"$R" && CURKEY=$NEWKEY
     BEFORE_UP=$(stopped_alerts)
     install_pkg "$NEW" >/tmp/arxlab-mig-up.log 2>&1
     check "de vuelta al paquete nuevo" test "$?" = 0
@@ -173,6 +176,33 @@ if [ -n "$DOWN" ]; then
     check "la configuración de la otra versión sigue en el disco" grep -q '"assisted"' /etc/arx/config.json
     check "sin aviso de «cambiado con el gate parado»" test "$(stopped_alerts)" = "$BEFORE_UP"
 fi
+
+echo "▸ una orden cuyo anuncio no llega porque el gate se reinicia: lo repite ella misma (Y5)"
+BEFORE_Y5=$(stopped_alerts)
+c=$(fresh)
+ARX_LANG=en "$PY" - "$ACCT" "$CURKEY" "$c" >/tmp/arxlab-y5.log 2>&1 <<'PYY5'
+import os, subprocess, sys, time
+sys.path.insert(0, "/usr/lib/arx/arx.pyz")
+from arx import accounts, config
+name, key, code = sys.argv[1:4]
+who = accounts.authorize("configure", "config set autonomy.decide_after_s", ask=lambda p: code,
+                         ask_secret=lambda p: key, name=name)
+assert who == name, who
+subprocess.Popen(["bash", "-c", "systemctl stop arx-gate; sleep 4; systemctl start arx-gate"])
+time.sleep(1.5)                                   # el gate, parado: el anuncio no tiene respuesta
+cfg = config.load_config()
+cfg.setdefault("autonomy", {})["decide_after_s"] = 77
+config.save_config(cfg)
+print("guardado")
+PYY5
+sed 's/^/    | /' /tmp/arxlab-y5.log | tail -4
+check "la orden escribió con su pase" grep -q "guardado" /tmp/arxlab-y5.log
+check "esperó al gate para repetir su anuncio" grep -q "waiting for it to take this change" /tmp/arxlab-y5.log
+check "arx-gate vuelve" waitfor 30 systemctl is-active --quiet arx-gate
+check "el gate nuevo lo tomó de esa orden (avala el disco)" waitfor 30 attest_same True
+check "sin fichero intermedio" bash -c "! ls /var/lib/arx/announce-pending.json >/dev/null 2>&1"
+sleep 100
+check "sin aviso de «cambiado con el gate parado»" test "$(stopped_alerts)" = "$BEFORE_Y5"
 
 echo "▸ la autoprotección puesta"
 arx protect on >/dev/null 2>&1
@@ -224,6 +254,29 @@ if [ "$KERNEL" = 1 ]; then
 else
     check "sigue con la autoprotección puesta" waitfor 20 gate_q "not str(r.get('why') or '').startswith('off')"
 fi
+
+# con TPM (ARX_MIG_TPM=1: uno simulado con swtpm), un estado que falta en una máquina que ya selló es «forged»
+GONE=gone; gate_q "(r.get('auth') or {}).get('tpm') or (r.get('auth') or {}).get('state') == 'forged'" && GONE=forged
+gate_state() { gate_q "(r.get('auth') or {}).get('state') == '$1'"; }
+echo "▸ el estado borrado con el gate parado y una marca de «primera vez» puesta a mano (Y1)"
+systemctl stop arx-gate
+rm -f /var/lib/arx/gate-auth.json
+printf '0.1.2\n' > /var/lib/arx/.gate-first
+systemctl start arx-gate
+check "arx-gate arranca" waitfor 30 systemctl is-active --quiet arx-gate
+check "la marca no decide nada: el estado es «$GONE»" waitfor 30 gate_state "$GONE"
+check "y sigue sin avalar la autoprotección apagada en el disco" attest_same False
+rm -f /var/lib/arx/.gate-first
+
+echo "▸ el permiso de bajar consultado sin bajar, y un reinicio (Y3)"
+R=$(acct "$CURKEY" authorize-upgrade --to 0.1.1.1)
+check "el permiso, con la cuenta" grep -q "allowed going back to Arx" <<<"$R"
+arx authorize-upgrade --check upgrade --to 0.1.1.1 >/dev/null 2>&1   # lo que pregunta el gancho de dpkg; nadie baja
+systemctl restart arx-gate
+check "arx-gate vuelve" waitfor 30 systemctl is-active --quiet arx-gate
+check "el arranque no toma el disco: sigue sin avalar la autoprotección apagada" waitfor 20 attest_same False
+check "y lo dice («el Arx instalado es el mismo»)" waitfor 120 \
+    grep -q "the installed Arx is the same one" /var/lib/arx/incidents.jsonl
 remove_arx
 echo "migrate-upgrade ($KIND): $PASS bien, $FAIL mal"
 [ "$FAIL" = 0 ]

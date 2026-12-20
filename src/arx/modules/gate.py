@@ -3101,6 +3101,13 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                 f = kshield.root_unexplained_finding(e)
                 groups[(f["fp_key"],)] = f
             continue
+        if action == "self_state_sealed":   # W5: el primer sellado del estado del gate, al registro encadenado
+            from arx.modules import response, selfprotect
+            if not selfprotect._chain_says_sealed():
+                response.record({"kind": selfprotect.STATE_SEALED_KIND, "sev": "info",
+                                 "fp_key": selfprotect.STATE_SEALED_KIND,
+                                 "detail": tr("Arx's gate sealed its state on this server")})
+            continue
         if str(action or "").startswith("self_"):   # B4: lo que negó la autoprotección, y las ventanas de tu palabra
             from arx.modules import selfprotect
             for f in selfprotect.findings([e]):

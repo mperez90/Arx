@@ -339,8 +339,14 @@ def _account_summary(d) -> dict:
         if not isinstance(a, dict):
             continue
         pw = a.get("pw")
+        keys = sorted(k.get("blob") for k in (a.get("keys") or []) if isinstance(k, dict) and isinstance(k.get("blob"), str))
+        seed = a.get("seed")
         out[str(name)] = {"role": a.get("role"), "status": a.get("status"), "perms": sorted(a.get("perms") or []),
-                          "key": hashlib.sha256(json.dumps(pw).encode()).hexdigest()[:12] if pw else None}
+                          "key": hashlib.sha256(json.dumps(pw).encode()).hexdigest()[:12] if pw else None,
+                          # Y4: también la huella de sus llaves y de su semilla (sin ellas)
+                          "keys": hashlib.sha256(json.dumps(keys).encode()).hexdigest()[:12] if keys else None,
+                          "seed": hashlib.sha256(json.dumps(seed, sort_keys=True).encode()).hexdigest()[:12]
+                          if seed else None}
     return out
 
 

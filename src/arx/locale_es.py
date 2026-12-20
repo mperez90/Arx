@@ -7312,6 +7312,22 @@ ES = {
     "the gate was stopped":
         "su gate se reinició y encontró un estado sellado distinto del que tenía: puede haberse cambiado con el gate "
         "parado",
+    "{file} was changed while Arx's gate was not running and then put back as it last vouched for, with no Arx account "
+    "behind it: what read it in the meantime saw the change":
+        "{file} se cambió con el gate de Arx parado y después se devolvió a lo último que avaló, sin una cuenta de Arx "
+        "detrás: lo que lo leyó mientras tanto vio el cambio",
+    "the gate state and the accounts summary are both missing: self-protection takes none of the accounts on disk, it "
+    "has nothing to compare them with":
+        "faltan el estado del gate y el resumen de las cuentas: la autoprotección no toma ninguna de las cuentas del "
+        "disco, no tiene con qué compararlas",
+    "the permit to go back to another version or to remove Arx was used, but the installed Arx is the same one: "
+    "self-protection compares with what it sealed, as always":
+        "se usó el permiso de volver a otra versión o de quitar Arx, pero el Arx instalado es el mismo: la "
+        "autoprotección compara con lo que selló, como siempre",
+    "Arx's gate is restarting: waiting for it to take this change…":
+        "el gate de Arx se está reiniciando: esperando a que tome este cambio…",
+    "Arx's gate sealed its state on this server":
+        "el gate de Arx selló su estado en este servidor",
     "its gate was restarted without the sealed state it had: someone with root may have deleted it while the gate was "
     "stopped":
         "su gate se reinició sin el estado sellado que tenía: alguien con root puede haberlo borrado con el gate parado",

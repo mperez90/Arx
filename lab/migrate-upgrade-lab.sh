@@ -6,7 +6,7 @@
 # el paquete nuevo. Pasa si la actualización dice que los pasó, los tres quedan en forma estricta diciendo lo mismo, los
 # originales se guardan aparte, nada se aparta como dañado y arx y arx-gate arrancan con las cuentas. En el .deb, además,
 # la bajada con permiso al paquete publicado de ARX_MIG_DOWN (0.1.1.1), un cambio allí y la vuelta; y en los dos, la
-# autoprotección apagada a mano con el gate parado.
+# autoprotección apagada a mano con el gate parado. ARX_MIG_TPM=1: con un TPM simulado (swtpm).
 # Las VMs se crean si no están y se borran al terminar (ARX_LAB_KEEP=1 para dejarlas).
 #   bash lab/migrate-upgrade-lab.sh            ARX_MIG_ONLY=deb bash lab/migrate-upgrade-lab.sh
 set -uo pipefail
@@ -38,6 +38,16 @@ for spec in "${VMS[@]}"; do
     else
         vb "dnf -y -q install rpm-build nftables audit python3 >/dev/null 2>&1; systemctl enable --now auditd \
             >/dev/null 2>&1; true"
+    fi
+    if [ "${ARX_MIG_TPM:-0}" = 1 ]; then
+        # un TPM simulado (swtpm, por el proxy vTPM del núcleo): /dev/tpm0 y /dev/tpmrm0 como los de un TPM de verdad
+        vb "command -v swtpm >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq \
+                swtpm swtpm-tools >/dev/null 2>&1; true"
+        vb "test -e /dev/tpmrm0 || { modprobe tpm_vtpm_proxy && mkdir -p /var/lib/arxlab-swtpm \
+                && swtpm chardev --vtpm-proxy --tpm2 --tpmstate dir=/var/lib/arxlab-swtpm --daemon >/dev/null 2>&1; }
+            for _ in 1 2 3 4 5; do test -e /dev/tpmrm0 && break; sleep 1; done; test -e /dev/tpmrm0" \
+            || { echo "  ✗ sin TPM simulado"; RC=1; continue; }
+        echo "  TPM simulado: /dev/tpmrm0"
     fi
     vb "rm -rf /tmp/arxold /tmp/arxnew /var/tmp/arxlab-mig; mkdir -p /tmp/arxold /tmp/arxnew /var/tmp/arxlab-mig"
     git archive "$FROM" src packaging | limactl shell "$VM" sudo tar xf - -C /tmp/arxold

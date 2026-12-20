@@ -34,6 +34,7 @@ import json
 import os
 import re
 import secrets
+import sys
 import time
 import unicodedata
 
@@ -1529,8 +1530,10 @@ def announce(file: str, targets=None, sha256=None) -> dict | None:
         if sha256 is not None:
             req["sha256"] = sha256
     r = _ask_gate(req, timeout=10.0)
-    if r is None and "content" in req and req.get("grant") and not config.in_service():
-        _keep_pending(req)   # el gate no contestó (se reiniciaba): el guardián lo reenvía cuando vuelva (relay_pending)
+    if r is None and req.get("grant") and not config.in_service():
+        r = _announce_again(req)   # el gate no contestó (se reiniciaba): esta orden se lo repite en cuanto vuelva
+    elif r is not None and r.get("why") == "grant" and req.get("grant") and not config.in_service():
+        r = _ask_gate({**req, "relay": True}, timeout=10.0)   # ya volvió: su pase es del gate de antes (Y5)
     if config.in_service():
         for wait in ANNOUNCE_RETRY_S:
             if r is None or r.get("ok") or r.get("why") != "grant":
@@ -1543,49 +1546,25 @@ def announce(file: str, targets=None, sha256=None) -> dict | None:
     return r
 
 
-PENDING_FILE = "announce-pending.json"
-PENDING_MAX = 16
-PENDING_TTL_S = 300.0
+ANNOUNCE_WAIT_S = 60.0     # lo que una orden espera a que vuelva un gate que se reiniciaba, para repetirle su anuncio
+_sleep = time.sleep
 
 
-def _keep_pending(req: dict) -> None:
-    """Un anuncio con su pase que el gate no contestó: se guarda para que el guardián se lo reenvíe al volver."""
-    try:
-        path = config.state_dir() / PENDING_FILE
-        items = config.read_json(path, [])
-        items = [x for x in (items if isinstance(items, list) else []) if isinstance(x, dict)]
-        items.append({"at": _now(), "req": {k: req[k] for k in ("op", "file", "grant", "targets", "content") if k in req}})
-        config.write_json(path, items[-PENDING_MAX:])
-    except (OSError, TypeError, ValueError):
-        pass
-
-
-def relay_pending() -> int:
-    """En el guardián, en cada barrido: los anuncios que no llegaron porque el gate se reiniciaba, reenviados con el
-    pase de la orden (el gate los acepta solo del guardián y mientras el pase no caduque). Devuelve cuántos se
-    entregaron."""
-    path = config.state_dir() / PENDING_FILE
-    if not path.exists():
-        return 0
-    items = config.read_json(path, [])
-    items = [x for x in (items if isinstance(items, list) else []) if isinstance(x, dict)]
-    keep, done = [], 0
-    for x in items:
-        if not 0 <= _now() - float(x.get("at") or 0) <= PENDING_TTL_S or not isinstance(x.get("req"), dict):
-            continue
-        r = _ask_gate({**x["req"], "relay": True}, timeout=10.0)
-        if r is None:
-            keep.append(x)       # el gate aún no contesta: en el barrido siguiente
-        else:
-            done += 1
-    try:
-        if keep:
-            config.write_json(path, keep)
-        else:
-            path.unlink()
-    except OSError:
-        pass
-    return done
+def _announce_again(req: dict) -> dict | None:
+    """Y5: el gate no contestó al anuncio (se estaba reiniciando). La propia orden, que tiene el pase en memoria, espera
+    a que vuelva y se lo repite: el gate nuevo acepta un pase del anterior solo de este mismo proceso (pid y arranque
+    que dejó sellados con la huella del pase). Sin fichero intermedio."""
+    until = time.monotonic() + ANNOUNCE_WAIT_S
+    told = False
+    while time.monotonic() < until:
+        if not told:
+            print(tr("Arx's gate is restarting: waiting for it to take this change…"), file=sys.stderr, flush=True)
+            told = True
+        _sleep(1.0)
+        r = _ask_gate({**req, "relay": True}, timeout=10.0)
+        if r is not None:
+            return r
+    return None
 
 
 _ATTEST: dict = {}

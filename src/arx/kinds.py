@@ -381,6 +381,7 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "decided_alone", "detector_failed", "detector_recovered", "disk_full", "disk_low", "disk_recovered",
     "evidence_hash_only", "evidence_moved", "evidence_neutralized", "evidence_not_neutralized",
     "evidence_overmount_lost", "export_added", "export_gap", "export_removed", "gate_reseal_prepared",
+    "gate_state_sealed",
     "guard_restart_hung", "hold_area_stop_slow", "hold_ended", "hold_ended_origin_gone", "hold_ended_orphan",
     "hold_reapplied", "identity_refused", "identity_unlocked", "incident", "intel_key_rejected", "intel_off",
     "intel_report_off", "intel_report_on", "intel_reported", "intrusion_brake", "landlock_followed",
