@@ -5,7 +5,6 @@ import contextlib
 import glob
 import os
 import re
-import shutil
 import signal
 import subprocess
 import time
@@ -111,7 +110,7 @@ def _sweep_ufw() -> list[dict]:
     """Las reglas de ufw con el comentario «arx» que ningún bloqueo nombra. Revisión N8: se borran por su
     especificación CON el comentario (nunca por número, que se corre, ni sin comentario, que podría ser la del
     administrador), releyendo los registros justo antes."""
-    if not shutil.which("ufw"):
+    if not runcmd.tool("ufw"):
         return []
     try:
         listing = runcmd.run(["ufw", "status", "numbered"], capture_output=True, text=True, timeout=15).stdout or ""
@@ -328,7 +327,7 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
                          user=user, uid=uid)
     if user in policy._out_of_bounds(config.load_config()):
         return False, tr("account '{user}' marked out-of-bounds: not locked", user=user)
-    if not shutil.which("usermod"):
+    if not runcmd.tool("usermod"):
         return False, tr("no usermod on this host: no safe account-lock executor")
     state = _shadow_state(user)
     prior = next((b for b in blocking._load_blocks() if blocking._is_account_lock(b) and b["revert"].get("user") == user), None)
@@ -355,7 +354,7 @@ def _lock_account(user: str, finding: dict, allow_uid0: bool = False) -> tuple[b
         return False, tr("could not write the record of the account lock to disk (disk full?): '{user}' was NOT "
                          "locked, so it can never stay locked without Arx knowing how to open it", user=user)
     argv = ["usermod", "-L", *(["-e", "1"] if not system or keys else []), user]
-    actuators.note_own_write(shutil.which("usermod") or "usermod")
+    actuators.note_own_write(runcmd.tool("usermod") or "usermod")
     try:
         r = runcmd.run(argv, capture_output=True, text=True, timeout=15)
     except subprocess.TimeoutExpired:
@@ -395,7 +394,7 @@ _SMB_FLAGS = re.compile(r"^Account Flags:\s*\[([A-Z ]*)\]", re.M)
 
 def _samba_flags(user: str) -> str | None:
     """Las banderas de la cuenta en la base de Samba, o None si Samba no la tiene (o no hay Samba)."""
-    if not shutil.which("pdbedit"):
+    if not runcmd.tool("pdbedit"):
         return None
     try:
         r = runcmd.run(["pdbedit", "-L", "-v", "-u", user], capture_output=True, text=True, timeout=15)
@@ -408,7 +407,7 @@ def _samba_flags(user: str) -> str | None:
 def _samba_disable(user: str) -> bool:
     """Deshabilita la cuenta en Samba si la tiene y estaba habilitada. True si Arx la deshabilitó (para devolverla)."""
     flags = _samba_flags(user)
-    if flags is None or "D" in flags or not shutil.which("smbpasswd"):
+    if flags is None or "D" in flags or not runcmd.tool("smbpasswd"):
         return False
     try:
         r = runcmd.run(["smbpasswd", "-d", user], capture_output=True, text=True, timeout=15)
@@ -418,7 +417,7 @@ def _samba_disable(user: str) -> bool:
 
 
 def _samba_enable(user: str) -> bool:
-    if not shutil.which("smbpasswd"):
+    if not runcmd.tool("smbpasswd"):
         return False
     try:
         return runcmd.run(["smbpasswd", "-e", user], capture_output=True, text=True, timeout=15).returncode == 0

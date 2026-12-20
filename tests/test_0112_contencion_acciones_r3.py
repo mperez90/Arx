@@ -20,6 +20,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import runcmd  # noqa: E402
 from arx import config  # noqa: E402
 from arx.modules import procsig, response  # noqa: E402
 
@@ -221,7 +222,7 @@ class RootPersistence(Isolated):
         class R:
             stdout = "loaded\n"
         with mock.patch.object(response, "_SYSTEMD_UNIT_DIRS", (unitdir + "/",)), \
-                mock.patch.object(response.shutil, "which", lambda n: "/bin/" + n), \
+                mock.patch.object(runcmd, "tool", lambda n: "/bin/" + n), \
                 mock.patch.object(response.subprocess, "run", lambda *a, **k: R()):
             self.assertEqual(response._check_removed(p), "loaded")
         self.assertEqual(response._check_removed(os.path.join(self.d, "nada")), "gone")
@@ -391,7 +392,7 @@ class HoldAreaBySystemd(Isolated):
         with mock.patch.object(response, "CGROUP_FS", cg), \
                 mock.patch.object(response, "_is_linux_root", lambda: True), \
                 mock.patch.object(response.os, "geteuid", lambda: 0, create=True), \
-                mock.patch.object(response.shutil, "which", lambda n: "/bin/" + n), \
+                mock.patch.object(runcmd, "tool", lambda n: "/bin/" + n), \
                 mock.patch.object(response.os.path, "isdir", lambda p: True), \
                 mock.patch.object(response, "_cgroup_of", lambda pid: "init.scope"):
             self.assertFalse(response._can_freeze())                   # cgroup v2 sin cgroup.freeze (Linux < 5.2)

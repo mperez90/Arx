@@ -4,7 +4,6 @@ from __future__ import annotations
 import os
 import re
 import secrets
-import shutil
 import signal
 import subprocess
 import time
@@ -111,7 +110,7 @@ _ORIGIN_RE = re.compile(r"[A-Za-z0-9@_.:\\-]{1,200}(?:/[A-Za-z0-9@_.:\\-]{1,200}
 def _can_freeze() -> bool:
     """Linux + root + systemd + cgroup v2 con congelador (cgroup.freeze llegó en Linux 5.2: con un 4.18 de cgroup v2 se
     creaba la zona para nada; tercera ronda, O-N5)."""
-    if not (_base._is_linux_root() and hasattr(os, "geteuid") and os.geteuid() == 0 and bool(shutil.which("busctl"))
+    if not (_base._is_linux_root() and hasattr(os, "geteuid") and os.geteuid() == 0 and bool(runcmd.tool("busctl"))
             and os.path.isdir("/run/systemd/system") and os.path.exists(f"{CGROUP_FS}/cgroup.controllers")):
         return False
     own = confinement._cgroup_of(os.getpid()) or "init.scope"
@@ -170,7 +169,7 @@ def _hold_area() -> str | None:
             return path
     except OSError:
         pass
-    sleep = shutil.which("sleep")
+    sleep = runcmd.tool("sleep")
     if not sleep:
         return None
     sigs = [str(int(s)) for s in sorted(signal.valid_signals()) if 0 < int(s) < 65]

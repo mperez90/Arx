@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+from arx import runcmd  # noqa: E402
 
 NOW = datetime(2026, 11, 16, 12, 0, 0, tzinfo=timezone.utc)
 BOOT = NOW.timestamp() - 100000.0
@@ -58,6 +59,10 @@ class Host(unittest.TestCase):
         i18n.set_lang("en")  # los textos se comprueban en inglés; la traducción la cubre la prueba del catálogo
         self.addCleanup(i18n.set_lang, "es")
         self.cmds: list = []
+        self.outside: list = []
+        self.untrusted: list = []
+        self.writers: list = []
+        self.mine: list = []     # B1 (rev-sudopath3): quién puede escribir el intérprete o el paquete de Arx (pip)
         self.answers = {  # argv (como texto) → (código, salida); lo que no está contesta «no existe»
             "systemctl show arx -p ActiveState -p SubState -p NRestarts -p ActiveEnterTimestampMonotonic":
                 (0, "ActiveState=active\nSubState=running\nNRestarts=0\nActiveEnterTimestampMonotonic=90000000000\n"),
@@ -124,7 +129,7 @@ class Host(unittest.TestCase):
                 (doctor, "_systemd", lambda: True), (doctor, "_is_root", lambda: self.root[0]),
                 (doctor, "REVIVE_TIMER", self.timer), (doctor, "CGROUP2_MARK", self.log),
                 (doctor, "_dpkg_busy", lambda: self.dpkg_busy[0]),
-                (doctor.shutil, "which", lambda c: self.which.get(c)),
+                (runcmd, "tool", lambda c: self.which.get(c)),
                 (doctor.shutil, "disk_usage", lambda p: type("U", (), {"free": self.free[0]})()),
                 (doctor.platform, "release", lambda: "6.8.0-test"),
                 (guard, "watch_status", lambda: self.watch), (guard, "mode_seen", lambda: True),
@@ -139,6 +144,13 @@ class Host(unittest.TestCase):
                 (fusefence, "conf_allows_other", lambda paths=None: None), (fusefence, "untrusted_mounts", lambda: ()),
                 # 0.1.2: el vigía del DNS desde el arranque, instalado y escuchando desde antes de la red
                 (doctor, "_dns_watch_units", lambda: tuple(self.dns_units)),
+                # ni los programas que el host que corre las pruebas tiene en /usr/local (docker en macOS)
+                (doctor, "outside_tools", lambda: list(self.outside)),
+                # ni sus ficheros de entorno ni quién escribe en su /usr/local (en macOS, el usuario: Homebrew)
+                (runcmd, "untrusted_env_files", lambda: list(self.untrusted)),
+                (runcmd, "usr_local_writers", lambda: list(self.writers)),
+                # ni quién puede escribir el árbol del que corren las pruebas (no es de root)
+                (service, "install_writers", lambda: list(self.mine)),
                 (dnsearly, "store", lambda force=False: self.dns)]:
             p = mock.patch.object(obj, name, value)
             p.start()
@@ -997,6 +1009,62 @@ class EmptiedTableTests(Host):
 
     def test_a_healthy_table_is_still_ok(self):
         self.assertEqual(self.check("host")["status"], "ok")
+
+
+class OutsideToolsTests(Host):
+    """Revisión de sudopath: un programa que Arx usa y que solo está fuera de las carpetas del sistema (docker de
+    snap, un sshd o un zfs compilados) no se ejecuta desde ahí, y doctor lo dice con lo que deja de hacer Arx."""
+
+    def test_each_program_outside_is_one_line_with_what_arx_stops_doing(self):
+        self.outside[:] = [("docker", "/snap/bin/docker", "the containers are not inspected"),
+                           ("zfs", "/usr/local/sbin/zfs", "no recovery snapshots of ZFS")]
+        host = self.check("host")
+        self.assertEqual(host["status"], "warn")
+        self.assertIn("docker is at /snap/bin/docker, outside the system folders", host["detail"])
+        self.assertIn("(no recovery snapshots of ZFS)", host["detail"])
+        self.assertIn("install docker from your distribution's packages", host["fix"])
+
+
+class SystemEnvironmentTests(Host):
+    def test_an_environment_file_others_can_write_and_a_usr_local_of_others_are_said(self):
+        self.untrusted[:] = ["/etc/environment"]
+        self.writers[:] = ["/usr/local/bin: g+w staff (ana)"]
+        host = self.check("host")
+        self.assertEqual(host["status"], "warn")
+        self.assertIn("/etc/environment is not only root's", host["detail"])
+        self.assertIn("others than root can write in /usr/local (/usr/local/bin: g+w staff (ana))", host["detail"])
+
+    def test_arx_from_pip_writable_by_others_is_said(self):
+        """B1 (rev-sudopath3): con pip, el intérprete o el paquete de Arx que puede escribir otro serían root."""
+        self.mine[:] = ["/usr/local/lib/python3.12/dist-packages: g+w staff (ana)"]
+        host = self.check("host")
+        self.assertEqual(host["status"], "warn")
+        self.assertIn("others than root can write Arx's interpreter or package (/usr/local/lib/python3.12/dist-packages: "
+                      "g+w staff (ana))", host["detail"])
+
+    def test_arx_from_pip_is_in_the_list_with_what_arx_does_instead(self):
+        effects = self.doc._tool_effects()
+        self.assertIn("arx", effects)
+        self.assertIn("python -m arx.cli", effects["arx"])
+
+
+class OutsideToolsSearch(unittest.TestCase):
+    def test_only_what_the_system_folders_lack_and_lives_elsewhere(self):
+        import shutil as _sh
+        from arx import runcmd
+        from arx.modules import doctor
+        d = tempfile.mkdtemp()
+        self.addCleanup(_sh.rmtree, d, True)
+        for name in ("docker", "nft"):
+            path = os.path.join(d, name)
+            with open(path, "w") as f:
+                f.write("#!/bin/sh\n")
+            os.chmod(path, 0o755)
+        system = {"nft"}   # nft está en el sistema: el de fuera no cuenta; docker solo está fuera
+        with mock.patch.object(doctor, "OUTSIDE_PLACES", d), mock.patch.dict(os.environ, {"PATH": ""}), \
+                mock.patch.object(runcmd, "tool", lambda name: f"/usr/sbin/{name}" if name in system else None):
+            got = doctor.outside_tools()
+        self.assertEqual([(n, w) for n, w, _e in got], [("docker", os.path.join(d, "docker"))])
 
 
 class DeadlineTests(Host):

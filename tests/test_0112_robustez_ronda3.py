@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from _fulldisk import FullDisk  # noqa: E402
 
+from arx import runcmd  # noqa: E402
 from arx import config  # noqa: E402
 from arx.modules import logchain, response, vitals, witness  # noqa: E402
 from arx.modules import witness_cli as wcli  # noqa: E402
@@ -667,7 +668,7 @@ class AccountLockIntent(Base):
             return R()
         for obj, name, value in ((response.subprocess, "run", fake_run), (response, "_shadow_state", lambda u: (False, "")),
                                  (response, "_leaves_no_admin", lambda u: False),
-                                 (response.shutil, "which", lambda c: f"/usr/sbin/{c}"),
+                                 (runcmd, "tool", lambda c: f"/usr/sbin/{c}"),
                                  (response, "_samba_disable", lambda u: False)):
             p = mock.patch.object(obj, name, value)
             p.start()
@@ -1184,7 +1185,7 @@ class FollowerDrain(Base):
         """g6_drain: con journalctl muerto, el relanzado de _follow_drain dejaba 3 de 3 líneas viejas en la cola y el
         nuevo las releía desde el cursor del disco."""
         self.s._follow["proc"] = self.Dead()
-        with mock.patch.object(self.s.shutil, "which", return_value="/bin/journalctl"), \
+        with mock.patch.object(runcmd, "tool", return_value="/bin/journalctl"), \
                 mock.patch.object(self.s.os.path, "exists", return_value=True), \
                 mock.patch.object(self.s.subprocess, "Popen", return_value=self.Dead()):
             self.assertIsNone(self.s._follow_drain())
@@ -1221,7 +1222,7 @@ class AuditRulesNotLoaded(Base):
             return None if self.hang else "No rules"
         for obj, name, value in ((sensors, "_is_root", lambda: True),
                                  (sensors, "_auditd_identity", lambda **k: (700, 1)),
-                                 (sensors.shutil, "which", lambda n: f"/sbin/{n}"),
+                                 (runcmd, "tool", lambda n: f"/sbin/{n}"),
                                  (sensors.recon, "_run", run),
                                  (sensors, "_wanted_rules", lambda c=None: [["-w", "/etc/passwd", "-p", "wa", "-k",
                                                                               "arx_ident"]]),

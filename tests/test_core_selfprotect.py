@@ -13,6 +13,8 @@ from datetime import datetime, timezone  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from _core_fixture import _isolate, setUpModule, system_binaries, tearDownModule  # noqa: E402,F401
+from arx import runcmd  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 class CanaryTests(unittest.TestCase):
@@ -133,7 +135,7 @@ class VerdictTests(unittest.TestCase):
                 (response, "_close_sessions", lambda uid: ([{"pid": 5, "cmd": "sshd: x"}], [])),
                 (response, "_never_block_ips", lambda: set()),
                 (response, "has_live_session", lambda u, o="": True),
-                (response.shutil, "which", lambda c: f"/usr/sbin/{c}" if c != "ufw" else None),
+                (runcmd, "tool", lambda c: f"/usr/sbin/{c}" if c != "ufw" else None),
                 (response.subprocess, "run", fake_run)):
             p = mock.patch.object(obj, name, value)
             p.start()
@@ -782,6 +784,7 @@ class CritReserveTests(unittest.TestCase):
         self.assertTrue(self.r.breaker_tripped(sev="crit"))
 
 
+@_fakeproc.isolated
 class HostileHostDataTests(unittest.TestCase):
     """Quien controla un nombre de fichero controla estos datos: no pueden tumbar a Arx,
     falsear su salida ni librar a un dropper de la contención."""

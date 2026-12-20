@@ -358,14 +358,16 @@ _RUNTIME = ("services", "self_config_off_refused", "self_unlock_stale", "self_un
 _NO_PLAN = (
     "account_lock_orphan", "account_locked", "ai_hunt", "ai_pending", "ai_shadow", "audit_rules_missing", "auditd",
     "c2_contact", "clock_behind", "cobred_adopted", "confirm", "container_exec", "container_image", "export_test",
-    "falco", "flow_overflow", "hot_stop", "incident", "incident_group", "integrity_watch_added", "intrusion",
+    "falco", "flow_overflow", "gate_events_dropped", "gate_writer_stuck", "hot_stop", "incident", "incident_group",
+    "integrity_watch_added", "intrusion",
     "kernel_code_denied", "kernel_code_load", "kernel_shield_degraded", "landlock_healed", "landlock_stale",
     "landlock_suspect", "local_auth_failure", "log_chain_restart", "log_compacted", "log_epoch",
     "log_queue_overflow", "log_rotated", "maintainers_tampered", "manifest_mismatch", "manifest_tamper",
-    "modules_signed", "pkg_manifest_sealed", "pkg_replaced_unsigned", "pkg_seal_tampered", "pkg_unverified",
+    "modules_signed", "own_memory", "pkg_manifest_sealed", "pkg_replaced_unsigned", "pkg_seal_tampered", "pkg_unverified",
     "privileged_files", "recovery", "remote_breakglass", "repo_key_untrusted", "repo_unauthenticated",
     "root_unexplained", "self_accounts", "self_authorized", "self_check_unavailable", "self_permit",
-    "self_secrets_read", "sensitive_denied", "suid_scope_added", "unverified_change", "valuable_brake",
+    "self_secrets_read", "self_state_unsaved", "sensitive_denied", "suid_scope_added", "unverified_change",
+    "valuable_brake",
     "valuable_no_snapshot", "valuable_refused", "web_inprocess_code"
 )
 
@@ -389,8 +391,8 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "notify_result", "operator_action", "operator_block", "orphan_released", "pending_linked", "pidfd_fallback",
     "profile_watching", "proposal_applied", "proposal_reverted", "quarantine_forgotten", "quarantine_not_removed",
     "quarantine_restored", "ransomware_recovered", "renew_failed", "repo_keys", "restore_label", "restore_refused",
-    "run_overlay_refused", "script_authorized", "self_adopted", "self_down", "self_gate_seen", "self_restarted",
-    "self_restored", "self_stopped",
+    "run_overlay_refused", "script_authorized", "self_adopted", "self_down", "self_gate_seen", "self_memory_restart",
+    "self_restarted", "self_restored", "self_stopped",
     "self_tamper", "sensor_down", "sensor_recovered", "session_closed", "sigma_imported", "sigma_removed",
     "state_corrupt", "story_step_accepted", "sweep_failed", "sweep_recovered", "telegram_command",
     "tier2_authorized", "tier2_executed", "tier2_superseded", "trust_confirmed", "trusttime_mark",
