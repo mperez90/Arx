@@ -9522,6 +9522,10 @@ ES = {
         "escribir en los mapas del núcleo que guardan esos secretos",
     "only Arx's gate and guardian touch what guards those secrets":
         "solo el gate y el guardián de Arx tocan lo que guarda esos secretos",
+    "in the set that guards the secrets of the Arx accounts' codes ({set}), what was pinned as {pins} was not Arx's program: someone replaced it. The gate put Arx's back":
+        "en el conjunto que guarda los secretos de los códigos de las cuentas de Arx ({set}), lo fijado como {pins} no era el programa de Arx: alguien lo sustituyó. El gate volvió a poner el de Arx",
+    "⚠ gate: it could not put Arx's programs back on the set that guards the secrets ({why}); it tries again later":
+        "⚠ gate: no pudo volver a poner los programas de Arx en el conjunto que guarda los secretos ({why}); lo vuelve a intentar más tarde",
     "the file with the secrets of the accounts' codes ({path}) was removed behind the gate's back: the gate wrote it again from what it holds":
         "el fichero de los secretos de los códigos de las cuentas ({path}) se borró a espaldas del gate: el gate lo volvió a escribir con lo que tiene",
     "the file with the secrets of the accounts' codes ({path}) was replaced behind the gate's back: the gate wrote it again from what it holds":

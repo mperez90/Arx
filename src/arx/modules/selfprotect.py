@@ -1793,8 +1793,37 @@ class Keeper:
             self.sec.set_who(want)
         except OSError as e:
             self.sec_state = f"error: {type(e).__name__}: {str(e)[:120]}"
+        unheld = getattr(self.sec, "unheld", None)
+        unheld = dict(unheld) if isinstance(unheld, dict) else {}
+        if unheld and time.monotonic() >= getattr(self, "_mend_next", 0.0):
+            self._mend_set(unheld)
         if self.totp_wait:
             self._load_held()
+
+    def _mend_set(self, unheld: dict) -> None:
+        """Un conjunto adoptado con enlaces fijados que no son el programa de Arx de ahora (SecretGuard.hold_links): si
+        lo fijado no era de Arx, se dice (crítico); y el gate registrado pone el programa de ahora. Si falla, otra vez
+        con una espera que se dobla hasta MEND_WAIT_MAX_S, y se dice una vez."""
+        from arx.modules import bpflsm
+        bad = sorted(n for n, why in unheld.items() if why != "old")
+        if bad and getattr(self, "_mend_told", None) != bad:
+            self._mend_told = bad
+            self._event("self_set_pin_replaced", set=os.path.basename(str(self.sec.path or "")), pins=bad)
+        try:
+            self.sec.mend(list(unheld))
+        except (OSError, bpflsm.BpfError) as e:
+            wait = min(MEND_WAIT_MAX_S, 2 * (getattr(self, "_mend_wait", None) or MEND_WAIT_S / 2))
+            self._mend_wait, self._mend_next = wait, time.monotonic() + wait
+            why = f"{type(e).__name__}: {str(e)[:80]}"
+            self.sec_state = f"kernel (not mended: {why})"
+            if not getattr(self, "_mend_said", False):
+                self._mend_said = True
+                print(tr("⚠ gate: it could not put Arx's programs back on the set that guards the secrets ({why}); it "
+                         "tries again later", why=why), flush=True)
+            return
+        self._mend_wait = None
+        if str(self.sec_state).startswith("kernel ("):
+            self.sec_state = "kernel"
 
     def _establish_secrets(self, force: bool = False) -> None:
         """`force`: un conjunto nuevo aunque otro siga ocupado (se dejan atrás los secretos que guarda: ver
@@ -5578,6 +5607,8 @@ def bpflsm_dev_mark() -> int:
 
 
 TPM_EXES_EVERY_S = 60.0
+MEND_WAIT_S = 30.0               # pinguard: un enlace del conjunto que no se pudo reponer, otra vez pasado esto…
+MEND_WAIT_MAX_S = 3600.0         # …doblándose hasta una hora
 AUTH_RECHECK_S = 30.0      # A1: el estado del gate que no se pudo comprobar al arrancar, otra vez cada 30 s
 
 
@@ -5677,6 +5708,13 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": why,
                         "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
                         "fp_key": f"self_tamper|kernel|{e.get('exe')}|{e.get('sig')}"})
+        elif a == "self_set_pin_replaced":   # pinguard: lo fijado en el conjunto de los secretos no es de Arx
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("in the set that guards the secrets of the Arx accounts' codes ({set}), what was "
+                                     "pinned as {pins} was not Arx's program: someone replaced it. The gate put Arx's "
+                                     "back", set=e.get("set") or "?", pins=", ".join(map(str, e.get("pins") or []))),
+                        "why": tr("only Arx's gate and guardian touch what guards those secrets"),
+                        "fp_key": f"self_tamper|set_pin|{e.get('set')}|{','.join(map(str, e.get('pins') or []))}"})
         elif a == "self_shutdown_cancelled":   # 0.1.2 · apagado
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("a shutdown started and was cancelled: Arx is back ({units})",
