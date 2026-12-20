@@ -92,6 +92,11 @@ GRANTS_MAX = 64
 PERMIT_TTL_S = 15 * 60
 WATCH_GRACE_S = 6.0        # lo que se espera a que quien cambió un fichero se lo anuncie al gate antes de avisar
 MEMORY_RESTART_S = 300.0   # lo que vale el anuncio del guardián de que se reinicia por su memoria
+# Lo que el guardián dice que VA a escribir en un fichero que solo escribe él (SERVICE_ONLY): su huella vale hasta
+# EXPECT_S; si el disco pasa a tener justo eso, es suyo, llegue cuando llegue su anuncio de después (un guardián
+# ocupado, o un gate que tarda en contestarle o en reconocerlo: con solo WATCH_GRACE_S salía un crítico falso).
+EXPECT_S = 120.0
+EXPECT_MAX = 8
 # 0.1.2 · lim-confianza (L3-6): también los equipos de `arx remote` (remote.json): root añadía un equipo «de confianza»
 # a mano y el canal le obedecía; ahora un cambio que no anuncie alguien con cuenta es un aviso crítico y lo sensible
 # por ese canal solo vale con la lista que el gate reconoce.
@@ -944,6 +949,46 @@ def is_service(pid) -> bool:
     return bool(procs) and pid == procs[0]          # el primero del linaje es el MainPID comprobado
 
 
+FRESH_WAIT_S = 1.0    # lo que el gate espera, como mucho, a releer lo de systemd ante un guardián que aún no reconoce
+FRESH_EVERY_S = 1.0   # y como mucho un refresco por esta vía cada tanto, pidan los que pidan (S1)
+_fresh: dict = {"at": float("-inf"), "busy": False}
+_fresh_lock = threading.Lock()
+
+
+def is_service_now(pid, wait: float = FRESH_WAIT_S) -> bool:
+    """is_service, y si no cuadra y quien habla puede ser el guardián recién (re)arrancado (hijo de pid 1 y en el cgroup
+    de arx.service): relee lo de systemd en el acto, sin esperar al repaso siguiente ni al plazo de «sin resolver», y
+    vuelve a mirar. Así el gate lo reconoce desde su primer anuncio. La comprobación es la misma de siempre.
+
+    Revisión S1: espera, así que va FUERA del cerrojo del estado (lo necesita el repaso que contesta al núcleo y late
+    para systemd): `_answer` la llama antes de tomarlo. Y como mucho un refresco cada FRESH_EVERY_S: root pone las dos
+    condiciones, y con muchas peticiones seguidas solo la primera espera."""
+    if is_service(pid):
+        return True
+    if pid is None:
+        return False
+    st = _stat(pid)
+    if not st or st[0] != 1 or _proc_cgroup(pid) != _unit_cgroup("arx.service"):
+        return False
+    with _fresh_lock:
+        if _fresh["busy"] or 0 <= time.monotonic() - _fresh["at"] < FRESH_EVERY_S:
+            return is_service(pid)    # otra petición lo está releyendo, o acaba de hacerlo: lo que haya
+        _fresh["busy"] = True
+    try:
+        _unresolved.pop("arx.service", None)
+        if _unit_cache["on"]:
+            before = _unit_cache["at"].get("arx.service")
+            refresh_soon()
+            until = time.monotonic() + wait
+            while _unit_cache["at"].get("arx.service") == before and time.monotonic() < until:
+                time.sleep(0.05)
+            _unresolved.pop("arx.service", None)
+    finally:
+        with _fresh_lock:
+            _fresh.update(busy=False, at=time.monotonic())   # el tope cuenta desde que acabó
+    return is_service(pid)
+
+
 _identity_seen: dict = {}
 
 
@@ -1581,6 +1626,7 @@ class Keeper:
             except Exception:  # noqa: BLE001
                 self.files[key] = None
         self.watch: dict = {}
+        self.expect: dict = {}       # fichero de SERVICE_ONLY → {huella: monotonic} que el guardián anunció antes de escribir
         self.sg = None
         self.why: str | None = None
         self.unlocked_until = 0.0              # reloj de pared, para contestar
@@ -3284,6 +3330,10 @@ class Keeper:
             lookup = getattr(self, "authored", None)
             reply = {"ok": True, "authored": lookup(req.get("dev"), req.get("ino")) if lookup else None}
         else:
+            if op == "wrote":
+                # un guardián recién arrancado que el gate aún no reconoce: lo de systemd se relee aquí, antes del
+                # cerrojo del estado (S1), para que lo reconozca desde su primer anuncio
+                is_service_now(pid)
             with self.state_lock:
                 reply = self._dispatch(op, req, pid)
         c.sendall((json.dumps(reply) + "\n").encode())
@@ -3783,6 +3833,19 @@ class Keeper:
             self.mem_restart = None
         return {"ok": True, "confirmed": ok}
 
+    def _expected(self, key: str, cur) -> bool:
+        """¿`cur` (la huella de lo que hay en disco) es algo que el guardián anunció que iba a escribir, hace menos de
+        EXPECT_S? Vale una vez."""
+        now = time.monotonic()
+        exp = (getattr(self, "expect", None) or {}).get(key) or {}
+        for h in [h for h, t in exp.items() if not 0 <= now - t < EXPECT_S]:
+            exp.pop(h, None)
+        digest = cur.get("sha256") if isinstance(cur, dict) else None
+        if isinstance(digest, str) and digest in exp:
+            exp.pop(digest, None)
+            return True
+        return False
+
     def _wrote(self, req: dict, pid) -> dict:
         """Quien cambió un fichero lo anuncia con su pase (o es el guardián). Se adopta lo que esa cuenta puede cambiar;
         lo demás se queda como estaba y se avisa."""
@@ -3791,7 +3854,20 @@ class Keeper:
         if key not in WATCHED:
             return {"ok": False, "why": "file"}
         g = self._grant(req.get("grant"), pid)
-        service = is_service(pid)
+        service = is_service(pid)   # un guardián recién arrancado ya se releyó antes del cerrojo (_answer, S1)
+        if req.get("intent"):
+            # antes de escribir un fichero de SERVICE_ONLY, el guardián (y solo él) dice la huella de lo que va a escribir
+            digest = req.get("sha256")
+            if not service:
+                return {"ok": False, "why": "grant"}
+            if key not in SERVICE_ONLY or not (isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
+                return {"ok": False, "why": "file"}
+            exp = self.__dict__.setdefault("expect", {}).setdefault(key, {})
+            exp.pop(digest, None)
+            exp[digest] = time.monotonic()
+            while len(exp) > EXPECT_MAX:
+                exp.pop(next(iter(exp)))
+            return {"ok": True}
         w = self.watch.setdefault(key, {"sig": None, "since": 0.0, "told": None})
         if key == "accounts":
             if not self.accts.get("accounts"):
@@ -3873,6 +3949,8 @@ class Keeper:
         if ok:
             self.files[key] = cur
             w.update(sig=(sig,) if sig is not None else None, since=0.0, told=None)
+            if key in SERVICE_ONLY and isinstance(cur, dict):   # la huella anunciada antes, ya usada: no vale más
+                ((getattr(self, "expect", None) or {}).get(key) or {}).pop(cur.get("sha256"), None)
         return {"ok": ok, **({} if ok else {"why": "grant"})}
 
     def _announced_accounts(self, want) -> dict | None:
@@ -4248,7 +4326,9 @@ class Keeper:
         from arx import accounts
         if not self.accts.get("accounts"):
             return   # sin cuentas en la foto no hay «cambio autenticado» posible: lo vigila la palabra, como siempre
-        now = time.time() if now is None else now
+        # el plazo con el reloj monotónico: un salto de la hora de pared (la primera sincronización tras arrancar, una
+        # VM que despierta) no convierte un cambio aún por anunciar en un aviso al momento
+        now = time.monotonic() if now is None else now
         for key in WATCHED:
             sig = _watch_sig(key)
             w = self.watch.setdefault(key, {"sig": None, "since": 0.0, "told": None})
@@ -4287,6 +4367,8 @@ class Keeper:
                         what = _remote_differ(self.files.get(key), cur)
                 elif not same and _hardens_state(key, cur):
                     self.files[key], same = cur, True
+                elif not same and key in SERVICE_ONLY and self._expected(key, cur):
+                    self.files[key], same = cur, True   # lo que el guardián anunció antes de escribirlo
             if same:
                 w.update(since=0.0, told=None)
                 continue
@@ -4745,12 +4827,20 @@ def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = 819
     for wait in (0.0, *BUSY_RETRY_S):
         if wait:
             time.sleep(wait)   # el gate atiende un cuerpo cada vez: si está con otro, se vuelve a pedir
+        # quién es el gate, ANTES de conectar: preguntarlo a systemd puede tardar, y el gate solo espera la petición
+        # REQUEST_DEADLINE_S desde que acepta (una comprobación lenta la dejaba fuera de plazo y se perdía). Sin su
+        # socket no hay a quién preguntar, y tampoco se le pregunta a systemd
+        if not os.path.exists(path):
+            return None
+        gate = _main_pid("arx-gate.service")
+        if gate is None:
+            return None
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                 s.settimeout(timeout)
                 s.connect(path)
                 peer = _peer_pid(s)
-                if peer is None or peer != _main_pid("arx-gate.service"):
+                if peer is None or peer != gate:
                     return None
                 r = exchange(s, req, limit)
         except (OSError, ValueError):
@@ -5550,6 +5640,9 @@ def findings(events: list[dict]) -> list[dict]:
                                      "process explains it: self-protection decided with what the command had read",
                                      file=names.get(e.get("file"), "?"), what=what)
                         if e.get("under_lock") else
+                        tr("{file} changed and it was not Arx's guardian, the only one that writes it: "
+                           "self-protection does not take it", file=names.get(e.get("file"), "?"))
+                        if e.get("file") in SERVICE_ONLY and not e.get("by") else
                         tr("{file} changed without an Arx account behind the change ({what}): "
                            "self-protection does not take it", file=names.get(e.get("file"), "?"), what=what)
                         if not e.get("by") else
@@ -6870,6 +6963,8 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("selfprotect.keep_dropin", _err)
         pass
+    from arx import accounts
+    extra += accounts.untaken_findings()   # revisión S2: lo que el gate lleva rato sin tomar
     return extra + _keep_dropin(cfg_at_start)
 
 
