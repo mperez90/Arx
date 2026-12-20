@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+# Lab de actualización con ficheros editados a mano (U1, cuentasfix4): desde la versión anterior (ARX_MIG_FROM, la rama
+# de 0.1.2rc3) al paquete de este árbol (como ARX_MIG_TO, mayor), con un .deb en Debian 13 y un .rpm en AlmaLinux 10, en
+# VMs de Lima. En cada una: la versión anterior en guardia y con cuentas; config.json pasado a mano a UTF-16 con una
+# clave repetida, su copia .bak con una clave repetida y accounts.json con la marca BOM y una clave repetida; después,
+# el paquete nuevo. Pasa si la actualización dice que los pasó, los tres quedan en forma estricta diciendo lo mismo, los
+# originales se guardan aparte, nada se aparta como dañado y arx y arx-gate arrancan con las cuentas.
+# Las VMs se crean si no están y se borran al terminar (ARX_LAB_KEEP=1 para dejarlas).
+#   bash lab/migrate-upgrade-lab.sh
+set -uo pipefail
+cd "$(dirname "$0")/.."
+FROM=${ARX_MIG_FROM:-ab05a016}
+FROMV=${ARX_MIG_FROMV:-0.1.2rc3}
+TO=${ARX_MIG_TO:-0.1.2rc4}
+VMS=("${ARX_MIG_DEB:-cf4-d13}:deb:debian-13" "${ARX_MIG_RPM:-cf4-a10}:rpm:almalinux-10")
+RC=0
+
+for spec in "${VMS[@]}"; do
+    IFS=: read -r VM KIND TPL <<<"$spec"
+    echo "━━ $KIND en $VM ($TPL)"
+    if ! limactl list --format '{{.Name}}' 2>/dev/null | grep -qx "$VM"; then
+        limactl create --name "$VM" --tty=false --cpus 2 --memory 2 --disk 10 "template://$TPL" >/dev/null 2>&1 \
+            || { echo "  ✗ no se creó $VM"; RC=1; continue; }
+    fi
+    limactl list --format '{{.Status}}' "$VM" | grep -q Running || limactl start "$VM" >/dev/null 2>&1 \
+        || { echo "  ✗ no arrancó $VM"; RC=1; continue; }
+    vb() { limactl shell "$VM" sudo bash -c "$1"; }
+    if [ "$KIND" = deb ]; then
+        vb "DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 update -qq >/dev/null 2>&1
+            DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 install -y -qq nftables auditd \
+            >/dev/null 2>&1; systemctl enable --now auditd >/dev/null 2>&1; true"
+    else
+        vb "dnf -y -q install rpm-build nftables audit python3 >/dev/null 2>&1; systemctl enable --now auditd \
+            >/dev/null 2>&1; true"
+    fi
+    vb "rm -rf /tmp/arxold /tmp/arxnew /var/tmp/arxlab-mig; mkdir -p /tmp/arxold /tmp/arxnew /var/tmp/arxlab-mig"
+    git archive "$FROM" src packaging | limactl shell "$VM" sudo tar xf - -C /tmp/arxold
+    git archive HEAD src packaging lab/migrate-upgrade | limactl shell "$VM" sudo tar xf - -C /tmp/arxnew
+    build="build-$KIND.sh"
+    vb "cd /tmp/arxold && sed -i 's/^__version__ = .*/__version__ = \"$FROMV\"/' src/arx/__init__.py \
+        && packaging/$build >/tmp/arxlab-mig-build-old.log 2>&1" || { echo "  ✗ no se construyó $FROMV"; RC=1; continue; }
+    vb "cd /tmp/arxnew && sed -i 's/^__version__ = .*/__version__ = \"$TO\"/' src/arx/__init__.py \
+        && packaging/$build >/tmp/arxlab-mig-build-new.log 2>&1" || { echo "  ✗ no se construyó $TO"; RC=1; continue; }
+    if [ "$KIND" = deb ]; then
+        vb "cp /tmp/arxold/dist/arx_${FROMV}_all.deb /tmp/arxnew/dist/arx_${TO}_all.deb /var/tmp/arxlab-mig/"
+        OLD=/var/tmp/arxlab-mig/arx_${FROMV}_all.deb; NEW=/var/tmp/arxlab-mig/arx_${TO}_all.deb
+    else
+        vb "cp \$(ls /tmp/arxold/dist/*.rpm | grep -v src.rpm | head -1) /var/tmp/arxlab-mig/old.rpm
+            cp \$(ls /tmp/arxnew/dist/*.rpm | grep -v src.rpm | head -1) /var/tmp/arxlab-mig/new.rpm"
+        OLD=/var/tmp/arxlab-mig/old.rpm; NEW=/var/tmp/arxlab-mig/new.rpm
+    fi
+    vb "cp /tmp/arxnew/lab/migrate-upgrade/upgrade.sh /var/tmp/arxlab-mig/"
+    limactl shell "$VM" sudo timeout 1800 bash /var/tmp/arxlab-mig/upgrade.sh "$KIND" "$OLD" "$NEW" || RC=1
+    vb "rm -rf /tmp/arxold /tmp/arxnew /var/tmp/arxlab-mig /tmp/arxlab-mig-*.log"
+    if [ "${ARX_LAB_KEEP:-0}" != 1 ]; then
+        limactl stop "$VM" >/dev/null 2>&1; limactl delete "$VM" >/dev/null 2>&1
+    fi
+done
+echo "migrate-upgrade-lab: $([ "$RC" = 0 ] && echo "todo bien" || echo "FALLOS")"
+exit "$RC"

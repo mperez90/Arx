@@ -216,7 +216,8 @@ def sealed_config() -> dict | None:
     try:
         d = config.read_json(config.state_dir() / accounts.GATE_STATE, {})
         verdict, body = tpmseal.state_open(GATE_SEAL, d) if d else ("empty", {})
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("selfprotect.sealed_config", _err)
         return None
     e = body.get("enforced") if verdict in ("ok", "plain", "unsealed") and isinstance(body, dict) else None
     if not isinstance(e, dict):
@@ -4301,7 +4302,8 @@ class Keeper:
             return
         try:
             cur, mark = self._read_accounts()
-        except Exception:  # noqa: BLE001
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("selfprotect.Keeper._accounts_back", _err)
             return
         if mark is None and cur and cur.get("accounts") and accounts.snapshot_print(cur) == want:
             self.accts, self.accts_unknown = cur, None
