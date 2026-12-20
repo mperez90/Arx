@@ -2200,19 +2200,18 @@ class Keeper:
 
     def _watch_own_view(self) -> None:
         """El directorio de estado del gate: si se borra con el gate en marcha (y se vuelve a crear), el montaje que le
-        dio systemd (ReadWritePaths=) desaparece y en su ruta queda otro directorio (otro inodo) en el que el gate no
-        puede escribir; o ninguno. Entonces vuelve a arrancar a los VIEW_LOST_S (como mucho una vez cada VIEW_RESTART_S)
-        y lo dice. Nada más lo hace volver a arrancar: otro sistema de ficheros encima no (ver _places_watch), ni uno
-        que pasa a solo lectura (el mismo inodo). Sin sujetar el directorio con un descriptor: eso no dejaría
-        desmontarlo."""
+        dio systemd (ReadWritePaths=) desaparece y en su ruta queda un directorio en el que el gate no puede escribir y
+        el sistema (PID 1) sí; o el borrado, sin enlaces; o ninguno. Entonces vuelve a arrancar a los VIEW_LOST_S (como
+        mucho una vez cada VIEW_RESTART_S) y lo dice. Nada más lo hace volver a arrancar: otro sistema de ficheros
+        encima no (ver _places_watch), ni uno que pasa a solo lectura para todos. Sin sujetar el directorio con un
+        descriptor (no dejaría desmontarlo), y sin fiarse del número de inodo (uno nuevo puede llevar el del borrado)."""
         d = config.existing_state_dir()
-        want = config.places_ref().get(str(d)) if d is not None else None
         lost = False
-        if isinstance(want, dict) and want.get("ino") is not None:
+        if d is not None and config.places_known():
             try:
                 st = os.stat(d)
-                lost = st.st_ino != want["ino"] and config._same_fs(config._fs_id(d), want) and \
-                    not os.access(d, os.W_OK)
+                lost = st.st_nlink == 0 or (not os.access(d, os.W_OK) and
+                                            os.access("/proc/1/root" + os.path.abspath(str(d)), os.W_OK))
             except OSError:
                 lost = True               # ya no está (aún no se ha vuelto a crear)
         now = time.monotonic()

@@ -685,7 +685,11 @@ class ADirectoryDeletedOrReplacedInPlace(_Places):
         shutil.rmtree(self.s)                                 # borrado y vuelto a crear: otro inodo…
         os.makedirs(self.s)
 
+        host = "/proc/1/root" + os.path.abspath(self.s)
+
         def access(path, mode, *a, **kw):                     # …en el que el gate no puede escribir (su montaje se fue)
+            if str(path) == host:                             # y el sistema sí
+                return True
             return False if str(path) == self.s and mode & os.W_OK else real_access(path, mode, *a, **kw)
         with mock.patch.object(selfprotect.os, "access", access), \
                 mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]):
