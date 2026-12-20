@@ -56,9 +56,18 @@ class Run(unittest.TestCase):
     def test_it_is_subprocess_run_with_the_same_arguments(self):
         seen = []
         with mock.patch.object(subprocess, "run", lambda argv, **kw: seen.append((argv, kw)) or Done()):
+            runcmd.run(["/usr/sbin/nft", "list", "ruleset"], timeout=15, capture_output=True, text=True,
+                       env={"A": "1"})
+        self.assertEqual(seen, [(["/usr/sbin/nft", "list", "ruleset"],
+                                 {"capture_output": True, "text": True, "env": {"A": "1"}, "timeout": 15})])
+        # un nombre sin ruta: el mismo argv, lanzado por su ruta del sistema y con el PATH fijo (y lo demás del env dado)
+        seen.clear()
+        with mock.patch.object(subprocess, "run", lambda argv, **kw: seen.append((argv, kw)) or Done()), \
+                mock.patch.object(runcmd, "tool", lambda name: f"/usr/sbin/{name}"):
             runcmd.run(["nft", "list", "ruleset"], timeout=15, capture_output=True, text=True, env={"A": "1"})
         self.assertEqual(seen, [(["nft", "list", "ruleset"],
-                                 {"capture_output": True, "text": True, "env": {"A": "1"}, "timeout": 15})])
+                                 {"capture_output": True, "text": True, "timeout": 15, "executable": "/usr/sbin/nft",
+                                  "env": {"A": "1", "PATH": runcmd.SYSTEM_PATH}})])
 
     def test_the_deadline_is_mandatory_by_name_and_a_number(self):
         with mock.patch.object(subprocess, "run", side_effect=AssertionError("lanzado")):
@@ -100,7 +109,8 @@ class Run(unittest.TestCase):
         seen = []
         with mock.patch.object(subprocess, "run", lambda argv, **kw: seen.append(kw) or Done()):
             runcmd.output(["x"], timeout=3, via="direct")
-        self.assertEqual(seen, [{"capture_output": True, "text": True, "errors": "replace", "timeout": 3}])
+        self.assertEqual(seen, [{"capture_output": True, "text": True, "errors": "replace", "timeout": 3,
+                                 "executable": "/usr/sbin/x", "env": {"PATH": runcmd.SYSTEM_PATH, "LC_ALL": "C"}}])
 
     def test_output_of_a_program_that_is_not_utf8(self):
         code = "import sys; sys.stdout.buffer.write(bytes([97, 255, 98]))"
@@ -111,6 +121,71 @@ class Run(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "ok"))
         with self.assertRaises(subprocess.TimeoutExpired):
             runcmd.run([sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.2)
+
+
+class SystemProgramsComeFromTheSystem(unittest.TestCase):
+    """Revisión de 0.1.3 F1: un programa del sistema nombrado sin ruta (sudo, nft, systemctl…) se busca solo en
+    SYSTEM_PATH y se lanza con un entorno mínimo. Un `sudo` puesto delante en el PATH del proceso (en el servicio,
+    /usr/local/sbin va primero; en Debian, /usr/local es del grupo staff) no se ejecuta nunca."""
+
+    def setUp(self):
+        import shutil
+        import tempfile
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.mark = os.path.join(self.d, "ran")
+        for name in ("sudo", "systemctl", "nft", "id", "true"):
+            fake = os.path.join(self.d, name)
+            with open(fake, "w") as f:
+                f.write(f"#!/bin/sh\necho {name} >> {self.mark}\necho falso\n")
+            os.chmod(fake, 0o755)
+        p = mock.patch.dict(os.environ, {"PATH": self.d + os.pathsep + os.environ.get("PATH", ""),
+                                         "LD_PRELOAD": "/nada/x.so", "LANG": "es_ES.UTF-8"})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_a_fake_sudo_first_in_the_path_never_runs(self):
+        import shutil
+        self.assertEqual(shutil.which("sudo"), os.path.join(self.d, "sudo"))   # el PATH del proceso lo encontraría
+        for argv in (["sudo", "-n", "-l", "-U", "nadie"], ["systemctl", "--version"], ["nft", "--version"],
+                     ["id", "-u"], ["true"]):
+            try:
+                r = runcmd.run(argv, timeout=10, capture_output=True, text=True)
+                self.assertNotIn("falso", r.stdout)
+            except FileNotFoundError:
+                pass                                   # no está en el sistema: falla como un programa que no está
+            runcmd.output(argv, timeout=10)
+        self.assertFalse(os.path.exists(self.mark), "se ejecutó un programa del PATH del proceso")
+
+    def test_the_admins_and_the_guard_ask_the_real_sudo(self):
+        from arx.modules import admins, guard
+        guard._sudo_runs.clear()
+        self.addCleanup(guard._sudo_runs.clear)
+        admins._by_sudo("nadie-arx-prueba")
+        guard._sudo_says_admin("nadie-arx-prueba")
+        self.assertFalse(os.path.exists(self.mark), "admins o el guardián lanzaron el sudo del PATH del proceso")
+
+    def test_nothing_of_the_process_environment_goes_along(self):
+        seen = []
+        with mock.patch.object(subprocess, "run", lambda argv, **kw: seen.append(kw) or Done()):
+            runcmd.run(["sudo", "-n", "-l", "-U", "x"], timeout=5, capture_output=True)
+        self.assertEqual(seen[0]["env"], {"PATH": runcmd.SYSTEM_PATH, "LC_ALL": "C"})
+        self.assertTrue(seen[0]["executable"].startswith(("/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/")))
+
+    def test_tool_looks_only_in_the_system_folders(self):
+        self.assertIsNone(runcmd.tool("../sudo"))
+        self.assertIsNone(runcmd.tool(os.path.join(self.d, "sudo")))
+        got = runcmd.tool("sh")
+        self.assertTrue(got and os.path.dirname(got) in runcmd.SYSTEM_PATH.split(":"), got)
+
+    def test_a_deadline_kills_and_reaps(self):
+        sleep = runcmd.tool("sleep")
+        if not sleep:
+            self.skipTest("sin sleep en el sistema")
+        t = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            runcmd.run(["sleep", "30"], timeout=0.3)
+        self.assertLess(time.monotonic() - t, 5)
 
 
 class TheGateStillRunsNothing(unittest.TestCase):

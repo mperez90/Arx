@@ -433,7 +433,7 @@ def candidates(kind: str, names: list[str], run=None) -> dict[str, str]:
 
     from arx.modules import pkgver
     run = run or (lambda argv: runcmd.run(argv, capture_output=True, text=True, timeout=300,
-                                              env={**os.environ, "LC_ALL": "C"}).stdout)
+                                              env={"LC_ALL": "C"}).stdout)
     names = sorted({n for n in names if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_:-]{0,127}", n or "")})[:500]
     if not names:
         return {}
@@ -466,7 +466,7 @@ def pending_security(kind: str, run=None) -> list[dict]:
     """Lo que tu gestor de paquetes ya tiene esperando en el repositorio de SEGURIDAD de tu distribución, aunque el
     aviso aún no se haya publicado (lab C1, Ubuntu 24.04: libexpat1 en noble-security un día antes de su USN)."""
     run = run or (lambda argv: runcmd.run(argv, capture_output=True, text=True, timeout=300,
-                                              env={**os.environ, "LC_ALL": "C"}).stdout)
+                                              env={"LC_ALL": "C"}).stdout)
     out = []
     try:
         if kind == "rpm":
@@ -724,7 +724,7 @@ def upgrade(target: dict, run=None, wait_s: float = 30.0, guard=None) -> tuple[s
 
     from arx.modules import pkgdb
     run = run or (lambda argv: runcmd.run(argv, capture_output=True, text=True, timeout=1800,
-                                               env={**os.environ, "DEBIAN_FRONTEND": "noninteractive",
+                                               env={"DEBIAN_FRONTEND": "noninteractive",
                                                     "NEEDRESTART_MODE": "a", "LC_ALL": "C"}, via="maintenance"))
     src, binary = str(target.get("pkg") or ""), str(target.get("binary") or "")
     if not target.get("installable") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,127}", src):
@@ -792,7 +792,7 @@ def upgrade_applied(revert: dict) -> bool | None:
 
 def rollback(revert: dict, run=None) -> str:
     run = run or (lambda argv: runcmd.run(argv, capture_output=True, text=True, timeout=1800,
-                                               env={**os.environ, "DEBIAN_FRONTEND": "noninteractive",
+                                               env={"DEBIAN_FRONTEND": "noninteractive",
                                                     "LC_ALL": "C"}, via="maintenance"))
     vers = {n: v for n, v in (revert.get("versions") or {}).items()
             if v and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,127}", n) and re.fullmatch(r"[0-9A-Za-z.+~:_-]+", v)}

@@ -71,7 +71,7 @@ class Accounts(unittest.TestCase):
                 (pwd, "getpwnam", getpwnam), (pwd, "getpwall", lambda: [_pw(n, u) for n, u in USERS.items()]),
                 (grp, "getgrnam", getgrnam), (grp, "getgrgid", getgrgid),
                 (admins.os, "getgrouplist", lambda name, gid: [gid, *self.memberships.get(name, ())]),
-                (admins.subprocess, "run", run), (admins.shutil, "which", lambda c: "/usr/bin/sudo"),
+                (admins.subprocess, "run", run), (admins.runcmd, "tool", lambda c: f"/usr/bin/{c}"),
                 (admins, "PAM_SU", (self.pam,)), (admins, "DOAS_CONF", (self.doas,)),
                 (admins, "SUDOERS", (os.path.join(self.d, "sudoers"),)),
                 (admins, "SUDOERS_D", (os.path.join(self.d, "sudoers.d"),)),

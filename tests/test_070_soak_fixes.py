@@ -12,6 +12,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import struct  # noqa: E402
 
+from arx import runcmd  # noqa: E402
 from arx.modules import exfil, maintenance, nftnl, trust  # noqa: E402
 
 
@@ -28,7 +29,7 @@ class LauncherEnv(unittest.TestCase):
 
         with mock.patch.dict(os.environ, env, clear=True), \
                 mock.patch.object(maintenance, "_in_arx_service", lambda: True), \
-                mock.patch.object(maintenance.shutil, "which", lambda name: "/usr/bin/systemd-run"), \
+                mock.patch.object(runcmd, "tool", lambda name: f"/usr/bin/{name}"), \
                 mock.patch.object(maintenance.subprocess, "Popen", Fake):
             proc = maintenance.Popen(["dpkg-query", "-S", "/usr/bin/apt"])
             proc._lock.release() if getattr(proc, "_lock", None) and proc._lock.locked() else None
@@ -36,6 +37,10 @@ class LauncherEnv(unittest.TestCase):
         self.assertNotIn("NOTIFY_SOCKET", launched["env"])
         self.assertNotIn("WATCHDOG_USEC", launched["env"])
         self.assertEqual(launched["env"]["PATH"], "/usr/bin")
+        # lo que corre en el scope: por su ruta del sistema y con el entorno mínimo (no el PATH del servicio)
+        self.assertEqual(launched["argv"][launched["argv"].index("--") + 1:], ["/usr/bin/dpkg-query", "-S", "/usr/bin/apt"])
+        self.assertIn(f"--setenv=PATH={runcmd.SYSTEM_PATH}", launched["argv"])
+        self.assertNotIn("--setenv=LANG=C.UTF-8", launched["argv"])
 
 
 class TrustMemo(unittest.TestCase):

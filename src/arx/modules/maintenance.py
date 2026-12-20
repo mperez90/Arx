@@ -11,7 +11,6 @@ from __future__ import annotations
 
 import itertools
 import os
-import shutil
 import subprocess
 import threading
 import time
@@ -85,7 +84,8 @@ def _slot(argv: list[str]) -> threading.Lock:
 
 
 def _scope_launch(argv: list[str], cwd: str | None, env: dict | None) -> tuple[list[str], str]:
-    runner = shutil.which("systemd-run")
+    from arx import runcmd
+    runner = runcmd.tool("systemd-run")   # el del sistema, no el primero del PATH del servicio
     if not runner:
         raise MaintenanceUnavailable("systemd-run is unavailable inside arx.service")
     if cwd is None:
@@ -268,7 +268,16 @@ def Popen(argv: list[str], cwd: str | None = None, env: dict | None = None,
     if kwargs.get("shell"):
         raise ValueError("maintenance helpers never use a shell")
     isolated = _in_arx_service() and _is_heavy(argv)
-    launch, scope = _scope_launch(argv, cwd, env) if isolated else (list(argv), None)
+    # el programa, por su ruta en SYSTEM_PATH y con el entorno mínimo (runcmd.prepare): también tras systemd-run, que
+    # buscaría un nombre suelto en su propio PATH
+    from arx import runcmd
+    exe, env = runcmd.prepare(argv, env) if "executable" not in kwargs else (kwargs.pop("executable"), env)
+    if isolated:
+        launch, scope = _scope_launch([exe or argv[0], *argv[1:]], cwd, env)
+    else:
+        launch, scope = list(argv), None
+        if exe is not None:
+            kwargs["executable"] = exe
     lock = _slot(argv)
     if isolated:
         if not lock.acquire(timeout=LOCK_WAIT_S):

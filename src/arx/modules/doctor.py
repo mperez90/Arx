@@ -48,7 +48,7 @@ def _run(argv: list[str], timeout: float = 8) -> tuple[int, str] | None:
     """(código, salida) de una orden del sistema, en inglés y sin shell. None si no se pudo ejecutar."""
     try:
         r = runcmd.run(argv, capture_output=True, text=True, timeout=timeout, errors="replace",
-                           env={**os.environ, "LC_ALL": "C", "LANG": "C"})
+                           env={"LC_ALL": "C", "LANG": "C"})
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.returncode, r.stdout or ""

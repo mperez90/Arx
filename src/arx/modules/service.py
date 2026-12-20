@@ -708,7 +708,7 @@ def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
         return findings
     else:
         argv = ["rpm", "-V", "--nodeps", "--noscripts", "arx"] if kind == "rpm" else ["dpkg", "--verify", "arx"]
-        env = {**os.environ, "LC_ALL": "C", "LANG": "C"}   # revisión B4: rpm traduce «missing» («falta»)
+        env = {"LC_ALL": "C", "LANG": "C"}   # revisión B4: rpm traduce «missing» («falta»)
         try:
             result = runcmd.run(argv, capture_output=True, text=True, timeout=30, via="maintenance", env=env)
             out, rc = result.stdout or "", result.returncode

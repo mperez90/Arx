@@ -32,7 +32,6 @@ from __future__ import annotations
 import glob
 import os
 import re
-import shutil
 import stat
 import subprocess
 import threading
@@ -493,11 +492,10 @@ def _sudo_root(output: str) -> bool:
 
 def _by_sudo(name: str) -> bool | None:
     """`sudo -n -l -U`: True si le concede algo equivalente a root (S-N6), False si no, None si no se pudo preguntar."""
-    if not shutil.which("sudo"):
+    if not runcmd.tool("sudo"):   # el sudo del sistema (SYSTEM_PATH), nunca uno que el PATH del proceso ponga delante
         return False
-    try:
-        r = runcmd.run(["sudo", "-n", "-l", "-U", name], capture_output=True, text=True, timeout=SUDO_TIMEOUT_S,
-                           env={**os.environ, "LC_ALL": "C"})
+    try:   # por su ruta y con el entorno mínimo (PATH fijo, LC_ALL=C): runcmd.run
+        r = runcmd.run(["sudo", "-n", "-l", "-U", name], capture_output=True, text=True, timeout=SUDO_TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired):
         return None
     out = r.stdout or ""

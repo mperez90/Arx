@@ -82,7 +82,7 @@ def _state_path():
 
 
 def _run(argv: list[str], timeout: int = 120) -> subprocess.CompletedProcess:
-    return runcmd.run(argv, capture_output=True, text=True, timeout=timeout, env={**os.environ, "LC_ALL": "C"})
+    return runcmd.run(argv, capture_output=True, text=True, timeout=timeout, env={"LC_ALL": "C"})
 
 
 # ── fugas que se ven desde el servidor ───────────────────────────────────────

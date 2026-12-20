@@ -454,9 +454,11 @@ def _decompressed_tail(path: str) -> bytes | None:
                 return _tail_of_stream(_read_chunks(f))
         except ImportError:
             pass
-        if not shutil.which("zstd"):
+        exe, env = runcmd.prepare(["zstd"])   # el del sistema y con el entorno mínimo, como runcmd.run
+        if not os.path.exists(exe):
             return None
-        p = subprocess.Popen(["zstd", "-dcq", "--", path], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        p = subprocess.Popen(["zstd", "-dcq", "--", path], executable=exe, env=env, stdout=subprocess.PIPE,
+                             stderr=subprocess.DEVNULL)
         try:
             return _tail_of_stream(_read_chunks(p.stdout))
         finally:

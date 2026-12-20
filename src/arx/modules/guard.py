@@ -1328,7 +1328,7 @@ def _sudoers_names() -> frozenset:
 def _sudo_says_admin(name: str, now: float | None = None) -> bool | None:
     """`sudo -n -l -U`: lo que de verdad concede sudo (también reglas de LDAP). None si no se pudo (o se gastó el
     cupo de la hora)."""
-    if not shutil.which("sudo"):
+    if not runcmd.tool("sudo"):   # el sudo del sistema (SYSTEM_PATH), nunca uno que el PATH del proceso ponga delante
         return None
     now = time.monotonic() if now is None else now
     _sudo_runs[:] = [t for t in _sudo_runs if now - t < 3600]
@@ -1336,8 +1336,7 @@ def _sudo_says_admin(name: str, now: float | None = None) -> bool | None:
         return None
     _sudo_runs.append(now)
     try:
-        r = runcmd.run(["sudo", "-n", "-l", "-U", name], capture_output=True, text=True, timeout=5,
-                           env={**os.environ, "LC_ALL": "C"})
+        r = runcmd.run(["sudo", "-n", "-l", "-U", name], capture_output=True, text=True, timeout=5)   # PATH fijo, LC_ALL=C
     except (OSError, subprocess.TimeoutExpired):
         return None
     if "may run the following" in (r.stdout or ""):

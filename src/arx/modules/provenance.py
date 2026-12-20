@@ -121,7 +121,7 @@ def _q(argv: list[str], timeout: int = 10, strict: bool = False, ok: tuple = (0,
     Con `strict`, un código fuera de `ok` o la falta de respuesta lanzan NoAnswer en vez de devolver None."""
     try:
         r = runcmd.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout,
-                            env={**os.environ, "LC_ALL": "C", "LANG": "C"}, via="maintenance")
+                            env={"LC_ALL": "C", "LANG": "C"}, via="maintenance")
     except (maintenance.MaintenanceUnavailable, subprocess.TimeoutExpired) as e:
         if strict:
             raise NoAnswer(f"{os.path.basename(argv[0])}: {e}") from e

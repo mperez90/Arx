@@ -80,7 +80,7 @@ def audit_status() -> str | None:
         return None
     try:
         r = runcmd.run(["auditctl", "-s"], capture_output=True, text=True, timeout=10,
-                           env={**os.environ, "LC_ALL": "C", "LANG": "C"})
+                           env={"LC_ALL": "C", "LANG": "C"})
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode != 0 or "enabled 0" in r.stdout:
@@ -2362,7 +2362,9 @@ def follow_start() -> bool:
     except OSError:
         text = None
     try:
-        proc = subprocess.Popen(_follow_cmd(text or None), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        argv = _follow_cmd(text or None)
+        exe, env = runcmd.prepare(argv)   # journalctl del sistema, con el entorno mínimo (como runcmd.run)
+        proc = subprocess.Popen(argv, executable=exe, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 text=True, errors="replace", bufsize=1)
     except OSError:
         return False

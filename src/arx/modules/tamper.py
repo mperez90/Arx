@@ -220,7 +220,7 @@ def _list_ruleset() -> dict | None:
         return None
     try:
         r = runcmd.run(["nft", "-j", "list", "ruleset"], capture_output=True, text=True, timeout=LIST_TIMEOUT_S,
-                           env={**os.environ, "LC_ALL": "C"})
+                           env={"LC_ALL": "C"})
         return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return None
