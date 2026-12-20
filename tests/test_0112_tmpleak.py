@@ -876,7 +876,7 @@ class TheReloadSaysWhatFailed(_Env):
 
 
 sys.path.insert(0, HERE)
-from _cuentas_fake import KEY as _KEY, _Gate as _AccountsGate, code_at as _code_at  # noqa: E402
+from _cuentas_fake import KEY as _KEY, TestKey as TestKeyHw, _Gate as _AccountsGate, code_at as _code_at  # noqa: E402,E501
 
 
 class CountersThatCannotBeSaved(_AccountsGate):
@@ -927,24 +927,171 @@ class CountersThatCannotBeSaved(_AccountsGate):
         self.assertIsNone(getattr(self.k, "auth_unsaved", None))
         self.assertEqual(self.marks(), [])
 
-    def test_a_gate_restarted_unsaved_refuses_the_window_in_progress(self):
+    def run_mark(self):
+        return selfprotect._unsaved_paths()[0]
+
+    def unsaved_restart(self, keep_run=True):
+        """Un código gastado (y lo que haya en memoria) sin poder guardarse; después, systemctl restart arx-gate: con la
+        marca de /run (el mismo arranque del sistema) o sin ella (un reinicio del sistema)."""
+        with self.full(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.k._persist_auth())
+        if not keep_run:
+            os.unlink(self.run_mark())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.start()
+        return out.getvalue()
+
+    def test_a_gate_restarted_in_the_same_boot_recovers_everything_from_run(self):
+        """tmpleak4 (a): la marca de /run lleva lo que no cupo, sellado; de cada contador se toma el mayor."""
+        self.start()
+        disk = self.k.auth["counters"]["mperez"]
+        with self.full(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.login("mperez", _KEY), "mperez")     # gastado con el disco lleno: solo en memoria
+        used = self.k.auth["counters"]["mperez"]
+        self.assertGreater(used, disk)
+        self.k.auth.setdefault("sk_counters", {})["k1"] = 10
+        self.k.auth.setdefault("fails", {}).setdefault("mperez", {})["telegram"] = {"streak": 7, "until": 0,
+                                                                                    "days": {"20991231": 7}}
+        out = self.unsaved_restart()
+        self.assertEqual(self.k.auth["counters"]["mperez"], used)          # exacto: el que se gastó
+        self.assertEqual(self.k.auth["sk_counters"]["k1"], 10)             # el del disco se quedó atrás
+        self.assertEqual(self.k.auth["fails"]["mperez"]["telegram"]["streak"], 7)
+        self.assertIsNone(self.k.auth.get("prudent"))                      # nada que el respaldo tenga que cubrir
+        self.assertFalse(self.k.auth.get("sk_relearn"))
+        self.assertIsNone(getattr(self.k, "auth_closed", None))
+        self.assertIn("los tomó de donde los dejó en /run", out)
+        self.assertEqual(self.marks(), [])
+        secret = self.secrets["mperez"]
+        self.assertNotEqual(self.login("mperez", _KEY, code=_code_at(secret, self.now)), "mperez")   # gastado
+        self.now += totp.STEP_S
+        self.assertEqual(self.login("mperez", _KEY, code=_code_at(secret, self.now)), "mperez")
+
+    def test_a_mark_that_cannot_be_believed_still_only_raises(self):
+        self.start()
+        self.k.auth.setdefault("sk_counters", {})["k1"] = 3
+        with self.full(), contextlib.redirect_stdout(io.StringIO()):
+            self.k._persist_auth()
+        from arx import tpmseal
+        real_open = tpmseal.state_open
+        with mock.patch.object(tpmseal, "state_open",
+                               lambda name, obj: ("forged", real_open(name, obj)[1]) if name and "sk_counters" in
+                               (obj or {}) and "governs" not in (obj or {}) else real_open(name, obj)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            self.start()
+        self.assertEqual(self.k.auth["sk_counters"]["k1"], 3)              # se toma igual (solo sube)
+        self.assertEqual(self.k.auth["prudent"]["why"], "unsaved")         # y el respaldo, por si acaso
+        self.assertIsNotNone(getattr(self.k, "auth_closed", None))
+
+    def test_after_a_reboot_the_backup_closes_codes_channels_and_keys(self):
+        """tmpleak4: sin la marca de /run (reinicio del sistema), el respaldo: ni la ventana en curso, R6 para lo remoto
+        y cada llave por reaprender."""
+        hw = TestKeyHw("fido", hardware=True)
+        self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
         self.start()
         self.assertEqual(self.login("mperez", _KEY), "mperez")
-        with self.full(), contextlib.redirect_stdout(io.StringIO()):
-            self.k._persist_auth()                              # el código de ahora, gastado y sin apuntar
-        with contextlib.redirect_stdout(io.StringIO()) as out:
-            self.start()                                        # systemctl restart arx-gate
+        out = self.unsaved_restart(keep_run=False)
         step = int(self.now // totp.STEP_S)
         self.assertEqual(self.k.auth["counters"]["mperez"], step + 1)   # tampoco el paso de más que acepta la ventana
-        self.assertIn("este rechaza los códigos de la ventana en curso", out.getvalue())
-        self.assertEqual(self.marks(), [])                     # ya guardado: la marca se quita
+        self.assertEqual(self.k.auth["prudent"]["why"], "unsaved")
+        kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
+        self.assertIn(kid, self.k.auth["sk_relearn"])
+        self.assertIn("pide a cada llave de seguridad el código de la cuenta", out)
         f = selfprotect.gate_health_findings(self.ask({"op": "status"}))
         self.assertEqual([(x["kind"], x["sev"]) for x in f], [("self_state_unsaved", "high")])
-        secret = self.secrets["mperez"]
-        for t in (self.now, self.now + totp.STEP_S):        # ni el código de ahora ni el siguiente…
-            self.assertNotEqual(self.login("mperez", _KEY, code=_code_at(secret, t)), "mperez")
-        self.now += 2 * totp.STEP_S
-        self.assertEqual(self.login("mperez", _KEY, code=_code_at(secret, self.now)), "mperez")   # …el de después sí
+        self.assertIn("cada llave de seguridad pide el código", f[0]["detail"])
+        self.assertEqual(self.marks(), [])                     # ya guardado: la marca se quita
+        self.assertIn(kid, (config.read_json(config.state_dir() / accounts.GATE_STATE, {}) or {}).get("sk_relearn", {}))
+
+    def key_request(self, hw, channel, code=None):
+        b = self.ask({"op": "auth_begin", "account": "mperez", "perm": "maintain", "action": "protect unlock",
+                      "channel": channel})
+        req = {"op": "authorize", "account": "mperez", "key": _KEY, "perm": "maintain", "action": "protect unlock",
+               "channel": channel, "sig": hw.sign(b["challenge"]["text"]), "nonce": b["challenge"]["nonce"]}
+        if code is not None:
+            req["code"] = code
+        return b, self.ask(req)
+
+    def test_a_key_to_relearn_needs_the_code_from_afar_once(self):
+        hw = TestKeyHw("fido", hardware=True)
+        self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
+        self.start()
+        kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
+        self.k.auth["sk_relearn"] = {kid: 1.0}
+        self.k.auth.pop("prudent", None)
+        secret, remote = self.secrets["mperez"], "remote:0a1b2c3d"
+        b, r = self.key_request(hw, remote)
+        self.assertTrue(b.get("code_too"))                               # el gate lo pide de antemano
+        self.assertEqual((r["ok"], r["why"]), (False, "key_code"))         # sin el código, no (y no cuenta como fallo)
+        self.now += totp.STEP_S
+        _b, r = self.key_request(hw, remote, code="000000" if _code_at(secret, self.now) != "000000" else "111111")
+        self.assertFalse(r["ok"])                                          # un código malo, tampoco
+        self.now += totp.STEP_S
+        _b, r = self.key_request(hw, remote, code=_code_at(secret, self.now))
+        self.assertTrue(r["ok"], r)
+        self.assertNotIn(kid, self.k.auth.get("sk_relearn") or {})        # reaprendida: su contador, el suelo nuevo
+        self.assertEqual(self.k.auth["sk_counters"][kid], hw.counter)
+        b, r = self.key_request(hw, remote)
+        self.assertFalse(b.get("code_too"))
+        self.assertTrue(r["ok"], r)                                        # ya sin código
+
+    def test_a_key_to_relearn_from_the_servers_terminal_needs_nothing_more(self):
+        hw = TestKeyHw("fido", hardware=True)
+        self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
+        self.start()
+        kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
+        self.k.auth["sk_relearn"] = {kid: 1.0}
+        b, r = self.key_request(hw, "local")
+        self.assertFalse(b.get("code_too"))
+        self.assertTrue(r["ok"], r)
+        self.assertNotIn(kid, self.k.auth.get("sk_relearn") or {})
+
+    def test_the_clients_send_the_code_with_the_signature_when_the_gate_asks(self):
+        hw = TestKeyHw("fido", hardware=True)
+        self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
+        self.start()
+        kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
+        secret, remote = self.secrets["mperez"], "remote:0a1b2c3d"
+        for client in ("session_auth", "_gate_auth"):
+            self.k.auth["sk_relearn"] = {kid: 1.0}
+            self.k.auth.pop("prudent", None)
+            asked = []
+
+            def ask(prompt):
+                low = prompt.lower()
+                if "código" in low:
+                    asked.append("code")
+                    self.now += totp.STEP_S
+                    return _code_at(secret, self.now)
+                if not hasattr(ask, "lines"):
+                    text = self.out.getvalue().rsplit("printf %s '", 1)[1].split("'", 1)[0]
+                    ask.lines = hw.sign(text).split("\n")
+                return ask.lines.pop(0) if ask.lines else ""
+            with contextlib.redirect_stdout(self.out):
+                if client == "session_auth":
+                    why, _grant = accounts.session_auth("mperez", "maintain", "protect unlock",
+                                                        lambda: ask("código"), lambda: _KEY, ask, channel=remote)
+                else:
+                    why, _r = accounts._gate_auth("mperez", "maintain", "protect unlock", ask, lambda p: _KEY,
+                                                  channel=remote)
+            self.assertIsNone(why, (client, why, self.out.getvalue()[-400:]))
+            self.assertEqual(asked, ["code"], client)
+            self.assertNotIn(kid, self.k.auth.get("sk_relearn") or {})
+
+    def test_a_copy_with_a_middle_counter_does_not_get_in_from_afar(self):
+        """El PoC del revisor (R1): con el contador perdido, una copia con uno intermedio entraba sin detectarse. Ahora,
+        sin el código de la cuenta, no entra; y la legítima sigue."""
+        hw = TestKeyHw("fido", hardware=True)
+        self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
+        self.start()
+        kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
+        self.k.auth["sk_relearn"] = {kid: 1.0}
+        self.k.auth.setdefault("sk_counters", {})[kid] = 5        # lo del disco; la legítima va por 10
+        copy = TestKeyHw("fido", hardware=True)
+        copy.counter = 7
+        _b, r = self.key_request(copy, "remote:0a1b2c3d")
+        self.assertEqual((r["ok"], r["why"]), (False, "key_code"))
+        self.assertEqual(self.k.auth["sk_counters"][kid], 5)       # ni fija el suelo
+
 
     def test_a_clean_restart_keeps_the_window_in_progress(self):
         self.start()

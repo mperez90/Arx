@@ -4027,16 +4027,20 @@ ES = {
         '⚠ gate: su cola estaba llena y descartó lo primero que había visto ({n}); cuenta lo que descarta',
     '⚠ gate: the counters of used codes and the failures could not be saved ({e}); if it restarted now it would refuse the codes of the window in progress':
         '⚠ gate: no pudo guardar los contadores de códigos usados ni los fallos ({e}); si se reiniciara ahora, rechazaría los códigos de la ventana en curso',
+    '▸ gate: the gate before could not save the counters of used codes and keys; this one took them from where it left them in /run':
+        '▸ gate: el gate anterior no pudo guardar los contadores de códigos usados ni de las llaves; este los tomó de donde los dejó en /run',
+    "this once, the security key also needs the account's authenticator code (the gate could not keep its counter): run the command again":
+        'esta vez, la llave de seguridad necesita además el código del autenticador de la cuenta (el gate no pudo conservar su contador): vuelve a ejecutar la orden',
     '▸ gate: the counters of used codes and the failures are saved again':
         '▸ gate: los contadores de códigos usados y los fallos vuelven a guardarse',
-    '⚠ gate: the gate before could not save the counters of used codes; this one refuses the codes of the window in progress (the next code works)':
-        '⚠ gate: el gate anterior no pudo guardar los contadores de códigos usados; este rechaza los códigos de la ventana en curso (el siguiente código vale)',
+    "⚠ gate: the gate before could not save the counters of used codes and keys; this one refuses the codes of the window in progress, makes remote channels wait and asks each security key for the account's code the first time it is used from afar":
+        '⚠ gate: el gate anterior no pudo guardar los contadores de códigos usados ni de las llaves; este rechaza los códigos de la ventana en curso, hace esperar a los canales remotos y pide a cada llave de seguridad el código de la cuenta la primera vez que se use a distancia',
     "Arx's gate could not save the counters of used codes and the failed attempts ({why}) since {at}: they hold in its memory, but a restart of the gate would forget them":
         'el gate de Arx no puede guardar los contadores de códigos usados ni los intentos fallidos ({why}) desde {at}: siguen valiendo en su memoria, pero un reinicio del gate los olvidaría',
     'free space where Arx keeps its state (/var/lib/arx). Meanwhile, if the gate restarts it refuses the codes of the window in progress (the next code works)':
         'libera sitio donde Arx guarda su estado (/var/lib/arx). Mientras, si el gate se reinicia, rechaza los códigos de la ventana en curso (el siguiente código vale)',
-    "Arx's gate restarted without having saved the counters of used codes and the failed attempts (unsaved since {at}): it refused the codes of the window in progress, and the failed attempts of that time were forgotten":
-        'el gate de Arx se reinició sin haber guardado los contadores de códigos usados ni los intentos fallidos (sin guardar desde {at}): rechazó los códigos de la ventana en curso, y los intentos fallidos de ese rato se olvidaron',
+    "Arx's gate restarted without being able to recover the counters of used codes, of the security keys and the failed attempts (unsaved since {at}): it refuses the codes of the window in progress, remote channels wait the maximum and each security key needs the account's code the first time it is used from afar":
+        'el gate de Arx se reinició sin poder recuperar los contadores de códigos usados, de las llaves de seguridad ni los intentos fallidos (sin guardar desde {at}): rechaza los códigos de la ventana en curso, los canales remotos esperan lo máximo y cada llave de seguridad pide el código de la cuenta la primera vez que se use a distancia',
     'a restart of the gate while it could not write its state: look at the free space where Arx keeps its state and at who restarted the gate':
         'un reinicio del gate mientras no podía escribir su estado: mira el sitio libre donde Arx guarda su estado y quién reinició el gate',
     "the gate's writer has not finished a round since {at} with {n} waiting: what the gate decides and sees does not reach the disk":
