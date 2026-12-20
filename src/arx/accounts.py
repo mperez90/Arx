@@ -1567,6 +1567,91 @@ def _announce_again(req: dict) -> dict | None:
     return None
 
 
+UNTAKEN_ALARM_S = 900.0   # revisión S2: tanto tiempo sin que el gate tome lo que el guardián tiene que escribir, se dice
+_UNTAKEN: dict = {}       # fichero → {"since": la primera negativa, "last": la última} (monotónico)
+
+
+def _untaken_clock() -> float:
+    return time.monotonic()
+
+
+def announce_intent(file: str, sha256: str) -> str:
+    """Ver _announce_intent. Y apunta desde cuándo el gate no toma lo de ese fichero, y la última vez que se negó
+    (untaken_findings)."""
+    said = _announce_intent(file, sha256)
+    if said == "wait":
+        now = _untaken_clock()
+        _UNTAKEN.setdefault(file, {"since": now, "last": now})["last"] = now
+    else:
+        _UNTAKEN.pop(file, None)
+    return said
+
+
+def _retry_untaken(file: str) -> None:
+    """Revisión T1: trusttime.json y maintainers.pinned se reintentan de tarde en tarde (la siguiente hora firmada, la
+    siguiente consulta): antes de avisar, el barrido lo vuelve a pedir. Si ya no hay nada pendiente, se olvida.
+    pkgseal.json y sus llaves los reintenta su propia pasada (al minuto, y cada vez más tarde)."""
+    try:
+        if file == "trusttime":
+            from arx.modules import trusttime
+            left = trusttime.retry_pending()
+        elif file == "maintainers":
+            from arx import relsig
+            left = relsig.retry_pending()
+        else:
+            return
+    except Exception:  # noqa: BLE001 - reintentar nunca rompe el barrido
+        return
+    if left is None:
+        _UNTAKEN.pop(file, None)
+
+
+def untaken_findings(now: float | None = None) -> list[dict]:
+    """En cada barrido del guardián: lo que el gate lleva UNTAKEN_ALARM_S sin tomar (lo que solo escribe el guardián
+    se queda sin escribir mientras tanto). Alto: o el gate no reconoce al guardián, o no le contesta. Solo si la
+    última petición, hecha pasado ese plazo, también se negó (T1): lo que no se ha vuelto a pedir, se pide antes."""
+    now = _untaken_clock() if now is None else now
+    for f in [f for f, st in list(_UNTAKEN.items())
+              if now - st["since"] >= UNTAKEN_ALARM_S and st["last"] - st["since"] < UNTAKEN_ALARM_S]:
+        _retry_untaken(f)
+    late = sorted(f for f, st in _UNTAKEN.items() if st["last"] - st["since"] >= UNTAKEN_ALARM_S)
+    if not late:
+        return []
+    mins = int((now - min(_UNTAKEN[f]["since"] for f in late)) // 60)
+    return [{"sev": "high", "kind": "self_writes_untaken", "item": "|".join(late),
+             "detail": tr("Arx's gate has not taken what the guard has to write for {m} min ({files}): Arx keeps it "
+                          "unwritten and asks again later", m=mins, files=", ".join(late)),
+             "why": tr("the gate does not recognize the guard or does not answer it; until it does, the package seal "
+                       "and the trusted time are not updated: look at arx status and the gate's journal"),
+             "fp_key": f"self_writes_untaken|{'|'.join(late)}"}]
+
+
+def _announce_intent(file: str, sha256: str) -> str:
+    """Antes de escribir un fichero que solo escribe el guardián (pkgseal.json, pkgseal-keys.gpg, trusttime.json,
+    maintainers.pinned): la huella de lo que va a escribir. El gate reconoce ese contenido aunque el anuncio de después
+    (`announce`) le llegue tarde; lo que escriba otro sigue siendo un aviso crítico. Solo el guardián del servicio.
+
+    Devuelve «ok» (el gate tiene la huella: escribir), «none» (no hay gate que mande, o es uno que no conoce el anuncio
+    previo: escribir como siempre) o «wait» (hay un gate que manda y no la tomó tras los reintentos: NO escribir; quien
+    llama lo deja para la vuelta siguiente, y así nunca hay un fichero vigilado escrito sin que el gate lo sepa)."""
+    if not config.in_service():
+        return "none"
+    if not _GATE["seen"] and not gate_rules():
+        return "wait" if governs_mark() else "none"
+    req = {"op": "wrote", "file": file, "intent": True, "sha256": sha256}
+    r = _ask_gate(req, timeout=5.0)
+    for wait in ANNOUNCE_RETRY_S:   # recién arrancado, el gate puede tardar en reconocerlo; o no contestó a tiempo
+        if r is not None and (r.get("ok") or r.get("why") not in ("grant", "busy")):
+            break
+        time.sleep(wait)
+        r = _ask_gate(req, timeout=5.0)
+    if r is not None and r.get("ok"):
+        return "ok"
+    if r is not None and r.get("why") not in ("grant", "busy"):
+        return "none"   # un gate de antes del anuncio previo (contesta «changed»): como siempre
+    return "wait"
+
+
 _ATTEST: dict = {}
 UNATTESTED_ALARM_S = 10.0     # lo que se espera al anuncio de quien escribió antes de dar por huérfano el fichero
 
