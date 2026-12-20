@@ -38,6 +38,7 @@ from arx.modules import dnswatch, netnew, proposals, response, selfnet, sensors 
 
 T0 = 1_800_000_000.0
 _REAL_NFT_SETUP = response.nft._nft_setup
+_REAL_SSHSLOW_NET = response.nft._nft_setup_sshslow_net
 
 
 class Isolated(unittest.TestCase):
@@ -302,6 +303,27 @@ class TheBrakeAgainstADistributedCampaign(Isolated):
         now = datetime.now(timezone.utc)
         for i in range(2):
             response.handle(brute(f"45.12.{i}.1", fails=5000, invalid_users=list("abcd")), enforce=True, cfg={}, now=now)
+
+    def test_what_is_legitimate_inside_a_slowed_64_never_shares_its_limit(self):
+        """W1: el freno del /64 entero deja fuera de su límite lo legítimo que haya dentro (orígenes conocidos, sesiones
+        de administración, lo propio): la regla lo excluye antes del medidor."""
+        self.patch(response, "_known_origins", lambda: {"2a01:4f8:aa:2::99", "203.0.113.5"})
+        self.calls.clear()
+        self.patch(response.nft, "_nft_setup_sshslow", lambda: True)
+        self.patch(response.nft, "_table_listing", lambda: "table inet arx {\n}\n")
+        scripts = []
+        real_run = response.subprocess.run
+
+        def run(argv, **kw):
+            if list(argv[:2]) == ["nft", "-f"]:
+                scripts.append(kw.get("input") or "")
+            return real_run(argv, **kw)
+        self.patch(response.subprocess, "run", run)
+        self.assertTrue(_REAL_SSHSLOW_NET())
+        text = "".join(scripts)
+        self.assertIn("add element inet arx sshslow_ok6 { 2a01:4f8:aa:2::99 }", text)
+        rule = next(x for x in text.splitlines() if "@sshslow6n" in x)
+        self.assertLess(rule.index("!= @sshslow_ok6"), rule.index("meter arx_sshn6"))
 
     def test_rotating_inside_a_64_with_the_ceiling_full_blocks_the_64(self):
         """V1, prueba [r6]: techo lleno y 40 direcciones del mismo /64. Antes: 40 frenos y ninguna red. Ahora la
@@ -624,26 +646,98 @@ class KnownOrigins(Isolated):
         again = response.handle({**f, "fp_key": f"{f['fp_key']}|otra"}, enforce=True, cfg={}, now=self.now)
         self.assertIn("ya frenada", again["status"])
 
-    def test_without_nftables_ufw_slows_ssh_instead_of_cutting(self):
-        """V2: sin nftables, con ufw: `ufw prepend limit … from <ip> … port <ssh>`, no un deny."""
-        from arx.modules.response import actuators
+    def ufw(self, rules, answer="Rule inserted"):
+        """Un ufw de mentira: `status numbered` con estas reglas; lo que se añade contesta `answer`."""
         self.patch(response, "_nft_available", lambda: False)
         self.patch(response.shutil, "which", lambda c: "/usr/sbin/ufw" if c == "ufw" else None)
         self.patch(response, "_ufw_active", lambda: True)
         self.patch(response, "ssh_ports", lambda: {22, 2222})
+        listing = "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n"
+        listing += "".join(f"[{i:2}] {to:<26} {act:<11} {frm:<26}{('# ' + c) if c else ''}\n"
+                           for i, (to, act, frm, c) in enumerate(rules, 1))
+
+        class R:
+            def __init__(self, out=""):
+                self.stdout, self.stderr, self.returncode = out, "", 0
+
+        def run(argv, **kw):
+            self.calls.append(list(argv))
+            if list(argv[:3]) == ["ufw", "status", "numbered"]:
+                return R(listing)
+            if argv[:1] == ["ufw"]:
+                return R(answer)
+            return R()
+        self.patch(response.subprocess, "run", run)
+
+    def test_without_nftables_ufw_slows_ssh_instead_of_cutting(self):
+        """V2/W3: sin nftables, con ufw: `limit` (no un deny), en el sitio de la primera ALLOW de SSH, por detrás de un
+        deny del administrador."""
+        from arx.modules.response import actuators
+        self.ufw([("Anywhere", "DENY IN", "198.51.100.0/24", None), ("22/tcp", "ALLOW IN", "Anywhere", None),
+                  ("2222/tcp", "ALLOW IN", "Anywhere", None)])
         f = vol("203.0.113.62", users=("root",), known=True, key_users=["ana"])
         out = response.handle(f, enforce=True, cfg={}, now=self.now)
         self.assertEqual(out["revert"]["tool"], "ufw_limit", out["status"])
-        ran = [" ".join(c) for c in self.calls if c[:1] == ["ufw"]]
-        self.assertIn("ufw prepend limit proto tcp from 203.0.113.62 to any port 22 comment arx", ran)
-        self.assertIn("ufw prepend limit proto tcp from 203.0.113.62 to any port 2222 comment arx", ran)
-        self.assertFalse([c for c in ran if " deny " in f" {c} "])
+        ran = [" ".join(c) for c in self.calls if c[:1] == ["ufw"] and c[1] != "status"]
+        self.assertIn("ufw insert 2 limit proto tcp from 203.0.113.62 to any port 22 comment arx", ran)
+        self.assertIn("ufw insert 3 limit proto tcp from 203.0.113.62 to any port 2222 comment arx", ran)
+        self.assertFalse([c for c in ran if " deny " in f" {c} " or "prepend" in c])
         self.assertEqual(response._revert_argv(out["revert"])[:4], ["ufw", "delete", "limit", "proto"])
         status = ("Status: active\n\nTo                         Action      From\n--                         ------      ----\n"
                   "22/tcp                     LIMIT       203.0.113.62               # arx\n"
                   "2222/tcp                   LIMIT       203.0.113.62               # arx\n")
         with mock.patch.object(actuators.runcmd, "run", lambda *a, **k: type("R", (), {"stdout": status})()):
             self.assertTrue(actuators._ufw_has_rule(out["revert"]))
+
+    def test_without_an_ssh_allow_a_limit_is_not_added(self):
+        """W3: sin ninguna ALLOW que deje entrar a esa dirección por SSH, un `limit` lo abriría: no se pone."""
+        self.ufw([("80/tcp", "ALLOW IN", "Anywhere", None)])
+        out = response.handle(vol("203.0.113.63", users=("root",), known=True, key_users=["ana"]), enforce=True,
+                              cfg={}, now=self.now)
+        self.assertNotEqual((out.get("revert") or {}).get("tool"), "ufw_limit", out["status"])
+        self.assertFalse([c for c in self.calls if c[:2] == ["ufw", "insert"]])
+        # el perfil OpenSSH abre el 22, no el 2222: un `limit` en el 2222 lo abriría
+        from arx.modules.response import actuators
+        rules = [{"n": 1, "to": "OpenSSH", "action": "ALLOW", "from": "Anywhere", "comment": None, "v6": False}]
+        self.assertEqual(actuators.ufw_limit_position("203.0.113.63", 22, rules), 1)
+        self.assertIsNone(actuators.ufw_limit_position("203.0.113.63", 2222, rules))
+
+    def test_an_identical_rule_of_the_administrator_is_never_adopted(self):
+        """W2: una regla igual del administrador (sin el comentario de Arx) no se toca ni se registra: ufw le pondría
+        «arx» y al caducar Arx la borraría. Ni con `limit` ni con el `deny` de siempre."""
+        self.ufw([("22/tcp", "LIMIT IN", "203.0.113.64", None), ("2222/tcp", "LIMIT IN", "203.0.113.64", None),
+                  ("Anywhere", "DENY IN", "203.0.113.65", None), ("22/tcp", "ALLOW IN", "Anywhere", None),
+                  ("2222/tcp", "ALLOW IN", "Anywhere", None)])
+        out = response.handle(vol("203.0.113.64", users=("root",), known=True, key_users=["ana"]), enforce=True,
+                              cfg={}, now=self.now)
+        self.assertTrue(out["revert"]["existing"], out["status"])
+        self.assertIn("regla tuya de ufw", out["status"])
+        done, rv = response.tier1._respond_ip(brute("203.0.113.65"), {"ip": "203.0.113.65"}, {}, 60)
+        self.assertTrue(rv["existing"], done)
+        self.assertFalse([c for c in self.calls if c[:2] in (["ufw", "insert"], ["ufw", "prepend"])])
+        self.assertEqual(response._load_blocks(), [])
+
+    def test_a_rule_ufw_skips_because_of_another_one_is_not_ours(self):
+        """W2/W3 (visto en el lab): ufw «salta» un limit si el administrador ya tiene una regla para esa dirección y ese
+        puerto con otra acción (un deny): no se registra un freno que no existe."""
+        self.ufw([("22/tcp", "ALLOW IN", "Anywhere", None), ("2222/tcp", "ALLOW IN", "Anywhere", None)],
+                 answer="Skipping inserting existing rule")
+        out = response.handle(vol("203.0.113.67", users=("root",), known=True, key_users=["ana"]), enforce=True,
+                              cfg={}, now=self.now)
+        self.assertNotEqual((out.get("revert") or {}).get("tool"), "ufw_limit", out["status"])
+        self.assertFalse([b for b in response._load_blocks() if (b.get("revert") or {}).get("tool") == "ufw_limit"])
+        self.ufw([("22/tcp", "DENY IN", "203.0.113.68", None), ("22/tcp", "ALLOW IN", "Anywhere", None),
+                  ("2222/tcp", "DENY IN", "203.0.113.68", None), ("2222/tcp", "ALLOW IN", "Anywhere", None)])
+        out = response.handle(vol("203.0.113.68", users=("root",), known=True, key_users=["ana"]), enforce=True,
+                              cfg={}, now=self.now)
+        self.assertTrue(out["revert"].get("existing"), out["status"])   # la del administrador manda: no se añade nada
+
+    def test_a_rule_ufw_says_it_updated_is_not_ours(self):
+        """W2: si aun así ufw contesta «Rule updated» (adoptó una igual de otro), no se registra."""
+        self.ufw([("22/tcp", "ALLOW IN", "Anywhere", None)], answer="Rule updated")
+        done, rv = response.tier1._respond_ip(brute("203.0.113.66"), {"ip": "203.0.113.66"}, {}, 60)
+        self.assertTrue(rv["existing"], done)
+        self.assertEqual(response._load_blocks(), [])
 
     def test_an_existing_block_is_not_said_to_be_short(self):
         """N3: si ya estaba bloqueada (el origen de una intrusión, sin plazo), no se invita a levantarla."""

@@ -1450,10 +1450,28 @@ def _nft_setup_sshslow() -> bool:
     return r.returncode == 0
 
 
+def _sshslow_ok6() -> list[str]:
+    """W1: las direcciones IPv6 que nunca comparten el freno de su /64: los orígenes de un acceso que la base conoce, las
+    sesiones de administración recientes (ssh-peers) y lo propio del host (selfnet)."""
+    out = set()
+    try:
+        for ip in set(netmem._known_origins()) | set(selfnet.raw()):
+            c = selfnet.canon(ip)
+            if c and ":" in c and ipaddress.ip_address(c).is_global:
+                out.add(c)
+    except Exception as _err:  # noqa: BLE001 - sin saberlo, el freno del /64 no exime a nadie
+        vitals.swallowed("response._sshslow_ok6", _err)
+    return sorted(out)[:SSHSLOW_OK_MAX]
+
+
+SSHSLOW_OK_MAX = 4096
+
+
 def _nft_setup_sshslow_net() -> bool:
-    """V1: el freno de SSH por /64. Un /64 es de un mismo sitio: quien rota direcciones dentro de él comparte UN límite
-    (la clave del medidor es el /64, no la dirección). Aparte del freno por dirección: un nft o un kernel que no lo
-    admita no deja al host sin aquel."""
+    """V1/W1: el freno de SSH por /64. Un /64 es de un mismo sitio: quien rota direcciones dentro de él comparte UN límite
+    (la clave del medidor es el /64, no la dirección). Lo legítimo que haya dentro (sshslow_ok6, que se pone al día cada
+    vez) no pasa por ese límite: si no, el atacante se quedaría cada hueco y quien administra apenas entraría. Aparte
+    del freno por dirección: un nft o un kernel que no lo admita no deja al host sin aquel."""
     if not _nft_setup_sshslow():
         return False
     listing = _table_listing()
@@ -1463,11 +1481,24 @@ def _nft_setup_sshslow_net() -> bool:
     if "set sshslow6n " not in listing:
         script.append(f"add set inet arx sshslow6n {{ type ipv6_addr; flags interval, timeout; "
                       f"size {_base.NFT_SET_SIZE}; }}")
-    if "@sshslow6n" not in _nft_chain(listing, "input"):
-        script.append("add rule inet arx input ct state new tcp dport @sshports ip6 saddr @sshslow6n meter arx_sshn6 "
+    if "set sshslow_ok6 " not in listing:
+        script.append(f"add set inet arx sshslow_ok6 {{ type ipv6_addr; size {SSHSLOW_OK_MAX}; }}")
+    ok = _sshslow_ok6()
+    script += ["flush set inet arx sshslow_ok6"] + ([f"add element inet arx sshslow_ok6 {{ {', '.join(ok)} }}"] if ok else [])
+    chain = _nft_chain(listing, "input")
+    if "@sshslow6n" in chain and "@sshslow_ok6" not in chain:   # la regla de antes, sin la excepción: se cambia
+        try:
+            handles = runcmd.run(["nft", "-a", "list", "chain", "inet", "arx", "input"], capture_output=True,
+                                 text=True, timeout=15).stdout or ""
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        for line in handles.splitlines():
+            if "@sshslow6n" in line and (m := re.search(r"# handle (\d+)\s*$", line)):
+                script.append(f"delete rule inet arx input handle {m.group(1)}")
+    if "@sshslow_ok6" not in chain:
+        script.append("add rule inet arx input ct state new tcp dport @sshports ip6 saddr @sshslow6n "
+                      "ip6 saddr != @sshslow_ok6 meter arx_sshn6 "
                       f"{{ ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over {SSHSLOW_RATE} }} drop")
-    if not script:
-        return True
     try:
         r = runcmd.run(["nft", "-f", "-"], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):

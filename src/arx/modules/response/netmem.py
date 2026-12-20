@@ -561,27 +561,41 @@ def _slow_ssh(finding: dict, a, now, net=None) -> dict | None:
 
 
 def _ufw_limit(finding: dict, ip: str, now) -> dict | None:
-    """V2: sin nftables, el freno de SSH con ufw (`limit` por dirección de origen hacia los puertos de SSH), con el
-    mismo plazo corto y fijo. La reversión, o None si no se pudo."""
+    """V2/W2/W3: sin nftables, el freno de SSH con ufw (`limit` por dirección de origen hacia los puertos de SSH), con
+    el mismo plazo corto y fijo. Cada regla va en el sitio de la primera ALLOW que dejaría entrar a esa dirección por ese
+    puerto (un `limit` también acepta: delante de un deny del administrador lo saltaría); sin ninguna, no se pone. Una
+    regla igual del administrador no se toca ni se registra. La reversión, o None si no se pudo."""
     if not (shutil.which("ufw") and nft._ufw_active()):
         return None
     ports = sorted(p for p in policy.ssh_ports() if isinstance(p, int) and 0 < p < 65536)[:8] or [22]
     rv = {"tool": "ufw_limit", "ip": ip, "ports": ports, "comment": actuators.UFW_COMMENT}
+    rules = actuators.ufw_rules()
+    if rules is None:
+        return None
+    mine = [p for p in ports if not actuators.ufw_foreign_same(ip, p, rules)]
+    if not mine:   # el administrador ya la limita en todos: nada que poner ni registrar
+        return {**rv, "existing": True}
+    if any(actuators.ufw_limit_position(ip, p, rules) is None for p in mine):
+        return None   # SSH no está abierto por ufw para ella: un `limit` lo abriría
+    rv["ports"] = mine
     with intents._write_ahead(finding, rv, _base.SSHSLOW_TTL_MIN) as w:
         if not w.ok:
             return None
         done = []
-        for port in ports:
-            r = runcmd.run(["ufw", "prepend", "limit", "proto", "tcp", "from", ip, "to", "any", "port", str(port),
-                            "comment", actuators.UFW_COMMENT], capture_output=True, text=True, timeout=15)
-            if r.returncode != 0:
+        for port in mine:
+            pos = actuators.ufw_limit_position(ip, port)   # las posiciones cambian con cada regla que entra
+            if pos is None:
+                break
+            r = runcmd.run(["ufw", "insert", str(pos), "limit", "proto", "tcp", "from", ip, "to", "any", "port",
+                            str(port), "comment", actuators.UFW_COMMENT], capture_output=True, text=True, timeout=15)
+            if not actuators.ufw_added(r, {**rv, "ports": [port]}):
                 break
             done.append(port)
-        if len(done) == len(ports):
+        if len(done) == len(mine):
             w.commit(now=now)
         elif done:   # a medias: lo puesto se quita (nada queda sin registro)
             actuators._apply_revert({**rv, "ports": done})
-    return rv if len(done) == len(ports) else None
+    return rv if len(done) == len(mine) else None
 
 
 def _when_full(finding: dict, ip: str, cfg: dict | None, now, ttl_min: int | None = None) -> tuple[str, dict | None]:
@@ -669,6 +683,8 @@ def _net_block(finding: dict, cfg: dict | None, now, ttl_min: int | None) -> tup
                       "down in the kernel ({d}); its open sessions and other services go on · if it is yours:  arx "
                       "unblock {ip}", d=_span_text(_base.SSHSLOW_TTL_MIN), ip=ip), rv
         if not nft._nft_available() and (rv := _ufw_limit(finding, ip, now)):   # V2: sin nftables, con ufw
+            if rv.get("existing"):
+                return tr("this address already has a rule of yours in ufw for SSH: left as it is"), rv
             return tr("someone this server knows logs in from this address: new SSH connections from it are slowed "
                       "down by ufw ({d}); its open sessions and other services go on · if it is yours:  arx unblock "
                       "{ip}", d=_span_text(_base.SSHSLOW_TTL_MIN), ip=ip), rv

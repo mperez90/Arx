@@ -1,6 +1,7 @@
 """Arx · response · actuators: las acciones y su reversión: suspender, apartar, contener, estrangular, deshacer (revisión 0.1.2, 05-B R4)."""
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import shutil
@@ -317,6 +318,77 @@ def _ufw_has_rule(rv: dict) -> bool | None:
                    for ln in out.splitlines())
     port, proto = rv.get("port"), rv.get("proto")
     return any("DENY" in ln and ln.split()[0] == f"{port}/{proto}" and ours(ln) for ln in out.splitlines() if ln.split())
+
+
+# W2/W3 (revisión de la pista de respuesta): las reglas de ufw tal como las numera (`ufw status numbered`), para no adoptar
+# una regla igual del administrador (ufw le cambia el comentario a «arx», «Rule updated», y al caducar Arx la borraría)
+# y para poner un `limit` (que también acepta) justo antes de la primera ALLOW de SSH, nunca por delante de un deny suyo
+_UFW_NUM_RE = re.compile(r"^\[\s*(\d+)\]\s+(.+?)\s{2,}(ALLOW|DENY|REJECT|LIMIT)(?:\s+(?:IN|OUT|FWD))?\s{2,}(.+?)"
+                         r"\s*(?:#\s*(.*?))?\s*$")
+
+
+def ufw_rules() -> list[dict] | None:
+    """[{n, to, action, from, comment, v6}] de `ufw status numbered`, o None si no se puede preguntar."""
+    if not shutil.which("ufw"):
+        return None
+    try:
+        out = runcmd.run(["ufw", "status", "numbered"], capture_output=True, text=True, timeout=15).stdout or ""
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    rules = []
+    for line in out.splitlines():
+        m = _UFW_NUM_RE.match(line.strip())
+        if m:
+            to, frm = m.group(2).strip(), m.group(4).strip()
+            rules.append({"n": int(m.group(1)), "to": to.replace(" (v6)", ""), "action": m.group(3),
+                          "from": frm.replace(" (v6)", ""), "comment": (m.group(5) or "").strip() or None,
+                          "v6": "(v6)" in to or "(v6)" in frm})
+    return rules
+
+
+def ufw_foreign_same(ip: str, port: int | None = None, rules: list | None = None) -> bool:
+    """¿Tiene ya el administrador una regla para esa misma dirección y destino (sin el comentario «arx»), con la acción
+    que sea? Para `port` None, «from <ip>» hacia cualquier sitio (el deny de siempre); con `port`, «… port <port>/tcp»
+    (el limit). ufw no pondría la de Arx (la «salta», o le cambia el comentario a la suya): se respeta la suya."""
+    rules = ufw_rules() if rules is None else rules
+    want_to = "Anywhere" if port is None else f"{port}/tcp"
+    return any(r["to"] == want_to and r["from"] == ip and r["comment"] != UFW_COMMENT for r in rules or ())
+
+
+def ufw_limit_position(ip: str, port: int, rules: list | None = None) -> int | None:
+    """W3: dónde va el `limit` de esta dirección: en el sitio de la primera ALLOW que dejaría entrar a esa dirección por
+    ese puerto (lo de antes, también un deny del administrador, sigue mandando). None si no hay ninguna: entonces SSH no
+    está abierto por ufw para ella, y un `limit` (que también acepta) lo abriría."""
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return None
+    to_ok = {str(port), f"{port}/tcp", "Anywhere"} | ({"OpenSSH", "ssh", "SSH"} if port == 22 else set())
+    for r in ufw_rules() if rules is None else rules or ():
+        if r["action"] != "ALLOW" or r["v6"] != (a.version == 6):
+            continue
+        if r["to"] not in to_ok:   # el perfil OpenSSH es el 22: no abre otro puerto
+            continue
+        frm = r["from"]
+        try:
+            covers = frm == "Anywhere" or a in ipaddress.ip_network(frm, strict=False)
+        except ValueError:
+            covers = False
+        if covers:
+            return r["n"]
+    return None
+
+
+def ufw_added(r, rv: dict) -> bool:
+    """¿Lo que contestó ufw dice que la regla es de Arx? «Rule inserted/added» sí. «Rule updated» no (adoptó una igual
+    de otro y le cambió el comentario). «Skipping» solo si la que ya estaba es exactamente la de Arx, con su comentario
+    (ufw también «salta» una del administrador para el mismo destino con otra acción)."""
+    said = (getattr(r, "stdout", "") or "") + (getattr(r, "stderr", "") or "")
+    if getattr(r, "returncode", 1) != 0 or "Rule updated" in said:
+        return False
+    if "Rule inserted" in said or "Rule added" in said:
+        return True
+    return "Skipping" in said and _ufw_has_rule({**rv, "comment": UFW_COMMENT}) is True
 
 
 def _apply_revert(revert) -> str | None:
