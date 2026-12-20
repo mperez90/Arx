@@ -295,7 +295,7 @@ class ExecWatchTests(unittest.TestCase):
         # los pids de los eventos fingidos (4242, 7001…) son de mentira: su entorno no puede salir del proceso que tenga
         # ese pid en esta máquina (en la CI, un python con el PATH de hostedtoolcache daba «entorno inyectado» a veces)
         self.injected_env = execwatch._injected_env
-        p = mock.patch.object(execwatch, "_injected_env", lambda pid: [])
+        p = mock.patch.object(execwatch, "_injected_env", lambda pid, start=None: [])
         p.start()
         self.addCleanup(p.stop)
 
@@ -515,11 +515,11 @@ class ExecWatchTests(unittest.TestCase):
         env = b"PATH=/tmp/x:/usr/bin\0LD_PRELOAD=/tmp/l.so\0"
         with mock.patch("builtins.open", mock.mock_open(read_data=env)):
             with mock.patch.object(self.x, "_stat", lambda pid: (1, 778)):
-                self.assertEqual(self.x._injected_env(4242, 777), [])                # otro proceso con ese pid
+                self.assertEqual(self.injected_env(4242, 777), [])                # otro proceso con ese pid
             with mock.patch.object(self.x, "_stat", mock.Mock(side_effect=[(1, 777), (1, 778)])):
-                self.assertEqual(self.x._injected_env(4242, 777), [])                # reutilizado mientras se leía
+                self.assertEqual(self.injected_env(4242, 777), [])                # reutilizado mientras se leía
             with mock.patch.object(self.x, "_stat", lambda pid: (1, 777)):
-                self.assertEqual(self.x._injected_env(4242, 777), ["LD_PRELOAD", "PATH"])   # el mismo: se avisa
+                self.assertEqual(self.injected_env(4242, 777), ["LD_PRELOAD", "PATH"])   # el mismo: se avisa
 
     def test_a_declared_script_is_not_blamed_for_whoever_reuses_its_pid(self):
         d = tempfile.mkdtemp()
@@ -532,7 +532,8 @@ class ExecWatchTests(unittest.TestCase):
         env = b"PATH=/home/runner/.local/bin:/usr/bin\0"                            # el de otro proceso
         with mock.patch("builtins.open", mock.mock_open(read_data=env)), \
                 mock.patch.object(self.x, "_shebang", lambda path: ("/usr/bin/env", "python3")), \
-                mock.patch.object(self.x, "_stat", lambda pid: (1, 99999)):
+                mock.patch.object(self.x, "_stat", lambda pid: (1, 99999)), \
+                mock.patch.object(self.x, "_injected_env", self.injected_env):   # el de verdad: aquí se prueba él
             self.assertFalse(self.x.sshd_preauth(ev, {py}, sessions=True), ev)
         self.assertNotIn("env_injected", ev)
 
@@ -546,8 +547,8 @@ class ExecWatchTests(unittest.TestCase):
             if st and self.x._read(f"/proc/{p.pid}/cmdline").startswith("sleep"):
                 break
             time.sleep(0.01)
-        self.assertEqual(self.x._injected_env(p.pid, st[1]), ["PATH"])
-        self.assertEqual(self.x._injected_env(p.pid, st[1] + 1), [])
+        self.assertEqual(self.injected_env(p.pid, st[1]), ["PATH"])
+        self.assertEqual(self.injected_env(p.pid, st[1] + 1), [])
 
     def test_a_declared_command_that_execs_the_real_one_is_still_declared(self):
         """Lockout: un envoltorio `exec /usr/bin/sss_ssh_authorizedkeys "$@"` reemplaza su proceso."""
