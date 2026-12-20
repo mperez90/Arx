@@ -373,6 +373,25 @@ class OldBlockSetsGetACeiling(unittest.TestCase):
         add = next(x for x in self.scripts[0].splitlines() if x.startswith("add element inet arx block_ipv4"))
         self.assertIn("203.0.113.99 timeout", add)
 
+    def test_what_arrives_while_the_transaction_is_built_is_put_back_at_once(self):
+        """R4: un bloqueo anotado justo después de leer el registro, y añadido al set viejo antes de que se cambiara,
+        vuelve al set nuevo en el acto (sin esperar al barrido ni anunciarse como un borrado)."""
+        from arx.modules.response import blocking
+        now = datetime.now(timezone.utc)
+        late = {"fp": "y", "kind": "auth_bruteforce", "revert": {"tool": "nft_ip", "ip": "203.0.113.77"},
+                "expires_at": (now + timedelta(minutes=30)).isoformat()}
+        reads = []
+
+        def load():
+            reads.append(1)
+            return [late] if len(reads) > 1 else []   # la primera lectura (al preparar) aún no lo ve
+        with mock.patch.object(blocking, "_load_blocks", load), \
+                mock.patch.object(self.nft.intents, "_load_intents", lambda: []):
+            self.assertTrue(self.nft.migrate_block_sets(self.LISTING))
+        self.assertEqual(len(self.scripts), 2)
+        self.assertNotIn("203.0.113.77", self.scripts[0])
+        self.assertIn("add element inet arx block_ipv4 { 203.0.113.77 timeout", self.scripts[1])
+
     def test_more_elements_than_the_ceiling_get_a_bigger_one_and_a_rejection_is_said(self):
         """R3: un host con más elementos que el techo no se queda sin techo; y un rechazo de nft se dice."""
         self.assertGreaterEqual(self.nft._sized(70_000), 140_000)

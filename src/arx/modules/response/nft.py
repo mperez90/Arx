@@ -782,8 +782,6 @@ def restore_kernel_blocks(now=None) -> dict | None:
         return {**found, "detail": f"{found['detail']} · {note}"}
     if not missing:
         return None
-    if restored == missing and not flushed and time.monotonic() - _migration["done_at"] < MIGRATION_QUIET_S:
-        return None   # R4: lo que se coló durante una migración propia, ya repuesto: no es un borrado
     return _restore_found(flushed, restored, missing)
 
 
@@ -884,7 +882,6 @@ def _ruleset_generation() -> int | None:
 # (restore_kernel_blocks, desde el registro).
 _BLOCK_SETS = {"block_ipv4": "ipv4_addr", "block_ipv6": "ipv6_addr"}
 MIGRATE_RETRY_S = 3600.0
-MIGRATION_QUIET_S = 900.0   # R4: lo que falte justo después de una migración propia se repone sin anunciarlo
 _migration = {"tried": float("-inf"), "done_at": float("-inf")}
 _MIGRATE_CHUNK = 500
 _DUR_RE = re.compile(r"(\d+)(ms|d|h|m|s)")
@@ -1033,8 +1030,9 @@ def _migrate(todo: list[str]) -> bool:
                 readd.append(f"add rule inet arx {chain} position {anchor} {text_g}" if anchor is not None
                              else f"insert rule inet arx {chain} {text_g}")
             anchor, group = handle, []
+    merged_all: dict[str, dict] = {}
     for n in todo:
-        merged = {addr: left for addr, left in elements[n] if left is None or left > 0}
+        merged = merged_all[n] = {addr: left for addr, left in elements[n] if left is None or left > 0}
         for addr, left in _registry_elements(n).items():   # R4: lo que se estaba añadiendo a la vez
             if addr not in merged or (merged[addr] is not None and (left is None or left > merged[addr])):
                 merged[addr] = left
@@ -1054,12 +1052,31 @@ def _migrate(todo: list[str]) -> bool:
     if r.returncode != 0:
         _migration_failed((r.stderr or "").strip())
         return False
+    _reconcile_after(todo, merged_all)
     _migration["done_at"] = time.monotonic()
     try:
         _migration_state().unlink()
     except OSError:
         pass
     return True
+
+
+def _reconcile_after(todo: list[str], merged: dict[str, dict]) -> None:
+    """R4: lo que alguien anotó (intención o registro) mientras se preparaba la transacción y llegó a añadir al set
+    viejo justo antes de que se cambiara, otra vez al set nuevo, en el acto y sin anunciarlo: quien añade un bloqueo lo
+    anota antes de tocar el kernel, así que aquí está. Añadir un elemento que ya está no cambia nada."""
+    script = []
+    for n in todo:
+        extra = [(a, left) for a, left in _registry_elements(n).items() if a not in merged.get(n, {})]
+        for i in range(0, len(extra), _MIGRATE_CHUNK):
+            items = [f"{a} timeout {left}s" if left else a for a, left in extra[i:i + _MIGRATE_CHUNK]]
+            script.append(f"add element inet arx {n} {{ {', '.join(items)} }}")
+    if not script:
+        return
+    try:
+        runcmd.run(["nft", "-f", "-"], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired) as _err:   # lo repone el barrido siguiente desde el registro
+        vitals.swallowed("response.migrate_block_sets", _err)
 
 
 def _migration_state():
