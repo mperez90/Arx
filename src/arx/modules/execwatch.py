@@ -395,14 +395,15 @@ def _parent_is_manager(ev: dict) -> bool:
 def _same_as_event(ev: dict) -> bool:
     """¿El pid del evento sigue siendo ese proceso? Con su inicio en el evento («start»), se comprueba (ticks de
     /proc/<pid>/stat), antes y después de leer de él lo que sea: un evento se mira también en el barrido, cuando su pid
-    puede ser ya de otro. Sin «start», no se puede: como antes."""
+    puede ser ya de otro. Sin «start», no se puede: como antes; si ya no está, lo que se lea de él falla solo."""
     start = ev.get("start")
     if not isinstance(start, int) or isinstance(start, bool):
         return True
     try:
-        return _same_birth(int(ev.get("pid")), start)
+        st = _stat(int(ev.get("pid")))
     except (TypeError, ValueError):
         return False
+    return st is None or st[1] == start
 
 
 def same_process(pid: int, exe: str, start: int) -> bool:
@@ -906,8 +907,11 @@ def script_root(pid, start: int | None = None) -> str:
     no (un contenedor, un chroot, un servicio con PrivateTmp), «unknown» si ya no se puede saber. Se mira al detectarlo,
     mientras vive: después, la ruta de su script en el host puede ser OTRO fichero (tercera ronda, S-7). Con `start`
     (su inicio en ticks), solo de ese proceso: si su pid ya es de otro, o pasa a serlo mientras se mira, «unknown»."""
-    def same() -> bool:
-        return not isinstance(start, int) or isinstance(start, bool) or _same_birth(int(pid), start)
+    def same() -> bool:   # si ya no está, lo que se lea de él falla solo («unknown»)
+        if not isinstance(start, int) or isinstance(start, bool):
+            return True
+        st = _stat(int(pid))
+        return st is None or st[1] == start
     try:
         if not same():
             return "unknown"

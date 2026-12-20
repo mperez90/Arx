@@ -696,6 +696,7 @@ class NeverTwoWriters(_Env):
     def test_the_watchdog_starts_nothing_before_run_service_does(self):
         g = _gate_only()
         w = gate._Writer(g)
+        before = set(threading.enumerate())
         with mock.patch.object(gate, "_save_status", lambda g: None), contextlib.redirect_stdout(io.StringIO()):
             try:
                 self.assertFalse(w.check())
@@ -703,7 +704,8 @@ class NeverTwoWriters(_Env):
                 self.assertTrue(w.start())
                 self.assertFalse(w.start())                   # ya hay uno vivo: no arranca otro
                 self.assertFalse(w.check())
-                alive = [t for t in threading.enumerate() if t.name == "arx-gate-writer" and t.is_alive()]
+                alive = [t for t in threading.enumerate()
+                         if t.name == "arx-gate-writer" and t.is_alive() and t not in before]
                 self.assertEqual(alive, [w.thread])
             finally:
                 g.stop.set()
@@ -791,16 +793,15 @@ class AStuckWriterIsSaid(_Env):
         self.assertIsInstance(g.files, gate._Queue)
         self.assertEqual(g.queue.maxlen, gate.QUEUE_MAX)
         g.queue, g.files = gate._Queue(maxlen=2), gate._Queue(maxlen=2)
-        w = gate._Writer(g)
-        w.tried = True
+        w = gate._Writer(g)                              # sin hilo: solo la cuenta (check la hace igual)
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             for i in range(5):
                 g.queue.append({"id": i})
             g.files.extend([{"id": "f1"}, {"id": "f2"}, {"id": "f3"}])
-            w.check()
+            w._count_drops()
             g.queue.append({"id": 9})
-            w.check()
+            w._count_drops()
         self.assertEqual(w.health()["dropped"]["n"], 5)
         self.assertEqual(out.getvalue().count("su cola estaba llena"), 1)   # una vez por episodio
 
@@ -982,6 +983,8 @@ class AnEventsPidThatIsAnotherProcess(unittest.TestCase):
                 self.assertIsNone(execwatch.writable_script(self.ev()))
             with self.births(100, 200):                  # y si pasa a serlo mientras se lee, tampoco
                 self.assertIsNone(execwatch.writable_script(self.ev()))
+            with mock.patch.object(execwatch, "_stat", lambda pid: None):   # ya no está: lo de /proc falla solo
+                self.assertEqual(execwatch.writable_script(self.ev()), "/tmp/x.sh")
             ev = self.ev()
             ev.pop("start")                              # sin inicio no se puede comprobar: como antes
             self.assertEqual(execwatch.writable_script(ev), "/tmp/x.sh")
