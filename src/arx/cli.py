@@ -413,6 +413,13 @@ def cmd_status(args: argparse.Namespace) -> int:
               tr("  kernel brake   not available: {why}", why=str(brake.get("why") or "—")[:120]))
     print(tr("  T1 blocks      {n} active", n=len(response._load_blocks()))
           + (tr("   ⚠ SAFETY BRAKE active") if response.breaker_tripped() else ""))
+    if (mig := response.migration_problem()):   # R3: los sets de bloqueo de antes, sin su techo
+        print(tr("                 ⚠ the block sets could not be rebuilt with their element ceiling: {error}  ·  "
+                 "arx doctor", error=str(mig.get("error") or "?")[:160]))
+    for q in response.exhausted_quotas():   # B3: también los cupos propios de la red
+        if q.get("quota") != "total":
+            print(tr("                 ⚠ hourly quota used up: {quota} ({n} of {limit})", quota=response.quota_text(q),
+                     n=q["n"], limit=q["limit"]))
     pend = sum(e["n"] for e in response.pending_decisions())
     if pend:   # rc7: lo que una intrusión dejó bloqueado sin plazo y espera tu decisión
         print(tr("  decisions      {n} block(s) with no time limit wait for you   ⚠ arx blocks", n=pend))
@@ -447,7 +454,9 @@ def cmd_status(args: argparse.Namespace) -> int:
                 gate_silenced = gate.status().get("silenced")
             except Exception:  # noqa: BLE001 - sin el estado del gate, solo lo del guardián
                 gate_silenced = None
-            print(tr("  guard health   {v}", v=vitals.summary(watch.get("vitals"), gate_silenced)))
+            # la memoria, leída ahora de su cgroup (ahogado, el guardián escribe tarde)
+            print(tr("  guard health   {v}", v=vitals.summary(vitals.with_live_memory(watch.get("vitals")),
+                                                              gate_silenced)))
     else:
         print(tr("  watch status   not reported by the guard"))
     print(tr("  alerts         {v}", v=', '.join(notify.channels(cfg)) or tr("none  (arx setup)")))
@@ -883,7 +892,7 @@ def cmd_profile(args: argparse.Namespace) -> int:
     from arx.modules import selfprofile
     if args.last:
         return selfprofile.print_last(gate=args.gate)
-    return selfprofile.run_cli(args.seconds, wait=not args.no_wait, gate=args.gate)
+    return selfprofile.run_cli(args.seconds, wait=not args.no_wait, gate=args.gate, memory=args.memory)
 
 
 def cmd_verify_disk(args: argparse.Namespace) -> int:
@@ -1154,6 +1163,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_prof.add_argument("--last", action="store_true", help=tr("show the last report"))
     p_prof.add_argument("--gate", action="store_true",
                         help=tr("profile the gate (arx-gate.service) instead of the guard"))
+    p_prof.add_argument("--memory", action="store_true",
+                        help=tr("what memory grows instead of where the CPU goes (tracemalloc, by line of code)"))
     p_vd = sub.add_parser("verify-disk", help=tr("check a server's disk from outside it (a rescue system or "
                                                  "another machine): packages, persistence and your manifest"))
     p_vd.add_argument("device", nargs="?", help=tr("disk, partition or image (read-only, never mounted)"))

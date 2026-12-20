@@ -16,6 +16,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import config  # noqa: E402
 from arx.modules import attack, intrusion, landlock, response, webrce, webroots  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 NOW = 1_765_400_000.0
 SHELL = b'<?php eval(base64_decode($_POST["x"])); ?>'
@@ -25,6 +26,7 @@ def line(ip, url, status=200, ua="curl/8"):
     return f'{ip} - - [13/Dec/2026:10:00:00 +0000] "GET {url} HTTP/1.1" {status} 512 "-" "{ua}"'
 
 
+@_fakeproc.isolated
 class Web(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()

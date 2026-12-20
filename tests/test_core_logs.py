@@ -10,6 +10,8 @@ import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from _core_fixture import _REAL_JOURNAL, _isolate, setUpModule, tearDownModule  # noqa: E402,F401
+from arx import runcmd  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 class AuthLogTests(unittest.TestCase):
@@ -125,6 +127,7 @@ class ReverseShellSensorTests(unittest.TestCase):
         self.assertEqual(a["fp_key"], b["fp_key"])
 
 
+@_fakeproc.isolated
 class DeniedSensitiveOpenTests(unittest.TestCase):
     """B50: fanotify no ve una apertura que el kernel deniega; una regla de syscall de auditd sí."""
 
@@ -172,7 +175,7 @@ class DeniedSensitiveOpenTests(unittest.TestCase):
     def test_rules_cover_each_sensitive_file_only_for_failed_opens_and_are_idempotent(self):
         calls = []
         with mock.patch.object(self.s, "_is_root", return_value=True), \
-                mock.patch.object(self.s.shutil, "which", lambda name: "/usr/sbin/" + name), \
+                mock.patch.object(runcmd, "tool", lambda name: "/usr/sbin/" + name), \
                 mock.patch.object(self.s.os.path, "exists", return_value=False), \
                 mock.patch("arx.modules.filewatch.sensitive_files", return_value=["/etc/shadow", "/etc/sudoers"]), \
                 mock.patch.object(self.s.recon, "_run",
@@ -238,7 +241,7 @@ class Uid0AccountTests(unittest.TestCase):
              mock.patch.object(self.r, "_is_linux_root", lambda: True), \
              mock.patch.object(self.r, "_shadow_state", lambda u: (False, "")), \
              mock.patch.object(self.r, "_leaves_no_admin", lambda u: False), \
-             mock.patch.object(self.r.shutil, "which", lambda c: f"/usr/sbin/{c}"), \
+             mock.patch.object(runcmd, "tool", lambda c: f"/usr/sbin/{c}"), \
              mock.patch.object(self.r.subprocess, "run", lambda argv, **k: (calls.append(argv), R())[1]), \
              mock.patch.object(self.r, "_close_sessions") as close:
             out = self.r._execute_tier2(f)
@@ -338,13 +341,13 @@ class LoginSensorTests(unittest.TestCase):
                  "_EXE": "/usr/sbin/sshd"},
                 {"MESSAGE": "Accepted publickey for root from 203.0.113.67 port 5 ssh2", "_EXE": "/tmp/sshd"}))
         with mock.patch.object(self.s, "JOURNAL_SOCKET", sock), \
-                mock.patch.object(self.s.shutil, "which", lambda n: "/usr/bin/" + n), \
+                mock.patch.object(runcmd, "tool", lambda n: "/usr/bin/" + n), \
                 mock.patch.object(self.s, "sshd_exes_filter", lambda: ["/usr/sbin/sshd"]), \
                 mock.patch.object(self.s.recon, "_run", run):
             self.assertEqual(self.s.accepted_logins(), {"ansible@10.0.0.5"})
         self.assertIn("json", asked[0])
         with mock.patch.object(self.s, "JOURNAL_SOCKET", sock), \
-                mock.patch.object(self.s.shutil, "which", lambda n: "/usr/bin/" + n), \
+                mock.patch.object(runcmd, "tool", lambda n: "/usr/bin/" + n), \
                 mock.patch.object(self.s.recon, "_run", lambda argv, timeout=30: None):  # journal sin respuesta
             self.assertEqual(self.s.accepted_logins(), set())  # nunca el fichero, que no dice quién escribió
 
@@ -384,7 +387,7 @@ class LoginSensorTests(unittest.TestCase):
                           "_EXE": "/usr/sbin/sshd"}) + "\n"
         with mock.patch.object(self.b, "_login_users", lambda: ["ana"]), \
                 mock.patch.object(self.s, "JOURNAL_SOCKET", sock), \
-                mock.patch.object(self.s.shutil, "which", lambda n: "/usr/bin/" + n), \
+                mock.patch.object(runcmd, "tool", lambda n: "/usr/bin/" + n), \
                 mock.patch.object(self.s, "sshd_exes_filter", lambda: ["/usr/sbin/sshd"]), \
                 mock.patch.object(self.s.recon, "_run", lambda argv, timeout=30: out):
             self.b.run()
@@ -424,7 +427,7 @@ class JournalSourceTests(unittest.TestCase):
             return test.answers.pop(0)
         real_exists = os.path.exists
         for obj, name, value in ((sensors.subprocess, "run", fake_run),
-                                 (sensors.shutil, "which", lambda c: f"/usr/bin/{c}"),
+                                 (runcmd, "tool", lambda c: f"/usr/bin/{c}"),
                                  (sensors.os.path, "exists",
                                   lambda path: path == "/run/systemd/journal/socket" or real_exists(path)),
                                  (sensors, "sshd_exes_filter",

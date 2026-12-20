@@ -365,6 +365,47 @@ def describe(pid: int, root: str = "") -> dict | None:
             "parent_user": _owner(ppid)}
 
 
+def _same_birth(pid: int, start: int) -> bool:
+    st = _stat(pid)
+    return bool(st) and st[1] == start
+
+
+def _parent_is_manager(ev: dict) -> bool:
+    """¿Lo lanzó un gestor de paquetes (su script no se acusa)? Su padre solo cuenta si sigue siendo un proceso nacido
+    antes que él: un padre nace antes que su hijo, y uno nacido después es otro que reutiliza su pid (el padre de un
+    evento que se mira en el barrido puede haber terminado). El inicio en ticks antes y después de mirarlo."""
+    ppid, start = ev.get("ppid"), ev.get("start")
+    if not ppid:
+        return False
+    if not isinstance(start, int) or isinstance(start, bool):
+        return procring.package_manager(ppid)
+    try:
+        ppid = int(ppid)
+    except (TypeError, ValueError):
+        return False
+    before = _stat(ppid)
+    if before is not None and before[1] > start:
+        return False
+    if not procring.package_manager(ppid):
+        return False
+    after = _stat(ppid)
+    return before is None or (after is not None and after[1] == before[1])
+
+
+def _same_as_event(ev: dict) -> bool:
+    """¿El pid del evento sigue siendo ese proceso? Con su inicio en el evento («start»), se comprueba (ticks de
+    /proc/<pid>/stat), antes y después de leer de él lo que sea: un evento se mira también en el barrido, cuando su pid
+    puede ser ya de otro. Sin «start», no se puede: como antes; si ya no está, lo que se lea de él falla solo."""
+    start = ev.get("start")
+    if not isinstance(start, int) or isinstance(start, bool):
+        return True
+    try:
+        st = _stat(int(ev.get("pid")))
+    except (TypeError, ValueError):
+        return False
+    return st is None or st[1] == start
+
+
 def same_process(pid: int, exe: str, start: int) -> bool:
     st = _stat(pid)
     try:
@@ -543,14 +584,20 @@ def _script_arg(exe: str, argv: list, known) -> str:
     return ""
 
 
-def _injected_env(pid: int) -> list[str]:
+def _injected_env(pid: int, start: int | None = None) -> list[str]:
     """Lo que en el entorno de un comando declarado le haría ejecutar otra cosa (BASH_ENV, LD_PRELOAD, un PATH
-    con directorios que no son del sistema): eso no lo pone sshd."""
+    con directorios que no son del sistema): eso no lo pone sshd. Con `start` (su inicio en ticks), solo del mismo
+    proceso: un comando de claves dura milisegundos, y si su pid ya es de otro (reutilizado entre el exec y esta
+    lectura), el entorno de ese otro no dice nada del comando (antes, un aviso crítico falso)."""
+    if isinstance(start, int) and not _same_birth(pid, start):
+        return []
     try:
         with open(f"/proc/{pid}/environ", "rb") as f:
             data = f.read(1 << 16)
     except OSError:
         return []
+    if isinstance(start, int) and not _same_birth(pid, start):
+        return []   # se reutilizó mientras se leía
     found = set()
     for var in data.split(b"\0"):
         name, eq, value = var.decode("utf-8", "replace").partition("=")
@@ -570,7 +617,7 @@ def sshd_allowed(refresh: bool = False, hot: bool = False) -> set[str]:
     if not refresh and _allow["at"] and (hot or time.monotonic() - _allow["at"] < ALLOW_REFRESH_S) and not _changed():
         return _allow["paths"] | _accepted_now()
     paths = {"/usr/sbin/unix_chkpwd", "/sbin/unix_chkpwd"}
-    sshd = shutil.which("sshd") or "/usr/sbin/sshd"
+    sshd = runcmd.tool("sshd") or "/usr/sbin/sshd"
     try:
         r = runcmd.run([sshd, "-T"], capture_output=True, text=True, timeout=10)
         out, sure = r.stdout, r.returncode == 0 and bool(r.stdout.strip())
@@ -705,7 +752,7 @@ def sshd_preauth(ev: dict, allowed: set[str] | None = None, sessions: bool | Non
             # lo que se aprende: el script de un intérprete (nunca el intérprete suelto), o el programa
             ev["akc_unknown"], ev["akc_learn"] = True, (script or None) if interp else os.path.realpath(exe)
             return True
-        bad = _injected_env(ev["pid"])
+        bad = _injected_env(ev["pid"], ev.get("start"))
         if bad:
             ev["env_injected"] = bad
             return True
@@ -721,7 +768,7 @@ def sshd_preauth(ev: dict, allowed: set[str] | None = None, sessions: bool | Non
     # un comando declarado, o uno que es un script: el kernel ejecuta el intérprete con el script como primer
     # argumento (`sh /usr/local/bin/akc`, o `sh -e /usr/local/bin/akc` con `#!/bin/sh -e`). Nunca `sh -c …`
     if declared(ev["exe"]) or _script_arg(ev["exe"], argv, declared):
-        bad = _injected_env(ev["pid"])
+        bad = _injected_env(ev["pid"], ev.get("start"))
         if bad:  # su entorno le haría ejecutar otra cosa: aviso crítico, sin congelar (un login legítimo, nunca)
             ev["env_injected"] = bad
             return True
@@ -845,21 +892,34 @@ def _piped(ev: dict) -> str | None:
     if not _PIPED_RE.search(title):
         return None
     try:   # si se puede ver, su entrada tiene que ser una tubería (no un `bash` cualquiera de ese mismo padre)
-        if not os.readlink(f"/proc/{ev['pid']}/fd/0").startswith("pipe:"):
-            return None
+        # (solo la de ESE proceso: la de otro que ya tenga su pid no dice nada de él, como si no se pudiera ver)
+        if _same_as_event(ev):
+            fd0 = os.readlink(f"/proc/{ev['pid']}/fd/0")
+            if _same_as_event(ev) and not fd0.startswith("pipe:"):
+                return None
     except (OSError, KeyError, TypeError):
         pass
     return "| " + " ".join(title.split())[:200]
 
 
-def script_root(pid) -> str:
+def script_root(pid, start: int | None = None) -> str:
     """«host» si el proceso ve el mismo sistema de ficheros que Arx (mismo espacio de montajes y misma raíz), «own» si
     no (un contenedor, un chroot, un servicio con PrivateTmp), «unknown» si ya no se puede saber. Se mira al detectarlo,
-    mientras vive: después, la ruta de su script en el host puede ser OTRO fichero (tercera ronda, S-7)."""
+    mientras vive: después, la ruta de su script en el host puede ser OTRO fichero (tercera ronda, S-7). Con `start`
+    (su inicio en ticks), solo de ese proceso: si su pid ya es de otro, o pasa a serlo mientras se mira, «unknown»."""
+    def same() -> bool:   # si ya no está, lo que se lea de él falla solo («unknown»)
+        if not isinstance(start, int) or isinstance(start, bool):
+            return True
+        st = _stat(int(pid))
+        return st is None or st[1] == start
     try:
+        if not same():
+            return "unknown"
         same_ns = os.readlink(f"/proc/{pid}/ns/mnt") == os.readlink("/proc/self/ns/mnt")
         from arx.modules import fsworker   # revisión L4 ronda 2 (N8): la raíz de otro, por el trabajador
         a, b = fsworker.stat(f"/proc/{int(pid)}/root"), os.stat("/")
+        if not same():
+            return "unknown"
     except (OSError, TypeError, ValueError):
         return "unknown"
     if a is None:
@@ -876,25 +936,33 @@ def writable_script(ev: dict) -> str | None:
     script, inline = _script_argument(interp, ev.get("argv") or [])
     if inline:
         return None
-    ppid = ev.get("ppid")
     if not script or _FD_SCRIPT_RE.match(script):
         piped = _piped(ev)
-        return None if not piped or (ppid and procring.package_manager(ppid)) else piped
+        return None if not piped or _parent_is_manager(ev) else piped
+    # lo que sale de /proc/<pid> (su directorio de trabajo, su raíz) solo vale si sigue siendo ESE proceso, antes y
+    # después de leerlo: un evento también se mira en el barrido, y su pid puede ser ya de otro (como _injected_env)
     if not script.startswith("/"):
         try:
-            script = os.path.join(os.readlink(f"/proc/{ev['pid']}/cwd"), script)
+            cwd = os.readlink(f"/proc/{ev['pid']}/cwd") if _same_as_event(ev) else None
         except (OSError, KeyError, TypeError):
             return None
+        if cwd is None or not _same_as_event(ev):
+            return None
+        script = os.path.join(cwd, script)
     path = os.path.normpath(script)
     if not _in_writable_zone(path):
         try:   # un enlace en /usr/local/bin que lleva a /tmp cuenta como /tmp (visto desde la raíz del proceso)
             from arx.modules import fsworker   # ronda 2 (N8): por el trabajador, nunca dentro del FUSE de otro
+            if not _same_as_event(ev):
+                return None
             real = fsworker.realpath(f"/proc/{int(ev['pid'])}/root{path}") or path   # sin resolver: su ruta, como antes
             real = real.split(f"/proc/{ev['pid']}/root", 1)[-1] or real
         except (OSError, KeyError, TypeError, ValueError):
             return None
+        if not _same_as_event(ev):
+            return None
         if not _in_writable_zone(real):
-            if ppid and procring.package_manager(ppid):
+            if _parent_is_manager(ev):
                 return None
             age = fresh_unowned_script(path, f"/proc/{ev.get('pid')}/root")
             if age is None:
@@ -903,14 +971,18 @@ def writable_script(ev: dict) -> str | None:
             # despliegue y no se para (lo dice el registro: script_authorized)
             from arx.modules import opwrites
             if (who := opwrites.authorized(real, root=f"/proc/{ev.get('pid')}/root")) is not None:
+                if not _same_as_event(ev):
+                    return None
                 ev["script_authorized"] = {**who, "script": path, "age": age}
                 return None
+            if not _same_as_event(ev):
+                return None    # lo de su raíz (el script reciente, sin dueño) se leyó de otro proceso
             ev["script_fresh"] = age   # B101: bajado y ejecutado, aunque no sea en /tmp
-            ev["script_root"] = script_root(ev.get("pid"))
+            ev["script_root"] = script_root(ev.get("pid"), ev.get("start"))
             return path
-    if ppid and procring.package_manager(ppid):
+    if _parent_is_manager(ev):
         return None
-    ev["script_root"] = script_root(ev.get("pid"))
+    ev["script_root"] = script_root(ev.get("pid"), ev.get("start"))
     return path
 
 
@@ -1371,7 +1443,7 @@ def start(enforce) -> str:
     except Exception as _err:
         vitals.swallowed("execwatch.start", _err)
         pass
-    privwatch.start()   # 0.1.2 (H1): desde aquí se ve nacer (y cambiar de cuenta) a cada proceso
+    privwatch.start(enforce=enforce)   # 0.1.2 (H1): desde aquí se ve nacer (y cambiar de cuenta) a cada proceso
     privwatch.start_reader(enforce)
     kexec.set_enforce(enforce)
     try:

@@ -14,7 +14,6 @@ from __future__ import annotations
 import glob
 import os
 import re
-import shutil
 import time
 
 from arx import config, runcmd
@@ -158,7 +157,7 @@ def _firewall() -> dict:
 def _updates() -> dict:
     if os.path.isdir("/etc/apt"):
         conf = " ".join(_read(p) or "" for p in glob.glob("/etc/apt/apt.conf.d/*"))
-        ok = bool(shutil.which("unattended-upgrade")) and bool(
+        ok = bool(runcmd.tool("unattended-upgrade")) and bool(
             re.search(r'APT::Periodic::Unattended-Upgrade\s+"(1|always)"', conf))
         fix = "apt install unattended-upgrades && dpkg-reconfigure -plow unattended-upgrades"
     elif os.path.exists("/etc/dnf/dnf.conf") or os.path.exists("/usr/bin/dnf"):

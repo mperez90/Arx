@@ -18,10 +18,12 @@ sys.path.insert(0, os.path.dirname(__file__))
 from arx import accounts, config  # noqa: E402
 from arx.modules import remote, selfprotect  # noqa: E402
 from _cuentas_fake import KEY, _Gate  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 THEIR_KEY = "la clave larga de quien no tiene cuenta"
 
 
+@_fakeproc.isolated
 class TheBaseTheCommandReads(_Gate):
     def test_a_seed_put_by_hand_does_not_travel_with_a_change_of_key(self):
         self.start()

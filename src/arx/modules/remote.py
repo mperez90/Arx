@@ -36,7 +36,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import time
@@ -155,15 +154,17 @@ def add_device(name: str, key_line: str, trusted: bool = False, breakglass: bool
     if breakglass and k["type"] not in HARDWARE_TYPES:
         return False, tr("break-glass needs a FIDO2 hardware key (ssh-keygen -t ed25519-sk -O verify-required)")
     did = hashlib.sha256(k["blob"].encode()).hexdigest()[:8]
-    d = load()
-    if did in d["devices"]:
-        return False, tr("that key is already enrolled as {name} ({id})", name=d["devices"][did].get("name"), id=did)
-    d["devices"][did] = {"name": str(name)[:40], "type": k["type"], "blob": k["blob"], "fp": k["fp"],
-                         **({"account": account} if account else {}),
-                         "trusted": bool(trusted), "breakglass": bool(breakglass),
-                         "added_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-    _save(d)
-    _write_keys(d)
+    with config.locked("remote"):   # lee, cambia y escribe con el cerrojo de remote.json, como el resto de Arx
+        d = load()
+        if did in d["devices"]:
+            return False, tr("that key is already enrolled as {name} ({id})", name=d["devices"][did].get("name"),
+                             id=did)
+        d["devices"][did] = {"name": str(name)[:40], "type": k["type"], "blob": k["blob"], "fp": k["fp"],
+                             **({"account": account} if account else {}),
+                             "trusted": bool(trusted), "breakglass": bool(breakglass),
+                             "added_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        _save(d)
+        _write_keys(d)
     _record("remote_device_added", "med", tr("arx remote: device {name} ({id}) enrolled: {lvl}", name=name, id=did,
                                                lvl=_level_text(d["devices"][did])))
     return True, did
@@ -205,11 +206,12 @@ def enable_device(did: str) -> bool:
 
 
 def remove_device(did: str) -> bool:
-    d = load()
-    if d["devices"].pop(did, None) is None:
-        return False
-    _save(d)
-    _write_keys(d)
+    with config.locked("remote"):
+        d = load()
+        if d["devices"].pop(did, None) is None:
+            return False
+        _save(d)
+        _write_keys(d)
     _record("remote_device_removed", "info", tr("arx remote: device {id} removed", id=did))
     return True
 
@@ -235,7 +237,12 @@ def _write_keys(d: dict) -> None:
 
 
 def _arx_path() -> str:
-    p = shutil.which("arx") or "/usr/bin/arx"
+    """Lo que nombra la regla de sudo y la orden forzada de cada llave: el arx del sistema o, con una instalación con
+    pip (arx en /usr/local/bin), el módulo de Arx con su intérprete (service.arx_command)."""
+    p = runcmd.tool("arx")
+    if p is None:
+        from arx.modules import service
+        return " ".join(service.arx_command())
     return os.path.realpath(p) if os.path.basename(os.path.realpath(p)) == "arx" else p
 
 
@@ -829,7 +836,7 @@ def _write_sudoers(d: dict, run=runcmd.run) -> bool:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o440)
         with os.fdopen(fd, "w") as f:
             f.write(text)
-        ok = shutil.which("visudo") is None or \
+        ok = runcmd.tool("visudo") is None or \
             run(["visudo", "-cf", tmp], capture_output=True, timeout=VISUDO_TIMEOUT_S).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         ok = False
@@ -865,9 +872,14 @@ def _write_root_file(path: str, text: str, mode: int) -> None:
 def init(cfg: dict, run=runcmd.run) -> tuple[bool, list[str]]:
     """Crea la cuenta, su sudoers, su bloque de sshd y el código de 6 dígitos si no hay. Idempotente."""
     from arx import totp
-    from arx.modules import baseline, proposals, response
+    from arx.modules import baseline, proposals, response, service
     out: list[str] = []
     arx_path = _arx_path()
+    # B1 (rev-sudopath3): la regla de sudo nombra el intérprete y el módulo de Arx; si otro puede escribirlos, sería root
+    writers = service.install_writers()
+    if writers:
+        return False, out + [tr("others than root can write Arx's interpreter or package ({who}): nothing installed "
+                                "(leave them to root only: chown root, chmod go-w)", who="; ".join(writers[:3]))]
     # 1) la cuenta: sin contraseña válida («*», ni siquiera bloqueada con «!», para que sshd acepte su llave)
     try:
         import pwd
@@ -911,7 +923,7 @@ def init(cfg: dict, run=runcmd.run) -> tuple[bool, list[str]]:
     with open(tmp, "w") as f:
         f.write(text)
     try:
-        ok = shutil.which("visudo") is None or \
+        ok = runcmd.tool("visudo") is None or \
             run(["visudo", "-cf", tmp], capture_output=True, timeout=VISUDO_TIMEOUT_S).returncode == 0
     except subprocess.TimeoutExpired:
         return False, out + [tr("visudo did not answer in {s} s: nothing installed", s=VISUDO_TIMEOUT_S)]
@@ -928,12 +940,13 @@ def init(cfg: dict, run=runcmd.run) -> tuple[bool, list[str]]:
             with open(SSHD_DROPIN) as f:
                 prev = f.read()
         _write_root_file(SSHD_DROPIN, sshd_text(), 0o644)
-        try:
-            rejected = bool(shutil.which("sshd")) and \
-                run(["sshd", "-t"], capture_output=True, timeout=SSHD_TEST_TIMEOUT_S).returncode != 0
-            hung = False
+        hung = missing = False
+        try:   # sin sshd del sistema con que probarlo, no se deja un bloque sin probar
+            rejected = run(["sshd", "-t"], capture_output=True, timeout=SSHD_TEST_TIMEOUT_S).returncode != 0
         except subprocess.TimeoutExpired:
             rejected = hung = True
+        except OSError:
+            rejected = missing = True
         if rejected:
             if prev is None:
                 os.unlink(SSHD_DROPIN)
@@ -942,7 +955,12 @@ def init(cfg: dict, run=runcmd.run) -> tuple[bool, list[str]]:
             if hung:
                 return False, out + [tr("sshd -t did not answer in {s} s: the {a} block was left out; run arx remote "
                                         "init again", s=SSHD_TEST_TIMEOUT_S, a=ACCOUNT)]
-            out.append(tr("⚠ sshd -t rejected the {a} block: left out (the key options still restrict it)", a=ACCOUNT))
+            if missing:
+                out.append(tr("⚠ sshd could not be run from the system folders to check the {a} block: left out (the "
+                              "key options still restrict it)", a=ACCOUNT))
+            else:
+                out.append(tr("⚠ sshd -t rejected the {a} block: left out (the key options still restrict it)",
+                              a=ACCOUNT))
         else:
             proposals._reload_sshd()
             out.append(tr("sshd: {f}", f=SSHD_DROPIN))
@@ -969,7 +987,7 @@ def init(cfg: dict, run=runcmd.run) -> tuple[bool, list[str]]:
 
 
 def _sshd_allowed(run=runcmd.run) -> str | None:
-    if not shutil.which("sshd"):
+    if not runcmd.tool("sshd"):
         return None
     try:
         r = run(["sshd", "-T"], capture_output=True, text=True, timeout=SSHD_TEST_TIMEOUT_S)

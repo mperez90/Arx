@@ -27,6 +27,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import runcmd  # noqa: E402
 from arx import config  # noqa: E402
 from arx.modules import response, sensors  # noqa: E402
 
@@ -92,7 +93,7 @@ class KernelCheckTests(unittest.TestCase):
             return True
         for obj, name, value in ((response, "_is_linux_root", lambda: True), (response, "_nft_setup", setup),
                                  (response.subprocess, "run", run),
-                                 (response.shutil, "which", lambda c: f"/usr/sbin/{c}")):
+                                 (runcmd, "tool", lambda c: f"/usr/sbin/{c}")):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -477,14 +478,17 @@ class SlowResponseTests(unittest.TestCase):
         self.assertEqual(seen, [response.DEFAULT_TTL_MIN])
 
     def test_a_known_origin_is_alert_only(self):
+        # A1 (revisión de la pista de respuesta): solo lo automático del sensor (volume) y contra las cuentas que ese
+        # origen usa de verdad: el par de la base sellada o la cuenta que entró con llave
         with mock.patch.object(response, "_never_block_ips", lambda: set()), \
-                mock.patch.object(response, "_baseline_origins", lambda: {IP}):
-            reason = response.protected_reason(self._finding(), {})
+                mock.patch.object(response, "_baseline_pairs", lambda: {IP: {"admin"}}):
+            reason = response.protected_reason(self._finding(volume=True, users=["admin"]), {})
         self.assertIn("alguien que este servidor conoce entra desde esa IP", reason)
         with mock.patch.object(response, "_never_block_ips", lambda: set()), \
-                mock.patch.object(response, "_baseline_origins", lambda: set()):
-            self.assertIn("revisa esa máquina", response.protected_reason(self._finding(known=True), {}))
-            self.assertIsNone(response.protected_reason(self._finding(), {}))
+                mock.patch.object(response, "_baseline_pairs", lambda: {}):
+            self.assertIn("revisa esa máquina", response.protected_reason(
+                self._finding(volume=True, users=["admin"], known=True, key_users=["admin"]), {}))
+            self.assertIsNone(response.protected_reason(self._finding(volume=True), {}))
 
     def test_a_live_session_of_the_attacker_is_not_a_known_origin(self):
         """`_known_origins` incluye las sesiones vivas (ssh-peers): un intruso con una credencial débil tiene una.

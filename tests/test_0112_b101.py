@@ -596,7 +596,7 @@ class TheScriptRuns(unittest.TestCase):
         with mock.patch.object(execwatch, "fresh_unowned_script", lambda path, root="": 120), \
                 mock.patch.object(execwatch, "_in_writable_zone", lambda p: False), \
                 mock.patch.object(fsworker, "realpath", lambda p: p), \
-                mock.patch.object(execwatch, "script_root", lambda pid: "/"), \
+                mock.patch.object(execwatch, "script_root", lambda pid, start=None: "/"), \
                 mock.patch.object(opwrites, "authorized", authorized):
             ev = self.ev()
             return execwatch.writable_script(ev), ev

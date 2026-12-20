@@ -73,6 +73,12 @@ def observe(ts: float | None, source: str) -> bool:
         return False
     cur = mark()
     if ts <= cur:
+        pending = _unsaid["data"]
+        if pending is not None and config.in_service():   # lo que el gate no tomó la vez anterior
+            try:
+                _write(pending)
+            except OSError:
+                pass
         return False
     with _lock:
         _mem["t"] = float(ts)
@@ -83,8 +89,7 @@ def observe(ts: float | None, source: str) -> bool:
         # el fichero lo escribe el guardián (y se lo dice al gate); otra orden de arx deja la marca en su memoria y en
         # el registro: un cambio en un fichero vigilado que no hace el guardián es un aviso crítico del gate
         if config.in_service():
-            config.write_json(_path(), {"t": float(ts), "src": str(source)[:80], "seen_at": local})
-            _announce()
+            _write({"t": float(ts), "src": str(source)[:80], "seen_at": local})
     except OSError:
         pass
     if log_it:
@@ -104,6 +109,36 @@ def _announce() -> None:
         accounts.announce("trusttime")
     except Exception:  # noqa: BLE001 - sin gate con cuentas no hay a quién decírselo
         pass
+
+
+_unsaid: dict = {"data": None}
+
+
+def retry_pending() -> bool | None:
+    """Lo que el gate no tomó la vez anterior, otra vez (revisión T1: el barrido lo pide antes de avisar). None si no
+    queda nada pendiente; si no, si se escribió."""
+    pending = _unsaid["data"]
+    if pending is None or not config.in_service():
+        return None
+    return _write(pending)
+
+
+def _write(data: dict) -> bool:
+    """El fichero, solo si el gate tomó antes la huella de lo que se va a escribir (o no hay gate que mande); si no, queda
+    pendiente (la marca sigue en memoria) y se vuelve a intentar en la observación siguiente."""
+    try:
+        import hashlib
+        from arx import accounts
+        said = accounts.announce_intent("trusttime", hashlib.sha256(config.serialized(data)).hexdigest())
+    except Exception:  # noqa: BLE001 - sin gate con cuentas no hay a quién decírselo
+        said = "none"
+    if said == "wait":
+        _unsaid["data"] = data
+        return False
+    _unsaid["data"] = None
+    config.write_json(_path(), data)
+    _announce()
+    return True
 
 
 def now() -> float:

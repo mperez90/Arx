@@ -2979,12 +2979,13 @@ arx metrics --from resumen.json --html index.html # un resumen de otro servidor,
   un atacante, así que `--from` comprueba el fichero entero (esquema, tipos, rangos, ids de técnicas) y lo rechaza
   entero si algo no encaja; nunca publica «lo que se pudo leer».
 
-### 11.7 `arx profile`: en qué gasta CPU el guardián
+### 11.7 `arx profile`: en qué gasta CPU el guardián y qué memoria crece
 
 ```bash
 sudo arx profile --seconds 300   # medido dentro del servicio en marcha, sin reiniciarlo
 sudo arx profile --no-wait       # dejar la petición y volver más tarde
 sudo arx profile --last          # el último informe
+sudo arx profile --memory --seconds 3600   # qué memoria crece en vez de la CPU (solo el guardián)
 ```
 
 El guardián recoge la petición en su siguiente barrido y, durante ese tiempo, mide la CPU de cada uno
@@ -2992,6 +2993,11 @@ de sus hilos, de los programas que lanza (`nft`, `auditctl`, `ss`…) y cuántos
 la gasta cada hilo. El informe queda en el estado de Arx, legible solo por root, y contiene solo
 nombres de funciones del propio Arx. Útil cuando Arx gasta más de lo que debería en un host; adjúntalo
 a un informe.
+
+Con `--memory`, el guardián traza durante ese tiempo lo que reserva (`tracemalloc` de Python) y dice qué creció por
+línea de código y por pila, los objetos de más por tipo, la memoria del proceso y de su cgroup a cada minuto y lo que
+retiene el asignador de C. Trazar cuesta memoria y CPU mientras dura, y se apaga solo al acabar. `arx doctor` lo
+propone cuando la memoria del guardián está cerca de su tope.
 
 ### 11.8 `arx doctor`: ¿de verdad está protegiendo Arx este servidor?
 
@@ -3007,7 +3013,9 @@ Comprueba la versión, el servicio 24/7 y la antigüedad de su último barrido, 
 procesos y de ficheros sensibles, auditd y sus reglas, el aislamiento de los auxiliares, la línea base,
 que no se haya alterado Arx, el modelo, los canales de alerta, el programa de mejora, SELinux y AppArmor
 (`mac`: el modo, los dominios puestos en permissive, cuántos perfiles están en enforce y si la política le
-negó algo a Arx), el host (reloj, disco, nftables, cgroup v2) y que la llave del repositorio de Arx en este servidor
+negó algo a Arx), el host (reloj, disco, nftables, cgroup v2, y cada programa que Arx usa y que solo está fuera de las carpetas del
+sistema, como un docker de snap o un zfs compilado a mano, con lo que Arx deja de hacer por eso; un fichero del que saldría el
+proxy o el idioma del sistema y que no es solo de root; y si en /usr/local solo puede escribir root) y que la llave del repositorio de Arx en este servidor
 sea la de esta versión (`repo_keys`). Cada problema viene con el comando que lo
 arregla. Código de salida: 0 todo
 bien, 1 avisos, 2 fallos, para usarlo desde cron o un monitor.
@@ -4023,7 +4031,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx network` | `status`, `join`, `leave`, `sync`, `reviews`, `preview <ref>` | la red de Arx (jurado de pares) |
 | `arx proposals` | `list`, `apply <id>`, `revert <id>` | lo que sugiere Arx (cuenta) |
 | `arx metrics` | `--days <n>`, `--json`, `--public`, `--html <fichero>`, `--from <fichero>`, `--title <texto>` | el ruido en este host; lo que Arx hizo aquí, en público (sección 11.6) |
-| `arx profile` | `--seconds <n>`, `--no-wait`, `--last`, `--gate` | en qué gasta CPU el guardián en marcha |
+| `arx profile` | `--seconds <n>`, `--no-wait`, `--last`, `--gate`, `--memory` | en qué gasta CPU el guardián en marcha, o qué memoria crece |
 | `arx doctor` | `--json`, `--model`, `--send-test`, `--network` | qué falla y cómo arreglarlo |
 | `arx notify` | `test` | probar los canales de alerta |
 | `arx telemetry` | `status`, `show`, `enable`, `disable`, `send`, `ask` | programa de mejora |

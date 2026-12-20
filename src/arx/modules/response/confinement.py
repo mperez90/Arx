@@ -4,7 +4,6 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
-import shutil
 import signal
 import subprocess
 import time
@@ -62,7 +61,7 @@ def _pin_confinement(name: str, path: str, set_name: str) -> None:
         target = os.path.join(d, _NFTSET_DROPIN)
     else:
         text = ("# Arx: confined without outbound network until you decide (arx accept).\n"
-                f"[Service]\nExecStartPre=-{shutil.which('nft') or '/usr/sbin/nft'} add element inet "
+                f"[Service]\nExecStartPre=-{runcmd.tool('nft') or '/usr/sbin/nft'} add element inet "
                 f"arx {set_name} '{{ \"{_exec_escape(path)}\" }}'\n")
         target = os.path.join(d, _CONFINE_DROPIN)
     try:
@@ -269,7 +268,7 @@ def _confine_ssh_instances(allow: list) -> list[dict]:
     queda sin salida salvo las excepciones. Lo recarga cada instancia al arrancar (ExecStartPre), así que
     vale aunque el slice desaparezca y vuelva, en cualquier versión de systemd."""
     done = []
-    nft_bin = shutil.which("nft") or "/usr/sbin/nft"
+    nft_bin = runcmd.tool("nft") or "/usr/sbin/nft"
     for t in _ssh_templates():
         path, set_name = f"system.slice/system-{t}.slice", _CONFINE_SETS[2]
         if allow and not _ensure_allow_sets(2):
@@ -374,7 +373,7 @@ def _pin_allow(unit: str, path: str, allow: list) -> bool:
     """Carga las excepciones ahora y en cada arranque del servicio (su cgroup cambia al reiniciar)."""
     if not allow or not _ensure_allow_sets(path.count("/") + 1):
         return False
-    nft_bin = shutil.which("nft") or "/usr/sbin/nft"
+    nft_bin = runcmd.tool("nft") or "/usr/sbin/nft"
     lines = []
     for name, elements in _allow_elements(path, allow).items():
         runcmd.run(["nft", "add", "element", "inet", "arx", name, f"{{ {elements} }}"], capture_output=True,
@@ -492,7 +491,7 @@ def _nft_setup_confine() -> bool:
 
 
 def _can_confine() -> bool:
-    return (_base._is_linux_root() and nft._nft_available() and bool(shutil.which("busctl"))
+    return (_base._is_linux_root() and nft._nft_available() and bool(runcmd.tool("busctl"))
             and os.path.exists("/sys/fs/cgroup/cgroup.controllers") and _nft_setup_confine())
 
 

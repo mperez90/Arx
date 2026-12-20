@@ -19,6 +19,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "src"))
 
 from arx.modules import response, selfnet  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 C2 = "149.154.167.220"   # una IP de la API de Telegram: un C2 por bot de Telegram comparte destino con Arx
 
@@ -144,6 +145,7 @@ class TheTableAcceptsArxFirst(unittest.TestCase):
         del test
 
 
+@_fakeproc.isolated
 class ScopedC2Cut(unittest.TestCase):
     def setUp(self):
         _isolate(self)

@@ -183,7 +183,13 @@ def offsets(btf: b.BTF) -> dict:
         tid = btf.find(btf.KIND_FUNC, func)
         params = kbrake.func_params(btf, func) or []
         names, fields = need[hook]
-        if tid is None or not all(n in params for n in names) or any(out.get(f) is None for f in fields):
+        if tid is None:
+            continue                                         # el núcleo no trae esa función: lo normal
+        lack = [n for n in names if n not in params] + [f for f in fields if out.get(f) is None]
+        if lack:
+            # revisión de kshieldfix: la función existe pero falta un parámetro o un campo (un núcleo que los renombró):
+            # no es «el núcleo no lo trae», es algo que Arx no sabe seguir aquí, y se dice
+            out.setdefault("incomplete", {})[hook] = ", ".join(lack[:4])
             continue
         out["hooks"][hook] = tid
         out["arg"][hook] = {n: params.index(n) for n in names}
@@ -1056,6 +1062,10 @@ class KernelCover:
         self.loaded: dict[str, bool] = {}
         self.why: dict[str, str] = {}
         self.modes: dict[str, str] = {}          # gancho → «full» o «nolu» (sin loginuid: solo apunta)
+        # revisión de kshieldfix (T1): los ganchos que cargaron en un reintento porque el verificador rechazó la
+        # variante completa ({gancho: motivo}). Los caminos previstos (setgroups por fentry sin task_fix_setgroups, la
+        # excepción de runc sin resumen) no van aquí
+        self.retried: dict[str, str] = {}
         self.task_btf = self.off.get("loginuid") is not None
         self.own_maps = maps is None
         try:
@@ -1095,6 +1105,11 @@ class KernelCover:
                 if hook not in self.off["hooks"]:
                     if hook == "setgroups" and self._load_setgroups_fentry(fds):
                         continue
+                    lack = (self.off.get("incomplete") or {}).get(hook)
+                    if lack:   # existe y le falta algo: cuenta como lo que no cargó (estado, doctor, hallazgo)
+                        self.why[hook] = tr("this kernel has the {h} hook but not what Arx reads from it ({what})",
+                                            h=HOOKS[hook].removeprefix("bpf_lsm_"), what=lack)
+                        continue
                     self.absent = {*getattr(self, "absent", set()), hook}   # el núcleo no lo trae (#7)
                     self.why[hook] = tr("this kernel has no {h} hook", h=HOOKS[hook].removeprefix("bpf_lsm_"))
                     continue
@@ -1128,6 +1143,7 @@ class KernelCover:
                                 self.modes[hook] = "full"
                                 self.why[hook] = tr("loaded without the exemption for learned file capabilities "
                                                     "(this kernel's verifier refused it): {e}", e=str(first_err)[:160])
+                                self.retried[hook] = self.why[hook]
                             except b.BpfError:
                                 fd = None
                     if fd is None:
@@ -1137,6 +1153,7 @@ class KernelCover:
                         self.modes[hook] = "nolu"
                         self.why[hook] = tr("loaded without the login session (only records): {e}",
                                             e=str(first_err)[:160])
+                        self.retried[hook] = self.why[hook]
                     self._link(hook, fd)
                     self.loaded[hook] = True
                 except b.BpfError as e:
@@ -1658,14 +1675,13 @@ def zfs_mounted(mountinfo: str | None = None) -> bool:
 def _zfs_devices() -> list[str]:
     """Los discos de los pools de ZFS (`zpool status -P`), como mucho cada 5 minutos. Solo en el guardián (y la línea
     de órdenes): el gate los recibe de él (gatefix3)."""
-    import shutil
     import subprocess
     now = time.monotonic()
     if now - _zfs_cache["at"] < 300:
         return list(_zfs_cache["devs"])
     _zfs_cache["at"] = now
     devs = []
-    if shutil.which("zpool"):
+    if runcmd.tool("zpool"):
         try:
             r = runcmd.run(["zpool", "status", "-P", "-L"], capture_output=True, text=True, timeout=5)
             devs = re.findall(r"^\s+(/dev/\S+)", r.stdout, re.M)

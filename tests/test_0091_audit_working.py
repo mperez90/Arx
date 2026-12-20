@@ -13,6 +13,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import runcmd  # noqa: E402
 from arx.modules import sensors  # noqa: E402
 
 
@@ -25,7 +26,7 @@ class AuditWorkingTests(unittest.TestCase):
     def _with(self, which=True, root=True, run=None):
         which_f = (lambda name: f"/usr/sbin/{name}") if which else (lambda name: None)
         return mock.patch.multiple(sensors, _is_root=lambda: root), \
-            mock.patch.object(sensors.shutil, "which", which_f), \
+            mock.patch.object(runcmd, "tool", which_f), \
             mock.patch.object(sensors.subprocess, "run", run or (lambda *a, **k: R(0, "enabled 1\n")))
 
     def _call(self, **kw):

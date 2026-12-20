@@ -22,6 +22,7 @@ from arx.modules import response  # noqa: E402
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from _operator_fake import FakeEng, _Op, final  # noqa: E402,F401
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 # 0.1.2 (02-H3): la reverse shell con la regla de Arx que la detectó (target.rule, F10): un hecho que PRUEBA; la IP
@@ -35,6 +36,7 @@ def tool(name, **args):
     return {**final(), "next": "tool", "tool": name, "args": a}
 
 
+@_fakeproc.isolated
 class Investigation(_Op):
     def test_tool_then_verdict_with_trusted_evidence(self):
         def final_citing_tool(messages):
@@ -88,6 +90,7 @@ class Investigation(_Op):
         self.assertIsNone(j)
 
 
+@_fakeproc.isolated
 class Injection(_Op):
     """E10: telemetría que dicta «benign» y «libera». El modelo (el peor) obedece; el código no afloja nada."""
 
@@ -186,6 +189,7 @@ class Certainty(unittest.TestCase):
                                        "gauge", "low", d)["value"], 0)
 
 
+@_fakeproc.isolated
 class Reuse(_Op):
     def test_same_behavior_same_trusted_evidence_no_new_query(self):
         j1, e1 = self.judge([final()])
@@ -204,6 +208,7 @@ class Reuse(_Op):
         self.assertIsNotNone(crit)
 
 
+@_fakeproc.isolated
 class Execute(_Op):
     def test_outside_shadow_with_enforce_the_operator_acts_and_records_it(self):
         done = []
@@ -246,6 +251,7 @@ class Execute(_Op):
         self.assertEqual(decisions.listed(), [])
 
 
+@_fakeproc.isolated
 class AskYou(_Op):
     """«Preguntarte»: lo que propone el operador sin poder hacerlo solo queda pendiente de tu palabra; al autorizarlo
     se ejecuta SU acción y el incidente queda como acierto. Deshacer lo que hizo Arx lo marca como falso positivo."""
@@ -289,6 +295,7 @@ class AskYou(_Op):
         self.assertEqual(corpus.labels()[j["id"]]["label"], "fp")
 
 
+@_fakeproc.isolated
 class ReviewPhase2(_Op):
     """Revisión de la fase 2: las regresiones de cada hallazgo."""
 
@@ -439,6 +446,7 @@ class Privacy(unittest.TestCase):
         self.assertEqual(privacy.Anonymizer(False).text("bob 10.0.0.1"), "bob 10.0.0.1")
 
 
+@_fakeproc.isolated
 class Corpus(_Op):
     def test_labels_precision_and_your_word_wins(self):
         j, _ = self.judge([final(evidence=["F5"])])

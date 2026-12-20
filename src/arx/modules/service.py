@@ -10,9 +10,9 @@ modo OBSERVAR; las acciones Tier 1 automáticas exigen `--enforce` explícito.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -58,7 +58,7 @@ def _systemd_available() -> bool:
     """Linux con systemd como init y systemctl disponible (no basta con ser root)."""
     return (
         sys.platform.startswith("linux")
-        and shutil.which("systemctl") is not None
+        and runcmd.tool("systemctl") is not None
         and Path("/run/systemd/system").is_dir()
     )
 
@@ -72,7 +72,50 @@ def _default_exec() -> str:
         # ni sitecustomize del sistema. Arx solo usa la biblioteca estándar (el arsenal, si está, solo añade órdenes
         # a la CLI, que no corre con -S)
         return f"{sys.executable or '/usr/bin/python3'} -I -S {argv0}"
-    return shutil.which("arx") or f"{sys.executable} -m arx.cli"
+    return " ".join(arx_command())
+
+
+def arx_command() -> list[str]:
+    """Cómo se lanza Arx a sí mismo como root sin el PATH del proceso: el .pyz con el intérprete que corre ahora, el
+    arx de las carpetas del sistema, o (una instalación con pip, con arx en /usr/local/bin) el módulo con ese mismo
+    intérprete. Q1 (rev-sudopath3): el módulo con -I, como el .pyz: `python -m` pone el directorio actual delante en
+    la ruta de módulos y sudo lo conserva (con un cd a un sitio con su propio arx/cli.py, la orden que permite la regla
+    de sudo ejecutaba ese código como root); -I deja site-packages, donde instala pip, y quita el directorio actual, el
+    site del usuario y las variables PYTHON*."""
+    argv0 = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else ""
+    if argv0.endswith(".pyz"):
+        return [sys.executable or "/usr/bin/python3", "-I", "-S", argv0]
+    exe = runcmd.tool("arx")
+    return [exe] if exe else [sys.executable or "/usr/bin/python3", "-I", "-m", "arx.cli"]
+
+
+INSTALL_ENTRIES_MAX = 20000   # lo que se mira del árbol del paquete de Arx (un lstat por entrada)
+
+
+def install_writers(argv: list[str] | None = None, pkg: str | None = None) -> list[str]:
+    """B1 (rev-sudopath3): con una instalación con pip (arx_command lanza el módulo), quién que no sea root puede
+    escribir el intérprete o el paquete de Arx, lo que hay dentro o una carpeta de encima (un venv de otro usuario,
+    /usr/local/lib/python3.X/dist-packages de root:staff 2775 en Debian): esa persona sería root por la regla de sudo de
+    `arx remote` y el ExecStart. Vacío si no es una instalación con pip o si solo root puede."""
+    argv = arx_command() if argv is None else argv
+    if argv[1:3] != ["-I", "-m"]:
+        return []
+    if pkg is None:
+        import arx
+        pkg = os.path.dirname(os.path.realpath(arx.__file__))
+    out = runcmd.chain_writers(os.path.realpath(argv[0])) + runcmd.chain_writers(pkg)
+    seen = 0
+    for top, dirs, files in os.walk(pkg):   # __pycache__ también: lo que el intérprete carga en lugar del .py
+        for n in dirs + files:
+            seen += 1
+            if seen > INSTALL_ENTRIES_MAX:
+                return list(dict.fromkeys(out + [f"{pkg}: more than {INSTALL_ENTRIES_MAX} entries (not all looked at)"]))
+            p = os.path.join(top, n)
+            try:
+                out += runcmd.mode_writers(p, os.lstat(p))
+            except OSError:
+                continue
+    return list(dict.fromkeys(out))
 
 
 # Verificación de c0dbcc0 (media): lo que meterían código en Arx desde el entorno que systemd pasa a sus servicios
@@ -205,7 +248,7 @@ TasksMax=64
 
 def revive_unit_text() -> str:
     """Solo si quedó en fallo: una parada hecha a mano no se deshace."""
-    systemctl = shutil.which("systemctl") or "/usr/bin/systemctl"
+    systemctl = runcmd.tool("systemctl") or "/usr/bin/systemctl"
     return f"""[Unit]
 Description=Arx - start it again if it is down after a failure
 
@@ -614,6 +657,88 @@ PLANNED_STOP = "/run/arx/planned-stop"
 PLANNED_STOP_S = 300
 # El preinst la deja al parar un Arx activo antes de reemplazar su zipapp; el postinst lo arranca si sigue.
 UPGRADE_MARK = "/run/arx/package-upgrade-active"
+# El guardián se reinicia él mismo por su memoria (ya lo registró y avisó): su ExecStopPost no lo cuenta como una parada
+# si todo cuadra. La marca lleva la invocación del guardián y un valor que también le anunció al gate (solo el guardián
+# puede anunciarlo): una marca escrita por otro con root no calla la alarma de parada.
+MEMORY_RESTART = "/run/arx/memory-restart"
+
+
+def mark_memory_restart(nonce: str, env=None) -> bool:
+    env = os.environ if env is None else env
+    body = json.dumps({"invocation": env.get("INVOCATION_ID") or "", "nonce": nonce, "at": time.time()})
+    try:
+        os.makedirs(os.path.dirname(MEMORY_RESTART), mode=0o755, exist_ok=True)
+        fd = os.open(MEMORY_RESTART, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            os.write(fd, body.encode())
+        finally:
+            os.close(fd)
+        return True
+    except OSError:
+        return False
+
+
+def _take_memory_mark() -> dict | None:
+    """La marca del reinicio por memoria (se borra al leerla), o None si no hay."""
+    try:
+        fd = os.open(MEMORY_RESTART, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        raw = os.read(fd, 4096)
+    except OSError:
+        raw = b""
+    finally:
+        os.close(fd)
+    try:
+        os.unlink(MEMORY_RESTART)
+    except OSError:
+        pass
+    try:
+        d = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _stop_job() -> bool:
+    """¿Hay un `systemctl stop` (o un apagado) en curso para arx.service? Entonces no es un reinicio por memoria."""
+    try:
+        out = runcmd.run(["systemctl", "list-jobs", "--no-legend", "--plain", "arx.service"],
+                         capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return any(len(p) >= 3 and p[1] == "arx.service" and p[2] == "stop" for p in (line.split() for line in out.splitlines()))
+
+
+def _memory_restart(env) -> tuple[bool | None, str | None]:
+    """(¿esta parada es el reinicio por memoria que anunció el guardián?, por qué no vale una marca que sí había).
+    True: confirmado por el gate; None: todo cuadra aquí pero el gate no lo pudo confirmar (no contesta, o no hay);
+    False: no lo es."""
+    mark = _take_memory_mark()
+    if mark is None:
+        return False, None
+    if not mark:
+        return False, "unreadable"
+    if not 0 <= time.time() - float(mark.get("at") or 0) < PLANNED_STOP_S:
+        return False, "stale"
+    # Un reinicio por memoria sale por os._exit(0): una señal (SIGHUP, SIGINT…) nunca da «exited 0», aunque systemd
+    # dé por limpias algunas
+    if (env.get("SERVICE_RESULT"), env.get("EXIT_CODE"), env.get("EXIT_STATUS")) != ("success", "exited", "0"):
+        return False, "exit"
+    if not env.get("INVOCATION_ID") or mark.get("invocation") != env.get("INVOCATION_ID"):
+        return False, "invocation"
+    if _stop_job():
+        return False, "stop"
+    try:
+        from arx.modules import selfprotect
+        r = selfprotect.ask_gate({"op": "memory_restart_check", "invocation": mark.get("invocation"),
+                                  "nonce": str(mark.get("nonce") or "")}, timeout=5.0)
+    except Exception:  # noqa: BLE001 - sin gate, lo que se puede comprobar aquí
+        r = None
+    if isinstance(r, dict) and "confirmed" in r:
+        return (True, None) if r["confirmed"] else (False, "gate")
+    return None, None   # sin confirmar: un reinicio, en medio, nunca en silencio
 
 
 def clear_upgrade_mark(env=None) -> bool:
@@ -708,7 +833,7 @@ def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
         return findings
     else:
         argv = ["rpm", "-V", "--nodeps", "--noscripts", "arx"] if kind == "rpm" else ["dpkg", "--verify", "arx"]
-        env = {**os.environ, "LC_ALL": "C", "LANG": "C"}   # revisión B4: rpm traduce «missing» («falta»)
+        env = {"LC_ALL": "C", "LANG": "C"}   # revisión B4: rpm traduce «missing» («falta»)
         try:
             result = runcmd.run(argv, capture_output=True, text=True, timeout=30, via="maintenance", env=env)
             out, rc = result.stdout or "", result.returncode
@@ -951,6 +1076,18 @@ def stopped(env=None, notify_send=None) -> int:
         # la deja la desinstalación o una actualización del paquete (que además deja su marca y vuelve a arrancarlo)
         _final_beat("upgrade" if os.path.exists(UPGRADE_MARK) else "uninstall")
         return 0
+    memory, bad_mark = _memory_restart(env)   # el reinicio por memoria que el propio guardián ya registró y avisó
+    if memory:
+        _final_beat("memory")
+        return 0
+    if memory is None:
+        # todo cuadra menos la confirmación del gate (parado, sin instalar, no contesta): baja de tono, no se calla
+        from arx.modules import response
+        response.record({"kind": "self_restarted", "sev": "med",
+                         "detail": tr("Arx restarted, by its own account because of its memory, but its gate could not "
+                                      "confirm it: it is coming back")})
+        _final_beat("memory")
+        return 0
     from arx.modules import response, witness
     pause = witness.pause_info()
     if pause:
@@ -981,6 +1118,8 @@ def stopped(env=None, notify_send=None) -> int:
     except (OSError, subprocess.TimeoutExpired):
         state = ""
     why = f"{env.get('SERVICE_RESULT', '?')} ({env.get('EXIT_CODE', '?')} {env.get('EXIT_STATUS', '')})".strip()
+    if bad_mark:   # una marca de reinicio por memoria que no cuadra: ya es una señal de manipulación
+        why += " · " + tr("with a memory-restart mark that does not match ({why})", why=bad_mark)
     response.record({"kind": "self_stopped", "sev": "crit", "detail": tr("Arx stopped: {why}", why=why)})
     if state == "stopping":  # un apagado: sin prisa por avisar, pero el testigo sabe que es un apagado
         _final_beat("shutdown")
@@ -1098,7 +1237,7 @@ def uninstall() -> int:
     released = response.release_all_confinements()
     if released:
         print(tr("  {n} confined service(s) or program(s) got their network back.", n=released))
-    if shutil.which("nft"):  # bloqueos, sets y reglas: sin Arx, nadie los gestionaría
+    if runcmd.tool("nft"):  # bloqueos, sets y reglas: sin Arx, nadie los gestionaría
         try:
             runcmd.run(["nft", "delete", "table", "inet", "arx"], capture_output=True, check=False, timeout=30)
         except subprocess.TimeoutExpired:

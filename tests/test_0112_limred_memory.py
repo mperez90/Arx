@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "src"))
 
 from arx import config  # noqa: E402
 from arx.modules import ctdump, netnew, response  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 NOW = 1_765_400_000.0
 
@@ -130,6 +131,7 @@ def _ct_msg(src, dst, sport, dport, state=3, assured=True):
     return struct.pack("=IHHII", 16 + len(body), (ctdump.NFNL_SUBSYS_CTNETLINK << 8) | 0, 2, 1, 0) + body
 
 
+@_fakeproc.isolated
 class Conntrack(unittest.TestCase):
     def test_netlink_dump_is_parsed(self):
         data = _ct_msg("172.17.0.5", "45.9.148.99", 40000, 443) + struct.pack("=IHHII", 16, ctdump.NLMSG_DONE, 2, 1, 0)
@@ -161,6 +163,7 @@ class Conntrack(unittest.TestCase):
         self.assertTrue(scopable)   # el corte por cuenta (salida, meta skuid) no toca lo que va por FORWARD
 
 
+@_fakeproc.isolated
 class ContainerReverseShell(unittest.TestCase):
     """Revisión #2 (regresión de W2): la reverse shell de un contenedor bridge va por FORWARD; su PROPIO flujo no es
     «otro que comparte el destino» y se vuelve a cortar para todo el host. Lo que otro contenedor comparte de verdad,

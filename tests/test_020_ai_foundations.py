@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from arx import engine  # noqa: E402
 from arx.ai import decisions, fingerprint, usage  # noqa: E402
 from arx.modules import response  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 DAY = 86400.0
 T0 = 1_796_000_000.0
@@ -149,6 +150,7 @@ class Decisions(_State):
         self.assertEqual(decisions.listed(now=self.NOW), [])
 
 
+@_fakeproc.isolated
 class ReversalFlow(_State):
     """E5 de punta a punta: Arx actúa → lo deshaces → el mismo comportamiento vuelve → se avisa y no se actúa."""
 

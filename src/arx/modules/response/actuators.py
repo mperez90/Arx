@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import signal
 import subprocess
 import time
@@ -293,7 +292,7 @@ def _revert_exfil(revert: dict) -> str | None:
 
 def _ufw_has_rule(rv: dict) -> bool | None:
     """¿Está la regla de ufw de esta reversión? (`ufw status`; None si no se puede preguntar)."""
-    if not shutil.which("ufw"):
+    if not runcmd.tool("ufw"):
         return None
     try:
         out = runcmd.run(["ufw", "status"], capture_output=True, text=True, timeout=15).stdout or ""
@@ -632,7 +631,7 @@ class _Usermod(Actuator):
         if not rv.get("was_locked"):
             argv.insert(1, "-U")
         try:
-            note_own_write(shutil.which("usermod") or "usermod")
+            note_own_write(runcmd.tool("usermod") or "usermod")
             r = runcmd.run(argv, capture_output=True, text=True, timeout=15)
         except (OSError, subprocess.TimeoutExpired):
             return tr("could not restore account '{user}': usermod did not respond", user=user)
@@ -648,8 +647,8 @@ class _Usermod(Actuator):
 
 # los elementos de nft en el orden de nft._NFT_ELEMENT (la prueba de R1 lo comprueba)
 NFT_TOOLS = ("nft", "nft_ip", "nft_c2", "nft_c2u", "nft_c2s", "nft_c2u_peer", "nft_tarpit", "nft_flood", "nft_ctr_iso",
-             "nft_net", "nft_scan")
-_NFT_PROPS = {"nft_ip": {"liftable": True}, "nft_scan": {"liftable": True},
+             "nft_net", "nft_scan", "nft_sshslow")
+_NFT_PROPS = {"nft_ip": {"liftable": True}, "nft_scan": {"liftable": True}, "nft_sshslow": {"liftable": True},
               "nft_tarpit": {"liftable": True}, "nft_net": {"liftable": True},
               "nft_c2": {"liftable": True, "never_lifts": True}, "nft_c2u": {"never_lifts": True},
               "nft_c2s": {"never_lifts": True},

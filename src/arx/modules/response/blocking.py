@@ -4,14 +4,13 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
-import shutil
 import signal
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from arx import config, obstime, statefile
-from arx.i18n import tr
+from arx import config, obstime, runcmd, statefile
+from arx.i18n import N_, tr
 from arx.modules import vitals
 from arx.modules.response import _base, accounts_lock, actuators, confinement, decide, findings_store, freezer, intents, netmem, nft, policy, quarantine, tier2
 
@@ -47,6 +46,81 @@ def _load_blocks() -> list[dict]:
 def _save_blocks(blocks: list[dict]) -> None:
     with config.locked():
         BLOCKS_FILE.write(blocks, soft=True)
+        if (memo := getattr(decide._decision, "blocks", None)) is not None:
+            memo[:] = list(blocks)   # lo que lee el resto de esta decisión es lo que se acaba de guardar
+            decide._decision.blocks_read = True
+
+
+# M2 (revisión de la pista de respuesta): con miles de bloqueos activos, cada bloqueo nuevo releía la lista entera
+# varias veces (¿ya contenido?, ¿esa IP ya estaba bloqueada?, ¿cuántos verificados hay?). Dentro de una decisión
+# (response.handle) las consultas de solo lectura usan UNA lectura, que se pone al día con lo que la propia decisión
+# guarda; quien cambia la lista la sigue leyendo y guardando bajo el cerrojo. Y hay techo: VERIFIED_ACTIVE_MAX.
+def _blocks_for_reading() -> list[dict]:
+    memo = getattr(decide._decision, "blocks", None)
+    if memo is None:
+        return _load_blocks()
+    if not getattr(decide._decision, "blocks_read", False):
+        memo[:] = _load_blocks()
+        decide._decision.blocks_read = True
+    return memo
+
+
+def _evictable(b: dict) -> bool:
+    """N1 (revisión acotada de la pista de respuesta): lo único que cuenta para el techo y se puede soltar antes de
+    tiempo es el bloqueo /32 que Arx puso solo por volumen, con prueba verificada (lo marca netmem._net_block con su
+    fuerza: `evict`). Nunca lo que decidió una persona, la IA o Tier 2, el origen de una intrusión, una contraseña
+    adivinada, una vacuna ni lo no verificado: no llevan la marca."""
+    rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+    return isinstance(b.get("evict"), int) and rv.get("tool") in ("nft_ip", "ufw_ip") and bool(b.get("expires_at")) \
+        and not b.get("origin_of") and not b.get("decision")
+
+
+def proof_strength(finding: dict | None) -> int:
+    """Lo que pesa la prueba de una fuerza bruta automática. R1 (revisión de la pista de respuesta): que no se infle
+    barato: los fallos cuentan por órdenes de magnitud (doblarlos suma uno) y los nombres de cuenta que no existen,
+    hasta unos pocos. Para pesar más que un atacante corriente hace falta un volumen que solo se consigue haciendo de
+    verdad lo que la prueba dice, y aun así nada que ya esté se suelta por uno igual de fuerte."""
+    t = (finding or {}).get("target") if isinstance((finding or {}).get("target"), dict) else {}
+    try:
+        fails = max(0, int(t.get("fails") or 0))
+    except (TypeError, ValueError):
+        fails = 0
+    return fails.bit_length() + min(len(t.get("invalid_users") or []), STRENGTH_INVALID_MAX)
+
+
+STRENGTH_INVALID_MAX = 4
+
+
+def make_room(now=None, strength: int = 0) -> bool:
+    """M2/N1: ¿cabe un bloqueo automático más de esta fuerza? Por debajo del techo (VERIFIED_ACTIVE_MAX bloqueos
+    automáticos activos), sí. Con el techo lleno, se suelta el de prueba más débil (y de los igual de débiles, el que antes
+    caduca) solo si es más débil que el nuevo; si todos pesan lo mismo o más, no cabe (quien llama lo agrega a su red o
+    lo deja esperando): nunca se suelta uno que pese más."""
+    seen = _blocks_for_reading()
+    if len(seen) < _base.VERIFIED_ACTIVE_MAX or sum(1 for b in seen if _evictable(b)) < _base.VERIFIED_ACTIVE_MAX:
+        return True
+    with config.locked():
+        blocks = _load_blocks()
+        cand = sorted((b for b in blocks if _evictable(b)), key=lambda b: (b["evict"], str(b.get("expires_at"))))
+        if len(cand) < _base.VERIFIED_ACTIVE_MAX:
+            return True
+        gone = [b for b in cand[:len(cand) - _base.VERIFIED_ACTIVE_MAX + 1] if b["evict"] < strength]
+        if len(gone) < len(cand) - _base.VERIFIED_ACTIVE_MAX + 1:
+            return False
+        ids = {id(b) for b in gone}
+        rest = [b for b in blocks if id(b) not in ids]
+        _save_blocks(rest)
+        kept = {repr(x.get("revert")) for x in rest}
+    for i, b in enumerate(gone):
+        done = actuators._apply_revert(b.get("revert")) if _base._is_linux_root() and repr(b.get("revert")) not in kept \
+            else None
+        if i < 20:
+            _base.record({"kind": "block_expired", "detail": b.get("detail"), "reverted": done, "early": "room"})
+    if len(gone) > 20:
+        _base.record({"kind": "block_expired", "detail": tr("{n} more blocks released early to stay within {max}",
+                                                            n=len(gone) - 20, max=_base.VERIFIED_ACTIVE_MAX),
+                      "early": "room"})
+    return True
 
 
 def _reverted_by_you(finding: dict) -> dict | None:
@@ -155,6 +229,9 @@ def _block_record_wall(finding: dict, revert: dict, ttl_min: int | None, now, de
             "revert": revert,
             **({"hold": True, "fp_key": finding.get("fp_key")} if policy._hold_worthy(finding, revert) else {}),
             **({"origin_of": finding["origin_of"]} if finding.get("origin_of") else {}),
+            # N1: de dónde viene: solo lo automático por volumen y verificado lleva su fuerza (y solo eso se desaloja)
+            **({"evict": int(finding["evictable"])} if isinstance(finding.get("evictable"), int)
+               and not isinstance(finding.get("evictable"), bool) else {}),
             # la causa viaja con el bloqueo: levantarlo no depende de que su hallazgo siga en findings.json (piloto B)
             **({"cause": {"set": finding["set"], "item": str(finding["item"])}}
                if finding.get("set") and finding.get("item") is not None else {}),
@@ -564,7 +641,7 @@ def upgrade_blocks(now=None) -> dict:
             nft._nft_put(name, element, None)
     for b in changed:
         _base.record({"kind": "block_made_indefinite", "sev": "info", "detail": b.get("detail"), "group": b.get("group")})
-    if _base._is_linux_root() and (nft._nft_available() or (shutil.which("ufw") and nft._ufw_active())):   # si aquí se puede bloquear
+    if _base._is_linux_root() and (nft._nft_available() or (runcmd.tool("ufw") and nft._ufw_active())):   # si aquí se puede bloquear
         stale = tier2.drop_pending(lambda p: p.get("kind") in _base.NET_ORIGIN_KINDS,
                              tr("network origins that come back are now blocked again on their own, for longer each "
                                 "time"))
@@ -832,11 +909,12 @@ def _mark_cleared_prefix(prefix: str, now=None) -> None:
 
 
 def _active_block(fp: str, now=None) -> dict | None:
+    import copy
     now = now or _base._now()
-    for b in _load_blocks():
+    for b in _blocks_for_reading():
         exp = _base._parse_dt(b.get("expires_at"))
         if b.get("fp") == fp and (_holds_until_human(b) or (exp and exp > now)):
-            return b
+            return copy.deepcopy(b)   # de la lectura de esta decisión: una copia
     return None
 
 
@@ -856,8 +934,56 @@ def _actions_path(budget: str = ""):
     return _actions_file(budget).path(budget or None)
 
 
+def verified_origin(finding: dict | None) -> bool:
+    """H3: ¿el bloqueo /32 de un origen cuya prueba no se falsifica? La fuerza bruta o la contraseña adivinada que el
+    journal atribuye a sshd por su _EXE (fallos sobre una conexión TCP completa). Nunca lo que sale de un fichero de
+    syslog (M3: cualquier cuenta escribe en él con `logger`), de un registro que el cliente o la cuenta web pueden
+    escribir, una vacuna (M4: prueba que la IP es real, no que atacara), lo que solo tiene SYN, una red entera ni el
+    origen de una intrusión (ese no caduca)."""
+    f = finding or {}
+    t = f.get("target") if isinstance(f.get("target"), dict) else {}
+    if f.get("kind") not in ("auth_bruteforce", "credential_guessed") or not t.get("ip") or t.get("net") \
+            or f.get("origin_of"):
+        return False
+    return not (netmem.syn_only(f) or t.get("web_log") or t.get("log_file") or t.get("unverified")
+                or t.get("not_blocked"))
+
+
 def brake_class(finding: dict | None) -> str:
-    return _base.BRAKE_CLASS.get((finding or {}).get("kind"), "other")
+    """El cupo que gasta la acción: el de su tipo (arx.kinds), salvo en la red, donde manda la prueba (H3): «ip» o
+    «guessed» si no se falsifica, «scan» si solo hay SYN."""
+    cls = _base.BRAKE_CLASS.get((finding or {}).get("kind"), "other")
+    if cls == "net" and finding:
+        if netmem.syn_only(finding):
+            return "scan"
+        if verified_origin(finding):
+            return "guessed" if finding.get("kind") == "credential_guessed" else "ip"
+    return cls
+
+
+def _quota_key(origin: str) -> str:
+    """M1: una dirección cuenta una vez en el cupo «ip», y en IPv6 cuenta su /64 (de un mismo sitio, y barato de
+    multiplicar)."""
+    ip = str(origin or "").removeprefix("ip:")
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return str(origin or "")
+    if a.version == 6:
+        if a.ipv4_mapped:
+            return str(a.ipv4_mapped)
+        return str(ipaddress.ip_network(f"{a}/64", strict=False))
+    return str(a)
+
+
+def _clear(finding: dict | None) -> bool:
+    """Lo más claro de una fuerza bruta: muchos fallos o muchos nombres de cuenta inventados."""
+    t = (finding or {}).get("target") if isinstance((finding or {}).get("target"), dict) else {}
+    try:
+        fails = int(t.get("fails") or 0)
+    except (TypeError, ValueError):
+        fails = 0
+    return fails >= _base.CLEAR_FAILS or len(t.get("invalid_users") or []) >= _base.CLEAR_INVALID
 
 
 def brake_origin(finding: dict | None) -> str:
@@ -887,23 +1013,78 @@ def recent_actions(now=None, budget: str = "") -> list[str]:
     return [e.get("at") for e in _action_entries(now, budget)]
 
 
-def breaker_tripped(now=None, sev: str | None = None, finding: dict | None = None) -> bool:
-    """¿Se frena esta acción? Sin hallazgo, solo el techo total (lo que muestran status y Telegram)."""
-    entries = _action_entries(now)
+def _used(entries: list[dict], cls: str) -> int:
+    if cls == "ip":
+        return len({_quota_key(e.get("origin")) for e in entries if e.get("cls") == "ip"})
+    return sum(1 for e in entries if e.get("cls") == cls)
+
+
+def brake_state(now=None, sev: str | None = None, finding: dict | None = None, entries: list | None = None) -> dict | None:
+    """El cupo agotado que frena esta acción, {"quota", "n", "limit"} (más "origin" si es el de un origen), o None si no
+    se frena. Sin hallazgo, solo el techo total de lo local (lo que muestran status y Telegram)."""
+    entries = _action_entries(now) if entries is None else entries
     reserve = _base.CRIT_RESERVE if sev == "crit" else 0
-    if len(entries) >= _base.MAX_TIER1_PER_HOUR + reserve:
-        return True
+    cls = brake_class(finding) if finding is not None else None
+    if cls in _base.OWN_QUOTAS:
+        # H3: los cupos propios de la red. Ni cuentan para el techo total ni los frena: un escaneo falsificado no deja
+        # sin bloquear la fuerza bruta, y nada de la red deja sin contener un proceso o un puerto nuevo
+        limit = _base.CLASS_LIMIT[cls] + reserve
+        n = _used(entries, cls)
+        if n < limit:
+            return None
+        if cls == "ip" and _clear(finding) and n < limit * _base.VERIFIED_HARD:
+            return None   # M1: al llenarse, lo más claro sigue
+        return {"quota": cls, "n": n, "limit": limit}
+    local = [e for e in entries if e.get("cls") not in _base.OWN_QUOTAS]
+    if len(local) >= _base.MAX_TIER1_PER_HOUR + reserve:
+        return {"quota": "total", "n": len(local), "limit": _base.MAX_TIER1_PER_HOUR + reserve}
     if finding is None:
-        return False
-    cls, origin = brake_class(finding), brake_origin(finding)
-    if sum(1 for e in entries if e.get("cls") == cls) >= _base.CLASS_LIMIT.get(cls, _base.CLASS_LIMIT["other"]) + reserve:
-        return True
+        return None
+    origin = brake_origin(finding)
+    limit = _base.CLASS_LIMIT.get(cls, _base.CLASS_LIMIT["other"]) + reserve
+    n = _used(local, cls)
+    if n >= limit:
+        return {"quota": cls, "n": n, "limit": limit}
     # El límite por origen acota el daño de un falso positivo en algo LOCAL (una unidad, un programa, una cuenta). A la IP
     # de un atacante no se le aplica: volver a cortarla no añade riesgo, y frenarla dejaba sin contener la cuarta fase
     # de un ataque encadenado desde una sola IP (lab 6b de la 0.1.0: escaneo, fuerza bruta, shell bash, shell python).
     if not origin or origin.startswith("ip:"):
-        return False
-    return sum(1 for e in entries if e.get("origin") == origin) >= _base.PER_ORIGIN_LIMIT + reserve
+        return None
+    n = sum(1 for e in entries if e.get("origin") == origin)
+    limit = _base.PER_ORIGIN_LIMIT + reserve
+    return {"quota": "origin", "origin": origin, "n": n, "limit": limit} if n >= limit else None
+
+
+def exhausted_quotas(now=None) -> list[dict]:
+    """B3: los cupos agotados ahora (los de la red y el techo de lo local), para status y Telegram."""
+    entries = _action_entries(now)
+    out = [{"quota": cls, "n": n, "limit": _base.CLASS_LIMIT[cls]} for cls in _base.OWN_QUOTAS
+           if (n := _used(entries, cls)) >= _base.CLASS_LIMIT[cls]]
+    if (st := brake_state(now, entries=entries)):
+        out.append(st)
+    return out
+
+
+def breaker_tripped(now=None, sev: str | None = None, finding: dict | None = None) -> bool:
+    """¿Se frena esta acción? Sin hallazgo, solo el techo total de lo local (lo que muestran status y Telegram)."""
+    return brake_state(now, sev, finding) is not None
+
+
+_QUOTA_TEXT = {"ip": N_("blocks of addresses with verified evidence"),
+               "guessed": N_("blocks for guessed passwords"),
+               "scan": N_("blocks for port scans (SYN packets anyone can forge)"),
+               "flood": N_("brakes on connection floods"), "port": N_("actions on new ports"),
+               "net": N_("other network actions"), "proc": N_("actions on processes"),
+               "svc": N_("actions on services"), "other": N_("other actions"),
+               "total": N_("automatic actions on this host")}
+
+
+def quota_text(state: dict | None) -> str:
+    """El nombre del cupo agotado, para el estado del hallazgo (H3: nombraba la IP como si ella lo hubiera agotado)."""
+    st = state or {}
+    if st.get("quota") == "origin":
+        return tr("actions on {origin}", origin=st.get("origin") or "?")
+    return tr(_QUOTA_TEXT.get(str(st.get("quota")), _QUOTA_TEXT["other"]))
 
 
 def _note_action(now=None, budget: str = "", finding: dict | None = None) -> None:

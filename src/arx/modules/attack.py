@@ -54,6 +54,7 @@ NAMES = {
     "T1098.004": "Account Manipulation: SSH Authorized Keys",
     "T1105": "Ingress Tool Transfer",
     "T1110": "Brute Force",
+    "T1110.003": "Brute Force: Password Spraying",
     "T1136.001": "Create Account: Local Account",
     "T1195.002": "Supply Chain Compromise: Compromise Software Supply Chain",
     "T1205": "Traffic Signaling",
@@ -109,7 +110,7 @@ NAMES = {
 
 # Por tipo de hallazgo (finding_kind, o el kind del registro si no es un incidente).
 BY_KIND: dict[str, tuple[str, ...]] = {
-    "auth_bruteforce": ("T1110",),
+    "auth_bruteforce": ("T1110",), "ssh_campaign": ("T1110.003",),
     "credential_guessed": ("T1110", "T1078"),
     "outbound_sweep": ("T1046", "T1021"),
     "log_injection": ("T1685",),

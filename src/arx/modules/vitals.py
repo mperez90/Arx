@@ -19,6 +19,13 @@ la cuenta y se dice, una vez por episodio:
   · errores apartados (05-B R7): lo que un `except Exception` del guardián o del gate aparta sin decir nada pasa por
     `swallowed()`, que cuenta por sitio los que no son del sistema (OSError: un proceso o un fichero que ya no está es
     lo normal); `arx status` y `arx doctor` dicen cuántos y dónde.
+  · memoria propia: el guardián lee su cgroup (memoria anónima frente a memory.high/max, memory.events y la presión
+    de memoria). Cerca del tope, `own_memory`; en el tope o ahogándose, se reinicia él mismo de forma ordenada (lo
+    que guarda al parar, guardado; aviso a los canales) antes de que el núcleo lo frene. Un tope rebajado fuera de
+    systemd es un aviso crítico y se repone el de la unidad.
+  · el asignador de glibc: con una arena por hilo, la memoria ya liberada se queda repartida entre arenas y en el
+    montón tras los picos de lectura. `tune_malloc` deja dos arenas y un umbral fijo para mmap (lo grande vuelve al
+    sistema al liberarlo); `trim_malloc` devuelve cada 5 min las páginas libres (malloc_trim).
 
 Todo vive en memoria (con el disco lleno también funciona) y sale a `watch.json` para `arx doctor` y `arx status`. Un
 episodio lleva su fecha en la huella: el siguiente vuelve a avisar, el mismo no se repite aunque `findings.json` no se
@@ -26,9 +33,11 @@ pueda escribir.
 """
 from __future__ import annotations
 
+import ctypes
 import errno
 import itertools
 import os
+import sys
 import threading
 import time
 from datetime import datetime, timezone
@@ -606,12 +615,483 @@ def _bak_diff_text(diff: dict) -> str:
               date=diff["bak"], known=diff["known"], diff="; ".join(parts))
 
 
+# ── la memoria del propio proceso ───────────────────────
+CGROUP_ROOT = "/sys/fs/cgroup"
+# los topes del cgroup que se comparan con los de la unidad (revisión A3, R4) y su propiedad en systemd
+_CAP_FILES = {"high": "memory.high", "max": "memory.max", "swap_max": "memory.swap.max", "pids_max": "pids.max"}
+_CAP_PROPS = {"high": "MemoryHigh", "max": "MemoryMax", "swap_max": "MemorySwapMax", "pids_max": "TasksMax"}
+_PAGE_CAPS = ("high", "max", "swap_max")   # el núcleo los guarda en páginas (redondeados hacia abajo)
+
+
+def _read(path: str) -> str | None:
+    try:
+        with open(path, encoding="ascii", errors="replace") as f:
+            return f.read(65536)
+    except OSError:
+        return None
+
+
+def own_cgroup(proc: str = "/proc/self/cgroup", root: str | None = None) -> str | None:
+    """El directorio del cgroup v2 de este proceso (`0::/system.slice/arx.service`), o None (v1, fuera de Linux)."""
+    text = _read(proc)
+    for line in (text or "").splitlines():
+        if line.startswith("0::"):
+            rel = line[3:].strip()
+            if rel and "\n" not in rel and ".." not in rel.split("/"):
+                return (root or CGROUP_ROOT) + rel
+    return None
+
+
+def _kv(text: str | None) -> dict[str, str]:
+    out = {}
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 2:
+            out[parts[0]] = parts[1]
+    return out
+
+
+def _int(v) -> int | None:
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
+def _pressure(text: str | None) -> dict:
+    """memory.pressure: {"some": {"avg10": .., "avg60": .., "total": µs}, "full": {...}}."""
+    out: dict = {}
+    for line in (text or "").splitlines():
+        parts = line.split()
+        if not parts or parts[0] not in ("some", "full"):
+            continue
+        vals = {}
+        for p in parts[1:]:
+            k, _sep, v = p.partition("=")
+            try:
+                vals[k] = float(v) if k != "total" else int(v)
+            except ValueError:
+                continue
+        out[parts[0]] = vals
+    return out
+
+
+def own_memory(cg: str | None = None) -> dict:
+    """La memoria de este proceso según su cgroup: actual, anónima y de ficheros, los topes (memory.high y memory.max;
+    None = sin tope), los eventos de tope alcanzado y la presión (PSI). Lo que no se pueda leer queda en None."""
+    cg = cg or own_cgroup()
+    out: dict = {"cgroup": cg, "current": None, "anon": None, "file": None, "high": None, "max": None,
+                 "swap_max": None, "pids_max": None,
+                 "events_high": None, "events_max": None, "oom_kill": None, "pressure": {}}
+    if not cg:
+        return out
+    out["current"] = _int((_read(f"{cg}/memory.current") or "").strip())
+    stat = _kv(_read(f"{cg}/memory.stat"))
+    out["anon"], out["file"] = _int(stat.get("anon")), _int(stat.get("file"))
+    for key, name in _CAP_FILES.items():
+        raw = (_read(f"{cg}/{name}") or "").strip()
+        out[key] = None if raw in ("", "max") else _int(raw)
+    ev = _kv(_read(f"{cg}/memory.events"))
+    out["events_high"], out["events_max"], out["oom_kill"] = (_int(ev.get("high")), _int(ev.get("max")),
+                                                               _int(ev.get("oom_kill")))
+    out["pressure"] = _pressure(_read(f"{cg}/memory.pressure"))
+    return out
+
+
+# ── glibc: arenas, umbral de mmap y malloc_trim ──────────────────────────────
+M_TRIM_THRESHOLD, M_MMAP_THRESHOLD, M_ARENA_MAX = -1, -3, -8   # malloc.h de glibc
+MALLOC_ARENAS = 2                # el principal y uno para los hilos (con el GIL apenas compiten por él)
+MALLOC_MMAP_BYTES = 128 * 1024   # fijo: desactiva el umbral dinámico, que dejaba los búferes grandes en el montón
+MALLOC_TRIM_S = 300.0
+_malloc: dict = {"libc": None, "tuned": None, "at": None, "trims": 0, "released": 0, "last_released": 0}
+
+
+def _glibc():
+    """La libc del proceso si es glibc (mallopt, malloc_trim); None en otra (musl) o fuera de Linux."""
+    if _malloc["libc"] is None:
+        lib = False
+        if sys.platform.startswith("linux"):
+            try:
+                h = ctypes.CDLL(None, use_errno=True)
+                h.gnu_get_libc_version.restype = ctypes.c_char_p
+                h.gnu_get_libc_version()
+                h.mallopt.argtypes, h.mallopt.restype = [ctypes.c_int, ctypes.c_int], ctypes.c_int
+                h.malloc_trim.argtypes, h.malloc_trim.restype = [ctypes.c_size_t], ctypes.c_int
+                lib = h
+            except (OSError, AttributeError):
+                lib = False
+        _malloc["libc"] = lib
+    return _malloc["libc"] or None
+
+
+def tune_malloc() -> bool:
+    """Al arrancar el guardián, antes de sus hilos: dos arenas y umbrales fijos de mmap y de recorte."""
+    lib = _glibc()
+    if lib is None:
+        _malloc["tuned"] = False
+        return False
+    ok = True
+    for opt, val in ((M_ARENA_MAX, MALLOC_ARENAS), (M_MMAP_THRESHOLD, MALLOC_MMAP_BYTES),
+                     (M_TRIM_THRESHOLD, MALLOC_MMAP_BYTES)):
+        try:
+            ok = lib.mallopt(opt, val) == 1 and ok
+        except (OSError, ctypes.ArgumentError):
+            ok = False
+    _malloc["tuned"] = ok
+    return ok
+
+
+def _rss_anon() -> int | None:
+    try:
+        with open("/proc/self/status", encoding="ascii", errors="replace") as f:
+            for line in f:
+                if line.startswith("RssAnon:"):
+                    return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
+def trim_malloc(now: float | None = None, force: bool = False) -> int | None:
+    """malloc_trim(0) cada MALLOC_TRIM_S (o ya, con `force`): las páginas libres de todas las arenas vuelven al
+    sistema. Devuelve los bytes de memoria anónima que bajó (None si no tocaba o no hay glibc)."""
+    lib = _glibc()
+    now = time.monotonic() if now is None else now
+    if lib is None or (not force and _malloc["at"] is not None and now - _malloc["at"] < MALLOC_TRIM_S):
+        return None
+    _malloc["at"] = now
+    before = _rss_anon()
+    try:
+        lib.malloc_trim(0)
+    except (OSError, ctypes.ArgumentError):
+        return None
+    after = _rss_anon()
+    released = max(0, before - after) if before is not None and after is not None else 0
+    with _lock:
+        _malloc["trims"] += 1
+        _malloc["released"] += released
+        _malloc["last_released"] = released
+    return released
+
+
+def malloc_status() -> dict:
+    with _lock:
+        return {k: _malloc[k] for k in ("tuned", "trims", "released", "last_released")}
+
+
+# La memoria propia, frente a su tope efectivo (el menor de memory.high y memory.max) y a la presión «full» (todas las
+# tareas del cgroup esperando memoria).
+MEM_WARN_RATIO = 0.70            # memoria anónima / tope: aviso
+MEM_RESTART_RATIO = 0.85         # y reinicio ordenado
+MEM_PRESSURE_WARN = 10.0         # % del último minuto con todo el cgroup esperando memoria: aviso
+MEM_PRESSURE_RESTART = 30.0      # con la anónima ya por encima del aviso: reinicio (se está ahogando)
+MEM_MIN_UPTIME_S = 600.0         # un proceso recién arrancado que ya está ahí: reiniciar no lo arregla (solo avisa)
+MEM_RESTART_GAP_S = 900.0        # entre dos reinicios por memoria, como poco
+MEM_RESTARTS_WINDOW_S = 6 * 3600.0
+MEM_CLEAR_S = 1800.0             # sin problema tanto tiempo seguido: el episodio de aviso se cierra
+MEM_CHECK_S = 10.0               # cada cuánto mira el hilo de la memoria (no depende del barrido: el ahogo lo frena)
+MEM_HISTORY = "memory-restarts.json"
+UINT64_MAX = (1 << 64) - 1
+_started = time.monotonic()
+_mem: dict = {"reading": None, "level": "ok", "reason": None, "episode": None, "clear_since": None, "pending": None,
+              "held": None, "episode_sev": None}
+_caps: dict = {"unit": None, "first": None, "told": set(), "asked": None}
+UNIT_CAPS_RETRY_S = 300.0        # sin respuesta de systemd (un contenedor sin él), no se le vuelve a preguntar antes
+
+
+def clock() -> float:
+    """El reloj de las ventanas de reinicio: el del arranque del sistema (cuenta la suspensión y no salta con la hora de
+    pared). Fuera de Linux, el monotónico."""
+    try:
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    except (AttributeError, OSError):
+        return time.monotonic()
+
+
+def boot_id() -> str:
+    return (_read("/proc/sys/kernel/random/boot_id") or "").strip()
+
+
+def memory_limit(m: dict | None) -> int | None:
+    """El tope efectivo: el menor de memory.high y memory.max (None = sin tope)."""
+    m = m or {}
+    caps = [v for v in (m.get("high"), m.get("max")) if isinstance(v, int) and v > 0]
+    return min(caps) if caps else None
+
+
+def _full60(m: dict | None) -> float:
+    try:
+        return float((((m or {}).get("pressure") or {}).get("full") or {}).get("avg60") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def memory_level(m: dict | None) -> tuple[str, str | None]:
+    """("ok" | "warn" | "restart", por qué: "anon" | "pressure" | None) de una lectura de `own_memory`."""
+    m = m or {}
+    limit, anon, full = memory_limit(m), m.get("anon"), _full60(m)
+    ratio = anon / limit if isinstance(anon, int) and limit else None
+    if ratio is not None and ratio >= MEM_RESTART_RATIO:
+        return "restart", "anon"
+    if ratio is not None and ratio >= MEM_WARN_RATIO and full >= MEM_PRESSURE_RESTART:
+        return "restart", "pressure"
+    if ratio is not None and ratio >= MEM_WARN_RATIO:
+        return "warn", "anon"
+    if full >= MEM_PRESSURE_WARN:
+        return "warn", "pressure"
+    return "ok", None
+
+
+def _mb(v) -> int:
+    return int((v or 0) / 1_000_000)
+
+
+def memory_text(m: dict | None) -> str:
+    """«la memoria del guardián: 300 MB de su tope de 402 MB · espera a la memoria el 40 % del tiempo»."""
+    m = m or {}
+    parts = [tr("the guard's memory: {used} MB of its {cap} MB cap", used=_mb(m.get("anon")),
+                cap=_mb(memory_limit(m)))] if memory_limit(m) and m.get("anon") is not None else \
+        [tr("the guard's memory: {used} MB", used=_mb(m.get("anon")))]
+    full = _full60(m)
+    if full >= 1.0:
+        parts.append(tr("it waits for memory {p} % of the time", p=round(full)))
+    return " · ".join(parts)
+
+
+# ── el tope, el de la unidad (revisión A3) ──────────────────────────────────
+# Root puede escribir memory.high o memory.max del cgroup sin pasar por systemd (sin drop-in que vigilar). Un tope más
+# bajo que el de la unidad no es la memoria del guardián: es un aviso crítico, y se repone el de la unidad.
+def _unit_caps(unit: str = "arx.service") -> dict | None:
+    """Los topes que systemd tiene para la unidad (MemoryHigh, MemoryMax, MemorySwapMax, TasksMax; None = sin tope),
+    por su socket privado de D-Bus (sin procesos). None si no contesta."""
+    try:
+        from arx import sdbus
+        got = sdbus.show_many((unit,), tuple(_CAP_PROPS.values()))
+    except Exception:  # noqa: BLE001
+        return None
+    props = (got or {}).get(unit)
+    if not isinstance(props, dict):
+        return None
+    out = {}
+    for key, prop in _CAP_PROPS.items():
+        try:
+            n = int(props.get(prop))
+        except (TypeError, ValueError):
+            continue
+        out[key] = None if n >= UINT64_MAX else n
+    return out if "high" in out and "max" in out else None
+
+
+def _page() -> int:
+    try:
+        return int(os.sysconf("SC_PAGESIZE")) or 4096
+    except (ValueError, OSError, AttributeError):
+        return 4096
+
+
+def _norm(key: str, v):
+    """Como lo guarda el núcleo: los topes de memoria, en páginas enteras (revisión R3)."""
+    if isinstance(v, int) and key in _PAGE_CAPS:
+        return v - v % _page()
+    return v
+
+
+def _lower(cur, want, key: str = "high") -> bool:
+    """¿El tope de ahora (`cur`; None = sin tope) es más bajo que el que debe ser (`want`)?"""
+    return isinstance(cur, int) and (want is None or cur < _norm(key, want))
+
+
+def _cap_text(key: str, v) -> str:
+    if v is None:
+        return "∞"
+    return f"{_mb(v)} MB" if key in _PAGE_CAPS else str(v)
+
+
+def check_caps(m: dict, unit_caps=None) -> dict:
+    """Los topes de ahora frente a los de la unidad (o, sin respuesta de systemd, los primeros que vio este proceso).
+    Uno más bajo: aviso crítico (una vez por valor) y se repone el de la unidad. Devuelve la lectura con lo repuesto."""
+    unit_caps = _unit_caps if unit_caps is None else unit_caps
+    if _caps["first"] is None and (m.get("high") is not None or m.get("max") is not None):
+        _caps["first"] = {k: m.get(k) for k in _CAP_FILES}
+    known = _caps["unit"]
+    asked = _caps.get("asked")
+    if (known is None or any(k in known and m.get(k) != _norm(k, known.get(k)) for k in _CAP_FILES)) and \
+            (known is not None or asked is None or not 0 <= time.monotonic() - asked < UNIT_CAPS_RETRY_S):
+        _caps["asked"] = time.monotonic()
+        fresh = unit_caps()
+        if fresh is not None:
+            known = _caps["unit"] = fresh
+    want = known or _caps["first"] or {}
+    if not any(k in want and _lower(m.get(k), want.get(k), k) for k in _CAP_FILES):
+        return m
+    m = dict(m)
+    for key, name in _CAP_FILES.items():
+        cur = m.get(key)
+        if key not in want or not _lower(cur, want.get(key), key):
+            continue
+        tag = (key, cur)
+        if tag not in _caps["told"]:
+            _caps["told"].add(tag)
+            _queue({"sev": "crit", "kind": "self_tamper", "item": name,
+                    "detail": tr("the guard's limit {file} was lowered outside systemd: {cur} instead of {want}; Arx "
+                                 "puts the unit's value back", file=name, cur=_cap_text(key, cur),
+                                 want=_cap_text(key, want.get(key))),
+                    "why": tr("a lower limit than the unit's slows the guard down, makes it restart or leaves it "
+                              "without threads; nothing of Arx writes it: look at who did"),
+                    "target": {"file": name, "found": cur, "unit": want.get(key)},
+                    "fp_key": f"self_tamper|memcap|{name}|{cur}"})
+        if m.get("cgroup"):
+            try:
+                with open(os.path.join(m["cgroup"], name), "w", encoding="ascii") as f:
+                    f.write("max" if want.get(key) is None else str(want[key]))
+                m[key] = _norm(key, want.get(key))
+            except OSError:
+                pass
+    return m
+
+
+def _history(now: float | None = None) -> list[dict]:
+    """Los reinicios por memoria de la ventana: del mismo arranque del sistema y con su reloj (revisión B3: con la hora
+    de pared, un salto del reloj vaciaba la ventana y anulaba el hueco)."""
+    now = clock() if now is None else now
+    try:
+        raw = config.read_json(config.state_dir() / MEM_HISTORY, {})
+    except (OSError, SystemExit):
+        return []
+    bid = boot_id()
+    out = []
+    for e in (raw.get("restarts") if isinstance(raw, dict) else None) or []:
+        if not isinstance(e, dict) or e.get("boot") != bid or not isinstance(e.get("t"), (int, float)):
+            continue
+        if 0 <= now - float(e["t"]) < MEM_RESTARTS_WINDOW_S:
+            out.append(e)
+    return out
+
+
+def memory_restart_done(now: float | None = None) -> int:
+    """El guardián va a reiniciarse por memoria: se apunta (sobrevive al reinicio). Devuelve cuántos van en la
+    ventana, este incluido."""
+    now = clock() if now is None else now
+    hist = _history(now) + [{"boot": boot_id(), "t": now, "wall": time.time()}]
+    try:
+        config.write_json(config.state_dir() / MEM_HISTORY, {"restarts": hist[-32:]}, soft=True)
+    except (OSError, SystemExit):
+        pass
+    return len(hist)
+
+
+def check_memory(m: dict | None = None, now: float | None = None, uptime: float | None = None,
+                 unit_caps=None) -> dict | None:
+    """Cada MEM_CHECK_S, desde el hilo de la memoria. Anota la lectura (para watch.json), avisa una vez por episodio
+    cuando se acerca al tope (y otra vez, alto, si el episodio llega al nivel de reinicio) y devuelve {"reason",
+    "reading", "count"} cuando toca reiniciar de forma ordenada (quien llama lo hace); None si no. `now`: el reloj de
+    `clock()`."""
+    now = clock() if now is None else now
+    m = own_memory() if m is None else m
+    m = check_caps(m, unit_caps)   # un tope rebajado por otro no es la memoria del guardián
+    uptime = time.monotonic() - _started if uptime is None else uptime
+    level, reason = memory_level(m)
+    sev = "high" if level == "restart" else "med"
+    with _lock:
+        _mem.update(reading=m, level=level, reason=reason, checked=now)
+        tell = False
+        if level == "ok":
+            if _mem["episode"] is not None:
+                clear = _mem["clear_since"] = _mem["clear_since"] or now
+                if now - clear >= MEM_CLEAR_S:
+                    _mem.update(episode=None, clear_since=None, episode_sev=None)
+        else:
+            _mem["clear_since"] = None
+            if _mem["episode"] is None:
+                _mem["episode"], _mem["episode_sev"], tell = now, sev, True
+            elif sev == "high" and _mem.get("episode_sev") != "high":
+                _mem["episode_sev"], tell = sev, True   # B2: empezó en aviso y llega al reinicio
+    if tell:
+        _queue({"sev": sev, "kind": "own_memory", "item": "arx.service",
+                "detail": memory_text(m),
+                "why": tr("near its cap the kernel slows the guard down and its alerts arrive late; at the cap Arx "
+                          "restarts itself in an orderly way (what it keeps when stopping is saved)"),
+                "target": {"anon": m.get("anon"), "cap": memory_limit(m), "pressure_full_avg60": _full60(m),
+                           "events_high": m.get("events_high")},
+                "fp_key": f"own_memory|{sev}|{_episode(time.time())}"})
+    if level != "restart":
+        return None
+    if trim_malloc(force=True):   # lo que glibc retenía, devuelto: si con eso basta, no hace falta reiniciar
+        m = own_memory(m.get("cgroup")) if m.get("cgroup") else m
+        level, reason = memory_level(m)
+        with _lock:
+            _mem.update(reading=m, level=level, reason=reason)
+        if level != "restart":
+            return None
+    hist = _history(now)
+    if uptime < MEM_MIN_UPTIME_S:
+        with _lock:
+            _mem["held"] = "young"   # recién arrancado y ya en el tope: reiniciar no lo arregla
+        return None
+    if hist and now - max(float(e["t"]) for e in hist) < MEM_RESTART_GAP_S:
+        with _lock:
+            _mem["held"] = "gap"
+        return None
+    with _lock:
+        _mem["held"] = None
+    return {"reason": reason, "reading": m, "count": len(hist) + 1}
+
+
+def memory_status() -> dict:
+    """Para watch.json: la última lectura de la memoria propia y su nivel."""
+    with _lock:
+        m = dict(_mem.get("reading") or {})
+        level, reason, held = _mem["level"], _mem["reason"], _mem.get("held")
+    m.pop("cgroup", None)
+    hist = _history()
+    last = max((float(e.get("wall") or 0) for e in hist), default=0.0)
+    return {**m, "cap": memory_limit(m), "level": level, "reason": reason, "held": held,
+            "restarts_recent": len(hist), "last_restart": _iso(last) if last else None, "malloc": malloc_status()}
+
+
+def memory_problems(m: dict | None) -> tuple[list[str], list[str]]:
+    """(graves, avisos) de una lectura de memoria (la de watch.json o una en vivo del cgroup de arx.service)."""
+    if not isinstance(m, dict):
+        return [], []
+    level = memory_level(m)[0] if m.get("anon") is not None or m.get("pressure") else "ok"
+    if level == "restart":
+        return [memory_text(m)], []
+    if level == "warn":
+        return [], [memory_text(m)]
+    n = int(m.get("restarts_recent") or 0)
+    if n:
+        return [], [tr("recent restarts of the guard because of its memory: {n} (last: {at})", n=n,
+                       at=m.get("last_restart") or "?")]
+    return [], []
+
+
+def with_live_memory(v: dict | None, unit: str = "arx.service") -> dict:
+    """watch.json["vitals"] con la memoria leída ahora del cgroup del guardián (si se puede): lo de los reinicios, de
+    watch.json; la lectura, la de ahora."""
+    v = dict(v) if isinstance(v, dict) else {}
+    live = unit_memory(unit)
+    if live and (live.get("anon") is not None or live.get("pressure")):
+        live.pop("cgroup", None)
+        v["memory"] = {**(v.get("memory") or {}), **live, "cap": memory_limit(live)}
+    return v
+
+
+def unit_memory(unit: str = "arx.service") -> dict | None:
+    """La memoria de una unidad de Arx leída en vivo de su cgroup (para `arx status` y `arx doctor`: no depende de que
+    el guardián, quizá ahogado, haya podido escribir watch.json)."""
+    for cg in (f"{CGROUP_ROOT}/system.slice/{unit}",):
+        if os.path.isdir(cg):
+            return own_memory(cg)
+    return None
+
+
 # ── todo junto ───────────────────────────────────────────────────────────────
 def status() -> dict:
     """Para watch.json: lo que lee `arx doctor` y `arx status`."""
     from arx.modules import logchain
     return {"sensors": sensors_status(), "detectors": detectors_status(), "sweep": sweep_status(),
-            "disk": disk_status(), "log_queue": logchain.queued(), "silenced": silenced_status()}
+            "disk": disk_status(), "log_queue": logchain.queued(), "silenced": silenced_status(),
+            "memory": memory_status()}
 
 
 def reset() -> None:
@@ -629,6 +1109,9 @@ def reset() -> None:
         _corrupt_reported.clear()
         _foreign_reported.clear()
         _foreign_at.clear()
+        _mem.update(reading=None, level="ok", reason=None, episode=None, clear_since=None, pending=None, held=None,
+                    episode_sev=None)
+        _caps.update(unit=None, first=None, told=set(), asked=None)
 
 
 # ── para `arx status` y `arx doctor` ─────────────────────────────────────────
@@ -660,7 +1143,8 @@ def problems(v: dict | None) -> tuple[list[str], list[str]]:
     q = v.get("log_queue") or {}
     if int(q.get("waiting") or 0) or int(q.get("dropped") or 0):
         warn.append(tr("{n} incident(s) waiting in memory to be written", n=int(q.get("waiting") or 0)))
-    return bad, warn
+    mbad, mwarn = memory_problems(v.get("memory"))   # ya no dice «bien» ahogándose
+    return bad + mbad, warn + mwarn
 
 
 def summary(v: dict | None, gate: dict | None = None) -> str:
