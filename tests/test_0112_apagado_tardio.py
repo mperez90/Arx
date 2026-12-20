@@ -1739,7 +1739,10 @@ class TheStateDirectoryStillToBeMounted(t._Clean):
         from arx.modules import response
         from arx.modules.response import confinement
         recorded, restored = [], []
+        from arx.modules import dnsearly, modguard
         with mock.patch.object(confinement._base, "_is_linux_root", lambda: True), \
+                mock.patch.object(dnsearly, "ensure_rules", lambda: True), \
+                mock.patch.object(modguard, "apply_signed", lambda cfg: None), \
                 mock.patch.object(confinement.nft, "_nft_available", lambda: True), \
                 mock.patch.object(confinement.nft, "_nft_setup", lambda: True), \
                 mock.patch.object(confinement, "_nft_setup_confine", lambda: True), \
