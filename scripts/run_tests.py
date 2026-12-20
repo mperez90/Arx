@@ -58,9 +58,29 @@ SKIP = {"__pycache__", ".pytest_cache", ".ruff_cache", ".DS_Store"}
 PRIVATE_TOP_SKIP = {".git", ".github", ".gitignore", "README.md"}
 
 
+# Cada entrada que aparece en el temporal de la ejecución, con la prueba durante la que apareció (o tras cuál, si fue
+# entre dos: un hilo o un proceso que llega tarde). Al acabar, cada resto se dice con la suya (_say_leftovers): el
+# nombre (tmpXXXXXXXX) no dice de quién es, y así un resto que solo sale en otra máquina (la CI) se encuentra a la primera.
+_APPEARED: dict[str, str] = {}
+
+
+def _temp_entries(base: str | None = None) -> set:
+    try:
+        return {n for n in os.listdir(base or tempfile.gettempdir()) if n not in (DEFAULT, TREE)}
+    except OSError:
+        return set()
+
+
 class _EnvResult(unittest.TextTestResult):
+    base: str | None = None   # el temporal que se mira (None: el de esta ejecución)
+
     def startTest(self, test):
         self._env = {k: os.environ.get(k) for k in ENV_DIRS}
+        now = _temp_entries(self.base)
+        prev = getattr(self, "_prev", None)
+        for n in now - getattr(self, "_after", now):
+            _APPEARED[n] = f"tras {prev}" if prev else "antes de la primera prueba"
+        self._before = now
         super().startTest(test)
 
     def stopTest(self, test):
@@ -70,6 +90,20 @@ class _EnvResult(unittest.TextTestResult):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+        self._after = _temp_entries(self.base)
+        for n in self._after - getattr(self, "_before", self._after):
+            _APPEARED[n] = test.id()
+        self._prev = test.id()
+
+
+def _say_leftovers(base: str | None = None) -> list[str]:
+    """Lo que queda en el temporal al acabar, cada entrada con la prueba durante la que apareció (lo que tiene dentro
+    lo dice el lanzador de fuera). Devuelve las líneas."""
+    lines = [f"▸ en el temporal queda {n}: apareció durante {_APPEARED.get(n, 'ninguna prueba (al importar o al salir)')}"
+             for n in sorted(_temp_entries(base))]
+    for line in lines:
+        print(line, file=sys.stderr, flush=True)
+    return lines
 
 
 def _inner(argv: list[str]) -> int:
@@ -79,6 +113,7 @@ def _inner(argv: list[str]) -> int:
     runner = unittest.TextTestRunner(resultclass=_EnvResult, verbosity=2 if "-v" in argv else 1)
     prog = unittest.main(module=None, argv=["run_tests", "discover", "-s", start, *[a for a in argv if a != "-v"]],
                          testRunner=runner, exit=False)
+    _say_leftovers()
     return 0 if prog.result.wasSuccessful() else 1
 
 
@@ -122,7 +157,9 @@ def _inner_public(argv: list[str]) -> int:
     with open(ids_out, "w", encoding="utf-8") as f:
         json.dump(sorted(t.id() for t in tests), f)
     runner = unittest.TextTestRunner(resultclass=_EnvResult, verbosity=2 if verbose else 1, failfast=failfast)
-    return 0 if runner.run(unittest.TestSuite(tests)).wasSuccessful() else 1
+    ok = runner.run(unittest.TestSuite(tests)).wasSuccessful()
+    _say_leftovers()
+    return 0 if ok else 1
 
 
 def _inner_private(argv: list[str]) -> int:

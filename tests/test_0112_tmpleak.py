@@ -1116,6 +1116,36 @@ class TheFakeProcIsolation(unittest.TestCase):
 
 
 class TheRunnerSaysWhatIsInside(unittest.TestCase):
+    def test_a_leftover_comes_with_the_test_it_appeared_in(self):
+        import run_tests
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base, True)
+        self.addCleanup(run_tests._APPEARED.clear)
+
+        class T(unittest.TestCase):
+            def test_a_clean(self):
+                pass
+
+            def test_b_leaves(self):
+                os.makedirs(os.path.join(base, "tmpleft0001", "s"))
+
+            def test_c_clean(self):
+                pass
+
+        class R(run_tests._EnvResult):
+            pass
+        R.base = base
+        suite = unittest.TestSuite(T(n) for n in ("test_a_clean", "test_b_leaves", "test_c_clean"))
+        unittest.TextTestRunner(stream=io.StringIO(), resultclass=R).run(suite)
+        os.makedirs(os.path.join(base, "tmplate0002"))    # lo que llega después de la última
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            lines = run_tests._say_leftovers(base)
+        by = {line.split(": ", 1)[0].rsplit(" ", 1)[-1]: line for line in lines}
+        self.assertEqual(sorted(by), ["tmplate0002", "tmpleft0001"])
+        self.assertTrue(by["tmpleft0001"].endswith("T.test_b_leaves"))
+        self.assertIn("apareció durante ninguna prueba", by["tmplate0002"])
+        self.assertIn("tmpleft0001", err.getvalue())
+
     def test_a_leftover_comes_with_what_it_holds(self):
         import run_tests
         base = tempfile.mkdtemp()
