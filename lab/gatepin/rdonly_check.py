@@ -105,5 +105,7 @@ if sets:
     fd = b.obj_get(os.path.join(sets[0], "ids"), b.BPF_F_RDONLY)
     n = len(b.map_items(fd, 4, 4, b.MAX_IDS))
     os.close(fd)
-    check(f"«ids» del conjunto: {n} (los {len(b.SEC_MAPS)} del conjunto y lo negado de ahora)", n <= len(b.SEC_MAPS) + 1)
+    # los seis del conjunto y los cuatro mapas del backend de ahora (V1: lo negado, la política, las zonas y el latido)
+    check(f"«ids» del conjunto: {n} (los {len(b.SEC_MAPS)} del conjunto y los 4 del backend de ahora)",
+          n == len(b.SEC_MAPS) + 4)
 sys.exit(1 if fails else 0)
