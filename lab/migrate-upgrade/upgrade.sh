@@ -116,7 +116,7 @@ systemctl stop arx-gate
 import json
 p = "/etc/arx/config.json"
 d = json.load(open(p, "rb"))
-d.setdefault("modules", {})["guard"] = "observe"      # afloja: pide cuenta
+d.setdefault("channels", {})["loosen"] = "code"       # afloja: pide cuenta
 open(p, "w").write(json.dumps(d))
 PYSTOP
 MARK_T=$(date -u +%Y-%m-%dT%H:%M:%S)
