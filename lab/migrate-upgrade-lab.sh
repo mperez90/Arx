@@ -6,7 +6,7 @@
 # el paquete nuevo. Pasa si la actualización dice que los pasó, los tres quedan en forma estricta diciendo lo mismo, los
 # originales se guardan aparte, nada se aparta como dañado y arx y arx-gate arrancan con las cuentas.
 # Las VMs se crean si no están y se borran al terminar (ARX_LAB_KEEP=1 para dejarlas).
-#   bash lab/migrate-upgrade-lab.sh
+#   bash lab/migrate-upgrade-lab.sh            ARX_MIG_ONLY=deb bash lab/migrate-upgrade-lab.sh
 set -uo pipefail
 cd "$(dirname "$0")/.."
 FROM=${ARX_MIG_FROM:-ab05a016}
@@ -17,6 +17,7 @@ RC=0
 
 for spec in "${VMS[@]}"; do
     IFS=: read -r VM KIND TPL <<<"$spec"
+    [ -n "${ARX_MIG_ONLY:-}" ] && [ "$ARX_MIG_ONLY" != "$KIND" ] && continue
     echo "━━ $KIND en $VM ($TPL)"
     if ! limactl list --format '{{.Name}}' 2>/dev/null | grep -qx "$VM"; then
         limactl create --name "$VM" --tty=false --cpus 2 --memory 2 --disk 10 "template://$TPL" >/dev/null 2>&1 \
@@ -42,8 +43,11 @@ for spec in "${VMS[@]}"; do
     vb "cd /tmp/arxnew && sed -i 's/^__version__ = .*/__version__ = \"$TO\"/' src/arx/__init__.py \
         && packaging/$build >/tmp/arxlab-mig-build-new.log 2>&1" || { echo "  ✗ no se construyó $TO"; RC=1; continue; }
     if [ "$KIND" = deb ]; then
-        vb "cp /tmp/arxold/dist/arx_${FROMV}_all.deb /tmp/arxnew/dist/arx_${TO}_all.deb /var/tmp/arxlab-mig/"
-        OLD=/var/tmp/arxlab-mig/arx_${FROMV}_all.deb; NEW=/var/tmp/arxlab-mig/arx_${TO}_all.deb
+        # con nombre de paquete de Arx (arx_<versión>_all.deb, «~» para rc): el guardián anterior solo acepta pararse
+        # durante una transacción que nombra un paquete de Arx
+        vb "cp \$(ls /tmp/arxold/dist/arx_*_all.deb | grep -v '/arx_all.deb') /var/tmp/arxlab-mig/
+            cp \$(ls /tmp/arxnew/dist/arx_*_all.deb | grep -v '/arx_all.deb') /var/tmp/arxlab-mig/"
+        OLD=/var/tmp/arxlab-mig/arx_${FROMV/rc/~rc}_all.deb; NEW=/var/tmp/arxlab-mig/arx_${TO/rc/~rc}_all.deb
     else
         vb "cp \$(ls /tmp/arxold/dist/*.rpm | grep -v src.rpm | head -1) /var/tmp/arxlab-mig/old.rpm
             cp \$(ls /tmp/arxnew/dist/*.rpm | grep -v src.rpm | head -1) /var/tmp/arxlab-mig/new.rpm"
