@@ -135,6 +135,7 @@ import signal  # noqa: E402
 import time  # noqa: E402
 from unittest import mock  # noqa: E402
 
+from arx import accounts, totp  # noqa: E402
 from arx.modules import (fanfd, gate, guard, opwrites, provenance, ransomcanary, selfprofile,  # noqa: E402,F401
                          selfprotect, vitals)
 
@@ -674,6 +675,283 @@ class TheGuardWaitsWithoutItsState(_Env):
         self.assertGreater(time.monotonic() - t0, 0.15)
         self.assertIn("FileNotFoundError", seen)
         self.assertFalse(os.path.exists(self.d))
+
+
+# ── segunda revisión de tmpleak (Q2, Q3, R1, P5) ──────────────────────────────────────────────────────────────────
+def _gate_only():
+    with mock.patch.object(gate, "_libc", lambda: None):
+        return gate.Gate({}, mode="observe")
+
+
+def _until(cond, limit=5.0):
+    end = time.monotonic() + limit
+    while not cond() and time.monotonic() < end:
+        time.sleep(0.02)
+    return cond()
+
+
+class NeverTwoWriters(_Env):
+    """Q3: el vigía arrancaba un escritor si llegaba antes que run_service a start(): podía haber dos a la vez."""
+
+    def test_the_watchdog_starts_nothing_before_run_service_does(self):
+        g = _gate_only()
+        w = gate._Writer(g)
+        with mock.patch.object(gate, "_save_status", lambda g: None), contextlib.redirect_stdout(io.StringIO()):
+            try:
+                self.assertFalse(w.check())
+                self.assertIsNone(w.thread)
+                self.assertTrue(w.start())
+                self.assertFalse(w.start())                   # ya hay uno vivo: no arranca otro
+                self.assertFalse(w.check())
+                alive = [t for t in threading.enumerate() if t.name == "arx-gate-writer" and t.is_alive()]
+                self.assertEqual(alive, [w.thread])
+            finally:
+                g.stop.set()
+                g.written.set()
+                if w.thread is not None:
+                    w.thread.join(5)
+
+    def test_run_service_starts_the_writer_before_the_watchdog(self):
+        order, real_start = [], threading.Thread.start
+
+        def start(t):
+            if t.name in ("arx-gate-writer", "arx-gate-watchdog"):
+                order.append(t.name)
+            return real_start(t)
+        r = _serve(lambda g: g.stop.set(), writes=lambda *a, **k: None, status=lambda g: None,
+                   patches=[mock.patch.object(threading.Thread, "start", start)])
+        self.assertIsNone(r["err"])
+        self.assertEqual(order[:2], ["arx-gate-writer", "arx-gate-watchdog"])
+
+
+class AStuckWriterIsSaid(_Env):
+    """Q2: el vigía solo veía un escritor muerto; uno colgado (un fsync que no vuelve) callaba para siempre, y la cola
+    descartaba lo más viejo sin contarlo."""
+
+    def test_a_writer_with_work_and_no_round_done_is_stuck(self):
+        g = _gate_only()
+        w = gate._Writer(g)
+        stuck, let_go = threading.Event(), threading.Event()
+
+        def hang(items, path=None):
+            if items:
+                stuck.set()
+                let_go.wait(10)
+        out = io.StringIO()
+        with mock.patch.object(gate, "_append_events", hang), mock.patch.object(gate, "_save_status", lambda g: None), \
+                contextlib.redirect_stdout(out):
+            try:
+                self.assertTrue(w.start())
+                g.queue.append({"id": "e1"})
+                g.written.set()
+                self.assertTrue(stuck.wait(5))
+                g.queue.append({"id": "e2"})
+                now = time.monotonic()
+                w.check(now=now + 1)
+                self.assertNotIn("stuck_since", w.health())  # aún no: una vuelta puede tardar
+                w.check(now=now + gate.WRITER_STUCK_S + 1)
+                w.check(now=now + gate.WRITER_STUCK_S + 60)
+                h = w.health()
+                self.assertIsNotNone(h.get("stuck_since"))
+                self.assertEqual(h.get("queued"), 1)
+                self.assertEqual(out.getvalue().count("lleva 120 s sin terminar una vuelta con 1 en espera"), 1)
+                let_go.set()
+                self.assertTrue(_until(lambda: w.done_at != w.stuck["done"]))
+                w.check()
+                self.assertNotIn("stuck_since", w.health())
+                self.assertIn("vuelve a avanzar", out.getvalue())
+            finally:
+                let_go.set()
+                g.stop.set()
+                g.written.set()
+                if w.thread is not None:
+                    w.thread.join(5)
+
+    def test_an_idle_writer_with_nothing_queued_is_not_stuck(self):
+        g = _gate_only()
+        w = gate._Writer(g)
+        with mock.patch.object(gate, "_save_status", lambda g: None), contextlib.redirect_stdout(io.StringIO()):
+            try:
+                self.assertTrue(w.start())
+                w.check(now=time.monotonic() + 10 * gate.WRITER_STUCK_S)
+                self.assertEqual(w.health(), {})
+            finally:
+                g.stop.set()
+                g.written.set()
+                w.thread.join(5)
+
+    def test_what_a_full_queue_drops_is_counted_and_said(self):
+        q = gate._Queue(maxlen=3)
+        for i in range(5):
+            q.append(i)
+        q.extend([5, 6])
+        self.assertEqual((list(q), q.dropped), ([4, 5, 6], 4))
+        g = _gate_only()
+        self.assertIsInstance(g.queue, gate._Queue)
+        self.assertIsInstance(g.files, gate._Queue)
+        self.assertEqual(g.queue.maxlen, gate.QUEUE_MAX)
+        g.queue, g.files = gate._Queue(maxlen=2), gate._Queue(maxlen=2)
+        w = gate._Writer(g)
+        w.tried = True
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for i in range(5):
+                g.queue.append({"id": i})
+            g.files.extend([{"id": "f1"}, {"id": "f2"}, {"id": "f3"}])
+            w.check()
+            g.queue.append({"id": 9})
+            w.check()
+        self.assertEqual(w.health()["dropped"]["n"], 5)
+        self.assertEqual(out.getvalue().count("su cola estaba llena"), 1)   # una vez por episodio
+
+    def test_the_guard_hears_it_through_the_socket(self):
+        f = selfprotect.gate_health_findings({"writer": {"stuck_since": 1_800_000_000.0, "queued": 7,
+                                                         "dropped": {"n": 12, "since": 1_800_000_100.0}}})
+        self.assertEqual([(x["kind"], x["sev"]) for x in f], [("gate_writer_stuck", "high"),
+                                                               ("gate_events_dropped", "med")])
+        self.assertEqual(f[0]["fp_key"], selfprotect.gate_health_findings(
+            {"writer": {"stuck_since": 1_800_000_000.0, "queued": 99}})[0]["fp_key"])   # una vez por episodio
+        for junk in (None, {}, {"writer": "x"}, {"writer": {"dropped": {"n": 0}}}):
+            self.assertEqual(selfprotect.gate_health_findings(junk), [])
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {"writer": {"stuck_since": 1.0, "queued": 1}}), \
+                mock.patch.object(selfprotect, "gate_restart_findings", lambda st: []), \
+                mock.patch.object(selfprotect, "self_identity_findings", lambda: []), \
+                mock.patch.object(selfprotect, "_keep_dropin", lambda cfg: []):
+            self.assertEqual([x["kind"] for x in selfprotect.keep_dropin(None)], ["gate_writer_stuck"])
+
+    def test_the_gate_hands_its_writer_to_the_keeper(self):
+        seen = {}
+
+        def loop_once(g):
+            seen["health"] = getattr(keepers[0], "writer_health", None)
+            g.stop.set()
+        keepers = []
+
+        class K:
+            def __init__(self, *a, **k):
+                self.extra_fds = None
+                keepers.append(self)
+
+            def serve(self, *a, **k):
+                return None
+
+            start_follow = sync = close = serve
+
+            def poll(self, *a, **k):
+                return []
+
+            def accept_ok(self):
+                return False
+        r = _serve(loop_once, writes=lambda *a, **k: None, status=lambda g: None,
+                   patches=[mock.patch.object(selfprotect, "Keeper", K)])
+        self.assertIsNone(r["err"])
+        self.assertIsInstance(getattr(seen["health"], "__self__", None), gate._Writer)
+
+
+class TheReloadSaysWhatFailed(_Env):
+    """R1: la recarga iba entera bajo el try; un error de un repaso se decía como «no se pudo releer la configuración»."""
+
+    def _run(self, patches):
+        n = itertools.count()
+
+        def loop_once(g):
+            if next(n) >= 2:
+                g.stop.set()
+        sig = itertools.count()
+        return _serve(loop_once, writes=lambda *a, **k: None, status=lambda g: None,
+                      patches=[mock.patch.object(gate, "REMARK_EVERY_S", 0),
+                               mock.patch.object(gate, "_cfg_sig", lambda: next(sig)), *patches])
+
+    def test_a_config_that_cannot_be_read_is_said_as_such(self):
+        r = self._run([mock.patch.object(config, "load_config", side_effect=OSError(errno.EIO, "io"))])
+        self.assertIsNone(r["err"])
+        self.assertEqual(r["out"].count("no pudo volver a leer su configuración"), 1)
+
+    def test_a_failing_pass_is_not_said_as_the_config(self):
+        r = self._run([mock.patch.object(gate.Gate, "mark_zones", side_effect=OSError(errno.EIO, "zones"))])
+        self.assertNotIn("no pudo volver a leer su configuración", r["out"])
+        self.assertIsInstance(r["err"], OSError)
+        self.assertEqual(str(r["err"]), "[Errno 5] zones")
+
+
+sys.path.insert(0, HERE)
+from _cuentas_fake import KEY as _KEY, _Gate as _AccountsGate, code_at as _code_at  # noqa: E402
+
+
+class CountersThatCannotBeSaved(_AccountsGate):
+    """P5: _persist_auth que no podía guardar los contadores de códigos usados y los fallos no lo decía a nadie; un
+    reinicio del gate antes de guardarlos dejaba reutilizar un código ya gastado dentro de su ventana."""
+
+    def full(self):
+        real = config.write_json
+
+        def write(path, data, *a, **k):
+            if os.path.basename(str(path)) == accounts.GATE_STATE:
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            return real(path, data, *a, **k)
+        return mock.patch.object(config, "write_json", write)
+
+    def marks(self):
+        return [p for p in selfprotect._unsaved_paths() if p is not None and os.path.exists(p)]
+
+    def test_it_is_said_once_marked_and_cleared_when_saved(self):
+        self.start()
+        out = io.StringIO()
+        with self.full(), contextlib.redirect_stdout(out):
+            self.assertFalse(self.k._persist_auth())
+            self.assertFalse(self.k._persist_auth())
+        self.assertEqual(out.getvalue().count("no pudo guardar los contadores de códigos usados"), 1)
+        self.assertEqual(self.k.auth_unsaved["why"], "ENOSPC")
+        self.assertEqual(len(self.marks()), 2)                 # en /run (aquí, bajo el estado) y junto al estado
+        st = self.ask({"op": "status"})
+        f = selfprotect.gate_health_findings(st)
+        self.assertEqual([(x["kind"], x["sev"]) for x in f], [("self_state_unsaved", "high")])
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(self.k._persist_auth())
+        self.assertIsNone(self.k.auth_unsaved)
+        self.assertEqual(self.marks(), [])
+        self.assertIn("vuelven a guardarse", out.getvalue())
+        self.assertEqual(selfprotect.gate_health_findings(self.ask({"op": "status"})), [])
+
+    def test_in_the_rest_of_a_shutdown_it_is_not_an_episode(self):
+        self.start()
+        with mock.patch.object(config, "disk_resting", lambda: True), contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.k._persist_auth())
+        self.assertIsNone(getattr(self.k, "auth_unsaved", None))
+        self.assertEqual(self.marks(), [])
+
+    def test_a_gate_restarted_unsaved_refuses_the_window_in_progress(self):
+        self.start()
+        self.assertEqual(self.login("mperez", _KEY), "mperez")
+        with self.full(), contextlib.redirect_stdout(io.StringIO()):
+            self.k._persist_auth()                              # el código de ahora, gastado y sin apuntar
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.start()                                        # systemctl restart arx-gate
+        step = int(self.now // totp.STEP_S)
+        self.assertEqual(self.k.auth["counters"]["mperez"], step + 1)   # tampoco el paso de más que acepta la ventana
+        self.assertIn("este rechaza los códigos de la ventana en curso", out.getvalue())
+        self.assertEqual(self.marks(), [])                     # ya guardado: la marca se quita
+        f = selfprotect.gate_health_findings(self.ask({"op": "status"}))
+        self.assertEqual([(x["kind"], x["sev"]) for x in f], [("self_state_unsaved", "high")])
+        secret = self.secrets["mperez"]
+        for t in (self.now, self.now + totp.STEP_S):        # ni el código de ahora ni el siguiente…
+            self.assertNotEqual(self.login("mperez", _KEY, code=_code_at(secret, t)), "mperez")
+        self.now += 2 * totp.STEP_S
+        self.assertEqual(self.login("mperez", _KEY, code=_code_at(secret, self.now)), "mperez")   # …el de después sí
+
+    def test_a_clean_restart_keeps_the_window_in_progress(self):
+        self.start()
+        self.start()
+        self.assertEqual(self.k.auth["counters"]["mperez"], int(self.now // totp.STEP_S) - 1)
+        self.assertIsNone(getattr(self.k, "auth_closed", None))
+        self.assertEqual(self.login("mperez", _KEY, code=_code_at(self.secrets["mperez"], self.now)), "mperez")
+
+    def test_after_a_reboot_no_code_from_before_the_boot(self):
+        """Tras reiniciar el sistema la marca de /run ya no está: como la CLI (B1), ningún código de antes del arranque."""
+        step = int(self.now // totp.STEP_S)
+        with mock.patch.object(accounts, "_boot_counter", lambda now=None: step):
+            self.start()
+        self.assertGreaterEqual(self.k.auth["counters"]["mperez"], step)
 
 
 class TheRunnerSaysWhatIsInside(unittest.TestCase):

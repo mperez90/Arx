@@ -3978,6 +3978,34 @@ ES = {
         '⚠ gate: no pudo escribir su estado ({e})',
     '⚠ gate: its configuration could not be read again ({e}); it goes on with what it has':
         '⚠ gate: no pudo volver a leer su configuración ({e}); sigue con la que tenía',
+    '⚠ gate: the thread that writes what it sees has not finished a round in {s} s with {n} waiting; what the gate sees is not reaching the disk':
+        '⚠ gate: el hilo que escribe lo que ve lleva {s} s sin terminar una vuelta con {n} en espera; lo que ve el gate no llega al disco',
+    '▸ gate: the thread that writes what it sees is moving again':
+        '▸ gate: el hilo que escribe lo que ve vuelve a avanzar',
+    '⚠ gate: its queue was full and it dropped what it had seen first ({n}); it counts what it drops':
+        '⚠ gate: su cola estaba llena y descartó lo primero que había visto ({n}); cuenta lo que descarta',
+    '⚠ gate: the counters of used codes and the failures could not be saved ({e}); if it restarted now it would refuse the codes of the window in progress':
+        '⚠ gate: no pudo guardar los contadores de códigos usados ni los fallos ({e}); si se reiniciara ahora, rechazaría los códigos de la ventana en curso',
+    '▸ gate: the counters of used codes and the failures are saved again':
+        '▸ gate: los contadores de códigos usados y los fallos vuelven a guardarse',
+    '⚠ gate: the gate before could not save the counters of used codes; this one refuses the codes of the window in progress (the next code works)':
+        '⚠ gate: el gate anterior no pudo guardar los contadores de códigos usados; este rechaza los códigos de la ventana en curso (el siguiente código vale)',
+    "Arx's gate could not save the counters of used codes and the failed attempts ({why}) since {at}: they hold in its memory, but a restart of the gate would forget them":
+        'el gate de Arx no puede guardar los contadores de códigos usados ni los intentos fallidos ({why}) desde {at}: siguen valiendo en su memoria, pero un reinicio del gate los olvidaría',
+    'free space where Arx keeps its state (/var/lib/arx). Meanwhile, if the gate restarts it refuses the codes of the window in progress (the next code works)':
+        'libera sitio donde Arx guarda su estado (/var/lib/arx). Mientras, si el gate se reinicia, rechaza los códigos de la ventana en curso (el siguiente código vale)',
+    "Arx's gate restarted without having saved the counters of used codes and the failed attempts (unsaved since {at}): it refused the codes of the window in progress, and the failed attempts of that time were forgotten":
+        'el gate de Arx se reinició sin haber guardado los contadores de códigos usados ni los intentos fallidos (sin guardar desde {at}): rechazó los códigos de la ventana en curso, y los intentos fallidos de ese rato se olvidaron',
+    'a restart of the gate while it could not write its state: look at the free space where Arx keeps its state and at who restarted the gate':
+        'un reinicio del gate mientras no podía escribir su estado: mira el sitio libre donde Arx guarda su estado y quién reinició el gate',
+    "the gate's writer has not finished a round since {at} with {n} waiting: what the gate decides and sees does not reach the disk":
+        'el escritor del gate no termina una vuelta desde {at} con {n} en espera: lo que el gate decide y ve no llega al disco',
+    'a write that does not return (a disk or a mount that does not answer): the gate keeps deciding, but its record of what it saw waits in memory and the oldest is dropped when it fills up':
+        'una escritura que no vuelve (un disco o un montaje que no contesta): el gate sigue decidiendo, pero el registro de lo que vio espera en memoria y lo más viejo se descarta cuando se llena',
+    "the gate's queue was full and it dropped {n} of the oldest things it had seen since {at} (it counts what it drops)":
+        'la cola del gate se llenó y descartó {n} de lo más viejo que había visto desde {at} (cuenta lo que descarta)',
+    'the gate decides faster than it can write down: a burst of activity, or a slow or full disk':
+        'el gate decide más deprisa de lo que puede apuntar: una ráfaga de actividad, o un disco lento o lleno',
     '⚠ gate: the permission group could not take its high descriptor ({why})':
         '⚠ gate: el grupo de permiso no pudo quedarse en su descriptor alto ({why})',
     '⚠ gate: the kernel barrier against new processes is not in place ({why}); the Python one is':
