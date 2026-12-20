@@ -1,5 +1,6 @@
-"""0.1.2 · las cuentas, atadas a lo escrito (revisión G1, G2): el gate adopta los bytes de accounts.json y secrets.json
-que declara quien anuncia el cambio, no lo que haya en el disco al atenderlo; y mira quién anuncia antes que la huella.
+"""0.1.2 · las cuentas, atadas a lo escrito (revisión G1, G2, V4): el gate adopta lo que quien anuncia el cambio escribió
+en accounts.json y secrets.json (lo manda por el socket), no lo que haya en el disco al atenderlo; si el disco es otra
+cosa, lo avisa el vigilante. Y mira quién anuncia antes que la huella.
 Corre con:  python3 scripts/run_tests.py
 """
 import os
@@ -13,6 +14,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
 from arx import accounts, config  # noqa: E402
+from arx.modules import selfprotect  # noqa: E402
 from _cuentas_fake import KEY, _Gate  # noqa: E402
 
 
@@ -46,8 +48,12 @@ class TheAccountsTakenAreTheOnesWritten(_Gate):
         d = self.cli_writes()
         self.swap(d, {"scrypt": "suyo"})
         r = accounts.announce("accounts", ["luis"])
-        self.assertEqual((r.get("ok"), r.get("why")), (False, "changed"))
-        self.assertEqual(self.k.accts["accounts"]["luis"], before)    # ni su clave ni el cambio a medias
+        self.assertTrue(r.get("ok"))
+        self.assertEqual(self.k.accts["accounts"]["luis"]["pw"], before["pw"])     # su clave no viaja
+        self.assertEqual(self.k.accts["accounts"]["luis"]["perms"], ["read"])      # lo que la orden escribió, sí
+        self.k.watch_files()
+        self.k.watch_files(__import__("time").time() + selfprotect.WATCH_GRACE_S + 1)
+        self.assertTrue([e for e in self.k.events if e["action"] == "self_state_tampered"])
 
     def test_renamed_over_after_the_command_looked_the_gate_does_not_take_it(self):
         before = dict(self.k.accts["accounts"]["luis"])

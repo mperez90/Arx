@@ -44,10 +44,10 @@ class KernelMkdir(unittest.TestCase):
 
 
 class RemoteDevicesUnderTheGate(unittest.TestCase):
-    PREV = {"devices": {"a1": {"fp": "SHA256:x", "key": "k1", "trusted": True, "disabled": False, "breakglass": False,
-                               "account": "ana"},
-                        "b2": {"fp": "SHA256:y", "key": "k2", "trusted": False, "disabled": False,
-                               "breakglass": False, "account": "ana"}}}
+    PREV = {"devices": {"a1": {"fp": "SHA256:x", "type": "ssh-ed25519", "blob": "k1", "trusted": True,
+                               "disabled": False, "breakglass": False, "account": "ana"},
+                        "b2": {"fp": "SHA256:y", "type": "ssh-ed25519", "blob": "k2", "trusted": False,
+                               "disabled": False, "breakglass": False, "account": "ana"}}}
 
     def cur(self, **change):
         import copy
@@ -66,8 +66,9 @@ class RemoteDevicesUnderTheGate(unittest.TestCase):
 
     def test_what_loosens_needs_an_account(self):
         self.assertFalse(selfprotect._remote_hardens(self.PREV, self.cur(b2={"trusted": True})))
-        self.assertFalse(selfprotect._remote_hardens(self.PREV, self.cur(c3={"fp": "SHA256:z", "key": "k3"})))
-        self.assertFalse(selfprotect._remote_hardens(self.PREV, self.cur(a1={"key": "other"})))
+        self.assertFalse(selfprotect._remote_hardens(self.PREV, self.cur(c3={"fp": "SHA256:z", "type": "ssh-ed25519", "blob": "k3"})))
+        self.assertFalse(selfprotect._remote_hardens(self.PREV, self.cur(a1={"blob": "other"})))
+        self.assertFalse(selfprotect._remote_hardens(self.PREV, self.cur(a1={"type": "ssh-rsa"})))
         self.assertFalse(selfprotect._remote_hardens(self.PREV, self.cur(a1={"breakglass": True})))
         self.assertFalse(selfprotect._remote_hardens(self.PREV, self.cur(b2={"account": "root"})))
 

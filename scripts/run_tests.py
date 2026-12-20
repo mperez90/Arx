@@ -192,6 +192,23 @@ def build_tree(dst: str, priv: str, root: str = ROOT) -> int:
     return _merge(dst, root, priv, top=True)
 
 
+def _left(base: str, skip: tuple) -> list[str]:
+    """Lo que la suite dejó en su temporal, cada entrada con lo que tiene dentro: el nombre (tmpXXXXXXXX) no dice de
+    quién es, y lo de dentro (state/obstime.json…) sí."""
+    out = []
+    for name in sorted(os.listdir(base)):
+        if name in skip:
+            continue
+        path, inside = os.path.join(base, name), []
+        for top, dirs, files in os.walk(path):
+            dirs.sort()
+            inside += [os.path.relpath(os.path.join(top, n), path) for n in sorted(files) + [d + "/" for d in dirs]]
+            if len(inside) > 8:
+                break
+        out.append(f"{name} ({', '.join(inside[:8])}{', …' if len(inside) > 8 else ''})" if inside else name)
+    return out
+
+
 def _base_env(base: str) -> dict:
     default = os.path.join(base, DEFAULT)
     return {**os.environ, "TMPDIR": base, "TEMP": base, "TMP": base,
@@ -218,10 +235,10 @@ def _sealed(argv: list[str], priv: str, log: str) -> int:
         r1 = subprocess.run([sys.executable, os.path.abspath(__file__), "--inner-public", ids, *argv], cwd=ROOT,
                             env=_base_env(base))
         rc = r1.returncode
-        left = sorted(n for n in os.listdir(base) if n != DEFAULT)
+        left = _left(base, (DEFAULT,))
         if left:
             print(f"\n✗ la suite dejó {len(left)} entrada(s) en el temporal ({base}); cada prueba debe borrar lo "
-                  f"suyo. Las primeras: {left[:15]}", file=sys.stderr)
+                  f"suyo. Las primeras, con lo que tienen dentro: {left[:15]}", file=sys.stderr)
             rc = rc or 3
         try:
             with open(ids, encoding="utf-8") as f:
@@ -313,10 +330,10 @@ def main(argv: list[str]) -> int:
             why = "apagadas" if explicit else f"no hay {priv}"
             print(f"▸ suite pública sola (pruebas privadas: {why})", file=sys.stderr, flush=True)
         r = subprocess.run([sys.executable, os.path.abspath(__file__), "--inner", *start, *argv], cwd=ROOT, env=env)
-        left = sorted(n for n in os.listdir(base) if n not in (DEFAULT, TREE))
+        left = _left(base, (DEFAULT, TREE))
         if left:
             print(f"\n✗ la suite dejó {len(left)} entrada(s) en el temporal ({base}); cada prueba debe borrar lo "
-                  f"suyo. Las primeras: {left[:15]}", file=sys.stderr)
+                  f"suyo. Las primeras, con lo que tienen dentro: {left[:15]}", file=sys.stderr)
             return r.returncode or 3
         return r.returncode
     finally:

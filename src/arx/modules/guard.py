@@ -2278,8 +2278,11 @@ def _wait(interval: float, last_start: float) -> list[str]:
     """Espera al barrido siguiente: el intervalo, o menos si llega un evento (pero no antes de MIN_GAP_S desde que
     empezó el anterior; MIN_GAP_BUSY_S si los adelantos ya gastaron su presupuesto). Un evento llegado DURANTE el barrido
     también adelanta el siguiente: el cambio pudo ser posterior a lo que se leyó. Lo aplazado por su pausa (M4) cuenta
-    como un evento a su hora. Devuelve los motivos."""
-    left = burst.next_deadline()  # el barrido de cierre de una ventana abierta, a su hora y no al final del intervalo
+    como un evento a su hora. Devuelve los motivos. Nunca lanza: va fuera del try del barrido, y sin directorio de
+    estado (ARX_STATE_DIR quitado con su carpeta, revisión de tmpleak T2) tumbaba al guardián; ahora ese fallo cuenta
+    como el de un detector (aviso al repetirse) y se espera el intervalo entero."""
+    # el barrido de cierre de una ventana abierta, a su hora y no al final del intervalo
+    left = _quietly(burst.next_deadline, None)
     first = interval if left is None else max(1.0, min(interval, left))
     end = time.monotonic() + first
     rounds = 0
@@ -2508,6 +2511,10 @@ class SlowLayer:
         _quietly(lambda: intel.annotate([f for f, _o in batch], wait_s=3.0), None)  # el expediente, con su reputación
         groups = sorted(explain.group_findings(batch), key=lambda g: explain._SEV_ORDER.get(g["sev"], 9))
         groups = [g for g in groups if not operator.settled({"members": g["members"]})]   # ya resuelto: sin modelo
+        # H15 (campo de rc3): lo leve sin ninguna acción posible (web_attack, web_scan: solo se registran) no va al
+        # modelo, tampoco al análisis de texto de abajo: ni puede cambiar nada ni aporta, y agotaba cada día el
+        # presupuesto de lo leve. Lo grave va siempre
+        groups = [g for g in groups if g["sev"] in ("crit", "high") or operator.worth_judging(g["members"])]
         if not groups:
             return None, [], []
         started, low, serious_n, skipped, why = time.monotonic(), 0, 0, 0, set()

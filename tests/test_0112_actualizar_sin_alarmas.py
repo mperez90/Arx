@@ -146,7 +146,8 @@ class TheGateTakesWhatWasWritten(_Updated):
         with self.as_guardian(), mock.patch.object(config, "in_service", lambda: True):
             config.write_json(config.state_dir() / "mode.json", {"mode": "protect"})
         r = self.swap_then_announce("mode", config.state_dir() / "mode.json", b'{"mode": "observe"}')
-        self.assertFalse(r.get("ok"))
+        self.assertTrue(r.get("ok"))
+        self.assertEqual(self.k.files["mode"], {"mode": "protect"})    # lo que escribió (V4), no lo del disco
         self.assertEqual(self.alarms(), ["mode"])
         self.assertFalse(self.k._attest("mode")["same"])
 

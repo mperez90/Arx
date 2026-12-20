@@ -6,13 +6,13 @@ import base64
 import contextlib
 import hashlib
 import io
-import json
 import os
 import shutil
 import socket
 import struct
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -147,21 +147,26 @@ class _Gate(unittest.TestCase):
         return self.k
 
     def ask(self, req, timeout=None, path=None, limit=None):
+        """Como selfprotect.ask_gate, con el gate de la prueba atendiendo en otro hilo (cabecera y, si lo pide, cuerpo)."""
         if self.k is None:
             return None
         a, b = socket.socketpair()
+        pid = self.pid
+        t = threading.Thread(target=lambda: self._serve(b, pid), daemon=True)
+        t.start()
         try:
-            a.sendall((json.dumps(req) + "\n").encode())
-            with mock.patch.object(selfprotect, "_peer_pid", lambda c: self.pid):
-                self.k._handle(b)
-            data = b""
-            a.settimeout(5)
-            while not data.endswith(b"\n"):
-                data += a.recv(65536)
-            return json.loads(data.decode())
+            a.settimeout(10)
+            return selfprotect.exchange(a, req, 1 << 24)
+        except (OSError, ValueError):
+            return None
         finally:
             a.close()
+            t.join(10)
             b.close()
+
+    def _serve(self, b, pid):
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: pid):
+            self.k._handle(b)
 
     def events(self):
         return [e["action"] for e in self.k.events]

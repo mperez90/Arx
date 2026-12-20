@@ -29,6 +29,7 @@ def _decision_now():
 # huella), tomado ANTES que el cerrojo de estado (orden: franja → estado, siempre igual; nadie toma una franja con el
 # estado tomado). El segundo espera a que el primero termine y entonces ve «ya contenido». Si la espera vence (otro
 # atascado más de ACT_WAIT_S), sigue sin reserva: nunca se queda sin contener por esperar.
+_SEV_RANK = {"info": 0, "low": 1, "med": 2, "high": 3, "crit": 4}
 ACT_STRIPES = 256
 ACT_WAIT_S = 120.0
 _stripe_stopped: dict[int, dict] = {}
@@ -108,14 +109,15 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
     """Decide y registra la respuesta a un hallazgo (ver `_handle`)."""
     now = now or _base._now()
     prev = _decision_now()
-    _decision.now = now
+    prev_blocks, prev_read = getattr(_decision, "blocks", None), getattr(_decision, "blocks_read", False)
+    _decision.now, _decision.blocks, _decision.blocks_read = now, [], False   # M2: una lectura de los bloqueos por decisión
     try:
         if config.holds("state"):   # quien llama ya tiene el estado: tomar la franja después rompería el orden
             return _handle(finding, enforce, authorized, cfg, now)
         with _reserve_fp(policy.fingerprint(finding)):
             return _handle(finding, enforce, authorized, cfg, now)
     finally:
-        _decision.now = prev
+        _decision.now, _decision.blocks, _decision.blocks_read = prev, prev_blocks, prev_read
 
 
 def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
@@ -184,6 +186,15 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
                           **({"human_cleared": True} if finding.get("kind") == "login_users" and accounts_lock._was_cleared(fp) else {})}
         entry["seen"] += 1
         entry["last_seen"] = _base._iso(now)
+        # H5 (campo de rc3): «aceptar como normal» se proponía por barridos (el bot del señuelo, re-detectado cada hora,
+        # sumaba 5.539 en pocos días) y sin mirar la gravedad. La entrada guarda en cuántos días distintos se vio y la
+        # gravedad más alta con que llegó (proposals las lee)
+        day = now.date().isoformat()
+        new_day = entry.get("day") != day
+        if new_day:
+            entry["day"], entry["days"] = day, int(entry.get("days") or 0) + 1
+        if _SEV_RANK.get(finding.get("sev"), -1) > _SEV_RANK.get(entry.get("sev"), -1):
+            entry["sev"], new_day = finding.get("sev"), True
         if (m := blocking._obs_for(now)) is not None:
             entry["seen_o"] = m
         if plan.get("recheck_tx") and not entry.get("recheck_tx"):
@@ -295,11 +306,12 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             status = tr("automatic slow-downs: already {n} in the last hour → observing only",
                         n=blocking.MAX_THROTTLES_PER_HOUR)
         elif tier == 1 and not blocking.OWN_BUDGET.get(finding.get("kind")) \
-                and blocking.breaker_tripped(now, finding.get("sev"), finding) \
+                and (brk := blocking.brake_state(now, finding.get("sev"), finding)) \
                 and not (finding.get("target") or {}).get("stopped"):
-            # lo que el vigilante ya congeló se registra igual: si no, quedaría congelado sin forma de soltarlo
-            status = tr("SAFETY BRAKE: too many automatic actions in the last hour for {what} → observing only",
-                        what=blocking.brake_origin(finding) or blocking.brake_class(finding))
+            # lo que el vigilante ya congeló se registra igual: si no, quedaría congelado sin forma de soltarlo. H3: el
+            # texto dice qué cupo se agotó (antes nombraba la IP, como si ella lo hubiera gastado)
+            status = tr("SAFETY BRAKE: the hourly quota of {quota} is used up ({n} of {limit}) → observing only",
+                        quota=blocking.quota_text(brk), n=brk["n"], limit=brk["limit"])
         elif tier == 1:
             with config.released():   # 04-M2: nft, systemctl o usermod, sin que la CLI y Telegram esperen detrás
                 if finding.get("kind") in _base.NET_ORIGIN_KINDS and (finding.get("target") or {}).get("ip"):
@@ -356,7 +368,8 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
         changed = entry.get("status") != status
         entry["status"] = status
         st[fp] = entry
-        if outcome["new"] or changed or revised or findings_store._mono() - findings_store._seen_flushed[0] >= findings_store.SEEN_FLUSH_S:
+        if outcome["new"] or changed or revised or new_day or \
+                findings_store._mono() - findings_store._seen_flushed[0] >= findings_store.SEEN_FLUSH_S:
             prior = findings_store._pending_seen.pop(fp, None)  # lo que este hallazgo llevaba sin volcar, a su cuenta (con la hora de ahora)
             if prior:
                 entry["seen"] += prior["n"]
