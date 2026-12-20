@@ -2894,6 +2894,51 @@ ES = {
     "writes it: look at who did":
         'un límite más bajo que el de la unidad frena al guardián, lo hace reiniciarse o lo deja sin hilos; nada de Arx '
         'lo escribe: mira quién fue',
+    "a cgroup above the guard limits it too: a lower limit there slows it down, makes it restart or leaves it without "
+    "threads; nothing of Arx writes it: look at who did":
+        'un cgroup de encima también limita al guardián: un límite más bajo ahí lo frena, lo hace reiniciarse o lo deja '
+        'sin hilos; nada de Arx lo escribe: mira quién fue',
+    "the guard's limit {file} is lower than the one Arx installs: {cur} instead of {want} ({where}, in systemd); Arx "
+    "leaves it as it is":
+        'el límite {file} del guardián es más bajo que el que pone Arx: {cur} en vez de {want} ({where}, en systemd); '
+        'Arx lo deja como está',
+    "with a lower limit the guard can restart over and over because of its memory, or run out of threads; if nobody "
+    "lowered it on purpose: systemctl show {where}":
+        'con un límite más bajo el guardián puede reiniciarse una y otra vez por su memoria, o quedarse sin hilos; si '
+        'nadie lo bajó a propósito: systemctl show {where}',
+    '{n} recent restarts: its cap was lowered below what Arx installs (see arx doctor)':
+        '{n} reinicios recientes: su tope está por debajo del que pone Arx (mira arx doctor)',
+    "the limit {file} above the guard is lower than its unit ({cur} instead of {want}); {who} writes it outside "
+    "systemd, so Arx does not put it back":
+        'el límite {file} de encima del guardián es más bajo que el de su unidad ({cur} en vez de {want}); lo escribe '
+        '{who} fuera de systemd, así que Arx no lo repone',
+    "a cgroup above the guard limits it too; with kubelet's systemd cgroup driver Arx would compare, put back and "
+    "protect it":
+        'un cgroup de encima también limita al guardián; con el driver de cgroups systemd de kubelet, Arx lo '
+        'compararía, lo repondría y lo protegería',
+    "{who} writes memory.max and pids.max of system.slice outside systemd: Arx warns about them but neither puts them "
+    "back nor protects them in the kernel; the rest, and the guard's own limits, as always":
+        '{who} escribe memory.max y pids.max de system.slice fuera de systemd: Arx avisa de ellos, pero ni los repone ni '
+        'los protege en el núcleo; el resto, y los límites del propio guardián, como siempre',
+    "memory.max and pids.max of system.slice are written by {who} outside systemd: Arx warns about them but neither "
+    "puts them back nor protects them in the kernel (with kubelet's systemd cgroup driver it would; "
+    "protect.slice_writer none turns it off); the rest, and the guard's own limits, as always":
+        'memory.max y pids.max de system.slice los escribe {who} fuera de systemd: Arx avisa de ellos, pero ni los '
+        'repone ni los protege en el núcleo (con el driver de cgroups systemd de kubelet lo haría; protect.slice_writer '
+        'none lo quita); el resto, y los límites del propio guardián, como siempre',
+    "who writes memory.max and pids.max of system.slice outside systemd: auto (a real kubelet with the cgroupfs "
+    "driver), kubelet (said here) or none; those two are then warned about instead of put back and guarded in the "
+    "kernel":
+        'quién escribe memory.max y pids.max de system.slice fuera de systemd: auto (un kubelet de verdad con el driver '
+        'cgroupfs), kubelet (dicho aquí) o none; esos dos se avisan entonces en vez de reponerse y guardarse en el '
+        'núcleo',
+    "systemd thaws {slice} every time it starts a service; the kernel holds that write from pid 1 so nobody can freeze "
+    "Arx through the slice ({n} time(s)). systemd logs «Failed to thaw slice»: it is expected":
+        'systemd descongela {slice} cada vez que arranca un servicio; el núcleo le retiene esa escritura a pid 1 para '
+        'que nadie pueda congelar a Arx a través del slice ({n} vez/veces). systemd lo apunta como «Failed to thaw '
+        'slice»: es lo esperado',
+    'its cap is below the {cap} MB Arx installs: it was lowered':
+        'su tope está por debajo de los {cap} MB que pone Arx: lo bajaron',
     'the guard received {sig} and ignored it: only a stop that Arx decides ends it':
         'el guardián recibió {sig} y lo ignoró: solo lo para una parada que decide Arx',
     'nothing in Arx sends that signal to its guard; look at who did':
