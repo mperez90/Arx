@@ -27,6 +27,7 @@ y para lo crítico de una cuenta con llave hace falta además su firma.
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -127,51 +128,82 @@ def _base_path(key: str):
     return _path() if key == "accounts" else config.config_dir() / "remote.json"
 
 
-def _normal(key: str, d) -> dict:
+def base_view(key: str, d) -> dict:
+    """Lo que el gate compara de accounts.json o remote.json (X1): de cada cuenta, sus campos de la foto, y lo que decide
+    del documento; de cada equipo, sus REMOTE_FIELDS. Es lo que viaja con el aval y el anuncio, nunca el fichero."""
     d = d if isinstance(d, dict) else {}
-    d.setdefault("accounts" if key == "accounts" else "devices", {})
-    return d
+    if key == "accounts":
+        box = d.get("accounts") if isinstance(d.get("accounts"), dict) else {}
+        return {"accounts": {n: _photo_of(a) for n, a in box.items() if isinstance(a, dict)},
+                **{k: d[k] for k in DOC_FIELDS if d.get(k)}}
+    from arx.modules import selfprotect
+    return selfprotect._project("remote", d) or {"devices": {}}
 
 
-VOUCH_RETRY_S = (0.0, 0.2, 0.5)
+DIFFER_MAX = 12
+
+
+def _differ(key: str, read: dict, now: bytes | None) -> list[str]:
+    """Qué cuentas o equipos (y qué de lo que decide el documento) difieren entre lo que la orden leyó y lo que hay
+    ahora: como mucho DIFFER_MAX nombres, de 60 caracteres como mucho cada uno."""
+    try:
+        cur = config._parse(now) if now is not None else {}
+    except ValueError:
+        return []
+    a, b = base_view(key, read), base_view(key, cur)
+    box = "accounts" if key == "accounts" else "devices"
+    out = sorted(str(n)[:60] for n in set(a[box]) | set(b[box]) if a[box].get(n) != b[box].get(n))
+    out += [k for k in DOC_FIELDS if key == "accounts" and a.get(k) != b.get(k)]
+    return out[:DIFFER_MAX]
+
+
+def _gate_refusal(r: dict | None) -> str:
+    """Por qué el gate no avaló, en palabras de la orden."""
+    why = (r or {}).get("why")
+    if why == "grant":
+        return tr("Arx's gate no longer recognizes this command's pass (it expired): nothing was written. Run it again")
+    if why == "busy":
+        return tr("Arx's gate is busy with another command: nothing was written. Try again in a moment")
+    if why == "big":
+        return tr("what Arx's gate has to check is larger than it accepts at once: nothing was written")
+    if why in ("body", "head"):
+        return tr("Arx's gate did not accept the request as it came: nothing was written. Try again")
+    return tr("Arx's gate did not answer, and these files only change with it: nothing was written. Try again in a "
+              "moment (is arx-gate running?)")
 
 
 def vouch_base(key: str, d: dict) -> None:
     """Antes de escribir `key` (accounts, remote): ¿el gate reconoce lo que esta orden leyó? Solo con un pase: lo que se
     escribe sin pase el gate no lo adopta (lo que endurece lo toma por su cuenta). Sin gate que mande, o el guardián,
     como siempre.
+
+    V4: la orden manda por el socket lo que leyó (la copia de esa lectura) y el gate lo compara con lo que reconoce, sin
+    volver a leer el fichero. Si los bytes del disco ya no son los que leyó, se le dice al gate (que
+    lo anota): ningún proceso de Arx escribe ese fichero sin el cerrojo que esta orden tiene.
       · el gate lo reconoce: se escribe;
       · tiene cambios que el gate no reconoce: BaseRefused (y el gate lo avisa);
-      · el fichero cambió mientras la orden trabajaba (otros bytes): se relee y, si su contenido sigue siendo lo que la
-        orden leyó, se avala por ese contenido; si no, BaseRefused («cambió mientras trabajaba»; el gate lo anota);
-      · el gate no contesta: BaseRefused. Las cuentas solo cambian con el gate."""
+      · el gate no contesta: BaseRefused. Estos ficheros solo cambian con él."""
     if config.in_service() or not _GATE.get("grant") or not (_GATE["seen"] or gate_rules()):
         return
     sha, pristine = _BASE.get((key, id(d)), ("unknown", None))
-    for wait in VOUCH_RETRY_S:
-        if wait:
-            time.sleep(wait)
-        r = _ask_gate({"op": "base", "file": key, "sha256": sha}, timeout=5.0)
-        if r is None or "same" not in r:
-            raise BaseRefused(tr("Arx's gate did not answer, and these files only change with it: nothing was written. "
-                                 "Try again in a moment (is arx-gate running?)"))
-        if r["same"]:
-            return
-        if r.get("why") != "changed":
-            what = ", ".join(str(x) for x in (r.get("what") or [])[:6]) or key
-            raise BaseRefused(tr("the file holds changes Arx's gate does not recognize ({what}): nothing was written. "
-                                 "If they are yours:  sudo arx protect adopt  · if not:  sudo arx protect revert",
-                                 what=what))
-        try:
-            raw = _base_path(key).read_bytes()
-            now = _normal(key, config._parse(raw))
-        except (OSError, ValueError):
-            break
-        if pristine is None or now != pristine:
-            break
-        sha = hashlib.sha256(raw).hexdigest()   # el mismo contenido en otros bytes: se avala por contenido
-    raise BaseRefused(tr("the file changed while this command was working on it: nothing was written. Arx's gate has "
-                         "recorded it; try again"))
+    if pristine is None:
+        raise BaseRefused(tr("this command no longer knows what it read from the file: nothing was written. Try again"))
+    try:
+        now = _base_path(key).read_bytes()
+        changed = sha != hashlib.sha256(now).hexdigest()
+    except OSError:
+        now, changed = None, sha is not None
+    req = {"op": "base", "file": key, "grant": _GATE["grant"], "content": base_view(key, pristine), "changed": changed}
+    if changed:
+        req["differ"] = _differ(key, pristine, now)
+    r = _ask_gate(req, timeout=5.0)
+    if r is None or "same" not in r:
+        raise BaseRefused(_gate_refusal(r))
+    if not r["same"]:
+        what = ", ".join(str(x) for x in (r.get("what") or [])[:6]) or key
+        raise BaseRefused(tr("the file holds changes Arx's gate does not recognize ({what}): nothing was written. "
+                             "If they are yours:  sudo arx protect adopt  · if not:  sudo arx protect revert",
+                             what=what))
 
 
 def exist() -> bool:
@@ -1083,8 +1115,9 @@ def add(actor_name: str, name: str, display: str, role: str, perms, pw: str,
             return False, tr("the account {name} already exists", name=name), None, None
         a, secret, seed = _new_account(name, display, role, perms, pw, actor_name, language)
         d["accounts"][name] = a
+        vouch_base("accounts", d)   # el aval, antes de la primera escritura de la orden (el secreto)
         _set_secret(name, secret)
-        _save(d)
+        _save(d, vouch=False)
         announce("accounts", [name])   # 01-H2: el gate adopta lo que esta cuenta puede cambiar
     _record("account_created", "med", tr("account {name} created as {role} by {actor}", name=name, role=role,
                                           actor=actor_name), account=name, role=role, by=actor_name)
@@ -1457,22 +1490,33 @@ def announce(file: str, targets=None, sha256=None) -> dict | None:
     req = {"op": "wrote", "file": file, "grant": _GATE["grant"]}
     if targets is not None:
         req["targets"] = sorted({str(t) for t in targets})
-    if file == "accounts":
-        # G1: las huellas de accounts.json y secrets.json que este proceso escribió; el gate solo adopta esos bytes, y
-        # de un fichero que no declara no toma nada
-        if not isinstance(sha256, dict):
-            sha256 = {}
-            for name, path in (("accounts", _path()), ("secrets", config.secrets_path())):
-                if config.changed_since_written(path):
-                    return {"ok": False, "why": "changed"}   # otro lo cambió tras escribirlo: nada que anunciar
-                if (h := config.written_sha256(path)) is not None:
-                    sha256[name] = h
+    from arx.modules import selfprotect
+    sent = []
+    if file == "accounts" and isinstance(sha256, dict):
+        # `arx protect adopt`: lo que se enseñó (sus huellas); el gate lo lee del disco y solo vale si sigue siendo eso
         req["sha256"] = {k: v for k, v in sha256.items() if k in ("accounts", "secrets") and isinstance(v, str)}
+    elif file == "accounts":
+        # V4: lo que este proceso escribió en accounts.json y secrets.json, tal cual; el gate decide con eso, sin releer
+        # el disco (de un fichero que no se manda no toma nada; si el disco diverge, lo avisa el vigilante)
+        content = {}
+        for name, path in (("accounts", _path()), ("secrets", config.secrets_path())):
+            if (got := config.written_content(path)) is not None:
+                content[name] = base_view("accounts", got) if name == "accounts" else got   # X1: lo que se compara
+                sent.append(path)
+        if isinstance(content.get("secrets"), dict) and targets is not None:
+            # de secrets.json, solo los secretos de las cuentas que la orden declara (el resto lo escriben otras partes
+            # de Arx con lo que leyeron entonces)
+            box = content["secrets"].get("accounts_totp") or {}
+            content["secrets"] = {"accounts_totp": {n: v for n, v in box.items() if n in set(map(str, targets))}}
+        req["content"] = content
+    elif file in ("config", "mode", "pause", "remote") and sha256 is None \
+            and (got := config.written_content(selfprotect._watched_path(file))) is not None:
+        req["content"] = base_view("remote", got) if file == "remote" else got     # V4: lo escrito (X1: lo que decide)
+        sent.append(selfprotect._watched_path(file))
     else:
         # revisión global (M2): la huella de lo que este proceso escribió (config.write_json la recuerda); el gate solo
         # lo adopta si el fichero sigue siendo eso
         if sha256 is None:
-            from arx.modules import selfprotect
             sha256 = config.written_sha256(selfprotect._watched_path(file))
         if sha256 is not None:
             req["sha256"] = sha256
@@ -1483,6 +1527,9 @@ def announce(file: str, targets=None, sha256=None) -> dict | None:
                 break
             time.sleep(wait)
             r = _ask_gate(req, timeout=10.0)
+    if r is not None and r.get("ok"):
+        for path in sent:
+            config.forget_written(path)   # tomado: lo siguiente que se anuncie es lo que se escriba después
     return r
 
 
@@ -1593,12 +1640,28 @@ def _on_write(path) -> None:
     """Cada escritura de config.json, mode.json o pause.json hecha por un proceso que habla con el gate se le anuncia
     (config._write_observers). Las de cuentas no pasan por aquí: cada operación declara qué cuentas tocó."""
     key = _WATCHED.get(getattr(path, "name", ""))
-    if key and _GATE["seen"]:
+    if key and _GATE["seen"] and not _GATE.get("quiet"):
         try:
             if path.parent in (config.config_dir(), config.state_dir()):
                 announce(key)
         except Exception:  # noqa: BLE001 - anunciar nunca rompe una escritura
             pass
+
+
+@contextlib.contextmanager
+def unannounced():
+    """Lo que se escribe dentro no se le anuncia al gate: `arx protect revert` escribe lo que el gate ya tiene (su foto),
+    no un cambio de quien lo pide. Lo escrito no queda pendiente de anunciar."""
+    was = _GATE.get("quiet")
+    _GATE["quiet"] = True
+    try:
+        yield
+    finally:
+        _GATE["quiet"] = was
+        from arx.modules import selfprotect
+        for path in (_path(), config.secrets_path(), *(selfprotect._watched_path(k)
+                                                       for k in ("config", "mode", "pause", "remote"))):
+            config.forget_written(path)
 
 
 def _took(names: list) -> tuple | None:

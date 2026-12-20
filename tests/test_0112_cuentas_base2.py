@@ -46,19 +46,21 @@ class K1TheFileChangesWhileTheCommandWorks(_Logged):
             with mock.patch.object(accounts, "hash_pw", touched):
                 self.assertTrue(accounts.passwd("mperez", NEW)[0])
         self.assertTrue(accounts.verify_pw(NEW, self.k.accts["accounts"]["mperez"]["pw"]))
-        told = [e for e in self.tampered() if "held it" in " ".join(e.get("what") or [])]
+        told = [e for e in self.tampered() if e.get("under_lock")]
         self.assertEqual(len(told), 1)                      # anotado, con tope de frecuencia
 
-    def test_other_data_while_it_works_is_refused_saying_so(self):
-        real = accounts.hash_pw
+    def test_other_data_while_it_works_does_not_travel_and_is_recorded(self):
+        real, perms = accounts.hash_pw, list(self.k.accts["accounts"]["luis"]["perms"])
 
         def changed(pw, n=None):
             self.by_hand(lambda d: d["accounts"]["luis"].update(perms=["read"]))
             return real(pw, n)
-        with mock.patch.object(accounts, "hash_pw", changed), self.assertRaises(accounts.BaseRefused) as ctx:
-            accounts.passwd("mperez", NEW)
-        self.assertIn("mientras", str(ctx.exception))
-        self.assertTrue(self.tampered())
+        with mock.patch.object(accounts, "hash_pw", changed):
+            self.assertTrue(accounts.passwd("mperez", NEW)[0])
+        self.assertTrue(accounts.verify_pw(NEW, self.k.accts["accounts"]["mperez"]["pw"]))
+        self.assertEqual(self.k.accts["accounts"]["luis"]["perms"], perms)
+        self.assertEqual(accounts.load()["accounts"]["luis"]["perms"], perms)   # la orden escribió sobre lo que leyó
+        self.assertTrue([e for e in self.tampered() if e.get("under_lock")])
 
 
 class K2EveryVouchBeforeTheFirstWrite(_Logged):
@@ -98,8 +100,9 @@ class K5TwoCommandsAtOnce(_Logged):
         def second():
             with config.locked("accounts"):                  # otra orden: espera el cerrojo
                 d = accounts.load()
-                sha, _ = accounts._BASE[("accounts", id(d))]
-                got["r"] = self.ask({"op": "base", "file": "accounts", "sha256": sha})
+                _sha, pristine = accounts._BASE[("accounts", id(d))]
+                got["r"] = self.ask({"op": "base", "file": "accounts", "grant": accounts._GATE["grant"],
+                                     "content": pristine})
 
         def took(names):
             got["t"] = threading.Thread(target=second)

@@ -7246,8 +7246,18 @@ ES = {
         'el modo de Arx (mode.json)',
     'the maintenance pause (pause.json)':
         'la pausa de mantenimiento (pause.json)',
-    "Arx's files change only through Arx. If it was you, make it yours:  sudo arx protect adopt":
-        "los ficheros de Arx solo cambian a través de Arx. Si fuiste tú, hazlo tuyo:  sudo arx protect adopt",
+    "Arx's files change only through Arx. If it was you, make it yours:  sudo arx protect adopt  · if it was not:  sudo "
+    "arx protect revert":
+        "los ficheros de Arx solo cambian a través de Arx. Si fuiste tú, hazlo tuyo:  sudo arx protect adopt  · si no "
+        "fuiste tú:  sudo arx protect revert",
+    "{file} is much larger than anything Arx writes there ({size}): self-protection did not read it and keeps what it "
+    "holds":
+        "{file} es mucho más grande que nada que Arx escriba ahí ({size}): la autoprotección no lo ha leído y se queda "
+        "con lo que tiene",
+    "{file} was rewritten while an Arx command was changing it ({what}), and no Arx process explains it: "
+    "self-protection decided with what the command had read":
+        "{file} se reescribió mientras una orden de Arx lo cambiaba ({what}), y ningún proceso de Arx lo explica: la "
+        "autoprotección decidió con lo que la orden había leído",
     'Make these changes yours? [y/N] ':
         '¿Hacer tuyos estos cambios? [s/N] ',
     '{file} changed without an Arx account behind the change ({what}): self-protection does not take it':
@@ -8657,9 +8667,16 @@ ES = {
     "arx-gate running?)":
         'el gate de Arx no contestó, y estos ficheros solo cambian con él: no se escribió nada. Prueba otra vez en un '
         'momento (¿está en marcha arx-gate?)',
-    "the file changed while this command was working on it: nothing was written. Arx's gate has recorded it; try again":
-        'el fichero cambió mientras esta orden trabajaba con él: no se escribió nada. El gate de Arx lo ha anotado; '
-        'prueba otra vez',
+    "this command no longer knows what it read from the file: nothing was written. Try again":
+        'esta orden ya no sabe qué leyó del fichero: no se escribió nada. Prueba otra vez',
+    "Arx's gate is busy with another command: nothing was written. Try again in a moment":
+        'el gate de Arx está atendiendo otra orden: no se escribió nada. Prueba otra vez en un momento',
+    "what Arx's gate has to check is larger than it accepts at once: nothing was written":
+        'lo que el gate de Arx tiene que comprobar es más grande de lo que acepta de una vez: no se escribió nada',
+    "Arx's gate did not accept the request as it came: nothing was written. Try again":
+        'el gate de Arx no aceptó la petición tal como llegó: no se escribió nada. Prueba otra vez',
+    "Arx's gate no longer recognizes this command's pass (it expired): nothing was written. Run it again":
+        'el gate de Arx ya no reconoce el pase de esta orden (caducó): no se escribió nada. Vuelve a ejecutarla',
     "account {name} removed, but its remote devices were not ({ids}):  sudo arx remote remove <id>":
         'cuenta {name} borrada, pero sus equipos de arx remote no ({ids}):  sudo arx remote remove <id>',
     "put back what Arx's gate holds in the files that were changed by hand (an account with configure)":
@@ -8672,8 +8689,15 @@ ES = {
         '¿Reponerlo? [s/N] ',
     "Nothing was put back.":
         'No se repuso nada.',
-    "Put back, but the gate did not take: {what}":
-        'Repuesto, pero el gate no lo tomó: {what}',
+    "What self-protection holds, or what is on disk, changed while you answered: nothing was put back. Run it again to "
+    "see it as it is now.":
+        'Lo que tiene la autoprotección, o lo que hay en disco, cambió mientras contestabas: no se repuso nada. Vuelve a '
+        'ejecutarlo para verlo como está ahora.',
+    "Put back, but the pass expired before Arx's gate could confirm it: run  sudo arx protect revert  again to check it":
+        'Repuesto, pero el pase caducó antes de que el gate de Arx pudiera confirmarlo: vuelve a ejecutar  sudo arx '
+        'protect revert  para comprobarlo',
+    "Put back, but what is on disk is not yet what self-protection holds: {what}":
+        'Repuesto, pero lo que hay en disco aún no es lo que tiene la autoprotección: {what}',
     "✓ Put back: what is on disk is again what self-protection holds.":
         '✓ Repuesto: lo que hay en disco vuelve a ser lo que tiene la autoprotección.',
     "authenticator secrets not taken by the gate: {v}":
