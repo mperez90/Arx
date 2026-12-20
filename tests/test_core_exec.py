@@ -291,6 +291,12 @@ class ExecWatchTests(unittest.TestCase):
         execwatch._declared.clear()
         i18n.set_lang("en")
         self.addCleanup(i18n.set_lang, "es")
+        # los pids de los eventos fingidos (4242, 7001…) son de mentira: su entorno no puede salir del proceso que tenga
+        # ese pid en esta máquina (en la CI, un python con el PATH de hostedtoolcache daba «entorno inyectado» a veces)
+        self.injected_env = execwatch._injected_env
+        p = mock.patch.object(execwatch, "_injected_env", lambda pid: [])
+        p.start()
+        self.addCleanup(p.stop)
 
     def _ev(self, **over):
         return {"pid": 4242, "start": 777, "exe": "/usr/bin/dash", "unit": "system.slice/ssh.service", "ppid": 900,
@@ -496,10 +502,10 @@ class ExecWatchTests(unittest.TestCase):
         self.assertEqual(self.x._declared, {})  # no abre la cadena de exec
         env = b"PATH=/usr/bin:/bin\0USER=nobody\0LANG=C.UTF-8\0"
         with mock.patch("builtins.open", mock.mock_open(read_data=env)):
-            self.assertEqual(self.x._injected_env(1), [])
+            self.assertEqual(self.injected_env(1), [])
         env = b"PATH=/tmp/x:/usr/bin\0BASH_FUNC_cat%%=() { id; }\0LD_PRELOAD=/tmp/l.so\0"
         with mock.patch("builtins.open", mock.mock_open(read_data=env)):
-            self.assertEqual(self.x._injected_env(1), ["BASH_FUNC_cat%%", "LD_PRELOAD", "PATH"])
+            self.assertEqual(self.injected_env(1), ["BASH_FUNC_cat%%", "LD_PRELOAD", "PATH"])
 
     def test_a_declared_command_that_execs_the_real_one_is_still_declared(self):
         """Lockout: un envoltorio `exec /usr/bin/sss_ssh_authorizedkeys "$@"` reemplaza su proceso."""
