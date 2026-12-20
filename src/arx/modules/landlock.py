@@ -909,7 +909,7 @@ def memfd_proposal() -> dict | None:
             cur = f.read().strip()
     except OSError:
         return None
-    if cur != "0" or os.path.exists(MEMFD_DROPIN) or any(shutil.which(r) for r in RUNTIMES):
+    if cur != "0" or os.path.exists(MEMFD_DROPIN) or any(shutil.which(r, path=runcmd.PKG_PATH + ":/snap/bin") for r in RUNTIMES):
         return None
     return {"id": "landlock-memfd", "kind": "posture",
             "title": tr("no program can run code from an anonymous memory file (vm.memfd_noexec = 2)"),
@@ -1404,9 +1404,8 @@ _REC = re.compile(r"\b(\w+)=(\"[^\"]*\"|\S+)")
 
 
 def _auditctl(args: list[str], run=None) -> bool:
-    import shutil
     if run is None:
-        if not shutil.which("auditctl"):
+        if not runcmd.tool("auditctl"):
             return False
         run = lambda a: runcmd.run(["auditctl", *a], capture_output=True, text=True, timeout=15)  # noqa: E731
     try:

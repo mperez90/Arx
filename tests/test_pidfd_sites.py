@@ -20,6 +20,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import runcmd  # noqa: E402
 from arx.modules import procsig  # noqa: E402
 
 REAL_BIRTH_OF = procsig.birth_of   # el de verdad, para la prueba que lee la tabla real de /proc
@@ -399,7 +400,7 @@ class ReverseShellOwner(SiteCase):
             returncode, stderr, stdout = 0, "", ""
         self.calls = []
         for obj, name, value in ((self.r, "_is_linux_root", lambda: True), (self.r, "ssh_ports", lambda: {22}),
-                                 (self.r.shutil, "which", lambda c: f"/usr/bin/{c}"),
+                                 (runcmd, "tool", lambda c: f"/usr/bin/{c}"),
                                  (self.r.subprocess, "run", lambda argv, **kw: self.calls.append(argv) or R()),
                                  (self.r.recon, "local_ips", lambda: {"127.0.0.1"}),
                                  (self.r.recon, "collect_connections", lambda: []),

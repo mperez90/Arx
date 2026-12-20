@@ -4,13 +4,12 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
-import shutil
 import signal
 import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from arx import config, obstime, statefile
+from arx import config, obstime, runcmd, statefile
 from arx.i18n import N_, tr
 from arx.modules import vitals
 from arx.modules.response import _base, accounts_lock, actuators, confinement, decide, findings_store, freezer, intents, netmem, nft, policy, quarantine, tier2
@@ -642,7 +641,7 @@ def upgrade_blocks(now=None) -> dict:
             nft._nft_put(name, element, None)
     for b in changed:
         _base.record({"kind": "block_made_indefinite", "sev": "info", "detail": b.get("detail"), "group": b.get("group")})
-    if _base._is_linux_root() and (nft._nft_available() or (shutil.which("ufw") and nft._ufw_active())):   # si aquí se puede bloquear
+    if _base._is_linux_root() and (nft._nft_available() or (runcmd.tool("ufw") and nft._ufw_active())):   # si aquí se puede bloquear
         stale = tier2.drop_pending(lambda p: p.get("kind") in _base.NET_ORIGIN_KINDS,
                              tr("network origins that come back are now blocked again on their own, for longer each "
                                 "time"))

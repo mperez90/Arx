@@ -58,7 +58,7 @@ def _systemd_available() -> bool:
     """Linux con systemd como init y systemctl disponible (no basta con ser root)."""
     return (
         sys.platform.startswith("linux")
-        and shutil.which("systemctl") is not None
+        and runcmd.tool("systemctl") is not None
         and Path("/run/systemd/system").is_dir()
     )
 
@@ -205,7 +205,7 @@ TasksMax=64
 
 def revive_unit_text() -> str:
     """Solo si quedó en fallo: una parada hecha a mano no se deshace."""
-    systemctl = shutil.which("systemctl") or "/usr/bin/systemctl"
+    systemctl = runcmd.tool("systemctl") or "/usr/bin/systemctl"
     return f"""[Unit]
 Description=Arx - start it again if it is down after a failure
 
@@ -708,7 +708,7 @@ def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
         return findings
     else:
         argv = ["rpm", "-V", "--nodeps", "--noscripts", "arx"] if kind == "rpm" else ["dpkg", "--verify", "arx"]
-        env = {**os.environ, "LC_ALL": "C", "LANG": "C"}   # revisión B4: rpm traduce «missing» («falta»)
+        env = {"LC_ALL": "C", "LANG": "C"}   # revisión B4: rpm traduce «missing» («falta»)
         try:
             result = runcmd.run(argv, capture_output=True, text=True, timeout=30, via="maintenance", env=env)
             out, rc = result.stdout or "", result.returncode
@@ -1089,7 +1089,7 @@ def uninstall() -> int:
     released = response.release_all_confinements()
     if released:
         print(tr("  {n} confined service(s) or program(s) got their network back.", n=released))
-    if shutil.which("nft"):  # bloqueos, sets y reglas: sin Arx, nadie los gestionaría
+    if runcmd.tool("nft"):  # bloqueos, sets y reglas: sin Arx, nadie los gestionaría
         try:
             runcmd.run(["nft", "delete", "table", "inet", "arx"], capture_output=True, check=False, timeout=30)
         except subprocess.TimeoutExpired:

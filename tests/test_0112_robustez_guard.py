@@ -444,7 +444,7 @@ class GateAdmins(Base):
 
         class R:
             returncode, stdout = 1, "User x is not allowed to run sudo"
-        with mock.patch.object(guard.shutil, "which", return_value="/usr/bin/sudo"), \
+        with mock.patch.object(guard.runcmd, "tool", return_value="/usr/bin/sudo"), \
                 mock.patch.object(guard.subprocess, "run", return_value=R()) as run, \
                 mock.patch.object(guard, "GATE_SUDO_PER_HOUR", 3):
             got = [guard._sudo_says_admin("x", now=100.0) for _ in range(5)]

@@ -24,7 +24,6 @@ import os
 import re
 import secrets
 import stat
-import shutil
 import subprocess
 import time
 from pathlib import Path
@@ -65,22 +64,22 @@ WRITERS_TTL_S = 30 * 86400
 
 def available() -> dict:
     return {
-        "osquery": bool(shutil.which("osqueryi")),
-        "auditd": bool(shutil.which("ausearch") and shutil.which("auditctl")),
-        "falco": bool(shutil.which("falco")) or Path(FALCO_LOG).exists(),
+        "osquery": bool(runcmd.tool("osqueryi")),
+        "auditd": bool(runcmd.tool("ausearch") and runcmd.tool("auditctl")),
+        "falco": bool(runcmd.tool("falco")) or Path(FALCO_LOG).exists(),
     }
 
 
 def audit_status() -> str | None:
     """«ok», «no-daemon» (el núcleo contesta pero no hay daemon registrado: pid 0, aún no arrancó o está parado),
     «unreachable» (el núcleo no deja: un LXC sin privilegios, o la auditoría desactivada) o None si no se puede saber."""
-    if not (shutil.which("auditctl") and shutil.which("ausearch")):
+    if not (runcmd.tool("auditctl") and runcmd.tool("ausearch")):
         return "unreachable"
     if not _is_root():
         return None
     try:
         r = runcmd.run(["auditctl", "-s"], capture_output=True, text=True, timeout=10,
-                           env={**os.environ, "LC_ALL": "C", "LANG": "C"})
+                           env={"LC_ALL": "C", "LANG": "C"})
     except (OSError, subprocess.TimeoutExpired):
         return None
     if r.returncode != 0 or "enabled 0" in r.stdout:
@@ -97,7 +96,7 @@ def audit_working() -> bool | None:
 
 
 def osquery(sql: str, timeout: int = 10) -> list[dict] | None:
-    if not shutil.which("osqueryi"):
+    if not runcmd.tool("osqueryi"):
         return None
     out = recon._run(["osqueryi", "--json", sql], timeout=timeout)
     if out is None:
@@ -266,7 +265,7 @@ def _audit_arch() -> str:
 
 def ensure_audit_rules(canary_paths: list[str] | None = None) -> bool:
     """Instala (idempotente) las reglas de Arx en auditd. Requiere root + auditctl."""
-    if not (_is_root() and shutil.which("auditctl")):
+    if not (_is_root() and runcmd.tool("auditctl")):
         return False
     _load_audit_rules(canary_paths)
     return True
@@ -577,7 +576,7 @@ def audit_enabled_findings(run=None) -> list[dict]:
 def audit_rules_check(canary_paths=None, now: float | None = None) -> list[dict]:
     """Repone las reglas de Arx si auditd las perdió, y lo avisa. `canary_paths` se pide solo si hace falta."""
     w, mono = _audit_watch, time.monotonic() if now is None else now
-    if w["disabled"] or not (_is_root() and shutil.which("auditctl")):
+    if w["disabled"] or not (_is_root() and runcmd.tool("auditctl")):
         return []
     space = auditd_space_findings()
     if space:
@@ -905,7 +904,7 @@ def _named(line: str, ev: list[str]) -> str:
 
 
 def _audit_text_raw(events: list[list[str]]) -> list[str]:
-    if shutil.which("ausearch"):
+    if runcmd.tool("ausearch"):
         try:
             r = runcmd.run(["ausearch", "--format", "text"], input="".join(l + "\n" for ev in events for l in ev),
                                capture_output=True, text=True, timeout=15)
@@ -2157,7 +2156,7 @@ def accepted_logins(since: str = "-30d") -> set[str]:
     sellaría como conocido, y los accesos reales desde ahí no avisarían (HZ#M4-1 de Q). Sin journald, o si no
     contesta, no se aprende de ningún fichero: un `ssh -T` o un `scp` saldrá una vez como
     acceso nuevo y se acepta con `arx accept`. Avisar de un acceso falso es ruido; sellarlo, un punto ciego."""
-    if not (shutil.which("journalctl") and os.path.exists(JOURNAL_SOCKET)):
+    if not (runcmd.tool("journalctl") and os.path.exists(JOURNAL_SOCKET)):
         return set()
     text = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "--since", since, *_SSHD_COMM], timeout=30)
     if text is None:
@@ -2220,7 +2219,7 @@ def clear_sshd_exes_cache() -> None:
 def _sshd_binary() -> str | None:
     if SSHD_BINARY is not None:
         return SSHD_BINARY if os.path.isfile(SSHD_BINARY) else None
-    return shutil.which("sshd") or ("/usr/sbin/sshd" if os.path.isfile("/usr/sbin/sshd") else None)
+    return runcmd.tool("sshd") or ("/usr/sbin/sshd" if os.path.isfile("/usr/sbin/sshd") else None)
 
 
 def _file_key(path: str | None) -> tuple | None:
@@ -2401,7 +2400,7 @@ def first_accepted_login(ip: str, since: str = "-90d") -> float | None:
         want = ipaddress.ip_address(ip)
     except ValueError:
         return None
-    if not (shutil.which("journalctl") and os.path.exists(JOURNAL_SOCKET)):
+    if not (runcmd.tool("journalctl") and os.path.exists(JOURNAL_SOCKET)):
         return None
     # solo los accesos aceptados (pocos), no los miles de fallos de una fuerza bruta
     text = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "--since", since, "--grep", "^Accepted ",
@@ -2516,7 +2515,7 @@ def _follow_reader(proc) -> None:
 def follow_start() -> bool:
     """Arranca (o rearranca) el seguidor. Solo el daemon lo llama; `--once` y la CLI siguen leyendo por barrido."""
     import threading
-    if not (shutil.which("journalctl") and os.path.exists(JOURNAL_SOCKET)):
+    if not (runcmd.tool("journalctl") and os.path.exists(JOURNAL_SOCKET)):
         return False
     if _follow["lock"] is None:
         _follow["lock"] = threading.Lock()
@@ -2530,7 +2529,9 @@ def follow_start() -> bool:
     except OSError:
         text = None
     try:
-        proc = subprocess.Popen(_follow_cmd(text or None), stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+        argv = _follow_cmd(text or None)
+        exe, env = runcmd.prepare(argv)   # journalctl del sistema, con el entorno mínimo (como runcmd.run)
+        proc = subprocess.Popen(argv, executable=exe, env=env, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
                                 text=True, errors="replace", bufsize=1)
     except OSError:
         return False
@@ -2670,7 +2671,7 @@ def _journal_sshd_lines(follow: bool = True) -> list[str] | None:
     El cursor inicial se toma con el MISMO filtro: journalctl avanza dos pasos desde el cursor, y
     si este no casa con el filtro se come la primera línea que sí casa (era justo el `Accepted`).
     """
-    if not (shutil.which("journalctl") and os.path.exists(JOURNAL_SOCKET)):
+    if not (runcmd.tool("journalctl") and os.path.exists(JOURNAL_SOCKET)):
         return None
     if follow and (got := _follow_drain()) is not None:
         return got
@@ -3139,7 +3140,7 @@ def _scan_from_nft() -> dict[str, set[int]] | None:
                 if k:
                     hits.setdefault(k[0], set()).add(k[1])
             continue
-        if not shutil.which("nft"):  # el kernel no contesta y no hay con qué preguntarle
+        if not runcmd.tool("nft"):  # el kernel no contesta y no hay con qué preguntarle
             continue
         try:
             r = runcmd.run(["nft", "list", "set", "inet", "arx", setname],

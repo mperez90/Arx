@@ -27,7 +27,6 @@ import json
 import queue
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -1328,7 +1327,7 @@ def _sudoers_names() -> frozenset:
 def _sudo_says_admin(name: str, now: float | None = None) -> bool | None:
     """`sudo -n -l -U`: lo que de verdad concede sudo (también reglas de LDAP). None si no se pudo (o se gastó el
     cupo de la hora)."""
-    if not shutil.which("sudo"):
+    if not runcmd.tool("sudo"):   # el sudo del sistema (SYSTEM_PATH), nunca uno que el PATH del proceso ponga delante
         return None
     now = time.monotonic() if now is None else now
     _sudo_runs[:] = [t for t in _sudo_runs if now - t < 3600]
@@ -1336,8 +1335,7 @@ def _sudo_says_admin(name: str, now: float | None = None) -> bool | None:
         return None
     _sudo_runs.append(now)
     try:
-        r = runcmd.run(["sudo", "-n", "-l", "-U", name], capture_output=True, text=True, timeout=5,
-                           env={**os.environ, "LC_ALL": "C"})
+        r = runcmd.run(["sudo", "-n", "-l", "-U", name], capture_output=True, text=True, timeout=5)   # PATH fijo, LC_ALL=C
     except (OSError, subprocess.TimeoutExpired):
         return None
     if "may run the following" in (r.stdout or ""):
@@ -1369,7 +1367,7 @@ def _is_admin_uid(uid: int) -> bool:
         if "ALL" in listed or p.pw_name in listed or any(f"%{g}" in listed for g in names) \
                 or f"#{uid}" in listed:
             return True
-        if shutil.which("sudo"):
+        if runcmd.tool("sudo"):
             said = _sudo_says_admin(p.pw_name)
             return True if said is None else said
         return p.pw_name in response._admin_accounts()
@@ -1471,7 +1469,7 @@ def _vulns_tick() -> list[dict]:
     from arx.modules import maintenance, vulns
     cfg = config.load_config()
     if vulns.settings(cfg)["enabled"] and vulns.due() and not _vulns_running.is_set() and sensors._is_root():
-        exe = shutil.which("arx")
+        exe = runcmd.tool("arx")
         if exe:
             _vulns_running.set()
 

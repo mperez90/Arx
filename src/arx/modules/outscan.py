@@ -19,7 +19,6 @@ from __future__ import annotations
 import asyncio
 import ipaddress
 import re
-import shutil
 import socket
 import subprocess
 import time
@@ -98,7 +97,7 @@ def _dnat_now(now: float) -> set[int]:
     if _dnat_cache["at"] is not None and 0 <= now - _dnat_cache["at"] < DNAT_EVERY_S:
         return _dnat_cache["ports"]
     ports: set[int] = set()
-    if shutil.which("nft"):
+    if runcmd.tool("nft"):
         try:
             r = runcmd.run(["nft", "list", "ruleset"], capture_output=True, text=True, timeout=10)
             if r.returncode == 0:

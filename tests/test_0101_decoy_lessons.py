@@ -22,6 +22,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import runcmd  # noqa: E402
 from arx import config  # noqa: E402
 from arx.modules import intrusion, response, sensors  # noqa: E402
 
@@ -212,7 +213,7 @@ class SystemAccountsWithAShell(Isolated):
         super().setUp()
         self.patch(response, "_shadow_state", lambda u: (False, ""))
         self.patch(response, "_leaves_no_admin", lambda u: False)
-        self.patch(response.shutil, "which", lambda c: f"/usr/sbin/{c}")
+        self.patch(runcmd, "tool", lambda c: f"/usr/sbin/{c}")
         self.home = os.path.join(self.tmp, "home")
         os.makedirs(os.path.join(self.home, ".ssh"))
 
@@ -502,7 +503,7 @@ class ReviewFixes(Isolated):
                                                       "was_locked": False, "expire": ""}, "expires_at": None}])
         self.patch(response, "_shadow_state", lambda u: (False, ""))   # alguien la abrió
         self.patch(response, "_leaves_no_admin", lambda u: False)
-        self.patch(response.shutil, "which", lambda c: f"/usr/sbin/{c}")
+        self.patch(runcmd, "tool", lambda c: f"/usr/sbin/{c}")
 
         class Fail:
             returncode, stderr, stdout = 1, "shadow busy", ""

@@ -581,7 +581,7 @@ def sshd_allowed(refresh: bool = False, hot: bool = False) -> set[str]:
     if not refresh and _allow["at"] and (hot or time.monotonic() - _allow["at"] < ALLOW_REFRESH_S) and not _changed():
         return _allow["paths"] | _accepted_now()
     paths = {"/usr/sbin/unix_chkpwd", "/sbin/unix_chkpwd"}
-    sshd = shutil.which("sshd") or "/usr/sbin/sshd"
+    sshd = runcmd.tool("sshd") or "/usr/sbin/sshd"
     try:
         r = runcmd.run([sshd, "-T"], capture_output=True, text=True, timeout=10)
         out, sure = r.stdout, r.returncode == 0 and bool(r.stdout.strip())

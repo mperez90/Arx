@@ -30,6 +30,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from _fulldisk import FullDisk  # noqa: E402
 
+from arx import runcmd  # noqa: E402
 from arx import config  # noqa: E402
 from arx.modules import response  # noqa: E402
 
@@ -212,7 +213,7 @@ class NowhereToWrite(Base):
     def test_a_ufw_rule_is_not_added_without_a_record(self):
         self.patch(response, "_nft_available", lambda: False)
         self.patch(response, "_ufw_active", lambda: True)
-        self.patch(response.shutil, "which", lambda c: f"/usr/sbin/{c}")
+        self.patch(runcmd, "tool", lambda c: f"/usr/sbin/{c}")
         with FullDisk(os.environ["ARX_STATE_DIR"], free=0):
             status, revert = response._execute_tier1(brute("198.51.100.22"), {}, ttl_min=60)
         self.assertIsNone(revert)
@@ -463,7 +464,7 @@ class Orphans(Base):
             "[Service]\nNFTSet=\nNFTSet=cgroup:inet:admin:web\nNFTSet=cgroup:inet:arx:confined2\n")
         self.patch(response, "_SYSTEMD_DIR", str(sysd))
         self.patch(response, "_SYSTEMD_CONTROL_DIR", str(ctl))
-        self.patch(response.shutil, "which", lambda c: f"/usr/sbin/{c}")
+        self.patch(runcmd, "tool", lambda c: f"/usr/sbin/{c}")
         response._save_blocks([{"fp": "m", "expires_at": None, "revert": {
             "tool": "confine", "exe": None, "scopes": [],
             "units": [{"unit": "mio.service", "path": "system.slice/mio.service", "set": "confined2"}]}},
@@ -504,7 +505,7 @@ class Orphans(Base):
 
     def test_a_block_registered_meanwhile_is_not_swept(self):
         """N8: se relee bajo el cerrojo justo antes de cada borrado."""
-        self.patch(response.shutil, "which", lambda c: f"/usr/sbin/{c}")
+        self.patch(runcmd, "tool", lambda c: f"/usr/sbin/{c}")
         status = "[ 1] Anywhere                   DENY IN     203.0.113.30               # arx\n"
 
         def run(argv, **kw):

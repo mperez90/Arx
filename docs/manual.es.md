@@ -3007,7 +3007,8 @@ Comprueba la versión, el servicio 24/7 y la antigüedad de su último barrido, 
 procesos y de ficheros sensibles, auditd y sus reglas, el aislamiento de los auxiliares, la línea base,
 que no se haya alterado Arx, el modelo, los canales de alerta, el programa de mejora, SELinux y AppArmor
 (`mac`: el modo, los dominios puestos en permissive, cuántos perfiles están en enforce y si la política le
-negó algo a Arx), el host (reloj, disco, nftables, cgroup v2) y que la llave del repositorio de Arx en este servidor
+negó algo a Arx), el host (reloj, disco, nftables, cgroup v2, y cada programa que Arx usa y que solo está fuera de las carpetas del
+sistema, como un docker de snap o un zfs compilado a mano, con lo que Arx deja de hacer por eso) y que la llave del repositorio de Arx en este servidor
 sea la de esta versión (`repo_keys`). Cada problema viene con el comando que lo
 arregla. Código de salida: 0 todo
 bien, 1 avisos, 2 fallos, para usarlo desde cron o un monitor.

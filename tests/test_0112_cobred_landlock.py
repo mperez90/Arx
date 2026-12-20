@@ -354,9 +354,9 @@ class MemfdAndLinks(unittest.TestCase):
             f.write("0\n")
         with mock.patch.object(landlock, "MEMFD", knob), \
                 mock.patch.object(landlock, "MEMFD_DROPIN", os.path.join(tmp, "none.conf")):
-            with mock.patch("shutil.which", lambda name: "/usr/bin/runc" if name == "runc" else None):
+            with mock.patch("shutil.which", lambda name, **kw: "/usr/bin/runc" if name == "runc" else None):
                 self.assertIsNone(landlock.memfd_proposal())
-            with mock.patch("shutil.which", lambda name: None):
+            with mock.patch("shutil.which", lambda name, **kw: None):
                 self.assertEqual(landlock.memfd_proposal()["id"], "landlock-memfd")
 
     @unittest.skipUnless(sys.platform.startswith("linux"), "openat2 / O_PATH: Linux")

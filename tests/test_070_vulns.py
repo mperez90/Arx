@@ -237,6 +237,24 @@ if __name__ == "__main__":
 
 
 class Waiting(unittest.TestCase):
+    def test_a_package_manager_that_does_not_answer_is_never_nothing_pending(self):
+        """Revisión de sudopath (S3): sin red o con un proxy que no llega, «no se pudo comprobar», no «nada»."""
+        def silent(argv):
+            raise vulns.NoAnswer("Could not resolve host")
+        self.assertIsNone(vulns.pending_security("dpkg", run=silent))
+        self.assertIsNone(vulns.pending_security("rpm", run=silent))
+        self.assertIsNone(vulns.candidates("rpm", ["glib2"], run=silent))
+        import subprocess
+        failed = subprocess.CompletedProcess(["dnf"], 1, "", "Curl error (7): Failed to connect\n")
+        with mock.patch.object(vulns.runcmd, "run", lambda argv, **kw: failed):
+            self.assertIsNone(vulns.pending_security("rpm"))
+            self.assertIsNone(vulns.candidates("rpm", ["glib2"]))
+        ok = subprocess.CompletedProcess(["apt"], 0, "Listing...\n", "")
+        seen = []
+        with mock.patch.object(vulns.runcmd, "run", lambda argv, **kw: seen.append(kw["env"]) or ok):
+            self.assertEqual(vulns.pending_security("dpkg"), [])                 # contestó: de verdad nada
+        self.assertEqual(seen[0]["LC_ALL"], "C")
+
     def test_what_the_package_manager_already_has_in_the_security_pocket(self):
         apt = ("Listing...\n"
                "libexpat1/noble-updates,noble-security 2.6.1-2ubuntu0.9 amd64 [upgradable from: 2.6.1-2ubuntu0.8]\n"

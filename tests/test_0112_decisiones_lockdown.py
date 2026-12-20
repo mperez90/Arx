@@ -20,6 +20,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import runcmd  # noqa: E402
 from arx import i18n  # noqa: E402
 from arx.modules import bootlock, hardening, integrity, proposals, response  # noqa: E402
 
@@ -32,8 +33,10 @@ class FakeBoot:
         self.args = "ro quiet"
         self.calls = []
 
-    def __call__(self, argv):
+    def __call__(self, argv, admin=False):
         self.calls.append(list(argv))
+        self.admin = getattr(self, "admin", {})
+        self.admin[tuple(argv)] = admin   # lo que reescribe el arranque, con el idioma y el PATH de la distribución
         if argv == ["update-grub"]:
             line = "ro quiet"
             if os.path.exists(bootlock.GRUB_DROPIN) and self.take:
@@ -92,7 +95,7 @@ class Base(unittest.TestCase):
                     mock.patch.object(bootlock, "_cmd", side_effect=self.boot),
                     mock.patch.object(bootlock, "_boot_files", lambda: [self.grub_default]),
                     mock.patch.object(bootlock, "_unit_active", side_effect=lambda u: u in self.units),
-                    mock.patch.object(bootlock.shutil, "which", side_effect=lambda n: f"/usr/sbin/{n}"
+                    mock.patch.object(runcmd, "tool", side_effect=lambda n: f"/usr/sbin/{n}"
                                       if n in self.which else None),
                     mock.patch.object(response, "record", self.recs.append)]
         for p in patches:
@@ -219,6 +222,7 @@ class GrubD(Base):
         self.assertIn('GRUB_CMDLINE_LINUX="$GRUB_CMDLINE_LINUX lockdown=integrity"', bootlock.DROPIN_TEXT)
         self.assertIn("lockdown=integrity", self.grub_cfg.read_text())
         self.assertEqual(self.boot.calls, [["update-grub"]])
+        self.assertIs(self.boot.admin[("update-grub",)], True)   # con el idioma del sistema (los títulos del menú)
         self.assertIn(bootlock.GRUB_DROPIN, integrity.own_artifacts())   # un fichero de Arx: no es un aviso
         self.assertEqual(bootlock.applied(), ["boot:lockdown-integrity"])
         self.assertEqual(bootlock.proposals(), [])
@@ -269,6 +273,7 @@ class Grubby(Base):
         self.assertIn("grubby", "\n".join(self.proposal()["notes"]))
         self.assertTrue(bootlock.apply().startswith("hecho"))
         self.assertIn(["grubby", "--update-kernel=ALL", "--args=lockdown=integrity"], self.boot.calls)
+        self.assertIs(self.boot.admin[("grubby", "--update-kernel=ALL", "--args=lockdown=integrity")], True)
         self.assertIn("lockdown=integrity", self.boot.args)
         self.assertFalse(os.path.exists(bootlock.GRUB_DROPIN))
         self.assertTrue(bootlock.revert().startswith("deshecho"))

@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+from arx import runcmd  # noqa: E402
 
 NOW = datetime(2026, 11, 14, tzinfo=timezone.utc)
 STEP = 30  # s entre barridos
@@ -308,7 +309,7 @@ class IdleBudgetTests(_Sweeps):
     def test_the_scan_track_is_still_read_every_sweep(self):
         from arx.modules import sensors
         with mock.patch.object(sensors.subprocess, "run", self.fake.run), \
-                mock.patch.object(sensors.shutil, "which", lambda c: "/usr/sbin/nft"):
+                mock.patch.object(runcmd, "tool", lambda c: "/usr/sbin/nft"):
             for i in range(10):
                 self.sweep(i * STEP)
                 self.sc.begin_sweep()

@@ -56,9 +56,18 @@ class Run(unittest.TestCase):
     def test_it_is_subprocess_run_with_the_same_arguments(self):
         seen = []
         with mock.patch.object(subprocess, "run", lambda argv, **kw: seen.append((argv, kw)) or Done()):
+            runcmd.run(["/usr/sbin/nft", "list", "ruleset"], timeout=15, capture_output=True, text=True,
+                       env={"A": "1"})
+        self.assertEqual(seen, [(["/usr/sbin/nft", "list", "ruleset"],
+                                 {"capture_output": True, "text": True, "env": {"A": "1"}, "timeout": 15})])
+        # un nombre sin ruta: el mismo argv, lanzado por su ruta del sistema y con el PATH fijo (y lo demás del env dado)
+        seen.clear()
+        with mock.patch.object(subprocess, "run", lambda argv, **kw: seen.append((argv, kw)) or Done()), \
+                mock.patch.object(runcmd, "tool", lambda name: f"/usr/sbin/{name}"):
             runcmd.run(["nft", "list", "ruleset"], timeout=15, capture_output=True, text=True, env={"A": "1"})
         self.assertEqual(seen, [(["nft", "list", "ruleset"],
-                                 {"capture_output": True, "text": True, "env": {"A": "1"}, "timeout": 15})])
+                                 {"capture_output": True, "text": True, "timeout": 15, "executable": "/usr/sbin/nft",
+                                  "env": {"A": "1", "PATH": runcmd.SYSTEM_PATH}})])
 
     def test_the_deadline_is_mandatory_by_name_and_a_number(self):
         with mock.patch.object(subprocess, "run", side_effect=AssertionError("lanzado")):
@@ -100,7 +109,8 @@ class Run(unittest.TestCase):
         seen = []
         with mock.patch.object(subprocess, "run", lambda argv, **kw: seen.append(kw) or Done()):
             runcmd.output(["x"], timeout=3, via="direct")
-        self.assertEqual(seen, [{"capture_output": True, "text": True, "errors": "replace", "timeout": 3}])
+        self.assertEqual(seen, [{"capture_output": True, "text": True, "errors": "replace", "timeout": 3,
+                                 "executable": "/usr/sbin/x", "env": {"PATH": runcmd.SYSTEM_PATH, "LC_ALL": "C"}}])
 
     def test_output_of_a_program_that_is_not_utf8(self):
         code = "import sys; sys.stdout.buffer.write(bytes([97, 255, 98]))"
@@ -111,6 +121,120 @@ class Run(unittest.TestCase):
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "ok"))
         with self.assertRaises(subprocess.TimeoutExpired):
             runcmd.run([sys.executable, "-c", "import time; time.sleep(5)"], timeout=0.2)
+
+
+class SystemProgramsComeFromTheSystem(unittest.TestCase):
+    """Revisión de 0.1.3 F1: un programa del sistema nombrado sin ruta (sudo, nft, systemctl…) se busca solo en
+    SYSTEM_PATH y se lanza con un entorno mínimo. Un `sudo` puesto delante en el PATH del proceso (en el servicio,
+    /usr/local/sbin va primero; en Debian, /usr/local es del grupo staff) no se ejecuta nunca."""
+
+    def setUp(self):
+        import shutil
+        import tempfile
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.mark = os.path.join(self.d, "ran")
+        for name in ("sudo", "systemctl", "nft", "id", "true"):
+            fake = os.path.join(self.d, name)
+            with open(fake, "w") as f:
+                f.write(f"#!/bin/sh\necho {name} >> {self.mark}\necho falso\n")
+            os.chmod(fake, 0o755)
+        p = mock.patch.dict(os.environ, {"PATH": self.d + os.pathsep + os.environ.get("PATH", ""),
+                                         "LD_PRELOAD": "/nada/x.so", "LANG": "es_ES.UTF-8"})
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_a_fake_sudo_first_in_the_path_never_runs(self):
+        import shutil
+        self.assertEqual(shutil.which("sudo"), os.path.join(self.d, "sudo"))   # el PATH del proceso lo encontraría
+        for argv in (["sudo", "-n", "-l", "-U", "nadie"], ["systemctl", "--version"], ["nft", "--version"],
+                     ["id", "-u"], ["true"]):
+            try:
+                r = runcmd.run(argv, timeout=10, capture_output=True, text=True)
+                self.assertNotIn("falso", r.stdout)
+            except FileNotFoundError:
+                pass                                   # no está en el sistema: falla como un programa que no está
+            runcmd.output(argv, timeout=10)
+        self.assertFalse(os.path.exists(self.mark), "se ejecutó un programa del PATH del proceso")
+
+    def test_the_admins_and_the_guard_ask_the_real_sudo(self):
+        from arx.modules import admins, guard
+        guard._sudo_runs.clear()
+        self.addCleanup(guard._sudo_runs.clear)
+        admins._by_sudo("nadie-arx-prueba")
+        guard._sudo_says_admin("nadie-arx-prueba")
+        self.assertFalse(os.path.exists(self.mark), "admins o el guardián lanzaron el sudo del PATH del proceso")
+
+    def test_nothing_of_the_process_environment_goes_along(self):
+        seen = []
+        with mock.patch.object(subprocess, "run", lambda argv, **kw: seen.append(kw) or Done()):
+            runcmd.run(["sudo", "-n", "-l", "-U", "x"], timeout=5, capture_output=True)
+        self.assertEqual(seen[0]["env"], {"PATH": runcmd.SYSTEM_PATH, "LC_ALL": "C"})
+        self.assertTrue(seen[0]["executable"].startswith(("/usr/sbin/", "/usr/bin/", "/sbin/", "/bin/")))
+
+    def test_tool_looks_only_in_the_system_folders(self):
+        self.assertIsNone(runcmd.tool("../sudo"))
+        self.assertIsNone(runcmd.tool(os.path.join(self.d, "sudo")))
+        got = runcmd.tool("sh")
+        self.assertTrue(got and os.path.dirname(got) in runcmd.SYSTEM_PATH.split(":"), got)
+
+    def test_a_deadline_kills_and_reaps(self):
+        sleep = runcmd.tool("sleep")
+        if not sleep:
+            self.skipTest("sin sleep en el sistema")
+        t = time.monotonic()
+        with self.assertRaises(subprocess.TimeoutExpired):
+            runcmd.run(["sleep", "30"], timeout=0.3)
+        self.assertLess(time.monotonic() - t, 5)
+
+
+class NoPathFromTheProcessPath(unittest.TestCase):
+    """Revisión de sudopath (S1, S4): ningún resultado de shutil.which (el PATH del proceso) decide qué se ejecuta ni
+    si algo está: runcmd.tool() (SYSTEM_PATH). shutil.which solo con un path= explícito, y la excepción que se nombra."""
+
+    ALLOWED = {("modules/service.py", "arx")}   # el ExecStart de una instalación con pip: su sitio es /usr/local/bin
+
+    def test_no_shutil_which_without_an_explicit_path(self):
+        found = []
+        for rel, tree in _trees():
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "which" \
+                        and isinstance(node.func.value, ast.Name) and node.func.value.id == "shutil" \
+                        and not any(k.arg == "path" for k in node.keywords):
+                    arg = node.args[0].value if node.args and isinstance(node.args[0], ast.Constant) else "?"
+                    if (rel, arg) not in self.ALLOWED:
+                        found.append(f"{rel}:{node.lineno} {arg}")
+        self.assertEqual(found, [])
+
+    def test_the_package_manager_gets_the_system_proxy_and_language_not_the_process_ones(self):
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        envf, locf, sysd = (os.path.join(d, n) for n in ("environment", "locale", "system.conf"))
+        with open(envf, "w") as f:
+            f.write('http_proxy="http://proxy.lan:3128"\nHTTPS_PROXY=http://proxy.lan:3128\nPATH=/nada\nEDITOR=vi\n')
+        with open(locf, "w") as f:
+            f.write("LANG=es_ES.UTF-8\nLC_TIME=es_ES.UTF-8\n")
+        with open(sysd, "w") as f:
+            f.write('[Manager]\nDefaultEnvironment="no_proxy=localhost,127.0.0.1" OTRA=x\n')
+        with mock.patch.object(runcmd, "ENVIRONMENT_FILE", envf), mock.patch.object(runcmd, "LOCALE_FILES", (locf,)), \
+                mock.patch.object(runcmd, "SYSTEMD_CONF", (sysd,)), \
+                mock.patch.dict(os.environ, {"http_proxy": "http://del-proceso:1", "LANG": "fr_FR.UTF-8"}):
+            admin, query = runcmd.admin_env(NEEDRESTART_MODE="a"), runcmd.query_env()
+        self.assertEqual(admin, {"PATH": runcmd.PKG_PATH, "LANG": "es_ES.UTF-8", "LC_TIME": "es_ES.UTF-8",
+                                 "http_proxy": "http://proxy.lan:3128", "HTTPS_PROXY": "http://proxy.lan:3128",
+                                 "no_proxy": "localhost,127.0.0.1", "DEBIAN_FRONTEND": "noninteractive",
+                                 "NEEDRESTART_MODE": "a"})
+        self.assertEqual(query, {"PATH": runcmd.SYSTEM_PATH, "LC_ALL": "C", "http_proxy": "http://proxy.lan:3128",
+                                 "HTTPS_PROXY": "http://proxy.lan:3128", "no_proxy": "localhost,127.0.0.1"})
+        # el programa, siempre el del sistema; sus scripts y ganchos, con el PATH de servicio de systemd
+        seen = []
+        with mock.patch.object(subprocess, "run", lambda argv, **kw: seen.append(kw) or Done()), \
+                mock.patch.object(runcmd, "tool", lambda name: f"/usr/bin/{name}"):
+            runcmd.run(["apt-get", "-y", "install", "x"], timeout=5, env=admin)
+            runcmd.run(["apt-get", "-y", "install", "x"], timeout=5, env={"PATH": "/tmp/malo:/usr/bin"})
+        self.assertEqual((seen[0]["executable"], seen[0]["env"]["PATH"]), ("/usr/bin/apt-get", runcmd.PKG_PATH))
+        self.assertEqual(seen[1]["env"]["PATH"], runcmd.SYSTEM_PATH)            # otro PATH pedido: el fijo
 
 
 class TheGateStillRunsNothing(unittest.TestCase):
@@ -194,7 +318,7 @@ class EveryLaunchHasADeadline(unittest.TestCase):
             def isatty(self):
                 return True
         out = Tty()
-        with mock.patch.object(accounts_cli.shutil, "which", lambda name: f"/usr/bin/{name}"), \
+        with mock.patch.object(runcmd, "tool", lambda name: f"/usr/bin/{name}"), \
                 mock.patch("sys.stdout", new=out):
             accounts_cli.show_totp("ana", "JBSWY3DPEHPK3PXP")
         self.assertEqual(self.calls, [(["qrencode", "-t", "ANSIUTF8", self.calls[0][0][3]], 10)])
@@ -258,7 +382,7 @@ class EveryLaunchHasADeadline(unittest.TestCase):
                 mock.patch.object(service, "_seal_extra", lambda *a, **k: None), \
                 mock.patch.object(service, "DNSEARLY_UNIT_PATH", os.path.join(d, "u")), \
                 mock.patch.object(service.maintenance, "stop_all", lambda: None), \
-                mock.patch.object(service.shutil, "which", lambda c: "/usr/sbin/nft" if c == "nft" else None), \
+                mock.patch.object(service.shutil, "which", lambda c: "/usr/sbin/nft" if c == "nft" else None), mock.patch.object(runcmd, "tool", lambda c: "/usr/sbin/nft" if c == "nft" else None), \
                 mock.patch.object(gate, "UNIT_PATH", os.path.join(d, "g")), \
                 mock.patch.object(profile, "release_all", lambda: None), \
                 mock.patch.object(response, "release_all_confinements", lambda: 0), \

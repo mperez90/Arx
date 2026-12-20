@@ -6,7 +6,6 @@ import ipaddress
 import json
 import os
 import re
-import shutil
 import socket
 import struct
 import subprocess
@@ -39,7 +38,7 @@ def _ufw_has_port_rule(port: int) -> bool:
 
 
 def _nft_available() -> bool:
-    return shutil.which("nft") is not None
+    return runcmd.tool("nft") is not None
 
 
 STRUCTURE_EVERY_S = 300  # la estructura de la tabla (sets, cadenas, reglas) se comprueba entera cada tanto
