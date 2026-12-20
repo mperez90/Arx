@@ -188,8 +188,16 @@ name, key, code = sys.argv[1:4]
 who = accounts.authorize("configure", "config set autonomy.decide_after_s", ask=lambda p: code,
                          ask_secret=lambda p: key, name=name)
 assert who == name, who
-subprocess.Popen(["bash", "-c", "systemctl stop arx-gate; sleep 4; systemctl start arx-gate"])
-time.sleep(1.5)                                   # el gate, parado: el anuncio no tiene respuesta
+real = accounts.announce
+
+
+def announce(*a, **k):   # entre escribir y anunciarlo, el gate se reinicia
+    subprocess.run(["systemctl", "stop", "arx-gate"], check=False)
+    subprocess.Popen(["bash", "-c", "sleep 4; systemctl start arx-gate"])
+    return real(*a, **k)
+
+
+accounts.announce = announce
 cfg = config.load_config()
 cfg.setdefault("autonomy", {})["decide_after_s"] = 77
 config.save_config(cfg)
@@ -238,6 +246,16 @@ for _ in $(seq 60); do
 done
 check "aviso crítico de «cambiado con el gate parado»" test "$seen" = 0
 
+echo "▸ el permiso de bajar consultado sin bajar, y un reinicio (Y3)"
+R=$(acct "$CURKEY" authorize-upgrade --to 0.1.1.1)
+check "el permiso, con la cuenta" grep -q "allowed going back to Arx" <<<"$R"
+arx authorize-upgrade --check upgrade --to 0.1.1.1 >/dev/null 2>&1   # lo que pregunta el gancho de dpkg; nadie baja
+systemctl restart arx-gate
+check "arx-gate vuelve" waitfor 30 systemctl is-active --quiet arx-gate
+check "el arranque no toma el disco: sigue sin avalar la autoprotección apagada" waitfor 20 attest_same False
+check "y lo dice («el Arx instalado es el mismo»)" waitfor 120 \
+    grep -q "the installed Arx is the same one" /var/lib/arx/incidents.jsonl
+
 echo "▸ el estado del gate borrado con el gate parado"
 gone_alerts() { grep -c "the gate's state disappeared while the gate was not running" /var/lib/arx/incidents.jsonl \
     2>/dev/null || true; }
@@ -247,7 +265,8 @@ rm -f /var/lib/arx/gate-auth.json
 systemctl start arx-gate
 sleep 3
 check "arx-gate vuelve a arrancar sin su estado" systemctl is-active --quiet arx-gate
-check "aviso crítico de «el estado del gate desapareció»" waitfor 90 test "$(gone_alerts)" -gt "$BEFORE_GONE"
+gone_more() { [ "$(gone_alerts)" -gt "$BEFORE_GONE" ]; }
+check "aviso crítico de «el estado del gate desapareció»" waitfor 90 gone_more
 check "sigue sin avalar la autoprotección apagada en el disco" attest_same False
 if [ "$KERNEL" = 1 ]; then
     check "sigue con la autoprotección en el núcleo" waitfor 20 gate_q "r.get('loaded')"
@@ -268,15 +287,6 @@ check "la marca no decide nada: el estado es «$GONE»" waitfor 30 gate_state "$
 check "y sigue sin avalar la autoprotección apagada en el disco" attest_same False
 rm -f /var/lib/arx/.gate-first
 
-echo "▸ el permiso de bajar consultado sin bajar, y un reinicio (Y3)"
-R=$(acct "$CURKEY" authorize-upgrade --to 0.1.1.1)
-check "el permiso, con la cuenta" grep -q "allowed going back to Arx" <<<"$R"
-arx authorize-upgrade --check upgrade --to 0.1.1.1 >/dev/null 2>&1   # lo que pregunta el gancho de dpkg; nadie baja
-systemctl restart arx-gate
-check "arx-gate vuelve" waitfor 30 systemctl is-active --quiet arx-gate
-check "el arranque no toma el disco: sigue sin avalar la autoprotección apagada" waitfor 20 attest_same False
-check "y lo dice («el Arx instalado es el mismo»)" waitfor 120 \
-    grep -q "the installed Arx is the same one" /var/lib/arx/incidents.jsonl
 remove_arx
 echo "migrate-upgrade ($KIND): $PASS bien, $FAIL mal"
 [ "$FAIL" = 0 ]
