@@ -46,6 +46,13 @@ OLD_SETS = ("seen_out4", "seen_out6")    # los de 0.1.0rc2 (solo destino, una ho
 WAKE_GAP_S = 5.0          # como mucho un despertar cada 5 s (y solo del barrido ligero: guard.LIGHT_WAKES)
 
 _state = {"mode": "off", "events": 0, "error": None, "last": None}
+# M7 (revisión de la pista de respuesta): desde cuándo registra la regla solo el SYN (antes de eso, lo anotado pudo ser
+# la retransmisión de una conexión entrante). None: no se sabe; 0.0: la regla ya estaba al arrancar sin otra noticia
+_syn = {"since": None}
+
+
+def syn_since() -> float | None:
+    return _syn["since"]
 _stop = threading.Event()
 NFULA_UID = 11
 COPY_RANGE = 64          # cabeceras IP y TCP: dirección y puerto, nunca contenido (es el SYN)
@@ -179,7 +186,8 @@ def save_memory(now: float | None = None) -> bool:
         first = {str(u): [[d, p, round(h[0], 1), round(h[1], 1)] for (d, p), h in list(per.items())[-SAVE_FIRST:]
                           if now - h[1] < FIRST_KEEP_S]
                  for u, per in list(_first.items())[-SAVE_UIDS:]}
-    ok = config.write_json(_memory_path(), {"v": 1, "at": now, "recent": recent, "first": first}, soft=True)
+    ok = config.write_json(_memory_path(), {"v": 1, "at": now, "recent": recent, "first": first,
+                                            **({"syn_since": _syn["since"]} if _syn["since"] else {})}, soft=True)
     return ok is not False
 
 
@@ -199,6 +207,12 @@ def load_memory(now: float | None = None) -> int:
     if not isinstance(data, dict):
         return 0
     n = 0
+    try:
+        since = float(data.get("syn_since") or 0)
+    except (TypeError, ValueError):
+        since = 0.0
+    if 0 < since <= now + 60:
+        _syn["since"] = since if not _syn["since"] else min(since, _syn["since"])
     with _recent_lock:
         for u, rows in (data.get("first") or {}).items() if isinstance(data.get("first"), dict) else ():
             if not str(u).isdigit() or not isinstance(rows, list):
@@ -514,9 +528,14 @@ def ssh_lateral(learning: bool, known_out=(), known_lateral=(), now: float | Non
 
 def destinations(uid: int, since: float) -> list[tuple[str, int]]:
     """Los destinos (dirección, puerto) a los que habló la cuenta `uid` desde `since`."""
+    return [(h, p) for h, p, _t in destinations_at(uid, since)]
+
+
+def destinations_at(uid: int, since: float) -> list[tuple[str, int, float]]:
+    """Lo mismo, con la última vez de cada uno."""
     cut = max(since, time.time() - KEEP_S)
     with _recent_lock:
-        return [k for k, t in (_recent.get(uid) or {}).items() if t >= cut]
+        return [(k[0], k[1], t) for k, t in (_recent.get(uid) or {}).items() if t >= cut]
 
 
 def seed_from_kernel(listing: dict | None = None, now: float | None = None) -> int:
@@ -632,15 +651,21 @@ def install() -> bool:
     except (OSError, subprocess.TimeoutExpired):
         return False
     text = rules_text(present)
+    adds_syn = SYN_ONLY in text
+    if not adds_syn and _syn["since"] is None:
+        _syn["since"] = 0.0   # la regla con el SYN ya estaba
     if not text:
         return True
 
     def run():
         return runcmd.run(["nft", "-f", "-"], input=text, capture_output=True, text=True, timeout=15)
     try:
-        return response.own_change(run).returncode == 0
+        ok = response.own_change(run).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         return False
+    if ok and adds_syn and not _syn["since"]:
+        _syn["since"] = time.time()   # desde ahora, lo anotado es el SYN de una conexión que abre este host
+    return ok
 
 
 # Revisión 0.1.2, 04-A2: un error que se repite esperaba 0,5 s y volvía a intentar con el mismo socket, para siempre.

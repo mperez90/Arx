@@ -1761,6 +1761,7 @@ def _slow_prune(slow: dict, now: float) -> dict:
                 s.pop("k")
         if s.get("ok") and now - float(s["ok"]) > SLOW_WINDOW_S:
             s.pop("ok")
+            s.pop("oku", None)
         if s["h"] or s.get("ok"):
             out[ip] = s
     if len(out) > SLOW_MAX_IPS:
@@ -1772,12 +1773,18 @@ def _slow_prune(slow: dict, now: float) -> dict:
     return out
 
 
+SLOW_PORTS_MAX = 8   # M7: los últimos puertos de origen de cada dirección (lo que la caza reconoce como respuesta)
+
+
 def _slow_note(slow: dict, ip: str, user: str, invalid: bool, now: float, new_conn: bool,
-               key_port: str | None = None) -> None:
+               key_port: str | None = None, src_port: str | None = None) -> None:
     """Una credencial rechazada más desde `ip` (y una conexión más si `new_conn`). `key_port`: era una llave rechazada
     de esa conexión; si acaba entrando, se descuenta."""
     s = slow.setdefault(ip, {"t": now, "h": {}, "users": {}, "invalid": {}})
     s["t"], s["new"], s["touched"] = now, True, True
+    if src_port is not None and str(src_port).isdigit():
+        sp = [p for p in (s.get("sp") or []) if p != int(src_port)] + [int(src_port)]
+        s["sp"] = sp[-SLOW_PORTS_MAX:]
     hour = _slow_hour(now)
     cell = s.setdefault("h", {}).setdefault(hour, [0, 0])
     cell[0] += 1
@@ -1855,8 +1862,17 @@ def _slow_finding(ip: str, s: dict, reasons: list[str], now: float) -> dict:
                   "is yours: arx unblock {ip}", ip=ip)
         + (tr(" · someone logged in from this address in the last 24 h") if known else ""),
         "target": {"ip": ip, "user": user, "slow": True, "fails": fails, "conns": conns, "hours": int(span),
-                   "invalid_users": sorted(s.get("invalid") or {})[:8], **({"known": True} if known else {})},
+                   "users": sorted(users)[:SLOW_NAMES_MAX], "invalid_users": sorted(s.get("invalid") or {})[:8],
+                   **_known_of(s)},
     }
+
+
+def _known_of(s: dict | None) -> dict:
+    """A1: si desde esa dirección se entró en 24 h (con llave, o un acceso que la base sellada conoce) y con qué
+    cuentas entró con llave."""
+    if not isinstance(s, dict) or not s.get("ok"):
+        return {}
+    return {"known": True, **({"key_users": list(s["oku"])} if s.get("oku") else {})}
 
 
 # ── H21: fuerza bruta repartida por debajo del umbral ────────────────────────────
@@ -1866,17 +1882,30 @@ def _slow_finding(ip: str, s: dict, reasons: list[str], now: float) -> dict:
 # tras una conexión TCP completa: no se falsifican): con al menos CAMPAIGN_MIN_IPS direcciones por debajo de todos los
 # umbrales y nombres de cuenta que prueban a la vez al menos CAMPAIGN_SHARED_IPS de ellas, es una campaña. Se avisa una
 # vez al día (cuántas direcciones, qué cuentas prueban a la vez y desde qué redes), y mientras dure baja el umbral por
-# dirección, solo con criterio verificado: una dirección que ya sumó CAMPAIGN_IP_FAILS credenciales rechazadas Y se
-# comporta como la campaña (probó un nombre de la campaña que aquí no existe, o dos de sus nombres) se bloquea como un
-# origen lento. Quien probó una vez su propia cuenta no lo hace; quien entró desde ahí con llave o la base sellada
-# conoce, tampoco (response.protected_reason). Sus redes, si llegan a tres direcciones bloqueadas, caen enteras por
-# la regla de siempre (response._net_offender).
+# dirección, solo con criterio verificado: una dirección que ya sumó CAMPAIGN_IP_FAILS credenciales rechazadas, probó
+# al menos un nombre que aquí no existe Y se comporta como la campaña (un nombre de la campaña que no existe, o dos de
+# sus nombres) se bloquea como un origen lento. Quien falla con su propia cuenta, o con cuentas que existen, no; quien
+# entró desde ahí con llave o la base sellada conoce, tampoco (response.known_origin_rule). Sus redes, si llegan a tres
+# direcciones bloqueadas, caen enteras por la regla de siempre (response._net_offender). Lo que sale de un fichero de
+# syslog (sin journald) se bloquea igual, pero no como verificado (M3).
 CAMPAIGN_MIN_IPS = 20
 CAMPAIGN_SHARED_IPS = 5
 CAMPAIGN_IP_FAILS = 3
 CAMPAIGN_EVERY_S = 60.0     # el conjunto se recalcula como mucho cada minuto (con 4.096 direcciones, unos ms)
 CAMPAIGN_NAMES_SHOWN = 6
 _campaign: dict = {"at": float("-inf"), "state": None}
+
+
+def source_ports(ips) -> dict[str, set[int]]:
+    """M7: los puertos de origen con los que cada una de estas direcciones habló con sshd en las últimas 24 h."""
+    slow = _win_read("auth_slow", {}) or {}
+    out: dict[str, set[int]] = {}
+    for ip in ips:
+        s = slow.get(ip) if isinstance(slow, dict) else None
+        ports = {p for p in (s.get("sp") or []) if isinstance(p, int)} if isinstance(s, dict) else set()
+        if ports:
+            out[ip] = ports
+    return out
 
 
 def _campaign_state(slow: dict, win: dict, own: set, now: float) -> dict | None:
@@ -1907,11 +1936,12 @@ def _campaign_state(slow: dict, win: dict, own: set, now: float) -> dict | None:
 
 
 def _campaign_member(s: dict, common: set) -> bool:
-    """¿Esta dirección se comporta como la campaña, con prueba suficiente para bloquearla?"""
+    """¿Esta dirección se comporta como la campaña, con prueba suficiente para bloquearla? Siempre con al menos un nombre
+    de cuenta que aquí no existe (B5: quien administra y falla con root y luego con ubuntu no es la campaña)."""
     fails, _conns, _span = _slow_totals(s)
-    if fails < CAMPAIGN_IP_FAILS or s.get("ok"):
-        return False
     invalid = set(s.get("invalid") or {})
+    if fails < CAMPAIGN_IP_FAILS or s.get("ok") or not invalid:
+        return False
     tried = set(s.get("users") or {}) | invalid
     return bool(invalid & common) or len(tried & common) >= 2
 
@@ -1938,9 +1968,8 @@ def campaign_findings(slow: dict, win: dict, batch_ips: list, now: float, own: s
                          nets=tr("; networks with most addresses: {nets}",
                                  nets=", ".join(f"{n} ({st['nets'][n]})" for n in top)) if top else ""),
             "why": tr("one campaign spread over many addresses so that none reaches the threshold; Arx blocks each "
-                      "address that has already failed {k} times and behaves like the campaign, and the networks with "
-                      "three of them blocked · with SSH keys only, a campaign like this cannot work:  arx proposals",
-                      k=CAMPAIGN_IP_FAILS),
+                      "address that keeps failing like the campaign, and the networks it comes from · with SSH keys "
+                      "only, a campaign like this cannot work:  arx proposals"),
             "target": {"ips": st["ips"], "fails": st["fails"], "users": shown, "nets": top},
             "fp_key": f"ssh_campaign|{day}",
         })
@@ -2288,6 +2317,9 @@ def _compact(e: dict) -> dict:
     return {k: e[k] for k in _ENTRY_FIELDS if k in e}
 
 
+_journal_verified = [True]   # ¿lo último que se leyó del journal venía filtrado por el _EXE de sshd?
+
+
 def _sshd_entries_from(entries: list[dict], stamped: bool = False) -> list:
     """Lo de `_sshd_entries` con las entradas ya leídas (las del seguidor llegan así)."""
     exes = sshd_exes_filter()
@@ -2309,6 +2341,7 @@ def _sshd_entries_from(entries: list[dict], stamped: bool = False) -> list:
             continue  # nunca como línea de sshd
         if exes is not None and exe not in exes:
             continue
+        _journal_verified[0] = exes is not None   # M3: solo con el emisor fijado por su _EXE es sshd de verdad
         if msg.startswith("Accepted ") and str(e.get("_UID")) == "0" \
                 and _SSH_UNIT_RE.match(str(e.get("_SYSTEMD_UNIT") or "")):
             _VOUCHED[msg] = None
@@ -2650,6 +2683,8 @@ def read_auth_log(now: float | None = None) -> list[dict]:
         return [vanished] if vanished else []
     else:  # sin journald: el mensaje de sshd de cada línea, tras su etiqueta
         lines = [m for m in (_file_sshd_message(line) for line in lines) if m is not None]
+    # M3: verificado solo lo que el journal atribuye a sshd por su _EXE; lo del fichero lo puede escribir cualquiera
+    verified = journal is not None and _journal_verified[0]
     now = now if now is not None else time.time()
     events: list[dict] = [vanished] if vanished else []
     if tampered:
@@ -2677,9 +2712,13 @@ def read_auth_log(now: float | None = None) -> list[dict]:
             # primer día). Una contraseña aceptada desde un origen que la base no conoce no basta: el atacante que entra
             # una vez con una contraseña débil (el bot del señuelo) no se gana con eso que su fuerza bruta lenta desde
             # ahí quede en aviso (revisión de seguridad de 0.1.1.1)
-            if f"{ok.group(1)}@{ok.group(2)}" in _baseline_logins() or access.get("method") == "publickey":
+            # M3 (revisión de la pista de respuesta): nunca desde un fichero de syslog: cualquier cuenta escribe en él
+            # un «Accepted publickey … from <su IP>» con `logger`
+            if verified and (f"{ok.group(1)}@{ok.group(2)}" in _baseline_logins() or access.get("method") == "publickey"):
                 s_ok = slow.setdefault(ok.group(2), {"t": now, "h": {}, "users": {}, "invalid": {}})
                 s_ok["ok"], s_ok["t"], s_ok["touched"] = now, now, True
+                if access.get("method") == "publickey":   # A1: la cuenta que ese origen usa de verdad
+                    s_ok["oku"] = sorted({*(s_ok.get("oku") or []), str(ok.group(1))[:SLOW_NAME_LEN]})[:4]
             # Las llaves que esa misma conexión probó y sshd rechazó antes de aceptar una (un agente con varias llaves,
             # LogLevel VERBOSE) no son intentos: se descuentan de las dos memorias (revisión de 0.1.1.1: con cuatro
             # llaves, tres entradas en diez minutos bloqueaban al propio administrador)
@@ -2731,7 +2770,8 @@ def read_auth_log(now: float | None = None) -> list[dict]:
                 e["key_at"] = now   # una llave de una cuenta que existe: puede ser el administrador a punto de entrar
         else:
             e.pop("key_at", None)
-        _slow_note(slow, ip, user, bool(_INVALID_USER_RE.search(line)), now, new_conn, port if keyfail else None)
+        _slow_note(slow, ip, user, bool(_INVALID_USER_RE.search(line)), now, new_conn, port if keyfail else None,
+                   src_port=port)
     fired = []
     own = None
     for ip, e in win.items():   # los fallos de la ventana: los de antes y los que llegan justo después (retardo de sshd)
@@ -2764,9 +2804,11 @@ def read_auth_log(now: float | None = None) -> list[dict]:
                 "fp_key": f"auth_bruteforce|{e['fails']} fallos de autenticación desde {ip} "
                           f"(usuario más probado: {user})",
                 "why": tr("brute force against the remote access service"),
-                # 02-H3: lo contado es la prueba. H3: si desde ahí alguien entró con llave en 24 h, se dice (no se corta)
+                # 02-H3: lo contado es la prueba; A1: qué cuentas probó, cuáles no existen, y si desde ahí se entra
                 "target": {"ip": ip, "user": user, "fails": e["fails"],
-                           **({"known": True} if (slow.get(ip) or {}).get("ok") else {})},
+                           "users": sorted(e["users"])[:SLOW_NAMES_MAX],
+                           "invalid_users": sorted((slow.get(ip) or {}).get("invalid") or {})[:SLOW_NAMES_MAX],
+                           **_known_of(slow.get(ip))},
             })
     # B105: lo lento. Solo las IP de las que llegó algo en este lote, y como mucho una vez por hora cada una; la
     # ráfaga de arriba, si la hubo, ya se avisó y se bloqueó (el mismo origen con la huella de la ráfaga)
@@ -2793,6 +2835,16 @@ def read_auth_log(now: float | None = None) -> list[dict]:
     if batch_ips:   # H21: la campaña repartida entre muchas direcciones, cada una por debajo de su umbral
         own = own if own is not None else _own_addresses()
         fired += campaign_findings(slow, win, batch_ips, now, own)
+    for f in events + fired:   # C1/M3: lo automático por volumen, y de qué fuente viene
+        t = f.get("target") if isinstance(f.get("target"), dict) else None
+        if t is not None and f.get("kind") in ("auth_bruteforce", "credential_guessed") and t.get("ip"):
+            t["volume"] = True
+            if f.get("kind") == "credential_guessed":
+                t.setdefault("users", sorted(((win.get(t["ip"]) or {}).get("users") or {}))[:SLOW_NAMES_MAX])
+            if not verified:
+                t["log_file"] = True
+                t.pop("known", None)
+                t.pop("key_users", None)
     _win_write("auth", win, force=bool(fired))
     if slow_changed or any(s.get("touched") for s in slow.values()):
         for s in slow.values():

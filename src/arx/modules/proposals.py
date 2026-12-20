@@ -135,6 +135,11 @@ def _ssh_proposals() -> list[dict]:
 #   · una ruta típica de malware: las zonas que cualquiera escribe (/tmp, /var/tmp, /dev/shm, /run/user…), un nombre o
 #     un directorio oculto, un directorio que cualquiera puede escribir; o una ruta que ya no existe.
 _NEVER_NORMALIZE = ("login_users", "login_known", "uid0_account", "suid_new", "integrity", "intel_ip")
+# M8 (revisión de la pista de respuesta): los conjuntos de COMPORTAMIENTO (qué cuenta hace barridos de salida, SSH hacia
+# otras máquinas, túneles, balizas, DNS por túnel…): «aceptar como normal: www-data» haciendo barridos no se propone
+_BEHAVIOR_SETS = ("outbound_sweepers", "ssh_out", "ssh_lateral", "ssh_tunnels", "beacons", "dns_tunnel", "doh_clients",
+                  "imds_access", "container_escape", "ctr_runtime_socket", "web_script_modified", "webshell_invoked",
+                  "root_unexplained", "remote_agents", "cpu_heavy", "bulk_writers")
 _MALWARE_PLACES = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/", "/run/shm/", "/run/lock/", "/var/crash/",
                    "/dev/mqueue/", "/var/lib/php/sessions/")
 _USER_UNIT_RE = re.compile(r"^user(?:-runtime-dir)?@(\d+)\.service$")
@@ -148,8 +153,9 @@ def _item_path(e: dict) -> str | None:
 
 
 def _malware_place(path: str) -> bool:
-    """¿Una ruta típica de malware? Las zonas que cualquiera escribe, un componente oculto o un directorio que cualquiera
-    puede escribir (sin el bit pegajoso, que es lo de /tmp, ya en la lista)."""
+    """¿Una ruta típica de malware? Las zonas que cualquiera escribe, un componente oculto, o un directorio que puede
+    escribir alguien que no es root (M8): el de una cuenta (/home/bob/bin), una raíz web (/var/www/…/uploads de
+    www-data), el de un servicio, uno con escritura para un grupo que no es root o para todos sin el bit pegajoso."""
     if path.startswith(_MALWARE_PLACES):
         return True
     parts = [p for p in path.split("/") if p]
@@ -162,7 +168,7 @@ def _malware_place(path: str) -> bool:
             st = os.stat(cur)   # el directorio de verdad: un enlace (/bin → usr/bin) siempre dice 0777
         except OSError:
             return False
-        if st.st_mode & 0o002 and not st.st_mode & 0o1000:
+        if st.st_uid != 0 or (st.st_mode & 0o020 and st.st_gid != 0) or (st.st_mode & 0o002 and not st.st_mode & 0o1000):
             return True
     return False
 
@@ -252,6 +258,8 @@ def not_normal_reason(fp: str, e: dict, ctx: dict) -> str | None:
     """Por qué este hallazgo no se propone como normal (None: se puede proponer)."""
     if e.get("kind") in _NEVER_NORMALIZE:
         return tr("who logs in or what gives root is never made normal by repetition")
+    if e.get("set") in _BEHAVIOR_SETS or e.get("kind") in _BEHAVIOR_SETS:
+        return tr("what an account or a program does (scans, tunnels, connections) is never made normal by repetition")
     if _SEV_RANK.get(e.get("sev"), 0) >= _SEV_RANK["high"] or fp in ctx["grave"]:
         return tr("it arrived with high severity")
     if e.get("incident") or fp in ctx["story"]:
@@ -279,8 +287,9 @@ def _repeat_proposals(now: datetime | None = None) -> list[dict]:
     cutoff = now - timedelta(days=MIN_DAYS)
     cand = []
     for fp, e in response.load_findings().items():
-        if not isinstance(e, dict) or not e.get("set") or e.get("kind") in _NEVER_NORMALIZE:
-            continue  # quién entra o qué da root no se normaliza porque lleve días ahí
+        if not isinstance(e, dict) or not e.get("set") or e.get("kind") in _NEVER_NORMALIZE \
+                or e.get("set") in _BEHAVIOR_SETS:
+            continue  # quién entra, qué da root o qué hace una cuenta no se normaliza porque lleve días ahí
         try:
             first = datetime.fromisoformat(str(e.get("first_seen")))
         except ValueError:
@@ -299,6 +308,19 @@ def _repeat_proposals(now: datetime | None = None) -> list[dict]:
                     "why": tr("seen on {days} different days since {v}, with nobody reviewing it",
                               days=int(e.get("days") or 0), v=str(e.get('first_seen'))[:10])})
     return out
+
+
+def _not_proposed(pid: str) -> str | None:
+    """Por qué `arx proposals apply <pid>` no acepta esto como normal (None: está propuesto ahora)."""
+    if pid in {p["id"] for p in _repeat_proposals()}:
+        return None
+    st = response.load_findings()
+    e = st.get(pid)
+    if isinstance(e, dict):
+        why = not_normal_reason(pid, e, _incident_context()) if e.get("set") else None
+        return tr("not applied: {pid} is not proposed as normal ({why}); if you are sure:  arx accept {pid}",
+                  pid=printable(pid), why=why or tr("not seen on enough different days yet"))
+    return tr("no proposal with id {pid}", pid=printable(pid))
 
 
 def all_proposals(now: datetime | None = None) -> list[dict]:
@@ -478,6 +500,8 @@ def run(action: str = "list", pid: str | None = None) -> int:
         msg = revert_ssh(str(pid))
     elif pid in _SSH_FIXES:
         msg = apply_ssh(str(pid))
+    elif (refused := _not_proposed(str(pid))):
+        msg = refused   # B1: solo lo propuesto ahora (una lista o un botón de antes no mete nada en la base)
     else:
         msg = response.accept(str(pid), by=who) or tr("no proposal with id {pid}", pid=printable(pid))
     print(msg)

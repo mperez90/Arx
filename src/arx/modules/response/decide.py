@@ -94,14 +94,15 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
     """Decide y registra la respuesta a un hallazgo (ver `_handle`)."""
     now = now or _base._now()
     prev = _decision_now()
-    _decision.now = now
+    prev_blocks, prev_read = getattr(_decision, "blocks", None), getattr(_decision, "blocks_read", False)
+    _decision.now, _decision.blocks, _decision.blocks_read = now, [], False   # M2: una lectura de los bloqueos por decisión
     try:
         if config.holds("state"):   # quien llama ya tiene el estado: tomar la franja después rompería el orden
             return _handle(finding, enforce, authorized, cfg, now)
         with _reserve_fp(policy.fingerprint(finding)):
             return _handle(finding, enforce, authorized, cfg, now)
     finally:
-        _decision.now = prev
+        _decision.now, _decision.blocks, _decision.blocks_read = prev, prev_blocks, prev_read
 
 
 def _handle(finding: dict, enforce: bool = False, authorized: bool = False,

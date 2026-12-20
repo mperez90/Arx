@@ -22,7 +22,7 @@ import signal
 import threading
 import time
 
-from arx import config, redact
+from arx import config, kinds, redact
 from arx.ai import GUESTS_RULE, autonomy, corpus, decisions, dossier, fingerprint, tools, usage
 from arx.ai import privacy as priv
 from arx.ai import verdict as ver
@@ -128,14 +128,19 @@ def actionable(kind: str | None) -> bool:
     return bool(ver.KIND_ACTIONS.get(str(kind or "")))
 
 
+_RECORD_ONLY = kinds.tagged("record_only")
+
+
 def worth_judging(members) -> bool:
-    """H15: lo leve solo va al modelo si alguno de sus miembros tiene una acción posible (la historia de una IP que
-    además ataca con algo bloqueable, por ejemplo) o algo que la capa determinista hizo y se podría soltar. Lo que ni se
-    puede cambiar ni aporta no gasta el presupuesto de lo leve, que se agotaba a diario."""
+    """H15/B4: lo leve deja de ir al modelo solo si TODOS sus miembros son de lo que solo se registra para la historia de
+    una dirección (web_attack, web_scan), sin acción posible y sin nada que la capa determinista hiciera y se pudiera
+    soltar: el modelo ni puede cambiarlo ni aporta, y agotaba cada día el presupuesto de lo leve. Lo demás leve sigue
+    yendo (también para «preguntarte»)."""
     for m in members or ():
         if not (isinstance(m, (list, tuple)) and len(m) == 2 and isinstance(m[0], dict)):
-            continue
-        if actionable(m[0].get("kind")) or (isinstance(m[1], dict) and m[1].get("revert")):
+            return True
+        kind = str(m[0].get("kind") or "")
+        if kind not in _RECORD_ONLY or actionable(kind) or (isinstance(m[1], dict) and m[1].get("revert")):
             return True
     return False
 
@@ -265,7 +270,7 @@ def _context(lead: dict, outcome: dict, base: dict | None, cfg: dict) -> dict:
     if rev:
         ctx["reverted"] = rev.get("at")
     try:
-        ctx["protected"] = response.protected_reason(lead, cfg)
+        ctx["protected"] = response.protected_reason({**lead, "decided": True}, cfg)
     except Exception:  # noqa: BLE001
         ctx["protected"] = None
     unit = t.get("unit")
@@ -584,7 +589,7 @@ def refusal(action: str, finding: dict, cfg: dict | None) -> str | None:
     if action == "restore" and kind not in RESTORE_KINDS:
         return tr("that action does not exist for this kind of finding")
     if action in autonomy.HARDENING:
-        reason = response.protected_reason(finding, cfg)
+        reason = response.protected_reason({**finding, "decided": True}, cfg)
         if reason:
             return tr("protected: {why}", why=reason)
     return None

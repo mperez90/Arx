@@ -198,6 +198,9 @@ def findings_batch():
 
 
 _KEEP_FLAGS = ("blocked_before", "human_cleared", "incident")
+_pending_marks: dict[str, str] = {}   # huella → marca de incidente que aún no está en disco (B2)
+_marks_lock = threading.Lock()
+MARKS_MAX = 4096
 
 
 def mark_incident(fps, why: str) -> int:
@@ -207,20 +210,34 @@ def mark_incident(fps, why: str) -> int:
     wanted = {str(fp) for fp in fps or () if fp}
     if not wanted:
         return 0
+    with _marks_lock:   # B2: lo que está en el lote de OTRO hilo, cuando ese lote se vuelque
+        for fp in wanted:
+            _pending_marks.pop(fp, None)
+            _pending_marks[fp] = why
+        while len(_pending_marks) > MARKS_MAX:
+            _pending_marks.pop(next(iter(_pending_marks)))
     batch = _batch_state()
     for fp in wanted & set(batch["entries"]):   # lo de este barrido que aún no está en disco
         e, existed = batch["entries"][fp]
         batch["entries"][fp] = ({**e, "incident": why}, existed)
     with config.locked():
         st = _read_findings()
+        on_disk = [fp for fp in wanted if isinstance(st.get(fp), dict) and st[fp].get("incident") == why]
         hit = [fp for fp in wanted if isinstance(st.get(fp), dict) and st[fp].get("incident") != why]
         if not hit:
+            with _marks_lock:
+                for fp in on_disk:
+                    _pending_marks.pop(fp, None)
             return 0
         st = dict(st)
         for fp in hit:
             st[fp] = {**st[fp], "incident": why}   # una copia: la entrada de la caché no se toca
         _merge_pending(st)
         _save_findings(st)
+    with _marks_lock:   # lo que ya está en disco con su marca no espera a ningún lote
+        for fp in hit:
+            if _pending_marks.get(fp) == why:
+                _pending_marks.pop(fp, None)
     return len(hit)
 
 
@@ -236,6 +253,10 @@ def _flush_batch(entries: dict) -> None:
                 for k in _KEEP_FLAGS:
                     if now.get(k) and not e.get(k):
                         e[k] = now[k]
+            if _pending_marks:
+                with _marks_lock:
+                    if (mark := _pending_marks.pop(fp, None)) and not e.get("incident"):
+                        e["incident"] = mark
             cur[fp] = e
         _merge_pending(cur)
         _save_findings(cur)

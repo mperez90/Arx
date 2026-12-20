@@ -95,6 +95,11 @@ def classify(finding: dict, tx_wait_over: bool = False) -> dict:
         return {"tier": 0, "action": tr("log and alert: the kernel did not confirm that address talked to this "
                                         "server, so it is not blocked"), "reversible": True,
                 "why": tr("the address comes from a log line the client can influence")}
+    if kind == "credential_guessed":
+        rule, why = known_origin_rule(finding)
+        if rule == "tier2":
+            return {"tier": 2, "action": tr("block the origin, if you confirm"), "reversible": True,
+                    "why": why}
     if kind == "ransomware" and not (finding.get("target") or {}).get("stopped"):
         t = finding.get("target") or {}
         base = protected_daemon(t.get("exe"), t.get("pid"))
@@ -510,8 +515,74 @@ def _link_local(ip: str) -> bool:
     return a.is_link_local or str(a) in imds.ADDRS4 or str(a) in imds.ADDRS6
 
 
+def _compromised_accounts() -> set[str]:
+    """Las cuentas que ya no dan crédito a su origen: bloqueadas por Arx, contenidas por una intrusión o con una
+    historia de ataque registrada."""
+    out: set[str] = set()
+    try:
+        from arx.modules import intrusion
+        out |= {u for u in intrusion._locked_accounts() if u}
+        for user, actor in (intrusion.load().get("actors") or {}).items():
+            if isinstance(actor, dict) and (actor.get("contained_at") or actor.get("story_recorded")
+                                            or actor.get("history")):
+                out.add(str(user))
+    except Exception as _err:  # noqa: BLE001 - sin saberlo, ninguna cuenta da crédito de más: nadie queda eximido
+        vitals.swallowed("response._compromised_accounts", _err)
+        return {"*"}
+    return out
+
+
+def known_origin_rule(finding: dict, decided: bool = False) -> tuple[str | None, str | None]:
+    """H3/A1 (revisión de la pista de respuesta): qué hace Arx con un hallazgo AUTOMÁTICO por volumen (lo marca el
+    sensor de sshd con `volume`, desde el journal verificado) que viene de una dirección por la que alguien entra de
+    verdad: el par `cuenta@IP` de la base sellada, o la cuenta que entró con llave desde ahí en las últimas 24 h.
+
+      · ("exempt", motivo): fuerza bruta contra esas mismas cuentas y ninguna inexistente (un script con una contraseña
+        vieja, alguien que se equivoca): se avisa y no se corta;
+      · ("short", None): desde ahí, cuentas ajenas o inexistentes: es otra persona detrás de la misma IP (una CGNAT,
+        una VPN): bloqueo /32 corto, sin escalera ni red, con el aviso de que es un origen conocido;
+      · ("tier2", motivo): una contraseña adivinada en la cuenta del par y con los fallos contra ella: decide una persona;
+      · (None, None): lo de siempre.
+
+    Nunca para lo que decide una persona o la IA (`decided`, `by_operator`, `ai_block|`), el origen de una intrusión
+    (`origin_of`), lo que sale de un fichero de syslog o lo que no lleva la marca del sensor. El crédito de una cuenta se
+    pierde si está contenida o en una historia de ataque."""
+    t = finding.get("target") if isinstance(finding.get("target"), dict) else {}
+    kind = finding.get("kind")
+    if decided or kind not in ("auth_bruteforce", "credential_guessed") or not t.get("volume") or t.get("log_file") \
+            or finding.get("origin_of") or finding.get("by_operator") \
+            or str(finding.get("fp_key") or "").startswith("ai_block|") or not t.get("ip"):
+        return None, None
+    ip = selfnet.canon(t["ip"]) or str(t["ip"])
+    pairs = netmem._baseline_pairs().get(ip) or set()
+    keyed = set(t.get("key_users") or []) if kind == "auth_bruteforce" and t.get("known") else set()
+    if not (pairs or keyed):
+        return None, None
+    bad = _compromised_accounts()
+    if "*" in bad:
+        return None, None
+    pairs, keyed = pairs - bad, keyed - bad
+    tried = {str(u) for u in (t.get("users") or ([t["user"]] if t.get("user") else []))}
+    if kind == "credential_guessed":
+        user = str(t.get("user") or "")
+        if user in pairs and tried <= {user}:
+            return "tier2", tr("{user} logged in from a place the sealed baseline knows for it, after failing on that "
+                               "same account: it may be its owner mistyping, or its password guessed", user=user)
+        return None, None
+    accounts = pairs | keyed
+    if not accounts:
+        return "short", None   # el crédito se perdió (cuenta contenida o en una historia): bloqueo corto
+    if tried and tried <= accounts and not t.get("invalid_users"):
+        return "exempt", tr("someone this server knows logs in from that IP with these same accounts: usually a "
+                            "stale password in a script or a mistyped one; alert, check that machine")
+    return "short", None
+
+
 def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:
-    """Por qué este objetivo NO admite acción automática (None = sí la admite)."""
+    """Por qué este objetivo NO admite acción automática (None = sí la admite). Un hallazgo con `decided` lo pidió una
+    persona o la IA (Tier 2, una propuesta autorizada, la acción del operador): las salvaguardas de siempre, sin las de
+    lo automático por volumen (known_origin_rule). Lo que fabrican `arx block`, un botón, la IA o una intrusión ya lleva
+    su marca (`by_operator`, `ai_block|`, `origin_of`)."""
     cfg = cfg if cfg is not None else config.load_config()
     kind, target = finding.get("kind"), finding.get("target") or {}
     oob = _out_of_bounds(cfg)
@@ -555,18 +626,11 @@ def protected_reason(finding: dict, cfg: dict | None = None) -> str | None:
             if netmem._legit_source(ip):
                 return tr("an address this host trusts (its own networks, sessions or learned logins): a vaccine "
                           "never blocks it")
-        if kind == "auth_bruteforce" and target.get("slow") and (target.get("known") or ip in netmem._baseline_origins()):
-            # B105: la fuerza bruta lenta desde una dirección por la que alguien entra de verdad es, casi siempre, un
-            # programa suyo con una contraseña vieja (o su equipo tomado): se avisa, no se le cierra la puerta sola
-            return tr("someone this server knows logs in from that IP: a slow stream of failures there is usually a "
-                      "stale password in a script, or their machine compromised; alert only, check that machine")
-        if kind in ("auth_bruteforce", "credential_guessed") and (target.get("known") or ip in netmem._baseline_origins()):
-            # H3 (campo de rc3): con el bloqueo /32 fuera del freno, nada frena ya el corte de un origen verificado; y el
-            # origen de un acceso que la base sellada aprendió (o que entró con llave en las últimas 24 h) nunca se corta
-            # solo, tampoco por una ráfaga: dejaría fuera a quien administra. Una sesión viva sin más no basta (la de un
-            # intruso con una credencial débil también lo es)
-            return tr("someone this server knows logs in from that IP (a login the sealed baseline learned, or one "
-                      "with a key): Arx alerts and does not cut it on its own; check that machine")
+        # B105 y A1 (revisión de la pista de respuesta): la fuerza bruta automática desde una dirección por la que
+        # alguien entra de verdad, contra sus mismas cuentas, se avisa; con otras cuentas se bloquea corto (netmem)
+        rule, why = known_origin_rule(finding, bool(finding.get("decided")))
+        if rule == "exempt":
+            return why
     if kind == "reverse_shell":
         ip = selfnet.canon(target.get("ip")) or str(target.get("ip") or "")
         if ip and (why := netmem._untouchable_peer(ip)):

@@ -432,6 +432,22 @@ def _baseline_origins() -> set[str]:
     return out
 
 
+def _baseline_pairs() -> dict[str, set[str]]:
+    """{IP: cuentas} de los `cuenta@IP` de la base SELLADA: las cuentas que cada origen usa de verdad (A1)."""
+    out: dict[str, set[str]] = {}
+    try:
+        from arx.modules import baseline
+        b = baseline.load() or {}
+        if (b.get("meta") or {}).get("sealed"):
+            for item in (b.get("sets") or {}).get("login_users") or []:
+                user, _, origin = str(item).rpartition("@")
+                if user and origin:
+                    out.setdefault(selfnet.canon(origin) or origin, set()).add(user)
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("response._baseline_pairs", _err)
+    return out
+
+
 def _net_protected(net: str, cfg: dict | None) -> str | None:
     n = ipaddress.ip_network(net)
 
@@ -507,12 +523,24 @@ def _net_block(finding: dict, cfg: dict | None, now, ttl_min: int | None) -> tup
     ip = str((finding.get("target") or {}).get("ip") or "")
     if finding.get("kind") not in _base.ESCALATE_KINDS or syn_only(finding):
         return tier1._execute_tier1(finding, cfg, ttl_min=_base.DEFAULT_TTL_MIN)
-    if (finding.get("target") or {}).get("web_log"):
+    if (finding.get("target") or {}).get("web_log") or (finding.get("target") or {}).get("log_file"):
         # verificación final (nuevo 3): lo que sale de un registro que la cuenta web puede escribir lo puede inventar un
-        # webshell con la IP de un visitante conectado: plazo fijo, sin reincidencia y sin bloquear su red
+        # webshell con la IP de un visitante conectado: plazo fijo, sin reincidencia y sin bloquear su red. M3 (revisión
+        # de la pista de respuesta): igual lo de un fichero de syslog (sin journald): cualquier cuenta escribe en él con
+        # `logger -t sshd[1]`
         return tier1._execute_tier1(finding, cfg, ttl_min=_base.DEFAULT_TTL_MIN)
+    if policy.known_origin_rule(finding)[0] == "short":
+        # A1: desde un origen por el que alguien entra de verdad, con cuentas ajenas o inexistentes: otra persona tras
+        # la misma IP. Bloqueo corto, sin escalera ni red, y se dice
+        status, revert = tier1._execute_tier1(finding, cfg, ttl_min=_base.DEFAULT_TTL_MIN)
+        if revert:
+            status += tr(" · someone this server knows logs in from this address: blocked for a short time; if it is "
+                         "yours:  arx unblock {ip}", ip=ip)
+        return status, revert
     if (finding.get("target") or {}).get("slow") and ttl_min:
         ttl_min = max(int(ttl_min), slow_ttl(ip, now))   # B105: a quien prueba cada hora, 60 min no le hacen nada
+    if blocking.verified_origin(finding):
+        blocking.make_room(now)   # M2: el techo de bloqueos verificados activos
     status, revert = tier1._execute_tier1(finding, cfg, ttl_min=ttl_min)
     if revert and ip and not revert.get("existing"):   # 07-#7: lo que ya estaba bloqueado no es reincidencia
         st = _strike(ip, now)

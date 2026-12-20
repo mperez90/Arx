@@ -423,7 +423,7 @@ def _ip_blocked_until(ip: str, now=None, tools=("nft_ip", "ufw_ip")):
     solo el bloqueo pleno)."""
     now = now or _base._now()
     best = None
-    for b in blocking._load_blocks():
+    for b in blocking._blocks_for_reading():   # M2: la lectura de esta decisión
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
         if rv.get("tool") not in tools or str(rv.get("ip")) != str(ip):
             continue
@@ -892,11 +892,11 @@ def _nft_setup() -> bool:
                   "{", "type", "inet_service;", "flags", "timeout;", "}"],
                  ["nft", "add", "set", "inet", "arx", "block_udp",
                   "{", "type", "inet_service;", "flags", "timeout;", "}"]]
-    if "block_ipv4" not in ruleset:
+    if "block_ipv4" not in ruleset:   # M2: con techo de elementos (Arx acota además lo suyo: VERIFIED_ACTIVE_MAX)
         cmds += [["nft", "add", "set", "inet", "arx", "block_ipv4",
-                  "{", "type", "ipv4_addr;", "flags", "timeout;", "}"],
+                  "{", "type", "ipv4_addr;", "flags", "timeout;", "size", f"{_base.NFT_SET_SIZE};", "}"],
                  ["nft", "add", "set", "inet", "arx", "block_ipv6",
-                  "{", "type", "ipv6_addr;", "flags", "timeout;", "}"]]
+                  "{", "type", "ipv6_addr;", "flags", "timeout;", "size", f"{_base.NFT_SET_SIZE};", "}"]]
     # Parejas (origen, puerto) de cada SYN entrante: la PISTA de escaneo la guarda el
     # kernel (incluso contra puertos cerrados, donde no nace socket). La lee
     # sensors.detect_port_scan.

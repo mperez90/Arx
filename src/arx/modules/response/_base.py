@@ -74,20 +74,31 @@ MAX_TIER1_PER_HOUR = 40   # techo total: Arx nunca se desboca, venga de donde ve
 CRIT_RESERVE = 3          # cupo extra por clase, solo para hallazgos críticos
 PER_ORIGIN_LIMIT = 3      # una misma unidad, programa o cuenta no recibe más que esto por hora (las IP no: ver abajo)
 BRAKE_CLASS = {k: s.brake for k, s in kinds.FINDING_KINDS.items() if s.brake}   # la clase de cada tipo: arx.kinds
-CLASS_LIMIT = {"net": 20, "scan": 20, "proc": 10, "svc": 6, "other": 6}
-# H3 (campo de rc3, 19-dic): el cupo «net» lo compartían la fuerza bruta y los escaneos, y un escaneo se falsifica con
-# SYN sueltos: con unos SYN con la IP de 20 terceros en una hora, la fuerza bruta de verdad dejaba de bloquearse (13
-# atacantes sin bloquear; los bloqueó la IA minutos después). Ahora cada cosa gasta su propio cupo:
-#   · «ip»: el bloqueo /32, reversible y con caducidad, de un origen con prueba que no se falsifica (fallos de
-#     autenticación sobre una conexión TCP completa, una contraseña adivinada, una vacuna validada vista con una
-#     conexión completa). Quien la provoca solo consigue que se bloqueen las direcciones que controla: tiene un cupo
-#     propio y grande y no cuenta para el techo total;
-#   · «scan»: lo que solo tiene SYN (escaneos, una vacuna vista solo en la pista de SYN), en su cupo de siempre, aparte:
-#     ni gasta el de la fuerza bruta ni el de lo local, y nunca llega a quien este host tiene por legítimo;
-#   · el techo total (MAX_TIER1_PER_HOUR) queda para lo que actúa sobre el propio host: procesos, unidades, cuentas,
-#     puertos.
-VERIFIED_IP_LIMIT = 300
-OWN_QUOTAS = ("ip", "scan")
+CLASS_LIMIT = {"ip": 300, "guessed": 60, "net": 20, "scan": 20, "flood": 20,
+               "port": 20, "proc": 10, "svc": 6, "other": 6}
+# H3 (campo de rc3, 19-dic): el cupo «net» lo compartían la fuerza bruta, los escaneos y los puertos nuevos, y un escaneo
+# se falsifica con SYN sueltos: con unos SYN con la IP de 20 terceros en una hora, la fuerza bruta de verdad dejaba de
+# bloquearse (13 atacantes sin bloquear; los bloqueó la IA minutos después). Ahora cada cosa gasta su propio cupo:
+#   · «ip»: el bloqueo /32, reversible y con caducidad, de una fuerza bruta que el journal atribuye a sshd (fallos sobre
+#     una conexión TCP completa): quien la provoca solo consigue que se bloqueen las direcciones desde las que ataca de
+#     verdad. Se cuenta por dirección (por /64 en IPv6: un /64 es de un mismo sitio); al llenarse, lo más claro sigue
+#     hasta el doble y lo demás espera;
+#   · «guessed»: la contraseña adivinada, con su propio cupo (lo más grave no compite con la fuerza bruta);
+#   · «scan» (escaneos, una vacuna vista solo en la pista de SYN) y «flood» (el ritmo de conexiones nuevas): lo que se
+#     falsifica con SYN, cada uno en el suyo;
+#   · «net»: lo demás de la red (una vacuna, lo que sale de un registro que el cliente puede escribir o de un fichero de
+#     syslog, el origen de una intrusión);
+#   · el techo total (MAX_TIER1_PER_HOUR) es el de lo que actúa sobre el propio host: puertos nuevos («port», con su
+#     propio camino), procesos, unidades y cuentas. Nada de la red lo gasta.
+VERIFIED_IP_LIMIT = CLASS_LIMIT["ip"]
+OWN_QUOTAS = ("ip", "guessed", "scan", "flood", "net")
+CLEAR_FAILS = 12       # con el cupo «ip» lleno, sigue lo que trae al menos tantos fallos…
+CLEAR_INVALID = 4      # …o tantos nombres de cuenta que aquí no existen
+VERIFIED_HARD = 2      # …hasta este múltiplo del cupo
+# M2: el techo de bloqueos /32 verificados activos a la vez (memoria, registro y elementos del kernel). Con él lleno, el
+# nuevo ocupa el sitio del que antes iba a caducar. Los sets del kernel llevan además su propio `size`.
+VERIFIED_ACTIVE_MAX = 4096
+NFT_SET_SIZE = 65536
 LLM_LOCK_MIN_CONFIDENCE = 70   # "sospecha considerable": por debajo, decide el humano
 MAX_LLM_LOCKS_PER_HOUR = 2     # freno propio: el modelo puede estar siendo manipulado
 

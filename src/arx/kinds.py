@@ -305,7 +305,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
 
 # la clase del freno de cada tipo que puede llevar una acción automática
 _BRAKE: dict[str, str] = {
-    "listen_ports": "net", "intel_ip": "net", "port_scan": "net", "auth_bruteforce": "net", "flood": "net",
+    # M5 (revisión de la pista de respuesta): un puerto nuevo (una puerta trasera) va por su propio camino, y la
+    # inundación (se falsifica con SYN) por el suyo: ninguna de las dos deja sin contener a la otra
+    "listen_ports": "port", "intel_ip": "net", "port_scan": "net", "auth_bruteforce": "net", "flood": "flood",
     "credential_guessed": "net",
     "executables": "proc", "processes": "proc", "unexpected_exec": "proc", "reverse_shell": "proc",
     "fileless_exec": "proc", "ptrace_attach": "proc", "cryptominer": "proc", "attack_tool": "proc",
@@ -335,6 +337,11 @@ _TAGS = {
     }),
     "kernel_cover": frozenset({
         "agent_hijack", "data_destruction", "disk_wipe", "gid_elevation", "memory_access", "uid_elevation"
+    }),
+    # H15/B4 (revisión de la pista de respuesta): lo que solo se registra para la historia de una dirección; leve y sin
+    # nada que hacer, no va al modelo
+    "record_only": frozenset({
+        "web_attack", "web_scan"
     }),
     "hold": frozenset({
         "agent_hijack", "attack_tool", "cryptominer", "fileless_exec", "memory_access", "ptrace_attach",

@@ -37,6 +37,7 @@ from arx.ai import dossier as dos, hunter, operator  # noqa: E402
 from arx.modules import dnswatch, netnew, proposals, response, selfnet, sensors  # noqa: E402
 
 T0 = 1_800_000_000.0
+_REAL_NFT_SETUP = response.nft._nft_setup
 
 
 class Isolated(unittest.TestCase):
@@ -141,37 +142,160 @@ class TheBrakeAgainstADistributedCampaign(Isolated):
 
     def test_only_what_cannot_be_forged_gets_the_verified_quota(self):
         self.assertEqual(response.brake_class(brute("203.0.113.9")), "ip")
-        self.assertEqual(response.brake_class({"kind": "credential_guessed", "target": {"ip": "203.0.113.9"}}), "ip")
-        self.assertEqual(response.brake_class({"kind": "intel_ip", "target": {"ip": "203.0.113.9"}}), "ip")
+        self.assertEqual(response.brake_class({"kind": "credential_guessed", "target": {"ip": "203.0.113.9"}}),
+                         "guessed")   # M1: lo más grave, con su propio cupo
         self.assertEqual(response.brake_class(scan("203.0.113.9")), "scan")
         self.assertEqual(response.brake_class({"kind": "intel_ip", "target": {"ip": "203.0.113.9", "syn_only": True}}),
                          "scan")
-        # lo que sale de un registro que la cuenta web o el cliente pueden escribir, una red entera, el origen de una
-        # intrusión (no caduca) y lo que no es un origen: el cupo de siempre
+        # M4: una vacuna prueba que la IP es real, no que atacara: su cupo de siempre
+        self.assertEqual(response.brake_class({"kind": "intel_ip", "target": {"ip": "203.0.113.9"}}), "net")
+        # lo que sale de un registro que la cuenta web o el cliente pueden escribir, de un fichero de syslog (M3), una
+        # red entera, el origen de una intrusión (no caduca): el cupo de siempre
         self.assertEqual(response.brake_class(brute("203.0.113.9", web_log=True)), "net")
+        self.assertEqual(response.brake_class(brute("203.0.113.9", log_file=True)), "net")
         self.assertEqual(response.brake_class(brute("203.0.113.9", unverified=True)), "net")
         self.assertEqual(response.brake_class({"kind": "auth_bruteforce", "target": {"net": "203.0.113.0/24"}}), "net")
         self.assertEqual(response.brake_class({**brute("203.0.113.9"), "origin_of": "test"}), "net")
-        self.assertEqual(response.brake_class({"kind": "listen_ports", "target": {"port": 4444}}), "net")
+        # M5: los puertos nuevos y la inundación, cada uno por su camino
+        self.assertEqual(response.brake_class({"kind": "listen_ports", "target": {"port": 4444}}), "port")
+        self.assertEqual(response.brake_class({"kind": "flood", "target": {"ip": "203.0.113.9"}}), "flood")
 
-    def test_legitimate_addresses_are_never_cut(self):
-        """La pasarela, la sesión de quien administra, el origen de un acceso que la base sellada aprendió y el de quien
-        entró con llave: ni con una ráfaga, ni lento, ni como parte de una campaña."""
-        self.patch(selfnet, "static", lambda: {"10.0.0.1": "gateway"})
-        self.patch(response, "_never_block_ips", lambda: {"198.51.100.200"})
-        self.patch(response, "_baseline_origins", lambda: {"203.0.113.50"})
+    def test_status_and_telegram_say_which_quota_is_used_up(self):
+        """B3: un cupo de la red agotado se ve, aunque el freno de lo local siga libre."""
+        from arx.modules import telegram
         now = datetime.now(timezone.utc)
-        campaign = {**slow("203.0.113.50"), "fp_key": "auth_bruteforce|campaña|203.0.113.50"}
-        campaign["target"]["campaign"] = True
-        for f in (brute("10.0.0.1"), brute("198.51.100.200"), brute("203.0.113.50"), slow("203.0.113.50"), campaign,
-                  brute("203.0.113.60", known=True),
-                  {"kind": "credential_guessed", "sev": "crit", "detail": "adivinada",
-                   "target": {"ip": "203.0.113.50", "user": "ana"}, "fp_key": "credential_guessed|ana|203.0.113.50"}):
-            out = response.handle(f, enforce=True, cfg={}, now=now)
-            self.assertFalse(out.get("revert"), (f, out["status"]))
-            self.assertEqual(out["tier"], 0, out["status"])
-        self.assertEqual(self.nft_adds(), [])
-        self.assertIn("Arx avisa y no la corta por su cuenta", response.protected_reason(brute("203.0.113.50"), {}))
+        for i in range(response.CLASS_LIMIT["scan"]):
+            response._note_action(now, finding=scan(f"198.18.{i}.1"))
+        self.assertEqual([q["quota"] for q in response.exhausted_quotas()], ["scan"])
+        self.assertFalse(response.breaker_tripped())
+        self.assertIn("Cupos por hora agotados: bloqueos por escaneo", telegram._estado())
+
+    def test_a_forged_flood_does_not_leave_a_backdoor_port_open(self):
+        now = datetime.now(timezone.utc)
+        for i in range(30):
+            response._note_action(now, finding={"kind": "flood", "target": {"ip": f"198.18.{i}.1"}})
+        self.assertIsNotNone(response.brake_state(now, "high", {"kind": "flood", "target": {"ip": "198.18.99.1"}}))
+        self.assertIsNone(response.brake_state(now, "high", {"kind": "listen_ports", "target": {"port": 31337}}))
+
+    def test_ipv6_counts_by_its_64_and_the_clearest_goes_on(self):
+        now = datetime.now(timezone.utc)
+        for i in range(400):   # 400 direcciones de un mismo /64: una sola en el cupo
+            response._note_action(now, finding=brute(f"2a01:4f8:1:2::{i:x}"))
+        self.assertIsNone(response.brake_state(now, "high", brute("77.239.124.215")))
+        for i in range(response.VERIFIED_IP_LIMIT):
+            response._note_action(now, finding=brute(f"45.{i // 250}.{i % 250}.1"))
+        self.assertIsNotNone(response.brake_state(now, "high", brute("77.239.124.215", fails=7)))
+        # M1: al llenarse, lo más claro sigue (muchos fallos, nombres inventados) hasta el doble
+        self.assertIsNone(response.brake_state(now, "high", brute("77.239.124.216", fails=40)))
+        self.assertIsNone(response.brake_state(now, "high", brute("77.239.124.217", fails=4,
+                                                                  invalid_users=["a", "b", "c", "d"])))
+        # y la contraseña adivinada no compite con la fuerza bruta
+        self.assertIsNone(response.brake_state(now, "crit", {"kind": "credential_guessed",
+                                                             "target": {"ip": "77.239.124.218"}}))
+
+    def test_the_number_of_active_verified_blocks_has_a_ceiling(self):
+        self.patch(response, "VERIFIED_ACTIVE_MAX", 5)
+        now = datetime.now(timezone.utc)
+        for i in range(5):
+            response.handle(brute(f"45.9.{i}.1"), enforce=True, cfg={}, now=now + timedelta(seconds=i))
+        out = response.handle(brute("45.9.9.1"), enforce=True, cfg={}, now=now + timedelta(seconds=9))
+        self.assertTrue(out.get("revert"), out["status"])
+        ips = sorted(b["revert"]["ip"] for b in response._load_blocks())
+        self.assertEqual(len(ips), 5)
+        self.assertNotIn("45.9.0.1", ips)   # el que antes iba a caducar dejó su sitio
+        self.assertIn(["nft", "delete", "element", "inet", "arx", "block_ipv4", "{ 45.9.0.1 }"], self.calls)
+        # y los sets del kernel nacen con techo
+        self.calls.clear()
+        with mock.patch.object(response.nft, "_table_listing", lambda: ""):
+            _REAL_NFT_SETUP()
+        sets = [c for c in self.calls if c[:5] == ["nft", "add", "set", "inet", "arx"] and c[5].startswith("block_ip")]
+        self.assertEqual(len(sets), 2)
+        self.assertTrue(all("size" in c for c in sets))
+
+
+def vol(ip, users=("root",), **target):
+    """Lo que escribe el sensor de sshd (ráfaga): automático por volumen, con las cuentas que probó."""
+    return brute(ip, user=users[0], volume=True, users=list(users), **target)
+
+
+class KnownOrigins(Isolated):
+    """C1 y A1: el origen de un acceso que la base sellada conoce (o que entró con llave) solo exime lo automático por
+    volumen contra sus mismas cuentas; nunca lo que decide una persona, la IA, Tier 2 ni una intrusión."""
+    IP = "203.0.113.50"
+
+    def setUp(self):
+        super().setUp()
+        self.patch(response, "_baseline_pairs", lambda: {self.IP: {"ana"}})
+        self.now = datetime.now(timezone.utc)
+
+    def blocked(self, ip=None):
+        return [c for c in self.nft_adds() if (ip or self.IP) in c]
+
+    def test_a_burst_on_its_own_accounts_is_alert_only(self):
+        out = response.handle(vol(self.IP, users=("ana",)), enforce=True, cfg={}, now=self.now)
+        self.assertEqual(out["tier"], 0, out["status"])
+        self.assertIn("con estas mismas cuentas", out["status"])
+        self.assertEqual(self.blocked(), [])
+
+    def test_other_or_nonexistent_accounts_from_there_get_a_short_block(self):
+        for i, f in enumerate((vol(self.IP, users=("root", "ana")), vol(self.IP, users=("ana",), invalid_users=["oracle"]))):
+            self.calls.clear()
+            response._save_blocks([])
+            out = response.handle({**f, "fp_key": f"{f['fp_key']}|{i}"}, enforce=True, cfg={}, now=self.now)
+            self.assertTrue(out.get("revert"), out["status"])
+            self.assertIn("timeout 61m", self.blocked()[-1])   # corto: sin escalera ni red
+            self.assertIn(f"arx unblock {self.IP}", out["status"])
+        self.assertEqual(response.repeat_ttl(self.IP, self.now), 60)
+
+    def test_a_key_login_vouches_only_for_its_account(self):
+        f = vol("203.0.113.60", users=("deploy",), known=True, key_users=["deploy"])
+        self.assertEqual(response.handle(f, enforce=True, cfg={}, now=self.now)["tier"], 0)
+        g = vol("203.0.113.60", users=("root",), known=True, key_users=["deploy"])
+        self.assertTrue(response.handle(g, enforce=True, cfg={}, now=self.now).get("revert"))
+
+    def test_a_contained_account_vouches_for_nothing(self):
+        response._save_blocks([{"fp": "lock", "detail": "cuenta", "expires_at": None,
+                                "revert": {"tool": "usermod", "user": "ana", "uid": 1001}}])
+        out = response.handle(vol(self.IP, users=("ana",)), enforce=True, cfg={}, now=self.now)
+        self.assertTrue(out.get("revert"), out["status"])
+
+    def test_a_guessed_password_on_its_own_pair_waits_for_a_person(self):
+        g = {"kind": "credential_guessed", "sev": "crit", "detail": "adivinada", "fp_key": "credential_guessed|ssh|ana",
+             "target": {"ip": self.IP, "user": "ana", "volume": True, "users": ["ana"]}}
+        out = response.handle(g, enforce=True, cfg={}, now=self.now)
+        self.assertEqual(out["tier"], 2, out["status"])
+        self.assertTrue(out.get("pending_id"))
+        self.assertEqual(self.blocked(), [])
+        other = {**g, "fp_key": "credential_guessed|ssh|bob", "target": {**g["target"], "user": "bob",
+                                                                           "users": ["bob", "root"]}}
+        self.assertTrue(response.handle(other, enforce=True, cfg={}, now=self.now).get("revert"))
+
+    def test_what_a_person_the_ai_tier2_or_an_intrusion_decides_blocks_as_before(self):
+        from arx.ai import operator as op
+        from arx.modules.response import accounts_lock, identity
+        # el origen de una intrusión confirmada (y el de la sesión cerrada de root)
+        self.assertIn("bloqueada", accounts_lock._block_origin(self.IP, "ana", {}, indefinite=True))
+        self.calls.clear()
+        self.assertIn(self.IP, accounts_lock._block_origin(self.IP, "root", {}, locked=False))
+        # `arx block` y el botón de Telegram
+        ok, msg = identity.block_source(self.IP, by="ana")
+        self.assertTrue(ok, msg)
+        # la IA, también con tu palabra
+        response._save_blocks([])
+        ok, msg = op._block_ip(self.IP, vol(self.IP, users=("ana",)), {})
+        self.assertTrue(ok, msg)
+        self.assertIsNone(op.refusal("block_origin", vol(self.IP, users=("ana",)), {}))
+        # Tier 2 autorizado sobre el mismo hallazgo automático
+        response._save_blocks([])
+        done = response._execute_tier2(vol(self.IP, users=("ana",)))
+        self.assertNotIn("protegido", done)
+        self.assertTrue(self.blocked())
+
+    def test_a_line_from_a_syslog_file_never_vouches(self):
+        f = vol(self.IP, users=("ana",), log_file=True)
+        out = response.handle(f, enforce=True, cfg={}, now=self.now)
+        self.assertTrue(out.get("revert"), out["status"])
+        self.assertIn("timeout 61m", self.blocked()[-1])
 
 
 # ── H21 ───────────────────────────────────────────────────────────────────────
@@ -188,6 +312,7 @@ class DistributedBruteForce(Isolated):
                             ("_baseline_logins", lambda: set())):
             self.patch(sensors, name, value)
         self.patch(sensors, "_campaign", {"at": float("-inf"), "state": None})
+        self.patch(sensors, "_journal_verified", [True])   # el journal, filtrado por el _EXE de sshd
 
     def _take(self):
         out, self.lines = self.lines, []
@@ -261,6 +386,42 @@ class DistributedBruteForce(Isolated):
         self.conn("203.0.113.45", "admin", tries=3)
         self.assertFalse([e for e in self.read(T0 + 120) if e["kind"] == "auth_bruteforce"])
 
+    def test_whoever_administers_and_fails_on_existing_accounts_is_not_blocked(self):
+        """B5: quien administra falla con root y luego con ubuntu (cuentas que existen) en plena campaña."""
+        self.campaign(40)
+        self.read(T0)
+        self.conn("203.0.113.46", "root", tries=3, invalid=False)
+        self.conn("203.0.113.46", "ubuntu", tries=2, invalid=False)
+        self.assertFalse([e for e in self.read(T0 + 120) if e["kind"] == "auth_bruteforce"])
+
+    def test_what_the_sensor_finds_is_marked_as_automatic_by_volume(self):
+        for _ in range(sensors.AUTH_THRESHOLD):
+            self.conn("198.51.100.9", "root", tries=1, invalid=False)
+        f = next(e for e in self.read(T0) if e["kind"] == "auth_bruteforce")
+        self.assertTrue(f["target"]["volume"])
+        self.assertEqual(f["target"]["users"], ["root"])
+        self.assertNotIn("log_file", f["target"])
+        self.assertEqual(response.brake_class(f), "ip")
+
+    def test_a_syslog_file_written_with_logger_is_not_verified(self):
+        """M3: sin journald, cualquier cuenta escribe en auth.log con `logger -p auth.notice -t 'sshd[1]' …`."""
+        log = os.path.join(self.tmp, "auth.log")
+        open(log, "w").close()
+        self.patch(sensors, "_journal_sshd_lines", lambda: None)
+        self.patch(sensors, "AUTH_LOGS", [log])
+        forged = ["Dec 19 10:00:00 host sshd[1]: Accepted publickey for ana from 198.51.100.10 port 1 ssh2: "
+                  "ED25519 SHA256:abc"]
+        forged += [f"Dec 19 10:00:0{i} host sshd[1]: Failed password for root from 198.51.100.10 port {i + 2} ssh2"
+                   for i in range(sensors.AUTH_THRESHOLD)]
+        self.patch(sensors, "_tail_new", lambda path, key: (forged, False))
+        f = next(e for e in self.read(T0) if e["kind"] == "auth_bruteforce")
+        self.assertTrue(f["target"]["log_file"])
+        self.assertNotIn("known", f["target"])   # el «Accepted» falsificado no da crédito
+        self.assertEqual(response.brake_class(f), "net")   # ni el cupo verificado
+        out = response.handle(f, enforce=True, cfg={}, now=datetime.fromtimestamp(T0, timezone.utc))
+        self.assertTrue(out.get("revert"), out["status"])
+        self.assertIn("timeout 61m", self.nft_adds()[-1])   # plazo fijo: sin escalera ni red
+
     def test_a_handful_of_addresses_is_not_a_campaign(self):
         self.campaign(sensors.CAMPAIGN_MIN_IPS - 1)
         self.assertFalse([e for e in self.read(T0) if e["kind"] == "ssh_campaign"])
@@ -296,17 +457,60 @@ class NeverProposeTheIntrusionAsNormal(Isolated):
         return {p["id"] for p in proposals._repeat_proposals(now or datetime(2026, 12, 19, 21, tzinfo=timezone.utc))}
 
     def test_a_link_in_the_path_is_judged_by_its_target(self):
-        """/bin → usr/bin en Ubuntu: un enlace simbólico siempre tiene modo 0777, el directorio al que apunta no."""
-        self.patch(proposals, "_MALWARE_PLACES", ())   # el directorio temporal puede estar bajo /tmp: aquí no cuenta
-        real = os.path.join(self.tmp, "real")
+        """/bin → usr/bin en Ubuntu: un enlace simbólico siempre tiene modo 0777; cuenta el directorio al que apunta."""
+        self.assertFalse(proposals._malware_place("/bin/sh"))
+        self.assertFalse(proposals._malware_place("/usr/lib/arx-prueba/x"))
+
+    def test_what_an_account_can_write_is_where_malware_lives(self):
+        """M8: el directorio de una cuenta que no es root (su home, una raíz web, el de un servicio)."""
+        self.patch(proposals, "_MALWARE_PLACES", ())   # el temporal de la prueba puede estar bajo /tmp: aquí no cuenta
+        real = os.path.join(self.tmp, "www", "uploads")
         os.makedirs(real)
-        os.chmod(real, 0o755)
         os.symlink(real, os.path.join(self.tmp, "link"))
-        self.assertFalse(proposals._malware_place(os.path.join(self.tmp, "link", "tool")))
-        os.chmod(real, 0o777)
-        self.assertTrue(proposals._malware_place(os.path.join(self.tmp, "link", "tool")))
-        os.chmod(real, 0o1777)   # con el bit pegajoso (lo de /tmp), cada uno solo toca lo suyo
-        self.assertFalse(proposals._malware_place(os.path.join(self.tmp, "link", "tool")))
+        if os.geteuid() != 0:   # la suite no corre como root: el directorio es de una cuenta que no lo es
+            self.assertTrue(proposals._malware_place(os.path.join(self.tmp, "link", "shell.php")))
+        st = os.stat("/usr")
+        with mock.patch.object(proposals.os, "stat", lambda p: st):   # todo de root, 0755
+            self.assertFalse(proposals._malware_place(os.path.join(self.tmp, "www", "uploads", "x")))
+
+    def test_behaviour_is_never_proposed_as_normal(self):
+        st = {"sweep": _entry("www-data", kind="outbound_sweep", set="outbound_sweepers"),
+              "lat": _entry("deploy", kind="ssh_lateral", set="ssh_lateral")}
+        st["sweep"]["set"], st["lat"]["set"] = "outbound_sweepers", "ssh_lateral"
+        response._save_findings(st)
+        self.assertEqual(self.ids(), set())
+        self.assertIn("lo que hace una cuenta", proposals.not_normal_reason("sweep", st["sweep"],
+                                                                            proposals._incident_context()))
+
+    def test_apply_only_takes_what_is_proposed_now(self):
+        """B1: `arx proposals apply <huella>` de una lista o un botón de antes no mete el malware en la base."""
+        response._save_findings({"m": _entry("/var/tmp/.update-logs/Update"), "sh": _entry("/bin/sh", sev="low")})
+        msg = proposals._not_proposed("m")
+        self.assertIn("no está propuesto como normal", msg)
+        self.assertIn("vive donde vive el malware", msg)
+        self.assertIsNone(proposals._not_proposed("sh"))
+        self.assertIn("no hay ninguna propuesta", proposals._not_proposed("zz").lower())
+
+    def test_a_mark_from_another_thread_reaches_its_batch(self):
+        """B2: la marca de incidente de una entrada que está en el lote de otro hilo no se pierde al volcarlo."""
+        import threading
+        f = {"kind": "executables", "sev": "low", "detail": "nuevo en executables: /bin/sh", "set": "executables",
+             "item": "/bin/sh", "fp_key": "executables|nuevo en executables: /bin/sh"}
+        fp = response.fingerprint(f)
+        inside, go = threading.Event(), threading.Event()
+
+        def sweep():
+            with response.findings_batch():
+                response.handle(f, cfg={}, now=datetime(2026, 12, 10, 8, tzinfo=timezone.utc))
+                inside.set()
+                go.wait(5)
+        t = threading.Thread(target=sweep)
+        t.start()
+        inside.wait(5)
+        response.mark_incident([fp], "intrusion")   # desde otro hilo, con la entrada aún sin volcar
+        go.set()
+        t.join(5)
+        self.assertEqual(response.load_findings()[fp].get("incident"), "intrusion")
 
     def test_the_decoy_list_is_retired_and_what_is_normal_stays(self):
         st = {f"m{i}": _entry(item) for i, item in enumerate(self.MALWARE)}
@@ -415,24 +619,42 @@ class OnlyTheSynOfAnOutgoingConnection(unittest.TestCase):
 
 
 class TheHuntDoesNotInventAC2(Isolated):
-    def test_the_reply_to_an_attacker_is_not_an_outbound_destination(self):
-        now = time.time()
-        response._save_findings({"bf": {"kind": "auth_bruteforce", "ip": "103.214.74.137", "seen": 1,
-                                        "first_seen": "2026-12-17T10:40:34+00:00"}})
+    def setUp(self):
+        super().setUp()
         saved = dict(netnew._recent)
         self.addCleanup(lambda: (netnew._recent.clear(), netnew._recent.update(saved)))
+        self.patch(netnew, "_syn", {"since": None})
         netnew._recent.clear()
-        netnew.remember(0, "103.214.74.137", 21294, now - 60)
-        netnew.remember(0, "103.214.74.137", 48664, now - 30)
-        netnew.remember(0, "198.51.100.77", 443, now - 20)
-        netnew.remember(0, "103.214.74.137", 4444, now - 10)   # un C2 de verdad en un puerto de servicio: se ve
-        d, _owner = hunter.build(events=[], now=now)
-        dests = [f["value"] for f in d.facts if f["name"].endswith("new outbound destinations (24 h)")]
-        self.assertEqual(len(dests), 1)
-        self.assertNotIn("103.214.74.137:21294", dests[0])
-        self.assertNotIn("103.214.74.137:48664", dests[0])
-        self.assertIn("198.51.100.77:443", dests[0])
-        self.assertIn("103.214.74.137:4444", dests[0])
+        self.now = time.time()
+        response._save_findings({
+            "bf": {"kind": "auth_bruteforce", "ip": "103.214.74.137", "seen": 1, "first_seen": "2026-12-17T10:40:34+00:00"},
+            "sc": {"kind": "port_scan", "ip": "198.18.7.7", "seen": 1, "first_seen": "2026-12-17T10:40:34+00:00"}})
+        # los puertos de origen con los que esa dirección le hizo fuerza bruta a sshd (lo escribió sshd)
+        sensors._win_write("auth_slow", {"103.214.74.137": {"t": self.now, "h": {}, "sp": [21294, 48664]},
+                                         "198.18.7.7": {"t": self.now, "h": {}, "sp": [50050]}}, force=True)
+
+    def dests(self):
+        d, _owner = hunter.build(events=[], now=self.now)
+        return [v for f in d.facts if f["name"].endswith("new outbound destinations (24 h)") for v in f["value"]]
+
+    def test_only_the_reply_of_sshd_noted_before_the_syn_rule_is_set_aside(self):
+        netnew._syn["since"] = self.now - 100
+        netnew.remember(0, "103.214.74.137", 21294, self.now - 300)    # la retransmisión de antes del cambio: fuera
+        netnew.remember(0, "103.214.74.137", 48664, self.now - 50)     # el mismo puerto, ya con la regla del SYN: se ve
+        netnew.remember(0, "103.214.74.137", 50050, self.now - 300)    # un C2 en un puerto alto de esa IP: se ve
+        netnew.remember(0, "198.18.7.7", 50050, self.now - 300)        # la de un escaneo (se falsifica): se ve
+        netnew.remember(33, "103.214.74.137", 21294, self.now - 300)   # otra cuenta que no es sshd: se ve
+        netnew.remember(0, "198.51.100.77", 443, self.now - 20)
+        self.assertIn("103.214.74.137:21294", self.dests())   # el de la cuenta 33 sigue a la vista
+        root = [v for f in hunter.build(events=[], now=self.now)[0].facts
+                if f["name"] == "account root: new outbound destinations (24 h)" for v in f["value"]]
+        self.assertNotIn("103.214.74.137:21294", root)
+        for kept in ("103.214.74.137:48664", "103.214.74.137:50050", "198.18.7.7:50050", "198.51.100.77:443"):
+            self.assertIn(kept, root)
+
+    def test_without_knowing_when_the_rule_changed_nothing_is_set_aside(self):
+        netnew.remember(0, "103.214.74.137", 21294, self.now - 300)
+        self.assertIn("103.214.74.137:21294", self.dests())
 
 
 # ── H8 ────────────────────────────────────────────────────────────────────────
@@ -460,9 +682,16 @@ def _dossier(extra=False):
     return d, owner
 
 
-def _hyp(summary, cited=("F1", "F2")):
+def _hyp(summary, cited=("F1", "F2"), confidence=80):
     return {"hypotheses": [{"accounts": ["test"], "tactics": ["command and control"], "summary": summary,
-                            "evidence_used": list(cited), "confidence": 80, "action": "watch"}]}
+                            "evidence_used": list(cited), "confidence": confidence, "action": "watch"}]}
+
+
+def _dossier4():
+    """Con un cuarto hecho de fiar que no es un acceso corriente (lo que verifica una hipótesis)."""
+    d, owner = _dossier()
+    owner[d.add("account test: integrity", "/etc/cron.d/x changed", "kernel")] = "test"
+    return d, owner
 
 
 class TheHuntSpeaksArxsLanguageAndDoesNotRepeatItself(Isolated):
@@ -501,6 +730,32 @@ class TheHuntSpeaksArxsLanguageAndDoesNotRepeatItself(Isolated):
                          hunter.story_key(_dossier(extra=True)[0], ["F2", "F1"], ["test"])[0])
 
 
+class TheHuntDoesNotHideWhatIsNew(Isolated):
+    """M6: no se repite lo ya contado, pero una historia nueva hecha de hechos contados por separado, o la misma cuando
+    sube de gravedad, se cuenta."""
+
+    def setUp(self):
+        super().setUp()
+        self.recorded = []
+        self.patch(response, "record", lambda e: self.recorded.append(e))
+        self.patch(hunter, "build", lambda events=None, now=None: _dossier4())
+
+    def hunt(self, eng, at):
+        config.write_json(hunter._state_path(), {**config.read_json(hunter._state_path(), {}), "digest": "otro"})
+        hunter.hunt({}, eng_factory=eng, now=at)
+
+    def test_a_new_link_between_told_facts_and_a_graver_story_are_told(self):
+        eng = _Eng([_hyp("el acceso y su C2", ("F1", "F2")), _hyp("el cron cambiado", ("F4",)),
+                    _hyp("el acceso plantó el cron", ("F1", "F4"), confidence=50),
+                    _hyp("el acceso plantó el cron, otra vez", ("F1", "F4"), confidence=50),
+                    _hyp("el acceso plantó el cron, seguro", ("F1", "F4"), confidence=90)])
+        for i in range(5):
+            self.hunt(eng, T0 + i * 6 * 3600)
+        self.assertEqual([r["sev"] for r in self.recorded], ["low", "low", "med", "high"])
+        self.assertIn("plantó el cron", self.recorded[2]["detail"])   # une hechos contados por separado
+        self.assertIn("seguro", self.recorded[3]["detail"])            # la misma, ahora más grave
+
+
 # ── H15 ───────────────────────────────────────────────────────────────────────
 class MinorFindingsWithoutAnyAction(Isolated):
     def test_the_model_can_only_propose_actions_that_exist(self):
@@ -525,6 +780,11 @@ class MinorFindingsWithoutAnyAction(Isolated):
         self.assertEqual((judged, assessed), ([], []))
         layer._ask_model([pair("web_attack", "low", "198.51.100.1"), pair("executables", "high", "198.51.100.3")])
         self.assertEqual(judged, ["executables"])
+        # B4: lo demás leve sin acción propia (un DNS nuevo, un sysctl, un barrido de salida) sigue yendo
+        judged.clear()
+        layer._ask_model([pair("dns_new", "med", "198.51.100.4")])
+        self.assertEqual(judged, ["dns_new"])
+        self.assertTrue(operator.worth_judging([pair("sysctl_weakened", "med", "")]))
         self.assertTrue(operator.worth_judging([pair("web_attack", "low", "1.2.3.4"), pair("auth_bruteforce", "med",
                                                                                            "1.2.3.4")]))
 

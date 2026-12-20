@@ -116,13 +116,11 @@ def build(events=None, now: float | None = None) -> tuple[dos.Dossier, dict]:
             add(f"account {user}: open story", {"points": total, "tactics": sorted(by)}, "arx", user)
         if actor.get("contained_at"):
             add(f"account {user}: contained by Arx", actor["contained_at"], "arx", user)
-    attackers = _inbound_attackers()
+    replies = _replies_filter()
     for uid in list(getattr(netnew, "_recent", {}))[:40]:
-        # H7 (campo de rc3): hacia el puerto efímero de una dirección que atacaba a este servidor no es una conexión que
-        # abriera este host, es la respuesta de un servicio local a la conexión que ella abrió (la retransmisión de sshd
-        # tras un bloqueo de Arx, que una regla sin el SYN registraba): la caza la contaba como un C2 de root
-        dests = [(h, p) for h, p in netnew.destinations(uid, now - 24 * 3600)
-                 if not (h in attackers and isinstance(p, int) and p >= EPHEMERAL_MIN)]
+        # H7 (campo de rc3): la retransmisión de sshd hacia quien Arx acababa de bloquear (una regla sin el SYN la
+        # registraba como conexión nueva) no es una conexión que abriera este host: la caza la contaba como un C2 de root
+        dests = [(h, p) for h, p, t in netnew.destinations_at(uid, now - 24 * 3600) if not replies(uid, h, p, t)]
         if not dests:
             continue
         try:
@@ -138,26 +136,39 @@ def build(events=None, now: float | None = None) -> tuple[dos.Dossier, dict]:
     return d, owner
 
 
-EPHEMERAL_MIN = 10000   # los puertos de origen que un cliente toma (Linux 32768+, Windows 49152+); los de un C2, debajo
-
-
-def _inbound_attackers() -> set[str]:
-    """Las direcciones que Arx vio atacar a este servidor desde fuera (fuerza bruta, escaneo, vacuna, contraseña
-    adivinada), según sus hallazgos."""
+def _replies_filter():
+    """M7 (revisión de la pista de respuesta): lo único que se aparta del expediente es la respuesta de sshd a quien lo
+    atacaba, y solo si se cumplen las tres cosas: la cuenta es la de sshd (root o su usuario de separación), el puerto de
+    destino es uno de los puertos de origen con los que esa dirección le hizo fuerza bruta (lo escribió sshd), y se
+    anotó antes de que la regla exigiera el SYN. Nunca una conexión saliente nueva, ni por un escaneo o una vacuna (se
+    falsifican, o no prueban un ataque)."""
+    since = None
     try:
-        from arx.modules import response
-        return {str(e["ip"]) for e in response.load_findings().values()
-                if isinstance(e, dict) and e.get("ip") and e.get("kind") in response.NET_ORIGIN_KINDS}
+        from arx.modules import netnew, response, sensors
+        since = netnew.syn_since()
+        if not since:
+            return lambda uid, h, p, t: False
+        attackers = {str(e["ip"]) for e in response.load_findings().values()
+                     if isinstance(e, dict) and e.get("ip") and e.get("kind") in ("auth_bruteforce", "credential_guessed")}
+        ports = sensors.source_ports(attackers)
     except Exception:  # noqa: BLE001 - sin saberlo, la caza ve los destinos tal cual
-        return set()
+        return lambda uid, h, p, t: False
+    uids = {0}
+    try:
+        uids.add(pwd.getpwnam("sshd").pw_uid)
+    except KeyError:
+        pass
+    return lambda uid, h, p, t: uid in uids and t < since and p in ports.get(h, ())
 
 
 def _fact_sig(fact: dict) -> str:
-    """Un hecho por lo que dice (nombre y valor), no por su id del expediente (F1, F2… cambian de una caza a otra)."""
+    """Un hecho por lo que dice (nombre, valor y de dónde sale), no por su id del expediente (F1, F2… cambian de una
+    caza a otra)."""
     v = fact.get("value")
     if isinstance(v, list):
         v = sorted(json.dumps(x, sort_keys=True, default=str) for x in v)
-    return hashlib.sha256(json.dumps([fact.get("name"), v], sort_keys=True, default=str).encode()).hexdigest()[:16]
+    return hashlib.sha256(json.dumps([fact.get("name"), v, fact.get("trust")], sort_keys=True,
+                                     default=str).encode()).hexdigest()[:16]
 
 
 def digest(d: dos.Dossier) -> str:
@@ -174,29 +185,27 @@ def story_key(d: dos.Dossier, cited: list, accounts: list) -> tuple[str, list[st
 
 
 TOLD_KEEP_S = 7 * 24 * 3600   # lo ya contado se recuerda una semana
-TOLD_MAX = 512                # firmas de hechos recordadas por cuenta
+TOLD_MAX = 256                # historias recordadas
+_SEV_RANK = {"low": 0, "med": 1, "high": 2}
 
 
-def _nothing_new(told: dict, accounts: list, sigs: list, now: float) -> bool:
-    """¿Todo lo que cita esta hipótesis ya lo contó otra caza sobre esas cuentas en la última semana?"""
+def _already_told(told: list, accounts: list, sigs: list, sev: str, verified: bool, now: float) -> bool:
+    """M6: ¿esta historia ya se contó? Solo si sus hechos están TODOS dentro de una sola historia ya contada sobre las
+    mismas cuentas, con gravedad igual o mayor y verificada si esta lo está. Una historia nueva que une hechos contados
+    por separado, o la misma que ahora sube de gravedad o pasa a verificada, se cuenta."""
     if not sigs:
         return False
-    for a in accounts or [""]:
-        seen = told.get(str(a)) or {}
-        if any(now - float(seen.get(sg) or 0) > TOLD_KEEP_S for sg in sigs):
-            return False
-    return True
+    acc, want = sorted(str(a) for a in accounts or []), set(sigs)
+    return any(isinstance(t, dict) and now - float(t.get("at") or 0) <= TOLD_KEEP_S and t.get("accounts") == acc
+               and want <= set(t.get("sigs") or []) and _SEV_RANK.get(t.get("sev"), 0) >= _SEV_RANK.get(sev, 0)
+               and (bool(t.get("verified")) or not verified) for t in told)
 
 
-def _remember_told(told: dict, accounts: list, sigs: list, now: float) -> None:
-    for a in accounts or [""]:
-        seen = {k: t for k, t in (told.get(str(a)) or {}).items() if now - float(t or 0) <= TOLD_KEEP_S}
-        seen.update({sg: now for sg in sigs})
-        told[str(a)] = dict(sorted(seen.items(), key=lambda kv: kv[1])[-TOLD_MAX:])
-    for a in [a for a, seen in told.items() if not seen]:
-        told.pop(a, None)
-    while len(told) > 64:
-        told.pop(next(iter(told)))
+def _remember_told(told: list, accounts: list, sigs: list, sev: str, verified: bool, now: float) -> list:
+    keep = [t for t in told if isinstance(t, dict) and now - float(t.get("at") or 0) <= TOLD_KEEP_S]
+    keep.append({"accounts": sorted(str(a) for a in accounts or []), "sigs": sorted(sigs), "sev": sev,
+                 "verified": bool(verified), "at": now})
+    return keep[-TOLD_MAX:]
 
 
 def _incidents(limit: int) -> list[dict]:
@@ -260,7 +269,7 @@ def hunt(cfg: dict | None, eng_factory=None, events=None, now: float | None = No
     now = time.time() if now is None else now
     with _lock:
         prev = config.read_json(_state_path(), {}) or {}
-        told = prev.get("told") if isinstance(prev.get("told"), dict) else {}
+        told = prev.get("told") if isinstance(prev.get("told"), list) else []
         config.write_json(_state_path(), {**prev, "at": now})
         if usage.over_soft_budget(cfg):
             return []
@@ -292,13 +301,15 @@ def hunt(cfg: dict | None, eng_factory=None, events=None, now: float | None = No
             # 02-H11: lo que escribe el modelo va al registro, a la terminal y a los avisos: sin caracteres de control
             h["accounts"] = [redact.printable(str(a))[:64] for a in (h.get("accounts") or []) if isinstance(a, str)]
             v = verify(h, d, owner)
-            v["key"], fact_sigs = story_key(d, v["cited"], v["accounts"] or h["accounts"])
+            who = v["accounts"] or h["accounts"]
+            v["key"], fact_sigs = story_key(d, v["cited"], who)
             sigs = _signal_findings(h, v) if v["verified"] else []
             signals += sigs   # la señal se renueva igual: su huella es la de los hechos, así que es la misma
-            if _nothing_new(told, v["accounts"] or h["accounts"], fact_sigs, now):
+            sev = sigs[0]["sev"] if sigs else "low"
+            if _already_told(told, who, fact_sigs, sev, v["verified"], now):
                 continue   # H8: la misma historia, con los mismos hechos, ya se contó: no se repite cada 6 h
-            _remember_told(told, v["accounts"] or h["accounts"], fact_sigs, now)
-            rec = {"kind": "incident", "finding_kind": "ai_hunt", "sev": sigs[0]["sev"] if sigs else "low",
+            told = _remember_told(told, who, fact_sigs, sev, v["verified"], now)
+            rec = {"kind": "incident", "finding_kind": "ai_hunt", "sev": sev,
                    "tier": 0, "detail": tr("AI hunt: {summary}", summary=redact.printable(str(h.get("summary") or ""))[:300]),
                    "status": (tr("verified ({n} trusted facts): added to the story of {who}", n=len(v["trusted"]),
                                  who=", ".join(v["accounts"])) if v["verified"] else
