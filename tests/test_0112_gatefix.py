@@ -229,7 +229,7 @@ class StopWatch(unittest.TestCase):
             self.g = gate.Gate({}, mode="observe")
         self.g.fd = _devnull()
         self.addCleanup(lambda: os.close(self.g.fd) if self.g.fd >= 0 else None)
-        for name, v in (("STOP_BUDGET_S", 0.2), ("RELEASE_BUDGET_S", 0.2)):
+        for name, v in (("STOP_BUDGET_S", 0.2), ("RELEASE_BUDGET_S", 0.2), ("STOP_TOTAL_S", 0.6)):
             p = mock.patch.object(gate, name, v)
             p.start()
             self.addCleanup(p.stop)
@@ -241,8 +241,35 @@ class StopWatch(unittest.TestCase):
         self.exits = []
 
     def test_a_release_that_finishes_is_left_alone(self):
+        self.g.stop.set()
         self.g.release_begun.set()
         self.g.released.set()
+        self.g.finished.set()
+        self.assertTrue(gate._watch_stop(self.g, exit_=self.exits.append))
+        self.assertEqual((self.retired, self.exits), ([], []))
+
+    def test_what_comes_after_the_release_is_watched_too(self):
+        """Revisión de tmpleak (T1): soltados los grupos, nadie vigilaba la espera al escritor ni lo último que se
+        escribe; colgados, systemd mataba con SIGKILL y la unidad quedaba «failed». Ahora el vigía sale a los
+        STOP_TOTAL_S de pedir parar, sin tocar el grupo (ya está suelto): con 0 si lo pidió una señal."""
+        import time
+        self.g.stop_signal = signal.SIGTERM
+        self.g.stop.set()
+        self.g.release_begun.set()
+        self.g.released.set()
+        t0 = time.monotonic()
+        self.assertFalse(gate._watch_stop(self.g, exit_=self.exits.append))
+        took = time.monotonic() - t0
+        self.assertEqual((self.retired, self.exits), ([], [0]))
+        self.assertGreater(took, 0.4)
+        self.assertLess(took, 2.0)
+
+    def test_a_service_that_finishes_in_time_is_left_alone(self):
+        import threading as _t
+        self.g.stop.set()
+        self.g.release_begun.set()
+        self.g.released.set()
+        _t.Timer(0.2, self.g.finished.set).start()
         self.assertTrue(gate._watch_stop(self.g, exit_=self.exits.append))
         self.assertEqual((self.retired, self.exits), ([], []))
 
@@ -349,6 +376,13 @@ class ServiceOrder(unittest.TestCase):
         self.assertLess(calls.index("mark_zones"), calls.index("READY=1"))
         self.assertLess(calls.index("READY=1"), calls.index("loop_once"))
         self.assertEqual(calls[calls.index("loop_once") + 2], "release")   # tras la vuelta (bpf_poll), lo primero
+
+    def test_the_writer_is_done_when_the_service_returns(self):
+        """El escritor esperaba hasta un minuto a despertar y escribía después: en la suite, en el directorio de estado
+        de otra prueba (la CI dejó su temporal a medio borrar); en el servicio, con el proceso ya saliendo."""
+        import threading
+        self.run_service()
+        self.assertEqual([t.name for t in threading.enumerate() if t.name == "arx-gate-writer" and t.is_alive()], [])
 
     def test_a_failure_while_starting_still_releases(self):
         calls = self.run_service(keeper_fails=True)

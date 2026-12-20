@@ -198,8 +198,12 @@ def cmd_config(args: argparse.Namespace) -> int:
 
 
 def cmd_account(args: argparse.Namespace) -> int:
-    from arx import accounts_cli
-    return accounts_cli.run(args)
+    from arx import accounts, accounts_cli
+    try:
+        return accounts_cli.run(args)
+    except accounts.BaseRefused as e:
+        print("⚠ " + str(e))
+        return 1
 
 
 def cmd_pause(args: argparse.Namespace) -> int:
@@ -282,8 +286,13 @@ def cmd_resume(_args: argparse.Namespace) -> int:
 
 
 def cmd_remote(args: argparse.Namespace) -> int:
+    from arx import accounts
     from arx.modules import remote
-    return remote.run(args)
+    try:
+        return remote.run(args)
+    except accounts.BaseRefused as e:
+        print("⚠ " + str(e))
+        return 1
 
 
 def cmd_notify(args: argparse.Namespace) -> int:
@@ -404,6 +413,13 @@ def cmd_status(args: argparse.Namespace) -> int:
               tr("  kernel brake   not available: {why}", why=str(brake.get("why") or "—")[:120]))
     print(tr("  T1 blocks      {n} active", n=len(response._load_blocks()))
           + (tr("   ⚠ SAFETY BRAKE active") if response.breaker_tripped() else ""))
+    if (mig := response.migration_problem()):   # R3: los sets de bloqueo de antes, sin su techo
+        print(tr("                 ⚠ the block sets could not be rebuilt with their element ceiling: {error}  ·  "
+                 "arx doctor", error=str(mig.get("error") or "?")[:160]))
+    for q in response.exhausted_quotas():   # B3: también los cupos propios de la red
+        if q.get("quota") != "total":
+            print(tr("                 ⚠ hourly quota used up: {quota} ({n} of {limit})", quota=response.quota_text(q),
+                     n=q["n"], limit=q["limit"]))
     pend = sum(e["n"] for e in response.pending_decisions())
     if pend:   # rc7: lo que una intrusión dejó bloqueado sin plazo y espera tu decisión
         print(tr("  decisions      {n} block(s) with no time limit wait for you   ⚠ arx blocks", n=pend))

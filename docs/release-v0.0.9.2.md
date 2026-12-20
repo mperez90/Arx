@@ -21,14 +21,13 @@ same settings, same systemd units.
     sweep in 2-5 seconds.
   - Servers, VMs and unprivileged containers are not affected: on the first two the kernel offers the process
     connector, and in unprivileged containers it does not offer fanotify.
-- **A port scan is caught within 30 seconds again.** Since 0.0.9, Arx read the kernel's scan tracker
-  at most once a minute, and only during a sweep, so a scan that started right after a read could go undetected,
-  and so unanswered, for up to about 90 seconds. Arx now reads it on every sweep, every 30 seconds, over netlink and
-  without starting any program.
+- **A port scan is caught within 30 seconds again.** Arx reads the kernel's scan tracker on every sweep, every 30
+  seconds, over netlink and without starting any program, and answers the scan in that same sweep. Since 0.0.9 it
+  read it once a minute, during a sweep, so the answer could take up to about 90 seconds.
 - **Without systemd, SSH proposals are applied again.** On a host or container without systemd, newer OpenSSH
   renames its listening process (`sshd: /usr/sbin/sshd -D [listener] …`). Arx did not recognize that name, so
-  `arx proposals apply` for an SSH setting could not reload sshd and left the setting as it was (the known
-  limitation in 0.0.9.1). Arx now recognizes it. A session process (`sshd: user [priv]`, `sshd-session`) still
+  `arx proposals apply` for an SSH setting could not reload sshd and left the setting as it was. Arx now recognizes
+  it. A session process (`sshd: user [priv]`, `sshd-session`) still
   never receives the reload, and the executable and the process start time are still checked. Hosts with systemd
   were never affected.
 

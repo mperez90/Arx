@@ -402,6 +402,10 @@ def safe_open(path: str, flags: int = os.O_RDONLY, follow: bool = True) -> int |
         return _no("bad")
     if not o_path:   # fuera de Linux no hay FUSE de usuarios que mirar
         try:
+            import stat as _stat
+            st = os.stat(path, follow_symlinks=follow)
+            if _stat.S_ISREG(st.st_mode) and _kernel_guarded(st):
+                return _no("guarded")
             return os.open(path, flags | (0 if follow else getattr(os, "O_NOFOLLOW", 0)))
         except OSError as e:
             return _no(_errwhy(e))
@@ -471,6 +475,16 @@ def safe_open(path: str, flags: int = os.O_RDONLY, follow: bool = True) -> int |
             pass
 
 
+def _kernel_guarded(st) -> bool:
+    """¿Es uno de los ficheros de Arx que el núcleo solo deja abrir al gate (statefile.kernel_guarded)? Por el inodo del
+    descriptor O_PATH ya resuelto: un enlace o una ruta cambiada entre medias no lo esquivan."""
+    try:
+        from arx import statefile
+        return statefile.kernel_guarded(st.st_dev, st.st_ino, st.st_mode, st.st_uid)
+    except Exception:  # noqa: BLE001 - sin el registro, como siempre
+        return False
+
+
 def _reopen(pfd: int, flags: int, pid: int | None) -> int | None:
     """De un O_PATH (cuyo montaje se mira primero) a un descriptor con `flags`. Cierra `pfd`. Para leer, solo un fichero
     regular o un directorio (abrir un dispositivo ya tiene efecto: /dev/watchdog)."""
@@ -480,9 +494,12 @@ def _reopen(pfd: int, flags: int, pid: int | None) -> int | None:
             return _no("risky")
         _step(pfd, pid)
         if not flags & getattr(os, "O_PATH", 0):
-            mode = os.fstat(pfd).st_mode
+            st = os.fstat(pfd)
+            mode = st.st_mode
             if not (_stat.S_ISREG(mode) or (_stat.S_ISDIR(mode) and flags & os.O_DIRECTORY)):
                 return _no("type")
+            if _stat.S_ISREG(mode) and _kernel_guarded(st):
+                return _no("guarded")   # B111b: lo que el núcleo guarda para el gate no lo abre nadie más de Arx
         return os.open(f"/proc/self/fd/{pfd}", flags)
     except OSError as e:
         return _no(_errwhy(e))

@@ -58,14 +58,22 @@ ES = {
         "actualizar el slice de mantenimiento tras actualizar el paquete",
     "dpkg --verify did not complete":
         "dpkg --verify no terminó correctamente",
-    "Arx could not run dpkg --verify; file integrity is unknown":
-        "Arx no pudo ejecutar dpkg --verify; la integridad es desconocida",
+    "Arx could not run {tool}; file integrity is unknown":
+        "Arx no pudo ejecutar {tool}; la integridad es desconocida",
     "a failed verification must not be reported as clean":
         "una verificación fallida no debe informarse como limpia",
-    "Arx could not run dpkg --verify in its isolated maintenance slice; file integrity is unknown":
-        "Arx no pudo ejecutar dpkg --verify en su slice aislado de mantenimiento; la integridad es desconocida",
-    "without an isolated dpkg, Arx must not report a clean self-check":
-        "sin un dpkg aislado, Arx no debe informar de una autocomprobación limpia",
+    "Arx could not run {tool} in its isolated maintenance slice; file integrity is unknown":
+        "Arx no pudo ejecutar {tool} en su slice aislado de mantenimiento; la integridad es desconocida",
+    "without an isolated {tool}, Arx must not report a clean self-check":
+        "sin un {tool} aislado, Arx no debe informar de una autocomprobación limpia",
+    "Arx did not take its own files as intact: {what}":
+        "Arx no dio sus propios ficheros por intactos: {what}",
+    "the rpm database's header for arx carries no signature Arx could verify":
+        "la cabecera de arx en la base de rpm no lleva una firma que Arx haya podido verificar",
+    "dpkg's checksum list for arx (arx.md5sums) is not the one Arx sealed from the signed package":
+        "la lista de sumas de arx de dpkg (arx.md5sums) no es la que Arx selló del paquete firmado",
+    "root writes the package database: only a verified signature makes it proof. Reinstall Arx from its signed repository":
+        "la base de paquetes la escribe root: solo una firma verificada la convierte en prueba. Reinstala Arx desde su repositorio firmado",
     "changed since installed: {files}":
         "cambiado desde que se instaló: {files}",
     "apt is not available":
@@ -2498,10 +2506,13 @@ ES = {
         ' · {n} marca(s) fallaron',
     'fanotify could not watch everything: run Arx as root on the host, not in a container':
         'fanotify no pudo vigilarlo todo: ejecuta Arx como root en el host, no en un contenedor',
-    'auditd is not installed: identity files, canaries and denied reads are not seen':
-        'auditd no está instalado: no se ven los ficheros de identidad, los señuelos ni las lecturas denegadas',
-    'auditd is not running: identity files, canaries, denied reads and authorship are lost':
-        'auditd no está corriendo: se pierden los ficheros de identidad, los señuelos, las lecturas denegadas y la autoría',
+    'auditd is not installed: install it and Arx also sees who opens identity files, canaries and denied reads':
+        'auditd no está instalado: instálalo y Arx también ve quién abre los ficheros de identidad, los señuelos y las '
+        'lecturas denegadas',
+    'auditd is not running: start it and Arx also sees who opens identity files, canaries and denied reads, and who '
+    'wrote what':
+        'auditd no está en marcha: arráncalo y Arx también ve quién abre los ficheros de identidad, los señuelos y las '
+        'lecturas denegadas, y quién escribió qué',
     'auditd is running; its rules cannot be read without root':
         'auditd corre; sus reglas no se pueden leer sin root',
     'run doctor with sudo':
@@ -2562,20 +2573,20 @@ ES = {
         'actualizada hace {age}',
     'Arx itself was changed: {what}':
         'Arx mismo fue modificado: {what}',
-    'reinstall it from a source you trust (apt install --reinstall ./arx_all.deb) and look at what changed it:  arx forensics':
-        'reinstálalo desde una fuente de confianza (apt install --reinstall ./arx_all.deb) y mira qué lo cambió:  arx forensics',
+    'reinstall it from a source you trust ({cmd}) and look at what changed it:  arx forensics':
+        'reinstálalo desde una fuente de confianza ({cmd}) y mira qué lo cambió:  arx forensics',
     'the integrity check could not run':
         'la comprobación de integridad no pudo ejecutarse',
-    "Arx's units are not sealed: nothing is checking that Arx itself was not changed":
-        'las unidades de Arx no están selladas: nadie comprueba que Arx mismo no haya sido modificado',
+    "Arx's units are not sealed yet: seal them and Arx checks on every sweep that it was not changed":
+        'las unidades de Arx aún no están selladas: séllalas y Arx comprueba en cada barrido que no lo han cambiado',
     'units sealed and intact':
         'unidades selladas e intactas',
     'files match their package':
         'los ficheros coinciden con su paquete',
     'file check skipped: this is not the packaged copy':
         'comprobación de ficheros omitida: no es la copia del paquete',
-    'the revive timer is not active: if the guard dies, nothing brings it back':
-        'el temporizador de reanimación no está activo: si el guardián muere, nada lo devuelve',
+    'the revive timer is not active: turn it on and the guard is brought back if it ever dies':
+        'el temporizador de reanimación no está activo: actívalo y el guardián vuelve si alguna vez se cae',
     'revive timer active':
         'temporizador de reanimación activo',
     'no model configured: Arx works without one (it only loses the second opinion on new logins)':
@@ -2769,9 +2780,10 @@ ES = {
         'registrar y avisar: Arx repone él mismo sus reglas de auditoría',
     'without them Arx loses authorship, canaries and denied reads':
         'sin ellas Arx pierde la autoría, los señuelos y las lecturas denegadas',
-    'auditd is not running: writes to identity files, canaries, denied reads and authorship are not seen':
-        'auditd no está en marcha: no se ven las escrituras en ficheros de identidad, los señuelos, las lecturas '
-        'denegadas ni la autoría',
+    'auditd is not running: start it and Arx also sees writes to identity files, canaries, denied reads and who '
+    'wrote what':
+        'auditd no está en marcha: arráncalo y Arx también ve las escrituras en ficheros de identidad, los señuelos, '
+        'las lecturas denegadas y quién escribió qué',
     'stopping auditd is a classic step to blind a host; it can also be an admin':
         'parar auditd es un paso clásico para dejar ciego un servidor; también puede ser un administrador',
     "auditd restarted and dropped Arx's audit rules: {n} put back":
@@ -3586,8 +3598,8 @@ ES = {
         'No se pudo emparejar: {e}',
     "✓ Paused until {until} UTC. Every witness has been told (and tells you, in case it wasn't you).":
         '✓ En pausa hasta las {until} UTC. Todos los testigos lo saben (y te lo avisan, por si no fuiste tú).',
-    '  witnesses      none: if someone stops Arx, only its own alert reports it (arx witness add)':
-        '  testigos       ninguno: si alguien para Arx, solo lo cuenta su propio aviso (arx witness add)',
+    '  witnesses      none: add one and another machine also tells you if Arx stops (arx witness add)':
+        '  testigos       ninguno: añade uno y otra máquina también te avisa si Arx se para (arx witness add)',
     '✓ ok':
         '✓ bien',
     '      last beat accepted {ago} · log sent up to seq {seq} · {n} lines in total':
@@ -3790,8 +3802,8 @@ ES = {
         '  testigo externo: {v}',
     '{n} witness(es), a signed beat every {s} s':
         '{n} testigo(s), un latido firmado cada {s} s',
-    'none (arx witness add): if someone stops Arx, only its own alert reports it':
-        'ninguno (arx witness add): si alguien para Arx, solo lo cuenta su propio aviso',
+    'none (arx witness add): add one and another machine also tells you if Arx stops':
+        'ninguno (arx witness add): añade uno y otra máquina también te avisa si Arx se para',
     'Incident log: sealed chain {id} · line {seq} · {state}':
         'Registro de incidentes: cadena sellada {id} · línea {seq} · {state}',
     'intact':
@@ -3800,8 +3812,8 @@ ES = {
         '⚠ {p} problema(s), {t} manipulación(es) anotadas (arx log verify)',
     'Arx is being upgraded':
         'Arx se está actualizando',
-    'no external witness: if someone stops or freezes Arx, only its own alert reports it':
-        'sin testigo externo: si alguien para o congela Arx, solo lo cuenta su propio aviso',
+    'no external witness configured: pair one so another machine also tells you if Arx stops':
+        'sin testigo externo: empareja uno y otra máquina también te avisa si Arx se para',
     'another host:  sudo arx witness install  ·  here:  sudo arx witness add …  (or a dead-man URL:  sudo arx witness deadman <url>)':
         'en otro host:  sudo arx witness install  ·  aquí:  sudo arx witness add …  (o una URL dead-man:  sudo arx witness deadman <url>)',
     'incident log sealed and intact ({n} lines)':
@@ -3952,6 +3964,20 @@ ES = {
         'no venía en la imagen de un contenedor inmutable ({image})',
     '⚠ gate: stopping took too long; letting go of the permission group and leaving':
         '⚠ gate: parar tardaba demasiado; suelta el grupo de permiso y sale',
+    '⚠ gate: its last writes took too long; leaving without them':
+        '⚠ gate: lo último que escribía tardaba demasiado; sale sin ello',
+    '⚠ gate: the thread that writes what it sees could not start ({e}); it tries again':
+        '⚠ gate: el hilo que escribe lo que ve no pudo arrancar ({e}); lo vuelve a intentar',
+    '⚠ gate: the thread that writes what it sees died ({e}); starting it again':
+        '⚠ gate: el hilo que escribe lo que ve murió ({e}); se arranca otra vez',
+    '⚠ gate: what it sees could not be written ({e}); it goes on deciding and tries again':
+        '⚠ gate: no pudo escribir lo que ve ({e}); sigue decidiendo y lo vuelve a intentar',
+    '▸ gate: what it sees is written again':
+        '▸ gate: lo que ve vuelve a escribirse',
+    '⚠ gate: its state could not be written ({e})':
+        '⚠ gate: no pudo escribir su estado ({e})',
+    '⚠ gate: its configuration could not be read again ({e}); it goes on with what it has':
+        '⚠ gate: no pudo volver a leer su configuración ({e}); sigue con la que tenía',
     '⚠ gate: the permission group could not take its high descriptor ({why})':
         '⚠ gate: el grupo de permiso no pudo quedarse en su descriptor alto ({why})',
     '⚠ gate: the kernel barrier against new processes is not in place ({why}); the Python one is':
@@ -7234,8 +7260,18 @@ ES = {
         'el modo de Arx (mode.json)',
     'the maintenance pause (pause.json)':
         'la pausa de mantenimiento (pause.json)',
-    "Arx's files change only through Arx. If it was you, make it yours:  sudo arx protect adopt":
-        "los ficheros de Arx solo cambian a través de Arx. Si fuiste tú, hazlo tuyo:  sudo arx protect adopt",
+    "Arx's files change only through Arx. If it was you, make it yours:  sudo arx protect adopt  · if it was not:  sudo "
+    "arx protect revert":
+        "los ficheros de Arx solo cambian a través de Arx. Si fuiste tú, hazlo tuyo:  sudo arx protect adopt  · si no "
+        "fuiste tú:  sudo arx protect revert",
+    "{file} is much larger than anything Arx writes there ({size}): self-protection did not read it and keeps what it "
+    "holds":
+        "{file} es mucho más grande que nada que Arx escriba ahí ({size}): la autoprotección no lo ha leído y se queda "
+        "con lo que tiene",
+    "{file} was rewritten while an Arx command was changing it ({what}), and no Arx process explains it: "
+    "self-protection decided with what the command had read":
+        "{file} se reescribió mientras una orden de Arx lo cambiaba ({what}), y ningún proceso de Arx lo explica: la "
+        "autoprotección decidió con lo que la orden había leído",
     'Make these changes yours? [y/N] ':
         '¿Hacer tuyos estos cambios? [s/N] ',
     '{file} changed without an Arx account behind the change ({what}): self-protection does not take it':
@@ -8141,6 +8177,12 @@ ES = {
         'privilegiado, compartiendo los procesos del host, con el socket del runtime o el disco del host dentro: una orden lleva a un intruso del contenedor al host. Si se desplegó así a propósito: arx accept',
     "a process of container {cid} ({image}) is outside it, in the host's {what}: {exe} (pid {pid})":
         'un proceso del contenedor {cid} ({image}) está fuera de él, en el {what} del host: {exe} (pid {pid})',
+    "{exe} (pid {pid}) runs locked in a chroot of the host ({root}), in cgroup {cgroup}. The kernel marked it for that root, and it started before Arx was watching, so its birth cannot show that it did not come from a container":
+        "{exe} (pid {pid}) corre encerrado en un chroot del host ({root}), en el cgroup {cgroup}. El núcleo lo marcó por esa raíz, y arrancó antes de que Arx escuchara, así que su nacimiento no puede mostrar que no venga de un contenedor",
+    "a service that locks itself in a chroot (dhcpcd, named, postfix) looks like this when it started before Arx was watching. If this one is yours: arx accept (it accepts only this program, in this chroot and this cgroup)":
+        "un servicio que se encierra en un chroot (dhcpcd, named, postfix) se ve así cuando arrancó antes de que Arx escuchara. Si este es tuyo:  arx accept (acepta solo este programa, en este chroot y en este cgroup)",
+    "a process the kernel saw run inside a container or a chroot (cgroup {cgroup}) is outside it, in the host's {what}: {exe} (pid {pid})":
+        'un proceso que el núcleo vio ejecutar dentro de un contenedor o de un chroot (cgroup {cgroup}) está fuera de él, en el {what} del host: {exe} (pid {pid})',
     "from there it sees and changes the host's files as the host: a container escape (nsenter, a mounted host disk, a runtime socket). With --enforce the container is frozen whole":
         'desde ahí ve y cambia los ficheros del host como el host: una huida del contenedor (nsenter, el disco del host montado, un socket del runtime). Con --enforce el contenedor se congela entero',
     'inside container {cid} ({image}) someone ran {exe}: {argv}':
@@ -8623,10 +8665,61 @@ ES = {
         'puede que otro programa tenga ese grupo NFLOG (¿ulogd?):  sudo ss -A netlink  ·  Arx lo reintenta solo; si sigue:  sudo systemctl restart arx',
     '{name} works again after failing {n} time(s)':
         '{name} vuelve a funcionar tras fallar {n} vez/veces',
-    '{name} failed {n} of its last {m} runs ({error}): what it watches is not seen until it works again':
-        '{name} falló {n} de sus últimas {m} vueltas ({error}): lo que vigila no se ve hasta que vuelva a funcionar',
-    "Arx's audit rules could not be loaded ({error}): writes to identity files, canaries, denied reads and authorship are not seen until they load; Arx retries every {m} min":
-        'no se pudieron cargar las reglas de audit de Arx ({error}): las escrituras en ficheros de identidad, los cebos, las lecturas negadas y la autoría no se ven hasta que carguen; Arx lo reintenta cada {m} min',
+    '{name} failed {n} of its last {m} runs ({error}): Arx keeps retrying it, and what it watches is back in view as '
+    'soon as it works again':
+        '{name} falló {n} de sus últimas {m} vueltas ({error}): Arx lo sigue reintentando, y lo que vigila vuelve a verse '
+        'en cuanto funcione',
+    "Arx's audit rules could not be loaded ({error}): Arx retries every {m} min, and once they load it also sees "
+    "writes to identity files, canaries, denied reads and who wrote what":
+        'no se pudieron cargar las reglas de audit de Arx ({error}): Arx lo reintenta cada {m} min, y en cuanto carguen '
+        'también ve las escrituras en ficheros de identidad, los cebos, las lecturas negadas y quién escribió qué',
+    "the file holds changes Arx's gate does not recognize ({what}): nothing was written. If they are yours:  sudo arx "
+    "protect adopt  · if not:  sudo arx protect revert":
+        'el fichero tiene cambios que el gate de Arx no reconoce ({what}): no se escribió nada. Si son tuyos:  sudo arx '
+        'protect adopt  · si no:  sudo arx protect revert',
+    "Arx's gate did not answer, and these files only change with it: nothing was written. Try again in a moment (is "
+    "arx-gate running?)":
+        'el gate de Arx no contestó, y estos ficheros solo cambian con él: no se escribió nada. Prueba otra vez en un '
+        'momento (¿está en marcha arx-gate?)',
+    "this command no longer knows what it read from the file: nothing was written. Try again":
+        'esta orden ya no sabe qué leyó del fichero: no se escribió nada. Prueba otra vez',
+    "Arx's gate is busy with another command: nothing was written. Try again in a moment":
+        'el gate de Arx está atendiendo otra orden: no se escribió nada. Prueba otra vez en un momento',
+    "what Arx's gate has to check is larger than it accepts at once: nothing was written":
+        'lo que el gate de Arx tiene que comprobar es más grande de lo que acepta de una vez: no se escribió nada',
+    "Arx's gate did not accept the request as it came: nothing was written. Try again":
+        'el gate de Arx no aceptó la petición tal como llegó: no se escribió nada. Prueba otra vez',
+    "Arx's gate no longer recognizes this command's pass (it expired): nothing was written. Run it again":
+        'el gate de Arx ya no reconoce el pase de esta orden (caducó): no se escribió nada. Vuelve a ejecutarla',
+    "account {name} removed, but its remote devices were not ({ids}):  sudo arx remote remove <id>":
+        'cuenta {name} borrada, pero sus equipos de arx remote no ({ids}):  sudo arx remote remove <id>',
+    "put back what Arx's gate holds in the files that were changed by hand (an account with configure)":
+        'volver a lo que tiene el gate de Arx en los ficheros cambiados a mano (una cuenta con configure)',
+    "Nothing to put back: the gate is not checking the Arx accounts here.":
+        'Nada que reponer: aquí el gate no comprueba las cuentas de Arx.',
+    "Put back as self-protection holds it:":
+        'Se repone como lo tiene la autoprotección:',
+    "Put these back? [y/N] ":
+        '¿Reponerlo? [s/N] ',
+    "Nothing was put back.":
+        'No se repuso nada.',
+    "What self-protection holds, or what is on disk, changed while you answered: nothing was put back. Run it again to "
+    "see it as it is now.":
+        'Lo que tiene la autoprotección, o lo que hay en disco, cambió mientras contestabas: no se repuso nada. Vuelve a '
+        'ejecutarlo para verlo como está ahora.',
+    "Put back, but the pass expired before Arx's gate could confirm it: run  sudo arx protect revert  again to check it":
+        'Repuesto, pero el pase caducó antes de que el gate de Arx pudiera confirmarlo: vuelve a ejecutar  sudo arx '
+        'protect revert  para comprobarlo',
+    "Put back, but what is on disk is not yet what self-protection holds: {what}":
+        'Repuesto, pero lo que hay en disco aún no es lo que tiene la autoprotección: {what}',
+    "✓ Put back: what is on disk is again what self-protection holds.":
+        '✓ Repuesto: lo que hay en disco vuelve a ser lo que tiene la autoprotección.',
+    "authenticator secrets not taken by the gate: {v}":
+        'secretos del autenticador que el gate no tomó: {v}',
+    "{file}: as self-protection holds it":
+        '{file}: como lo tiene la autoprotección',
+    "accounts: {v}":
+        'cuentas: {v}',
     "auditctl hanging or failing leaves auditd without Arx's rules while everything else looks fine":
         'un auditctl colgado o que falla deja auditd sin las reglas de Arx mientras todo lo demás parece en orden',
     'a copy of {path} in /run/arx/overlay was not left there by Arx (only its memory-only state files go there): discarded without reading it':
@@ -9015,6 +9108,22 @@ ES = {
         "enlace que ya no es el suyo: {h}",
     "the credential canary was not refused":
         "el canario de credenciales no se negó",
+    "not checked: the gate does not answer (see the service check)":
+        "sin comprobar: el gate no contesta (mira la comprobación del servicio)",
+    "kernel shield not active: {why}":
+        "escudo del núcleo sin activar: {why}",
+    "the gate did not load it":
+        "el gate no lo cargó",
+    "{n} programs loaded":
+        "{n} programas cargados",
+    "what did not load leaves that limit open on this server; send this report (arx doctor --json) and look at: sudo arx protect modules status":
+        "lo que no cargó deja ese límite abierto en este servidor; manda este informe (arx doctor --json) y mira: sudo arx protect modules status",
+    "{h} loaded in a lesser variant (the kernel refused the full one) → {why}":
+        "{h} cargó en una variante menor (el núcleo rechazó la completa) → {why}",
+    "this kernel has the {h} hook but not what Arx reads from it ({what})":
+        "este núcleo tiene el gancho {h} pero no lo que Arx lee de él ({what})",
+    "the session maps could not be created: {e}":
+        "no se pudieron crear los mapas de sesión: {e}",
     "the kernel shield is incomplete: {parts}":
         "el escudo del núcleo está incompleto: {parts}",
     "what did not load or no longer answers leaves that limit open again on this server":
@@ -9331,8 +9440,12 @@ ES = {
         'sin un canal de ecos firmado y fresco desde el {when} UTC: el uso de un cebo no llegaría a este servidor (relevo o autoridad caídos, un filtro de red, o alguien reteniendo el canal). Míralo:  sudo arx canaries echo',
     'canary echo key missing or changed: {n} bait(s) cannot open their echo':
         'falta o cambió la llave del eco de los canarios: {n} cebo(s) no pueden abrir su eco',
-    "canary.keys was deleted, replaced or no longer opens on this machine, or echoes arrive that it cannot open: a use of those baits would go unseen. If you did not do it, someone with root touched Arx's state. Plant new ones:  sudo arx canaries rotate --new-key":
-        'canary.keys se borró, se cambió o ya no abre en esta máquina, o llegan ecos que no puede abrir: el uso de esos cebos pasaría sin verse. Si no fuiste tú, alguien con root tocó el estado de Arx. Planta otros:  sudo arx canaries rotate --new-key',
+    "canary.keys was deleted, replaced or no longer opens on this machine, or echoes arrive that it cannot open: "
+    "plant new baits and their use is reported again. If you did not do it, someone with root touched Arx's state:  "
+    "sudo arx canaries rotate --new-key":
+        'canary.keys se borró, se cambió o ya no abre en esta máquina, o llegan ecos que no puede abrir: planta cebos '
+        'nuevos y su uso vuelve a avisarse. Si no fuiste tú, alguien con root tocó el estado de Arx:  '
+        'sudo arx canaries rotate --new-key',
     'relay flooded: {n} use(s) of {path} were not recorded':
         'relevo inundado: {n} uso(s) de {path} no se guardaron',
     "the first uses of a bait always arrive; these came after them, while someone was flooding the relay's limits. The bait is in use: treat it as an intrusion":
@@ -9645,6 +9758,18 @@ ES = {
         "systemctl no respondió en {s} s: vuelve a intentarlo",
     "  nftables did not answer: remove Arx's table by hand with  sudo nft delete table inet arx":
         "  nftables no respondió: quita a mano la tabla de Arx con  sudo nft delete table inet arx",
+    "  The scripts you write from this session while it is open, where your services keep theirs, count as yours: a "
+    "service that runs them is not stopped.":
+        "  Los scripts que escribas desde esta sesión mientras está abierta, donde tus servicios tienen los suyos, "
+        "cuentan como tuyos: un servicio que los ejecute no se para.",
+    "if it is your deployment: arx accept, with your account; to deploy without stopping the service, open Arx's "
+    "window first (arx protect unlock) and write it from that session":
+        "si es tu despliegue: arx accept, con tu cuenta; para desplegar sin parar el servicio, abre antes la ventana de "
+        "Arx (arx protect unlock) y escríbelo desde esa sesión",
+    "{unit} ran {script}, written {s} s before by the account {account} with Arx's window open, from the session that "
+    "opened it: allowed":
+        "{unit} ejecutó {script}, escrito {s} s antes por la cuenta {account} con la ventana de Arx abierta, desde la "
+        "sesión que la abrió: permitido",
     "{n} block(s) could not be checked or put back in the kernel: an error inside Arx (counted in arx doctor)":
         "{n} bloqueo(s) no se pudieron comprobar ni reponer en el kernel: un error dentro de Arx (contado en arx doctor)",
     "the others were put back; the next sweep tries these again":
@@ -9732,4 +9857,98 @@ ES = {
         "      ⚠ hoy no se puede: {why}",
     "arx proposals apply {pid} (read first what it changes in: arx proposals; it takes effect after a reboot)":
         "arx proposals apply {pid} (antes lee qué cambia en: arx proposals; entra en vigor al reiniciar)",
+    "SAFETY BRAKE: the hourly quota of {quota} is used up ({n} of {limit}) → observing only":
+        "FRENO DE SEGURIDAD: agotado el cupo por hora de {quota} ({n} de {limit}) → solo observo",
+    "blocks of addresses with verified evidence":
+        "bloqueos de direcciones con prueba verificada",
+    "blocks for port scans (SYN packets anyone can forge)":
+        "bloqueos por escaneo (paquetes SYN que cualquiera falsifica)",
+    "other network actions":
+        "otras acciones de red",
+    "actions on processes":
+        "acciones sobre procesos",
+    "actions on services":
+        "acciones sobre servicios",
+    "other actions":
+        "otras acciones",
+    "automatic actions on this host":
+        "acciones automáticas sobre este servidor",
+    "actions on {origin}":
+        "acciones sobre {origin}",
+    "distributed SSH brute force: {n} addresses with {fails} rejected credentials in 24 h, each below the per-address threshold (accounts tried from many addresses: {users}{nets})":
+        "fuerza bruta SSH repartida: {n} direcciones con {fails} credenciales rechazadas en 24 h, cada una por debajo del umbral por dirección (cuentas probadas desde muchas direcciones: {users}{nets})",
+    "; networks with most addresses: {nets}":
+        "; redes con más direcciones: {nets}",
+    "part of a distributed campaign of {n} addresses":
+        "parte de una campaña repartida de {n} direcciones",
+    "who logs in or what gives root is never made normal by repetition":
+        "quién entra o qué da root nunca se vuelve normal por repetirse",
+    "it arrived with high severity":
+        "llegó con gravedad alta",
+    "it is part of an intrusion or an attack story":
+        "forma parte de una intrusión o de una historia de ataque",
+    "Arx acted on it or it waits for someone's word":
+        "Arx actuó sobre ello o espera la palabra de alguien",
+    "it belongs to the contained account {user}":
+        "es de la cuenta contenida {user}",
+    "it is in quarantine":
+        "está en cuarentena",
+    "it lives where malware lives (a place anyone can write, or a hidden one)":
+        "vive donde vive el malware (un sitio que cualquiera escribe, u oculto)",
+    "it no longer exists":
+        "ya no existe",
+    "seen on {days} different days since {v}, with nobody reviewing it":
+        "visto en {days} días distintos desde {v}, sin que nadie lo revisara",
+    " · and {days} day(s) of a distributed campaign that keeps each address below the threshold: without passwords it cannot get in, whatever its size":
+        " · y {days} día(s) de una campaña repartida que deja cada dirección por debajo del umbral: sin contraseñas no puede entrar, sea del tamaño que sea",
+    "log and alert; each address of the campaign with enough proof is blocked on its own":
+        "registrar y avisar; cada dirección de la campaña con prueba suficiente se bloquea por su cuenta",
+    "blocking a whole campaign by its pattern would also cut whoever mistypes a password once: only addresses that already failed several times like the campaign are blocked":
+        "bloquear una campaña entera por su patrón cortaría también a quien se equivoca una vez de contraseña: solo se bloquean las direcciones que ya fallaron varias veces como la campaña",
+    "                 ⚠ hourly quota used up: {quota} ({n} of {limit})":
+        "                 ⚠ cupo por hora agotado: {quota} ({n} de {limit})",
+    "one campaign spread over many addresses so that none reaches the threshold; Arx blocks each address that keeps failing like the campaign, and the networks it comes from · with SSH keys only, a campaign like this cannot work:  arx proposals":
+        "una sola campaña repartida entre muchas direcciones para que ninguna llegue al umbral; Arx bloquea cada dirección que sigue fallando como la campaña, y las redes de las que viene · con SSH solo con llaves, una campaña así no puede funcionar:  arx proposals",
+    "⚠ Hourly quotas used up: ":
+        "⚠ Cupos por hora agotados: ",
+    "what an account or a program does (scans, tunnels, connections) is never made normal by repetition":
+        "lo que hace una cuenta o un programa (barridos, túneles, conexiones) nunca se vuelve normal por repetirse",
+    "not applied: {pid} is not proposed as normal ({why}); if you are sure:  arx accept {pid}":
+        "no aplicado: {pid} no está propuesto como normal ({why}); si estás seguro:  arx accept {pid}",
+    "not seen on enough different days yet":
+        "aún no se ha visto en suficientes días distintos",
+    " · someone this server knows logs in from this address: blocked for a short time; if it is yours:  arx unblock {ip}":
+        " · alguien que este servidor conoce entra desde esta dirección: bloqueada por poco tiempo; si es tuya:  arx unblock {ip}",
+    "someone this server knows logs in from that IP with these same accounts: usually a stale password in a script or a mistyped one; alert, check that machine":
+        "alguien que este servidor conoce entra desde esa IP con estas mismas cuentas: suele ser una contraseña vieja en un script o una mal escrita; aviso, revisa esa máquina",
+    "block the origin, if you confirm":
+        "bloquear el origen, si lo confirmas",
+    "{user} logged in from a place the sealed baseline knows for it, after failing on that same account: it may be its owner mistyping, or its password guessed":
+        "{user} entró desde un sitio que la base sellada conoce para esa cuenta, tras fallar en esa misma cuenta: puede ser su dueño equivocándose, o su contraseña adivinada",
+    "blocks for guessed passwords":
+        "bloqueos por contraseñas adivinadas",
+    "brakes on connection floods":
+        "frenos a inundaciones de conexiones",
+    "actions on new ports":
+        "acciones sobre puertos nuevos",
+    "{n} more blocks released early to stay within {max}":
+        "{n} bloqueos más soltados antes de tiempo para no pasar de {max}",
+    "automatic blocks are at their ceiling with stronger evidence: this address is watched, not blocked yet":
+        "los bloqueos automáticos están en su techo con pruebas más fuertes: esta dirección queda vigilada, aún sin bloquear",
+    "network {net}: blocked as a whole for a short time, the automatic blocks are at their ceiling ({n} of its addresses already in)":
+        "red {net}: bloqueada entera por poco tiempo, los bloqueos automáticos están en su techo ({n} de sus direcciones ya dentro)",
+    "covered by the block of its network {net} for a short time (the automatic blocks are at their ceiling)":
+        "cubierta por el bloqueo de su red {net} por poco tiempo (los bloqueos automáticos están en su techo)",
+    "already covered by the block of its network {net}":
+        "ya cubierta por el bloqueo de su red {net}",
+    "                 ⚠ the block sets could not be rebuilt with their element ceiling: {error}  ·  arx doctor":
+        "                 ⚠ los sets de bloqueo no se pudieron rehacer con su techo de elementos: {error}  ·  arx doctor",
+    "the block sets could not be rebuilt with their element ceiling ({tries} tries, last {at}): {error}":
+        "los sets de bloqueo no se pudieron rehacer con su techo de elementos ({tries} intentos, el último {at}): {error}",
+    "Arx retries every hour; send this line to support if it keeps failing":
+        "Arx lo reintenta cada hora; si sigue fallando, envía esta línea al soporte",
+    "already slowed down in the kernel":
+        "ya frenada en el núcleo",
+    "automatic blocks are at their ceiling with stronger evidence: new SSH connections from this address are slowed down in the kernel ({d})":
+        "los bloqueos automáticos están en su techo con pruebas más fuertes: las conexiones SSH nuevas desde esta dirección se frenan en el núcleo ({d})",
 }

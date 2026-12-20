@@ -511,6 +511,8 @@ class S4_RemovingArxWithTheGateStopped(_Restart):
         self.start()
         self.sweep()
         self.k = None
+        self.assertEqual(self.sweep(), [], "B111a: un reinicio normal no es una caída")
+        selfprotect._gate_seen["silent_since"] = time.monotonic() - selfprotect.GATE_SILENT_GRACE_S - 1
         f = self.sweep()
         self.assertEqual(f[0]["sev"], "high")
         self.assertIn("arx-gate", f[0]["why"])

@@ -30,6 +30,7 @@ IDS = ["version", "service", "exec_watch", "file_watch", "vitals", "auditd", "ma
        "fuse",     # 0.1.2 · límites (L4-7): user_allow_other deja a un usuario montar un FUSE que root lee
        "packages", "log_anchor",   # 0.1.2 · lim-confianza (L3-1, L3-2): manifiestos y ancla externa del registro
        "tpm",                      # revisión de L3 (R6): el estado del gate sellado al TPM y la atadura de arranque
+       "kshield",                  # 0.1.2: un programa del escudo del núcleo que no cargó, con su porqué
        "dns_boot"]                 # 0.1.2: el vigía del DNS desde el arranque (arx-dnsearly)
 
 
@@ -1002,10 +1003,23 @@ class DeadlineTests(Host):
     """HZ#M6-4: doctor tiene un plazo total; lo que no contesta a tiempo sale ⚠ «sin respuesta», y las demás
     comprobaciones no esperan a la colgada."""
 
+    def _hold_until_cleanup(self):
+        """Lo que retiene a las comprobaciones, soltado al acabar; y esperadas antes de seguir: una que siguiera
+        después escribiría en el directorio de estado de la prueba siguiente (carrera con su rmtree)."""
+        import threading
+        release = threading.Event()
+
+        def join_checks():
+            for t in threading.enumerate():
+                if t.name.startswith("arx-doctor-") and t.is_alive():
+                    t.join(10)
+        self.addCleanup(join_checks)
+        self.addCleanup(release.set)
+        return release
+
     def test_a_check_that_hangs_is_a_warning_and_the_rest_are_not_delayed(self):
         import time
-        release = __import__("threading").Event()
-        self.addCleanup(release.set)
+        release = self._hold_until_cleanup()
 
         def hangs(ctx):
             release.wait(30)
@@ -1024,8 +1038,7 @@ class DeadlineTests(Host):
 
     def test_a_hung_subprocess_is_cut_at_the_deadline_not_after_its_own_timeout(self):
         import time
-        release = __import__("threading").Event()
-        self.addCleanup(release.set)
+        release = self._hold_until_cleanup()
         self.answers.clear()
         real_run = self.doc._run
 

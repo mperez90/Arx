@@ -64,7 +64,7 @@ class Brake(unittest.TestCase):
                                                                                            "exe": "/usr/bin/python3"}}))
 
     def test_network_noise_does_not_blind_process_containment(self):
-        for i in range(r.CLASS_LIMIT["net"]):
+        for i in range(r.CLASS_LIMIT["scan"]):   # H3: los escaneos tienen su propio cupo
             self.spend(scan(f"198.51.100.{i}"))
         self.assertTrue(r.breaker_tripped(NOW, "high", scan("198.51.100.250")))
         self.assertFalse(r.breaker_tripped(NOW, "high", exe("/tmp/.x")))
@@ -98,7 +98,7 @@ class Brake(unittest.TestCase):
         self.assertEqual(r.brake_origin(scan("203.0.113.9")), "ip:203.0.113.9")
         self.assertEqual(r.brake_origin(exe("/tmp/.x")), "unit:app.service")
         self.assertTrue(r.brake_origin({"kind": "x", "detail": "y"}).startswith("fp:"))
-        self.assertEqual(r.brake_class(scan("1.2.3.4")), "net")
+        self.assertEqual(r.brake_class(scan("1.2.3.4")), "scan")   # H3: lo que solo tiene SYN, en su cupo
         self.assertEqual(r.brake_class(exe("/tmp/.x")), "proc")
         self.assertEqual(r.brake_class({"kind": "algo_nuevo"}), "other")
 

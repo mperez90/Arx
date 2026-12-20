@@ -108,10 +108,19 @@ HEAD_TEXT_MAX = 0.85
 HEAD_ENTROPY_MIN = 4.5
 
 
+def _kernel_guarded(path: str) -> bool:
+    """B111b: los ficheros de Arx que el núcleo guarda para el gate no se leen ni para juzgarlos (statefile)."""
+    try:
+        from arx import statefile
+        return statefile.guarded_path(path)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def destroyed(path: str) -> bool | None:
     """True si el fichero ya no empieza como promete su extensión y lo que hay parece cifrado (destruido); False si
     empieza bien; None si no se sabe (otra extensión, vacío, ilegible o sin firma pero sin aspecto de cifrado)."""
-    if not EXT_MAGIC.get(_promised_ext(path)):
+    if not EXT_MAGIC.get(_promised_ext(path)) or _kernel_guarded(path):
         return None
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
@@ -319,6 +328,8 @@ def known_format(data: bytes) -> bool:
 
 def looks_encrypted(path: str) -> bool | None:
     """True si lo que hay al principio parece cifrado; False si no; None si no se puede leer o es pequeño."""
+    if _kernel_guarded(path):
+        return None
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NOATIME", 0)
                      | getattr(os, "O_NONBLOCK", 0))
@@ -855,6 +866,8 @@ def destroyed_system(path: str, head: bytes | None = None) -> bool | None:
     cifrado o aleatorio sin la cabecera de ningún formato que viva ahí, si es todo ceros (shred -z, dd if=/dev/zero), o
     si es uno de los que no pueden quedar vacíos y está vacío; None si no se sabe (pequeño, ilegible)."""
     if head is None:
+        if _kernel_guarded(path):
+            return None
         try:
             fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
         except OSError:

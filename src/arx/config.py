@@ -56,6 +56,20 @@ def _first_writable(candidates: list[Path], private: bool) -> Path:
 # un 25 % de la CPU del barrido (Path.home() bajo systemd, sin HOME, consulta la base de usuarios cada vez), más un
 # mkdir y un chmod. Se vuelve a resolver si cambia la variable o si el directorio ya no existe.
 _dirs: dict[tuple, Path] = {}
+# Los directorios de ARX_STATE_DIR / ARX_CONFIG_DIR que este proceso ya usó. Si después desaparecen CON la carpeta de
+# encima, alguien quitó todo el árbol (una desinstalación, el temporal de una prueba que acabó): lo que llegue tarde
+# (un hilo, lo que se guarda al salir) no lo vuelve a crear entero. Solo se rehace el último tramo, como siempre que
+# se borra el directorio mismo. Aparte de `_dirs`, que se puede vaciar para volver a resolver.
+_used_env_dirs: set[str] = set()
+
+
+def _env_dir(env: str) -> Path:
+    p = Path(env)
+    if str(p) in _used_env_dirs and not p.parent.is_dir():
+        raise FileNotFoundError(errno.ENOENT, os.strerror(errno.ENOENT), str(p.parent))
+    p = _first_writable([p], True)
+    _used_env_dirs.add(str(p))
+    return p
 
 
 def _resolved(kind: str, env_name: str, system: str, home_tail: tuple) -> Path:
@@ -65,7 +79,7 @@ def _resolved(kind: str, env_name: str, system: str, home_tail: tuple) -> Path:
     if hit is not None and hit.is_dir():
         return hit
     if env:
-        p = _first_writable([Path(env)], True)
+        p = _env_dir(env)
     else:
         try:  # el del sistema primero: Path.home() solo si no se puede
             p = _first_writable([Path(system)], True)
@@ -372,6 +386,12 @@ def take_corrupt_events() -> list[dict]:
 # es lo que ya hay, y el fichero sigue siendo el que dejamos nosotros, no se toca el disco.
 WRITE_MEMORY_MAX = 256
 _last_written: dict[str, tuple[bytes, tuple | None]] = {}
+# revisión de cuentasfix2 (V4): lo que este proceso escribió en los ficheros que se anuncian al gate, para mandárselo tal
+# cual (el gate decide con eso, sin volver a leer el fichero). Se olvida al anunciarlo, y lo escrito
+# hace más de WRITTEN_FRESH_S (lo que dura el pase de una orden) ya no es de la orden que anuncia.
+ANNOUNCED_NAMES = ("accounts.json", "secrets.json", "config.json", "mode.json", "pause.json", "remote.json")
+WRITTEN_FRESH_S = 120.0
+_written_raw: dict[str, tuple[bytes, float]] = {}
 
 
 def _file_sig(path: Path) -> tuple | None:
@@ -1109,7 +1129,7 @@ def run_dir() -> Path | None:
     if os.environ.get("ARX_STATE_DIR"):
         try:
             return state_dir() / ".run"
-        except SystemExit:
+        except (OSError, SystemExit):   # también el árbol quitado entero (_env_dir): sin él, como sin sitio
             return None
     return Path("/run/arx")
 
@@ -1319,6 +1339,31 @@ def write_json(path: Path, data, soft: bool = False, despite_rest: bool = False)
     return ok
 
 
+def written_content(path):
+    """Lo que este proceso escribió en `path` (de ANNOUNCED_NAMES) desde que lo anunció por última vez, hace menos de
+    WRITTEN_FRESH_S, ya leído como JSON; None si nada."""
+    got = _written_raw.get(str(Path(path)))
+    if got is None or not 0 <= time.monotonic() - got[1] <= WRITTEN_FRESH_S:
+        return None
+    try:
+        return _parse(got[0])
+    except ValueError:
+        return None
+
+
+def forget_written(path) -> None:
+    _written_raw.pop(str(Path(path)), None)
+
+
+def written_sha256(path) -> str | None:
+    """La huella (sha256) de lo último que este proceso escribió en `path` con write_json, si lo recuerda y el fichero
+    sigue siendo ese (si otro lo cambió después, no se da una huella vieja)."""
+    prev = _last_written.get(str(Path(path)))
+    if not prev or prev[1] is None or prev[1] != _file_sig(Path(path)):
+        return None
+    return prev[0].hex()
+
+
 def _notify_written(path: Path) -> None:
     for obs in list(_write_observers):
         try:
@@ -1430,6 +1475,8 @@ def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False)
     if key not in _last_written and len(_last_written) >= WRITE_MEMORY_MAX:
         _last_written.pop(next(iter(_last_written)))  # acotado: lo más antiguo se olvida y se vuelve a escribir una vez
     _last_written[key] = (digest, _file_sig(path))
+    if path.name in ANNOUNCED_NAMES:
+        _written_raw[key] = (raw, time.monotonic())
     return True, True
 
 
@@ -1460,6 +1507,21 @@ _held = threading.local()
 
 class LockTimeout(TimeoutError):
     """No se obtuvo el cerrojo en el plazo."""
+
+
+WRITE_LOCK_WAIT_S = 10.0
+
+
+@contextlib.contextmanager
+def locked_briefly(name: str):
+    """El cerrojo de un fichero que se escribe y se anuncia al gate (config.json, mode.json), esperándolo como mucho
+    WRITE_LOCK_WAIT_S: si otro proceso lo retiene más, se escribe igual y el gate compara después el disco."""
+    with contextlib.ExitStack() as stack:
+        try:
+            stack.enter_context(locked(name, timeout=WRITE_LOCK_WAIT_S))
+        except LockTimeout:
+            pass
+        yield
 
 
 def _held_locks() -> dict:
@@ -1659,10 +1721,11 @@ def save_config(d: dict) -> None:
     """Tras cambiar algo que da o quita acceso, se escribe dos veces: así el `.bak` ya es la versión nueva, y un
     fichero dañado justo después no devuelve la palabra o el modo de antes (revisión G2)."""
     path = config_path()
-    before = read_json(path, {}) if path.exists() else {}
-    write_json(path, d)
-    if any((before or {}).get(k) != d.get(k) for k in CREDENTIAL_KEYS):
-        _copy_backup(path)
+    with locked_briefly("config"):   # escribir y anunciarlo al gate (el observador de write_json), en orden
+        before = read_json(path, {}) if path.exists() else {}
+        write_json(path, d)
+        if any((before or {}).get(k) != d.get(k) for k in CREDENTIAL_KEYS):
+            _copy_backup(path)
 
 
 def _copy_backup(path: Path) -> None:

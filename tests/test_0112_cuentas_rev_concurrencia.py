@@ -75,7 +75,10 @@ class S6_RevokingIsConfirmedByTheGate(_Gate):
         kid = accounts.keys_of(accounts.load()["accounts"]["mperez"])[0]["id"]
         with self.silence_announce():
             self.assertFalse(accounts.key_remove("mperez", kid)[0])
-            ok, why, _s, _seed = accounts.recover("mperez", " ".join(self.seed), "otra clave bien larga")
+            try:   # C1: sobre lo que el gate no tomó, la orden ni siquiera escribe
+                ok = accounts.recover("mperez", " ".join(self.seed), "otra clave bien larga")[0]
+            except accounts.BaseRefused:
+                ok = False
         self.assertFalse(ok)
 
 

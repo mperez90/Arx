@@ -7,6 +7,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import hashlib  # noqa: E402
 import sys  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
@@ -53,7 +54,7 @@ class _Updated(_Gate):
             pkgseal._save({"v": 1, "sealed": True, "anchors": {}, "pkgs": {}})
             p = config.state_dir() / "pkgseal-keys.gpg"
             p.write_bytes(b"keys")
-            pkgseal._announce("pkgseal-keys")
+            pkgseal._announce("pkgseal-keys", hashlib.sha256(b"keys").hexdigest())
             self.assertEqual(relsig.pinned()["state"], "fresh")
 
     def alarms(self):
@@ -121,6 +122,42 @@ class SomeoneElseIsStillCritical(_Updated):
         self.assertEqual(self.alarms(), ["trusttime"])
 
 
+class TheGateTakesWhatWasWritten(_Updated):
+    """Revisión global (M2): el gate adopta lo que el guardián escribió (su huella va en el anuncio), no lo que haya en el
+    disco cuando lo atiende."""
+
+    def swap_then_announce(self, key, path, theirs: bytes):
+        tmp = path.with_name(path.name + ".theirs")
+        tmp.write_bytes(theirs)
+        os.replace(tmp, path)          # renombrado encima entre la escritura del guardián y su anuncio
+        with self.as_guardian(), mock.patch.object(config, "in_service", lambda: True):
+            return accounts.announce(key) or {}
+
+    def test_a_file_renamed_over_what_the_guardian_wrote_is_not_taken(self):
+        self.guardian_writes()
+        self.assertEqual(self.alarms(), [])
+        with self.as_guardian(), mock.patch.object(config, "in_service", lambda: True):
+            config.write_json(config.state_dir() / "trusttime.json", {"t": time.time(), "src": "x", "seen_at": 1})
+        r = self.swap_then_announce("trusttime", config.state_dir() / "trusttime.json", b'{"t": 1}')
+        self.assertEqual((r.get("ok"), r.get("why")), (False, "changed"))
+        self.assertEqual(self.alarms(), ["trusttime"])
+
+    def test_nor_a_mode_it_did_not_write(self):
+        with self.as_guardian(), mock.patch.object(config, "in_service", lambda: True):
+            config.write_json(config.state_dir() / "mode.json", {"mode": "protect"})
+        r = self.swap_then_announce("mode", config.state_dir() / "mode.json", b'{"mode": "observe"}')
+        self.assertTrue(r.get("ok"))
+        self.assertEqual(self.k.files["mode"], {"mode": "protect"})    # lo que escribió (V4), no lo del disco
+        self.assertEqual(self.alarms(), ["mode"])
+        self.assertFalse(self.k._attest("mode")["same"])
+
+    def test_without_the_print_of_what_it_wrote_nothing_is_taken(self):
+        (config.state_dir() / "pkgseal.json").write_bytes(b'{"v": 9}')
+        with self.as_guardian():
+            r = self.ask({"op": "wrote", "file": "pkgseal"})
+        self.assertEqual((r.get("ok"), r.get("why")), (False, "changed"))
+
+
 class AFreshInstall(_Gate):
     """Instalación nueva: el gate arranca sin cuentas, el guardián escribe lo suyo y después aparecen las primeras."""
 
@@ -136,7 +173,7 @@ class AFreshInstall(_Gate):
         with self.as_guardian(), mock.patch.object(config, "in_service", lambda: True):
             trusttime.observe(time.time() - 60, "InRelease test")
             (config.state_dir() / "pkgseal-keys.gpg").write_bytes(b"keys")
-            pkgseal._announce("pkgseal-keys")
+            pkgseal._announce("pkgseal-keys", hashlib.sha256(b"keys").hexdigest())
         os.rename(config.config_dir() / "accounts.json.later", config.config_dir() / "accounts.json")
         self.assertTrue(self.ask({"op": "adopt_accounts", "word": ""})["ok"])   # setup: el gate toma las primeras
         self.watch()

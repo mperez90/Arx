@@ -61,7 +61,8 @@ class S1_CodeOnlyPasses(_Gate):
         self.start()
         self.assertEqual(self.login("mperez", KEY, "decide", "mode observe"), "mperez")
         config.write_json(config.state_dir() / "mode.json", {"mode": "observe"})
-        self.assertTrue(self.ask({"op": "wrote", "file": "mode", "grant": accounts._GATE["grant"]})["ok"])
+        self.assertTrue(self.ask({"op": "wrote", "file": "mode", "grant": accounts._GATE["grant"],
+                                  "sha256": config.written_sha256(config.state_dir() / "mode.json")})["ok"])
 
     def test_the_first_code_of_a_new_account_activates_it_and_nothing_more(self):
         self.start()
@@ -107,7 +108,8 @@ class S5_PassesBoundToTheOperation(_Gate):
         c = self.creds("maintain", "protect modules guard")
         self.assertTrue(self.ask({"op": "unlock", "scope": "modules", **c.gate})["ok"])
         config.save_config({**config.load_config(), "modules": {"guard": "observe"}})
-        self.assertTrue(self.ask({"op": "wrote", "file": "config", **c.gate})["ok"])
+        self.assertTrue(self.ask({"op": "wrote", "file": "config", **c.gate,
+                                  "sha256": config.written_sha256(config.config_path())})["ok"])
 
 
 class C7_TheSignedActionIsTheOneThatCounts(_Gate):

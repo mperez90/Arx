@@ -17,7 +17,7 @@ from arx.modules import response  # noqa: E402
 
 # las claves que quedan guardadas en el estado: no se renombran nunca
 TOOLS = {"nft", "nft_ip", "nft_c2", "nft_c2u", "nft_c2s", "nft_c2u_peer", "nft_tarpit", "nft_flood", "nft_ctr_iso",
-         "nft_net", "nft_scan", "ufw", "ufw_ip", "nft_exfil", "cpuquota", "sigstop", "confine", "ctr_freeze",
+         "nft_net", "nft_scan", "nft_sshslow", "ufw", "ufw_ip", "nft_exfil", "cpuquota", "sigstop", "confine", "ctr_freeze",
          "pkg_rollback", "usermod"}
 
 
@@ -111,11 +111,13 @@ class TheProperties(unittest.TestCase):
 
     def test_each_property_names_the_same_tools(self):
         self.assertEqual(self.by("persistent"), {"usermod", "confine", "ufw", "ufw_ip", "pkg_rollback"})
-        self.assertEqual(self.by("liftable"), {"nft_ip", "ufw_ip", "nft_scan", "nft_c2", "nft_tarpit", "nft_net"})
+        self.assertEqual(self.by("liftable"), {"nft_ip", "ufw_ip", "nft_scan", "nft_c2", "nft_tarpit", "nft_net",
+                                               "nft_sshslow"})
         self.assertEqual(self.by("self_expiring"), set(response._NFT_ELEMENT))
         self.assertEqual(self.by("renewable"), set(response._NFT_ELEMENT) - {"nft_flood"})
         self.assertEqual(self.by("never_lifts"), {"nft_c2", "nft_c2u", "nft_c2s"})
-        self.assertEqual({t for t, a in response.REGISTRY.items() if a.setup is not None}, {"nft_net", "nft_scan"})
+        self.assertEqual({t for t, a in response.REGISTRY.items() if a.setup is not None},
+                         {"nft_net", "nft_scan", "nft_sshslow"})
         self.assertEqual(response._PERSISTENT_TOOLS, frozenset(self.by("persistent")))
         self.assertEqual(response._LIFTABLE_TOOLS, frozenset(self.by("liftable")))
 
@@ -123,7 +125,7 @@ class TheProperties(unittest.TestCase):
         """La preparación la da nft (SETUPS), no un nombre en texto: en el módulo que la llama, y lo que se sustituya
         en nft llega."""
         nftmod = vars(sys.modules["arx.modules.response.nft"])
-        self.assertEqual(set(nftmod["SETUPS"]), {"nft_net", "nft_scan"})
+        self.assertEqual(set(nftmod["SETUPS"]), {"nft_net", "nft_scan", "nft_sshslow"})
         self.assertTrue(set(nftmod["SETUPS"]) <= set(response.REGISTRY))
         for name in ("_nft_setup_net", "_nft_setup_scan"):
             self.assertTrue(callable(nftmod.get(name)), name)

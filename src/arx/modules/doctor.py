@@ -317,13 +317,13 @@ def _net_watch_problems(w: dict) -> list[str]:
 def check_auditd(c: dict) -> dict:
     from arx.modules import canaries, pkgdb, sensors
     if not shutil.which("auditctl"):
-        return _check("auditd", FAIL, tr("auditd is not installed: identity files, canaries and denied reads are not seen"),
+        return _check("auditd", FAIL, tr("auditd is not installed: install it and Arx also sees who opens identity files, canaries and denied reads"),
                       "sudo dnf install audit" if pkgdb.backend() == "rpm" else "sudo apt-get install auditd")
     if _systemd():
         out = _run(["systemctl", "is-active", "auditd"])
         if out is None or out[1].strip() != "active":
-            return _check("auditd", FAIL, tr("auditd is not running: identity files, canaries, denied reads and authorship "
-                                             "are lost"), "sudo systemctl enable --now auditd")
+            return _check("auditd", FAIL, tr("auditd is not running: start it and Arx also sees who opens identity files, "
+                                             "canaries and denied reads, and who wrote what"), "sudo systemctl enable --now auditd")
     if not _is_root():
         return _check("auditd", WARN, tr("auditd is running; its rules cannot be read without root"),
                       tr("run doctor with sudo"))
@@ -440,15 +440,17 @@ def check_self(c: dict) -> dict:
     findings = service.self_check()
     tamper = [f for f in findings if f.get("kind") == "self_tamper"]
     if tamper:
+        cmd = ("dnf reinstall ./arx.noarch.rpm" if service.host_pkg_kind() == "rpm"
+               else "apt install --reinstall ./arx_all.deb")
         return _check("self", FAIL, tr("Arx itself was changed: {what}", what=tamper[0].get("detail", "")),
-                      tr("reinstall it from a source you trust (apt install --reinstall ./arx_all.deb) and look at what "
-                         "changed it:  arx forensics"))
+                      tr("reinstall it from a source you trust ({cmd}) and look at what changed it:  arx forensics",
+                         cmd=cmd))
     unavailable = [f for f in findings if f.get("kind") == "self_check_unavailable"]
     if unavailable:
         return _check("self", WARN, unavailable[0].get("detail", tr("the integrity check could not run")),
-                      "sudo arx service refresh-maintenance")
+                      unavailable[0].get("fix") or "sudo arx service refresh-maintenance")
     if not config.read_json(config.state_dir() / "self.json", {}):
-        return _check("self", WARN, tr("Arx's units are not sealed: nothing is checking that Arx itself was not changed"),
+        return _check("self", WARN, tr("Arx's units are not sealed yet: seal them and Arx checks on every sweep that it was not changed"),
                       "sudo arx service install")
     parts = [tr("units sealed and intact")]
     parts.append(tr("files match their package") if service._runs_from_package()
@@ -456,7 +458,7 @@ def check_self(c: dict) -> dict:
     if _systemd() and os.path.exists(REVIVE_TIMER):
         out = _run(["systemctl", "is-active", "arx-revive.timer"])
         if out is None or out[1].strip() != "active":
-            return _check("self", WARN, tr("the revive timer is not active: if the guard dies, nothing brings it back"),
+            return _check("self", WARN, tr("the revive timer is not active: turn it on and the guard is brought back if it ever dies"),
                           "sudo arx service install")
         parts.append(tr("revive timer active"))
     return _check("self", OK, " · ".join(parts))
@@ -611,7 +613,7 @@ def check_witness(c: dict) -> dict:
             fixes.append(tr("sudo arx log verify  (and compare with your witness:  arx witness verify)"))
     if not st["targets"] and not st["deadman"].get("url"):
         status = _worst(status, WARN)
-        parts.append(tr("no external witness: if someone stops or freezes Arx, only its own alert reports it"))
+        parts.append(tr("no external witness configured: pair one so another machine also tells you if Arx stops"))
         fixes.append(tr("another host:  sudo arx witness install  ·  here:  sudo arx witness add …  "
                         "(or a dead-man URL:  sudo arx witness deadman <url>)"))
     now = c["now"].timestamp()
@@ -741,6 +743,13 @@ def check_host(c: dict) -> dict:
                 parts.append(tr("Arx's table exists but its sets are missing (emptied?): {names}", names=", ".join(missing)))
                 statuses.append(FAIL if enforce else WARN)
                 fixes.append(tr("the guard rebuilds it within one sweep:  sudo systemctl restart arx"))
+            from arx.modules import response as _resp
+            if (mig := _resp.migration_problem()):   # R3: los sets de bloqueo de antes, sin su techo
+                parts.append(tr("the block sets could not be rebuilt with their element ceiling ({tries} tries, last "
+                                "{at}): {error}", tries=mig.get("tries") or 1, at=str(mig.get("at") or "?")[:16],
+                                error=str(mig.get("error") or "?")[:200]))
+                statuses.append(WARN)
+                fixes.append(tr("Arx retries every hour; send this line to support if it keeps failing"))
     cgroup2 = os.path.exists(CGROUP2_MARK)
     parts.append(tr("cgroup v2") if cgroup2 else tr("cgroup v1 (per-service rules need v2)"))
     if not cgroup2:
@@ -957,6 +966,29 @@ def check_tpm(c: dict) -> dict:
                                 "monotonic counter") + extra)
 
 
+def check_kshield(c: dict) -> dict:
+    """El escudo del núcleo (kguard, kshield y su linaje) según el gate: si un programa que este núcleo admite no cargó
+    (el verificador lo rechazó, un enlace que no engancha), se dice cuál y por qué; no basta con que el gate esté vivo."""
+    from arx.modules import kcover, selfprotect
+    st = selfprotect.ask_gate({"op": "status"}) or {}
+    if not st:
+        return _check("kshield", OK, tr("not checked: the gate does not answer (see the service check)"))
+    if st.get("kcover") is None and not st.get("kcover_failed"):
+        # apagado en la configuración o sin LSM bpf: no aplica aquí (lo dicen hardening y `arx protect`)
+        why = st.get("kcover_why") or tr("the gate did not load it")
+        return _check("kshield", OK, tr("kernel shield not active: {why}", why=str(why)[:200]))
+    rep = kcover.shield_report(st)
+    parts = kcover.shield_parts(rep)
+    count = tr("{n} programs loaded", n=rep["loaded"])
+    if rep.get("total"):
+        count += " · " + tr("shield {ok}/{total} verified", ok=rep.get("verified"), total=rep.get("total"))
+    if parts:
+        return _check("kshield", WARN, count + " · " + "; ".join(parts),
+                      tr("what did not load leaves that limit open on this server; send this report "
+                         "(arx doctor --json) and look at: sudo arx protect modules status"))
+    return _check("kshield", OK, count)
+
+
 def check_log_anchor(c: dict) -> dict:
     """0.1.2 · lim-confianza (L3-2): la pública del sello del registro está fuera del servidor desde el principio."""
     from arx.modules import extanchor
@@ -1076,7 +1108,7 @@ CHECKS = (("version", check_version), ("service", check_service), ("exec_watch",
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
-          ("tpm", check_tpm), ("dns_boot", check_dns_boot))
+          ("tpm", check_tpm), ("kshield", check_kshield), ("dns_boot", check_dns_boot))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

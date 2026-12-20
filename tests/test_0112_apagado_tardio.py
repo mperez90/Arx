@@ -257,6 +257,40 @@ class WhatTheGateSetsAsideIsWrittenInOrder(t._Gate):
         self.assertEqual([r["i"] for r in _lines(self.path)], list(range(6)))
         self.assertFalse(gate._rest_spool.pending())
 
+    def test_a_batch_that_does_not_fit_leaves_no_cut_line_and_waits_whole_in_run(self):
+        gate._append_events([{"action": "deny", "i": 0}])
+        real = os.write
+        calls = []
+
+        def half(fd, data):
+            calls.append(len(data))
+            if len(calls) > 1:                               # lo de /run, como siempre
+                return real(fd, data)
+            real(fd, data[:len(data) // 2])                  # el disco se llena a mitad del lote
+            raise OSError(28, "No space left on device")
+        with mock.patch.object(gate.os, "write", half):
+            gate._append_events([{"action": "deny", "i": 1}, {"action": "deny", "i": 2}])
+        self.assertEqual([r["i"] for r in _lines(self.path)], [0])   # ni una línea cortada
+        self.assertTrue(gate._rest_spool.pending())          # el lote, entero, en /run
+        gate._append_events([{"action": "deny", "i": 3}])
+        self.assertEqual([r["i"] for r in _lines(self.path)], [0, 1, 2, 3])   # una vez cada uno, en orden
+        self.assertFalse(gate._rest_spool.pending())
+
+    def test_without_the_state_directory_what_left_the_queue_waits_in_run(self):
+        p = mock.patch.dict(os.environ, {"ARX_RUN_DIR": os.path.join(self.d, "run")})   # /run, fuera del estado
+        p.start()
+        self.addCleanup(p.stop)
+        with mock.patch.object(config, "state_dir", mock.Mock(side_effect=OSError(2, "sin directorio de estado"))):
+            # el directorio de estado, quitado con su carpeta: la escritura falla y lo ya sacado de la cola, a /run
+            gate._append_events([{"path": "/etc/shadow"}], os.path.join(self.d, "quitado", gate.FILES_NAME))
+            gate._append_events([{"action": "deny", "i": 0}])
+        spooled = gate._rest_spool.peek()
+        self.assertEqual([x["f"] for x in spooled], [True, False])   # cada uno, con el fichero al que iba
+        gate._append_events([{"action": "deny", "i": 1}])
+        self.assertEqual([r["i"] for r in _lines(self.path)], [0, 1])
+        with open(gate.files_path()) as f:
+            self.assertEqual([json.loads(x)["path"] for x in f], ["/etc/shadow"])
+
     def test_what_a_previous_gate_left_in_run_is_written_first(self):
         self.assertTrue(gate._rest_spool.add({"f": False, "e": [{"action": "deny", "i": "antes"}]}))
         self.begin(100.0)

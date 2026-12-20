@@ -80,13 +80,17 @@ def _queue_path():
 
 
 def load() -> dict:
-    d = config.read_json(_registry_path(), {}) or {}
+    from arx import accounts
+    d, raw, same = accounts.read_with_base(_registry_path())   # C1: la base que el gate avala antes de escribir
     d = d if isinstance(d, dict) else {}
     d.setdefault("devices", {})
+    accounts.note_base("remote", d, raw, same)
     return d
 
 
 def _save(d: dict) -> None:
+    from arx import accounts
+    accounts.vouch_base("remote", d)
     config.write_json(_registry_path(), d)
     try:   # 0.1.2 · lim-confianza (L3-6): el gate adopta el cambio si quien lo hace tiene un pase que lo permite
         from arx import accounts
@@ -151,15 +155,17 @@ def add_device(name: str, key_line: str, trusted: bool = False, breakglass: bool
     if breakglass and k["type"] not in HARDWARE_TYPES:
         return False, tr("break-glass needs a FIDO2 hardware key (ssh-keygen -t ed25519-sk -O verify-required)")
     did = hashlib.sha256(k["blob"].encode()).hexdigest()[:8]
-    d = load()
-    if did in d["devices"]:
-        return False, tr("that key is already enrolled as {name} ({id})", name=d["devices"][did].get("name"), id=did)
-    d["devices"][did] = {"name": str(name)[:40], "type": k["type"], "blob": k["blob"], "fp": k["fp"],
-                         **({"account": account} if account else {}),
-                         "trusted": bool(trusted), "breakglass": bool(breakglass),
-                         "added_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
-    _save(d)
-    _write_keys(d)
+    with config.locked("remote"):   # lee, cambia y escribe con el cerrojo de remote.json, como el resto de Arx
+        d = load()
+        if did in d["devices"]:
+            return False, tr("that key is already enrolled as {name} ({id})", name=d["devices"][did].get("name"),
+                             id=did)
+        d["devices"][did] = {"name": str(name)[:40], "type": k["type"], "blob": k["blob"], "fp": k["fp"],
+                             **({"account": account} if account else {}),
+                             "trusted": bool(trusted), "breakglass": bool(breakglass),
+                             "added_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+        _save(d)
+        _write_keys(d)
     _record("remote_device_added", "med", tr("arx remote: device {name} ({id}) enrolled: {lvl}", name=name, id=did,
                                                lvl=_level_text(d["devices"][did])))
     return True, did
@@ -201,11 +207,12 @@ def enable_device(did: str) -> bool:
 
 
 def remove_device(did: str) -> bool:
-    d = load()
-    if d["devices"].pop(did, None) is None:
-        return False
-    _save(d)
-    _write_keys(d)
+    with config.locked("remote"):
+        d = load()
+        if d["devices"].pop(did, None) is None:
+            return False
+        _save(d)
+        _write_keys(d)
     _record("remote_device_removed", "info", tr("arx remote: device {id} removed", id=did))
     return True
 

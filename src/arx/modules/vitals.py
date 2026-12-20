@@ -204,8 +204,8 @@ def _apply(label: str, name: str, error: BaseException | None) -> None:
                "detail": tr("{name} works again after failing {n} time(s)", name=name, n=n)})
         return
     _queue({"sev": "high", "kind": "detector_failed", "item": name,
-            "detail": tr("{name} failed {n} of its last {m} runs ({error}): what it watches is not seen until it "
-                         "works again", name=name, n=n, m=runs, error=err),
+            "detail": tr("{name} failed {n} of its last {m} runs ({error}): Arx keeps retrying it, and what it watches "
+                         "is back in view as soon as it works again", name=name, n=n, m=runs, error=err),
             "why": tr("a detector that keeps failing is reported, never left silent"),
             "target": {"detector": name, "error": err},
             "fp_key": f"detector_failed|{name}|{_episode(since)}"})

@@ -529,6 +529,96 @@ def lineage_findings(events) -> list[dict]:
     return []
 
 
+CGROUP_FS = "/sys/fs/cgroup"
+
+
+def _cgroup_id(cg_text: str, root: str | None = None) -> int | None:
+    """El id (inodo) del cgroup v2 que dice /proc/<pid>/cgroup, o None."""
+    path = _cgroup_path(cg_text)
+    if path is None:
+        return None
+    try:
+        return os.stat(os.path.join(root or CGROUP_FS, path)).st_ino
+    except OSError:
+        return None
+
+
+def _cgroup_path(cg_text: str) -> str | None:
+    return next((ln[3:].strip().strip("/") for ln in (cg_text or "").splitlines() if ln.startswith("0::")), None)
+
+
+SIBLINGS_MAX = 64
+
+
+def _cgroup_has_own_mnt(path: str, host_mnt: str, proc: str = PROC) -> bool:
+    """¿Algún proceso de ese cgroup (v2) vive en un espacio de montaje que no es el del host? El de un contenedor: sus
+    demás procesos siguen en el suyo aunque uno haya entrado en el del host. Un servicio en su chroot, no."""
+    text = _read(os.path.join(CGROUP_FS, path, "cgroup.procs"), 1 << 16)
+    for tok in text.split()[:SIBLINGS_MAX]:
+        if tok.isdigit():
+            mnt = _ns(int(tok), "mnt", proc)
+            if mnt and mnt != host_mnt:
+                return True
+    return False
+
+
+def host_chroot(pid: int, mark: dict, cg_text: str, proc: str = PROC, host: dict | None = None) -> bool:
+    """¿Se da por una jaula chroot del propio host? (`host_chroot_state` == «chroot»)."""
+    return host_chroot_state(pid, mark, cg_text, proc, host) == "chroot"
+
+
+def host_chroot_state(pid: int, mark: dict, cg_text: str, proc: str = PROC, host: dict | None = None) -> str | None:
+    """¿Un proceso marcado que vive en una jaula chroot del propio host? Muchos servicios se encierran así sin espacio
+    de montaje propio (dhcpcd y su separación de privilegios en /usr/lib/dhcpcd, named, postfix, ntpd): el núcleo los
+    marca por su raíz ajena y comparten el espacio de montaje del host desde siempre, así que estar en él no es salir.
+
+    «chroot» (no es un escape) si se da todo esto: comparte el espacio de pids del host (el de un contenedor no se deja
+    nunca: lo que venga de uno sigue en él), su raíz no es la del host (con ella, está fuera), Arx no lo vio nacer en un
+    contenedor (born) y hay un dato que lo confirma. Cuando la marca trae su cgroup: el mismo donde el núcleo lo marcó
+    (salir de él es lo que hace quien escapó) y sin procesos en otro espacio de montaje (los demás de un contenedor
+    siguen en el suyo). Sin él (cgroup v1, o una marca sembrada sin cgroup): born lo vio nacer, escuchando desde antes y
+    sin avisos perdidos, así que si hubiera nacido de un contenedor lo diría.
+    «unconfirmed» si parece una jaula del host pero ese dato falta (Arx no escuchaba cuando nació): se avisa, con lo que
+    es, para aceptarlo en un paso. None si no lo parece."""
+    host = host or host_ns(proc)
+    if not host.get("pid") or _ns(pid, "pid", proc) != host["pid"]:
+        return None
+    try:
+        st = os.stat(f"{proc}/{pid}/root/")
+    except OSError:
+        return None
+    if not host.get("root") or (st.st_dev, st.st_ino) == host["root"]:
+        return None
+    try:
+        from arx.modules import born
+        start = _start_of(pid, proc)
+        if born.birth_box(pid, start):
+            return None
+    except Exception:  # noqa: BLE001 - sin el libro de nacimientos no se exime a nadie
+        return None
+    marked = int(mark.get("cgroup") or 0)
+    if marked > 1:
+        if _cgroup_id(cg_text) != marked:
+            return None
+        path = _cgroup_path(cg_text)
+        if path and host.get("mnt") and _cgroup_has_own_mnt(path, host["mnt"], proc):
+            return None
+        return "chroot"
+    return "chroot" if born.watched_birth(pid, start) else "unconfirmed"
+
+
+def _cgroup_name(cg_text: str) -> str | None:
+    """La ruta del cgroup para decírsela a una persona: la de v2 o, en v1, la de systemd (name=systemd)."""
+    path = _cgroup_path(cg_text)
+    if path is not None:
+        return path or "/"
+    for ln in (cg_text or "").splitlines():
+        parts = ln.split(":", 2)
+        if len(parts) == 3 and "name=systemd" in parts[1].split(","):
+            return parts[2].strip().strip("/") or "/"
+    return None
+
+
 def lineage_candidates(marks, proc: str = PROC, host: dict | None = None, in_box=None) -> list[dict]:
     """Del barrido: los procesos marcados por el núcleo que hoy están fuera (raíz o espacio de montaje del host) y ya
     no cuelgan del cgroup de un contenedor (lo que sí cuelga lo ve la regla de siempre). Aunque no hayan ejecutado nada
@@ -543,7 +633,11 @@ def lineage_candidates(marks, proc: str = PROC, host: dict | None = None, in_box
         where = escaped(pid, proc, host)
         if not where:
             continue
-        if containers.identify(_read(f"{proc}/{pid}/cgroup")):
+        cg_text = _read(f"{proc}/{pid}/cgroup")
+        if containers.identify(cg_text):
+            continue
+        state = host_chroot_state(pid, m, cg_text, proc, host) if where == "mnt" else None
+        if state == "chroot":
             continue
         try:
             exe = os.readlink(f"{proc}/{pid}/exe").removesuffix(" (deleted)")
@@ -554,6 +648,16 @@ def lineage_candidates(marks, proc: str = PROC, host: dict | None = None, in_box
         ev = {"pid": pid, "exe": exe, "box": box or {"id": f"cgroup-{m.get('cgroup')}", "cgroup": path},
               "escaped": "lineage", "tool": False, "lineage": True,
               "host_shell": bool(HOST_SHELLS.match(os.path.basename(exe)))}
+        if state == "unconfirmed":
+            # parece un servicio en su chroot, pero Arx no escuchaba cuando nació: se dice lo que es, y lo que se acepta
+            # es ese programa en esa jaula y ese cgroup (nada más)
+            try:
+                jail = os.readlink(f"{proc}/{pid}/root")
+            except OSError:
+                jail = "?"
+            cg_name = _cgroup_name(cg_text) or "?"
+            ev.update(escaped="lineage_chroot", chroot=jail,
+                      box={"id": "chroot", "cgroup": cg_name}, image=f"chroot|{cg_name}|{jail}|{exe}")
         try:
             from arx.modules import execwatch
             st = execwatch._stat(pid)
@@ -662,7 +766,13 @@ _state: dict = {"accepted": set()}
 
 
 def _image(d: dict) -> str:
-    return str(d.get("image") or f"{(d.get('box') or {}).get('runtime')}:{str((d.get('box') or {}).get('id'))[:12]}")
+    """La imagen; sin ella, el runtime y el id; de un cgroup que ningún runtime reclama, su ruta (B109: «None:…»)."""
+    box = d.get("box") or {}
+    if d.get("image"):
+        return str(d["image"])
+    if box.get("runtime"):
+        return f"{box['runtime']}:{str(box.get('id'))[:12]}"
+    return str(box.get("cgroup") or box.get("id"))
 
 
 def keys(d: dict) -> tuple[str, set]:
@@ -864,7 +974,8 @@ def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, 
         if RUNTIME_HELPERS.match(os.path.basename(exe)):
             continue
         if ev.get("escaped"):
-            key = (str(box.get("id")), exe, ev["escaped"] == "cgroup")
+            key = (str(ev.get("image") if ev["escaped"] == "lineage_chroot" else box.get("id")), exe,
+                   ev["escaped"] == "cgroup")
             if key in seen_escape:
                 continue
             seen_escape.add(key)
@@ -896,13 +1007,28 @@ def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, 
                     "lineage_born": tr("process and mount namespaces; it was born in the container (its parent's "
                                        "fork, as the kernel reported it), whatever it did afterwards")
                     }.get(ev["escaped"], ev["escaped"])
+            jailed = ev["escaped"] == "lineage_chroot"
             out.append({
                 "sev": "crit" if drift or shell else "high", "kind": "container_escape", "set": "container_escape",
                 "item": f"{item}|shell:{os.path.basename(exe)}" if shell else item,
-                "detail": tr("a process of container {cid} ({image}) is outside it, in the host's {what}: {exe} "
+                "detail": tr("{exe} (pid {pid}) runs locked in a chroot of the host ({root}), in cgroup {cgroup}. The "
+                             "kernel marked it for that root, and it started before Arx was watching, so its birth "
+                             "cannot show that it did not come from a container", exe=exe, pid=ev.get("pid"),
+                             root=ev.get("chroot") or "?", cgroup=box.get("cgroup") or "?")
+                if jailed else
+                tr("a process of container {cid} ({image}) is outside it, in the host's {what}: {exe} "
                              "(pid {pid})", cid=str(box.get("id"))[:12], image=item, what=what, exe=exe,
-                             pid=ev.get("pid")),
-                "why": (tr("from there it sees and changes the host's files as the host: a container escape (nsenter, "
+                             pid=ev.get("pid"))
+                if box.get("runtime") or ev.get("image") or ref.get("image") else
+                # B109: un cgroup que ningún runtime reclama (o que ya no existe): lo que se sabe es lo del núcleo
+                tr("a process the kernel saw run inside a container or a chroot (cgroup {cgroup}) is outside it, in "
+                   "the host's {what}: {exe} (pid {pid})", cgroup=box.get("cgroup") or str(box.get("id")), what=what,
+                   exe=exe, pid=ev.get("pid")),
+                "why": (tr("a service that locks itself in a chroot (dhcpcd, named, postfix) looks like this when it "
+                           "started before Arx was watching. If this one is yours: arx accept (it accepts only this "
+                           "program, in this chroot and this cgroup)")
+                        if jailed else
+                        tr("from there it sees and changes the host's files as the host: a container escape (nsenter, "
                            "a mounted host disk, a runtime socket). With --enforce the container is frozen whole")
                         if drift else
                         tr("a shell or an interpreter running on the host from inside a container is how an escape "
@@ -916,7 +1042,7 @@ def sweep(learning: bool, sets: dict, proc: str = PROC, procs=None, peers=None, 
                 "target": {"exe": exe, "pids": [ev["pid"]] if ev.get("pid") else [], "container": box, "image": item,
                            "cgroup": box.get("cgroup"), "escaped": ev["escaped"], "drift": drift,
                            **({"births": {str(ev["pid"]): ev["start"]}} if ev.get("start") else {})},
-                "fp_key": f"container_escape|{str(box.get('id'))[:12]}|{exe}"})
+                "fp_key": f"container_escape|{item}" if jailed else f"container_escape|{str(box.get('id'))[:12]}|{exe}"})
         elif ev.get("tool") and not names & known_escape:
             if learning:
                 learn["container_escape"].append(item)

@@ -27,6 +27,7 @@ CLEANUP_WAIT_S = 5
 _HEAVY = {
     "apt", "apt-get", "apt-cache", "apt-helper", "dpkg", "dpkg-deb",
     "dpkg-query", "dpkg-split", "dpkg-trigger",
+    "rpm",   # B110: `rpm -V arx`, la autocomprobación en un host rpm
 }
 # No se vuelca os.environ en propiedades systemd: podría contener secretos. Estas
 # variables bastan para conservar la resolución, el idioma analizado y el modo apt.

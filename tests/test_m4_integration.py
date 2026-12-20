@@ -462,6 +462,7 @@ class ModelAndAlertsStayAsTheyWere(_Base, unittest.TestCase):
         st = self.r.load_findings()
         for e in st.values():
             e["first_seen"] = "2020-01-01T00:00:00+00:00"
+            e["days"] = proposals.MIN_DAYS   # H5: días distintos, no barridos
         self.r._save_findings(st)
         self.assertEqual([p for p in proposals._repeat_proposals() if p["kind"] == "normalize"], [])
         # y la misma entrada, siendo de otro tipo, sí se propondría: la exclusión es lo que la calla
