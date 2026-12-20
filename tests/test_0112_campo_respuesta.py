@@ -32,7 +32,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx import config, i18n  # noqa: E402
+from arx import config, i18n, runcmd  # noqa: E402
 from arx.ai import dossier as dos, hunter, operator  # noqa: E402
 from arx.modules import dnswatch, netnew, proposals, response, selfnet, sensors  # noqa: E402
 
@@ -649,7 +649,7 @@ class KnownOrigins(Isolated):
     def ufw(self, rules, answer="Rule inserted"):
         """Un ufw de mentira: `status numbered` con estas reglas; lo que se añade contesta `answer`."""
         self.patch(response, "_nft_available", lambda: False)
-        self.patch(response.shutil, "which", lambda c: "/usr/sbin/ufw" if c == "ufw" else None)
+        self.patch(runcmd, "tool", lambda c: "/usr/sbin/ufw" if c == "ufw" else None)
         self.patch(response, "_ufw_active", lambda: True)
         self.patch(response, "ssh_ports", lambda: {22, 2222})
         listing = "Status: active\n\n     To                         Action      From\n     --                         ------      ----\n"
@@ -660,14 +660,14 @@ class KnownOrigins(Isolated):
             def __init__(self, out=""):
                 self.stdout, self.stderr, self.returncode = out, "", 0
 
-        def run(argv, **kw):
+        def run(argv, *, timeout, **kw):
             self.calls.append(list(argv))
             if list(argv[:3]) == ["ufw", "status", "numbered"]:
                 return R(listing)
             if argv[:1] == ["ufw"]:
                 return R(answer)
             return R()
-        self.patch(response.subprocess, "run", run)
+        self.patch(runcmd, "run", run)
 
     def test_without_nftables_ufw_slows_ssh_instead_of_cutting(self):
         """V2/W3: sin nftables, con ufw: `limit` (no un deny), en el sitio de la primera ALLOW de SSH, por detrás de un

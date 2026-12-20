@@ -6,7 +6,6 @@ import ipaddress
 import json
 import os
 import re
-import shutil
 import socket
 import struct
 import subprocess
@@ -39,7 +38,7 @@ def _ufw_has_port_rule(port: int) -> bool:
 
 
 def _nft_available() -> bool:
-    return shutil.which("nft") is not None
+    return runcmd.tool("nft") is not None
 
 
 STRUCTURE_EVERY_S = 300  # la estructura de la tabla (sets, cadenas, reglas) se comprueba entera cada tanto
@@ -1304,13 +1303,33 @@ def _nft_setup() -> bool:
                   "meter", "arx_tpq4", "{", "ip", "saddr", "limit", "rate", "over", "50/second", "}", "drop"],
                  ["nft", "add", "rule", "inet", "arx", "input", "ct", "state", "new", "ip6", "saddr", "@tarpit6",
                   "meter", "arx_tpq6", "{", "ip6", "saddr", "limit", "rate", "over", "50/second", "}", "drop"]]
-    if "arx_tpp4" in ruleset or "arx_tpp6" in ruleset:
+    # El meter de las reglas de antes deja su set (arx_tpp4/6) al quitarlas: mirar «arx_tpp4» en toda la tabla volvía a
+    # lanzar `nft -a list chain` en cada montaje en todo host que venía de 0.1.1.1. Se miran las reglas de input, y el
+    # set que ya no usa ninguna se quita.
+    input_rules = _nft_chain(ruleset, "input")
+    stale = []
+    if "arx_tpp4" in input_rules or "arx_tpp6" in input_rules:
         cmds += _old_tarpit_rules()
+    else:
+        stale = [["nft", "delete", "set", "inet", "arx", name] for name in ("arx_tpp4", "arx_tpp6")
+                 if f"set {name} " in ruleset]
     ok = _run_nft_cmds(cmds)
+    if ok and stale:
+        _run_nft_cmds(stale)   # aparte y sin contar: si no se pudiera quitar, el montaje sigue valiendo
     # 0.1.2 · lim-red (L2-6, L2-7; revisión #1 y #13): lo del propio Arx (marca Y cgroup de su servicio) en cabeza, en
     # su propio lote (si este núcleo no lo admite, lo demás ya está puesto)
     ensure_own_exemption(ruleset)
     return ok
+
+
+def _c2u_empty_in_kernel() -> bool:
+    """¿c2u_peer4 y c2u_peer6 están vacíos? Por netlink (sin proceso); si no se puede saber, no (se sincroniza)."""
+    from arx.modules import nftnl
+    for name in ("c2u_peer4", "c2u_peer6"):
+        els = nftnl.set_elements(name)
+        if els is None or els is nftnl.ABSENT or els:
+            return False
+    return True
 
 
 def sync_c2u_peers() -> bool:
@@ -1330,6 +1349,8 @@ def sync_c2u_peers() -> bool:
                 peers[a.version].add(f"{a} . {_port_of(rv)}")
             except ValueError:
                 continue
+    if not peers[4] and not peers[6] and _c2u_empty_in_kernel():
+        return True   # sin cortes por cuenta y los sets ya vacíos, sin un `nft -f` por barrido
     script = "".join(f"flush set inet arx c2u_peer{v}\n" + (f"add element inet arx c2u_peer{v} {{ {', '.join(sorted(p))} }}\n"
                                                             if p else "") for v, p in peers.items())
     try:

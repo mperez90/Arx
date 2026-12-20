@@ -21,6 +21,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import execwatch, response, sensors  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 class FakeProc(unittest.TestCase):
@@ -76,6 +77,7 @@ class FakeProc(unittest.TestCase):
         self.assertEqual(self.detect(), [])
 
 
+@_fakeproc.isolated
 class Contain(unittest.TestCase):
     def setUp(self):
         self.blocks, self.signals, self.quarantined = [], [], []
@@ -127,6 +129,7 @@ class EvidenceNeverDeletes(unittest.TestCase):
         self.assertTrue(os.path.exists(host_file))
 
 
+@_fakeproc.isolated
 class Ptrace(unittest.TestCase):
     def setUp(self):
         self.cg = {}
@@ -169,6 +172,7 @@ class Ptrace(unittest.TestCase):
         self.assertEqual(revert["pids"], [777])
 
 
+@_fakeproc.isolated
 class TracerReleasesItsVictim(unittest.TestCase):
     """Revisión de la fase 1: suspender al rastreador deja a la víctima parada si estaba en «t» (tracing stop): sshd sin
     aceptar a nadie durante una hora. Entonces se termina al rastreador (el núcleo la suelta), con su copia antes."""

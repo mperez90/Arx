@@ -23,6 +23,7 @@ from unittest import mock  # noqa: E402
 SRC = os.path.join(os.path.dirname(__file__), "..", "src")
 sys.path.insert(0, SRC)
 
+from arx import runcmd  # noqa: E402
 from arx import obstime  # noqa: E402
 from arx.modules import response  # noqa: E402
 
@@ -114,7 +115,7 @@ class UfwComment(Base):
     def test_verification_counts_only_its_own_commented_rule(self):
         ufw = FakeUfw([(("deny", "from", "203.0.113.9"), None)])
         self.patch(response.subprocess, "run", ufw)
-        self.patch(response.shutil, "which", lambda c: f"/usr/sbin/{c}")
+        self.patch(runcmd, "tool", lambda c: f"/usr/sbin/{c}")
         self.assertFalse(response._ufw_has_rule({"tool": "ufw_ip", "ip": "203.0.113.9", "comment": "arx"}))
         self.assertTrue(response._ufw_has_rule({"tool": "ufw_ip", "ip": "203.0.113.9"}))   # registro antiguo
         ufw.rules.append((("deny", "from", "203.0.113.9"), "arx"))
@@ -125,7 +126,7 @@ class UfwComment(Base):
         presente: se adoptaba, y al vencer se borraba la del administrador."""
         ufw = FakeUfw([(("deny", "from", "203.0.113.20"), None)])
         self.patch(response.subprocess, "run", ufw)
-        self.patch(response.shutil, "which", lambda c: f"/usr/sbin/{c}")
+        self.patch(runcmd, "tool", lambda c: f"/usr/sbin/{c}")
         applied, rv = response._intent_applied({"revert": {"tool": "ufw_ip", "ip": "203.0.113.20"}})
         self.assertIs(applied, False)
         ufw.rules.append((("deny", "from", "203.0.113.20"), "arx"))
@@ -138,7 +139,7 @@ class UfwComment(Base):
         self.patch(response.subprocess, "run", ufw)
         self.patch(response, "_nft_available", lambda: False)
         self.patch(response, "_ufw_active", lambda: True)
-        self.patch(response.shutil, "which", lambda c: f"/usr/sbin/{c}")
+        self.patch(runcmd, "tool", lambda c: f"/usr/sbin/{c}")
         f = {"kind": "auth_bruteforce", "sev": "high", "target": {"ip": "203.0.113.50"}, "fp_key": "bf", "detail": "x"}
         status, revert = response._execute_tier1(f, {}, ttl_min=60)
         self.assertEqual(revert, {"tool": "ufw_ip", "ip": "203.0.113.50", "comment": "arx"}, status)
@@ -293,7 +294,7 @@ class ExfilThreeStates(Base):
         listing["out"] = (f'table inet arx {{\n chain exfil {{\n  ... drop comment "{tag}" # handle 21\n'
                           f'  ... drop comment "arx-exfil-0123456789ab" # handle 22\n }}\n}}\n')
         response._save_blocks([{"fp": "x", "expires_at": None, "revert": {**rv, "handle": 21}}])
-        self.patch(response.shutil, "which", lambda c: None)       # sin ufw
+        self.patch(runcmd, "tool", lambda c: None)       # sin ufw
         out = response.sweep_orphans()
         self.assertEqual([o["rule"] for o in out], ["arx-exfil-0123456789ab"])
         self.assertIn(["nft", "delete", "rule", "inet", "arx", "exfil", "handle", "22"], self.calls)

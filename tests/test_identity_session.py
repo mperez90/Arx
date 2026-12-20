@@ -18,6 +18,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+from arx import runcmd  # noqa: E402
 
 from pidfd_shim import legacy_signals, strict  # noqa: E402,F401
 
@@ -87,7 +88,7 @@ class SessionOnly(unittest.TestCase):
                 (response, "_is_linux_root", lambda: True), (response, "_shadow_state", lambda u: (False, "")),
                 (response, "_leaves_no_admin", lambda u: self.admin_is_last),
                 (response, "_never_block_ips", lambda: set()),
-                (response.shutil, "which", lambda c: f"/usr/sbin/{c}" if c != "ufw" else None),
+                (runcmd, "tool", lambda c: f"/usr/sbin/{c}" if c != "ufw" else None),
                 (response.subprocess, "run", fake_run), (response.os, "kill", fake_kill),
                 (response, "_proc_uid", lambda pid: self.procs[pid][0] if pid in self.procs else None),
                 (response, "_proc_title", lambda pid: self.procs.get(pid, (0, "", 0))[1]),

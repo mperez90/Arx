@@ -4,7 +4,6 @@ from __future__ import annotations
 import ipaddress
 import os
 import re
-import shutil
 import signal
 import subprocess
 import time
@@ -294,7 +293,7 @@ def _revert_exfil(revert: dict) -> str | None:
 
 def _ufw_has_rule(rv: dict) -> bool | None:
     """¿Está la regla de ufw de esta reversión? (`ufw status`; None si no se puede preguntar)."""
-    if not shutil.which("ufw"):
+    if not runcmd.tool("ufw"):
         return None
     try:
         out = runcmd.run(["ufw", "status"], capture_output=True, text=True, timeout=15).stdout or ""
@@ -329,7 +328,7 @@ _UFW_NUM_RE = re.compile(r"^\[\s*(\d+)\]\s+(.+?)\s{2,}(ALLOW|DENY|REJECT|LIMIT)(
 
 def ufw_rules() -> list[dict] | None:
     """[{n, to, action, from, comment, v6}] de `ufw status numbered`, o None si no se puede preguntar."""
-    if not shutil.which("ufw"):
+    if not runcmd.tool("ufw"):
         return None
     try:
         out = runcmd.run(["ufw", "status", "numbered"], capture_output=True, text=True, timeout=15).stdout or ""
@@ -739,7 +738,7 @@ class _Usermod(Actuator):
         if not rv.get("was_locked"):
             argv.insert(1, "-U")
         try:
-            note_own_write(shutil.which("usermod") or "usermod")
+            note_own_write(runcmd.tool("usermod") or "usermod")
             r = runcmd.run(argv, capture_output=True, text=True, timeout=15)
         except (OSError, subprocess.TimeoutExpired):
             return tr("could not restore account '{user}': usermod did not respond", user=user)

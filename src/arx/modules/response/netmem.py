@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import ipaddress
-import shutil
 import subprocess
 import time
 
@@ -565,7 +564,7 @@ def _ufw_limit(finding: dict, ip: str, now) -> dict | None:
     el mismo plazo corto y fijo. Cada regla va en el sitio de la primera ALLOW que dejaría entrar a esa dirección por ese
     puerto (un `limit` también acepta: delante de un deny del administrador lo saltaría); sin ninguna, no se pone. Una
     regla igual del administrador no se toca ni se registra. La reversión, o None si no se pudo."""
-    if not (shutil.which("ufw") and nft._ufw_active()):
+    if not (runcmd.tool("ufw") and nft._ufw_active()):
         return None
     ports = sorted(p for p in policy.ssh_ports() if isinstance(p, int) and 0 < p < 65536)[:8] or [22]
     rv = {"tool": "ufw_limit", "ip": ip, "ports": ports, "comment": actuators.UFW_COMMENT}

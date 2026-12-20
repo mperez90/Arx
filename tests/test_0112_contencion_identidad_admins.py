@@ -21,6 +21,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import admins, response  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 GROUPS = {"sudo": 27, "wheel": 10, "admin": 115, "devops": 2001, "ops": 2002, "users": 100}
 USERS = {"root": 0, "ana": 1000, "deploy": 998, "bob": 1001, "carla": 1002, "dani": 1003}
@@ -71,7 +72,7 @@ class Accounts(unittest.TestCase):
                 (pwd, "getpwnam", getpwnam), (pwd, "getpwall", lambda: [_pw(n, u) for n, u in USERS.items()]),
                 (grp, "getgrnam", getgrnam), (grp, "getgrgid", getgrgid),
                 (admins.os, "getgrouplist", lambda name, gid: [gid, *self.memberships.get(name, ())]),
-                (admins.subprocess, "run", run), (admins.shutil, "which", lambda c: "/usr/bin/sudo"),
+                (admins.subprocess, "run", run), (admins.runcmd, "tool", lambda c: f"/usr/bin/{c}"),
                 (admins, "PAM_SU", (self.pam,)), (admins, "DOAS_CONF", (self.doas,)),
                 (admins, "SUDOERS", (os.path.join(self.d, "sudoers"),)),
                 (admins, "SUDOERS_D", (os.path.join(self.d, "sudoers.d"),)),
@@ -158,6 +159,7 @@ class Accounts(unittest.TestCase):
         self.assertEqual(response._admin_accounts_now(), {"root", "ana", "deploy"})
 
 
+@_fakeproc.isolated
 class MainSshdListener(unittest.TestCase):
     def test_only_the_main_sshd_listener_counts(self):
         """Revisión O11: un `ssh -R` o el X11 de una sesión de root también es un sshd de root escuchando; solo el

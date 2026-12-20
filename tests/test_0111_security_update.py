@@ -27,6 +27,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import runcmd  # noqa: E402
 from arx import config  # noqa: E402
 from arx.modules import response, sensors  # noqa: E402
 
@@ -92,7 +93,7 @@ class KernelCheckTests(unittest.TestCase):
             return True
         for obj, name, value in ((response, "_is_linux_root", lambda: True), (response, "_nft_setup", setup),
                                  (response.subprocess, "run", run),
-                                 (response.shutil, "which", lambda c: f"/usr/sbin/{c}")):
+                                 (runcmd, "tool", lambda c: f"/usr/sbin/{c}")):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)

@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import ipaddress
 import os
-import shutil
 import signal
 from types import MappingProxyType
 
@@ -55,7 +54,7 @@ def _respond_port(finding: dict, target: dict, cfg, ttl_min) -> tuple[str, dict 
             return (tr("port {port}/{proto} blocked in nftables for {n} min (the kernel holds it a minute "
                        "longer, in case Arx is not running)", port=port, proto=proto, n=_base.DEFAULT_TTL_MIN)), revert
         return tr("nft failed to block ({v})", v=r.stderr.strip()[:48]), None
-    if shutil.which("ufw") and nft._ufw_active():
+    if runcmd.tool("ufw") and nft._ufw_active():
         # `ufw deny` sobre un puerto con regla la SOBRESCRIBE, y al revertir la borraría
         if nft._ufw_has_port_rule(port):
             return (tr("ufw already has a rule for port {port}: not touched (blocking would "
@@ -73,7 +72,7 @@ def _respond_port(finding: dict, target: dict, cfg, ttl_min) -> tuple[str, dict 
             return (tr("port {port}/{proto} blocked in ufw (auto-expires in {DEFAULT_TTL_MIN} "
                        "min)", port=port, proto=proto, DEFAULT_TTL_MIN=_base.DEFAULT_TTL_MIN)), revert
         return tr("could not block the port ({v})", v=r.stderr.strip()[:48]), None
-    if shutil.which("ufw"):
+    if runcmd.tool("ufw"):
         # `ufw deny` "funciona" con ufw apagado pero no filtra nada → no fingir contención
         return tr("ufw is INACTIVE: a block would have no effect (enable it or decide yourself)"), None
     return tr("no ufw or nftables: no safe block executor on this host"), None
@@ -315,7 +314,7 @@ def _respond_ip(finding: dict, target: dict, cfg, ttl_min) -> tuple[str, dict | 
             return (tr("IP {ip} blocked in nftables for {n} min (the kernel holds it a minute longer, in case "
                        "Arx is not running)", ip=ip, n=ttl_min)) + w.note, revert
         return tr("nft failed to block the IP ({v})", v=r.stderr.strip()[:48]), None
-    if shutil.which("ufw") and nft._ufw_active():
+    if runcmd.tool("ufw") and nft._ufw_active():
         # prepend: ufw aplica la primera regla que casa, y un `deny` añadido al final queda
         # detrás de tu `allow 22/tcp`: la IP "bloqueada" seguiría llegando al SSH.
         revert = {"tool": "ufw_ip", "ip": ip, "comment": actuators.UFW_COMMENT}   # revisión N1
@@ -344,7 +343,7 @@ def _respond_ip(finding: dict, target: dict, cfg, ttl_min) -> tuple[str, dict | 
                        "stay up (install nftables to cut them). Auto-expires in "
                        "{DEFAULT_TTL_MIN} min", ip=ip, DEFAULT_TTL_MIN=ttl_min)), revert
         return tr("could not block the IP ({v})", v=r.stderr.strip()[:48]), None
-    if shutil.which("ufw"):
+    if runcmd.tool("ufw"):
         return tr("ufw is INACTIVE: a block would have no effect (enable it or decide yourself)"), None
     return tr("no ufw or nftables: no safe block executor on this host"), None
 

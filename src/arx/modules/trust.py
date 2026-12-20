@@ -29,7 +29,6 @@ import json
 import os
 import queue
 import re
-import shutil
 import subprocess
 import tarfile
 import tempfile
@@ -89,7 +88,7 @@ def _cache_path():
 def _run(argv: list[str], timeout: int = 30) -> tuple[int, str]:
     try:
         r = runcmd.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout,
-                            env={**os.environ, "LC_ALL": "C", "LANG": "C"}, via="maintenance")
+                            env=runcmd.query_env(LANG="C"), via="maintenance")
     except maintenance.MaintenanceUnavailable as e:  # sin respuesta no es un resultado: nada se cachea
         raise maintenance.NoAnswer(f"{os.path.basename(argv[0])}: {e}") from e
     except (OSError, subprocess.TimeoutExpired):
@@ -266,7 +265,7 @@ def check_repository_copy(f: dict) -> dict:
     firma comprobada (rpmkeys), contra los digests de su cabecera firmada."""
     if pkgdb.backend() == "rpm":
         return _rpm_repository_copy(f)
-    if not shutil.which("apt-get"):
+    if not runcmd.tool("apt-get"):
         return _check("matches_repository", "unknown", tr("apt is not available"))
     with tempfile.TemporaryDirectory(prefix="arx-trust-") as tmp:
         deb = _cached_deb(f)  # el que apt acaba de instalar: segundos en vez de una descarga
@@ -361,7 +360,7 @@ def _rpm_installed_arch(pkg: str, version: str) -> str | None:
 
 def _rpm_repository_copy(f: dict) -> dict:
     from arx.modules import rpmdb, rpmtrust
-    if not shutil.which("dnf"):
+    if not runcmd.tool("dnf"):
         return _check("matches_repository", "unknown", tr("dnf is not available"))
     name, version = str(f.get("package") or "").partition(":")[0], str(f.get("version") or "")
     if not (_RPM_NAME_RE.fullmatch(name) and _RPM_EVR_RE.fullmatch(version)):
@@ -426,7 +425,7 @@ def _cached_deb(f: dict) -> str | None:
 def _run_in(cwd: str, argv: list[str], timeout: int = 180) -> tuple[int, str]:
     try:
         r = runcmd.run(argv, cwd=cwd, capture_output=True, text=True, errors="replace", timeout=timeout,
-                            env={**os.environ, "LC_ALL": "C", "LANG": "C"}, via="maintenance")
+                            env=runcmd.query_env(LANG="C"), via="maintenance")
     except maintenance.MaintenanceUnavailable as e:
         raise maintenance.NoAnswer(f"{os.path.basename(argv[0])}: {e}") from e
     except (OSError, subprocess.TimeoutExpired):

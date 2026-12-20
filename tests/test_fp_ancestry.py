@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from _debian_host import setUpModule, tearDownModule  # noqa: E402,F401 - un host Debian también en un runner RHEL
 
 import test_fp_pkg_audit as base  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 DATA = base.DATA
 SSH_AUDIT = os.path.join(DATA, "d13-sudo-ssh-audit.log")
@@ -341,6 +342,7 @@ class DescendantsAndTreeShape(AncestryBase):
         self.assertLessEqual(len(self.ring._ring), 3)
 
 
+@_fakeproc.isolated
 class TheListenerFeedsTheRing(unittest.TestCase):
 
     def setUp(self):

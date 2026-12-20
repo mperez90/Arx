@@ -18,7 +18,6 @@ import glob
 import hashlib
 import os
 import re
-import shutil
 import stat
 import subprocess
 import time
@@ -165,7 +164,7 @@ def _account_homes() -> list[tuple[str, str]]:
 def _sshd_T() -> str | None:
     """La configuración efectiva de sshd según `sshd -T`, o None si aquí no se puede pedir (no hay sshd, no es root,
     falta /run/sshd con la activación por socket…)."""
-    exe = shutil.which("sshd") or ("/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else None)
+    exe = runcmd.tool("sshd") or ("/usr/sbin/sshd" if os.path.exists("/usr/sbin/sshd") else None)
     if not exe:
         return None
     try:
