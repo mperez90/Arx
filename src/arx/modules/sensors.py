@@ -2726,20 +2726,20 @@ def _cursor_dir():
             return None
         try:
             os.makedirs(run, mode=0o700, exist_ok=True)
-            if not (run / "journal-sshd.cursor").exists() and not (run / "journal-sshd.fresh").exists():
+            if not (run / "journal-sshd.cursor").is_file() and not (run / "journal-sshd.fresh").is_file():
                 state = config.existing_state_dir()
                 seed = state / "journal-sshd.cursor" if state is not None else None
                 if seed is not None and seed.is_file():
                     _write_text_atomic(run / "journal-sshd.cursor", seed.read_text(encoding="utf-8", errors="replace"))
-                elif state is not None and (state / "journal-sshd.fresh").exists():
+                elif state is not None and (state / "journal-sshd.fresh").is_file():
                     _write_text_atomic(run / "journal-sshd.fresh", "")
         except OSError:
             return None
         return run
-    if run is not None and ((run / "journal-sshd.cursor").exists() or (run / "journal-sshd.fresh").exists()):
+    if run is not None and ((run / "journal-sshd.cursor").is_file() or (run / "journal-sshd.fresh").is_file()):
         state = config.state_dir()
         try:
-            if (run / "journal-sshd.cursor").exists():
+            if (run / "journal-sshd.cursor").is_file():
                 _write_text_atomic(state / "journal-sshd.cursor",
                                    (run / "journal-sshd.cursor").read_text(encoding="utf-8", errors="replace"))
                 (state / "journal-sshd.fresh").unlink(missing_ok=True)
