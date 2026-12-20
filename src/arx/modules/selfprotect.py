@@ -4568,8 +4568,8 @@ def reseal_cmd() -> int:
 RELAY_SOCK = "/run/arx/gate-relay.sock"
 # 0.1.2 (gatepin, revisión M5): sin gate que conteste, el relevo de una actualización atiende las cuentas con los secretos
 # que sujeta (el mismo verificador que el gate: selfprotect.Keeper, solo estas órdenes)
-RELAY_OPS = ("authorize", "code", "unlock", "lock", "permit", "permit_check", "status", "names", "grant_check",
-             "secrets_state")
+RELAY_OPS = ("auth_begin", "authorize", "code", "unlock", "lock", "permit", "permit_check", "status", "names",
+             "grant_check", "secrets_state")
 
 
 def _relay_main() -> int | None:

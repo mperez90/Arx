@@ -935,6 +935,17 @@ class AskRelaying(unittest.TestCase):
         self.assertEqual(self.ask(None, {"ok": 2}, op="secrets_handover"), (None, [selfprotect.SOCK]))
         self.assertEqual(self.ask(None, {"ok": 2}, sock=False), (None, [selfprotect.SOCK]))
 
+    def test_what_an_account_needs_to_open_the_window_or_give_the_permit(self):
+        """Lo que piden `arx protect unlock` y `arx authorize-upgrade --remove` por el camino de las cuentas (lab: sin
+        auth_begin, la cuenta no llegaba al relevo)."""
+        import re as _re
+        from arx import accounts
+        with open(accounts.__file__, encoding="utf-8") as f:
+            src = f.read()
+        flow = src[src.index("def _gate_auth("):src.index("def _store_rehash(")]
+        for op in set(_re.findall(r'"op": "([a-z_]+)"', flow)) | {"unlock", "permit", "permit_check", "status"}:
+            self.assertIn(op, selfprotect.RELAY_OPS, op)
+
     def test_the_relay_socket_answers_only_those(self):
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         k.ops = selfprotect.RELAY_OPS
