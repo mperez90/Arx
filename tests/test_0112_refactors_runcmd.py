@@ -381,7 +381,7 @@ class Sudopath3(unittest.TestCase):
 
     def test_an_empty_group_counts_only_if_the_list_is_complete(self):
         self.assertTrue(self.complete())
-        self.assertTrue(self.complete(nss="group: files systemd [SUCCESS=merge]\n"))
+        self.assertFalse(self.complete(nss="group: files systemd [SUCCESS=merge]\n"))   # R1 (rev-sudopath4): userdb
         self.assertTrue(self.complete(nss=None))                               # sin nsswitch.conf: los ficheros
         self.assertFalse(self.complete(nss="group: files sss\n"))             # sssd o LDAP no enumeran
         self.assertFalse(self.complete(nss="group: compat\n", group="staff:x:50:\n+:::\n"))   # compat con NIS
@@ -482,6 +482,79 @@ class Sudopath3(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(calls, [])                                            # ni la cuenta
         self.assertIn("no se instala nada", lines[-1])
+
+
+class Sudopath4(unittest.TestCase):
+    """rev-sudopath4: R1 (con systemd en la línea group de NSS no se sabe quién hay), R2 (los .pth y sitecustomize que el
+    intérprete ejecuta aunque vaya con -I), R3 (service install se niega como remote init) y R4 (el texto de un /etc
+    hecho de enlaces de root)."""
+
+    def setUp(self):
+        import shutil
+        import tempfile
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def write(self, name, text="", mode=0o644):
+        path = os.path.join(self.d, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        os.chmod(path, mode)
+        return path
+
+    def test_systemd_in_the_group_line_is_not_knowing_who_is_there(self):
+        nss = self.write("nsswitch.conf", "group: files systemd\n")
+        group = self.write("group", "staff:x:50:\n")
+        shadow = self.write("gshadow", "staff:!::\n")
+        with mock.patch.object(runcmd, "NSSWITCH", nss), mock.patch.object(runcmd, "GROUP_FILE", group), \
+                mock.patch.object(runcmd, "GSHADOW_FILE", shadow), \
+                mock.patch.object(runcmd, "PAM_GROUP_CONF", os.path.join(self.d, "nope")):
+            self.assertFalse(runcmd._group_list_complete("staff"))
+            with open(nss, "w") as f:
+                f.write("group: files\n")
+            self.assertTrue(runcmd._group_list_complete("staff"))
+
+    def test_what_the_interpreter_runs_at_start_is_looked_at_too(self):
+        from arx.modules import service
+        pkg = os.path.join(self.d, "lib", "arx")          # el paquete, en otra carpeta que el site que se mira
+        self.write("lib/arx/__init__.py")
+        os.makedirs(os.path.join(self.d, "site"))
+        site = os.path.join(self.d, "site")
+        argv = [sys.executable, "-I", "-m", "arx.cli"]
+        before = service.install_writers(argv, pkg, sites=[site])
+        loose = self.write("site/evil.pth", "import os\n", mode=0o666)
+        custom = self.write("site/sitecustomize.py", "", mode=0o666)
+        other = self.write("site/readme.txt", "", mode=0o666)          # ni .pth ni de arranque: no cuenta
+        got = service.install_writers(argv, pkg, sites=[site])
+        new = sorted(w for w in set(got) - set(before) if w.endswith(": o+w"))   # (sin root, también «uid N»)
+        self.assertEqual(new, sorted([f"{loose}: o+w", f"{custom}: o+w"]))
+        self.assertFalse([w for w in got if w.startswith(other)])
+        os.chmod(site, 0o777)                                   # quien escribe en la carpeta deja un .pth
+        self.assertIn(f"{site}: o+w", service.install_writers(argv, pkg, sites=[site]))
+        os.chmod(site, 0o755)
+        self.assertEqual(service.install_writers(["/usr/bin/arx"], pkg, sites=[site]), [])
+
+    def test_the_service_is_not_installed_with_others_able_to_write_arx(self):
+        from arx.modules import service
+        writes = []
+        with mock.patch.object(service, "install_writers",
+                               lambda: ["/usr/local/lib/python3/dist-packages/x.pth: o+w"]), \
+                mock.patch.object(service, "_prereqs_ok", lambda: writes.append("prereqs") or True), \
+                mock.patch("builtins.print", lambda *a, **k: writes.append(" ".join(map(str, a)))):
+            self.assertEqual(service.install("/usr/bin/arx"), 1)
+        self.assertNotIn("prereqs", writes)                      # ni empieza
+        self.assertTrue(any("no se instala el servicio" in w for w in writes))
+
+    def test_a_link_of_root_in_etc_is_said_as_what_it_is(self):
+        real = self.write("store/environment", "LANG=C\n")
+        link = os.path.join(self.d, "environment")
+        os.symlink(real, link)
+        with mock.patch.object(runcmd, "chain_writers", lambda path, label=None: []):
+            self.assertEqual(runcmd.root_link(link), os.path.realpath(real))
+            self.assertIsNone(runcmd.root_link(real))               # no es un enlace
+        with mock.patch.object(runcmd, "chain_writers", lambda path, label=None: [f"{path}: uid 1000"]):
+            self.assertIsNone(runcmd.root_link(link))               # lleva a algo de otro: lo de siempre
 
 
 class TheGateStillRunsNothing(unittest.TestCase):

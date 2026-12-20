@@ -34,6 +34,7 @@ class InstallRestartTests(unittest.TestCase):
                     mock.patch.object(service, "_systemd_available", return_value=True), \
                     mock.patch.object(service, "_is_root", return_value=True), \
                     mock.patch.object(service, "_seal_units"), \
+                    mock.patch.object(service, "install_writers", return_value=[]), \
                     mock.patch.object(service.subprocess, "run", side_effect=run), \
                     mock.patch("builtins.print"):
                 rc = service.install("/usr/bin/arx", enforce=enforce)
@@ -78,6 +79,7 @@ class InstallReplacesChatModeTests(unittest.TestCase):
             self.assertFalse(telegram.effective_enforce(True))   # el chat mandaba sobre el --enforce del servicio
             out = []
             with mock.patch.object(service, "_systemd_available", return_value=False), \
+                    mock.patch.object(service, "install_writers", return_value=[]), \
                     mock.patch.object(service, "_prereqs_ok", return_value=True), \
                     mock.patch.object(service, "_manual_instructions"), \
                     mock.patch("builtins.print", side_effect=lambda *a, **k: out.append(" ".join(map(str, a)))):

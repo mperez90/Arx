@@ -99,6 +99,20 @@ def _trusted(path: str) -> bool:
     return True
 
 
+def root_link(path: str) -> str | None:
+    """R4 (rev-sudopath4): si `path` es un enlace y todo el camino al que lleva es solo de root (un /etc hecho de enlaces,
+    como en NixOS), adónde lleva; si no, None. Arx no lo sigue igual (B2): esto es para decirlo bien."""
+    if not os.path.islink(path):
+        return None
+    target = os.path.realpath(path)
+    try:
+        if not stat.S_ISREG(os.stat(target).st_mode):
+            return None
+    except OSError:
+        return None
+    return target if not chain_writers(target) else None
+
+
 def untrusted_env_files() -> list[str]:
     """Los ficheros de donde Arx tomaría el proxy o el idioma del sistema y que ignora (no son de root, o el grupo u
     otros pueden escribirlos)."""
@@ -205,7 +219,9 @@ USR_LOCAL = ("/usr/local", "/usr/local/sbin", "/usr/local/bin")
 USR_LOCAL_ENTRIES_MAX = 4000   # lo que se mira de dentro de /usr/local/{s,}bin (un lstat por entrada)
 NSSWITCH = "/etc/nsswitch.conf"
 GROUP_FILE, GSHADOW_FILE, PAM_GROUP_CONF = "/etc/group", "/etc/gshadow", "/etc/security/group.conf"
-_LOCAL_NSS = ("files", "compat", "systemd", "altfiles")
+# R1 (rev-sudopath4): sin «systemd»: con él, los miembros de userdb (/etc/userdb/*.membership) o de systemd-homed no
+# salen en gr_mem; con él en la línea group, no se sabe quién hay
+_LOCAL_NSS = ("files", "compat", "altfiles")
 
 
 def _read_lines(path: str) -> list[str] | None:
@@ -221,7 +237,7 @@ def _read_lines(path: str) -> list[str] | None:
 
 def _group_list_complete(name: str) -> bool:
     """Q2 (rev-sudopath3): ¿se sabe quién está en este grupo? Solo si la base «group» de NSS es local (sin LDAP, sssd
-    ni NIS, que no enumeran), el grupo está en /etc/group, nadie entra en él con newgrp (sin contraseña de grupo en
+    ni NIS, que no enumeran; tampoco systemd, R1 de rev-sudopath4: userdb y homed), el grupo está en /etc/group, nadie entra en él con newgrp (sin contraseña de grupo en
     /etc/gshadow) y pam_group no lo da al entrar (/etc/security/group.conf). Lo que no se pueda leer cuenta como que
     no se sabe."""
     nss = _read_lines(NSSWITCH)
