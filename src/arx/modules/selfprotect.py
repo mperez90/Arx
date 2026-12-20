@@ -4298,10 +4298,12 @@ SHUTDOWN_MARK = "/run/arx/shutdown-seen"
 
 
 # Un apagado: trabajos «start», con su nombre exacto, de uno de estos destinos y del servicio que acaba el apagado
-# (systemd-reboot.service y los suyos), con shutdown.target por arrancar o ya alcanzado (SystemState «stopping»), o PID
+# (systemd-reboot.service y los suyos; exit.target y systemd-exit.service, el `systemctl exit` de un contenedor, también
+# una vez alcanzado final.target), con shutdown.target por arrancar o ya alcanzado (SystemState «stopping»), o PID
 # 1 ya es systemd-shutdown (un apagado forzado, sin trabajos). El gate sigue cada apagado hasta el final; si lleva
 # SHUTDOWN_STUCK_S sin terminar con PID 1 todavía systemd, avisa y arranca a Arx para que vigile mientras tanto
-SHUTDOWN_UNITS = frozenset(f"{n}.target" for n in ("reboot", "poweroff", "halt", "kexec", "soft-reboot", "final"))
+SHUTDOWN_UNITS = frozenset(f"{n}.target" for n in ("reboot", "poweroff", "halt", "kexec", "soft-reboot", "exit",
+                                                    "final"))
 SHUTDOWN_SERVICES = frozenset(f"systemd-{n}.service" for n in ("reboot", "poweroff", "halt", "kexec", "soft-reboot",
                                                                "exit"))
 JOBS_FRESH_S = 0.5      # dos preguntas en este plazo (una vuelta de quien decide) usan la misma lectura
@@ -4349,8 +4351,8 @@ def _jobs_from_systemctl(run=runcmd.run) -> list[tuple[str, str]] | None:
 
 def shutdown_in(jobs: list[tuple[str, str]], stopping: bool = False) -> bool:
     """¿Esos trabajos son los de un apagado? Un start de shutdown.target (o, con `stopping`, shutdown.target ya
-    alcanzado), uno de reboot, poweroff, halt, kexec, soft-reboot o final.target, y uno de systemd-reboot, -poweroff,
-    -halt, -kexec, -soft-reboot o -exit.service, con el nombre exacto."""
+    alcanzado), uno de reboot, poweroff, halt, kexec, soft-reboot, exit o final.target, y uno de systemd-reboot,
+    -poweroff, -halt, -kexec, -soft-reboot o -exit.service, con el nombre exacto."""
     starts = {unit for unit, kind in jobs if kind == "start"}
     return ("shutdown.target" in starts or stopping) and bool(starts & SHUTDOWN_UNITS) and \
         bool(starts & SHUTDOWN_SERVICES)

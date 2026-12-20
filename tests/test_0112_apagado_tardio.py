@@ -163,6 +163,14 @@ class TheGuardAndTheWatchDecideLikeTheGate(t._Clean):
         self.assertIsNone(self.pending(None))
         self.assertIs(self.pending(None, pid1=True), True)
 
+    def test_a_container_that_exits_after_final_target_is_still_shutting_down(self):
+        """`systemctl exit` (exit.target y systemd-exit.service): con final.target ya alcanzado solo quedan esos dos;
+        sigue siendo un apagado, no una cancelación."""
+        after_final = [("exit.target", "start"), ("systemd-exit.service", "start")]
+        self.assertIs(self.pending(after_final), True)
+        self.assertIs(selfprotect.shutdown_in(after_final, stopping=True), True)
+        self.assertIs(selfprotect.shutdown_in([("exit.target", "start")], stopping=True), False)   # sin el servicio, no
+
     def test_back_to_running_it_is_over_at_once_and_stopping_after_a_moment(self):
         w = selfprotect.ShutdownWait()
         with mock.patch.object(selfprotect, "pid1_shutting_down", lambda: False), \
