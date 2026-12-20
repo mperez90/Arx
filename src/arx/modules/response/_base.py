@@ -101,6 +101,7 @@ VERIFIED_ACTIVE_MAX = 4096
 NFT_SET_SIZE = 65536
 # S5: el freno de SSH por dirección dura un plazo corto y fijo (el de lo lento, B105), nunca el de la escalera
 SSHSLOW_TTL_MIN = SLOW_TTL_MIN
+SSHSLOW_ACTIVE_MAX = 4096   # V1: los frenos por dirección a la vez; llenos, en IPv6 se frena el /64 entero
 LLM_LOCK_MIN_CONFIDENCE = 70   # "sospecha considerable": por debajo, decide el humano
 MAX_LLM_LOCKS_PER_HOUR = 2     # freno propio: el modelo puede estar siendo manipulado
 

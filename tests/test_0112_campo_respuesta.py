@@ -288,6 +288,65 @@ class TheBrakeAgainstADistributedCampaign(Isolated):
         self.assertEqual(rv["tool"], "nft_sshslow", status)
         self.assertIn(f"sshslow4 {{ 203.0.113.120 timeout {response.SSHSLOW_TTL_MIN + 1}m }}", " ".join(self.nft_adds()))
 
+    def rotate(self, prefix, n=40, now=None):
+        """El atacante de la prueba [r6] del revisor: cambia de dirección dentro de su red a cada intento."""
+        now = now or datetime.now(timezone.utc)
+        return [response.handle(brute(f"{prefix}{i:x}" if ":" in prefix else f"{prefix}{i}"), enforce=True, cfg={},
+                                now=now + timedelta(seconds=i)) for i in range(1, n + 1)]
+
+    def full(self):
+        self.patch(response, "VERIFIED_ACTIVE_MAX", 2)
+        self.patch(response, "_nft_setup_sshslow", lambda: True)
+        self.patch(response, "_nft_setup_sshslow_net", lambda: True)
+        self.patch(response, "_nft_setup_net", lambda: True)
+        now = datetime.now(timezone.utc)
+        for i in range(2):
+            response.handle(brute(f"45.12.{i}.1", fails=5000, invalid_users=list("abcd")), enforce=True, cfg={}, now=now)
+
+    def test_rotating_inside_a_64_with_the_ceiling_full_blocks_the_64(self):
+        """V1, prueba [r6]: techo lleno y 40 direcciones del mismo /64. Antes: 40 frenos y ninguna red. Ahora la
+        reincidencia se anota también al frenar: a la tercera, su /64 entero, y lo demás ya está cubierto."""
+        self.full()
+        outs = self.rotate("2a01:4f8:aa:1::")
+        nets = [c for c in self.nft_adds() if "block_net6" in c]
+        self.assertEqual(len(nets), 1, self.nft_adds())
+        self.assertIn("2a01:4f8:aa:1::/64", nets[0])
+        self.assertTrue(all("ya cubierta" in o["status"] for o in outs[3:]), [o["status"] for o in outs[:5]])
+        self.assertLessEqual(sum(1 for b in response._load_blocks()
+                                 if (b.get("revert") or {}).get("tool") == "nft_sshslow"), 3)
+
+    def test_rotating_inside_a_24_with_the_ceiling_full_blocks_the_24(self):
+        self.full()
+        outs = self.rotate("77.239.126.")
+        self.assertTrue([c for c in self.nft_adds() if "block_net4" in c and "77.239.126.0/24" in c])
+        self.assertTrue(all("ya cubierta" in o["status"] for o in outs[3:]))
+
+    def test_a_64_with_someone_legitimate_inside_is_slowed_as_a_whole_not_cut(self):
+        """V1: si en la red hay algo legítimo de este host, no se bloquea: se frena el /64 entero, con un solo límite,
+        y nunca más ancho."""
+        self.full()
+        self.patch(response, "_known_origins", lambda: {"2a01:4f8:aa:2::99"})
+        outs = self.rotate("2a01:4f8:aa:2::")
+        self.assertFalse([c for c in self.nft_adds() if "block_net" in c])
+        self.assertTrue([c for c in self.nft_adds() if "sshslow6n { 2a01:4f8:aa:2::/64 timeout" in c])
+        self.assertTrue(all("ya frenada" in o["status"] for o in outs[3:]), [o["status"] for o in outs[:5]])
+        self.assertLessEqual(sum(1 for b in response._load_blocks()
+                                 if (b.get("revert") or {}).get("tool") in ("nft_sshslow", "nft_sshslownet")), 3)
+        with self.assertRaises(ValueError):
+            response.nft._net64_of({"net": "2a01:4f8:aa::/48"})
+
+    def test_the_brakes_per_address_have_their_own_ceiling(self):
+        """V1: llenos los frenos por dirección, en IPv6 se frena el /64 de la nueva; en IPv4 queda vigilada."""
+        self.full()
+        self.patch(response, "SSHSLOW_ACTIVE_MAX", 1)
+        now = datetime.now(timezone.utc)
+        response.handle(brute("203.0.113.130"), enforce=True, cfg={}, now=now)
+        v6 = response.handle(brute("2a01:4f8:bb:7::1"), enforce=True, cfg={}, now=now)
+        self.assertEqual(v6["revert"]["tool"], "nft_sshslownet", v6["status"])
+        v4 = response.handle(brute("198.51.100.131"), enforce=True, cfg={}, now=now)
+        self.assertFalse(v4.get("revert"), v4["status"])
+        self.assertIn("vigilada", v4["status"])
+
     def test_strength_cannot_be_inflated_cheaply(self):
         """R1: doblar los fallos suma uno, y los nombres inventados cuentan hasta unos pocos."""
         s = response.proof_strength
@@ -430,7 +489,24 @@ class OldBlockSetsGetACeiling(unittest.TestCase):
                 mock.patch.object(self.nft, "_run_nft_cmds", lambda cmds, own=False: True), \
                 mock.patch.object(self.nft, "ensure_own_exemption", lambda listing: None):
             self.assertTrue(self.nft._nft_setup())
-        self.assertEqual(self.nft._migration["tried"], float("-inf"))
+        # V3: no en la llamada siguiente (esperaría otra vez el cerrojo), sino en el barrido siguiente
+        left = self.nft.MIGRATE_RETRY_S - (time.monotonic() - self.nft._migration["tried"])
+        self.assertTrue(0 < left <= self.nft.MIGRATE_DEFER_S, left)
+
+    def test_the_migration_waits_for_the_lock_only_briefly(self):
+        """V3: el cerrojo de la migración se espera poco."""
+        seen = []
+
+        class Lock:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+        with mock.patch.object(self.nft.config, "locked", lambda name="state", timeout=None: seen.append(timeout) or Lock()), \
+                mock.patch.object(self.nft, "_migrate", lambda todo: True):
+            self.assertTrue(self.nft.migrate_block_sets(self.LISTING))
+        self.assertEqual(seen, [self.nft.MIGRATE_LOCK_S])
 
     def test_durations_of_the_text_listing(self):
         self.assertEqual(self.nft._seconds("1h2m3s500ms"), 3724)
@@ -547,6 +623,27 @@ class KnownOrigins(Isolated):
         self.assertFalse([c for c in self.nft_adds() if "block_ipv4" in c and "203.0.113.61" in c])
         again = response.handle({**f, "fp_key": f"{f['fp_key']}|otra"}, enforce=True, cfg={}, now=self.now)
         self.assertIn("ya frenada", again["status"])
+
+    def test_without_nftables_ufw_slows_ssh_instead_of_cutting(self):
+        """V2: sin nftables, con ufw: `ufw prepend limit … from <ip> … port <ssh>`, no un deny."""
+        from arx.modules.response import actuators
+        self.patch(response, "_nft_available", lambda: False)
+        self.patch(response.shutil, "which", lambda c: "/usr/sbin/ufw" if c == "ufw" else None)
+        self.patch(response, "_ufw_active", lambda: True)
+        self.patch(response, "ssh_ports", lambda: {22, 2222})
+        f = vol("203.0.113.62", users=("root",), known=True, key_users=["ana"])
+        out = response.handle(f, enforce=True, cfg={}, now=self.now)
+        self.assertEqual(out["revert"]["tool"], "ufw_limit", out["status"])
+        ran = [" ".join(c) for c in self.calls if c[:1] == ["ufw"]]
+        self.assertIn("ufw prepend limit proto tcp from 203.0.113.62 to any port 22 comment arx", ran)
+        self.assertIn("ufw prepend limit proto tcp from 203.0.113.62 to any port 2222 comment arx", ran)
+        self.assertFalse([c for c in ran if " deny " in f" {c} "])
+        self.assertEqual(response._revert_argv(out["revert"])[:4], ["ufw", "delete", "limit", "proto"])
+        status = ("Status: active\n\nTo                         Action      From\n--                         ------      ----\n"
+                  "22/tcp                     LIMIT       203.0.113.62               # arx\n"
+                  "2222/tcp                   LIMIT       203.0.113.62               # arx\n")
+        with mock.patch.object(actuators.runcmd, "run", lambda *a, **k: type("R", (), {"stdout": status})()):
+            self.assertTrue(actuators._ufw_has_rule(out["revert"]))
 
     def test_an_existing_block_is_not_said_to_be_short(self):
         """N3: si ya estaba bloqueada (el origen de una intrusión, sin plazo), no se invita a levantarla."""
