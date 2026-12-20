@@ -96,6 +96,12 @@ def classify(finding: dict, tx_wait_over: bool = False) -> dict:
         return {"tier": 0, "action": tr("log and alert: the kernel did not confirm that address talked to this "
                                         "server, so it is not blocked"), "reversible": True,
                 "why": tr("the address comes from a log line the client can influence")}
+    if kind == "auth_bruteforce" and (finding.get("target") or {}).get("client"):
+        # S1 (cuarta revisión de detección): rechazos de Samba desde una IP de la que también entran cuentas de verdad
+        # (una oficina tras NAT): se avisa siempre; el bloqueo llega por lo que suma en una hora (smbwatch)
+        return {"tier": 0, "action": tr("log and alert: logins with an account are also accepted from that address; "
+                                        "it is blocked if the refusals keep adding up within the hour"),
+                "reversible": True, "why": tr("blocking it now would leave its legitimate users out")}
     if kind == "credential_guessed":
         rule, why = known_origin_rule(finding)
         if rule == "tier2":

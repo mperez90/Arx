@@ -1018,10 +1018,13 @@ def _self_by_sums(s: dict, data, download: bool, budget: list[int]) -> tuple[str
     names = [n for n in sums if re.fullmatch(r"arx(?:_[0-9A-Za-z.~+%-]{1,60})?_(?:all|" + re.escape(s["arch"])
                                              + r")\.deb", n)]
     wanted = {sums[n]: n for n in names}
+    def same(m):   # S2 (cuarta revisión): SHA256SUMS no nombra la versión; el .deb sí, y tiene que ser la instalada
+        return m and m.get("package") == s["name"] and m.get("version") == s["version"] and \
+            m.get("architecture") in ("all", s["arch"])
     for deb in aptchain.local_debs(s["name"], s["version"], s["arch"]):
         if _sha256_of(str(deb)) in wanted:
             m = aptchain.deb_manifest(deb)
-            if m:
+            if same(m):
                 return aptchain.compare(m, data, s["conffiles"]), m["sha256"]
     if not download or not names:
         return "unavailable", None
@@ -1044,7 +1047,7 @@ def _self_by_sums(s: dict, data, download: bool, budget: list[int]) -> tuple[str
                         raise OSError("too big")
                     out.write(chunk)
             budget[1] -= n
-            if _sha256_of(dest) == sums[name] and (m := aptchain.deb_manifest(dest)):
+            if _sha256_of(dest) == sums[name] and same(m := aptchain.deb_manifest(dest)):
                 return aptchain.compare(m, data, s["conffiles"]), m["sha256"]
         except Exception:  # noqa: BLE001 - sin red: se intenta en la pasada siguiente
             pass
@@ -1087,7 +1090,7 @@ def _verify_self(s: dict, download: bool, budget: list[int], rec: dict) -> tuple
                 return aptchain.compare(m, data, s["conffiles"]), m["sha256"]
     if not asked:
         status, st = _self_statement(s["version"], download, rec)
-    if status != "found":
+    if status != "found" and not keys:   # S3: con llave del mantenedor fijada, manda su declaración
         by_sums = _self_by_sums(s, data, download, budget)   # R2: lo publicado con SHA256SUMS firmado
         if by_sums is not None:
             if by_sums[0] != "unavailable":

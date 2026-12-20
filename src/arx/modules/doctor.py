@@ -1107,13 +1107,39 @@ def check_dns_boot(c: dict) -> dict:
     return _check("dns_boot", OK, " · ".join(parts))
 
 
+def check_samba(c: dict) -> dict:
+    """S4 (cuarta revisión de detección): con Samba, ¿se cuentan sus rechazos dentro de smbd (smbprobe)? Si no, la
+    auditoría de Samba es lo que los nombra todos, se vean o no en la red."""
+    from arx.modules import smbprobe, smbwatch
+    if not smbwatch.served():
+        return _check("samba", OK, tr("no Samba on this server"))
+    st = smbprobe.status()
+    text = smbwatch._read(smbwatch.SMB_CONF) or ""
+    want = smbwatch.needs(text)
+    if st.get("active"):
+        parts = [tr("Samba's refused logins are counted inside smbd ({lib})", lib=os.path.basename(str(st.get("lib"))))]
+        if "audit" not in want:
+            parts.append(tr("Samba also writes every login attempt and Arx reads it"))
+        if want:
+            return _check("samba", WARN, " · ".join(parts + [tr("smb.conf: {what}", what=", ".join(want))]),
+                          "sudo arx proposals apply smb-auth-audit")
+        return _check("samba", OK, " · ".join(parts))
+    if not want:
+        return _check("samba", OK, tr("Samba writes every login attempt and Arx reads it (counting inside smbd: {why})",
+                                      why=st.get("why") or tr("not yet")))
+    return _check("samba", WARN, tr("Samba's refused logins are counted on their way out to the network (counting "
+                                    "inside smbd: {why}); with Samba's auditing, every attempt is named",
+                                    why=st.get("why") or tr("not yet")),
+                  "sudo arx proposals apply smb-auth-audit")
+
+
 CHECKS = (("version", check_version), ("service", check_service), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
-          ("tpm", check_tpm), ("kshield", check_kshield), ("dns_boot", check_dns_boot))
+          ("tpm", check_tpm), ("kshield", check_kshield), ("dns_boot", check_dns_boot), ("samba", check_samba))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

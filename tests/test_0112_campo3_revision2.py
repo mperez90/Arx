@@ -33,11 +33,11 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 sys.path.insert(0, HERE)
 
 import _pgptest  # noqa: E402
-from test_0112_campo3_paquetes import MidTransaction, OwnPackageDeb  # noqa: E402
+from test_0112_campo3_paquetes import ARX as ARX_FILES, MidTransaction, OwnPackageDeb  # noqa: E402
 from test_0112_campo3_revision import head, human, journal_split, samba_wrap  # noqa: E402
 
 from arx import openpgp, relsig, repoindex  # noqa: E402
-from arx.modules import authsvc, pkgseal, proposals, recon, response, sensors, smbwatch  # noqa: E402
+from arx.modules import aptchain, authsvc, pkgseal, proposals, recon, response, sensors, smbwatch  # noqa: E402
 from arx.textio import textlines  # noqa: E402
 
 ATT, VIC = "198.51.100.42", "203.0.113.77"
@@ -302,6 +302,7 @@ def _flow(src=ATT, sport=40000, state="TIME_WAIT", dport=445, dst=HOST, assured=
 def reset_smbwatch():
     smbwatch._seen.clear()
     smbwatch._obs.clear()
+    smbwatch._probe.clear()
     smbwatch._state.update(fill_at=-1e9, full_until=0.0, told=-1e9, ports=None, ports_at=-1e9, mode=None, ih_at=-1e9,
                            status=None, status_at=-1e9)
 
@@ -322,12 +323,14 @@ class CounterNotBlindNotTrigger(unittest.TestCase):
         self.addCleanup(p.stop)
 
     def sweep(self, flows, hot=(ATT,), now=None, local=(HOST,), metered=True, full=None, fails=(), sessions=None,
-              accepted=()):
+              accepted=(), probe=None, guest=()):
         with mock.patch.object(smbwatch, "hot", lambda read=None: list(hot)), \
                 mock.patch.object(smbwatch, "failing", lambda read=None: list(fails)), \
+                mock.patch.object(smbwatch, "guests", lambda read=None: list(guest)), \
                 mock.patch.object(smbwatch, "fill", lambda read=None: dict(full or {})):
             return smbwatch.sweep(now=now or time.time(), flows=flows, local=set(local), accepted=set(accepted),
-                                  logged=set(), ensure_fn=lambda: metered, status_fn=lambda: dict(sessions or {}))
+                                  logged=set(), ensure_fn=lambda: metered, status_fn=lambda: dict(sessions or {}),
+                                  probe_fn=lambda: dict(probe or {}))
 
     def test_u5_n2_with_the_meter_full_the_connections_are_counted_in_conntrack(self):
         """N2: SYN falsificados no llenan nada (solo cuenta una conexión completa); si aun así un set se llena, se
@@ -389,18 +392,39 @@ class CounterNotBlindNotTrigger(unittest.TestCase):
         one = [_flow(sport=40000, state="ESTABLISHED")]
         out = self.sweep(one, hot=(), fails=(ATT,))
         self.assertEqual([(f["kind"], f["fp_key"]) for f in out], [("auth_bruteforce", f"auth_bruteforce|smb-fail|{ATT}")])
-        reset_smbwatch()
-        # una cuenta de la casa que falla mucho desde una IP con clientes: solo si no para en HOT_SUSTAINED_S
-        now = time.time()
-        self.assertEqual(self.sweep(one, hot=(), fails=(ATT,), sessions={ATT: {"ana"}}, now=now), [])
-        out = self.sweep(one, hot=(), fails=(ATT,), sessions={ATT: {"ana"}}, now=now + smbwatch.HOT_SUSTAINED_S)
-        self.assertEqual([f["target"]["ip"] for f in out], [])   # hueco de más que su caducidad: empieza otra vez
-        for k in range(1, int(smbwatch.HOT_SUSTAINED_S // 30) + 2):
-            out = self.sweep(one, hot=(), fails=(ATT,), sessions={ATT: {"ana"}}, now=now + smbwatch.HOT_SUSTAINED_S
-                             + 30 * k)
-            if out:
-                break
+        self.assertEqual(response.policy.classify(out[0])["tier"], 1)
+
+    def test_s1_a_client_with_pauses_is_said_at_once_and_blocked_by_what_adds_up(self):
+        """La sonda de la cuarta revisión: una IP con una cuenta de verdad (o tras el mismo NAT que quien la tiene),
+        con rechazos 9 min y 3 de pausa. Se avisa desde el primer barrido, sin bloquear (sus usuarios se quedarían
+        fuera); y cuando suma FAIL_HOUR_MIN minutos por encima del medidor en una hora, se bloquea."""
+        t0 = time.time()
+        found = []
+        for k in range(120):
+            failing = (k % 12) < 9
+            got = self.sweep([], hot=(), fails=(ATT,) if failing else (), sessions={ATT: {"bob"}}, now=t0 + 60 * k)
+            found += [(k, f["fp_key"], response.policy.classify(f)["tier"]) for f in got]
+        self.assertEqual(found[0], (0, f"auth_bruteforce|smb-fail-client|{ATT}", 0))
+        block = next(x for x in found if x[2] == 1)
+        self.assertEqual(block[1], f"auth_bruteforce|smb-fail|{ATT}")
+        self.assertLessEqual(block[0], 20)   # los 15 minutos por encima del medidor llegan en el segundo tramo
+
+    def test_s4_refusals_counted_inside_smbd_need_no_network_view(self):
+        """S4: lo que cuenta el uretprobe dentro de smbd (rechazos por IP) vale sin la regla de nftables: una respuesta
+        escondida detrás de otra en el mismo segmento ya no se escapa."""
+        out = self.sweep([], hot=(), probe={ATT: smbwatch.FAIL_BURST})
         self.assertEqual([f["fp_key"] for f in out], [f"auth_bruteforce|smb-fail|{ATT}"])
+        self.assertIn("smbd", out[0]["why"])
+        reset_smbwatch()
+        now = time.time()
+        for k in range(10):   # 3 por cada 4 min, un cliente: aviso; 30 en la hora: bloqueo
+            out = self.sweep([], hot=(), probe={ATT: 3}, sessions={ATT: {"bob"}}, now=now + 240 * k / 4)
+        self.assertEqual([f["fp_key"] for f in out], [f"auth_bruteforce|smb-fail|{ATT}"])
+
+    def test_s5_guest_sessions_given_instead_of_a_refusal_count(self):
+        out = self.sweep([], hot=(), guest=(ATT,))
+        self.assertEqual([f["fp_key"] for f in out], [f"auth_bruteforce|smb-fail|{ATT}"])
+        self.assertIn("map to guest", out[0]["why"])
 
     def test_n3_a_scanner_that_leaves_its_jobs_is_never_marked(self):
         """Un escáner que deja un trabajo por minuto en la carpeta compartida no pasa del medidor (no se marca); y
@@ -443,7 +467,10 @@ class CounterNotBlindNotTrigger(unittest.TestCase):
         sí)."""
         out = self.sweep([_flow(sport=40000 + j) for j in range(25)])
         self.assertEqual(len(out), 1)
-        self.assertIn(f"smb-monitor:{ATT}", out[0]["fix"])
+        self.assertNotIn("fix", out[0])   # S6: el aviso no propone eximir a la IP que marcó
+        with mock.patch.object(response, "record", lambda e: None):
+            self.assertIn("no", smbwatch.apply("smb-monitor:0.0.0.0/0"))   # S6: ni una red
+            self.assertNotIn("hecho", smbwatch.apply("smb-monitor:198.51.100.250"))   # ni lo que no es candidato
         with mock.patch.object(smbwatch, "_read", lambda path: "[global]\n   log level = 1 auth_audit:3\n"):
             props = [p["id"] for p in smbwatch.proposals()]
         self.assertIn(f"smb-monitor:{ATT}", props)
@@ -739,9 +766,63 @@ class StableWithoutMaintainerKeys(OwnPackageDeb):
         self.assertIn("manifest_mismatch", self.r.kinds())
 
 
+    def test_s2_the_sums_of_another_version_do_not_declare_this_one(self):
+        """La sonda poc_deteccion4_sums: el .deb auténtico de la 0.1.1 con la etiqueta 0.1.2 en dpkg y las sumas de la
+        0.1.1 servidas como las de la 0.1.2."""
+        import hashlib
+        from test_0112_lim_confianza_manifiestos import make_deb as mk
+        self.pages = "unknown"
+        old = mk("arx", "0.1.1", "all", {**ARX_FILES, "usr/bin/arx": b"#!/bin/sh\nold 0.1.1\n"})
+        path = os.path.join(self.r.d, "cache", aptchain.deb_filename("arx", "0.1.2", "all"))
+        with open(path, "wb") as f:
+            f.write(old)
+        self.r.install(old, "arx", "0.1.2", "all")
+        self.sums["0.1.2"] = {"arx_all.deb": hashlib.sha256(old).hexdigest()}
+        with mock.patch.object(relsig, "load_maintainers", lambda path=None: []), \
+                mock.patch("urllib.request.urlopen", side_effect=OSError("sin red")):
+            self.update()
+        self.assertNotEqual(pkgseal.load()["pkgs"]["arx:all"].get("lvl"), "signed")
+
+    def test_s3_with_a_pinned_maintainer_key_its_statement_rules(self):
+        import hashlib
+        self.pages = "unknown"
+        deb = self.put("0.1.2", statement=False)
+        self.sums["0.1.2"] = {"arx_all.deb": hashlib.sha256(deb).hexdigest()}
+        self.update()   # el montaje fija una llave de mantenedor
+        self.assertNotEqual(pkgseal.load()["pkgs"]["arx:all"].get("lvl"), "signed")
+
+
 for _n in list(vars(OwnPackageDeb)):
     if _n.startswith("test_"):
         setattr(StableWithoutMaintainerKeys, _n, None)
+
+
+class ProbeAndProposalS4S5(unittest.TestCase):
+    def test_s4_the_programs_assemble_and_addresses_come_back_as_text(self):
+        from arx.modules import smbprobe
+        for arch in ("x86_64", "aarch64"):
+            ret = smbprobe.program(3, smbprobe.RC_OFF[arch], 4, 5)
+            ent = smbprobe.entry_program(4, smbprobe.ARG2_OFF[arch])
+            self.assertEqual(len(ret) % 8, 0)
+            self.assertEqual(len(ent) % 8, 0)
+        import ipaddress
+        self.assertEqual(smbprobe._ip16(ipaddress.IPv6Address("::ffff:198.51.100.7").packed), "198.51.100.7")
+        self.assertEqual(smbprobe._ip16(ipaddress.IPv6Address("2a01:4f8::9").packed), "2a01:4f8::9")
+        self.assertIsNone(smbprobe.elf_symbol_offset(__file__))
+
+    def test_s4_s5_the_proposal_turns_guest_mapping_and_smb1_to_the_defaults(self):
+        text = ("[global]\n   log level = 1 auth_audit:3\n   map to guest = Bad Password\n   server min protocol = NT1\n"
+                "[docs]\n   path = /srv\n")
+        self.assertEqual(smbwatch.needs(text), ["guest", "smb1"])
+        new, olds = smbwatch.edited(text)
+        self.assertIn("   map to guest = bad user\n", new)
+        self.assertIn("   server min protocol = SMB2_02\n", new)
+        self.assertEqual(smbwatch.needs(new), [])
+        self.assertEqual(smbwatch.restored(new, olds), text)
+        self.assertEqual(smbwatch.needs("[global]\n   map to guest = bad user\n   min protocol = SMB2\n"), ["audit"])
+
+
+
 
 
 class ThirtyMinutesForReal(MidTransaction):

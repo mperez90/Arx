@@ -409,9 +409,9 @@ def self_header(h) -> str | None:
         return None
     # R2 (tercera revisión): el .rpm que publica Arx va firmado con la llave de su repositorio (la que Arx lleva
     # dentro): instalado desde la publicación, sin el repositorio de dnf, su cabecera se comprueba con ella
-    try:
+    try:   # S3 (cuarta revisión): solo sin llave del mantenedor fijada; con ella, manda su declaración
         from arx import repoindex
-        if header_verified(h, certs=repoindex.certs()) is not None:
+        if not relsig.enforced() and header_verified(h, certs=repoindex.certs()) is not None:
             return "signed"
     except Exception:  # noqa: BLE001
         pass
