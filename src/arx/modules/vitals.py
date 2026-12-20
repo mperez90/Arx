@@ -936,7 +936,7 @@ def memory_problems(m: dict | None) -> tuple[list[str], list[str]]:
         return [], [memory_text(m)]
     n = int(m.get("restarts_6h") or 0)
     if n:
-        return [], [tr("the guard restarted itself {n} time(s) in 6 h because of its memory (last: {at})", n=n,
+        return [], [tr("restarts of the guard because of its memory in the last 6 h: {n} (last: {at})", n=n,
                        at=m.get("last_restart") or "?")]
     return [], []
 

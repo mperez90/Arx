@@ -2884,8 +2884,8 @@ ES = {
     'orderly way (what it keeps when stopping is saved)':
         'cerca de su tope el núcleo frena al guardián y sus avisos llegan tarde; en el tope Arx se reinicia solo, de '
         'forma ordenada (lo que guarda al parar queda guardado)',
-    'the guard restarted itself {n} time(s) in 6 h because of its memory (last: {at})':
-        'el guardián se reinició solo {n} vez/veces en 6 h por su memoria (la última: {at})',
+    'restarts of the guard because of its memory in the last 6 h: {n} (last: {at})':
+        'reinicios del guardián por su memoria en las últimas 6 h: {n} (el último: {at})',
     ' · {v} from verified nodes': ' · {v} de nodos verificados',
     '  verified node  {v}': '  nodo verificado {v}',
     'off (network.attest = off)': 'apagada (network.attest = off)',

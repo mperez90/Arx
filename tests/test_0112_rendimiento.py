@@ -143,7 +143,7 @@ class OwnMemory(StateDir):
     def test_restarts_are_reported_afterwards(self):
         vitals.memory_restart_done()
         _bad, warn = vitals.problems({"memory": vitals.memory_status()})
-        self.assertTrue(any("se reinició solo 1 vez" in w for w in warn), warn)
+        self.assertTrue(any("reinicios del guardián por su memoria en las últimas 6 h: 1" in w for w in warn), warn)
 
 
 class GlibcAllocator(StateDir):
