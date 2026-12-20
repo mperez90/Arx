@@ -1610,7 +1610,7 @@ def session_auth(name: str, perm: str, action: str, ask_code, ask_key, ask=None,
         req = {"op": "authorize", "account": name, "perm": perm, "action": action, "channel": channel}
         if b.get("need") == "sig":
             ch = b.get("challenge") or {}
-            if b.get("code_too"):   # tmpleak4: el primer uso a distancia de una llave cuyo contador se perdió
+            if b.get("code_too"):   # tmpleak4: el primer uso de una llave cuyo contador se perdió
                 req["code"] = ask_code()
             req["key"] = ask_key()
             req.update(sig=sign_flow({"keys": [{"blob": x} for x in b.get("keys") or []]}, str(ch.get("text") or ""),
@@ -1722,7 +1722,7 @@ def _gate_auth(name: str, perm: str, action: str, ask, ask_secret, channel: str 
     req = {"op": "authorize", "account": name, "key": pw, "perm": perm, "action": action, "channel": channel}
     if b.get("need") == "sig":
         ch = b.get("challenge") or {}
-        if b.get("code_too"):   # tmpleak4: el primer uso a distancia de una llave cuyo contador se perdió
+        if b.get("code_too"):   # tmpleak4: el primer uso de una llave cuyo contador se perdió
             req["code"] = ask(tr("Authenticator code: ")).strip()
         req.update(sig=sign_flow({"keys": [{"blob": x} for x in b.get("keys") or []]}, str(ch.get("text") or ""), ask),
                    nonce=ch.get("nonce"))
@@ -2161,7 +2161,7 @@ def begin(snap: dict, state: dict, name: str, perm: str, action: str, now: float
           channel: str = LOCAL) -> dict:
     """Antes de pedir nada a la persona: qué segundo factor toca. Para lo crítico de una cuenta con llaves, un desafío
     nuevo (queda apuntado: vale una vez). No dice si la cuenta existe: a una desconocida se le pide «el código».
-    tmpleak4: si alguna de sus llaves está por reaprender (sk_relearn) y el canal no es el local, también el código."""
+    tmpleak4: si alguna de sus llaves está por reaprender (sk_relearn), también el código, por cualquier canal."""
     now = _now() if now is None else now
     live = state.setdefault("challenges", {})
     for n in [n for n, c in live.items() if now > float(c.get("exp") or 0)]:
@@ -2176,7 +2176,7 @@ def begin(snap: dict, state: dict, name: str, perm: str, action: str, now: float
         out = {"ok": True, "need": "sig", "challenge": {k: ch[k] for k in ("text", "nonce", "exp")},
                "keys": [k["blob"] for k in keys_of(a)]}
         relearn = state.get("sk_relearn") or {}
-        if channel != LOCAL and any(k.get("id") in relearn for k in keys_of(a)):
+        if any(k.get("id") in relearn for k in keys_of(a)):   # por todos los canales (R1 de rev-tmpleak4)
             out["code_too"] = True
         return out
     return {"ok": True, "need": "code"}
@@ -2302,10 +2302,11 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
         if not ok:
             return fail(a)
         # tmpleak4 (b): el gate arrancó sin el último contador de esta llave (no se pudo guardar ni recuperar): una
-        # copia con un contador intermedio entraría sin detectarse. Su primer uso a distancia pide además el código de
-        # la cuenta (por la terminal del servidor, no); el contador de esa firma queda como suelo nuevo
+        # copia con un contador intermedio entraría sin detectarse. Su primer uso pide además el código de la cuenta,
+        # por cualquier canal (R1 de rev-tmpleak4: «local» lo dice la petición, y el socket es de root: cualquier root,
+        # también por SSH, lo diría); el contador de esa firma queda como suelo nuevo
         relearn = kid is not None and kid in (state.get("sk_relearn") or {})
-        if relearn and channel != LOCAL:
+        if relearn:
             if not str(req.get("code") or "").strip():
                 return "key_code", {}
             counter = totp.counter_for(str(req.get("code") or "").strip(), secret, now)

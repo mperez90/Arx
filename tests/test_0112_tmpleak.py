@@ -943,19 +943,24 @@ class CountersThatCannotBeSaved(_AccountsGate):
 
     def test_a_gate_restarted_in_the_same_boot_recovers_everything_from_run(self):
         """tmpleak4 (a): la marca de /run lleva lo que no cupo, sellado; de cada contador se toma el mayor."""
+        hw = TestKeyHw("fido", hardware=True)
+        self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
         self.start()
+        kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
+        today = time.strftime("%Y%m%d", time.gmtime(self.now))
         disk = self.k.auth["counters"]["mperez"]
         with self.full(), contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(self.login("mperez", _KEY), "mperez")     # gastado con el disco lleno: solo en memoria
         used = self.k.auth["counters"]["mperez"]
         self.assertGreater(used, disk)
-        self.k.auth.setdefault("sk_counters", {})["k1"] = 10
+        self.k.auth.setdefault("sk_counters", {})[kid] = 10
         self.k.auth.setdefault("fails", {}).setdefault("mperez", {})["telegram"] = {"streak": 7, "until": 0,
-                                                                                    "days": {"20991231": 7}}
+                                                                                    "days": {today: 7}}
         out = self.unsaved_restart()
         self.assertEqual(self.k.auth["counters"]["mperez"], used)          # exacto: el que se gastó
-        self.assertEqual(self.k.auth["sk_counters"]["k1"], 10)             # el del disco se quedó atrás
+        self.assertEqual(self.k.auth["sk_counters"][kid], 10)              # el del disco se quedó atrás
         self.assertEqual(self.k.auth["fails"]["mperez"]["telegram"]["streak"], 7)
+        self.assertEqual(self.k.auth["fails"]["mperez"]["telegram"]["days"], {today: 7})
         self.assertIsNone(self.k.auth.get("prudent"))                      # nada que el respaldo tenga que cubrir
         self.assertFalse(self.k.auth.get("sk_relearn"))
         self.assertIsNone(getattr(self.k, "auth_closed", None))
@@ -966,21 +971,120 @@ class CountersThatCannotBeSaved(_AccountsGate):
         self.now += totp.STEP_S
         self.assertEqual(self.login("mperez", _KEY, code=_code_at(secret, self.now)), "mperez")
 
-    def test_a_mark_that_cannot_be_believed_still_only_raises(self):
+    def rewrite_mark(self, change):
+        import json as _json
+        with open(self.run_mark(), encoding="utf-8") as f:
+            info = _json.load(f)
+        change(info)
+        with open(self.run_mark(), "w", encoding="utf-8") as f:
+            _json.dump(info, f)
+
+    def restart_with_mark(self, change):
+        hw = TestKeyHw("fido", hardware=True)
+        self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
         self.start()
-        self.k.auth.setdefault("sk_counters", {})["k1"] = 3
+        kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
+        self.k.auth.setdefault("sk_counters", {})[kid] = 3
         with self.full(), contextlib.redirect_stdout(io.StringIO()):
-            self.k._persist_auth()
-        from arx import tpmseal
-        real_open = tpmseal.state_open
-        with mock.patch.object(tpmseal, "state_open",
-                               lambda name, obj: ("forged", real_open(name, obj)[1]) if name and "sk_counters" in
-                               (obj or {}) and "governs" not in (obj or {}) else real_open(name, obj)), \
-                contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.k._persist_auth())
+        self.rewrite_mark(change)
+        with contextlib.redirect_stdout(io.StringIO()):
             self.start()
-        self.assertEqual(self.k.auth["sk_counters"]["k1"], 3)              # se toma igual (solo sube)
-        self.assertEqual(self.k.auth["prudent"]["why"], "unsaved")         # y el respaldo, por si acaso
+        return kid
+
+    def test_a_forged_mark_is_not_mixed_and_the_backup_goes(self):
+        """R2/R3 de rev-tmpleak4: el sello no casa: no se toma nada de ella, y el respaldo."""
+        kid = self.restart_with_mark(lambda i: i["state"]["sk_counters"].update({"x": 1}))
+        self.assertNotIn(kid, self.k.auth.get("sk_counters") or {})          # lo de la marca no se mezcla
+        self.assertEqual(self.k.auth["prudent"]["why"], "unsaved")
+        self.assertIn(kid, self.k.auth["sk_relearn"])
         self.assertIsNotNone(getattr(self.k, "auth_closed", None))
+
+    def test_an_unsealed_mark_is_not_believed(self):
+        """R2 de rev-tmpleak4: root la cambiaba por una sin sello con los valores del disco y el gate se saltaba el
+        respaldo."""
+        kid = self.restart_with_mark(lambda i: i["state"].pop("tpm"))
+        self.assertEqual(self.k.auth["prudent"]["why"], "unsaved")
+        self.assertIn(kid, self.k.auth["sk_relearn"])
+
+    def test_a_mark_with_nothing_to_check_its_seal_is_not_believed(self):
+        """R2 de rev-tmpleak4: sin la llave del estado, state_open da «plain» sin haber comprobado nada."""
+        from arx import tpmseal
+        tpmseal._keys.pop(selfprotect.GATE_SEAL, None)     # la caché del módulo: la llave, la de esta prueba
+        self.addCleanup(tpmseal._keys.pop, selfprotect.GATE_SEAL, None)
+        hw = TestKeyHw("fido", hardware=True)
+        self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
+        self.start()
+        kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
+        with self.full(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.k._persist_auth())
+        os.unlink(tpmseal._key_path(selfprotect.GATE_SEAL))
+        tpmseal._keys.pop(selfprotect.GATE_SEAL, None)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.start()
+        self.assertIn(kid, self.k.auth["sk_relearn"])
+        self.assertEqual(self.k.auth["prudent"]["why"], "unsaved")
+
+    def test_a_mark_that_could_not_be_sealed_says_so_and_is_not_believed(self):
+        from arx import tpmseal
+        hw = TestKeyHw("fido", hardware=True)
+        self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
+        self.start()
+        kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
+        with self.full(), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(tpmseal, "state_seal", side_effect=tpmseal.SealUnavailable("busy")):
+            self.assertFalse(self.k._persist_auth())
+        import json as _json
+        with open(self.run_mark(), encoding="utf-8") as f:
+            self.assertIs(_json.load(f)["state"]["sealed"], False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.start()
+        self.assertIn(kid, self.k.auth["sk_relearn"])
+
+    def test_what_is_mixed_has_a_ceiling(self):
+        """R3 de rev-tmpleak4: «solo sube» no puede dejar fuera al titular."""
+        from arx import throttle
+        hw = TestKeyHw("fido", hardware=True)
+        self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
+        self.start()
+        kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
+        today = time.strftime("%Y%m%d", time.gmtime(self.now))
+        self.k.auth["counters"]["mperez"] = 10 ** 12
+        self.k.auth.setdefault("sk_counters", {})[kid] = 2 ** 62
+        self.k.auth.setdefault("fails", {}).setdefault("mperez", {})["telegram"] = {
+            "streak": 10 ** 6, "until": self.now + 10 ** 9, "days": {"20991231": 500, today: 500}}
+        with self.full(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.k._persist_auth())
+        self.k.auth["counters"]["mperez"] = 0                               # que no se cuele lo de esta memoria
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.start()
+        self.assertLessEqual(self.k.auth["counters"]["mperez"], int(self.now // totp.STEP_S) + 1)
+        self.assertLessEqual(self.k.auth["sk_counters"][kid], selfprotect.SK_MARGIN)
+        e = self.k.auth["fails"]["mperez"]["telegram"]
+        self.assertLessEqual(e["until"], self.now + throttle.CAP_S + 5)   # el reloj del gate (accounts._now)
+        self.assertLessEqual(e["streak"], selfprotect.STREAK_MAX)
+        self.assertEqual(e["days"], {today: throttle.WINDOW_MAX})
+
+    def test_the_gate_keeps_its_mark_while_it_cannot_save(self):
+        """R2 de rev-tmpleak4: la marca de /run la escribe solo el gate; cambiada o quitada, se dice y vuelve."""
+        self.start()
+        with self.full(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.k._persist_auth())
+        good = selfprotect._file_sha(self.run_mark())
+        for spoil in (lambda: self.rewrite_mark(lambda i: i["state"].pop("tpm")), lambda: os.unlink(self.run_mark())):
+            spoil()
+            self.k.events.clear()
+            with self.full():
+                self.k.watch_auth_file()
+            self.assertTrue([e for e in self.k.events if e["action"] == "self_state_tampered"
+                             and selfprotect.AUTH_UNSAVED in (e.get("what") or [])])
+            self.assertEqual(selfprotect._file_sha(self.run_mark()), self.k._mark_sig)
+            self.assertIsNotNone(self.k._mark_sig)
+        self.assertTrue(good)
+        self.k.events.clear()
+        with self.full():
+            self.k.watch_auth_file()                                       # sin tocarla: nada
+        self.assertFalse([e for e in self.k.events if e["action"] == "self_state_tampered"])
 
     def test_after_a_reboot_the_backup_closes_codes_channels_and_keys(self):
         """tmpleak4: sin la marca de /run (reinicio del sistema), el respaldo: ni la ventana en curso, R6 para lo remoto
@@ -1034,14 +1138,20 @@ class CountersThatCannotBeSaved(_AccountsGate):
         self.assertFalse(b.get("code_too"))
         self.assertTrue(r["ok"], r)                                        # ya sin código
 
-    def test_a_key_to_relearn_from_the_servers_terminal_needs_nothing_more(self):
+    def test_a_key_to_relearn_needs_the_code_also_from_the_local_channel(self):
+        """R1 de rev-tmpleak4: «local» lo dice la petición y el socket es de root: cualquier root (también por SSH) lo
+        diría. El código, por todos los canales."""
         hw = TestKeyHw("fido", hardware=True)
         self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
         self.start()
         kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
         self.k.auth["sk_relearn"] = {kid: 1.0}
-        b, r = self.key_request(hw, "local")
-        self.assertFalse(b.get("code_too"))
+        for channel in ("local", None):
+            b, r = self.key_request(hw, channel)
+            self.assertTrue(b.get("code_too"), channel)
+            self.assertEqual((r["ok"], r["why"]), (False, "key_code"), channel)
+        self.now += totp.STEP_S
+        _b, r = self.key_request(hw, "local", code=_code_at(self.secrets["mperez"], self.now))
         self.assertTrue(r["ok"], r)
         self.assertNotIn(kid, self.k.auth.get("sk_relearn") or {})
 
