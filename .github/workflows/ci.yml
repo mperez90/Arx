@@ -230,11 +230,13 @@ jobs:
           else echo "::warning::lab/ci.sh no está (privado y sin descargar)"; fi
       - name: Lab systemd (servicio, ufw, reinicio, chat)
         run: bash lab/systemd-lab.sh
-      - name: Labs 0.1.2 (un resolutor que no contesta; lo que solo se ve dentro de la unidad de Arx)
+      - name: Labs 0.1.2 (un resolutor que no contesta; lo que solo se ve dentro de la unidad de Arx; Samba en x86)
         run: |
           sudo apt-get install -y -q btrfs-progs e2fsprogs libcap2-bin >/dev/null
           sudo python3 lab/lim-varios/dns_lab.py "$PWD"
           sudo python3 lab/lim-varios/unit_lab.py "$PWD"
+          sudo apt-get install -y -q samba smbclient python3-impacket >/dev/null
+          sudo python3 lab/lim-varios/smbprobe_lab.py "$PWD"
       - name: Seal the private log
         id: seal
         if: always() && env.ARX_PRIVATE_LOGS != ''

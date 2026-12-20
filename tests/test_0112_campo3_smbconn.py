@@ -108,7 +108,7 @@ class Rules(unittest.TestCase):
         sets = "".join(f"\tset {n} {{\n\t}}\n" for n in ("smbc_seen", "smbc_new4", "smbc_new6", "smbc_hot4", "smbc_hot6",
                                                          "smbc_fail4", "smbc_fail6", "smbc_failhot4", "smbc_failhot6",
                                                          "smbc_guest4", "smbc_guest6", "smbc_guesthot4",
-                                                         "smbc_guesthot6"))
+                                                         "smbc_guesthot6", "smbc_peer4", "smbc_peer6"))
         listing = ("table inet arx {\n" + sets + "\tchain input {\n\t\tjump smb_in\n\t}\n\tchain output {\n\t\tjump smb_out"
                    f'\n\t}}\n\tchain smb_in {{\n\t\tcomment "{smbwatch.marker()}"\n\t}}\n\tchain smb_out {{\n\t}}\n}}\n')
         self.assertEqual(smbwatch.ensure_cmds(listing), [])
@@ -148,6 +148,7 @@ def reset():
     smbwatch._seen.clear()
     smbwatch._obs.clear()
     smbwatch._probe.clear()
+    smbwatch._shared.clear()
     smbwatch._state.update(fill_at=-1e9, full_until=0.0, told=-1e9, ports=None, ports_at=-1e9, mode=None,
                            ih_at=-1e9, status=None, status_at=-1e9)
 

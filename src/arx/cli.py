@@ -336,7 +336,18 @@ def _status_data() -> dict:
                         for p in response.list_pending()],
             "locked_accounts": response.locked_accounts(), "quarantine": len(response.list_quarantine()),
             "observation": profile.summary(), "watch": guard.watch_status(),
-            "telemetry": telemetry.consent(cfg), "pause": _pause_info(), "accounts": _accounts_info(cfg)}
+            "telemetry": telemetry.consent(cfg), "pause": _pause_info(), "accounts": _accounts_info(cfg),
+            "samba": _samba_info()}
+
+
+def _samba_info() -> dict | None:
+    """T7: si los rechazos de Samba se cuentan dentro de smbd, cómo, y si no, por qué (traducido)."""
+    from arx.modules import smbprobe, smbwatch
+    if not smbwatch.served():
+        return None
+    st = smbprobe.status()
+    return {"inside_smbd": bool(st.get("active")), "mode": st.get("mode") if st.get("active") else None,
+            "text": smbprobe.mode_text(st) if st.get("active") else smbprobe.why_text(st)}
 
 
 def _pause_info() -> dict | None:
@@ -412,6 +423,14 @@ def cmd_status(args: argparse.Namespace) -> int:
         print(tr("  kernel brake   on (bpf-lsm, {n} hooks) · {d} writes denied", n=len(brake.get("hooks") or []),
                  d=brake.get("denied", 0)) if brake.get("on") else
               tr("  kernel brake   not available: {why}", why=str(brake.get("why") or "—")[:120]))
+    from arx.modules import smbwatch
+    if smbwatch.served():   # T7 (quinta revisión de detección): si los rechazos de Samba se cuentan dentro de smbd
+        from arx.modules import smbprobe
+        sp = smbprobe.status()
+        print(tr("  samba          refusals counted inside smbd: {mode}", mode=smbprobe.mode_text(sp))
+              if sp.get("active") else
+              tr("  samba          refusals counted on the network only: {why}  ·  arx doctor",
+                 why=smbprobe.why_text(sp)))
     print(tr("  T1 blocks      {n} active", n=len(response._load_blocks()))
           + (tr("   ⚠ SAFETY BRAKE active") if response.breaker_tripped() else ""))
     if (mig := response.migration_problem()):   # R3: los sets de bloqueo de antes, sin su techo

@@ -303,6 +303,7 @@ def reset_smbwatch():
     smbwatch._seen.clear()
     smbwatch._obs.clear()
     smbwatch._probe.clear()
+    smbwatch._shared.clear()
     smbwatch._state.update(fill_at=-1e9, full_until=0.0, told=-1e9, ports=None, ports_at=-1e9, mode=None, ih_at=-1e9,
                            status=None, status_at=-1e9)
 

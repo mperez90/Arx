@@ -96,6 +96,12 @@ def classify(finding: dict, tx_wait_over: bool = False) -> dict:
         return {"tier": 0, "action": tr("log and alert: the kernel did not confirm that address talked to this "
                                         "server, so it is not blocked"), "reversible": True,
                 "why": tr("the address comes from a log line the client can influence")}
+    if kind == "auth_bruteforce" and (finding.get("target") or {}).get("shared"):
+        # T3 (quinta revisión de detección): rechazos de un proceso smbd que atiende conexiones de varias IP
+        # (multicanal): no se sabe de cuál vinieron, así que no se bloquea ninguna
+        return {"tier": 0, "action": tr("log and alert: the refusals came from a Samba process that serves several "
+                                        "addresses, so it is not known which one sent them; nothing is blocked"),
+                "reversible": True, "why": tr("blocking one of them could leave out someone who did nothing")}
     if kind == "auth_bruteforce" and (finding.get("target") or {}).get("client"):
         # S1 (cuarta revisión de detección): rechazos de Samba desde una IP de la que también entran cuentas de verdad
         # (una oficina tras NAT): se avisa siempre; el bloqueo llega por lo que suma en una hora (smbwatch)

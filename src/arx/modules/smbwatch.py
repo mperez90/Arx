@@ -15,6 +15,8 @@ un aviso. Esto lo ve sin configurar nada, en el núcleo (nftables, tabla de Arx)
     (su `ct id` en `smbc_seen`) cuando habla SMB (su primer mensaje lleva la firma «SMB»; R7: un monitor que solo abre y
     cierra la conexión no cuenta). El medidor por origen (`smbc_new{4,6}`) marca en `smbc_hot{4,6}` la IP que pasa de
     METER_RATE (ráfaga METER_BURST). Un núcleo sin el desplazamiento «ih» de nftables cuenta toda conexión completa.
+  · La IP de cada conexión completa (de fuera de las redes internas) queda PEER_MIN minutos en `smbc_peer{4,6}`: un
+    rechazo que smbprobe contó dentro de un smbd que ya salió solo vale si su IP está ahí (T1, quinta revisión).
 
 El guardián decide con lo marcado: más de FAIL_RATE rechazos, o VERIFIED_MIN conexiones completas y cerradas en
 VERIFY_WINDOW_S (conntrack), o marcada sin pausa HOT_SUSTAINED_S, es una fuerza bruta: `auth_bruteforce` alto sobre SMB,
@@ -63,6 +65,7 @@ HOT_SIZE = 4096
 HOT_MIN = 2                  # la marca dura 2 min tras la última vez que pasó del medidor: sin pausa = sostenido
 SEEN_SIZE = 65536
 SEEN_MIN = 15
+PEER_MIN = 60                # T1 (quinta revisión): una IP que completó una conexión a Samba, recordada una hora
 VERIFIED_MIN = 20            # conexiones completas y ya cerradas: un cliente de verdad no hace esto en minutos
 VERIFY_WINDOW_S = 900
 FAST_WINDOW_S = 120          # contando en conntrack (sin medidor): VERIFIED_MIN cerradas en este tiempo
@@ -86,6 +89,7 @@ _OLD_SETS = ("smb_new4", "smb_new6", "smb_hot4", "smb_hot6")
 _seen: dict[str, dict] = {}    # ip → {(puerto de origen, puerto local): cuándo se vio completa y cerrada}
 _obs: dict[str, dict] = {}     # ip → {"hot": desde cuándo, "hot_at", "fail": desde cuándo, "fail_at"}
 _probe: dict[str, list] = {}    # ip → [(cuándo, rechazos)] contados dentro de smbd (smbprobe, S4)
+_shared: dict[str, list] = {}   # «ip1,ip2» → [(cuándo, rechazos)] de un smbd con clientes de varias IP (T3)
 PROBE_RECENT_S = 120
 _state: dict = {"fill_at": -1e9, "full_until": 0.0, "told": -1e9, "ports": None, "ports_at": -1e9, "mode": None,
                 "ih_at": -1e9, "status": None, "status_at": -1e9}
@@ -138,7 +142,7 @@ def conf_ports(text: str) -> list[int]:
 
 
 def marker(mode: str = "ih") -> str:
-    return f"arx-smb4:{mode}:{METER_RATE}:{METER_BURST}:{FAIL_RATE}:{FAIL_BURST}:{GUEST_RATE}:{GUEST_BURST}:{HOT_MIN}:" \
+    return f"arx-smb5:{mode}:{METER_RATE}:{METER_BURST}:{FAIL_RATE}:{FAIL_BURST}:{GUEST_RATE}:{GUEST_BURST}:{HOT_MIN}:" \
         f"{','.join(str(p) for p in ports())}"
 
 
@@ -171,7 +175,8 @@ def ensure_cmds(listing: str, mode: str = "ih") -> list[list[str]]:
         cmds.append(T + ["smbc_seen", "{", "typeof", "ct", "id;", "size", f"{SEEN_SIZE};", "flags", "dynamic,timeout;",
                          "timeout", f"{SEEN_MIN}m;", "}"])
     for fam, typ in ((4, "ipv4_addr"), (6, "ipv6_addr")):
-        for name, size, timeout in ((f"smbc_new{fam}", METER_SIZE, "2m"), (f"smbc_hot{fam}", HOT_SIZE, f"{HOT_MIN}m"),
+        for name, size, timeout in ((f"smbc_peer{fam}", SEEN_SIZE, f"{PEER_MIN}m"),
+                                    (f"smbc_new{fam}", METER_SIZE, "2m"), (f"smbc_hot{fam}", HOT_SIZE, f"{HOT_MIN}m"),
                                     (f"smbc_fail{fam}", METER_SIZE, "2m"),
                                     (f"smbc_failhot{fam}", HOT_SIZE, f"{HOT_MIN}m"),
                                     (f"smbc_guest{fam}", METER_SIZE, "2m"),
@@ -195,6 +200,11 @@ def ensure_cmds(listing: str, mode: str = "ih") -> list[list[str]]:
             cmds.append(R + [ip, "saddr", "{", ", ".join(INTERNAL[fam]), "}", "return"])
         cmds.append(R + ["tcp", "dport", "!=", "{", plist, "}", "return"])
         cmds.append(R + ["ct", "status", "assured", "ct", "id", "@smbc_seen", "return"])
+        # T1: la IP que completó la conexión (lo que una dirección falsificada no puede): smbprobe solo cree a un smbd
+        # que ya salió si su cliente está aquí. Regla aparte: con el set lleno, no se salta el medidor de abajo
+        for fam, ip, nfp in ((4, "ip", "ipv4"), (6, "ip6", "ipv6")):
+            cmds.append(R + ["meta", "nfproto", nfp, "ct", "status", "assured", "update", f"@smbc_peer{fam}", "{", ip,
+                             "saddr", "}"])
         smb = ["@ih,40,24", "0x534d42"] if mode == "ih" else []   # «SMB» tras la cabecera NetBIOS y el 0xFE/0xFF
         for fam, ip, nfp in ((4, "ip", "ipv4"), (6, "ip6", "ipv6")):
             cmds.append(R + ["meta", "nfproto", nfp, "ct", "status", "assured", *smb, "add", "@smbc_seen", "{", "ct",
@@ -251,11 +261,11 @@ def ensure(listing: str | None = None, run=None, now: float | None = None) -> bo
     return False
 
 
-def _ips(els) -> list[str]:
+def _ips(els, cap: int = HOT_SIZE) -> list[str]:
     out = []
     if not isinstance(els, list):
         return out
-    for e in els[:HOT_SIZE]:
+    for e in els[:cap]:
         key = e.get("key")
         try:
             if key and len(key) in (4, 16):
@@ -286,12 +296,20 @@ def guests(read=None) -> list[str]:
     return [ip for fam in (4, 6) for ip in _ips(read(f"smbc_guesthot{fam}"))]
 
 
+def peers(read=None) -> set[str]:
+    """T1: las IP que completaron una conexión a Samba en la última hora (el núcleo, `smbc_peer`)."""
+    from arx.modules import nftnl
+    read = read or nftnl.set_elements
+    return {ip for fam in (4, 6) for ip in _ips(read(f"smbc_peer{fam}"), SEEN_SIZE)}
+
+
 def fill(read=None) -> dict[str, tuple[int, int]]:
     """{set: (elementos, tamaño)} de los sets del medidor que están casi llenos (FILL_RATIO)."""
     from arx.modules import nftnl
     read = read or nftnl.set_elements
     out = {}
-    for name, size in (("smbc_seen", SEEN_SIZE), ("smbc_new4", METER_SIZE), ("smbc_new6", METER_SIZE),
+    for name, size in (("smbc_seen", SEEN_SIZE), ("smbc_peer4", SEEN_SIZE), ("smbc_peer6", SEEN_SIZE),
+                       ("smbc_new4", METER_SIZE), ("smbc_new6", METER_SIZE),
                        ("smbc_hot4", HOT_SIZE), ("smbc_hot6", HOT_SIZE), ("smbc_fail4", METER_SIZE),
                        ("smbc_fail6", METER_SIZE), ("smbc_guest4", METER_SIZE), ("smbc_guest6", METER_SIZE)):
         els = read(name)
@@ -489,25 +507,30 @@ def _PROBE_WHY() -> str:
     return tr("Samba's refusals were counted inside smbd, where they are decided, whatever way its answers travel")
 
 
-def _probe_counts(now: float, probe_fn=None) -> dict[str, tuple[int, int]]:
-    """{ip: (rechazos en PROBE_RECENT_S, rechazos en una hora)} contados dentro de smbd (smbprobe)."""
+def _probe_counts(now: float, probe_fn=None, read=None) -> tuple[dict, dict]:
+    """({ip: (rechazos en PROBE_RECENT_S, en una hora)}, lo mismo de cada «ip1,ip2»: un proceso smbd con clientes de
+    varias IP, T3), contados dentro de smbd (smbprobe)."""
     if probe_fn is None:
         from arx.modules import smbprobe
-        got = smbprobe.take(set(ports())) if smbprobe.ensure() else {}
+        got = smbprobe.take(set(ports()), assured=lambda: peers(read)) if smbprobe.ensure() else ({}, {})
     else:
         got = probe_fn()
-    for ip, n in got.items():
-        _probe.setdefault(ip, []).append((now, int(n)))
-    out = {}
-    for ip in list(_probe):
-        _probe[ip] = [(t, n) for t, n in _probe[ip] if now - t < 3600][-512:]
-        if not _probe[ip]:
-            del _probe[ip]
-            continue
-        out[ip] = (sum(n for t, n in _probe[ip] if now - t < PROBE_RECENT_S), sum(n for _t, n in _probe[ip]))
-    while len(_probe) > IPS_MAX:
-        _probe.pop(next(iter(_probe)))
-    return out
+    ips, shared = got if isinstance(got, tuple) else (got, {})
+    res = []
+    for mem, new in ((_probe, ips), (_shared, shared)):
+        for key, n in (new or {}).items():
+            mem.setdefault(key, []).append((now, int(n)))
+        out = {}
+        for key in list(mem):
+            mem[key] = [(t, n) for t, n in mem[key] if now - t < 3600][-512:]
+            if not mem[key]:
+                del mem[key]
+                continue
+            out[key] = (sum(n for t, n in mem[key] if now - t < PROBE_RECENT_S), sum(n for _t, n in mem[key]))
+        while len(mem) > IPS_MAX:
+            mem.pop(next(iter(mem)))
+        res.append(out)
+    return res[0], res[1]
 
 
 def sweep(now: float | None = None, flows=None, read=None, local=None, accepted=None, logged=None,
@@ -524,7 +547,7 @@ def sweep(now: float | None = None, flows=None, read=None, local=None, accepted=
     fail_hot = set(failing(read)) if metered else set()
     failing_nft = set(fail_hot)
     guest_hot = set(guests(read)) if metered else set()
-    probe = _probe_counts(now, probe_fn)
+    probe, shared = _probe_counts(now, probe_fn, read)
     fail_hot |= {ip for ip, (recent, _hour) in probe.items() if recent >= FAIL_BURST} | guest_hot
     long_fail = {ip for ip, (_recent, hour) in probe.items() if hour >= FAIL_HOUR_MIN * 2}
     for ip in [k for k, v in _seen.items() if not any(now - t <= VERIFY_WINDOW_S for t in v.values())]:
@@ -532,11 +555,16 @@ def sweep(now: float | None = None, flows=None, read=None, local=None, accepted=
     for ip in [k for k in _obs if k not in nft_hot and k not in fail_hot and k not in _seen and
                not (_obs[k].get("fail_min"))]:
         del _obs[ip]
-    if not nft_hot and not fail_hot and not long_fail and not by_ct:
+    shared_due = {k: v for k, v in shared.items() if v[0] >= FAIL_BURST or v[1] >= FAIL_HOUR_MIN * 2}
+    if not nft_hot and not fail_hot and not long_fail and not by_ct and not shared_due:
         return out
     own = set(recon.local_ips()) if local is None else set(local)
     logged = authsvc.fired_ips("smb", now) if logged is None else set(logged)
     nets, mons = own_nets(own), monitor_nets()
+    for key, (recent, hour) in shared_due.items():   # T3: se avisa, sin bloquear a ninguna
+        ips = [ip for ip in key.split(",") if not _skip(ip, own, logged, nets)]
+        if ips:
+            out.append(finding_shared(ips, max(recent, hour)))
     # R7: un monitor declarado no cuenta por sus conexiones; sus rechazos, sí
     marked = {ip for ip in nft_hot if not _in(ip, mons)} | set(fail_hot) | long_fail
     marked = {ip for ip in marked if not _skip(ip, own, logged, nets)}
@@ -643,6 +671,19 @@ def finding_fails(ip: str, minutes: int = 0, hour: int = 0, client: bool = False
         target["client"] = True   # policy: se avisa sin bloquear (sus usuarios de verdad se quedarían fuera)
     return {"sev": "high", "kind": "auth_bruteforce", "detail": detail, "why": why, "target": target,
             "fp_key": f"auth_bruteforce|smb-fail{'-client' if client else ''}|{ip}"}
+
+
+def finding_shared(ips: list[str], n: int) -> dict:
+    """T3: rechazos contados dentro de un smbd que atiende a clientes de varias IP (multicanal): no se sabe cuál."""
+    return {"sev": "high", "kind": "auth_bruteforce",
+            "detail": tr("Samba refused {n} passwords in one smbd process that can serve a client's connections "
+                         "from several addresses (now {ips}): it is not known which address sent them", n=n,
+                         ips=", ".join(ips)),
+            "why": tr("Samba's refusals were counted inside smbd, by process: with multichannel, one process serves "
+                      "a client's connections from several addresses"),
+            "target": {"ip": ips[0], "ips": ips, "service": "smb", "fails": n, "user": "?", "kernel": True,
+                       "shared": True},
+            "fp_key": f"auth_bruteforce|smb-fail-shared|{','.join(ips)}"}
 
 
 # ── la propuesta: que Samba diga qué cuentas se probaron ──────────────────────
