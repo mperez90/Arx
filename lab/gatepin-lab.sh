@@ -26,8 +26,10 @@ vb "cp /tmp/arxsrc/lab/gatepin/* /var/tmp/gp/
     && packaging/build-deb.sh >/tmp/gp-build.log 2>&1 && cp dist/arx_all.deb /var/tmp/gp/arx_${TO}_all.deb" \
     || { echo "✗ no se construyó el paquete"; exit 1; }
 RC=0
-limactl shell "$VM" sudo env GRACE=1 timeout 3600 bash /var/tmp/gp/run.sh /var/tmp/gp/arx_0.1.1.1_all.deb \
-    "/var/tmp/gp/arx_${TO}_all.deb" v0.1.1.1 remove || RC=1
+if [ "${ARX_GATEPIN_ONLY_RC3:-0}" != 1 ]; then
+    limactl shell "$VM" sudo env GRACE=1 timeout 3600 bash /var/tmp/gp/run.sh /var/tmp/gp/arx_0.1.1.1_all.deb \
+        "/var/tmp/gp/arx_${TO}_all.deb" v0.1.1.1 remove || RC=1
+fi
 if [ -n "${ARX_GATEPIN_RC3:-}" ]; then
     limactl shell "$VM" sudo timeout 3600 bash /var/tmp/gp/run.sh /var/tmp/gp/arx_0.1.2rc3_all.deb \
         "/var/tmp/gp/arx_${TO}_all.deb" 0.1.2rc3 off || RC=1

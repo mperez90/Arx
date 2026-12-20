@@ -1677,11 +1677,13 @@ class Keeper:
                 except Exception as _err:  # noqa: BLE001 - descartar no depende de esto
                     vitals.swallowed("selfprotect._establish_secrets", _err)
                     got = []
+                try:
+                    bpflsm.discard_set(p)
+                except OSError:
+                    got = []                 # no se pudo descartar: se leerá otra vez cuando se pueda
                 if got:
                     with self.lock:
                         self.events.extend(got)
-                with contextlib.suppress(OSError):
-                    bpflsm.discard_set(p)
         _drop_unlocked()
         self._load_held()
 

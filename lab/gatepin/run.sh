@@ -98,8 +98,14 @@ for _ in $(seq 60); do systemctl is-active -q arx-gate && [ "$(pins)" -ge 1 ] &&
 sleep 20
 check "el gate vuelto lo fija otra vez" [ "$(pins)" -ge 1 ]
 check "y sigue negando" denied
+for _ in $(seq 30); do grep -q -E "while the gate was not running|mientras el gate no corr" \
+    /var/lib/arx/gate_events.jsonl 2>/dev/null && break; sleep 2; done
 check "lo que el núcleo negó sin gate llegó al registro (G4)" \
     grep -q -E "while the gate was not running|mientras el gate no corr" /var/lib/arx/gate_events.jsonl
+journalctl -u arx-gate --no-pager --since "-3 min" 2>/dev/null | grep -i -E "handover|relevo|waiting|secrets|pin" \
+    | tail -5 | cut -c1-200 | sed 's/^/    · /'
+python3 -c "import json; b = json.load(open('/var/lib/arx/gate_state.json')).get('backend') or {}; \
+print('    · estado:', {k: b.get(k) for k in ('pinned', 'pin_why', 'beat_why')})" 2>/dev/null
 
 # 4. el gate no vuelve: el latido se apaga y deja de negar solo
 if [ "${GRACE:-0}" = 1 ]; then

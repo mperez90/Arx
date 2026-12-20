@@ -791,13 +791,13 @@ class Gate:
                 (self.bpf is not None and getattr(self.bpf, "pinned", None) == sec.path):
             return
         got = stale_denial_events(sec.path, [z["path"] for z in self.zones.values() if z.get("kind") == "tmpfs"])
+        bpflsm.drop_gate_pins(sec.path)      # si no se deja (aún sin registrar), nada se apunta: la pasada siguiente
         for ev in got:
             self.bpf_denied += ev["count"]
             self.counts["denied"] += ev["count"]
             self.queue.append(ev)
         if got:
             self.written.set()
-        bpflsm.drop_gate_pins(sec.path)
         sec.prune_ids({v for v in (getattr(self, "bpf_pin_ids", None) or {}).values()}
                       if self.bpf is not None and getattr(self.bpf, "pinned", None) else ())
 
@@ -2220,10 +2220,10 @@ def _drop_stale_gate_pins(keeper) -> None:
         return
     with contextlib.suppress(OSError):
         got = stale_denial_events(sec.path)
+        bpflsm.drop_gate_pins(sec.path)      # solo lo quitado se apunta (sin duplicados si hay que reintentar)
         if got:
             with keeper.lock:
                 keeper.events.extend(got)
-        bpflsm.drop_gate_pins(sec.path)
         sec.prune_ids()
 
 
