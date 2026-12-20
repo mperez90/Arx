@@ -90,11 +90,11 @@ class OwnMemory(StateDir):
 
     def test_the_field_case_is_no_longer_ok(self):
         """Por encima del tope y ahogándose: ya no dice «bien»."""
-        m = vitals.own_memory(self.cgroup(416 * MB, full60=85.0, events_high=8166660))
+        m = vitals.own_memory(self.cgroup(380 * MB, full60=60.0, events_high=1000))
         bad, _warn = vitals.problems({"memory": m})
         self.assertTrue(bad)
-        self.assertIn("416 MB de su tope de 402 MB", bad[0])
-        self.assertIn("espera a la memoria el 85 % del tiempo", bad[0])
+        self.assertIn("380 MB de su tope de 402 MB", bad[0])
+        self.assertIn("espera a la memoria el 60 % del tiempo", bad[0])
         line = vitals.summary({"memory": m, "sensors": {}})
         self.assertTrue(line.startswith("⚠"), line)
         self.assertEqual(vitals.problems({"memory": vitals.own_memory(self.cgroup(120 * MB, name="ok"))}), ([], []))
@@ -146,13 +146,13 @@ class OwnMemory(StateDir):
     def test_status_and_doctor_read_the_cgroup_live(self):
         """Ahogado, el guardián escribe watch.json tarde: status y doctor leen la memoria de su cgroup ahora."""
         from arx.modules import doctor
-        choked = vitals.own_memory(self.cgroup(416 * MB, full60=85.0))
+        choked = vitals.own_memory(self.cgroup(380 * MB, full60=60.0))
         watch = {"vitals": {"sensors": {}, "memory": {"anon": 100 * MB, "high": 402653184, "restarts_recent": 0}}}
         with mock.patch.object(guard, "watch_status", return_value=watch), \
                 mock.patch.object(vitals, "unit_memory", return_value=dict(choked)):
             r = doctor.check_vitals({})
         self.assertEqual(r["status"], doctor.FAIL)
-        self.assertIn("416 MB", r["detail"])
+        self.assertIn("380 MB", r["detail"])
         self.assertIn("arx profile --memory", r["fix"])
         fine = vitals.own_memory(self.cgroup(100 * MB, name="fine"))
         with mock.patch.object(guard, "watch_status", return_value=watch), \
@@ -364,15 +364,36 @@ class OrderlyRestart(StateDir):
             mem, why = service._memory_restart(self.EXITED)
         self.assertEqual((mem, why), (False, "stop"))
 
-    def test_without_a_gate_the_checks_that_remain(self):
+    def test_without_the_gate_confirming_it_is_a_restart_not_silence(self):
+        """Revisión R1: sin el gate (parado, sin instalar, no contesta), todo lo demás cuadra: un reinicio en medio,
+        nunca una parada callada."""
         self.restart(lambda req, timeout=3.0: None)
         records, sent = self.stopped(lambda req, timeout=3.0: None, self.EXITED)
-        self.assertEqual((records, sent), ([], [("beat", "memory")]))
+        self.assertEqual([(r["kind"], r["sev"]) for r in records], [("self_restarted", "med")])
+        self.assertIn("no lo pudo confirmar", records[0]["detail"])
+        self.assertEqual(sent, [("beat", "memory")])
+
+    def test_only_the_stop_post_of_that_invocation_can_check(self):
+        """Revisión R2: otro proceso no puede gastar el anuncio antes que el ExecStopPost."""
+        from arx import sdbus
+        from arx.modules import selfprotect
+        with mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/arx.service"), \
+                mock.patch.object(sdbus, "show_many", lambda units, props: {"arx.service": {"ControlPID": "4242"}}):
+            self.assertTrue(selfprotect._stop_post_of_guard(4242))
+            self.assertFalse(selfprotect._stop_post_of_guard(999))          # otro proceso del mismo cgroup
+        with mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/user.slice/user-0.slice"), \
+                mock.patch.object(sdbus, "show_many", lambda units, props: {"arx.service": {"ControlPID": "4242"}}):
+            self.assertFalse(selfprotect._stop_post_of_guard(4242))         # fuera de la unidad
 
     def test_sighup_and_sigint_are_ignored_and_told(self):
+        """Revisión N2: el manejador solo apunta la señal (con el cerrojo de vitals tomado por el hilo principal no se
+        bloquea); la vuelta siguiente lo dice."""
         import signal
         vitals.take_findings()
-        guard._stray_signal(signal.SIGHUP, None)
+        with vitals._lock:   # el hilo principal, dentro de vitals cuando llega la señal
+            guard._stray_signal(signal.SIGHUP, None)
+        self.assertEqual(vitals.take_findings(), [])
+        guard._drain_stray_signals()
         found = vitals.take_findings()
         self.assertEqual([(f["kind"], f["sev"], f["item"]) for f in found], [("self_tamper", "high", "SIGHUP")])
 
@@ -418,6 +439,42 @@ class LoweredCap(StateDir):
         self.assertEqual(act["reason"], "anon")
         self.assertEqual([f["kind"] for f in vitals.take_findings()], ["own_memory"])
 
+    def test_a_cap_that_is_not_a_whole_page_is_not_lowered(self):
+        """Revisión R3: el núcleo guarda memory.high en páginas: 300000001 queda en 299999232, y eso no es rebajarlo."""
+        vitals.take_findings()
+        page = vitals._page()
+        cg = self.cgroup(70 * MB, high=300000001 - 300000001 % page, name="pages")
+        vitals.check_memory(vitals.own_memory(cg), now=1.0, uptime=3600.0,
+                            unit_caps=lambda: {"high": 300000001, "max": 536870912})
+        self.assertEqual(vitals.take_findings(), [])
+
+    def test_pids_and_swap_limits_too(self):
+        """Revisión R4: un pids.max de 1 deja al guardián sin hilos: también se compara con TasksMax."""
+        vitals.take_findings()
+        cg = self.cgroup(70 * MB, name="pids")
+        with open(os.path.join(cg, "pids.max"), "w") as f:
+            f.write("1\n")
+        vitals.check_memory(vitals.own_memory(cg), now=1.0, uptime=3600.0,
+                            unit_caps=lambda: {"high": 402653184, "max": 536870912, "pids_max": 256, "swap_max": None})
+        found = vitals.take_findings()
+        self.assertEqual([(f["kind"], f["item"]) for f in found], [("self_tamper", "pids.max")])
+        with open(os.path.join(cg, "pids.max")) as f:
+            self.assertEqual(f.read().strip(), "256")
+
+    def test_systemd_may_write_the_caps_and_nobody_else(self):
+        """Revisión N1: los topes son atributos que systemd vuelve a aplicar (set-property, daemon-reload): el gate los
+        registra con el rol que pid 1 puede tocar; kill y freeze siguen con el de su unidad."""
+        from arx.modules import bpflsm, selfprotect
+        root = os.path.join(self.d, "cgroup")
+        unit = os.path.join(root, "system.slice", "arx.service")
+        os.makedirs(unit)
+        for name in ("cgroup.kill", "cgroup.freeze", "memory.high", "pids.max"):
+            open(os.path.join(unit, name), "w").close()
+        got = selfprotect._arx_cgfiles(os.path.join(root, "system.slice"))
+        role = {name: got.get(os.stat(os.path.join(unit, name)).st_ino) for name in os.listdir(unit)}
+        self.assertEqual((role["cgroup.kill"], role["cgroup.freeze"]), (bpflsm.ROLE_GUARD, bpflsm.ROLE_GUARD))
+        self.assertEqual((role["memory.high"], role["pids.max"]), (bpflsm.ROLE_GATE, bpflsm.ROLE_GATE))
+
     def test_without_systemd_the_first_cap_it_saw(self):
         vitals.take_findings()
         vitals.check_memory(vitals.own_memory(self.cgroup(70 * MB, high=402653184, name="first")), now=1.0,
@@ -438,11 +495,11 @@ class SaturationBlamesWhatCannotBeGivenBack(unittest.TestCase):
                 f.write(f"{current}\n")
             with open(os.path.join(d, rel, "memory.stat"), "w") as f:
                 f.write(f"anon {anon}\nfile {file}\nshmem 0\n")
-        cg("user.slice/user-1000.slice", 1494 * MB, 20 * MB, 1474 * MB)
-        cg("system.slice/arx.service", 421 * MB, 416 * MB, 5 * MB)
+        cg("user.slice/user-1000.slice", 1200 * MB, 20 * MB, 1180 * MB)
+        cg("system.slice/arx.service", 300 * MB, 290 * MB, 10 * MB)
         with mock.patch.object(pressure, "CGROUP_ROOT", d):
             top = pressure.measure(("memory",))["memory"]
-        self.assertEqual(top, [("system.slice/arx.service", 416.0)])
+        self.assertEqual(top, [("system.slice/arx.service", 290.0)])
 
     def test_kernel_memory_is_blamed(self):
         """Revisión A7: tuberías, sockets con el búfer lleno o slab sin recuperar también se atribuyen."""
@@ -791,6 +848,26 @@ class RestartDoesNotLaunderEscalations(unittest.TestCase):
             self.pw.judge_gap(prev, proc=self.p)
         self.assertEqual(sorted(judged), [(150, (1000,) * 4), (200, (1000,) * 4)])
         self.assertEqual(self.pw._marked[100]["root"], (100, 500))   # la marca, otra vez en su sitio
+
+    def test_judged_with_enforce_and_the_file_used_once(self):
+        """Revisión R5: lo del hueco se juzga con `enforce` (se para como si se hubiera visto escalar), y lo que dejó el
+        guardián anterior se consume al leerlo."""
+        self.proc(100, 1, 1000, birth=500)
+        self.proc(200, 100, 0, birth=5000)
+        self.pw._remember(self.pw._creds, 100, (1000,) * 4)
+        seen = []
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": self.d}), \
+                mock.patch.object(self.pw, "_boot_id", return_value="b1"), \
+                mock.patch.object(self.pw, "_boot_ticks", return_value=4000):
+            self.assertTrue(self.pw.save_exit(self.p))
+            self.pw._creds.clear()
+            self.pw._state.update(since=None)
+            enforce = lambda: True  # noqa: E731
+            with mock.patch.object(self.pw, "_judge", lambda pid, prev, ts, enf, *a, **k: seen.append((pid, enf))), \
+                    mock.patch("arx.modules.containers.describe", create=True):
+                self.pw.start(self.p, enforce=enforce)
+            self.assertEqual(seen, [(200, enforce)])
+            self.assertIsNone(self.pw._load_exit())                  # ya consumido
 
     def test_saved_at_exit_and_only_for_the_same_boot(self):
         self.proc(100, 1, 1000, birth=500)

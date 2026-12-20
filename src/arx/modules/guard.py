@@ -19,6 +19,7 @@ con el análisis del motor si lo hubo. Nada se repite cada barrido.
 """
 from __future__ import annotations
 
+import collections
 import copy
 import functools
 import glob
@@ -2838,6 +2839,7 @@ def _vitals_tick() -> None:
     """Cada vuelta, antes del barrido: sitio en disco, estado corrupto, hilos de sensores, y lo que esperaba en memoria
     por el disco lleno (al volver el sitio, se escribe en orden)."""
     from arx.modules import logchain
+    _quietly(_drain_stray_signals, None)   # las señales que apuntó su manejador
     # primero lo que esperaba en memoria (si ya cabe, el disco deja de contar como lleno en esta misma vuelta)
     _quietly(lambda: logchain.flush_queued(response._incidents_path()), 0)
     _quietly(config.flush_overlays, 0)
@@ -2857,16 +2859,30 @@ def _vitals_tick() -> None:
 _memwatch_on = [False]
 
 
+_stray_signals: collections.deque = collections.deque(maxlen=32)
+
+
 def _stray_signal(signum, _frame) -> None:
     """SIGHUP o SIGINT al guardián del servicio: nadie de Arx los manda y systemd da por limpia la salida que causan (así
-    pasaría por una parada ordenada). No se sale: se dice, una vez por hora y señal."""
+    pasaría por una parada ordenada). No se sale. Solo se apunta (un manejador corre entre dos instrucciones del hilo
+    principal: ni cerrojos ni E/S aquí, que ese hilo puede tenerlos tomados); lo dice la vuelta siguiente."""
+    _stray_signals.append(signum)
+
+
+def _drain_stray_signals() -> None:
+    """Lo que apuntó el manejador, como aviso (una vez por hora y señal)."""
     import signal as _signal
-    name = _signal.Signals(signum).name
-    vitals.report({"sev": "high", "kind": "self_tamper", "item": name,
-                   "detail": tr("the guard received {sig} and ignored it: only a stop that Arx decides ends it",
-                                sig=name),
-                   "why": tr("nothing in Arx sends that signal to its guard; look at who did"),
-                   "fp_key": f"self_tamper|signal|{name}|{int(time.time()) // 3600}"})
+    while _stray_signals:
+        try:
+            signum = _stray_signals.popleft()
+        except IndexError:
+            return
+        name = _signal.Signals(signum).name
+        vitals.report({"sev": "high", "kind": "self_tamper", "item": name,
+                       "detail": tr("the guard received {sig} and ignored it: only a stop that Arx decides ends it",
+                                    sig=name),
+                       "why": tr("nothing in Arx sends that signal to its guard; look at who did"),
+                       "fp_key": f"self_tamper|signal|{name}|{int(time.time()) // 3600}"})
 
 
 def _ignore_stray_signals() -> None:
@@ -2884,6 +2900,7 @@ def _memwatch_start(cfg: dict) -> bool:
         while True:
             time.sleep(vitals.MEM_CHECK_S)
             try:
+                _drain_stray_signals()   # también si el barrido está parado
                 vitals.trim_malloc()   # cada 5 min, lo que glibc retiene libre vuelve al sistema
                 act = vitals.check_memory()
             except Exception as _err:  # noqa: BLE001 - un fallo al leer el cgroup no tumba nada

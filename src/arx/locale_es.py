@@ -2888,17 +2888,18 @@ ES = {
         'forma ordenada (lo que guarda al parar queda guardado)',
     'recent restarts of the guard because of its memory: {n} (last: {at})':
         'reinicios recientes del guardián por su memoria: {n} (el último: {at})',
-    "the guard's memory cap ({file}) was lowered outside systemd: {cur} MB instead of {want} MB; Arx puts the unit's "
-    "value back":
-        'el tope de memoria del guardián ({file}) se rebajó fuera de systemd: {cur} MB en vez de {want} MB; Arx repone '
-        'el de la unidad',
-    "a lower cap than the unit's slows the guard down and makes it restart; nothing of Arx writes it: look at who did":
-        'un tope más bajo que el de la unidad frena al guardián y lo hace reiniciarse; nada de Arx lo escribe: mira '
-        'quién fue',
+    "the guard's limit {file} was lowered outside systemd: {cur} instead of {want}; Arx puts the unit's value back":
+        'el límite {file} del guardián se rebajó fuera de systemd: {cur} en vez de {want}; Arx repone el de la unidad',
+    "a lower limit than the unit's slows the guard down, makes it restart or leaves it without threads; nothing of Arx "
+    "writes it: look at who did":
+        'un límite más bajo que el de la unidad frena al guardián, lo hace reiniciarse o lo deja sin hilos; nada de Arx '
+        'lo escribe: mira quién fue',
     'the guard received {sig} and ignored it: only a stop that Arx decides ends it':
         'el guardián recibió {sig} y lo ignoró: solo lo para una parada que decide Arx',
     'nothing in Arx sends that signal to its guard; look at who did':
         'nada de Arx le manda esa señal a su guardián; mira quién fue',
+    'Arx restarted, by its own account because of its memory, but its gate could not confirm it: it is coming back':
+        'Arx se reinició, según él por su memoria, pero su gate no lo pudo confirmar: vuelve enseguida',
     'with a memory-restart mark that does not match ({why})':
         'con una marca de reinicio por memoria que no cuadra ({why})',
     'Arx restarted itself because of its memory: it should be back in seconds':

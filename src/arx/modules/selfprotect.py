@@ -834,6 +834,20 @@ def _procs_of(unit: str, root: str = CGROUP, now: float | None = None) -> list[i
     return _lineage(main)
 
 
+def _stop_post_of_guard(pid) -> bool:
+    """¿Ese pid es lo que systemd está ejecutando ahora para arx.service (su ControlPID: el ExecStopPost de una parada),
+    dentro del cgroup de la unidad? Preguntado a systemd en el momento, no a la caché."""
+    if pid is None or _proc_cgroup(pid) != _unit_cgroup("arx.service"):
+        return False
+    try:
+        from arx import sdbus
+        got = sdbus.show_many(("arx.service",), ("ControlPID",)) or {}
+        return str((got.get("arx.service") or {}).get("ControlPID")) == str(pid)
+    except Exception as _err:  # noqa: BLE001 - sin systemd no se puede comprobar: no
+        vitals.swallowed("selfprotect._stop_post_of_guard", _err)
+        return False
+
+
 def is_service(pid) -> bool:
     """¿Ese pid es el guardián? Solo su proceso principal (verificación N4: sus hijos se protegen, pero no hablan por él)."""
     procs = _procs_of("arx.service") if pid is not None else []
@@ -928,8 +942,9 @@ def _arx_cgfiles(root: str) -> dict[int, int]:
                 pass
             for name in bpflsm.CG_FILES:
                 if name in files:
-                    try:
-                        out[os.stat(os.path.join(dirpath, name)).st_ino] = role
+                    try:   # los topes, con el rol que pid 1 puede tocar: systemd los vuelve a aplicar (bpflsm)
+                        out[os.stat(os.path.join(dirpath, name)).st_ino] = \
+                            bpflsm.ROLE_GATE if name in bpflsm.CG_ATTR_FILES else role
                     except OSError:
                         continue
     for name in ("cgroup.kill", "cgroup.freeze"):
@@ -3163,7 +3178,7 @@ class Keeper:
                                 "nonce": str(req.get("nonce") or "")[:64], "at": time.monotonic()}
             reply = {"ok": True}
         elif op == "memory_restart_check":   # el ExecStopPost de esa parada: ¿la anunció el guardián?
-            reply = self._memory_restart_check(req)
+            reply = self._memory_restart_check(req, pid)
         elif op == "bind_owner":
             reply = self._bind_owner(req.get("proto"), req.get("port"), bool(req.get("any_age")))
         elif op == "unlock":
@@ -3507,11 +3522,14 @@ class Keeper:
         return {"ok": True, "account": g["account"], "perm": perm, "channel": g["channel"], "factor": g["factor"],
                 "full": g["full"]}
 
-    def _memory_restart_check(self, req: dict) -> dict:
+    def _memory_restart_check(self, req: dict, pid=None) -> dict:
         """¿El guardián de esa invocación anunció, hace menos de MEMORY_RESTART_S, un reinicio por memoria con ese valor?
         Vale una vez. Lo que anuncia solo lo puede anunciar el guardián (is_service): una marca en /run/arx escrita por
-        otro no lo confirma."""
+        otro no lo confirma. Solo contesta al ExecStopPost de esa parada (el ControlPID de arx.service, en su cgroup):
+        otro no puede gastar el anuncio antes que él."""
         import hmac
+        if not _stop_post_of_guard(pid):
+            return {"ok": False, "why": "peer"}
         m = getattr(self, "mem_restart", None) or {}
         nonce = str(req.get("nonce") or "")
         ok = bool(m.get("nonce")) and hmac.compare_digest(m["nonce"], nonce) \

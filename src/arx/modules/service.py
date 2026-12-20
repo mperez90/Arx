@@ -669,8 +669,10 @@ def _stop_job() -> bool:
     return any(len(p) >= 3 and p[1] == "arx.service" and p[2] == "stop" for p in (line.split() for line in out.splitlines()))
 
 
-def _memory_restart(env) -> tuple[bool, str | None]:
-    """(¿esta parada es el reinicio por memoria que anunció el guardián?, por qué no vale una marca que sí había)."""
+def _memory_restart(env) -> tuple[bool | None, str | None]:
+    """(¿esta parada es el reinicio por memoria que anunció el guardián?, por qué no vale una marca que sí había).
+    True: confirmado por el gate; None: todo cuadra aquí pero el gate no lo pudo confirmar (no contesta, o no hay);
+    False: no lo es."""
     mark = _take_memory_mark()
     if mark is None:
         return False, None
@@ -692,9 +694,9 @@ def _memory_restart(env) -> tuple[bool, str | None]:
                                   "nonce": str(mark.get("nonce") or "")}, timeout=5.0)
     except Exception:  # noqa: BLE001 - sin gate, lo que se puede comprobar aquí
         r = None
-    if isinstance(r, dict) and "confirmed" in r and not r["confirmed"]:
-        return False, "gate"
-    return True, None
+    if isinstance(r, dict) and "confirmed" in r:
+        return (True, None) if r["confirmed"] else (False, "gate")
+    return None, None   # sin confirmar: un reinicio, en medio, nunca en silencio
 
 
 def clear_upgrade_mark(env=None) -> bool:
@@ -1034,6 +1036,14 @@ def stopped(env=None, notify_send=None) -> int:
         return 0
     memory, bad_mark = _memory_restart(env)   # el reinicio por memoria que el propio guardián ya registró y avisó
     if memory:
+        _final_beat("memory")
+        return 0
+    if memory is None:
+        # todo cuadra menos la confirmación del gate (parado, sin instalar, no contesta): baja de tono, no se calla
+        from arx.modules import response
+        response.record({"kind": "self_restarted", "sev": "med",
+                         "detail": tr("Arx restarted, by its own account because of its memory, but its gate could not "
+                                      "confirm it: it is coming back")})
         _final_beat("memory")
         return 0
     from arx.modules import response, witness

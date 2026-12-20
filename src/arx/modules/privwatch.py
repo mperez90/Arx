@@ -253,11 +253,19 @@ def save_exit(proc: str | None = None) -> bool:
 
 
 def _load_exit() -> dict | None:
+    """Lo que dejó el guardián anterior al parar, y se consume (revisión R5: tras una salida sin atexit, el arranque
+    siguiente no juzga desde una salida limpia más antigua)."""
     from arx import config
+    path = None
     try:
-        d = config.read_json(config.state_dir() / EXIT_STATE, None)
+        path = config.state_dir() / EXIT_STATE
+        d = config.read_json(path, None)
     except (OSError, SystemExit):
         return None
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
     if not isinstance(d, dict) or not d.get("boot") or d.get("boot") != _boot_id() \
             or not isinstance(d.get("ticks"), int):
         return None   # de otro arranque del sistema: los pid y los nacimientos ya no dicen nada
@@ -313,19 +321,23 @@ def judge_gap(prev: dict, enforce=None, proc: str | None = None) -> list[dict]:
     return out
 
 
-def start(proc: str = "/proc") -> None:
+def start(proc: str = "/proc", enforce=None) -> None:
     """Desde cuándo se ve nacer a los procesos (en ticks de reloj desde el arranque, como /proc/<pid>/stat), y la foto
-    de las credenciales de todos (con lo que escaló desde la parada del guardián anterior, juzgado)."""
+    de las credenciales de todos (con lo que escaló desde la parada del guardián anterior, juzgado: con `enforce`, lo
+    sin razón se para como si se hubiera visto escalar; revisión R5)."""
     _state["proc"] = proc
+    if enforce is not None:
+        _state["enforce_fn"] = enforce
     if _state["since"] is None:
         _state["since"] = _boot_ticks()
         snapshot(proc)
         prev = _load_exit()
         if prev is not None:
             try:
-                judge_gap(prev, _state.get("enforce_fn"), proc)
-            except Exception:  # noqa: BLE001 - el arranque sigue aunque esto falle
-                pass
+                judge_gap(prev, enforce if enforce is not None else _state.get("enforce_fn"), proc)
+            except Exception as _err:  # noqa: BLE001 - el arranque sigue aunque esto falle
+                from arx.modules import vitals
+                vitals.swallowed("privwatch.start", _err)
     # lo que el camino caliente usa, importado ya: importar response la primera vez cuesta ~200 ms (medido en Debian
     # 13: la primera parada llegaba a 250 ms en vez de < 1 ms)
     from arx.modules import containers, execwatch, procsig, response  # noqa: F401

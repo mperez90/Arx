@@ -617,6 +617,10 @@ def _bak_diff_text(diff: dict) -> str:
 
 # ── la memoria del propio proceso ───────────────────────
 CGROUP_ROOT = "/sys/fs/cgroup"
+# los topes del cgroup que se comparan con los de la unidad (revisión A3, R4) y su propiedad en systemd
+_CAP_FILES = {"high": "memory.high", "max": "memory.max", "swap_max": "memory.swap.max", "pids_max": "pids.max"}
+_CAP_PROPS = {"high": "MemoryHigh", "max": "MemoryMax", "swap_max": "MemorySwapMax", "pids_max": "TasksMax"}
+_PAGE_CAPS = ("high", "max", "swap_max")   # el núcleo los guarda en páginas (redondeados hacia abajo)
 
 
 def _read(path: str) -> str | None:
@@ -677,14 +681,15 @@ def own_memory(cg: str | None = None) -> dict:
     None = sin tope), los eventos de tope alcanzado y la presión (PSI). Lo que no se pueda leer queda en None."""
     cg = cg or own_cgroup()
     out: dict = {"cgroup": cg, "current": None, "anon": None, "file": None, "high": None, "max": None,
+                 "swap_max": None, "pids_max": None,
                  "events_high": None, "events_max": None, "oom_kill": None, "pressure": {}}
     if not cg:
         return out
     out["current"] = _int((_read(f"{cg}/memory.current") or "").strip())
     stat = _kv(_read(f"{cg}/memory.stat"))
     out["anon"], out["file"] = _int(stat.get("anon")), _int(stat.get("file"))
-    for key in ("high", "max"):
-        raw = (_read(f"{cg}/memory.{key}") or "").strip()
+    for key, name in _CAP_FILES.items():
+        raw = (_read(f"{cg}/{name}") or "").strip()
         out[key] = None if raw in ("", "max") else _int(raw)
     ev = _kv(_read(f"{cg}/memory.events"))
     out["events_high"], out["events_max"], out["oom_kill"] = (_int(ev.get("high")), _int(ev.get("max")),
@@ -787,7 +792,6 @@ MEM_CLEAR_S = 1800.0             # sin problema tanto tiempo seguido: el episodi
 MEM_CHECK_S = 10.0               # cada cuánto mira el hilo de la memoria (no depende del barrido: el ahogo lo frena)
 MEM_HISTORY = "memory-restarts.json"
 UINT64_MAX = (1 << 64) - 1
-_CAP_FILES = {"high": "memory.high", "max": "memory.max"}
 _started = time.monotonic()
 _mem: dict = {"reading": None, "level": "ok", "reason": None, "episode": None, "clear_since": None, "pending": None,
               "held": None, "episode_sev": None}
@@ -858,69 +862,89 @@ def memory_text(m: dict | None) -> str:
 # Root puede escribir memory.high o memory.max del cgroup sin pasar por systemd (sin drop-in que vigilar). Un tope más
 # bajo que el de la unidad no es la memoria del guardián: es un aviso crítico, y se repone el de la unidad.
 def _unit_caps(unit: str = "arx.service") -> dict | None:
-    """{"high", "max"} que systemd tiene para la unidad (MemoryHigh, MemoryMax; None = sin tope), por su socket privado
-    de D-Bus (sin procesos). None si no contesta."""
+    """Los topes que systemd tiene para la unidad (MemoryHigh, MemoryMax, MemorySwapMax, TasksMax; None = sin tope),
+    por su socket privado de D-Bus (sin procesos). None si no contesta."""
     try:
         from arx import sdbus
-        got = sdbus.show_many((unit,), ("MemoryHigh", "MemoryMax"))
+        got = sdbus.show_many((unit,), tuple(_CAP_PROPS.values()))
     except Exception:  # noqa: BLE001
         return None
     props = (got or {}).get(unit)
     if not isinstance(props, dict):
         return None
     out = {}
-    for key, prop in (("high", "MemoryHigh"), ("max", "MemoryMax")):
+    for key, prop in _CAP_PROPS.items():
         try:
             n = int(props.get(prop))
         except (TypeError, ValueError):
             continue
         out[key] = None if n >= UINT64_MAX else n
-    return out if len(out) == 2 else None
+    return out if "high" in out and "max" in out else None
 
 
-def _lower(cur, want) -> bool:
+def _page() -> int:
+    try:
+        return int(os.sysconf("SC_PAGESIZE")) or 4096
+    except (ValueError, OSError, AttributeError):
+        return 4096
+
+
+def _norm(key: str, v):
+    """Como lo guarda el núcleo: los topes de memoria, en páginas enteras (revisión R3)."""
+    if isinstance(v, int) and key in _PAGE_CAPS:
+        return v - v % _page()
+    return v
+
+
+def _lower(cur, want, key: str = "high") -> bool:
     """¿El tope de ahora (`cur`; None = sin tope) es más bajo que el que debe ser (`want`)?"""
-    return isinstance(cur, int) and (want is None or cur < want)
+    return isinstance(cur, int) and (want is None or cur < _norm(key, want))
+
+
+def _cap_text(key: str, v) -> str:
+    if v is None:
+        return "∞"
+    return f"{_mb(v)} MB" if key in _PAGE_CAPS else str(v)
 
 
 def check_caps(m: dict, unit_caps=None) -> dict:
-    """El tope de ahora frente al de la unidad (o, sin respuesta de systemd, el primero que vio este proceso). Uno más
-    bajo: aviso crítico (una vez por valor) y se repone el de la unidad. Devuelve la lectura con el tope repuesto."""
+    """Los topes de ahora frente a los de la unidad (o, sin respuesta de systemd, los primeros que vio este proceso).
+    Uno más bajo: aviso crítico (una vez por valor) y se repone el de la unidad. Devuelve la lectura con lo repuesto."""
     unit_caps = _unit_caps if unit_caps is None else unit_caps
     if _caps["first"] is None and (m.get("high") is not None or m.get("max") is not None):
         _caps["first"] = {k: m.get(k) for k in _CAP_FILES}
     known = _caps["unit"]
     asked = _caps.get("asked")
-    if (known is None or any(m.get(k) != known.get(k) for k in _CAP_FILES)) and \
+    if (known is None or any(k in known and m.get(k) != _norm(k, known.get(k)) for k in _CAP_FILES)) and \
             (known is not None or asked is None or not 0 <= time.monotonic() - asked < UNIT_CAPS_RETRY_S):
         _caps["asked"] = time.monotonic()
         fresh = unit_caps()
         if fresh is not None:
             known = _caps["unit"] = fresh
     want = known or _caps["first"] or {}
-    if not any(_lower(m.get(k), want.get(k)) for k in _CAP_FILES):
+    if not any(k in want and _lower(m.get(k), want.get(k), k) for k in _CAP_FILES):
         return m
     m = dict(m)
     for key, name in _CAP_FILES.items():
         cur = m.get(key)
-        if not _lower(cur, want.get(key)):
+        if key not in want or not _lower(cur, want.get(key), key):
             continue
         tag = (key, cur)
         if tag not in _caps["told"]:
             _caps["told"].add(tag)
             _queue({"sev": "crit", "kind": "self_tamper", "item": name,
-                    "detail": tr("the guard's memory cap ({file}) was lowered outside systemd: {cur} MB instead of "
-                                 "{want} MB; Arx puts the unit's value back", file=name, cur=_mb(cur),
-                                 want=_mb(want.get(key)) if want.get(key) else "∞"),
-                    "why": tr("a lower cap than the unit's slows the guard down and makes it restart; nothing of Arx "
-                              "writes it: look at who did"),
+                    "detail": tr("the guard's limit {file} was lowered outside systemd: {cur} instead of {want}; Arx "
+                                 "puts the unit's value back", file=name, cur=_cap_text(key, cur),
+                                 want=_cap_text(key, want.get(key))),
+                    "why": tr("a lower limit than the unit's slows the guard down, makes it restart or leaves it "
+                              "without threads; nothing of Arx writes it: look at who did"),
                     "target": {"file": name, "found": cur, "unit": want.get(key)},
                     "fp_key": f"self_tamper|memcap|{name}|{cur}"})
         if m.get("cgroup"):
             try:
                 with open(os.path.join(m["cgroup"], name), "w", encoding="ascii") as f:
                     f.write("max" if want.get(key) is None else str(want[key]))
-                m[key] = want.get(key)
+                m[key] = _norm(key, want.get(key))
             except OSError:
                 pass
     return m

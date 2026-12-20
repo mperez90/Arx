@@ -1371,7 +1371,7 @@ def start(enforce) -> str:
     except Exception as _err:
         vitals.swallowed("execwatch.start", _err)
         pass
-    privwatch.start()   # 0.1.2 (H1): desde aquí se ve nacer (y cambiar de cuenta) a cada proceso
+    privwatch.start(enforce=enforce)   # 0.1.2 (H1): desde aquí se ve nacer (y cambiar de cuenta) a cada proceso
     privwatch.start_reader(enforce)
     kexec.set_enforce(enforce)
     try:

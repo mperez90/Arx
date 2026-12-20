@@ -643,9 +643,14 @@ SELF_HOOKS = ("bpf_lsm_task_kill", "bpf_lsm_ptrace_access_check", "bpf_lsm_file_
 CGROUP2_MAGIC = 0x63677270
 FMODE_WRITE = 0x2
 # Revisión A3 (rendimiento): también sus topes. Un memory.high o memory.max rebajado frena al guardián (y lo hace
-# reiniciarse), un memory.swap.max a cero le quita el swap y un pids.max de 1 lo deja sin hilos ni procesos. Con las
-# reglas de pid 1, como los otros dos: systemd los escribe al crear el cgroup, antes de que el gate los registre.
-CG_FILES = ("cgroup.kill", "cgroup.freeze", "memory.high", "memory.max", "memory.swap.max", "pids.max")
+# reiniciarse), un memory.swap.max a cero le quita el swap y un pids.max de 1 lo deja sin hilos ni procesos. A
+# diferencia de kill y freeze (acciones), los topes son atributos que systemd vuelve a aplicar a una unidad en marcha
+# (set-property, un drop-in con daemon-reload): pid 1 los escribe siempre (el gate los registra con el rol que pid 1
+# puede tocar, ver selfprotect._arx_cgfiles); cualquier otro, no. El camino de root por systemd lo ven la vigilancia de
+# las unidades (un drop-in ajeno) y la comparación del guardián con el tope de la unidad.
+CG_ACTION_FILES = ("cgroup.kill", "cgroup.freeze")
+CG_ATTR_FILES = ("memory.high", "memory.max", "memory.swap.max", "pids.max")
+CG_FILES = CG_ACTION_FILES + CG_ATTR_FILES
 # Verificación 0.1.2 (S-N6): `cgroup.procs` y `cgroup.threads` NO. En systemd 249-257 el hijo de pid 1 se mete él mismo
 # en el cgroup antes del exec (cg_attach_everywhere con pid 0; si falla, 219/CGROUP), y también lo hacen ExecStartPre,
 # ExecStopPost y ExecReload: negarlo a quien no es pid 1 dejaba a Arx sin volver tras un fallo. Estar en el cgroup ya no
