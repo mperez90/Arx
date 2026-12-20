@@ -679,19 +679,16 @@ class ADirectoryDeletedOrReplacedInPlace(_Places):
 
     def test_a_gate_whose_state_directory_is_deleted_starts_again_and_says_so(self):
         clock = [1000.0]
-        deleted = [False]
-        real_fstat = os.fstat
+        real_access = os.access
+        self.k._watch_own_view()
+        self.assertFalse(self.k.restart_needed)
+        shutil.rmtree(self.s)                                 # borrado y vuelto a crear: otro inodo…
+        os.makedirs(self.s)
 
-        def fstat(fd, *a, **kw):
-            st = real_fstat(fd, *a, **kw)
-            if deleted[0] and fd == self.k.view_pin:          # el directorio sujeto ya no existe
-                return os.stat_result((st.st_mode, st.st_ino, st.st_dev, 0) + tuple(st)[4:])
-            return st
-        with mock.patch.object(selfprotect.os, "fstat", fstat), \
+        def access(path, mode, *a, **kw):                     # …en el que el gate no puede escribir (su montaje se fue)
+            return False if str(path) == self.s and mode & os.W_OK else real_access(path, mode, *a, **kw)
+        with mock.patch.object(selfprotect.os, "access", access), \
                 mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]):
-            self.k._watch_own_view()
-            self.assertIsNotNone(self.k.view_pin)             # sujeto desde que lo tiene
-            deleted[0] = True
             self.k._watch_own_view()
             clock[0] += selfprotect.VIEW_LOST_S - 1
             self.k._watch_own_view()
@@ -703,6 +700,16 @@ class ADirectoryDeletedOrReplacedInPlace(_Places):
         f = [x for x in selfprotect.findings(self.k.events) if "state_view" in x["fp_key"]]
         self.assertEqual([x["sev"] for x in f], ["crit"])
         self.assertIn("se borró con el gate de Arx en marcha", f[0]["detail"])
+
+    def test_a_directory_replaced_where_it_can_still_write_is_not_a_lost_view(self):
+        shutil.rmtree(self.s)
+        os.makedirs(self.s)                                   # otro inodo, pero el gate escribe en él: es el suyo
+        clock = [1000.0]
+        with mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]):
+            for _ in range(4):
+                self.k._watch_own_view()
+                clock[0] += selfprotect.VIEW_LOST_S
+        self.assertFalse(self.k.restart_needed)
 
     def test_another_directory_in_the_systems_view_does_not_make_it_start_again(self):
         clock = [1000.0]

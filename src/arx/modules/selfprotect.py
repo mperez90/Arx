@@ -1606,7 +1606,6 @@ class Keeper:
         self.places_next = 0.0                 # cuándo se mira otra vez si sus directorios siguen en su sitio
         self.view_lost_since: float | None = None   # desde cuándo no puede escribir en su directorio de estado
         self.restart_needed = False
-        self.view_pin: int | None = None       # el directorio de estado del gate, sujeto (ver _watch_own_view)
         self.timer_wait = False                # el temporizador de rearranque espera a local-fs.target (_timer_back)
         self.settle: dict | None = None        # tras una cancelación tardía: cuándo se repite el «replace»
         self.watch_path = watch_path
@@ -2200,23 +2199,22 @@ class Keeper:
             self.timer_wait = False
 
     def _watch_own_view(self) -> None:
-        """El directorio de estado del gate, sujeto desde que lo tiene (un descriptor abierto): si se borra con el gate en
-        marcha, ya no existe, y el gate vuelve a arrancar a los VIEW_LOST_S (como mucho una vez cada VIEW_RESTART_S) y lo
-        dice. Nada más lo hace volver a arrancar: otro sistema de ficheros encima no (ver _places_watch), ni uno que
-        pasa a solo lectura."""
+        """El directorio de estado del gate: si se borra con el gate en marcha (y se vuelve a crear), el montaje que le
+        dio systemd (ReadWritePaths=) desaparece y en su ruta queda otro directorio (otro inodo) en el que el gate no
+        puede escribir; o ninguno. Entonces vuelve a arrancar a los VIEW_LOST_S (como mucho una vez cada VIEW_RESTART_S)
+        y lo dice. Nada más lo hace volver a arrancar: otro sistema de ficheros encima no (ver _places_watch), ni uno
+        que pasa a solo lectura (el mismo inodo). Sin sujetar el directorio con un descriptor: eso no dejaría
+        desmontarlo."""
         d = config.existing_state_dir()
+        want = config.places_ref().get(str(d)) if d is not None else None
         lost = False
-        if self.view_pin is None and d is not None and not config.places_differ():
+        if isinstance(want, dict) and want.get("ino") is not None:
             try:
-                self.view_pin = os.open(d, getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0)
-                                        | getattr(os, "O_CLOEXEC", 0))
+                st = os.stat(d)
+                lost = st.st_ino != want["ino"] and config._same_fs(config._fs_id(d), want) and \
+                    not os.access(d, os.W_OK)
             except OSError:
-                self.view_pin = None
-        if self.view_pin is not None:
-            try:
-                lost = os.fstat(self.view_pin).st_nlink == 0
-            except OSError:
-                lost = False
+                lost = True               # ya no está (aún no se ha vuelto a crear)
         now = time.monotonic()
         if not lost:
             self.view_lost_since = None
