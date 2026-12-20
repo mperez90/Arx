@@ -837,6 +837,29 @@ def state_commit(obj: dict) -> None:
         pass
 
 
+def _nv_seen() -> int:
+    """El valor del contador de Arx sin crearlo (0 si nunca se creó o no se lee): ¿ya selló esta máquina?"""
+    c = NVCounter(device=TEST_DEVICE) if TEST_DEVICE else NVCounter()
+    try:
+        return c.read() if c.defined() else 0
+    except (OSError, TPMError):
+        return 0
+
+
+def state_missing(name: str) -> str:
+    """W5: el veredicto de un estado que no está (el fichero falta o está vacío). Con TPM, en una máquina que ya selló
+    (su llave sellada al TPM, o su contador pasado de cero), «forged», como uno sin sello; si no, «empty». Sin TPM,
+    «empty» (lo demás lo decide quien lo abre, con lo que quede en el disco)."""
+    if not available():
+        return "empty"
+    _key, kind = _state_key(name, create=False)
+    if kind == "unavailable":
+        return "unavailable"
+    if kind in ("tpm2", "lost") or _nv_seen() > 0:
+        return "forged"
+    return "empty"
+
+
 def state_open(name: str, obj: dict) -> tuple[str, dict]:
     """(veredicto, estado sin el sello). Veredicto: «ok», «plain» (sin TPM: no se puede comprobar), «unsealed» (un
     estado de antes de sellar), «forged» (el MAC no casa: reescrito), «rolled_back» (el contador del TPM ya va por

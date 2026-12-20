@@ -1,7 +1,8 @@
 """0.1.2 · la base de lo que una orden escribe, novena revisión (W1-W4, el caso estrecho y el testigo): con o sin TPM,
 el gate se queda con lo que avaló; el secreto del código es el suyo; tras bajar o quitar con permiso se toma el disco;
 el gate arranca y sigue con la configuración avalada; la migración pide la instalación de verdad; un anuncio que no
-llegó a un gate que se reiniciaba lo reenvía el guardián; y el testigo sabe de lo sellado.
+llegó a un gate que se reiniciaba lo reenvía el guardián; el testigo sabe de lo sellado; y sin el estado del gate (W5),
+un aviso crítico y nada que afloje.
 Corre con:  python3 scripts/run_tests.py
 """
 import os
@@ -244,6 +245,136 @@ class TheWitnessKnowsAboutWhatIsSealed(_Restart):
         alerts = self._transition({"tpm": False, "sealed": "x"}, {"tpm": False, "sealed_start": "y"})
         self.assertEqual([a[0] for a in alerts], ["high"])
         self.assertEqual(self._transition({"sealed": "x"}, {"sealed_start": "x"}), [])
+
+    def test_a_server_that_had_a_sealed_state_and_comes_back_without_it_is_critical(self):
+        alerts = self._transition({"tpm": False, "sealed": "x"},
+                                  {"tpm": False, "sealed_start": None, "missing": True, "state": "gone"})
+        self.assertEqual([a[0] for a in alerts], ["crit"])
+        self.assertEqual(self._transition({"sealed": None}, {"sealed_start": None, "missing": True}), [])
+
+    def test_a_tpm_key_that_no_longer_opens_is_told_by_the_gate_itself(self):
+        self.assertEqual(self._transition({"tpm": True, "sealed": "x"},
+                                          {"tpm": False, "sealed_start": None, "state": "key_lost"}), [])
+
+
+class W5TheStateGoneWhileTheGateWasStopped(_Restart):
+    """gate-auth.json borrado con el gate parado: un aviso crítico propio y, del disco, nada que afloje (con y sin TPM)."""
+
+    def setUp(self):
+        super().setUp()
+        tpmseal._keys.clear()            # cada prueba, su máquina: la llave del estado se escribe en su directorio
+        self.addCleanup(tpmseal._keys.clear)
+
+    def _gone_and_changed(self, tpm=False, key_too=False):
+        self.sealed_once(tpm=tpm)
+        sd = config.state_dir()
+        os.unlink(sd / accounts.GATE_STATE)
+        if key_too:
+            os.unlink(sd / (selfprotect.GATE_SEAL + ".tpmkey"))
+        p = accounts._path()
+        d = json.loads(p.read_text())
+        d["accounts"]["luis"].update(role="admin", perms=["read", "decide", "configure", "accounts"])
+        p.write_text(json.dumps(d))
+        c = json.loads(config.config_path().read_text())
+        c["protect"] = {"enabled": False}
+        config.config_path().write_text(json.dumps(c))
+
+    def _nothing_loosening_was_taken(self):
+        self.assertIs(self.k.files["config"]["protect"]["enabled"], True)
+        self.assertTrue(selfprotect.settings(self.k.cfg)["enabled"])              # y es lo que hace cumplir (W4)
+        self.assertEqual(self.k.accts["accounts"]["luis"]["role"], "subadmin")
+        self.assertNotIn("accounts", self.k.accts["accounts"]["luis"].get("perms") or [])
+        self.assertEqual([e["action"] for e in self.k.events if e["action"] == "self_state_gone"], ["self_state_gone"])
+        self.assertTrue(self.k.auth.get("prudent"))                               # lo remoto espera
+        f = [x for x in selfprotect.findings(list(self.k.events)) if x.get("item") == "gate-auth.json"]
+        self.assertEqual([x["sev"] for x in f], ["crit"])
+        auth = self.k._auth_summary()
+        self.assertTrue(auth["missing"])
+        self.assertIsNone(auth["sealed_start"])
+
+    def test_without_the_tpm(self):
+        self._gone_and_changed()
+        self.restart()
+        self.assertEqual(self.k.auth_seal, "gone")
+        self._nothing_loosening_was_taken()
+
+    def test_without_the_tpm_and_without_its_key_the_installed_version_and_the_accounts_are_enough(self):
+        self._gone_and_changed(key_too=True)
+        (config.state_dir() / state_migrate.MARK).write_text("0.1.2\n")
+        self.restart()
+        self.assertEqual(self.k.auth_seal, "gone")
+        self._nothing_loosening_was_taken()
+
+    def test_with_the_tpm_and_its_sealed_key_it_is_forged(self):
+        self._gone_and_changed(tpm=True)
+        with mock.patch.object(tpmseal, "available", lambda: True), \
+                mock.patch.object(tpmseal, "_state_key", lambda name, create: (b"k" * 32, "tpm2")), \
+                mock.patch.object(tpmseal, "_nv_seen", lambda: 0):
+            self.restart(tpm=True)
+        self.assertEqual(self.k.auth_seal, "forged")
+        self._nothing_loosening_was_taken()
+
+    def test_with_the_tpm_and_only_its_counter_left_it_is_forged(self):
+        self._gone_and_changed(tpm=True, key_too=True)
+        with mock.patch.object(tpmseal, "available", lambda: True), \
+                mock.patch.object(tpmseal, "_state_key", lambda name, create: (None, "plain")), \
+                mock.patch.object(tpmseal, "_nv_seen", lambda: 7):
+            self.restart(tpm=True)
+        self.assertEqual(self.k.auth_seal, "forged")
+        self._nothing_loosening_was_taken()
+
+    def test_with_the_tpm_a_counter_never_used_is_a_first_time(self):
+        with mock.patch.object(tpmseal, "available", lambda: True), \
+                mock.patch.object(tpmseal, "_state_key", lambda name, create: (None, "plain")), \
+                mock.patch.object(tpmseal, "_nv_seen", lambda: 0):
+            self.assertEqual(tpmseal.state_missing(selfprotect.GATE_SEAL), "empty")
+            self.restart(tpm=True)
+        self.assertEqual(self.k.auth_seal, "empty")
+        self.assertEqual([e for e in self.k.events if e["action"] == "self_state_gone"], [])
+
+    def test_a_first_start_told_by_the_package_is_not_an_alarm_and_the_mark_is_spent(self):
+        self._gone_and_changed(tpm=True, key_too=True)                           # como un paquete puesto de nuevo
+        mark = config.state_dir() / selfprotect.FIRST_MARK
+        mark.write_text("0.1.2\n")
+        with mock.patch.object(tpmseal, "available", lambda: True), \
+                mock.patch.object(tpmseal, "_state_key", lambda name, create: (None, "plain")), \
+                mock.patch.object(tpmseal, "_nv_seen", lambda: 7):
+            self.restart(tpm=True)
+        self.assertEqual(self.k.auth_seal, "empty")
+        self.assertEqual([e for e in self.k.events if e["action"] == "self_state_gone"], [])
+        self.assertFalse(mark.exists())                                           # ya hay estado: la próxima, desapareció
+        tpmseal._keys.clear()
+        self.k._persist_auth()                                                    # (sin el doble del TPM: con su llave)
+        os.unlink(config.state_dir() / accounts.GATE_STATE)
+        self.restart()
+        self.assertEqual(self.k.auth_seal, "gone")
+
+    def test_the_package_leaves_the_mark_only_without_the_state_and_its_key(self):
+        mark = config.state_dir() / state_migrate.FIRST_MARK
+        state_migrate.note_first_start()
+        self.assertTrue(mark.exists())
+        mark.unlink()
+        self.sealed_once()
+        state_migrate.note_first_start()
+        self.assertFalse(mark.exists())
+        with mock.patch.object(state_migrate, "in_package_transaction", lambda: False):
+            os.unlink(config.state_dir() / accounts.GATE_STATE)
+            os.unlink(config.state_dir() / (selfprotect.GATE_SEAL + ".tpmkey"))
+            self.assertEqual(state_migrate.command(), 1)                          # fuera de la instalación, no
+        self.assertFalse(mark.exists())
+        self.assertEqual(state_migrate.FIRST_MARK, selfprotect.FIRST_MARK)
+
+    def test_what_only_hardens_is_kept(self):
+        self.sealed_once()
+        os.unlink(config.state_dir() / accounts.GATE_STATE)
+        c = json.loads(config.config_path().read_text())
+        c.setdefault("modules", {})["guard"] = "enforce"                         # endurece: se queda
+        c.setdefault("channels", {})["loosen"] = "code"                          # afloja: vuelve a su valor por defecto
+        config.config_path().write_text(json.dumps(c))
+        self.restart()
+        self.assertEqual(self.k.files["config"]["modules"]["guard"], "enforce")
+        self.assertNotIn("loosen", self.k.files["config"].get("channels") or {})
+        self.assertFalse(self.ask({"op": "attest", "file": "config"})["same"])
 
 
 if __name__ == "__main__":

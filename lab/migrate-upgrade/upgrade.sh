@@ -3,7 +3,8 @@
 # mano a UTF-16 con una clave repetida y accounts.json con la marca BOM y una clave repetida (y su copia .bak con otra);
 # después, el paquete nuevo. Con DOWN (el paquete publicado de una versión anterior): bajar a ella con el permiso de la
 # cuenta, cambiar allí la configuración y la clave, y volver; el gate nuevo toma lo de esa versión sin avisos ni bloqueo.
-# Al final, con el gate parado, la autoprotección apagada a mano: el gate arranca con ella puesta y lo avisa. Lo llama
+# Al final, con la autoprotección puesta: apagada a mano con el gate parado, el gate arranca con ella puesta y lo avisa;
+# y con su estado borrado con el gate parado, lo avisa en crítico y no toma lo que afloja. Lo llama
 # lab/migrate-upgrade-lab.sh.
 #   upgrade.sh deb|rpm OLD NEW [DOWN]
 set -u
@@ -173,9 +174,14 @@ if [ -n "$DOWN" ]; then
     check "sin aviso de «cambiado con el gate parado»" test "$(stopped_alerts)" = "$BEFORE_UP"
 fi
 
-echo "▸ escrito con el gate parado (la autoprotección apagada a mano)"
+echo "▸ la autoprotección puesta"
+arx protect on >/dev/null 2>&1
+check "el gate avala la configuración con la autoprotección puesta" waitfor 60 attest_same True
 sleep 5
 if gate_q "r.get('loaded')"; then KERNEL=1; else KERNEL=0; fi
+check "el gate la tiene puesta" gate_q "r.get('loaded') or not str(r.get('why') or '').startswith('off')"
+
+echo "▸ escrito con el gate parado (la autoprotección apagada a mano)"
 BEFORE_STOP=$(stopped_alerts)
 systemctl stop arx-gate
 "$PY" - <<'PYSTOP'
@@ -201,6 +207,23 @@ for _ in $(seq 60); do
     sleep 3
 done
 check "aviso crítico de «cambiado con el gate parado»" test "$seen" = 0
+
+echo "▸ el estado del gate borrado con el gate parado"
+gone_alerts() { grep -c "the gate's state disappeared while the gate was not running" /var/lib/arx/incidents.jsonl \
+    2>/dev/null || true; }
+BEFORE_GONE=$(gone_alerts)
+systemctl stop arx-gate
+rm -f /var/lib/arx/gate-auth.json
+systemctl start arx-gate
+sleep 3
+check "arx-gate vuelve a arrancar sin su estado" systemctl is-active --quiet arx-gate
+check "aviso crítico de «el estado del gate desapareció»" waitfor 90 test "$(gone_alerts)" -gt "$BEFORE_GONE"
+check "sigue sin avalar la autoprotección apagada en el disco" attest_same False
+if [ "$KERNEL" = 1 ]; then
+    check "sigue con la autoprotección en el núcleo" waitfor 20 gate_q "r.get('loaded')"
+else
+    check "sigue con la autoprotección puesta" waitfor 20 gate_q "not str(r.get('why') or '').startswith('off')"
+fi
 remove_arx
 echo "migrate-upgrade ($KIND): $PASS bien, $FAIL mal"
 [ "$FAIL" = 0 ]

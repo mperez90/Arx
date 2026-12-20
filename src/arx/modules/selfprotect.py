@@ -214,17 +214,52 @@ def _accounts_photo(accts: dict | None) -> dict:
 STRICTEST = {"protect": {"enabled": True, "tpm_strict": True}, "accounts": {"require_key": True}}
 
 
+def _strictest() -> dict:
+    return json.loads(json.dumps(STRICTEST))
+
+
+def without_loosening(cur) -> dict:
+    """W5: de una configuración sin nada con que compararla (el estado del gate falsificado o desaparecido), lo que no
+    afloja: lo más estricto en lo que hace cumplir la autoprotección y, de lo demás, solo lo que endurece o es
+    contabilidad frente a los valores por defecto (lo otro vuelve a su valor por defecto)."""
+    if not isinstance(cur, dict) or _unknown(cur) or _unreadable(cur):
+        return _strictest()
+    out = json.loads(json.dumps(cur))
+    strict = _flat(STRICTEST)
+    for key in config_suspicious(STRICTEST, cur):
+        parts = key.split(".")
+        box = out
+        for part in parts[:-1]:
+            nxt = box.get(part) if isinstance(box, dict) else None
+            if not isinstance(nxt, dict):
+                nxt = {}
+                box[part] = nxt
+            box = nxt
+        if key in strict:
+            box[parts[-1]] = strict[key]
+        else:
+            box.pop(parts[-1], None)
+    return out
+
+
 def gate_config() -> dict:
     """La configuración con la que arranca el gate y que hace cumplir (Y3, U4, W4): la que tiene avalada. config.json
     con el cargador estricto si es lo sellado, o si lo que cambió solo endurece o es contabilidad; si cambió con el gate
-    parado y pide cuenta, o no se puede leer, lo sellado. Sin nada sellado, el disco (o lo más estricto si no se lee)."""
-    sealed, reseal = _sealed_at_start()
-    good = (sealed.get("photos") or {}).get("config") if not reseal else None
+    parado y pide cuenta, o no se puede leer, lo sellado. Sin nada sellado, el disco (o lo más estricto si no se lee).
+    W5: con el estado falsificado o desaparecido, del disco solo lo que no afloja."""
+    verdict, body = _state_at_start()
+    if verdict in NO_REFERENCE:
+        try:
+            return without_loosening(read_capped(config.config_path()))
+        except (ValueError, RecursionError):
+            return _strictest()
+    reseal = verdict in SEALED_GOOD and bool(body.get("reseal"))
+    good = (body.get("photos") or {}).get("config") if verdict in SEALED_GOOD and not reseal else None
     good = good if isinstance(good, dict) else None
     try:
         d = read_capped(config.config_path())
     except (ValueError, RecursionError):
-        return good or dict(STRICTEST)
+        return good or _strictest()
     disk = d if isinstance(d, dict) else {}
     if good is None or disk == good or not config_suspicious(good, disk):
         return disk
@@ -238,17 +273,87 @@ def sealed_config() -> dict | None:
     return good if isinstance(good, dict) and not reseal else None
 
 
+SEALED_GOOD = ("ok", "plain", "unsealed")   # un estado del gate que se puede creer (con o sin TPM)
+NO_REFERENCE = ("forged", "gone")            # W5: falsificado o desaparecido: del disco, solo lo que no afloja
+FIRST_MARK = ".gate-first"                   # W5: lo deja el paquete al instalarse sin estado del gate: una primera vez
+
+
+def _first_start_marked() -> bool:
+    """W5: ¿el paquete, al instalarse, dejó dicho que aún no hay estado del gate (una instalación nueva, o desde una
+    versión que no lo tenía)?"""
+    try:
+        st = os.stat(config.state_dir() / FIRST_MARK)
+    except OSError:
+        return False
+    return st.st_uid == (os.geteuid() if hasattr(os, "geteuid") else st.st_uid)
+
+
+def _present(path) -> bool:
+    try:
+        os.stat(path)
+        return True
+    except OSError:
+        return False
+
+
+def _state_traces() -> bool:
+    """W5: ¿quedan rastros de que este gate ya tuvo su estado? Su llave, o que esta versión se instaló (su marca) en un
+    servidor que se gobierna con cuentas o con la autoprotección."""
+    from arx import tpmseal, state_migrate
+    try:
+        if _present(tpmseal._key_path(GATE_SEAL)):
+            return True
+        if not _present(config.state_dir() / state_migrate.MARK):
+            return False
+        if _present(config.config_dir() / "accounts.json"):
+            return True
+        try:
+            cfg = read_capped(config.config_path())
+        except (ValueError, RecursionError):
+            cfg = None
+        cfg = cfg if isinstance(cfg, dict) else {}
+        return bool(cfg.get("accounts_since")) or (cfg.get("protect") or {}).get("enabled") is True
+    except OSError:
+        return False
+
+
+def _missing_verdict() -> str:
+    """W5: gate-auth.json no está (o está vacío). Una primera vez de verdad (la dejó dicha el paquete) es «empty». Si no:
+    con TPM, en una máquina que ya selló, «forged»; con o sin TPM, con rastros de que este gate ya tuvo su estado,
+    «gone» (desapareció con el gate parado)."""
+    from arx import tpmseal
+    if _first_start_marked():
+        return "empty"
+    verdict = tpmseal.state_missing(GATE_SEAL)
+    if verdict != "empty":
+        return verdict
+    return "gone" if _state_traces() else "empty"
+
+
+def _open_state(d) -> tuple[str, dict]:
+    """El veredicto del estado del gate (gate-auth.json leído) y lo que dice sin su sello."""
+    from arx import tpmseal
+    if d:
+        return tpmseal.state_open(GATE_SEAL, d)
+    return _missing_verdict(), {}
+
+
+def _state_at_start() -> tuple[str, dict]:
+    from arx import accounts
+    try:
+        d = config.read_json(config.state_dir() / accounts.GATE_STATE, {})
+        verdict, body = _open_state(d if isinstance(d, dict) else {})
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("selfprotect._state_at_start", _err)
+        return "unavailable", {}
+    return verdict, body if isinstance(body, dict) else {}
+
+
 def _sealed_at_start() -> tuple[dict, bool]:
     """Lo que el gate dejó sellado (de un estado que se puede comprobar: con o sin TPM, nunca uno falsificado o
     restaurado) y si dejó dicho que al arrancar se tome el disco (W2: una bajada o una retirada con permiso)."""
-    from arx import accounts, tpmseal
-    try:
-        d = config.read_json(config.state_dir() / accounts.GATE_STATE, {})
-        verdict, body = tpmseal.state_open(GATE_SEAL, d) if d else ("empty", {})
-    except Exception as _err:  # noqa: BLE001
-        vitals.swallowed("selfprotect._sealed_at_start", _err)
-        return {}, False
-    if verdict not in ("ok", "plain", "unsealed") or not isinstance(body, dict):
+    verdict, body = _state_at_start()
+    if verdict not in SEALED_GOOD:
         return {}, False
     return body, bool(body.get("reseal"))
 
@@ -3596,8 +3701,11 @@ class Keeper:
         # PCR) y el valor de un contador monotónico de su NVRAM. Un estado reescrito o restaurado de una copia anterior
         # (para volver a poner a cero las esperas) se dice en crítico; sin TPM, se dice en arx doctor
         raw = dict(d)
-        verdict, d = tpmseal.state_open(GATE_SEAL, d) if d else ("empty", {})
+        missing = not d
+        verdict, d = _open_state(d)
         self.auth_seal = verdict
+        # W5: una primera vez de verdad: la marca del paquete se gasta cuando el gate escribe su primer estado
+        self._first_mark = missing and verdict == "empty" and _first_start_marked()
         self.dns_watch = bool(isinstance(d, dict) and d.get("dnsearly"))   # el vigía del DNS, ya instalado
         _dns_known["gate"] = self.dns_watch
         early = self.__dict__.setdefault("_early_events", [])   # aún no hay self.events (el arranque va por aquí)
@@ -3607,7 +3715,11 @@ class Keeper:
         self._auth_recheck = raw if verdict == "unavailable" else None
         if verdict == "unavailable":
             early.append({"at": time.time(), "action": "self_state_unchecked", "file": "gate-auth.json"})
-        if verdict in ("forged", "rolled_back"):
+        if missing and verdict in NO_REFERENCE:
+            # W5: el estado desapareció con el gate parado (con TPM, en una máquina que ya selló: «forged»)
+            early.append({"at": time.time(), "action": "self_state_gone", "file": "gate-auth.json",
+                          "tpm": verdict == "forged", "while_stopped": True})
+        elif verdict in ("forged", "rolled_back"):
             early.append({"at": time.time(), "action": "self_state_tampered", "file": "gate-auth.json",
                           "what": [verdict], "by": None})
         prepared = False
@@ -3616,10 +3728,10 @@ class Keeper:
             early.append({"at": time.time(), "action": "self_state_key_lost", "file": "gate-auth.json",
                           "prepared": prepared})
         known = set(self.accts.get("accounts") or {})
-        unverifiable = verdict in ("forged", "rolled_back", "key_lost", "unavailable")
+        unverifiable = verdict in ("forged", "gone", "rolled_back", "key_lost", "unavailable")
         # U1/U4: lo que el gate dejó sellado de la vez anterior. Que gobernaba con cuentas se cree aunque el estado no se
         # pueda comprobar (decirlo solo endurece); lo demás, solo de un estado bueno
-        self.sealed = {"governs": bool(d.get("governs") or raw.get("governs")), "verdict": verdict}
+        self.sealed = {"governs": bool(d.get("governs") or raw.get("governs")), "verdict": verdict, "missing": missing}
         if not unverifiable:
             for k in ("accounts_photo", "photos"):
                 if isinstance(d.get(k), dict):
@@ -3729,7 +3841,9 @@ class Keeper:
                 # el sello del TPM: el testigo avisa desde fuera si cambia con el gate parado
                 "sealed": _sealed_print(getattr(self, "_sealed_last", None)),
                 "sealed_start": _sealed_print({k: sealed.get(k) for k in ("accounts_photo", "photos") if k in sealed}),
-                "tpm": sealed.get("verdict") == "ok"}
+                "tpm": sealed.get("verdict") == "ok",
+                # W5: cómo encontró su estado al arrancar (el testigo avisa si uno que tenía sellado aparece sin él)
+                "state": sealed.get("verdict"), "missing": bool(sealed.get("missing"))}
 
     def watch_auth_file(self) -> None:
         """Verificación S-N9: gate-auth.json lo escribe solo el gate. Si cambia por otra mano (contadores a cero, la
@@ -3770,6 +3884,10 @@ class Keeper:
             config.write_json(path, d, despite_rest=now)
             self._auth_sig = hashlib.sha256(path.read_bytes()).hexdigest()
             self._sealed_last = sealed
+            if getattr(self, "_first_mark", False):   # W5: ya hay estado: la próxima vez que falte, desapareció
+                self._first_mark = False
+                with contextlib.suppress(OSError):
+                    os.unlink(config.state_dir() / FIRST_MARK)
             return True
         except (OSError, TypeError, ValueError):
             self._auth_dirty = self._auth_dirty or config.disk_resting()
@@ -4198,12 +4316,23 @@ class Keeper:
         el disco, que se sella de nuevo."""
         sealed = (getattr(self, "sealed", None) or {}) if against_seal else {}
         photos = {} if sealed.get("reseal") else (sealed.get("photos") or {})   # W2: tras bajar o quitar con permiso
+        no_reference = sealed.get("verdict") in NO_REFERENCE
         stopped = []
         for key in [k for k in WATCHED if k != "accounts"]:
             try:
                 cur = read_watched(key)
             except Exception:  # noqa: BLE001
                 cur = None
+            if no_reference and key in SEALED_FILES:
+                # W5: sin nada con que compararlo, solo lo que no afloja (la configuración, sin lo que afloja; lo demás,
+                # si solo endurece: si no, nada avalado de él hasta que lo adopte una cuenta)
+                if _unreadable(cur):
+                    self.files[key] = UNKNOWN
+                elif key == "config":
+                    self.files[key] = without_loosening(cur if isinstance(cur, dict) else {})
+                else:
+                    self.files[key] = cur if self._hardens_from(key, None, cur) else UNKNOWN
+                continue
             if key in photos and cur != photos[key] and not (not _unreadable(cur)
                                                              and self._hardens_from(key, photos[key], cur)):
                 self.files[key] = photos[key]      # lo avalado, con o sin TPM (cuentasfix4c)
@@ -4233,6 +4362,12 @@ class Keeper:
         parado), o que faltan o no se leen: el gate sigue con las suyas, con o sin TPM (se puede entrar, y revert rehace
         el fichero), y avisa en crítico. Tras una bajada o una retirada con permiso (W2), el disco."""
         sealed = getattr(self, "sealed", None) or {}
+        if sealed.get("verdict") in NO_REFERENCE:
+            out = self._accounts_without_reference()
+            if out:
+                self.__dict__.setdefault("_early_events", []).append(
+                    {"at": time.time(), "action": "self_state_tampered", "file": "accounts", "what": out, "by": None})
+            return
         photo = sealed.get("accounts_photo")
         if sealed.get("reseal") or not isinstance(photo, dict) or not photo.get("accounts"):
             return
@@ -4256,6 +4391,40 @@ class Keeper:
         secrets_ = {n: held.get(n) or disk.get(n) for n in photo["accounts"]}
         self.accts = {**photo, "secrets": {n: v for n, v in secrets_.items() if isinstance(v, str) and v}}
         self.accts_unknown = None
+
+    def _accounts_without_reference(self) -> list[str]:
+        """W5: sin estado con que comparar las cuentas (falsificado o desaparecido), lo que Arx dejó la última vez en su
+        resumen (accounts-summary.json, en el directorio de estado): una cuenta que no está no se toma, y ninguna sube
+        de papel, de permisos ni de estado. Devuelve las que no se tomaron tal cual."""
+        from arx import accounts
+        try:
+            summary = (config.read_json(config.state_dir() / config.ACCOUNTS_SUMMARY, {}) or {}).get("accounts")
+        except (OSError, SystemExit, ValueError, AttributeError):
+            summary = None
+        have = self.accts.get("accounts") or {}
+        if not isinstance(summary, dict) or not have:
+            return []
+        rank = {r: i for i, r in enumerate(accounts.ROLES)}   # 0: el que más puede
+        kept, out = {}, []
+        for name, a in have.items():
+            s = summary.get(name)
+            if not isinstance(s, dict) or not isinstance(a, dict):
+                out.append(name)
+                continue
+            b = dict(a)
+            if rank.get(a.get("role"), -1) < rank.get(s.get("role"), len(rank)):
+                b["role"] = s.get("role")
+            perms, allowed = set(a.get("perms") or []), set(s.get("perms") or [])
+            if not perms <= allowed:
+                b["perms"] = sorted(perms & allowed)
+            if a.get("status") == "active" and s.get("status") != "active":
+                b["status"] = s.get("status")
+            if b != a:
+                out.append(name)
+            kept[name] = b
+        self.accts = {**self.accts, "accounts": kept,
+                      "secrets": {n: v for n, v in (self.accts.get("secrets") or {}).items() if n in kept}}
+        return sorted(out)
 
     def _attest(self, key: str) -> dict:
         """¿Lo que hay en disco es lo que alguien con cuenta dejó? Lo pregunta el guardián antes de obedecer una
@@ -5745,6 +5914,13 @@ def findings(events: list[dict]) -> list[dict]:
                         tr("Arx's files change only through Arx. If it was you, make it yours:  sudo arx "
                            "protect adopt  · if it was not:  sudo arx protect revert"),
                         "fp_key": f"self_tamper|state|{e.get('file')}|{what}|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_state_gone":   # W5: gate-auth.json desapareció con el gate parado
+            out.append({"sev": "crit", "kind": "self_tamper", "item": "gate-auth.json",
+                        "detail": tr("the gate's state disappeared while the gate was not running: self-protection "
+                                     "takes from the disk only what does not loosen it, and the remote channels wait"),
+                        "why": tr("nobody deletes it in normal use. If it was you, make what is on disk yours:  sudo arx "
+                                  "protect adopt  · if it was not, someone with root acted while the gate was stopped"),
+                        "fp_key": f"self_tamper|gone|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_state_restored":   # V1: lo que vuelve a ser justo lo que el gate avaló la última vez
             out.append({"sev": "low", "kind": "self_restored", "item": e.get("file"),
                         "detail": tr("{file} is again exactly what self-protection last vouched for",

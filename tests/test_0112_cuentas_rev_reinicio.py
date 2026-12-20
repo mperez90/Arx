@@ -31,11 +31,12 @@ class _Restart(_Gate):
         antes también borrado (sin él, el gate no tiene con qué comparar el disco al arrancar: lo que sigue es lo que
         vigila el guardián)."""
         before = self.k.started if self.k else time.time()
-        if without_its_state:
-            try:
-                os.unlink(config.state_dir() / accounts.GATE_STATE)
-            except FileNotFoundError:
-                pass
+        if without_its_state:   # y su llave: como un primer arranque (lo que sigue es lo que vigila el guardián)
+            for name in (accounts.GATE_STATE, selfprotect.GATE_SEAL + ".tpmkey"):
+                try:
+                    os.unlink(config.state_dir() / name)
+                except FileNotFoundError:
+                    pass
         self.start()
         self.k.started = before + 5
         return self.ask({"op": "status"})

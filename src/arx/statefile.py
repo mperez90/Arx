@@ -121,6 +121,7 @@ _ENTRIES = (
     StateFile(".corrupt-event-{}.json", "config"),            # un fichero dañado que vio la CLI: lo recoge el guardián
     StateFile(".reserve", "response", shape="bin"),           # el espacio de reserva para escribir con el disco lleno
     StateFile(".state-migrated", "state_migrate", shape="text"),
+    StateFile(".gate-first", "state_migrate", shape="text"),
     StateFile("announce-pending.json", "accounts"),   # anuncios con pase que el gate no tomó (lo reenvía el guardián)   # la versión que ya pasó lo vigilado a forma estricta
     StateFile(".run", "config", shape="dir"),
     StateFile(".{}.lock", "config", shape="lock"),            # los cerrojos de config.locked (state, accounts, …)

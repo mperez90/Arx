@@ -168,6 +168,9 @@ def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None,
         def accept_ok(self):
             return False
 
+        def config_in_force(self, current):
+            return current
+
     class Tracker:
         def __init__(self, *a, **k):
             pass

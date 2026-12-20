@@ -7312,6 +7312,17 @@ ES = {
     "the gate was stopped":
         "su gate se reinició y encontró un estado sellado distinto del que tenía: puede haberse cambiado con el gate "
         "parado",
+    "its gate was restarted without the sealed state it had: someone with root may have deleted it while the gate was "
+    "stopped":
+        "su gate se reinició sin el estado sellado que tenía: alguien con root puede haberlo borrado con el gate parado",
+    "the gate's state disappeared while the gate was not running: self-protection takes from the disk only what does "
+    "not loosen it, and the remote channels wait":
+        "el estado del gate desapareció con el gate parado: la autoprotección solo toma del disco lo que no la afloja, "
+        "y los canales remotos esperan",
+    "nobody deletes it in normal use. If it was you, make what is on disk yours:  sudo arx protect adopt  · if it was "
+    "not, someone with root acted while the gate was stopped":
+        "en el uso normal nadie lo borra. Si fuiste tú, haz tuyo lo que hay en el disco:  sudo arx protect adopt  · si no, "
+        "alguien con root actuó con el gate parado",
     "another Arx process is changing {file} right now: nothing was written. Try again in a moment":
         "otro proceso de Arx está cambiando {file} ahora mismo: no se escribió nada. Prueba otra vez en un momento",
     "{file}: self-protection has nothing it vouches for since it started (it could not read it then). Once it is as it "

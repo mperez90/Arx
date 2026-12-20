@@ -243,11 +243,36 @@ def run(out=None) -> int:
     return 0
 
 
+FIRST_MARK = ".gate-first"   # selfprotect.FIRST_MARK
+
+
+def note_first_start() -> None:
+    """W5: instalándose el paquete sin estado del gate ni su llave (una instalación nueva, o desde una versión que no
+    los tenía), lo deja dicho: el primer arranque del gate sin estado es una primera vez, no un estado desaparecido.
+    Lo gasta el gate al escribir su primer estado."""
+    from arx import accounts
+    try:
+        sdir = config.state_dir()
+        for name in (accounts.GATE_STATE, "arx-gate-auth.tpmkey"):   # el estado del gate y su llave (tpmseal)
+            try:
+                os.stat(sdir / name)
+                return
+            except FileNotFoundError:
+                pass
+        sdir.mkdir(parents=True, exist_ok=True)
+        tmp = sdir / f".{FIRST_MARK}.{os.getpid()}.tmp"
+        tmp.write_text(__version__ + "\n")
+        os.replace(tmp, sdir / FIRST_MARK)
+    except OSError:
+        pass
+
+
 def command() -> int:
     """`arx migrate-state` (el postinst): solo durante la instalación del paquete de Arx."""
     if not in_package_transaction():
         print("arx migrate-state: only while the Arx package is being installed", file=sys.stderr)
         return 1
+    note_first_start()
     return run()
 
 
@@ -259,6 +284,7 @@ def ensure() -> None:
         if not config.config_dir().is_dir():
             return
         if in_package_transaction():
+            note_first_start()
             run()
         else:
             _write_mark()   # V4: fuera de la instalación no se migra: lo que el estricto no lee es un fichero dañado
