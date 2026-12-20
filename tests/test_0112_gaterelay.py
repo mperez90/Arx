@@ -443,13 +443,15 @@ class HandSet(unittest.TestCase):
     y lo adopta. El guardián (tras un reinicio del gate) y el relevo (tras una actualización) lo hacen igual."""
     WHO = 31
 
-    def run_with(self, probe, handover):
+    def run_with(self, probe, handover, state=None):
         k = _Maps()
         gk = bpflsm.who_key(777, bpflsm.ROLE_GATE, 88)
         k.update(self.WHO, gk, b"\1\0\0\0")                                    # de un intento anterior
         seen = []
 
         def ask(req, timeout=3.0):
+            if req["op"] == "secrets_state":
+                return state or {}
             seen.append((req["op"], gk in k.m.get(self.WHO, {}), req.get("contract")))
             return probe if req["op"] == "secrets_probe" else handover
         with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 88)), \
@@ -472,6 +474,69 @@ class HandSet(unittest.TestCase):
     def test_a_refused_handover_takes_the_registration_back(self):
         got, _seen, reg = self.run_with({"ok": True}, {"ok": False, "why": "not probed"})
         self.assertEqual((got["why"], reg), ("not probed", False))
+
+    def test_lab13_a_gate_that_already_holds_it_is_not_unregistered(self):
+        """lab13/14: el gate que ya tiene ese conjunto y lo lee no se quita de «who» para probarlo otra vez."""
+        got, seen, reg = self.run_with({"ok": False, "why": "has a set"}, {"ok": True},
+                                       state={"set": SET, "totp_wait": False, "registered": True})
+        self.assertEqual((got["ok"], seen, reg), (True, [], True))
+
+    def test_lab13_its_own_set_refused_keeps_it_registered(self):
+        got, _seen, reg = self.run_with({"ok": False, "why": "has a set"}, {"ok": True},
+                                        state={"set": SET, "totp_wait": True})
+        self.assertEqual((got["ok"], reg), (False, True))
+
+    def test_lab13_the_guardian_hands_over_one_at_a_time(self):
+        import threading
+        import time
+        inside, most = [0], [0]
+
+        def slow(st):
+            inside[0] += 1
+            most[0] = max(most[0], inside[0])
+            time.sleep(0.05)
+            inside[0] -= 1
+        with mock.patch.object(selfprotect, "_try_handover_locked", slow):
+            ts = [threading.Thread(target=selfprotect._try_handover, args=({},)) for _ in range(4)]
+            [t.start() for t in ts]
+            [t.join() for t in ts]
+        self.assertEqual(most[0], 1)
+
+
+class Lab13TheGateGetsItsSetBack(unittest.TestCase):
+    """lab13/14: un gate con su conjunto que perdió el registro lo recupera del guardián, y mientras no fija encima de
+    lo del gate anterior (EEXIST)."""
+
+    def keeper(self, waiting=True, registered=False):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lock = __import__("threading").Lock()
+        k.state_lock = __import__("threading").RLock()
+        k.events = []
+        k.sec = mock.Mock(path=SET)
+        k.totp_wait = waiting
+        k.auth = {}
+        k._registered = lambda: registered
+        return k
+
+    def test_its_own_set_can_be_probed_again_while_it_cannot_read_it(self):
+        k = self.keeper()
+        with mock.patch.object(selfprotect, "set_not_arx", lambda path, registered: None):
+            self.assertTrue(k._probe_set({"path": SET, "contract": selfprotect.RELAY_CONTRACT})["ok"])
+
+    def test_another_set_still_never(self):
+        k = self.keeper()
+        got = k._probe_set({"path": SET2, "contract": selfprotect.RELAY_CONTRACT})
+        self.assertEqual(got["why"], "has a set")
+
+    def test_pinning_waits_for_the_registration(self):
+        from arx.modules import gate as gate_
+        g = gate_.Gate.__new__(gate_.Gate)
+        g.keeper = mock.Mock(sec=mock.Mock(path=SET, pinned=True))
+        g.bpf = mock.Mock(pinned=None)
+        g.bpf.pin_into = lambda path: self.fail("fijó encima: EEXIST")
+        g._drop_stale_pins = lambda sec: (_ for _ in ()).throw(PermissionError(1, "Operation not permitted"))
+        g._bpf_pin()
+        self.assertEqual(g.bpf_pin_why, "waiting: not registered in the set yet")
 
 
 class TheContract(unittest.TestCase):

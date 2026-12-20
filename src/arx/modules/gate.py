@@ -841,6 +841,11 @@ class Gate:
             return
         try:
             self._drop_stale_pins(sec)
+        except PermissionError:
+            # lab de gatepin (lab13/14): el núcleo no deja quitar lo del gate anterior a quien no está registrado en el
+            # conjunto. Fijar encima daría EEXIST: se espera al registro (el guardián se lo pasa) y se reintenta
+            self.bpf_pin_why = "waiting: not registered in the set yet"
+            return
         except OSError as e:
             self.bpf_pin_why = f"stale: {type(e).__name__}: {str(e)[:160]}"
         if self.bpf is None or getattr(self.bpf, "pinned", None) == sec.path:

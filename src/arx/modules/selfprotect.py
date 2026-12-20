@@ -1706,10 +1706,11 @@ class Keeper:
         el núcleo le niega escribir en su «who»; y si hay fichero de secretos, ese conjunto lo lista y abrirlo se niega.
         Un conjunto que da escritura a quien no está registrado no es de Arx (se dice)."""
         path = self._handover_path(req)
-        if self.sec is not None:
+        if self.sec is not None and not (path == self.sec.path and (self.totp_wait or not self._registered())):
             if path != self.sec.path:
                 self._event("self_handover_refused", path=path[:120], why="has a set")
             return {"ok": False, "why": "has a set", "contract": RELAY_CONTRACT}
+        # (el mismo conjunto que ya tiene, sin poder leerlo: le quitaron el registro; se le vuelve a pasar igual)
         if req.get("contract") not in RELAY_CONTRACTS:
             return {"ok": False, "why": "contract", "contract": RELAY_CONTRACT}
         if relay:
@@ -1735,6 +1736,24 @@ class Keeper:
         if probed.get("path") != path or time.monotonic() - float(probed.get("at") or 0) > PROBE_VALID_S:
             return "not probed"
         return set_not_arx(path, registered=True)
+
+    def _registered(self) -> bool | None:
+        """¿Sigue este gate en el «who» de su conjunto? (None sin conjunto o si no se puede leer.)"""
+        from arx.modules import bpflsm
+        sec = self.sec
+        if sec is None or "who" not in getattr(sec, "fds", {}):
+            return None
+        me = self._me()
+        try:
+            return bpflsm._elem(bpflsm.BPF_MAP_LOOKUP_ELEM, sec.fds["who"], bpflsm.who_key(me[0], bpflsm.ROLE_GATE,
+                                                                                         me[1]), b"\0" * 4) is not None
+        except OSError as e:
+            return False if getattr(e, "errno", None) == errno.ENOENT else None
+
+    @staticmethod
+    def _probe_ok_from(req: dict) -> set:
+        return {int(x) for x in (req.get("probes") or [])[:32]
+                if isinstance(x, int) and not isinstance(x, bool) and x > 0}
 
     def _relay_proof(self, c: socket.socket) -> None:
         """Revisión R2, en el socket del relevo (solo ahí): el reto. Un descriptor del fichero de los secretos abierto
@@ -3445,7 +3464,8 @@ class Keeper:
             reply = self._trust(req, pid)
         elif op == "secrets_state":
             return {"totp_wait": self.totp_wait, "why": self.totp_wait_why, "started": self.started,
-                    "accounts": _accounts_print(self.accts)}
+                    "accounts": _accounts_print(self.accts),
+                    "set": self.sec.path if self.sec is not None else None, "registered": self._registered()}
         elif op == "secrets_probe" and (is_service(pid) or relay_sender(pid, str(req.get("path") or ""))):
             # revisión gatepin (H1/H2): antes de que lo registren, el gate comprueba con el núcleo que el conjunto es de
             # Arx: a él, sin registrar, le niega escribir en su «who», y guarda el fichero de los secretos
@@ -3459,6 +3479,11 @@ class Keeper:
                 if self.sec is not None:
                     if self.sec.path == self._handover_path(req) and not self.totp_wait:
                         return {"ok": True, "state": self.sec_state, "contract": RELAY_CONTRACT}
+                    if self.sec.path == self._handover_path(req) and self._handover_proof(req) is None:
+                        # el suyo, otra vez registrado (lo habían quitado de «who»): vuelve a leer los secretos
+                        self._load_held()
+                        self._probe_ok = self._probe_ok_from(req)
+                        return {"ok": not self.totp_wait, "state": self.sec_state, "contract": RELAY_CONTRACT}
                     self._event("self_handover_refused", peer=pid, path=str(req.get("path") or "")[:120],
                                 why="has a set")
                     return {"ok": False, "why": "has a set", "contract": RELAY_CONTRACT}
@@ -3474,12 +3499,13 @@ class Keeper:
                 except Exception as _err:  # noqa: BLE001
                     vitals.swallowed("selfprotect.Keeper._dispatch", _err)
                     pass
+                if self.sec is not None and self.sec.path == self._handover_path(req):
+                    # las sondas de quien lo pasa (el guardián, o el guardián a través del relevo): no son intentos
+                    self._probe_ok = self._probe_ok_from(req)
                 if relay and self.sec is not None and self.sec.path == self._handover_path(req):
                     self._relay_gap(req.get("gap"))
                     self._merge_auth(req.get("auth"))    # N6
                     self.relay_says = None
-                    self._probe_ok = {int(x) for x in (req.get("probes") or [])[:32]
-                                      if isinstance(x, int) and not isinstance(x, bool) and x > 0}
                 return {"ok": self.sec is not None and not self.totp_wait, "state": self.sec_state,
                         "contract": RELAY_CONTRACT}
         elif op == "relay_rejected" and relay_sender(pid, str(req.get("path") or "")) and \
@@ -6680,8 +6706,18 @@ def _gate_tampered(pid: int, proc: str = "/proc", preload: str = "/etc/ld.so.pre
     return None
 
 
+_handover_lock = threading.Lock()
+
+
 def _try_handover(st: dict) -> str | None:
-    """El relevo, si se puede: None si el gate ya tiene los secretos; si no, por qué no."""
+    """El relevo, si se puede: None si el gate ya tiene los secretos; si no, por qué no. Lab de gatepin (lab13/14): el
+    hilo de los secretos y el barrido lo pedían a la vez, y el paso de uno (que quita al gate de «who» para probar)
+    dejaba sin registrar al gate que el otro acababa de registrar: de uno en uno."""
+    with _handover_lock:
+        return _try_handover_locked(st)
+
+
+def _try_handover_locked(st: dict) -> str | None:
     from arx.modules import bpflsm
     if st.get("why") == "sealed" or st.get("totp_wait_why") == "sealed":
         return "sealed"                 # lo que falta es la llave del TPM: un relevo no lo arregla
@@ -6702,7 +6738,7 @@ def _try_handover(st: dict) -> str | None:
         try:
             if probe_outsider(path):           # revisión gatepin (H1/H2): solo un conjunto que el núcleo guarda
                 continue
-            r = hand_set(path, who, gate)
+            r = hand_set(path, who, gate, extra={"probes": list(_probe_pids)})   # sus sondas no son intentos
         except OSError:
             continue
         finally:
@@ -6739,13 +6775,22 @@ def hand_set(path: str, who_fd: int, gate: int, ask=None, extra: dict | None = N
     if not st_g:
         return {"ok": False, "why": "gate"}
     key = bpflsm.who_key(gate, bpflsm.ROLE_GATE, st_g[1])
+    held = ask({"op": "secrets_state"}, timeout=5.0) or {}
+    if held.get("set") == path and not held.get("totp_wait") and held.get("registered") is not False:
+        return {"ok": True, "state": "held"}  # ya lo tiene y lo lee: no se le quita de «who» para probarlo otra vez
     with contextlib.suppress(OSError):
         bpflsm.map_delete(who_fd, key)       # sin registrar, para la prueba
     ids = set_ids(path)
     r = ask({"op": "secrets_probe", "path": path, "contract": RELAY_CONTRACT}, timeout=10.0)
     if not r:
+        if held.get("set") == path:
+            with contextlib.suppress(OSError):
+                bpflsm.map_update(who_fd, key, struct.pack("<I", 1))
         return {"ok": False, "why": "no answer"}
     if not r.get("ok"):
+        if held.get("set") == path:          # es el suyo: sin registrar no lo puede leer; se le deja registrado
+            with contextlib.suppress(OSError):
+                bpflsm.map_update(who_fd, key, struct.pack("<I", 1))
         return {"ok": False, "why": str(r.get("why") or "probe"), "contract": r.get("contract")}
     bpflsm.map_update(who_fd, key, struct.pack("<I", 1))
     got = ask({"op": "secrets_handover", "path": path, "ids": ids, "contract": RELAY_CONTRACT, **(extra or {})},
@@ -6808,7 +6853,7 @@ def start_secrets_relay() -> None:
             time.sleep(SECRETS_RELAY_S)
             try:
                 st = ask_gate({"op": "secrets_state"}, timeout=2.0) or {}
-                if st.get("totp_wait") and st.get("started"):
+                if (st.get("totp_wait") or st.get("registered") is False) and st.get("started"):
                     _try_handover(st)          # los avisos, del barrido (secrets_handover)
                 _refresh_seen(st)
             except Exception as _err:  # noqa: BLE001 - nunca tumba al guardián
