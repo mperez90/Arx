@@ -198,12 +198,19 @@ class TheBrakeAgainstADistributedCampaign(Isolated):
         now = datetime.now(timezone.utc)
         for i in range(5):
             response.handle(brute(f"45.9.{i}.1"), enforce=True, cfg={}, now=now + timedelta(seconds=i))
+        # con el techo lleno de prueba igual, el nuevo espera: no se suelta ninguno de los que están
         out = response.handle(brute("45.9.9.1"), enforce=True, cfg={}, now=now + timedelta(seconds=9))
+        self.assertFalse(out.get("revert"), out["status"])
+        self.assertIn("en su techo", out["status"])
+        self.assertEqual(len(response._load_blocks()), 5)
+        # uno con más prueba ocupa el sitio del más débil
+        response.handle(brute("45.9.0.1", fails=6), enforce=True, cfg={}, now=now)   # ya bloqueado: no cambia nada
+        weak = {"kind": "auth_bruteforce", "sev": "high", "detail": "lenta", "fp_key": "auth_bruteforce|lenta|45.8.0.1",
+                "target": {"ip": "45.8.0.1", "user": "root", "slow": True, "fails": 3}}
+        self.assertFalse(response.handle(weak, enforce=True, cfg={}, now=now).get("revert"))
+        out = response.handle(brute("45.9.20.1", fails=40), enforce=True, cfg={}, now=now + timedelta(seconds=20))
         self.assertTrue(out.get("revert"), out["status"])
-        ips = sorted(b["revert"]["ip"] for b in response._load_blocks())
-        self.assertEqual(len(ips), 5)
-        self.assertNotIn("45.9.0.1", ips)   # el que antes iba a caducar dejó su sitio
-        self.assertIn(["nft", "delete", "element", "inet", "arx", "block_ipv4", "{ 45.9.0.1 }"], self.calls)
+        self.assertEqual(len(response._load_blocks()), 5)
         # y los sets del kernel nacen con techo
         self.calls.clear()
         with mock.patch.object(response.nft, "_table_listing", lambda: ""):
@@ -211,6 +218,119 @@ class TheBrakeAgainstADistributedCampaign(Isolated):
         sets = [c for c in self.calls if c[:5] == ["nft", "add", "set", "inet", "arx"] and c[5].startswith("block_ip")]
         self.assertEqual(len(sets), 2)
         self.assertTrue(all("size" in c for c in sets))
+
+    def test_what_was_decided_survives_any_number_of_new_origins(self):
+        """N1, la prueba del revisor: el techo lleno de una inundación nunca suelta lo decidido (el operador, la IA, Tier 2,
+        el origen de una intrusión) ni una contraseña adivinada, por muchos orígenes nuevos que lleguen."""
+        from arx.ai import operator as op
+        from arx.modules.response import accounts_lock, identity
+        self.patch(response, "VERIFIED_ACTIVE_MAX", 6)
+        now = datetime.now(timezone.utc)
+        for i in range(6):
+            response.handle(brute(f"45.10.{i}.1", fails=7), enforce=True, cfg={}, now=now)
+        self.assertTrue(identity.block_source("198.51.100.1", by="ana")[0])
+        self.assertTrue(op._block_ip("198.51.100.2", brute("198.51.100.2"), {})[0])
+        response._execute_tier2({**brute("198.51.100.3"), "fp_key": "t2|198.51.100.3"})
+        accounts_lock._block_origin("198.51.100.4", "test", {}, indefinite=True)
+        response.handle({"kind": "credential_guessed", "sev": "crit", "detail": "adivinada", "fp_key": "cg|198.51.100.5",
+                         "target": {"ip": "198.51.100.5", "user": "test", "volume": True, "fails": 9}},
+                        enforce=True, cfg={}, now=now)
+        decided = {f"198.51.100.{i}" for i in range(1, 6)}
+        self.assertEqual(decided, {b["revert"]["ip"] for b in response._load_blocks()} & decided)
+        for k in range(10_000):
+            f = brute(f"{100 + k % 100}.{k // 100 % 250}.{k % 7}.9", fails=7 + k % 9)
+            response.netmem._net_block(f, {}, now, response.DEFAULT_TTL_MIN)
+        blocks = response._load_blocks()
+        self.assertEqual(decided, {(b.get("revert") or {}).get("ip") for b in blocks} & decided)
+        self.assertLessEqual(sum(1 for b in blocks if response._evictable(b)), 6)
+        self.assertFalse([b for b in blocks if (b.get("revert") or {}).get("ip") in decided and "evict" in b])
+
+    def test_with_the_ceiling_full_a_dense_network_is_blocked_whole_for_a_short_time(self):
+        self.patch(response, "VERIFIED_ACTIVE_MAX", 3)
+        self.patch(response, "_nft_setup_net", lambda: True)
+        now = datetime.now(timezone.utc)
+        for i in range(3):   # tres /64 del mismo /48
+            response.handle(brute(f"2a01:4f8:1:{i}::9"), enforce=True, cfg={}, now=now)
+        out = response.handle(brute("2a01:4f8:1:99::9"), enforce=True, cfg={}, now=now)
+        self.assertIn("2a01:4f8:1::/48", out["status"])
+        self.assertIn("2a01:4f8:1::/48 timeout 61m", " ".join(c for c in self.nft_adds() if "block_net6" in c))
+        self.assertEqual(len([b for b in response._load_blocks() if response._evictable(b)]), 3)   # ninguno suelto
+        # en IPv4, nunca con algo legítimo de este host dentro de la red
+        response._save_blocks([])
+        self.patch(response, "_known_origins", lambda: {"77.239.124.10"})
+        for i in range(3):
+            response.handle(brute(f"77.239.124.{20 + i}"), enforce=True, cfg={}, now=now)
+        self.calls.clear()
+        out = response.handle(brute("77.239.124.99"), enforce=True, cfg={}, now=now)
+        self.assertFalse(out.get("revert"), out["status"])
+        self.assertFalse([c for c in self.nft_adds() if "block_net" in c])
+
+
+class OldBlockSetsGetACeiling(unittest.TestCase):
+    """M2: los sets block_ipv4/6 de antes (sin `size`) se recrean con techo en UNA transacción, con sus elementos y sus
+    reglas en el mismo sitio de cada cadena."""
+    LISTING = ("table inet arx { # handle 1\n"
+               "\tset block_ipv4 { # handle 5\n\t\ttype ipv4_addr\n\t\tflags timeout\n\t}\n"
+               "\tset block_ipv6 { # handle 6\n\t\ttype ipv6_addr\n\t\tflags timeout\n\t}\n"
+               "\tchain input { # handle 2\n\t\ttype filter hook input priority filter; policy accept;\n"
+               "\t\tip saddr . tcp sport @c2_out4 drop # handle 10\n"
+               "\t\ttcp dport @block_tcp drop # handle 11\n"
+               "\t\tip saddr @block_ipv4 drop # handle 12\n"
+               "\t\tip6 saddr @block_ipv6 drop # handle 13\n"
+               "\t\ttcp flags & (syn | ack) == syn add @scan4 { ip saddr . tcp dport } # handle 14\n\t}\n"
+               "\tchain forward { # handle 3\n\t\ttype filter hook forward priority filter; policy accept;\n"
+               "\t\tip saddr @block_ipv4 drop # handle 20\n"
+               "\t\tip6 saddr @block_ipv6 drop # handle 21\n\t}\n}\n")
+
+    def setUp(self):
+        from arx.modules.response import nft
+        self.nft, self.scripts = nft, []
+        sets = {"block_ipv4": [{"elem": {"val": "203.0.113.7", "timeout": 3660, "expires": 1234}}, "198.51.100.9"],
+                "block_ipv6": [{"elem": {"val": "2a01:4f8::1", "timeout": 600, "expires": 0}}]}
+
+        class R:
+            def __init__(self, out="", rc=0):
+                self.stdout, self.stderr, self.returncode = out, "", rc
+
+        def run(argv, **kw):
+            argv = list(argv)
+            if argv[:3] == ["nft", "-a", "-t"]:
+                return R(self.LISTING)
+            if argv[:4] == ["nft", "-j", "list", "set"]:
+                return R(json.dumps({"nftables": [{"set": {"name": argv[-1], "elem": sets[argv[-1]]}}]}))
+            if argv[:2] == ["nft", "-f"]:
+                self.scripts.append(kw.get("input") or "")
+                return R()
+            return R(rc=1)
+        p = mock.patch.object(nft.runcmd, "run", run)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_one_transaction_with_everything_in_its_place(self):
+        self.assertTrue(self.nft.migrate_block_sets(self.LISTING))
+        self.assertEqual(len(self.scripts), 1)
+        lines = self.scripts[0].splitlines()
+        self.assertEqual(lines[:4], ["delete rule inet arx input handle 12", "delete rule inet arx input handle 13",
+                                     "delete rule inet arx forward handle 20", "delete rule inet arx forward handle 21"])
+        self.assertIn("add set inet arx block_ipv4 { type ipv4_addr; flags timeout; size 65536; }", lines)
+        self.assertIn("add element inet arx block_ipv4 { 203.0.113.7 timeout 1234s, 198.51.100.9 }", lines)
+        self.assertFalse([x for x in lines if "2a01:4f8::1" in x])   # el que ya caducaba no vuelve
+        # las reglas, en su sitio: tras la 11 en input (en orden) y arriba del todo en forward
+        self.assertEqual(lines[-4:], ["add rule inet arx input position 11 ip6 saddr @block_ipv6 drop",
+                                      "add rule inet arx input position 11 ip saddr @block_ipv4 drop",
+                                      "insert rule inet arx forward ip6 saddr @block_ipv6 drop",
+                                      "insert rule inet arx forward ip saddr @block_ipv4 drop"])
+        self.assertLess(lines.index("delete set inet arx block_ipv4"),
+                        lines.index("add set inet arx block_ipv4 { type ipv4_addr; flags timeout; size 65536; }"))
+
+    def test_nothing_to_do_once_they_have_their_ceiling(self):
+        done = self.LISTING.replace("flags timeout\n", "size 65536\n\t\tflags timeout\n")
+        self.assertIsNone(self.nft.migrate_block_sets(done))
+        self.assertEqual(self.scripts, [])
+
+    def test_durations_of_the_text_listing(self):
+        self.assertEqual(self.nft._seconds("1h2m3s500ms"), 3724)
+        self.assertEqual(self.nft._seconds("59m58s888ms"), 3599)
 
 
 def vol(ip, users=("root",), **target):
@@ -290,6 +410,35 @@ class KnownOrigins(Isolated):
         done = response._execute_tier2(vol(self.IP, users=("ana",)))
         self.assertNotIn("protegido", done)
         self.assertTrue(self.blocked())
+
+    def test_the_exemption_stops_where_a_mistake_ends(self):
+        """N2: muchos fallos contra su propia cuenta no son un despiste: bloqueo corto; y una contraseña adivinada tras
+        muchos fallos se bloquea, no espera a una persona."""
+        few = vol(self.IP, users=("ana",), fails=response.CLEAR_FAILS - 1)
+        self.assertEqual(response.handle(few, enforce=True, cfg={}, now=self.now)["tier"], 0)
+        many = {**vol(self.IP, users=("ana",), fails=5000), "fp_key": "many"}
+        out = response.handle(many, enforce=True, cfg={}, now=self.now)
+        self.assertTrue(out.get("revert"), out["status"])
+        self.assertIn("timeout 61m", self.blocked()[-1])
+        slow_many = {"kind": "auth_bruteforce", "sev": "high", "detail": "lenta", "fp_key": "lenta-many",
+                     "target": {"ip": "203.0.113.51", "user": "ana", "users": ["ana"], "slow": True, "volume": True,
+                                "fails": sensors.SLOW_FAILS}}
+        self.patch(response, "_baseline_pairs", lambda: {self.IP: {"ana"}, "203.0.113.51": {"ana"}})
+        self.assertTrue(response.handle(slow_many, enforce=True, cfg={}, now=self.now).get("revert"))
+        g = {"kind": "credential_guessed", "sev": "crit", "detail": "adivinada", "fp_key": "cg-few",
+             "target": {"ip": "203.0.113.52", "user": "ana", "volume": True, "users": ["ana"],
+                        "fails": sensors.GUESSED_AFTER + 1}}
+        self.patch(response, "_baseline_pairs", lambda: {"203.0.113.52": {"ana"}, "203.0.113.53": {"ana"}})
+        self.assertEqual(response.handle(g, enforce=True, cfg={}, now=self.now)["tier"], 2)
+        g2 = {**g, "fp_key": "cg-many", "target": {**g["target"], "ip": "203.0.113.53", "fails": 5000}}
+        self.assertTrue(response.handle(g2, enforce=True, cfg={}, now=self.now).get("revert"))
+
+    def test_an_existing_block_is_not_said_to_be_short(self):
+        """N3: si ya estaba bloqueada (el origen de una intrusión, sin plazo), no se invita a levantarla."""
+        from arx.modules.response import accounts_lock
+        accounts_lock._block_origin(self.IP, "bob", {}, indefinite=True)
+        out = response.handle(vol(self.IP, users=("root",)), enforce=True, cfg={}, now=self.now)
+        self.assertNotIn("arx unblock", out["status"])
 
     def test_a_line_from_a_syslog_file_never_vouches(self):
         f = vol(self.IP, users=("ana",), log_file=True)
@@ -472,6 +621,27 @@ class NeverProposeTheIntrusionAsNormal(Isolated):
         st = os.stat("/usr")
         with mock.patch.object(proposals.os, "stat", lambda p: st):   # todo de root, 0755
             self.assertFalse(proposals._malware_place(os.path.join(self.tmp, "www", "uploads", "x")))
+
+    def test_a_group_writable_dir_counts_only_if_someone_but_root_is_in_the_group(self):
+        """Debian: /usr/local es root:staff 2775. Con staff vacío no escribe ahí nadie más que root."""
+        import grp
+        import pwd
+        st = os.stat_result((0o42775, 0, 0, 0, 0, 50, 0, 0, 0, 0))   # root:staff, escritura de grupo
+        self.patch(proposals.os, "stat", lambda p: st)
+        self.patch(proposals, "_MALWARE_PLACES", ())
+        nobody = [pwd.struct_passwd(("root", "x", 0, 0, "", "/root", "/bin/sh")),
+                  pwd.struct_passwd(("ana", "x", 1000, 1000, "", "/home/ana", "/bin/sh"))]
+        self.patch(pwd, "getpwall", lambda: nobody)
+        self.patch(grp, "getgrgid", lambda gid: grp.struct_group(("staff", "x", gid, [])))
+        self.assertFalse(proposals._malware_place("/usr/local/bin/tool"))   # staff vacío
+        self.patch(grp, "getgrgid", lambda gid: grp.struct_group(("staff", "x", gid, ["root"])))
+        self.assertFalse(proposals._malware_place("/usr/local/bin/tool"))   # solo root
+        self.patch(grp, "getgrgid", lambda gid: grp.struct_group(("staff", "x", gid, ["bob"])))
+        self.assertTrue(proposals._malware_place("/usr/local/bin/tool"))    # bob, miembro
+        self.patch(grp, "getgrgid", lambda gid: grp.struct_group(("staff", "x", gid, [])))
+        self.patch(pwd, "getpwall", lambda: nobody + [pwd.struct_passwd(("deploy", "x", 1001, 50, "", "/srv",
+                                                                         "/bin/sh"))])
+        self.assertTrue(proposals._malware_place("/usr/local/bin/tool"))    # deploy, con staff de grupo principal
 
     def test_behaviour_is_never_proposed_as_normal(self):
         st = {"sweep": _entry("www-data", kind="outbound_sweep", set="outbound_sweepers"),

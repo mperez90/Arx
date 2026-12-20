@@ -510,6 +510,57 @@ def _net_offender(ip: str, now, cfg: dict | None, st: dict) -> str | None:
               d=_span_text(ttl))
 
 
+def _when_full(finding: dict, ip: str, cfg: dict | None, now) -> tuple[str, dict | None]:
+    """N1: el techo de bloqueos automáticos está lleno de prueba igual o más fuerte. El nuevo se agrega a su red, con
+    plazo corto, si es clara (en IPv6, varios /64 del mismo /48 ya bloqueados; en IPv4, varias direcciones de su /24) y
+    no hay dentro nada legítimo de este host; si no, espera vigilado. Nunca se suelta uno que ya está."""
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return tr("automatic blocks are at their ceiling with stronger evidence: this address is watched, not blocked "
+                  "yet"), None
+    prefix = 48 if a.version == 6 else 24
+    net = ipaddress.ip_network(f"{a}/{prefix}", strict=False)
+    for b in blocking._blocks_for_reading():   # su red ya está bloqueada: nada más que hacer
+        rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+        exp = _base._parse_dt(b.get("expires_at"))
+        if rv.get("tool") == "nft_net" and (exp is None or exp > now):
+            try:
+                if a in ipaddress.ip_network(str(rv.get("net"))):
+                    return tr("already covered by the block of its network {net}", net=str(rv.get("net"))), \
+                        {**rv, "existing": True}
+            except ValueError:
+                continue
+    members = []
+    for b in blocking._blocks_for_reading():
+        if not blocking._evictable(b):
+            continue
+        try:
+            m = ipaddress.ip_address(str((b.get("revert") or {}).get("ip")))
+        except ValueError:
+            continue
+        if m.version == a.version and m in net:
+            members.append(m)
+    groups = {ipaddress.ip_network(f"{m}/64", strict=False) for m in members} if a.version == 6 else set(members)
+    if a.is_global and len(groups) >= _base.NET_AGG_MIN - 1 and not _net_protected(str(net), cfg) \
+            and nft._nft_available() and nft._nft_setup_net():
+        f = {"kind": "auth_bruteforce", "sev": "high", "target": {"net": str(net), "ips": [str(m) for m in members[:16]]},
+             "fp_key": f"net_full|{net}",
+             "detail": tr("network {net}: blocked as a whole for a short time, the automatic blocks are at their "
+                          "ceiling ({n} of its addresses already in)", net=str(net), n=len(members))}
+        rv = {"tool": "nft_net", "net": str(net)}
+        with intents._write_ahead(f, rv, _base.DEFAULT_TTL_MIN) as w:
+            r = nft._nft_put_rv(rv, w.ttl_min)
+            if r.returncode == 0:
+                w.commit(now=now)
+        if r.returncode == 0:
+            _base.record({"kind": "net_blocked", "sev": "high", "detail": f["detail"], "net": str(net),
+                          "ttl_min": _base.DEFAULT_TTL_MIN})
+            return tr("covered by the block of its network {net} for a short time (the automatic blocks are at their "
+                      "ceiling)", net=str(net)), rv
+    return tr("automatic blocks are at their ceiling with stronger evidence: this address is watched, not blocked yet"), None
+
+
 def _span_text(minutes: int) -> str:
     if minutes >= 1440:
         return tr("{n} day(s)", n=minutes // 1440)
@@ -531,16 +582,22 @@ def _net_block(finding: dict, cfg: dict | None, now, ttl_min: int | None) -> tup
         return tier1._execute_tier1(finding, cfg, ttl_min=_base.DEFAULT_TTL_MIN)
     if policy.known_origin_rule(finding)[0] == "short":
         # A1: desde un origen por el que alguien entra de verdad, con cuentas ajenas o inexistentes: otra persona tras
-        # la misma IP. Bloqueo corto, sin escalera ni red, y se dice
+        # la misma IP. Bloqueo corto, sin escalera ni red, y se dice (N3: no si ya estaba bloqueada, quizá sin plazo)
         status, revert = tier1._execute_tier1(finding, cfg, ttl_min=_base.DEFAULT_TTL_MIN)
-        if revert:
+        if revert and not revert.get("existing"):
             status += tr(" · someone this server knows logs in from this address: blocked for a short time; if it is "
                          "yours:  arx unblock {ip}", ip=ip)
         return status, revert
     if (finding.get("target") or {}).get("slow") and ttl_min:
         ttl_min = max(int(ttl_min), slow_ttl(ip, now))   # B105: a quien prueba cada hora, 60 min no le hacen nada
-    if blocking.verified_origin(finding):
-        blocking.make_room(now)   # M2: el techo de bloqueos verificados activos
+    if finding.get("kind") == "auth_bruteforce" and blocking.verified_origin(finding) \
+            and not nft._already_blocked(ip, ttl_min):
+        # N1: lo automático por volumen y verificado es lo único que cuenta para el techo y se puede desalojar; lleva
+        # su fuerza. Con el techo lleno de prueba igual o más fuerte, se agrega a su red o espera
+        strength = blocking.proof_strength(finding)
+        if not blocking.make_room(now, strength):
+            return _when_full(finding, ip, cfg, now)
+        finding = {**finding, "evictable": strength}
     status, revert = tier1._execute_tier1(finding, cfg, ttl_min=ttl_min)
     if revert and ip and not revert.get("existing"):   # 07-#7: lo que ya estaba bloqueado no es reincidencia
         st = _strike(ip, now)

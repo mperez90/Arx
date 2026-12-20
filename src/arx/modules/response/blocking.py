@@ -66,26 +66,42 @@ def _blocks_for_reading() -> list[dict]:
     return memo
 
 
-def _verified_block(b: dict) -> bool:
-    """Un bloqueo /32 con caducidad de una fuerza bruta o una contraseña adivinada (lo que cuenta el techo M2)."""
+def _evictable(b: dict) -> bool:
+    """N1 (revisión acotada de la pista de respuesta): lo único que cuenta para el techo y se puede soltar antes de
+    tiempo es el bloqueo /32 que Arx puso solo por volumen, con prueba verificada (lo marca netmem._net_block con su
+    fuerza: `evict`). Nunca lo que decidió una persona, la IA o Tier 2, el origen de una intrusión, una contraseña
+    adivinada, una vacuna ni lo no verificado: no llevan la marca."""
     rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
-    return b.get("kind") in ("auth_bruteforce", "credential_guessed") and rv.get("tool") in ("nft_ip", "ufw_ip") \
-        and bool(b.get("expires_at")) and not b.get("origin_of") and not b.get("decision")
+    return isinstance(b.get("evict"), int) and rv.get("tool") in ("nft_ip", "ufw_ip") and bool(b.get("expires_at")) \
+        and not b.get("origin_of") and not b.get("decision")
 
 
-def make_room(now=None) -> dict | None:
-    """M2: con VERIFIED_ACTIVE_MAX bloqueos /32 verificados activos, se suelta el que antes iba a caducar (sigue habiendo
-    un techo de memoria y de elementos en el kernel; lo que vuelve, se vuelve a bloquear). Devuelve el soltado o None."""
+def proof_strength(finding: dict | None) -> int:
+    """Lo que pesa la prueba de una fuerza bruta automática: sus fallos y, más, los nombres de cuenta que no existen."""
+    t = (finding or {}).get("target") if isinstance((finding or {}).get("target"), dict) else {}
+    try:
+        fails = int(t.get("fails") or 0)
+    except (TypeError, ValueError):
+        fails = 0
+    return max(0, fails) + 3 * len(t.get("invalid_users") or [])
+
+
+def make_room(now=None, strength: int = 0) -> bool:
+    """M2/N1: ¿cabe un bloqueo automático más de esta fuerza? Por debajo del techo (VERIFIED_ACTIVE_MAX bloqueos
+    automáticos activos), sí. Con el techo lleno, se suelta el de prueba más débil (y de los igual de débiles, el que antes
+    caduca) solo si es más débil que el nuevo; si todos pesan lo mismo o más, no cabe (quien llama lo agrega a su red o
+    lo deja esperando): nunca se suelta uno que pese más."""
     seen = _blocks_for_reading()
-    if len(seen) < _base.VERIFIED_ACTIVE_MAX or \
-            sum(1 for b in seen if _verified_block(b)) < _base.VERIFIED_ACTIVE_MAX:
-        return None
+    if len(seen) < _base.VERIFIED_ACTIVE_MAX or sum(1 for b in seen if _evictable(b)) < _base.VERIFIED_ACTIVE_MAX:
+        return True
     with config.locked():
         blocks = _load_blocks()
-        cand = sorted((b for b in blocks if _verified_block(b)), key=lambda b: str(b.get("expires_at")))
+        cand = sorted((b for b in blocks if _evictable(b)), key=lambda b: (b["evict"], str(b.get("expires_at"))))
         if len(cand) < _base.VERIFIED_ACTIVE_MAX:
-            return None
-        gone = cand[:len(cand) - _base.VERIFIED_ACTIVE_MAX + 1]   # hasta dejar sitio a uno (de una vez si sobran)
+            return True
+        gone = [b for b in cand[:len(cand) - _base.VERIFIED_ACTIVE_MAX + 1] if b["evict"] < strength]
+        if len(gone) < len(cand) - _base.VERIFIED_ACTIVE_MAX + 1:
+            return False
         ids = {id(b) for b in gone}
         rest = [b for b in blocks if id(b) not in ids]
         _save_blocks(rest)
@@ -99,7 +115,7 @@ def make_room(now=None) -> dict | None:
         _base.record({"kind": "block_expired", "detail": tr("{n} more blocks released early to stay within {max}",
                                                             n=len(gone) - 20, max=_base.VERIFIED_ACTIVE_MAX),
                       "early": "room"})
-    return gone[0]
+    return True
 
 
 def _reverted_by_you(finding: dict) -> dict | None:
@@ -208,6 +224,9 @@ def _block_record_wall(finding: dict, revert: dict, ttl_min: int | None, now, de
             "revert": revert,
             **({"hold": True, "fp_key": finding.get("fp_key")} if policy._hold_worthy(finding, revert) else {}),
             **({"origin_of": finding["origin_of"]} if finding.get("origin_of") else {}),
+            # N1: de dónde viene: solo lo automático por volumen y verificado lleva su fuerza (y solo eso se desaloja)
+            **({"evict": int(finding["evictable"])} if isinstance(finding.get("evictable"), int)
+               and not isinstance(finding.get("evictable"), bool) else {}),
             # la causa viaja con el bloqueo: levantarlo no depende de que su hallazgo siga en findings.json (piloto B)
             **({"cause": {"set": finding["set"], "item": str(finding["item"])}}
                if finding.get("set") and finding.get("item") is not None else {}),

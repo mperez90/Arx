@@ -871,6 +871,148 @@ def _ruleset_generation() -> int | None:
         return None
 
 
+# ── M2: los sets de bloqueo de antes, sin techo de elementos, pasan a tenerlo ────────────────────────────────
+# nftables no cambia el `size` de un set que ya existe, y un set al que apuntan reglas no se puede borrar. En UNA
+# transacción (`nft -f`, todo o nada: no hay un instante sin bloqueos ni sin reglas): se quitan las reglas que lo
+# nombran, se borra el set, se crea con su techo y con todos sus elementos (con el tiempo que le quedaba a cada uno), y
+# las reglas vuelven a su sitio exacto de cada cadena. Si nft la rechaza, no cambia nada y se vuelve a intentar en el
+# siguiente montaje. Lo que un instante antes alguien metiera en el set y se quedara fuera lo repone el barrido
+# (restore_kernel_blocks, desde el registro).
+_BLOCK_SETS = {"block_ipv4": "ipv4_addr", "block_ipv6": "ipv6_addr"}
+MIGRATE_RETRY_S = 3600.0
+_migration = {"tried": float("-inf")}
+_MIGRATE_CHUNK = 500
+_DUR_RE = re.compile(r"(\d+)(ms|d|h|m|s)")
+
+
+def _set_body(listing: str, name: str) -> str | None:
+    m = re.search(rf"\bset {re.escape(name)} \{{(.*?)\n\s*\}}", listing or "", re.S)
+    return m.group(1) if m else None
+
+
+def _needs_size(listing: str) -> list[str]:
+    """Los sets de bloqueo que existen sin techo de elementos."""
+    return [n for n in _BLOCK_SETS if (body := _set_body(listing, n)) is not None and not re.search(r"\bsize \d+", body)]
+
+
+def _seconds(text: str | None) -> int | None:
+    """«1h2m3s500ms» → segundos (redondeando hacia arriba lo que no llega a un segundo)."""
+    if not text:
+        return None
+    ms = 0
+    for n, unit in _DUR_RE.findall(str(text)):
+        ms += int(n) * {"ms": 1, "s": 1000, "m": 60_000, "h": 3_600_000, "d": 86_400_000}[unit]
+    return -(-ms // 1000) if ms else None
+
+
+def _set_elements(name: str) -> list[tuple[str, int | None]] | None:
+    """(dirección, segundos que le quedan o None si no caduca) de cada elemento de un set de bloqueo. None si no se pudo
+    leer (entonces no se migra: nunca se recrea un set sin saber qué tenía)."""
+    try:
+        r = runcmd.run(["nft", "-j", "list", "set", "inet", "arx", name], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode == 0:
+        try:
+            data = json.loads(r.stdout)
+        except ValueError:
+            data = None
+        for item in (data.get("nftables") or []) if isinstance(data, dict) else []:
+            st = item.get("set") if isinstance(item, dict) else None
+            if isinstance(st, dict) and st.get("name") == name:
+                out = []
+                for e in st.get("elem") or []:
+                    if isinstance(e, str):
+                        out.append((e, None))
+                    elif isinstance(e, dict) and isinstance(e.get("elem"), dict):
+                        el = e["elem"]
+                        left = el.get("expires", el.get("timeout"))
+                        out.append((str(el.get("val")), int(left) if isinstance(left, (int, float)) else None))
+                    else:
+                        return None
+                return out
+    try:   # un nft sin JSON: el texto
+        r = runcmd.run(["nft", "list", "set", "inet", "arx", name], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if r.returncode != 0:
+        return None
+    m = re.search(r"elements = \{(.*?)\}", r.stdout or "", re.S)
+    out = []
+    for part in (m.group(1).split(",") if m else []):
+        words = part.split()
+        if not words:
+            continue
+        opts = dict(zip(words[1::2], words[2::2]))
+        left = _seconds(opts.get("expires")) or _seconds(opts.get("timeout"))
+        out.append((words[0], left))
+    return out
+
+
+def _rules_naming(listing: str, names) -> dict[str, list[tuple[int, str, bool]]]:
+    """Por cadena, todas sus reglas en orden como (handle, texto, ¿nombra alguno de estos sets?)."""
+    out: dict[str, list] = {}
+    for m in re.finditer(r"\bchain (\S+) \{(.*?)\n\s*\}", listing or "", re.S):
+        rules = []
+        for line in m.group(2).splitlines():
+            h = re.search(r"\s# handle (\d+)\s*$", line)
+            text = line[:h.start()].strip() if h else ""
+            if not h or not text or text.startswith(("type ", "policy ")):
+                continue
+            rules.append((int(h.group(1)), text, any(re.search(rf"@{re.escape(n)}\b", text) for n in names)))
+        out[m.group(1)] = rules
+    return out
+
+
+def migrate_block_sets(listing: str | None = None) -> bool | None:
+    """Recrea con techo (NFT_SET_SIZE) los sets de bloqueo que no lo tienen. True si se migró, False si nft lo rechazó
+    o no se pudo leer lo que había, None si no hacía falta."""
+    terse = _table_listing() if listing is None else listing
+    todo = _needs_size(terse or "")
+    if not todo:
+        return None
+    try:
+        full = runcmd.run(["nft", "-a", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True,
+                          timeout=30).stdout or ""
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    elements = {n: _set_elements(n) for n in todo}
+    if any(v is None for v in elements.values()):
+        return False
+    chains = _rules_naming(full, todo)
+    script: list[str] = []
+    readd: list[str] = []
+    for chain, rules in chains.items():
+        anchor, group = None, []
+        for handle, text, names in rules + [(None, "", False)]:   # el centinela cierra el último grupo
+            if names:
+                script.append(f"delete rule inet arx {chain} handle {handle}")
+                group.append(text)
+                continue
+            # las de este grupo vuelven tras `anchor` (o arriba del todo), en orden inverso: así quedan como estaban
+            for text_g in reversed(group):
+                readd.append(f"add rule inet arx {chain} position {anchor} {text_g}" if anchor is not None
+                             else f"insert rule inet arx {chain} {text_g}")
+            anchor, group = handle, []
+    for n in todo:
+        script.append(f"delete set inet arx {n}")
+        script.append(f"add set inet arx {n} {{ type {_BLOCK_SETS[n]}; flags timeout; size {_base.NFT_SET_SIZE}; }}")
+        items = [f"{addr} timeout {left}s" if left else addr for addr, left in elements[n] if left is None or left > 0]
+        for i in range(0, len(items), _MIGRATE_CHUNK):
+            script.append(f"add element inet arx {n} {{ {', '.join(items[i:i + _MIGRATE_CHUNK])} }}")
+    script += readd
+    try:
+        r = runcmd.run(["nft", "-f", "-"], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    from arx.modules import sweepcache
+    sweepcache.forget(("nft",))
+    if r.returncode != 0:
+        vitals.swallowed("response.migrate_block_sets", RuntimeError((r.stderr or "").strip()[:200]))
+        return False
+    return True
+
+
 def _nft_setup() -> bool:
     """Tabla/set/cadena de Arx en nftables, idempotente (ignora 'ya existe').
 
@@ -880,6 +1022,9 @@ def _nft_setup() -> bool:
     ruleset = _table_listing()
     if ruleset is None:
         return False
+    if _needs_size(ruleset) and time.monotonic() - _migration["tried"] >= MIGRATE_RETRY_S:
+        _migration["tried"] = time.monotonic()   # M2: los de una versión anterior, sin techo (si nft la rechaza, en una hora)
+        migrate_block_sets(ruleset)
     cmds = []
     if "table inet arx" not in ruleset:
         cmds.append(["nft", "add", "table", "inet", "arx"])

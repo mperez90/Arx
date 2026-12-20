@@ -537,11 +537,12 @@ def known_origin_rule(finding: dict, decided: bool = False) -> tuple[str | None,
     sensor de sshd con `volume`, desde el journal verificado) que viene de una dirección por la que alguien entra de
     verdad: el par `cuenta@IP` de la base sellada, o la cuenta que entró con llave desde ahí en las últimas 24 h.
 
-      · ("exempt", motivo): fuerza bruta contra esas mismas cuentas y ninguna inexistente (un script con una contraseña
-        vieja, alguien que se equivoca): se avisa y no se corta;
+      · ("exempt", motivo): pocos fallos, contra esas mismas cuentas y ninguna inexistente (un script con una
+        contraseña vieja, alguien que se equivoca): se avisa y no se corta; con muchos (N2), el bloqueo corto;
       · ("short", None): desde ahí, cuentas ajenas o inexistentes: es otra persona detrás de la misma IP (una CGNAT,
         una VPN): bloqueo /32 corto, sin escalera ni red, con el aviso de que es un origen conocido;
-      · ("tier2", motivo): una contraseña adivinada en la cuenta del par y con los fallos contra ella: decide una persona;
+      · ("tier2", motivo): una contraseña adivinada en la cuenta del par, con pocos fallos y contra ella: decide una
+        persona; con muchos, se bloquea (y la historia de la cuenta decide la intrusión);
       · (None, None): lo de siempre.
 
     Nunca para lo que decide una persona o la IA (`decided`, `by_operator`, `ai_block|`), el origen de una intrusión
@@ -563,16 +564,22 @@ def known_origin_rule(finding: dict, decided: bool = False) -> tuple[str | None,
         return None, None
     pairs, keyed = pairs - bad, keyed - bad
     tried = {str(u) for u in (t.get("users") or ([t["user"]] if t.get("user") else []))}
+    from arx.modules import sensors   # los umbrales del propio sensor (N2): por encima, no es un despiste
+    try:
+        fails = int(t.get("fails") or 0)
+    except (TypeError, ValueError):
+        fails = 0
     if kind == "credential_guessed":
         user = str(t.get("user") or "")
-        if user in pairs and tried <= {user}:
+        if user in pairs and tried <= {user} and fails <= sensors.GUESSED_AFTER + 1:
             return "tier2", tr("{user} logged in from a place the sealed baseline knows for it, after failing on that "
                                "same account: it may be its owner mistyping, or its password guessed", user=user)
         return None, None
     accounts = pairs | keyed
     if not accounts:
         return "short", None   # el crédito se perdió (cuenta contenida o en una historia): bloqueo corto
-    if tried and tried <= accounts and not t.get("invalid_users"):
+    few = fails < (sensors.SLOW_FAILS if t.get("slow") else _base.CLEAR_FAILS)   # N2: quien se equivoca no hace tantos
+    if tried and tried <= accounts and not t.get("invalid_users") and few:
         return "exempt", tr("someone this server knows logs in from that IP with these same accounts: usually a "
                             "stale password in a script or a mistyped one; alert, check that machine")
     return "short", None

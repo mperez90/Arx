@@ -9825,4 +9825,12 @@ ES = {
         "acciones sobre puertos nuevos",
     "{n} more blocks released early to stay within {max}":
         "{n} bloqueos más soltados antes de tiempo para no pasar de {max}",
+    "automatic blocks are at their ceiling with stronger evidence: this address is watched, not blocked yet":
+        "los bloqueos automáticos están en su techo con pruebas más fuertes: esta dirección queda vigilada, aún sin bloquear",
+    "network {net}: blocked as a whole for a short time, the automatic blocks are at their ceiling ({n} of its addresses already in)":
+        "red {net}: bloqueada entera por poco tiempo, los bloqueos automáticos están en su techo ({n} de sus direcciones ya dentro)",
+    "covered by the block of its network {net} for a short time (the automatic blocks are at their ceiling)":
+        "cubierta por el bloqueo de su red {net} por poco tiempo (los bloqueos automáticos están en su techo)",
+    "already covered by the block of its network {net}":
+        "ya cubierta por el bloqueo de su red {net}",
 }

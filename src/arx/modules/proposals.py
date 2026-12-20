@@ -155,7 +155,8 @@ def _item_path(e: dict) -> str | None:
 def _malware_place(path: str) -> bool:
     """¿Una ruta típica de malware? Las zonas que cualquiera escribe, un componente oculto, o un directorio que puede
     escribir alguien que no es root (M8): el de una cuenta (/home/bob/bin), una raíz web (/var/www/…/uploads de
-    www-data), el de un servicio, uno con escritura para un grupo que no es root o para todos sin el bit pegajoso."""
+    www-data), el de un servicio, uno con escritura para un grupo que no es root y tiene algún miembro que no es root,
+    o para todos sin el bit pegajoso."""
     if path.startswith(_MALWARE_PLACES):
         return True
     parts = [p for p in path.split("/") if p]
@@ -168,9 +169,27 @@ def _malware_place(path: str) -> bool:
             st = os.stat(cur)   # el directorio de verdad: un enlace (/bin → usr/bin) siempre dice 0777
         except OSError:
             return False
-        if st.st_uid != 0 or (st.st_mode & 0o020 and st.st_gid != 0) or (st.st_mode & 0o002 and not st.st_mode & 0o1000):
+        if st.st_uid != 0 or (st.st_mode & 0o020 and st.st_gid != 0 and _group_has_non_root(st.st_gid)) \
+                or (st.st_mode & 0o002 and not st.st_mode & 0o1000):
             return True
     return False
+
+
+def _group_has_non_root(gid: int) -> bool:
+    """¿Escribe alguien que no es root por ese grupo? Sus miembros en /etc/group y las cuentas que lo tienen como grupo
+    principal. En Debian, /usr/local es de root:staff con escritura de grupo; con staff vacío no la escribe nadie más
+    que root, y lo de /usr/local/bin vuelve a poder proponerse."""
+    import grp
+    import pwd
+    try:
+        if any(m != "root" for m in grp.getgrgid(gid).gr_mem):
+            return True
+    except KeyError:
+        return True   # un grupo que no existe: no se sabe quién escribe, se trata como escribible
+    try:
+        return any(p.pw_gid == gid and p.pw_uid != 0 for p in pwd.getpwall())
+    except OSError:
+        return True
 
 
 def _account_of(e: dict) -> str | None:
