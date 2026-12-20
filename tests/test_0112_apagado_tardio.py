@@ -710,6 +710,59 @@ class ADirectoryDeletedOrReplacedInPlace(_Places):
         self.assertFalse(self.k.restart_needed)            # p. ej. errors=remount-ro: no es una vista perdida
 
 
+class AViewFromBeforeTheMountCameBack(_Places):
+    """Un proceso que arrancó con su directorio desmontado (p. ej. devuelto tras una cancelación antes de que volviera
+    el montaje) tiene un espacio de montajes que no ve el montaje cuando vuelve: el sistema (PID 1) lo ve en su sistema
+    de ficheros de este arranque y él no. No es otro sistema de ficheros encima: no lo toma ni escribe en su lugar, y
+    vuelve a arrancar para verlo."""
+
+    def setUp(self):
+        super().setUp()
+        self.info = os.path.join(self.d, "mountinfo")
+        for p in (mock.patch.object(selfprotect, "HOST_MOUNTINFO", self.info),
+                  # su unidad de montaje, en marcha: para el sistema, montado
+                  mock.patch.object(sdbus, "show_many", lambda names, props, path=None:
+                                    {u: {"ActiveState": "active"} for u in names})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def host(self, dev):
+        major, minor = os.major(dev), os.minor(dev)
+        with open(self.info, "w") as f:
+            f.write("22 1 254:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw\n")
+            f.write(f"40 22 {major}:{minor} / {self.s.replace(' ', chr(92) + '040')} rw - ext4 /dev/loop1 rw\n")
+
+    def test_the_host_device_of_a_path(self):
+        dev = config.places_ref()[self.s]["dev"]
+        self.host(dev)
+        self.assertEqual(selfprotect.host_dev(self.s), dev)
+        self.assertEqual(selfprotect.host_dev(os.path.join(self.s, "x")), dev)
+        self.assertEqual(selfprotect.host_dev("/otra/ruta"), os.makedev(254, 1))
+        os.unlink(self.info)
+        self.assertIsNone(selfprotect.host_dev(self.s))
+
+    def test_it_is_not_taken_and_the_gate_starts_again_without_an_alert(self):
+        self.host(config.places_ref()[self.s]["dev"])         # PID 1: el sistema de ficheros de este arranque
+        self.away = True                                      # este proceso: otro (el disco raíz, de antes)
+        self.assertEqual(config.places_away(), [self.s])      # fuera: nada se escribe en su lugar
+        self.assertEqual(config.places_stale(), [self.s])
+        self.assertEqual(config.take_covered(), [])           # ni otro sistema de ficheros encima
+        config.disk_rest(True)
+        config.disk_rest(False)
+        self.assertTrue(config.disk_resting())
+        self.k._rest_back()
+        self.assertTrue(self.k.restart_needed)                # el gate vuelve a arrancar (gate.py: RESTART_EXIT)
+        self.assertEqual(self.events("self_state_view"), [])
+        self.assertEqual(self.events("self_place_covered"), [])
+
+    def test_with_another_filesystem_for_pid_1_too_it_is_covered(self):
+        self.host(os.makedev(7, 77))                           # PID 1 también ve otro: alguien montó algo encima
+        self.away = True
+        self.assertEqual(config.places_away(), [])
+        self.assertEqual(config.places_stale(), [])
+        self.assertEqual(config.take_covered(), [self.s])
+
+
 class TheGateAsksForTheMounts(_Places):
     def setUp(self):
         super().setUp()
@@ -1198,47 +1251,15 @@ class TheDirectoriesOfThisBoot(t._Clean):
         self.assertFalse([x for x in dns if x.startswith("After=") and ".mount" in x])
 
 
-class AMountStillToCome(t._Clean):
-    """Al arrancar el vigía (antes que la red), el montaje de su directorio puede estar aún por llegar (de red, o con
-    nofail): hasta que llega no escribe nada en su lugar, y entonces vuelve a arrancar para verlo."""
+class TheWatchWaitsForTheGatesDirectories(t._Clean):
+    """El vigía arranca antes que la red y que el gate (que va después de los montajes de los directorios de Arx, también
+    de uno de red): hasta que el gate publica los directorios de este arranque no escribe nada en su lugar; si no son
+    los que ve (un montaje que llegó después de que arrancara), vuelve a arrancar para verlos."""
 
-    def setUp(self):
-        super().setUp()
-        self.jobs = [("var-lib-arx.mount", "start"), ("network-online.target", "start")]
-        self.state = {"var-lib-arx.mount": "inactive"}
-        for p in (mock.patch.object(sdbus, "list_jobs", lambda path=None, ids=False: self.jobs),
-                  mock.patch.object(sdbus, "show_many", lambda names, props, path=None:
-                                    None if self.state is None else
-                                    {u: {"ActiveState": self.state.get(u, "inactive")} for u in names})):
-            p.start()
-            self.addCleanup(p.stop)
-
-    def test_the_pending_mounts_of_its_directories(self):
-        self.assertEqual(selfprotect.pending_mounts(["/var/lib/arx", "/var/log/arx"]), ["var-lib-arx.mount"])
-        self.jobs = [("var-log.mount", "start"), ("var-lib-arx.mount", "stop")]
-        self.assertEqual(selfprotect.pending_mounts(["/var/lib/arx", "/var/log/arx"]), ["var-log.mount"])
-        self.jobs = None
-        self.assertEqual(selfprotect.pending_mounts(["/var/lib/arx"]), [])
-
-    def test_settled_once_mounted_or_failed(self):
-        units = ["var-lib-arx.mount"]
-        self.assertFalse(selfprotect.mounts_settled(units))          # su arranque, aún en cola
-        self.jobs = []
-        self.state = {"var-lib-arx.mount": "activating"}
-        self.assertFalse(selfprotect.mounts_settled(units))
-        self.state = {"var-lib-arx.mount": "active"}
-        self.assertTrue(selfprotect.mounts_settled(units))
-        self.state = {"var-lib-arx.mount": "failed"}
-        self.assertTrue(selfprotect.mounts_settled(units))           # no llegará: el de ahora es el de este arranque
-        self.jobs = None
-        self.assertFalse(selfprotect.mounts_settled(units))          # sin poder saberlo, sigue esperando
-
-    def test_the_watch_rests_and_starts_again_when_it_arrives(self):
+    def run_watch(self, published, differ, steps_max=12, away=lambda: [], stale=lambda: []):
         from arx.modules import dnsearly
         clock = [100.0]
         seen = {"resting": [], "steps": 0}
-        settled = [False]
-        test = self
 
         class Watch:
             sock = None
@@ -1259,12 +1280,10 @@ class AMountStillToCome(t._Clean):
                 seen["resting"].append(config.disk_resting())
                 seen["steps"] += 1
                 clock[0] += dnsearly.PENDING_EVERY_S
-                if seen["steps"] == 3:
-                    settled[0] = True                         # el montaje llegó
-                if seen["steps"] > 10:
-                    test.fail("no volvió a arrancar")
 
             def new_code(self):
+                if seen["steps"] >= steps_max:
+                    return True                               # para terminar la prueba sin volver a arrancar por esto
                 return False
 
             def _drain_answers(self):
@@ -1281,6 +1300,7 @@ class AMountStillToCome(t._Clean):
                 pass
         self.addCleanup(config.disk_rest, False)
         self.addCleanup(config._rest.update, held=None)
+        out = []
         with mock.patch.object(dnsearly.sys, "platform", "linux"), \
                 mock.patch.object(dnsearly, "_preload", lambda: None), \
                 mock.patch.object(dnsearly, "Watch", Watch), \
@@ -1289,16 +1309,60 @@ class AMountStillToCome(t._Clean):
                 mock.patch.object(gate, "_seccomp_no_processes", lambda: True), \
                 mock.patch.object(gate, "_sd_notify", lambda msg: None), \
                 mock.patch.object(selfprotect, "StopPolicy", Policy), \
-                mock.patch.object(selfprotect, "service_places", lambda: None), \
+                mock.patch.object(selfprotect, "service_places", lambda: published(seen["steps"])), \
                 mock.patch.object(config, "enforce_rest", lambda roots=None: None), \
-                mock.patch.object(config, "places_away", lambda: []), \
+                mock.patch.object(config, "places_away", away), \
+                mock.patch.object(config, "places_stale", stale), \
+                mock.patch.object(config, "places_differ", lambda: differ), \
                 mock.patch.object(dnsearly, "_shutdown_pending", lambda: False), \
-                mock.patch.object(selfprotect, "pending_mounts", lambda paths: ["var-lib-arx.mount"]), \
-                mock.patch.object(selfprotect, "mounts_settled", lambda units: settled[0]), \
                 mock.patch.object(dnsearly.signal, "signal", lambda *a: None), \
-                mock.patch.object(dnsearly.time, "monotonic", lambda: clock[0]):
-            self.assertEqual(dnsearly.run_service({}), 0)     # vuelve a arrancar (Restart=always)
-        self.assertTrue(seen["resting"] and all(seen["resting"]))   # hasta entonces, nada en su lugar
+                mock.patch.object(dnsearly.time, "monotonic", lambda: clock[0]), \
+                mock.patch("builtins.print", lambda *a, **kw: out.append(" ".join(str(x) for x in a))):
+            got = dnsearly.run_service({})
+        return got, seen, out
+
+    def test_until_the_gate_publishes_nothing_is_written_and_a_late_mount_means_starting_again(self):
+        got, seen, out = self.run_watch(lambda steps: steps >= 3, ["/var/lib/arx"])
+        self.assertEqual(got, 0)                              # vuelve a arrancar (Restart=always), sin escribir antes
+        self.assertTrue(seen["resting"] and all(seen["resting"]))
+        self.assertTrue([x for x in out if "llegó después de que arrancara" in x])
+        self.assertLess(seen["steps"], 12)
+
+    def test_with_the_same_directories_it_writes_once_published(self):
+        got, seen, out = self.run_watch(lambda steps: steps >= 3, [])
+        self.assertEqual(got, 0)                              # por la prueba (código nuevo), no por los directorios
+        self.assertTrue(all(seen["resting"][:3]))             # hasta que el gate los publica, en reposo
+        self.assertFalse(any(seen["resting"][5:]))            # después, escribe
+        self.assertFalse([x for x in out if "llegó después de que arrancara" in x])
+
+    def test_started_while_its_directory_was_away_it_starts_again_when_it_is_back(self):
+        n = {"stale": 0}
+
+        def stale():
+            n["stale"] += 1
+            return ["/var/lib/arx"] if n["stale"] >= 2 else []   # el montaje volvió, y su vista es de antes
+        got, seen, out = self.run_watch(lambda steps: True, [], away=lambda: ["/var/lib/arx"], stale=stale)
+        self.assertEqual(got, 0)
+        self.assertTrue(seen["resting"] and all(seen["resting"]))
+        self.assertTrue([x for x in out if "llegó después de que arrancara" in x])
+        self.assertLess(seen["steps"], 12)
+
+    def test_a_directory_unmounted_while_it_runs_puts_the_disk_at_rest(self):
+        n = {"away": 0}
+
+        def away():
+            n["away"] += 1
+            return ["/var/lib/arx"] if n["away"] >= 2 else []
+        got, seen, out = self.run_watch(lambda steps: True, [], steps_max=8, away=away)
+        self.assertFalse(seen["resting"][0])
+        self.assertTrue(seen["resting"][-1])
+
+    def test_without_a_gate_it_waits_a_while_and_takes_its_own(self):
+        from arx.modules import dnsearly
+        n = int(dnsearly.GATE_WAIT_S / dnsearly.PENDING_EVERY_S) + 6
+        got, seen, out = self.run_watch(lambda steps: False, [], steps_max=n)
+        self.assertTrue(all(seen["resting"][:n - 8]))
+        self.assertFalse(seen["resting"][-1])
 
 
 class NothingStartsSysinitAgain(t._Clean):

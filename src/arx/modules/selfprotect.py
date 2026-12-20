@@ -2062,6 +2062,12 @@ class Keeper:
             return
         if now - self.view_lost_since < VIEW_LOST_S or self.restart_needed:
             return
+        self._restart_for_view(str(d))
+
+    def _restart_for_view(self, path: str, said: bool = True) -> None:
+        """Volver a arrancar con un espacio de montajes nuevo (systemd lo hace con lo de ahora), como mucho una vez cada
+        VIEW_RESTART_S. `said`: con su aviso (el directorio se borró y se volvió a crear); sin él, un montaje que volvió
+        después de que arrancara, que no es nada que avisar."""
         rd = config.run_dir()
         stamp = os.path.join(str(rd) if rd is not None else SOCK_DIR, "gate-view-restart")
         try:
@@ -2074,9 +2080,13 @@ class Keeper:
             os.makedirs(os.path.dirname(stamp), mode=0o700, exist_ok=True)
             with open(stamp, "w", encoding="ascii") as f:
                 f.write(str(int(time.time())))
-        self._event("self_state_view", path=str(d))
-        print("  ⚠ " + tr("Arx's gate: {path} was deleted and created again while it ran; it starts again to write in "
-                         "it", path=str(d)), flush=True)
+        if said:
+            self._event("self_state_view", path=path)
+            print("  ⚠ " + tr("Arx's gate: {path} was deleted and created again while it ran; it starts again to write "
+                             "in it", path=path), flush=True)
+        else:
+            print(tr("Arx's gate: {path} was mounted again after it started; it starts again to see it", path=path),
+                  flush=True)
         self.restart_needed = True
 
     def _rest_back(self) -> None:
@@ -2088,6 +2098,9 @@ class Keeper:
         covered = config.take_covered()
         if covered:
             self._event("self_place_covered", paths=covered)
+        stale = config.places_stale()
+        if stale and not self.restart_needed:
+            self._restart_for_view(stale[0], said=False)
         held = config.rest_held()
         now = time.monotonic()
         if held is None:
@@ -4720,35 +4733,6 @@ def active_mounts(paths: list[str]) -> list[str]:
     return out
 
 
-def pending_mounts(paths: list[str]) -> list[str]:
-    """De las unidades de montaje que cubren esas rutas, las que aún tienen su arranque pendiente (en el arranque del
-    sistema: un montaje de red, que espera a la red, o uno con nofail, que no va antes de local-fs.target). Sin poder
-    leer los trabajos, ninguna."""
-    from arx import sdbus
-    jobs = sdbus.list_jobs()
-    if not jobs:
-        return []
-    starting = {u for u, kind in jobs if kind == "start"}
-    out = []
-    for place in paths:
-        out += [u for u in mount_units_for(place) if u in starting and u not in out]
-    return out
-
-
-def mounts_settled(units: list[str]) -> bool:
-    """¿Ya no queda ningún arranque pendiente de esas unidades (montadas, o su montaje falló)? Sin poder saberlo, no."""
-    from arx import sdbus
-    if not units:
-        return True
-    jobs = sdbus.list_jobs()
-    if jobs is None:
-        return False
-    if any(u in units and kind == "start" for u, kind in jobs):
-        return False
-    got = sdbus.show_many(tuple(units), ("ActiveState",))
-    return got is not None and all((got.get(u) or {}).get("ActiveState") != "activating" for u in units)
-
-
 def local_fs_ready() -> bool:
     """¿Puede arrancarse algo con «replace» sin arrastrar un local-fs.target que falle? En marcha, o con todo lo que
     requiere (sus montajes) en marcha. Sin poder saberlo, no."""
@@ -4839,14 +4823,15 @@ def wait_places(wait_s: float = PLACES_WAIT_S, sleep=time.sleep) -> bool:
     return True
 
 
-def service_places() -> None:
+def service_places() -> bool:
     """El guardián y el vigía, al arrancar: los directorios de este arranque, los que dejó el gate en /run (o, sin gate,
-    o si son de otro arranque, los de ahora)."""
+    o si son de otro arranque, los de ahora). True si son los del gate."""
     from arx import sdbus
     soft = sdbus.manager_property("SoftRebootsCount")
     doc = config.published_doc(soft if isinstance(soft, int) and not isinstance(soft, bool) else None)
     config.remember_places(*((doc["places"], doc["mounts"]) if doc else (None, None)))
     config.set_places_judge(judge_places)
+    return doc is not None
 
 
 def judge_places(paths: list[str]) -> tuple[list[str], list[str]]:
@@ -4856,18 +4841,54 @@ def judge_places(paths: list[str]) -> tuple[list[str], list[str]]:
     encima (alguien montó algo, o un montaje que llegó tarde), y eso no es un reposo."""
     from arx import sdbus
     recorded = config.places_mounts()
-    away, covered = [], []
+    ref = config.places_ref()
+    away, covered, stale = [], [], []
     for path in paths:
         units = [u for u in mount_units_for(path) if u in recorded]
-        if not units:
-            covered.append(path)
-            continue
-        got = sdbus.show_many(tuple(units), ("ActiveState",))
+        got = sdbus.show_many(tuple(units), ("ActiveState",)) if units else {}
         if got is None or any((got.get(u) or {}).get("ActiveState") != "active" for u in units):
             away.append(path)
+            continue
+        want = ref.get(path)
+        if isinstance(want, dict) and want.get("dev") is not None and host_dev(path) == want.get("dev"):
+            # el sistema lo ve en su sistema de ficheros de este arranque: es la vista de este proceso la que es de
+            # antes (arrancó con el directorio desmontado; su espacio de montajes no ve el montaje que volvió)
+            away.append(path)
+            stale.append(path)
         else:
             covered.append(path)
+    if stale:
+        config.mark_stale(stale)
     return away, covered
+
+
+_MOUNTINFO_ESC = re.compile(r"\\([0-7]{3})")
+HOST_MOUNTINFO = "/proc/1/mountinfo"
+
+
+def host_dev(path: str) -> int | None:
+    """El dispositivo del montaje que cubre `path` tal como lo ve PID 1 (/proc/1/mountinfo): el de ahora en el sistema,
+    aunque el espacio de montajes de este proceso sea de antes. None si no se puede leer."""
+    try:
+        with open(HOST_MOUNTINFO, encoding="utf-8", errors="replace") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return None
+    p = os.path.normpath("/" + str(path).lstrip("/"))
+    best, dev = -1, None
+    for line in lines:
+        parts = line.split()
+        if len(parts) < 5:
+            continue
+        mp = _MOUNTINFO_ESC.sub(lambda m: chr(int(m.group(1), 8)), parts[4])
+        if not (p == mp or mp == "/" or p.startswith(mp.rstrip("/") + "/")) or len(mp) < best:
+            continue
+        major, _, minor = parts[2].partition(":")
+        try:
+            dev, best = os.makedev(int(major), int(minor)), len(mp)
+        except ValueError:
+            continue
+    return dev
 
 
 def stuck_key(mono: float | None = None) -> str:

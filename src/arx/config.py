@@ -580,7 +580,23 @@ def remember_places(ref: dict | None = None, mounts: list | None = None) -> dict
     _places["ref"] = {k: dict(v) if isinstance(v, dict) else v for k, v in ref.items()} if ref else \
         {p: _fs_id(p) for p in place_paths()}
     _places["mounts"] = [str(u) for u in (mounts or [])]
+    _places["stale"] = []
     return dict(_places["ref"])
+
+
+def places_ref() -> dict:
+    """Los directorios recordados y su identidad (ver remember_places)."""
+    return dict(_places["ref"] or {})
+
+
+def mark_stale(paths: list[str]) -> None:
+    """Directorios que el sistema (PID 1) ve en su sistema de ficheros recordado y este proceso no: su espacio de
+    montajes es de antes de que volvieran a montarse. Hasta que vuelva a arrancar, fuera."""
+    _places["stale"] = sorted(set(_places.get("stale") or []) | {str(p) for p in paths})
+
+
+def places_stale() -> list[str]:
+    return list(_places.get("stale") or [])
 
 
 def places_mounts() -> list[str]:
@@ -588,7 +604,7 @@ def places_mounts() -> list[str]:
 
 
 def forget_places() -> None:
-    _places.update(ref=None, mounts=[], judge=None, covered=[])
+    _places.update(ref=None, mounts=[], judge=None, covered=[], stale=[])
 
 
 def set_places_judge(judge) -> None:
@@ -626,6 +642,12 @@ def _judged(raw: list[str]) -> list[str]:
             if path not in _places["covered"]:
                 _places["covered"].append(path)
     return [p for p in raw if p in away]
+
+
+def places_differ() -> list[str]:
+    """De los directorios recordados, los que este proceso no ve en el sistema de ficheros recordado (sin juzgar por
+    qué: ver places_away)."""
+    return _raw_away()
 
 
 def places_known() -> bool:

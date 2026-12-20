@@ -672,6 +672,27 @@ def _shutdown_over(wait) -> bool:
         return False
 
 
+GATE_WAIT_S = 300.0   # al arrancar sin los directorios que publica el gate: lo más que se esperan
+
+
+def _away_now() -> bool:
+    try:
+        return bool(config.places_away())
+    except Exception as _err:  # noqa: BLE001 - sin poder saberlo, como está
+        vitals.swallowed("dnsearly._away_now", _err)
+        return False
+
+
+def _quietly_places() -> bool:
+    """¿Ya publicó el gate los directorios de este arranque? (los toma: selfprotect.service_places)"""
+    from arx.modules import selfprotect
+    try:
+        return selfprotect.service_places()
+    except Exception as _err:  # noqa: BLE001 - sin poder saberlo, aún no
+        vitals.swallowed("dnsearly._quietly_places", _err)
+        return False
+
+
 def run_service(cfg: dict | None = None) -> int:
     """`arx service dns-watch` (lo lanza arx-dnsearly.service)."""
     if not sys.platform.startswith("linux"):
@@ -689,21 +710,18 @@ def run_service(cfg: dict | None = None) -> int:
     # 0.1.2 · apagado: arrancado con un apagado sin terminar (lo arranca el gate cuando lleva más de 5 min): escucha sin
     # escribir su estado en el disco, que se va a desmontar; si el apagado se cancela, vuelve a guardarlo
     # (y si sus directorios no son los de este arranque, tampoco: se desmontaron y no han vuelto; los que dejó el gate)
+    # sus directorios son los que publica el gate (arranca después de sus montajes, también de uno de red): hasta que
+    # los publica, nada se escribe en su lugar
+    awaiting = False
     try:
-        selfprotect.service_places()
+        awaiting = not selfprotect.service_places()
         config.enforce_rest()            # con el disco en reposo, nada escribe en sus directorios por ningún camino
     except Exception as _err:  # noqa: BLE001 - sin poder saberlo, los de ahora
         vitals.swallowed("dnsearly.run_service.places", _err)
+    since = time.monotonic()
     pending = _shutdown_pending()
     pending_wait = selfprotect.ShutdownWait()
-    # los montajes de sus directorios que aún están por llegar (de red, o con nofail): hasta que lleguen, nada se
-    # escribe en su lugar
-    try:
-        arriving = selfprotect.pending_mounts(config.place_paths())
-    except Exception as _err:  # noqa: BLE001 - sin poder saberlo, ninguno
-        vitals.swallowed("dnsearly.run_service.arriving", _err)
-        arriving = []
-    resting = pending or bool(arriving) or bool(config.places_away())
+    resting = pending or awaiting or bool(config.places_away())
     if resting:
         config.disk_rest(True)
     last_pending = time.monotonic()
@@ -727,6 +745,8 @@ def run_service(cfg: dict | None = None) -> int:
         try:
             w._drain_answers()
             w.close()
+            if config.places_away():     # en un apagado, su directorio pudo desmontarse ya: nada en su lugar
+                config.disk_rest(True)
             w.persist(force=True)
         except Exception as _err:  # noqa: BLE001 - salir no depende de poder guardar
             vitals.swallowed("dnsearly.run_service.leaving", _err)
@@ -747,18 +767,33 @@ def run_service(cfg: dict | None = None) -> int:
         while True:
             with stepping:
                 w.step()
+            if not resting and time.monotonic() - last_pending >= PENDING_EVERY_S:
+                last_pending = time.monotonic()
+                if _away_now():                  # un directorio desmontado con el vigía en marcha: el disco, en reposo
+                    resting = True
+                    config.disk_rest(True)
             if resting and time.monotonic() - last_pending >= PENDING_EVERY_S:
                 last_pending = time.monotonic()
                 if pending and _shutdown_over(pending_wait):
                     pending = False
-                if arriving and not pending and selfprotect.mounts_settled(arriving):
-                    # su espacio de montajes se fijó al arrancar: uno nuevo, con el montaje que llegó
-                    print(tr("DNS watch: the mount of its directory arrived ({units}); starting again to see it",
-                             units=" ".join(arriving)), flush=True)
-                    return 0
-                if not pending and not arriving:   # con los directorios de este arranque (config.places_away)
+                if awaiting and not pending:
+                    if _quietly_places():
+                        awaiting = False
+                        if config.places_differ():
+                            # su espacio de montajes se fijó al arrancar, antes de un montaje: uno nuevo, para verlo
+                            print(tr("DNS watch: the mount of its directory arrived after it started; starting again "
+                                     "to see it"), flush=True)
+                            return 0
+                    elif time.monotonic() - since >= GATE_WAIT_S:
+                        awaiting = False         # sin gate que los publique: los de ahora
+                if not pending and not awaiting:   # con los directorios de este arranque (config.places_away)
                     config.disk_rest(False)
                     resting = config.disk_resting()
+                    if resting and config.places_stale():
+                        # arrancó con su directorio desmontado: su espacio de montajes no ve el montaje que volvió
+                        print(tr("DNS watch: the mount of its directory arrived after it started; starting again "
+                                 "to see it"), flush=True)
+                        return 0
                     if resting and (config.rest_held() or 0) >= selfprotect.REMOUNT_WAIT_S:
                         # su espacio de montajes se fijó al arrancar: uno nuevo, para ver el montaje cuando vuelva
                         print(tr("DNS watch: its directory is not mounted yet; starting again to see it when it is "
@@ -977,8 +1012,9 @@ Before=network-pre.target cloud-init-local.service arx.service shutdown.target
 Wants=network-pre.target
 Conflicts=shutdown.target
 # Not ordered after the mounts of its state directory: one that waits for the network (a network mount) would make a
-# cycle with network-pre.target. If one is still to come when it starts, it listens and keeps what it would write in
-# memory and in /run; once it is mounted, it starts again to see it.
+# cycle with network-pre.target. Its directories are the ones the gate publishes once it starts (after those mounts):
+# until then it listens and keeps what it would write in memory; if the gate's are not the ones it sees (a mount that
+# arrived after it started), it starts again to see them.
 StartLimitIntervalSec=300
 StartLimitBurst=30
 

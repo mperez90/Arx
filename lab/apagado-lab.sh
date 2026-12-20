@@ -700,7 +700,8 @@ latecancel() {   # $1: d9 | d10 | d10n | d11 | d12; $2: hasta qué destino se es
 count() { n=\$(grep -c "\$1" /var/lib/arx/gate_events.jsonl 2>/dev/null); echo "\${n:-0}"; }   # una sola cifra, también 0
 denied() { count '"self_denied"'; }
 rootside() { mkdir -p /mnt/arxlab-root && mount --bind / /mnt/arxlab-root && \
-  { find /mnt/arxlab-root/var/lib/arx -newer /var/lib/arxlab-$1.start | wc -l; umount /mnt/arxlab-root; }; }
+  { find /mnt/arxlab-root/var/lib/arx -newer /var/lib/arxlab-$1.start -printf '%TT %p\\n' >> /var/lib/arxlab-$1.root; \
+    find /mnt/arxlab-root/var/lib/arx -newer /var/lib/arxlab-$1.start | wc -l; umount /mnt/arxlab-root; }; }
 mounted() { mountpoint -q /var/lib/arx && echo montado || echo desmontado; }
 P=\$(systemctl show -p MainPID --value arx); G=\$(systemctl show -p MainPID --value arx-gate); C0=\$(denied)
 T0=\$(date +%s)
@@ -724,7 +725,7 @@ $post
   ${extra:-:}; } > $f
 sync
 SH
-  vsh "chmod 755 /var/lib/arxlab-$1.sh; rm -f $f; \
+  vsh "chmod 755 /var/lib/arxlab-$1.sh; rm -f $f /var/lib/arxlab-$1.root; \
     systemd-run --unit=arxlab-$1 -p DefaultDependencies=no --collect /bin/sh /var/lib/arxlab-$1.sh" >/dev/null 2>&1
   sleep $(( $3 + 170 + ${4:-0} ))
   limactl stop -f "$VM" >/dev/null 2>&1
@@ -732,6 +733,7 @@ SH
   limactl start "$VM" >/dev/null 2>&1
   within 180 running || true
   LATE9=$(vsh "cat $f 2>/dev/null" | tr '\n' ' ')
+  vsh "sort -u /var/lib/arxlab-$1.root 2>/dev/null | grep -v ' /mnt/arxlab-root/var/lib/arx\$' | head -8" | sed 's/^/    en el disco raíz: /'
   vsh "rm -f /etc/systemd/system/final.target.wants/arxlab-final.service; systemctl daemon-reload" || true
 }
 # lo que deja cada caso: destino y montaje al cancelar; pid del guardián antes; arx, su pid, el vigía; el gate antes y
@@ -760,10 +762,10 @@ limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1; within 
 check "D10n: /var/lib/arx, montaje de red (quiere network-online.target)" \
   vsh "systemctl show -p Wants var-lib-arx.mount | grep -q network-online.target"
 check "D10n: al arrancar, montado, sin ciclos de orden y con el gate, el vigía y el guardián en marcha" \
-  vsh "mountpoint -q /var/lib/arx && ! journalctl -b --no-pager -q | grep -qi 'ordering cycle' && \
+  vsh "mountpoint -q /var/lib/arx && ! journalctl -b _PID=1 --no-pager -q | grep -qi 'ordering cycle' && \
        systemctl is-active -q arx-gate arx-dnsearly arx"
-check "D10n: el vigía, que arranca antes que la red, espera al montaje y vuelve a arrancar para verlo" \
-  within 60 vsh "journalctl -b -u arx-dnsearly --no-pager -q | grep -q 'the mount of its directory arrived'"
+check "D10n: el vigía, que arranca antes que la red, espera a los directorios del gate y vuelve a arrancar para verlos" \
+  within 60 vsh "journalctl -b -u arx-dnsearly --no-pager -q | grep -q 'the mount of its directory arrived after it started'"
 check "D10n: y nadie lo toma por otro sistema de ficheros montado encima" \
   vsh "! grep self_place_covered /var/lib/arx/gate_events.jsonl | grep -q /var/lib/arx"
 latecancel d10n umount.target 90
