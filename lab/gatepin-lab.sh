@@ -41,6 +41,9 @@ PY
     || { echo "✗ no se construyó el paquete"; exit 1; }
 RC=0
 if [ "${ARX_GATEPIN_ONLY_HOLD:-0}" = 1 ]; then ARX_GATEPIN_ONLY_RC3=1; fi
+if [ "${ARX_GATEPIN_ONLY_ORPHAN:-0}" = 1 ]; then   # solo la pasada del huérfano
+    ARX_GATEPIN_ONLY_RC3=1; ARX_GATEPIN_ONLY_HOLD=1; ARX_GATEPIN_HOLD=0; ARX_GATEPIN_STALL=0
+fi
 if [ "${ARX_GATEPIN_ONLY_RC3:-0}" != 1 ]; then
     fresh; limactl shell "$VM" sudo env GRACE=1 timeout 3600 bash /var/tmp/gp/run.sh /var/tmp/gp/arx_0.1.1.1_all.deb \
         "/var/tmp/gp/arx_${TO}_all.deb" v0.1.1.1 remove || RC=1
@@ -86,6 +89,12 @@ SH
     # negara, systemd-shutdown esperaría su plazo (90 s) antes de seguir
     if [ "$((T1 - T0))" -lt 80 ]; then echo "  ✓ M4/N3: un apagado de verdad con el relevo vivo (y su bucle colgado) no se queda esperando"
     else echo "  ✗ M4: el apagado tardó $((T1 - T0)) s"; RC=1; fi
+    vb "bash /var/tmp/gp/run.sh --clean" >/dev/null 2>&1
+fi
+# lab14: el conjunto huérfano tras purgar con un relevo colgado (run.sh … orphan), sin reiniciar entre medias
+if [ "${ARX_GATEPIN_ORPHAN:-1}" = 1 ] && [ -n "${ARX_GATEPIN_RC3:-}" ]; then
+    fresh; limactl shell "$VM" sudo timeout 3600 bash /var/tmp/gp/run.sh /var/tmp/gp/arx_0.1.2rc3_all.deb \
+        "/var/tmp/gp/arx_${TO}_all.deb" "0.1.2rc3 (huérfano)" orphan || RC=1
     vb "bash /var/tmp/gp/run.sh --clean" >/dev/null 2>&1
 fi
 # revisión gatepin N3: el vigía del relevo (run.sh … stall)

@@ -63,19 +63,22 @@ runs() { [ "$(svc_exec)" = 0 ]; }
 if [ "$1" = "--clean" ]; then clean_slate; exit 0; fi
 echo "── $TAG → $(dpkg-deb -f "$NEW" Version) (final: $FINAL)"
 clean_slate
-DEBIAN_FRONTEND=noninteractive dpkg -i "$OLD" >/tmp/gp-old.log 2>&1 || { fail "no se instaló $TAG"; tail -3 /tmp/gp-old.log; exit 1; }
-( umask 077; printf '{"lang": "en", "admin_name": "%s", "admin_key": "%s", "baseline_days": 1, "tier": "core", "min_sev": "high", "ip_response": "block", "require_key": false}\n' \
-    "$ACCT" "$KEY" > /root/answers.json )
-arx setup --answers /root/answers.json >/dev/null 2>&1; rm -f /root/answers.json /root/lab-totp-$ACCT
-bash "$DIR/acct.sh" status >/dev/null 2>&1   # guarda el secreto de la cuenta antes de que el gate se lo quede
-arx recon >/dev/null 2>&1; arx learn >/dev/null 2>&1; arx learn >/dev/null 2>&1; arx learn --seal >/dev/null 2>&1
-arx service install --enforce >/dev/null 2>&1
-svc_up
-acct gate on; sleep 3
-acct gate backend bpf-lsm
-acct gate prevent --force
-arx protect on >/dev/null 2>&1 || acct protect on
-sleep 20
+setup_arx() {   # $1 = paquete: instalado desde cero, con la cuenta del lab, guardia --enforce, gate y autoprotección
+    DEBIAN_FRONTEND=noninteractive dpkg -i "$1" >/tmp/gp-old.log 2>&1 || { fail "no se instaló $1"; tail -3 /tmp/gp-old.log; exit 1; }
+    ( umask 077; printf '{"lang": "en", "admin_name": "%s", "admin_key": "%s", "baseline_days": 1, "tier": "core", "min_sev": "high", "ip_response": "block", "require_key": false}\n' \
+        "$ACCT" "$KEY" > /root/answers.json )
+    arx setup --answers /root/answers.json >/dev/null 2>&1; rm -f /root/answers.json /root/lab-totp-$ACCT
+    bash "$DIR/acct.sh" status >/dev/null 2>&1   # guarda el secreto de la cuenta antes de que el gate se lo quede
+    arx recon >/dev/null 2>&1; arx learn >/dev/null 2>&1; arx learn >/dev/null 2>&1; arx learn --seal >/dev/null 2>&1
+    arx service install --enforce >/dev/null 2>&1
+    svc_up
+    acct gate on; sleep 3
+    acct gate backend bpf-lsm
+    acct gate prevent --force
+    arx protect on >/dev/null 2>&1 || acct protect on
+    sleep 20
+}
+setup_arx "$OLD"
 echo "  antes: $(dpkg-query -W -f '${Version}' arx) · gate $(systemctl is-active arx-gate) · $(arx gate status 2>/dev/null | grep -m1 -i -E 'kernel|backend' | sed 's/^ *//')"
 check "con $TAG, el servicio no ejecuta desde /dev/shm" denied
 
@@ -85,6 +88,75 @@ sleep 5
 check "dpkg -i del paquete nuevo (rc=$RC)" [ "$RC" = 0 ]
 check "el gate nuevo fijó su backend en el conjunto ($(ls -d /sys/fs/bpf/arx-sec-* 2>/dev/null | tr '\n' ' '))" [ "$(pins)" -ge 1 ]
 check "y el servicio sigue sin ejecutar desde /dev/shm" denied
+
+if [ "$FINAL" = orphan ]; then
+    # lab14 (huérfano): sin reiniciar entre medias, un relevo colgado que su vigía saca (queda en «who», el conjunto
+    # ocupado por un muerto), Arx purgado con permiso, un fichero nuevo que reutiliza el inodo de los secretos (se abre
+    # y se escribe), y el Arx reinstalado no espera aquel conjunto: lo dice y guarda sus secretos en uno nuevo
+    rm -rf /var/tmp/gp/arx-lib; cp -r /usr/lib/arx /var/tmp/gp/arx-lib   # bpflsm para mirar después de purgar
+    arx protect lock >/dev/null 2>&1; sleep 3
+    mkdir -p /etc/systemd/system/arx-gate.service.d
+    printf '[Service]\nExecStart=\nExecStart=/bin/false\nRestart=no\n' > /etc/systemd/system/arx-gate.service.d/zz-lab-broken.conf
+    systemctl daemon-reload
+    DEBIAN_FRONTEND=noninteractive timeout 400 dpkg -i "$NEW" >/tmp/gp-or.log 2>&1; RC=$?
+    sleep 25
+    phase() { python3 -c "import json; print(json.load(open('/run/arx/gate-relay.json')).get('phase'))" 2>/dev/null; }
+    check "huérfano: reinstalar (rc=$RC) sin gate nuevo: el relevo sujeta ($(phase))" [ "$(phase)" = holding ]
+    check "huérfano: el permiso de retirada lo da el relevo (sin gate)" acct authorize-upgrade --remove
+    OLDINO=$(stat -c %i /var/lib/arx/gate-totp.json 2>/dev/null)
+    RS=$(python3 -c "import json; s = json.load(open('/run/arx/gate-relay.json')); print(s['set'], s['pid'], s['start'])")
+    touch /run/arxlab-relay-stall                       # el bucle del relevo se cuelga (build del lab)
+    rm -f /etc/systemd/system/arx-gate.service.d/zz-lab-broken.conf; systemctl daemon-reload
+    DEBIAN_FRONTEND=noninteractive timeout 400 apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/tmp/gp-or-purge.log 2>&1; RC=$?
+    check "huérfano: purgar Arx con el permiso (rc=$RC)" [ "$RC" = 0 ]
+    for _ in $(seq 100); do systemctl is-active -q arx-gate-relay || break; sleep 2; done
+    check "huérfano: el vigía saca al relevo colgado ($(systemctl is-active arx-gate-relay 2>/dev/null))" \
+        bash -c '! systemctl is-active -q arx-gate-relay'
+    check "huérfano: su conjunto queda ocupado por el relevo muerto (${RS%% *})" python3 -c "import os, sys
+sys.path.insert(0, '/var/tmp/gp/arx-lib/arx.pyz')
+from arx.modules import bpflsm as b
+path, pid, start = '$RS'.split()
+fd = b.obj_get(os.path.join(path, 'who'), b.BPF_F_RDONLY)
+b._elem(b.BPF_MAP_LOOKUP_ELEM, fd, b.who_key(int(pid), b.ROLE_RELAY, int(start)), bytes(4))"
+    # un fichero nuevo que reutiliza el inodo del fichero de secretos (mismo sistema de ficheros, mismo directorio)
+    REUSE=$(python3 - "$OLDINO" <<'PY'
+import os, sys
+want, d = int(sys.argv[1] or 0), "/var/lib/arx"
+os.makedirs(d, exist_ok=True)
+made, hit = [], None
+for n in range(20000):
+    p = os.path.join(d, f"reuse-{n}")
+    with open(p, "w") as f:
+        f.write("")
+    if os.stat(p).st_ino == want:
+        hit = p
+        break
+    made.append(p)
+for p in made:
+    os.unlink(p)
+print(hit or "")
+PY
+)
+    check "huérfano: un fichero nuevo reutiliza el inodo de los secretos ($OLDINO: ${REUSE:-ninguno})" [ -n "$REUSE" ]
+    check "huérfano: y se abre y se escribe con normalidad" bash -c "echo hola > '$REUSE' && grep -q hola '$REUSE'"
+    rm -rf /var/lib/arx
+    # reinstalar: el gate no espera el conjunto huérfano
+    rm -f /run/arxlab-relay-stall
+    T5=$(date '+%Y-%m-%d %H:%M:%S')
+    setup_arx "$NEW"
+    said=$(journalctl -u arx-gate --since "$T5" --no-pager 2>/dev/null | grep -c -E "a set left by a previous Arx|un conjunto que dejó un Arx anterior")
+    check "huérfano: el gate reinstalado lo dice ($said)" [ "${said:-0}" -ge 1 ]
+    NOWSET=$(python3 -c "import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz')
+from arx.modules import selfprotect as s
+print((s.ask_gate({'op': 'status'}) or {}).get('secrets_set') or '')" 2>/dev/null)
+    check "huérfano: y guarda sus secretos en un conjunto nuevo ($NOWSET, no ${RS%% *})" \
+        bash -c "[ -n '$NOWSET' ] && [ '$NOWSET' != '${RS%% *}' ]"
+    check "huérfano: con su backend fijado ahí" bash -c "[ -e '$NOWSET/g_link' ]"
+    check "huérfano: y la cuenta comprueba su código con él" acct protect unlock
+    echo "RESULTADO $TAG: $OK bien, $BAD mal"
+    [ "$BAD" = 0 ]
+    exit $?
+fi
 echo "  revisión G1/G2 (mapas del gate y «ids»):"
 check "lo de los mapas del gate y «ids»" python3 "$DIR/rdonly_check.py"
 check "desde el enlace, lo negado no se da a quien no está registrado (gate vivo)" python3 "$DIR/denied_chain.py"
