@@ -6,6 +6,7 @@ import os
 os.environ["ARX_LANG"] = "es"  # los textos de estas pruebas fijan el catálogo: si cambia uno sin querer, falla
 
 import shutil  # noqa: E402
+import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import time  # noqa: E402
@@ -487,7 +488,7 @@ class ExecWatchTests(unittest.TestCase):
         sin congelar (ningún login legítimo se bloquea)."""
         self.x._declared.clear()
         allowed = {"/usr/local/bin/akc", "user:nobody", "akc:/usr/local/bin/akc"}
-        with mock.patch.object(self.x, "_injected_env", lambda pid: ["BASH_ENV"]):
+        with mock.patch.object(self.x, "_injected_env", lambda pid, start=None: ["BASH_ENV"]):
             for ev in (self._ev(argv=["/bin/sh", "/usr/local/bin/akc"]),
                        self._ev(argv=["/bin/sh", "/usr/local/bin/akc"], user="nobody", pid=8001)):
                 self.assertTrue(self.x.sshd_preauth(ev, allowed, sessions=True))
@@ -500,6 +501,47 @@ class ExecWatchTests(unittest.TestCase):
         env = b"PATH=/tmp/x:/usr/bin\0BASH_FUNC_cat%%=() { id; }\0LD_PRELOAD=/tmp/l.so\0"
         with mock.patch("builtins.open", mock.mock_open(read_data=env)):
             self.assertEqual(self.x._injected_env(1), ["BASH_FUNC_cat%%", "LD_PRELOAD", "PATH"])
+
+    def test_the_environment_read_is_the_one_of_that_same_process(self):
+        """Un comando de claves dura milisegundos: si su pid ya es de otro proceso cuando se lee su entorno (o pasa a
+        serlo mientras se lee), lo de ese otro no dice nada del comando. Antes daba un aviso crítico falso (y una prueba
+        que fallaba a veces en la CI, cuando un pid inventado era el de un proceso de verdad del runner)."""
+        env = b"PATH=/tmp/x:/usr/bin\0LD_PRELOAD=/tmp/l.so\0"
+        with mock.patch("builtins.open", mock.mock_open(read_data=env)):
+            with mock.patch.object(self.x, "_stat", lambda pid: (1, 778)):
+                self.assertEqual(self.x._injected_env(4242, 777), [])                # otro proceso con ese pid
+            with mock.patch.object(self.x, "_stat", mock.Mock(side_effect=[(1, 777), (1, 778)])):
+                self.assertEqual(self.x._injected_env(4242, 777), [])                # reutilizado mientras se leía
+            with mock.patch.object(self.x, "_stat", lambda pid: (1, 777)):
+                self.assertEqual(self.x._injected_env(4242, 777), ["LD_PRELOAD", "PATH"])   # el mismo: se avisa
+
+    def test_a_declared_script_is_not_blamed_for_whoever_reuses_its_pid(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        py = os.path.join(d, "hook.py")
+        with open(py, "w") as f:
+            f.write("#!/usr/bin/env python3\nprint()\n")
+        self.x._declared.clear()
+        ev = self._ev(exe="/usr/bin/env", argv=["/usr/bin/env", "python3", py], pid=7002)
+        env = b"PATH=/home/runner/.local/bin:/usr/bin\0"                            # el de otro proceso
+        with mock.patch("builtins.open", mock.mock_open(read_data=env)), \
+                mock.patch.object(self.x, "_shebang", lambda path: ("/usr/bin/env", "python3")), \
+                mock.patch.object(self.x, "_stat", lambda pid: (1, 99999)):
+            self.assertFalse(self.x.sshd_preauth(ev, {py}, sessions=True), ev)
+        self.assertNotIn("env_injected", ev)
+
+    @unittest.skipUnless(os.path.isdir("/proc/self"), "Linux: /proc")
+    def test_the_environment_of_a_real_process_and_of_another_with_its_pid(self):
+        p = subprocess.Popen(["sleep", "30"], env={"PATH": "/tmp/arx-x:/usr/bin:/bin"})
+        self.addCleanup(p.wait)
+        self.addCleanup(p.kill)
+        for _ in range(100):
+            st = self.x._stat(p.pid)
+            if st and self.x._read(f"/proc/{p.pid}/cmdline").startswith("sleep"):
+                break
+            time.sleep(0.01)
+        self.assertEqual(self.x._injected_env(p.pid, st[1]), ["PATH"])
+        self.assertEqual(self.x._injected_env(p.pid, st[1] + 1), [])
 
     def test_a_declared_command_that_execs_the_real_one_is_still_declared(self):
         """Lockout: un envoltorio `exec /usr/bin/sss_ssh_authorizedkeys "$@"` reemplaza su proceso."""

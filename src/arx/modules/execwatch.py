@@ -365,6 +365,11 @@ def describe(pid: int, root: str = "") -> dict | None:
             "parent_user": _owner(ppid)}
 
 
+def _same_birth(pid: int, start: int) -> bool:
+    st = _stat(pid)
+    return bool(st) and st[1] == start
+
+
 def same_process(pid: int, exe: str, start: int) -> bool:
     st = _stat(pid)
     try:
@@ -543,14 +548,20 @@ def _script_arg(exe: str, argv: list, known) -> str:
     return ""
 
 
-def _injected_env(pid: int) -> list[str]:
+def _injected_env(pid: int, start: int | None = None) -> list[str]:
     """Lo que en el entorno de un comando declarado le haría ejecutar otra cosa (BASH_ENV, LD_PRELOAD, un PATH
-    con directorios que no son del sistema): eso no lo pone sshd."""
+    con directorios que no son del sistema): eso no lo pone sshd. Con `start` (su inicio en ticks), solo del mismo
+    proceso: un comando de claves dura milisegundos, y si su pid ya es de otro (reutilizado entre el exec y esta
+    lectura), el entorno de ese otro no dice nada del comando (antes, un aviso crítico falso)."""
+    if isinstance(start, int) and not _same_birth(pid, start):
+        return []
     try:
         with open(f"/proc/{pid}/environ", "rb") as f:
             data = f.read(1 << 16)
     except OSError:
         return []
+    if isinstance(start, int) and not _same_birth(pid, start):
+        return []   # se reutilizó mientras se leía
     found = set()
     for var in data.split(b"\0"):
         name, eq, value = var.decode("utf-8", "replace").partition("=")
@@ -705,7 +716,7 @@ def sshd_preauth(ev: dict, allowed: set[str] | None = None, sessions: bool | Non
             # lo que se aprende: el script de un intérprete (nunca el intérprete suelto), o el programa
             ev["akc_unknown"], ev["akc_learn"] = True, (script or None) if interp else os.path.realpath(exe)
             return True
-        bad = _injected_env(ev["pid"])
+        bad = _injected_env(ev["pid"], ev.get("start"))
         if bad:
             ev["env_injected"] = bad
             return True
@@ -721,7 +732,7 @@ def sshd_preauth(ev: dict, allowed: set[str] | None = None, sessions: bool | Non
     # un comando declarado, o uno que es un script: el kernel ejecuta el intérprete con el script como primer
     # argumento (`sh /usr/local/bin/akc`, o `sh -e /usr/local/bin/akc` con `#!/bin/sh -e`). Nunca `sh -c …`
     if declared(ev["exe"]) or _script_arg(ev["exe"], argv, declared):
-        bad = _injected_env(ev["pid"])
+        bad = _injected_env(ev["pid"], ev.get("start"))
         if bad:  # su entorno le haría ejecutar otra cosa: aviso crítico, sin congelar (un login legítimo, nunca)
             ev["env_injected"] = bad
             return True
