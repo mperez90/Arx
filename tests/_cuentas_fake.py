@@ -142,8 +142,9 @@ class _Gate(unittest.TestCase):
 
     # ── el gate ──
     def start(self):
-        """Arranca el gate: su foto es lo que hay en disco AHORA."""
-        self.k = selfprotect.Keeper(config.load_config())
+        """Arranca el gate: su foto es lo que hay en disco AHORA (leído como lo lee el gate: el cargador estricto, sin tocar
+        el disco)."""
+        self.k = selfprotect.Keeper(selfprotect.read_config_capped())
         return self.k
 
     def ask(self, req, timeout=None, path=None, limit=None):

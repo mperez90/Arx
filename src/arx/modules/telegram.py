@@ -545,13 +545,34 @@ def _mode_path():
     return config.state_dir() / "mode.json"
 
 
-def set_mode(mode: str) -> None:
-    with config.locked_briefly("mode"):   # escribir y anunciarlo al gate, en orden entre procesos
-        config.write_json(_mode_path(), {"mode": mode, "at": time.time()})
+_PENDING: dict = {}   # un cambio de modo que afloja y esperaba el cerrojo: se reintenta en la vuelta siguiente (Y1)
+MODE_LOCK_WAIT_S = 1.0  # el guardián no espera más al cerrojo de mode.json en una vuelta
+
+
+def set_mode(mode: str) -> bool:
+    """Escribe el modo y se lo anuncia al gate con el cerrojo de mode.json tomado (W2). «Proteger» solo endurece: si
+    otro proceso retiene el cerrojo se escribe igual. «Observar» afloja: entonces queda para la vuelta siguiente del
+    guardián (retry_pending_mode) y devuelve False."""
+    try:
+        with config.write_lock_or("mode", lambda: bool(_MODES.get(mode)), wait=MODE_LOCK_WAIT_S):
+            config.write_json(_mode_path(), {"mode": mode, "at": time.time()})
+    except config.LockTimeout:
+        _PENDING["mode"] = mode
+        return False
+    _PENDING.pop("mode", None)
+    return True
+
+
+def retry_pending_mode() -> None:
+    """En cada vuelta del guardián: el cambio de modo que esperaba el cerrojo."""
+    mode = _PENDING.get("mode")
+    if mode:
+        set_mode(mode)
 
 
 def effective_enforce(started_with: bool | None) -> bool:
     from arx.modules import pause
+    retry_pending_mode()
     if pause.active():   # rc14: en la pausa de mantenimiento, solo lo inequívoco
         return False
     mode = config.read_json(_mode_path(), {}).get("mode")

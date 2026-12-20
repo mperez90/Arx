@@ -7250,6 +7250,24 @@ ES = {
     "arx protect revert":
         "los ficheros de Arx solo cambian a través de Arx. Si fuiste tú, hazlo tuyo:  sudo arx protect adopt  · si no "
         "fuiste tú:  sudo arx protect revert",
+    "{file} is not written the way Arx writes it (a repeated key, an overlong number or damage): self-protection did not "
+    "take it and keeps what it holds":
+        "{file} no está escrito como lo escribe Arx (una clave repetida, un número demasiado largo o un daño): la "
+        "autoprotección no lo ha tomado y se queda con lo que tiene",
+    "the accounts file is missing or was set aside as damaged (/etc/arx/accounts.json): rebuild it from what "
+    "self-protection holds:  sudo arx protect revert":
+        "el fichero de cuentas no está o se apartó por dañado (/etc/arx/accounts.json): vuelve a crearlo desde lo que "
+        "tiene la autoprotección:  sudo arx protect revert",
+    "another Arx process is changing {file} right now: nothing was written. Try again in a moment":
+        "otro proceso de Arx está cambiando {file} ahora mismo: no se escribió nada. Prueba otra vez en un momento",
+    "{file}: self-protection has nothing it vouches for since it started (it could not read it then). Once it is as it "
+    "should be, make it yours (sudo arx protect adopt) or restart arx-gate":
+        "{file}: la autoprotección no tiene nada avalado de él desde que arrancó (entonces no lo pudo leer). Cuando "
+        "esté como debe, hazlo tuyo (sudo arx protect adopt) o reinicia arx-gate",
+    "config.json changed again right after it was written and {key} is no longer there: nothing was changed. Run it "
+    "again":
+        "config.json volvió a cambiar justo después de escribirlo y {key} ya no está: no se cambió nada. Vuelve a "
+        "ejecutarlo",
     "{file} is much larger than anything Arx writes there ({size}): self-protection did not read it and keeps what it "
     "holds":
         "{file} es mucho más grande que nada que Arx escriba ahí ({size}): la autoprotección no lo ha leído y se queda "

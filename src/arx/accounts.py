@@ -36,7 +36,6 @@ import re
 import secrets
 import time
 import unicodedata
-from pathlib import Path
 
 from arx import config, obstime, sshsig, throttle, totp
 from arx.i18n import lang, tr
@@ -103,13 +102,13 @@ _BASE: dict = {}    # (fichero, id del diccionario que devolvió la lectura) →
 def read_with_base(path, default=None):
     """(config.read_json, los bytes leídos, ¿son los mismos de los que salió?)."""
     try:
-        raw = Path(path).read_bytes()
+        raw, size = config._read_bounded(path)
     except OSError:
-        raw = None
+        raw, size = None, None
     d = config.read_json(path, {} if default is None else default)
     try:
-        same = raw is None or config._parse(raw) == d
-    except ValueError:
+        same = raw is None or config._parse_for(path, raw, size) == d   # con el mismo cargador que read_json
+    except (ValueError, RecursionError):
         same = False
     return d, raw, same
 
@@ -211,6 +210,15 @@ def exist() -> bool:
     superadmin queda la marca `accounts_since` en la configuración: si accounts.json desaparece o se daña, esto sigue
     siendo verdad y no se autoriza nada (revisión rc14, pista D, B3: la palabra volvía a valer en silencio)."""
     return bool(load()["accounts"]) or bool((config.load_config() or {}).get("accounts_since"))
+
+
+def _no_account(name: str, active: bool = False) -> str:
+    """«No existe esa cuenta», o, si el fichero de cuentas no está (se apartó por dañado o por no estar escrito como lo
+    escribe Arx), cómo volver a tenerlo desde lo que tiene el gate."""
+    if lost():
+        return tr("the accounts file is missing or was set aside as damaged (/etc/arx/accounts.json): rebuild it from "
+                  "what self-protection holds:  sudo arx protect revert")
+    return tr("no active account {name}", name=name) if active else tr("no account {name}", name=name)
 
 
 def lost() -> bool:
@@ -619,7 +627,7 @@ def reopen(name: str, channel: str | None = None) -> tuple[bool, str]:
         d = load()
         a = d["accounts"].get(name)
         if not a:
-            return False, tr("no account {name}", name=name)
+            return False, _no_account(name)
         box = a.get("throttle") if isinstance(a.get("throttle"), dict) else {}
         gone = [c for c in box if channel is None or c == channel or _channel_kind(c) == channel]
         for c in gone:
@@ -692,7 +700,7 @@ def key_add(name: str, line: str, label: str = "", pin: bool = False) -> tuple[b
         d = load()
         a = d["accounts"].get(name)
         if not a or a.get("status") not in ("active", "pending"):
-            return False, tr("no active account {name}", name=name)
+            return False, _no_account(name, active=True)
         for other, oa in d["accounts"].items():
             if any(x.get("blob") == k["blob"] for x in keys_of(oa)):
                 return False, tr("that key is already enrolled (account {name})", name=other)
@@ -716,7 +724,7 @@ def key_remove(name: str, kid: str) -> tuple[bool, str]:
         d = load()
         a = d["accounts"].get(name)
         if not a:
-            return False, tr("no account {name}", name=name)
+            return False, _no_account(name)
         keep = [k for k in keys_of(a) if k.get("id") != kid]
         if len(keep) == len(keys_of(a)):
             return False, tr("the account {name} has no key {id}", name=name, id=kid)
@@ -905,7 +913,7 @@ def bind_channel(channel: str, name: str) -> tuple[bool, str]:
         d = load()
         a = d["accounts"].get(name)
         if not a or a.get("status") != "active":
-            return False, tr("no active account {name}", name=name)
+            return False, _no_account(name, active=True)
         if a.get("role") != "subadmin":
             return False, tr("a channel acts as a dedicated subadmin account with just the permissions it needs, never "
                              "as the superadmin or an admin (their codes are not typed into a chat). Create one:  sudo "
@@ -1130,7 +1138,7 @@ def remove(actor_name: str, name: str) -> tuple[bool, str]:
         d = load()
         actor, target = d["accounts"].get(actor_name), d["accounts"].get(name)
         if not target:
-            return False, tr("no account {name}", name=name)
+            return False, _no_account(name)
         if not actor or not can_manage(actor, target):
             return False, tr("{actor} cannot remove {name}", actor=actor_name, name=name)
         # K2: los avales de la orden, antes de su primera escritura (también el de sus equipos de arx remote)
@@ -1336,7 +1344,7 @@ def recover(name: str, seed_text: str, new_pw: str, language: str | None = None)
         d = load()
         a = d["accounts"].get(name)
         if not a:
-            return False, tr("no account {name}", name=name), None, None
+            return False, _no_account(name), None, None
         if ent is None or not verify_pw(ent.hex(), a.get("seed")):
             a["seed_fails"] = int(a.get("seed_fails") or 0) + 1
             _persist(d)
@@ -1371,7 +1379,7 @@ def passwd(name: str, new_pw: str) -> tuple[bool, str]:
     with config.locked("accounts"):
         d = load()
         if name not in d["accounts"]:
-            return False, tr("no account {name}", name=name)
+            return False, _no_account(name)
         d["accounts"][name]["pw"] = hash_pw(new_pw)
         _save(d)
         if (bad := _took([name])):
@@ -1636,6 +1644,15 @@ def session_auth(name: str, perm: str, action: str, ask_code, ask_key, ask=None,
 _WATCHED = {"config.json": "config", "mode.json": "mode", "pause.json": "pause"}
 
 
+_ANNOUNCED: dict = {}   # lo que contestó el gate al último anuncio automático de cada fichero (para quien escribió)
+
+
+def last_announced(key: str, forget: bool = False) -> dict | None:
+    """La respuesta del gate al último anuncio automático de config, mode o pause de este proceso (`forget`: y se
+    olvida, antes de escribir otra vez)."""
+    return _ANNOUNCED.pop(key, None) if forget else _ANNOUNCED.get(key)
+
+
 def _on_write(path) -> None:
     """Cada escritura de config.json, mode.json o pause.json hecha por un proceso que habla con el gate se le anuncia
     (config._write_observers). Las de cuentas no pasan por aquí: cada operación declara qué cuentas tocó."""
@@ -1643,7 +1660,7 @@ def _on_write(path) -> None:
     if key and _GATE["seen"] and not _GATE.get("quiet"):
         try:
             if path.parent in (config.config_dir(), config.state_dir()):
-                announce(key)
+                _ANNOUNCED[key] = announce(key)
         except Exception:  # noqa: BLE001 - anunciar nunca rompe una escritura
             pass
 

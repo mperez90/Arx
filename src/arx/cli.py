@@ -1299,7 +1299,12 @@ def main(argv: list[str] | None = None) -> int:
             return _arsenal_cli.run(args) or 0
         p.print_help()
         return 1
-    return handlers[args.cmd](args) or 0
+    from arx import config
+    try:
+        return handlers[args.cmd](args) or 0
+    except config.LockTimeout as e:   # Y1: otro proceso de Arx tiene el cerrojo de lo que esta orden escribe
+        print("⛔ " + str(e))
+        return 1
 
 
 def entry() -> None:

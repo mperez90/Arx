@@ -2084,7 +2084,8 @@ def _verifier_only(cfg: dict | None) -> int:
     _barriers()                      # gatefix4, también aquí: ni la red de Python ni seccomp dejan crear un proceso
     selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
     selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
-    keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
+    keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.read_config_capped(),
+                                watch_path=str(config.state_dir() / "watch.json"))
     keeper.serve()
     keeper.start_follow()
     keeper.sync()
@@ -2114,6 +2115,8 @@ def run_service(cfg: dict | None = None) -> int:
         print(tr("The gate needs Linux (fanotify)."))
         return 1
     from arx.modules import provenance, selfprofile, selfprotect
+    if cfg is None:
+        cfg = selfprotect.read_config_capped()   # Y3: el gate lee config.json siempre con el cargador estricto y su tope
     mode = effective_mode(cfg)
     from arx.modules import ransomcanary
     if mode == "off" and not settings(cfg)["files"] and not selfprotect.settings(cfg)["enabled"] \
@@ -2150,7 +2153,7 @@ def run_service(cfg: dict | None = None) -> int:
         g.brake_sync()
         selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
         selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
-        keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
+        keeper = selfprotect.Keeper(cfg, watch_path=str(config.state_dir() / "watch.json"))
         # los programas del freno y del backend también son de Arx: nadie fuera de Arx los pide por su id (modguard)
         keeper.extra_fds = lambda: list(getattr(g.brake, "fds", None) or []) + [
             fd for fd in (getattr(g.bpf, k, None) for k in ("protect_fd", "denied_fd", "zones_fd", "prog_fd",
@@ -2266,7 +2269,7 @@ def run_service(cfg: dict | None = None) -> int:
                 cfg_sig = sig_now
                 if due:
                     last_files = time.monotonic()
-                g.cfg = config.load_config() or g.cfg
+                g.cfg = selfprotect.read_config_capped() or g.cfg   # Y3: con tope; si no se lee, lo de antes
                 g.policy = Policy(g.cfg)
                 g.brake_sync()
                 keeper.sync(g.cfg)

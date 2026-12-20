@@ -66,13 +66,13 @@ BODY_OPS = ("base", "wrote")
 BODY_MAX = 16 << 20
 BODY_MIB = 64
 BODIES_MAX = 1
-NUMBER_CHARS_MAX = 64      # las cifras de un número en una petición (un entero enorme retiene el GIL al leerlo)
+NUMBER_CHARS_MAX = config.NUMBER_CHARS_MAX   # las cifras de un número (un entero enorme retiene el GIL al leerlo)
 BODY_SLOT_WAIT_S = 2.0     # lo que se espera el hueco de un cuerpo antes de contestar «busy» (menos que el cliente)
-# lo más que el gate lee de cada fichero vigilado y lo que puede ocupar en memoria una vez leído (WATCH_MIB, que
-# heavy_max también descuenta): Arx nunca los escribe tan grandes. Lo que no cabe no se lee: es un aviso crítico
-WATCH_CAPS = {"accounts.json": 4 << 20, "secrets.json": 1 << 20, "config.json": 512 << 10, "remote.json": 512 << 10,
-              "mode.json": 64 << 10, "pause.json": 64 << 10}
-WATCH_MIB = 64
+# lo más que se lee de cada fichero vigilado y lo que puede ocupar en memoria una vez leído (WATCH_MIB, que heavy_max
+# también descuenta): el cargador estricto de config (STRICT_CAPS), el mismo para el gate, el guardián y la CLI
+WATCH_CAPS = config.STRICT_CAPS
+WATCH_MIB = config.STRICT_MIB
+UNKNOWN = {"unknown": True}   # la foto de un fichero que no se pudo leer al arrancar: se lee de él lo más estricto
 REQUEST_DEADLINE_S = 5.0     # lo que puede tardar en llegar una petición entera
 STALE_GUARD_S = 14 * 60
 PKG_TOOLS = ("dpkg", "rpm", "dnf", "dnf-3", "dnf5", "yum", "microdnf", "apt", "apt-get", "unattended-upgr",
@@ -138,8 +138,9 @@ def _watch_sig(key: str) -> tuple:
 
 
 def read_watched(key: str) -> dict | None:
-    """Lo que decide de ese fichero, o None si no está (o está vacío): el modo, la pausa o la configuración entera.
-    {"too_large": tamaño} si pasa de lo que el gate lee (WATCH_CAPS, WATCH_MIB)."""
+    """Lo que decide de ese fichero, o None si no está: el modo, la pausa o la configuración entera. Si el cargador
+    estricto no lo acepta, la marca de por qué: {"too_large": tamaño} o {"unreadable": True}. Una marca nunca es la foto
+    que el gate da por buena."""
     if key in SERVICE_ONLY:   # C2: su huella (el sello y las llaves pueden ser grandes; lo que importa es si cambió)
         h, size = hashlib.sha256(), 0
         try:
@@ -154,42 +155,36 @@ def read_watched(key: str) -> dict | None:
         return _project(key, read_capped(_watched_path(key)))
     except TooLarge as e:
         return {"too_large": e.size}
+    except (ValueError, RecursionError):
+        return {"unreadable": True}
 
 
-class TooLarge(Exception):
-    """Un fichero vigilado más grande de lo que el gate lee (WATCH_CAPS) o de lo que ocuparía (WATCH_MIB)."""
-
-    def __init__(self, size: int):
-        super().__init__(size)
-        self.size = size
+TooLarge = config.TooLarge
 
 
 def read_capped(path):
-    """Un fichero vigilado, como config.read_json pero sin pasar de WATCH_CAPS al leerlo ni de WATCH_MIB una vez leído
-    (TooLarge, sin leer el resto). Ausente, ilegible o que no es JSON: {}."""
-    path = Path(path)
-    cap = WATCH_CAPS.get(path.name, REQUEST_MAX)
-    raw, size = None, None
-    if config._overlay:
-        raw = config._overlaid(path)
-    if raw is None and not config._degrade[0] and config._run_has_overlays():
-        raw = config._run_overlaid(path)
-    if raw is None:
-        try:
-            with open(path, "rb") as f:
-                raw = f.read(cap + 1)
-                if len(raw) > cap:
-                    size = os.fstat(f.fileno()).st_size
-        except OSError:
-            return {}
-    if size is not None or len(raw) > cap or _body_mib(raw) > WATCH_MIB:
-        raise TooLarge(size or len(raw))
-    if not raw:
-        return {}
+    """Un fichero vigilado con el cargador estricto (config.read_strict), sin tocar el disco: TooLarge si no cabe,
+    ValueError si no es JSON estricto; ausente, {}."""
+    return config.read_strict(path)
+
+
+def read_config_capped() -> dict:
+    """config.json para el gate: con el cargador estricto y sin tocar el disco; {} si no se lee (quien llama se queda
+    con lo que tenía)."""
     try:
-        return loads_request(raw.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError, RecursionError):
+        d = read_capped(config.config_path())
+    except (ValueError, RecursionError):
         return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _unreadable(cur) -> bool:
+    """¿Es la marca de un fichero que el cargador estricto no aceptó?"""
+    return isinstance(cur, dict) and ("too_large" in cur or "unreadable" in cur)
+
+
+def _unknown(photo) -> bool:
+    return photo == UNKNOWN
 
 
 DIFFER_NAME = re.compile(r"[a-z0-9._-]{1,32}")
@@ -204,10 +199,6 @@ def _names(items) -> list[str]:
         if name not in out:
             out.append(name)
     return out
-
-
-def _too_large(cur) -> bool:
-    return isinstance(cur, dict) and "too_large" in cur
 
 
 def _read_raw(key: str) -> bytes | None:
@@ -275,7 +266,7 @@ def _remote_hardens(prev: dict | None, cur: dict | None) -> bool:
     rompecristales, no (eso lo tiene que anunciar alguien con cuenta)."""
     if cur is None:
         return True
-    if _too_large(cur):
+    if _unreadable(cur):
         return False
     prev = prev or {"devices": {}}
     for i, d in (cur.get("devices") or {}).items():
@@ -298,7 +289,7 @@ def _remote_differ(prev: dict | None, cur: dict | None) -> list[str]:
 def _hardens_state(key: str, cur: dict | None) -> bool:
     """¿Lo que hay ahora solo endurece? Sin fichero no hay pausa ni modo «observar»; «proteger» endurece. Borrar el sello
     de los paquetes, sus llaves o la hora de confianza NO endurece nada (C2)."""
-    if key in SERVICE_ONLY or _too_large(cur):
+    if key in SERVICE_ONLY or _unreadable(cur):
         return False
     if cur is None:
         return True
@@ -1527,8 +1518,17 @@ class Keeper:
             self.totp_wait_why = "sealed" if isinstance(e, TotpSealed) else "kernel"
         except Exception:  # noqa: BLE001
             held = {}
+        # Y3: con el cargador estricto y sin tocar el disco. Y2: si no se acepta, el gate no arranca «sin cuentas» (eso
+        # tomaría las primeras que aparezcan): las da por desconocidas, lo avisa y no adopta ningunas hasta reiniciarse
+        self.accts_unknown: dict | None = None
         try:
-            self.accts = accounts.snapshot(held=held, prefer_held=True)
+            data, sec = read_capped(config.config_dir() / "accounts.json"), read_capped(config.secrets_path())
+            self.accts = accounts.snapshot(held=held, prefer_held=True, data=data if isinstance(data, dict) else {},
+                                           secrets_data=sec if isinstance(sec, dict) else {})
+        except TooLarge as e:
+            self.accts, self.accts_unknown = {"accounts": {}, "secrets": {}, "doc": {}}, {"too_large": e.size}
+        except (ValueError, RecursionError):
+            self.accts, self.accts_unknown = {"accounts": {}, "secrets": {}, "doc": {}}, {"unreadable": True}
         except Exception:  # noqa: BLE001
             self.accts = {"accounts": {}, "secrets": {}, "doc": {}}
         if held:                                          # lo que ya está en el disco no se reescribe al arrancar
@@ -1547,12 +1547,11 @@ class Keeper:
         self.confirms: dict = {}    # revisión S9: las peticiones de los canales, aquí y no en un fichero de root
         self.started = time.time()
         self.files: dict = {}        # lo último autenticado de cada fichero vigilado (WATCHED)
-        for key in [k for k in WATCHED if k != "accounts"]:
-            try:
-                self.files[key] = read_watched(key)
-            except Exception:  # noqa: BLE001
-                self.files[key] = None
-        self.watch: dict = {}
+        self._baseline_files()
+        if self.accts_unknown is not None:
+            self.__dict__.setdefault("_early_events", []).append(
+                {"at": time.time(), "action": "self_state_tampered", "file": "accounts", "what": [],
+                 **self.accts_unknown})
         self.sg = None
         self.why: str | None = None
         self.unlocked_until = 0.0              # reloj de pared, para contestar
@@ -2407,6 +2406,8 @@ class Keeper:
     def _tpm_strict(self) -> bool:
         """`protect.tpm_strict`, de la configuración que el gate tiene por buena (endurecer; aflojarlo pide cuenta)."""
         good = self.files.get("config") if isinstance(getattr(self, "files", None), dict) else None
+        if _unknown(good):
+            return True        # Y2: de una configuración que no se pudo leer, lo más estricto
         return (((good or self.cfg) or {}).get("protect") or {}).get("tpm_strict") is True
 
     def _sync_tpm(self, procs: dict) -> None:
@@ -3457,7 +3458,10 @@ class Keeper:
 
     def _require_key(self) -> bool:
         """accounts.require_key, de la configuración que el gate tiene por buena (no de la del disco)."""
-        return ((self.files.get("config") or {}).get("accounts") or {}).get("require_key") is True
+        good = self.files.get("config")
+        if _unknown(good):
+            return True        # Y2: de una configuración que no se pudo leer, lo más estricto
+        return ((good or {}).get("accounts") or {}).get("require_key") is True
 
     def _load_auth(self) -> None:
         """Los contadores de códigos usados, las esperas y los contadores de las llaves sk- de antes de reiniciarse
@@ -3615,7 +3619,8 @@ class Keeper:
         try:
             from arx import tpmseal
             with self.state_lock if hasattr(self, "state_lock") else _nolock():
-                d = {"governs": bool(self.accts.get("accounts")), "dnsearly": bool(getattr(self, "dns_watch", False)),
+                d = {"governs": bool(self.accts.get("accounts") or getattr(self, "accts_unknown", None)),
+                     "dnsearly": bool(getattr(self, "dns_watch", False)),
                      **{k: self.auth.get(k) or {} for k in ("counters", "fails", "sk_counters")},
                      **({"prudent": self.auth["prudent"]} if self.auth.get("prudent") else {})}
             d = tpmseal.state_seal(GATE_SEAL, d, nv=getattr(self, "_auth_nv", None))
@@ -3670,10 +3675,10 @@ class Keeper:
         if key == "accounts":
             if not self.accts.get("accounts"):
                 try:
-                    disk = accounts.snapshot(held=self._held())
+                    disk, mark = self._read_accounts()
                 except Exception:  # noqa: BLE001
                     return {"ok": False, "why": "snapshot"}
-                return self._first_accounts(disk, pid)
+                return self._first_accounts(disk, pid) if mark is None else {"ok": False, "why": "snapshot"}
             if not g and not service:
                 return {"ok": False, "why": "grant"}
             # V4: lo que quien anuncia escribió, mandado por el socket (sin releer el disco); `arx protect adopt` manda
@@ -3728,6 +3733,11 @@ class Keeper:
         if key in ("config", "mode", "pause", "remote") and "content" in req:
             # V4: lo escrito, mandado por el socket: se adopta eso y el vigilante compara después el disco con ello
             cur, sig = _project(key, req["content"]), None
+            # Y1: un anuncio que llega tarde. Si el disco es justo lo que el gate ya tiene y lo anunciado es otra cosa,
+            # otro escribió después (y ya se tomó) o lo anunciado ya no está en el disco: no se toma
+            disk = read_watched(key)
+            if disk == self.files.get(key) and cur != disk:
+                return {"ok": False, "why": "stale"}
         else:
             raw, sig = _read_raw_sig(_watched_path(key))
             if not isinstance(req.get("sha256"), str) or req["sha256"] != _raw_sha(raw):
@@ -3827,7 +3837,10 @@ class Keeper:
         g = self._grant(req.get("grant"), pid)
         if not g or not g["full"] or g["perm"] != "configure" or not g["op"].startswith(USES["photo"]):
             return {"ok": False, "why": "grant"}
-        disk_sec = (config.load_secrets().get("accounts_totp") or {})
+        try:
+            disk_sec = (read_capped(config.secrets_path()) or {}).get("accounts_totp") or {}
+        except (ValueError, RecursionError):
+            disk_sec = {}   # no se acepta: el vigilante ya lo avisa; revert lo reescribe desde la foto
         held = self._held()
         differ = sorted(n for n, v in disk_sec.items() if isinstance(v, str) and v and v != held.get(n))
         return {"ok": True, "accounts": self.accts.get("accounts") or {}, "doc": self.accts.get("doc") or {},
@@ -3890,7 +3903,7 @@ class Keeper:
                 acc_raw[name] = None
         # G1: lo que se enseña sale de esos mismos bytes, y su huella viaja con el diff para adoptar solo eso
         disk = self._announced_accounts({k: _raw_sha(r) for k, r in acc_raw.items() if r is not None}) or \
-            accounts.snapshot(held=self._held())
+            self._read_accounts()[0] or {"accounts": {}, "secrets": {}, "doc": {}}
         mine = self.accts
         names = sorted(n for n in set(disk["accounts"]) | set(mine.get("accounts") or {})
                        if disk["accounts"].get(n) != (mine.get("accounts") or {}).get(n)
@@ -3961,6 +3974,8 @@ class Keeper:
     def _first_accounts(self, disk: dict, pid) -> dict:
         """El gate arrancó sin cuentas. Si tampoco tenía palabra (una instalación nueva: aún no había nada que
         proteger), toma las primeras que aparecen; si la tenía, solo con ella (`adopt_accounts`)."""
+        if getattr(self, "accts_unknown", None) is not None:
+            return {"ok": False, "why": "unknown"}   # Y2: las de este arranque no se pudieron leer: ningunas nuevas
         if self.word or not disk.get("accounts"):
             return {"ok": False, "why": "word" if self.word else "no_accounts"}
         self.accts = disk
@@ -3974,9 +3989,12 @@ class Keeper:
         el guardián escribió mientras tanto no se le podía anunciar a un gate sin cuentas."""
         for key in [k for k in WATCHED if k != "accounts"]:
             try:
-                self.files[key] = read_watched(key)
+                cur = read_watched(key)
             except Exception:  # noqa: BLE001
-                self.files[key] = None
+                cur = None
+            # Y2: lo que el cargador estricto no acepta nunca es la foto: queda «desconocido» (de él se lee lo más
+            # estricto) y el vigilante avisa en su primer repaso (su marca no es esa foto)
+            self.files[key] = UNKNOWN if _unreadable(cur) else cur
         self.watch = {}
 
     def _attest(self, key: str) -> dict:
@@ -3985,7 +4003,7 @@ class Keeper:
         if key not in ("config", "mode", "pause", "remote"):
             return {"ok": False, "why": "file"}
         cur = read_watched(key)
-        if _too_large(cur):
+        if _unreadable(cur):
             return {"ok": True, "same": False, "accounts": bool(self.accts.get("accounts"))}
         if key == "remote":
             return {"ok": True, "same": cur == self.files.get(key) or _remote_hardens(self.files.get(key), cur),
@@ -4129,15 +4147,11 @@ class Keeper:
             if sig == w["sig"] and not w["since"]:
                 continue
             w["sig"] = sig
-            big = None
+            mark = None
             if key == "accounts":
-                try:
-                    cur = accounts.snapshot(held=self._held(), data=read_capped(config.config_dir() / "accounts.json"),
-                                            secrets_data=read_capped(config.secrets_path()))
-                except TooLarge as e:
-                    big = e.size
-            if key == "accounts" and big is not None:
-                cur, same, what = {"too_large": big}, False, []
+                cur, mark = self._read_accounts()
+            if key == "accounts" and mark is not None:
+                cur, same, what = mark, False, []
             elif key == "accounts":
                 same = cur == self.accts
                 what = sorted(n for n in set(cur["accounts"]) | set(self.accts.get("accounts") or {})
@@ -4148,8 +4162,8 @@ class Keeper:
                 cur = read_watched(key)
                 same = cur == self.files.get(key)
                 what = []
-                if _too_large(cur):
-                    big = cur["too_large"]
+                if _unreadable(cur):
+                    mark, same = cur, False
                 elif not same and key == "config":
                     what = config_suspicious(self.files.get(key), cur)
                     if not what:                      # solo endurece, o es contabilidad: se adopta sin más
@@ -4172,8 +4186,21 @@ class Keeper:
             digest = hashlib.sha256(json.dumps(cur, sort_keys=True, default=str).encode()).hexdigest()
             if w["told"] != digest:
                 w["told"] = digest
-                self._event("self_state_tampered", file=key, what=[str(x)[:60] for x in what[:12]],
-                            **({"too_large": big} if big is not None else {}))
+                self._event("self_state_tampered", file=key, what=[str(x)[:60] for x in what[:12]], **(mark or {}))
+
+    def _read_accounts(self) -> tuple[dict | None, dict | None]:
+        """La foto de las cuentas del disco con el cargador estricto (accounts.json y secrets.json), sin tocarlo: (foto,
+        None), o (None, la marca de por qué no se acepta)."""
+        from arx import accounts
+        try:
+            data = read_capped(config.config_dir() / "accounts.json")
+            sec = read_capped(config.secrets_path())
+        except TooLarge as e:
+            return None, {"too_large": e.size}
+        except (ValueError, RecursionError):
+            return None, {"unreadable": True}
+        return accounts.snapshot(held=self._held(), data=data if isinstance(data, dict) else {},
+                                 secrets_data=sec if isinstance(sec, dict) else {}), None
 
     def _accounts_status(self) -> dict | None:
         """Quién administra en los mapas del núcleo (gatefix): cuántas cuentas, y cuántas dijo el guardián."""
@@ -4189,18 +4216,20 @@ class Keeper:
         """rc14: el gate arrancó sin cuentas (protegía la palabra) y ya existe el superadmin. Solo la palabra de SU
         arranque hace que adopte las cuentas de ahora: quien escribe accounts.json como root no abre nada con eso.
         0.1.2: si arrancó sin palabra ni cuentas (una instalación nueva), toma las primeras que aparecen."""
-        from arx import accounts
         if self.accts.get("accounts"):
             return {"ok": False, "why": "has_accounts"}
+        if getattr(self, "accts_unknown", None) is not None:
+            return {"ok": False, "why": "unknown"}   # Y2: ni con la palabra: las de este arranque no se pudieron leer
         if not self.word:
-            return self._first_accounts(accounts.snapshot(held=self._held()), pid)
+            disk, mark = self._read_accounts()
+            return self._first_accounts(disk, pid) if mark is None else {"ok": False, "why": "snapshot"}
         if not word or not config.verify_word(word, self.word or {}):
             with self.lock:
                 self.events.append({"at": time.time(), "action": "self_unlock_refused", "peer": pid,
                                     "comm": _comm(pid) if pid else None})
             return {"ok": False, "why": "word"}
-        snap = accounts.snapshot(held=self._held())
-        if not snap.get("accounts"):
+        snap, _mark = self._read_accounts()
+        if not (snap or {}).get("accounts"):
             return {"ok": False, "why": "no_accounts"}
         self.accts = snap
         self._baseline_files()
@@ -4236,8 +4265,10 @@ class Keeper:
         if why:
             return {"ok": False, "why": why}
         try:
-            disk = accounts.snapshot(held=self._held())
+            disk, mark = self._read_accounts()
         except Exception:  # noqa: BLE001
+            return {"ok": False, "why": "snapshot"}
+        if mark is not None:
             return {"ok": False, "why": "snapshot"}
         new, _refused = accounts.adopt(self.accts, disk, name, "accounts", self.auth, targets=[name])
         self.accts = new
@@ -4550,37 +4581,12 @@ def reseal_cmd() -> int:
 
 
 # ── clientes: la CLI y el guardián ───────────────────────────────────────────
-def _pairs_once(pairs) -> dict:
-    out = {}
-    for k, v in pairs:
-        if k in out:
-            raise ValueError("repeated key")   # en JSON valdría la última: una petición dice cada cosa una vez
-        out[k] = v
-    return out
-
-
-def _number(kind):
-    def parse(text: str):
-        if len(text) > NUMBER_CHARS_MAX:
-            raise ValueError("number")
-        return kind(text)
-    return parse
-
-
-_INT, _FLOAT = _number(int), _number(float)
-
-
 def loads_request(text: str):
-    """Una petición al gate (W1): JSON sin claves repetidas ni números de más de NUMBER_CHARS_MAX caracteres (también en
-    las versiones de Python sin tope de cifras al leer un entero)."""
-    return json.loads(text, object_pairs_hook=_pairs_once, parse_int=_INT, parse_float=_FLOAT)
+    """Una petición al gate (W1), con las reglas del cargador estricto (config.loads_strict)."""
+    return config.loads_strict(text)
 
 
-def _body_mib(raw: bytes) -> float:
-    """Lo que ocupará en memoria, como mucho, un JSON una vez parseado: sus bytes, su texto, sus cadenas, cada valor y
-    1 MiB de margen. En ASCII cada carácter es un byte en el texto y en las cadenas; si no, hasta cuatro en cada uno."""
-    values = raw.count(b",") + raw.count(b":") + raw.count(b"[") + raw.count(b"{") + 1
-    return ((3 if raw.isascii() else 10) * len(raw) + 96 * values) / (1 << 20) + 1.0
+_body_mib = config.mib_estimate
 
 
 def _line(s: socket.socket, limit: int) -> dict:
@@ -5420,6 +5426,9 @@ def findings(events: list[dict]) -> list[dict]:
                                      "did not read it and keeps what it holds", file=names.get(e.get("file"), "?"),
                                      size=f"{_int(e.get('too_large')) / (1 << 20):.1f} MiB")
                         if e.get("too_large") else
+                        tr("{file} is not written the way Arx writes it (a repeated key, an overlong number or damage): "
+                           "self-protection did not take it and keeps what it holds", file=names.get(e.get("file"), "?"))
+                        if e.get("unreadable") else
                         tr("{file} was rewritten while an Arx command was changing it ({what}), and no Arx "
                                      "process explains it: self-protection decided with what the command had read",
                                      file=names.get(e.get("file"), "?"), what=what)
@@ -5748,6 +5757,9 @@ def revert_cmd(ask=None) -> int:
         print(_gate_refusal(p))
         return 1
     plan = _revert_plan(p)
+    for name in plan["unknown"]:
+        print(tr("{file}: self-protection has nothing it vouches for since it started (it could not read it then). Once "
+                 "it is as it should be, make it yours (sudo arx protect adopt) or restart arx-gate", file=name))
     if not plan["any"]:
         print(tr("✓ Nothing was changed by hand: what is on disk is what self-protection holds."))
         return 0
@@ -5842,7 +5854,7 @@ def _revert_plan(p: dict) -> dict:
     """Lo que `revert` reescribe, a partir de la foto del gate y de lo que hay ahora en disco."""
     from arx import accounts
     out = {"accounts": None, "secrets": list(p.get("secrets_differ") or []), "files": {}, "lines": [], "names": [],
-           "any": False}
+           "any": False, "unknown": []}
     photos, doc = p.get("accounts") or {}, p.get("doc") or {}
     d = accounts.load()
     names = []
@@ -5872,13 +5884,18 @@ def _revert_plan(p: dict) -> dict:
     files = p.get("files") or {}
     for key in ("config", "mode", "pause"):
         held = files.get(key)
+        if _unknown(held):
+            out["unknown"].append(f"{key}.json")   # Y2: el gate no tiene nada avalado de él desde que arrancó
+            continue
         cur = read_watched(key)
         if cur != held and not (key != "config" and _hardens_state(key, cur)):
             out["files"][key] = _full_value(key, held)
             out["lines"].append(tr("{file}: as self-protection holds it", file=f"{key}.json"))
     held = files.get("remote")
     cur = read_watched("remote")
-    if cur != held and not _remote_hardens(held, cur):
+    if _unknown(held):
+        out["unknown"].append("remote.json")
+    elif cur != held and not _remote_hardens(held, cur):
         out["files"]["remote"] = _remote_value(held)
         out["lines"].append(tr("{file}: as self-protection holds it", file="remote.json"))
     out["any"] = bool(out["accounts"] is not None or out["secrets"] or out["files"])
