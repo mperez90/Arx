@@ -1533,15 +1533,30 @@ def announce(file: str, targets=None, sha256=None) -> dict | None:
     return r
 
 
-def announce_intent(file: str, sha256: str) -> dict | None:
+def announce_intent(file: str, sha256: str) -> str:
     """Antes de escribir un fichero que solo escribe el guardián (pkgseal.json, pkgseal-keys.gpg, trusttime.json,
     maintainers.pinned): la huella de lo que va a escribir. El gate reconoce ese contenido aunque el anuncio de después
-    (`announce`) le llegue tarde; lo que escriba otro sigue siendo un aviso crítico. Solo el guardián del servicio."""
+    (`announce`) le llegue tarde; lo que escriba otro sigue siendo un aviso crítico. Solo el guardián del servicio.
+
+    Devuelve «ok» (el gate tiene la huella: escribir), «none» (no hay gate que mande, o es uno que no conoce el anuncio
+    previo: escribir como siempre) o «wait» (hay un gate que manda y no la tomó tras los reintentos: NO escribir; quien
+    llama lo deja para la vuelta siguiente, y así nunca hay un fichero vigilado escrito sin que el gate lo sepa)."""
     if not config.in_service():
-        return None
+        return "none"
     if not _GATE["seen"] and not gate_rules():
-        return None
-    return _ask_gate({"op": "wrote", "file": file, "intent": True, "sha256": sha256}, timeout=5.0)
+        return "wait" if governs_mark() else "none"
+    req = {"op": "wrote", "file": file, "intent": True, "sha256": sha256}
+    r = _ask_gate(req, timeout=5.0)
+    for wait in ANNOUNCE_RETRY_S:   # recién arrancado, el gate puede tardar en reconocerlo; o no contestó a tiempo
+        if r is not None and (r.get("ok") or r.get("why") not in ("grant", "busy")):
+            break
+        time.sleep(wait)
+        r = _ask_gate(req, timeout=5.0)
+    if r is not None and r.get("ok"):
+        return "ok"
+    if r is not None and r.get("why") not in ("grant", "busy"):
+        return "none"   # un gate de antes del anuncio previo (contesta «changed»): como siempre
+    return "wait"
 
 
 _ATTEST: dict = {}

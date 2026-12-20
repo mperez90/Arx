@@ -9,6 +9,7 @@ os.environ["ARX_LANG"] = "es"
 
 import hashlib  # noqa: E402
 import sys  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -65,6 +66,104 @@ class ALateAnnouncementIsNotAnAlarm(_Sealing):
         self.assertEqual(self.alarms(), [])
 
 
+class EveryServiceFileIsSaidBefore(_Sealing):
+    """La huella previa de los cuatro ficheros (también trusttime.json, maintainers.pinned y las llaves), y que con ella
+    el anuncio de después puede perderse sin crítico."""
+
+    def lose_after(self):
+        return mock.patch.object(accounts, "announce", lambda *a, **k: None)   # el anuncio de después, perdido
+
+    def test_trusttime(self):
+        from arx.modules import trusttime
+        trusttime._mem.update(t=None, path=None, logged=None)
+        self.addCleanup(trusttime._mem.update, t=None, path=None, logged=None)
+        with self.as_guardian(), self.guardian(), self.lose_after(), \
+                mock.patch("arx.modules.response.record", lambda e: None):
+            self.assertTrue(trusttime.observe(time.time() - 60, "InRelease prueba"))
+        self.assertTrue((config.state_dir() / "trusttime.json").exists())
+        self.assertEqual(self.alarms(), [])
+
+    def test_maintainers(self):
+        from arx import relsig
+        relsig._unsaid_copy["text"] = None
+        with self.as_guardian(), self.guardian(), self.lose_after():
+            relsig._write_copy("sk-ssh-ed25519@openssh.com AAAA m\n")
+        self.assertTrue(relsig._pinned_path().exists())
+        self.assertEqual(self.alarms(), [])
+
+    def test_the_keys(self):
+        src = os.path.join(self.tmp, "trusted.gpg")
+        with open(src, "wb") as f:
+            f.write(b"otro llavero")
+        with self.as_guardian(), self.guardian(), mock.patch.object(pkgseal, "_announce", lambda *a, **k: None):
+            pkgseal._keep_keys([src])
+        self.assertEqual(self.alarms(), [])
+
+
+class TheDigestIsUsedOnce(_Sealing):
+    def test_spent_when_the_announcement_after_adopts_it(self):
+        """Revisión P1: lo normal es que el anuncio de después llegue a tiempo y adopte; la huella previa ya no vale y
+        volver a ese contenido más tarde, de mano de otro, avisa."""
+        first, second = dict(STORE), dict(STORE, budget=1)
+        with self.as_guardian(), self.guardian():
+            pkgseal._save(first)
+            pkgseal._save(second)
+        self.assertEqual(self.alarms(), [])
+        self.assertEqual(self.k.expect.get("pkgseal"), {})
+        config.write_json(config.state_dir() / "pkgseal.json", first)   # otro vuelve al contenido anterior
+        self.assertEqual(self.alarms(), ["pkgseal"])
+
+    def test_spent_when_the_watcher_adopts_it(self):
+        with self.as_guardian(), self.guardian(), mock.patch.object(pkgseal, "_announce", lambda *a, **k: None):
+            pkgseal._save(dict(STORE))
+        self.assertEqual(self.alarms(), [])
+        self.assertEqual(self.k.expect.get("pkgseal"), {})
+
+
+class NotWrittenUntilTheGateTakesIt(_Sealing):
+    """Revisión P2: con un gate que manda y que no toma la huella (el guardián recién arrancado, sin respuesta), el
+    fichero no se escribe: queda para la pasada siguiente. Nunca hay un fichero vigilado escrito sin que el gate lo sepa."""
+
+    def test_a_gate_that_does_not_recognize_the_guardian_yet(self):
+        sleeps = []
+        with self.guardian(), mock.patch.object(accounts.time, "sleep", sleeps.append):   # aún no lo reconoce
+            self.assertFalse(pkgseal._save(dict(STORE)))
+        self.assertEqual(sleeps, list(accounts.ANNOUNCE_RETRY_S))                        # con los reintentos
+        self.assertFalse((config.state_dir() / "pkgseal.json").exists())
+        with mock.patch.object(pkgseal, "_backend", lambda: "dpkg"):                  # la pasada vuelve pronto
+            self.assertTrue(pkgseal.due(now=pkgseal.time.monotonic() + pkgseal.RETRY_UNSAID_S + 1))
+        pkgseal._unsaid[0] = 0.0
+        self.assertEqual(self.alarms(), [])
+        with self.as_guardian(), self.guardian():                                        # ya lo reconoce
+            self.assertTrue(pkgseal._save(dict(STORE)))
+        self.assertEqual(self.alarms(), [])
+
+    def test_a_gate_that_ruled_and_does_not_answer(self):
+        with self.as_guardian(), self.guardian(), mock.patch.object(accounts, "gate_rules", lambda: False), \
+                mock.patch.object(accounts, "governs_mark", lambda: True), \
+                mock.patch.dict(accounts._GATE, {"seen": False}):
+            self.assertEqual(accounts.announce_intent("pkgseal", "0" * 64), "wait")
+
+    def test_without_a_gate_that_rules_it_is_written_as_always(self):
+        with self.guardian(), mock.patch.object(accounts, "gate_rules", lambda: False), \
+                mock.patch.object(accounts, "governs_mark", lambda: False), \
+                mock.patch.dict(accounts._GATE, {"seen": False}):
+            self.assertEqual(accounts.announce_intent("pkgseal", "0" * 64), "none")
+
+    def test_the_keys_already_there_are_said_again(self):
+        """Revisión P5: si el fichero ya tiene esos bytes no se reescribe, pero se vuelve a decir (pone al día la foto
+        del gate tras un anuncio perdido)."""
+        src = os.path.join(self.tmp, "trusted.gpg")
+        with open(src, "wb") as f:
+            f.write(b"llavero")
+        said = []
+        with self.as_guardian(), self.guardian():
+            pkgseal._keep_keys([src])
+            with mock.patch.object(pkgseal, "_announce", lambda key, digest=None: said.append(key)):
+                pkgseal._keep_keys([src])
+        self.assertEqual(said, ["pkgseal-keys"])
+
+
 class SomeoneElseIsStillCritical(_Sealing):
     def test_root_rewriting_the_seal_after_a_pass(self):
         with self.as_guardian(), self.guardian():
@@ -79,7 +178,7 @@ class SomeoneElseIsStillCritical(_Sealing):
         """Root escribe otra cosa justo cuando el guardián anunció la suya: la huella no casa."""
         digest = hashlib.sha256(config.serialized(STORE)).hexdigest()
         with self.as_guardian(), self.guardian():
-            self.assertEqual(accounts.announce_intent("pkgseal", digest), {"ok": True})
+            self.assertEqual(accounts.announce_intent("pkgseal", digest), "ok")
         (config.state_dir() / "pkgseal.json").write_text('{"v": 1, "root": "otra"}')
         self.assertEqual(self.alarms(), ["pkgseal"])
 

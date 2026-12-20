@@ -142,6 +142,9 @@ def _record_pin(kind: str, text: str, detail: str, sev: str = "info", sig: str |
     _write_copy(text)
 
 
+_unsaid_copy: dict = {"text": None}   # la copia que un gate que manda aún no reconoció (no escrita)
+
+
 def _write_copy(text: str) -> None:
     """La copia fijada (maintainers.pinned) la escribe el guardián, y se lo dice al gate: un cambio en un fichero vigilado
     que no hace el guardián es un aviso crítico. Otra orden de arx se queda con el registro y su memoria."""
@@ -152,7 +155,12 @@ def _write_copy(text: str) -> None:
     try:
         from arx import accounts
         digest = hashlib.sha256(text.encode("ascii")).hexdigest()
-        accounts.announce_intent("maintainers", digest)   # antes: el gate lo reconoce aunque el anuncio llegue tarde
+        # antes, la huella: el gate lo reconoce aunque el anuncio de después llegue tarde. Si un gate que manda no la
+        # toma, no se escribe: queda pendiente y lo vuelve a intentar la consulta siguiente (pinned)
+        if accounts.announce_intent("maintainers", digest) == "wait":
+            _unsaid_copy["text"] = text
+            return
+        _unsaid_copy["text"] = None
         tmp = p.with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "w", encoding="ascii") as f:
@@ -174,6 +182,10 @@ def pinned(record: bool = True) -> dict:
     except Exception:  # noqa: BLE001 - sin registro legible: la copia, si la hay
         logged = None
     copy = _read_text(_pinned_path())
+    pending = _unsaid_copy["text"]
+    if pending is not None:   # lo que el gate no tomó la vez anterior: otra vez, antes de comparar
+        _write_copy(pending)
+        copy = _read_text(_pinned_path())
     anchor = (logged or {}).get("text") or None
     if anchor is None and copy and read_maintainers(copy):
         anchor = copy          # anotado, pero el registro ya no lo tiene a mano (lo dice la verificación del registro)
@@ -192,7 +204,7 @@ def pinned(record: bool = True) -> dict:
     state = "ok"
     if logged and logged.get("incoherent"):
         state, why = "tampered", "the chained log holds pins or rotations that do not follow from the first one"
-    if copy is not None and logged and copy != logged.get("text"):
+    if copy is not None and logged and copy != logged.get("text") and _unsaid_copy["text"] != logged.get("text"):
         state, why = "tampered", "the pinned copy is not the one in the chained log"
     if disk != anchor:
         sig = _read_text(ROTATION_SIG) or ""

@@ -93,13 +93,29 @@ def root_of(store: dict) -> str:
     return hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
 
 
-def _save(store: dict) -> None:
-    _announce_intent("pkgseal", hashlib.sha256(config.serialized(store)).hexdigest())
+RETRY_UNSAID_S = 60.0   # lo que no se pudo escribir porque el gate no tomó su huella, se reintenta tan pronto
+_unsaid = [0.0]         # monotonic desde el que la pasada vuelve a tocar (0: nada pendiente)
+
+
+def _save(store: dict, said: bool = False) -> bool:
+    """Escribe el sello si el gate tomó antes su huella (o no hay gate que mande; `said`: ya se le dijo). Si no, no
+    escribe: la pasada vuelve en RETRY_UNSAID_S. Devuelve si se escribió."""
+    if not said and not _may_write("pkgseal", hashlib.sha256(config.serialized(store)).hexdigest()):
+        return False
     config.write_json(_path(), store)
     with _lock:
         _mem.update(sig=None, store=None)
         _bind.update(key=None)
     _announce("pkgseal")
+    return True
+
+
+def _may_write(key: str, digest: str) -> bool:
+    """La huella de lo que se va a escribir, al gate primero: «wait» = no escribir ahora (y la pasada vuelve pronto)."""
+    if _announce_intent(key, digest) == "wait":
+        _unsaid[0] = time.monotonic() + RETRY_UNSAID_S
+        return False
+    return True
 
 
 def _announce(key: str, sha256: str | None = None) -> None:
@@ -112,14 +128,14 @@ def _announce(key: str, sha256: str | None = None) -> None:
         pass
 
 
-def _announce_intent(key: str, sha256: str) -> None:
+def _announce_intent(key: str, sha256: str) -> str:
     """Y antes de escribirlo, la huella de lo que va a escribir: el gate lo reconoce aunque el anuncio de después llegue
-    tarde (un guardián ocupado, un gate que tarda en contestar)."""
+    tarde (un guardián ocupado, un fsync del directorio que tarda mientras dpkg vuelca a disco)."""
     try:
         from arx import accounts
-        accounts.announce_intent(key, sha256)
+        return accounts.announce_intent(key, sha256)
     except Exception:  # noqa: BLE001 - sin gate con cuentas no hay a quién decírselo
-        pass
+        return "none"
 
 
 # ── el sello, atado al registro (revisión C2) ─────────────────────────────────
@@ -336,10 +352,12 @@ def _keep_keys(files: list[str]) -> None:
         try:   # lo mismo que ya hay: ni se reescribe (cada pasada lo cambiaba de inodo y el gate tenía que mirarlo)
             with open(p, "rb") as fh:
                 if hashlib.sha256(fh.read(len(data) + 1)).hexdigest() == digest:
+                    _announce("pkgseal-keys", digest)   # y se vuelve a decir: pone al día al gate si un anuncio se perdió
                     return
         except OSError:
             pass
-        _announce_intent("pkgseal-keys", digest)
+        if not _may_write("pkgseal-keys", digest):
+            return
         tmp = p.with_suffix(".tmp")
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
         with os.fdopen(fd, "wb") as fh:
@@ -406,6 +424,8 @@ def due(now: float | None = None) -> bool:
     if _backend() not in ("dpkg", "rpm"):
         return False
     now = time.monotonic() if now is None else now
+    if _unsaid[0] and now >= _unsaid[0]:
+        return True   # lo que el gate no tomó la vez anterior
     try:
         from arx.modules import pkgdb
         gen = pkgdb.generation()
@@ -421,6 +441,7 @@ def update_safely(record=None) -> None:
         from arx.modules import pkgdb
         _last[1] = pkgdb.generation()
         _last[0] = time.monotonic()
+        _unsaid[0] = 0.0
         res = update(record=record)
         if res.get("left"):     # una transacción grande: lo que quedó, en un minuto (no en seis horas)
             _last[0] = time.monotonic() - EVERY_S + 60
@@ -639,6 +660,9 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         # C2: primero el registro (con la raíz nueva, la de antes y las huellas fijadas), después el fichero: un corte
         # entre los dos deja un fichero con la raíz anterior, que el registro también nombra
         store["sealed_at"] = int(now)
+        if not _may_write("pkgseal", hashlib.sha256(config.serialized(store)).hexdigest()):
+            # el gate no tomó la huella: ni registro ni fichero (el registro nombraría una raíz que el disco no tiene)
+            return {"pkgs": len(pkgs), "unsaid": True}
         from arx.modules import response
         entry = {"kind": "pkg_manifest_sealed", "sev": "info", "root": store["root"], "prev": old_root,
                  "anchors": sorted(anchors), "packages": len(pkgs),
@@ -649,7 +673,7 @@ def update(record=None, now: float | None = None, download: bool = True, status_
                  + ("; " + "; ".join(events) if events else "")}
         _remember_seal(entry)
         response.record(entry)
-        _save(store)
+        _save(store, said=True)
         _remember_seal(entry, saved=True)
     elif store != before:
         _save(store)

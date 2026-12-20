@@ -73,6 +73,12 @@ def observe(ts: float | None, source: str) -> bool:
         return False
     cur = mark()
     if ts <= cur:
+        pending = _unsaid["data"]
+        if pending is not None and config.in_service():   # lo que el gate no tomó la vez anterior
+            try:
+                _write(pending)
+            except OSError:
+                pass
         return False
     with _lock:
         _mem["t"] = float(ts)
@@ -83,10 +89,7 @@ def observe(ts: float | None, source: str) -> bool:
         # el fichero lo escribe el guardián (y se lo dice al gate); otra orden de arx deja la marca en su memoria y en
         # el registro: un cambio en un fichero vigilado que no hace el guardián es un aviso crítico del gate
         if config.in_service():
-            data = {"t": float(ts), "src": str(source)[:80], "seen_at": local}
-            _announce_intent(data)
-            config.write_json(_path(), data)
-            _announce()
+            _write({"t": float(ts), "src": str(source)[:80], "seen_at": local})
     except OSError:
         pass
     if log_it:
@@ -108,14 +111,25 @@ def _announce() -> None:
         pass
 
 
-def _announce_intent(data: dict) -> None:
-    """Antes de escribirlo, la huella de lo que se va a escribir (el gate lo reconoce aunque el anuncio llegue tarde)."""
+_unsaid: dict = {"data": None}
+
+
+def _write(data: dict) -> bool:
+    """El fichero, solo si el gate tomó antes la huella de lo que se va a escribir (o no hay gate que mande); si no, queda
+    pendiente (la marca sigue en memoria) y se vuelve a intentar en la observación siguiente."""
     try:
         import hashlib
         from arx import accounts
-        accounts.announce_intent("trusttime", hashlib.sha256(config.serialized(data)).hexdigest())
+        said = accounts.announce_intent("trusttime", hashlib.sha256(config.serialized(data)).hexdigest())
     except Exception:  # noqa: BLE001 - sin gate con cuentas no hay a quién decírselo
-        pass
+        said = "none"
+    if said == "wait":
+        _unsaid["data"] = data
+        return False
+    _unsaid["data"] = None
+    config.write_json(_path(), data)
+    _announce()
+    return True
 
 
 def now() -> float:

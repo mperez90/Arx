@@ -3803,6 +3803,8 @@ class Keeper:
         if ok:
             self.files[key] = cur
             w.update(sig=(sig,) if sig is not None else None, since=0.0, told=None)
+            if key in SERVICE_ONLY and isinstance(cur, dict):   # la huella anunciada antes, ya usada: no vale más
+                ((getattr(self, "expect", None) or {}).get(key) or {}).pop(cur.get("sha256"), None)
         return {"ok": ok, **({} if ok else {"why": "grant"})}
 
     def _announced_accounts(self, want) -> dict | None:
@@ -4677,12 +4679,17 @@ def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = 819
     for wait in (0.0, *BUSY_RETRY_S):
         if wait:
             time.sleep(wait)   # el gate atiende un cuerpo cada vez: si está con otro, se vuelve a pedir
+        # quién es el gate, ANTES de conectar: preguntarlo a systemd puede tardar, y el gate solo espera la petición
+        # REQUEST_DEADLINE_S desde que acepta (una comprobación lenta la dejaba fuera de plazo y se perdía)
+        gate = _main_pid("arx-gate.service")
+        if gate is None:
+            return None
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                 s.settimeout(timeout)
                 s.connect(path)
                 peer = _peer_pid(s)
-                if peer is None or peer != _main_pid("arx-gate.service"):
+                if peer is None or peer != gate:
                     return None
                 r = exchange(s, req, limit)
         except (OSError, ValueError):
