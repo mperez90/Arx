@@ -19,6 +19,7 @@ con el análisis del motor si lo hubo. Nada se repite cada barrido.
 """
 from __future__ import annotations
 
+import collections
 import copy
 import functools
 import glob
@@ -107,6 +108,7 @@ LEARNING_KINDS = frozenset({
     "hidden_mount", "system_binary_modified", "bpf_load",
     # revisión 0.1.2 (04-A1/A2/A3/M8): la salud del propio guardián no depende de lo normal del servidor
     "disk_full", "disk_low", "sensor_down", "detector_failed", "state_corrupt", "log_flooded",
+    "own_memory",   # su memoria cerca del tope
     # revisión de L1 (#7): el escudo del núcleo incompleto se avisa también al aprender
     "kernel_shield_degraded",
     # 0.1.2 · canarios (idea A): el eco externo de un cebo no depende de lo normal del servidor
@@ -1343,6 +1345,29 @@ def _sudo_says_admin(name: str, now: float | None = None) -> bool | None:
     return False if r.returncode in (0, 1) else None
 
 
+_sudo_said: dict = {}   # cuenta → (firma de admins, monotonic, respuesta)
+SUDO_SAID_MAX = 1024
+
+
+def _sudo_says_admin_cached(name: str, now: float | None = None) -> bool | None:
+    """`_sudo_says_admin`, guardado con la firma de `admins` (sudoers y lo que incluye, passwd, group, nsswitch.conf…) y
+    una hora como mucho: sin `sudo -l` en cada repaso, y quitarle sudo a alguien se ve en una hora aunque la firma no
+    lo recoja."""
+    from arx.modules import admins
+    now = time.monotonic() if now is None else now
+    sig = admins.signature()
+    hit = _sudo_said.get(name)
+    if hit and hit[0] == sig and 0 <= now - hit[1] < GATE_ADMINS_EVERY_S:
+        return hit[2]
+    said = _sudo_says_admin(name, now)
+    if said is not None:
+        _sudo_said.pop(name, None)
+        _sudo_said[name] = (sig, now, said)
+        while len(_sudo_said) > SUDO_SAID_MAX:
+            _sudo_said.pop(next(iter(_sudo_said)))
+    return said
+
+
 def _is_admin_uid(uid: int) -> bool:
     """¿Administra esta cuenta? Sus grupos (sudo, wheel, admin) por NSS, también los de LDAP/SSSD; lo que nombra
     sudoers; y, si nada de eso lo dice, `sudo -l`. Sin poder saberlo, sí: el gate nunca deniega a quien quizá
@@ -1368,7 +1393,7 @@ def _is_admin_uid(uid: int) -> bool:
                 or f"#{uid}" in listed:
             return True
         if runcmd.tool("sudo"):
-            said = _sudo_says_admin(p.pw_name)
+            said = _sudo_says_admin_cached(p.pw_name)
             return True if said is None else said
         return p.pw_name in response._admin_accounts()
     except OSError:
@@ -2819,6 +2844,7 @@ def _vitals_tick() -> None:
     """Cada vuelta, antes del barrido: sitio en disco, estado corrupto, hilos de sensores, y lo que esperaba en memoria
     por el disco lleno (al volver el sitio, se escribe en orden)."""
     from arx.modules import logchain
+    _quietly(_drain_stray_signals, None)   # las señales que apuntó su manejador
     # primero lo que esperaba en memoria (si ya cabe, el disco deja de contar como lleno en esta misma vuelta)
     _quietly(lambda: logchain.flush_queued(response._incidents_path()), 0)
     _quietly(config.flush_overlays, 0)
@@ -2827,6 +2853,99 @@ def _vitals_tick() -> None:
     _quietly(vitals.check_sensors, None)
     for rec in vitals.take_records():
         _quietly(lambda rec=rec: response.record(rec), None)
+
+
+# ── la memoria propia ───────────────────────────────────
+# Un hilo propio, no el barrido: ahogado por memoria, el barrido es justo lo que se frena. Mira el cgroup cada
+# vitals.MEM_CHECK_S; si toca, el guardián se reinicia él mismo de forma ordenada: lo apunta en el registro, avisa por
+# los canales, deja la marca para su ExecStopPost (no es una parada) y sale por el mismo camino que una parada
+# (atexit: la memoria de red, la de DNS, las ventanas de autenticación y el tiempo observado se guardan). systemd lo
+# vuelve a arrancar a los RestartSec (Restart=always); si no pudiera, arx-revive.timer.
+_memwatch_on = [False]
+
+
+_stray_signals: collections.deque = collections.deque(maxlen=32)
+
+
+def _stray_signal(signum, _frame) -> None:
+    """SIGHUP o SIGINT al guardián del servicio: nadie de Arx los manda y systemd da por limpia la salida que causan (así
+    pasaría por una parada ordenada). No se sale. Solo se apunta (un manejador corre entre dos instrucciones del hilo
+    principal: ni cerrojos ni E/S aquí, que ese hilo puede tenerlos tomados); lo dice la vuelta siguiente."""
+    _stray_signals.append(signum)
+
+
+def _drain_stray_signals() -> None:
+    """Lo que apuntó el manejador, como aviso (una vez por hora y señal)."""
+    import signal as _signal
+    while _stray_signals:
+        try:
+            signum = _stray_signals.popleft()
+        except IndexError:
+            return
+        name = _signal.Signals(signum).name
+        vitals.report({"sev": "high", "kind": "self_tamper", "item": name,
+                       "detail": tr("the guard received {sig} and ignored it: only a stop that Arx decides ends it",
+                                    sig=name),
+                       "why": tr("nothing in Arx sends that signal to its guard; look at who did"),
+                       "fp_key": f"self_tamper|signal|{name}|{int(time.time()) // 3600}"})
+
+
+def _ignore_stray_signals() -> None:
+    import signal as _signal
+    for sig in (_signal.SIGHUP, _signal.SIGINT):
+        _signal.signal(sig, _stray_signal)
+
+
+def _memwatch_start(cfg: dict) -> bool:
+    if _memwatch_on[0] or not vitals.own_cgroup():
+        return False
+    _memwatch_on[0] = True
+
+    def loop() -> None:
+        while True:
+            time.sleep(vitals.MEM_CHECK_S)
+            try:
+                _drain_stray_signals()   # también si el barrido está parado
+                vitals.trim_malloc()   # cada 5 min, lo que glibc retiene libre vuelve al sistema
+                act = vitals.check_memory()
+            except Exception as _err:  # noqa: BLE001 - un fallo al leer el cgroup no tumba nada
+                vitals.swallowed("guard._memwatch_start.loop", _err)
+                continue
+            if act:
+                _memory_restart(cfg, act)
+                return
+
+    threading.Thread(target=loop, name="arx-memwatch", daemon=True).start()
+    return True
+
+
+def _memory_restart(cfg: dict, act: dict, exit_now=None) -> None:
+    """El reinicio ordenado por memoria: registro, aviso, marca y salida (la hace `exit_now`; en las pruebas, otra)."""
+    import socket
+    from arx.modules import selfprotect, service
+    m = act.get("reading") or {}
+    n = vitals.memory_restart_done()
+    mem = vitals.memory_text(m)
+    detail = tr("Arx restarted itself in an orderly way because of its memory ({mem}); what it keeps when stopping "
+                "was saved and systemd starts it again in seconds", mem=mem)
+    if n >= 3:
+        detail += " · " + tr("{n} recent restarts: its memory keeps growing (see arx doctor)", n=n)
+    _quietly(lambda: response.record({"kind": "self_memory_restart", "sev": "crit" if n >= 3 else "high",
+                                      "detail": detail, "reason": act.get("reason"), "anon": m.get("anon"),
+                                      "cap": vitals.memory_limit(m), "events_high": m.get("events_high"),
+                                      "pressure_full_avg60": vitals._full60(m), "restarts_recent": n}), None)
+    import secrets
+    nonce = secrets.token_hex(16)
+    # el valor que confirma la marca, primero al gate (solo el guardián puede anunciarlo) y después en la marca
+    _quietly(lambda: selfprotect.ask_gate({"op": "memory_restart", "invocation": os.environ.get("INVOCATION_ID") or "",
+                                           "nonce": nonce}, timeout=3.0), None)
+    _quietly(lambda: service.mark_memory_restart(nonce), False)
+    print("  ⚠ " + detail, flush=True)
+    if notify.channels(cfg):
+        _quietly(lambda: notify.send(tr("♻ {host}: {detail}", host=socket.gethostname(), detail=detail), cfg,
+                                     budget_s=20.0), None)
+    _quietly(persist_watch_status, None)
+    (exit_now or selfprotect.exit_now)(0)
 
 
 def _sweep_failed(e: BaseException, cfg: dict) -> None:
@@ -2916,6 +3035,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         verbose: bool = False) -> int:
     if hasattr(sys.stdout, "reconfigure"):  # bajo systemd, sin esto el journal queda vacío
         sys.stdout.reconfigure(line_buffering=True)
+    if not once and hangguard.in_service():   # el asignador, antes de que arranque ningún hilo
+        _quietly(vitals.tune_malloc, False)
     cfg = config.load_config()
     if not cfg:
         print(tr("Arx is not configured. Run:  arx setup"))
@@ -3064,6 +3185,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _register_sensors(_wakeup)
         if hangguard.in_service():   # L4-8: quien vigila a los hilos (y saca al que se queda en el núcleo); solo
             _quietly(hangguard.start, None)   # en el servicio de systemd, como root en Linux
+            _quietly(lambda: _memwatch_start(cfg), False)   # su memoria, antes del tope
             _quietly(response.reapply_overmounts, None)   # revisión L4 ronda 3: lo tapado vuelve a taparse al arrancar
         _quietly(persist_watch_status, None)
         _quietly(_canary_ops_start, None)   # 0.1.2 · canarios (X1): lo de la CLI con los cebos, aquí; su pid, apuntado
@@ -3109,10 +3231,14 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # (0.1.2 · apagado: por el mismo camino que con ella, desde su hilo y sin interrumpir al principal)
         from arx import obstime
         atexit.register(lambda: _quietly(obstime.save_now, None))
+        from arx.modules import privwatch as _privwatch   # revisión A6: lo que escale hasta el siguiente guardián
+        atexit.register(lambda: _quietly(_privwatch.save_exit, False))
         import signal as _signal
         if response._is_linux_root() and threading.current_thread() is threading.main_thread() and \
                 _signal.getsignal(_signal.SIGTERM) in (_signal.SIG_DFL, None):
             _quietly(lambda: selfprotect.StopPolicy({}, unit=_unit).install(), None)
+        if hangguard.in_service() and threading.current_thread() is threading.main_thread():
+            _quietly(_ignore_stray_signals, None)
     if pending:
         _quietly(lambda: _pending_shutdown_notice(cfg), None)
     # B1 (revisión 0.1.2, 04-B1): lo ya enviado a la consola en esta sesión, acotado (crecía sin fin con la flota)

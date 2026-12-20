@@ -253,19 +253,45 @@ def ssh_ports() -> set[int]:
 
 
 _LISTEN_RE = re.compile(r"^Listen=(?:\S*:)?(\d{1,5}) \(Stream\)\s*$", re.M)
+_LISTEN_PORT_RE = re.compile(r"(?:^|:)(\d{1,5})$")
 _ssh_socket_cache: dict = {"at": None, "v": frozenset()}
+
+
+def _ssh_socket_ports_dbus() -> set[int] | None:
+    """Lo que escucha ssh.socket o sshd.socket según systemd, por su socket privado de D-Bus (sin procesos): lo que
+    está en vigor, también tras editar un drop-in y recargar. None si no se pudo preguntar (sin root, sin systemd)."""
+    if not (hasattr(os, "geteuid") and os.geteuid() == 0):
+        return None
+    try:
+        from arx import sdbus
+        got = sdbus.show_raw(("ssh.socket", "sshd.socket"), ("Listen",), iface="org.freedesktop.systemd1.Socket")
+    except Exception as _err:  # noqa: BLE001 - sin D-Bus, `systemctl show` como antes
+        vitals.swallowed("response._ssh_socket_ports_dbus", _err)
+        return None
+    if got is None:
+        return None
+    ports = set()
+    for props in got.values():
+        for item in props.get("Listen") or []:
+            if isinstance(item, (list, tuple)) and len(item) == 2 and item[0] == "Stream":
+                m = _LISTEN_PORT_RE.search(str(item[1]))
+                if m and 0 < int(m.group(1)) < 65536:
+                    ports.add(int(m.group(1)))
+    return ports
 
 
 def _ssh_socket_ports() -> set[int]:
     """Revisión S9: con ssh.socket (Ubuntu ≥ 22.10) quien escucha es el PID 1 y el puerto lo dice la unidad de socket
     (`ListenStream=`), que puede no coincidir con sshd_config. Lo que systemd dice que escucha para ssh.socket o
-    sshd.socket."""
+    sshd.socket: por D-Bus (sin procesos) y, si no se puede, con `systemctl show`."""
     now = time.monotonic()
     at = _ssh_socket_cache["at"]
     if at is not None and 0 <= now - at < SSHD_LISTEN_TTL_S:
         return set(_ssh_socket_cache["v"])
-    out = recon._run(["systemctl", "show", "-p", "Listen", "ssh.socket", "sshd.socket"]) or ""
-    ports = {int(p) for p in _LISTEN_RE.findall(out) if 0 < int(p) < 65536}
+    ports = _ssh_socket_ports_dbus()
+    if ports is None:
+        out = recon._run(["systemctl", "show", "-p", "Listen", "ssh.socket", "sshd.socket"]) or ""
+        ports = {int(p) for p in _LISTEN_RE.findall(out) if 0 < int(p) < 65536}
     _ssh_socket_cache.update(at=now, v=frozenset(ports))
     return ports
 

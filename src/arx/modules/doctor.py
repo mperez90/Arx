@@ -270,6 +270,7 @@ def check_vitals(c: dict) -> dict:
     v = w.get("vitals") if isinstance(w, dict) else None
     if not v:
         return _check("vitals", WARN, tr("the guard has not reported its health yet"), _not_reported_fix())
+    v = vitals.with_live_memory(v)   # la memoria de su cgroup, leída ahora
     bad, warn = vitals.problems(v)
     try:   # 05-B R7: lo que el gate apartó sin decir nada (lo guarda en su estado)
         gate_silenced = gate.status().get("silenced")
@@ -286,8 +287,11 @@ def check_vitals(c: dict) -> dict:
     bad += net
     if bad:
         disk = (v.get("disk") or {})
+        mem_bad = bool(vitals.memory_problems(v.get("memory"))[0])
         fix = tr("free space where Arx keeps its state (/var/lib/arx): it keeps what it could not write in memory and "
                  "writes it when there is room") if disk.get("full") else \
+            tr("Arx restarts itself in an orderly way before its cap; to profile what grows:  sudo arx profile "
+               "--memory --seconds 3600") if mem_bad else \
             tr("see what failed:  journalctl -u arx -n 100  ·  if it persists:  sudo systemctl restart arx")
         return _check("vitals", FAIL, " · ".join(bad + warn), fix)
     if warn:
