@@ -2903,11 +2903,14 @@ def _memwatch_start(cfg: dict) -> bool:
         return False
     _memwatch_on[0] = True
 
+    from arx.modules import selfprotect
+
     def loop() -> None:
         while True:
             time.sleep(vitals.MEM_CHECK_S)
             try:
                 _drain_stray_signals()   # también si el barrido está parado
+                selfprotect.poll_stop()   # R7b: el SIGTERM apuntado sin el hilo que decide, a los 10 s como mucho
                 vitals.trim_malloc()   # cada 5 min, lo que glibc retiene libre vuelve al sistema
                 act = vitals.check_memory()
             except Exception as _err:  # noqa: BLE001 - un fallo al leer el cgroup no tumba nada
