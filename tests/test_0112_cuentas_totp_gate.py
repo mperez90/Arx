@@ -263,7 +263,9 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
         # gatepin (relevo): task_kill apunta la señal misma (en r7 desde el contexto), no una marca
         marks = {"open": bpflsm.SECRET_MARK, "unlink": bpflsm.PIN_MARK, "rename": bpflsm.PIN_MARK,
                  "umount": bpflsm.PIN_MARK, "map": bpflsm.MAPW_MARK, "kill": -bpflsm.EPERM,
-                 "ptrace": bpflsm.PTRACE_MARK}
+                 "ptrace": bpflsm.PTRACE_MARK,
+                 # rev-gatepin7: ioctl y bloqueos con la misma regla (y la misma marca) que abrir los secretos
+                 "ioctl": bpflsm.SECRET_MARK, "lock": bpflsm.SECRET_MARK}
         for hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
             code = build(self.OFF, self.MAPS)
             n = len(code) // 8

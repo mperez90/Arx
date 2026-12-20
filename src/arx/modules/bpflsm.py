@@ -912,13 +912,19 @@ def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fil
 # el gate parado: el siguiente lo lee y avisa.
 SEC_HOOKS = {"open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink", "rename": "bpf_lsm_inode_rename",
              "umount": "bpf_lsm_sb_umount", "map": "bpf_lsm_bpf_map", "kill": "bpf_lsm_task_kill",
-             "ptrace": "bpf_lsm_ptrace_access_check"}
+             "ptrace": "bpf_lsm_ptrace_access_check", "ioctl": "bpf_lsm_file_ioctl", "lock": "bpf_lsm_file_lock"}
 SEC_MAPS = ("who", "files", "pins", "ids", "occupied", "tries")
-SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace")
+SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace", "l_ioctl", "l_lock")
+# revisión gatepin (rev-gatepin7): un descriptor de un fichero de `files` que alguien no registrado llegue a tener (el
+# reto del relevo pasa uno sin acceso por SCM_RIGHTS) no sirve para ioctl (FS_IOC_SETFLAGS: inmutable) ni para flock,
+# bloqueos o arrendamientos (F_SETLEASE): file_ioctl y file_lock con la misma regla que file_open
+SEC_FD_GUARD = ("l_ioctl", "l_lock")
 # 0.1.2 (gatepin): el relevo del gate en una actualización (gaterelay) se registra con su propio rol: pide los mapas del
 # conjunto como el guardián, y nadie de fuera (ni pid 1) lo mata, lo para ni lo traza (sec_kill/sec_ptrace)
 ROLE_RELAY = 5
-SEC_OPTIONAL = ("kill", "ptrace")   # si un núcleo no los acepta, el conjunto se crea igual (sin la guarda del relevo)
+SEC_OPTIONAL = ("kill", "ptrace", "ioctl", "lock")   # si un núcleo no los acepta, el conjunto se crea igual (sin la
+#                                                     guarda del relevo; sin la de ioctl y bloqueos, el relevo no da el
+#                                                     reto y no atiende cuentas)
 RELAY_OK_SIGNALS = (0, 17, 18, 23, 28, 15, 2)   # las inofensivas, y SIGTERM y SIGINT (decide él: StopPolicy)
 PIN_MARK = 250             # 250 = quitar, mover o desmontar lo fijado de los secretos (252 es el TPM, L3)
 MAPW_MARK = 249            # 249 = pedir un descriptor para escribir en sus mapas (251 es tpm-auth.key, L3)
@@ -1369,7 +1375,10 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("umount", "l_umount", sec_umount_program, b"arx_sec_umount"),
                 ("map", "l_map", sec_map_program, b"arx_sec_map"),
                 ("kill", "l_kill", sec_kill_program, b"arx_sec_kill"),
-                ("ptrace", "l_ptrace", sec_ptrace_program, b"arx_sec_ptrace"))
+                ("ptrace", "l_ptrace", sec_ptrace_program, b"arx_sec_ptrace"),
+                # file_ioctl(file, cmd, arg) y file_lock(file, cmd): el primer argumento es el mismo que el de file_open
+                ("ioctl", "l_ioctl", sec_open_program, b"arx_sec_ioctl"),
+                ("lock", "l_lock", sec_open_program, b"arx_sec_lock"))
 
 
 def kill_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int) -> bytes:

@@ -1470,12 +1470,13 @@ class N1TheClientChecksTheRelay(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def trusted(self, rec=None, ids=None, kernel=None, registered=True, holds=True):
+    def trusted(self, rec=None, ids=None, kernel=None, registered=True, holds=True, guarded=True):
         rec = self.rec if rec is None else rec
         with mock.patch.object(selfprotect, "gate_record", lambda: rec or None), \
                 mock.patch.object(selfprotect, "set_ids", lambda path: ids if ids is not None else self.rec["ids"]), \
                 mock.patch.object(selfprotect, "set_not_arx", lambda path, registered: self.fail(kernel)), \
                 mock.patch.object(selfprotect, "relay_holds_secrets", lambda pid, timeout=3.0: holds), \
+                mock.patch.object(selfprotect, "set_fd_guarded", lambda path: guarded), \
                 mock.patch.object(selfprotect, "relay_sender", lambda pid, path: registered and path == SET):
             return selfprotect.relay_trusted(31337)
 
@@ -1512,6 +1513,10 @@ class N1TheClientChecksTheRelay(unittest.TestCase):
         with mock.patch.object(selfprotect, "relay_trusted", lambda pid, timeout=3.0: True):
             got = selfprotect.ask_gate({"op": "status"}, path=self.sock, timeout=2.0)
         self.assertTrue(got["ok"])
+
+    def test_without_the_ioctl_and_lock_guard_the_challenge_is_not_asked(self):
+        """rev-gatepin7: sin file_ioctl y file_lock en el conjunto, el descriptor del reto daría algo: no se pide."""
+        self.assertFalse(self.trusted(guarded=False))
 
     def test_r2_a_hand_written_record_without_the_challenge_does_not_pass(self):
         """R2: el estado lo pudo escribir quien no es el gate (con su conjunto y su relevo registrado): sin el reto, no."""
@@ -1620,6 +1625,10 @@ class R2TheChallenge(unittest.TestCase):
         import fcntl
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         k.ops = selfprotect.RELAY_SERVED
+        k.proof_sets = [SET]
+        guard = mock.patch.object(selfprotect, "set_fd_guarded", lambda path: True)
+        guard.start()
+        self.addCleanup(guard.stop)
 
         class Conn:
             def __init__(self):
@@ -1641,6 +1650,29 @@ class R2TheChallenge(unittest.TestCase):
             with self.assertRaises(OSError):
                 os.read(c.fds[0], 1)               # no revela nada
         os.close(c.fds[0])
+
+    def test_without_the_fd_guard_the_relay_does_not_hand_it_out(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.ops = selfprotect.RELAY_SERVED
+        k.proof_sets = [SET]
+
+        class Conn:
+            sent = b""
+
+            def sendall(self, b):
+                Conn.sent += b
+        with mock.patch.object(selfprotect, "set_fd_guarded", lambda path: False):
+            k._relay_proof(Conn())
+        self.assertEqual(json.loads(Conn.sent), {"ok": False, "why": "fd guard"})
+
+    def test_the_set_guards_ioctl_and_locks_with_the_open_rule(self):
+        """El conjunto lleva file_ioctl y file_lock con el programa de file_open (el primer argumento es el mismo)."""
+        progs = {hook: build for hook, _link, build, _name in bpflsm.SEC_PROGRAMS}
+        self.assertIs(progs["ioctl"], bpflsm.sec_open_program)
+        self.assertIs(progs["lock"], bpflsm.sec_open_program)
+        self.assertEqual(bpflsm.SEC_HOOKS["ioctl"], "bpf_lsm_file_ioctl")
+        self.assertEqual(bpflsm.SEC_HOOKS["lock"], "bpf_lsm_file_lock")
+        self.assertEqual(set(bpflsm.SEC_FD_GUARD) - set(bpflsm.SEC_LINKS), set())
 
     def test_the_gate_does_not_hand_it_out(self):
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)

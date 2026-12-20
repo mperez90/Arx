@@ -1743,6 +1743,11 @@ class Keeper:
         if "relay_proof" not in (getattr(self, "ops", None) or ()):
             c.sendall(b'{"ok": false, "why": "op"}\n')
             return
+        sets = getattr(self, "proof_sets", None) or []
+        if not sets or not all(set_fd_guarded(p) for p in sets):
+            # sin la guarda de ioctl y bloqueos, el descriptor daría algo (marcar el fichero inmutable): no se da
+            c.sendall(b'{"ok": false, "why": "fd guard"}\n')
+            return
         fd = None
         try:
             fd = os.open(_totp_path(), O_NO_ACCESS | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) |
@@ -4807,7 +4812,15 @@ def relay_trusted(pid, timeout: float = 3.0) -> bool:
     path = os.path.join(bpflsm.pin_root(), str((rec or {}).get("name") or ""))
     if recorded_set_ok(path, rec) or not relay_sender(pid, path):
         return False
+    if not set_fd_guarded(path):
+        return False          # sin la guarda de ioctl y bloqueos en el conjunto, el reto no se pide (daría algo)
     return relay_holds_secrets(pid, timeout)
+
+
+def set_fd_guarded(path: str) -> bool:
+    """¿El conjunto tiene fijada la guarda de ioctl y bloqueos (file_ioctl, file_lock) sobre sus ficheros?"""
+    from arx.modules import bpflsm
+    return all(os.path.exists(os.path.join(path, n)) for n in bpflsm.SEC_FD_GUARD)
 
 
 O_NO_ACCESS = 3     # open(2): pide permiso de leer y de escribir y da un descriptor que no sirve para ninguna de las dos

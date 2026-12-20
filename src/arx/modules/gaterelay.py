@@ -645,6 +645,7 @@ class Relay:
             selfprotect._PREPARED["totp_key"] = selfprotect.totp_data_key(create=False)
             k = selfprotect.Keeper(self.cfg, watch_path=None)
             k.ops = selfprotect.RELAY_SERVED
+            k.proof_sets = [h.path for h in self.holds]   # el reto solo con la guarda de ioctl y bloqueos en todos
             if not k.serve(selfprotect.RELAY_SOCK):
                 raise OSError("socket")
             self.keeper = k
