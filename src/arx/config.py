@@ -593,15 +593,13 @@ def mnt_id(fd: int) -> int | None:
 
 
 def _fd_in_place(fd: int, path: str) -> bool:
-    """¿El directorio `fd` está en el montaje que ahora tiene el directorio de Arx de `path` (y en su mismo sistema de
-    ficheros)? Sin poder saberlo (sin /proc), sí."""
-    place = next((r for r in _rest_guard["roots"] if path == r or path.startswith(r + os.sep)), None)
-    if place is None:
-        return True
+    """¿El descriptor `fd` (el directorio donde se escribe `path`, o el fichero ya abierto) está en el montaje que
+    tiene ahora el directorio de `path`, y en su mismo sistema de ficheros? Uno abierto antes sobre lo que se quitó de
+    delante, no. Sin poder saber el montaje (sin /proc), por el dispositivo."""
     try:
         st = os.fstat(fd)
-        here = os.open(place, getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0)
-                       | getattr(os, "O_CLOEXEC", 0))
+        here = os.open(os.path.dirname(path) or os.sep, getattr(os, "O_PATH", os.O_RDONLY)
+                       | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0))
     except OSError:
         return False
     try:

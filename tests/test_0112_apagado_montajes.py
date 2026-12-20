@@ -336,6 +336,11 @@ class WhatIsWrittenThroughADescriptorGoesToTheMountOfNow(t._Clean):
         with open(path, "rb") as f:
             self.assertEqual(f.read(), b'{"a": 1}\n')
 
+    def test_what_is_mounted_inside_it_on_purpose_keeps_its_writes(self):
+        fd = self.other_fs_fd()
+        os.symlink("/dev", os.path.join(self.root, "dentro"))        # otro sistema de ficheros dentro de su directorio
+        config.write_check(os.path.join(self.root, "dentro", "x"), fd)   # el de ese directorio, ahora: escribe
+
     def test_outside_arxs_directories_nothing_is_looked_at(self):
         fd = self.other_fs_fd()
         config.write_check(os.path.join(self.d, "fuera", "x"), fd)
