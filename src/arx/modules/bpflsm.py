@@ -57,13 +57,15 @@ MAX_PROTECT = 4096
 MAX_DENIED = 4096
 MAX_ZONES = 256
 LOG_SIZE = 1 << 20
-# 0.1.2 (gatepin): fijado en el conjunto protegido, el programa del gate sigue negando mientras el gate lata; sin
-# latido durante este plazo (el gate no vuelve: Arx quitado a la fuerza, un fallo que se repite) deja de negar
+# 0.1.2 (gatepin): fijado en el conjunto protegido, el programa del gate mantiene la protección mientras el gate vuelve;
+# niega cuando el último latido del gate es más reciente que esto
 GATE_GRACE_S = 300
 GATE_GRACE_NS = GATE_GRACE_S * 1_000_000_000
-# Solo lo que alguien abre por ruta: el enlace (mantiene vivo el programa y sus mapas) y lo negado (el gate siguiente lo
-# lee antes de quitarlo). La política y el latido no se fijan: sin ruta, solo se llega por id, y eso lo niega modguard
-GATE_PINS = ("g_link", "g_denied")
+# Solo el enlace tiene ruta: mantiene vivo el programa y sus mapas. A lo negado llega el gate siguiente desde el enlace
+# (programa → mapas, por id); el conjunto solo da un descriptor de ese mapa al gate o al guardián registrados (o, para
+# leer, con el conjunto vacante). La política y el latido, por id, solo Arx (modguard)
+GATE_PINS = ("g_link",)
+IDS_ANY_FD = 2             # valor en «ids»: ningún descriptor (ni para leer) a quien no esté registrado
 
 
 # ── BTF ──────────────────────────────────────────────────────────────────────
@@ -262,9 +264,9 @@ def _s32(v: int) -> int:
 
 
 def _beat_ok(hb_fd: int | None) -> list:
-    """0.1.2 (gatepin): solo se niega si el gate latió hace menos de GATE_GRACE_S. Fijado, el programa sigue
-    enganchado aunque el gate muera; si el gate no vuelve, deja de negar solo (nada niega para siempre sin Arx).
-    Usa r0-r3 y r9 (el programa no la usa); con el latido viejo, a «allow»."""
+    """0.1.2 (gatepin): se niega cuando el gate latió hace menos de GATE_GRACE_S. Fijado, el programa sigue
+    enganchado aunque el gate muera, y mantiene la protección mientras el gate vuelve.
+    Usa r0-r3 y r9 (el programa no la usa)."""
     if hb_fd is None:
         return []
     return [st_w(10, -36, 0), ld_map_fd(1, hb_fd), mov_reg(2, 10), add_imm(2, -36), call(HELPER_MAP_LOOKUP),
@@ -633,15 +635,19 @@ class Enforcer:
             self.protected[cg] = unit
 
     def denials(self) -> list[dict]:
-        """Lo denegado desde la última vez: [{cgroup, unit, n, ino}]."""
+        """Lo denegado desde la última vez: [{cgroup, unit, n, ino}]. Cada entrada se consume al leerla (leer y borrar
+        en una llamada): en el mapa queda solo lo que nadie ha contado, que es lo que lee el gate siguiente si este
+        muere (revisión de gatepin, U1)."""
         out = []
-        for k, v in map_items(self.denied_fd, 8, 16).items():
+        for k in list(map_items(self.denied_fd, 8, 16)):
+            try:
+                v = map_take(self.denied_fd, k, 16)
+            except OSError:
+                continue
             cg = struct.unpack("<Q", k)[0]
-            n, ino = struct.unpack("<QQ", v)
-            new = n - self.seen.get(cg, 0)
-            if new > 0:
-                self.seen[cg] = n
-                out.append({"cgroup": cg, "unit": self.protected.get(cg), "n": new, "ino": ino})
+            n, ino = struct.unpack("<QQ", v[:16])
+            if n > 0:
+                out.append({"cgroup": cg, "unit": self.protected.get(cg), "n": n, "ino": ino})
         return out
 
     def beat(self) -> None:
@@ -660,15 +666,8 @@ class Enforcer:
         """0.1.2 (gatepin): fija el enlace (y lo negado) dentro del conjunto protegido de la autoprotección. Lo que
         protege ese conjunto lo protege a él: nadie más que el gate o el guardián registrados lo quita, lo mueve ni
         desmonta bpffs; lo negado, solo para leer (sus ids van antes a «ids»: gate_ids). Muerto el gate, el núcleo sigue
-        negando mientras dure el plazo del latido; el gate siguiente lee lo negado y lo sustituye por lo suyo."""
-        done = []
-        try:
-            for name, fd in zip(GATE_PINS, (self.link_fd, self.denied_fd)):
-                obj_pin(fd, os.path.join(path, name))
-                done.append(name)
-        except BaseException:
-            drop_gate_pins(path, done)
-            raise
+        negando mientras el gate vuelve; el gate siguiente lee lo negado y lo sustituye por lo suyo."""
+        obj_pin(self.link_fd, os.path.join(path, "g_link"))
         self.pinned = path
 
     def unpin(self) -> None:
@@ -1270,12 +1269,10 @@ def sec_umount_program(off: dict, m: dict) -> bytes:
 def sec_map_program(off: dict, m: dict) -> bytes:
     """bpf_map: un descriptor para escribir en un mapa del conjunto (su id en `ids`) solo el gate o el guardián
     registrados. Vacante, nadie (verificación de c0dbcc0, baja: un conjunto vacante solo se descarta). Para leer,
-    cualquiera."""
+    cualquiera, salvo lo marcado IDS_ANY_FD (lo negado del gate, que su programa escribe: un descriptor de lectura
+    bastaría para escribirlo desde otro programa): ese, ni para leer, salvo el registrado o, para leer, vacante."""
     return assemble([
         mov_reg(6, 1),
-        ldx_dw(2, 6, 8),                       # fmode
-        and_imm(2, FMODE_WRITE_BIT),
-        ("jeq_imm", 2, 0, "allow"),
         ldx_dw(1, 6, 0),                       # bpf_map
         ldx_w(8, 1, off["map_id"]),
         stx_w(10, 8, -32),
@@ -1283,6 +1280,16 @@ def sec_map_program(off: dict, m: dict) -> bytes:
         mov_reg(2, 10), add_imm(2, -32),
         call(HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "allow"),
+        ldx_w(9, 0, 0),                        # el valor (r9: sobrevive a las llamadas)
+        ldx_dw(2, 6, 8),                       # fmode
+        and_imm(2, FMODE_WRITE_BIT),
+        ("jeq_imm", 9, IDS_ANY_FD, "strict"),
+        ("jeq_imm", 2, 0, "allow"),            # para leer: cualquiera
+        ("ja", "who"),
+        "strict",
+        ("jne_imm", 2, 0, "who"),              # para escribir: solo el registrado
+        *_sec_vacant(m["occupied"], "allow"),  # para leer, vacante: el gate siguiente lo lee antes de descartarlo
+        "who",
         *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD), "allow"),
         mov_imm(7, MAPW_MARK),
         *_sec_tail(m["tries"]),
@@ -1531,18 +1538,75 @@ def timens_monotonic_offset_ns(path: str = "/proc/self/timens_offsets") -> int:
     return 0
 
 
-def stale_denials(path: str) -> tuple[list[dict], int | None]:
-    """Lo que negó el núcleo con el backend que fijó otro gate (lo lee el gate siguiente antes de quitarlo: G4):
-    ([{cgroup, n, ino}], id del mapa). Solo lectura; ([], None) si no hay o no se pudo abrir."""
+BPF_MAP_LOOKUP_AND_DELETE_ELEM, BPF_PROG_GET_FD_BY_ID, BPF_MAP_GET_FD_BY_ID = 21, 13, 14
+_TAKE_OK = [True]
+
+
+def map_take(fd: int, key: bytes, value_size: int) -> bytes:
+    """Lee y borra una entrada en una sola llamada (BPF_MAP_LOOKUP_AND_DELETE_ELEM, mapas hash desde 5.14); en núcleos
+    sin ella, leer y borrar (lo que llegue entre las dos se pierde, nunca se cuenta dos veces)."""
+    if _TAKE_OK[0]:
+        try:
+            got = _elem(BPF_MAP_LOOKUP_AND_DELETE_ELEM, fd, key, b"\0" * max(value_size, 8))
+            return got[:value_size]
+        except BpfError as e:
+            if e.errno not in (22, 95, 524):     # EINVAL, EOPNOTSUPP, ENOTSUPP: el núcleo no la tiene
+                raise
+            _TAKE_OK[0] = False
+    got = _elem(BPF_MAP_LOOKUP_ELEM, fd, key, b"\0" * max(value_size, 8))
+    _elem(BPF_MAP_DELETE_ELEM, fd, key)
+    return got[:value_size]
+
+
+def _gate_denied_fd(path: str) -> int | None:
+    """Desde el enlace fijado del gate: su programa y, de sus mapas, el de lo negado (para leer). Solo lo consigue el
+    registrado en el conjunto (o, vacante, para leer). None si no hay enlace o no se pudo."""
     try:
-        fd = obj_get(os.path.join(path, "g_denied"), BPF_F_RDONLY)
+        lfd = obj_get(os.path.join(path, "g_link"))            # un enlace solo se abre O_RDWR (no da más poder)
     except OSError:
+        return None
+    try:
+        prog_id = struct.unpack_from("<I", obj_info(lfd, 64), 8)[0]
+    finally:
+        os.close(lfd)
+    try:
+        pfd = _sys(BPF_PROG_GET_FD_BY_ID, _attr([(0, "I", prog_id)]))
+    except OSError:
+        return None
+    try:
+        ids = (ctypes.c_uint32 * 16)()
+        info = ctypes.create_string_buffer(232)
+        struct.pack_into("<I", info, 52, 16)                     # nr_map_ids
+        struct.pack_into("<Q", info, 56, ctypes.addressof(ids))  # map_ids
+        _sys(BPF_OBJ_GET_INFO_BY_FD, _attr([(0, "I", pfd), (4, "I", 232), (8, "Q", ctypes.addressof(info))]))
+        n = struct.unpack_from("<I", info.raw, 52)[0]
+    finally:
+        os.close(pfd)
+    for mid in list(ids)[:min(n, 16)]:
+        try:
+            mfd = _sys(BPF_MAP_GET_FD_BY_ID, _attr([(0, "I", mid), (8, "I", BPF_F_RDONLY)]))
+        except OSError:
+            continue
+        try:
+            if map_info(mfd)["name"] == "arx_denied":
+                return mfd
+        except OSError:
+            pass
+        os.close(mfd)
+    return None
+
+
+def stale_denials(path: str) -> tuple[list[dict], int | None]:
+    """Lo que negó el núcleo con el backend que fijó otro gate y nadie contó (el gate vivo consume cada entrada al
+    leerla): ([{cgroup, n, ino}], id del mapa). Se llega desde el enlace fijado; ([], None) si no hay o no se pudo."""
+    fd = _gate_denied_fd(path)
+    if fd is None:
         return [], None
     try:
         mid = map_info(fd)["id"]
         out = [{"cgroup": struct.unpack("<Q", k)[0], "n": struct.unpack("<QQ", v)[0],
                 "ino": struct.unpack("<QQ", v)[1]} for k, v in map_items(fd, 8, 16).items()]
-        return out, mid
+        return [d for d in out if d["n"] > 0], mid
     finally:
         os.close(fd)
 
@@ -1659,7 +1723,8 @@ class SecretGuard:
         done = []
         try:
             for name, mid in ids.items():
-                map_update(self.fds["ids"], struct.pack("<I", int(mid)), struct.pack("<I", 1))
+                value = IDS_ANY_FD if name == "g_denied" else 1
+                map_update(self.fds["ids"], struct.pack("<I", int(mid)), struct.pack("<I", value))
                 done.append(name)
                 self.ids[name] = int(mid)
         except BaseException:

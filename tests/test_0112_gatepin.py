@@ -21,6 +21,14 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import bpflsm, gate  # noqa: E402
 
+
+class AnyFds(dict):
+    def __missing__(self, key):
+        return 7
+
+    def __contains__(self, key):
+        return True
+
 OFF = {"file": 64, "f_inode": 40, "i_sb": 40, "i_ino": 64, "s_magic": 96, "s_dev": 16, "hook": 1}
 SHM_DEV = 25
 M64 = (1 << 64) - 1
@@ -189,27 +197,63 @@ class Pins(unittest.TestCase):
             self.assertTrue(made[name] & bpflsm.BPF_F_RDONLY_PROG, name)
         self.assertFalse(made[b"arx_denied"] & bpflsm.BPF_F_RDONLY_PROG)
 
-    def test_only_the_link_and_the_denials_are_pinned(self):
+    def test_only_the_link_is_pinned(self):
+        """Comprobación de la revisión: lo negado no tiene ruta (el gate siguiente llega desde el enlace)."""
         e, pinned = self.enforcer(), []
         with mock.patch.object(bpflsm, "obj_pin", lambda fd, path: pinned.append((fd, os.path.basename(path)))), \
                 mock.patch.object(bpflsm, "map_info", lambda fd: {"id": 100 + fd}):
             self.assertEqual(e.gate_ids(), {"g_denied": 114})
             e.pin_into("/sys/fs/bpf/arx-sec-1")
-        self.assertEqual(pinned, [(11, "g_link"), (14, "g_denied")])
+        self.assertEqual(pinned, [(11, "g_link")])
+        self.assertEqual(bpflsm.GATE_PINS, ("g_link",))
         self.assertEqual(e.pinned, "/sys/fs/bpf/arx-sec-1")
 
-    def test_a_half_pin_is_undone(self):
-        e, dropped = self.enforcer(), []
-
-        def pin(fd, path):
-            if fd == 14:
-                raise OSError(17, "exists")
-        with mock.patch.object(bpflsm, "obj_pin", pin), \
-                mock.patch.object(bpflsm, "drop_gate_pins", lambda path, names=None: dropped.append(list(names))), \
-                self.assertRaises(OSError):
+    def test_a_failed_pin_leaves_nothing_pinned(self):
+        e = self.enforcer()
+        with mock.patch.object(bpflsm, "obj_pin", side_effect=OSError(17, "exists")), self.assertRaises(OSError):
             e.pin_into("/p")
-        self.assertEqual(dropped, [["g_link"]])
         self.assertIsNone(e.pinned)
+
+    def test_the_live_gate_consumes_what_it_counts(self):
+        """U1: cada entrada de lo negado se lee y se borra en una llamada; lo que queda es lo que nadie contó."""
+        e, store = self.enforcer(), {struct.pack("<Q", 7): struct.pack("<QQ", 3, 99)}
+        e.protected = {7: "web.service"}
+
+        def take(fd, key, vs):
+            return store.pop(key)
+        with mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, limit=0: dict(store)), \
+                mock.patch.object(bpflsm, "map_take", take):
+            self.assertEqual(e.denials(), [{"cgroup": 7, "unit": "web.service", "n": 3, "ino": 99}])
+            self.assertEqual(e.denials(), [])                      # ya contado: no vuelve a salir
+        self.assertEqual(store, {})
+
+    def test_map_take_falls_back_on_old_kernels(self):
+        calls = []
+
+        def elem(cmd, fd, key, value=None, flags=0):
+            calls.append(cmd)
+            if cmd == bpflsm.BPF_MAP_LOOKUP_AND_DELETE_ELEM:
+                raise bpflsm.BpfError(22, "Invalid argument")
+            return struct.pack("<QQ", 5, 1) if cmd == bpflsm.BPF_MAP_LOOKUP_ELEM else None
+        self.addCleanup(bpflsm._TAKE_OK.__setitem__, 0, True)
+        with mock.patch.object(bpflsm, "_elem", elem):
+            self.assertEqual(bpflsm.map_take(3, b"k" * 8, 16), struct.pack("<QQ", 5, 1))
+            self.assertEqual(bpflsm.map_take(3, b"k" * 8, 16), struct.pack("<QQ", 5, 1))
+        self.assertEqual(calls, [bpflsm.BPF_MAP_LOOKUP_AND_DELETE_ELEM, bpflsm.BPF_MAP_LOOKUP_ELEM,
+                                 bpflsm.BPF_MAP_DELETE_ELEM, bpflsm.BPF_MAP_LOOKUP_ELEM, bpflsm.BPF_MAP_DELETE_ELEM])
+
+    def test_the_set_refuses_any_descriptor_of_the_denials_to_the_unregistered(self):
+        """Comprobación de la revisión: lo negado va en «ids» con IDS_ANY_FD; el programa del conjunto mira ese valor
+        antes de mirar si es para escribir (lectura vacante aparte)."""
+        g = bpflsm.SecretGuard("/p", {"ids": 5}, {}, True)
+        done = []
+        with mock.patch.object(bpflsm, "map_update", lambda fd, k, v: done.append(struct.unpack("<I", v)[0])):
+            g.guard_ids({"g_denied": 113})
+        self.assertEqual(done, [bpflsm.IDS_ANY_FD])
+        code = bpflsm.sec_map_program({"map_id": 48, "group_leader": 1, "start": 2}, AnyFds())
+        imms = {struct.unpack("<i", code[i + 4:i + 8])[0] for i in range(0, len(code), 8) if code[i] == 0x15}
+        self.assertIn(bpflsm.IDS_ANY_FD, imms)
+        self.assertTrue(reachable(code))
 
     def test_drop_gate_pins_takes_only_the_gates_and_ignores_missing(self):
         d = tempfile.mkdtemp()
@@ -235,6 +279,133 @@ class Pins(unittest.TestCase):
                 mock.patch.object(bpflsm.time, "monotonic_ns", return_value=1500 * 10 ** 9):
             e.beat()
         self.assertEqual(got, [(16, 500 * 10 ** 9)])
+
+
+class SetVM:
+    """Lo justo para ejecutar sec_map_program: memoria por bytes, los mapas del conjunto y los ayudantes de _sec_who.
+    Para al llegar a la marca de negación (deny) o a la salida con 0 (allow)."""
+    M64 = (1 << 64) - 1
+
+    def __init__(self, maps: dict, tables: dict, me: tuple, leader_start_ticks: int, off: dict):
+        self.mem: dict[int, int] = {}
+        self.maps, self.tables, self.me, self.off = maps, tables, me, off
+        self.task, self.leader = 0x6000, 0x7000
+        self.put(self.task + off["group_leader"], 8, self.leader)
+        self.put(self.leader + off["start"], 8, leader_start_ticks * bpflsm.NSEC_PER_TICK)
+        self.heap = 0x900000
+
+    def put(self, addr, size, value):
+        for i in range(size):
+            self.mem[addr + i] = (value >> (8 * i)) & 0xFF
+
+    def get(self, addr, size):
+        return sum(self.mem.get(addr + i, 0) << (8 * i) for i in range(size))
+
+    def run(self, code: bytes, ctx: int) -> str:
+        r = [0] * 11
+        r[1], r[10] = ctx, 0x7FFF0000
+        insns = [struct.unpack_from("<BBhi", code, i) for i in range(0, len(code), 8)]
+        deny_at = next(i for i, (op, regs, _o, imm) in enumerate(insns)
+                       if op == 0xB7 and regs & 0xF == 7 and imm == bpflsm.MAPW_MARK)
+        pc = 0
+        for _ in range(5000):
+            if pc == deny_at:
+                return "deny"
+            op, regs, off, imm = insns[pc]
+            dst, src = regs & 0xF, regs >> 4
+            pc += 1
+            if op == 0xBF:
+                r[dst] = r[src]
+            elif op == 0xB7:
+                r[dst] = imm & self.M64
+            elif op == 0x07:
+                r[dst] = (r[dst] + imm) & self.M64
+            elif op == 0x57:
+                r[dst] &= imm & self.M64
+            elif op == 0x77:
+                r[dst] >>= imm
+            elif op == 0x37:
+                r[dst] //= imm
+            elif op in (0x79, 0x61):
+                r[dst] = self.get(r[src] + off, 8 if op == 0x79 else 4)
+            elif op in (0x7B, 0x63):
+                self.put(r[dst] + off, 8 if op == 0x7B else 4, r[src])
+            elif op in (0x7A, 0x62):
+                self.put(r[dst] + off, 8 if op == 0x7A else 4, imm & self.M64)
+            elif op == 0x18:
+                r[dst] = ("map", imm)
+                pc += 1
+            elif op in (0x15, 0x55):
+                if (r[dst] == (imm & self.M64)) == (op == 0x15):
+                    pc += off
+            elif op == 0x05:
+                pc += off
+            elif op == 0x85:
+                r[0] = self.helper(imm, r)
+            elif op == 0x95:
+                return "allow" if r[0] == 0 else f"exit {r[0]}"
+            else:
+                raise AssertionError(f"opcode {op:#x}")
+        raise AssertionError("no termina")
+
+    def helper(self, n, r):
+        if n == bpflsm.HELPER_PID_TGID:
+            return (self.me[0] << 32) | self.me[0]
+        if n == bpflsm.HELPER_CURRENT_TASK:
+            return self.task
+        if n == bpflsm.HELPER_PROBE_READ_KERNEL:
+            for i in range(r[2]):
+                self.mem[r[1] + i] = self.mem.get(r[3] + i, 0)
+            return 0
+        if n == bpflsm.HELPER_MAP_LOOKUP:
+            name = {v: k for k, v in self.maps.items()}[r[1][1]]
+            ks = {"ids": 4, "occupied": 4, "who": 16}[name]
+            key = bytes(self.mem.get(r[2] + i, 0) for i in range(ks))
+            val = self.tables[name].get(key)
+            if val is None:
+                return 0
+            a, self.heap = self.heap, self.heap + 64
+            for i, byte in enumerate(val):
+                self.mem[a + i] = byte
+            return a
+        raise AssertionError(n)
+
+
+class SetMapGuard(unittest.TestCase):
+    """Comprobación de la revisión de gatepin: el programa del conjunto (bpf_map) ejecutado. Lo marcado IDS_ANY_FD
+    (lo negado del gate) no se da a quien no está registrado, ni para leer; para leer, sí con el conjunto vacante (el
+    gate siguiente lo lee antes de descartarlo). Un conjunto vacante nunca da un descriptor para escribir."""
+    OFF = {"group_leader": 1, "start": 2, "map_id": 9}
+    MAPS = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8}
+    ME, TICKS = (4242, 777), 777
+
+    def decide(self, value, write, vacant, registered, mid=55):
+        tables = {"ids": {struct.pack("<I", mid): struct.pack("<I", value)} if value else {},
+                  "occupied": {} if vacant else {struct.pack("<I", 0): struct.pack("<I", 1)},
+                  "who": {bpflsm.who_key(self.ME[0], bpflsm.ROLE_GATE, self.TICKS): struct.pack("<I", 1)}
+                  if registered else {}}
+        vm = SetVM(self.MAPS, tables, self.ME, self.TICKS, self.OFF)
+        ctx, bmap = 0x1000, 0x2000
+        vm.put(ctx, 8, bmap)
+        vm.put(ctx + 8, 8, bpflsm.FMODE_WRITE_BIT if write else 0x1)
+        vm.put(bmap + self.OFF["map_id"], 4, 55)
+        return vm.run(bpflsm.sec_map_program(self.OFF, self.MAPS), ctx)
+
+    def test_maps_outside_the_set_are_not_its_business(self):
+        self.assertEqual(self.decide(0, True, False, False), "allow")
+
+    def test_the_sets_own_maps_as_before(self):
+        self.assertEqual(self.decide(1, False, False, False), "allow")     # leer: cualquiera
+        self.assertEqual(self.decide(1, True, False, False), "deny")       # escribir: solo el registrado
+        self.assertEqual(self.decide(1, True, False, True), "allow")
+        self.assertEqual(self.decide(1, True, True, False), "deny")        # vacante: nadie escribe
+
+    def test_the_gates_denials_not_even_for_reading(self):
+        self.assertEqual(self.decide(bpflsm.IDS_ANY_FD, False, False, False), "deny")
+        self.assertEqual(self.decide(bpflsm.IDS_ANY_FD, True, False, False), "deny")
+        self.assertEqual(self.decide(bpflsm.IDS_ANY_FD, False, False, True), "allow")
+        self.assertEqual(self.decide(bpflsm.IDS_ANY_FD, False, True, False), "allow")   # vacante: leer antes de quitar
+        self.assertEqual(self.decide(bpflsm.IDS_ANY_FD, True, True, False), "deny")     # vacante: nunca escribir
 
 
 class _Kernel:
@@ -314,7 +485,7 @@ class GateUsesTheSet(unittest.TestCase):
         e = self.backend(1)
         self.g._bpf_pin()
         guarded = self.k.log.index(("update", self.IDS_FD, struct.pack("<I", 1000 + e.denied_fd)))
-        pinned = self.k.log.index(("pin", e.denied_fd, "g_denied"))
+        pinned = self.k.log.index(("pin", e.link_fd, "g_link"))
         self.assertLess(guarded, pinned)
         self.assertEqual(e.pinned, self.PATH)
         self.assertIsNone(self.g.bpf_pin_why)
@@ -340,7 +511,7 @@ class GateUsesTheSet(unittest.TestCase):
         self.g._bpf_pin()
         self.assertIn("Argument list too long", self.g.bpf_pin_why)
         self.assertIsNone(e.pinned)                                  # nada fijado sin guardar
-        self.assertNotIn(("pin", e.denied_fd, "g_denied"), self.k.log)
+        self.assertNotIn(("pin", e.link_fd, "g_link"), self.k.log)
         self.k.cap[self.IDS_FD] = bpflsm.MAX_IDS
         self.g._bpf_pin()                                            # la pasada siguiente lo consigue
         self.assertEqual(e.pinned, self.PATH)
@@ -355,6 +526,14 @@ class GateUsesTheSet(unittest.TestCase):
         ev = list(self.g.queue)
         self.assertEqual((ev[0]["action"], ev[0]["count"], ev[0]["who"]["unit"]), ("denied", 30, "web.service"))
         self.assertIn("gate", ev[0]["why"])
+
+    def test_a_user_session_comes_out_as_that_accounts_session(self):
+        self.stale.update(exists=True, denials=[{"cgroup": 555, "n": 2, "ino": 9}])
+        self.backend(1)
+        with mock.patch.object(gate, "_cgroup_names", return_value={555: "user-1000.slice"}):
+            self.g._bpf_pin()
+        ev = list(self.g.queue)
+        self.assertEqual(ev[0]["who"], {"kind": "session", "uid": 1000, "rule": "bpf-lsm"})
 
     def test_observe_mode_drops_a_previous_gates_pins_after_the_relay(self):
         """G6: el gate nuevo espera el relevo (sin conjunto) en la única llamada del arranque; en observar, el bucle
@@ -373,7 +552,7 @@ class GateUsesTheSet(unittest.TestCase):
         self.g.keeper = mock.Mock(sec=None)
         self.g._bpf_pin()
         self.assertIsNone(e.pinned)
-        self.assertNotIn(("pin", e.denied_fd, "g_denied"), self.k.log)
+        self.assertNotIn(("pin", e.link_fd, "g_link"), self.k.log)
 
     def test_leaving_with_permission_unpins_now_other_exits_keep_it(self):
         """Observación de la revisión: parar con la ventana de una cuenta (o quitar/bajar Arx, protección apagada) ya

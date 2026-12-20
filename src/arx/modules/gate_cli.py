@@ -286,8 +286,8 @@ def run(args: argparse.Namespace) -> int:
                  if b.get("kernel") else tr("not active: {why}", why=printable(b.get("why") or "—"))))
         if b.get("kernel"):   # 0.1.2 (gatepin): fijado en el conjunto de la autoprotección, o por qué no; el latido
             if b.get("pinned"):
-                print(tr("  pinned         in the self-protection set: if the gate dies, the kernel keeps denying "
-                         "for up to {s} s", s=gate.GRACE_S()))
+                print(tr("  pinned         in the self-protection set: the kernel keeps the protection while the gate "
+                         "comes back"))
             elif b.get("pin_why"):
                 print(tr("  pinned         no: {why}", why=printable(b["pin_why"])))
             if b.get("beat_why"):

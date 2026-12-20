@@ -772,8 +772,8 @@ class Gate:
 
     def bpf_exit(self, reason: str | None) -> None:
         """Al salir: con permiso (la ventana de una cuenta, la protección apagada, quitar o bajar Arx) lo fijado también
-        se quita y el núcleo deja de negar al momento. En una transacción del paquete se queda para el gate nuevo; en
-        una muerte o una parada sin razón, hasta el plazo del latido."""
+        se quita y el núcleo deja de negar al momento. En una transacción del paquete, una muerte o una parada sin
+        razón, el núcleo mantiene la protección para el gate que vuelve."""
         if self.bpf is None:
             return
         if reason in ("window", "off", "remove"):
@@ -783,34 +783,27 @@ class Gate:
             bpf.close()
 
     def _drop_stale_pins(self, sec) -> None:
-        """Lo que fijó otro gate (o este antes de reiniciarse) en el conjunto: se lee lo que negó mientras no había
-        gate (G4: llega al registro como cualquier negación), se quita y sus ids salen de «ids» (G2). Solo si el
-        enlace fijado no es el de este backend."""
+        """Lo que fijó otro gate (o este antes de reiniciarse) en el conjunto: lo que negó el núcleo y nadie contó va al
+        registro como cualquier negación (G4, U1), se quita y su id sale de «ids» (G2). Solo si el enlace fijado no es
+        el de este backend."""
         from arx.modules import bpflsm
         if not os.path.exists(os.path.join(sec.path, "g_link")) or \
                 (self.bpf is not None and getattr(self.bpf, "pinned", None) == sec.path):
             return
-        got, _mid = bpflsm.stale_denials(sec.path)
-        units = service_cgroups()
-        for d in got:
-            unit = units.get(d["cgroup"]) or "?"
-            w = {"kind": "service", "unit": unit, "rule": "bpf-lsm"}
-            self.bpf_denied += d["n"]
-            self.counts["denied"] += d["n"]
-            self.queue.append({"at": time.time(), "path": None, "ino": d["ino"], "pid": None, "who": w,
-                               "why": tr("{who} tried to run a file from a writable place ({zone})", who=unit,
-                                         zone="tmpfs") + tr(" · denied in the kernel while the gate was not running"),
-                               "action": "denied", "mode": "prevent", "count": d["n"], "backend": "bpf-lsm",
-                               "tops": [z["path"] for z in self.zones.values() if z.get("kind") == "tmpfs"]})
+        got = stale_denial_events(sec.path, [z["path"] for z in self.zones.values() if z.get("kind") == "tmpfs"])
+        for ev in got:
+            self.bpf_denied += ev["count"]
+            self.counts["denied"] += ev["count"]
+            self.queue.append(ev)
         if got:
             self.written.set()
         bpflsm.drop_gate_pins(sec.path)
         sec.prune_ids({v for v in (getattr(self, "bpf_pin_ids", None) or {}).values()}
-                      if self.bpf is not None and self.bpf.pinned else ())
+                      if self.bpf is not None and getattr(self.bpf, "pinned", None) else ())
 
     def _bpf_pin(self) -> None:
         """0.1.2 (gatepin): con la autoprotección y su conjunto fijado, el backend se fija dentro: si el gate muere,
-        se cuelga o lo matan, el núcleo sigue negando con la última política mientras dure el latido (GATE_GRACE_S), y
+        se cuelga o lo matan, el núcleo mantiene la protección con la última política mientras el gate vuelve, y
         el gate siguiente pone el suyo. Lo de un gate anterior en ese conjunto se lee y se quita antes (su política es
         vieja), también sin backend en el núcleo (observar, permisos por ruta: G6). Sus ids entran en «ids» antes de
         fijar (G3); si algo falla, se deshace y se reintenta en la siguiente pasada."""
@@ -864,14 +857,14 @@ class Gate:
             return
         self.bpf_polled = time.monotonic()
         try:
-            self.bpf.beat()                  # gatepin: vivo y contestando; sin esto, lo fijado deja de negar solo
+            self.bpf.beat()                  # gatepin: vivo y contestando (lo lee el programa fijado)
             if self.bpf_beat_why:
                 print(tr("▸ gate: the kernel heartbeat is written again"), flush=True)
             self.bpf_beat_why = None
         except OSError as e:                 # se dice y se reintenta al segundo siguiente (el estado lo enseña)
             if not self.bpf_beat_why:
-                print(tr("⚠ gate: the kernel heartbeat could not be written ({e}); retrying every second. If it "
-                         "keeps failing, the kernel stops denying in {s} s", e=e, s=GRACE_S()), flush=True)
+                print(tr("⚠ gate: the kernel heartbeat could not be written ({e}); retrying every second", e=e),
+                      flush=True)
             self.bpf_beat_why = f"{type(e).__name__}: {str(e)[:160]}"
         try:
             got = self.bpf.denials()
@@ -2181,20 +2174,57 @@ def keeps_verifier() -> bool:
     return accounts.exist() or accounts.governs_mark()
 
 
-def GRACE_S() -> int:  # noqa: N802 - el plazo del latido, para los textos
+def _cgroup_names(root: str | None = None) -> dict[int, str]:
+    """{id del cgroup: unidad o «user-N.slice»} de lo que corre ahora (servicios y sesiones de usuario)."""
     from arx.modules import bpflsm
-    return bpflsm.GATE_GRACE_S
+    out = dict(service_cgroups(root=root))
+    base = os.path.join(root or bpflsm.CGROUP_ROOT, "user.slice")
+    try:
+        for name in os.listdir(base):
+            if re.fullmatch(r"user-\d+\.slice", name):
+                with contextlib.suppress(OSError):
+                    out[os.stat(os.path.join(base, name)).st_ino] = name
+    except OSError:
+        pass
+    return out
+
+
+def stale_denial_events(path: str, tops=()) -> list[dict]:
+    """0.1.2 (gatepin): lo que el núcleo negó con el backend fijado de un gate que ya no está, y que nadie contó, como
+    eventos del gate (al registro, como cualquier negación). Una sesión de usuario sale como sesión de esa cuenta."""
+    from arx.modules import bpflsm
+    got, _mid = bpflsm.stale_denials(path)
+    if not got:
+        return []
+    names = _cgroup_names()
+    out = []
+    for d in got:
+        name = names.get(d["cgroup"]) or "?"
+        um = re.fullmatch(r"user-(\d+)\.slice", name)
+        w = {"kind": "session", "uid": int(um.group(1)), "rule": "bpf-lsm"} if um else \
+            {"kind": "service", "unit": name, "rule": "bpf-lsm"}
+        who = w.get("unit") or f"uid {w.get('uid')}"
+        out.append({"at": time.time(), "path": None, "ino": d["ino"], "pid": None, "who": w,
+                    "why": tr("{who} tried to run a file from a writable place ({zone})", who=who, zone="tmpfs")
+                    + tr(" · denied in the kernel while the gate was not running"),
+                    "action": "denied", "mode": "prevent", "count": d["n"], "backend": "bpf-lsm", "tops": list(tops)})
+    return out
 
 
 def _drop_stale_gate_pins(keeper) -> None:
     """0.1.2 (gatepin): lo que un gate anterior fijó en el conjunto de la autoprotección, fuera (este gate no decide
-    exec en el núcleo). El núcleo solo lo deja al gate registrado; si aún no lo está, el plazo del latido lo apaga."""
+    exec en el núcleo). El núcleo solo lo deja al gate registrado; si aún no lo está, se quita en la pasada siguiente."""
     from arx.modules import bpflsm
     sec = getattr(keeper, "sec", None)
-    if sec is not None and sec.pinned and sec.path:
-        with contextlib.suppress(OSError):
-            bpflsm.drop_gate_pins(sec.path)
-            sec.prune_ids()
+    if sec is None or not sec.pinned or not sec.path or not os.path.exists(os.path.join(sec.path, "g_link")):
+        return
+    with contextlib.suppress(OSError):
+        got = stale_denial_events(sec.path)
+        if got:
+            with keeper.lock:
+                keeper.events.extend(got)
+        bpflsm.drop_gate_pins(sec.path)
+        sec.prune_ids()
 
 
 def _verifier_only(cfg: dict | None) -> int:
@@ -2216,6 +2246,7 @@ def _verifier_only(cfg: dict | None) -> int:
         while True:
             time.sleep(2.0)
             keeper.sync()
+            _drop_stale_gate_pins(keeper)
             got = keeper.poll()
             if got:
                 _append_events(_kernel_paths(got))

@@ -961,7 +961,7 @@ def check_tpm(c: dict) -> dict:
 
 def check_gate_pin(c: dict) -> dict:
     """0.1.2 (gatepin): con el backend bpf-lsm en el núcleo y la autoprotección, el backend queda fijado en su conjunto
-    (sigue negando si el gate muere) y el gate escribe su latido. Si no pudo fijarlo o no escribe el latido, se dice."""
+    (el núcleo mantiene la protección mientras el gate vuelve) y el gate escribe su latido. Si no, se dice."""
     from arx.modules import gate
     st = config.read_json(gate._state_path(), {}) or {}
     b = st.get("backend") or {}
@@ -974,11 +974,10 @@ def check_gate_pin(c: dict) -> dict:
         problems.append(tr("heartbeat not written: {why}", why=str(b["beat_why"])[:160]))
     if problems:
         return _check("gate_pin", WARN, "; ".join(problems),
-                      tr("if the gate dies the kernel stops denying at once (or soon): look at  arx gate status  and "
-                         "journalctl -u arx-gate"))
+                      tr("look at  arx gate status  and  journalctl -u arx-gate"))
     if b.get("pinned"):
-        return _check("gate_pin", OK, tr("bpf-lsm backend pinned in the self-protection set (heartbeat {s} s)",
-                                         s=gate.GRACE_S()))
+        return _check("gate_pin", OK, tr("bpf-lsm backend pinned in the self-protection set: the kernel keeps the "
+                                         "protection while the gate comes back"))
     return _check("gate_pin", OK, tr("bpf-lsm backend lives with the gate (self-protection off or not pinned yet)"))
 
 

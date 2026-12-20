@@ -80,6 +80,7 @@ check "el gate nuevo fijó su backend en el conjunto ($(ls -d /sys/fs/bpf/arx-se
 check "y el servicio sigue sin ejecutar desde /dev/shm" denied
 echo "  revisión G1/G2 (mapas del gate y «ids»):"
 check "lo de los mapas del gate y «ids»" python3 "$DIR/rdonly_check.py"
+check "desde el enlace, lo negado no se da a quien no está registrado (gate vivo)" python3 "$DIR/denied_chain.py"
 echo "  revisión G1, la pieza del núcleo (un backend aparte, sin modguard que guarde sus ids):"
 check "un descriptor de lectura no escribe el latido ni vacía la política o las zonas" python3 "$DIR/rdonly_standalone.py"
 
@@ -108,6 +109,8 @@ if [ "${GRACE:-0}" = 1 ]; then
     # el gate no pasó por ninguna salida)
     systemctl mask --runtime arx-gate >/dev/null 2>&1; systemctl stop arx-gate >/dev/null 2>&1; sleep 3
     check "gate muerto y sin volver ($(systemctl is-active arx-gate)): el núcleo sigue negando" denied
+    check "sin gate (ni modguard), desde el enlace lo negado tampoco se da: el conjunto lo niega" \
+        python3 "$DIR/denied_chain.py"
     sleep 300
     for _ in $(seq 30); do runs && break; sleep 2; done
     check "pasado el plazo del latido sin gate ($(systemctl is-active arx-gate)), deja de negar solo" runs
@@ -144,6 +147,19 @@ for _ in $(seq 60); do systemctl is-active -q arx-gate && [ "$(pins)" -ge 1 ] &&
 sleep 20
 check "arrancado otra vez: fijado y negando" bash -c '[ "$(ls /sys/fs/bpf/arx-sec-*/g_link 2>/dev/null | wc -l)" -ge 1 ]'
 check "y niega" denied
+
+# reinstalar el paquete (una transacción de Arx) con el servicio intentándolo sin parar: lo que el núcleo negó en el
+# hueco entre gates llega al registro (el conjunto vacante se lee antes de descartarlo, o el gate nuevo lo lee al
+# sustituirlo)
+before=$(grep -c -E "while the gate was not running|mientras el gate no corr" /var/lib/arx/gate_events.jsonl 2>/dev/null)
+( for _ in $(seq 400); do svc_exec >/dev/null; sleep 0.05; done ) & LOOP=$!
+DEBIAN_FRONTEND=noninteractive timeout 400 dpkg -i "$NEW" >/tmp/gp-re.log 2>&1; RC=$?
+for _ in $(seq 60); do systemctl is-active -q arx-gate && [ "$(pins)" -ge 1 ] && break; sleep 1; done
+kill $LOOP 2>/dev/null; wait $LOOP 2>/dev/null; sleep 20
+after=$(grep -c -E "while the gate was not running|mientras el gate no corr" /var/lib/arx/gate_events.jsonl 2>/dev/null)
+check "reinstalar (rc=$RC): fijado otra vez y negando" bash -c '[ "$(ls /sys/fs/bpf/arx-sec-*/g_link 2>/dev/null | wc -l)" -ge 1 ]'
+check "lo negado entre gates durante la transacción llegó al registro (${before:-0} → ${after:-0})" \
+    [ "${after:-0}" -gt "${before:-0}" ]
 
 # 5. salidas legítimas
 if [ "$FINAL" = off ]; then

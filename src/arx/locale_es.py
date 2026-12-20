@@ -9074,10 +9074,10 @@ ES = {
         " · negado en el núcleo mientras el gate no corría",
     "▸ gate: the kernel heartbeat is written again":
         "▸ gate: el latido del núcleo se vuelve a escribir",
-    "⚠ gate: the kernel heartbeat could not be written ({e}); retrying every second. If it keeps failing, the kernel stops denying in {s} s":
-        "⚠ gate: no se pudo escribir el latido del núcleo ({e}); se reintenta cada segundo. Si sigue fallando, el núcleo deja de negar en {s} s",
-    "  pinned         in the self-protection set: if the gate dies, the kernel keeps denying for up to {s} s":
-        "  fijado         en el conjunto de la autoprotección: si el gate muere, el núcleo sigue negando hasta {s} s",
+    "⚠ gate: the kernel heartbeat could not be written ({e}); retrying every second":
+        "⚠ gate: no se pudo escribir el latido del núcleo ({e}); se reintenta cada segundo",
+    "  pinned         in the self-protection set: the kernel keeps the protection while the gate comes back":
+        "  fijado         en el conjunto de la autoprotección: el núcleo mantiene la protección mientras el gate vuelve",
     "  pinned         no: {why}":
         "  fijado         no: {why}",
     "  heartbeat      not written: {why}":
@@ -9088,10 +9088,10 @@ ES = {
         "sin fijar en el conjunto de la autoprotección: {why}",
     "heartbeat not written: {why}":
         "latido sin escribir: {why}",
-    "if the gate dies the kernel stops denying at once (or soon): look at  arx gate status  and journalctl -u arx-gate":
-        "si el gate muere, el núcleo deja de negar al momento (o enseguida): mira  arx gate status  y journalctl -u arx-gate",
-    "bpf-lsm backend pinned in the self-protection set (heartbeat {s} s)":
-        "backend bpf-lsm fijado en el conjunto de la autoprotección (latido de {s} s)",
+    "look at  arx gate status  and  journalctl -u arx-gate":
+        "mira  arx gate status  y  journalctl -u arx-gate",
+    "bpf-lsm backend pinned in the self-protection set: the kernel keeps the protection while the gate comes back":
+        "backend bpf-lsm fijado en el conjunto de la autoprotección: el núcleo mantiene la protección mientras el gate vuelve",
     "bpf-lsm backend lives with the gate (self-protection off or not pinned yet)":
         "el backend bpf-lsm vive con el gate (autoprotección apagada o aún sin fijar)",
     "the kernel shield is incomplete: {parts}":

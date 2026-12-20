@@ -728,12 +728,13 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
         self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied"})
 
     def test_a_vacant_set_gives_no_write_descriptor(self):
-        import struct as st
-        maps = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8}
-        code = bpflsm.sec_map_program(V0c8_ThePinnedSetAssembles.OFF, maps)
-        loads = [st.unpack_from("<i", code, i + 4)[0] for i in range(0, len(code), 8)
-                 if code[i] == 0x18 and (code[i + 1] >> 4) == bpflsm.BPF_PSEUDO_MAP_FD]
-        self.assertNotIn(maps["occupied"], loads)
+        """Ejecutado (0.1.2 · gatepin: el programa mira `occupied` solo para dejar LEER lo negado del gate con el
+        conjunto vacante; un descriptor para escribir, vacante, nunca)."""
+        sys.path.insert(0, os.path.dirname(__file__))
+        from test_0112_gatepin import SetMapGuard
+        g = SetMapGuard()
+        for value in (1, bpflsm.IDS_ANY_FD):
+            self.assertEqual(g.decide(value, write=True, vacant=True, registered=False), "deny", value)
 
     def test_a_set_whose_maps_programs_can_write_is_not_adopted(self):
         infos = {n: {"id": i, "key": ks, "value": vs, "flags": 0}
