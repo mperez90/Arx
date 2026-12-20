@@ -22,6 +22,7 @@ from __future__ import annotations
 import atexit
 import base64
 import contextlib
+import errno
 import hashlib
 import json
 import os
@@ -1795,6 +1796,9 @@ class Keeper:
             self.sec_state = f"error: {type(e).__name__}: {str(e)[:120]}"
         if self.totp_wait:
             self._load_held()
+        self._kernel_record()                  # tmpleak5: un episodio de antes de tener conjunto
+        if getattr(self, "_kernel_due", False):
+            self._kernel_settle()
 
     def _establish_secrets(self, force: bool = False) -> None:
         """`force`: un conjunto nuevo aunque otro siga ocupado (se dejan atrás los secretos que guarda: ver
@@ -3582,15 +3586,23 @@ class Keeper:
         self._auth_recheck = raw if verdict == "unavailable" else None
         if verdict == "unavailable":
             early.append({"at": time.time(), "action": "self_state_unchecked", "file": "gate-auth.json"})
-        if verdict in ("forged", "rolled_back"):
-            early.append({"at": time.time(), "action": "self_state_tampered", "file": "gate-auth.json",
-                          "what": [verdict], "by": None})
         prepared = False
         if verdict == "key_lost":
             prepared = _reseal_prepared()
             early.append({"at": time.time(), "action": "self_state_key_lost", "file": "gate-auth.json",
                           "prepared": prepared})
         known = set(self.accts.get("accounts") or {})
+        # tmpleak5: la marca de un gate anterior que no pudo guardar (P5), creída solo si su sello se comprueba y, con
+        # el episodio anotado en el núcleo, si es la última que dejó. Con TPM, ese gate subió el contador al empezar el
+        # episodio: el estado del disco va por detrás («rolled_back») y, con su marca, eso es lo esperado, no una copia
+        # de antes. Sin marca creíble, sí lo es: se dice en crítico
+        unsaved, mark, eps = self._unsaved_episode(known)
+        explained = verdict == "rolled_back" and mark is not None
+        if verdict == "forged" or (verdict == "rolled_back" and not explained):
+            early.append({"at": time.time(), "action": "self_state_tampered", "file": "gate-auth.json",
+                          "what": [verdict], "by": None})
+        self._mark_recheck = unsaved.get("state") if verdict == "unavailable" and unsaved and mark is None and \
+            (not eps or self._kernel_says(unsaved, eps)) else None
         unverifiable = verdict in ("forged", "rolled_back", "key_lost", "unavailable")
         for k in ("counters", "fails", "sk_counters"):
             v = d.get(k)
@@ -3604,6 +3616,10 @@ class Keeper:
         if isinstance(rl, dict):
             ids = {k.get("id") for a in (self.accts.get("accounts") or {}).values() for k in accounts.keys_of(a)}
             self.auth["sk_relearn"] = {str(k): v for k, v in rl.items() if k in ids}
+        if verdict in ("forged", "rolled_back", "key_lost"):
+            # tmpleak5: sin los contadores de las llaves (R6 no los toma de un estado que no se puede comprobar), la
+            # primera firma de una copia fijaría el suelo sin pedir nada: cada llave pide también el código esa vez
+            self._relearn_keys()
         pr = d.get("prudent") if not unverifiable else None
         if isinstance(pr, dict) and float(pr.get("until") or 0) > time.time():
             self.auth["prudent"] = {"until": float(pr["until"]), "why": str(pr.get("why") or "")[:20]}
@@ -3634,21 +3650,23 @@ class Keeper:
         # P5 (revisión de tmpleak): si el gate anterior no pudo guardar estos contadores (su marca), tampoco los de la
         # ventana en curso: mejor pedir el código siguiente (≤ 60 s) que aceptar uno quizá gastado. Tras reiniciar el
         # sistema la marca de /run ya no está: como en la CLI (B1), ningún código de antes del arranque
-        unsaved = _unsaved_found()
         if unsaved is not None and not known:
             _unsaved_clear()          # sin cuentas no hay contadores que proteger
         elif unsaved is not None:
             self._unsaved_marked = True                     # se quita al guardar bien
             # tmpleak4 (a): la marca de /run lleva lo que no cupo, sellado como el estado; de cada contador, el mayor
-            if self._recover_unsaved(unsaved.get("state"), known):
+            if mark is not None and not explained:
+                _merge_max(self.auth, mark, known, ids=self._key_ids())
                 print(tr("▸ gate: the gate before could not save the counters of used codes and keys; this one took "
                          "them from where it left them in /run"), flush=True)
             else:
-                # sin poder recuperarlo (un reinicio del sistema, /run sin escribir, una marca que no se puede creer):
-                # el respaldo. Ni los códigos de la ventana en curso, lo remoto espera el máximo (R6: no se olvida un
-                # fallo) y cada llave pide el código la primera vez que se use (b)
+                # sin poder recuperarlo (un reinicio del sistema, /run sin escribir, una marca que no se puede creer, o
+                # con TPM el estado del disco por detrás del contador: tmpleak5): el respaldo. Ni los códigos de la
+                # ventana en curso, lo remoto espera el máximo (R6: no se olvida un fallo) y cada llave pide el código
+                # la primera vez que se use (b)
                 step = int(accounts._now() // totp.STEP_S) + 1   # la ventana acepta un paso de más: también ese
-                self.auth_closed = {**{k: v for k, v in unsaved.items() if k != "state"}, "at": time.time()}
+                self.auth_closed = {**{k: v for k, v in unsaved.items() if k not in ("state", "sha")},
+                                    "at": time.time()}
                 self._prudent("unsaved")
                 self._relearn_keys()
                 print(tr("⚠ gate: the gate before could not save the counters of used codes and keys; this one refuses "
@@ -3683,14 +3701,17 @@ class Keeper:
             return
         self._auth_recheck = None
         self.auth_seal = verdict
+        mark, self._mark_recheck = getattr(self, "_mark_recheck", None), None
         if verdict in ("forged", "rolled_back", "key_lost"):
             ev = {"at": now, "action": "self_state_tampered", "file": "gate-auth.json", "what": [verdict],
                   "by": None} if verdict != "key_lost" else \
                 {"at": now, "action": "self_state_key_lost", "file": "gate-auth.json", "prepared": _reseal_prepared()}
-            with self.lock:
-                self.events.append(ev)
+            if not (verdict == "rolled_back" and self._unsaved_trusted(mark) is not None):   # tmpleak5: lo esperado
+                with self.lock:
+                    self.events.append(ev)
             if not ev.get("prepared"):
                 self.auth["prudent"] = {"until": now + throttle.CAP_S, "why": verdict}
+            self._relearn_keys()          # tmpleak5: sin los contadores de las llaves de ese estado
         else:
             v = d.get("sk_counters")
             if isinstance(v, dict):
@@ -3758,23 +3779,55 @@ class Keeper:
             vitals.swallowed("selfprotect.Keeper._auth_snapshot", _err)
             return {**d, "sealed": False}   # R2 de rev-tmpleak4: el gate siguiente no la da por recuperada
 
-    def _recover_unsaved(self, raw, known: set) -> bool:
-        """tmpleak4 (a): lo de la marca de /run, mezclado con lo del disco: de cada contador el mayor, con tope
-        (_merge_max). R2 y R3 de rev-tmpleak4: solo de una marca que se pueda creer, con su sello comprobado (el del TPM,
-        o el MAC con la llave del estado sin TPM); una sin sello, o que dice que no se pudo sellar, no se mezcla y no
-        cuenta como recuperada: el respaldo. True si se recuperó."""
+    def _unsaved_trusted(self, raw) -> dict | None:
+        """R2 de rev-tmpleak4: lo de una marca de /run que se pueda creer, con su sello comprobado (el del TPM, o el MAC
+        con la llave del estado sin TPM); una sin sello, o que dice que no se pudo sellar, no. None si no se cree."""
         from arx import tpmseal
         if not isinstance(raw, dict) or raw.get("sealed") is False or not isinstance(raw.get("tpm"), dict):
-            return False
+            return None
         if not tpmseal.can_verify(GATE_SEAL):
-            return False
+            return None
         verdict, d = tpmseal.state_open(GATE_SEAL, dict(raw))
         if verdict not in ("ok", "plain") or not isinstance(d, dict):
-            return False
+            return None
+        return d
+
+    def _key_ids(self) -> set:
         from arx import accounts
-        ids = {k.get("id") for a in (self.accts.get("accounts") or {}).values() for k in accounts.keys_of(a)}
-        _merge_max(self.auth, d, known, ids=ids)
+        return {k.get("id") for a in (self.accts.get("accounts") or {}).values() for k in accounts.keys_of(a)}
+
+    def _recover_unsaved(self, raw, known: set) -> bool:
+        """tmpleak4 (a): lo de la marca de /run, mezclado con lo del disco: de cada contador el mayor, con tope
+        (_merge_max), solo de una marca que se pueda creer (_unsaved_trusted). True si se recuperó."""
+        d = self._unsaved_trusted(raw)
+        if d is None:
+            return False
+        _merge_max(self.auth, d, known, ids=self._key_ids())
         return True
+
+    @staticmethod
+    def _kernel_says(unsaved: dict, eps: dict) -> bool:
+        """tmpleak5: ¿la marca es la última que anotó el gate anterior en el núcleo? (la huella de la del episodio más
+        reciente; con un conjunto que no se pudo leer, no se sabe: no)."""
+        if not eps or 0 in eps:
+            return False
+        sha = eps[max(eps)].get("sha")
+        return bool(sha) and unsaved.get("sha") == sha
+
+    def _unsaved_episode(self, known: set) -> tuple:
+        """tmpleak5: (la marca del gate anterior, o la que se deduce del núcleo si alguien quitó las dos; su estado si se
+        puede creer; los episodios abiertos en el núcleo). Con un episodio anotado en el conjunto fijado (BPF LSM), quitar
+        las marcas con el gate parado ya no se salta P5, y una marca solo se cree si es la última que anotó."""
+        unsaved = _unsaved_found()
+        eps = _kernel_episodes()
+        self._kernel_seen = set(eps)
+        if eps and unsaved is None:
+            since = [e["since"] for e in eps.values() if isinstance(e.get("since"), (int, float))]
+            unsaved = {"since": min(since) if since else time.time(), "why": "kernel"}
+        mark = None
+        if unsaved is not None and known and (not eps or self._kernel_says(unsaved, eps)):
+            mark = self._unsaved_trusted(unsaved.get("state"))
+        return unsaved, mark, eps
 
     def _prudent(self, why: str) -> None:
         """R6, la medida de un estado que se sabe atrasado: cada canal con fallos anotados y todo lo remoto esperan lo
@@ -3806,11 +3859,22 @@ class Keeper:
         disco no llega) y se deja la marca (_unsaved_mark): el gate que arranque con ella no acepta los códigos de la
         ventana en curso, que pudieron gastarse sin quedar apuntados."""
         import errno as _errno
+
+        from arx import tpmseal
         if getattr(self, "auth_unsaved", None) is None:
             code = _errno.errorcode.get(getattr(err, "errno", None) or 0) or type(err).__name__
             self.auth_unsaved = {"since": time.time(), "why": code}
             print(tr("⚠ gate: the counters of used codes and the failures could not be saved ({e}); if it restarted "
                      "now it would refuse the codes of the window in progress", e=code), flush=True)
+            if getattr(self, "_auth_nv", None) is not None and not getattr(self, "_nv_episode", False):
+                # tmpleak5: con TPM, otra época del contador al empezar el episodio (una escritura de la NVRAM por
+                # episodio, no por código): el estado del disco queda por detrás pase lo que pase, y el gate siguiente
+                # lo ve («rolled_back») aunque alguien quite las dos marcas con este parado. La marca va con la época
+                # nueva; al volver a guardar, otra (_persist_auth), y las marcas de este episodio ya no valen
+                self._auth_nv += 1
+                self._nv_episode = True
+        if getattr(self, "_nv_episode", False):
+            tpmseal.state_commit({"tpm": {"nv": self._auth_nv}})   # sin escritura si ya está (alcanza si una vez falló)
         self._write_unsaved_mark()
 
     def _write_unsaved_mark(self) -> None:
@@ -3819,15 +3883,67 @@ class Keeper:
         self._unsaved_marked = _unsaved_mark(info) or getattr(self, "_unsaved_marked", False)
         run = _unsaved_paths()[0]
         self._mark_sig = _file_sha(run) if run is not None else None
+        self._kernel_record()
+
+    def _kernel_record(self) -> None:
+        """tmpleak5: con el conjunto fijado (BPF LSM), el episodio también ahí: desde cuándo y la huella de la marca de
+        /run (sin ella, ninguna: el gate siguiente no cree ninguna marca). Root no lo quita ni lo cambia con el gate
+        parado. Sin conjunto todavía, cuando lo haya (_sync_secrets)."""
+        u, sec = getattr(self, "auth_unsaved", None), getattr(self, "sec", None)
+        if u is None or sec is None or not getattr(sec, "pinned", False):
+            return
+        from arx.modules import bpflsm
+        with _kernel_lock:
+            eid = self.__dict__.setdefault("_kernel_eid", time.monotonic_ns())
+            want = (sec.path, eid, getattr(self, "_mark_sig", None))
+            if getattr(self, "_kernel_put", None) == want:
+                return
+            try:
+                if sec.episode_put(bpflsm.EPISODE_OPEN, eid, float(u.get("since") or 0), want[2]):
+                    self._kernel_put = want
+            except OSError as _err:
+                vitals.swallowed("selfprotect.Keeper._kernel_record", _err)
+
+    def _kernel_settle(self) -> None:
+        """tmpleak5: guardado bien. Los episodios del núcleo se cierran: el de este gate (fuera de su conjunto) y los de
+        antes que tuvo en cuenta al arrancar (de otro conjunto, que ya no puede escribir: anotados como vistos en el
+        suyo). Sin conjunto todavía, cuando lo haya."""
+        sec = getattr(self, "sec", None)
+        if not (getattr(self, "_kernel_seen", None) or getattr(self, "_kernel_put", None)):
+            return
+        self._kernel_due = True
+        if sec is None or not getattr(sec, "pinned", False):
+            return
+        from arx.modules import bpflsm
+        with _kernel_lock:
+            if getattr(self, "auth_unsaved", None) is not None:
+                return                         # otro episodio ya empezó: se cierra cuando acabe ese
+            put = getattr(self, "_kernel_put", None)
+            done = (set(self._kernel_seen or ()) | ({put[1]} if put else set())) - {0}   # (0: no se pudo leer)
+            try:
+                mine = {eid for kind, eid in sec.episodes() if kind == bpflsm.EPISODE_OPEN} if done else set()
+                for eid in done:               # solo los que este gate tuvo en cuenta o anotó
+                    if eid in mine:
+                        sec.episode_drop(eid)
+                    else:
+                        sec.episode_put(bpflsm.EPISODE_SEEN, eid)
+            except OSError as _err:
+                vitals.swallowed("selfprotect.Keeper._kernel_settle", _err)
+                return
+            self._kernel_seen = set()
+            self._kernel_put = None
+            self._kernel_due = False
+            self.__dict__.pop("_kernel_eid", None)
 
     def _auth_saved(self) -> None:
-        """Guardado: el episodio acaba y la marca se quita (también la que dejó un gate anterior)."""
+        """Guardado: el episodio acaba y la marca se quita (también la que dejó un gate anterior), y en el núcleo."""
         if getattr(self, "auth_unsaved", None) is not None:
             self.auth_unsaved = None
             print(tr("▸ gate: the counters of used codes and the failures are saved again"), flush=True)
         if getattr(self, "_unsaved_marked", False):
             self._unsaved_marked = False
             _unsaved_clear()
+        self._kernel_settle()
 
     def _health(self) -> dict:
         """Lo que el guardián tiene que saber aunque el disco no admita nada (va por este socket, en el estado): el estado
@@ -3867,9 +3983,15 @@ class Keeper:
                      **{k: self.auth.get(k) or {} for k in ("counters", "fails", "sk_counters")},
                      **({"sk_relearn": self.auth["sk_relearn"]} if self.auth.get("sk_relearn") else {}),
                      **({"prudent": self.auth["prudent"]} if self.auth.get("prudent") else {})}
-            d = tpmseal.state_seal(GATE_SEAL, d, nv=getattr(self, "_auth_nv", None))
+            nv = getattr(self, "_auth_nv", None)
+            ending = nv is not None and getattr(self, "_nv_episode", False)
+            d = tpmseal.state_seal(GATE_SEAL, d, nv=nv + 1 if ending else nv)
             path = config.state_dir() / accounts.GATE_STATE
             config.write_json(path, d, despite_rest=now)
+            if ending:
+                # tmpleak5: el episodio acaba con otra época: una copia de una marca suya ya no vale después
+                self._auth_nv, self._nv_episode = nv + 1, False
+                tpmseal.state_commit(d)
             self._auth_saved()
             self._auth_sig = hashlib.sha256(path.read_bytes()).hexdigest()
             return True
@@ -6767,8 +6889,13 @@ def _try_handover(st: dict) -> str | None:
             continue
         try:
             ids = {}
-            for name in bpflsm.SEC_MAPS:
-                fd = bpflsm.obj_get(os.path.join(path, name), bpflsm.BPF_F_RDONLY)
+            for name in bpflsm.SEC_MAPS + bpflsm.SEC_OPTIONAL:
+                try:
+                    fd = bpflsm.obj_get(os.path.join(path, name), bpflsm.BPF_F_RDONLY)
+                except OSError as e:
+                    if name in bpflsm.SEC_OPTIONAL and e.errno == errno.ENOENT:
+                        continue      # tmpleak5: un conjunto de antes, sin el mapa del episodio
+                    raise
                 try:
                     ids[name] = bpflsm.map_info(fd)["id"]
                 finally:
@@ -7043,8 +7170,10 @@ def _unsaved_found() -> dict | None:
             continue
         if path == run:
             try:
-                with open(path, encoding="utf-8") as f:
-                    d = json.load(f)
+                with open(path, "rb") as f:
+                    body = f.read()
+                info["sha"] = hashlib.sha256(body).hexdigest()   # tmpleak5: la que anotó el gate en el núcleo
+                d = json.loads(body.decode("utf-8"))
                 if isinstance(d, dict):
                     info.update({k: d[k] for k in ("since", "why") if isinstance(d.get(k), (int, float, str))})
                     if isinstance(d.get("state"), dict):
@@ -7053,6 +7182,20 @@ def _unsaved_found() -> dict | None:
                 pass
         return info
     return None
+
+
+_kernel_lock = threading.Lock()   # tmpleak5: anotar y cerrar el episodio en el núcleo, de uno en uno
+
+
+def _kernel_episodes() -> dict:
+    """tmpleak5: los episodios sin guardar que siguen abiertos en los conjuntos fijados (bpflsm.open_episodes); {} sin
+    ninguno."""
+    try:
+        from arx.modules import bpflsm
+        return bpflsm.open_episodes()
+    except Exception as _err:  # noqa: BLE001 - sin poder mirarlo, como sin conjuntos
+        vitals.swallowed("selfprotect._kernel_episodes", _err)
+        return {}
 
 
 def _file_sha(path: str) -> str | None:

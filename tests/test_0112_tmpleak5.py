@@ -1,0 +1,420 @@
+"""tmpleak5 (rev-tmpleak5, punto 2): «si alguien borra las dos marcas con el gate parado, P5 se salta entero».
+
+  · Con TPM: el gate sube el contador NV una vez al empezar cada episodio sin poder guardar (y otra al acabarlo): el
+    estado del disco queda por detrás y el gate siguiente lo ve («rolled_back»), con marcas o sin ellas. Con su propia
+    marca, creída, eso es lo esperado (el respaldo de P5, alto); sin ella, una copia de antes (crítico). Y en el camino
+    de un estado que no se puede comprobar, cada llave reaprende su contador.
+  · Con BPF LSM: el episodio va también al conjunto fijado de los secretos (un mapa que root no quita ni escribe con el
+    gate parado), con la huella de la última marca: quitar las marcas no se salta el respaldo y una marca vieja no se
+    cree.
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import collections  # noqa: E402
+import contextlib  # noqa: E402
+import errno  # noqa: E402
+import io  # noqa: E402
+import json  # noqa: E402
+import shutil  # noqa: E402
+import struct  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, os.path.join(HERE, "..", "src"))
+sys.path.insert(0, HERE)
+
+from arx import accounts, config, totp, tpmseal  # noqa: E402
+from arx.modules import bpflsm, selfprotect  # noqa: E402
+
+from _cuentas_fake import TestKey as TestKeyHw, _Gate as _AccountsGate  # noqa: E402
+
+SET1, SET2 = "/sys/fs/bpf/arx-sec-1", "/sys/fs/bpf/arx-sec-2"
+
+
+class _Unsaved(_AccountsGate):
+    def setUp(self):
+        for k in ("ARX_STATE_DIR", "ARX_CONFIG_DIR"):   # _Gate las cambia: se devuelven como estaban
+            self.addCleanup(lambda k=k, v=os.environ.get(k): os.environ.pop(k, None) if v is None
+                            else os.environ.__setitem__(k, v))
+        super().setUp()
+
+    def full(self):
+        real = config.write_json
+
+        def write(path, data, *a, **k):
+            if os.path.basename(str(path)) == accounts.GATE_STATE:
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            return real(path, data, *a, **k)
+        return mock.patch.object(config, "write_json", write)
+
+    def fail(self, times=1):
+        with self.full(), contextlib.redirect_stdout(io.StringIO()):
+            for _ in range(times):
+                self.assertFalse(self.k._persist_auth())
+
+    def save(self):
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertTrue(self.k._persist_auth())
+
+    def restart(self):
+        """systemctl kill arx-gate y que vuelva: el de antes no se para en orden."""
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.start()
+        return out.getvalue()
+
+    def marks(self):
+        return [p for p in selfprotect._unsaved_paths() if p is not None and os.path.exists(p)]
+
+    def run_mark(self):
+        return selfprotect._unsaved_paths()[0]
+
+    def disk(self):
+        return config.state_dir() / accounts.GATE_STATE
+
+    def with_key(self):
+        hw = TestKeyHw("fido", hardware=True)
+        self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
+        self.start()
+        return accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
+
+    def tampered(self):
+        return [e for e in self.k.events if e["action"] == "self_state_tampered"]
+
+
+class TheTpmCounterRemembersTheEpisode(_Unsaved):
+    def setUp(self):
+        super().setUp()
+        from _tpm2fake import patch_tpm
+        from test_0112_lim_confianza_tpm import FakeTPM
+        self.tpm = FakeTPM()
+        counter = tpmseal.NVCounter(device="/dev/fake-tpm")
+        counter._xfer = self.tpm.xfer
+        p = mock.patch.dict(tpmseal._nv, {"counter": counter, "why": None})
+        p.start()
+        self.addCleanup(p.stop)
+        patch_tpm(self)
+        counter.ensure()
+        self.counter = counter
+
+    def opened(self, obj):
+        return tpmseal.state_open(selfprotect.GATE_SEAL, json.loads(json.dumps(obj)))[0]
+
+    def test_the_counter_goes_up_once_per_episode_and_once_more_when_it_ends(self):
+        self.start()
+        c0 = self.counter.read()
+        self.assertEqual(self.k._auth_nv, c0)
+        self.fail(times=3)
+        self.assertEqual(self.counter.read(), c0 + 1)          # una escritura de la NVRAM por episodio, no por intento
+        with open(self.run_mark(), encoding="utf-8") as f:
+            mark = json.load(f)["state"]
+        self.assertEqual(self.opened(mark), "ok")              # la marca, con la época nueva
+        self.assertEqual(self.opened(config.read_json(self.disk(), {})), "rolled_back")   # el disco, por detrás
+        self.save()
+        self.assertEqual(self.counter.read(), c0 + 2)
+        self.assertEqual(self.opened(config.read_json(self.disk(), {})), "ok")
+        self.assertEqual(self.opened(mark), "rolled_back")     # una copia de una marca de ese episodio ya no vale
+
+    def test_both_marks_deleted_with_the_gate_stopped_do_not_skip_it(self):
+        kid = self.with_key()
+        self.k.auth.setdefault("sk_counters", {})[kid] = 5
+        self.save()
+        self.fail()
+        for p in self.marks():
+            os.unlink(p)                                       # root, con el gate parado
+        self.restart()
+        self.assertEqual(self.k.auth_seal, "rolled_back")
+        self.assertEqual([e["what"] for e in self.tampered()], [["rolled_back"]])
+        self.assertEqual(self.k.auth["prudent"]["why"], "rolled_back")
+        self.assertIn(kid, self.k.auth["sk_relearn"])          # su contador no se toma: la llave pide el código
+        self.assertNotIn(kid, self.k.auth.get("sk_counters") or {})
+
+    def test_with_its_own_mark_the_state_behind_is_what_was_expected(self):
+        kid = self.with_key()
+        self.fail()
+        self.restart()
+        self.assertEqual(self.k.auth_seal, "rolled_back")
+        self.assertEqual(self.tampered(), [])                  # no es una copia de antes: lo dice su marca
+        self.assertIsNotNone(getattr(self.k, "auth_closed", None))
+        self.assertEqual(self.k.auth["prudent"]["why"], "unsaved")
+        self.assertIn(kid, self.k.auth["sk_relearn"])
+        self.assertEqual(self.k.auth["counters"]["mperez"], int(self.now // totp.STEP_S) + 1)
+        f = selfprotect.gate_health_findings(self.ask({"op": "status"}))
+        self.assertEqual([(x["kind"], x["sev"]) for x in f], [("self_state_unsaved", "high")])
+        self.assertEqual(self.marks(), [])
+        self.restart()                                         # ya guardado con la época de ahora: nada
+        self.assertEqual(self.k.auth_seal, "ok")
+        self.assertEqual(self.tampered(), [])
+        self.assertIsNone(getattr(self.k, "auth_closed", None))
+
+    def test_an_orderly_stop_in_the_middle_of_it_keeps_the_mark_good(self):
+        self.with_key()
+        self.fail()
+        with self.full(), contextlib.redirect_stdout(io.StringIO()):
+            self.k.close()                                     # sube el contador y no puede guardar: la marca, al día
+        self.restart()
+        self.assertEqual(self.tampered(), [])
+        self.assertIsNotNone(getattr(self.k, "auth_closed", None))
+
+    def test_a_mark_of_an_episode_that_ended_does_not_explain_an_older_state(self):
+        self.start()
+        before = self.disk().read_bytes()
+        self.fail()
+        with open(self.run_mark(), "rb") as f:
+            mark = f.read()
+        self.save()                                            # vuelve a guardar: otra época
+        self.disk().write_bytes(before)                        # root, con el gate parado: el estado y la marca de antes
+        with open(self.run_mark(), "wb") as f:
+            f.write(mark)
+        self.restart()
+        self.assertEqual([e["what"] for e in self.tampered()], [["rolled_back"]])
+        self.assertIsNotNone(getattr(self.k, "auth_closed", None))
+
+    def test_a_state_restored_from_an_older_copy_makes_each_key_relearn(self):
+        kid = self.with_key()
+        old = self.disk().read_bytes()
+        self.k.close()
+        self.disk().write_bytes(old)
+        self.restart()
+        self.assertEqual([e["what"] for e in self.tampered()], [["rolled_back"]])
+        self.assertIn(kid, self.k.auth["sk_relearn"])
+
+    def test_a_state_checked_later_that_turns_out_older_relearns_too(self):
+        kid = self.with_key()
+        raw = config.read_json(self.disk(), {})
+        real = tpmseal.state_open
+
+        def state_open(name, obj):
+            return ("rolled_back", {}) if "governs" in obj else real(name, obj)
+        for mark, said in ((None, 1), (self.k._auth_snapshot(), 0)):
+            self.k.auth.pop("sk_relearn", None)
+            self.k.events.clear()
+            self.k._auth_recheck, self.k._auth_recheck_at, self.k._mark_recheck = raw, 0.0, mark
+            with mock.patch.object(tpmseal, "state_open", state_open), contextlib.redirect_stdout(io.StringIO()):
+                self.k._recheck_auth(now=time.time() + selfprotect.AUTH_RECHECK_S + 1)
+            self.assertIn(kid, self.k.auth["sk_relearn"])
+            self.assertEqual(len(self.tampered()), said)       # con su marca creída, lo esperado
+
+
+class FakeKernel:
+    """Los conjuntos fijados y su mapa del episodio, sin el núcleo: obj_get, map_items, map_update y map_delete sobre
+    un diccionario por conjunto (los descriptores son de verdad, de /dev/null, para que cerrarlos no cierre otro)."""
+
+    def __init__(self, test):
+        self.maps: dict[str, dict] = {}
+        self.fd_path: dict[int, str] = {}
+        self.unreadable: set = set()
+        self.guards: list = []
+        for name in ("obj_get", "map_items", "map_update", "map_delete"):
+            p = mock.patch.object(bpflsm, name, getattr(self, name))
+            p.start()
+            test.addCleanup(p.stop)
+        p = mock.patch.object(bpflsm, "secret_sets", lambda root=None: sorted(m for m in self.maps if "#" not in m))
+        p.start()
+        test.addCleanup(p.stop)
+        p = mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: None)
+        p.start()
+        test.addCleanup(p.stop)
+        test.addCleanup(lambda: [g.close() for g in self.guards])
+
+    def _fd(self, path):
+        fd = os.open(os.devnull, os.O_RDONLY)
+        self.fd_path[fd] = path
+        return fd
+
+    def guard(self, path):
+        """El conjunto de `path` para el gate (nuevo, o el de antes por relevo)."""
+        self.maps.setdefault(path, {})
+        self.maps.setdefault(path + "#who", {})
+        g = bpflsm.SecretGuard(path, {"episode": self._fd(path), "who": self._fd(path + "#who")}, {}, True)
+        self.guards.append(g)
+        return g
+
+    def obj_get(self, path, flags=0):
+        d, name = os.path.split(path)
+        if d in self.unreadable:
+            raise bpflsm.BpfError(errno.EPERM, "denied")
+        if name != "episode" or d not in self.maps:
+            raise bpflsm.BpfError(errno.ENOENT, "no such pin")
+        return self._fd(d)
+
+    def map_items(self, fd, ks, vs, limit=0):
+        return dict(self.maps[self.fd_path[fd]])
+
+    def map_update(self, fd, k, v):
+        self.maps[self.fd_path[fd]][k] = v
+
+    def map_delete(self, fd, k):
+        return self.maps[self.fd_path[fd]].pop(k, None) is not None
+
+
+class TheKernelRemembersTheEpisode(_Unsaved):
+    def setUp(self):
+        super().setUp()
+        self.kern = FakeKernel(self)
+
+    def test_the_episode_goes_into_the_pinned_set_with_the_last_marks_fingerprint(self):
+        self.start()
+        self.k.sec = self.kern.guard(SET1)
+        self.fail()
+        (eid, e), = bpflsm.open_episodes().items()
+        self.assertEqual(e["sha"], selfprotect._file_sha(self.run_mark()))
+        self.assertAlmostEqual(e["since"], self.k.auth_unsaved["since"], places=3)
+        self.k.auth["counters"]["mperez"] += 1
+        self.fail()                                            # la marca, al día; la huella la sigue
+        self.assertEqual(bpflsm.open_episodes()[eid]["sha"], selfprotect._file_sha(self.run_mark()))
+        self.save()
+        self.assertEqual(bpflsm.open_episodes(), {})
+        self.assertEqual(self.kern.maps[SET1], {})
+
+    def test_both_marks_deleted_with_the_gate_stopped_do_not_skip_it(self):
+        kid = self.with_key()
+        self.k.sec = self.kern.guard(SET1)
+        self.fail()
+        for p in self.marks():
+            os.unlink(p)                                       # root, con el gate parado (el conjunto sigue ocupado)
+        out = self.restart()
+        self.assertIsNotNone(getattr(self.k, "auth_closed", None))
+        self.assertEqual(self.k.auth["prudent"]["why"], "unsaved")
+        self.assertIn(kid, self.k.auth["sk_relearn"])
+        self.assertEqual(self.k.auth["counters"]["mperez"], int(self.now // totp.STEP_S) + 1)
+        self.assertIn("pide a cada llave de seguridad el código de la cuenta", out)
+        self.assertTrue(bpflsm.open_episodes())                # hasta que este gate tenga el conjunto y haya guardado
+        self.k.sec = self.kern.guard(SET1)                     # el relevo: el mismo conjunto
+        self.k._sync_secrets()
+        self.assertEqual(bpflsm.open_episodes(), {})
+        self.restart()
+        self.assertIsNone(getattr(self.k, "auth_closed", None))
+
+    def mark_then_more(self):
+        kid = self.with_key()
+        self.k.sec = self.kern.guard(SET1)
+        self.fail()
+        with open(self.run_mark(), "rb") as f:
+            stale = f.read()
+        self.k.auth.setdefault("sk_counters", {})[kid] = 50
+        self.fail()                                            # otra firma sin guardar: la marca y su huella, al día
+        return kid, stale
+
+    def test_the_last_mark_is_believed(self):
+        kid, _stale = self.mark_then_more()
+        out = self.restart()
+        self.assertIsNone(getattr(self.k, "auth_closed", None))
+        self.assertEqual(self.k.auth["sk_counters"][kid], 50)
+        self.assertIn("los tomó de donde los dejó en /run", out)
+
+    def test_a_mark_that_is_not_the_last_one_is_not_believed(self):
+        kid, stale = self.mark_then_more()
+        with open(self.run_mark(), "wb") as f:
+            f.write(stale)                                     # root vuelve a poner la de antes (sellada y buena)
+        self.restart()
+        self.assertIsNotNone(getattr(self.k, "auth_closed", None))
+        self.assertNotEqual((self.k.auth.get("sk_counters") or {}).get(kid), 50)
+        self.assertIn(kid, self.k.auth["sk_relearn"])
+
+    def test_another_sets_episode_once_taken_into_account_is_marked_as_seen(self):
+        self.with_key()
+        self.k.sec = self.kern.guard(SET1)
+        self.fail()
+        for p in self.marks():
+            os.unlink(p)
+        self.restart()                                         # sin relevo: otro conjunto, y el de antes ocupado
+        self.assertIsNotNone(getattr(self.k, "auth_closed", None))
+        self.k.sec = self.kern.guard(SET2)
+        self.k._sync_secrets()
+        self.assertEqual(bpflsm.open_episodes(), {})
+        self.assertTrue(self.kern.maps[SET1])                  # ese ya no se puede escribir: sigue ahí…
+        self.assertEqual([struct.unpack("<IIQ", k)[0] for k in self.kern.maps[SET2]], [bpflsm.EPISODE_SEEN])   # …visto
+        self.restart()
+        self.assertIsNone(getattr(self.k, "auth_closed", None))
+
+    def test_an_episode_before_the_set_goes_in_when_there_is_one(self):
+        self.start()
+        self.fail()
+        self.assertEqual(bpflsm.open_episodes(), {})
+        self.k.sec = self.kern.guard(SET1)
+        self.k._sync_secrets()
+        self.assertEqual(len(bpflsm.open_episodes()), 1)
+        self.save()
+        self.assertEqual(bpflsm.open_episodes(), {})
+
+    def test_a_set_that_cannot_be_read_counts_as_an_episode(self):
+        self.with_key()
+        self.kern.maps[SET1] = {}
+        self.kern.unreadable.add(SET1)
+        self.restart()
+        self.assertIsNotNone(getattr(self.k, "auth_closed", None))
+
+
+class TheEpisodeMap(unittest.TestCase):
+    """El mapa del episodio en el conjunto: se crea y se fija con los demás, su id va en `ids` (solo el gate o el
+    guardián lo escriben), ningún programa lo escribe, y un conjunto de antes (sin él) se sigue adoptando."""
+
+    def test_it_is_made_pinned_and_guarded_like_the_rest(self):
+        self.assertIn("episode", bpflsm.SEC_RDONLY_PROG)
+        made, pinned, ids = [], [], []
+        n = iter(range(100, 200))
+
+        def fake_create(ks, vs, maxe, name, kind=bpflsm.BPF_MAP_TYPE_HASH, flags=0):
+            made.append((name, flags))
+            return next(n)
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        with mock.patch.object(bpflsm, "map_create", fake_create), \
+                mock.patch.object(bpflsm, "map_info", lambda fd: {"id": fd}), \
+                mock.patch.object(bpflsm, "map_update", lambda fd, k, v: ids.append((fd, k))), \
+                mock.patch.object(bpflsm, "prog_load", lambda *a, **k: (next(n), "")), \
+                mock.patch.object(bpflsm, "attach", lambda fd: next(n)), \
+                mock.patch.object(bpflsm, "obj_pin", lambda fd, p: pinned.append(os.path.basename(p))), \
+                mock.patch.object(bpflsm, "sec_offsets", lambda btf: collections.defaultdict(lambda: 1)), \
+                mock.patch.object(bpflsm, "BTF", lambda data: None), \
+                mock.patch.object(bpflsm, "kernel_dev", lambda d: d), \
+                mock.patch("builtins.open", mock.mock_open(read_data=b"")):
+            g = bpflsm.SecretGuard.create((1, 2), root=tmp)
+        self.assertIn((b"arx_sec_epis", bpflsm.BPF_F_RDONLY_PROG), made)
+        self.assertIn("episode", pinned)
+        ep = g.fds["episode"]
+        self.assertIn((g.fds["ids"], struct.pack("<I", ep)), ids)   # su id, en los que solo escriben gate y guardián
+
+    def test_a_set_from_before_without_it_is_still_adopted(self):
+        infos = {n: {"id": i, "key": ks, "value": vs, "flags": bpflsm.BPF_F_RDONLY_PROG if n in bpflsm.SEC_RDONLY_PROG
+                     else 0} for i, (n, (ks, vs, _m, _k)) in enumerate(bpflsm.SEC_MAP_SPECS.items(), 1)}
+        by_fd = {}
+
+        def obj_get(path, flags=0):
+            name = os.path.basename(path)
+            if name == "episode":
+                raise bpflsm.BpfError(errno.ENOENT, "no such pin")
+            fd = os.open(os.devnull, os.O_RDONLY)
+            by_fd[fd] = name
+            return fd
+        ids = {n: v["id"] for n, v in infos.items() if n != "episode"}
+        with mock.patch.object(bpflsm, "obj_get", obj_get), \
+                mock.patch.object(bpflsm, "map_info", lambda fd: infos[by_fd[fd]]), \
+                mock.patch.object(bpflsm, "map_items", lambda *a, **k: {}):
+            g = bpflsm.SecretGuard.adopt("/sys/fs/bpf/arx-sec-1", ids)
+            self.addCleanup(g.close)
+            self.assertNotIn("episode", g.fds)
+            self.assertFalse(g.episode_put(bpflsm.EPISODE_OPEN, 1))
+            with self.assertRaises(OSError):                   # si el guardián dijo que lo tiene, tiene que estar
+                bpflsm.SecretGuard.adopt("/sys/fs/bpf/arx-sec-1", {**ids, "episode": 7})
+
+    def test_open_episodes_counts_what_no_set_has_seen(self):
+        kern = FakeKernel(self)
+        a, b = kern.guard(SET1), kern.guard(SET2)
+        a.episode_put(bpflsm.EPISODE_OPEN, 10, 1.5, "ab" * 32)
+        a.episode_put(bpflsm.EPISODE_OPEN, 11, 2.5, None)
+        b.episode_put(bpflsm.EPISODE_SEEN, 10)
+        self.assertEqual(bpflsm.open_episodes(), {11: {"since": 2.5, "sha": None}})
+        kern.maps["/sys/fs/bpf/arx-sec-3"] = {}
+        kern.unreadable.add("/sys/fs/bpf/arx-sec-3")
+        self.assertIn(0, bpflsm.open_episodes())               # uno que no se puede leer: falla cerrado
+
+
+if __name__ == "__main__":
+    unittest.main()

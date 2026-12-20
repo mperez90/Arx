@@ -1431,8 +1431,16 @@ PIN_PREFIX = "arx-sec-"  # bpffs no admite puntos en los nombres (EPERM)
 # programa escribe en ellos (los nuestros solo los leen); `tries` sí lo escriben nuestros programas.
 SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_SEC_FILES, b"arx_sec_files"),
                  "pins": (16, 4, MAX_PINS, b"arx_sec_pins"), "ids": (4, 4, MAX_IDS, b"arx_sec_ids"),
-                 "occupied": (4, 4, 1, b"arx_sec_occ"), "tries": (4, TRIES_VALUE, MAX_DENIED, b"arx_sec_tries")}
-SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied")
+                 "occupied": (4, 4, 1, b"arx_sec_occ"), "tries": (4, TRIES_VALUE, MAX_DENIED, b"arx_sec_tries"),
+                 "episode": (16, 40, 16, b"arx_sec_epis")}
+SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode")
+# tmpleak5: el episodio del gate sin poder guardar sus contadores (P5), donde root no lo quita con el gate parado: un
+# mapa más del conjunto, fijado en su directorio (no se quita ni se mueve) y en `ids` (solo el gate o el guardián lo
+# escriben). Clave {tipo, 0, id del episodio}: EPISODE_OPEN con {desde, sha256 de la marca de /run} mientras dura;
+# EPISODE_SEEN, el de otro conjunto (que ya no se puede escribir) que un gate ya tuvo en cuenta. Un conjunto de antes,
+# sin este mapa, sigue valiendo (opcional al adoptarlo y en el relevo)
+SEC_OPTIONAL = ("episode",)
+EPISODE_OPEN, EPISODE_SEEN = 1, 2
 
 
 def pin_root() -> str:
@@ -1449,6 +1457,50 @@ def secret_sets(root: str | None = None) -> list[str]:
     except OSError:
         return []
     return [os.path.join(root, n) for n in sorted(names, key=lambda n: (len(n), n))]
+
+
+def episode_key(kind: int, eid: int) -> bytes:
+    return struct.pack("<IIQ", int(kind), 0, int(eid))
+
+
+def episode_value(since: float, sha: str | None) -> bytes:
+    try:
+        digest = bytes.fromhex(sha or "")[:32]
+    except ValueError:
+        digest = b""
+    return struct.pack("<d", float(since)) + digest.ljust(32, b"\0")
+
+
+def open_episodes(root: str | None = None) -> dict:
+    """tmpleak5: los episodios sin guardar (P5) que siguen abiertos en los conjuntos fijados, de cualquiera (leer lo
+    deja el núcleo a todos): {id: {"since", "sha"}}, sin los que algún conjunto da por vistos. Un conjunto con el mapa que
+    no se puede leer cuenta como un episodio abierto sin marca (id 0): falla cerrado."""
+    import errno as _errno
+    opened: dict = {}
+    seen: set = set()
+    for path in secret_sets(root):
+        try:
+            fd = obj_get(os.path.join(path, "episode"), BPF_F_RDONLY)
+        except OSError as e:
+            if e.errno != _errno.ENOENT:
+                opened[0] = {"since": None, "sha": None}
+            continue
+        try:
+            items = map_items(fd, 16, 40, SEC_MAP_SPECS["episode"][2])
+        except OSError:
+            opened[0] = {"since": None, "sha": None}
+            continue
+        finally:
+            os.close(fd)
+        for k, v in items.items():
+            kind, _pad, eid = struct.unpack("<IIQ", k)
+            if kind == EPISODE_SEEN:
+                seen.add(eid)
+            elif kind == EPISODE_OPEN:
+                digest = v[8:40]
+                opened[eid] = {"since": struct.unpack_from("<d", v)[0],
+                               "sha": digest.hex() if digest.strip(b"\0") else None}
+    return {eid: e for eid, e in opened.items() if eid not in seen}
 
 
 def who_key(tgid: int, role: int, ticks: int) -> bytes:
@@ -1511,7 +1563,7 @@ class SecretGuard:
                 kdev = kernel_dev(st.st_dev)
                 map_update(fds["pins"], file_key(kdev, st.st_ino), struct.pack("<I", 1))
                 map_update(fds["pins"], file_key(kdev, 0), struct.pack("<I", 1))      # el bpffs entero: no se desmonta
-                for name in SEC_MAPS + SEC_LINKS:
+                for name in SEC_MAPS + SEC_OPTIONAL + SEC_LINKS:
                     obj_pin(fds[name], os.path.join(path, name))
         except BaseException:
             for fd in fds.values():
@@ -1533,10 +1585,16 @@ class SecretGuard:
     def adopt(cls, path: str, ids: dict) -> "SecretGuard":
         """El conjunto de antes, cuando el guardián registró aquí a este gate (relevo): descriptores de sus mapas para
         escribir (el núcleo solo los da a quien está registrado) y los mismos ids que dijo el guardián."""
+        import errno as _errno
         fds: dict[str, int] = {}
         try:
-            for name in SEC_MAPS:
-                fds[name] = obj_get(os.path.join(path, name))
+            for name in SEC_MAPS + SEC_OPTIONAL:
+                try:
+                    fds[name] = obj_get(os.path.join(path, name))
+                except OSError as e:
+                    if name in SEC_OPTIONAL and e.errno == _errno.ENOENT and name not in (ids or {}):
+                        continue          # un conjunto de antes de tmpleak5
+                    raise
                 got = map_info(fds[name])
                 ks, vs, n, kname = SEC_MAP_SPECS[name]
                 if got["id"] != int((ids or {}).get(name) or -1) or (got["key"], got["value"]) != (ks, vs) or \
@@ -1575,6 +1633,30 @@ class SecretGuard:
 
     def add_file(self, kdev: int, ino: int) -> None:
         self.set_files(self.files | {(int(kdev), int(ino))})
+
+    def episode_put(self, kind: int, eid: int, since: float = 0.0, sha: str | None = None) -> bool:
+        """tmpleak5: anota un episodio (abierto, o de otro conjunto ya visto). False sin el mapa (un conjunto de antes)."""
+        fd = self.fds.get("episode")
+        if fd is None:
+            return False
+        map_update(fd, episode_key(kind, eid), episode_value(since, sha))
+        return True
+
+    def episode_drop(self, eid: int) -> None:
+        fd = self.fds.get("episode")
+        if fd is not None:
+            map_delete(fd, episode_key(EPISODE_OPEN, eid))
+
+    def episodes(self) -> dict:
+        """Los de este conjunto: {(tipo, id): (desde, sha)}."""
+        fd = self.fds.get("episode")
+        if fd is None:
+            return {}
+        out = {}
+        for k, v in map_items(fd, 16, 40, SEC_MAP_SPECS["episode"][2]).items():
+            kind, _pad, eid = struct.unpack("<IIQ", k)
+            out[(kind, eid)] = (struct.unpack_from("<d", v)[0], v[8:40].hex())
+        return out
 
     def vacate(self, me: tuple[int, int, int]) -> bool:
         """Se va `me` por una salida aceptada: fuera su registro y, si no queda nadie, vacante. ¿Quedó vacante?"""
