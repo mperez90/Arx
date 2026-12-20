@@ -715,6 +715,7 @@ def _tool_effects() -> dict[str, str]:
         "ufw": tr("ufw is not used for blocks"),
         "journalctl": tr("the journal is not read"),
         "systemctl": tr("services are not managed"),
+        "arx": tr("Arx runs itself with its own Python interpreter instead (python -m arx.cli)"),
     }
 
 
@@ -810,6 +811,16 @@ def check_host(c: dict) -> dict:
     o2 = safepath.openat2_status()
     parts.append(tr("paths opened with openat2") if o2["mode"] == "openat2"
                  else tr("paths opened by walking them (no openat2: {why})", why=o2["reason"] or "?"))
+    for path in runcmd.untrusted_env_files():   # el proxy o el idioma de un fichero que no es solo de root: fuera
+        parts.append(tr("{file} is not only root's: Arx does not take the proxy nor the language from it", file=path))
+        statuses.append(WARN)
+        fixes.append(tr("sudo chown root:root {file} && sudo chmod go-w {file}", file=path))
+    writers = runcmd.usr_local_writers()
+    if writers:   # el gestor de paquetes, sin /usr/local en su PATH
+        parts.append(tr("others than root can write in /usr/local ({who}): the package manager runs with the system "
+                        "folders only", who="; ".join(writers[:3])))
+        statuses.append(WARN)
+        fixes.append(tr("leave /usr/local, /usr/local/bin and /usr/local/sbin to root only (chown root, chmod go-w)"))
     for name, where, effect in outside_tools():   # una línea por programa: dónde está y qué deja de hacer Arx
         parts.append(tr("{name} is at {path}, outside the system folders: Arx does not run it from there ({effect})",
                         name=name, path=where, effect=effect))

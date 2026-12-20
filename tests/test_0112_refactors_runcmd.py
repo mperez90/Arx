@@ -192,18 +192,20 @@ class NoPathFromTheProcessPath(unittest.TestCase):
     """Revisión de sudopath (S1, S4): ningún resultado de shutil.which (el PATH del proceso) decide qué se ejecuta ni
     si algo está: runcmd.tool() (SYSTEM_PATH). shutil.which solo con un path= explícito, y la excepción que se nombra."""
 
-    ALLOWED = {("modules/service.py", "arx")}   # el ExecStart de una instalación con pip: su sitio es /usr/local/bin
-
     def test_no_shutil_which_without_an_explicit_path(self):
+        """Ni llamado sin path=, ni pasado como función (un valor por defecto `which=shutil.which`: revisión
+        rev-sudopath2, T1)."""
         found = []
         for rel, tree in _trees():
+            explicit = set()
             for node in ast.walk(tree):
                 if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "which" \
-                        and isinstance(node.func.value, ast.Name) and node.func.value.id == "shutil" \
-                        and not any(k.arg == "path" for k in node.keywords):
-                    arg = node.args[0].value if node.args and isinstance(node.args[0], ast.Constant) else "?"
-                    if (rel, arg) not in self.ALLOWED:
-                        found.append(f"{rel}:{node.lineno} {arg}")
+                        and any(k.arg == "path" for k in node.keywords):
+                    explicit.add(id(node.func))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Attribute) and node.attr == "which" and isinstance(node.value, ast.Name) \
+                        and node.value.id == "shutil" and id(node) not in explicit:
+                    found.append(f"{rel}:{node.lineno}")
         self.assertEqual(found, [])
 
     def test_the_package_manager_gets_the_system_proxy_and_language_not_the_process_ones(self):
@@ -219,6 +221,8 @@ class NoPathFromTheProcessPath(unittest.TestCase):
             f.write('[Manager]\nDefaultEnvironment="no_proxy=localhost,127.0.0.1" OTRA=x\n')
         with mock.patch.object(runcmd, "ENVIRONMENT_FILE", envf), mock.patch.object(runcmd, "LOCALE_FILES", (locf,)), \
                 mock.patch.object(runcmd, "SYSTEMD_CONF", (sysd,)), \
+                mock.patch.object(runcmd, "_trusted", lambda path: True), \
+                mock.patch.object(runcmd, "usr_local_writers", lambda: []), \
                 mock.patch.dict(os.environ, {"http_proxy": "http://del-proceso:1", "LANG": "fr_FR.UTF-8"}):
             admin, query = runcmd.admin_env(NEEDRESTART_MODE="a"), runcmd.query_env()
         self.assertEqual(admin, {"PATH": runcmd.PKG_PATH, "LANG": "es_ES.UTF-8", "LC_TIME": "es_ES.UTF-8",
@@ -235,6 +239,91 @@ class NoPathFromTheProcessPath(unittest.TestCase):
             runcmd.run(["apt-get", "-y", "install", "x"], timeout=5, env={"PATH": "/tmp/malo:/usr/bin"})
         self.assertEqual((seen[0]["executable"], seen[0]["env"]["PATH"]), ("/usr/bin/apt-get", runcmd.PKG_PATH))
         self.assertEqual(seen[1]["env"]["PATH"], runcmd.SYSTEM_PATH)            # otro PATH pedido: el fijo
+
+
+class SystemEnvironmentOnlyFromRoot(unittest.TestCase):
+    """Revisión rev-sudopath2: T2 (el proxy y el idioma, solo de ficheros de root que nadie más escribe), el PATH de
+    servicio para el gestor de paquetes solo si /usr/local es de root (mejora del revisor) y T3 (arx con pip)."""
+
+    def setUp(self):
+        import shutil
+        import tempfile
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.envf = os.path.join(self.d, "environment")
+        with open(self.envf, "w") as f:
+            f.write('http_proxy="http://proxy.lan:3128"\n')
+
+    def test_a_file_not_only_roots_gives_nothing_and_doctor_names_it(self):
+        st = os.stat(self.envf)
+        root_like = lambda path: os.stat(path).st_uid == st.st_uid and not os.stat(path).st_mode & 0o022   # noqa: E731
+        with mock.patch.object(runcmd, "ENVIRONMENT_FILE", self.envf), mock.patch.object(runcmd, "LOCALE_FILES", ()), \
+                mock.patch.object(runcmd, "SYSTEMD_CONF", ()), mock.patch.object(runcmd, "_trusted", root_like):
+            os.chmod(self.envf, 0o644)
+            self.assertEqual(runcmd.system_proxy(), {"http_proxy": "http://proxy.lan:3128"})
+            self.assertEqual(runcmd.untrusted_env_files(), [])
+            os.chmod(self.envf, 0o664)                                      # el grupo puede escribirlo
+            self.assertEqual(runcmd.system_proxy(), {})
+            self.assertEqual(runcmd.untrusted_env_files(), [self.envf])
+        with mock.patch.object(runcmd, "ENVIRONMENT_FILE", self.envf), mock.patch.object(runcmd, "LOCALE_FILES", ()), \
+                mock.patch.object(runcmd, "SYSTEMD_CONF", ()):
+            os.chmod(self.envf, 0o644)                                      # de otro dueño que root (quien corre esto)
+            self.assertEqual(runcmd.system_proxy(), {} if os.geteuid() != 0 else {"http_proxy": "http://proxy.lan:3128"})
+
+    def test_the_package_manager_keeps_usr_local_only_if_it_is_roots(self):
+        with mock.patch.object(runcmd, "usr_local_writers", lambda: []):
+            self.assertEqual(runcmd.admin_env()["PATH"], runcmd.PKG_PATH)
+        with mock.patch.object(runcmd, "usr_local_writers", lambda: ["/usr/local/bin: g+w staff (ana)"]):
+            self.assertEqual(runcmd.admin_env()["PATH"], runcmd.SYSTEM_PATH)
+
+    def test_usr_local_writers_names_owner_group_with_members_and_others(self):
+        import grp
+        me = os.stat(self.d)
+        try:
+            gname = grp.getgrgid(me.st_gid).gr_name
+        except KeyError:
+            gname = str(me.st_gid)
+        dirs = [os.path.join(self.d, n) for n in ("a", "b", "c")]
+        for d in dirs:
+            os.mkdir(d)
+        os.chmod(dirs[1], 0o777)
+        with mock.patch.object(runcmd, "USR_LOCAL", tuple(dirs)):
+            got = runcmd.usr_local_writers()
+        if os.geteuid() != 0:
+            self.assertIn(f"{dirs[0]}: uid {me.st_uid}", got)
+        self.assertIn(f"{dirs[1]}: o+w", got)
+        self.assertTrue(gname)
+
+    def test_arx_with_pip_runs_as_its_module_and_never_from_the_process_path(self):
+        import sys as _sys
+        from arx.modules import remote, service
+        with mock.patch.object(runcmd, "tool", lambda name: None), mock.patch.object(_sys, "argv", ["/usr/local/bin/arx"]):
+            self.assertEqual(service.arx_command(), [_sys.executable, "-m", "arx.cli"])
+            self.assertEqual(remote._arx_path(), f"{_sys.executable} -m arx.cli")
+        with mock.patch.object(runcmd, "tool", lambda name: f"/usr/bin/{name}"), \
+                mock.patch.object(_sys, "argv", ["/usr/bin/arx"]):
+            self.assertEqual(service.arx_command(), ["/usr/bin/arx"])
+        with mock.patch.object(_sys, "argv", ["/usr/lib/arx/arx.pyz"]):
+            self.assertEqual(service.arx_command(), [_sys.executable, "-I", "-S", "/usr/lib/arx/arx.pyz"])
+
+    def test_the_guard_still_runs_the_daily_update_with_pip(self):
+        import sys as _sys
+        from arx.modules import guard, maintenance, sensors, vulns
+        launched = []
+        guard._vulns_running.clear()
+        self.addCleanup(guard._vulns_running.clear)
+        with mock.patch.object(runcmd, "tool", lambda name: None), mock.patch.object(_sys, "argv", ["/usr/local/bin/arx"]), \
+                mock.patch.object(vulns, "settings", lambda cfg=None: {"enabled": True}), \
+                mock.patch.object(vulns, "due", lambda: True), mock.patch.object(sensors, "_is_root", lambda: True), \
+                mock.patch.object(maintenance, "_in_arx_service", lambda: False), \
+                mock.patch.object(guard.runcmd, "run", lambda argv, **kw: launched.append(argv) or Done()), \
+                mock.patch.object(guard.config, "load_config", lambda: {}):
+            guard._vulns_tick()
+            for _ in range(50):
+                if launched:
+                    break
+                time.sleep(0.05)
+        self.assertEqual(launched[0], [_sys.executable, "-m", "arx.cli", "vulns", "update"])
 
 
 class TheGateStillRunsNothing(unittest.TestCase):
@@ -382,7 +471,7 @@ class EveryLaunchHasADeadline(unittest.TestCase):
                 mock.patch.object(service, "_seal_extra", lambda *a, **k: None), \
                 mock.patch.object(service, "DNSEARLY_UNIT_PATH", os.path.join(d, "u")), \
                 mock.patch.object(service.maintenance, "stop_all", lambda: None), \
-                mock.patch.object(service.shutil, "which", lambda c: "/usr/sbin/nft" if c == "nft" else None), mock.patch.object(runcmd, "tool", lambda c: "/usr/sbin/nft" if c == "nft" else None), \
+                mock.patch.object(runcmd, "tool", lambda c: "/usr/sbin/nft" if c == "nft" else None), \
                 mock.patch.object(gate, "UNIT_PATH", os.path.join(d, "g")), \
                 mock.patch.object(profile, "release_all", lambda: None), \
                 mock.patch.object(response, "release_all_confinements", lambda: 0), \

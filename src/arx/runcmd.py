@@ -64,9 +64,32 @@ SYSTEMD_CONF = ("/etc/systemd/system.conf", "/run/systemd/system.conf.d", "/etc/
                 "/usr/lib/systemd/system.conf.d")
 
 
+def _trusted(path: str) -> bool:
+    """¿Es de root y nadie más puede escribirlo? Solo de un fichero así se toma el proxy o el idioma del sistema (lo
+    de otro dueño o con escritura de grupo u otros se ignora: doctor lo dice, untrusted_env_files)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    return st.st_uid == 0 and not st.st_mode & 0o022
+
+
+def untrusted_env_files() -> list[str]:
+    """Los ficheros de donde Arx tomaría el proxy o el idioma del sistema y que ignora (no son de root, o el grupo u
+    otros pueden escribirlos)."""
+    out = []
+    for path in (ENVIRONMENT_FILE, *LOCALE_FILES, *_systemd_conf_files()):
+        if os.path.isfile(path) and not _trusted(path):
+            out.append(path)
+    return out
+
+
 def _kv(path: str) -> dict:
-    """KEY=valor de un fichero como /etc/environment o /etc/default/locale (comillas fuera, sin «export»)."""
+    """KEY=valor de un fichero como /etc/environment o /etc/default/locale (comillas fuera, sin «export»); nada si no
+    es de fiar (_trusted)."""
     out: dict[str, str] = {}
+    if not _trusted(path):
+        return out
     try:
         with open(path, encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -86,9 +109,7 @@ def _kv(path: str) -> dict:
     return out
 
 
-def _systemd_default_environment() -> dict:
-    """Lo de DefaultEnvironment= de systemd (system.conf y sus .d), en el orden en que systemd lo lee."""
-    import shlex
+def _systemd_conf_files() -> list[str]:
     files = []
     for p in SYSTEMD_CONF:
         if os.path.isdir(p):
@@ -98,8 +119,17 @@ def _systemd_default_environment() -> dict:
                 pass
         elif os.path.isfile(p):
             files.append(p)
+    return files
+
+
+def _systemd_default_environment() -> dict:
+    """Lo de DefaultEnvironment= de systemd (system.conf y sus .d), en el orden en que systemd lo lee; de cada fichero,
+    solo si es de fiar (_trusted)."""
+    import shlex
     out: dict[str, str] = {}
-    for path in files:
+    for path in _systemd_conf_files():
+        if not _trusted(path):
+            continue
         try:
             with open(path, encoding="utf-8", errors="replace") as f:
                 text = f.read()
@@ -144,11 +174,45 @@ def query_env(**extra) -> dict:
     return {"PATH": SYSTEM_PATH, "LC_ALL": "C", **system_proxy(), **extra}
 
 
+USR_LOCAL = ("/usr/local", "/usr/local/sbin", "/usr/local/bin")
+
+
+def usr_local_writers() -> list[str]:
+    """Quién que no sea root puede escribir en /usr/local, /usr/local/sbin o /usr/local/bin («dueño uid 1000», «grupo
+    staff (ana)», «otros»): con alguno, el gestor de paquetes no los lleva en su PATH (un programa de ahí lo ejecutaría
+    un script de mantenedor como root). Un grupo con escritura que no tiene a nadie no cuenta."""
+    import grp
+    import pwd
+    out = []
+    for d in USR_LOCAL:
+        try:
+            st = os.stat(d)
+        except OSError:
+            continue
+        if st.st_uid != 0:
+            out.append(f"{d}: uid {st.st_uid}")
+        if st.st_mode & 0o002:
+            out.append(f"{d}: o+w")
+        if st.st_mode & 0o020:
+            try:
+                g = grp.getgrgid(st.st_gid)
+                members = set(g.gr_mem) | {p.pw_name for p in pwd.getpwall() if p.pw_gid == st.st_gid}
+                name = g.gr_name
+            except (KeyError, OSError):
+                members, name = {"?"}, str(st.st_gid)
+            members.discard("root")
+            if members:
+                out.append(f"{d}: g+w {name} ({', '.join(sorted(members)[:5])})")
+    return out
+
+
 def admin_env(**extra) -> dict:
     """Para lo que cambia el sistema (apt-get, dpkg, dnf, update-grub, grubby), como lo lanzaría la distribución:
-    PKG_PATH (sus scripts y ganchos encuentran lo de /usr/local), el idioma del sistema, el proxy del sistema y sin
-    preguntas (DEBIAN_FRONTEND, NEEDRESTART_MODE=l: needrestart solo lista; quien quiere reiniciar lo pide)."""
-    return {"PATH": PKG_PATH, **system_locale(), **system_proxy(), "DEBIAN_FRONTEND": "noninteractive",
+    PKG_PATH (sus scripts y ganchos encuentran lo de /usr/local) si solo root puede escribir en /usr/local (si no, las
+    carpetas del sistema, y doctor lo dice), el idioma del sistema, el proxy del sistema y sin preguntas
+    (DEBIAN_FRONTEND, NEEDRESTART_MODE=l: needrestart solo lista; quien quiere reiniciar lo pide)."""
+    path = SYSTEM_PATH if usr_local_writers() else PKG_PATH
+    return {"PATH": path, **system_locale(), **system_proxy(), "DEBIAN_FRONTEND": "noninteractive",
             "NEEDRESTART_MODE": "l", **extra}
 
 

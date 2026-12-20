@@ -6599,6 +6599,16 @@ ES = {
         "\nTu gestor de paquetes no contestó (sin red, o un proxy al que no llega): lo que espera en el repositorio de tu distribución no se pudo comprobar. Se vuelve a comprobar en la próxima actualización (arx vulns update).",
     "→ {f} (your package manager did not answer)":
         "→ {f} (tu gestor de paquetes no contestó)",
+    "Arx runs itself with its own Python interpreter instead (python -m arx.cli)":
+        "Arx se lanza con su propio intérprete de Python en su lugar (python -m arx.cli)",
+    "{file} is not only root's: Arx does not take the proxy nor the language from it":
+        "{file} no es solo de root: Arx no toma de él ni el proxy ni el idioma",
+    "sudo chown root:root {file} && sudo chmod go-w {file}":
+        "sudo chown root:root {file} && sudo chmod go-w {file}",
+    "others than root can write in /usr/local ({who}): the package manager runs with the system folders only":
+        "en /usr/local puede escribir alguien que no es root ({who}): el gestor de paquetes corre solo con las carpetas del sistema",
+    "leave /usr/local, /usr/local/bin and /usr/local/sbin to root only (chown root, chmod go-w)":
+        "deja /usr/local, /usr/local/bin y /usr/local/sbin solo para root (chown root, chmod go-w)",
     "the containers are not inspected":
         "no se miran los contenedores",
     "no blocks nor confinement in the firewall":

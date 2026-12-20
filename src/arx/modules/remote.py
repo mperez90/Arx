@@ -237,7 +237,12 @@ def _write_keys(d: dict) -> None:
 
 
 def _arx_path() -> str:
-    p = runcmd.tool("arx") or "/usr/bin/arx"
+    """Lo que nombra la regla de sudo y la orden forzada de cada llave: el arx del sistema o, con una instalación con
+    pip (arx en /usr/local/bin), el módulo de Arx con su intérprete (service.arx_command)."""
+    p = runcmd.tool("arx")
+    if p is None:
+        from arx.modules import service
+        return " ".join(service.arx_command())
     return os.path.realpath(p) if os.path.basename(os.path.realpath(p)) == "arx" else p
 
 

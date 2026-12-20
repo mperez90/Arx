@@ -60,6 +60,8 @@ class Host(unittest.TestCase):
         self.addCleanup(i18n.set_lang, "es")
         self.cmds: list = []
         self.outside: list = []
+        self.untrusted: list = []
+        self.writers: list = []
         self.answers = {  # argv (como texto) → (código, salida); lo que no está contesta «no existe»
             "systemctl show arx -p ActiveState -p SubState -p NRestarts -p ActiveEnterTimestampMonotonic":
                 (0, "ActiveState=active\nSubState=running\nNRestarts=0\nActiveEnterTimestampMonotonic=90000000000\n"),
@@ -143,6 +145,9 @@ class Host(unittest.TestCase):
                 (doctor, "_dns_watch_units", lambda: tuple(self.dns_units)),
                 # ni los programas que el host que corre las pruebas tiene en /usr/local (docker en macOS)
                 (doctor, "outside_tools", lambda: list(self.outside)),
+                # ni sus ficheros de entorno ni quién escribe en su /usr/local (en macOS, el usuario: Homebrew)
+                (runcmd, "untrusted_env_files", lambda: list(self.untrusted)),
+                (runcmd, "usr_local_writers", lambda: list(self.writers)),
                 (dnsearly, "store", lambda force=False: self.dns)]:
             p = mock.patch.object(obj, name, value)
             p.start()
@@ -1015,6 +1020,21 @@ class OutsideToolsTests(Host):
         self.assertIn("docker is at /snap/bin/docker, outside the system folders", host["detail"])
         self.assertIn("(no recovery snapshots of ZFS)", host["detail"])
         self.assertIn("install docker from your distribution's packages", host["fix"])
+
+
+class SystemEnvironmentTests(Host):
+    def test_an_environment_file_others_can_write_and_a_usr_local_of_others_are_said(self):
+        self.untrusted[:] = ["/etc/environment"]
+        self.writers[:] = ["/usr/local/bin: g+w staff (ana)"]
+        host = self.check("host")
+        self.assertEqual(host["status"], "warn")
+        self.assertIn("/etc/environment is not only root's", host["detail"])
+        self.assertIn("others than root can write in /usr/local (/usr/local/bin: g+w staff (ana))", host["detail"])
+
+    def test_arx_from_pip_is_in_the_list_with_what_arx_does_instead(self):
+        effects = self.doc._tool_effects()
+        self.assertIn("arx", effects)
+        self.assertIn("python -m arx.cli", effects["arx"])
 
 
 class OutsideToolsSearch(unittest.TestCase):

@@ -135,8 +135,9 @@ def clear_dnf_caches(roots=DNF_CACHES) -> list[str]:
 
 
 def upkeep(run=runcmd.run, record=None, rpm_key: str = RPM_KEY, retired_path: str = RETIRED,
-           caches=DNF_CACHES, which=shutil.which) -> list[str]:
+           caches=DNF_CACHES, which=None) -> list[str]:
     """Pone la base de rpm de acuerdo con las llaves que trae el paquete. Devuelve lo que hizo."""
+    which = which or runcmd.tool   # rpm, el de las carpetas del sistema: el mismo que se lanza
     if not os.path.isfile(rpm_key) or not which("rpm"):
         return []
     want = wanted(rpm_key)

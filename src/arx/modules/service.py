@@ -12,7 +12,6 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import shutil
 import subprocess
 import sys
 import time
@@ -72,7 +71,18 @@ def _default_exec() -> str:
         # ni sitecustomize del sistema. Arx solo usa la biblioteca estándar (el arsenal, si está, solo añade órdenes
         # a la CLI, que no corre con -S)
         return f"{sys.executable or '/usr/bin/python3'} -I -S {argv0}"
-    return shutil.which("arx") or f"{sys.executable} -m arx.cli"
+    return " ".join(arx_command())
+
+
+def arx_command() -> list[str]:
+    """Cómo se lanza Arx a sí mismo como root sin el PATH del proceso: el .pyz con el intérprete que corre ahora, el
+    arx de las carpetas del sistema, o (una instalación con pip, con arx en /usr/local/bin) el módulo con ese mismo
+    intérprete."""
+    argv0 = os.path.abspath(sys.argv[0]) if sys.argv and sys.argv[0] else ""
+    if argv0.endswith(".pyz"):
+        return [sys.executable or "/usr/bin/python3", "-I", "-S", argv0]
+    exe = runcmd.tool("arx")
+    return [exe] if exe else [sys.executable or "/usr/bin/python3", "-m", "arx.cli"]
 
 
 # Verificación de c0dbcc0 (media): lo que meterían código en Arx desde el entorno que systemd pasa a sus servicios
