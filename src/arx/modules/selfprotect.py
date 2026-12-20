@@ -1736,6 +1736,24 @@ class Keeper:
             return "not probed"
         return set_not_arx(path, registered=True)
 
+    def _relay_proof(self, c: socket.socket) -> None:
+        """Revisión R2, en el socket del relevo (solo ahí): el reto. Un descriptor del fichero de los secretos abierto
+        ahora, sin acceso (O_NO_ACCESS: ni leer ni escribir), por SCM_RIGHTS. Abrirlo solo lo deja el núcleo a quien
+        está registrado en todo conjunto que lo guarda; con él no se lee nada."""
+        if "relay_proof" not in (getattr(self, "ops", None) or ()):
+            c.sendall(b'{"ok": false, "why": "op"}\n')
+            return
+        fd = None
+        try:
+            fd = os.open(_totp_path(), O_NO_ACCESS | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0) |
+                         getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0))
+            socket.send_fds(c, [b'{"ok": true}\n'], [fd])
+        except OSError as e:
+            c.sendall((json.dumps({"ok": False, "why": f"proof: {getattr(e, 'errno', '?')}"}) + "\n").encode())
+        finally:
+            if fd is not None:
+                os.close(fd)
+
     def _relay_redirect(self) -> bool:
         """¿Las cuentas las atiende el relevo? (N2) Mientras el mismo relevo que lo dijo siga y este gate no tenga el
         conjunto."""
@@ -3170,17 +3188,23 @@ class Keeper:
             except OSError:
                 got = []
             guard = _main_pid("arx.service") if got else None
+            # revisión R3: las sondas del guardián antes de irse (las trae el relevo) se descuentan una vez, la primera
+            # vez que se lee lo acumulado, y la lista se vacía: un pid que se vuelva a ocupar no queda sin aviso
+            probes, self._probe_ok = set(getattr(self, "_probe_ok", ()) or ()), set()
             for a in got:
+                if a["sender"] in probes and a["sig"] == bpflsm.MAPW_MARK:
+                    probes.discard(a["sender"])
+                    a = {**a, "n": a["n"] - 1}
+                    if a["n"] <= 0:
+                        continue
                 # lab de totp-gate: el vigía de ransomware del guardián (fanotify, FAN_CLOSE_WRITE) recibe un descriptor
                 # de cada fichero escrito, también del de los secretos cuando el gate lo reescribe; el núcleo se lo niega
                 # (bien: el guardián tampoco los lee) y el evento se pierde. Eso no es un ataque: sin aviso
                 if a["sig"] == bpflsm.SECRET_MARK and (a["sender"] == os.getpid()
                                                        or (guard is not None and a["sender"] == guard)):
                     continue        # y el propio gate, al arrancar antes del relevo (espera; no es un intento)
-                if a["sig"] in (bpflsm.SECRET_MARK, bpflsm.MAPW_MARK) and (
-                        a["sender"] == os.getpid() or a["sender"] in getattr(self, "_probe_ok", ())):
-                    continue        # revisión gatepin: las sondas del propio gate (secrets_probe) y las del guardián
-                    #                 antes de irse (probe_outsider), que trae el relevo autenticado: no son intentos
+                if a["sig"] in (bpflsm.SECRET_MARK, bpflsm.MAPW_MARK) and a["sender"] == os.getpid():
+                    continue        # revisión gatepin: las sondas del propio gate (secrets_probe): no son intentos
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"]})
@@ -3228,7 +3252,7 @@ class Keeper:
 
     CLIENTS_MAX = 32
     HEAVY_MAX = 3
-    RESERVED = 4   # revisión gatepin N1: huecos aparte para el guardián, el relevo y el propio gate
+    RESERVED = 2   # revisión gatepin N1/R5: huecos aparte, por identidad, para el guardián, el relevo y el propio gate
 
     def clients_max(self) -> int:
         """Cuántos clientes a la vez caben en las tareas que systemd deja a la unidad (verificación O-N1: con
@@ -3244,7 +3268,7 @@ class Keeper:
             return False
         if not hasattr(self, "_slots"):
             self._slots = threading.BoundedSemaphore(self.clients_max())
-            self._reserve = threading.BoundedSemaphore(self.RESERVED)
+            self._reserve = {who: threading.BoundedSemaphore(self.RESERVED) for who in ("self", "guard", "relay")}
         t = threading.Thread(target=self._accept, name="arx-gate-protect", daemon=True)
         try:
             t.start()
@@ -3277,31 +3301,36 @@ class Keeper:
             use = slots
             if not slots.acquire(blocking=False):
                 # revisión gatepin N1: con los huecos ocupados (por cualquiera con root, sin pedir nada), el guardián,
-                # el relevo y el propio gate siguen teniendo respuesta: por SO_PEERCRED, en sus huecos aparte
-                if reserve is None or not self._priority_peer(c) or not reserve.acquire(blocking=False):
+                # el relevo y el propio gate siguen teniendo respuesta: por SO_PEERCRED, cada uno en los suyos (R5: los
+                # del guardián no se los lleva otro)
+                who = self._priority_peer(c) if reserve else None
+                if who is None or not reserve[who].acquire(blocking=False):
                     c.close()
                     continue
-                use = reserve
+                use = reserve[who]
             try:
                 threading.Thread(target=self._serve_one, args=(c, use), name="arx-gate-client", daemon=True).start()
             except RuntimeError:          # verificación O-N1: sin tareas libres, esa conexión se cierra y nada más
                 c.close()
                 use.release()
 
-    @staticmethod
-    def _priority_peer(c: socket.socket) -> bool:
-        """¿Quien conecta es el propio proceso, el guardián o el relevo (según systemd)? Solo se mira con los huecos
-        llenos."""
+    def _priority_peer(self, c: socket.socket) -> str | None:
+        """¿Quien conecta es el propio proceso («self»), el guardián comprobado («guard») o el relevo registrado en el
+        conjunto de este gate («relay», relay_sender: R5)? Solo se mira con los huecos llenos."""
         pid = _peer_pid(c)
         if pid is None:
-            return False
+            return None
         if pid == os.getpid():
-            return True
+            return "self"
         try:
-            return pid in (_main_pid("arx.service"), _relay_main())
+            if pid == _main_pid("arx.service"):
+                return "guard"
+            sec = getattr(self, "sec", None)
+            if sec is not None and relay_sender(pid, sec.path):
+                return "relay"
         except Exception as _err:  # noqa: BLE001 - sin saberlo, como cualquier otro cliente
             vitals.swallowed("selfprotect.Keeper._priority_peer", _err)
-            return False
+        return None
 
     def _serve_one(self, c: socket.socket, slots) -> None:
         try:
@@ -3370,6 +3399,9 @@ class Keeper:
             # revisión gatepin N2: el relevo no le pasó el conjunto a este gate (no lo pudo probar): las cuentas las
             # atiende el relevo, con los secretos que sujeta. El cliente va a él (ask_relaying, comprobándolo antes)
             c.sendall((json.dumps({"ok": False, "why": "relay", "relay": True}) + "\n").encode())
+            return
+        if op == "relay_proof":
+            self._relay_proof(c)
             return
         if op in ("authorize", "code") and self.accts.get("accounts"):
             with self.heavy:                      # scrypt, fuera del cerrojo del estado y de pocos en pocos
@@ -3445,7 +3477,9 @@ class Keeper:
                                       if isinstance(x, int) and not isinstance(x, bool) and x > 0}
                 return {"ok": self.sec is not None and not self.totp_wait, "state": self.sec_state,
                         "contract": RELAY_CONTRACT}
-        elif op == "relay_rejected" and relay_sender(pid, str(req.get("path") or "")):
+        elif op == "relay_rejected" and relay_sender(pid, str(req.get("path") or "")) and \
+                recorded_set_ok(self._handover_path(req), self._trusted_record()) is None:
+            # R6: solo del relevo del conjunto anotado (la misma regla que para probar y adoptar, N5)
             # revisión gatepin N2: el relevo de una actualización no le pasa el conjunto a este gate; lo sabe y deja las
             # cuentas al relevo hasta que se lo pase o el relevo se vaya
             self.relay_says = {"pid": pid, "why": str(req.get("why") or "")[:160]}
@@ -4689,6 +4723,7 @@ RELAY_SOCK = "/run/arx/gate-relay.sock"
 # que sujeta (el mismo verificador que el gate: selfprotect.Keeper, solo estas órdenes)
 RELAY_OPS = ("auth_begin", "authorize", "code", "unlock", "lock", "permit", "permit_check", "status", "names",
              "grant_check", "secrets_state")
+RELAY_SERVED = RELAY_OPS + ("relay_proof",)   # lo que atiende el socket del relevo (relay_proof: el reto, R2)
 
 
 def _relay_main() -> int | None:
@@ -4700,24 +4735,45 @@ def _relay_main() -> int | None:
 
 def gate_absent() -> bool:
     """¿No hay proceso del gate? (revisión gatepin, N1): solo entonces se pregunta al relevo. Que el gate «no conteste»
-    no basta (sus huecos los puede ocupar cualquiera con root). Si systemd no contesta, no se sabe: cuenta como que hay
-    gate (no se pregunta al relevo)."""
-    sh = _systemd_show("arx-gate.service", ("MainPID", "ActiveState"))
-    if not sh or not sh.get("ActiveState"):
-        return False
+    no basta (sus huecos los puede ocupar cualquiera con root). Revisión R1: con la identidad comprobada (_main_pid,
+    por candidatos), no con el MainPID en crudo (root lo cambia): ausente solo si no hay ningún candidato a gate."""
+    unit = "arx-gate.service"
     try:
-        pid = int(sh.get("MainPID") or 0)
-    except ValueError:
+        if _main_pid(unit) is not None or _ambiguous.get(unit):
+            return False
+        return not _candidates(unit)
+    except Exception as _err:  # noqa: BLE001 - sin saberlo, hay gate (no se pregunta al relevo)
+        vitals.swallowed("selfprotect.gate_absent", _err)
         return False
-    return not (pid > 0 and _arx_argv(pid) is not None)
+
+
+def gate_listening(path: str = SOCK) -> bool:
+    """Revisión R4: ¿hay alguien escuchando en el socket del gate? Un socket que no existe o una conexión rechazada es
+    «nadie»: el gate que arranca y aún no escucha, o que se reinicia en bucle."""
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(1.0)
+            s.connect(path)
+        return True
+    except (FileNotFoundError, ConnectionRefusedError):
+        return False
+    except OSError:
+        return True
 
 
 def gate_record() -> dict | None:
-    """El conjunto que el gate de ESTE arranque dejó anotado en su estado (gate-auth.json, que solo escribe él; con TPM,
-    sellado): {"name", "ids", "boot"}. None si no hay o es de otro arranque."""
+    """El conjunto que el gate de ESTE arranque dejó anotado en su estado: {"name", "ids", "boot"}. None si no hay, es de
+    otro arranque o no va dentro del estado sellado (revisión R2: con TPM, el estado lleva su sello; sin TPM vale la foto
+    sellada sin más, como decidió cuentasfix4). El cliente no abre el TPM (lo que lo prueba de verdad es el reto:
+    relay_holds_secrets)."""
     from arx import accounts
     d = config.read_json(config.state_dir() / accounts.GATE_STATE, {})
-    rec = d.get("set") if isinstance(d, dict) else None
+    if not isinstance(d, dict):
+        return None
+    seal_ = d.get("tpm")
+    if not isinstance(seal_, dict) or not seal_.get("mac"):
+        return None                       # fuera del estado sellado (escrito a mano, o de antes de sellar)
+    rec = d.get("set")
     if not isinstance(rec, dict) or not rec.get("boot") or rec.get("boot") != _boot_id():
         return None
     return rec
@@ -4737,30 +4793,70 @@ def recorded_set_ok(path: str, rec: dict | None) -> str | None:
     return None if ids == rec.get("ids") else "not the recorded set"
 
 
-def relay_trusted(pid) -> bool:
+def relay_trusted(pid, timeout: float = 3.0) -> bool:
     """N1 (revisión gatepin): antes de mandarle nada al relevo, el cliente lo comprueba como el gate (relay_sender: el
     proceso principal de su unidad según systemd, con el programa de Arx y registrado como relevo en «who») y en el
     conjunto auténtico: el que anotó el gate de este arranque, con los mismos ids (únicos en un arranque). Sin pedirle
-    nada al núcleo que se niegue (eso contaría como un intento contra los secretos)."""
+    nada al núcleo que se niegue (eso contaría como un intento contra los secretos). R2: lo que puede escribir quien no
+    es el gate (ese estado, sin TPM o sin poder comprobar su sello desde aquí) no basta: además, el reto
+    (relay_holds_secrets), que solo pasa quien sujeta los secretos."""
     if pid is None or pid != _relay_main():
         return False
     from arx.modules import bpflsm
     rec = gate_record()
     path = os.path.join(bpflsm.pin_root(), str((rec or {}).get("name") or ""))
-    if recorded_set_ok(path, rec):
+    if recorded_set_ok(path, rec) or not relay_sender(pid, path):
         return False
-    return relay_sender(pid, path)
+    return relay_holds_secrets(pid, timeout)
+
+
+O_NO_ACCESS = 3     # open(2): pide permiso de leer y de escribir y da un descriptor que no sirve para ninguna de las dos
+
+
+def relay_holds_secrets(pid, timeout: float = 3.0) -> bool:
+    """Revisión R2: el reto antes de mandarle nada al relevo. Le pide un descriptor del fichero de los secretos abierto
+    AHORA desde el conjunto, sin acceso (O_NO_ACCESS: ni leer ni escribir, así no revela nada) y le llega por el socket
+    (SCM_RIGHTS). Solo puede abrirlo quien está registrado en todo conjunto que lo guarda: el núcleo lo niega a los
+    demás (y a root). Se comprueba que es ese fichero (dispositivo e inodo), regular y sin acceso."""
+    import fcntl
+    import stat as st_
+    try:
+        ref = os.stat(_totp_path())
+    except OSError:
+        return False
+    fds: list[int] = []
+    try:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(timeout)
+            s.connect(RELAY_SOCK)
+            if _peer_pid(s) != pid:
+                return False
+            s.sendall(b'{"op": "relay_proof"}\n')
+            _msg, fds, _flags, _addr = socket.recv_fds(s, 4096, 1)
+        if len(fds) != 1:
+            return False
+        fd = fds[0]
+        info = os.fstat(fd)
+        return (fcntl.fcntl(fd, fcntl.F_GETFL) & os.O_ACCMODE) == O_NO_ACCESS and st_.S_ISREG(info.st_mode) \
+            and (info.st_dev, info.st_ino) == (ref.st_dev, ref.st_ino)
+    except (OSError, ValueError, AttributeError):
+        return False
+    finally:
+        for fd in fds:
+            with contextlib.suppress(OSError):
+                os.close(fd)
 
 
 def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = 8192) -> dict | None:
     """Pregunta al gate; None si no contesta, o si quien contesta no es el gate (un socket plantado). Con
-    path=RELAY_SOCK, al relevo de una actualización, comprobado (relay_trusted) antes de mandarle nada."""
+    path=RELAY_SOCK, al relevo de una actualización, comprobado (relay_trusted y el reto, relay_holds_secrets) antes de
+    mandarle nada."""
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(timeout)
             s.connect(path)
             peer = _peer_pid(s)
-            if peer is None or not (relay_trusted(peer) if path == RELAY_SOCK else
+            if peer is None or not (relay_trusted(peer, timeout) if path == RELAY_SOCK else
                                     peer == _main_pid("arx-gate.service")):
                 return None
             s.sendall((json.dumps(req) + "\n").encode())
@@ -4777,16 +4873,16 @@ def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = 819
 
 def ask_relaying(req: dict, timeout: float | None = None) -> dict | None:
     """Lo que piden las cuentas (RELAY_OPS): al gate; al relevo de una actualización solo si no hay proceso del gate
-    (gate_absent) o si el gate dice que lo atiende el relevo (revisión gatepin N2: el relevo no le pasó el conjunto). El
-    relevo, comprobado antes de mandarle nada (relay_trusted). Un gate que «no contesta» no manda a nadie al relevo
-    (N1)."""
+    (gate_absent), si nadie escucha en su socket (R4) o si el gate dice que lo atiende el relevo (revisión gatepin N2:
+    el relevo no le pasó el conjunto). El relevo, comprobado antes de mandarle nada (relay_trusted y el reto). Un gate
+    vivo que «no contesta» no manda a nadie al relevo (N1)."""
     kw = {} if timeout is None else {"timeout": timeout}
     got = ask_gate(req, **kw)
     if req.get("op") not in RELAY_OPS or not os.path.exists(RELAY_SOCK):
         return got
     if got is not None and not got.get("relay"):
         return got
-    if got is None and not gate_absent():
+    if got is None and not (gate_absent() or not gate_listening()):
         return None
     r = ask_gate(req, path=RELAY_SOCK, **kw)
     return r if r is not None else got

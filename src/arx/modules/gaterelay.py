@@ -562,10 +562,15 @@ class Relay:
             return
         self.alarmed.add(why)
         self.state["alarms"] = sorted(self.alarmed)
-        print(text, flush=True)
-        with contextlib.suppress(Exception):
-            from arx import notify
-            notify.send("🔴 " + text, self.cfg)
+        # revisión N3 (observación): el diario y la notificación, en un hilo aparte; con la red caída la notificación
+        # tarda hasta minutos, y el bucle que vigila el vigía no la espera
+        import threading
+
+        def say():
+            with contextlib.suppress(Exception):
+                print(text, flush=True)
+            self._notify("🔴 " + text)
+        threading.Thread(target=say, name="arx-relay-alarm", daemon=True).start()
 
     def handover(self, pid: int) -> bool:
         """Pasa el conjunto principal al gate comprobado con el contrato de los dos (selfprotect.hand_set: el gate lo
@@ -639,7 +644,7 @@ class Relay:
         try:
             selfprotect._PREPARED["totp_key"] = selfprotect.totp_data_key(create=False)
             k = selfprotect.Keeper(self.cfg, watch_path=None)
-            k.ops = selfprotect.RELAY_OPS
+            k.ops = selfprotect.RELAY_SERVED
             if not k.serve(selfprotect.RELAY_SOCK):
                 raise OSError("socket")
             self.keeper = k

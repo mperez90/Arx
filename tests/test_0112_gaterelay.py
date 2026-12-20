@@ -556,6 +556,10 @@ class StartRelay(unittest.TestCase):
 class AcceptedPyzDigest(unittest.TestCase):
     """M3: el resumen del .pyz sale del paquete que el guardián aceptó para apartarse (no de lo que haya en disco)."""
 
+    def setUp(self):
+        from arx.modules import upgrade_permit
+        self.addCleanup(upgrade_permit.forget_snapshots)   # R7: las copias no se quedan en el temporal
+
     @staticmethod
     def deb(path, pyz=b"PK-programa"):
         import io
@@ -984,7 +988,7 @@ class TheGateTakesItFromTheRelay(unittest.TestCase):
 class AskRelaying(unittest.TestCase):
     """M5: sin gate que conteste, lo de las cuentas llega al relevo (su proceso principal según systemd)."""
 
-    def ask(self, gate_reply, relay_reply, op="authorize", sock=True, absent=True):
+    def ask(self, gate_reply, relay_reply, op="authorize", sock=True, absent=True, listening=True):
         asked = []
 
         def ask_gate(req, timeout=3.0, path=selfprotect.SOCK, limit=8192):
@@ -992,6 +996,7 @@ class AskRelaying(unittest.TestCase):
             return gate_reply if path == selfprotect.SOCK else relay_reply
         with mock.patch.object(selfprotect, "ask_gate", ask_gate), \
                 mock.patch.object(selfprotect, "gate_absent", lambda: absent), \
+                mock.patch.object(selfprotect, "gate_listening", lambda path=selfprotect.SOCK: listening), \
                 mock.patch.object(selfprotect.os.path, "exists", lambda p: sock and p == selfprotect.RELAY_SOCK):
             return selfprotect.ask_relaying({"op": op}), asked
 
@@ -1004,6 +1009,10 @@ class AskRelaying(unittest.TestCase):
     def test_n1_a_gate_that_does_not_answer_sends_nobody_to_the_relay(self):
         """N1: «no contesta» (sus huecos ocupados, una conexión cerrada) no es «no hay gate»."""
         self.assertEqual(self.ask(None, {"ok": 2}, absent=False), (None, [selfprotect.SOCK]))
+
+    def test_r4_nobody_listening_on_the_gate_socket_counts_as_no_gate(self):
+        """R4: un gate que arranca y aún no escucha, o que se reinicia en bucle: el relevo (comprobado) atiende."""
+        self.assertEqual(self.ask(None, {"ok": 2}, absent=False, listening=False)[0], {"ok": 2})
 
     def test_n2_the_gate_says_the_relay_answers(self):
         self.assertEqual(self.ask({"ok": False, "why": "relay", "relay": True}, {"ok": 2}, absent=False)[0],
@@ -1461,11 +1470,12 @@ class N1TheClientChecksTheRelay(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
 
-    def trusted(self, rec=None, ids=None, kernel=None, registered=True):
+    def trusted(self, rec=None, ids=None, kernel=None, registered=True, holds=True):
         rec = self.rec if rec is None else rec
         with mock.patch.object(selfprotect, "gate_record", lambda: rec or None), \
                 mock.patch.object(selfprotect, "set_ids", lambda path: ids if ids is not None else self.rec["ids"]), \
                 mock.patch.object(selfprotect, "set_not_arx", lambda path, registered: self.fail(kernel)), \
+                mock.patch.object(selfprotect, "relay_holds_secrets", lambda pid, timeout=3.0: holds), \
                 mock.patch.object(selfprotect, "relay_sender", lambda pid, path: registered and path == SET):
             return selfprotect.relay_trusted(31337)
 
@@ -1491,7 +1501,7 @@ class N1TheClientChecksTheRelay(unittest.TestCase):
 
     def test_nothing_is_sent_to_an_unchecked_relay(self):
         """El PoC de N1 (d): la clave y el código no salen hacia un relevo que no pasa la comprobación."""
-        with mock.patch.object(selfprotect, "relay_trusted", lambda pid: False):
+        with mock.patch.object(selfprotect, "relay_trusted", lambda pid, timeout=3.0: False):
             got = selfprotect.ask_gate({"op": "authorize", "key": "la clave", "code": "123456"},
                                        path=self.sock, timeout=2.0)
         __import__("time").sleep(0.2)
@@ -1499,37 +1509,178 @@ class N1TheClientChecksTheRelay(unittest.TestCase):
         self.assertEqual(self.fake.seen, [])
 
     def test_with_the_check_it_is_asked(self):
-        with mock.patch.object(selfprotect, "relay_trusted", lambda pid: True):
+        with mock.patch.object(selfprotect, "relay_trusted", lambda pid, timeout=3.0: True):
             got = selfprotect.ask_gate({"op": "status"}, path=self.sock, timeout=2.0)
         self.assertTrue(got["ok"])
 
-    def test_the_record_is_of_this_boot(self):
+    def test_r2_a_hand_written_record_without_the_challenge_does_not_pass(self):
+        """R2: el estado lo pudo escribir quien no es el gate (con su conjunto y su relevo registrado): sin el reto, no."""
+        self.assertFalse(self.trusted(holds=False))
+
+    def test_the_record_is_of_this_boot_and_inside_the_sealed_state(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"ARX_STATE_DIR": d}):
-            from arx import accounts, config
-            config.write_json(config.state_dir() / accounts.GATE_STATE, {"set": self.rec})
-            self.assertEqual(selfprotect.gate_record(), self.rec)
+            from arx import accounts, config, tpmseal
+            path = config.state_dir() / accounts.GATE_STATE
+            config.write_json(path, {"set": self.rec})
+            self.assertIsNone(selfprotect.gate_record(), "R2: escrito a mano, fuera del estado sellado")
+            with mock.patch.object(tpmseal, "_state_key", lambda name, create=False: (None, "none")):
+                config.write_json(path, tpmseal.state_seal(selfprotect.GATE_SEAL, {"set": self.rec}, nv=None))
+            self.assertEqual(selfprotect.gate_record(), self.rec, "sin TPM, la foto sellada (cuentasfix4)")
             with mock.patch.object(selfprotect, "_boot_id", lambda: "b2"):
                 self.assertIsNone(selfprotect.gate_record())
 
 
 class N1WhenIsThereNoGate(unittest.TestCase):
-    def absent(self, show, argv=None):
-        with mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: show), \
-                mock.patch.object(selfprotect, "_arx_argv", lambda pid: argv):
+    """R1: con la identidad comprobada (_main_pid, por candidatos), no con el MainPID que dice systemd."""
+
+    def absent(self, main=None, cands=(), ambiguous=None):
+        with mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: main), \
+                mock.patch.object(selfprotect, "_candidates", lambda unit, times=None: list(cands)), \
+                mock.patch.dict(selfprotect._ambiguous, ({"arx-gate.service": ambiguous} if ambiguous else {}),
+                                clear=True), \
+                mock.patch.object(selfprotect, "_systemd_show",
+                                  lambda unit, props: self.fail("el MainPID en crudo no decide")):
             return selfprotect.gate_absent()
 
-    def test_systemd_does_not_answer_counts_as_a_gate(self):
-        self.assertFalse(self.absent({}))
+    def test_the_verified_gate(self):
+        self.assertFalse(self.absent(main=77))
 
-    def test_stopped(self):
-        self.assertTrue(self.absent({"MainPID": "0", "ActiveState": "inactive"}))
+    def test_systemd_names_another_process_but_a_gate_candidate_lives(self):
+        self.assertFalse(self.absent(main=None, cands=[77]))
 
-    def test_running_the_arx_program(self):
-        self.assertFalse(self.absent({"MainPID": "77", "ActiveState": "active"}, ["python3", "arx.pyz", "gate"]))
+    def test_two_candidates_is_doubt_not_absence(self):
+        self.assertFalse(self.absent(ambiguous=[77, 78]))
 
-    def test_its_unit_runs_something_that_is_not_arx(self):
-        self.assertTrue(self.absent({"MainPID": "77", "ActiveState": "active"}, None))
+    def test_no_candidate_at_all(self):
+        self.assertTrue(self.absent())
+
+    def test_an_error_counts_as_a_gate(self):
+        with mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 1 / 0):
+            self.assertFalse(selfprotect.gate_absent())
+
+    def test_r4_nobody_listening(self):
+        import socket
+        import tempfile
+        d = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        path = os.path.join(d, "gate.sock")
+        self.assertFalse(selfprotect.gate_listening(path), "no existe")
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(path)
+        self.assertFalse(selfprotect.gate_listening(path), "existe, nadie escucha: conexión rechazada")
+        srv.listen(1)
+        self.addCleanup(srv.close)
+        self.assertTrue(selfprotect.gate_listening(path))
+
+
+class R2TheChallenge(unittest.TestCase):
+    """R2: el relevo prueba que sujeta los secretos: un descriptor del fichero, abierto ahora desde el conjunto, sin
+    acceso (ni leer ni escribir), por SCM_RIGHTS."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        self.totp = os.path.join(self.tmp, "gate-totp.json")
+        with open(self.totp, "w") as f:
+            f.write("secreto")
+        self.sock = os.path.join(self.tmp, "gate-relay.sock")
+        for p in (mock.patch.object(selfprotect, "RELAY_SOCK", self.sock),
+                  mock.patch.object(selfprotect, "_totp_path", lambda: self.totp),
+                  mock.patch.object(selfprotect, "_peer_pid", lambda s: 5150)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def serve(self, opener):
+        import socket
+        import threading
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(self.sock)
+        srv.listen(4)
+        self.addCleanup(srv.close)
+
+        def loop():
+            while True:
+                try:
+                    c, _ = srv.accept()
+                except OSError:
+                    return
+                with c:
+                    c.recv(4096)
+                    fd = opener()
+                    if fd is None:
+                        c.sendall(b'{"ok": true}\n')
+                        continue
+                    socket.send_fds(c, [b'{"ok": true}\n'], [fd])
+                    os.close(fd)
+        threading.Thread(target=loop, daemon=True).start()
+
+    def test_the_keeper_of_the_relay_answers_it_and_the_client_checks_it(self):
+        import fcntl
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.ops = selfprotect.RELAY_SERVED
+
+        class Conn:
+            def __init__(self):
+                self.fds, self.sent = [], b""
+
+            def sendall(self, b):
+                self.sent += b
+        c = Conn()
+        real_open = os.open
+        with mock.patch.object(selfprotect.socket, "send_fds",
+                               lambda sock, bufs, fds: sock.fds.extend(os.dup(x) for x in fds)), \
+                mock.patch.object(selfprotect.os, "open", lambda path, flags, *a: real_open(
+                    path, os.O_RDONLY if flags & os.O_ACCMODE == selfprotect.O_NO_ACCESS else flags, *a)
+                    if sys.platform == "darwin" else real_open(path, flags, *a)):
+            k._relay_proof(c)
+        self.assertEqual(len(c.fds), 1)
+        if sys.platform.startswith("linux"):
+            self.assertEqual(fcntl.fcntl(c.fds[0], fcntl.F_GETFL) & os.O_ACCMODE, selfprotect.O_NO_ACCESS)
+            with self.assertRaises(OSError):
+                os.read(c.fds[0], 1)               # no revela nada
+        os.close(c.fds[0])
+
+    def test_the_gate_does_not_hand_it_out(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.ops = None
+
+        class Conn:
+            sent = b""
+
+            def sendall(self, b):
+                Conn.sent += b
+        c = Conn()
+        k._relay_proof(c)
+        self.assertEqual(json.loads(c.sent), {"ok": False, "why": "op"})
+
+    def test_the_real_holder_passes(self):
+        import fcntl
+        if not sys.platform.startswith("linux"):
+            self.skipTest("el modo sin acceso de open(2) es de Linux")
+        self.serve(lambda: os.open(self.totp, selfprotect.O_NO_ACCESS))
+        self.assertTrue(selfprotect.relay_holds_secrets(5150, timeout=2.0))
+        self.assertTrue(fcntl)
+
+    def test_a_readable_descriptor_does_not_pass(self):
+        """Un descriptor con el que se pudiera leer revelaría los secretos: no vale como prueba."""
+        self.serve(lambda: os.open(self.totp, os.O_RDONLY))
+        self.assertFalse(selfprotect.relay_holds_secrets(5150, timeout=2.0))
+
+    def test_another_file_does_not_pass(self):
+        other = os.path.join(self.tmp, "otro")
+        open(other, "w").close()
+        self.serve(lambda: os.open(other, os.O_RDONLY))
+        self.assertFalse(selfprotect.relay_holds_secrets(5150, timeout=2.0))
+
+    def test_no_descriptor_does_not_pass(self):
+        self.serve(lambda: None)
+        self.assertFalse(selfprotect.relay_holds_secrets(5150, timeout=2.0))
+
+    def test_another_process_on_the_socket_does_not_pass(self):
+        self.serve(lambda: None)
+        self.assertFalse(selfprotect.relay_holds_secrets(4242, timeout=2.0))
 
 
 class N1TheGuardianTrustsOnlyTheGate(unittest.TestCase):
@@ -1583,7 +1734,8 @@ class N1ReservedSlots(unittest.TestCase):
         k._server = srv
         self.addCleanup(srv.close)
         k._slots = threading.BoundedSemaphore(2)
-        k._reserve = threading.BoundedSemaphore(k.RESERVED)
+        k._reserve = {who: threading.BoundedSemaphore(k.RESERVED) for who in ("self", "guard", "relay")}
+        k.sec = mock.Mock(path=SET)
         threading.Thread(target=k._accept, daemon=True).start()
         idle = []
         for _ in range(2):               # dos conexiones que no piden nada
@@ -1608,14 +1760,32 @@ class N1ReservedSlots(unittest.TestCase):
     def test_the_guardian_still_gets_an_answer(self):
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: 4321), \
                 mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 4321), \
-                mock.patch.object(selfprotect, "_relay_main", lambda: None):
+                mock.patch.object(selfprotect, "relay_sender", lambda pid, path: False):
             path = self.serve()
             self.assertIn(b"ok", self.ask(path))
+
+    def test_r5_the_relay_slots_do_not_take_the_guardians(self):
+        """R5: los huecos van por identidad; al relevo se le reconoce por relay_sender en el conjunto del gate."""
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.sec = mock.Mock(path=SET)
+
+        class C:
+            pass
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: 5150), \
+                mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 4321), \
+                mock.patch.object(selfprotect, "relay_sender", lambda pid, path: pid == 5150 and path == SET):
+            self.assertEqual(k._priority_peer(C()), "relay")
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: 6000), \
+                mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 4321), \
+                mock.patch.object(selfprotect, "relay_sender", lambda pid, path: False):
+            self.assertIsNone(k._priority_peer(C()), "el principal de la unidad del relevo no basta")
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: os.getpid()):
+            self.assertEqual(k._priority_peer(C()), "self")
 
     def test_anyone_else_waits(self):
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: 9999), \
                 mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 4321), \
-                mock.patch.object(selfprotect, "_relay_main", lambda: None):
+                mock.patch.object(selfprotect, "relay_sender", lambda pid, path: False):
             path = self.serve()
             self.assertEqual(self.ask(path), b"")
 
@@ -1625,6 +1795,7 @@ class N2TheRejectedGateSendsAccountsToTheRelay(unittest.TestCase):
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         k.lock = __import__("threading").Lock()
         k.state_lock = __import__("threading").RLock()
+        k.auth = {}
         k.events = []
         k.sec = None
         k.totp_wait = True
@@ -1653,6 +1824,7 @@ class N2TheRejectedGateSendsAccountsToTheRelay(unittest.TestCase):
     def test_told_by_the_relay_it_sends_them_there(self):
         k = self.keeper()
         with mock.patch.object(selfprotect, "relay_sender", lambda pid, path: pid == 5150), \
+                mock.patch.object(selfprotect, "recorded_set_ok", lambda path, rec: None), \
                 mock.patch.object(selfprotect, "_relay_main", lambda: 5150):
             with contextlib.suppress(AttributeError):   # otro proceso: como cualquier orden que no es suya
                 k._dispatch("relay_rejected", {"op": "relay_rejected", "path": SET, "why": "no proof"}, 4444)
@@ -1662,6 +1834,16 @@ class N2TheRejectedGateSendsAccountsToTheRelay(unittest.TestCase):
                 self.assertEqual(self.request(k, op), {"ok": False, "why": "relay", "relay": True}, op)
         with mock.patch.object(selfprotect, "_relay_main", lambda: None):
             self.assertFalse(k._relay_redirect(), "el relevo se fue: el gate vuelve a atender")
+
+    def test_r6_only_from_the_relay_of_the_recorded_set(self):
+        k = self.keeper()
+        k.auth = {}
+        with mock.patch.object(selfprotect, "relay_sender", lambda pid, path: True), \
+                mock.patch.object(selfprotect, "recorded_set_ok", lambda path, rec: "not the recorded set"), \
+                mock.patch.object(selfprotect, "_relay_main", lambda: 5150), \
+                contextlib.suppress(AttributeError):
+            k._dispatch("relay_rejected", {"path": SET, "why": "no proof"}, 5150)
+        self.assertIsNone(getattr(k, "relay_says", None))
 
     def test_with_its_set_it_answers_again(self):
         k = self.keeper()
@@ -1728,6 +1910,20 @@ class N3TheRelayWatch(unittest.TestCase):
         self.assertEqual(self.run_watch(r, [time.monotonic() + 1e6], stall=50.0), [])
         self.assertIn("beat", r.calls)
 
+    def test_an_alarm_does_not_hold_the_watched_loop(self):
+        """Observación de N3: con la red caída la notificación tarda minutos; el bucle vigilado no la espera."""
+        import threading
+        import time
+        r = gaterelay.Relay([SET], b"k" * 16, {})
+        gate_ = threading.Event()
+        r._notify = lambda text: gate_.wait(5.0)
+        t0 = time.monotonic()
+        with contextlib.redirect_stdout(io.StringIO()):
+            r.alarm("proof", "🔴 aviso")
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertEqual(r.state["alarms"], ["proof"])
+        gate_.set()
+
     def test_leaving_in_order_keeps_the_secrets_guarded(self):
         k = _Maps()
         key = bpflsm.who_key(5150, bpflsm.ROLE_RELAY, 3)
@@ -1767,8 +1963,22 @@ class N3TheRelayWatch(unittest.TestCase):
 class N4OneReadOfThePackage(unittest.TestCase):
     def setUp(self):
         import tempfile
+        from arx.modules import upgrade_permit
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        self.addCleanup(upgrade_permit.forget_snapshots)
+
+    def test_r7_a_copy_leaves_nothing_behind(self):
+        from arx.modules import upgrade_permit as up
+        path = os.path.join(self.tmp, "arx_0.1.2_all.deb")
+        with open(path, "wb") as f:
+            f.write(b"x")
+        snap = up.snapshot(path)
+        where = snap.path
+        up.forget_snapshots()
+        if snap.fd is None:
+            self.assertFalse(os.path.exists(os.path.dirname(where)), "la copia aparte, borrada con su directorio")
+        self.assertIsNone(up.snap_of(where))
 
     def test_the_copy_does_not_change_with_the_file(self):
         from arx.modules import upgrade_permit as up
@@ -1902,15 +2112,24 @@ class ProbesAreNotAttempts(unittest.TestCase):
             {"sender": 888, "n": 2, "sig": bpflsm.SECRET_MARK, "target": 0, "uid": 0, "comm": "cat"}]
         return k
 
-    def test_own_and_announced_probes_are_skipped(self):
-        k = self.attempts(probe_ok={777})
+    def poll(self, k):
         k.sg = k.mg = k.kc = None
         with mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: None), \
                 mock.patch.object(selfprotect, "_exe", lambda pid: None), \
                 mock.patch.object(selfprotect, "_comm", lambda pid: None):
-            got = k.poll()
-        self.assertEqual([e["sender"] for e in got if e["action"] == "self_denied"], [888],
-                         "lo de otro proceso sigue siendo un intento")
+            return [(e["sender"], e["n"]) for e in k.poll() if e["action"] == "self_denied"]
+
+    def test_own_and_announced_probes_are_skipped(self):
+        k = self.attempts(probe_ok={777})
+        self.assertEqual(self.poll(k), [(888, 2)], "lo de otro proceso sigue siendo un intento")
+        self.assertEqual(k._probe_ok, set(), "R3: la lista se vacía")
+
+    def test_r3_one_denial_per_probe_and_only_the_first_time(self):
+        k = self.attempts(probe_ok={777})
+        k.sec.attempts = lambda: [{"sender": 777, "n": 51, "sig": bpflsm.MAPW_MARK, "target": 0, "uid": 0,
+                                   "comm": "python3"}]
+        self.assertEqual(self.poll(k), [(777, 50)], "se descuenta la sonda; lo demás de ese pid, se dice")
+        self.assertEqual(self.poll(k), [(777, 51)], "la segunda vez ya no se descuenta nada")
 
     def test_the_guardian_remembers_its_probe_children(self):
         import subprocess

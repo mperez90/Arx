@@ -143,6 +143,7 @@ class Guardian(Permits):
             seen.append(cmd[2])
             return subprocess.CompletedProcess(cmd, 0, stdout="0.0.9.2\n", stderr="")
         # revisión gatepin N4: solo de un gestor de verdad (por el inodo de su ejecutable; aquí, el doble lo da por bueno)
+        self.addCleanup(up.forget_snapshots)   # R7
         with mock.patch.object(up, "_real_manager", lambda *a, **k: True):
             self.assertEqual(len(up.transaction_targets(proc, run=run, strict=True)), 10)
         self.assertEqual(len(seen), 10)
@@ -170,6 +171,7 @@ class Guardian(Permits):
         def run(cmd, **kw):
             seen.append(cmd)
             return subprocess.CompletedProcess(cmd, 0, stdout="0.0.9.2\n", stderr="")
+        self.addCleanup(up.forget_snapshots)   # R7
         with mock.patch.object(up, "_real_manager", lambda *a, **k: True):
             self.assertEqual(up.transaction_targets(proc, run=run), ["0.0.9.2"])
         self.assertEqual(seen[0][:2], ["dpkg-deb", "-f"])

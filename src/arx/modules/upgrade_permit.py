@@ -423,13 +423,35 @@ class Snap:
             # la propia tabla de descriptores: abrirla no pide acceso de traza a nadie (el guardián está guardado contra
             # eso); a un hijo se le pasa el descriptor (pass_fds) y lo abre por la misma ruta
             self.path = f"/proc/self/fd/{fd}"
-        else:   # fuera de Linux (las pruebas): una copia aparte, de solo lectura
+        else:   # fuera de Linux (las pruebas): una copia aparte, de solo lectura; se borra al desalojarla o al salir
             import tempfile
             d = tempfile.mkdtemp(prefix="arx-package-")
             self.path = os.path.join(d, os.path.basename(orig))
             with open(self.path, "wb") as f:
                 f.write(data)
             os.chmod(self.path, 0o400)
+
+    def close(self) -> None:
+        """Suelta la copia: el memfd, o el fichero aparte y su directorio (revisión R7: no deja nada en el temporal)."""
+        import contextlib
+        import shutil
+        if self.fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(self.fd)
+            self.fd = None
+        elif self.path and os.path.basename(os.path.dirname(self.path)).startswith("arx-package-"):
+            shutil.rmtree(os.path.dirname(self.path), ignore_errors=True)
+        self.path = ""
+
+
+def forget_snapshots() -> None:
+    """Suelta todas las copias (al salir del proceso, y en las pruebas)."""
+    while _snaps:
+        _snaps.pop(next(iter(_snaps))).close()
+    _snap_paths.clear()
+
+
+__import__("atexit").register(forget_snapshots)
 
 
 def snapshot(path: str) -> Snap | None:
@@ -469,9 +491,7 @@ def snapshot(path: str) -> Snap | None:
     while len(_snaps) > SNAPS_KEPT:
         old = _snaps.pop(next(iter(_snaps)))
         _snap_paths.pop(old.path, None)
-        if old.fd is not None:
-            with __import__("contextlib").suppress(OSError):
-                os.close(old.fd)
+        old.close()
     return snap
 
 
