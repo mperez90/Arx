@@ -36,6 +36,7 @@ Uso:  python3 scripts/run_tests.py [opciones de unittest, p. ej. -v]
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import shutil
@@ -107,13 +108,14 @@ def _say_leftovers(base: str | None = None) -> list[str]:
 
 
 def _inner(argv: list[str]) -> int:
+    # lo primero que se registra sale lo último: después de lo que las pruebas borran al salir (sus atexit)
+    atexit.register(_say_leftovers)
     start = "tests"
     if argv[:1] == ["--start"]:
         start, argv = argv[1], argv[2:]
     runner = unittest.TextTestRunner(resultclass=_EnvResult, verbosity=2 if "-v" in argv else 1)
     prog = unittest.main(module=None, argv=["run_tests", "discover", "-s", start, *[a for a in argv if a != "-v"]],
                          testRunner=runner, exit=False)
-    _say_leftovers()
     return 0 if prog.result.wasSuccessful() else 1
 
 
@@ -152,14 +154,13 @@ def _load(start: str, patterns: list[str]) -> list:
 def _inner_public(argv: list[str]) -> int:
     """La suite pública, a la vista como siempre; antes de correr, deja la lista de lo que cargó (argv[0])."""
     ids_out, argv = argv[0], argv[1:]
+    atexit.register(_say_leftovers)   # el último en salir (ver _inner)
     patterns, verbose, failfast = _sealed_args(argv)
     tests = _load(os.path.abspath("tests"), patterns)
     with open(ids_out, "w", encoding="utf-8") as f:
         json.dump(sorted(t.id() for t in tests), f)
     runner = unittest.TextTestRunner(resultclass=_EnvResult, verbosity=2 if verbose else 1, failfast=failfast)
-    ok = runner.run(unittest.TestSuite(tests)).wasSuccessful()
-    _say_leftovers()
-    return 0 if ok else 1
+    return 0 if runner.run(unittest.TestSuite(tests)).wasSuccessful() else 1
 
 
 def _inner_private(argv: list[str]) -> int:

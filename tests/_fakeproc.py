@@ -78,12 +78,13 @@ def _deny(path):
 
 
 def _wrap(name, real):
-    def w(path, *a, **k):
-        if _gone(path):
+    def w(*a, **k):   # la ruta, como la reciba (posicional, por nombre o sin ella: os.listdir() es «.»)
+        path = a[0] if a else k.get("file", k.get("path"))
+        if path is not None and _gone(path):
             if name == "access":
                 return False
             _deny(path)
-        return real(path, *a, **k)
+        return real(*a, **k)
     return w
 
 

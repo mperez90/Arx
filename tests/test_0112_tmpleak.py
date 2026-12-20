@@ -1113,6 +1113,13 @@ class TheFakeProcIsolation(unittest.TestCase):
         with mock.patch("builtins.open", mock.mock_open(read_data="x")):   # los dobles de la prueba, por encima
             with open("/proc/4194300/comm") as f:
                 self.assertEqual(f.read(), "x")
+        self.assertIsInstance(os.listdir(), list)        # sin ruta (el directorio actual), como siempre
+        with os.scandir() as it:
+            list(it)
+        with self.assertRaises(FileNotFoundError):       # la ruta por nombre, también
+            open(file="/proc/4194300/stat")
+        with self.assertRaises(FileNotFoundError):
+            os.stat(path="/proc/4194300")
 
 
 class TheRunnerSaysWhatIsInside(unittest.TestCase):
