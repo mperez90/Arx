@@ -420,7 +420,9 @@ class Snap:
             fcntl.fcntl(fd, getattr(fcntl, "F_ADD_SEALS", F_ADD_SEALS),
                         F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL)
             self.fd = fd
-            self.path = f"/proc/{os.getpid()}/fd/{fd}"
+            # la propia tabla de descriptores: abrirla no pide acceso de traza a nadie (el guardián está guardado contra
+            # eso); a un hijo se le pasa el descriptor (pass_fds) y lo abre por la misma ruta
+            self.path = f"/proc/self/fd/{fd}"
         else:   # fuera de Linux (las pruebas): una copia aparte, de solo lectura
             import tempfile
             d = tempfile.mkdtemp(prefix="arx-package-")
@@ -532,8 +534,10 @@ def _package_version(path: str, run=None) -> str | None:
     run = run or runcmd.run
     cmd = (["dpkg-deb", "-f", path, "Version"] if pkg_kind(path) == "deb" else
            ["rpm", "-qp", "--nosignature", "--nodigest", "--qf", "%{VERSION}-%{RELEASE}", path])
+    snap = snap_of(path)
+    extra = {"pass_fds": (snap.fd,)} if snap is not None and snap.fd is not None else {}
     try:
-        r = run(cmd, capture_output=True, text=True, timeout=10)
+        r = run(cmd, capture_output=True, text=True, timeout=10, **extra)
     except (OSError, subprocess.TimeoutExpired):
         return None
     v = (r.stdout or "").strip()

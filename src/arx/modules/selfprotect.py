@@ -5248,7 +5248,8 @@ class StopPolicy:
             return tr("could not read the Arx package being installed ({name}): open the window first  arx protect "
                       "unlock", name=type(e).__name__)
         # N4: lo que se aceptó, tal cual (las copias de una sola lectura): de ahí sale el resumen que espera el relevo
-        _ACCEPTED.update(paths=[p for p, _v in targets if p], at=time.monotonic())
+        snaps = [up.snap_of(p) for p, _v in targets if p]
+        _ACCEPTED.update(snaps=snaps if all(snaps) else [None], at=time.monotonic())
         return None
 
     def _words(self) -> set:
@@ -6822,7 +6823,7 @@ def _ar_member(path: str, prefix: str, limit: int = 512 * 1024 * 1024) -> tuple[
             f.seek(size + (size & 1), os.SEEK_CUR)
 
 
-_ACCEPTED: dict = {"paths": [], "at": float("-inf")}
+_ACCEPTED: dict = {"snaps": [], "at": float("-inf")}
 ACCEPTED_FRESH_S = 600.0
 
 
@@ -6837,10 +6838,9 @@ def accepted_pyz_digest() -> tuple[str, str] | str:
     import tarfile
 
     from arx.modules import service
-    from arx.modules import upgrade_permit as up
     if time.monotonic() - _ACCEPTED["at"] > ACCEPTED_FRESH_S:
         return "the package that was accepted is not known"
-    snaps = [up.snap_of(p) for p in _ACCEPTED["paths"]]
+    snaps = list(_ACCEPTED["snaps"])
     if not snaps or any(x is None for x in snaps):
         return "the package that was accepted is not known"
     if len({x.sha256 for x in snaps}) > 1:

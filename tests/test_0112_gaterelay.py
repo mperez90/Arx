@@ -580,8 +580,7 @@ class AcceptedPyzDigest(unittest.TestCase):
         """Lo que deja StopPolicy al aceptar la transacción: las copias de una sola lectura."""
         from arx.modules import upgrade_permit
         snaps = [upgrade_permit.snapshot(p) for p in paths]
-        return mock.patch.dict(selfprotect._ACCEPTED, {"paths": [x.path for x in snaps],
-                                                       "at": __import__("time").monotonic()})
+        return mock.patch.dict(selfprotect._ACCEPTED, {"snaps": snaps, "at": __import__("time").monotonic()})
 
     def test_from_the_package_of_the_transaction(self):
         import hashlib
@@ -594,7 +593,7 @@ class AcceptedPyzDigest(unittest.TestCase):
         self.assertEqual(got, ("sha256", hashlib.sha256(b"PK-programa").hexdigest()))
 
     def test_without_an_accepted_package_it_says_why(self):
-        with mock.patch.dict(selfprotect._ACCEPTED, {"paths": [], "at": float("-inf")}):
+        with mock.patch.dict(selfprotect._ACCEPTED, {"snaps": [], "at": float("-inf")}):
             self.assertEqual(selfprotect.accepted_pyz_digest(), "the package that was accepted is not known")
 
     def test_n4_the_package_changed_after_it_was_checked_does_not_count(self):
