@@ -4180,7 +4180,9 @@ class Keeper:
         from arx import accounts
         if not self.accts.get("accounts"):
             return   # sin cuentas en la foto no hay «cambio autenticado» posible: lo vigila la palabra, como siempre
-        now = time.time() if now is None else now
+        # el plazo con el reloj monotónico: un salto de la hora de pared (la primera sincronización tras arrancar, una
+        # VM que despierta) no convierte un cambio aún por anunciar en un aviso al momento
+        now = time.monotonic() if now is None else now
         for key in WATCHED:
             sig = _watch_sig(key)
             w = self.watch.setdefault(key, {"sig": None, "since": 0.0, "told": None})
@@ -4680,7 +4682,10 @@ def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = 819
         if wait:
             time.sleep(wait)   # el gate atiende un cuerpo cada vez: si está con otro, se vuelve a pedir
         # quién es el gate, ANTES de conectar: preguntarlo a systemd puede tardar, y el gate solo espera la petición
-        # REQUEST_DEADLINE_S desde que acepta (una comprobación lenta la dejaba fuera de plazo y se perdía)
+        # REQUEST_DEADLINE_S desde que acepta (una comprobación lenta la dejaba fuera de plazo y se perdía). Sin su
+        # socket no hay a quién preguntar, y tampoco se le pregunta a systemd
+        if not os.path.exists(path):
+            return None
         gate = _main_pid("arx-gate.service")
         if gate is None:
             return None

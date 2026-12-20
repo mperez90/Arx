@@ -206,5 +206,60 @@ class SomeoneElseIsStillCritical(_Sealing):
         self.assertEqual(r, {"ok": False, "why": "file"})
 
 
+class TheGraceIsNotTheWallClock(_Sealing):
+    def test_a_wall_clock_jump_does_not_turn_a_pending_change_into_an_alarm(self):
+        """El plazo del anuncio cuenta con el reloj monotónico: un salto de la hora de pared entre dos repasos (la
+        primera sincronización tras arrancar) no da el crítico antes de tiempo; pasado el plazo de verdad, sí."""
+        (config.state_dir() / "pkgseal.json").write_text('{"v": 1, "root": "otra"}')
+        self.k.watch_files()
+        with mock.patch.object(selfprotect.time, "time", return_value=time.time() + 3600):
+            self.k.watch_files()
+        self.assertEqual(self.tampered(), [])
+        self.k.watch_files(time.monotonic() + selfprotect.WATCH_GRACE_S + 1)
+        self.assertEqual([e.get("file") for e in self.tampered()], ["pkgseal"])
+
+
+class TheGateIsKnownBeforeConnecting(unittest.TestCase):
+    """P4: quién es el gate se resuelve ANTES de conectar; el gate solo espera la petición unos segundos desde que acepta,
+    y una comprobación lenta por systemd ya no la deja fuera de plazo."""
+
+    def test_asked_before_connecting(self):
+        import socket
+        import tempfile
+        order = []
+        sock = os.path.join(tempfile.mkdtemp(), "gate.sock")
+        self.addCleanup(lambda: os.path.exists(sock) and os.unlink(sock))
+        open(sock, "w").close()
+
+        class _Sock:
+            def __init__(self, *a, **k):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *a):
+                return False
+
+            def settimeout(self, t):
+                pass
+
+            def connect(self, path):
+                order.append("connect")
+
+        with mock.patch.object(selfprotect, "_main_pid", lambda unit: order.append("who") or 4242), \
+                mock.patch.object(selfprotect, "_peer_pid", lambda s: 4242), \
+                mock.patch.object(selfprotect, "exchange", lambda s, req, limit: order.append("send") or {"ok": True}), \
+                mock.patch.object(socket, "socket", _Sock):
+            self.assertEqual(selfprotect.ask_gate({"op": "status"}, path=sock), {"ok": True})
+        self.assertEqual(order, ["who", "connect", "send"])
+
+    def test_without_its_socket_systemd_is_not_asked(self):
+        asked = []
+        with mock.patch.object(selfprotect, "_main_pid", lambda unit: asked.append(unit)):
+            self.assertIsNone(selfprotect.ask_gate({"op": "status"}, path="/nonexistent/arx-gate.sock"))
+        self.assertEqual(asked, [])
+
+
 if __name__ == "__main__":
     unittest.main()
