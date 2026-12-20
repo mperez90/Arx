@@ -204,11 +204,15 @@ def fits(path, raw: bytes) -> bool:
     return cap is None or (len(raw) <= cap and mib_estimate(raw) <= STRICT_MIB)
 
 
+UTF8_BOM = b"\xef\xbb\xbf"
+
+
 def parse_strict(path, raw: bytes, size: int | None = None):
-    """Un fichero de STRICT_CAPS ya leído: TooLarge si no cabe; ValueError si no es JSON estricto (o está vacío)."""
+    """Un fichero de STRICT_CAPS ya leído: TooLarge si no cabe; ValueError si no es JSON estricto (o está vacío). La
+    marca BOM de UTF-8 al principio se quita (un editor la pone y no cambia nada de lo que dice); UTF-16 no se lee."""
     if not fits(path, raw) or (size is not None and size > (strict_cap(path) or size)):
         raise TooLarge(max(len(raw), size or 0))
-    return loads_strict(raw.decode("utf-8"))
+    return loads_strict(raw[len(UTF8_BOM):].decode("utf-8") if raw.startswith(UTF8_BOM) else raw.decode("utf-8"))
 
 
 def _parse_for(path, raw: bytes, size: int | None = None):
@@ -279,8 +283,9 @@ def read_json(path: Path, default=None):
 
 # Revisión de la pista (R6, decisión G2): volver al `.bak` no vale para todo.
 #   · accounts.json NO se restaura solo: la copia anterior puede traer una cuenta que se acababa de borrar o el hash de
-#     una clave revocada. Se aparta y se falla cerrado (`accounts.lost()`: nada se autoriza, como en rc14 B3); el aviso
-#     es crítico y dice cómo recuperarlo a mano.
+#     una clave revocada. Tampoco se aparta (U1, cuentasfix4): se queda donde está y se falla cerrado
+#     (`accounts.lost()`: nada se autoriza, como en rc14 B3); el aviso es crítico y dice cómo recuperarlo (revert, desde
+#     la foto del gate, o a mano).
 #   · config.json sí, pero sin retroceder: si hay cuentas, manda el modo cuentas (`accounts_since`), y la palabra de
 #     autorización (`auth_word`) no vuelve.
 #   · el aviso no se pierde si quien lo encuentra es la CLI: deja un marcador en el directorio de estado que el guardián
@@ -364,9 +369,50 @@ def accounts_bak_diff(path: Path) -> dict:
     return out
 
 
+_kept_told: set = set()
+
+
+def _keep_in_place(path: Path, st: os.stat_result, raw: bytes, default):
+    """U1 (cuentasfix4): accounts.json no se aparta nunca. Se queda donde está (el gate lo tiene por desconocido mientras
+    no se lea), no se autoriza nada con él y se avisa una vez por contenido; `arx protect revert` lo rehace desde la foto
+    del gate (guardando antes una copia) o se arregla a mano."""
+    ident = f"{path.name}@{st.st_ino}-{st.st_size}-{st.st_mtime_ns}"
+    if ident in _kept_told:
+        return default
+    _kept_told.add(ident)
+    ev = {"path": str(path), "aside": ident, "kept": True, "size": max(len(raw), st.st_size), "restored": False,
+          "at": time.time(), "fail_closed": True}
+    if path.name == "accounts.json":
+        ev["bak_diff"] = accounts_bak_diff(path)
+    _note_corrupt(ev)
+    if not _degrade[0]:
+        _leave_marker(ev)
+    return default
+
+
+def keep_copy(path) -> Path | None:
+    """Una copia aparte (`<fichero>.corrupt-<fecha>`, 0600) de lo que hay antes de reescribirlo desde la foto del gate."""
+    path = Path(path)
+    aside = path.with_name(f"{path.name}.corrupt-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
+    try:
+        with open(path, "rb") as src:
+            fd = os.open(aside, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_CLOEXEC", 0), 0o600)
+            with os.fdopen(fd, "wb") as dst:
+                for chunk in iter(lambda: src.read(1 << 20), b""):
+                    dst.write(chunk)
+                dst.flush()
+                os.fsync(dst.fileno())
+    except OSError:
+        return None
+    _trim_corrupt(path)
+    return aside
+
+
 def _recover_corrupt(path: Path, st: os.stat_result, raw: bytes, default):
     if not _managed(path):
         return default
+    if path.name in NO_AUTO_RESTORE:
+        return _keep_in_place(path, st, raw, default)
     stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     aside = path.with_name(f"{path.name}.corrupt-{stamp}")
     moved = False

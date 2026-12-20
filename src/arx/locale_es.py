@@ -7254,10 +7254,37 @@ ES = {
     "take it and keeps what it holds":
         "{file} no está escrito como lo escribe Arx (una clave repetida, un número demasiado largo o un daño): la "
         "autoprotección no lo ha tomado y se queda con lo que tiene",
-    "the accounts file is missing or was set aside as damaged (/etc/arx/accounts.json): rebuild it from what "
-    "self-protection holds:  sudo arx protect revert":
-        "el fichero de cuentas no está o se apartó por dañado (/etc/arx/accounts.json): vuelve a crearlo desde lo que "
-        "tiene la autoprotección:  sudo arx protect revert",
+    "the accounts file is missing or cannot be read (/etc/arx/accounts.json): rebuild it from what self-protection "
+    "holds:  sudo arx protect revert":
+        "el fichero de cuentas no está o no se puede leer (/etc/arx/accounts.json): vuelve a crearlo desde lo que tiene "
+        "la autoprotección:  sudo arx protect revert",
+    "{name} is damaged or not written the way Arx reads it: Arx left it where it is and authorizes nothing with it until "
+    "it is right. To rebuild it from what self-protection holds:  sudo arx protect revert  ·  or, if the copy is "
+    "right:  sudo cp {bak} {path}":
+        "{name} está dañado o no está escrito como lo lee Arx: Arx lo ha dejado donde está y no autoriza nada con él "
+        "hasta que esté bien. Para rehacerlo desde lo que tiene la autoprotección:  sudo arx protect revert  ·  o, si "
+        "la copia está bien:  sudo cp {bak} {path}",
+    "{file} is missing although this server is governed by Arx accounts: self-protection takes no new accounts until it "
+    "is back as it was":
+        "{file} no está aunque este servidor se gobierna con cuentas de Arx: la autoprotección no toma cuentas nuevas "
+        "hasta que vuelva como estaba",
+    "Put it back as it was (the copy Arx keeps next to it, or a backup of yours): self-protection takes it back on its "
+    "own when it matches what it last vouched for (or restart arx-gate)":
+        "Vuelve a ponerlo como estaba (la copia que Arx guarda a su lado, o una copia tuya): la autoprotección lo "
+        "vuelve a tomar sola cuando coincide con lo último que avaló (o reinicia arx-gate)",
+    "Arx's gate did not take the change to mode {target}: nothing changed. Try again":
+        "el gate de Arx no tomó el cambio al modo {target}: no cambió nada. Prueba otra vez",
+    "it was in UTF-16": "estaba en UTF-16",
+    "it had a repeated key": "tenía una clave repetida",
+    "it had an overlong number": "tenía un número demasiado largo",
+    "it is not JSON": "no es JSON",
+    "it is larger than what Arx reads": "es más grande de lo que lee Arx",
+    "arx: {path} was rewritten the way Arx reads it now ({why}); the original is kept as {aside}":
+        "arx: {path} se ha reescrito como lo lee Arx ahora ({why}); el original queda como {aside}",
+    " (or rebuild it from what self-protection holds:  sudo arx protect revert)":
+        " (o vuelve a crearlo desde lo que tiene la autoprotección:  sudo arx protect revert)",
+    "arx: {path} cannot be read the way Arx reads it now ({why}) and was left as it is: fix it by hand{extra}":
+        "arx: {path} no se puede leer como lo lee Arx ahora ({why}) y se ha dejado como está: arréglalo a mano{extra}",
     "another Arx process is changing {file} right now: nothing was written. Try again in a moment":
         "otro proceso de Arx está cambiando {file} ahora mismo: no se escribió nada. Prueba otra vez en un momento",
     "{file}: self-protection has nothing it vouches for since it started (it could not read it then). Once it is as it "

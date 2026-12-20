@@ -1310,6 +1310,10 @@ def main(argv: list[str] | None = None) -> int:
 def entry() -> None:
     """Punto de entrada del zipapp: su __main__ ignora lo que devuelve la función llamada, y
     `arx` terminaría siempre en 0 (un informe alterado "pasaría" para cualquier script)."""
+    from arx import state_migrate
+    if sys.argv[1:2] == ["migrate-state"]:   # el postinst, antes de cualquier otra orden (U1)
+        raise SystemExit(state_migrate.run())
+    state_migrate.ensure()                   # y cualquier proceso como root, una vez por versión, antes de leer nada
     raise SystemExit(main())
 
 

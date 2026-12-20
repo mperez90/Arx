@@ -455,13 +455,9 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
         return tr("Usage: /mode observe|protect <code>")
     if not _MODES[target]:   # rc7: observar no apaga la defensa de lo inequívoco
         def observe() -> str:
-            set_mode(target)
-            return tr("Mode {target}: applies on the next sweep. What is unequivocal (a confirmed intrusion, "
-                      "ransomware, a reverse shell, brute force) is still contained; what is only new is just alerted.",
-                      target=target)
+            return mode_text(target, set_mode(target))
         return _loosen(["mode", "observe"], "decide", tr("switch Arx to observe mode"), now, observe)
-    set_mode(target)
-    return tr("Mode {target}: applies on the next sweep.", target=target)
+    return mode_text(target, set_mode(target))
 
 
 # ── botones (E7) ─────────────────────────────────────────────────────────────
@@ -549,18 +545,32 @@ _PENDING: dict = {}   # un cambio de modo que afloja y esperaba el cerrojo: se r
 MODE_LOCK_WAIT_S = 1.0  # el guardián no espera más al cerrojo de mode.json en una vuelta
 
 
-def set_mode(mode: str) -> bool:
+def set_mode(mode: str) -> str:
     """Escribe el modo y se lo anuncia al gate con el cerrojo de mode.json tomado (W2). «Proteger» solo endurece: si
     otro proceso retiene el cerrojo se escribe igual. «Observar» afloja: entonces queda para la vuelta siguiente del
-    guardián (retry_pending_mode) y devuelve False."""
+    guardián (retry_pending_mode). Devuelve «ok», «pending» o «refused» (U2: el gate no lo tomó; se mira su respuesta,
+    como en config set)."""
+    from arx import accounts
+    accounts.last_announced("mode", forget=True)
     try:
         with config.write_lock_or("mode", lambda: bool(_MODES.get(mode)), wait=MODE_LOCK_WAIT_S):
             config.write_json(_mode_path(), {"mode": mode, "at": time.time()})
     except config.LockTimeout:
         _PENDING["mode"] = mode
-        return False
+        return "pending"
     _PENDING.pop("mode", None)
-    return True
+    r = accounts.last_announced("mode")
+    return "refused" if r is not None and not r.get("ok") else "ok"
+
+
+def mode_text(mode: str, done: str) -> str:
+    """Lo que se le contesta al dueño tras pedir un modo."""
+    if done == "refused":
+        return tr("Arx's gate did not take the change to mode {target}: nothing changed. Try again", target=mode)
+    if not _MODES.get(mode):
+        return tr("Mode {target}: applies on the next sweep. What is unequivocal (a confirmed intrusion, ransomware, a "
+                  "reverse shell, brute force) is still contained; what is only new is just alerted.", target=mode)
+    return tr("Mode {target}: applies on the next sweep.", target=mode)
 
 
 def retry_pending_mode() -> None:

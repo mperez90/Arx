@@ -42,8 +42,9 @@ class X1WhatDoesNotDecideDoesNotTravel(_Gate):
     SMALL = [[] for _ in range(720000)]      # unos 2 MiB de valores pequeños
 
     def rejected_and_rebuilt(self, where):
-        """Lo que no cabe en lo que Arx lee lo rechazan igual el gate (aviso crítico) y la orden (que lo aparta y dice
-        cómo volver); `arx protect revert` lo rehace desde la foto del gate y las órdenes vuelven a valer."""
+        """Lo que no cabe en lo que Arx lee lo rechazan igual el gate (aviso crítico) y la orden (que lo deja donde está y
+        dice cómo volver); `arx protect revert` lo rehace desde la foto del gate (guardando antes una copia) y las
+        órdenes vuelven a valer."""
         self.start()
         self.watch()
         by_hand(where)
@@ -56,7 +57,7 @@ class X1WhatDoesNotDecideDoesNotTravel(_Gate):
         ok, why = accounts.passwd("mperez", NEW)
         self.assertFalse(ok)
         self.assertIn("arx protect revert", why)
-        self.assertTrue(list(config.config_dir().glob("accounts.json.corrupt-*")))   # apartado, no borrado
+        self.assertTrue(accounts._path().exists())                                  # se queda donde está
         self.now += 30
         creds = self.login("mperez", KEY, "configure", "protect revert", creds=True)
         out = io.StringIO()
@@ -64,6 +65,7 @@ class X1WhatDoesNotDecideDoesNotTravel(_Gate):
             rc = selfprotect.revert_cmd(ask=lambda prompt: "s")
         self.assertEqual(rc, 0, out.getvalue())
         self.assertEqual(sorted(config.read_strict(accounts._path())["accounts"]), sorted(self.k.accts["accounts"]))
+        self.assertTrue(list(config.config_dir().glob("accounts.json.corrupt-*")))   # la copia de lo que había
         self.now += 30
         self.assertEqual(self.login("mperez", KEY, "accounts", "account passwd"), "mperez")
         self.assertTrue(accounts.passwd("mperez", NEW)[0])

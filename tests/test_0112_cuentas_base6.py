@@ -82,7 +82,7 @@ class Y1WithTheLockOfAnother(_Gate):
             return real(req, timeout)
         with mock.patch.object(telegram, "MODE_LOCK_WAIT_S", 0.2), mock.patch.object(accounts, "_ask_gate", ask):
             with _Held("mode"):
-                self.assertFalse(telegram.set_mode("observe"))
+                self.assertEqual(telegram.set_mode("observe"), "pending")
                 self.assertFalse(telegram._mode_path().exists())          # no se escribió sin el cerrojo
             telegram.retry_pending_mode()                                 # la vuelta siguiente del guardián
         self.assertEqual(json.loads(telegram._mode_path().read_text())["mode"], "observe")
@@ -93,7 +93,7 @@ class Y1WithTheLockOfAnother(_Gate):
     def test_protect_is_written_anyway(self):
         self.start()
         with mock.patch.object(telegram, "MODE_LOCK_WAIT_S", 0.2), _Held("mode"):
-            self.assertTrue(telegram.set_mode("protect"))
+            self.assertEqual(telegram.set_mode("protect"), "ok")
         self.assertEqual(json.loads(telegram._mode_path().read_text())["mode"], "protect")
 
     def test_a_configuration_that_loosens_says_so_and_writes_nothing(self):
@@ -115,24 +115,20 @@ class Y1WithTheLockOfAnother(_Gate):
 
 
 class Y1TheOrderOfTwoWritersNoLongerMatters(_Gate):
-    def test_an_older_announcement_that_arrives_later_is_not_taken(self):
+    def test_an_older_announcement_that_loosens_and_arrives_later_is_not_taken(self):
         self.start()
         p = telegram._mode_path()
+        self.assertEqual(self.login("mperez", KEY, "decide", "mode observe"), "mperez")
+        held = []
+        with mock.patch.object(accounts, "_ask_gate", lambda req, timeout=20.0: held.append(req)):
+            config.write_json(p, {"mode": "observe"})
+            accounts.announce("mode")                                  # sale, pero aún no se atiende
         with self.as_guardian():
             config.write_json(p, {"mode": "protect"})
-            self.assertTrue(accounts.announce("mode")["ok"])
-        self.watch()
-        held = []
-        with self.as_guardian(), mock.patch.object(accounts, "_ask_gate", lambda req, timeout=20.0: held.append(req)):
-            config.write_json(p, {"mode": "protect", "at": 1.0})
-            accounts.announce("mode")                                  # sale, pero aún no se atiende
-        self.assertEqual(self.login("mperez", KEY, "decide", "mode observe"), "mperez")
-        config.write_json(p, {"mode": "observe"})
-        self.assertTrue((accounts.announce("mode") or {}).get("ok"))
-        with self.as_guardian():
-            r = self.ask(held[-1])                                    # ahora, el anterior
+            self.assertTrue(accounts.announce("mode")["ok"])           # después, «proteger»
+        r = self.ask(held[-1])                                         # ahora, el anterior
         self.assertEqual((r.get("ok"), r.get("why")), (False, "stale"))
-        self.assertEqual(self.k.files["mode"], {"mode": "observe"})
+        self.assertEqual(self.k.files["mode"], {"mode": "protect"})
         self.assertTrue(self.ask({"op": "attest", "file": "mode"})["same"])
         self.watch()
         self.watch(after=GRACE)

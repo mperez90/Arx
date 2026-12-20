@@ -213,11 +213,11 @@ def exist() -> bool:
 
 
 def _no_account(name: str, active: bool = False) -> str:
-    """«No existe esa cuenta», o, si el fichero de cuentas no está (se apartó por dañado o por no estar escrito como lo
-    escribe Arx), cómo volver a tenerlo desde lo que tiene el gate."""
+    """«No existe esa cuenta», o, si el fichero de cuentas no está o no se lee (dañado, o no escrito como lo lee Arx),
+    cómo volver a tenerlo desde lo que tiene el gate."""
     if lost():
-        return tr("the accounts file is missing or was set aside as damaged (/etc/arx/accounts.json): rebuild it from "
-                  "what self-protection holds:  sudo arx protect revert")
+        return tr("the accounts file is missing or cannot be read (/etc/arx/accounts.json): rebuild it from what "
+                  "self-protection holds:  sudo arx protect revert")
     return tr("no active account {name}", name=name) if active else tr("no account {name}", name=name)
 
 

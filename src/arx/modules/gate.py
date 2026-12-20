@@ -2084,7 +2084,7 @@ def _verifier_only(cfg: dict | None) -> int:
     _barriers()                      # gatefix4, también aquí: ni la red de Python ni seccomp dejan crear un proceso
     selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
     selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
-    keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.read_config_capped(),
+    keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
                                 watch_path=str(config.state_dir() / "watch.json"))
     keeper.serve()
     keeper.start_follow()
@@ -2116,7 +2116,7 @@ def run_service(cfg: dict | None = None) -> int:
         return 1
     from arx.modules import provenance, selfprofile, selfprotect
     if cfg is None:
-        cfg = selfprotect.read_config_capped()   # Y3: el gate lee config.json siempre con el cargador estricto y su tope
+        cfg = selfprotect.gate_config()   # Y3/U4: con el cargador estricto; si no se lee, lo último que hacía cumplir
     mode = effective_mode(cfg)
     from arx.modules import ransomcanary
     if mode == "off" and not settings(cfg)["files"] and not selfprotect.settings(cfg)["enabled"] \
