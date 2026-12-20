@@ -2402,7 +2402,7 @@ def run_service(cfg: dict | None = None) -> int:
         return 1                # sus directorios siguen sin montarse: systemd lo vuelve a arrancar y espera otra vez
     # sus directorios ya juzgados (otro sistema de ficheros encima que no se esperaba se quita de delante en su espacio
     # de montajes): la configuración, de su directorio y no de lo que hubiera encima
-    cfg = config.load_config() or cfg
+    cfg = config.config_after_places(fallback=cfg)
     mode = effective_mode(cfg)
     from arx.modules import ransomcanary
     if mode == "off" and not settings(cfg)["files"] and not selfprotect.settings(cfg)["enabled"] \

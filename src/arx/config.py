@@ -542,28 +542,75 @@ _cover_judged: dict = {"at": float("-inf"), "away": []}
 
 
 def _cover_check(event: str, args: tuple) -> None:
-    """Con el disco en marcha, antes de escribir en un directorio de Arx: si ya no está en su sistema de ficheros de
-    este arranque (otro encima, o desmontado), se juzga en el momento (places_away: lo de encima, quitado de delante en
-    el espacio de montajes del proceso). Si sigue fuera, no se escribe: lo que se escribiría en su lugar no llega ahí ni
-    en el rato hasta la vuelta siguiente del proceso."""
+    """Con el disco en marcha, antes de escribir en un directorio de Arx: si ya no está como era (otro sistema de
+    ficheros encima, otro directorio del mismo montado encima, o desmontado), se juzga en el momento (places_away: lo
+    de encima, quitado de delante en el espacio de montajes del proceso). Si sigue fuera, no se escribe: lo que se
+    escribiría en su lugar no llega ahí ni en el rato hasta la vuelta siguiente del proceso. Un juicio de hace menos de
+    un segundo solo sirve para negar otra vez sin preguntar a systemd: un «fuera» nuevo se juzga siempre. Lo que se
+    escribe relativo a un descriptor de directorio, además, tiene que ir al montaje de su directorio de ahora (no a uno
+    abierto antes sobre lo de encima)."""
     if getattr(_judging, "on", False):
         return
-    targets = [p for p in (_absolute(x, fd) for x, fd in _rest_paths(event, args)) if p is not None and _under_rest(p)]
-    if not targets or not _raw_away():
+    targets = [(p, fd) for p, fd in ((_absolute(x, fd), fd) for x, fd in _rest_paths(event, args))
+               if p is not None and _under_rest(p)]
+    if not targets:
+        return
+    for p, fd in targets:
+        if fd is not None and not _fd_in_place(fd, p):
+            raise OSError(errno.EROFS, "the directory descriptor is not Arx's directory of this boot", p)
+    raw = _raw_away()
+    hit = [p for p, _fd in targets if _within(p, raw)]
+    if not hit:
         return
     now = time.monotonic()
-    if now - _cover_judged["at"] < 1.0:          # juzgado hace nada (el juicio pregunta a systemd): lo mismo
-        away = _cover_judged["away"]
-    else:
-        _judging.on = True
-        try:
-            away = places_away()
-        finally:
-            _judging.on = False
-        _cover_judged.update(at=now, away=list(away))
-    for p in targets:
-        if any(p == a or p.startswith(a + os.sep) for a in away):
+    if now - _cover_judged["at"] < 1.0 and all(_within(p, _cover_judged["away"]) for p in hit):
+        raise OSError(errno.EROFS, "Arx's directory is not the one of this boot", hit[0])
+    _judging.on = True
+    try:
+        away = places_away()
+    finally:
+        _judging.on = False
+    _cover_judged.update(at=time.monotonic(), away=list(away))
+    for p in hit:
+        if _within(p, away):
             raise OSError(errno.EROFS, "Arx's directory is not the one of this boot", p)
+
+
+def _within(p: str, roots) -> bool:
+    return any(p == r or p.startswith(r.rstrip(os.sep) + os.sep) for r in roots or ())
+
+
+def mnt_id(fd: int) -> int | None:
+    """El identificador del montaje de un descriptor (/proc/self/fdinfo). None si no se puede saber."""
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii", errors="replace") as f:
+            for line in f:
+                if line.startswith("mnt_id:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _fd_in_place(fd: int, path: str) -> bool:
+    """¿El directorio `fd` está en el montaje que ahora tiene el directorio de Arx de `path` (y en su mismo sistema de
+    ficheros)? Sin poder saberlo (sin /proc), sí."""
+    place = next((r for r in _rest_guard["roots"] if path == r or path.startswith(r + os.sep)), None)
+    if place is None:
+        return True
+    try:
+        st = os.fstat(fd)
+        here = os.open(place, getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_DIRECTORY", 0)
+                       | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return False
+    try:
+        if os.fstat(here).st_dev != st.st_dev:
+            return False
+        a, b = mnt_id(fd), mnt_id(here)
+        return a is None or b is None or a == b
+    finally:
+        os.close(here)
 
 
 def _rest_audit(event: str, args: tuple) -> None:
@@ -579,20 +626,35 @@ def _rest_audit(event: str, args: tuple) -> None:
         if p is not None and _under_rest(p):
             raise OSError(errno.EROFS, "the disk is at rest", p)
     held = _places.get("held") or []
+    flags = args[2] if event == "open" and len(args) > 2 else None
+    if isinstance(flags, int) and flags & getattr(os, "O_PATH", 0):
+        return   # un O_PATH no lee nada (place_src)
     if event == "open" and held and not _rest_paths(event, args):
         p = _absolute(args[0] if args else None, None)
         if p is not None and any(p == h or p.startswith(h + os.sep) for h in held):
-            raise OSError(errno.EACCES, "another filesystem is mounted over Arx's directory", p)
+            raise OSError(errno.EACCES, "something is mounted over Arx's directory", p)
+
+
+def write_check(path, dir_fd: int | None = None) -> None:
+    """Para quien escribe por descriptores (safepath, la cuarentena, las copias de recuperación, la exportación): la
+    barrera, aquí (el evento «open» de Python no lleva el descriptor). Con el disco en reposo, nada en los directorios
+    de Arx; si no, lo mismo que antes de cada escritura (_cover_check), también con el descriptor del directorio donde
+    va. Lanza OSError (EROFS)."""
+    if not _rest_guard["on"] or getattr(_despite, "on", False):
+        return
+    p = _absolute(path, None)
+    if p is None or not _under_rest(p):
+        return
+    if _rest["on"]:
+        raise OSError(errno.EROFS, "the disk is at rest", p)
+    if dir_fd is not None and not _fd_in_place(dir_fd, p):
+        raise OSError(errno.EROFS, "the directory descriptor is not Arx's directory of this boot", p)
+    _cover_check("open", (p, "w"))
 
 
 def rest_check(path) -> None:
-    """Para quien escribe por descriptores (safepath, la cuarentena, las copias de recuperación): con el disco en
-    reposo, nada en los directorios de Arx. Lanza OSError (EROFS) como la barrera."""
-    if not _rest["on"] or not _rest_guard["on"] or getattr(_despite, "on", False):
-        return
-    p = _absolute(path, None)
-    if p is not None and _under_rest(p):
-        raise OSError(errno.EROFS, "the disk is at rest", p)
+    """Como write_check, sin descriptor."""
+    write_check(path)
 
 
 def enforce_rest(roots: list[str] | None = None) -> None:
@@ -643,8 +705,9 @@ def log_dir() -> Path:
 
 
 def _fs_id(path) -> dict | None:
-    """{dev, fsid, ino}: el sistema de ficheros donde está `path` (o su antecesor más cercano que exista) y el inodo del
-    propio directorio (None si no existe)."""
+    """{dev, fsid, ino, src}: el sistema de ficheros donde está `path` (o su antecesor más cercano que exista), el inodo
+    del propio directorio (None si no existe) y qué directorio de ese sistema de ficheros es (place_src: el mismo en
+    cualquier espacio de montajes; None si no se puede saber)."""
     p = os.path.abspath(str(path))
     own = True
     while True:
@@ -654,7 +717,10 @@ def _fs_id(path) -> dict | None:
                 fsid = int(os.statvfs(p).f_fsid)
             except (OSError, AttributeError, ValueError):
                 fsid = 0
-            return {"dev": st.st_dev, "fsid": fsid, "ino": st.st_ino if own else None}
+            src = place_src(p)
+            if src is not None and not own:
+                src = os.path.normpath(os.path.join(src, os.path.relpath(os.path.abspath(str(path)), p)))
+            return {"dev": st.st_dev, "fsid": fsid, "ino": st.st_ino if own else None, "src": src}
         except OSError:
             parent = os.path.dirname(p)
             if parent == p:
@@ -666,6 +732,14 @@ def _same_fs(now: dict | None, want: dict | None) -> bool:
     if not isinstance(now, dict) or not isinstance(want, dict):
         return False
     return now.get("dev") == want.get("dev") or (bool(want.get("fsid")) and now.get("fsid") == want.get("fsid"))
+
+
+def _same_place(now: dict | None, want: dict | None) -> bool:
+    """¿El mismo sistema de ficheros y, de él, el mismo directorio (place_src)? Lo segundo, si se sabe de los dos."""
+    if not _same_fs(now, want):
+        return False
+    a, b = now.get("src"), want.get("src")
+    return a is None or b is None or a == b
 
 
 def place_paths() -> list[str]:
@@ -690,18 +764,168 @@ def remember_places(ref: dict | None = None, mounts: list | None = None, expecte
     _places["ref"] = {k: dict(v) if isinstance(v, dict) else v for k, v in ref.items()} if ref else \
         {p: _fs_id(p) for p in place_paths()}
     _places["mounts"] = [str(u) for u in (mounts or [])]
-    _places["expected"] = [str(m) for m in (expected or [])]
+    _places["expected"] = [dict(m) if isinstance(m, dict) else {"point": str(m)} for m in (expected or [])
+                           if _point_of(m)]
     _places["stale"] = []
     return dict(_places["ref"])
 
 
-def places_expected() -> list[str]:
-    return list(_places.get("expected") or [])
+MOUNTINFO = "/proc/self/mountinfo"
+HOST_MOUNTINFO = "/proc/1/mountinfo"
+_ESC = re.compile(r"\\([0-7]{3})")
+
+
+def _unescape(x: str) -> str:
+    return _ESC.sub(lambda m: chr(int(m.group(1), 8)), x)
+
+
+def parse_mountinfo(text: str) -> list[dict]:
+    """Las líneas de un mountinfo: {id, parent, dev, root, point, fstype, source}."""
+    out = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) < 7 or "-" not in parts[6:]:
+            continue
+        sep = parts.index("-", 6)
+        major, _, minor = parts[2].partition(":")
+        try:
+            dev = os.makedev(int(major), int(minor))
+            mid, parent = int(parts[0]), int(parts[1])
+        except (ValueError, OverflowError):
+            continue
+        rest = parts[sep + 1:]
+        out.append({"id": mid, "parent": parent, "dev": dev, "root": _unescape(parts[3]), "point": _unescape(parts[4]),
+                    "fstype": rest[0] if rest else "", "source": _unescape(rest[1]) if len(rest) > 1 else ""})
+    return out
+
+
+class _MountWatch:
+    """La tabla de montajes de este proceso, leída otra vez solo cuando cambia (el núcleo lo dice con POLLPRI en su
+    mountinfo): mirarla antes de cada escritura no cuesta leerla cada vez."""
+
+    def __init__(self, path: str) -> None:
+        self.path, self.fd, self.table, self.lock = path, None, None, threading.Lock()
+
+    def get(self) -> list[dict] | None:
+        import select
+        with self.lock:
+            try:
+                if self.fd is None:
+                    self.fd = os.open(self.path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+                    self.table = None
+                changed = self.table is None
+                if not changed:
+                    p = select.poll()
+                    p.register(self.fd, select.POLLPRI | select.POLLERR)
+                    changed = bool(p.poll(0))
+                if changed:
+                    os.lseek(self.fd, 0, os.SEEK_SET)
+                    chunks = []
+                    while True:
+                        got = os.read(self.fd, 1 << 16)
+                        if not got:
+                            break
+                        chunks.append(got)
+                    self.table = parse_mountinfo(b"".join(chunks).decode("utf-8", "replace"))
+                return self.table
+            except (OSError, AttributeError, ValueError):
+                if self.fd is not None:
+                    with contextlib.suppress(OSError):
+                        os.close(self.fd)
+                self.fd, self.table = None, None
+                return None
+
+
+_own_mounts = _MountWatch(MOUNTINFO)
+
+
+def mount_table(info: str | None = None) -> list[dict] | None:
+    """Los montajes que ve este proceso (o los de `info`, p. ej. /proc/1/mountinfo). None si no se puede leer."""
+    if info is None or info == MOUNTINFO:
+        return _own_mounts.get()
+    try:
+        with open(info, encoding="utf-8", errors="replace") as f:
+            return parse_mountinfo(f.read())
+    except OSError:
+        return None
+
+
+def mount_at(path, host: bool = False, info: str | None = None) -> tuple[dict | None, str | None]:
+    """El montaje por el que se llega ahora a `path` (de mountinfo, por el mnt_id de un descriptor O_PATH: el de
+    arriba de verdad, también si lo de encima está montado en un antecesor) y la ruta resuelta. Con `host`, en el
+    espacio de montajes de PID 1 (su mountinfo, o `info`). (None, None) si no se puede saber."""
+    flags = getattr(os, "O_PATH", 0) | getattr(os, "O_CLOEXEC", 0)
+    if not getattr(os, "O_PATH", 0):
+        return None, None
+    where = os.path.normpath("/" + str(path).lstrip("/"))
+    try:
+        fd = os.open(("/proc/1/root" + where) if host else where, flags)
+    except OSError:
+        return None, None
+    try:
+        mid = mnt_id(fd)
+        real = os.readlink(f"/proc/self/fd/{fd}")
+    except OSError:
+        return None, None
+    finally:
+        os.close(fd)
+    table = mount_table((info or HOST_MOUNTINFO) if host else None)
+    if mid is None or not table:
+        return None, None
+    if real.endswith(" (deleted)"):
+        real = real[:-len(" (deleted)")]
+    return next((m for m in table if m["id"] == mid), None), real
+
+
+def place_src(path, host: bool = False, info: str | None = None) -> str | None:
+    """Qué directorio de su sistema de ficheros se ve en `path`: la raíz del montaje por el que se llega (su «root» en
+    mountinfo) más lo que queda de la ruta. Es el mismo en cualquier espacio de montajes (el del gate, el del guardián
+    y el de PID 1) y cambia si encima se monta otro directorio, también del mismo sistema de ficheros (un bind). None
+    si no se puede saber."""
+    m, real = mount_at(path, host, info)
+    if m is None or real is None:
+        return None
+    root, point = m["root"], m["point"]
+    if root.endswith("//deleted"):
+        root = root[:-len("//deleted")]
+    if real != point and not real.startswith(point.rstrip("/") + "/"):
+        return None
+    rel = os.path.relpath(real, point)
+    return os.path.normpath(root if rel == "." else os.path.join(root, rel))
+
+
+def top_mount(path, table: list[dict] | None = None, host: bool = False) -> dict | None:
+    """El montaje donde está `path`: el de mount_at si se sabe; si no, en `table`, el de punto más largo que lo cubre
+    y, de los apilados en ese punto, el de arriba (el que no tiene otro encima)."""
+    got, _real = mount_at(path, host)
+    if got is not None:
+        return got
+    if not table:
+        return None
+    p = os.path.normpath("/" + str(path).lstrip("/"))
+    best = [m for m in table if p == m["point"] or m["point"] == "/" or p.startswith(m["point"].rstrip("/") + "/")]
+    if not best:
+        return None
+    longest = max(len(m["point"]) for m in best)
+    stack = [m for m in best if len(m["point"]) == longest]
+    under = {m["parent"] for m in stack}
+    tops = [m for m in stack if m["id"] not in under]
+    return (tops or stack)[-1]
+
+
+def places_expected() -> list[dict]:
+    """Los montajes esperados: [{point, spec, type}] (de /etc/fstab: ver selfprotect.fstab_to_come)."""
+    return [dict(m) if isinstance(m, dict) else {"point": m} for m in (_places.get("expected") or [])
+            if _point_of(m)]
 
 
 def arrived(point: str) -> None:
     """Un montaje esperado que ya llegó: desde ahora, lo que se monte ahí es como cualquier otro."""
-    _places["expected"] = [m for m in (_places.get("expected") or []) if m != point]
+    _places["expected"] = [m for m in (_places.get("expected") or []) if _point_of(m) != point]
+
+
+def _point_of(m) -> str | None:
+    return m.get("point") if isinstance(m, dict) else (m if isinstance(m, str) else None)
 
 
 def mount_point(path, info: str = "/proc/self/mountinfo") -> str | None:
@@ -777,10 +1001,12 @@ def take_covered() -> list[str]:
 
 
 def _raw_away() -> list[str]:
+    """De los directorios recordados, los que no están como eran: en otro sistema de ficheros, o con otro directorio
+    del mismo montado encima (otro place_src: lo decide el montaje por el que se llega, no el dispositivo)."""
     ref = _places["ref"]
     if not ref:
         return []
-    return [path for path, want in ref.items() if isinstance(want, dict) and not _same_fs(_fs_id(path), want)]
+    return [path for path, want in ref.items() if isinstance(want, dict) and not _same_place(_fs_id(path), want)]
 
 
 def _judged(raw: list[str]) -> list[str]:
@@ -846,7 +1072,7 @@ def places_check() -> dict:
         if not isinstance(want, dict) or path in out["away"]:
             continue
         now = _fs_id(path)
-        if not _same_fs(now, want):
+        if not _same_place(now, want):
             continue
         ino = now.get("ino")
         if want.get("ino") is not None and ino is None:
@@ -923,13 +1149,15 @@ def published_doc(soft: int | None = None) -> dict | None:
     for path, want in places.items():
         if not isinstance(path, str) or not (want is None or (isinstance(want, dict) and all(
                 isinstance(want.get(k), int) for k in ("dev", "fsid")) and
-                (want.get("ino") is None or isinstance(want.get("ino"), int)))):
+                (want.get("ino") is None or isinstance(want.get("ino"), int)) and
+                (want.get("src") is None or isinstance(want.get("src"), str)))):
             return None
         out[path] = want
     mounts = got.get("mounts")
     mounts = [m for m in mounts if isinstance(m, str) and m.endswith(".mount")] if isinstance(mounts, list) else []
     expected = got.get("expected")
-    expected = [m for m in expected if isinstance(m, str) and m.startswith("/")] if isinstance(expected, list) else []
+    expected = [{k: str(m.get(k) or "") for k in ("point", "spec", "type")} if isinstance(m, dict) else {"point": m}
+                for m in expected if str(_point_of(m) or "").startswith("/")] if isinstance(expected, list) else []
     return {"places": out, "mounts": mounts, "expected": expected}
 
 
@@ -1873,14 +2101,51 @@ def load_config() -> dict:
     """config.json. Con otro sistema de ficheros encima del directorio de configuración que este proceso no pudo
     quitarse de delante (places_held), lo último que leyó de él, no lo de encima."""
     held = _places.get("held") or []
-    if held:
-        path = os.path.abspath(str(config_path()))
-        if any(path == h or path.startswith(h + os.sep) for h in held) and _config_kept["v"] is not None:
-            return dict(_config_kept["v"])
+    if held_path(config_path()) and _config_kept["v"] is not None:
+        return dict(_config_kept["v"])
     got = read_json(config_path())
     if isinstance(got, dict) and not held:
         _config_kept["v"] = dict(got)
     return got
+
+
+class HeldUnreadable(OSError):
+    """En un directorio de Arx retenido (otro encima que el proceso no pudo quitarse de delante): no se lee. Es «no
+    legible», nunca «no está»."""
+
+
+def held_path(path) -> bool:
+    """¿Está `path` en un directorio de Arx retenido (places_held)? Ahí no se lee ni se escribe."""
+    held = _places.get("held") or []
+    if not held:
+        return False
+    p = os.path.abspath(str(path))
+    return any(p == h or p.startswith(h + os.sep) for h in held)
+
+
+def read_after_places(path, default=None):
+    """Para lo que se compara al arrancar, ya juzgados los directorios (gate_places/wait_places/enforce_rest): como
+    read_json, pero en un directorio retenido lanza HeldUnreadable (EACCES) en vez de dar `default`, que diría que el
+    fichero no está."""
+    if held_path(path):
+        raise HeldUnreadable(errno.EACCES, "Arx's directory is held: another filesystem is over it", str(path))
+    return read_json(path, default)
+
+
+def config_after_places(load=None, fallback=None):
+    """La configuración con la que sigue un servicio una vez juzgados sus directorios: la de `load` (load_config si no
+    se da; el gate puede dar su cargador). Con el directorio de configuración retenido, la última leída de él (nunca la
+    de encima); sin ninguna, lo que dé el cargador sin poder leer (ahí, EACCES) y, si no da nada, `fallback`."""
+    held = held_path(config_path())
+    if held and _config_kept["v"] is not None:
+        return dict(_config_kept["v"])
+    try:
+        got = (load or load_config)()   # retenido y sin nada leído antes: lo que el cargador haga con lo que no se lee
+    except HeldUnreadable:
+        got = None
+    if isinstance(got, dict) and got and not held:
+        _config_kept["v"] = dict(got)
+    return got or fallback
 
 
 CREDENTIAL_KEYS = ("auth_word", "accounts_since")

@@ -1223,9 +1223,9 @@ def _places_findings() -> list[dict]:
     covered = list(got["covered"]) + [p for p in _quietly(selfprotect.host_covered, []) if p not in got["covered"]]
     for path in covered:
         out.append({"kind": "self_tamper", "sev": "crit",
-                    "detail": tr("there is another filesystem mounted over {paths}, where Arx keeps its state: it was "
-                                 "not expected, and Arx neither takes it nor reads or writes in it; it goes on with "
-                                 "its own directory", paths=path),
+                    "detail": tr("there is something mounted over {paths} (another filesystem, or another directory "
+                                 "of the same one), where Arx keeps its state: it was not expected, and Arx neither "
+                                 "takes it nor reads or writes in it; it goes on with its own directory", paths=path),
                     "why": tr("nothing legitimate mounts something over Arx's directories while it runs: look at who "
                               "mounted it and what is in it"),
                     "fp_key": f"self_tamper|place_covered|{path}|{int(time.time()) // 3600}"})
@@ -3026,7 +3026,13 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     if service and not resting:
         # sus directorios ya juzgados (otro sistema de ficheros encima que no se esperaba se quita de delante en su
         # espacio de montajes): la configuración, de su directorio y no de lo que hubiera encima
-        cfg = config.load_config() or cfg
+        cfg = config.config_after_places(fallback=cfg)
+    if service and not pending:
+        # parado antes con el sistema parándose y de vuelta en el mismo arranque: ese apagado no ocurrió (crítico, con
+        # aviso; en su hilo, para no esperar a los canales)
+        from arx.modules import service as _service
+        threading.Thread(target=_quietly, args=(lambda: _service.shutdown_stop_check(at_start=True), 0),
+                         name="arx-shutdown-check", daemon=True).start()
     if not once and response._is_linux_root():
         # 0.1.2 · lim-red (L2-6, L2-7): desde el primer socket, los canales de Arx llevan su marca y ningún bloqueo de
         # Arx los toca (las cadenas aceptan lo marcado en cabeza), sepa o no Arx que esa IP es suya

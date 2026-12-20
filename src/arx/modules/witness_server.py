@@ -58,6 +58,7 @@ MIN_SILENT_S = 150
 RESTART_GRACE_S = 180
 UPGRADE_GRACE_S = 600           # una actualización del paquete: parar, sustituir, volver a arrancar
 REBOOT_GRACE_S = 1200
+SHUTDOWN_UP_S = 600     # tras un «shutdown» sin el arranque siguiente, cuándo se mira si el servidor sigue contestando
 PAUSE_GRACE_S = 120
 REALERT_S = 3600
 SKEW_S = 300
@@ -630,7 +631,7 @@ class Witness:
                 a["expect"] = {"why": "restart", "until": now + UPGRADE_GRACE_S}
                 self.event(a, tr("Arx is being upgraded"))
             elif why == "shutdown":
-                a["expect"] = {"why": "shutdown", "until": now + REBOOT_GRACE_S}
+                a["expect"] = {"why": "shutdown", "until": now + REBOOT_GRACE_S, "since": now}
                 self.event(a, tr("the host is shutting down or rebooting"))
             elif why == "pause" and isinstance(p.get("pause"), dict):
                 a["expect"] = {"why": "pause", "until": _pause_until(p["pause"], now) + PAUSE_GRACE_S}
@@ -955,6 +956,49 @@ class Witness:
                     n += 1
                 a["status"] = "silent"
             if n:
+                self._save()
+        return n
+
+    def check_shutdowns(self, probe_fn=None) -> int:
+        """Un «shutdown» sin el arranque siguiente: a los 10 min, si el servidor contesta todavía (alguno de los puertos
+        que declaraba, desde la dirección de sus latidos), ese apagado no ocurrió o Arx no volvió después: crítico, una
+        vez por apagado. Si no contesta, se está reiniciando: lo dice el silencio (check_silence) si no vuelve."""
+        probe_fn = probe_fn or (lambda host, ports: outscan.scan(host, ports, concurrency=8))
+        now = self.now()
+        jobs = []
+        with self.lock:
+            for aid, a in self.agents.items():
+                exp = a.get("expect") or {}
+                since = exp.get("since")
+                if exp.get("why") != "shutdown" or a.get("status") != "stopped" or exp.get("probed") \
+                        or not isinstance(since, (int, float)) or now - since < SHUTDOWN_UP_S:
+                    continue
+                decl, addr = a.get("ports"), a.get("addr")
+                if not outscan.scannable(addr, decl) or not (decl or {}).get("tcp"):
+                    continue
+                jobs.append((aid, addr, list(decl["tcp"])[:16], since))
+        n = 0
+        for aid, addr, ports, since in jobs:
+            try:
+                opened = probe_fn(addr, ports)
+            except Exception:  # noqa: BLE001 - una prueba rota nunca tumba al testigo
+                opened = None
+            with self.lock:
+                a = self.agents.get(aid)
+                exp = (a or {}).get("expect") or {}
+                if a is None or a.get("status") != "stopped" or exp.get("why") != "shutdown" \
+                        or exp.get("since") != since:
+                    continue          # latió mientras tanto
+                if not opened:
+                    continue
+                exp["probed"] = self.now()
+                a.setdefault("alerted", {})["silent"] = self.now()   # ya avisado: el silencio que sigue no se repite
+                if self.alert(a, "crit", None, tr("it said it was shutting down {m} ago, but the server still answers "
+                                                  "(port {p}/tcp) and Arx has not said it started again: a shutdown "
+                                                  "that did not happen, or Arx did not come back after it. If it "
+                                                  "wasn't you, someone may have used a shutdown to stop it.",
+                                                  m=_mins(self.now() - since), p=min(opened))):
+                    n += 1
                 self._save()
         return n
 
@@ -1404,6 +1448,7 @@ def serve(listen: str | None = None, base: Path | None = None, ready=None) -> in
     def scanner():
         while not stop.wait(60):
             try:
+                w.check_shutdowns()
                 w.scan_round()
             except Exception as e:
                 print(f"witness scanner: {type(e).__name__}: {printable(e)[:200]}", file=sys.stderr, flush=True)

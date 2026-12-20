@@ -905,7 +905,7 @@ class AnotherFilesystemOverIt(_Places):
             self.assertFalse(config.disk_resting())
             f = guard._places_findings()
             self.assertEqual([(x["sev"], x["kind"]) for x in f], [("crit", "self_tamper")])
-            self.assertIn("hay otro sistema de ficheros montado sobre", f[0]["detail"])
+            self.assertIn("hay algo montado sobre", f[0]["detail"])
             self.assertIn("no lo toma", f[0]["detail"])
             self.assertEqual(len(guard._places_findings()), 1)   # sigue ahí para el sistema: otra vez (cada hora)
         with self.host_sees(False):
@@ -959,10 +959,16 @@ class AnotherFilesystemOverIt(_Places):
             selfprotect.gate_places()                        # sin marca de apagado: los de /run, de este arranque
         self.assertEqual(config.places_ref()[self.s]["dev"], before["dev"])
 
+    def _arrives(self, point, source="/dev/vdb1", fstype="ext4"):
+        top = {"id": 90, "parent": 1, "dev": "0:0", "root": "/", "point": point, "fstype": fstype, "source": source}
+        return mock.patch.object(config, "mount_table", lambda info=None: []), \
+            mock.patch.object(config, "top_mount", lambda path, table=None: top)
+
     def test_only_an_expected_mount_is_followed_and_only_once(self):
         point = "/var/lib/arx"
-        config.remember_places(None, [self.unit], [point])
-        with mock.patch.object(config, "mount_point", lambda path, info=None: point):
+        config.remember_places(None, [self.unit], [{"point": point, "spec": "/dev/vdb1", "type": "ext4"}])
+        a, b = self._arrives(point)
+        with a, b:
             self.cover()
             self.assertEqual(config.places_away(), [])        # el de /etc/fstab que llegó: se sigue…
             self.assertEqual(config.take_covered(), [])       # …sin aviso
@@ -996,7 +1002,8 @@ class TakingAnotherFilesystemOffInItsOwnMountNamespace(t._Clean):
         taken = []
         with mock.patch.object(selfprotect, "own_mount_ns", lambda: True), \
                 mock.patch.object(config, "_fs_id", lambda path: seen[len(taken)]), \
-                mock.patch.object(config, "mount_point", lambda path, info=None: points[len(taken)]), \
+                mock.patch.object(config, "mount_table", lambda info=None: []), \
+                mock.patch.object(config, "top_mount", lambda path, table: {"point": points[len(taken)]}), \
                 mock.patch.object(selfprotect, "_umount_detach", lambda point: taken.append(point) or True):
             self.assertTrue(selfprotect.detach_over("/var/lib/arx", want))
         self.assertEqual(taken, ["/var/lib/arx", "/var/lib"])       # lo de arriba primero, y nada más
@@ -1005,7 +1012,8 @@ class TakingAnotherFilesystemOffInItsOwnMountNamespace(t._Clean):
             self.assertFalse(selfprotect.detach_over("/var/lib/arx", want))
         with mock.patch.object(selfprotect, "own_mount_ns", lambda: True), \
                 mock.patch.object(config, "_fs_id", lambda path: {"dev": 3, "fsid": 3}), \
-                mock.patch.object(config, "mount_point", lambda path, info=None: "/"), \
+                mock.patch.object(config, "mount_table", lambda info=None: []), \
+                mock.patch.object(config, "top_mount", lambda path, table: {"point": "/"}), \
                 mock.patch.object(selfprotect, "_umount_detach", lambda point: self.fail("/ nunca")):
             self.assertFalse(selfprotect.detach_over("/var/lib/arx", want))
 

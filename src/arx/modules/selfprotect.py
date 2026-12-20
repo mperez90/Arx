@@ -5308,10 +5308,10 @@ FSTAB = "/etc/fstab"
 MOUNTINFO = "/proc/self/mountinfo"
 
 
-def mounts_to_come(paths: list[str]) -> list[str]:
+def fstab_to_come(paths: list[str]) -> list[dict]:
     """De los montajes que /etc/fstab declara para esas rutas o sus antecesores (salvo / y los noauto), los que aún no
-    están montados: uno de red, que llega con la red, o uno con nofail. Hasta que lleguen, lo que hay en su lugar no es
-    lo de este arranque. Sin poder leerlos, ninguno."""
+    están montados: uno de red, que llega con la red, o uno con nofail. [{point, spec, type}]. Hasta que lleguen, lo
+    que hay en su lugar no es lo de este arranque. Sin poder leerlos, ninguno."""
     def unescape(x: str) -> str:
         return _MOUNTINFO_ESC.sub(lambda m: chr(int(m.group(1), 8)), x)
     try:
@@ -5322,16 +5322,69 @@ def mounts_to_come(paths: list[str]) -> list[str]:
     except OSError:
         return []
     wanted = [os.path.normpath("/" + str(p).lstrip("/")) for p in paths]
-    out = []
+    out: list[dict] = []
     for fields in table:
         if len(fields) < 3 or fields[2] == "swap" or "noauto" in (fields[3].split(",") if len(fields) > 3 else []):
             continue
         where = os.path.normpath(unescape(fields[1]))
-        if where == "/" or where in out or where in mounted:
+        if where == "/" or where in mounted or any(e["point"] == where for e in out):
             continue
         if any(w == where or w.startswith(where.rstrip("/") + "/") for w in wanted):
-            out.append(where)
+            out.append({"point": where, "spec": unescape(fields[0]), "type": fields[2]})
     return out
+
+
+def mounts_to_come(paths: list[str]) -> list[str]:
+    """Los puntos de montaje de fstab_to_come."""
+    return [e["point"] for e in fstab_to_come(paths)]
+
+
+def _fstab_entry(point: str) -> dict | None:
+    """La línea de /etc/fstab de ese punto de montaje: {point, spec, type}. None si no la hay o no se puede leer."""
+    try:
+        with open(FSTAB, encoding="utf-8", errors="replace") as f:
+            table = [line.split() for line in f if line.strip() and not line.lstrip().startswith("#")]
+    except OSError:
+        return None
+    for fields in table:
+        if len(fields) >= 3 and os.path.normpath(_MOUNTINFO_ESC.sub(lambda m: chr(int(m.group(1), 8)), fields[1])) \
+                == os.path.normpath(point or "/"):
+            return {"point": point, "spec": _MOUNTINFO_ESC.sub(lambda m: chr(int(m.group(1), 8)), fields[0]),
+                    "type": fields[2]}
+    return None
+
+
+_BY = {"UUID": "by-uuid", "LABEL": "by-label", "PARTUUID": "by-partuuid", "PARTLABEL": "by-partlabel"}
+
+
+def fstab_matches(entry: dict, mount: dict) -> bool:
+    """¿Es `mount` (de mountinfo) lo que esa línea de /etc/fstab monta? El tipo (salvo «auto») y el origen: el
+    dispositivo (también por UUID=, LABEL=…), el fichero de una imagen (loop) o, si no es nada de eso, el mismo texto
+    (un servidor:/ruta de red). Sin poder comprobarlo, no."""
+    if not entry.get("spec"):
+        entry = _fstab_entry(str(entry.get("point") or "")) or {}
+        if not entry.get("spec"):
+            return False
+    want_type = str(entry.get("type") or "auto")
+    got_type = str(mount.get("fstype") or "")
+    if want_type not in ("auto", got_type) and not (want_type == "nfs" and got_type.startswith("nfs")):
+        return False
+    spec, source = str(entry.get("spec") or ""), str(mount.get("source") or "")
+    try:
+        key, _, val = spec.partition("=")
+        if key in _BY and val:
+            return os.path.realpath(f"/dev/disk/{_BY[key]}/{val}") == os.path.realpath(source)
+        if spec.startswith("/dev/"):
+            return os.path.realpath(spec) == os.path.realpath(source)
+        if os.path.isfile(spec):
+            loop = os.path.basename(source)
+            if not loop.startswith("loop"):
+                return False
+            with open(f"/sys/block/{loop}/loop/backing_file", encoding="utf-8", errors="replace") as f:
+                return os.path.realpath(f.read().strip()) == os.path.realpath(spec)
+        return spec == source
+    except OSError:
+        return False
 
 
 def local_fs_ready() -> bool:
@@ -5453,11 +5506,11 @@ def service_places(only: list[str] | None = None) -> bool:
     return doc is not None
 
 
-def _quiet_to_come(paths: list[str]) -> list[str]:
+def _quiet_to_come(paths: list[str]) -> list[dict]:
     try:
-        return mounts_to_come(paths)
+        return fstab_to_come(paths)
     except Exception as _err:  # noqa: BLE001 - sin poder leer /etc/fstab, ninguno se espera
-        vitals.swallowed("selfprotect.mounts_to_come", _err)
+        vitals.swallowed("selfprotect.fstab_to_come", _err)
         return []
 
 
@@ -5484,10 +5537,12 @@ def judge_places(paths: list[str]) -> tuple[list[str], list[str], list[str]]:
             away.append(path)
             continue
         want = ref.get(path)
-        point = config.mount_point(path)
-        if point is not None and point in expected:
+        top = config.top_mount(path, config.mount_table())
+        entry = next((e for e in expected if top is not None and e.get("point") == top["point"]), None)
+        if entry is not None and fstab_matches(entry, top):
+            # lo que /etc/fstab declara para ese punto (su origen y su tipo), no lo primero que se monte ahí
             arrived.append(path)
-            config.arrived(point)
+            config.arrived(top["point"])
             continue
         if isinstance(want, dict) and want.get("dev") is not None and host_dev(path) == want.get("dev"):
             # el sistema lo ve en su sistema de ficheros de este arranque: es la vista de este proceso la que es de
@@ -5532,14 +5587,17 @@ def detach_over(path: str, want: dict, tries: int = 8) -> bool:
     lectura: ese, otra vez de lectura y escritura, como lo dejaba systemd."""
     if not own_mount_ns():
         return False
+
+    def mine() -> bool:
+        return config._same_place(config._fs_id(path), want)
     for _ in range(tries):
-        now = config._fs_id(path)
-        if config._same_fs(now, want):
+        if mine():
             break
-        point = config.mount_point(path)
+        top = config.top_mount(path, config.mount_table())
+        point = top["point"] if top is not None else None
         if point is None or point == "/" or not _umount_detach(point):
             return False
-    if not config._same_fs(config._fs_id(path), want):
+    if not mine():
         return False
     state = config.existing_state_dir()
     if state is not None and os.path.abspath(str(state)) == os.path.abspath(path) and not os.access(path, os.W_OK):
@@ -5583,26 +5641,32 @@ def republish_places() -> None:
 
 def host_covered() -> list[str]:
     """De los directorios recordados que este proceso ve en su sistema de ficheros de este arranque, los que el sistema
-    (PID 1) ve con otro encima: lo de encima sigue ahí (este proceso se lo quitó de delante en su espacio de montajes)."""
+    (PID 1) ve con otro encima (otro sistema de ficheros, u otro directorio del mismo): lo de encima sigue ahí (este
+    proceso se lo quitó de delante en su espacio de montajes)."""
     out = []
     for path, want in config.places_ref().items():
         if not isinstance(want, dict) or want.get("dev") is None:
             continue
-        if not config._same_fs(config._fs_id(path), want):
+        if not config._same_place(config._fs_id(path), want):
             continue
         dev = host_dev(path)
-        if dev is not None and dev != want.get("dev"):
+        src = config.place_src(path, host=True, info=HOST_MOUNTINFO) if want.get("src") else None
+        if (dev is not None and dev != want.get("dev")) or (src is not None and src != want.get("src")):
             out.append(path)
     return out
 
 
 _MOUNTINFO_ESC = re.compile(r"\\([0-7]{3})")
-HOST_MOUNTINFO = "/proc/1/mountinfo"
+HOST_MOUNTINFO = config.HOST_MOUNTINFO
 
 
 def host_dev(path: str) -> int | None:
     """El dispositivo del montaje que cubre `path` tal como lo ve PID 1 (/proc/1/mountinfo): el de ahora en el sistema,
-    aunque el espacio de montajes de este proceso sea de antes. None si no se puede leer."""
+    aunque el espacio de montajes de este proceso sea de antes (el montaje por el que llega PID 1, config.mount_at; si
+    no se sabe, el de punto más largo). None si no se puede leer."""
+    got, _real = config.mount_at(path, host=True, info=HOST_MOUNTINFO)
+    if got is not None:
+        return got["dev"]
     try:
         with open(HOST_MOUNTINFO, encoding="utf-8", errors="replace") as f:
             lines = f.read().splitlines()
@@ -6195,12 +6259,13 @@ def findings(events: list[dict]) -> list[dict]:
                                      path=e.get("path")),
                         "why": tr("nothing legitimate deletes Arx's directories while it runs: look at who did it"),
                         "fp_key": f"self_tamper|state_view|{int(float(e.get('at') or 0)) // 3600}"})
-        elif a == "self_place_covered":   # 0.1.2 · apagado: otro sistema de ficheros montado sobre un directorio de Arx
+        elif a == "self_place_covered":   # 0.1.2 · apagado: algo montado sobre un directorio de Arx
             paths = ", ".join(str(x) for x in (e.get("paths") or []))
             out.append({"sev": "crit", "kind": "self_tamper",
-                        "detail": tr("there is another filesystem mounted over {paths}, where Arx keeps its state: "
-                                     "it was not expected, and Arx neither takes it nor reads or writes in it; it goes "
-                                     "on with its own directory", paths=paths),
+                        "detail": tr("there is something mounted over {paths} (another filesystem, or another "
+                                     "directory of the same one), where Arx keeps its state: it was not expected, and "
+                                     "Arx neither takes it nor reads or writes in it; it goes on with its own "
+                                     "directory", paths=paths),
                         "why": tr("nothing legitimate mounts something over Arx's directories while it runs: look "
                                   "at who mounted it and what is in it"),
                         "fp_key": f"self_tamper|place_covered|{paths}|{int(float(e.get('at') or 0)) // 3600}"})

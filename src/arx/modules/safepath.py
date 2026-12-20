@@ -134,12 +134,12 @@ def _fd_path(dirfd: int, name: str) -> str:
         return name
 
 
-def _may_write(path: str) -> bool:
-    """Lo que se escribe por aquí va relativo a un descriptor de directorio, que la barrera del reposo no ve por ruta:
-    se mira antes (config.rest_check)."""
+def _may_write(path: str, dirfd: int | None = None) -> bool:
+    """Lo que se escribe por aquí va relativo a un descriptor de directorio, que la barrera no ve por ruta: se mira
+    aquí (config.write_check), antes con la ruta y, ya abierto, con el descriptor del directorio."""
     from arx import config
     try:
-        config.rest_check(path)
+        config.write_check(path, dirfd)
     except OSError:
         return False
     return True
@@ -156,6 +156,9 @@ def write_file(path: str, data, mode: int, exclusive: bool = False, owner: tuple
     if hit is None:
         return False
     dfd, name = hit
+    if not _may_write(path, dfd):
+        os.close(dfd)
+        return False
     try:
         # O_NONBLOCK: una FIFO puesta ahí no deja a root esperando para siempre
         flags = os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK | NOFOLLOW | (os.O_EXCL if exclusive else os.O_TRUNC)
@@ -198,6 +201,9 @@ def replace_file(path: str, data, mode: int, owner: tuple[int, int] | None = Non
     if hit is None:
         return "unsafe"
     dfd, name = hit
+    if not _may_write(path, dfd):
+        os.close(dfd)
+        return "error"
     tmp = f".arx-restore-{secrets.token_hex(8)}"  # corto: el nombre original puede llenar los 255 bytes
     try:
         try:
@@ -250,6 +256,9 @@ def replace_link(path: str, target: str, owner: tuple[int, int] | None = None) -
     if hit is None:
         return "unsafe"
     dfd, name = hit
+    if not _may_write(path, dfd):
+        os.close(dfd)
+        return "error"
     tmp = f".arx-restore-{secrets.token_hex(8)}"
     try:
         try:
@@ -290,6 +299,9 @@ def unlink(path: str, expect: tuple[int, int] | None = None) -> bool:
     if hit is None:
         return False
     dfd, name = hit
+    if not _may_write(path, dfd):
+        os.close(dfd)
+        return False
     try:
         if expect is not None:
             st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
@@ -938,6 +950,9 @@ def move_out(path: str, expect: tuple[int, int], dst_dirfd: int, dst_name: str) 
     if hit is None:
         return "fail"
     dfd, name = hit
+    if not _may_write(path, dfd):
+        os.close(dfd)
+        return "fail"
     try:
         st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
         if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != tuple(expect):

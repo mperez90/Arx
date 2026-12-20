@@ -566,6 +566,7 @@ def _restore_one(src: str, meta: dict | None, dest: str) -> bool:
     dfd_dir, name = parent
     tmp = f".{name}.arx-restore-{os.getpid()}"
     try:
+        config.write_check(dest, dfd_dir)   # y el directorio abierto es el de ahora
         sfd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError:
         os.close(dfd_dir)

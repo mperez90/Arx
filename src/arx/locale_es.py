@@ -212,6 +212,23 @@ ES = {
         "Arx se detuvo: {why}",
     "Arx stopped for a system shutdown: {why}":
         "Arx se detuvo por un apagado del sistema: {why}",
+    "Arx stopped at {when} UTC for a system shutdown that did not happen (the shutdown was cancelled); it is running "
+    "again":
+        "Arx se detuvo a las {when} UTC por un apagado del sistema que no ocurrió (se canceló); vuelve a estar en marcha",
+    "Arx stopped at {when} UTC for a system shutdown that did not happen (the shutdown was cancelled), and it is still "
+    "stopped while the system runs":
+        "Arx se detuvo a las {when} UTC por un apagado del sistema que no ocurrió (se canceló), y sigue parado con el "
+        "sistema en marcha",
+    "⚠ {detail} on {host}. If it wasn't you, someone may have used a shutdown to stop it.":
+        "⚠ {detail} en {host}. Si no fuiste tú, alguien puede haber usado un apagado para pararlo.",
+    "say whether a shutdown Arx stopped for did happen (systemd runs it)":
+        "decir si ocurrió el apagado por el que se detuvo Arx (lo ejecuta systemd)",
+    "it said it was shutting down {m} ago, but the server still answers (port {p}/tcp) and Arx has not said it started "
+    "again: a shutdown that did not happen, or Arx did not come back after it. If it wasn't you, someone may have used "
+    "a shutdown to stop it.":
+        "dijo que se apagaba hace {m}, pero el servidor sigue contestando (puerto {p}/tcp) y Arx no ha dicho que haya "
+        "vuelto a arrancar: un apagado que no ocurrió, o Arx no volvió después. Si no fuiste tú, alguien puede haber "
+        "usado un apagado para pararlo.",
     "⚠ Arx stopped on {host}: {why}. If it wasn't you, someone may be trying to blind it.":
         "⚠ Arx se detuvo en {host}: {why}. Si no fuiste tú, alguien puede estar intentando dejarlo ciego.",
     "log and alert outside the host":
@@ -9701,9 +9718,11 @@ ES = {
         "gate de Arx: {path} se borró con el gate en marcha; vuelve a arrancar",
     "{path} was deleted while Arx's gate ran; the gate started again":
         "{path} se borró con el gate de Arx en marcha; el gate volvió a arrancar",
-    "there is another filesystem mounted over {paths}, where Arx keeps its state: it was not expected, and Arx neither takes it nor reads or writes in it; it goes on with its own directory":
-        "hay otro sistema de ficheros montado sobre {paths}, donde Arx guarda su estado: no se esperaba, y Arx no lo "
-        "toma ni lee ni escribe en él; sigue con su propio directorio",
+    "there is something mounted over {paths} (another filesystem, or another directory of the same one), where Arx "
+    "keeps its state: it was not expected, and Arx neither takes it nor reads or writes in it; it goes on with its own "
+    "directory":
+        "hay algo montado sobre {paths} (otro sistema de ficheros, u otro directorio del mismo), donde Arx guarda su "
+        "estado: no se esperaba, y Arx no lo toma ni lee ni escribe en él; sigue con su propio directorio",
     "nothing legitimate mounts something over Arx's directories while it runs: look at who mounted it and what is in it":
         "nada legítimo monta algo sobre los directorios de Arx mientras está en marcha: mira quién lo montó y qué hay "
         "en él",

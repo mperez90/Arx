@@ -954,6 +954,100 @@ def _final_beat(why: str) -> None:
         pass
 
 
+STOP_FOR_SHUTDOWN = "stopped-for-shutdown.json"
+SHUTDOWN_CHECK_S = 600
+
+
+def _stop_mark() -> Path | None:
+    d = config.run_dir()
+    return None if d is None else d / STOP_FOR_SHUTDOWN
+
+
+def _soft_reboots():
+    from arx import sdbus
+    soft = sdbus.manager_property("SoftRebootsCount")
+    return soft if isinstance(soft, int) and not isinstance(soft, bool) else None
+
+
+def _mark_shutdown_stop(why: str) -> None:
+    """ExecStopPost con el sistema parándose: la marca en /run (este arranque y su cuenta de soft-reboots) y la
+    comprobación de dentro de 10 min (shutdown_stop_check), en un temporizador sin dependencias por defecto: ni lo para
+    el apagado ni, si se cancela, arrastra nada al arrancar."""
+    from arx.modules import selfprotect
+    path = _stop_mark()
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        config.write_json(path, {"boot": selfprotect._boot_id(), "soft": _soft_reboots(), "at": time.time(),
+                                 "why": why})
+    except Exception as _err:  # noqa: BLE001 - la parada sigue aunque esto falle
+        from arx.modules import vitals
+        vitals.swallowed("service._mark_shutdown_stop", _err)
+        return
+    _schedule_shutdown_check()
+
+
+def _schedule_shutdown_check(after_s: int = SHUTDOWN_CHECK_S) -> bool:
+    runner = shutil.which("systemd-run")
+    if not runner:
+        return False
+    try:
+        r = runcmd.run([runner, "--system", "--quiet", "--collect", f"--on-active={int(after_s)}s",
+                        "--timer-property=DefaultDependencies=no", "--property=DefaultDependencies=no",
+                        *_default_exec().split(), "service", "shutdown-check"],
+                       capture_output=True, text=True, timeout=10)
+        return r.returncode == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+def shutdown_stop_check(at_start: bool = False, notify_send=None) -> int:
+    """Arx se paró con el sistema parándose (la marca de _mark_shutdown_stop). Si el arranque es el mismo (el mismo
+    boot_id y la misma cuenta de soft-reboots) y el sistema ya no se está parando, ese apagado no ocurrió: crítico, con
+    aviso. Lo mira el guardián al arrancar (`at_start`) y el temporizador de 10 min (Arx aún parado, o vuelto durante
+    el apagado); con el sistema aún parándose, el temporizador se vuelve a poner. 1 si avisó."""
+    import socket
+    from arx import sdbus
+    from arx.modules import response, selfprotect
+    path = _stop_mark()
+    mark = config.read_json(path, {}) if path is not None else None
+    if not isinstance(mark, dict) or not mark:
+        return 0
+    soft = _soft_reboots()
+    if mark.get("boot") != selfprotect._boot_id() or \
+            (isinstance(mark.get("soft"), int) and soft is not None and mark["soft"] != soft):
+        _drop(path)                        # el apagado (o el soft-reboot) ocurrió
+        return 0
+    state = sdbus.manager_property("SystemState")
+    if state not in ("running", "degraded"):
+        if not at_start and state in ("stopping", "starting", "initializing", "maintenance", None):
+            _schedule_shutdown_check()     # aún no se sabe: otra vez dentro de 10 min
+        return 0
+    _drop(path)
+    when = datetime.fromtimestamp(float(mark.get("at") or time.time()), timezone.utc).isoformat(timespec="minutes")
+    active = (sdbus.show("arx.service", ("ActiveState",)) or {}).get("ActiveState")
+    if at_start or active in ("active", "activating", "reloading"):
+        detail = tr("Arx stopped at {when} UTC for a system shutdown that did not happen (the shutdown was cancelled); "
+                    "it is running again", when=when)
+    else:
+        detail = tr("Arx stopped at {when} UTC for a system shutdown that did not happen (the shutdown was cancelled), "
+                    "and it is still stopped while the system runs", when=when)
+    response.record({"kind": "self_stopped", "sev": "crit", "detail": detail, "boot": mark.get("boot")})
+    _notify_and_record("self_stopped", tr("⚠ {detail} on {host}. If it wasn't you, someone may have used a shutdown "
+                                          "to stop it.", detail=detail, host=socket.gethostname()), notify_send)
+    return 1
+
+
+def _drop(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
+        pass
+
+
 def stopped(env=None, notify_send=None) -> int:
     """ExecStopPost: Arx se ha parado. Fuera de su desinstalación o de un apagado, se avisa fuera del host."""
     import socket
@@ -1008,9 +1102,12 @@ def stopped(env=None, notify_send=None) -> int:
     except (OSError, subprocess.TimeoutExpired):
         state = ""
     why = f"{env.get('SERVICE_RESULT', '?')} ({env.get('EXIT_CODE', '?')} {env.get('EXIT_STATUS', '')})".strip()
-    if state == "stopping":  # un apagado (o un reinicio): se anota sin alarma, y el testigo sabe que es un apagado
+    if state == "stopping":  # un apagado (o un reinicio): se anota, y el testigo sabe que es un apagado
+        # «stopping» es también un apagado pedido que aún se puede cancelar: si el sistema sigue en marcha después, se
+        # dice (shutdown_stop_check: al volver el guardián, o a los 10 min si no ha vuelto)
         response.record({"kind": "self_stopped", "sev": "low",
                          "detail": tr("Arx stopped for a system shutdown: {why}", why=why)})
+        _mark_shutdown_stop(why)
         _final_beat("shutdown")
         return 0
     response.record({"kind": "self_stopped", "sev": "crit", "detail": tr("Arx stopped: {why}", why=why)})
@@ -1183,6 +1280,9 @@ def run(action: str, exec_start: str | None = None, enforce: bool = False) -> in
     if action in ("stopped", "down"):
         _rest_if_away()
         return stopped() if action == "stopped" else down()
+    if action == "shutdown-check":
+        shutdown_stop_check()
+        return 0
     if action == "install":
         return install(exec_start, enforce)
     if action == "uninstall":

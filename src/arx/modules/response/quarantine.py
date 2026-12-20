@@ -482,6 +482,7 @@ def _mount_quarantine_dir(point: str) -> int | None:
     if rfd is None:
         return None
     try:
+        config.write_check(os.path.join(point, QUARANTINE_DIR), rfd)
         rst = os.fstat(rfd)
         if rst.st_uid != 0 or (rst.st_mode & 0o022 and not rst.st_mode & stat.S_ISVTX):
             return None
@@ -739,6 +740,10 @@ def _move_without_copy(fd: int, st: os.stat_result, path: str, meta: dict, why: 
         return None
     vdir = os.open(vault._vault_dir(), os.O_RDONLY | os.O_DIRECTORY)
     try:
+        try:
+            config.write_check(str(vault._vault_dir() / name), vdir)   # el directorio abierto, el de ahora
+        except OSError:
+            return None
         how = safepath.move_out(path, expect, vdir, name)
         where = str(vault._vault_dir() / name)
         clone = _ficlone_into(fd, vdir, name) if how == "xdev" else None
