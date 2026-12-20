@@ -642,6 +642,13 @@ class Review(Tree):
         codes = [p["code"] for p in alice["paths"]]
         self.assertEqual(alice["level"], 4)
         self.assertEqual(codes.count("suid_escape"), 1)   # find sí; passwd está hecho para ser set-uid
+        # find no es de los hechos para ser set-uid: escape aunque su paquete lo liste y nada esté sellado aún
+        # (la CI de eee9e493: con el findutils.md5sums del runner, salía «sin comprobar»)
+        from arx.modules import pkgdb
+        with mock.patch.object(pkgdb, "backend", lambda: "dpkg"), \
+                mock.patch.object(users, "_md5sums_of", lambda name: ["/x.md5sums"]), \
+                mock.patch.object(users, "_md5_line", lambda md5file, path: "0" * 32):
+            self.assertIs(users.packaged_setuid("/usr/bin/find", "findutils"), False)
 
     def test_cap_setuid_on_vim_is_critical(self):
         self.write("usr/bin/vim.basic", "", 0o755)

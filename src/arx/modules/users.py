@@ -1675,15 +1675,15 @@ def _judge_claims(path: str, claims: list[tuple[str, str, str]]) -> bool | None:
     firma (pkgseal.manifest_ok is True): root puede escribirlos. True: uno sellado la lista con la huella que tiene el
     fichero (y es de los hechos para ser set-uid); False: ninguno la lista, la huella no cuadra o no es el sellado;
     None: la lista uno que lo sellado aún no juzgó."""
-    if not claims:
-        return False
+    if not claims or os.path.basename(path) not in AUTH_SUID:
+        return False   # nadie la reclama, o no es de los hechos para ser set-uid: nunca se exime
     unknown = False
     for name, want, md5file in claims:
         ok = _sealed_ok(name, md5file)
         if ok is None:
             unknown = True
         elif ok is True:
-            return os.path.basename(path) in AUTH_SUID and _md5_of(path) == want
+            return _md5_of(path) == want
     return None if unknown else False
 
 
