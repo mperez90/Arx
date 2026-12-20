@@ -273,19 +273,78 @@ class WhatTheGateDoesNotTakeIsSaid(_Sealing):
             self.assertTrue(pkgseal._may_write("pkgseal", "0" * 64))
         self.assertEqual(pkgseal._unsaid[1], 0)                           # tomada: de vuelta a 60 s
 
+    def clock(self):
+        now = [1000.0]
+        p = mock.patch.object(accounts, "_untaken_clock", lambda: now[0])
+        p.start()
+        self.addCleanup(p.stop)
+        return now
+
     def test_after_a_while_a_finding_says_so(self):
+        """Sigue negándose pasado el plazo: el alto, con los ficheros."""
+        now = self.clock()
         with self.refused():
             self.assertEqual(accounts.announce_intent("trusttime", "0" * 64), "wait")
             self.assertEqual(accounts.announce_intent("pkgseal", "0" * 64), "wait")
-        now = pkgseal.time.monotonic()
-        self.assertEqual(accounts.untaken_findings(now=now + 60), [])     # un rato, todavía no
-        found = accounts.untaken_findings(now=now + accounts.UNTAKEN_ALARM_S + 1)
+            now[0] += 60
+            self.assertEqual(accounts.untaken_findings(), [])                # un rato, todavía no
+            now[0] += accounts.UNTAKEN_ALARM_S
+            accounts.announce_intent("pkgseal", "0" * 64)                    # su pasada lo vuelve a pedir
+            accounts.announce_intent("trusttime", "0" * 64)
+            found = accounts.untaken_findings()
         self.assertEqual([(f["kind"], f["sev"]) for f in found], [("self_writes_untaken", "high")])
         self.assertIn("pkgseal, trusttime", found[0]["detail"])
         with mock.patch.object(accounts, "_announce_intent", lambda file, sha256: "ok"):
             accounts.announce_intent("pkgseal", "0" * 64)
             accounts.announce_intent("trusttime", "0" * 64)
-        self.assertEqual(accounts.untaken_findings(now=now + accounts.UNTAKEN_ALARM_S + 1), [])
+        self.assertEqual(accounts.untaken_findings(), [])
+
+    def test_a_single_refusal_is_asked_again_before_saying_anything(self):
+        """Revisión T1: el gate no contestó una vez (se reiniciaba) y trusttime.json no se vuelve a pedir hasta la
+        siguiente hora firmada: antes de avisar, el barrido lo pide otra vez; ahora lo toma, se escribe y no hay aviso."""
+        from arx.modules import trusttime
+        trusttime._mem.update(t=None, path=None, logged=None)
+        trusttime._unsaid["data"] = None
+        self.addCleanup(trusttime._mem.update, t=None, path=None, logged=None)
+        self.addCleanup(trusttime._unsaid.__setitem__, "data", None)
+        now = self.clock()
+        with self.as_guardian(), self.guardian(), self.refused(), \
+                mock.patch("arx.modules.response.record", lambda e: None):
+            trusttime.observe(time.time() - 60, "InRelease prueba")
+        self.assertIn("trusttime", accounts._UNTAKEN)
+        now[0] += accounts.UNTAKEN_ALARM_S + 1
+        with self.as_guardian(), self.guardian():                           # el gate ya contesta
+            self.assertEqual(accounts.untaken_findings(), [])
+        self.assertNotIn("trusttime", accounts._UNTAKEN)
+        self.assertTrue((config.state_dir() / "trusttime.json").exists())
+
+    def test_asked_again_and_still_refused_is_said(self):
+        from arx.modules import trusttime
+        trusttime._unsaid["data"] = {"t": 1}
+        self.addCleanup(trusttime._unsaid.__setitem__, "data", None)
+        now = self.clock()
+        with self.guardian(), self.refused():
+            accounts.announce_intent("trusttime", "0" * 64)
+            now[0] += accounts.UNTAKEN_ALARM_S + 1
+            found = accounts.untaken_findings()                              # lo vuelve a pedir: sigue sin tomarla
+        self.assertEqual([f["kind"] for f in found], ["self_writes_untaken"])
+
+    def test_nothing_left_to_write_is_forgotten(self):
+        now = self.clock()
+        with self.refused():
+            accounts.announce_intent("maintainers", "0" * 64)
+        now[0] += accounts.UNTAKEN_ALARM_S + 1
+        self.assertEqual(accounts.untaken_findings(), [])                    # ni copia pendiente ni aviso
+        self.assertNotIn("maintainers", accounts._UNTAKEN)
+
+    def test_the_sweep_says_it(self):
+        """El aviso llega al barrido del guardián (keep_dropin), no solo a quien lo pregunte."""
+        said = {"kind": "self_writes_untaken", "sev": "high", "detail": "x"}
+        with mock.patch.object(accounts, "untaken_findings", lambda now=None: [said]), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None), \
+                mock.patch.object(selfprotect, "self_identity_findings", lambda env=None: []), \
+                mock.patch.object(selfprotect, "_keep_dropin", lambda cfg: []):
+            self.assertIn(said, selfprotect.keep_dropin({}))
 
 
 class SomeoneElseIsStillCritical(_Sealing):

@@ -1534,27 +1534,56 @@ def announce(file: str, targets=None, sha256=None) -> dict | None:
 
 
 UNTAKEN_ALARM_S = 900.0   # revisión S2: tanto tiempo sin que el gate tome lo que el guardián tiene que escribir, se dice
-_UNTAKEN: dict = {}       # fichero → desde cuándo (monotónico) el gate no toma su huella
+_UNTAKEN: dict = {}       # fichero → {"since": la primera negativa, "last": la última} (monotónico)
+
+
+def _untaken_clock() -> float:
+    return time.monotonic()
 
 
 def announce_intent(file: str, sha256: str) -> str:
-    """Ver _announce_intent. Y apunta desde cuándo el gate no toma lo de ese fichero (untaken_findings)."""
+    """Ver _announce_intent. Y apunta desde cuándo el gate no toma lo de ese fichero, y la última vez que se negó
+    (untaken_findings)."""
     said = _announce_intent(file, sha256)
     if said == "wait":
-        _UNTAKEN.setdefault(file, time.monotonic())
+        now = _untaken_clock()
+        _UNTAKEN.setdefault(file, {"since": now, "last": now})["last"] = now
     else:
         _UNTAKEN.pop(file, None)
     return said
 
 
+def _retry_untaken(file: str) -> None:
+    """Revisión T1: trusttime.json y maintainers.pinned se reintentan de tarde en tarde (la siguiente hora firmada, la
+    siguiente consulta): antes de avisar, el barrido lo vuelve a pedir. Si ya no hay nada pendiente, se olvida.
+    pkgseal.json y sus llaves los reintenta su propia pasada (al minuto, y cada vez más tarde)."""
+    try:
+        if file == "trusttime":
+            from arx.modules import trusttime
+            left = trusttime.retry_pending()
+        elif file == "maintainers":
+            from arx import relsig
+            left = relsig.retry_pending()
+        else:
+            return
+    except Exception:  # noqa: BLE001 - reintentar nunca rompe el barrido
+        return
+    if left is None:
+        _UNTAKEN.pop(file, None)
+
+
 def untaken_findings(now: float | None = None) -> list[dict]:
     """En cada barrido del guardián: lo que el gate lleva UNTAKEN_ALARM_S sin tomar (lo que solo escribe el guardián
-    se queda sin escribir mientras tanto). Alto: o el gate no reconoce al guardián, o no le contesta."""
-    now = time.monotonic() if now is None else now
-    late = sorted(f for f, since in _UNTAKEN.items() if now - since >= UNTAKEN_ALARM_S)
+    se queda sin escribir mientras tanto). Alto: o el gate no reconoce al guardián, o no le contesta. Solo si la
+    última petición, hecha pasado ese plazo, también se negó (T1): lo que no se ha vuelto a pedir, se pide antes."""
+    now = _untaken_clock() if now is None else now
+    for f in [f for f, st in list(_UNTAKEN.items())
+              if now - st["since"] >= UNTAKEN_ALARM_S and st["last"] - st["since"] < UNTAKEN_ALARM_S]:
+        _retry_untaken(f)
+    late = sorted(f for f, st in _UNTAKEN.items() if st["last"] - st["since"] >= UNTAKEN_ALARM_S)
     if not late:
         return []
-    mins = int((now - min(_UNTAKEN[f] for f in late)) // 60)
+    mins = int((now - min(_UNTAKEN[f]["since"] for f in late)) // 60)
     return [{"sev": "high", "kind": "self_writes_untaken", "item": "|".join(late),
              "detail": tr("Arx's gate has not taken what the guard has to write for {m} min ({files}): Arx keeps it "
                           "unwritten and asks again later", m=mins, files=", ".join(late)),

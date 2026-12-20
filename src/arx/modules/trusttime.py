@@ -114,6 +114,15 @@ def _announce() -> None:
 _unsaid: dict = {"data": None}
 
 
+def retry_pending() -> bool | None:
+    """Lo que el gate no tomó la vez anterior, otra vez (revisión T1: el barrido lo pide antes de avisar). None si no
+    queda nada pendiente; si no, si se escribió."""
+    pending = _unsaid["data"]
+    if pending is None or not config.in_service():
+        return None
+    return _write(pending)
+
+
 def _write(data: dict) -> bool:
     """El fichero, solo si el gate tomó antes la huella de lo que se va a escribir (o no hay gate que mande); si no, queda
     pendiente (la marca sigue en memoria) y se vuelve a intentar en la observación siguiente."""

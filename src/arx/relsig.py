@@ -147,6 +147,16 @@ def _record_pin(kind: str, text: str, detail: str, sev: str = "info", sig: str |
 _unsaid_copy: dict = {"text": None, "prev": None}
 
 
+def retry_pending() -> bool | None:
+    """La copia que el gate no tomó la vez anterior, otra vez (revisión T1: el barrido la pide antes de avisar). None si
+    no queda nada pendiente; si no, si se escribió."""
+    text = _unsaid_copy["text"]
+    if text is None:
+        return None
+    _write_copy(text)
+    return _unsaid_copy["text"] is None
+
+
 def _write_copy(text: str) -> None:
     """La copia fijada (maintainers.pinned) la escribe el guardián, y se lo dice al gate: un cambio en un fichero vigilado
     que no hace el guardián es un aviso crítico. Otra orden de arx se queda con el registro y su memoria."""
