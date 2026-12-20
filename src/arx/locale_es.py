@@ -6605,6 +6605,12 @@ ES = {
         "{file} no es solo de root: Arx no toma de él ni el proxy ni el idioma",
     "sudo chown root:root {file} && sudo chmod go-w {file}":
         "sudo chown root:root {file} && sudo chmod go-w {file}",
+    "others than root can write Arx's interpreter or package ({who}): nothing installed (leave them to root only: chown root, chmod go-w)":
+        'otros además de root pueden escribir el intérprete o el paquete de Arx ({who}): no se instala nada (déjalos solo para root: chown root, chmod go-w)',
+    "others than root can write Arx's interpreter or package ({who}): they would be root through Arx's service and arx remote":
+        'otros además de root pueden escribir el intérprete o el paquete de Arx ({who}): serían root a través del servicio de Arx y de arx remote',
+    "leave Arx's interpreter and package (and the folders above them) to root only: chown root, chmod go-w":
+        'deja el intérprete y el paquete de Arx (y las carpetas de encima) solo para root: chown root, chmod go-w',
     "others than root can write in /usr/local ({who}): the package manager runs with the system folders only":
         "en /usr/local puede escribir alguien que no es root ({who}): el gestor de paquetes corre solo con las carpetas del sistema",
     "leave /usr/local, /usr/local/bin and /usr/local/sbin to root only (chown root, chmod go-w)":

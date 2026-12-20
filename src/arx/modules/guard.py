@@ -1480,7 +1480,8 @@ def _vulns_tick() -> list[dict]:
                     argv = [*base, "vulns", "update"]
                     launch, _scope = maintenance._scope_launch(argv, "/", None) if maintenance._in_arx_service() \
                         else (argv, None)
-                    runcmd.run(launch, env=maintenance._launcher_env(), capture_output=True, timeout=3600)
+                    # Q1 (rev-sudopath3): desde /, como el servicio; nunca el directorio de quien lanzó el guardián
+                    runcmd.run(launch, env=maintenance._launcher_env(), capture_output=True, timeout=3600, cwd="/")
                 except Exception as _err:  # noqa: BLE001 - mañana otra vez
                     vitals.swallowed("guard._vulns_tick.go", _err)
                     pass

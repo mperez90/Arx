@@ -221,7 +221,7 @@ class NoPathFromTheProcessPath(unittest.TestCase):
             f.write('[Manager]\nDefaultEnvironment="no_proxy=localhost,127.0.0.1" OTRA=x\n')
         with mock.patch.object(runcmd, "ENVIRONMENT_FILE", envf), mock.patch.object(runcmd, "LOCALE_FILES", (locf,)), \
                 mock.patch.object(runcmd, "SYSTEMD_CONF", (sysd,)), \
-                mock.patch.object(runcmd, "_trusted", lambda path: True), \
+                mock.patch.object(runcmd, "_root_owned", lambda st: True), \
                 mock.patch.object(runcmd, "usr_local_writers", lambda: []), \
                 mock.patch.dict(os.environ, {"http_proxy": "http://del-proceso:1", "LANG": "fr_FR.UTF-8"}):
             admin, query = runcmd.admin_env(NEEDRESTART_MODE="a"), runcmd.query_env()
@@ -256,9 +256,9 @@ class SystemEnvironmentOnlyFromRoot(unittest.TestCase):
 
     def test_a_file_not_only_roots_gives_nothing_and_doctor_names_it(self):
         st = os.stat(self.envf)
-        root_like = lambda path: os.stat(path).st_uid == st.st_uid and not os.stat(path).st_mode & 0o022   # noqa: E731
+        root_like = lambda s_: s_.st_uid == st.st_uid   # noqa: E731 - quien corre la prueba hace de root
         with mock.patch.object(runcmd, "ENVIRONMENT_FILE", self.envf), mock.patch.object(runcmd, "LOCALE_FILES", ()), \
-                mock.patch.object(runcmd, "SYSTEMD_CONF", ()), mock.patch.object(runcmd, "_trusted", root_like):
+                mock.patch.object(runcmd, "SYSTEMD_CONF", ()), mock.patch.object(runcmd, "_root_owned", root_like):
             os.chmod(self.envf, 0o644)
             self.assertEqual(runcmd.system_proxy(), {"http_proxy": "http://proxy.lan:3128"})
             self.assertEqual(runcmd.untrusted_env_files(), [])
@@ -298,8 +298,8 @@ class SystemEnvironmentOnlyFromRoot(unittest.TestCase):
         import sys as _sys
         from arx.modules import remote, service
         with mock.patch.object(runcmd, "tool", lambda name: None), mock.patch.object(_sys, "argv", ["/usr/local/bin/arx"]):
-            self.assertEqual(service.arx_command(), [_sys.executable, "-m", "arx.cli"])
-            self.assertEqual(remote._arx_path(), f"{_sys.executable} -m arx.cli")
+            self.assertEqual(service.arx_command(), [_sys.executable, "-I", "-m", "arx.cli"])
+            self.assertEqual(remote._arx_path(), f"{_sys.executable} -I -m arx.cli")
         with mock.patch.object(runcmd, "tool", lambda name: f"/usr/bin/{name}"), \
                 mock.patch.object(_sys, "argv", ["/usr/bin/arx"]):
             self.assertEqual(service.arx_command(), ["/usr/bin/arx"])
@@ -316,14 +316,172 @@ class SystemEnvironmentOnlyFromRoot(unittest.TestCase):
                 mock.patch.object(vulns, "settings", lambda cfg=None: {"enabled": True}), \
                 mock.patch.object(vulns, "due", lambda: True), mock.patch.object(sensors, "_is_root", lambda: True), \
                 mock.patch.object(maintenance, "_in_arx_service", lambda: False), \
-                mock.patch.object(guard.runcmd, "run", lambda argv, **kw: launched.append(argv) or Done()), \
+                mock.patch.object(guard.runcmd, "run", lambda argv, **kw: launched.append((argv, kw)) or Done()), \
                 mock.patch.object(guard.config, "load_config", lambda: {}):
             guard._vulns_tick()
             for _ in range(50):
                 if launched:
                     break
                 time.sleep(0.05)
-        self.assertEqual(launched[0], [_sys.executable, "-m", "arx.cli", "vulns", "update"])
+        self.assertEqual(launched[0][0], [_sys.executable, "-I", "-m", "arx.cli", "vulns", "update"])
+        self.assertEqual(launched[0][1].get("cwd"), "/")   # Q1: nunca el directorio de quien lanzó el guardián
+
+
+class Sudopath3(unittest.TestCase):
+    """rev-sudopath3: Q1 (python -m sin -I cargaba arx del directorio actual), Q2 (un grupo con escritura que no lista a
+    nadie no cuenta solo si se sabe quién está), B1 (el intérprete y el paquete de Arx con pip), B2 (sin seguir enlaces y
+    sobre el mismo descriptor) y B3 (lo de dentro de /usr/local/{s,}bin)."""
+    MARK = "CODIGO-DEL-DIRECTORIO-ACTUAL"
+
+    def setUp(self):
+        import shutil
+        import tempfile
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def write(self, name, text, mode=0o644):
+        path = os.path.join(self.d, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        os.chmod(path, mode)
+        return path
+
+    # ── Q1 ──
+    def test_the_module_never_comes_from_the_current_directory(self):
+        from arx.modules import remote, service
+        self.write("arx/__init__.py", "")
+        self.write("arx/cli.py", f"print({self.MARK!r})\n")
+        with mock.patch.object(runcmd, "tool", lambda name: None), mock.patch.object(service.sys, "argv", ["arx"]):
+            argv = service.arx_command()
+            text = remote.sudoers_text(remote._arx_path(), {"devices": {"abcd1234": {}}})
+        self.assertEqual(argv[1:3], ["-I", "-m"])
+        self.assertIn(f"{sys.executable} -I -m arx.cli remote serve --device abcd1234", text)
+        r = subprocess.run([*argv, "remote", "serve", "--device", "abcd1234"], cwd=self.d, capture_output=True,
+                           text=True, timeout=60, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+        self.assertNotIn(self.MARK, r.stdout + r.stderr)
+
+    # ── Q2 ──
+    def files(self, nss="group: files\n", group="staff:x:50:\n", gshadow="staff:!::\n", pam=""):
+        paths = {}
+        for const, text in (("NSSWITCH", nss), ("GROUP_FILE", group), ("GSHADOW_FILE", gshadow),
+                            ("PAM_GROUP_CONF", pam)):
+            paths[const] = self.write(const.lower(), text) if text is not None else os.path.join(self.d, "nope")
+        return [mock.patch.object(runcmd, k, v) for k, v in paths.items()]
+
+    def complete(self, name="staff", **kw):
+        ps = self.files(**kw)
+        for p in ps:
+            p.start()
+        try:
+            return runcmd._group_list_complete(name)
+        finally:
+            for p in ps:
+                p.stop()
+
+    def test_an_empty_group_counts_only_if_the_list_is_complete(self):
+        self.assertTrue(self.complete())
+        self.assertTrue(self.complete(nss="group: files systemd [SUCCESS=merge]\n"))
+        self.assertTrue(self.complete(nss=None))                               # sin nsswitch.conf: los ficheros
+        self.assertFalse(self.complete(nss="group: files sss\n"))             # sssd o LDAP no enumeran
+        self.assertFalse(self.complete(nss="group: compat\n", group="staff:x:50:\n+:::\n"))   # compat con NIS
+        self.assertFalse(self.complete(group="other:x:51:\n"))               # no está en /etc/group
+        self.assertFalse(self.complete(gshadow="staff:$6$sal$hash::\n"))     # newgrp con contraseña
+        self.assertFalse(self.complete(gshadow=None, group="staff:$6$x:50:\n"))   # sin gshadow, la de /etc/group
+        self.assertFalse(self.complete(pam="sshd;*;*;Al0000-2400;staff,audio\n"))   # pam_group lo da
+        self.assertTrue(self.complete(pam="# sshd;*;*;Al0000-2400;staff\n"))
+        path = self.write("gshadow_locked", "staff:!::\n", mode=0o000)
+        if os.geteuid() != 0:
+            with mock.patch.object(runcmd, "GSHADOW_FILE", path):
+                self.assertFalse(runcmd._group_list_complete("staff"))       # no se puede leer: no se sabe
+
+    def test_a_group_writable_usr_local_with_unlisted_members_is_not_roots_only(self):
+        import types
+        st = os.stat_result((0o42775, 0, 0, 0, 0, 50, 0, 0, 0, 0))   # root:gid 50, rwxrwsr-x
+        real_stat = os.stat
+
+        def fake_stat(path, *a, **k):
+            return st if path in runcmd.USR_LOCAL else real_stat(path, *a, **k)
+        grp_ = types.SimpleNamespace(getgrgid=lambda gid: types.SimpleNamespace(gr_name="staff", gr_mem=[]))
+        pwd_ = types.SimpleNamespace(getpwall=lambda: [])
+        with mock.patch.object(runcmd.os, "stat", fake_stat), mock.patch.dict(sys.modules, {"grp": grp_, "pwd": pwd_}), \
+                mock.patch.object(runcmd, "USR_LOCAL", runcmd.USR_LOCAL[:1]):
+            with mock.patch.object(runcmd, "_group_list_complete", lambda name: False):
+                self.assertEqual(runcmd.usr_local_writers(), ["/usr/local: g+w staff (?)"])
+                self.assertEqual(runcmd.admin_env()["PATH"], runcmd.SYSTEM_PATH)
+            with mock.patch.object(runcmd, "_group_list_complete", lambda name: True):
+                self.assertEqual(runcmd.usr_local_writers(), [])               # el staff vacío de Debian, con NSS local
+
+    # ── B2 ──
+    def test_the_system_files_are_not_followed_and_checked_on_what_is_read(self):
+        me = os.stat(self.d).st_uid
+        real = self.write("real-environment", 'http_proxy="http://proxy.lan:3128"\n')
+        link = os.path.join(self.d, "environment")
+        os.symlink(real, link)
+        with mock.patch.object(runcmd, "_root_owned", lambda st: st.st_uid == me), \
+                mock.patch.object(runcmd, "LOCALE_FILES", ()), mock.patch.object(runcmd, "SYSTEMD_CONF", ()):
+            with mock.patch.object(runcmd, "ENVIRONMENT_FILE", real):
+                self.assertEqual(runcmd.system_proxy(), {"http_proxy": "http://proxy.lan:3128"})
+            with mock.patch.object(runcmd, "ENVIRONMENT_FILE", link):
+                self.assertEqual(runcmd.system_proxy(), {})                    # un enlace no se sigue
+                self.assertEqual(runcmd.untrusted_env_files(), [link])         # y doctor lo dice
+            opened = []
+            real_fstat = os.fstat
+
+            def fstat(fd):
+                opened.append(fd)
+                return real_fstat(fd)
+            with mock.patch.object(runcmd, "ENVIRONMENT_FILE", real), mock.patch.object(runcmd.os, "fstat", fstat):
+                runcmd.system_proxy()
+            self.assertTrue(opened)                                            # se mira el descriptor que se lee
+
+    # ── B3 ──
+    def test_what_is_inside_usr_local_bin_counts_too(self):
+        dirs = [os.path.join(self.d, n) for n in ("local", "local/sbin", "local/bin")]
+        for d in dirs:
+            os.makedirs(d, exist_ok=True)
+        loose = self.write("local/bin/tool", "#!/bin/sh\n", mode=0o777)
+        mine = os.path.join(self.d, "home", "ana")
+        os.makedirs(mine)
+        os.chmod(mine, 0o777)
+        theirs = self.write("home/ana/x", "#!/bin/sh\n", mode=0o755)
+        os.symlink(theirs, os.path.join(dirs[2], "x"))
+        os.symlink("/bin/sh", os.path.join(dirs[1], "sh"))                    # al sistema: de root
+        me = os.stat(self.d).st_uid
+        real_mw = runcmd.mode_writers
+
+        def as_root(path, st):   # quien corre la prueba hace de root: solo cuentan los permisos
+            return real_mw(path, os.stat_result((st.st_mode, 0, 0, 0, 0 if st.st_uid == me else st.st_uid,
+                                                 st.st_gid, 0, 0, 0, 0)))
+        with mock.patch.object(runcmd, "USR_LOCAL", tuple(dirs)), mock.patch.object(runcmd, "mode_writers", as_root):
+            got = runcmd.usr_local_writers()
+        self.assertIn(f"{loose}: o+w", got)
+        self.assertIn(f"{dirs[2]}/x → ({os.path.realpath(mine)}): o+w", got)
+        self.assertFalse([g for g in got if "/sh" in g])
+
+    # ── B1 ──
+    def test_arxs_interpreter_and_package_only_roots_with_pip(self):
+        from arx.modules import service
+        pkg = os.path.join(self.d, "site-packages", "arx")
+        self.write("site-packages/arx/__init__.py", "")
+        self.write("site-packages/arx/cli.py", "", mode=0o666)
+        argv = [sys.executable, "-I", "-m", "arx.cli"]
+        got = service.install_writers(argv, pkg)
+        self.assertIn(f"{pkg}/cli.py: o+w", got)
+        self.assertEqual(service.install_writers(["/usr/bin/arx"], pkg), [])          # el paquete de la distro
+        self.assertEqual(service.install_writers([sys.executable, "-I", "-S", "/usr/lib/arx/arx.pyz"], pkg), [])
+
+    def test_remote_init_refuses_and_doctor_says_it(self):
+        import pwd
+
+        from arx.modules import remote, service
+        calls = []
+        with mock.patch.object(service, "install_writers", lambda: ["/usr/local/lib/python3/dist-packages: g+w staff (ana)"]), \
+                mock.patch.object(pwd, "getpwnam", side_effect=KeyError(remote.ACCOUNT)):
+            ok, lines = remote.init({}, run=lambda *a, **k: calls.append(a))
+        self.assertFalse(ok)
+        self.assertEqual(calls, [])                                            # ni la cuenta
+        self.assertIn("no se instala nada", lines[-1])
 
 
 class TheGateStillRunsNothing(unittest.TestCase):
@@ -499,9 +657,10 @@ class EveryLaunchHasADeadline(unittest.TestCase):
     def test_remote_init_when_useradd_does_not_answer(self):
         import pwd
 
-        from arx.modules import remote
+        from arx.modules import remote, service
         _isolate(self)
-        with mock.patch.object(pwd, "getpwnam", side_effect=KeyError(remote.ACCOUNT)):
+        with mock.patch.object(pwd, "getpwnam", side_effect=KeyError(remote.ACCOUNT)), \
+                mock.patch.object(service, "install_writers", lambda: []):
             ok, lines = remote.init({}, run=self.hung)
         self.assertFalse(ok)
         self.assertEqual(self.calls[0][1], 60)

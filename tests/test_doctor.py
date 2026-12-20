@@ -62,6 +62,7 @@ class Host(unittest.TestCase):
         self.outside: list = []
         self.untrusted: list = []
         self.writers: list = []
+        self.mine: list = []     # B1 (rev-sudopath3): quién puede escribir el intérprete o el paquete de Arx (pip)
         self.answers = {  # argv (como texto) → (código, salida); lo que no está contesta «no existe»
             "systemctl show arx -p ActiveState -p SubState -p NRestarts -p ActiveEnterTimestampMonotonic":
                 (0, "ActiveState=active\nSubState=running\nNRestarts=0\nActiveEnterTimestampMonotonic=90000000000\n"),
@@ -148,6 +149,8 @@ class Host(unittest.TestCase):
                 # ni sus ficheros de entorno ni quién escribe en su /usr/local (en macOS, el usuario: Homebrew)
                 (runcmd, "untrusted_env_files", lambda: list(self.untrusted)),
                 (runcmd, "usr_local_writers", lambda: list(self.writers)),
+                # ni quién puede escribir el árbol del que corren las pruebas (no es de root)
+                (service, "install_writers", lambda: list(self.mine)),
                 (dnsearly, "store", lambda force=False: self.dns)]:
             p = mock.patch.object(obj, name, value)
             p.start()
@@ -1030,6 +1033,14 @@ class SystemEnvironmentTests(Host):
         self.assertEqual(host["status"], "warn")
         self.assertIn("/etc/environment is not only root's", host["detail"])
         self.assertIn("others than root can write in /usr/local (/usr/local/bin: g+w staff (ana))", host["detail"])
+
+    def test_arx_from_pip_writable_by_others_is_said(self):
+        """B1 (rev-sudopath3): con pip, el intérprete o el paquete de Arx que puede escribir otro serían root."""
+        self.mine[:] = ["/usr/local/lib/python3.12/dist-packages: g+w staff (ana)"]
+        host = self.check("host")
+        self.assertEqual(host["status"], "warn")
+        self.assertIn("others than root can write Arx's interpreter or package (/usr/local/lib/python3.12/dist-packages: "
+                      "g+w staff (ana))", host["detail"])
 
     def test_arx_from_pip_is_in_the_list_with_what_arx_does_instead(self):
         effects = self.doc._tool_effects()

@@ -815,6 +815,14 @@ def check_host(c: dict) -> dict:
         parts.append(tr("{file} is not only root's: Arx does not take the proxy nor the language from it", file=path))
         statuses.append(WARN)
         fixes.append(tr("sudo chown root:root {file} && sudo chmod go-w {file}", file=path))
+    from arx.modules import service
+    mine = service.install_writers()
+    if mine:      # B1 (rev-sudopath3): con pip, el intérprete o el paquete de Arx que puede escribir otro
+        parts.append(tr("others than root can write Arx's interpreter or package ({who}): they would be root through "
+                        "Arx's service and arx remote", who="; ".join(mine[:3])))
+        statuses.append(WARN)
+        fixes.append(tr("leave Arx's interpreter and package (and the folders above them) to root only: chown root, "
+                        "chmod go-w"))
     writers = runcmd.usr_local_writers()
     if writers:   # el gestor de paquetes, sin /usr/local en su PATH
         parts.append(tr("others than root can write in /usr/local ({who}): the package manager runs with the system "

@@ -872,9 +872,14 @@ def _write_root_file(path: str, text: str, mode: int) -> None:
 def init(cfg: dict, run=runcmd.run) -> tuple[bool, list[str]]:
     """Crea la cuenta, su sudoers, su bloque de sshd y el código de 6 dígitos si no hay. Idempotente."""
     from arx import totp
-    from arx.modules import baseline, proposals, response
+    from arx.modules import baseline, proposals, response, service
     out: list[str] = []
     arx_path = _arx_path()
+    # B1 (rev-sudopath3): la regla de sudo nombra el intérprete y el módulo de Arx; si otro puede escribirlos, sería root
+    writers = service.install_writers()
+    if writers:
+        return False, out + [tr("others than root can write Arx's interpreter or package ({who}): nothing installed "
+                                "(leave them to root only: chown root, chmod go-w)", who="; ".join(writers[:3]))]
     # 1) la cuenta: sin contraseña válida («*», ni siquiera bloqueada con «!», para que sshd acepte su llave)
     try:
         import pwd
