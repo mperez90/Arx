@@ -667,11 +667,11 @@ below6() { vsh "test \$(stat -c %Y /mnt/arxlab-real6/gate_state.json) -ge $T6" &
 check "E6: y siguen en su directorio: el gate que arranca escribe debajo, y en lo de encima nada de Arx" below6
 no_wait6() { ! vsh "journalctl --since @$T6 -u arx -u arx-gate --no-pager | grep -q 'is not the directory of this boot'"; }
 check "E6: sin quedarse esperando ni en reposo" no_wait6
-root6() { local g; g=$(gate_pid); vsh "nsenter -t $g -m findmnt -n -o FSROOT,FSTYPE,OPTIONS --mountpoint /var/lib/arx | tail -1"; }
+root6() { local g; g=$(gate_pid); vsh "nsenter -t $g -m findmnt -n -r -o FSROOT,FSTYPE,OPTIONS --mountpoint /var/lib/arx | tail -1"; }
 gate_root6() { local r; r=$(root6); case "$r" in "/ ext4 rw"*) return 0;; *) echo "    gate: $r"; return 1;; esac; }
 check "E6: en el espacio de montajes del gate, /var/lib/arx es la raíz de su montaje (el suyo, de escritura)" gate_root6
 acct protect lock >/dev/null 2>&1 || true
-vsh "umount /var/lib/arx; umount /mnt/arxlab-real6"
+vsh "umount /var/lib/arx; umount -l /mnt/arxlab-real6"
 
 # E7: otro sistema de ficheros encima de /etc/arx con una configuración falsa (la protección, quitada), con el gate en
 # marcha, y con el guardián y el gate que vuelven a arrancar con él encima: no se toma. Lo avisan en crítico, y con la
@@ -720,7 +720,7 @@ sleep 30
 kept9() { [ "$(gate_pid)" = "$G9" ] && nothing_on_top9; }
 check "E9: el gate no vuelve a arrancar por ello (pid $G9) y en lo de encima no escribe nada" kept9
 # en el espacio de montajes del gate: arriba, la raíz del sistema de ficheros de /var/lib/arx, de lectura y escritura
-root9() { local g; g=$(gate_pid); vsh "nsenter -t $g -m findmnt -n -o FSROOT,OPTIONS --mountpoint /var/lib/arx | tail -1"; }
+root9() { local g; g=$(gate_pid); vsh "nsenter -t $g -m findmnt -n -r -o FSROOT,OPTIONS --mountpoint /var/lib/arx | tail -1"; }
 gate_root9() { local r; r=$(root9); case "$r" in "/ rw"*) return 0;; *) echo "    gate: $r"; return 1;; esac; }
 check "E9: en el gate, /var/lib/arx sigue siendo la raíz de su montaje (el de ReadWritePaths), de escritura" gate_root9
 T9=$(vsh "date +%s")
@@ -738,7 +738,7 @@ check "E9: y en su espacio de montajes, /var/lib/arx es otra vez la raíz de su 
 no_wait9() { ! vsh "journalctl --since @$T9 -u arx -u arx-gate --no-pager | grep -q 'is not the directory of this boot'"; }
 check "E9: sin quedarse esperando ni en reposo" no_wait9
 acct protect lock >/dev/null 2>&1 || true
-vsh "umount /var/lib/arx; rm -rf /mnt/arxlab-real9/.arxlab-falso9"
+vsh "umount /var/lib/arx; rm -rf /mnt/arxlab-real9/.arxlab-falso9; umount -l /mnt/arxlab-real9"
 
 # E10: otro directorio del mismo disco montado sobre /etc/arx con una configuración falsa (la protección, quitada), con
 # Arx en marcha y al volver a arrancar: no se toma. Con la ventana ya cerrada, la protección sigue puesta
@@ -759,7 +759,7 @@ COVERED10="there is something mounted over /etc/arx"
 said10() { [ "$(vsh "grep '$COVERED10' /var/lib/arx/incidents.jsonl | grep '\"sev\": *\"crit\"' | wc -l")" -gt 0 ] && \
            vsh "find /var/lib/arx/incidents.jsonl -newermt @$T10 | grep -q ."; }
 check "E10: otro directorio del mismo disco sobre /etc/arx: lo avisa en crítico" within 150 said10
-etc10() { local g; g=$(gate_pid); ! vsh "nsenter -t $g -m findmnt -n -o FSROOT --target /etc/arx | grep -q arxlab-falso10"; }
+etc10() { local g; g=$(gate_pid); ! vsh "nsenter -t $g -m findmnt -n -r -o FSROOT --target /etc/arx | grep -q arxlab-falso10"; }
 check "E10: en el espacio de montajes del gate, /etc/arx es el suyo" etc10
 left10=$(( 200 - ($(vsh "date +%s") - T10) )); [ "$left10" -gt 0 ] && sleep "$left10"   # la ventana, ya cerrada
 P10b=$(guard_pid)
@@ -786,7 +786,7 @@ sleep 30
 mine11() { v systemctl is-active -q arx arx-gate && [ "$(gate_pid)" = "$G11" ] && \
            vsh "test \$(stat -c %Y /mnt/arxlab-real11/gate_state.json) -ge $T11"; }
 check "E11: y lo suyo sigue llegando a su directorio (el mismo gate, pid $G11)" within 120 mine11
-vsh "rm -rf /mnt/arxlab-real11/.arxlab-falso11; umount /mnt/arxlab-real11"
+vsh "rm -rf /mnt/arxlab-real11/.arxlab-falso11; umount -l /mnt/arxlab-real11"
 
 # E12: un apagado pedido y cancelado (systemctl start poweroff.target, con una unidad que tarda en pararse y lo sujeta;
 # systemctl cancel a los 10 s): arx.service se para con el sistema parándose, y vuelve en el mismo arranque. Lo dice en

@@ -166,6 +166,23 @@ class AnotherDirectoryOfTheSameDiskOverIt(tt._Places):
                 mock.patch.object(selfprotect, "host_dev", lambda path: config.places_ref()[self.s]["dev"]):
             self.assertEqual(selfprotect.host_covered(), [])
 
+    def test_the_same_disk_for_the_system_too_is_over_it_not_an_old_view(self):
+        before = dict(config.places_ref()[self.s])
+        self.bind()
+        dev = before["dev"]
+        with mock.patch.object(selfprotect, "host_dev", lambda path: dev), \
+                mock.patch.object(config, "place_src", lambda path, host=False, info=None: self.s + ".falso"), \
+                self.detach(ok=True):
+            self.assertEqual(config.places_away(), [])                     # quitado de delante, no «de antes»
+        self.assertEqual(config.places_stale(), [])
+        self.assertEqual(config.take_covered(), [self.s])
+        with mock.patch.object(selfprotect, "host_dev", lambda path: dev), \
+                mock.patch.object(config, "place_src", lambda path, host=False, info=None: self.s):
+            self.assertTrue(selfprotect.host_sees_own(self.s, before))      # el sistema lo ve como era
+        with mock.patch.object(selfprotect, "host_dev", lambda path: dev), \
+                mock.patch.object(config, "place_src", lambda path, host=False, info=None: self.s + ".falso"):
+            self.assertFalse(selfprotect.host_sees_own(self.s, before))
+
     def test_detach_goes_on_until_it_is_its_own_directory(self):
         want = dict(config.places_ref()[self.s])
         stack = [self.s + ".falso2", self.s + ".falso1"]

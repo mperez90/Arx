@@ -5544,9 +5544,10 @@ def judge_places(paths: list[str]) -> tuple[list[str], list[str], list[str]]:
             arrived.append(path)
             config.arrived(top["point"])
             continue
-        if isinstance(want, dict) and want.get("dev") is not None and host_dev(path) == want.get("dev"):
-            # el sistema lo ve en su sistema de ficheros de este arranque: es la vista de este proceso la que es de
-            # antes (arrancó con el directorio desmontado; su espacio de montajes no ve el montaje que volvió)
+        if isinstance(want, dict) and want.get("dev") is not None and host_sees_own(path, want):
+            # el sistema lo ve como era en este arranque (su sistema de ficheros y, de él, su directorio): es la vista
+            # de este proceso la que es de antes (arrancó con el directorio desmontado; su espacio de montajes no ve el
+            # montaje que volvió)
             away.append(path)
             stale.append(path)
             continue
@@ -5637,6 +5638,17 @@ def republish_places() -> None:
         config.publish_places(soft if isinstance(soft, int) and not isinstance(soft, bool) else None)
     except Exception as _err:  # noqa: BLE001 - lo de /run se rehace en la vuelta siguiente
         vitals.swallowed("selfprotect.republish_places", _err)
+
+
+def host_sees_own(path: str, want: dict) -> bool:
+    """¿Ve el sistema (PID 1) en `path` lo recordado: su sistema de ficheros y, si se sabe de los dos, el mismo
+    directorio de él (place_src)? Otro directorio del mismo disco montado encima tiene el mismo dispositivo y no lo es."""
+    if host_dev(path) != want.get("dev"):
+        return False
+    if not want.get("src"):
+        return True
+    src = config.place_src(path, host=True, info=HOST_MOUNTINFO)
+    return src is None or src == want.get("src")
 
 
 def host_covered() -> list[str]:
