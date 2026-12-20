@@ -54,10 +54,18 @@ for spec in "${VMS[@]}"; do
             cp \$(ls /tmp/arxnew/dist/arx_*_all.deb | grep -v '/arx_all.deb') /var/tmp/arxlab-mig/"
         OLD=/var/tmp/arxlab-mig/arx_${FROMV/rc/~rc}_all.deb; NEW=/var/tmp/arxlab-mig/arx_${TO/rc/~rc}_all.deb
         DOWN=""
-        if [ -n "$DOWNV" ] && { [ -s "$HOSTW/arx_${DOWNV}_all.deb" ] \
-                || gh release download "v$DOWNV" -p arx_all.deb -O "$HOSTW/arx_${DOWNV}_all.deb" >/dev/null 2>&1; }; then
-            limactl copy "$HOSTW/arx_${DOWNV}_all.deb" "$VM:/tmp/arx_${DOWNV}_all.deb" >/dev/null 2>&1 \
-                && vb "mv /tmp/arx_${DOWNV}_all.deb /var/tmp/arxlab-mig/" && DOWN=/var/tmp/arxlab-mig/arx_${DOWNV}_all.deb
+        for _ in 1 2 3; do   # la descarga, con reintento (una red que falla un momento)
+            [ -z "$DOWNV" ] || [ -s "$HOSTW/arx_${DOWNV}_all.deb" ] && break
+            gh release download "v$DOWNV" -p arx_all.deb -O "$HOSTW/arx_${DOWNV}_all.deb" --clobber >/dev/null 2>&1 \
+                || sleep 10
+        done
+        if [ -n "$DOWNV" ] && [ -s "$HOSTW/arx_${DOWNV}_all.deb" ]; then
+            for _ in 1 2; do
+                limactl copy "$HOSTW/arx_${DOWNV}_all.deb" "$VM:/tmp/arx_${DOWNV}_all.deb" >/dev/null 2>&1 \
+                    && vb "mv /tmp/arx_${DOWNV}_all.deb /var/tmp/arxlab-mig/" \
+                    && DOWN=/var/tmp/arxlab-mig/arx_${DOWNV}_all.deb && break
+                sleep 5
+            done
         fi
         [ -n "$DOWNV" ] && [ -z "$DOWN" ] && { echo "  ✗ sin el paquete publicado de $DOWNV"; RC=1; }
     else
