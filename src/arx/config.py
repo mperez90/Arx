@@ -640,7 +640,7 @@ def run_dir() -> Path | None:
     if os.environ.get("ARX_STATE_DIR"):
         try:
             return state_dir() / ".run"
-        except SystemExit:
+        except (OSError, SystemExit):   # también el árbol quitado entero (_env_dir): sin él, como sin sitio
             return None
     return Path("/run/arx")
 

@@ -123,6 +123,559 @@ class TheGuardSavesOnExit(unittest.TestCase):
         self.assertEqual(os.listdir(base), [])
 
 
+# ── revisión de tmpleak (T1-T4, P4): el escritor del gate y lo que falla sin sitio o sin directorio de estado ─────────
+# Con dobles de todo lo del núcleo (ni fanotify, ni BPF, ni seccomp, ni un proceso): run_service corre en este proceso
+# en cualquier plataforma. Los módulos que importa dentro, importados ya aquí: nada se importa con la plataforma fingida.
+import contextlib  # noqa: E402
+import errno  # noqa: E402
+import io  # noqa: E402
+import itertools  # noqa: E402
+import json  # noqa: E402
+import signal  # noqa: E402
+import time  # noqa: E402
+from unittest import mock  # noqa: E402
+
+from arx.modules import (fanfd, gate, guard, opwrites, provenance, ransomcanary, selfprofile,  # noqa: E402,F401
+                         selfprotect, vitals)
+
+
+class _Exit(BaseException):
+    """os._exit, fingido: lo que haya escrito en ese instante es lo que queda (el proceso muere con sus hilos)."""
+
+    def __init__(self, code, seen):
+        super().__init__(code)
+        self.code, self.seen = code, seen
+
+
+def _serve(loop_once, *, release_hook=None, writes=None, status=None, mode=None, patches=(), after=None):
+    """gate.run_service con dobles. Devuelve {"err", "calls", "released", "back", "out"}: la excepción con la que
+    salió (o None), lo que llamó, cuándo soltó los grupos y cuándo volvió (monotónico) y lo que dijo."""
+    r = {"calls": [], "released": None, "err": None, "out": io.StringIO()}
+    calls = r["calls"]
+
+    class Keeper:
+        def __init__(self, *a, **k):
+            self.extra_fds = None
+
+        def serve(self, *a, **k):
+            return None
+
+        start_follow = sync = close = serve
+
+        def poll(self, *a, **k):
+            return []
+
+        def accept_ok(self):
+            return False
+
+    class Tracker:
+        def __init__(self, *a, **k):
+            pass
+
+        def sync(self, *a, **k):
+            return None
+
+        lookup = sync
+
+    def nothing(*a, **k):
+        return 0
+
+    def release(g):
+        calls.append("release")
+        if r["released"] is None:
+            r["released"] = time.monotonic()
+        g.release_begun.set()
+        g.released.set()
+        if release_hook:
+            release_hook(g)
+
+    def notify(m):
+        calls.append(m)
+
+    ps = [mock.patch.object(gate, "_libc", lambda: None),
+          mock.patch.object(gate, "_watch_stop", lambda g, exit_=None: True),   # el de verdad sale con os._exit
+          mock.patch.object(gate, "_leave_if_final", lambda g: False),
+          mock.patch.object(gate.Gate, "open", nothing),
+          mock.patch.object(gate.Gate, "release", release),
+          mock.patch.object(gate.Gate, "mark_files", nothing),
+          mock.patch.object(gate.Gate, "mark_canaries", nothing),
+          mock.patch.object(gate.Gate, "mark_zones", nothing),
+          mock.patch.object(gate.Gate, "mark_data", nothing),
+          mock.patch.object(gate.Gate, "bpf_sync", nothing),
+          mock.patch.object(gate.Gate, "brake_sync", nothing),
+          mock.patch.object(gate.Gate, "brake_poll", nothing),
+          mock.patch.object(gate.Gate, "bpf_poll", nothing),
+          mock.patch.object(gate.Gate, "loop_once", loop_once),
+          mock.patch.object(selfprotect, "Keeper", Keeper),
+          mock.patch.object(selfprotect, "start_unit_cache", nothing),
+          mock.patch.object(selfprotect, "lock_memory", nothing),
+          mock.patch.object(selfprotect, "prepare_gate", nothing),
+          # la pista del apagado los llama al empezar run_service; aquí aún no existen (create)
+          mock.patch.object(selfprotect, "gate_places", nothing, create=True),
+          mock.patch.object(selfprotect, "wait_places", lambda: True, create=True),
+          mock.patch.object(opwrites, "Tracker", Tracker),
+          mock.patch.object(provenance, "system_root", lambda: ""),
+          mock.patch.object(gate, "_sd_notify", notify),
+          mock.patch.object(gate, "_stop_on_signals", nothing),
+          mock.patch.object(gate, "_no_core_dumps", nothing),
+          mock.patch.object(gate, "_forbid_processes", nothing),
+          mock.patch.object(gate, "_seccomp_no_processes", lambda netlink=None: True),
+          mock.patch.object(gate, "effective_mode", mode or (lambda cfg=None: "observe")),
+          mock.patch.object(gate.sys, "setswitchinterval", nothing),
+          mock.patch.object(gate.sys, "platform", "linux"),   # run_service se niega fuera de Linux; con dobles, igual
+          *patches]
+    if status is not None:
+        ps.append(mock.patch.object(gate, "_save_status", status))
+    if writes is not None:
+        ps.append(mock.patch.object(gate, "_append_events", writes))
+    old_io = signal.getsignal(signal.SIGIO) if hasattr(signal, "SIGIO") else None
+    for p in ps:
+        p.start()
+    try:
+        with contextlib.redirect_stdout(r["out"]):
+            try:
+                gate.run_service({"gate": {"mode": "observe"}})
+            except BaseException as e:   # noqa: BLE001
+                r["err"] = e
+            r["back"] = time.monotonic()
+            if after:
+                after()
+            for t in threading.enumerate():   # ningún escritor sigue cuando se quitan los dobles
+                if t.name == "arx-gate-writer":
+                    t.join(10)
+    finally:
+        for p in reversed(ps):
+            p.stop()
+        if old_io is not None:
+            signal.signal(signal.SIGIO, old_io)
+    r["out"] = r["out"].getvalue()
+    return r
+
+
+def _recorder():
+    """Un _append_events que apunta (id, 'files'|'events') de lo que escribe, en orden."""
+    got = []
+
+    def writes(items, path=None):
+        for e in items or []:
+            got.append((e.get("id"), "files" if path is not None else "events"))
+    return got, writes
+
+
+def _died():
+    """Los hilos que mueren por excepción mientras dura la prueba (threading.excepthook)."""
+    died = []
+    old = threading.excepthook
+    threading.excepthook = lambda a: died.append((a.thread.name, type(a.exc_value).__name__))
+    return died, lambda: setattr(threading, "excepthook", old)
+
+
+class TheWriterStopsInTime(_Env):
+    """T1: WRITER_STOP_S era 5 s, todo el TimeoutStopSec=5s de la unidad: un escritor ocupado acababa en SIGKILL."""
+
+    def test_with_the_writer_stuck_the_groups_go_first(self):
+        """La espera va después de soltar los grupos: con el escritor bloqueado hasta que se sueltan, soltarlos no
+        espera a nadie y run_service vuelve al momento."""
+        in_write, let_go, marks = threading.Event(), threading.Event(), {}
+        got, rec = _recorder()
+
+        def writes(items, path=None):
+            if items and threading.current_thread().name == "arx-gate-writer" and not let_go.is_set():
+                in_write.set()
+                let_go.wait(5)
+            rec(items, path)
+
+        def loop_once(g):
+            g.queue.append({"id": "e1"})
+            g.written.set()
+            in_write.wait(5)
+            marks["stop"] = time.monotonic()
+            g.stop.set()
+
+        waits = []
+        real_budget = gate._Writer.stop_budget
+
+        def budget(w):
+            waits.append(time.monotonic())
+            return real_budget(w)
+        r = _serve(loop_once, writes=writes, status=lambda g: None, release_hook=lambda g: let_go.set(),
+                   patches=[mock.patch.object(gate._Writer, "stop_budget", budget)], after=let_go.set)
+        self.assertIsNone(r["err"])
+        self.assertTrue(waits)
+        self.assertLess(r["released"], waits[0])                 # soltar, y después esperar
+        self.assertLess(r["released"] - marks["stop"], 0.5)      # soltar no esperó al escritor
+        self.assertLess(r["back"] - marks["stop"], 0.9)          # ni volver: el escritor acabó al soltarse
+        self.assertEqual(got, [("e1", "events")])
+
+    def test_a_stuck_writer_costs_at_most_the_cap(self):
+        """Una escritura que no vuelve (un fsync colgado): run_service vuelve dentro del tope y lo de la cola que no
+        tenía el escritor lo escribe igual el hilo principal."""
+        in_write, let_go = threading.Event(), threading.Event()
+        got, rec = _recorder()
+
+        def writes(items, path=None):
+            if items and threading.current_thread().name == "arx-gate-writer":
+                in_write.set()
+                let_go.wait(5)
+                return
+            rec(items, path)
+
+        def loop_once(g):
+            g.queue.append({"id": "e1"})
+            g.written.set()
+            in_write.wait(5)
+            g.queue.append({"id": "e2"})
+            g.stop.set()
+        r = _serve(loop_once, writes=writes, status=lambda g: None, after=let_go.set)
+        self.assertIsNone(r["err"])
+        took = r["back"] - r["released"]
+        self.assertGreater(took, gate.WRITER_STOP_S - 0.2)       # sí lo espera…
+        self.assertLess(took, gate.WRITER_STOP_S + 0.6)          # …y no más que el tope
+        self.assertEqual(got, [("e2", "events")])
+
+    def test_the_wait_never_exceeds_the_cap(self):
+        with mock.patch.object(gate, "_libc", lambda: None):
+            g = gate.Gate({}, mode="observe")
+        w = gate._Writer(g)
+        g.stop.set()
+        self.assertAlmostEqual(w.stop_budget(), gate.WRITER_STOP_S, places=2)
+        for ago in (0.0, 0.5, 2.4, 2.5, 3.0, 3.4, 3.5, 3.9, 4.0, 30.0):
+            g.stop.at = time.monotonic() - ago
+            b = w.stop_budget()
+            self.assertGreaterEqual(b, 0.0, ago)
+            self.assertLessEqual(b, gate.WRITER_STOP_S, ago)
+            self.assertLessEqual(b, max(0.0, gate.STOP_TOTAL_S - gate.FINAL_WRITES_S - ago) + 0.01, ago)
+
+    def test_the_whole_stop_fits_in_what_the_unit_promises(self):
+        import re
+        unit = gate.unit_text("/usr/bin/arx")
+        timeout = float(re.search(r"^TimeoutStopSec=(\d+)s$", unit, re.M).group(1))
+        promised = float(re.search(r"gone within (\d+) s", unit).group(1))
+        self.assertEqual(gate.STOP_TOTAL_S, promised)
+        self.assertLess(gate.STOP_TOTAL_S, timeout)
+        self.assertLessEqual(gate.STOP_BUDGET_S + gate.RELEASE_BUDGET_S, gate.STOP_TOTAL_S)
+        self.assertLessEqual(gate.WRITER_STOP_S, 1.0)
+        self.assertLessEqual(gate.WRITER_STOP_S + gate.FINAL_WRITES_S, gate.STOP_TOTAL_S)
+
+
+class TheWriterSurvivesTheDisk(_Env):
+    """P4 y T2: el escritor moría con el primer fallo al guardar el estado (sin sitio, o sin directorio de estado) y
+    nadie volvía a anotar nada; con el árbol quitado, el gate entero salía con error."""
+
+    def test_no_room_for_a_moment(self):
+        full = {"on": False}
+        real_fsync, seen = os.fsync, {}
+
+        def fsync(fd):
+            if full["on"]:
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            return real_fsync(fd)
+
+        def lines():
+            try:
+                with open(gate.events_path(), encoding="utf-8") as f:
+                    return [json.loads(x).get("id") for x in f]
+            except OSError:
+                return []
+
+        def state():
+            return config.read_json(gate._state_path(), {}) or {}
+
+        def until(cond, limit=5.0):
+            end = time.monotonic() + limit
+            while not cond() and time.monotonic() < end:
+                time.sleep(0.02)
+            return cond()
+
+        def loop_once(g):
+            full["on"] = True                                   # sin sitio, un momento
+            g.counts["allowed"] += 1                            # el estado cambió: hay que guardarlo
+            g.queue.append({"id": "e1"})
+            g.written.set()
+            until(lambda: "no pudo escribir lo que ve" in sys.stdout.getvalue())
+            seen["alive"] = any(t.name == "arx-gate-writer" and t.is_alive() for t in threading.enumerate())
+            full["on"] = False                                  # vuelve a haber sitio
+            g.queue.append({"id": "e2"})
+            g.written.set()
+            seen["e2"] = until(lambda: "e2" in lines())
+
+            def saved():
+                g.written.set()                                 # una vuelta más (el reintento, tras WRITER_RETRY_S)
+                return state().get("counts", {}).get("allowed") == 1
+            seen["state"] = until(saved)
+            g.stop.set()
+        died, restore = _died()
+        try:
+            r = _serve(loop_once, patches=[mock.patch.object(gate.os, "fsync", fsync),
+                                           mock.patch.object(gate, "WRITER_RETRY_S", 0.05)])
+        finally:
+            restore()
+        self.assertIsNone(r["err"])
+        self.assertEqual(died, [])
+        self.assertTrue(seen["alive"])
+        self.assertTrue(seen["e2"], lines())                    # con el gate en marcha, no al parar
+        self.assertTrue(seen["state"], state())                 # el estado que no cupo, reintentado
+        self.assertEqual(r["out"].count("no pudo escribir lo que ve"), 1)
+        self.assertIn("lo que ve vuelve a escribirse", r["out"])
+
+    def test_the_state_tree_removed_while_running(self):
+        """ARX_STATE_DIR y ARX_CONFIG_DIR quitados con su carpeta de encima, con el gate en marcha: sigue, lo dice, y
+        sale sin error y sin volver a crear el árbol."""
+        n = itertools.count()
+
+        def loop_once(g):
+            i = next(n)
+            if i == 0:
+                shutil.rmtree(self.d)
+                g.queue.append({"id": "e1", "action": "denied"})
+                g.files.append({"id": "f1"})
+                g.written.set()
+            time.sleep(0.2)
+            if i >= 3:
+                g.stop.set()
+        died, restore = _died()
+        try:
+            r = _serve(loop_once, patches=[mock.patch.object(gate, "REMARK_EVERY_S", 0)])
+        finally:
+            restore()
+        self.assertIsNone(r["err"])
+        self.assertEqual(died, [])
+        self.assertFalse(os.path.exists(self.d))
+        self.assertIn("no pudo escribir lo que ve (", r["out"])
+        self.assertIn("no pudo volver a leer su configuración", r["out"])
+
+    def test_no_room_at_start(self):
+        """P4a: sin sitio antes de READY el gate arranca igual, lo dice, y el escritor guarda el estado cuando cabe."""
+        full, saved = {"on": True}, []
+
+        def status(g):
+            if full["on"]:
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            saved.append(threading.current_thread().name)
+
+        def loop_once(g):
+            self.assertIn("READY=1", r_calls)
+            full["on"] = False
+            g.written.set()
+            end = time.monotonic() + 5
+            while not saved and time.monotonic() < end:
+                time.sleep(0.02)
+            g.stop.set()
+        r_calls = []
+        r = _serve(loop_once, status=status, writes=lambda *a, **k: None,
+                   patches=[mock.patch.object(gate, "_sd_notify", r_calls.append)])
+        self.assertIsNone(r["err"])
+        self.assertIn("READY=1", r_calls)
+        self.assertEqual(saved[:1], ["arx-gate-writer"])
+        self.assertIn("no pudo escribir lo que ve", r["out"])
+
+    def test_the_state_is_taken_as_saved_only_once_written(self):
+        with mock.patch.object(gate, "_libc", lambda: None):
+            g = gate.Gate({}, mode="observe")
+        with mock.patch.object(config, "write_json", side_effect=OSError(errno.ENOSPC, "full")):
+            with self.assertRaises(OSError):
+                gate._save_status(g)
+        self.assertIsNone(getattr(g, "_saved_sig", None))
+        gate._save_status(g)
+        self.assertIsNotNone(g._saved_sig)
+        self.assertTrue(os.path.exists(gate._state_path()))
+
+    def test_writing_events_without_the_tree_raises_nothing(self):
+        config.state_dir()
+        config.config_dir()
+        shutil.rmtree(self.d)
+        gate._write_events([{"id": "x"}])
+        gate._write_events([{"id": "y"}], None)
+        self.assertEqual(gate._cfg_sig(), (None, None, None, None))
+        self.assertFalse(os.path.exists(self.d))
+
+    def test_the_run_dir_without_the_tree_is_none(self):
+        os.environ.pop("ARX_RUN_DIR", None)
+        config.state_dir()
+        shutil.rmtree(self.d)
+        self.assertIsNone(config.run_dir())
+        self.assertFalse(os.path.exists(self.d))
+
+
+class TheWriterIsWatched(_Env):
+    def test_a_writer_that_dies_is_started_again_and_said(self):
+        with mock.patch.object(gate, "_libc", lambda: None):
+            g = gate.Gate({}, mode="observe")
+        w = gate._Writer(g)
+        boom = {"n": 1}
+        got, rec = _recorder()
+        real = gate._kernel_paths
+
+        def kernel_paths(items):
+            if boom["n"]:
+                boom["n"] -= 1
+                raise ValueError("boom")
+            return real(items)
+
+        def until(cond):
+            end = time.monotonic() + 5
+            while not cond() and time.monotonic() < end:
+                time.sleep(0.02)
+            return cond()
+        out = io.StringIO()
+        with mock.patch.object(gate, "_kernel_paths", kernel_paths), mock.patch.object(gate, "_append_events", rec), \
+                mock.patch.object(gate, "_save_status", lambda g: None), contextlib.redirect_stdout(out):
+            try:
+                self.assertTrue(w.start())
+                g.written.set()
+                w.thread.join(5)
+                self.assertFalse(w.thread.is_alive())
+                self.assertTrue(w.check())                    # la primera vez, ya
+                self.assertTrue(w.thread.is_alive())
+                g.queue.append({"id": "x"})
+                g.written.set()
+                self.assertTrue(until(lambda: ("x", "events") in got))
+                boom["n"] = 1                                 # y otra vez: ahora con espera
+                g.written.set()
+                w.thread.join(5)
+                self.assertFalse(w.check())
+                self.assertIsNone(w.thread)
+                self.assertFalse(w.check())
+                self.assertTrue(w.check(now=time.monotonic() + gate.WRITER_RESTART_S[1] + 1))
+            finally:
+                g.stop.set()
+                g.written.set()
+                if w.thread is not None:
+                    w.thread.join(5)
+        self.assertEqual(out.getvalue().count("el hilo que escribe lo que ve murió (ValueError: boom)"), 2)
+
+    def test_the_watchdog_starts_it_again_while_the_gate_runs(self):
+        boom, died, seen = {"n": 1}, threading.Event(), {}
+        got, rec = _recorder()
+        real = gate._kernel_paths
+
+        def kernel_paths(items):
+            if boom["n"] and items:
+                boom["n"] -= 1
+                died.set()
+                raise ValueError("boom")
+            return real(items)
+
+        def loop_once(g):
+            g.queue.append({"id": "e1"})
+            g.written.set()
+            died.wait(5)
+            time.sleep(0.05)
+            g.queue.append({"id": "e2"})
+            g.written.set()
+            end = time.monotonic() + 5
+            while ("e2", "events") not in got and time.monotonic() < end:
+                time.sleep(0.02)
+            seen["e2"] = ("e2", "events") in got
+            g.stop.set()
+        r = _serve(loop_once, writes=rec, status=lambda g: None,
+                   patches=[mock.patch.object(gate, "_kernel_paths", kernel_paths)])
+        self.assertIsNone(r["err"])
+        self.assertTrue(seen["e2"])                           # con el gate en marcha: lo arrancó el vigía
+        self.assertIn("el hilo que escribe lo que ve murió (ValueError: boom)", r["out"])
+
+    def test_a_writer_that_cannot_start_hides_nothing(self):
+        """T4: el hilo se guardaba antes de start(); si no arrancaba (TasksMax), el join del final tapaba el error. Ahora
+        se dice, el gate sigue y lo de la cola lo escribe igual al salir."""
+        got, rec = _recorder()
+        real_start = threading.Thread.start
+
+        def start(t):
+            if t.name == "arx-gate-writer":
+                raise RuntimeError("can't start new thread")
+            return real_start(t)
+
+        def loop_once(g):
+            g.queue.append({"id": "e1"})
+            g.stop.set()
+        r = _serve(loop_once, writes=rec, status=lambda g: None,
+                   patches=[mock.patch.object(threading.Thread, "start", start)])
+        self.assertIsNone(r["err"])
+        self.assertIn("READY=1", r["calls"])
+        self.assertIn("el hilo que escribe lo que ve no pudo arrancar (RuntimeError: can't start new thread)",
+                      r["out"])
+        self.assertEqual(got, [("e1", "events")])
+
+
+class NothingIsLostOnTheWayOut(_Env):
+    """T3: lo que entraba en g.files mientras el escritor terminaba su vuelta no lo escribía nadie; la salida por
+    RESTART_EXIT ni esperaba al escritor (lo que tenía en mano, perdido) ni sacaba nada de las colas."""
+
+    def test_a_stop_during_the_last_round(self):
+        in_status, go = threading.Event(), threading.Event()
+        got, rec = _recorder()
+
+        def status(g):
+            if threading.current_thread().name == "arx-gate-writer":
+                in_status.set()              # ya pasado su vaciado de g.files, guardando el estado
+                go.wait(5)
+
+        def loop_once(g):
+            g.queue.append({"id": "e1"})
+            g.written.set()
+            in_status.wait(5)
+            g.files.append({"id": "f1"})     # una apertura sensible, anotada ahora
+            g.queue.append({"id": "e2"})
+            g.written.set()
+            g.stop.set()
+        r = _serve(loop_once, writes=rec, status=status, release_hook=lambda g: go.set(), after=go.set)
+        self.assertIsNone(r["err"])
+        self.assertEqual(sorted(got), [("e1", "events"), ("e2", "events"), ("f1", "files")])
+
+    def test_the_restart_exit_waits_for_the_writer(self):
+        in_write, let_go, mode = threading.Event(), threading.Event(), {"v": "observe"}
+        got, rec = _recorder()
+
+        def writes(items, path=None):
+            if items and threading.current_thread().name == "arx-gate-writer" and not let_go.is_set():
+                in_write.set()
+                let_go.wait(5)               # el escritor, con e1 en mano
+            rec(items, path)
+
+        def exit_(code):
+            raise _Exit(code, sorted(got))
+
+        n = itertools.count()
+
+        def loop_once(g):
+            if next(n):
+                return
+            g.queue.append({"id": "e1"})
+            g.written.set()
+            in_write.wait(5)
+            g.files.append({"id": "f1"})
+            g.queue.append({"id": "e2"})
+            mode["v"] = "off"                # apagado el bloqueo previo: salir para volver a empezar
+        sig = itertools.count()
+        r = _serve(loop_once, writes=writes, status=lambda g: None, release_hook=lambda g: let_go.set(),
+                   mode=lambda cfg=None: mode["v"], after=let_go.set,
+                   patches=[mock.patch.object(gate, "REMARK_EVERY_S", 0),
+                            mock.patch.object(gate, "_cfg_sig", lambda: next(sig)),
+                            mock.patch.object(gate.os, "_exit", exit_)])
+        self.assertIsInstance(r["err"], _Exit)
+        self.assertEqual(r["err"].code, gate.RESTART_EXIT)
+        self.assertEqual(r["err"].seen, [("e1", "events"), ("e2", "events"), ("f1", "files")])
+
+
+class TheGuardWaitsWithoutItsState(_Env):
+    def test_the_wait_between_sweeps_raises_nothing(self):
+        """T2: _wait va fuera del try del barrido y llegaba a state_dir(): sin el árbol, el guardián caía. Ahora el
+        fallo cuenta como el de un detector y se espera igual."""
+        config.state_dir()
+        shutil.rmtree(self.d)
+        guard._woken.clear()
+        guard._deferred.clear()
+        seen = []
+        with mock.patch.object(vitals, "detector_result", lambda label, name, e: seen.append(type(e).__name__)), \
+                contextlib.redirect_stdout(io.StringIO()):
+            t0 = time.monotonic()
+            got = guard._wait(0.2, time.monotonic() - 60)
+        self.assertEqual(got, [])
+        self.assertGreater(time.monotonic() - t0, 0.15)
+        self.assertIn("FileNotFoundError", seen)
+        self.assertFalse(os.path.exists(self.d))
+
+
 class TheRunnerSaysWhatIsInside(unittest.TestCase):
     def test_a_leftover_comes_with_what_it_holds(self):
         import run_tests
