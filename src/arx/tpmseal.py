@@ -860,6 +860,12 @@ def state_missing(name: str) -> str:
     return "empty"
 
 
+def can_verify(name: str) -> bool:
+    """¿Hay con qué comprobar un estado sellado con `name` (su llave, del TPM o en claro sin él)? Sin ella, state_open
+    da «plain» también a lo que no ha comprobado."""
+    return _state_key(name, create=False)[0] is not None
+
+
 def state_open(name: str, obj: dict) -> tuple[str, dict]:
     """(veredicto, estado sin el sello). Veredicto: «ok», «plain» (sin TPM: no se puede comprobar), «unsealed» (un
     estado de antes de sellar), «forged» (el MAC no casa: reescrito), «rolled_back» (el contador del TPM ya va por

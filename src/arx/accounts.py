@@ -1723,12 +1723,14 @@ def session_auth(name: str, perm: str, action: str, ask_code, ask_key, ask=None,
     if state == "silent":
         return gate_silent_text(), None
     if state == "rules":
-        b = _ask_gate({"op": "auth_begin", "account": name, "perm": perm, "action": action})
+        b = _ask_gate({"op": "auth_begin", "account": name, "perm": perm, "action": action, "channel": channel})
         if not b or not b.get("ok"):
             return _gate_why(name, channel, None), None
         req = {"op": "authorize", "account": name, "perm": perm, "action": action, "channel": channel}
         if b.get("need") == "sig":
             ch = b.get("challenge") or {}
+            if b.get("code_too"):   # tmpleak4: el primer uso de una llave cuyo contador se perdió
+                req["code"] = ask_code()
             req["key"] = ask_key()
             req.update(sig=sign_flow({"keys": [{"blob": x} for x in b.get("keys") or []]}, str(ch.get("text") or ""),
                                      ask), nonce=ch.get("nonce"))
@@ -1828,6 +1830,9 @@ def _gate_why(name: str, channel: str, r: dict | None) -> str:
         return USED_TEXT()
     if why == "nokey":
         return nokey_text(name)
+    if why == "key_code":
+        return tr("this once, the security key also needs the account's authenticator code (the gate could not keep "
+                  "its counter): run the command again")
     if why == "challenge":
         return tr("that signature is for another challenge or another action, or it came too late: run the command "
                   "again and sign the new challenge")
@@ -1838,13 +1843,15 @@ def _gate_auth(name: str, perm: str, action: str, ask, ask_secret, channel: str 
                key: str | None = None) -> tuple[str | None, dict]:
     """La autenticación de la terminal contra el gate: qué factor toca, la clave y el código o la firma. Devuelve (por
     qué no, o None; la respuesta del gate, con su pase)."""
-    b = _ask_gate({"op": "auth_begin", "account": name, "perm": perm, "action": action})
+    b = _ask_gate({"op": "auth_begin", "account": name, "perm": perm, "action": action, "channel": channel})
     if not b or not b.get("ok"):
         return _gate_why(name, channel, None), {}
     pw = key if key is not None else ask_secret(tr("Security key: "))
     req = {"op": "authorize", "account": name, "key": pw, "perm": perm, "action": action, "channel": channel}
     if b.get("need") == "sig":
         ch = b.get("challenge") or {}
+        if b.get("code_too"):   # tmpleak4: el primer uso de una llave cuyo contador se perdió
+            req["code"] = ask(tr("Authenticator code: ")).strip()
         req.update(sig=sign_flow({"keys": [{"blob": x} for x in b.get("keys") or []]}, str(ch.get("text") or ""), ask),
                    nonce=ch.get("nonce"))
     else:
@@ -2278,9 +2285,11 @@ def new_state() -> dict:
     return {"counters": {}, "fails": {}, "challenges": {}, "rehash": {}}
 
 
-def begin(snap: dict, state: dict, name: str, perm: str, action: str, now: float | None = None) -> dict:
+def begin(snap: dict, state: dict, name: str, perm: str, action: str, now: float | None = None,
+          channel: str = LOCAL) -> dict:
     """Antes de pedir nada a la persona: qué segundo factor toca. Para lo crítico de una cuenta con llaves, un desafío
-    nuevo (queda apuntado: vale una vez). No dice si la cuenta existe: a una desconocida se le pide «el código»."""
+    nuevo (queda apuntado: vale una vez). No dice si la cuenta existe: a una desconocida se le pide «el código».
+    tmpleak4: si alguna de sus llaves está por reaprender (sk_relearn), también el código, por cualquier canal."""
     now = _now() if now is None else now
     live = state.setdefault("challenges", {})
     for n in [n for n, c in live.items() if now > float(c.get("exp") or 0)]:
@@ -2292,8 +2301,12 @@ def begin(snap: dict, state: dict, name: str, perm: str, action: str, now: float
         for n in mine[:max(0, len(mine) - CHALLENGES_PER_ACCOUNT + 1)]:
             live.pop(n, None)
         live[ch["nonce"]] = {**ch, "action": _slug(action)}
-        return {"ok": True, "need": "sig", "challenge": {k: ch[k] for k in ("text", "nonce", "exp")},
-                "keys": [k["blob"] for k in keys_of(a)]}
+        out = {"ok": True, "need": "sig", "challenge": {k: ch[k] for k in ("text", "nonce", "exp")},
+               "keys": [k["blob"] for k in keys_of(a)]}
+        relearn = state.get("sk_relearn") or {}
+        if any(k.get("id") in relearn for k in keys_of(a)):   # por todos los canales (R1 de rev-tmpleak4)
+            out["code_too"] = True
+        return out
     return {"ok": True, "need": "code"}
 
 
@@ -2416,9 +2429,27 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
         ok, _why, kid = check_signature(a, ch["text"], req.get("sig"))
         if not ok:
             return fail(a)
+        # tmpleak4 (b): el gate arrancó sin el último contador de esta llave (no se pudo guardar ni recuperar): una
+        # copia con un contador intermedio entraría sin detectarse. Su primer uso pide además el código de la cuenta,
+        # por cualquier canal (R1 de rev-tmpleak4: «local» lo dice la petición, y el socket es de root: cualquier root,
+        # también por SSH, lo diría); el contador de esa firma queda como suelo nuevo
+        relearn = kid is not None and kid in (state.get("sk_relearn") or {})
+        if relearn:
+            if not str(req.get("code") or "").strip():
+                return "key_code", {}
+            counter = totp.counter_for(str(req.get("code") or "").strip(), secret, now)
+            if counter is None:
+                return fail(a)
+            with lock:
+                counters = state.setdefault("counters", {})
+                if counter <= int(counters.get(name, -1)):
+                    return "used", {}
+                counters[name] = counter
         with lock:
             if not _sk_counter_ok(state, a, kid, req.get("sig"), ch["text"]):
                 return fail(a)
+            if relearn:
+                (state.get("sk_relearn") or {}).pop(kid, None)
         factor, action = "key", ch.get("action") or action
         prints += [_key_print(k["blob"]) for k in keys_of(a) if k.get("id") == kid]
     else:

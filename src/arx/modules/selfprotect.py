@@ -109,6 +109,7 @@ CHANGED_UNDER_LOCK_EVERY_S = 300   # K1: el aviso de un fichero cambiado bajo el
 SERVICE_ONLY = ("pkgseal", "pkgseal-keys", "trusttime", "maintainers")
 GATE_SEAL = "arx-gate-auth"   # revisión de L3: el nombre del sello TPM del estado del gate
 AUTH_UNSAVED = "gate-auth.unsaved"   # P5 (revisión de tmpleak): la marca de que ese estado no se pudo guardar
+AUTH_KEPT = ("counters", "fails", "sk_counters", "sk_relearn")   # tmpleak4: lo que lleva la marca de /run
 AUTH_CLOSED_TOLD_S = 3600.0   # lo que el guardián sigue viendo de un arranque que rechazó la ventana en curso
 
 
@@ -3568,7 +3569,8 @@ class Keeper:
         if op == "auth_begin" and has_accounts:
             from arx import accounts
             reply = accounts.begin(self.accts, self.auth, str(req.get("account") or "")[:32],
-                                   str(req.get("perm") or "")[:16], str(req.get("action") or "")[:120])
+                                   str(req.get("perm") or "")[:16], str(req.get("action") or "")[:120],
+                                   channel=str(req.get("channel") or accounts.LOCAL)[:40])
         elif op == "grant_check":
             reply = self._grant_check(req, pid)
         elif op == "wrote":
@@ -3850,6 +3852,12 @@ class Keeper:
                 if unverifiable and k == "sk_counters":
                     continue   # R6: un estado que no se puede comprobar no aporta contadores (los pone quien lo trae)
                 self.auth[k] = {n: x for n, x in v.items() if k == "sk_counters" or n in known}
+        # tmpleak4: las llaves que aún tienen que reaprender su contador (de un arranque que no pudo recuperarlo); solo
+        # endurece, así que vale también de un estado que no se puede comprobar
+        rl = d.get("sk_relearn")
+        if isinstance(rl, dict):
+            ids = {k.get("id") for a in (self.accts.get("accounts") or {}).values() for k in accounts.keys_of(a)}
+            self.auth["sk_relearn"] = {str(k): v for k, v in rl.items() if k in ids}
         pr = d.get("prudent") if not unverifiable else None
         if isinstance(pr, dict) and float(pr.get("until") or 0) > time.time():
             self.auth["prudent"] = {"until": float(pr["until"]), "why": str(pr.get("why") or "")[:20]}
@@ -3884,11 +3892,22 @@ class Keeper:
         if unsaved is not None and not known:
             _unsaved_clear()          # sin cuentas no hay contadores que proteger
         elif unsaved is not None:
-            step = int(accounts._now() // totp.STEP_S) + 1   # la ventana acepta un paso de más: también ese
             self._unsaved_marked = True                     # se quita al guardar bien
-            self.auth_closed = {**unsaved, "at": time.time()}
-            print(tr("⚠ gate: the gate before could not save the counters of used codes; this one refuses the codes "
-                     "of the window in progress (the next code works)"), flush=True)
+            # tmpleak4 (a): la marca de /run lleva lo que no cupo, sellado como el estado; de cada contador, el mayor
+            if self._recover_unsaved(unsaved.get("state"), known):
+                print(tr("▸ gate: the gate before could not save the counters of used codes and keys; this one took "
+                         "them from where it left them in /run"), flush=True)
+            else:
+                # sin poder recuperarlo (un reinicio del sistema, /run sin escribir, una marca que no se puede creer):
+                # el respaldo. Ni los códigos de la ventana en curso, lo remoto espera el máximo (R6: no se olvida un
+                # fallo) y cada llave pide el código la primera vez que se use (b)
+                step = int(accounts._now() // totp.STEP_S) + 1   # la ventana acepta un paso de más: también ese
+                self.auth_closed = {**{k: v for k, v in unsaved.items() if k != "state"}, "at": time.time()}
+                self._prudent("unsaved")
+                self._relearn_keys()
+                print(tr("⚠ gate: the gate before could not save the counters of used codes and keys; this one refuses "
+                         "the codes of the window in progress, makes remote channels wait and asks each security key "
+                         "for the account's code the first time it is used"), flush=True)
         step = max(step, accounts._boot_counter(accounts._now()))
         counters = self.auth.setdefault("counters", {})
         for n in known:
@@ -3975,6 +3994,72 @@ class Keeper:
         if now != getattr(self, "_auth_sig", None):
             self._event("self_state_tampered", file="gate-auth.json", what=["gate-auth.json"], by=None)
             self._persist_auth()
+        self._watch_unsaved_mark()
+
+    def _watch_unsaved_mark(self) -> None:
+        """R2 de rev-tmpleak4: mientras dura un episodio sin guardar, la marca de /run solo la escribe el gate. Si otra
+        mano la cambia o la quita (para que el gate siguiente no aplique el respaldo), se avisa y se vuelve a escribir."""
+        if getattr(self, "auth_unsaved", None) is None:
+            return
+        run = _unsaved_paths()[0]
+        if run is None or _file_sha(run) == getattr(self, "_mark_sig", None):
+            return
+        self._event("self_state_tampered", file="gate-auth.json", what=[AUTH_UNSAVED], by=None)
+        self._write_unsaved_mark()
+
+    def _auth_snapshot(self) -> dict:
+        """tmpleak4 (a): lo que no cupo en disco (contadores de códigos, fallos, contadores de las llaves sk- y las que
+        tienen que reaprenderlo), sellado como el estado (tpmseal), para la marca de /run. Sin el TPM ahora, sin sello: la
+        marca es de root (0700) y al arrancar solo puede subir contadores, nunca bajarlos."""
+        from arx import tpmseal
+        with self.state_lock if hasattr(self, "state_lock") else _nolock():
+            d = json.loads(json.dumps({k: self.auth.get(k) or {} for k in AUTH_KEPT}, default=str))
+        try:
+            return tpmseal.state_seal(GATE_SEAL, d, nv=getattr(self, "_auth_nv", None))
+        except Exception as _err:  # noqa: BLE001 - sin sello, lo de dentro igual, y que lo diga
+            vitals.swallowed("selfprotect.Keeper._auth_snapshot", _err)
+            return {**d, "sealed": False}   # R2 de rev-tmpleak4: el gate siguiente no la da por recuperada
+
+    def _recover_unsaved(self, raw, known: set) -> bool:
+        """tmpleak4 (a): lo de la marca de /run, mezclado con lo del disco: de cada contador el mayor, con tope
+        (_merge_max). R2 y R3 de rev-tmpleak4: solo de una marca que se pueda creer, con su sello comprobado (el del TPM,
+        o el MAC con la llave del estado sin TPM); una sin sello, o que dice que no se pudo sellar, no se mezcla y no
+        cuenta como recuperada: el respaldo. True si se recuperó."""
+        from arx import tpmseal
+        if not isinstance(raw, dict) or raw.get("sealed") is False or not isinstance(raw.get("tpm"), dict):
+            return False
+        if not tpmseal.can_verify(GATE_SEAL):
+            return False
+        verdict, d = tpmseal.state_open(GATE_SEAL, dict(raw))
+        if verdict not in ("ok", "plain") or not isinstance(d, dict):
+            return False
+        from arx import accounts
+        ids = {k.get("id") for a in (self.accts.get("accounts") or {}).values() for k in accounts.keys_of(a)}
+        _merge_max(self.auth, d, known, ids=ids)
+        return True
+
+    def _prudent(self, why: str) -> None:
+        """R6, la medida de un estado que se sabe atrasado: cada canal con fallos anotados y todo lo remoto esperan lo
+        máximo antes de volver a probar (la terminal del servidor no)."""
+        from arx import throttle
+        until = time.time() + throttle.CAP_S
+        for box in (self.auth.get("fails") or {}).values():
+            for e in (box or {}).values():
+                if isinstance(e, dict):
+                    e["until"] = max(float(e.get("until") or 0), until)
+        self.auth["prudent"] = {"until": until, "why": why}
+
+    def _relearn_keys(self) -> None:
+        """tmpleak4 (b): sin su último contador, una copia de la llave con uno intermedio no se distinguiría: cada llave
+        de cada cuenta pide además el código la primera vez que se use (por cualquier canal: el gate no sabe de verdad
+        cuál es la terminal del servidor, R1 de rev-tmpleak4), y esa firma fija el suelo nuevo."""
+        from arx import accounts
+        box = self.auth.setdefault("sk_relearn", {})
+        now = time.time()
+        for a in (self.accts.get("accounts") or {}).values():
+            for k in accounts.keys_of(a):
+                if k.get("id"):
+                    box.setdefault(str(k["id"]), now)
 
     def _auth_unsaved(self, err: BaseException) -> None:
         """P5 (revisión de tmpleak): los contadores de códigos usados y los fallos no se pudieron guardar (sin sitio, solo
@@ -3988,7 +4073,14 @@ class Keeper:
             self.auth_unsaved = {"since": time.time(), "why": code}
             print(tr("⚠ gate: the counters of used codes and the failures could not be saved ({e}); if it restarted "
                      "now it would refuse the codes of the window in progress", e=code), flush=True)
-        self._unsaved_marked = _unsaved_mark(self.auth_unsaved) or getattr(self, "_unsaved_marked", False)
+        self._write_unsaved_mark()
+
+    def _write_unsaved_mark(self) -> None:
+        """tmpleak4 (a): la marca, con lo que no cupo (en cada fallo: va siempre al día), y su huella para vigilarla."""
+        info = {**self.auth_unsaved, "state": self._auth_snapshot()}
+        self._unsaved_marked = _unsaved_mark(info) or getattr(self, "_unsaved_marked", False)
+        run = _unsaved_paths()[0]
+        self._mark_sig = _file_sha(run) if run is not None else None
 
     def _auth_saved(self) -> None:
         """Guardado: el episodio acaba y la marca se quita (también la que dejó un gate anterior)."""
@@ -4037,6 +4129,7 @@ class Keeper:
                      "dnsearly": bool(getattr(self, "dns_watch", False)), **self._sealed_memory(),
                      **{k: self.auth.get(k) or {} for k in ("counters", "fails", "sk_counters")},
                      "grants": self._grants_to_keep(),
+                     **({"sk_relearn": self.auth["sk_relearn"]} if self.auth.get("sk_relearn") else {}),
                      **({"prudent": self.auth["prudent"]} if self.auth.get("prudent") else {})}
             sealed = {k: d.get(k) for k in ("accounts_photo", "photos") if k in d}
             d = tpmseal.state_seal(GATE_SEAL, d, nv=getattr(self, "_auth_nv", None))
@@ -7431,30 +7524,103 @@ def _unsaved_paths() -> tuple:
 
 
 def _unsaved_mark(info: dict) -> bool:
-    """Deja la marca donde se pueda. True si quedó alguna."""
+    """Deja la marca donde se pueda. True si quedó alguna. La de /run, entera o nada (temporal y rename): lleva el estado
+    (tmpleak4) y una a medias no se cree; si no se puede escribir, se quita la de antes, que ya no está al día."""
     run, state = _unsaved_paths()
     done = False
-    for path, body in ((run, json.dumps(info).encode()), (state, b"")):
-        if path is None:
-            continue
+    if run is not None:
+        tmp = f"{run}.{os.getpid()}.tmp"
         try:
-            if path == run:
-                os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+            os.makedirs(os.path.dirname(run), mode=0o700, exist_ok=True)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
                          | getattr(os, "O_CLOEXEC", 0), 0o600)
             try:
-                if body:
-                    os.write(fd, body)
+                body = json.dumps(info, default=str).encode()
+                if os.write(fd, body) != len(body):
+                    raise OSError("short write")
             finally:
                 os.close(fd)
+            os.replace(tmp, run)
             done = True
         except OSError:
-            continue
+            for p in (tmp, run):
+                with contextlib.suppress(OSError):
+                    os.unlink(p)
+    if state is not None:
+        try:
+            fd = os.open(state, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                         0o600)
+            os.close(fd)
+            done = True
+        except OSError:
+            pass
     return done
 
 
+SK_MARGIN = 10000          # R3 de rev-tmpleak4: lo que una llave puede haber firmado de más sin guardarse (un episodio)
+STREAK_MAX = 64            # una racha de fallos más larga ya no alarga la espera (throttle.CAP_S)
+
+
+def _merge_max(auth: dict, d: dict, known: set, now: float | None = None, ids: set | None = None) -> None:
+    """tmpleak4: lo de `d` en `auth`, de cada contador el mayor: el de códigos de cada cuenta, el de cada llave, y de los
+    fallos de cada (cuenta, canal) la racha, la espera y cada día. Las llaves por reaprender, juntas. R3 de
+    rev-tmpleak4: con tope, para que «solo sube» no deje fuera al titular: un código no pasa del paso de ahora + 1
+    (la ventana no acepta más), una llave no pasa de lo que ya se sabía + SK_MARGIN, una espera no pasa de
+    throttle.CAP_S desde ahora, una racha de STREAK_MAX y los días, solo hasta hoy y como mucho el tope de la ventana."""
+    from arx import accounts, throttle, totp
+    now = accounts._now() if now is None else now
+
+    def num(x, default=-1):
+        try:
+            return int(x)
+        except (TypeError, ValueError):
+            return default
+    code_cap = int(now // totp.STEP_S) + 1
+    counters = auth.setdefault("counters", {})
+    for n, v in (d.get("counters") or {}).items():
+        if n in known and num(v) > num(counters.get(n)):
+            counters[n] = min(num(v), max(code_cap, num(counters.get(n))))
+    sk = auth.setdefault("sk_counters", {})
+    for kid, v in (d.get("sk_counters") or {}).items():
+        if ids is not None and kid not in ids:
+            continue
+        if num(v, 0) > num(sk.get(kid), 0):
+            sk[kid] = min(num(v, 0), max(num(sk.get(kid), 0), 0) + SK_MARGIN)
+    fails = auth.setdefault("fails", {})
+    for n, box in (d.get("fails") or {}).items():
+        if n not in known or not isinstance(box, dict):
+            continue
+        mine = fails.setdefault(n, {})
+        for channel, e in box.items():
+            if not isinstance(e, dict):
+                continue
+            cur = mine.get(channel) if isinstance(mine.get(channel), dict) else {}
+            days = dict(cur.get("days") or {}) if isinstance(cur.get("days"), dict) else {}
+            today = time.strftime("%Y%m%d", time.gmtime(now))
+            for day, c in (e.get("days") or {}).items() if isinstance(e.get("days"), dict) else ():
+                if isinstance(day, str) and day <= today and num(c, 0) > num(days.get(day), 0):
+                    days[day] = min(num(c, 0), throttle.WINDOW_MAX)
+            try:
+                theirs = min(float(e.get("until") or 0), now + throttle.CAP_S)
+            except (TypeError, ValueError):
+                theirs = 0.0
+            try:
+                until = max(float(cur.get("until") or 0), theirs)
+            except (TypeError, ValueError):
+                until = theirs
+            mine[channel] = {**cur, "streak": max(num(cur.get("streak"), 0), min(num(e.get("streak"), 0), STREAK_MAX)),
+                             "until": until, "days": days}
+    rl = d.get("sk_relearn")
+    if isinstance(rl, dict) and rl:
+        box = auth.setdefault("sk_relearn", {})
+        for kid, v in rl.items():
+            if ids is None or kid in ids:
+                box.setdefault(str(kid), v)
+
+
 def _unsaved_found() -> dict | None:
-    """La marca de un gate anterior: {"since", "why"} (lo de la de /run, si está), o None si no hay ninguna."""
+    """La marca de un gate anterior: {"since", "why"} y, de la de /run, el estado que no cupo ("state", tmpleak4), o
+    None si no hay ninguna."""
     run, state = _unsaved_paths()
     for path in (run, state):
         if path is None:
@@ -7469,10 +7635,20 @@ def _unsaved_found() -> dict | None:
                     d = json.load(f)
                 if isinstance(d, dict):
                     info.update({k: d[k] for k in ("since", "why") if isinstance(d.get(k), (int, float, str))})
+                    if isinstance(d.get("state"), dict):
+                        info["state"] = d["state"]
             except (OSError, ValueError):
                 pass
         return info
     return None
+
+
+def _file_sha(path: str) -> str | None:
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
 
 
 def _unsaved_clear() -> None:
@@ -7510,9 +7686,10 @@ def gate_health_findings(st: dict | None) -> list[dict]:
     c = st.get("auth_closed")
     if isinstance(c, dict):
         out.append({"sev": "high", "kind": "self_state_unsaved",
-                    "detail": tr("Arx's gate restarted without having saved the counters of used codes and the failed "
-                                 "attempts (unsaved since {at}): it refused the codes of the window in progress, and the "
-                                 "failed attempts of that time were forgotten", at=_at(c.get("since"))),
+                    "detail": tr("Arx's gate restarted without being able to recover the counters of used codes, of the "
+                                 "security keys and the failed attempts (unsaved since {at}): it refuses the codes of the "
+                                 "window in progress, remote channels wait the maximum and each security key needs the "
+                                 "account's code the first time it is used", at=_at(c.get("since"))),
                     "why": tr("a restart of the gate while it could not write its state: look at the free space where "
                               "Arx keeps its state and at who restarted the gate"),
                     "fp_key": f"self_state_unsaved|restart|{int(float(c.get('at') or 0))}"})
