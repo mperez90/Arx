@@ -1444,6 +1444,11 @@ class Keeper:
         self.jobless_since: float | None = None   # desde cuándo no queda nada que vaya a terminar el apagado seguido
         self.away_told = False                 # ya dijo que los directorios de Arx no han vuelto a montarse
         self.mounts_next: tuple | None = None  # cuándo se vuelven a pedir sus montajes (y la espera de ahora)
+        self.local_mounts: list = []           # lo que local-fs.target requería y estaba montado al empezar el apagado
+        self._resumed = False
+        self.places_next = 0.0                 # cuándo se mira otra vez si sus directorios siguen en su sitio
+        self.view_lost_since: float | None = None   # desde cuándo no puede escribir en su directorio de estado
+        self.restart_needed = False
         self.settle: dict | None = None        # tras una cancelación tardía: cuándo se repite el «replace»
         self.watch_path = watch_path
         self.events: list[dict] = list(getattr(self, "_early_events", []))   # lo que vio _load_auth al arrancar
@@ -1945,6 +1950,9 @@ class Keeper:
             if self._resume_at is not None:
                 self._resume(now)
                 return
+            if not self.shutdown and not config.disk_resting() and now >= self.places_next:
+                self.places_next = now + PLACES_EVERY_S
+                self._places_watch()
             if not self.shutdown and config.rest_held() is not None:
                 self._rest_back()
             if not self.shutdown and self.settle is not None:
@@ -1976,7 +1984,7 @@ class Keeper:
             if self.stuck_at is not None and ids and not ids <= self.shutdown_jobs:
                 # otros trabajos de apagado: es otro apagado, que se sigue desde el principio
                 self.shutdown_at, self.stuck_at, self.shutdown_jobs = now, None, ids
-                self._mark(now)
+                self._mark(now, self.local_mounts)
                 self._rest(True)
                 return
             if ids:
@@ -2001,12 +2009,67 @@ class Keeper:
             if first or started:
                 self._event("self_shutdown_stuck", started=started, units=units, since=self.shutdown_at)
 
+    def _places_watch(self) -> None:
+        """Con el disco en marcha: los directorios de Arx siguen en su sitio. Uno desmontado (sin ningún apagado: alguien
+        lo desmontó) deja el disco en reposo hasta que vuelva; uno con otro sistema de ficheros encima no es un reposo:
+        se dice (self_place_covered) y se toma como el de ahora."""
+        if not config.places_known():
+            return
+        if config.places_away():
+            self._rest(True)
+            self._rest(False)            # no vuelve hasta que estén: _rest_back lo vuelve a pedir y lo dice a su tiempo
+        covered = config.take_covered()
+        if covered:
+            self._event("self_place_covered", paths=covered)
+        self._watch_own_view()
+
+    def _watch_own_view(self) -> None:
+        """El directorio de estado, en el espacio de montajes del gate, es el que systemd le montó al arrancar
+        (ReadWritePaths=). Si se borra y se vuelve a crear con el gate en marcha, ese montaje desaparece y el gate ve el
+        de ahora de solo lectura: no puede escribir. Si sigue así VIEW_LOST_S, lo dice y vuelve a arrancar (un montaje
+        nuevo), como mucho una vez cada VIEW_RESTART_S."""
+        d = config.existing_state_dir()
+        lost = False
+        if d is not None:
+            try:
+                lost = os.stat(d).st_nlink == 0 or not os.access(d, os.W_OK)
+            except OSError:
+                lost = False
+        now = time.monotonic()
+        if not lost:
+            self.view_lost_since = None
+            return
+        if self.view_lost_since is None:
+            self.view_lost_since = now
+            return
+        if now - self.view_lost_since < VIEW_LOST_S or self.restart_needed:
+            return
+        rd = config.run_dir()
+        stamp = os.path.join(str(rd) if rd is not None else SOCK_DIR, "gate-view-restart")
+        try:
+            last = os.stat(stamp).st_mtime
+        except OSError:
+            last = 0.0
+        if time.time() - last < VIEW_RESTART_S:
+            return
+        with contextlib.suppress(OSError):
+            os.makedirs(os.path.dirname(stamp), mode=0o700, exist_ok=True)
+            with open(stamp, "w", encoding="ascii") as f:
+                f.write(str(int(time.time())))
+        self._event("self_state_view", path=str(d))
+        print("  ⚠ " + tr("Arx's gate: {path} was deleted and created again while it ran; it starts again to write in "
+                         "it", path=str(d)), flush=True)
+        self.restart_needed = True
+
     def _rest_back(self) -> None:
         """El apagado ya no sigue, pero los directorios de Arx no son los de este arranque (se desmontaron y aún no han
         vuelto): el disco sigue en reposo, nada se escribe en el disco raíz y lo apartado espera en memoria y en /run.
         En cuanto vuelven, se escribe todo en orden. Si pasan REMOUNT_WAIT_S, lo dice (al diario, y en un evento que se
         escribe cuando vuelven)."""
         self._rest(False)
+        covered = config.take_covered()
+        if covered:
+            self._event("self_place_covered", paths=covered)
         held = config.rest_held()
         now = time.monotonic()
         if held is None:
@@ -2069,7 +2132,9 @@ class Keeper:
             vitals.swallowed("selfprotect.Keeper._resume", _err)
             down = False
         if down:
+            self._resumed = True        # los montajes de la marca, no los de ahora (ya puede haber desmontado)
             self._shutdown_begins(min(mono, now))
+            self._resumed = False
             return
         self._rest(False)               # lo apartado desde que arrancó, al disco (si sus directorios están)
         self._unmark()
@@ -2140,8 +2205,11 @@ class Keeper:
         # ningún apagado en curso, comprobado (tras una cancelación tardía el gestor puede seguir en «stopping» hasta que
         # se para shutdown.target: entonces basta con que nada pendiente vaya a terminar un apagado)
         if ready and (shutdown_cancelled() or (r.get("late") and shutdown_pending() is False)):
-            mode = return_mode()
-            if mode == "replace" or now - r["since"] >= MOUNT_GRACE_S:
+            mode = return_mode(self.local_mounts)
+            if mode != "replace":
+                # el temporizador de rearranque, no: lo que arranca por su cuenta arrastraría local-fs.target
+                ready = [u for u in ready if u != "arx-revive.timer"]
+            if ready and (mode == "replace" or now - r["since"] >= MOUNT_GRACE_S):
                 self._start_units(ready, mode)
         r["next"] = now + r["delay"]
         r["delay"] = min(r["delay"] * 2, RETURN_STEP_MAX_S)
@@ -2155,17 +2223,21 @@ class Keeper:
                 self.stuck_at = self.jobless_since = None
                 self.returning = self.settle = None
                 self.shutdown_jobs = shutdown_job_ids()
-                self._mark(self.shutdown_at)
+                # lo que local-fs.target requiere y está montado ahora: lo único que se pedirá si se cancela
+                self.local_mounts = mark_mounts() if now is not None and self._resumed else local_mounts_now()
+                self._mark(self.shutdown_at, self.local_mounts)
             self._rest(True)
 
     @staticmethod
-    def _mark(mono: float) -> None:
-        """El apagado que sigue el gate, en /run (su comienzo): lo retoma un gate que vuelve a arrancar, y el guardián
+    def _mark(mono: float, mounts: list | None = None) -> None:
+        """El apagado que sigue el gate, en /run: su comienzo, el arranque (boot_id) y los montajes que local-fs.target
+        requería y estaban en marcha. Lo retoma un gate que vuelve a arrancar (si es válida: valid_mark), y el guardián
         lo usa para la huella de su aviso (ver stuck_key)."""
         try:
             os.makedirs(os.path.dirname(SHUTDOWN_MARK), mode=0o700, exist_ok=True)
-            with open(SHUTDOWN_MARK, "w", encoding="utf-8") as f:
-                json.dump({"mono": mono}, f)
+            fd = os.open(SHUTDOWN_MARK, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump({"mono": mono, "boot": _boot_id(), "mounts": list(mounts or [])}, f)
         except OSError as _err:
             vitals.swallowed("selfprotect.Keeper._mark", _err)
 
@@ -4280,6 +4352,9 @@ FOLLOW_S = 1.0
 SHUTDOWN_STUCK_S = 300.0
 STUCK_RETRY_S = 30.0      # después, lo que siga parado (un trabajo de parada que aún esperaba) se vuelve a arrancar
 LATE_CANCEL_S = 30.0
+PLACES_EVERY_S = 5.0      # con el disco en marcha, cada cuánto se mira que los directorios de Arx siguen en su sitio
+VIEW_LOST_S = 10.0        # el gate sin poder escribir en su directorio de estado, antes de volver a arrancar
+VIEW_RESTART_S = 600.0    # y como mucho una vez cada tanto
 # Tras un apagado, el disco vuelve cuando los directorios de Arx vuelven a estar montados; si en REMOUNT_WAIT_S no
 # vuelven, se dice (el gate al diario, el guardián por los canales)
 REMOUNT_WAIT_S = 120.0
@@ -4493,34 +4568,99 @@ class ShutdownWait:
         return now - self.clear_since >= PENDING_CONFIRM_S
 
 
-def shutdown_mark() -> float | None:
-    """El apagado que seguía el gate anterior en este mismo arranque (o antes de un soft-reboot): su comienzo."""
+def _boot_id() -> str | None:
     try:
-        with open(SHUTDOWN_MARK, encoding="utf-8") as f:
-            return min(float(json.load(f).get("mono")), time.monotonic())
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+            return f.read(64).strip() or None
+    except OSError:
+        return None
+
+
+def _mark_doc() -> dict | None:
+    """Lo que dice la marca: un fichero normal del mismo dueño (root), sin escritura para nadie más, con su comienzo."""
+    try:
+        fd = os.open(SHUTDOWN_MARK, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if st.st_mode & 0o170000 != 0o100000 or st.st_size > 65536 or st.st_mode & 0o022 or \
+                (hasattr(os, "geteuid") and st.st_uid != os.geteuid()):
+            return None
+        doc = json.loads(os.read(fd, 65536).decode("utf-8", "replace"))
+        doc["mono"] = min(float(doc.get("mono")), time.monotonic())
+        return doc
     except (OSError, ValueError, TypeError, AttributeError):
         return None
+    finally:
+        os.close(fd)
+
+
+def shutdown_mark() -> float | None:
+    """El apagado que seguía el gate anterior en este mismo arranque (o antes de un soft-reboot): su comienzo."""
+    doc = _mark_doc()
+    return None if doc is None else doc["mono"]
+
+
+def mark_mounts() -> list[str]:
+    """Los montajes que local-fs.target requiere y estaban en marcha cuando empezó el apagado de la marca."""
+    doc = _mark_doc() or {}
+    return [m for m in (doc.get("mounts") or []) if isinstance(m, str) and m.endswith(".mount")]
+
+
+def shutdown_seen() -> bool | None:
+    """¿Ha empezado un apagado en este arranque, según el gestor? shutdown.target salió alguna vez de inactivo
+    (InactiveExitTimestampMonotonic), o hay uno en curso. None si no se pudo leer."""
+    from arx import sdbus
+    props = sdbus.show("shutdown.target", ("InactiveExitTimestampMonotonic",))
+    if props:
+        try:
+            if int(props.get("InactiveExitTimestampMonotonic") or 0) > 0:
+                return True
+        except (TypeError, ValueError):
+            pass
+    pending = shutdown_pending()
+    if pending:
+        return True
+    return None if not props or pending is None else False
+
+
+def valid_mark() -> bool:
+    """¿La marca es del gate y de este arranque, con un apagado visto? Un fichero normal de root sin escritura para nadie
+    más, del mismo arranque (boot_id) y con un apagado que el gestor ha visto (shutdown_seen). Una marca que no lo es no
+    cuenta: se borra."""
+    doc = _mark_doc()
+    if doc is None:
+        return False
+    if doc.get("boot") != _boot_id() or shutdown_seen() is not True:
+        with contextlib.suppress(OSError):
+            os.unlink(SHUTDOWN_MARK)
+        return False
+    return True
 
 
 def gate_places() -> None:
     """El gate, al arrancar y antes de escribir nada: si sigue un apagado que seguía el anterior, o el disco aún no ha
-    vuelto (su marca), el disco reposa desde ya; los directorios donde escribe Arx, los de este arranque: los que dejó en
-    /run el gate anterior en ese caso (si son de este arranque: la misma raíz y la misma cuenta de soft-reboots), o los
-    de ahora, que deja en /run para el guardián y el vigía."""
+    vuelto (su marca, si es válida: valid_mark), el disco reposa desde ya; los directorios donde escribe Arx, los de este
+    arranque: los que dejó en /run el gate anterior en ese caso (si son de este arranque: la misma raíz y la misma cuenta
+    de soft-reboots), o los de ahora, que deja en /run para el guardián y el vigía."""
     from arx import sdbus
     soft = sdbus.manager_property("SoftRebootsCount")
     soft = soft if isinstance(soft, int) and not isinstance(soft, bool) else None
-    mark = shutdown_mark()
-    doc = config.published_doc(soft) if mark is not None else None
-    if mark is not None and doc is None:
-        mark = None                     # de otro arranque (otra raíz o un soft-reboot): no vale
-    if mark is not None:
+    mark = valid_mark()
+    doc = config.published_doc(soft) if mark else None
+    if mark and doc is None:
+        mark = False                    # de otro arranque (otra raíz o un soft-reboot): no vale
+        with contextlib.suppress(OSError):
+            os.unlink(SHUTDOWN_MARK)
+    if mark:
         config.disk_rest(True)
     if doc is not None:
         config.remember_places(doc["places"], doc["mounts"])
     else:
         config.remember_places(None, active_mounts(config.place_paths()))
         config.publish_places(soft)
+    config.set_places_judge(judge_places)
 
 
 def mount_unit_name(path: str) -> str:
@@ -4561,55 +4701,68 @@ def active_mounts(paths: list[str]) -> list[str]:
 
 def local_fs_ready() -> bool:
     """¿Puede arrancarse algo con «replace» sin arrastrar un local-fs.target que falle? En marcha, o con todo lo que
-    requiere (sus montajes) en marcha. Sin poder saberlo, sí (como siempre)."""
+    requiere (sus montajes) en marcha. Sin poder saberlo, no."""
     from arx import sdbus
     props = sdbus.show("local-fs.target", ("ActiveState", "Requires"))
-    if not props or props.get("ActiveState") in ("active", None):
+    if not props or not props.get("ActiveState"):
+        return False
+    if props.get("ActiveState") == "active":
         return True
     req = [u for u in str(props.get("Requires") or "").split() if u]
     if not req:
         return True
-    got = sdbus.show_many(tuple(req), ("ActiveState",)) or {}
-    return all((got.get(u) or {}).get("ActiveState") == "active" for u in req)
+    got = sdbus.show_many(tuple(req), ("ActiveState",))
+    return got is not None and all((got.get(u) or {}).get("ActiveState") == "active" for u in req)
 
 
-def request_local_mounts() -> list[str]:
-    """Con local-fs.target parado (un apagado cancelado después de desmontar), los montajes que requiere y no están, uno
-    a uno con «replace»: lo que haría arrancarlo, sin arrancarlo (si uno falla, local-fs.target fallaría y su
-    OnFailure= pondría el sistema en modo de emergencia). Devuelve los que pidió."""
+def local_mounts_now() -> list[str]:
+    """Los montajes que local-fs.target requiere y están en marcha ahora (al empezar un apagado: los que volverán)."""
+    from arx import sdbus
+    props = sdbus.show("local-fs.target", ("Requires",)) or {}
+    req = [u for u in str(props.get("Requires") or "").split() if u.endswith(".mount")]
+    got = (sdbus.show_many(tuple(req), ("ActiveState",)) or {}) if req else {}
+    return [u for u in req if (got.get(u) or {}).get("ActiveState") == "active"]
+
+
+def request_local_mounts(only: list[str] | None = None) -> list[str]:
+    """Con local-fs.target parado (un apagado cancelado después de desmontar), de los montajes que requiere, los que
+    estaban en marcha cuando empezó el apagado (`only`) y ya no lo están, uno a uno y sin arrastrar nada
+    («ignore-requirements»: ni local-fs.target, cuyo OnFailure= pondría el sistema en modo de emergencia si uno falla,
+    ni la red que quiera un montaje de red). Uno que el operador había desmontado antes, no. Devuelve los que pidió."""
     from arx import sdbus
     props = sdbus.show("local-fs.target", ("ActiveState", "Requires")) or {}
     if props.get("ActiveState") in ("active", "activating", None):
         return []
-    req = [u for u in str(props.get("Requires") or "").split() if u.endswith(".mount")]
-    got = sdbus.show_many(tuple(req), ("ActiveState",)) or {} if req else {}
+    req = [u for u in str(props.get("Requires") or "").split() if u.endswith(".mount") and u in (only or [])]
+    got = (sdbus.show_many(tuple(req), ("ActiveState",)) or {}) if req else {}
     return [u for u in req if (got.get(u) or {}).get("ActiveState") not in ("active", "activating")
-            and sdbus.start_unit(u, mode="replace")]
+            and sdbus.start_unit(u, mode="ignore-requirements")]
 
 
 MOUNT_GRACE_S = 10.0   # tras una cancelación, lo que se espera a los montajes antes de arrancar sin arrastrar nada
 
 
-def return_mode() -> str:
-    """Cómo arrancar lo que vuelve tras una cancelación: «replace» (con sus dependencias, también la red) si local-fs.target
-    está en marcha o puede volver sin fallar; si no, «ignore-requirements»: solo lo de Arx, sin arrastrar un
-    local-fs.target que fallaría. Antes se piden los montajes de este arranque y los que local-fs.target requiere."""
-    request_local_mounts()
+def return_mode(local_mounts: list[str] | None = None) -> str:
+    """Cómo arrancar lo que vuelve tras una cancelación: «replace» si local-fs.target está en marcha o puede volver sin
+    fallar; si no, «ignore-requirements»: solo lo de Arx, sin arrastrar un local-fs.target que fallaría. Antes se piden
+    los montajes que local-fs.target requiere y estaban en marcha cuando empezó el apagado (`local_mounts`)."""
+    request_local_mounts(local_mounts)
     return "replace" if local_fs_ready() else "ignore-requirements"
 
 
 def request_mounts() -> list[str]:
-    """Pide a systemd, con «replace», los montajes que cubrían los directorios de Arx en este arranque y ya no están en
-    marcha: tras un apagado cancelado después de desmontarlos, los vuelve a montar (y para umount.target, con el que
-    chocan). Solo esos: una unidad de montaje que aparezca después para esas rutas no se pide. Las unidades de Arx no
-    dependen de ellos: si un montaje falla, Arx arranca igual y espera a sus directorios. Devuelve las que pidió."""
+    """Pide a systemd los montajes que cubrían los directorios de Arx en este arranque y ya no están en marcha: tras un
+    apagado cancelado después de desmontarlos, los vuelve a montar. Solo esos: una unidad de montaje que aparezca después
+    para esas rutas no se pide. Las unidades de Arx no dependen de ellos: si un montaje falla, Arx arranca igual, con el
+    disco en reposo, y lo dice. Devuelve las que pidió."""
     from arx import sdbus
     asked = []
     for unit in config.places_mounts():
         props = sdbus.show(unit, ("LoadState", "ActiveState")) or {}
         if props.get("LoadState") != "loaded" or props.get("ActiveState") in ("active", "activating"):
             continue
-        if sdbus.start_unit(unit, mode="replace"):
+        # sin arrastrar nada (ni local-fs.target ni la red de un montaje de red); los de antes van primero (en orden)
+        if sdbus.start_unit(unit, mode="ignore-requirements"):
             asked.append(unit)
     return asked
 
@@ -4643,6 +4796,28 @@ def service_places() -> None:
     soft = sdbus.manager_property("SoftRebootsCount")
     doc = config.published_doc(soft if isinstance(soft, int) and not isinstance(soft, bool) else None)
     config.remember_places(*((doc["places"], doc["mounts"]) if doc else (None, None)))
+    config.set_places_judge(judge_places)
+
+
+def judge_places(paths: list[str]) -> tuple[list[str], list[str]]:
+    """De los directorios que ya no están en su sistema de ficheros: (los desmontados de verdad, los que tienen otro
+    sistema de ficheros encima). Desmontado: una de las unidades de montaje que lo cubrían en este arranque ya no está
+    en marcha (o no se puede saber). Si todas siguen en marcha, nada se desmontó: hay otro sistema de ficheros montado
+    encima (alguien montó algo, o un montaje que llegó tarde), y eso no es un reposo."""
+    from arx import sdbus
+    recorded = config.places_mounts()
+    away, covered = [], []
+    for path in paths:
+        units = [u for u in mount_units_for(path) if u in recorded]
+        if not units:
+            covered.append(path)
+            continue
+        got = sdbus.show_many(tuple(units), ("ActiveState",))
+        if got is None or any((got.get(u) or {}).get("ActiveState") != "active" for u in units):
+            away.append(path)
+        else:
+            covered.append(path)
+    return away, covered
 
 
 def stuck_key(mono: float | None = None) -> str:
@@ -5209,6 +5384,21 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("that many events while a shutdown is pending is unusual: look at what was running "
                                   "on the server then"),
                         "fp_key": f"self_tamper|rest_overflow|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_state_view":   # 0.1.2 · apagado: el directorio de estado, borrado y vuelto a crear
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("{path} was deleted and created again while Arx's gate ran; the gate started "
+                                     "again to write in it", path=e.get("path")),
+                        "why": tr("nothing legitimate deletes Arx's directories while it runs: look at who did it"),
+                        "fp_key": f"self_tamper|state_view|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_place_covered":   # 0.1.2 · apagado: otro sistema de ficheros montado sobre un directorio de Arx
+            paths = ", ".join(str(x) for x in (e.get("paths") or []))
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("there is another filesystem mounted over {paths}, where Arx writes: Arx takes it "
+                                     "as its directory from now on and goes on", paths=paths),
+                        "why": tr("nothing legitimate mounts something over Arx's directories while it runs (a mount "
+                                  "that arrives late after boot also shows like this): look at who mounted it and "
+                                  "what is under it"),
+                        "fp_key": f"self_tamper|place_covered|{paths}|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_disk_away":   # 0.1.2 · apagado: los directorios de Arx tardaron en volver a montarse
             paths = ", ".join(str(x) for x in (e.get("paths") or []))
             out.append({"sev": "high", "kind": "self_tamper",

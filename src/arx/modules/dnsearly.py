@@ -691,6 +691,7 @@ def run_service(cfg: dict | None = None) -> int:
     # (y si sus directorios no son los de este arranque, tampoco: se desmontaron y no han vuelto; los que dejó el gate)
     try:
         selfprotect.service_places()
+        config.enforce_rest()            # con el disco en reposo, nada escribe en sus directorios por ningún camino
     except Exception as _err:  # noqa: BLE001 - sin poder saberlo, los de ahora
         vitals.swallowed("dnsearly.run_service.places", _err)
     pending = _shutdown_pending()

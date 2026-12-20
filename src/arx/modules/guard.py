@@ -1213,10 +1213,19 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
 
 
 def _places_findings() -> list[dict]:
-    """Los directorios donde escribe Arx, borrados o sustituidos en su sitio sin desmontar nada: no es un reposo, es
-    otra cosa. Uno borrado se vuelve a crear con sus permisos; los dos se avisan en crítico, y Arx sigue en marcha."""
+    """Los directorios donde escribe Arx, borrados o sustituidos en su sitio, o con otro sistema de ficheros montado
+    encima, sin desmontar nada: no es un reposo, es otra cosa. Uno borrado se vuelve a crear con sus permisos; los tres
+    se avisan en crítico, y Arx sigue en marcha (con lo de ahora como sus directorios)."""
     got = config.places_check()
     out = []
+    for path in got["covered"]:
+        out.append({"kind": "self_tamper", "sev": "crit",
+                    "detail": tr("there is another filesystem mounted over {paths}, where Arx writes: Arx takes it as "
+                                 "its directory from now on and goes on", paths=path),
+                    "why": tr("nothing legitimate mounts something over Arx's directories while it runs (a mount that "
+                              "arrives late after boot also shows like this): look at who mounted it and what is "
+                              "under it"),
+                    "fp_key": f"self_tamper|place_covered|{path}|{int(time.time()) // 3600}"})
     for path in got["gone"]:
         mode = 0o750 if path == str(config.log_dir()) else 0o700
         try:
@@ -2939,40 +2948,25 @@ def _pending_shutdown_notice(cfg: dict) -> None:
                      name="arx-shutdown-notice", daemon=True).start()
 
 
-PLACES_POLL_S = 5.0
-_early_policy: list = []   # la decisión del SIGTERM, puesta ya mientras espera a sus directorios
+REMOUNT_REPEAT_S = 3600.0   # con sus directorios aún desmontados, cada cuánto se repite el aviso
 
 
-def _wait_for_places(cfg: dict) -> None:
-    """Arrancado con los directorios de Arx desmontados (un apagado cancelado después de desmontarlos, un montaje que
-    no vuelve): antes de poner en marcha nada, espera a que vuelvan, sin escribir nada en su lugar, con el vigía de
-    systemd al día; a los REMOUNT_WAIT_S lo dice por la consola y por los canales. El gate pide sus montajes mientras."""
-    from arx import notify
-    from arx.modules import gate as _gate, hangguard as _hangguard, response, selfprotect
-    config.disk_rest(True)
-    # mientras espera, un SIGTERM se decide como siempre (apagado, actualización de Arx o tu palabra)
-    if selfprotect.settings(cfg)["enabled"] and threading.current_thread() is threading.main_thread():
-        _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record, unit="arx.service" if
-                                                _hangguard.in_service() else None).install(), None)
-        _early_policy.append(True)
-    print(tr("Arx: {paths} is not mounted; waiting for it before starting (nothing is written in its place)",
-             paths=", ".join(config.places_away())), flush=True)
-    t0 = time.monotonic()
-    told = None
-    while config.places_away():
-        _gate._sd_notify("WATCHDOG=1")
-        if told is None and time.monotonic() - t0 >= selfprotect.REMOUNT_WAIT_S:
-            paths = ", ".join(config.places_away())
-            told = tr("{paths} is not the directory of this boot: it was unmounted and has not come back. Arx writes "
-                      "nothing in its place and keeps what it would write in memory and in /run until it is mounted "
-                      "again", paths=paths)
-            print("  ⚠ " + told, flush=True)
-            _quietly(lambda: notify.send(told, cfg, budget_s=30.0), None)
-        time.sleep(PLACES_POLL_S)
+def _rest_round(cfg: dict, told: float | None) -> tuple[bool, float | None]:
+    """Una vuelta con el disco en reposo y ningún apagado en curso: lo que haya publicado el gate desde entonces (si ya
+    no está desmontado, vuelve), el disco otra vez si sus directorios están; si no, lo que espera en memoria pasa a
+    /run, y a los REMOUNT_WAIT_S se dice, y se repite cada REMOUNT_REPEAT_S. Devuelve (sigue en reposo, último aviso)."""
+    from arx.modules import logchain, selfprotect
+    if config.rest_held() is not None:
+        _quietly(selfprotect.service_places, None)
     config.disk_rest(False)
-    if told is not None:              # ya con el disco: al registro
-        _quietly(lambda: response.handle({"kind": "self_tamper", "sev": "high", "detail": told,
-                                          "fp_key": f"self_tamper|disk_away|{int(time.time()) // 3600}"}), None)
+    if not config.disk_resting():
+        return False, None
+    _quietly(logchain.spill_queue, 0)
+    held = config.rest_held() or 0
+    if held >= selfprotect.REMOUNT_WAIT_S and (told is None or time.monotonic() - told >= REMOUNT_REPEAT_S):
+        told = time.monotonic()
+        _quietly(lambda: _disk_away_notice(cfg), None)
+    return True, told
 
 
 def _disk_away_notice(cfg: dict) -> None:
@@ -3014,8 +3008,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     pending_wait = selfprotect.ShutdownWait()
     if service:
         _quietly(selfprotect.service_places, None)
-        if _quietly(config.places_away, []):
-            _quietly(lambda: _wait_for_places(cfg), None)
+        # con el disco en reposo, nada escribe en sus directorios por ningún camino (config.enforce_rest)
+        _quietly(config.enforce_rest, None)
     resting = pending or bool(service and _quietly(config.places_away, []))
     if resting:
         config.disk_rest(True)
@@ -3182,9 +3176,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _protect_cfg[0] = cfg
         from arx.modules import hangguard as _hangguard
         _unit = "arx.service" if _hangguard.in_service() else None   # también con cgroup v1
-        if not _early_policy:          # ya puesta si arrancó esperando a sus directorios (_wait_for_places)
-            _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record, unit=_unit).install()
-                     if selfprotect.settings(cfg)["enabled"] else None, None)
+        _quietly(lambda: selfprotect.StopPolicy(cfg, record=response.record, unit=_unit).install()
+                 if selfprotect.settings(cfg)["enabled"] else None, None)
         if response._is_linux_root():   # verificación de 0c8abc4: el relevo de los secretos al gate que vuelve, en segundos
             _quietly(selfprotect.start_secrets_relay, None)
     if not once:
@@ -3209,21 +3202,18 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _quietly(lambda: _pending_shutdown_notice(cfg), None)
     # B1 (revisión 0.1.2, 04-B1): lo ya enviado a la consola en esta sesión, acotado (crecía sin fin con la flota)
     reported = _Recent(REPORTED_MAX)
-    away_told = False
+    away_told = None
     while True:
         if pending and _quietly(pending_wait.over, False):
             pending = False             # el apagado se canceló
+        if service and not resting and _quietly(config.places_away, []):
+            resting = True              # uno de sus directorios se desmontó con todo en marcha: el disco, en reposo
+            config.disk_rest(True)
+            _quietly(sensors.follow_stop, None)
         if resting and not pending:     # el disco y el seguidor del diario, otra vez: con los directorios de este arranque
-            config.disk_rest(False)
-            if not config.disk_resting():
-                resting = False
+            resting, away_told = _rest_round(cfg, away_told)
+            if not resting:
                 _quietly(sensors.follow_start, False)
-            else:                       # sin fecha de vuelta: lo que espera en memoria, a /run
-                from arx.modules import logchain
-                _quietly(logchain.spill_queue, 0)
-                if not away_told and (config.rest_held() or 0) >= selfprotect.REMOUNT_WAIT_S:
-                    away_told = True
-                    _quietly(lambda: _disk_away_notice(cfg), None)
         # Revisión 0.1.2, 04-A1/A3: la cabecera del bucle estaba FUERA del try. Con el disco lleno, el primer bloqueo
         # que vencía (expire_blocks → registro → ENOSPC) mataba al servicio; systemd lo rearrancaba y el arranque volvía
         # a escribir: un bucle de reinicios cada 10 s, ciego y sin un aviso. Ahora cada paso de la cabecera va por su

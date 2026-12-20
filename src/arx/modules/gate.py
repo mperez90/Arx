@@ -2243,6 +2243,12 @@ def run_service(cfg: dict | None = None) -> int:
                 last_self = time.monotonic()
                 if _leave_if_final(g):
                     break
+                if getattr(keeper, "restart_needed", False):
+                    # su directorio de estado se borró y se volvió a crear: el montaje que le dio systemd era el del
+                    # anterior; uno nuevo, arrancando otra vez (systemd lo vuelve a arrancar: Restart=on-failure)
+                    g.release()   # gatefix: el grupo de permiso primero, con lo pendiente contestado
+                    _append_events(list(g.queue))
+                    os._exit(RESTART_EXIT)
                 try:                                  # rc12: `arx profile --gate`, medido dentro del gate
                     selfprofile.maybe_start(gate=True)
                 except Exception as _err:  # noqa: BLE001 - perfilar nunca tumba el gate

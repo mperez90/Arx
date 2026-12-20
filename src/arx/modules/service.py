@@ -83,10 +83,17 @@ UNSET_ENV = ("LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT GLIBC_TUNABLES PYTHONPATH PYTH
 def unit_text(exec_start: str, enforce: bool = False) -> str:
     return f"""[Unit]
 Description=Arx - autonomous defensive agent
-After=network-online.target
-Wants=network-online.target
+# Its place in the boot and in a shutdown, written out and only as order: starting it (at boot, its own restart, the
+# revive timer, after a cancelled shutdown) never pulls in other units. With the default dependencies it would pull in
+# sysinit.target and local-fs.target, and after a cancelled shutdown with a mount that cannot come back,
+# local-fs.target would fail and its OnFailure= would put the system in emergency mode.
+DefaultDependencies=no
+After=sysinit.target basic.target local-fs.target network-online.target
+Conflicts=shutdown.target
+Before=shutdown.target
 # After the mounts of its state and log directories, when they have their own (only order: a mount that fails does not
-# keep it from starting; then it waits for them and says so, and the gate asks systemd to mount them again).
+# keep it from starting; then it watches with its disk at rest and says so, and the gate asks systemd to mount them
+# again).
 After=var.mount var-lib.mount var-lib-arx.mount var-log.mount var-log-arx.mount
 StartLimitIntervalSec=600
 StartLimitBurst=10
@@ -178,6 +185,11 @@ WantedBy=sysinit.target
 def down_unit_text(exec_start: str) -> str:
     return f"""[Unit]
 Description=Arx - report its real systemd restart state
+# Only order (see arx.service): when systemd starts it on a failure of arx.service, it pulls in nothing else.
+DefaultDependencies=no
+After=sysinit.target local-fs.target
+Conflicts=shutdown.target
+Before=shutdown.target
 
 [Service]
 Type=oneshot
@@ -211,6 +223,11 @@ def revive_unit_text() -> str:
     systemctl = shutil.which("systemctl") or "/usr/bin/systemctl"
     return f"""[Unit]
 Description=Arx - start it again if it is down after a failure
+# Only order (see arx.service): when its timer starts it, it pulls in nothing else.
+DefaultDependencies=no
+After=sysinit.target local-fs.target
+Conflicts=shutdown.target
+Before=shutdown.target
 
 [Service]
 Type=oneshot
@@ -1059,15 +1076,32 @@ def status() -> int:
     return 0
 
 
+def _rest_if_away() -> None:
+    """`arx service stopped` y `arx service down` corren cuando arx.service se para o falla, también con los
+    directorios de Arx desmontados tras un apagado cancelado: entonces, con el disco en reposo, como el guardián (lo que
+    escribirían espera en memoria y en /run; en su lugar, nada)."""
+    try:
+        if os.geteuid() != 0:
+            return
+        from arx.modules import selfprotect
+        selfprotect.service_places()
+        config.enforce_rest()
+        if config.places_away():
+            config.degrade_when_unwritable(True)
+            config.disk_rest(True)
+    except Exception as _err:  # noqa: BLE001 - sin poder saberlo, como siempre
+        from arx.modules import vitals
+        vitals.swallowed("service._rest_if_away", _err)
+
+
 def run(action: str, exec_start: str | None = None, enforce: bool = False) -> int:
     if action == "restore":
         from arx.modules import response
         print(response.boot_restore())
         return 0
-    if action == "stopped":
-        return stopped()
-    if action == "down":
-        return down()
+    if action in ("stopped", "down"):
+        _rest_if_away()
+        return stopped() if action == "stopped" else down()
     if action == "install":
         return install(exec_start, enforce)
     if action == "uninstall":

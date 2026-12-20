@@ -441,6 +441,78 @@ def disk_resting() -> bool:
     return _rest["on"]
 
 
+# Con el disco en reposo, en los procesos de servicio (el guardián y el vigía), nada escribe en los directorios de Arx
+# por ningún camino: un gancho de auditoría (sys.addaudithook) niega con EROFS crear, abrir para escribir, renombrar,
+# enlazar, borrar o cambiar ficheros bajo ellos, como un sistema de ficheros de solo lectura. Así ninguna parte que
+# escriba por su cuenta (la reserva de disco, las copias para recuperar lo cifrado, un cerrojo) lo hace en el directorio
+# del disco raíz que queda en su sitio tras desmontarlo. El directorio de ejecución (/run) no cuenta, y lo que debe
+# escribirse aunque el disco repose lo pide así (write_json con despite_rest).
+_REST_EVENTS = frozenset({"open", "os.mkdir", "os.rename", "os.link", "os.symlink", "os.remove", "os.rmdir",
+                          "os.truncate", "os.chmod", "os.chown", "os.utime", "shutil.copyfile", "shutil.copymode",
+                          "shutil.copystat", "shutil.copytree", "shutil.rmtree", "shutil.move", "sqlite3.connect"})
+_WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_CREAT | os.O_TRUNC | os.O_APPEND
+_rest_guard = {"on": False, "roots": ()}
+_despite = threading.local()
+
+
+def _rest_paths(event: str, args: tuple) -> list:
+    """Las rutas que ese evento escribiría (vacío si no escribe)."""
+    if event == "open":
+        path, mode, flags = (tuple(args) + (None, None, None))[:3]
+        writes = (isinstance(flags, int) and flags & _WRITE_FLAGS) or \
+            (isinstance(mode, str) and any(c in mode for c in "wax+"))
+        return [path] if writes else []
+    if event == "sqlite3.connect":
+        return [args[0]] if args else []
+    if event in ("os.rename", "os.link", "shutil.copyfile", "shutil.copytree", "shutil.move"):
+        return list(args[:2])
+    if event == "os.symlink":
+        return [args[1]] if len(args) > 1 else []
+    return [args[0]] if args else []
+
+
+def _rest_audit(event: str, args: tuple) -> None:
+    if not _rest["on"] or event not in _REST_EVENTS or getattr(_despite, "on", False):
+        return
+    roots = _rest_guard["roots"]
+    if not roots:
+        return
+    for path in _rest_paths(event, args):
+        if isinstance(path, int) or path is None:
+            continue
+        try:
+            p = os.path.abspath(os.fsdecode(path))
+        except (TypeError, ValueError):
+            continue
+        if any(p == r or p.startswith(r + os.sep) for r in roots):
+            run = run_dir()
+            if run is not None and (p == str(run) or p.startswith(str(run) + os.sep)):
+                continue
+            raise OSError(errno.EROFS, "the disk is at rest", p)
+
+
+def enforce_rest(roots: list[str] | None = None) -> None:
+    """En un proceso de servicio: con el disco en reposo, nada escribe en los directorios de Arx (ver arriba). Una vez
+    por proceso; `roots`, los directorios (por defecto, los recordados con remember_places)."""
+    _rest_guard["roots"] = tuple(os.path.abspath(r) for r in (roots if roots is not None else
+                                                              (_places["ref"] or {}).keys()))
+    if not _rest_guard["on"]:
+        _rest_guard["on"] = True
+        import sys
+        sys.addaudithook(_rest_audit)
+
+
+@contextlib.contextmanager
+def rest_exempt():
+    """Lo que debe escribirse aunque el disco repose (el contador de un código, con el directorio de estado montado)."""
+    prev = getattr(_despite, "on", False)
+    _despite.on = True
+    try:
+        yield
+    finally:
+        _despite.on = prev
+
+
 def rest_held() -> float | None:
     """Cuántos segundos lleva el disco sin poder volver porque sus directorios no son los de este arranque; None si no."""
     held = _rest.get("held")
@@ -456,7 +528,10 @@ def rest_held() -> float | None:
 # del gestor: el guardián y el vigía usan esa, y un gate que vuelve a arrancar mientras el disco no ha vuelto, también
 # (si / o esa cuenta cambiaron, ya no vale: es otro arranque).
 PLACES_FILE = "disk-places.json"
-_places: dict = {"ref": None, "mounts": []}   # y las unidades de montaje que los cubrían, en marcha en ese arranque
+_places: dict = {"ref": None, "mounts": [], "judge": None, "covered": []}
+# mounts: las unidades de montaje que los cubrían, en marcha en ese arranque; judge: quien decide, de los que ya no están
+# en su sistema de ficheros, cuáles se desmontaron de verdad (una de esas unidades ya no está en marcha) y cuáles tienen
+# otro sistema de ficheros montado encima (las unidades siguen en marcha); covered: estos últimos, para avisar
 
 
 def log_dir() -> Path:
@@ -513,7 +588,44 @@ def places_mounts() -> list[str]:
 
 
 def forget_places() -> None:
-    _places.update(ref=None, mounts=[])
+    _places.update(ref=None, mounts=[], judge=None, covered=[])
+
+
+def set_places_judge(judge) -> None:
+    """`judge(paths) -> (fuera, encima)`: de los directorios que ya no están en su sistema de ficheros, los que se
+    desmontaron de verdad y los que tienen otro sistema de ficheros montado encima."""
+    _places["judge"] = judge
+
+
+def take_covered() -> list[str]:
+    """Los directorios con otro sistema de ficheros encima vistos desde la última vez (ya tomados como los de ahora)."""
+    out, _places["covered"] = list(_places["covered"]), []
+    return out
+
+
+def _raw_away() -> list[str]:
+    ref = _places["ref"]
+    if not ref:
+        return []
+    return [path for path, want in ref.items() if isinstance(want, dict) and not _same_fs(_fs_id(path), want)]
+
+
+def _judged(raw: list[str]) -> list[str]:
+    """De `raw`, los desmontados de verdad. Los que tienen otro sistema de ficheros encima no son un reposo: se toman
+    como los de ahora y quedan en `covered` para avisar."""
+    judge = _places["judge"]
+    if not raw or judge is None:
+        return raw
+    try:
+        away, covered = judge(raw)
+    except Exception:  # noqa: BLE001 - sin poder decidirlo, fuera (el disco reposa: nada se escribe en su lugar)
+        return raw
+    for path in covered:
+        if path in (_places["ref"] or {}):
+            _places["ref"][path] = _fs_id(path)
+            if path not in _places["covered"]:
+                _places["covered"].append(path)
+    return [p for p in raw if p in away]
 
 
 def places_known() -> bool:
@@ -521,27 +633,25 @@ def places_known() -> bool:
 
 
 def places_away() -> list[str]:
-    """De los directorios recordados, los que ya no están en el sistema de ficheros de este arranque (desmontados)."""
-    ref = _places["ref"]
-    if not ref:
-        return []
-    return [path for path, want in ref.items() if isinstance(want, dict) and not _same_fs(_fs_id(path), want)]
+    """De los directorios recordados, los que ya no están en el sistema de ficheros de este arranque porque se
+    desmontaron (ver set_places_judge)."""
+    return _judged(_raw_away())
 
 
 def places_check() -> dict:
-    """{"away": [...], "gone": [...], "replaced": [...]}: fuera (desmontados), y, de los que siguen en su sistema de
-    ficheros, los que ya no existen y los que son otro directorio (otro inodo) desde la última vez. Lo que se ve borrado
-    o sustituido se recuerda como está ahora: se dice una vez."""
-    out: dict = {"away": [], "gone": [], "replaced": []}
+    """{"away": [...], "covered": [...], "gone": [...], "replaced": [...]}: desmontados; con otro sistema de ficheros
+    encima (ya tomados como los de ahora); y, de los que siguen en su sistema de ficheros, los que ya no existen y los
+    que son otro directorio (otro inodo) desde la última vez. Lo borrado o sustituido se recuerda como está ahora: se
+    dice una vez."""
+    out: dict = {"away": places_away(), "covered": take_covered(), "gone": [], "replaced": []}
     ref = _places["ref"]
     if not ref:
         return out
     for path, want in ref.items():
-        if not isinstance(want, dict):
+        if not isinstance(want, dict) or path in out["away"]:
             continue
         now = _fs_id(path)
         if not _same_fs(now, want):
-            out["away"].append(path)
             continue
         ino = now.get("ino")
         if want.get("ino") is not None and ino is None:
@@ -1180,7 +1290,8 @@ def write_json(path: Path, data, soft: bool = False, despite_rest: bool = False)
     en reposo (lo poco que no puede esperar: el contador de un código de un solo uso)."""
     path = Path(path)
     with _write_lock(str(path)):
-        ok, wrote = _write_json_locked(path, data, soft, despite_rest)
+        with (rest_exempt() if despite_rest else contextlib.nullcontext()):
+            ok, wrote = _write_json_locked(path, data, soft, despite_rest)
     if wrote:
         _notify_written(path)
     return ok
@@ -1427,6 +1538,20 @@ def _acquire(fd: int, timeout: float, name: str) -> None:
             continue
 
 
+def _lock_path(sdir: Path, name: str) -> Path:
+    """El fichero del cerrojo: en el directorio de estado; con el disco en reposo, en el de ejecución (crear el cerrojo
+    también es escribir en el disco)."""
+    if _rests(sdir):
+        d = run_dir()
+        if d is not None:
+            try:
+                (d / "locks").mkdir(mode=0o700, parents=True, exist_ok=True)
+                return d / "locks" / f".{name}.lock"
+            except OSError:
+                pass
+    return sdir / f".{name}.lock"
+
+
 @contextlib.contextmanager
 def locked(name: str = "state", timeout: float | None = None):
     """Bloqueo exclusivo entre procesos y entre hilos sobre un fichero de estado (`flock`), reentrante en el mismo hilo
@@ -1447,7 +1572,7 @@ def locked(name: str = "state", timeout: float | None = None):
         finally:
             entry[1] -= 1
         return
-    fd = os.open(sdir / f".{name}.lock", os.O_RDONLY | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+    fd = os.open(_lock_path(sdir, name), os.O_RDONLY | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
     try:
         _acquire(fd, LOCK_WAIT_S if timeout is None else timeout, name)
     except BaseException:
@@ -1492,7 +1617,7 @@ def released(name: str = "state"):
     try:
         yield
     finally:
-        fd = os.open(sdir / f".{name}.lock", os.O_RDONLY | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+        fd = os.open(_lock_path(sdir, name), os.O_RDONLY | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
         try:
             _acquire(fd, LOCK_WAIT_S, name)
         except BaseException:

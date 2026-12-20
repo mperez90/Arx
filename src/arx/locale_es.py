@@ -9582,8 +9582,16 @@ ES = {
     "nothing legitimate swaps Arx's directories while it runs (restoring a copy is done with Arx stopped): look at who did it and what is missing from the one before":
         "nada legítimo cambia los directorios de Arx mientras está en marcha (una copia se restaura con Arx parado): "
         "mira quién lo hizo y qué falta del de antes",
-    "Arx: {paths} is not mounted; waiting for it before starting (nothing is written in its place)":
-        "Arx: {paths} no está montado; espera a que lo esté antes de arrancar (no se escribe nada en su lugar)",
+    "Arx's gate: {path} was deleted and created again while it ran; it starts again to write in it":
+        "gate de Arx: {path} se borró y se volvió a crear con el gate en marcha; vuelve a arrancar para escribir en él",
+    "{path} was deleted and created again while Arx's gate ran; the gate started again to write in it":
+        "{path} se borró y se volvió a crear con el gate de Arx en marcha; el gate volvió a arrancar para escribir en él",
+    "there is another filesystem mounted over {paths}, where Arx writes: Arx takes it as its directory from now on and goes on":
+        "hay otro sistema de ficheros montado sobre {paths}, donde escribe Arx: Arx lo toma como su directorio desde "
+        "ahora y sigue",
+    "nothing legitimate mounts something over Arx's directories while it runs (a mount that arrives late after boot also shows like this): look at who mounted it and what is under it":
+        "nada legítimo monta algo sobre los directorios de Arx mientras está en marcha (un montaje que llega tarde tras "
+        "el arranque también se ve así): mira quién lo montó y qué hay debajo",
     "DNS watch: its directory is not mounted yet; starting again to see it when it is back":
         "vigía de DNS: su directorio aún no está montado; vuelve a arrancar para verlo cuando vuelva",
     "a shutdown is in progress: Arx's gate takes codes again when it ends or is cancelled":

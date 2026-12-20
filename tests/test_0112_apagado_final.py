@@ -9,6 +9,7 @@
   · PID 1 ya es systemd-shutdown se sabe también por su nombre;
   · una salida aceptada sale aunque no se pueda crear su hilo, y la del vigía cabe en su plazo desde el SIGTERM;
   · desinstalar Arx hace que el gate olvide al vigía."""
+import contextlib
 import json
 import os
 import shutil
@@ -450,6 +451,7 @@ class _Gate(_Clean):
         os.makedirs(os.path.join(self.d, "s"))
         self.addCleanup(selfprotect.forget_identity)
         self.started, self.states, self.modes, self.stopped = [], {}, set(), []
+        self.local_fs = True       # local-fs.target en marcha (None: la función de verdad, con lo que dé la prueba)
         self.start_ok = True
         self.k = selfprotect.Keeper({"protect": {"enabled": True}})
 
@@ -467,7 +469,9 @@ class _Gate(_Clean):
                                   lambda u: "inactive" if states.get(u, "inactive") == "procs" else
                                   states.get(u, "inactive")), \
                 mock.patch.object(selfprotect, "_unit_procs", lambda u: states.get(u) in ("procs", "deactivating")), \
-                mock.patch.object(selfprotect, "rescue_mode", lambda: rescue):
+                mock.patch.object(selfprotect, "rescue_mode", lambda: rescue), \
+                (mock.patch.object(selfprotect, "local_fs_ready", lambda: self.local_fs) if self.local_fs is not None
+                 else contextlib.nullcontext()):
             self.k._follow_shutdown(now)
 
     def events(self, action):
