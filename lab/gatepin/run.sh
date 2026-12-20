@@ -230,8 +230,11 @@ RP=$(systemctl show -p MainPID --value arx-gate-relay)
 sleep 40
 journalctl -u arx-gate-relay --no-pager --since "-1 min" 2>/dev/null | grep arx-gate-relay | tail -3 | cut -c1-200 | sed 's/^/    · /'
 check "H1: el gate sano sigue con su conjunto ($SET0) y su backend fijado ahí" bash -c "[ -e '$SET0/g_link' ]"
-check "H1: y el intento de pasarle otro queda apuntado" bash -c \
-    "grep -q -E 'self_handover_refused|self_set_not_arx' /var/lib/arx/gate_events.jsonl"
+# (revisión N4: el relevo lanzado así no vio arrancar al gate, así que ni se lo ofrece: «no proof»; si se lo ofreciera,
+# el gate lo rechazaría y lo apuntaría)
+check "H1: y el intento de pasarle otro no llega a nada: el relevo no lo prueba, o el gate lo apunta" bash -c \
+    "grep -q -E 'self_handover_refused|self_set_not_arx' /var/lib/arx/gate_events.jsonl || \
+     python3 -c \"import json, sys; sys.exit(not str(json.load(open('/run/arx/gate-relay.json')).get('why') or '').startswith('no proof'))\""
 systemctl kill -s KILL arx-gate-relay >/dev/null 2>&1; sleep 2; systemctl reset-failed arx-gate-relay >/dev/null 2>&1
 python3 "$DIR/fakeset.py" "$LIB" remove
 

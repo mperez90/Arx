@@ -794,7 +794,7 @@ class RelayChecksTheGate(unittest.TestCase):
     IDENT = (1, 2, 3, 4, 5)
 
     def check(self, digest="ab", expect=("sha256", "ab"), interp=None, tampered=None, foreign=((), ()),
-              seen_since=150.0, started_ticks=20000, idents=None, seen=True):
+              seen_since=150.0, started_ticks=20000, idents=None, seen=True, changed=True):
         """`seen_since`: desde cuándo (reloj de arranque) ve el relevo el .pyz sin cambios; el gate nació a los
         started_ticks / 100 s del arranque. `idents`: las identidades que da el .pyz en cada stat (antes y después del
         resumen)."""
@@ -811,7 +811,7 @@ class RelayChecksTheGate(unittest.TestCase):
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, started_ticks)), \
                 mock.patch.object(gaterelay.os, "sysconf", lambda name: 100), \
                 mock.patch.object(gaterelay, "file_ident", lambda path: ids.pop(0) if ids else self.IDENT):
-            return gaterelay.verify_gate(777, expect, (self.IDENT, seen_since) if seen else None)
+            return gaterelay.verify_gate(777, expect, (self.IDENT, seen_since, changed) if seen else None)
 
     def test_the_program_of_the_accepted_package_passes(self):
         self.assertIsNone(self.check())
@@ -836,6 +836,8 @@ class RelayChecksTheGate(unittest.TestCase):
         self.assertIsNone(self.check(seen_since=199.9))
         self.assertIn("no proof", self.check(seen=False))
         self.assertIn("no proof", self.check(idents=[(9, 9, 9, 9, 9), (9, 9, 9, 9, 9)]))   # lo visto era otro
+        self.assertEqual(self.check(seen_since=500.0, changed=False),
+                         "no proof: the gate started before the relay was watching its program")
         self.assertIn("while it was being checked", self.check(idents=[self.IDENT, (1, 2, 3, 4, 6)]))
         import inspect
         self.assertNotIn("st_ctime ", inspect.getsource(gaterelay.code_ok))
@@ -848,11 +850,11 @@ class RelayChecksTheGate(unittest.TestCase):
         with mock.patch.object(gaterelay, "file_ident", lambda path: (1, 1, 1, 1, 1)), \
                 mock.patch.object(gaterelay, "_boottime", lambda: 20.0):
             r.observe_pyz()
-        self.assertEqual(r.pyz_seen, ((1, 1, 1, 1, 1), 10.0), "sin cambios: desde la primera vez")
+        self.assertEqual(r.pyz_seen, ((1, 1, 1, 1, 1), 10.0, False), "sin cambios: desde la primera vez")
         with mock.patch.object(gaterelay, "file_ident", lambda path: (1, 1, 1, 1, 2)), \
                 mock.patch.object(gaterelay, "_boottime", lambda: 30.0):
             r.observe_pyz()
-        self.assertEqual(r.pyz_seen, ((1, 1, 1, 1, 2), 30.0))
+        self.assertEqual(r.pyz_seen, ((1, 1, 1, 1, 2), 30.0, True))
 
     def test_the_same_criterion_as_the_guardians_handover(self):
         self.assertEqual(self.check(foreign=(["/run/systemd/system/arx-gate.service.d/x.conf"], [])), "foreign")

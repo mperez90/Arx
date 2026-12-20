@@ -259,7 +259,9 @@ def code_ok(pid: int, expect, seen: tuple | None = None) -> str | None:
     if not seen or seen[0] != before or started is None:
         return "no proof: the program was not watched from before the gate started"
     if started < seen[1]:
-        return "program changed after the gate started"
+        # lo que vio cambiar el relevo es posterior al arranque del gate; si es lo primero que vio, no se sabe
+        return "program changed after the gate started" if len(seen) > 2 and seen[2] else \
+            "no proof: the gate started before the relay was watching its program"
     return None
 
 
@@ -404,7 +406,8 @@ class Relay:
         self.cgroup = None
         self.keeper = None
         self.cfg: dict = {}
-        self.pyz_seen: tuple | None = None       # N4: (identidad del .pyz, desde cuándo sin cambios: reloj de arranque)
+        self.pyz_seen: tuple | None = None       # N4: (identidad del .pyz, desde cuándo sin cambios: reloj de
+        #                                            arranque, ¿lo vio cambiar el relevo?)
         self.probes: list[int] = []
         self.told: dict[tuple, str] = {}          # N2: a qué gate se le dijo que el relevo atiende las cuentas
 
@@ -437,7 +440,7 @@ class Relay:
         if ident is None:
             self.pyz_seen = None
         elif self.pyz_seen is None or self.pyz_seen[0] != ident:
-            self.pyz_seen = (ident, _boottime())
+            self.pyz_seen = (ident, _boottime(), self.pyz_seen is not None)   # (…, ¿lo vio cambiar?)
 
     def ask_local(self, req: dict, **_kw) -> dict | None:
         """N2: la ventana y los permisos del propio relevo, de su verificador en memoria (no por un socket)."""
