@@ -223,7 +223,8 @@ class SambaJournal(unittest.TestCase):
         line = "  " + human(ATTACKER, 41002, "u" * 3700, "WS").rstrip("\n")
         line = line + " " * (BUF - 1 - len(line))
         self.feed("15", [head(), line])
-        self.assertEqual(sensors.take_smb_lines(), [])   # aún puede seguir
+        with mock.patch.object(sensors.os.path, "exists", lambda p: True):   # su proceso sigue (N6: si no, se juzga)
+            self.assertEqual(sensors.take_smb_lines(), [])   # aún puede seguir
         self.feed("15", ["  {\"type\": \"Authentication\"}"])
         self.assertEqual(self.got(), [("fail", ATTACKER, "u" * 64)])
 
