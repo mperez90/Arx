@@ -9,6 +9,9 @@
 #     ejecuta (a una dirección de documentación, no llega a nada), una llave SSH añadida y un programa suelto en
 #     /usr/bin;
 #   · tras sellar, una cuenta nueva con sudo: el guardián avisa (account_new_powerful) y el inventario la señala;
+#   · §9-5: una cuenta normal (aviso medio), una de sistema (informativo), una con sudo (crítico), quitarle sudo (cambio
+#     de nivel, informativo) y un chmod 777 de un script que root ejecuta desde cron (sube a quien puede escribirlo),
+#     con el coste del recálculo y de lo que se mira en cada barrido;
 #   · los casos de la revisión independiente (rev-013-f1): una lista «carol, dave» en sudoers, un @include relativo
 #     (erin), un drop-in enlazado (frank), un script que root ejecuta desde cron y es de la cuenta (grace), el grupo kvm
 #     (henry, Medio), un ACL sobre un fichero que root ejecuta (ivan), una contraseña vacía en passwd sin línea en
@@ -285,6 +288,87 @@ v env ARX_COLOR=never arx users explain intruder --no-ai > "$OUT/explain-intrude
 check "arx users explain (plantilla)" grep -q "Recomendación" "$OUT/explain-intruder.txt"
 grep -A4 "intruder ·" "$OUT/users-after-seal.txt" | head -5
 v env ARX_COLOR=never arx report --no-ai > "$OUT/report-after-seal.txt" 2>&1
+
+step "§9-5: cada cuenta nueva (de cualquier nivel) y cada cambio de nivel, con las rutas de todo el servidor"
+# inc.py <condición sobre e (la línea) y t (su target)>: ¿hay en incidents.jsonl una línea así? --show la enseña;
+# --none: sale 0 si NO hay ninguna
+limactl shell "$VM" sudo tee /root/inc.py >/dev/null <<'PY'
+import json, sys
+cond, show, none = sys.argv[1], "--show" in sys.argv, "--none" in sys.argv
+for line in open("/var/lib/arx/incidents.jsonl", errors="replace"):
+    try:
+        e = json.loads(line)
+    except ValueError:
+        continue
+    t = e.get("target") if isinstance(e, dict) and isinstance(e.get("target"), dict) else {}
+    try:
+        hit = isinstance(e, dict) and eval(cond)
+    except Exception:
+        hit = False
+    if hit:
+        if show:
+            print("   ", e.get("sev"), "·", e.get("finding_kind"), "·", str(e.get("detail"))[:150], "·",
+                  str(e.get("why"))[:110])
+        sys.exit(1 if none else 0)
+sys.exit(0 if none else 1)
+PY
+waitinc() { check "$1" vb "for i in \$(seq ${3:-90}); do python3 /root/inc.py '$2' && exit 0; sleep 2; done; exit 1"
+            vb "python3 /root/inc.py '$2' --show; true"; }
+vb "for u in p5plain p5robot p5sudo; do userdel -r \$u >/dev/null 2>&1; done; rm -f /etc/cron.d/p5job /usr/local/sbin/p5-job.sh; true"
+vb "useradd -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0 -m -s /bin/bash p5plain && echo 'p5plain:Lab-p5plain-2026!' | chpasswd"
+waitinc "una cuenta normal (contraseña y shell): aviso medio (account_new, nivel 2)" \
+    'e.get("finding_kind") == "account_new" and t.get("user") == "p5plain" and e.get("sev") == "med" and t.get("level") == 2'
+vb "useradd -r -s /usr/sbin/nologin p5robot"
+waitinc "una cuenta de sistema sin entrada: informativo (account_new, nivel 0), queda en el resumen" \
+    'e.get("finding_kind") == "account_new" and t.get("user") == "p5robot" and e.get("sev") == "info" and t.get("level") == 0'
+vb "useradd -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0 -m -s /bin/bash -G sudo p5sudo && echo 'p5sudo:Lab-p5sudo-2026!' | chpasswd"
+waitinc "una cuenta con sudo: crítico (account_new_powerful, nivel 4)" \
+    'e.get("finding_kind") == "account_new_powerful" and t.get("user") == "p5sudo" and e.get("sev") == "crit" and t.get("level") == 4'
+vb "gpasswd -d p5sudo sudo >/dev/null"
+waitinc "quitarle sudo: cambio de nivel de Crítico a Medio, con lo que tenía (informativo)" \
+    'e.get("finding_kind") == "account_level_changed" and t.get("user") == "p5sudo" and t.get("previous") == 4 and t.get("level") == 2 and e.get("sev") == "info" and "sudo" in e.get("detail", "")'
+T5=$(vb "date -u +%Y-%m-%dT%H:%M:%SZ" | tr -d '\r')
+vb "printf '#!/bin/sh\nexit 0\n' > /usr/local/sbin/p5-job.sh && chmod 755 /usr/local/sbin/p5-job.sh
+    echo '17 3 * * * root /usr/local/sbin/p5-job.sh' > /etc/cron.d/p5job"
+check "una tarea de cron de root nueva: el guardián recalcula (lo vigilado cambió)" \
+    vb "for i in \$(seq 90); do python3 -c 'import json,sys; r=json.load(open(\"/var/lib/arx/users-known.json\")).get(\"recalc\") or {}; sys.exit(0 if r.get(\"at\",\"\") >= \"$T5\" else 1)' && exit 0; sleep 2; done; exit 1"
+check "y nadie cambia de nivel por ella (el script es de root, 0755)" \
+    vb "python3 /root/inc.py 'e.get(\"finding_kind\") == \"account_level_changed\" and \"p5-job\" in e.get(\"detail\", \"\")' --none"
+vb "chmod 777 /usr/local/sbin/p5-job.sh"
+waitinc "chmod 777 del script que root ejecuta: bob sube a Crítico por él, sin cambiar ninguna cuenta" \
+    'e.get("finding_kind") == "account_level_changed" and t.get("user") == "bob" and t.get("level") == 4 and e.get("sev") == "crit" and "/usr/local/sbin/p5-job.sh" in e.get("detail", "")' 150
+vb "chmod 755 /usr/local/sbin/p5-job.sh"
+waitinc "chmod 755 otra vez: bob baja a Medio (informativo)" \
+    'e.get("finding_kind") == "account_level_changed" and t.get("user") == "bob" and t.get("previous") == 4 and t.get("level") == 2 and e.get("sev") == "info"' 150
+vb "python3 -c 'import json; r=json.load(open(\"/var/lib/arx/users-known.json\"))[\"recalc\"]; print(\"  (último recálculo del guardián:\", r, \")\")'"
+check "lo que costó el último recálculo del guardián, apuntado y por debajo de 10 s" \
+    py 'd["recalc"]["cost_s"] < 10 and d["recalc"]["accounts"] > 30 and d["recalc"]["watched"] > 100' /var/lib/arx/users-known.json
+vb "rm -rf /tmp/arx-cost && mkdir -m 700 /tmp/arx-cost"
+limactl shell "$VM" sudo tee /root/cost.py >/dev/null <<'PY'
+import sys, time
+sys.path.insert(0, "/usr/lib/arx/arx.pyz")
+from arx.modules import users
+
+
+def run(label):
+    t = time.perf_counter()
+    users.account_findings()
+    return label, round(time.perf_counter() - t, 3), users._acct["why"]
+
+
+out = [run("arranque")]
+out.append(run("barrido sin cambios"))
+users._acct["sig"] = None
+out.append(run("cambio en las cuentas"))
+users._acct["full_at"] -= users.FULL_EVERY_S
+out.append(run("respaldo periódico"))
+print(" · ".join(f"{l}: {s} s ({w})" for l, s, w in out), "· vigiladas:", len(users._acct["paths"]))
+PY
+COST=$(vb "ARX_STATE_DIR=/tmp/arx-cost python3 /root/cost.py" | tr -d '\r')
+echo "  (coste medido en la VM: $COST)"
+CHECK_S=$(echo "$COST" | sed -n 's/.*barrido sin cambios: \([0-9.]*\) s.*/\1/p')
+check "mirar en cada barrido si hay que recalcular cuesta menos de 0,2 s" awk -v s="${CHECK_S:-9}" 'BEGIN { exit !(s < 0.2) }'
+vb "for u in p5plain p5robot p5sudo; do userdel -r \$u >/dev/null 2>&1; done; rm -rf /etc/cron.d/p5job /usr/local/sbin/p5-job.sh /tmp/arx-cost; true"
 
 step "un set-uid añadido a un programa de paquete (find): cualquiera que pueda actuar es root"
 vb "chmod u+s /usr/bin/find"

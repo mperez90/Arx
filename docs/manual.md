@@ -773,8 +773,13 @@ Password hashes, private keys and passwords written in a sudo rule are never sho
 and keys, its logins), what does not fit the baseline and a recommendation. With an AI provider configured, your AI
 writes it from a dossier of facts Arx verified, each with its source; without AI, Arx writes it from its template.
 
-While it guards, Arx tells you once when a **new account reaches level 3 or 4**: an account created after the baseline
-that can install programs or do anything.
+While it guards, Arx tells you about **every new account and every change of level**. A new account, once, with the
+severity of its level: critical (4), high (3), medium (2) or informational (0-1). A change of level of an account that
+already existed, up or down, with the level before, the new one and what changed it. Arx recomputes the levels with
+everything on the server that gives power, not only the accounts' own files: a script root runs that becomes writable,
+a new set-uid, a service. It does so when something it watches changes, and also every hour. Levels 2 to 4 reach your
+channels; level 0-1 and a level that goes down are in the daily summary. Inside a maintenance pause the rule is the
+same: the alert says who opened the pause, and the severity does not go down.
 
 ### 5.2 `arx recon`: map the server
 

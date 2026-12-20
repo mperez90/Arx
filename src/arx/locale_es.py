@@ -10270,4 +10270,25 @@ ES = {
         "lo que sudo da a estas cuentas no se pudo leer ahora",
     "Check them with  sudo -l -U <account>  (if sudo uses a directory, check that it answers).":
         "Compruébalas con  sudo -l -U <cuenta>  (si sudo usa un directorio, comprueba que contesta).",
+    # 0.1.3 (F1, §9-5): cada cuenta nueva y cada cambio de nivel
+    "more or less power may be the change you made: look at it (arx users explain) and decide":
+        "más o menos poder puede ser el cambio que hiciste tú: míralo (arx users explain) y decide",
+    "account {user} went from {old} to {new}: {because}":
+        "la cuenta {user} pasó de {old} a {new}: {because}",
+    "it changed during the maintenance pause opened by {by}: check it was the change you expected (arx users explain {user})":
+        "cambió durante la pausa de mantenimiento que abrió {by}: comprueba que es el cambio que esperabas (arx users explain {user})",
+    "more power for an account that nobody announced is how an intruder settles: look at it with  arx users explain {user}":
+        "más poder para una cuenta sin que nadie lo anunciara es como se instala un intruso: mírala con  arx users explain {user}",
+    "the account can do less than before":
+        "la cuenta puede hacer menos que antes",
+    "a new account on the server: if you did not create it, look at it with  arx users explain {user}":
+        "una cuenta nueva en el servidor: si no la creaste tú, mírala con  arx users explain {user}",
+    "it no longer has what made it {old} ({before})":
+        "ya no tiene lo que le daba el nivel {old} ({before})",
+    "Accounts: {parts} (arx users)":
+        "Cuentas: {parts} (arx users)",
+    "new: {names}":
+        "nuevas: {names}",
+    "level changes: {moves}":
+        "cambios de nivel: {moves}",
 }

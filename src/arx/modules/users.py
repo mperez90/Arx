@@ -1658,11 +1658,11 @@ def can_run(st: os.stat_result, uid: int, gids: set[int]) -> bool:
     return bool(st.st_mode & 0o001)
 
 
-def suid_root() -> list[tuple[str, os.stat_result, str | None]]:
+def suid_root(scan=None) -> list[tuple[str, os.stat_result, str | None]]:
     """Los set-uid de root (el mismo recorrido acotado que el triaje), con su paquete (None: de ninguno; «?»: no se
-    supo). Sin los de Arx."""
+    supo). Sin los de Arx. `scan`: un recorrido ya hecho (el del guardián), sin volver a recorrer el disco."""
     from arx.modules import pkgdb, recon, triage
-    scan = recon.suid_scan()
+    scan = scan or recon.suid_scan()
     if not scan:
         return []
     paths = scan[1]
@@ -2945,8 +2945,7 @@ def seal_snapshot(accounts: list[dict], now: float | None = None) -> None:
         config.write_json(_known_path(), k)
 
 
-# ── el aviso del guardián: una cuenta nueva de nivel 3-4 ─────────────────────
-_last_sig: list = [None]
+# ── el aviso del guardián: cada cuenta nueva y cada cambio de nivel ──────────
 _includes: list = [None, []]   # (firma de admins, ficheros que incluye sudoers): se releen solo cuando cambia aquella
 
 
@@ -2975,55 +2974,175 @@ def _signature(root: str = "") -> tuple:
     return base + tuple(extra)
 
 
-def new_account_findings(ctx_factory=None, now: float | None = None, base: dict | None = None) -> list[dict]:
-    """Para el barrido del guardián: las cuentas nuevas (desde la línea base o desde que Arx vigila las cuentas) que
-    llegan a nivel 3-4, una vez cada una. Solo cuando cambia lo que decide el poder (`_signature`); solo mira lo que da
-    poder a la propia cuenta (uid 0, sudo, doas, polkit, sus grupos). La firma se guarda cuando el cálculo terminó: si
-    falla, se vuelve a intentar en el barrido siguiente. `base`: la del barrido (no se vuelve a leer)."""
-    sig = _signature()
-    if sig == _last_sig[0]:
-        return []
-    now = time.time() if now is None else now
-    extra = {} if base is None else {"base": base}
-    ctx = (ctx_factory or (lambda: context(now=now, logins={}, procs={}, ports={}, suid=[], caps={}, sensitive=[],
-                                           webroots=[], cron=[], **extra)))()
-    k = note_seen(ctx["accounts"], now)
-    sealed = k.get("sealed") if k.get("sealed_at") else None
-    fresh = []
-    for acc in ctx["accounts"]:
-        e = (k.get("accounts") or {}).get(acc["name"]) or {}
-        is_new = (sealed is not None and acc["name"] not in sealed) or (sealed is None and not e.get("initial"))
-        if is_new and not e.get("alerted"):
-            fresh.append(acc)
-    out, alerted = [], {}
-    if fresh:
-        ctx["sudo_out"] = resolve_sudo(ctx, fresh)
-    for acc in fresh:
-        a = assess(acc, {**ctx, "known": k}, host_paths=False)
-        if a["level"] < ALERT_LEVEL:
-            continue
-        e = (k.get("accounts") or {}).get(acc["name"]) or {}
-        alerted[acc["name"]] = acc["uid"]
-        win = e.get("window") or {}
-        out.append({"sev": LEVEL_SEV[a["level"]], "kind": "account_new_powerful",
-                    "detail": tr("new account {user} ({level}): {because}", user=acc["name"],
-                                 level=level_name(a["level"]), because=a["because"]),
-                    "why": (tr("it was created during the maintenance pause opened by {by}: check it is the one you "
-                               "expected (arx users explain {user})", by=win["by"], user=acc["name"]) if win.get("by")
-                            else tr("an account with this much power that nobody announced is how an intruder stays: "
-                                    "look at it with  arx users explain {user}", user=acc["name"])),
-                    "target": {"user": acc["name"], "uid": acc["uid"], "level": a["level"]},
-                    "fp_key": f"account_new_powerful|{acc['name']}|{acc['uid']}"})
-    if alerted:
-        with config.locked(KNOWN_LOCK):   # releído dentro: la CLI pudo escribir entre medias
-            k2 = load_known()
-            for name, uid in alerted.items():
-                e = (k2.get("accounts") or {}).get(name)
-                if isinstance(e, dict) and e.get("uid") == uid:
-                    e["alerted"] = _iso(now)
-            config.write_json(_known_path(), k2)
-    _last_sig[0] = sig
+FULL_EVERY_S = 3600.0   # el recálculo completo de respaldo (también lo que ninguna firma ve: un servicio arrancado a mano)
+WATCH_GAP_S = 120.0     # dos recálculos seguidos por lo vigilado: un respiro entre ellos
+NEW_SEV = {4: "crit", 3: "high", 2: "med", 1: "info", 0: "info"}   # §9-5: lo de nivel 0-1 queda en el resumen
+# lo que también decide qué corre root (y no está en el índice): las carpetas que habilitan servicios y el cron de root
+WATCH_EXTRA = ("/etc/systemd/system", "/var/spool/cron/crontabs", "/var/spool/cron")
+_ACCT0 = {"sig": None, "watch": None, "paths": (), "full_at": None, "cost_s": None, "suid": None, "suid_scan": None,
+          "sudo_out": None, "why": None, "scan_seen": None}
+_acct: dict = dict(_ACCT0)
+
+
+def _watch_sig(keys) -> tuple:
+    """La firma de lo que usó el último recálculo: cada ruta (lo que root ejecuta y sus carpetas, lo sensible, los
+    set-uid, la web) con su inodo, modo, dueño y ctime. Un chmod, un chown, un ACL, un fichero nuevo en una carpeta o
+    uno sustituido la cambian. Solo stat: barato en cada barrido. Cada clave lleva delante «S» (sigue enlaces) o «L»."""
+    out = []
+    for key in keys:
+        try:
+            st = os.stat(key[1:]) if key[0] == "S" else os.lstat(key[1:])
+            out.append((st.st_ino, st.st_mode, st.st_uid, st.st_gid, st.st_ctime_ns))
+        except OSError:
+            out.append(None)
+    return tuple(out)
+
+
+def _watch_keys(ctx: dict) -> tuple:
+    """Lo que vigilar hasta el recálculo siguiente: lo que el índice miró, lo sensible, los set-uid y las carpetas que
+    deciden qué servicios y qué cron corren como root."""
+    root = ctx["root"]
+    idx = (ctx.get("_host") or {}).get("index")
+    keys = set(getattr(idx, "_stat", {}) or {})
+    keys |= {"L" + root + p for p, _st in ctx.get("sensitive") or []}
+    keys |= {"L" + root + p for p, _st, _pkg in ctx.get("suid") or []}
+    for d in WATCH_EXTRA:
+        keys.add("L" + root + d)
+    for sub in _listdir(root + "/etc/systemd/system"):
+        if sub.endswith((".wants", ".requires")):
+            keys.add(f"L{root}/etc/systemd/system/{sub}")
+    return tuple(sorted(keys))
+
+
+def _suid_now(why: str) -> list:
+    """Los set-uid para el recálculo. El recorrido del guardián (cada hora con la base sellada) si es de la última hora;
+    si no hay ninguno, el propio (acotado, como el del guardián), solo al empezar y en el respaldo periódico. Entre
+    medias, la lista del último con su stat de ahora (lo que perdió el set-uid sale; lo nuevo lo trae el recorrido)."""
+    from arx.modules import recon
+    c = recon._suid_cache
+    recent = bool(c) and time.monotonic() - c[0] < FULL_EVERY_S
+    if recent and list(c[1][1]) != _acct["suid_scan"] or _acct["suid"] is None or why == "periodic":
+        found = suid_root(c[1] if recent else None)
+        _acct["suid"] = [(p, pkg) for p, _st, pkg in found]
+        _acct["suid_scan"] = list(recon._suid_cache[1][1]) if recon._suid_cache else None
+        return found
+    out = []
+    for p, pkg in _acct["suid"]:
+        st = _lstat(p)
+        if st is not None and st.st_uid == 0 and st.st_mode & stat.S_ISUID:
+            out.append((p, st, pkg))
     return out
+
+
+def _recalc_why(now: float, sig) -> str | None:
+    """Por qué recalcular ahora (o None): lo que decide el poder de una cuenta, un set-uid nuevo que vio el recorrido del
+    guardián, algo de lo vigilado (con un respiro entre dos) o el respaldo periódico."""
+    if _acct["full_at"] is None:
+        return "start"
+    if sig != _acct["sig"]:
+        return "accounts"
+    from arx.modules import recon
+    c = recon._suid_cache
+    if c and c[0] != _acct["scan_seen"] and _acct["suid"] is not None and list(c[1][1]) != _acct["suid_scan"]:
+        return "setuid"   # un recorrido nuevo (el del guardián o el periódico) ve otra lista
+    if now - _acct["full_at"] >= FULL_EVERY_S:
+        return "periodic"
+    calm = _acct["why"] != "paths" or now - _acct["full_at"] >= WATCH_GAP_S
+    if calm and _watch_sig(_acct["paths"]) != _acct["watch"]:
+        return "paths"   # lo que cambia sin parar (una carpeta con subidas) recalcula como mucho cada WATCH_GAP_S
+    return None
+
+
+def account_findings(ctx_factory=None, now: float | None = None, base: dict | None = None) -> list[dict]:
+    """Para el barrido del guardián (§9-5, decisión de Mauricio): cada cuenta nueva, de cualquier nivel (4 crítico,
+    3 alto, 2 medio, 0-1 informativo: en el resumen, sin empujar a los canales), y cada cambio de nivel de una cuenta
+    que ya existía, con el nivel de antes, el nuevo y lo que lo cambió. Con las rutas de todo el servidor (lo que root
+    ejecuta y se vuelve escribible, los set-uid, los servicios). Se recalcula entero solo si cambia lo que decide el
+    poder de una cuenta (_signature), si el recorrido de set-uid del guardián ve uno nuevo, si cambia algo de lo que usó
+    el último recálculo (_watch_sig) o, de respaldo, cada FULL_EVERY_S. Dentro de una pausa de mantenimiento (o la
+    ventana de cambios) el porqué nombra quién la abrió y la gravedad no baja. El último nivel de cada cuenta, en
+    users-known.json con su cerrojo; lo que costó el último recálculo, también («recalc»)."""
+    if ctx_factory is None and not _is_root():
+        return []   # como el inventario: lo que Arx recuerda de las cuentas, solo como root (el guardián)
+    now = time.time() if now is None else now
+    sig = _signature()
+    why = _recalc_why(now, sig)
+    if why is None:
+        return []
+    t0 = time.monotonic()
+    if ctx_factory is None:
+        extra: dict = {} if base is None else {"base": base}
+        if why in ("paths", "setuid") and _acct["sudo_out"] is not None:
+            extra["sudo_out"] = dict(_acct["sudo_out"])   # sudoers y grupos no cambiaron: sudo -l diría lo mismo
+        ctx = context(now=now, logins={}, suid=_suid_now(why), **extra)
+    else:
+        ctx = ctx_factory()
+    ctx["known"] = note_seen(ctx["accounts"], now)
+    accounts = inventory(ctx, note=False)
+    keys = _watch_keys(ctx)
+    watch = _watch_sig(keys)
+    out: list[dict] = []
+    win_now = _window() or {}
+    with config.locked(KNOWN_LOCK):   # releído dentro: la CLI pudo escribir entre medias
+        k = load_known()
+        acc_k = k.get("accounts") if isinstance(k.get("accounts"), dict) else {}
+        sealed = k.get("sealed") if k.get("sealed_at") else None
+        for a in accounts:
+            e = acc_k.get(a["name"])
+            if not isinstance(e, dict) or e.get("uid") != a["uid"]:
+                continue
+            is_new = (sealed is not None and a["name"] not in sealed) or (sealed is None and not e.get("initial"))
+            prev = e.get("level")
+            if is_new and not e.get("alerted"):
+                out.append(_new_account_finding(a, e.get("window") or win_now, str(e.get("first_seen") or "")))
+                e["alerted"] = _iso(now)
+            elif isinstance(prev, int) and prev != a["level"]:
+                out.append(_level_change_finding(a, prev, str(e.get("because") or ""), win_now, now))
+            e["level"], e["because"] = a["level"], a["because"]
+        k["accounts"] = acc_k
+        cost = round(time.monotonic() - t0, 3)
+        k["recalc"] = {"at": _iso(now), "why": why, "cost_s": cost, "accounts": len(accounts), "watched": len(keys)}
+        config.write_json(_known_path(), k)
+    from arx.modules import recon
+    _acct.update(sig=sig, paths=keys, watch=watch, full_at=now, cost_s=cost, why=why,
+                 sudo_out=ctx.get("sudo_out") if ctx_factory is None else None,
+                 scan_seen=recon._suid_cache[0] if recon._suid_cache else None)
+    return out
+
+
+def _new_account_finding(a: dict, win: dict, first_seen: str = "") -> dict:
+    """Una cuenta nueva, con la gravedad de su nivel. La huella lleva cuándo la vio Arx: borrada y creada otra vez con
+    el mismo nombre y uid, es otro aviso."""
+    lvl = a["level"]
+    kind = "account_new_powerful" if lvl >= ALERT_LEVEL else "account_new"
+    return {"sev": NEW_SEV[lvl], "kind": kind,
+            "detail": tr("new account {user} ({level}): {because}", user=a["name"], level=level_name(lvl),
+                         because=a["because"]),
+            "why": (tr("it was created during the maintenance pause opened by {by}: check it is the one you "
+                       "expected (arx users explain {user})", by=win["by"], user=a["name"]) if win.get("by")
+                    else tr("an account with this much power that nobody announced is how an intruder stays: "
+                            "look at it with  arx users explain {user}", user=a["name"]) if lvl >= ALERT_LEVEL
+                    else tr("a new account on the server: if you did not create it, look at it with  arx users "
+                            "explain {user}", user=a["name"])),
+            "target": {"user": a["name"], "uid": a["uid"], "level": lvl},
+            "fp_key": f"{kind}|{a['name']}|{a['uid']}|{first_seen}"}
+
+
+def _level_change_finding(a: dict, prev: int, prev_because: str, win: dict, now: float) -> dict:
+    """Un cambio de nivel: arriba, con la gravedad del nivel nuevo y lo que lo subió; abajo, informativo y con lo que
+    tenía antes. Dentro de una pausa, el porqué la nombra (la gravedad no cambia)."""
+    lvl, up = a["level"], a["level"] > prev
+    detail = tr("account {user} went from {old} to {new}: {because}", user=a["name"], old=level_name(prev),
+                new=level_name(lvl), because=a["because"] if up else
+                tr("it no longer has what made it {old} ({before})", old=level_name(prev), before=prev_because))
+    why = (tr("it changed during the maintenance pause opened by {by}: check it was the change you expected (arx users "
+              "explain {user})", by=win["by"], user=a["name"]) if win.get("by")
+           else tr("more power for an account that nobody announced is how an intruder settles: look at it with  arx "
+                   "users explain {user}", user=a["name"]) if up
+           else tr("the account can do less than before"))
+    return {"sev": NEW_SEV[lvl] if up else "info", "kind": "account_level_changed", "detail": detail, "why": why,
+            "target": {"user": a["name"], "uid": a["uid"], "level": lvl, "previous": prev},
+            "fp_key": f"account_level_changed|{a['name']}|{a['uid']}|{prev}>{lvl}|{int(now)}"}
 
 
 # ── la salida ────────────────────────────────────────────────────────────────

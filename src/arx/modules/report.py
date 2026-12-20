@@ -76,7 +76,7 @@ GUARD_KINDS = {
                              "canary", "canary_echo"}),
     "miners": frozenset({"cryptominer"}),
     "backdoors": frozenset({"integrity", "suid_new", "sgid_new", "file_caps_new", "uid0_account", "webshell_file",
-                            "account_new_powerful", "injected_library"}),
+                            "account_new_powerful", "account_new", "account_level_changed", "injected_library"}),
     "rootkits": frozenset({"rootkit_taint", "rootkit_hook", "rootkit_bpf", "rootkit_process", "rootkit_port",
                            "kernel_module_new", "kernel_module_hidden", "bpf_load", "system_binary_modified"}),
     "ports": frozenset({"listen_ports"}),
@@ -84,7 +84,8 @@ GUARD_KINDS = {
 GUARD_DAYS = 7
 EVIDENCE_KEYS = ("local", "package", "module", "files", "port", "proto", "via", "prog_id", "pids", "comm", "func",
                  "line", "taint", "letters", "dir", "names", "pattern", "unit", "image", "container")
-ACCOUNT_KINDS = frozenset({"uid0_account", "account_new_powerful"})   # lo que el guardián dice de la cuenta misma
+ACCOUNT_KINDS = frozenset({"uid0_account", "account_new_powerful", "account_new",   # lo que el guardián dice de la
+                           "account_level_changed"})                                  # cuenta misma
 # las señales que, en una cuenta de nivel 3-4, son algo que mirar hoy (alto); las demás, un vistazo (medio)
 STRONG_SIGNALS = frozenset({"new_account", "uid0_other", "key_after_seal", "group_new", "empty_password", "dormant",
                             "new_origin"})

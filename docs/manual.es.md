@@ -789,8 +789,13 @@ contraseña y sus llaves, sus accesos), lo que no encaja con la línea base y un
 configurado lo escribe tu IA a partir de un expediente de hechos que Arx comprobó, cada uno con su procedencia; sin IA,
 Arx lo escribe con su plantilla.
 
-Mientras vigila, Arx te avisa una vez cuando una **cuenta nueva llega a nivel 3 o 4**: una cuenta creada después de la
-línea base que puede instalar programas o hacerlo todo.
+Mientras vigila, Arx te avisa de **cada cuenta nueva y de cada cambio de nivel**. Una cuenta nueva, una vez, con la
+gravedad de su nivel: crítica (4), alta (3), media (2) o informativa (0-1). Un cambio de nivel de una cuenta que ya
+existía, hacia arriba o hacia abajo, con el nivel de antes, el nuevo y lo que lo cambió. Arx recalcula los niveles con
+todo lo del servidor que da poder, no solo los ficheros de las cuentas: un script que root ejecuta y se vuelve
+escribible, un set-uid nuevo, un servicio. Lo hace cuando cambia algo de lo que vigila y, además, cada hora. Lo de nivel
+2 a 4 llega a tus canales; lo de nivel 0-1 y un nivel que baja quedan en el resumen diario. Dentro de una pausa de
+mantenimiento la regla es la misma: el aviso dice quién abrió la pausa y la gravedad no baja.
 
 ### 5.2 `arx recon`: el mapa del servidor
 

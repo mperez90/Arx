@@ -414,35 +414,199 @@ class Known(Tree):
 
 
 class GuardAlert(Tree):
-    """§9-5 (valor recomendado): el guardián avisa una vez de cada cuenta nueva que llega a nivel 3-4."""
+    """§9-5 (decisión de Mauricio): el guardián avisa de cada cuenta nueva, de cualquier nivel (4 crítico, 3 alto,
+    2 medio, 0-1 informativo), y de cada cambio de nivel de una cuenta que ya existía, con las rutas de todo el
+    servidor; dentro de una pausa, el porqué nombra quién la abrió y la gravedad no baja."""
 
-    def run_guard(self, sig):
+    def setUp(self):
+        super().setUp()
+        self.root = os.path.realpath(self.root)   # /var/folders → /private/var/folders (macOS): el código se resuelve
+        users._acct.clear()
+        users._acct.update(users._ACCT0)
+        self.addCleanup(lambda: (users._acct.clear(), users._acct.update(users._ACCT0)))
+        self.calls = 0
+        self.window = None
+        self.units = [{"unit": "nginx.service", "user": "www-data", "code": ["/usr/sbin/nginx"]}]
+        self.over = {}
+
+    def factory(self):
+        self.calls += 1
+        return self.ctx(known=users.load_known(), units=self.units, **self.over)
+
+    def run_guard(self, sig, now=NOW):
         with mock.patch.object(users, "_signature", lambda root="": sig), \
-                mock.patch.object(users, "_window", lambda: None):
-            return users.new_account_findings(ctx_factory=lambda: self.ctx(known=users.load_known()), now=NOW)
+                mock.patch.object(users, "_window", lambda: self.window):
+            return users.account_findings(ctx_factory=self.factory, now=now)
 
-    def test_a_new_powerful_account_alerts_once_and_a_plain_one_does_not(self):
-        users._last_sig[0] = None
-        self.assertEqual(self.run_guard(("a",)), [])          # la primera vez: las de partida
-        self.assertEqual(self.run_guard(("a",)), [])          # nada cambió: ni se mira
-        extra = [("intruder", 1200, 1200, "/home/intruder", "/bin/bash"), ("plain", 1201, 1201, "/home/plain",
-                                                                           "/bin/bash")]
-        self.write("etc/passwd", "".join(f"{n}:x:{u}:{g}::{h}:{s}\n" for n, u, g, h, s in [*self.passwd, *extra]))
-        self.write("etc/shadow", "intruder:$6$x$y:20000:0:99999:7:::\nplain:$6$x$y:20000:0:99999:7:::\n", 0o600)
-        self.write("etc/group", "docker:x:999:deploy,intruder\n")
-        out = self.run_guard(("b",))
-        self.assertEqual([f["target"]["user"] for f in out], ["intruder"])
-        f = out[0]
-        self.assertEqual((f["sev"], f["kind"]), ("crit", "account_new_powerful"))
-        self.assertIn("docker", f["detail"])
-        self.assertTrue(f["fp_key"].startswith("account_new_powerful|intruder|"))
-        self.assertEqual(self.run_guard(("c",)), [])          # una vez
+    def accounts(self, extra=(), group=None):
+        """Reescribe passwd, shadow y group con las cuentas de partida y `extra` (nombre, uid, shell, hash)."""
+        rows = [*self.passwd, *((n, u, u, f"/home/{n}", sh) for n, u, sh, _h in extra)]
+        self.write("etc/passwd", "".join(f"{n}:x:{u}:{g}::{h}:{s}\n" for n, u, g, h, s in rows))
+        shadow = {**self.shadow, **{n: h for n, _u, _sh, h in extra}}
+        self.write("etc/shadow", "".join(f"{n}:{h}:20000:0:99999:7:::\n" for n, h in shadow.items()), 0o600)
+        group = group or {"sudo": "admin1", "adm": "logger", "docker": "deploy"}
+        self.write("etc/group", f"root:x:0:\nsudo:x:27:{group['sudo']}\nadm:x:4:{group['adm']}\n"
+                                f"docker:x:999:{group['docker']}\nkvm:x:998:\n"
+                                + "".join(f"{n}:x:{g}:\n" for n, _u, g, _h, _s in rows if g > 0))
+
+    def by_user(self, out):
+        return {f["target"]["user"]: f for f in out}
+
+    def test_each_new_account_alerts_once_with_the_severity_of_its_level(self):
+        self.assertEqual(self.run_guard(("a",)), [])          # la primera vez: las de partida, sin aviso
+        self.assertEqual(self.run_guard(("a",)), [])          # nada cambió: ni se recalcula
+        self.assertEqual(self.calls, 1)
+        self.accounts([("intruder", 1200, "/bin/bash", "$6$x$y"), ("auditor", 1201, "/bin/bash", "$6$x$y"),
+                       ("plain", 1202, "/bin/bash", "$6$x$y"), ("robot", 1203, "/usr/sbin/nologin", "!")],
+                      {"sudo": "admin1", "adm": "logger,auditor", "docker": "deploy,intruder"})
+        got = self.by_user(self.run_guard(("b",)))
+        self.assertEqual({u: (f["sev"], f["kind"], f["target"]["level"]) for u, f in got.items()},
+                         {"intruder": ("crit", "account_new_powerful", 4), "auditor": ("high", "account_new_powerful", 3),
+                          "plain": ("med", "account_new", 2), "robot": ("info", "account_new", 0)})
+        self.assertIn("docker", got["intruder"]["detail"])
+        self.assertIn("si no la creaste tú", got["plain"]["why"])
+        self.assertTrue(got["intruder"]["fp_key"].startswith("account_new_powerful|intruder|1200"))
+        self.assertEqual(self.run_guard(("c",)), [])          # una vez cada una
         from arx import kinds
-        self.assertTrue(kinds.known("account_new_powerful"))
+        self.assertTrue(all(kinds.known(k) for k in ("account_new_powerful", "account_new", "account_level_changed")))
 
-    def test_the_guard_says_it_while_learning(self):
+    def test_a_level_change_up_and_down_says_both_levels_and_what_changed_it(self):
+        self.run_guard(("a",))
+        self.accounts(group={"sudo": "admin1,alice", "adm": "logger", "docker": "deploy"})
+        SUDO["alice"] = SUDO["admin1"]
+        self.addCleanup(SUDO.pop, "alice", None)
+        got = self.by_user(self.run_guard(("b",)))
+        self.assertEqual(list(got), ["alice"])
+        up = got["alice"]
+        self.assertEqual((up["sev"], up["kind"]), ("crit", "account_level_changed"))
+        self.assertEqual((up["target"]["previous"], up["target"]["level"]), (2, 4))
+        self.assertIn("pasó de Medio a Crítico", up["detail"])
+        self.assertIn("(grupo sudo)", up["detail"])
+        self.assertIn("sin que nadie lo anunciara", up["why"])
+        self.accounts(group={"sudo": "", "adm": "logger", "docker": "deploy"})
+        SUDO.pop("alice")
+        got = self.by_user(self.run_guard(("c",)))
+        self.assertEqual(sorted(got), ["admin1", "alice"])
+        down = got["admin1"]
+        self.assertEqual((down["sev"], down["target"]["previous"], down["target"]["level"]), ("info", 4, 2))
+        self.assertIn("pasó de Crítico a Medio", down["detail"])
+        self.assertIn("ya no tiene lo que le daba el nivel Crítico", down["detail"])
+        self.assertIn("(grupo sudo)", down["detail"])          # lo que tenía antes
+        self.assertEqual(down["why"], "la cuenta puede hacer menos que antes")
+        self.assertNotEqual(up["fp_key"], got["alice"]["fp_key"])   # cada cambio, su aviso
+        k = users.load_known()
+        self.assertEqual((k["accounts"]["alice"]["level"], k["accounts"]["admin1"]["level"]), (2, 2))
+
+    def test_a_root_script_made_writable_is_seen_with_no_account_change(self):
+        """El recálculo con las rutas de todo el servidor: un chmod de un script que root ejecuta sube a quien puede
+        escribirlo, sin que cambie ninguna cuenta (lo vigilado del último recálculo)."""
+        script = self.write("opt/job/run.sh", "#!/bin/sh\n", 0o755)
+        self.units = [*self.units, {"unit": "job.service", "user": None, "code": ["/opt/job/run.sh"]}]
+        self.run_guard(("a",))
+        self.assertEqual(self.run_guard(("a",)), [])
+        os.chmod(script, 0o777)
+        got = self.by_user(self.run_guard(("a",)))
+        self.assertIn("alice", got)
+        f = got["alice"]
+        self.assertEqual((f["sev"], f["kind"], f["target"]["previous"], f["target"]["level"]),
+                         ("crit", "account_level_changed", 2, 4))
+        self.assertIn("/opt/job/run.sh", f["detail"])
+        self.assertEqual(users.load_known()["recalc"]["why"], "paths")
+        os.chmod(script, 0o755)   # otro cambio enseguida: espera un respiro (WATCH_GAP_S)
+        self.assertEqual(self.run_guard(("a",), now=NOW + 10), [])
+        got = self.by_user(self.run_guard(("a",), now=NOW + users.WATCH_GAP_S + 1))
+        self.assertEqual((got["alice"]["sev"], got["alice"]["target"]["level"]), ("info", 2))
+
+    def test_the_periodic_recalc_and_a_new_setuid_seen_by_the_guard_scan(self):
+        from arx.modules import recon
+        self.run_guard(("a",))
+        self.run_guard(("a",), now=NOW + 60)
+        self.assertEqual(self.calls, 1)
+        self.run_guard(("a",), now=NOW + users.FULL_EVERY_S)
+        self.assertEqual((self.calls, users.load_known()["recalc"]["why"]), (2, "periodic"))
+        saved = list(recon._suid_cache)
+        self.addCleanup(lambda: recon._suid_cache.__setitem__(slice(None), saved))
+        users._acct.update(suid=[], suid_scan=["/usr/bin/su"])
+        recon._suid_cache[:] = [time.monotonic(), (["/"], ["/usr/bin/su", "/opt/x/helper"])]
+        self.run_guard(("a",), now=NOW + users.FULL_EVERY_S + 5)
+        self.assertEqual((self.calls, users.load_known()["recalc"]["why"]), (3, "setuid"))
+        self.run_guard(("a",), now=NOW + users.FULL_EVERY_S + 10)   # el mismo recorrido: una vez
+        self.assertEqual(self.calls, 3)
+        rec = users.load_known()["recalc"]
+        self.assertEqual(rec["accounts"], len(self.passwd))
+        self.assertIsInstance(rec["cost_s"], float)
+        self.assertGreater(rec["watched"], 0)
+
+    def test_5000_accounts_the_check_between_recalcs_is_cheap(self):
+        """El coste: el recálculo completo con 5000 cuentas, 80 servicios, 2000 programas y una web, y lo que cuesta en
+        cada barrido mirar si hay que recalcular (solo stat de lo vigilado)."""
+        rows = [f"user{i}:x:{3000 + i}:{3000 + i}::/home/user{i}:/bin/bash" for i in range(5000)]
+        self.write("etc/passwd", "\n".join(rows) + "\n")
+        self.write("etc/shadow", "".join(f"user{i}:$6$x$y:20000:0:99999:7:::\n" for i in range(5000)), 0o600)
+        for i in range(2000):
+            self.write(f"usr/bin/tool{i}", "", 0o755)
+        for i in range(300):
+            self.write(f"var/www/site/page{i}.php", "")
+        self.units = [{"unit": f"svc{i}.service", "user": None if i % 2 else "www-data",
+                       "code": [f"/opt/svc{i}/bin/run", "/usr/bin/tool1"]} for i in range(80)]
+        self.over = {"webroots": ["/var/www/site"], "sensitive": users.sensitive_entries(self.root)}
+        t0 = time.monotonic()
+        self.run_guard(("a",))
+        t1 = time.monotonic()
+        self.assertEqual(self.run_guard(("a",), now=NOW + 30), [])
+        t2 = time.monotonic()
+        self.assertEqual(self.calls, 1)
+        self.assertGreater(users.load_known()["recalc"]["watched"], 300)
+        self.assertLess(t1 - t0, 30.0, t1 - t0)   # medido aparte; margen para las máquinas de la CI
+        self.assertLess(t2 - t1, 1.0, t2 - t1)
+
+    def test_inside_a_pause_the_why_names_who_opened_it_and_the_severity_stays(self):
+        self.run_guard(("a",))
+        self.window = {"by": "mperez", "until": "2026-12-20T20:00:00Z"}
+        self.accounts([("intruder", 1200, "/bin/bash", "$6$x$y"), ("plain", 1202, "/bin/bash", "$6$x$y")],
+                      {"sudo": "admin1,alice", "adm": "logger", "docker": "deploy,intruder"})
+        SUDO["alice"] = SUDO["admin1"]
+        self.addCleanup(SUDO.pop, "alice", None)
+        got = self.by_user(self.run_guard(("b",)))
+        self.assertEqual({u: f["sev"] for u, f in got.items()}, {"intruder": "crit", "plain": "med", "alice": "crit"})
+        for f in got.values():
+            self.assertIn("pausa de mantenimiento que abrió mperez", f["why"])
+        self.assertEqual(users.load_known()["accounts"]["intruder"]["window"]["by"], "mperez")
+
+    def test_the_first_pass_after_updating_stores_the_levels_without_alerting(self):
+        """Lo que guardó F1 (sin nivel; «alerted» solo en las de nivel 3-4) no se avisa otra vez al actualizar."""
+        self.run_guard(("a",))
+        k = users.load_known()
+        for e in k["accounts"].values():
+            e.pop("level", None)
+            e.pop("because", None)
+        k["accounts"]["alice"]["level"] = None
+        users.config.write_json(users._known_path(), k)
+        users._acct.update(users._ACCT0)
+        self.assertEqual(self.run_guard(("a",)), [])
+        self.assertEqual(users.load_known()["accounts"]["deploy"]["level"], 4)
+
+    def test_only_as_root_without_a_test_tree(self):
+        with mock.patch.object(users, "_is_root", lambda: False), \
+                mock.patch.object(users, "context", side_effect=AssertionError("no se mira nada")):
+            self.assertEqual(users.account_findings(now=NOW), [])
+
+    def test_the_guard_says_it_while_learning_and_pushes_from_medium(self):
         from arx.modules import guard
-        self.assertTrue(guard.learning_keeps({"kind": "account_new_powerful", "sev": "high"}))
+        for kind in ("account_new_powerful", "account_new", "account_level_changed"):
+            self.assertTrue(guard.learning_keeps({"kind": kind, "sev": "info"}))
+        self.assertTrue(guard._account_push({"kind": "account_new", "sev": "med"}))
+        self.assertTrue(guard._account_push({"kind": "account_level_changed", "sev": "crit"}))
+        self.assertFalse(guard._account_push({"kind": "account_new", "sev": "info"}))
+        self.assertFalse(guard._account_push({"kind": "account_level_changed", "sev": "info"}))
+        self.assertFalse(guard._account_push({"kind": "integrity", "sev": "med"}))
+        self.assertEqual(users.NEW_SEV, {4: "crit", 3: "high", 2: "med", 1: "info", 0: "info"})
+
+    def test_the_daily_summary_lists_what_was_not_pushed(self):
+        from arx.modules import telegram
+        line = telegram._accounts_day({"robot": 0, "plain": 2}, [("admin1", 4, 2)])
+        self.assertEqual(line, "Cuentas: nuevas: robot (Sin acceso), plain (Medio) · cambios de nivel: admin1 "
+                               "(Crítico → Medio) (arx users)")
 
 
 class Review(Tree):
@@ -729,7 +893,8 @@ class Review(Tree):
         self.assertNotIn("SuperSecreto1", eng.messages[0]["content"])
 
     def test_the_guard_tries_again_if_the_check_failed(self):
-        users._last_sig[0] = None
+        users._acct.update(users._ACCT0)
+        self.addCleanup(lambda: users._acct.update(users._ACCT0))
         calls = []
 
         def broken():
@@ -737,9 +902,9 @@ class Review(Tree):
             raise RuntimeError("boom")
         with mock.patch.object(users, "_signature", lambda root="": ("same",)):
             with self.assertRaises(RuntimeError):
-                users.new_account_findings(ctx_factory=broken, now=NOW)
+                users.account_findings(ctx_factory=broken, now=NOW)
             with self.assertRaises(RuntimeError):
-                users.new_account_findings(ctx_factory=broken, now=NOW)
+                users.account_findings(ctx_factory=broken, now=NOW)
         self.assertEqual(len(calls), 2)   # la firma no se guardó: se vuelve a mirar
 
 
