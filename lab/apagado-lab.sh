@@ -20,8 +20,13 @@
 #     shutdown.target, antes y después de desmontar /var/lib/arx: Arx vuelve, lo apartado se escribe en su montaje y
 #     nada en el disco raíz; si el montaje no vuelve, el guardián arranca igual, nadie escribe en su lugar y lo dicen;
 #     sin ningún apagado, /var/log/arx borrado o sustituido no deja a nadie en reposo (se vuelve a crear y se avisa);
-#     un montaje con nofail que falla o una unidad de montaje rota no impiden que Arx arranque; tras un soft-reboot que
-#     deja /var/lib/arx en otra imagen, el gate arranca;
+#     un montaje con nofail que falla o una unidad de montaje rota no impiden que Arx arranque, y con /var/lib/arx
+#     borrado y vuelto a crear el gate vuelve a escribir en él; otro sistema de ficheros montado sobre /var/log/arx (con
+#     todo en marcha, y con el guardián que vuelve a arrancar con él encima) se avisa en crítico y nadie queda esperando;
+#     con /var/lib/arx como montaje de red, el gate lo pide sin arrastrar network-online.target ni local-fs.target; con
+#     el montaje fuera 16 min y el temporizador de rearranque instalado, ni el temporizador ni el guardián muerto con la
+#     ventana abierta (arx-down.service) llevan al modo de emergencia; tras un soft-reboot que deja /var/lib/arx en otra
+#     imagen, el gate arranca;
 #   · de la consola de cada apagado: cuánto dura entero y que nada se cuelga ni se fuerza (desmontar, volver a solo
 #     lectura, procesos que hay que matar, el diario). /var/log y /var/lib/arx van en sistemas de ficheros propios:
 #     cada apagado los desmonta.
@@ -48,6 +53,26 @@ vsh() { limactl shell "$VM" sudo sh -c "$1"; }
 within() { local end=$((SECONDS + $1)); shift; while [ $SECONDS -lt $end ]; do "$@" && return 0; sleep 2; done; return 1; }
 running() { vsh "systemctl is-system-running 2>/dev/null | grep -qE 'running|degraded'"; }
 guard_pid() { v systemctl show -p MainPID --value arx; }
+gate_pid() { v systemctl show -p MainPID --value arx-gate; }
+# la cuenta del lab (superadmin): su clave y un código de su autenticador, uno por ventana de 30 s
+ACCT=labadmin
+KEY="una clave larga del laboratorio"
+LASTWIN=$(mktemp)
+vpy() { limactl shell "$VM" sudo python3 -c "import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz'); $1"; }
+acode() {
+  local w last; w=$(( $(date +%s) / 30 )); last=$(cat "$LASTWIN" 2>/dev/null); last=${last:-0}
+  if [ "$w" -le "$last" ]; then sleep $(( 30 - $(date +%s) % 30 + 1 )); w=$(( $(date +%s) / 30 )); fi
+  echo "$w" > "$LASTWIN"
+  vpy "import base64, re
+from arx import config, totp
+s = (config.load_secrets().get('accounts_totp') or {}).get('$ACCT') or ''
+e = config.config_dir() / 'enroll-$ACCT.txt'
+if not s and e.exists():
+    m = re.search(r'secret=([A-Z2-7]+)', e.read_text())
+    s = m.group(1) if m else ''
+print(totp._code(base64.b32decode(s), $w))"
+}
+acct() { local c; c=$(acode); printf '%s\n%s\n' "$KEY" "$c" | limactl shell "$VM" sudo env ARX_ACCOUNT="$ACCT" arx "$@"; }
 
 # lo que tardó la ÚLTIMA parada de arx.service en el arranque anterior (la del apagado), según su diario: «s», o «no»
 # si no llegó a pararse limpia
@@ -143,8 +168,8 @@ limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1; within 
 own_fs() { [ "$(v findmnt -n -o SOURCE --target /var/log)" != "$(v findmnt -n -o SOURCE --target /)" ] && \
            [ "$(v findmnt -n -o SOURCE --target /var/lib/arx)" != "$(v findmnt -n -o SOURCE --target /)" ]; }
 check "/var/log y /var/lib/arx, en sistemas de ficheros propios" own_fs
-printf '{"lang": "en", "admin_name": "labadmin", "admin_key": "una clave larga del laboratorio", "require_key": false, "baseline_days": 1, "tier": "core", "min_sev": "high"}\n' \
-  | limactl shell "$VM" sudo sh -c 'umask 077; cat > /root/answers.json'
+printf '{"lang": "en", "admin_name": "%s", "admin_key": "%s", "require_key": false, "baseline_days": 1, "tier": "core", "min_sev": "high"}\n' \
+  "$ACCT" "$KEY" | limactl shell "$VM" sudo sh -c 'umask 077; cat > /root/answers.json'
 v arx setup --answers /root/answers.json >/dev/null 2>&1
 v rm -f /root/answers.json
 v arx recon >/dev/null 2>&1; v arx learn >/dev/null 2>&1; v arx learn --seal 2>&1 | tail -1
@@ -567,12 +592,49 @@ no_rest() { ! vsh "journalctl -b --no-pager -u arx -u arx-gate | grep -q 'is not
 check "E1: y nadie queda en reposo (ni un aviso de directorio desmontado)" no_rest
 vsh "rm -rf /var/log/arx.old"
 
+# E5: sin ningún apagado, otro sistema de ficheros montado sobre /var/log/arx: no es un desmontaje (su unidad de montaje
+# sigue en marcha). Con todo en marcha, el guardián y el gate lo avisan en crítico, lo toman como su directorio y siguen;
+# un guardián que vuelve a arrancar con él encima tampoco espera ni queda en reposo
+within 60 v systemctl is-active -q arx || true
+v mount -t tmpfs -o mode=750 arxlab-encima /var/log/arx
+COVERED="there is another filesystem mounted over /var/log/arx"
+said_cov() { vsh "grep '$COVERED' /var/lib/arx/incidents.jsonl | grep -q '\"sev\": *\"crit\"'"; }
+check "E5: otro sistema de ficheros sobre /var/log/arx con Arx en marcha: lo avisa en crítico" within 150 said_cov
+gate_cov() { vsh "grep -q '\"self_place_covered\"' /var/lib/arx/gate_events.jsonl"; }
+check "E5: el gate también lo ve" gate_cov
+# el guardián, muerto con la ventana abierta (SIGKILL): su Restart= lo vuelve a arrancar con el otro encima
+UNL5=$(acct protect unlock --minutes 5 2>&1 | tail -1)
+echo "  E5, la ventana: $UNL5"
+P5=$(guard_pid); G5=$(gate_pid); T5=$(vsh "date +%s")
+v kill -KILL "$P5"
+new_guard() { local p; p=$(guard_pid); [ -n "$p" ] && [ "$p" != 0 ] && [ "$p" != "$P5" ] && v systemctl is-active -q arx; }
+check "E5: el guardián muerto vuelve a arrancar con el otro sistema de ficheros encima (antes, pid $P5)" within 60 new_guard
+P5b=$(guard_pid)
+sleep 150
+e5_ok() { [ "$(guard_pid)" = "$P5b" ] && v systemctl is-active -q arx arx-dnsearly && [ "$(gate_pid)" = "$G5" ] && \
+          [ "$(v findmnt -n -o FSTYPE /var/log/arx)" = tmpfs ] && \
+          ! vsh "journalctl --since @$T5 -u arx -u arx-gate --no-pager | grep -q 'is not the directory of this boot'"; }
+check "E5: y no espera ni queda en reposo: lo toma como su directorio (el mismo guardián después, el mismo gate)" e5_ok
+acct protect lock >/dev/null 2>&1 || true
+v umount /var/log/arx
+
 # E2: /var/lib/arx con nofail y un montaje que falla en el arranque: el guardián, el vigía y el gate arrancan igual
 vsh "sed -i 's#^/srv/arxlab/arxlib.img /var/lib/arx ext4 loop 0 0#/srv/arxlab/arxlib.img /var/lib/arx ext4 loop,nofail 0 0#' \
   /etc/fstab && mv /srv/arxlab/arxlib.img /srv/arxlab/arxlib.img.away"
 limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1; within 180 running || true
 check "E2: el montaje de /var/lib/arx no está" bash -c "! limactl shell $VM sudo mountpoint -q /var/lib/arx"
 check "E2: el guardián, el vigía y el gate arrancan igual" within 120 v systemctl is-active -q arx arx-dnsearly arx-gate
+# E2b: ese /var/lib/arx (en el disco raíz), borrado y vuelto a crear con Arx en marcha: el gate ya no puede escribir en
+# el montaje que le dio systemd; vuelve a arrancar y lo que anota llega al directorio de ahora
+sleep 20
+G2=$(gate_pid)
+vsh "rm -rf /var/lib/arx; mkdir -m 700 /var/lib/arx"
+gate_new() { local g; g=$(gate_pid); [ -n "$g" ] && [ "$g" != 0 ] && [ "$g" != "$G2" ] && v systemctl is-active -q arx-gate; }
+check "E2b: /var/lib/arx borrado y vuelto a crear: el gate vuelve a arrancar (antes, pid $G2)" within 120 gate_new
+sleep 5
+vsh "dd if=/proc/\$(systemctl show -p MainPID --value arx-gate)/mem of=/dev/null bs=1 count=1 2>/dev/null; true"
+gate_writes() { vsh "grep -q '\"self_denied\"' /var/lib/arx/gate_events.jsonl"; }
+check "E2b: y lo que anota el gate llega a /var/lib/arx" within 60 gate_writes
 vsh "mv /srv/arxlab/arxlib.img.away /srv/arxlab/arxlib.img && \
   sed -i 's#^/srv/arxlab/arxlib.img /var/lib/arx ext4 loop,nofail 0 0#/srv/arxlab/arxlib.img /var/lib/arx ext4 loop 0 0#' /etc/fstab"
 limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1; within 180 running || true
@@ -601,8 +663,25 @@ check "E3: y esa unidad no la pide nadie" bash -c "! limactl shell $VM sudo syst
 #     montaje, lo escribe todo.
 vsh "printf '[Unit]\nDescription=lab: retiene el apagado después de umount.target\nDefaultDependencies=no\nAfter=umount.target\nBefore=final.target\n[Service]\nType=oneshot\nExecStart=/bin/sleep 150\nTimeoutStartSec=200\n' \
   > /etc/systemd/system/arxlab-final.service; systemctl daemon-reload"
-latecancel() {   # $1: d9 | d10 | d11; $2: hasta qué destino se espera antes de cancelar; $3: segundos tras cancelar
-  local f="/var/lib/arxlab-$1.txt" pre="" post=""
+# D12: el guardián que volvió, muerto con la ventana abierta (SIGKILL): vuelve por su Restart= y arx-down.service lo
+# anota; el montaje sigue fuera 16 min (el temporizador de rearranque ya habría disparado) y otro SIGKILL al final;
+# después vuelve el montaje y nada más: el gate devuelve el temporizador
+IFS= read -r -d '' D12_POST <<'POST' || true
+emerg() { { systemctl list-jobs --no-legend; systemctl list-units --no-legend --state=active emergency.target; } | grep -c emergency; }
+K1=$(systemctl show -p MainPID --value arx); TM=$(systemctl is-active arx-revive.timer)
+kill -KILL "$K1"; sleep 40
+P1=$(systemctl show -p MainPID --value arx); A1=$(systemctl is-active arx)
+sleep 840
+K2=$(systemctl show -p MainPID --value arx); kill -KILL "$K2"; sleep 40
+P2=$(systemctl show -p MainPID --value arx); A2=$(systemctl is-active arx); TM2=$(systemctl is-active arx-revive.timer)
+DOWN=$(journalctl --since "@$T0" -u arx-down --no-pager | grep -cE 'Starting (arx-down|Arx - report)')
+EM=$(emerg); ROOT2=$(rootside)
+mv "$IMG.away" "$IMG"; systemctl start --no-block var-lib-arx.mount
+sleep 90
+POST
+latecancel() {   # $1: d9 | d10 | d10n | d11 | d12; $2: hasta qué destino se espera antes de cancelar; $3: segundos tras
+  # cancelar; $4: segundos de más que dura el caso
+  local f="/var/lib/arxlab-$1.txt" pre="" post="" extra=""
   within 60 v systemctl is-active -q arx || true
   sleep 20
   vsh "mkdir -p /etc/systemd/system/final.target.wants; \
@@ -610,9 +689,12 @@ latecancel() {   # $1: d9 | d10 | d11; $2: hasta qué destino se espera antes de
   local here=/
   [ "$1" = d9 ] && here=/var/lib/arx
   # la imagen de /var/lib/arx en fstab (la que sea), fuera mientras tanto; al devolverla, sin esperar a nada (--no-block)
-  [ "$1" = d11 ] && { pre="IMG=\$(awk '\$2 == \"/var/lib/arx\" {print \$1}' /etc/fstab); mv \"\$IMG\" \"\$IMG.away\""; \
-    post="$(printf '%s\n' 'sleep 5' 'mv "$IMG.away" "$IMG"' 'systemctl start --no-block var-lib-arx.mount' 'sleep 15' \
-      'systemctl start --no-block arx.service arx-dnsearly.service' 'sleep 20')"; }
+  case "$1" in d11|d12) pre="IMG=\$(awk '\$2 == \"/var/lib/arx\" {print \$1}' /etc/fstab); mv \"\$IMG\" \"\$IMG.away\"";; esac
+  [ "$1" = d11 ] && post="$(printf '%s\n' 'sleep 5' 'mv "$IMG.away" "$IMG"' 'systemctl start --no-block var-lib-arx.mount' \
+      'sleep 15' 'systemctl start --no-block arx.service arx-dnsearly.service' 'sleep 20')"
+  [ "$1" = d12 ] && post="$D12_POST"
+  [ "$1" = d12 ] && extra='echo "$K1 $TM $P1 $A1 $K2 $P2 $A2 $TM2 $DOWN $EM $ROOT2"; systemctl is-active arx-revive.timer'
+  [ "$1" = d10n ] && extra='systemctl is-active network-online.target; systemctl is-active local-fs.target'
   limactl shell "$VM" sudo tee "/var/lib/arxlab-$1.sh" >/dev/null <<SH
 #!/bin/sh
 count() { n=\$(grep -c "\$1" /var/lib/arx/gate_events.jsonl 2>/dev/null); echo "\${n:-0}"; }   # una sola cifra, también 0
@@ -621,6 +703,7 @@ rootside() { mkdir -p /mnt/arxlab-root && mount --bind / /mnt/arxlab-root && \
   { find /mnt/arxlab-root/var/lib/arx -newer /var/lib/arxlab-$1.start | wc -l; umount /mnt/arxlab-root; }; }
 mounted() { mountpoint -q /var/lib/arx && echo montado || echo desmontado; }
 P=\$(systemctl show -p MainPID --value arx); G=\$(systemctl show -p MainPID --value arx-gate); C0=\$(denied)
+T0=\$(date +%s)
 touch /var/lib/arxlab-$1.start
 cd $here
 systemctl start --no-block reboot.target
@@ -637,12 +720,13 @@ $post
   echo "\$G"; systemctl show -p MainPID --value arx-gate; systemctl is-system-running; systemctl is-active shutdown.target
   mounted; rootside; echo "\$C0"; denied; echo "\$MID"
   count '"self_disk_away"'
-  { systemctl list-jobs --no-legend; systemctl list-units --no-legend --state=active emergency.target; } | grep -c emergency; } > $f
+  { systemctl list-jobs --no-legend; systemctl list-units --no-legend --state=active emergency.target; } | grep -c emergency
+  $extra; } > $f
 sync
 SH
   vsh "chmod 755 /var/lib/arxlab-$1.sh; rm -f $f; \
     systemd-run --unit=arxlab-$1 -p DefaultDependencies=no --collect /bin/sh /var/lib/arxlab-$1.sh" >/dev/null 2>&1
-  sleep $(( $3 + 170 ))
+  sleep $(( $3 + 170 + ${4:-0} ))
   limactl stop -f "$VM" >/dev/null 2>&1
   cp "$HOME/.lima/$VM/serialv.log" "$SERIAL_DIR/$1.log" 2>/dev/null
   limactl start "$VM" >/dev/null 2>&1
@@ -669,6 +753,19 @@ check "D9: Arx vuelve (guardián nuevo, vigía, el mismo gate), el gestor sale d
 latecancel d10 umount.target 90
 echo "  D10 (umount.target alcanzado, /var/lib/arx desmontado): $LATE9"
 check "D10: Arx vuelve con /var/lib/arx montado otra vez; lo apartado, en él; nada en el disco raíz" late_ok desmontado
+# D10n: como D10, con /var/lib/arx como montaje de red (_netdev): el gate lo pide sin arrastrar network-online.target
+# (que quiere ese montaje) ni local-fs.target
+vsh "sed -i 's#^\(/srv/arxlab/arxlib.img /var/lib/arx ext4 \)loop 0 0#\1loop,_netdev 0 0#' /etc/fstab"
+limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1; within 180 running || true
+check "D10n: /var/lib/arx, montaje de red (quiere network-online.target)" \
+  vsh "systemctl show -p Wants var-lib-arx.mount | grep -q network-online.target"
+latecancel d10n umount.target 90
+echo "  D10n (como D10, con /var/lib/arx de red; al final, network-online.target y local-fs.target): $LATE9"
+check "D10n: Arx vuelve con /var/lib/arx montado otra vez; lo apartado, en él; nada en el disco raíz" late_ok desmontado
+net_ok() { set -- $LATE9; [ "${19:-}" = inactive ] && [ "${20:-}" = inactive ]; }
+check "D10n: sin arrastrar network-online.target ni local-fs.target" net_ok
+vsh "sed -i 's#^\(/srv/arxlab/arxlib.img /var/lib/arx ext4 \)loop,_netdev 0 0#\1loop 0 0#' /etc/fstab"
+limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1; within 180 running || true
 latecancel d11 umount.target 200
 echo "  D11 (como D10, y el montaje no vuelve hasta que el lab lo devuelve): $LATE9"
 d11_ok() { set -- $LATE9; [ "$#" -ge 18 ] && [ "${18}" = 0 ] && [ "${2:-}" = desmontado ] && [ "${15:-}" = active ] && [ "${16:-x}" = 0 ] && \
@@ -679,6 +776,22 @@ AWAY_TEXT="is not the directory of this boot (it was unmounted and has not come 
 check "D11: y el gate lo dice en el diario mientras tanto («${AWAY_TEXT}»)" grep -aq "$AWAY_TEXT" "$SERIAL_DIR/d11.log"
 GUARD_AWAY="is not the directory of this boot: it was unmounted and has not come back"
 check "D11: y el guardián también («${GUARD_AWAY}»)" grep -aq "$GUARD_AWAY" "$SERIAL_DIR/d11.log"
+# D12: como D11, con el temporizador de rearranque instalado y el montaje fuera 16 min; la ventana, abierta con la cuenta
+# antes de empezar (así el lab puede matar al guardián)
+check "D12: el temporizador de rearranque, instalado y en marcha" v systemctl is-active -q arx-revive.timer
+UNL=$(acct protect unlock --minutes 30 2>&1 | tail -1)
+echo "  D12, la ventana: $UNL"
+check "D12: la ventana, abierta con la cuenta" bash -c "echo \"\$1\" | grep -q 'Open for'" _ "$UNL"
+latecancel d12 umount.target 90 1080
+echo "  D12 (como D11; guardián muerto, su temporizador, pid y estado después ×2, el temporizador al final del tiempo"
+echo "       fuera, arx-down, emergencia, disco raíz; el temporizador con el montaje de vuelta): $LATE9"
+d12_ok() { set -- $LATE9; [ "$#" -ge 30 ] && [ "${2:-}" = desmontado ] && [ "${18}" = 0 ] && [ "${11:-}" = montado ] && \
+           [ "${12:-x}" = 0 ] && [ "${4:-}" = active ] && \
+           [ "${20}" = inactive ] && [ "${21}" != "${19}" ] && [ "${21}" != 0 ] && [ "${22}" = active ] && \
+           [ "${24}" != "${23}" ] && [ "${24}" != 0 ] && [ "${25}" = active ] && [ "${26}" = inactive ] && \
+           [ "${27}" -ge 2 ] && [ "${28}" = 0 ] && [ "${29}" = 0 ] && [ "${30}" = active ]; }
+check "D12: sin el montaje 16 min, ni el temporizador ni el guardián muerto (arx-down.service) llevan al modo de emergencia; vuelve el guardián, nada va al disco raíz y, con el montaje de vuelta, el temporizador" d12_ok
+acct protect lock >/dev/null 2>&1 || true
 vsh "rm -f /etc/systemd/system/arxlab-final.service /etc/systemd/system/var-log-arx.mount; systemctl daemon-reload"
 
 # E4: un soft-reboot que deja /var/lib/arx en otro sistema de ficheros (otra imagen): lo de /run es de antes y ya no vale;
