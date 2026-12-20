@@ -427,13 +427,31 @@ def to_compare(entries, kind: str, by: str = "source") -> list[tuple[str, str, s
     return sorted((src, ver, name) for src, (ver, name) in best.items())
 
 
-def candidates(kind: str, names: list[str], run=None) -> dict[str, str]:
+class NoAnswer(Exception):
+    """El gestor de paquetes no contestó (no se pudo lanzar, no acabó a tiempo o salió con error): su salida vacía no
+    es «nada»."""
+
+
+def _query(argv: list[str]) -> str:
+    """La salida de una consulta al gestor de paquetes (puede ir a la red: con el proxy del sistema). NoAnswer si no
+    contestó: quien llama dice «no se pudo comprobar», nunca «nada pendiente»."""
+    import subprocess
+    try:
+        r = runcmd.run(argv, capture_output=True, text=True, timeout=300, env=runcmd.query_env())
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise NoAnswer(type(e).__name__) from e
+    if r.returncode != 0:
+        raise NoAnswer((r.stderr or "").strip()[:200] or f"exit {r.returncode}")
+    return r.stdout or ""
+
+
+def candidates(kind: str, names: list[str], run=None) -> dict[str, str] | None:
     """{binario: la versión que instalaría el gestor de paquetes ahora} (una sola llamada). OSV publica el aviso antes
-    de que llegue a los espejos (lab C1, Rocky 9: un kernel «arreglado en» una versión que dnf aún no tenía)."""
+    de que llegue a los espejos (lab C1, Rocky 9: un kernel «arreglado en» una versión que dnf aún no tenía). None si
+    el gestor no contestó."""
 
     from arx.modules import pkgver
-    run = run or (lambda argv: runcmd.run(argv, capture_output=True, text=True, timeout=300,
-                                              env={"LC_ALL": "C"}).stdout)
+    run = run or _query
     names = sorted({n for n in names if re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_:-]{0,127}", n or "")})[:500]
     if not names:
         return {}
@@ -457,16 +475,18 @@ def candidates(kind: str, names: list[str], run=None) -> dict[str, str]:
                     cand = line.split(":", 1)[1].strip()
                     if cand and cand != "(none)":
                         out[cur] = cand
-    except (OSError, ValueError):
+    except (NoAnswer, OSError):
+        return None
+    except ValueError:
         return out
     return out
 
 
-def pending_security(kind: str, run=None) -> list[dict]:
+def pending_security(kind: str, run=None) -> list[dict] | None:
     """Lo que tu gestor de paquetes ya tiene esperando en el repositorio de SEGURIDAD de tu distribución, aunque el
-    aviso aún no se haya publicado (lab C1, Ubuntu 24.04: libexpat1 en noble-security un día antes de su USN)."""
-    run = run or (lambda argv: runcmd.run(argv, capture_output=True, text=True, timeout=300,
-                                              env={"LC_ALL": "C"}).stdout)
+    aviso aún no se haya publicado (lab C1, Ubuntu 24.04: libexpat1 en noble-security un día antes de su USN). None si
+    el gestor no contestó (sin red, un proxy que no llega): eso no es «nada pendiente»."""
+    run = run or _query
     out = []
     try:
         if kind == "rpm":
@@ -479,7 +499,9 @@ def pending_security(kind: str, run=None) -> list[dict]:
                 m = re.match(r"^([^/\s]+)/(\S+) (\S+) \S+ \[upgradable from: ([^\]]+)\]", line)
                 if m and "-security" in m.group(2):
                     out.append({"pkg": m.group(1), "to": m.group(3), "from": m.group(4)})
-    except (OSError, ValueError):
+    except (NoAnswer, OSError):
+        return None
+    except ValueError:
         return out
     return out[:500]
 
@@ -615,14 +637,14 @@ def _finish(d, db_path: str, eco: dict, st: dict, now: float) -> dict:
     inv_by = {p.name: p for p in inv.entries}
     cand = candidates(eco["kind"], [v["binary"] for v in found if v["fixed"]])
     for v in found:
-        c = cand.get(v["binary"])
+        c = (cand or {}).get(v["binary"])
         if v["fixed"] and c:
             # la del binario, comparada con el arreglo como fuente (dpkg: la candidata de la fuente es la del binario)
             v["installable"] = pkgver.compare(eco["kind"], c, v["fixed"]) >= 0 and \
                 pkgver.compare(eco["kind"], c, inv_by[v["binary"]].version) > 0
             v["candidate"] = c
         else:
-            v["installable"] = False
+            v["installable"] = None if cand is None and v["fixed"] else False   # None: el gestor no contestó
         v["kev"] = next((c for c in v["cves"] if c in kev), None)
         v["epss"] = max((epss.get(c, 0.0) for c in v["cves"]), default=0.0)
         v["exposed"] = exposed.get(v["pkg"], [])
@@ -634,6 +656,7 @@ def _finish(d, db_path: str, eco: dict, st: dict, now: float) -> dict:
     config.write_json(d / "state.json", st)
     waiting = pending_security(eco["kind"])
     report = {"ok": True, "at": now, "eco": eco["eco"], "pending_security": waiting, "kind": eco["kind"], "n": len(found),
+              "manager_answered": cand is not None and waiting is not None,
               "kev": sum(1 for v in found if v["kev"]), "exposed": sum(1 for v in found if v["exposed"]),
               "fixable": sum(1 for v in found if v["fixed"]), "installable": sum(1 for v in found if v["installable"]),
               "items": found[:2000]}
@@ -723,9 +746,9 @@ def upgrade(target: dict, run=None, wait_s: float = 30.0, guard=None) -> tuple[s
     import subprocess
 
     from arx.modules import pkgdb
+    # como lo lanzaría la distribución (idioma, PATH de servicio, proxy); needrestart reinicia lo que use lo arreglado
     run = run or (lambda argv: runcmd.run(argv, capture_output=True, text=True, timeout=1800,
-                                               env={"DEBIAN_FRONTEND": "noninteractive",
-                                                    "NEEDRESTART_MODE": "a", "LC_ALL": "C"}, via="maintenance"))
+                                               env=runcmd.admin_env(NEEDRESTART_MODE="a"), via="maintenance"))
     src, binary = str(target.get("pkg") or ""), str(target.get("binary") or "")
     if not target.get("installable") or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,127}", src):
         return tr("no installable fix in your repositories yet: nothing to do"), None
@@ -775,10 +798,10 @@ def upgrade_applied(revert: dict) -> bool | None:
         return None
     if revert.get("kind") != "rpm":
         try:
-            audit = runcmd.run(["dpkg", "--audit"], capture_output=True, text=True, timeout=60).stdout or ""
+            r = runcmd.run(["dpkg", "--audit"], capture_output=True, text=True, timeout=60)
         except (OSError, subprocess.TimeoutExpired):
-            audit = ""
-        if audit.strip():
+            return None   # sin respuesta de dpkg no se sabe (una salida vacía no es «nada a medias»)
+        if r.returncode != 0 or (r.stdout or "").strip():
             return None
     try:
         pkgdb.clear()
@@ -792,8 +815,7 @@ def upgrade_applied(revert: dict) -> bool | None:
 
 def rollback(revert: dict, run=None) -> str:
     run = run or (lambda argv: runcmd.run(argv, capture_output=True, text=True, timeout=1800,
-                                               env={"DEBIAN_FRONTEND": "noninteractive",
-                                                    "LC_ALL": "C"}, via="maintenance"))
+                                               env=runcmd.admin_env(), via="maintenance"))
     vers = {n: v for n, v in (revert.get("versions") or {}).items()
             if v and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9.+_-]{0,127}", n) and re.fullmatch(r"[0-9A-Za-z.+~:_-]+", v)}
     if not vers:
@@ -922,10 +944,16 @@ def run_cli(args) -> int:
         flags = "".join([" KEV" if v.get("kev") else "", " ⇄" + ",".join(v["exposed"][:2]) if v.get("exposed") else "",
                          f" EPSS {round(100 * float(v.get('epss') or 0))}%" if v.get("epss") else ""])
         fix = tr("→ {f} (installable)", f=v["fixed"]) if v.get("installable") else \
+            tr("→ {f} (your package manager did not answer)", f=v["fixed"]) if v.get("fixed") and \
+            v.get("installable") is None and "installable" in v else \
             tr("→ {f} (only with Ubuntu Pro)", f=v["fixed"]) if v.get("pro") else \
             tr("→ {f} (not yet in your repositories)", f=v["fixed"]) if v.get("fixed") else tr("no fix yet")
         print(f"  {v['score']:>3}  {printable(v['pkg'])} {printable(v['installed'])} {fix}  "
               f"{printable((v.get('cves') or [v['id']])[0])}{flags}")
+    if rep.get("pending_security", []) is None or rep.get("manager_answered") is False:
+        print(tr("\nYour package manager did not answer (no network, or a proxy it cannot reach): what is waiting in "
+                 "your distribution's repository could not be checked. It is checked again on the next update "
+                 "(arx vulns update)."))
     waiting = rep.get("pending_security") or []
     if waiting:
         names = ", ".join(sorted({w["pkg"] for w in waiting})[:8])

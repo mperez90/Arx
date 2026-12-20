@@ -19,6 +19,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
+from arx import runcmd  # noqa: E402
 from arx import accounts, config  # noqa: E402
 from arx.modules import selfprotect  # noqa: E402
 from test_0112_cuentas_gate import KEY, _Gate  # noqa: E402
@@ -146,7 +147,7 @@ class LabSystemd_UninstallingKeepsThePermit(unittest.TestCase):
                 mock.patch.object(profile, "release_all", lambda: None), \
                 mock.patch.object(response, "release_all_confinements", lambda: 0), \
                 mock.patch.object(upgrade_permit, "_gate_permit", lambda what, to=None: (True, permit)), \
-                mock.patch.object(service.shutil, "which", lambda c: None), mock.patch("sys.stdout"):
+                mock.patch.object(service.shutil, "which", lambda c: None), mock.patch.object(runcmd, "tool", lambda c: None), mock.patch("sys.stdout"):
             service.uninstall()
         return calls
 

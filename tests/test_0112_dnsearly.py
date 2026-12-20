@@ -17,6 +17,7 @@ from unittest import mock
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import runcmd  # noqa: E402
 from arx import config  # noqa: E402
 from arx.modules import dnsearly, dnstunnel, flowwatch, selfprotect, service  # noqa: E402
 
@@ -581,7 +582,7 @@ class Unit(unittest.TestCase):
                 mock.patch.object(service, "_units", lambda: ()), \
                 mock.patch.object(service, "DNSEARLY_UNIT_PATH", os.path.join(d, "u")), \
                 mock.patch.object(service.maintenance, "stop_all", lambda: None), \
-                mock.patch.object(service.shutil, "which", lambda c: None), \
+                mock.patch.object(service.shutil, "which", lambda c: None), mock.patch.object(runcmd, "tool", lambda c: None), \
                 mock.patch("sys.stdout"):
             from arx.modules import gate as g, profile, response, sensors
             with mock.patch.object(g, "UNIT_PATH", os.path.join(d, "g")), \

@@ -36,7 +36,6 @@ import json
 import os
 import re
 import shlex
-import shutil
 import subprocess
 import sys
 import time
@@ -238,7 +237,7 @@ def _write_keys(d: dict) -> None:
 
 
 def _arx_path() -> str:
-    p = shutil.which("arx") or "/usr/bin/arx"
+    p = runcmd.tool("arx") or "/usr/bin/arx"
     return os.path.realpath(p) if os.path.basename(os.path.realpath(p)) == "arx" else p
 
 
@@ -832,7 +831,7 @@ def _write_sudoers(d: dict, run=runcmd.run) -> bool:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o440)
         with os.fdopen(fd, "w") as f:
             f.write(text)
-        ok = shutil.which("visudo") is None or \
+        ok = runcmd.tool("visudo") is None or \
             run(["visudo", "-cf", tmp], capture_output=True, timeout=VISUDO_TIMEOUT_S).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
         ok = False
@@ -914,7 +913,7 @@ def init(cfg: dict, run=runcmd.run) -> tuple[bool, list[str]]:
     with open(tmp, "w") as f:
         f.write(text)
     try:
-        ok = shutil.which("visudo") is None or \
+        ok = runcmd.tool("visudo") is None or \
             run(["visudo", "-cf", tmp], capture_output=True, timeout=VISUDO_TIMEOUT_S).returncode == 0
     except subprocess.TimeoutExpired:
         return False, out + [tr("visudo did not answer in {s} s: nothing installed", s=VISUDO_TIMEOUT_S)]
@@ -931,12 +930,13 @@ def init(cfg: dict, run=runcmd.run) -> tuple[bool, list[str]]:
             with open(SSHD_DROPIN) as f:
                 prev = f.read()
         _write_root_file(SSHD_DROPIN, sshd_text(), 0o644)
-        try:
-            rejected = bool(shutil.which("sshd")) and \
-                run(["sshd", "-t"], capture_output=True, timeout=SSHD_TEST_TIMEOUT_S).returncode != 0
-            hung = False
+        hung = missing = False
+        try:   # sin sshd del sistema con que probarlo, no se deja un bloque sin probar
+            rejected = run(["sshd", "-t"], capture_output=True, timeout=SSHD_TEST_TIMEOUT_S).returncode != 0
         except subprocess.TimeoutExpired:
             rejected = hung = True
+        except OSError:
+            rejected = missing = True
         if rejected:
             if prev is None:
                 os.unlink(SSHD_DROPIN)
@@ -945,7 +945,12 @@ def init(cfg: dict, run=runcmd.run) -> tuple[bool, list[str]]:
             if hung:
                 return False, out + [tr("sshd -t did not answer in {s} s: the {a} block was left out; run arx remote "
                                         "init again", s=SSHD_TEST_TIMEOUT_S, a=ACCOUNT)]
-            out.append(tr("⚠ sshd -t rejected the {a} block: left out (the key options still restrict it)", a=ACCOUNT))
+            if missing:
+                out.append(tr("⚠ sshd could not be run from the system folders to check the {a} block: left out (the "
+                              "key options still restrict it)", a=ACCOUNT))
+            else:
+                out.append(tr("⚠ sshd -t rejected the {a} block: left out (the key options still restrict it)",
+                              a=ACCOUNT))
         else:
             proposals._reload_sshd()
             out.append(tr("sshd: {f}", f=SSHD_DROPIN))
@@ -972,7 +977,7 @@ def init(cfg: dict, run=runcmd.run) -> tuple[bool, list[str]]:
 
 
 def _sshd_allowed(run=runcmd.run) -> str | None:
-    if not shutil.which("sshd"):
+    if not runcmd.tool("sshd"):
         return None
     try:
         r = run(["sshd", "-T"], capture_output=True, text=True, timeout=SSHD_TEST_TIMEOUT_S)

@@ -26,7 +26,6 @@ import glob
 import json
 import os
 import re
-import shutil
 import socket
 import struct
 import subprocess
@@ -216,7 +215,7 @@ def weakenings(before: dict, after: dict) -> list[dict]:
 
 
 def _list_ruleset() -> dict | None:
-    if not shutil.which("nft"):
+    if not runcmd.tool("nft"):
         return None
     try:
         r = runcmd.run(["nft", "-j", "list", "ruleset"], capture_output=True, text=True, timeout=LIST_TIMEOUT_S,

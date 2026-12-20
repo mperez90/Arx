@@ -16,7 +16,6 @@ from __future__ import annotations
 import glob
 import os
 import re
-import shutil
 import stat as stat_mod
 import subprocess
 import time
@@ -140,7 +139,7 @@ def available() -> bool:
     (rpmdb.sqlite, leída en proceso)."""
     if pkgdb.backend() == "rpm":
         return True
-    return bool(shutil.which("dpkg-query") and shutil.which("apt-cache") and os.path.isdir(DPKG_INFO))
+    return bool(runcmd.tool("dpkg-query") and runcmd.tool("apt-cache") and os.path.isdir(DPKG_INFO))
 
 
 _variants = pkgdb.variants  # la misma ruta antes y después de la fusión de /usr

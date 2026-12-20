@@ -316,7 +316,7 @@ def _net_watch_problems(w: dict) -> list[str]:
 # ── 5. auditd ────────────────────────────────────────────────────────────────
 def check_auditd(c: dict) -> dict:
     from arx.modules import canaries, pkgdb, sensors
-    if not shutil.which("auditctl"):
+    if not runcmd.tool("auditctl"):
         return _check("auditd", FAIL, tr("auditd is not installed: install it and Arx also sees who opens identity files, canaries and denied reads"),
                       "sudo dnf install audit" if pkgdb.backend() == "rpm" else "sudo apt-get install auditd")
     if _systemd():
@@ -697,6 +697,45 @@ def _missing_key_sets() -> list[str] | None:
     return [k for k in KEY_SETS if k not in names]
 
 
+def _tool_effects() -> dict[str, str]:
+    """Lo que Arx deja de hacer sin cada programa del sistema que usa (para decirlo si solo está fuera de SYSTEM_PATH)."""
+    return {
+        "docker": tr("the containers are not inspected"),
+        "nft": tr("no blocks nor confinement in the firewall"),
+        "auditctl": tr("no kernel audit rules"),
+        "ausearch": tr("the kernel audit log is not read"),
+        "sshd": tr("the SSH settings are neither checked nor proposed"),
+        "sudo": tr("what sudo grants is read from sudoers only"),
+        "zfs": tr("no recovery snapshots of ZFS"),
+        "zpool": tr("the ZFS pools are not checked"),
+        "btrfs": tr("no recovery snapshots of Btrfs"),
+        "lvcreate": tr("no recovery snapshots of LVM"),
+        "yara": tr("arx scan uses its own YARA engine"),
+        "osqueryi": tr("osquery is not queried"),
+        "ufw": tr("ufw is not used for blocks"),
+        "journalctl": tr("the journal is not read"),
+        "systemctl": tr("services are not managed"),
+    }
+
+
+OUTSIDE_PLACES = "/usr/local/sbin:/usr/local/bin:/snap/bin:/opt/bin"
+
+
+def outside_tools() -> list[tuple[str, str, str]]:
+    """[(programa, dónde está, qué deja de hacer Arx)] de lo que Arx usa y no está en las carpetas del sistema
+    (runcmd.SYSTEM_PATH) pero sí fuera: en el PATH del proceso, /usr/local, /snap/bin u /opt/bin. Arx no lo ejecuta
+    desde ahí (un programa de esas carpetas se podría poner delante del del sistema)."""
+    places = os.pathsep.join([OUTSIDE_PLACES, os.environ.get("PATH", "")])
+    out = []
+    for name, effect in _tool_effects().items():
+        if runcmd.tool(name):
+            continue
+        where = shutil.which(name, path=places)
+        if where:
+            out.append((name, where, effect))
+    return out
+
+
 def check_host(c: dict) -> dict:
     from arx.modules import guard
     parts, statuses, fixes = [], [OK], []
@@ -764,6 +803,12 @@ def check_host(c: dict) -> dict:
     o2 = safepath.openat2_status()
     parts.append(tr("paths opened with openat2") if o2["mode"] == "openat2"
                  else tr("paths opened by walking them (no openat2: {why})", why=o2["reason"] or "?"))
+    for name, where, effect in outside_tools():   # una línea por programa: dónde está y qué deja de hacer Arx
+        parts.append(tr("{name} is at {path}, outside the system folders: Arx does not run it from there ({effect})",
+                        name=name, path=where, effect=effect))
+        statuses.append(WARN)
+        fixes.append(tr("install {name} from your distribution's packages: Arx runs system programs from /usr/sbin, "
+                        "/usr/bin, /sbin and /bin", name=name))
     status = _worst(*statuses)
     return _check("host", status, " · ".join(parts), fixes[0] if fixes else "")
 

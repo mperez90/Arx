@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 import test_nftnl as nl  # noqa: E402
 
+from arx import runcmd  # noqa: E402
 from arx.modules import nftnl  # noqa: E402
 
 
@@ -62,7 +63,7 @@ class Wiring(unittest.TestCase):
                 returncode, stdout, stderr = 1, "", ""
             return R()
         for obj, name, value in ((nftnl, "set_elements", set_elements), (profile.subprocess, "run", run),
-                                 (sensors.subprocess, "run", run), (sensors.shutil, "which", lambda c: "/usr/sbin/nft"),
+                                 (sensors.subprocess, "run", run), (runcmd, "tool", lambda c: "/usr/sbin/nft"),
                                  (profile, "_live_cgroups", lambda fresh=False: dict(self.NAMES))):
             patch = mock.patch.object(obj, name, value, create=True)
             patch.start()
@@ -470,7 +471,7 @@ class TheScanTrail(Wiring):
 
     def test_without_nft_installed_the_kernel_can_still_be_asked(self):
         self.sets["scan4"] = [elem(self.key4("203.0.113.7", 22))]
-        with mock.patch.object(self.s.shutil, "which", lambda c: None):
+        with mock.patch.object(runcmd, "tool", lambda c: None):
             self.assertEqual(self.s._scan_from_nft(), {"203.0.113.7": {22}})
 
 

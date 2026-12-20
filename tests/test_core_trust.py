@@ -14,6 +14,7 @@ from datetime import datetime, timedelta, timezone  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from _core_fixture import _isolate, _settled, config_read, setUpModule, tearDownModule  # noqa: E402,F401
+from arx import runcmd  # noqa: E402
 
 
 class SandboxTests(unittest.TestCase):
@@ -673,7 +674,7 @@ class TrustTests(unittest.TestCase):
             def close(self):
                 pass
         with mock.patch.object(self.t, "_cached_deb", lambda f: deb), \
-                mock.patch.object(self.t.shutil, "which", lambda name: "/usr/bin/" + name), \
+                mock.patch.object(runcmd, "tool", lambda name: "/usr/bin/" + name), \
                 mock.patch.object(self.t, "_conffiles", lambda pkg: set()), \
                 mock.patch.object(self.t.maintenance, "Popen", lambda *a, **k: Proc()):
             c = self.t.check_repository_copy({"package": "acme", "version": "1.0"})
@@ -714,7 +715,7 @@ class TrustTests(unittest.TestCase):
             def close(self):
                 pass
         with mock.patch.object(self.t, "_cached_deb", lambda f: deb), \
-                mock.patch.object(self.t.shutil, "which", lambda name: "/usr/bin/" + name), \
+                mock.patch.object(runcmd, "tool", lambda name: "/usr/bin/" + name), \
                 mock.patch.object(self.t, "_conffiles", lambda pkg: set()), \
                 mock.patch.object(self.t, "DPKG_CFG_D", cfg_d), \
                 mock.patch.object(self.t, "DPKG_CFG", os.path.join(root, "dpkg.cfg")), \
@@ -766,7 +767,7 @@ class TrustTests(unittest.TestCase):
         def compare(data, rc):
             p = proc(data, rc)
             with mock.patch.object(self.t, "_cached_deb", lambda f: deb), \
-                    mock.patch.object(self.t.shutil, "which", lambda name: "/usr/bin/" + name), \
+                    mock.patch.object(runcmd, "tool", lambda name: "/usr/bin/" + name), \
                     mock.patch.object(self.t, "_conffiles", lambda pkg: set()), \
                     mock.patch.object(self.t.maintenance, "Popen", lambda *a, **k: p):
                 result = self.t.check_repository_copy({"package": "acme", "version": "1.0"})

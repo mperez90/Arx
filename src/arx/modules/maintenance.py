@@ -101,10 +101,12 @@ def _scope_launch(argv: list[str], cwd: str | None, env: dict | None) -> tuple[l
         "--property=BindsTo=arx.service", "--property=After=arx.service",
         "--property=TimeoutStopSec=15",
     ]
+    # con el entorno ya preparado (runcmd: mínimo, o el de la distribución para el gestor de paquetes), entero; sin él,
+    # lo de siempre del proceso
     source = os.environ if env is None else env
     for key, value in source.items():
-        if (key in _ENV_KEYS or key.startswith("LC_")) and isinstance(value, str) \
-                and "\0" not in value and "=" not in key:
+        if (env is not None or key in _ENV_KEYS or key.startswith("LC_")) and isinstance(value, str) \
+                and "\0" not in value and "=" not in key and key not in _NOTIFY_KEYS:
             launch.append(f"--setenv={key}={value}")
     return [*launch, "--", *argv], scope
 
@@ -283,8 +285,10 @@ def Popen(argv: list[str], cwd: str | None = None, env: dict | None = None,
         if not lock.acquire(timeout=LOCK_WAIT_S):
             raise SlotBusy("another APT/dpkg helper still owns the maintenance slot")
     try:
-        raw = subprocess.Popen(launch, cwd=None if isolated else cwd,
-                               env=_launcher_env() if isolated else env, **kwargs)
+        # systemd-run, con el entorno ya preparado (lo hereda lo que lanza en el scope); sin él, el del servicio sin
+        # su socket de notificación
+        launcher_env = (env if env is not None else _launcher_env()) if isolated else env
+        raw = subprocess.Popen(launch, cwd=None if isolated else cwd, env=launcher_env, **kwargs)
     except BaseException as exc:
         if isolated:
             lock.release()

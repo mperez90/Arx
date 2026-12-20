@@ -22,6 +22,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import runcmd  # noqa: E402
 from arx.modules import procsig  # noqa: E402
 
 
@@ -47,7 +48,7 @@ class ReloadWithoutSystemd(unittest.TestCase):
         def send(pid, sig, birth=None, exe=None, uid=None):
             self.sent.append((pid, sig, {k: v for k, v in (("birth", birth), ("exe", exe)) if v is not None}))
             return True
-        for obj, name, value in ((proposals, "SSHD_PIDFILE", self.pidfile), (proposals.shutil, "which", lambda c: None),
+        for obj, name, value in ((proposals, "SSHD_PIDFILE", self.pidfile), (runcmd, "tool", lambda c: None),
                                  (procsig, "send", send), (os, "kill", lambda pid, sig: self.os_kill.append((pid, sig))),
                                  (procsig, "exe_of", lambda pid: self.procs.get(pid, (None,))[0]),
                                  (procsig, "birth_of", lambda pid: self.procs[pid][1] if pid in self.procs else None),
@@ -132,7 +133,7 @@ class ReloadWithoutSystemd(unittest.TestCase):
 
         class R:
             returncode = 0
-        with mock.patch.object(self.p.shutil, "which", lambda c: "/usr/bin/systemctl"), \
+        with mock.patch.object(runcmd, "tool", lambda c: "/usr/bin/systemctl"), \
                 mock.patch.object(self.p.subprocess, "run", lambda argv, **k: calls.append(argv) or R()):
             self.assertTrue(self.p._reload_sshd())
         self.assertEqual(calls[0][:2], ["systemctl", "reload"])

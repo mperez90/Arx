@@ -27,7 +27,6 @@ import json
 import queue
 import os
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -1368,7 +1367,7 @@ def _is_admin_uid(uid: int) -> bool:
         if "ALL" in listed or p.pw_name in listed or any(f"%{g}" in listed for g in names) \
                 or f"#{uid}" in listed:
             return True
-        if shutil.which("sudo"):
+        if runcmd.tool("sudo"):
             said = _sudo_says_admin(p.pw_name)
             return True if said is None else said
         return p.pw_name in response._admin_accounts()
@@ -1470,7 +1469,7 @@ def _vulns_tick() -> list[dict]:
     from arx.modules import maintenance, vulns
     cfg = config.load_config()
     if vulns.settings(cfg)["enabled"] and vulns.due() and not _vulns_running.is_set() and sensors._is_root():
-        exe = shutil.which("arx")
+        exe = runcmd.tool("arx")
         if exe:
             _vulns_running.set()
 

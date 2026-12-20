@@ -36,7 +36,9 @@ class LauncherEnv(unittest.TestCase):
         self.assertEqual(launched["argv"][0], "/usr/bin/systemd-run")
         self.assertNotIn("NOTIFY_SOCKET", launched["env"])
         self.assertNotIn("WATCHDOG_USEC", launched["env"])
-        self.assertEqual(launched["env"]["PATH"], "/usr/bin")
+        # revisión de sudopath (S2): systemd-run va con el entorno ya preparado (el que hereda lo del scope), no con
+        # el del servicio: ni su PATH ni su LANG
+        self.assertEqual(launched["env"], {"PATH": runcmd.SYSTEM_PATH, "LC_ALL": "C"})
         # lo que corre en el scope: por su ruta del sistema y con el entorno mínimo (no el PATH del servicio)
         self.assertEqual(launched["argv"][launched["argv"].index("--") + 1:], ["/usr/bin/dpkg-query", "-S", "/usr/bin/apt"])
         self.assertIn(f"--setenv=PATH={runcmd.SYSTEM_PATH}", launched["argv"])

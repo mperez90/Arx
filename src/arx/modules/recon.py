@@ -55,7 +55,7 @@ def _read(path: str) -> str | None:
 
 
 def _has(cmd: str) -> bool:
-    return shutil.which(cmd) is not None
+    return runcmd.tool(cmd) is not None
 
 
 def _c(text: str, sev: str) -> str:

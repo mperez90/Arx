@@ -1675,14 +1675,13 @@ def zfs_mounted(mountinfo: str | None = None) -> bool:
 def _zfs_devices() -> list[str]:
     """Los discos de los pools de ZFS (`zpool status -P`), como mucho cada 5 minutos. Solo en el guardián (y la línea
     de órdenes): el gate los recibe de él (gatefix3)."""
-    import shutil
     import subprocess
     now = time.monotonic()
     if now - _zfs_cache["at"] < 300:
         return list(_zfs_cache["devs"])
     _zfs_cache["at"] = now
     devs = []
-    if shutil.which("zpool"):
+    if runcmd.tool("zpool"):
         try:
             r = runcmd.run(["zpool", "status", "-P", "-L"], capture_output=True, text=True, timeout=5)
             devs = re.findall(r"^\s+(/dev/\S+)", r.stdout, re.M)

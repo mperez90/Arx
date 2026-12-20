@@ -21,7 +21,6 @@ su módulo; la misma prueba lleva la lista cerrada de esos sitios.
 from __future__ import annotations
 
 import os
-import shutil
 import subprocess
 
 
@@ -43,10 +42,114 @@ def tool(name: str) -> str | None:
 
 def system_env(env: dict | None = None) -> dict:
     """El entorno de un programa del sistema: PATH fijo y LC_ALL=C, nada del proceso (ni LD_*, ni PYTHON*, ni el PATH
-    del servicio). Con el `env` de quien llama, ese, con el PATH fijo."""
+    del servicio). Con el `env` de quien llama, ese, con el PATH fijo (SYSTEM_PATH, o PKG_PATH si lo pidió:
+    `admin_env`)."""
     if env is None:
         return {"PATH": SYSTEM_PATH, "LC_ALL": "C"}
-    return {**env, "PATH": SYSTEM_PATH}
+    return {**env, "PATH": env["PATH"] if env.get("PATH") in (SYSTEM_PATH, PKG_PATH) else SYSTEM_PATH}
+
+
+# ── el gestor de paquetes y lo que cambia el sistema ─────────────────────────
+# Lo que Arx lanza para leer su salida va con LC_ALL=C y SYSTEM_PATH. Lo que cambia el sistema (apt-get, dpkg, dnf
+# con sus scripts de mantenedor y ganchos, update-grub, grubby) va como lo lanzaría la propia distribución (un
+# unattended-upgrades): el PATH por defecto de systemd para servicios y el idioma del sistema (los títulos del menú de
+# GRUB salen en su idioma). Los dos, con el proxy que el sistema declara (no el del proceso): lo descargado lo avala la
+# firma, no el camino.
+PKG_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+PROXY_NAMES = tuple(n for base in ("http_proxy", "https_proxy", "ftp_proxy", "no_proxy", "all_proxy")
+                    for n in (base, base.upper()))
+ENVIRONMENT_FILE = "/etc/environment"
+LOCALE_FILES = ("/etc/default/locale", "/etc/locale.conf")
+SYSTEMD_CONF = ("/etc/systemd/system.conf", "/run/systemd/system.conf.d", "/etc/systemd/system.conf.d",
+                "/usr/lib/systemd/system.conf.d")
+
+
+def _kv(path: str) -> dict:
+    """KEY=valor de un fichero como /etc/environment o /etc/default/locale (comillas fuera, sin «export»)."""
+    out: dict[str, str] = {}
+    try:
+        with open(path, encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                if line.startswith("export "):
+                    line = line[7:].strip()
+                key, eq, value = line.partition("=")
+                key, value = key.strip(), value.strip()
+                if eq and key.replace("_", "").isalnum():
+                    if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+                        value = value[1:-1]
+                    out[key] = value
+    except OSError:
+        pass
+    return out
+
+
+def _systemd_default_environment() -> dict:
+    """Lo de DefaultEnvironment= de systemd (system.conf y sus .d), en el orden en que systemd lo lee."""
+    import shlex
+    files = []
+    for p in SYSTEMD_CONF:
+        if os.path.isdir(p):
+            try:
+                files += [os.path.join(p, n) for n in sorted(os.listdir(p)) if n.endswith(".conf")]
+            except OSError:
+                pass
+        elif os.path.isfile(p):
+            files.append(p)
+    out: dict[str, str] = {}
+    for path in files:
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read()
+        except OSError:
+            continue
+        for line in text.splitlines():
+            key, eq, value = line.strip().partition("=")
+            if not eq or key.strip() != "DefaultEnvironment":
+                continue
+            try:
+                words = shlex.split(value)
+            except ValueError:
+                continue
+            if not words:
+                out.clear()   # «DefaultEnvironment=» vacío borra lo anterior
+            for w in words:
+                k, eq2, v = w.partition("=")
+                if eq2:
+                    out[k] = v
+    return out
+
+
+def system_proxy() -> dict:
+    """Las variables de proxy que declara el sistema (/etc/environment y DefaultEnvironment de systemd), no las del
+    proceso."""
+    found = {**_kv(ENVIRONMENT_FILE), **_systemd_default_environment()}
+    return {k: v for k, v in found.items() if k in PROXY_NAMES and v and "\0" not in v}
+
+
+def system_locale() -> dict:
+    """El idioma del sistema (LANG, LANGUAGE y LC_* de /etc/default/locale o /etc/locale.conf)."""
+    for path in LOCALE_FILES:
+        found = _kv(path)
+        if found:
+            return {k: v for k, v in found.items() if (k in ("LANG", "LANGUAGE") or k.startswith("LC_")) and v}
+    return {}
+
+
+def query_env(**extra) -> dict:
+    """Para lo que Arx lee del gestor de paquetes (y que puede ir a la red): LC_ALL=C, SYSTEM_PATH y el proxy del
+    sistema."""
+    return {"PATH": SYSTEM_PATH, "LC_ALL": "C", **system_proxy(), **extra}
+
+
+def admin_env(**extra) -> dict:
+    """Para lo que cambia el sistema (apt-get, dpkg, dnf, update-grub, grubby), como lo lanzaría la distribución:
+    PKG_PATH (sus scripts y ganchos encuentran lo de /usr/local), el idioma del sistema, el proxy del sistema y sin
+    preguntas (DEBIAN_FRONTEND, NEEDRESTART_MODE=l: needrestart solo lista; quien quiere reiniciar lo pide)."""
+    return {"PATH": PKG_PATH, **system_locale(), **system_proxy(), "DEBIAN_FRONTEND": "noninteractive",
+            "NEEDRESTART_MODE": "l", **extra}
 
 
 def prepare(argv, env: dict | None = None) -> tuple[str | None, dict | None]:
@@ -80,7 +183,7 @@ def output(argv, *, timeout, via: str = "direct", strip: bool = False, need_bina
            errors: str = "replace", **kw) -> str | None:
     """La salida (texto; lo que no es UTF-8 se sustituye, `errors`) de una orden que terminó con 0; None si no está
     (`need_binary`), no se pudo lanzar, no terminó a tiempo o salió con otro código."""
-    if need_binary and not shutil.which(argv[0]):   # solo un atajo: lo que se ejecuta lo decide run() (SYSTEM_PATH)
+    if need_binary and not (tool(argv[0]) if "/" not in str(argv[0]) else os.access(str(argv[0]), os.X_OK)):
         return None
     try:
         r = run(argv, timeout=timeout, via=via, capture_output=True, text=True, errors=errors, **kw)

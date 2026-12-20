@@ -13,6 +13,7 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import runcmd  # noqa: E402
 from arx.modules import response  # noqa: E402
 
 # las claves que quedan guardadas en el estado: no se renombran nunca
@@ -237,7 +238,7 @@ class PuttingBlocksBack(unittest.TestCase):
                                  (response, "_nft_setup_net", lambda: test.setups.append("net") or True),
                                  (response, "_nft_setup_scan", lambda: test.setups.append("scan") or True),
                                  (response.subprocess, "run", fake_run),
-                                 (response.shutil, "which", lambda c: f"/usr/sbin/{c}"),
+                                 (runcmd, "tool", lambda c: f"/usr/sbin/{c}"),
                                  (vitals, "swallowed", lambda where, err: test.swallowed.append((where, err)))):
             p = mock.patch.object(obj, name, value)
             p.start()

@@ -7,7 +7,6 @@ import hashlib
 import os
 import re
 import secrets
-import shutil
 import signal
 import stat
 import subprocess
@@ -867,7 +866,7 @@ def _check_removed(path: str) -> str:
     «not-found» (si sigue «loaded», se dice). Lo demás: que el nombre ya no exista."""
     if os.path.lexists(path):
         return "still-there"
-    if os.path.dirname(path) + "/" in _SYSTEMD_UNIT_DIRS and shutil.which("systemctl"):   # una unidad, no un drop-in
+    if os.path.dirname(path) + "/" in _SYSTEMD_UNIT_DIRS and runcmd.tool("systemctl"):   # una unidad, no un drop-in
         unit = os.path.basename(path)
         if not re.fullmatch(r"[A-Za-z0-9@_.:\\-]{1,200}\.(?:service|timer|socket|path|mount|automount|target|"
                             r"slice|scope|swap|device)", unit):

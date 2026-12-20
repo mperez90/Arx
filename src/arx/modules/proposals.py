@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import signal
 import subprocess
 from datetime import datetime, timedelta, timezone
@@ -42,7 +41,7 @@ _SSH_FIXES = {
 
 def _sshd_effective() -> dict[str, str] | None:
     """La configuración que sshd aplica de verdad, incluidos sus ficheros incluidos."""
-    if not shutil.which("sshd"):
+    if not runcmd.tool("sshd"):
         return None
     try:
         r = runcmd.run(["sshd", "-T"], capture_output=True, text=True, errors="replace", timeout=15)
@@ -175,7 +174,7 @@ def _print_score() -> None:
 
 def _reload_sshd() -> bool:
     for argv in (["systemctl", "reload", "ssh"], ["systemctl", "reload", "sshd"]):
-        if shutil.which(argv[0]):
+        if runcmd.tool(argv[0]):
             try:
                 if runcmd.run(argv, capture_output=True, timeout=15).returncode == 0:
                     return True

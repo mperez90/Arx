@@ -251,7 +251,7 @@ def status(run=runcmd.run, apt_keyring: str = APT_KEYRING, apt_pkg: str = APT_PK
         if not same_keys:
             problems.append(tr("{path} is not the key this Arx brings", path=dnf_keyfile))
             fixes.append(tr("sudo cp {src} {dst}", src=rpm_key, dst=dnf_keyfile))
-        if shutil.which("rpm"):
+        if runcmd.tool("rpm"):
             erase, _ = plan(wanted(rpm_key), imported(run), retired())
             if erase:
                 problems.append(tr("the rpm database has an outdated Arx key ({n}): the service renews it",

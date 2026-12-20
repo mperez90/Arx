@@ -6581,6 +6581,47 @@ ES = {
         'no hay ningún cambio programado con id {id}',
     'account {a}: created (no password, key only)':
         'cuenta {a}: creada (sin contraseña, solo llave)',
+    "\nYour package manager did not answer (no network, or a proxy it cannot reach): what is waiting in your distribution's repository could not be checked. It is checked again on the next update (arx vulns update).":
+        "\nTu gestor de paquetes no contestó (sin red, o un proxy al que no llega): lo que espera en el repositorio de tu distribución no se pudo comprobar. Se vuelve a comprobar en la próxima actualización (arx vulns update).",
+    "→ {f} (your package manager did not answer)":
+        "→ {f} (tu gestor de paquetes no contestó)",
+    "the containers are not inspected":
+        "no se miran los contenedores",
+    "no blocks nor confinement in the firewall":
+        "sin bloqueos ni confinamiento en el cortafuegos",
+    "no kernel audit rules":
+        "sin reglas de auditoría del núcleo",
+    "the kernel audit log is not read":
+        "no se lee el registro de auditoría del núcleo",
+    "the SSH settings are neither checked nor proposed":
+        "la configuración de SSH ni se comprueba ni se propone",
+    "what sudo grants is read from sudoers only":
+        "lo que concede sudo se lee solo de sudoers",
+    "no recovery snapshots of ZFS":
+        "sin instantáneas de recuperación de ZFS",
+    "the ZFS pools are not checked":
+        "no se comprueban los pools de ZFS",
+    "no recovery snapshots of Btrfs":
+        "sin instantáneas de recuperación de Btrfs",
+    "no recovery snapshots of LVM":
+        "sin instantáneas de recuperación de LVM",
+    "arx scan uses its own YARA engine":
+        "arx scan usa su propio motor de YARA",
+    "osquery is not queried":
+        "no se consulta osquery",
+    "ufw is not used for blocks":
+        "no se usa ufw para los bloqueos",
+    "the journal is not read":
+        "no se lee el diario",
+    "services are not managed":
+        "no se gestionan los servicios",
+    "{name} is at {path}, outside the system folders: Arx does not run it from there ({effect})":
+        "{name} está en {path}, fuera de las carpetas del sistema: Arx no lo ejecuta desde ahí ({effect})",
+    "install {name} from your distribution's packages: Arx runs system programs from /usr/sbin, /usr/bin, /sbin and /bin":
+        "instala {name} con los paquetes de tu distribución: Arx ejecuta los programas del sistema desde /usr/sbin, /usr/bin, /sbin y /bin",
+    "⚠ sshd could not be run from the system folders to check the {a} block: left out (the key options still restrict it)":
+        "⚠ no se pudo ejecutar sshd desde las carpetas del sistema para probar el bloque de {a}: se deja fuera (las "
+        "opciones de la llave lo siguen limitando)",
     '⚠ sshd -t rejected the {a} block: left out (the key options still restrict it)':
         '⚠ sshd -t rechazó el bloque de {a}: queda fuera (las opciones de la llave la siguen restringiendo)',
     'sshd: {f}':
