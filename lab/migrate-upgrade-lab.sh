@@ -20,7 +20,8 @@ for spec in "${VMS[@]}"; do
     [ -n "${ARX_MIG_ONLY:-}" ] && [ "$ARX_MIG_ONLY" != "$KIND" ] && continue
     echo "━━ $KIND en $VM ($TPL)"
     if ! limactl list --format '{{.Name}}' 2>/dev/null | grep -qx "$VM"; then
-        limactl create --name "$VM" --tty=false --cpus 2 --memory 2 --disk 10 "template://$TPL" >/dev/null 2>&1 \
+        limactl create --name "$VM" --tty=false --cpus 2 --memory 2 --disk "${ARX_MIG_DISK:-8}" "template://$TPL" \
+            >/dev/null 2>&1 \
             || { echo "  ✗ no se creó $VM"; RC=1; continue; }
     fi
     limactl list --format '{{.Status}}' "$VM" | grep -q Running || limactl start "$VM" >/dev/null 2>&1 \

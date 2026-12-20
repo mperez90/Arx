@@ -226,6 +226,37 @@ class U3WithTheAccountsUnknownTheWordOpensNothing(_Gate):
         self.assertEqual((r.get("ok"), r.get("why")), (False, "unknown"))
 
 
+class TheRealStartOfTheGateWithARepeatedKey(_Gate):
+    """Un config.json con una clave repetida y sin migrar (lo que el cargador estricto sigue rechazando fuera de la
+    migración): el gate que arranca por su camino de verdad (gate.run_service → gate_config → Keeper) no se queda «sin
+    nada», sino con lo que hacía cumplir la vez anterior."""
+
+    def test_run_service_starts_with_what_was_sealed(self):
+        from arx.modules import gate
+        self.start()
+        self.k._persist_auth()                                                    # lo que el gate dejó sellado
+        repeated(config.config_path())
+        self.assertEqual(selfprotect.read_watched("config"), {"unreadable": True})
+
+        class Started(Exception):
+            pass
+        got = {}
+
+        def effective_mode(cfg):
+            got["cfg"] = cfg
+            raise Started
+        with mock.patch.object(gate.sys, "platform", "linux"), mock.patch.object(gate, "effective_mode", effective_mode):
+            with self.assertRaises(Started):
+                gate.run_service()
+        cfg = got["cfg"]
+        self.assertTrue(cfg)                                                      # no arranca «sin nada»
+        self.assertTrue(selfprotect.settings(cfg)["enabled"])                     # con la autoprotección puesta
+        k = selfprotect.Keeper(cfg)                                               # y su foto, desconocida y sellada
+        self.assertEqual(k.files["config"], selfprotect.UNKNOWN)
+        self.assertFalse(k._require_key())
+        self.assertIsNone(k.accts_unknown)
+
+
 class U4UnknownIsWhatAnAccountLeftLast(_Gate):
     def _sealed_then_unreadable(self):
         self.start()
