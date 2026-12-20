@@ -50,9 +50,11 @@ for spec in "${VMS[@]}"; do
             cp \$(ls /tmp/arxnew/dist/arx_*_all.deb | grep -v '/arx_all.deb') /var/tmp/arxlab-mig/"
         OLD=/var/tmp/arxlab-mig/arx_${FROMV/rc/~rc}_all.deb; NEW=/var/tmp/arxlab-mig/arx_${TO/rc/~rc}_all.deb
     else
-        vb "cp \$(ls /tmp/arxold/dist/*.rpm | grep -v src.rpm | head -1) /var/tmp/arxlab-mig/old.rpm
-            cp \$(ls /tmp/arxnew/dist/*.rpm | grep -v src.rpm | head -1) /var/tmp/arxlab-mig/new.rpm"
-        OLD=/var/tmp/arxlab-mig/old.rpm; NEW=/var/tmp/arxlab-mig/new.rpm
+        # con su nombre de paquete de Arx (arx-<versión>…rpm): así se reconoce la instalación del paquete
+        vb "mkdir -p /var/tmp/arxlab-mig/old /var/tmp/arxlab-mig/new
+            cp \$(ls /tmp/arxold/dist/*.rpm | grep -v src.rpm | head -1) /var/tmp/arxlab-mig/old/
+            cp \$(ls /tmp/arxnew/dist/*.rpm | grep -v src.rpm | head -1) /var/tmp/arxlab-mig/new/"
+        OLD=$(vb "ls /var/tmp/arxlab-mig/old/*.rpm"); NEW=$(vb "ls /var/tmp/arxlab-mig/new/*.rpm")
     fi
     vb "cp /tmp/arxnew/lab/migrate-upgrade/upgrade.sh /var/tmp/arxlab-mig/"
     limactl shell "$VM" sudo timeout 1800 bash /var/tmp/arxlab-mig/upgrade.sh "$KIND" "$OLD" "$NEW" || RC=1

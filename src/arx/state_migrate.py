@@ -11,7 +11,9 @@ antes aceptaba se pasa aquí a su forma canónica antes de que ningún proceso d
   · lo que no se puede pasar (no es JSON, o no cabe en lo que Arx lee) se dice y se deja como está.
 
 Lo lanza el postinst (`arx migrate-state`) antes de cualquier otra orden de Arx, y cada proceso de Arx como root lo
-comprueba una vez por versión al arrancar (`ensure`), por si alguno se adelanta."""
+comprueba una vez por versión al arrancar (`ensure`), por si alguno se adelanta. Solo durante la instalación del
+paquete de Arx (V4, comprobado: un gestor de paquetes por encima, o uno instalando Arx ahora): fuera de ella se deja la
+marca y un fichero que el cargador estricto no lee es un fichero dañado, sin migrar."""
 from __future__ import annotations
 
 import json
@@ -179,6 +181,27 @@ def done_for_this_version() -> bool:
         return False
 
 
+def in_package_transaction() -> bool:
+    """¿Se está instalando el paquete de Arx? Este proceso desciende de dpkg o rpm (el postinst), o un gestor de
+    paquetes está instalando Arx ahora (un proceso de Arx que se adelanta entre el desempaquetado y el postinst)."""
+    try:
+        from arx.modules import kguard, selfprotect
+        return kguard.package_transaction(os.getpid()) or selfprotect.package_transaction()
+    except Exception:  # noqa: BLE001 - sin poder comprobarlo, no se migra
+        return False
+
+
+def _write_mark() -> None:
+    try:
+        sdir = config.state_dir()
+        if sdir.is_dir():
+            tmp = sdir / f".{MARK}.{os.getpid()}.tmp"
+            tmp.write_text(__version__ + "\n")
+            os.replace(tmp, _mark_path())
+    except OSError:
+        pass
+
+
 def run(out=None) -> int:
     """El paso entero, como root: pasa lo que haga falta, lo dice y deja la marca de esta versión."""
     before = os.environ.get("ARX_LANG")
@@ -193,15 +216,16 @@ def run(out=None) -> int:
             os.environ["ARX_LANG"] = before
     if any(str(r.get("why", "")).startswith("os:") for r in results):
         return 1   # no se pudo escribir (un proceso sin permiso sobre /etc/arx): otro como root lo vuelve a intentar
-    try:
-        sdir = config.state_dir()
-        if sdir.is_dir():
-            tmp = sdir / f".{MARK}.{os.getpid()}.tmp"
-            tmp.write_text(__version__ + "\n")
-            os.replace(tmp, _mark_path())
-    except OSError:
-        pass
+    _write_mark()
     return 0
+
+
+def command() -> int:
+    """`arx migrate-state` (el postinst): solo durante la instalación del paquete de Arx."""
+    if not in_package_transaction():
+        print("arx migrate-state: only while the Arx package is being installed", file=sys.stderr)
+        return 1
+    return run()
 
 
 def ensure() -> None:
@@ -211,6 +235,9 @@ def ensure() -> None:
             return
         if not config.config_dir().is_dir():
             return
-        run()
+        if in_package_transaction():
+            run()
+        else:
+            _write_mark()   # V4: fuera de la instalación no se migra: lo que el estricto no lee es un fichero dañado
     except Exception:  # noqa: BLE001 - nunca impide arrancar
         pass

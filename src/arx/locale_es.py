@@ -7269,9 +7269,14 @@ ES = {
         "{file} no está aunque este servidor se gobierna con cuentas de Arx: la autoprotección no toma cuentas nuevas "
         "hasta que vuelva como estaba",
     "Put it back as it was (the copy Arx keeps next to it, or a backup of yours): self-protection takes it back on its "
-    "own when it matches what it last vouched for (or restart arx-gate)":
+    "own when it is exactly what it last vouched for":
         "Vuelve a ponerlo como estaba (la copia que Arx guarda a su lado, o una copia tuya): la autoprotección lo "
-        "vuelve a tomar sola cuando coincide con lo último que avaló (o reinicia arx-gate)",
+        "vuelve a tomar sola cuando es justo lo último que avaló",
+    "{file} was changed while Arx's gate was not running ({what}): self-protection keeps what it last vouched for":
+        "{file} cambió mientras el gate de Arx no estaba en marcha ({what}): la autoprotección se queda con lo último "
+        "que avaló",
+    "{file} is again exactly what self-protection last vouched for":
+        "{file} vuelve a ser justo lo último que avaló la autoprotección",
     "Arx's gate did not take the change to mode {target}: nothing changed. Try again":
         "el gate de Arx no tomó el cambio al modo {target}: no cambió nada. Prueba otra vez",
     "it was in UTF-16": "estaba en UTF-16",
@@ -7288,9 +7293,9 @@ ES = {
     "another Arx process is changing {file} right now: nothing was written. Try again in a moment":
         "otro proceso de Arx está cambiando {file} ahora mismo: no se escribió nada. Prueba otra vez en un momento",
     "{file}: self-protection has nothing it vouches for since it started (it could not read it then). Once it is as it "
-    "should be, make it yours (sudo arx protect adopt) or restart arx-gate":
+    "should be, make it yours:  sudo arx protect adopt":
         "{file}: la autoprotección no tiene nada avalado de él desde que arrancó (entonces no lo pudo leer). Cuando "
-        "esté como debe, hazlo tuyo (sudo arx protect adopt) o reinicia arx-gate",
+        "esté como debe, hazlo tuyo:  sudo arx protect adopt",
     "config.json changed again right after it was written and {key} is no longer there: nothing was changed. Run it "
     "again":
         "config.json volvió a cambiar justo después de escribirlo y {key} ya no está: no se cambió nada. Vuelve a "

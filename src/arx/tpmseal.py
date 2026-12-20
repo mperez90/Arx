@@ -845,7 +845,16 @@ def state_open(name: str, obj: dict) -> tuple[str, dict]:
     body = dict(obj or {})
     seal_ = body.pop("tpm", None)
     if not isinstance(seal_, dict):
-        return ("unsealed" if available() else "plain"), body
+        if not available():
+            return "plain", body
+        # V2: con TPM, un estado sin sello en una máquina que ya selló (su llave está sellada al TPM, o su contador ya
+        # pasó de cero) no es «de antes de sellar»: lo escribió otro. Sin TPM no hay con qué decirlo («plain»)
+        _key, kind = _state_key(name, create=False)
+        if kind == "unavailable":
+            return "unavailable", body
+        if kind in ("tpm2", "lost") or (nv_read() or 0) > 0:
+            return "forged", body
+        return "unsealed", body
     key, kind = _state_key(name, create=False)
     if kind == "unavailable":
         return "unavailable", body   # A1: no se sabe AHORA (el TPM no contesta): ni bueno ni falsificado

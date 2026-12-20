@@ -1312,7 +1312,7 @@ def entry() -> None:
     `arx` terminaría siempre en 0 (un informe alterado "pasaría" para cualquier script)."""
     from arx import state_migrate
     if sys.argv[1:2] == ["migrate-state"]:   # el postinst, antes de cualquier otra orden (U1)
-        raise SystemExit(state_migrate.run())
+        raise SystemExit(state_migrate.command())
     state_migrate.ensure()                   # y cualquier proceso como root, una vez por versión, antes de leer nada
     raise SystemExit(main())
 

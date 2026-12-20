@@ -26,9 +26,16 @@ class _Restart(_Gate):
         selfprotect._gate_seen.update(started=None, accounts=None, tainted=False, down=False)
         self.addCleanup(selfprotect._gate_seen.clear)
 
-    def restart_gate(self):
-        """systemctl restart arx-gate: foto nueva, la del disco de ahora."""
+    def restart_gate(self, without_its_state: bool = False):
+        """systemctl restart arx-gate: foto nueva, la del disco de ahora. `without_its_state`: con el estado del gate de
+        antes también borrado (sin él, el gate no tiene con qué comparar el disco al arrancar: lo que sigue es lo que
+        vigila el guardián)."""
         before = self.k.started if self.k else time.time()
+        if without_its_state:
+            try:
+                os.unlink(config.state_dir() / accounts.GATE_STATE)
+            except FileNotFoundError:
+                pass
         self.start()
         self.k.started = before + 5
         return self.ask({"op": "status"})
@@ -84,7 +91,7 @@ class S3_StopPolicyFollowsTheGateTheGuardianSaw(_Restart):
         accounts._forget_gate()
         ok, why, self.secrets["root-boss"], _ = accounts.init_superadmin("root-boss", "x", "otra frase larga de verdad")
         self.assertTrue(ok, why)
-        self.restart_gate()
+        self.restart_gate(without_its_state=True)
         creds = self.login("root-boss", "otra frase larga de verdad", "maintain", "protect unlock", creds=True)
         self.assertTrue(self.ask({"op": "unlock", **creds.gate})["ok"])
         self.assertIsNone(self.decide(policy))
@@ -148,7 +155,7 @@ class _Tainted(_Restart):
         self.start()
         self.sweep()
         self.by_hand(lambda d: d["accounts"].__setitem__("intruso", {**d["accounts"]["luis"], "name": "intruso"}))
-        self.restart_gate()
+        self.restart_gate(without_its_state=True)
         self.assertTrue(self.sweep())
         self.assertTrue(selfprotect._gate_seen["tainted"])
 
@@ -212,7 +219,7 @@ class _RootsGate(_Tainted):
             ok, why, secret, _seed = accounts.init_superadmin("intruso", "x", ROOTPW)
         self.assertTrue(ok, why)
         self.secrets["intruso"] = secret
-        self.restart_gate()
+        self.restart_gate(without_its_state=True)
 
     def unlocked(self):
         creds = self.login("intruso", ROOTPW, "maintain", "protect unlock", creds=True)
@@ -372,7 +379,7 @@ class N5_TheWitnessKeepsWhatItSaw(_Restart):
         self.sweep()
         g1 = selfprotect.gate_beat()
         self.by_hand(lambda d: d["accounts"].__setitem__("intruso", {**d["accounts"]["luis"], "name": "intruso"}))
-        self.restart_gate()
+        self.restart_gate(without_its_state=True)
         selfprotect._gate_seen.update(started=None, accounts=None)       # reinstall: el guardián también se reinició
         g2 = selfprotect.gate_beat(ask=True)
         w, alerts = self.witness()

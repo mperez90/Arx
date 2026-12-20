@@ -108,6 +108,31 @@ r = selfprotect.ask_gate({'op': 'status'}, timeout=10) or {}
 sys.exit(0 if r.get('accounts') else 1)"
 check "arx status responde" arx status
 echo "  después: $(arx --version 2>/dev/null | head -1)"
+
+echo "▸ escrito con el gate parado"
+sleep 5
+systemctl stop arx-gate
+"$PY" - <<'PYSTOP'
+import json
+p = "/etc/arx/config.json"
+d = json.load(open(p, "rb"))
+d.setdefault("modules", {})["guard"] = "observe"      # afloja: pide cuenta
+open(p, "w").write(json.dumps(d))
+PYSTOP
+MARK_T=$(date -u +%Y-%m-%dT%H:%M:%S)
+systemctl start arx-gate
+sleep 3
+check "arx-gate vuelve a arrancar" systemctl is-active --quiet arx-gate
+check "el gate no avala lo escrito con él parado" "$PY" -c "import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz')
+from arx.modules import selfprotect
+r = selfprotect.ask_gate({'op': 'attest', 'file': 'config'}, timeout=10) or {}
+sys.exit(0 if r.get('same') is False else 1)"
+seen=1
+for _ in $(seq 30); do
+    if grep -q "changed while Arx's gate was not running" /var/lib/arx/incidents.jsonl 2>/dev/null; then seen=0; break; fi
+    sleep 3
+done
+check "aviso crítico de «cambiado con el gate parado»" test "$seen" = 0
 remove_arx
 echo "migrate-upgrade ($KIND): $PASS bien, $FAIL mal"
 [ "$FAIL" = 0 ]

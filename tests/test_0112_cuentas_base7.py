@@ -20,13 +20,23 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx import __version__, accounts, config, state_migrate  # noqa: E402
+from arx import __version__, accounts, config, state_migrate, tpmseal  # noqa: E402
 from arx.modules import selfprotect, telegram  # noqa: E402
 from _cuentas_fake import KEY, _Gate  # noqa: E402
 
 BOM = b"\xef\xbb\xbf"
 NOBODY = 7777
 GRACE = selfprotect.WATCH_GRACE_S + 1
+
+
+def as_tpm():
+    """Como en una máquina con TPM: el estado que el gate sella se comprueba con él («ok»)."""
+    real = tpmseal.state_open
+
+    def opened(name, obj):
+        verdict, body = real(name, obj)
+        return ("ok" if verdict == "plain" else verdict), body
+    return mock.patch.object(tpmseal, "state_open", opened)
 
 
 def repeated(path) -> dict:
@@ -78,6 +88,7 @@ class U1TheMigration(_Gate):
         p = config.config_path()
         good = repeated(p)
         with mock.patch.object(state_migrate.os, "geteuid", lambda: 0), \
+                mock.patch.object(state_migrate, "in_package_transaction", lambda: True), \
                 mock.patch.object(state_migrate, "_tell", lambda results, out=None: None):
             state_migrate.ensure()
             self.assertEqual(config.read_strict(p), good)
@@ -250,26 +261,50 @@ class TheRealStartOfTheGateWithARepeatedKey(_Gate):
                 gate.run_service()
         cfg = got["cfg"]
         self.assertTrue(cfg)                                                      # no arranca «sin nada»
-        self.assertTrue(selfprotect.settings(cfg)["enabled"])                     # con la autoprotección puesta
-        k = selfprotect.Keeper(cfg)                                               # y su foto, desconocida y sellada
+        self.assertTrue(selfprotect.settings(cfg)["enabled"])                     # sin sello del TPM: lo más estricto
+        k = selfprotect.Keeper(cfg)
         self.assertEqual(k.files["config"], selfprotect.UNKNOWN)
-        self.assertFalse(k._require_key())
+        self.assertTrue(k._require_key())
         self.assertIsNone(k.accts_unknown)
+
+    def test_with_the_tpm_it_starts_with_what_it_vouched_for(self):
+        from arx.modules import gate
+        with as_tpm():
+            self.start()
+            self.k._persist_auth()
+            good = selfprotect.read_watched("config")
+            repeated(config.config_path())
+            got = {}
+
+            class Started(Exception):
+                pass
+
+            def effective_mode(cfg):
+                got["cfg"] = cfg
+                raise Started
+            with mock.patch.object(gate.sys, "platform", "linux"), \
+                    mock.patch.object(gate, "effective_mode", effective_mode):
+                with self.assertRaises(Started):
+                    gate.run_service()
+            self.assertEqual(got["cfg"], good)                                    # la configuración avalada, entera
+            k = selfprotect.Keeper(got["cfg"])
+        self.assertEqual(k.files["config"], good)
+        self.assertFalse(k._require_key())
 
 
 class U4UnknownIsWhatAnAccountLeftLast(_Gate):
-    def _sealed_then_unreadable(self):
-        self.start()
-        self.k._persist_auth()                                                    # require_key no puesto, sellado
-        p = config.config_path()
-        good = p.read_bytes()
-        repeated(p)
-        self.k = selfprotect.Keeper(selfprotect.gate_config())                    # el gate arranca de nuevo
+    def _sealed_then_unreadable(self, tpm=True):
+        with (as_tpm() if tpm else mock.patch.object(tpmseal, "state_open", tpmseal.state_open)):
+            self.start()
+            self.k._persist_auth()                                                # require_key no puesto, sellado
+            p = config.config_path()
+            good = p.read_bytes()
+            repeated(p)
+            self.k = selfprotect.Keeper(selfprotect.gate_config())                # el gate arranca de nuevo
         return p, good
 
     def test_accounts_without_a_key_still_get_in(self):
         self._sealed_then_unreadable()
-        self.assertEqual(self.k.files["config"], selfprotect.UNKNOWN)
         self.assertFalse(self.k._require_key())
         self.assertFalse(self.k._tpm_strict())
         self.now += 30
@@ -277,20 +312,30 @@ class U4UnknownIsWhatAnAccountLeftLast(_Gate):
 
     def test_the_gate_starts_with_what_it_enforced(self):
         self._sealed_then_unreadable()
-        cfg = selfprotect.gate_config()
+        with as_tpm():
+            cfg = selfprotect.gate_config()
         self.assertTrue(selfprotect.settings(cfg)["enabled"])
-        self.assertIs((cfg.get("accounts") or {}).get("require_key"), False)
+        self.assertIs((cfg.get("accounts") or {}).get("require_key") is True, False)
+
+    def test_without_the_tpm_what_was_sealed_only_hardens(self):
+        self._sealed_then_unreadable(tpm=False)
+        self.assertEqual(self.k.files["config"], selfprotect.UNKNOWN)
+        self.assertTrue(self.k._require_key())                                    # V2: lo más estricto
+        self.assertTrue(selfprotect.settings(selfprotect.gate_config())["enabled"])
 
     def test_what_is_put_back_and_matches_the_seal_ends_the_unknown(self):
-        p, good = self._sealed_then_unreadable()
+        p, good = self._sealed_then_unreadable(tpm=False)
+        self.assertEqual(self.k.files["config"], selfprotect.UNKNOWN)
         p.write_bytes(good)
         self.watch()
         self.assertNotEqual(self.k.files["config"], selfprotect.UNKNOWN)
         self.assertTrue(self.ask({"op": "attest", "file": "config"})["same"])
-        self.assertTrue([e for e in self.k.events if e["action"] == "self_state_restored"])
+        back = [e for e in self.k.events if e["action"] == "self_state_restored"]
+        self.assertTrue(back)
+        self.assertEqual([f["sev"] for f in selfprotect.findings(back)], ["low"])
 
     def test_what_is_put_back_and_does_not_match_stays_unknown(self):
-        p, good = self._sealed_then_unreadable()
+        p, good = self._sealed_then_unreadable(tpm=False)
         d = json.loads(good)
         d.setdefault("accounts", {})["require_key"] = True                        # otra cosa que lo sellado
         d["lang"] = "en"
