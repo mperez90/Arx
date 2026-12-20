@@ -119,7 +119,7 @@ def issue(what: str, to: str | None, creds: tuple, cfg: dict | None = None, now:
         # 0.1.2 (01-H3): el permiso lo guarda el gate en su memoria, con el pase que él mismo dio a esa cuenta. Ya no
         # es un fichero firmado con un HMAC cuya llave está en secrets.json (root lo falsificaba)
         back = what == "downgrade" and selfprotect.totp_back_for(to)
-        r = selfprotect.ask_gate({"op": "permit", "grant": for_gate["grant"], "what": what,
+        r = selfprotect.ask_relaying({"op": "permit", "grant": for_gate["grant"], "what": what,
                                   "to": to if what == "downgrade" else None,
                                   **({"pw": creds[1]} if back and len(creds) > 1 and creds[1] else {})},
                                  timeout=15) or {}
@@ -154,7 +154,7 @@ def issue(what: str, to: str | None, creds: tuple, cfg: dict | None = None, now:
     _record("upgrade_permit", "high", detail, by=name, what=what, to=to)
     _notify("⚠ Arx: " + detail + ". " + tr("If it wasn't you, someone has that account's key and code."))
     if not for_gate.get("grant") and what == "remove" and selfprotect.settings(cfg)["enabled"]:
-        r = selfprotect.ask_gate({"op": "unlock", **for_gate, "minutes": TTL_S // 60}, timeout=15) or {}
+        r = selfprotect.ask_relaying({"op": "unlock", **for_gate, "minutes": TTL_S // 60}, timeout=15) or {}
         extra = (tr(" The self-protection window is open too.") if r.get("ok") else
                  tr(" ⚠ The gate did not open the self-protection window ({why}): open it too with  sudo arx protect "
                     "unlock", why=r.get("why") or "?"))
@@ -188,7 +188,7 @@ def _gate_permit(what: str, to: str | None) -> tuple[bool, dict | None]:
     verdad de «este servidor se gobierna con cuentas» es suya, no de /etc/arx (revisión 0.1.2, 01-H3: borrando
     accounts.json y la marca `accounts_since`, quitar Arx no pedía nada)."""
     from arx.modules import selfprotect
-    r = selfprotect.ask_gate({"op": "permit_check", "what": what, "to": to})
+    r = selfprotect.ask_relaying({"op": "permit_check", "what": what, "to": to})
     if not r or not r.get("accounts"):
         return False, None
     return True, r.get("permit") if isinstance(r.get("permit"), dict) else None

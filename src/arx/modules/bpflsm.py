@@ -435,6 +435,14 @@ def map_update(fd: int, key: bytes, value: bytes) -> None:
     _elem(BPF_MAP_UPDATE_ELEM, fd, key, value, BPF_ANY)
 
 
+BPF_MAP_FREEZE = 22
+
+
+def map_freeze(fd: int) -> None:
+    """Desde aquí ninguna llamada cambia el mapa (ni con un descriptor que alguien tuviera antes)."""
+    _sys(BPF_MAP_FREEZE, _attr([(0, "I", fd)]))
+
+
 def map_delete(fd: int, key: bytes) -> bool:
     try:
         _elem(BPF_MAP_DELETE_ELEM, fd, key)
@@ -999,8 +1007,8 @@ def _sec_tail(tries_fd: int) -> list:
 
 
 def sec_open_program(off: dict, m: dict) -> bytes:
-    """file_open: un fichero de `files` solo lo abre el gate registrado (ni root, ni pid 1, ni el guardián, ni con la
-    ventana: nadie más los necesita)."""
+    """file_open: un fichero de `files` solo lo abre el gate registrado, o el relevo de una actualización (ni root, ni
+    pid 1, ni el guardián, ni con la ventana: nadie más los necesita)."""
     return assemble([
         mov_reg(6, 1),
         ldx_dw(1, 6, 0),                       # file
@@ -1015,7 +1023,8 @@ def sec_open_program(off: dict, m: dict) -> bytes:
         mov_reg(2, 10), add_imm(2, -40),
         call(HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "allow"),
-        *_sec_who(off, m["who"], (ROLE_GATE,), "allow"),
+        # gatepin (revisión M5): el relevo de una actualización atiende las cuentas con esos secretos mientras no hay gate
+        *_sec_who(off, m["who"], (ROLE_GATE, ROLE_RELAY), "allow"),
         mov_imm(7, SECRET_MARK),
         *_sec_tail(m["tries"]),
     ])

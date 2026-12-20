@@ -9094,6 +9094,66 @@ ES = {
         "backend bpf-lsm fijado en el conjunto de la autoprotección: el núcleo mantiene la protección mientras el gate vuelve",
     "bpf-lsm backend lives with the gate (self-protection off or not pinned yet)":
         "el backend bpf-lsm vive con el gate (autoprotección apagada o aún sin fijar)",
+    "🔴 {unit}: someone moved Arx's relay out of its unit ({cg}) while it holds the protection of an update":
+        "🔴 {unit}: alguien sacó el relevo de Arx de su unidad ({cg}) mientras sujeta la protección de una "
+        "actualización",
+    "🔴 Arx's relay does not hand the protection to the gate that started after the update: {why}. It keeps holding it":
+        "🔴 el relevo de Arx no le pasa la protección al gate que arrancó tras la actualización: {why}. Sigue "
+        "sujetándola",
+    "🔴 Arx's relay has nothing to check the new gate against ({why}): it will not hand the protection to it, and "
+    "keeps holding it":
+        "🔴 el relevo de Arx no tiene con qué comprobar al gate nuevo ({why}): no le pasará la protección, y sigue "
+        "sujetándola",
+    "🔴 {unit}: no verified gate after {s} s; Arx's protection stays in the kernel and its relay keeps holding it "
+    "({why})":
+        "🔴 {unit}: ningún gate comprobado en {s} s; la protección de Arx sigue en el núcleo y su relevo la sujeta "
+        "({why})",
+    "Arx's relay ({pid}) is gone while it still held {set}: the protection of the update was not handed to the new "
+    "gate":
+        "el relevo de Arx ({pid}) ya no está y aún sujetaba {set}: la protección de la actualización no pasó al gate "
+        "nuevo",
+    "until the server restarts, the codes of the accounts cannot be checked: restart the server (keeps every code), "
+    "or each account makes its code again with its 12 words:  sudo arx account recover <name>":
+        "hasta reiniciar el servidor no se pueden comprobar los códigos de las cuentas: reinicia el servidor (conserva "
+        "todos los códigos), o cada cuenta rehace su código con sus 12 palabras:  sudo arx account recover <nombre>",
+    "{set} looks like a set of Arx's self-protection but the kernel does not guard it ({why}): Arx does not use it":
+        "{set} parece un conjunto de la autoprotección de Arx pero el núcleo no lo guarda ({why}): Arx no lo usa",
+    "only Arx creates those sets; look at who made it:  ls -l /sys/fs/bpf":
+        "esos conjuntos solo los crea Arx; mira quién lo hizo:  ls -l /sys/fs/bpf",
+    "Arx's relay left during an update without handing the protection over to the new gate ({why})":
+        "el relevo de Arx se fue durante una actualización sin pasar la protección al gate nuevo ({why})",
+    "the kernel let go of the gate's protection then; it is back when the gate takes its set. Look at:  journalctl -u "
+    "arx-gate-relay":
+        "el núcleo soltó entonces la protección del gate; vuelve cuando el gate toma su conjunto. Mira:  journalctl -u "
+        "arx-gate-relay",
+    "this kernel does not take the kernel guard of Arx's relay (task_kill, ptrace)":
+        "este núcleo no acepta la guarda del relevo de Arx en el núcleo (task_kill, ptrace)",
+    "Arx watches the relay from its set and says so if it is gone":
+        "Arx vigila el relevo desde su conjunto y lo dice si ya no está",
+    "Arx's relay does not hand the protection to the gate that started after the update: {why}":
+        "el relevo de Arx no le pasa la protección al gate que arrancó tras la actualización: {why}",
+    "the relay keeps holding it. An account can open the window or give the permit to remove Arx (they reach the relay "
+    "while the gate does not answer)":
+        "el relevo la sigue sujetando. Una cuenta puede abrir la ventana o dar el permiso de retirada (llegan al relevo "
+        "mientras el gate no contesta)",
+    "the relay hands everything over as soon as a verified gate starts. Meanwhile an account can open the window or "
+    "give the permit to remove Arx. Look at:  journalctl -u arx-gate -u arx-gate-relay":
+        "el relevo lo pasa todo en cuanto arranca un gate comprobado. Mientras, una cuenta puede abrir la ventana o dar "
+        "el permiso de retirada. Mira:  journalctl -u arx-gate -u arx-gate-relay",
+    "Arx's gate was offered a set the kernel does not guard ({why}): it did not take it":
+        "al gate de Arx le ofrecieron un conjunto que el núcleo no guarda ({why}): no lo tomó",
+    "someone asked Arx's gate to take another set ({why}): it kept its own":
+        "alguien pidió al gate de Arx que tomara otro conjunto ({why}): se quedó con el suyo",
+    "only Arx's guardian or its relay hand a set to the gate, and only while it waits for one":
+        "solo el guardián de Arx o su relevo le pasan un conjunto al gate, y solo mientras espera uno",
+    "Arx's relay holds the protection of the update but has not beaten for {s} s":
+        "el relevo de Arx sujeta la protección de la actualización pero no late desde hace {s} s",
+    "without its beat the kernel lets go of the gate's protection; look at:  journalctl -u arx-gate-relay":
+        "sin su latido el núcleo suelta la protección del gate; mira:  journalctl -u arx-gate-relay",
+    "Arx's module guard could not start guarded ({why})":
+        "el guardián de módulos de Arx no pudo arrancar guardado ({why})",
+    "someone may have taken its maps while it was being created; it started again without them":
+        "alguien pudo tomar sus mapas mientras se creaba; arrancó otra vez sin ellos",
     "▸ gate: a set nobody was holding was discarded, with the previous gate's backend":
         "▸ gate: se descartó un conjunto que nadie sujetaba, con el backend del gate anterior",
     "▸ {unit}: holding Arx's self-protection set and the gate's kernel protection until the new gate starts":
@@ -9107,8 +9167,6 @@ ES = {
         "⚠ {unit}: se negó una parada sin razón",
     "▸ {unit}: the new gate took the set over":
         "▸ {unit}: el gate nuevo tomó el conjunto",
-    "⚠ {unit}: no verified gate after {s} s; Arx's protection stays in the kernel":
-        "⚠ {unit}: ningún gate comprobado en {s} s; la protección de Arx sigue en el núcleo",
     " · denied in the kernel while the gate was being replaced":
         " · negado en el núcleo durante la sustitución del gate",
     "⚠ guardian: Arx's relay for the update could not start ({why}); the kernel lets go of the gate's protection "
@@ -9120,23 +9178,11 @@ ES = {
     "the relay keeps Arx's protection while the package changes; look at:  journalctl -u arx -u arx-gate-relay":
         "el relevo mantiene la protección de Arx mientras cambia el paquete; mira:  journalctl -u arx -u "
         "arx-gate-relay",
-    "Arx's relay was killed during an update before it handed the protection over to the new gate":
-        "mataron al relevo de Arx durante una actualización antes de que pasara la protección al gate nuevo",
-    "only a forced kill stops it. Until the server restarts, the codes of the accounts cannot be checked: restart the "
-    "server (keeps every code), or each account makes its code again with its 12 words:  sudo arx account recover "
-    "<name>":
-        "solo lo para matarlo a la fuerza. Hasta reiniciar el servidor no se pueden comprobar los códigos de las "
-        "cuentas: reinicia el servidor (conserva todos los códigos), o cada cuenta rehace su código con sus 12 "
-        "palabras:  sudo arx account recover <nombre>",
     "the gate did not come back after Arx's update ({why}); Arx's relay keeps the protection in the kernel meanwhile":
         "el gate no volvió tras la actualización de Arx ({why}); mientras, el relevo de Arx mantiene la protección en "
         "el núcleo",
     "no gate":
         "ningún gate",
-    "the relay hands everything over as soon as a verified gate starts. Look at:  journalctl -u arx-gate -u "
-    "arx-gate-relay":
-        "el relevo lo pasa todo en cuanto arranca un gate comprobado. Mira:  journalctl -u arx-gate -u "
-        "arx-gate-relay",
     "▸ gate: while the gate was being replaced the kernel stopped {n} attempt(s): {what}":
         "▸ gate: durante la sustitución del gate el núcleo frenó {n} intento(s): {what}",
     "▸ gate: taken over from Arx's relay; the kernel stopped nothing while the gate was being replaced":

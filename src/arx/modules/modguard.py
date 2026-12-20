@@ -414,7 +414,12 @@ def obj_id(fd: int, proc: str = "/proc/self") -> tuple[int, int] | None:
 class ModGuard:
     """En arx-gate: los programas y sus mapas. Construirlo puede lanzar BpfError (sin LSM bpf, sin BTF)."""
 
-    def __init__(self, btf_path: str = b.BTF_PATH, maps=None):
+    def __init__(self, btf_path: str = b.BTF_PATH, maps=None, provisional=None):
+        """`provisional` (revisión gatepin, L7): los procesos de Arx de ahora. El guardián de módulos provisional nace
+        con «ids» (la clave (mapa, 0): no da ningún mapa por id a quien no es Arx) y «procs» ya llenos, solo de lectura
+        para los programas, congelados (BPF_MAP_FREEZE: ni con un descriptor anterior se cambian por llamada) y releídos:
+        si tienen algo que Arx no puso, no vale (BpfError). Después no se cambian: se cierra cuando ya está el de
+        verdad."""
         with open(btf_path, "rb") as f:
             self.off = offsets(b.BTF(f.read()))
         if self.off is None:
@@ -422,12 +427,30 @@ class ModGuard:
         self.maps = maps            # 0.1.2: los mapas de sesión de kguard (quién administra), compartidos
         self.fds: list[int] = []
         self.links: list[int] = []
+        self.frozen = provisional is not None
         try:
+            if self.frozen:
+                ro = b.BPF_F_RDONLY_PROG
+                self.ids_fd = self._map(8, 4, MAX_IDS, b"arx_mod_ids", flags=ro)
+                self.procs_fd = self._map(4, 4, MAX_IDS, b"arx_mod_procs", flags=ro)
+                want_procs = {struct.pack("<I", int(p)) for p in list(provisional)[:MAX_IDS]}
+                want_ids = {struct.pack("<II", OBJ_MAP, 0)}
+                for k in want_procs:
+                    b.map_update(self.procs_fd, k, struct.pack("<I", 1))
+                for k in want_ids:
+                    b.map_update(self.ids_fd, k, struct.pack("<I", 1))
+                b.map_freeze(self.ids_fd)
+                b.map_freeze(self.procs_fd)
+                if set(b.map_items(self.ids_fd, 8, 4, MAX_IDS)) != want_ids or \
+                        set(b.map_items(self.procs_fd, 4, 4, MAX_IDS)) != want_procs:
+                    raise b.BpfError(0, "provisional module guard changed before it was frozen")
+                self.procs, self.ids = {int(p) for p in list(provisional)[:MAX_IDS]}, {(OBJ_MAP, 0)}
             self.state_fd = self._map(4, 32, 1, b"arx_mod_state", b.BPF_MAP_TYPE_ARRAY)
             # LRU: nunca se llena (señal perdida); además se vacía al leerlo
             self.log_fd = self._map(4, LOG_VALUE, MAX_LOG, b"arx_mod_log", BPF_MAP_TYPE_LRU_HASH)
-            self.ids_fd = self._map(8, 4, MAX_IDS, b"arx_mod_ids")
-            self.procs_fd = self._map(4, 4, MAX_IDS, b"arx_mod_procs")
+            if not self.frozen:
+                self.ids_fd = self._map(8, 4, MAX_IDS, b"arx_mod_ids")
+                self.procs_fd = self._map(4, 4, MAX_IDS, b"arx_mod_procs")
             self.denied_fd = self._map(4, 8, MAX_LOG, b"arx_mod_denied")
             # 0.1.2 (H11): las cargas de programas BPF, quién administra y un contador que el gate mira a menudo
             self.loads_fd = self._map(4, LOADS_VALUE, MAX_LOG, b"arx_mod_loads", BPF_MAP_TYPE_LRU_HASH)
@@ -463,13 +486,14 @@ class ModGuard:
         self.seen: dict[int, int] = {}
         self.seen_denied: dict[int, int] = {}
         self.enforce, self.user_cg, self.unlock_until_ns = False, 0, 0
-        self.procs: set[int] = set()
-        self.ids: set[int] = set()
+        if not self.frozen:
+            self.procs: set[int] = set()
+            self.ids: set = set()
         self.bpf_flags = 0
         self.last_seq = 0
 
-    def _map(self, k: int, v: int, n: int, name: bytes, kind: int = b.BPF_MAP_TYPE_HASH) -> int:
-        fd = b.map_create(k, v, n, name, kind)
+    def _map(self, k: int, v: int, n: int, name: bytes, kind: int = b.BPF_MAP_TYPE_HASH, flags: int = 0) -> int:
+        fd = b.map_create(k, v, n, name, kind, flags=flags)
         self.fds.append(fd)
         return fd
 
@@ -540,11 +564,13 @@ class ModGuard:
         self._ids_key, self._ids_at = key, now
 
     def hold(self) -> None:
-        """Z2: desde aquí, ningún mapa se da por su id a quien no es Arx (hasta release)."""
-        b.map_update(self.ids_fd, struct.pack("<II", OBJ_MAP, 0), struct.pack("<I", 1))
+        """Z2: desde aquí, ningún mapa se da por su id a quien no es Arx (hasta release). El provisional ya nace así."""
+        if not self.frozen:
+            b.map_update(self.ids_fd, struct.pack("<II", OBJ_MAP, 0), struct.pack("<I", 1))
 
     def release(self) -> None:
-        b.map_delete(self.ids_fd, struct.pack("<II", OBJ_MAP, 0))
+        if not self.frozen:
+            b.map_delete(self.ids_fd, struct.pack("<II", OBJ_MAP, 0))
 
     def hold_attempts(self) -> list[dict]:
         """Lo negado durante hold que pedía un mapa de Arx (sus ids ya están en `ids`), como intento; lo demás (un mapa

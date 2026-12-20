@@ -1061,14 +1061,19 @@ def uninstall() -> int:
     # que lo lance una persona con un permiso de retirada en el gate (lab de systemd, 0.1.2): el permiso vive en su
     # memoria, y sin él el `apt remove` que viene después se negaba (fallo cerrado). Sigue hasta el paquete, cuyo
     # prerm comprueba el permiso y lo para
+    try:   # 0.1.2 (gatepin, revisión M5): el relevo de una actualización que siguiera esperando se va ANTES de parar el
+        # gate (decide con la ventana o el permiso que el gate, o él mismo, comprueban), y lo que quede sin nadie
+        selfprotect.release_relay()
+    except Exception:  # noqa: BLE001
+        pass
     keep_gate = _gate_holds_removal() and not _in_package_script()
     if keep_gate:
         print(tr("arx-gate keeps running until the package is removed: it holds the permit to remove Arx. Now:  sudo "
                  "apt remove arx  (or dnf remove arx)"))
     else:
         systemctl("disable", "--now", "arx-gate", check=False)
-        try:   # 0.1.2 (gatepin): el relevo de una actualización que siguiera esperando, y lo que quede sin nadie
-            selfprotect.release_relay()
+        try:   # y, ya sin gate, los conjuntos que quedaron sin nadie
+            selfprotect.release_relay(wait=0.0)
         except Exception:  # noqa: BLE001
             pass
         try:   # revisión de L1 (#11): sin el gate, el linaje que dejó clavado en bpffs se suelta (y sus rastreadores)

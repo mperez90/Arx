@@ -1,6 +1,7 @@
 #!/bin/bash
 # Dentro de la VM, como root (lo llama lab/gatepin-lab.sh): gatepin con paquetes de verdad.
-#   run.sh OLD.deb NEW.deb ETIQUETA FINAL     FINAL = remove (desinstalar con permiso) | off (arx protect off)
+#   run.sh OLD.deb NEW.deb ETIQUETA FINAL     FINAL = remove (desinstalar con permiso) | off (arx protect off) |
+#                                             hold (el gate nuevo no arranca: el relevo se queda; ver gatepin-lab.sh)
 # 1. OLD instalado desde cero: cuenta del lab, guardia --enforce, gate en prevent con backend bpf-lsm, autoprotección;
 #    un servicio de prueba (imp-svc) intenta ejecutar desde /dev/shm.
 # 2. dpkg -i NEW: el gate nuevo fija su backend en el conjunto de la autoprotección.
@@ -10,7 +11,7 @@
 #    y el gate nuevo adopta el mismo conjunto; arranque en frío con una sonda que pide los mapas del gate para escribir.
 # 6. FINAL: desinstalar con el permiso de retirada, o apagar la autoprotección: nada del gate queda fijado ni negando.
 set -u
-OLD=$1; NEW=$2; TAG=$3; FINAL=${4:-remove}
+OLD=$1; NEW=${2:-}; TAG=${3:-}; FINAL=${4:-remove}
 DIR=$(cd "$(dirname "$0")" && pwd)
 ACCT=labadmin; KEY="una clave larga del laboratorio"
 OK=0; BAD=0
@@ -56,6 +57,7 @@ svc_exec() {   # código de salida de /dev/shm/imp-true lanzado por imp-svc (0 =
 denied() { [ "$(svc_exec)" = 201 ] || [ "$(svc_exec)" = 213 ]; }
 runs() { [ "$(svc_exec)" = 0 ]; }
 
+if [ "$1" = "--clean" ]; then clean_slate; exit 0; fi
 echo "── $TAG → $(dpkg-deb -f "$NEW" Version) (final: $FINAL)"
 clean_slate
 DEBIAN_FRONTEND=noninteractive dpkg -i "$OLD" >/tmp/gp-old.log 2>&1 || { fail "no se instaló $TAG"; tail -3 /tmp/gp-old.log; exit 1; }
@@ -211,6 +213,40 @@ check "los intentos de quitar lo fijado quedaron apuntados (el gate nuevo lee lo
 check "y los de pedir lo negado por su id durante el hueco, también" grep -q '"sig": 249' /var/lib/arx/gate_events.jsonl
 check "la cuenta sigue comprobando su código con el gate nuevo (los secretos pasaron con el conjunto)" acct protect unlock
 
+# revisión gatepin H1: un conjunto fabricado (los mapas con su forma, sin nada que lo guarde) y un relevo de verdad
+# lanzado por root contra él, con el resumen bueno del .pyz: el gate sano no cambia el suyo
+LIB=/var/tmp/gp/arx-lib/arx.pyz
+SET0=$(ls -d /sys/fs/bpf/arx-sec-* 2>/dev/null | grep -v 'arx-sec-1$' | head -1)
+python3 "$DIR/fakeset.py" "$LIB" create
+systemctl reset-failed arx-gate-relay >/dev/null 2>&1
+systemd-run --quiet --unit=arx-gate-relay --collect /usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz gate relay \
+    --set /sys/fs/bpf/arx-sec-1 --pyz-digest "sha256:$(sha256sum /usr/lib/arx/arx.pyz | cut -d' ' -f1)"
+sleep 3
+RP=$(systemctl show -p MainPID --value arx-gate-relay)
+[ "${RP:-0}" != 0 ] && python3 "$DIR/fakeset.py" "$LIB" register "$RP" 5
+sleep 40
+journalctl -u arx-gate-relay --no-pager --since "-1 min" 2>/dev/null | grep arx-gate-relay | tail -3 | cut -c1-200 | sed 's/^/    · /'
+check "H1: el gate sano sigue con su conjunto ($SET0) y su backend fijado ahí" bash -c "[ -e '$SET0/g_link' ]"
+check "H1: y el intento de pasarle otro queda apuntado" bash -c \
+    "grep -q -E 'self_handover_refused|self_set_not_arx' /var/lib/arx/gate_events.jsonl"
+systemctl kill -s KILL arx-gate-relay >/dev/null 2>&1; sleep 2; systemctl reset-failed arx-gate-relay >/dev/null 2>&1
+python3 "$DIR/fakeset.py" "$LIB" remove
+
+# revisión gatepin H2: una actualización con un conjunto fabricado de nombre más corto donde root apuntó al guardián:
+# no se le deja relevo, el de verdad sí, y el gate nuevo adopta el de verdad
+python3 "$DIR/fakeset.py" "$LIB" create
+python3 "$DIR/fakeset.py" "$LIB" register "$(systemctl show -p MainPID --value arx)" 1
+arx protect lock >/dev/null 2>&1; sleep 3
+GATE0=$(gpid)
+DEBIAN_FRONTEND=noninteractive timeout 400 dpkg -i "$NEW" >/tmp/gp-h2.log 2>&1; RC=$?
+for _ in $(seq 60); do systemctl is-active -q arx-gate && [ "$(gpid)" != "$GATE0" ] && [ -e "$SET0/g_link" ] && break; sleep 1; done
+sleep 20
+check "H2: reinstalar (rc=$RC) con un conjunto fabricado al lado: el gate nuevo adopta el de verdad ($SET0)" \
+    bash -c "[ -e '$SET0/g_link' ]"
+check "H2: al fabricado no se le dejó relevo y queda dicho" bash -c \
+    "grep -q 'arx-sec-1' /run/arx/gate-sets-not-arx.json 2>/dev/null"
+python3 "$DIR/fakeset.py" "$LIB" remove
+
 # revisión Z2: arranque en frío (ventana de la cuenta; gate y guardián fuera, conjunto descartado): mientras nacen el
 # conjunto, el backend y lo demás, nadie de fuera consigue un mapa del gate por su id para escribir
 systemctl stop arx-gate arx >/dev/null 2>&1; sleep 2
@@ -229,7 +265,30 @@ check "y el gate arrancado fija y niega" bash -c '[ "$(ls /sys/fs/bpf/arx-sec-*/
 check "y niega" denied
 
 # 5. salidas legítimas
-if [ "$FINAL" = off ]; then
+if [ "$FINAL" = hold ]; then
+    # revisión gatepin M5: el gate nuevo no arranca. El relevo sigue sujetando, una cuenta le llega a él para abrir la
+    # ventana, y al vencer el plazo avisa por su cuenta (y el guardián en crítico). Se queda así para el paso del
+    # apagado (lo lleva gatepin-lab.sh desde fuera: reinicia la VM)
+    arx protect lock >/dev/null 2>&1; sleep 3
+    systemctl mask --runtime arx-gate >/dev/null 2>&1
+    DEBIAN_FRONTEND=noninteractive timeout 400 dpkg -i "$NEW" >/tmp/gp-m5.log 2>&1; RC=$?
+    sleep 30
+    holding() { python3 -c "import json, sys; sys.exit(json.load(open('/run/arx/gate-relay.json')).get('phase') != 'holding')"; }
+    check "M5: reinstalar (rc=$RC) con el gate nuevo sin arrancar ($(systemctl is-active arx-gate)): el relevo sujeta" holding
+    check "M5: el núcleo sigue negando" denied
+    check "M5: sin gate, la cuenta abre la ventana en el relevo" acct protect unlock
+    check "M5: y queda apuntado" bash -c "grep -q 'self_unlock' /var/lib/arx/gate_events.jsonl"
+    echo "  esperando el plazo del relevo ($(python3 -c 'import sys; sys.path.insert(0, "/usr/lib/arx/arx.pyz"); from arx.modules import gaterelay; print(int(gaterelay.RELAY_LATE_S))') s)…"
+    for _ in $(seq 140); do journalctl -u arx-gate-relay --no-pager 2>/dev/null | grep -q -E 'no verified gate after|ningún gate comprobado' && break; sleep 5; done
+    check "M5: vencido el plazo, el relevo avisa por su cuenta" bash -c \
+        "journalctl -u arx-gate-relay --no-pager | grep -q -E 'no verified gate after|ningún gate comprobado'"
+    late() { grep -q -E 'relay_late|did not come back after|no volvió tras' /var/lib/arx/incidents.jsonl 2>/dev/null; }
+    for _ in $(seq 24); do late && break; sleep 5; done
+    check "M5: y el guardián lo dice en crítico" late
+    echo "RESULTADO $TAG: $OK bien, $BAD mal"
+    [ "$BAD" = 0 ]
+    exit $?
+elif [ "$FINAL" = off ]; then
     acct protect off
     # el gate ve la configuración nueva en su repaso (hasta 15 s) y quita el conjunto entero
     for _ in $(seq 40); do [ "$(pins)" = 0 ] && break; sleep 1; done

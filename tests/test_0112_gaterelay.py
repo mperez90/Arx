@@ -15,6 +15,7 @@ os.environ["ARX_LANG"] = "es"
 
 import contextlib  # noqa: E402
 import io  # noqa: E402
+import json  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
 import unittest  # noqa: E402
@@ -274,38 +275,81 @@ class _Maps:
         return dict(self.m.get(fd, {}))
 
 
-class GuardianLeavesTheRelay(unittest.TestCase):
-    WHO, OCC = 31, 32
-    ME = (900, 55)
+SET2 = "/sys/fs/bpf/arx-sec-99"
 
-    def setUp(self):
+
+class GuardianLeavesTheRelay(unittest.TestCase):
+    """Revisión H2: relevo para todos los conjuntos donde el guardián está registrado y que se quedarían sin nadie, y
+    solo para los que el núcleo guarda de verdad."""
+    ME = (900, 55)
+    FDS = {SET: (31, 32), SET2: (41, 42)}
+
+    def setUp(self, sets=(SET,)):
         self.k = _Maps()
-        self.k.update(self.WHO, bpflsm.who_key(self.ME[0], bpflsm.ROLE_GUARD, self.ME[1]), b"\1\0\0\0")
-        self.k.update(self.OCC, struct.pack("<I", 0), b"\1\0\0\0")
+        mine = bpflsm.who_key(self.ME[0], bpflsm.ROLE_GUARD, self.ME[1])
+        for path in sets:
+            who, occ = self.FDS[path]
+            self.k.update(who, mine, b"\1\0\0\0")
+            self.k.update(occ, struct.pack("<I", 0), b"\1\0\0\0")
         self.calls: list = []
+        self.fake: dict = {}
+        fds = {os.path.join(p, n): fd for p, (w, o) in self.FDS.items() for n, fd in (("who", w), ("occupied", o))}
         for obj, name, fn in (
-                (bpflsm, "secret_sets", lambda root=None: [SET]),
-                (bpflsm, "obj_get", lambda path, flags=0: self.WHO if path.endswith("/who") else self.OCC),
+                (bpflsm, "secret_sets", lambda root=None: list(sets)),
+                (bpflsm, "obj_get", lambda path, flags=0: fds[path]),
                 (bpflsm, "map_update", self.k.update), (bpflsm, "map_delete", self.k.delete),
                 (bpflsm, "map_items", self.k.items),
                 (selfprotect, "_stat", lambda pid: (1, self.ME[1]) if pid == self.ME[0] else (1, 99)),
                 (selfprotect.os, "getpid", lambda: self.ME[0]),
                 (selfprotect.os, "close", lambda fd: None),
+                (selfprotect, "probe_outsider", lambda path: self.fake.get(path)),
+                (selfprotect, "_set_not_arx_seen", lambda path, why: self.calls.append(("not arx", path))),
                 (selfprotect, "_release_gate_backend", lambda path: self.calls.append(("release", path))),
-                (selfprotect, "_relay_failed", lambda path, why: self.calls.append(("failed", why)))):
+                (selfprotect, "_relay_failed", lambda paths, why: self.calls.append(("failed", why)))):
             p = mock.patch.object(obj, name, fn)
             p.start()
             self.addCleanup(p.stop)
 
     def leave(self, why, relay, unwanted=None):
-        def start(path, who_fd):
-            self.calls.append(("start", path))
+        def start(sets):
+            self.calls.append(("start", sorted(sets)))
             if relay is None:
-                self.k.update(who_fd, bpflsm.who_key(4242, bpflsm.ROLE_RELAY, 7), b"\1\0\0\0")
+                for who in sets.values():
+                    self.k.update(who, bpflsm.who_key(4242, bpflsm.ROLE_RELAY, 7), b"\1\0\0\0")
             return relay
         with mock.patch.object(selfprotect, "_start_relay", start), \
                 mock.patch.object(selfprotect, "_relay_unwanted", lambda: unwanted):
             selfprotect.guardian_leave_secrets(why)
+
+    def test_an_update_leaves_the_relay_and_never_a_vacant_set(self):
+        self.leave("package", None)
+        self.assertEqual(self.calls, [("start", [SET])])
+        self.assertEqual(list(self.k.m[31]), [bpflsm.who_key(4242, bpflsm.ROLE_RELAY, 7)])   # el relevo
+        self.assertIn(struct.pack("<I", 0), self.k.m[32])                                  # ocupado
+
+    def test_every_set_that_would_be_left_empty(self):
+        self.setUp(sets=(SET, SET2))
+        self.leave("package", None)
+        self.assertEqual(self.calls, [("start", sorted([SET, SET2]))])
+        for occ in (32, 42):
+            self.assertIn(struct.pack("<I", 0), self.k.m[occ])
+
+    def test_a_set_the_kernel_does_not_guard_gets_nothing(self):
+        self.setUp(sets=(SET, SET2))
+        self.fake[SET2] = "gives its maps to who is not registered"
+        self.leave("package", None)
+        self.assertEqual(self.calls, [("not arx", SET2), ("start", [SET])])
+
+    def test_a_set_someone_else_still_holds_needs_no_relay(self):
+        self.k.update(31, bpflsm.who_key(77, bpflsm.ROLE_GATE, 5), b"\1\0\0\0")          # un gate muerto, p. ej.
+        self.leave("package", None)
+        self.assertEqual(self.calls, [])
+        self.assertIn(struct.pack("<I", 0), self.k.m[32])
+
+    def test_without_the_relay_the_backend_stops_denying_before_the_guardian_goes(self):
+        self.leave("package", "systemd-run: failed")
+        self.assertEqual(self.calls, [("start", [SET]), ("release", SET), ("failed", "systemd-run: failed")])
+        self.assertNotIn(struct.pack("<I", 0), self.k.m[32])                               # vacante
 
     def test_removing_or_going_back_needs_no_relay(self):
         for what in ("removal", "downgrade"):
@@ -318,17 +362,6 @@ class GuardianLeavesTheRelay(unittest.TestCase):
         self.leave("package", None, unwanted="transaction: OSError")
         self.assertEqual(self.calls, [("release", SET), ("failed", "transaction: OSError")])
 
-    def test_an_update_leaves_the_relay_and_never_a_vacant_set(self):
-        self.leave("package", None)
-        self.assertEqual(self.calls, [("start", SET)])
-        self.assertEqual(list(self.k.m[self.WHO]), [bpflsm.who_key(4242, bpflsm.ROLE_RELAY, 7)])   # el relevo
-        self.assertIn(struct.pack("<I", 0), self.k.m[self.OCC])                                  # ocupado
-
-    def test_without_the_relay_the_backend_stops_denying_before_the_guardian_goes(self):
-        self.leave("package", "systemd-run: failed")
-        self.assertEqual(self.calls, [("start", SET), ("release", SET), ("failed", "systemd-run: failed")])
-        self.assertNotIn(struct.pack("<I", 0), self.k.m[self.OCC])                               # vacante
-
     def test_other_exits_do_not_leave_a_relay(self):
         for why in ("shutdown", "unlocked", "off", None):
             self.calls.clear()
@@ -337,18 +370,150 @@ class GuardianLeavesTheRelay(unittest.TestCase):
             self.assertEqual(self.calls, [], why)
 
 
-class StartRelay(unittest.TestCase):
-    """_start_relay: systemd-run (hasta READY), el proceso comprobado, su registro y que diga que sujeta el conjunto."""
+class ProbeOutsider(unittest.TestCase):
+    """El guardián está registrado: lo prueba un hijo suyo, que no lo está. Uno de Arx le niega escribir en «who»."""
+
+    def probe(self, rc, listed=True):
+        selfprotect._probe_cache.clear()
+        with mock.patch.object(selfprotect.os, "stat", lambda p: mock.Mock(st_ino=5)), \
+                mock.patch.object(selfprotect.runcmd, "run", lambda cmd, **kw: mock.Mock(returncode=rc)), \
+                mock.patch.object(selfprotect, "_totp_ident", lambda: (1, 2)), \
+                mock.patch.object(bpflsm, "obj_get", lambda path, flags=0: 9), \
+                mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, limit=0:
+                                  {bpflsm.file_key(1, 2): b"\1\0\0\0"} if listed else {}), \
+                mock.patch.object(selfprotect.os, "close", lambda fd: None):
+            return selfprotect.probe_outsider(SET)
+
+    def test_a_real_set_refuses_the_child(self):
+        self.assertIsNone(self.probe(selfprotect.errno.EPERM))
+
+    def test_one_that_gives_it_its_maps_is_not_arx(self):
+        self.assertEqual(self.probe(0), "gives its maps to who is not registered")
+
+    def test_one_that_does_not_guard_the_secrets(self):
+        self.assertEqual(self.probe(selfprotect.errno.EPERM, listed=False), "does not guard the secrets file")
+
+    def test_the_child_knows_nothing_of_arx(self):
+        self.assertNotIn("arx", selfprotect._PROBE_CHILD)
+
+
+class SetNotArx(unittest.TestCase):
+    """Lo que prueba el gate desde sí mismo: sin registrar, el núcleo le niega escribir en «who» y abrir el fichero
+    de los secretos; registrado, le da las dos cosas."""
+
+    def check(self, registered, who_writable, file_opens, listed=True, totp=True):
+        def obj_get(path, flags=0):
+            if path.endswith("/who") and not flags and not who_writable:
+                raise bpflsm.BpfError(selfprotect.errno.EPERM, "Operation not permitted")
+            return 9
+
+        def open_(path, flags, *a):
+            if not file_opens:
+                raise PermissionError(selfprotect.errno.EPERM, "Operation not permitted")
+            return 10
+        with mock.patch.object(bpflsm, "obj_get", obj_get), \
+                mock.patch.object(selfprotect, "_totp_ident", lambda: (1, 2) if totp else None), \
+                mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, limit=0:
+                                  {bpflsm.file_key(1, 2): b"\1\0\0\0"} if listed else {}), \
+                mock.patch.object(selfprotect.os, "open", open_), \
+                mock.patch.object(selfprotect.os, "close", lambda fd: None):
+            return selfprotect.set_not_arx(SET, registered)
+
+    def test_a_real_set_before_and_after(self):
+        self.assertIsNone(self.check(False, who_writable=False, file_opens=False))
+        self.assertIsNone(self.check(True, who_writable=True, file_opens=True))
+
+    def test_a_fabricated_set(self):
+        self.assertEqual(self.check(False, who_writable=True, file_opens=False),
+                         "gives its maps to who is not registered")
+        self.assertEqual(self.check(True, who_writable=True, file_opens=False),
+                         "the secrets file does not open while registered")     # lo guarda otro conjunto, el de verdad
+        self.assertEqual(self.check(False, who_writable=False, file_opens=False, listed=False),
+                         "does not guard the secrets file")
+
+    def test_without_a_secrets_file_the_maps_decide(self):
+        self.assertIsNone(self.check(False, who_writable=False, file_opens=True, totp=False))
+
+    def test_only_set_names(self):
+        self.assertEqual(selfprotect.set_not_arx("/tmp/x", False), "name")
+
+
+class HandSet(unittest.TestCase):
+    """El contrato del paso (RELAY_CONTRACT): el gate prueba el conjunto sin estar registrado, después se le registra
+    y lo adopta. El guardián (tras un reinicio del gate) y el relevo (tras una actualización) lo hacen igual."""
     WHO = 31
 
-    def run_with(self, rc=0, argv=("python3", "/usr/lib/arx/arx.pyz", "gate", "relay"), cgroup=None, states=None):
+    def run_with(self, probe, handover):
         k = _Maps()
-        stopped = []
+        gk = bpflsm.who_key(777, bpflsm.ROLE_GATE, 88)
+        k.update(self.WHO, gk, b"\1\0\0\0")                                    # de un intento anterior
+        seen = []
+
+        def ask(req, timeout=3.0):
+            seen.append((req["op"], gk in k.m.get(self.WHO, {}), req.get("contract")))
+            return probe if req["op"] == "secrets_probe" else handover
+        with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 88)), \
+                mock.patch.object(selfprotect, "set_ids", lambda path: {"who": 1}), \
+                mock.patch.object(bpflsm, "map_update", k.update), mock.patch.object(bpflsm, "map_delete", k.delete):
+            got = selfprotect.hand_set(SET, self.WHO, 777, ask=ask)
+        return got, seen, gk in k.m.get(self.WHO, {})
+
+    def test_probe_unregistered_then_register_and_hand_over(self):
+        got, seen, reg = self.run_with({"ok": True}, {"ok": True})
+        self.assertTrue(got["ok"])
+        self.assertEqual(seen, [("secrets_probe", False, selfprotect.RELAY_CONTRACT),
+                                ("secrets_handover", True, selfprotect.RELAY_CONTRACT)])
+        self.assertTrue(reg)
+
+    def test_a_probe_that_fails_registers_nothing(self):
+        got, seen, reg = self.run_with({"ok": False, "why": "gives its maps to who is not registered"}, {"ok": True})
+        self.assertEqual((got["ok"], [s[0] for s in seen], reg), (False, ["secrets_probe"], False))
+
+    def test_a_refused_handover_takes_the_registration_back(self):
+        got, _seen, reg = self.run_with({"ok": True}, {"ok": False, "why": "not probed"})
+        self.assertEqual((got["why"], reg), ("not probed", False))
+
+
+class TheContract(unittest.TestCase):
+    """Lo que un relevo de esta versión espera de un gate futuro, fijado aquí: si cambia, esta prueba lo dice."""
+
+    def test_the_gate_understands_this_relay(self):
+        self.assertIn(selfprotect.RELAY_CONTRACT, selfprotect.RELAY_CONTRACTS)
+
+    def test_the_gate_unit_launches_what_the_relay_checks(self):
+        text = gate.unit_text("/usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz")
+        line = next(ln for ln in text.splitlines() if ln.startswith("ExecStart="))
+        argv = line.split("=", 1)[1].split()
+        from arx.modules import service
+        self.assertIn(service.PACKAGED_PYZ, argv)
+        self.assertTrue(all(w in argv for w in selfprotect._ROLE_ARGS["arx-gate.service"]))
+
+    def test_a_probe_with_another_contract_is_refused(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.sec = None
+        k.lock = __import__("threading").Lock()
+        k.events = []
+        self.assertEqual(k._probe_set({"path": SET, "contract": 999})["why"], "contract")
+
+
+class StartRelay(unittest.TestCase):
+    """_start_relay: systemd-run (hasta READY) fuera de la transacción del apagado (M4), con el resumen del .pyz del
+    paquete aceptado (M3); el proceso comprobado, su registro en cada conjunto y que diga que los sujeta."""
+    WHO = {SET: 31, SET2: 41}
+
+    def run_with(self, rc=0, argv=("python3", "/usr/lib/arx/arx.pyz", "gate", "relay"), cgroup=None, states=None,
+                 sets=(SET,)):
+        k = _Maps()
+        stopped, cmds = [], []
         states = list(states or [{"pid": 4242, "phase": "holding"}])
         cg = cgroup or selfprotect._unit_cgroup(gaterelay.UNIT)
+
+        def run(cmd, **kw):
+            cmds.append(cmd)
+            return mock.Mock(returncode=rc, stderr="nope", stdout="")
         with mock.patch.object(gate, "_main_exec", lambda: "/usr/bin/env python3 -I -S /usr/lib/arx/arx.pyz"), \
-                mock.patch.object(selfprotect.runcmd, "run",
-                                  lambda cmd, **kw: mock.Mock(returncode=rc, stderr="nope", stdout="")), \
+                mock.patch.object(selfprotect, "accepted_pyz_digest", lambda: ("sha256", "ab" * 32)), \
+                mock.patch.object(selfprotect.runcmd, "run", run), \
                 mock.patch.object(selfprotect, "_systemd_main", lambda unit: 4242), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 77)), \
                 mock.patch.object(selfprotect, "_arx_argv", lambda pid: list(argv)), \
@@ -359,37 +524,79 @@ class StartRelay(unittest.TestCase):
                 mock.patch.object(selfprotect.time, "sleep", lambda s: None), \
                 mock.patch.object(bpflsm, "map_update", k.update), mock.patch.object(bpflsm, "map_delete", k.delete), \
                 mock.patch.object(selfprotect.os, "unlink", lambda p: None):
-            why = selfprotect._start_relay(SET, self.WHO)
-        return why, k.m.get(self.WHO, {}), stopped
+            why = selfprotect._start_relay({p: self.WHO[p] for p in sets})
+        return why, k.m, stopped, cmds
 
-    def test_registered_when_it_holds(self):
-        why, who, stopped = self.run_with()
+    def test_registered_in_every_set_when_it_holds(self):
+        why, maps, stopped, cmds = self.run_with(sets=(SET, SET2))
         self.assertIsNone(why)
-        self.assertEqual(list(who), [bpflsm.who_key(4242, bpflsm.ROLE_RELAY, 77)])
+        key = bpflsm.who_key(4242, bpflsm.ROLE_RELAY, 77)
+        self.assertEqual((list(maps[31]), list(maps[41])), ([key], [key]))
         self.assertFalse(stopped)
+        cmd = cmds[0]
+        self.assertIn("DefaultDependencies=no", cmd)                       # M4: como el gate
+        self.assertEqual(cmd[cmd.index("--pyz-digest") + 1], "sha256:" + "ab" * 32)
+        self.assertEqual([cmd[i + 1] for i, a in enumerate(cmd) if a == "--set"], [SET, SET2])
 
     def test_not_registered_if_it_is_not_the_relay(self):
-        why, who, stopped = self.run_with(argv=("python3", "/tmp/x.py"))
-        self.assertEqual((why, who, bool(stopped)), ("unverified", {}, True))
-        why, who, stopped = self.run_with(cgroup="/user.slice/user-0.slice/session-1.scope")
-        self.assertEqual((why, who, bool(stopped)), ("unverified", {}, True))
+        why, maps, stopped, _ = self.run_with(argv=("python3", "/tmp/x.py"))
+        self.assertEqual((why, maps.get(31, {}), bool(stopped)), ("unverified", {}, True))
 
     def test_out_again_if_it_does_not_hold(self):
-        why, who, stopped = self.run_with(states=[{"pid": 4242, "phase": "failed", "why": "hold: EPERM"}])
+        why, maps, stopped, _ = self.run_with(states=[{"pid": 4242, "phase": "failed", "why": "hold: EPERM"}])
         self.assertIn("did not hold", why)
-        self.assertEqual(who, {})
-        self.assertTrue(stopped)
+        self.assertEqual((maps.get(31), bool(stopped)), ({}, True))
 
     def test_systemd_run_failing(self):
-        why, who, _stopped = self.run_with(rc=1)
+        why, maps, _stopped, _ = self.run_with(rc=1)
         self.assertTrue(why.startswith("systemd-run"))
-        self.assertEqual(who, {})
+        self.assertEqual(maps.get(31, {}), {})
+
+
+class AcceptedPyzDigest(unittest.TestCase):
+    """M3: el resumen del .pyz sale del paquete que el guardián aceptó para apartarse (no de lo que haya en disco)."""
+
+    @staticmethod
+    def deb(path, pyz=b"PK-programa"):
+        import io
+        import lzma
+        import tarfile
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            info = tarfile.TarInfo("./usr/lib/arx/arx.pyz")
+            info.size = len(pyz)
+            tf.addfile(info, io.BytesIO(pyz))
+        data = lzma.compress(buf.getvalue())
+        out = bytearray(b"!<arch>\n")
+        for name, body in (("debian-binary", b"2.0\n"), ("control.tar.xz", lzma.compress(b"")),
+                           ("data.tar.xz", data)):
+            out += f"{name:<16}{0:<12}{0:<6}{0:<6}{100644:<8}{len(body):<10}`\n".encode() + body
+            if len(body) & 1:
+                out += b"\n"
+        with open(path, "wb") as f:
+            f.write(out)
+
+    def test_from_the_package_of_the_transaction(self):
+        import hashlib
+        import tempfile
+        from arx.modules import upgrade_permit
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "arx.deb")
+            self.deb(path)
+            with mock.patch.object(upgrade_permit, "transaction_packages", lambda strict=False: [(path, "9.9")]):
+                got = selfprotect.accepted_pyz_digest()
+        self.assertEqual(got, ("sha256", hashlib.sha256(b"PK-programa").hexdigest()))
+
+    def test_without_a_package_file_it_says_why(self):
+        from arx.modules import upgrade_permit
+        with mock.patch.object(upgrade_permit, "transaction_packages", lambda strict=False: [(None, "9.9")]):
+            self.assertEqual(selfprotect.accepted_pyz_digest(), "the package file is not known")
 
 
 class RelayAtWork(unittest.TestCase):
-    """El relevo: late, apunta lo negado, comprueba el gate nuevo, se lo pasa y sale; o se va con una parada aceptada
-    dejando de latir."""
-    WHO, OCC, HB, DENIED = 41, 42, 43, 44
+    """El relevo: late, apunta lo negado, pasa el conjunto al gate comprobado (hand_set) y sale; o se va con una
+    parada aceptada dejando de latir."""
+    WHO, OCC, HB, DENIED, FILES = 41, 42, 43, 44, 45
 
     def setUp(self):
         self.k = _Maps()
@@ -410,8 +617,9 @@ class RelayAtWork(unittest.TestCase):
             p = mock.patch.object(obj, name, fn)
             p.start()
             self.addCleanup(p.stop)
-        self.r = gaterelay.Relay(SET, self.key, {"since": 1000.0})
-        self.r.who, self.r.occ, self.r.hb, self.r.denied = self.WHO, self.OCC, self.HB, self.DENIED
+        self.r = gaterelay.Relay([SET], self.key, {"since": 1000.0}, ("sha256", "ab"))
+        h = self.r.holds[0]
+        h.who, h.occ, h.hb, h.denied, h.files = self.WHO, self.OCC, self.HB, self.DENIED, self.FILES
 
     def test_it_keeps_beating(self):
         self.r.beat()
@@ -429,49 +637,56 @@ class RelayAtWork(unittest.TestCase):
         self.assertEqual(self.r.gap()["n"], 4)
         self.assertEqual(self.r.gap()["units"], {"web.service": 3, "uid 1001": 1})
 
-    def test_hands_the_set_to_the_verified_gate_and_finishes(self):
-        asked = []
+    def hand(self, ok=True):
+        def hand_set(path, who_fd, gate_pid, ask=None, extra=None):
+            self.handed = (path, gate_pid, extra)
+            if ok:
+                self.k.delete(self.WHO, self.key)     # el gate adopta y en su repaso quita al relevo de «who»
+                return {"ok": True}
+            return {"ok": False, "why": "not probed"}
+        return mock.patch.object(selfprotect, "hand_set", hand_set)
 
-        def ask(req, timeout=3.0):
-            asked.append(req)
-            self.k.delete(self.WHO, self.key)        # el gate adopta y en su repaso quita al relevo de «who»
-            return {"ok": True}
+    def test_hands_the_set_to_the_verified_gate_and_finishes(self):
         self.denials[:] = [{"cgroup": 4711, "n": 2, "ino": 7}]
         with mock.patch.object(selfprotect, "_main_pid", lambda unit: 777), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 88)), \
-                mock.patch.object(gaterelay, "verify_gate", lambda pid, unproven=None: None), \
-                mock.patch.object(selfprotect, "ask_gate", ask), \
-                mock.patch.object(bpflsm, "obj_get", lambda path, flags=0: 50), \
-                mock.patch.object(bpflsm, "map_info", lambda fd: {"id": 12}), \
-                mock.patch.object(gaterelay.os, "close", lambda fd: None):
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: None), \
+                mock.patch.object(gaterelay, "verify_gate", lambda pid, expect: None), self.hand():
             self.assertEqual(self.r.step(2000.0), "done")
-        self.assertIn(bpflsm.who_key(777, bpflsm.ROLE_GATE, 88), self.k.m[self.WHO])   # el gate, registrado
-        self.assertEqual(asked[0]["op"], "secrets_handover")
-        self.assertEqual(asked[0]["path"], SET)
-        self.assertEqual(asked[0]["gap"]["n"], 2)
+        self.assertEqual(self.handed[0], SET)
+        self.assertEqual(self.handed[2]["gap"]["n"], 2)
+
+    def test_the_other_sets_stay_held_by_the_gate(self):
+        h2 = gaterelay.Hold(SET2)
+        h2.who, h2.occ, h2.files = 51, 52, 53
+        self.k.update(51, self.key, b"\1\0\0\0")
+        self.r.holds.append(h2)
+        with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 88)), \
+                mock.patch.object(gaterelay.os.path, "exists", lambda p: p == SET + "/g_link"), self.hand():
+            self.assertTrue(self.r.handover(777))
+        self.assertEqual(list(self.k.m[51]), [bpflsm.who_key(777, bpflsm.ROLE_GATE, 88)])
 
     def test_while_the_gate_takes_it_the_phase_says_so(self):
-        """«handing» mientras el gate lo adopta (desde ahí el conjunto es suyo); si no contesta, otra vez «holding»."""
         phases = []
-        with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 88)), \
-                mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=3.0:
-                                  phases.append(self.r.state["phase"]) or None), \
-                mock.patch.object(bpflsm, "obj_get", lambda path, flags=0: 50), \
-                mock.patch.object(bpflsm, "map_info", lambda fd: {"id": 12}), \
-                mock.patch.object(gaterelay.os, "close", lambda fd: None):
+        with mock.patch.object(selfprotect, "hand_set", lambda *a, **kw: phases.append(self.r.state["phase"])
+                               or {"ok": False, "why": "no answer"}):
             self.r.state["phase"] = "holding"
             self.assertFalse(self.r.handover(777))
         self.assertEqual((phases, self.r.state["phase"]), (["handing"], "holding"))
 
-    def test_a_gate_that_fails_the_check_is_not_handed_anything(self):
+    def test_without_proof_nothing_is_handed_and_it_says_so(self):
+        alarms = []
+        self.r.alarm = lambda why, text: alarms.append(why)
         with mock.patch.object(selfprotect, "_main_pid", lambda unit: 777), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 88)), \
-                mock.patch.object(gaterelay, "verify_gate", lambda pid, unproven=None: "foreign"), \
-                mock.patch.object(selfprotect, "ask_gate", lambda *a, **k: self.fail("asked")), \
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: None), \
+                mock.patch.object(gaterelay, "verify_gate", lambda pid, expect: "no proof: the package file is not "
+                                  "known"), \
+                mock.patch.object(selfprotect, "hand_set", lambda *a, **kw: self.fail("handed")), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertIsNone(self.r.step(2000.0))
+        self.assertEqual(alarms, ["proof"])
         self.assertEqual(list(self.k.m[self.WHO]), [self.key])
-        self.assertEqual(self.r.state["why"], "foreign")
 
     def test_leaving_stops_the_backend_and_vacates(self):
         self.r.leave("shutdown")
@@ -481,7 +696,6 @@ class RelayAtWork(unittest.TestCase):
         self.assertNotIn(struct.pack("<I", 0), self.k.m[self.OCC])
 
     def test_it_only_thinks_it_was_taken_off_when_the_kernel_says_so(self):
-        """Fuera de «who» solo con ENOENT; un error de lectura no le hace irse (dejaría el conjunto con un muerto)."""
         def raising(err):
             def f(*a, **kw):
                 raise bpflsm.BpfError(err, os.strerror(err))
@@ -491,6 +705,16 @@ class RelayAtWork(unittest.TestCase):
         with mock.patch.object(bpflsm, "_elem", raising(5)):
             self.assertTrue(self.r.registered())
 
+    def test_its_cgroup_files_go_into_the_set_and_out_again(self):
+        h = self.r.holds[0]
+        inodes = {}
+        with mock.patch.object(gaterelay.os, "stat", lambda p: mock.Mock(st_dev=7,
+                                                                        st_ino=inodes.setdefault(p, len(inodes)))):
+            h.guard_cgroup("/system.slice/arx-gate-relay.service")
+        self.assertEqual(len(self.k.m[self.FILES]), len(gaterelay.CG_FILES) + len(gaterelay.CG_PARENT_FILES))
+        h.unguard_cgroup()
+        self.assertEqual(self.k.m[self.FILES], {})
+
     def test_released_beat_means_the_pinned_program_allows(self):
         """La resta sin signo del programa (ahora − latido) con el latido «en el futuro» pasa del plazo."""
         now = 5 * 10 ** 9
@@ -498,12 +722,13 @@ class RelayAtWork(unittest.TestCase):
 
 
 class RelayDecides(unittest.TestCase):
-    """Se va solo por lo que dejaría irse al guardián, salvo la propia actualización: para eso está."""
+    """Se va solo por lo que dejaría irse al guardián, salvo: un apagado solo al final (M4) y una actualización nunca."""
 
-    def decide(self, why, targets):
+    def decide(self, why, targets, final=False):
         policy = mock.Mock(decide=lambda: why)
         from arx.modules import upgrade_permit
-        with mock.patch.object(upgrade_permit, "transaction_packages", lambda strict=False: targets):
+        with mock.patch.object(upgrade_permit, "transaction_packages", lambda strict=False: targets), \
+                mock.patch.object(gaterelay, "final_shutdown", lambda: final):
             return gaterelay.decide(policy)
 
     def test_an_update_does_not_make_it_leave(self):
@@ -512,49 +737,94 @@ class RelayDecides(unittest.TestCase):
     def test_removing_arx_with_the_permit_does(self):
         self.assertEqual(self.decide("package", []), "remove")
 
-    def test_shutdown_window_off_and_refusals(self):
-        for why in ("shutdown", "unlocked", "off", None):
+    def test_a_shutdown_only_at_its_end(self):
+        self.assertIsNone(self.decide("shutdown", []))                    # se puede cancelar: sigue
+        self.assertEqual(self.decide("shutdown", [], final=True), "shutdown")
+
+    def test_window_off_and_refusals(self):
+        for why in ("unlocked", "off", None):
             self.assertEqual(self.decide(why, []), why)
+
+    def test_the_end_of_a_shutdown(self):
+        with mock.patch.object(selfprotect, "pid1_shutting_down", lambda proc="/proc": True):
+            self.assertTrue(gaterelay.final_shutdown())
 
 
 class RelayChecksTheGate(unittest.TestCase):
-    def check(self, intact, ctime=100.0, tampered=None, foreign=((), ())):
+    """M3: el .pyz, con el resumen calculado en el propio relevo, contra el del paquete aceptado; sin con qué
+    comprobarlo, no pasa."""
+    PYZ, EXE = "/usr/lib/arx/arx.pyz", "/usr/bin/python3.12"
+
+    def check(self, digest="ab", expect=("sha256", "ab"), interp=None, ctime=100.0, tampered=None,
+              foreign=((), ())):
         with mock.patch.object(selfprotect, "_ambiguous", {}), mock.patch.object(selfprotect, "_forged", {}), \
                 mock.patch.object(selfprotect, "_looks_like_arx", lambda pid, unit: True), \
                 mock.patch.object(selfprotect, "unit_foreign", lambda unit: foreign), \
                 mock.patch.object(selfprotect, "_gate_tampered", lambda pid: tampered), \
                 mock.patch.object(selfprotect, "_arx_argv",
-                                  lambda pid: ["python3", "-I", "-S", "/usr/lib/arx/arx.pyz", "gate", "run"]), \
-                mock.patch.object(gaterelay.os, "readlink", lambda p: "/usr/bin/python3.12"), \
-                mock.patch("arx.modules.provenance.package_of", lambda p: "pkg"), \
-                mock.patch("arx.modules.provenance.intact", lambda p, pkg: intact.get(p)), \
+                                  lambda pid: ["python3", "-I", "-S", self.PYZ, "gate", "run"]), \
+                mock.patch.object(gaterelay.os, "readlink", lambda p: self.EXE), \
+                mock.patch.object(gaterelay, "interpreter_ok", lambda exe: interp), \
+                mock.patch.object(gaterelay, "file_digest", lambda path, algo: digest), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 20000)), \
                 mock.patch.object(gaterelay, "_boot_wall", lambda: 0.0), \
                 mock.patch.object(gaterelay.os, "stat", lambda p: mock.Mock(st_ctime=ctime)):
-            unproven: list = []
-            return gaterelay.verify_gate(777, unproven), unproven
+            return gaterelay.verify_gate(777, expect)
 
-    PYZ, EXE = "/usr/lib/arx/arx.pyz", "/usr/bin/python3.12"
+    def test_the_program_of_the_accepted_package_passes(self):
+        self.assertIsNone(self.check())
 
-    def test_intact_code_passes(self):
-        self.assertEqual(self.check({self.PYZ: True, self.EXE: True}), (None, []))
+    def test_another_program_does_not(self):
+        self.assertIn("program changed", self.check(digest="cd"))
 
-    def test_changed_code_does_not(self):
-        why, _ = self.check({self.PYZ: False, self.EXE: True})
-        self.assertIn("program changed", why)
-        why, _ = self.check({self.PYZ: True, self.EXE: False})
-        self.assertIn("interpreter changed", why)
+    def test_nothing_to_check_against_does_not_pass(self):
+        self.assertEqual(self.check(expect="the package file is not known"), "no proof: the package file is not known")
 
-    def test_unprovable_passes_and_is_said(self):
-        self.assertEqual(self.check({self.PYZ: None, self.EXE: True}), (None, [self.PYZ]))
+    def test_an_interpreter_without_proof_does_not_pass(self):
+        self.assertEqual(self.check(interp="no proof: the manifest of python3.12-minimal is not verified yet"),
+                         "no proof: the manifest of python3.12-minimal is not verified yet")
 
     def test_program_swapped_after_the_gate_started(self):
-        why, _ = self.check({self.PYZ: True, self.EXE: True}, ctime=500.0)    # el proceso nació a los 200 s
-        self.assertIn("after the gate started", why)
+        self.assertIn("after the gate started", self.check(ctime=500.0))  # el proceso nació a los 200 s
 
     def test_the_same_criterion_as_the_guardians_handover(self):
-        self.assertEqual(self.check({}, foreign=(["/run/systemd/system/arx-gate.service.d/x.conf"], []))[0], "foreign")
-        self.assertEqual(self.check({}, tampered="ld.so.preload")[0], "ld.so.preload")
+        self.assertEqual(self.check(foreign=(["/run/systemd/system/arx-gate.service.d/x.conf"], [])), "foreign")
+        self.assertEqual(self.check(tampered="ld.so.preload"), "ld.so.preload")
+
+    def test_the_digest_is_computed_here(self):
+        import hashlib
+        import tempfile
+        with tempfile.NamedTemporaryFile() as f:
+            f.write(b"programa")
+            f.flush()
+            self.assertEqual(gaterelay.file_digest(f.name, "sha256"), hashlib.sha256(b"programa").hexdigest())
+
+    def test_the_digest_argument(self):
+        self.assertEqual(gaterelay.parse_digest("sha256:AB"), ("sha256", "ab"))
+        self.assertEqual(gaterelay.parse_digest("none:the_package_file_is_not_known"),
+                         "the package file is not known")
+
+
+class InterpreterOk(unittest.TestCase):
+    def test_the_same_file_as_the_relays(self):
+        self.assertIsNone(gaterelay.interpreter_ok(sys.executable))
+
+    def test_another_one_needs_a_verified_manifest(self):
+        import tempfile
+        from arx.modules import aptchain, pkgseal, provenance
+        with tempfile.TemporaryDirectory() as d:
+            exe, sums = os.path.join(d, "python3.12"), os.path.join(d, "p.md5sums")
+            open(exe, "wb").write(b"interprete")
+            open(sums, "w").write("x")
+            md5 = gaterelay.file_digest(exe, "md5")
+            for sealed, digest, want in ((True, md5, None), (None, md5, "no proof"), (True, "0" * 32, "changed")):
+                with mock.patch.object(provenance, "package_of", lambda p: "python3.12-minimal"), \
+                        mock.patch.object(provenance, "_md5sums_files", lambda pkg: [sums]), \
+                        mock.patch.object(provenance, "_variants", lambda p: [exe]), \
+                        mock.patch.object(pkgseal, "manifest_ok", lambda pkg, path=None: sealed), \
+                        mock.patch.object(aptchain, "parse_md5sums", lambda text: {exe.lstrip("/"): digest}):
+                    got = gaterelay.interpreter_ok(exe)
+                self.assertTrue(got is None if want is None else want in got, (sealed, digest, got))
 
 
 class TheGateTakesItFromTheRelay(unittest.TestCase):
@@ -562,22 +832,58 @@ class TheGateTakesItFromTheRelay(unittest.TestCase):
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         k.lock = __import__("threading").Lock()
         k.events = []
+        k.sec = None
         return k
 
-    def test_only_the_relay_registered_in_that_set(self):
-        cg = selfprotect._unit_cgroup(gaterelay.UNIT)
+    def test_only_the_main_process_of_the_relay_unit_registered_in_that_set(self):
         reg = {bpflsm.who_key(5150, bpflsm.ROLE_RELAY, 3)}
-        with mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: cg), \
+        with mock.patch.object(selfprotect, "_systemd_main", lambda unit: 5150), \
+                mock.patch.object(selfprotect, "_arx_argv", lambda pid: ["python3", "arx.pyz", "gate", "relay"]), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 3)), \
                 mock.patch.object(bpflsm, "obj_get", lambda path, flags=0: 9), \
                 mock.patch.object(bpflsm, "_elem", lambda cmd, fd, key, value=None, flags=0:
                                   b"\1\0\0\0" if key in reg else None), \
                 mock.patch.object(selfprotect.os, "close", lambda fd: None):
             self.assertTrue(selfprotect.relay_sender(5150, SET))
-            self.assertFalse(selfprotect.relay_sender(5151, SET))           # no registrado
+            self.assertFalse(selfprotect.relay_sender(5151, SET))           # no es el proceso principal
             self.assertFalse(selfprotect.relay_sender(5150, "/tmp/x"))      # no es un conjunto
-        with mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/system.slice/evil.service"):
+        with mock.patch.object(selfprotect, "_systemd_main", lambda unit: 5150), \
+                mock.patch.object(selfprotect, "_arx_argv", lambda pid: ["/tmp/evil"]):
             self.assertFalse(selfprotect.relay_sender(5150, SET))
+
+    def test_a_gate_with_a_set_never_takes_another(self):
+        """H1: ni por el socket ni por un paso pendiente."""
+        k = self.keeper()
+        k.sec = mock.Mock(path="/sys/fs/bpf/arx-sec-1")
+        k._handover = {"path": SET, "ids": {}}
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [SET]), \
+                mock.patch.object(bpflsm.SecretGuard, "adopt", lambda *a, **kw: self.fail("adopted")), \
+                mock.patch.object(selfprotect, "_set_occupied", lambda p: True), \
+                mock.patch.object(selfprotect, "_drop_unlocked", lambda: None):
+            k._load_held = lambda: None
+            k._establish_secrets()
+        self.assertEqual(k.sec.path, "/sys/fs/bpf/arx-sec-1")
+        self.assertIsNone(k._handover)
+
+    def test_a_probe_offering_another_set_to_a_gate_with_one_is_said(self):
+        k = self.keeper()
+        k.sec = mock.Mock(path="/sys/fs/bpf/arx-sec-1")
+        got = k._probe_set({"path": SET, "contract": selfprotect.RELAY_CONTRACT})
+        self.assertEqual(got["why"], "has a set")
+        self.assertEqual(k.events[0]["action"], "self_handover_refused")
+
+    def test_it_adopts_only_what_it_probed_and_what_the_kernel_shows_as_arx(self):
+        k = self.keeper()
+        with mock.patch.object(selfprotect, "set_not_arx", lambda path, registered: None):
+            self.assertEqual(k._handover_proof({"path": SET}), "not probed")
+            self.assertTrue(k._probe_set({"path": SET, "contract": selfprotect.RELAY_CONTRACT})["ok"])
+            self.assertIsNone(k._handover_proof({"path": SET}))
+        with mock.patch.object(selfprotect, "set_not_arx", lambda path, registered: "gives its maps to who is not "
+                               "registered"):
+            k2 = self.keeper()
+            got = k2._probe_set({"path": SET, "contract": selfprotect.RELAY_CONTRACT})
+        self.assertFalse(got["ok"])
+        self.assertEqual(k2.events[0]["action"], "self_set_not_arx")
 
     def test_the_gap_is_said_with_its_text(self):
         k = self.keeper()
@@ -595,38 +901,111 @@ class TheGateTakesItFromTheRelay(unittest.TestCase):
             k._relay_gap({"n": 0})
         self.assertIn("no frenó nada", out.getvalue())
 
-    def test_the_guardian_turns_it_into_a_finding(self):
+    def test_the_guardian_turns_them_into_findings(self):
         got = selfprotect.findings([{"at": 5.0, "action": "self_gate_relay", "n": 2, "units": {"web.service": 2},
                                      "stops": 0}])
         self.assertEqual([(f["sev"], f["kind"]) for f in got], [("high", "self_tamper")])
         self.assertIn("web.service (2)", got[0]["detail"])
         self.assertEqual(selfprotect.findings([{"at": 5.0, "action": "self_gate_relay", "n": 0, "stops": 0}]), [])
+        for action in ("self_set_not_arx", "self_handover_refused"):
+            got = selfprotect.findings([{"at": 5.0, "action": action, "why": "x", "path": SET, "peer": 9}])
+            self.assertEqual([f["sev"] for f in got], ["high"], action)
+
+
+class AskRelaying(unittest.TestCase):
+    """M5: sin gate que conteste, lo de las cuentas llega al relevo (su proceso principal según systemd)."""
+
+    def ask(self, gate_reply, relay_reply, op="authorize", sock=True):
+        asked = []
+
+        def ask_gate(req, timeout=3.0, path=selfprotect.SOCK, limit=8192):
+            asked.append(path)
+            return gate_reply if path == selfprotect.SOCK else relay_reply
+        with mock.patch.object(selfprotect, "ask_gate", ask_gate), \
+                mock.patch.object(selfprotect.os.path, "exists", lambda p: sock and p == selfprotect.RELAY_SOCK):
+            return selfprotect.ask_relaying({"op": op}), asked
+
+    def test_the_gate_first(self):
+        self.assertEqual(self.ask({"ok": 1}, {"ok": 2}), ({"ok": 1}, [selfprotect.SOCK]))
+
+    def test_the_relay_when_the_gate_does_not_answer(self):
+        self.assertEqual(self.ask(None, {"ok": 2})[0], {"ok": 2})
+
+    def test_only_what_the_accounts_ask(self):
+        self.assertEqual(self.ask(None, {"ok": 2}, op="secrets_handover"), (None, [selfprotect.SOCK]))
+        self.assertEqual(self.ask(None, {"ok": 2}, sock=False), (None, [selfprotect.SOCK]))
+
+    def test_the_relay_socket_answers_only_those(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.ops = selfprotect.RELAY_OPS
+        k.accts = {"accounts": {}}
+
+        class Conn:
+            def __init__(self):
+                self.sent = b""
+                self.data = [b'{"op": "secrets_handover"}\n']
+
+            def settimeout(self, t):
+                pass
+
+            def recv(self, n):
+                return self.data.pop(0) if self.data else b""
+
+            def sendall(self, b):
+                self.sent += b
+        c = Conn()
+        with mock.patch.object(selfprotect, "is_service", lambda pid: False):
+            k._handle_request(c, 5)
+        self.assertEqual(json.loads(c.sent), {"ok": False, "why": "op"})
 
 
 class RelayFindings(unittest.TestCase):
-    """Lo que dice el guardián del relevo: muerto con el conjunto todavía suyo, crítico; muerto después de pasarlo
-    (ya fuera de «who»), nada; sin gate en el plazo, crítico; sin relevo, alto."""
+    """Lo que dice el guardián del relevo (L6: un relevo muerto sale de «who», no del fichero de estado)."""
 
-    def findings(self, state, alive, registered):
-        with mock.patch.object(gaterelay, "read_state", lambda path=None: state), \
-                mock.patch.object(selfprotect, "_stat", lambda pid: (1, 9) if alive else None), \
-                mock.patch.object(selfprotect, "_relay_still_registered", lambda s: registered):
+    def findings(self, state, dead=(), fake=None):
+        with mock.patch.object(gaterelay, "read_state", lambda path=gaterelay.STATE:
+                               (fake or {}) if path == gaterelay.FAKE_STATE else state), \
+                mock.patch.object(selfprotect, "dead_relays", lambda: list(dead)):
             return [(f["sev"], f["fp_key"].split("|")[1]) for f in selfprotect.relay_findings()]
 
-    def test_killed_while_holding(self):
-        st = {"phase": "holding", "pid": 5, "start": 9, "since": 100, "set": SET}
-        self.assertEqual(self.findings(st, False, True), [("crit", "relay_killed")])
+    def test_killed_while_holding_even_without_the_state_file(self):
+        self.assertEqual(self.findings({}, dead=[(SET, 5)]), [("crit", "relay_killed")])
 
-    def test_killed_after_handing_over_is_nothing(self):
-        st = {"phase": "holding", "pid": 5, "start": 9, "since": 100, "set": SET}
-        self.assertEqual(self.findings(st, False, False), [])
+    def test_left_without_handing_over(self):
+        self.assertEqual(self.findings({"phase": "left", "why": "unlocked", "at": 1}), [("high", "relay_left")])
+        self.assertEqual(self.findings({"phase": "left", "why": "remove", "at": 1}), [])
 
-    def test_late_and_failed(self):
-        self.assertEqual(self.findings({"phase": "holding", "pid": 5, "start": 9, "since": 100, "late": True}, True,
-                                       True), [("crit", "relay_late")])
-        self.assertEqual(self.findings({"phase": "failed", "why": "x", "at": 100}, False, False),
-                         [("high", "relay_failed")])
-        self.assertEqual(self.findings({"phase": "done", "pid": 5}, False, False), [])
+    def test_no_proof_late_unguarded_failed(self):
+        self.assertEqual(self.findings({"phase": "holding", "since": 1, "late": True, "unguarded": True,
+                                        "alarms": ["proof", "late"]}),
+                         [("high", "relay_unguarded"), ("crit", "relay_proof"), ("crit", "relay_late")])
+        self.assertEqual(self.findings({"phase": "failed", "why": "x", "at": 1}), [("high", "relay_failed")])
+        self.assertEqual(self.findings({"phase": "done"}), [])
+
+    def test_holding_without_beating(self):
+        import time as _t
+        self.assertEqual(self.findings({"phase": "holding", "since": 1, "beat": _t.time() - 600}),
+                         [("high", "relay_stale")])
+        self.assertEqual(self.findings({"phase": "holding", "since": 1, "beat": _t.time()}), [])
+
+    def test_a_set_the_kernel_does_not_guard(self):
+        self.assertEqual(self.findings({}, fake={"arx-sec-1": {"why": "gives its maps to who is not registered"}}),
+                         [("high", "set_not_arx")])
+
+    def test_no_finding_says_how_to_stop_it(self):
+        with mock.patch.object(gaterelay, "read_state", lambda path=gaterelay.STATE: {}), \
+                mock.patch.object(selfprotect, "dead_relays", lambda: [(SET, 5)]):
+            text = json.dumps(selfprotect.relay_findings())
+        self.assertNotIn("forced kill", text)
+
+    def test_dead_relays_from_who(self):
+        alive, dead = bpflsm.who_key(10, bpflsm.ROLE_RELAY, 1), bpflsm.who_key(11, bpflsm.ROLE_RELAY, 1)
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [SET]), \
+                mock.patch.object(bpflsm, "obj_get", lambda path, flags=0: 9), \
+                mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, limit=0: {alive: b"", dead: b""}), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, 1) if pid == 10 else None), \
+                mock.patch.object(selfprotect.os, "close", lambda fd: None):
+            self.assertEqual(selfprotect.dead_relays(), [(SET, 11)])
 
 
 class TheGateLeavingLast(unittest.TestCase):
@@ -725,7 +1104,6 @@ class EverythingLoadedBeforeThePackageChanges(unittest.TestCase):
     def preload():
         with mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {}), \
                 mock.patch.object(selfprotect, "unit_foreign", lambda unit: ([], [])), \
-                mock.patch("arx.modules.provenance.package_of", lambda p: None), \
                 mock.patch.object(gaterelay, "decide", lambda policy: None):
             gaterelay.preload({})
 
@@ -738,13 +1116,15 @@ class EverythingLoadedBeforeThePackageChanges(unittest.TestCase):
             __import__("arx.modules.no_such_module_for_the_relay")
 
     def test_the_relay_paths_run_with_the_guard_on(self):
-        """Lo que hace el relevo en cada repaso (lo negado, el gate nuevo, su comprobación, la decisión de una parada)
-        no importa nada de Arx que no esté ya cargado."""
+        """Lo que hace el relevo en cada repaso (lo negado, el gate nuevo, su comprobación, la decisión de una parada,
+        su aviso) no importa nada de Arx que no esté ya cargado."""
         self.preload()
         gaterelay.guard_imports()
         k = _Maps()
-        r = gaterelay.Relay(SET, b"k" * 16, {"since": 0.0})
-        r.who, r.occ, r.hb, r.denied = 1, 2, 3, 4
+        r = gaterelay.Relay([SET], b"k" * 16, {"since": 0.0}, "the package file is not known")
+        h = r.holds[0]
+        h.who, h.occ, h.hb, h.denied, h.files = 1, 2, 3, 4, 5
+        from arx import notify
         with mock.patch.object(bpflsm, "take_denials", lambda fd: [{"cgroup": 1, "n": 1, "ino": 2}]), \
                 mock.patch.object(bpflsm, "map_update", k.update), mock.patch.object(bpflsm, "map_delete", k.delete), \
                 mock.patch.object(bpflsm, "map_items", k.items), \
@@ -752,17 +1132,23 @@ class EverythingLoadedBeforeThePackageChanges(unittest.TestCase):
                 mock.patch.object(gate, "_append_events", lambda items, path=None: None), \
                 mock.patch.object(selfprotect, "_main_pid", lambda unit: 777), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 5)), \
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: None), \
                 mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {}), \
                 mock.patch.object(selfprotect, "unit_foreign", lambda unit: ([], [])), \
                 mock.patch.object(selfprotect, "_gate_tampered", lambda pid: None), \
                 mock.patch.object(selfprotect, "_looks_like_arx", lambda pid, unit: True), \
-                mock.patch.object(selfprotect, "_arx_argv", lambda pid: None), \
+                mock.patch.object(selfprotect, "_arx_argv",
+                                  lambda pid: ["python3", "/usr/lib/arx/arx.pyz", "gate", "run"]), \
+                mock.patch.object(gaterelay.os, "readlink", lambda p: sys.executable), \
+                mock.patch.object(notify, "send", lambda *a, **kw: None), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertEqual(r.drain(), 1)
-            self.assertIsNone(r.step(100.0))           # el gate no pasa la comprobación (no corre el .pyz)
+            self.assertIsNone(r.step(100.0))           # sin con qué comprobar el .pyz: no pasa, y avisa
+            self.assertIn("proof", r.alarmed)
             r.leave("shutdown")
         from arx.modules import upgrade_permit
-        with mock.patch.object(upgrade_permit, "transaction_packages", lambda strict=False: []):
+        with mock.patch.object(upgrade_permit, "transaction_packages", lambda strict=False: []), \
+                mock.patch.object(gaterelay, "final_shutdown", lambda: False):
             self.assertEqual(gaterelay.decide(mock.Mock(decide=lambda: "package")), "remove")
 
 
@@ -840,18 +1226,18 @@ class KeeperCreating(unittest.TestCase):
             pass
 
     def test_the_module_guard_is_born_guarded(self):
-        """Uno provisional sujeta (clave (mapa, 0)) mientras nacen los mapas de sesión y el de verdad; el de verdad
-        apunta sus ids antes de que el provisional se vaya."""
+        """Uno provisional, nacido con su clave (mapa, 0) y sus procesos congelados (L7), sujeta mientras nacen los
+        mapas de sesión y el de verdad; el de verdad apunta sus ids antes de que el provisional se vaya."""
         log = []
 
         class FakeMG:
             n = 0
 
-            def __init__(self, maps=None):
+            def __init__(self, maps=None, provisional=None):
                 FakeMG.n += 1
-                self.name = "boot" if FakeMG.n == 1 else "real"
+                self.name = "boot" if provisional is not None else "real"
                 self.ids = set()
-                log.append(("new", self.name, maps))
+                log.append(("new", self.name, maps, sorted(provisional) if provisional is not None else None))
 
             def protect(self, procs):
                 log.append(("procs", self.name))
@@ -873,13 +1259,50 @@ class KeeperCreating(unittest.TestCase):
                 log.append(("close", self.name))
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         k.lock = __import__("threading").Lock()
+        k.events = []
         k.mg, k.sg, k.bt, k.kc, k.extra_fds = None, None, None, None, None
         k._session_maps = lambda: log.append(("session maps",)) or "MAPS"
-        with mock.patch.object(modguard, "ModGuard", FakeMG):
+        with mock.patch.object(modguard, "ModGuard", FakeMG), mock.patch.object(selfprotect.os, "getpid", lambda: 7):
             k._new_modguard(procs={1: 1})
-        self.assertEqual(log, [("new", "boot", None), ("procs", "boot"), ("hold", "boot"), ("session maps",),
-                               ("new", "real", "MAPS"), ("procs", "real"), ("ids", "real"), ("close", "boot")])
+        self.assertEqual(log, [("new", "boot", None, [1, 7]), ("session maps",), ("new", "real", "MAPS", None),
+                               ("procs", "real"), ("ids", "real"), ("close", "boot")])
         self.assertEqual(k.mg.name, "real")
+
+    def test_the_provisional_one_is_frozen_and_checked(self):
+        made, frozen = {}, []
+
+        def create(ks, vs, n, name, kind=1, flags=0):
+            fd = 100 + len(made)
+            made[fd] = {"name": name, "flags": flags, "items": {}}
+            return fd
+
+        def update(fd, k, v):
+            made[fd]["items"][k] = v
+        tamper = {}
+        def items(fd, ks, vs, limit=0):
+            return {**made[fd]["items"], **tamper.get(made[fd]["name"], {})}
+        with mock.patch.object(modguard.b, "map_create", create), mock.patch.object(modguard.b, "map_update", update), \
+                mock.patch.object(modguard.b, "map_freeze", lambda fd: frozen.append(made[fd]["name"])), \
+                mock.patch.object(modguard.b, "map_items", items), \
+                mock.patch.object(modguard.b, "prog_load", lambda *a, **kw: (900, "")), \
+                mock.patch.object(modguard, "load_program", lambda *a, **kw: b""), \
+                mock.patch.object(modguard, "bpf_program", lambda *a, **kw: b""), \
+                mock.patch.object(modguard.b, "attach", lambda fd: 901), \
+                mock.patch.object(modguard, "offsets", lambda btf: {"hooks": {"read": 1, "load": 2, "bpf": 3},
+                                                                    "arg": {"bpf": 0, "attr": 1}}), \
+                mock.patch.object(modguard.b, "BTF", lambda data: None), \
+                mock.patch("builtins.open", mock.mock_open(read_data=b"")):
+            mg = modguard.ModGuard(provisional=[10, 11])
+            self.assertEqual(sorted(frozen), [b"arx_mod_ids", b"arx_mod_procs"])
+            ro = {m["name"]: m["flags"] for m in made.values()}
+            self.assertTrue(ro[b"arx_mod_ids"] & bpflsm.BPF_F_RDONLY_PROG and ro[b"arx_mod_procs"] &
+                            bpflsm.BPF_F_RDONLY_PROG)
+            self.assertEqual(mg.procs, {10, 11})
+            made.clear()
+            frozen.clear()
+            tamper[b"arx_mod_procs"] = {struct.pack("<I", 666): b"\1\0\0\0"}       # alguien se metió antes de congelar
+            with self.assertRaises(bpflsm.BpfError):
+                modguard.ModGuard(provisional=[10])
 
     def test_the_gate_creates_its_backend_under_it(self):
         with open(gate.__file__, encoding="utf-8") as f:

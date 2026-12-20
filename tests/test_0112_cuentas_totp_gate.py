@@ -410,7 +410,12 @@ class V0c8_PinnedSecretsInTheGate(_Held):
             self.ask({"op": "secrets_handover", "path": "/sys/fs/bpf/arx-sec-1", "ids": {"who": 11}})   # no es el servicio
             self.assertEqual(self.adopted, [])
             self.assertTrue(self.k.totp_wait)
-            with self.as_guardian():
+            with self.as_guardian(), mock.patch.object(selfprotect, "set_not_arx", lambda path, registered: None):
+                # revisión gatepin (H1/H2): primero lo prueba (el núcleo lo guarda), después lo adopta
+                r = self.ask({"op": "secrets_handover", "path": "/sys/fs/bpf/arx-sec-1", "ids": {"who": 11}})
+                self.assertEqual(r["why"], "not probed")
+                self.assertTrue(self.ask({"op": "secrets_probe", "path": "/sys/fs/bpf/arx-sec-1",
+                                          "contract": selfprotect.RELAY_CONTRACT})["ok"])
                 r = self.ask({"op": "secrets_handover", "path": "/sys/fs/bpf/arx-sec-1", "ids": {"who": 11}})
             self.assertTrue(r["ok"])
             self.assertFalse(self.k.totp_wait)
@@ -488,12 +493,14 @@ class V0c8_TheGuardianHandsOver(_Held):
                 mock.patch.object(bpflsm, "obj_get", lambda p, f=0: 50 if p.endswith("/who") and not f else 51), \
                 mock.patch.object(bpflsm, "map_info", lambda fd: {"id": fd}), \
                 mock.patch.object(bpflsm, "map_update", lambda fd, k, v: calls.append((fd, k))), \
+                mock.patch.object(bpflsm, "map_delete", lambda fd, k: True), \
+                mock.patch.object(selfprotect, "probe_outsider", lambda path: None), \
                 mock.patch.object(selfprotect.os, "close", lambda fd: None), \
                 mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: told.append(req) or {"ok": True}):
             self.assertEqual(selfprotect.secrets_handover({"started": 5.0, "totp_wait": True}), [])
         self.assertEqual(calls, [(50, bpflsm.who_key(600, bpflsm.ROLE_GATE, 4000))])
-        self.assertEqual(told[0]["op"], "secrets_handover")
-        self.assertEqual(told[0]["path"], "/sys/fs/bpf/arx-sec-9")
+        self.assertEqual([t["op"] for t in told], ["secrets_probe", "secrets_handover"])   # revisión gatepin (H1/H2)
+        self.assertEqual(told[1]["path"], "/sys/fs/bpf/arx-sec-9")
 
     def test_a_gate_with_foreign_lines_in_its_unit_gets_nothing(self):
         with mock.patch.object(selfprotect, "_main_pid", lambda u: 600), \

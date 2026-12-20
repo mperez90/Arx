@@ -788,7 +788,8 @@ class V0c8_TheGateCacheExpires(unittest.TestCase):
         with mock.patch("arx.sdbus.show_many", lambda units, props: calls.append(units) or
                         {u: {"MainPID": "1"} for u in units}):
             selfprotect._refresh_units()
-        self.assertEqual(calls, [("arx.service", "arx-gate.service")])
+        # gatepin (revisión H1): también el relevo de una actualización (su proceso principal, para relay_sender)
+        self.assertEqual(calls, [("arx.service", "arx-gate.service", "arx-gate-relay.service")])
 
     def test_an_unknown_unit_asks_for_fresh_news(self):
         selfprotect._unit_cache.update(on=True, data={}, at={})

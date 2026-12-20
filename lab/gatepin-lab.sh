@@ -34,6 +34,43 @@ if [ -n "${ARX_GATEPIN_RC3:-}" ]; then
     limactl shell "$VM" sudo timeout 3600 bash /var/tmp/gp/run.sh /var/tmp/gp/arx_0.1.2rc3_all.deb \
         "/var/tmp/gp/arx_${TO}_all.deb" 0.1.2rc3 off || RC=1
 fi
-vb "rm -rf /tmp/arxsrc /var/tmp/gp /var/tmp/arxlab-lastwin /tmp/gp-*.log /root/lab-totp-*"
+# revisión gatepin M5 y M4: el gate nuevo no arranca y el relevo se queda (run.sh … hold); con él sujetando, un
+# reinicio que se cancela al momento (lo lanza una unidad sin dependencias por defecto y deja lo que ve en /var/lib:
+# el agente de Lima no vuelve a conectar en ese arranque), y después un apagado de verdad (limactl stop)
+if [ "${ARX_GATEPIN_HOLD:-1}" = 1 ] && [ -n "${ARX_GATEPIN_RC3:-}" ]; then
+    limactl shell "$VM" sudo timeout 3600 bash /var/tmp/gp/run.sh /var/tmp/gp/arx_0.1.2rc3_all.deb \
+        "/var/tmp/gp/arx_${TO}_all.deb" "0.1.2rc3 (relevo sin gate)" hold || RC=1
+    RP=$(vb "systemctl show -p MainPID --value arx-gate-relay" | tr -d '[:space:]')
+    limactl shell "$VM" sudo tee /var/lib/arxlab-relay-cancel.sh >/dev/null <<'SH'
+#!/bin/sh
+systemctl start --no-block reboot.target
+sleep 1
+systemctl cancel
+sleep 30
+{
+  systemctl is-active arx-gate-relay
+  systemctl show -p MainPID --value arx-gate-relay
+  python3 -c 'import json; print(json.load(open("/run/arx/gate-relay.json")).get("phase"))'
+} > /var/lib/arxlab-relay-cancel.txt
+sync
+SH
+    vb "chmod 755 /var/lib/arxlab-relay-cancel.sh; rm -f /var/lib/arxlab-relay-cancel.txt; \
+        systemd-run --unit=arxlab-cancel -p DefaultDependencies=no --collect /bin/sh /var/lib/arxlab-relay-cancel.sh" \
+        >/dev/null 2>&1
+    sleep 45
+    T0=$(date +%s); limactl stop "$VM" >/dev/null 2>&1; T1=$(date +%s); limactl start "$VM" >/dev/null 2>&1
+    GOT=$(vb "cat /var/lib/arxlab-relay-cancel.txt 2>/dev/null" | tr '\n' ' ')
+    echo "── M4: relevo $RP; tras el reinicio cancelado: $GOT; apagar la VM con el relevo vivo: $((T1 - T0)) s"
+    set -- $GOT
+    if [ "${1:-}" = active ] && [ "${2:-}" = "$RP" ] && [ "${3:-}" = holding ]; then
+        echo "  ✓ M4: el reinicio cancelado no saca al relevo (sigue el mismo, sujetando)"
+    else echo "  ✗ M4: el reinicio cancelado sacó al relevo"; RC=1; fi
+    # al final del apagado (PID 1 ya es systemd-shutdown, el diario ya no escribe) el relevo sale con el SIGTERM; si lo
+    # negara, systemd-shutdown esperaría su plazo (90 s) antes de seguir
+    if [ "$((T1 - T0))" -lt 80 ]; then echo "  ✓ M4: un apagado de verdad con el relevo vivo no se queda esperando"
+    else echo "  ✗ M4: el apagado tardó $((T1 - T0)) s"; RC=1; fi
+    vb "bash /var/tmp/gp/run.sh --clean" >/dev/null 2>&1
+fi
+vb "rm -rf /tmp/arxsrc /var/tmp/gp /var/tmp/arxlab-lastwin /tmp/gp-*.log /root/lab-totp-* /var/lib/arxlab-relay-cancel.*"
 echo "gatepin-lab: $([ "$RC" = 0 ] && echo "todo en orden" || echo "FALLOS")"
 exit "$RC"
