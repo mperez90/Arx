@@ -59,7 +59,7 @@ check "la VM responde" v true
 
 step "dependencias y este árbol en la VM"
 vb 'export DEBIAN_FRONTEND=noninteractive; apt-get -o DPkg::Lock::Timeout=300 update -qq >/dev/null 2>&1
-    apt-get -o DPkg::Lock::Timeout=300 install -y -qq nftables auditd openssh-server acl polkitd sssd libsss-sudo bubblewrap >/dev/null 2>&1
+    apt-get -o DPkg::Lock::Timeout=300 install -y -qq nftables auditd openssh-server acl polkitd sssd libsss-sudo bubblewrap gnupg >/dev/null 2>&1
     systemctl enable --now auditd >/dev/null 2>&1; true'
 vb "rm -rf /tmp/arxsrc && mkdir -p /tmp/arxsrc"
 COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf - src packaging 2>/dev/null | limactl shell "$VM" sudo tar xf - -C /tmp/arxsrc
@@ -149,6 +149,11 @@ vb 'D=/var/lib/dpkg/info; cp /bin/sh /usr/local/bin/bwrap && chmod 4755 /usr/loc
     echo /usr/local/bin/bwrap >> $D/bubblewrap.list
     echo "$(md5sum /usr/local/bin/bwrap | cut -d" " -f1)  usr/local/bin/bwrap" >> $D/bubblewrap.md5sums'
 check "plantado: dpkg lo da por de bubblewrap" vb "dpkg -S /usr/local/bin/bwrap 2>/dev/null | grep -q bubblewrap"
+# V3 (rev-013-f1f): una llave plantada en los llaveros de apt antes de instalar Arx
+vb 'rm -f /etc/apt/trusted.gpg.d/lab-planted.gpg; export GNUPGHOME=$(mktemp -d)
+    gpg --batch --passphrase "" --quick-gen-key "Lab Plantada <lab@example.invalid>" ed25519 sign never >/dev/null 2>&1
+    gpg --batch --export > /etc/apt/trusted.gpg.d/lab-planted.gpg; rm -rf "$GNUPGHOME"'
+check "V3: llave plantada antes de instalar Arx" vb "test -s /etc/apt/trusted.gpg.d/lab-planted.gpg"
 
 step "Arx: el paquete de este árbol y arx setup desatendido (con «empezar a proteger ya»)"
 vb 'systemctl disable --now arx arx-gate arx-firewall 2>/dev/null; pkill -9 -f "[a]rx.pyz" 2>/dev/null
@@ -307,6 +312,41 @@ check "con dpkg sin contestar («?»), tampoco se exime" py '[p for a in d for p
 check "con dpkg sin contestar, los set-uid de los paquetes no son escapes (lo sellado o una nota)" py 'not [p for a in d for p in a["paths"] if p["code"] == "suid_escape" and p["evidence"]["path"] != "/usr/local/bin/bwrap"]' /tmp/u5.json.list
 vb "python3 -c 'import json; [print(\"  ·\", n) for n in json.load(open(\"/tmp/u5.json\"))[\"notes\"]]'"
 check "Y4: ningún sudo queda vivo tras el inventario" vb "! pgrep -f '[s]udo -n -l -U' >/dev/null"
+
+step "rev-013-f1f: V1 (bwrap del paquete sustituido), V3 (la llave plantada) y V2 (un espejo que no contesta)"
+vb "cp -p /usr/bin/bwrap /root/bwrap.orig && cp /bin/sh /usr/bin/bwrap && chmod 4755 /usr/bin/bwrap"
+users_json /tmp/u6.json
+vb "cp -p /root/bwrap.orig /usr/bin/bwrap && chmod 4755 /usr/bin/bwrap"
+check "V1: /usr/bin/bwrap sustituido por sh -p: no es el fichero de su paquete (Crítico)" py '[p for a in d for p in a["paths"] if p["code"] in ("suid_forged", "suid_escape") and p["evidence"].get("path") == "/usr/bin/bwrap"] and next(a for a in d if a["name"] == "bob")["level"] == 4' /tmp/u6.json.list
+# un informe sin nada sellado (otro directorio de estado), con la PoC del revisor: juzga al momento
+replant() { vb 'D=/var/lib/dpkg/info; cp /bin/sh /usr/local/bin/bwrap && chmod 4755 /usr/local/bin/bwrap
+    cp $D/bubblewrap.list /root/bw-v.list && cp $D/bubblewrap.md5sums /root/bw-v.md5sums
+    echo /usr/local/bin/bwrap >> $D/bubblewrap.list
+    echo "$(md5sum /usr/local/bin/bwrap | cut -d" " -f1)  usr/local/bin/bwrap" >> $D/bubblewrap.md5sums'; }
+unplant() { vb 'D=/var/lib/dpkg/info; cp /root/bw-v.list $D/bubblewrap.list; cp /root/bw-v.md5sums $D/bubblewrap.md5sums
+    rm -f /usr/local/bin/bwrap'; }
+replant
+vb "rm -rf /tmp/arx-v-state && mkdir -m 700 /tmp/arx-v-state
+    ARX_STATE_DIR=/tmp/arx-v-state arx report --no-ai --format json -o /root/r-v3.json >/dev/null 2>&1; true"
+check "V3: la llave plantada no sirve para eximir y sale en el informe" \
+    py 'any("lab-planted.gpg" in f["title"] for s in d["sections"] for f in s["findings"])' /root/r-v3.json
+check "V3: con las llaves del llavero de la distribución, la PoC sigue juzgada: Crítico" \
+    py 'any(p["code"] in ("suid_forged", "suid_escape") and p["evidence"].get("path") == "/usr/local/bin/bwrap" for a in d["accounts_full"] for p in a["paths"])' /root/r-v3.json
+vb 'rm -f /var/cache/apt/archives/bubblewrap_*.deb /var/lib/arx/pkgdebs/bubblewrap_*.deb 2>/dev/null
+    nft delete table inet vmirror 2>/dev/null; nft add table inet vmirror
+    nft add chain inet vmirror out "{ type filter hook output priority 0; }"
+    nft add rule inet vmirror out tcp dport "{ 80, 443 }" drop'
+T0=$(date +%s)
+vb "rm -rf /tmp/arx-v-state && mkdir -m 700 /tmp/arx-v-state
+    ARX_STATE_DIR=/tmp/arx-v-state arx report --no-ai --format json -o /root/r-v2.json >/dev/null 2>&1; true"
+T1=$(date +%s)
+vb "nft delete table inet vmirror; true"
+unplant
+echo "  (informe con el espejo sin contestar: $((T1 - T0)) s)"
+check "V2: el informe no se queda esperando al espejo (menos de 90 s)" test $((T1 - T0)) -lt 90
+check "V2: lo que no se pudo bajar, sin comprobar con su texto (un solo hallazgo con la lista)" \
+    py 'len([f for s in d["sections"] for f in s["findings"] if "aún no ha podido comprobarlos" in f["title"]]) == 1' /root/r-v2.json
+vb "python3 -c 'import json; d=json.load(open(\"/root/r-v2.json\")); [print(\"   \", f[\"title\"][:120], \"·\", f[\"why\"][:140]) for s in d[\"sections\"] for f in s[\"findings\"] if \"comprobarlos\" in f[\"title\"] or \"llavero\" in f[\"title\"]]'"
 
 step "sssd en marcha con su directorio (LDAP) inalcanzable: cada consulta espera a su plazo"
 vb 'set -e

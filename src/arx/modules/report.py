@@ -469,17 +469,36 @@ def _said_by_triage(items: list[dict]) -> set[tuple[str, str]]:
 
 
 def unchecked_items(ctx: dict) -> list[dict]:
-    """Los set-uid que dicen ser de un paquete que Arx aún no ha podido comprobar (sin red, o esa versión ya no está en
-    el repositorio firmado): algo que mirar, sin subir a nadie de nivel. pkgseal los vuelve a juzgar en su pasada."""
+    """Los set-uid que dicen ser de un paquete que Arx aún no ha podido comprobar: un solo hallazgo con la lista y el
+    porqué de cada uno, sin subir a nadie de nivel (pkgseal los vuelve a juzgar en su pasada). Y las llaves de apt que
+    no instaló un paquete de llaveros de la distribución, que no sirven para eximir nada."""
     from arx.modules import users
     out = []
-    for path, pkg, why in ctx.get("unchecked_setuid") or []:
-        out.append(_item("accounts", "med", tr("{path}: a program with privileges that says it belongs to {pkg}; Arx "
-                                               "has not been able to check it yet", path=path, pkg=pkg),
-                         users.unchecked_text(why, path),
-                         {"file": path, "package": pkg}, certainty="low",
-                         todo=tr("Check it with  dpkg --verify {pkg}  (rpm -V on RHEL); Arx checks it again in its "
-                                 "next package pass.", pkg=pkg.split(",")[0].strip()), source="users"))
+    unchecked = ctx.get("unchecked_setuid") or []
+    if unchecked:
+        paths = [p for p, _pkg, _w in unchecked]
+        whys = []
+        for why in dict.fromkeys(w for _p, _pkg, w in unchecked):
+            whys.append(users.unchecked_text(why, ", ".join(p for p, _pkg, w in unchecked if w == why)))
+        first_pkg = unchecked[0][1].split(",")[0].strip()
+        out.append(_item("accounts", "med", tr("{n} program(s) with privileges that say they belong to a package; Arx "
+                                               "has not been able to check them yet: {paths}", n=len(paths),
+                                               paths=", ".join(paths[:10]) + (" …" if len(paths) > 10 else "")),
+                         " · ".join(whys),
+                         {"files": ", ".join(paths[:50]), "packages": ", ".join(sorted({p for _x, p, _w in unchecked}))},
+                         certainty="low",
+                         todo=tr("Check them with  dpkg --verify <package>  (rpm -V on RHEL), for example  dpkg --verify "
+                                 "{pkg}; Arx checks them again in its next package pass.", pkg=first_pkg),
+                         source="users"))
+    keys = ctx.get("unknown_keys") or []
+    if keys:
+        out.append(_item("accounts", "med", tr("{n} apt key file(s) that no keyring package of your distribution "
+                                               "installed: {files}", n=len(keys), files=", ".join(keys[:10])),
+                         tr("a key planted before Arx was installed would make a forged package look signed; Arx does "
+                            "not use these to check set-uid programs"),
+                         {"files": ", ".join(keys[:50])}, certainty="medium",
+                         todo=tr("Check where each one comes from (the repository that asked you to add it); remove the "
+                                 "ones you do not recognise."), source="users"))
     return out
 
 

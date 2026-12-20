@@ -10228,10 +10228,6 @@ ES = {
         "{file} apunta a {target}, dentro de su carpeta, que no es un fichero regular suyo: sshd sigue ese enlace",
     "{file} has {n} line(s) of more than {mb} MiB, far above anything normal":
         "{file} tiene {n} línea(s) de más de {mb} MiB, muy por encima de lo normal",
-    "{path}: a program with privileges that says it belongs to {pkg}; Arx has not been able to check it yet":
-        "{path}: un programa con privilegios que dice ser de {pkg}; Arx aún no ha podido comprobarlo",
-    "Check it with  dpkg --verify {pkg}  (rpm -V on RHEL); Arx checks it again in its next package pass.":
-        "Compruébalo con  dpkg --verify {pkg}  (rpm -V en RHEL); Arx lo vuelve a comprobar en su próxima pasada por los paquetes.",
     "it can run {path}, which runs as administrator (set-uid) and is not the file its package installed":
         "puede ejecutar {path}, que corre como administrador (set-uid) y no es el fichero que instaló su paquete",
     "Arx has not sealed the packages of these set-uid programs yet (its first package pass comes shortly); arx report checks them now: {paths}":
@@ -10244,6 +10240,22 @@ ES = {
         "no se pudo consultar el repositorio firmado para comprobar estos programas set-uid; se vuelven a comprobar en la próxima pasada por los paquetes: {paths}",
     "its line in {file} measures {mb} MiB, far above anything normal":
         "su línea en {file} mide {mb} MiB, muy por encima de lo normal",
+    "checking these set-uid programs against the signed repository took too long now; they are checked again on the next package pass: {paths}":
+        "comprobar estos programas set-uid contra el repositorio firmado tardó demasiado ahora; se vuelven a comprobar en la próxima pasada por los paquetes: {paths}",
+    "the installed version of the package of these set-uid programs is no longer in its signed repository: {paths}":
+        "la versión instalada del paquete de estos programas set-uid ya no está en su repositorio firmado: {paths}",
+    "the package of these set-uid programs comes from a repository Arx cannot check against a signature: {paths}":
+        "el paquete de estos programas set-uid viene de un repositorio que Arx no puede comprobar contra una firma: {paths}",
+    "{n} program(s) with privileges that say they belong to a package; Arx has not been able to check them yet: {paths}":
+        "{n} programa(s) con privilegios que dicen ser de un paquete; Arx aún no ha podido comprobarlos: {paths}",
+    "{n} apt key file(s) that no keyring package of your distribution installed: {files}":
+        "{n} llavero(s) de apt que no instaló ningún paquete de llaveros de tu distribución: {files}",
+    "a key planted before Arx was installed would make a forged package look signed; Arx does not use these to check set-uid programs":
+        "una llave plantada antes de instalar Arx haría pasar por firmado un paquete falso; Arx no las usa para comprobar los programas set-uid",
+    "Check them with  dpkg --verify <package>  (rpm -V on RHEL), for example  dpkg --verify {pkg}; Arx checks them again in its next package pass.":
+        "Compruébalos con  dpkg --verify <paquete>  (rpm -V en RHEL), por ejemplo  dpkg --verify {pkg}; Arx los vuelve a comprobar en su próxima pasada por los paquetes.",
+    "Check where each one comes from (the repository that asked you to add it); remove the ones you do not recognise.":
+        "Mira de dónde viene cada uno (el repositorio que te pidió añadirlo); quita los que no reconozcas.",
     "its SSH keys are behind a link: {file} → {target}":
         "sus llaves SSH están detrás de un enlace: {file} → {target}",
     "it can log in with the SSH keys of {file}, a link that sshd follows (to {target})":

@@ -166,7 +166,7 @@ LOGIN_DAYS = 90
 KEYS_LARGE = 1 << 20          # un authorized_keys de más de 1 MiB es muy raro: se dice como hecho de la cuenta
 SSHD_MAX_LINE = 16 * 1024     # OpenSSH, SSH_MAX_PUBKEY_BYTES: una línea más larga sshd no la toma por una llave
 READ_CHUNK = 1 << 16
-ROOT_MAX_LINE = 16 << 20       # passwd, group, shadow, sudoers: una línea de más de 16 MiB no la escribe nada normal
+ROOT_MAX_LINE = 1 << 20        # passwd, group, shadow, sudoers: de una línea de más de 1 MiB, sus extremos (LongLine)
 LONG_KEEP = 64 << 10           # de una línea así, su principio y su final (los campos de los extremos)
 LONG_LINES: dict[str, int] = {}   # {fichero: líneas así} de lo leído en este inventario (se dice como hecho del servidor)
 MAX_LINK_HOPS = 40           # como el núcleo (ELOOP): más saltos y el enlace no lleva a ningún sitio
@@ -1745,13 +1745,20 @@ def _judge_claims(path: str, claims: list[tuple[str, str, str]]) -> bool | None:
             return _md5_of(path) == want
         if ok is False:
             continue
+        # sin comprobar solo si el fichero es el que dice su línea: si no, es otro fichero (escape, suid_forged)
+        if _md5_of(path) != want:
+            continue
         if not registered:
             why = why or "unsealed"      # nada sellado aún (antes de la primera pasada de pkgseal)
         elif rec.get("ver") == st.get("version") and rec.get("lvl") not in ("pending",) and \
                 _manifest_matches(name, md5file):
             why = why or "unverified"    # sellado al primer uso, aún sin verificar contra la firma
-        elif _real_transaction(st, md5file):
-            why = "transaction"          # el pendiente de sellar de una transacción de dpkg de verdad
+        else:
+            tx = _real_transaction(st, md5file)
+            if tx == "verified":
+                return True              # su .deb, a mano y firmado, trae ese .md5sums: y el fichero cuadra
+            if tx == "writing":
+                why = "transaction"      # el gestor de paquetes está escribiendo justo ese paquete
         # si no: otra versión u otro .md5sums sin transacción que lo explique: manipulación (escape)
     if why:
         UNCHECKED_WHY[path] = why
@@ -1781,51 +1788,80 @@ def _manifest_matches(name: str, md5file: str) -> bool:
 _tx_memo: dict = {}
 
 
-def _real_transaction(st: dict, md5file: str) -> bool:
-    """¿Viene ese .md5sums de una transacción de paquetes de verdad? Un gestor de paquetes en marcha ahora (por el
-    fichero que corre, como kguard.package_transaction), o el .deb de esa versión a mano (el depósito de Arx o la caché
-    de apt) con ese mismo manifiesto. Una versión del status cambiada a mano no tiene ni lo uno ni lo otro."""
-    if "running" not in _tx_memo:
-        _tx_memo["running"] = _package_manager_running()
-    if _tx_memo["running"]:
-        return True
+def _real_transaction(st: dict, md5file: str) -> str | None:
+    """¿Viene ese .md5sums de una transacción de paquetes de verdad? «writing»: un gestor de paquetes en marcha (por el
+    fichero que corre, como kguard.package_transaction) está escribiendo justo ese paquete (por sus descriptores
+    abiertos o por su línea de órdenes). «verified»: el .deb de esa versión, a mano (el depósito de Arx o la caché de
+    apt), es el que firma el repositorio y trae ese mismo manifiesto. None: ni lo uno ni lo otro (una versión del status
+    cambiada a mano)."""
+    if _package_manager_writing(st["name"]):
+        return "writing"
     try:
         from arx.modules import aptchain
         with open(md5file, "rb") as fh:
             data = fh.read()
-        for deb in aptchain.local_debs(st["name"], st["version"], st["arch"]):
-            m = aptchain.deb_manifest(deb)
-            if m and aptchain.compare(m, data, st.get("conffiles")) == "signed":
-                return True
+        debs = [(d, aptchain.deb_manifest(d)) for d in aptchain.local_debs(st["name"], st["version"], st["arch"])]
+        debs = [(d, m) for d, m in debs if m and aptchain.compare(m, data, st.get("conffiles")) == "signed"]
+        if not debs:
+            return None
+        certs = _anchor_certs_now()
+        key = (st["name"], st["arch"], st["version"])
+        recs = aptchain.signed_records(certs, {key}) if certs else {}
+        shas = {r["sha256"] for r in recs.get(key) or []}
+        return "verified" if any(m["sha256"] in shas for _d, m in debs) else None
     except Exception:  # noqa: BLE001
-        pass
-    return False
+        return None
 
 
-def _package_manager_running(proc: str = "/proc") -> bool:
+def _package_manager_writing(name: str, proc: str = "/proc") -> bool:
+    """¿Hay un gestor de paquetes en marcha que tenga entre manos el paquete `name`? Sus ficheros de dpkg abiertos
+    (/var/lib/dpkg/info/<paquete>.*), su .deb abierto o nombrado en su línea de órdenes, o el paquete por su nombre."""
+    if ("writing", name) in _tx_memo:
+        return _tx_memo[("writing", name)]
+    found = False
     try:
         from arx.modules import kguard
         pids = [int(n) for n in os.listdir(proc) if n.isdigit()]
     except Exception:  # noqa: BLE001
-        return False
+        pids, kguard = [], None
+    info = (f"/var/lib/dpkg/info/{name}.", f"/var/lib/dpkg/info/{name}:")
     for pid in pids:
         try:
-            if kguard.package_transaction(pid, proc=proc, depth=1):
-                return True
+            if not kguard.package_transaction(pid, proc=proc, depth=1):
+                continue
         except Exception:  # noqa: BLE001
             continue
-    return False
-
-
-VERIFY_NOW_BYTES = 64 << 20   # lo que se puede bajar para juzgar al momento el paquete de un set-uid (un .deb)
+        try:
+            argv = [a for a in _read(f"{proc}/{pid}/cmdline", 65536).split("\0") if a]
+        except Exception:  # noqa: BLE001
+            argv = []
+        names = [a.split(":", 1)[0] for a in argv] + [os.path.basename(a).split("_", 1)[0] for a in argv
+                                                      if a.endswith(".deb")]
+        if name in names:
+            found = True
+            break
+        for fd in _listdir(f"{proc}/{pid}/fd"):
+            try:
+                target = os.readlink(f"{proc}/{pid}/fd/{fd}")
+            except OSError:
+                continue
+            if target.startswith(info) or (target.endswith(".deb")
+                                           and os.path.basename(target).split("_", 1)[0] == name):
+                found = True
+                break
+        if found:
+            break
+    _tx_memo[("writing", name)] = found
+    return found
 
 
 def verify_claim_now(path: str, pkg: str | None) -> bool | None:
     """Lo sellado aún no juzgó el paquete que reclama este set-uid (el informe tras instalar, antes de la primera pasada
     de pkgseal): se juzga ahora solo ese paquete, como lo haría pkgseal, contra la cadena firmada de su repositorio
     (Release → Packages → .deb). True: su .md5sums es el firmado y la huella del fichero cuadra; False: no es el
-    firmado o no cuadra (escape); None: no se pudo (sin red, o esa versión ya no está en el repositorio). Solo en
-    arx report (también el de setup y el del sellado): arx users usa lo sellado. En rpm decide la cabecera firmada."""
+    firmado o no cuadra (escape); None: no se pudo, con su porqué en UNCHECKED_WHY (sin red, tiempo agotado, esa versión
+    retirada del repositorio, o un repositorio que no se puede comprobar). Solo en arx report (también el de setup y el
+    del sellado): arx users usa lo sellado. En rpm decide la cabecera firmada."""
     if os.path.basename(path) not in AUTH_SUID:
         return False
     try:
@@ -1838,33 +1874,42 @@ def verify_claim_now(path: str, pkg: str | None) -> bool | None:
     if not names:
         names = sorted({n for n, _w, _f in _claims_for([path]).get(path) or []})
     names = [n for n in names if _status_of(n) is not None]   # un paquete que dpkg no tiene no es dueño de nada
-    unknown = False
+    why = None
     for name in names:
-        lvl = _signed_level(name)
+        lvl, reason = _signed_level(name)
         if lvl == "mismatch":
             return False
         if lvl != "signed":
-            unknown = True
+            why = why or reason or "offline"
             continue
         for md5file in _md5sums_of(name):
             want = _md5_line(md5file, path)
             if want is not None:
                 return _md5_of(path) == want
-    if unknown:
-        UNCHECKED_WHY[path] = "offline"   # el repositorio firmado no se pudo consultar ahora
+    if why:
+        UNCHECKED_WHY[path] = why
         return None
     return False
 
 
-_signed_memo: dict = {}
+VERIFY_NOW_S = 25.0             # todo lo que se juzga al momento en un informe (descargas incluidas)
+VERIFY_NOW_BYTES = 64 << 20     # lo que se puede bajar para eso (unos .deb)
+_signed_memo: dict = {}         # {paquete: (nivel o None, porqué)}
+KEYRING_PACKAGES = ("debian-archive-keyring", "debian-ports-archive-keyring", "ubuntu-keyring",
+                    "ubuntu-cloud-keyring", "raspbian-archive-keyring", "devuan-keyring", "kali-archive-keyring")
+UNKNOWN_KEYS: list[str] = []    # llaveros de apt que no instaló un paquete de llaveros de la distribución (este informe)
 
 
 def prime_signed_levels(names: list[str]) -> None:
-    """Los paquetes que el informe tiene que juzgar al momento, juntos: una sola pasada por los índices firmados."""
+    """Los paquetes que el informe tiene que juzgar al momento, juntos: una sola pasada por los índices firmados, con
+    un plazo total (VERIFY_NOW_S) y sin más descargas tras el primer fallo de conexión. Lo que quede, sin comprobar
+    con su porqué."""
     names = [n for n in dict.fromkeys(x.strip() for name in names for x in (name or "").split(",")) if n and n != "?"
              and n not in _signed_memo]
     if not names:
         return
+    import threading
+    deadline = time.monotonic() + VERIFY_NOW_S
     try:
         from arx.modules import aptchain, pkgseal
         status = {n: pkgseal._status_for(n) for n in names}
@@ -1872,37 +1917,88 @@ def prime_signed_levels(names: list[str]) -> None:
         wanted = {(s["name"], s["arch"], s["version"]) for s in status.values() if s}
         known: set = set()
         recs = aptchain.signed_records(certs, wanted, known) if certs and wanted else {}
-        budget = [0, VERIFY_NOW_BYTES]
-        for n, s in status.items():
-            if s is None or not certs:
-                _signed_memo[n] = None
-                continue
-            key = (s["name"], s["arch"], s["version"])
-            lvl, _sha = pkgseal._verify_one(s, recs.get(key), True, budget, s["name"] in known)
-            _signed_memo[n] = lvl if lvl in ("signed", "mismatch") else None
-    except Exception:  # noqa: BLE001 - sin red o un índice raro: no se sabe
+    except Exception:  # noqa: BLE001 - sin llaves o un índice raro: no se sabe
         for n in names:
-            _signed_memo.setdefault(n, None)
+            _signed_memo.setdefault(n, (None, "norepo"))
+        return
+    budget, offline = [0, VERIFY_NOW_BYTES], [False]
+    for n, s in status.items():
+        if s is None or not certs:
+            _signed_memo[n] = (None, "norepo")
+            continue
+        left = deadline - time.monotonic()
+        if left <= 0:
+            _signed_memo[n] = (None, "timeout")
+            continue
+        key = (s["name"], s["arch"], s["version"])
+        got: list = []
+        worker = threading.Thread(target=lambda s=s, key=key: got.append(pkgseal._verify_one(
+            s, recs.get(key), not offline[0], budget, s["name"] in known)), name="arx-verify-now", daemon=True)
+        worker.start()
+        worker.join(left)
+        if not got:   # un espejo que no contesta: lo que quede, sin bajar nada más
+            offline[0] = True
+            _signed_memo[n] = (None, "timeout")
+            continue
+        lvl = (got[0] or (None, None))[0]
+        if lvl in ("signed", "mismatch"):
+            _signed_memo[n] = (lvl, None)
+        elif lvl == "unavailable":    # el .deb firmado no se pudo bajar: no se intenta más
+            offline[0] = True
+            _signed_memo[n] = (None, "offline")
+        elif lvl == "local":          # el repositorio firmado trae el paquete, pero no esta versión
+            _signed_memo[n] = (None, "retired")
+        else:
+            _signed_memo[n] = (None, "norepo")
 
 
 def _anchor_certs_now() -> list:
-    """Las llaves fijadas por pkgseal, o las de los llaveros de apt si aún no hay sello (lo que fijaría la primera
-    pasada)."""
+    """Las llaves con que se juzga al momento: las fijadas por pkgseal o, si aún no hay sello, solo las que instalan los
+    paquetes de llaveros de la distribución (debian-archive-keyring, ubuntu-keyring…), con la huella de su .md5sums o
+    de sus conffiles. Una llave de otro sitio (plantada antes de instalar Arx) no sirve para eximir: queda en
+    UNKNOWN_KEYS para que el informe la diga."""
     from arx.modules import pkgseal
     store = pkgseal.load()
     pinned = pkgseal.pinned_fprs(store)
     if pinned:
         return pkgseal.anchor_certs(store, pinned)
-    disk = {fpr: {"files": files} for fpr, files in pkgseal.current_anchors().items()}
-    return pkgseal.anchor_certs({"anchors": disk}, set(disk))
+    good = _distro_keyring_files()
+    disk = {}
+    for fpr, files in pkgseal.current_anchors().items():
+        ok = [f for f in files if f in good]
+        if ok:
+            disk[fpr] = {"files": ok}
+        else:
+            UNKNOWN_KEYS.extend(f for f in files if f not in UNKNOWN_KEYS)
+    return pkgseal.anchor_certs({"anchors": disk}, set(disk)) if disk else []
 
 
-def _signed_level(name: str) -> str | None:
-    """«signed» o «mismatch» del paquete instalado `name` contra lo firmado (pkgseal._verify_one con las llaves
-    fijadas, o las de los llaveros de apt si aún no hay sello: lo que la primera pasada fijaría); None si no se sabe."""
+def _distro_keyring_files() -> set[str]:
+    """Los llaveros que instaló un paquete de llaveros de la distribución, con la huella que guarda dpkg (su .md5sums,
+    o el md5 de sus conffiles en el status)."""
+    out = set()
+    for name in KEYRING_PACKAGES:
+        st = _status_of(name)
+        if st is None:
+            continue
+        for path, md5 in (st.get("conffiles") or {}).items():
+            if md5 and _md5_of(path) == md5:
+                out.add(path)
+        for md5file in _md5sums_of(name):
+            for line in _open_lines(md5file) or ():
+                digest, _sp, fname = line.partition("  ")
+                path = "/" + fname
+                if "/keyrings/" in path or "/trusted.gpg.d/" in path:
+                    if _md5_of(path) == digest.strip().lower():
+                        out.add(path)
+    return out
+
+
+def _signed_level(name: str) -> tuple[str | None, str | None]:
+    """(«signed», «mismatch» o None; el porqué si None) del paquete instalado `name` contra lo firmado."""
     if name not in _signed_memo:
         prime_signed_levels([name])
-    return _signed_memo.get(name)
+    return _signed_memo.get(name) or (None, "norepo")
 
 
 verify_claim_now.prime = prime_signed_levels   # type: ignore[attr-defined]
@@ -1930,6 +2026,15 @@ def unchecked_text(why: str, paths: str) -> str:
     if why == "offline":
         return tr("the signed repository could not be reached to check these set-uid programs; they are checked "
                   "again on the next package pass: {paths}", paths=paths)
+    if why == "timeout":
+        return tr("checking these set-uid programs against the signed repository took too long now; they are checked "
+                  "again on the next package pass: {paths}", paths=paths)
+    if why == "retired":
+        return tr("the installed version of the package of these set-uid programs is no longer in its signed "
+                  "repository: {paths}", paths=paths)
+    if why == "norepo":
+        return tr("the package of these set-uid programs comes from a repository Arx cannot check against a "
+                  "signature: {paths}", paths=paths)
     return tr("Arx has not sealed the packages of these set-uid programs yet (its first package pass comes shortly); "
               "arx report checks them now: {paths}", paths=paths)
 
@@ -2053,6 +2158,7 @@ def context(root: str = "", now: float | None = None, **given) -> dict:
     notes: list[str] = list(given.get("notes") or [])
     LONG_LINES.clear()
     _signed_memo.clear()   # lo juzgado al momento contra lo firmado vale para este inventario
+    UNKNOWN_KEYS.clear()
     UNCHECKED_WHY.clear()
     _tx_memo.clear()
     ctx: dict = {"root": root, "now": now, "live": live, "notes": notes}
@@ -2303,8 +2409,9 @@ def host_index(ctx: dict) -> dict:
         else:   # dice ser un ayudante de un paquete y no es el fichero que el paquete instaló
             run.append({"kind": "suid_forged", "path": p, "st": st, "level": 4})
     ctx["unchecked_setuid"] = unchecked
+    ctx["unknown_keys"] = list(dict.fromkeys(UNKNOWN_KEYS)) if verify else []
     if unchecked and not ctx.get("verify_now"):   # en el informe va como algo que mirar (report.unchecked_items)
-        for why in ("nodpkg", "transaction", "unverified", "unsealed", "offline"):
+        for why in ("nodpkg", "transaction", "unverified", "unsealed", "offline", "timeout", "retired", "norepo"):
             paths = ", ".join(p for p, _pkg, w in unchecked if w == why)
             if paths:
                 ctx.setdefault("notes", []).append(unchecked_text(why, paths))

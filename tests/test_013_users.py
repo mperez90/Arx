@@ -1311,12 +1311,30 @@ class Rev013f1e(Tree):
         with open(os.path.join(info, "bubblewrap.md5sums"), "a") as f:
             f.write(f"{hashlib.md5(b'#!/bin/sh -p').hexdigest()}  {fake.lstrip('/')}\n")
         self.status["version"] = "9.9"                                      # subida a mano en el status
-        with mock.patch.object(users, "_package_manager_running", lambda proc="/proc": False):
+        with mock.patch.object(users, "_package_manager_writing", lambda name, proc="/proc": False):
             self.assertIs(users.packaged_setuid(fake, "bubblewrap"), False)
         users._tx_memo.clear()
-        with mock.patch.object(users, "_package_manager_running", lambda proc="/proc": True):   # dpkg en marcha
+        # V1: un gestor de paquetes escribiendo JUSTO ese paquete, y el fichero es el de su línea: sin comprobar
+        with mock.patch.object(users, "_package_manager_writing", lambda name, proc="/proc": name == "bubblewrap"):
             self.assertIsNone(users.packaged_setuid(fake, "bubblewrap"))
             self.assertEqual(users.UNCHECKED_WHY[fake], "transaction")
+        with mock.patch.object(users, "_package_manager_writing", lambda name, proc="/proc": name == "otro"):
+            self.assertIs(users.packaged_setuid(fake, "bubblewrap"), False)   # escribe otro paquete: no vale
+
+    def test_v1_a_replaced_helper_in_a_first_use_seal_is_forged_not_unchecked(self):
+        """rev-013-f1f, V1: /usr/bin/bwrap sustituido por sh -p en un paquete sellado al primer uso y sin verificar:
+        la huella no es la de su línea del .md5sums → escape (suid_forged), no «sin comprobar»."""
+        bwrap, _info = self.sealed_host({"bubblewrap": True})
+        self.store["pkgs"]["bubblewrap:arm64"]["lvl"] = "tofu"
+        self.origin = {"bubblewrap": None}
+        self.assertIsNone(users.packaged_setuid(bwrap, "bubblewrap"))        # el de verdad: sin comprobar
+        with open(bwrap, "w") as f:
+            f.write("#!/bin/sh -p")
+        self.assertIs(users.packaged_setuid(bwrap, "bubblewrap"), False)     # sustituido: escape
+        suid = [("/usr/bin/bwrap", os.lstat(bwrap), "bubblewrap")]
+        real = lambda path, pkg: users.packaged_setuid(self.root + path, pkg)   # noqa: E731
+        bob = self.inv(suid=suid, escapes=lambda path: False, packaged_setuid=real)["bob"]
+        self.assertIn("suid_forged", [p["code"] for p in bob["paths"]])
 
     def test_w1_each_reason_has_its_own_text(self):
         texts = {w: users.unchecked_text(w, "/x") for w in ("nodpkg", "transaction", "unverified", "unsealed", "offline")}
@@ -1350,6 +1368,8 @@ class VerifyNow(Tree):
     momento contra la cadena firmada del repositorio (Release → Packages → .deb), simulada aquí; sin red, el informe lo
     dice como algo que mirar, sin subir a nadie de nivel."""
 
+    distro_keys = ("/etc/apt/k.gpg",)   # la llave del llavero de la distribución (debian-archive-keyring)
+
     def chain(self, deb_md5sums: bytes | None, records: bool = True):
         """Nada sellado; el repositorio firmado trae bubblewrap y su .deb trae `deb_md5sums` (None: sin red)."""
         import hashlib
@@ -1369,7 +1389,8 @@ class VerifyNow(Tree):
                 (pkgseal, "manifest_ok", lambda pkg, path=None: None),               # nada sellado todavía
                 (pkgseal, "_status_for", lambda pkg: dict(status) if pkg.startswith("bubblewrap") else None),
                 (pkgseal, "load", lambda: {}), (pkgseal, "current_anchors", lambda: {"F" * 40: ["/etc/apt/k.gpg"]}),
-                (pkgseal, "anchor_certs", lambda store, pinned=None: [object()]),
+                (pkgseal, "anchor_certs", lambda store, pinned=None: [object()] if store.get("anchors") else []),
+                (users, "_distro_keyring_files", lambda: set(self.distro_keys)),
                 (aptchain, "signed_records", lambda certs, wanted, known=None: (
                     known.add("bubblewrap") if known is not None and records else None) or (
                     {key: [rec]} if records else {})),
@@ -1403,12 +1424,50 @@ class VerifyNow(Tree):
         self.chain(deb_md5sums=None, records=False)                   # sin índices a mano ni red
         ctx, inv = self.inv_now()
         self.assertEqual(inv["bob"]["level"], 2)                      # no sube a nadie
-        self.assertEqual(ctx["unchecked_setuid"], [("/usr/local/bin/bwrap", "bubblewrap", "offline")])
+        self.assertEqual(ctx["unchecked_setuid"], [("/usr/local/bin/bwrap", "bubblewrap", "norepo")])
         items = report.unchecked_items(ctx)
         self.assertEqual(len(items), 1)
-        self.assertIn("dice ser de bubblewrap; Arx aún no ha podido comprobarlo", items[0]["title"])
+        self.assertIn("1 programa(s) con privilegios que dicen ser de un paquete; Arx aún no ha podido comprobarlos: "
+                      "/usr/local/bin/bwrap", items[0]["title"])
         self.assertEqual((items[0]["section"], items[0]["sev"]), ("accounts", "med"))
         self.assertFalse([n for n in ctx["notes"] if "bwrap" in n])   # algo que mirar, no una nota escondida
+
+    def test_v3_a_key_planted_before_arx_does_not_exempt_and_is_said(self):
+        from arx.modules import report
+        good = self.chain(deb_md5sums=None)
+        self.chain(deb_md5sums=good + b"")
+        self.distro_keys = ()                        # la única llave, de ningún paquete de llaveros de la distribución
+        ctx, inv = self.inv_now()
+        self.assertEqual(inv["bob"]["level"], 2)    # sin llaves de fiar: no se exime ni se condena
+        self.assertEqual(ctx["unchecked_setuid"], [("/usr/local/bin/bwrap", "bubblewrap", "norepo")])
+        self.assertEqual(ctx["unknown_keys"], ["/etc/apt/k.gpg"])
+        titles = [i["title"] for i in report.unchecked_items(ctx)]
+        self.assertTrue(any("1 llavero(s) de apt que no instaló ningún paquete de llaveros" in t for t in titles), titles)
+
+    def test_v2_a_mirror_that_does_not_answer_stops_at_the_deadline(self):
+        from arx.modules import pkgseal
+        self.chain(deb_md5sums=None)
+        calls = []
+
+        def hangs(*a, **k):
+            calls.append(1)
+            time.sleep(5)
+            return ("signed", None)
+        with mock.patch.object(pkgseal, "_verify_one", hangs), mock.patch.object(users, "VERIFY_NOW_S", 0.5):
+            t = time.monotonic()
+            users._signed_memo.clear()
+            users.prime_signed_levels(["bubblewrap", "bubblewrap-otro"])
+            self.assertLess(time.monotonic() - t, 3)
+        self.assertEqual(users._signed_memo["bubblewrap"], (None, "timeout"))
+        self.assertEqual(len(calls), 1)               # tras el primero que no contesta, no se intenta otro
+
+    def test_v4_a_version_retired_from_the_repository_has_its_own_text(self):
+        from arx.modules import pkgseal
+        self.chain(deb_md5sums=None)
+        with mock.patch.object(pkgseal, "_verify_one", lambda *a, **k: ("local", None)):
+            users._signed_memo.clear()
+            self.assertEqual(users._signed_level("bubblewrap"), (None, "retired"))
+        self.assertIn("ya no está en su repositorio firmado", users.unchecked_text("retired", "/x"))
 
     def test_a_legitimate_helper_whose_package_is_the_signed_one_is_exempt(self):
         import hashlib
