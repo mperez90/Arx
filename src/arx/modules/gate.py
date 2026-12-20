@@ -2025,7 +2025,14 @@ def _write_events(items: list[dict], path=None) -> None:
     try:
         if os.path.exists(path) and os.path.getsize(path) > EVENTS_MAX_BYTES:
             os.replace(path, str(path) + ".1")
-        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        # revisión gatepin N3: sin esperar a nadie (un FIFO puesto en su sitio dejaba colgado a quien anota) y solo en
+        # un fichero normal
+        fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0),
+                     0o600)
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return
+        os.set_blocking(fd, True)
         with os.fdopen(fd, "a", encoding="utf-8", errors="backslashreplace") as f:
             for e in items:
                 f.write(json.dumps(e, ensure_ascii=False, default=str) + "\n")

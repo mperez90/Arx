@@ -21,9 +21,19 @@ if [ -n "${ARX_GATEPIN_RC3:-}" ]; then
     limactl copy "$ARX_GATEPIN_RC3" "$VM:/tmp/b.deb" && vb "mv /tmp/b.deb /var/tmp/gp/arx_0.1.2rc3_all.deb"
 fi
 git archive HEAD src packaging lab/gatepin | limactl shell "$VM" sudo tar xf - -C /tmp/arxsrc
+# revisión gatepin N3: el paquete del lab (solo aquí, nunca en el repo) cuelga el bucle del relevo si existe
+# /run/arxlab-relay-stall, para probar su vigía y el apagado con el relevo colgado
 vb "cp /tmp/arxsrc/lab/gatepin/* /var/tmp/gp/
     cd /tmp/arxsrc && sed -i 's/^__version__ = .*/__version__ = \"$TO\"/' src/arx/__init__.py \
-    && packaging/build-deb.sh >/tmp/gp-build.log 2>&1 && cp dist/arx_all.deb /var/tmp/gp/arx_${TO}_all.deb" \
+    && python3 - <<'PY'
+p = 'src/arx/modules/gaterelay.py'
+s = open(p).read()
+mark = '        \"\"\"Un repaso: latido, lo negado, su cgroup y el gate nuevo. «done» si lo pasó.\"\"\"\n'
+assert mark in s
+s = s.replace(mark, mark + '        if os.path.exists(\"/run/arxlab-relay-stall\"):\n            time.sleep(86400)\n', 1)
+open(p, 'w').write(s)
+PY
+    packaging/build-deb.sh >/tmp/gp-build.log 2>&1 && cp dist/arx_all.deb /var/tmp/gp/arx_${TO}_all.deb" \
     || { echo "✗ no se construyó el paquete"; exit 1; }
 RC=0
 if [ "${ARX_GATEPIN_ONLY_HOLD:-0}" = 1 ]; then ARX_GATEPIN_ONLY_RC3=1; fi
@@ -59,6 +69,8 @@ SH
         systemd-run --unit=arxlab-cancel -p DefaultDependencies=no --collect /bin/sh /var/lib/arxlab-relay-cancel.sh" \
         >/dev/null 2>&1
     sleep 45
+    # revisión gatepin N3: el apagado con el bucle del relevo colgado (lo latido y el final del apagado van aparte)
+    vb "touch /run/arxlab-relay-stall"; sleep 5
     T0=$(date +%s); limactl stop "$VM" >/dev/null 2>&1; T1=$(date +%s); limactl start "$VM" >/dev/null 2>&1
     GOT=$(vb "cat /var/lib/arxlab-relay-cancel.txt 2>/dev/null" | tr '\n' ' ')
     echo "── M4: relevo $RP; tras el reinicio cancelado: $GOT; apagar la VM con el relevo vivo: $((T1 - T0)) s"
@@ -68,8 +80,14 @@ SH
     else echo "  ✗ M4: el reinicio cancelado sacó al relevo"; RC=1; fi
     # al final del apagado (PID 1 ya es systemd-shutdown, el diario ya no escribe) el relevo sale con el SIGTERM; si lo
     # negara, systemd-shutdown esperaría su plazo (90 s) antes de seguir
-    if [ "$((T1 - T0))" -lt 80 ]; then echo "  ✓ M4: un apagado de verdad con el relevo vivo no se queda esperando"
+    if [ "$((T1 - T0))" -lt 80 ]; then echo "  ✓ M4/N3: un apagado de verdad con el relevo vivo (y su bucle colgado) no se queda esperando"
     else echo "  ✗ M4: el apagado tardó $((T1 - T0)) s"; RC=1; fi
+    vb "bash /var/tmp/gp/run.sh --clean" >/dev/null 2>&1
+fi
+# revisión gatepin N3: el vigía del relevo (run.sh … stall)
+if [ "${ARX_GATEPIN_STALL:-1}" = 1 ] && [ -n "${ARX_GATEPIN_RC3:-}" ]; then
+    limactl shell "$VM" sudo timeout 3600 bash /var/tmp/gp/run.sh /var/tmp/gp/arx_0.1.2rc3_all.deb \
+        "/var/tmp/gp/arx_${TO}_all.deb" "0.1.2rc3 (relevo colgado)" stall || RC=1
     vb "bash /var/tmp/gp/run.sh --clean" >/dev/null 2>&1
 fi
 vb "rm -rf /tmp/arxsrc /var/tmp/gp /var/tmp/arxlab-lastwin /tmp/gp-*.log /root/lab-totp-* /var/lib/arxlab-relay-cancel.*"

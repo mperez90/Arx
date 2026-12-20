@@ -26,6 +26,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import time
 
 from arx import __version__, config, runcmd
@@ -183,12 +184,13 @@ def restore_totp(held: dict) -> int:
 
 
 # ── comprobar (los scripts del paquete y el guardián) ────────────────────────
-def _gate_permit(what: str, to: str | None) -> tuple[bool, dict | None]:
+def _gate_permit(what: str, to: str | None, ask=None) -> tuple[bool, dict | None]:
     """(¿manda el gate?, su permiso vigente para eso). Manda si contesta y tiene cuentas en su foto: entonces la
     verdad de «este servidor se gobierna con cuentas» es suya, no de /etc/arx (revisión 0.1.2, 01-H3: borrando
-    accounts.json y la marca `accounts_since`, quitar Arx no pedía nada)."""
+    accounts.json y la marca `accounts_since`, quitar Arx no pedía nada). `ask`: a quién se pregunta (el guardián, solo
+    al gate; el relevo, a su verificador; los demás, ask_relaying)."""
     from arx.modules import selfprotect
-    r = selfprotect.ask_relaying({"op": "permit_check", "what": what, "to": to})
+    r = (ask or selfprotect.ask_relaying)({"op": "permit_check", "what": what, "to": to})
     if not r or not r.get("accounts"):
         return False, None
     return True, r.get("permit") if isinstance(r.get("permit"), dict) else None
@@ -200,11 +202,11 @@ def governed() -> bool:
     return accounts.governed()
 
 
-def permitted(what: str, to: str | None = None, now: float | None = None) -> dict | None:
+def permitted(what: str, to: str | None = None, now: float | None = None, ask=None) -> dict | None:
     """El permiso vigente para eso exactamente, o None. Sin cuentas no hacen falta permisos (lo de siempre): {}."""
     from arx import accounts
     now = time.time() if now is None else now
-    ruled, p = _gate_permit(what, to)
+    ruled, p = _gate_permit(what, to, ask) if ask is not None else _gate_permit(what, to)
     if ruled:       # 01-H3: donde el gate conoce cuentas, él dice si hay permiso (aunque en disco ya no haya cuentas)
         return p
     if accounts.gate_was_ruling() or accounts.governs_mark():
@@ -229,7 +231,7 @@ def genuine(path: str | None, version: str | None) -> tuple[bool, str]:
         return True, ""
     if not path:
         return False, "no package file to check"
-    st = relsig.embedded(path) if path.endswith(".deb") else None
+    st = relsig.embedded(path) if pkg_kind(path) == "deb" else None
     if st is None:
         st = relsig.statement_for(version or "")
     if st is None:
@@ -238,7 +240,7 @@ def genuine(path: str | None, version: str | None) -> tuple[bool, str]:
 
 
 def check(what: str, to: str | None = None, now: float | None = None,
-          background: bool = False, path: str | None = None) -> tuple[bool, str]:
+          background: bool = False, path: str | None = None, ask=None) -> tuple[bool, str]:
     """Para los scripts del paquete. «upgrade» a una versión menor cuenta como bajar de versión. Con cuentas, lo que no
     se entiende (una versión vacía o rara) se niega: falla cerrado (revisión rc14, pista D).
 
@@ -267,9 +269,9 @@ def check(what: str, to: str | None = None, now: float | None = None,
                 _say("🚨 Arx: " + detail + ".", background)
                 if not accounts.governed():
                     return _root_permit(to, now, background)
-                return _check("downgrade", to, now, background, unsigned=True)
+                return _check("downgrade", to, now, background, unsigned=True, ask=ask)
             what = "downgrade"
-        return _check(what, to, now, background)
+        return _check(what, to, now, background, ask=ask)
     except Exception as e:  # noqa: BLE001 - un fallo de Arx aquí niega (3), no deja pasar
         return False, tr("arx: the permit could not be checked ({name}): refused", name=type(e).__name__)
 
@@ -309,10 +311,10 @@ def issue_root_unsigned(to: str, now: float | None = None) -> tuple[bool, str]:
 
 
 def _check(what: str, to: str | None, now: float | None, background: bool = False,
-           unsigned: bool = False) -> tuple[bool, str]:
+           unsigned: bool = False, ask=None) -> tuple[bool, str]:
     if what not in WHATS:
         return False, tr("unknown permit {w}", w=what)
-    p = permitted(what, to, now)
+    p = permitted(what, to, now, ask) if ask is not None else permitted(what, to, now)
     if p is not None:
         if p and not p.get("used_at"):   # con cuentas: el uso, apuntado y avisado UNA vez (un permiso falsificado no
             used = (tr("Arx is being removed with the permit of {by}", by=p.get("by")) if what == "remove" else  # pasa
@@ -390,10 +392,145 @@ def _notify(text: str) -> None:
 
 
 # ── lo que instala una transacción de paquetes en curso (para el guardián) ───
+# ── una sola lectura de cada paquete (revisión gatepin N4) ─────────────────────
+SNAP_MAX = 512 * 1024 * 1024
+SNAPS_KEPT = 8
+_snaps: dict = {}           # identidad del fichero leído → Snap
+_snap_paths: dict = {}      # ruta de la copia → Snap
+F_ADD_SEALS, F_SEAL_SEAL, F_SEAL_SHRINK, F_SEAL_GROW, F_SEAL_WRITE = 1033, 1, 2, 4, 8
+
+
+class Snap:
+    """Los bytes de un paquete leídos una vez por un descriptor: en Linux, en un memfd sellado (nadie los cambia
+    después, tampoco root); `path` es la ruta con que lo leen la firma (relsig), la versión y el resumen del programa
+    que espera el relevo, así que todos ven los mismos bytes."""
+
+    def __init__(self, orig: str, data: bytes):
+        self.orig = orig
+        self.kind = "deb" if orig.endswith(".deb") else "rpm"
+        self.sha256 = hashlib.sha256(data).hexdigest()
+        self.fd = None
+        if hasattr(os, "memfd_create"):
+            import fcntl
+            fd = os.memfd_create("arx-package", os.MFD_CLOEXEC | getattr(os, "MFD_ALLOW_SEALING", 2))
+            view = memoryview(data)
+            while view:
+                n = os.write(fd, view)
+                view = view[n:]
+            fcntl.fcntl(fd, getattr(fcntl, "F_ADD_SEALS", F_ADD_SEALS),
+                        F_SEAL_SHRINK | F_SEAL_GROW | F_SEAL_WRITE | F_SEAL_SEAL)
+            self.fd = fd
+            self.path = f"/proc/{os.getpid()}/fd/{fd}"
+        else:   # fuera de Linux (las pruebas): una copia aparte, de solo lectura
+            import tempfile
+            d = tempfile.mkdtemp(prefix="arx-package-")
+            self.path = os.path.join(d, os.path.basename(orig))
+            with open(self.path, "wb") as f:
+                f.write(data)
+            os.chmod(self.path, 0o400)
+
+
+def snapshot(path: str) -> Snap | None:
+    """La copia de una sola lectura de `path` (la misma mientras el fichero no cambie), o None si no es un fichero
+    normal, es demasiado grande o no se puede leer."""
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0) |
+                     getattr(os, "O_NOFOLLOW", 0))
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > SNAP_MAX:
+            return None
+        key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        if key in _snaps:
+            return _snaps[key]
+        chunks, total = [], 0
+        while True:
+            b = os.read(fd, 1 << 20)
+            if not b:
+                break
+            total += len(b)
+            if total > SNAP_MAX:
+                return None
+            chunks.append(b)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    try:
+        snap = Snap(path, b"".join(chunks))
+    except OSError:
+        return None
+    _snaps[key] = snap
+    _snap_paths[snap.path] = snap
+    while len(_snaps) > SNAPS_KEPT:
+        old = _snaps.pop(next(iter(_snaps)))
+        _snap_paths.pop(old.path, None)
+        if old.fd is not None:
+            with __import__("contextlib").suppress(OSError):
+                os.close(old.fd)
+    return snap
+
+
+def snap_of(path: str | None) -> Snap | None:
+    return _snap_paths.get(path) if path else None
+
+
+def pkg_kind(path: str) -> str:
+    """«deb» o «rpm», de la copia o del nombre."""
+    snap = snap_of(path)
+    return snap.kind if snap else ("deb" if path.endswith(".deb") else "rpm")
+
+
+MANAGER_BINS = ("/usr/bin/dpkg", "/usr/bin/rpm", "/usr/bin/apt", "/usr/bin/apt-get", "/usr/bin/microdnf",
+                "/usr/bin/dnf5", "/usr/libexec/packagekitd", "/usr/lib/packagekit/packagekitd")
+MANAGER_SCRIPTS = ("/usr/bin/dnf", "/usr/bin/dnf-3", "/usr/bin/yum", "/usr/bin/unattended-upgrade",
+                   "/usr/bin/unattended-upgrades")
+
+
+def _manager_idents() -> set:
+    out = set()
+    for p in MANAGER_BINS + MANAGER_SCRIPTS:
+        try:
+            st = os.stat(p)
+        except OSError:
+            continue
+        out.add((st.st_dev, st.st_ino))
+    return out
+
+
+def _real_manager(proc: str, pid: str, argv: list[str], idents: set | None = None) -> bool:
+    """¿Es un gestor de paquetes de verdad? Su ejecutable es, por inodo, uno de los del sistema (dpkg, rpm, apt…); o,
+    los que son scripts de Python (dnf, yum, unattended-upgrade), el script del sistema por inodo. Revisión gatepin N4:
+    no por el nombre en sus argumentos (cualquiera se llama dpkg)."""
+    idents = _manager_idents() if idents is None else idents
+    try:
+        st = os.stat(f"{proc}/{pid}/exe")
+    except OSError:
+        return False
+    if (st.st_dev, st.st_ino) in idents:
+        return True
+    try:
+        exe = os.readlink(f"{proc}/{pid}/exe")
+    except OSError:
+        return False
+    if not os.path.basename(exe).startswith("python"):
+        return False
+    script = next((a for a in argv[1:4] if a.startswith("/")), None)
+    if not script:
+        return False
+    try:
+        s2 = os.stat(script)
+    except OSError:
+        return False
+    return (s2.st_dev, s2.st_ino) in idents
+
+
 def _package_version(path: str, run=None) -> str | None:
     import subprocess
     run = run or runcmd.run
-    cmd = (["dpkg-deb", "-f", path, "Version"] if path.endswith(".deb") else
+    cmd = (["dpkg-deb", "-f", path, "Version"] if pkg_kind(path) == "deb" else
            ["rpm", "-qp", "--nosignature", "--nodigest", "--qf", "%{VERSION}-%{RELEASE}", path])
     try:
         r = run(cmd, capture_output=True, text=True, timeout=10)
@@ -415,7 +552,9 @@ def transaction_packages(proc: str = "/proc", run=None, strict: bool = False) ->
 def transaction_targets(proc: str = "/proc", run=None, strict: bool = False, with_paths: bool = False) -> list:
     """Las versiones de Arx que instalan los gestores de paquetes que corren ahora (de sus argumentos y de los
     paquetes que tienen abiertos), leídas del paquete y no de su nombre. `strict` (el guardián): un paquete de Arx que
-    no se puede leer, o más de MAX_PACKAGES, es un error (falla cerrado; antes se miraban solo los 8 primeros)."""
+    no se puede leer, o más de MAX_PACKAGES, es un error (falla cerrado; antes se miraban solo los 8 primeros).
+    Revisión gatepin N4: solo de gestores de verdad (por el inodo de su ejecutable), y cada paquete se lee una vez:
+    con `with_paths`, la ruta es la de esa copia (snapshot), la misma para su firma y para el resumen del programa."""
     import os
 
     from arx.modules import selfprotect
@@ -424,6 +563,7 @@ def transaction_targets(proc: str = "/proc", run=None, strict: bool = False, wit
         pids = [p for p in os.listdir(proc) if p.isdigit()]
     except OSError:
         return []
+    idents = None
     for p in pids:
         try:
             with open(f"{proc}/{p}/cmdline", "rb") as f:
@@ -431,6 +571,9 @@ def transaction_targets(proc: str = "/proc", run=None, strict: bool = False, wit
         except OSError:
             continue
         if not argv or not {os.path.basename(a) for a in argv[:2]} & set(selfprotect.PKG_TOOLS):
+            continue
+        idents = _manager_idents() if idents is None else idents
+        if not _real_manager(proc, p, argv, idents):
             continue
         cwd = None
         for a in argv[1:]:
@@ -457,9 +600,10 @@ def transaction_targets(proc: str = "/proc", run=None, strict: bool = False, wit
         raise ValueError("too many packages")
     out = []
     for path in sorted(paths)[:MAX_PACKAGES]:
-        v = _package_version(path, run)
+        snap = snapshot(path)
+        v = _package_version(snap.path, run) if snap else None
         if v:
-            out.append((path, v) if with_paths else v)
+            out.append((snap.path, v) if with_paths else v)
         elif strict:
             raise ValueError("unreadable package")
     return out

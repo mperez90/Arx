@@ -9132,10 +9132,24 @@ ES = {
         "Arx vigila el relevo desde su conjunto y lo dice si ya no está",
     "Arx's relay does not hand the protection to the gate that started after the update: {why}":
         "el relevo de Arx no le pasa la protección al gate que arrancó tras la actualización: {why}",
-    "the relay keeps holding it. An account can open the window or give the permit to remove Arx (they reach the relay "
-    "while the gate does not answer)":
-        "el relevo la sigue sujetando. Una cuenta puede abrir la ventana o dar el permiso de retirada (llegan al relevo "
-        "mientras el gate no contesta)",
+    "the relay keeps holding it. An account can open the window or give the permit to remove Arx: the relay answers "
+    "them (the gate it did not accept sends them there)":
+        "el relevo la sigue sujetando. Una cuenta puede abrir la ventana o dar el permiso de retirada: los atiende el "
+        "relevo (el gate que no aceptó los manda allí)",
+    "Arx's relay stopped advancing during an update ({why}) and left in order: the kernel let go of the gate's "
+    "protection; the secrets of the codes stay guarded":
+        "el relevo de Arx dejó de avanzar durante una actualización ({why}) y salió en orden: el núcleo soltó la "
+        "protección del gate; los secretos de los códigos siguen guardados",
+    "until the server restarts, the codes of the accounts cannot be checked: restart the server (keeps every code), or "
+    "each account makes its code again with its 12 words:  sudo arx account recover <name>. Look at:  journalctl -u "
+    "arx-gate-relay":
+        "hasta que el servidor se reinicie no se pueden comprobar los códigos de las cuentas: reinicia el servidor "
+        "(conserva todos los códigos), o cada cuenta rehace su código con sus 12 palabras:  sudo arx account recover "
+        "<nombre>. Mira:  journalctl -u arx-gate-relay",
+    "🔴 {unit}: its main loop did not advance for {s} s; it leaves in order (the kernel lets go of the gate's "
+    "protection; the secrets stay guarded)":
+        "🔴 {unit}: su bucle principal no avanzó en {s} s; sale en orden (el núcleo suelta la protección del gate; "
+        "los secretos siguen guardados)",
     "the relay hands everything over as soon as a verified gate starts. Meanwhile an account can open the window or "
     "give the permit to remove Arx. Look at:  journalctl -u arx-gate -u arx-gate-relay":
         "el relevo lo pasa todo en cuanto arranca un gate comprobado. Mientras, una cuenta puede abrir la ventana o dar "

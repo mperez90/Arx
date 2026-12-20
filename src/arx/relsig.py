@@ -357,13 +357,27 @@ def parse_statement(raw: bytes) -> tuple[dict, bytes] | None:
     return st, canonical(st)
 
 
+def _kind(path: str) -> str | None:
+    """«deb», «rpm» u otro (None): del nombre, o de la copia de una sola lectura del paquete (revisión gatepin N4: su
+    ruta es la de un memfd, sin extensión)."""
+    try:
+        from arx.modules import upgrade_permit
+        snap = upgrade_permit.snap_of(path)
+        if snap is not None:
+            return snap.kind
+    except Exception:  # noqa: BLE001
+        pass
+    return "deb" if path.endswith(".deb") else "rpm" if path.endswith(".rpm") else None
+
+
 def matches(st: dict, path: str) -> str | None:
     """El nombre del artefacto de la declaración que es este fichero, o None."""
-    if path.endswith(".deb"):
+    kind = _kind(path)
+    if kind == "deb":
         d = deb_digest(path)
         return next((n for n, a in st["artifacts"].items() if isinstance(a, dict) and d and a.get("deb_sha256") == d),
                     None)
-    if path.endswith(".rpm"):
+    if kind == "rpm":
         d = rpm_digests(path)
         return next((n for n, a in st["artifacts"].items() if isinstance(a, dict) and d
                      and a.get("header_sha256") == d["header_sha256"] and a.get("payload_sha256") == d["payload_sha256"]),

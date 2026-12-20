@@ -51,6 +51,7 @@ HANDOVER_WAIT_S = 15.0       # el gate adopta el conjunto y en su repaso (2 s) q
 VERIFY_RETRY_S = 10.0        # un gate rechazado se vuelve a mirar pasado este tiempo (o si cambia de proceso)
 CREATE_TIMEOUT_S = 40.0      # lo más que espera el guardián a systemd-run (hasta READY)
 REDECIDE_S = 60.0            # una parada negada se vuelve a decidir (cada 2 s) mientras dure esto
+STALL_S = 120.0              # revisión N3: el bucle principal sin dar una vuelta en este tiempo: el vigía lo saca
 # los ficheros de su cgroup que mandan sobre él sin pasar por task_kill (el núcleo manda la señal), y los del de encima
 CG_FILES = ("cgroup.kill", "cgroup.freeze", "memory.max", "memory.high", "memory.swap.max", "pids.max", "cpu.max",
             "cpu.weight", "cpu.idle")
@@ -144,17 +145,6 @@ def _tops() -> list[str]:
     return out[:16]
 
 
-def _boot_wall() -> float | None:
-    try:
-        with open("/proc/stat") as f:
-            for line in f:
-                if line.startswith("btime "):
-                    return float(line.split()[1])
-    except (OSError, ValueError):
-        return None
-    return None
-
-
 def file_digest(path: str, algo: str) -> str | None:
     """El resumen de un fichero, calculado en este proceso (sin trabajador: uno lanzado ahora sería código del archivo
     nuevo, revisión M3)."""
@@ -211,11 +201,39 @@ def parse_digest(spec: str | None) -> tuple[str, str] | str:
     return algo, val.lower()
 
 
-def code_ok(pid: int, expect) -> str | None:
+def _boottime() -> float:
+    return time.clock_gettime(getattr(time, "CLOCK_BOOTTIME", time.CLOCK_MONOTONIC))
+
+
+def file_ident(path: str) -> tuple | None:
+    """Lo que cambia si cambia el fichero: dispositivo, inodo, tamaño, mtime y ctime en ns (el ctime lo pone el núcleo
+    en cada cambio, también al restaurar el mtime)."""
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns
+
+
+def _started_boot(pid: int) -> float | None:
+    """Cuándo arrancó el proceso, en segundos del reloj de arranque (el de /proc/<pid>/stat), no en hora de pared."""
+    from arx.modules import selfprotect
+    st = selfprotect._stat(pid)
+    if not st:
+        return None
+    try:
+        tck = os.sysconf("SC_CLK_TCK")
+    except (ValueError, OSError):
+        tck = 100
+    return st[1] / float(tck or 100)
+
+
+def code_ok(pid: int, expect, seen: tuple | None = None) -> str | None:
     """¿El proceso corre el programa de Arx del paquete aceptado, intacto? None si sí; si no, por qué («no proof: …»
     cuando falta con qué probarlo: entonces tampoco pasa). El .pyz, con el resumen calculado aquí contra el del paquete
     que el guardián aceptó (`expect`); el intérprete, interpreter_ok; y el .pyz no cambió después de que arrancara el
-    proceso."""
+    proceso: `seen` = (identidad del fichero, desde cuándo la ve el relevo sin cambios, en el reloj de arranque). Revisión
+    N4: por identidad y reloj de arranque, nunca el ctime contra la hora de pared (la pone root)."""
     from arx.modules import selfprotect, service
     argv = selfprotect._arx_argv(pid)
     if not argv or service.PACKAGED_PYZ not in argv:
@@ -229,23 +247,23 @@ def code_ok(pid: int, expect) -> str | None:
         return why
     if not isinstance(expect, tuple):
         return f"no proof: {expect}"
+    before = file_ident(service.PACKAGED_PYZ)
     got = file_digest(service.PACKAGED_PYZ, expect[0])
-    if got is None:
+    if got is None or before is None:
         return "program"
     if got != expect[1]:
         return "program changed: not the one in the package that was accepted"
-    st = selfprotect._stat(pid)
-    boot = _boot_wall()
-    try:
-        changed = os.stat(service.PACKAGED_PYZ).st_ctime
-    except OSError:
-        return "program"
-    if st is None or boot is None or changed > boot + st[1] / 100.0 + 1.0:
+    if file_ident(service.PACKAGED_PYZ) != before:
+        return "program changed while it was being checked"
+    started = _started_boot(pid)
+    if not seen or seen[0] != before or started is None:
+        return "no proof: the program was not watched from before the gate started"
+    if started < seen[1]:
         return "program changed after the gate started"
     return None
 
 
-def verify_gate(pid: int, expect) -> str | None:
+def verify_gate(pid: int, expect, seen: tuple | None = None) -> str | None:
     """El gate nuevo, con el criterio del relevo del guardián (_try_handover) y su código (code_ok)."""
     from arx.modules import selfprotect as sp
     if "arx-gate.service" in sp._ambiguous or sp._forged.get("arx-gate.service"):
@@ -258,7 +276,7 @@ def verify_gate(pid: int, expect) -> str | None:
     tampered = sp._gate_tampered(pid)
     if tampered:
         return tampered
-    return code_ok(pid, expect)
+    return code_ok(pid, expect, seen)
 
 
 def final_shutdown() -> bool:
@@ -278,9 +296,9 @@ def final_shutdown() -> bool:
 
 def decide(policy) -> str | None:
     """Por qué puede irse el relevo sin pasar el conjunto (lo mismo que dejaría irse al guardián: StopPolicy.decide,
-    que pregunta la ventana al gate o, sin él, a este mismo relevo), salvo: un apagado solo al final (final_shutdown) y
-    una actualización nunca (para eso está). Una transacción que QUITA Arx (ninguna versión que instalar) con el
-    permiso de retirada, sí."""
+    con la ventana y los permisos de su propio verificador: revisión N2), salvo: un apagado solo al final
+    (final_shutdown) y una actualización nunca (para eso está). Una transacción que QUITA Arx (ninguna versión que
+    instalar) con el permiso de retirada, sí."""
     why = policy.decide()
     if why == "shutdown":
         return "shutdown" if final_shutdown() else None
@@ -386,6 +404,9 @@ class Relay:
         self.cgroup = None
         self.keeper = None
         self.cfg: dict = {}
+        self.pyz_seen: tuple | None = None       # N4: (identidad del .pyz, desde cuándo sin cambios: reloj de arranque)
+        self.probes: list[int] = []
+        self.told: dict[tuple, str] = {}          # N2: a qué gate se le dijo que el relevo atiende las cuentas
 
     # compatibilidad con un solo conjunto (pruebas y el estado)
     @property
@@ -408,6 +429,72 @@ class Relay:
         for h in self.holds:
             with contextlib.suppress(OSError):
                 h.beat()
+
+    def observe_pyz(self) -> None:
+        """N4: la identidad del .pyz instalado, cada vuelta; si cambia, desde ahora (reloj de arranque)."""
+        from arx.modules import service
+        ident = file_ident(service.PACKAGED_PYZ)
+        if ident is None:
+            self.pyz_seen = None
+        elif self.pyz_seen is None or self.pyz_seen[0] != ident:
+            self.pyz_seen = (ident, _boottime())
+
+    def ask_local(self, req: dict, **_kw) -> dict | None:
+        """N2: la ventana y los permisos del propio relevo, de su verificador en memoria (no por un socket)."""
+        k = self.keeper
+        op = req.get("op")
+        if k is None or op not in ("status", "permit_check"):
+            return None
+        with k.state_lock:
+            return k._dispatch(op, dict(req), os.getpid())
+
+    def auth_for_gate(self) -> dict:
+        """N6: los contadores de códigos y los fallos de su verificador, para el gate al que pasa el conjunto."""
+        k = self.keeper
+        if k is None:
+            return {}
+        with k.state_lock:
+            return json.loads(json.dumps({x: k.auth.get(x) or {} for x in ("counters", "fails", "sk_counters")},
+                                         default=str))
+
+    def tell_gate(self, pid: int, start: int, why: str) -> None:
+        """N2: al gate al que no le pasa el conjunto, que las cuentas las atiende el relevo (una vez por proceso y
+        motivo)."""
+        from arx.modules import selfprotect
+        if self.told.get((pid, start)) == why:
+            return
+        r = selfprotect.ask_gate({"op": "relay_rejected", "path": self.holds[0].path, "why": why[:160]},
+                                 timeout=2.0)
+        if r and r.get("ok"):
+            self.told[(pid, start)] = why
+
+    def stalled(self, secs: float) -> None:
+        """N3: el bucle principal no avanza. El vigía lo dice (sin esperar al diario), suelta el backend y sus ficheros
+        de cgroup y deja el estado; su entrada en «who» se queda (el conjunto sigue guardando los secretos; el guardián
+        lo dice en crítico). Después el proceso sale."""
+        from arx.i18n import tr
+        text = tr("🔴 {unit}: its main loop did not advance for {s} s; it leaves in order (the kernel lets go of the "
+                  "gate's protection; the secrets stay guarded)", unit=UNIT, s=int(secs))
+        self.state.update(phase="stalled", why=f"stalled {int(secs)} s", at=time.time())
+        with contextlib.suppress(Exception):
+            write_state(self.state)
+        for h in self.holds:
+            with contextlib.suppress(Exception):
+                h.release_backend()
+            with contextlib.suppress(Exception):
+                h.unguard_cgroup()
+        with contextlib.suppress(Exception):
+            os.set_blocking(2, False)
+            os.write(2, (text + "\n").encode("utf-8", "replace"))
+        import threading
+        t = threading.Thread(target=lambda: self._notify(text), daemon=True)
+        t.start()
+        t.join(5.0)
+
+    def _notify(self, text: str) -> None:
+        with contextlib.suppress(Exception):
+            from arx import notify
+            notify.send(text, self.cfg)
 
     def drain(self) -> int:
         """Lo negado desde la última vez, al registro del gate (el guardián lo lee de ahí). Cuántos intentos."""
@@ -486,7 +573,8 @@ class Relay:
         self.drain()
         self.state["phase"] = "handing"      # desde que el gate lo adopta, el conjunto (y lo que guarda) es suyo
         write_state(self.state)
-        r = selfprotect.hand_set(main.path, main.who, pid, extra={"gap": self.gap()})
+        r = selfprotect.hand_set(main.path, main.who, pid, extra={"gap": self.gap(), "auth": self.auth_for_gate(),
+                                                                  "probes": list(self.probes)})
         if not r.get("ok"):
             self.state["phase"] = "holding"
             self.state["why"] = f"handover: {r.get('why') or 'refused'}"
@@ -581,15 +669,17 @@ class Relay:
         if pid and st:
             key = (pid, st[1])
             if now - self.rejected.get(key, -1e9) >= VERIFY_RETRY_S:
-                why = verify_gate(pid, self.expect)
+                why = verify_gate(pid, self.expect, self.pyz_seen)
                 if why is None:
                     if self.handover(pid):
                         return "done"
                     if str(self.state.get("why") or "").startswith("handover: no answer"):
                         return None          # aún no contesta (arranca): otra vez en 1 s
                     self.rejected[key] = now  # lo rechazó (otro conjunto, el contrato…): otra vez en VERIFY_RETRY_S
+                    self.tell_gate(pid, st[1], str(self.state.get("why") or "handover"))
                     return None
                 self.rejected[key] = now
+                self.tell_gate(pid, st[1], why)
                 if self.state.get("why") != why:
                     print(tr("⚠ {unit}: the gate that started ({pid}) was not handed the set: {why}", unit=UNIT,
                              pid=pid, why=why), flush=True)
@@ -600,8 +690,10 @@ class Relay:
         return None
 
 
-def run(paths, pyz_digest: str | None = None) -> int:
-    """`arx gate relay --set <conjunto> [--set …] --pyz-digest <alg:resumen>` (lo lanza el guardián con systemd-run)."""
+def run(paths, pyz_digest: str | None = None, probes: list | None = None) -> int:
+    """`arx gate relay --set <conjunto> [--set …] --pyz-digest <alg:resumen> [--probe-pids …]` (lo lanza el guardián con
+    systemd-run). `probes`: los hijos con que el guardián probó los conjuntos (sus negativas no son intentos: se lo dice
+    al gate al pasarle el conjunto)."""
     from arx import config
     from arx.i18n import tr
     from arx.modules import bpflsm, gate, selfprotect
@@ -615,13 +707,17 @@ def run(paths, pyz_digest: str | None = None) -> int:
     key = bpflsm.who_key(me, bpflsm.ROLE_RELAY, st[1])
     state = {"pid": me, "start": st[1], "set": paths[0], "sets": paths, "since": time.time(), "phase": "loading"}
     write_state(state)
-    policy = selfprotect.StopPolicy(cfg, unit=UNIT)
     term: list[float] = []
     signal.signal(signal.SIGTERM, lambda *_a: term.append(time.monotonic()))
     signal.signal(signal.SIGINT, lambda *_a: term.append(time.monotonic()))
     gate._sd_notify("READY=1")
     relay = Relay(paths, key, state, parse_digest(pyz_digest))
     relay.cfg = cfg
+    relay.probes = list(probes or [])[:32]
+    relay.observe_pyz()
+    # revisión N2: la ventana y los permisos, los de su propio verificador (no se pregunta a sí mismo por el socket ni
+    # al gate al que no ha pasado el conjunto)
+    policy = selfprotect.StopPolicy(cfg, unit=UNIT, ask=relay.ask_local)
     end = time.monotonic() + REGISTER_WAIT_S
     try:
         probe = Hold(paths[0])
@@ -651,11 +747,16 @@ def run(paths, pyz_digest: str | None = None) -> int:
                                 "protection to it, and keeps holding it", why=relay.expect))
     redecide_until = 0.0
     last_decide = 0.0
+    progress = [time.monotonic()]
+    leaving = __import__("threading").Lock()
+    watch = start_watch(relay, progress, leaving)
     try:
         while True:
             now = time.monotonic()
+            progress[0] = now
             if final_shutdown():
-                relay.leave("shutdown")
+                with leaving:
+                    relay.leave("shutdown")
                 return 0
             if term or (now < redecide_until and now - last_decide >= 2.0):
                 fresh = bool(term)
@@ -665,7 +766,8 @@ def run(paths, pyz_digest: str | None = None) -> int:
                 with contextlib.suppress(Exception):
                     why = decide(policy)
                 if why:
-                    relay.leave(why)
+                    with leaving:
+                        relay.leave(why)
                     print(tr("▸ {unit}: leaving ({why}) without handing the set over; the kernel lets go of the gate's "
                              "protection", unit=UNIT, why=why), flush=True)
                     return 0
@@ -693,4 +795,47 @@ def run(paths, pyz_digest: str | None = None) -> int:
             write_state(state)
             time.sleep(POLL_S)
     finally:
+        watch.set()
         relay.close()
+
+
+def start_watch(relay: Relay, progress: list, leaving, poll: float = POLL_S, stall: float = STALL_S,
+                exit_fn=os._exit):
+    """Revisión N3: en un hilo aparte del bucle que comprueba y avisa, el latido, la identidad del .pyz (N4), el final
+    de un apagado (sale en el acto, sin esperar el plazo de systemd) y el vigía: si el bucle principal no da una vuelta
+    en `stall` segundos, lo dice y sale en orden (Relay.stalled). Devuelve el evento que lo para."""
+    import threading
+    stop = threading.Event()
+
+    def loop():
+        while not stop.wait(poll):
+            relay.beat()
+            with contextlib.suppress(Exception):
+                relay.observe_pyz()
+            try:
+                down = final_shutdown()
+            except Exception:  # noqa: BLE001
+                down = False
+            if down:
+                got = leaving.acquire(timeout=2.0)
+                try:
+                    with contextlib.suppress(Exception):
+                        relay.leave("shutdown")
+                finally:
+                    if got:
+                        leaving.release()
+                exit_fn(0)
+                return
+            idle = time.monotonic() - progress[0]
+            if idle > stall:
+                if leaving.acquire(timeout=2.0):
+                    try:
+                        relay.stalled(idle)
+                    finally:
+                        leaving.release()
+                else:
+                    relay.stalled(idle)
+                exit_fn(3)
+                return
+    threading.Thread(target=loop, name="arx-relay-watch", daemon=True).start()
+    return stop

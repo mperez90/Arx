@@ -132,6 +132,9 @@ class Guardian(Permits):
         proc = os.path.join(self.tmp, "proc")
         os.makedirs(os.path.join(proc, "42", "fd"))
         debs = [os.path.join(self.tmp, f"arx_{i}.0_all.deb") for i in range(10)]
+        for i, d in enumerate(debs):
+            with open(d, "wb") as f:
+                f.write(b"paquete %d" % i)
         with open(os.path.join(proc, "42", "cmdline"), "wb") as f:
             f.write(b"\0".join([b"/usr/bin/dpkg", b"--unpack", *[d.encode() for d in debs]]) + b"\0")
         seen = []
@@ -139,7 +142,9 @@ class Guardian(Permits):
         def run(cmd, **kw):
             seen.append(cmd[2])
             return subprocess.CompletedProcess(cmd, 0, stdout="0.0.9.2\n", stderr="")
-        self.assertEqual(len(up.transaction_targets(proc, run=run, strict=True)), 10)
+        # revisión gatepin N4: solo de un gestor de verdad (por el inodo de su ejecutable; aquí, el doble lo da por bueno)
+        with mock.patch.object(up, "_real_manager", lambda *a, **k: True):
+            self.assertEqual(len(up.transaction_targets(proc, run=run, strict=True)), 10)
         self.assertEqual(len(seen), 10)
 
     def test_an_upgrade_goes_through(self):
@@ -165,7 +170,8 @@ class Guardian(Permits):
         def run(cmd, **kw):
             seen.append(cmd)
             return subprocess.CompletedProcess(cmd, 0, stdout="0.0.9.2\n", stderr="")
-        self.assertEqual(up.transaction_targets(proc, run=run), ["0.0.9.2"])
+        with mock.patch.object(up, "_real_manager", lambda *a, **k: True):
+            self.assertEqual(up.transaction_targets(proc, run=run), ["0.0.9.2"])
         self.assertEqual(seen[0][:2], ["dpkg-deb", "-f"])
 
 

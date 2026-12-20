@@ -1699,8 +1699,9 @@ class Keeper:
                               flush=True)
         _drop_unlocked()
         self._load_held()
+        self._record_set()
 
-    def _probe_set(self, req: dict) -> dict:
+    def _probe_set(self, req: dict, relay: bool = False) -> dict:
         """El conjunto que van a pasarle, antes de que lo registren (revisión gatepin, H1/H2): a este gate, sin registrar,
         el núcleo le niega escribir en su «who»; y si hay fichero de secretos, ese conjunto lo lista y abrirlo se niega.
         Un conjunto que da escritura a quien no está registrado no es de Arx (se dice)."""
@@ -1711,6 +1712,14 @@ class Keeper:
             return {"ok": False, "why": "has a set", "contract": RELAY_CONTRACT}
         if req.get("contract") not in RELAY_CONTRACTS:
             return {"ok": False, "why": "contract", "contract": RELAY_CONTRACT}
+        if relay:
+            # revisión gatepin N5: la prueba del núcleo dice que un programa guarda el conjunto, no de quién es. Del
+            # relevo, solo el que anotó el gate anterior de este arranque (nombre e ids); el primero de un arranque,
+            # solo del guardián
+            why = recorded_set_ok(path, self._trusted_record())
+            if why:
+                self._event("self_handover_refused", path=path[:120], why=why)
+                return {"ok": False, "why": why, "contract": RELAY_CONTRACT}
         why = set_not_arx(path, registered=False)
         if why:
             self._event("self_set_not_arx", path=path[:120], why=why)
@@ -1726,6 +1735,68 @@ class Keeper:
         if probed.get("path") != path or time.monotonic() - float(probed.get("at") or 0) > PROBE_VALID_S:
             return "not probed"
         return set_not_arx(path, registered=True)
+
+    def _relay_redirect(self) -> bool:
+        """¿Las cuentas las atiende el relevo? (N2) Mientras el mismo relevo que lo dijo siga y este gate no tenga el
+        conjunto."""
+        rs = getattr(self, "relay_says", None)
+        if not rs:
+            return False
+        if (self.sec is not None and not self.totp_wait) or rs.get("pid") != _relay_main():
+            self.relay_says = None
+            return False
+        return True
+
+    def _record_set(self) -> None:
+        """Revisión gatepin N5: el conjunto de este gate (nombre, ids de sus mapas y arranque), en su estado
+        (gate-auth.json, que solo escribe él; con TPM, sellado). Del relevo, el gate siguiente de este arranque solo
+        acepta este; y los clientes solo le preguntan al relevo registrado en este."""
+        if self.sec is None or not getattr(self.sec, "pinned", False):
+            return
+        try:
+            rec = {"name": os.path.basename(self.sec.path), "ids": set_ids(self.sec.path), "boot": _boot_id()}
+        except OSError:
+            return
+        if rec["boot"] and self.auth.get("set") != rec:
+            self.auth["set"] = rec
+            self._persist_auth(now=True)
+
+    def _trusted_record(self) -> dict | None:
+        """El conjunto anotado por el gate anterior de este arranque, si el estado se pudo comprobar."""
+        if getattr(self, "auth_seal", None) in ("forged", "rolled_back", "key_lost", "unavailable"):
+            return None
+        rec = self.auth.get("set")
+        return rec if isinstance(rec, dict) and rec.get("boot") and rec.get("boot") == _boot_id() else None
+
+    def _merge_auth(self, other) -> None:
+        """Revisión gatepin N6: los contadores de códigos usados y los fallos que llevó el relevo mientras atendía las
+        cuentas, con los de este gate (el mayor de cada uno): un código que se gastó en el relevo no vuelve a valer
+        aquí, ni se borra una espera."""
+        if not isinstance(other, dict):
+            return
+        known = set(self.accts.get("accounts") or {})
+        for k in ("counters", "sk_counters"):
+            mine = self.auth.setdefault(k, {})
+            for n, v in (other.get(k) or {}).items() if isinstance(other.get(k), dict) else ():
+                if isinstance(v, int) and (k == "sk_counters" or n in known):
+                    mine[n] = max(int(mine.get(n, v)), v)
+        fails = self.auth.setdefault("fails", {})
+        for n, box in (other.get("fails") or {}).items() if isinstance(other.get("fails"), dict) else ():
+            if n not in known or not isinstance(box, dict):
+                continue
+            mine = fails.setdefault(n, {})
+            for chan, e in box.items():
+                if not isinstance(e, dict):
+                    continue
+                cur = mine.get(chan) if isinstance(mine.get(chan), dict) else {}
+                merged = dict(cur)
+                for f, v in e.items():
+                    if isinstance(v, (int, float)) and not isinstance(v, bool):
+                        merged[f] = max(v, cur.get(f, v)) if isinstance(cur.get(f, v), (int, float)) else v
+                    elif f not in merged:
+                        merged[f] = v
+                mine[chan] = merged
+        self._persist_auth(now=True)
 
     @staticmethod
     def _handover_path(req: dict) -> str:
@@ -3106,6 +3177,10 @@ class Keeper:
                 if a["sig"] == bpflsm.SECRET_MARK and (a["sender"] == os.getpid()
                                                        or (guard is not None and a["sender"] == guard)):
                     continue        # y el propio gate, al arrancar antes del relevo (espera; no es un intento)
+                if a["sig"] in (bpflsm.SECRET_MARK, bpflsm.MAPW_MARK) and (
+                        a["sender"] == os.getpid() or a["sender"] in getattr(self, "_probe_ok", ())):
+                    continue        # revisión gatepin: las sondas del propio gate (secrets_probe) y las del guardián
+                    #                 antes de irse (probe_outsider), que trae el relevo autenticado: no son intentos
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"]})
@@ -3153,6 +3228,7 @@ class Keeper:
 
     CLIENTS_MAX = 32
     HEAVY_MAX = 3
+    RESERVED = 4   # revisión gatepin N1: huecos aparte para el guardián, el relevo y el propio gate
 
     def clients_max(self) -> int:
         """Cuántos clientes a la vez caben en las tareas que systemd deja a la unidad (verificación O-N1: con
@@ -3168,6 +3244,7 @@ class Keeper:
             return False
         if not hasattr(self, "_slots"):
             self._slots = threading.BoundedSemaphore(self.clients_max())
+            self._reserve = threading.BoundedSemaphore(self.RESERVED)
         t = threading.Thread(target=self._accept, name="arx-gate-protect", daemon=True)
         try:
             t.start()
@@ -3191,19 +3268,39 @@ class Keeper:
         tarda 0,2-0,5 s; nueve órdenes a la vez dejaban sin respuesta a la consulta de estado más de 2 s y a varias
         con «conexión rechazada». scrypt va además con un semáforo de heavy_max() (128 MiB cada uno)."""
         slots = self._slots
+        reserve = getattr(self, "_reserve", None)
         while True:
             try:
                 c, _ = self._server.accept()
             except OSError:
                 return
+            use = slots
             if not slots.acquire(blocking=False):
-                c.close()
-                continue
+                # revisión gatepin N1: con los huecos ocupados (por cualquiera con root, sin pedir nada), el guardián,
+                # el relevo y el propio gate siguen teniendo respuesta: por SO_PEERCRED, en sus huecos aparte
+                if reserve is None or not self._priority_peer(c) or not reserve.acquire(blocking=False):
+                    c.close()
+                    continue
+                use = reserve
             try:
-                threading.Thread(target=self._serve_one, args=(c, slots), name="arx-gate-client", daemon=True).start()
+                threading.Thread(target=self._serve_one, args=(c, use), name="arx-gate-client", daemon=True).start()
             except RuntimeError:          # verificación O-N1: sin tareas libres, esa conexión se cierra y nada más
                 c.close()
-                slots.release()
+                use.release()
+
+    @staticmethod
+    def _priority_peer(c: socket.socket) -> bool:
+        """¿Quien conecta es el propio proceso, el guardián o el relevo (según systemd)? Solo se mira con los huecos
+        llenos."""
+        pid = _peer_pid(c)
+        if pid is None:
+            return False
+        if pid == os.getpid():
+            return True
+        try:
+            return pid in (_main_pid("arx.service"), _relay_main())
+        except Exception:  # noqa: BLE001
+            return False
 
     def _serve_one(self, c: socket.socket, slots) -> None:
         try:
@@ -3268,6 +3365,11 @@ class Keeper:
         if getattr(self, "ops", None) is not None and op not in self.ops:
             c.sendall((json.dumps({"ok": False, "why": "op"}) + "\n").encode())
             return
+        if op in RELAY_OPS and op not in ("status", "secrets_state") and self._relay_redirect():
+            # revisión gatepin N2: el relevo no le pasó el conjunto a este gate (no lo pudo probar): las cuentas las
+            # atiende el relevo, con los secretos que sujeta. El cliente va a él (ask_relaying, comprobándolo antes)
+            c.sendall((json.dumps({"ok": False, "why": "relay", "relay": True}) + "\n").encode())
+            return
         if op in ("authorize", "code") and self.accts.get("accounts"):
             with self.heavy:                      # scrypt, fuera del cerrojo del estado y de pocos en pocos
                 reply = self._authorize(req, pid, code_only=op == "code")
@@ -3310,7 +3412,7 @@ class Keeper:
             # revisión gatepin (H1/H2): antes de que lo registren, el gate comprueba con el núcleo que el conjunto es de
             # Arx: a él, sin registrar, le niega escribir en su «who», y guarda el fichero de los secretos
             with self.state_lock:
-                return self._probe_set(req)
+                return self._probe_set(req, relay=not is_service(pid))
         elif op == "secrets_handover" and (is_service(pid) or relay_sender(pid, str(req.get("path") or ""))):
             # verificación de 0c8abc4, punto 2: el guardián registró a este gate en el conjunto fijado de antes. 0.1.2
             # (gatepin): o el relevo de una actualización, registrado en ese conjunto, que trae lo negado en el hueco
@@ -3323,6 +3425,8 @@ class Keeper:
                                 why="has a set")
                     return {"ok": False, "why": "has a set", "contract": RELAY_CONTRACT}
                 why = self._handover_proof(req)
+                if not why and relay:
+                    why = recorded_set_ok(self._handover_path(req), self._trusted_record())   # N5, otra vez
                 if why:
                     self._event("self_handover_refused", peer=pid, path=str(req.get("path") or "")[:120], why=why)
                     return {"ok": False, "why": why, "contract": RELAY_CONTRACT}
@@ -3334,8 +3438,17 @@ class Keeper:
                     pass
                 if relay and self.sec is not None and self.sec.path == self._handover_path(req):
                     self._relay_gap(req.get("gap"))
+                    self._merge_auth(req.get("auth"))    # N6
+                    self.relay_says = None
+                    self._probe_ok = {int(x) for x in (req.get("probes") or [])[:32]
+                                      if isinstance(x, int) and not isinstance(x, bool) and x > 0}
                 return {"ok": self.sec is not None and not self.totp_wait, "state": self.sec_state,
                         "contract": RELAY_CONTRACT}
+        elif op == "relay_rejected" and relay_sender(pid, str(req.get("path") or "")):
+            # revisión gatepin N2: el relevo de una actualización no le pasa el conjunto a este gate; lo sabe y deja las
+            # cuentas al relevo hasta que se lo pase o el relevo se vaya
+            self.relay_says = {"pid": pid, "why": str(req.get("why") or "")[:160]}
+            reply = {"ok": True}
         elif op == "distrust" and is_service(pid):
             reply = self._distrust(req)
         elif op == "reopen" and has_accounts:
@@ -3397,7 +3510,7 @@ class Keeper:
                     reply = {"ok": False, "why": "unknown" if down is None else "not_shutting_down"}
         else:
             reply = {"ok": True, "loaded": self.sg is not None, "why": self.why, "shutdown": self.shutdown,
-                     "stuck": self._still_stuck(),
+                     "stuck": self._still_stuck(), "relay": self._relay_redirect(),
                      "dnsearly": bool(getattr(self, "dns_watch", False)),
                      "unlocked_until": self.unlocked_until if self.unlocked_until > time.time() else 0,
                      "last_window": self.last_window, "word": word_print(self.word),
@@ -3550,6 +3663,8 @@ class Keeper:
                 if unverifiable and k == "sk_counters":
                     continue   # R6: un estado que no se puede comprobar no aporta contadores (los pone quien lo trae)
                 self.auth[k] = {n: x for n, x in v.items() if k == "sk_counters" or n in known}
+        if not unverifiable and isinstance(d.get("set"), dict):
+            self.auth["set"] = d["set"]   # revisión gatepin N5: el conjunto del gate anterior de este arranque
         pr = d.get("prudent") if not unverifiable else None
         if isinstance(pr, dict) and float(pr.get("until") or 0) > time.time():
             self.auth["prudent"] = {"until": float(pr["until"]), "why": str(pr.get("why") or "")[:20]}
@@ -3617,6 +3732,8 @@ class Keeper:
             v = d.get("sk_counters")
             if isinstance(v, dict):
                 self.auth.setdefault("sk_counters", {}).update(v)
+            if isinstance(d.get("set"), dict) and not isinstance(self.auth.get("set"), dict):
+                self.auth["set"] = d["set"]   # N5: comprobado ahora
             if (self.auth.get("prudent") or {}).get("why") == "unavailable":
                 self.auth.pop("prudent", None)
         if getattr(self, "_auth_nv", None) is None:
@@ -3670,7 +3787,8 @@ class Keeper:
             with self.state_lock if hasattr(self, "state_lock") else _nolock():
                 d = {"governs": bool(self.accts.get("accounts")), "dnsearly": bool(getattr(self, "dns_watch", False)),
                      **{k: self.auth.get(k) or {} for k in ("counters", "fails", "sk_counters")},
-                     **({"prudent": self.auth["prudent"]} if self.auth.get("prudent") else {})}
+                     **({"prudent": self.auth["prudent"]} if self.auth.get("prudent") else {}),
+                     **({"set": self.auth["set"]} if isinstance(self.auth.get("set"), dict) else {})}
             d = tpmseal.state_seal(GATE_SEAL, d, nv=getattr(self, "_auth_nv", None))
             path = config.state_dir() / accounts.GATE_STATE
             config.write_json(path, d, despite_rest=now)
@@ -4579,15 +4697,70 @@ def _relay_main() -> int | None:
     return pid if argv and "relay" in argv else None
 
 
+def gate_absent() -> bool:
+    """¿No hay proceso del gate? (revisión gatepin, N1): solo entonces se pregunta al relevo. Que el gate «no conteste»
+    no basta (sus huecos los puede ocupar cualquiera con root). Si systemd no contesta, no se sabe: cuenta como que hay
+    gate (no se pregunta al relevo)."""
+    sh = _systemd_show("arx-gate.service", ("MainPID", "ActiveState"))
+    if not sh or not sh.get("ActiveState"):
+        return False
+    try:
+        pid = int(sh.get("MainPID") or 0)
+    except ValueError:
+        return False
+    return not (pid > 0 and _arx_argv(pid) is not None)
+
+
+def gate_record() -> dict | None:
+    """El conjunto que el gate de ESTE arranque dejó anotado en su estado (gate-auth.json, que solo escribe él; con TPM,
+    sellado): {"name", "ids", "boot"}. None si no hay o es de otro arranque."""
+    from arx import accounts
+    d = config.read_json(config.state_dir() / accounts.GATE_STATE, {})
+    rec = d.get("set") if isinstance(d, dict) else None
+    if not isinstance(rec, dict) or not rec.get("boot") or rec.get("boot") != _boot_id():
+        return None
+    return rec
+
+
+def recorded_set_ok(path: str, rec: dict | None) -> str | None:
+    """¿`path` es el conjunto anotado? El mismo nombre y los mismos ids de sus mapas (únicos en un arranque: un conjunto
+    hecho después, aunque sea con el código de Arx, tiene otros). None si lo es; si no, por qué."""
+    if not rec:
+        return "no record of this boot"
+    if os.path.basename(path) != rec.get("name"):
+        return "not the recorded set"
+    try:
+        ids = set_ids(path)
+    except OSError:
+        return "not the recorded set"
+    return None if ids == rec.get("ids") else "not the recorded set"
+
+
+def relay_trusted(pid) -> bool:
+    """N1 (revisión gatepin): antes de mandarle nada al relevo, el cliente lo comprueba como el gate (relay_sender: el
+    proceso principal de su unidad según systemd, con el programa de Arx y registrado como relevo en «who») y en el
+    conjunto auténtico: el que anotó el gate de este arranque, con los mismos ids (únicos en un arranque). Sin pedirle
+    nada al núcleo que se niegue (eso contaría como un intento contra los secretos)."""
+    if pid is None or pid != _relay_main():
+        return False
+    from arx.modules import bpflsm
+    rec = gate_record()
+    path = os.path.join(bpflsm.pin_root(), str((rec or {}).get("name") or ""))
+    if recorded_set_ok(path, rec):
+        return False
+    return relay_sender(pid, path)
+
+
 def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = 8192) -> dict | None:
     """Pregunta al gate; None si no contesta, o si quien contesta no es el gate (un socket plantado). Con
-    path=RELAY_SOCK, al relevo de una actualización (su proceso principal según systemd)."""
+    path=RELAY_SOCK, al relevo de una actualización, comprobado (relay_trusted) antes de mandarle nada."""
     try:
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(timeout)
             s.connect(path)
             peer = _peer_pid(s)
-            if peer is None or peer != (_relay_main() if path == RELAY_SOCK else _main_pid("arx-gate.service")):
+            if peer is None or not (relay_trusted(peer) if path == RELAY_SOCK else
+                                    peer == _main_pid("arx-gate.service")):
                 return None
             s.sendall((json.dumps(req) + "\n").encode())
             data = b""
@@ -4602,13 +4775,20 @@ def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = 819
 
 
 def ask_relaying(req: dict, timeout: float | None = None) -> dict | None:
-    """Lo que piden las cuentas (RELAY_OPS): al gate y, si no contesta y el relevo de una actualización sujeta el
-    conjunto, a él (revisión gatepin, M5: sin gate comprobado, una cuenta sigue pudiendo abrir la ventana o dar el
-    permiso de retirada)."""
-    got = ask_gate(req) if timeout is None else ask_gate(req, timeout=timeout)
-    if got is None and req.get("op") in RELAY_OPS and os.path.exists(RELAY_SOCK):
-        got = ask_gate(req, path=RELAY_SOCK) if timeout is None else ask_gate(req, timeout=timeout, path=RELAY_SOCK)
-    return got
+    """Lo que piden las cuentas (RELAY_OPS): al gate; al relevo de una actualización solo si no hay proceso del gate
+    (gate_absent) o si el gate dice que lo atiende el relevo (revisión gatepin N2: el relevo no le pasó el conjunto). El
+    relevo, comprobado antes de mandarle nada (relay_trusted). Un gate que «no contesta» no manda a nadie al relevo
+    (N1)."""
+    kw = {} if timeout is None else {"timeout": timeout}
+    got = ask_gate(req, **kw)
+    if req.get("op") not in RELAY_OPS or not os.path.exists(RELAY_SOCK):
+        return got
+    if got is not None and not got.get("relay"):
+        return got
+    if got is None and not gate_absent():
+        return None
+    r = ask_gate(req, path=RELAY_SOCK, **kw)
+    return r if r is not None else got
 
 
 def adopt_accounts(word: str | None, cfg: dict | None = None) -> str | None:
@@ -4969,13 +5149,16 @@ class StopPolicy:
 
     def __init__(self, cfg: dict | None, record=None, shutdown=None, live_settings: bool = False,
                  unit: str | None = None, on_leave=None, exit_budget: float = EXIT_BUDGET_S,
-                 stop_deadline: float | None = None):
+                 stop_deadline: float | None = None, ask=None):
         """`shutdown`: cómo saber si hay un apagado en curso (True, False o None si no se pudo saber; por defecto, los
         trabajos de systemd). `live_settings`: la protección puesta DESPUÉS de arrancar también cuenta (quitarla en el
         disco no la quita: solo la ventana de una cuenta). `unit`: la unidad de systemd del proceso (por defecto, la de
         su cgroup). `on_leave(why)`: lo que el proceso quiere hacer justo antes de salir. `exit_budget`: lo más que
         tarda la salida (por debajo del TimeoutStopSec de su unidad). `stop_deadline`: lo más que pasa desde el SIGTERM
-        hasta que el proceso ya no está (decidir incluido): la salida se acorta a lo que quede."""
+        hasta que el proceso ya no está (decidir incluido): la salida se acorta a lo que quede. `ask`: a quién se pregunta
+        la ventana y los permisos (por defecto, al gate y solo a él: revisión gatepin N1, el guardián se fía del gate que
+        ha seguido; el relevo, a su propio verificador)."""
+        self.ask = ask
         self.cfg = cfg or {}
         self.shutdown = shutdown
         self.live_settings = live_settings
@@ -5023,7 +5206,7 @@ class StopPolicy:
             if self.why_refused is None:
                 return "package"
             # sin permiso: solo la ventana de una cuenta (arx protect unlock), que ya deja parar Arx, la deja pasar
-        st = ask_relaying({"op": "status"})
+        st = self._ask()({"op": "status"})
         if st and st.get("unlocked_until") and float(st["unlocked_until"]) > time.time():
             if st.get("accounts"):
                 # revisión 0.1.2 (S3): la ventana vale si la abrió el gate que el guardián ha seguido, no si coincide
@@ -5033,6 +5216,9 @@ class StopPolicy:
             elif st.get("word") and st.get("word") in {w for w in self._words() if w}:
                 return "unlocked"   # antes: `None in {None}` daba por buena cualquier ventana de un gate con cuentas
         return None
+
+    def _ask(self):
+        return self.ask or ask_gate
 
     def _package_without_permit(self) -> str | None:
         """Por qué no se deja parar para esta transacción (una versión menor, o quitar Arx, sin permiso), o None.
@@ -5044,21 +5230,25 @@ class StopPolicy:
             from arx.modules import upgrade_permit as up
             targets = up.transaction_packages(strict=True)
             if not targets:
-                ok, why = up.check("remove")
+                ok, why = up.check("remove", ask=self._ask())
                 if not ok:
                     return why
             for path, v in targets:
                 if up.is_downgrade(v):
-                    ok, why = up.check("downgrade", v)
+                    ok, why = up.check("downgrade", v, ask=self._ask())
                 else:
                     # 0.1.2 · lim-confianza (L3-5): una versión mayor solo aparta al guardián si es un paquete que
-                    # firmó el mantenedor (relsig); un paquete fabricado con una versión alta ya no basta
-                    ok, why = up.check("upgrade", v, path=path)
+                    # firmó el mantenedor (relsig); un paquete fabricado con una versión alta ya no basta. Revisión
+                    # gatepin N4: `path` es la copia de una sola lectura del paquete (la misma de la que sale el
+                    # resumen del programa que el relevo espera)
+                    ok, why = up.check("upgrade", v, path=path, ask=self._ask())
                 if not ok:
                     return why
         except Exception as e:  # noqa: BLE001
             return tr("could not read the Arx package being installed ({name}): open the window first  arx protect "
                       "unlock", name=type(e).__name__)
+        # N4: lo que se aceptó, tal cual (las copias de una sola lectura): de ahí sale el resumen que espera el relevo
+        _ACCEPTED.update(paths=[p for p, _v in targets if p], at=time.monotonic())
         return None
 
     def _words(self) -> set:
@@ -6632,25 +6822,32 @@ def _ar_member(path: str, prefix: str, limit: int = 512 * 1024 * 1024) -> tuple[
             f.seek(size + (size & 1), os.SEEK_CUR)
 
 
+_ACCEPTED: dict = {"paths": [], "at": float("-inf")}
+ACCEPTED_FRESH_S = 600.0
+
+
 def accepted_pyz_digest() -> tuple[str, str] | str:
     """Revisión gatepin (M3): (algoritmo, resumen) del arx.pyz que trae el paquete que el guardián aceptó para
     apartarse (el de esta transacción, el mismo que comprobó StopPolicy: up.check, con su firma si la hay), sacado del
-    propio paquete; o por qué no se sabe. El relevo compara con él el .pyz instalado (calculado por él mismo)."""
+    propio paquete; o por qué no se sabe. El relevo compara con él el .pyz instalado (calculado por él mismo).
+    Revisión N4: de la MISMA copia (una sola lectura) cuya firma se comprobó, no de una segunda lectura por ruta; con dos
+    paquetes de Arx distintos en la transacción, no se sabe cuál (sin prueba: el relevo sujeta)."""
     import hashlib
     import io
     import tarfile
 
     from arx.modules import service
     from arx.modules import upgrade_permit as up
+    if time.monotonic() - _ACCEPTED["at"] > ACCEPTED_FRESH_S:
+        return "the package that was accepted is not known"
+    snaps = [up.snap_of(p) for p in _ACCEPTED["paths"]]
+    if not snaps or any(x is None for x in snaps):
+        return "the package that was accepted is not known"
+    if len({x.sha256 for x in snaps}) > 1:
+        return "more than one Arx package in the transaction"
+    path, kind = snaps[0].path, snaps[0].kind
     try:
-        paths = [p for p, _v in up.transaction_packages(strict=True) if p]
-    except Exception as e:  # noqa: BLE001
-        return f"transaction: {type(e).__name__}"
-    if not paths:
-        return "the package file is not known"
-    path = paths[0]
-    try:
-        if path.endswith(".rpm"):
+        if kind == "rpm":
             from arx.modules import rpmdb
             h = rpmdb.rpm_file_header(path)
             for f in h.files():
@@ -6707,7 +6904,8 @@ def _start_relay(relay: dict) -> str | None:
                         "-p", "DefaultDependencies=no", "-p", "After=local-fs.target sysinit.target",
                         "-p", "CPUWeight=10000", "-p", "Nice=-10",
                         "--description=Arx gate relay (package update)", "--",
-                        *shlex.split(cmd), "gate", "relay", *sets, "--pyz-digest", spec],
+                        *shlex.split(cmd), "gate", "relay", *sets, "--pyz-digest", spec,
+                        *(["--probe-pids", ",".join(str(x) for x in _probe_pids)] if _probe_pids else [])],
                        capture_output=True, text=True, timeout=gaterelay.CREATE_TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired) as e:
         return f"systemd-run: {type(e).__name__}"
@@ -6843,8 +7041,10 @@ def set_not_arx(path: str, registered: bool) -> str | None:
     return None
 
 
+_probe_pids: list[int] = []
 _PROBE_CHILD = (
-    "import ctypes,struct,sys\n"
+    "import ctypes,os,struct,sys\n"
+    "print(os.getpid(),flush=True)\n"
     "nr,path=int(sys.argv[1]),sys.argv[2].encode()\n"
     "libc=ctypes.CDLL(None,use_errno=True);libc.syscall.restype=ctypes.c_long\n"
     "p=ctypes.create_string_buffer(path)\n"
@@ -6875,8 +7075,13 @@ def probe_outsider(path: str) -> str | None:
         why = "bpf"
     else:
         try:
-            rc = runcmd.run([sys.executable, "-I", "-S", "-c", _PROBE_CHILD, str(nr), os.path.join(path, "who")],
-                            capture_output=True, timeout=10).returncode
+            r = runcmd.run([sys.executable, "-I", "-S", "-c", _PROBE_CHILD, str(nr), os.path.join(path, "who")],
+                           capture_output=True, timeout=10)
+            rc = r.returncode
+            out = r.stdout if isinstance(r.stdout, (bytes, str)) else b""
+            child = (out.encode() if isinstance(out, str) else out).split()[:1]
+            if child and child[0].isdigit():
+                _probe_pids[:] = (_probe_pids + [int(child[0])])[-32:]   # el relevo se los pasa al gate
         except (OSError, subprocess.TimeoutExpired):
             rc = None
         if rc == 0:
@@ -6996,6 +7201,8 @@ def relay_findings() -> list[dict]:
     s = gaterelay.read_state()
     phase, since = s.get("phase"), int(float(s.get("since") or s.get("at") or 0))
     for path, pid in dead_relays():
+        if phase == "stalled" and pid == s.get("pid"):
+            continue   # lo dice abajo, con su motivo
         out.append({"sev": "crit", "kind": "self_tamper",
                     "detail": tr("Arx's relay ({pid}) is gone while it still held {set}: the protection of the update "
                                  "was not handed to the new gate", pid=pid, set=os.path.basename(path)),
@@ -7016,6 +7223,15 @@ def relay_findings() -> list[dict]:
                     "why": tr("the relay keeps Arx's protection while the package changes; look at:  journalctl -u "
                               "arx -u arx-gate-relay"),
                     "fp_key": f"self_tamper|relay_failed|{since}"})
+    elif phase == "stalled":
+        out.append({"sev": "crit", "kind": "self_tamper",
+                    "detail": tr("Arx's relay stopped advancing during an update ({why}) and left in order: the kernel "
+                                 "let go of the gate's protection; the secrets of the codes stay guarded",
+                                 why=s.get("why") or "?"),
+                    "why": tr("until the server restarts, the codes of the accounts cannot be checked: restart the "
+                              "server (keeps every code), or each account makes its code again with its 12 words:  "
+                              "sudo arx account recover <name>. Look at:  journalctl -u arx-gate-relay"),
+                    "fp_key": f"self_tamper|relay_stalled|{since}"})
     elif phase == "left" and s.get("why") not in ("remove",):
         out.append({"sev": "high", "kind": "self_tamper",
                     "detail": tr("Arx's relay left during an update without handing the protection over to the new "
@@ -7043,7 +7259,7 @@ def relay_findings() -> list[dict]:
                         "detail": tr("Arx's relay does not hand the protection to the gate that started after the "
                                      "update: {why}", why=s.get("why") or "?"),
                         "why": tr("the relay keeps holding it. An account can open the window or give the permit to "
-                                  "remove Arx (they reach the relay while the gate does not answer)"),
+                                  "remove Arx: the relay answers them (the gate it did not accept sends them there)"),
                         "fp_key": f"self_tamper|relay_proof|{since}"})
         if s.get("late"):
             out.append({"sev": "crit", "kind": "self_tamper",

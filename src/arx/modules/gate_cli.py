@@ -57,6 +57,7 @@ def register(sub) -> None:
     pr = s.add_parser("relay", help=tr("keeps the gate's protection during a package update (the guardian runs it)"))
     pr.add_argument("--set", dest="relay_set", action="append", required=True)
     pr.add_argument("--pyz-digest", dest="relay_digest", default=None)
+    pr.add_argument("--probe-pids", dest="relay_probes", default="")
 
 
 def _word(cfg: dict, perm: str = "configure", action: str = "gate") -> bool:
@@ -125,7 +126,8 @@ def run(args: argparse.Namespace) -> int:
         return gate.run_service()
     if cmd == "relay":
         from arx.modules import gaterelay
-        return gaterelay.run(args.relay_set, args.relay_digest)
+        return gaterelay.run(args.relay_set, args.relay_digest,
+                             [int(x) for x in str(args.relay_probes or "").split(",") if x.strip().isdigit()][:32])
     cfg = config.load_config() or {}
     s = gate.settings(cfg)
     if cmd == "on":

@@ -1,7 +1,8 @@
 #!/bin/bash
 # Dentro de la VM, como root (lo llama lab/gatepin-lab.sh): gatepin con paquetes de verdad.
 #   run.sh OLD.deb NEW.deb ETIQUETA FINAL     FINAL = remove (desinstalar con permiso) | off (arx protect off) |
-#                                             hold (el gate nuevo no arranca: el relevo se queda; ver gatepin-lab.sh)
+#                                             hold (el gate nuevo no arranca: el relevo se queda; ver gatepin-lab.sh) |
+#                                             stall (el bucle del relevo se cuelga: su vigía lo saca; build del lab)
 # 1. OLD instalado desde cero: cuenta del lab, guardia --enforce, gate en prevent con backend bpf-lsm, autoprotección;
 #    un servicio de prueba (imp-svc) intenta ejecutar desde /dev/shm.
 # 2. dpkg -i NEW: el gate nuevo fija su backend en el conjunto de la autoprotección.
@@ -32,7 +33,8 @@ clean_slate() {
     rm -rf /etc/arx /var/lib/arx /etc/ld.so.preload /etc/systemd/system/arx*.service /etc/systemd/system/arx*.timer \
         /etc/systemd/system/arx-maintenance.slice /etc/systemd/system/*.service.d/9[01]-arx-*.conf \
         /etc/systemd/system/arx.service.d /run/arx /usr/lib/arx /run/systemd/system/arx-gate.service \
-        /etc/systemd/system/arx-gate.service.d/zz-lab-broken.conf
+        /etc/systemd/system/arx-gate.service.d/zz-lab-broken.conf \
+        /etc/systemd/system/arx-gate.service.d/zz-lab-foreign.conf /run/arxlab-relay-stall
     nft delete table inet arx 2>/dev/null; systemctl daemon-reload; systemctl reset-failed >/dev/null 2>&1
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1
     rm -rf /usr/lib/arx
@@ -248,6 +250,70 @@ check "H2: al fabricado no se le dejó relevo y queda dicho" bash -c \
     "grep -q 'arx-sec-1' /run/arx/gate-sets-not-arx.json 2>/dev/null"
 python3 "$DIR/fakeset.py" "$LIB" remove
 
+# revisión gatepin N1: un relevo falso de root (una unidad con el nombre del relevo y un socket donde lo buscan, con
+# argumentos que parecen Arx) y los huecos del gate ocupados por conexiones que no piden nada. Ni la cuenta ni el
+# guardián le creen; el guardián sigue teniendo respuesta del gate (sus huecos aparte)
+mkdir -p /tmp/z; cp "$DIR/fake_relay.py" /tmp/z/arx.py; rm -f /tmp/gp-fake-relay.log
+systemctl reset-failed arx-gate-relay >/dev/null 2>&1
+systemd-run --quiet --unit=arx-gate-relay --collect python3 /tmp/z/arx.py relay /run/arx/gate-relay.sock \
+    /tmp/gp-fake-relay.log
+downs0=$(grep -c 'gate_down' /var/lib/arx/incidents.jsonl 2>/dev/null)
+python3 "$DIR/hog.py" /run/arx/gate.sock 48 100 & HOG=$!
+sleep 5
+GP=$(systemctl show -p MainPID --value arx)
+acct protect unlock; RC1=$?
+systemctl kill -s TERM arx >/dev/null 2>&1; sleep 5
+check "N1: con los huecos del gate ocupados, la cuenta no se va al relevo falso (rc=$RC1; al falso le llegó: $(wc -l < /tmp/gp-fake-relay.log 2>/dev/null || echo 0))" \
+    bash -c '! grep -q -E "authorize|auth_begin|\"key\"" /tmp/gp-fake-relay.log 2>/dev/null'
+check "N1: y el guardián no se deja parar por la ventana del falso (sigue el $GP)" \
+    bash -c "systemctl is-active -q arx && [ \"\$(systemctl show -p MainPID --value arx)\" = '$GP' ]"
+check "N1: ni hay permiso de retirada por el falso" bash -c '! arx authorize-upgrade --check remove >/dev/null 2>&1'
+wait $HOG
+downs1=$(grep -c 'gate_down' /var/lib/arx/incidents.jsonl 2>/dev/null)
+check "N1: con los huecos ocupados 100 s, el guardián siguió teniendo respuesta del gate (gate_down: ${downs0:-0} → ${downs1:-0})" \
+    [ "${downs1:-0}" = "${downs0:-0}" ]
+acct protect unlock
+systemctl stop arx-gate; sleep 3
+acct protect unlock; RC2=$?
+check "N1: sin proceso del gate, la cuenta tampoco se va al relevo falso (rc=$RC2)" \
+    bash -c '! grep -q -E "authorize|auth_begin|\"key\"" /tmp/gp-fake-relay.log 2>/dev/null'
+systemctl kill -s KILL arx-gate-relay >/dev/null 2>&1; sleep 1; systemctl reset-failed arx-gate-relay >/dev/null 2>&1
+rm -f /run/arx/gate-relay.sock
+systemctl start arx-gate
+for _ in $(seq 60); do systemctl is-active -q arx-gate && [ "$(pins)" -ge 1 ] && break; sleep 1; done
+sleep 20
+
+# revisión gatepin N2: el gate nuevo arranca pero el relevo no lo acepta (su unidad lleva un drop-in ajeno). El gate
+# rechazado lo sabe y manda las cuentas al relevo; la cuenta abre la ventana ahí. Sin lo ajeno, el relevo se lo pasa
+# (con los contadores de códigos: N6) y el gate vuelve a atender
+gate_relay() { python3 -c "import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz')
+from arx.modules import selfprotect as s
+r = s.ask_gate({'op': 'status'})
+print('none' if r is None else 'relay' if r.get('relay') else 'gate')" 2>/dev/null; }
+arx protect lock >/dev/null 2>&1; sleep 3
+SET0=$(ls -d /sys/fs/bpf/arx-sec-* 2>/dev/null | head -1)
+printf '[Service]\nEnvironment=ARXLAB_N2=1\n' > /etc/systemd/system/arx-gate.service.d/zz-lab-foreign.conf 2>/dev/null || {
+    mkdir -p /etc/systemd/system/arx-gate.service.d
+    printf '[Service]\nEnvironment=ARXLAB_N2=1\n' > /etc/systemd/system/arx-gate.service.d/zz-lab-foreign.conf; }
+systemctl daemon-reload
+GATE0=$(gpid); T2=$(date '+%Y-%m-%d %H:%M:%S')
+DEBIAN_FRONTEND=noninteractive timeout 400 dpkg -i "$NEW" >/tmp/gp-n2.log 2>&1; RC=$?
+for _ in $(seq 60); do
+    systemctl is-active -q arx-gate && [ "$(gpid)" != "$GATE0" ] && [ "$(gate_relay)" = relay ] && break; sleep 2
+done
+relaywhy=$(python3 -c "import json; s = json.load(open('/run/arx/gate-relay.json')); print(s.get('phase'), s.get('why'))" 2>/dev/null)
+check "N2: reinstalar (rc=$RC) con lo ajeno en la unidad del gate: el relevo no se lo pasa y sujeta ($relaywhy)" \
+    bash -c "echo '$relaywhy' | grep -q '^holding foreign'"
+check "N2: el gate rechazado lo sabe: manda las cuentas al relevo" [ "$(gate_relay)" = relay ]
+check "N2: con el gate en marcha, la cuenta abre la ventana en el relevo" acct protect unlock
+check "N2: y queda apuntado" bash -c "grep -q 'self_unlock' /var/lib/arx/gate_events.jsonl"
+rm -f /etc/systemd/system/arx-gate.service.d/zz-lab-foreign.conf; systemctl daemon-reload
+for _ in $(seq 60); do [ "$(gate_relay)" = gate ] && [ -e "$SET0/g_link" ] && ! systemctl is-active -q arx-gate-relay && break; sleep 2; done
+check "N2: sin lo ajeno, el relevo se lo pasa ($SET0) y el gate vuelve a atender las cuentas ($(gate_relay))" \
+    bash -c "[ \"\$(systemctl is-active arx-gate-relay 2>/dev/null)\" != active ] && [ -e '$SET0/g_link' ]"
+check "N2: y el gate contesta él" [ "$(gate_relay)" = gate ]
+check "N2: la cuenta sigue comprobando su código con el gate" acct protect unlock
+
 # revisión Z2: arranque en frío (ventana de la cuenta; gate y guardián fuera, conjunto descartado): mientras nacen el
 # conjunto, el backend y lo demás, nadie de fuera consigue un mapa del gate por su id para escribir
 systemctl stop arx-gate arx >/dev/null 2>&1; sleep 2
@@ -293,6 +359,38 @@ if [ "$FINAL" = hold ]; then
     late() { grep -q -E 'relay_late|did not come back after|no volvió tras' /var/lib/arx/incidents.jsonl 2>/dev/null; }
     for _ in $(seq 24); do late && break; sleep 5; done
     check "M5: y el guardián lo dice en crítico" late
+    echo "RESULTADO $TAG: $OK bien, $BAD mal"
+    [ "$BAD" = 0 ]
+    exit $?
+elif [ "$FINAL" = stall ]; then
+    # revisión gatepin N3 (build del lab: el bucle del relevo se cuelga si existe /run/arxlab-relay-stall): el vigía
+    # del relevo lo saca en orden; el núcleo suelta el backend, los secretos siguen guardados y el guardián lo dice
+    arx protect lock >/dev/null 2>&1; sleep 3
+    mkdir -p /etc/systemd/system/arx-gate.service.d
+    printf '[Service]\nExecStart=\nExecStart=/bin/false\nRestart=no\n' > /etc/systemd/system/arx-gate.service.d/zz-lab-broken.conf
+    systemctl daemon-reload
+    DEBIAN_FRONTEND=noninteractive timeout 400 dpkg -i "$NEW" >/tmp/gp-n3.log 2>&1; RC=$?
+    sleep 20
+    phase() { python3 -c "import json; print(json.load(open('/run/arx/gate-relay.json')).get('phase'))" 2>/dev/null; }
+    check "N3: reinstalar (rc=$RC) sin gate nuevo: el relevo sujeta ($(phase))" [ "$(phase)" = holding ]
+    check "N3: y el núcleo niega" denied
+    RS=$(python3 -c "import json; s = json.load(open('/run/arx/gate-relay.json')); print(s['set'], s['pid'], s['start'])")
+    touch /run/arxlab-relay-stall; T3=$(date +%s)
+    for _ in $(seq 100); do [ "$(phase)" = stalled ] && break; sleep 2; done
+    check "N3: con su bucle colgado, el vigía lo saca en orden ($(phase), a los $(( $(date +%s) - T3 )) s)" [ "$(phase)" = stalled ]
+    sleep 3
+    check "N3: el relevo se fue ($(systemctl is-active arx-gate-relay 2>/dev/null))" bash -c '! systemctl is-active -q arx-gate-relay'
+    check "N3: el núcleo soltó el backend al momento" runs
+    check "N3: los secretos siguen guardados (el conjunto sigue con su relevo en «who»)" python3 -c "import os, sys
+sys.path.insert(0, '/var/tmp/gp/arx-lib/arx.pyz')
+from arx.modules import bpflsm as b
+path, pid, start = '$RS'.split()
+fd = b.obj_get(os.path.join(path, 'who'), b.BPF_F_RDONLY)
+b._elem(b.BPF_MAP_LOOKUP_ELEM, fd, b.who_key(int(pid), b.ROLE_RELAY, int(start)), bytes(4))"
+    stalled() { grep -q -E 'relay_stalled' /var/lib/arx/incidents.jsonl 2>/dev/null; }
+    for _ in $(seq 40); do stalled && break; sleep 5; done
+    check "N3: y el guardián lo dice en crítico" stalled
+    rm -f /run/arxlab-relay-stall /etc/systemd/system/arx-gate.service.d/zz-lab-broken.conf; systemctl daemon-reload
     echo "RESULTADO $TAG: $OK bien, $BAD mal"
     [ "$BAD" = 0 ]
     exit $?

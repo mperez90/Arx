@@ -576,21 +576,56 @@ class AcceptedPyzDigest(unittest.TestCase):
         with open(path, "wb") as f:
             f.write(out)
 
+    def accept(self, *paths):
+        """Lo que deja StopPolicy al aceptar la transacción: las copias de una sola lectura."""
+        from arx.modules import upgrade_permit
+        snaps = [upgrade_permit.snapshot(p) for p in paths]
+        return mock.patch.dict(selfprotect._ACCEPTED, {"paths": [x.path for x in snaps],
+                                                       "at": __import__("time").monotonic()})
+
     def test_from_the_package_of_the_transaction(self):
         import hashlib
         import tempfile
-        from arx.modules import upgrade_permit
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "arx.deb")
             self.deb(path)
-            with mock.patch.object(upgrade_permit, "transaction_packages", lambda strict=False: [(path, "9.9")]):
+            with self.accept(path):
                 got = selfprotect.accepted_pyz_digest()
         self.assertEqual(got, ("sha256", hashlib.sha256(b"PK-programa").hexdigest()))
 
-    def test_without_a_package_file_it_says_why(self):
-        from arx.modules import upgrade_permit
-        with mock.patch.object(upgrade_permit, "transaction_packages", lambda strict=False: [(None, "9.9")]):
-            self.assertEqual(selfprotect.accepted_pyz_digest(), "the package file is not known")
+    def test_without_an_accepted_package_it_says_why(self):
+        with mock.patch.dict(selfprotect._ACCEPTED, {"paths": [], "at": float("-inf")}):
+            self.assertEqual(selfprotect.accepted_pyz_digest(), "the package that was accepted is not known")
+
+    def test_n4_the_package_changed_after_it_was_checked_does_not_count(self):
+        """N4: el resumen sale de los bytes que se leyeron (y cuya firma se comprobó), no de otra lectura por ruta."""
+        import hashlib
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path, other = os.path.join(d, "arx_0.1.2_all.deb"), os.path.join(d, "otro.deb")
+            self.deb(path, b"el programa que firmo el mantenedor")
+            self.deb(other, b"otro programa")
+            with self.accept(path):
+                os.replace(other, path)                 # cambiado después de la comprobación
+                got = selfprotect.accepted_pyz_digest()
+        self.assertEqual(got, ("sha256", hashlib.sha256(b"el programa que firmo el mantenedor").hexdigest()))
+
+    def test_n4_two_arx_packages_in_the_transaction_give_no_proof(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            a, b = os.path.join(d, "a_arx.deb"), os.path.join(d, "b_arx.deb")
+            self.deb(a, b"uno")
+            self.deb(b, b"dos")
+            with self.accept(a, b):
+                self.assertEqual(selfprotect.accepted_pyz_digest(), "more than one Arx package in the transaction")
+
+    def test_n4_stale_acceptance_does_not_count(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "arx.deb")
+            self.deb(path)
+            with self.accept(path), mock.patch.dict(selfprotect._ACCEPTED, {"at": -1e9}):
+                self.assertEqual(selfprotect.accepted_pyz_digest(), "the package that was accepted is not known")
 
 
 class RelayAtWork(unittest.TestCase):
@@ -651,7 +686,7 @@ class RelayAtWork(unittest.TestCase):
         with mock.patch.object(selfprotect, "_main_pid", lambda unit: 777), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 88)), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: None), \
-                mock.patch.object(gaterelay, "verify_gate", lambda pid, expect: None), self.hand():
+                mock.patch.object(gaterelay, "verify_gate", lambda pid, expect, seen=None: None), self.hand():
             self.assertEqual(self.r.step(2000.0), "done")
         self.assertEqual(self.handed[0], SET)
         self.assertEqual(self.handed[2]["gap"]["n"], 2)
@@ -675,18 +710,20 @@ class RelayAtWork(unittest.TestCase):
         self.assertEqual((phases, self.r.state["phase"]), (["handing"], "holding"))
 
     def test_without_proof_nothing_is_handed_and_it_says_so(self):
-        alarms = []
+        alarms, told = [], []
         self.r.alarm = lambda why, text: alarms.append(why)
         with mock.patch.object(selfprotect, "_main_pid", lambda unit: 777), \
                 mock.patch.object(selfprotect, "_stat", lambda pid: (1, 88)), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: None), \
-                mock.patch.object(gaterelay, "verify_gate", lambda pid, expect: "no proof: the package file is not "
-                                  "known"), \
+                mock.patch.object(gaterelay, "verify_gate", lambda pid, expect, seen=None: "no proof: the package "
+                                  "file is not known"), \
+                mock.patch.object(gaterelay.Relay, "tell_gate", lambda self, *a: told.append(a)), \
                 mock.patch.object(selfprotect, "hand_set", lambda *a, **kw: self.fail("handed")), \
                 contextlib.redirect_stdout(io.StringIO()):
             self.assertIsNone(self.r.step(2000.0))
         self.assertEqual(alarms, ["proof"])
         self.assertEqual(list(self.k.m[self.WHO]), [self.key])
+        self.assertEqual(told, [(777, 88, "no proof: the package file is not known")], "N2: se lo dice al gate")
 
     def test_leaving_stops_the_backend_and_vacates(self):
         self.r.leave("shutdown")
@@ -755,8 +792,14 @@ class RelayChecksTheGate(unittest.TestCase):
     comprobarlo, no pasa."""
     PYZ, EXE = "/usr/lib/arx/arx.pyz", "/usr/bin/python3.12"
 
-    def check(self, digest="ab", expect=("sha256", "ab"), interp=None, ctime=100.0, tampered=None,
-              foreign=((), ())):
+    IDENT = (1, 2, 3, 4, 5)
+
+    def check(self, digest="ab", expect=("sha256", "ab"), interp=None, tampered=None, foreign=((), ()),
+              seen_since=150.0, started_ticks=20000, idents=None, seen=True):
+        """`seen_since`: desde cuándo (reloj de arranque) ve el relevo el .pyz sin cambios; el gate nació a los
+        started_ticks / 100 s del arranque. `idents`: las identidades que da el .pyz en cada stat (antes y después del
+        resumen)."""
+        ids = list(idents or [self.IDENT, self.IDENT])
         with mock.patch.object(selfprotect, "_ambiguous", {}), mock.patch.object(selfprotect, "_forged", {}), \
                 mock.patch.object(selfprotect, "_looks_like_arx", lambda pid, unit: True), \
                 mock.patch.object(selfprotect, "unit_foreign", lambda unit: foreign), \
@@ -766,10 +809,10 @@ class RelayChecksTheGate(unittest.TestCase):
                 mock.patch.object(gaterelay.os, "readlink", lambda p: self.EXE), \
                 mock.patch.object(gaterelay, "interpreter_ok", lambda exe: interp), \
                 mock.patch.object(gaterelay, "file_digest", lambda path, algo: digest), \
-                mock.patch.object(selfprotect, "_stat", lambda pid: (1, 20000)), \
-                mock.patch.object(gaterelay, "_boot_wall", lambda: 0.0), \
-                mock.patch.object(gaterelay.os, "stat", lambda p: mock.Mock(st_ctime=ctime)):
-            return gaterelay.verify_gate(777, expect)
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, started_ticks)), \
+                mock.patch.object(gaterelay.os, "sysconf", lambda name: 100), \
+                mock.patch.object(gaterelay, "file_ident", lambda path: ids.pop(0) if ids else self.IDENT):
+            return gaterelay.verify_gate(777, expect, (self.IDENT, seen_since) if seen else None)
 
     def test_the_program_of_the_accepted_package_passes(self):
         self.assertIsNone(self.check())
@@ -785,7 +828,32 @@ class RelayChecksTheGate(unittest.TestCase):
                          "no proof: the manifest of python3.12-minimal is not verified yet")
 
     def test_program_swapped_after_the_gate_started(self):
-        self.assertIn("after the gate started", self.check(ctime=500.0))  # el proceso nació a los 200 s
+        # el relevo ve la identidad de ahora desde los 500 s; el gate nació a los 200 s (con otro fichero)
+        self.assertIn("after the gate started", self.check(seen_since=500.0))
+
+    def test_n4_by_boot_clock_and_identity_not_wall_clock(self):
+        """N4: nada de ctime contra hora de pared: la identidad del fichero (con su ctime en ns, que pone el núcleo) y
+        desde cuándo la ve el relevo en el reloj de arranque."""
+        self.assertIsNone(self.check(seen_since=199.9))
+        self.assertIn("no proof", self.check(seen=False))
+        self.assertIn("no proof", self.check(idents=[(9, 9, 9, 9, 9), (9, 9, 9, 9, 9)]))   # lo visto era otro
+        self.assertIn("while it was being checked", self.check(idents=[self.IDENT, (1, 2, 3, 4, 6)]))
+        import inspect
+        self.assertNotIn("st_ctime ", inspect.getsource(gaterelay.code_ok))
+
+    def test_n4_the_relay_watches_the_program(self):
+        r = gaterelay.Relay([SET], b"k" * 16, {})
+        with mock.patch.object(gaterelay, "file_ident", lambda path: (1, 1, 1, 1, 1)), \
+                mock.patch.object(gaterelay, "_boottime", lambda: 10.0):
+            r.observe_pyz()
+        with mock.patch.object(gaterelay, "file_ident", lambda path: (1, 1, 1, 1, 1)), \
+                mock.patch.object(gaterelay, "_boottime", lambda: 20.0):
+            r.observe_pyz()
+        self.assertEqual(r.pyz_seen, ((1, 1, 1, 1, 1), 10.0), "sin cambios: desde la primera vez")
+        with mock.patch.object(gaterelay, "file_ident", lambda path: (1, 1, 1, 1, 2)), \
+                mock.patch.object(gaterelay, "_boottime", lambda: 30.0):
+            r.observe_pyz()
+        self.assertEqual(r.pyz_seen, ((1, 1, 1, 1, 2), 30.0))
 
     def test_the_same_criterion_as_the_guardians_handover(self):
         self.assertEqual(self.check(foreign=(["/run/systemd/system/arx-gate.service.d/x.conf"], [])), "foreign")
@@ -915,21 +983,33 @@ class TheGateTakesItFromTheRelay(unittest.TestCase):
 class AskRelaying(unittest.TestCase):
     """M5: sin gate que conteste, lo de las cuentas llega al relevo (su proceso principal según systemd)."""
 
-    def ask(self, gate_reply, relay_reply, op="authorize", sock=True):
+    def ask(self, gate_reply, relay_reply, op="authorize", sock=True, absent=True):
         asked = []
 
         def ask_gate(req, timeout=3.0, path=selfprotect.SOCK, limit=8192):
             asked.append(path)
             return gate_reply if path == selfprotect.SOCK else relay_reply
         with mock.patch.object(selfprotect, "ask_gate", ask_gate), \
+                mock.patch.object(selfprotect, "gate_absent", lambda: absent), \
                 mock.patch.object(selfprotect.os.path, "exists", lambda p: sock and p == selfprotect.RELAY_SOCK):
             return selfprotect.ask_relaying({"op": op}), asked
 
     def test_the_gate_first(self):
         self.assertEqual(self.ask({"ok": 1}, {"ok": 2}), ({"ok": 1}, [selfprotect.SOCK]))
 
-    def test_the_relay_when_the_gate_does_not_answer(self):
+    def test_the_relay_when_there_is_no_gate_process(self):
         self.assertEqual(self.ask(None, {"ok": 2})[0], {"ok": 2})
+
+    def test_n1_a_gate_that_does_not_answer_sends_nobody_to_the_relay(self):
+        """N1: «no contesta» (sus huecos ocupados, una conexión cerrada) no es «no hay gate»."""
+        self.assertEqual(self.ask(None, {"ok": 2}, absent=False), (None, [selfprotect.SOCK]))
+
+    def test_n2_the_gate_says_the_relay_answers(self):
+        self.assertEqual(self.ask({"ok": False, "why": "relay", "relay": True}, {"ok": 2}, absent=False)[0],
+                         {"ok": 2})
+        # y si el relevo no pasa la comprobación (ask_gate da None), lo que dijo el gate: nada abierto
+        self.assertEqual(self.ask({"ok": False, "why": "relay", "relay": True}, None, absent=False)[0],
+                         {"ok": False, "why": "relay", "relay": True})
 
     def test_only_what_the_accounts_ask(self):
         self.assertEqual(self.ask(None, {"ok": 2}, op="secrets_handover"), (None, [selfprotect.SOCK]))
@@ -1324,6 +1404,557 @@ class KeeperCreating(unittest.TestCase):
         run = src[src.index("def run_service("):src.index("def _leave_if_final(")]
         self.assertLess(run.index("keeper.sync()"), run.index("g.bpf_sync()"))
         self.assertLess(run.index("keeper.sync()"), run.index("g.brake_sync()"))
+
+
+# ── revisión gatepin, ronda 6 (rev-gatepin6.md: N1-N6) ──────────────────────────────────────────────────────────
+class _FakeRelaySocket:
+    """Un proceso cualquiera que escucha donde escucharía el relevo y contesta lo que quiere (lo que apunta, en
+    `seen`)."""
+
+    def __init__(self, path):
+        import socket
+        import threading
+        self.seen = []
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(path)
+        self.srv.listen(8)
+        threading.Thread(target=self._loop, daemon=True).start()
+
+    def _loop(self):
+        while True:
+            try:
+                c, _ = self.srv.accept()
+            except OSError:
+                return
+            with c:
+                try:
+                    data = c.recv(65536)
+                except OSError:
+                    continue
+                if data:
+                    self.seen.append(data)
+                    with contextlib.suppress(OSError):
+                        c.sendall(b'{"ok": true, "unlocked_until": 9e12}\n')
+
+    def close(self):
+        self.srv.close()
+
+
+class N1TheClientChecksTheRelay(unittest.TestCase):
+    """N1: el relevo que dice systemd no basta: registrado como relevo en el conjunto que anotó el gate de este arranque
+    (con sus ids) y que el núcleo guarda. Y nada sale hacia él antes de comprobarlo."""
+
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+        self.sock = os.path.join(self.tmp, "gate-relay.sock")
+        self.fake = _FakeRelaySocket(self.sock)
+        self.addCleanup(self.fake.close)
+        self.rec = {"name": "arx-sec-77", "ids": {"who": 5, "files": 6}, "boot": "b1"}
+        for p in (mock.patch.object(selfprotect, "RELAY_SOCK", self.sock),
+                  mock.patch.object(selfprotect, "_peer_pid", lambda s: 31337),
+                  mock.patch.object(selfprotect, "_relay_main", lambda: 31337),
+                  mock.patch.object(selfprotect, "_boot_id", lambda: "b1"),
+                  mock.patch.object(bpflsm, "pin_root", lambda: "/sys/fs/bpf")):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def trusted(self, rec=None, ids=None, kernel=None, registered=True):
+        rec = self.rec if rec is None else rec
+        with mock.patch.object(selfprotect, "gate_record", lambda: rec or None), \
+                mock.patch.object(selfprotect, "set_ids", lambda path: ids if ids is not None else self.rec["ids"]), \
+                mock.patch.object(selfprotect, "set_not_arx", lambda path, registered: self.fail(kernel)), \
+                mock.patch.object(selfprotect, "relay_sender", lambda pid, path: registered and path == SET):
+            return selfprotect.relay_trusted(31337)
+
+    def test_the_real_relay_in_the_recorded_set(self):
+        self.assertTrue(self.trusted())
+
+    def test_without_a_record_of_this_boot(self):
+        self.assertFalse(self.trusted(rec={}))
+
+    def test_a_set_made_later_has_other_ids(self):
+        self.assertFalse(self.trusted(ids={"who": 900, "files": 901}))
+
+    def test_the_client_asks_the_kernel_nothing_it_would_deny(self):
+        """Sin sondas desde el cliente: cada negativa del núcleo cuenta como un intento contra los secretos."""
+        self.assertTrue(self.trusted(kernel="se habría sondeado"))
+
+    def test_not_registered_in_the_recorded_set(self):
+        self.assertFalse(self.trusted(registered=False))
+
+    def test_not_the_main_process_of_the_relay_unit(self):
+        with mock.patch.object(selfprotect, "_relay_main", lambda: 4242):
+            self.assertFalse(self.trusted())
+
+    def test_nothing_is_sent_to_an_unchecked_relay(self):
+        """El PoC de N1 (d): la clave y el código no salen hacia un relevo que no pasa la comprobación."""
+        with mock.patch.object(selfprotect, "relay_trusted", lambda pid: False):
+            got = selfprotect.ask_gate({"op": "authorize", "key": "la clave", "code": "123456"},
+                                       path=self.sock, timeout=2.0)
+        __import__("time").sleep(0.2)
+        self.assertIsNone(got)
+        self.assertEqual(self.fake.seen, [])
+
+    def test_with_the_check_it_is_asked(self):
+        with mock.patch.object(selfprotect, "relay_trusted", lambda pid: True):
+            got = selfprotect.ask_gate({"op": "status"}, path=self.sock, timeout=2.0)
+        self.assertTrue(got["ok"])
+
+    def test_the_record_is_of_this_boot(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, {"ARX_STATE_DIR": d}):
+            from arx import accounts, config
+            config.write_json(config.state_dir() / accounts.GATE_STATE, {"set": self.rec})
+            self.assertEqual(selfprotect.gate_record(), self.rec)
+            with mock.patch.object(selfprotect, "_boot_id", lambda: "b2"):
+                self.assertIsNone(selfprotect.gate_record())
+
+
+class N1WhenIsThereNoGate(unittest.TestCase):
+    def absent(self, show, argv=None):
+        with mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: show), \
+                mock.patch.object(selfprotect, "_arx_argv", lambda pid: argv):
+            return selfprotect.gate_absent()
+
+    def test_systemd_does_not_answer_counts_as_a_gate(self):
+        self.assertFalse(self.absent({}))
+
+    def test_stopped(self):
+        self.assertTrue(self.absent({"MainPID": "0", "ActiveState": "inactive"}))
+
+    def test_running_the_arx_program(self):
+        self.assertFalse(self.absent({"MainPID": "77", "ActiveState": "active"}, ["python3", "arx.pyz", "gate"]))
+
+    def test_its_unit_runs_something_that_is_not_arx(self):
+        self.assertTrue(self.absent({"MainPID": "77", "ActiveState": "active"}, None))
+
+
+class N1TheGuardianTrustsOnlyTheGate(unittest.TestCase):
+    """N1 (1): la ventana y los permisos del guardián, del gate que ha seguido; nunca del relevo."""
+
+    def test_stop_policy_asks_the_gate_only(self):
+        pol = selfprotect.StopPolicy({"protect": {"enabled": True}}, shutdown=lambda: False, unit="arx.service")
+        asked = []
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: asked.append(req["op"]) or None), \
+                mock.patch.object(selfprotect, "ask_relaying", lambda *a, **kw: self.fail("asked the relay")), \
+                mock.patch.object(selfprotect, "package_transaction", lambda: False):
+            self.assertIsNone(pol.decide())
+        self.assertEqual(asked, ["status"])
+
+    def test_its_permits_are_asked_to_whom_it_says(self):
+        from arx.modules import upgrade_permit as up
+        seen = []
+        with mock.patch.object(selfprotect, "ask_relaying", lambda *a, **kw: self.fail("asked the relay")):
+            up._gate_permit("remove", None, ask=lambda req, **kw: seen.append(req) or None)
+        self.assertEqual(seen[0]["op"], "permit_check")
+
+    def test_the_relay_decides_with_its_own_verifier(self):
+        r = gaterelay.Relay([SET], b"k" * 16, {})
+        self.assertIsNone(r.ask_local({"op": "status"}))
+        k = mock.Mock()
+        k.state_lock = __import__("threading").RLock()
+        k._dispatch = lambda op, req, pid: {"op": op, "pid": pid}
+        r.keeper = k
+        self.assertEqual(r.ask_local({"op": "status"}), {"op": "status", "pid": os.getpid()})
+        self.assertIsNone(r.ask_local({"op": "authorize"}))
+
+
+class N1ReservedSlots(unittest.TestCase):
+    """N1 (4): ocupar los huecos del gate no deja sin respuesta al guardián, al relevo ni al propio gate."""
+
+    def serve(self):
+        import socket
+        import tempfile
+        import threading
+        import time
+        d = tempfile.mkdtemp(dir="/tmp")
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        path = os.path.join(d, "gate.sock")
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.CLIENTS_MAX = 2
+        k._server = None
+        k._handle = lambda c: (c.recv(4096), c.sendall(b'{"ok": true}\n'))
+        srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        srv.bind(path)
+        srv.listen(16)
+        k._server = srv
+        self.addCleanup(srv.close)
+        k._slots = threading.BoundedSemaphore(2)
+        k._reserve = threading.BoundedSemaphore(k.RESERVED)
+        threading.Thread(target=k._accept, daemon=True).start()
+        idle = []
+        for _ in range(2):               # dos conexiones que no piden nada
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            c.connect(path)
+            idle.append(c)
+        self.addCleanup(lambda: [c.close() for c in idle])
+        time.sleep(0.2)
+        return path
+
+    def ask(self, path):
+        import socket
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
+            c.settimeout(2.0)
+            c.connect(path)
+            c.sendall(b'{"op": "status"}\n')
+            try:
+                return c.recv(4096)
+            except OSError:
+                return b""
+
+    def test_the_guardian_still_gets_an_answer(self):
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: 4321), \
+                mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 4321), \
+                mock.patch.object(selfprotect, "_relay_main", lambda: None):
+            path = self.serve()
+            self.assertIn(b"ok", self.ask(path))
+
+    def test_anyone_else_waits(self):
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: 9999), \
+                mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 4321), \
+                mock.patch.object(selfprotect, "_relay_main", lambda: None):
+            path = self.serve()
+            self.assertEqual(self.ask(path), b"")
+
+
+class N2TheRejectedGateSendsAccountsToTheRelay(unittest.TestCase):
+    def keeper(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lock = __import__("threading").Lock()
+        k.state_lock = __import__("threading").RLock()
+        k.events = []
+        k.sec = None
+        k.totp_wait = True
+        k.accts = {"accounts": {"mperez": {}}}
+        return k
+
+    def request(self, k, op, pid=5):
+        class Conn:
+            def __init__(self):
+                self.sent = b""
+                self.data = [json.dumps({"op": op}).encode() + b"\n"]
+
+            def settimeout(self, t):
+                pass
+
+            def recv(self, n):
+                return self.data.pop(0) if self.data else b""
+
+            def sendall(self, b):
+                self.sent += b
+        c = Conn()
+        with mock.patch.object(selfprotect, "is_service", lambda pid: False):
+            k._handle_request(c, pid)
+        return json.loads(c.sent)
+
+    def test_told_by_the_relay_it_sends_them_there(self):
+        k = self.keeper()
+        with mock.patch.object(selfprotect, "relay_sender", lambda pid, path: pid == 5150), \
+                mock.patch.object(selfprotect, "_relay_main", lambda: 5150):
+            with contextlib.suppress(AttributeError):   # otro proceso: como cualquier orden que no es suya
+                k._dispatch("relay_rejected", {"op": "relay_rejected", "path": SET, "why": "no proof"}, 4444)
+            self.assertIsNone(getattr(k, "relay_says", None))
+            self.assertEqual(k._dispatch("relay_rejected", {"path": SET, "why": "no proof"}, 5150), {"ok": True})
+            for op in ("authorize", "auth_begin", "unlock", "permit", "permit_check", "code"):
+                self.assertEqual(self.request(k, op), {"ok": False, "why": "relay", "relay": True}, op)
+        with mock.patch.object(selfprotect, "_relay_main", lambda: None):
+            self.assertFalse(k._relay_redirect(), "el relevo se fue: el gate vuelve a atender")
+
+    def test_with_its_set_it_answers_again(self):
+        k = self.keeper()
+        k.relay_says = {"pid": 5150, "why": "x"}
+        with mock.patch.object(selfprotect, "_relay_main", lambda: 5150):
+            self.assertTrue(k._relay_redirect())
+            k.sec, k.totp_wait = mock.Mock(path=SET), False
+            self.assertFalse(k._relay_redirect())
+
+    def test_the_relay_tells_the_gate_once(self):
+        r = gaterelay.Relay([SET], b"k" * 16, {})
+        sent = []
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: sent.append(req) or {"ok": True}):
+            r.tell_gate(777, 88, "no proof: x")
+            r.tell_gate(777, 88, "no proof: x")
+        self.assertEqual([(x["op"], x["path"], x["why"]) for x in sent], [("relay_rejected", SET, "no proof: x")])
+
+
+class N3TheRelayWatch(unittest.TestCase):
+    """N3: latir y decidir el apagado en un hilo aparte; un vigía que lo saca en orden si el bucle no avanza."""
+
+    def relay(self):
+        r = mock.Mock()
+        r.calls = []
+        r.beat = lambda: r.calls.append("beat")
+        r.observe_pyz = lambda: None
+        r.leave = lambda why: r.calls.append(("leave", why))
+        r.stalled = lambda secs: r.calls.append("stalled")
+        return r
+
+    def run_watch(self, r, progress, down=False, stall=60.0):
+        import threading
+        import time
+        exited = []
+        done = threading.Event()
+
+        def exit_fn(code):
+            exited.append(code)
+            done.set()
+        with mock.patch.object(gaterelay, "final_shutdown", lambda: down):
+            stop = gaterelay.start_watch(r, progress, threading.Lock(), poll=0.02, stall=stall, exit_fn=exit_fn)
+            done.wait(2.0)
+            stop.set()
+            time.sleep(0.05)
+        return exited
+
+    def test_the_end_of_a_shutdown_without_waiting_for_the_main_loop(self):
+        import time
+        r = self.relay()
+        self.assertEqual(self.run_watch(r, [time.monotonic() - 1000.0], down=True), [0])
+        self.assertIn(("leave", "shutdown"), r.calls)
+        self.assertIn("beat", r.calls)
+
+    def test_a_main_loop_that_does_not_advance(self):
+        import time
+        r = self.relay()
+        self.assertEqual(self.run_watch(r, [time.monotonic() - 100.0], stall=50.0), [3])
+        self.assertIn("stalled", r.calls)
+        self.assertNotIn(("leave", "shutdown"), r.calls)
+
+    def test_while_it_advances_it_only_beats(self):
+        import time
+        r = self.relay()
+        self.assertEqual(self.run_watch(r, [time.monotonic() + 1e6], stall=50.0), [])
+        self.assertIn("beat", r.calls)
+
+    def test_leaving_in_order_keeps_the_secrets_guarded(self):
+        k = _Maps()
+        key = bpflsm.who_key(5150, bpflsm.ROLE_RELAY, 3)
+        k.update(41, key, b"\1\0\0\0")
+        r = gaterelay.Relay([SET], key, {"since": 1.0}, ("sha256", "ab"))
+        h = r.holds[0]
+        h.who, h.occ, h.hb, h.files = 41, 42, 43, 45
+        h.cg_keys = [b"c" * 16]
+        k.update(45, b"c" * 16, b"\1\0\0\0")
+        with mock.patch.object(bpflsm, "map_update", k.update), mock.patch.object(bpflsm, "map_delete", k.delete), \
+                mock.patch.object(gaterelay, "write_state", lambda st, path=None: None), \
+                mock.patch.object(gaterelay.os, "write", lambda fd, b: len(b)), \
+                mock.patch.object(gaterelay.os, "set_blocking", lambda fd, v: None):
+            r.stalled(130.0)
+        self.assertEqual(struct.unpack("<Q", k.m[43][struct.pack("<I", 0)])[0], bpflsm.BEAT_RELEASED)
+        self.assertEqual(list(k.m[41]), [key], "sigue en «who»: el conjunto sigue guardando los secretos")
+        self.assertEqual(k.m[45], {}, "sus ficheros de cgroup, fuera")
+        self.assertEqual(r.state["phase"], "stalled")
+
+    def test_the_guardian_says_it_once_in_critical(self):
+        with mock.patch.object(gaterelay, "read_state", lambda path=gaterelay.STATE:
+                               {"phase": "stalled", "why": "stalled 130 s", "pid": 5150, "since": 1.0}
+                               if path == gaterelay.STATE else {}), \
+                mock.patch.object(selfprotect, "dead_relays", lambda: [(SET, 5150)]):
+            got = selfprotect.relay_findings()
+        self.assertEqual([(f["sev"], f["fp_key"].split("|")[1]) for f in got], [("crit", "relay_stalled")])
+
+    def test_a_fifo_in_place_of_the_log_does_not_hang_who_writes(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "gate_events.jsonl")
+            os.mkfifo(path)
+            gate._write_events([{"a": 1}], path)       # sin lector: antes se quedaba esperando
+            self.assertTrue(__import__("stat").S_ISFIFO(os.stat(path).st_mode))
+
+
+class N4OneReadOfThePackage(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, self.tmp, True)
+
+    def test_the_copy_does_not_change_with_the_file(self):
+        from arx.modules import upgrade_permit as up
+        path = os.path.join(self.tmp, "arx_0.1.2_all.deb")
+        with open(path, "wb") as f:
+            f.write(b"firmado")
+        snap = up.snapshot(path)
+        with open(path + ".new", "wb") as f:
+            f.write(b"otro")
+        os.replace(path + ".new", path)
+        with open(snap.path, "rb") as f:
+            self.assertEqual(f.read(), b"firmado")
+        self.assertEqual(up.pkg_kind(snap.path), "deb")
+        self.assertIsNot(up.snapshot(path), snap)
+        self.assertEqual(snap.sha256, __import__("hashlib").sha256(b"firmado").hexdigest())
+
+    def test_not_a_regular_file(self):
+        from arx.modules import upgrade_permit as up
+        path = os.path.join(self.tmp, "arx_0.1.2_all.deb")
+        os.mkfifo(path)
+        self.assertIsNone(up.snapshot(path))
+
+    def test_only_real_package_managers_by_inode(self):
+        from arx.modules import upgrade_permit as up
+        proc = os.path.join(self.tmp, "proc")
+        os.makedirs(os.path.join(proc, "42", "fd"))
+        deb = os.path.join(self.tmp, "arx_9.9.9_all.deb")
+        open(deb, "wb").close()
+        with open(os.path.join(proc, "42", "cmdline"), "wb") as f:
+            f.write(b"\0".join([b"/tmp/dpkg", b"--unpack", deb.encode()]) + b"\0")
+        fake_dpkg = os.path.join(self.tmp, "dpkg")
+        open(fake_dpkg, "wb").close()
+        os.symlink(fake_dpkg, os.path.join(proc, "42", "exe"))
+
+        def run(cmd, **kw):
+            import subprocess
+            return subprocess.CompletedProcess(cmd, 0, stdout="9.9.9\n", stderr="")
+        self.assertEqual(up.transaction_targets(proc, run=run), [], "se llama dpkg, pero no es el dpkg del sistema")
+        st = os.stat(fake_dpkg)
+        with mock.patch.object(up, "_manager_idents", lambda: {(st.st_dev, st.st_ino)}):
+            got = up.transaction_packages(proc, run=run)
+        self.assertEqual(got[0][1], "9.9.9")
+        self.assertIsNotNone(up.snap_of(got[0][0]), "la ruta es la de la copia de una sola lectura")
+
+    def test_a_python_manager_by_its_script(self):
+        from arx.modules import upgrade_permit as up
+        proc = os.path.join(self.tmp, "proc")
+        os.makedirs(os.path.join(proc, "7"))
+        script = os.path.join(self.tmp, "dnf")
+        open(script, "wb").close()
+        os.symlink(sys.executable, os.path.join(proc, "7", "exe"))
+        st = os.stat(script)
+        if not os.path.basename(os.path.realpath(sys.executable)).startswith("python"):
+            self.skipTest("intérprete sin nombre python")
+        self.assertTrue(up._real_manager(proc, "7", ["python3", script, "upgrade"], {(st.st_dev, st.st_ino)}))
+        self.assertFalse(up._real_manager(proc, "7", ["python3", "/tmp/otro/dnf", "upgrade"],
+                                          {(st.st_dev, st.st_ino)}))
+
+    def test_relsig_reads_the_kind_of_the_copy(self):
+        from arx import relsig
+        from arx.modules import upgrade_permit as up
+        path = os.path.join(self.tmp, "arx_0.1.2_all.deb")
+        with open(path, "wb") as f:
+            f.write(b"x")
+        snap = up.snapshot(path)
+        self.assertEqual(relsig._kind(snap.path), "deb")
+
+
+class N5OnlyTheRecordedSetFromTheRelay(unittest.TestCase):
+    def keeper(self, rec=None, seal="ok"):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lock = __import__("threading").Lock()
+        k.events = []
+        k.sec = None
+        k.auth = {"set": rec} if rec else {}
+        k.auth_seal = seal
+        return k
+
+    def probe(self, k, relay=True, ids=None):
+        rec_ids = {"who": 5, "files": 6}
+        with mock.patch.object(selfprotect, "set_not_arx", lambda path, registered: None), \
+                mock.patch.object(selfprotect, "set_ids", lambda path: ids or rec_ids), \
+                mock.patch.object(selfprotect, "_boot_id", lambda: "b1"):
+            return k._probe_set({"path": SET, "contract": selfprotect.RELAY_CONTRACT}, relay=relay)
+
+    def test_the_recorded_set_passes(self):
+        k = self.keeper({"name": "arx-sec-77", "ids": {"who": 5, "files": 6}, "boot": "b1"})
+        self.assertTrue(self.probe(k)["ok"])
+
+    def test_the_first_set_of_a_boot_only_from_the_guardian(self):
+        self.assertEqual(self.probe(self.keeper())["why"], "no record of this boot")
+        self.assertTrue(self.probe(self.keeper(), relay=False)["ok"])
+
+    def test_a_set_made_with_arx_code_has_other_ids(self):
+        k = self.keeper({"name": "arx-sec-77", "ids": {"who": 5, "files": 6}, "boot": "b1"})
+        got = self.probe(k, ids={"who": 50, "files": 60})
+        self.assertEqual(got["why"], "not the recorded set")
+        self.assertEqual(k.events[0]["action"], "self_handover_refused")
+
+    def test_another_boot_or_a_state_that_cannot_be_checked(self):
+        rec = {"name": "arx-sec-77", "ids": {"who": 5, "files": 6}, "boot": "b0"}
+        self.assertEqual(self.probe(self.keeper(rec))["why"], "no record of this boot")
+        rec["boot"] = "b1"
+        self.assertEqual(self.probe(self.keeper(rec, seal="forged"))["why"], "no record of this boot")
+
+    def test_the_gate_records_its_set(self):
+        k = self.keeper()
+        k.sec = mock.Mock(path=SET, pinned=True)
+        saved = []
+        k._persist_auth = lambda now=False: saved.append(dict(k.auth["set"]))
+        with mock.patch.object(selfprotect, "set_ids", lambda path: {"who": 5}), \
+                mock.patch.object(selfprotect, "_boot_id", lambda: "b1"):
+            k._record_set()
+            k._record_set()
+        self.assertEqual(saved, [{"name": "arx-sec-77", "ids": {"who": 5}, "boot": "b1"}])
+
+
+class ProbesAreNotAttempts(unittest.TestCase):
+    """Las sondas del propio gate y las del guardián antes de irse (que trae el relevo autenticado) no son intentos
+    contra los secretos: sin crítico falso tras una actualización."""
+
+    def attempts(self, probe_ok=(), guard=None):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lock = __import__("threading").Lock()
+        k.events = []
+        k._probe_ok = set(probe_ok)
+        k.sec = mock.Mock()
+        k.sec.attempts = lambda: [
+            {"sender": os.getpid(), "n": 1, "sig": bpflsm.MAPW_MARK, "target": 0, "uid": 0, "comm": "python3"},
+            {"sender": 777, "n": 1, "sig": bpflsm.MAPW_MARK, "target": 0, "uid": 0, "comm": "python3"},
+            {"sender": 888, "n": 2, "sig": bpflsm.SECRET_MARK, "target": 0, "uid": 0, "comm": "cat"}]
+        return k
+
+    def test_own_and_announced_probes_are_skipped(self):
+        k = self.attempts(probe_ok={777})
+        k.sg = k.mg = k.kc = None
+        with mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: None), \
+                mock.patch.object(selfprotect, "_exe", lambda pid: None), \
+                mock.patch.object(selfprotect, "_comm", lambda pid: None):
+            got = k.poll()
+        self.assertEqual([e["sender"] for e in got if e["action"] == "self_denied"], [888],
+                         "lo de otro proceso sigue siendo un intento")
+
+    def test_the_guardian_remembers_its_probe_children(self):
+        import subprocess
+        with mock.patch.object(selfprotect, "_set_name_ok", lambda p: True), \
+                mock.patch.object(selfprotect.os, "stat", lambda p: mock.Mock(st_ino=1)), \
+                mock.patch.object(selfprotect, "_probe_cache", {}), \
+                mock.patch.object(selfprotect, "_probe_pids", []), \
+                mock.patch.object(selfprotect, "_totp_ident", lambda: None), \
+                mock.patch.object(selfprotect.runcmd, "run", lambda *a, **kw: subprocess.CompletedProcess(
+                    a[0], 1, stdout=b"4242\n", stderr=b"")):
+            selfprotect.probe_outsider(SET)
+            self.assertEqual(selfprotect._probe_pids, [4242])
+
+    def test_the_relay_hands_them_over(self):
+        r = gaterelay.Relay([SET], b"k" * 16, {})
+        r.probes = [4242]
+        seen = {}
+        with mock.patch.object(selfprotect, "hand_set", lambda path, who, pid, extra=None: seen.update(extra or {})
+                               or {"ok": False, "why": "x"}), \
+                mock.patch.object(gaterelay, "write_state", lambda st, path=None: None), \
+                mock.patch.object(gaterelay.Relay, "primary", lambda self: self.holds[0]), \
+                mock.patch.object(gaterelay.Relay, "drain", lambda self: 0):
+            r.handover(777)
+        self.assertEqual(seen["probes"], [4242])
+
+
+class N6TheRelayPassesItsCounters(unittest.TestCase):
+    def test_the_highest_of_each(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.accts = {"accounts": {"mperez": {}, "ana": {}}}
+        k.auth = {"counters": {"mperez": 100, "ana": 50}, "fails": {"ana": {"local": {"n": 1, "until": 10.0}}}}
+        k._persist_auth = lambda now=False: None
+        k._merge_auth({"counters": {"mperez": 120, "ana": 40, "intruso": 999}, "sk_counters": {"k1": 7},
+                       "fails": {"ana": {"local": {"n": 3, "until": 5.0}, "telegram": {"n": 2, "until": 99.0}}}})
+        self.assertEqual(k.auth["counters"], {"mperez": 120, "ana": 50})
+        self.assertEqual(k.auth["sk_counters"], {"k1": 7})
+        self.assertEqual(k.auth["fails"]["ana"], {"local": {"n": 3, "until": 10.0}, "telegram": {"n": 2, "until": 99.0}})
+
+    def test_they_travel_with_the_handover(self):
+        r = gaterelay.Relay([SET], b"k" * 16, {})
+        k = mock.Mock()
+        k.state_lock = __import__("threading").RLock()
+        k.auth = {"counters": {"mperez": 9}, "fails": {}}
+        r.keeper = k
+        self.assertEqual(r.auth_for_gate(), {"counters": {"mperez": 9}, "fails": {}, "sk_counters": {}})
 
 
 if __name__ == "__main__":

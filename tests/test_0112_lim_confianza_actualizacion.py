@@ -73,7 +73,7 @@ class Permit(_Base):
     def test_an_unsigned_higher_version_on_a_governed_server_needs_a_permit(self):
         self.enforce()
         self.governed(True)
-        with mock.patch.object(up, "permitted", lambda what, to=None, now=None: None):
+        with mock.patch.object(up, "permitted", lambda what, to=None, now=None, ask=None: None):
             ok, why = up.check("upgrade", "9.9", path=self.fake)
         self.assertFalse(ok)
         self.assertIn(("upgrade_unsigned", "crit"), self.records)
@@ -81,7 +81,7 @@ class Permit(_Base):
     def test_with_a_permit_for_that_exact_version_it_goes(self):
         self.enforce()
         self.governed(True)
-        with mock.patch.object(up, "permitted", lambda what, to=None, now=None: {"what": "downgrade", "to": to,
+        with mock.patch.object(up, "permitted", lambda what, to=None, now=None, ask=None: {"what": "downgrade", "to": to,
                                                                                     "by": "ana", "gate": True}):
             self.assertTrue(up.check("upgrade", "9.9", path=self.fake)[0])
 
@@ -135,7 +135,7 @@ class Guardian(_Base):
     def test_an_unannounced_upgrade_does_not_make_the_guard_step_aside(self):
         self.enforce()
         self.governed(True)
-        with mock.patch.object(up, "permitted", lambda what, to=None, now=None: None):
+        with mock.patch.object(up, "permitted", lambda what, to=None, now=None, ask=None: None):
             pol = self.policy([(self.fake, "9.9")])
             self.assertIsNone(pol.decide())
         self.assertTrue(pol.why_refused)
