@@ -696,7 +696,14 @@ def run_service(cfg: dict | None = None) -> int:
         vitals.swallowed("dnsearly.run_service.places", _err)
     pending = _shutdown_pending()
     pending_wait = selfprotect.ShutdownWait()
-    resting = pending or bool(config.places_away())
+    # los montajes de sus directorios que aún están por llegar (de red, o con nofail): hasta que lleguen, nada se
+    # escribe en su lugar
+    try:
+        arriving = selfprotect.pending_mounts(config.place_paths())
+    except Exception as _err:  # noqa: BLE001 - sin poder saberlo, ninguno
+        vitals.swallowed("dnsearly.run_service.arriving", _err)
+        arriving = []
+    resting = pending or bool(arriving) or bool(config.places_away())
     if resting:
         config.disk_rest(True)
     last_pending = time.monotonic()
@@ -744,7 +751,12 @@ def run_service(cfg: dict | None = None) -> int:
                 last_pending = time.monotonic()
                 if pending and _shutdown_over(pending_wait):
                     pending = False
-                if not pending:          # con los directorios de este arranque (config.places_away)
+                if arriving and not pending and selfprotect.mounts_settled(arriving):
+                    # su espacio de montajes se fijó al arrancar: uno nuevo, con el montaje que llegó
+                    print(tr("DNS watch: the mount of its directory arrived ({units}); starting again to see it",
+                             units=" ".join(arriving)), flush=True)
+                    return 0
+                if not pending and not arriving:   # con los directorios de este arranque (config.places_away)
                     config.disk_rest(False)
                     resting = config.disk_resting()
                     if resting and (config.rest_held() or 0) >= selfprotect.REMOUNT_WAIT_S:
@@ -964,9 +976,9 @@ After=local-fs.target arx-firewall.service
 Before=network-pre.target cloud-init-local.service arx.service shutdown.target
 Wants=network-pre.target
 Conflicts=shutdown.target
-# After the mounts of the directory where it writes its state, when it has its own (only order: a mount that fails does
-# not keep it from starting).
-After=var.mount var-lib.mount var-lib-arx.mount
+# Not ordered after the mounts of its state directory: one that waits for the network (a network mount) would make a
+# cycle with network-pre.target. If one is still to come when it starts, it listens and keeps what it would write in
+# memory and in /run; once it is mounted, it starts again to see it.
 StartLimitIntervalSec=300
 StartLimitBurst=30
 

@@ -2599,6 +2599,10 @@ After=local-fs.target sysinit.target
 Before=ssh.service sshd.service cron.service crond.service systemd-user-sessions.service
 # Before the guard: at boot it is up before the guard starts.
 Before=arx.service
+# After the mounts of its state and log directories, when they have their own (only order: a mount that fails does not
+# keep it from starting, and nothing stops the gate when they are unmounted). With a network mount, the gate starts once
+# it is mounted: its state is there.
+After=var.mount var-lib.mount var-lib-arx.mount var-log.mount var-log-arx.mount
 
 [Service]
 Type=notify

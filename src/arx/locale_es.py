@@ -9592,6 +9592,8 @@ ES = {
     "nothing legitimate mounts something over Arx's directories while it runs (a mount that arrives late after boot also shows like this): look at who mounted it and what is under it":
         "nada legítimo monta algo sobre los directorios de Arx mientras está en marcha (un montaje que llega tarde tras "
         "el arranque también se ve así): mira quién lo montó y qué hay debajo",
+    "DNS watch: the mount of its directory arrived ({units}); starting again to see it":
+        "Vigía del DNS: llegó el montaje de su directorio ({units}); vuelve a arrancar para verlo",
     "DNS watch: its directory is not mounted yet; starting again to see it when it is back":
         "vigía de DNS: su directorio aún no está montado; vuelve a arrancar para verlo cuando vuelva",
     "a shutdown is in progress: Arx's gate takes codes again when it ends or is cancelled":

@@ -240,6 +240,13 @@ ExecStart={systemctl} start arx.service
 def revive_timer_text() -> str:
     return """[Unit]
 Description=Arx - every 15 minutes, start it again if it is down after a failure
+# Only order (see arx.service): with the default dependencies, starting it requires sysinit.target, and after a
+# cancelled shutdown that stopped it, it would start sysinit.target again with all it wants (local-fs.target too).
+DefaultDependencies=no
+After=sysinit.target time-set.target
+Before=timers.target
+Conflicts=shutdown.target
+Before=shutdown.target
 
 [Timer]
 OnBootSec=15min

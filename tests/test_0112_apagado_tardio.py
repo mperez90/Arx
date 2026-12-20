@@ -841,11 +841,15 @@ class WhatSystemdStartsOnItsOwn(t._Gate):
 
     def test_the_units_only_go_after_what_they_need(self):
         for text in (service.revive_unit_text(), service.down_unit_text("/usr/bin/arx"),
-                     service.unit_text("/usr/bin/arx")):
+                     service.unit_text("/usr/bin/arx"), service.revive_timer_text()):
             lines = text.splitlines()
             self.assertIn("DefaultDependencies=no", lines)
             self.assertIn("Conflicts=shutdown.target", lines)
             self.assertFalse([x for x in lines if x.startswith(("Requires=", "Wants=", "BindsTo=", "Requisite="))])
+        timer = service.revive_timer_text().splitlines()
+        self.assertIn("After=sysinit.target time-set.target", timer)
+        self.assertIn("Before=timers.target", timer)
+        self.assertIn("WantedBy=timers.target", timer)
         unit = service.unit_text("/usr/bin/arx").splitlines()
         self.assertTrue([x for x in unit if x.startswith("After=") and "network-online.target" in x])   # la red, orden
 
@@ -1139,16 +1143,124 @@ class TheDirectoriesOfThisBoot(t._Clean):
         self.assertEqual(selfprotect.mount_unit_name("/"), "-.mount")
 
     def test_the_units_only_go_after_the_mounts(self):
-        """Ni el guardián ni el vigía dependen de un montaje para arrancar: si falla, arrancan igual y esperan a sus
-        directorios (el gate pide los montajes)."""
+        """Ni el guardián ni el gate dependen de un montaje para arrancar: van después (solo orden); si falla, arrancan
+        igual y esperan a sus directorios (el gate pide los montajes). El vigía, que va antes que la red, no va después
+        de ellos (con un montaje de red sería un ciclo): espera a que lleguen sin escribir nada en su lugar."""
         from arx.modules import dnsearly, service
-        for text in (service.unit_text("/usr/bin/arx"), dnsearly.unit_text("/usr/bin/arx")):
+        for text in (service.unit_text("/usr/bin/arx"), gate.unit_text("/usr/bin/arx"), dnsearly.unit_text("/usr/bin/arx")):
             lines = text.splitlines()
             self.assertFalse([x for x in lines if x.startswith(("RequiresMountsFor", "Requires=", "BindsTo="))
                               and "mount" in x])
-            self.assertTrue([x for x in lines if x.startswith("After=") and "var-lib-arx.mount" in x])
-        self.assertFalse([x for x in dnsearly.unit_text("/usr/bin/arx").splitlines() if "var-log" in x])
-        self.assertFalse([x for x in gate.unit_text("/usr/bin/arx").splitlines() if x.startswith("RequiresMountsFor")])
+        for text in (service.unit_text("/usr/bin/arx"), gate.unit_text("/usr/bin/arx")):
+            after = [x for x in text.splitlines() if x.startswith("After=") and "var-lib-arx.mount" in x]
+            self.assertTrue(after)
+            self.assertIn("var-log-arx.mount", " ".join(after))
+        dns = dnsearly.unit_text("/usr/bin/arx").splitlines()
+        self.assertIn("Before=network-pre.target cloud-init-local.service arx.service shutdown.target", dns)
+        self.assertFalse([x for x in dns if x.startswith("After=") and ".mount" in x])
+
+
+class AMountStillToCome(t._Clean):
+    """Al arrancar el vigía (antes que la red), el montaje de su directorio puede estar aún por llegar (de red, o con
+    nofail): hasta que llega no escribe nada en su lugar, y entonces vuelve a arrancar para verlo."""
+
+    def setUp(self):
+        super().setUp()
+        self.jobs = [("var-lib-arx.mount", "start"), ("network-online.target", "start")]
+        self.state = {"var-lib-arx.mount": "inactive"}
+        for p in (mock.patch.object(sdbus, "list_jobs", lambda path=None, ids=False: self.jobs),
+                  mock.patch.object(sdbus, "show_many", lambda names, props, path=None:
+                                    None if self.state is None else
+                                    {u: {"ActiveState": self.state.get(u, "inactive")} for u in names})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_the_pending_mounts_of_its_directories(self):
+        self.assertEqual(selfprotect.pending_mounts(["/var/lib/arx", "/var/log/arx"]), ["var-lib-arx.mount"])
+        self.jobs = [("var-log.mount", "start"), ("var-lib-arx.mount", "stop")]
+        self.assertEqual(selfprotect.pending_mounts(["/var/lib/arx", "/var/log/arx"]), ["var-log.mount"])
+        self.jobs = None
+        self.assertEqual(selfprotect.pending_mounts(["/var/lib/arx"]), [])
+
+    def test_settled_once_mounted_or_failed(self):
+        units = ["var-lib-arx.mount"]
+        self.assertFalse(selfprotect.mounts_settled(units))          # su arranque, aún en cola
+        self.jobs = []
+        self.state = {"var-lib-arx.mount": "activating"}
+        self.assertFalse(selfprotect.mounts_settled(units))
+        self.state = {"var-lib-arx.mount": "active"}
+        self.assertTrue(selfprotect.mounts_settled(units))
+        self.state = {"var-lib-arx.mount": "failed"}
+        self.assertTrue(selfprotect.mounts_settled(units))           # no llegará: el de ahora es el de este arranque
+        self.jobs = None
+        self.assertFalse(selfprotect.mounts_settled(units))          # sin poder saberlo, sigue esperando
+
+    def test_the_watch_rests_and_starts_again_when_it_arrives(self):
+        from arx.modules import dnsearly
+        clock = [100.0]
+        seen = {"resting": [], "steps": 0}
+        settled = [False]
+        test = self
+
+        class Watch:
+            sock = None
+            span = None
+            bound_error = "lab"
+            restart = None
+
+            def bind(self):
+                pass
+
+            def check_rule(self):
+                pass
+
+            def persist(self, force=False):
+                pass
+
+            def step(self):
+                seen["resting"].append(config.disk_resting())
+                seen["steps"] += 1
+                clock[0] += dnsearly.PENDING_EVERY_S
+                if seen["steps"] == 3:
+                    settled[0] = True                         # el montaje llegó
+                if seen["steps"] > 10:
+                    test.fail("no volvió a arrancar")
+
+            def new_code(self):
+                return False
+
+            def _drain_answers(self):
+                pass
+
+            def close(self):
+                pass
+
+        class Policy:
+            def __init__(self, *a, **kw):
+                pass
+
+            def install(self):
+                pass
+        self.addCleanup(config.disk_rest, False)
+        self.addCleanup(config._rest.update, held=None)
+        with mock.patch.object(dnsearly.sys, "platform", "linux"), \
+                mock.patch.object(dnsearly, "_preload", lambda: None), \
+                mock.patch.object(dnsearly, "Watch", Watch), \
+                mock.patch.object(gate, "_no_core_dumps", lambda: None), \
+                mock.patch.object(gate, "_forbid_processes", lambda label=None: None), \
+                mock.patch.object(gate, "_seccomp_no_processes", lambda: True), \
+                mock.patch.object(gate, "_sd_notify", lambda msg: None), \
+                mock.patch.object(selfprotect, "StopPolicy", Policy), \
+                mock.patch.object(selfprotect, "service_places", lambda: None), \
+                mock.patch.object(config, "enforce_rest", lambda roots=None: None), \
+                mock.patch.object(config, "places_away", lambda: []), \
+                mock.patch.object(dnsearly, "_shutdown_pending", lambda: False), \
+                mock.patch.object(selfprotect, "pending_mounts", lambda paths: ["var-lib-arx.mount"]), \
+                mock.patch.object(selfprotect, "mounts_settled", lambda units: settled[0]), \
+                mock.patch.object(dnsearly.signal, "signal", lambda *a: None), \
+                mock.patch.object(dnsearly.time, "monotonic", lambda: clock[0]):
+            self.assertEqual(dnsearly.run_service({}), 0)     # vuelve a arrancar (Restart=always)
+        self.assertTrue(seen["resting"] and all(seen["resting"]))   # hasta entonces, nada en su lugar
 
 
 class NoMaintenanceScopeWhileTheDiskRests(t._Clean):

@@ -4591,14 +4591,6 @@ class ShutdownWait:
         return now - self.clear_since >= PENDING_CONFIRM_S
 
 
-def _boot_id() -> str | None:
-    try:
-        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
-            return f.read(64).strip() or None
-    except OSError:
-        return None
-
-
 def _mark_doc() -> dict | None:
     """Lo que dice la marca: un fichero normal del mismo dueño (root), sin escritura para nadie más, con su comienzo."""
     try:
@@ -4720,6 +4712,35 @@ def active_mounts(paths: list[str]) -> list[str]:
             if (sdbus.show(unit, ("ActiveState",)) or {}).get("ActiveState") == "active":
                 out.append(unit)
     return out
+
+
+def pending_mounts(paths: list[str]) -> list[str]:
+    """De las unidades de montaje que cubren esas rutas, las que aún tienen su arranque pendiente (en el arranque del
+    sistema: un montaje de red, que espera a la red, o uno con nofail, que no va antes de local-fs.target). Sin poder
+    leer los trabajos, ninguna."""
+    from arx import sdbus
+    jobs = sdbus.list_jobs()
+    if not jobs:
+        return []
+    starting = {u for u, kind in jobs if kind == "start"}
+    out = []
+    for place in paths:
+        out += [u for u in mount_units_for(place) if u in starting and u not in out]
+    return out
+
+
+def mounts_settled(units: list[str]) -> bool:
+    """¿Ya no queda ningún arranque pendiente de esas unidades (montadas, o su montaje falló)? Sin poder saberlo, no."""
+    from arx import sdbus
+    if not units:
+        return True
+    jobs = sdbus.list_jobs()
+    if jobs is None:
+        return False
+    if any(u in units and kind == "start" for u, kind in jobs):
+        return False
+    got = sdbus.show_many(tuple(units), ("ActiveState",))
+    return got is not None and all((got.get(u) or {}).get("ActiveState") != "activating" for u in units)
 
 
 def local_fs_ready() -> bool:

@@ -721,7 +721,7 @@ $post
   mounted; rootside; echo "\$C0"; denied; echo "\$MID"
   count '"self_disk_away"'
   { systemctl list-jobs --no-legend; systemctl list-units --no-legend --state=active emergency.target; } | grep -c emergency
-  $extra; } > $f
+  ${extra:-:}; } > $f
 sync
 SH
   vsh "chmod 755 /var/lib/arxlab-$1.sh; rm -f $f; \
@@ -759,6 +759,13 @@ vsh "sed -i 's#^\(/srv/arxlab/arxlib.img /var/lib/arx ext4 \)loop 0 0#\1loop,_ne
 limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1; within 180 running || true
 check "D10n: /var/lib/arx, montaje de red (quiere network-online.target)" \
   vsh "systemctl show -p Wants var-lib-arx.mount | grep -q network-online.target"
+check "D10n: al arrancar, montado, sin ciclos de orden y con el gate, el vigía y el guardián en marcha" \
+  vsh "mountpoint -q /var/lib/arx && ! journalctl -b --no-pager -q | grep -qi 'ordering cycle' && \
+       systemctl is-active -q arx-gate arx-dnsearly arx"
+check "D10n: el vigía, que arranca antes que la red, espera al montaje y vuelve a arrancar para verlo" \
+  within 60 vsh "journalctl -b -u arx-dnsearly --no-pager -q | grep -q 'the mount of its directory arrived'"
+check "D10n: y nadie lo toma por otro sistema de ficheros montado encima" \
+  vsh "! grep self_place_covered /var/lib/arx/gate_events.jsonl | grep -q /var/lib/arx"
 latecancel d10n umount.target 90
 echo "  D10n (como D10, con /var/lib/arx de red; al final, network-online.target y local-fs.target): $LATE9"
 check "D10n: Arx vuelve con /var/lib/arx montado otra vez; lo apartado, en él; nada en el disco raíz" late_ok desmontado
