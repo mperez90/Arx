@@ -111,13 +111,31 @@ def _site_dirs() -> list[str]:
     return [d for d in dict.fromkeys(os.path.realpath(d) for d in dirs) if os.path.isdir(d)]
 
 
-def install_writers(argv: list[str] | None = None, pkg: str | None = None, sites: list[str] | None = None) -> list[str]:
+def _loaded_files() -> list[str]:
+    """Los ficheros de los módulos que este proceso tiene cargados, con su .pyc: el mismo intérprete y casi las mismas
+    importaciones que el servicio."""
+    out = []
+    for m in list(sys.modules.values()):
+        for attr in ("__file__", "__cached__"):
+            try:
+                f = getattr(m, attr, None)
+            except Exception:
+                continue
+            if isinstance(f, str) and os.path.isabs(f):
+                out.append(f)
+    return out
+
+
+def install_writers(argv: list[str] | None = None, pkg: str | None = None, sites: list[str] | None = None,
+                    modules: list[str] | None = None) -> list[str]:
     """B1 (rev-sudopath3): con una instalación con pip (arx_command lanza el módulo), quién que no sea root puede
     escribir el intérprete o el paquete de Arx, lo que hay dentro o una carpeta de encima (un venv de otro usuario,
     /usr/local/lib/python3.X/dist-packages de root:staff 2775 en Debian): esa persona sería root por la regla de sudo de
     `arx remote` y el ExecStart. R2 (rev-sudopath4): y lo que el intérprete ejecuta al arrancar aunque vaya con -I: cada
     carpeta de site-packages (quien pueda escribir en ella deja un .pth), sus .pth y los sitecustomize/usercustomize de
-    ahí y de la biblioteca estándar. Vacío si no es una instalación con pip o si solo root puede."""
+    ahí y de la biblioteca estándar. Y (rev-sudopath5) cada módulo cargado (`modules`, por omisión los de este
+    proceso), su .pyc y sus carpetas: un os.py escribible por otros dentro de una carpeta de root. Vacío si no es una
+    instalación con pip o si solo root puede."""
     argv = arx_command() if argv is None else argv
     if argv[1:3] != ["-I", "-m"]:
         return []
@@ -138,6 +156,17 @@ def install_writers(argv: list[str] | None = None, pkg: str | None = None, sites
                     out += runcmd.mode_writers(p, os.lstat(p))
                 except OSError:
                     continue
+    looked = set()
+    for f in (_loaded_files() if modules is None else modules):
+        real = os.path.realpath(f)
+        for p in (f, real, os.path.dirname(f), os.path.dirname(real)):
+            if p in looked:
+                continue
+            looked.add(p)
+            try:
+                out += runcmd.mode_writers(p, os.lstat(p))
+            except OSError:
+                continue
     seen = 0
     for top, dirs, files in os.walk(pkg):   # __pycache__ también: lo que el intérprete carga en lugar del .py
         for n in dirs + files:
