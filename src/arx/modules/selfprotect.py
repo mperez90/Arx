@@ -3128,12 +3128,20 @@ class Keeper:
             self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
 
     def set_kernel_state(self, sessions, marked, fcaps=None, admins=None, nonadmins=None, zfs=None, exempt=None,
-                         strict_services=None, suid_pairs=None) -> None:
+                         strict_services=None, suid_pairs=None, tpm_origins=None) -> None:
         """Del guardián (por el socket, solo arx.service): las sesiones que se hicieron root con un su/sudo/doas/pkexec
         autenticado (rutas de su cgroup de sesión), los procesos que escalaron sin razón, los programas con
         cap_setuid/cap_setgid de fichero aprendidos (bloque 7: el gate comprueba él mismo la capacidad en cada uno) y
         (gatefix) quién administra y quién no, por uid, calculado allí con `sudo -n -l -U`, que el gate no puede lanzar,
-        y (gatefix3) los discos de los pools de ZFS, que allí dice `zpool`: el gate no lanza procesos."""
+        y (gatefix3) los discos de los pools de ZFS, que allí dice `zpool`: el gate no lanza procesos. gatepin: y de los
+        dueños de los ejecutables que pasan por el TPM, si la versión instalada la sirve un repositorio firmado (lo que
+        diría `apt-cache policy`, provenance.tell_origins)."""
+        if isinstance(tpm_origins, dict):
+            from arx.modules import provenance
+            before = dict(provenance._told.get("pkgs") or {})
+            provenance.tell_origins(tpm_origins)
+            if provenance._told["pkgs"] != before:
+                self._tpm_exes_at = 0.0       # los ejecutables del TPM, otra vez en la vuelta siguiente
         if isinstance(zfs, list):
             devs = sorted({d for d in zfs[:256] if _zfs_dev_ok(d)})
             self.zfs_at = time.monotonic()   # caduca como lo de quién administra (kguard.TOLD_TTL_S sin noticias)
@@ -3857,7 +3865,8 @@ class Keeper:
         elif op == "kcover_state" and is_service(pid):   # 0.1.2: solo el guardián verificado (N4 y gatefix 2), no sus hijos
             self.set_kernel_state(req.get("sessions"), req.get("marked"), req.get("fcaps"), req.get("admins"),
                                   req.get("nonadmins"), req.get("zfs"), exempt=req.get("exempt"),
-                                  strict_services=req.get("strict_services"), suid_pairs=req.get("suid_pairs"))
+                                  strict_services=req.get("strict_services"), suid_pairs=req.get("suid_pairs"),
+                                  tpm_origins=req.get("tpm_origins"))
             reply = {"ok": True}
         elif op in ("hold_mark", "hold_family", "hold_clear") and is_service(pid):   # N4: el guardián, no sus hijos
             reply = self._hold_op(req)   # 0.1.2 · lim-kernel (L1-8)
@@ -5395,16 +5404,25 @@ def relay_trusted(pid, timeout: float = 3.0) -> bool:
     nada al núcleo que se niegue (eso contaría como un intento contra los secretos). R2: lo que puede escribir quien no
     es el gate (ese estado, sin TPM o sin poder comprobar su sello desde aquí) no basta: además, el reto
     (relay_holds_secrets), que solo pasa quien sujeta los secretos."""
-    if pid is None or pid != _relay_main():
-        return False
+    return pid is not None and pid == relay_checked() and relay_holds_secrets(pid, timeout)
+
+
+def relay_checked() -> int | None:
+    """Lo de relay_trusted que no necesita el socket del relevo (rev-gatepin9): el proceso principal de su unidad con el
+    programa de Arx, registrado como relevo en el conjunto que anotó el gate de este arranque y con la guarda de ioctl y
+    bloqueos. El pid del relevo si todo vale; None si no. ask_gate lo hace ANTES de conectar (systemd puede tardar, y el
+    relevo atiende la petición con un plazo desde que acepta) y deja dentro solo el reto."""
+    pid = _relay_main()
+    if pid is None:
+        return None
     from arx.modules import bpflsm
     rec = gate_record()
     path = os.path.join(bpflsm.pin_root(), str((rec or {}).get("name") or ""))
     if recorded_set_ok(path, rec) or not relay_sender(pid, path):
-        return False
+        return None
     if not set_fd_guarded(path):
-        return False          # sin la guarda de ioctl y bloqueos en el conjunto, el reto no se pide (daría algo)
-    return relay_holds_secrets(pid, timeout)
+        return None           # sin la guarda de ioctl y bloqueos en el conjunto, el reto no se pide (daría algo)
+    return pid
 
 
 def set_fd_guarded(path: str) -> bool:
@@ -5518,8 +5536,8 @@ BUSY_RETRY_S = (0.2, 0.5, 1.0)
 
 def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = 8192) -> dict | None:
     """Pregunta al gate; None si no contesta, o si quien contesta no es el gate (un socket plantado). Con
-    path=RELAY_SOCK, al relevo de una actualización, comprobado (relay_trusted y el reto, gatepin R2) antes de mandarle
-    nada."""
+    path=RELAY_SOCK, al relevo de una actualización, comprobado (relay_checked antes de conectar y el reto, gatepin R2,
+    ya conectado) antes de mandarle nada."""
     relay = path == RELAY_SOCK
     r = None
     for wait in (0.0, *BUSY_RETRY_S):
@@ -5530,15 +5548,16 @@ def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = 819
         # socket no hay a quién preguntar, y tampoco se le pregunta a systemd
         if not os.path.exists(path):
             return None
-        gate = None if relay else _main_pid("arx-gate.service")
-        if not relay and gate is None:
+        # del relevo, lo mismo: todo lo que no necesita su socket, antes (rev-gatepin9); dentro, solo el reto
+        gate = relay_checked() if relay else _main_pid("arx-gate.service")
+        if gate is None:
             return None
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                 s.settimeout(timeout)
                 s.connect(path)
                 peer = _peer_pid(s)
-                if peer is None or not (relay_trusted(peer, timeout) if relay else peer == gate):
+                if peer is None or peer != gate or (relay and not relay_holds_secrets(peer, timeout)):
                     return None
                 r = exchange(s, req, limit)
         except (OSError, ValueError):
@@ -7018,6 +7037,14 @@ def run(args) -> int:
                       tr("  on disk        not encrypted (no TPM2 here)"))
                 print(tr("  gate memory    locked (never written to swap)") if gst.get("memory_locked") else
                       tr("  gate memory    not locked"))
+        from arx.redact import printable
+        sec_st = str(gst.get("secrets") or "")   # gatepin: el conjunto, si no está como debe
+        m = re.match(r"^kernel \((?:old programs|not mended): (.*)\)$", sec_st, re.S)
+        if m:
+            print(tr("  kernel guard   the set that guards the code secrets keeps programs of a previous gate ({why}); "
+                     "the gate tries again by itself", why=printable(m.group(1))))
+        elif sec_st.startswith(("error", "waiting: ")):
+            print(tr("  kernel guard   {state}", state=printable(sec_st)))
         if (kw := accounts.key_warning()):
             print("  " + kw)
         return 0

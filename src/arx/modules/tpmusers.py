@@ -86,6 +86,23 @@ def signed_intact(path: str) -> bool:
         return False
 
 
+def origins() -> dict[str, bool]:
+    """En el guardián (que puede preguntar a apt): de los dueños de los ejecutables de EXES que hay aquí, si la versión
+    instalada la sirve un repositorio firmado. Se lo manda al gate, que no lanza procesos (provenance.tell_origins)."""
+    from arx.modules import provenance
+    if not provenance.available():
+        return {}
+    out = {}
+    for _name, paths in EXES:
+        for p in paths:
+            if not os.path.exists(p):
+                continue
+            pkg = provenance.package_of(os.path.realpath(p)) or provenance.package_of(p)
+            if pkg and pkg.partition(":")[0] not in out:
+                out[pkg.partition(":")[0]] = bool(provenance.signed_origin(pkg, installed_only=True)[0])
+    return out
+
+
 def allowed_exes() -> dict[tuple[int, int], str]:
     """{(inodo, dispositivo del núcleo): nombre} de los ejecutables de EXES que hay aquí (siguiendo enlaces) y que son,
     sin tocar, los de un paquete firmado (M1: la ruta sola no basta)."""

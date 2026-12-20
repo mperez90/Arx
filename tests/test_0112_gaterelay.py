@@ -1566,18 +1566,34 @@ class N1TheClientChecksTheRelay(unittest.TestCase):
             self.assertFalse(self.trusted())
 
     def test_nothing_is_sent_to_an_unchecked_relay(self):
-        """El PoC de N1 (d): la clave y el código no salen hacia un relevo que no pasa la comprobación."""
-        with mock.patch.object(selfprotect, "relay_trusted", lambda pid, timeout=3.0: False):
-            got = selfprotect.ask_gate({"op": "authorize", "key": "la clave", "code": "123456"},
-                                       path=self.sock, timeout=2.0)
-        __import__("time").sleep(0.2)
-        self.assertIsNone(got)
-        self.assertEqual(self.fake.seen, [])
+        """El PoC de N1 (d): la clave y el código no salen hacia un relevo que no pasa la comprobación (ni la de antes de
+        conectar ni el reto)."""
+        for checked, holds in ((None, True), (31337, False), (4242, True)):
+            with mock.patch.object(selfprotect, "relay_checked", lambda: checked), \
+                    mock.patch.object(selfprotect, "relay_holds_secrets", lambda pid, timeout=3.0: holds):
+                got = selfprotect.ask_gate({"op": "authorize", "key": "la clave", "code": "123456"},
+                                           path=self.sock, timeout=2.0)
+            __import__("time").sleep(0.2)
+            self.assertIsNone(got, (checked, holds))
+            self.assertEqual(self.fake.seen, [])
 
     def test_with_the_check_it_is_asked(self):
-        with mock.patch.object(selfprotect, "relay_trusted", lambda pid, timeout=3.0: True):
+        with mock.patch.object(selfprotect, "relay_checked", lambda: 31337), \
+                mock.patch.object(selfprotect, "relay_holds_secrets", lambda pid, timeout=3.0: True):
             got = selfprotect.ask_gate({"op": "status"}, path=self.sock, timeout=2.0)
         self.assertTrue(got["ok"])
+
+    def test_rev9_what_needs_no_socket_goes_before_connecting(self):
+        """rev-gatepin9: la unidad, el programa, «who», el conjunto anotado y la guarda, antes de conectar (systemd
+        puede tardar y el relevo atiende con plazo desde que acepta); ya conectado, solo el reto."""
+        order = []
+        with mock.patch.object(selfprotect, "relay_checked", lambda: (order.append("checked"), 31337)[1]), \
+                mock.patch.object(selfprotect, "_peer_pid", lambda s: (order.append("connected"), 31337)[1]), \
+                mock.patch.object(selfprotect, "relay_holds_secrets",
+                                  lambda pid, timeout=3.0: (order.append("challenge"), True)[1]):
+            got = selfprotect.ask_gate({"op": "status"}, path=self.sock, timeout=2.0)
+        self.assertTrue(got["ok"])
+        self.assertEqual(order, ["checked", "connected", "challenge"])
 
     def test_without_the_ioctl_and_lock_guard_the_challenge_is_not_asked(self):
         """rev-gatepin7: sin file_ioctl y file_lock en el conjunto, el descriptor del reto daría algo: no se pide."""
@@ -2454,11 +2470,28 @@ class RevGatepin8(unittest.TestCase):
             loaded.append(1)
             k.totp_wait = False
         k._load_held = load
+        k._probe_ok = {5150}                 # n11 (rev-gatepin9): las sondas que ya había (del relevo) se suman, no se pierden
         with mock.patch.object(selfprotect, "is_service", lambda pid: True), \
                 mock.patch.object(selfprotect.Keeper, "_handover_proof", lambda self, req: None):
             got = k._dispatch("secrets_handover", {"path": SET, "probes": [4242]}, 9)
         self.assertEqual((got["ok"], loaded), (True, [1]))
         self.assertIn(4242, k._probe_ok)
+        self.assertIn(5150, k._probe_ok, "G4: se suman")
+
+    def test_rev9_n12_the_probes_add_up_on_a_normal_handover_too(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lock, k.state_lock = __import__("threading").Lock(), __import__("threading").RLock()
+        k.events, k.auth, k.accts = [], {}, {"accounts": {}}
+        k.sec, k.totp_wait, k.sec_state = None, True, "waiting"
+        k._probe_ok = {5150}
+
+        def establish(force=False):
+            k.sec = mock.Mock(path=SET)
+        k._establish_secrets = establish
+        with mock.patch.object(selfprotect, "is_service", lambda pid: True), \
+                mock.patch.object(selfprotect.Keeper, "_handover_proof", lambda self, req: None):
+            k._dispatch("secrets_handover", {"path": SET, "probes": [4242]}, 9)
+        self.assertEqual(k._probe_ok & {4242, 5150}, {4242, 5150})
 
     # ── m7: el hilo con registered False ──
     def test_the_thread_hands_over_when_the_gate_lost_its_registration(self):

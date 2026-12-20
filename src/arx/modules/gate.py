@@ -2625,7 +2625,9 @@ def run_service(cfg: dict | None = None) -> int:
         g.keeper = keeper
         # los programas del freno y del backend también son de Arx: nadie fuera de Arx los pide por su id (modguard)
         keeper.writer_health = writer.health   # Q2: lo que el guardián tiene que saber del escritor, por el socket
-        keeper.extra_fds = lambda: list(getattr(g.brake, "fds", None) or []) + [
+        # (los enlaces del freno van aparte, en brake.links: se enganchan y se sueltan según haga falta)
+        keeper.extra_fds = lambda: list(getattr(g.brake, "fds", None) or []) + \
+            list((getattr(g.brake, "links", None) or {}).values()) + [
             fd for fd in (getattr(g.bpf, k, None) for k in ("protect_fd", "denied_fd", "zones_fd", "prog_fd",
                                                               "link_fd", "hb_fd"))
             if isinstance(fd, int) and fd >= 0]

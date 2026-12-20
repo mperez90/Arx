@@ -345,6 +345,30 @@ def _trusted_yes_urls() -> list[str]:
     return urls
 
 
+# 0.1.2 (gatepin): arx-gate no lanza procesos (pkgdb.NO_PROCESSES). Lo que diría `apt-cache policy` de los paquetes que
+# le importan (los dueños de los ejecutables que pasan por el TPM, tpmusers) lo pregunta el guardián y se lo manda por el
+# socket (kcover_state); en el gate vale eso mientras sea reciente
+TOLD_TTL_S = 240.0
+TOLD_MAX = 64
+_told: dict = {"at": None, "pkgs": {}}
+
+
+def tell_origins(pkgs: dict) -> None:
+    """En el gate: lo que dijo el guardián, {paquete: ¿la versión instalada la sirve un repositorio firmado?}."""
+    _told["pkgs"] = {str(k): bool(v) for k, v in list((pkgs or {}).items())[:TOLD_MAX]
+                     if isinstance(k, str) and isinstance(v, bool)}
+    _told["at"] = time.monotonic()
+
+
+def _told_origin(pkg: str) -> tuple[bool, str] | None:
+    at = _told["at"]
+    if at is None or not 0 <= time.monotonic() - at <= TOLD_TTL_S or pkg not in _told["pkgs"]:
+        return None
+    if _told["pkgs"][pkg]:
+        return True, tr("served by a signed repository (as Arx's guardian found)")
+    return False, tr("the installed version is not served by a signed repository")
+
+
 def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
     """¿El paquete instalado vino de un repositorio firmado? (sí/no, de dónde).
 
@@ -379,6 +403,11 @@ def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
         return False, tr("the installed version is not served by a signed repository")
     # «local» sin installed_only: que el índice ya no liste la versión instalada (salió una más nueva) no la hace suelta
     # (B43); lo decide la tabla de apt como siempre (lo vio el laboratorio de CI con un openssh-server sin actualizar)
+    if pkgdb.NO_PROCESSES:
+        # arx-gate: sin `apt-cache`; lo que dijo el guardián (tell_origins), o todavía no se sabe (no se guarda en caché:
+        # la vez siguiente puede saberse)
+        told = _told_origin(pkg.partition(":")[0]) if installed_only else None
+        return told if told is not None else (False, tr("not known yet: Arx's guardian tells the gate"))
 
     def look():
         out = _q(["apt-cache", "policy", pkg.partition(":")[0]], strict=True)

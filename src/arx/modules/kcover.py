@@ -360,9 +360,12 @@ def _send_state(now: float) -> None:
     # gatefix3: los discos de los pools de ZFS (`zpool status`, que el gate no puede lanzar), para que el gate los
     # cuente entre los montados que nadie escribe en crudo
     st["zfs"] = _quiet(lambda: kguard._zfs_devices() if kguard.zfs_mounted() else [], [])
+    # gatepin: lo que diría `apt-cache policy` de los dueños de los ejecutables que pasan por el TPM (el gate no lo lanza)
+    from arx.modules import tpmusers
+    st["tpm_origins"] = _quiet(tpmusers.origins, {})
     sig = (tuple(st["sessions"]), tuple(st["marked"]), tuple(st.get("fcaps") or ()), tuple(st.get("admins") or ()),
            tuple(st.get("nonadmins") or ()), tuple(st["zfs"]), st["strict_services"],
-           tuple(sorted(st["exempt"].items())), tuple(st["suid_pairs"]))
+           tuple(sorted(st["exempt"].items())), tuple(st["suid_pairs"]), tuple(sorted(st["tpm_origins"].items())))
     if sig == _state.get("sent") and now - (_state.get("sent_at") or -1e9) < 60:
         return
     if selfprotect.ask_gate({"op": "kcover_state", **st}, timeout=1.0) is not None:

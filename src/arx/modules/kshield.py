@@ -1472,8 +1472,9 @@ class PinStore:
     def pin(self, fd: int, name: str) -> bool:
         """Clava `fd` con ese nombre, sustituyendo lo que hubiera (al soltar el viejo, su enlace se desengancha: el nuevo
         ya está enganchado, así que no hay hueco). Primero a un nombre temporal y rename; si bpffs no lo admite, borrar
-        y clavar."""
-        final, tmp = self.path(name), self.path(f".{name}.new")
+        y clavar. El temporal, sin punto: bpffs niega los nombres con punto (EPERM), y con él siempre se borraba antes de
+        clavar (un gate que muriera entre las dos cosas dejaba sin clavar el rastreador)."""
+        final, tmp = self.path(name), self.path(f"{name}-new")
         try:
             if os.path.lexists(tmp):
                 os.unlink(tmp)

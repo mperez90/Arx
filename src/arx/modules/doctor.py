@@ -1054,6 +1054,42 @@ def check_gate_pin(c: dict) -> dict:
         return _check("gate_pin", OK, tr("bpf-lsm backend pinned in the self-protection set: the kernel keeps the "
                                          "protection while the gate comes back"))
     return _check("gate_pin", OK, tr("bpf-lsm backend lives with the gate (self-protection off or not pinned yet)"))
+SECRETS_OLD = re.compile(r"^kernel \((?:old programs|not mended): (.*)\)$", re.S)
+
+
+def check_gate_secrets(c: dict) -> dict:
+    """0.1.2 (gatepin): el conjunto que guarda en el núcleo los secretos de los códigos de las cuentas, según el gate
+    (status.secrets): con los programas de ahora, esperando a que se lo pasen, o con los de un gate anterior que aún no
+    pudo sustituir (lo reintenta solo)."""
+    from arx.modules import selfprotect
+    st = selfprotect.ask_gate({"op": "status"}) or {}
+    if not st:
+        return _check("gate_secrets", OK, tr("not checked: the gate does not answer (see the service check)"))
+    state = str(st.get("secrets") or "")
+    if state in ("", "off"):
+        return _check("gate_secrets", OK, tr("the accounts' code secrets are not guarded in the kernel here "
+                                             "(self-protection off or no bpf LSM)"))
+    if state == "kernel":
+        return _check("gate_secrets", OK, tr("the accounts' code secrets are guarded in the kernel, also with the gate "
+                                             "stopped (pinned set)") if st.get("secrets_pinned") else
+                      tr("the accounts' code secrets are guarded in the kernel while the gate runs"))
+    m = SECRETS_OLD.match(state)
+    if m:
+        return _check("gate_secrets", WARN, tr("the set that guards the accounts' code secrets keeps programs of a "
+                                               "previous gate ({why}); the gate tries again by itself", why=m.group(1)),
+                      tr("if it lasts, look at  journalctl -u arx-gate"))
+    if state.startswith("waiting"):
+        return _check("gate_secrets", WARN, tr("the gate waits for the guardian to hand over the set that guards the "
+                                               "accounts' code secrets ({state}): meanwhile no account code can be "
+                                               "checked", state=state), tr("look at  arx protect status"))
+    if state.startswith("unpinned"):
+        return _check("gate_secrets", WARN, tr("the accounts' code secrets are guarded in the kernel only while the gate "
+                                               "runs ({state})", state=state),
+                      tr("mount bpffs at /sys/fs/bpf to keep them guarded when it stops"))
+    return _check("gate_secrets", WARN, tr("the set that guards the accounts' code secrets: {state}", state=state),
+                  tr("look at  journalctl -u arx-gate"))
+
+
 def check_kshield(c: dict) -> dict:
     """El escudo del núcleo (kguard, kshield y su linaje) según el gate: si un programa que este núcleo admite no cargó
     (el verificador lo rechazó, un enlace que no engancha), se dice cuál y por qué; no basta con que el gate esté vivo."""
@@ -1190,7 +1226,7 @@ def check_dns_boot(c: dict) -> dict:
     return _check("dns_boot", OK, " · ".join(parts))
 
 
-CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", check_gate_pin), ("exec_watch", check_exec_watch),
+CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", check_gate_pin), ("gate_secrets", check_gate_secrets), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
