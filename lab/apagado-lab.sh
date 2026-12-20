@@ -735,7 +735,9 @@ check "E2: el guardián, el vigía y el gate arrancan igual" within 120 v system
 sleep 20
 G2=$(gate_pid)
 I2=$(vsh "stat -c %i /var/lib/arx")
-RM2=$(vsh "rm -rf /var/lib/arx 2>&1 | tail -2; mkdir -m 700 /var/lib/arx 2>&1")
+# fuera de su ruta primero (Arx sigue escribiendo: un rm -rf en su sitio puede no acabar nunca de vaciarlo), y borrado
+RM2=$(vsh "mv /var/lib/arx /var/lib/arx.borrado && rm -rf /var/lib/arx.borrado 2>&1 | tail -2; \
+           mkdir -p -m 700 /var/lib/arx 2>&1")
 echo "  E2b: /var/lib/arx, inodo $I2 antes y $(vsh "stat -c %i /var/lib/arx") después${RM2:+ · $RM2}"
 gate_again() { local g; g=$(gate_pid); [ -n "$g" ] && [ "$g" != 0 ] && [ "$g" != "$G2" ] && v systemctl is-active -q arx-gate; }
 check "E2b: /var/lib/arx borrado: el gate vuelve a arrancar (antes, pid $G2)" within 90 gate_again
