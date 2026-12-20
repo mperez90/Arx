@@ -783,18 +783,19 @@ kill -KILL "$K1"; sleep 40
 P1=$(systemctl show -p MainPID --value arx); A1=$(systemctl is-active arx)
 # sshd otra vez (sin arrastrar nada) y sin auth.log (el apagado paró rsyslog, si lo hay, y el lab aparta el fichero):
 # en reposo, el guardián sigue leyendo el diario de sshd
+# (lo que escribe sshd al arrancar basta: unos intentos fallidos desde 127.0.0.1 seguidos de las sesiones del lab
+# desde la misma IP son, para Arx, una cuenta tomada, y la cierra)
 mv /var/log/auth.log /var/log/auth.log.arxlab 2>/dev/null
+for i in $(seq 45); do [ -s /run/arx/journal-sshd.cursor ] && break; sleep 2; done
+C1=$(cat /run/arx/journal-sshd.cursor 2>/dev/null | cut -c1-40)
 systemctl start --job-mode=ignore-requirements ssh.socket 2>/dev/null
 systemctl start --job-mode=ignore-requirements ssh.service 2>/dev/null || \
   systemctl start --job-mode=ignore-requirements sshd.service 2>/dev/null
 AUTH=$(test -e /var/log/auth.log && echo con-auth.log || echo sin-auth.log)
-C1=$(cat /run/arx/journal-sshd.cursor 2>/dev/null | cut -c1-40)
-for i in 1 2 3 4 5 6; do ssh -o BatchMode=yes -o ConnectTimeout=3 -o StrictHostKeyChecking=no \
-  -o UserKnownHostsFile=/dev/null arxlab-nadie@127.0.0.1 true 2>/dev/null; done
 sleep 70
 C2=$(cat /run/arx/journal-sshd.cursor 2>/dev/null | cut -c1-40)
 SSHR=$([ -n "$C2" ] && [ "$C2" != "$C1" ] && echo avanza || echo quieto)
-sleep 690
+sleep 620
 K2=$(systemctl show -p MainPID --value arx); kill -KILL "$K2"; sleep 40
 P2=$(systemctl show -p MainPID --value arx); A2=$(systemctl is-active arx); TM2=$(systemctl is-active arx-revive.timer)
 DOWN=$(journalctl --since "@$T0" -u arx-down --no-pager | grep -cE 'Starting (arx-down|Arx - report)')
