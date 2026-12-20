@@ -150,7 +150,10 @@ class _Maintainer(unittest.TestCase):
         def status(v, fetch=True):
             got = offline(v, fetch=False)
             return got if got[0] == "found" or not fetch else (self.pages, None)
+        self.sums = {}   # R2: el SHA256SUMS firmado de cada publicación (sin red: lo que diga la prueba)
+        from arx import repoindex
         for target, name, value in ((relsig, "load_maintainers", lambda path=None: self.keys),
+                                    (repoindex, "release_sums", lambda v, fetch=True, get=None: self.sums.get(v)),
                                     (relsig, "statement_status", status), (relsig, "_STATEMENT_HW", [False]),
                                     (pkgseal, "_SELF_HW", [False]), (rpmtrust, "_SELF_HW", [False]),
                                     (rpmtrust, "_self_mem", {})):

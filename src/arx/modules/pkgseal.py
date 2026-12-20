@@ -992,6 +992,68 @@ def _self_download(st: tuple[bytes, str], s: dict, keys: list, budget: list[int]
     return None
 
 
+def _sha256_of(path: str) -> str | None:
+    h = hashlib.sha256()
+    try:
+        with open(path, "rb") as f:
+            while chunk := f.read(1 << 20):
+                h.update(chunk)
+    except OSError:
+        return None
+    return h.hexdigest()
+
+
+def _self_by_sums(s: dict, data, download: bool, budget: list[int]) -> tuple[str | None, str | None] | None:
+    """R2 (tercera revisión): sin declaración del mantenedor, el SHA256SUMS de la publicación de esa versión en GitHub,
+    firmado con la llave del repositorio que Arx lleva dentro (repoindex.release_sums). Un .deb cuyas sumas cuadran es
+    el publicado: su manifiesto, contra lo instalado. None si esa versión no tiene sumas firmadas (una candidata, o sin
+    red); «unavailable» si las tiene pero su .deb no está a mano ni se pudo bajar."""
+    import urllib.request
+
+    from arx import repoindex
+    from arx.modules import aptchain
+    sums = repoindex.release_sums(s["version"], fetch=download)
+    if not sums:
+        return None
+    names = [n for n in sums if re.fullmatch(r"arx(?:_[0-9A-Za-z.~+%-]{1,60})?_(?:all|" + re.escape(s["arch"])
+                                             + r")\.deb", n)]
+    wanted = {sums[n]: n for n in names}
+    for deb in aptchain.local_debs(s["name"], s["version"], s["arch"]):
+        if _sha256_of(str(deb)) in wanted:
+            m = aptchain.deb_manifest(deb)
+            if m:
+                return aptchain.compare(m, data, s["conffiles"]), m["sha256"]
+    if not download or not names:
+        return "unavailable", None
+    tmpdir = config.state_dir() / "pkgdebs-dl"
+    try:
+        os.makedirs(tmpdir, mode=0o700, exist_ok=True)
+    except OSError:
+        return "unavailable", None
+    for name in names[:2]:
+        dest = str(tmpdir / f"self-{hashlib.sha256(name.encode()).hexdigest()[:16]}.deb")
+        url = repoindex.RELEASE_URL.format(tag=str(s["version"]).replace("~", "")) + name
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Arx"})
+            with urllib.request.urlopen(req, timeout=30) as r, \
+                    open(dest, "wb", opener=lambda p, f: os.open(p, f, 0o600)) as out:
+                n = 0
+                while chunk := r.read(1 << 20):
+                    n += len(chunk)
+                    if n > min(SELF_DOWNLOAD_MAX, budget[1]):
+                        raise OSError("too big")
+                    out.write(chunk)
+            budget[1] -= n
+            if _sha256_of(dest) == sums[name] and (m := aptchain.deb_manifest(dest)):
+                return aptchain.compare(m, data, s["conffiles"]), m["sha256"]
+        except Exception:  # noqa: BLE001 - sin red: se intenta en la pasada siguiente
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                os.unlink(dest)
+    return "unavailable", None
+
+
 def _verify_self(s: dict, download: bool, budget: list[int], rec: dict) -> tuple[str | None, str | None]:
     """H12: (nivel, sha256 del .deb) del paquete de Arx contra la declaración firmada por su mantenedor. «signed» o
     «mismatch» (contra un .deb que la declaración nombra), «unsigned» (Pages dice que esa versión no tiene declaración:
@@ -1025,6 +1087,12 @@ def _verify_self(s: dict, download: bool, budget: list[int], rec: dict) -> tuple
                 return aptchain.compare(m, data, s["conffiles"]), m["sha256"]
     if not asked:
         status, st = _self_statement(s["version"], download, rec)
+    if status != "found":
+        by_sums = _self_by_sums(s, data, download, budget)   # R2: lo publicado con SHA256SUMS firmado
+        if by_sums is not None:
+            if by_sums[0] != "unavailable":
+                rec["self"] = {"ver": s["version"], "at": int(time.time()), "status": "found"}
+            return by_sums
     told = rec.get("self") if isinstance(rec.get("self"), dict) else {}
     had = told.get("ver") == s["version"] and told.get("status") == "found"
     if status != "unknown":

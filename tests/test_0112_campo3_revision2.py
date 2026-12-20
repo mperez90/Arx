@@ -16,6 +16,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import ast  # noqa: E402
+import json  # noqa: E402
 import glob  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
@@ -32,7 +33,7 @@ sys.path.insert(0, os.path.join(ROOT, "src"))
 sys.path.insert(0, HERE)
 
 import _pgptest  # noqa: E402
-from test_0112_campo3_paquetes import MidTransaction  # noqa: E402
+from test_0112_campo3_paquetes import MidTransaction, OwnPackageDeb  # noqa: E402
 from test_0112_campo3_revision import head, human, journal_split, samba_wrap  # noqa: E402
 
 from arx import openpgp, relsig, repoindex  # noqa: E402
@@ -96,6 +97,54 @@ class OnlyNewlinesCut(unittest.TestCase):
                                     and "b" not in mode.value and not any(c in mode.value for c in "wax+")):
                     bad.append(f"{path}:{node.lineno} open")
         self.assertEqual(bad, [])
+
+
+class CrlfReaders(unittest.TestCase):
+    """La sonda poc_deteccion3_crlf: con N1, los lectores de configuración dan lo mismo con CRLF que con LF (textlines
+    quita el «\r» de un «\r\n»)."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def both(self, name, text, fn):
+        outs = []
+        for nl in ("\n", "\r\n"):
+            p = os.path.join(self.tmp, name + ("-crlf" if nl == "\r\n" else "-lf"))
+            with open(p, "w", newline="") as f:
+                f.write(text.replace("\n", nl))
+            outs.append(fn(p))
+        self.assertEqual(outs[0], outs[1], name)
+
+    def test_the_configuration_readers(self):
+        from arx.modules import cfgsem
+        from arx.textio import textread
+        self.both("sshd", "PermitRootLogin no\nPasswordAuthentication yes\nInclude /etc/ssh/sshd_config.d/*.conf\n"
+                  "Match User x\n  ForceCommand /bin/true\n", lambda p: cfgsem.lines(textread(p)))
+        self.both("sudoers", "Defaults env_reset\n%sudo ALL=(ALL:ALL) ALL\n#includedir /etc/sudoers.d\n",
+                  lambda p: cfgsem.lines(textread(p), sudoers=True))
+        self.both("unit", "[Service]\nExecStart=/opt/app/run.sh --x\nUser=app\n",
+                  lambda p: cfgsem.systemd_unit(textread(p)))
+        self.both("deb822", "Types: deb\nURIs: http://deb.example.org/debian\nSuites: stable\nComponents: main\n"
+                  "Trusted: yes\n", lambda p: cfgsem.apt_sources(textread(p), deb822=True))
+        self.both("list", "deb [trusted=yes] http://x/ stable main\n", lambda p: cfgsem.apt_sources(textread(p)))
+        self.both("repo", "[r]\nbaseurl=http://x/\ngpgcheck=0\nenabled=1\n", lambda p: cfgsem.dnf_repos(textread(p)))
+        self.both("aptconf", 'APT::Get::AllowUnauthenticated "true";\n', lambda p: cfgsem.apt_conf(textread(p)))
+        self.both("smb", "[global]\n   workgroup = W\n   log level = 1\n[share]\n   path = /srv\n",
+                  lambda p: smbwatch.audited(textread(p)))
+
+        def webu(p):
+            crlf = p.endswith("crlf")
+            htp, conf = p + ".htpasswd", p + ".conf"
+            with open(htp, "w", newline="") as f:
+                f.write("ana:$apr1$x\nluis:$apr1$y\n".replace("\n", "\r\n" if crlf else "\n"))
+            with open(conf, "w", newline="") as f:
+                f.write(f"server {{\n  location / {{\n    auth_basic_user_file {htp};\n  }}\n}}\n"
+                        .replace("\n", "\r\n" if crlf else "\n"))
+            authsvc._web_users_mem.update(sig=None, users=None)
+            return sorted(authsvc.web_users((conf,)) or [])
+        self.both("web", "x", webu)
+        authsvc._web_users_mem.update(sig=None, users=None)
 
 
 class _SambaDir(unittest.TestCase):
@@ -250,28 +299,35 @@ def _flow(src=ATT, sport=40000, state="TIME_WAIT", dport=445, dst=HOST, assured=
             "assured": assured}
 
 
+def reset_smbwatch():
+    smbwatch._seen.clear()
+    smbwatch._obs.clear()
+    smbwatch._state.update(fill_at=-1e9, full_until=0.0, told=-1e9, ports=None, ports_at=-1e9, mode=None, ih_at=-1e9,
+                           status=None, status_at=-1e9)
+
+
 class CounterNotBlindNotTrigger(unittest.TestCase):
     def setUp(self):
-        self.reset()
-        self.addCleanup(self.reset)
+        reset_smbwatch()
+        self.addCleanup(reset_smbwatch)
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
         for obj, name, value in ((smbwatch, "served", lambda: True), (response, "_is_linux_root", lambda: True),
                                  (response, "_nft_available", lambda: True), (smbwatch, "ports", lambda: (139, 445))):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
+        p = mock.patch.dict(os.environ, {"ARX_STATE_DIR": self.tmp})
+        p.start()
+        self.addCleanup(p.stop)
 
-    @staticmethod
-    def reset():
-        smbwatch._seen.clear()
-        smbwatch._obs.clear()
-        smbwatch._client.clear()
-        smbwatch._state.update(fill_at=-1e9, full_until=0.0, told=-1e9, ports=None, ports_at=-1e9)
-
-    def sweep(self, flows, hot=(ATT,), now=None, local=(HOST,), metered=True, full=None):
+    def sweep(self, flows, hot=(ATT,), now=None, local=(HOST,), metered=True, full=None, fails=(), sessions=None,
+              accepted=()):
         with mock.patch.object(smbwatch, "hot", lambda read=None: list(hot)), \
+                mock.patch.object(smbwatch, "failing", lambda read=None: list(fails)), \
                 mock.patch.object(smbwatch, "fill", lambda read=None: dict(full or {})):
-            return smbwatch.sweep(now=now or time.time(), flows=flows, local=set(local), accepted=set(),
-                                  logged=set(), ensure_fn=lambda: metered)
+            return smbwatch.sweep(now=now or time.time(), flows=flows, local=set(local), accepted=set(accepted),
+                                  logged=set(), ensure_fn=lambda: metered, status_fn=lambda: dict(sessions or {}))
 
     def test_u5_n2_with_the_meter_full_the_connections_are_counted_in_conntrack(self):
         """N2: SYN falsificados no llenan nada (solo cuenta una conexión completa); si aun así un set se llena, se
@@ -288,20 +344,63 @@ class CounterNotBlindNotTrigger(unittest.TestCase):
         out = self.sweep([_flow(sport=42000 + i) for i in range(25)], hot=(), metered=False)
         self.assertEqual([(f["kind"], f["target"]["ip"]) for f in out], [("auth_bruteforce", ATT)])
 
-    def test_n3_an_office_behind_nat_with_30_computers(self):
-        """Treinta equipos tras una IP: sus sesiones (445) siguen abiertas; al arrancar, cada uno abre y cierra
-        alguna más (139 a la vez que 445). Se mira OPEN_S antes de decidir, y con sesiones largas hace falta
-        EXEMPT_FACTOR veces más."""
+    def test_n3_an_office_behind_nat_is_a_client_by_its_accounts(self):
+        """Treinta equipos tras una IP, con sus cuentas en Samba (smbstatus): sus conexiones cortas (139 a la vez que
+        445 al arrancar) necesitan diez veces más; si se reconectan todos a la vez, igual."""
         now = time.time()
         sessions = [_flow(sport=50000 + i, state="ESTABLISHED") for i in range(30)]
         closed = [_flow(sport=51000 + i, dport=139) for i in range(45)]
-        for k in range(8):   # 4 min de barridos cada 30 s
-            out = self.sweep(sessions + closed, now=now + 30 * k)
-            self.assertEqual(out, [], k)
-        # todos se reconectan a la vez (un corte de red): sus sesiones de antes se cierran y abren otras
+        users = {ATT: {"ana", "luis"}}
+        for k in range(8):
+            self.assertEqual(self.sweep(sessions + closed, now=now + 30 * k, sessions=users), [], k)
         again = [_flow(sport=54000 + i, state="ESTABLISHED") for i in range(30)]
         gone = [_flow(sport=50000 + i) for i in range(30)]
-        self.assertEqual(self.sweep(again + gone + closed, now=now + 300), [])
+        self.assertEqual(self.sweep(again + gone + closed, now=now + 300, sessions=users), [])
+
+    def test_r1_an_open_connection_without_an_account_exempts_nothing(self):
+        """La sonda de la tercera revisión: 12 intentos por minuto, una conexión por intento, con una conexión anónima a
+        IPC$ abierta todo el rato. smbstatus la da con la cuenta de invitado: no es cliente, y se dice en el minuto 2."""
+        t0 = time.time()
+        hold = _flow(sport=50000, state="ESTABLISHED")
+        first = None
+        for k in range(0, 61):
+            now = t0 + 60 * k
+            n = int((now - t0) / 60 * 12)
+            flows = [hold] + [_flow(sport=40000 + i) for i in range(max(0, n - 24), n)]
+            got = self.sweep(flows, now=now, sessions={})
+            if got:
+                first = k
+                break
+        self.assertEqual(first, 2)
+
+    def test_r1_being_a_client_never_cancels_the_mark_without_pause(self):
+        now = time.time()
+        out = []
+        for k in range(int(smbwatch.HOT_SUSTAINED_S // 30) + 2):
+            out = self.sweep([_flow(sport=40000)], now=now + 30 * k, sessions={ATT: {"ana"}}, accepted=(ATT,))
+            if out:
+                break
+        self.assertEqual([f["target"]["ip"] for f in out], [ATT])
+        self.assertIn("minutos", out[0]["detail"])
+
+    def test_r3_samba_refusals_are_a_brute_force_even_on_one_connection(self):
+        """R3: una herramienta que prueba todas sus contraseñas por la misma conexión (SMB2 admite otro SESSION_SETUP
+        tras un fallo) no deja conexiones que contar; los rechazos de Samba, sí."""
+        one = [_flow(sport=40000, state="ESTABLISHED")]
+        out = self.sweep(one, hot=(), fails=(ATT,))
+        self.assertEqual([(f["kind"], f["fp_key"]) for f in out], [("auth_bruteforce", f"auth_bruteforce|smb-fail|{ATT}")])
+        reset_smbwatch()
+        # una cuenta de la casa que falla mucho desde una IP con clientes: solo si no para en HOT_SUSTAINED_S
+        now = time.time()
+        self.assertEqual(self.sweep(one, hot=(), fails=(ATT,), sessions={ATT: {"ana"}}, now=now), [])
+        out = self.sweep(one, hot=(), fails=(ATT,), sessions={ATT: {"ana"}}, now=now + smbwatch.HOT_SUSTAINED_S)
+        self.assertEqual([f["target"]["ip"] for f in out], [])   # hueco de más que su caducidad: empieza otra vez
+        for k in range(1, int(smbwatch.HOT_SUSTAINED_S // 30) + 2):
+            out = self.sweep(one, hot=(), fails=(ATT,), sessions={ATT: {"ana"}}, now=now + smbwatch.HOT_SUSTAINED_S
+                             + 30 * k)
+            if out:
+                break
+        self.assertEqual([f["fp_key"] for f in out], [f"auth_bruteforce|smb-fail|{ATT}"])
 
     def test_n3_a_scanner_that_leaves_its_jobs_is_never_marked(self):
         """Un escáner que deja un trabajo por minuto en la carpeta compartida no pasa del medidor (no se marca); y
@@ -323,17 +422,9 @@ class CounterNotBlindNotTrigger(unittest.TestCase):
         self.assertEqual([f["target"]["ip"] for f in self.sweep(far, hot=("2a01:4f8:dead::77",), local=own)],
                          ["2a01:4f8:dead::77"])
 
-    def test_n3_a_brute_force_with_connections_in_flight_waits_one_sweep_and_is_said(self):
-        now = time.time()
-        out = []
-        for k in range(8):
-            flows = [_flow(sport=40000 + j) for j in range(10 * (k + 1))] + \
-                [_flow(sport=60000 + k, state="ESTABLISHED")]   # la del intento de ese momento, distinta cada vez
-            out = self.sweep(flows, now=now + 30 * k)
-            if out:
-                break
+    def test_a_brute_force_with_connections_in_flight_is_said_at_once(self):
+        out = self.sweep([_flow(sport=40000 + j) for j in range(20)] + [_flow(sport=60000, state="ESTABLISHED")])
         self.assertEqual([f["target"]["ip"] for f in out], [ATT])
-        self.assertEqual(k, 1)   # un barrido más: las conexiones de un intento no se quedan
 
     def test_a_long_marked_ip_without_sessions_is_said_even_reusing_its_port(self):
         """Una IP que reutiliza su puerto de origen no suma conexiones distintas en conntrack, pero el núcleo la cuenta
@@ -347,6 +438,46 @@ class CounterNotBlindNotTrigger(unittest.TestCase):
         self.assertEqual([f["target"]["ip"] for f in out], [ATT])
         self.assertIn("minutos", out[0]["detail"])
 
+    def test_r7_a_declared_monitor_is_not_counted(self):
+        """R7: lo dicho solo por sus conexiones queda como candidato a monitor; declarado, ya no cuenta (sus rechazos,
+        sí)."""
+        out = self.sweep([_flow(sport=40000 + j) for j in range(25)])
+        self.assertEqual(len(out), 1)
+        self.assertIn(f"smb-monitor:{ATT}", out[0]["fix"])
+        with mock.patch.object(smbwatch, "_read", lambda path: "[global]\n   log level = 1 auth_audit:3\n"):
+            props = [p["id"] for p in smbwatch.proposals()]
+        self.assertIn(f"smb-monitor:{ATT}", props)
+        with mock.patch.object(response, "record", lambda e: None):
+            self.assertIn("hecho", smbwatch.apply(f"smb-monitor:{ATT}"))
+        self.assertIn(f"smb-monitor:{ATT}", smbwatch.applied())
+        reset_smbwatch()
+        self.assertEqual(self.sweep([_flow(sport=41000 + j) for j in range(60)]), [])
+        self.assertEqual(len(self.sweep([_flow(sport=42000)], hot=(), fails=(ATT,))), 1)   # sus rechazos, sí
+        with mock.patch.object(response, "record", lambda e: None):
+            smbwatch.revert(f"smb-monitor:{ATT}")
+        self.assertEqual(smbwatch.monitors(), [])
+
+
+class SmbStatus(unittest.TestCase):
+    def test_r1_only_sessions_with_an_account_make_a_client(self):
+        js = json.dumps({"sessions": {
+            "1": {"remote_machine": "198.51.100.70", "username": "ana", "uid": 1001},
+            "2": {"remote_machine": "198.51.100.42", "username": "nobody", "uid": 65534},
+            "3": {"remote_machine": "198.51.100.43", "username": "", "uid": 65534},
+            "4": {"remote_machine": "2a01:4f8::9", "username": "luis", "uid": 1002}}})
+        text = ("Samba version 4.22.4\nPID     Username     Group        Machine                                   "
+                "Protocol Version  Encryption           Signing\n" + "-" * 60 + "\n"
+                "1234    ana          ana          198.51.100.70 (ipv4:198.51.100.70:51234)  SMB3_11  -  partial\n"
+                "1235    nobody       nogroup      198.51.100.42 (ipv4:198.51.100.42:40000)  SMB3_11  -  -\n")
+        for out, want in ((js, {"198.51.100.70", "2a01:4f8::9"}), (text, {"198.51.100.70"})):
+            smbwatch._state.update(status=None, status_at=-1e9)
+
+            class R:
+                returncode = 0
+                stdout = out
+            got = smbwatch.account_sessions(run=lambda argv, **kw: R())
+            self.assertEqual(set(got), want)
+        smbwatch._state.update(status=None, status_at=-1e9)
 
 
 class SambaPorts(unittest.TestCase):
@@ -471,8 +602,11 @@ class SignedIndex(unittest.TestCase):
                 mock.patch.object(repoindex, "_trusted_now", lambda: self.now):
             repoindex._mem.update(at=-1e9, releases=None)
             self.assertIs(repoindex.published("0.1.3"), True)
-            self.assertIs(repoindex.published("0.1.4rc1"), False)
-            self.assertIs(repoindex.published("0.1.3~rc9".replace("~rc9", "")), True)
+            self.assertIs(repoindex.published("0.1.3~rc9"), False)   # una candidata de algo ya publicado
+            self.assertIs(repoindex.published("0.1.2.1"), False)
+            # R4: lo que es más nuevo que todo el índice, el índice no lo sabe (Pages desfasado, un índice viejo)
+            self.assertIsNone(repoindex.published("0.1.4rc1"))
+            self.assertIsNone(repoindex.published("0.1.4"))
 
     def test_what_proves_nothing(self):
         rogue = _pgptest.Key(b"\x22" * 32)
@@ -510,6 +644,104 @@ class SignedIndex(unittest.TestCase):
             for pub, want in ((False, "absent"), (None, "unknown"), (True, "unknown")):
                 with mock.patch.object(repoindex, "published", lambda v, fetch=True, p=pub: p):
                     self.assertEqual(relsig.statement_status("0.1.4rc1")[0], want)
+
+
+class ReleaseSums(unittest.TestCase):
+    """R2: sin llave del mantenedor, el SHA256SUMS de la publicación firmado con la llave del repositorio."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        p = mock.patch.dict(os.environ, {"ARX_STATE_DIR": self.tmp})
+        p.start()
+        self.addCleanup(p.stop)
+        self.key = _pgptest.Key(b"\x31" * 32)
+        p = mock.patch.object(repoindex, "certs", lambda: openpgp.read_keyring(self.key.keyring()))
+        p.start()
+        self.addCleanup(p.stop)
+        self.sums = b"%s  arx_all.deb\n%s  arx.noarch.rpm\n" % (b"a" * 64, b"b" * 64)
+
+    def asc(self, data, key=None):
+        import base64
+        sig = (key or self.key).detached(data)
+        b64 = base64.b64encode(sig).decode()
+        crc = base64.b64encode(openpgp._crc24(sig).to_bytes(3, "big")).decode()
+        return ("-----BEGIN PGP SIGNATURE-----\n\n" + b64 + "\n=" + crc + "\n-----END PGP SIGNATURE-----\n").encode()
+
+    def test_signed_sums_declare_and_are_cached_only_if_they_verify(self):
+        files = {"SHA256SUMS": self.sums, "SHA256SUMS.asc": self.asc(self.sums)}
+        calls = []
+
+        def get(url):
+            calls.append(url)
+            return files.get(url.rsplit("/", 1)[1])
+        got = repoindex.release_sums("0.1.2", get=get)
+        self.assertEqual(got, {"arx_all.deb": "a" * 64, "arx.noarch.rpm": "b" * 64})
+        self.assertTrue(calls[0].startswith("https://github.com/mperez90/Arx/releases/download/v0.1.2/"))
+        calls.clear()
+        self.assertEqual(repoindex.release_sums("0.1.2", get=get), got)   # de la caché, sin red
+        self.assertEqual(calls, [])
+        rogue = _pgptest.Key(b"\x32" * 32)
+        files["SHA256SUMS.asc"] = self.asc(self.sums, rogue)
+        self.assertIsNone(repoindex.release_sums("0.1.3", get=get))      # firmado por otra llave
+        files["SHA256SUMS.asc"] = self.asc(self.sums)
+        files["SHA256SUMS"] = self.sums.replace(b"a" * 64, b"c" * 64)
+        self.assertIsNone(repoindex.release_sums("0.1.4", get=get))      # cambiado después de firmar
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "release-sums", "0.1.4.SHA256SUMS")))
+        self.assertIsNone(repoindex.release_sums("0.1.5rc1", get=lambda url: None))   # una candidata no lleva firma
+
+
+class StableWithoutMaintainerKeys(OwnPackageDeb):
+    """R2 y la sonda poc_deteccion3_nokeys: un 0.1.2 estable instalado de la publicación, sin llave de mantenedor, sin
+    declaración, con Pages contestando 404 y el índice sin Arx-Releases."""
+
+    def test_r2_the_signed_sums_of_its_publication_declare_it(self):
+        self.pages = "unknown"
+        with mock.patch.object(relsig, "load_maintainers", lambda path=None: []):
+            deb = self.put("0.1.2", statement=False)
+            import hashlib
+            self.sums["0.1.2"] = {"arx_all.deb": hashlib.sha256(deb).hexdigest()}
+            self.update()
+            st = pkgseal.load()
+            self.assertEqual(st["pkgs"]["arx:all"].get("lvl"), "signed")
+            st["pkgs"]["arx:all"]["at"] = int(time.time()) - 2 * pkgseal.PENDING_MAX_S
+            with mock.patch.object(pkgseal, "load", lambda: st):
+                self.assertEqual([f for f in pkgseal.findings(known=()) if f["kind"] == "pkg_unverified"], [])
+
+    def test_r2_a_tampered_package_against_its_signed_sums_is_tamper(self):
+        self.pages = "unknown"
+        import hashlib
+        from test_0112_lim_confianza_manifiestos import make_deb as mk
+        published = mk("arx", "0.1.2", "all", {"usr/bin/arx": b"#!/bin/sh\nexec python3 -m arx \"$@\"\n"})
+        with mock.patch.object(relsig, "load_maintainers", lambda path=None: []):
+            self.put("0.1.2", files={"usr/bin/arx": b"#!/bin/sh\nevil\n"}, statement=False)
+            self.sums["0.1.2"] = {"arx_all.deb": hashlib.sha256(published).hexdigest()}
+            served = {"arx_all.deb": published}
+
+            class Resp:
+                def __init__(self, data):
+                    self.data = data
+
+                def read(self, n=-1):
+                    out, self.data = self.data[:n], self.data[n:]
+                    return out
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+            with mock.patch("urllib.request.urlopen",
+                            lambda req, timeout=None: Resp(served[req.full_url.rsplit("/", 1)[1]])):
+                self.update()
+        # el publicado (el de las sumas) se baja de la publicación y no es lo instalado
+        self.assertEqual(pkgseal.load()["pkgs"]["arx:all"].get("lvl"), "mismatch")
+        self.assertIn("manifest_mismatch", self.r.kinds())
+
+
+for _n in list(vars(OwnPackageDeb)):
+    if _n.startswith("test_"):
+        setattr(StableWithoutMaintainerKeys, _n, None)
 
 
 class ThirtyMinutesForReal(MidTransaction):
@@ -553,6 +785,52 @@ class ThirtyMinutesForReal(MidTransaction):
             with mock.patch.object(pkgseal.time, "time", lambda: time.monotonic() * 0 + st["pkgs"][k]["deferred_since"]
                                    + pkgseal.BUSY_MAX_S + 1):
                 self.assertTrue(pkgseal.due())
+
+
+class LowFindings(unittest.TestCase):
+    def test_r5_block_age_uses_the_reading_of_this_decision(self):
+        from arx.modules.response import blocking, decide
+        now = datetime.now(timezone.utc)
+        b = {"revert": {"ip": ATT}, "applied_at": (now.replace(microsecond=0)).isoformat()}
+        with mock.patch.object(blocking, "_blocks_for_reading", lambda: [b]), \
+                mock.patch.object(blocking, "_load_blocks", side_effect=AssertionError("otra lectura entera")):
+            self.assertLess(decide._block_age(ATT, now), 5)
+
+    def test_r6_maintenance_output_keeps_a_lone_cr_inside_its_line(self):
+        from arx.modules import maintenance
+
+        class P:
+            _scope = None
+            returncode = 0
+
+            def communicate(self, input=None, timeout=None):
+                return b"ana\rroot 1\nlinea 2\n", b""
+
+            def close(self):
+                pass
+        with mock.patch.object(maintenance, "Popen", lambda argv, **kw: P()):
+            r = maintenance.run(["ss", "-tnp"], capture_output=True, text=True, timeout=5)
+        self.assertEqual(r.stdout, "ana\rroot 1\nlinea 2\n")
+        self.assertEqual(textlines(r.stdout), ["ana\rroot 1", "linea 2"])
+
+
+class OneSiteScript(unittest.TestCase):
+    def test_publication_and_refresh_build_the_site_with_the_same_script(self):
+        """Tercera revisión, punto 2: el bloque común en packaging/repo-site.sh, y repo-refresh con dry_run (llave
+        desechable, sin desplegar)."""
+        with open(os.path.join(ROOT, ".github", "workflows", "ci.yml"), encoding="utf-8") as f:
+            ci = f.read()
+        with open(os.path.join(ROOT, ".github", "workflows", "repo-refresh.yml"), encoding="utf-8") as f:
+            rr = f.read()
+        self.assertIn("packaging/repo-site.sh dist/arx_all.deb dist/arx.noarch.rpm site", ci)
+        self.assertIn("packaging/repo-site.sh rel/arx_all.deb rel/arx.noarch.rpm site", rr)
+        self.assertNotIn("all-from-tags", ci + rr)   # solo en el script
+        self.assertIn("      dry_run:\n", rr)
+        for name in ("Pages artifact", "Publish to GitHub Pages", "Signing key from the CI secret, checked against "
+                     "the published keyring"):
+            block = rr.split(f"- name: {name}\n", 1)[1].split("\n      - ", 1)[0]
+            self.assertIn("if: ${{ !inputs.dry_run }}", block, name)
+        self.assertIn("name: ${{ inputs.dry_run && 'repo-check' || 'github-pages' }}", rr)
 
 
 class TextsSayWhatArxDoes(unittest.TestCase):

@@ -304,7 +304,11 @@ def Popen(argv: list[str], cwd: str | None = None, env: dict | None = None,
 def run(argv: list[str], input=None, capture_output: bool = False,
         timeout: float | None = None, check: bool = False,
         cwd: str | None = None, env: dict | None = None, **kwargs) -> subprocess.CompletedProcess:
-    """CompletedProcess con el argv original y timeout que detiene también el scope."""
+    """CompletedProcess con el argv original y timeout que detiene también el scope. R6 (revisión de detección): en
+    modo texto, la salida se lee en bytes y se decodifica sin convertir un «\r» suelto en «\n» (como runcmd)."""
+    text = runcmd._text_mode(kwargs)
+    if text is not None and isinstance(input, str):
+        input = input.encode(*text)
     if capture_output:
         kwargs.setdefault("stdout", subprocess.PIPE)
         kwargs.setdefault("stderr", subprocess.PIPE)
@@ -328,6 +332,8 @@ def run(argv: list[str], input=None, capture_output: bool = False,
     except BaseException:
         proc.close()
         raise
+    if text is not None:
+        stdout, stderr = (x.decode(*text) if isinstance(x, (bytes, bytearray)) else x for x in (stdout, stderr))
     if proc._scope and proc.returncode == 1 and _scope_not_created(stderr):
         # systemd-run sale con 1 sin ejecutar nada si no pudo crear el scope: el mismo 1 que un
         # «dpkg-query -S: no es de ningún paquete». Una respuesta negativa tiene que venir del auxiliar.

@@ -11,6 +11,7 @@ verificar (sin red, caducado, más viejo que uno ya visto, o sin ese campo), no 
 from __future__ import annotations
 
 import email.utils
+import re
 import time
 
 from arx import config, openpgp
@@ -142,11 +143,109 @@ def _fetch() -> bytes | None:
     return data if len(data) <= MAX_INRELEASE else None
 
 
+_VERSION_RE = re.compile(r"^(\d+(?:\.\d+)*)(?:[~.-]?(a|b|rc)(\d*))?$")
+
+
+def version_key(version: str) -> tuple | None:
+    """Para ordenar versiones de Arx: 0.1.2rc3 < 0.1.2 < 0.1.2.1 < 0.1.3a1. None si no tiene esa forma."""
+    m = _VERSION_RE.match(str(version or "").replace("~", ""))
+    if not m:
+        return None
+    nums = tuple(int(x) for x in m.group(1).split("."))
+    nums += (0,) * (8 - len(nums))
+    pre = ({"a": 0, "b": 1, "rc": 2}[m.group(2)], int(m.group(3) or 0)) if m.group(2) else (9, 0)
+    return nums[:8] + pre
+
+
 def published(version: str, fetch: bool = True) -> bool | None:
     """¿Publicó el mantenedor esa versión (con su declaración)? True / False por el índice firmado; None si no se
-    puede saber. La versión de un .deb de una candidata lleva «~» (0.1.2~rc3) donde su etiqueta no (0.1.2rc3)."""
+    puede saber. La versión de un .deb de una candidata lleva «~» (0.1.2~rc3) donde su etiqueta no (0.1.2rc3). R4: un
+    índice no habla de lo que vino después de él: una versión más nueva que todas las que lista (Pages aún con el índice
+    de antes, o uno viejo aún vigente) es «no se sabe», nunca «no publicada»."""
     rel = releases(fetch)
     if rel is None:
         return None
     v = str(version or "")
-    return v in rel or v.replace("~", "") in rel
+    if v in rel or v.replace("~", "") in rel:
+        return True
+    mine, keys = version_key(v), [k for k in (version_key(r) for r in rel) if k is not None]
+    if mine is None or not keys or mine > max(keys):
+        return None
+    return False
+
+
+# ── R2 (tercera revisión): lo publicado en GitHub, sin llave del mantenedor ───────────────────────────────────────
+# Mientras el mantenedor no firme declaraciones (packaging/maintainers.allowed vacío), una versión estable instalada
+# desde su publicación (ARX_FROM=release) no tiene declaración: quedaba «no se sabe» y, a las 48 h, pkg_unverified alto
+# (H12). Toda versión estable publica SHA256SUMS y su firma SHA256SUMS.asc con la llave del repositorio (05-A1): la
+# misma que Arx lleva dentro. Si esa firma verifica, sus sumas declaran lo publicado: el paquete instalado que cuadra con
+# ellas está «declarado».
+RELEASE_URL = "https://github.com/mperez90/Arx/releases/download/v{tag}/"
+SUMS_MAX = 64 * 1024
+_SUM_RE = re.compile(r"^([0-9a-f]{64})\s+\*?([A-Za-z0-9._+-]{1,80})$")
+
+
+def _sums_dir():
+    return config.state_dir() / "release-sums"
+
+
+def parse_sums(text: str) -> dict[str, str]:
+    from arx.textio import textlines
+    out = {}
+    for line in textlines(text):
+        m = _SUM_RE.match(line.strip())
+        if m:
+            out[m.group(2)] = m.group(1)
+    return out
+
+
+def sums_ok(data: bytes, sig: bytes, now: float | None = None) -> bool:
+    """¿Firmó SHA256SUMS la llave del repositorio que Arx lleva dentro?"""
+    try:
+        return openpgp.verify_detached(sig, data, certs(), alive_at=_trusted_now() if now is None else now) is not None
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def release_sums(version: str, fetch: bool = True, get=None) -> dict[str, str] | None:
+    """{fichero: sha256} de la publicación de esa versión en GitHub, con SHA256SUMS.asc verificado; None si no la hay
+    (una candidata no lleva firma), no se pudo bajar o no verifica. A la caché va solo lo que verifica."""
+    tag = str(version or "").replace("~", "")
+    if not re.fullmatch(r"[0-9][0-9A-Za-z.+-]{0,40}", tag):
+        return None
+    d = _sums_dir()
+    p, ps = d / f"{tag}.SHA256SUMS", d / f"{tag}.SHA256SUMS.asc"
+    try:
+        with open(p, "rb") as f, open(ps, "rb") as g:
+            cached = f.read(SUMS_MAX + 1), g.read(SUMS_MAX + 1)
+    except OSError:
+        cached = None
+    if cached is not None and sums_ok(*cached):
+        return parse_sums(cached[0].decode("utf-8", "replace"))
+    if not fetch:
+        return None
+    get = get or _get
+    data, sig = get(RELEASE_URL.format(tag=tag) + "SHA256SUMS"), get(RELEASE_URL.format(tag=tag) + "SHA256SUMS.asc")
+    if data is None or sig is None or not sums_ok(data, sig):
+        return None
+    try:
+        import os
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        with open(p, "wb") as f:
+            f.write(data)
+        with open(ps, "wb") as f:
+            f.write(sig)
+    except OSError:
+        pass
+    return parse_sums(data.decode("utf-8", "replace"))
+
+
+def _get(url: str, limit: int = SUMS_MAX) -> bytes | None:
+    import urllib.request
+    try:
+        req = urllib.request.Request(url, headers={"User-Agent": "arx"})
+        with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as r:   # https fijo; lo que vale es la firma
+            data = r.read(limit + 1)
+    except Exception:  # noqa: BLE001 - sin red, o sin ese fichero: no se sabe
+        return None
+    return data if len(data) <= limit else None

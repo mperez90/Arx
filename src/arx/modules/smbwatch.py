@@ -2,29 +2,33 @@
 
 Con su configuración de serie, Samba 4.2x (Debian 13) no escribe ninguna línea de un inicio de sesión fallido: ni en
 /var/log/samba ni en el journal. authsvc no tiene nada que leer, y 3.000 contraseñas probadas en una hora pasaban sin
-un aviso. Esto lo ve sin configurar nada, por lo que hace una fuerza bruta contra SMB: una conexión por intento.
+un aviso. Esto lo ve sin configurar nada, en el núcleo (nftables, tabla de Arx), por dos caminos:
 
-Dos pasos, del más barato al que decide:
+  · Los rechazos (R3 de la tercera revisión: SMB2 admite otro SESSION_SETUP en la misma conexión tras un fallo, así que
+    una fuerza bruta no necesita una conexión por intento): cadena `smb_out`, desde output. Cada respuesta de Samba a un
+    SESSION_SETUP con STATUS_LOGON_FAILURE, en una conexión completa (`ct status assured`: la IP es de verdad), pasa por
+    un medidor por destino (`smbc_fail{4,6}`); la IP con más de FAIL_RATE rechazos (ráfaga FAIL_BURST) queda en
+    `smbc_failhot{4,6}`. Es la prueba directa: contraseñas que no valen, contadas por el núcleo.
+  · Las conexiones (las herramientas de una conexión por intento, también contra cuentas que no existen, que Samba
+    convierte en invitado sin un rechazo): cadena `smb_in`, desde input. Cada conexión a los puertos de Samba (`ports`:
+    los que escucha smbd y los de smb.conf, además de 139 y 445; N10) desde una IP que no es interna se cuenta UNA vez
+    (su `ct id` en `smbc_seen`) cuando habla SMB (su primer mensaje lleva la firma «SMB»; R7: un monitor que solo abre y
+    cierra la conexión no cuenta). El medidor por origen (`smbc_new{4,6}`) marca en `smbc_hot{4,6}` la IP que pasa de
+    METER_RATE (ráfaga METER_BURST). Un núcleo sin el desplazamiento «ih» de nftables cuenta toda conexión completa.
 
-  · Núcleo (nftables, cadena `smb_in` de la tabla de Arx, desde input): cada conexión a los puertos de Samba (`ports`:
-    los que escucha smbd y los de smb.conf, además de 139 y 445; N10) desde una IP que no es interna se cuenta UNA vez,
-    cuando se completa (`ct status assured`: el saludo TCP entero, que exige el SYN-ACK del servidor; un SYN
-    falsificado no llega ahí, N2), con su `ct id` en `smbc_seen` para no contarla dos veces. El medidor por origen
-    (`smbc_new{4,6}`) marca en `smbc_hot{4,6}` la IP que completa más de METER_RATE conexiones (ráfaga METER_BURST).
-  · Guardián (solo si hay alguna IP marcada): conntrack dice qué conexiones de esa IP ya se cerraron y cuáles siguen
-    abiertas. Con VERIFIED_MIN cerradas en VERIFY_WINDOW_S, sin ningún inicio de sesión aceptado desde esa IP en DAY_S
-    (lo que authsvc vio y el núcleo confirmó), es una fuerza bruta: `auth_bruteforce` alto sobre SMB, y Tier 1 bloquea
-    la IP como cualquier otra fuerza bruta. Una IP que sigue marcada sin pausa HOT_SUSTAINED_S, también.
+El guardián decide con lo marcado: más de FAIL_RATE rechazos, o VERIFIED_MIN conexiones completas y cerradas en
+VERIFY_WINDOW_S (conntrack), o marcada sin pausa HOT_SUSTAINED_S, es una fuerza bruta: `auth_bruteforce` alto sobre SMB,
+y Tier 1 la bloquea como cualquier otra.
 
-Lo que no cuenta (N3): las redes internas (la oficina, los contenedores) y el /64 de las interfaces del servidor, sus
-propias IP, las que tienen un inicio de sesión aceptado y, con EXEMPT_FACTOR veces más margen, la IP que mantuvo alguna
-sesión abierta OPEN_S en el último día (una oficina tras NAT, un equipo con sus unidades montadas: una fuerza bruta no
-mantiene una sesión; y si todos se reconectan a la vez, siguen siendo los mismos). Una IP marcada con sesiones abiertas
-se mira un barrido más (las de un intento duran un segundo); si se quedan, hasta OPEN_S antes de decidir. Si authsvc
-ya avisó de esa IP por los registros, no se avisa dos veces.
+Lo que no cuenta: las redes internas (la oficina, los contenedores) y el /64 de las interfaces del servidor, sus
+propias IP, los monitores que declaró el operador (propuesta smb-monitor:<ip>) y lo que authsvc ya dijo por los
+registros. R1: una IP con un cliente de verdad (un inicio de sesión CON CUENTA: el que vio authsvc en el registro de
+Samba y confirmó el núcleo, o una sesión que smbstatus da con una cuenta que no es la de invitado) necesita
+EXEMPT_FACTOR veces más; una conexión abierta, anónima o sin negociar, no la hace cliente. Y ser cliente nunca anula la
+marca sin pausa.
 
 Si un set del medidor se llena (N2) o el núcleo no sabe de `ct id`, las conexiones se cuentan en conntrack directamente
-(VERIFIED_MIN cerradas en FAST_WINDOW_S, como la ráfaga del medidor) y se avisa del set lleno.
+(VERIFIED_MIN cerradas en FAST_WINDOW_S) y se avisa del set lleno.
 
 Qué cuentas se probaron lo escribe Samba con su auditoría: `proposals()` ofrece activarla (y la marca de tiempo de sus
 mensajes, sin la que Arx no puede anclarlos: N11).
@@ -32,6 +36,7 @@ mensajes, sin la que Arx no puede anclarlos: N11).
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
 import re
 import shutil
@@ -44,8 +49,11 @@ from arx.textio import textlines
 
 PORTS = (139, 445)
 CHAIN = "smb_in"
-METER_RATE = "10/minute"     # conexiones completas sostenidas desde una IP…
+CHAIN_OUT = "smb_out"
+METER_RATE = "10/minute"     # conexiones SMB sostenidas desde una IP…
 METER_BURST = 20             # …o de golpe, antes de marcarla para mirarla
+FAIL_RATE = "2/minute"       # rechazos de Samba (contraseña que no vale) sostenidos hacia una IP…
+FAIL_BURST = 6               # …o de golpe: quien se equivoca unas pocas veces no llega; 12 por minuto, en 40 s
 METER_SIZE = 16384
 HOT_SIZE = 4096
 HOT_MIN = 2                  # la marca dura 2 min tras la última vez que pasó del medidor: sin pausa = sostenido
@@ -54,24 +62,27 @@ SEEN_MIN = 15
 VERIFIED_MIN = 20            # conexiones completas y ya cerradas: un cliente de verdad no hace esto en minutos
 VERIFY_WINDOW_S = 900
 FAST_WINDOW_S = 120          # contando en conntrack (sin medidor): VERIFIED_MIN cerradas en este tiempo
-OPEN_S = 180                 # una sesión abierta desde hace 3 min: un cliente que trabaja (N3)
 EXEMPT_FACTOR = 10
-HOT_SUSTAINED_S = 600        # marcada sin pausa 10 min: más de METER_RATE completas durante todo ese tiempo
+HOT_SUSTAINED_S = 600        # marcada sin pausa 10 min: más de METER_RATE durante todo ese tiempo
 FILL_EVERY_S = 300
 FILL_RATIO = 0.9
 TELL_FULL_S = 3600
+IH_RETRY_S = 3600            # sin «@ih» en este núcleo: se vuelve a probar cada hora
 DAY_S = 86400
 PORTS_MAX = 512              # conexiones recordadas por IP (lo contado)
 IPS_MAX = 256
+MONITORS_MAX = 64
+CANDIDATES_MAX = 16
 PORTS_TTL_S = 60
+STATUS_TTL_S = 20
 CLOSED_STATES = ("FIN_WAIT", "CLOSE_WAIT", "LAST_ACK", "TIME_WAIT", "CLOSE")
 INTERNAL = {4: ("10.0.0.0/8", "127.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "100.64.0.0/10", "169.254.0.0/16"),
             6: ("::1/128", "fc00::/7", "fe80::/10")}
 _OLD_SETS = ("smb_new4", "smb_new6", "smb_hot4", "smb_hot6")
 _seen: dict[str, dict] = {}    # ip → {(puerto de origen, puerto local): cuándo se vio completa y cerrada}
-_obs: dict[str, dict] = {}     # ip → {"first": t, "open": {(sport, dport): desde cuándo}, "hot": desde cuándo}
-_client: dict[str, float] = {}  # ip → la última vez que mantuvo una sesión abierta OPEN_S (N3)
-_state: dict = {"fill_at": -1e9, "full_until": 0.0, "told": -1e9, "ports": None, "ports_at": -1e9}
+_obs: dict[str, dict] = {}     # ip → {"hot": desde cuándo, "hot_at", "fail": desde cuándo, "fail_at"}
+_state: dict = {"fill_at": -1e9, "full_until": 0.0, "told": -1e9, "ports": None, "ports_at": -1e9, "mode": None,
+                "ih_at": -1e9, "status": None, "status_at": -1e9}
 
 
 def ports() -> tuple[int, ...]:
@@ -120,8 +131,9 @@ def conf_ports(text: str) -> list[int]:
     return out
 
 
-def marker() -> str:
-    return f"arx-smb2:{METER_RATE}:{METER_BURST}:{HOT_MIN}:{','.join(str(p) for p in ports())}"
+def marker(mode: str = "ih") -> str:
+    return f"arx-smb3:{mode}:{METER_RATE}:{METER_BURST}:{FAIL_RATE}:{FAIL_BURST}:{HOT_MIN}:" \
+        f"{','.join(str(p) for p in ports())}"
 
 
 def served() -> bool:
@@ -132,15 +144,20 @@ def served() -> bool:
     return sys.platform.startswith("linux") and any(os.path.exists(p) for p in sensors.SMBD_EXES)
 
 
-def ensure_cmds(listing: str) -> list[list[str]]:
-    """Lo que falta en la tabla de Arx para el medidor (vacío si ya está como debe)."""
+def ensure_cmds(listing: str, mode: str = "ih") -> list[list[str]]:
+    """Lo que falta en la tabla de Arx para los medidores (vacío si ya está como debe). `mode`: «ih» (con la firma SMB
+    de los mensajes y los rechazos de Samba) o «plain» (un núcleo sin el desplazamiento «ih»: toda conexión completa)."""
     from arx.modules import response
     T = ["nft", "add", "set", "inet", "arx"]
     cmds: list[list[str]] = []
     present = f"chain {CHAIN} " in listing
-    rebuild = marker() not in listing
-    if present and rebuild:
-        cmds.append(["nft", "flush", "chain", "inet", "arx", CHAIN])
+    present_out = f"chain {CHAIN_OUT} " in listing
+    rebuild = marker(mode) not in listing
+    if rebuild:
+        if present:
+            cmds.append(["nft", "flush", "chain", "inet", "arx", CHAIN])
+        if present_out:
+            cmds.append(["nft", "flush", "chain", "inet", "arx", CHAIN_OUT])
     for old in _OLD_SETS:   # los de 0.1.2rc (contaban SYN): fuera, una vez vacía la cadena que los usaba
         if f"set {old} " in listing:
             cmds.append(["nft", "delete", "set", "inet", "arx", old])
@@ -148,39 +165,74 @@ def ensure_cmds(listing: str) -> list[list[str]]:
         cmds.append(T + ["smbc_seen", "{", "typeof", "ct", "id;", "size", f"{SEEN_SIZE};", "flags", "dynamic,timeout;",
                          "timeout", f"{SEEN_MIN}m;", "}"])
     for fam, typ in ((4, "ipv4_addr"), (6, "ipv6_addr")):
-        if f"set smbc_new{fam} " not in listing:
-            cmds.append(T + [f"smbc_new{fam}", "{", "type", f"{typ};", "size", f"{METER_SIZE};", "flags",
-                             "dynamic,timeout;", "timeout", "2m;", "}"])
-        if f"set smbc_hot{fam} " not in listing:
-            cmds.append(T + [f"smbc_hot{fam}", "{", "type", f"{typ};", "size", f"{HOT_SIZE};", "flags",
-                             "dynamic,timeout;", "timeout", f"{HOT_MIN}m;", "}"])
+        for name, size, timeout in ((f"smbc_new{fam}", METER_SIZE, "2m"), (f"smbc_hot{fam}", HOT_SIZE, f"{HOT_MIN}m"),
+                                    (f"smbc_fail{fam}", METER_SIZE, "2m"),
+                                    (f"smbc_failhot{fam}", HOT_SIZE, f"{HOT_MIN}m")):
+            if f"set {name} " not in listing:
+                cmds.append(T + [name, "{", "type", f"{typ};", "size", f"{size};", "flags", "dynamic,timeout;",
+                                 "timeout", f"{timeout};", "}"])
     if not present:
         cmds.append(["nft", "add", "chain", "inet", "arx", CHAIN])
     if f"jump {CHAIN}" not in response._nft_chain(listing, "input"):
         cmds.append(["nft", "add", "rule", "inet", "arx", "input", "jump", CHAIN])
+    if mode == "ih":
+        if not present_out:
+            cmds.append(["nft", "add", "chain", "inet", "arx", CHAIN_OUT])
+        if f"jump {CHAIN_OUT}" not in response._nft_chain(listing, "output"):
+            cmds.append(["nft", "add", "rule", "inet", "arx", "output", "jump", CHAIN_OUT])
     if rebuild:
+        plist = ", ".join(str(p) for p in ports())
         R = ["nft", "add", "rule", "inet", "arx", CHAIN]
         for fam, ip in ((4, "ip"), (6, "ip6")):
             cmds.append(R + [ip, "saddr", "{", ", ".join(INTERNAL[fam]), "}", "return"])
-        cmds.append(R + ["tcp", "dport", "!=", "{", ", ".join(str(p) for p in ports()), "}", "return"])
+        cmds.append(R + ["tcp", "dport", "!=", "{", plist, "}", "return"])
         cmds.append(R + ["ct", "status", "assured", "ct", "id", "@smbc_seen", "return"])
+        smb = ["@ih,40,24", "0x534d42"] if mode == "ih" else []   # «SMB» tras la cabecera NetBIOS y el 0xFE/0xFF
         for fam, ip, nfp in ((4, "ip", "ipv4"), (6, "ip6", "ipv6")):
-            cmds.append(R + ["meta", "nfproto", nfp, "ct", "status", "assured", "add", "@smbc_seen", "{", "ct", "id",
-                             "}", "update", f"@smbc_new{fam}", "{", ip, "saddr", "limit", "rate", "over", METER_RATE,
-                             "burst", str(METER_BURST), "packets", "}", "update", f"@smbc_hot{fam}", "{", ip, "saddr",
-                             "}"] + (["comment", f'"{marker()}"'] if fam == 4 else []))
+            cmds.append(R + ["meta", "nfproto", nfp, "ct", "status", "assured", *smb, "add", "@smbc_seen", "{", "ct",
+                             "id", "}", "update", f"@smbc_new{fam}", "{", ip, "saddr", "limit", "rate", "over",
+                             METER_RATE, "burst", str(METER_BURST), "packets", "}", "update", f"@smbc_hot{fam}", "{",
+                             ip, "saddr", "}"] + (["comment", f'"{marker(mode)}"'] if fam == 4 else []))
+        if mode == "ih":
+            O = ["nft", "add", "rule", "inet", "arx", CHAIN_OUT]
+            for fam, ip in ((4, "ip"), (6, "ip6")):
+                cmds.append(O + [ip, "daddr", "{", ", ".join(INTERNAL[fam]), "}", "return"])
+            cmds.append(O + ["tcp", "sport", "!=", "{", plist, "}", "return"])
+            # SMB2: firma 0xFE «SMB», Status = STATUS_LOGON_FAILURE (0xC000006D, en little endian), Command =
+            # SESSION_SETUP (1): la respuesta de Samba a una contraseña que no vale
+            for fam, ip, nfp in ((4, "ip", "ipv4"), (6, "ip6", "ipv6")):
+                cmds.append(O + ["meta", "nfproto", nfp, "ct", "status", "assured", "@ih,32,32", "0xfe534d42",
+                                 "@ih,96,32", "0x6d0000c0", "@ih,128,16", "0x0100", "update", f"@smbc_fail{fam}", "{",
+                                 ip, "daddr", "limit", "rate", "over", FAIL_RATE, "burst", str(FAIL_BURST), "packets",
+                                 "}", "update", f"@smbc_failhot{fam}", "{", ip, "daddr", "}"])
     return cmds
 
 
-def ensure(listing: str | None = None, run=None) -> bool:
+def ensure(listing: str | None = None, run=None, now: float | None = None) -> bool:
+    """Los medidores en su sitio: con la firma SMB y los rechazos («ih») si el núcleo lo admite; si no, toda conexión
+    completa («plain»), y se vuelve a probar «ih» cada IH_RETRY_S."""
     from arx.modules import response
     run = run or (lambda c: response._run_nft_cmds(c, own=True))
     if listing is None:
         listing = response._table_listing()
     if not listing:
         return False
-    cmds = ensure_cmds(listing)
-    return run(cmds) if cmds else True
+    mono = time.monotonic() if now is None else now
+    modes = ["ih", "plain"] if _state.get("mode") != "plain" or mono - _state["ih_at"] >= IH_RETRY_S else ["plain"]
+    for mode in modes:
+        cmds = ensure_cmds(listing, mode)
+        if not cmds:
+            _state["mode"] = mode
+            return True
+        if mode == "ih" and _state.get("mode") == "plain":
+            _state["ih_at"] = mono
+        if run(cmds):
+            _state["mode"] = mode
+            return True
+        if mode == "ih":
+            _state["ih_at"] = mono
+            listing = response._table_listing() or listing
+    return False
 
 
 def _ips(els) -> list[str]:
@@ -198,10 +250,17 @@ def _ips(els) -> list[str]:
 
 
 def hot(read=None) -> list[str]:
-    """Las IP que el medidor del núcleo tiene marcadas ahora."""
+    """Las IP que el medidor de conexiones del núcleo tiene marcadas ahora."""
     from arx.modules import nftnl
     read = read or nftnl.set_elements
     return [ip for fam in (4, 6) for ip in _ips(read(f"smbc_hot{fam}"))]
+
+
+def failing(read=None) -> list[str]:
+    """Las IP a las que Samba rechaza contraseñas por encima de FAIL_RATE, según el núcleo."""
+    from arx.modules import nftnl
+    read = read or nftnl.set_elements
+    return [ip for fam in (4, 6) for ip in _ips(read(f"smbc_failhot{fam}"))]
 
 
 def fill(read=None) -> dict[str, tuple[int, int]]:
@@ -210,7 +269,8 @@ def fill(read=None) -> dict[str, tuple[int, int]]:
     read = read or nftnl.set_elements
     out = {}
     for name, size in (("smbc_seen", SEEN_SIZE), ("smbc_new4", METER_SIZE), ("smbc_new6", METER_SIZE),
-                       ("smbc_hot4", HOT_SIZE), ("smbc_hot6", HOT_SIZE)):
+                       ("smbc_hot4", HOT_SIZE), ("smbc_hot6", HOT_SIZE), ("smbc_fail4", METER_SIZE),
+                       ("smbc_fail6", METER_SIZE)):
         els = read(name)
         if isinstance(els, list) and len(els) >= FILL_RATIO * size:
             out[name] = (len(els), size)
@@ -254,15 +314,115 @@ def completed(flows: list[dict], ips: set[str], local: set[str]) -> dict[str, se
     return {ip: {k[0] for k in keys} for ip, keys in observe(flows, ips, local)[0].items()}
 
 
-def _skip(ip: str, own: set[str], accepted: set[str], logged: set[str], nets: list | None = None) -> bool:
+def _skip(ip: str, own: set[str], logged: set[str], nets: list | None = None) -> bool:
     from arx.modules import authsvc
-    if ip in own or ip in accepted or ip in logged or authsvc._internal(ip, own):   # (también su /64: authsvc)
+    if ip in own or ip in logged or authsvc._internal(ip, own):   # (también su /64: authsvc)
         return True
     try:
         a = ipaddress.ip_address(ip)
     except ValueError:
         return True
     return any(a in n for n in (nets if nets is not None else own_nets(own)))
+
+
+def _in(ip: str, nets: list) -> bool:
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return False
+    return any(a in n for n in nets)
+
+
+# ── R1: quién es cliente ──────────────────────────────────────────────────────
+_ANON = {"", "nobody", "guest", "anonymous", "nfsnobody"}
+
+
+def _guest_account() -> str:
+    m = re.search(r"^\s*guest\s*account\s*=\s*(\S+)", _read(SMB_CONF) or "", re.I | re.M)
+    return m.group(1).lower() if m else "nobody"
+
+
+def parse_status(text: str) -> dict[str, set[str]]:
+    """{ip: cuentas} de las sesiones de `smbstatus -b` (JSON de Samba ≥ 4.16, o su tabla de texto)."""
+    out: dict[str, set[str]] = {}
+    try:
+        j = json.loads(text)
+    except ValueError:
+        j = None
+    if isinstance(j, dict):
+        for sess in (j.get("sessions") or {}).values():
+            if not isinstance(sess, dict):
+                continue
+            ip = str(sess.get("remote_machine") or "").strip("[]")
+            if sess.get("uid") in (65534, "65534"):
+                continue
+            out.setdefault(ip, set()).add(str(sess.get("username") or "").lower())
+        return out
+    for line in textlines(text):
+        m = re.match(r"^\s*\d+\s+(\S+)\s+\S+\s+(\S+)\s+\(ip(?:v4|v6):", line)
+        if m:
+            out.setdefault(m.group(2).strip("[]"), set()).add(m.group(1).lower())
+    return out
+
+
+def account_sessions(run=None, now: float | None = None) -> dict[str, set[str]]:
+    """{ip: cuentas} con una sesión de Samba abierta CON CUENTA (ni anónima ni de invitado), según smbstatus. Se
+    pregunta solo cuando hay que decidir, y como mucho cada STATUS_TTL_S."""
+    mono = time.monotonic() if now is None else now
+    if _state["status"] is not None and mono - _state["status_at"] < STATUS_TTL_S:
+        return _state["status"]
+    run = run or runcmd.run
+    tool = shutil.which("smbstatus") or "/usr/bin/smbstatus"
+    text = ""
+    for argv in ([tool, "-b", "--json"], [tool, "-b"]):
+        try:
+            r = run(argv, capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        if r.returncode == 0 and (r.stdout or "").strip():
+            text = r.stdout
+            break
+    anon = _ANON | {_guest_account()}
+    got = {ip: users - anon for ip, users in parse_status(text).items()}
+    _state.update(status={ip: u for ip, u in got.items() if u}, status_at=mono)
+    return _state["status"]
+
+
+# ── R7: los monitores que declaró el operador ─────────────────────────────────
+MONITORS = "smb-monitors.json"
+
+
+def _monitors_path():
+    return config.state_dir() / MONITORS
+
+
+def monitors() -> list[str]:
+    st = config.read_json(_monitors_path(), {}) or {}
+    return [str(x) for x in (st.get("monitors") or [])][:MONITORS_MAX]
+
+
+def monitor_nets() -> list:
+    out = []
+    for m in monitors():
+        try:
+            out.append(ipaddress.ip_network(m, strict=False))
+        except ValueError:
+            continue
+    return out
+
+
+def _note_candidate(ip: str, now: float) -> None:
+    """Una IP que se dijo solo por sus conexiones (sin un rechazo de Samba): si es un monitor, se puede declarar."""
+    st = config.read_json(_monitors_path(), {}) or {}
+    cand = {k: v for k, v in (st.get("candidates") or {}).items() if now - float(v) < DAY_S * 7}
+    cand[ip] = now
+    while len(cand) > CANDIDATES_MAX:
+        cand.pop(min(cand, key=cand.get))
+    st["candidates"] = cand
+    try:
+        config.write_json(_monitors_path(), st)
+    except OSError:
+        pass
 
 
 def _fill_check(now: float, read) -> list[dict]:
@@ -286,9 +446,20 @@ def _fill_check(now: float, read) -> list[dict]:
              "fp_key": "saturation|smbwatch"}]
 
 
+def _continuous(obs: dict, key: str, on: bool, now: float) -> float | None:
+    """Desde cuándo está marcada sin pausa (vista en cada barrido, sin huecos de más que su caducidad), o None."""
+    if not on:
+        obs[key] = None
+        return None
+    if not obs.get(key) or now - float(obs.get(key + "_at") or 0) > HOT_MIN * 60 + 60:
+        obs[key] = now
+    obs[key + "_at"] = now
+    return obs[key]
+
+
 def sweep(now: float | None = None, flows=None, read=None, local=None, accepted=None, logged=None,
-          ensure_fn=None) -> list[dict]:
-    """El medidor en su sitio, lo marcado por el núcleo (o, sin medidor, lo contado en conntrack) y la decisión."""
+          ensure_fn=None, status_fn=None) -> list[dict]:
+    """Los medidores en su sitio, lo que marcó el núcleo (o, sin medidor, lo contado en conntrack) y la decisión."""
     from arx.modules import authsvc, ctdump, recon, response
     if not served() or not (response._is_linux_root() and response._nft_available()):
         return []
@@ -297,24 +468,23 @@ def sweep(now: float | None = None, flows=None, read=None, local=None, accepted=
     out = _fill_check(now, read) if metered else []
     by_ct = not metered or now < _state["full_until"]
     nft_hot = set(hot(read)) if metered else set()
+    fail_hot = set(failing(read)) if metered else set()
     for ip in [k for k, v in _seen.items() if not any(now - t <= VERIFY_WINDOW_S for t in v.values())]:
         del _seen[ip]
-    for ip in [k for k in _obs if k not in nft_hot and k not in _seen]:
+    for ip in [k for k in _obs if k not in nft_hot and k not in fail_hot and k not in _seen]:
         del _obs[ip]
-    for ip, obs in _obs.items():
-        if ip not in nft_hot:
-            obs["hot"] = None
-    if not nft_hot and not by_ct:
+    if not nft_hot and not fail_hot and not by_ct:
         return out
     own = set(recon.local_ips()) if local is None else set(local)
-    accepted = authsvc.accepted_smb(now) if accepted is None else set(accepted)
     logged = authsvc.fired_ips("smb", now) if logged is None else set(logged)
-    nets = own_nets(own)
-    marked = {ip for ip in nft_hot if not _skip(ip, own, accepted, logged, nets)}
+    nets, mons = own_nets(own), monitor_nets()
+    # R7: un monitor declarado no cuenta por sus conexiones; sus rechazos, sí
+    marked = {ip for ip in nft_hot if not _in(ip, mons)} | set(fail_hot)
+    marked = {ip for ip in marked if not _skip(ip, own, logged, nets)}
     if by_ct:
         flows = ctdump.flows() if flows is None else flows
         for ip, keys in observe(flows, None, own)[0].items():
-            if _skip(ip, own, accepted, logged, nets):
+            if _skip(ip, own, logged, nets) or _in(ip, mons):
                 continue
             mem = _seen.setdefault(ip, {})
             for k in keys:
@@ -323,21 +493,15 @@ def sweep(now: float | None = None, flows=None, read=None, local=None, accepted=
                 marked.add(ip)
     if not marked:
         return out
+    accepted = authsvc.accepted_smb(now) if accepted is None else set(accepted)
     flows = ctdump.flows() if flows is None else flows
-    closed, opened = observe(flows, marked, own)
+    closed, _opened = observe(flows, marked, own)
+    status = None
     for ip in marked:
-        obs = _obs.setdefault(ip, {"first": now, "open": {}, "hot": None})
-        if ip in nft_hot:   # marcada sin pausa: vista marcada en cada barrido, sin huecos de más de su caducidad
-            if not obs.get("hot") or now - float(obs.get("hot_at") or 0) > HOT_MIN * 60 + 60:
-                obs["hot"] = now
-            obs["hot_at"] = now
-        prev = obs["open"]
-        cur = opened.get(ip, set())
-        obs["open"] = {k: prev.get(k, now) for k in cur}
-        first_look = not obs.get("looked")
-        obs["looked"] = True
-        # las que ya estaban abiertas en el barrido anterior: viven más que un intento (que dura un segundo)
-        sticky = {k: t for k, t in obs["open"].items() if k in prev}
+        obs = _obs.setdefault(ip, {})
+        monitor = _in(ip, mons)
+        hot_since = _continuous(obs, "hot", ip in nft_hot and not monitor, now)
+        fail_since = _continuous(obs, "fail", ip in fail_hot, now)
         mem = _seen.setdefault(ip, {})
         for k in closed.get(ip, set()):
             mem.setdefault(k, now)
@@ -345,18 +509,27 @@ def sweep(now: float | None = None, flows=None, read=None, local=None, accepted=
             del mem[k]
         while len(mem) > PORTS_MAX:
             mem.pop(next(iter(mem)))
-        if any(now - t >= OPEN_S for t in sticky.values()):
-            _client[ip] = now   # un cliente que trabaja: lo sigue siendo un día (una reconexión de todos a la vez)
-            while len(_client) > IPS_MAX:
-                _client.pop(min(_client, key=_client.get))
-        client = now - _client.get(ip, -DAY_S) < DAY_S
-        if obs.get("hot") and now - obs["hot"] >= HOT_SUSTAINED_S and not client:
-            out.append(finding(ip, len(mem), minutes=int((now - obs["hot"]) // 60)))
+        # marcada sin pausa: más de su medidor durante HOT_SUSTAINED_S, sea quien sea (R1: un cliente no lo anula)
+        if fail_since is not None and now - fail_since >= HOT_SUSTAINED_S:
+            out.append(finding_fails(ip, minutes=int((now - fail_since) // 60)))
             continue
-        if not client and ((first_look and cur) or sticky):
-            continue   # sesiones abiertas: se mira si se quedan (y hasta OPEN_S) antes de decidir
-        if len(mem) >= VERIFIED_MIN * (EXEMPT_FACTOR if client else 1):
+        if hot_since is not None and now - hot_since >= HOT_SUSTAINED_S:
+            out.append(finding(ip, len(mem), minutes=int((now - hot_since) // 60)))
+            if fail_since is None:
+                _note_candidate(ip, now)
+            continue
+        due_conns = len(mem) >= VERIFIED_MIN and not monitor
+        if fail_since is None and not due_conns:
+            continue
+        if status is None:
+            status = (status_fn or account_sessions)()
+        client = ip in accepted or bool(status.get(ip))   # R1: un inicio de sesión con cuenta, no una conexión abierta
+        if fail_since is not None and not client:
+            out.append(finding_fails(ip))
+        elif due_conns and len(mem) >= VERIFIED_MIN * (EXEMPT_FACTOR if client else 1):
             out.append(finding(ip, len(mem)))
+            if fail_since is None:
+                _note_candidate(ip, now)
     while len(_seen) > IPS_MAX:
         _seen.pop(next(iter(_seen)))
     while len(_obs) > IPS_MAX:
@@ -374,8 +547,21 @@ def finding(ip: str, n: int, minutes: int = 0) -> dict:
     return {"sev": "high", "kind": "auth_bruteforce", "detail": detail,
             "why": tr("brute force against SMB: the kernel counted the connections (complete TCP handshakes, which a "
                       "forged address cannot do)"),
+            "fix": tr("if it is a monitor of yours:  arx proposals apply smb-monitor:{ip}", ip=ip),
             "target": {"ip": ip, "service": "smb", "fails": n, "user": "?", "kernel": True},
             "fp_key": f"auth_bruteforce|smb-conn|{ip}"}
+
+
+def finding_fails(ip: str, minutes: int = 0) -> dict:
+    detail = (tr("Samba refused passwords from {ip} for {m} minutes, more than {rate}: a password tried again and again",
+                 ip=ip, m=minutes, rate=FAIL_RATE) if minutes else
+              tr("Samba refused more than {burst} passwords from {ip} in a short time: a brute force against SMB",
+                 burst=FAIL_BURST, ip=ip))
+    return {"sev": "high", "kind": "auth_bruteforce", "detail": detail,
+            "why": tr("the kernel counted Samba's refusals (STATUS_LOGON_FAILURE) on complete connections, also when "
+                      "several passwords go through the same connection"),
+            "target": {"ip": ip, "service": "smb", "fails": FAIL_BURST, "user": "?", "kernel": True},
+            "fp_key": f"auth_bruteforce|smb-fail|{ip}"}
 
 
 # ── la propuesta: que Samba diga qué cuentas se probaron ──────────────────────
@@ -447,18 +633,48 @@ def needs(text: str) -> list[str]:
     return [w for w, ok in (("audit", audited(text)), ("stamp", stamped(text))) if not ok]
 
 
+MONITOR_PREFIX = "smb-monitor:"
+
+
+def owns(pid: str) -> bool:
+    """¿Es una propuesta de smbwatch? (proposals.py despacha por aquí)."""
+    return str(pid) in PIDS or str(pid).startswith(MONITOR_PREFIX)
+
+
 def applied(conf: str = SMB_CONF) -> list[str]:
-    return [PID] if (config.read_json(_state_path(), {}) or {}).get("applied") and _MARK in (_read(conf) or "") \
+    audit = [PID] if (config.read_json(_state_path(), {}) or {}).get("applied") and _MARK in (_read(conf) or "") \
         else []
+    return audit + [MONITOR_PREFIX + m for m in monitors()]
+
+
+def _monitor_proposals() -> list[dict]:
+    """R7: las IP que smbwatch dijo solo por sus conexiones (sin un rechazo de Samba): si alguna es un monitor de la
+    casa que habla SMB a menudo, el operador la declara y deja de contar."""
+    st = config.read_json(_monitors_path(), {}) or {}
+    have = set(monitors())
+    out = []
+    for ip in sorted(st.get("candidates") or {}):
+        if ip in have:
+            continue
+        out.append({"id": MONITOR_PREFIX + ip, "kind": "posture",
+                    "title": tr("Samba: {ip} is a monitor of yours (it opens many connections with no failed login): "
+                                "Arx stops counting its connections", ip=ip),
+                    "why": tr("Arx said it opens connections to Samba very often; failed logins from it are still "
+                              "counted and blocked"),
+                    "notes": [tr("undo with:  arx proposals revert {pid}", pid=MONITOR_PREFIX + ip)]})
+    return out
 
 
 def proposals(conf: str = SMB_CONF) -> list[dict]:
     text = _read(conf)
-    if not served() or text is None or applied(conf):
+    if not served() or text is None:
         return []
+    mons = _monitor_proposals()
+    if applied(conf)[:1] == [PID]:
+        return mons
     want = needs(text)
     if not want:
-        return []
+        return mons
     if want == ["stamp"]:
         why = tr("Samba writes its messages without their header (debug timestamp = no): with it, Arx reads which "
                  "accounts were tried, besides blocking a brute force by its connections")
@@ -468,7 +684,7 @@ def proposals(conf: str = SMB_CONF) -> list[dict]:
     lines = ([f"log level … {AUDIT}"] if "audit" in want else []) + (["debug timestamp = yes"] if "stamp" in want else [])
     return [{"id": PID, "kind": "posture", "title": tr(TITLE), "why": why,
              "notes": [tr("in [global] of {conf}: {lines}; undo with:  arx proposals revert {pid}", conf=conf,
-                          lines=" · ".join(lines), pid=PID)]}]
+                          lines=" · ".join(lines), pid=PID)]}] + mons
 
 
 def edited(text: str) -> tuple[str, list] | None:
@@ -568,8 +784,37 @@ def _reload(run=None) -> bool:
     return False
 
 
+def _monitor_apply(pid: str, add: bool) -> str:
+    from arx.modules import response
+    ip = str(pid)[len(MONITOR_PREFIX):]
+    try:
+        net = str(ipaddress.ip_network(ip, strict=False))
+    except ValueError:
+        return tr("unknown proposal {pid}", pid=pid)
+    st = config.read_json(_monitors_path(), {}) or {}
+    have = [str(x) for x in (st.get("monitors") or [])]
+    if add:
+        if net not in have and ip not in have:
+            have = (have + [ip])[-MONITORS_MAX:]
+        (st.get("candidates") or {}).pop(ip, None)
+    else:
+        if ip not in have and net not in have:
+            return tr("proposal {pid} is not applied", pid=pid)
+        have = [x for x in have if x not in (ip, net)]
+    st["monitors"] = have
+    config.write_json(_monitors_path(), st)
+    response.record({"kind": "proposal_applied" if add else "proposal_reverted",
+                     "detail": tr("Samba monitor declared: {ip}", ip=ip) if add else
+                     tr("Samba monitor no longer declared: {ip}", ip=ip)})
+    return tr("done: Arx no longer counts the connections of {ip} to Samba (its failed logins still count). Undo with:  "
+              "arx proposals revert {pid}", ip=ip, pid=pid) if add else \
+        tr("undone: Arx counts the connections of {ip} to Samba again", ip=ip)
+
+
 def apply(pid: str = PID, conf: str = SMB_CONF, run=None) -> str:
     from arx.modules import response
+    if str(pid).startswith(MONITOR_PREFIX):
+        return _monitor_apply(pid, True)
     text = _read(conf)
     if pid != PID or text is None:
         return tr("unknown proposal {pid}", pid=pid)
@@ -592,6 +837,8 @@ def apply(pid: str = PID, conf: str = SMB_CONF, run=None) -> str:
 
 def revert(pid: str = PID, conf: str = SMB_CONF, run=None) -> str:
     from arx.modules import response
+    if str(pid).startswith(MONITOR_PREFIX):
+        return _monitor_apply(pid, False)
     st = config.read_json(_state_path(), {}) or {}
     text = _read(conf)
     if pid != PID or text is None or _MARK not in text:

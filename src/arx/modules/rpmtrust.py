@@ -407,6 +407,14 @@ def self_header(h) -> str | None:
         return None
     if region is None or not version:
         return None
+    # R2 (tercera revisión): el .rpm que publica Arx va firmado con la llave de su repositorio (la que Arx lleva
+    # dentro): instalado desde la publicación, sin el repositorio de dnf, su cabecera se comprueba con ella
+    try:
+        from arx import repoindex
+        if header_verified(h, certs=repoindex.certs()) is not None:
+            return "signed"
+    except Exception:  # noqa: BLE001
+        pass
     status, st = _self_statement(version)
     if status == "absent":
         return "unsigned"   # A3 (revisión): solo si Pages dijo que esa versión no tiene declaración

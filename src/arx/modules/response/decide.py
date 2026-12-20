@@ -94,9 +94,10 @@ BLOCK_LAG_S = 600   # lo que puede tardar en leerse una línea de antes del bloq
 
 
 def _block_age(ip: str, now) -> float | None:
-    """Segundos desde el bloqueo más reciente de esa IP según el registro de bloqueos de Arx, o None."""
+    """Segundos desde el bloqueo más reciente de esa IP según el registro de bloqueos de Arx, o None. R5: con la
+    lectura única de esta decisión (M2 de respuesta), no una entera de más."""
     ages = []
-    for b in blocking._load_blocks():
+    for b in blocking._blocks_for_reading():
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
         t = _base._parse_dt(b.get("applied_at")) if rv.get("ip") == ip else None
         if t is not None:

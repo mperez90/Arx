@@ -477,9 +477,9 @@ def revert_ssh(pid: str) -> str:
                                                                  "by hand"))
 
 
-def _smb_pids() -> tuple:
+def _smb_owns(pid: str) -> bool:
     from arx.modules import smbwatch
-    return smbwatch.PIDS
+    return smbwatch.owns(pid)
 
 
 def run(action: str = "list", pid: str | None = None) -> int:
@@ -528,7 +528,7 @@ def run(action: str = "list", pid: str | None = None) -> int:
     elif str(pid).startswith("boot:"):   # decisión 0.1.2: el lockdown del núcleo (tras reiniciar)
         from arx.modules import bootlock
         msg = bootlock.revert(str(pid)) if action == "revert" else bootlock.apply(str(pid))
-    elif str(pid) in _smb_pids():   # campo rc3 (H4): la auditoría de Samba
+    elif _smb_owns(str(pid)):   # campo rc3 (H4): la auditoría de Samba, y los monitores declarados (R7)
         from arx.modules import smbwatch
         msg = smbwatch.revert(str(pid)) if action == "revert" else smbwatch.apply(str(pid))
     elif action == "revert":

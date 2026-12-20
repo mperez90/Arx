@@ -9996,4 +9996,26 @@ ES = {
         "ya frenada en el núcleo",
     "automatic blocks are at their ceiling with stronger evidence: new SSH connections from this address are slowed down in the kernel ({d})":
         "los bloqueos automáticos están en su techo con pruebas más fuertes: las conexiones SSH nuevas desde esta dirección se frenan en el núcleo ({d})",
+    'if it is a monitor of yours:  arx proposals apply smb-monitor:{ip}':
+        'si es un monitor tuyo:  arx proposals apply smb-monitor:{ip}',
+    'Samba refused passwords from {ip} for {m} minutes, more than {rate}: a password tried again and again':
+        'Samba rechazó contraseñas de {ip} durante {m} minutos, más de {rate}: una contraseña tras otra',
+    'Samba refused more than {burst} passwords from {ip} in a short time: a brute force against SMB':
+        'Samba rechazó más de {burst} contraseñas de {ip} en poco tiempo: una fuerza bruta contra SMB',
+    "the kernel counted Samba's refusals (STATUS_LOGON_FAILURE) on complete connections, also when several passwords go through the same connection":
+        'el núcleo contó los rechazos de Samba (STATUS_LOGON_FAILURE) en conexiones completas, también cuando varias contraseñas van por la misma conexión',
+    'done: Arx no longer counts the connections of {ip} to Samba (its failed logins still count). Undo with:  arx proposals revert {pid}':
+        'hecho: Arx deja de contar las conexiones de {ip} a Samba (sus inicios de sesión fallidos siguen contando). Se deshace con:  arx proposals revert {pid}',
+    'undone: Arx counts the connections of {ip} to Samba again':
+        'deshecho: Arx vuelve a contar las conexiones de {ip} a Samba',
+    'Samba: {ip} is a monitor of yours (it opens many connections with no failed login): Arx stops counting its connections':
+        'Samba: {ip} es un monitor tuyo (abre muchas conexiones sin ningún inicio de sesión fallido): Arx deja de contar sus conexiones',
+    'Arx said it opens connections to Samba very often; failed logins from it are still counted and blocked':
+        'Arx avisó de que abre conexiones con Samba muy a menudo; sus inicios de sesión fallidos se siguen contando y bloqueando',
+    'Samba monitor declared: {ip}':
+        'monitor de Samba declarado: {ip}',
+    'Samba monitor no longer declared: {ip}':
+        'monitor de Samba ya no declarado: {ip}',
+    'undo with:  arx proposals revert {pid}':
+        'se deshace con:  arx proposals revert {pid}',
 }
