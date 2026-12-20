@@ -89,6 +89,8 @@ stop_time() {
     /Stopped arx\.service|arx\.service: Deactivated successfully/ && t0 && !t1 { t1 = ts }
     END { if (!t0 || !t1 || bad) print "no"; else printf "%.1f\n", t1 - t0 }'
 }
+# los «Arx se detuvo» críticos (no los de un apagado, que se anotan sin alarma) en el registro
+stops_crit() { vsh "grep '\"self_stopped\"' /var/lib/arx/incidents.jsonl 2>/dev/null | grep -c '\"sev\": *\"crit\"' || true" | tail -1; }
 # los avisos de «alguien intentó parar Arx» (SIGTERM negado) en el registro
 refused_count() { vsh "grep -c 'someone tried to stop Arx without an Arx account\|alguien intentó parar Arx sin una cuenta' /var/lib/arx/incidents.jsonl 2>/dev/null || true" | tail -1; }
 
@@ -143,7 +145,10 @@ summary() { printf '%s\n' "${TIMES[@]}" | awk '$1 != "no" { n++; s += $1; if ($1
 
 step "VM $VM"
 if ! limactl list -q 2>/dev/null | grep -qx "$VM"; then
-  limactl create --name "$VM" --tty=false --cpus 2 --memory 2 --disk 12 template://debian-13 >/dev/null 2>&1 \
+  # sin containerd (Lima lo pone por omisión): su rootlesskit cambia de sesión de login y, con lo que hace el lab, Arx
+  # lo toma por la cuenta del lab tomada y la cierra
+  limactl create --name "$VM" --tty=false --cpus 2 --memory 2 --disk 12 \
+    --set '.containerd.system=false | .containerd.user=false' template://debian-13 >/dev/null 2>&1 \
     || { echo "no se pudo crear la VM"; exit 2; }
 fi
 limactl list --format '{{.Status}}' "$VM" | grep -q Running || limactl start "$VM" >/dev/null 2>&1
@@ -211,6 +216,7 @@ step "B · con protección: $REBOOTS apagados"
 v arx protect on </dev/null 2>&1 | tail -1
 check "la protección, puesta (systemctl stop se niega)" bash -c "! limactl shell $VM sudo systemctl stop arx 2>/dev/null"
 R0=$(refused_count)
+S0=$(stops_crit)
 reboots "con protección" con
 summary
 span_summary
@@ -219,6 +225,8 @@ check "el apagado entero, en ≤ $SPAN_MAX_S s cada vez con la protección puest
 check "sin nada colgado ni forzado en la consola, con la protección puesta" no_trouble
 R1=$(refused_count)
 check "ningún apagado se tomó por un intento de pararlo (avisos: ${R0:-0} → ${R1:-0})" test "${R1:-0}" = "${R0:-0}"
+S1=$(stops_crit)
+check "ningún apagado deja un «Arx se detuvo» crítico (${S0:-0} → ${S1:-0})" test "${S1:-0}" = "${S0:-0}"
 
 step "C · con protección: un SIGTERM que no es un apagado sigue negado"
 P=$(guard_pid)
@@ -897,8 +905,11 @@ boot_root_clean() { vsh "mkdir -p /mnt/arxlab-b0 && mount --bind / /mnt/arxlab-b
 check "D10n: el vigía, que arranca antes que la red, no escribe nada en el disco raíz bajo /var/lib/arx" boot_root_clean
 check "D10n: y escribe en el montaje en cuanto el gate publica sus directorios" \
   within 120 vsh "test \$(stat -c %Y /var/lib/arx/dns_early.json) -gt \$(( \$(date +%s) - \$(cut -d. -f1 /proc/uptime) ))"
-check "D10n: y nadie lo toma por otro sistema de ficheros montado encima" \
-  vsh "! grep self_place_covered /var/lib/arx/gate_events.jsonl | grep -q /var/lib/arx"
+# (en este arranque: los de E6, de antes, siguen en el fichero)
+covered_this_boot() { vsh "b=\$(( \$(date +%s) - \$(cut -d. -f1 /proc/uptime) )); \
+  grep self_place_covered /var/lib/arx/gate_events.jsonl | grep /var/lib/arx | \
+  sed -n 's/.*\"at\": *\([0-9]*\).*/\1/p' | awk -v b=\$b '\$1 >= b' | wc -l" | tail -1; }
+check "D10n: y nadie lo toma por otro sistema de ficheros montado encima" test "$(covered_this_boot)" = 0
 latecancel d10n umount.target 90
 echo "  D10n (como D10, con /var/lib/arx de red; al final, network-online.target y local-fs.target): $LATE9"
 check "D10n: Arx vuelve con /var/lib/arx montado otra vez; lo apartado, en él; nada en el disco raíz" late_ok desmontado

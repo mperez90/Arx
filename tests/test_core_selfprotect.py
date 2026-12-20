@@ -626,6 +626,10 @@ class SelfProtectionTests(unittest.TestCase):
         with open(response._incidents_path()) as f:
             entries = [json.loads(line) for line in f]
         self.assertEqual(sum(e.get("kind") == "self_stopped" for e in entries), 3)  # planificada no; apagado, sí
+        # el de un apagado (o un reinicio ordenado), sin alarma: «Arx se detuvo: success (exited 0)» no es crítico
+        last = [e for e in entries if e.get("kind") == "self_stopped"][-1]
+        self.assertEqual(last.get("sev"), "low")
+        self.assertIn("system shutdown", last.get("detail", ""))
         self.assertEqual(sum(e.get("kind") == "notify_result" for e in entries), 2)  # ni planificada ni apagado
 
     def test_a_systemd_restart_is_a_medium_notice_not_a_critical_stop(self):

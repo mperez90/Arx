@@ -210,6 +210,8 @@ ES = {
         "alguien ha tocado a Arx: puede ser un intento de dejarlo ciego",
     "Arx stopped: {why}":
         "Arx se detuvo: {why}",
+    "Arx stopped for a system shutdown: {why}":
+        "Arx se detuvo por un apagado del sistema: {why}",
     "⚠ Arx stopped on {host}: {why}. If it wasn't you, someone may be trying to blind it.":
         "⚠ Arx se detuvo en {host}: {why}. Si no fuiste tú, alguien puede estar intentando dejarlo ciego.",
     "log and alert outside the host":

@@ -1008,10 +1008,12 @@ def stopped(env=None, notify_send=None) -> int:
     except (OSError, subprocess.TimeoutExpired):
         state = ""
     why = f"{env.get('SERVICE_RESULT', '?')} ({env.get('EXIT_CODE', '?')} {env.get('EXIT_STATUS', '')})".strip()
-    response.record({"kind": "self_stopped", "sev": "crit", "detail": tr("Arx stopped: {why}", why=why)})
-    if state == "stopping":  # un apagado: sin prisa por avisar, pero el testigo sabe que es un apagado
+    if state == "stopping":  # un apagado (o un reinicio): se anota sin alarma, y el testigo sabe que es un apagado
+        response.record({"kind": "self_stopped", "sev": "low",
+                         "detail": tr("Arx stopped for a system shutdown: {why}", why=why)})
         _final_beat("shutdown")
         return 0
+    response.record({"kind": "self_stopped", "sev": "crit", "detail": tr("Arx stopped: {why}", why=why)})
     _final_beat(why)  # antes del aviso: el testigo avisa por su lado aunque aquí falle la red hacia tus canales
     _notify_and_record("self_stopped",
                        tr("⚠ Arx stopped on {host}: {why}. If it wasn't you, someone may be trying "
