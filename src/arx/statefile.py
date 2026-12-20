@@ -242,6 +242,7 @@ _ENTRIES = (
     StateFile("profile-{}.txt", "selfprofile", shape="text"),
     StateFile("profile.request", "selfprofile"),
     StateFile("profile.seed", "profile", shape="bin"),
+    StateFile("secret-bloom.bin", "secretbloom", shape="bin"),   # 0.1.3 (imposibles/09, I1): solo HMAC, nunca valores
     StateFile("profiles", "profile", shape="dir"),
     StateFile("profiles.json", "profile", run_overlay=True),
     StateFile("ransom-canaries.json", "ransomcanary"),

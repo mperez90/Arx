@@ -755,6 +755,11 @@ def scrub(text: str) -> str:
     for sec in known_secrets():
         if sec in text:
             text = text.replace(sec, redacted())
+    try:   # 0.1.3 (imposibles/09, I1): y las contraseñas que guarda el propio servidor, aunque no tengan forma de secreto
+        from arx.modules import secretbloom
+        text = secretbloom.scrub(text)
+    except Exception:  # noqa: BLE001 - sin filtro (o sin poder leerlo), lo de siempre
+        pass
     return structural(text) + cut
 
 

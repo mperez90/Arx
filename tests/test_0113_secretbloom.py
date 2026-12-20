@@ -1,0 +1,129 @@
+"""0.1.3 (prototipo de imposibles/09, I1) · secretbloom: la redacción por pertenencia.
+
+Una contraseña que aparece sin nombre ni herramienta (un echo, un error) se oculta si es una de las que guarda el
+propio servidor: al aprender se toman los valores secretos de sus sitios conocidos y se guarda solo su HMAC en un
+filtro de Bloom. Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import base64  # noqa: E402
+import json  # noqa: E402
+import shutil  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx import redact  # noqa: E402
+from arx.modules import secretbloom  # noqa: E402
+
+KEY = bytes(range(32))
+FILES = {
+    "srv/app/.env": "APP_NAME=tiendaonline\nDB_PASSWORD=Sup3rS3cretValue\nSTRIPE_SECRET_KEY=sk_live_abcdef123456\n"
+                    "REDIS_PASSWORD=${REDIS_PASS}\nAPI_TOKEN=short\n",
+    "var/www/blog/wp-config.php": "<?php define('DB_PASSWORD', 'wpPa55wordXyz'); define('DB_NAME', 'wordpress');",
+    "root/.my.cnf": "[client]\nuser = root\npassword = \"mYsqlPa55rooot\"\n",
+    "root/.pgpass": "localhost:5432:*:postgres:pgPa55wordLong\n",
+    "root/.aws/credentials": "[default]\naws_access_key_id = AKIAEXAMPLE\naws_secret_access_key = wJalrXUtnFEMIK7MDENG\n",
+    "root/.docker/config.json": json.dumps({"auths": {"registry.example": {
+        "auth": base64.b64encode(b"deploy:dockerPa55word9").decode()}}}),
+    "srv/stack/docker-compose.yml": "services:\n  db:\n    environment:\n      MYSQL_ROOT_PASSWORD: rootPa55wordZ\n"
+                                    "      MYSQL_DATABASE: shop\n",
+    "etc/systemd/system/worker.service": "[Service]\nEnvironment=\"API_TOKEN=abcd1234efgh5678\" LOG_LEVEL=info\n",
+}
+SECRETS = {"Sup3rS3cretValue", "sk_live_abcdef123456", "wpPa55wordXyz", "mYsqlPa55rooot", "pgPa55wordLong",
+           "wJalrXUtnFEMIK7MDENG", "dockerPa55word9", "rootPa55wordZ", "abcd1234efgh5678"}
+
+
+class Harvest(unittest.TestCase):
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        for rel, text in FILES.items():
+            p = os.path.join(self.root, rel)
+            os.makedirs(os.path.dirname(p), exist_ok=True)
+            with open(p, "w") as f:
+                f.write(text)
+        os.makedirs(os.path.join(self.root, "home"), exist_ok=True)
+        self.p = mock.patch.object(secretbloom, "_homes", lambda: ["/root"])
+        self.p.start()
+        self.addCleanup(self.p.stop)
+
+    def test_the_secrets_the_server_keeps_and_nothing_else(self):
+        found, stats = secretbloom.harvest(self.root)
+        self.assertEqual(found, SECRETS)
+        self.assertNotIn("tiendaonline", found)               # su nombre no dice que sea un secreto
+        self.assertNotIn("${REDIS_PASS}", found)              # una variable
+        self.assertNotIn("short", found)                      # demasiado corto para ocultarlo en todo texto
+        self.assertTrue({"env", "php", "ini", "pgpass", "docker", "compose", "unit"} <= set(stats), stats)
+
+    def test_the_filter_keeps_no_secret(self):
+        bloom, _ = secretbloom.build(self.root, key=KEY)
+        raw = bloom.dumps()
+        for s in SECRETS:
+            self.assertIn(s, bloom)
+            self.assertNotIn(s.encode(), raw)
+        self.assertNotIn("Sup3rS3cretValue!", bloom)
+        other = secretbloom.Bloom(bytes(32), bloom.bits, bloom.count)
+        self.assertNotIn("Sup3rS3cretValue", other)            # sin la llave, el filtro no prueba nada
+
+    def test_round_trip(self):
+        bloom, _ = secretbloom.build(self.root, key=KEY)
+        again = secretbloom.Bloom.loads(KEY, bloom.dumps())
+        self.assertIn("rootPa55wordZ", again)
+        with self.assertRaises(ValueError):
+            secretbloom.Bloom.loads(KEY, b"XXXX" + bloom.dumps()[4:])
+
+
+class Scrub(unittest.TestCase):
+    def setUp(self):
+        self.bloom = secretbloom.Bloom(KEY)
+        for s in SECRETS:
+            self.bloom.add(s)
+
+    def test_a_password_without_a_name(self):
+        text = "deploy.sh: login failed, tried Sup3rS3cretValue and rootPa55wordZ."
+        got = secretbloom.scrub(text, self.bloom)
+        self.assertNotIn("Sup3rS3cretValue", got)
+        self.assertNotIn("rootPa55wordZ", got)
+        self.assertIn("deploy.sh: login failed, tried", got)
+
+    def test_inside_quotes_urls_and_assignments(self):
+        for text in ("echo 'wpPa55wordXyz' | sudo -S true", "mysql://root:mYsqlPa55rooot@db/shop",
+                     "x=dockerPa55word9;y=1"):
+            self.assertNotIn(next(s for s in SECRETS if s in text), secretbloom.scrub(text, self.bloom), text)
+
+    def test_ordinary_text_is_left_alone(self):
+        text = ("The quick brown fox jumps over the lazy dog. systemd[1]: Started nginx.service - A high "
+                "performance web server. 203.0.113.7 sha256:9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08 "
+                "/var/log/nginx/access.log authentication failure; logname= uid=0 euid=0 tty=ssh ruser= rhost=")
+        self.assertEqual(secretbloom.scrub(text, self.bloom), text)
+
+    def test_random_words_do_not_match(self):
+        import random
+        rng = random.Random(7)
+        alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+        hits = sum("".join(rng.choice(alphabet) for _ in range(12)) in self.bloom for _ in range(20000))
+        self.assertEqual(hits, 0)
+
+    def test_fast_enough_for_every_record(self):
+        text = ("Dec 20 10:00:00 host sshd[123]: Failed password for invalid user admin from 198.51.100.4 port 22 "
+                "ssh2\n") * 2000
+        t0 = time.perf_counter()
+        secretbloom.scrub(text, self.bloom)
+        self.assertLess(time.perf_counter() - t0, 2.0)
+
+    def test_redact_uses_it_when_there_is_a_filter(self):
+        with mock.patch.object(secretbloom, "load", lambda: self.bloom):
+            self.assertNotIn("pgPa55wordLong", redact.scrub("psql: tried pgPa55wordLong"))
+        with mock.patch.object(secretbloom, "load", lambda: None):
+            self.assertIn("pgPa55wordLong", redact.scrub("psql: tried pgPa55wordLong"))
+
+
+if __name__ == "__main__":
+    unittest.main()
