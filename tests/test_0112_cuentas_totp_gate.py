@@ -194,7 +194,8 @@ class TheKernelRefusesEveryoneButTheGate(unittest.TestCase):
                 mock.patch.object(bpflsm, "map_delete", lambda fd, k: calls.append(("-", struct.unpack("<QII", k)[:2]))):
             g.set_files([(2049, 111)])
             g.set_files([(2049, 222)])
-        self.assertEqual(calls, [("+", (111, 2049)), ("-", (111, 2049)), ("+", (222, 2049))])
+        # rev-gatepin8 (G2): primero lo nuevo, después se quita lo viejo (nunca queda un hueco sin guardar)
+        self.assertEqual(calls, [("+", (111, 2049)), ("+", (222, 2049)), ("-", (111, 2049))])
 
     def test_the_kernel_device_number(self):
         st_dev = os.makedev(8, 1)

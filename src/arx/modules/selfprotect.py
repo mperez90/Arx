@@ -1809,6 +1809,12 @@ class Keeper:
             self.sec.set_who(want)
         except OSError as e:
             self.sec_state = f"error: {type(e).__name__}: {str(e)[:120]}"
+        if getattr(self.sec, "schema", bpflsm.SET_SCHEMA) < bpflsm.SET_SCHEMA and self._registered():
+            # rev-gatepin8 (G1): un conjunto heredado de un gate anterior lleva sus programas: los de ahora, encima
+            try:
+                self.sec.upgrade_programs()
+            except (OSError, bpflsm.BpfError) as e:
+                self.sec_state = f"kernel (old programs: {type(e).__name__})"
         if self.totp_inode is not None and not getattr(self, "totp_gen", None):
             with contextlib.suppress(OSError):   # la generación, en cuanto el gate registrado puede abrirlo
                 key = self._totp_guard_key()
@@ -1839,12 +1845,18 @@ class Keeper:
         # los secretos de ahora (purgado y reinstalado) no se espera: nadie lo va a pasar. El núcleo no deja quitarlo a
         # quien no está registrado (ni adoptarlo): se queda hasta reiniciar, y con la generación en sus claves no niega
         # nada a un fichero nuevo que reutilice aquel inodo
-        orphans = [p for p in occupied if _set_orphan(p)]
-        if orphans and self.sec is None and getattr(self, "_orphans_said", None) != orphans:
-            self._orphans_said = orphans
-            print(tr("▸ gate: a set left by a previous Arx whose processes are gone ({sets}): it guards nothing of now; "
-                     "Arx guards its secrets in a new one", sets=", ".join(os.path.basename(p) for p in orphans)),
-                  flush=True)
+        # rev-gatepin8 (G3): huérfano solo si no hay fichero de secretos; con uno que ese conjunto no lista y nadie
+        # vivo, se espera como antes (un fichero plantado no se lee) y se dice en crítico
+        verdict = {p: _set_orphan(p) for p in occupied}
+        orphans = [p for p, v in verdict.items() if v == "orphan"]
+        unlisted = [p for p, v in verdict.items() if v == "unlisted"]
+        names = sorted(os.path.basename(p) for p in orphans + unlisted)
+        if self.sec is None and names and getattr(self, "_orphans_said", None) != names:
+            self._orphans_said = names
+            if orphans:
+                self._event("self_set_orphan", sets=sorted(os.path.basename(p) for p in orphans))
+            if unlisted:
+                self._event("self_secrets_unlisted", sets=sorted(os.path.basename(p) for p in unlisted))
         occupied = [p for p in occupied if p not in orphans]
         if self.sec is None and occupied and not force:
             self.sec_state = "waiting"
@@ -1927,6 +1939,10 @@ class Keeper:
         known = getattr(self, "totp_gen", None)
         if known and known[0] == ino:
             return (*ino, known[1])
+        listed = [g for d, i, g in (getattr(self.sec, "files", None) or ()) if (d, i) == tuple(ino) and g] \
+            if self.sec is not None else []
+        if listed:
+            return (*ino, listed[0])         # G2: lo que ya lista el conjunto (no se pone 0 encima de su generación)
         gen = 0
         try:
             fd = os.open(_totp_path(), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
@@ -3771,7 +3787,7 @@ class Keeper:
                     if self.sec.path == self._handover_path(req) and self._handover_proof(req) is None:
                         # el suyo, otra vez registrado (lo habían quitado de «who»): vuelve a leer los secretos
                         self._load_held()
-                        self._probe_ok = self._probe_ok_from(req)
+                        self._probe_ok = set(getattr(self, "_probe_ok", ()) or ()) | self._probe_ok_from(req)
                         return {"ok": not self.totp_wait, "state": self.sec_state, "contract": RELAY_CONTRACT}
                     self._event("self_handover_refused", peer=pid, path=str(req.get("path") or "")[:120],
                                 why="has a set")
@@ -3790,7 +3806,7 @@ class Keeper:
                     pass
                 if self.sec is not None and self.sec.path == self._handover_path(req):
                     # las sondas de quien lo pasa (el guardián, o el guardián a través del relevo): no son intentos
-                    self._probe_ok = self._probe_ok_from(req)
+                    self._probe_ok = set(getattr(self, "_probe_ok", ()) or ()) | self._probe_ok_from(req)
                 if relay and self.sec is not None and self.sec.path == self._handover_path(req):
                     self._relay_gap(req.get("gap"))
                     self._merge_auth(req.get("auth"))    # N6
@@ -6340,6 +6356,22 @@ def findings(events: list[dict]) -> list[dict]:
                                      "it", why=e.get("why") or "?"),
                         "why": tr("only Arx creates those sets; look at who made it:  ls -l /sys/fs/bpf"),
                         "fp_key": f"self_tamper|set_not_arx|{e.get('path')}"})
+        elif a == "self_set_orphan":   # lab14 / rev-gatepin8 (G3): lo que dejó un Arx anterior sin fichero de secretos
+            out.append({"sev": "info", "kind": "self_tamper",
+                        "detail": tr("a set left by a previous Arx whose processes are gone ({sets}): there is no secrets "
+                                     "file it could guard; Arx guards its secrets in a new one",
+                                     sets=", ".join(e.get("sets") or []) or "?"),
+                        "why": tr("it happens after removing Arx while part of it could not leave in order; the kernel "
+                                  "keeps that set until the server restarts, and it denies nothing to new files"),
+                        "fp_key": f"self_tamper|set_orphan|{','.join(e.get('sets') or [])}"})
+        elif a == "self_secrets_unlisted":   # rev-gatepin8 (G3): un fichero de secretos que ningún conjunto vivo guarda
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("Arx's gate found a secrets file that the set left by the previous gate does not "
+                                     "guard, with nobody alive holding that set ({sets}): it does not read it and waits",
+                                     sets=", ".join(e.get("sets") or []) or "?"),
+                        "why": tr("the secrets file was replaced while Arx was not watching. Restart the server, or each "
+                                  "account makes its code again with its 12 words:  sudo arx account recover <name>"),
+                        "fp_key": f"self_tamper|secrets_unlisted|{','.join(e.get('sets') or [])}"})
         elif a == "self_handover_refused":   # revisión gatepin (H1): un conjunto que el gate no pidió
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("someone asked Arx's gate to take another set ({why}): it kept its own",
@@ -7291,9 +7323,10 @@ def _gate_tampered(pid: int, proc: str = "/proc", preload: str = "/etc/ld.so.pre
 _handover_lock = threading.Lock()
 
 
-def _set_orphan(path: str) -> bool:
-    """¿Un conjunto sin nadie vivo registrado que no guarda el fichero de los secretos de ahora (o no hay)? Lo que
-    deja un Arx purgado y reinstalado, o matado con todo antes de borrar su estado."""
+def _set_orphan(path: str) -> str | None:
+    """De un conjunto sin nadie vivo registrado: «orphan» si no hay fichero de secretos (lo que deja un Arx purgado y
+    reinstalado); «unlisted» si hay uno y ese conjunto no lo lista (cambiado sin Arx: no se lee, se espera y se dice).
+    None si alguien vivo lo sujeta o si lista el fichero de ahora (se espera el paso, como siempre)."""
     from arx.modules import bpflsm
     try:
         wfd = bpflsm.obj_get(os.path.join(path, "who"), bpflsm.BPF_F_RDONLY)
@@ -7302,23 +7335,23 @@ def _set_orphan(path: str) -> bool:
         finally:
             os.close(wfd)
     except OSError:
-        return False
+        return None
     for k in keys:
         tgid, _role, start = struct.unpack("<IIQ", k)
         st = _stat(tgid)
         if st and st[1] == start:
-            return False                 # alguien vivo lo sujeta
+            return None                  # alguien vivo lo sujeta
     ident = _totp_ident()
     if ident is None:
-        return True
+        return "orphan"
     try:
         ffd = bpflsm.obj_get(os.path.join(path, "files"), bpflsm.BPF_F_RDONLY)
         try:
-            return not bpflsm.file_listed(ffd, ident[0], ident[1])
+            return None if bpflsm.file_listed(ffd, ident[0], ident[1]) else "unlisted"
         finally:
             os.close(ffd)
     except OSError:
-        return False
+        return None
 
 
 def _try_handover(st: dict) -> str | None:
@@ -7464,16 +7497,22 @@ def start_secrets_relay() -> None:
         while _relay["on"]:
             time.sleep(SECRETS_RELAY_S)
             try:
-                st = ask_gate({"op": "secrets_state"}, timeout=2.0) or {}
-                if (st.get("totp_wait") or st.get("registered") is False) and st.get("started"):
-                    _try_handover(st)          # los avisos, del barrido (secrets_handover)
-                _refresh_seen(st)
+                _secrets_relay_once()
             except Exception as _err:  # noqa: BLE001 - nunca tumba al guardián
                 vitals.swallowed("selfprotect.start_secrets_relay.loop", _err)
                 pass
     t = threading.Thread(target=loop, name="arx-secrets-relay", daemon=True)
     _relay["thread"] = t
     t.start()
+
+
+def _secrets_relay_once() -> None:
+    """Una vuelta del hilo de los secretos: si el gate espera los secretos o perdió su registro en el conjunto (lab de
+    gatepin), el paso ya."""
+    st = ask_gate({"op": "secrets_state"}, timeout=2.0) or {}
+    if (st.get("totp_wait") or st.get("registered") is False) and st.get("started"):
+        _try_handover(st)          # los avisos, del barrido (secrets_handover)
+    _refresh_seen(st)
 
 
 def _refresh_seen(st: dict) -> None:

@@ -2305,10 +2305,10 @@ class Lab14InodeGenerationAndOrphans(unittest.TestCase):
             return selfprotect._set_orphan(SET)
 
     def test_orphans(self):
-        self.assertTrue(self.orphan(), "nadie vivo y no guarda el fichero de ahora: huérfano")
-        self.assertTrue(self.orphan(totp=None), "sin fichero de secretos: huérfano")
-        self.assertFalse(self.orphan(alive=True), "alguien vivo lo sujeta")
-        self.assertFalse(self.orphan(listed=True), "guarda el fichero de ahora: se espera el paso (o la recuperación)")
+        self.assertEqual(self.orphan(), "unlisted", "nadie vivo y un fichero que no lista: se espera y se dice (G3)")
+        self.assertEqual(self.orphan(totp=None), "orphan", "sin fichero de secretos: huérfano")
+        self.assertIsNone(self.orphan(alive=True), "alguien vivo lo sujeta")
+        self.assertIsNone(self.orphan(listed=True), "guarda el fichero de ahora: se espera el paso (o la recuperación)")
 
     def test_the_relay_leaving_for_remove_discards_its_set(self):
         k = _Maps()
@@ -2326,6 +2326,188 @@ class Lab14InodeGenerationAndOrphans(unittest.TestCase):
                 mock.patch.object(gaterelay.Relay, "drain", lambda self: 0):
             r.leave("remove")
         self.assertEqual(gone, [SET])
+
+
+class RevGatepin8(unittest.TestCase):
+    """rev-gatepin8: G1 (esquema del conjunto y programas nuevos al heredarlo), G3 (huérfano solo sin fichero), G4, y
+    lo que dejaban pasar las mutaciones (m3, m7, m9, m15, m17, m18, m19)."""
+
+    # ── G1 ──
+    def adopted(self, occ_value):
+        k = _Maps()
+        k.update(7, struct.pack("<I", 0), struct.pack("<I", occ_value))
+        g = bpflsm.SecretGuard.__new__(bpflsm.SecretGuard)
+        g.path, g.files, g.fds = SET, set(), {"files": 4, "occupied": 7, "who": 3}
+        with mock.patch.object(bpflsm, "_elem", lambda cmd, fd, key, value=None, flags=0: k.m.get(fd, {}).get(key)):
+            val = bpflsm._elem(bpflsm.BPF_MAP_LOOKUP_ELEM, 7, struct.pack("<I", 0), bytes(4))
+        g.schema = struct.unpack("<I", val)[0] if val else 1
+        return g, k
+
+    def test_create_marks_the_schema(self):
+        import inspect
+        self.assertIn("struct.pack(\"<I\", SET_SCHEMA)", inspect.getsource(bpflsm.SecretGuard.create))
+        self.assertIn("g.schema = struct.unpack", inspect.getsource(bpflsm.SecretGuard.adopt))
+
+    def test_an_old_set_gets_keys_without_generation(self):
+        g, k = self.adopted(1)
+        with mock.patch.object(bpflsm, "map_update", k.update), mock.patch.object(bpflsm, "map_delete", k.delete):
+            g.set_files({(8, 77, 5)})
+        self.assertEqual(set(k.m[4]), {bpflsm.file_key(8, 77, 0)}, "lo que busca su programa viejo")
+
+    def test_upgrading_puts_the_new_programs_over_and_then_the_generation(self):
+        g, k = self.adopted(1)
+        g.files = {(8, 77, 0)}
+        k.update(4, bpflsm.file_key(8, 77, 0), b"\1\0\0\0")
+        pinned, order = [], []
+        with mock.patch.object(bpflsm, "map_update", lambda fd, key, val: (order.append(("upd", fd)), k.update(fd, key, val))), \
+                mock.patch.object(bpflsm, "map_delete", k.delete), \
+                mock.patch("builtins.open", mock.mock_open(read_data=b"")), \
+                mock.patch.object(bpflsm, "BTF", lambda data: None), \
+                mock.patch.object(bpflsm, "sec_offsets", lambda btf: {h: 1 for h in bpflsm.SEC_HOOKS}), \
+                mock.patch.object(bpflsm, "prog_load", lambda insns, btf_id, name: (100, "")), \
+                mock.patch.object(bpflsm, "attach", lambda pfd: (order.append("attach"), 200)[1]), \
+                mock.patch.object(bpflsm, "obj_pin", lambda fd, path: pinned.append(path)), \
+                mock.patch.object(bpflsm.os, "replace", lambda a, b: (order.append(("replace", os.path.basename(b))))), \
+                mock.patch.object(bpflsm.os, "close", lambda fd: None), \
+                mock.patch.object(bpflsm, "SEC_PROGRAMS", [(h, l, (lambda off, m: b""), b"x")
+                                                           for h, l, _b, _n in bpflsm.SEC_PROGRAMS]):
+            g.files = {(8, 77, 0)}
+            self.assertTrue(g.upgrade_programs())
+        self.assertEqual(g.schema, bpflsm.SET_SCHEMA)
+        self.assertEqual(struct.unpack("<I", k.m[7][struct.pack("<I", 0)])[0], bpflsm.SET_SCHEMA)
+        first_replace = next(i for i, o in enumerate(order) if isinstance(o, tuple) and o[0] == "replace")
+        self.assertTrue(all(o == "attach" for o in order[:first_replace]), "todos enganchados antes de sustituir")
+        self.assertIn("l_open", [o[1] for o in order if isinstance(o, tuple) and o[0] == "replace"])
+
+    def test_the_gate_upgrades_an_inherited_set_once_registered(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.sec = mock.Mock(schema=1, path=SET)
+        k.totp_inode, k.totp_wait = None, False
+        k._me = lambda: (1, 2)
+        k._registered = lambda: True
+        with mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: None):
+            k._sync_secrets()
+        k.sec.upgrade_programs.assert_called_once()
+        k.sec.upgrade_programs.reset_mock()
+        k._registered = lambda: False
+        with mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: None):
+            k._sync_secrets()
+        k.sec.upgrade_programs.assert_not_called()
+
+    # ── m18/m19: la generación ──
+    def test_the_gate_takes_the_generation_from_the_open_file(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile() as f:
+            k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+            k.sec = mock.Mock(files=set())
+            st = os.stat(f.name)
+            with mock.patch.object(selfprotect, "_totp_path", lambda: f.name), \
+                    mock.patch.object(bpflsm, "kernel_dev_of", lambda fd, dev: dev), \
+                    mock.patch.object(bpflsm, "file_generation", lambda fd: 7):
+                k.totp_inode = (st.st_dev, st.st_ino)
+                self.assertEqual(k._totp_guard_key(), (st.st_dev, st.st_ino, 7))
+            k2 = selfprotect.Keeper.__new__(selfprotect.Keeper)
+            k2.sec = mock.Mock(files={(st.st_dev, st.st_ino, 9)})
+            k2.totp_inode = (st.st_dev, st.st_ino)
+            with mock.patch.object(selfprotect, "_totp_path", lambda: "/nonexistent"):
+                self.assertEqual(k2._totp_guard_key(), (st.st_dev, st.st_ino, 9), "G2: no se pone 0 encima")
+
+    def test_writing_the_secrets_file_registers_its_generation(self):
+        import inspect
+        src = inspect.getsource(selfprotect.Keeper._write_totp)
+        self.assertIn("bpflsm.file_generation(fd)", src)
+        self.assertIn("self.sec.add_file(*ino, gen)", src)
+        self.assertIn("self.sec.set_files({(*ino, gen)})", src)
+
+    # ── m9: la segunda búsqueda en files ──
+    def test_the_program_looks_twice_in_files(self):
+        off = {"group_leader": 1, "start": 2, "map_id": 9, "i_ino": 64, "i_sb": 40, "s_dev": 16, "d_inode": 48,
+               "tgid": 24, "f_inode": 32, "i_generation": 72}
+        m = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8}
+        code = bpflsm.sec_open_program(off, m)
+        n = len(code) // 8
+        files_loads = [i for i in range(n) if code[8 * i] == 0x18 and code[8 * i + 1] >> 4 == 1 and
+                       struct.unpack_from("<i", code, 8 * i + 4)[0] == m["files"]]
+        self.assertEqual(len(files_loads), 2, "una búsqueda con generación y otra sin ella, aparte de las de who")
+
+    # ── m3: el mismo conjunto, otra vez registrado ──
+    def test_the_same_set_again_reads_the_secrets(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lock, k.state_lock = __import__("threading").Lock(), __import__("threading").RLock()
+        k.events, k.auth, k.accts = [], {}, {"accounts": {}}
+        k.sec, k.totp_wait, k.sec_state = mock.Mock(path=SET), True, "kernel"
+        loaded = []
+
+        def load():
+            loaded.append(1)
+            k.totp_wait = False
+        k._load_held = load
+        with mock.patch.object(selfprotect, "is_service", lambda pid: True), \
+                mock.patch.object(selfprotect.Keeper, "_handover_proof", lambda self, req: None):
+            got = k._dispatch("secrets_handover", {"path": SET, "probes": [4242]}, 9)
+        self.assertEqual((got["ok"], loaded), (True, [1]))
+        self.assertIn(4242, k._probe_ok)
+
+    # ── m7: el hilo con registered False ──
+    def test_the_thread_hands_over_when_the_gate_lost_its_registration(self):
+        tried = []
+        for st, want in (({"started": 1, "registered": False}, 1), ({"started": 1, "registered": True}, 0),
+                         ({"started": 1, "totp_wait": True}, 1)):
+            tried.clear()
+            with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: st), \
+                    mock.patch.object(selfprotect, "_try_handover", lambda s: tried.append(s)), \
+                    mock.patch.object(selfprotect, "_refresh_seen", lambda s: None):
+                selfprotect._secrets_relay_once()
+            self.assertEqual(len(tried), want, st)
+
+    # ── m15: sin respuesta, el suyo queda registrado ──
+    def test_no_answer_keeps_its_own_set_registered(self):
+        k = _Maps()
+        gk = bpflsm.who_key(777, bpflsm.ROLE_GATE, 88)
+
+        def ask(req, timeout=3.0):
+            return {"set": SET, "totp_wait": True} if req["op"] == "secrets_state" else None
+        with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 88)), \
+                mock.patch.object(selfprotect, "set_ids", lambda path: {"who": 1}), \
+                mock.patch.object(bpflsm, "map_update", k.update), mock.patch.object(bpflsm, "map_delete", k.delete):
+            got = selfprotect.hand_set(SET, 31, 777, ask=ask)
+        self.assertEqual(got["why"], "no answer")
+        self.assertIn(gk, k.m.get(31, {}))
+
+    # ── G3 y m17: el veredicto de huérfano ──
+    def gate_with(self, verdict):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lock = __import__("threading").Lock()
+        k.events, k.sec, k._handover, k.totp_inode = [], None, None, None
+        k._me = lambda: (1, 2)
+        k.creating = lambda: contextlib.nullcontext()
+        k._load_held = lambda: None
+        k._record_set = lambda: None
+        made = []
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [SET]), \
+                mock.patch.object(selfprotect, "_set_occupied", lambda p: True), \
+                mock.patch.object(selfprotect, "_set_orphan", lambda p: verdict), \
+                mock.patch.object(selfprotect, "_drop_unlocked", lambda: None), \
+                mock.patch.object(selfprotect, "_totp_ident", lambda: None), \
+                mock.patch.object(bpflsm.SecretGuard, "create", lambda me, pin=True: made.append(me) or mock.Mock(path=SET2)):
+            k._establish_secrets()
+        return k, made
+
+    def test_orphan_without_a_secrets_file_gets_a_new_set_and_an_event(self):
+        k, made = self.gate_with("orphan")
+        self.assertEqual(len(made), 1)
+        self.assertEqual(k.events[0]["action"], "self_set_orphan")
+
+    def test_a_planted_file_waits_and_is_said(self):
+        k, made = self.gate_with("unlisted")
+        self.assertEqual((made, k.sec_state), ([], "waiting"))
+        self.assertEqual(k.events[0]["action"], "self_secrets_unlisted")
+        got = selfprotect.findings([dict(k.events[0], at=1.0)])
+        self.assertEqual(got[0]["sev"], "crit")
+
+    def test_held_by_someone_alive_waits_without_events(self):
+        k, made = self.gate_with(None)
+        self.assertEqual((made, k.events, k.sec_state), ([], [], "waiting"))
 
 
 class N6TheRelayPassesItsCounters(unittest.TestCase):

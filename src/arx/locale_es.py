@@ -9320,10 +9320,22 @@ ES = {
         "hasta que el servidor se reinicie no se pueden comprobar los códigos de las cuentas: reinicia el servidor "
         "(conserva todos los códigos), o cada cuenta rehace su código con sus 12 palabras:  sudo arx account recover "
         "<nombre>. Mira:  journalctl -u arx-gate-relay",
-    "▸ gate: a set left by a previous Arx whose processes are gone ({sets}): it guards nothing of now; Arx guards its "
-    "secrets in a new one":
-        "▸ gate: un conjunto que dejó un Arx anterior cuyos procesos ya no están ({sets}): no guarda nada de ahora; Arx "
-        "guarda sus secretos en uno nuevo",
+    "a set left by a previous Arx whose processes are gone ({sets}): there is no secrets file it could guard; Arx "
+    "guards its secrets in a new one":
+        "un conjunto que dejó un Arx anterior cuyos procesos ya no están ({sets}): no hay fichero de secretos que pueda "
+        "guardar; Arx guarda sus secretos en uno nuevo",
+    "it happens after removing Arx while part of it could not leave in order; the kernel keeps that set until the "
+    "server restarts, and it denies nothing to new files":
+        "pasa tras quitar Arx cuando una parte no pudo irse en orden; el núcleo conserva ese conjunto hasta reiniciar el "
+        "servidor, y no niega nada a ficheros nuevos",
+    "Arx's gate found a secrets file that the set left by the previous gate does not guard, with nobody alive holding "
+    "that set ({sets}): it does not read it and waits":
+        "el gate de Arx encontró un fichero de secretos que el conjunto del gate anterior no guarda, sin nadie vivo que "
+        "sujete ese conjunto ({sets}): no lo lee y espera",
+    "the secrets file was replaced while Arx was not watching. Restart the server, or each account makes its code "
+    "again with its 12 words:  sudo arx account recover <name>":
+        "el fichero de secretos se cambió mientras Arx no vigilaba. Reinicia el servidor, o cada cuenta rehace su código "
+        "con sus 12 palabras:  sudo arx account recover <nombre>",
     "🔴 {unit}: its main loop did not advance for {s} s; it leaves in order (the kernel lets go of the gate's "
     "protection; the secrets stay guarded)":
         "🔴 {unit}: su bucle principal no avanzó en {s} s; sale en orden (el núcleo suelta la protección del gate; "

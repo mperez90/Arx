@@ -927,6 +927,10 @@ SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l
 # reto del relevo pasa uno sin acceso por SCM_RIGHTS) no sirve para ioctl (FS_IOC_SETFLAGS: inmutable) ni para flock,
 # bloqueos o arrendamientos (F_SETLEASE): file_ioctl y file_lock con la misma regla que file_open
 SEC_FD_GUARD = ("l_ioctl", "l_lock")
+# rev-gatepin8 (G1): el esquema del conjunto, en el valor de la clave 0 de `occupied` (los programas solo miran que esté).
+# Los programas de un conjunto son los del gate que lo creó: 1 = sin generación en las claves de `files` (hasta 85c5ba40);
+# 2 = con generación (buscan con ella y sin ella). Un gate que adopta uno de esquema menor pone sus programas encima
+SET_SCHEMA = 2
 # 0.1.2 (gatepin): el relevo del gate en una actualización (gaterelay) se registra con su propio rol: pide los mapas del
 # conjunto como el guardián, y nadie de fuera (ni pid 1) lo mata, lo para ni lo traza (sec_kill/sec_ptrace)
 ROLE_RELAY = 5
@@ -1802,7 +1806,7 @@ class SecretGuard:
             ids = {name: map_info(fd)["id"] for name, fd in fds.items()}
             for mid in ids.values():
                 map_update(fds["ids"], struct.pack("<I", mid), struct.pack("<I", 1))
-            map_update(fds["occupied"], struct.pack("<I", 0), struct.pack("<I", 1))
+            map_update(fds["occupied"], struct.pack("<I", 0), struct.pack("<I", SET_SCHEMA))
             map_update(fds["who"], who_key(me[0], ROLE_GATE, me[1]), struct.pack("<I", 1))
             for hook, link, build, kname in SEC_PROGRAMS:
                 if off.get(hook) is None and hook in SEC_OPTIONAL:
@@ -1839,6 +1843,7 @@ class SecretGuard:
             raise
         g = cls(path, fds, ids, True)
         g.who = {(me[0], ROLE_GATE, me[1])}
+        g.schema = SET_SCHEMA
         return g
 
     @classmethod
@@ -1865,7 +1870,50 @@ class SecretGuard:
         g.who = {struct.unpack("<IIQ", k) for k in map_items(fds["who"], 16, 4, MAX_WHO)}
         g.files = {(struct.unpack("<QII", k)[1], struct.unpack("<QII", k)[0], struct.unpack("<QII", k)[2])
                    for k in map_items(fds["files"], 16, 4, MAX_SEC_FILES)}
+        try:
+            val = _elem(BPF_MAP_LOOKUP_ELEM, fds["occupied"], struct.pack("<I", 0), b"\0" * 4)
+        except OSError:
+            val = None
+        g.schema = struct.unpack("<I", val)[0] if val else 1
         return g
+
+    def upgrade_programs(self, btf_path: str = BTF_PATH) -> bool:
+        """rev-gatepin8 (G1): el gate registrado que adopta un conjunto de esquema menor pone encima los programas de
+        ahora, con los mismos mapas. Primero se enganchan los nuevos (mientras conviven niegan los dos); después cada
+        enlace fijado se sustituye (el viejo se suelta al quedarse sin referencias) y el esquema sube. True si quedó."""
+        if not self.path or getattr(self, "schema", 1) >= SET_SCHEMA:
+            return True
+        with open(btf_path, "rb") as f:
+            off = sec_offsets(BTF(f.read()))
+        if off is None:
+            return False
+        new: dict[str, int] = {}
+        try:
+            for hook, link, build, kname in SEC_PROGRAMS:
+                if off.get(hook) is None and hook in SEC_OPTIONAL:
+                    continue
+                try:
+                    pfd, _log = prog_load(build(off, self.fds), off[hook], kname)
+                except BpfError:
+                    if hook in SEC_OPTIONAL:
+                        continue
+                    raise
+                new[link] = attach(pfd)
+                os.close(pfd)
+            for link, lfd in new.items():
+                tmp = os.path.join(self.path, link + ".new")
+                obj_pin(lfd, tmp)
+                os.replace(tmp, os.path.join(self.path, link))
+            map_update(self.fds["occupied"], struct.pack("<I", 0), struct.pack("<I", SET_SCHEMA))
+            self.schema = SET_SCHEMA
+        finally:
+            for lfd in new.values():
+                try:
+                    os.close(lfd)
+                except OSError:
+                    pass
+        self.set_files(set(self.files))     # ahora sí, con su generación
+        return True
 
     def guard_ids(self, ids: dict) -> None:
         """0.1.2 (gatepin): mapas de fuera del conjunto fijados en él (los del gate): solo el registrado los pide para
@@ -1909,11 +1957,13 @@ class SecretGuard:
 
     def set_files(self, files) -> None:
         """Exactamente esos ficheros: {(dispositivo del núcleo, inodo[, generación])} (sin generación, 0)."""
-        want = {(int(f[0]), int(f[1]), int(f[2]) if len(f) > 2 else 0) for f in list(files)[:MAX_SEC_FILES] if f[1]}
+        gen = getattr(self, "schema", SET_SCHEMA) >= SET_SCHEMA   # G1: los programas viejos solo buscan sin generación
+        want = {(int(f[0]), int(f[1]), int(f[2]) if gen and len(f) > 2 else 0) for f in list(files)[:MAX_SEC_FILES]
+                if f[1]}
+        for d, i, g in want - self.files:          # G2: primero lo nuevo, después se quita lo viejo
+            map_update(self.fds["files"], file_key(d, i, g), struct.pack("<I", 1))
         for d, i, g in self.files - want:
             map_delete(self.fds["files"], file_key(d, i, g))
-        for d, i, g in want - self.files:
-            map_update(self.fds["files"], file_key(d, i, g), struct.pack("<I", 1))
         self.files = want
 
     def add_file(self, kdev: int, ino: int, gen: int = 0) -> None:
