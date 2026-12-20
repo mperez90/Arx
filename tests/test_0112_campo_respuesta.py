@@ -304,26 +304,74 @@ class TheBrakeAgainstADistributedCampaign(Isolated):
         for i in range(2):
             response.handle(brute(f"45.12.{i}.1", fails=5000, invalid_users=list("abcd")), enforce=True, cfg={}, now=now)
 
-    def test_what_is_legitimate_inside_a_slowed_64_never_shares_its_limit(self):
-        """W1: el freno del /64 entero deja fuera de su límite lo legítimo que haya dentro (orígenes conocidos, sesiones
-        de administración, lo propio): la regla lo excluye antes del medidor."""
-        self.patch(response, "_known_origins", lambda: {"2a01:4f8:aa:2::99", "203.0.113.5"})
+    def setup_script(self, listing="table inet arx {\n}\n", handles=""):
+        """Lo que _nft_setup_sshslow_net manda a `nft -f` con esta tabla."""
         self.calls.clear()
         self.patch(response.nft, "_nft_setup_sshslow", lambda: True)
-        self.patch(response.nft, "_table_listing", lambda: "table inet arx {\n}\n")
+        self.patch(response.nft, "_table_listing", lambda: listing)
         scripts = []
-        real_run = response.subprocess.run
+
+        class R:
+            returncode, stderr = 0, ""
+
+            def __init__(self, out=""):
+                self.stdout = out
 
         def run(argv, **kw):
             if list(argv[:2]) == ["nft", "-f"]:
                 scripts.append(kw.get("input") or "")
-            return real_run(argv, **kw)
+            return R(handles if list(argv[:3]) == ["nft", "-a", "list"] else "")
         self.patch(response.subprocess, "run", run)
         self.assertTrue(_REAL_SSHSLOW_NET())
-        text = "".join(scripts)
-        self.assertIn("add element inet arx sshslow_ok6 { 2a01:4f8:aa:2::99 }", text)
+        return "".join(scripts)
+
+    def test_what_is_legitimate_inside_a_slowed_64_never_shares_its_limit(self):
+        """W1/X2: el freno del /64 entero deja fuera de su límite los /64 de lo legítimo (orígenes de la base sellada con
+        cuentas que aún les dan crédito, sesiones de administración, lo propio): por /64, no por dirección, porque las
+        direcciones temporales de un portátil rotan dentro de él. La regla lo excluye antes del medidor."""
+        self.patch(response, "_legit_origins", lambda: {"2a01:4f8:aa:2::99", "203.0.113.5"})
+        text = self.setup_script()
+        self.assertIn("add set inet arx sshslow_ok6n { type ipv6_addr; flags interval;", text)
+        self.assertIn("add element inet arx sshslow_ok6n { 2a01:4f8:aa:2::/64 }", text)
         rule = next(x for x in text.splitlines() if "@sshslow6n" in x)
-        self.assertLess(rule.index("!= @sshslow_ok6"), rule.index("meter arx_sshn6"))
+        self.assertLess(rule.index("!= @sshslow_ok6n"), rule.index("meter arx_sshm6"))
+
+    def test_the_brake_rule_of_before_is_replaced(self):
+        """X2: la regla de antes (sin excepción, o con el set por dirección) se quita por su handle, y el set viejo
+        después, en la misma transacción."""
+        self.patch(response, "_legit_origins", lambda: set())
+        listing = ("table inet arx {\n\tset sshslow6n {\n\t\ttype ipv6_addr\n\t}\n\tset sshslow_ok6 {\n\t\ttype ipv6_addr\n"
+                   "\t}\n\tchain input {\n\t\tct state new tcp dport @sshports ip6 saddr @sshslow6n ip6 saddr != "
+                   "@sshslow_ok6 meter arx_sshn6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over 2/minute } drop\n"
+                   "\t}\n}\n")
+        handles = ("table inet arx {\n\tchain input { # handle 3\n\t\tct state new tcp dport @sshports ip6 saddr "
+                   "@sshslow6n ip6 saddr != @sshslow_ok6 meter arx_sshn6 { ip6 saddr & ffff:ffff:ffff:ffff:: limit rate "
+                   "over 2/minute } drop # handle 17\n\t}\n}\n")
+        lines = self.setup_script(listing, handles).splitlines()
+        self.assertIn("delete rule inet arx input handle 17", lines)
+        self.assertIn("delete set inet arx sshslow_ok6", lines)
+        self.assertLess(lines.index("delete rule inet arx input handle 17"), lines.index("delete set inet arx sshslow_ok6"))
+        # el medidor nuevo no se llama como el de la regla de antes: nft no crea uno con el nombre de otro que aún está
+        self.assertTrue([x for x in lines if x.startswith("add rule") and "!= @sshslow_ok6n" in x
+                         and "meter arx_sshm6" in x])
+        self.assertNotIn("add element inet arx sshslow_ok6n", "\n".join(lines))   # sin nada legítimo: vacío
+
+    def test_only_legitimate_origins_and_admin_sessions_are_spared(self):
+        """X2: de la base sellada, solo los orígenes con alguna cuenta que aún les da crédito (una contenida o
+        bloqueada no exime a nadie); de ssh-peers, solo las sesiones de administración persistentes y recientes."""
+        self.patch(response, "_baseline_pairs", lambda: {"2a01:4f8:cc:1::5": {"ana"}, "2a01:4f8:cc:2::6": {"eve"},
+                                                         "2a01:4f8:cc:3::7": {"eve", "luis"}})
+        self.patch(response, "_compromised_accounts", lambda: {"eve"})
+        t = response._now().timestamp()
+        config.write_json(config.state_dir() / "ssh-peers.json",
+                          {"2a01:4f8:dd:1::1": {"seen": 3, "last": t - 60}, "2a01:4f8:dd:2::1": {"seen": 1, "last": t},
+                           "2a01:4f8:dd:3::1": {"seen": 5, "last": t - 3600}})
+        self.assertEqual(response._legit_origins(), {"2a01:4f8:cc:1::5", "2a01:4f8:cc:3::7", "2a01:4f8:dd:1::1"})
+        self.patch(response, "_compromised_accounts", lambda: {"*"})   # sin saberlo: la base no exime a nadie
+        self.assertEqual(response._legit_origins(), {"2a01:4f8:dd:1::1"})
+        self.patch(response, "_baseline_pairs", lambda: {})   # base sin sellar: _baseline_pairs no da nada
+        self.patch(response, "_compromised_accounts", lambda: set())
+        self.assertEqual(response._legit_origins(), {"2a01:4f8:dd:1::1"})
 
     def test_rotating_inside_a_64_with_the_ceiling_full_blocks_the_64(self):
         """V1, prueba [r6]: techo lleno y 40 direcciones del mismo /64. Antes: 40 frenos y ninguna red. Ahora la
@@ -343,17 +391,17 @@ class TheBrakeAgainstADistributedCampaign(Isolated):
         self.assertTrue([c for c in self.nft_adds() if "block_net4" in c and "77.239.126.0/24" in c])
         self.assertTrue(all("ya cubierta" in o["status"] for o in outs[3:]))
 
-    def test_a_64_with_someone_legitimate_inside_is_slowed_as_a_whole_not_cut(self):
-        """V1: si en la red hay algo legítimo de este host, no se bloquea: se frena el /64 entero, con un solo límite,
-        y nunca más ancho."""
+    def test_a_64_with_someone_legitimate_inside_is_slowed_per_address_not_as_a_whole(self):
+        """V1/X2: si en la red hay algo legítimo de este host, no se bloquea; y su /64 tampoco comparte un límite (las
+        direcciones temporales de quien administra rotan dentro de él): cada dirección del atacante, su propio freno."""
         self.full()
         self.patch(response, "_known_origins", lambda: {"2a01:4f8:aa:2::99"})
-        outs = self.rotate("2a01:4f8:aa:2::")
-        self.assertFalse([c for c in self.nft_adds() if "block_net" in c])
-        self.assertTrue([c for c in self.nft_adds() if "sshslow6n { 2a01:4f8:aa:2::/64 timeout" in c])
-        self.assertTrue(all("ya frenada" in o["status"] for o in outs[3:]), [o["status"] for o in outs[:5]])
-        self.assertLessEqual(sum(1 for b in response._load_blocks()
-                                 if (b.get("revert") or {}).get("tool") in ("nft_sshslow", "nft_sshslownet")), 3)
+        self.patch(response, "_legit_origins", lambda: {"2a01:4f8:aa:2::99"})
+        outs = self.rotate("2a01:4f8:aa:2::", n=8)
+        adds = " ".join(self.nft_adds())
+        self.assertFalse([c for c in self.nft_adds() if "block_net" in c or "sshslow6n" in c], adds)
+        self.assertTrue(all(f"sshslow6 {{ 2a01:4f8:aa:2::{i:x} timeout" in adds for i in range(1, 9)), adds)
+        self.assertTrue(all(o["revert"]["tool"] == "nft_sshslow" for o in outs), [o["status"] for o in outs[:3]])
         with self.assertRaises(ValueError):
             response.nft._net64_of({"net": "2a01:4f8:aa::/48"})
 
@@ -646,8 +694,9 @@ class KnownOrigins(Isolated):
         again = response.handle({**f, "fp_key": f"{f['fp_key']}|otra"}, enforce=True, cfg={}, now=self.now)
         self.assertIn("ya frenada", again["status"])
 
-    def ufw(self, rules, answer="Rule inserted"):
-        """Un ufw de mentira: `status numbered` con estas reglas; lo que se añade contesta `answer`."""
+    def ufw(self, rules, answer="Rule inserted", incoming="deny"):
+        """Un ufw de mentira: `status numbered` con estas reglas y `status verbose` con esta política de entrada; lo que
+        se añade contesta `answer`."""
         self.patch(response, "_nft_available", lambda: False)
         self.patch(runcmd, "tool", lambda c: "/usr/sbin/ufw" if c == "ufw" else None)
         self.patch(response, "_ufw_active", lambda: True)
@@ -664,6 +713,9 @@ class KnownOrigins(Isolated):
             self.calls.append(list(argv))
             if list(argv[:3]) == ["ufw", "status", "numbered"]:
                 return R(listing)
+            if list(argv[:3]) == ["ufw", "status", "verbose"]:
+                return R(f"Status: active\nLogging: on (low)\nDefault: {incoming} (incoming), allow (outgoing), "
+                         "disabled (routed)\nNew profiles: skip\n")
             if argv[:1] == ["ufw"]:
                 return R(answer)
             return R()
@@ -701,6 +753,51 @@ class KnownOrigins(Isolated):
         rules = [{"n": 1, "to": "OpenSSH", "action": "ALLOW", "from": "Anywhere", "comment": None, "v6": False}]
         self.assertEqual(actuators.ufw_limit_position("203.0.113.63", 22, rules), 1)
         self.assertIsNone(actuators.ufw_limit_position("203.0.113.63", 2222, rules))
+
+    def test_a_limit_of_the_administrator_counts_as_an_allow(self):
+        """X1: un `ufw limit 22/tcp` del administrador también deja entrar: el de esta dirección va en su sitio, no se
+        cae al bloqueo."""
+        self.ufw([("22/tcp", "LIMIT IN", "Anywhere", None), ("2222/tcp", "LIMIT IN", "Anywhere", None)])
+        out = response.handle(vol("203.0.113.66", users=("root",), known=True, key_users=["ana"]), enforce=True,
+                              cfg={}, now=self.now)
+        self.assertEqual(out["revert"]["tool"], "ufw_limit", out["status"])
+        ran = [" ".join(c) for c in self.calls if c[:1] == ["ufw"] and c[1] != "status"]
+        self.assertIn("ufw insert 1 limit proto tcp from 203.0.113.66 to any port 22 comment arx", ran)
+        self.assertIn("ufw insert 2 limit proto tcp from 203.0.113.66 to any port 2222 comment arx", ran)
+
+    def test_with_incoming_allowed_by_policy_the_limit_goes_last(self):
+        """X1: con la política de entrada en allow, SSH está abierto sin ninguna ALLOW: el limit va al final, detrás de
+        lo del administrador (un deny suyo sigue mandando). Con deny, sin ALLOW, no se pone."""
+        self.ufw([("Anywhere", "DENY IN", "198.51.100.0/24", None)], incoming="allow")
+        out = response.handle(vol("203.0.113.67", users=("root",), known=True, key_users=["ana"]), enforce=True,
+                              cfg={}, now=self.now)
+        self.assertEqual(out["revert"]["tool"], "ufw_limit", out["status"])
+        ran = [" ".join(c) for c in self.calls if c[:1] == ["ufw"] and c[1] != "status"]
+        self.assertIn("ufw limit proto tcp from 203.0.113.67 to any port 22 comment arx", ran)
+        self.assertIn("ufw limit proto tcp from 203.0.113.67 to any port 2222 comment arx", ran)
+        self.assertFalse([c for c in ran if "insert" in c or "prepend" in c])
+
+    def test_ufw_always_answers_in_c(self):
+        """Arx lee lo que contesta ufw («Rule inserted», «Skipping», «Anywhere», la política), y ufw trae su catálogo en
+        español («Regla agregada», «Saltando…»): una regla puesta se leería como ajena y quedaría sin registro. ufw se
+        lanza siempre con el idioma C y sin LANGUAGE (que Python mira antes que LC_ALL), con el idioma del servicio que
+        sea."""
+        with mock.patch.dict(os.environ, {"LANG": "es_ES.UTF-8", "LANGUAGE": "es:en", "LC_ALL": "es_ES.UTF-8"}):
+            _exe, env = runcmd.prepare(["ufw", "status", "verbose"])
+        self.assertEqual(env.get("LC_ALL"), "C")
+        self.assertFalse({"LANGUAGE", "LANG", "LC_MESSAGES"} & set(env))
+
+    def test_a_limit_of_arx_without_a_record_is_swept_like_a_deny(self):
+        """Un freno de SSH con ufw que ningún registro nombra (el registro se perdió) se quita por su especificación con
+        el comentario, como un deny huérfano; el que sí está registrado y el del administrador se quedan."""
+        self.ufw([("22/tcp", "LIMIT IN", "203.0.113.70", "arx"), ("2222/tcp", "LIMIT IN", "203.0.113.70", "arx"),
+                  ("22/tcp", "LIMIT IN", "203.0.113.71", "arx"), ("22/tcp", "LIMIT IN", "203.0.113.72", None)])
+        response.register_block({"kind": "auth_bruteforce", "detail": "x", "fp_key": "x"},
+                                {"tool": "ufw_limit", "ip": "203.0.113.71", "ports": [22], "comment": "arx"})
+        response._sweep_ufw()
+        self.assertEqual([c for c in self.calls if c[:2] == ["ufw", "delete"]],
+                         [["ufw", "delete", "limit", "proto", "tcp", "from", "203.0.113.70", "to", "any", "port", p,
+                           "comment", "arx"] for p in ("22", "2222")])
 
     def test_an_identical_rule_of_the_administrator_is_never_adopted(self):
         """W2: una regla igual del administrador (sin el comentario de Arx) no se toca ni se registra: ufw le pondría

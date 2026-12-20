@@ -54,6 +54,12 @@ def _orphan_refs() -> tuple[set, set, set]:
             ufw_refs.add(("ip", str(rv.get("ip"))))
         elif rv.get("tool") == "ufw":
             ufw_refs.add(("port", f"{rv.get('port')}/{rv.get('proto')}"))
+        elif rv.get("tool") == "ufw_limit":   # el freno de SSH con ufw: una regla por puerto
+            try:
+                ip = str(nft._strict_ip(rv.get("ip")))
+            except ValueError:
+                ip = str(rv.get("ip"))
+            ufw_refs |= {("limit", f"{ip}|{p}") for p in actuators._UfwLimit.ports(rv)}
         elif rv.get("tool") == "nft_exfil":
             tags.add(str(rv.get("tag")))
     return units, ufw_refs, tags
@@ -103,6 +109,7 @@ def sweep_orphans() -> list[dict]:
 
 
 _UFW_ARX = re.compile(r"^\[\s*(\d+)\]\s+(\S+)(?:\s+\(v6\))?\s+DENY(?:\s+IN)?\s+(\S+)(?:\s+\(v6\))?\s+#\s*arx\s*$")
+_UFW_ARX_LIMIT = re.compile(r"^\[\s*(\d+)\]\s+(\d{1,5})/tcp(?:\s+\(v6\))?\s+LIMIT(?:\s+IN)?\s+(\S+)(?:\s+\(v6\))?\s+#\s*arx\s*$")
 _UFW_GONE = re.compile(r"non-existent|Could not delete", re.I)
 
 
@@ -118,6 +125,16 @@ def _sweep_ufw() -> list[dict]:
         return []
     specs = []
     for line in listing.splitlines():
+        if (lm := _UFW_ARX_LIMIT.match(line.strip())):   # el freno de SSH (ufw_limit) sin registro que lo nombre
+            try:
+                ip = str(nft._strict_ip(lm.group(3)))
+            except ValueError:
+                continue
+            spec = (("limit", f"{ip}|{lm.group(2)}"),
+                    ["limit", "proto", "tcp", "from", ip, "to", "any", "port", lm.group(2)])
+            if spec not in specs:
+                specs.append(spec)
+            continue
         m = _UFW_ARX.match(line.strip())
         if not m:
             continue

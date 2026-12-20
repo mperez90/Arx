@@ -448,6 +448,32 @@ def _baseline_pairs() -> dict[str, set[str]]:
     return out
 
 
+ADMIN_PEER_S = 900   # una sesión de administración cuenta mientras se vio en los últimos 15 min
+
+
+def _legit_origins() -> set[str]:
+    """X2: lo legítimo para el freno de SSH por /64: los orígenes de la base SELLADA con alguna cuenta que aún les da
+    crédito (sin las bloqueadas, contenidas o con historia de ataque: policy._compromised_accounts; sin saberlo,
+    ninguna) y las sesiones de administración persistentes (ssh-peers.json: las de cuentas que administran, vistas en
+    ≥2 decisiones en los últimos 15 min). Canónicas."""
+    bad = policy._compromised_accounts()
+    out = set() if "*" in bad else {ip for ip, users in _baseline_pairs().items() if users - bad}
+    t = _base._now().timestamp()
+    peers = config.read_json(config.state_dir() / "ssh-peers.json", {}) or {}
+    for ip, p in (peers.items() if isinstance(peers, dict) else ()):
+        try:
+            if t - float(p.get("last") or 0) < ADMIN_PEER_S and int(p.get("seen") or 0) >= 2:
+                out.add(selfnet.canon(ip) or str(ip))
+        except (AttributeError, TypeError, ValueError):
+            continue
+    return out
+
+
+def _legit_in(net) -> bool:
+    """X2: ¿hay algo legítimo (_legit_origins) dentro de esta red?"""
+    return any(_in(ip, net) for ip in _legit_origins())
+
+
 def _net_protected(net: str, cfg: dict | None) -> str | None:
     n = ipaddress.ip_network(net)
 
@@ -560,10 +586,11 @@ def _slow_ssh(finding: dict, a, now, net=None) -> dict | None:
 
 
 def _ufw_limit(finding: dict, ip: str, now) -> dict | None:
-    """V2/W2/W3: sin nftables, el freno de SSH con ufw (`limit` por dirección de origen hacia los puertos de SSH), con
-    el mismo plazo corto y fijo. Cada regla va en el sitio de la primera ALLOW que dejaría entrar a esa dirección por ese
-    puerto (un `limit` también acepta: delante de un deny del administrador lo saltaría); sin ninguna, no se pone. Una
-    regla igual del administrador no se toca ni se registra. La reversión, o None si no se pudo."""
+    """V2/W2/W3/X1: sin nftables, el freno de SSH con ufw (`limit` por dirección de origen hacia los puertos de SSH),
+    con el mismo plazo corto y fijo. Cada regla va en el sitio de la primera ALLOW o LIMIT que dejaría entrar a esa
+    dirección por ese puerto (un `limit` también acepta: delante de un deny del administrador lo saltaría); sin ninguna,
+    con la política de entrada en allow, al final; si no, no se pone (lo abriría). Una regla igual del administrador no
+    se toca ni se registra. La reversión, o None si no se pudo."""
     if not (runcmd.tool("ufw") and nft._ufw_active()):
         return None
     ports = sorted(p for p in policy.ssh_ports() if isinstance(p, int) and 0 < p < 65536)[:8] or [22]
@@ -574,7 +601,9 @@ def _ufw_limit(finding: dict, ip: str, now) -> dict | None:
     mine = [p for p in ports if not actuators.ufw_foreign_same(ip, p, rules)]
     if not mine:   # el administrador ya la limita en todos: nada que poner ni registrar
         return {**rv, "existing": True}
-    if any(actuators.ufw_limit_position(ip, p, rules) is None for p in mine):
+    incoming = None if all(actuators.ufw_limit_position(ip, p, rules) is not None for p in mine) \
+        else actuators.ufw_default_incoming()
+    if any(actuators.ufw_limit_where(ip, p, rules, incoming or "") is None for p in mine):
         return None   # SSH no está abierto por ufw para ella: un `limit` lo abriría
     rv["ports"] = mine
     with intents._write_ahead(finding, rv, _base.SSHSLOW_TTL_MIN) as w:
@@ -582,11 +611,12 @@ def _ufw_limit(finding: dict, ip: str, now) -> dict | None:
             return None
         done = []
         for port in mine:
-            pos = actuators.ufw_limit_position(ip, port)   # las posiciones cambian con cada regla que entra
+            pos = actuators.ufw_limit_where(ip, port, None, incoming or "")   # las posiciones cambian con cada regla
             if pos is None:
                 break
-            r = runcmd.run(["ufw", "insert", str(pos), "limit", "proto", "tcp", "from", ip, "to", "any", "port",
-                            str(port), "comment", actuators.UFW_COMMENT], capture_output=True, text=True, timeout=15)
+            where = [] if pos == "end" else ["insert", str(pos)]
+            r = runcmd.run(["ufw", *where, "limit", "proto", "tcp", "from", ip, "to", "any", "port", str(port),
+                            "comment", actuators.UFW_COMMENT], capture_output=True, text=True, timeout=15)
             if not actuators.ufw_added(r, {**rv, "ports": [port]}):
                 break
             done.append(port)
@@ -604,7 +634,8 @@ def _when_full(finding: dict, ip: str, cfg: dict | None, now, ttl_min: int | Non
         siempre (response._net_offender, que nunca toca una red con algo legítimo de este host dentro);
       · si no, sus conexiones SSH nuevas pasan por un freno en el núcleo: el de su dirección, o en IPv6 el de su /64
         entero (un /64 es de un mismo sitio: quien rota direcciones dentro de él comparte un límite) cuando ya hay varias
-        frenadas en él o los frenos por dirección llegaron a su techo. Nunca más ancho que un /64."""
+        frenadas en él o los frenos por dirección llegaron a su techo, y nada legítimo dentro (X2). Nunca más ancho que
+        un /64."""
     try:
         a = ipaddress.ip_address(ip)
     except ValueError:
@@ -621,12 +652,16 @@ def _when_full(finding: dict, ip: str, cfg: dict | None, now, ttl_min: int | Non
 
 
 def _slow_one(finding: dict, a, now) -> tuple[str, dict | None]:
+    """El freno de su /64 entero o el de su dirección. X2: un /64 con algo legítimo dentro (un origen que la base
+    conoce, una sesión de administración) nunca comparte un límite: se frena por dirección, porque las direcciones
+    temporales del portátil de quien administra rotan dentro de ese /64 y caerían en el cubo del atacante."""
     slows = _active_slows(now)
     per_ip = [rv for rv in slows if rv.get("tool") == "nft_sshslow"]
     net64 = ipaddress.ip_network(f"{a}/64", strict=False) if a.version == 6 else None
     same = sum(1 for rv in per_ip if net64 is not None and _in(rv.get("ip"), net64))
     full = len(per_ip) >= _base.SSHSLOW_ACTIVE_MAX
-    if net64 is not None and (same >= _base.NET_AGG_MIN - 1 or full) and (rv := _slow_ssh(finding, a, now, net64)):
+    if net64 is not None and (same >= _base.NET_AGG_MIN - 1 or full) and not _legit_in(net64) \
+            and (rv := _slow_ssh(finding, a, now, net64)):
         return tr("automatic blocks are at their ceiling with stronger evidence: new SSH connections from its network "
                   "{net} are slowed down in the kernel, with one limit for the whole network ({d})", net=str(net64),
                   d=_span_text(_base.SSHSLOW_TTL_MIN)), rv

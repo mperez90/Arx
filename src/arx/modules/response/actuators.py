@@ -355,16 +355,16 @@ def ufw_foreign_same(ip: str, port: int | None = None, rules: list | None = None
 
 
 def ufw_limit_position(ip: str, port: int, rules: list | None = None) -> int | None:
-    """W3: dónde va el `limit` de esta dirección: en el sitio de la primera ALLOW que dejaría entrar a esa dirección por
-    ese puerto (lo de antes, también un deny del administrador, sigue mandando). None si no hay ninguna: entonces SSH no
-    está abierto por ufw para ella, y un `limit` (que también acepta) lo abriría."""
+    """W3/X1: dónde va el `limit` de esta dirección: en el sitio de la primera regla que dejaría entrar a esa dirección
+    por ese puerto, una ALLOW o un LIMIT (un `ufw limit 22/tcp` del administrador también acepta); lo de antes, también
+    un deny del administrador, sigue mandando. None si no hay ninguna (ufw_limit_where mira entonces la política)."""
     try:
         a = ipaddress.ip_address(ip)
     except ValueError:
         return None
     to_ok = {str(port), f"{port}/tcp", "Anywhere"} | ({"OpenSSH", "ssh", "SSH"} if port == 22 else set())
     for r in ufw_rules() if rules is None else rules or ():
-        if r["action"] != "ALLOW" or r["v6"] != (a.version == 6):
+        if r["action"] not in ("ALLOW", "LIMIT") or r["v6"] != (a.version == 6):
             continue
         if r["to"] not in to_ok:   # el perfil OpenSSH es el 22: no abre otro puerto
             continue
@@ -376,6 +376,28 @@ def ufw_limit_position(ip: str, port: int, rules: list | None = None) -> int | N
         if covers:
             return r["n"]
     return None
+
+
+def ufw_default_incoming() -> str | None:
+    """X1: la política de entrada de ufw («allow», «deny», «reject»), de `ufw status verbose`; None si no se sabe."""
+    if not runcmd.tool("ufw"):
+        return None
+    try:
+        out = runcmd.run(["ufw", "status", "verbose"], capture_output=True, text=True, timeout=15).stdout or ""
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"^Default:\s*(allow|deny|reject)\s*\(incoming\)", out, re.M | re.I)
+    return m.group(1).lower() if m else None
+
+
+def ufw_limit_where(ip: str, port: int, rules: list | None = None, incoming: str | None = None) -> int | str | None:
+    """X1: dónde va el `limit` de esta dirección y puerto: el sitio de la primera regla que la deja entrar
+    (ufw_limit_position); sin ninguna, con la política de entrada en allow (SSH abierto por la política), «end»: al
+    final, detrás de todo lo del administrador. None si SSH no está abierto por ufw para ella: un `limit` lo abriría."""
+    pos = ufw_limit_position(ip, port, rules)
+    if pos is not None:
+        return pos
+    return "end" if (ufw_default_incoming() if incoming is None else incoming) == "allow" else None
 
 
 def ufw_added(r, rv: dict) -> bool:
