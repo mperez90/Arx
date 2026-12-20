@@ -222,6 +222,7 @@ _ENTRIES = (
     StateFile("netmemory.json", "response"),
     StateFile("netnew.json", "netnew"),
     StateFile("network_peer.json", "peers"),
+    StateFile("nft-migration.json", "response"),
     StateFile("node.key", "consensus", shape="bin"),
     StateFile("node.x25519", "peers", shape="bin"),
     StateFile("notify_mute.json", "notify"),

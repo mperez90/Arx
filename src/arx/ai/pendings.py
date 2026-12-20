@@ -714,7 +714,7 @@ def decide(c: dict, v: dict, cert: dict, opts: list[dict], cfg: dict, prov: dict
             return leave(tr("certainty {v} below the {n} this action needs", v=value, n=ver.MIN_CERTAINTY[1]))
         if c["source"] == "tier2":
             try:
-                why = response.protected_reason(_finding(c), cfg)
+                why = response.protected_reason({**_finding(c), "decided": True}, cfg)
             except Exception:  # noqa: BLE001
                 why = None
             if why:
@@ -736,7 +736,7 @@ def decide(c: dict, v: dict, cert: dict, opts: list[dict], cfg: dict, prov: dict
         if not evident:
             problems.append(tr("code sees no evident harm"))
         try:
-            why = response.protected_reason(_finding(c), cfg)
+            why = response.protected_reason({**_finding(c), "decided": True}, cfg)
         except Exception:  # noqa: BLE001
             why = None
         if why:

@@ -506,7 +506,9 @@ class ProposalTests(unittest.TestCase):
 
     def _old(self, kind="services", sev="med", seen=30, days=5, item="x.service"):
         first = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
-        self.r._save_findings({"abc": {"kind": kind, "sev": sev, "set": kind, "item": item, "seen": seen, "first_seen": first}})
+        # H5 (campo de rc3): cuentan los días distintos en que se vio (aquí, uno por cada día que lleva)
+        self.r._save_findings({"abc": {"kind": kind, "sev": sev, "set": kind, "item": item, "seen": seen, "first_seen": first,
+                                       "days": days}})
 
     def test_what_has_been_around_for_days_is_proposed_as_normal(self):
         self._old()

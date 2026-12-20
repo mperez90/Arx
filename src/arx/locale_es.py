@@ -9853,4 +9853,98 @@ ES = {
         "      ⚠ hoy no se puede: {why}",
     "arx proposals apply {pid} (read first what it changes in: arx proposals; it takes effect after a reboot)":
         "arx proposals apply {pid} (antes lee qué cambia en: arx proposals; entra en vigor al reiniciar)",
+    "SAFETY BRAKE: the hourly quota of {quota} is used up ({n} of {limit}) → observing only":
+        "FRENO DE SEGURIDAD: agotado el cupo por hora de {quota} ({n} de {limit}) → solo observo",
+    "blocks of addresses with verified evidence":
+        "bloqueos de direcciones con prueba verificada",
+    "blocks for port scans (SYN packets anyone can forge)":
+        "bloqueos por escaneo (paquetes SYN que cualquiera falsifica)",
+    "other network actions":
+        "otras acciones de red",
+    "actions on processes":
+        "acciones sobre procesos",
+    "actions on services":
+        "acciones sobre servicios",
+    "other actions":
+        "otras acciones",
+    "automatic actions on this host":
+        "acciones automáticas sobre este servidor",
+    "actions on {origin}":
+        "acciones sobre {origin}",
+    "distributed SSH brute force: {n} addresses with {fails} rejected credentials in 24 h, each below the per-address threshold (accounts tried from many addresses: {users}{nets})":
+        "fuerza bruta SSH repartida: {n} direcciones con {fails} credenciales rechazadas en 24 h, cada una por debajo del umbral por dirección (cuentas probadas desde muchas direcciones: {users}{nets})",
+    "; networks with most addresses: {nets}":
+        "; redes con más direcciones: {nets}",
+    "part of a distributed campaign of {n} addresses":
+        "parte de una campaña repartida de {n} direcciones",
+    "who logs in or what gives root is never made normal by repetition":
+        "quién entra o qué da root nunca se vuelve normal por repetirse",
+    "it arrived with high severity":
+        "llegó con gravedad alta",
+    "it is part of an intrusion or an attack story":
+        "forma parte de una intrusión o de una historia de ataque",
+    "Arx acted on it or it waits for someone's word":
+        "Arx actuó sobre ello o espera la palabra de alguien",
+    "it belongs to the contained account {user}":
+        "es de la cuenta contenida {user}",
+    "it is in quarantine":
+        "está en cuarentena",
+    "it lives where malware lives (a place anyone can write, or a hidden one)":
+        "vive donde vive el malware (un sitio que cualquiera escribe, u oculto)",
+    "it no longer exists":
+        "ya no existe",
+    "seen on {days} different days since {v}, with nobody reviewing it":
+        "visto en {days} días distintos desde {v}, sin que nadie lo revisara",
+    " · and {days} day(s) of a distributed campaign that keeps each address below the threshold: without passwords it cannot get in, whatever its size":
+        " · y {days} día(s) de una campaña repartida que deja cada dirección por debajo del umbral: sin contraseñas no puede entrar, sea del tamaño que sea",
+    "log and alert; each address of the campaign with enough proof is blocked on its own":
+        "registrar y avisar; cada dirección de la campaña con prueba suficiente se bloquea por su cuenta",
+    "blocking a whole campaign by its pattern would also cut whoever mistypes a password once: only addresses that already failed several times like the campaign are blocked":
+        "bloquear una campaña entera por su patrón cortaría también a quien se equivoca una vez de contraseña: solo se bloquean las direcciones que ya fallaron varias veces como la campaña",
+    "                 ⚠ hourly quota used up: {quota} ({n} of {limit})":
+        "                 ⚠ cupo por hora agotado: {quota} ({n} de {limit})",
+    "one campaign spread over many addresses so that none reaches the threshold; Arx blocks each address that keeps failing like the campaign, and the networks it comes from · with SSH keys only, a campaign like this cannot work:  arx proposals":
+        "una sola campaña repartida entre muchas direcciones para que ninguna llegue al umbral; Arx bloquea cada dirección que sigue fallando como la campaña, y las redes de las que viene · con SSH solo con llaves, una campaña así no puede funcionar:  arx proposals",
+    "⚠ Hourly quotas used up: ":
+        "⚠ Cupos por hora agotados: ",
+    "what an account or a program does (scans, tunnels, connections) is never made normal by repetition":
+        "lo que hace una cuenta o un programa (barridos, túneles, conexiones) nunca se vuelve normal por repetirse",
+    "not applied: {pid} is not proposed as normal ({why}); if you are sure:  arx accept {pid}":
+        "no aplicado: {pid} no está propuesto como normal ({why}); si estás seguro:  arx accept {pid}",
+    "not seen on enough different days yet":
+        "aún no se ha visto en suficientes días distintos",
+    " · someone this server knows logs in from this address: blocked for a short time; if it is yours:  arx unblock {ip}":
+        " · alguien que este servidor conoce entra desde esta dirección: bloqueada por poco tiempo; si es tuya:  arx unblock {ip}",
+    "someone this server knows logs in from that IP with these same accounts: usually a stale password in a script or a mistyped one; alert, check that machine":
+        "alguien que este servidor conoce entra desde esa IP con estas mismas cuentas: suele ser una contraseña vieja en un script o una mal escrita; aviso, revisa esa máquina",
+    "block the origin, if you confirm":
+        "bloquear el origen, si lo confirmas",
+    "{user} logged in from a place the sealed baseline knows for it, after failing on that same account: it may be its owner mistyping, or its password guessed":
+        "{user} entró desde un sitio que la base sellada conoce para esa cuenta, tras fallar en esa misma cuenta: puede ser su dueño equivocándose, o su contraseña adivinada",
+    "blocks for guessed passwords":
+        "bloqueos por contraseñas adivinadas",
+    "brakes on connection floods":
+        "frenos a inundaciones de conexiones",
+    "actions on new ports":
+        "acciones sobre puertos nuevos",
+    "{n} more blocks released early to stay within {max}":
+        "{n} bloqueos más soltados antes de tiempo para no pasar de {max}",
+    "automatic blocks are at their ceiling with stronger evidence: this address is watched, not blocked yet":
+        "los bloqueos automáticos están en su techo con pruebas más fuertes: esta dirección queda vigilada, aún sin bloquear",
+    "network {net}: blocked as a whole for a short time, the automatic blocks are at their ceiling ({n} of its addresses already in)":
+        "red {net}: bloqueada entera por poco tiempo, los bloqueos automáticos están en su techo ({n} de sus direcciones ya dentro)",
+    "covered by the block of its network {net} for a short time (the automatic blocks are at their ceiling)":
+        "cubierta por el bloqueo de su red {net} por poco tiempo (los bloqueos automáticos están en su techo)",
+    "already covered by the block of its network {net}":
+        "ya cubierta por el bloqueo de su red {net}",
+    "                 ⚠ the block sets could not be rebuilt with their element ceiling: {error}  ·  arx doctor":
+        "                 ⚠ los sets de bloqueo no se pudieron rehacer con su techo de elementos: {error}  ·  arx doctor",
+    "the block sets could not be rebuilt with their element ceiling ({tries} tries, last {at}): {error}":
+        "los sets de bloqueo no se pudieron rehacer con su techo de elementos ({tries} intentos, el último {at}): {error}",
+    "Arx retries every hour; send this line to support if it keeps failing":
+        "Arx lo reintenta cada hora; si sigue fallando, envía esta línea al soporte",
+    "already slowed down in the kernel":
+        "ya frenada en el núcleo",
+    "automatic blocks are at their ceiling with stronger evidence: new SSH connections from this address are slowed down in the kernel ({d})":
+        "los bloqueos automáticos están en su techo con pruebas más fuertes: las conexiones SSH nuevas desde esta dirección se frenan en el núcleo ({d})",
 }

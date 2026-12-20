@@ -192,6 +192,10 @@ def _estado() -> str:
                 else tr("observe (the unequivocal is still contained)")),
              tr("Active blocks: {n}", n=len(response._load_blocks())) + (tr(" · ⚠ BRAKE") if response.breaker_tripped() else ""),
              tr("Waiting on your decision: {n}", n=len(pend))]
+    quotas = [q for q in response.exhausted_quotas() if q.get("quota") != "total"]
+    if quotas:   # B3: los cupos de la red agotados en la última hora
+        lines.append(tr("⚠ Hourly quotas used up: ") + ", ".join(
+            f"{response.quota_text(q)} ({q['n']}/{q['limit']})" for q in quotas))
     if locked:
         lines.append(tr("Locked accounts: ") + ", ".join(a["user"] for a in locked))
     return "\n".join(lines)
