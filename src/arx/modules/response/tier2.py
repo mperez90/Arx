@@ -42,7 +42,7 @@ def _execute_tier2(finding: dict) -> str:
                 "flood"):
         # reapareció tras expirar y decidiste tú: la misma contención, otra hora
         cfg = config.load_config()
-        reason = policy.protected_reason(finding, cfg)
+        reason = policy.protected_reason({**finding, "decided": True}, cfg)   # C1: lo decidiste tú
         return tr("protected ({reason}): no action taken", reason=reason) if reason else tier1._execute_tier1(finding, cfg)[0]
     if kind in ("executables", "processes"):
         return quarantine._kill_and_quarantine(finding)

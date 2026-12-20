@@ -286,6 +286,10 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                             N_("code injected into an existing page: taking it out also takes the page down, so it "
                                "is your call")),
     "web_scan": (0, N_("log and alert"), True, N_("a scan of the site is noise until something answers it")),
+    # H21 (campo de rc3): la fuerza bruta SSH repartida por debajo del umbral; lo que se bloquea son sus direcciones
+    "ssh_campaign": (0, N_("log and alert; each address of the campaign with enough proof is blocked on its own"), True,
+                     N_("blocking a whole campaign by its pattern would also cut whoever mistypes a password once: "
+                        "only addresses that already failed several times like the campaign are blocked")),
     "web_attack": (0, N_("log"), True, N_("attack attempts are recorded for that address's story")),
     "landlock_reverted": (0, N_("log and alert"), True,
                           N_("the confinement was removed so the service runs: propose it again later")),
@@ -301,7 +305,9 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
 
 # la clase del freno de cada tipo que puede llevar una acción automática
 _BRAKE: dict[str, str] = {
-    "listen_ports": "net", "intel_ip": "net", "port_scan": "net", "auth_bruteforce": "net", "flood": "net",
+    # M5 (revisión de la pista de respuesta): un puerto nuevo (una puerta trasera) va por su propio camino, y la
+    # inundación (se falsifica con SYN) por el suyo: ninguna de las dos deja sin contener a la otra
+    "listen_ports": "port", "intel_ip": "net", "port_scan": "net", "auth_bruteforce": "net", "flood": "flood",
     "credential_guessed": "net",
     "executables": "proc", "processes": "proc", "unexpected_exec": "proc", "reverse_shell": "proc",
     "fileless_exec": "proc", "ptrace_attach": "proc", "cryptominer": "proc", "attack_tool": "proc",
@@ -331,6 +337,11 @@ _TAGS = {
     }),
     "kernel_cover": frozenset({
         "agent_hijack", "data_destruction", "disk_wipe", "gid_elevation", "memory_access", "uid_elevation"
+    }),
+    # H15/B4 (revisión de la pista de respuesta): lo que solo se registra para la historia de una dirección; leve y sin
+    # nada que hacer, no va al modelo
+    "record_only": frozenset({
+        "web_attack", "web_scan"
     }),
     "hold": frozenset({
         "agent_hijack", "attack_tool", "cryptominer", "fileless_exec", "memory_access", "ptrace_attach",

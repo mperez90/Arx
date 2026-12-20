@@ -743,6 +743,13 @@ def check_host(c: dict) -> dict:
                 parts.append(tr("Arx's table exists but its sets are missing (emptied?): {names}", names=", ".join(missing)))
                 statuses.append(FAIL if enforce else WARN)
                 fixes.append(tr("the guard rebuilds it within one sweep:  sudo systemctl restart arx"))
+            from arx.modules import response as _resp
+            if (mig := _resp.migration_problem()):   # R3: los sets de bloqueo de antes, sin su techo
+                parts.append(tr("the block sets could not be rebuilt with their element ceiling ({tries} tries, last "
+                                "{at}): {error}", tries=mig.get("tries") or 1, at=str(mig.get("at") or "?")[:16],
+                                error=str(mig.get("error") or "?")[:200]))
+                statuses.append(WARN)
+                fixes.append(tr("Arx retries every hour; send this line to support if it keeps failing"))
     cgroup2 = os.path.exists(CGROUP2_MARK)
     parts.append(tr("cgroup v2") if cgroup2 else tr("cgroup v1 (per-service rules need v2)"))
     if not cgroup2:
