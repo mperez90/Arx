@@ -5477,6 +5477,33 @@ def _backup_tool(e: dict) -> str | None:
     return None
 
 
+def _slice_thaw(target, root: str = CGROUP) -> str | None:
+    """¿Ese inodo es el cgroup.freeze de un slice de encima de Arx (system.slice…) y systemd no lo está congelando
+    (FreezerState «running»)? Entonces lo que pid 1 escribía era el descongelado de cada arranque de un servicio: el
+    nombre del slice. None si no (un intento de congelar sigue siendo crítico)."""
+    if not isinstance(target, int):
+        return None
+    d = root.rstrip("/")
+    while d and os.path.exists(os.path.join(d, "cgroup.controllers")):
+        try:
+            hit = os.stat(os.path.join(d, "cgroup.freeze")).st_ino == target
+        except OSError:
+            hit = False
+        if hit:
+            unit = os.path.basename(d)
+            try:
+                from arx import sdbus
+                state = ((sdbus.show_many((unit,), ("FreezerState",)) or {}).get(unit) or {}).get("FreezerState")
+            except Exception:  # noqa: BLE001
+                state = None
+            return unit if state == "running" else None
+        up = os.path.dirname(d)
+        if up == d:
+            break
+        d = up
+    return None
+
+
 def findings(events: list[dict]) -> list[dict]:
     """Los intentos que negó el núcleo y las ventanas abiertas, como hallazgos del guardián."""
     out = []
@@ -5530,6 +5557,16 @@ def findings(events: list[dict]) -> list[dict]:
                                   "treat it as an attempt", tool=tool),
                         "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
                         "fp_key": f"self_secrets_read|{tool}"})
+        elif a == "self_denied" and e.get("sig") == 254 and e.get("sender") == 1 and _slice_thaw(e.get("target")):
+            # systemd (desde la 25x) descongela el slice de encima cada vez que arranca un servicio: escribe 0 en su
+            # cgroup.freeze. El núcleo se lo niega (ese fichero lo guarda: congelar system.slice congela a Arx) y systemd
+            # lo apunta en su diario («Failed to thaw slice»), pero no es un intento de congelar: dicho una vez al día
+            out.append({"sev": "info", "kind": "self_tamper",
+                        "detail": tr("systemd thaws {slice} every time it starts a service; the kernel holds that write "
+                                     "from pid 1 so nobody can freeze Arx through the slice ({n} time(s)). systemd logs "
+                                     "«Failed to thaw slice»: it is expected", slice=_slice_thaw(e.get("target")),
+                                     n=e.get("n")),
+                        "fp_key": f"self_tamper|slice_thaw|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_denied":
             what = tr("trace Arx") if e.get("sig") == 255 else tr("freeze, kill or limit Arx through its cgroup") \
                 if e.get("sig") == 254 else tr("read the secrets of the Arx accounts' codes") \

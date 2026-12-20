@@ -2926,6 +2926,11 @@ ES = {
         'los límites de system.slice los escribe {who} fuera de systemd: Arx avisa de ellos, pero ni los repone ni los '
         'protege en el núcleo (con el driver de cgroups systemd de kubelet lo haría); los del propio guardián, como '
         'siempre',
+    "systemd thaws {slice} every time it starts a service; the kernel holds that write from pid 1 so nobody can freeze "
+    "Arx through the slice ({n} time(s)). systemd logs «Failed to thaw slice»: it is expected":
+        'systemd descongela {slice} cada vez que arranca un servicio; el núcleo le retiene esa escritura a pid 1 para '
+        'que nadie pueda congelar a Arx a través del slice ({n} vez/veces). systemd lo apunta como «Failed to thaw '
+        'slice»: es lo esperado',
     'its cap is below the {cap} MB Arx installs: it was lowered':
         'su tope está por debajo de los {cap} MB que pone Arx: lo bajaron',
     'the guard received {sig} and ignored it: only a stop that Arx decides ends it':

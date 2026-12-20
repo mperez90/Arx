@@ -168,5 +168,44 @@ class TheTargetIsOnlyTheCallerForProcesses(unittest.TestCase):
             self.assertTrue(self.self_check(build(off, 3, 4, 5)), build.__name__)
 
 
+class SystemdThawingTheSliceIsNotAnAttack(unittest.TestCase):
+    """systemd 25x descongela el slice de encima (escribe 0 en system.slice/cgroup.freeze) cada vez que arranca un
+    servicio. El núcleo se lo niega a pid 1 (congelar el slice congelaría a Arx): eso no es un crítico, salvo que
+    systemd sí lo esté congelando."""
+
+    def setUp(self):
+        import shutil
+        import tempfile
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.sl = os.path.join(self.d, "system.slice")
+        os.makedirs(os.path.join(self.sl, "arx.service"))
+        for d in (self.d, self.sl):
+            open(os.path.join(d, "cgroup.controllers"), "w").close()
+        open(os.path.join(self.sl, "cgroup.freeze"), "w").close()
+        self.ino = os.stat(os.path.join(self.sl, "cgroup.freeze")).st_ino
+
+    def found(self, state, sender=1, target=None):
+        from arx import sdbus
+        ev = {"action": "self_denied", "sender": sender, "comm": "systemd", "exe": "/usr/lib/systemd/systemd",
+              "uid": 0, "sig": 254, "n": 1, "target": self.ino if target is None else target, "at": 1797781388.0}
+        with mock.patch.object(sdbus, "show_many", lambda units, props, path=None: {"system.slice":
+                                                                                    {"FreezerState": state}}), \
+                mock.patch.object(selfprotect, "CGROUP", self.sl), \
+                mock.patch.object(selfprotect, "_slice_thaw",
+                                  lambda target, root=None, f=selfprotect._slice_thaw: f(target, self.sl)):
+            return [(f["sev"], f["kind"]) for f in selfprotect.findings([ev])]
+
+    def test_the_thaw_of_each_start_is_said_quietly(self):
+        self.assertEqual(self.found("running"), [("info", "self_tamper")])
+
+    def test_a_freeze_in_progress_is_still_critical(self):
+        self.assertEqual(self.found("freezing"), [("crit", "self_tamper")])
+
+    def test_someone_else_or_another_file_is_still_critical(self):
+        self.assertEqual(self.found("running", sender=4242), [("crit", "self_tamper")])
+        self.assertEqual(self.found("running", target=self.ino + 99999), [("crit", "self_tamper")])
+
+
 if __name__ == "__main__":
     unittest.main()
