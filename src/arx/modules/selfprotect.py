@@ -1810,12 +1810,22 @@ class Keeper:
             self.sec.set_who(want)
         except OSError as e:
             self.sec_state = f"error: {type(e).__name__}: {str(e)[:120]}"
-        if getattr(self.sec, "schema", bpflsm.SET_SCHEMA) < bpflsm.SET_SCHEMA and self._registered():
-            # rev-gatepin8 (G1): un conjunto heredado de un gate anterior lleva sus programas: los de ahora, encima
+        if getattr(self.sec, "schema", bpflsm.SET_SCHEMA) < bpflsm.SET_SCHEMA and \
+                time.monotonic() >= getattr(self, "_upgrade_next", 0.0) and self._registered():
+            # rev-gatepin8 (G1): un conjunto heredado de un gate anterior lleva sus programas: los de ahora, encima.
+            # Lab de G1: si falla, no cada 2 s (cargaba y soltaba nueve programas en cada vuelta): espera que se dobla
+            # hasta UPGRADE_WAIT_MAX_S, y se dice una vez
             try:
                 self.sec.upgrade_programs()
+                self._upgrade_wait = None
             except (OSError, bpflsm.BpfError) as e:
-                self.sec_state = f"kernel (old programs: {type(e).__name__})"
+                wait = min(UPGRADE_WAIT_MAX_S, 2 * (getattr(self, "_upgrade_wait", None) or UPGRADE_WAIT_S / 2))
+                self._upgrade_wait, self._upgrade_next = wait, time.monotonic() + wait
+                self.sec_state = f"kernel (old programs: {type(e).__name__}: {str(e)[:80]})"
+                if not getattr(self, "_upgrade_said", False):
+                    self._upgrade_said = True
+                    print(tr("⚠ gate: the set it inherited keeps the programs of the gate that made it ({why}); it "
+                             "tries again later", why=f"{type(e).__name__}: {str(e)[:80]}"), flush=True)
         if self.totp_inode is not None and not getattr(self, "totp_gen", None):
             with contextlib.suppress(OSError):   # la generación, en cuanto el gate registrado puede abrirlo
                 key = self._totp_guard_key()
@@ -7414,6 +7424,8 @@ def _gate_tampered(pid: int, proc: str = "/proc", preload: str = "/etc/ld.so.pre
 
 
 _handover_lock = threading.Lock()
+UPGRADE_WAIT_S = 30.0          # lab de G1: un conjunto heredado que no se pudo poner al día, otra vez pasado esto…
+UPGRADE_WAIT_MAX_S = 3600.0    # …doblándose hasta esto
 
 
 def _set_orphan(path: str) -> str | None:

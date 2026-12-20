@@ -2388,6 +2388,18 @@ class RevGatepin8(unittest.TestCase):
         with mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: None):
             k._sync_secrets()
         k.sec.upgrade_programs.assert_called_once()
+        # lab de G1: si falla, no en cada vuelta (espera creciente) y se dice una vez
+        k.sec.upgrade_programs.reset_mock()
+        k.sec.upgrade_programs.side_effect = OSError(1, "Operation not permitted")
+        k._upgrade_next = 0.0
+        with mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: None), \
+                contextlib.redirect_stdout(io.StringIO()) as out:
+            k._sync_secrets()
+            k._sync_secrets()
+        self.assertEqual(k.sec.upgrade_programs.call_count, 1)
+        self.assertIn("old programs", k.sec_state)
+        self.assertEqual(out.getvalue().count("⚠"), 1)
+        k.sec.upgrade_programs.side_effect = None
         k.sec.upgrade_programs.reset_mock()
         k._registered = lambda: False
         with mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: None):
