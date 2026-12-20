@@ -261,12 +261,13 @@ class OwnPackageRpm(_Maintainer):
         p.start()
         self.addCleanup(p.stop)
 
-    def verify(self, header):
+    def verify(self, header, changed=()):
         db = mock.Mock()
         db.headers_of = lambda name: [header]
+        rpmtrust._seal_mem.clear()
         with mock.patch.object(rpmtrust.rpmdb, "db", lambda: db), \
                 mock.patch.object(rpmtrust, "header_verified", lambda h, certs=None: None), \
-                mock.patch.object(rpmtrust.rpmdb, "verify", lambda h, root="", alt=None: ([], [])):
+                mock.patch.object(rpmtrust.rpmdb, "verify", lambda h, root="", alt=None: (list(changed), [])):
             return rpmtrust.verify_package_why("arx")
 
     def test_the_header_the_maintainer_signed(self):
@@ -279,9 +280,15 @@ class OwnPackageRpm(_Maintainer):
         self.assertEqual(self.verify(_Header(region, "0.1.3")), (([], []), None))
         self.assertEqual(self.verify(_Header(b"another header", "0.1.3")), (None, "unverified"))
 
-    def test_a_candidate_rpm_is_said_low_and_its_files_are_not_taken_as_intact(self):
-        """A3 (revisión): sin firma verificada, su cabecera (que root reescribe) no dice si los ficheros están intactos."""
-        self.assertEqual(self.verify(_Header(b"rc header", "0.1.3~rc3")), (None, "self_unsigned"))
+    def test_a_candidate_rpm_is_compared_with_the_header_sealed_the_first_time(self):
+        """A3 y N8 (revisión): sin firma con que comprobarla, la cabecera de una candidata se sella la primera vez (como
+        el .md5sums de un .deb) y sus ficheros se comparan con ella; otra cabecera para la misma versión es una
+        cabecera reescrita. Ningún camino da por buenos unos ficheros sin referencia."""
+        self.assertEqual(self.verify(_Header(b"rc header", "0.1.3~rc3")), (([], []), "self_unsigned"))
+        self.assertEqual(self.verify(_Header(b"rc header", "0.1.3~rc3"), changed=["/usr/lib/arx/arx.pyz"]),
+                         ((["/usr/lib/arx/arx.pyz"], []), "self_unsigned"))
+        self.assertEqual(self.verify(_Header(b"rewritten by root", "0.1.3~rc3")), (None, "self_header_changed"))
+        self.assertEqual(self.verify(_Header(b"rc4 header", "0.1.3~rc4")), (([], []), "self_unsigned"))   # otra versión
 
     def test_without_reaching_pages_an_rpm_is_unverified_not_a_candidate(self):
         self.pages = "unknown"

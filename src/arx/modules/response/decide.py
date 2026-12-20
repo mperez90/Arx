@@ -342,15 +342,15 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             # H19 (campo rc3): el escaneo o la fuerza bruta de una IP que ya estaba bloqueada (unos 130 altos al día en
             # el servidor de pruebas) no es una amenaza nueva: medio. Se apunta la gravedad del hallazgo.
             # M6 (revisión): la fuerza bruta solo si el bloqueo es reciente (lo leído puede ser de antes de él); si la
-            # IP sigue fallando mucho después, el bloqueo no cubre ese camino (un puerto de un contenedor, otro
-            # protocolo): alto, y se dice. Un escaneo se ve en paquetes ya descartados: siempre medio
+            # IP sigue fallando mucho después de bloquearla, se queda en alto y se dice cuánto lleva bloqueada. Un
+            # escaneo se ve en paquetes ya descartados: siempre medio
             age = _block_age(str(rv.get("ip") or (finding.get("target") or {}).get("ip") or ""), now)
             if finding.get("kind") == "port_scan" or (age is not None and age <= BLOCK_LAG_S):
                 outcome["sev"], outcome["sev_found"] = "med", "high"
                 finding["sev"] = "med"   # y así lo ven el aviso, la consola y la IA que vienen detrás (guard)
             else:
-                status += tr(" · it keeps failing although it was blocked: the block does not cover the way it "
-                             "comes in (a container's published port, another protocol)")
+                status += (tr(" · it keeps failing with the block in place: high") if age is None else
+                           tr(" · it keeps failing with the block in place ({m} min): high", m=int(age // 60)))
                 outcome["status"] = status
 
         changed = entry.get("status") != status

@@ -321,8 +321,12 @@ class RelsigCache(unittest.TestCase):
         self.assertFalse((relsig._cache_dir() / "0.1.4.json").exists())
 
     def test_a_404_is_absent_and_no_network_is_unknown(self):
-        with self.urlopen([404]):
-            self.assertEqual(relsig.statement_status("0.1.5"), ("absent", None))
+        """N4: un 404 solo es «absent» si el índice firmado del repositorio dice que esa versión no está publicada."""
+        from arx import repoindex
+        for pub, want in ((False, "absent"), (None, "unknown"), (True, "unknown")):
+            self.calls.clear()
+            with self.urlopen([404]), mock.patch.object(repoindex, "published", lambda v, fetch=True, p=pub: p):
+                self.assertEqual(relsig.statement_status("0.1.5"), (want, None))
         self.calls.clear()
         with self.urlopen([OSError("no route")]):
             self.assertEqual(relsig.statement_status("0.1.5"), ("unknown", None))
@@ -395,9 +399,17 @@ class WriteFailures(unittest.TestCase):
             config.write_json(path, {"a": 1}, soft=True)
         self.assertIn(str(path), config.write_failures())
         vitals.check_writes()
+        # N5: un fallo suelto solo queda en las constantes vitales
+        self.assertEqual([f for f in vitals.take_findings() if f["kind"] == "state_write_failed"], [])
+        self.assertTrue(vitals.problems({"disk": vitals.disk_status()})[0])
+        with mock.patch.object(config.os, "replace", lambda a, b: (_ for _ in ()).throw(OSError(errno.EIO, "io"))):
+            for _ in range(vitals.WRITE_FAIL_ALERT_N):
+                config.write_json(path, {"a": 1}, soft=True)
+        vitals.check_writes(now=time.time() + 60)
+        self.assertEqual([f for f in vitals.take_findings() if f["kind"] == "state_write_failed"], [])
+        vitals.check_writes(now=time.time() + vitals.WRITE_FAIL_ALERT_S + 1)
         got = [f for f in vitals.take_findings() if f["kind"] == "state_write_failed"]
         self.assertEqual([(f["sev"], f["target"]["errno"]) for f in got], [("high", "EIO")])
-        self.assertTrue(vitals.problems({"disk": vitals.disk_status()})[0])
         config.flush_overlays()
         self.assertEqual(config.write_failures(), {})
 

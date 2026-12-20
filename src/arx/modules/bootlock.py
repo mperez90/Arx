@@ -31,6 +31,7 @@ import time
 
 from arx import config, runcmd
 from arx.i18n import tr
+from arx.textio import textlines
 
 PID = "boot:lockdown-integrity"
 PARAM = "lockdown=integrity"
@@ -65,7 +66,7 @@ _STRIP = re.compile(r"\s+lockdown=integrity(?=[\s\"']|$)|(?:(?<=[\"'=])|^)lockdo
 
 def _read(path: str, limit: int = 65536) -> str | None:
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
             return f.read(limit).strip()
     except OSError:
         return None
@@ -214,7 +215,7 @@ def _grub_cfg_has() -> bool | None:
     for path in GRUB_CFGS:
         text = _read(path, 8 * 1024 * 1024)
         if text is not None:
-            return any(_TOKEN.search(ln) for ln in text.splitlines() if ln.strip().startswith("linux"))
+            return any(_TOKEN.search(ln) for ln in textlines(text) if ln.strip().startswith("linux"))
     return None
 
 
@@ -250,7 +251,7 @@ def _grubd_off() -> bool:
 # ── grubby (RHEL, Rocky, Alma, Fedora, Amazon Linux) ─────────────────────────
 def _grubby_default_has() -> bool:
     code, out = _cmd(["grubby", "--info=DEFAULT"])
-    return code == 0 and any(ln.startswith("args=") and _TOKEN.search(ln) for ln in out.splitlines())
+    return code == 0 and any(ln.startswith("args=") and _TOKEN.search(ln) for ln in textlines(out))
 
 
 def _grubby_on() -> bool:

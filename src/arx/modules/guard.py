@@ -41,7 +41,8 @@ from arx.i18n import lang, tr
 from arx.modules import (authsvc, baseline, burst, canaries, containers, dnswatch, events, execwatch, explain, filewatch, fleet, flood, integrity, metrics, modguard, peers, pkgdb, pkgtx, portwatch, pressure, profile, provenance,
                          exfil, intel, ransomware, recon, response, sandbox, selfprofile, sensors, service, statsig, sweepcache,
                          telegram, vaccines, vitals, webroots)
-from arx.modules import fusefence, hangguard   # 0.1.2 · límites (L4-7, L4-8)
+from arx.modules import fusefence, hangguard
+from arx.textio import textlines   # 0.1.2 · límites (L4-7, L4-8)
 
 SYSTEM_PROMPT = (
     "You are Arx, the defensive guardian of this server. Answer briefly and action-first, in "
@@ -191,7 +192,7 @@ def _adopt_old_arx_dropins(now_files: dict) -> None:
         if not path.endswith("/" + profile.DROPIN) or path in integrity.own_artifacts():
             continue
         try:
-            text = open(path, encoding="utf-8").read()
+            text = open(path, encoding="utf-8", newline="\n").read()
         except OSError:
             continue
         if provenance._is_arx_dropin(path, text):
@@ -246,12 +247,12 @@ def _install_targets(unit_file: str) -> dict[str, set[str]]:
     """Lo que la sección [Install] de una unidad pide: {"wantedby": {...}, "requiredby": {...}, "upheldby": {...}}."""
     out: dict[str, set[str]] = {k: set() for k in _INSTALL_DIRS.values()}
     try:
-        with open(unit_file, encoding="utf-8", errors="replace") as f:
+        with open(unit_file, encoding="utf-8", errors="replace", newline="\n") as f:
             text = f.read(1 << 16)
     except OSError:
         return out
     section = ""
-    for raw in text.splitlines():
+    for raw in textlines(text):
         line = raw.strip()
         if line.startswith("[") and line.endswith("]"):
             section = line[1:-1].strip().lower()
@@ -729,7 +730,7 @@ def _unit_files(unit: str) -> tuple[str, list[str]]:
     """(FragmentPath, DropInPaths) de una unidad; vacío si no se puede saber."""
     out = recon._run(["systemctl", "show", "-p", "FragmentPath", "-p", "DropInPaths", unit]) or ""
     frag, drops = "", []
-    for line in out.splitlines():
+    for line in textlines(out):
         k, _, v = line.partition("=")
         if k == "FragmentPath":
             frag = v.strip()
@@ -752,7 +753,7 @@ def _exec_entries(unit: str) -> list[tuple[str, list[str]]]:
         args += ["-p", p]
     out = recon._run(["systemctl", "show", *args, unit]) or ""
     entries = []
-    for line in out.splitlines():
+    for line in textlines(out):
         k, _, v = line.partition("=")
         if not k.startswith("Exec") or not v.strip():
             continue
@@ -783,7 +784,7 @@ def _unit_env_files(unit: str) -> list[str]:
     cualquier cosa."""
     out = recon._run(["systemctl", "show", "-p", "EnvironmentFiles", unit]) or ""
     files = []
-    for line in out.splitlines():
+    for line in textlines(out):
         k, _, v = line.partition("=")
         if k != "EnvironmentFiles" or not v.strip():
             continue
@@ -1310,11 +1311,11 @@ def _sudoers_names() -> frozenset:
     names: set[str] = set()
     for f in files:
         try:
-            with open(f, encoding="utf-8", errors="replace") as fh:
+            with open(f, encoding="utf-8", errors="replace", newline="\n") as fh:
                 text = fh.read(1 << 20)
         except OSError:
             continue
-        for line in text.replace("\\\n", " ").splitlines():
+        for line in textlines(text.replace("\\\n", " ")):
             line = line.strip()
             if not line or line.startswith(("#include", "@include", "Defaults")) or line.startswith("#") \
                     and not re.match(r"#\d", line):
@@ -1782,7 +1783,7 @@ def parse_verdicts(text: str) -> tuple[str, list[dict]]:
     Tolerancia cero: lo que no tenga exactamente la forma pedida no cuenta, y sin veredicto no
     se actúa. El modelo puede estar manipulado, así que nada de esto se interpreta: se valida.
     """
-    lines = text.rstrip().splitlines()
+    lines = textlines(text.rstrip())
     if not lines or not lines[-1].lstrip().startswith(VERDICT_PREFIX):
         return text, []
     analysis = "\n".join(lines[:-1]).rstrip()

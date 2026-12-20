@@ -53,7 +53,7 @@ def run(args: argparse.Namespace) -> int:
         return 0
     for f in fs:
         try:
-            with open(f, encoding="utf-8", errors="replace") as fh:
+            with open(f, encoding="utf-8", errors="replace", newline="\n") as fh:
                 names = [r.name for r in yara.parse(fh.read())]
         except (OSError, yara.YaraError) as e:
             names = [f"({e})"]

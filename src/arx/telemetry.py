@@ -33,6 +33,7 @@ from pathlib import Path
 
 from arx import __version__, config
 from arx.i18n import lang, tr
+from arx.textio import textlines, textread
 
 ENDPOINT = "https://telemetry.adsyslabs.com/v1/report"
 SCHEMA = 1
@@ -111,7 +112,7 @@ def _clamp(days) -> int:
 def _os_release() -> dict:
     out = {}
     try:
-        for line in Path("/etc/os-release").read_text(errors="replace").splitlines():
+        for line in textlines(textread(Path("/etc/os-release"), errors="replace")):
             k, _, v = line.partition("=")
             if k in ("ID", "VERSION_ID"):
                 out[k] = v.strip().strip('"')

@@ -71,7 +71,7 @@ def secret() -> bytes:
     """La llave del latido: se crea una vez (0600) y nunca sale del host (al testigo solo va la pública)."""
     path = _key_path()
     try:
-        with open(path, encoding="ascii") as f:
+        with open(path, encoding="ascii", newline="\n") as f:
             raw = bytes.fromhex(f.read().strip())
         if len(raw) == 32:
             return raw
@@ -193,7 +193,7 @@ def guard_fresh(now: float | None = None, stale: float = WATCHDOG_STALE_S) -> bo
 
 def _boot_id() -> str | None:
     try:
-        with open("/proc/sys/kernel/random/boot_id") as f:
+        with open("/proc/sys/kernel/random/boot_id", newline="\n") as f:
             return f.read().strip()
     except OSError:
         return None
@@ -201,7 +201,7 @@ def _boot_id() -> str | None:
 
 def _uptime() -> float | None:
     try:
-        with open("/proc/uptime") as f:
+        with open("/proc/uptime", newline="\n") as f:
             return float(f.read().split()[0])
     except (OSError, ValueError, IndexError):
         return None
@@ -220,7 +220,7 @@ def _started() -> float:
 
 def _started_now() -> float:
     try:
-        with open(f"/proc/{os.getpid()}/stat") as f:
+        with open(f"/proc/{os.getpid()}/stat", newline="\n") as f:
             ticks = int(f.read().rsplit(")", 1)[1].split()[19])
         up = _uptime()
         if up is not None:

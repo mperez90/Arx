@@ -17,6 +17,7 @@ import threading
 import time
 
 from arx import runcmd
+from arx.textio import textlines
 
 SLICE = "arx-maintenance.slice"
 CGROUP = "/proc/self/cgroup"
@@ -61,7 +62,7 @@ class NoAnswer(Exception):
 def _in_arx_service() -> bool:
     """La unidad final del cgroup v2, no una coincidencia textual en otra jerarquía."""
     try:
-        with open(CGROUP, encoding="utf-8") as fh:
+        with open(CGROUP, encoding="utf-8", newline="\n") as fh:
             for line in fh:
                 if not line.startswith("0::"):
                     continue
@@ -156,7 +157,7 @@ class MaintenanceProcess:
         if not self._scope or self._scope_stopped:
             return
         try:
-            with open(os.path.join(CGROUP_ROOT, SLICE, self._scope, "cgroup.procs"), encoding="ascii") as fh:
+            with open(os.path.join(CGROUP_ROOT, SLICE, self._scope, "cgroup.procs"), encoding="ascii", newline="\n") as fh:
                 alive = fh.read().split()
         except OSError:
             self._scope_stopped = True   # ya no existe (--collect lo quitó al quedarse vacío)
@@ -339,7 +340,7 @@ def run(argv: list[str], input=None, capture_output: bool = False,
 def _first_line(text) -> str:
     if isinstance(text, bytes):
         text = text.decode("utf-8", "replace")
-    return (text or "").strip().splitlines()[0][:200] if (text or "").strip() else ""
+    return textlines((text or "").strip())[0][:200] if (text or "").strip() else ""
 
 
 def _scope_not_created(stderr) -> bool:
@@ -357,7 +358,7 @@ def stop_all() -> list[str]:
         return []
     names = []
     if result.returncode == 0:
-        for line in result.stdout.splitlines():
+        for line in textlines(result.stdout):
             fields = line.split()
             if fields and fields[0].startswith("arx-maint-") and fields[0].endswith(".scope"):
                 names.append(fields[0])

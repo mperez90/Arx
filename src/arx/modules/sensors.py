@@ -33,6 +33,7 @@ from pathlib import Path
 from arx import config, redact, runcmd
 from arx.i18n import tr
 from arx.modules import nftnl, recon, statsig, vitals
+from arx.textio import textlines, textread
 
 FALCO_LOG = "/var/log/falco/events.json"
 MAX_EVENTS = 20  # por sensor y barrido: una avalancha se resume, no se vuelca entera
@@ -212,7 +213,7 @@ def _tail_new(path: str, name: str) -> tuple[list[str], bool]:
     at = time.time() if cut or off != cur.get("off") or st.st_ino != cur.get("ino") else cur.get("at")
     cursors[name] = {"ino": st.st_ino, "off": off + cut, "tail": proof, "tail_n": n, "at": at}
     config.write_json(_cursor_path(), cursors, soft=True)
-    return data[:cut].decode("utf-8", "replace").splitlines(), tampered
+    return textlines(data[:cut].decode("utf-8", "replace")), tampered
 
 
 def read_falco_events(path: str = FALCO_LOG) -> list[dict]:
@@ -347,9 +348,9 @@ def _rule_present(rule: list[str], current: str) -> bool:
         arch = next(v for v in fields if v.startswith("arch="))
         sc = rule[rule.index("-S") + 1]
         return any(f"-S {sc} " in f"{line} " and f"key={PRIVBIT_KEY}" in line and arch in line
-                   for line in current.splitlines())
+                   for line in textlines(current))
     path = next((v for v in fields if v.startswith("path=")), None)
-    return any(f"{path} " in f"{line} " and f"key={key}" in line for line in current.splitlines())
+    return any(f"{path} " in f"{line} " and f"key={key}" in line for line in textlines(current))
 
 
 def _install_audit_rules(canary_paths: list[str] | None = None) -> int:
@@ -447,7 +448,7 @@ def persist_audit_rules(canary_paths: list[str] | None = None, create: bool = Fa
     lines = [" ".join(r) for r in rules if all(a and a.isprintable() and not any(c.isspace() for c in a) for a in r)]
     text = _ARX_RULES_HEADER + "".join(line + "\n" for line in lines)
     try:
-        with open(ARX_AUDIT_RULES, encoding="utf-8") as f:
+        with open(ARX_AUDIT_RULES, encoding="utf-8", newline="\n") as f:
             if f.read() == text:
                 return True
     except OSError:
@@ -503,7 +504,7 @@ _audit_watch: dict = {"ident": None, "checked": None, "down_n": 0, "down_since":
 
 def _proc_start(pid: int, comm: str = "auditd") -> tuple | None:
     try:
-        with open(f"/proc/{pid}/stat") as f:
+        with open(f"/proc/{pid}/stat", newline="\n") as f:
             stat = f.read()
     except OSError:
         return None
@@ -519,7 +520,7 @@ def _auditd_identity(ask_kernel: bool = True) -> tuple | None:
     """(pid, arranque) del daemon de auditd, o None si no corre. El fichero de pid primero; si no está, lo que el
     núcleo dice que es su daemon (`auditctl -s`, pid 0 = ninguno), solo si `ask_kernel` (es un proceso)."""
     try:
-        with open(AUDITD_PIDFILE) as f:
+        with open(AUDITD_PIDFILE, newline="\n") as f:
             ident = _proc_start(int(f.read().strip()))
         if ident:
             return ident
@@ -655,7 +656,7 @@ _audit_pending: dict[str, list[list[str]]] = {}
 
 def _audit_log_path() -> str:
     try:
-        with open(AUDIT_CONF, encoding="utf-8", errors="replace") as f:
+        with open(AUDIT_CONF, encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 name, sep, value = line.partition("=")
                 if sep and name.strip() == "log_file" and value.strip():
@@ -683,7 +684,7 @@ def _audit_poll(now: float | None = None) -> None:
     except OSError:
         return
     try:
-        saved = json.loads((config.state_dir() / AUDIT_TAIL_STATE).read_text())
+        saved = json.loads(textread((config.state_dir() / AUDIT_TAIL_STATE)))
         saved = (int(saved["dev"]), int(saved["ino"]), int(saved["off"]))
     except (OSError, ValueError, TypeError, KeyError):
         for old in config.state_dir().glob("ausearch-*.ckpt"):  # los checkpoints de ausearch ya no se usan
@@ -856,7 +857,7 @@ def _boot_id() -> str:
     global _BOOT_ID
     if _BOOT_ID is None:
         try:
-            _BOOT_ID = open("/proc/sys/kernel/random/boot_id").read().strip()[:36]
+            _BOOT_ID = open("/proc/sys/kernel/random/boot_id", newline="\n").read().strip()[:36]
         except OSError:
             _BOOT_ID = "?"
     return _BOOT_ID
@@ -921,7 +922,7 @@ def _audit_text_raw(events: list[list[str]]) -> list[str]:
         try:
             r = runcmd.run(["ausearch", "--format", "text"], input="".join(l + "\n" for ev in events for l in ev),
                                capture_output=True, text=True, timeout=15)
-            out = [l.strip() for l in r.stdout.splitlines() if l.strip()]
+            out = [l.strip() for l in textlines(r.stdout) if l.strip()]
             if r.returncode == 0 and len(out) == len(events):
                 return out
         except (OSError, subprocess.TimeoutExpired):
@@ -963,7 +964,7 @@ def _audit_value(key: str, value: str) -> str:
 
 def _unit_of_pid(pid: str) -> str | None:
     try:
-        with open(f"/proc/{int(pid)}/cgroup", encoding="utf-8") as f:
+        with open(f"/proc/{int(pid)}/cgroup", encoding="utf-8", newline="\n") as f:
             for line in f:
                 if line.startswith("0::"):
                     last = line.strip()[3:].rsplit("/", 1)[-1]
@@ -1038,7 +1039,7 @@ def kernel_modules(proc_root: str = "/proc") -> dict[str, str] | None:
     if not text:
         return None
     out = {}
-    for line in text.splitlines():
+    for line in textlines(text):
         f = line.split()
         if not f:
             continue
@@ -1388,7 +1389,7 @@ def _stat_of(proc_root: str, name: str) -> tuple[int | None, int | None]:
         except (ValueError, IndexError):
             return None, None
     try:
-        with open(f"{proc_root}/{name}/stat", encoding="utf-8", errors="replace") as fh:
+        with open(f"{proc_root}/{name}/stat", encoding="utf-8", errors="replace", newline="\n") as fh:
             f = fh.read().rsplit(")", 1)[1].split()
         return int(f[1]), int(f[19])
     except (OSError, ValueError, IndexError):
@@ -1557,7 +1558,7 @@ def moved_out_of_containers(proc_root: str = "/proc") -> list[dict]:
 
 def _ns_pid(proc_root: str, name: str) -> int | None:
     """El pid del proceso dentro de su propio espacio de pids (último valor de NSpid)."""
-    for line in _read_text(f"{proc_root}/{name}/status").splitlines():
+    for line in textlines(_read_text(f"{proc_root}/{name}/status")):
         if line.startswith("NSpid:"):
             try:
                 return int(line.split()[-1])
@@ -1568,7 +1569,7 @@ def _ns_pid(proc_root: str, name: str) -> int | None:
 
 def _read_text(path: str) -> str:
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as fh:
             return fh.read(65536)
     except OSError:
         return ""
@@ -1983,7 +1984,7 @@ def login_session(user: str, origin: str) -> dict | None:
     found = []
     for name in names:
         try:
-            with open(os.path.join(LOGIND_DIR, name), encoding="utf-8", errors="replace") as f:
+            with open(os.path.join(LOGIND_DIR, name), encoding="utf-8", errors="replace", newline="\n") as f:
                 data = dict(line.rstrip("\n").partition("=")[::2] for line in f if "=" in line)
         except OSError:
             continue
@@ -1996,9 +1997,9 @@ def login_session(user: str, origin: str) -> dict | None:
     if not leader.isdigit():
         return None
     try:
-        with open(os.path.join(PROC_DIR, leader, "sessionid")) as f:
+        with open(os.path.join(PROC_DIR, leader, "sessionid"), newline="\n") as f:
             ses = f.read().strip()
-        with open(os.path.join(PROC_DIR, leader, "loginuid")) as f:
+        with open(os.path.join(PROC_DIR, leader, "loginuid"), newline="\n") as f:
             auid = f.read().strip()
     except OSError:
         return None
@@ -2101,7 +2102,7 @@ def _discover_sshd_exes() -> tuple[list[str], list[str]]:
                     found.append(p)
 
     try:
-        with open(DPKG_SSHD_LIST, encoding="utf-8", errors="replace") as f:
+        with open(DPKG_SSHD_LIST, encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 add(line.strip())
     except OSError:
@@ -2184,15 +2185,29 @@ def _smbd_match() -> list[str]:
     return [*(f"_EXE={p}" for p in exes), "+"] if exes else []
 
 
-_smb_partial: dict[str, tuple[str, str]] = {}   # _PID → ("head", "") | ("cont", trozos) | ("maybe", mensaje)
+_smb_partial: dict[str, tuple] = {}   # _PID → ("head", "", t) | ("cont", trozos, t) | ("maybe", mensaje, t)
 _SMB_PARTIAL_MAX = 64 * 1024
 _SMB_CHUNK = 4090   # Samba corta cada trozo a los 4095 bytes: uno así de largo puede seguir
+SMB_MAYBE_S = 2.0   # N6: un trozo lleno que en este tiempo no siguió (o cuyo proceso ya no existe) se juzga entero
 
 
 def _smb_put(pid: str, kind: str, text: str) -> None:
     while len(_smb_partial) >= 256:
         _smb_partial.pop(next(iter(_smb_partial)))
-    _smb_partial[pid] = (kind, text)
+    _smb_partial[pid] = (kind, text, time.monotonic())
+
+
+def _smb_settle(now: float | None = None) -> None:
+    """N6: lo que espera a saber si sigue y ya no va a seguir (su proceso, uno por conexión, salió tras el intento, o
+    pasó SMB_MAYBE_S): un trozo lleno se juzga como el mensaje entero que es; lo demás pendiente se descarta."""
+    now = time.monotonic() if now is None else now
+    for pid, (kind, text, t) in list(_smb_partial.items()):
+        gone = sys.platform.startswith("linux") and pid.isdigit() and not os.path.exists(f"/proc/{pid}")
+        if now - t < SMB_MAYBE_S and not gone:
+            continue
+        _smb_partial.pop(pid, None)
+        if kind == "maybe":
+            _smb_judge(text)
 
 
 def _smb_judge(msg: str) -> None:
@@ -2214,7 +2229,7 @@ def _smb_journal(pid: str, msg: str) -> None:
     bloquear a nadie (authsvc)."""
     from arx.modules import authsvc
     msg = msg.rstrip("\n")
-    kind, text = _smb_partial.pop(pid, ("", ""))
+    kind, text, _t = _smb_partial.pop(pid, ("", "", 0.0))
     if kind == "maybe":
         if msg.strip() == "+>":
             _smb_put(pid, "cont", text)
@@ -2242,6 +2257,7 @@ def _smb_journal(pid: str, msg: str) -> None:
 
 def take_smb_lines() -> list[str]:
     """Las líneas de autenticación de Samba que llegaron por el journal desde la última vez (authsvc)."""
+    _smb_settle()
     got, _smb_lines[:] = list(_smb_lines), []
     return got
 
@@ -2266,7 +2282,7 @@ def _sshd_entries(out: str, stamped: bool = False) -> list:
     escáneres (piloto A: ~8 de cada 100 líneas, ningún acceso ni fallo de contraseña), que no se usan. Sin binarios
     fijados, todo (como antes)."""
     entries = []
-    for raw in out.splitlines():
+    for raw in textlines(out):
         try:
             e = json.loads(raw)
         except ValueError:
@@ -2463,7 +2479,7 @@ def follow_start() -> bool:
         if _journal_sshd_lines(follow=False) is None:  # el primer arranque fija el cursor al final, como siempre
             return False
     try:
-        text = cursor.read_text(encoding="utf-8").strip() if cursor.exists() else None
+        text = textread(cursor, encoding="utf-8").strip() if cursor.exists() else None
     except OSError:
         text = None
     try:
@@ -2520,7 +2536,7 @@ def _journal_newest_ts() -> float | None:
     out = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "-n", "1", *_smbd_match(), *_LOCAL_AUTH_COMM,
                       *_AUDITD_COMM, *_SSHD_COMM], timeout=10)
     newest = None
-    for raw in (out or "").splitlines():
+    for raw in textlines((out or "")):
         try:
             ts = _journal_time(json.loads(raw))
         except (ValueError, AttributeError):
@@ -2875,7 +2891,7 @@ def _listen_inodes() -> set[str]:
     out: set[str] = set()
     for path in ("/proc/net/tcp", "/proc/net/tcp6"):
         try:
-            with open(path, encoding="ascii", errors="replace") as f:
+            with open(path, encoding="ascii", errors="replace", newline="\n") as f:
                 next(f, None)
                 for line in f:
                     p = line.split()
@@ -3160,7 +3176,7 @@ def _proc_exe_name(pid: int) -> str:
 
 def _proc_ppid(pid: int) -> int | None:
     try:
-        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace", newline="\n") as f:
             return int(f.read().rsplit(")", 1)[1].split()[1])
     except (OSError, ValueError, IndexError):
         return None
@@ -3168,7 +3184,7 @@ def _proc_ppid(pid: int) -> int | None:
 
 def _proc_cgroup(pid: int) -> str:
     from arx.modules import proctable   # 0.1.2 (04-M5): una lectura por barrido
-    for line in (proctable.cgroup_text(pid) or "").splitlines():
+    for line in textlines((proctable.cgroup_text(pid) or "")):
         if line.startswith("0::"):
             return line.strip()[3:].strip("/")
     return ""
@@ -3303,7 +3319,7 @@ def _cgroup_rate(cg: str, now: float, cache: dict) -> float | None:
         return cache[cg]
     rate = None
     try:
-        with open(f"{CG_ROOT}/{cg}/cpu.stat", encoding="ascii") as f:
+        with open(f"{CG_ROOT}/{cg}/cpu.stat", encoding="ascii", newline="\n") as f:
             usage = int(f.readline().split()[1])
         prev = _cg_cpu.get(cg)
         _cg_cpu[cg] = (usage, now)
@@ -3432,7 +3448,7 @@ def detect_miners(now: float | None = None, proc_root: str = "/proc", known=(), 
                 if rest is None:
                     continue
             else:
-                with open(f"{proc_root}/{name}/stat", encoding="utf-8", errors="replace") as fh:
+                with open(f"{proc_root}/{name}/stat", encoding="utf-8", errors="replace", newline="\n") as fh:
                     rest = fh.read().rsplit(")", 1)[1].split()
             ticks, start = int(rest[11]) + int(rest[12]), int(rest[19])
         except (OSError, ValueError, IndexError):
@@ -3567,7 +3583,7 @@ def _ssh_behavior(pid: int, proc_root: str = "/proc") -> list[str]:
     listen, peers = 0, set()
     for name in ("tcp", "tcp6"):
         try:
-            with open(f"{proc_root}/{pid}/net/{name}", encoding="ascii", errors="replace") as fh:
+            with open(f"{proc_root}/{pid}/net/{name}", encoding="ascii", errors="replace", newline="\n") as fh:
                 next(fh, None)
                 for line in fh:
                     f = line.split()
@@ -3670,8 +3686,8 @@ def _ssh_conf_walk(path: str, inc_dir: str, host: str, out: list, depth: int, ac
         if not os.path.isfile(path) or os.path.islink(path) or st.st_size > (1 << 20):
             return active
         fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))
-        with os.fdopen(fd, encoding="utf-8", errors="replace") as f:
-            lines = f.read(1 << 20).splitlines()
+        with os.fdopen(fd, encoding="utf-8", errors="replace", newline="\n") as f:
+            lines = textlines(f.read(1 << 20))
     except OSError:
         return active
 
@@ -3735,7 +3751,7 @@ def _tool_context(pid: int, tool: dict, services, proc_root: str = "/proc") -> d
     if _in_a_container(cg, pid):
         return {"skip": True}
     try:
-        with open(f"{proc_root}/{pid}/loginuid", encoding="ascii") as f:
+        with open(f"{proc_root}/{pid}/loginuid", encoding="ascii", newline="\n") as f:
             luid = f.read().strip()
     except OSError:
         luid = ""
@@ -3765,7 +3781,7 @@ def _tool_context(pid: int, tool: dict, services, proc_root: str = "/proc") -> d
 
 def _proc_uid_str(pid: int, proc_root: str = "/proc") -> str:
     try:
-        with open(f"{proc_root}/{pid}/status", encoding="utf-8", errors="replace") as f:
+        with open(f"{proc_root}/{pid}/status", encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 if line.startswith("Uid:"):
                     return line.split()[1]

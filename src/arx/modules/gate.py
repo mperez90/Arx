@@ -59,6 +59,7 @@ import time
 from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import procid, statsig, vitals
+from arx.textio import textlines, textread
 
 FAN_CLASS_CONTENT, FAN_CLOEXEC = 0x4, 0x1
 FAN_CLASS_NOTIF, FAN_NONBLOCK = 0x0, 0x2
@@ -146,7 +147,7 @@ def admins_path():
 def read_admins(path=None) -> set[int] | None:
     """Los uid que administran (los calcula el guardián), o None si no se sabe."""
     try:
-        with open(path or admins_path(), encoding="utf-8") as f:
+        with open(path or admins_path(), encoding="utf-8", newline="\n") as f:
             uids = json.load(f).get("uids")
         return {int(u) for u in uids} if isinstance(uids, list) else None
     except (OSError, ValueError, TypeError, AttributeError):
@@ -164,7 +165,7 @@ def write_admins(uids) -> bool:
 
 def _uid(pid: int) -> int | None:
     """El uid real de quien ejecuta (su identidad: el efectivo de un SUID no la cambia)."""
-    for line in _read(f"/proc/{pid}/status").splitlines():
+    for line in textlines(_read(f"/proc/{pid}/status")):
         if line.startswith("Uid:"):
             try:
                 return int(line.split()[1])
@@ -185,7 +186,7 @@ def file_identity(pid: int, root: str = "") -> dict | None:
     """Quién abre un fichero sensible, leído con su apertura retenida (vivo seguro): solo procesos de un servicio, como
     en filewatch. Sin buscar nombres de usuario (NSS puede ir a la red): eso lo hace el guardián después."""
     raw = _read(f"/proc/{pid}/cgroup")
-    cg = next((line[3:].strip().strip("/") for line in raw.splitlines() if line.startswith("0::")), "")
+    cg = next((line[3:].strip().strip("/") for line in textlines(raw) if line.startswith("0::")), "")
     if root:
         if not cg.startswith(root + "/"):
             return None
@@ -288,7 +289,7 @@ def who(pid: int) -> dict:
     cgroup sigue siendo el del que lanza)."""
     from arx.modules import containers
     raw = _read(f"/proc/{pid}/cgroup")
-    cg = next((line[3:].strip("/") for line in raw.splitlines() if line.startswith("0::")), "")   # sin recortar
+    cg = next((line[3:].strip("/") for line in textlines(raw) if line.startswith("0::")), "")   # sin recortar
     box = containers.identify(raw) if raw else None
     if box:
         return {"kind": "container", "container": box["id"][:12], "runtime": box.get("runtime"), "cgroup": cg}
@@ -476,7 +477,7 @@ def tmpfs_zones(mountinfo: str | None = None) -> list[dict]:
     usuario (/run/user/<uid>) y cualquier otro cuya raíz sea de escritura para todos. Nunca /run ni /dev enteros."""
     text = mountinfo if mountinfo is not None else _read("/proc/self/mountinfo", 1 << 20)
     out, seen = [], set()
-    for line in text.splitlines():
+    for line in textlines(text):
         head, _, tail = line.partition(" - ")
         f, t = head.split(), tail.split()
         if len(f) < 5 or not t or t[0] not in ("tmpfs", "ramfs"):
@@ -1068,7 +1069,7 @@ class Gate:
             # un cifrador con un proceso por fichero, o con varios trabajadores, no sigue (lab de ransomware)
             try:
                 uids = next((line.split()[1:5] for line in open(f"/proc/{pid}/status", encoding="ascii",
-                                                                  errors="replace") if line.startswith("Uid:")), [])
+                                                                  errors="replace", newline="\n") if line.startswith("Uid:")), [])
                 parent = self._stop_spawner(pid, uids, cg_rec, skip_shells=True)
                 if parent:
                     rec["parent"] = parent
@@ -1209,7 +1210,7 @@ class Gate:
             exe_link = os.readlink(f"/proc/{pid}/exe")
             exe = exe_link.removesuffix(" (deleted)")
             uids = next((line.split()[1:5] for line in open(f"/proc/{pid}/status", encoding="ascii",
-                                                              errors="replace") if line.startswith("Uid:")), [])
+                                                              errors="replace", newline="\n") if line.startswith("Uid:")), [])
         except OSError:
             return
         # fusión con contención-acciones: la identidad del proceso (procid, con el readlink sin quitar « (deleted)»),
@@ -1236,11 +1237,11 @@ class Gate:
         para si es del mismo usuario, está en el mismo grupo de control y no es Arx, init ni un demonio protegido.
         `skip_shells`: tampoco una shell ni sshd (el lanzador de quien abrió un cebo: la sesión de la persona sigue)."""
         try:
-            with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
+            with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace", newline="\n") as f:
                 ppid = int(f.read().rsplit(")", 1)[1].split()[1])
             pexe_link = os.readlink(f"/proc/{ppid}/exe")
             pexe = pexe_link.removesuffix(" (deleted)")
-            with open(f"/proc/{ppid}/status", encoding="ascii", errors="replace") as f:
+            with open(f"/proc/{ppid}/status", encoding="ascii", errors="replace", newline="\n") as f:
                 puids = next((line.split()[1:5] for line in f if line.startswith("Uid:")), [])
         except (OSError, ValueError, IndexError):
             return None
@@ -1729,7 +1730,7 @@ def _thaw_changed() -> bool:
 
 def _ppid(pid: int) -> int | None:
     try:
-        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace", newline="\n") as f:
             return int(f.read().rsplit(")", 1)[1].split()[1])
     except (OSError, ValueError, IndexError):
         return None
@@ -1737,7 +1738,7 @@ def _ppid(pid: int) -> int | None:
 
 def _comm(pid: int) -> str:
     try:
-        with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace") as f:
+        with open(f"/proc/{pid}/comm", encoding="utf-8", errors="replace", newline="\n") as f:
             return f.read().strip()
     except OSError:
         return ""
@@ -1745,7 +1746,7 @@ def _comm(pid: int) -> str:
 
 def _real_uid(pid: int) -> int | None:
     try:
-        with open(f"/proc/{pid}/status", encoding="ascii", errors="replace") as f:
+        with open(f"/proc/{pid}/status", encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
                 if line.startswith("Uid:"):
                     return int(line.split()[1])
@@ -1766,7 +1767,7 @@ def _born_after(pid: int, since_boot_ns: int) -> bool:
 
 def _proc_state(pid: int) -> str:
     try:
-        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace", newline="\n") as f:
             return f.read().rsplit(")", 1)[1].split()[0]
     except (OSError, IndexError):
         return ""
@@ -1815,7 +1816,7 @@ def _descendants(roots: set[int], limit: int = 256) -> list[int]:
 def _fsuid(pid: int) -> int | None:
     """El uid con el que el proceso accede a ficheros (el cuarto de «Uid:»: el que cuenta para los permisos)."""
     try:
-        with open(f"/proc/{pid}/status", encoding="ascii", errors="replace") as f:
+        with open(f"/proc/{pid}/status", encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
                 if line.startswith("Uid:"):
                     return int(line.split()[4])
@@ -1914,7 +1915,7 @@ def _write_events(items: list[dict], path=None) -> None:
 
 def _proc_start() -> int | None:
     try:
-        with open("/proc/self/stat") as f:
+        with open("/proc/self/stat", newline="\n") as f:
             return int(f.read().rsplit(")", 1)[1].split()[19])
     except (OSError, ValueError, IndexError):
         return None
@@ -2665,7 +2666,7 @@ def install_unit(exec_start: str | None = None) -> bool:
         return False
     text = unit_text(exec_start or _main_exec() or service._default_exec())
     try:
-        current = Path(UNIT_PATH).read_text()
+        current = textread(Path(UNIT_PATH))
     except OSError:
         current = None
     if current != text:
@@ -2679,7 +2680,7 @@ def _main_exec() -> str | None:
     """El mismo ejecutable que el servicio principal (paquete: /usr/bin/env python3 /usr/lib/arx/arx.pyz)."""
     from arx.modules import service
     try:
-        with open(service.UNIT_PATH) as f:
+        with open(service.UNIT_PATH, newline="\n") as f:
             m = service._EXEC_RE.search(f.read())
     except OSError:
         return None
@@ -2739,7 +2740,7 @@ _WRITE_FLAGS = os.O_WRONLY | os.O_RDWR | os.O_TRUNC | getattr(os, "O_APPEND", 0)
 def _start_of(pid: int, proc_root: str = "/proc") -> int | None:
     """El nacimiento del proceso (ticks desde el arranque): con él, contenerlo después es al MISMO proceso."""
     try:
-        with open(f"{proc_root}/{pid}/stat", encoding="ascii", errors="replace") as f:
+        with open(f"{proc_root}/{pid}/stat", encoding="ascii", errors="replace", newline="\n") as f:
             return int(f.read().rsplit(")", 1)[1].split()[19])
     except (OSError, ValueError, IndexError):
         return None
@@ -2766,7 +2767,7 @@ def open_intent(pid: int, proc_root: str = "/proc", machine: str | None = None,
 def _open_intent_once(pid: int, proc_root: str, machine: str | None) -> str:
     table = _OPEN_SYSCALLS.get(machine or os.uname().machine, {})
     try:
-        with open(f"{proc_root}/{pid}/syscall", encoding="ascii", errors="replace") as f:
+        with open(f"{proc_root}/{pid}/syscall", encoding="ascii", errors="replace", newline="\n") as f:
             parts = f.read().split()
     except OSError:
         return "unknown"
@@ -2800,7 +2801,7 @@ def stopped_state(pid: int, proc_root: str = "/proc", wait_s: float = 0.1) -> bo
         states = []
         for tid in tids:
             try:
-                with open(f"{proc_root}/{pid}/task/{tid}/stat", encoding="ascii", errors="replace") as f:
+                with open(f"{proc_root}/{pid}/task/{tid}/stat", encoding="ascii", errors="replace", newline="\n") as f:
                     states.append(f.read().rsplit(")", 1)[1].split()[0])
             except (OSError, IndexError):
                 continue   # un hilo que acaba de terminar
@@ -2829,7 +2830,7 @@ def fd_intent(pid: int, ident: tuple[int, int] | None, proc_root: str = "/proc")
         if (st.st_dev, st.st_ino) != ident:
             continue
         try:
-            with open(f"{proc_root}/{pid}/fdinfo/{n}", encoding="ascii", errors="replace") as f:
+            with open(f"{proc_root}/{pid}/fdinfo/{n}", encoding="ascii", errors="replace", newline="\n") as f:
                 flags = next((int(line.split()[1], 8) for line in f if line.startswith("flags:")), None)
         except (OSError, ValueError, IndexError):
             continue

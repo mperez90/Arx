@@ -289,7 +289,7 @@ def _m7_day() -> str:
 def _arx_cpu_s():
     """Segundos de CPU acumulados por el proceso de Arx (utime+stime), aprox.; None si no se puede."""
     try:
-        parts = open("/proc/self/stat", encoding="utf-8").read().rsplit(")", 1)[1].split()
+        parts = open("/proc/self/stat", encoding="utf-8", newline="\n").read().rsplit(")", 1)[1].split()
         clk = os.sysconf("SC_CLK_TCK") or 100
         return round((int(parts[11]) + int(parts[12])) / clk)
     except (OSError, IndexError, ValueError):
@@ -299,7 +299,7 @@ def _arx_cpu_s():
 def _arx_rss_mb():
     """RSS aproximado de Arx (su propio proceso), en MiB; None si no se puede."""
     try:
-        for line in open("/proc/self/status", encoding="utf-8"):
+        for line in open("/proc/self/status", encoding="utf-8", newline="\n"):
             if line.startswith("VmRSS:"):
                 return round(int(line.split()[1]) / 1024)
     except OSError:

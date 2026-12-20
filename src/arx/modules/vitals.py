@@ -476,17 +476,23 @@ def disk_status() -> dict:
 
 
 WRITE_FAIL_TELL_S = 3600
+WRITE_FAIL_ALERT_S = 300   # N5: lo que sigue fallando 5 min…
+WRITE_FAIL_ALERT_N = 3     # …y al menos 3 veces seguidas
 
 
 def check_writes(now: float | None = None) -> None:
     """M5 (revisión): lo que Arx no pudo escribir por algo que no es el disco lleno (un disco que da EIO, un fichero
-    con chattr +i): un aviso alto al empezar y cada hora mientras siga; lo que se escribe bien se olvida."""
+    con chattr +i). N5: un fallo suelto (el gate que se reinicia mientras el guardián escribe) solo queda en las
+    constantes vitales; el aviso alto, si sigue fallando WRITE_FAIL_ALERT_S y al menos WRITE_FAIL_ALERT_N veces seguidas
+    (un acierto lo borra), y otra vez cada hora mientras siga."""
     now = time.time() if now is None else now
     for path, e in sorted(config.write_failures().items()):
+        if now - float(e.get("since") or now) < WRITE_FAIL_ALERT_S or int(e.get("fails") or 0) < WRITE_FAIL_ALERT_N:
+            continue
         code = errno.errorcode.get(e.get("errno") or 0, "?")
         _queue({"sev": "high", "kind": "state_write_failed", "item": path,
                 "detail": tr("Arx could not write {file} ({code}) since {at}: it keeps it in memory and tries again on "
-                             "every turn, but a restart would lose it", file=path, code=code, at=_iso(e.get("since"))),
+                             "every turn", file=path, code=code, at=_iso(e.get("since"))),
                 "why": tr("a failing disk or a file someone made immutable stops Arx from keeping what it sees"),
                 "target": {"file": path, "errno": code, "fails": e.get("fails")},
                 "fp_key": f"state_write_failed|{path}|{code}|{int(now // WRITE_FAIL_TELL_S)}"})

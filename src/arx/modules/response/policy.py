@@ -13,6 +13,7 @@ from arx.i18n import N_, tr
 from arx.modules import admins, procid, recon, selfnet, vitals
 from arx.redact import printable
 from arx.modules.response import _base, accounts_lock, actuators, confinement, identity, intents, netmem
+from arx.textio import textlines
 
 
 def protected_daemon(exe, pid=None) -> str | None:
@@ -448,8 +449,8 @@ def _package_manager_running(locks=PKG_LOCKS, proc_locks: str = "/proc/locks") -
     if not ids:
         return False
     try:
-        with open(proc_locks, encoding="ascii", errors="replace") as f:
-            lines = f.read(1 << 20).splitlines()
+        with open(proc_locks, encoding="ascii", errors="replace", newline="\n") as f:
+            lines = textlines(f.read(1 << 20))
     except OSError:
         return False
     for line in lines:
@@ -471,7 +472,7 @@ _PKG_SCRIPTS = {"unattended-upgrade", "unattended-upgrades", "dnf", "dnf-3", "yu
 def _real_pkg_manager(pid: int, proc: str = "/proc") -> bool:
     """¿Ese proceso es un gestor de paquetes que corre como root (por su ejecutable o el script de su intérprete)?"""
     try:
-        with open(f"{proc}/{pid}/status", encoding="ascii", errors="replace") as f:
+        with open(f"{proc}/{pid}/status", encoding="ascii", errors="replace", newline="\n") as f:
             uid = next((ln.split()[1:3] for ln in f if ln.startswith("Uid:")), None)
         exe = os.path.basename(os.readlink(f"{proc}/{pid}/exe"))
         with open(f"{proc}/{pid}/cmdline", "rb") as f:

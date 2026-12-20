@@ -122,7 +122,7 @@ def _key_cmd(args, actor: str) -> tuple[bool, str]:
     line = args.key
     if args.key_file:
         try:
-            with open(args.key_file, encoding="utf-8") as f:
+            with open(args.key_file, encoding="utf-8", newline="\n") as f:
                 line = f.readline()
         except OSError as e:
             return False, tr("cannot read {f}: {e}", f=args.key_file, e=type(e).__name__)

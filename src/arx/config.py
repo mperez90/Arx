@@ -1053,7 +1053,7 @@ def _holder(fd: int) -> dict | None:
     try:
         st = os.fstat(fd)
         want = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
-        with open("/proc/locks", encoding="ascii", errors="replace") as f:
+        with open("/proc/locks", encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
                 parts = line.split()
                 if "FLOCK" in parts and want in parts:
@@ -1067,7 +1067,7 @@ def _holder(fd: int) -> dict | None:
 
 def _proc_state(pid) -> dict | None:
     try:
-        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as s:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace", newline="\n") as s:
             text = s.read()
         rest = text[text.rindex(")") + 2:].split()
         return {"comm": text[text.index("(") + 1:text.rindex(")")], "state": rest[0], "start": rest[19]}

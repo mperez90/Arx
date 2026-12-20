@@ -17,6 +17,7 @@ from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import selfnet, vitals
 from arx.modules.response import _base, actuators, blocking, confinement, decide, identity, intents, netmem
+from arx.textio import textlines
 
 
 # ── ejecución Tier 1 ─────────────────────────────────────────────────────────
@@ -25,7 +26,7 @@ def _ufw_active() -> bool:
         r = runcmd.run(["ufw", "status"], capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return False
-    first = (r.stdout.splitlines() or [""])[0].lower()
+    first = (textlines(r.stdout) or [""])[0].lower()
     return r.returncode == 0 and "inactive" not in first and "inactivo" not in first
 
 
@@ -1114,7 +1115,7 @@ def _old_tarpit_rules() -> list[list[str]]:
     except (OSError, subprocess.TimeoutExpired):
         return []
     cmds = []
-    for line in out.splitlines():
+    for line in textlines(out):
         m = re.search(r"# handle (\d+)\s*$", line)
         if m and re.search(r"\barx_tpp[46]\b", line):
             cmds.append(["nft", "delete", "rule", "inet", "arx", "input", "handle", m.group(1)])
@@ -1219,7 +1220,7 @@ def _nft_setup_scan() -> bool:
                                          capture_output=True, text=True, timeout=15).stdout or ""
             except (OSError, subprocess.TimeoutExpired):
                 handled = ""
-            for line in (handled or listing).splitlines():
+            for line in textlines((handled or listing)):
                 m = re.search(r"# handle (\d+)\s*$", line)
                 if m and "@scan_block" in line:
                     cmds.append(["nft", "delete", "rule", "inet", "arx", chain, "handle", m.group(1)])

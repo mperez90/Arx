@@ -44,6 +44,7 @@ import time
 from arx import runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
+from arx.textio import textlines
 
 HOOKS = {"setuid": "bpf_lsm_task_fix_setuid", "ptrace": "bpf_lsm_ptrace_access_check", "blk": "bpf_lsm_file_open",
          "agent": "bpf_lsm_unix_stream_connect", "userns": "bpf_lsm_userns_create", "blkpg": "bpf_lsm_file_ioctl",
@@ -693,12 +694,12 @@ def sb_dev(path: str, mountinfo: str | None = None) -> int | None:
     btrfs, stat() da el dispositivo del subvolumen y no el del superbloque."""
     if mountinfo is None:
         try:
-            with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="replace", newline="\n") as f:
                 mountinfo = f.read()
         except OSError:
             mountinfo = ""
     best, dev = -1, None
-    for line in mountinfo.splitlines():
+    for line in textlines(mountinfo):
         parts = line.split()
         if len(parts) < 5 or ":" not in parts[2]:
             continue
@@ -1535,7 +1536,7 @@ def mounted_devs(mountinfo: str | None = None, sys_root: str = "/sys", swaps: st
         mountinfo = _read("/proc/1/mountinfo", 1 << 20) or _read("/proc/self/mountinfo", 1 << 20)
     todo: list[tuple[int, int]] = []
     zfs = False
-    for line in mountinfo.splitlines():
+    for line in textlines(mountinfo):
         pre, sep, post = line.partition(" - ")
         f, tail = pre.split(), post.split()
         if len(f) > 3 and ":" in f[2]:
@@ -1554,7 +1555,7 @@ def mounted_devs(mountinfo: str | None = None, sys_root: str = "/sys", swaps: st
                         todo.append(rd)
     if swaps is None:
         swaps = _read("/proc/swaps", 65536)
-    for line in swaps.splitlines()[1:]:
+    for line in textlines(swaps)[1:]:
         dev = line.split()[0] if line.split() else ""
         if dev.startswith("/dev/"):
             rd = _rdev(dev_root + dev)
@@ -1652,7 +1653,7 @@ _zfs_cache: dict = {"at": -1e9, "devs": []}
 def zfs_mounted(mountinfo: str | None = None) -> bool:
     if mountinfo is None:
         mountinfo = _read("/proc/1/mountinfo", 1 << 20) or _read("/proc/self/mountinfo", 1 << 20)
-    return any(line.partition(" - ")[2].split()[:1] == ["zfs"] for line in mountinfo.splitlines())
+    return any(line.partition(" - ")[2].split()[:1] == ["zfs"] for line in textlines(mountinfo))
 
 
 def _zfs_devices() -> list[str]:
@@ -2032,8 +2033,8 @@ def _fdinfo(fd: int) -> dict:
     """Lo que el núcleo dice de un descriptor BPF propio (/proc/self/fdinfo): prog_id, prog_tag, link_type…"""
     out: dict = {}
     try:
-        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii", errors="replace") as f:
-            for line in f.read(4096).splitlines():
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
+            for line in textlines(f.read(4096)):
                 k, _, v = line.partition(":")
                 v = v.strip()
                 out[k.strip()] = int(v) if v.isdigit() else v

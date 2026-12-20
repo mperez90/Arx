@@ -44,7 +44,7 @@ def _mounts(path: str = "/proc/self/mountinfo") -> list[tuple[str, int]]:
     mountinfo es el de i_sb->s_dev (en btrfs, el `st_dev` de stat es el del subvolumen y no coincide)."""
     out = []
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 parts = line.split()
                 if len(parts) < 5 or ":" not in parts[2]:
@@ -130,10 +130,10 @@ def holders(skip: set | None = None) -> list[dict]:
 def _proc(pid: int) -> dict:
     info = {"pid": pid, "comm": "?", "exe": None, "ppid": None}
     try:
-        with open(f"/proc/{pid}/comm") as f:
+        with open(f"/proc/{pid}/comm", newline="\n") as f:
             info["comm"] = f.read().strip()[:32]
         info["exe"] = os.readlink(f"/proc/{pid}/exe")
-        with open(f"/proc/{pid}/stat") as f:
+        with open(f"/proc/{pid}/stat", newline="\n") as f:
             info["ppid"] = int(f.read().rsplit(")", 1)[1].split()[1])
     except (OSError, ValueError, IndexError):
         pass
@@ -159,7 +159,7 @@ def detect() -> list[dict]:
     pasar también en modo estricto."""
     out = []
     try:
-        with open(CRYPTTAB, encoding="utf-8", errors="replace") as f:
+        with open(CRYPTTAB, encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 parts = line.split()
                 if len(parts) >= 4 and not parts[0].startswith("#") and "tpm2-device" in parts[3]:
@@ -173,7 +173,7 @@ def detect() -> list[dict]:
             if unit in seen:
                 continue
             try:
-                with open(p, encoding="utf-8", errors="replace") as f:
+                with open(p, encoding="utf-8", errors="replace", newline="\n") as f:
                     text = f.read(256 * 1024)
             except OSError:
                 continue

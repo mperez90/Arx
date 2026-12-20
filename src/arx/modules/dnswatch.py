@@ -22,6 +22,7 @@ import threading
 import time
 
 from arx import runcmd
+from arx.textio import textlines
 
 NETLINK_NETFILTER = 12
 NFNL_SUBSYS_ULOG = 4
@@ -462,7 +463,7 @@ def _nft(*argv: str, text: str | None = None):
     # Solo la cadena de DNS: no saca ningún bloqueo del kernel, y la reposición no tiene que volver a preguntar (M5.3).
     # Solo si añade algo: vaciar una cadena ya vacía no sube la generación, y un +1 ajeno entre medias pasaría por
     # nuestro (RV de Q a 6692652)
-    adds = argv[:1] == ("add",) or any(line.startswith("add ") for line in (text or "").splitlines())
+    adds = argv[:1] == ("add",) or any(line.startswith("add ") for line in textlines((text or "")))
     return response.own_change(run) if adds else run()
 
 

@@ -38,6 +38,7 @@ import sys
 import time
 
 from arx import runcmd
+from arx.textio import textlines
 
 DROPIN = "90-arx-landlock.conf"
 LAUNCHER = "arx-landlock.py"
@@ -307,7 +308,7 @@ def _show(unit: str, props: tuple[str, ...]) -> dict[str, str]:
         return {}
     if r.returncode != 0:
         return {}
-    return {k: v for k, _, v in (line.partition("=") for line in r.stdout.splitlines()) if k}
+    return {k: v for k, _, v in (line.partition("=") for line in textlines(r.stdout)) if k}
 
 
 def exec_start(unit: str) -> tuple[str, str] | None:
@@ -325,7 +326,7 @@ def exec_start(unit: str) -> tuple[str, str] | None:
 def parse_exec_start(text: str) -> tuple[str, str] | None:
     current: list[str] = []
     section = ""
-    lines = text.splitlines()
+    lines = textlines(text)
     i = 0
     while i < len(lines):
         line = lines[i].strip()
@@ -430,7 +431,7 @@ def _open_for_write(pids: list[int]) -> set[str]:
                 target = os.readlink(f"/proc/{pid}/fd/{fd}")
                 if not target.startswith("/") or target.startswith(("/dev/", "/proc/", "/sys/")):
                     continue
-                with open(f"/proc/{pid}/fdinfo/{fd}", encoding="ascii", errors="replace") as f:
+                with open(f"/proc/{pid}/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
                     flags = next((int(line.split()[1], 8) for line in f if line.startswith("flags:")), 0)
             except (OSError, ValueError, StopIteration):
                 continue
@@ -490,7 +491,7 @@ def _php_writes(exe: str) -> set[str]:
     for pattern in _PHP_INI:
         for path in sorted(glob.glob(pattern))[:200]:
             try:
-                with open(path, encoding="utf-8", errors="replace") as f:
+                with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
                     text = f.read(1 << 20)
             except OSError:
                 continue
@@ -522,13 +523,13 @@ def _unit_pids(unit: str) -> list[int]:
     from arx.modules import response
     path = None
     try:
-        for line in open(f"/proc/{_show(unit, ('MainPID',)).get('MainPID', '0')}/cgroup", encoding="utf-8"):
+        for line in open(f"/proc/{_show(unit, ('MainPID',)).get('MainPID', '0')}/cgroup", encoding="utf-8", newline="\n"):
             if line.startswith("0::"):
                 path = line.strip()[3:]
     except (OSError, ValueError):
         return []
     try:
-        with open(f"{response.CGROUP_FS}{path}/cgroup.procs", encoding="ascii") as f:
+        with open(f"{response.CGROUP_FS}{path}/cgroup.procs", encoding="ascii", newline="\n") as f:
             return [int(x) for x in f.read().split()[:256] if x.isdigit()]
     except (OSError, TypeError):
         return []
@@ -622,8 +623,8 @@ def _used_paths(pids: list[int]) -> set[str]:
         except OSError:
             pass
         try:
-            with open(f"/proc/{pid}/maps", encoding="utf-8", errors="replace") as f:
-                for line in f.read(1 << 20).splitlines():
+            with open(f"/proc/{pid}/maps", encoding="utf-8", errors="replace", newline="\n") as f:
+                for line in textlines(f.read(1 << 20)):
                     part = line.split(None, 5)
                     if len(part) == 6 and part[5].startswith("/"):
                         out.add(part[5].removesuffix(" (deleted)"))
@@ -787,7 +788,7 @@ def core_source() -> str | None:
         text = None
     if text is None:
         try:
-            with open(__file__, encoding="utf-8") as f:
+            with open(__file__, encoding="utf-8", newline="\n") as f:
                 text = f.read()
         except OSError:
             return None
@@ -905,7 +906,7 @@ def memfd_proposal() -> dict | None:
     import shutil
     from arx.i18n import tr
     try:
-        with open(MEMFD, encoding="ascii") as f:
+        with open(MEMFD, encoding="ascii", newline="\n") as f:
             cur = f.read().strip()
     except OSError:
         return None
@@ -943,7 +944,7 @@ def filter_proposals(units) -> list[dict]:
     if memfd_proposal() is not None or os.path.exists(MEMFD_DROPIN):
         return []
     try:
-        with open(MEMFD, encoding="ascii") as f:
+        with open(MEMFD, encoding="ascii", newline="\n") as f:
             if f.read().strip() == "2":
                 return []
     except OSError:
@@ -1304,7 +1305,7 @@ def audit_records(start: float, end: float, journal=None, log: str = AUDIT_LOG) 
         size = os.path.getsize(log)
         with open(log, "rb") as f:
             f.seek(max(0, size - (8 << 20)))
-            for raw in f.read().decode("utf-8", "replace").splitlines():
+            for raw in textlines(f.read().decode("utf-8", "replace")):
                 m = _AUDIT_REC.match(raw)
                 if m and start <= int(m.group(2)) <= end:
                     out.append((m.group(1), m.group(3), m.group(4)))
@@ -1365,7 +1366,7 @@ def _journal_json(args: list[str]) -> list[dict]:
     except (OSError, subprocess.TimeoutExpired):
         return []
     out = []
-    for line in (r.stdout or "").splitlines():
+    for line in textlines((r.stdout or "")):
         try:
             out.append(json.loads(line))
         except ValueError:
@@ -1715,7 +1716,7 @@ def _trial(unit: str, show: dict, run=None, records=None, wait=time.sleep) -> li
 def _launcher_python(unit: str) -> str:
     """El python con que el drop-in de Arx arranca el lanzador de esta unidad."""
     try:
-        with open(os.path.join(dropin_dir(unit), DROPIN), encoding="utf-8") as f:
+        with open(os.path.join(dropin_dir(unit), DROPIN), encoding="utf-8", newline="\n") as f:
             m = re.search(r"^ExecStart=[-+!:]*(\S+) -I ", f.read(), re.M)
     except OSError:
         return ""
@@ -1909,7 +1910,7 @@ def trial_and_heal(unit: str, show: dict, run=None, records=None, dac=None, pack
     if denials is None:
         return None
     try:
-        with open(os.path.join(dropin_dir(unit), LAUNCHER), encoding="utf-8") as f:
+        with open(os.path.join(dropin_dir(unit), LAUNCHER), encoding="utf-8", newline="\n") as f:
             m = re.search(r"^POLICY = (\{.*\})$", f.read(), re.M)
         import ast
         old = ast.literal_eval(m.group(1)) if m else {}
@@ -1989,7 +1990,7 @@ def package_exec_start(unit: str, text: str | None = None) -> tuple[str, str] | 
             return None
         text = r.stdout
     keep, skipping = [], False
-    for line in text.splitlines():
+    for line in textlines(text):
         if line.startswith("# /"):
             skipping = line.rstrip().endswith("/" + DROPIN)
         if not skipping:
@@ -2008,7 +2009,7 @@ def _follow_exec_start(unit: str, mark: dict, text: str | None = None) -> bool:
         return False
     dropin = os.path.join(dropin_dir(unit), DROPIN)
     try:
-        with open(dropin, encoding="utf-8") as f:
+        with open(dropin, encoding="utf-8", newline="\n") as f:
             old = f.read()
     except OSError:
         return False

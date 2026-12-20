@@ -57,8 +57,21 @@ class Run(unittest.TestCase):
         seen = []
         with mock.patch.object(subprocess, "run", lambda argv, **kw: seen.append((argv, kw)) or Done()):
             runcmd.run(["nft", "list", "ruleset"], timeout=15, capture_output=True, text=True, env={"A": "1"})
-        self.assertEqual(seen, [(["nft", "list", "ruleset"],
-                                 {"capture_output": True, "text": True, "env": {"A": "1"}, "timeout": 15})])
+        # N1 (revisión de detección): la salida se lee en bytes y se decodifica sin tocar los saltos de línea
+        self.assertEqual(seen, [(["nft", "list", "ruleset"], {"capture_output": True, "env": {"A": "1"}, "timeout": 15})])
+        seen.clear()
+        with mock.patch.object(subprocess, "run", lambda argv, **kw: seen.append((argv, kw)) or Done()):
+            runcmd.run(["nft", "-f", "-"], timeout=15, input="x\n", capture_output=True, text=True)
+        self.assertEqual(seen, [(["nft", "-f", "-"], {"input": "x\n", "capture_output": True, "text": True,
+                                                      "timeout": 15})])
+
+    def test_text_output_keeps_every_byte_of_a_line(self):
+        """N1: con text=True, subprocess convierte un «\r» suelto en «\n»: la línea de otro se partía en dos."""
+        code = "import sys; sys.stdout.buffer.write(b'uno\\rdos\\r\\ntres\\n')"
+        r = runcmd.run([sys.executable, "-c", code], timeout=30, capture_output=True, text=True)
+        self.assertEqual(r.stdout, "uno\rdos\r\ntres\n")
+        from arx.textio import textlines
+        self.assertEqual(textlines(r.stdout), ["uno\rdos", "tres"])
 
     def test_the_deadline_is_mandatory_by_name_and_a_number(self):
         with mock.patch.object(subprocess, "run", side_effect=AssertionError("lanzado")):
@@ -100,7 +113,7 @@ class Run(unittest.TestCase):
         seen = []
         with mock.patch.object(subprocess, "run", lambda argv, **kw: seen.append(kw) or Done()):
             runcmd.output(["x"], timeout=3, via="direct")
-        self.assertEqual(seen, [{"capture_output": True, "text": True, "errors": "replace", "timeout": 3}])
+        self.assertEqual(seen, [{"capture_output": True, "timeout": 3}])
 
     def test_output_of_a_program_that_is_not_utf8(self):
         code = "import sys; sys.stdout.buffer.write(bytes([97, 255, 98]))"

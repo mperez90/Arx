@@ -362,7 +362,7 @@ def search_suffixes(now: float | None = None) -> tuple:
         if size > 65536:
             continue
         try:
-            with open(path, encoding="utf-8", errors="replace") as f:
+            with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
                 for line in f:
                     parts = line.split()
                     if parts and parts[0] in ("search", "domain"):

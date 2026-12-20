@@ -722,7 +722,7 @@ def validate(v: dict, samples: list | None = None) -> tuple[str, str]:
 
 def _host_bucket(vid: str) -> int:
     try:
-        with open("/etc/machine-id", encoding="ascii") as f:
+        with open("/etc/machine-id", encoding="ascii", newline="\n") as f:
             host = f.read().strip()
     except OSError:
         host = socket.gethostname()

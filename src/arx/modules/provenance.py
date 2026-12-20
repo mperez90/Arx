@@ -24,6 +24,7 @@ import time
 from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import maintenance, pkgdb, statsig, sweepcache
+from arx.textio import textlines
 
 DPKG_INFO = "/var/lib/dpkg/info"
 # Lo que depende de apt (origen firmado) se guarda mientras no cambie el estado de apt (`_apt_generation`): con solo
@@ -196,8 +197,8 @@ def verify_package_why(pkg: str, root: str | None = None) -> tuple[tuple[list[st
         sums = next(s for s in _md5sums_files(pkg) if os.path.isfile(s))
         if (root in ("/", PKG_ROOT)) and _sealed_manifest(pkg, sums) is False:
             return None, "unverified"   # 0.1.2 (L3-1): un manifiesto que no es el sellado no prueba nada
-        with open(sums, encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
+        with open(sums, encoding="utf-8", errors="replace", newline="\n") as f:
+            lines = textlines(f.read())
     except (StopIteration, OSError):
         return None, "unreadable"
     from arx.modules import aptchain
@@ -291,7 +292,7 @@ def conffile_intact(path: str, pkg: str) -> bool | None:
     except (OSError, subprocess.TimeoutExpired):
         return None
     wanted = set(_variants(path))
-    for line in r.stdout.splitlines():
+    for line in textlines(r.stdout):
         f = line.split()
         if len(f) >= 2 and f[0] in wanted:
             if "obsolete" in f[2:]:
@@ -310,7 +311,7 @@ def _intact_uncached(path: str, pkg: str) -> bool | None:
         if os.path.isfile(s) and _sealed_manifest(pkg, s) is False:
             return None   # 0.1.2 (L3-1): reescrito o fabricado: con él no se prueba nada
         try:
-            with open(s, encoding="utf-8", errors="replace") as f:
+            with open(s, encoding="utf-8", errors="replace", newline="\n") as f:
                 from arx.modules import aptchain
                 parsed = aptchain.parse_md5sums(f.read())   # revisión A2: el único lector, estricto
         except OSError:
@@ -329,7 +330,7 @@ def _trusted_yes_urls() -> list[str]:
     urls = []
     for f in ["/etc/apt/sources.list", *glob.glob("/etc/apt/sources.list.d/*.list")]:
         try:
-            for line in open(f, encoding="utf-8", errors="replace"):
+            for line in open(f, encoding="utf-8", errors="replace", newline="\n"):
                 m = re.match(r"^\s*deb(?:-src)?\s+\[([^\]]*)\]\s+(\S+)", line)
                 if m and re.search(r"trusted\s*=\s*yes", m.group(1)):
                     urls.append(m.group(2).rstrip("/"))
@@ -337,7 +338,7 @@ def _trusted_yes_urls() -> list[str]:
             continue
     for f in glob.glob("/etc/apt/sources.list.d/*.sources"):
         try:
-            text = open(f, encoding="utf-8", errors="replace").read()
+            text = open(f, encoding="utf-8", errors="replace", newline="\n").read()
         except OSError:
             continue
         for stanza in re.split(r"\n\s*\n", text):
@@ -391,7 +392,7 @@ def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
         if not out:
             return False, tr("apt does not know this package")
         installed_src, any_src, inside = [], [], False
-        for line in out.splitlines():
+        for line in textlines(out):
             if line.startswith(" *** "):
                 inside = True
                 continue
@@ -428,7 +429,7 @@ def source_package(pkg: str) -> str:
 def unit_of(pid: int) -> tuple[str, str] | None:
     """(ruta de cgroup del unit, nombre) si el proceso es de un servicio del sistema."""
     try:
-        line = next((ln for ln in open(f"/proc/{pid}/cgroup", encoding="utf-8")
+        line = next((ln for ln in open(f"/proc/{pid}/cgroup", encoding="utf-8", newline="\n")
                      if ln.startswith("0::")), "")
     except OSError:
         return None
@@ -443,7 +444,7 @@ def system_root(cgroup_of_pid1: str | None = None) -> str:
     fabrique un cgroup llamado `system.slice/…` bajo su propia sesión."""
     if cgroup_of_pid1 is None:
         try:
-            cgroup_of_pid1 = next((ln.strip()[3:] for ln in open("/proc/1/cgroup", encoding="utf-8")
+            cgroup_of_pid1 = next((ln.strip()[3:] for ln in open("/proc/1/cgroup", encoding="utf-8", newline="\n")
                                    if ln.startswith("0::")), "")
         except OSError:
             return ""
@@ -477,7 +478,7 @@ def unit_from_cgroup(path: str, root: str | None = None) -> tuple[str, str] | No
 def _unit_files(unit: str) -> tuple[str | None, list[str]]:
     out = _q(["systemctl", "show", "-p", "FragmentPath", "-p", "DropInPaths", unit]) or ""
     frag, drops = None, []
-    for line in out.splitlines():
+    for line in textlines(out):
         key, _, value = line.partition("=")
         if key == "FragmentPath" and value:
             frag = value
@@ -509,7 +510,7 @@ def _risky_dropins(drops: list[str]) -> list[str]:
         if "/system.control/" in d:
             continue
         try:
-            text = open(d, encoding="utf-8", errors="replace").read()
+            text = open(d, encoding="utf-8", errors="replace", newline="\n").read()
         except OSError:
             bad.append(d)  # sin poder leerlo, no se da por bueno
             continue
@@ -644,7 +645,7 @@ def _ppid(pid: int) -> int | None:
 def _login_user(pid: int) -> str | None:
     import pwd
     try:
-        uid = int(open(f"/proc/{pid}/loginuid").read().strip())
+        uid = int(open(f"/proc/{pid}/loginuid", newline="\n").read().strip())
         return None if uid == 4294967295 else pwd.getpwuid(uid).pw_name
     except (OSError, ValueError, KeyError):
         return None

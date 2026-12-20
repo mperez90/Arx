@@ -235,6 +235,8 @@ _ENTRIES = (
     StateFile("pkgseal-keys.gpg", "pkgseal", shape="bin"),
     StateFile("pkgseal.json", "pkgseal"),
     StateFile("smb-audit.json", "smbwatch"),   # campo rc3 (H4): la propuesta de auditoría de Samba, aplicada o no
+    StateFile("self-rpm.json", "rpmtrust"),    # N8: la cabecera rpm de una candidata de Arx, sellada al primer uso
+    StateFile("repoindex.json", "repoindex"),  # N4: la fecha del último índice firmado del repositorio de Arx visto
     StateFile("profile-gate-last.json", "selfprofile", run_overlay=True),
     StateFile("profile-gate-{}.txt", "selfprofile", shape="text"),
     StateFile("profile-gate.request", "selfprofile"),

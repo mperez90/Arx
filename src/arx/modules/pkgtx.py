@@ -44,6 +44,7 @@ import re
 import time
 
 from arx.modules import integrity, pkgdb, procring, provenance, sensors, statsig
+from arx.textio import textlines
 
 DPKG_LOGS = ("/var/log/dpkg.log.1", "/var/log/dpkg.log")
 # W9: en un host rpm, el registro de dnf (dnf4: EL9/EL10, Amazon Linux 2023). Cada ejecución de dnf empieza con
@@ -171,7 +172,7 @@ def _tail_lines(path: str) -> list[str]:
         return []
     if start:
         data = data[data.find(b"\n") + 1:]  # la primera línea del final puede venir cortada
-    return data.decode("utf-8", "replace").splitlines()
+    return textlines(data.decode("utf-8", "replace"))
 
 
 def _parse(lines: list[str]) -> dict[str, list[dict]]:

@@ -9792,8 +9792,6 @@ ES = {
         "{vid} actualizada (+{n})",
     "{channel}: {what}":
         "{channel}: {what}",
-    "stable versions carry their maintainer's signature and Arx verifies them; a candidate does not":
-        "las versiones estables llevan la firma de su mantenedor y Arx la verifica; una candidata no la lleva",
     "not verified against the signature yet (the guard does it in the background)":
         "aún sin verificar contra la firma (lo hace el guardián en segundo plano)",
     "confined without outbound network: {what}. It keeps running; its network comes back by itself when the update "
@@ -9801,17 +9799,10 @@ ES = {
         "confinado sin red saliente: {what}. Sigue funcionando; recupera la red solo cuando la actualización pasa las "
         "pruebas de confianza (si no las pasa, decides tú)",
     # campo 0.1.2rc3 (H4, segunda parte): la fuerza bruta contra Samba por sus conexiones, y la auditoría propuesta
-    "Samba: write every login attempt, so Arx knows which accounts were tried (log level = 1 auth_audit:3)":
-        "Samba: que escriba cada intento de inicio de sesión, para que Arx sepa qué cuentas se probaron "
-        "(log level = 1 auth_audit:3)",
     "{n} connections to Samba (SMB) from {ip} completed and closed within minutes, with no login accepted from "
     "there: one connection per password tried":
         "{n} conexiones a Samba (SMB) desde {ip} completas y cerradas en pocos minutos, sin ningún inicio de sesión "
         "aceptado desde allí: una conexión por contraseña probada",
-    "brute force against SMB: Samba does not write failed logins with its configuration, so the kernel counted the "
-    "connections (complete TCP handshakes, which a forged address cannot do)":
-        "fuerza bruta contra SMB: con su configuración, Samba no escribe los inicios de sesión fallidos, así que el "
-        "núcleo contó las conexiones (saludos TCP completos, que una dirección falsificada no consigue)",
     "Samba already writes its logins: nothing to change":
         "Samba ya escribe sus inicios de sesión: no hay nada que cambiar",
     "not applied: {conf} has no [global] section":
@@ -9820,39 +9811,51 @@ ES = {
         "no aplicado: Samba no lo acepta (testparm). Se ha dejado como estaba",
     "done: Samba writes every login attempt from now on. Undo with:  arx proposals revert {pid}":
         "hecho: desde ahora Samba escribe cada intento de inicio de sesión. Se deshace con:  arx proposals revert {pid}",
-    "with its configuration Samba does not write failed logins: Arx counts the connections of a brute force and "
-    "blocks it, but cannot tell which accounts were tried":
-        "con su configuración, Samba no escribe los inicios de sesión fallidos: Arx cuenta las conexiones de una fuerza "
-        "bruta y la bloquea, pero no puede saber qué cuentas se probaron",
     ". Note: could not reload Samba, do it by hand":
         ". Ojo: no se pudo recargar Samba, hazlo a mano",
-    "it adds one line to [global] in {conf} (or {audit} to the log level you already have); undo with:  arx "
-    "proposals revert {pid}":
-        "añade una línea a [global] en {conf} (o {audit} al log level que ya tengas); se deshace con:  arx proposals "
-        "revert {pid}",
     # campo 0.1.2rc3: arreglos de la revisión de detección (A3, M1, M4, M5, M6, B5)
-    "Arx {ver} comes from a package whose version has no release statement signed by its maintainer (its publication "
-    "says so: a release candidate or a build of your own)":
-        "Arx {ver} viene de un paquete cuya versión no tiene declaración de publicación firmada por su mantenedor (lo "
-        "dice su publicación: una candidata o una compilación propia)",
     "a process (pid {pid}), already ended, changed its login session (loginuid) from {old} to {new}":
         "un proceso (pid {pid}), ya terminado, cambió su sesión de inicio (loginuid) de {old} a {new}",
     "the login session is how Arx tells an administrator from someone who is not; which program did this is not "
     "recorded":
         "la sesión de inicio es como Arx distingue a quien administra de quien no; qué programa lo hizo no quedó "
         "registrado",
-    "files not checked: this build of Arx carries no signature from its maintainer":
-        "ficheros sin comprobar: esta compilación de Arx no lleva la firma de su mantenedor",
     "Arx could not write {files} since {at}":
         "Arx no pudo escribir {files} desde {at}",
-    "Arx could not write {file} ({code}) since {at}: it keeps it in memory and tries again on every turn, but a "
-    "restart would lose it":
-        "Arx no pudo escribir {file} ({code}) desde {at}: lo guarda en memoria y lo vuelve a intentar en cada vuelta, "
-        "pero un reinicio lo perdería",
     "a failing disk or a file someone made immutable stops Arx from keeping what it sees":
         "un disco que falla o un fichero que alguien hizo inmutable impide a Arx guardar lo que ve",
-    " · it keeps failing although it was blocked: the block does not cover the way it comes in (a container's "
-    "published port, another protocol)":
-        " · sigue fallando aunque estaba bloqueada: el bloqueo no cubre el camino por el que entra (un puerto publicado "
-        "de un contenedor, otro protocolo)",
+    'Arx sealed the rpm header of its build {ver}: its files are compared with it from now on':
+        'Arx selló la cabecera rpm de su compilación {ver}: desde ahora compara sus ficheros con ella',
+    'the rpm header of Arx in the package database is not the one Arx sealed when it first ran this build: someone rewrote it':
+        'la cabecera rpm de Arx en la base de paquetes no es la que Arx selló la primera vez que corrió esta compilación: alguien la reescribió',
+    'rewriting the header changes the digests Arx compares its own files with':
+        'reescribir la cabecera cambia los resúmenes con los que Arx compara sus propios ficheros',
+    'Samba: write every login attempt, with the time and source of each message, so Arx knows which accounts were tried (log level = 1 auth_audit:3)':
+        'Samba: que escriba cada intento de inicio de sesión, con la hora y el origen de cada mensaje, para que Arx sepa qué cuentas se probaron (log level = 1 auth_audit:3)',
+    '{ip} kept completing connections to Samba (SMB) for {m} minutes, more than {rate}, with no login accepted from there: one connection per password tried':
+        '{ip} siguió completando conexiones con Samba (SMB) durante {m} minutos, más de {rate}, sin ningún inicio de sesión aceptado desde allí: una conexión por cada contraseña probada',
+    'brute force against SMB: the kernel counted the connections (complete TCP handshakes, which a forged address cannot do)':
+        'fuerza bruta contra SMB: el núcleo contó las conexiones (saludos TCP completos, que una dirección falsificada no puede hacer)',
+    'Samba writes its messages without their header (debug timestamp = no): with it, Arx reads which accounts were tried, besides blocking a brute force by its connections':
+        'Samba escribe sus mensajes sin su cabecera (debug timestamp = no): con ella, Arx lee qué cuentas se probaron, además de bloquear una fuerza bruta por sus conexiones',
+    'with its configuration Samba does not write failed logins: Arx blocks a brute force by its connections; with this, it also names the accounts that were tried':
+        'con su configuración, Samba no escribe los inicios de sesión fallidos: Arx bloquea una fuerza bruta por sus conexiones; con esto, también nombra las cuentas que se probaron',
+    "Samba connection counter almost full ({what}): Arx counts Samba connections from the kernel's connection table until it empties":
+        'contador de conexiones de Samba casi lleno ({what}): Arx cuenta las conexiones de Samba en la tabla de conexiones del núcleo hasta que se vacíe',
+    'many addresses completing connections at once fill the counter; Arx keeps counting from the connection table meanwhile':
+        'muchas direcciones que completan conexiones a la vez llenan el contador; mientras tanto, Arx sigue contando en la tabla de conexiones',
+    'in [global] of {conf}: {lines}; undo with:  arx proposals revert {pid}':
+        'en [global] de {conf}: {lines}; se deshace con:  arx proposals revert {pid}',
+    "Arx {ver} comes from a package whose version its maintainer did not publish (the signed index of Arx's repository says so: a release candidate or a build of your own); Arx compares its files with what it sealed when it first ran this build":
+        'Arx {ver} viene de un paquete cuya versión no publicó su mantenedor (lo dice el índice firmado del repositorio de Arx: una candidata o una compilación propia); Arx compara sus ficheros con lo que selló la primera vez que corrió esta compilación',
+    "published versions carry their maintainer's signature and Arx verifies them against it":
+        'las versiones publicadas llevan la firma de su mantenedor y Arx las comprueba con ella',
+    'files compared with the rpm header Arx sealed when it first ran this build':
+        'ficheros comparados con la cabecera rpm que Arx selló la primera vez que corrió esta compilación',
+    'Arx could not write {file} ({code}) since {at}: it keeps it in memory and tries again on every turn':
+        'Arx no pudo escribir {file} ({code}) desde {at}: lo guarda en memoria y lo vuelve a intentar en cada vuelta',
+    ' · it keeps failing with the block in place: high':
+        ' · sigue fallando con el bloqueo puesto: alto',
+    ' · it keeps failing with the block in place ({m} min): high':
+        ' · sigue fallando con el bloqueo puesto ({m} min): alto',
 }

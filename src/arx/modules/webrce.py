@@ -241,7 +241,7 @@ def _writer(pid: int) -> tuple[int | None, str | None]:
     """(uid del sistema de ficheros, programa) de quien escribió, si sigue vivo."""
     uid = None
     try:
-        with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace") as f:
+        with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 if line.startswith("Uid:"):
                     uid = int(line.split()[4])
@@ -415,7 +415,7 @@ def established(ip: str, conntrack: str = CONNTRACK, conns=None) -> int:
     want = ip.removeprefix("::ffff:")
     n = 0
     try:
-        with open(conntrack, encoding="ascii", errors="replace") as f:
+        with open(conntrack, encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
                 if want not in line:
                     continue
@@ -504,7 +504,7 @@ def trusted_proxies(now: float | None = None, files=None) -> list:
             pass
     for path in files[:400]:
         try:
-            with open(path, encoding="utf-8", errors="replace") as f:
+            with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
                 text = f.read(1 << 20)
         except OSError:
             continue

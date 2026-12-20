@@ -14,6 +14,7 @@ su módulo; la misma prueba lleva la lista cerrada de esos sitios.
 """
 from __future__ import annotations
 
+import locale
 import shutil
 import subprocess
 
@@ -31,7 +32,27 @@ def run(argv, *, timeout, via: str = "direct", **kw) -> subprocess.CompletedProc
     if via == "maintenance":
         from arx.modules import maintenance
         return maintenance.run(argv, **kw)
-    return subprocess.run(argv, **kw)
+    text = None if "input" in kw else _text_mode(kw)   # lo que se le pasa (un guion de nft) lo escribió Arx
+    if text is None:
+        return subprocess.run(argv, **kw)
+    enc, errs = text
+    r = subprocess.run(argv, **kw)
+    for name in ("stdout", "stderr"):
+        val = getattr(r, name, None)
+        if isinstance(val, (bytes, bytearray)):
+            setattr(r, name, bytes(val).decode(enc, errs))
+    return r
+
+
+def _text_mode(kw: dict) -> tuple[str, str] | None:
+    """N1 (revisión de detección): con `text=True`, subprocess convierte cada «\r» suelto de la salida en «\n», y la
+    salida de un programa lleva lo que escribió otro (el nombre de un proceso, un cgroup, una línea de log). Se lee en
+    bytes y se decodifica aquí, sin tocar los saltos de línea; quien la corta en líneas usa textio.textlines."""
+    text = bool(kw.pop("text", False)) | bool(kw.pop("universal_newlines", False))
+    enc, errs = kw.pop("encoding", None), kw.pop("errors", None)
+    if not (text or enc or errs):
+        return None
+    return enc or locale.getpreferredencoding(False), errs or "strict"
 
 
 def output(argv, *, timeout, via: str = "direct", strip: bool = False, need_binary: bool = False,

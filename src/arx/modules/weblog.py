@@ -28,6 +28,7 @@ import threading
 import time
 
 from arx import runcmd
+from arx.textio import textlines
 
 WEB_SERVERS = re.compile(r"^(?:nginx|openresty|angie|freenginx|apache2|httpd|httpd-worker|httpd-event|lighttpd|caddy|"
                          r"lshttpd|litespeed|openlitespeed|h2o|traefik|envoy|haproxy)$")
@@ -117,14 +118,14 @@ def watched_since(path: str | None) -> float | None:
 # ── quién escribió ───────────────────────────────────────────────────────────
 def _read(path: str, limit: int = 1 << 16) -> str:
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
             return f.read(limit)
     except OSError:
         return ""
 
 
 def _uid(pid: int, proc: str) -> int | None:
-    for line in _read(f"{proc}/{pid}/status", 4096).splitlines():
+    for line in textlines(_read(f"{proc}/{pid}/status", 4096)):
         if line.startswith("Uid:"):
             try:
                 return int(line.split()[2])   # el efectivo
@@ -134,7 +135,7 @@ def _uid(pid: int, proc: str) -> int | None:
 
 
 def _cgroup(pid: int, proc: str) -> str | None:
-    lines = _read(f"{proc}/{pid}/cgroup", 4096).splitlines()
+    lines = textlines(_read(f"{proc}/{pid}/cgroup", 4096))
     return lines[-1].split("::", 1)[-1].strip() if lines else None
 
 
@@ -297,13 +298,13 @@ def _opened_for_write(pid: int, path: str, proc: str = "/proc") -> bool | None:
         try:
             if os.readlink(f"{proc}/{pid}/fd/{fd}").removesuffix(" (deleted)") != path:
                 continue
-            flags = next((int(ln.split()[1], 8) for ln in _read(f"{proc}/{pid}/fdinfo/{fd}", 512).splitlines()
+            flags = next((int(ln.split()[1], 8) for ln in textlines(_read(f"{proc}/{pid}/fdinfo/{fd}", 512))
                           if ln.startswith("flags:")), 0)
         except (OSError, ValueError):
             continue
         if flags & WRITE_ACCMODE:
             return True
-    for line in _read(f"{proc}/{pid}/maps", 1 << 20).splitlines():
+    for line in textlines(_read(f"{proc}/{pid}/maps", 1 << 20)):
         part = line.split(None, 5)
         if len(part) == 6 and part[5].removesuffix(" (deleted)") == path and part[1][1] == "w" and part[1][3] == "s":
             return True

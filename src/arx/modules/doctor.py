@@ -27,6 +27,7 @@ from pathlib import Path
 
 from arx import __version__, config, redact, runcmd
 from arx.i18n import tr
+from arx.textio import textlines, textread
 
 OK, WARN, FAIL = "ok", "warn", "fail"
 SYMBOL = {OK: "✓", WARN: "⚠", FAIL: "✗"}
@@ -60,7 +61,7 @@ def _now() -> datetime:
 
 def _uptime_s() -> float | None:
     try:
-        return float(Path("/proc/uptime").read_text().split()[0])
+        return float(textread(Path("/proc/uptime")).split()[0])
     except (OSError, ValueError, IndexError):
         return None
 
@@ -111,7 +112,7 @@ def _show(unit: str, *props: str) -> dict | None:
     out = _run(argv)
     if out is None or out[0] != 0:
         return None
-    return {k: v for k, _, v in (line.partition("=") for line in out[1].splitlines())}
+    return {k: v for k, _, v in (line.partition("=") for line in textlines(out[1]))}
 
 
 def _systemd() -> bool:
@@ -365,7 +366,7 @@ def check_auditd(c: dict) -> dict:
 
 def _audit_lag(log: str) -> int | None:
     try:
-        saved = json.loads((config.state_dir() / "audit-tail.json").read_text())
+        saved = json.loads(textread((config.state_dir() / "audit-tail.json")))
         size = os.stat(log)
         if (int(saved["dev"]), int(saved["ino"])) != (size.st_dev, size.st_ino):
             return None  # rotado: lo lee el lector en su siguiente vuelta
@@ -454,7 +455,7 @@ def check_self(c: dict) -> dict:
                       "sudo arx service install")
     parts = [tr("units sealed and intact")]
     if any(f.get("kind") == "self_unsigned_build" for f in findings) and service.host_pkg_kind() == "rpm":
-        parts.append(tr("files not checked: this build of Arx carries no signature from its maintainer"))
+        parts.append(tr("files compared with the rpm header Arx sealed when it first ran this build"))
     else:
         parts.append(tr("files match their package") if service._runs_from_package()
                      else tr("file check skipped: this is not the packaged copy"))
@@ -801,7 +802,7 @@ def _avc_denials(ctx: str) -> int | None:
     except OSError:
         return None
     needle = f"scontext={ctx} ".encode()
-    return sum(1 for line in data.splitlines() if line.startswith(b"type=AVC ") and b" denied " in line
+    return sum(1 for line in textlines(data) if line.startswith(b"type=AVC ") and b" denied " in line
                and needle in line + b" ")
 
 

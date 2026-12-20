@@ -20,6 +20,7 @@ import os
 
 from arx.i18n import tr
 from arx.modules import selinux
+from arx.textio import textlines
 
 SELINUX_CONFIG = "/etc/selinux/config"
 SELINUX_STORES = ("/var/lib/selinux/{t}/active/modules", "/etc/selinux/{t}/active/modules")
@@ -34,7 +35,7 @@ def selinux_config(path: str | None = None) -> tuple[str | None, str]:
     """(SELINUX=, SELINUXTYPE=) del fichero que manda en el arranque siguiente."""
     mode, ptype = None, "targeted"
     try:
-        with open(path or SELINUX_CONFIG, encoding="utf-8", errors="replace") as f:
+        with open(path or SELINUX_CONFIG, encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 k, sep, v = line.strip().partition("=")
                 v = v.strip().strip('"').lower()
@@ -63,8 +64,8 @@ def permissive_domains(ptype: str = "targeted") -> set[str]:
 def apparmor_profiles(path: str | None = None) -> dict[str, str] | None:
     """{perfil: modo} de los perfiles cargados, o None si AppArmor no está (o no se puede leer)."""
     try:
-        with open(path or APPARMOR_PROFILES, encoding="utf-8", errors="replace") as f:
-            lines = f.read(4 << 20).splitlines()
+        with open(path or APPARMOR_PROFILES, encoding="utf-8", errors="replace", newline="\n") as f:
+            lines = textlines(f.read(4 << 20))
     except OSError:
         return None
     out: dict[str, str] = {}

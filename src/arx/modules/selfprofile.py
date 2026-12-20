@@ -145,7 +145,7 @@ def _clk() -> int:
 
 def _stat_fields(path: str) -> list[str] | None:
     try:
-        with open(path) as f:
+        with open(path, newline="\n") as f:
             raw = f.read()
     except OSError:
         return None
@@ -393,7 +393,7 @@ def last_report(gate: bool = False) -> tuple[str | None, str | None]:
     if meta.get("error"):
         return None, meta["error"]
     try:
-        with open(meta.get("file", ""), encoding="utf-8") as f:
+        with open(meta.get("file", ""), encoding="utf-8", newline="\n") as f:
             return f.read(), None
     except OSError:
         return None, None

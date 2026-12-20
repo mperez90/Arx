@@ -28,6 +28,7 @@ import time
 from arx import __version__, term
 from arx.redact import printable
 from arx.i18n import N_, tr
+from arx.textio import textlines, textread
 
 
 def cmd_setup(args: argparse.Namespace) -> int:
@@ -428,7 +429,7 @@ def cmd_status(args: argparse.Namespace) -> int:
         print("  " + pl)
     from arx import accounts as _accounts
     if (aw := _accounts.warning(cfg)):
-        print("\n".join("  " + line for line in aw.splitlines()))   # 0.1.2 (O16): cada aviso con su sangría
+        print("\n".join("  " + line for line in textlines(aw)))   # 0.1.2 (O16): cada aviso con su sangría
     watch = guard.watch_status()
     if watch:
         process = watch.get("process") or {}
@@ -528,7 +529,7 @@ def recent_incidents(path, n: int = 5, now: float | None = None) -> tuple[list[d
             data = f.read()
     except OSError:
         return [], {}
-    lines = data.decode("utf-8", "replace").splitlines()[1 if size > RECENT_TAIL_BYTES else 0:]
+    lines = textlines(data.decode("utf-8", "replace"))[1 if size > RECENT_TAIL_BYTES else 0:]
     shown: list[dict] = []
     internal: dict[str, int] = {}
     cut = datetime.fromtimestamp(now - 86400, timezone.utc).isoformat(timespec="seconds")
@@ -860,7 +861,7 @@ def cmd_explain(args: argparse.Namespace) -> int:
     path = config.state_dir() / "incidents.jsonl"
     incidents = []
     try:
-        for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+        for line in textlines(textread(path, encoding="utf-8", errors="replace")):
             try:
                 incidents.append(json.loads(line))
             except ValueError:

@@ -30,6 +30,7 @@ from pathlib import Path
 from arx import config
 from arx.i18n import tr
 from arx.modules import recon, statsig
+from arx.textio import textlines
 
 # Severidad del desvío según qué conjunto introduce algo nuevo.
 KIND_SEV = {
@@ -60,7 +61,7 @@ def _baseline_path():
 def _arx_own(cgroup_text: str | None) -> bool:
     """¿Es ese /proc/<pid>/cgroup el del servicio de Arx o el de su slice de mantenimiento? (el mismo criterio que
     response._is_own_process: los cgroups de Arx solo los cambia root)."""
-    line = next((ln for ln in (cgroup_text or "").splitlines() if ln.startswith("0::")), None)
+    line = next((ln for ln in textlines((cgroup_text or "")) if ln.startswith("0::")), None)
     if line is None:
         return False
     from arx.modules import containers
@@ -73,7 +74,7 @@ def _arx_own(cgroup_text: str | None) -> bool:
 
 def _service_cgroup(cgroup_text: str | None) -> bool:
     """¿Es ese /proc/<pid>/cgroup el del servicio del guardián (system.slice/arx.service)?"""
-    line = next((ln for ln in (cgroup_text or "").splitlines() if ln.startswith("0::")), None)
+    line = next((ln for ln in textlines((cgroup_text or "")) if ln.startswith("0::")), None)
     if line is None:
         return False
     from arx.modules import containers
@@ -135,7 +136,7 @@ def _executables() -> list[str]:
         if exes:
             return sorted(exes)
     out = recon._run(["ps", "-axo", "comm="]) or recon._run(["ps", "-eo", "comm="])
-    return sorted({l.strip() for l in (out or "").splitlines() if l.strip()})
+    return sorted({l.strip() for l in textlines((out or "")) if l.strip()})
 
 
 def _ephemeral_range() -> tuple[int, int]:
@@ -203,7 +204,7 @@ def _login_users() -> list[str]:
     if not out:
         return []
     users = set()
-    for line in out.splitlines():
+    for line in textlines(out):
         f = line.split()
         if not f:
             continue
@@ -247,7 +248,7 @@ def _gauges() -> dict:
     mem = recon._read("/proc/meminfo")
     if mem:
         total = avail = None
-        for line in mem.splitlines():
+        for line in textlines(mem):
             if line.startswith("MemTotal"):
                 total = int(line.split()[1])
             elif line.startswith("MemAvailable"):
@@ -257,7 +258,7 @@ def _gauges() -> dict:
     n = recon.count_established()  # de /proc/net, sin lanzar `ss`
     if n is None:
         est = recon._run(["ss", "-tanH", "state", "established"])
-        n = None if est is None else len([l for l in est.splitlines() if l.strip()])
+        n = None if est is None else len([l for l in textlines(est) if l.strip()])
     if n is not None:
         g["conn_count"] = float(n)
     return g

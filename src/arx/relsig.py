@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import re
+from arx.textio import textlines, textread
 
 NAMESPACE = "arx-release"
 CTX = "arx-release-v1"
@@ -44,7 +45,7 @@ def read_maintainers(text: str) -> list[str]:
     """Los base64 de las llaves del fichero (solo las que sshsig sabe verificar)."""
     from arx import sshsig
     out = []
-    for line in (text or "").splitlines():
+    for line in textlines((text or "")):
         parts = line.split("#", 1)[0].split()
         if len(parts) >= 2 and parts[0] in sshsig.KEY_TYPES:
             out.append(parts[1])
@@ -53,7 +54,7 @@ def read_maintainers(text: str) -> list[str]:
 
 def _read_text(path) -> str | None:
     try:
-        with open(path, encoding="ascii", errors="replace") as f:
+        with open(path, encoding="ascii", errors="replace", newline="\n") as f:
             return f.read(64 * 1024)
     except OSError:
         return None
@@ -433,7 +434,8 @@ def statement_for(version: str, fetch: bool = True) -> tuple[bytes, str] | None:
 
 def statement_status(version: str, fetch: bool = True) -> tuple[str, tuple[bytes, str] | None]:
     """(«found» | «absent» | «unknown», (declaración, firma) o None). «absent»: Pages contestó que esa versión no tiene
-    declaración (404); «unknown»: no se pudo preguntar (sin red, Pages bloqueado, una respuesta que no es una
+    declaración (404) y el índice firmado del repositorio (repoindex, N4) dice que no está publicada; «unknown»: no se
+    pudo preguntar, o el índice no se pudo verificar (sin red, Pages bloqueado, una respuesta que no es una
     declaración) o no se preguntó (`fetch=False` sin nada en la caché). A3 (revisión): solo «absent» permite decir que
     una versión no está firmada; lo demás no prueba nada.
     B3 (revisión): a la caché va solo lo que verifica con las llaves del mantenedor fijadas; lo que no, se devuelve (quien
@@ -443,7 +445,7 @@ def statement_status(version: str, fetch: bool = True) -> tuple[str, tuple[bytes
     d = _cache_dir()
     p, ps = d / f"{version}.json", d / f"{version}.json.sig"
     try:
-        cached = p.read_bytes()[:MAX_STATEMENT], ps.read_text(encoding="ascii")[:16384]
+        cached = p.read_bytes()[:MAX_STATEMENT], textread(ps, encoding="ascii")[:16384]
     except OSError:
         cached = None
     if cached is not None and (_verifies(*cached) or not fetch):
@@ -459,7 +461,12 @@ def statement_status(version: str, fetch: bool = True) -> tuple[str, tuple[bytes
             with urllib.request.urlopen(req, timeout=FETCH_TIMEOUT_S) as r:   # https fijo; se verifica después
                 got.append(r.read(MAX_STATEMENT + 1))
     except urllib.error.HTTPError as e:
-        return ("absent" if e.code == 404 and not got else "unknown"), None
+        if e.code != 404 or got:
+            return "unknown", None
+        # N4 (revisión): un 404 lo puede fingir root (/etc/hosts y una CA propia); «absent» solo si el índice firmado
+        # del repositorio de Arx dice que esa versión no está publicada
+        from arx import repoindex
+        return ("absent" if repoindex.published(version) is False else "unknown"), None
     except Exception:  # noqa: BLE001 - sin red: no se sabe
         return "unknown", None
     if len(got[0]) > MAX_STATEMENT or parse_statement(got[0]) is None:

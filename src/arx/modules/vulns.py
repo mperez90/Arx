@@ -38,6 +38,7 @@ import zipfile
 
 from arx import config, runcmd
 from arx.i18n import tr
+from arx.textio import textlines
 
 OSV = "https://osv-vulnerabilities.storage.googleapis.com"
 UBUNTU_OVAL = "https://security-metadata.canonical.com/oval"
@@ -68,7 +69,7 @@ def settings(cfg: dict | None) -> dict:
 def os_release(path: str = "/etc/os-release") -> dict:
     out = {}
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 k, sep, v = line.strip().partition("=")
                 if sep:
@@ -354,7 +355,7 @@ def apply_modified(db_path: str, csv_text: str, since: str, eco: str, base_url: 
     """Lo que cambió desde `since` (`modified_id.csv`: «fecha,id», lo más nuevo primero), uno a uno. None si son
     demasiados (mejor el zip entero)."""
     changed = []
-    for line in csv_text.splitlines():
+    for line in textlines(csv_text):
         stamp, _, vid = line.partition(",")
         if not vid or stamp <= since:
             break
@@ -442,7 +443,7 @@ def candidates(kind: str, names: list[str], run=None) -> dict[str, str]:
         if kind == "rpm":
             txt = run(["dnf", "-q", "repoquery", "--latest-limit=1", "--qf", "%{name} %{epoch}:%{version}-%{release}",
                        *names])
-            for line in (txt or "").splitlines():
+            for line in textlines((txt or "")):
                 n, _, evr = line.strip().partition(" ")
                 if n in names and evr:
                     if n not in out or pkgver.rpm_cmp(evr, out[n]) > 0:
@@ -450,7 +451,7 @@ def candidates(kind: str, names: list[str], run=None) -> dict[str, str]:
         else:
             txt = run(["apt-cache", "policy", *names])
             cur = None
-            for line in (txt or "").splitlines():
+            for line in textlines((txt or "")):
                 if line and not line.startswith(" ") and line.endswith(":"):
                     cur = line[:-1].strip()
                 elif cur and line.strip().startswith("Candidate:"):
@@ -470,12 +471,12 @@ def pending_security(kind: str, run=None) -> list[dict]:
     out = []
     try:
         if kind == "rpm":
-            for line in (run(["dnf", "-q", "updateinfo", "list", "--security"]) or "").splitlines():
+            for line in textlines((run(["dnf", "-q", "updateinfo", "list", "--security"]) or "")):
                 f = line.split()
                 if len(f) >= 3 and re.match(r"^[A-Z]+SA-\d", f[0]):
                     out.append({"advisory": f[0], "pkg": f[-1]})
         else:
-            for line in (run(["apt", "list", "--upgradable"]) or "").splitlines():
+            for line in textlines((run(["apt", "list", "--upgradable"]) or "")):
                 m = re.match(r"^([^/\s]+)/(\S+) (\S+) \S+ \[upgradable from: ([^\]]+)\]", line)
                 if m and "-security" in m.group(2):
                     out.append({"pkg": m.group(1), "to": m.group(3), "from": m.group(4)})
@@ -486,7 +487,7 @@ def pending_security(kind: str, run=None) -> list[dict]:
 
 def load_kev(path) -> dict[str, dict]:
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8", newline="\n") as f:
             data = json.load(f)
     except (OSError, ValueError):
         return {}
@@ -596,7 +597,7 @@ def _update_osv(d, db_path: str, eco: dict, st: dict, force: bool) -> None:
         except OSError:
             pass
         st.pop("osv_zip", None)
-    first = csv_txt.splitlines()[0].partition(",")[0] if csv_txt.strip() else ""
+    first = textlines(csv_txt)[0].partition(",")[0] if csv_txt.strip() else ""
     st.update(eco=eco["eco"], dir=eco["dir"], since=first or st.get("since"))
     _fetch_any(KEV_URLS, d / "kev.json", "kev", st)
     _fetch_any(EPSS_URLS, d / "epss.csv.gz", "epss", st)

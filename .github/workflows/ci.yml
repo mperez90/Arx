@@ -611,12 +611,22 @@ jobs:
           echo "ARX_STATEMENTS=$RUNNER_TEMP/releases" >> "$GITHUB_ENV"
       - name: Build, sign and verify (packaging/build-repos.sh checks its own signatures)
         run: |
-          ARX_REPO_URL="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}" \
+          set -euo pipefail
+          # N4: todas las declaraciones de las etiquetas, publicadas (deploy-pages sustituye el sitio entero) y sus
+          # versiones firmadas en el índice (Arx-Releases): cada Arx dice «no publicada» solo con eso
+          git fetch --tags --force --quiet origin || true
+          mkdir -p "$RUNNER_TEMP/allstmt"
+          [ -n "${ARX_STATEMENTS:-}" ] && cp "$ARX_STATEMENTS"/* "$RUNNER_TEMP/allstmt/"
+          ARX_RELEASES=$(python3 packaging/release-statement.py all-from-tags "$RUNNER_TEMP/allstmt")
+          echo "versions with a maintainer statement: ${ARX_RELEASES:-none}"
+          ARX_RELEASES="$ARX_RELEASES" ARX_REPO_URL="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}" \
             packaging/build-repos.sh dist/arx_all.deb dist/arx.noarch.rpm site
           printf '%s\n' '<!doctype html><meta charset="utf-8"><title>Arx packages</title>' \
             '<p>Signed APT and dnf repositories of Arx. Instructions: the manual, section 3.2.</p>' > site/index.html
           python3 packaging/pgp.py show site/arx-archive-keyring.asc | tee site/FINGERPRINT.txt
-          if [ -n "${ARX_STATEMENTS:-}" ]; then mkdir -p site/releases && cp "$ARX_STATEMENTS"/* site/releases/; fi
+          if ls "$RUNNER_TEMP/allstmt"/*.json >/dev/null 2>&1; then
+            mkdir -p site/releases && cp "$RUNNER_TEMP/allstmt"/* site/releases/
+          fi
       - name: The signed .rpm verifies with rpm 4.16 (EL9, the oldest rpm Arx supports)
         # el rpm del runner (6.x) ve firmas que rpm 4.16 no ve: lo que cuenta es el de los clientes (revisión 0.1.2)
         run: |

@@ -38,6 +38,7 @@ import time
 
 from arx import config
 from arx.i18n import tr
+from arx.textio import textlines
 
 STATUS = "/var/lib/dpkg/status"
 _REAL_STATUS = STATUS
@@ -59,6 +60,7 @@ DPKG_LOCKS = ("/var/lib/dpkg/lock-frontend", "/var/lib/dpkg/lock")
 UPDATES_DIR = "/var/lib/dpkg/updates"
 BUSY_MAX_S = 1800
 _busy_since = [0.0]
+_busy_wall = [0.0]   # N12: la hora (del reloj) en que se vio a dpkg a medias por primera vez
 # H12 (campo rc3): el paquete de Arx no viene de la distribución. Sin su repositorio (ARX_FROM=release, un .deb a mano)
 # se quedaba «pendiente» para siempre y salía en alto a las 24 h. Se verifica con la declaración firmada por su
 # mantenedor (relsig): la que lleva dentro el .deb, o la de su versión en Pages. Una versión sin declaración (una
@@ -218,7 +220,7 @@ def read_status(path: str | None = None) -> dict:
     """{«nombre:arq»: {name, arch, version, conffiles: {ruta: md5}}} de lo instalado (Status: install ok installed,
     o a medio configurar: el fichero ya está en el disco)."""
     try:
-        with open(path or STATUS, encoding="utf-8", errors="replace") as fh:
+        with open(path or STATUS, encoding="utf-8", errors="replace", newline="\n") as fh:
             text = fh.read()
     except OSError:
         return {}
@@ -226,7 +228,7 @@ def read_status(path: str | None = None) -> dict:
     for stanza in text.split("\n\n"):
         f: dict[str, str] = {}
         key = None
-        for line in stanza.splitlines():
+        for line in textlines(stanza):
             if line[:1] in (" ", "\t") and key:
                 f[key] += "\n" + line.strip()
                 continue
@@ -239,7 +241,7 @@ def read_status(path: str | None = None) -> dict:
                                                                  "triggers-awaited", "triggers-pending"):
             continue
         conf = {}
-        for line in f.get("conffiles", "").splitlines():
+        for line in textlines(f.get("conffiles", "")):
             parts = line.split()
             if len(parts) >= 2 and re.fullmatch(r"[0-9a-f]{32}", parts[1]) and "obsolete" not in parts[2:]:
                 conf[parts[0]] = parts[1]
@@ -377,7 +379,7 @@ def _apt_insecure() -> list[dict]:
     import glob
     for f in ["/etc/apt/apt.conf", *sorted(glob.glob("/etc/apt/apt.conf.d/*"))]:
         try:
-            with open(f, encoding="utf-8", errors="replace") as fh:
+            with open(f, encoding="utf-8", errors="replace", newline="\n") as fh:
                 text = fh.read(1 << 20)
         except OSError:
             continue
@@ -447,15 +449,31 @@ def due(now: float | None = None) -> bool:
         gen = pkgdb.generation()
     except Exception:  # noqa: BLE001
         gen = None
-    if not (_last[1] != gen or not _last[0] or now - _last[0] >= EVERY_S):
+    cap = _deferred_cap()
+    capped = cap is not None and time.time() >= cap
+    if not (_last[1] != gen or not _last[0] or now - _last[0] >= EVERY_S or capped):
         return False
     if _backend() == "dpkg" and dpkg_busy():
+        if cap is not None:
+            return capped   # N12: lo ya aplazado no espera además aquí: su plazo cuenta desde la primera vez
         if not _busy_since[0]:
-            _busy_since[0] = now
+            _busy_since[0], _busy_wall[0] = now, time.time()
         if now - _busy_since[0] < BUSY_MAX_S:
             return False   # H6: dpkg a medias; la pasada, cuando termine
+    else:
+        _busy_wall[0] = 0.0
     _busy_since[0] = 0.0
     return True
+
+
+def _deferred_cap() -> float | None:
+    """N12: cuándo vence el plazo del paquete aplazado más antiguo (hora del reloj), o None si no hay ninguno."""
+    try:
+        pkgs = (load() or {}).get("pkgs") or {}
+    except Exception:  # noqa: BLE001
+        return None
+    ts = [float(r["deferred_since"]) for r in pkgs.values() if isinstance(r, dict) and r.get("deferred_since")]
+    return min(ts) + BUSY_MAX_S if ts else None
 
 
 def update_safely(record=None) -> None:
@@ -693,7 +711,7 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         # A2 (revisión): cada paquete se aplaza como mucho BUSY_MAX_S desde la primera vez (dpkg «a medias» para siempre
         # lo puede fingir root: un updates/0000, un apt parado con SIGSTOP); pasado ese tiempo se dice, con el motivo
         for k in deferred:
-            since = float(before_recs[k].get("deferred_since") or now)
+            since = float(before_recs[k].get("deferred_since") or (min(_busy_wall[0], now) if _busy_wall[0] else now))
             if now - since < BUSY_MAX_S:
                 pkgs[k] = {**before_recs[k], "deferred_since": since}
                 redeferred.add(k)
@@ -1031,8 +1049,8 @@ def _verify_self(s: dict, download: bool, budget: list[int], rec: dict) -> tuple
 def _skipped() -> set:
     """Los .deb que el gancho de dpkg no pudo guardar por falta de sitio (pkgdebs/.skipped)."""
     try:
-        with open(spool_dir() / ".skipped", encoding="utf-8", errors="replace") as f:
-            return {ln.strip().split("_", 1)[-1] for ln in f.read(1 << 20).splitlines() if ln.strip()}
+        with open(spool_dir() / ".skipped", encoding="utf-8", errors="replace", newline="\n") as f:
+            return {ln.strip().split("_", 1)[-1] for ln in textlines(f.read(1 << 20)) if ln.strip()}
     except OSError:
         return set()
 
@@ -1173,10 +1191,10 @@ def origin(pkg: str) -> str | None:
 def self_unsigned_finding(version, item: str | None = None) -> dict:
     """H12: Arx instalado de una versión sin declaración firmada por su mantenedor (bajo: es lo que es una candidata)."""
     return {"sev": "low", "kind": "self_unsigned_build", "set": "pkg_trust", "item": item or f"self_unsigned|{version}",
-            "detail": tr("Arx {ver} comes from a package whose version has no release statement signed by its "
-                         "maintainer (its publication says so: a release candidate or a build of your own)",
-                         ver=version),
-            "why": tr("stable versions carry their maintainer's signature and Arx verifies them; a candidate does not"),
+            "detail": tr("Arx {ver} comes from a package whose version its maintainer did not publish (the signed "
+                         "index of Arx's repository says so: a release candidate or a build of your own); Arx "
+                         "compares its files with what it sealed when it first ran this build", ver=version),
+            "why": tr("published versions carry their maintainer's signature and Arx verifies them against it"),
             "target": {"package": SELF, "version": version}, "fp_key": f"self_unsigned_build|{version}"}
 
 

@@ -48,6 +48,7 @@ import time
 
 from arx import config
 from arx.i18n import tr
+from arx.textio import textlines
 
 WINDOW_S = 600
 READ_MAX = 4 * 1024 * 1024
@@ -255,7 +256,7 @@ def _new_lines(paths: list[str], cursors: dict, fresh_since: float | None = None
             end -= len(data) - keep
             data = data[:keep]
         cursors[path] = {"ino": st.st_ino, "off": end, "m": int(st.st_mtime)}
-        lines = (rest + data).decode("utf-8", "replace").splitlines()
+        lines = smb_split(rest + data) if stamped else textlines((rest + data).decode("utf-8", "replace"))
         if cur is None and stamped:
             lines = _since(lines, fresh_since - FRESH_SLACK_S)
         out += [(path, line) for line in lines]
@@ -353,25 +354,72 @@ def smb_head(line: str) -> bool:
     return bool(_SMB_AUTH_HEAD_RE.match(line))
 
 
+SMB_CHUNK = 4095          # bytes de un trozo de Samba (FORMAT_BUFR_SIZE - 1), con su sangría
+SMB_JOINED = 4090         # un mensaje de este tamaño o más se unió de trozos: solo lo provoca un campo del cliente
+_SMB_AWAIT = "\x00"       # marca interna: un trozo cuyo « +>» llega en una línea posterior (N7)
+SMB_PENDING_LINES = 64    # líneas que espera la continuación de un trozo antes de darlo por perdido
+
+
+def smb_split(raw: bytes) -> list[str]:
+    """N1 y N7 (revisión de detección): las líneas de un registro de Samba, cortadas como las corta Samba (solo en
+    «\n»: U+2028, U+0085 o \x1c dentro de una estación o de una cuenta no parten nada). Si otro proceso smbd escribió
+    en el mismo log.%m entre un trozo de 4095 bytes y su « +>», su escritura queda pegada detrás del trozo: se separa
+    (el trozo, marcado como pendiente de su « +>», y lo pegado como su propia línea), y la cabecera que traía vuelve a
+    estar en la columna 0."""
+    out = []
+    for ln in textlines(raw):
+        while len(ln) > SMB_CHUNK and ln[:2] == b"  " and ln[SMB_CHUNK:] != _SMB_CONT.encode():
+            out.append(ln[:SMB_CHUNK].decode("utf-8", "replace") + _SMB_AWAIT)
+            ln = ln[SMB_CHUNK:]
+        out.append(ln.decode("utf-8", "replace"))
+    return out
+
+
 def smb_messages(lines: list[str]) -> list[str]:
     """A1 (revisión): de las líneas de un registro de Samba, los mensajes de autenticación que se pueden juzgar. Cada uno
-    tiene que venir justo detrás de la cabecera de auth_log.c (columna 0), y sus trozos (« +>» al final y dos espacios
-    al principio del siguiente) se unen antes de juzgar: un cliente que manda una cuenta de 4 KB con una línea «Auth:»
-    dentro ya no deja esa línea suelta en el último trozo, y una estación de 5 KB ya no parte la línea de verdad. Lo que
-    escribe otra parte de Samba (la cuenta del cliente sin escapar en un DEBUG de auth.c, con saltos de línea) no viene
-    de esa cabecera: no se cuenta."""
-    out, i, n = [], 0, len(lines)
-    while i < n:
-        if not smb_head(lines[i]) or i + 1 >= n or not lines[i + 1].startswith("  "):
-            i += 1
+    tiene que venir justo detrás de la cabecera de auth_log.c (columna 0): Samba escribe la cabecera y la primera línea
+    de cada mensaje de una vez (writev), así que nada de otro proceso cabe entre ellas. Sus trozos (« +>» al final, y
+    dos espacios al principio del siguiente) se unen antes de juzgar: un cliente que manda una cuenta de 4 KB con una
+    línea «Auth:» dentro ya no deja esa línea suelta en el último trozo, y una estación de 5 KB ya no parte la línea de
+    verdad. Lo que escribe otra parte de Samba (la cuenta del cliente sin escapar en un DEBUG de auth.c, con saltos de
+    línea) no viene de esa cabecera: no se cuenta.
+    N7: entre un trozo y su continuación cabe la escritura de otro proceso smbd con el mismo log.%m (otra cabecera con
+    su primera línea, o un « +>» que llega después): el trozo espera su continuación mientras tanto. Un mensaje unido de
+    trozos solo lo provoca un campo enorme del cliente: authsvc lo trata aparte (SMB_JOINED)."""
+    out: list[str] = []
+    head: str | None = None          # «auth» / «other»: la línea anterior fue una cabecera
+    pend: list | None = None         # [texto, «cont»|«mark», líneas que lleva esperando]
+    for line in lines:
+        if pend is not None:
+            pend[2] += 1
+            if pend[2] > SMB_PENDING_LINES:
+                pend = None
+        if _SMB_HEAD_RE.match(line):
+            head = "auth" if smb_head(line) else "other"
             continue
-        j, msg = i + 1, lines[i + 1]
-        while msg.endswith(_SMB_CONT) and j + 1 < n and lines[j + 1].startswith("  "):
-            j += 1
-            msg = msg[:-len(_SMB_CONT)] + lines[j][2:]
-        if not msg.endswith(_SMB_CONT):   # un mensaje sin su último trozo no se juzga a medias
-            out.append(msg)
-        i = j + 1
+        if line == _SMB_CONT or line == _SMB_CONT.strip():
+            if pend is not None and pend[1] == "mark":
+                pend[1] = "cont"
+            head = None
+            continue
+        if not line.startswith("  "):
+            head = None
+            continue
+        if head is not None:
+            first, head = head == "auth", None
+            if not first:
+                continue
+            text = line
+        elif pend is not None and pend[1] == "cont":
+            text, pend = pend[0] + line[2:], None
+        else:
+            continue
+        if text.endswith(_SMB_CONT):
+            pend = [text[:-len(_SMB_CONT)], "cont", 0]
+        elif text.endswith(_SMB_AWAIT):
+            pend = [text[:-1], "mark", 0]
+        else:
+            out.append(text)
     return out
 
 
@@ -485,7 +533,8 @@ CT_CACHE_S = 5.0
 
 
 def _smb_peers() -> set[tuple[str, int]]:
-    """(ip, puerto) de las conexiones a Samba (139/445) que conntrack vio completas (ASSURED), una vez por barrido."""
+    """(ip, puerto) de las conexiones a Samba (sus puertos: N10) que conntrack vio completas (ASSURED), una vez por
+    barrido."""
     now = time.monotonic()
     if _ct_mem["peers"] is not None and now - _ct_mem["at"] < CT_CACHE_S:
         return _ct_mem["peers"]
@@ -494,8 +543,10 @@ def _smb_peers() -> set[tuple[str, int]]:
         flows = ctdump.flows()
     except Exception:  # noqa: BLE001 - sin conntrack, nada confirmado
         flows = []
+    from arx.modules import smbwatch
+    ports = set(smbwatch.ports())
     peers = {(str(f.get("src") or "").removeprefix("::ffff:"), int(f.get("sport") or 0)) for f in flows
-             if f.get("proto") == "tcp" and f.get("dport") in (139, 445) and f.get("assured")}
+             if f.get("proto") == "tcp" and f.get("dport") in ports and f.get("assured")}
     _ct_mem.update(at=now, peers=peers)
     return peers
 
@@ -562,7 +613,7 @@ def _parse_ok(service: str, line: str) -> tuple[str, str] | None:
 
 def _read_small(path: str, limit: int = 1 << 20) -> str:
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
             return f.read(limit)
     except OSError:
         return ""
@@ -593,7 +644,7 @@ def web_users(configs=WEB_CONFIGS) -> set[str] | None:
     for p in files:
         text = _read_small(p)
         if text:
-            users = (users or set()) | {ln.split(":", 1)[0] for ln in text.splitlines()
+            users = (users or set()) | {ln.split(":", 1)[0] for ln in textlines(text)
                                         if ":" in ln and not ln.lstrip().startswith("#")}
     _web_users_mem.update(sig=sig, users=users)
     return users
@@ -637,7 +688,10 @@ def _internal(ip: str, own: set[str]) -> bool:
         a = ipaddress.ip_address(ip.removeprefix("::ffff:"))
     except ValueError:
         return True  # lo que no es una IP no se bloquea
-    return a.is_loopback or sensors._private(str(a))
+    if a.is_loopback or sensors._private(str(a)):
+        return True
+    from arx.modules import smbwatch   # N3: el /64 de las IPv6 del servidor es su red, como una privada
+    return a.version == 6 and any(a in n for n in smbwatch.own_nets(own))
 
 
 def scan(now: float | None = None, sources: dict | None = None, learning: bool | None = None,
@@ -713,6 +767,10 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
                 if sev_ is None:
                     continue
                 what, ip, user, port = sev_
+                if what == "ok" and len(line.encode("utf-8", "replace")) >= SMB_JOINED:
+                    # N7: un mensaje unido de trozos solo lo provoca un campo enorme del cliente: como acceso no cuenta
+                    # (ni exime ni enseña un sitio); como fallo, como cualquier otro (bloquea si el núcleo lo confirma)
+                    continue
                 ok = (ip, user) if what == "ok" else None
                 got = (ip, user) if what == "fail" else None
             else:
@@ -734,9 +792,13 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
                     own = recon.local_ips()
                 if _internal(ip, own):
                     continue
+                # N1: PostgreSQL y Samba: lo que se aprende (el sitio desde el que entra una cuenta) y lo que exime a
+                # una IP de smbwatch lo confirma el núcleo (esa IP y ese puerto, en una conexión que se completó); lo
+                # que no confirma solo avisa
+                confirmed = service not in ("pg", "smb") or _peer_seen(service, ip, port)
                 f, origins_changed = _success(service, ip, user, origins, win, now, learning, known,
-                                              origins_changed)
-                if service == "smb" and (f is None or f.get("kind") != "credential_guessed"):
+                                              origins_changed, learn=confirmed)
+                if service == "smb" and confirmed and (f is None or f.get("kind") != "credential_guessed"):
                     ok_ips = origins.setdefault("@smb_ok", {})   # smbwatch: una IP con sesión aceptada no es
                     if len(ok_ips) >= SMB_OK_MAX and ip not in ok_ips:   # una fuerza bruta por sus conexiones
                         ok_ips.pop(min(ok_ips, key=ok_ips.get))
@@ -749,7 +811,7 @@ def scan(now: float | None = None, sources: dict | None = None, learning: bool |
                     origins_changed = origins_changed or f"http|{user}" not in ev_
                     ev_[f"http|{user}"] = now
                 if f:
-                    if service in ("pg", "smb") and not _peer_seen(service, ip, port):
+                    if not confirmed:
                         f["target"]["unverified"] = True
                     fired.append(f)
                     touched = True
@@ -847,8 +909,9 @@ def _base_state() -> tuple[bool, set]:
 
 
 def _success(service: str, ip: str, user: str, origins: dict, win: dict, now: float, learning: bool, known: set,
-             changed: bool) -> tuple[dict | None, bool]:
-    """Un acceso con éxito. Devuelve (hallazgo o None, si cambió lo aprendido)."""
+             changed: bool, learn: bool = True) -> tuple[dict | None, bool]:
+    """Un acceso con éxito. Devuelve (hallazgo o None, si cambió lo aprendido). Sin `learn` (N1: el núcleo no confirmó
+    la conexión), un sitio nuevo se avisa pero no se aprende."""
     net = origin_net(ip)
     if net is None:
         return None, changed
@@ -867,6 +930,15 @@ def _success(service: str, ip: str, user: str, origins: dict, win: dict, now: fl
                 "fp_key": f"credential_guessed|{service}|{user}|{ip}"}, changed
     if net in seen or item in known:
         return None, changed
+    if not learn:
+        if learning:
+            return None, changed
+        return {"sev": "med", "kind": "service_login_new", "set": "service_logins", "item": item,
+                "detail": tr("{user} logged into {service} from a new place: {ip} ({net})", user=user,
+                             service=service.upper(), ip=ip, net=net),
+                "why": tr("this account never logged into this service from that network before"),
+                "target": {"ip": ip, "user": user, "service": service, "origin": net},
+                "fp_key": f"service_login_new|{item}"}, changed
     if len(seen) >= ORIGINS_MAX:
         seen.pop(min(seen, key=seen.get))
     if len(origins) > ACCOUNTS_MAX:

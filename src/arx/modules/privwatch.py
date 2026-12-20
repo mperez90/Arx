@@ -42,6 +42,7 @@ import threading
 import time
 
 from arx.i18n import tr
+from arx.textio import textlines
 
 CN_IDX_PROC = 1
 PROC_EVENT_FORK = 0x00000001
@@ -336,7 +337,7 @@ def _read(path: str, limit: int = 4096) -> str:
 def _boot_ticks() -> int:
     """Ahora, en la unidad del campo 22 de /proc/<pid>/stat (ticks desde el arranque)."""
     try:
-        with open("/proc/uptime") as f:
+        with open("/proc/uptime", newline="\n") as f:
             up = float(f.read().split()[0])
     except (OSError, ValueError, IndexError):
         return 0
@@ -359,7 +360,7 @@ def _status(pid: int, proc: str | None = None) -> dict | None:
     if not text:
         return None
     out: dict = {}
-    for line in text.splitlines():
+    for line in textlines(text):
         key, _, value = line.partition(":")
         if key in ("Uid", "Gid"):
             try:
@@ -400,7 +401,7 @@ def _argv(pid: int, proc: str | None = None) -> list[str]:
 
 
 def _cgroup(pid: int, proc: str | None = None) -> str:
-    for line in _read(f"{proc or _state['proc']}/{pid}/cgroup").splitlines():
+    for line in textlines(_read(f"{proc or _state['proc']}/{pid}/cgroup")):
         if line.startswith("0::"):
             return line[3:].strip().strip("/")
     return ""
@@ -541,7 +542,7 @@ def _local_system_fs(pid: int, path: str, proc: str) -> bool:
     un USB montado sin nosuid, no es «sin verificar»: se trata como antes."""
     text = _read(f"{proc}/{pid}/mountinfo", 1 << 20) or _read(f"{proc}/self/mountinfo", 1 << 20)
     best = None
-    for line in text.splitlines():
+    for line in textlines(text):
         pre, sep, post = line.partition(" - ")
         f, t = pre.split(), post.split()
         if len(f) < 5 or not sep or not t:

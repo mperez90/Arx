@@ -38,6 +38,7 @@ from pathlib import Path
 from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import vitals
+from arx.textio import textlines, textread
 
 DROPIN = "/etc/systemd/system/arx.service.d/50-arx-protect.conf"
 DROPIN_TEXT = ("# Arx self-protection (B4): `systemctl stop|restart arx` is refused. To lift it:  arx protect off\n"
@@ -310,7 +311,7 @@ def word_print(stored: dict | None) -> str | None:
 def _descendants(d: str) -> int | None:
     """Cuántos cgroups cuelgan de `d` (cgroup.stat); None si no se sabe (cgroup v1, un árbol de prueba)."""
     try:
-        with open(os.path.join(d, "cgroup.stat")) as f:
+        with open(os.path.join(d, "cgroup.stat"), newline="\n") as f:
             for line in f:
                 if line.startswith("nr_descendants "):
                     return int(line.split()[1])
@@ -328,7 +329,7 @@ def _cgroup_members(unit: str, root: str = CGROUP) -> list[int]:
     while stack:
         d = stack.pop()
         try:
-            with open(os.path.join(d, "cgroup.procs")) as f:
+            with open(os.path.join(d, "cgroup.procs"), newline="\n") as f:
                 out += [int(x) for x in f.read().split() if x.isdigit()]
         except OSError:
             pass
@@ -559,7 +560,7 @@ def _systemd_show(unit: str, props: tuple[str, ...]) -> dict:
     except (OSError, subprocess.TimeoutExpired):
         return {}
     out = {}
-    for line in (r.stdout or "").splitlines():
+    for line in textlines((r.stdout or "")):
         k, _, v = line.partition("=")
         if k in props:
             out[k] = v.strip()
@@ -782,7 +783,7 @@ def _children(pid: int) -> list[int]:
     supported = False
     for t in tids:
         try:
-            with open(f"/proc/{int(pid)}/task/{t}/children") as f:
+            with open(f"/proc/{int(pid)}/task/{t}/children", newline="\n") as f:
                 out += [int(x) for x in f.read().split() if x.isdigit()]
             supported = True
         except OSError:
@@ -811,7 +812,7 @@ def _lineage(main: int) -> list[int]:
 def _proc_cgroup(pid: int) -> str | None:
     """El cgroup (v2) de un proceso, p. ej. «/system.slice/arx.service»; None si no se sabe."""
     try:
-        with open(f"/proc/{int(pid)}/cgroup") as f:
+        with open(f"/proc/{int(pid)}/cgroup", newline="\n") as f:
             for line in f:
                 if line.startswith("0::"):
                     return line[3:].strip()
@@ -978,7 +979,7 @@ UNIT_EXEC_PROPS = ("ExecCondition", "ExecStartPre", "ExecStartPost", "ExecReload
 
 def _tgid(tid: int) -> int | None:
     try:
-        with open(f"/proc/{int(tid)}/status") as f:
+        with open(f"/proc/{int(tid)}/status", newline="\n") as f:
             for line in f:
                 if line.startswith("Tgid:"):
                     return int(line.split()[1])
@@ -1002,12 +1003,12 @@ def _cgroup_tree(unit: str, root: str = CGROUP) -> dict[str, list[int]]:
     while stack:
         d = stack.pop()
         try:
-            with open(os.path.join(d, "cgroup.procs")) as f:
+            with open(os.path.join(d, "cgroup.procs"), newline="\n") as f:
                 pids = [int(x) for x in f.read().split() if x.isdigit()]
         except OSError:
             pids = []
         try:
-            with open(os.path.join(d, "cgroup.threads")) as f:
+            with open(os.path.join(d, "cgroup.threads"), newline="\n") as f:
                 tids = [int(x) for x in f.read().split() if x.isdigit()]
         except OSError:
             tids = None
@@ -1099,7 +1100,7 @@ def _age(pid: int) -> float:
     """Segundos de vida de un proceso (los dos relojes cuentan desde el arranque, con la suspensión)."""
     st = _stat(pid)
     try:
-        with open("/proc/uptime") as f:
+        with open("/proc/uptime", newline="\n") as f:
             up = float(f.read().split()[0])
     except (OSError, ValueError, IndexError):
         return 0.0
@@ -1141,7 +1142,7 @@ def _own_limit(name: str) -> int | None:
     if cg is None:
         return None
     try:
-        with open(os.path.join("/sys/fs/cgroup", cg.lstrip("/"), name)) as f:
+        with open(os.path.join("/sys/fs/cgroup", cg.lstrip("/"), name), newline="\n") as f:
             raw = f.read().strip()
     except OSError:
         return None
@@ -1298,7 +1299,7 @@ def load_totp(path: Path | None = None, strict: bool = False, key: bytes | None 
     gate la abre al arrancar; sin ella, se abre aquí con el TPM)."""
     path = path or _totp_path()
     try:
-        raw = json.loads(path.read_text())
+        raw = json.loads(textread(path))
     except PermissionError:
         if strict:
             raise TotpUnreadable(str(path)) from None
@@ -2126,7 +2127,7 @@ class Keeper:
     def _shutdown_mark() -> float | None:
         """El apagado que seguía el gate anterior en este mismo arranque (o antes de un soft-reboot): su comienzo."""
         try:
-            with open(SHUTDOWN_MARK, encoding="utf-8") as f:
+            with open(SHUTDOWN_MARK, encoding="utf-8", newline="\n") as f:
                 return min(float(json.load(f).get("mono")), time.monotonic())
         except (OSError, ValueError, TypeError, AttributeError):
             return None
@@ -4347,7 +4348,7 @@ def _session_of(pid, pidfd: int | None = None) -> tuple[int, int] | None:
 
 def _comm(pid) -> str | None:
     try:
-        with open(f"/proc/{int(pid)}/comm") as f:
+        with open(f"/proc/{int(pid)}/comm", newline="\n") as f:
             return f.read().strip()[:32]
     except (OSError, TypeError, ValueError):
         return None
@@ -4488,7 +4489,7 @@ _jobs_seen: dict = {"at": float("-inf"), "jobs": None}
 def _parse_jobs(text: str) -> list[tuple[str, str]]:
     """Las columnas de `systemctl list-jobs --no-legend` («id unidad tipo estado»): [(unidad, tipo)]."""
     out = []
-    for line in text.splitlines():
+    for line in textlines(text):
         f = line.split()
         if len(f) >= 3 and f[0].isdigit():
             out.append((f[1], f[2]))
@@ -4597,7 +4598,7 @@ def _unit_procs(unit: str) -> bool:
     """¿Queda algún proceso en el cgroup de la unidad? (uno que negó su parada sigue ahí aunque systemd la dé por caída)"""
     for root in (CGROUP, f"{CGROUP_ROOT}/systemd/system.slice"):
         try:
-            with open(f"{root}/{unit}/cgroup.procs", encoding="ascii") as f:
+            with open(f"{root}/{unit}/cgroup.procs", encoding="ascii", newline="\n") as f:
                 if f.read(64).split():
                     return True
         except OSError:
@@ -4654,8 +4655,8 @@ def stop_pending(jobs: list[tuple[str, str]], unit: str) -> bool:
 def own_unit(path: str = "/proc/self/cgroup") -> str | None:
     """La unidad de systemd de este proceso: el final de su cgroup (v2, o la jerarquía name=systemd de v1), o None."""
     try:
-        with open(path, encoding="utf-8") as f:
-            lines = f.read().splitlines()
+        with open(path, encoding="utf-8", newline="\n") as f:
+            lines = textlines(f.read())
     except OSError:
         return None
     for prefix in ("0::", "1:name=systemd:"):
@@ -5837,7 +5838,7 @@ def _load_seen() -> dict | None:
 
 def _boot_id() -> str | None:
     try:
-        with open("/proc/sys/kernel/random/boot_id") as f:
+        with open("/proc/sys/kernel/random/boot_id", newline="\n") as f:
             return f.read().strip()[:40] or None
     except OSError:
         return None
@@ -6146,7 +6147,7 @@ def _gate_tampered(pid: int, proc: str = "/proc", preload: str = "/etc/ld.so.pre
     except OSError:
         return "ld.so.preload"
     try:
-        with open(f"{proc}/{int(pid)}/maps") as f:
+        with open(f"{proc}/{int(pid)}/maps", newline="\n") as f:
             for line in f:
                 parts = line.split(None, 5)
                 if len(parts) < 6 or "x" not in parts[1]:

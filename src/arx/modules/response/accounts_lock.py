@@ -16,6 +16,7 @@ from arx.i18n import tr
 from arx.modules import admins, procsig, selfnet, vitals
 from arx.redact import printable
 from arx.modules.response import _base, actuators, blocking, confinement, findings_store, identity, intents, nft, policy, tier1, tier2
+from arx.textio import textlines
 
 
 SHADOW_PATH = "/etc/shadow"
@@ -24,7 +25,7 @@ SHADOW_PATH = "/etc/shadow"
 def _shadow_entry(user: str) -> list[str] | None:
     """Campos de la cuenta en /etc/shadow. None si no se puede leer."""
     try:
-        with open(SHADOW_PATH, encoding="utf-8", errors="replace") as f:
+        with open(SHADOW_PATH, encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 fields = line.rstrip("\n").split(":")
                 if fields[0] == user and len(fields) >= 8:
@@ -78,7 +79,7 @@ def sweep_orphans() -> list[dict]:
             if not actuators._UNIT_NAME_RE.match(unit) or not _still_orphan("unit", unit):
                 continue
             with contextlib.suppress(OSError):
-                with open(path, encoding="utf-8", errors="replace") as fh:
+                with open(path, encoding="utf-8", errors="replace", newline="\n") as fh:
                     text = fh.read(65536)
                 m = re.search(r"add element inet arx (confined\d) '\{ \"([^\"]+)\" \}'", text)
                 if m:
@@ -118,7 +119,7 @@ def _sweep_ufw() -> list[dict]:
     except (OSError, subprocess.TimeoutExpired):
         return []
     specs = []
-    for line in listing.splitlines():
+    for line in textlines(listing):
         m = _UFW_ARX.match(line.strip())
         if not m:
             continue
@@ -172,7 +173,7 @@ def orphan_account_locks() -> list[dict]:
     reinició antes de que el registro, que esperaba en /run, llegara al disco. No se reconstruye (pudo cerrarla otro con
     el mismo comando): se avisa con cómo abrirla."""
     try:
-        with open(SHADOW_PATH, encoding="utf-8", errors="replace") as f:
+        with open(SHADOW_PATH, encoding="utf-8", errors="replace", newline="\n") as f:
             rows = [line.rstrip("\n").split(":") for line in f]
     except OSError:
         return []
@@ -481,7 +482,7 @@ def _account_processes(uid: int) -> list[dict]:
         pid = int(name)
         birth = procsig.birth_of(pid)  # lo primero: el nacimiento del proceso que se enumera, para señalar a ESE
         try:
-            with open(f"/proc/{name}/loginuid", encoding="ascii") as f:
+            with open(f"/proc/{name}/loginuid", encoding="ascii", newline="\n") as f:
                 loginuid = int(f.read().strip() or -1)
         except (OSError, ValueError):
             loginuid = -1

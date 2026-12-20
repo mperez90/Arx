@@ -31,6 +31,7 @@ import time
 from array import array
 
 from arx.modules import vitals
+from arx.textio import textlines
 
 NETLINK_SOCK_DIAG, SOCK_DIAG_BY_FAMILY = 4, 20
 NLM_F_REQUEST, NLM_F_DUMP = 0x1, 0x300
@@ -63,7 +64,7 @@ INET_DIAG_REQ_BYTECODE, INET_DIAG_BC_S_GE, INET_DIAG_BC_S_LE = 1, 2, 3
 
 def _ephemeral(path: str = "/proc/sys/net/ipv4/ip_local_port_range") -> tuple[int, int]:
     try:
-        with open(path, encoding="ascii") as f:
+        with open(path, encoding="ascii", newline="\n") as f:
             lo, hi = (int(x) for x in f.read().split()[:2])
         if 0 < lo <= hi < 65536:
             return lo, hi
@@ -173,7 +174,7 @@ def listen_ports_here() -> set[int]:
     out: set[int] = set()
     for name in ("tcp", "tcp6"):
         try:
-            with open(f"/proc/thread-self/net/{name}", encoding="ascii", errors="replace") as f:
+            with open(f"/proc/thread-self/net/{name}", encoding="ascii", errors="replace", newline="\n") as f:
                 next(f, None)
                 for line in f:
                     p = line.split()
@@ -342,9 +343,9 @@ def _open_path():
 
 def _boot() -> tuple[str, float | None]:
     try:
-        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii", newline="\n") as f:
             boot = f.read(64).strip()
-        with open("/proc/stat", encoding="ascii") as f:
+        with open("/proc/stat", encoding="ascii", newline="\n") as f:
             btime = next((float(ln.split()[1]) for ln in f if ln.startswith("btime ")), None)
         return boot, btime
     except (OSError, ValueError, IndexError):
@@ -545,8 +546,8 @@ def _who(f: dict, cgroup_path=None, image_of=None, proc: str = "/proc") -> tuple
     pid = _owner_pid(f.get("inode"), proc) if f.get("inode") and path is None else None
     if pid and path is None:
         try:
-            with open(f"{proc}/{pid}/cgroup", encoding="utf-8", errors="replace") as fh:
-                path = fh.read(4096).splitlines()[-1].split("::", 1)[-1].strip("/")
+            with open(f"{proc}/{pid}/cgroup", encoding="utf-8", errors="replace", newline="\n") as fh:
+                path = textlines(fh.read(4096))[-1].split("::", 1)[-1].strip("/")
         except (OSError, IndexError):
             path = None
     try:
@@ -555,8 +556,8 @@ def _who(f: dict, cgroup_path=None, image_of=None, proc: str = "/proc") -> tuple
         user = str(f["uid"])
     if path is None and f.get("ns_pid"):   # el dueño no se encontró: el cgroup del proceso del contenedor
         try:
-            with open(f"{proc}/{int(f['ns_pid'])}/cgroup", encoding="utf-8", errors="replace") as fh:
-                path = fh.read(4096).splitlines()[-1].split("::", 1)[-1].strip("/")
+            with open(f"{proc}/{int(f['ns_pid'])}/cgroup", encoding="utf-8", errors="replace", newline="\n") as fh:
+                path = textlines(fh.read(4096))[-1].split("::", 1)[-1].strip("/")
         except (OSError, IndexError, ValueError):
             path = None
     who, label = imds.principal({"uid": f["uid"], "via": "host"}, path, image_of)
@@ -1030,8 +1031,8 @@ def _packaged_strict(path: str) -> bool:
 def _unit_name(pid: int, proc: str = "/proc") -> str | None:
     """La unidad de systemd (un servicio del sistema) del proceso, o None."""
     try:
-        with open(f"{proc}/{pid}/cgroup", encoding="utf-8", errors="replace") as fh:
-            line = next((ln for ln in fh.read(4096).splitlines() if ln.startswith("0::")), "")
+        with open(f"{proc}/{pid}/cgroup", encoding="utf-8", errors="replace", newline="\n") as fh:
+            line = next((ln for ln in textlines(fh.read(4096)) if ln.startswith("0::")), "")
     except OSError:
         return None
     m = re.search(r"(?:^|/)system\.slice/(?:[^/]+\.slice/)?([A-Za-z0-9@_.:\\-]{1,200}\.service)(?:/|$)", line[3:])

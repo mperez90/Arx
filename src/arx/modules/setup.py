@@ -80,7 +80,7 @@ def load_answers(path: str, key_stdin: bool = False, word_stdin: bool = False) -
     import stat
     try:
         st = os.stat(path)
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8", newline="\n") as f:
             data = json.load(f)
     except (OSError, ValueError) as e:
         raise SystemExit(tr("Cannot read the answers file {path}: {e}", path=path, e=e))

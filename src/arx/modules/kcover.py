@@ -37,6 +37,7 @@ import time
 
 from arx import config
 from arx.i18n import tr
+from arx.textio import textlines
 
 AUDIT_PROCMEM, AUDIT_USERNS = "arx_procmem", "arx_userns"
 CLONE_NEWUSER = 0x10000000
@@ -447,7 +448,7 @@ _SCRIPT_INTERPRETERS = re.compile(r"^(?:perl[\d.]*|python[\d.]*)$")
 
 def _cgroup_text(pid: int) -> str:
     try:
-        with open(f"/proc/{int(pid)}/cgroup", encoding="utf-8", errors="replace") as fh:
+        with open(f"/proc/{int(pid)}/cgroup", encoding="utf-8", errors="replace", newline="\n") as fh:
             return fh.read(4096)
     except (OSError, ValueError):
         return ""
@@ -569,7 +570,7 @@ def rule_present(rule: list[str], current: str) -> bool:
     key = rule[-1]
     arch = next(v for k, v in zip(rule, rule[1:]) if k == "-F" and v.startswith("arch="))
     sc = rule[rule.index("-S") + 1]
-    return any(f"-S {sc} " in f"{line} " and f"key={key}" in line and arch in line for line in current.splitlines())
+    return any(f"-S {sc} " in f"{line} " and f"key={key}" in line and arch in line for line in textlines(current))
 
 
 def audit_events(admins, events=None, proc: str = "/proc") -> list[dict]:
@@ -637,7 +638,7 @@ def _audit_actor(pid: int | None, exe: str | None, at: float | None, proc: str =
     if at is None:
         return pid
     try:
-        btime = next(int(line.split()[1]) for line in _read(f"{proc}/stat", 1 << 16).splitlines()
+        btime = next(int(line.split()[1]) for line in textlines(_read(f"{proc}/stat", 1 << 16))
                      if line.startswith("btime "))
         ticks = int(_read(f"{proc}/{pid}/stat", 4096).rsplit(")", 1)[1].split()[19])
     except (StopIteration, ValueError, IndexError):
@@ -883,7 +884,7 @@ def hidden_mounts(mountinfo: str | None = None) -> list[dict]:
     learned = d.get("hidepid")
     first = learned is None
     now_hide: dict[str, str] = {}
-    for line in text.splitlines():
+    for line in textlines(text):
         pre, sep, post = line.partition(" - ")
         f = pre.split()
         if len(f) < 5 or not sep:
@@ -1344,7 +1345,7 @@ def agent_scan(unix: str | None = None) -> None:
     from arx.modules import kguard
     text = unix if unix is not None else (_read("/proc/net/unix", 1 << 21))
     fwd = any(re.match(r"^/tmp/ssh-[A-Za-z0-9_.-]+/agent\.\d+$", ln.split()[7])
-              for ln in text.splitlines()[1:] if len(ln.split()) > 7 and kguard.AGENT_RE.match(ln.split()[7]))
+              for ln in textlines(text)[1:] if len(ln.split()) > 7 and kguard.AGENT_RE.match(ln.split()[7]))
     if fwd:
         d = _load()
         a = d.setdefault("agent", {})

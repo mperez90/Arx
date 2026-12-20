@@ -39,6 +39,7 @@ import threading
 import time
 
 from arx import runcmd
+from arx.textio import textlines
 
 ADMIN_GROUPS = ("sudo", "wheel", "admin")
 PAM_SU = ("/etc/pam.d/su", "/etc/pam.d/su-l")
@@ -89,8 +90,8 @@ def pam_wheel_groups(paths=None) -> set[str]:
     out: set[str] = set()
     for p in PAM_SU if paths is None else paths:
         try:
-            with open(p, encoding="utf-8", errors="replace") as f:
-                lines = f.read(65536).splitlines()
+            with open(p, encoding="utf-8", errors="replace", newline="\n") as f:
+                lines = textlines(f.read(65536))
         except OSError:
             continue
         for line in lines:
@@ -340,8 +341,8 @@ def _doas_rules(paths=None) -> list[tuple[str, str, bool]]:
     out: list[tuple[str, str, bool]] = []
     for p in DOAS_CONF if paths is None else paths:
         try:
-            with open(p, encoding="utf-8", errors="replace") as f:
-                lines = f.read(65536).splitlines()
+            with open(p, encoding="utf-8", errors="replace", newline="\n") as f:
+                lines = textlines(f.read(65536))
         except OSError:
             continue
         for line in lines:
@@ -443,7 +444,7 @@ def _sudo_defaults(output: str) -> tuple[bool, bool, dict, frozenset]:
     per: dict = {}
     keep: set[str] = set()
     head = output.split("may run the following commands", 1)[0]
-    for line in head.splitlines():
+    for line in textlines(head):
         line = line.strip()
         for m in re.finditer(r"env_keep\s*\+?=\s*(\"[^\"]*\"|[^,]+)", line):
             keep |= set(m.group(1).strip('"').split())
@@ -463,7 +464,7 @@ def _sudo_root(output: str) -> bool:
     comandos que siguen en la misma lista hasta que otra las cambia, como en sudoers. `(ALL, !root)` no es root."""
     body = output.split("may run the following commands", 1)[-1] if "may run the following" in output else ""
     g_noexec, g_env, per, keep = _sudo_defaults(output)
-    for line in body.splitlines()[1:]:
+    for line in textlines(body)[1:]:
         m = re.match(r"\s*\(([^)]*)\)\s*(.*)$", line)
         if not m:
             continue

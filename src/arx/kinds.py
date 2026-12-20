@@ -369,7 +369,7 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "cobred_window_closed", "config_changed", "confinement_lifted", "confinement_restored",
     "console_action_refused", "console_actions", "containment_extended", "crowdsec_off", "crowdsec_on",
     "decided_alone", "detector_failed", "detector_recovered", "disk_full", "disk_low", "disk_recovered",
-    "state_write_failed",
+    "state_write_failed", "self_rpm_sealed",
     "evidence_hash_only", "evidence_moved", "evidence_neutralized", "evidence_not_neutralized",
     "evidence_overmount_lost", "export_added", "export_gap", "export_removed", "gate_reseal_prepared",
     "guard_restart_hung", "hold_area_stop_slow", "hold_ended", "hold_ended_origin_gone", "hold_ended_orphan",

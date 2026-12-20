@@ -19,6 +19,7 @@ import struct
 
 from arx.i18n import tr
 from arx.modules import rpmdb
+from arx.textio import textlines
 
 REPO_DIRS = ("/etc/yum.repos.d",)
 DNF_CONF = ("/etc/dnf/dnf.conf", "/etc/yum.conf")
@@ -32,7 +33,7 @@ def _dearmor(text: str) -> bytes | None:
         return None
     body = m.group(1).strip().split("\n\n", 1)
     data = body[1] if len(body) == 2 else body[0]
-    lines = [ln.strip() for ln in data.splitlines() if ln.strip() and not ln.startswith("=")]
+    lines = [ln.strip() for ln in textlines(data) if ln.strip() and not ln.startswith("=")]
     try:
         return base64.b64decode("".join(lines), validate=False)
     except (ValueError, TypeError):
@@ -99,7 +100,7 @@ def _releasever() -> str | None:
     if v:
         return v
     try:
-        with open(OS_RELEASE, encoding="utf-8", errors="replace") as f:
+        with open(OS_RELEASE, encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 k, _, val = line.strip().partition("=")
                 if k == "VERSION_ID" and val:
@@ -123,8 +124,8 @@ def dnf_vars() -> dict[str, str]:
             if not re.fullmatch(r"[A-Za-z0-9_]{1,64}", name):
                 continue
             try:
-                with open(path, encoding="utf-8", errors="replace") as f:
-                    value = f.read(256).strip().splitlines()[0] if os.path.isfile(path) else ""
+                with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+                    value = textlines(f.read(256).strip())[0] if os.path.isfile(path) else ""
             except (OSError, IndexError):
                 continue
             if value and re.fullmatch(r"[A-Za-z0-9._+-]{1,64}", value):
@@ -174,7 +175,7 @@ def repo_keys() -> dict[str, list[str]]:
                     continue
                 for kf in _key_files(cp.get(section, "gpgkey", fallback=""), variables):
                     try:
-                        with open(kf, encoding="ascii", errors="replace") as f:
+                        with open(kf, encoding="ascii", errors="replace", newline="\n") as f:
                             text = f.read(KEY_MAX)
                     except OSError:
                         continue
@@ -423,6 +424,66 @@ def self_header(h) -> str | None:
                            for a in parsed[0]["artifacts"].values()) else None
 
 
+# N8 (revisión): una candidata (una versión que su mantenedor no publicó) no tiene firma con la que comprobar su cabecera.
+# Como el `.md5sums` de un .deb, se sella al primer uso: el resumen de su región firmada, en el estado de Arx y anotado en
+# el registro encadenado (manda lo anotado). Sus ficheros se comparan con los digests de esa cabecera; una cabecera de la
+# misma versión que ya no es la sellada es una cabecera reescrita.
+SELF_SEAL = "self-rpm.json"
+SEAL_KIND = "self_rpm_sealed"
+_seal_mem: dict = {}
+
+
+def _logged_seal(version: str) -> str | None:
+    """El primer sello anotado de esa versión en el registro encadenado, o None."""
+    from arx.modules import logchain, response
+    if version in _seal_mem:
+        return _seal_mem[version]
+    try:
+        recs = logchain.records(response._incidents_path(), (SEAL_KIND,), 32 * 1024 * 1024)
+    except Exception:  # noqa: BLE001 - sin registro legible: la copia del estado
+        return None
+    got = next((str(r.get("sha256")) for r in recs if r.get("version") == version and r.get("sha256")), None)
+    if got is not None:
+        _seal_mem[version] = got
+    return got
+
+
+def self_seal(h) -> str | None:
+    """«same» (la cabecera instalada de Arx es la que se selló la primera vez que se vio esa versión), «sealed» (se
+    sella ahora) o «changed» (otra cabecera para la misma versión, o una copia del sello que no es la anotada); None si
+    la cabecera no se puede leer."""
+    import time
+
+    from arx import config
+    from arx.i18n import tr
+    try:
+        region, version = h.signed_region(), h.str("VERSION")
+    except (AttributeError, rpmdb.HeaderError):
+        return None
+    if region is None or not version:
+        return None
+    digest = hashlib.sha256(region).hexdigest()
+    path = config.state_dir() / SELF_SEAL
+    st = config.read_json(path, {}) or {}
+    copy = st.get("sha256") if st.get("version") == version else None
+    logged = _logged_seal(version)
+    if logged is not None and copy is not None and logged != copy:
+        return "changed"
+    anchor = logged or copy
+    if anchor is None:
+        try:
+            config.write_json(path, {"version": version, "sha256": digest, "at": int(time.time())})
+            from arx.modules import response
+            response.record({"kind": SEAL_KIND, "version": version, "sha256": digest,
+                             "detail": tr("Arx sealed the rpm header of its build {ver}: its files are compared with "
+                                          "it from now on", ver=version)})
+            _seal_mem[version] = digest
+        except Exception:  # noqa: BLE001 - sin poder sellar: no hay contra qué comparar todavía
+            return None
+        return "sealed"
+    return "same" if anchor == digest else "changed"
+
+
 def verify_package(pkg: str, root: str = "") -> tuple[list[str], list[str]] | None:
     """(cambiados, que faltan) de todas sus versiones instaladas; None si no se puede saber."""
     return verify_package_why(pkg, root)[0]
@@ -431,8 +492,9 @@ def verify_package(pkg: str, root: str = "") -> tuple[list[str], list[str]] | No
 def verify_package_why(pkg: str, root: str = "") -> tuple[tuple[list[str], list[str]] | None, str | None]:
     """(lo de `verify_package`, por qué no se pudo probar): «unverified» si hay cabecera pero su firma no se comprobó
     (sus digests los escribe root: `rpm -V` leería esos mismos); «unreadable» si la base no se pudo leer. El de Arx,
-    también con la declaración de su mantenedor (H12); «self_unsigned» si Pages dice que su versión no la tiene (una
-    candidata): sus ficheros no se pueden comprobar contra nada firmado."""
+    también con la declaración de su mantenedor (H12); «self_unsigned» si su versión no está publicada (una candidata):
+    sus ficheros se comparan con la cabecera que Arx selló la primera vez (N8); «self_header_changed» si esa cabecera
+    ya no es la sellada."""
     try:
         db = rpmdb.db()
         headers = db.headers_of(pkg.partition(":")[0]) if db else []
@@ -445,9 +507,14 @@ def verify_package_why(pkg: str, root: str = "") -> tuple[tuple[list[str], list[
     if unsure:
         mine = [self_header(h) for h in unsure] if pkg.partition(":")[0] == SELF_PKG else [None]
         if "unsigned" in mine and all(m in ("signed", "unsigned") for m in mine):
-            # A3 (revisión): una cabecera sin firma verificada no dice si los ficheros están intactos (root la reescribe)
-            return None, "self_unsigned"
-        if not all(m == "signed" for m in mine):
+            # A3 y N8 (revisión): una candidata: sus ficheros, contra la cabecera que Arx selló al verla por primera vez
+            seals = [self_seal(h) for h, m in zip(unsure, mine) if m == "unsigned"]
+            if any(x == "changed" for x in seals):
+                return None, "self_header_changed"
+            if any(x is None for x in seals):
+                return None, "unverified"
+            cause = "self_unsigned"
+        elif not all(m == "signed" for m in mine):
             return None, "unverified"
     changed, missing = [], []
 

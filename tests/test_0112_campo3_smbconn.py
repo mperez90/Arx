@@ -1,8 +1,8 @@
 """0.1.2 · campo rc3 (H4, segunda parte): la fuerza bruta contra Samba cuando Samba no escribe nada.
 
 Samba 4.2x (Debian 13) con su configuración de serie no escribe los inicios de sesión fallidos. smbwatch la ve por sus
-conexiones: un medidor por IP en el núcleo (nftables) marca a quien abre muchas conexiones nuevas a 139/445, y conntrack
-prueba que se completaron (ASSURED: un SYN falsificado no llega) y se cerraron. Sin un inicio de sesión aceptado desde
+conexiones: un medidor por IP en el núcleo (nftables) marca a quien completa muchas conexiones a los puertos de Samba
+(ASSURED, una vez cada una: un SYN falsificado no llega), y conntrack dice cuáles se cerraron. Sin un inicio de sesión aceptado desde
 esa IP, es fuerza bruta. Y la propuesta para que Samba diga qué cuentas se probaron.
 Corre con:  python -m unittest discover -s tests
 """
@@ -33,26 +33,60 @@ def flow(src=ATTACKER, sport=40000, state="TIME_WAIT", assured=True, dport=445, 
 
 
 class Rules(unittest.TestCase):
-    def test_the_meter_goes_in_its_own_chain_with_bounded_sets(self):
+    def setUp(self):
+        p = mock.patch.object(smbwatch, "ports", lambda: (139, 445))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_the_meter_counts_each_complete_connection_once_in_its_own_chain(self):
+        """N2: el medidor cuenta conexiones completas (ct status assured), una vez cada una (su ct id en smbc_seen): un
+        SYN falsificado no llega a contarse, ni llena nada."""
         cmds = smbwatch.ensure_cmds("table inet arx {\n\tchain input {\n\t}\n}\n")
         text = [" ".join(c) for c in cmds]
-        self.assertTrue(any("set inet arx smb_hot4 { type ipv4_addr; size 4096; flags dynamic,timeout; timeout 10m;"
+        self.assertTrue(any("set inet arx smbc_hot4 { type ipv4_addr; size 4096; flags dynamic,timeout; timeout 2m;"
                             in t for t in text))
-        self.assertTrue(any("smb_new6 { type ipv6_addr; size 16384;" in t for t in text))
+        self.assertTrue(any("smbc_new6 { type ipv6_addr; size 16384;" in t for t in text))
+        self.assertTrue(any("smbc_seen { typeof ct id; size 65536; flags dynamic,timeout; timeout 15m;" in t
+                            for t in text))
         self.assertIn("nft add rule inet arx input jump smb_in", text)
-        rule4 = next(t for t in text if "@smb_hot4" in t)
-        for part in ("tcp dport { 139, 445 } ct state new", "ip saddr != { 10.0.0.0/8, 127.0.0.0/8",
-                     "limit rate over 10/minute burst 20 packets", f'comment "{smbwatch.marker()}"'):
+        rules = [t for t in text if t.startswith("nft add rule inet arx smb_in")]
+        self.assertIn("nft add rule inet arx smb_in tcp dport != { 139, 445 } return", rules)
+        self.assertIn("nft add rule inet arx smb_in ct status assured ct id @smbc_seen return", rules)
+        self.assertTrue(any("ip saddr { 10.0.0.0/8, 127.0.0.0/8" in r and r.endswith("return") for r in rules))
+        rule4 = next(t for t in rules if "@smbc_hot4" in t)
+        for part in ("meta nfproto ipv4 ct status assured add @smbc_seen { ct id }",
+                     "update @smbc_new4 { ip saddr limit rate over 10/minute burst 20 packets }",
+                     f'comment "{smbwatch.marker()}"'):
             self.assertIn(part, rule4)
-        self.assertNotIn("drop", rule4)                       # el núcleo solo marca: bloquear lo decide la prueba
+        self.assertFalse(any("ct state new" in r for r in rules))   # ya no cuenta SYN
+        self.assertFalse(any("drop" in r for r in rules))           # el núcleo solo marca: bloquear lo decide el guardián
 
     def test_nothing_to_do_when_it_is_already_there(self):
-        listing = ("table inet arx {\n\tset smb_hot4 {\n\t}\n\tchain input {\n\t\tjump smb_in\n\t}\n"
+        listing = ("table inet arx {\n\tset smbc_seen {\n\t}\n\tset smbc_new4 {\n\t}\n\tset smbc_new6 {\n\t}\n"
+                   "\tset smbc_hot4 {\n\t}\n\tset smbc_hot6 {\n\t}\n\tchain input {\n\t\tjump smb_in\n\t}\n"
                    f'\tchain smb_in {{\n\t\tcomment "{smbwatch.marker()}"\n\t}}\n}}\n')
         self.assertEqual(smbwatch.ensure_cmds(listing), [])
 
+    def test_the_sets_of_the_candidate_that_counted_syns_go_away(self):
+        listing = ("table inet arx {\n\tset smb_new4 {\n\t}\n\tset smb_hot4 {\n\t}\n\tchain input {\n\t\tjump smb_in\n"
+                   '\t}\n\tchain smb_in {\n\t\tcomment "arx-smb:10/minute:20:10"\n\t}\n}\n')
+        text = [" ".join(c) for c in smbwatch.ensure_cmds(listing)]
+        self.assertEqual(text[0], "nft flush chain inet arx smb_in")
+        self.assertIn("nft delete set inet arx smb_new4", text)
+        self.assertIn("nft delete set inet arx smb_hot4", text)
+        self.assertLess(text.index("nft delete set inet arx smb_hot4"),
+                        next(i for i, t in enumerate(text) if "add set inet arx smbc_hot4" in t))
+
+    def test_other_samba_ports_are_measured_too(self):
+        """N10: smb ports de smb.conf y lo que escucha smbd."""
+        self.assertEqual(smbwatch.conf_ports("[global]\n   smb ports = 4455, 445\n[x]\n   smb ports = 1\n"),
+                         [4455, 445])
+        with mock.patch.object(smbwatch, "ports", lambda: (139, 445, 4455)):
+            rules = [" ".join(c) for c in smbwatch.ensure_cmds("table inet arx {\n\tchain input {\n\t}\n}\n")]
+        self.assertIn("nft add rule inet arx smb_in tcp dport != { 139, 445, 4455 } return", rules)
+
     def test_hot_ips_are_read_from_the_kernel_sets(self):
-        sets = {"smb_hot4": [{"key": bytes([198, 51, 100, 77])}], "smb_hot6": smbwatch_absent()}
+        sets = {"smbc_hot4": [{"key": bytes([198, 51, 100, 77])}], "smbc_hot6": smbwatch_absent()}
         self.assertEqual(smbwatch.hot(lambda name: sets.get(name, [])), [ATTACKER])
 
 
@@ -61,12 +95,20 @@ def smbwatch_absent():
     return getattr(nftnl, "ABSENT", None)
 
 
+def reset():
+    smbwatch._seen.clear()
+    smbwatch._obs.clear()
+    smbwatch._client.clear()
+    smbwatch._state.update(fill_at=-1e9, full_until=0.0, told=-1e9, ports=None, ports_at=-1e9)
+
+
 class Verification(unittest.TestCase):
     def setUp(self):
-        smbwatch._seen.clear()
-        self.addCleanup(smbwatch._seen.clear)
+        reset()
+        self.addCleanup(reset)
         for obj, name, value in ((smbwatch, "served", lambda: True), (response, "_is_linux_root", lambda: True),
-                                 (response, "_nft_available", lambda: True)):
+                                 (response, "_nft_available", lambda: True), (smbwatch, "ports", lambda: (139, 445)),
+                                 (smbwatch, "fill", lambda read=None: {})):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -138,7 +180,8 @@ class AcceptedSessionsFromTheLogs(unittest.TestCase):
                 f"  Auth: [SMB2,(null)] user [W]\\[ana] at [Thu, 17 Dec 2026 03:59:09.5 CET] with [NTLMv2] status "
                 f"[NT_STATUS_OK] workstation [PC] remote host [ipv4:{OFFICE}:1] became [S]\\[ana] [S-1-5-21-1]. "
                 f"local host [ipv4:{HOST}:445]")
-        with mock.patch.object(recon, "local_ips", lambda: {HOST}):
+        with mock.patch.object(recon, "local_ips", lambda: {HOST}), \
+                mock.patch.object(authsvc, "_peer_seen", lambda service, ip, port: True):   # N1: el núcleo la vio
             authsvc.scan(now=1000.0, sources=src, learning=True, known=set())
             with open(log, "a") as f:
                 f.write(line + "\n")

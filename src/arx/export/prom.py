@@ -202,7 +202,7 @@ def _cpu():
 
 
 def _rss():
-    with open("/proc/self/statm") as f:
+    with open("/proc/self/statm", newline="\n") as f:
         pages = int(f.read().split()[1])
     return pages * os.sysconf("SC_PAGE_SIZE")
 
