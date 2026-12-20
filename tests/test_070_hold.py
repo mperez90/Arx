@@ -17,8 +17,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from arx.i18n import tr  # noqa: E402
 from arx.modules import execwatch, response  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
+@_fakeproc.isolated
 class Hold(unittest.TestCase):
     def setUp(self):
         self.d = tempfile.mkdtemp()
@@ -92,6 +94,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
+@_fakeproc.isolated
 class Rehold(Hold):
     """Lo que ya se escapó (con una versión anterior, o antes de esta regla) y sigue ahí con señales claras se vuelve a
     suspender y queda retenido; si lo soltaste tú (arx undo), no."""

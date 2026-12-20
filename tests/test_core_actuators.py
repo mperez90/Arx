@@ -13,8 +13,10 @@ from datetime import datetime, timedelta, timezone  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from _core_fixture import _isolate, host_network, legacy_signals, setUpModule, strict, system_binaries, tearDownModule  # noqa: E402,F401
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
+@_fakeproc.isolated
 @legacy_signals
 class SuspendActuatorTests(unittest.TestCase):
     """F5 — suspensión real de procesos (SIGSTOP) con reversión automática (SIGCONT)."""
@@ -510,6 +512,7 @@ class TarpitActuatorTests(unittest.TestCase):
         self.assertIsNone(self.r._revert_argv({"tool": "nft_tarpit", "ip": "no-es-ip"}))
 
 
+@_fakeproc.isolated
 @legacy_signals
 class RevShellActuatorTests(unittest.TestCase):
     """L6 — bloqueo del canal C2 en nftables + suspensión del proceso dueño (reversibles)."""
@@ -1170,6 +1173,7 @@ class NftOwnTableTests(unittest.TestCase):
         self.assertNotIn("@block_ipv4", self.r._nft_chain(self.LISTING, "forward"))
 
 
+@_fakeproc.isolated
 @legacy_signals
 class ConfinementTests(unittest.TestCase):
     """Decisión E. Los comandos exactos aquí; el efecto, medido en un kernel real (lab Lima)."""

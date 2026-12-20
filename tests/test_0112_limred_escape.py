@@ -17,6 +17,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "src"))
 
 from arx.modules import born, ctrescape  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 HOST_PID, HOST_MNT = "pid:[4026531836]", "mnt:[4026531840]"
 
@@ -63,6 +64,7 @@ BOX = "0123456789abcdef" * 4
 CTR_CG = f"0::/system.slice/docker-{BOX}.scope"
 
 
+@_fakeproc.isolated
 class BirthLineage(unittest.TestCase):
     def setUp(self):
         born._alive.clear()

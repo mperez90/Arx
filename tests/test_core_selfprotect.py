@@ -13,6 +13,7 @@ from datetime import datetime, timezone  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from _core_fixture import _isolate, setUpModule, system_binaries, tearDownModule  # noqa: E402,F401
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 class CanaryTests(unittest.TestCase):
@@ -782,6 +783,7 @@ class CritReserveTests(unittest.TestCase):
         self.assertTrue(self.r.breaker_tripped(sev="crit"))
 
 
+@_fakeproc.isolated
 class HostileHostDataTests(unittest.TestCase):
     """Quien controla un nombre de fichero controla estos datos: no pueden tumbar a Arx,
     falsear su salida ni librar a un dropper de la contención."""

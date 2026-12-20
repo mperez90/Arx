@@ -10,6 +10,7 @@ import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from _core_fixture import _REAL_JOURNAL, _isolate, setUpModule, tearDownModule  # noqa: E402,F401
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 class AuthLogTests(unittest.TestCase):
@@ -125,6 +126,7 @@ class ReverseShellSensorTests(unittest.TestCase):
         self.assertEqual(a["fp_key"], b["fp_key"])
 
 
+@_fakeproc.isolated
 class DeniedSensitiveOpenTests(unittest.TestCase):
     """B50: fanotify no ve una apertura que el kernel deniega; una regla de syscall de auditd sí."""
 

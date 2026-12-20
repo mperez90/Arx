@@ -19,6 +19,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import execwatch, recon, sensors  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 C2 = "203.0.113.5"
 
@@ -139,6 +140,7 @@ class ScanRecordsStdio(unittest.TestCase):
         self.assertEqual(scan["pts"], {41})
 
 
+@_fakeproc.isolated
 class ResponseProtection(unittest.TestCase):
     """Que se llame python3 no hace intocable a una shell remota; el propio Arx se reconoce por pid y cgroup."""
 

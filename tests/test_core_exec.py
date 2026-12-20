@@ -15,6 +15,7 @@ from datetime import datetime, timedelta, timezone  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from _core_fixture import _isolate, _settled, legacy_signals, setUpModule, tearDownModule  # noqa: E402,F401
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 class ExecFanWatchTests(unittest.TestCase):
@@ -280,6 +281,7 @@ class ExecFanWatchTests(unittest.TestCase):
         self.assertEqual(status["failed"][0]["path"], "/dev/shm")
 
 
+@_fakeproc.isolated
 @legacy_signals
 class ExecWatchTests(unittest.TestCase):
     """F18.2 (DEC#8): lo que lanzan los servicios, al instante; el patrón de xz en sshd, desde el día 1."""

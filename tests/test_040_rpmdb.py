@@ -17,6 +17,7 @@ import unittest  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import rpmdb  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 T = rpmdb.TAG
 
@@ -623,6 +624,7 @@ class _ManagerStillRunningBase(unittest.TestCase):
         return c
 
 
+@_fakeproc.isolated
 class ManagerStillRunning(_ManagerStillRunningBase):
     """Lo que escribe un gestor aún vivo espera a que cierre su transacción (el plugin escribe al cerrar)."""
 

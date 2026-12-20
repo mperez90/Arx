@@ -9,6 +9,7 @@ import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from _core_fixture import _isolate, _settled, setUpModule, tearDownModule  # noqa: E402,F401
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 class BaselineTests(unittest.TestCase):
@@ -212,6 +213,7 @@ class ProcfsPortsTests(unittest.TestCase):
         self.assertEqual(recon._procfs_host("0A000001"), "0A000001")  # iface: hex crudo
 
 
+@_fakeproc.isolated
 class ConnOwnersTests(unittest.TestCase):
     """Correlación conexión→proceso por inode de socket (base del L6)."""
 
@@ -257,6 +259,7 @@ class ConnOwnersTests(unittest.TestCase):
         self.assertEqual(ev[0]["target"]["pids"], [10, 11])
 
 
+@_fakeproc.isolated
 class AuditLogTailTests(unittest.TestCase):
     """B50: `ausearch --checkpoint` no entregaba los eventos nuevos en auditd 4.0 (Debian 13, medido); Arx sigue el
     log de auditd por su cuenta, como el JSONL de Falco: sin historia al empezar, sin perder ni repetir eventos."""

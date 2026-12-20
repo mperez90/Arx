@@ -18,6 +18,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import recon, sensors  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 HEADER = "  sl  local_address rem_address   st tx_queue rx_queue tr tm->when retrnsmt   uid  timeout inode\n"
 
@@ -81,6 +82,7 @@ def _conn(exe, ip, port, *, pid=4242, inode="102", netns="net:[4026532999]", inb
             "inode": inode, "pid": pid, "exe": exe, "netns": netns, "inbound": inbound}
 
 
+@_fakeproc.isolated
 class ReverseShellInAContainer(unittest.TestCase):
     def detect(self, rows, scan=SCAN):
         return sensors.detect_reverse_shell(owners=rows, listen_ports=set(), scan=scan)

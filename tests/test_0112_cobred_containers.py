@@ -12,6 +12,7 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import attack, containers, ctrescape, intrusion, response  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 CID = "a" * 64
 CG = f"0::/system.slice/docker-{CID}.scope\n"
@@ -104,6 +105,7 @@ class Grants(Base):
         self.assertEqual(ctrescape.escalate("info", self.box), "info")   # lo lanzó un administrador
 
 
+@_fakeproc.isolated
 class Escape(Base):
     def test_a_process_in_the_hosts_mount_namespace_or_root_is_out(self):
         self.fp.pid(200, ns=dict(CTR_NS, mnt="4026531840"), cgroup=CG)

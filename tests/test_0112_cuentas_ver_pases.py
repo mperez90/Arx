@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from arx import accounts, config  # noqa: E402
 from arx.modules import selfprotect  # noqa: E402
 from test_0112_cuentas_gate import KEY, _Gate  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 class S5_ConfigPassesNameTheirKey(_Gate):
@@ -79,6 +80,7 @@ class S5_ConfigPassesNameTheirKey(_Gate):
         self.assertEqual(seen, ["config set channels.loosen code"])
 
 
+@_fakeproc.isolated
 class ON2_RequireKeyDoesNotLockOut(_Gate):
     """Verificación O-N2: con accounts.require_key activo, una cuenta sin llave no podía dar de alta su primera llave
     (`key add` pasa por el permiso «accounts», que es crítico) ni apagarlo; el mensaje era «cuenta desconocida…»."""
@@ -170,6 +172,7 @@ class LabSystemd_UninstallingKeepsThePermit(unittest.TestCase):
         self.assertIn("ARX_PKG_SCRIPT=1 /usr/bin/arx service uninstall", (root / "packaging/build-rpm.sh").read_text())
 
 
+@_fakeproc.isolated
 class C7_TheUpgradePermitSaysWhatItAllows(_Gate):
     def setUp(self):
         super().setUp()

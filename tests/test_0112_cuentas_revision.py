@@ -19,6 +19,7 @@ from arx import accounts, config  # noqa: E402
 from arx.modules import remote, selfprotect  # noqa: E402
 from test_0112_cuentas_gate import KEY, _Gate, code_at  # noqa: E402
 from test_0112_cuentas_llaves import TestKey  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 def stolen(name, t):
@@ -27,6 +28,7 @@ def stolen(name, t):
 
 
 # ── bloque 1: los pases del gate ─────────────────────────────────────────────
+@_fakeproc.isolated
 class S1_CodeOnlyPasses(_Gate):
     """La operación «code» daba un pase sin clave ni llave para cualquier permiso por el canal «local» o «remote:zz»,
     y con él se escribía una pausa o el modo «observar» sin aviso."""
@@ -78,6 +80,7 @@ class S1_CodeOnlyPasses(_Gate):
         self.assertFalse(self.code_pass("eva", "activate", "local")["ok"], "ya está activa")
 
 
+@_fakeproc.isolated
 class S5_PassesBoundToTheOperation(_Gate):
     def setUp(self):
         super().setUp()
@@ -129,6 +132,7 @@ class C7_TheSignedActionIsTheOneThatCounts(_Gate):
         self.assertFalse(self.ask({"op": "permit", "what": "remove", "grant": r["grant"]})["ok"])
 
 
+@_fakeproc.isolated
 class S10_EnrollmentAndSeedPasses(_Gate):
     def test_an_enrollment_pass_is_not_a_maintain_pass(self):
         self.start()
