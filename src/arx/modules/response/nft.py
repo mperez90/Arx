@@ -1001,6 +1001,11 @@ def migrate_block_sets(listing: str | None = None) -> bool | None:
     terse = _table_listing() if listing is None else listing
     todo = _needs_size(terse or "")
     if not todo:
+        if terse and _migration_state().exists():   # S3: ya tienen su techo (por la vía que sea): nada que avisar
+            try:
+                _migration_state().unlink()
+            except OSError:
+                pass
         return None
     with config.locked():
         return _migrate(todo)
@@ -1111,7 +1116,15 @@ def _nft_setup() -> bool:
         return False
     if _needs_size(ruleset) and time.monotonic() - _migration["tried"] >= MIGRATE_RETRY_S:
         _migration["tried"] = time.monotonic()   # M2: los de una versión anterior, sin techo (si nft la rechaza, en una hora)
-        migrate_block_sets(ruleset)
+        try:
+            migrate_block_sets(ruleset)
+        except config.LockTimeout as _err:   # S4: el cerrojo ocupado: el montaje sigue, y se reintenta en el siguiente
+            _migration["tried"] = float("-inf")
+            vitals.swallowed("response.migrate_block_sets", _err)
+        except Exception as _err:  # noqa: BLE001 - la migración nunca deja el montaje a medias
+            vitals.swallowed("response.migrate_block_sets", _err)
+    elif not _needs_size(ruleset) and "table inet arx" in ruleset and _migration_state().exists():
+        migrate_block_sets(ruleset)   # S3: retira el aviso de un rechazo que ya no aplica
     cmds = []
     if "table inet arx" not in ruleset:
         cmds.append(["nft", "add", "table", "inet", "arx"])

@@ -262,7 +262,7 @@ class TheBrakeAgainstADistributedCampaign(Isolated):
         out = response.handle(brute("2a01:4f8:1:99::9"), enforce=True, cfg={}, now=now)
         self.assertFalse([c for c in self.nft_adds() if "block_net6" in c])
         self.assertIn("se frenan en el núcleo", out["status"])
-        self.assertIn("sshslow6 { 2a01:4f8:1:99::9 timeout 61m }", " ".join(self.nft_adds()))
+        self.assertIn("sshslow6 { 2a01:4f8:1:99::9 timeout 361m }", " ".join(self.nft_adds()))   # S5: plazo fijo
         self.assertEqual(len([b for b in response._load_blocks() if response._evictable(b)]), 3)   # ninguno suelto
         again = response.handle(brute("2a01:4f8:1:99::9", fails=10), enforce=True, cfg={}, now=now)   # igual de fuerte
         self.assertIn("ya frenada", again["status"])
@@ -278,7 +278,15 @@ class TheBrakeAgainstADistributedCampaign(Isolated):
         self.calls.clear()
         out = response.handle(brute("77.239.125.99"), enforce=True, cfg={}, now=now)
         self.assertFalse([c for c in self.nft_adds() if "block_net" in c])
-        self.assertIn("sshslow4 { 77.239.125.99 timeout 61m }", " ".join(self.nft_adds()))
+        self.assertIn("sshslow4 { 77.239.125.99 timeout 361m }", " ".join(self.nft_adds()))
+
+    def test_the_ssh_brake_has_a_short_fixed_term(self):
+        """S5: el freno de SSH nunca hereda la escalera de reincidencia (hasta 7 días)."""
+        self.patch(response, "_nft_setup_sshslow", lambda: True)
+        now = datetime.now(timezone.utc)
+        status, rv = response.netmem._when_full(brute("203.0.113.120"), "203.0.113.120", {}, now, 10080)
+        self.assertEqual(rv["tool"], "nft_sshslow", status)
+        self.assertIn(f"sshslow4 {{ 203.0.113.120 timeout {response.SSHSLOW_TTL_MIN + 1}m }}", " ".join(self.nft_adds()))
 
     def test_strength_cannot_be_inflated_cheaply(self):
         """R1: doblar los fallos suma uno, y los nombres inventados cuentan hasta unos pocos."""
@@ -404,6 +412,26 @@ class OldBlockSetsGetACeiling(unittest.TestCase):
             self.assertFalse(self.nft.migrate_block_sets(self.LISTING))
             self.assertIn("Could not process rule", self.nft.migration_problem()["error"])
 
+    def test_a_stale_warning_goes_away_once_the_sets_have_their_ceiling(self):
+        """S3: si los sets se arreglaron por otro camino, el aviso de un rechazo viejo no se queda para siempre."""
+        with mock.patch.object(self.nft.config, "state_dir", lambda: __import__("pathlib").Path(self.tmp)):
+            self.nft._migration_failed("Error: viejo")
+            self.assertTrue(self.nft.migration_problem())
+            done = self.LISTING.replace("flags timeout\n", "size 65536\n\t\tflags timeout\n")
+            self.assertIsNone(self.nft.migrate_block_sets(done))
+            self.assertIsNone(self.nft.migration_problem())
+
+    def test_a_busy_lock_does_not_break_the_setup(self):
+        """S4: el cerrojo ocupado durante la migración: el montaje sigue, y se reintenta en el siguiente."""
+        def busy(*a, **k):
+            raise self.nft.config.LockTimeout("ocupado")
+        with mock.patch.object(self.nft, "migrate_block_sets", busy), \
+                mock.patch.object(self.nft, "_table_listing", lambda: self.LISTING), \
+                mock.patch.object(self.nft, "_run_nft_cmds", lambda cmds, own=False: True), \
+                mock.patch.object(self.nft, "ensure_own_exemption", lambda listing: None):
+            self.assertTrue(self.nft._nft_setup())
+        self.assertEqual(self.nft._migration["tried"], float("-inf"))
+
     def test_durations_of_the_text_listing(self):
         self.assertEqual(self.nft._seconds("1h2m3s500ms"), 3724)
         self.assertEqual(self.nft._seconds("59m58s888ms"), 3599)
@@ -438,8 +466,10 @@ class KnownOrigins(Isolated):
             self.calls.clear()
             response._save_blocks([])
             out = response.handle({**f, "fp_key": f"{f['fp_key']}|{i}"}, enforce=True, cfg={}, now=self.now)
-            self.assertTrue(out.get("revert"), out["status"])
-            self.assertIn("timeout 61m", self.blocked()[-1])   # corto: sin escalera ni red
+            # S1: ni un /32 ni la escalera: sus conexiones SSH nuevas, frenadas; quien administra sigue entrando
+            self.assertEqual(out["revert"]["tool"], "nft_sshslow", out["status"])
+            self.assertIn(f"sshslow4 {{ {self.IP} timeout 361m }}", self.blocked()[-1])
+            self.assertFalse([c for c in self.blocked() if "block_ipv4" in c])
             self.assertIn(f"arx unblock {self.IP}", out["status"])
         self.assertEqual(response.repeat_ttl(self.IP, self.now), 60)
 
@@ -494,8 +524,7 @@ class KnownOrigins(Isolated):
         self.assertEqual(response.handle(few, enforce=True, cfg={}, now=self.now)["tier"], 0)
         many = {**vol(self.IP, users=("ana",), fails=5000), "fp_key": "many"}
         out = response.handle(many, enforce=True, cfg={}, now=self.now)
-        self.assertTrue(out.get("revert"), out["status"])
-        self.assertIn("timeout 61m", self.blocked()[-1])
+        self.assertEqual(out["revert"]["tool"], "nft_sshslow", out["status"])
         slow_many = {"kind": "auth_bruteforce", "sev": "high", "detail": "lenta", "fp_key": "lenta-many",
                      "target": {"ip": "203.0.113.51", "user": "ana", "users": ["ana"], "slow": True, "volume": True,
                                 "fails": sensors.SLOW_FAILS}}
@@ -508,6 +537,16 @@ class KnownOrigins(Isolated):
         self.assertEqual(response.handle(g, enforce=True, cfg={}, now=self.now)["tier"], 2)
         g2 = {**g, "fp_key": "cg-many", "target": {**g["target"], "ip": "203.0.113.53", "fails": 5000}}
         self.assertTrue(response.handle(g2, enforce=True, cfg={}, now=self.now).get("revert"))
+
+    def test_someone_behind_the_operators_nat_does_not_lock_the_operator_out(self):
+        """S1: una llave de ana desde la IP, y otra persona tras el mismo NAT prueba root. Antes: la IP entera bloqueada
+        60 min en todos los puertos. Ahora: sus conexiones SSH nuevas, frenadas; nada más."""
+        f = vol("203.0.113.61", users=("root",), known=True, key_users=["ana"])
+        out = response.handle(f, enforce=True, cfg={}, now=self.now)
+        self.assertEqual(out["revert"]["tool"], "nft_sshslow", out["status"])
+        self.assertFalse([c for c in self.nft_adds() if "block_ipv4" in c and "203.0.113.61" in c])
+        again = response.handle({**f, "fp_key": f"{f['fp_key']}|otra"}, enforce=True, cfg={}, now=self.now)
+        self.assertIn("ya frenada", again["status"])
 
     def test_an_existing_block_is_not_said_to_be_short(self):
         """N3: si ya estaba bloqueada (el origen de una intrusión, sin plazo), no se invita a levantarla."""
@@ -668,7 +707,7 @@ class DistributedBruteForce(Isolated):
         self.assertGreater(len(outs), 1, [o["status"] for _f, o in outs])
         self.assertEqual(outs[0][1]["tier"], 0)                         # el primer escalón: un despiste, aviso
         self.assertTrue(any(o.get("revert") for _f, o in outs[1:]), [o["status"] for _f, o in outs])
-        self.assertTrue([c for c in self.nft_adds() if "198.51.100.7" in c and "timeout 61m" in c])   # corto
+        self.assertTrue([c for c in self.nft_adds() if "sshslow4 { 198.51.100.7" in c])   # frenada, no cortada
 
     def test_with_the_ceiling_full_an_attacker_that_keeps_on_is_braked_in_the_kernel(self):
         """R1, prueba [5] del revisor: techo lleno de prueba fuerte; un atacante nuevo prueba 280 contraseñas contra root

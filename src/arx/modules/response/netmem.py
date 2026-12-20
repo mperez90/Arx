@@ -510,19 +510,9 @@ def _net_offender(ip: str, now, cfg: dict | None, st: dict) -> str | None:
               d=_span_text(ttl))
 
 
-def _when_full(finding: dict, ip: str, cfg: dict | None, now, ttl_min: int | None = None) -> tuple[str, dict | None]:
-    """N1/R1/R2: el techo de bloqueos automáticos está lleno de prueba igual o más fuerte. Nunca se suelta uno que ya
-    está, y esperar no es pasar:
-      · si su red ya tiene varias direcciones bloqueadas (en IPv6, su propio /64: es de un mismo sitio; en IPv4, su /24,
-        como siempre) y nada legítimo de este host dentro, se bloquea esa red con plazo corto;
-      · si no, sus conexiones SSH nuevas pasan por un freno por dirección en el núcleo (fuera del techo de los /32)."""
-    try:
-        a = ipaddress.ip_address(ip)
-    except ValueError:
-        return tr("automatic blocks are at their ceiling with stronger evidence: this address is watched, not blocked "
-                  "yet"), None
-    net = ipaddress.ip_network(f"{a}/{64 if a.version == 6 else 24}", strict=False)
-    for b in blocking._blocks_for_reading():   # ya frenada, o su red ya bloqueada: nada más que hacer
+def _slowed(a, now) -> tuple[str, dict] | None:
+    """¿Ya frenada, o cubierta por el bloqueo vigente de su red? (texto, reversión con `existing`) o None."""
+    for b in blocking._blocks_for_reading():
         rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
         exp = _base._parse_dt(b.get("expires_at"))
         if exp is not None and exp <= now:
@@ -536,40 +526,37 @@ def _when_full(finding: dict, ip: str, cfg: dict | None, now, ttl_min: int | Non
                         {**rv, "existing": True}
             except ValueError:
                 continue
-    members = 0
-    for b in blocking._blocks_for_reading():
-        if not blocking._evictable(b):
-            continue
-        try:
-            m = ipaddress.ip_address(str((b.get("revert") or {}).get("ip")))
-        except ValueError:
-            continue
-        members += m.version == a.version and m in net
-    if a.is_global and members >= _base.NET_AGG_MIN - 1 and not _net_protected(str(net), cfg) \
-            and nft._nft_available() and nft._nft_setup_net():
-        f = {"kind": "auth_bruteforce", "sev": "high", "target": {"net": str(net)}, "fp_key": f"net_full|{net}",
-             "detail": tr("network {net}: blocked as a whole for a short time, the automatic blocks are at their "
-                          "ceiling ({n} of its addresses already in)", net=str(net), n=members)}
-        rv = {"tool": "nft_net", "net": str(net)}
-        with intents._write_ahead(f, rv, _base.DEFAULT_TTL_MIN) as w:
-            r = nft._nft_put_rv(rv, w.ttl_min)
-            if r.returncode == 0:
-                w.commit(now=now)
+    return None
+
+
+def _slow_ssh(finding: dict, a, now) -> dict | None:
+    """El freno de SSH por dirección (R1), con su plazo corto y fijo (S5: nunca el de la escalera de reincidencia).
+    La reversión, o None si no se pudo poner (sin nftables)."""
+    if not (nft._nft_available() and nft._nft_setup_sshslow()):
+        return None
+    rv = {"tool": "nft_sshslow", "ip": str(a)}
+    with intents._write_ahead(finding, rv, _base.SSHSLOW_TTL_MIN) as w:
+        r = nft._nft_put_rv(rv, w.ttl_min)
         if r.returncode == 0:
-            _base.record({"kind": "net_blocked", "sev": "high", "detail": f["detail"], "net": str(net),
-                          "ttl_min": _base.DEFAULT_TTL_MIN})
-            return tr("covered by the block of its network {net} for a short time (the automatic blocks are at their "
-                      "ceiling)", net=str(net)), rv
-    if nft._nft_available() and nft._nft_setup_sshslow():
-        ttl = int(ttl_min or _base.DEFAULT_TTL_MIN)
-        rv = {"tool": "nft_sshslow", "ip": str(a)}
-        with intents._write_ahead(finding, rv, ttl) as w:
-            r = nft._nft_put_rv(rv, w.ttl_min)
-            if r.returncode == 0:
-                w.commit(now=now)
-        if r.returncode == 0:
-            return tr("automatic blocks are at their ceiling with stronger evidence: new SSH connections from this "
-                      "address are slowed down in the kernel ({d})", d=_span_text(ttl)), rv
+            w.commit(now=now)
+    return rv if r.returncode == 0 else None
+
+
+def _when_full(finding: dict, ip: str, cfg: dict | None, now, ttl_min: int | None = None) -> tuple[str, dict | None]:
+    """N1/R1/S2: el techo de bloqueos automáticos está lleno de prueba igual o más fuerte. Nunca se suelta uno que ya
+    está, y esperar no es pasar: sus conexiones SSH nuevas pasan por un freno por dirección en el núcleo (fuera del techo
+    de los /32). Sin agregar su red: el freno es por dirección y no alcanza a nadie más (las redes que atacan desde varias
+    direcciones las sigue bloqueando la regla de siempre, response._net_offender)."""
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return tr("automatic blocks are at their ceiling with stronger evidence: this address is watched, not blocked "
+                  "yet"), None
+    if (done := _slowed(a, now)):
+        return done
+    if (rv := _slow_ssh(finding, a, now)):
+        return tr("automatic blocks are at their ceiling with stronger evidence: new SSH connections from this "
+                  "address are slowed down in the kernel ({d})", d=_span_text(_base.SSHSLOW_TTL_MIN)), rv
     return tr("automatic blocks are at their ceiling with stronger evidence: this address is watched, not blocked yet"), None
 
 
@@ -593,8 +580,25 @@ def _net_block(finding: dict, cfg: dict | None, now, ttl_min: int | None) -> tup
         # `logger -t sshd[1]`
         return tier1._execute_tier1(finding, cfg, ttl_min=_base.DEFAULT_TTL_MIN)
     if policy.known_origin_rule(finding)[0] == "short":
-        # A1: desde un origen por el que alguien entra de verdad, con cuentas ajenas o inexistentes: otra persona tras
-        # la misma IP. Bloqueo corto, sin escalera ni red, y se dice (N3: no si ya estaba bloqueada, quizá sin plazo)
+        # A1/S1: desde un origen por el que alguien entra de verdad, con cuentas ajenas o inexistentes: otra persona tras
+        # la misma IP (un NAT, una CGNAT, una VPN). Ni un /32 ni la escalera: sus conexiones SSH nuevas se frenan en el
+        # núcleo, así que quien administra sigue entrando y sus demás servicios no se tocan
+        try:
+            a = ipaddress.ip_address(ip)
+        except ValueError:
+            a = None
+        if a is not None and (done := _slowed(a, now)):
+            return done
+        cur = nft._ip_blocked_until(ip, now)   # N3: ya bloqueada (el origen de una intrusión, quizá sin plazo): se queda así
+        if cur is not None:
+            return (tr("IP {ip} was already blocked with no time limit", ip=ip) if cur == "forever" else
+                    tr("IP {ip} was already blocked until {v} UTC", ip=ip, v=cur.strftime("%Y-%m-%d %H:%M"))), \
+                {"tool": "nft_ip", "ip": ip, "existing": True}
+        if a is not None and (rv := _slow_ssh(finding, a, now)):
+            return tr("someone this server knows logs in from this address: new SSH connections from it are slowed "
+                      "down in the kernel ({d}); its open sessions and other services go on · if it is yours:  arx "
+                      "unblock {ip}", d=_span_text(_base.SSHSLOW_TTL_MIN), ip=ip), rv
+        # sin nftables: el bloqueo corto de siempre (N3: el aviso, solo si no estaba ya bloqueada)
         status, revert = tier1._execute_tier1(finding, cfg, ttl_min=_base.DEFAULT_TTL_MIN)
         if revert and not revert.get("existing"):
             status += tr(" · someone this server knows logs in from this address: blocked for a short time; if it is "
