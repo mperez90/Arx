@@ -10185,24 +10185,18 @@ ES = {
         "puede usar la virtualización del servidor para ejecutar máquinas virtuales con sus propios permisos; no da los del administrador",
     " (a rule for every account)":
         " (una regla para todas las cuentas)",
-    "{path} is larger than {mb} MiB: Arx read only the first {mb} MiB, and an account or a rule after that is not in this inventory":
-        "{path} pasa de {mb} MiB: Arx leyó solo los primeros {mb} MiB, y una cuenta o una regla de más allá no está en este inventario",
     "polkit treats it as an administrator ({file}){who}":
         "polkit la trata como administradora ({file}){who}",
     "a polkit rule lets it do what the administrator does: run programs, manage services or install unsigned software ({file}){who}":
         "una regla de polkit le deja hacer lo que hace el administrador: ejecutar programas, manejar servicios o instalar software sin firma ({file}){who}",
     "a polkit rule lets it install software ({file}){who}":
         "una regla de polkit le deja instalar software ({file}){who}",
-    "the directory accounts ({src}) cannot be listed one by one here: Arx shows those it sees on this server (logins, processes, home folders)":
-        "las cuentas del directorio ({src}) no se pueden listar una a una aquí: Arx enseña las que ve en este servidor (accesos, procesos, carpetas de /home)",
     "it can change {paths}, something the system runs or trusts as the administrator":
         "puede cambiar {paths}, algo que el sistema ejecuta o da por bueno como administrador",
     "it can create files in {paths}, where the system runs or trusts what it finds as the administrator":
         "puede crear ficheros en {paths}, donde el sistema ejecuta o da por bueno lo que encuentra, como administrador",
     "it can change {path}, which root runs from {file}":
         "puede cambiar {path}, que root ejecuta desde {file}",
-    "sudo did not answer for it: what sudo gives it is not counted, and its level may be higher":
-        "sudo no contestó por ella: lo que le da sudo no está contado, y su nivel puede ser más alto",
     "any group":
         "cualquier grupo",
     "it can log in with the SSH keys a program gives ({cmd})":
@@ -10211,8 +10205,6 @@ ES = {
         "con sudo puede actuar como {user}, una cuenta de nivel {level}",
     "SSH keys from a program":
         "llaves SSH de un programa",
-    "more than {n} sensitive files: those after {path} were not checked":
-        "más de {n} ficheros sensibles: los de después de {path} no se comprobaron",
     "it can run {path}, which runs as administrator (set-uid) and lets whoever runs it act as administrator":
         "puede ejecutar {path}, que corre como administrador (set-uid) y deja actuar como administrador a quien lo ejecuta",
     "it can log in with its directory password":
@@ -10225,6 +10217,16 @@ ES = {
         "con sudo puede actuar como el grupo {group}{np}",
     "the listening ports could not be read":
         "no se pudieron leer los puertos en escucha",
-    "an account Arx did not read is an account it cannot judge":
-        "una cuenta que Arx no leyó es una cuenta que no puede valorar",
+    "this server also takes accounts from a directory ({src}): those that log in or act here are assessed like the rest":
+        "este servidor también toma cuentas de un directorio ({src}): las que entran o actúan aquí se valoran como las demás",
+    "sudo did not answer for it; check it with  sudo -l -U {name}":
+        "sudo no contestó por ella; compruébalo con  sudo -l -U {name}",
+    "{file} measures {mb} MiB, far above a normal authorized_keys":
+        "{file} mide {mb} MiB, muy por encima de un authorized_keys normal",
+    "sudo did not answer for {n} account(s): {names}":
+        "sudo no contestó para {n} cuenta(s): {names}",
+    "what sudo gives these accounts could not be read now":
+        "lo que sudo da a estas cuentas no se pudo leer ahora",
+    "Check them with  sudo -l -U <account>  (if sudo uses a directory, check that it answers).":
+        "Compruébalas con  sudo -l -U <cuenta>  (si sudo usa un directorio, comprueba que contesta).",
 }

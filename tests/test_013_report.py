@@ -436,8 +436,8 @@ class ReviewReport(Base):
         self.assertEqual(r["summary"]["sentence"], "Nada indica una intrusión; 1 cosa(s) merecen un vistazo.")
 
     def test_ports_that_could_not_be_read_are_not_clean(self):
-        with mock.patch("arx.modules.users.read_passwd", lambda root="", problems=None: [{"name": "root", "uid": 0}]), \
-                mock.patch("arx.modules.users.context", lambda **k: {"related": {}, "problems": []}), \
+        with mock.patch("arx.modules.users.read_passwd", lambda root="": [{"name": "root", "uid": 0}]), \
+                mock.patch("arx.modules.users.context", lambda **k: {"related": {}, "notes": []}), \
                 mock.patch("arx.modules.users.inventory", lambda ctx, note=True: []), \
                 mock.patch.object(report, "unpackaged", lambda owners: ([], [])), \
                 mock.patch.object(report, "ports", lambda owners, base: (_ for _ in ()).throw(OSError("x"))), \
@@ -447,18 +447,27 @@ class ReviewReport(Base):
         self.assertEqual(next(s for s in rep["sections"] if s["id"] == "ports")["errors"],
                          ["no se pudieron leer los puertos en escucha"])
 
-    def test_what_the_inventory_could_not_read_is_said(self):
-        problem = "/etc/passwd pasa de 64 MiB: …"
-        with mock.patch("arx.modules.users.read_passwd", lambda root="", problems=None: []), \
-                mock.patch("arx.modules.users.context", lambda **k: {"related": {}, "problems": [problem]}), \
+    def test_a_directory_of_accounts_is_a_note_not_a_thing_to_look_at(self):
+        note = "este servidor también toma cuentas de un directorio (sss): …"
+        with mock.patch("arx.modules.users.read_passwd", lambda root="": []), \
+                mock.patch("arx.modules.users.context", lambda **k: {"related": {}, "notes": [note]}), \
                 mock.patch("arx.modules.users.inventory", lambda ctx, note=True: []), \
                 mock.patch.object(report, "unpackaged", lambda owners: ([], [])), \
                 mock.patch.object(report, "ports", lambda owners, base: ([{"port": "tcp 22 all"}], [])), \
                 mock.patch.object(report, "_incidents", lambda now=None: []):
             rep = report.build(triage_found=[], now=NOW)
         sec = next(s for s in rep["sections"] if s["id"] == "accounts")
-        self.assertEqual(sec["errors"], [problem])
-        self.assertEqual([(f["sev"], f["title"]) for f in sec["findings"]], [("high", problem)])
+        self.assertEqual((sec["notes"], sec["errors"], sec["findings"]), ([note], [], []))
+        self.assertEqual(rep["summary"]["sentence"], "No he encontrado nada que indique una intrusión.")
+        self.assertIn("accounts", [c["id"] for c in rep["clean"]])
+
+    def test_sudo_that_did_not_answer_is_one_finding_with_the_list(self):
+        accs = [self.acc(f"u{i}", 2, [("sudo_unknown", f"sudo no contestó por ella; compruébalo con  sudo -l -U u{i}")])
+                for i in range(192)]
+        _sum, items = report.accounts_part(accs)
+        self.assertEqual(len(items), 1)
+        self.assertIn("sudo no contestó para 192 cuenta(s)", items[0]["title"])
+        self.assertEqual(len(items[0]["accounts"]), 192)
 
     def test_the_automatic_reports_are_written_by_the_ai_if_there_is_one(self):
         seen = []

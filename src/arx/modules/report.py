@@ -95,9 +95,7 @@ UNPACKAGED_DIRS = ("/usr/bin", "/usr/sbin", "/bin", "/sbin", "/usr/local/bin", "
                    "/etc/cron.hourly", "/etc/cron.daily", "/etc/cron.weekly", "/etc/cron.monthly", "/etc/init.d",
                    "/etc/profile.d", "/etc/update-motd.d")
 WRITABLE_PLACES = ("/tmp/", "/var/tmp/", "/dev/shm/", "/home/", "/run/user/")
-UNPACKAGED_MAX = 8000
 SHOWN_MAX = 25
-HASH_MAX_BYTES = 64 << 20
 INCIDENTS_TAIL = 4 << 20
 
 
@@ -318,14 +316,14 @@ def _package_owners(paths: list[str]) -> dict[str, str | None] | None:
 
 
 def _sha256(path: str) -> str | None:
-    try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
-    except OSError:
+    """La huella de un fichero de una carpeta del sistema, sin abrir nunca un FIFO ni un dispositivo puesto en su
+    sitio entre medias (safepath: O_PATH, fstat y reapertura por /proc/self/fd)."""
+    from arx.modules import safepath
+    got = safepath.open_regular(path)
+    if got is None:
         return None
+    fd, st = got
     try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > HASH_MAX_BYTES:
-            return None
         h = hashlib.sha256()
         while chunk := os.read(fd, 1 << 20):
             h.update(chunk)
@@ -352,8 +350,6 @@ def unpackaged(owners: _Owners, dirs=UNPACKAGED_DIRS, package_owners=None,
         except OSError:
             continue
         for name in names:
-            if len(files) >= UNPACKAGED_MAX:
-                break
             p = f"{d}/{name}"
             try:
                 st = os.lstat(p)
@@ -484,9 +480,17 @@ def accounts_part(accounts: list[dict], triage_items: list[dict] | None = None) 
                             "phrase": a["phrase"], "because": a["because"],
                             "signals": [s["text"] for s in a["signals"]]} for a in notable[:40]]}
     items = []
+    silent = sorted(a["name"] for a in accounts if any(s["code"] == "sudo_unknown" for s in a["signals"]))
+    if silent:   # una vez, con la lista: con sssd caído pueden ser cientos
+        items.append(_item("accounts", "med", tr("sudo did not answer for {n} account(s): {names}", n=len(silent),
+                                                 names=", ".join(silent[:20]) + (" …" if len(silent) > 20 else "")),
+                           tr("what sudo gives these accounts could not be read now"),
+                           {"accounts": ", ".join(silent[:50])}, certainty="medium",
+                           todo=tr("Check them with  sudo -l -U <account>  (if sudo uses a directory, check that it "
+                                   "answers)."), source="users", accounts=silent))
     for a in accounts:
-        own = [s for s in a["signals"] if s["code"] != "related" and (a["name"], s["code"]) not in said
-               and (str((s.get("evidence") or {}).get("file")), s["code"]) not in said]
+        own = [s for s in a["signals"] if s["code"] not in ("related", "sudo_unknown") and (a["name"], s["code"])
+               not in said and (str((s.get("evidence") or {}).get("file")), s["code"]) not in said]
         if not own:
             continue
         strong = any(s["code"] in STRONG_SIGNALS for s in own)
@@ -532,10 +536,8 @@ def build(moment: str = "request", ai: bool = False, cfg: dict | None = None, no
     accounts = users.inventory(ctx)
     acc_summary, acc_items = accounts_part(accounts, items)
     items += acc_items
-    for problem in ctx.get("problems") or []:   # nada se calla: lo que no se pudo leer entero, se dice
-        notes.setdefault("accounts", []).append("!" + problem)
-        items.append(_item("accounts", "high", problem, tr("an account Arx did not read is an account it cannot judge"),
-                           certainty="high", source="users"))
+    for note in ctx.get("notes") or []:   # hechos del servidor que conviene saber (un directorio de cuentas): notas
+        notes.setdefault("accounts", []).append(note)
     if moment == "seal" and _is_root():
         users.seal_snapshot(accounts, now)
     rep = assemble(items, notes, listing, acc_summary, moment, base, now)

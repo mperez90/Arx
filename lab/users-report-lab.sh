@@ -13,7 +13,11 @@
 #     (erin), un drop-in enlazado (frank), un script que root ejecuta desde cron y es de la cuenta (grace), el grupo kvm
 #     (henry, Medio), un ACL sobre un fichero que root ejecuta (ivan), una contraseña vacía en passwd sin línea en
 #     shadow (evil), sudo como el grupo docker (hugo), una regla de polkit de systemd (jack), un -o sobre un fichero
-#     que ya existía y era de otro, un set-uid añadido a /usr/bin/find, y el tiempo del inventario.
+#     que ya existía y era de otro, un set-uid añadido a /usr/bin/find, y el tiempo del inventario;
+#   · los de la revisión acotada (rev-013-f1b): un FIFO en el sitio de un authorized_keys (no debe colgar), un enlace a
+#     un FIFO con un escritor esperando (hace de /dev/watchdog: abrirlo lo «armaría»), un enlace al authorized_keys de
+#     root (no se sigue), una redirección de cron a un fichero de otra cuenta (no es código) y sssd caído (el directorio
+#     es una nota, no algo que mirar; sudo que no contesta, un solo hallazgo).
 # Las salidas de `arx users` y `arx report` quedan en $OUT (por defecto lab-out/ junto a este árbol).
 #   bash lab/users-report-lab.sh                     # crea la VM u013f1-d13 si no existe (Debian 13 en caché)
 #   ARX_LIMA_VICTIM=otra-d13 bash lab/users-report-lab.sh
@@ -38,6 +42,7 @@ py() { vb "python3 -c 'import json,sys; d=json.load(open(\"$2\")); sys.exit(0 if
 users_json() { vb "arx users --json > $1 2>/dev/null; python3 -c 'import json; json.dump(json.load(open(\"$1\"))[\"accounts\"], open(\"$1.list\", \"w\"))'"; }
 level_is() { py "{a[\"name\"]: a[\"level\"] for a in d}[\"$1\"] == $2" "$3"; }
 code_is() { py "\"$2\" in [p[\"code\"] for p in next(a for a in d if a[\"name\"] == \"$1\")[\"paths\"]]" "$3"; }
+no_code() { ! code_is "$@"; }
 cleanup() { [ "${ARX_LAB_DELETE:-0}" = 1 ] && limactl delete -f "$VM" >/dev/null 2>&1; true; }
 trap cleanup EXIT
 
@@ -51,7 +56,7 @@ check "la VM responde" v true
 
 step "dependencias y este árbol en la VM"
 vb 'export DEBIAN_FRONTEND=noninteractive; apt-get -o DPkg::Lock::Timeout=300 update -qq >/dev/null 2>&1
-    apt-get -o DPkg::Lock::Timeout=300 install -y -qq nftables auditd openssh-server acl polkitd >/dev/null 2>&1
+    apt-get -o DPkg::Lock::Timeout=300 install -y -qq nftables auditd openssh-server acl polkitd sssd >/dev/null 2>&1
     systemctl enable --now auditd >/dev/null 2>&1; true'
 vb "rm -rf /tmp/arxsrc && mkdir -p /tmp/arxsrc"
 COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf - src packaging 2>/dev/null | limactl shell "$VM" sudo tar xf - -C /tmp/arxsrc
@@ -63,7 +68,7 @@ vb 'set -e
   getent group docker >/dev/null || groupadd -r docker
   # sin rangos subordinados (la imagen de Lima ya los gastó en su usuario)
   add() { id "$1" >/dev/null 2>&1 || useradd -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0 -m -s "$2" "$1"; }
-  for u in deploy admin1 ops logger alice bob carol dave erin frank grace henry ivan hugo jack; do add "$u" /bin/bash; done
+  for u in deploy admin1 ops logger alice bob carol dave erin frank grace henry ivan hugo jack kim lee mona; do add "$u" /bin/bash; done
   add rbuser /bin/rbash
   for u in carol dave erin frank grace ivan hugo jack; do echo "$u:Lab-$u-2026!" | chpasswd; done
   passwd -l henry >/dev/null
@@ -79,7 +84,17 @@ vb 'set -e
   # M3: un script que root ejecuta desde cron y es de grace; un ACL de ivan sobre un fichero que root ejecuta
   install -d -m 755 /opt/lab && printf "#!/bin/sh\ntrue\n" > /opt/lab/backup.sh && chmod 755 /opt/lab/backup.sh
   chown grace /opt/lab/backup.sh
-  echo "* * * * * root /opt/lab/backup.sh >/dev/null 2>&1" > /etc/cron.d/lab-backup
+  echo "* * * * * root /opt/lab/backup.sh > /var/log/lab-app.log 2>&1" > /etc/cron.d/lab-backup
+  touch /var/log/lab-app.log && chown mona /var/log/lab-app.log   # una redirección: no es código que root ejecute
+  # X1: un FIFO en el sitio de las llaves de kim, y un enlace de lee al authorized_keys de root
+  install -d -m 700 -o kim -g kim /home/kim/.ssh && rm -f /home/kim/.ssh/authorized_keys && mkfifo /home/kim/.ssh/authorized_keys
+  chown kim /home/kim/.ssh/authorized_keys
+  install -d -m 700 /root/.ssh && cat /root/lab-intruder-key.pub > /root/.ssh/authorized_keys.lab && chmod 600 /root/.ssh/authorized_keys.lab
+  install -d -m 700 -o lee -g lee /home/lee/.ssh && ln -sfn /root/.ssh/authorized_keys.lab /home/lee/.ssh/authorized_keys
+  # un FIFO con un escritor esperando hace de /dev/watchdog: si alguien lo abriera, el escritor lo apuntaría
+  rm -f /tmp/fake-watchdog /tmp/fake-watchdog.opened; mkfifo /tmp/fake-watchdog
+  systemd-run --quiet --unit=labwatchdog sh -c "exec 3>/tmp/fake-watchdog; echo abierto > /tmp/fake-watchdog.opened"
+  ln -sfn /tmp/fake-watchdog /home/kim/.ssh/authorized_keys2
   printf "# lab\n" > /etc/profile.d/lab-acl.sh && setfacl -m u:ivan:rw /etc/profile.d/lab-acl.sh
   getent group kvm >/dev/null || groupadd -r kvm
   usermod -aG kvm henry
@@ -130,6 +145,12 @@ check "arx setup termina con el informe" grep -q "Informe de Arx" "$OUT/setup.tx
 check "y el informe ve el minero" grep -q "xmrig" "$OUT/setup.txt"
 check "el informe de la instalación quedó guardado" py 'd["moment"] == "setup"' /var/lib/arx/report.json
 
+step "sssd caído: un directorio de cuentas configurado que no contesta"
+vb "systemctl stop sssd 2>/dev/null; systemctl mask sssd >/dev/null 2>&1
+    sed -i -E 's/^(passwd|group):.*/\\1: files systemd sss/; s/^sudoers:.*//' /etc/nsswitch.conf
+    grep -q '^sudoers:' /etc/nsswitch.conf || echo 'sudoers: files sss' >> /etc/nsswitch.conf"
+check "nsswitch con sss y sssd parado" vb "grep -q '^passwd:.*sss' /etc/nsswitch.conf && ! systemctl is-active -q sssd"
+
 step "arx users (inventario) y arx users --json"
 T0=$(date +%s%N)
 v env ARX_COLOR=never arx users > "$OUT/users.txt" 2>&1
@@ -157,6 +178,12 @@ check "ivan, por un ACL sobre un fichero que root ejecuta" code_is ivan write_se
 check "evil: contraseña vacía en passwd" py '"empty_password" in [s["code"] for s in next(a for a in d if a["name"] == "evil")["signals"]]' $U
 check "hugo, por sudo como el grupo docker" code_is hugo sudo_as_group $U
 check "jack, por la regla de polkit de systemd" code_is jack polkit_all $U
+check "kim: el FIFO de sus llaves ni cuelga ni da llaves" py 'next(a for a in d if a["name"] == "kim")["access"]["keys"] == []' $U
+check "el falso /dev/watchdog nunca se abrió" vb "test ! -e /tmp/fake-watchdog.opened"
+check "lee: el enlace al authorized_keys de root no se sigue" py 'next(a for a in d if a["name"] == "lee")["access"]["keys"] == []' $U
+check "mona: una redirección de cron a su fichero no es código de root" no_code mona cron_root_code $U
+check "el directorio (sss) es una nota" py '"sss" in " ".join(json.load(open("/tmp/users.json"))["notes"])' $U
+check "ningún camino suid_escape con los set-uid de serie de la distribución" py 'not [a["name"] for a in d for p in a["paths"] if p["code"] == "suid_escape"]' $U
 check "deploy, por el grupo docker" py 'next(a for a in d if a["name"] == "deploy")["paths"][0]["code"] == "group_docker"' $U
 check "ops, por sudo del gestor de paquetes (Crítico: con apt se llega a root)" py 'next(a for a in d if a["name"] == "ops")["paths"][0]["code"] == "sudo_packages"' $U
 check "admin1, por sudo de todo (grupo sudo)" py 'next(a for a in d if a["name"] == "admin1")["paths"][0]["code"] == "sudo_all"' $U
@@ -187,6 +214,8 @@ check "puertos: sshd en la lista, con su paquete" py 'any(p["program"] == "sshd"
 check "cuentas: el resumen por nivel" py 'd["accounts"]["total"] > 10 and d["accounts"]["by_level"]["4"] >= 4' /root/report.json
 check "cada hallazgo con evidencia, certeza y qué hacer" py 'all(f["certainty"] in ("high", "medium", "low") and f["todo"] for s in d["sections"] for f in s["findings"])' /root/report.json
 check "lo limpio dice qué se miró" py 'all(c["checked"] for c in d["clean"])' /root/report.json
+check "el directorio (sss) va como nota en Cuentas, no como algo que mirar" py 'any("sss" in n for s in d["sections"] if s["id"] == "accounts" for n in s["notes"]) and not any("sss" in f["title"] for s in d["sections"] for f in s["findings"])' /root/report.json
+check "sudo que no contesta: como mucho un hallazgo, con la lista" py 'len([f for s in d["sections"] for f in s["findings"] if "sudo" in f["title"] and "contestó" in f["title"]]) <= 1' /root/report.json
 check "el PDF es un PDF" bash -c "head -c 8 '$OUT/report.pdf' | grep -q '%PDF-1.4'"
 check "el fichero pedido es 0600" vb "test \"\$(stat -c %a /root/report.pdf)\" = 600"
 vb "rm -f /tmp/lab-report.md; runuser -u bob -- sh -c 'echo de-bob > /tmp/lab-report.md; chmod 644 /tmp/lab-report.md'

@@ -768,18 +768,18 @@ enseña:
 - una cuenta inactiva durante meses que de pronto vuelve a entrar;
 - una contraseña vacía, o una cuenta de nivel 3-4 que puede entrar por SSH solo con contraseña (sin segundo factor);
 - un grupo con poder en el que no estaba al sellar la línea base;
-- un sudo que no contestó por ella (lo que le da sudo no se cuenta entonces, y Arx lo dice);
+- un sudo que no contestó por ella (el informe lista esas cuentas para que las compruebes con `sudo -l -U`);
 - su relación con un hallazgo del informe (un minero que corre como ella, un fichero suyo en una carpeta del sistema).
 
-Lo que lee Arx: `passwd` y las cuentas del directorio (LDAP, sssd) hasta donde se pueden listar, más las que se ven
+Lo que lee Arx: `passwd` y las cuentas del directorio (LDAP, sssd), las que lista y las que entran o actúan
 aquí; `shadow` (solo si la contraseña está puesta, bloqueada, vacía o caducada); el `sudo -l` de cada cuenta que pueden
 nombrar las reglas de sudoers (listas, alias, grupos, includes y drop-ins enlazados, como los lee sudo; una regla para
 todas las cuentas se pregunta una vez); `doas.conf`; las reglas de polkit; los grupos; `authorized_keys` (huellas y
-opciones) y `AuthorizedKeysCommand`; la configuración efectiva de `sshd`; los accesos del journal y de `wtmp`; las
+opciones; se abre sin seguir los enlaces de la cuenta y solo si es un fichero regular suyo o de root) y `AuthorizedKeysCommand`; la configuración efectiva de `sshd`; los accesos del journal y de `wtmp`; las
 capacidades de los ficheros y los programas set-uid; las rutas sensibles en las que puede escribir cada cuenta, por sus
 permisos o por un ACL; lo que root ejecuta desde servicios, temporizadores, sockets y cron; los crontab, linger, los
 contenedores sin root, y los procesos y puertos que tiene cada cuenta ahora. `passwd`, `shadow`, `group` y sudoers se
-leen enteros; si alguno es demasiado grande, Arx lo dice. Los hashes de las contraseñas, las llaves privadas y las
+leen enteros. Los hashes de las contraseñas, las llaves privadas y las
 contraseñas escritas en una regla de sudo nunca se enseñan, ni se guardan, ni van a la IA.
 
 `arx users explain <cuenta>` es el análisis a fondo: qué le da su nivel, su línea de tiempo (cuándo la vio Arx, su

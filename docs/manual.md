@@ -754,17 +754,18 @@ deploy · Critical — "It can do anything on the server, like the administrator
 - an account inactive for months that is suddenly active again;
 - an empty password, or a level 3-4 account that can log in over SSH with just a password (no second factor);
 - a powerful group it was not in when the baseline was sealed;
-- sudo that did not answer for it (what sudo gives it is then not counted, and Arx says so);
+- sudo that did not answer for it (the report lists those accounts so you can check them with `sudo -l -U`);
 - a link to a finding of the report (a miner running as it, a file of its in a system folder).
 
-What Arx reads: `passwd` and the accounts of the directory (LDAP, sssd) as far as they can be listed, plus those seen
+What Arx reads: `passwd` and the accounts of the directory (LDAP, sssd), those it lists and those that log in or act
 here; `shadow` (only whether the password is set, locked, empty or expired); `sudo -l` of each account the sudoers
 rules can name (lists, aliases, groups, includes and linked drop-ins, as sudo reads them; a rule for every account is
-asked once); `doas.conf`; polkit rules; the groups; `authorized_keys` (fingerprints and options) and
+asked once); `doas.conf`; polkit rules; the groups; `authorized_keys` (fingerprints and options, opened without
+following the account's links and only if it is a regular file of the account or of root) and
 `AuthorizedKeysCommand`; the effective `sshd` configuration; the logins in the journal and in `wtmp`; file
 capabilities and set-uid programs; the sensitive paths each account can write, by its permissions or by an ACL; what
 root runs from services, timers, sockets and cron; crontabs, linger, containers without root, and the processes and
-ports each account has now. `passwd`, `shadow`, `group` and sudoers are read whole; if one is too large, Arx says so.
+ports each account has now. `passwd`, `shadow`, `group` and sudoers are read whole.
 Password hashes, private keys and passwords written in a sudo rule are never shown, saved or sent to the AI.
 
 `arx users explain <account>` is the in-depth look: what gives it its level, its timeline (when Arx saw it, its password
