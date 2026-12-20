@@ -2851,6 +2851,8 @@ def _vitals_tick() -> None:
     _quietly(vitals.check_disk, None)
     _quietly(vitals.check_state, None)
     _quietly(vitals.check_sensors, None)
+    from arx.modules import selfprotect
+    _quietly(selfprotect.poll_stop, None)   # R7b: un SIGTERM apuntado sin el hilo que decide, decidido aquí
     for rec in vitals.take_records():
         _quietly(lambda rec=rec: response.record(rec), None)
 

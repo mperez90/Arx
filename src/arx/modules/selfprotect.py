@@ -5081,6 +5081,8 @@ class StopPolicy:
         self._leaving = threading.Lock()
         self._pid = os.getpid()
         self._closed = False
+        self._installed = False   # su manejador de SIGTERM, puesto (install)
+        self._pending = False     # R7b: un SIGTERM sin hilo que decida, apuntado para `poll`
 
     def decide(self) -> str | None:
         """Por qué puede irse («shutdown», «package», «unlocked», «off»), o None."""
@@ -5159,15 +5161,40 @@ class StopPolicy:
         return out
 
     def on_term(self, signum, frame) -> None:
-        """El manejador de SIGTERM (en el hilo principal): solo avisa al hilo que decide. Sin ese hilo, decide aquí."""
+        """El manejador de SIGTERM (en el hilo principal): solo avisa al hilo que decide. Sin ese hilo (no pudo
+        arrancar, o murió), solo la apunta (R7b): decidir lee la configuración, pregunta al gate y a systemd y escribe,
+        y nada de eso va dentro de un manejador (un cerrojo que el hilo principal ya tuviera lo dejaba colgado). La
+        decide `poll`, desde el barrido o el vigía de la memoria, que también vuelve a arrancar el hilo. Sin instalar
+        (nadie la llama como manejador: las pruebas), se decide aquí mismo."""
         if os.getpid() != self._pid:   # un hijo de un fork (una comprobación de un instante): no es quien decide
             os._exit(128 + signal.SIGTERM)
             return
         self._term_at = time.monotonic()   # el plazo de systemd cuenta desde esta señal
-        if self._thread is not None and self._thread.is_alive():
+        t = self._thread
+        if t is not None and t.is_alive():
             self._term.set()
             return
+        if self._installed:
+            self._pending = True
+            return
         self.handle(watch=False)
+
+    def poll(self) -> None:
+        """Fuera del manejador (el barrido, el vigía de la memoria): el hilo que decide, vivo otra vez si murió; y un
+        SIGTERM que llegó sin él, decidido (por el hilo si ya arrancó; si no, aquí)."""
+        if not self._installed or self._closed or os.getpid() != self._pid:
+            return
+        t = self._thread
+        if t is None or not t.is_alive():
+            self._start()
+            t = self._thread
+        if not self._pending:
+            return
+        self._pending = False
+        if t is not None and t.is_alive():
+            self._term.set()
+        else:
+            self.handle(watch=False)
 
     def handle(self, watch: bool = True) -> bool:
         """Un SIGTERM: True si se va (y entonces no vuelve). Con `watch`, si lo niega y systemd se queda esperando,
@@ -5253,20 +5280,40 @@ class StopPolicy:
                     self._watch(recorded=False)
 
     def close(self) -> None:
-        """Sin hilo que decida (las pruebas): la señal se decide en el manejador."""
+        """Sin hilo que decida (las pruebas)."""
         self._closed = True
+        with contextlib.suppress(ValueError):
+            _POLICIES.remove(self)
         self._term.set()
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(2)
         self._thread = None
 
-    def install(self) -> None:
+    def _start(self) -> None:
         try:
-            self._thread = threading.Thread(target=self._loop, name="arx-stop", daemon=True)
-            self._thread.start()
+            t = threading.Thread(target=self._loop, name="arx-stop", daemon=True)
+            t.start()
+            self._thread = t
         except (OSError, RuntimeError):
             self._thread = None
+
+    def install(self) -> None:
+        self._start()
+        self._installed = True
+        _POLICIES.append(self)
         signal.signal(signal.SIGTERM, self.on_term)
+
+
+_POLICIES: list = []   # las de este proceso con su manejador puesto (poll_stop)
+
+
+def poll_stop() -> None:
+    """R7b: lo que el manejador de SIGTERM apuntó sin hilo que decida, decidido aquí (fuera del manejador)."""
+    for pol in list(_POLICIES):
+        try:
+            pol.poll()
+        except Exception as _err:  # noqa: BLE001 - quien llama (el barrido) sigue
+            vitals.swallowed("selfprotect.poll_stop", _err)
 
 
 # ── el drop-in de systemd ────────────────────────────────────────────────────
