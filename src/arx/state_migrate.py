@@ -181,12 +181,35 @@ def done_for_this_version() -> bool:
         return False
 
 
-def in_package_transaction() -> bool:
-    """¿Se está instalando el paquete de Arx? Este proceso desciende de dpkg o rpm (el postinst), o un gestor de
-    paquetes está instalando Arx ahora (un proceso de Arx que se adelanta entre el desempaquetado y el postinst)."""
+TRANSACTION_MARK = "/run/arx/package-transaction"   # lo deja el preinst del paquete (con su versión) y lo quita el postinst
+TRANSACTION_FRESH_S = 3600
+
+
+def _transaction_mark_is_mine() -> bool:
+    """¿El preinst del paquete de ESTA versión dejó su marca hace poco (root, en /run)?"""
     try:
-        from arx.modules import kguard, selfprotect
-        return kguard.package_transaction(os.getpid()) or selfprotect.package_transaction()
+        st = os.stat(TRANSACTION_MARK)
+        with open(TRANSACTION_MARK) as f:
+            text = f.read(64).strip()
+    except OSError:
+        return False
+    return st.st_uid == 0 and text == __version__ and 0 <= time.time() - st.st_mtime <= TRANSACTION_FRESH_S
+
+
+def in_package_transaction() -> bool:
+    """¿Se está instalando el paquete de Arx (W3)? La marca del preinst de esta versión, y un gestor de paquetes de
+    verdad (su ejecutable, por ruta e inodo): por encima de este proceso (el postinst), o en marcha ahora (un proceso de
+    Arx que se adelanta entre el desempaquetado y el postinst). Un proceso que solo se llama como un gestor no basta."""
+    try:
+        if not _transaction_mark_is_mine():
+            return False
+        from arx.modules import kguard
+        if kguard.package_transaction(os.getpid()):
+            return True
+        for pid in (p for p in os.listdir("/proc") if p.isdigit()):
+            if kguard.package_transaction(int(pid), depth=1):
+                return True
+        return False
     except Exception:  # noqa: BLE001 - sin poder comprobarlo, no se migra
         return False
 

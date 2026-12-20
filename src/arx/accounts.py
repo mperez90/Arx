@@ -1529,6 +1529,8 @@ def announce(file: str, targets=None, sha256=None) -> dict | None:
         if sha256 is not None:
             req["sha256"] = sha256
     r = _ask_gate(req, timeout=10.0)
+    if r is None and "content" in req and req.get("grant") and not config.in_service():
+        _keep_pending(req)   # el gate no contestó (se reiniciaba): el guardián lo reenvía cuando vuelva (relay_pending)
     if config.in_service():
         for wait in ANNOUNCE_RETRY_S:
             if r is None or r.get("ok") or r.get("why") != "grant":
@@ -1539,6 +1541,51 @@ def announce(file: str, targets=None, sha256=None) -> dict | None:
         for path in sent:
             config.forget_written(path)   # tomado: lo siguiente que se anuncie es lo que se escriba después
     return r
+
+
+PENDING_FILE = "announce-pending.json"
+PENDING_MAX = 16
+PENDING_TTL_S = 300.0
+
+
+def _keep_pending(req: dict) -> None:
+    """Un anuncio con su pase que el gate no contestó: se guarda para que el guardián se lo reenvíe al volver."""
+    try:
+        path = config.state_dir() / PENDING_FILE
+        items = config.read_json(path, [])
+        items = [x for x in (items if isinstance(items, list) else []) if isinstance(x, dict)]
+        items.append({"at": _now(), "req": {k: req[k] for k in ("op", "file", "grant", "targets", "content") if k in req}})
+        config.write_json(path, items[-PENDING_MAX:])
+    except (OSError, TypeError, ValueError):
+        pass
+
+
+def relay_pending() -> int:
+    """En el guardián, en cada barrido: los anuncios que no llegaron porque el gate se reiniciaba, reenviados con el
+    pase de la orden (el gate los acepta solo del guardián y mientras el pase no caduque). Devuelve cuántos se
+    entregaron."""
+    path = config.state_dir() / PENDING_FILE
+    if not path.exists():
+        return 0
+    items = config.read_json(path, [])
+    items = [x for x in (items if isinstance(items, list) else []) if isinstance(x, dict)]
+    keep, done = [], 0
+    for x in items:
+        if not 0 <= _now() - float(x.get("at") or 0) <= PENDING_TTL_S or not isinstance(x.get("req"), dict):
+            continue
+        r = _ask_gate({**x["req"], "relay": True}, timeout=10.0)
+        if r is None:
+            keep.append(x)       # el gate aún no contesta: en el barrido siguiente
+        else:
+            done += 1
+    try:
+        if keep:
+            config.write_json(path, keep)
+        else:
+            path.unlink()
+    except OSError:
+        pass
+    return done
 
 
 _ATTEST: dict = {}

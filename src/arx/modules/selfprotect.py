@@ -92,6 +92,7 @@ USES = {"unlock": ("protect-unlock", "protect-off"), "unlock_modules": ("protect
 GRANTS_MAX = 64
 PERMIT_TTL_S = 15 * 60
 WATCH_GRACE_S = 6.0        # lo que se espera a que quien cambió un fichero se lo anuncie al gate antes de avisar
+START_GRACE_S = 90.0       # al arrancar, lo que se espera al anuncio que no llegó al gate de antes (lo reenvía el guardián)
 # 0.1.2 · lim-confianza (L3-6): también los equipos de `arx remote` (remote.json): root añadía un equipo «de confianza»
 # a mano y el canal le obedecía; ahora un cambio que no anuncie alguien con cuenta es un aviso crítico y lo sensible
 # por ese canal solo vale con la lista que el gate reconoce.
@@ -196,35 +197,60 @@ def _enforced(cfg) -> dict:
             "protect": ((cfg.get("protect") or {}).get("enabled") is True)}
 
 
+def _sealed_print(memory) -> str | None:
+    """La huella de lo sellado (para el testigo): de las fotos de las cuentas y de los ficheros vigilados."""
+    if not isinstance(memory, dict) or not memory:
+        return None
+    body = {k: memory.get(k) for k in ("accounts_photo", "photos") if k in memory}
+    return hashlib.sha256(json.dumps(body, sort_keys=True, default=str).encode()).hexdigest()[:32] if body else None
+
+
 def _accounts_photo(accts: dict | None) -> dict:
     """La foto de las cuentas que se sella: sin los secretos (esos solo los guarda el gate, en su sitio)."""
     accts = accts or {}
     return {"accounts": accts.get("accounts") or {}, "doc": accts.get("doc") or {}}
 
 
+STRICTEST = {"protect": {"enabled": True, "tpm_strict": True}, "accounts": {"require_key": True}}
+
+
 def gate_config() -> dict:
-    """La configuración con la que arranca el gate (Y3, U4): config.json con el cargador estricto; si está pero no se
-    puede leer, lo que el gate hacía cumplir la vez anterior (sellado) y, sin nada sellado, lo más estricto."""
+    """La configuración con la que arranca el gate y que hace cumplir (Y3, U4, W4): la que tiene avalada. config.json
+    con el cargador estricto si es lo sellado, o si lo que cambió solo endurece o es contabilidad; si cambió con el gate
+    parado y pide cuenta, o no se puede leer, lo sellado. Sin nada sellado, el disco (o lo más estricto si no se lee)."""
+    sealed, reseal = _sealed_at_start()
+    good = (sealed.get("photos") or {}).get("config") if not reseal else None
+    good = good if isinstance(good, dict) else None
     try:
         d = read_capped(config.config_path())
-        return d if isinstance(d, dict) else {}
     except (ValueError, RecursionError):
-        return sealed_config() or {"protect": {"enabled": True, "tpm_strict": True}, "accounts": {"require_key": True}}
+        return good or dict(STRICTEST)
+    disk = d if isinstance(d, dict) else {}
+    if good is None or disk == good or not config_suspicious(good, disk):
+        return disk
+    return good
 
 
 def sealed_config() -> dict | None:
-    """U1/U4: la configuración que el gate tenía avalada la vez anterior, para arrancar con ella si config.json no se
-    puede leer. Solo de un estado sellado con el TPM y bueno (V2): sin ese aval, None (y se arranca con lo más
-    estricto)."""
+    """U1/U4: la configuración que el gate tenía avalada la vez anterior (sellada), o None."""
+    sealed, reseal = _sealed_at_start()
+    good = (sealed.get("photos") or {}).get("config")
+    return good if isinstance(good, dict) and not reseal else None
+
+
+def _sealed_at_start() -> tuple[dict, bool]:
+    """Lo que el gate dejó sellado (de un estado que se puede comprobar: con o sin TPM, nunca uno falsificado o
+    restaurado) y si dejó dicho que al arrancar se tome el disco (W2: una bajada o una retirada con permiso)."""
     from arx import accounts, tpmseal
     try:
         d = config.read_json(config.state_dir() / accounts.GATE_STATE, {})
         verdict, body = tpmseal.state_open(GATE_SEAL, d) if d else ("empty", {})
     except Exception as _err:  # noqa: BLE001
-        vitals.swallowed("selfprotect.sealed_config", _err)
-        return None
-    good = ((body.get("photos") or {}) if isinstance(body, dict) else {}).get("config")
-    return good if verdict == "ok" and isinstance(good, dict) else None
+        vitals.swallowed("selfprotect._sealed_at_start", _err)
+        return {}, False
+    if verdict not in ("ok", "plain", "unsealed") or not isinstance(body, dict):
+        return {}, False
+    return body, bool(body.get("reseal"))
 
 
 DIFFER_NAME = re.compile(r"[a-z0-9._-]{1,32}")
@@ -1612,7 +1638,9 @@ class Keeper:
                  **self.accts_unknown})
         self._sealed_last = {k: (getattr(self, "sealed", None) or {}).get(k) for k in ("accounts_photo", "photos")
                              if k in (getattr(self, "sealed", None) or {})}
-        if self.accts.get("accounts"):
+        if self.accts.get("accounts") and (getattr(self, "sealed", None) or {}).get("reseal"):
+            self._persist_auth()         # W2: lo del disco, sellado de nuevo (y la marca, gastada)
+        elif self.accts.get("accounts"):
             self._persist_if_changed()   # U1/U4: lo de este arranque, sellado para el siguiente
         self.sg = None
         self.why: str | None = None
@@ -2473,14 +2501,19 @@ class Keeper:
             return self._last_enforced("tpm_strict")    # U4: lo último que una cuenta dejó
         return (((good or self.cfg) or {}).get("protect") or {}).get("tpm_strict") is True
 
+    def config_in_force(self, current: dict) -> dict:
+        """W4: la configuración que hace cumplir el gate: con cuentas, la que tiene avalada (lo escrito a mano que pide
+        cuenta no entra en lo que aplica); sin cuentas, la del disco, con tope. Lo que no se sabe, lo de antes."""
+        if not self.accts.get("accounts"):
+            return read_config_capped() or current
+        good = (getattr(self, "files", None) or {}).get("config")
+        return good if isinstance(good, dict) and not _unknown(good) else current
+
     def _last_enforced(self, key: str) -> bool:
-        """U4: de una configuración que no se pudo leer, lo que el gate hacía cumplir la vez anterior, de un estado
-        sellado con el TPM y bueno. Sin ese aval (V2), de lo sellado solo vale lo que endurece: lo más estricto."""
-        sealed = getattr(self, "sealed", None) or {}
-        good = (sealed.get("photos") or {}).get("config")
-        if sealed.get("verdict") != "ok" or not isinstance(good, dict):
-            return True
-        return bool(_enforced(good).get(key))
+        """U4: de una configuración que no se pudo leer, lo que el gate hacía cumplir la vez anterior (sellado, con o sin
+        TPM). Sin nada sellado, lo más estricto."""
+        good = ((getattr(self, "sealed", None) or {}).get("photos") or {}).get("config")
+        return bool(_enforced(good).get(key)) if isinstance(good, dict) else True
 
     def _sync_tpm(self, procs: dict) -> None:
         """T1: los dispositivos del TPM (con «estricto» o no) y, cada TPM_EXES_EVERY_S, los ejecutables que pasan si
@@ -3591,6 +3624,11 @@ class Keeper:
             for k in ("accounts_photo", "photos"):
                 if isinstance(d.get(k), dict):
                     self.sealed[k] = d.get(k)
+            if d.get("reseal"):
+                self.sealed["reseal"] = d.get("reseal")
+            now_ = time.time()
+            self.relay_grants = {h: g for h, g in (d.get("grants") or {}).items()
+                                 if isinstance(g, dict) and float(g.get("exp") or 0) > now_}
         for k in ("counters", "fails", "sk_counters"):
             v = d.get(k)
             if isinstance(v, dict):
@@ -3682,10 +3720,16 @@ class Keeper:
 
         def h(x) -> str:
             return hashlib.sha256(str(x).encode()).hexdigest()[:8]
+        sealed = getattr(self, "sealed", None) or {}
         return {"governs": bool(known),
                 "counters": {h(n): int(v) for n, v in (self.auth.get("counters") or {}).items()
                              if n in known and isinstance(v, int)},
-                "sk": {h(k): int(v) for k, v in (self.auth.get("sk_counters") or {}).items() if isinstance(v, int)}}
+                "sk": {h(k): int(v) for k, v in (self.auth.get("sk_counters") or {}).items() if isinstance(v, int)},
+                # cuentasfix4c: la huella de lo sellado (lo de ahora y lo que encontró al arrancar) y si el estado lleva
+                # el sello del TPM: el testigo avisa desde fuera si cambia con el gate parado
+                "sealed": _sealed_print(getattr(self, "_sealed_last", None)),
+                "sealed_start": _sealed_print({k: sealed.get(k) for k in ("accounts_photo", "photos") if k in sealed}),
+                "tpm": sealed.get("verdict") == "ok"}
 
     def watch_auth_file(self) -> None:
         """Verificación S-N9: gate-auth.json lo escribe solo el gate. Si cambia por otra mano (contadores a cero, la
@@ -3718,6 +3762,7 @@ class Keeper:
                 d = {"governs": bool(self.accts.get("accounts") or getattr(self, "accts_unknown", None)),
                      "dnsearly": bool(getattr(self, "dns_watch", False)), **self._sealed_memory(),
                      **{k: self.auth.get(k) or {} for k in ("counters", "fails", "sk_counters")},
+                     "grants": self._grants_to_keep(),
                      **({"prudent": self.auth["prudent"]} if self.auth.get("prudent") else {})}
             sealed = {k: d.get(k) for k in ("accounts_photo", "photos") if k in d}
             d = tpmseal.state_seal(GATE_SEAL, d, nv=getattr(self, "_auth_nv", None))
@@ -3729,6 +3774,24 @@ class Keeper:
         except (OSError, TypeError, ValueError):
             self._auth_dirty = self._auth_dirty or config.disk_resting()
             return False   # en memoria sigue valiendo: guardarlo es para después de un reinicio
+
+    def _grants_to_keep(self) -> dict:
+        """Los pases vivos, por la huella de su token (nunca el token): un anuncio que no llegó porque el gate se
+        reiniciaba lo puede reenviar el guardián con ese pase mientras no caduque (_relay_grant)."""
+        now = time.time()
+        return {hashlib.sha256(t.encode()).hexdigest(): {k: g.get(k) for k in ("account", "perm", "op", "full",
+                                                                                  "first_key", "exp")}
+                for t, g in (getattr(self, "grants", None) or {}).items() if g.get("exp", 0) > now}
+
+    def _relay_grant(self, token, pid) -> dict | None:
+        """Un pase del gate de antes de reiniciarse, que presenta el guardián en nombre de la orden que no llegó a
+        anunciar lo que escribió. Solo el guardián, y solo mientras el pase no caduque."""
+        if not isinstance(token, str) or not is_service(pid):
+            return None
+        g = (getattr(self, "relay_grants", None) or {}).get(hashlib.sha256(token.encode()).hexdigest())
+        if not isinstance(g, dict) or float(g.get("exp") or 0) <= time.time():
+            return None
+        return {**g, "pid": pid, "spent": False, "relayed": True}
 
     def _sealed_memory(self) -> dict:
         """U1/U4: lo que se sella para el arranque siguiente: la foto de las cuentas (sin sus secretos) y la de cada
@@ -3749,6 +3812,8 @@ class Keeper:
             if key in files and not _unknown(files.get(key)):
                 photos[key] = files.get(key)
         out["photos"] = photos
+        if getattr(self, "_reseal", None):
+            out["reseal"] = self._reseal
         return out
 
     def _persist_if_changed(self) -> None:
@@ -3797,7 +3862,9 @@ class Keeper:
         if key not in WATCHED:
             return {"ok": False, "why": "file"}
         g = self._grant(req.get("grant"), pid)
-        service = is_service(pid)
+        if g is None and req.get("relay"):
+            g = self._relay_grant(req.get("grant"), pid)   # lo que una orden escribió y el gate de antes no llegó a tomar
+        service = is_service(pid) and not (g and g.get("relayed"))
         w = self.watch.setdefault(key, {"sig": None, "since": 0.0, "told": None})
         if key == "accounts":
             if not self.accts.get("accounts"):
@@ -4126,10 +4193,11 @@ class Keeper:
         el guardián escribió mientras tanto no se le podía anunciar a un gate sin cuentas.
 
         Al arrancar (`against_seal`), lo del disco se compara con lo que el gate dejó sellado: lo que cambió con el gate
-        parado y pide cuenta no se toma (la foto es lo sellado, o desconocida si el estado no lleva el sello del TPM) y
-        es un aviso crítico; lo adopta una cuenta con su pase. Lo que solo endurece o es contabilidad, sí."""
+        parado y pide cuenta no se toma (la foto es lo sellado, con o sin TPM) y es un aviso crítico; lo adopta una
+        cuenta con su pase. Lo que solo endurece o es contabilidad, sí. Tras una bajada o una retirada con permiso (W2),
+        el disco, que se sella de nuevo."""
         sealed = (getattr(self, "sealed", None) or {}) if against_seal else {}
-        photos, trusted = sealed.get("photos") or {}, sealed.get("verdict") == "ok"
+        photos = {} if sealed.get("reseal") else (sealed.get("photos") or {})   # W2: tras bajar o quitar con permiso
         stopped = []
         for key in [k for k in WATCHED if k != "accounts"]:
             try:
@@ -4138,7 +4206,7 @@ class Keeper:
                 cur = None
             if key in photos and cur != photos[key] and not (not _unreadable(cur)
                                                              and self._hardens_from(key, photos[key], cur)):
-                self.files[key] = photos[key] if trusted else UNKNOWN
+                self.files[key] = photos[key]      # lo avalado, con o sin TPM (cuentasfix4c)
                 if not _unreadable(cur):
                     stopped.append((key, cur))
                 continue
@@ -4146,15 +4214,11 @@ class Keeper:
             # estricto) y el vigilante avisa en su primer repaso (su marca no es esa foto)
             self.files[key] = UNKNOWN if _unreadable(cur) else cur
         self.watch = {}
-        for key, cur in stopped:
-            what = _remote_differ(photos[key], cur) if key == "remote" else \
-                config_suspicious(photos[key], cur) if key == "config" else []
-            self.__dict__.setdefault("_early_events", []).append(
-                {"at": time.time(), "action": "self_state_tampered", "file": key,
-                 "what": [str(x)[:60] for x in what[:12]], "while_stopped": True})
-            # el vigilante no lo vuelve a contar: es el mismo contenido
-            self.watch[key] = {"sig": _watch_sig(key), "since": 0.0,
-                               "told": hashlib.sha256(json.dumps(cur, sort_keys=True, default=str).encode()).hexdigest()}
+        for key, _cur in stopped:
+            # el aviso lo da el vigilante si en START_GRACE_S no llega el anuncio que el gate de antes no tomó (lo reenvía
+            # el guardián con el pase de la orden): «cambiado con el gate parado»
+            self.watch[key] = {"sig": None, "since": time.time(), "told": None, "grace": START_GRACE_S,
+                               "stopped": True}
 
     def _hardens_from(self, key: str, held, cur) -> bool:
         """¿Pasar de `held` a `cur` solo endurece (o es contabilidad de Arx)?"""
@@ -4166,39 +4230,30 @@ class Keeper:
 
     def _accounts_against_seal(self) -> None:
         """Al arrancar: las cuentas del disco frente a las que el gate dejó selladas. Distintas (cambiadas con el gate
-        parado), o que faltan o no se leen: con el sello del TPM, el gate sigue con las suyas (se puede entrar, y revert
-        rehace el fichero); sin él, son desconocidas. En los dos casos, aviso crítico."""
+        parado), o que faltan o no se leen: el gate sigue con las suyas, con o sin TPM (se puede entrar, y revert rehace
+        el fichero), y avisa en crítico. Tras una bajada o una retirada con permiso (W2), el disco."""
         sealed = getattr(self, "sealed", None) or {}
         photo = sealed.get("accounts_photo")
-        if not isinstance(photo, dict) or not photo.get("accounts"):
+        if sealed.get("reseal") or not isinstance(photo, dict) or not photo.get("accounts"):
             return
-        trusted = sealed.get("verdict") == "ok"
         have = self.accts.get("accounts")
         if have and _accounts_photo(self.accts) == photo:
             return
         early = self.__dict__.setdefault("_early_events", [])
-        if have:
-            mine, now_ = photo["accounts"], self.accts.get("accounts") or {}
-            what = sorted(n for n in set(mine) | set(now_) if mine.get(n) != now_.get(n))
-            what += [k for k in sorted(set(photo.get("doc") or {}) | set(self.accts.get("doc") or {}))
-                     if (photo.get("doc") or {}).get(k) != (self.accts.get("doc") or {}).get(k)]
-            early.append({"at": time.time(), "action": "self_state_tampered", "file": "accounts",
-                          "what": what[:12], "while_stopped": True, **({} if trusted else {"at_start": True})})
-            if not trusted:
-                self.accts = {"accounts": {}, "secrets": {}, "doc": {}}
-                self.accts_unknown = {"while_stopped": True, "reported": True}
-                return
-        elif not trusted:
-            return                     # faltan o no se leen, sin sello: desconocidas (lo decide el arranque)
+        if have:   # cambiadas: el aviso, del vigilante tras START_GRACE_S (por si llega el anuncio que no se tomó)
+            self.watch["accounts"] = {"sig": None, "since": time.time(), "told": None, "grace": START_GRACE_S,
+                                      "stopped": True}
         else:
             early.append({"at": time.time(), "action": "self_state_tampered", "file": "accounts", "what": [],
                           **(self.accts_unknown or {"missing": True})})
         held = dict(getattr(self, "_held_start", None) or {})
-        try:   # como en snapshot: el secreto del disco si lo hay (un alta aún sin tomar), si no el que guarda el gate
+        try:
             disk = (read_capped(config.secrets_path()) or {}).get("accounts_totp") or {}
         except (ValueError, RecursionError):
             disk = {}
-        secrets_ = {n: disk.get(n) or held.get(n) for n in photo["accounts"]}
+        # W1: como al arrancar (snapshot con prefer_held): el secreto que guarda el gate por delante; el del disco, solo
+        # si el gate no tiene ninguno de esa cuenta (un alta que aún no tomó)
+        secrets_ = {n: held.get(n) or disk.get(n) for n in photo["accounts"]}
         self.accts = {**photo, "secrets": {n: v for n, v in secrets_.items() if isinstance(v, str) and v}}
         self.accts_unknown = None
 
@@ -4272,6 +4327,10 @@ class Keeper:
         out = {"ok": True, "accounts": bool(self.accts.get("accounts")), "permit": dict(p) if p else None}
         if p and not p.get("used_at"):
             p["used_at"] = now          # quien pregunta primero lo apunta y avisa: un aviso, no cuatro
+            # W2: la bajada o la retirada se está haciendo con permiso; otra versión (o ninguna) puede cambiar lo
+            # vigilado mientras tanto. Queda dicho, sellado: en el arranque siguiente se toma el disco y se sella de nuevo
+            self._reseal = {"what": what, "at": now}
+            self._persist_auth()
         return out
 
     def _trust(self, req: dict, pid) -> dict:
@@ -4387,16 +4446,19 @@ class Keeper:
                     self.files[key], same = cur, True
             if same:
                 w.update(since=0.0, told=None)
+                w.pop("grace", None)
+                w.pop("stopped", None)
                 continue
             if not w["since"]:
                 w["since"] = now
                 continue
-            if now - w["since"] < WATCH_GRACE_S:
+            if now - w["since"] < w.get("grace", WATCH_GRACE_S):
                 continue
             digest = hashlib.sha256(json.dumps(cur, sort_keys=True, default=str).encode()).hexdigest()
             if w["told"] != digest:
                 w["told"] = digest
-                self._event("self_state_tampered", file=key, what=[str(x)[:60] for x in what[:12]], **(mark or {}))
+                self._event("self_state_tampered", file=key, what=[str(x)[:60] for x in what[:12]], **(mark or {}),
+                            **({"while_stopped": True} if w.get("stopped") else {}))
         self._persist_if_changed()   # V3: lo que el vigilante tomó (lo que endurece, lo que vuelve), sellado ya
 
     def _as_sealed(self, key: str, cur) -> bool:
@@ -6880,6 +6942,11 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
     """En cada barrido del guardián: con la protección puesta (según la configuración con la que ARRANCÓ: cambiarla en
     disco no la quita) y sin ventana abierta, el drop-in está; si alguien lo quitó, vuelve y se avisa. 0.1.2: y si el
     gate se reinició con otras cuentas, también se avisa."""
+    try:     # lo que una orden escribió y el gate no llegó a tomar porque se reiniciaba (con el pase de la orden)
+        from arx import accounts
+        accounts.relay_pending()
+    except Exception as _err:  # noqa: BLE001 - reenviarlo nunca rompe el barrido
+        vitals.swallowed("selfprotect.keep_dropin", _err)
     try:     # con o sin autoprotección: el gate es quien comprueba las cuentas
         extra = gate_restart_findings(ask_gate({"op": "status"}))
     except Exception:  # noqa: BLE001 - mirar al gate nunca rompe el barrido

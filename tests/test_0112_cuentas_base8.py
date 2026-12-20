@@ -23,6 +23,7 @@ from _cuentas_fake import KEY, _Gate  # noqa: E402
 from test_0112_cuentas_base7 import as_tpm, repeated  # noqa: E402
 
 GRACE = selfprotect.WATCH_GRACE_S + 1
+START = selfprotect.START_GRACE_S + 1
 
 
 def gate_state() -> dict:
@@ -49,15 +50,16 @@ class V1OnlyExactlyWhatWasSealedComesBack(_Restart):
         good = json.loads(p.read_text())
         repeated(p)
         self.restart()
-        self.assertEqual(self.k.files["config"], selfprotect.UNKNOWN)
+        sealed = self.k.files["config"]
+        self.assertEqual(sealed, selfprotect._project("config", good))              # lo sellado, también sin TPM
         loose = copy.deepcopy(good)
-        loose.setdefault("modules", {})["guard"] = "observe"
+        loose.setdefault("channels", {})["loosen"] = "code"
         loose["gate"] = {"mode": "off"}
         self.assertEqual(selfprotect._enforced(loose), selfprotect._enforced(good))
         p.write_text(json.dumps(loose))
         self.watch()
-        self.watch(after=GRACE)
-        self.assertEqual(self.k.files["config"], selfprotect.UNKNOWN)               # no vuelve
+        self.watch(after=START)
+        self.assertEqual(self.k.files["config"], sealed)                            # no se toma
         self.assertFalse(self.ask({"op": "attest", "file": "config"})["same"])
         self.assertTrue([e for e in self.tampered() if e.get("file") == "config"])
 
@@ -73,8 +75,8 @@ class V1OnlyExactlyWhatWasSealedComesBack(_Restart):
         self.restart()
         config.load_config()                                                       # vuelve el .bak (lo de antes)
         self.watch()
-        self.watch(after=GRACE)
-        self.assertEqual(self.k.files["config"], selfprotect.UNKNOWN)
+        self.watch(after=START)
+        self.assertEqual(self.k.files["config"]["modules"]["guard"], "enforce")     # sigue lo último avalado
         self.assertFalse(self.ask({"op": "attest", "file": "config"})["same"])
 
 
@@ -93,19 +95,17 @@ class V2WhatWasSealedWithoutTheTpm(_Restart):
                 mock.patch.object(tpmseal, "nv_read", lambda: 0):
             self.assertEqual(tpmseal.state_open(selfprotect.GATE_SEAL, state)[0], "unsealed")   # de antes de sellar
 
-    def test_without_the_tpm_a_loosened_seal_loosens_nothing(self):
-        self.sealed_once()
+    def test_with_the_tpm_a_state_without_its_seal_is_not_believed(self):
+        self.sealed_once(tpm=True)
         path = config.state_dir() / accounts.GATE_STATE
         d = json.loads(path.read_text())
-        cfg = d["photos"]["config"]
-        cfg["protect"] = {"enabled": False}
-        cfg.setdefault("accounts", {})["require_key"] = False
+        d.pop("tpm", None)
+        d["photos"]["config"]["protect"] = {"enabled": False}
         path.write_text(json.dumps(d))
         repeated(config.config_path())
-        self.assertTrue(selfprotect.settings(selfprotect.gate_config())["enabled"])
-        self.restart()
-        self.assertTrue(self.k._require_key())
-        self.assertTrue(self.k._tpm_strict())
+        with mock.patch.object(tpmseal, "available", lambda: True), \
+                mock.patch.object(tpmseal, "_state_key", lambda name, create: (b"k" * 32, "tpm2")):
+            self.assertTrue(selfprotect.settings(selfprotect.gate_config())["enabled"])   # «forged»: lo más estricto
 
 
 class V3WhatIsVouchedForIsSealedAtOnce(_Restart):
@@ -168,20 +168,24 @@ class ChangedWhileTheGateWasStopped(_Restart):
         self.restart(tpm=True)
         self.assertEqual(self.k.files["config"], good)
         self.assertFalse(self.ask({"op": "attest", "file": "config"})["same"])
+        self.watch()
+        self.assertFalse([e for e in self.k.events if e.get("while_stopped")])     # espera al anuncio que no llegó
+        self.watch(after=START)
         told = [e for e in self.k.events if e["action"] == "self_state_tampered" and e.get("while_stopped")]
         self.assertEqual([e["file"] for e in told], ["config"])
         f = selfprotect.findings(told)[0]
         self.assertEqual(f["sev"], "crit")
         self.assertIn("no estaba en marcha", f["detail"])
-        self.watch()
-        self.watch(after=GRACE)
+        self.watch(after=START + 10)
         self.assertEqual(len([e for e in self.tampered() if e.get("file") == "config"]), 1)   # una vez
 
-    def test_without_the_tpm_it_is_unknown(self):
+    def test_without_the_tpm_too_the_photo_is_what_was_sealed(self):
         self.sealed_once()
-        self._loosen_config()
+        good = self._loosen_config()
         self.restart()
-        self.assertEqual(self.k.files["config"], selfprotect.UNKNOWN)
+        self.assertEqual(self.k.files["config"], good)
+        self.watch()
+        self.watch(after=START)
         self.assertTrue([e for e in self.k.events if e.get("while_stopped")])
 
     def test_what_only_hardens_or_is_bookkeeping_is_taken(self):
@@ -214,6 +218,8 @@ class ChangedWhileTheGateWasStopped(_Restart):
         p.write_text(json.dumps(d))
         self.restart(tpm=True)
         self.assertNotIn("configure", self.k.accts["accounts"]["luis"].get("perms") or [])
+        self.watch()
+        self.watch(after=START)
         self.assertTrue([e for e in self.k.events if e.get("while_stopped") and e.get("file") == "accounts"])
         self.now += 30
         self.assertEqual(self.login("mperez", KEY, "accounts", "account passwd"), "mperez")   # se sigue entrando
@@ -232,15 +238,17 @@ class ChangedWhileTheGateWasStopped(_Restart):
                 self.assertNotIn("configure", (self.k.accts["accounts"].get("luis") or {}).get("perms") or [])
                 p.write_bytes(good)
 
-    def test_accounts_changed_while_stopped_without_the_tpm_are_unknown(self):
+    def test_accounts_changed_while_stopped_without_the_tpm_keep_the_sealed_ones_too(self):
         self.sealed_once()
         p = accounts._path()
         d = json.loads(p.read_text())
         d["accounts"]["luis"]["perms"] = ["read", "decide", "configure"]
         p.write_text(json.dumps(d))
         self.restart()
-        self.assertEqual(self.k.accts["accounts"], {})
-        self.assertIsNotNone(self.k.accts_unknown)
+        self.assertIsNone(self.k.accts_unknown)
+        self.assertNotIn("configure", self.k.accts["accounts"]["luis"].get("perms") or [])
+        self.now += 30
+        self.assertEqual(self.login("mperez", KEY, "accounts", "account passwd"), "mperez")
 
     def test_other_accounts_put_in_their_place_while_stopped_get_nobody_in(self):
         self.sealed_once()

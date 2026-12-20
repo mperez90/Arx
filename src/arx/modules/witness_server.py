@@ -593,6 +593,14 @@ class Witness:
             self.alert(a, "crit", None, tr("its gate was restarted and came back with its record of used codes set back "
                                            "(or without the mark that the server is governed by Arx accounts): someone "
                                            "with root edited it while the gate was stopped"))
+        oa, na = old.get("auth") or {}, new.get("auth") or {}
+        if isinstance(oa, dict) and isinstance(na, dict):
+            if oa.get("tpm") is True and na.get("tpm") is False:
+                self.alert(a, "crit", None, tr("its gate was restarted and its state no longer carries the TPM seal: "
+                                               "someone with root may have rewritten it while the gate was stopped"))
+            elif oa.get("sealed") and na.get("sealed_start") and oa.get("sealed") != na.get("sealed_start"):
+                self.alert(a, "high", None, tr("its gate was restarted and found a sealed record different from the one "
+                                               "it had: it may have been changed while the gate was stopped"))
         if old.get("files") and new.get("files") and old.get("files") != new.get("files"):
             self.alert(a, "high", None, tr("its gate was restarted and now trusts a different configuration, mode or "
                                            "pause than before: they may have been written while it was stopped"))

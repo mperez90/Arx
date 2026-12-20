@@ -7304,6 +7304,14 @@ ES = {
         " (o vuelve a crearlo desde lo que tiene la autoprotección:  sudo arx protect revert)",
     "arx: {path} cannot be read the way Arx reads it now ({why}) and was left as it is: fix it by hand{extra}":
         "arx: {path} no se puede leer como lo lee Arx ahora ({why}) y se ha dejado como está: arréglalo a mano{extra}",
+    "its gate was restarted and its state no longer carries the TPM seal: someone with root may have rewritten it while "
+    "the gate was stopped":
+        "su gate se reinició y su estado ya no lleva el sello del TPM: alguien con root puede haberlo reescrito con el "
+        "gate parado",
+    "its gate was restarted and found a sealed record different from the one it had: it may have been changed while "
+    "the gate was stopped":
+        "su gate se reinició y encontró un estado sellado distinto del que tenía: puede haberse cambiado con el gate "
+        "parado",
     "another Arx process is changing {file} right now: nothing was written. Try again in a moment":
         "otro proceso de Arx está cambiando {file} ahora mismo: no se escribió nada. Prueba otra vez en un momento",
     "{file}: self-protection has nothing it vouches for since it started (it could not read it then). Once it is as it "

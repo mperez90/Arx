@@ -1,12 +1,16 @@
 #!/bin/bash
 # Dentro de la VM, como root: Arx de la versión anterior (su paquete), en guardia y con cuentas; config.json pasado a
 # mano a UTF-16 con una clave repetida y accounts.json con la marca BOM y una clave repetida (y su copia .bak con otra);
-# después, el paquete nuevo. Lo llama lab/migrate-upgrade-lab.sh.
-#   upgrade.sh deb|rpm OLD NEW
+# después, el paquete nuevo. Con DOWN (el paquete publicado de una versión anterior): bajar a ella con el permiso de la
+# cuenta, cambiar allí la configuración y la clave, y volver; el gate nuevo toma lo de esa versión sin avisos ni bloqueo.
+# Al final, con el gate parado, la autoprotección apagada a mano: el gate arranca con ella puesta y lo avisa. Lo llama
+# lab/migrate-upgrade-lab.sh.
+#   upgrade.sh deb|rpm OLD NEW [DOWN]
 set -u
-KIND=$1; OLD=$2; NEW=$3
+KIND=$1; OLD=$2; NEW=$3; DOWN=${4:-}
 ACCT=labadmin
 KEY="una clave larga del laboratorio"
+NEWKEY="otra clave larga del laboratorio, la de la otra versión"
 PASS=0; FAIL=0
 ok() { echo "  ✓ $1"; PASS=$((PASS + 1)); }
 bad() { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
@@ -35,6 +39,40 @@ lenient() {  # como leía la versión anterior
     "$PY" -c "import json, sys; print(json.dumps(json.loads(open('$1', 'rb').read()), sort_keys=True))"
 }
 
+# un código nuevo de la cuenta (uno por ventana de 30 s), con el secreto del fichero de alta de `arx setup`
+fresh() {
+    local w; w=$(( $(date +%s) / 30 ))
+    if [ "$w" = "$(cat /root/lab-win 2>/dev/null)" ]; then sleep $(( 30 - $(date +%s) % 30 + 1 )); w=$(( $(date +%s) / 30 )); fi
+    echo "$w" > /root/lab-win
+    "$PY" -c "import base64, time, hmac, hashlib, struct, re
+s = re.search('secret=([A-Z2-7]+)', open('/etc/arx/enroll-$ACCT.txt').read()).group(1)
+h = hmac.new(base64.b32decode(s), struct.pack('>Q', int(time.time() // 30)), hashlib.sha1).digest(); o = h[-1] & 15
+print(str((struct.unpack('>I', h[o:o + 4])[0] & 0x7FFFFFFF) % 10 ** 6).zfill(6))"
+}
+acct() {   # acct CLAVE orden…: la orden con la cuenta (su clave y un código nuevo)
+    local k=$1 c; shift; c=$(fresh)
+    printf '%s\n%s\n' "$k" "$c" | ARX_LANG=en ARX_ACCOUNT="$ACCT" arx "$@" 2>&1
+}
+unlock_with() {   # la ventana con esa clave («Open for») y cerrarla en seguida
+    local r; r=$(acct "$1" protect unlock); arx protect lock >/dev/null 2>&1
+    grep -q 'Open for' <<<"$r" && return 0
+    sed 's/^/    · /' <<<"$r" | tail -6 >&2; return 1
+}
+gate_q() {   # gate_q EXPRESIÓN: con la respuesta del gate a «status» en r
+    "$PY" -c "import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz')
+from arx.modules import selfprotect
+r = selfprotect.ask_gate({'op': 'status'}, timeout=10) or {}
+sys.exit(0 if ($1) else 1)"
+}
+attest_same() {
+    "$PY" -c "import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz')
+from arx.modules import selfprotect
+r = selfprotect.ask_gate({'op': 'attest', 'file': 'config'}, timeout=10) or {}
+sys.exit(0 if r.get('same') is $1 else 1)"
+}
+stopped_alerts() { grep -c "changed while Arx's gate was not running" /var/lib/arx/incidents.jsonl 2>/dev/null || true; }
+waitfor() { local t=$1; shift; for _ in $(seq "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
+
 same_keys() {   # same_keys FICHERO ANTES CLAVE…: esas claves valen lo mismo
     local f=$1 before=$2; shift 2
     "$PY" -c "import json, sys
@@ -52,7 +90,7 @@ sys.exit(0 if {n: a.get('role') for n, a in now.items()} == {n: a.get('role') fo
 remove_arx
 echo "▸ la versión anterior"
 install_pkg "$OLD" >/tmp/arxlab-mig-old.log 2>&1 || { bad "no se instaló $OLD"; tail -5 /tmp/arxlab-mig-old.log; exit 1; }
-( umask 077; printf '{"lang": "en", "admin_name": "%s", "admin_key": "%s", "baseline_days": 1, "tier": "core", "min_sev": "high", "ip_response": "block"}\n' \
+( umask 077; printf '{"lang": "en", "admin_name": "%s", "admin_key": "%s", "baseline_days": 1, "tier": "core", "min_sev": "high", "ip_response": "block", "require_key": false}\n' \
     "$ACCT" "$KEY" > /root/answers.json )
 arx setup --answers /root/answers.json >/dev/null 2>&1; rm -f /root/answers.json
 arx service install >/dev/null 2>&1
@@ -109,27 +147,57 @@ sys.exit(0 if r.get('accounts') else 1)"
 check "arx status responde" arx status
 echo "  después: $(arx --version 2>/dev/null | head -1)"
 
-echo "▸ escrito con el gate parado"
+if [ -n "$DOWN" ]; then
+    echo "▸ bajar con permiso a $(basename "$DOWN"), cambiar allí y volver"
+    R=$(acct "$KEY" authorize-upgrade --to "$(basename "$DOWN" | sed 's/^arx_//; s/_all.deb$//')")
+    sed 's/^/    | /' <<<"$R" | tail -3
+    check "el permiso de bajar, con la cuenta" grep -q "allowed going back to Arx" <<<"$R"
+    install_pkg "$DOWN" >/tmp/arxlab-mig-down.log 2>&1
+    check "la versión anterior se instala con el permiso" bash -c "dpkg -l arx 2>/dev/null | grep -q '^ii  arx  *$(basename "$DOWN" | sed 's/^arx_//; s/_all.deb$//')'"
+    check "su guardián en marcha" waitfor 60 systemctl is-active --quiet arx
+    sleep 5
+    R=$(acct "$KEY" config set autonomy.mode assisted)
+    check "allí, la configuración cambiada con la cuenta" grep -q '"assisted"' /etc/arx/config.json
+    c=$(fresh)
+    R=$(printf '%s\n%s\n%s\n%s\n' "$KEY" "$c" "$NEWKEY" "$NEWKEY" | ARX_LANG=en ARX_ACCOUNT="$ACCT" arx account passwd 2>&1)
+    check "allí, la clave de la cuenta cambiada" grep -q "✓" <<<"$R"
+    BEFORE_UP=$(stopped_alerts)
+    install_pkg "$NEW" >/tmp/arxlab-mig-up.log 2>&1
+    check "de vuelta al paquete nuevo" test "$?" = 0
+    check "arx-gate activo de vuelta" waitfor 60 systemctl is-active --quiet arx-gate
+    check "el gate tiene las cuentas de vuelta" waitfor 30 gate_q "r.get('accounts')"
+    check "el gate avala la configuración de la otra versión" waitfor 30 attest_same True
+    check "la clave nueva vale (sin bloqueo)" unlock_with "$NEWKEY"
+    sleep 100   # lo que espera el gate al arrancar antes de avisar de lo cambiado con él parado
+    check "la configuración de la otra versión sigue en el disco" grep -q '"assisted"' /etc/arx/config.json
+    check "sin aviso de «cambiado con el gate parado»" test "$(stopped_alerts)" = "$BEFORE_UP"
+fi
+
+echo "▸ escrito con el gate parado (la autoprotección apagada a mano)"
 sleep 5
+if gate_q "r.get('loaded')"; then KERNEL=1; else KERNEL=0; fi
+BEFORE_STOP=$(stopped_alerts)
 systemctl stop arx-gate
 "$PY" - <<'PYSTOP'
 import json
 p = "/etc/arx/config.json"
 d = json.load(open(p, "rb"))
 d.setdefault("channels", {})["loosen"] = "code"       # afloja: pide cuenta
+d.setdefault("protect", {})["enabled"] = False         # la autoprotección, apagada a mano
 open(p, "w").write(json.dumps(d))
 PYSTOP
-MARK_T=$(date -u +%Y-%m-%dT%H:%M:%S)
 systemctl start arx-gate
 sleep 3
 check "arx-gate vuelve a arrancar" systemctl is-active --quiet arx-gate
-check "el gate no avala lo escrito con él parado" "$PY" -c "import sys; sys.path.insert(0, '/usr/lib/arx/arx.pyz')
-from arx.modules import selfprotect
-r = selfprotect.ask_gate({'op': 'attest', 'file': 'config'}, timeout=10) or {}
-sys.exit(0 if r.get('same') is False else 1)"
+check "el gate no avala lo escrito con él parado" attest_same False
+if [ "$KERNEL" = 1 ]; then
+    check "el gate arranca con la autoprotección en el núcleo" waitfor 20 gate_q "r.get('loaded')"
+else
+    check "el gate arranca con la autoprotección puesta" waitfor 20 gate_q "not str(r.get('why') or '').startswith('off')"
+fi
 seen=1
-for _ in $(seq 30); do
-    if grep -q "changed while Arx's gate was not running" /var/lib/arx/incidents.jsonl 2>/dev/null; then seen=0; break; fi
+for _ in $(seq 60); do
+    if [ "$(stopped_alerts)" -gt "$BEFORE_STOP" ]; then seen=0; break; fi
     sleep 3
 done
 check "aviso crítico de «cambiado con el gate parado»" test "$seen" = 0

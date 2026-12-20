@@ -2447,7 +2447,7 @@ def run_service(cfg: dict | None = None) -> int:
                 if due:
                     last_files = time.monotonic()
                 try:
-                    g.cfg = selfprotect.read_config_capped() or g.cfg   # Y3: con tope; si no se lee, lo de antes
+                    g.cfg = keeper.config_in_force(g.cfg)   # W4: la avalada, no la del disco (Y3: con tope)
                     g.policy = Policy(g.cfg)
                     g.brake_sync()
                     keeper.sync(g.cfg)

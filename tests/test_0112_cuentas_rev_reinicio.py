@@ -49,7 +49,7 @@ class S3_TheFingerprintCoversTheWholePhoto(_Restart):
         self.start()
         self.sweep()
         self.by_hand(change)
-        self.restart_gate()
+        self.restart_gate(without_its_state=True)
         return self.sweep()
 
     def test_a_forged_seed(self):
@@ -68,7 +68,7 @@ class S3_TheFingerprintCoversTheWholePhoto(_Restart):
         sec = config.load_secrets()
         sec["accounts_totp"]["mperez"] = totp.new_secret()
         config.save_secrets(sec)
-        self.restart_gate()
+        self.restart_gate(without_its_state=True)
         self.assertTrue(self.sweep())
 
 
@@ -117,7 +117,7 @@ class S3_TheGuardianRemembersAcrossRestarts(_Restart):
         self.sweep()
         selfprotect._gate_seen.update(started=None, accounts=None)       # el guardián se reinicia (actualización)
         self.by_hand(lambda d: d["accounts"].__setitem__("intruso", {**d["accounts"]["mperez"], "name": "intruso"}))
-        self.restart_gate()
+        self.restart_gate(without_its_state=True)
         f = self.sweep()
         self.assertEqual(f[0]["sev"], "crit")
 
@@ -135,7 +135,7 @@ class S3_TheGuardianRemembersAcrossRestarts(_Restart):
         g1 = selfprotect.gate_beat()
         self.assertEqual(set(g1), {"started", "accounts", "files", "auth"})
         self.by_hand(lambda d: d["accounts"].__setitem__("intruso", {**d["accounts"]["mperez"], "name": "intruso"}))
-        self.restart_gate()
+        self.restart_gate(without_its_state=True)
         self.sweep()
         g2 = selfprotect.gate_beat()
         alerts = []
@@ -394,7 +394,7 @@ class N5_TheWitnessKeepsWhatItSaw(_Restart):
         cfg.setdefault("channels", {})["loosen"] = "code"
         with mock.patch.dict(accounts._GATE, {"seen": False}):
             config.save_config(cfg)
-        self.restart_gate()
+        self.restart_gate(without_its_state=True)
         g2 = selfprotect.gate_beat(ask=True)
         w, alerts = self.witness()
         w._gate_transition({"last": {"gate": g1}}, {"gate": g2})

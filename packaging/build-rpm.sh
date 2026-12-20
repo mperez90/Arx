@@ -106,6 +106,9 @@ install -D -m 0644 $TOP/stage/maintainers.sig %{buildroot}/usr/lib/arx/keys/main
 %dir /usr/lib/arx/keys
 
 %pre
+# 0.1.2 (W3): la instalación de este paquete, para el paso de lo vigilado a la forma estricta (arx migrate-state): esta
+# versión, ahora. La quita el %post
+mkdir -p /run/arx 2>/dev/null && printf '%s\n' "$VERSION" > /run/arx/package-transaction 2>/dev/null || :
 # \$1 = 1 instalación, ≥ 2 actualización. Antes de sustituir el archive (zipimport lo reabre en cada import perezoso,
 # B63): el gate se para y el guardián se para con una parada planeada y una marca para volver a arrancarlo, como el
 # preinst del .deb. También en una instalación (\$1 = 1) que sustituye a un Arx instalado a mano que ya corre.
@@ -225,6 +228,7 @@ if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
     fi
   fi
 fi
+rm -f /run/arx/package-transaction
 if [ "\$1" -eq 1 ]; then
   cat <<'MSG'
 

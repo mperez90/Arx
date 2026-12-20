@@ -4,7 +4,9 @@
 # VMs de Lima. En cada una: la versión anterior en guardia y con cuentas; config.json pasado a mano a UTF-16 con una
 # clave repetida, su copia .bak con una clave repetida y accounts.json con la marca BOM y una clave repetida; después,
 # el paquete nuevo. Pasa si la actualización dice que los pasó, los tres quedan en forma estricta diciendo lo mismo, los
-# originales se guardan aparte, nada se aparta como dañado y arx y arx-gate arrancan con las cuentas.
+# originales se guardan aparte, nada se aparta como dañado y arx y arx-gate arrancan con las cuentas. En el .deb, además,
+# la bajada con permiso al paquete publicado de ARX_MIG_DOWN (0.1.1.1), un cambio allí y la vuelta; y en los dos, la
+# autoprotección apagada a mano con el gate parado.
 # Las VMs se crean si no están y se borran al terminar (ARX_LAB_KEEP=1 para dejarlas).
 #   bash lab/migrate-upgrade-lab.sh            ARX_MIG_ONLY=deb bash lab/migrate-upgrade-lab.sh
 set -uo pipefail
@@ -12,6 +14,8 @@ cd "$(dirname "$0")/.."
 FROM=${ARX_MIG_FROM:-ab05a016}
 FROMV=${ARX_MIG_FROMV:-0.1.2rc3}
 TO=${ARX_MIG_TO:-0.1.2rc4}
+DOWNV=${ARX_MIG_DOWN:-0.1.1.1}
+HOSTW=$(mktemp -d); trap 'rm -rf "$HOSTW"' EXIT
 VMS=("${ARX_MIG_DEB:-cf4-d13}:deb:debian-13" "${ARX_MIG_RPM:-cf4-a10}:rpm:almalinux-10")
 RC=0
 
@@ -49,15 +53,22 @@ for spec in "${VMS[@]}"; do
         vb "cp \$(ls /tmp/arxold/dist/arx_*_all.deb | grep -v '/arx_all.deb') /var/tmp/arxlab-mig/
             cp \$(ls /tmp/arxnew/dist/arx_*_all.deb | grep -v '/arx_all.deb') /var/tmp/arxlab-mig/"
         OLD=/var/tmp/arxlab-mig/arx_${FROMV/rc/~rc}_all.deb; NEW=/var/tmp/arxlab-mig/arx_${TO/rc/~rc}_all.deb
+        DOWN=""
+        if [ -n "$DOWNV" ] && { [ -s "$HOSTW/arx_${DOWNV}_all.deb" ] \
+                || gh release download "v$DOWNV" -p arx_all.deb -O "$HOSTW/arx_${DOWNV}_all.deb" >/dev/null 2>&1; }; then
+            limactl copy "$HOSTW/arx_${DOWNV}_all.deb" "$VM:/tmp/arx_${DOWNV}_all.deb" >/dev/null 2>&1 \
+                && vb "mv /tmp/arx_${DOWNV}_all.deb /var/tmp/arxlab-mig/" && DOWN=/var/tmp/arxlab-mig/arx_${DOWNV}_all.deb
+        fi
+        [ -n "$DOWNV" ] && [ -z "$DOWN" ] && { echo "  ✗ sin el paquete publicado de $DOWNV"; RC=1; }
     else
         # con su nombre de paquete de Arx (arx-<versión>…rpm): así se reconoce la instalación del paquete
         vb "mkdir -p /var/tmp/arxlab-mig/old /var/tmp/arxlab-mig/new
             cp \$(ls /tmp/arxold/dist/*.rpm | grep -v src.rpm | head -1) /var/tmp/arxlab-mig/old/
             cp \$(ls /tmp/arxnew/dist/*.rpm | grep -v src.rpm | head -1) /var/tmp/arxlab-mig/new/"
-        OLD=$(vb "ls /var/tmp/arxlab-mig/old/*.rpm"); NEW=$(vb "ls /var/tmp/arxlab-mig/new/*.rpm")
+        OLD=$(vb "ls /var/tmp/arxlab-mig/old/*.rpm"); NEW=$(vb "ls /var/tmp/arxlab-mig/new/*.rpm"); DOWN=""
     fi
     vb "cp /tmp/arxnew/lab/migrate-upgrade/upgrade.sh /var/tmp/arxlab-mig/"
-    limactl shell "$VM" sudo timeout 1800 bash /var/tmp/arxlab-mig/upgrade.sh "$KIND" "$OLD" "$NEW" || RC=1
+    limactl shell "$VM" sudo timeout 1800 bash /var/tmp/arxlab-mig/upgrade.sh "$KIND" "$OLD" "$NEW" "$DOWN" || RC=1
     vb "rm -rf /tmp/arxold /tmp/arxnew /var/tmp/arxlab-mig /tmp/arxlab-mig-*.log"
     if [ "${ARX_LAB_KEEP:-0}" != 1 ]; then
         limactl stop "$VM" >/dev/null 2>&1; limactl delete "$VM" >/dev/null 2>&1
