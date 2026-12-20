@@ -1369,6 +1369,53 @@ class TheWatchWaitsForTheGatesDirectories(t._Clean):
         self.assertFalse(seen["resting"][-1])
 
 
+class TheStateDirectoryStillToBeMounted(t._Clean):
+    """Antes de la red (arx-firewall), el montaje de red de /var/lib/arx aún no ha llegado: lo que hay en su lugar no es
+    el estado de este arranque. La reposición no lo lee ni escribe en él (el guardián repone lo contenido al arrancar)."""
+
+    def setUp(self):
+        super().setUp()
+        self.fstab = os.path.join(self.d, "fstab")
+        self.info = os.path.join(self.d, "mountinfo")
+        with open(self.fstab, "w") as f:
+            f.write("# fstab\nUUID=1 / ext4 defaults 0 1\n/srv/arxlib.img /var/lib/arx ext4 loop,_netdev 0 0\n"
+                    "/srv/data.img /data ext4 loop 0 0\n/srv/extra.img /var/lib/arx/x ext4 noauto 0 0\n"
+                    "/swapfile none swap sw 0 0\n")
+        self.mounted(["/", "/data"])
+        for p in (mock.patch.object(selfprotect, "FSTAB", self.fstab),
+                  mock.patch.object(selfprotect, "MOUNTINFO", self.info)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def mounted(self, where):
+        with open(self.info, "w") as f:
+            for i, w in enumerate(where):
+                f.write(f"{20 + i} 1 254:{i} / {w} rw - ext4 /dev/x rw\n")
+
+    def test_the_mounts_still_to_come(self):
+        self.assertEqual(selfprotect.mounts_to_come(["/var/lib/arx"]), ["/var/lib/arx"])
+        self.assertEqual(selfprotect.mounts_to_come(["/var/log/arx"]), [])
+        self.mounted(["/", "/data", "/var/lib/arx"])
+        self.assertEqual(selfprotect.mounts_to_come(["/var/lib/arx"]), [])
+        os.unlink(self.fstab)
+        self.assertEqual(selfprotect.mounts_to_come(["/var/lib/arx"]), [])
+
+    def test_the_restore_before_the_network_leaves_it_to_the_guard(self):
+        from arx.modules import response
+        from arx.modules.response import confinement
+        recorded, restored = [], []
+        with mock.patch.object(confinement._base, "_is_linux_root", lambda: True), \
+                mock.patch.object(confinement.nft, "_nft_available", lambda: True), \
+                mock.patch.object(confinement.nft, "_nft_setup", lambda: True), \
+                mock.patch.object(confinement, "_nft_setup_confine", lambda: True), \
+                mock.patch.object(config, "existing_state_dir", lambda: "/var/lib/arx"), \
+                mock.patch.object(confinement.nft, "restore_kernel_blocks", lambda: restored.append(1) or {}), \
+                mock.patch.object(confinement._base, "record", lambda e: recorded.append(e)):
+            msg = response.boot_restore()
+        self.assertIn("/var/lib/arx aún no está montado", msg)
+        self.assertEqual((recorded, restored), ([], []))
+
+
 class NothingStartsSysinitAgain(t._Clean):
     """Tras un apagado cancelado después de parar sysinit.target, arrancar cualquier servicio con las dependencias por
     defecto (también por D-Bus, como timedatectl con systemd-timedated) volvería a arrancar sysinit.target y

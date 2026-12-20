@@ -4733,6 +4733,36 @@ def active_mounts(paths: list[str]) -> list[str]:
     return out
 
 
+FSTAB = "/etc/fstab"
+MOUNTINFO = "/proc/self/mountinfo"
+
+
+def mounts_to_come(paths: list[str]) -> list[str]:
+    """De los montajes que /etc/fstab declara para esas rutas o sus antecesores (salvo / y los noauto), los que aún no
+    están montados: uno de red, que llega con la red, o uno con nofail. Hasta que lleguen, lo que hay en su lugar no es
+    lo de este arranque. Sin poder leerlos, ninguno."""
+    def unescape(x: str) -> str:
+        return _MOUNTINFO_ESC.sub(lambda m: chr(int(m.group(1), 8)), x)
+    try:
+        with open(MOUNTINFO, encoding="utf-8", errors="replace") as f:
+            mounted = {unescape(line.split()[4]) for line in f if len(line.split()) > 4}
+        with open(FSTAB, encoding="utf-8", errors="replace") as f:
+            table = [line.split() for line in f if line.strip() and not line.lstrip().startswith("#")]
+    except OSError:
+        return []
+    wanted = [os.path.normpath("/" + str(p).lstrip("/")) for p in paths]
+    out = []
+    for fields in table:
+        if len(fields) < 3 or fields[2] == "swap" or "noauto" in (fields[3].split(",") if len(fields) > 3 else []):
+            continue
+        where = os.path.normpath(unescape(fields[1]))
+        if where == "/" or where in out or where in mounted:
+            continue
+        if any(w == where or w.startswith(where.rstrip("/") + "/") for w in wanted):
+            out.append(where)
+    return out
+
+
 def local_fs_ready() -> bool:
     """¿Puede arrancarse algo con «replace» sin arrastrar un local-fs.target que falle? En marcha, o con todo lo que
     requiere (sus montajes) en marcha. Sin poder saberlo, no."""
