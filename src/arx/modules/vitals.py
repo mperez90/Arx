@@ -695,6 +695,35 @@ def own_memory(cg: str | None = None) -> dict:
     out["events_high"], out["events_max"], out["oom_kill"] = (_int(ev.get("high")), _int(ev.get("max")),
                                                                _int(ev.get("oom_kill")))
     out["pressure"] = _pressure(_read(f"{cg}/memory.pressure"))
+    out["above"] = _caps_above(cg)
+    return out
+
+
+def _caps_above(cg: str) -> dict:
+    """Revisión R6c: los topes de los cgroups de encima (system.slice…), que también limitan al guardián: {directorio:
+    {clave: valor}}, del más cercano al de más arriba; solo los que tienen alguno (None = sin tope, no se guarda)."""
+    out: dict = {}
+    root = CGROUP_ROOT.rstrip("/")
+    d = os.path.dirname(cg.rstrip("/"))
+    while d.startswith(root + "/"):
+        caps = {}
+        for key, name in _CAP_FILES.items():
+            raw = (_read(f"{d}/{name}") or "").strip()
+            if raw not in ("", "max") and _int(raw) is not None:
+                caps[key] = _int(raw)
+        if caps:
+            out[d] = caps
+        d = os.path.dirname(d)
+    return out
+
+
+def effective_caps(m: dict | None) -> dict:
+    """El tope que de verdad tiene el guardián, por clave: el menor de su cgroup y de los de encima (None = sin tope)."""
+    m = m or {}
+    out = {}
+    for key in _CAP_FILES:
+        vals = [v for v in [m.get(key)] + [c.get(key) for c in (m.get("above") or {}).values()] if isinstance(v, int)]
+        out[key] = min(vals) if vals else None
     return out
 
 
@@ -795,7 +824,7 @@ UINT64_MAX = (1 << 64) - 1
 _started = time.monotonic()
 _mem: dict = {"reading": None, "level": "ok", "reason": None, "episode": None, "clear_since": None, "pending": None,
               "held": None, "episode_sev": None}
-_caps: dict = {"unit": None, "first": None, "told": set(), "asked": None}
+_caps: dict = {"unit": None, "first": None, "told": set(), "asked": None, "above": {}}
 UNIT_CAPS_RETRY_S = 300.0        # sin respuesta de systemd (un contenedor sin él), no se le vuelve a preguntar antes
 
 
@@ -813,9 +842,9 @@ def boot_id() -> str:
 
 
 def memory_limit(m: dict | None) -> int | None:
-    """El tope efectivo: el menor de memory.high y memory.max (None = sin tope)."""
-    m = m or {}
-    caps = [v for v in (m.get("high"), m.get("max")) if isinstance(v, int) and v > 0]
+    """El tope efectivo: el menor de memory.high y memory.max, de su cgroup y de los de encima (None = sin tope)."""
+    eff = effective_caps(m)
+    caps = [v for v in (eff.get("high"), eff.get("max")) if isinstance(v, int) and v > 0]
     return min(caps) if caps else None
 
 
@@ -855,6 +884,9 @@ def memory_text(m: dict | None) -> str:
     full = _full60(m)
     if full >= 1.0:
         parts.append(tr("it waits for memory {p} % of the time", p=round(full)))
+    note = _lowered_note(m)
+    if note:
+        parts.append(note)
     return " · ".join(parts)
 
 
@@ -907,9 +939,148 @@ def _cap_text(key: str, v) -> str:
     return f"{_mb(v)} MB" if key in _PAGE_CAPS else str(v)
 
 
-def check_caps(m: dict, unit_caps=None) -> dict:
-    """Los topes de ahora frente a los de la unidad (o, sin respuesta de systemd, los primeros que vio este proceso).
-    Uno más bajo: aviso crítico (una vez por valor) y se repone el de la unidad. Devuelve la lectura con lo repuesto."""
+def check_caps(m: dict, unit_caps=None, slice_caps=None) -> dict:
+    """Los topes de ahora frente a los de la unidad (o, sin respuesta de systemd, los primeros que vio este proceso), los
+    de los cgroups de encima frente a los de su unidad (R6c) y el efectivo frente al que instala Arx (R6a). Devuelve la
+    lectura con lo repuesto."""
+    m = _check_own_caps(m, unit_caps)
+    m = _check_caps_above(m, slice_caps)
+    _check_factory_caps(m)
+    return m
+
+
+def _size(text: str):
+    """«384M», «256», «infinity» (como los escribe systemd en una unidad) → bytes o número; None sin tope."""
+    text = (text or "").strip()
+    if text in ("", "infinity"):
+        return None
+    mult = {"K": 1 << 10, "M": 1 << 20, "G": 1 << 30, "T": 1 << 40}.get(text[-1:].upper())
+    try:
+        return int(float(text[:-1]) * mult) if mult else int(text)
+    except ValueError:
+        return None
+
+
+_factory: list = [None]
+
+
+def factory_caps() -> dict:
+    """Los topes que instala Arx en arx.service (los de service.unit_text): {clave: valor}; los que no pone, None."""
+    if _factory[0] is None:
+        out: dict = {k: None for k in _CAP_FILES}
+        try:
+            from arx.modules import service
+            text = service.unit_text("/usr/bin/arx")
+        except Exception as _err:  # noqa: BLE001
+            swallowed("vitals.factory_caps", _err)
+            return dict(out)
+        props = {prop: key for key, prop in _CAP_PROPS.items()}
+        for line in text.splitlines():
+            k, _, v = line.partition("=")
+            if k.strip() in props:
+                out[props[k.strip()]] = _size(v)
+        _factory[0] = out
+    return dict(_factory[0])
+
+
+def cap_lowered(m: dict | None) -> bool:
+    """¿El tope efectivo de memoria del guardián está por debajo del que instala Arx?"""
+    return _lowered_note(m) is not None
+
+
+def _lowered_note(m: dict | None) -> str | None:
+    """«su tope está por debajo de los 402 MB que pone Arx: lo bajaron», si el tope efectivo de memoria es más bajo que
+    el que instala Arx (revisión R6a: un reinicio por memoria con el tope bajado no es que Arx crezca)."""
+    fac = factory_caps()
+    want = [v for v in (fac.get("high"), fac.get("max")) if isinstance(v, int)]
+    lim = memory_limit(m)
+    if not want or lim is None or lim >= _norm("high", min(want)):
+        return None
+    return tr("its cap is below the {cap} MB Arx installs: it was lowered", cap=_mb(min(want)))
+
+
+def _check_caps_above(m: dict, slice_caps=None) -> dict:
+    """R6c: los topes de los cgroups de encima (system.slice…) frente a los de su unidad, por sdbus. Uno más bajo que el
+    de su unidad: crítico (una vez por valor) y se repone. Solo se pregunta a systemd por los que tienen algún tope."""
+    above = m.get("above") or {}
+    if not above:
+        return m
+    slice_caps = _unit_caps if slice_caps is None else slice_caps
+    m = dict(m)
+    m["above"] = {d: dict(c) for d, c in above.items()}
+    for d, caps in m["above"].items():
+        unit = os.path.basename(d)
+        st = _caps["above"].setdefault(unit, {"caps": None, "asked": None})
+        known = st["caps"]
+        stale = known is None or any(caps.get(k) != _norm(k, known.get(k)) for k in caps)
+        if stale and (known is not None or st["asked"] is None
+                      or not 0 <= time.monotonic() - st["asked"] < UNIT_CAPS_RETRY_S):
+            st["asked"] = time.monotonic()
+            fresh = slice_caps(unit)
+            if fresh is not None:
+                known = st["caps"] = fresh
+        if known is None:
+            continue    # sin systemd no se sabe qué debería tener: nada con qué comparar
+        for key, cur in list(caps.items()):
+            if not _lower(cur, known.get(key), key):
+                continue
+            name = f"{unit}/{_CAP_FILES[key]}"
+            tag = (name, cur)
+            if tag not in _caps["told"]:
+                _caps["told"].add(tag)
+                _queue({"sev": "crit", "kind": "self_tamper", "item": name,
+                        "detail": tr("the guard's limit {file} was lowered outside systemd: {cur} instead of {want}; "
+                                     "Arx puts the unit's value back", file=name, cur=_cap_text(key, cur),
+                                     want=_cap_text(key, known.get(key))),
+                        "why": tr("a cgroup above the guard limits it too: a lower limit there slows it down, makes it "
+                                  "restart or leaves it without threads; nothing of Arx writes it: look at who did"),
+                        "target": {"file": os.path.join(d, _CAP_FILES[key]), "found": cur, "unit": known.get(key)},
+                        "fp_key": f"self_tamper|memcap|{name}|{cur}"})
+            try:
+                with open(os.path.join(d, _CAP_FILES[key]), "w", encoding="ascii") as f:
+                    f.write("max" if known.get(key) is None else str(known[key]))
+                if known.get(key) is None:
+                    caps.pop(key, None)
+                else:
+                    caps[key] = _norm(key, known[key])
+            except OSError:
+                pass
+    return m
+
+
+def _check_factory_caps(m: dict) -> None:
+    """R6a: el tope que systemd da al guardián (el de su unidad y los de las de encima) frente al que instala Arx. Más
+    bajo: aviso medio, una vez por valor, con o sin autoprotección. No se repone: es de systemd, y quien lo bajó a
+    propósito lo ve dicho."""
+    unit = _caps["unit"]
+    if unit is None:
+        return    # sin systemd no hay unidad que comparar
+    fac = factory_caps()
+    for key, name in _CAP_FILES.items():
+        cur, where = unit.get(key), "arx.service"
+        for u, st in _caps["above"].items():
+            v = (st.get("caps") or {}).get(key)
+            if isinstance(v, int) and (cur is None or v < cur):
+                cur, where = v, u
+        if not _lower(cur, fac.get(key), key):
+            continue
+        tag = ("factory", key, cur, where)
+        if tag in _caps["told"]:
+            continue
+        _caps["told"].add(tag)
+        _queue({"sev": "med", "kind": "self_tamper", "item": f"{where}/{name}",
+                "detail": tr("the guard's limit {file} is lower than the one Arx installs: {cur} instead of {want} "
+                             "({where}, in systemd); Arx leaves it as it is", file=name, cur=_cap_text(key, cur),
+                             want=_cap_text(key, fac.get(key)), where=where),
+                "why": tr("with a lower limit the guard can restart over and over because of its memory, or run out "
+                          "of threads; if nobody lowered it on purpose: systemctl show {where}", where=where),
+                "target": {"file": name, "unit": where, "found": cur, "arx": fac.get(key)},
+                "fp_key": f"self_tamper|factorycap|{where}|{name}|{cur}"})
+
+
+def _check_own_caps(m: dict, unit_caps=None) -> dict:
+    """Los topes del cgroup del guardián frente a los de su unidad (o, sin respuesta de systemd, los primeros que vio
+    este proceso). Uno más bajo: aviso crítico (una vez por valor) y se repone el de la unidad."""
     unit_caps = _unit_caps if unit_caps is None else unit_caps
     if _caps["first"] is None and (m.get("high") is not None or m.get("max") is not None):
         _caps["first"] = {k: m.get(k) for k in _CAP_FILES}
@@ -981,14 +1152,14 @@ def memory_restart_done(now: float | None = None) -> int:
 
 
 def check_memory(m: dict | None = None, now: float | None = None, uptime: float | None = None,
-                 unit_caps=None) -> dict | None:
+                 unit_caps=None, slice_caps=None) -> dict | None:
     """Cada MEM_CHECK_S, desde el hilo de la memoria. Anota la lectura (para watch.json), avisa una vez por episodio
     cuando se acerca al tope (y otra vez, alto, si el episodio llega al nivel de reinicio) y devuelve {"reason",
     "reading", "count"} cuando toca reiniciar de forma ordenada (quien llama lo hace); None si no. `now`: el reloj de
     `clock()`."""
     now = clock() if now is None else now
     m = own_memory() if m is None else m
-    m = check_caps(m, unit_caps)   # un tope rebajado por otro no es la memoria del guardián
+    m = check_caps(m, unit_caps, slice_caps)   # un tope rebajado por otro no es la memoria del guardián
     uptime = time.monotonic() - _started if uptime is None else uptime
     level, reason = memory_level(m)
     sev = "high" if level == "restart" else "med"
@@ -1111,7 +1282,7 @@ def reset() -> None:
         _foreign_at.clear()
         _mem.update(reading=None, level="ok", reason=None, episode=None, clear_since=None, pending=None, held=None,
                     episode_sev=None)
-        _caps.update(unit=None, first=None, told=set(), asked=None)
+        _caps.update(unit=None, first=None, told=set(), asked=None, above={})
 
 
 # ── para `arx status` y `arx doctor` ─────────────────────────────────────────

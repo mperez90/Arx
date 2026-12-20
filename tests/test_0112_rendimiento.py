@@ -272,7 +272,7 @@ class OrderlyRestart(StateDir):
             return None
         return ask
 
-    def restart(self, ask, env=None, records=None):
+    def restart(self, ask, env=None, records=None, reading=None):
         records = [] if records is None else records
         marker = os.path.join(self.d, "run", "memory-restart")
         with mock.patch.object(guard.response, "record", records.append), \
@@ -281,7 +281,7 @@ class OrderlyRestart(StateDir):
                 mock.patch("arx.modules.selfprotect.ask_gate", ask), \
                 mock.patch.object(guard.notify, "channels", return_value=[]), \
                 mock.patch.object(guard, "persist_watch_status", lambda: {}):
-            guard._memory_restart({}, {"reason": "anon", "reading": {}}, exit_now=lambda code: None)
+            guard._memory_restart({}, {"reason": "anon", "reading": reading or {}}, exit_now=lambda code: None)
         return marker
 
     def stopped(self, ask, env, marker=None):
@@ -326,7 +326,16 @@ class OrderlyRestart(StateDir):
             vitals.memory_restart_done()
         self.restart(self.gate(), records=records)
         self.assertEqual(records[0]["sev"], "crit")
-        self.assertIn("3 reinicios recientes", records[0]["detail"])
+        self.assertIn("3 reinicios recientes: su memoria sigue creciendo", records[0]["detail"])
+
+    def test_repeated_with_a_lowered_cap_says_so(self):
+        """Revisión R6a: con el tope por debajo del que instala Arx, repetirse no es que Arx crezca."""
+        records = []
+        for _ in range(2):
+            vitals.memory_restart_done()
+        self.restart(self.gate(), records=records, reading={"anon": 70 * MB, "high": 80 * MB, "max": 536870912})
+        self.assertIn("3 reinicios recientes: su tope está por debajo del que pone Arx", records[0]["detail"])
+        self.assertIn("lo bajaron", records[0]["detail"])
 
     def test_its_stop_post_is_not_a_stop(self):
         """ExecStopPost tras el reinicio por memoria: el guardián ya lo registró, avisó y se lo anunció al gate."""
@@ -437,7 +446,10 @@ class LoweredCap(StateDir):
         act = vitals.check_memory(vitals.own_memory(self.cg), now=1000.0, uptime=3600.0,
                                   unit_caps=lambda: {"high": 80 * MB, "max": 536870912})
         self.assertEqual(act["reason"], "anon")
-        self.assertEqual([f["kind"] for f in vitals.take_findings()], ["own_memory"])
+        found = vitals.take_findings()
+        # R6a: dicho una vez (medio, sin reponer), y el aviso de memoria dice que el tope lo bajaron
+        self.assertEqual([(f["kind"], f["sev"]) for f in found], [("self_tamper", "med"), ("own_memory", "high")])
+        self.assertIn("lo bajaron", found[1]["detail"])
 
     def test_a_cap_that_is_not_a_whole_page_is_not_lowered(self):
         """Revisión R3: el núcleo guarda memory.high en páginas: 300000001 queda en 299999232, y eso no es rebajarlo."""
@@ -446,7 +458,7 @@ class LoweredCap(StateDir):
         cg = self.cgroup(70 * MB, high=300000001 - 300000001 % page, name="pages")
         vitals.check_memory(vitals.own_memory(cg), now=1.0, uptime=3600.0,
                             unit_caps=lambda: {"high": 300000001, "max": 536870912})
-        self.assertEqual(vitals.take_findings(), [])
+        self.assertNotIn("crit", [f["sev"] for f in vitals.take_findings()])   # sí el medio de R6a (300 < 384)
 
     def test_pids_and_swap_limits_too(self):
         """Revisión R4: un pids.max de 1 deja al guardián sin hilos: también se compara con TasksMax."""
@@ -481,6 +493,109 @@ class LoweredCap(StateDir):
                             uptime=3600.0, unit_caps=lambda: None)
         vitals.check_memory(vitals.own_memory(self.cg), now=2.0, uptime=3600.0, unit_caps=lambda: None)
         self.assertIn("self_tamper", [f["kind"] for f in vitals.take_findings()])
+
+
+class CapsArxInstallsAndCapsAbove(StateDir):
+    """Revisión R6. (a) Un tope bajado por systemd (set-property, también con la autoprotección apagada) deja unidad y
+    cgroup iguales: se compara con lo que instala Arx y se dice, sin reponer; y el aviso de memoria dice que lo bajaron.
+    (c) Los topes de los cgroups de encima (system.slice) también limitan al guardián: el efectivo es el menor de la
+    cadena, se comparan con su unidad y el núcleo los guarda como los del guardián."""
+
+    UNIT = {"high": 402653184, "max": 536870912, "pids_max": 256, "swap_max": None}
+
+    def tree(self, slice_files: dict):
+        root = os.path.join(self.d, "fs")
+        sl = os.path.join(root, "system.slice")
+        os.makedirs(sl)
+        for name, text in slice_files.items():
+            with open(os.path.join(sl, name), "w") as f:
+                f.write(text + "\n")
+        old = vitals.CGROUP_ROOT
+        vitals.CGROUP_ROOT = root
+        self.addCleanup(setattr, vitals, "CGROUP_ROOT", old)
+        cg = self.cgroup(70 * MB, name=os.path.join("fs", "system.slice", "arx.service"))
+        return sl, cg
+
+    def test_what_arx_installs_is_read_from_its_unit(self):
+        self.assertEqual(vitals.factory_caps(), {"high": 384 << 20, "max": 512 << 20, "pids_max": 256,
+                                                 "swap_max": None})
+
+    def test_a_unit_below_what_arx_installs_is_said_once_and_left(self):
+        vitals.take_findings()
+        cg = self.cgroup(30 * MB, high=80 * MB, name="low")
+        lowered = lambda: {**self.UNIT, "high": 80 * MB}  # noqa: E731
+        vitals.check_memory(vitals.own_memory(cg), now=1.0, uptime=3600.0, unit_caps=lowered)
+        found = vitals.take_findings()
+        self.assertEqual([(f["kind"], f["sev"], f["item"]) for f in found],
+                         [("self_tamper", "med", "arx.service/memory.high")])
+        self.assertIn("80 MB en vez de 402 MB", found[0]["detail"])
+        with open(os.path.join(cg, "memory.high")) as f:
+            self.assertEqual(f.read().strip(), str(80 * MB))                    # no se repone: es de systemd
+        vitals.check_memory(vitals.own_memory(cg), now=2.0, uptime=3600.0, unit_caps=lowered)
+        self.assertEqual(vitals.take_findings(), [])                            # una vez por valor
+
+    def test_the_memory_notice_says_the_cap_was_lowered(self):
+        m = vitals.own_memory(self.cgroup(70 * MB, high=80 * MB, name="n"))
+        self.assertIn("lo bajaron", vitals.memory_text(m))
+        self.assertNotIn("lo bajaron", vitals.memory_text(vitals.own_memory(self.cgroup(70 * MB, name="ok"))))
+
+    def test_the_effective_cap_is_the_lowest_of_the_chain(self):
+        _sl, cg = self.tree({"memory.high": str(60 * MB), "memory.max": "max", "pids.max": "max"})
+        m = vitals.own_memory(cg)
+        self.assertEqual(m["high"], 402653184)                                   # el suyo, sin cambiar
+        self.assertEqual(vitals.memory_limit(m), 60 * MB)                        # pero lo frena el de encima
+
+    def test_a_slice_cap_lower_than_its_unit_is_tamper_and_is_put_back(self):
+        sl, cg = self.tree({"memory.high": str(60 * MB), "memory.max": "max", "pids.max": "max"})
+        vitals.take_findings()
+        asked = []
+
+        def slice_caps(unit):
+            asked.append(unit)
+            return {"high": None, "max": None, "pids_max": None, "swap_max": None}
+        act = vitals.check_memory(vitals.own_memory(cg), now=1.0, uptime=3600.0, unit_caps=lambda: self.UNIT,
+                                  slice_caps=slice_caps)
+        self.assertIsNone(act)                                                   # no es la memoria del guardián
+        self.assertEqual(asked, ["system.slice"])
+        found = vitals.take_findings()
+        self.assertEqual([(f["kind"], f["sev"], f["item"]) for f in found],
+                         [("self_tamper", "crit", "system.slice/memory.high")])
+        with open(os.path.join(sl, "memory.high")) as f:
+            self.assertEqual(f.read().strip(), "max")                            # repuesto el de su unidad
+
+    def test_a_slice_cap_set_through_systemd_is_said_as_below_what_arx_installs(self):
+        _sl, cg = self.tree({"memory.high": "max", "memory.max": "max", "pids.max": "100"})
+        vitals.take_findings()
+        vitals.check_memory(vitals.own_memory(cg), now=1.0, uptime=3600.0, unit_caps=lambda: self.UNIT,
+                            slice_caps=lambda unit: {"high": None, "max": None, "pids_max": 100, "swap_max": None})
+        found = vitals.take_findings()
+        self.assertEqual([(f["kind"], f["sev"], f["item"]) for f in found],
+                         [("self_tamper", "med", "system.slice/pids.max")])
+
+    def test_a_slice_without_caps_asks_nobody(self):
+        _sl, cg = self.tree({"memory.high": "max", "memory.max": "max", "pids.max": "max"})
+        vitals.take_findings()
+        asked = []
+        vitals.check_memory(vitals.own_memory(cg), now=1.0, uptime=3600.0, unit_caps=lambda: self.UNIT,
+                            slice_caps=lambda unit: asked.append(unit))
+        self.assertEqual((asked, vitals.take_findings()), ([], []))
+
+    def test_the_kernel_keeps_the_slice_caps_like_the_guards(self):
+        from arx.modules import bpflsm, selfprotect
+        root = os.path.join(self.d, "lsm")
+        sl = os.path.join(root, "system.slice")
+        unit = os.path.join(sl, "arx.service")
+        os.makedirs(unit)
+        for d in (root, sl):
+            open(os.path.join(d, "cgroup.controllers"), "w").close()
+        for name in ("cgroup.kill", "cgroup.freeze", "memory.high", "memory.max", "memory.swap.max", "pids.max"):
+            open(os.path.join(sl, name), "w").close()
+        got = selfprotect._arx_cgfiles(sl)
+        role = {name: got.get(os.stat(os.path.join(sl, name)).st_ino) for name in os.listdir(sl)
+                if name != "arx.service"}
+        self.assertEqual({role[n] for n in ("memory.high", "memory.max", "memory.swap.max", "pids.max")},
+                         {bpflsm.ROLE_GATE})                                     # solo pid 1 (y Arx)
+        self.assertEqual((role["cgroup.kill"], role["cgroup.freeze"]), (bpflsm.ROLE_GUARD, bpflsm.ROLE_GUARD))
 
 
 class SaturationBlamesWhatCannotBeGivenBack(unittest.TestCase):

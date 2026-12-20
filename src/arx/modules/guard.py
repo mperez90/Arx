@@ -2931,7 +2931,10 @@ def _memory_restart(cfg: dict, act: dict, exit_now=None) -> None:
     detail = tr("Arx restarted itself in an orderly way because of its memory ({mem}); what it keeps when stopping "
                 "was saved and systemd starts it again in seconds", mem=mem)
     if n >= 3:
-        detail += " · " + tr("{n} recent restarts: its memory keeps growing (see arx doctor)", n=n)
+        # revisión R6a: con el tope por debajo del que instala Arx, lo que se repite es el tope bajado, no que Arx crezca
+        detail += " · " + (tr("{n} recent restarts: its cap was lowered below what Arx installs (see arx doctor)", n=n)
+                           if vitals.cap_lowered(m) else
+                           tr("{n} recent restarts: its memory keeps growing (see arx doctor)", n=n))
     _quietly(lambda: response.record({"kind": "self_memory_restart", "sev": "crit" if n >= 3 else "high",
                                       "detail": detail, "reason": act.get("reason"), "anon": m.get("anon"),
                                       "cap": vitals.memory_limit(m), "events_high": m.get("events_high"),

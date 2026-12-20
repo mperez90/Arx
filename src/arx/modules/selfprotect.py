@@ -1040,6 +1040,20 @@ def _arx_cgfiles(root: str) -> dict[int, int]:
             out.setdefault(os.stat(os.path.join(root, name)).st_ino, bpflsm.ROLE_GUARD)
         except OSError:
             continue
+    # revisión R6c: los topes de system.slice (y de los cgroups de encima, mientras sean del sistema de ficheros de
+    # cgroups) también limitan al guardián: con el rol que pid 1 puede tocar, como los suyos (systemd los vuelve a
+    # aplicar); nadie más
+    d = root.rstrip("/")
+    while d and os.path.exists(os.path.join(d, "cgroup.controllers")):
+        for name in bpflsm.CG_ATTR_FILES:
+            try:
+                out.setdefault(os.stat(os.path.join(d, name)).st_ino, bpflsm.ROLE_GATE)
+            except OSError:
+                continue
+        up = os.path.dirname(d)
+        if up == d:
+            break
+        d = up
     return out
 
 
