@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from arx import runcmd  # noqa: E402
 from arx import config  # noqa: E402
 from arx.modules import intrusion, response, sensors  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 class Isolated(unittest.TestCase):
@@ -256,6 +257,7 @@ class SystemAccountsWithAShell(Isolated):
         self.assertFalse(intrusion._can_log_in("backup"))
 
 
+@_fakeproc.isolated
 class GuessedFromInside(Isolated):
     def test_success_after_a_burst_by_password_is_a_guessed_password(self):
         w = {"fails": 40, "users": {"backup": 5, "root": 35}}
@@ -546,6 +548,7 @@ class ReviewFixes(Isolated):
         self.assertIn("os.fchown(f.fileno()", src)
 
 
+@_fakeproc.isolated
 class SecurityReviewFixes(Isolated):
     """/security-review de rc8: nadie sin privilegios hace que Arx bloquee a otro."""
 

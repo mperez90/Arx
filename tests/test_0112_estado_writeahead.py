@@ -33,6 +33,7 @@ from _fulldisk import FullDisk  # noqa: E402
 from arx import runcmd  # noqa: E402
 from arx import config  # noqa: E402
 from arx.modules import response  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 DEAD_PID = 4_194_000 + 777   # por encima de pid_max por defecto (4194304 en 64 bits): nunca un proceso vivo
 
@@ -96,6 +97,7 @@ class Base(unittest.TestCase):
                 pass
 
 
+@_fakeproc.isolated
 class IntentBeforeAction(Base):
     def test_an_ip_block_is_written_down_before_nft_and_replaced_after(self):
         status, revert = response._execute_tier1(brute("198.51.100.20"), {}, ttl_min=60)
@@ -177,6 +179,7 @@ class IntentBeforeAction(Base):
         self.assertEqual([b["revert"]["pids"] for b in response._load_intents()], [[4244]])
 
 
+@_fakeproc.isolated
 class NowhereToWrite(Base):
     """Disco lleno y /run que no admite nada: solo lo que el kernel deshace solo, con plazo corto."""
 
@@ -317,6 +320,7 @@ class Reconcile(Base):
         self.assertFalse([c for c in self.calls if c[:3] == ["nft", "add", "element"] and "198.51.100.33" in c[-1]])
 
 
+@_fakeproc.isolated
 class ExceptionsMidway(Base):
     """Revisión D: si algo lanza a mitad, se comprueba en el momento si llegó a hacerse (poc_writeahead D, D')."""
 

@@ -16,8 +16,10 @@ from unittest import mock  # noqa: E402
 
 from _core_fixture import _isolate, legacy_signals, setUpModule, system_binaries, tearDownModule  # noqa: E402,F401
 from arx import runcmd  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
+@_fakeproc.isolated
 class ResponseTests(unittest.TestCase):
     def setUp(self):
         _isolate()
@@ -193,6 +195,7 @@ class ResponseSafetyTests(unittest.TestCase):
         self.assertEqual(self.r.fingerprint(a), self.r.fingerprint(b))
 
 
+@_fakeproc.isolated
 @legacy_signals
 class AdminLockoutTests(unittest.TestCase):
     """Pase lo que pase, siempre debe quedar alguien que pueda administrar el servidor."""

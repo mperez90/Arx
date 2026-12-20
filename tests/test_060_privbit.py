@@ -15,6 +15,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import attack, pkgtx, sensors  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 def event(syscall: int, a1: str, a2: str, path: str, exe="/usr/bin/chmod", success="yes"):
@@ -26,6 +27,7 @@ def event(syscall: int, a1: str, a2: str, path: str, exe="/usr/bin/chmod", succe
             f'ouid=0 ogid=0 nametype=NORMAL']
 
 
+@_fakeproc.isolated
 class PrivBit(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp()

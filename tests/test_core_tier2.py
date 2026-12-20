@@ -14,6 +14,7 @@ from unittest import mock  # noqa: E402
 
 from _core_fixture import _isolate, _undo_service_switches, legacy_signals, setUpModule, system_binaries, tearDownModule  # noqa: E402,F401
 from arx import runcmd  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 class Tier2ExecutorTests(unittest.TestCase):
@@ -118,6 +119,7 @@ class Tier2ExecutorTests(unittest.TestCase):
         self.assertEqual(open(good).read(), "* * * * * root /bin/legit\n")
 
 
+@_fakeproc.isolated
 @legacy_signals
 class Tier2ExecutorGapTests(unittest.TestCase):
     """Si una amenaza reaparece y autorizas, algo debe pasar: antes respondía "plan registrado"."""

@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import runcmd  # noqa: E402
 from arx.modules import procsig  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 REAL_BIRTH_OF = procsig.birth_of   # el de verdad, para la prueba que lee la tabla real de /proc
 
@@ -273,6 +274,7 @@ def pids_with_births(table):
     return fake
 
 
+@_fakeproc.isolated
 class TheEnumerationAnchorsTheBirth(SiteCase):
     """Quien enumera por ejecutable (un intérprete: python, sh, nc, que otro proceso puede heredar) se queda con el nacimiento
     leído EN LA MISMA pasada, para que el respaldo sin pidfd no señale a otro programa igual que ocupó el número."""
@@ -318,6 +320,7 @@ class TheEnumerationAnchorsTheBirth(SiteCase):
             self.assertEqual(self.r._pids_for_exe("/usr/bin/python3", births), [])
 
 
+@_fakeproc.isolated
 class KillAndNewcomers(SiteCase):
 
     def test_killing_a_process_that_came_back_is_by_pidfd_and_its_executable(self):
@@ -362,6 +365,7 @@ class KillAndNewcomers(SiteCase):
         self.assertEqual(blk["revert"]["stopped"], [4343])
 
 
+@_fakeproc.isolated
 class SuspendByProgram(SiteCase):
 
     def common(self):
@@ -391,6 +395,7 @@ class SuspendByProgram(SiteCase):
         self.assertEqual(self.w.sent, [])
 
 
+@_fakeproc.isolated
 class ReverseShellOwner(SiteCase):
 
     def setUp(self):

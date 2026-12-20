@@ -19,6 +19,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import gate, procid, ransomware, response  # noqa: E402
 from _system_fake import FakeProc, plain_tmpdir  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 _PACKAGE_STATE = procid.package_state   # la de verdad (las pruebas de identidad la sustituyen por un estado elegido)
 
@@ -79,6 +80,7 @@ class FakeHost(unittest.TestCase):
         return self.fp.process(pid, exe, **kw)
 
 
+@_fakeproc.isolated
 class NamesAreNotIdentity(FakeHost):
     def setUp(self):
         super().setUp()
@@ -185,6 +187,7 @@ class WhatMakesAnIdentity(FakeHost):
             self.assertIsNone(_PACKAGE_STATE(self.sshd))
 
 
+@_fakeproc.isolated
 class TheProcessNotJustTheBinary(FakeHost):
     """Revisión S2 (alta): el sshd intacto, ejecutado por un usuario con código suyo dentro, pasaba por demonio."""
 
@@ -300,6 +303,7 @@ class OwnUnitAndModified(FakeHost):
         self.assertIn(sshd, notice["detail"])
 
 
+@_fakeproc.isolated
 class PathAndProcess(FakeHost):
     def test_a_reused_pid_does_not_unprotect_the_program(self):
         """Revisión O4: con un pid reutilizado (otro programa), la ruta pedida se juzga también: se actuaría sobre
@@ -344,6 +348,7 @@ class SharedNeedsRoot(FakeHost):
         self.assertEqual(kept, [(drop, "/proc/4242/exe")])   # el intérprete del sistema no prueba nada
 
 
+@_fakeproc.isolated
 class TheGateAndRansomware(FakeHost):
     def test_the_gate_checks_identity(self):
         real = self.binary(self.sys_dirs[2], "systemd-journald")

@@ -109,6 +109,10 @@ FINAL_WRITES_S = 0.5           # …dejando esto, dentro de STOP_TOTAL_S, a lo �
 WRITER_RETRY_S = 5.0           # el estado que no se pudo guardar, otra vez como pronto a los 5 s (no en cada evento)
 WRITER_RESTART_S = (0.0, 10.0, 60.0, 300.0)   # el escritor que muere se rearranca tras esto (más si vuelve a morir)
 WRITER_HEALTHY_S = 3600.0      # vivo tanto tiempo seguido: sus muertes anteriores ya no cuentan para la espera
+WRITER_STUCK_S = 120.0         # con algo en cola y ninguna vuelta del escritor terminada en esto: colgado (aviso alto)
+DROPS_EPISODE_S = 600.0        # lo descartado por cola llena: otro episodio (otro aviso) tras esto sin descartar nada
+DROPS_TOLD_S = 3600.0          # lo que el guardián sigue viendo de un episodio de descartes ya acabado
+QUEUE_MAX = 4096               # lo decidido y las aperturas sensibles que esperan al escritor (lo más viejo se descarta)
 REMARK_EVERY_S = 15            # ¿cambió la configuración? (por su fecha, sin leerla si no cambió)
 REMARK_FILES_S = 120           # ficheros sensibles reescritos (otro inodo) y zonas nuevas: un repaso cada 2 min
 MAX_DIR_MARKS = 4000           # directorios de /tmp y /var/tmp marcados uno a uno
@@ -650,6 +654,27 @@ def parse(data: bytes) -> list[tuple[int, int, int]]:
     return out
 
 
+class _Queue(collections.deque):
+    """La cola de lo que espera al escritor: con tope (QUEUE_MAX), descarta lo más viejo como un deque con maxlen, y
+    cuenta lo descartado (revisión de tmpleak, Q2: antes se perdía sin que nadie lo supiera)."""
+    dropped = 0
+
+    def __init__(self, maxlen: int = QUEUE_MAX):
+        super().__init__(maxlen=maxlen)
+
+    def append(self, x) -> None:
+        if len(self) >= self.maxlen:
+            self.dropped += 1
+        super().append(x)
+
+    def extend(self, xs) -> None:
+        xs = list(xs)
+        over = len(self) + len(xs) - self.maxlen
+        if over > 0:
+            self.dropped += over
+        super().extend(xs)
+
+
 class _Stop(threading.Event):
     """g.stop, que recuerda cuándo se pidió parar (monotónico, la primera vez): de ahí cuentan los STOP_TOTAL_S de la
     parada, para el hilo principal y para el vigía, pida quien pida parar (una señal, el apagado, un error)."""
@@ -682,7 +707,7 @@ class Gate:
         self.failed: list[str] = []
         self.pending_since = 0.0                  # monotonic de la decisión en curso (0 si no hay)
         self.denies: collections.deque = collections.deque()
-        self.queue: collections.deque = collections.deque(maxlen=4096)
+        self.queue: collections.deque = _Queue()
         self.counts = collections.Counter()
         self.stop = _Stop()
         self.written = threading.Event()
@@ -693,7 +718,7 @@ class Gate:
         self.data_marks: list[str] = []           # rc8: los sistemas de ficheros de datos (FAN_CLOSE_WRITE)
         self.destroyed: dict[int, list] = {}      # pid → [(cuándo, ruta)]: documentos destruidos recientes
         self.stopped_pids: set[int] = set()
-        self.files: collections.deque = collections.deque(maxlen=4096)
+        self.files: collections.deque = _Queue()
         self.file_marks: list[str] = []
         self.file_failed: list[str] = []
         self.sensitive: set[tuple[int, int]] = set()   # (dispositivo, inodo) de cada fichero sensible marcado
@@ -2165,11 +2190,16 @@ class _Writer:
     revisión de tmpleak: no tenía try, y un solo fallo al guardar el estado (sin sitio, cuota, solo lectura, o el
     directorio de estado quitado con su carpeta) lo mataba para siempre: el gate seguía decidiendo sin anotar nada y
     nadie lo veía. Ahora cada vuelta va entera bajo try: un fallo de disco se dice una vez por episodio y se reintenta
-    en la vuelta siguiente; y si el hilo muere por otra cosa, el vigía lo vuelve a arrancar y lo dice (check)."""
+    en la vuelta siguiente; y si el hilo muere por otra cosa, el vigía lo vuelve a arrancar y lo dice (check).
+    Segunda revisión: nunca dos escritores vivos (Q3: start y check, bajo el mismo cerrojo, y el vigía no arranca nada
+    antes del primer start), y uno colgado o lo que la cola descarta también se dice (Q2), al guardián por el socket
+    de la autoprotección (health): con el escritor colgado, lo que el gate escribe en disco no llega."""
 
     def __init__(self, g: Gate):
         self.g = g
         self.thread: threading.Thread | None = None
+        self.lock = threading.RLock()   # Q3: arrancar (run_service o el vigía) de uno en uno
+        self.tried = False          # Q3: run_service ya intentó arrancarlo (antes, el vigía no hace nada)
         self.started = 0.0          # monotónico: cuándo arrancó el hilo de ahora
         self.error: BaseException | None = None   # por qué murió (o no arrancó) el último
         self.deaths = 0
@@ -2177,43 +2207,102 @@ class _Writer:
         self.status_at = 0.0        # monotónico: desde cuándo toca guardar el estado otra vez
         self.avalanche: dict | None = None   # la marca de avalancha que aún no se pudo escribir
         self.trouble = _Trouble()
+        self.done_at = 0.0          # monotónico: cuándo terminó la última vuelta
+        self.stuck: dict | None = None    # Q2: {"done": done_at al verlo, "since": time.time()} mientras está colgado
+        self.drops: dict | None = None    # Q2: el episodio de descartes por cola llena: {"n", "since", "last"}
+        self.dropped_seen = 0
 
     def start(self) -> bool:
-        """Arranca el hilo. T4: se guarda solo si arrancó; si no (sin hilos: TasksMax), se dice y lo reintenta el vigía."""
-        t = threading.Thread(target=self._run, name="arx-gate-writer", daemon=True)
-        try:
-            t.start()
-        except RuntimeError as e:
-            self.error = e
-            self.retry_at = time.monotonic() + WRITER_RESTART_S[min(self.deaths, len(WRITER_RESTART_S) - 1)]
-            self.deaths += 1
-            print(tr("⚠ gate: the thread that writes what it sees could not start ({e}); it tries again",
-                     e=f"{type(e).__name__}: {e}"), flush=True)
-            return False
-        self.thread, self.started = t, time.monotonic()
-        return True
+        """Arranca el hilo. T4: se guarda solo si arrancó; si no (sin hilos: TasksMax), se dice y lo reintenta el vigía.
+        Q3: si ya hay uno vivo, no arranca otro."""
+        with self.lock:
+            self.tried = True
+            if self.thread is not None and self.thread.is_alive():
+                return False
+            t = threading.Thread(target=self._run, name="arx-gate-writer", daemon=True)
+            try:
+                t.start()
+            except RuntimeError as e:
+                self.error = e
+                self.retry_at = time.monotonic() + WRITER_RESTART_S[min(self.deaths, len(WRITER_RESTART_S) - 1)]
+                self.deaths += 1
+                print(tr("⚠ gate: the thread that writes what it sees could not start ({e}); it tries again",
+                         e=f"{type(e).__name__}: {e}"), flush=True)
+                return False
+            self.thread, self.started, self.stuck = t, time.monotonic(), None
+            return True
 
     def check(self, now: float | None = None) -> bool:
         """El vigía, cada segundo: si el escritor no está vivo (murió, o no pudo arrancar), lo arranca otra vez tras su
-        espera (WRITER_RESTART_S, más larga si vuelve a morir) y lo dice. True si lo arrancó."""
-        g, t = self.g, self.thread
+        espera (WRITER_RESTART_S, más larga si vuelve a morir) y lo dice; si está vivo pero hay cola y no termina
+        ninguna vuelta en WRITER_STUCK_S, lo da por colgado y lo dice (una vez); y lo que la cola descartó por llena,
+        lo cuenta y lo dice (una vez por episodio). True si lo arrancó."""
+        g = self.g
         if g.stop.is_set():
             return False
         now = time.monotonic() if now is None else now
-        if t is not None and t.is_alive():
-            if self.deaths and now - self.started >= WRITER_HEALTHY_S:
-                self.deaths = 0
-            return False
-        if t is not None:            # murió: se dice una vez y empieza su espera
-            self.thread = None
-            self.retry_at = now + WRITER_RESTART_S[min(self.deaths, len(WRITER_RESTART_S) - 1)]
-            self.deaths += 1
-            e = self.error
-            print(tr("⚠ gate: the thread that writes what it sees died ({e}); starting it again",
-                     e=f"{type(e).__name__}: {e}" if e is not None else "?"), flush=True)
-        if now < self.retry_at:
-            return False
-        return self.start()
+        self._count_drops()
+        with self.lock:
+            t = self.thread
+            if not self.tried:
+                return False         # Q3: lo arranca run_service; el vigía solo lo vuelve a arrancar
+            if t is not None and t.is_alive():
+                if self.deaths and now - self.started >= WRITER_HEALTHY_S:
+                    self.deaths = 0
+                self._watch_stuck(now)
+                return False
+            if t is not None:            # murió: se dice una vez y empieza su espera
+                self.thread = None
+                self.retry_at = now + WRITER_RESTART_S[min(self.deaths, len(WRITER_RESTART_S) - 1)]
+                self.deaths += 1
+                e = self.error
+                print(tr("⚠ gate: the thread that writes what it sees died ({e}); starting it again",
+                         e=f"{type(e).__name__}: {e}" if e is not None else "?"), flush=True)
+            if now < self.retry_at:
+                return False
+            return self.start()
+
+    def _watch_stuck(self, now: float) -> None:
+        """Q2: con algo en cola y ninguna vuelta terminada en WRITER_STUCK_S (un fsync o un montaje que no contesta),
+        colgado: se dice una vez; cuando vuelve a terminar una, también."""
+        g = self.g
+        if self.stuck is not None:
+            if self.done_at != self.stuck["done"]:   # terminó una vuelta desde que se vio
+                self.stuck = None
+                print(tr("▸ gate: the thread that writes what it sees is moving again"), flush=True)
+            return
+        queued = len(g.queue) + len(g.files)
+        if queued and now - max(self.done_at, self.started) >= WRITER_STUCK_S:
+            self.stuck = {"done": self.done_at, "since": time.time() - (now - max(self.done_at, self.started))}
+            print(tr("⚠ gate: the thread that writes what it sees has not finished a round in {s} s with {n} "
+                     "waiting; what the gate sees is not reaching the disk", s=int(WRITER_STUCK_S), n=queued),
+                  flush=True)
+
+    def _count_drops(self) -> None:
+        """Q2: lo que la cola descartó por llena (lo más viejo), contado; un episodio nuevo se dice una vez."""
+        g = self.g
+        total = int(getattr(g.queue, "dropped", 0)) + int(getattr(g.files, "dropped", 0))
+        if total <= self.dropped_seen:
+            return
+        new, self.dropped_seen, wall = total - self.dropped_seen, total, time.time()
+        if self.drops is None or wall - self.drops["last"] >= DROPS_EPISODE_S:
+            self.drops = {"n": 0, "since": wall, "last": wall}
+            print(tr("⚠ gate: its queue was full and it dropped what it had seen first ({n}); it counts what it "
+                     "drops", n=new), flush=True)
+        self.drops["n"] += new
+        self.drops["last"] = wall
+
+    def health(self) -> dict:
+        """Para el guardián, por el socket de la autoprotección (Keeper.status): el escritor colgado y los descartes
+        por cola llena (los de una hora atrás, también ya acabados: el guardián los ve en su barrido siguiente)."""
+        out: dict = {}
+        stuck, drops = self.stuck, self.drops
+        if stuck is not None:
+            out["stuck_since"] = stuck["since"]
+            out["queued"] = len(self.g.queue) + len(self.g.files)
+        if drops is not None and time.time() - drops["last"] < DROPS_TOLD_S:
+            out["dropped"] = dict(drops)
+        return out
 
     def _run(self) -> None:
         g = self.g
@@ -2231,7 +2320,12 @@ class _Writer:
         última), el estado. Un fallo de disco se dice (una vez por episodio) y queda para la vuelta siguiente: lo que
         no se sacó de las colas sigue en ellas, la marca de avalancha espera y el estado no se da por guardado. True
         si la vuelta fue bien."""
-        g = self.g
+        try:
+            return self._round(self.g, final)
+        finally:
+            self.done_at = time.monotonic()   # Q2: el vigía da por colgado al que no termina ninguna
+
+    def _round(self, g: Gate, final: bool) -> bool:
         saved = False
         try:
             # sin directorio de estado lanza aquí, antes de sacar nada de las colas
@@ -2339,6 +2433,7 @@ def run_service(cfg: dict | None = None) -> int:
         selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
         keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
         # los programas del freno y del backend también son de Arx: nadie fuera de Arx los pide por su id (modguard)
+        keeper.writer_health = writer.health   # Q2: lo que el guardián tiene que saber del escritor, por el socket
         keeper.extra_fds = lambda: list(getattr(g.brake, "fds", None) or []) + [
             fd for fd in (getattr(g.bpf, k, None) for k in ("protect_fd", "denied_fd", "zones_fd", "prog_fd",
                                                               "link_fd"))
@@ -2374,8 +2469,10 @@ def run_service(cfg: dict | None = None) -> int:
                     vitals.swallowed("gate.run_service.watchdog", _err)
             _watch_stop(g)
 
+        # Q3: el escritor antes que el vigía (que solo lo vuelve a arrancar). T4: si no arranca (sin hilos), se dice y lo
+        # reintenta el vigía; el gate sigue contestando
+        writer.start()
         threading.Thread(target=watchdog, name="arx-gate-watchdog", daemon=True).start()
-        writer.start()   # T4: si no arranca (sin hilos), se dice y lo reintenta el vigía; el gate sigue contestando
         _stop_on_signals(g)
         # gatefix: las marcas de PERMISO, lo último antes del bucle. Hasta aquí nadie espera al gate (arrancar el
         # backend, el freno y la autoprotección lleva su tiempo); desde aquí, cada apertura retenida tiene quien la
@@ -2443,30 +2540,10 @@ def run_service(cfg: dict | None = None) -> int:
                 cfg_sig = sig_now
                 if due:
                     last_files = time.monotonic()
-                try:
-                    g.cfg = config.load_config() or g.cfg
-                    g.policy = Policy(g.cfg)
-                    g.brake_sync()
-                    keeper.sync(g.cfg)
-                    new_mode = effective_mode(g.cfg)
-                    if new_mode == "off" and g.mode != "off":
-                        # apagado el bloqueo previo: las marcas de zonas se quitan empezando de nuevo (solo ficheros)
-                        g.release()   # gatefix: el grupo de permiso primero, con lo pendiente contestado
-                        # T3: lo del escritor (también lo que tenía en mano) y lo que quede, escrito antes de salir
-                        writer.finish()
-                        g.finished.set()
-                        os._exit(RESTART_EXIT)
-                    if settings(g.cfg)["files"]:
-                        g.mark_files()
-                    g.mark_canaries()
-                    if ransomware_on(g.cfg):
-                        g.mark_data()   # un disco de datos montado después
+                try:   # R1: solo las lecturas (la configuración y el estado); los repasos, fuera
+                    cfg_now = config.load_config() or g.cfg
+                    new_mode = effective_mode(cfg_now)
                     cleared = float((config.read_json(_state_path(), {}) or {}).get("avalanche_cleared") or 0)
-                    if g.avalanched and cleared > g.avalanched:
-                        g.avalanched = 0.0     # volviste a «prevent» después de la avalancha (arx gate prevent)
-                    g.mode = "observe" if g.avalanched else new_mode
-                    g.mark_zones()
-                    g.bpf_sync()
                 except OSError as e:
                     # T2: sin directorio de configuración o de estado (quitados con su carpeta de encima) o sin poder
                     # leerlos: sigue contestando con lo que tenía, lo dice una vez y lo intenta en el repaso siguiente
@@ -2474,8 +2551,29 @@ def run_service(cfg: dict | None = None) -> int:
                     if reload_trouble.fail(e):
                         print(tr("⚠ gate: its configuration could not be read again ({e}); it goes on with what it "
                                  "has", e=e), flush=True)
-                else:
-                    reload_trouble.back()
+                    continue
+                reload_trouble.back()
+                g.cfg = cfg_now
+                g.policy = Policy(g.cfg)
+                g.brake_sync()
+                keeper.sync(g.cfg)
+                if new_mode == "off" and g.mode != "off":
+                    # apagado el bloqueo previo: las marcas de zonas se quitan empezando de nuevo (solo ficheros)
+                    g.release()   # gatefix: el grupo de permiso primero, con lo pendiente contestado
+                    # T3: lo del escritor (también lo que tenía en mano) y lo que quede, escrito antes de salir
+                    writer.finish()
+                    g.finished.set()
+                    os._exit(RESTART_EXIT)
+                if settings(g.cfg)["files"]:
+                    g.mark_files()
+                g.mark_canaries()
+                if ransomware_on(g.cfg):
+                    g.mark_data()   # un disco de datos montado después
+                if g.avalanched and cleared > g.avalanched:
+                    g.avalanched = 0.0     # volviste a «prevent» después de la avalancha (arx gate prevent)
+                g.mode = "observe" if g.avalanched else new_mode
+                g.mark_zones()
+                g.bpf_sync()
     except KeyboardInterrupt:
         pass
     finally:

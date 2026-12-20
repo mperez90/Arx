@@ -358,14 +358,16 @@ _RUNTIME = ("services", "self_config_off_refused", "self_unlock_stale", "self_un
 _NO_PLAN = (
     "account_lock_orphan", "account_locked", "ai_hunt", "ai_pending", "ai_shadow", "audit_rules_missing", "auditd",
     "c2_contact", "clock_behind", "cobred_adopted", "confirm", "container_exec", "container_image", "export_test",
-    "falco", "flow_overflow", "hot_stop", "incident", "incident_group", "integrity_watch_added", "intrusion",
+    "falco", "flow_overflow", "gate_events_dropped", "gate_writer_stuck", "hot_stop", "incident", "incident_group",
+    "integrity_watch_added", "intrusion",
     "kernel_code_denied", "kernel_code_load", "kernel_shield_degraded", "landlock_healed", "landlock_stale",
     "landlock_suspect", "local_auth_failure", "log_chain_restart", "log_compacted", "log_epoch",
     "log_queue_overflow", "log_rotated", "maintainers_tampered", "manifest_mismatch", "manifest_tamper",
     "modules_signed", "own_memory", "pkg_manifest_sealed", "pkg_replaced_unsigned", "pkg_seal_tampered", "pkg_unverified",
     "privileged_files", "recovery", "remote_breakglass", "repo_key_untrusted", "repo_unauthenticated",
     "root_unexplained", "self_accounts", "self_authorized", "self_check_unavailable", "self_permit",
-    "self_secrets_read", "sensitive_denied", "suid_scope_added", "unverified_change", "valuable_brake",
+    "self_secrets_read", "self_state_unsaved", "sensitive_denied", "suid_scope_added", "unverified_change",
+    "valuable_brake",
     "valuable_no_snapshot", "valuable_refused", "web_inprocess_code"
 )
 

@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import containers, execwatch, guard, response, sensors  # noqa: E402
 from _system_fake import system_binaries  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 H = "d" * 64
 DOCKER_CG = f"0::/system.slice/docker-{H}.scope"
@@ -158,6 +159,7 @@ class FakeContainer(unittest.TestCase):
             self.assertEqual(containers.delegated(box), os.getuid() != 0)
 
 
+@_fakeproc.isolated
 class Volumes(unittest.TestCase):
     """3 · lo que se ejecuta desde un montaje escribible que no es la raíz del contenedor también es drift."""
 

@@ -23,6 +23,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import bpflsm as b  # noqa: E402
 from arx.modules import ctrescape, kguard, kshield, procid, response, safepath, selfprotect  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 PID = 3999902   # un pid de evento que no es el de la prueba (should_stop nunca para al propio proceso)
 # desplazamientos de mentira (el ensamblador no los mira; el verificador sí, en la prueba de root)
@@ -58,6 +59,7 @@ def helpers(code: bytes) -> set[int]:
     return {struct.unpack("<i", code[i + 4:i + 8])[0] for i in range(0, len(code), 8) if code[i] == 0x85}
 
 
+@_fakeproc.isolated
 class Programs(unittest.TestCase):
     """Todo se ensambla, sin etiquetas repetidas (una repetida dejaba código inalcanzable: lo encontró el verificador
     de Debian 13 en mmapx), con y sin dormir, con y sin los mapas opcionales."""
@@ -585,6 +587,7 @@ class ProcessIdentity(unittest.TestCase):
         self.assertTrue(procid.trusted_tracer({**st, "tracerpid": 0}))
 
 
+@_fakeproc.isolated
 class ContainerLineage(unittest.TestCase):
     def test_what_runs_on_the_host_decides(self):
         ctrescape._events.clear()
@@ -1205,6 +1208,7 @@ class ThirdVerification(unittest.TestCase):
         r.assert_called_once()
 
 
+@_fakeproc.isolated
 class GateOps(unittest.TestCase):
     class Lin:
         def __init__(self):
@@ -1257,6 +1261,7 @@ if __name__ == "__main__":
     unittest.main()
 
 
+@_fakeproc.isolated
 class Wipers(unittest.TestCase):
     """L1-6."""
 

@@ -14,6 +14,7 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import landlock, noexec  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 UNIT = "app.service"
 
@@ -69,6 +70,7 @@ class _Units(unittest.TestCase):
         with mock.patch.object(landlock, "available", lambda: abi):
             return landlock.sweep(journal=list(self.OWN if evidence else []) if records is None else records)
 
+@_fakeproc.isolated
 class Sweep(_Units):
     def test_a_webshell_that_kills_the_service_does_not_get_the_confinement_removed(self):
         self._failed(code="2", result="signal")   # kill -9 $MAINPID

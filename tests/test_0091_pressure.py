@@ -22,6 +22,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import i18n  # noqa: E402
 from arx.modules import execfanwatch, execwatch, pressure, response  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 INTRUDER = "user.slice/user-1001.slice"
 SESSION = INTRUDER + "/session-3.scope"
@@ -431,6 +432,7 @@ class FanotifyStormTests(unittest.TestCase):
         self.assertEqual(execfanwatch._by_pid, {})
 
 
+@_fakeproc.isolated
 class NetlinkReaderTests(unittest.TestCase):
     """El lector de netlink no duerme: dormir 30 ms por cada exec breve que no es de un servicio lo dejaba en unos
     30 exec/s y netlink desbordaba (perfil de la segunda vuelta: el hilo, 99 % del tiempo en esa espera)."""
