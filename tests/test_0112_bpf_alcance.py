@@ -396,16 +396,57 @@ class NotSilent(unittest.TestCase):
             self.assertEqual(kcover.shield_health(2e9), [])          # apagado: no aplica, ningún hallazgo
 
     def test_which_lesser_variants_count(self):
-        from arx.modules import kguard
-        kc = mock.Mock(loaded={"setuid": True, "ptrace": True, "memexec": True, "blk": True},
-                       modes={"setuid": "full", "ptrace": "nolu", "memexec": "full", "blk": "nolu"},
+        """T1: lo degradado es lo que KernelCover apuntó al reintentar tras un rechazo, no lo que tiene nota en `why`:
+        setgroups vigilado por fentry (núcleos sin task_fix_setgroups: Rocky 9, Ubuntu 22.04) no es un rechazo."""
+        kc = mock.Mock(loaded={"setuid": True, "ptrace": True, "memexec": True, "setgroups": True},
+                       modes={"setuid": "full", "ptrace": "nolu", "memexec": "full", "setgroups": "full"},
                        why={"setuid": "loaded without the exemption for learned file capabilities",
                             "ptrace": "loaded without the login session (only records): EACCES",
-                            "memexec": "loaded without the content check of runtimes"})
-        got = selfprotect.kguard_degraded(kc)
-        self.assertEqual(sorted(got), ["ptrace", "setuid"])           # blk: nolu por el núcleo (< 5.11), sin motivo
-        self.assertIn("setuid", kguard.CREDENTIAL_HOOKS)
+                            "memexec": "loaded without the content check of runtimes",
+                            "setgroups": "watched at commit_creds (fentry): this kernel has no task_fix_setgroups"},
+                       retried={"setuid": "loaded without the exemption for learned file capabilities",
+                                "ptrace": "loaded without the login session (only records): EACCES",
+                                "blk": "not loaded"})
+        self.assertEqual(sorted(selfprotect.kguard_degraded(kc)), ["ptrace", "setuid"])   # blk no cargó: va en missing
         self.assertEqual(selfprotect.kguard_degraded(None), {})
+
+    def test_session_maps_that_cannot_be_created_are_a_failure(self):
+        """T2: sin los mapas de sesión no carga el escudo: kc_failed con su motivo, y doctor avisa."""
+        from arx.modules import bpflsm as b
+        from arx.modules import kguard
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.cfg, k.kc, k.kc_why, k.kc_failed, k.lin = {}, None, None, False, None
+        k.kc_sync_lock = __import__("threading").Lock()
+        k.mod_unlocked_until, k.retry = 0, {"kcover": mock.Mock(ready=lambda: True)}
+        with mock.patch.object(b, "available", return_value=(True, "bpf")), \
+                mock.patch.object(kguard, "SessionMaps", side_effect=OSError(1, "Operation not permitted")), \
+                mock.patch.object(kguard, "settings", return_value={"mode": "enforce", "strict": False}):
+            k._sync_kcover()
+        self.assertTrue(k.kc_failed)
+        self.assertIn("Operation not permitted", k.kc_why)
+        c = self.doc({"kcover": None, "kcover_why": k.kc_why, "kcover_failed": k.kc_failed})
+        self.assertEqual(c["status"], doctor.WARN)
+
+
+class IncompleteHooks(unittest.TestCase):
+    """Observación de la revisión: «la función no existe en este núcleo» (normal) frente a «existe pero no encuentro su
+    parámetro o campo» (se avisa: cuenta como lo que no cargó)."""
+
+    def test_offsets_tell_absent_from_incomplete(self):
+        import struct as st
+        sys.path.insert(0, os.path.dirname(__file__))
+        from test_060_bpflsm import BTFBuilder
+        bb = BTFBuilder()
+        u64 = bb.add("unsigned long", 1, 0, 8, st.pack("<I", 64))
+        ptr = bb.add("", 2, 0, u64)
+        # task_fix_setuid con un parámetro renombrado; ptrace_access_check no está
+        proto = bb.add("", 13, 2, u64, st.pack("<II", bb.s("newcred"), ptr) + st.pack("<II", bb.s("old"), ptr))
+        bb.add("bpf_lsm_task_fix_setuid", 12, 0, proto)
+        off = kguard.offsets(bpflsm.BTF(bb.blob()))
+        self.assertIn("setuid", off.get("incomplete", {}))
+        self.assertIn("new", off["incomplete"]["setuid"])
+        self.assertNotIn("ptrace", off.get("incomplete", {}))
+        self.assertNotIn("setuid", off["hooks"])
 
 if __name__ == "__main__":
     unittest.main()

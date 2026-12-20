@@ -9082,6 +9082,10 @@ ES = {
         "lo que no cargó deja ese límite abierto en este servidor; manda este informe (arx doctor --json) y mira: sudo arx protect modules status",
     "{h} loaded in a lesser variant (the kernel refused the full one) → {why}":
         "{h} cargó en una variante menor (el núcleo rechazó la completa) → {why}",
+    "this kernel has the {h} hook but not what Arx reads from it ({what})":
+        "este núcleo tiene el gancho {h} pero no lo que Arx lee de él ({what})",
+    "the session maps could not be created: {e}":
+        "no se pudieron crear los mapas de sesión: {e}",
     "the kernel shield is incomplete: {parts}":
         "el escudo del núcleo está incompleto: {parts}",
     "what did not load or no longer answers leaves that limit open again on this server":
