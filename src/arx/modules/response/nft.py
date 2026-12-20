@@ -1120,9 +1120,9 @@ def _nft_setup() -> bool:
             migrate_block_sets(ruleset)
         except config.LockTimeout as _err:   # S4: el cerrojo ocupado: el montaje sigue, y se reintenta en el siguiente
             _migration["tried"] = float("-inf")
-            vitals.swallowed("response.migrate_block_sets", _err)
+            vitals.swallowed("response._nft_setup", _err)
         except Exception as _err:  # noqa: BLE001 - la migración nunca deja el montaje a medias
-            vitals.swallowed("response.migrate_block_sets", _err)
+            vitals.swallowed("response._nft_setup", _err)
     elif not _needs_size(ruleset) and "table inet arx" in ruleset and _migration_state().exists():
         migrate_block_sets(ruleset)   # S3: retira el aviso de un rechazo que ya no aplica
     cmds = []
