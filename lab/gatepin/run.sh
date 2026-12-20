@@ -31,7 +31,8 @@ clean_slate() {
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1
     rm -rf /etc/arx /var/lib/arx /etc/ld.so.preload /etc/systemd/system/arx*.service /etc/systemd/system/arx*.timer \
         /etc/systemd/system/arx-maintenance.slice /etc/systemd/system/*.service.d/9[01]-arx-*.conf \
-        /etc/systemd/system/arx.service.d /run/arx /usr/lib/arx /run/systemd/system/arx-gate.service
+        /etc/systemd/system/arx.service.d /run/arx /usr/lib/arx /run/systemd/system/arx-gate.service \
+        /etc/systemd/system/arx-gate.service.d/zz-lab-broken.conf
     nft delete table inet arx 2>/dev/null; systemctl daemon-reload; systemctl reset-failed >/dev/null 2>&1
     DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1
     rm -rf /usr/lib/arx
@@ -270,7 +271,11 @@ if [ "$FINAL" = hold ]; then
     # ventana, y al vencer el plazo avisa por su cuenta (y el guardián en crítico). Se queda así para el paso del
     # apagado (lo lleva gatepin-lab.sh desde fuera: reinicia la VM)
     arx protect lock >/dev/null 2>&1; sleep 3
-    systemctl mask --runtime arx-gate >/dev/null 2>&1
+    # que el gate nuevo no arranque: un drop-in que cambia su orden por /bin/false (enmascarar con --runtime no vale:
+    # la unidad está en /etc, que manda sobre /run)
+    mkdir -p /etc/systemd/system/arx-gate.service.d
+    printf '[Service]\nExecStart=\nExecStart=/bin/false\nRestart=no\n' > /etc/systemd/system/arx-gate.service.d/zz-lab-broken.conf
+    systemctl daemon-reload
     DEBIAN_FRONTEND=noninteractive timeout 400 dpkg -i "$NEW" >/tmp/gp-m5.log 2>&1; RC=$?
     sleep 30
     holding() { python3 -c "import json, sys; sys.exit(json.load(open('/run/arx/gate-relay.json')).get('phase') != 'holding')"; }

@@ -445,6 +445,17 @@ _unit_cache: dict = {"on": False, "data": {}, "at": {}}
 _unit_wake = threading.Event()
 
 
+def _relay_present() -> bool:
+    """¿Hay un relevo de actualización en marcha? (su socket, o su estado sujetando o pasando el conjunto)"""
+    if os.path.exists(RELAY_SOCK):
+        return True
+    try:
+        with open("/run/arx/gate-relay.json", encoding="utf-8") as f:
+            return json.load(f).get("phase") in ("holding", "handing")
+    except (OSError, ValueError, AttributeError):
+        return False
+
+
 def _identity_units() -> tuple[str, ...]:
     """Las unidades de Arx cuya identidad se sigue: el guardián, el gate y, si está instalado, el vigía del DNS."""
     from arx.modules import dnsearly
@@ -459,7 +470,9 @@ def _gate_props() -> tuple[str, ...]:
 
 def _refresh_units() -> None:
     from arx import sdbus
-    units = _identity_units() + (RELAY_UNIT,)        # gatepin: el relevo de una actualización (su proceso principal)
+    # gatepin: el relevo de una actualización (su proceso principal), solo mientras está (su socket): preguntar por una
+    # unidad transitoria que ya no existe hace que systemd intente cargarla cada vez y lo diga en el diario
+    units = _identity_units() + ((RELAY_UNIT,) if _relay_present() else ())
     got = sdbus.show_many(units, _gate_props())
     if got is None:
         return
@@ -6895,6 +6908,7 @@ def relay_sender(pid, path: str) -> bool:
     if pid is None or not _set_name_ok(path):
         return False
     if _systemd_main(RELAY_UNIT) != pid:
+        _unit_wake.set()          # en el gate, la caché de unidades lo mira ya (el relevo vuelve a preguntar enseguida)
         return False
     argv = _arx_argv(pid)
     if not argv or "relay" not in argv:
