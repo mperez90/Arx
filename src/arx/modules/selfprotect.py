@@ -1316,6 +1316,16 @@ class Backoff:
 TOTP_FILE = "gate-totp.json"
 
 
+def kguard_degraded(kc) -> dict:
+    """Revisión de kshieldfix (S2, T1): los ganchos que cargaron en una variante menor porque el verificador rechazó la
+    completa, como los apunta KernelCover al reintentar ({gancho: motivo}). No se deduce de `why`: setgroups vigilado
+    por fentry (núcleos sin task_fix_setgroups) o la excepción de runc sin resumen son lo que da ese núcleo."""
+    if kc is None:
+        return {}
+    loaded = getattr(kc, "loaded", {}) or {}
+    return {h: str(w)[:200] for h, w in sorted((getattr(kc, "retried", {}) or {}).items()) if h in loaded}
+
+
 def _totp_path() -> Path:
     return config.state_dir() / TOTP_FILE
 
@@ -1641,6 +1651,7 @@ class Keeper:
         self.kc = None                          # 0.1.2 · cobertura-kernel: setuid, memoria, discos, agentes (kguard)
         self.zfs_devices: list[str] | None = None   # gatefix3: los discos de ZFS, del guardián (el gate no lanza zpool)
         self.kc_why: str | None = None
+        self.kc_failed = False                  # se intentó cargar y no pudo (no es «apagado» ni «sin LSM bpf»)
         self.kc_thread = None
         self.retry = {"bindtrace": Backoff(), "modguard": Backoff(), "kcover": Backoff(), "lineage": Backoff()}
         self.kc_sync_lock = threading.Lock()
@@ -2533,8 +2544,11 @@ class Keeper:
             self.maps = kguard.SessionMaps()
             # gatefix: sin lanzar procesos (el gate no puede preguntar a sudo); lo de sudoers lo dice el guardián
             self.accounts = kguard.Accounts(local_only=True)
-        except (OSError, ValueError):
+            self.maps_why = None
+        except (OSError, ValueError) as e:
             self.maps = None
+            # revisión de kshieldfix (T2): sin estos mapas no carga el escudo; el motivo, para el estado y doctor
+            self.maps_why = f"{type(e).__name__}: {str(e)[:200]}"
             return None
         try:   # O7: las fcaps de la vez anterior, desde el minuto 0 (cada fichero se comprueba otra vez aquí)
             saved = config.read_json(config.state_dir() / FCAPS_STATE, None)
@@ -2759,17 +2773,24 @@ class Keeper:
                 kc, self.kc = self.kc, None
                 kc.close()
             self.kc_why = tr("off in the configuration (kernel.guard)")
+            self.kc_failed = False
             return
         if self.kc is None:
             ok, why = bpflsm.available()
             if not ok:
                 self.kc_why = why
+                self.kc_failed = False
                 return
             maps = self._session_maps()
+            if maps is None and getattr(self, "maps_why", None):
+                self.kc_failed = True
+                self.kc_why = tr("the session maps could not be created: {e}", e=self.maps_why)
+                return
             if maps is None or not self.retry["kcover"].ready():
                 return
             try:
                 self.kc = kguard.KernelCover(maps=maps, lineage=self.lin)
+                self.kc_failed = False
                 self.retry["kcover"].ok()
                 self._shield_refresh()
                 self.kc_why = "; ".join(f"{k}: {v[:120]}" for k, v in self.kc.why.items()) or None
@@ -2781,6 +2802,7 @@ class Keeper:
                              "only records, it refuses nothing", hooks=", ".join(nolu)), flush=True)
             except (OSError, ValueError) as e:
                 self.retry["kcover"].failed()
+                self.kc_failed = True
                 self.kc_why = f"{type(e).__name__}: {str(e)[:300]}"
                 print(tr("⚠ gate: the kernel cover could not load ({e})", e=self.kc_why), flush=True)
                 return
@@ -3430,6 +3452,8 @@ class Keeper:
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
                      "kcover": sorted(self.kc.loaded) if self.kc is not None else None, "kcover_why": self.kc_why,
+                     "kcover_failed": bool(self.kc_failed and self.kc is None),
+                     "kcover_degraded": kguard_degraded(self.kc),
                      "kcover_modes": dict(self.kc.modes) if self.kc is not None else {},
                      "kcover_enforcing": sorted(getattr(self.kc, "enforcing", ()) or ()) if self.kc is not None
                      else [],

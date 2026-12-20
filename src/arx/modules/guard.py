@@ -2271,8 +2271,11 @@ def _wait(interval: float, last_start: float) -> list[str]:
     """Espera al barrido siguiente: el intervalo, o menos si llega un evento (pero no antes de MIN_GAP_S desde que
     empezó el anterior; MIN_GAP_BUSY_S si los adelantos ya gastaron su presupuesto). Un evento llegado DURANTE el barrido
     también adelanta el siguiente: el cambio pudo ser posterior a lo que se leyó. Lo aplazado por su pausa (M4) cuenta
-    como un evento a su hora. Devuelve los motivos."""
-    left = burst.next_deadline()  # el barrido de cierre de una ventana abierta, a su hora y no al final del intervalo
+    como un evento a su hora. Devuelve los motivos. Nunca lanza: va fuera del try del barrido, y sin directorio de
+    estado (ARX_STATE_DIR quitado con su carpeta, revisión de tmpleak T2) tumbaba al guardián; ahora ese fallo cuenta
+    como el de un detector (aviso al repetirse) y se espera el intervalo entero."""
+    # el barrido de cierre de una ventana abierta, a su hora y no al final del intervalo
+    left = _quietly(burst.next_deadline, None)
     first = interval if left is None else max(1.0, min(interval, left))
     end = time.monotonic() + first
     rounds = 0

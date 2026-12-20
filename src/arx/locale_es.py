@@ -3964,6 +3964,20 @@ ES = {
         'no venía en la imagen de un contenedor inmutable ({image})',
     '⚠ gate: stopping took too long; letting go of the permission group and leaving':
         '⚠ gate: parar tardaba demasiado; suelta el grupo de permiso y sale',
+    '⚠ gate: its last writes took too long; leaving without them':
+        '⚠ gate: lo último que escribía tardaba demasiado; sale sin ello',
+    '⚠ gate: the thread that writes what it sees could not start ({e}); it tries again':
+        '⚠ gate: el hilo que escribe lo que ve no pudo arrancar ({e}); lo vuelve a intentar',
+    '⚠ gate: the thread that writes what it sees died ({e}); starting it again':
+        '⚠ gate: el hilo que escribe lo que ve murió ({e}); se arranca otra vez',
+    '⚠ gate: what it sees could not be written ({e}); it goes on deciding and tries again':
+        '⚠ gate: no pudo escribir lo que ve ({e}); sigue decidiendo y lo vuelve a intentar',
+    '▸ gate: what it sees is written again':
+        '▸ gate: lo que ve vuelve a escribirse',
+    '⚠ gate: its state could not be written ({e})':
+        '⚠ gate: no pudo escribir su estado ({e})',
+    '⚠ gate: its configuration could not be read again ({e}); it goes on with what it has':
+        '⚠ gate: no pudo volver a leer su configuración ({e}); sigue con la que tenía',
     '⚠ gate: the permission group could not take its high descriptor ({why})':
         '⚠ gate: el grupo de permiso no pudo quedarse en su descriptor alto ({why})',
     '⚠ gate: the kernel barrier against new processes is not in place ({why}); the Python one is':
@@ -9144,6 +9158,22 @@ ES = {
         "enlace que ya no es el suyo: {h}",
     "the credential canary was not refused":
         "el canario de credenciales no se negó",
+    "not checked: the gate does not answer (see the service check)":
+        "sin comprobar: el gate no contesta (mira la comprobación del servicio)",
+    "kernel shield not active: {why}":
+        "escudo del núcleo sin activar: {why}",
+    "the gate did not load it":
+        "el gate no lo cargó",
+    "{n} programs loaded":
+        "{n} programas cargados",
+    "what did not load leaves that limit open on this server; send this report (arx doctor --json) and look at: sudo arx protect modules status":
+        "lo que no cargó deja ese límite abierto en este servidor; manda este informe (arx doctor --json) y mira: sudo arx protect modules status",
+    "{h} loaded in a lesser variant (the kernel refused the full one) → {why}":
+        "{h} cargó en una variante menor (el núcleo rechazó la completa) → {why}",
+    "this kernel has the {h} hook but not what Arx reads from it ({what})":
+        "este núcleo tiene el gancho {h} pero no lo que Arx lee de él ({what})",
+    "the session maps could not be created: {e}":
+        "no se pudieron crear los mapas de sesión: {e}",
     "the kernel shield is incomplete: {parts}":
         "el escudo del núcleo está incompleto: {parts}",
     "what did not load or no longer answers leaves that limit open again on this server":

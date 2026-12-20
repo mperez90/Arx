@@ -959,6 +959,29 @@ def check_tpm(c: dict) -> dict:
                                 "monotonic counter") + extra)
 
 
+def check_kshield(c: dict) -> dict:
+    """El escudo del núcleo (kguard, kshield y su linaje) según el gate: si un programa que este núcleo admite no cargó
+    (el verificador lo rechazó, un enlace que no engancha), se dice cuál y por qué; no basta con que el gate esté vivo."""
+    from arx.modules import kcover, selfprotect
+    st = selfprotect.ask_gate({"op": "status"}) or {}
+    if not st:
+        return _check("kshield", OK, tr("not checked: the gate does not answer (see the service check)"))
+    if st.get("kcover") is None and not st.get("kcover_failed"):
+        # apagado en la configuración o sin LSM bpf: no aplica aquí (lo dicen hardening y `arx protect`)
+        why = st.get("kcover_why") or tr("the gate did not load it")
+        return _check("kshield", OK, tr("kernel shield not active: {why}", why=str(why)[:200]))
+    rep = kcover.shield_report(st)
+    parts = kcover.shield_parts(rep)
+    count = tr("{n} programs loaded", n=rep["loaded"])
+    if rep.get("total"):
+        count += " · " + tr("shield {ok}/{total} verified", ok=rep.get("verified"), total=rep.get("total"))
+    if parts:
+        return _check("kshield", WARN, count + " · " + "; ".join(parts),
+                      tr("what did not load leaves that limit open on this server; send this report "
+                         "(arx doctor --json) and look at: sudo arx protect modules status"))
+    return _check("kshield", OK, count)
+
+
 def check_log_anchor(c: dict) -> dict:
     """0.1.2 · lim-confianza (L3-2): la pública del sello del registro está fuera del servidor desde el principio."""
     from arx.modules import extanchor
@@ -1078,7 +1101,7 @@ CHECKS = (("version", check_version), ("service", check_service), ("exec_watch",
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
-          ("tpm", check_tpm), ("dns_boot", check_dns_boot))
+          ("tpm", check_tpm), ("kshield", check_kshield), ("dns_boot", check_dns_boot))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

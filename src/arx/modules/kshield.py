@@ -415,13 +415,18 @@ def _runtime_ok(off: dict, fds: dict, file_reg: int, inode_reg: int, yes: str, t
     # el runtime por su inodo (no por el contenido): a `by_inode` si se da (la excepción no vale para quien no
     # administra: un runc suyo se puede manipular con ptrace); el contenido verificado vale para todos
     out += [f"{tag}_rt_exe", *exempt(off, fds, X_RUNTIME, by_inode or f"{tag}_rt_yes", f"{tag}_rx"),
-            ("ja", f"{tag}_rt_no"),
-            f"{tag}_rt_yes"]
-    if "anon_ok" in fds:
-        out += [b.stx_dw(10, inode_reg, CK), b.ldx_dw(2, inode_reg, off["i_ino"]), b.stx_dw(10, 2, CV),
-                b.ld_map_fd(1, fds["anon_ok"]), b.mov_reg(2, 10), b.add_imm(2, CK), b.mov_reg(3, 10),
-                b.add_imm(3, CV), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE)]
-    return out + [("ja", yes), f"{tag}_rt_no"]
+            ("ja", f"{tag}_rt_no")]
+    # Sin el resumen (programa no dormible, o sin el mapa `hashes`) y con la excepción por inodo llevada a `by_inode`,
+    # nada salta a «_rt_yes»: el verificador rechaza el programa ENTERO por código inalcanzable («unreachable insn»).
+    # Ese bloque solo se emite si algo llega a él (tests/test_0112_bpf_alcance.py).
+    if (sleepable and "hashes" in fds) or not by_inode:
+        out += [f"{tag}_rt_yes"]
+        if "anon_ok" in fds:
+            out += [b.stx_dw(10, inode_reg, CK), b.ldx_dw(2, inode_reg, off["i_ino"]), b.stx_dw(10, 2, CV),
+                    b.ld_map_fd(1, fds["anon_ok"]), b.mov_reg(2, 10), b.add_imm(2, CK), b.mov_reg(3, 10),
+                    b.add_imm(3, CV), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE)]
+        out += [("ja", yes)]
+    return out + [f"{tag}_rt_no"]
 
 
 def _anon_ok(off: dict, fds: dict, inode_reg: int, yes: str, tag: str) -> list:
