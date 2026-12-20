@@ -10221,6 +10221,12 @@ ES = {
         "este servidor también toma cuentas de un directorio ({src}): las que entran o actúan aquí se valoran como las demás",
     "sudo did not answer for it; check it with  sudo -l -U {name}":
         "sudo no contestó por ella; compruébalo con  sudo -l -U {name}",
+    "its SSH keys are behind a link: {file} → {target}":
+        "sus llaves SSH están detrás de un enlace: {file} → {target}",
+    "it can log in with the SSH keys of {file}, a link that sshd follows (to {target})":
+        "puede entrar con las llaves SSH de {file}, un enlace que sshd sigue (a {target})",
+    "{file} points to {target}, outside its folder or of another owner: sshd follows that link":
+        "{file} apunta a {target}, fuera de su carpeta o de otro dueño: sshd sigue ese enlace",
     "{file} measures {mb} MiB, far above a normal authorized_keys":
         "{file} mide {mb} MiB, muy por encima de un authorized_keys normal",
     "sudo did not answer for {n} account(s): {names}":

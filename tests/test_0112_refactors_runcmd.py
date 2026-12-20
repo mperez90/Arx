@@ -35,6 +35,7 @@ DIRECT = {
     "modules/upgrade_permit.py": {"os.fork"},                 # el aviso en segundo plano
     "modules/gate.py": {"subprocess.Popen"},                  # la barrera de procesos del gate (Popen._execute_child)
     "modules/selfprofile.py": {"subprocess.Popen"},           # arx profile cuenta lo que se lanza (Popen.__init__)
+    "modules/users.py": {"subprocess.Popen"},                 # los sudo -l en paralelo: se matan (su grupo) al vencer
 }
 LAUNCHERS = {("subprocess", a) for a in ("run", "Popen", "call", "check_call", "check_output", "getoutput",
                                          "getstatusoutput")} | {("maintenance", "run"), ("maintenance", "Popen")} | \

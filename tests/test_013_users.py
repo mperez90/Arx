@@ -806,6 +806,153 @@ class AccountFiles(Tree):
         self.assertIsNone(report._sha256(fifo))
 
 
+class Rev013f1c(Tree):
+    """La comprobación rev-013-f1c: Y1 (authorized_keys con memoria constante), Y2 (llaves detrás de un enlace), Y4
+    (ningún sudo vivo al vencer el presupuesto) y Y5 (los ficheros de root grandes, línea a línea)."""
+
+    def peak(self, fn):
+        import tracemalloc
+        tracemalloc.start()
+        try:
+            out = fn()
+            return out, tracemalloc.get_traced_memory()[1]
+        finally:
+            tracemalloc.stop()
+
+    def test_y1_a_key_file_without_line_breaks_costs_constant_memory(self):
+        """256 MiB sin un salto (un fichero disperso: no ocupa disco) y después una llave: se lee entero, la llave
+        cuenta, la línea enorme se salta (sshd tampoco la tomaría) y la memoria no crece con el fichero."""
+        line, fp = key_line(b"tras-el-relleno")
+        path = os.path.join(self.root, "home/bob/.ssh/authorized_keys")
+        with open(path, "wb") as f:
+            f.truncate(256 << 20)
+            f.seek(256 << 20)
+            f.write(("\n" + line + "\n").encode())
+        acc = {"name": "bob", "uid": 1005, "gid": 1005, "home": "/home/bob", "shell": "/bin/bash"}
+        files: list = []
+        keys, peak = self.peak(lambda: users.authorized_keys(acc, {}, self.root, files=files))
+        self.assertEqual([k["fingerprint"] for k in keys], [fp])
+        self.assertLess(peak, 4 << 20, f"pico de {peak >> 20} MiB")
+        self.assertEqual(files[0]["size"], (256 << 20) + len(line) + 2)          # el tamaño, por fstat
+        bob = self.inv()["bob"]
+        self.assertIn("keys_file_large", [g["code"] for g in bob["signals"]])
+
+    def test_y1_an_overlong_line_is_skipped_and_the_next_one_counts(self):
+        line, fp = key_line(b"siguiente")
+        big = "ssh-ed25519 " + "A" * (users.SSHD_MAX_LINE + 10) + " largo"
+        self.write("home/bob/.ssh/authorized_keys", big + "\n" + line + "\n")
+        self.assertEqual([k["fingerprint"] for k in self.inv()["bob"]["access"]["keys"]], [fp])
+
+    def test_y2_a_link_inside_its_own_home_counts_as_a_key_and_is_said(self):
+        line, fp = key_line(b"escondida")
+        self.write("home/bob/.cache/k", line + "\n")
+        path = os.path.join(self.root, "home/bob/.ssh/authorized_keys")
+        os.remove(path)
+        os.symlink("../.cache/k", path)
+        bob = self.inv()["bob"]
+        self.assertEqual([k["fingerprint"] for k in bob["access"]["keys"]], [fp])
+        self.assertIn("login_key", [p["code"] for p in bob["paths"]])
+        self.assertIn("keys_linked", [g["code"] for g in bob["signals"]])
+        os.remove(path)
+        os.symlink("/home/bob/.cache/k", path)                       # absoluto: el mismo sitio en este servidor
+        self.assertEqual([k["fingerprint"] for k in self.inv()["bob"]["access"]["keys"]], [fp])
+
+    def test_y2_a_link_elsewhere_is_not_read_but_counts_as_a_way_in(self):
+        other, other_fp = key_line(b"de-root")
+        self.write("root/.ssh/authorized_keys", other + "\n", 0o600)
+        path = os.path.join(self.root, "home/bob/.ssh/authorized_keys")
+        os.remove(path)
+        os.symlink("/root/.ssh/authorized_keys", path)
+        bob = self.inv()["bob"]
+        self.assertEqual(bob["access"]["keys"], [])
+        self.assertNotIn(other_fp, json.dumps(bob))
+        self.assertEqual(bob["level"], 2)                             # sshd lo seguiría: puede entrar con llave
+        self.assertIn("login_key", [p["code"] for p in bob["paths"]])
+        self.assertIn("keys_link_elsewhere", [g["code"] for g in bob["signals"]])
+        # dentro de su home pero de otro dueño: tampoco se lee
+        self.write("home/bob/.cache/k", other + "\n")
+        os.remove(path)
+        os.symlink("../.cache/k", path)
+        bob = self.inv(own_only=lambda st, acc: False)["bob"]
+        self.assertEqual(bob["access"]["keys"], [])
+        self.assertIn("keys_link_elsewhere", [g["code"] for g in bob["signals"]])
+
+    def test_y2_a_link_to_a_fifo_inside_its_home_is_never_opened(self):
+        import threading
+        fifo = os.path.join(self.root, "home/bob/.cache/w")
+        os.makedirs(os.path.dirname(fifo))
+        os.mkfifo(fifo)
+        path = os.path.join(self.root, "home/bob/.ssh/authorized_keys")
+        os.remove(path)
+        os.symlink("../.cache/w", path)
+        opened = threading.Event()
+
+        def writer():
+            try:
+                fd = os.open(fifo, os.O_WRONLY)
+                opened.set()
+                os.close(fd)
+            except OSError:
+                pass
+        threading.Thread(target=writer, daemon=True).start()
+        out = []
+        t = threading.Thread(target=lambda: out.append(self.inv()["bob"]), daemon=True)
+        t.start()
+        t.join(10)
+        self.assertFalse(t.is_alive(), "se colgó")
+        self.assertFalse(opened.wait(0.3), "el FIFO se abrió")
+        self.assertIn("keys_link_elsewhere", [g["code"] for g in out[0]["signals"]])
+        os.close(os.open(fifo, os.O_RDONLY | os.O_NONBLOCK))
+
+    def test_y4_no_sudo_is_left_alive_after_the_inventory(self):
+        sleep = shutil.which("sleep", path="/usr/bin:/bin")
+        if not sleep:
+            self.skipTest("sin sleep")
+        started = []
+
+        def ask(name):   # como sudo_list dentro del inventario: por el registro del hilo
+            kids = users._tls.kids
+            got = kids.run([sleep, "30"], {"PATH": "/usr/bin:/bin"}, 30)
+            started.append(name)
+            return got
+        accounts = [{"name": f"u{i}", "uid": 2000 + i, "gid": 2000 + i, "home": "/", "shell": "/bin/sh"}
+                    for i in range(6)]
+        ctx = {"has_sudo": True, "sudo_scope": None, "sudo": ask, "group_index": {"members": {}, "by_gid": {}},
+               "groups": {}, "live": True}
+        before = set(self._sleeps(sleep))
+        t = time.monotonic()
+        with mock.patch.object(users, "SUDO_BUDGET_S", 0.5):
+            got = users.resolve_sudo(ctx, accounts)
+        self.assertLess(time.monotonic() - t, 8)
+        self.assertEqual(set(got.values()), {None})
+        self.assertEqual(set(self._sleeps(sleep)) - before, set(), "quedaron procesos vivos")
+
+    @staticmethod
+    def _sleeps(sleep):
+        import subprocess
+        r = subprocess.run(["ps", "-axo", "pid=,ppid=,command="], capture_output=True, text=True, timeout=10)
+        me = str(os.getpid())
+        return [ln.split()[0] for ln in r.stdout.splitlines()
+                if ln.split()[1:2] == [me] and f"{sleep} 30" in ln]
+
+    def test_y5_big_root_files_are_read_line_by_line(self):
+        rules = "alice ALL=(ALL) ALL\n" * 600000                     # unos 11 MiB
+        self.write("etc/sudoers.d/90-big", rules)
+        scope, peak = self.peak(lambda: users.sudo_scope(self.root))
+        self.assertIn("alice", scope["users"])
+        self.assertLess(peak, 4 << 20, f"pico de {peak >> 20} MiB")
+        many = "".join(f"u{i}:x:{3000 + i}:{3000 + i}::/home/u{i}:/bin/sh\n" for i in range(200000))
+        self.write("etc/passwd", many)
+        accounts, peak = self.peak(lambda: len(users.read_passwd(self.root)))
+        self.assertEqual(accounts, 200000)
+        self.assertEqual(users.sudoers_files(self.root), ["/etc/sudoers", "/etc/sudoers.d/90-big"])
+
+    def test_y5_continued_lines_and_includes_still_parse(self):
+        self.write("etc/sudoers.d/91-cont", "carol, \\\n  dave ALL=(root) /usr/bin/systemctl\n")
+        scope = users.sudo_scope(self.root)
+        self.assertTrue({"carol", "dave"} <= scope["users"])
+
+
 class Minor(Tree):
     """Los bajos de rev-013-f1b."""
 
@@ -856,11 +1003,47 @@ class Minor(Tree):
         self.assertEqual(a["access"]["keys"], [])   # el home de bob tiene llaves, pero no se mira
 
     def test_setuid_helpers_by_design_are_not_escapes(self):
-        files = {name: self.write(f"usr/bin/{name}", "", 0o4755) for name in ("bwrap", "firejail", "helper", "find")}
-        suid = [(f"/usr/bin/{n}", os.lstat(p), "pkg") for n, p in files.items()]
-        inv = self.inv(suid=suid, escapes=lambda path: True, packaged_setuid=lambda path: path.endswith("helper"))
-        flagged = [p["evidence"]["path"] for p in inv["alice"]["paths"] if p["code"] == "suid_escape"]
-        self.assertEqual(flagged, ["/usr/bin/find"])   # bwrap y firejail lo son por diseño; helper, su paquete lo trae así
+        """Y3 (rev-013-f1c): se exime el fichero que su paquete instala en esa ruta, verificado por su huella; ni un
+        nombre de la lista ni un dueño «?» (dpkg no contestó) bastan."""
+        files = {rel: self.write(rel, "", 0o4755) for rel in ("usr/bin/bwrap", "usr/bin/firejail", "usr/bin/find",
+                                                               "usr/local/bin/bwrap", "usr/bin/helper")}
+        owners = {"/usr/bin/bwrap": "bubblewrap", "/usr/bin/firejail": "firejail", "/usr/bin/find": "findutils",
+                  "/usr/local/bin/bwrap": "?", "/usr/bin/helper": "?"}
+        suid = [(f"/{rel}", os.lstat(p), owners[f"/{rel}"]) for rel, p in files.items()]
+        verified = {"/usr/bin/bwrap", "/usr/bin/firejail", "/usr/bin/helper"}   # helper: su huella cuadra, su dueño no se supo
+        seen = []
+
+        def by_design(path, pkg):
+            seen.append((path, pkg))
+            return pkg != "?" and path in verified
+        inv = self.inv(suid=suid, escapes=lambda path: True, packaged_setuid=by_design)
+        flagged = sorted(p["evidence"]["path"] for p in inv["alice"]["paths"] if p["code"] == "suid_escape")
+        self.assertEqual(flagged, ["/usr/bin/find", "/usr/bin/helper", "/usr/local/bin/bwrap"])
+
+    def test_the_package_fingerprint_decides_the_exemption(self):
+        """Con dpkg: un nombre de los hechos para ser set-uid, en la ruta que lista su paquete, y su .md5sums cuadra."""
+        import hashlib
+        from arx.modules import aptchain, pkgdb
+        info = os.path.join(self.d, "dpkg-info")
+        os.makedirs(info)
+        bwrap = self.write("usr/bin/bwrap", "bubblewrap de verdad", 0o4755)
+        rel = bwrap.lstrip("/")
+        good = hashlib.md5(b"bubblewrap de verdad").hexdigest()
+        with open(os.path.join(info, "bubblewrap.md5sums"), "w") as f:
+            f.write(f"{good}  {rel}\n")
+        with mock.patch.object(aptchain, "DPKG_INFO", info), mock.patch.object(pkgdb, "backend", lambda: "dpkg"):
+            self.assertTrue(users.packaged_setuid(bwrap, "bubblewrap"))
+            self.assertTrue(users.packaged_setuid(bwrap, "bubblewrap:amd64"))
+            self.assertFalse(users.packaged_setuid(bwrap, "?"))                    # dpkg no contestó: nunca
+            self.assertFalse(users.packaged_setuid(bwrap, None))
+            self.assertFalse(users.packaged_setuid(bwrap, "otro"))                 # no es la ruta de ese paquete
+            with open(bwrap, "w") as f:
+                f.write("una copia de bash")                                       # el mismo nombre, otra cosa
+            self.assertFalse(users.packaged_setuid(bwrap, "bubblewrap"))
+            copy = self.write("usr/bin/mysetuid", "x", 0o4755)                     # no está hecho para ser set-uid
+            with open(os.path.join(info, "mine.md5sums"), "w") as f:
+                f.write(f"{hashlib.md5(b'x').hexdigest()}  {copy.lstrip('/')}\n")
+            self.assertFalse(users.packaged_setuid(copy, "mine"))
 
     def test_the_redaction_mark_does_not_depend_on_the_language(self):
         out = "User x may run the following commands on h:\n    (root) /usr/bin/mysql -pSuperSecreto1 db\n"

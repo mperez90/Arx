@@ -202,13 +202,27 @@ def accounts(now: float | None = None, shadow: str = "/etc/shadow") -> list[dict
             except OSError:
                 continue
             if now - st.st_mtime < RECENT_KEYS_S:
-                keys = [k for k in (_read(path) or "").splitlines() if k.strip() and not k.lstrip().startswith("#")]
                 out.append(_f("accounts", "med", "integrity",
                               tr("{path} changed {d} day(s) ago ({n} key(s)): check every key is yours", path=path,
-                                 d=int((now - st.st_mtime) // 86400), n=len(keys)),
+                                 d=int((now - st.st_mtime) // 86400), n=_key_count(home, name)),
                               tr("an attacker who gets in adds a key to come back without a password"),
                               path=path, file="authorized_keys"))
     return out
+
+
+def _key_count(home: str, name: str) -> int:
+    """Las llaves que sshd tomaría de ese fichero, leído como lo lee el inventario de cuentas (users.authorized_keys):
+    entero con memoria constante, un enlace solo hasta un fichero de la cuenta dentro de su home, nunca un FIFO."""
+    from arx.modules import users
+    try:
+        uid = os.stat(home).st_uid
+    except OSError:
+        return 0
+    acc = {"name": os.path.basename(home), "uid": uid, "gid": -1, "home": home}
+    keys = users.authorized_keys(acc, {"authorizedkeysfile": f".ssh/{name}"}, "",
+                                 owner_ok=lambda st, a: st.st_uid in (a["uid"], 0),
+                                 own_only=lambda st, a: st.st_uid == a["uid"])
+    return len(keys)
 
 
 # ── binarios ─────────────────────────────────────────────────────────────────

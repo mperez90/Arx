@@ -163,6 +163,10 @@ ACTIVE_AGAIN_S = 14 * 86400
 NEW_ORIGIN_S = 30 * 86400
 LOGIN_DAYS = 90
 KEYS_LARGE = 1 << 20          # un authorized_keys de más de 1 MiB es muy raro: se dice como hecho de la cuenta
+SSHD_MAX_LINE = 16 * 1024     # OpenSSH, SSH_MAX_PUBKEY_BYTES: una línea más larga sshd no la toma por una llave
+READ_CHUNK = 1 << 16
+MAX_LINK_HOPS = 40           # como el núcleo (ELOOP): más saltos y el enlace no lleva a ningún sitio
+LATE_JOIN_S = 5.0             # al vencer un presupuesto: lo que se espera a lo que se acaba de matar
 NSS_BUDGET_S = 5.0            # enumerar un directorio (LDAP, sssd) que tarda: lo que llegue en ese tiempo
 SUDO_TIMEOUT_S = 5
 SUDO_BUDGET_S = 8.0           # todas las consultas a `sudo -l` de un inventario, en paralelo (objetivo: < 10 s)
@@ -223,9 +227,49 @@ def _read(path: str, limit: int | None = None, follow: bool = False) -> str | No
     return read_text(path, follow=follow, cap=limit)[0]
 
 
-def _whole(root: str, path: str, follow: bool = False) -> str | None:
-    """Un fichero que tiene que leerse entero (passwd, shadow, group, sudoers): por bloques, sin tope."""
-    return read_text(root + path, follow=follow)[0]
+def _open_lines(path: str, follow: bool = False):
+    """Las líneas (sin el salto) de un fichero regular que se lee entero (passwd, shadow, group, sudoers): por bloques,
+    sin tenerlo nunca entero en memoria, sin seguir un enlace en el último tramo salvo `follow` y sin colgarse en un
+    FIFO. None si no se puede abrir; si no, un iterador que cierra el fichero al acabar."""
+    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
+    if not follow:
+        flags |= getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+    except OSError:
+        os.close(fd)
+        return None
+
+    def lines():
+        pending: list[bytes] = []
+        try:
+            while True:
+                try:
+                    chunk = os.read(fd, READ_CHUNK)
+                except OSError:
+                    return
+                if not chunk:
+                    break
+                parts = chunk.split(b"\n")
+                if len(parts) == 1:
+                    pending.append(chunk)
+                    continue
+                pending.append(parts[0])
+                yield b"".join(pending).decode("utf-8", "replace")
+                for ln in parts[1:-1]:
+                    yield ln.decode("utf-8", "replace")
+                pending = [parts[-1]] if parts[-1] else []
+            if pending:
+                yield b"".join(pending).decode("utf-8", "replace")
+        finally:
+            os.close(fd)
+    return lines()
 
 
 def _lstat(path: str):
@@ -256,7 +300,7 @@ def _pw_state(field: str) -> str:
 
 def read_passwd(root: str = "") -> list[dict]:
     out = []
-    for line in (_whole(root, "/etc/passwd") or "").splitlines():
+    for line in _open_lines(root + "/etc/passwd") or ():
         p = line.split(":")
         if len(p) < 7 or not p[0] or line.startswith(("#", "+", "-")):
             continue
@@ -272,12 +316,12 @@ def read_passwd(root: str = "") -> list[dict]:
 def read_shadow(root: str = "", today: int | None = None) -> dict[str, dict] | None:
     """{cuenta: estado} de /etc/shadow, sin el hash: «set», «locked», «empty»; si la cuenta caducó; None si no se
     puede leer. El campo de la contraseña no sale de aquí."""
-    text = _whole(root, "/etc/shadow")
-    if text is None:
+    lines = _open_lines(root + "/etc/shadow")
+    if lines is None:
         return None
     today = int(time.time() // 86400) if today is None else today
     out: dict[str, dict] = {}
-    for line in text.splitlines():
+    for line in lines:
         p = line.split(":")
         if len(p) < 2 or not p[0]:
             continue
@@ -292,7 +336,7 @@ def read_shadow(root: str = "", today: int | None = None) -> dict[str, dict] | N
 
 def read_groups(root: str = "") -> dict[str, tuple[int, list[str]]]:
     out: dict[str, tuple[int, list[str]]] = {}
-    for line in (_whole(root, "/etc/group") or "").splitlines():
+    for line in _open_lines(root + "/etc/group") or ():
         p = line.split(":")
         if len(p) < 4 or not p[0]:
             continue
@@ -329,9 +373,10 @@ def _nss_sources(root: str, db: str) -> list[str]:
     return [w for w in re.split(r"\s+", m.group(1).strip()) if w and not w.startswith("[")] if m else ["files"]
 
 
-def bounded_map(fn, items: list, budget_s: float, workers: int = 4) -> dict:
-    """{item: fn(item)} de lo que termine dentro del presupuesto (lo demás no está). Los trabajadores son hilos daemon:
-    uno que se quede esperando a un directorio que no contesta no retiene al proceso al salir."""
+def bounded_map(fn, items: list, budget_s: float, workers: int = 4, on_late=None) -> dict:
+    """{item: fn(item)} de lo que termine dentro del presupuesto (lo demás no está). Pasado el plazo no se empieza
+    nada más; `on_late()` (si lo hay) para lo que sigue en marcha (matar sus procesos) y se espera a los trabajadores.
+    Son hilos daemon: uno que se quede esperando a un directorio que no contesta no retiene al proceso al salir."""
     import queue
     import threading
     todo: "queue.Queue" = queue.Queue()
@@ -339,9 +384,10 @@ def bounded_map(fn, items: list, budget_s: float, workers: int = 4) -> dict:
         todo.put(it)
     out: dict = {}
     lock = threading.Lock()
+    deadline = time.monotonic() + budget_s
 
     def work():
-        while True:
+        while time.monotonic() < deadline:
             try:
                 it = todo.get_nowait()
             except queue.Empty:
@@ -356,11 +402,75 @@ def bounded_map(fn, items: list, budget_s: float, workers: int = 4) -> dict:
                                                                                                     len(items))))]
     for t in threads:
         t.start()
-    deadline = time.monotonic() + budget_s
     for t in threads:
         t.join(max(0.0, deadline - time.monotonic()))
     with lock:
-        return dict(out)
+        done = dict(out)   # lo que llegó a tiempo; lo que acabe al matarlo no cuenta
+    late = [t for t in threads if t.is_alive()]
+    if late and on_late is not None:
+        on_late()
+        for t in late:
+            t.join(LATE_JOIN_S)
+    return done
+
+
+class _Children:
+    """Los `sudo -l` en marcha de un inventario. Cada uno en su grupo de procesos; al vencer el presupuesto (`stop`) se
+    matan todos (el grupo entero) y se esperan: no queda ninguno después."""
+
+    def __init__(self):
+        import threading
+        self.lock, self.live, self.closed = threading.Lock(), set(), False
+
+    def run(self, argv: list[str], env: dict, timeout: float) -> tuple[int, str, str] | None:
+        import subprocess
+        with self.lock:   # nada nace después de stop(): o lo ve stop, o no se lanza
+            if self.closed:
+                return None
+            try:
+                p = subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                     text=True, errors="replace", env=env, start_new_session=True)
+            except OSError:
+                return None
+            self.live.add(p)
+        try:
+            out, err = p.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            self._kill(p)
+            p.communicate()
+            return None
+        finally:
+            with self.lock:
+                self.live.discard(p)
+        if self.closed:   # lo mató stop(): no es una respuesta
+            return None
+        return p.returncode, out or "", err or ""
+
+    @staticmethod
+    def _kill(p) -> None:
+        import signal
+        try:
+            os.killpg(p.pid, signal.SIGKILL)
+        except OSError:
+            try:
+                p.kill()
+            except OSError:
+                pass
+
+    def stop(self) -> None:
+        with self.lock:
+            self.closed = True
+            live = list(self.live)
+        for p in live:
+            self._kill(p)
+        for p in live:
+            try:
+                p.wait(LATE_JOIN_S)
+            except Exception:  # noqa: BLE001 - lo matado ya no tarda; si tardara, no se espera más
+                pass
+
+
+_tls = __import__("threading").local()
 
 
 FIXED_PATH = "/usr/sbin:/usr/bin:/sbin:/bin"
@@ -450,39 +560,54 @@ def _include_target(target: str, including: str) -> str:
     return target if target.startswith("/") else os.path.normpath(os.path.join(os.path.dirname(including), target))
 
 
-def sudoers_texts(root: str = "") -> list[tuple[str, str]] | None:
-    """(fichero, texto) de sudoers y de lo que incluye (`@include`/`#include` con rutas relativas y %h,
-    `@includedir`/`#includedir`, cuyos ficheros pueden ser enlaces: sudo los sigue), enteros. None si el principal no
-    se puede leer (sin root)."""
+def sudoers_lines(root: str = ""):
+    """(fichero, línea lógica) de sudoers y de lo que incluye (`@include`/`#include` con rutas relativas y %h,
+    `@includedir`/`#includedir`, cuyos ficheros pueden ser enlaces: sudo los sigue), línea a línea (las que acaban en
+    «\\» se juntan con la siguiente) y sin tener nunca un fichero entero en memoria. Al empezar cada fichero, (fichero,
+    None). None si el principal no se puede leer (sin root)."""
     if not os.path.exists(root + "/etc/sudoers"):
-        return []
-    text = _whole(root, "/etc/sudoers")
-    if text is None:
+        return iter(())
+    first = _open_lines(root + "/etc/sudoers")
+    if first is None:
         return None
-    out, seen, todo = [], set(), [("/etc/sudoers", text)]
-    while todo and len(seen) < 256:
-        path, body = todo.pop(0)
-        if path in seen:
-            continue
-        seen.add(path)
-        out.append((path, body))
-        for line in body.splitlines():
-            m = _INCLUDE.match(line)
-            if not m:
+
+    def walk():
+        seen, todo = set(), [("/etc/sudoers", first)]
+        while todo:
+            path, lines = todo.pop(0)
+            if lines is None:
+                lines = _open_lines(root + path, follow=True)
+            if path in seen or lines is None:
+                if lines is not None:
+                    lines.close()
                 continue
-            target = _include_target(m.group(2), path)
-            if m.group(1):
-                for name in _listdir(root + target):
-                    if name.endswith("~") or "." in name:
-                        continue   # sudo ignora los que terminan en ~ o llevan un punto
-                    sub = _whole(root, f"{target}/{name}", follow=True)
-                    if sub is not None:
-                        todo.append((f"{target}/{name}", sub))
-            else:
-                sub = _whole(root, target, follow=True)
-                if sub is not None:
-                    todo.append((target, sub))
-    return out
+            seen.add(path)
+            yield path, None
+            joined = ""
+            for raw in lines:
+                if raw.endswith("\\"):
+                    joined += raw[:-1] + " "
+                    continue
+                line, joined = joined + raw, ""
+                m = _INCLUDE.match(line)
+                if m:
+                    target = _include_target(m.group(2), path)
+                    if m.group(1):
+                        for name in _listdir(root + target):
+                            if not (name.endswith("~") or "." in name):   # sudo ignora los de ~ o con un punto
+                                todo.append((f"{target}/{name}", None))
+                    else:
+                        todo.append((target, None))
+                yield path, line
+            if joined:
+                yield path, joined
+    return walk()
+
+
+def sudoers_files(root: str = "") -> list[str] | None:
+    """Los ficheros de sudoers que sudo lee (el principal y lo que incluye). None si el principal no se puede leer."""
+    walk = sudoers_lines(root)
+    return None if walk is None else [p for p, line in walk if line is None]
 
 
 def _idents(text: str) -> list[str]:
@@ -495,40 +620,40 @@ def sudo_scope(root: str = "") -> dict | None:
     todas). None: sudoers ilegible o reglas de un directorio (LDAP, sss): a todas."""
     if any(s in ("ldap", "sss") for s in _nss_sources(root, "sudoers")):
         return None
-    texts = sudoers_texts(root)
-    if texts is None:
+    walk = sudoers_lines(root)
+    if walk is None:
         return None
     scope = {"everyone": False, "unknown": False, "users": set(), "groups": set(), "uids": set(), "gids": set()}
     aliases: dict[str, list[str]] = {}
-    specs: list[str] = []
-    for _path, body in texts:
-        joined = re.sub(r"\\\n", " ", body)
-        for line in joined.splitlines():
-            st = line.strip()
-            if not st or (st.startswith("#") and not re.match(r"#\d", st)) or st.startswith("@include"):
-                continue   # un comentario (pero «#1000» es un uid) o un include
-            s = re.sub(r"\s#(?!\d).*$", "", st)
-            if s.startswith(("Host_Alias", "Cmnd_Alias", "Cmd_Alias", "Runas_Alias")):
-                continue
-            if s.startswith("User_Alias"):
-                for part in s[len("User_Alias"):].split(":"):
-                    name, eq, members = part.partition("=")
-                    if eq:
-                        aliases[name.strip()] = _idents(members)
-                continue
-            if s.startswith("Defaults"):
-                m = re.match(r"^Defaults:(\S+)", re.sub(r"\s*,\s*", ",", s))
-                if m:   # lo que cambia los Defaults de unas cuentas: su `sudo -l` puede ser otro
-                    specs.append(m.group(1))
-                continue
-            if "=" not in s:
-                scope["unknown"] = True   # una línea que no entendemos: a todas
-                continue
-            pre = re.sub(r"\s*,\s*", ",", s.split("=", 1)[0]).split()
-            if len(pre) < 2 or '"' in s.split("=", 1)[0]:
-                scope["unknown"] = True
-                continue
-            specs.append(pre[0])
+    specs: set[str] = set()   # distintas: miles de reglas iguales no ocupan más
+    for _path, line in walk:
+        if line is None:
+            continue
+        st = line.strip()
+        if not st or (st.startswith("#") and not re.match(r"#\d", st)) or st.startswith("@include"):
+            continue   # un comentario (pero «#1000» es un uid) o un include
+        s = re.sub(r"\s#(?!\d).*$", "", st)
+        if s.startswith(("Host_Alias", "Cmnd_Alias", "Cmd_Alias", "Runas_Alias")):
+            continue
+        if s.startswith("User_Alias"):
+            for part in s[len("User_Alias"):].split(":"):
+                name, eq, members = part.partition("=")
+                if eq:
+                    aliases[name.strip()] = _idents(members)
+            continue
+        if s.startswith("Defaults"):
+            m = re.match(r"^Defaults:(\S+)", re.sub(r"\s*,\s*", ",", s))
+            if m:   # lo que cambia los Defaults de unas cuentas: su `sudo -l` puede ser otro
+                specs.add(m.group(1))
+            continue
+        if "=" not in s:
+            scope["unknown"] = True   # una línea que no entendemos: a todas
+            continue
+        pre = re.sub(r"\s*,\s*", ",", s.split("=", 1)[0]).split()
+        if len(pre) < 2 or '"' in s.split("=", 1)[0]:
+            scope["unknown"] = True
+            continue
+        specs.add(pre[0])
 
     def add(ident: str, depth: int = 0):
         ident = ident.strip().lstrip("!")
@@ -551,7 +676,7 @@ def sudo_scope(root: str = "") -> dict | None:
             scope["unknown"] = True   # un alias que no está definido
         else:
             scope["users"].add(ident)
-    for spec in specs:
+    for spec in sorted(specs):
         for ident in spec.split(","):
             add(ident)
     return scope
@@ -570,13 +695,20 @@ def sudo_list(name: str) -> str | None:
     exe = _tool("sudo")
     if not exe or not _NAME_RE.match(name) or name.startswith("-"):
         return None
-    try:
-        r = runcmd.run([exe, "-n", "-l", "-U", name], capture_output=True, text=True, timeout=SUDO_TIMEOUT_S,
-                       env={"LC_ALL": "C", "PATH": FIXED_PATH})
-    except (OSError, subprocess.TimeoutExpired):
-        return None
-    out = r.stdout or ""
-    if "may run the following" in out or "not allowed to run sudo" in out + (r.stderr or ""):
+    argv, env = [exe, "-n", "-l", "-U", name], {"LC_ALL": "C", "PATH": FIXED_PATH}
+    kids = getattr(_tls, "kids", None)
+    if kids is not None:   # dentro de un inventario en paralelo: sus procesos se matan al vencer el presupuesto
+        got = kids.run(argv, env, SUDO_TIMEOUT_S)
+        if got is None:
+            return None
+        _rc, out, err = got
+    else:
+        try:
+            r = runcmd.run(argv, capture_output=True, text=True, timeout=SUDO_TIMEOUT_S, env=env)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        out, err = r.stdout or "", r.stderr or ""
+    if "may run the following" in out or "not allowed to run sudo" in out + err:
         return out
     return None
 
@@ -611,7 +743,15 @@ def resolve_sudo(ctx: dict, accounts: list[dict], first=()) -> dict[str, str | N
         for name in named:
             out[name] = ask(name) if time.monotonic() < deadline else None
         return out
-    got = bounded_map(ask, named, SUDO_BUDGET_S, workers=SUDO_WORKERS)
+    kids = _Children()
+
+    def ask_here(name: str):
+        _tls.kids = kids
+        try:
+            return ask(name)
+        finally:
+            _tls.kids = None
+    got = bounded_map(ask_here, named, SUDO_BUDGET_S, workers=SUDO_WORKERS, on_late=kids.stop)
     for name in named:
         out[name] = got.get(name)
     return out
@@ -970,28 +1110,37 @@ def key_files(acc: dict, sshd: dict | None) -> list[str]:
     return list(dict.fromkeys(out))
 
 
-def _keys_from_fd(fd: int) -> tuple[list[tuple], int]:
-    """(entradas «key» de cfgsem, bytes leídos) de un authorized_keys ya abierto, leído entero por bloques y entendido
-    por líneas completas (no se guarda el texto: solo huellas y opciones)."""
+def _keys_from_fd(fd: int) -> list[tuple]:
+    """Las entradas «key» de cfgsem de un authorized_keys ya abierto, leído por bloques con memoria constante y
+    entendido por líneas completas (no se guarda el texto: solo huellas y opciones). Una línea de más de SSHD_MAX_LINE
+    bytes no es una llave para sshd: se salta sin acumularla, hasta el salto siguiente."""
     from arx.modules import cfgsem
     keys: dict[tuple, None] = {}
-    size, rest = 0, b""
+    tail, skipping = b"", False
     while True:
-        chunk = os.read(fd, 1 << 20)
-        size += len(chunk)
-        data = rest + chunk
-        if chunk:
-            cut = data.rfind(b"\n")
-            if cut < 0:
-                rest = data
-                continue
-            data, rest = data[:cut + 1], data[cut + 1:]
-        parsed = cfgsem.authorized_keys(data.decode("utf-8", "replace"))
-        for e in (parsed.canon or ()) if parsed.ok else ():
-            if len(e) >= 4 and e[0] == "key":
-                keys[tuple(e)] = None
+        chunk = os.read(fd, READ_CHUNK)
         if not chunk:
-            return list(keys), size
+            data, tail = (b"" if skipping else tail), b""
+        else:
+            data = tail + chunk
+            if skipping:
+                nl = data.find(b"\n")
+                if nl < 0:
+                    tail = b""
+                    continue
+                data, skipping = data[nl + 1:], False
+            cut = data.rfind(b"\n")
+            data, tail = (b"", data) if cut < 0 else (data[:cut + 1], data[cut + 1:])
+            if len(tail) > SSHD_MAX_LINE:
+                tail, skipping = b"", True
+        lines = [ln for ln in data.split(b"\n") if len(ln) <= SSHD_MAX_LINE]
+        if any(lines):
+            parsed = cfgsem.authorized_keys(b"\n".join(lines).decode("utf-8", "replace"))
+            for e in (parsed.canon or ()) if parsed.ok else ():
+                if len(e) >= 4 and e[0] == "key":
+                    keys[tuple(e)] = None
+        if not chunk:
+            return list(keys)
 
 
 def open_account_file(root: str, path: str, acc: dict, owner_ok=None) -> tuple[int, os.stat_result] | None:
@@ -1012,28 +1161,89 @@ def open_account_file(root: str, path: str, acc: dict, owner_ok=None) -> tuple[i
     return fd, st
 
 
-def authorized_keys(acc: dict, sshd: dict | None, root: str = "", owner_ok=None) -> list[dict]:
-    """Las llaves que sshd aceptaría para la cuenta: huella, tipo, opciones (por su nombre), si fijan una orden y desde
-    dónde; con el fichero, su fecha y su tamaño. Nunca la llave. El fichero se abre con `open_account_file`."""
-    from arx.modules import cfgsem
-    out = []
-    for path in key_files(acc, sshd):
-        got = open_account_file(root, path, acc, owner_ok)
-        if got is None:
+def _link_target(root: str, path: str, acc: dict) -> tuple[str | None, str | None]:
+    """Si en `path` (bajo el home de la cuenta) hay un enlace: (la misma ruta escrita desde su home y ya sin enlaces, si
+    sigue dentro de él; el primer destino tal como está escrito). Se resuelve tramo a tramo con lstat y readlink, sin
+    abrir nada (ni un FIFO ni un dispositivo). (None, None) si no hay ningún enlace por debajo de su home; (None,
+    destino) si sale de él, no existe o da vueltas."""
+    home = (acc.get("home") or "").rstrip("/")
+    if not home or not path.startswith(home + "/"):
+        return None, None
+    queue, done, hops, first = [x for x in path[len(home):].split("/") if x], home, 0, None
+    while queue:
+        part = queue.pop(0)
+        if part == ".":
             continue
+        if part == "..":
+            done = os.path.dirname(done) if done not in ("", "/") else ""
+            continue
+        cand = f"{done}/{part}" if done != "/" else f"/{part}"
+        st = _lstat(root + cand)
+        if st is None:
+            return None, first
+        if stat.S_ISLNK(st.st_mode):
+            hops += 1
+            try:
+                target = os.readlink(root + cand)
+            except OSError:
+                return None, first or "?"
+            first = first or target
+            if hops > MAX_LINK_HOPS:
+                return None, first
+            if target.startswith("/"):
+                done = ""
+            queue = [x for x in target.split("/") if x] + queue
+            continue
+        done = cand
+    if first is None:
+        return None, None
+    base, real = os.path.realpath(root + home), os.path.realpath(root + done)
+    if not real.startswith(base + "/"):
+        return None, first
+    return home + real[len(base):], first
+
+
+def authorized_keys(acc: dict, sshd: dict | None, root: str = "", owner_ok=None, own_only=None,
+                    files: list | None = None) -> list[dict]:
+    """Las llaves que sshd aceptaría para la cuenta: huella, tipo, opciones (por su nombre), si fijan una orden y desde
+    dónde; con el fichero, su fecha y su tamaño (fstat). Nunca la llave. El fichero se abre con `open_account_file`.
+    Si el camino pasa por un enlace (sshd lo sigue), se sigue solo hasta un fichero regular de la propia cuenta
+    (`own_only`) dentro de su home: sus llaves cuentan, con «linked». Con otro destino no se abre. En `files` va cada
+    fichero: {file, target (el enlace, si lo hay), read, size}."""
+    from arx.modules import cfgsem, safepath
+    out = []
+    home = (acc.get("home") or "").rstrip("/")
+    for path in key_files(acc, sshd):
+        got, linked = open_account_file(root, path, acc, owner_ok), None
+        if got is None:
+            real, target = _link_target(root, path, acc)
+            if target is None:
+                continue   # no hay fichero (o no es de la cuenta ni de root): sshd tampoco lo usaría
+            if real is not None:
+                got = safepath.open_regular(root + real, beneath=root + home)
+                if got is not None and own_only is not None and not own_only(got[1], acc):
+                    os.close(got[0])
+                    got = None
+            if got is None:
+                if files is not None:
+                    files.append({"file": path, "target": target, "read": False, "size": None})
+                continue
+            linked = target
         fd, st = got
         try:
-            entries, size = _keys_from_fd(fd)
+            entries = _keys_from_fd(fd)
         except OSError:
             continue
         finally:
             os.close(fd)
+        if files is not None:
+            files.append({"file": path, "target": linked, "read": True, "size": st.st_size})
         for e in entries:
             opts = cfgsem.key_options(str(e[3]))
             frm = re.search(r'from="([^"]*)"', str(e[3]))
             out.append({"fingerprint": str(e[2]), "type": str(e[1]), "file": path, "mtime": st.st_mtime,
-                        "size": size, "options": sorted(set(opts)), "forced": "command" in opts,
-                        "from": frm.group(1)[:120] if frm else None})
+                        "size": st.st_size, "options": sorted(set(opts)), "forced": "command" in opts,
+                        "from": frm.group(1)[:120] if frm else None, "linked": linked})
     return out
 
 
@@ -1363,21 +1573,66 @@ def suid_root() -> list[tuple[str, os.stat_result, str | None]]:
     return out
 
 
-def packaged_setuid(path: str) -> bool | None:
-    """¿Lo instala su paquete ya con el bit set-uid? True/False donde la base de paquetes guarda los modos (rpm);
-    None donde no (dpkg): ahí deciden la lista de los hechos para serlo y execcaps."""
+def packaged_setuid(path: str, pkg: str | None = None) -> bool:
+    """¿Es ESTE fichero el set-uid que instala su paquete? True solo si su paquete dueño (`pkg`; nunca «?», sin
+    respuesta de la base) lo lista en esa ruta exacta y la huella del fichero es la que guarda la base de paquetes:
+    con rpm, el modo set-uid y su resumen; con dpkg (que no guarda modos), un nombre de los hechos para ser set-uid
+    (AUTH_SUID) y la línea de su .md5sums. Lo demás, False: nunca se exime por el nombre solo."""
+    if not pkg or pkg == "?":
+        return False
     try:
         from arx.modules import pkgdb
-        if pkgdb.backend() != "rpm":
-            return None
-        from arx.modules import rpmdb
-        for h in rpmdb.db().headers_listing(path):
-            for f in h.files():
-                if f.path == path:
-                    return bool(f.mode & stat.S_ISUID)
+        if pkgdb.backend() == "rpm":
+            from arx.modules import rpmdb
+            base = rpmdb.db()
+            for h in (base.headers_listing(path) if base is not None else ()):
+                for f in h.files():
+                    if f.path == path and f.mode & stat.S_ISUID and f.digest:
+                        return rpmdb._digest(path, h.digest_algo()) == f.digest
+            return False
+        return os.path.basename(path) in AUTH_SUID and _dpkg_md5_ok(path, pkg)
+    except Exception:  # noqa: BLE001 - sin respuesta de la base, no se exime
         return False
-    except Exception:  # noqa: BLE001 - sin respuesta de la base, deciden la lista y execcaps
-        return None
+
+
+def _dpkg_md5_ok(path: str, pkg: str) -> bool:
+    """¿La línea de `path` en el .md5sums de su paquete dice la huella que tiene el fichero?"""
+    import glob
+    import hashlib
+
+    from arx.modules import aptchain, safepath
+    rel = path.lstrip("/")
+    want = None
+    for name in (x.strip().split(":")[0] for x in pkg.split(",") if x.strip()):
+        for md5file in [f"{aptchain.DPKG_INFO}/{name}.md5sums", *sorted(glob.glob(f"{aptchain.DPKG_INFO}/{name}:*.md5sums"))]:
+            lines = _open_lines(md5file)
+            for line in lines or ():
+                digest, _sp, fname = line.partition("  ")
+                if fname == rel:
+                    want = digest.strip().lower()
+                    break
+            if want:
+                break
+        if want:
+            break
+    if not want:
+        return False
+    got = safepath.open_regular(path)
+    if got is None:
+        return False
+    fd, _st = got
+    h = hashlib.md5(usedforsecurity=False)
+    try:
+        while True:
+            chunk = os.read(fd, READ_CHUNK)
+            if not chunk:
+                break
+            h.update(chunk)
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return h.hexdigest() == want
 
 
 def file_caps() -> dict[str, str]:
@@ -1454,6 +1709,9 @@ def context(root: str = "", now: float | None = None, **given) -> dict:
     # un fichero que la cuenta controla vale si es suyo o de root (como StrictModes de sshd); en un árbol de pruebas,
     # todo es de quien corre la suite
     ctx["owner_ok"] = given.get("owner_ok") or ((lambda st, acc: st.st_uid in (acc["uid"], 0)) if live
+                                                else (lambda st, acc: True))
+    # una llave detrás de un enlace cuenta solo si el destino es de la propia cuenta (sshd lo leería como ella)
+    ctx["own_only"] = given.get("own_only") or ((lambda st, acc: st.st_uid == acc["uid"]) if live
                                                 else (lambda st, acc: True))
     ctx["escapes"] = given.get("escapes") or (lambda path: _escapes(path, root))
     ctx["packaged_setuid"] = given.get("packaged_setuid") or packaged_setuid
@@ -1618,7 +1876,7 @@ def host_index(ctx: dict) -> dict:
     for p, st, pkg in ctx["suid"]:
         if pkg is None:
             run.append({"kind": "suid_unpackaged", "path": p, "st": st, "level": 4})
-        elif os.path.basename(p) not in AUTH_SUID and by_design(p) is not True and ctx["escapes"](p):
+        elif ctx["escapes"](p) and by_design(p, pkg) is not True:   # eximido solo el fichero verificado de su paquete
             run.append({"kind": "suid_escape", "path": p, "st": st, "level": 4})
     from arx.modules import recon
     dangerous_caps = frozenset(recon.DANGEROUS_CAPS)
@@ -1720,9 +1978,13 @@ def _access(acc: dict, groups: list[str], ctx: dict) -> tuple[dict, list[dict]]:
     sshd = ctx["sshd"]
     ssh_ok = ssh_lets_in(acc["name"], groups, sshd)
     home_ok = _home_ok(acc, ctx)
-    keys = authorized_keys(acc, sshd, root, ctx["owner_ok"]) if sshd and home_ok else []
+    key_info: list[dict] = []
+    keys = authorized_keys(acc, sshd, root, ctx["owner_ok"], ctx.get("own_only"), key_info) if sshd and home_ok \
+        else []
     usable = [k for k in keys if ssh_ok]
     free_keys = [k for k in usable if not k["forced"]]
+    # un enlace a otro sitio (fuera de su home, de otro dueño, un dispositivo): sshd lo seguiría; cuenta como entrada
+    unread = [f for f in key_info if not f["read"]] if ssh_ok else []
     akc = _key_command(sshd) if ssh_ok else None
     paths: list[dict] = []
     if not expired and shell_kind == "login":
@@ -1735,13 +1997,19 @@ def _access(acc: dict, groups: list[str], ctx: dict) -> tuple[dict, list[dict]]:
         if free_keys:
             paths.append(_path(2, "login_key", tr("it can log in with {n} SSH key(s)", n=len(free_keys)),
                                keys=[k["fingerprint"] for k in free_keys][:10]))
+        elif unread:
+            paths.append(_path(2, "login_key", tr("it can log in with the SSH keys of {file}, a link that sshd follows "
+                                                  "(to {target})", file=unread[0]["file"],
+                                                  target=unread[0]["target"]),
+                               files=[f["file"] for f in unread]))
         elif usable:
             paths.append(_path(1, "login_forced", tr("it can log in only to run a fixed command (SSH key with "
                                                      "command=)")))
         if akc:
             paths.append(_path(2, "login_key_command", tr("it can log in with the SSH keys a program gives ({cmd})",
                                                           cmd=os.path.basename(akc.split()[0])), command=akc[:200]))
-    elif not expired and shell_kind == "restricted" and (pw in ("set", "empty", "directory") or usable or akc):
+    elif not expired and shell_kind == "restricted" and (pw in ("set", "empty", "directory") or usable or akc
+                                                         or unread):
         paths.append(_path(1, "login_restricted", tr("it can log in, but only to a restricted shell ({shell})",
                                                      shell=shell)))
     name = acc["name"]
@@ -1766,7 +2034,7 @@ def _access(acc: dict, groups: list[str], ctx: dict) -> tuple[dict, list[dict]]:
     shown = [{**{k2: v for k2, v in k.items() if k2 != "mtime"}, "added": _iso(k["mtime"])} for k in keys][:20]
     summary = {"password": pw, "expired": expired, "shell": acc["shell"], "shell_kind": shell_kind,
                "ssh_allowed": ssh_ok, "keys": shown, "key_files": sorted({k["file"] for k in keys}),
-               "key_command": bool(akc)}
+               "key_files_info": key_info, "key_command": bool(akc)}
     return summary, paths
 
 
@@ -1950,10 +2218,18 @@ def signals(a: dict, acc: dict, ctx: dict) -> list[dict]:
     files = {}
     for k in keys:
         files.setdefault(k["file"], k)
-    for f, k in files.items():
-        if (k.get("size") or 0) > KEYS_LARGE:
+    for info in a["access"].get("key_files_info") or ():
+        f = info["file"]
+        if (info.get("size") or 0) > KEYS_LARGE:
             out.append(_sig("keys_file_large", tr("{file} measures {mb} MiB, far above a normal authorized_keys",
-                                                  file=f, mb=round(k["size"] / (1 << 20), 1)), file=f))
+                                                  file=f, mb=round(info["size"] / (1 << 20), 1)), file=f))
+        if info.get("target") and info.get("read"):
+            out.append(_sig("keys_linked", tr("its SSH keys are behind a link: {file} → {target}", file=f,
+                                              target=info["target"]), file=f, target=info["target"]))
+        elif info.get("target"):
+            out.append(_sig("keys_link_elsewhere", tr("{file} points to {target}, outside its folder or of another "
+                                                      "owner: sshd follows that link", file=f,
+                                                      target=info["target"]), file=f, target=info["target"]))
     for f in files:
         st = _lstat(ctx["root"] + f)
         if st is not None and now - st.st_mtime < RECENT_KEYS_S:
@@ -2134,7 +2410,7 @@ def _signature(root: str = "") -> tuple:
     base = admins.signature()
     if _includes[0] != base:
         try:
-            _includes[1] = [root + p for p, _t in (sudoers_texts(root) or [])]
+            _includes[1] = [root + p for p in (sudoers_files(root) or [])]
         except Exception:  # noqa: BLE001
             _includes[1] = []
         _includes[0] = base

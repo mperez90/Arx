@@ -17,7 +17,10 @@
 #   · los de la revisión acotada (rev-013-f1b): un FIFO en el sitio de un authorized_keys (no debe colgar), un enlace a
 #     un FIFO con un escritor esperando (hace de /dev/watchdog: abrirlo lo «armaría»), un enlace al authorized_keys de
 #     root (no se sigue), una redirección de cron a un fichero de otra cuenta (no es código) y sssd caído (el directorio
-#     es una nota, no algo que mirar; sudo que no contesta, un solo hallazgo).
+#     es una nota, no algo que mirar; sudo que no contesta, un solo hallazgo);
+#   · los de rev-013-f1c: un authorized_keys de 256 MiB sin saltos (nora: memoria acotada), la llave de omar detrás de
+#     un enlace a un fichero suyo (cuenta), el enlace de lee a root (no se lee, pero cuenta como entrada) y una copia
+#     de bash set-uid llamada bwrap (escape, también con dpkg sin contestar).
 # Las salidas de `arx users` y `arx report` quedan en $OUT (por defecto lab-out/ junto a este árbol).
 #   bash lab/users-report-lab.sh                     # crea la VM u013f1-d13 si no existe (Debian 13 en caché)
 #   ARX_LIMA_VICTIM=otra-d13 bash lab/users-report-lab.sh
@@ -56,7 +59,7 @@ check "la VM responde" v true
 
 step "dependencias y este árbol en la VM"
 vb 'export DEBIAN_FRONTEND=noninteractive; apt-get -o DPkg::Lock::Timeout=300 update -qq >/dev/null 2>&1
-    apt-get -o DPkg::Lock::Timeout=300 install -y -qq nftables auditd openssh-server acl polkitd sssd libsss-sudo >/dev/null 2>&1
+    apt-get -o DPkg::Lock::Timeout=300 install -y -qq nftables auditd openssh-server acl polkitd sssd libsss-sudo bubblewrap >/dev/null 2>&1
     systemctl enable --now auditd >/dev/null 2>&1; true'
 vb "rm -rf /tmp/arxsrc && mkdir -p /tmp/arxsrc"
 COPYFILE_DISABLE=1 tar --no-xattrs --no-mac-metadata -cf - src packaging 2>/dev/null | limactl shell "$VM" sudo tar xf - -C /tmp/arxsrc
@@ -65,10 +68,11 @@ check "python3 y auditd" vb "command -v python3 >/dev/null && systemctl is-activ
 step "un servidor ya tocado: cuentas de cada nivel y lo que deja un intruso (antes de instalar Arx)"
 vb 'set -e
   userdel -r intruder >/dev/null 2>&1 || true   # la de una pasada anterior: tiene que nacer después del sellado
+  rm -f /usr/local/bin/bwrap; [ -e /usr/bin/dpkg-query.lab ] && mv -f /usr/bin/dpkg-query.lab /usr/bin/dpkg-query   # Y3, de antes
   getent group docker >/dev/null || groupadd -r docker
   # sin rangos subordinados (la imagen de Lima ya los gastó en su usuario)
   add() { id "$1" >/dev/null 2>&1 || useradd -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0 -m -s "$2" "$1"; }
-  for u in deploy admin1 ops logger alice bob carol dave erin frank grace henry ivan hugo jack kim lee mona; do add "$u" /bin/bash; done
+  for u in deploy admin1 ops logger alice bob carol dave erin frank grace henry ivan hugo jack kim lee mona nora omar; do add "$u" /bin/bash; done
   add rbuser /bin/rbash
   for u in carol dave erin frank grace ivan hugo jack; do echo "$u:Lab-$u-2026!" | chpasswd; done
   passwd -l henry >/dev/null
@@ -116,6 +120,14 @@ vb 'set -e
   rm -f /tmp/fake-watchdog /tmp/fake-watchdog.opened; mkfifo /tmp/fake-watchdog
   systemd-run --quiet --unit=labwatchdog sh -c "exec 3>/tmp/fake-watchdog; echo abierto > /tmp/fake-watchdog.opened"
   ln -sfn /tmp/fake-watchdog /home/kim/.ssh/authorized_keys2 && chown -h kim:kim /home/kim/.ssh/authorized_keys2
+  # Y1 (rev-013-f1c): 256 MiB sin un salto (disperso) y después una llave; Y2: la llave de omar detrás de un enlace a
+  # un fichero suyo dentro de su home (sshd lo sigue)
+  install -d -m 700 -o nora -g nora /home/nora/.ssh && rm -f /home/nora/.ssh/authorized_keys
+  truncate -s 256M /home/nora/.ssh/authorized_keys && printf "\n%s\n" "$(cat /root/lab-intruder-key.pub)" >> /home/nora/.ssh/authorized_keys
+  chown nora:nora /home/nora/.ssh/authorized_keys && chmod 600 /home/nora/.ssh/authorized_keys
+  install -d -m 700 -o omar -g omar /home/omar/.ssh /home/omar/.cache
+  cp /root/lab-intruder-key.pub /home/omar/.cache/k && chown omar:omar /home/omar/.cache/k
+  ln -sfn ../.cache/k /home/omar/.ssh/authorized_keys && chown -h omar:omar /home/omar/.ssh/authorized_keys
   printf "[Unit]\nDescription=lab service\n[Service]\nUser=www-data\nExecStart=/usr/bin/sleep infinity\n[Install]\nWantedBy=multi-user.target\n" \
     > /etc/systemd/system/labsvc.service
   systemctl daemon-reload; systemctl enable --now labsvc >/dev/null 2>&1
@@ -183,7 +195,14 @@ check "jack, por la regla de polkit de systemd" code_is jack polkit_all $U
 check "kim: el FIFO de sus llaves ni cuelga ni da llaves" py 'next(a for a in d if a["name"] == "kim")["access"]["keys"] == []' $U
 check "el falso /dev/watchdog nunca se abrió (y su escritor sigue esperando)" \
     vb "test ! -e /tmp/fake-watchdog.opened && systemctl is-active -q labwatchdog"
-check "lee: el enlace al authorized_keys de root no se sigue" py 'next(a for a in d if a["name"] == "lee")["access"]["keys"] == []' $U
+check "lee: el enlace al authorized_keys de root no se lee" py 'next(a for a in d if a["name"] == "lee")["access"]["keys"] == []' $U
+check "lee: pero sshd lo seguiría: cuenta como entrada con llave y lo dice" py 'next(a for a in d if a["name"] == "lee")["level"] == 2 and "keys_link_elsewhere" in [s["code"] for s in next(a for a in d if a["name"] == "lee")["signals"]]' $U
+check "nora (Y1): 256 MiB sin saltos; su llave de detrás cuenta y el tamaño se dice" py 'len(next(a for a in d if a["name"] == "nora")["access"]["keys"]) == 1 and "keys_file_large" in [s["code"] for s in next(a for a in d if a["name"] == "nora")["signals"]]' $U
+check "omar (Y2): la llave detrás de un enlace a su propio fichero cuenta, con su señal" py 'len(next(a for a in d if a["name"] == "omar")["access"]["keys"]) == 1 and "keys_linked" in [s["code"] for s in next(a for a in d if a["name"] == "omar")["signals"]]' $U
+check "el bwrap del paquete (verificado con su md5sums) no es un escape" py 'not [p for a in d for p in a["paths"] if p["code"] == "suid_escape" and p["evidence"]["path"] == "/usr/bin/bwrap"]' $U
+RSS=$(vb "python3 -c 'import resource, subprocess; subprocess.run([\"arx\", \"users\", \"--json\"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); print(resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss)'" | tr -dc 0-9)
+echo "  (arx users con el authorized_keys de 256 MiB: pico de ${RSS:-?} KiB)"
+check "Y1: el pico de memoria de arx users no crece con el fichero (< 300 MiB)" test "${RSS:-999999999}" -lt 307200
 check "mona: una redirección de cron a su fichero no es código de root" no_code mona cron_root_code $U
 check "el directorio (sss) es una nota" py '"sss" in " ".join(json.load(open("/tmp/users.json"))["notes"])' $U
 check "ningún camino suid_escape con los set-uid de serie de la distribución" py 'not [a["name"] for a in d for p in a["paths"] if p["code"] == "suid_escape"]' $U
@@ -255,6 +274,20 @@ vb "chmod u+s /usr/bin/find"
 users_json /tmp/u3.json
 check "bob, por /usr/bin/find con set-uid (Crítico)" code_is bob suid_escape /tmp/u3.json.list
 vb "chmod u-s /usr/bin/find"
+
+step "Y3: una copia de bash set-uid llamada bwrap, con dpkg contestando y con dpkg sin contestar"
+vb "cp /bin/bash /usr/local/bin/bwrap && chmod 4755 /usr/local/bin/bwrap"
+users_json /tmp/u4.json
+check "la copia de bash (/usr/local/bin/bwrap), de ningún paquete: set-uid sin paquete (Crítico)" py '[p for a in d for p in a["paths"] if p["code"] == "suid_unpackaged" and "/usr/local/bin/bwrap" in p["evidence"]["paths"]]' /tmp/u4.json.list
+vb "cp /var/lib/dpkg/info/bubblewrap.list /root/bubblewrap.list.lab && echo /usr/local/bin/bwrap >> /var/lib/dpkg/info/bubblewrap.list"
+users_json /tmp/u4b.json
+vb "cp /root/bubblewrap.list.lab /var/lib/dpkg/info/bubblewrap.list"
+check "apuntada en bubblewrap.list: es de un paquete, pero su huella no es la de ese paquete: escape" py '[p for a in d for p in a["paths"] if p["code"] == "suid_escape" and p["evidence"]["path"] == "/usr/local/bin/bwrap"]' /tmp/u4b.json.list
+vb "mv /usr/bin/dpkg-query /usr/bin/dpkg-query.lab && printf '#!/bin/sh\nsleep 600\n' > /usr/bin/dpkg-query && chmod 755 /usr/bin/dpkg-query"
+users_json /tmp/u5.json
+vb "mv -f /usr/bin/dpkg-query.lab /usr/bin/dpkg-query; rm -f /usr/local/bin/bwrap; pkill -f '[s]leep 600' 2>/dev/null; true"
+check "con dpkg sin contestar («?»), tampoco se exime" py '[p for a in d for p in a["paths"] if p["code"] == "suid_escape" and p["evidence"]["path"] == "/usr/local/bin/bwrap"]' /tmp/u5.json.list
+check "Y4: ningún sudo queda vivo tras el inventario" vb "! pgrep -f '[s]udo -n -l -U' >/dev/null"
 
 step "sssd en marcha con su directorio (LDAP) inalcanzable: cada consulta espera a su plazo"
 vb 'set -e
