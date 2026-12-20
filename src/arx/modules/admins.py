@@ -15,10 +15,10 @@ Una sola implementación, para la respuesta y para la cobertura del kernel. Por 
   4. `sudo -n -l -U <cuenta>`, sin filtro de uid, con plazo.
 
 El resultado se guarda por cuenta mientras no cambien sudoers, sudoers.d (y lo que incluyan), doas.conf, group, passwd,
-pam.d/su ni nsswitch.conf. Campo 0.1.2rc3 (H2): con ADMIN_TTL_S para todo, cada cuenta con shell volvía a `sudo -l`
-cada 10 min (17 cuentas: unos 2.400 al día, cada uno por PAM). Ahora ese plazo solo vale cuando la respuesta puede
-cambiar sin tocar ningún fichero: cuentas, grupos o reglas de sudo de un directorio (sss, ldap, winbind… en
-nsswitch.conf). Con todo local, la firma basta. Sin dependencias de response ni de guard.
+pam.d/su, nsswitch.conf, sudo.conf, el nombre del host ni los registros de userdb. Con cuentas, grupos o reglas de sudo
+que pueden cambiar sin tocar ningún fichero (un directorio en nsswitch.conf, systemd-homed), además ADMIN_TTL_S; con
+todo local, ADMIN_LOCAL_TTL_S de respaldo: sin volver a `sudo -l` por cada cuenta cada pocos minutos. Sin
+dependencias de response ni de guard.
 
 `use_sudo=False` (revisión 0.1.2, gatefix: lo usa arx-gate) se queda en 1-3, sin lanzar ningún proceso: lo que solo
 sabría `sudo -l` queda en None. El gate no puede preguntar a sudo: para leer sudoers (0440), sudo pasa a la cuenta 1
@@ -51,14 +51,19 @@ SUDOERS_D = ("/etc/sudoers.d",)
 WATCHED = ("/etc/group", "/etc/passwd")
 NSSWITCH = "/etc/nsswitch.conf"
 USERDB = ("/etc/userdb", "/run/userdb")   # registros JSON de systemd-userdb (nss-systemd): también locales
-ADMIN_TTL_S = 600.0                       # solo con cuentas, grupos o sudo de un directorio (ver `network_sources`)
+SUDO_CONF = "/etc/sudo.conf"              # sudoers_file= puede llevar las reglas a otro sitio
+HOSTNAME_FILES = ("/etc/hostname",)
+ALTFILES = ("/usr/lib/passwd", "/usr/lib/group", "/lib/passwd", "/lib/group")   # libnss-altfiles
+HOMED = "/run/systemd/userdb/io.systemd.Home"   # systemd-homed en marcha: sus cuentas cambian sin tocar un fichero
+ADMIN_TTL_S = 600.0                       # con cuentas, grupos o sudo de un directorio (ver `network_sources`)
+ADMIN_LOCAL_TTL_S = 3600.0                # con todo local: la firma decide, y esto como respaldo
 # fuentes de NSS que se responden desde este host (lo demás puede cambiar sin tocar un fichero de aquí)
 LOCAL_NSS = frozenset({"files", "compat", "systemd", "altfiles"})
 NSS_DATABASES = ("passwd", "group", "initgroups", "sudoers")
 SUDO_TIMEOUT_S = 5
 _NAME_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.@-]{0,63}\$?$")
 _lock = threading.Lock()
-_cache: dict[str, tuple] = {}            # cuenta → (firma, monotonic, resultado, plazo o None: sin plazo)
+_cache: dict[str, tuple] = {}            # cuenta → (firma, monotonic, resultado, plazo)
 _pending: set[str] = set()               # cuentas que se están preguntando en segundo plano
 
 
@@ -72,19 +77,28 @@ def _stat_sig(path: str):
 
 _INCLUDE_RE = re.compile(r"^\s*[#@](include|includedir)\s+(\S+)")
 _includes_seen: dict = {"sig": None, "paths": ()}
-_nss_seen: dict = {"sig": None, "network": True}
+_nss_seen: dict = {"sig": None, "network": True, "systemd": False}
+INCLUDE_DEPTH_MAX = 128    # como sudo
+INCLUDE_FILES_MAX = 4096
 
 
 def _includes(files: list[str]) -> tuple[str, ...]:
-    """Lo que sudoers incluye fuera de sudoers.d (`@include`, `#includedir`, `%h` = el nombre del host): también entra
-    en la firma. Se relee solo si cambian los ficheros que lo dicen."""
-    sig = tuple((f, _stat_sig(f)) for f in files)
-    if sig == _includes_seen["sig"]:
+    """Lo que sudoers incluye fuera de sudoers.d (`@include`, `#includedir`, `%h` = el nombre del host), también lo que
+    incluye lo incluido (hasta INCLUDE_DEPTH_MAX niveles): entra en la firma. Se relee si cambia cualquiera de los
+    ficheros que ya se leyeron."""
+    key = tuple((f, _stat_sig(f)) for f in files)
+    prev = _includes_seen["sig"]
+    if prev is not None and prev[0] == key and all(_stat_sig(p) == st for p, st in prev[1]):
         return _includes_seen["paths"]
     host = os.uname().nodename.split(".", 1)[0] if hasattr(os, "uname") else ""
     own = {os.path.normpath(d) for d in (*SUDOERS, *SUDOERS_D)}
+    seen = {os.path.normpath(f) for f in files}
     out: list[str] = []
-    for f in files:
+    queue = [(f, 0) for f in files]
+    while queue and len(out) < INCLUDE_FILES_MAX:
+        f, depth = queue.pop(0)
+        if depth >= INCLUDE_DEPTH_MAX or os.path.isdir(f):
+            continue
         try:
             with open(f, encoding="utf-8", errors="replace") as fh:
                 lines = fh.read(1 << 20).splitlines()
@@ -98,51 +112,65 @@ def _includes(files: list[str]) -> tuple[str, ...]:
             if not os.path.isabs(path):
                 path = os.path.join(os.path.dirname(f), path)
             path = os.path.normpath(path)
-            if path in own or path in out:
+            if path in own or path in seen:
                 continue
+            seen.add(path)
             out.append(path)
             if m.group(1) == "includedir":
-                out += sorted(glob.glob(os.path.join(path, "*")))[:256]
-    _includes_seen.update(sig=sig, paths=tuple(out[:512]))
+                for e in sorted(glob.glob(os.path.join(path, "*"))):
+                    if e not in seen:
+                        seen.add(e)
+                        out.append(e)
+                        queue.append((e, depth + 1))
+            else:
+                queue.append((path, depth + 1))
+    out = out[:INCLUDE_FILES_MAX]
+    _includes_seen.update(sig=(key, tuple((p, _stat_sig(p)) for p in out)), paths=tuple(out))
     return _includes_seen["paths"]
 
 
 def network_sources(path: str | None = None) -> bool:
-    """¿Cuentas, grupos o reglas de sudo pueden venir de un directorio (sss, ldap, winbind, nis…)? Sin nsswitch.conf
-    legible, sí (lo prudente: la respuesta guardada caduca)."""
+    """¿Cuentas, grupos o reglas de sudo pueden cambiar sin tocar un fichero de aquí? Un directorio (sss, ldap,
+    winbind, nis…) o systemd-homed en marcha detrás de `systemd` (sus cuentas y sus grupos cambian con homectl). Sin
+    nsswitch.conf legible, sí (lo prudente: la respuesta guardada caduca antes)."""
     path = path or NSSWITCH
     sig = (path, _stat_sig(path))
-    if sig == _nss_seen["sig"]:
-        return _nss_seen["network"]
-    network = True
-    try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            text = f.read(65536)
-        network = False
-        for line in text.splitlines():
-            db, sep, rest = line.split("#", 1)[0].partition(":")
-            if not sep or db.strip() not in NSS_DATABASES:
-                continue
-            for src in re.sub(r"\[[^]]*\]", " ", rest).split():
-                if src not in LOCAL_NSS:
-                    network = True
-    except OSError:
-        network = True
-    _nss_seen.update(sig=sig, network=network)
-    return network
+    if sig != _nss_seen["sig"]:
+        network, systemd = True, False
+        try:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                text = f.read(65536)
+            network = False
+            for line in text.splitlines():
+                db, sep, rest = line.split("#", 1)[0].partition(":")
+                if not sep or db.strip() not in NSS_DATABASES:
+                    continue
+                for src in re.sub(r"\[[^]]*\]", " ", rest).split():
+                    systemd = systemd or src == "systemd"
+                    if src not in LOCAL_NSS:
+                        network = True
+        except OSError:
+            network = True
+        _nss_seen.update(sig=sig, network=network, systemd=systemd)
+    return bool(_nss_seen["network"] or (_nss_seen["systemd"] and os.path.exists(HOMED)))
 
 
 def signature() -> tuple:
-    """La firma de todo lo que decide quién administra: si cambia, nada de lo guardado vale."""
-    paths = [*SUDOERS, *PAM_SU, *DOAS_CONF, *WATCHED, NSSWITCH, *USERDB]
-    sudoers = [p for p in SUDOERS]
+    """La firma de todo lo que decide quién administra: si cambia, nada de lo guardado vale. Con NSS local, aun así,
+    la respuesta caduca en ADMIN_LOCAL_TTL_S (lo que la firma no recoja se ve en ese plazo)."""
+    paths = [*SUDOERS, *PAM_SU, *DOAS_CONF, *WATCHED, NSSWITCH, SUDO_CONF, *HOSTNAME_FILES, *ALTFILES, HOMED]
+    sudoers = list(SUDOERS)
     for d in SUDOERS_D:
         paths.append(d)
-        inside = sorted(glob.glob(os.path.join(d, "*")))[:256]
+        inside = sorted(glob.glob(os.path.join(d, "*")))
         paths += inside
         sudoers += inside
+    for d in USERDB:   # los registros de systemd-userdb, cada uno (editarlo en su sitio no cambia el directorio)
+        paths.append(d)
+        paths += sorted(glob.glob(os.path.join(d, "*")))[:INCLUDE_FILES_MAX]
     paths += _includes(sudoers)
-    return tuple((p, _stat_sig(p)) for p in paths)
+    host = os.uname().nodename if hasattr(os, "uname") else ""   # Host_Alias y %h
+    return (("host", host), *((p, _stat_sig(p)) for p in paths))
 
 
 def invalidate() -> None:
@@ -622,7 +650,7 @@ def account_is_admin(name: str, uid: int | None = None, *, block: bool = True, s
     sig, now = (signature() if sig is None else sig), time.monotonic()
     with _lock:
         hit = _cache.get(name)
-        if hit and hit[0] == sig and (hit[3] is None or 0 <= now - hit[1] < hit[3]):
+        if hit and hit[0] == sig and 0 <= now - hit[1] < hit[3]:
             return hit[2]
     if not block:
         _ask_later(name, uid, sig, use_sudo)
@@ -638,7 +666,7 @@ def account_is_admin(name: str, uid: int | None = None, *, block: bool = True, s
             value = prev if prev is not None else (bool(value) and value)
             _cache[name] = (sig, time.monotonic(), value, DOUBT_RETRY_S)
         return value
-    ttl = ADMIN_TTL_S if network_sources() else None   # todo local: vale mientras no cambie la firma
+    ttl = ADMIN_TTL_S if network_sources() else ADMIN_LOCAL_TTL_S   # todo local: la firma, y una hora de respaldo
     with _lock:
         if value is not None:
             _cache[name] = (sig, time.monotonic(), value, ttl)
@@ -669,9 +697,8 @@ NO_LOGIN_SHELLS = frozenset({"nologin", "false", "sync", "halt", "shutdown", ""}
 def admin_names() -> set[str]:
     """Las cuentas LOCALES que administran (las que enumera passwd): uid 0, y las que pueden entrar al sistema (con
     shell de entrada) y `account_is_admin` dice que sí. Para «la última cuenta de administración» y lo que necesita una
-    lista; la decisión de una sesión concreta va por `account_is_admin`. Campo 0.1.2rc3 (H2): una cuenta sin shell de
-    entrada (nobody, 65534, o una de servicio con uid ≥ 1000) no abre sesión para administrar: ya no se le pregunta a
-    sudo por ella."""
+    lista; la decisión de una sesión concreta va por `account_is_admin`. Una cuenta sin shell de entrada (nobody, o
+    una de servicio con uid ≥ 1000) no abre sesión para administrar: no se le pregunta a sudo por ella."""
     import pwd
     out = set()
     for p in pwd.getpwall():

@@ -116,23 +116,28 @@ def _leaves() -> list[str]:
 
 
 def _unreclaimable(rel: str) -> int | None:
-    """Campo 0.1.2rc3 (H1): la memoria que se atribuye es la que no se puede devolver sin swap (anónima y tmpfs, de
-    memory.stat). memory.current cuenta también la caché de ficheros: el aviso de saturación culpaba a «user.slice
-    1494 MB», que era la caché de leer un informe. Sin memory.stat, memory.current."""
+    """La memoria que se atribuye es la que no se puede devolver sin swap: memory.current menos la caché de ficheros
+    que no es tmpfs y menos el slab recuperable. Queda la anónima, tmpfs y lo del núcleo (tuberías, sockets con el búfer
+    lleno, slab sin recuperar, tablas de páginas); la caché de leer ficheros, no. Sin memory.stat, memory.current."""
     try:
         with open(os.path.join(CGROUP_ROOT, rel, "memory.stat")) as f:
             text = f.read()
-    except OSError:
+        with open(os.path.join(CGROUP_ROOT, rel, "memory.current")) as f:
+            current = int(f.read().strip())
+    except (OSError, ValueError):
         return None
     vals = {}
     for line in text.splitlines():
         parts = line.split()
-        if len(parts) == 2 and parts[0] in ("anon", "shmem"):
+        if len(parts) == 2 and parts[0] in ("file", "shmem", "slab_reclaimable"):
             try:
                 vals[parts[0]] = int(parts[1])
             except ValueError:
                 return None
-    return sum(vals.values()) if "anon" in vals else None
+    if "file" not in vals:
+        return None
+    cache = max(0, vals["file"] - vals.get("shmem", 0))
+    return max(0, current - cache - vals.get("slab_reclaimable", 0))
 
 
 def _read_stat(rel: str, kind: str) -> int | None:

@@ -714,8 +714,10 @@ class GuardLoop(Base):
 
 
 SOFT_CALLS = {
-    # campo 0.1.2rc3 (H1): los reinicios por memoria; sin disco solo se pierde el espaciado entre reinicios
+    # los reinicios por memoria; sin disco solo se pierde el espaciado entre reinicios
     "modules/vitals.py:memory_restart_done",
+    # revisión A6: las credenciales de privwatch al parar; sin disco, el arranque siguiente hace su foto como antes
+    "modules/privwatch.py:save_exit",
     # 0.1.2 · lim-red (L2-8, L2-2): memorias de red guardadas para el reinicio; sin disco se pierden como antes
     "modules/response.py:save_net_memory", "modules/netnew.py:save_memory", "modules/dnstunnel.py:save_long",
     "modules/response.py:_save_findings", "modules/response.py:flush_seen", "modules/response.py:_save_blocks",

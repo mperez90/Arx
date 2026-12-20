@@ -133,9 +133,16 @@ def maybe_start(gate: bool = False) -> bool:
         os.unlink(_path(_names(gate)[0]))
     except OSError:
         pass
+    memory = bool(req.get("memory"))
+    if memory and gate:
+        return False   # el gate contesta a fanotify con su memoria bloqueada (mlockall): tracemalloc ahí, no
+    try:   # la petición es un fichero: lo que diga se recorta aquí también, no solo en `request`
+        seconds = max(10, min(int(req["seconds"]), MEMORY_MAX_SECONDS if memory else MAX_SECONDS))
+    except (TypeError, ValueError, OverflowError):
+        return False
     _running.set()
-    kwargs = {"gate": gate, **({"memory": True} if req.get("memory") else {})}
-    threading.Thread(target=_run, args=(int(req["seconds"]),), kwargs=kwargs, name="arx-profile", daemon=True).start()
+    kwargs = {"gate": gate, **({"memory": True} if memory else {})}
+    threading.Thread(target=_run, args=(seconds,), kwargs=kwargs, name="arx-profile", daemon=True).start()
     return True
 
 
@@ -390,7 +397,7 @@ def measure(seconds: int, hz: int = SAMPLE_HZ, cpu_ns=_thread_cpu_ns) -> str:
     return "\n".join(lines) + "\n"
 
 
-# ── memoria (campo 0.1.2rc3, H1) ─────────────────────────────────────────────
+# ── memoria ─────────────────────────────────────────────
 # `arx profile --memory`: qué crece dentro del proceso, por línea de código. tracemalloc se enciende al empezar (si no
 # lo estaba ya, p. ej. con PYTHONTRACEMALLOC en un laboratorio) y solo ve lo reservado desde entonces: justo lo que
 # crece. Al final: la diferencia por línea y por pila entre la primera y la última instantánea, los objetos de cada
@@ -542,6 +549,9 @@ SYSTEMCTL_TIMEOUT_S = 15
 
 def run_cli(seconds: int, wait: bool = True, gate: bool = False, memory: bool = False) -> int:
     from arx.i18n import tr
+    if memory and gate:
+        print(tr("the memory profile is for the guard only: the gate keeps its memory locked and answers the kernel"))
+        return 2
     if not (hasattr(os, "geteuid") and os.geteuid() == 0):
         print(tr("arx profile needs root (it reads Arx's state)"))
         return 2

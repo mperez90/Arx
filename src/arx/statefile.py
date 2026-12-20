@@ -215,7 +215,7 @@ _ENTRIES = (
     StateFile("logchain.sign", "logchain", shape="bin"),
     StateFile("maintainers.pinned", "selfprotect", shape="bin"),
     StateFile("maturation-hwm.json", "baseline", run_overlay=True),
-    StateFile("memory-restarts.json", "vitals"),   # campo 0.1.2rc3 (H1): reinicios por memoria (sobreviven al reinicio)
+    StateFile("memory-restarts.json", "vitals"),   # reinicios por memoria (sobreviven al reinicio)
     StateFile("mode.json", "telegram"),
     StateFile("modguard.json", "modguard"),
     StateFile("net_strikes.json", "response", locked=True, run_overlay=True),
@@ -235,6 +235,7 @@ _ENTRIES = (
     StateFile("pkgdebs-dl", "pkgseal", shape="dir"),
     StateFile("pkgseal-keys.gpg", "pkgseal", shape="bin"),
     StateFile("pkgseal.json", "pkgseal"),
+    StateFile("privwatch-exit.json", "privwatch"),   # revisión A6: las credenciales al parar, para el arranque
     StateFile("profile-gate-last.json", "selfprofile", run_overlay=True),
     StateFile("profile-gate-{}.txt", "selfprofile", shape="text"),
     StateFile("profile-gate.request", "selfprofile"),

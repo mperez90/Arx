@@ -10,6 +10,7 @@ modo OBSERVAR; las acciones Tier 1 automáticas exigen `--enforce` explícito.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -614,22 +615,86 @@ PLANNED_STOP = "/run/arx/planned-stop"
 PLANNED_STOP_S = 300
 # El preinst la deja al parar un Arx activo antes de reemplazar su zipapp; el postinst lo arranca si sigue.
 UPGRADE_MARK = "/run/arx/package-upgrade-active"
-# Campo 0.1.2rc3 (H1): el guardián se reinicia él mismo por su memoria (ya lo registró y avisó): su ExecStopPost no
-# lo cuenta como una parada.
+# El guardián se reinicia él mismo por su memoria (ya lo registró y avisó): su ExecStopPost no lo cuenta como una parada
+# si todo cuadra. La marca lleva la invocación del guardián y un valor que también le anunció al gate (solo el guardián
+# puede anunciarlo): una marca escrita por otro con root no calla la alarma de parada.
 MEMORY_RESTART = "/run/arx/memory-restart"
 
 
-def mark_memory_restart() -> bool:
+def mark_memory_restart(nonce: str, env=None) -> bool:
+    env = os.environ if env is None else env
+    body = json.dumps({"invocation": env.get("INVOCATION_ID") or "", "nonce": nonce, "at": time.time()})
     try:
         os.makedirs(os.path.dirname(MEMORY_RESTART), mode=0o755, exist_ok=True)
         fd = os.open(MEMORY_RESTART, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         try:
-            os.write(fd, f"{time.time():.0f}\n".encode())
+            os.write(fd, body.encode())
         finally:
             os.close(fd)
         return True
     except OSError:
         return False
+
+
+def _take_memory_mark() -> dict | None:
+    """La marca del reinicio por memoria (se borra al leerla), o None si no hay."""
+    try:
+        fd = os.open(MEMORY_RESTART, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        raw = os.read(fd, 4096)
+    except OSError:
+        raw = b""
+    finally:
+        os.close(fd)
+    try:
+        os.unlink(MEMORY_RESTART)
+    except OSError:
+        pass
+    try:
+        d = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        return {}
+    return d if isinstance(d, dict) else {}
+
+
+def _stop_job() -> bool:
+    """¿Hay un `systemctl stop` (o un apagado) en curso para arx.service? Entonces no es un reinicio por memoria."""
+    try:
+        out = runcmd.run(["systemctl", "list-jobs", "--no-legend", "--plain", "arx.service"],
+                         capture_output=True, text=True, timeout=5).stdout
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return any(len(p) >= 3 and p[1] == "arx.service" and p[2] == "stop" for p in (line.split() for line in out.splitlines()))
+
+
+def _memory_restart(env) -> tuple[bool, str | None]:
+    """(¿esta parada es el reinicio por memoria que anunció el guardián?, por qué no vale una marca que sí había)."""
+    mark = _take_memory_mark()
+    if mark is None:
+        return False, None
+    if not mark:
+        return False, "unreadable"
+    if not 0 <= time.time() - float(mark.get("at") or 0) < PLANNED_STOP_S:
+        return False, "stale"
+    # Un reinicio por memoria sale por os._exit(0): una señal (SIGHUP, SIGINT…) nunca da «exited 0», aunque systemd
+    # dé por limpias algunas
+    if (env.get("SERVICE_RESULT"), env.get("EXIT_CODE"), env.get("EXIT_STATUS")) != ("success", "exited", "0"):
+        return False, "exit"
+    if not env.get("INVOCATION_ID") or mark.get("invocation") != env.get("INVOCATION_ID"):
+        return False, "invocation"
+    if _stop_job():
+        return False, "stop"
+    try:
+        from arx.modules import selfprotect
+        r = selfprotect.ask_gate({"op": "memory_restart_check", "invocation": mark.get("invocation"),
+                                  "nonce": str(mark.get("nonce") or "")}, timeout=5.0)
+    except Exception:  # noqa: BLE001 - sin gate, lo que se puede comprobar aquí
+        r = None
+    if isinstance(r, dict) and "confirmed" in r and not r["confirmed"]:
+        return False, "gate"
+    return True, None
 
 
 def clear_upgrade_mark(env=None) -> bool:
@@ -967,12 +1032,8 @@ def stopped(env=None, notify_send=None) -> int:
         # la deja la desinstalación o una actualización del paquete (que además deja su marca y vuelve a arrancarlo)
         _final_beat("upgrade" if os.path.exists(UPGRADE_MARK) else "uninstall")
         return 0
-    try:   # campo 0.1.2rc3 (H1): el reinicio por memoria que el propio guardián ya registró y avisó
-        memory = time.time() - os.stat(MEMORY_RESTART).st_mtime < PLANNED_STOP_S
-        os.unlink(MEMORY_RESTART)
-    except OSError:
-        memory = False
-    if memory and env.get("SERVICE_RESULT", "success") == "success":
+    memory, bad_mark = _memory_restart(env)   # el reinicio por memoria que el propio guardián ya registró y avisó
+    if memory:
         _final_beat("memory")
         return 0
     from arx.modules import response, witness
@@ -1005,6 +1066,8 @@ def stopped(env=None, notify_send=None) -> int:
     except (OSError, subprocess.TimeoutExpired):
         state = ""
     why = f"{env.get('SERVICE_RESULT', '?')} ({env.get('EXIT_CODE', '?')} {env.get('EXIT_STATUS', '')})".strip()
+    if bad_mark:   # una marca de reinicio por memoria que no cuadra: ya es una señal de manipulación
+        why += " · " + tr("with a memory-restart mark that does not match ({why})", why=bad_mark)
     response.record({"kind": "self_stopped", "sev": "crit", "detail": tr("Arx stopped: {why}", why=why)})
     if state == "stopping":  # un apagado: sin prisa por avisar, pero el testigo sabe que es un apagado
         _final_beat("shutdown")

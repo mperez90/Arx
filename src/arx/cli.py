@@ -447,7 +447,7 @@ def cmd_status(args: argparse.Namespace) -> int:
                 gate_silenced = gate.status().get("silenced")
             except Exception:  # noqa: BLE001 - sin el estado del gate, solo lo del guardián
                 gate_silenced = None
-            # campo 0.1.2rc3 (H1): la memoria, leída ahora de su cgroup (ahogado, el guardián escribe tarde)
+            # la memoria, leída ahora de su cgroup (ahogado, el guardián escribe tarde)
             print(tr("  guard health   {v}", v=vitals.summary(vitals.with_live_memory(watch.get("vitals")),
                                                               gate_silenced)))
     else:

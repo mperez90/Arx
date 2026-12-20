@@ -552,7 +552,7 @@ def own_probe(inode: int, now: float | None = None) -> bool:
 
 
 def forget_probes(now: float | None = None) -> None:
-    """Campo 0.1.2rc3 (H1): pasada la gracia, los inodos de prueba no sirven a nadie (own_probe ya no los cree). Eran
+    """pasada la gracia, los inodos de prueba no sirven a nadie (own_probe ya no los cree). Eran
     unos 65.500 enteros, ~4 MB, que se quedaban hasta la pasada profunda siguiente."""
     now = time.time() if now is None else now
     if _probe_inodes and not _probe["active"] and now >= _probe["until"]:

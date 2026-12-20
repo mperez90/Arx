@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
-# Soak de memoria y CPU del guardián (B47; campo 0.1.2rc3, H1 y H2): muestrea RSS, hilos, fds y el cgroup de Arx
+# Soak de memoria y CPU del guardián (B47): muestrea RSS, hilos, fds y el cgroup de Arx
 # (memoria anónima y de ficheros, eventos de tope, presión de memoria) y la CPU de arx, arx-gate y arx-dnsearly mientras
 # el host hace su trabajo normal (logins SSH, reinicios de servicios, apt instala y quita un paquete). Nada de esto es
 # un ataque. Requiere Arx ya instalado y activo en la VM (por ejemplo, tras exec-lab).
 #   ARX_LIMA_VICTIM=arx-deb13-rc9 SOAK_MIN=180 bash lab/soak-memory.sh
 # Salida: una línea TSV por muestra y, al final, el crecimiento por tramos y el veredicto:
 #   · la memoria anónima de la segunda mitad crece menos de SOAK_MAX_MB_H MB/h (por defecto 2);
-#   · el pico de memoria anónima queda por debajo de SOAK_MAX_CAP (por defecto 0,70) de su tope (memory.high/max);
+#   · el pico de memoria anónima queda por debajo de SOAK_MAX_CAP (por defecto la mitad) de su tope (memory.high/max);
 #   · sin reinicios del servicio ni eventos de tope durante la ventana.
 set -uo pipefail
 VM=${ARX_LIMA_VICTIM:-arx-victim}
@@ -87,7 +87,7 @@ done
 
 # Crecimiento: mediana de RSS del primer y último cuarto, pendiente de la memoria anónima en la segunda mitad (mínimos
 # cuadrados: un escalón suelto no la dispara), su pico frente al tope y la CPU media de cada unidad.
-python3 - "$OUT" "${SOAK_MAX_MB_H:-2}" "${SOAK_MAX_CAP:-0.70}" <<'PY' | tee -a "${SOAK_SUMMARY:-/dev/stderr}"
+python3 - "$OUT" "${SOAK_MAX_MB_H:-2}" "${SOAK_MAX_CAP:-0.50}" <<'PY' | tee -a "${SOAK_SUMMARY:-/dev/stderr}"
 import statistics, sys
 rows = [line.rstrip("\n").split("\t") for line in open(sys.argv[1]) if line[:1].isdigit()]
 max_mb_h, max_cap = float(sys.argv[2]), float(sys.argv[3])

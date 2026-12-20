@@ -769,6 +769,32 @@ def show_many(units, props: tuple[str, ...], path: str = PRIVATE) -> dict | None
     return None
 
 
+def show_raw(units, props: tuple[str, ...], iface: str = "org.freedesktop.systemd1.Unit",
+             path: str = PRIVATE) -> dict | None:
+    """{unidad: {propiedad: valor tal cual}} de una interfaz de systemd (p. ej. Socket: `Listen`, a(ss)), por una sola
+    conexión; una unidad sin esa interfaz (o que no existe) no sale. None si no se pudo preguntar."""
+    units = tuple(units)
+    deadline = time.monotonic() + DEADLINE_S
+    for _ in range(TRIES):
+        try:
+            out = {}
+            with _session(path, deadline) as (s, nxt):
+                for unit in units:
+                    try:
+                        got = _get_all(s, nxt(), unit_path(unit), iface, deadline)
+                    except Refused:
+                        continue
+                    out[unit] = {p: got[p] for p in props if p in got}
+            return out
+        except (TimeoutError, socket.timeout, Closed, ConnectionError):
+            if time.monotonic() >= deadline:
+                return None
+            continue
+        except (OSError, ValueError, IndexError, KeyError, TypeError, struct.error, RecursionError, Error):
+            return None
+    return None
+
+
 MANAGER = ("/org/freedesktop/systemd1", "org.freedesktop.systemd1.Manager")
 
 

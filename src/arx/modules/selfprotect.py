@@ -76,6 +76,7 @@ USES = {"unlock": ("protect-unlock", "protect-off"), "unlock_modules": ("protect
 GRANTS_MAX = 64
 PERMIT_TTL_S = 15 * 60
 WATCH_GRACE_S = 6.0        # lo que se espera a que quien cambió un fichero se lo anuncie al gate antes de avisar
+MEMORY_RESTART_S = 300.0   # lo que vale el anuncio del guardián de que se reinicia por su memoria
 # 0.1.2 · lim-confianza (L3-6): también los equipos de `arx remote` (remote.json): root añadía un equipo «de confianza»
 # a mano y el canal le obedecía; ahora un cambio que no anuncie alguien con cuenta es un aviso crítico y lo sensible
 # por ese canal solo vale con la lista que el gate reconoce.
@@ -3157,6 +3158,12 @@ class Keeper:
             reply = self._hold_op(req)   # 0.1.2 · lim-kernel (L1-8)
         elif op == "lineage" and is_service(pid):   # 0.1.2 · lim-kernel (L1-9); N4: el guardián, no sus hijos
             reply = self._lineage_reply()
+        elif op == "memory_restart" and is_service(pid):   # el guardián va a reiniciarse por su memoria (solo él)
+            self.mem_restart = {"invocation": str(req.get("invocation") or "")[:64],
+                                "nonce": str(req.get("nonce") or "")[:64], "at": time.monotonic()}
+            reply = {"ok": True}
+        elif op == "memory_restart_check":   # el ExecStopPost de esa parada: ¿la anunció el guardián?
+            reply = self._memory_restart_check(req)
         elif op == "bind_owner":
             reply = self._bind_owner(req.get("proto"), req.get("port"), bool(req.get("any_age")))
         elif op == "unlock":
@@ -3499,6 +3506,20 @@ class Keeper:
             return {"ok": False, "why": "account"}
         return {"ok": True, "account": g["account"], "perm": perm, "channel": g["channel"], "factor": g["factor"],
                 "full": g["full"]}
+
+    def _memory_restart_check(self, req: dict) -> dict:
+        """¿El guardián de esa invocación anunció, hace menos de MEMORY_RESTART_S, un reinicio por memoria con ese valor?
+        Vale una vez. Lo que anuncia solo lo puede anunciar el guardián (is_service): una marca en /run/arx escrita por
+        otro no lo confirma."""
+        import hmac
+        m = getattr(self, "mem_restart", None) or {}
+        nonce = str(req.get("nonce") or "")
+        ok = bool(m.get("nonce")) and hmac.compare_digest(m["nonce"], nonce) \
+            and m.get("invocation") == str(req.get("invocation") or "") \
+            and 0 <= time.monotonic() - float(m.get("at") or -1e18) < MEMORY_RESTART_S
+        if ok:
+            self.mem_restart = None
+        return {"ok": True, "confirmed": ok}
 
     def _wrote(self, req: dict, pid) -> dict:
         """Quien cambió un fichero lo anuncia con su pase (o es el guardián). Se adopta lo que esa cuenta puede cambiar;
@@ -5092,7 +5113,7 @@ def findings(events: list[dict]) -> list[dict]:
                         "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
                         "fp_key": f"self_secrets_read|{tool}"})
         elif a == "self_denied":
-            what = tr("trace Arx") if e.get("sig") == 255 else tr("freeze or kill Arx through its cgroup") \
+            what = tr("trace Arx") if e.get("sig") == 255 else tr("freeze, kill or limit Arx through its cgroup") \
                 if e.get("sig") == 254 else tr("read the secrets of the Arx accounts' codes") \
                 if e.get("sig") == 253 else tr("use the TPM that seals Arx's state") if e.get("sig") == 252 \
                 else tr("read the key that unlocks what Arx seals in the TPM") if e.get("sig") == 251 \

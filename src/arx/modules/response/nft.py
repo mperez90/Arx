@@ -1045,9 +1045,9 @@ def _nft_setup() -> bool:
                   "meter", "arx_tpq4", "{", "ip", "saddr", "limit", "rate", "over", "50/second", "}", "drop"],
                  ["nft", "add", "rule", "inet", "arx", "input", "ct", "state", "new", "ip6", "saddr", "@tarpit6",
                   "meter", "arx_tpq6", "{", "ip6", "saddr", "limit", "rate", "over", "50/second", "}", "drop"]]
-    # Campo 0.1.2rc3 (H2): el meter de las reglas de antes deja su set (arx_tpp4/6) al quitarlas. Mirar «arx_tpp4» en
-    # toda la tabla volvía a lanzar `nft -a list chain` en cada montaje (4 por minuto bajo ataque) en todo host que
-    # venía de 0.1.1.1: se miran las reglas de input, y el set que ya no usa ninguna se quita.
+    # El meter de las reglas de antes deja su set (arx_tpp4/6) al quitarlas: mirar «arx_tpp4» en toda la tabla volvía a
+    # lanzar `nft -a list chain` en cada montaje en todo host que venía de 0.1.1.1. Se miran las reglas de input, y el
+    # set que ya no usa ninguna se quita.
     input_rules = _nft_chain(ruleset, "input")
     stale = []
     if "arx_tpp4" in input_rules or "arx_tpp6" in input_rules:
@@ -1092,7 +1092,7 @@ def sync_c2u_peers() -> bool:
             except ValueError:
                 continue
     if not peers[4] and not peers[6] and _c2u_empty_in_kernel():
-        return True   # campo 0.1.2rc3 (H2): sin cortes por cuenta y los sets ya vacíos, sin un `nft -f` por barrido
+        return True   # sin cortes por cuenta y los sets ya vacíos, sin un `nft -f` por barrido
     script = "".join(f"flush set inet arx c2u_peer{v}\n" + (f"add element inet arx c2u_peer{v} {{ {', '.join(sorted(p))} }}\n"
                                                             if p else "") for v, p in peers.items())
     try:

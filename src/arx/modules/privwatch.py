@@ -220,13 +220,112 @@ def resync(enforce=None, proc: str | None = None) -> list[dict]:
     return out
 
 
+# ── entre un guardián y el siguiente (revisión A6) ───────────────────────────
+# La foto del arranque pasaba a ser la línea base: un proceso que escaló mientras no había guardián (los segundos de
+# un reinicio) entraba como root «de siempre», y las marcas de los herederos de una escalada se perdían. Al parar se
+# guardan el instante, las credenciales de lo que no era root (con su nacimiento) y las marcas; al arrancar, lo que
+# escaló desde entonces se juzga como tras una pérdida de avisos (S7).
+EXIT_STATE = "privwatch-exit.json"
+EXIT_CREDS_MAX = 8192
+
+
+def _boot_id() -> str:
+    return _read("/proc/sys/kernel/random/boot_id").strip()
+
+
+def save_exit(proc: str | None = None) -> bool:
+    """Al parar el guardián (atexit, también en su reinicio ordenado)."""
+    from arx import config
+    proc = proc or _state["proc"]
+    creds, marked = {}, {}
+    for pid, u in list(_creds.items()):
+        if len(creds) >= EXIT_CREDS_MAX:
+            break
+        st = None if _has0(u) else _stat(pid, proc)
+        if st:
+            creds[str(pid)] = [list(u), st[1]]
+    for pid, m in list(_marked.items()):
+        st = _stat(pid, proc)
+        if st and m.get("birth") in (None, st[1]):
+            marked[str(pid)] = {**m, "birth": st[1], "root": list(m.get("root") or (pid, st[1]))}
+    data = {"boot": _boot_id(), "ticks": _boot_ticks(), "creds": creds, "marked": marked}
+    return bool(config.write_json(config.state_dir() / EXIT_STATE, data, soft=True))
+
+
+def _load_exit() -> dict | None:
+    from arx import config
+    try:
+        d = config.read_json(config.state_dir() / EXIT_STATE, None)
+    except (OSError, SystemExit):
+        return None
+    if not isinstance(d, dict) or not d.get("boot") or d.get("boot") != _boot_id() \
+            or not isinstance(d.get("ticks"), int):
+        return None   # de otro arranque del sistema: los pid y los nacimientos ya no dicen nada
+    return d
+
+
+def judge_gap(prev: dict, enforce=None, proc: str | None = None) -> list[dict]:
+    """Lo que escaló entre la parada del guardián anterior (`prev`, de save_exit) y la foto de ahora: un proceso que
+    no era root y ahora lo es (el mismo nacimiento), y uno nacido desde entonces que es root y cuyo padre de nacimiento
+    no lo era. Las marcas que siguen vivas, otra vez en su sitio."""
+    proc = proc or _state["proc"]
+    out = []
+    saved = {}
+    for k, v in (prev.get("creds") or {}).items():
+        try:
+            saved[int(k)] = (tuple(int(x) for x in v[0]), int(v[1]))
+        except (TypeError, ValueError, IndexError):
+            continue
+    for k, m in (prev.get("marked") or {}).items():
+        try:
+            pid = int(k)
+        except ValueError:
+            continue
+        st = _stat(pid, proc)
+        if isinstance(m, dict) and st and m.get("birth") == st[1]:
+            _marked[pid] = {**m, "root": tuple(m.get("root") or (pid, st[1]))}
+    gap = int(prev["ticks"])
+    try:
+        pids = sorted(int(x) for x in os.listdir(proc) if x.isdigit())
+    except OSError:
+        return out
+    for pid in pids:
+        cur = _creds.get(pid)
+        if not _has0(cur):
+            continue
+        st = _stat(pid, proc)
+        if not st:
+            continue
+        before = None
+        if pid in saved and saved[pid][1] == st[1]:
+            before = saved[pid][0]                      # el mismo proceso, que antes no era root
+        elif st[1] >= gap:
+            parent = _born_parent(pid) or st[0]         # nacido en el hueco: lo que heredó de su padre
+            pst = _stat(parent, proc) if parent else None
+            if pst and parent in saved and saved[parent][1] == pst[1]:
+                before = saved[parent][0]
+            elif pst and pst[1] < st[1]:
+                before = _creds.get(parent)
+        if before is not None and not _has0(before):
+            f = _judge(pid, before, 0, enforce, "uid")
+            if f:
+                out.append(f)
+    return out
+
+
 def start(proc: str = "/proc") -> None:
     """Desde cuándo se ve nacer a los procesos (en ticks de reloj desde el arranque, como /proc/<pid>/stat), y la foto
-    de las credenciales de todos."""
+    de las credenciales de todos (con lo que escaló desde la parada del guardián anterior, juzgado)."""
     _state["proc"] = proc
     if _state["since"] is None:
         _state["since"] = _boot_ticks()
         snapshot(proc)
+        prev = _load_exit()
+        if prev is not None:
+            try:
+                judge_gap(prev, _state.get("enforce_fn"), proc)
+            except Exception:  # noqa: BLE001 - el arranque sigue aunque esto falle
+                pass
     # lo que el camino caliente usa, importado ya: importar response la primera vez cuesta ~200 ms (medido en Debian
     # 13: la primera parada llegaba a 250 ms en vez de < 1 ms)
     from arx.modules import containers, execwatch, procsig, response  # noqa: F401

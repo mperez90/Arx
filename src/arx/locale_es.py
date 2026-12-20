@@ -2865,13 +2865,15 @@ ES = {
         'perfilado pedido para {s} s: el gate lo empieza en 2 s como mucho',
     'what memory grows instead of where the CPU goes (tracemalloc, by line of code)':
         'qué memoria crece en vez de en qué se gasta la CPU (tracemalloc, por línea de código)',
-    # campo 0.1.2rc3 (H1): la memoria del propio guardián
+    'the memory profile is for the guard only: the gate keeps its memory locked and answers the kernel':
+        'el perfil de memoria es solo del guardián: el gate tiene su memoria bloqueada y contesta al núcleo',
+    # la memoria del propio guardián
     "Arx restarted itself in an orderly way because of its memory ({mem}); what it keeps when stopping was saved and "
     "systemd starts it again in seconds":
         "Arx se reinició solo, de forma ordenada, por su memoria ({mem}); lo que guarda al parar quedó guardado y "
         "systemd lo vuelve a arrancar en segundos",
-    '{n} restarts in 6 h: its memory keeps growing (see arx doctor)':
-        '{n} reinicios en 6 h: su memoria sigue creciendo (mira arx doctor)',
+    '{n} recent restarts: its memory keeps growing (see arx doctor)':
+        '{n} reinicios recientes: su memoria sigue creciendo (mira arx doctor)',
     '♻ {host}: {detail}': '♻ {host}: {detail}',
     'Arx restarts itself in an orderly way before its cap; to profile what grows:  sudo arx profile --memory '
     '--seconds 3600':
@@ -2884,8 +2886,23 @@ ES = {
     'orderly way (what it keeps when stopping is saved)':
         'cerca de su tope el núcleo frena al guardián y sus avisos llegan tarde; en el tope Arx se reinicia solo, de '
         'forma ordenada (lo que guarda al parar queda guardado)',
-    'restarts of the guard because of its memory in the last 6 h: {n} (last: {at})':
-        'reinicios del guardián por su memoria en las últimas 6 h: {n} (el último: {at})',
+    'recent restarts of the guard because of its memory: {n} (last: {at})':
+        'reinicios recientes del guardián por su memoria: {n} (el último: {at})',
+    "the guard's memory cap ({file}) was lowered outside systemd: {cur} MB instead of {want} MB; Arx puts the unit's "
+    "value back":
+        'el tope de memoria del guardián ({file}) se rebajó fuera de systemd: {cur} MB en vez de {want} MB; Arx repone '
+        'el de la unidad',
+    "a lower cap than the unit's slows the guard down and makes it restart; nothing of Arx writes it: look at who did":
+        'un tope más bajo que el de la unidad frena al guardián y lo hace reiniciarse; nada de Arx lo escribe: mira '
+        'quién fue',
+    'the guard received {sig} and ignored it: only a stop that Arx decides ends it':
+        'el guardián recibió {sig} y lo ignoró: solo lo para una parada que decide Arx',
+    'nothing in Arx sends that signal to its guard; look at who did':
+        'nada de Arx le manda esa señal a su guardián; mira quién fue',
+    'with a memory-restart mark that does not match ({why})':
+        'con una marca de reinicio por memoria que no cuadra ({why})',
+    'Arx restarted itself because of its memory: it should be back in seconds':
+        'Arx se reinició solo por su memoria: debería volver en segundos',
     ' · {v} from verified nodes': ' · {v} de nodos verificados',
     '  verified node  {v}': '  nodo verificado {v}',
     'off (network.attest = off)': 'apagada (network.attest = off)',
@@ -5339,8 +5356,8 @@ ES = {
         'trazar a Arx',
     'send signal {s} to Arx':
         'mandar la señal {s} a Arx',
-    'freeze or kill Arx through its cgroup':
-        'congelar o matar a Arx por su cgroup',
+    'freeze, kill or limit Arx through its cgroup':
+        'congelar, matar o limitar a Arx por su cgroup',
     'the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} ({n} time(s))':
         'el núcleo frenó a {comm} (pid {pid}, uid {uid}) cuando intentó {what} ({n} vez/veces)',
     '{cve} in {pkg} {ver}':

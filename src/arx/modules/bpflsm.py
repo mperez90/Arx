@@ -642,7 +642,10 @@ SELF_HOOKS = ("bpf_lsm_task_kill", "bpf_lsm_ptrace_access_check", "bpf_lsm_file_
 # del destino.
 CGROUP2_MAGIC = 0x63677270
 FMODE_WRITE = 0x2
-CG_FILES = ("cgroup.kill", "cgroup.freeze")
+# Revisión A3 (rendimiento): también sus topes. Un memory.high o memory.max rebajado frena al guardián (y lo hace
+# reiniciarse), un memory.swap.max a cero le quita el swap y un pids.max de 1 lo deja sin hilos ni procesos. Con las
+# reglas de pid 1, como los otros dos: systemd los escribe al crear el cgroup, antes de que el gate los registre.
+CG_FILES = ("cgroup.kill", "cgroup.freeze", "memory.high", "memory.max", "memory.swap.max", "pids.max")
 # Verificación 0.1.2 (S-N6): `cgroup.procs` y `cgroup.threads` NO. En systemd 249-257 el hijo de pid 1 se mete él mismo
 # en el cgroup antes del exec (cg_attach_everywhere con pid 0; si falla, 219/CGROUP), y también lo hacen ExecStartPre,
 # ExecStopPost y ExecReload: negarlo a quien no es pid 1 dejaba a Arx sin volver tras un fallo. Estar en el cgroup ya no

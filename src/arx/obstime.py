@@ -169,7 +169,7 @@ TIME_ERROR = 5
 
 TIMESYNC_FLAG = "/run/systemd/timesync/synchronized"
 SYNCED_CACHE_S = 60.0
-# Campo 0.1.2rc3 (H2): «sincronizado» cambia muy de tarde en tarde. Con el sandbox negando adjtimex, cada minuto era un
+# «sincronizado» cambia muy de tarde en tarde. Con el sandbox negando adjtimex, cada minuto era un
 # `ldconfig -p` (find_library) y, con chrony, un `timedatectl show` que además despierta a systemd-timedated por D-Bus.
 # Ahora la biblioteca se abre una vez, un adjtimex negado (EPERM: ProtectClock) no se vuelve a intentar en este proceso,
 # y la respuesta de timedated vale SYNCED_YES_S mientras diga «sí» y el reloj no dé un salto (la diferencia entre la

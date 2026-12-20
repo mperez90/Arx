@@ -270,7 +270,7 @@ def check_vitals(c: dict) -> dict:
     v = w.get("vitals") if isinstance(w, dict) else None
     if not v:
         return _check("vitals", WARN, tr("the guard has not reported its health yet"), _not_reported_fix())
-    v = vitals.with_live_memory(v)   # campo 0.1.2rc3 (H1): la memoria de su cgroup, leída ahora
+    v = vitals.with_live_memory(v)   # la memoria de su cgroup, leída ahora
     bad, warn = vitals.problems(v)
     try:   # 05-B R7: lo que el gate apartó sin decir nada (lo guarda en su estado)
         gate_silenced = gate.status().get("silenced")

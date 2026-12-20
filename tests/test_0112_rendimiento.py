@@ -1,4 +1,4 @@
-"""0.1.2 · rendimiento: la memoria y la CPU del guardián (campo 0.1.2rc3, H1 y H2).
+"""0.1.2 · rendimiento: la memoria y la CPU del guardián.
 
 H1: el guardián vigila la memoria de su propio cgroup (anónima frente al tope, eventos de tope, presión), avisa cerca
 del tope y se reinicia de forma ordenada antes de que el núcleo lo frene; `arx status` y `arx doctor` lo dicen leyendo
@@ -20,6 +20,7 @@ import shutil  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import time  # noqa: E402
 import types  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
@@ -88,7 +89,7 @@ class OwnMemory(StateDir):
         self.assertEqual(level(100 * MB, full=15.0), ("warn", "pressure"))      # presión sin memoria propia: aviso
 
     def test_the_field_case_is_no_longer_ok(self):
-        """Señuelo, rc3 a las 40 h: 416 MB anónimos con memory.high en 384 MiB y «full» del 85 %: decía «bien»."""
+        """Por encima del tope y ahogándose: ya no dice «bien»."""
         m = vitals.own_memory(self.cgroup(416 * MB, full60=85.0, events_high=8166660))
         bad, _warn = vitals.problems({"memory": m})
         self.assertTrue(bad)
@@ -124,11 +125,29 @@ class OwnMemory(StateDir):
         vitals.check_memory(warm, now=9000.0, uptime=3600.0)
         self.assertEqual(len([f for f in vitals.take_findings() if f["kind"] == "own_memory"]), 1)
 
+    def test_reaching_the_restart_level_within_an_episode_is_told(self):
+        """Revisión B2: un episodio que empezó en aviso y llega al nivel de reinicio (retenido: recién arrancado) lo dice."""
+        vitals.take_findings()
+        vitals.check_memory(vitals.own_memory(self.cgroup(300 * MB)), now=10.0, uptime=60.0)
+        vitals.check_memory(vitals.own_memory(self.cgroup(360 * MB, name="up")), now=20.0, uptime=70.0)
+        vitals.check_memory(vitals.own_memory(self.cgroup(360 * MB, name="up2")), now=30.0, uptime=80.0)
+        self.assertEqual([f["sev"] for f in vitals.take_findings() if f["kind"] == "own_memory"], ["med", "high"])
+        self.assertEqual(vitals.memory_status()["held"], "young")
+
+    def test_the_restart_window_survives_a_clock_step(self):
+        """Revisión B3: con la hora de pared, un salto del reloj vaciaba la ventana y anulaba el hueco."""
+        vitals.memory_restart_done(now=5000.0)
+        with mock.patch.object(vitals.time, "time", return_value=time.time() + 30 * 86400):
+            self.assertIsNone(vitals.check_memory(vitals.own_memory(self.cgroup(360 * MB)), now=5100.0, uptime=3600.0))
+        self.assertEqual(vitals.memory_status()["held"], "gap")
+        with mock.patch.object(vitals, "boot_id", return_value="otro-arranque"):
+            self.assertEqual(len(vitals._history(5100.0)), 0)               # de otro arranque: no cuenta
+
     def test_status_and_doctor_read_the_cgroup_live(self):
         """Ahogado, el guardián escribe watch.json tarde: status y doctor leen la memoria de su cgroup ahora."""
         from arx.modules import doctor
         choked = vitals.own_memory(self.cgroup(416 * MB, full60=85.0))
-        watch = {"vitals": {"sensors": {}, "memory": {"anon": 100 * MB, "high": 402653184, "restarts_6h": 0}}}
+        watch = {"vitals": {"sensors": {}, "memory": {"anon": 100 * MB, "high": 402653184, "restarts_recent": 0}}}
         with mock.patch.object(guard, "watch_status", return_value=watch), \
                 mock.patch.object(vitals, "unit_memory", return_value=dict(choked)):
             r = doctor.check_vitals({})
@@ -143,7 +162,7 @@ class OwnMemory(StateDir):
     def test_restarts_are_reported_afterwards(self):
         vitals.memory_restart_done()
         _bad, warn = vitals.problems({"memory": vitals.memory_status()})
-        self.assertTrue(any("reinicios del guardián por su memoria en las últimas 6 h: 1" in w for w in warn), warn)
+        self.assertTrue(any("reinicios recientes del guardián por su memoria: 1" in w for w in warn), warn)
 
 
 class GlibcAllocator(StateDir):
@@ -238,12 +257,57 @@ class ForgetWhatExpired(unittest.TestCase):
 
 
 class OrderlyRestart(StateDir):
+    def gate(self):
+        """Un gate de mentira: guarda lo que anuncia el guardián y lo confirma una vez (como el de verdad)."""
+        seen = {}
+
+        def ask(req, timeout=3.0):
+            if req.get("op") == "memory_restart":
+                seen.update(invocation=req["invocation"], nonce=req["nonce"])
+                return {"ok": True}
+            if req.get("op") == "memory_restart_check":
+                ok = bool(seen) and (seen.get("invocation"), seen.get("nonce")) == (req["invocation"], req["nonce"])
+                seen.clear()
+                return {"ok": True, "confirmed": ok}
+            return None
+        return ask
+
+    def restart(self, ask, env=None, records=None):
+        records = [] if records is None else records
+        marker = os.path.join(self.d, "run", "memory-restart")
+        with mock.patch.object(guard.response, "record", records.append), \
+                mock.patch.object(service, "MEMORY_RESTART", marker), \
+                mock.patch.dict(os.environ, {"INVOCATION_ID": "inv-1"}), \
+                mock.patch("arx.modules.selfprotect.ask_gate", ask), \
+                mock.patch.object(guard.notify, "channels", return_value=[]), \
+                mock.patch.object(guard, "persist_watch_status", lambda: {}):
+            guard._memory_restart({}, {"reason": "anon", "reading": {}}, exit_now=lambda code: None)
+        return marker
+
+    def stopped(self, ask, env, marker=None):
+        records, sent = [], []
+        marker = marker or os.path.join(self.d, "run", "memory-restart")
+        with mock.patch.object(service, "MEMORY_RESTART", marker), \
+                mock.patch.object(service, "PLANNED_STOP", os.path.join(self.d, "planned")), \
+                mock.patch.object(service, "_final_beat", lambda why: sent.append(("beat", why))), \
+                mock.patch.object(service, "_notify_and_record", lambda *a, **k: sent.append(("notify", a[0]))), \
+                mock.patch.object(service, "_restart_job", return_value=False), \
+                mock.patch.object(service, "_stop_job", return_value=False), \
+                mock.patch("arx.modules.witness.pause_info", return_value=None), \
+                mock.patch("arx.modules.selfprotect.ask_gate", ask), \
+                mock.patch("arx.modules.response.record", records.append):
+            self.assertEqual(service.stopped(env=env), 0)
+        return records, sent
+
+    EXITED = {"SERVICE_RESULT": "success", "EXIT_CODE": "exited", "EXIT_STATUS": "0", "INVOCATION_ID": "inv-1"}
+
     def test_records_marks_notifies_saves_and_exits(self):
         records, sent, exits = [], [], []
         marker = os.path.join(self.d, "run", "memory-restart")
         reading = vitals.own_memory(self.cgroup(360 * MB, full60=12.0))
         with mock.patch.object(guard.response, "record", records.append), \
                 mock.patch.object(service, "MEMORY_RESTART", marker), \
+                mock.patch("arx.modules.selfprotect.ask_gate", self.gate()), \
                 mock.patch.object(guard.notify, "channels", return_value=["telegram"]), \
                 mock.patch.object(guard.notify, "send", lambda text, cfg, **k: sent.append(text)), \
                 mock.patch.object(guard, "persist_watch_status", lambda: {}):
@@ -256,38 +320,115 @@ class OrderlyRestart(StateDir):
         self.assertIn("se reinició solo", sent[0])
         self.assertEqual(exits, [0])
 
-    def test_the_third_in_six_hours_is_critical(self):
+    def test_the_third_recent_one_is_critical(self):
         records = []
         for _ in range(2):
             vitals.memory_restart_done()
-        with mock.patch.object(guard.response, "record", records.append), \
-                mock.patch.object(service, "MEMORY_RESTART", os.path.join(self.d, "m")), \
-                mock.patch.object(guard.notify, "channels", return_value=[]), \
-                mock.patch.object(guard, "persist_watch_status", lambda: {}):
-            guard._memory_restart({}, {"reason": "anon", "reading": {}}, exit_now=lambda code: None)
+        self.restart(self.gate(), records=records)
         self.assertEqual(records[0]["sev"], "crit")
-        self.assertIn("3 reinicios en 6 h", records[0]["detail"])
+        self.assertIn("3 reinicios recientes", records[0]["detail"])
 
     def test_its_stop_post_is_not_a_stop(self):
-        """ExecStopPost tras el reinicio por memoria: el guardián ya lo registró y avisó; no es «Arx se detuvo»."""
-        marker = os.path.join(self.d, "memory-restart")
-        records, sent = [], []
-        with mock.patch.object(service, "MEMORY_RESTART", marker), \
-                mock.patch.object(service, "PLANNED_STOP", os.path.join(self.d, "planned")), \
-                mock.patch.object(service, "_final_beat", lambda why: sent.append(("beat", why))), \
-                mock.patch.object(service, "_notify_and_record", lambda *a, **k: sent.append(a)), \
-                mock.patch("arx.modules.response.record", records.append):
-            self.assertTrue(service.mark_memory_restart())
-            self.assertEqual(service.stopped(env={"SERVICE_RESULT": "success", "EXIT_CODE": "exited",
-                                                  "EXIT_STATUS": "0"}), 0)
-            self.assertEqual(records, [])
-            self.assertEqual(sent, [("beat", "memory")])
-            self.assertFalse(os.path.exists(marker))
+        """ExecStopPost tras el reinicio por memoria: el guardián ya lo registró, avisó y se lo anunció al gate."""
+        ask = self.gate()
+        marker = self.restart(ask)
+        records, sent = self.stopped(ask, self.EXITED)
+        self.assertEqual(records, [])
+        self.assertEqual(sent, [("beat", "memory")])
+        self.assertFalse(os.path.exists(marker))
+
+    def test_a_forged_mark_does_not_silence_a_stop(self):
+        """Revisión A1: `touch /run/arx/memory-restart; kill -HUP <guardián>` callaba la alarma de parada."""
+        ask = self.gate()
+        for env, why in ((dict(self.EXITED, EXIT_CODE="killed", EXIT_STATUS="HUP"), "exit"),   # una señal, no exit(0)
+                         (dict(self.EXITED, INVOCATION_ID="inv-otra"), "invocation")):         # de otra invocación
+            self.restart(ask)
+            records, sent = self.stopped(ask, env)
+            self.assertEqual([r["kind"] for r in records], ["self_stopped"], why)
+            self.assertEqual(records[0]["sev"], "crit")
+            self.assertIn("marca de reinicio por memoria que no cuadra", records[0]["detail"])
+            self.assertIn(("notify", "self_stopped"), sent)
+        # una marca escrita por root con la invocación de verdad, pero que el guardián no anunció al gate
+        marker = os.path.join(self.d, "run", "memory-restart")
+        with open(marker, "w") as f:
+            f.write('{"invocation": "inv-1", "nonce": "inventado", "at": %d}' % time.time())
+        records, _sent = self.stopped(self.gate(), self.EXITED, marker)
+        self.assertEqual([r["kind"] for r in records], ["self_stopped"])
+
+    def test_a_manual_stop_is_not_a_memory_restart(self):
+        ask = self.gate()
+        marker = self.restart(ask)
+        with mock.patch.object(service, "_stop_job", return_value=True), \
+                mock.patch.object(service, "MEMORY_RESTART", marker), \
+                mock.patch("arx.modules.selfprotect.ask_gate", ask):
+            mem, why = service._memory_restart(self.EXITED)
+        self.assertEqual((mem, why), (False, "stop"))
+
+    def test_without_a_gate_the_checks_that_remain(self):
+        self.restart(lambda req, timeout=3.0: None)
+        records, sent = self.stopped(lambda req, timeout=3.0: None, self.EXITED)
+        self.assertEqual((records, sent), ([], [("beat", "memory")]))
+
+    def test_sighup_and_sigint_are_ignored_and_told(self):
+        import signal
+        vitals.take_findings()
+        guard._stray_signal(signal.SIGHUP, None)
+        found = vitals.take_findings()
+        self.assertEqual([(f["kind"], f["sev"], f["item"]) for f in found], [("self_tamper", "high", "SIGHUP")])
+
+    def test_the_witness_takes_it_as_a_restart(self):
+        """Revisión A2: el testigo daba cada reinicio por memoria por una parada crítica."""
+        from arx.modules import witness_server
+        import json
+        alerts = []
+        w = witness_server.Witness(base=witness_server.Path(self.d) / "w", notify_fn=alerts.append, quiet=True)
+        now = time.time()
+        a = {"id": "agent1", "host": "h1", "alerted": {}, "last": {"state": "running", "pid": 10, "started": 1.0}}
+        w._transitions(a, {"state": "stopped", "why": "memory", "pid": 10, "started": 1.0, "t": now}, now, False, 0.0)
+        self.assertEqual(a["expect"]["why"], "restart")
+        with open(w.base / "events.jsonl") as f:
+            self.assertEqual([json.loads(line)["sev"] for line in f], ["med"])
+
+
+class LoweredCap(StateDir):
+    """Revisión A3: un memory.high rebajado por root se tomaba por memoria propia."""
+
+    def setUp(self):
+        super().setUp()
+        self.cg = self.cgroup(70 * MB, high=80 * MB)
+
+    def test_a_cap_lower_than_the_unit_is_tamper_and_is_put_back(self):
+        from arx.modules import bpflsm
+        self.assertTrue({"memory.high", "memory.max", "memory.swap.max", "pids.max"} <= set(bpflsm.CG_FILES))
+        vitals.take_findings()
+        unit = lambda: {"high": 402653184, "max": 536870912}  # noqa: E731
+        act = vitals.check_memory(vitals.own_memory(self.cg), now=1000.0, uptime=3600.0, unit_caps=unit)
+        self.assertIsNone(act)                                              # no es la memoria del guardián
+        found = vitals.take_findings()
+        self.assertEqual([(f["kind"], f["sev"]) for f in found], [("self_tamper", "crit")])
+        with open(os.path.join(self.cg, "memory.high")) as f:
+            self.assertEqual(f.read().strip(), "402653184")                 # repuesto el de la unidad
+        vitals.check_memory(vitals.own_memory(self.cg), now=1010.0, uptime=3600.0, unit_caps=unit)
+        self.assertEqual(vitals.take_findings(), [])                        # una vez por valor
+
+    def test_a_lower_cap_set_through_systemd_is_its_own_memory(self):
+        vitals.take_findings()
+        act = vitals.check_memory(vitals.own_memory(self.cg), now=1000.0, uptime=3600.0,
+                                  unit_caps=lambda: {"high": 80 * MB, "max": 536870912})
+        self.assertEqual(act["reason"], "anon")
+        self.assertEqual([f["kind"] for f in vitals.take_findings()], ["own_memory"])
+
+    def test_without_systemd_the_first_cap_it_saw(self):
+        vitals.take_findings()
+        vitals.check_memory(vitals.own_memory(self.cgroup(70 * MB, high=402653184, name="first")), now=1.0,
+                            uptime=3600.0, unit_caps=lambda: None)
+        vitals.check_memory(vitals.own_memory(self.cg), now=2.0, uptime=3600.0, unit_caps=lambda: None)
+        self.assertIn("self_tamper", [f["kind"] for f in vitals.take_findings()])
 
 
 class SaturationBlamesWhatCannotBeGivenBack(unittest.TestCase):
     def test_file_cache_is_not_blamed(self):
-        """Señuelo: «user.slice 1494 MB» era la caché de leer un informe; la memoria de Arx no salía."""
+        """La caché de ficheros de una sesión no se culpa; la memoria de quien de verdad la retiene, sí."""
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
 
@@ -302,6 +443,20 @@ class SaturationBlamesWhatCannotBeGivenBack(unittest.TestCase):
         with mock.patch.object(pressure, "CGROUP_ROOT", d):
             top = pressure.measure(("memory",))["memory"]
         self.assertEqual(top, [("system.slice/arx.service", 416.0)])
+
+    def test_kernel_memory_is_blamed(self):
+        """Revisión A7: tuberías, sockets con el búfer lleno o slab sin recuperar también se atribuyen."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        rel = "user.slice/user-1001.slice"
+        os.makedirs(os.path.join(d, rel))
+        with open(os.path.join(d, rel, "memory.current"), "w") as f:
+            f.write(f"{1500 * MB}\n")
+        with open(os.path.join(d, rel, "memory.stat"), "w") as f:
+            f.write(f"anon {20 * MB}\nfile {10 * MB}\nkernel {1400 * MB}\nsock {600 * MB}\nshmem 0\n"
+                    f"slab_reclaimable {5 * MB}\nslab_unreclaimable {700 * MB}\n")
+        with mock.patch.object(pressure, "CGROUP_ROOT", d):
+            self.assertEqual(pressure._read_stat(rel, "memory"), 1485 * MB)
 
 
 class MemoryProfile(unittest.TestCase):
@@ -320,6 +475,25 @@ class MemoryProfile(unittest.TestCase):
         self.assertIn("crecimiento trazado: +", report)
         self.assertNotIn(os.path.expanduser("~"), report)        # solo rutas de módulos
 
+    def test_the_request_file_is_clamped_and_not_for_the_gate(self):
+        """Revisión B1: la petición es un fichero; los segundos se recortan al leerla, y el gate no traza memoria."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        started = []
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": d}), \
+                mock.patch.object(selfprofile.threading, "Thread",
+                                  lambda target, args, kwargs, **k: types.SimpleNamespace(
+                                      start=lambda: started.append((args, kwargs)))):
+            with open(os.path.join(d, selfprofile.REQUEST), "w") as f:
+                f.write('{"seconds": 999999, "memory": true}')
+            self.assertTrue(selfprofile.maybe_start())
+            self.assertEqual(started[-1], ((selfprofile.MEMORY_MAX_SECONDS,), {"gate": False, "memory": True}))
+            selfprofile._running.clear()
+            with open(os.path.join(d, selfprofile.GATE_REQUEST), "w") as f:
+                f.write('{"seconds": 60, "memory": true}')
+            self.assertFalse(selfprofile.maybe_start(gate=True))
+        selfprofile._running.clear()
+
     def test_request_asks_for_memory(self):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
@@ -335,7 +509,7 @@ def _pw(name, uid, shell="/bin/bash"):
 
 
 class AdminsBySignature(unittest.TestCase):
-    """Señuelo: 17 cuentas × 6 por hora = 102 `sudo -n -l -U` por hora, cada uno por PAM, también `nobody`."""
+    """Sin volver a `sudo -n -l -U` por cada cuenta cada pocos minutos, ni por las que no tienen shell."""
 
     USERS = {"root": (0, "/bin/bash"), "ana": (1000, "/bin/bash"), "bob": (1001, "/bin/bash"),
              "nobody": (65534, "/usr/sbin/nologin"), "svc": (1005, "/bin/false")}
@@ -362,7 +536,11 @@ class AdminsBySignature(unittest.TestCase):
                    (admins.os, "getgrouplist", lambda name, gid: [gid]),
                    (admins.subprocess, "run", run), (admins.shutil, "which", lambda c: "/usr/bin/sudo"),
                    (admins, "PAM_SU", ()), (admins, "DOAS_CONF", ()), (admins, "SUDOERS", (self.sudoers,)),
-                   (admins, "SUDOERS_D", (os.path.join(self.d, "sudoers.d"),)), (admins, "USERDB", ()),
+                   (admins, "SUDOERS_D", (os.path.join(self.d, "sudoers.d"),)),
+                   (admins, "USERDB", (os.path.join(self.d, "userdb"),)),
+                   (admins, "SUDO_CONF", os.path.join(self.d, "sudo.conf")),
+                   (admins, "HOSTNAME_FILES", (os.path.join(self.d, "hostname"),)), (admins, "ALTFILES", ()),
+                   (admins, "HOMED", os.path.join(self.d, "io.systemd.Home")),
                    (admins, "WATCHED", (os.path.join(self.d, "group"),)), (admins, "NSSWITCH", self.nss),
                    (admins.time, "monotonic", lambda: self.clock[0])]
         for obj, name, value in patches:
@@ -380,12 +558,50 @@ class AdminsBySignature(unittest.TestCase):
 
     def test_all_local_the_answer_lasts_while_nothing_changes(self):
         self.assertFalse(admins.account_is_admin("bob"))
-        self.clock[0] += admins.ADMIN_TTL_S * 50                  # horas después: sin volver a preguntar
+        self.clock[0] += admins.ADMIN_LOCAL_TTL_S - 60            # casi una hora después: sin volver a preguntar
         self.assertFalse(admins.account_is_admin("bob"))
         self.assertEqual(self.calls, ["bob"])
         self.write(os.path.join(self.d, "sudoers.d", "bob"), "bob ALL=(ALL) ALL\n")
         admins.account_is_admin("bob")                            # cambió lo que lo decide: se vuelve a preguntar
         self.assertEqual(self.calls, ["bob", "bob"])
+
+    def test_with_local_nss_it_still_expires_within_an_hour(self):
+        """Revisión A4: lo que la firma no recoja (quitarle sudo a alguien) se ve como mucho en una hora."""
+        admins.account_is_admin("bob")
+        self.clock[0] += admins.ADMIN_LOCAL_TTL_S + 1
+        admins.account_is_admin("bob")
+        self.assertEqual(self.calls, ["bob", "bob"])
+
+    def test_nested_includes_userdb_and_many_drop_ins_are_in_the_signature(self):
+        """Revisión A4: un @include que hace @includedir, un registro de userdb editado en su sitio y la entrada 300 de
+        sudoers.d."""
+        inc, extra = os.path.join(self.d, "sudoers.local"), os.path.join(self.d, "extra.d")
+        os.makedirs(extra)
+        self.write(os.path.join(extra, "bob"), "bob ALL=(ALL) ALL\n")
+        self.write(inc, f"@includedir {extra}\n")
+        self.write(self.sudoers, f"root ALL=(ALL) ALL\n@include {inc}\n")
+        before = admins.signature()
+        os.unlink(os.path.join(extra, "bob"))
+        self.assertNotEqual(admins.signature(), before)
+        os.makedirs(os.path.join(self.d, "userdb"))
+        rec = os.path.join(self.d, "userdb", "bob.user")
+        self.write(rec, '{"userName":"bob","memberOf":["wheel"]}\n')
+        before = admins.signature()
+        self.write(rec, '{"userName":"bob","memberOf":["users"]}\n')
+        self.assertNotEqual(admins.signature(), before)
+        for i in range(300):
+            open(os.path.join(self.d, "sudoers.d", f"a{i:03d}"), "w").close()
+        before = admins.signature()
+        self.write(os.path.join(self.d, "sudoers.d", "a299"), "bob ALL=(ALL) ALL\n")
+        self.assertNotEqual(admins.signature(), before)
+        before = admins.signature()
+        self.write(os.path.join(self.d, "sudo.conf"), "Path sudoers_file /elsewhere\n")
+        self.assertNotEqual(admins.signature(), before)
+
+    def test_systemd_homed_running_is_not_local(self):
+        self.assertFalse(admins.network_sources(self.nss))
+        open(os.path.join(self.d, "io.systemd.Home"), "w").close()
+        self.assertTrue(admins.network_sources(self.nss))
 
     def test_with_a_directory_the_answer_still_expires(self):
         self.write(self.nss, "passwd: files sss\ngroup: files sss\nsudoers: files sss\n")
@@ -423,12 +639,14 @@ class AdminsBySignature(unittest.TestCase):
         self.addCleanup(guard._sudo_runs.clear)
         with mock.patch.object(guard.shutil, "which", return_value="/usr/bin/sudo"), \
                 mock.patch.object(guard.subprocess, "run", side_effect=lambda *a, **k: runs.append(1) or R()):
-            got = [guard._sudo_says_admin("bob", now=100.0 + i * 3600) for i in range(5)]
+            got = [guard._sudo_says_admin_cached("bob", now=100.0 + i * 600) for i in range(5)]
             self.assertEqual(got, [False] * 5)
             self.assertEqual(len(runs), 1)
             self.write(os.path.join(self.d, "sudoers.d", "x"), "bob ALL=(ALL) ALL\n")
-            guard._sudo_says_admin("bob", now=20000.0)
-            self.assertEqual(len(runs), 2)
+            guard._sudo_says_admin_cached("bob", now=3000.0)
+            self.assertEqual(len(runs), 2)                         # cambió la firma
+            guard._sudo_says_admin_cached("bob", now=3000.0 + guard.GATE_ADMINS_EVERY_S + 1)
+            self.assertEqual(len(runs), 3)                         # y como mucho una hora
 
 
 # ── H2 · nft: sin procesos que no cambian nada ───────────────────────────────
@@ -500,31 +718,92 @@ class NftWithoutUselessProcesses(unittest.TestCase):
             self.assertEqual(len(self.argv), 1)
 
 
-class SshSocketPortsWithoutSystemctlEachSweep(unittest.TestCase):
-    """`ssh_ports` se pide en cada barrido: con 10 s de plazo eran dos `systemctl show` por minuto en reposo."""
+class SshSocketPortsFromSystemd(unittest.TestCase):
+    """`ssh_ports` se pide en cada barrido: lo que escucha ssh.socket se pregunta a systemd por D-Bus (sin procesos), y
+    es lo que está en vigor (también tras editar un drop-in y recargar: revisión A5)."""
 
-    def test_asked_again_only_when_its_units_change_or_after_five_minutes(self):
+    def setUp(self):
         from arx.modules.response import policy
-        d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, d, True)
-        clock, calls = [1000.0], []
-        out = "Listen=[::]:2022 (Stream)\n"
+        self.policy = policy
         saved = dict(policy._ssh_socket_cache)
         self.addCleanup(lambda: policy._ssh_socket_cache.update(saved))
-        policy._ssh_socket_cache.update(at=None, sig=None)
-        with mock.patch.object(policy, "SSH_SOCKET_UNIT_DIRS", (d,)), \
-                mock.patch.object(policy.time, "monotonic", lambda: clock[0]), \
-                mock.patch.object(policy.recon, "_run", lambda argv, **k: calls.append(argv) or out):
-            for _ in range(9):                         # 4,5 min de barridos
-                self.assertEqual(policy._ssh_socket_ports(), {2022})
-                clock[0] += 30
-            self.assertEqual(len(calls), 1)
-            os.makedirs(os.path.join(d, "ssh.socket.d"))   # un drop-in nuevo: se pregunta ya
-            policy._ssh_socket_ports()
-            self.assertEqual(len(calls), 2)
-            clock[0] += policy.SSH_SOCKET_TTL_S + 1
-            policy._ssh_socket_ports()
-            self.assertEqual(len(calls), 3)
+        policy._ssh_socket_cache.update(at=None)
+
+    def test_listen_by_dbus_without_systemctl(self):
+        from arx import sdbus
+        listen = {"ssh.socket": {"Listen": [("Stream", "[::]:2222"), ("Stream", "0.0.0.0:22"), ("Datagram", "53")]}}
+        with mock.patch.object(self.policy.os, "geteuid", return_value=0, create=True), \
+                mock.patch.object(sdbus, "show_raw", lambda units, props, iface=None: listen), \
+                mock.patch.object(self.policy.recon, "_run", side_effect=AssertionError("systemctl")):
+            self.assertEqual(self.policy._ssh_socket_ports(), {22, 2222})
+
+    def test_without_dbus_systemctl_as_before(self):
+        from arx import sdbus
+        with mock.patch.object(self.policy.os, "geteuid", return_value=0, create=True), \
+                mock.patch.object(sdbus, "show_raw", lambda *a, **k: None), \
+                mock.patch.object(self.policy.recon, "_run", lambda argv, **k: "Listen=[::]:2022 (Stream)\n"):
+            self.assertEqual(self.policy._ssh_socket_ports(), {2022})
+
+
+class RestartDoesNotLaunderEscalations(unittest.TestCase):
+    """Revisión A6: la foto de privwatch al arrancar daba por buena cualquier escalada del hueco entre guardianes."""
+
+    def w(self, rel, text):
+        path = os.path.join(self.d, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+
+    def proc(self, pid, ppid, uid, birth):
+        self.w(f"proc/{pid}/status", f"Name:\tsh\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\nGid:\t{uid}\t{uid}\t{uid}\t{uid}\n")
+        self.w(f"proc/{pid}/stat", f"{pid} (sh) S {ppid} " + " ".join(["0"] * 17) + f" {birth} 0 0\n")
+
+    def setUp(self):
+        from arx.modules import privwatch
+        self.pw = privwatch
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        saved = {k: dict(getattr(privwatch, k)) for k in ("_creds", "_gcreds", "_marked")}
+        state = dict(privwatch._state)
+
+        def restore():
+            for k, v in saved.items():
+                getattr(privwatch, k).clear()
+                getattr(privwatch, k).update(v)
+            privwatch._state.clear()
+            privwatch._state.update(state)
+        self.addCleanup(restore)
+        for k in saved:
+            getattr(privwatch, k).clear()
+        self.p = os.path.join(self.d, "proc")
+        privwatch._state.update(proc=self.p, since=6000)
+
+    def test_what_escalated_in_the_gap_is_judged(self):
+        self.proc(100, 1, 1000, birth=500)       # la shell sin privilegios (la vio el guardián anterior)
+        self.proc(150, 1, 0, birth=600)          # era uid 1000 y se hizo root en el hueco (el mismo nacimiento)
+        self.proc(200, 100, 0, birth=5000)       # nació en el hueco, root, de un padre sin privilegios
+        self.proc(300, 1, 0, birth=100)          # root desde antes (un servicio): nada
+        prev = {"ticks": 4000, "creds": {"100": [[1000] * 4, 500], "150": [[1000] * 4, 600]},
+                "marked": {"100": {"pid": 100, "birth": 500, "root": [100, 500], "uid": 1000}}}
+        self.pw.snapshot(self.p)
+        judged = []
+        with mock.patch.object(self.pw, "_judge", lambda pid, prev, *a, **k: judged.append((pid, prev)) or None):
+            self.pw.judge_gap(prev, proc=self.p)
+        self.assertEqual(sorted(judged), [(150, (1000,) * 4), (200, (1000,) * 4)])
+        self.assertEqual(self.pw._marked[100]["root"], (100, 500))   # la marca, otra vez en su sitio
+
+    def test_saved_at_exit_and_only_for_the_same_boot(self):
+        self.proc(100, 1, 1000, birth=500)
+        self.pw._remember(self.pw._creds, 100, (1000,) * 4)
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": self.d}), \
+                mock.patch.object(self.pw, "_boot_id", return_value="b1"), \
+                mock.patch.object(self.pw, "_boot_ticks", return_value=7000):
+            self.assertTrue(self.pw.save_exit(self.p))
+            got = self.pw._load_exit()
+            self.assertEqual((got["ticks"], got["creds"]["100"]), (7000, [[1000] * 4, 500]))
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": self.d}), \
+                mock.patch.object(self.pw, "_boot_id", return_value="b2"):
+            self.assertIsNone(self.pw._load_exit())                  # de otro arranque del sistema: nada
 
 
 # ── H2 · el reloj sin procesos cada minuto ───────────────────────────────────
