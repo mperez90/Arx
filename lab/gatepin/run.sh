@@ -393,7 +393,9 @@ from arx.modules import bpflsm as b
 path, pid, start = '$RS'.split()
 fd = b.obj_get(os.path.join(path, 'who'), b.BPF_F_RDONLY)
 b._elem(b.BPF_MAP_LOOKUP_ELEM, fd, b.who_key(int(pid), b.ROLE_RELAY, int(start)), bytes(4))"
-    stalled() { grep -q -E 'relay_stalled' /var/lib/arx/incidents.jsonl 2>/dev/null; }
+    # (el fp_key va resumido en incidents.jsonl: se busca por el texto del hallazgo)
+    stalled() { grep -q -E 'stopped advancing during an update|dejó de avanzar durante una actualización' \
+        /var/lib/arx/incidents.jsonl 2>/dev/null; }
     for _ in $(seq 40); do stalled && break; sleep 5; done
     check "N3: y el guardián lo dice en crítico" stalled
     rm -f /run/arxlab-relay-stall /etc/systemd/system/arx-gate.service.d/zz-lab-broken.conf; systemctl daemon-reload

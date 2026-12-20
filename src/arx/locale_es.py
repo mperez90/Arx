@@ -9146,6 +9146,10 @@ ES = {
         "hasta que el servidor se reinicie no se pueden comprobar los códigos de las cuentas: reinicia el servidor "
         "(conserva todos los códigos), o cada cuenta rehace su código con sus 12 palabras:  sudo arx account recover "
         "<nombre>. Mira:  journalctl -u arx-gate-relay",
+    "▸ gate: a set left by a previous Arx whose processes are gone ({sets}): it guards nothing of now; Arx guards its "
+    "secrets in a new one":
+        "▸ gate: un conjunto que dejó un Arx anterior cuyos procesos ya no están ({sets}): no guarda nada de ahora; Arx "
+        "guarda sus secretos en uno nuevo",
     "🔴 {unit}: its main loop did not advance for {s} s; it leaves in order (the kernel lets go of the gate's "
     "protection; the secrets stay guarded)":
         "🔴 {unit}: su bucle principal no avanzó en {s} s; sale en orden (el núcleo suelta la protección del gate; "

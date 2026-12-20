@@ -255,7 +255,7 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
     """Verificación de 0c8abc4, punto 2 (en curso): los cinco programas del conjunto fijado se ensamblan con los
     saltos dentro del programa y llevan su marca (el núcleo los verifica en el lab)."""
     OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
-           "map_id": 9, "tgid": 10}
+           "map_id": 9, "tgid": 10, "i_generation": 11}
     MAPS = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8}
 
     def test_jumps_stay_inside_and_the_marks_are_there(self):
@@ -305,10 +305,13 @@ class FakeSet:
         self.who = set(e)
 
     def set_files(self, f):
-        self.files = set(f)
+        self.files = {(x[0], x[1]) for x in f}     # (lab de gatepin: con su generación; aquí, solo inodo y dispositivo)
 
-    def add_file(self, d, i):
+    def add_file(self, d, i, gen=0):
         self.files.add((d, i))
+
+    def lists(self, d, i):
+        return (d, i) in self.files
 
     def attempts(self):
         return []
@@ -501,7 +504,8 @@ class V0c8_TheGuardianHandsOver(_Held):
                 mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: told.append(req) or {"ok": True}):
             self.assertEqual(selfprotect.secrets_handover({"started": 5.0, "totp_wait": True}), [])
         self.assertEqual(calls, [(50, bpflsm.who_key(600, bpflsm.ROLE_GATE, 4000))])
-        self.assertEqual([t["op"] for t in told], ["secrets_probe", "secrets_handover"])   # revisión gatepin (H1/H2)
+        self.assertEqual([t["op"] for t in told if t["op"] != "secrets_state"],
+                         ["secrets_probe", "secrets_handover"])   # revisión gatepin (H1/H2)
         self.assertEqual(told[1]["path"], "/sys/fs/bpf/arx-sec-9")
 
     def test_a_gate_with_foreign_lines_in_its_unit_gets_nothing(self):
@@ -540,7 +544,8 @@ class V0c8_TheRelayIsQuick(_Held):
         self.k.totp_wait = True
         st = self.ask({"op": "secrets_state"})
         self.assertEqual(st, {"totp_wait": True, "why": None, "started": self.k.started,
-                              "accounts": selfprotect._accounts_print(self.k.accts)})
+                              "accounts": selfprotect._accounts_print(self.k.accts),
+                              "set": None, "registered": None})   # lab de gatepin: qué conjunto tiene y si sigue en él
 
     def test_the_relay_hands_over_and_leaves_the_alert_to_the_sweep(self):
         tried = []

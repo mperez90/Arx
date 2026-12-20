@@ -142,7 +142,7 @@ class TheSetWhileTheRelayHoldsIt(unittest.TestCase):
     el relevo pide los mapas del gate (el latido para escribir, lo negado para leerlo y vaciarlo); nadie de fuera pide
     ninguno, ni quita lo fijado (el backend incluido): el conjunto no está vacante."""
     OFF = {"group_leader": 1, "start": 2, "map_id": 9, "i_ino": 64, "i_sb": 40, "s_dev": 16, "d_inode": 48,
-           "tgid": 24}
+           "tgid": 24, "i_generation": 72}
     MAPS = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8}
     KEYS = {"who": 16, "ids": 4, "occupied": 4, "pins": 16, "tries": 4, "files": 16}
     RELAY, OUTSIDER, GATE, TICKS = 5150, 6660, 7770, 4321
@@ -2252,6 +2252,80 @@ class ProbesAreNotAttempts(unittest.TestCase):
                 mock.patch.object(gaterelay.Relay, "drain", lambda self: 0):
             r.handover(777)
         self.assertEqual(seen["probes"], [4242])
+
+
+class Lab14InodeGenerationAndOrphans(unittest.TestCase):
+    """lab14: el conjunto guarda su fichero con la generación del inodo (un inodo reutilizado no es él); un conjunto
+    huérfano (nadie vivo, otro fichero de secretos) no se espera; el relevo que se va por «remove» lo descarta."""
+
+    def test_the_key_carries_the_generation(self):
+        self.assertEqual(bpflsm.file_key(8, 77, 5), struct.pack("<QII", 77, 8, 5))
+        self.assertEqual(bpflsm.file_key(8, 77), struct.pack("<QII", 77, 8, 0))
+
+    def test_listed_with_any_generation(self):
+        k = _Maps()
+        k.update(9, bpflsm.file_key(8, 77, 5), b"\1\0\0\0")
+        with mock.patch.object(bpflsm, "map_items", k.items):
+            self.assertTrue(bpflsm.file_listed(9, 8, 77))
+            self.assertFalse(bpflsm.file_listed(9, 8, 78))
+
+    def test_the_program_looks_with_the_generation_then_without(self):
+        off = {"group_leader": 1, "start": 2, "map_id": 9, "i_ino": 64, "i_sb": 40, "s_dev": 16, "d_inode": 48,
+               "tgid": 24, "f_inode": 32, "i_generation": 72}
+        m = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8}
+        code = bpflsm.sec_open_program(off, m)
+        calls = sum(1 for i in range(len(code) // 8) if code[8 * i] == 0x85 and
+                    struct.unpack_from("<i", code, 8 * i + 4)[0] == bpflsm.HELPER_MAP_LOOKUP)
+        self.assertGreaterEqual(calls, 2, "una con la generación y otra sin ella (cgroupfs)")
+        loads = [struct.unpack_from("<h", code, 8 * i + 2)[0] for i in range(len(code) // 8) if code[8 * i] == 0x61]
+        self.assertIn(72, loads, "lee inode->i_generation")
+
+    def test_set_files_with_generation(self):
+        k = _Maps()
+        g = bpflsm.SecretGuard.__new__(bpflsm.SecretGuard)
+        g.files, g.fds = set(), {"files": 4}
+        with mock.patch.object(bpflsm, "map_update", k.update), mock.patch.object(bpflsm, "map_delete", k.delete):
+            g.set_files({(8, 77, 5), (9, 1)})
+            self.assertEqual(set(k.m[4]), {bpflsm.file_key(8, 77, 5), bpflsm.file_key(9, 1, 0)})
+            self.assertTrue(g.lists(8, 77))
+            g.set_files({(8, 78, 6)})
+            self.assertEqual(set(k.m[4]), {bpflsm.file_key(8, 78, 6)})
+
+    def orphan(self, alive=False, listed=False, totp=(8, 77)):
+        k = _Maps()
+        k.update(3, bpflsm.who_key(4242, bpflsm.ROLE_GATE, 9), b"\1\0\0\0")
+        if listed:
+            k.update(4, bpflsm.file_key(8, 77, 1), b"\1\0\0\0")
+        fds = {"who": 3, "files": 4}
+        with mock.patch.object(bpflsm, "obj_get", lambda path, flags=0: fds[os.path.basename(path)]), \
+                mock.patch.object(bpflsm, "map_items", k.items), \
+                mock.patch.object(selfprotect.os, "close", lambda fd: None), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, 9) if alive else None), \
+                mock.patch.object(selfprotect, "_totp_ident", lambda: totp):
+            return selfprotect._set_orphan(SET)
+
+    def test_orphans(self):
+        self.assertTrue(self.orphan(), "nadie vivo y no guarda el fichero de ahora: huérfano")
+        self.assertTrue(self.orphan(totp=None), "sin fichero de secretos: huérfano")
+        self.assertFalse(self.orphan(alive=True), "alguien vivo lo sujeta")
+        self.assertFalse(self.orphan(listed=True), "guarda el fichero de ahora: se espera el paso (o la recuperación)")
+
+    def test_the_relay_leaving_for_remove_discards_its_set(self):
+        k = _Maps()
+        key = bpflsm.who_key(5150, bpflsm.ROLE_RELAY, 3)
+        k.update(41, key, b"\1\0\0\0")
+        k.update(42, struct.pack("<I", 0), b"\1\0\0\0")
+        r = gaterelay.Relay([SET], key, {"since": 1.0})
+        h = r.holds[0]
+        h.who, h.occ, h.hb, h.files = 41, 42, 43, 45
+        gone = []
+        with mock.patch.object(bpflsm, "map_update", k.update), mock.patch.object(bpflsm, "map_delete", k.delete), \
+                mock.patch.object(bpflsm, "map_items", k.items), \
+                mock.patch.object(bpflsm, "discard_set", lambda path: gone.append(path)), \
+                mock.patch.object(gaterelay, "write_state", lambda st, path=None: None), \
+                mock.patch.object(gaterelay.Relay, "drain", lambda self: 0):
+            r.leave("remove")
+        self.assertEqual(gone, [SET])
 
 
 class N6TheRelayPassesItsCounters(unittest.TestCase):

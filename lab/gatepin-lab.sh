@@ -14,6 +14,10 @@ vb() { limactl shell "$VM" sudo bash -c "$1"; }
 DL=$(mktemp -d); trap 'rm -rf "$DL"' EXIT
 gh release download v0.1.1.1 --repo mperez90/Arx --pattern arx_all.deb --pattern SHA256SUMS --dir "$DL" >/dev/null || exit 1
 (cd "$DL" && grep ' arx_all.deb$' SHA256SUMS | shasum -a 256 -c - >/dev/null) || { echo "✗ SHA256 de v0.1.1.1"; exit 1; }
+# lab14: sin los temporizadores de apt (un apt-daily a mitad de pasada coge el cerrojo de dpkg)
+vb "systemctl disable --now apt-daily.timer apt-daily-upgrade.timer >/dev/null 2>&1; true"
+# y cada pasada desde un arranque limpio (lo fijado en bpffs de la anterior no pasa a la siguiente)
+fresh() { limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1; }
 vb "rm -rf /tmp/arxsrc /var/tmp/gp; mkdir -p /tmp/arxsrc /var/tmp/gp
     dpkg -s nftables auditd >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nftables auditd >/dev/null 2>&1; true"
 limactl copy "$DL/arx_all.deb" "$VM:/tmp/a.deb" && vb "mv /tmp/a.deb /var/tmp/gp/arx_0.1.1.1_all.deb"
@@ -38,18 +42,18 @@ PY
 RC=0
 if [ "${ARX_GATEPIN_ONLY_HOLD:-0}" = 1 ]; then ARX_GATEPIN_ONLY_RC3=1; fi
 if [ "${ARX_GATEPIN_ONLY_RC3:-0}" != 1 ]; then
-    limactl shell "$VM" sudo env GRACE=1 timeout 3600 bash /var/tmp/gp/run.sh /var/tmp/gp/arx_0.1.1.1_all.deb \
+    fresh; limactl shell "$VM" sudo env GRACE=1 timeout 3600 bash /var/tmp/gp/run.sh /var/tmp/gp/arx_0.1.1.1_all.deb \
         "/var/tmp/gp/arx_${TO}_all.deb" v0.1.1.1 remove || RC=1
 fi
 if [ -n "${ARX_GATEPIN_RC3:-}" ] && [ "${ARX_GATEPIN_ONLY_HOLD:-0}" != 1 ]; then
-    limactl shell "$VM" sudo timeout 3600 bash /var/tmp/gp/run.sh /var/tmp/gp/arx_0.1.2rc3_all.deb \
+    fresh; limactl shell "$VM" sudo timeout 3600 bash /var/tmp/gp/run.sh /var/tmp/gp/arx_0.1.2rc3_all.deb \
         "/var/tmp/gp/arx_${TO}_all.deb" 0.1.2rc3 off || RC=1
 fi
 # revisión gatepin M5 y M4: el gate nuevo no arranca y el relevo se queda (run.sh … hold); con él sujetando, un
 # reinicio que se cancela al momento (lo lanza una unidad sin dependencias por defecto y deja lo que ve en /var/lib:
 # el agente de Lima no vuelve a conectar en ese arranque), y después un apagado de verdad (limactl stop)
 if [ "${ARX_GATEPIN_HOLD:-1}" = 1 ] && [ -n "${ARX_GATEPIN_RC3:-}" ]; then
-    limactl shell "$VM" sudo timeout 3600 bash /var/tmp/gp/run.sh /var/tmp/gp/arx_0.1.2rc3_all.deb \
+    fresh; limactl shell "$VM" sudo timeout 3600 bash /var/tmp/gp/run.sh /var/tmp/gp/arx_0.1.2rc3_all.deb \
         "/var/tmp/gp/arx_${TO}_all.deb" "0.1.2rc3 (relevo sin gate)" hold || RC=1
     RP=$(vb "systemctl show -p MainPID --value arx-gate-relay" | tr -d '[:space:]')
     limactl shell "$VM" sudo tee /var/lib/arxlab-relay-cancel.sh >/dev/null <<'SH'
@@ -86,7 +90,7 @@ SH
 fi
 # revisión gatepin N3: el vigía del relevo (run.sh … stall)
 if [ "${ARX_GATEPIN_STALL:-1}" = 1 ] && [ -n "${ARX_GATEPIN_RC3:-}" ]; then
-    limactl shell "$VM" sudo timeout 3600 bash /var/tmp/gp/run.sh /var/tmp/gp/arx_0.1.2rc3_all.deb \
+    fresh; limactl shell "$VM" sudo timeout 3600 bash /var/tmp/gp/run.sh /var/tmp/gp/arx_0.1.2rc3_all.deb \
         "/var/tmp/gp/arx_${TO}_all.deb" "0.1.2rc3 (relevo colgado)" stall || RC=1
     vb "bash /var/tmp/gp/run.sh --clean" >/dev/null 2>&1
 fi

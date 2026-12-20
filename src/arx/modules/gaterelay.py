@@ -550,7 +550,7 @@ class Relay:
         if ident is not None:
             for h in self.holds:
                 with contextlib.suppress(OSError):
-                    if bpflsm.file_key(ident[0], ident[1]) in bpflsm.map_items(h.files, 16, 4, bpflsm.MAX_SEC_FILES):
+                    if bpflsm.file_listed(h.files, ident[0], ident[1]):
                         return h
         return max(self.holds, key=lambda h: h.path)
 
@@ -621,6 +621,10 @@ class Relay:
                 bpflsm.map_delete(h.who, self.key)
                 if not bpflsm.map_items(h.who, 16, 4, bpflsm.MAX_WHO):
                     bpflsm.map_delete(h.occ, struct.pack("<I", 0))
+                    if why == "remove":
+                        # quitando Arx: el conjunto vacante se descarta ya (no se queda listando un fichero de secretos
+                        # que el paquete va a borrar)
+                        bpflsm.discard_set(h.path)
         self.state.update(phase="left", why=why, at=time.time(), gap=self.gap())
         write_state(self.state)
 

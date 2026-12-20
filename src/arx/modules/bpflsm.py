@@ -941,6 +941,7 @@ def sec_offsets(btf: BTF) -> dict | None:
                 "start": btf.member("task_struct", "start_boottime") or btf.member("task_struct", "real_start_time"),
                 "f_inode": btf.member("file", "f_inode"), "i_ino": btf.member("inode", "i_ino"),
                 "i_sb": btf.member("inode", "i_sb"), "s_dev": btf.member("super_block", "s_dev"),
+                "i_generation": btf.member("inode", "i_generation"),
                 "d_inode": btf.member("dentry", "d_inode"), "mnt_sb": btf.member("vfsmount", "mnt_sb"),
                 "map_id": btf.member("bpf_map", "id"), "tgid": btf.member("task_struct", "tgid")})
     return out if all(v is not None for k, v in out.items() if k not in SEC_OPTIONAL) else None
@@ -1024,11 +1025,18 @@ def sec_open_program(off: dict, m: dict) -> bytes:
         ldx_dw(3, 2, off["i_sb"]),
         ldx_w(9, 3, off["s_dev"]),
         stx_w(10, 9, -32),
-        st_w(10, -28, 0),
+        ldx_w(4, 2, off["i_generation"]),      # lab de gatepin: la generación (un inodo reutilizado no es el mismo)
+        stx_w(10, 4, -28),
+        ld_map_fd(1, m["files"]),
+        mov_reg(2, 10), add_imm(2, -40),
+        call(HELPER_MAP_LOOKUP),
+        ("jne_imm", 0, 0, "listed"),
+        st_w(10, -28, 0),                      # lo que se apuntó sin generación (cgroupfs)
         ld_map_fd(1, m["files"]),
         mov_reg(2, 10), add_imm(2, -40),
         call(HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "allow"),
+        "listed",
         # gatepin (revisión M5): el relevo de una actualización atiende las cuentas con esos secretos mientras no hay gate
         *_sec_who(off, m["who"], (ROLE_GATE, ROLE_RELAY), "allow"),
         mov_imm(7, SECRET_MARK),
@@ -1599,8 +1607,29 @@ def who_key(tgid: int, role: int, ticks: int) -> bytes:
     return struct.pack("<IIQ", int(tgid), int(role), int(ticks))
 
 
-def file_key(kdev: int, ino: int) -> bytes:
-    return struct.pack("<QII", int(ino), int(kdev) & 0xFFFFFFFF, 0)
+def file_key(kdev: int, ino: int, gen: int = 0) -> bytes:
+    """Clave de `files`: inodo, dispositivo y generación del inodo (lab de gatepin: un inodo que se libera y se
+    reutiliza para otro fichero tiene otra generación; 0 = sin generación, para lo que no la da, como cgroupfs)."""
+    return struct.pack("<QII", int(ino), int(kdev) & 0xFFFFFFFF, int(gen) & 0xFFFFFFFF)
+
+
+def file_listed(fd: int, kdev: int, ino: int) -> bool:
+    """¿Está ese fichero (dispositivo e inodo, con cualquier generación) en el mapa `files` de un conjunto?"""
+    head = struct.pack("<QI", int(ino), int(kdev) & 0xFFFFFFFF)
+    return any(k[:12] == head for k in map_items(fd, 16, 4, MAX_SEC_FILES))
+
+
+FS_IOC_GETVERSION = 0x80087601    # _IOR('v', 1, long): inode->i_generation en ext4, xfs, btrfs y f2fs
+
+
+def file_generation(fd: int) -> int:
+    """La generación del inodo de un descriptor abierto (FS_IOC_GETVERSION); 0 si el sistema de ficheros no la da."""
+    import fcntl
+    try:
+        got = fcntl.ioctl(fd, FS_IOC_GETVERSION, b"\0" * 8)
+    except OSError:
+        return 0
+    return struct.unpack_from("<I", got)[0]
 
 
 def timens_monotonic_offset_ns(path: str = "/proc/self/timens_offsets") -> int:
@@ -1826,7 +1855,7 @@ class SecretGuard:
             raise
         g = cls(path, fds, {k: int(v) for k, v in ids.items()}, False)
         g.who = {struct.unpack("<IIQ", k) for k in map_items(fds["who"], 16, 4, MAX_WHO)}
-        g.files = {(struct.unpack("<QII", k)[1], struct.unpack("<QII", k)[0])
+        g.files = {(struct.unpack("<QII", k)[1], struct.unpack("<QII", k)[0], struct.unpack("<QII", k)[2])
                    for k in map_items(fds["files"], 16, 4, MAX_SEC_FILES)}
         return g
 
@@ -1871,16 +1900,19 @@ class SecretGuard:
         self.who = want
 
     def set_files(self, files) -> None:
-        """Exactamente esos ficheros: {(dispositivo del núcleo, inodo)}."""
-        want = {(int(d), int(i)) for d, i in list(files)[:MAX_SEC_FILES] if i}
-        for d, i in self.files - want:
-            map_delete(self.fds["files"], file_key(d, i))
-        for d, i in want - self.files:
-            map_update(self.fds["files"], file_key(d, i), struct.pack("<I", 1))
+        """Exactamente esos ficheros: {(dispositivo del núcleo, inodo[, generación])} (sin generación, 0)."""
+        want = {(int(f[0]), int(f[1]), int(f[2]) if len(f) > 2 else 0) for f in list(files)[:MAX_SEC_FILES] if f[1]}
+        for d, i, g in self.files - want:
+            map_delete(self.fds["files"], file_key(d, i, g))
+        for d, i, g in want - self.files:
+            map_update(self.fds["files"], file_key(d, i, g), struct.pack("<I", 1))
         self.files = want
 
-    def add_file(self, kdev: int, ino: int) -> None:
-        self.set_files(self.files | {(int(kdev), int(ino))})
+    def add_file(self, kdev: int, ino: int, gen: int = 0) -> None:
+        self.set_files(self.files | {(int(kdev), int(ino), int(gen))})
+
+    def lists(self, kdev: int, ino: int) -> bool:
+        return any((d, i) == (int(kdev), int(ino)) for d, i, _g in self.files)
 
     def vacate(self, me: tuple[int, int, int]) -> bool:
         """Se va `me` por una salida aceptada: fuera su registro y, si no queda nadie, vacante. ¿Quedó vacante?

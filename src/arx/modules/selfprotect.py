@@ -1551,7 +1551,7 @@ class Keeper:
                 self.totp_saved = held
         if self.sec is not None and self.totp_inode is not None:
             try:
-                self.sec.set_files({self.totp_inode})
+                self.sec.set_files({self._totp_guard_key()})
             except Exception as _err:  # noqa: BLE001 - el núcleo suma; el fichero ya es 0600
                 vitals.swallowed("selfprotect.Keeper._sync_totp", _err)
                 pass
@@ -1574,8 +1574,9 @@ class Keeper:
                 st = os.fstat(fd)
                 from arx.modules import bpflsm
                 ino = (bpflsm.kernel_dev_of(fd, st.st_dev), st.st_ino)   # el del superbloque (btrfs, overlayfs)
+                gen = bpflsm.file_generation(fd)     # lab de gatepin: con su generación (un inodo reutilizado no es él)
                 if self.sec is not None:
-                    self.sec.add_file(*ino)          # si esto falla, no se escribe nada (lo coge el except)
+                    self.sec.add_file(*ino, gen)     # si esto falla, no se escribe nada (lo coge el except)
                 os.write(fd, json.dumps(doc, sort_keys=True).encode())
                 os.fsync(fd)
             finally:
@@ -1594,10 +1595,11 @@ class Keeper:
                 os.unlink(tmp)
             return False
         self.totp_inode = ino
+        self.totp_gen = (ino, gen)
         dropped = self.sec is None
         if self.sec is not None:
             try:
-                self.sec.set_files({ino})
+                self.sec.set_files({(*ino, gen)})
                 dropped = True
             except Exception as _err:  # noqa: BLE001 - si el núcleo aún lo lista, el de antes se queda aparte
                 vitals.swallowed("selfprotect.Keeper._write_totp", _err)
@@ -1643,6 +1645,11 @@ class Keeper:
             self.sec.set_who(want)
         except OSError as e:
             self.sec_state = f"error: {type(e).__name__}: {str(e)[:120]}"
+        if self.totp_inode is not None and not getattr(self, "totp_gen", None):
+            with contextlib.suppress(OSError):   # la generación, en cuanto el gate registrado puede abrirlo
+                key = self._totp_guard_key()
+                if key[2]:
+                    self.sec.set_files({key})
         if self.totp_wait:
             self._load_held()
 
@@ -1664,6 +1671,17 @@ class Keeper:
             except (OSError, ValueError, TypeError) as e:
                 self.sec_state = f"waiting: handover refused ({type(e).__name__})"
         occupied = [p for p in sets if (self.sec is None or p != self.sec.path) and _set_occupied(p)]
+        # lab de gatepin: un conjunto que dejó un Arx anterior cuyos procesos ya no están y que no guarda el fichero de
+        # los secretos de ahora (purgado y reinstalado) no se espera: nadie lo va a pasar. El núcleo no deja quitarlo a
+        # quien no está registrado (ni adoptarlo): se queda hasta reiniciar, y con la generación en sus claves no niega
+        # nada a un fichero nuevo que reutilice aquel inodo
+        orphans = [p for p in occupied if _set_orphan(p)]
+        if orphans and self.sec is None and getattr(self, "_orphans_said", None) != orphans:
+            self._orphans_said = orphans
+            print(tr("▸ gate: a set left by a previous Arx whose processes are gone ({sets}): it guards nothing of now; "
+                     "Arx guards its secrets in a new one", sets=", ".join(os.path.basename(p) for p in orphans)),
+                  flush=True)
+        occupied = [p for p in occupied if p not in orphans]
         if self.sec is None and occupied and not force:
             self.sec_state = "waiting"
             return
@@ -1685,7 +1703,7 @@ class Keeper:
                 self.totp_inode = _totp_ident()
             if self.totp_inode is not None:
                 with contextlib.suppress(Exception):
-                    self.sec.set_files({self.totp_inode})   # el de ahora, antes de quitar los vacantes
+                    self.sec.set_files({self._totp_guard_key()})   # el de ahora, antes de quitar los vacantes
         for p in sets:
             if p != self.sec.path and not _set_occupied(p):
                 # 0.1.2 (gatepin): una actualización del paquete no deja el conjunto vacante (el relevo lo sujeta y se
@@ -1736,6 +1754,30 @@ class Keeper:
         if probed.get("path") != path or time.monotonic() - float(probed.get("at") or 0) > PROBE_VALID_S:
             return "not probed"
         return set_not_arx(path, registered=True)
+
+    def _totp_guard_key(self) -> tuple:
+        """(dispositivo, inodo, generación) del fichero de los secretos para el conjunto. La generación se lee con el
+        fichero abierto (lo abre el gate registrado, o antes de guardarlo); si aún no se pudo, 0 (vale igual, sin la
+        protección frente a un inodo reutilizado hasta la vez siguiente)."""
+        ino = self.totp_inode
+        known = getattr(self, "totp_gen", None)
+        if known and known[0] == ino:
+            return (*ino, known[1])
+        gen = 0
+        try:
+            fd = os.open(_totp_path(), os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        except OSError:
+            fd = None
+        if fd is not None:
+            from arx.modules import bpflsm
+            try:
+                st = os.fstat(fd)
+                if (bpflsm.kernel_dev_of(fd, st.st_dev), st.st_ino) == tuple(ino):
+                    gen = bpflsm.file_generation(fd)
+                    self.totp_gen = (ino, gen)
+            finally:
+                os.close(fd)
+        return (*ino, gen)
 
     def _registered(self) -> bool | None:
         """¿Sigue este gate en el «who» de su conjunto? (None sin conjunto o si no se puede leer.)"""
@@ -3586,7 +3628,7 @@ class Keeper:
                      # lo escrito: lo que el guardián puede quitar (nada mientras están devueltos para una bajada)
                      "totp_held": {} if self._totp_handed_back() else totp_prints(self.totp_saved),
                      "totp_kernel": bool(self.sec is not None and self.totp_inode is not None
-                                         and self.totp_inode in self.sec.files),
+                                         and self.sec.lists(*self.totp_inode)),
                      "totp_wait": self.totp_wait, "totp_wait_why": self.totp_wait_why, "secrets": self.sec_state,
                      "secrets_pinned": bool(self.sec is not None and self.sec.pinned),
                      "secrets_set": self.sec.path if self.sec is not None else None,
@@ -6709,6 +6751,36 @@ def _gate_tampered(pid: int, proc: str = "/proc", preload: str = "/etc/ld.so.pre
 _handover_lock = threading.Lock()
 
 
+def _set_orphan(path: str) -> bool:
+    """¿Un conjunto sin nadie vivo registrado que no guarda el fichero de los secretos de ahora (o no hay)? Lo que
+    deja un Arx purgado y reinstalado, o matado con todo antes de borrar su estado."""
+    from arx.modules import bpflsm
+    try:
+        wfd = bpflsm.obj_get(os.path.join(path, "who"), bpflsm.BPF_F_RDONLY)
+        try:
+            keys = bpflsm.map_items(wfd, 16, 4, bpflsm.MAX_WHO)
+        finally:
+            os.close(wfd)
+    except OSError:
+        return False
+    for k in keys:
+        tgid, _role, start = struct.unpack("<IIQ", k)
+        st = _stat(tgid)
+        if st and st[1] == start:
+            return False                 # alguien vivo lo sujeta
+    ident = _totp_ident()
+    if ident is None:
+        return True
+    try:
+        ffd = bpflsm.obj_get(os.path.join(path, "files"), bpflsm.BPF_F_RDONLY)
+        try:
+            return not bpflsm.file_listed(ffd, ident[0], ident[1])
+        finally:
+            os.close(ffd)
+    except OSError:
+        return False
+
+
 def _try_handover(st: dict) -> str | None:
     """El relevo, si se puede: None si el gate ya tiene los secretos; si no, por qué no. Lab de gatepin (lab13/14): el
     hilo de los secretos y el barrido lo pedían a la vez, y el paso de uno (que quita al gate de «who» para probar)
@@ -7176,7 +7248,7 @@ def set_not_arx(path: str, registered: bool) -> str | None:
     except OSError:
         return "files"
     try:
-        listed = bpflsm.file_key(ident[0], ident[1]) in bpflsm.map_items(ffd, 16, 4, bpflsm.MAX_SEC_FILES)
+        listed = bpflsm.file_listed(ffd, ident[0], ident[1])
     except OSError:
         return "files"
     finally:
@@ -7249,7 +7321,7 @@ def probe_outsider(path: str) -> str | None:
             try:
                 ffd = bpflsm.obj_get(os.path.join(path, "files"), bpflsm.BPF_F_RDONLY)
                 try:
-                    if bpflsm.file_key(ident[0], ident[1]) not in bpflsm.map_items(ffd, 16, 4, bpflsm.MAX_SEC_FILES):
+                    if not bpflsm.file_listed(ffd, ident[0], ident[1]):
                         why = "does not guard the secrets file"
                 finally:
                     os.close(ffd)
