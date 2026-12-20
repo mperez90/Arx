@@ -1449,6 +1449,7 @@ class Keeper:
         self.places_next = 0.0                 # cuándo se mira otra vez si sus directorios siguen en su sitio
         self.view_lost_since: float | None = None   # desde cuándo no puede escribir en su directorio de estado
         self.restart_needed = False
+        self.timer_wait = False                # el temporizador de rearranque espera a local-fs.target (_timer_back)
         self.settle: dict | None = None        # tras una cancelación tardía: cuándo se repite el «replace»
         self.watch_path = watch_path
         self.events: list[dict] = list(getattr(self, "_early_events", []))   # lo que vio _load_auth al arrancar
@@ -1953,6 +1954,7 @@ class Keeper:
             if not self.shutdown and not config.disk_resting() and now >= self.places_next:
                 self.places_next = now + PLACES_EVERY_S
                 self._places_watch()
+                self._timer_back()
             if not self.shutdown and config.rest_held() is not None:
                 self._rest_back()
             if not self.shutdown and self.settle is not None:
@@ -2022,6 +2024,16 @@ class Keeper:
         if covered:
             self._event("self_place_covered", paths=covered)
         self._watch_own_view()
+
+    def _timer_back(self) -> None:
+        """El temporizador de rearranque que no volvió con lo demás tras una cancelación (local-fs.target no podía
+        arrancar sin fallar): en cuanto puede, con «replace», como el resto."""
+        if not self.timer_wait or self.returning is not None:
+            return
+        if shutdown_pending() is not False or not local_fs_ready():
+            return
+        if unit_alive(REVIVE_TIMER_UNIT) or self._start_units([REVIVE_TIMER_UNIT], "replace"):
+            self.timer_wait = False
 
     def _watch_own_view(self) -> None:
         """El directorio de estado, en el espacio de montajes del gate, es el que systemd le montó al arrancar
@@ -2192,23 +2204,33 @@ class Keeper:
         if r is None or now < r["next"]:
             return
         pending = [u for u in r["wanted"] if not unit_alive(u)]
+        held = bool(r.get("timer_held")) and pending == [REVIVE_TIMER_UNIT]
+        if held:
+            # todo lo demás ya está; el temporizador vuelve cuando local-fs.target pueda (ver _timer_back)
+            pending = []
+            self.timer_wait = True
         if not pending:
             self.returning = None
-            self._event("self_shutdown_cancelled", started=list(r["wanted"]), units=list(r["wanted"]))
+            back = [u for u in r["wanted"] if not (held and u == REVIVE_TIMER_UNIT)]
+            self._event("self_shutdown_cancelled", started=back, units=back)
             return
         if now - r["since"] >= RETURN_MAX_S:
             self.returning = None
-            self._event("self_shutdown_return_missing", started=[u for u in r["wanted"] if u not in pending],
-                        missing=pending)
+            if r.get("timer_held") and REVIVE_TIMER_UNIT in pending:
+                pending = [u for u in pending if u != REVIVE_TIMER_UNIT]
+                self.timer_wait = True
+            self._event("self_shutdown_return_missing", started=[u for u in r["wanted"] if u not in pending
+                                                                 and u != REVIVE_TIMER_UNIT], missing=pending)
             return
         ready = [u for u in pending if _unit_state(u) != "deactivating"]
         # ningún apagado en curso, comprobado (tras una cancelación tardía el gestor puede seguir en «stopping» hasta que
         # se para shutdown.target: entonces basta con que nada pendiente vaya a terminar un apagado)
         if ready and (shutdown_cancelled() or (r.get("late") and shutdown_pending() is False)):
             mode = return_mode(self.local_mounts)
+            r["timer_held"] = mode != "replace" and REVIVE_TIMER_UNIT in r["wanted"]
             if mode != "replace":
                 # el temporizador de rearranque, no: lo que arranca por su cuenta arrastraría local-fs.target
-                ready = [u for u in ready if u != "arx-revive.timer"]
+                ready = [u for u in ready if u != REVIVE_TIMER_UNIT]
             if ready and (mode == "replace" or now - r["since"] >= MOUNT_GRACE_S):
                 self._start_units(ready, mode)
         r["next"] = now + r["delay"]
@@ -4485,6 +4507,7 @@ def shutting_down(run=None) -> bool | None:
 
 
 REVIVE_TIMER = "/etc/systemd/system/arx-revive.timer"
+REVIVE_TIMER_UNIT = "arx-revive.timer"
 
 
 def _unit_state(unit: str) -> str | None:
@@ -4529,7 +4552,7 @@ def return_units() -> list[str]:
     if dnsearly.installed(ask=False):
         out.append("arx-dnsearly.service")
     if os.path.exists(REVIVE_TIMER):
-        out.append("arx-revive.timer")
+        out.append(REVIVE_TIMER_UNIT)
     return out
 
 

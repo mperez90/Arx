@@ -862,6 +862,33 @@ class WhatSystemdStartsOnItsOwn(t._Gate):
             self.follow([], "running", self.k.returning["next"])
         self.assertIn("arx-revive.timer", self.started)
 
+    def test_with_the_rest_back_the_timer_waits_for_local_fs_and_then_comes_back(self):
+        open(os.path.join(self.d, "timer"), "w").close()
+        self.local_fs = False
+        up = {"arx.service": "active", "arx-dnsearly.service": "active"}
+        with mock.patch.object(selfprotect, "REVIVE_TIMER", os.path.join(self.d, "timer")):
+            self.begin(100.0)
+            self.follow([], "running", 101.0)
+            self.follow([], "running", 101.0 + selfprotect.MOUNT_GRACE_S)
+            self.follow([], "running", self.k.returning["next"], units=up)
+            self.assertIsNone(self.k.returning)               # lo demás ya volvió: sin esperar a RETURN_MAX_S
+            self.assertEqual(self.events("self_shutdown_return_missing"), [])
+            back = self.events("self_shutdown_cancelled")
+            self.assertEqual(len(back), 1)
+            self.assertNotIn("arx-revive.timer", back[0]["started"])
+            now = 101.0 + selfprotect.RETURN_MAX_S
+            for step in range(0, 120, 10):                    # mientras local-fs.target no pueda, nada
+                self.follow([], "running", now + step, units=up)
+            self.assertNotIn("arx-revive.timer", self.started)
+            self.local_fs = True                              # p. ej. el operador montó lo que faltaba
+            self.follow([], "running", now + 200, units=up)
+            self.assertIn("arx-revive.timer", self.started)
+            self.assertIn("replace", self.modes)
+            self.assertFalse(self.k.timer_wait)
+            n = self.started.count("arx-revive.timer")
+            self.follow([], "running", now + 300, units=up)
+            self.assertEqual(self.started.count("arx-revive.timer"), n)   # una vez
+
 
 class OnlyTheLocalMountsThatWereMounted(t._Clean):
     def test_one_unmounted_by_hand_before_the_shutdown_is_not_asked_for(self):
