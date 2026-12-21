@@ -9,7 +9,11 @@ import os
 import shutil
 
 os.environ["ARX_LANG"] = "es"
-os.environ["ARX_PIDFD"] = "0"  # que ninguna prueba de este módulo abra un pidfd de verdad sobre un pid inventado
+from unittest import mock  # noqa: E402
+# Que ninguna prueba de este módulo abra un pidfd de verdad sobre un pid inventado, solo mientras corren sus
+# pruebas (setUpModule y tearDownModule): unittest importa todos los módulos antes de correr ninguno, y lo puesto
+# aquí al importar se quedaba para las pruebas de los demás
+_ARX_ENV = mock.patch.dict(os.environ, {"ARX_PIDFD": "0"})
 
 import re
 import signal
@@ -29,7 +33,13 @@ REAL_BIRTH_OF = procsig.birth_of   # el de verdad, para la prueba que lee la tab
 SRC = os.path.join(os.path.dirname(__file__), "..", "src", "arx")
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -75,7 +85,7 @@ class World:
 
 class SiteCase(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import execwatch, response
         self.r, self.x = response, execwatch
         self.w = World()
@@ -498,7 +508,7 @@ class ExecWatchFreezes(SiteCase):
 class FallbackIsSaidOnce(unittest.TestCase):
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.r._pidfd_noted[0] = False
@@ -550,6 +560,14 @@ class NothingGoesByOsKill(unittest.TestCase):
                 text = f.read()
             self.assertIsNone(re.search(r"\bos\.kill\(", text), f"{name} señala por os.kill")
             self.assertIsNone(re.search(r"\bos\.killpg\(", text), f"{name} señala por os.killpg")
+
+
+def setUpModule():
+    _ARX_ENV.start()
+
+
+def tearDownModule():
+    _ARX_ENV.stop()
 
 
 if __name__ == "__main__":

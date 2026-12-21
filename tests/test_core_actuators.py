@@ -23,7 +23,7 @@ class SuspendActuatorTests(unittest.TestCase):
     """F5 — suspensión real de procesos (SIGSTOP) con reversión automática (SIGCONT)."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.kills = []
@@ -119,7 +119,7 @@ class NftActuatorTests(unittest.TestCase):
     """F5 — nftables como ejecutor nativo cuando no hay ufw activo (timeout nativo)."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.calls = []
@@ -198,7 +198,7 @@ class NftScanTrackTests(unittest.TestCase):
 """
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import recon, sensors
         self.s = sensors
         p = mock.patch.object(recon, "local_ips", lambda: {"127.0.0.1", "::1", "172.18.0.2"})
@@ -236,7 +236,7 @@ class NftScanTrackTests(unittest.TestCase):
 
     def test_nft_setup_creates_track_sets_and_syn_rules(self):
         """La pista se instala con la tabla: sets scan4/6 + reglas SYN por familia."""
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         calls = []
 
@@ -265,7 +265,7 @@ class BlockIpActuatorTests(unittest.TestCase):
     """F5 — bloqueo de IP (escaneo/fuerza bruta) vía nftables con timeout nativo."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.calls = []
@@ -385,7 +385,7 @@ class TarpitActuatorTests(unittest.TestCase):
     """
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.calls = []
@@ -519,7 +519,7 @@ class RevShellActuatorTests(unittest.TestCase):
     """L6 — bloqueo del canal C2 en nftables + suspensión del proceso dueño (reversibles)."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.calls, self.kills = [], []
@@ -723,7 +723,7 @@ class IdentityActuatorTests(unittest.TestCase):
     `arx unlock`, solo si sigue siendo la misma cuenta. Jamás root, sistema ni la última admin."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.calls = []
@@ -978,7 +978,7 @@ class FirewallOrderTests(unittest.TestCase):
     destruye (B21). Medido contra ufw real en lab/systemd-lab.sh."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.calls = []
@@ -1051,7 +1051,7 @@ class FirewallResetTests(unittest.TestCase):
     """Un reinicio o `systemctl restart nftables` vacían el firewall: decir "contenido" sería falso (B19)."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.calls = []
@@ -1131,7 +1131,7 @@ class NftOwnTableTests(unittest.TestCase):
 """
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.calls = []
@@ -1182,7 +1182,7 @@ class ConfinementTests(unittest.TestCase):
     """Decisión E. Los comandos exactos aquí; el efecto, medido en un kernel real (lab Lima)."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx import i18n
         from arx.modules import provenance, response
         self.r, self.p = response, provenance

@@ -79,7 +79,8 @@ PRIORITY = ("openssh-server", "openssh-client", "sudo", "login", "passwd", "libp
 _lock = threading.Lock()
 _run_lock = threading.Lock()
 _last = [0.0, None]          # (cuándo, generación)
-_mem: dict = {"sig": None, "store": None}
+_mem: dict = {"sig": None, "store": None, "sha": None}
+_vouched: dict = {"sha256": None}   # en el gate: la huella del pkgseal.json que adoptó del guardián (vouch)
 _used_debs: set = set()
 _anchor_mem: dict = {"key": None, "certs": ()}
 
@@ -102,11 +103,49 @@ def load() -> dict:
     with _lock:
         if _mem["sig"] == sig and _mem["store"] is not None:
             return _mem["store"]
+        vouched = _vouched["sha256"] is not None
+    got = _load_printed(p) if vouched else None
+    if got is not None:
+        with _lock:
+            _mem.update(sig=got[0], store=got[2], sha=got[1])
+        return got[2]
     d = config.read_json(p, {})
     d = d if isinstance(d, dict) else {}
     with _lock:
-        _mem.update(sig=sig, store=d)
+        _mem.update(sig=sig, store=d, sha=None)
     return d
+
+
+def _load_printed(p) -> tuple | None:
+    """En el gate, con una huella adoptada: el sello y su huella, de los MISMOS bytes: (firma, sha256, contenido). None si
+    no se lee como JSON (entonces, config.read_json, como siempre)."""
+    try:
+        fd = os.open(p, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        with os.fdopen(fd, "rb", closefd=False) as f:
+            raw = f.read()
+        d = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError, UnicodeDecodeError):
+        return None
+    finally:
+        os.close(fd)
+    if not isinstance(d, dict):
+        return None
+    return (st.st_ino, st.st_size, st.st_mtime_ns), hashlib.sha256(raw).hexdigest(), d
+
+
+def vouch(sha256: str | None) -> None:
+    """En el gate: la huella del pkgseal.json que el guardián anunció al escribirlo y el gate adoptó (revisión C2). El
+    último sello del registro que conoce el gate es el que leyó al arrancar (last_seal); lo que el guardián selló después
+    lo atestigua esa huella: el fichero con esos bytes vale (bound: «ok»), sin volver a leer el registro."""
+    ok = isinstance(sha256, str) and re.fullmatch(r"[0-9a-f]{64}", sha256) is not None
+    with _lock:
+        _vouched["sha256"] = sha256 if ok else None
+        _mem.update(sig=None, store=None, sha=None)
+        _bind.update(key=None)
 
 
 def root_of(store: dict) -> str:
@@ -126,7 +165,7 @@ def _save(store: dict, said: bool = False) -> bool:
         return False
     config.write_json(_path(), store)
     with _lock:
-        _mem.update(sig=None, store=None)
+        _mem.update(sig=None, store=None, sha=None)
         _bind.update(key=None)
     _announce("pkgseal")
     return True
@@ -217,6 +256,9 @@ def bound(store: dict | None = None) -> str:
     """«fresh» (nunca sellado: el primer uso vale), «ok» (la raíz es la sellada) o «tampered» (reescrito o borrado:
     nada se juzga con él y nada se vuelve a tomar al primer uso)."""
     store = load() if store is None else store
+    with _lock:
+        if store and store is _mem["store"] and _vouched["sha256"] is not None and _mem.get("sha") == _vouched["sha256"]:
+            return "ok"   # en el gate: los bytes que el guardián anunció al escribirlos (vouch)
     seal = last_seal()
     key = (store.get("root"), bool(store), json.dumps(seal, sort_keys=True))
     with _lock:
@@ -520,9 +562,11 @@ def _deferred_cap() -> float | None:
     return min(ts) + BUSY_MAX_S if ts else None
 
 
-def update_safely(record=None) -> None:
-    if not _run_lock.acquire(blocking=False):
-        return
+def update_safely(record=None, wait: float = 0.0) -> bool:
+    """Una pasada, si no va otra (`wait`: segundos que espera a que acabe la que va, y entonces hace la suya con lo de
+    ahora). Devuelve si pasó."""
+    if not (_run_lock.acquire(timeout=wait) if wait > 0 else _run_lock.acquire(blocking=False)):
+        return False
     try:
         from arx.modules import pkgdb
         _last[1] = pkgdb.generation()
@@ -535,6 +579,7 @@ def update_safely(record=None) -> None:
         pass
     finally:
         _run_lock.release()
+    return True
 
 
 def update(record=None, now: float | None = None, download: bool = True, status_path: str | None = None) -> dict:
@@ -1308,9 +1353,13 @@ def level(pkg: str) -> str | None:
 
 def origin(pkg: str) -> str | None:
     """«signed» (verificado contra la firma), «local» (ningún índice firmado sirve esa versión), «mismatch» o None
-    (sin verificar todavía, o con un sello que no es el del registro)."""
+    (sin verificar todavía, o con un sello que no es el del registro). Habla de la versión que juzgó: con otra instalada
+    (una actualización de hace segundos), None hasta la pasada siguiente."""
     rec, valid = _judged(pkg)
     if not rec or not valid:
+        return None
+    st = _status_for(pkg)
+    if st is not None and st.get("version") != rec.get("ver"):
         return None
     if (rec.get("bad") or {}).get("kind") in ("mismatch", "unverified"):
         return "mismatch" if rec["bad"]["kind"] == "mismatch" else None

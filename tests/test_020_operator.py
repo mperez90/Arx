@@ -153,6 +153,9 @@ class Decide(unittest.TestCase):
         self.assertFalse(self.d(verdict="benign", action="release", value=80)["execute"])
 
     def test_shadow_by_default_and_hourly_cap(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         dec = self.d(cfg={"ai": {}})
         self.assertTrue(dec["shadow"] and dec["would_execute"] and not dec["execute"])
         tmp = tempfile.mkdtemp()
