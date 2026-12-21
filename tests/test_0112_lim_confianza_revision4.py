@@ -198,9 +198,11 @@ class M1_TheSealedObjectNeedsArxsAuthValue(Base):
         with open(own, "w") as f:
             f.write("#!/bin/sh\n")
         with mock.patch.object(tpmusers, "EXES", (("tpm2-abrmd", (own,)),)):
-            with mock.patch.object(tpmusers, "signed_intact", lambda p: False):
+            with mock.patch.object(tpmusers, "verdict", lambda p: False):
                 self.assertEqual(tpmusers.allowed_exes(), {})          # un binario puesto a mano en la ruta: no
-            with mock.patch.object(tpmusers, "signed_intact", lambda p: True):
+            with mock.patch.object(tpmusers, "verdict", lambda p: None):
+                self.assertEqual(tpmusers.allowed_exes(), {})          # sin veredicto todavía: tampoco
+            with mock.patch.object(tpmusers, "verdict", lambda p: True):
                 self.assertEqual(list(tpmusers.allowed_exes().values()), ["tpm2-abrmd"])
         from arx.modules import provenance
         with mock.patch.object(provenance, "available", lambda: True), \

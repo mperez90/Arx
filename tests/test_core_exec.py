@@ -22,7 +22,7 @@ class ExecFanWatchTests(unittest.TestCase):
     """B59: fanotify retiene el exec solo hasta capturar su identidad; siempre lo deja continuar."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import execfanwatch
         self.x = execfanwatch
         self.old_state = dict(self.x._state)
@@ -287,7 +287,7 @@ class ExecWatchTests(unittest.TestCase):
     """F18.2 (DEC#8): lo que lanzan los servicios, al instante; el patrón de xz en sshd, desde el día 1."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx import i18n
         from arx.modules import execwatch, profile, response
         self.x, self.p, self.r = execwatch, profile, response
@@ -1485,7 +1485,7 @@ class DnsWatchTests(unittest.TestCase):
     """F18.3: qué dominios consulta cada servicio; uno nuevo se avisa, uno con pinta de generado, más."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx import i18n
         from arx.modules import dnswatch, profile
         self.d, self.p = dnswatch, profile
@@ -1561,7 +1561,7 @@ class InjectedLibraryAndSensitiveFileTests(unittest.TestCase):
     NOW = datetime(2026, 11, 6, tzinfo=timezone.utc)
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx import i18n
         from arx.modules import filewatch, profile, provenance, response
         self.p, self.f, self.prov, self.r = profile, filewatch, provenance, response
@@ -1806,7 +1806,7 @@ class BehaviorWatchTests(unittest.TestCase):
             "\t\t\t     5092 . udp . 10.1.2.3 . 53 timeout 1d expires 2h }\n\t}\n}\n")
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx import i18n
         from arx.modules import profile, response
         self.p, self.r = profile, response

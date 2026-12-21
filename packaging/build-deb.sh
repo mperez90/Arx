@@ -68,7 +68,10 @@ chmod 0755 "$PKG/usr/bin/arx"
 install -m 0755 "$ROOT/packaging/dpkg-guard" "$PKG/usr/lib/arx/dpkg-guard"
 mkdir -p "$PKG/etc/dpkg/dpkg.cfg.d"
 printf '%s\n' "# Arx: no instalar un Arx anterior sin el permiso de una cuenta (arx authorize-upgrade)" \
-  "pre-invoke=test ! -x /usr/lib/arx/dpkg-guard || /usr/lib/arx/dpkg-guard" > "$PKG/etc/dpkg/dpkg.cfg.d/arx"
+  "pre-invoke=test ! -x /usr/lib/arx/dpkg-guard || /usr/lib/arx/dpkg-guard" \
+  "# Arx: al terminar, el gate ya tiene los usuarios del TPM de ahora (una actualización de systemd)" \
+  "post-invoke=test ! -x /usr/bin/arx || ! { test -e /dev/tpmrm0 || test -e /dev/tpm0; } || timeout -k 5 130 /usr/bin/arx protect tpm-sync || true" \
+  > "$PKG/etc/dpkg/dpkg.cfg.d/arx"
 chmod 0644 "$PKG/etc/dpkg/dpkg.cfg.d/arx"
 
 # lo que ocupa en KiB, sin depender del sistema de ficheros de quien construye (du cuenta bloques: 05-A7)

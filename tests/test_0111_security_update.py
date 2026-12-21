@@ -35,7 +35,13 @@ IP = "203.0.113.7"
 T0 = 1_800_000_000.0   # un instante cualquiera, en el minuto 0 de una hora
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -49,7 +55,7 @@ def _isolate():
 # ── B104 ──────────────────────────────────────────────────────────────────────
 class NativeTimeoutTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
 
     def test_the_kernel_runs_one_minute_behind_arx(self):
         self.assertEqual(response._native_timeout(60), " timeout 61m")
@@ -75,7 +81,7 @@ class KernelCheckTests(unittest.TestCase):
     """`restore_kernel_blocks` con la caducidad nativa a la vista."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         self.calls, self.present, self.create_table = [], False, False
         test = self
 
@@ -166,7 +172,7 @@ class SlowBruteForceTests(unittest.TestCase):
     inexistentes; el bloqueo dura más que su cadencia; desde una dirección por la que alguien entra, solo aviso."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         self.lines = []
         for p in (mock.patch.object(sensors, "_journal_sshd_lines", lambda: self._take()),
                   mock.patch.object(sensors, "_tail_new", lambda path, key: ([], False)),
@@ -434,7 +440,7 @@ class SlowBruteForceTests(unittest.TestCase):
 
 class SlowResponseTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         self.now = datetime.now(timezone.utc)
 
     def _finding(self, **target):
@@ -513,7 +519,7 @@ def _http(code: int, body: str = "") -> urllib.error.HTTPError:
 
 class HealthTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.ai import health
         self.h = health
         self.cfg = {"providers": {"kimi": "kimi-k3.1-pro"}, "fallback_order": ["kimi"]}

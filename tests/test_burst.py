@@ -26,7 +26,13 @@ T0 = 1_000_000.0
 _LINE = "nobody ALL=(ALL) NOPASSWD:ALL\n"
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
@@ -47,7 +53,7 @@ class Clocked(unittest.TestCase):
     """El reloj de las ráfagas, en la mano de la prueba."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import burst
         self.burst = burst
         burst.reset()
@@ -317,7 +323,7 @@ class Persistence(Clocked):
 
     def test_a_state_directory_per_registry(self):
         self.co(0, state(self.P, "a"))
-        _isolate()                                                         # otro directorio de estado: otro registro
+        _isolate(self)                                                         # otro directorio de estado: otro registro
         (f,) = self.co(4, state(self.P, "b"))
         self.assertEqual(f["fp_key"], f"integrity|{self.P}|b")
 
@@ -647,7 +653,7 @@ class GuardLoop(Clocked):
 class EvidenceAndText(unittest.TestCase):
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import explain
         self.e = explain
 
@@ -726,7 +732,7 @@ class EvidenceAndText(unittest.TestCase):
 class PendingFollowsTheIncident(unittest.TestCase):
 
     def test_the_pending_action_shows_the_latest_state(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         first = state("/etc/sudoers.d/x", "a", "high", "n")
         response.handle(first, enforce=False, cfg={})

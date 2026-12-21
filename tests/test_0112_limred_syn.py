@@ -15,6 +15,7 @@ sys.path.insert(0, os.path.join(HERE, "..", "src"))
 from arx import config  # noqa: E402
 from arx.export import sinks  # noqa: E402
 from arx.modules import forensics, intel, netreport, response  # noqa: E402
+from unittest import mock  # noqa: E402
 
 VICTIM = "203.0.114.7"   # pública a efectos de ipaddress (no es de documentación)
 
@@ -29,6 +30,9 @@ def _vaccine_syn():
 
 class SynOnlyStaysHome(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self._env = {k: os.environ.get(k) for k in ("ARX_STATE_DIR", "ARX_CONFIG_DIR")}

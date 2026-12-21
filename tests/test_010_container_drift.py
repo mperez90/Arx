@@ -407,6 +407,9 @@ class EvidenceCopy(unittest.TestCase):
     de un contenedor es la de DENTRO: devolverla crearía el binario hostil en el host."""
 
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
@@ -545,6 +548,9 @@ class GuardImages(unittest.TestCase):
 
 class BaselineSets(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")

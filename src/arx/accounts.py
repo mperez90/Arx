@@ -1396,7 +1396,7 @@ _GATE: dict = {"seen": False, "grant": None, "account": None}
 def _ask_gate(req: dict, timeout: float = 20.0) -> dict | None:
     try:
         from arx.modules import selfprotect
-        return selfprotect.ask_gate(req, timeout=timeout)
+        return selfprotect.ask_relaying(req, timeout=timeout)   # sin gate, el relevo de una actualización
     except Exception:  # noqa: BLE001 - sin gate (otro sistema, una prueba) se comprueba aquí, como siempre
         return None
 

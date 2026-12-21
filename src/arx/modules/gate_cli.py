@@ -55,6 +55,10 @@ def register(sub) -> None:
     pl = s.add_parser("log", help=tr("what it decided last"))
     pl.add_argument("--n", type=int, default=30)
     s.add_parser("run", help=tr("the service (systemd runs it)"))
+    pr = s.add_parser("relay", help=tr("keeps the gate's protection during a package update (the guardian runs it)"))
+    pr.add_argument("--set", dest="relay_set", action="append", required=True)
+    pr.add_argument("--pyz-digest", dest="relay_digest", default=None)
+    pr.add_argument("--probe-pids", dest="relay_probes", default="")
 
 
 def _word(cfg: dict, perm: str = "configure", action: str = "gate") -> bool:
@@ -121,6 +125,10 @@ def run(args: argparse.Namespace) -> int:
     cmd = getattr(args, "gate_cmd", None) or "status"
     if cmd == "run":
         return gate.run_service()
+    if cmd == "relay":
+        from arx.modules import gaterelay
+        return gaterelay.run(args.relay_set, args.relay_digest,
+                             [int(x) for x in str(args.relay_probes or "").split(",") if x.strip().isdigit()][:32])
     cfg = config.load_config() or {}
     s = gate.settings(cfg)
     if cmd == "on":
@@ -285,6 +293,14 @@ def run(args: argparse.Namespace) -> int:
         print(tr("  backend        bpf-lsm (experimental): {v}", v=tr("in the kernel, {n} cgroups (services and accounts), {d} denied",
                                                                        n=b.get("protected", 0), d=b.get("denied", 0))
                  if b.get("kernel") else tr("not active: {why}", why=printable(b.get("why") or "—"))))
+        if b.get("kernel"):   # 0.1.2 (gatepin): fijado en el conjunto de la autoprotección, o por qué no; el latido
+            if b.get("pinned"):
+                print(tr("  pinned         in the self-protection set: the kernel keeps the protection while the gate "
+                         "comes back"))
+            elif b.get("pin_why"):
+                print(tr("  pinned         no: {why}", why=printable(b["pin_why"])))
+            if b.get("beat_why"):
+                print(tr("  heartbeat      not written: {why}", why=printable(b["beat_why"])))
     c = st.get("counts") or {}
     print(tr("  decided        {d} · denied {x} · would deny {w}", d=c.get("decided", 0), x=c.get("denied", 0),
              w=c.get("would_deny", 0)))

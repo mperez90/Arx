@@ -17,7 +17,7 @@ import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 class BaselineTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import baseline
         self.baseline = baseline
 
@@ -75,7 +75,7 @@ class BaselineTests(unittest.TestCase):
 
 class SensorCursorTests(unittest.TestCase):
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import sensors
         self.s = sensors
 
@@ -137,7 +137,7 @@ class PortScanTests(unittest.TestCase):
     LISTEN = set(range(9001, 9013)) | {22}
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import recon, sensors
         self.s = sensors
         p = mock.patch.object(recon, "local_ips", lambda: {"127.0.0.1", "::1", "10.0.0.5"})
@@ -271,7 +271,7 @@ class AuditLogTailTests(unittest.TestCase):
     NOW = 1794571200.0
 
     def setUp(self):
-        d = _isolate()
+        d = _isolate(self)
         from arx.modules import sensors
         self.s = sensors
         self.log = os.path.join(d, "audit.log")
@@ -404,7 +404,7 @@ class AuditLogTailTests(unittest.TestCase):
 
 class LogVanishedTests(unittest.TestCase):
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import sensors
         self.s = sensors
         self.log = os.path.join(self.d, "auth.log")
@@ -428,7 +428,7 @@ class WhoCacheTests(unittest.TestCase):
     """`arx profile`: `who` era el programa más lanzado (2 por minuto). Se reutiliza mientras las sesiones no cambien."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import baseline
         self.b = baseline
         self.utmp = os.path.join(self.d, "utmp")

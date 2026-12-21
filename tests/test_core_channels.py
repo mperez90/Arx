@@ -19,7 +19,7 @@ from _core_fixture import _isolate, _vaccine_tool, pathlib_path, setUpModule, te
 
 class NotifyTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx import config, notify
         self.config, self.notify = config, notify
         config.save_secrets({"telegram_bot_token": "123456:BOTSECRETxyz", "openai": "sk-SECRET1234567890"})
@@ -153,7 +153,7 @@ class VaccineChannelTests(unittest.TestCase):
     SECRET = bytes(range(32))
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import response, sandbox, vaccines
         self.v, self.r, self.sb = vaccines, response, sandbox
         self.tool = _vaccine_tool()
@@ -473,7 +473,7 @@ class TelegramTests(unittest.TestCase):
     CHAT = 4242
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx import config, totp
         from arx.modules import response, telegram
         self.c, self.tp, self.r, self.t = config, totp, response, telegram
@@ -651,7 +651,7 @@ class TelemetryTests(unittest.TestCase):
     """Programa de mejora: nada sale sin un «sí»; lo que sale no identifica al host."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx import config, telemetry
         self.t, self.config = telemetry, config
         for k in ("ARX_TELEMETRY", "DO_NOT_TRACK"):
@@ -821,7 +821,7 @@ class TelemetryTests(unittest.TestCase):
         self.assertEqual(self.t.consent(), "yes")
         with tty, mock.patch("builtins.input", side_effect=AssertionError("asked twice")):
             self.t.ask()
-        _isolate()
+        _isolate(self)
         with tty, mock.patch("builtins.input", return_value=""):
             self.t.ask()
         self.assertEqual(self.t.consent(), "no")
@@ -829,7 +829,7 @@ class TelemetryTests(unittest.TestCase):
     def test_setup_asks_and_defaults_to_no(self):
         from arx.modules import setup
         for answer, expected in ((None, "no"), ("s", "yes")):
-            _isolate()
+            _isolate(self)
 
             def ask(p, d=None, key=None, a=answer):
                 return a if a and ("¿Te unes?" in p or "Join?" in p) else (d or "")
@@ -866,7 +866,7 @@ class TelemetryCollectorTests(unittest.TestCase):
         spec.loader.exec_module(self.c)
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
-        _isolate()
+        _isolate(self)
         from arx import config, telemetry
         self.t = telemetry
         with mock.patch("sys.stdout", new=io.StringIO()):

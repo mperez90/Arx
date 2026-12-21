@@ -77,8 +77,12 @@ class _Accounts(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
-        os.environ["ARX_CONFIG_DIR"] = os.path.join(self.tmp, "c")
+        # el entorno vuelve a como estaba al acabar (si no, la prueba siguiente de otro fichero hereda un directorio
+        # que ya se borró)
+        env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(self.tmp, "s"),
+                                           "ARX_CONFIG_DIR": os.path.join(self.tmp, "c")})
+        env.start()
+        self.addCleanup(env.stop)
         os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)
         os.makedirs(os.environ["ARX_CONFIG_DIR"], exist_ok=True)
         prev = accounts.SCRYPT_N
@@ -110,8 +114,12 @@ class _Gate(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
-        os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")
-        os.environ["ARX_CONFIG_DIR"] = os.path.join(self.tmp, "c")
+        # el entorno vuelve a como estaba al acabar (si no, la prueba siguiente de otro fichero hereda un directorio
+        # que ya se borró)
+        env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(self.tmp, "s"),
+                                           "ARX_CONFIG_DIR": os.path.join(self.tmp, "c")})
+        env.start()
+        self.addCleanup(env.stop)
         os.makedirs(os.environ["ARX_STATE_DIR"], exist_ok=True)
         os.makedirs(os.environ["ARX_CONFIG_DIR"], exist_ok=True)
         self.addCleanup(setattr, accounts, "SCRYPT_N", accounts.SCRYPT_N)
