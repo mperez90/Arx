@@ -3816,20 +3816,20 @@ class Keeper:
         lock = self.__dict__.setdefault("_hold_lock", threading.Lock())
         with lock:
             self._holds = getattr(self, "_holds", 0) + 1
-            if self._holds == 1 and self.mg is not None:
+            if self._holds == 1 and getattr(self, "mg", None) is not None:
                 with contextlib.suppress(OSError):
                     self.mg.hold()
         try:
             yield
         finally:
             with lock:
-                if self.mg is not None:
+                if getattr(self, "mg", None) is not None:
                     try:
                         self.mg.protect_ids(self._arx_fds())
                     except Exception as _err:  # noqa: BLE001
                         vitals.swallowed("selfprotect.Keeper.creating", _err)
                 self._holds -= 1
-                if self._holds == 0 and self.mg is not None:
+                if self._holds == 0 and getattr(self, "mg", None) is not None:
                     with contextlib.suppress(OSError):
                         self.mg.release()
                     try:
