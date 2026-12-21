@@ -2816,6 +2816,7 @@ class Keeper:
         now = time.time()
         if now - getattr(self, "_tpm_exes_at", 0.0) < TPM_EXES_EVERY_S:
             return
+        self._restore_origins()
         self._tpm_exes_at = now
         exes = tpmusers.allowed_exes()
         self.sg.allow_tpm_exes(exes)
@@ -2826,6 +2827,23 @@ class Keeper:
         if held:
             with self.lock:
                 self.events.append({"at": now, "action": "self_tpm_held", "holders": held[:8]})
+
+    def _restore_origins(self) -> None:
+        """gatepin: antes de que el guardián diga nada en este arranque, lo que dijo al anterior (provenance.tell_origins,
+        guardado en el estado del gate) si el estado se pudo comprobar y la base de paquetes es la misma."""
+        from arx.modules import pkgdb, provenance
+        rec = (getattr(self, "auth", None) or {}).get("tpm_origins") if isinstance(getattr(self, "auth", None),
+                                                                                   dict) else None
+        if provenance._told.get("at") is not None or not isinstance(rec, dict) or \
+                getattr(self, "auth_seal", None) in ("forged", "rolled_back", "key_lost", "unavailable"):
+            return
+        try:
+            if rec.get("gen") is None or rec.get("gen") != pkgdb.generation():
+                return
+        except Exception:  # noqa: BLE001
+            return
+        if isinstance(rec.get("pkgs"), dict):
+            provenance.tell_origins(rec["pkgs"])
 
     def _sync_binds(self) -> None:
         """Quién hizo bind a cada puerto (solo apunta, nunca niega): lo pregunta el guardián cuando un oyente nuevo se
@@ -3174,10 +3192,16 @@ class Keeper:
         diría `apt-cache policy`, provenance.tell_origins)."""
         if isinstance(tpm_origins, dict):
             from arx.modules import provenance
-            before = dict(provenance._told.get("pkgs") or {})
+            before = (dict(provenance._told.get("pkgs") or {}), provenance._told.get("gen"))
             provenance.tell_origins(tpm_origins)
-            if provenance._told["pkgs"] != before:
+            if (provenance._told["pkgs"], provenance._told.get("gen")) != before:
                 self._tpm_exes_at = 0.0       # los ejecutables del TPM, otra vez en la vuelta siguiente
+                if isinstance(getattr(self, "auth", None), dict) and provenance._told.get("gen") is not None:
+                    # para el arranque siguiente, antes del primer barrido del guardián (en el estado del gate, que
+                    # con TPM va sellado): vale si la base de paquetes sigue siendo la misma
+                    self.auth["tpm_origins"] = {"gen": provenance._told["gen"], "pkgs": dict(provenance._told["pkgs"])}
+                    with contextlib.suppress(Exception):
+                        self._persist_auth()
         if isinstance(zfs, list):
             devs = sorted({d for d in zfs[:256] if _zfs_dev_ok(d)})
             self.zfs_at = time.monotonic()   # caduca como lo de quién administra (kguard.TOLD_TTL_S sin noticias)

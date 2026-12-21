@@ -347,10 +347,11 @@ def _trusted_yes_urls() -> list[str]:
 
 # 0.1.2 (gatepin): arx-gate no lanza procesos (pkgdb.NO_PROCESSES). Lo que diría `apt-cache policy` de los paquetes que
 # le importan (los dueños de los ejecutables que pasan por el TPM, tpmusers) lo pregunta el guardián y se lo manda por el
-# socket (kcover_state); en el gate vale eso mientras sea reciente
-TOLD_TTL_S = 240.0
+# socket (kcover_state). Habla de la versión instalada: en el gate vale mientras la base de paquetes sea la misma que
+# cuando llegó (pkgdb.generation; sin ella, TOLD_TTL_S), entre barridos del guardián de cualquier duración
+TOLD_TTL_S = 3600.0
 TOLD_MAX = 64
-_told: dict = {"at": None, "pkgs": {}}
+_told: dict = {"at": None, "gen": None, "pkgs": {}}
 
 
 def tell_origins(pkgs: dict) -> None:
@@ -358,11 +359,24 @@ def tell_origins(pkgs: dict) -> None:
     _told["pkgs"] = {str(k): bool(v) for k, v in list((pkgs or {}).items())[:TOLD_MAX]
                      if isinstance(k, str) and isinstance(v, bool)}
     _told["at"] = time.monotonic()
+    try:
+        _told["gen"] = pkgdb.generation()
+    except Exception:  # noqa: BLE001 - sin generación, vale el plazo
+        _told["gen"] = None
 
 
 def _told_origin(pkg: str) -> tuple[bool, str] | None:
     at = _told["at"]
-    if at is None or not 0 <= time.monotonic() - at <= TOLD_TTL_S or pkg not in _told["pkgs"]:
+    if at is None or pkg not in _told["pkgs"]:
+        return None
+    if _told.get("gen") is not None:
+        try:
+            same = pkgdb.generation() == _told["gen"]
+        except Exception:  # noqa: BLE001
+            same = False
+        if not same:
+            return None              # dpkg cambió desde que lo dijo: hasta que lo vuelva a decir, no se sabe
+    elif not 0 <= time.monotonic() - at <= TOLD_TTL_S:
         return None
     if _told["pkgs"][pkg]:
         return True, tr("served by a signed repository (as Arx's guardian found)")

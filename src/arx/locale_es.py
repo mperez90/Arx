@@ -10229,4 +10229,6 @@ ES = {
         "  guarda núcleo   el conjunto que guarda los secretos de los códigos sigue con programas de un gate anterior ({why}); el gate lo vuelve a intentar solo",
     "  kernel guard   {state}":
         "  guarda núcleo   {state}",
+    "look at  journalctl -u arx-gate":
+        "mira  journalctl -u arx-gate",
 }

@@ -83,7 +83,7 @@ class TheGateNeverRunsAptCache(unittest.TestCase):
         for p in (mock.patch.object(pkgdb, "NO_PROCESSES", True), mock.patch.object(pkgdb, "backend", lambda: "dpkg"),
                   mock.patch.object(provenance.runcmd, "run",
                                     lambda *a, **k: self.fail("the gate never runs processes")),
-                  mock.patch.dict(provenance._told, {"at": None, "pkgs": {}})):
+                  mock.patch.dict(provenance._told, {"at": None, "gen": None, "pkgs": {}})):
             p.start()
             self.addCleanup(p.stop)
         from arx.modules import pkgseal
@@ -98,13 +98,25 @@ class TheGateNeverRunsAptCache(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("guardián", why)
 
-    def test_what_the_guardian_said_counts_while_fresh(self):
-        provenance.tell_origins({"systemd": True, "tpm2-abrmd": False})
-        self.assertTrue(provenance.signed_origin("systemd", installed_only=True)[0])
-        self.assertTrue(provenance.signed_origin("systemd:arm64", installed_only=True)[0])
-        self.assertFalse(provenance.signed_origin("tpm2-abrmd", installed_only=True)[0])
-        provenance._told["at"] -= provenance.TOLD_TTL_S + 1
-        self.assertFalse(provenance.signed_origin("systemd", installed_only=True)[0], "caduca")
+    def test_what_the_guardian_said_counts_while_the_packages_are_the_same(self):
+        gen = ["g1"]
+        with mock.patch.object(pkgdb, "generation", lambda: gen[0]):
+            provenance.tell_origins({"systemd": True, "tpm2-abrmd": False})
+            self.assertTrue(provenance.signed_origin("systemd", installed_only=True)[0])
+            self.assertTrue(provenance.signed_origin("systemd:arm64", installed_only=True)[0])
+            self.assertFalse(provenance.signed_origin("tpm2-abrmd", installed_only=True)[0])
+            provenance._told["at"] -= provenance.TOLD_TTL_S + 1
+            self.assertTrue(provenance.signed_origin("systemd", installed_only=True)[0],
+                            "entre dos barridos lentos del guardián no se pierde")
+            gen[0] = "g2"
+            self.assertFalse(provenance.signed_origin("systemd", installed_only=True)[0], "dpkg cambió: no se sabe")
+
+    def test_without_a_generation_it_expires(self):
+        with mock.patch.object(pkgdb, "generation", lambda: None):
+            provenance.tell_origins({"systemd": True})
+            self.assertTrue(provenance.signed_origin("systemd", installed_only=True)[0])
+            provenance._told["at"] -= provenance.TOLD_TTL_S + 1
+            self.assertFalse(provenance.signed_origin("systemd", installed_only=True)[0])
 
     def test_not_known_is_not_cached(self):
         self.assertFalse(provenance.signed_origin("systemd", installed_only=True)[0])
@@ -141,13 +153,36 @@ class TheGuardianTellsTheGate(unittest.TestCase):
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         k._tpm_exes_at = 12345.0
         k._session_maps = lambda: None
-        with mock.patch.dict(provenance._told, {"at": None, "pkgs": {}}):
+        with mock.patch.dict(provenance._told, {"at": None, "gen": None, "pkgs": {}}):
             k.set_kernel_state([], [], tpm_origins={"systemd": True, 7: "no"})
             self.assertEqual(provenance._told["pkgs"], {"systemd": True})
             self.assertEqual(k._tpm_exes_at, 0.0, "la lista del TPM, otra vez en la vuelta siguiente")
             k._tpm_exes_at = 5.0
             k.set_kernel_state([], [], tpm_origins={"systemd": True})
             self.assertEqual(k._tpm_exes_at, 5.0, "lo mismo: no hace falta")
+
+    def test_the_next_gate_starts_with_what_was_said_if_dpkg_is_the_same(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k._session_maps = lambda: None
+        k.auth, persisted = {}, []
+        k._persist_auth = lambda now=False: persisted.append(1) or True
+        with mock.patch.dict(provenance._told, {"at": None, "gen": None, "pkgs": {}}), \
+                mock.patch.object(pkgdb, "generation", lambda: "g1"):
+            k.set_kernel_state([], [], tpm_origins={"systemd": True})
+            self.assertEqual(k.auth["tpm_origins"], {"gen": "g1", "pkgs": {"systemd": True}})
+            self.assertEqual(persisted, [1])
+        k2 = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k2.auth, k2.auth_seal = dict(k.auth), "ok"
+        for gen, want in (("g1", {"systemd": True}), ("g2", {})):
+            with mock.patch.dict(provenance._told, {"at": None, "gen": None, "pkgs": {}}), \
+                    mock.patch.object(pkgdb, "generation", lambda gen=gen: gen):
+                k2._restore_origins()
+                self.assertEqual(provenance._told["pkgs"], want, gen)
+        k2.auth_seal = "forged"
+        with mock.patch.dict(provenance._told, {"at": None, "gen": None, "pkgs": {}}), \
+                mock.patch.object(pkgdb, "generation", lambda: "g1"):
+            k2._restore_origins()
+            self.assertEqual(provenance._told["pkgs"], {}, "un estado que no se pudo comprobar no vale")
 
     def test_the_dispatch_passes_it(self):
         import inspect
