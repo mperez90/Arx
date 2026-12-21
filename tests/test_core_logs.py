@@ -18,7 +18,7 @@ class AuthLogTests(unittest.TestCase):
     """Fuerza bruta SSH desde auth.log con cursor incremental + anti-forense."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import sensors
         self.s = sensors
         self.log = os.path.join(self.d, "auth.log")
@@ -70,7 +70,7 @@ class ReverseShellSensorTests(unittest.TestCase):
     """L6 — un shell/nc con socket saliente establecido = reverse shell."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import execwatch, recon, sensors
         self.s = sensors
         p = mock.patch.object(recon, "local_ips",
@@ -156,7 +156,7 @@ class DeniedSensitiveOpenTests(unittest.TestCase):
     ]
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import sensors
         self.s = sensors
 
@@ -200,7 +200,7 @@ class Uid0AccountTests(unittest.TestCase):
     """Una cuenta uid 0 distinta de root: alerta crítica propia, y la decisión es del humano."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import baseline, response, sensors
         self.b, self.r, self.s = baseline, response, sensors
 
@@ -275,7 +275,7 @@ class LoginSensorTests(unittest.TestCase):
     """`who` solo ve sesiones con terminal: un `ssh -T` o un `scp` no aparecen en él."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import baseline, guard, sensors
         self.b, self.g, self.s = baseline, guard, sensors
         self.log = os.path.join(self.d, "auth.log")
@@ -415,7 +415,7 @@ class JournalSourceTests(unittest.TestCase):
     """journald no se puede falsificar con `logger` y existe donde no hay auth.log."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import sensors
         self.s = sensors
         self.answers = []

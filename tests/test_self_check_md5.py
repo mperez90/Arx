@@ -24,7 +24,13 @@ FILES = {"usr/lib/arx/arx.pyz": b"PK\x03\x04 el zipapp", "usr/bin/arx": b"#!/bin
          "usr/share/man/man1/arx.1.gz": b"\x1f\x8b man"}
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -39,7 +45,7 @@ class _R:
 
 class Package(unittest.TestCase):
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import maintenance, provenance, service
         self.s, self.v, self.m = service, provenance, maintenance
         self.root = os.path.join(self.d, "root")

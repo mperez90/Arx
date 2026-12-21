@@ -51,6 +51,9 @@ class _Console(unittest.TestCase):
     behind_tls = False
 
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         self.d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.d, True)
         os.environ["ARX_STATE_DIR"] = str(self.d / "s")

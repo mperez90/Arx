@@ -522,6 +522,10 @@ class RpmAuditOps(unittest.TestCase):
     """W9: dnf5 (Fedora 41+) no escribe dnf.rpm.log. Las transacciones salen del plugin de auditoría de rpm."""
 
     def setUp(self):
+        from unittest import mock
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         import tempfile
         from unittest import mock
         from arx.modules import pkgdb, pkgtx

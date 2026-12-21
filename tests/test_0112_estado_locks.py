@@ -421,6 +421,10 @@ class Structural(unittest.TestCase):
 
     def test_the_save_functions_take_the_lock_themselves(self):
         """Por si alguien llama a una de ellas desde fuera: la escritura en sí, siempre serializada."""
+        from unittest import mock
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         seen = []
         real = config.locked
 

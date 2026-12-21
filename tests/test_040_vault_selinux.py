@@ -23,7 +23,13 @@ from arx.modules import safepath, selinux  # noqa: E402
 SHADOW_T = "system_u:object_r:shadow_t:s0"
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -129,7 +135,7 @@ class ReplaceFile(unittest.TestCase):
 
 class VaultRestore(unittest.TestCase):
     def setUp(self):
-        self.tmp = _isolate()
+        self.tmp = _isolate(self)
         self.addCleanup(shutil.rmtree, self.tmp, True)
         from arx.modules import response
         self.r = response

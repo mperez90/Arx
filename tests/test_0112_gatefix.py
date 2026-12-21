@@ -24,8 +24,10 @@ from unittest import mock
 os.environ["ARX_LANG"] = "es"
 _TMP = tempfile.mkdtemp(prefix="arx-gatefix-")
 __import__("atexit").register(__import__("shutil").rmtree, _TMP, True)
-os.environ["ARX_STATE_DIR"] = os.path.join(_TMP, "state")
-os.environ["ARX_CONFIG_DIR"] = os.path.join(_TMP, "cfg")
+# El estado y la configuración de este módulo, solo mientras corren sus pruebas (setUpModule y tearDownModule): unittest importa todos
+# los módulos antes de correr ninguno, y lo puesto aquí al importar se quedaba para las pruebas de los demás
+_ARX_ENV = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(_TMP, "state"),
+                                        "ARX_CONFIG_DIR": os.path.join(_TMP, "cfg")})
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import admins, gate, kcover, kguard, selfprotect  # noqa: E402
@@ -591,6 +593,14 @@ class GuardToGate(unittest.TestCase):
         self._ask(k, req, peer=77)
         self.assertEqual(len(told), 1)
         self.assertEqual(len(told[0][0]), 2000)
+
+
+def setUpModule():
+    _ARX_ENV.start()
+
+
+def tearDownModule():
+    _ARX_ENV.stop()
 
 
 if __name__ == "__main__":

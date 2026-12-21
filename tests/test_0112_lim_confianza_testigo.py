@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import config, ed25519  # noqa: E402
 from arx.modules import logchain, response  # noqa: E402
+from unittest import mock  # noqa: E402
 
 T0 = 1_780_000_000.0
 H = logchain.EPOCH_S
@@ -25,6 +26,9 @@ H = logchain.EPOCH_S
 
 class PublicSeal(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")

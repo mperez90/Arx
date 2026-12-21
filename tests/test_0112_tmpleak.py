@@ -69,6 +69,9 @@ class ARemovedTreeStaysRemoved(_Env):
         self.assertTrue(first.is_dir())
 
     def test_a_new_place_is_still_made_with_its_parents(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         os.environ["ARX_STATE_DIR"] = os.path.join(self.d, "a", "b", "state")
         self.assertTrue(config.state_dir().is_dir())
 

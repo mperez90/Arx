@@ -21,7 +21,7 @@ class MaintenanceIsolationTests(unittest.TestCase):
     """Los auxiliares pesados nacen fuera del memcg de Arx; sin aislamiento no se ejecutan dentro."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import maintenance
         self.m = maintenance
 
@@ -358,7 +358,7 @@ class NoAnswerIsNeverAVerdictTests(unittest.TestCase):
     ni «no fiable», ni quedarse en caché; el hallazgo se aplaza y, si sigue sin respuesta, se decide como antes."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import guard, maintenance, profile, provenance, trust
         self.g, self.m, self.p, self.v, self.t = guard, maintenance, profile, provenance, trust
         self.v.clear_cache()
@@ -462,7 +462,7 @@ class PackagingTests(unittest.TestCase):
     def test_packaged_cli_propagates_the_exit_code(self):
         """Antes, zipapp -m arx.cli:main ignoraba el retorno: `arx` siempre salía con 0."""
         import subprocess
-        d = _isolate()
+        d = _isolate(self)
         root = os.path.join(os.path.dirname(__file__), "..")
         pyz = os.path.join(d, "arx.pyz")
         subprocess.run([sys.executable, "-m", "zipapp", os.path.join(root, "src"),
