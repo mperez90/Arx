@@ -347,35 +347,61 @@ def _trusted_yes_urls() -> list[str]:
 
 # 0.1.2 (gatepin): arx-gate no lanza procesos (pkgdb.NO_PROCESSES). Lo que diría `apt-cache policy` de los paquetes que
 # le importan (los dueños de los ejecutables que pasan por el TPM, tpmusers) lo pregunta el guardián y se lo manda por el
-# socket (kcover_state). Habla de la versión instalada: en el gate vale mientras la base de paquetes sea la misma que
-# cuando llegó (pkgdb.generation; sin ella, TOLD_TTL_S), entre barridos del guardián de cualquier duración
+# socket (kcover_state). Habla de la versión instalada: en el gate vale mientras la lista de dpkg de ese paquete sea la
+# misma que cuando llegó (dpkg la reescribe al instalar otra versión: _pkg_mark); sin ella, TOLD_TTL_S
 TOLD_TTL_S = 3600.0
 TOLD_MAX = 64
-_told: dict = {"at": None, "gen": None, "pkgs": {}}
+_told: dict = {"at": None, "pkgs": {}, "marks": {}}
 
 
-def tell_origins(pkgs: dict) -> None:
-    """En el gate: lo que dijo el guardián, {paquete: ¿la versión instalada la sirve un repositorio firmado?}."""
-    _told["pkgs"] = {str(k): bool(v) for k, v in list((pkgs or {}).items())[:TOLD_MAX]
-                     if isinstance(k, str) and isinstance(v, bool)}
+def _pkg_mark(pkg: str) -> list | None:
+    """Lo instalado de ese paquete, sin procesos: el fichero de su lista de dpkg ([nombre, inodo, mtime en ns, tamaño]).
+    None si no está o no se puede mirar."""
+    names = [pkg] + sorted(os.path.basename(p)[:-len(".list")]
+                           for p in glob.glob(os.path.join(pkgdb.INFO_DIR, glob.escape(pkg) + ":*.list")))
+    for name in names:
+        try:
+            st = os.stat(os.path.join(pkgdb.INFO_DIR, name + ".list"))
+        except OSError:
+            continue
+        return [name, st.st_ino, st.st_mtime_ns, st.st_size]
+    return None
+
+
+def tell_origins(pkgs: dict, marks: dict | None = None) -> None:
+    """En el gate: lo que dijo el guardián, {paquete: ¿la versión instalada la sirve un repositorio firmado?}. `marks`:
+    las de cuando se dijo (lo guardado en el estado del gate); sin ellas, las de ahora."""
+    got = {str(k): bool(v) for k, v in list((pkgs or {}).items())[:TOLD_MAX]
+           if isinstance(k, str) and isinstance(v, bool)}
+    _told["pkgs"] = got
+    _told["marks"] = {k: (list(marks[k]) if isinstance(marks, dict) and isinstance(marks.get(k), list)
+                          else _pkg_mark(k)) for k in got}
     _told["at"] = time.monotonic()
-    try:
-        _told["gen"] = pkgdb.generation()
-    except Exception:  # noqa: BLE001 - sin generación, vale el plazo
-        _told["gen"] = None
+
+
+def told_record() -> dict:
+    """Lo dicho, para guardarlo en el estado del gate."""
+    return {"pkgs": dict(_told["pkgs"]), "marks": {k: v for k, v in _told["marks"].items() if v is not None}}
+
+
+def restore_told(rec) -> None:
+    """Lo guardado por el gate anterior: solo los paquetes cuya lista de dpkg sigue siendo la misma."""
+    if not isinstance(rec, dict) or not isinstance(rec.get("pkgs"), dict) or not isinstance(rec.get("marks"), dict):
+        return
+    keep = {k: v for k, v in rec["pkgs"].items()
+            if isinstance(rec["marks"].get(k), list) and _pkg_mark(k) == list(rec["marks"][k])}
+    if keep:
+        tell_origins(keep, rec["marks"])
 
 
 def _told_origin(pkg: str) -> tuple[bool, str] | None:
     at = _told["at"]
     if at is None or pkg not in _told["pkgs"]:
         return None
-    if _told.get("gen") is not None:
-        try:
-            same = pkgdb.generation() == _told["gen"]
-        except Exception:  # noqa: BLE001
-            same = False
-        if not same:
-            return None              # dpkg cambió desde que lo dijo: hasta que lo vuelva a decir, no se sabe
+    mark = _told["marks"].get(pkg)
+    if mark is not None:
+        if _pkg_mark(pkg) != mark:
+            return None              # otra versión instalada desde que lo dijo: hasta que lo vuelva a decir, no se sabe
     elif not 0 <= time.monotonic() - at <= TOLD_TTL_S:
         return None
     if _told["pkgs"][pkg]:
