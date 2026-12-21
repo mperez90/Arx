@@ -406,7 +406,7 @@ def _run_used(name: str) -> int:
     if not path:
         return -1
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8", newline="\n") as f:
             d = json.load(f)
         return int((d if isinstance(d, dict) else {}).get(_ident(name), -1))
     except (OSError, ValueError, TypeError):
@@ -421,7 +421,7 @@ def _run_spend(name: str, counter: int) -> bool:
     try:
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(path, encoding="utf-8", newline="\n") as f:
                 d = json.load(f)
             d = d if isinstance(d, dict) else {}
         except (OSError, ValueError):
@@ -444,7 +444,7 @@ def _boot_counter(now: float | None = None) -> int:
     """El paso de TOTP en que arrancó el sistema (btime de /proc/stat), o -1 si no se sabe (o si `now` es anterior al
     arranque: un reloj que no es este, como el de las pruebas)."""
     try:
-        with open("/proc/stat", encoding="ascii") as f:
+        with open("/proc/stat", encoding="ascii", newline="\n") as f:
             btime = next(int(line.split()[1]) for line in f if line.startswith("btime "))
     except (OSError, StopIteration, ValueError, IndexError):
         return -1

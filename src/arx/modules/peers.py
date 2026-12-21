@@ -29,6 +29,7 @@ from datetime import datetime, timezone
 
 from arx import __version__, config, consensus, jury, sealbox
 from arx.i18n import tr
+from arx.textio import textlines
 
 WORKER_URL = "https://telemetry.adsyslabs.com/network/v1"
 PANELS_URL = "https://telemetry.adsyslabs.com/vaccines/network-panels.json"
@@ -85,7 +86,7 @@ def x25519_secret() -> bytes:
     """La llave X25519 del nodo (para que le envuelvan muestras): se crea una vez (0600) y no sale del host."""
     path = _x_path()
     try:
-        with open(path, encoding="ascii") as f:
+        with open(path, encoding="ascii", newline="\n") as f:
             return bytes.fromhex(f.read().strip())
     except FileNotFoundError:
         pass
@@ -348,7 +349,7 @@ def _incidents(since_iso: str) -> list[dict]:
             if size > 32 * 1024 * 1024:   # lo de los últimos 30 días está al final
                 f.seek(size - 32 * 1024 * 1024)
                 f.readline()
-            lines = f.read().decode("utf-8", "replace").splitlines()
+            lines = textlines(f.read().decode("utf-8", "replace"))
     except OSError:
         return []
     out = []

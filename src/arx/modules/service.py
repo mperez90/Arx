@@ -22,6 +22,7 @@ from pathlib import Path
 from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import maintenance, pkgdb, provenance
+from arx.textio import textlines, textread
 
 UNIT_PATH = "/etc/systemd/system/arx.service"
 EARLY_UNIT_PATH = "/etc/systemd/system/arx-firewall.service"
@@ -310,13 +311,19 @@ TasksMax=64
 
 
 def revive_unit_text() -> str:
-    """Solo si quedó en fallo: una parada hecha a mano no se deshace."""
+    """Solo si quedó en fallo: una parada hecha a mano no se deshace. H19 (campo rc3): cada 15 min, con Arx sano, systemd
+    escribía tres líneas («Starting…», «Skipped due to 'exec-condition'», «Condition check resulted in…»: 312 al día).
+    `LogLevelMax=notice` las calla (systemd aplica el nivel también a lo que él mismo escribe de la unidad); lo que
+    falla (warning o más) sigue saliendo, y el arranque de arx.service lo escribe su propia unidad. `SyslogLevel=warning`:
+    lo que escriba systemctl si reanimar falla llega como aviso y no lo calla ese tope (B6 de la revisión)."""
     systemctl = runcmd.tool("systemctl") or "/usr/bin/systemctl"
     return f"""[Unit]
 Description=Arx - start it again if it is down after a failure
 
 [Service]
 Type=oneshot
+LogLevelMax=notice
+SyslogLevel=warning
 ExecCondition={systemctl} is-failed -q arx.service
 ExecStart={systemctl} reset-failed arx.service
 ExecStart={systemctl} start arx.service
@@ -363,7 +370,7 @@ def _seal_extra(paths: list[str], add: bool) -> None:
         if add:
             sealed[p] = _sha(p)
             try:
-                integrity.register_own(p, Path(p).read_text())
+                integrity.register_own(p, textread(Path(p)))
             except OSError:
                 pass
         else:
@@ -393,7 +400,7 @@ def auto_timer_scheduled() -> bool | None:
                              capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
-    props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    props = dict(line.split("=", 1) for line in textlines(out) if "=" in line)
     if props.get("ActiveState") != "active":
         return False
     real = props.get("NextElapseUSecRealtime", "").strip()
@@ -645,7 +652,7 @@ def refresh_maintenance() -> int:
     _persist_audit_rules()  # 0.1.0: las instalaciones anteriores lo reciben con la actualización
     from arx.modules import dnsearly
     if not os.path.exists(dnsearly.UNIT_PATH):   # 0.1.2: el vigía del DNS desde el arranque llega con la actualización
-        m = _EXEC_RE.search(Path(UNIT_PATH).read_text())
+        m = _EXEC_RE.search(textread(Path(UNIT_PATH)))
         if m:
             _install_dnsearly(isolated(m.group(1)))
     # si ya estaba, sigue: con el código nuevo se reinicia él solo cuando el guardián mira el DNS (sin un tramo a ciegas)
@@ -654,7 +661,7 @@ def refresh_maintenance() -> int:
         selfprotect.write_dropin()
     from arx.modules import gate
     if not os.path.exists(gate.UNIT_PATH):  # 0.1.0: el proceso de permisos llega con la actualización
-        m = _EXEC_RE.search(Path(UNIT_PATH).read_text())
+        m = _EXEC_RE.search(textread(Path(UNIT_PATH)))
         if m:
             _install_gate(isolated(m.group(1)))
     else:  # el preinst lo paró antes de sustituir el zipapp: vuelve con el código nuevo
@@ -693,7 +700,7 @@ def _refresh_own_units(sealed: dict) -> list[str]:
     `service install` solo corre la primera vez. Se reescribe cada unidad de Arx que siga EXACTAMENTE como Arx la
     selló, con su misma ruta y su mismo modo (--enforce); la que alguien tocó no se toca, y se dice."""
     try:
-        current = Path(UNIT_PATH).read_text()
+        current = textread(Path(UNIT_PATH))
     except OSError:
         return []
     m = _EXEC_RE.search(current)
@@ -778,7 +785,7 @@ def _stop_job() -> bool:
                          capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.TimeoutExpired):
         return False
-    return any(len(p) >= 3 and p[1] == "arx.service" and p[2] == "stop" for p in (line.split() for line in out.splitlines()))
+    return any(len(p) >= 3 and p[1] == "arx.service" and p[2] == "stop" for p in (line.split() for line in textlines(out)))
 
 
 def _memory_restart(env) -> tuple[bool | None, str | None]:
@@ -889,6 +896,22 @@ def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
     verified, cause = provenance.verify_package_why("arx")
     out = ""
     changed = []
+    if cause == "self_unsigned":
+        # H12 (campo rc3): un .rpm de Arx de una versión que su mantenedor no publicó (una candidata): se dice en bajo, y
+        # sus ficheros se comparan con la cabecera que Arx selló la primera vez que la vio (N8 de la revisión)
+        from arx import __version__
+        from arx.modules import pkgseal
+        findings.append(pkgseal.self_unsigned_finding(__version__))
+        if verified is None:
+            return findings
+    if cause == "self_header_changed":
+        findings.append({"sev": "high", "kind": "self_tamper",
+                         "detail": tr("the rpm header of Arx in the package database is not the one Arx sealed when it "
+                                      "first ran this build: someone rewrote it"),
+                         "why": tr("rewriting the header changes the digests Arx compares its own files with"),
+                         "fix": "sudo dnf reinstall arx",
+                         "fp_key": "self_tamper|rpm-header"})
+        return findings
     if verified is not None:
         changed = [*verified[0], *verified[1]]
     elif cause == "unverified":
@@ -924,8 +947,8 @@ def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
             else:
                 changed, rc = parsed, 0
         else:
-            changed = [line.split()[-1] for line in out.splitlines() if len(line) > 2 and line[2] == "5"]
-            changed += [line.split(None, 1)[1].strip() for line in out.splitlines() if line.startswith("missing ")]
+            changed = [line.split()[-1] for line in textlines(out) if len(line) > 2 and line[2] == "5"]
+            changed += [line.split(None, 1)[1].strip() for line in textlines(out) if line.startswith("missing ")]
     if changed:
         findings.append(_tamper(tr("Arx's own files differ from its package: {files}", files=", ".join(changed[:3])),
                                 f"code|{','.join(changed)}"))
@@ -967,7 +990,7 @@ def rpm_verify_changes(out: str) -> list[str] | None:
     como la prueba en proceso. None si una línea no tiene esa forma, si algo no se pudo mirar («?» en cualquier marca)
     o si lstat falló por otra cosa que no existir: eso no prueba nada."""
     changed = []
-    for line in (out or "").splitlines():
+    for line in textlines((out or "")):
         if not line.strip():
             continue
         m = _RPM_V_LINE.match(line)
@@ -1042,7 +1065,7 @@ def _restart_status() -> dict:
         return unknown
     if r.returncode != 0:
         return unknown
-    values = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+    values = dict(line.split("=", 1) for line in textlines(r.stdout) if "=" in line)
     active, sub, result = (values.get(k) or None for k in ("ActiveState", "SubState", "Result"))
     try:
         restarts = int(values["NRestarts"])
@@ -1105,7 +1128,7 @@ def _restart_job() -> bool:
                              capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.TimeoutExpired):
         return False
-    for line in out.splitlines():
+    for line in textlines(out):
         parts = line.split()
         if len(parts) >= 3 and parts[1] == "arx.service" and "restart" in parts[2]:
             return True
@@ -1209,7 +1232,7 @@ def _own_dropin(path: str) -> bool:
     if path not in own:
         return False
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8", newline="\n") as f:
             return f.read() == own[path]
     except OSError:
         return False

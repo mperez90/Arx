@@ -34,6 +34,7 @@ import threading
 import time
 
 from arx.modules import containers
+from arx.textio import textlines
 
 PROC = "/proc"
 # CAP_DAC_READ_SEARCH 2 (leer cualquier fichero del host: shocker), CAP_NET_ADMIN 12 no (VPN y CNI la usan),
@@ -87,7 +88,7 @@ def _host_mounts(proc: str) -> list[tuple[str, str, str]]:
     """(major:minor, raíz dentro del sistema de ficheros, punto de montaje) de cada montaje del host (S10: /var en
     otra partición; el /run del host, que es un tmpfs)."""
     out = []
-    for line in _read(f"{proc}/1/mountinfo", 1 << 20).splitlines():
+    for line in textlines(_read(f"{proc}/1/mountinfo", 1 << 20)):
         f = line.split(" - ", 1)[0].split()
         if len(f) >= 5:
             out.append((f[2], _unescape(f[3]), _unescape(f[4])))
@@ -160,7 +161,7 @@ def _unix_listening(dump=None) -> dict[int, str]:
 def _host_devs(proc: str) -> dict:
     """{punto de montaje: major:minor} de lo que monta el host en /, /proc y /sys."""
     out = {}
-    for line in _read(f"{proc}/1/mountinfo", 1 << 20).splitlines():
+    for line in textlines(_read(f"{proc}/1/mountinfo", 1 << 20)):
         f = line.split(" - ", 1)[0].split()
         if len(f) >= 5 and f[4] in ("/", "/proc", "/sys"):
             out.setdefault(f[4], f[2])
@@ -177,7 +178,7 @@ def _read(path: str, limit: int = 65536) -> str:
 
 # ── 1 · lo que se le concedió ────────────────────────────────────────────────
 def _caps(status: str) -> int | None:
-    for line in status.splitlines():
+    for line in textlines(status):
         if line.startswith("CapEff:"):
             try:
                 return int(line.split()[1], 16)
@@ -187,7 +188,7 @@ def _caps(status: str) -> int | None:
 
 
 def _field(status: str, name: str) -> str | None:
-    for line in status.splitlines():
+    for line in textlines(status):
         if line.startswith(name + ":"):
             return line.split(":", 1)[1].strip()
     return None
@@ -225,7 +226,7 @@ def grants(pid: int, proc: str = PROC, host: dict | None = None) -> list[str]:
         own_sockets = runtime_socket_paths(proc)
     except Exception:  # noqa: BLE001
         own_sockets = frozenset()
-    for line in _read(f"{proc}/{pid}/mountinfo", 1 << 20).splitlines():
+    for line in textlines(_read(f"{proc}/{pid}/mountinfo", 1 << 20)):
         head, _, tail = line.partition(" - ")
         f, t = head.split(), tail.split()
         if len(f) < 6 or not t:
@@ -544,7 +545,7 @@ def _cgroup_id(cg_text: str, root: str | None = None) -> int | None:
 
 
 def _cgroup_path(cg_text: str) -> str | None:
-    return next((ln[3:].strip().strip("/") for ln in (cg_text or "").splitlines() if ln.startswith("0::")), None)
+    return next((ln[3:].strip().strip("/") for ln in textlines((cg_text or "")) if ln.startswith("0::")), None)
 
 
 SIBLINGS_MAX = 64
@@ -612,7 +613,7 @@ def _cgroup_name(cg_text: str) -> str | None:
     path = _cgroup_path(cg_text)
     if path is not None:
         return path or "/"
-    for ln in (cg_text or "").splitlines():
+    for ln in textlines((cg_text or "")):
         parts = ln.split(":", 2)
         if len(parts) == 3 and "name=systemd" in parts[1].split(","):
             return parts[2].strip().strip("/") or "/"
@@ -1097,7 +1098,7 @@ def release_agents(pid: int, proc: str = PROC) -> list[tuple[str, str]]:
     un programa que no es de un paquete (systemd pone el suyo en un host con cgroup v1: ese no)."""
     from arx.modules import tamper
     out = []
-    for line in _read(f"{proc}/{pid}/mountinfo", 1 << 20).splitlines():
+    for line in textlines(_read(f"{proc}/{pid}/mountinfo", 1 << 20)):
         head, _, tail = line.partition(" - ")
         f, t = head.split(), tail.split()
         if len(f) < 5 or not t or t[0] != "cgroup":

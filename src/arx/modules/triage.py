@@ -30,6 +30,7 @@ import time
 from arx import config
 from arx.i18n import tr
 from arx.redact import printable
+from arx.textio import textlines
 
 WRITABLE = ("/tmp/", "/var/tmp/", "/dev/shm/")
 RECENT_KEYS_S = 14 * 86400
@@ -187,7 +188,7 @@ def accounts(now: float | None = None, shadow: str = "/etc/shadow") -> list[dict
     now = time.time() if now is None else now
     out = [{**f, "check": "accounts"} for f in sensors.detect_uid0_accounts()]
     text = _read(shadow) or ""
-    for line in text.splitlines():
+    for line in textlines(text):
         parts = line.split(":")
         if len(parts) >= 2 and parts[1] == "":
             out.append(_f("accounts", "high", "login_users",
@@ -202,7 +203,7 @@ def accounts(now: float | None = None, shadow: str = "/etc/shadow") -> list[dict
             except OSError:
                 continue
             if now - st.st_mtime < RECENT_KEYS_S:
-                keys = [k for k in (_read(path) or "").splitlines() if k.strip() and not k.lstrip().startswith("#")]
+                keys = [k for k in textlines((_read(path) or "")) if k.strip() and not k.lstrip().startswith("#")]
                 out.append(_f("accounts", "med", "integrity",
                               tr("{path} changed {d} day(s) ago ({n} key(s)): check every key is yours", path=path,
                                  d=int((now - st.st_mtime) // 86400), n=len(keys)),

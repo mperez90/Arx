@@ -29,6 +29,7 @@ import time
 from dataclasses import dataclass, field
 
 from arx import ed25519
+from arx.textio import textlines
 
 HASHES = {8: "sha256", 9: "sha384", 10: "sha512", 11: "sha224", 12: "sha3_256", 14: "sha3_512"}
 # Las llaves compuestas poscuánticas (draft-ietf-openpgp-pqc): algoritmo 30 = ML-DSA-65 + Ed25519, 31 = ML-DSA-87 + Ed448.
@@ -78,7 +79,7 @@ def dearmor(text: str, kind: str | None = None) -> bytes:
         head, sep, rest = body.partition("\r\n\r\n")
     data = rest if sep and ":" in head.split("\n", 1)[0] else body
     lines, crc = [], None
-    for ln in data.splitlines():
+    for ln in textlines(data):
         ln = ln.strip()
         if not ln:
             continue

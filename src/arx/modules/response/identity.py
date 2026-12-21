@@ -13,6 +13,7 @@ from arx.i18n import tr
 from arx.modules import procid, recon, selfnet, vitals
 from arx.redact import printable
 from arx.modules.response import _base, accounts_lock, intents, netmem, nft, policy, tier1
+from arx.textio import textlines
 
 
 # el C2 de una intrusión confirmada: SIN plazo (decisión de Mauricio, 2026-12-10: a los 7 días volverían, y con algo
@@ -500,7 +501,7 @@ def _kv_file(path: str) -> dict[str, str] | None:
     finally:
         os.close(fd)
     out: dict[str, str] = {}
-    for line in data.splitlines():
+    for line in textlines(data):
         key, sep, val = line.partition("=")
         if not sep or not re.fullmatch(r"[A-Z_]{1,40}", key):
             continue
@@ -513,7 +514,7 @@ def _kv_file(path: str) -> dict[str, str] | None:
 
 def _proc_int(pid: int, name: str) -> int | None:
     try:
-        with open(f"{procid.PROC}/{pid}/{name}", encoding="ascii", errors="replace") as f:
+        with open(f"{procid.PROC}/{pid}/{name}", encoding="ascii", errors="replace", newline="\n") as f:
             return int(f.read(32).strip())
     except (OSError, ValueError):
         return None

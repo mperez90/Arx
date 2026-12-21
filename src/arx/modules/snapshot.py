@@ -41,7 +41,7 @@ UBUNTU_MAIN_ARCHES = ("amd64", "i386")
 def os_release(path: str = "/etc/os-release") -> dict:
     out = {}
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 k, sep, v = line.strip().partition("=")
                 if sep:

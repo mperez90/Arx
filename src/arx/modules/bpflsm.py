@@ -490,7 +490,7 @@ def map_info(fd: int) -> dict:
 # ── estado del sistema ───────────────────────────────────────────────────────
 def lsm_list(path: str | None = None) -> list[str]:
     try:
-        with open(path or LSM_LIST) as f:
+        with open(path or LSM_LIST, newline="\n") as f:
             return [x for x in f.read().strip().split(",") if x]
     except OSError:
         return []
@@ -532,9 +532,9 @@ def kernel_dev_of(fd: int, st_dev: int | None = None, proc: str = "/proc") -> in
     con el st_dev no casa nunca (el fichero de secretos quedaba sin guarda: lo encontró la pista L3). Se lee de
     /proc/self/mountinfo por el mnt_id del descriptor (mountinfo da sb->s_dev). Si no se puede, el de stat."""
     try:
-        with open(f"{proc}/self/fdinfo/{int(fd)}") as f:
+        with open(f"{proc}/self/fdinfo/{int(fd)}", newline="\n") as f:
             mnt = next(int(line.split()[1]) for line in f if line.startswith("mnt_id:"))
-        with open(f"{proc}/self/mountinfo") as f:
+        with open(f"{proc}/self/mountinfo", newline="\n") as f:
             for line in f:
                 parts = line.split()
                 if len(parts) > 2 and parts[0] == str(mnt):

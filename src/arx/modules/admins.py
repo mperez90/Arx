@@ -41,6 +41,7 @@ import threading
 import time
 
 from arx import runcmd
+from arx.textio import textlines
 
 ADMIN_GROUPS = ("sudo", "wheel", "admin")
 PAM_SU = ("/etc/pam.d/su", "/etc/pam.d/su-l")
@@ -99,8 +100,8 @@ def _includes(files: list[str]) -> tuple[str, ...]:
         if depth >= INCLUDE_DEPTH_MAX or os.path.isdir(f):
             continue
         try:
-            with open(f, encoding="utf-8", errors="replace") as fh:
-                lines = fh.read(1 << 20).splitlines()
+            with open(f, encoding="utf-8", errors="replace", newline="\n") as fh:
+                lines = textlines(fh.read(1 << 20))
         except OSError:
             continue
         for line in lines:
@@ -137,10 +138,10 @@ def network_sources(path: str | None = None) -> bool:
     if sig != _nss_seen["sig"]:
         network, systemd = True, False
         try:
-            with open(path, encoding="utf-8", errors="replace") as f:
+            with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
                 text = f.read(65536)
             network = False
-            for line in text.splitlines():
+            for line in textlines(text):
                 db, sep, rest = line.split("#", 1)[0].partition(":")
                 if not sep or db.strip() not in NSS_DATABASES:
                     continue
@@ -190,8 +191,8 @@ def pam_wheel_groups(paths=None) -> set[str]:
     out: set[str] = set()
     for p in PAM_SU if paths is None else paths:
         try:
-            with open(p, encoding="utf-8", errors="replace") as f:
-                lines = f.read(65536).splitlines()
+            with open(p, encoding="utf-8", errors="replace", newline="\n") as f:
+                lines = textlines(f.read(65536))
         except OSError:
             continue
         for line in lines:
@@ -441,8 +442,8 @@ def _doas_rules(paths=None) -> list[tuple[str, str, bool]]:
     out: list[tuple[str, str, bool]] = []
     for p in DOAS_CONF if paths is None else paths:
         try:
-            with open(p, encoding="utf-8", errors="replace") as f:
-                lines = f.read(65536).splitlines()
+            with open(p, encoding="utf-8", errors="replace", newline="\n") as f:
+                lines = textlines(f.read(65536))
         except OSError:
             continue
         for line in lines:
@@ -544,7 +545,7 @@ def _sudo_defaults(output: str) -> tuple[bool, bool, dict, frozenset]:
     per: dict = {}
     keep: set[str] = set()
     head = output.split("may run the following commands", 1)[0]
-    for line in head.splitlines():
+    for line in textlines(head):
         line = line.strip()
         for m in re.finditer(r"env_keep\s*\+?=\s*(\"[^\"]*\"|[^,]+)", line):
             keep |= set(m.group(1).strip('"').split())
@@ -564,7 +565,7 @@ def _sudo_root(output: str) -> bool:
     comandos que siguen en la misma lista hasta que otra las cambia, como en sudoers. `(ALL, !root)` no es root."""
     body = output.split("may run the following commands", 1)[-1] if "may run the following" in output else ""
     g_noexec, g_env, per, keep = _sudo_defaults(output)
-    for line in body.splitlines()[1:]:
+    for line in textlines(body)[1:]:
         m = re.match(r"\s*\(([^)]*)\)\s*(.*)$", line)
         if not m:
             continue

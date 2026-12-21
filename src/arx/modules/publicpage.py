@@ -247,7 +247,7 @@ def run_cli(days: int, html_path: str | None, from_path: str | None, title: str)
     from arx.redact import printable
     if from_path:
         try:
-            with open(from_path, encoding="utf-8") as f:
+            with open(from_path, encoding="utf-8", newline="\n") as f:
                 data = validate(json.loads(f.read(2_000_000)))
         except json.JSONDecodeError:
             print(tr("⚠ Not published: {path} is not a valid Arx public summary ({why})", path=printable(from_path),

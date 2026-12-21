@@ -363,7 +363,7 @@ _shm_mnt: list = []
 
 def _mnt_id(fd: int) -> int | None:
     try:
-        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii", errors="replace") as f:
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
                 if line.startswith("mnt_id:"):
                     return int(line.split()[1])
@@ -1074,7 +1074,7 @@ def _foreign_fuse(rootdir: str, path: str) -> bool:
     if not m:
         return False
     try:
-        with open(f"/proc/{m.group(1)}/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+        with open(f"/proc/{m.group(1)}/mountinfo", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
             mounts = fusefence.parse(f.read(4 << 20))
     except OSError:
         return False

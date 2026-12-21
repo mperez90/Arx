@@ -33,6 +33,7 @@ import time
 
 from arx.i18n import tr
 from arx.redact import printable
+from arx.textio import textlines
 
 PROC = "/proc"
 SYS = "/sys"
@@ -71,7 +72,7 @@ _state: dict = {"taint": None, "seen_mod_taints": {}, "medium_at": 0.0, "deep_at
 
 def _read(path: str, limit: int = 1 << 20) -> str:
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
             return f.read(limit)
     except OSError:
         return ""
@@ -166,7 +167,7 @@ def ftrace_hooks(text: str | None = None) -> list[dict]:
     """Funciones con ganchos de ftrace activos (enabled_functions): {func, module, owner, line}."""
     text = _tracing_file("enabled_functions") if text is None else text
     out = []
-    for line in text.splitlines():
+    for line in textlines(text):
         parts = line.split()
         if not parts:
             continue
@@ -182,7 +183,7 @@ def kprobes(text: str | None = None) -> list[dict]:
     """kprobes registrados: {func, type, line}."""
     text = _read(KPROBES) if text is None else text
     out = []
-    for line in text.splitlines():
+    for line in textlines(text):
         parts = line.split()
         if len(parts) >= 3:
             out.append({"func": parts[2].split("+", 1)[0], "type": parts[1], "line": line.strip()[:240]})
@@ -222,7 +223,7 @@ def check_hooks(sys_root: str = SYS, enabled: str | None = None, probes: str | N
 
 
 def _modules_listed(proc_root: str = PROC) -> list[str]:
-    return [line.split()[0] for line in _read(f"{proc_root}/modules").splitlines() if line.strip()]
+    return [line.split()[0] for line in textlines(_read(f"{proc_root}/modules")) if line.strip()]
 
 
 # ── procesos ─────────────────────────────────────────────────────────────────
@@ -313,7 +314,7 @@ def check_processes(proc_root: str = PROC, cg_root: str = CGROUP_ROOT, listing=N
             pass
         kernel = rawset is not None and pid not in rawset   # también escondido al getdents crudo: en el kernel
         try:   # su nacimiento: la contención señala a ESE proceso (pidfd), nunca a otro que herede el número
-            with open(f"{proc_root}/{pid}/stat", encoding="ascii", errors="replace") as f:
+            with open(f"{proc_root}/{pid}/stat", encoding="ascii", errors="replace", newline="\n") as f:
                 start = int(f.read().rsplit(")", 1)[1].split()[19])
         except (OSError, ValueError, IndexError):
             start = None
@@ -416,7 +417,7 @@ def kallsyms(names, proc_root: str = PROC) -> dict[str, int]:
     want = set(names) | (cache.get("asked", set()) if cache and cache.get("boot") == boot else set())
     syms = {}
     try:
-        with open(f"{proc_root}/kallsyms", encoding="ascii", errors="replace") as f:
+        with open(f"{proc_root}/kallsyms", encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
                 parts = line.split()
                 if len(parts) >= 3 and parts[2] in want and parts[2] not in syms:
@@ -523,7 +524,7 @@ def _listed_ports(proc_root: str = PROC) -> dict[str, set[int]] | None:
         if not texts[0]:
             return None
         for text in texts:
-            for line in text.splitlines()[1:]:
+            for line in textlines(text)[1:]:
                 parts = line.split()
                 if len(parts) > 2 and ":" in parts[1]:
                     try:
@@ -700,7 +701,7 @@ def _proc_listeners(proc_root: str = PROC) -> set[int] | None:
     if not texts[0]:
         return None
     for text in texts:
-        for line in text.splitlines()[1:]:
+        for line in textlines(text)[1:]:
             parts = line.split()
             if len(parts) > 3 and parts[3] == "0A" and ":" in parts[1]:
                 try:
@@ -813,7 +814,7 @@ def _table_size(table: int, proc_root: str = PROC) -> int | None:
         return cache["table_size"]
     nxt = None
     try:
-        with open(f"{proc_root}/kallsyms", encoding="ascii", errors="replace") as f:
+        with open(f"{proc_root}/kallsyms", encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
                 parts = line.split()
                 if len(parts) < 3 or len(parts) > 3:      # los de módulos llevan [módulo]: fuera

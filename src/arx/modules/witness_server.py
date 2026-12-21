@@ -42,6 +42,7 @@ from arx import config, consensus, runcmd
 from arx.i18n import tr
 from arx.modules import isolate, logchain, outscan
 from arx.redact import printable
+from arx.textio import textread
 
 try:
     import fcntl
@@ -1168,7 +1169,7 @@ def _fleet_licensed() -> bool:
     tras validarla, y `arx console init`) publica su nivel en TIER_FILE, de root y solo legible por el grupo de la
     consola: la consola lo lee pero no lo puede escribir. Fuera de ese servicio (root, pruebas), la licencia misma."""
     try:
-        with open(TIER_FILE) as f:
+        with open(TIER_FILE, newline="\n") as f:
             d = json.load(f)
         if isinstance(d, dict) and d.get("tier") == "business" and time.time() < float(d.get("until") or 0):
             return True
@@ -1259,7 +1260,7 @@ def ensure_cert(base: Path | None = None) -> str:
 
 
 def pin_of(cert: Path) -> str:
-    der = ssl.PEM_cert_to_DER_cert(cert.read_text())
+    der = ssl.PEM_cert_to_DER_cert(textread(cert))
     return hashlib.sha256(der).hexdigest()
 
 

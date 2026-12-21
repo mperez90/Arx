@@ -87,6 +87,9 @@ def main(argv: list[str] | None = None) -> int:
     ft = sub.add_parser("from-tag", help="extract release.json, its .sig (and a rotation .sig) from a tag message")
     ft.add_argument("message")
     ft.add_argument("outdir")
+    at = sub.add_parser("all-from-tags", help="N4: every tag's statement into OUTDIR/<version>.json(.sig); prints the "
+                                             "versions (for the Arx-Releases field of the signed repository index)")
+    at.add_argument("outdir")
     a = ap.parse_args(argv)
 
     if a.cmd == "build":
@@ -161,6 +164,30 @@ def main(argv: list[str] | None = None) -> int:
         open(os.path.join(a.outdir, "release.json.sig"), "w", encoding="ascii").write(sig)
         if rot and _ssh_sig(rot):
             open(os.path.join(a.outdir, "maintainers.allowed.sig"), "w", encoding="ascii").write(_ssh_sig(rot))
+        return 0
+    if a.cmd == "all-from-tags":
+        # N4 (revisión): Pages publica TODAS las declaraciones (deploy-pages sustituye el sitio entero: con solo la de la
+        # versión de esta publicación, las de antes daban 404) y el índice firmado dice cuáles hay
+        tags = subprocess.run(["git", "tag", "-l", "v*"], capture_output=True, text=True).stdout.split()
+        found = []
+        os.makedirs(a.outdir, exist_ok=True)
+        for tag in sorted(tags):
+            if not re.fullmatch(r"v[0-9][0-9A-Za-z.+-]{0,40}", tag):
+                continue
+            msg = subprocess.run(["git", "for-each-ref", f"refs/tags/{tag}", "--format=%(contents)"],
+                                 capture_output=True, text=True).stdout
+            if BEGIN not in msg or END not in msg:
+                continue
+            st = msg.split(BEGIN, 1)[1].split(END, 1)[0].strip()
+            rest = msg.split(END, 1)[1].split(ROT, 1)[0]
+            sig = _ssh_sig(rest)
+            parsed = relsig.parse_statement(st.encode())
+            if not sig or parsed is None or parsed[0].get("version") != tag[1:]:
+                continue
+            open(os.path.join(a.outdir, f"{tag[1:]}.json"), "wb").write(st.encode())
+            open(os.path.join(a.outdir, f"{tag[1:]}.json.sig"), "w", encoding="ascii").write(sig)
+            found.append(tag[1:])
+        print(" ".join(found))
         return 0
     if a.cmd == "previous-tag":
         tags = subprocess.run(["git", "tag", "-l", "v*"], capture_output=True, text=True).stdout.split()

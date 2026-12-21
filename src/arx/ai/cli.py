@@ -17,6 +17,7 @@ import argparse
 from arx import config
 from arx.i18n import tr
 from arx.redact import printable
+from arx.textio import textlines, textread
 
 SEVS = ("crit", "high", "med", "low")
 # los proveedores a los que basta tu clave (el mismo orden y modelo por defecto que arx setup)
@@ -210,7 +211,7 @@ def _finding_of(fp: str) -> dict | None:
     import json
     from arx.modules import response
     try:
-        lines = response._incidents_path().read_text(errors="replace").splitlines()
+        lines = textlines(textread(response._incidents_path(), errors="replace"))
     except OSError:
         return None
     for line in reversed(lines):

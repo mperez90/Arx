@@ -32,6 +32,7 @@ import time
 from arx import config
 from arx.i18n import tr
 from arx.modules import vitals
+from arx.textio import textread
 
 GROUP = 10
 PREFIX = "arxdnse:"        # las respuestas que llegan
@@ -230,7 +231,7 @@ def rule_identity() -> tuple | None:
 # ── lo que dice el host al empezar ───────────────────────────────────────────
 def boot_id() -> str:
     try:
-        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii", newline="\n") as f:
             return f.read(64).strip()
     except OSError:
         return ""
@@ -240,14 +241,14 @@ def network_up(proc: str = "/proc") -> bool:
     """¿Tiene ya el host red fuera de sí mismo (una ruta por una interfaz que no es lo, sin contar las de enlace local
     de IPv6)? Antes de eso nadie pudo resolver un nombre en Internet."""
     try:
-        with open(f"{proc}/net/route", encoding="ascii") as f:
+        with open(f"{proc}/net/route", encoding="ascii", newline="\n") as f:
             next(f, None)
             if any(len(p) > 1 and p[0] != "lo" for p in (ln.split() for ln in f)):
                 return True
     except OSError:
         return True   # sin poder mirarlo, se supone que sí (nada se afirma de antes)
     try:
-        with open(f"{proc}/net/ipv6_route", encoding="ascii") as f:
+        with open(f"{proc}/net/ipv6_route", encoding="ascii", newline="\n") as f:
             for ln in f:
                 p = ln.split()
                 if len(p) < 10 or p[9] == "lo":
@@ -263,7 +264,7 @@ def network_up(proc: str = "/proc") -> bool:
 def uptime(proc: str = "/proc") -> float | None:
     """Segundos desde el arranque del host (el reloj del núcleo: no salta si el de pared se corrige)."""
     try:
-        with open(f"{proc}/uptime", encoding="ascii") as f:
+        with open(f"{proc}/uptime", encoding="ascii", newline="\n") as f:
             return float(f.read(64).split()[0])
     except (OSError, ValueError, IndexError):
         return None
@@ -993,7 +994,7 @@ def install_unit(exec_start: str, start: bool = True) -> bool:
         return False
     text = unit_text(exec_start)
     try:
-        current = Path(UNIT_PATH).read_text()
+        current = textread(Path(UNIT_PATH))
     except OSError:
         current = None
     try:
