@@ -2556,10 +2556,12 @@ hay nada que clasificar. Docker dentro de un contenedor: su propio runc se exime
 imagen (no está en la capa escribible de su overlay); uno cambiado no se exime y `arx status` lo dice.
 
 **Árboles valiosos (opcional).** Para carpetas cuya pérdida dolería (compartidas, volcados de bases de datos,
-documentos), el núcleo puede frenar a quien las vacía: cada cuenta puede borrar, renombrar o truncar como mucho `budget`
-ficheros cada `window_s` segundos dentro de cada árbol; pasado eso recibe EPERM hasta que pase la ventana, y una alerta
-alta dice quién y dónde. Solo cuenta lo que destruye: ficheros con datos que no se crearon en los últimos 10 minutos,
-también el que un renombre sustituye (los temporales y los nuevos no), y un gestor de paquetes verificado no cuenta. Un directorio del sistema (`/etc`,
+documentos), el núcleo puede frenar a quien las vacía: cada cuenta puede borrar, renombrar, truncar o abrir para
+escribir como mucho `budget` ficheros cada `window_s` segundos dentro de cada árbol (cada fichero, una vez por ventana al
+escribirlo); pasado eso recibe EPERM hasta que pase la ventana, y una alerta alta dice quién y dónde. Una carpeta de
+dentro de un árbol no sale de él (moverla a otro sitio del mismo árbol cuenta uno). Solo cuenta lo que destruye:
+ficheros con datos que no se crearon en los últimos 10 minutos, también el que un renombre sustituye (los temporales y
+los nuevos no), y un gestor de paquetes verificado no cuenta. Un directorio del sistema (`/etc`,
 `/usr`, `/var/log`…) no se toma como árbol. Con `snapshots`, Arx hace una instantánea de solo lectura cada hora y al frenar, si el árbol es
 un subvolumen de btrfs o un dataset de ZFS (guarda las 24 últimas; ext4 y XFS no tienen, y lo dice una vez).
 
