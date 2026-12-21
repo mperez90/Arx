@@ -352,6 +352,11 @@ class TheWitnessKnowsAboutWhatIsSealed(_Restart):
         self.assertEqual([a[0] for a in alerts], ["crit"])
         self.assertEqual(self._transition({"sealed": None}, {"sealed_start": None, "missing": True}), [])
 
+    def test_a_new_installation_after_a_stop_with_a_permit_is_high_not_critical(self):
+        alerts = self._transition({"tpm": True, "sealed": "x"},
+                                  {"tpm": False, "sealed_start": None, "missing": True, "state": "empty", "purged": True})
+        self.assertEqual([a[0] for a in alerts], ["high"])
+
     def test_a_tpm_key_that_no_longer_opens_is_told_by_the_gate_itself(self):
         self.assertEqual(self._transition({"tpm": True, "sealed": "x"},
                                           {"tpm": False, "sealed_start": None, "state": "key_lost"}), [])
@@ -590,7 +595,7 @@ class Y4WithoutAReferenceTheAccountsKeepTheirCredentials(_FreshKeys):
         self.assertIn("resumen", f[0]["detail"])
 
 
-class Z2TheProgramIsKnownByItsFileAndItsContent(_Restart):
+class Z2TheProgramIsKnownByItsContentAndVersion(_Restart):
     def setUp(self):
         super().setUp()
         import arx
@@ -606,13 +611,13 @@ class Z2TheProgramIsKnownByItsFileAndItsContent(_Restart):
         os.utime(self.pyz, (time.time() + 60, time.time() + 60))
         self.assertFalse(selfprotect._reseal_valid(mark))
 
-    def test_the_package_manager_putting_it_back_is_another(self):
+    def test_the_same_program_copied_over_is_the_same_program(self):
         mark = {"what": "downgrade", "program": selfprotect._program_id()}
         new = self.pyz + ".dpkg-new"
         with open(new, "wb") as f:
-            f.write(b"PK un programa")                                           # la misma versión, otra vez
+            f.write(b"PK un programa")                                           # otro inodo, el mismo contenido
         os.replace(new, self.pyz)
-        self.assertTrue(selfprotect._reseal_valid(mark))
+        self.assertFalse(selfprotect._reseal_valid(mark))                         # sin TPM que diga otra cosa
 
     def test_other_content_or_version_is_another(self):
         import arx

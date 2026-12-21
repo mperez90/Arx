@@ -311,6 +311,45 @@ check "la marca no decide nada: el estado es «$GONE»" waitfor 30 gate_state "$
 check "y sigue sin avalar la autoprotección apagada en el disco" attest_same False
 rm -f /var/lib/arx/.gate-first
 
+fresh_install() {   # el paquete nuevo, de cero: setup con el superadmin y el servicio
+    install_pkg "$NEW" >/tmp/arxlab-mig-fresh.log 2>&1
+    ( umask 077; printf '{"lang": "en", "admin_name": "%s", "admin_key": "%s", "baseline_days": 1, "tier": "core", "min_sev": "high", "ip_response": "block", "require_key": false}\n' \
+        "$ACCT" "$KEY" > /root/answers.json )
+    arx setup --answers /root/answers.json >/dev/null 2>&1; rm -f /root/answers.json /root/lab-win
+    arx service install >/dev/null 2>&1
+    CURKEY=$KEY
+}
+purge_with_permit() {
+    local r; r=$(acct "$CURKEY" authorize-upgrade --remove)
+    grep -q "allowed removing Arx" <<<"$r" || { sed 's/^/    · /' <<<"$r" | tail -3 >&2; return 1; }
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/tmp/arxlab-mig-purge.log 2>&1
+    ! dpkg -l arx 2>/dev/null | grep -q '^[ir]'
+}
+swtpm_restart() {   # otro arranque, para el TPM (sube su resetCount); con NEW=1, un TPM nuevo
+    pkill -f "swtpm chardev" 2>/dev/null; sleep 1
+    [ "${1:-}" = new ] && rm -rf /var/lib/arxlab-swtpm && mkdir -p /var/lib/arxlab-swtpm
+    swtpm chardev --vtpm-proxy --tpm2 --tpmstate dir=/var/lib/arxlab-swtpm --daemon >/dev/null 2>&1
+    waitfor 10 test -e /dev/tpmrm0
+}
+if [ "$KIND" = deb ] && [ -e /dev/tpmrm0 ] && pgrep -f "swtpm chardev" >/dev/null; then
+    echo "▸ con TPM: quitar con permiso, otro arranque del TPM y volver a instalar: «reinstalled» (alto, sin aflojar)"
+    remove_arx
+    check "un TPM nuevo" swtpm_restart new
+    fresh_install
+    check "instalación nueva: el gate en marcha y su estado, una primera vez" waitfor 60 gate_state empty
+    sleep 5
+    check "el permiso de quitar, con la cuenta, y Arx purgado" purge_with_permit
+    check "otro arranque del TPM" swtpm_restart
+    fresh_install
+    check "el gate vuelve a arrancar" waitfor 60 systemctl is-active --quiet arx-gate
+    check "su estado: «reinstalled»" waitfor 30 gate_state reinstalled
+    check "aviso alto de reinstalación (no el crítico del estado desaparecido)" waitfor 90 \
+        bash -c "grep -q 'Arx is installed again on a server whose TPM it used before' /var/lib/arx/incidents.jsonl \
+                 && ! grep -q 'state disappeared' /var/lib/arx/incidents.jsonl"
+    check "y sin aflojar nada: la autoprotección que hace cumplir, puesta" \
+        gate_q "not str(r.get('why') or '').startswith('off')"
+fi
+
 remove_arx
 echo "migrate-upgrade ($KIND): $PASS bien, $FAIL mal"
 [ "$FAIL" = 0 ]

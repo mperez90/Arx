@@ -7507,6 +7507,16 @@ ES = {
         "autoprotección compara con lo que selló, como siempre",
     "Arx's gate is restarting: waiting for it to take this change…":
         "el gate de Arx se está reiniciando: esperando a que tome este cambio…",
+    "Arx is installed again on a server whose TPM it used before; it was removed or taken back with a permit in an "
+    "earlier boot: self-protection takes from the disk only what does not loosen it":
+        "Arx vuelve a instalarse en un servidor cuyo TPM ya usó; se quitó o se bajó de versión con permiso en un "
+        "arranque anterior: la autoprotección solo toma del disco lo que no la afloja",
+    "if you reinstalled Arx, make the configuration yours:  sudo arx protect adopt  · if you did not, someone "
+    "reinstalled it":
+        "si reinstalaste Arx, haz tuya la configuración:  sudo arx protect adopt  · si no fuiste tú, alguien lo "
+        "reinstaló",
+    "its gate came back as a new installation after Arx was removed or taken back with a permit":
+        "su gate volvió como una instalación nueva tras quitar Arx o bajarlo de versión con permiso",
     "Arx's gate sealed its state on this server":
         "el gate de Arx selló su estado en este servidor",
     "its gate was restarted without the sealed state it had: someone with root may have deleted it while the gate was "
