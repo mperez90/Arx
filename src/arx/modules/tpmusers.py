@@ -131,18 +131,40 @@ def exe_inodes(mounts: list | None = None) -> dict[str, list]:
 
 
 def _ident(path: str) -> tuple[int, int] | None:
-    """(inodo, generación) de lo que hay en esa ruta (también /proc/1/exe o /proc/1/fd/N), abierto para leer."""
+    """(inodo, generación) de lo que hay en esa ruta (también /proc/1/exe o /proc/1/fd/N), abierto para leer. None si
+    no se abre o si su sistema de ficheros no da la generación (rev-gatepin14, N2): sin ella, un inodo reutilizado no se
+    distingue del que pasó, y lo que no se distingue no pasa nunca (lo dice arx doctor: no_generation)."""
     from arx.modules import bpflsm
     try:
         fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0))
     except OSError:
         return None
     try:
-        return os.fstat(fd).st_ino, bpflsm.file_generation(fd)
+        gen = bpflsm.file_generation_or_none(fd)
+        return None if gen is None else (os.fstat(fd).st_ino, gen)
     except OSError:
         return None
     finally:
         os.close(fd)
+
+
+def no_generation() -> list[str]:
+    """Las rutas de EXES que hay aquí y cuyo sistema de ficheros no da la generación del inodo (tmpfs, overlayfs): con
+    protect.tpm_strict, el núcleo no las deja abrir el TPM (para arx doctor)."""
+    from arx.modules import bpflsm
+    out = []
+    for _name, paths in EXES:
+        for p in paths:
+            try:
+                fd = os.open(p, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0))
+            except OSError:
+                continue
+            try:
+                if bpflsm.file_generation_or_none(fd) is None:
+                    out.append(p)
+            finally:
+                os.close(fd)
+    return out
 
 
 EXECUTOR = ("/usr/lib/systemd/systemd-executor", "/lib/systemd/systemd-executor")

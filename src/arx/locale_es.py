@@ -10587,4 +10587,10 @@ ES = {
     "a TPM user is what its signed package installed, unchanged: the package manager replaces it, nobody writes over it":
         "un usuario del TPM es lo que instaló su paquete firmado, sin tocar: el gestor de paquetes lo sustituye, nadie "
         "escribe encima",
+    "on its filesystem Arx cannot tell these from a reused inode, so the kernel never lets them open the TPM{strict}: "
+    "{paths}":
+        "en su sistema de ficheros Arx no los distingue de un inodo reutilizado, así que el núcleo nunca les deja abrir el "
+        "TPM{strict}: {paths}",
+    " (with protect.tpm_strict)":
+        " (con protect.tpm_strict)",
 }

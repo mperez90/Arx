@@ -1775,7 +1775,7 @@ class Keeper:
                 self.totp_saved = held
         if self.sec is not None and self.totp_inode is not None:
             try:
-                self.sec.set_files({self._totp_guard_key()})
+                self.sec.set_files({self._totp_guard_key()} | self._auth_guard())
             except Exception as _err:  # noqa: BLE001 - el núcleo suma; el fichero ya es 0600
                 vitals.swallowed("selfprotect.Keeper._sync_totp", _err)
                 pass
@@ -1832,7 +1832,7 @@ class Keeper:
         dropped = self.sec is None
         if self.sec is not None:
             try:
-                self.sec.set_files({(*ino, gen)})
+                self.sec.set_files({(*ino, gen)} | self._auth_guard())
                 dropped = True
             except Exception as _err:  # noqa: BLE001 - si el núcleo aún lo lista, el de antes se queda aparte
                 vitals.swallowed("selfprotect.Keeper._write_totp", _err)
@@ -1936,14 +1936,15 @@ class Keeper:
         known = getattr(self, "totp_gen", None)
         if known and known[0] == self.totp_inode:
             key = (*tuple(self.totp_inode), known[1])
+            listed = set(getattr(self.sec, "files", None) or ())
             if not key[2] or getattr(self.sec, "schema", bpflsm.SET_SCHEMA) < bpflsm.GEN_SCHEMA or \
-                    key in set(getattr(self.sec, "files", None) or ()):
+                    (key in listed and self._auth_guard() <= listed):
                 return
         else:
             key = self._totp_guard_key()
             if not key[2]:
                 return
-        self.sec.set_files({key})
+        self.sec.set_files({key} | self._auth_guard())
 
     def _establish_secrets(self, force: bool = False) -> None:
         """`force`: un conjunto nuevo aunque otro siga ocupado (se dejan atrás los secretos que guarda: ver
@@ -1960,6 +1961,8 @@ class Keeper:
                     raise ValueError(name)
                 self.sec = bpflsm.SecretGuard.adopt(os.path.join(bpflsm.pin_root(), name), ho.get("ids") or {})
                 self.sec_state = "kernel"
+                if getattr(self, "_auth_recheck", None) is not None:
+                    self._auth_recheck_at = 0.0     # registrado ya: lee tpm-auth.key y comprueba su estado enseguida
             except (OSError, ValueError, TypeError) as e:
                 self.sec_state = f"waiting: handover refused ({type(e).__name__})"
         occupied = [p for p in sets if (self.sec is None or p != self.sec.path) and _set_occupied(p)]
@@ -2004,7 +2007,7 @@ class Keeper:
                 self.totp_inode = _totp_ident()
             if self.totp_inode is not None:
                 with contextlib.suppress(Exception):
-                    self.sec.set_files({self._totp_guard_key()})   # el de ahora, antes de quitar los vacantes
+                    self.sec.set_files({self._totp_guard_key()} | self._auth_guard())   # antes de quitar los vacantes
         for p in sets:
             if p != self.sec.path and not _set_occupied(p):
                 # 0.1.2 (gatepin): una actualización del paquete no deja el conjunto vacante (el relevo lo sujeta y se
@@ -2055,6 +2058,32 @@ class Keeper:
         if probed.get("path") != path or time.monotonic() - float(probed.get("at") or 0) > PROBE_VALID_S:
             return "not probed"
         return set_not_arx(path, registered=True)
+
+    def _auth_guard(self) -> set:
+        """rev-gatepin14 (U2): tpm-auth.key en el conjunto fijado (la abre solo el gate registrado o el relevo, también
+        con el gate parado): {(dispositivo, inodo, generación)}, o nada si aún no existe. La generación se lee una vez
+        por inodo, con el fichero abierto (lo lee el gate)."""
+        from arx import tpmseal
+        from arx.modules import bpflsm
+        path = tpmseal.auth_path()
+        try:
+            st = os.stat(path, follow_symlinks=False)
+        except OSError:
+            return set()
+        known = getattr(self, "_auth_gen", None)
+        if known and known[0] == (st.st_dev, st.st_ino):
+            return {known[1]}
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0))
+        except OSError:
+            return set()
+        try:
+            fst = os.fstat(fd)
+            key = (bpflsm.kernel_dev_of(fd, fst.st_dev), fst.st_ino, bpflsm.file_generation(fd))
+        finally:
+            os.close(fd)
+        self._auth_gen = ((fst.st_dev, fst.st_ino), key)
+        return {key}
 
     def _totp_guard_key(self) -> tuple:
         """(dispositivo, inodo, generación) del fichero de los secretos para el conjunto. La generación se lee con el
@@ -3125,6 +3154,8 @@ class Keeper:
         return {**st, "guarded": bool(self.sg is not None and getattr(self.sg, "tpm_guarded", False)),
                 "strict": bool(self.sg is not None and getattr(self.sg, "tpm_strict", False)),
                 "write_guarded": bool(self.sg is not None and getattr(self.sg, "exes_write_guarded", False)),
+                "truncate_guarded": list(getattr(self.sg, "exes_truncate_guarded", None) or []) if self.sg is not None
+                else [],
                 "strict_writes": sorted((getattr(self.sg, "strict_fds", None) or {})) if self.sg is not None else [],
                 "strict_stats": self.sg.strict_stats() if self.sg is not None and hasattr(self.sg, "strict_stats")
                 else {},
@@ -4284,6 +4315,10 @@ class Keeper:
         if op in ("authorize", "code") and self.accts.get("accounts"):
             with self.heavy:                      # scrypt, fuera del cerrojo del estado y de pocos en pocos
                 reply = self._authorize(req, pid, code_only=op == "code")
+        elif op in ("ring_seal", "ring_open"):
+            # rev-gatepin14 (U2): el llavero de los cebos (canaryecho) lo sella y lo abre el gate, el único que lee
+            # tpm-auth.key. Solo para el guardián; fuera del cerrojo del estado (el TPM tarda)
+            reply = ring_answer(req) if is_service_now(pid) else {"ok": False, "why": "guardian"}
         elif op == "authored" and is_service(pid):
             # B101: el guardián pregunta por un inodo (fuera del cerrojo del estado: puede esperar a que el gate lea su
             # cola hasta el cierre de ese fichero)
@@ -4595,7 +4630,11 @@ class Keeper:
         # estado falsificado ni una llave perdida. Se vuelve a comprobar cada AUTH_RECHECK_S; mientras, lo remoto
         # espera (sin TPM no se sabe si el estado es el bueno) y los contadores de las llaves sk- no se toman
         self._auth_recheck = raw if verdict == "unavailable" else None
-        if verdict == "unavailable":
+        # U2: el núcleo no le deja leer aún tpm-auth.key: la lista un conjunto fijado que otro le pasará (un reinicio
+        # del gate o una actualización). Se comprueba en cuanto lo reciba; si no llega en AUTH_HANDOVER_S, se dice
+        self._auth_handover = verdict == "unavailable" and _auth_denied()
+        self._auth_handover_at = time.monotonic()
+        if verdict == "unavailable" and not self._auth_handover:
             early.append({"at": time.time(), "action": "self_state_unchecked", "file": "gate-auth.json"})
         prepared = False
         if verdict == "key_lost":
@@ -4716,6 +4755,11 @@ class Keeper:
         from arx import throttle, tpmseal
         verdict, d = tpmseal.state_open(GATE_SEAL, dict(raw))
         if verdict == "unavailable":
+            if getattr(self, "_auth_handover", False) and \
+                    time.monotonic() - getattr(self, "_auth_handover_at", 0.0) > AUTH_HANDOVER_S:
+                self._auth_handover = False
+                with self.lock:
+                    self.events.append({"at": now, "action": "self_state_unchecked", "file": "gate-auth.json"})
             return
         self._auth_recheck = None
         self.auth_seal = verdict
@@ -6195,6 +6239,41 @@ def _number(kind):
 _INT, _FLOAT = _number(int), _number(float)
 
 
+RING_NAME = "arx-canary-keys"   # lo único que el gate sella o abre para otro: el llavero de los cebos
+RING_MAX = 512 * 1024
+
+
+def ring_answer(req: dict) -> dict:
+    """En el gate (U2): sella («ring_seal») o abre («ring_open») el llavero de los cebos con el TPM. Solo ese nombre: un
+    sobre de otra cosa (el estado del gate, los secretos de las cuentas) no abre con él."""
+    from arx import tpmseal
+    try:
+        data = base64.b64decode(str(req.get("data") or ""), validate=True)
+    except ValueError:
+        return {"ok": False, "why": "data"}
+    if len(data) > RING_MAX:
+        return {"ok": False, "why": "big"}
+    try:
+        out = tpmseal.seal(RING_NAME, data) if req.get("op") == "ring_seal" else tpmseal.unseal(RING_NAME, data)
+    except tpmseal.SealUnavailable:
+        return {"ok": False, "why": "unavailable"}
+    except ValueError:
+        return {"ok": False, "why": "invalid"}
+    return {"ok": True, "data": base64.b64encode(out).decode("ascii")}
+
+
+def _auth_denied() -> bool:
+    """¿El núcleo le niega a este proceso abrir tpm-auth.key? (la lista un conjunto fijado en el que aún no está)"""
+    from arx import tpmseal
+    try:
+        with open(tpmseal.auth_path(), "rb"):
+            return False
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+
+
 def loads_request(text: str):
     """Una petición al gate (W1): JSON sin claves repetidas ni números de más de NUMBER_CHARS_MAX caracteres (también en
     las versiones de Python sin tope de cifras al leer un entero)."""
@@ -7626,6 +7705,8 @@ TPM_KEEP_MAX_S = 600.0    # lo de antes de una actualización que PID 1 sigue us
 MEND_WAIT_S = 30.0               # pinguard: un enlace del conjunto que no se pudo reponer, otra vez pasado esto…
 MEND_WAIT_MAX_S = 3600.0         # …doblándose hasta una hora
 AUTH_RECHECK_S = 30.0      # A1: el estado del gate que no se pudo comprobar al arrancar, otra vez cada 30 s
+AUTH_HANDOVER_S = 60.0     # U2: lo que se espera el conjunto que le deja leer tpm-auth.key antes de decir que no se
+                           # comprobó
 
 
 # Verificación de 0c8abc4, punto 3: herramientas de copia de seguridad, de integridad y antivirus que recorren /var/lib.

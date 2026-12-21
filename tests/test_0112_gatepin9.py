@@ -249,6 +249,7 @@ class Rev9TheGenerationAfterTheSchema(unittest.TestCase):
         k.lock, k.events = __import__("threading").Lock(), []
         k._me = lambda: (1, 2)
         k._registered = lambda: True
+        k._auth_guard = lambda: set()           # sin tpm-auth.key en este disco de mentira
 
         def guard_key():
             k.totp_gen = ((8, 77), 5)
@@ -1224,6 +1225,117 @@ class WithStrictNothingWritesALaterTpmUser(unittest.TestCase):
             sg.protect_devices(strict=True)
             sg.protect_devices(strict=False)
         self.assertEqual(calls, [True, False])
+
+
+class Rev14TruncateGenerationAndLoading(unittest.TestCase):
+    """rev-gatepin14: truncar un ejecutable de la lista (N1), lo que no da la generación (N2) y lo que pedían los
+    mutantes q4, q7, q8, q9 y q12."""
+    OFF = {"f_mode": 8, "f_inode": 16, "i_ino": 24, "i_sb": 32, "s_dev": 40, "i_generation": 80, "path_dentry": 8,
+           "d_inode": 48, "open": 100, "ptrunc": 104, "ftrunc": 105}
+
+    @staticmethod
+    def insns(code):
+        import struct
+        return [(c[0], c[1], struct.unpack("<h", c[2:4])[0], struct.unpack("<i", c[4:8])[0])
+                for c in (code[i:i + 8] for i in range(0, len(code), 8))]
+
+    def test_truncate_by_path_and_by_descriptor(self):
+        by_path = self.insns(bpflsm.truncate_program(self.OFF, 3, 4, 5, 7, True))
+        self.assertEqual(by_path[2][:3], (0x79, 1 << 4 | 1, 8), "path->dentry")
+        self.assertIn((0x79, 1 << 4 | 2, 48, 0), by_path, "dentry->d_inode")
+        by_fd = self.insns(bpflsm.truncate_program(self.OFF, 3, 4, 5, 7, False))
+        self.assertEqual(by_fd[2][:3], (0x79, 1 << 4 | 2, 16), "file->f_inode")
+        for ins in (by_path, by_fd):
+            self.assertIn((0x18, 1 << 4 | 1, 0, 7), ins)
+            self.assertIn((0xB7, 7, 0, bpflsm.EXEW_MARK), ins)
+
+    def test_no_role_so_not_even_arx_children(self):
+        """q4: lo que niega escribir un ejecutable de la lista no deja pasar a los hijos de Arx (sin rol en [r10-8])."""
+        for code in (bpflsm.exewrite_program(self.OFF, 3, 4, 5, 7), bpflsm.truncate_program(self.OFF, 3, 4, 5, 7, True),
+                     bpflsm.permwrite_program(self.OFF, 3, 4, 5, 7)):
+            ins = self.insns(code)
+            mark = ins.index((0xB7, 7, 0, bpflsm.EXEW_MARK))
+            self.assertEqual(ins[mark - 1], (0x62, 10, -8, 0), "st_w [r10-8], 0 justo antes")
+
+    def test_the_self_guard_loads_them_with_the_list(self):
+        """q8: con la lista del TPM, SelfGuard carga el de abrir para escribir y los de truncar que admita el núcleo."""
+        sg = bpflsm.SelfGuard.__new__(bpflsm.SelfGuard)
+        sg.off, sg.exes_fd, sg.protect_fd, sg.state_fd, sg.tries_fd = dict(self.OFF), 7, 3, 4, 5
+        sg.tpm_guarded, sg.fds = True, []
+        loads = []
+        with mock.patch.object(bpflsm, "prog_load", lambda code, btf, name: loads.append((btf, name)) or (60, "")), \
+                mock.patch.object(bpflsm, "attach", lambda fd: 160):
+            sg._load_exe_writes()
+        self.assertTrue(sg.exes_write_guarded)
+        self.assertEqual(sg.exes_truncate_guarded, ["ptrunc", "ftrunc"])
+        self.assertEqual([b for b, _n in loads], [100, 104, 105])
+        sg2 = bpflsm.SelfGuard.__new__(bpflsm.SelfGuard)
+        sg2.off, sg2.exes_fd, sg2.tpm_guarded, sg2.fds = dict(self.OFF), None, False, []
+        sg2._load_exe_writes()
+        self.assertEqual((sg2.exes_write_guarded, sg2.exes_truncate_guarded), (False, []))
+
+    def test_pid1_held_matches_the_descriptor_inode(self):
+        """q7: un descriptor del ejecutor que, abierto, ya es otro inodo (lo cambiaron entre fdinfo y abrirlo), no cuenta."""
+        import shutil
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "fd"))
+        os.makedirs(os.path.join(d, "fdinfo"))
+        os.symlink("/usr/lib/systemd/systemd-executor (deleted)", os.path.join(d, "fd", "9"))
+        with open(os.path.join(d, "fdinfo", "9"), "w", encoding="utf-8") as f:
+            f.write("pos:\t0\nflags:\t012000000\nmnt_id:\t25\nino:\t88804\n")
+        with open(os.path.join(d, "mountinfo"), "w", encoding="utf-8") as f:
+            f.write("25 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw\n")
+        with mock.patch.object(tpmusers, "_ident", lambda p: (99999, 5)):
+            self.assertEqual(tpmusers.pid1_held(proc=d), {})
+        with mock.patch.object(tpmusers, "_ident", lambda p: (88804, 5)):
+            self.assertEqual(list(tpmusers.pid1_held(proc=d)), [(88804, (253 << 20) | 1, 5)])
+
+    def test_exe_inodes_carry_the_generation_and_without_it_nothing_passes(self):
+        """q12 y N2: exe_inodes da [inodo, dispositivo, generación]; sin generación legible (tmpfs, overlayfs) la ruta
+        no está, así que no pasa nunca, y arx doctor lo dice (no_generation)."""
+        exe = "/usr/lib/systemd/systemd-executor"
+        with mock.patch.object(tpmusers, "EXES", (("systemd-executor", (exe,)),)), \
+                mock.patch.object(tpmusers, "_ident", lambda p: (4242, 9)), \
+                mock.patch.object(tpmusers, "kernel_dev_of", lambda p, mounts=None: 77):
+            self.assertEqual(tpmusers.exe_inodes([]), {exe: [4242, 77, 9]})
+        with mock.patch.object(tpmusers, "EXES", (("systemd-executor", (exe,)),)), \
+                mock.patch.object(tpmusers, "_ident", lambda p: None), \
+                mock.patch.object(tpmusers, "kernel_dev_of", lambda p, mounts=None: 77):
+            self.assertEqual(tpmusers.exe_inodes([]), {})
+
+    def test_ident_without_generation_is_none(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile() as f:
+            with mock.patch.object(bpflsm, "file_generation_or_none", lambda fd: None):
+                self.assertIsNone(tpmusers._ident(f.name))
+            with mock.patch.object(bpflsm, "file_generation_or_none", lambda fd: 3):
+                self.assertEqual(tpmusers._ident(f.name), (os.stat(f.name).st_ino, 3))
+            with mock.patch.object(tpmusers, "EXES", (("x", (f.name,)),)), \
+                    mock.patch.object(bpflsm, "file_generation_or_none", lambda fd: None):
+                self.assertEqual(tpmusers.no_generation(), [f.name])
+
+    def test_doctor_says_what_never_passes(self):
+        from arx.modules import doctor
+        gate = {"tpm": {"tpm2": True, "nv": True, "secure_boot": True, "strict": True}}
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: gate), \
+                mock.patch.object(tpmusers, "detect", lambda: []), \
+                mock.patch.object(tpmusers, "no_generation", lambda: ["/usr/lib/systemd/systemd-executor"]):
+            got = doctor.check_tpm({})
+        self.assertIn("/usr/lib/systemd/systemd-executor", got["detail"])
+        self.assertIn("reutilizado", got["detail"])
+
+    def test_the_texts_say_what_happened(self):
+        """q9: los textos de self_tpm_exe dicen lo que pasó (cambiado en su sitio, cambiado lo de antes, sin re-ejecutar o
+        un descriptor dejado a PID 1)."""
+        out = {f["fp_key"].split("|")[2]: f["detail"] for f in selfprotect.findings(
+            [{"action": "self_tpm_exe", "why": w, "name": "systemd-executor", "path": "/x"}
+             for w in ("changed", "kept_changed", "kept_long")])}
+        self.assertIn("cambió en su sitio", out["changed"])
+        self.assertIn("cambió su contenido", out["kept_changed"])
+        self.assertIn("no se re-ejecutó", out["kept_long"])
+        self.assertIn("descriptor", out["kept_long"])
 
 
 class ThePostInvokeNeverStopsDpkg(unittest.TestCase):
