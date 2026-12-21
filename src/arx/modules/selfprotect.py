@@ -3128,9 +3128,19 @@ class Keeper:
             report: dict = {}
             self._tpm_sig = tpmusers.exe_stats()
             exes = tpmusers.allowed_exes(report)
+            # lo que pasaba y PID 1 sigue usando aunque ya no esté en su ruta (su binario y el systemd-executor de antes
+            # de una actualización, hasta que se re-ejecuta): sigue en la lista mientras lo tenga
+            before = getattr(self, "_tpm_passed", None) or {}
+            old = {k: v for k, v in before.items() if k not in exes}
+            held = tpmusers.pid1_held() if old else set()
+            kept = {k: v for k, v in old.items() if k in held}
+            exes = {**exes, **kept}
+            self._tpm_passed = dict(exes)
             self.sg.allow_tpm_exes(exes)
             self._tpm_allowed_paths = dict(report.get("allowed") or {})
             self._tpm_checked = {"inodes": report.get("inodes") or {}, "waiting": sorted(report.get("unknown") or {})}
+            if report.get("unknown") or kept:   # lo que aún no se sabe o lo de antes, otra vez en TPM_RETRY_S
+                self._tpm_exes_at -= TPM_EXES_EVERY_S - TPM_RETRY_S
             return exes
 
     def _tell_origins(self, tpm_origins: dict) -> bool:
@@ -7495,6 +7505,7 @@ def bpflsm_dev_mark() -> int:
 
 TPM_EXES_EVERY_S = 60.0
 TPM_CHECK_EVERY_S = 1.0   # tpm_check (lo pide tpm-sync al terminar dpkg): la lista, rehecha como mucho esto a menudo
+TPM_RETRY_S = 5.0         # con rutas sin veredicto (unas listas de dpkg que no contestaban), la lista otra vez a esto
 MEND_WAIT_S = 30.0               # pinguard: un enlace del conjunto que no se pudo reponer, otra vez pasado esto…
 MEND_WAIT_MAX_S = 3600.0         # …doblándose hasta una hora
 AUTH_RECHECK_S = 30.0      # A1: el estado del gate que no se pudo comprobar al arrancar, otra vez cada 30 s

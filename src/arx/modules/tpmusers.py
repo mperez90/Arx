@@ -129,6 +129,65 @@ def exe_inodes(mounts: list | None = None) -> dict[str, list]:
     return out
 
 
+def pid1_held(proc: str = "/proc/1", limit: int = 4096) -> set[tuple[int, int]]:
+    """(inodo, dispositivo del núcleo) de los ejecutables de EXES que PID 1 tiene en ejecución o abiertos, también los
+    que ya no están en su ruta: tras una actualización, systemd sigue con su binario de antes y con el systemd-executor
+    de antes (lo guarda abierto y lanza con él cada servicio) hasta que se re-ejecuta. Sin seguir los enlaces mágicos
+    (ni abrir lo que apuntan): readlink, fdinfo y maps."""
+    want = {q for _n, ps in EXES for q in ps}
+    out: set[tuple[int, int]] = set()
+    devs = {}
+    for mid, dev in _mount_ids(f"{proc}/mountinfo"):
+        devs[mid] = dev
+    try:
+        fds = os.listdir(f"{proc}/fd")[:limit]
+    except OSError:
+        fds = []
+    for n in fds:
+        try:
+            target = os.readlink(f"{proc}/fd/{n}")
+        except OSError:
+            continue
+        if target.removesuffix(" (deleted)") not in want:
+            continue
+        info = {}
+        try:
+            with open(f"{proc}/fdinfo/{n}", encoding="utf-8", errors="replace", newline="\n") as f:
+                for line in f:
+                    k, _, v = line.partition(":")
+                    info[k.strip()] = v.strip()
+            ino, mid = int(info["ino"]), int(info["mnt_id"])
+        except (OSError, KeyError, ValueError):
+            continue
+        if mid in devs:
+            out.add((ino, devs[mid]))
+    try:
+        with open(f"{proc}/maps", encoding="utf-8", errors="replace", newline="\n") as f:
+            for line in f:
+                parts = line.split(None, 5)
+                if len(parts) == 6 and parts[5].strip().removesuffix(" (deleted)") in want and ":" in parts[3]:
+                    major, minor = (int(x, 16) for x in parts[3].split(":", 1))
+                    out.add((int(parts[4]), (major << 20) | minor))
+    except (OSError, ValueError):
+        pass
+    return out
+
+
+def _mount_ids(path: str) -> list[tuple[int, int]]:
+    """(id del montaje, dispositivo del superbloque en el formato del núcleo) de un mountinfo."""
+    out = []
+    try:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+            for line in f:
+                parts = line.split()
+                if len(parts) >= 3 and ":" in parts[2]:
+                    major, minor = (int(x) for x in parts[2].split(":", 1))
+                    out.append((int(parts[0]), (major << 20) | minor))
+    except (OSError, ValueError):
+        return []
+    return out
+
+
 def origins() -> dict[str, bool]:
     """En el guardián (que puede preguntar a apt): de los dueños de los ejecutables de EXES que hay aquí, si la versión
     instalada la sirve un repositorio firmado. Se lo manda al gate, que no lanza procesos (provenance.tell_origins)."""

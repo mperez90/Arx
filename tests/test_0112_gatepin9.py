@@ -518,6 +518,46 @@ class TheTpmListFollowsAnUpdate(unittest.TestCase):
         k._tpm_recompute()
         self.assertEqual((k._tpm_checked["waiting"], dict(k.sg.tpm_exes)), ([], {}))
 
+    def test_what_pid1_still_runs_keeps_passing_until_it_reexecutes(self):
+        """Tras una actualización, systemd lanza cada servicio con el systemd-executor de antes (lo tiene abierto) hasta
+        que se re-ejecuta: ese inodo, que pasaba, sigue en la lista mientras PID 1 lo tenga; después, fuera."""
+        w, k = self.world(), self.keeper()
+        k._tpm_recompute()
+        w.ino, w.verdicts[200] = 200, True
+        held = {(100, 7)}
+        with mock.patch.object(tpmusers, "pid1_held", lambda: set(held)):
+            k._tpm_recompute()
+            self.assertEqual(set(k.sg.tpm_exes), {(100, 7), (200, 7)}, "el de antes, mientras PID 1 lo use")
+            held.clear()                         # systemctl daemon-reexec
+            k._tpm_recompute()
+            self.assertEqual(set(k.sg.tpm_exes), {(200, 7)})
+        w.ino, w.verdicts[300] = 300, False
+        with mock.patch.object(tpmusers, "pid1_held", lambda: {(200, 7)}):
+            k._tpm_recompute()
+        self.assertEqual(set(k.sg.tpm_exes), {(200, 7)}, "lo que pasaba sigue mientras lo use PID 1; lo nuevo que no pasa, no")
+        with mock.patch.object(tpmusers, "pid1_held", lambda: {(999, 7)}):
+            k._tpm_recompute()
+        self.assertEqual(set(k.sg.tpm_exes), set(), "lo que PID 1 tenga y nunca pasó, nunca")
+
+    def test_what_is_not_known_yet_is_looked_at_again_soon(self):
+        w, k = self.world(), self.keeper()
+        w.verdicts = {}
+        with mock.patch.object(selfprotect.time, "time", lambda: 1000.0):
+            k._sync_tpm({})
+        calls = []
+        real = k._tpm_recompute
+        k._tpm_recompute = lambda now=None: calls.append(now) or real(now)
+        with mock.patch.object(selfprotect.time, "time", lambda: 1000.0 + selfprotect.TPM_RETRY_S + 0.1):
+            k._sync_tpm({})
+        self.assertEqual(len(calls), 1, "a los TPM_RETRY_S, no a los TPM_EXES_EVERY_S")
+        w.verdicts = {100: True}
+        with mock.patch.object(selfprotect.time, "time", lambda: 1000.0 + 2 * selfprotect.TPM_RETRY_S + 0.3):
+            k._sync_tpm({})
+        self.assertEqual(len(calls), 2)
+        with mock.patch.object(selfprotect.time, "time", lambda: 1000.0 + 4 * selfprotect.TPM_RETRY_S):
+            k._sync_tpm({})
+        self.assertEqual(len(calls), 2, "con todo juzgado, a su ritmo")
+
     def test_a_new_tpm_user_holds_tpm_sync_until_the_guardian_tells(self):
         """Un paquete recién instalado que usa el TPM (tpm2-abrmd, keylime): su ejecutable aparece sin veredicto;
         tpm-sync no dice «ok» hasta que el guardián dice su origen y el gate lo juzga."""
@@ -832,6 +872,32 @@ class TheVerdictSaysWhatIsNotKnownYet(unittest.TestCase):
         def broken(p):
             raise RuntimeError("x")
         self.assertIs(self.run_verdict(True, False, owner=broken), False)
+
+
+class WhatPid1Holds(unittest.TestCase):
+    """tpmusers.pid1_held, de un /proc de mentira: los ejecutables del TPM que PID 1 tiene abiertos (por fdinfo, sin
+    abrir lo que apuntan) o en ejecución (por maps), también los ya borrados de su ruta."""
+
+    def test_open_and_mapped_also_deleted(self):
+        import shutil
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "fd"))
+        os.makedirs(os.path.join(d, "fdinfo"))
+        for n, target, ino, mnt in (("9", "/usr/lib/systemd/systemd-executor (deleted)", 88804, 25),
+                                    ("10", "/etc/passwd", 5, 25), ("11", "/usr/sbin/tpm2-abrmd", 2013, 99)):
+            os.symlink(target, os.path.join(d, "fd", n))
+            with open(os.path.join(d, "fdinfo", n), "w", encoding="utf-8") as f:
+                f.write(f"pos:\t0\nflags:\t02000000\nmnt_id:\t{mnt}\nino:\t{ino}\n")
+        with open(os.path.join(d, "mountinfo"), "w", encoding="utf-8") as f:
+            f.write("25 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw\n")
+        with open(os.path.join(d, "maps"), "w", encoding="utf-8") as f:
+            f.write("aaaa-bbbb r--p 00000000 fd:01 88782                      /usr/lib/systemd/systemd (deleted)\n"
+                    "cccc-dddd r--p 00000000 fd:01 77                         /usr/lib/libc.so.6\n")
+        got = tpmusers.pid1_held(proc=d)
+        dev = (253 << 20) | 1
+        self.assertEqual(got, {(88804, dev), (88782, dev)}, "el de antes abierto y el binario en ejecución; nada más")
 
 
 class ThePostInvokeNeverStopsDpkg(unittest.TestCase):
