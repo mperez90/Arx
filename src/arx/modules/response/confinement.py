@@ -12,6 +12,7 @@ from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import procid, recon, vitals
 from arx.modules.response import _base, actuators, blocking, freezer, intents, nft, policy
+from arx.textio import textlines
 
 
 # ── confinamiento (decisión E): el programa sigue, pero no sale a la red ──────
@@ -122,8 +123,8 @@ def _strip_arx_nftset(name: str) -> bool:
     se quita): la lista del administrador (en su unidad o en sus drop-ins) vuelve a valer tal cual."""
     path = os.path.join(_SYSTEMD_CONTROL_DIR, f"{name}.d", "50-NFTSet.conf")
     try:
-        with open(path, encoding="utf-8", errors="replace") as fh:
-            lines = fh.read(65536).splitlines()
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as fh:
+            lines = textlines(fh.read(65536))
     except OSError:
         return False
     if not any(_ARX_NFTSET.match(ln.strip()) for ln in lines):
@@ -183,7 +184,7 @@ def _unpin_ssh_live() -> None:
                              capture_output=True, text=True, timeout=15).stdout or ""
     except (OSError, subprocess.TimeoutExpired):
         return
-    for line in out.splitlines():
+    for line in textlines(out):
         if _SSH_LIVE_MARK not in line:
             continue
         m = re.search(r"handle (\d+)", line)
@@ -226,7 +227,7 @@ def _resolve(host: str) -> list[str]:
 
 def _read_text(path: str) -> str:
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
             return f.read(65536)
     except OSError:
         return ""
@@ -417,7 +418,7 @@ def _pinned_units() -> list[str]:
             names = list(fnames) if fnames else [n for n in os.listdir(os.path.join(base, d)) if n.endswith(".conf")]
             for n in names:
                 try:
-                    with open(os.path.join(base, d, n), encoding="utf-8", errors="replace") as f:
+                    with open(os.path.join(base, d, n), encoding="utf-8", errors="replace", newline="\n") as f:
                         text = f.read(4096)
                 except OSError:
                     continue
@@ -497,7 +498,7 @@ def _can_confine() -> bool:
 
 def _cgroup_of(pid: int) -> str | None:
     try:
-        for line in open(f"/proc/{pid}/cgroup", encoding="utf-8"):
+        for line in open(f"/proc/{pid}/cgroup", encoding="utf-8", newline="\n"):
             if line.startswith("0::"):
                 return line.strip()[3:].strip("/")
     except OSError:
@@ -689,6 +690,11 @@ def _confine(exe: str, pids: list[int], finding: dict) -> tuple[str, dict | None
             return "", None, left
         w.commit(revert)
     what = [u["unit"] for u in revert["units"]] + [f"pid {s['pid']}" for s in revert["scopes"]]
+    if (finding.get("target") or {}).get("until_trusted"):
+        # H20 (campo rc3): una actualización que se está probando: su red vuelve sola si pasa (lo de smbd tras libtalloc2)
+        return (tr("confined without outbound network: {what}. It keeps running; its network comes back by itself "
+                   "when the update passes the trust checks (if it fails them, you decide)", what=", ".join(what))), \
+            revert, left
     return (tr("confined without outbound network: {what}. It keeps running; it does not expire, "
                "you decide", what=", ".join(what))), revert, left
 

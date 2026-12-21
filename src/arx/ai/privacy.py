@@ -31,7 +31,7 @@ def _own_ips() -> set[str]:
     except Exception:  # noqa: BLE001 - sin ellas, se tapan las internas como siempre
         pass
     try:
-        with open("/proc/net/if_inet6", encoding="ascii") as f:
+        with open("/proc/net/if_inet6", encoding="ascii", newline="\n") as f:
             for line in f:
                 raw = line.split()[0] if line.split() else ""
                 if len(raw) == 32:
@@ -78,7 +78,7 @@ class Anonymizer:
     def _accounts() -> set[str]:
         out = set()
         try:
-            with open("/etc/passwd", encoding="utf-8", errors="replace") as f:
+            with open("/etc/passwd", encoding="utf-8", errors="replace", newline="\n") as f:
                 for line in f:
                     name = line.split(":", 1)[0]
                     if name and name not in _KEEP_USERS and len(name) > 2:

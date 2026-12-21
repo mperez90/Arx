@@ -82,9 +82,9 @@ def _rm(args) -> int:
 def _test(args) -> int:
     from arx.modules import sigma
     try:
-        with open(args.rule, encoding="utf-8") as f:
+        with open(args.rule, encoding="utf-8", newline="\n") as f:
             rule = sigma.Rule(sigma.load_yaml(f.read()), args.rule)
-        with open(args.event, encoding="utf-8") as f:
+        with open(args.event, encoding="utf-8", newline="\n") as f:
             event = json.load(f)
     except (OSError, ValueError) as e:
         print(tr("✗ {e}", e=printable(str(e))))

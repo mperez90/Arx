@@ -226,7 +226,7 @@ def exposed_units(rep: dict | None = None) -> list[str]:
         if not m:
             continue
         try:
-            with open(f"/proc/{m.group(1)}/cgroup") as f:
+            with open(f"/proc/{m.group(1)}/cgroup", newline="\n") as f:
                 cg = next((ln[3:].strip() for ln in f if ln.startswith("0::")), "")
         except OSError:
             continue
@@ -565,7 +565,7 @@ def _ports_of(unit: str) -> set[str]:
             if not m:
                 continue
             try:
-                with open(f"/proc/{m.group(1)}/cgroup") as f:
+                with open(f"/proc/{m.group(1)}/cgroup", newline="\n") as f:
                     if any(ln.strip().endswith("/" + unit) for ln in f):
                         out.add(str(p.get("local") or "").rsplit(":", 1)[-1])
             except OSError:

@@ -39,6 +39,7 @@ import time
 
 from arx import config, runcmd
 from arx.i18n import tr
+from arx.textio import textlines
 
 EVERY_S = 3600
 MAX_IDLE_SKIPS = 2
@@ -98,12 +99,12 @@ def mounts(text: str | None = None) -> list[dict]:
     """Los montajes (/proc/self/mountinfo): punto, tipo y origen."""
     if text is None:
         try:
-            with open("/proc/self/mountinfo", encoding="utf-8", errors="replace") as f:
+            with open("/proc/self/mountinfo", encoding="utf-8", errors="replace", newline="\n") as f:
                 text = f.read()
         except OSError:
             return []
     out = []
-    for line in text.splitlines():
+    for line in textlines(text):
         left, sep, right = line.partition(" - ")
         a, b = left.split(), right.split()
         if not sep or len(a) < 5 or len(b) < 2:
@@ -142,7 +143,7 @@ def _is_lvm(source: str, sys_block: str = "/sys/block") -> bool:
         name = os.path.basename(os.path.realpath(source))
         if not name.startswith("dm-"):
             return False
-        with open(os.path.join(sys_block, name, "dm", "uuid"), encoding="ascii", errors="replace") as f:
+        with open(os.path.join(sys_block, name, "dm", "uuid"), encoding="ascii", errors="replace", newline="\n") as f:
             return f.read().startswith("LVM-")
     except OSError:
         return False
@@ -273,7 +274,7 @@ def existing(b: dict) -> set[str] | None:
         return None
     if kind == "lvm-thin":
         rc, txt = _run(["lvs", "--noheadings", "-o", "lv_name", b["vg"]], timeout=20)
-        return {n.strip() for n in txt.splitlines() if _name_re.match(n.strip())} if rc == 0 else None
+        return {n.strip() for n in textlines(txt) if _name_re.match(n.strip())} if rc == 0 else None
     return set()
 
 
@@ -344,7 +345,7 @@ def copy_version(b: dict, name: str, cfg: dict | None = None) -> tuple[str | Non
     prev_index = {}
     if prev_name:
         try:
-            with open(base / prev_name[0] / "index.json", encoding="utf-8") as f:
+            with open(base / prev_name[0] / "index.json", encoding="utf-8", newline="\n") as f:
                 prev_index = json.load(f)
         except (OSError, ValueError):
             prev_index = {}
@@ -508,7 +509,7 @@ class _View:
                 raise OSError(errno.EIO, "mount")
         if kind == "copies":
             try:
-                with open(_copies_root() / _rootkey(self.b["root"]) / self.name / "index.json", encoding="utf-8") as f:
+                with open(_copies_root() / _rootkey(self.b["root"]) / self.name / "index.json", encoding="utf-8", newline="\n") as f:
                     self.index = json.load(f)
             except (OSError, ValueError):
                 self.index = {}
@@ -673,7 +674,7 @@ def _alive(target: dict) -> bool:
     if not isinstance(pid, int) or pid <= 0:
         return False
     try:
-        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace") as f:
+        with open(f"/proc/{pid}/stat", encoding="ascii", errors="replace", newline="\n") as f:
             fields = f.read().rsplit(")", 1)[1].split()
         if isinstance(target.get("start"), int) and int(fields[19]) != target["start"]:
             return False   # otro proceso con ese pid
@@ -762,7 +763,7 @@ def find_incident(ref: str, tail_bytes: int = 8 << 20) -> tuple[str, dict] | Non
         with open(response._incidents_path(), "rb") as f:
             f.seek(0, os.SEEK_END)
             f.seek(max(0, f.tell() - tail_bytes))
-            lines = f.read().decode("utf-8", "replace").splitlines()
+            lines = textlines(f.read().decode("utf-8", "replace"))
     except OSError:
         return None
     for line in reversed(lines):

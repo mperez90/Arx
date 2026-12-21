@@ -31,6 +31,7 @@ import time
 from array import array
 
 from arx.modules import vitals
+from arx.textio import textlines
 
 NETLINK_SOCK_DIAG, SOCK_DIAG_BY_FAMILY = 4, 20
 NLM_F_REQUEST, NLM_F_DUMP = 0x1, 0x300
@@ -63,7 +64,7 @@ INET_DIAG_REQ_BYTECODE, INET_DIAG_BC_S_GE, INET_DIAG_BC_S_LE = 1, 2, 3
 
 def _ephemeral(path: str = "/proc/sys/net/ipv4/ip_local_port_range") -> tuple[int, int]:
     try:
-        with open(path, encoding="ascii") as f:
+        with open(path, encoding="ascii", newline="\n") as f:
             lo, hi = (int(x) for x in f.read().split()[:2])
         if 0 < lo <= hi < 65536:
             return lo, hi
@@ -173,7 +174,7 @@ def listen_ports_here() -> set[int]:
     out: set[int] = set()
     for name in ("tcp", "tcp6"):
         try:
-            with open(f"/proc/thread-self/net/{name}", encoding="ascii", errors="replace") as f:
+            with open(f"/proc/thread-self/net/{name}", encoding="ascii", errors="replace", newline="\n") as f:
                 next(f, None)
                 for line in f:
                     p = line.split()
@@ -244,9 +245,10 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
         if s.get("mark") == selfnet.OWN_MARK:
             # revisión #1: la marca de Arx en un socket que no es de Arx (CAP_NET_RAW basta para ponerla desde 5.17)
             own = _own_socket_inodes() if own is None else own
-            if s.get("inode") and str(s["inode"]) not in own and len(_foreign_marks) < 64:
+            if s.get("inode") and str(s["inode"]) not in own and not _arx_cgroup(s.get("cgroup")) \
+                    and len(_foreign_marks) < 64:
                 _foreign_marks.append({"uid": s.get("uid"), "inode": s.get("inode"), "dst": s.get("dst"),
-                                       "port": s.get("dport"), "netns": s.get("netns")})
+                                       "port": s.get("dport"), "netns": s.get("netns"), "cgroup": s.get("cgroup")})
             continue
         if s.get("sport") in listening or _skip(s["dst"], s["dport"]):
             continue
@@ -341,9 +343,9 @@ def _open_path():
 
 def _boot() -> tuple[str, float | None]:
     try:
-        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii", newline="\n") as f:
             boot = f.read(64).strip()
-        with open("/proc/stat", encoding="ascii") as f:
+        with open("/proc/stat", encoding="ascii", newline="\n") as f:
             btime = next((float(ln.split()[1]) for ln in f if ln.startswith("btime ")), None)
         return boot, btime
     except (OSError, ValueError, IndexError):
@@ -431,6 +433,18 @@ def _dns_saw_opening(cookies, now: float | None = None) -> bool:
 _foreign_marks: list[dict] = []
 
 
+def _arx_cgroup(cg_id) -> bool:
+    """H11 (campo rc3): ¿es el socket del cgroup del servicio de Arx (o de uno de sus hijos)? Lo dice el id del cgroup
+    que trae el propio socket (INET_DIAG, 5.7+), como exige la exención de nft. Un socket de Arx ya cerrado (la descarga
+    de un .deb de pkgseal) no estaba en /proc/self/fd cuando se miraba, y salía «? marca su conexión con la de Arx»."""
+    if not cg_id:
+        return False
+    from arx.modules import selfnet
+    mine = selfnet.own_cgroup()
+    path = _cgroup_path(cg_id) if mine else None
+    return bool(path) and (path == mine or path.startswith(mine + "/"))
+
+
 def _own_socket_inodes() -> set[str]:
     out = set()
     try:
@@ -480,10 +494,14 @@ def foreign_mark_findings(now: float | None = None) -> list[dict]:
     while _foreign_marks:
         e = _foreign_marks.pop(0)
         pid = _owner_pid(e.get("inode"))
+        if pid is None and not e.get("cgroup") and e.get("uid") == os.geteuid():
+            continue   # H11: de la cuenta de Arx, ya sin dueño y sin su cgroup: se cerró (la descarga de un .deb)
         try:
             exe = os.readlink(f"/proc/{pid}/exe") if pid else "?"
         except OSError:
             exe = "?"
+        if pid is None:
+            exe = _cgroup_path(e.get("cgroup")) or "?"   # sin dueño vivo, su cgroup dice de qué servicio era
         key = f"{e.get('uid')}|{exe}"
         if key in told and now - told[key] < 3600:
             continue
@@ -528,8 +546,8 @@ def _who(f: dict, cgroup_path=None, image_of=None, proc: str = "/proc") -> tuple
     pid = _owner_pid(f.get("inode"), proc) if f.get("inode") and path is None else None
     if pid and path is None:
         try:
-            with open(f"{proc}/{pid}/cgroup", encoding="utf-8", errors="replace") as fh:
-                path = fh.read(4096).splitlines()[-1].split("::", 1)[-1].strip("/")
+            with open(f"{proc}/{pid}/cgroup", encoding="utf-8", errors="replace", newline="\n") as fh:
+                path = textlines(fh.read(4096))[-1].split("::", 1)[-1].strip("/")
         except (OSError, IndexError):
             path = None
     try:
@@ -538,8 +556,8 @@ def _who(f: dict, cgroup_path=None, image_of=None, proc: str = "/proc") -> tuple
         user = str(f["uid"])
     if path is None and f.get("ns_pid"):   # el dueño no se encontró: el cgroup del proceso del contenedor
         try:
-            with open(f"{proc}/{int(f['ns_pid'])}/cgroup", encoding="utf-8", errors="replace") as fh:
-                path = fh.read(4096).splitlines()[-1].split("::", 1)[-1].strip("/")
+            with open(f"{proc}/{int(f['ns_pid'])}/cgroup", encoding="utf-8", errors="replace", newline="\n") as fh:
+                path = textlines(fh.read(4096))[-1].split("::", 1)[-1].strip("/")
         except (OSError, IndexError, ValueError):
             path = None
     who, label = imds.principal({"uid": f["uid"], "via": "host"}, path, image_of)
@@ -1020,8 +1038,8 @@ def _packaged_strict(path: str) -> bool:
 def _unit_name(pid: int, proc: str = "/proc") -> str | None:
     """La unidad de systemd (un servicio del sistema) del proceso, o None."""
     try:
-        with open(f"{proc}/{pid}/cgroup", encoding="utf-8", errors="replace") as fh:
-            line = next((ln for ln in fh.read(4096).splitlines() if ln.startswith("0::")), "")
+        with open(f"{proc}/{pid}/cgroup", encoding="utf-8", errors="replace", newline="\n") as fh:
+            line = next((ln for ln in textlines(fh.read(4096)) if ln.startswith("0::")), "")
     except OSError:
         return None
     m = re.search(r"(?:^|/)system\.slice/(?:[^/]+\.slice/)?([A-Za-z0-9@_.:\\-]{1,200}\.service)(?:/|$)", line[3:])

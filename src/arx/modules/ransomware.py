@@ -34,6 +34,7 @@ import time
 
 from arx.i18n import tr
 from arx.modules import fanfd
+from arx.textio import textlines
 
 FAN_CLASS_NOTIF, FAN_CLOEXEC, FAN_NONBLOCK = 0x0, 0x1, 0x2
 FAN_CLOSE_WRITE = 0x00000008
@@ -238,7 +239,7 @@ def canary_touched(pid: int, now: float | None = None, directory: str | None = N
 # ── raíces de datos ──────────────────────────────────────────────────────────
 def _read(path: str, limit: int = 1 << 20) -> str:
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
             return f.read(limit)
     except OSError:
         return ""
@@ -251,7 +252,7 @@ def samba_paths(text: str | None = None) -> list[str]:
 
 def nfs_exports(text: str | None = None) -> list[str]:
     text = _read("/etc/exports") if text is None else text
-    return [line.split()[0] for line in text.splitlines() if line.strip().startswith("/")]
+    return [line.split()[0] for line in textlines(text) if line.strip().startswith("/")]
 
 
 def data_roots(cfg: dict | None = None) -> list[str]:
@@ -285,7 +286,7 @@ def _mount_of(path: str, mounts: list[str]) -> str:
 
 def _mount_points() -> list[str]:
     out = []
-    for line in _read("/proc/self/mountinfo").splitlines():
+    for line in textlines(_read("/proc/self/mountinfo")):
         parts = line.split()
         if len(parts) > 4:
             out.append(parts[4].replace("\\040", " "))
@@ -407,7 +408,7 @@ def _proc(pid: int) -> dict:
         out["ppid"], out["start"] = int(fields[1]), int(fields[19])
     except (IndexError, ValueError):
         pass
-    cg = _read(f"/proc/{pid}/cgroup", 4096).strip().splitlines()
+    cg = textlines(_read(f"/proc/{pid}/cgroup", 4096).strip())
     path = cg[-1].split(":", 2)[-1] if cg else ""
     out["cgroup"] = path
     unit = next((p for p in reversed(path.split("/")) if p.endswith((".service", ".scope"))), None)
@@ -1772,7 +1773,7 @@ class Watch:
             return False
         try:
             exe = os.readlink(f"/proc/{pid}/exe")
-            with open(f"/proc/{pid}/status", encoding="ascii", errors="replace") as f:
+            with open(f"/proc/{pid}/status", encoding="ascii", errors="replace", newline="\n") as f:
                 status = [line.split() for line in f]
         except OSError:
             return False

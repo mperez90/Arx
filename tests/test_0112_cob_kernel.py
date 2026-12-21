@@ -718,8 +718,13 @@ class LoginRecords(unittest.TestCase):
         # O-N4: Teleport, xinetd o Webmin (un script de perl: por su comm) abren sesiones con pam_loginuid
         webmin = ['type=LOGIN msg=audit(1700000000.3:7): pid=999999903 uid=0 old-auid=4294967295 auid=1000 '
                   'tty=(none) old-ses=4294967295 ses=11 comm="miniserv.pl" res=1']
-        with mock.patch.object(kcover.os, "readlink", lambda p: "/usr/bin/perl"):
+        with mock.patch.object(kcover.os, "readlink", lambda p: "/usr/bin/perl"), \
+                mock.patch.object(kcover, "_cgroup_text", lambda pid: "0::/system.slice/webmin.service\n"):
             self.assertEqual(kcover.login_records([webmin]), [])
+        # campo rc3 (M1 de la revisión): con ese nombre pero fuera de la unidad de Webmin, no
+        with mock.patch.object(kcover.os, "readlink", lambda p: "/usr/bin/perl"), \
+                mock.patch.object(kcover, "_cgroup_text", lambda pid: "0::/system.slice/php-fpm.service\n"):
+            self.assertEqual(len(kcover.login_records([webmin])), 1)
 
     def test_auditd_and_the_connector_agree_on_the_same_act(self):
         """O-N3: el `sudo strace -p sshd` de quien administra, por auditd, es informativo como por el conector."""

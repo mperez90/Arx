@@ -26,7 +26,7 @@ SELABEL_CTX_FILE = 0
 def mode() -> str:
     """«enforcing», «permissive» o «disabled» (sin selinuxfs: el kernel no lo tiene o arrancó sin él)."""
     try:
-        with open(f"{FS}/enforce", encoding="ascii") as f:
+        with open(f"{FS}/enforce", encoding="ascii", newline="\n") as f:
             value = f.read().strip()
     except OSError:
         return "disabled"

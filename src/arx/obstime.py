@@ -54,7 +54,7 @@ def _readings() -> tuple[float, float, str]:
         boot = time.monotonic()
     wall = time.time()
     try:
-        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii", newline="\n") as f:
             boot_id = f.read().strip()
     except OSError:
         boot_id = ""

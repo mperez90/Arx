@@ -29,6 +29,7 @@ import shutil
 
 from arx import config
 from arx.i18n import tr
+from arx.textio import textlines
 
 CATEGORIES = ("process_creation",)
 MODIFIERS = {"contains", "startswith", "endswith", "all", "re", "cidr", "windash"}
@@ -133,7 +134,7 @@ def _split_key(text: str) -> tuple[str, str] | None:
 
 def load_yaml(text: str):
     lines = []
-    raw = text.replace("\t", "    ").splitlines()
+    raw = textlines(text.replace("\t", "    "))
     i = 0
     while i < len(raw):
         line = raw[i]
@@ -419,7 +420,7 @@ def load_rules() -> list[Rule]:
             if size > MAX_RULE_BYTES:
                 continue
             try:
-                with open(d / name, encoding="utf-8", errors="replace") as f:
+                with open(d / name, encoding="utf-8", errors="replace", newline="\n") as f:
                     out.append(Rule(load_yaml(f.read()), name))
             except (OSError, ValueError):
                 continue
@@ -438,7 +439,7 @@ def import_path(path: str) -> list[tuple[str, str | None]]:
         try:
             if os.path.getsize(f) > MAX_RULE_BYTES:
                 raise ValueError("too big")
-            with open(f, encoding="utf-8", errors="replace") as fh:
+            with open(f, encoding="utf-8", errors="replace", newline="\n") as fh:
                 text = fh.read()
             rule = Rule(load_yaml(text), f)
         except (OSError, ValueError) as e:

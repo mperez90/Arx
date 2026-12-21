@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 
 from arx.i18n import tr
+from arx.textio import textlines
 
 try:
     import fcntl
@@ -588,7 +589,7 @@ def _within(p: str, roots) -> bool:
 def mnt_id(fd: int) -> int | None:
     """El identificador del montaje de un descriptor (/proc/self/fdinfo). None si no se puede saber."""
     try:
-        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii", errors="replace") as f:
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
                 if line.startswith("mnt_id:"):
                     return int(line.split()[1])
@@ -825,7 +826,7 @@ def _unescape(x: str) -> str:
 def parse_mountinfo(text: str) -> list[dict]:
     """Las líneas de un mountinfo: {id, parent, dev, root, point, fstype, source}."""
     out = []
-    for line in text.splitlines():
+    for line in textlines(text):
         parts = line.split()
         if len(parts) < 7 or "-" not in parts[6:]:
             continue
@@ -887,7 +888,7 @@ def mount_table(info: str | None = None) -> list[dict] | None:
     if info is None or info == MOUNTINFO:
         return _own_mounts.get()
     try:
-        with open(info, encoding="utf-8", errors="replace") as f:
+        with open(info, encoding="utf-8", errors="replace", newline="\n") as f:
             return parse_mountinfo(f.read())
     except OSError:
         return None
@@ -989,8 +990,8 @@ def mount_point(path, info: str = "/proc/self/mountinfo") -> str | None:
                 return None
             p = parent
     try:
-        with open(info, encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
+        with open(info, encoding="utf-8", errors="replace", newline="\n") as f:
+            lines = textlines(f.read())
     except OSError:
         return None
     best = None
@@ -1353,7 +1354,7 @@ class RestSpool:
     @staticmethod
     def _parse(raw: bytes) -> list:
         out = []
-        for line in raw.splitlines():
+        for line in textlines(raw):
             try:
                 out.append(json.loads(line))
             except ValueError:
@@ -1468,6 +1469,9 @@ def note_unwritable(path, err: OSError) -> bool:
 def _note_written(path=None) -> None:
     """Esa ruta ya se escribió: deja de contar como no escrita. «Disco lleno» acaba cuando no queda ninguna (vitals
     añade la histéresis: sitio de sobra y nada nuevo que falle)."""
+    if _write_failures and path is not None:
+        with _events_lock:
+            _write_failures.pop(str(path), None)
     if _unwritable["since"] is None and not _unwritable_paths:
         return
     with _events_lock:
@@ -1499,6 +1503,40 @@ def unwritable() -> dict:
         out = dict(_unwritable)
         out["paths"] = {k: dict(v) for k, v in _unwritable_paths.items()}
     return out
+
+
+_write_failures: dict[str, dict] = {}   # ruta → {"errno", "since", "last", "fails", "told"}: lo que no es «disco lleno»
+WRITE_FAILURES_MAX = 64
+WRITE_TELL_AGAIN_S = 3600
+
+
+def _note_soft_failure(path: Path, err: OSError) -> None:
+    """M5 (revisión): un fallo de escritura que no es «disco lleno» (EIO de un disco que falla, EPERM de un chattr +i)
+    también lo ve vitals (`write_failures`), con su antigüedad; se dice al empezar y otra vez cada hora mientras siga, y
+    se olvida en cuanto ese fichero se escribe bien."""
+    now = time.time()
+    key, code = str(path), getattr(err, "errno", None)
+    with _events_lock:
+        e = _write_failures.get(key)
+        if e is None:
+            if len(_write_failures) >= WRITE_FAILURES_MAX:
+                _write_failures.pop(next(iter(_write_failures)))
+            e = _write_failures[key] = {"since": now, "fails": 0, "told": None}
+        e.update(errno=code, last=now, fails=int(e["fails"]) + 1)
+        tell = e["told"] is None or now - float(e["told"]) >= WRITE_TELL_AGAIN_S
+        if tell:
+            e["told"] = now
+    if tell:
+        from arx.i18n import tr
+        name = errno.errorcode.get(code or 0, type(err).__name__)
+        print(tr("  ⚠ {path} could not be written ({err}): it waits in memory and is written on the next turn",
+                 path=path.name, err=name), flush=True)
+
+
+def write_failures() -> dict[str, dict]:
+    """Lo que no se pudo escribir por algo que no es el disco lleno, y aún no se ha escrito bien."""
+    with _events_lock:
+        return {k: dict(v) for k, v in _write_failures.items()}
 
 
 def _remember_unwritten(key: str, raw: bytes, path: Path) -> None:
@@ -1955,6 +1993,13 @@ def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False)
         if note_unwritable(path, e) and soft and _degrade[0]:
             _remember_unwritten(key, raw, path)
             return False, False
+        if soft and _degrade[0]:
+            # H17 (campo rc3): lo que puede esperar tampoco se pierde por un fallo de otro tipo (el gate reiniciándose
+            # tras una actualización: «persist_watch_status falló (OSError)»): queda en memoria y la vuelta siguiente
+            # del guardián (flush_overlays) lo vuelve a escribir
+            _remember_unwritten(key, raw, path)
+            _note_soft_failure(path, e)
+            return False, False
         raise
     _fsync_dir(path.parent)
     if first:
@@ -2032,7 +2077,7 @@ def _holder(fd: int) -> dict | None:
     try:
         st = os.fstat(fd)
         want = f"{os.major(st.st_dev):02x}:{os.minor(st.st_dev):02x}:{st.st_ino}"
-        with open("/proc/locks", encoding="ascii", errors="replace") as f:
+        with open("/proc/locks", encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
                 parts = line.split()
                 if "FLOCK" in parts and want in parts:
@@ -2046,7 +2091,7 @@ def _holder(fd: int) -> dict | None:
 
 def _proc_state(pid) -> dict | None:
     try:
-        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as s:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace", newline="\n") as s:
             text = s.read()
         rest = text[text.rindex(")") + 2:].split()
         return {"comm": text[text.index("(") + 1:text.rindex(")")], "state": rest[0], "start": rest[19]}

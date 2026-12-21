@@ -16,6 +16,7 @@ import threading
 from datetime import datetime, timedelta, timezone
 
 from arx import config
+from arx.textio import textlines, textread
 
 LABELS = ("tp", "fp", "unsure")
 _lock = threading.Lock()
@@ -52,7 +53,7 @@ def entries(days: int = 90, now: datetime | None = None) -> list[dict]:
     out = []
     for path in sorted(_dir().glob("*.jsonl")):
         try:
-            for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+            for line in textlines(textread(path, encoding="utf-8", errors="replace")):
                 try:
                     e = json.loads(line)
                 except ValueError:

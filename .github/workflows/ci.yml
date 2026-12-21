@@ -230,11 +230,13 @@ jobs:
           else echo "::warning::lab/ci.sh no está (privado y sin descargar)"; fi
       - name: Lab systemd (servicio, ufw, reinicio, chat)
         run: bash lab/systemd-lab.sh
-      - name: Labs 0.1.2 (un resolutor que no contesta; lo que solo se ve dentro de la unidad de Arx)
+      - name: Labs 0.1.2 (un resolutor que no contesta; lo que solo se ve dentro de la unidad de Arx; Samba en x86)
         run: |
           sudo apt-get install -y -q btrfs-progs e2fsprogs libcap2-bin >/dev/null
           sudo python3 lab/lim-varios/dns_lab.py "$PWD"
           sudo python3 lab/lim-varios/unit_lab.py "$PWD"
+          sudo apt-get update -qq && sudo apt-get install -y -q samba smbclient python3-impacket >/dev/null
+          sudo python3 lab/lim-varios/smbprobe_lab.py "$PWD"
       - name: Seal the private log
         id: seal
         if: always() && env.ARX_PRIVATE_LOGS != ''
@@ -588,12 +590,19 @@ jobs:
           prev=$(python3 packaging/release-statement.py previous-tag "$GITHUB_REF_NAME")
           : > "$RUNNER_TEMP/maintainers.prev"
           [ -n "$prev" ] && git show "$prev:packaging/maintainers.allowed" > "$RUNNER_TEMP/maintainers.prev" 2>/dev/null || true
-          if ! grep -qE '^(sk-|ssh-|ecdsa-)' "$RUNNER_TEMP/maintainers.prev"; then
-            echo "no maintainer key in $prev: the statement is not required yet (L3-4)"; exit 0
-          fi
           mkdir -p "$RUNNER_TEMP/stmt"
           git for-each-ref "refs/tags/$GITHUB_REF_NAME" --format='%(contents)' > "$RUNNER_TEMP/stmt/tag.txt"
-          python3 packaging/release-statement.py from-tag "$RUNNER_TEMP/stmt/tag.txt" "$RUNNER_TEMP/stmt" || {
+          if ! grep -qE '^(sk-|ssh-|ecdsa-)' "$RUNNER_TEMP/maintainers.prev"; then
+            # R2 (tercera revisión de detección): aún no se exige, pero si la etiqueta la trae se comprueba con las
+            # llaves de este commit (la primera fijación) y se mete en el .deb y en Pages igual
+            if ! grep -qE '^(sk-|ssh-|ecdsa-)' packaging/maintainers.allowed \
+                || ! python3 packaging/release-statement.py from-tag "$RUNNER_TEMP/stmt/tag.txt" "$RUNNER_TEMP/stmt"; then
+              echo "no maintainer key in $prev and no statement to embed: not required yet (L3-4)"; exit 0
+            fi
+            cp packaging/maintainers.allowed "$RUNNER_TEMP/maintainers.prev"
+          fi
+          [ -f "$RUNNER_TEMP/stmt/release.json" ] || python3 packaging/release-statement.py from-tag \
+            "$RUNNER_TEMP/stmt/tag.txt" "$RUNNER_TEMP/stmt" || {
             echo "::error::the tag carries no release statement signed by the maintainer"; exit 1; }
           # revisión A5: la rotación va también en el paquete (packaging/maintainers.allowed.sig, en el commit): cada Arx
           # instalado solo cambia las llaves que fijó si la trae firmada por una de ellas
@@ -610,13 +619,11 @@ jobs:
           cp "$RUNNER_TEMP/stmt/release.json.sig" "$RUNNER_TEMP/releases/${GITHUB_REF_NAME#v}.json.sig"
           echo "ARX_STATEMENTS=$RUNNER_TEMP/releases" >> "$GITHUB_ENV"
       - name: Build, sign and verify (packaging/build-repos.sh checks its own signatures)
+        # N4 y la tercera revisión: el mismo código que repo-refresh (packaging/repo-site.sh): todas las declaraciones
+        # de las etiquetas, publicadas, y sus versiones firmadas en el índice (Arx-Releases)
         run: |
           ARX_REPO_URL="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}" \
-            packaging/build-repos.sh dist/arx_all.deb dist/arx.noarch.rpm site
-          printf '%s\n' '<!doctype html><meta charset="utf-8"><title>Arx packages</title>' \
-            '<p>Signed APT and dnf repositories of Arx. Instructions: the manual, section 3.2.</p>' > site/index.html
-          python3 packaging/pgp.py show site/arx-archive-keyring.asc | tee site/FINGERPRINT.txt
-          if [ -n "${ARX_STATEMENTS:-}" ]; then mkdir -p site/releases && cp "$ARX_STATEMENTS"/* site/releases/; fi
+            packaging/repo-site.sh dist/arx_all.deb dist/arx.noarch.rpm site "${ARX_STATEMENTS:-}"
       - name: The signed .rpm verifies with rpm 4.16 (EL9, the oldest rpm Arx supports)
         # el rpm del runner (6.x) ve firmas que rpm 4.16 no ve: lo que cuenta es el de los clientes (revisión 0.1.2)
         run: |

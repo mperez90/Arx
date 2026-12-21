@@ -52,6 +52,7 @@ or reboot the machine.
 | **Field** (CI) | A self-hoster's Docker server: install, learn and seal with containers running, then hours of ordinary activity with zero false alerts; the same inside an unprivileged LXD container | `bash lab/field-lab.sh` · `bash lab/field-lxc.sh` |
 | **Costs at rest** (Lima) | Idle CPU, maintenance scopes and journal lines; CPU per thread and a cProfile of the sweep; memory over hours; event latency | `bash lab/idle-budget-lab.sh` · `bash lab/cpu-profile-lab.sh` · `bash lab/soak-memory.sh` · `bash lab/m5-latency-lab.sh` · `bash lab/observe-latency-lab.sh` · `bash lab/seen-ports-lab.sh` · `bash lab/scope-loglevel-lab.sh` |
 | **Resolver and unit** (CI) | A DNS resolver that never answers never holds a thread of Arx; what only shows inside Arx's own systemd unit | `sudo python3 lab/lim-varios/dns_lab.py <repo>` · `sudo python3 lab/lim-varios/unit_lab.py <repo>` |
+| **Samba inside smbd** (CI) | On a real kernel with Samba: the kernel loads the probes, refused passwords count for the address that sent them, and only smbd's own refusals count | `sudo python3 lab/lim-varios/smbprobe_lab.py <repo>` |
 | **execcaps** | Every citation of `execcaps_data.EVIDENCE` is still in the program's own documentation | `python3 lab/execcaps/verify.py` |
 
 ## Running

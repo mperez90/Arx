@@ -79,7 +79,7 @@ def exe_link(pid: int) -> str | None:
 
 def _read_stat(pid: int) -> tuple | None:
     try:
-        with open(f"{PROC}/{pid}/stat", encoding="utf-8", errors="replace") as fh:
+        with open(f"{PROC}/{pid}/stat", encoding="utf-8", errors="replace", newline="\n") as fh:
             return tuple(fh.read().rsplit(")", 1)[1].split())
     except (OSError, IndexError):
         return None
@@ -92,7 +92,7 @@ def stat_fields(pid: int) -> tuple | None:
 
 def _read_cgroup(pid: int) -> str | None:
     try:
-        with open(f"{PROC}/{pid}/cgroup", encoding="utf-8", errors="replace") as fh:
+        with open(f"{PROC}/{pid}/cgroup", encoding="utf-8", errors="replace", newline="\n") as fh:
             return fh.read()
     except OSError:
         return None

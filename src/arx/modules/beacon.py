@@ -50,6 +50,7 @@ from array import array
 
 from arx import runcmd
 from arx.modules import nftnl
+from arx.textio import textlines
 
 SETS_OUT = ("beacon4", "beacon6")
 SETS_FWD = ("beaconf4", "beaconf6")
@@ -444,8 +445,8 @@ def _owner_cgroups(keys: list[tuple], owners=None, proc: str = "/proc") -> dict:
         k = (c.get("uid"), ip, c.get("remote_port"))
         if k in want and k not in out and c.get("pid"):
             try:
-                with open(f"{proc}/{int(c['pid'])}/cgroup", encoding="utf-8", errors="replace") as f:
-                    out[k] = f.read(4096).splitlines()[-1].split("::", 1)[-1].strip("/")
+                with open(f"{proc}/{int(c['pid'])}/cgroup", encoding="utf-8", errors="replace", newline="\n") as f:
+                    out[k] = textlines(f.read(4096))[-1].split("::", 1)[-1].strip("/")
             except (OSError, ValueError, IndexError):
                 continue
     return out
