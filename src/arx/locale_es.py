@@ -9301,6 +9301,8 @@ ES = {
         "el canario de credenciales no se negó",
     "not checked: the gate does not answer (see the service check)":
         "sin comprobar: el gate no contesta (mira la comprobación del servicio)",
+    "kernel brake: this kernel's BTF does not name {args}; it uses their usual place":
+        "freno del núcleo: el BTF de este núcleo no nombra {args}; usa su sitio de siempre",
     "kernel shield not active: {why}":
         "escudo del núcleo sin activar: {why}",
     "the gate did not load it":

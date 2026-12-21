@@ -699,7 +699,8 @@ def _arx_itself(fds: dict, yes: str, tag: str) -> list:
 
 TRACK_FUNCS = ("bpf_lsm_bprm_committing_creds", "bpf_lsm_task_fix_setuid", "bpf_lsm_socket_listen",
                "bpf_lsm_socket_accept", "bpf_lsm_sk_free_security", "bpf_lsm_inode_unlink", "bpf_lsm_inode_rename",
-               "bpf_lsm_bpf_map", "bpf_lsm_path_truncate", "bpf_lsm_file_truncate", "bpf_lsm_file_open")
+               "bpf_lsm_bpf_map", "bpf_lsm_path_truncate", "bpf_lsm_file_truncate", "bpf_lsm_file_open",
+               "bpf_lsm_mmap_file")
 FILTERS = {"memexec": filter_memexec, "mmapx": filter_mmapx, "memopen": filter_memopen,
            "credexec": filter_credexec, "memdev": filter_memdev}
 # Estos dos pueden cargarse dormibles (bpf_ima_file_hash solo existe ahí): primero así y, si el núcleo no puede, sin él
@@ -816,12 +817,20 @@ def agent_mark_program(off: dict, fds: dict) -> bytes:
 VALUABLE_HOOKS = {"vt_unlink": ("bpf_lsm_inode_unlink", "dentry", 1), "vt_rename": ("bpf_lsm_inode_rename", "rename", 1),
                   "vt_truncate": ("bpf_lsm_path_truncate", "path", 0),
                   "vt_ftruncate": ("bpf_lsm_file_truncate", "file", 0),
-                  "vt_create": ("bpf_lsm_file_open", "create", 0)}
+                  "vt_open": ("bpf_lsm_file_open", "open", 0),
+                  "vt_mmap": ("bpf_lsm_mmap_file", "mmap", 0)}
 VT_DEPTH = 24                     # niveles de directorio que se suben buscando la raíz de un árbol
 VT_TREES_MAX = 32
 VT_RECENT_S = 600                 # lo creado en los últimos 10 min no cuenta (temporales, lo que se está creando)
 VT_CREATED_MAX = 16384            # los ficheros creados en un árbol que se recuerdan (LRU: el que sale, cuenta)
+VT_WRITTEN_MAX = 16384            # los ficheros ya contados (o vistos fuera de un árbol) por abrirlos para escribir
 FMODE_CREATED = 0x100000          # f_mode: el open que creó el fichero
+FMODE_WRITE = 0x2
+VT_WK = -104                      # la clave de vwritten: [-104, -88) (16 bytes)
+VT_SRC_TREE, VT_DIROUT = -72, -80  # el árbol de un directorio que se mueve; «negar sin contar»
+S_IFMT, S_IFDIR, S_IFREG = 0o170000, 0o040000, 0o100000
+PROT_WRITE, MAP_SHARED = 0x2, 0x1
+MMAP_PROT, MMAP_FLAGS = 2, 3      # mmap_file(file, reqprot, prot, flags)
 VALUABLE_DEFAULTS = {"budget": 200, "window_s": 60, "snapshots": False}
 # verificación de 5e578fe: un árbol valioso es de datos; el sistema no (paquetes, registros, cachés: lo borran y lo
 # renombran sus dueños a todas horas)
@@ -903,52 +912,106 @@ def _vt_candidate(off: dict, fds: dict, kind: str, arg: int, p: str, miss: str) 
     return out + _vt_walk(off, fds, p, "hit", miss)
 
 
-def _vt_create_program(off: dict, fds: dict) -> bytes:
-    """file_open: un fichero que este open acaba de crear (FMODE_CREATED) dentro de un árbol valioso se apunta en
-    vcreated con la hora de creación (CLOCK_MONOTONIC). Nunca niega; escribirlo o reabrirlo no cambia la entrada."""
-    return b.assemble([
-        b.mov_reg(6, 1),
-        b.st_w(10, -4, 0), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
-        b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "out"), b.ldx_dw(1, 0, 0), ("jeq_imm", 1, 0, "out"),
-        b.ldx_dw(1, 6, 0), ("jeq_imm", 1, 0, "out"),
-        b.ldx_w(2, 1, off["f_mode"]), ("jset_imm", 2, FMODE_CREATED, "new"), ("ja", "out"),
-        "new",
-        b.ldx_dw(7, 1, off["f_path"] + off["path_dentry"]), ("jeq_imm", 7, 0, "out"),
-        b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, "out"),
-        *_vt_created_key(off, "out"),
-        *_vt_walk(off, fds, "c", "rec", "out"),
-        "rec",
-        b.call(b.HELPER_KTIME), b.stx_dw(10, 0, -56),
-        b.ld_map_fd(1, fds["vcreated"]), b.mov_reg(2, 10), b.add_imm(2, -48), b.mov_reg(3, 10), b.add_imm(3, -56),
-        b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
-        "out", b.mov_imm(0, 0), b.exit_()])
+def _vt_record_created(off: dict, fds: dict) -> list:
+    """r7 = el dentry de un fichero que este open acaba de crear (FMODE_CREATED), r1 su inodo: si está dentro de un
+    árbol valioso, se apunta en vcreated con la hora de creación (CLOCK_MONOTONIC). Escribirlo, reabrirlo o cambiarle
+    las fechas no cambia la entrada. Acaba en «allow»."""
+    return [*_vt_created_key(off, "allow"),
+            *_vt_walk(off, fds, "c", "rec", "allow"),
+            "rec",
+            b.call(b.HELPER_KTIME), b.stx_dw(10, 0, -56),
+            b.ld_map_fd(1, fds["vcreated"]), b.mov_reg(2, 10), b.add_imm(2, -48), b.mov_reg(3, 10), b.add_imm(3, -56),
+            b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE), ("ja", "allow")]
+
+
+def _vt_write_candidate(off: dict, fds: dict) -> list:
+    """r1 = un fichero abierto para escribir (o proyectado compartido con escritura): si es un fichero regular con
+    datos, no creado en los últimos VT_RECENT_S y dentro de un árbol valioso, a «hit» (cuenta), una vez por fichero y
+    ventana: vwritten apunta lo ya contado y lo visto fuera de un árbol («wrote», tras contar o al no estar en ninguno).
+    Si no, a «allow»."""
+    return [
+        b.ldx_dw(7, 1, off["f_path"] + off["path_dentry"]), ("jeq_imm", 7, 0, "allow"),
+        b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, "allow"),
+        _ldx_h(2, 1, off["i_mode"]), b.and_imm(2, S_IFMT), ("jne_imm", 2, S_IFREG, "allow"),
+        b.ldx_dw(2, 1, off["i_size"]), ("jeq_imm", 2, 0, "allow"),
+        *_vt_created_key(off, "allow"),
+        b.ldx_dw(2, 10, -48), b.stx_dw(10, 2, VT_WK), b.ldx_dw(2, 10, -40), b.stx_dw(10, 2, VT_WK + 8),
+        b.ld_map_fd(1, fds["vwritten"]), b.mov_reg(2, 10), b.add_imm(2, VT_WK), b.call(b.HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "wnew"), b.ldx_dw(8, 0, 0),                              # r8 = cuándo se contó
+        b.st_w(10, -4, 2), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
+        b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "wnew"), b.ldx_dw(9, 0, 0),   # r9 = ventana (ns)
+        b.call(b.HELPER_KTIME), b.insn(0x1F, 0, 8), ("jgt_reg", 9, 0, "allow"),     # contado en esta ventana
+        "wnew",
+        b.ld_map_fd(1, fds["vcreated"]), b.mov_reg(2, 10), b.add_imm(2, -48), b.call(b.HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "wold"), b.ldx_dw(8, 0, 0),
+        b.call(b.HELPER_KTIME), b.insn(0x1F, 0, 8), b.insn(0x37, 0, 0, 0, 1_000_000_000),
+        ("jgt_imm", 0, VT_RECENT_S, "wold"), ("ja", "wrote"),
+        "wold",
+        *_vt_walk(off, fds, "w", "hit", "wrote")]
+
+
+def _vt_dir_out(off: dict, fds: dict) -> list:
+    """En un renombre, r7 = el dentry de un directorio que se mueve: si está dentro de un árbol valioso (sin ser su
+    raíz) y el destino (new_dentry->d_parent) no está en ese árbol, a «dirout» (se niega); si el destino está en el
+    mismo, a «hit» (cuenta uno); fuera de todo árbol, a «src» (lo de siempre)."""
+    return [
+        "sdir", b.ldx_dw(7, 7, off["d_parent"]), ("jeq_imm", 7, 0, "src"),
+        *_vt_walk(off, fds, "sd", "sdhit", "src"),
+        "sdhit", b.ldx_w(8, 0, 0), b.stx_w(10, 8, VT_SRC_TREE),
+        b.ldx_dw(7, 6, 24), ("jeq_imm", 7, 0, "dirout"), b.ldx_dw(7, 7, off["d_parent"]), ("jeq_imm", 7, 0, "dirout"),
+        *_vt_walk(off, fds, "nd", "ndhit", "dirout"),
+        "ndhit", b.ldx_w(1, 0, 0), b.ldx_w(2, 10, VT_SRC_TREE), ("jeq_reg", 1, 2, "hit"),
+        "dirout", b.ldx_w(8, 10, VT_SRC_TREE), b.st_dw(10, VT_DIROUT, 1), ("ja", "tree")]
 
 
 def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
     """Revisión de L1 (punto 5c): un borrado, renombre o truncado dentro de un árbol valioso cuenta para (cuenta,
     árbol) en una ventana; pasado el presupuesto se niega (EPERM) hasta que pase la ventana: un borrador va como mucho
-    a `budget` ficheros por ventana y el gate avisa (vbraked). Arx (su cgroup) no cuenta. En un renombre (`rename`,
-    inode_rename(old_dir, old_dentry, new_dir, new_dentry)) cuenta el fichero que se mueve o, si ese no cuenta, el que
-    había en el destino y el renombre sustituye; una vez por llamada."""
-    if kind == "create":
-        if off.get("i_generation") is None:
-            raise b.BpfError(0, tr("this kernel's BTF lacks what the program needs"))
-        return _vt_create_program(off, fds)
+    a `budget` ficheros por ventana y el gate avisa (vbraked). Arx (su cgroup) no cuenta.
+      · `rename`, inode_rename(old_dir, old_dentry, new_dir, new_dentry): cuenta el fichero que se mueve o, si ese no
+        cuenta, el que había en el destino y el renombre sustituye; una vez por llamada. Un directorio de dentro de un
+        árbol que sale de él (o va a otro árbol) se niega; dentro del mismo árbol cuenta uno.
+      · `open` (file_open): lo que el open crea se apunta en vcreated; abrir para escribir un fichero que no se creó
+        hace poco cuenta, una vez por fichero y ventana. `mmap` (mmap_file) con escritura compartida, igual."""
+    write = kind in ("open", "mmap")
+    if (write or kind == "rename") and off.get("i_generation") is None:
+        raise b.BpfError(0, tr("this kernel's BTF lacks what the program needs"))
     out = [b.mov_reg(6, 1),
            b.st_w(10, -4, 0), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
            b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"), b.ldx_dw(1, 0, 0), ("jeq_imm", 1, 0, "allow")]
-    if kind == "rename":
-        out += _vt_candidate(off, fds, "dentry", arg, "s", "dst")
-        out += ["dst", *_vt_candidate(off, fds, "dentry", 3, "d", "allow")]
+    if kind == "open":
+        out += [b.ldx_dw(1, 6, 0), ("jeq_imm", 1, 0, "allow"),
+                b.ldx_w(2, 1, off["f_mode"]), ("jset_imm", 2, FMODE_CREATED, "created"),
+                b.and_imm(2, FMODE_WRITE), ("jeq_imm", 2, 0, "allow"),
+                *_vt_write_candidate(off, fds),
+                "created", b.ldx_dw(7, 1, off["f_path"] + off["path_dentry"]), ("jeq_imm", 7, 0, "allow"),
+                b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, "allow"),
+                *_vt_record_created(off, fds)]
+    elif kind == "mmap":
+        out += [b.ldx_dw(2, 6, 8 * MMAP_PROT), b.and_imm(2, PROT_WRITE), ("jeq_imm", 2, 0, "allow"),
+                b.ldx_dw(2, 6, 8 * MMAP_FLAGS), b.and_imm(2, MAP_SHARED), ("jeq_imm", 2, 0, "allow"),
+                b.ldx_dw(1, 6, 0), ("jeq_imm", 1, 0, "allow"),
+                *_vt_write_candidate(off, fds)]
+    elif kind == "rename":
+        out += [b.ldx_dw(7, 6, 8 * arg), ("jeq_imm", 7, 0, "src"), b.ldx_dw(1, 7, off["d_inode"]),
+                ("jeq_imm", 1, 0, "src"), _ldx_h(2, 1, off["i_mode"]), b.and_imm(2, S_IFMT),
+                ("jeq_imm", 2, S_IFDIR, "sdir"),
+                "src", *_vt_candidate(off, fds, "dentry", arg, "s", "dst"),
+                "dst", *_vt_candidate(off, fds, "dentry", 3, "d", "allow"),
+                *_vt_dir_out(off, fds)]
     else:
         out += _vt_candidate(off, fds, kind, arg, "s", "allow")
+    ok = "wrote" if write else "allow"
     out += ["hit",
             b.ldx_w(8, 0, 0),                                                    # r8 = el árbol
+            b.st_dw(10, VT_DIROUT, 0),
+            "tree",
             b.call(HELPER_CURRENT_CGROUP), b.stx_dw(10, 0, -32),
             b.ld_map_fd(1, fds["arxcg"]), b.mov_reg(2, 10), b.add_imm(2, -32), b.call(b.HELPER_MAP_LOOKUP),
             ("jne_imm", 0, 0, "allow"),
             *exempt(off, fds, X_PKGMGR, "allow", "vp"),                         # un gestor de paquetes verificado
             b.call(b.HELPER_UID_GID), _lsh(0, 32), b.insn(0x4F, 0, 8), b.stx_dw(10, 0, -40),   # uid << 32 | árbol
+            b.ldx_dw(1, 10, VT_DIROUT), ("jne_imm", 1, 0, "brake"),             # un directorio que sale del árbol
             b.call(b.HELPER_KTIME), b.mov_reg(9, 0),                             # r9 = ahora
             b.ld_map_fd(1, fds["vcount"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.call(b.HELPER_MAP_LOOKUP),
             ("jeq_imm", 0, 0, "fresh"),
@@ -960,19 +1023,23 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
             b.mov_imm(1, 1), b.atomic_add_dw(7, 1, 8), b.ldx_dw(6, 7, 8),       # r6 = cuenta
             b.st_w(10, -4, 1), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
             b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"), b.ldx_dw(1, 0, 0),   # r1 = presupuesto
-            ("jgt_reg", 6, 1, "brake"), ("ja", "allow"),
+            ("jgt_reg", 6, 1, "brake"), ("ja", ok),
             "fresh",
             b.stx_dw(10, 9, -56), b.st_dw(10, -48, 1),
             b.ld_map_fd(1, fds["vcount"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.mov_reg(3, 10), b.add_imm(3, -56),
-            b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE), ("ja", "allow"),
+            b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE), ("ja", ok),
             "brake",
             b.ld_map_fd(1, fds["vbraked"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.call(b.HELPER_MAP_LOOKUP),
             ("jeq_imm", 0, 0, "bfirst"), b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0), ("ja", "deny"),
             "bfirst", b.st_dw(10, -64, 1),
             b.ld_map_fd(1, fds["vbraked"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.mov_reg(3, 10), b.add_imm(3, -64),
             b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
-            "deny", b.mov_imm(0, -b.EPERM), b.exit_(),
-            "allow", b.mov_imm(0, 0), b.exit_()]
+            "deny", b.mov_imm(0, -b.EPERM), b.exit_()]
+    if write:   # contado en esta ventana, o visto fuera de un árbol: la próxima vez no se mira
+        out += ["wrote", b.call(b.HELPER_KTIME), b.stx_dw(10, 0, -56),
+                b.ld_map_fd(1, fds["vwritten"]), b.mov_reg(2, 10), b.add_imm(2, VT_WK), b.mov_reg(3, 10),
+                b.add_imm(3, -56), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE)]
+    out += ["allow", b.mov_imm(0, 0), b.exit_()]
     return b.assemble(out)
 
 
@@ -1006,8 +1073,9 @@ class ValuableBrake:
             self.vcount = self._map(8, 16, 4096, b"arx_vt_count", 9)
             self.vbraked = self._map(8, 8, 1024, b"arx_vt_braked", 9)
             self.vcreated = self._map(16, 8, VT_CREATED_MAX, b"arx_vt_created", 9)   # LRU
+            self.vwritten = self._map(16, 8, VT_WRITTEN_MAX, b"arx_vt_written", 9)   # LRU
             fds = {"vtrees": self.vtrees, "vstate": self.vstate, "vcount": self.vcount, "vbraked": self.vbraked,
-                   "vcreated": self.vcreated, "arxcg": arxcg_fd,
+                   "vcreated": self.vcreated, "vwritten": self.vwritten, "arxcg": arxcg_fd,
                    **({"exempt": exempt_fd} if exempt_fd is not None else {})}
             for name, (func, kind, arg) in VALUABLE_HOOKS.items():
                 tid = (off.get("func_ids") or {}).get(func)

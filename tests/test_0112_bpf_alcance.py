@@ -215,8 +215,8 @@ def sweep() -> tuple[list, list]:
             run(f"agent_free [{name}]", lambda f=fds: kshield.agent_free_program(f))
     run("track_commit", lambda: kshield.track_commit_program({"credexp": 9, "pending": 10}))
     for vname, (_func, kind, arg) in kshield.VALUABLE_HOOKS.items():
-        for fds in ({"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "exempt": 8, "vcreated": 9},
-                    {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9}):
+        for fds in ({"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "exempt": 8, "vcreated": 9, "vwritten": 10},
+                    {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10}):
             run(f"{vname} exempt={'exempt' in fds}", lambda f=fds, k=kind, a=arg: kshield.valuable_program(FULL_OFF, f, k, a))
     for dirs in ((0,), (0, 2), None):
         run(f"pin_guard {dirs}", lambda d=dirs: kshield.pin_guard_program(FULL_OFF, AnyFds(_fds(LINEAGE)), d))
@@ -469,7 +469,7 @@ class RenamePrograms(unittest.TestCase):
                        if code[8 * i] == 0x79 and code[8 * i + 1] >> 4 == 6 and code[8 * i + 1] & 0xF != 6})
 
     def test_the_valuable_tree_programs(self):
-        fds = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9}
+        fds = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10}
         for name, want in (("vt_rename", [8, 24]), ("vt_unlink", [8])):
             _f, kind, arg = kshield.VALUABLE_HOOKS[name]
             code = kshield.valuable_program(FULL_OFF, fds, kind, arg)
@@ -477,7 +477,7 @@ class RenamePrograms(unittest.TestCase):
             self.assertEqual(self.ctx_reads(code), want, name)
 
     def test_the_brake_rename_filter(self):
-        for extra, want in (({"rename_new": 3}, [8, 24]), ({}, [8])):
+        for extra, want in (({"rename_new": 3}, [8, 24]), ({}, [8, 24])):
             code = kbrake.program("rename", {**self.KOFF, **extra}, 3, 4, 5, 6)
             self.assertEqual(cfg_problems(code), [], extra)
             first_call = next(i for i in range(len(code) // 8) if code[8 * i] == 0x85)
@@ -501,4 +501,15 @@ class RenamePrograms(unittest.TestCase):
                 return 100
         with mock.patch.object(kbrake, "func_params", lambda btf, func: params[func]):
             off = kbrake.offsets(FakeBTF())
-        self.assertEqual((off["arg"]["rename"], off["rename_new"]), (1, 3))
+        self.assertEqual((off["arg"]["rename"], off["rename_new"], off.get("assumed")), (1, 3, None))
+        params["bpf_lsm_inode_rename"] = ["old_dir", "old_dentry", "a", "b"]
+        with mock.patch.object(kbrake, "func_params", lambda btf, func: params[func]):
+            off = kbrake.offsets(FakeBTF())
+        self.assertEqual((off["rename_new"], off["assumed"]), (3, ["inode_rename.new_dentry"]))
+
+    def test_doctor_says_what_the_brake_takes_from_its_usual_place(self):
+        with mock.patch.object(selfprotect, "ask_gate", return_value={}), \
+                mock.patch.object(doctor.config, "read_json",
+                                  return_value={"brake": {"assumed": ["inode_rename.new_dentry"]}}):
+            got = doctor.check_kshield({})
+        self.assertIn("inode_rename.new_dentry", got["detail"])

@@ -1,11 +1,15 @@
 """0.1.2 · árboles valiosos (kernel.valuable): lo que cuenta para el presupuesto y lo que no, con los programas
 ensamblados de kshield ejecutados en un intérprete de eBPF (memoria por bytes y mapas en esa memoria).
 
-  · vt_create (file_open) apunta en vcreated, con la hora, el fichero que un open crea dentro de un árbol; fuera no.
+  · vt_open (file_open) apunta en vcreated, con la hora, el fichero que un open crea dentro de un árbol; fuera no.
   · Borrar, truncar o renombrar encima no cuenta si el fichero afectado (en un renombre encima, el del destino) se creó
     hace menos de VT_RECENT_S; cuenta si es de antes, si no está apuntado o si su número de inodo es de otro fichero
     (otra generación). Volver a abrirlo sin crearlo no lo hace nuevo.
+  · Abrir para escribir (vt_open) o proyectar compartido con escritura (vt_mmap) un fichero de antes cuenta una vez por
+    fichero y ventana.
+  · Un directorio de dentro de un árbol que sale de él se niega; dentro del árbol cuenta uno.
   · Pasado el presupuesto, se niega.
+  · kbrake: el filtro de rename, con los modos de los dos lados.
 En un núcleo de verdad: el lab de la VM.
 Corre con:  python -m unittest discover -s tests
 """
@@ -22,10 +26,11 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from arx.modules import bpflsm, kshield  # noqa: E402
 
 OFF = {"d_inode": 48, "d_parent": 24, "i_ino": 64, "i_sb": 40, "s_dev": 16, "i_size": 80, "i_generation": 88,
-       "f_mode": 20, "f_path": 16, "path_dentry": 8}
-FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9}
-KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16}
-VALUE = {3: 4, 4: 8, 5: 16, 6: 8, 7: 8, 9: 8}
+       "i_mode": 0, "f_mode": 20, "f_path": 16, "path_dentry": 8}
+FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10}
+KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16}
+VALUE = {3: 4, 4: 8, 5: 16, 6: 8, 7: 8, 9: 8, 10: 8}
+S_IFREG, S_IFDIR, S_IFLNK, S_IFBLK = 0o100000, 0o040000, 0o120000, 0o060000
 M64 = (1 << 64) - 1
 SEC = 1_000_000_000
 UID, DEV = 1000, 9
@@ -152,9 +157,9 @@ class Fs:
         self.sb = self.vm.alloc(64)
         self.vm.put(self.sb + OFF["s_dev"], 4, DEV)
         self.next_ino = 100
-        self.root = self.dentry(None, size=4096)
-        self.tree = self.dentry(self.root, size=4096)
-        self.outside = self.dentry(self.root, size=4096)
+        self.root = self.dir(None)
+        self.tree = self.dir(self.root)
+        self.outside = self.dir(self.root)
         ino = self.vm.get(self.vm.get(self.tree + OFF["d_inode"], 8) + OFF["i_ino"], 8)
         self.vm.update(3, struct.pack("<QQ", ino, DEV), struct.pack("<I", 1))      # el árbol 1
         for i, v in ((0, 1), (1, budget), (2, 60 * SEC)):
@@ -162,7 +167,10 @@ class Fs:
         self.code = {name: kshield.valuable_program(OFF, FDS, kind, arg)
                      for name, (_f, kind, arg) in kshield.VALUABLE_HOOKS.items()}
 
-    def dentry(self, parent, size=6, ino=None, gen=1):
+    def dir(self, parent):
+        return self.dentry(parent, size=4096, mode=S_IFDIR | 0o755)
+
+    def dentry(self, parent, size=6, ino=None, gen=1, mode=S_IFREG | 0o644):
         vm = self.vm
         d, inode = vm.alloc(128), vm.alloc(128)
         if ino is None:
@@ -173,6 +181,7 @@ class Fs:
         vm.put(inode + OFF["i_sb"], 8, self.sb)
         vm.put(inode + OFF["i_size"], 8, size)
         vm.put(inode + OFF["i_generation"], 4, gen)
+        vm.put(inode + OFF["i_mode"], 2, mode)
         return d
 
     def call(self, hook, *args):
@@ -181,13 +190,23 @@ class Fs:
             self.vm.put(ctx + 8 * i, 8, a)
         return self.vm.run(self.code[hook], ctx)
 
+    def file(self, d, mode):
+        f = self.vm.alloc(64)
+        self.vm.put(f + OFF["f_mode"], 4, mode)
+        self.vm.put(f + OFF["f_path"] + OFF["path_dentry"], 8, d)
+        return f
+
+    def open(self, d, write=True):
+        """open() de un fichero que ya estaba (para escribir, o solo para leer)."""
+        return self.call("vt_open", self.file(d, 0x3 if write else 0x1))
+
+    def mmap(self, d, prot, flags):
+        return self.call("vt_mmap", self.file(d, 0x3), 0, prot, flags)
+
     def create(self, parent, created=True, **kw):
         """open(O_CREAT) de un fichero nuevo en `parent` (con `created` False: un open de uno que ya estaba)."""
         d = self.dentry(parent, **kw)
-        f = self.vm.alloc(64)
-        self.vm.put(f + OFF["f_mode"], 4, (kshield.FMODE_CREATED if created else 0) | 0x2)
-        self.vm.put(f + OFF["f_path"] + OFF["path_dentry"], 8, d)
-        self.assertzero(self.call("vt_create", f))
+        self.assertzero(self.call("vt_open", self.file(d, (kshield.FMODE_CREATED if created else 0) | 0x2)))
         return d
 
     def assertzero(self, rc):
@@ -221,7 +240,8 @@ class WhatCounts(unittest.TestCase):
 
     def test_opening_an_existing_file_does_not_make_it_new(self):
         fs = Fs()
-        old = fs.create(fs.tree, created=False)
+        old = fs.dentry(fs.tree)
+        self.assertEqual(fs.open(old, write=False), 0)
         self.assertEqual(fs.unlink(old), 0)
         self.assertEqual(fs.spent(), 1)
         self.assertEqual(fs.vm.maps[9], {})
@@ -237,7 +257,7 @@ class WhatCounts(unittest.TestCase):
         fs = Fs()
         fs.create(fs.outside)
         self.assertEqual(fs.vm.maps[9], {})
-        fs.create(fs.dentry(fs.dentry(fs.tree, size=4096), size=4096))   # dos niveles por debajo, sí
+        fs.create(fs.dir(fs.dir(fs.tree)))                    # dos niveles por debajo, sí
         self.assertEqual(len(fs.vm.maps[9]), 1)
 
     def test_an_inode_number_of_another_generation_is_not_new(self):
@@ -280,6 +300,110 @@ class WhatCounts(unittest.TestCase):
         self.assertEqual(got, [0, 0, 0, -bpflsm.EPERM, -bpflsm.EPERM])
         tmp = [fs.unlink(fs.create(fs.tree)) for _ in range(5)]   # lo recién creado sigue sin contar
         self.assertEqual(tmp, [0] * 5)
+
+
+class Directories(unittest.TestCase):
+    def test_a_directory_that_leaves_its_tree_is_refused(self):
+        fs = Fs()
+        sub = fs.dir(fs.tree)
+        fs.dentry(sub)
+        dst = fs.dentry(fs.outside)
+        fs.vm.put(dst + OFF["d_inode"], 8, 0)                 # el nombre nuevo, fuera del árbol
+        self.assertEqual(fs.rename(sub, dst), -bpflsm.EPERM)
+        self.assertEqual(fs.spent(), 0)
+        self.assertTrue(fs.vm.maps[6])                        # apuntado para el aviso
+
+    def test_a_directory_that_moves_inside_its_tree_counts_one(self):
+        fs = Fs()
+        sub, other = fs.dir(fs.tree), fs.dir(fs.tree)
+        dst = fs.dentry(other)
+        fs.vm.put(dst + OFF["d_inode"], 8, 0)
+        self.assertEqual(fs.rename(sub, dst), 0)
+        self.assertEqual(fs.spent(), 1)
+
+    def test_a_directory_to_another_tree_is_refused(self):
+        fs = Fs()
+        second = fs.dir(fs.root)
+        ino = fs.vm.get(fs.vm.get(second + OFF["d_inode"], 8) + OFF["i_ino"], 8)
+        fs.vm.update(3, struct.pack("<QQ", ino, DEV), struct.pack("<I", 2))       # el árbol 2
+        dst = fs.dentry(second)
+        fs.vm.put(dst + OFF["d_inode"], 8, 0)
+        self.assertEqual(fs.rename(fs.dir(fs.tree), dst), -bpflsm.EPERM)
+
+    def test_the_tree_root_itself_and_directories_outside_count_as_before(self):
+        fs = Fs()
+        dst = fs.dentry(fs.outside)
+        fs.vm.put(dst + OFF["d_inode"], 8, 0)
+        self.assertEqual(fs.rename(fs.tree, dst), 0)          # la raíz: el árbol va con ella
+        self.assertEqual(fs.spent(), 1)
+        self.assertEqual(fs.rename(fs.dir(fs.outside), dst), 0)
+        self.assertEqual(fs.spent(), 1)
+
+
+class Writing(unittest.TestCase):
+    def test_writing_an_older_file_counts_once_per_window(self):
+        fs = Fs()
+        old = fs.dentry(fs.tree)
+        self.assertEqual([fs.open(old) for _ in range(3)], [0, 0, 0])
+        self.assertEqual(fs.spent(), 1)
+        fs.vm.now += 61 * SEC                                 # otra ventana
+        fs.open(old)
+        self.assertEqual(fs.spent(), 1)                       # la cuenta de la ventana nueva empieza en 1
+        self.assertEqual(len(fs.vm.maps[10]), 1)
+
+    def test_reading_new_files_empty_ones_and_files_outside_do_not_count(self):
+        fs = Fs()
+        fs.open(fs.dentry(fs.tree), write=False)
+        fs.open(fs.create(fs.tree))
+        fs.open(fs.dentry(fs.tree, size=0))
+        out = fs.dentry(fs.outside)
+        fs.open(out)
+        self.assertEqual(fs.spent(), 0)
+        self.assertEqual(len(fs.vm.maps[10]), 2)              # el nuevo y el de fuera, vistos: no se vuelven a mirar
+
+    def test_a_shared_writable_mapping_counts_and_others_do_not(self):
+        fs = Fs()
+        fs.mmap(fs.dentry(fs.tree), prot=0x1, flags=0x1)      # solo lectura
+        fs.mmap(fs.dentry(fs.tree), prot=0x3, flags=0x2)      # privada
+        self.assertEqual(fs.spent(), 0)
+        fs.mmap(fs.dentry(fs.tree), prot=0x3, flags=0x1)
+        self.assertEqual(fs.spent(), 1)
+
+    def test_past_the_budget_writing_is_refused_every_time(self):
+        fs = Fs(budget=2)
+        files = [fs.dentry(fs.tree) for _ in range(3)]
+        self.assertEqual([fs.open(f) for f in files], [0, 0, -bpflsm.EPERM])
+        self.assertEqual(fs.open(files[2]), -bpflsm.EPERM)    # lo negado no queda como contado
+
+
+class BrakeRenameFilter(unittest.TestCase):
+    """kbrake: el filtro de rename deja actuar al freno si el origen o lo que había en el destino es un fichero
+    regular o un disco."""
+    KOFF = {"arg": {"rename": 1}, "rename_new": 3, "d_inode": 48, "i_mode": 0}
+
+    def regular(self, src_mode, dst_mode, new_index=3):
+        from arx.modules import kbrake
+        vm = VM()
+        code = bpflsm.assemble(kbrake._filter("rename", {**self.KOFF, "rename_new": new_index})
+                               + [bpflsm.mov_imm(0, 1), bpflsm.exit_(), "allow", bpflsm.mov_imm(0, 0), bpflsm.exit_()])
+        ctx = vm.alloc(64)
+        for i, mode in ((1, src_mode), (3, dst_mode)):
+            d = vm.alloc(64)
+            vm.put(ctx + 8 * i, 8, d)
+            if mode is not None:
+                inode = vm.alloc(64)
+                vm.put(d + 48, 8, inode)
+                vm.put(inode, 2, mode)
+        return vm.run(code, ctx) == 1
+
+    def test_the_modes_of_both_sides(self):
+        self.assertTrue(self.regular(S_IFREG, None))
+        self.assertTrue(self.regular(S_IFBLK, None))
+        self.assertTrue(self.regular(S_IFLNK, S_IFREG))
+        self.assertTrue(self.regular(S_IFLNK, S_IFBLK))
+        self.assertFalse(self.regular(S_IFLNK, None))
+        self.assertFalse(self.regular(S_IFLNK, S_IFLNK))
+        self.assertFalse(self.regular(S_IFDIR, S_IFDIR))
 
 
 if __name__ == "__main__":

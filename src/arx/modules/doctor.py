@@ -1047,16 +1047,19 @@ def check_kshield(c: dict) -> dict:
     """El escudo del núcleo (kguard, kshield y su linaje) según el gate: si un programa que este núcleo admite no cargó
     (el verificador lo rechazó, un enlace que no engancha), se dice cuál y por qué; no basta con que el gate esté vivo."""
     from arx.modules import kcover, selfprotect
+    brake = ((config.read_json(config.state_dir() / "gate_state.json", {}) or {}).get("brake") or {})
+    note = (" · " + tr("kernel brake: this kernel's BTF does not name {args}; it uses their usual place",
+                       args=", ".join(str(a) for a in brake["assumed"][:4]))) if brake.get("assumed") else ""
     st = selfprotect.ask_gate({"op": "status"}) or {}
     if not st:
-        return _check("kshield", OK, tr("not checked: the gate does not answer (see the service check)"))
+        return _check("kshield", OK, tr("not checked: the gate does not answer (see the service check)") + note)
     if st.get("kcover") is None and not st.get("kcover_failed"):
         # apagado en la configuración o sin LSM bpf: no aplica aquí (lo dicen hardening y `arx protect`)
         why = st.get("kcover_why") or tr("the gate did not load it")
-        return _check("kshield", OK, tr("kernel shield not active: {why}", why=str(why)[:200]))
+        return _check("kshield", OK, tr("kernel shield not active: {why}", why=str(why)[:200]) + note)
     rep = kcover.shield_report(st)
     parts = kcover.shield_parts(rep)
-    count = tr("{n} programs loaded", n=rep["loaded"])
+    count = tr("{n} programs loaded", n=rep["loaded"]) + note
     if rep.get("total"):
         count += " · " + tr("shield {ok}/{total} verified", ok=rep.get("verified"), total=rep.get("total"))
     if parts:

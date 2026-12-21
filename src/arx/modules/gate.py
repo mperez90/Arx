@@ -1996,6 +1996,7 @@ def _save_status(g: Gate) -> None:
                     "denied": g.bpf_denied},
         "brake": {"on": getattr(g, "brake", None) is not None, "why": getattr(g, "brake_why", None),
                   "hooks": list(getattr(getattr(g, "brake", None), "hooks", []) or []),
+                  "assumed": list((getattr(getattr(g, "brake", None), "off", None) or {}).get("assumed") or []),
                   "denied": getattr(g, "brake_denied", 0)},
         # gatefix4: la barrera del núcleo contra procesos nuevos (seccomp) y los intentos que vio la de Python
         "no_processes": {"kernel": bool(_seccomp_state.get("on")), "why": _seccomp_state.get("why"),
