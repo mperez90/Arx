@@ -348,6 +348,8 @@ class ServiceOrder(unittest.TestCase):
                    mock.patch.object(gate.Gate, "bpf_poll", rec("bpf_poll")),
                    mock.patch.object(gate.Gate, "loop_once", loop_once),
                    mock.patch.object(selfprotect, "Keeper", Keeper),
+                   mock.patch.object(selfprotect, "gate_places", rec("places")),
+                   mock.patch.object(selfprotect, "wait_places", lambda: True),
                    mock.patch.object(provenance, "system_root", lambda: ""),
                    mock.patch.object(gate, "_sd_notify", lambda m: calls.append(m)),
                    mock.patch.object(gate, "_stop_on_signals", rec("signals")),

@@ -126,15 +126,39 @@ def _set_caps(target, caps: bytes | None) -> None:
             pass
 
 
+def _fd_path(dirfd: int, name: str) -> str:
+    """La ruta de `dirfd/name` (lo que dice /proc/self/fd del directorio), o `name` si no se puede saber."""
+    try:
+        return os.path.join(os.readlink(f"/proc/self/fd/{dirfd}"), name)
+    except OSError:
+        return name
+
+
+def _may_write(path: str, dirfd: int | None = None) -> bool:
+    """Lo que se escribe por aquí va relativo a un descriptor de directorio, que la barrera no ve por ruta: se mira
+    aquí (config.write_check), antes con la ruta y, ya abierto, con el descriptor del directorio."""
+    from arx import config
+    try:
+        config.write_check(path, dirfd)
+    except OSError:
+        return False
+    return True
+
+
 def write_file(path: str, data, mode: int, exclusive: bool = False, owner: tuple[int, int] | None = None,
                label: str | None = None, caps: bytes | None = None) -> bool:
     """Escribe `data` (bytes, o un fichero abierto que se copia por bloques) en `path` (creándolo; con `exclusive`,
     solo si no existe) y le pone `mode` (y, si se dan, dueño y etiqueta SELinux) sobre el propio descriptor. False si
     la ruta no es de fiar o no se pudo. Nunca sigue un enlace en el último componente."""
+    if not _may_write(path):
+        return False
     hit = open_parent(path)
     if hit is None:
         return False
     dfd, name = hit
+    if not _may_write(path, dfd):
+        os.close(dfd)
+        return False
     try:
         # O_NONBLOCK: una FIFO puesta ahí no deja a root esperando para siempre
         flags = os.O_WRONLY | os.O_CREAT | os.O_NONBLOCK | NOFOLLOW | (os.O_EXCL if exclusive else os.O_TRUNC)
@@ -171,10 +195,15 @@ def replace_file(path: str, data, mode: int, owner: tuple[int, int] | None = Non
     «ok», «label» (sustituido, pero la etiqueta no se pudo poner), «unsafe» (la ruta pasa por un enlace que no es de
     fiar) o «error»."""
     import secrets
+    if not _may_write(path):
+        return "error"
     hit = open_parent(path)
     if hit is None:
         return "unsafe"
     dfd, name = hit
+    if not _may_write(path, dfd):
+        os.close(dfd)
+        return "error"
     tmp = f".arx-restore-{secrets.token_hex(8)}"  # corto: el nombre original puede llenar los 255 bytes
     try:
         try:
@@ -221,10 +250,15 @@ def replace_link(path: str, target: str, owner: tuple[int, int] | None = None) -
     /etc/pam.d/system-auth de authselect): enlace temporal en el mismo directorio y rename encima. «ok», «unsafe» o
     «error», como `replace_file`."""
     import secrets
+    if not _may_write(path):
+        return "error"
     hit = open_parent(path)
     if hit is None:
         return "unsafe"
     dfd, name = hit
+    if not _may_write(path, dfd):
+        os.close(dfd)
+        return "error"
     tmp = f".arx-restore-{secrets.token_hex(8)}"
     try:
         try:
@@ -259,10 +293,15 @@ def unlink(path: str, expect: tuple[int, int] | None = None) -> bool:
     """Borra `path` (el último componente tal cual, aunque sea un enlace) sin seguir enlaces por el camino. Con `expect`
     (dev, ino), solo si ese nombre sigue siendo ESE inodo: lo que se copió como evidencia es lo que sale de su sitio, no
     lo que alguien puso en su lugar entre medias (revisión 0.1.2, 03-H4)."""
+    if not _may_write(path):
+        return False
     hit = open_parent(path)
     if hit is None:
         return False
     dfd, name = hit
+    if not _may_write(path, dfd):
+        os.close(dfd)
+        return False
     try:
         if expect is not None:
             st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
@@ -904,10 +943,15 @@ def move_out(path: str, expect: tuple[int, int], dst_dirfd: int, dst_name: str) 
     `expect`, con un `rename` (mismo montaje: sin copiar nada). «ok», «xdev» (otro montaje: hay que probar otra cosa) o
     «fail». Si entre mirar y mover alguien cambió el nombre por otro inodo, lo movido vuelve a su sitio y es «fail»
     (0.1.2 · límites, L4-6)."""
+    if not _may_write(path) or not _may_write(_fd_path(dst_dirfd, dst_name)):
+        return "fail"
     hit = open_parent(path)
     if hit is None:
         return "fail"
     dfd, name = hit
+    if not _may_write(path, dfd):
+        os.close(dfd)
+        return "fail"
     try:
         st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
         if not stat.S_ISREG(st.st_mode) or (st.st_dev, st.st_ino) != tuple(expect):

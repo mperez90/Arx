@@ -578,8 +578,9 @@ def path_identity(path: str | None = None) -> tuple[int, int] | None:
 
 def _check_peer(s: socket.socket, deadline: float | None = None, proc: str = "/proc") -> None:
     """Que quien contesta en el socket privado sea systemd. Con permiso sobre PID 1: el extremo del otro lado es suyo y
-    de nadie más, y entró por su único socket en escucha llamado PRIVATE (eso se mira de nuevo solo si cambió la
-    identidad). Sin él: el socket es el que el gate comprobó. Si no se puede saber, Error; si no lo es, Foreign."""
+    de nadie más, y entró por su único socket en escucha llamado PRIVATE (las dos cosas, en cada conexión nueva: la
+    conexión comprobada se conserva, así que es un volcado de sock_diag por conexión). Sin él: el socket es el que el
+    gate comprobó. Si no se puede saber, Error; si no lo es, Foreign."""
     deadline = time.monotonic() + DEADLINE_S if deadline is None else deadline
     peer = _peer_inode(s, _left(deadline))
     if peer is None:
@@ -591,12 +592,11 @@ def _check_peer(s: socket.socket, deadline: float | None = None, proc: str = "/p
     if held:
         if vfs is None:
             raise Error("diag")
-        if vfs != _bus["vfs"]:
-            unique = _unique_listener(vfs, proc, _left(deadline))
-            if unique is None:
-                raise Error("unverified")
-            if not unique:
-                raise _foreign("listener", peer=peer)
+        unique = _unique_listener(vfs, proc, _left(deadline))
+        if unique is None:
+            raise Error("unverified")
+        if not unique:
+            raise _foreign("listener", peer=peer)
         other = _held_elsewhere(peer, proc)
         if other is None:
             raise Error("unverified")
@@ -862,9 +862,30 @@ def system_state(path: str = PRIVATE) -> str | None:
     return got if isinstance(got, str) else None
 
 
+def manager_property(name: str, path: str = PRIVATE):
+    """Una propiedad del gestor (p. ej. SoftRebootsCount); None si no se pudo o no la tiene."""
+    return _call(MANAGER[0], "org.freedesktop.DBus.Properties", "Get", "ss", [MANAGER[1], name], "v", path=path)
+
+
+def stop_unit(unit: str, mode: str = "replace", path: str = PRIVATE) -> bool:
+    """Para una unidad (StopUnit), sin lanzar ningún proceso. True si systemd aceptó el trabajo."""
+    return isinstance(_call(*MANAGER, "StopUnit", "ss", [unit, mode], "o", path=path), str)
+
+
 def start_unit(unit: str, mode: str = "replace", path: str = PRIVATE) -> bool:
     """Arranca una unidad (StartUnit), sin lanzar ningún proceso. True si systemd aceptó el trabajo."""
     return isinstance(_call(*MANAGER, "StartUnit", "ss", [unit, mode], "o", path=path), str)
+
+
+def sysinit_active(path: str = PRIVATE) -> bool | None:
+    """¿Está sysinit.target en marcha? Solo entonces arrancar un servicio con las dependencias por defecto (también por
+    activación de D-Bus, p. ej. timedatectl → systemd-timedated) no arrastra nada más. Tras un apagado cancelado después
+    de pararlo, no lo está: arrancar uno lo volvería a arrancar, con local-fs.target (y, con un montaje que no puede
+    volver, el modo de emergencia). None si no se pudo saber."""
+    got = show("sysinit.target", ("ActiveState",), path)
+    if not got or not got.get("ActiveState"):
+        return None
+    return got["ActiveState"] == "active"
 
 
 def show(unit: str, props: tuple[str, ...], path: str = PRIVATE) -> dict | None:

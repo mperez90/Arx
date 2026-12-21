@@ -612,6 +612,19 @@ def boot_restore() -> str:
     except Exception as _err:  # noqa: BLE001 - el arranque nunca se para por esto
         vitals.swallowed("response.boot_restore", _err)
         pass
+    # 0.1.2 · apagado: con el directorio de estado aún por montar (un montaje de red llega con la red; uno con nofail,
+    # cuando pueda), lo que hay en su lugar no es el estado de este arranque: ni se lee ni se escribe. El guardián
+    # repone lo contenido al arrancar, ya con él montado
+    try:
+        from arx.modules import selfprotect
+        state = config.existing_state_dir()
+        coming = selfprotect.mounts_to_come([str(state)]) if state is not None else []
+    except Exception as _err:  # noqa: BLE001 - sin poder saberlo, como siempre
+        vitals.swallowed("response.boot_restore", _err)
+        coming = []
+    if coming:
+        return tr("{paths} is not mounted yet: the guard puts containment back in the kernel when it starts",
+                  paths=", ".join(coming))
     # revisión de T4 (M1): cada paso por su cuenta; si uno falla, el otro se hace igual, se cuenta y se dice
     broken = tr("could not be checked (an error inside Arx, counted in arx doctor)")
     try:

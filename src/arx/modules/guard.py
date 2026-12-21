@@ -1215,7 +1215,49 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     out += _quietly(ransomware.take, [])                          # W6: cifrado masivo (el vigía ya congeló)
     out += _quietly(_recovery_take, [])                           # B3: las versiones para recuperar lo cifrado
     out += _quietly(lambda: _selfprotect_keep(), [])              # B4: el drop-in que niega systemctl stop
+    out += _quietly(_places_findings, [])                         # 0.1.2 · apagado: sus directorios, borrados o cambiados
     out += _quietly(_vulns_tick, [])                              # C1: vulnerabilidades conocidas (cada día)
+    return out
+
+
+def _places_findings() -> list[dict]:
+    """Los directorios donde escribe Arx, borrados o sustituidos en su sitio, o con otro sistema de ficheros montado
+    encima, sin desmontar nada: no es un reposo, es otra cosa. Uno borrado se vuelve a crear con sus permisos; los tres
+    se avisan en crítico, y Arx sigue en marcha (con lo de ahora como sus directorios)."""
+    got = config.places_check()
+    out = []
+    from arx.modules import selfprotect
+    # lo de encima, mientras siga ahí (en la vista del sistema), se repite: una vez por hora
+    covered = list(got["covered"]) + [p for p in _quietly(selfprotect.host_covered, []) if p not in got["covered"]]
+    for path in covered:
+        out.append({"kind": "self_tamper", "sev": "crit",
+                    "detail": tr("there is something mounted over {paths} (another filesystem, or another directory "
+                                 "of the same one), where Arx keeps its state: it was not expected, and Arx neither "
+                                 "takes it nor reads or writes in it; it goes on with its own directory", paths=path),
+                    "why": tr("nothing legitimate mounts something over Arx's directories while it runs: look at who "
+                              "mounted it and what is in it"),
+                    "fp_key": f"self_tamper|place_covered|{path}|{int(time.time()) // 3600}"})
+    for path in got["gone"]:
+        mode = 0o750 if path == str(config.log_dir()) else 0o700
+        try:
+            os.makedirs(path, mode=mode, exist_ok=True)
+            os.chmod(path, mode)
+        except OSError as _err:
+            vitals.swallowed("guard._places_findings", _err)
+        out.append({"kind": "self_tamper", "sev": "crit",
+                    "detail": tr("{path}, where Arx writes, was deleted while Arx was running: Arx created it again "
+                                 "and goes on", path=path),
+                    "why": tr("nothing legitimate deletes Arx's directories while it runs: look at who did it"),
+                    "fp_key": f"self_tamper|place_gone|{path}|{int(time.time()) // 3600}"})
+    for path in got["replaced"]:
+        out.append({"kind": "self_tamper", "sev": "crit",
+                    "detail": tr("{path}, where Arx writes, was replaced by another directory while Arx was running; "
+                                 "Arx goes on writing there", path=path),
+                    "why": tr("nothing legitimate swaps Arx's directories while it runs (restoring a copy is done with "
+                              "Arx stopped): look at who did it and what is missing from the one before"),
+                    "fp_key": f"self_tamper|place_replaced|{path}|{int(time.time()) // 3600}"})
+    if got["gone"]:
+        config.places_check()           # el que se acaba de crear es el de ahora
     return out
 
 
@@ -3033,21 +3075,73 @@ def _learning_step(base: dict, cfg: dict, once: bool) -> tuple[bool, dict]:
 
 
 def shutdown_pending() -> bool:
-    """¿El gestor está apagándose (SystemState «stopping»)? Por su socket privado, comprobado."""
-    from arx import sdbus
-    return sdbus.system_state() == "stopping"
+    """¿Arranca con un apagado en curso? Lo mismo que decide el gate (selfprotect.shutdown_pending: queda algo que lo
+    vaya a terminar, o PID 1 ya es systemd-shutdown), por el socket privado de systemd, comprobado."""
+    from arx.modules import selfprotect
+    return selfprotect.shutdown_pending() is True
 
 
 def _pending_shutdown_notice(cfg: dict) -> None:
     """El aviso de un arranque con un apagado sin terminar: a la consola y a los canales (sin esperar por ellos); al
-    registro, cuando vuelva el disco."""
+    registro, cuando vuelva el disco. Con la huella del aviso del gate para ese mismo apagado (selfprotect.stuck_key):
+    cuando el gate vuelve a escribir, el suyo ya está visto y no sale otra vez."""
     from arx import notify
-    from arx.modules import response
+    from arx.modules import response, selfprotect
     text = tr("a shutdown has been going on for more than 5 min without finishing; Arx is back on guard meanwhile")
     print("  ⚠ " + text, flush=True)
-    response.record({"kind": "self_tamper", "sev": "high", "detail": text})
+    response.handle({"kind": "self_tamper", "sev": "high", "detail": text, "fp_key": selfprotect.stuck_key()})
     threading.Thread(target=lambda: _quietly(lambda: notify.send(text, cfg, budget_s=30.0), None),
                      name="arx-shutdown-notice", daemon=True).start()
+
+
+REMOUNT_REPEAT_S = 3600.0   # con sus directorios aún desmontados, cada cuánto se repite el aviso
+
+
+def _rest_round(cfg: dict, told: float | None) -> tuple[bool, float | None]:
+    """Una vuelta con el disco en reposo y ningún apagado en curso: lo que haya publicado el gate desde entonces (si ya
+    no está desmontado, vuelve), el disco otra vez si sus directorios están; si no, lo que espera en memoria pasa a
+    /run, y a los REMOUNT_WAIT_S se dice, y se repite cada REMOUNT_REPEAT_S. Devuelve (sigue en reposo, último aviso)."""
+    from arx.modules import logchain, selfprotect
+    if config.rest_held() is not None:
+        _quietly(selfprotect.service_places, None)
+    config.disk_rest(False)
+    if not config.disk_resting():
+        return False, None
+    _quietly(logchain.spill_queue, 0)
+    held = config.rest_held() or 0
+    if held >= selfprotect.REMOUNT_WAIT_S and (told is None or time.monotonic() - told >= REMOUNT_REPEAT_S):
+        told = time.monotonic()
+        _quietly(lambda: _disk_away_notice(cfg), None)
+    return True, told
+
+
+def _disk_away_notice(cfg: dict) -> None:
+    """Los directorios donde escribe Arx no han vuelto a montarse tras un apagado cancelado: a la consola y a los canales
+    (sin esperar por ellos); al registro, cuando vuelvan."""
+    from arx import notify
+    from arx.modules import response
+    paths = ", ".join(config.places_away())
+    text = tr("{paths} is not the directory of this boot: it was unmounted and has not come back. Arx writes nothing in "
+              "its place and keeps what it would write in memory and in /run until it is mounted again", paths=paths)
+    print("  ⚠ " + text, flush=True)
+    response.handle({"kind": "self_tamper", "sev": "high", "detail": text,
+                     "why": tr("a shutdown cancelled after unmounting leaves the empty directory of the root disk in "
+                               "place of Arx's; mount it again (for example:  sudo mount -a) "
+                               "and Arx writes everything in order"),
+                     "fp_key": f"self_tamper|disk_away|{paths}|{int(time.time()) // 3600}"})
+    threading.Thread(target=lambda: _quietly(lambda: notify.send(text, cfg, budget_s=30.0), None),
+                     name="arx-disk-away-notice", daemon=True).start()
+
+
+SHUTDOWN_CHECK_WAIT_S = 300   # lo que el guardián espera a que el sistema salga de «stopping» para decirlo
+
+
+def _shutdown_check_soon() -> None:
+    """service.shutdown_stop_check en su hilo (no espera a los canales ni a que el gestor salga de «stopping»)."""
+    from arx.modules import service as _service
+    threading.Thread(target=_quietly,
+                     args=(lambda: _service.shutdown_stop_check(at_start=True, wait_s=SHUTDOWN_CHECK_WAIT_S), 0),
+                     name="arx-shutdown-check", daemon=True).start()
 
 
 def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: bool = False,
@@ -3064,10 +3158,28 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         return _chat(cfg)
     # 0.1.2 · apagado: arrancado mientras hay un apagado sin terminar (lo arranca el gate cuando lleva más de 5 min): no
     # retiene /var/log ni /var/lib/arx, que se van a desmontar. Sin el seguidor del diario y con lo que escribiría en el
-    # disco en memoria; vigila y avisa por lo que no toca el disco. Si el apagado se cancela, vuelve a lo de siempre.
-    pending = bool(not once and response._is_linux_root() and _quietly(shutdown_pending, False))
-    if pending:
+    # disco en memoria; vigila y avisa por lo que no toca el disco. Si el apagado se cancela, vuelve a lo de siempre en
+    # cuanto los directorios donde escribe Arx son otra vez los de este arranque (los que dejó el gate en /run): tras un
+    # apagado cancelado después de desmontarlos, en su sitio está el directorio del disco raíz, y ahí no escribe nada.
+    service = bool(not once and response._is_linux_root())
+    pending = bool(service and _quietly(shutdown_pending, False))
+    from arx.modules import selfprotect
+    pending_wait = selfprotect.ShutdownWait()
+    if service:
+        _quietly(selfprotect.service_places, None)
+        # con el disco en reposo, nada escribe en sus directorios por ningún camino (config.enforce_rest)
+        _quietly(config.enforce_rest, None)
+    resting = pending or bool(service and _quietly(config.places_away, []))
+    if resting:
         config.disk_rest(True)
+    if service and not resting:
+        # sus directorios ya juzgados (otro sistema de ficheros encima que no se esperaba se quita de delante en su
+        # espacio de montajes): la configuración, de su directorio y no de lo que hubiera encima
+        cfg = config.config_after_places(fallback=cfg)
+    if service and not pending:
+        # parado antes con el sistema parándose y de vuelta en el mismo arranque: ese apagado no ocurrió (crítico, con
+        # aviso; en su hilo, para no esperar a los canales)
+        _shutdown_check_soon()
     if not once and response._is_linux_root():
         # 0.1.2 · lim-red (L2-6, L2-7): desde el primer socket, los canales de Arx llevan su marca y ningún bloqueo de
         # Arx los toca (las cadenas aceptan lo marcado en cabeza), sepa o no Arx que esa IP es suya
@@ -3078,7 +3190,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         from arx.modules import auditnl as _auditnl, landlock as _landlock   # revisión #7: restos de una prueba cortada
         _quietly(lambda: _auditnl.remove_key(_landlock.TRIAL_KEY), 0)
         _quietly(_auditnl.restore_held, 0)   # y un «-a task,never» que una prueba cortada dejó quitado
-        if not pending:   # 0.1.2 · apagado: temporales de una salida a mitad de una escritura
+        if not resting:   # 0.1.2 · apagado: temporales de una salida a mitad de una escritura
             _quietly(config.clean_orphan_temps, 0)
         # 0.1.2 · lim-red (L2-8): la memoria de pares entrantes, puertos públicos y flujos, la de antes del reinicio
         _quietly(response.load_net_memory, 0)
@@ -3185,7 +3297,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         print(tr("  auditd (SUID/SGID, ptrace, denied reads): {mode}", mode=tr("seen as auditd writes them")
                  if _quietly(lambda: auditwake.start(_wakeup), False) else tr("each sweep")))
         # M5.4b: un `journalctl -f`, no uno por barrido (con un apagado sin terminar, no: tiene abierto el diario)
-        following = False if pending else _quietly(sensors.follow_start, False)
+        following = False if resting else _quietly(sensors.follow_start, False)
         print(tr("  SSH log: {mode}", mode=tr("followed live (journal)") if following else tr("read each sweep")))
         from arx.modules import crowdsec
         if _quietly(crowdsec.start, False):
@@ -3262,11 +3374,23 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         _quietly(lambda: _pending_shutdown_notice(cfg), None)
     # B1 (revisión 0.1.2, 04-B1): lo ya enviado a la consola en esta sesión, acotado (crecía sin fin con la flota)
     reported = _Recent(REPORTED_MAX)
+    away_told = None
     while True:
-        if pending and not _quietly(shutdown_pending, True):
-            pending = False             # el apagado se canceló: el disco y el seguidor del diario, otra vez
-            config.disk_rest(False)
-            _quietly(sensors.follow_start, False)
+        if pending and _quietly(pending_wait.over, False):
+            pending = False             # el apagado se canceló
+            if service:
+                _shutdown_check_soon()  # y el que paró a Arx, tampoco ocurrió
+        # con un apagado en curso, journalctl no abre el diario de /var/log (que se va a desmontar); sin él, en reposo
+        # se sigue leyendo, con su cursor en /run (sensors._cursor_dir)
+        sensors.hold_journal(pending)
+        if service and not resting and _quietly(config.places_away, []):
+            resting = True              # uno de sus directorios se desmontó con todo en marcha: el disco, en reposo
+            config.disk_rest(True)
+            _quietly(sensors.follow_stop, None)
+        if resting and not pending:     # el disco y el seguidor del diario, otra vez: con los directorios de este arranque
+            resting, away_told = _rest_round(cfg, away_told)
+            if not resting:
+                _quietly(sensors.follow_start, False)
         # Revisión 0.1.2, 04-A1/A3: la cabecera del bucle estaba FUERA del try. Con el disco lleno, el primer bloqueo
         # que vencía (expire_blocks → registro → ENOSPC) mataba al servicio; systemd lo rearrancaba y el arranque volvía
         # a escribir: un bucle de reinicios cada 10 s, ciego y sin un aviso. Ahora cada paso de la cabecera va por su

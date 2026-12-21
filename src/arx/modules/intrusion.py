@@ -1213,9 +1213,15 @@ def _drop_jobs(user: str) -> list[str]:
         if n:
             out.append(tr("{n} at job(s) moved to quarantine", n=n))
     if os.path.exists(os.path.join(LINGER_DIR, user)):
+        from arx import sdbus
         try:
             import subprocess
-            if runcmd.run(["loginctl", "disable-linger", user], capture_output=True, timeout=15).returncode == 0:
+            if sdbus.sysinit_active() is False:
+                # tras un apagado cancelado tarde: loginctl arrancaría logind por D-Bus y, con él, sysinit.target;
+                # quitar su marca de linger es lo que hace loginctl, y logind lo lee al arrancar
+                os.unlink(os.path.join(LINGER_DIR, user))
+                out.append(tr("its user services no longer run without a session (linger off)"))
+            elif runcmd.run(["loginctl", "disable-linger", user], capture_output=True, timeout=15).returncode == 0:
                 out.append(tr("its user services no longer run without a session (linger off)"))
         except (OSError, subprocess.SubprocessError):
             pass

@@ -184,12 +184,15 @@ def _uid(pid: int) -> int | None:
     return None
 
 
+FILES_NAME = "gate_files.jsonl"
+
+
 def events_path():
     return config.state_dir() / "gate_events.jsonl"
 
 
 def files_path():
-    return config.state_dir() / "gate_files.jsonl"
+    return config.state_dir() / FILES_NAME
 
 
 def file_identity(pid: int, root: str = "") -> dict | None:
@@ -1924,42 +1927,137 @@ def _sd_notify(msg: str) -> None:
 REST_EVENTS_MAX = 4096
 _rested: list = []   # lo que se anotaría mientras el disco reposa (un apagado): (ruta o None, entradas)
 _rested_lock = threading.RLock()   # el paso del reposo a escribir y cada anotación, de uno en uno
+# lo que pasa de REST_EVENTS_MAX, en orden, a /run/arx (config.RestSpool); lo que tampoco cabe ahí, contado
+_rest_spool = config.RestSpool("gate-rest.jsonl")
+_rest_over = {"n": 0}
+
+
+_backlog = {"on": None}   # queda algo apartado sin escribir (en memoria o en /run); None: aún no se ha mirado
+
+
+def _record(items: list, path=None) -> dict:
+    """Una entrada de /run (RestSpool): si iba a las aperturas sensibles (o a lo decidido) y lo que lleva. Por el nombre
+    del fichero, sin mirar el directorio de estado: también sin él (quitado con su carpeta) lo ya sacado de las colas
+    se guarda."""
+    return {"f": path is not None and os.path.basename(str(path)) == FILES_NAME, "e": list(items)}
+
+
+def _has_backlog() -> bool:
+    if _backlog["on"] is None:
+        _backlog["on"] = bool(_rested) or _rest_spool.pending()
+    return bool(_backlog["on"])
 
 
 def flush_rested() -> int:
-    """Lo anotado durante el reposo del disco, ya escrito (el apagado se canceló)."""
+    """Lo anotado durante el reposo del disco, escrito en orden en cuanto el disco vuelve: lo de memoria, lo que
+    esperaba en /run (también lo de un gate anterior) y, si hubo más, cuántos, en un evento propio. Lo que no se pudo
+    escribir (un disco lleno o de solo lectura en ese momento) se queda en /run, en su orden, y se vuelve a intentar;
+    el fichero de /run se vacía cuando ya está escrito. Devuelve cuántas entradas escribió."""
     with _rested_lock:
-        held, _rested[:] = list(_rested), []
-        for path, items in held:
-            _append_events(items, path)
-    return sum(len(items) for _path, items in held)
+        if config.disk_resting():
+            return 0
+        try:
+            fpath = files_path()
+        except OSError:
+            _backlog["on"] = True        # sin directorio de estado: todo sigue donde estaba, para la vuelta siguiente
+            return 0
+        pending = list(_rested) + [(fpath if x.get("f") else None, x["e"]) for x in _rest_spool.peek()
+                                   if isinstance(x, dict) and isinstance(x.get("e"), list)]
+        written = 0
+        for i, (path, items) in enumerate(pending):
+            if not _write_events(items, path):
+                rest = pending[i:]
+                if _rest_spool.keep([_record(it, p) for p, it in rest]):
+                    _rested[:] = []
+                else:
+                    _rested[:] = rest
+                _backlog["on"] = True
+                return written
+            written += len(items)
+        _rested[:] = []
+        _rest_spool.keep([])
+        _backlog["on"] = False
+        over = _rest_over["n"]
+        if over and _write_events([{"at": time.time(), "action": "self_rest_overflow", "n": over, "kept": written}]):
+            _rest_over["n"] = 0
+    return written
+
+
+def retry_backlog() -> int:
+    """Lo que quedó sin escribir al volver el disco, otra vez (lo llama el hilo que sigue los apagados)."""
+    if config.disk_resting() or not _has_backlog():
+        return 0
+    return flush_rested()
+
+
+def spill_rested() -> int:
+    """El disco sigue en reposo sin fecha de vuelta (los directorios de Arx no han vuelto a montarse): lo que esperaba en
+    memoria pasa a /run/arx, delante de lo que ya esté ahí, si cabe en su tope. Devuelve cuántas entradas."""
+    with _rested_lock:
+        if not _rested or not config.disk_resting():
+            return 0
+        if not _rest_spool.give_back([_record(items, path) for path, items in _rested], cap=True):
+            return 0
+        n = sum(len(items) for _path, items in _rested)
+        _rested[:] = []
+        return n
 
 
 def _append_events(items: list[dict], path=None) -> None:
     """Lo decidido, a gate_events.jsonl (el guardián lo lee por cursor y lo convierte en hallazgos), o las aperturas
     sensibles a gate_files.jsonl. Fuera del camino de la respuesta: en el hilo que anota. Con el disco en reposo (un
-    apagado), espera en memoria (acotado)."""
+    apagado), espera: en memoria hasta REST_EVENTS_MAX y después en /run/arx, en orden. Lo que no se pudo escribir, y lo
+    que llega detrás, espera igual en /run, en su orden, hasta que se puede."""
     if not items:
         return
     with _rested_lock:
         if config.disk_resting():
-            if sum(len(x) for _p, x in _rested) < REST_EVENTS_MAX:
+            _backlog["on"] = True
+            if not _rest_over["n"] and sum(len(x) for _p, x in _rested) < REST_EVENTS_MAX and \
+                    not _rest_spool.pending():
                 _rested.append((path, list(items)))
+            elif _rest_over["n"] or not _rest_spool.add(_record(items, path)):
+                _rest_over["n"] += len(items)
             return
-        _write_events(items, path)
+        if _has_backlog():
+            flush_rested()
+        if not _has_backlog() and _write_events(items, path):
+            return
+        if _rest_spool.add(_record(items, path)):
+            _backlog["on"] = True
+        else:
+            _rest_over["n"] += len(items)
 
 
-def _write_events(items: list[dict], path=None) -> None:
+def _write_events(items: list[dict], path=None) -> bool:
+    """True si quedó escrito. El lote va en una sola escritura: si no cabe entero (el disco se llena a mitad), el
+    fichero se deja como estaba, sin una línea cortada ni nada repetido, y quien llama guarda el lote entero en /run
+    (RestSpool) para la vuelta siguiente."""
     try:
         path = path or events_path()   # dentro: sin directorio de estado (quitado con su carpeta), como sin sitio
         if os.path.exists(path) and os.path.getsize(path) > EVENTS_MAX_BYTES:
             os.replace(path, str(path) + ".1")
+        data = "".join(json.dumps(e, ensure_ascii=False, default=str) + "\n" for e in items).encode(
+            "utf-8", "backslashreplace")
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8", errors="backslashreplace") as f:
-            for e in items:
-                f.write(json.dumps(e, ensure_ascii=False, default=str) + "\n")
+        start = None
+        try:
+            start = os.fstat(fd).st_size
+            if os.write(fd, data) == len(data):
+                return True
+        except OSError:
+            pass
+        finally:
+            if start is not None:
+                try:
+                    if os.fstat(fd).st_size != start + len(data):
+                        os.ftruncate(fd, start)      # lo que entró a medias, fuera: el lote espera entero
+                except OSError:
+                    pass
+            os.close(fd)
+        return False
     except OSError:
-        pass
+        return False
 
 
 def _proc_start() -> int | None:
@@ -2402,6 +2500,15 @@ def run_service(cfg: dict | None = None) -> int:
         print(tr("The gate needs Linux (fanotify)."))
         return 1
     from arx.modules import provenance, selfprofile, selfprotect
+    selfprotect.gate_places()   # antes de escribir nada: el reposo de un apagado que sigue, y los directorios de Arx
+    # cada escritura en sus directorios, antes, mira que sigan siendo los de este arranque (y con el disco en reposo,
+    # nada se escribe en ellos por ningún camino): config.enforce_rest
+    config.enforce_rest()
+    if not selfprotect.wait_places():
+        return 1                # sus directorios siguen sin montarse: systemd lo vuelve a arrancar y espera otra vez
+    # sus directorios ya juzgados (otro sistema de ficheros encima que no se esperaba se quita de delante en su espacio
+    # de montajes): la configuración, de su directorio y no de lo que hubiera encima
+    cfg = config.config_after_places(fallback=cfg)
     mode = effective_mode(cfg)
     from arx.modules import ransomcanary
     if mode == "off" and not settings(cfg)["files"] and not selfprotect.settings(cfg)["enabled"] \
@@ -2521,6 +2628,14 @@ def run_service(cfg: dict | None = None) -> int:
                 last_self = time.monotonic()
                 if _leave_if_final(g):
                     break
+                if getattr(keeper, "restart_needed", False):
+                    # su directorio de estado ya no es el del sistema (se borró y se volvió a crear, o volvió a montarse
+                    # después de que arrancara): uno nuevo, arrancando otra vez (systemd: Restart=on-failure)
+                    g.release()   # gatefix: el grupo de permiso primero, con lo pendiente contestado
+                    # T3: lo del escritor (también lo que tenía en mano) y lo que quede, escrito antes de salir
+                    writer.finish()
+                    g.finished.set()
+                    os._exit(RESTART_EXIT)
                 try:                                  # rc12: `arx profile --gate`, medido dentro del gate
                     selfprofile.maybe_start(gate=True)
                 except Exception as _err:  # noqa: BLE001 - perfilar nunca tumba el gate
@@ -2889,11 +3004,17 @@ Description=Arx gate - stops what services and containers try to run from writab
 # the shutdown stopped.
 DefaultDependencies=no
 After=local-fs.target sysinit.target
+# No mount dependency on /var/lib/arx: requiring that mount would stop the gate when a shutdown unmounts it. Before
+# writing again after a shutdown, the gate checks that Arx's directories are the ones of this boot.
 # Before logins and scheduled jobs: the kernel shield arms before anyone can get root its way (only ordering: if the
 # gate does not start, they start anyway).
 Before=ssh.service sshd.service cron.service crond.service systemd-user-sessions.service
 # Before the guard: at boot it is up before the guard starts.
 Before=arx.service
+# After the mounts of its state and log directories, when they have their own (only order: a mount that fails does not
+# keep it from starting, and nothing stops the gate when they are unmounted). With a network mount, the gate starts once
+# it is mounted: its state is there.
+After=var.mount var-lib.mount var-lib-arx.mount var-log.mount var-log-arx.mount
 
 [Service]
 Type=notify
