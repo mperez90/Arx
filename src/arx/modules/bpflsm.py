@@ -1859,6 +1859,19 @@ def prog_tag(pinfo: bytes) -> bytes:
     return bytes(pinfo[8:16])
 
 
+def prog_map_ids(pfd: int, limit: int = 16) -> list[int]:
+    """Los ids de los mapas que usa un programa (bpf_prog_info.nr_map_ids y map_ids)."""
+    ids = (ctypes.c_uint32 * limit)()
+    info = ctypes.create_string_buffer(PROG_INFO_SIZE)
+    struct.pack_into("<I", info, 52, limit)
+    struct.pack_into("<Q", info, 56, ctypes.addressof(ids))
+    _sys(BPF_OBJ_GET_INFO_BY_FD, _attr([(0, "I", pfd), (4, "I", PROG_INFO_SIZE), (8, "Q", ctypes.addressof(info))]))
+    n = struct.unpack_from("<I", info.raw, 52)[0]
+    if n > limit:
+        raise BpfError(0, "too many maps")
+    return [int(x) for x in list(ids)[:n]]
+
+
 def link_hook_ok(linfo: bytes, pinfo: bytes, btf_id: int) -> bool:
     """¿Ese enlace de LSM y su programa están en el gancho `btf_id`? (bpf_link_info.tracing: attach_type, target_btf_id;
     bpf_prog_info.attach_btf_id. Un núcleo que no los da deja 0: entonces no cuentan.)"""
@@ -2003,8 +2016,9 @@ class SecretGuard:
         return True
 
     def expected_tags(self, off: dict) -> dict:
-        """{enlace: {tag: «ok» u «old»}}: los programas de Arx de esta versión para cada gancho (y los de versiones
-        anteriores, SEC_OLD_BUILDS), cargados con los mapas de este conjunto para leer su tag. No se enganchan."""
+        """{enlace: {tag: («ok» u «old», ids de sus mapas)}}: los programas de Arx de esta versión para cada gancho (y
+        los de versiones anteriores, SEC_OLD_BUILDS), cargados con los mapas de este conjunto para leer su tag y qué
+        mapas usan. No se enganchan."""
         out: dict[str, dict[bytes, str]] = {}
         for hook, link, build, kname in SEC_PROGRAMS:
             if off.get(hook) is None:
@@ -2015,7 +2029,8 @@ class SecretGuard:
                 except BpfError:
                     continue
                 try:
-                    out.setdefault(link, {})[prog_tag(obj_info(pfd, PROG_INFO_SIZE))] = kind
+                    out.setdefault(link, {})[prog_tag(obj_info(pfd, PROG_INFO_SIZE))] = \
+                        (kind, frozenset(prog_map_ids(pfd)))
                 except OSError:
                     pass
                 finally:
@@ -2024,18 +2039,19 @@ class SecretGuard:
 
     def hold_links(self, off: dict | None) -> dict:
         """Los enlaces fijados del conjunto, sujetos también por este proceso (como los sujeta quien lo crea): solo un
-        enlace de LSM en su gancho cuyo programa es uno de Arx, comparado por su tag (lo calcula el núcleo de las
-        instrucciones; el nombre lo pone quien carga). {enlace: por qué no} de los que no: «missing» (no está),
+        enlace de LSM en su gancho cuyo programa es uno de Arx: su tag (lo calcula el núcleo de las instrucciones; el
+        nombre lo pone quien carga) y los mapas que usa, exactamente los de este conjunto. {enlace: por qué no} de los que no: «missing» (no está),
         «foreign» (lo fijado no es eso) u «old» (de una versión anterior: se sujeta igual y recibe el de esta, mend).
         Sin `off` (sin BTF) no se puede comprobar: no se sujeta nada. Un gancho opcional que este núcleo no admite no
         cuenta (el conjunto va sin él, como al crearlo). En un conjunto de esquema anterior los programas son los de la
-        versión que lo creó: un enlace de LSM en su gancho es «old» aunque su tag no sea uno de los conocidos, y un
-        opcional que falte también (upgrade_programs los sustituye todos)."""
+        versión que lo creó: un enlace de LSM en su gancho que usa solo mapas de este conjunto es «old» aunque su tag no
+        sea uno de los conocidos, y un opcional que falte también (upgrade_programs los sustituye todos)."""
         out: dict[str, str] = {}
         if not self.path or off is None:
             return out
         tags = self.expected_tags(off)
         old_schema = getattr(self, "schema", SET_SCHEMA) < SET_SCHEMA
+        own_maps = frozenset(int(v) for k, v in (self.ids or {}).items() if k in SEC_MAPS)
         for hook, link, _build, _kname in SEC_PROGRAMS:
             if link in self.fds or (hook in SEC_OPTIONAL and link not in tags):
                 continue
@@ -2047,8 +2063,13 @@ class SecretGuard:
             pfd = kind = None
             try:
                 pfd, linfo, pinfo = link_program(lfd)
+                want = tags.get(link, {}).get(prog_tag(pinfo))
                 if link_hook_ok(linfo, pinfo, off.get(hook) or 0):
-                    kind = tags.get(link, {}).get(prog_tag(pinfo)) or ("old" if old_schema else None)
+                    maps = frozenset(prog_map_ids(pfd))
+                    if want is not None and maps == want[1]:
+                        kind = want[0]
+                    elif want is None and old_schema and maps and maps <= own_maps:
+                        kind = "old"      # de la versión que creó el conjunto: con sus mapas
             except OSError:
                 pass
             if kind is not None:

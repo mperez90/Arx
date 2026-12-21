@@ -313,10 +313,11 @@ class TheMergedSetKnowsItsSchema(unittest.TestCase):
     que no es de esta versión no es ajeno si es un enlace de LSM en su gancho); los opcionales que el núcleo no admite
     no cuentan; el relevo también sujeta el directorio y los enlaces."""
 
-    def hold(self, schema, pins, tags_missing=()):
+    def hold(self, schema, pins, tags_missing=(), maps=None):
         sys.path.insert(0, os.path.dirname(__file__))
-        from test_0112_setlinks import CUR, HOOK_IDS, _linfo, _pinfo
-        g = bpflsm.SecretGuard("/sys/fs/bpf/arx-sec-77", {"who": 3, "files": 4}, {}, False)
+        from test_0112_setlinks import CUR, HOOK_IDS, SET_MAPS, _linfo, _pinfo
+        g = bpflsm.SecretGuard("/sys/fs/bpf/arx-sec-77", {"who": 3, "files": 4},
+                               {"who": 11, "files": 12, "occupied": 13, "tries": 14, "pins": 15, "ids": 16}, False)
         g.schema = schema
         by_fd = {}
 
@@ -335,9 +336,11 @@ class TheMergedSetKnowsItsSchema(unittest.TestCase):
             if got is None:
                 raise bpflsm.BpfError(0, "not a link")
             return 500 + lfd, _linfo(got[1]), _pinfo(got[0], got[1])
-        tags = {p[1]: {CUR: "ok"} for p in bpflsm.SEC_PROGRAMS if p[1] not in tags_missing}
+        tags = {p[1]: {CUR: ("ok", SET_MAPS)} for p in bpflsm.SEC_PROGRAMS if p[1] not in tags_missing}
         with mock.patch.object(bpflsm, "obj_get", obj_get), mock.patch.object(bpflsm, "link_program", link_program), \
                 mock.patch.object(bpflsm.SecretGuard, "expected_tags", lambda self, off: tags), \
+                mock.patch.object(bpflsm, "prog_map_ids",
+                                  lambda pfd: sorted((maps or {}).get(by_fd[pfd - 500], SET_MAPS))), \
                 mock.patch.object(bpflsm.os, "close", lambda fd: None):
             return g.hold_links(HOOK_IDS), HOOK_IDS
 
@@ -345,6 +348,12 @@ class TheMergedSetKnowsItsSchema(unittest.TestCase):
         from test_0112_setlinks import HOOK_IDS  # noqa: F401 (para el path)
         unheld, hooks = self.hold(1, {"l_open": (b"EARLIER1", 0), "l_kill": "missing"})
         self.assertEqual(unheld, {"l_open": "old", "l_kill": "old"})
+
+    def test_an_earlier_schema_with_maps_of_another_set_is_foreign(self):
+        unheld, _h = self.hold(1, {"l_open": (b"EARLIER1", 0)}, maps={"l_open": {11, 12, 99}})
+        self.assertEqual(unheld, {"l_open": "foreign"})
+        unheld, _h = self.hold(1, {}, maps={"l_unlink": {11, 99}})
+        self.assertEqual(unheld, {"l_unlink": "foreign"}, "con el tag de esta versión, los mapas también cuentan")
 
     def test_this_schema_with_an_unknown_tag_is_foreign(self):
         unheld, _h = self.hold(bpflsm.SET_SCHEMA, {"l_open": (b"EARLIER1", 0)})
