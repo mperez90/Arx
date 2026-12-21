@@ -476,9 +476,24 @@ class TheTpmListFollowsAnUpdate(unittest.TestCase):
         stack.enter_context(mock.patch.dict(tpmusers._owner_mem, {}, clear=True))
         stack.enter_context(mock.patch.object(tpmusers, "verdict", lambda path: w.verdicts.get(w.ino)))
         stack.enter_context(mock.patch.object(provenance, "_pkg_mark", lambda pkg: list(w.mark)))
+        # el contenido de cada inodo (su sha256), leído por su ruta o por PID 1
+        w.content = {100: "a", 200: "b", 300: "c"}
+        w.held = {}                              # {(inodo, dispositivo): por dónde lo lee PID 1}
+        stack.enter_context(mock.patch.object(tpmusers, "content_sha", lambda path: w.content.get(
+            w.ino if path == self.EXE else w.held_ino.get(path))))
+        w.held_ino = {}                          # {ruta de /proc/1: inodo}
+        stack.enter_context(mock.patch.object(tpmusers, "pid1_held", lambda: dict(w.held)))
         from arx.modules import pkgseal
         stack.enter_context(mock.patch.object(pkgseal, "dpkg_busy", lambda *a, **k: None))
         return w
+
+    def hold(self, w, ino):
+        """PID 1 sigue usando ese inodo (el ejecutor de antes, por su descriptor)."""
+        w.held[(ino, 7)] = f"/proc/1/fd/{ino}"
+        w.held_ino[f"/proc/1/fd/{ino}"] = ino
+
+    def tpm_events(self, k):
+        return [(e["why"], e["name"]) for e in k.events if e["action"] == "self_tpm_exe"]
 
     def keeper(self):
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
@@ -521,24 +536,81 @@ class TheTpmListFollowsAnUpdate(unittest.TestCase):
 
     def test_what_pid1_still_runs_keeps_passing_until_it_reexecutes(self):
         """Tras una actualización, systemd lanza cada servicio con el systemd-executor de antes (lo tiene abierto) hasta
-        que se re-ejecuta: ese inodo, que pasaba, sigue en la lista mientras PID 1 lo tenga; después, fuera."""
+        que se re-ejecuta: ese inodo, que pasaba, sigue en la lista mientras PID 1 lo tenga y siga siendo lo que pasó;
+        después, fuera."""
         w, k = self.world(), self.keeper()
         k._tpm_recompute()
         w.ino, w.verdicts[200] = 200, True
-        held = {(100, 7)}
-        with mock.patch.object(tpmusers, "pid1_held", lambda: set(held)):
+        self.hold(w, 100)
+        k._tpm_recompute()
+        self.assertEqual(set(k.sg.tpm_exes), {(100, 7), (200, 7)}, "el de antes, mientras PID 1 lo use")
+        w.held.clear()                           # systemctl daemon-reexec
+        k._tpm_recompute()
+        self.assertEqual(set(k.sg.tpm_exes), {(200, 7)})
+        self.assertEqual(self.tpm_events(k), [])
+        self.hold(w, 999)
+        k._tpm_recompute()
+        self.assertEqual(set(k.sg.tpm_exes), {(200, 7)}, "lo que PID 1 tenga y nunca pasó, nunca")
+
+    def test_the_same_inode_that_stops_passing_is_never_kept(self):
+        """rev-gatepin12 (G1a): el mismo inodo, en su ruta, cuyo veredicto pasa a False (su contenido cambió en el sitio)
+        no se conserva aunque PID 1 lo tenga: fuera de la lista y aviso."""
+        w, k = self.world(), self.keeper()
+        k._tpm_recompute()
+        self.hold(w, 100)
+        w.verdicts[100], w.content[100] = False, "a-cambiado"
+        k._tpm_recompute()
+        self.assertEqual(dict(k.sg.tpm_exes), {})
+        self.assertEqual(self.tpm_events(k), [("changed", "systemd-executor")])
+
+    def test_what_stops_passing_without_changing_goes_without_an_alarm(self):
+        w, k = self.world(), self.keeper()
+        k._tpm_recompute()
+        self.hold(w, 100)
+        w.verdicts[100] = False                  # lo que se sabe de su origen, no su contenido
+        k._tpm_recompute()
+        self.assertEqual((dict(k.sg.tpm_exes), self.tpm_events(k)), ({}, []))
+
+    def test_what_pid1_keeps_is_read_again_and_must_be_what_passed(self):
+        """rev-gatepin12 (G1b): el inodo de antes, borrado y retenido, reescrito por el descriptor de PID 1: fuera y
+        aviso."""
+        w, k = self.world(), self.keeper()
+        k._tpm_recompute()
+        w.ino, w.verdicts[200] = 200, True
+        self.hold(w, 100)
+        k._tpm_recompute()
+        self.assertIn((100, 7), k.sg.tpm_exes)
+        w.content[100] = "a-reescrito"
+        k._tpm_recompute()
+        self.assertEqual(set(k.sg.tpm_exes), {(200, 7)})
+        self.assertEqual(self.tpm_events(k), [("kept_changed", "systemd-executor")])
+        w.content[100] = "a"
+        k._tpm_recompute()
+        self.assertEqual(set(k.sg.tpm_exes), {(200, 7)}, "lo que dejó de valer no vuelve")
+
+    def test_what_pid1_keeps_lasts_at_most_tpm_keep_max_s(self):
+        w, k = self.world(), self.keeper()
+        k._tpm_recompute()
+        w.ino, w.verdicts[200] = 200, True
+        self.hold(w, 100)
+        clock = [1000.0]
+        with mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]):
             k._tpm_recompute()
-            self.assertEqual(set(k.sg.tpm_exes), {(100, 7), (200, 7)}, "el de antes, mientras PID 1 lo use")
-            held.clear()                         # systemctl daemon-reexec
+            self.assertIn((100, 7), k.sg.tpm_exes)
+            clock[0] += selfprotect.TPM_KEEP_MAX_S - 1
             k._tpm_recompute()
-            self.assertEqual(set(k.sg.tpm_exes), {(200, 7)})
-        w.ino, w.verdicts[300] = 300, False
-        with mock.patch.object(tpmusers, "pid1_held", lambda: {(200, 7)}):
+            self.assertIn((100, 7), k.sg.tpm_exes)
+            clock[0] += 2
             k._tpm_recompute()
-        self.assertEqual(set(k.sg.tpm_exes), {(200, 7)}, "lo que pasaba sigue mientras lo use PID 1; lo nuevo que no pasa, no")
-        with mock.patch.object(tpmusers, "pid1_held", lambda: {(999, 7)}):
-            k._tpm_recompute()
-        self.assertEqual(set(k.sg.tpm_exes), set(), "lo que PID 1 tenga y nunca pasó, nunca")
+        self.assertEqual(set(k.sg.tpm_exes), {(200, 7)})
+        self.assertEqual(self.tpm_events(k), [("kept_long", "systemd-executor")])
+
+    def test_the_alarms_are_findings(self):
+        got = selfprotect.findings([{"action": "self_tpm_exe", "why": w, "name": "systemd-executor",
+                                     "path": "/usr/lib/systemd/systemd-executor"}
+                                    for w in ("changed", "kept_changed", "kept_long", "otro")])
+        self.assertEqual([f["sev"] for f in got], ["high"] * 3)
+        self.assertEqual(len({f["fp_key"] for f in got}), 3)
 
     def test_what_is_not_known_yet_is_looked_at_again_soon(self):
         w, k = self.world(), self.keeper()
@@ -906,6 +978,15 @@ class TheOwnerWithoutScanningEveryList(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
+    def test_it_remembers_the_owner_and_scans_once(self):
+        """rev-gatepin12 (h16): el dueño que dio pkgdb la primera vez es el candidato de la siguiente."""
+        calls = []
+        with mock.patch.object(provenance, "package_of", lambda p: calls.append(p) or "systemd"):
+            self.assertEqual(tpmusers.owner_of(self.P), "systemd")
+        self.assertEqual(len(calls), 1)
+        self.assertEqual(tpmusers.owner_of(self.P), "systemd", "la segunda, de su lista: sin recorrer")
+        self.assertEqual(self.scans, [])
+
     def test_the_owner_of_last_time_without_a_scan(self):
         tpmusers._owner_mem[self.P] = "systemd"
         self.assertEqual(tpmusers.owner_of(self.P), "systemd")
@@ -928,29 +1009,60 @@ class TheOwnerWithoutScanningEveryList(unittest.TestCase):
 
 
 class WhatPid1Holds(unittest.TestCase):
-    """tpmusers.pid1_held, de un /proc de mentira: los ejecutables del TPM que PID 1 tiene abiertos (por fdinfo, sin
-    abrir lo que apuntan) o en ejecución (por maps), también los ya borrados de su ruta."""
+    """tpmusers.pid1_held, de un /proc de mentira: su ejecutable (maps y exe) y, de sus descriptores, solo el del ejecutor
+    (su ruta exacta y los flags con que lo abre systemd), también ya borrados de su ruta. Lo que un servicio le deje por
+    FDSTORE (otros flags, otro ejecutable del TPM) no cuenta (rev-gatepin12, G2)."""
 
-    def test_open_and_mapped_also_deleted(self):
+    def test_the_executor_and_its_binary_only(self):
         import shutil
         import tempfile
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         os.makedirs(os.path.join(d, "fd"))
         os.makedirs(os.path.join(d, "fdinfo"))
-        for n, target, ino, mnt in (("9", "/usr/lib/systemd/systemd-executor (deleted)", 88804, 25),
-                                    ("10", "/etc/passwd", 5, 25), ("11", "/usr/sbin/tpm2-abrmd", 2013, 99)):
+        for n, target, ino, mnt, flags in (
+                ("9", "/usr/lib/systemd/systemd-executor (deleted)", 88804, 25, "012000000"),   # el de systemd
+                ("10", "/etc/passwd", 5, 25, "02000000"),
+                ("11", "/usr/sbin/tpm2-abrmd", 2013, 25, "012000000"),        # otro del TPM: por FDSTORE
+                ("12", "/usr/lib/systemd/systemd-executor", 777, 25, "02000002"),   # el ejecutor, por FDSTORE (O_RDWR)
+                ("13", "/usr/lib/systemd/systemd-executor", 778, 99, "012000000")):   # montaje que no está
             os.symlink(target, os.path.join(d, "fd", n))
             with open(os.path.join(d, "fdinfo", n), "w", encoding="utf-8") as f:
-                f.write(f"pos:\t0\nflags:\t02000000\nmnt_id:\t{mnt}\nino:\t{ino}\n")
+                f.write(f"pos:\t0\nflags:\t{flags}\nmnt_id:\t{mnt}\nino:\t{ino}\n")
+        os.symlink("/usr/lib/systemd/systemd (deleted)", os.path.join(d, "exe"))
         with open(os.path.join(d, "mountinfo"), "w", encoding="utf-8") as f:
             f.write("25 1 253:1 / / rw,relatime shared:1 - ext4 /dev/vda1 rw\n")
         with open(os.path.join(d, "maps"), "w", encoding="utf-8") as f:
             f.write("aaaa-bbbb r--p 00000000 fd:01 88782                      /usr/lib/systemd/systemd (deleted)\n"
-                    "cccc-dddd r--p 00000000 fd:01 77                         /usr/lib/libc.so.6\n")
+                    "cccc-dddd r--p 00000000 fd:01 2013                       /usr/sbin/tpm2-abrmd\n"
+                    "eeee-ffff r--p 00000000 fd:01 77                         /usr/lib/libc.so.6\n")
         got = tpmusers.pid1_held(proc=d)
         dev = (253 << 20) | 1
-        self.assertEqual(got, {(88804, dev), (88782, dev)}, "el de antes abierto y el binario en ejecución; nada más")
+        self.assertEqual(got, {(88804, dev): f"{d}/fd/9", (88782, dev): f"{d}/exe"},
+                         "el ejecutor de antes y el binario en ejecución; nada más")
+
+
+class AWriteInPlaceIsSeenAtOnce(unittest.TestCase):
+    """tpmusers.exe_stats cambia también con una escritura en el sitio (mismo inodo): el gate rehace su lista en la
+    vuelta siguiente, no a los TPM_EXES_EVERY_S (rev-gatepin12, G1a)."""
+
+    def test_same_inode_other_content(self):
+        import shutil
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        exe = os.path.join(d, "systemd-executor")
+        with open(exe, "wb") as f:
+            f.write(b"uno")
+        with mock.patch.object(tpmusers, "EXES", (("systemd-executor", (exe,)),)):
+            before = tpmusers.exe_stats()
+            ino = os.stat(exe).st_ino
+            import time as _t
+            _t.sleep(0.01)
+            with open(exe, "r+b") as f:
+                f.write(b"dos")
+            self.assertEqual(os.stat(exe).st_ino, ino)
+            self.assertNotEqual(tpmusers.exe_stats(), before)
 
 
 class ThePostInvokeNeverStopsDpkg(unittest.TestCase):

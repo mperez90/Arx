@@ -3128,20 +3128,60 @@ class Keeper:
             report: dict = {}
             self._tpm_sig = tpmusers.exe_stats()
             exes = tpmusers.allowed_exes(report)
-            # lo que pasaba y PID 1 sigue usando aunque ya no esté en su ruta (su binario y el systemd-executor de antes
-            # de una actualización, hasta que se re-ejecuta): sigue en la lista mientras lo tenga
-            before = getattr(self, "_tpm_passed", None) or {}
-            old = {k: v for k, v in before.items() if k not in exes}
-            held = tpmusers.pid1_held() if old else set()
-            kept = {k: v for k, v in old.items() if k in held}
-            exes = {**exes, **kept}
-            self._tpm_passed = dict(exes)
+            kept = self._tpm_keep(exes, report, time.monotonic())
+            exes = {**exes, **{k: v["name"] for k, v in kept.items()}}
             self.sg.allow_tpm_exes(exes)
             self._tpm_allowed_paths = dict(report.get("allowed") or {})
             self._tpm_checked = {"inodes": report.get("inodes") or {}, "waiting": sorted(report.get("unknown") or {})}
             if report.get("unknown") or kept:   # lo que aún no se sabe o lo de antes, otra vez en TPM_RETRY_S
                 self._tpm_exes_at -= TPM_EXES_EVERY_S - TPM_RETRY_S
             return exes
+
+    def _tpm_keep(self, exes: dict, report: dict, now: float) -> dict:
+        """Lo que pasaba, ya fuera de su ruta, que PID 1 sigue usando (su binario y el systemd-executor de antes de una
+        actualización, hasta que se re-ejecuta: tpmusers.pid1_held), y que sigue siendo lo que pasó: el sha256 de cuando
+        pasó, leído otra vez por PID 1 en cada vuelta, y como mucho TPM_KEEP_MAX_S desde que dejó su ruta. Lo que sigue
+        en su ruta y deja de pasar no se conserva nunca (es un cambio, no lo de antes de una actualización): fuera, y
+        aviso si su contenido ya no es el que pasó; aviso también si lo conservado cambia o dura demasiado. {clave:
+        {name, sha, path, since}} de lo conservado."""
+        from arx.modules import tpmusers
+        before = getattr(self, "_tpm_passed", None) or {}
+        at_path = {tuple(v) for v in (report.get("inodes") or {}).values()}
+        unknown = {tuple(v) for v in (report.get("unknown") or {}).values()}
+        passed = {}
+        for p, v in (report.get("allowed") or {}).items():
+            k = tuple(v)
+            if k not in passed:
+                sha = (before.get(k) or {}).get("sha") or tpmusers.content_sha(p)
+                passed[k] = {"name": exes.get(k), "sha": sha, "path": p}
+        cand = dict(getattr(self, "_tpm_kept", None) or {})
+        for k, v in before.items():
+            if k in passed or k in cand:
+                continue
+            if k in at_path:
+                if k not in unknown and tpmusers.content_sha(v.get("path") or "") != v.get("sha"):
+                    self._tpm_exe_event("changed", v)   # su contenido cambió en el sitio (no solo lo que se sabe de él)
+                continue
+            cand[k] = {**v, "since": now}
+        held = tpmusers.pid1_held() if cand else {}
+        kept = {}
+        for k, v in cand.items():
+            if k in passed or k in at_path or k not in held:
+                continue                     # otra vez en su ruta (y lo juzga allowed_exes), o PID 1 ya no lo usa
+            if now - v["since"] > TPM_KEEP_MAX_S:
+                self._tpm_exe_event("kept_long", v)
+                continue
+            if not v.get("sha") or tpmusers.content_sha(held[k]) != v["sha"]:
+                self._tpm_exe_event("kept_changed", v)
+                continue
+            kept[k] = v
+        self._tpm_passed, self._tpm_kept = passed, kept
+        return kept
+
+    def _tpm_exe_event(self, why: str, v: dict) -> None:
+        with self.lock:
+            self.events.append({"at": time.time(), "action": "self_tpm_exe", "why": why, "name": v.get("name"),
+                                "path": v.get("path")})
 
     def _tell_origins(self, tpm_origins: dict) -> bool:
         """Lo que dijo el guardián del origen de los paquetes del TPM (kcover_state o tpm_refresh). Si cambia algo, la
@@ -7506,6 +7546,8 @@ def bpflsm_dev_mark() -> int:
 TPM_EXES_EVERY_S = 60.0
 TPM_CHECK_EVERY_S = 1.0   # tpm_check (lo pide tpm-sync al terminar dpkg): la lista, rehecha como mucho esto a menudo
 TPM_RETRY_S = 5.0         # con rutas sin veredicto (unas listas de dpkg que no contestaban), la lista otra vez a esto
+TPM_KEEP_MAX_S = 600.0    # lo de antes de una actualización que PID 1 sigue usando, como mucho esto (su daemon-reexec
+                          # llega en segundos, en el postinst de systemd)
 MEND_WAIT_S = 30.0               # pinguard: un enlace del conjunto que no se pudo reponer, otra vez pasado esto…
 MEND_WAIT_MAX_S = 3600.0         # …doblándose hasta una hora
 AUTH_RECHECK_S = 30.0      # A1: el estado del gate que no se pudo comprobar al arrancar, otra vez cada 30 s
@@ -7588,6 +7630,25 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("a TPM busy or in self-test answers a little later; if it does not come back, "
                                   "check the TPM device"),
                         "fp_key": f"self_tamper|tpm_unchecked|{int(float(e.get('at') or 0)) // 3600}"})
+            continue
+        if a == "self_tpm_exe":
+            # rev-gatepin12 (G1): un usuario del TPM que pasaba y ya no es lo que pasó
+            name = e.get("name") or "?"
+            detail = {"changed": tr("{name} ({path}) no longer passes as a TPM user: it changed in place, it is not what "
+                                    "its package installed; the kernel no longer lets it open the TPM", name=name,
+                                    path=e.get("path") or "?"),
+                      "kept_changed": tr("the previous {name} that PID 1 still uses after an update is no longer what "
+                                         "passed (its content changed); the kernel no longer lets it open the TPM",
+                                         name=name),
+                      "kept_long": tr("PID 1 still uses the previous {name} {m} min after it was updated (systemd was "
+                                      "not re-executed); the kernel no longer lets that one open the TPM", name=name,
+                                      m=int(TPM_KEEP_MAX_S // 60))}.get(str(e.get("why")))
+            if detail:
+                out.append({"sev": "high", "kind": "self_tamper", "detail": detail,
+                            "why": tr("a TPM user is what its signed package installed, unchanged; if you updated "
+                                      "systemd, «systemctl daemon-reexec» puts the new one in use"),
+                            "target": {"exe": e.get("path"), "name": name},
+                            "fp_key": f"self_tamper|tpm_exe|{e.get('why')}|{name}"})
             continue
         if a == "self_tpm_held":
             # T6: un descriptor del TPM abierto ANTES de que el LSM lo protegiera no pasa por file_open

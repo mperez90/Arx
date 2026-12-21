@@ -100,8 +100,9 @@ def signed_intact(path: str) -> bool:
     return verdict(path) is True
 
 
-def exe_stats() -> dict[str, tuple[int, int]]:
-    """{ruta: (inodo, st_dev)} de las rutas de EXES que hay ahora: barato (un stat por ruta), para ver si cambió algo."""
+def exe_stats() -> dict[str, tuple[int, int, int]]:
+    """{ruta: (inodo, st_dev, ctime)} de las rutas de EXES que hay ahora: barato (un stat por ruta), para ver si cambió
+    algo (también una escritura en el sitio, que deja el inodo)."""
     out = {}
     for _name, paths in EXES:
         for p in paths:
@@ -109,7 +110,7 @@ def exe_stats() -> dict[str, tuple[int, int]]:
                 st = os.stat(p)
             except OSError:
                 continue
-            out[p] = (st.st_ino, st.st_dev)
+            out[p] = (st.st_ino, st.st_dev, st.st_ctime_ns)
     return out
 
 
@@ -129,16 +130,20 @@ def exe_inodes(mounts: list | None = None) -> dict[str, list]:
     return out
 
 
-def pid1_held(proc: str = "/proc/1", limit: int = 4096) -> set[tuple[int, int]]:
-    """(inodo, dispositivo del núcleo) de los ejecutables de EXES que PID 1 tiene en ejecución o abiertos, también los
-    que ya no están en su ruta: tras una actualización, systemd sigue con su binario de antes y con el systemd-executor
-    de antes (lo guarda abierto y lanza con él cada servicio) hasta que se re-ejecuta. Sin seguir los enlaces mágicos
-    (ni abrir lo que apuntan): readlink, fdinfo y maps."""
+EXECUTOR = ("/usr/lib/systemd/systemd-executor", "/lib/systemd/systemd-executor")
+
+
+def pid1_held(proc: str = "/proc/1", limit: int = 4096) -> dict[tuple[int, int], str]:
+    """{(inodo, dispositivo del núcleo): ruta por la que leerlo} de lo que PID 1 sigue usando de EXES aunque ya no esté
+    en su ruta: tras una actualización, systemd sigue con su binario de antes y con el systemd-executor de antes (lo
+    abre al arrancar con O_PATH|O_CLOEXEC y lanza con él cada servicio) hasta que se re-ejecuta. Cuenta su ejecutable
+    (maps y exe) y, de sus descriptores, solo el del ejecutor: su ruta exacta y los flags con que lo abre systemd (lo
+    que un servicio deje a PID 1 por FDSTORE o sd_notify no cuenta). Sin seguir los enlaces mágicos: readlink, fdinfo
+    y maps; la ruta que devuelve (/proc/1/exe, /proc/1/fd/N) es por donde se vuelve a leer su contenido."""
     want = {q for _n, ps in EXES for q in ps}
-    out: set[tuple[int, int]] = set()
-    devs = {}
-    for mid, dev in _mount_ids(f"{proc}/mountinfo"):
-        devs[mid] = dev
+    out: dict[tuple[int, int], str] = {}
+    devs = dict(_mount_ids(f"{proc}/mountinfo"))
+    want_flags = 0o10000000 | 0o2000000   # O_PATH | O_CLOEXEC, como los dice fdinfo (los de Linux)
     try:
         fds = os.listdir(f"{proc}/fd")[:limit]
     except OSError:
@@ -148,7 +153,7 @@ def pid1_held(proc: str = "/proc/1", limit: int = 4096) -> set[tuple[int, int]]:
             target = os.readlink(f"{proc}/fd/{n}")
         except OSError:
             continue
-        if target.removesuffix(" (deleted)") not in want:
+        if target.removesuffix(" (deleted)") not in EXECUTOR:
             continue
         info = {}
         try:
@@ -156,21 +161,37 @@ def pid1_held(proc: str = "/proc/1", limit: int = 4096) -> set[tuple[int, int]]:
                 for line in f:
                     k, _, v = line.partition(":")
                     info[k.strip()] = v.strip()
-            ino, mid = int(info["ino"]), int(info["mnt_id"])
+            ino, mid, flags = int(info["ino"]), int(info["mnt_id"]), int(info["flags"], 8)
         except (OSError, KeyError, ValueError):
             continue
+        if flags & ~0o400000 & ~0o100000 != want_flags:   # O_LARGEFILE (aarch64, x86_64) aparte
+            continue
         if mid in devs:
-            out.add((ino, devs[mid]))
+            out[(ino, devs[mid])] = f"{proc}/fd/{n}"
     try:
-        with open(f"{proc}/maps", encoding="utf-8", errors="replace", newline="\n") as f:
-            for line in f:
-                parts = line.split(None, 5)
-                if len(parts) == 6 and parts[5].strip().removesuffix(" (deleted)") in want and ":" in parts[3]:
-                    major, minor = (int(x, 16) for x in parts[3].split(":", 1))
-                    out.add((int(parts[4]), (major << 20) | minor))
-    except (OSError, ValueError):
-        pass
+        exe = os.readlink(f"{proc}/exe").removesuffix(" (deleted)")
+    except OSError:
+        exe = None
+    if exe in want:
+        try:
+            with open(f"{proc}/maps", encoding="utf-8", errors="replace", newline="\n") as f:
+                for line in f:
+                    parts = line.split(None, 5)
+                    if len(parts) == 6 and parts[5].strip().removesuffix(" (deleted)") == exe and ":" in parts[3]:
+                        major, minor = (int(x, 16) for x in parts[3].split(":", 1))
+                        out[(int(parts[4]), (major << 20) | minor)] = f"{proc}/exe"
+                        break
+        except (OSError, ValueError):
+            pass
     return out
+
+
+def content_sha(path: str) -> str | None:
+    """El sha256 de lo que hay en esa ruta (también /proc/1/exe o /proc/1/fd/N: el inodo al que apuntan), por fsworker;
+    None si no se pudo leer."""
+    from arx.modules import fsworker
+    got = fsworker.file_hash(path, "sha256", follow=True)
+    return got.get("hex") if got and not got.get("too_big") else None
 
 
 def _mount_ids(path: str) -> list[tuple[int, int]]:
