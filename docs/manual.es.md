@@ -1364,7 +1364,7 @@ Las claves:
 | `pkgseal.snapshot` | true / false | false | comprobar las versiones de paquete que ya no guarda ningún índice firmado contra los archivos de la distribución (snapshot.debian.org, Launchpad, snapshot.ubuntu.com), que ven entonces qué versiones tiene este servidor |
 | `ports.bind_trace` | on / off | on | ver en el núcleo qué programa abre cada puerto en escucha |
 | `protect.tpm_strict` | true / false | false | el núcleo niega el TPM a lo que no es Arx ni un usuario conocido del TPM; apagado, se avisa (11.16) |
-| `protect.slice_writer` | auto / kubelet / none | auto | quién escribe `memory.max` y `pids.max` de `system.slice` fuera de systemd (kubelet con el driver cgroupfs): esos dos se avisan entonces en vez de reponerse y guardarse en el núcleo; `auto` solo reconoce un kubelet de verdad que dice usar cgroupfs |
+| `protect.slice_writer` | auto / kubelet / none | auto (none sin paquete kubelet) | quién escribe `memory.max` y `pids.max` de `system.slice` fuera de systemd (kubelet con el driver cgroupfs): esos dos se avisan entonces en vez de reponerse y guardarse en el núcleo, con un aviso alto cuando aparece; `auto` solo reconoce el kubelet de su paquete, sin cambiar, que dice usar cgroupfs |
 | `public_ports` | puerto, puerto… | — | puertos públicos: un escaneo nunca corta las conexiones nuevas hacia ellos (los que alcanzan muchas redes se descubren solos) |
 | `ransomware.canaries` | true / false | true | ficheros cebo que un cifrador encuentra primero |
 | `ransomware.canary_max_dirs` | 10–5000 | 500 | como mucho, cuántos directorios reciben un cebo |

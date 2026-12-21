@@ -954,10 +954,12 @@ def check_caps(m: dict, unit_caps=None, slice_caps=None) -> dict:
     m = _check_own_caps(m, unit_caps)
     m = _check_caps_above(m, slice_caps)
     _check_factory_caps(m)
-    who = slice_writer() if m.get("above") is not None else None
-    if who and _slice_writer["told"] != who:   # dicho una vez: menos protección en los slices, y por qué
+    who = effective_slice_writer() if m.get("above") is not None else None
+    if not who:
+        _slice_writer["told"] = None   # se fue: si vuelve a aparecer, se vuelve a decir
+    elif _slice_writer["told"] != who:   # aparece un escritor que exime topes de los slices: alto, y por qué
         _slice_writer["told"] = who
-        _queue({"sev": "med", "kind": "self_tamper", "item": "system.slice",
+        _queue({"sev": "high", "kind": "self_tamper", "item": "system.slice",
                 "detail": tr("{who} writes memory.max and pids.max of system.slice outside systemd: Arx warns about them "
                              "but neither puts them back nor protects them in the kernel; the rest, and the guard's own "
                              "limits, as always", who=who),
@@ -1066,9 +1068,81 @@ def _kubelet_driver(pid: str, proc: str) -> str | None:
     return None
 
 
+DPKG_STATUS = "/var/lib/dpkg/status"
+DPKG_INFO = "/var/lib/dpkg/info"
+_kubelet_pkg: dict = {"sig": None, "ok": False}
+
+
+def kubelet_installed(status_path: str | None = None) -> bool:
+    """¿Hay un paquete kubelet instalado? De la base de paquetes (el estado de dpkg, o rpmdb.sqlite), sin procesos
+    (vale en el gate) y no por que exista un fichero llamado kubelet (revisión R1 de rendimiento3)."""
+    path = status_path or DPKG_STATUS
+    if os.path.exists(path):
+        from arx.modules import pkgseal
+        return any(rec.get("name") == "kubelet" for rec in pkgseal.read_status(path).values())
+    try:
+        from arx.modules import rpmdb
+        d = rpmdb.db()
+        return d is not None and d.header_of("kubelet") is not None
+    except Exception:  # noqa: BLE001 - sin base que leer, no hay paquete que lo diga
+        return False
+
+
+def kubelet_package_file(exe: str, status_path: str | None = None, info_dir: str | None = None) -> bool:
+    """¿`exe` es el fichero del paquete kubelet, tal como lo instaló? dpkg: está en kubelet.list y su md5 es el de
+    kubelet.md5sums; rpm: está en la cabecera del paquete y su resumen es el de la cabecera. Sin procesos. En caché
+    mientras el fichero no cambie."""
+    try:
+        st = os.stat(exe)
+    except OSError:
+        return False
+    sig = (exe, st.st_ino, st.st_size, st.st_mtime_ns)
+    if _kubelet_pkg["sig"] == sig:
+        return _kubelet_pkg["ok"]
+    ok = False
+    status_path = status_path or DPKG_STATUS
+    if os.path.exists(status_path):
+        info = info_dir or DPKG_INFO
+        names = [n for n in (os.listdir(info) if os.path.isdir(info) else [])
+                 if n.split(":", 1)[0].removesuffix(".md5sums") == "kubelet" and n.endswith(".md5sums")]
+        rel = exe.lstrip("/")
+        for n in names:
+            for line in (_read(os.path.join(info, n)) or "").splitlines():
+                digest, _, path = line.partition("  ")
+                if path.strip() == rel:
+                    ok = _file_digest(exe, "md5") == digest.strip()
+                    break
+    else:
+        try:
+            from arx.modules import rpmdb
+            d = rpmdb.db()
+            h = d.header_of("kubelet") if d is not None else None
+            if h is not None:
+                entry = next((f for f in h.files() if f.path == exe), None)
+                ok = entry is not None and bool(entry.digest) and \
+                    rpmdb._digest(exe, h.digest_algo()) == entry.digest
+        except Exception:  # noqa: BLE001
+            ok = False
+    _kubelet_pkg.update(sig=sig, ok=ok)
+    return ok
+
+
+def _file_digest(path: str, algo: str) -> str | None:
+    import hashlib
+    try:
+        h = hashlib.new(algo)
+        with open(path, "rb") as f:
+            for chunk in iter(lambda: f.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    except (OSError, ValueError):
+        return None
+
+
 def _real_kubelet(pid: str, proc: str) -> bool:
-    """Un kubelet de verdad, no un proceso con ese nombre (revisión N1): de root, su ejecutable y los directorios de
-    encima solo de root, y en el cgroup de kubelet.service."""
+    """Un kubelet de verdad, no un proceso con ese nombre (revisiones N1 y R1): de root, su ejecutable el del paquete
+    kubelet tal como lo instaló (de la base de paquetes) y solo de root, y en el cgroup de kubelet.service. Un proceso
+    renombrado (prctl) o una unidad hecha a mano con otro programa no pasan."""
     status = _kv((_read(f"{proc}/{pid}/status") or "").replace(":\t", " ").replace(":", " "))
     if status.get("Uid") != "0":
         return False
@@ -1076,7 +1150,7 @@ def _real_kubelet(pid: str, proc: str) -> bool:
         exe = os.readlink(f"{proc}/{pid}/exe")
     except OSError:
         return False
-    if exe.endswith(" (deleted)") or not _root_only(exe):
+    if exe.endswith(" (deleted)") or not _root_only(exe) or not kubelet_package_file(exe):
         return False
     cg = next((ln[3:].strip() for ln in (_read(f"{proc}/{pid}/cgroup") or "").splitlines() if ln.startswith("0::")),
               None)
@@ -1092,7 +1166,9 @@ def slice_mode(cfg: dict | None = None) -> str:
         except (OSError, SystemExit, ValueError):
             cfg = {}
     mode = ((cfg or {}).get("protect") or {}).get("slice_writer")
-    return mode if mode in ("auto", "kubelet", "none") else "auto"
+    if mode in ("auto", "kubelet", "none"):
+        return mode
+    return "auto" if kubelet_installed() else "none"   # por omisión: sin paquete kubelet, nadie
 
 
 def slice_writer(proc: str = "/proc", now: float | None = None, mode: str | None = None) -> str | None:
@@ -1124,6 +1200,34 @@ def slice_writer(proc: str = "/proc", now: float | None = None, mode: str | None
     return who
 
 
+SLICE_GATE_S = 60.0
+_slice_gate: dict = {"at": float("-inf"), "who": None}
+
+
+def effective_slice_writer(now: float | None = None) -> str | None:
+    """En el guardián (revisión R2 de rendimiento3): lo que dice el gate, de su configuración buena y su detección (la
+    misma que decide el núcleo), no el config.json del disco. Con un gate que manda y no contesta, nadie (se repone
+    como siempre). Sin gate, lo de aquí. Se pregunta como mucho cada SLICE_GATE_S."""
+    now = time.monotonic() if now is None else now
+    if 0 <= now - _slice_gate["at"] < SLICE_GATE_S:
+        return _slice_gate["who"]
+    who = None
+    try:
+        from arx import accounts
+        from arx.modules import selfprotect
+        st = selfprotect.ask_gate({"op": "status"})
+        if isinstance(st, dict) and "slice_writer" in st:
+            who = st.get("slice_writer") or None
+        elif st is None and (accounts.gate_was_ruling() or accounts.governs_mark()):
+            who = None
+        else:
+            who = slice_writer()
+    except Exception as _err:  # noqa: BLE001
+        swallowed("vitals.effective_slice_writer", _err)
+    _slice_gate.update(at=now, who=who)
+    return who
+
+
 def _check_caps_above(m: dict, slice_caps=None) -> dict:
     """R6c: los topes de los cgroups de encima (system.slice…) frente a los de su unidad, por sdbus. Uno más bajo que el
     de su unidad: crítico (una vez por valor) y se repone. Solo se pregunta a systemd por los que tienen algún tope."""
@@ -1150,7 +1254,7 @@ def _check_caps_above(m: dict, slice_caps=None) -> dict:
             if not _lower(cur, known.get(key), key):
                 continue
             name = f"{unit}/{_CAP_FILES[key]}"
-            writer = slice_writer() if key in SLICE_WRITER_KEYS else None
+            writer = effective_slice_writer() if key in SLICE_WRITER_KEYS else None
             if writer:   # lo escribe kubelet (cgroupfs) fuera de systemd: se dice, sin
                 # reponer ni pelear con él; memory.high y memory.swap.max no los escribe: esos, como siempre
                 tag = ("writer", name, cur)
@@ -1359,7 +1463,7 @@ def memory_status() -> dict:
     last = max((float(e.get("wall") or 0) for e in hist), default=0.0)
     return {**m, "cap": memory_limit(m), "level": level, "reason": reason, "held": held,
             "restarts_recent": len(hist), "last_restart": _iso(last) if last else None, "malloc": malloc_status(),
-            "slice_writer": slice_writer()}
+            "slice_writer": effective_slice_writer()}
 
 
 def memory_problems(m: dict | None) -> tuple[list[str], list[str]]:
@@ -1436,6 +1540,8 @@ def reset() -> None:
                     episode_sev=None)
         _caps.update(unit=None, first=None, told=set(), asked=None, above={})
         _slice_writer.update(at=float("-inf"), who=None, told=None)
+        _slice_gate.update(at=float("-inf"), who=None)
+        _kubelet_pkg.update(sig=None, ok=False)
 
 
 # ── para `arx status` y `arx doctor` ─────────────────────────────────────────
