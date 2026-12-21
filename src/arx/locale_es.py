@@ -9405,14 +9405,18 @@ ES = {
     "server restarts, and it denies nothing to new files":
         "pasa tras quitar Arx cuando una parte no pudo irse en orden; el núcleo conserva ese conjunto hasta reiniciar el "
         "servidor, y no niega nada a ficheros nuevos",
-    "Arx's gate found a secrets file that the set left by the previous gate does not guard, with nobody alive holding "
-    "that set ({sets}): it does not read it and waits":
-        "el gate de Arx encontró un fichero de secretos que el conjunto del gate anterior no guarda, sin nadie vivo que "
-        "sujete ese conjunto ({sets}): no lo lee y espera",
-    "the secrets file was replaced while Arx was not watching. Restart the server, or each account makes its code "
-    "again with its 12 words:  sudo arx account recover <name>":
-        "el fichero de secretos se cambió mientras Arx no vigilaba. Reinicia el servidor, o cada cuenta rehace su código "
-        "con sus 12 palabras:  sudo arx account recover <nombre>",
+    "Arx's gate found a secrets file that the set left by a previous gate does not guard, with nobody alive holding "
+    "that set ({sets}): it guards it in a set of its own, so nobody else reads it, and takes it as the accounts' "
+    "secrets":
+        "el gate de Arx encontró un fichero de secretos que el conjunto de un gate anterior no guarda, sin nadie vivo que "
+        "sujete ese conjunto ({sets}): lo guarda en un conjunto suyo, para que nadie más lo lea, y lo toma como los "
+        "secretos de las cuentas",
+    "it happens when Arx was removed without leaving in order and installed again without restarting the server, or "
+    "when the secrets file was replaced while Arx was not watching. If you did not reinstall Arx, restart the server "
+    "and each account makes its code again with its 12 words:  sudo arx account recover <name>":
+        "pasa cuando Arx se quitó sin salir en orden y se volvió a instalar sin reiniciar el servidor, o cuando alguien "
+        "cambió el fichero de secretos mientras Arx no vigilaba. Si no reinstalaste Arx, reinicia el servidor y cada "
+        "cuenta rehace su código con sus 12 palabras:  sudo arx account recover <nombre>",
     "🔴 {unit}: its main loop did not advance for {s} s; it leaves in order (the kernel lets go of the gate's "
     "protection; the secrets stay guarded)":
         "🔴 {unit}: su bucle principal no avanzó en {s} s; sale en orden (el núcleo suelta la protección del gate; "

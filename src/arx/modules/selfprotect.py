@@ -1957,7 +1957,10 @@ class Keeper:
                 self._event("self_set_orphan", sets=sorted(os.path.basename(p) for p in orphans))
             if unlisted:
                 self._event("self_secrets_unlisted", sets=sorted(os.path.basename(p) for p in unlisted))
-        occupied = [p for p in occupied if p not in orphans]
+        # lab de gatepin (rc3 → la rama, tras quitar Arx sin salida en orden y reinstalarlo sin reiniciar): con un fichero
+        # de secretos que ese conjunto no lista y nadie vivo, esperar dejaba el fichero sin guardar (y el gate ya lo leyó
+        # al arrancar): se guarda en un conjunto nuevo, y el crítico de arriba lo dice igual
+        occupied = [p for p in occupied if p not in orphans and p not in unlisted]
         if self.sec is None and occupied and not force:
             self.sec_state = "waiting"
             return
@@ -7905,11 +7908,14 @@ def findings(events: list[dict]) -> list[dict]:
                         "fp_key": f"self_tamper|set_orphan|{','.join(e.get('sets') or [])}"})
         elif a == "self_secrets_unlisted":   # rev-gatepin8 (G3): un fichero de secretos que ningún conjunto vivo guarda
             out.append({"sev": "crit", "kind": "self_tamper",
-                        "detail": tr("Arx's gate found a secrets file that the set left by the previous gate does not "
-                                     "guard, with nobody alive holding that set ({sets}): it does not read it and waits",
+                        "detail": tr("Arx's gate found a secrets file that the set left by a previous gate does not "
+                                     "guard, with nobody alive holding that set ({sets}): it guards it in a set of its "
+                                     "own, so nobody else reads it, and takes it as the accounts' secrets",
                                      sets=", ".join(e.get("sets") or []) or "?"),
-                        "why": tr("the secrets file was replaced while Arx was not watching. Restart the server, or each "
-                                  "account makes its code again with its 12 words:  sudo arx account recover <name>"),
+                        "why": tr("it happens when Arx was removed without leaving in order and installed again without "
+                                  "restarting the server, or when the secrets file was replaced while Arx was not "
+                                  "watching. If you did not reinstall Arx, restart the server and each account makes "
+                                  "its code again with its 12 words:  sudo arx account recover <name>"),
                         "fp_key": f"self_tamper|secrets_unlisted|{','.join(e.get('sets') or [])}"})
         elif a == "self_handover_refused":   # revisión gatepin (H1): un conjunto que el gate no pidió
             out.append({"sev": "high", "kind": "self_tamper",
