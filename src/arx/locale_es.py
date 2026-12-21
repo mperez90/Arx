@@ -9322,14 +9322,16 @@ ES = {
         "sin comprobar: el gate no contesta (mira la comprobación del servicio)",
     "kernel brake: this kernel's BTF does not name {args}; it uses their usual place":
         "freno del núcleo: el BTF de este núcleo no nombra {args}; usa su sitio de siempre",
-    "the kernel did not let account {user} move a folder out of the valuable tree {tree} ({n} times)":
-        "el núcleo no dejó a la cuenta {user} sacar una carpeta del árbol valioso {tree} ({n} veces)",
-    "a folder of a valuable tree leaves it only with a window of an Arx account: open it with  sudo arx protect unlock  "
-    "from that session and repeat the move (it counts as one and is reported)":
-        "una carpeta de un árbol valioso solo sale de él con una ventana de una cuenta de Arx: ábrela con  sudo arx "
-        "protect unlock  desde esa sesión y repite el movimiento (cuenta como uno y se avisa)",
-    "account {user} moved {n} folder(s) out of the valuable tree {tree} with an Arx window":
-        "la cuenta {user} sacó {n} carpeta(s) del árbol valioso {tree} con una ventana de Arx",
+    "the kernel did not let account {user} move a folder or link a file out of the valuable tree {tree} ({n} times)":
+        "el núcleo no dejó a la cuenta {user} sacar una carpeta o enlazar un fichero fuera del árbol valioso {tree} "
+        "({n} veces)",
+    "a folder or a file of a valuable tree leaves it only with a window of an Arx account: open it with  sudo arx "
+    "protect unlock  from that session and repeat it (it counts as one and is reported)":
+        "una carpeta o un fichero de un árbol valioso solo sale de él con una ventana de una cuenta de Arx: ábrela con  "
+        "sudo arx protect unlock  desde esa sesión y repítelo (cuenta como uno y se avisa)",
+    "account {user} moved or linked {n} folder(s) or file(s) out of the valuable tree {tree} with an Arx window":
+        "la cuenta {user} sacó o enlazó fuera {n} carpeta(s) o fichero(s) del árbol valioso {tree} con una ventana de "
+        "Arx",
     "for your records: a window opened with an Arx account allowed it":
         "para que conste: lo permitió una ventana abierta con una cuenta de Arx",
     "kernel shield not active: {why}":

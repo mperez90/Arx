@@ -2526,9 +2526,10 @@ to classify. Docker inside a container: its own runc is exempt by its inode only
 in the writable layer of its overlay); a changed one is not exempt and `arx status` says so.
 
 **Valuable trees (optional).** For folders whose loss would hurt (shares, databases' dumps, documents), the kernel can
-brake whoever empties them: each account may delete, rename, truncate or open for writing at most `budget` files per
-`window_s` seconds inside each tree (each file once per window when it is written); beyond that it gets EPERM until
-the window passes, and a high alert says who and where. A folder from inside a tree leaves it only from the session
+brake whoever empties them: each account may delete, rename, truncate or write at most `budget` files per
+`window_s` seconds inside each tree (each file once per window, when it is written); beyond that it gets EPERM until
+the window passes, and a high alert says who and where. A folder (or a hard link of a file) from inside a tree leaves
+it only from the session
 that opened a window with an Arx account (`sudo arx protect unlock`): it counts as one and is reported; otherwise the
 move gets EPERM and an alert says how to do it. Moving a folder elsewhere inside the same tree counts as one, and a
 folder created in the last 10 minutes (an unpacked archive, for example) moves freely. Only what destroys counts: files with data not created in the last 10

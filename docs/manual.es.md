@@ -2558,10 +2558,10 @@ hay nada que clasificar. Docker dentro de un contenedor: su propio runc se exime
 imagen (no está en la capa escribible de su overlay); uno cambiado no se exime y `arx status` lo dice.
 
 **Árboles valiosos (opcional).** Para carpetas cuya pérdida dolería (compartidas, volcados de bases de datos,
-documentos), el núcleo puede frenar a quien las vacía: cada cuenta puede borrar, renombrar, truncar o abrir para
-escribir como mucho `budget` ficheros cada `window_s` segundos dentro de cada árbol (cada fichero, una vez por ventana al
-escribirlo); pasado eso recibe EPERM hasta que pase la ventana, y una alerta alta dice quién y dónde. Una carpeta de
-dentro de un árbol solo sale de él desde la sesión que abrió una ventana con una cuenta de Arx (`sudo arx protect
+documentos), el núcleo puede frenar a quien las vacía: cada cuenta puede borrar, renombrar, truncar o escribir como
+mucho `budget` ficheros cada `window_s` segundos dentro de cada árbol (cada fichero, una vez por ventana, al
+escribirlo); pasado eso recibe EPERM hasta que pase la ventana, y una alerta alta dice quién y dónde. Una carpeta (o un
+enlace duro de un fichero) de dentro de un árbol solo sale de él desde la sesión que abrió una ventana con una cuenta de Arx (`sudo arx protect
 unlock`): cuenta uno y se avisa; si no, el movimiento recibe EPERM y un aviso dice cómo hacerlo. Moverla a otro sitio del
 mismo árbol cuenta uno, y una carpeta creada en los últimos 10 minutos (un archivo desempaquetado, por ejemplo) se mueve
 sin más. Solo cuenta lo que destruye:

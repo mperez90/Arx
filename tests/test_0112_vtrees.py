@@ -5,8 +5,10 @@ ensamblados de kshield ejecutados en un intérprete de eBPF (memoria por bytes y
   · Borrar, truncar o renombrar encima no cuenta si el fichero afectado (en un renombre encima, el del destino) se creó
     hace menos de VT_RECENT_S; cuenta si es de antes, si no está apuntado o si su número de inodo es de otro fichero
     (otra generación). Volver a abrirlo sin crearlo no lo hace nuevo.
-  · Abrir para escribir (vt_open) o proyectar compartido con escritura (vt_mmap) un fichero de antes cuenta una vez por
-    fichero y ventana.
+  · Escribir (vt_perm, file_permission con MAY_WRITE) o proyectar compartido con escritura (vt_mmap) un fichero de antes
+    cuenta una vez por fichero y ventana; truncar lo ya contado no cuenta otra vez; lo visto fuera de todo árbol va a
+    otro mapa. Un fichero de un árbol no se enlaza fuera (vt_link), como las carpetas.
+  · Cada cuenta apunta como recién creados como mucho VT_CREATE_QUOTA por árbol en VT_RECENT_S.
   · Un directorio de dentro de un árbol que sale de él se niega (y se apunta para el aviso); dentro del árbol cuenta
     uno. Uno creado hace poco (vt_mkdir, fexit de vfs_mkdir) sale sin contar, salvo que se le haya metido algo de antes.
     Desde la sesión que abrió una ventana de Arx con su cuenta, sale, cuenta uno y se apunta.
@@ -31,9 +33,9 @@ OFF = {"d_inode": 48, "d_parent": 24, "i_ino": 64, "i_sb": 40, "s_dev": 16, "i_s
        "i_mode": 0, "f_mode": 20, "f_path": 16, "path_dentry": 8, "loginuid": 200, "task_sessionid": 204,
        "mkdir_dentry": 2, "mkdir_nargs": 4, "mkdir_ret_ptr": False}
 FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11,
-       "vwin": 12}
-KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 8, 12: 8}
-VALUE = {3: 4, 4: 8, 5: 16, 6: 8, 7: 8, 9: 8, 10: 8, 11: 16, 12: 8}
+       "vwin": 12, "vout": 13, "vcquota": 14}
+KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 8, 12: 8, 13: 24, 14: 8}
+VALUE = {3: 4, 4: 8, 5: 16, 6: 8, 7: 8, 9: 8, 10: 8, 11: 16, 12: 8, 13: 8, 14: 16}
 TASK, LOGINUID, SES = 0x50000, 1000, 4242
 S_IFREG, S_IFDIR, S_IFLNK, S_IFBLK = 0o100000, 0o040000, 0o120000, 0o060000
 M64 = (1 << 64) - 1
@@ -232,6 +234,17 @@ class Fs:
     def open(self, d, write=True):
         """open() de un fichero que ya estaba (para escribir, o solo para leer)."""
         return self.call("vt_open", self.file(d, 0x3 if write else 0x1))
+
+    def write(self, d, mask=0x2):
+        """file_permission(file, mask): un write, un pwrite, io_uring, splice, copy_file_range, fallocate (MAY_WRITE)
+        o un read (MAY_READ)."""
+        return self.call("vt_perm", self.file(d, 0x3), mask)
+
+    def truncate(self, d):
+        return self.call("vt_ftruncate", self.file(d, 0x3))
+
+    def link(self, src, dst):
+        return self.call("vt_link", src, 0, dst)
 
     def mmap(self, d, prot, flags):
         return self.call("vt_mmap", self.file(d, 0x3), 0, prot, flags)
@@ -434,22 +447,72 @@ class Writing(unittest.TestCase):
     def test_writing_an_older_file_counts_once_per_window(self):
         fs = Fs()
         old = fs.dentry(fs.tree)
-        self.assertEqual([fs.open(old) for _ in range(3)], [0, 0, 0])
+        self.assertEqual([fs.write(old) for _ in range(3)], [0, 0, 0])
         self.assertEqual(fs.spent(), 1)
         fs.vm.now += 61 * SEC                                 # otra ventana
-        fs.open(old)
+        fs.write(old)
         self.assertEqual(fs.spent(), 1)                       # la cuenta de la ventana nueva empieza en 1
         self.assertEqual(len(fs.vm.maps[10]), 1)
 
-    def test_reading_new_files_empty_ones_and_files_outside_do_not_count(self):
+    def test_opening_does_not_count_writing_does_also_in_another_window(self):
         fs = Fs()
-        fs.open(fs.dentry(fs.tree), write=False)
-        fs.open(fs.create(fs.tree))
-        fs.open(fs.dentry(fs.tree, size=0))
-        out = fs.dentry(fs.outside)
-        fs.open(out)
+        old = fs.dentry(fs.tree)
+        fs.open(old)
         self.assertEqual(fs.spent(), 0)
-        self.assertEqual(len(fs.vm.maps[10]), 2)              # el nuevo y el de fuera, vistos: no se vuelven a mirar
+        fs.vm.now += 61 * SEC                                 # el descriptor sigue abierto en la ventana siguiente
+        fs.write(old)
+        self.assertEqual(fs.spent(), 1)
+
+    def test_reads_new_files_empty_ones_and_files_outside_do_not_count(self):
+        fs = Fs()
+        fs.write(fs.dentry(fs.tree), mask=0x4)                # MAY_READ
+        fs.write(fs.create(fs.tree))
+        fs.write(fs.dentry(fs.tree, size=0))
+        out = fs.dentry(fs.outside)
+        fs.write(out)
+        self.assertEqual(fs.spent(), 0)
+        self.assertEqual(fs.vm.maps[10], {})                  # vwritten: solo lo contado
+        self.assertEqual(len(fs.vm.maps[13]), 1)              # lo de fuera, en su mapa
+
+    def test_what_was_seen_outside_does_not_hide_the_same_file_inside(self):
+        fs = Fs()
+        inside = fs.dentry(fs.tree)
+        outside = fs.dentry(fs.outside)                       # otro nombre (un enlace de antes) del mismo inodo
+        fs.vm.put(outside + OFF["d_inode"], 8, fs.vm.get(inside + OFF["d_inode"], 8))
+        fs.write(outside)
+        self.assertEqual(fs.spent(), 0)
+        fs.write(inside)
+        self.assertEqual(fs.spent(), 1)
+
+    def test_files_seen_outside_are_looked_at_again_in_the_next_window(self):
+        fs = Fs()
+        out = fs.dentry(fs.outside)
+        fs.write(out)
+        (key,) = fs.vm.maps[13]
+        fs.vm.now += 61 * SEC
+        fs.write(out)
+        self.assertEqual(struct.unpack("<Q", fs.vm.value(13, key))[0], fs.vm.now)
+
+    def test_writes_outside_do_not_push_out_what_was_counted(self):
+        fs = Fs()
+        old = fs.dentry(fs.tree)
+        fs.write(old)
+        for _ in range(200):
+            fs.write(fs.dentry(fs.outside))
+        self.assertEqual(len(fs.vm.maps[10]), 1)
+        fs.write(old)
+        self.assertEqual(fs.spent(), 1)
+
+    def test_truncating_what_was_already_written_does_not_count_again(self):
+        fs = Fs()
+        old = fs.dentry(fs.tree)
+        fs.write(old)
+        fs.truncate(old)
+        self.assertEqual(fs.spent(), 1)
+        other = fs.dentry(fs.tree)
+        fs.truncate(other)                                    # O_TRUNC y después escribir: uno
+        fs.write(other)
+        self.assertEqual(fs.spent(), 2)
 
     def test_a_shared_writable_mapping_counts_and_others_do_not(self):
         fs = Fs()
@@ -462,8 +525,58 @@ class Writing(unittest.TestCase):
     def test_past_the_budget_writing_is_refused_every_time(self):
         fs = Fs(budget=2)
         files = [fs.dentry(fs.tree) for _ in range(3)]
-        self.assertEqual([fs.open(f) for f in files], [0, 0, -bpflsm.EPERM])
-        self.assertEqual(fs.open(files[2]), -bpflsm.EPERM)    # lo negado no queda como contado
+        self.assertEqual([fs.write(f) for f in files], [0, 0, -bpflsm.EPERM])
+        self.assertEqual(fs.write(files[2]), -bpflsm.EPERM)   # lo negado no queda como contado
+
+
+class Links(unittest.TestCase):
+    def test_a_file_is_not_linked_out_of_its_tree(self):
+        fs = Fs()
+        self.assertEqual(fs.link(fs.dentry(fs.tree), fs.free(fs.outside)), -bpflsm.EPERM)
+        self.assertEqual((fs.spent(), fs.dir_notes()), (0, (1, 0)))
+
+    def test_inside_its_tree_a_link_counts_one_and_a_new_file_none(self):
+        fs = Fs()
+        sub = fs.dir(fs.tree)
+        self.assertEqual(fs.link(fs.dentry(fs.tree), fs.free(sub)), 0)
+        self.assertEqual(fs.spent(), 1)
+        self.assertEqual(fs.link(fs.create(fs.tree), fs.free(fs.outside)), 0)   # recién creado
+        self.assertEqual(fs.spent(), 1)
+
+    def test_files_outside_link_anywhere(self):
+        fs = Fs()
+        self.assertEqual(fs.link(fs.dentry(fs.outside), fs.free(fs.outside)), 0)
+        self.assertEqual(fs.link(fs.dentry(fs.outside), fs.free(fs.tree)), 0)
+        self.assertEqual(fs.spent(), 0)
+
+    def test_with_an_account_window_the_session_links_out(self):
+        fs = Fs()
+        fs.window(300)
+        self.assertEqual(fs.link(fs.dentry(fs.tree), fs.free(fs.outside)), 0)
+        self.assertEqual((fs.spent(), fs.dir_notes()), (1, (0, 1)))
+
+    def test_a_link_put_in_a_new_folder_makes_it_not_new(self):
+        fs = Fs()
+        new = fs.mkdir(fs.tree)
+        fs.link(fs.dentry(fs.tree), fs.free(new))
+        self.assertEqual(fs.rename(new, fs.free(fs.outside)), -bpflsm.EPERM)
+
+
+class Creating(unittest.TestCase):
+    def test_each_account_records_at_most_its_quota_per_tree(self):
+        quota = kshield.VT_CREATE_QUOTA
+        kshield.VT_CREATE_QUOTA = 3
+        try:
+            fs = Fs()
+        finally:
+            kshield.VT_CREATE_QUOTA = quota
+        made = [fs.create(fs.tree) for _ in range(5)]
+        self.assertEqual(len(fs.vm.maps[9]), 3)
+        fs.unlink(made[4])                                    # lo de más no queda exento: cuenta
+        self.assertEqual(fs.spent(), 1)
+        fs.vm.now += (kshield.VT_RECENT_S + 1) * SEC          # pasado el plazo, otro cupo
+        fs.create(fs.tree)
+        self.assertEqual(len(fs.vm.maps[9]), 4)
 
 
 class TheGateAndItsWindows(unittest.TestCase):
