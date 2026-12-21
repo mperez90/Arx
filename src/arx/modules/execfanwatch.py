@@ -28,6 +28,7 @@ import threading
 import time
 
 from arx.modules import fanfd
+from arx.textio import textlines
 
 FAN_CLASS_NOTIF, FAN_CLASS_CONTENT, FAN_CLOEXEC, FAN_NONBLOCK = 0x0, 0x4, 0x1, 0x2
 FAN_OPEN_EXEC = 0x00001000
@@ -184,7 +185,7 @@ def _snapshot(efd: int, pid: int, root: str) -> dict | None:
     raw = _read(f"/proc/{pid}/cgroup")
     if not raw:  # ya no está en /proc: terminó (y se recogió) antes de leer su aviso
         return _inherited(efd, pid, root)
-    cg = next((line[3:].strip().strip("/") for line in raw.splitlines() if line.startswith("0::")), "")
+    cg = next((line[3:].strip().strip("/") for line in textlines(raw) if line.startswith("0::")), "")
     root = root.strip("/")
     if root:
         if not cg.startswith(root + "/"):
@@ -585,7 +586,7 @@ def _unescape(path: str) -> str:
 def discover_mounts(text: str) -> list[tuple[str, str, str]]:
     """(dispositivo, montaje, tipo) locales donde un exec es posible; uno por filesystem."""
     rows, seen = [], set()
-    for line in text.splitlines():
+    for line in textlines(text):
         fields = line.split()
         try:
             sep = fields.index("-")
@@ -604,7 +605,7 @@ def discover_mounts(text: str) -> list[tuple[str, str, str]]:
 
 def _mounts() -> list[tuple[str, str, str]]:
     try:
-        with open(MOUNTINFO, encoding="utf-8", errors="replace") as fh:
+        with open(MOUNTINFO, encoding="utf-8", errors="replace", newline="\n") as fh:
             return discover_mounts(fh.read())
     except OSError:
         return []

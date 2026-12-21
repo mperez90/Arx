@@ -58,16 +58,33 @@ class Run(unittest.TestCase):
         with mock.patch.object(subprocess, "run", lambda argv, **kw: seen.append((argv, kw)) or Done()):
             runcmd.run(["/usr/sbin/nft", "list", "ruleset"], timeout=15, capture_output=True, text=True,
                        env={"A": "1"})
+        # N1 (revisión de detección): la salida se lee en bytes y se decodifica sin tocar los saltos de línea
         self.assertEqual(seen, [(["/usr/sbin/nft", "list", "ruleset"],
-                                 {"capture_output": True, "text": True, "env": {"A": "1"}, "timeout": 15})])
+                                 {"capture_output": True, "env": {"A": "1"}, "timeout": 15})])
         # un nombre sin ruta: el mismo argv, lanzado por su ruta del sistema y con el PATH fijo (y lo demás del env dado)
         seen.clear()
         with mock.patch.object(subprocess, "run", lambda argv, **kw: seen.append((argv, kw)) or Done()), \
                 mock.patch.object(runcmd, "tool", lambda name: f"/usr/sbin/{name}"):
             runcmd.run(["nft", "list", "ruleset"], timeout=15, capture_output=True, text=True, env={"A": "1"})
         self.assertEqual(seen, [(["nft", "list", "ruleset"],
-                                 {"capture_output": True, "text": True, "timeout": 15, "executable": "/usr/sbin/nft",
+                                 {"capture_output": True, "timeout": 15, "executable": "/usr/sbin/nft",
                                   "env": {"A": "1", "PATH": runcmd.SYSTEM_PATH}})])
+        # lo que se le pasa (un guion de nft) lo escribió Arx: ese sí va en modo texto
+        seen.clear()
+        with mock.patch.object(subprocess, "run", lambda argv, **kw: seen.append((argv, kw)) or Done()), \
+                mock.patch.object(runcmd, "tool", lambda name: f"/usr/sbin/{name}"):
+            runcmd.run(["nft", "-f", "-"], timeout=15, input="x\n", capture_output=True, text=True)
+        self.assertEqual(seen, [(["nft", "-f", "-"], {"input": "x\n", "capture_output": True, "text": True,
+                                                      "timeout": 15, "executable": "/usr/sbin/nft",
+                                                      "env": {"PATH": runcmd.SYSTEM_PATH, "LC_ALL": "C"}})])
+
+    def test_text_output_keeps_every_byte_of_a_line(self):
+        """N1: con text=True, subprocess convierte un «\r» suelto en «\n»: la línea de otro se partía en dos."""
+        code = "import sys; sys.stdout.buffer.write(b'uno\\rdos\\r\\ntres\\n')"
+        r = runcmd.run([sys.executable, "-c", code], timeout=30, capture_output=True, text=True)
+        self.assertEqual(r.stdout, "uno\rdos\r\ntres\n")
+        from arx.textio import textlines
+        self.assertEqual(textlines(r.stdout), ["uno\rdos", "tres"])
 
     def test_the_deadline_is_mandatory_by_name_and_a_number(self):
         with mock.patch.object(subprocess, "run", side_effect=AssertionError("lanzado")):
@@ -109,8 +126,8 @@ class Run(unittest.TestCase):
         seen = []
         with mock.patch.object(subprocess, "run", lambda argv, **kw: seen.append(kw) or Done()):
             runcmd.output(["x"], timeout=3, via="direct")
-        self.assertEqual(seen, [{"capture_output": True, "text": True, "errors": "replace", "timeout": 3,
-                                 "executable": "/usr/sbin/x", "env": {"PATH": runcmd.SYSTEM_PATH, "LC_ALL": "C"}}])
+        self.assertEqual(seen, [{"capture_output": True, "timeout": 3, "executable": "/usr/sbin/x",
+                                 "env": {"PATH": runcmd.SYSTEM_PATH, "LC_ALL": "C"}}])
 
     def test_output_of_a_program_that_is_not_utf8(self):
         code = "import sys; sys.stdout.buffer.write(bytes([97, 255, 98]))"
@@ -367,6 +384,8 @@ class Sudopath3(unittest.TestCase):
         for const, text in (("NSSWITCH", nss), ("GROUP_FILE", group), ("GSHADOW_FILE", gshadow),
                             ("PAM_GROUP_CONF", pam)):
             paths[const] = self.write(const.lower(), text) if text is not None else os.path.join(self.d, "nope")
+        paths["USERDB_DIRS"] = (os.path.join(self.d, "userdb"),)            # sin registros de userdb
+        paths["USERDB_SERVICES"] = os.path.join(self.d, "userdb-services")   # ni servicios de userdb
         return [mock.patch.object(runcmd, k, v) for k, v in paths.items()]
 
     def complete(self, name="staff", **kw):
@@ -381,7 +400,7 @@ class Sudopath3(unittest.TestCase):
 
     def test_an_empty_group_counts_only_if_the_list_is_complete(self):
         self.assertTrue(self.complete())
-        self.assertTrue(self.complete(nss="group: files systemd [SUCCESS=merge]\n"))
+        self.assertTrue(self.complete(nss="group: files systemd [SUCCESS=merge]\n"))    # R1 (rev-sudopath5): sin userdb
         self.assertTrue(self.complete(nss=None))                               # sin nsswitch.conf: los ficheros
         self.assertFalse(self.complete(nss="group: files sss\n"))             # sssd o LDAP no enumeran
         self.assertFalse(self.complete(nss="group: compat\n", group="staff:x:50:\n+:::\n"))   # compat con NIS
@@ -406,10 +425,10 @@ class Sudopath3(unittest.TestCase):
         pwd_ = types.SimpleNamespace(getpwall=lambda: [])
         with mock.patch.object(runcmd.os, "stat", fake_stat), mock.patch.dict(sys.modules, {"grp": grp_, "pwd": pwd_}), \
                 mock.patch.object(runcmd, "USR_LOCAL", runcmd.USR_LOCAL[:1]):
-            with mock.patch.object(runcmd, "_group_list_complete", lambda name: False):
+            with mock.patch.object(runcmd, "_group_list_complete", lambda name, gid=None: False):
                 self.assertEqual(runcmd.usr_local_writers(), ["/usr/local: g+w staff (?)"])
                 self.assertEqual(runcmd.admin_env()["PATH"], runcmd.SYSTEM_PATH)
-            with mock.patch.object(runcmd, "_group_list_complete", lambda name: True):
+            with mock.patch.object(runcmd, "_group_list_complete", lambda name, gid=None: True):
                 self.assertEqual(runcmd.usr_local_writers(), [])               # el staff vacío de Debian, con NSS local
 
     # ── B2 ──
@@ -482,6 +501,172 @@ class Sudopath3(unittest.TestCase):
         self.assertFalse(ok)
         self.assertEqual(calls, [])                                            # ni la cuenta
         self.assertIn("no se instala nada", lines[-1])
+
+
+class Sudopath4(unittest.TestCase):
+    """rev-sudopath4: R1 (con systemd en la línea group de NSS no se sabe quién hay), R2 (los .pth y sitecustomize que el
+    intérprete ejecuta aunque vaya con -I), R3 (service install se niega como remote init) y R4 (el texto de un /etc
+    hecho de enlaces de root)."""
+
+    def setUp(self):
+        import shutil
+        import tempfile
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def write(self, name, text="", mode=0o644):
+        path = os.path.join(self.d, name)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            f.write(text)
+        os.chmod(path, mode)
+        return path
+
+    def userdb(self, nss="group: files systemd\n"):
+        nss = self.write("nsswitch.conf", nss)
+        group = self.write("group", "staff:x:50:\n")
+        shadow = self.write("gshadow", "staff:!::\n")
+        self.db, self.svc = os.path.join(self.d, "userdb"), os.path.join(self.d, "services")
+        return [mock.patch.object(runcmd, "NSSWITCH", nss), mock.patch.object(runcmd, "GROUP_FILE", group),
+                mock.patch.object(runcmd, "GSHADOW_FILE", shadow),
+                mock.patch.object(runcmd, "PAM_GROUP_CONF", os.path.join(self.d, "nope")),
+                mock.patch.object(runcmd, "USERDB_DIRS", (os.path.join(self.d, "other-userdb"), self.db)),
+                mock.patch.object(runcmd, "USERDB_SERVICES", self.svc)]
+
+    def start(self, patches):
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_systemd_in_the_group_line_counts_only_what_userdb_or_homed_can_add(self):
+        self.start(self.userdb())
+        known = lambda: runcmd._group_list_complete("staff", 50)   # noqa: E731
+        self.assertTrue(known())                                  # Debian de serie: ni userdb ni homed, staff vacío = nadie
+        os.makedirs(self.svc)
+        for quiet in ("io.systemd.Machine", "io.systemd.DynamicUser", "io.systemd.Multiplexer"):
+            self.write(f"services/{quiet}")
+        self.assertTrue(known())                                  # no meten a nadie en un grupo como staff
+        home = self.write("services/io.systemd.Home")
+        self.assertFalse(known())                                 # homed: sus cuentas declaran sus grupos
+        os.remove(home)
+        other = self.write("services/com.example.Directory")
+        self.assertFalse(known())                                 # un servicio de userdb que no es de systemd
+        os.remove(other)
+        os.makedirs(self.db)
+        self.write("userdb/ana:audio.membership", "{}")
+        self.write("userdb/ana.user", "{}")
+        self.assertTrue(known())                                  # lo de otros grupos no cuenta
+        for record in ("ana:staff.membership", "staff.group", "50.group"):
+            path = self.write(f"userdb/{record}", "{}")
+            self.assertFalse(known(), record)
+            os.remove(path)
+        path = self.write("userdb/eq.group", '{"groupName": "eq", "gid": 50}')
+        self.assertFalse(known())                                 # otro nombre con el mismo gid
+        with open(path, "w") as f:
+            f.write('{"groupName": "eq", "gid": 60}')
+        self.assertTrue(known())
+        with open(path, "w") as f:
+            f.write("no es JSON")
+        self.assertFalse(known())                                 # lo que no se puede leer: no se sabe
+        os.remove(path)
+        self.assertTrue(known())
+        if os.geteuid() != 0:
+            os.chmod(self.db, 0)
+            self.addCleanup(os.chmod, self.db, 0o755)
+            self.assertFalse(known())                             # no se puede listar: no se sabe
+            os.chmod(self.db, 0o755)
+        self.write("userdb/ana:staff.membership", "{}")
+        with open(runcmd.NSSWITCH, "w") as f:
+            f.write("group: files\n")
+        self.assertTrue(known())                                  # sin systemd en la línea, userdb no da grupos
+
+    def test_debian_default_with_an_empty_staff_brings_usr_local_back(self):
+        import types
+        self.start(self.userdb())
+        st = os.stat_result((0o42775, 0, 0, 0, 0, 50, 0, 0, 0, 0))   # /usr/local root:staff 2775
+        real = os.stat
+        grp_ = types.SimpleNamespace(getgrgid=lambda gid: types.SimpleNamespace(gr_name="staff", gr_mem=[]))
+        pwd_ = types.SimpleNamespace(getpwall=lambda: [])
+        with mock.patch.object(runcmd.os, "stat", lambda p, *a, **k: st if p in runcmd.USR_LOCAL else real(p, *a, **k)), \
+                mock.patch.object(runcmd, "USR_LOCAL", runcmd.USR_LOCAL[:1]), \
+                mock.patch.dict(sys.modules, {"grp": grp_, "pwd": pwd_}):
+            self.assertEqual(runcmd.usr_local_writers(), [])
+            self.assertNotEqual(runcmd.admin_env()["PATH"], runcmd.SYSTEM_PATH)
+            self.write("userdb/ana:staff.membership", "{}")
+            self.assertEqual(runcmd.usr_local_writers(), ["/usr/local: g+w staff (?)"])
+            self.assertEqual(runcmd.admin_env()["PATH"], runcmd.SYSTEM_PATH)
+
+    def test_what_the_interpreter_runs_at_start_is_looked_at_too(self):
+        from arx.modules import service
+        pkg = os.path.join(self.d, "lib", "arx")          # el paquete, en otra carpeta que el site que se mira
+        self.write("lib/arx/__init__.py")
+        os.makedirs(os.path.join(self.d, "site"))
+        site = os.path.join(self.d, "site")
+        argv = [sys.executable, "-I", "-m", "arx.cli"]
+        before = service.install_writers(argv, pkg, sites=[site], modules=[])
+        loose = self.write("site/evil.pth", "import os\n", mode=0o666)
+        custom = self.write("site/sitecustomize.py", "", mode=0o666)
+        other = self.write("site/readme.txt", "", mode=0o666)          # ni .pth ni de arranque: no cuenta
+        got = service.install_writers(argv, pkg, sites=[site], modules=[])
+        new = sorted(w for w in set(got) - set(before) if w.endswith(": o+w"))   # (sin root, también «uid N»)
+        self.assertEqual(new, sorted([f"{loose}: o+w", f"{custom}: o+w"]))
+        self.assertFalse([w for w in got if w.startswith(other)])
+        os.chmod(site, 0o777)                                   # quien escribe en la carpeta deja un .pth
+        self.assertIn(f"{site}: o+w", service.install_writers(argv, pkg, sites=[site], modules=[]))
+        os.chmod(site, 0o755)
+        self.assertEqual(service.install_writers(["/usr/bin/arx"], pkg, sites=[site]), [])
+
+    def test_a_loaded_module_writable_by_others_is_said(self):
+        import types
+
+        from arx.modules import service
+        pkg = os.path.join(self.d, "lib", "arx")
+        self.write("lib/arx/__init__.py")
+        argv = [sys.executable, "-I", "-m", "arx.cli"]
+        std = os.path.join(self.d, "std")
+        mod = self.write("std/os.py", "", mode=0o666)                  # en una carpeta que no se mira entera
+        pyc = self.write("std/__pycache__/os.cpython-3.pyc", "", mode=0o666)
+        fine = self.write("std/stat.py")
+        loaded = types.ModuleType("arx_test_loaded_os")
+        loaded.__file__, loaded.__cached__ = mod, pyc
+        base = set(service.install_writers(argv, pkg, sites=[], modules=[]))   # (el temporal: /tmp es o+w)
+
+        def new(modules=None):
+            return sorted(w for w in set(service.install_writers(argv, pkg, sites=[], modules=modules)) - base
+                          if w.endswith(": o+w"))
+        with mock.patch.dict(sys.modules, {"arx_test_loaded_os": loaded}):
+            got = new()                                                # por omisión, los módulos de este proceso
+        self.assertIn(f"{mod}: o+w", got)
+        self.assertIn(f"{pyc}: o+w", got)
+        self.assertEqual(new([fine]), [])
+        os.chmod(std, 0o777)                                           # quien escribe en su carpeta lo cambia
+        self.assertIn(f"{std}: o+w", new([fine]))
+        os.chmod(std, 0o755)
+        link = os.path.join(self.d, "lib", "linked.py")
+        os.symlink(mod, link)                                          # un enlace: también a lo que apunta
+        self.assertIn(f"{os.path.realpath(mod)}: o+w", new([link]))
+        self.assertEqual(service.install_writers(["/usr/bin/arx"], pkg, sites=[], modules=[mod]), [])
+
+    def test_the_service_is_not_installed_with_others_able_to_write_arx(self):
+        from arx.modules import service
+        writes = []
+        with mock.patch.object(service, "install_writers",
+                               lambda: ["/usr/local/lib/python3/dist-packages/x.pth: o+w"]), \
+                mock.patch.object(service, "_prereqs_ok", lambda: writes.append("prereqs") or True), \
+                mock.patch("builtins.print", lambda *a, **k: writes.append(" ".join(map(str, a)))):
+            self.assertEqual(service.install("/usr/bin/arx"), 1)
+        self.assertNotIn("prereqs", writes)                      # ni empieza
+        self.assertTrue(any("no se instala el servicio" in w for w in writes))
+
+    def test_a_link_of_root_in_etc_is_said_as_what_it_is(self):
+        real = self.write("store/environment", "LANG=C\n")
+        link = os.path.join(self.d, "environment")
+        os.symlink(real, link)
+        with mock.patch.object(runcmd, "chain_writers", lambda path, label=None: []):
+            self.assertEqual(runcmd.root_link(link), os.path.realpath(real))
+            self.assertIsNone(runcmd.root_link(real))               # no es un enlace
+        with mock.patch.object(runcmd, "chain_writers", lambda path, label=None: [f"{path}: uid 1000"]):
+            self.assertIsNone(runcmd.root_link(link))               # lleva a algo de otro: lo de siempre
 
 
 class TheGateStillRunsNothing(unittest.TestCase):

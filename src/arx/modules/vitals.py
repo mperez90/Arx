@@ -44,6 +44,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from arx import config
+from arx.textio import textlines
 from arx.i18n import tr
 
 DETECTOR_FAIL_AFTER = 3          # fallos de un detector en la ventana hasta avisar (G-N3: no solo seguidos)
@@ -475,9 +476,36 @@ def disk_status() -> dict:
         d = dict(_disk)
     u = config.unwritable()
     ep = d.get("episode")
+    other = config.write_failures()
     return {"free": d["free"], "size": d["size"], "inodes_free": d["inodes_free"], "low": d["low"],
             "full": ep is not None or bool(u.get("paths")), "full_since": _iso(ep) if ep else None,
-            "write_failures": u.get("fails") or 0, "files_pending": len(u.get("paths") or {})}
+            "write_failures": u.get("fails") or 0, "files_pending": len(u.get("paths") or {}),
+            "write_failed": {os.path.basename(k): errno.errorcode.get(v.get("errno") or 0, "?")
+                             for k, v in sorted(other.items())[:10]},
+            "write_failed_since": _iso(min(float(v["since"]) for v in other.values())) if other else None}
+
+
+WRITE_FAIL_TELL_S = 3600
+WRITE_FAIL_ALERT_S = 300   # N5: lo que sigue fallando 5 min…
+WRITE_FAIL_ALERT_N = 3     # …y al menos 3 veces seguidas
+
+
+def check_writes(now: float | None = None) -> None:
+    """M5 (revisión): lo que Arx no pudo escribir por algo que no es el disco lleno (un disco que da EIO, un fichero
+    con chattr +i). N5: un fallo suelto (el gate que se reinicia mientras el guardián escribe) solo queda en las
+    constantes vitales; el aviso alto, si sigue fallando WRITE_FAIL_ALERT_S y al menos WRITE_FAIL_ALERT_N veces seguidas
+    (un acierto lo borra), y otra vez cada hora mientras siga."""
+    now = time.time() if now is None else now
+    for path, e in sorted(config.write_failures().items()):
+        if now - float(e.get("since") or now) < WRITE_FAIL_ALERT_S or int(e.get("fails") or 0) < WRITE_FAIL_ALERT_N:
+            continue
+        code = errno.errorcode.get(e.get("errno") or 0, "?")
+        _queue({"sev": "high", "kind": "state_write_failed", "item": path,
+                "detail": tr("Arx could not write {file} ({code}) since {at}: it keeps it in memory and tries again on "
+                             "every turn", file=path, code=code, at=_iso(e.get("since"))),
+                "why": tr("a failing disk or a file someone made immutable stops Arx from keeping what it sees"),
+                "target": {"file": path, "errno": code, "fails": e.get("fails")},
+                "fp_key": f"state_write_failed|{path}|{code}|{int(now // WRITE_FAIL_TELL_S)}"})
 
 
 # ── estado corrupto (M8) ─────────────────────────────────────────────────────
@@ -625,7 +653,7 @@ _PAGE_CAPS = ("high", "max", "swap_max")   # el núcleo los guarda en páginas (
 
 def _read(path: str) -> str | None:
     try:
-        with open(path, encoding="ascii", errors="replace") as f:
+        with open(path, encoding="ascii", errors="replace", newline="\n") as f:
             return f.read(65536)
     except OSError:
         return None
@@ -634,7 +662,7 @@ def _read(path: str) -> str | None:
 def own_cgroup(proc: str = "/proc/self/cgroup", root: str | None = None) -> str | None:
     """El directorio del cgroup v2 de este proceso (`0::/system.slice/arx.service`), o None (v1, fuera de Linux)."""
     text = _read(proc)
-    for line in (text or "").splitlines():
+    for line in textlines(text or ""):
         if line.startswith("0::"):
             rel = line[3:].strip()
             if rel and "\n" not in rel and ".." not in rel.split("/"):
@@ -644,7 +672,7 @@ def own_cgroup(proc: str = "/proc/self/cgroup", root: str | None = None) -> str 
 
 def _kv(text: str | None) -> dict[str, str]:
     out = {}
-    for line in (text or "").splitlines():
+    for line in textlines(text or ""):
         parts = line.split()
         if len(parts) >= 2:
             out[parts[0]] = parts[1]
@@ -661,7 +689,7 @@ def _int(v) -> int | None:
 def _pressure(text: str | None) -> dict:
     """memory.pressure: {"some": {"avg10": .., "avg60": .., "total": µs}, "full": {...}}."""
     out: dict = {}
-    for line in (text or "").splitlines():
+    for line in textlines(text or ""):
         parts = line.split()
         if not parts or parts[0] not in ("some", "full"):
             continue
@@ -772,7 +800,7 @@ def tune_malloc() -> bool:
 
 def _rss_anon() -> int | None:
     try:
-        with open("/proc/self/status", encoding="ascii", errors="replace") as f:
+        with open("/proc/self/status", encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
                 if line.startswith("RssAnon:"):
                     return int(line.split()[1]) * 1024
@@ -987,7 +1015,7 @@ def factory_caps() -> dict:
             swallowed("vitals.factory_caps", _err)
             return dict(out)
         props = {prop: key for key, prop in _CAP_PROPS.items()}
-        for line in text.splitlines():
+        for line in textlines(text):
             k, _, v = line.partition("=")
             if k.strip() in props:
                 out[props[k.strip()]] = _size(v)
@@ -1053,7 +1081,7 @@ def _kubelet_driver(pid: str, proc: str) -> str | None:
             conf = val
     if not conf or not _root_only(conf):
         return None
-    for line in (_read(conf) or "").splitlines():
+    for line in textlines(_read(conf) or ""):
         k, _, v = line.strip().partition(":")
         if k.strip() == "cgroupDriver":
             return v.strip().strip("\"'") or None
@@ -1109,7 +1137,7 @@ def kubelet_package_file(exe: str, status_path: str | None = None, info_dir: str
         for n in names if pkgseal.origin("kubelet") == "signed" else []:
             if pkgseal.manifest_ok("kubelet", os.path.join(info, n)) is not True:
                 continue   # la lista no es la que selló pkgseal
-            for line in (_read(os.path.join(info, n)) or "").splitlines():
+            for line in textlines(_read(os.path.join(info, n)) or ""):
                 digest, _, path = line.partition("  ")
                 if path.strip() == rel:
                     ok = _file_digest(exe, "md5") == digest.strip()
@@ -1151,7 +1179,7 @@ def _real_kubelet(pid: str, proc: str) -> bool:
         return False
     if exe.endswith(" (deleted)") or not _root_only(exe) or not kubelet_package_file(exe):
         return False
-    cg = next((ln[3:].strip() for ln in (_read(f"{proc}/{pid}/cgroup") or "").splitlines() if ln.startswith("0::")),
+    cg = next((ln[3:].strip() for ln in textlines(_read(f"{proc}/{pid}/cgroup") or "") if ln.startswith("0::")),
               None)
     return cg == "/system.slice/kubelet.service"
 
@@ -1565,6 +1593,9 @@ def problems(v: dict | None) -> tuple[list[str], list[str]]:
         elif int(d.get("in_a_row", d.get("failing")) or 0):
             warn.append(tr("{name} failed last time ({error})", name=name, error=d.get("error")))
     disk = v.get("disk") or {}
+    if disk.get("write_failed"):
+        bad.append(tr("Arx could not write {files} since {at}", files=", ".join(
+            f"{k} ({c})" for k, c in sorted(disk["write_failed"].items())), at=disk.get("write_failed_since")))
     if disk.get("full"):
         bad.append(tr("Arx could not write its state since {at}", at=disk.get("full_since")))
     elif disk.get("low"):

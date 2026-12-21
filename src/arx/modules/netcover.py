@@ -26,6 +26,7 @@ import time
 
 from arx import runcmd
 from arx.modules import dnswatch
+from arx.textio import textlines
 
 GROUP = 9
 COPY_RANGE = 512
@@ -97,7 +98,7 @@ def _ssh_old_rules(present: str) -> list[str]:
     from arx.modules import response
     out = []
     for chain in ("output", "input"):
-        for line in response._nft_chain(present, chain).splitlines():
+        for line in textlines(response._nft_chain(present, chain)):
             m = re.search(r"# handle (\d+)", line)
             if m and ('prefix "arxssh' in line or "jump arxssh_" in line or f"@{SSH_SPLIT_SET}" in line):
                 out.append(f"delete rule inet arx {chain} handle {m.group(1)}")
@@ -367,7 +368,7 @@ def rule_handles(present: str, pred) -> list[tuple[str, str, str]]:
     """(cadena, handle, texto) de las reglas de `present` (`nft -a -t list table`) que cumplen `pred`."""
     import re
     out, chain = [], None
-    for raw in present.splitlines():
+    for raw in textlines(present):
         m = re.match(r"\s*chain (\w+) \{", raw)
         if m:
             chain = m.group(1)

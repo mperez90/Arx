@@ -19,6 +19,8 @@
 #                         de funcionar; a cambio, hay que volver a firmar cuando le quedan menos de 30 días
 #                         (.github/workflows/repo-refresh.yml).
 #   ARX_REPO_SIGNED_BY    huellas de las primarias para el campo Signed-By del Release (por defecto, las de las firmantes)
+#   ARX_RELEASES          versiones con declaración del mantenedor, separadas por espacios: van firmadas en el campo
+#                         Arx-Releases del Release (repoindex de Arx; release-statement.py all-from-tags las saca)
 #
 # Salida (en out/):
 #   arx-archive-keyring.gpg   la llave pública, binaria (Signed-By de apt)
@@ -101,6 +103,12 @@ cp "$DEB" "$OUT/apt/$POOL/arx_${VERSION}_all.deb"
     release dists/stable > dists/stable/Release.tmp
   mv dists/stable/Release.tmp dists/stable/Release
   grep -q '^Valid-Until: ' dists/stable/Release || { echo "the Release file has no Valid-Until"; exit 1; }
+  # N4: las versiones que tienen declaración del mantenedor, firmadas con el índice (cada Arx dice «no publicada» solo
+  # con esto: un 404 de Pages lo puede fingir root). apt no lee campos que no conoce.
+  if [ -n "${ARX_RELEASES:-}" ]; then
+    case "$ARX_RELEASES" in *[!0-9A-Za-z.~+\ -]*) echo "ARX_RELEASES has characters that are not a version"; exit 1 ;; esac
+    printf 'Arx-Releases: %s\n' "$ARX_RELEASES" >> dists/stable/Release
+  fi
   gpg --batch --yes "${USERS[@]}" --digest-algo SHA512 --clearsign -o dists/stable/InRelease dists/stable/Release
   gpg --batch --yes "${USERS[@]}" --digest-algo SHA512 --armor --detach-sign -o dists/stable/Release.gpg \
     dists/stable/Release

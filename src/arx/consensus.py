@@ -69,7 +69,7 @@ def node_secret() -> bytes:
     """La llave del nodo: se crea una vez (0600) y nunca sale del host."""
     path = _key_path()
     try:
-        with open(path, encoding="ascii") as f:
+        with open(path, encoding="ascii", newline="\n") as f:
             return bytes.fromhex(f.read().strip())
     except FileNotFoundError:
         pass

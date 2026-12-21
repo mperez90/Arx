@@ -406,7 +406,7 @@ def _run_used(name: str) -> int:
     if not path:
         return -1
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8", newline="\n") as f:
             d = json.load(f)
         return int((d if isinstance(d, dict) else {}).get(_ident(name), -1))
     except (OSError, ValueError, TypeError):
@@ -421,7 +421,7 @@ def _run_spend(name: str, counter: int) -> bool:
     try:
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         try:
-            with open(path, encoding="utf-8") as f:
+            with open(path, encoding="utf-8", newline="\n") as f:
                 d = json.load(f)
             d = d if isinstance(d, dict) else {}
         except (OSError, ValueError):
@@ -444,7 +444,7 @@ def _boot_counter(now: float | None = None) -> int:
     """El paso de TOTP en que arrancó el sistema (btime de /proc/stat), o -1 si no se sabe (o si `now` es anterior al
     arranque: un reloj que no es este, como el de las pruebas)."""
     try:
-        with open("/proc/stat", encoding="ascii") as f:
+        with open("/proc/stat", encoding="ascii", newline="\n") as f:
             btime = next(int(line.split()[1]) for line in f if line.startswith("btime "))
     except (OSError, StopIteration, ValueError, IndexError):
         return -1
@@ -1630,7 +1630,12 @@ def attested(key: str, now: float | None = None) -> bool:
       · si este proceso ya lo vio mandar y ahora no contesta: no. Lo que afloja falla cerrado."""
     now = _now() if now is None else now
     digest = _file_digest(key)
-    r = _ask_gate({"op": "attest", "file": key}, timeout=3.0)
+    from arx.modules import selfprotect
+    try:   # lo que leyó este proceso: el gate contesta sobre eso (con dos vistas del disco, no sobre la suya)
+        seen = selfprotect.watched_print(selfprotect.read_watched(key))
+    except Exception:  # noqa: BLE001 - sin poder leerlo, que el gate no lo dé por bueno
+        seen = "?"
+    r = _ask_gate({"op": "attest", "file": key, "seen": seen}, timeout=3.0)
     if r is None:
         # revisión O4: el gate mandaba y ahora calla. Lo que ya dio por bueno (el mismo contenido) se sigue respetando
         # hasta que acabe; lo que no vio, no
@@ -1793,6 +1798,11 @@ def _gate_why(name: str, channel: str, r: dict | None) -> str:
     if why == "challenge":
         return tr("that signature is for another challenge or another action, or it came too late: run the command "
                   "again and sign the new challenge")
+    if why == "shutting_down":
+        return tr("a shutdown is in progress: Arx's gate takes codes again when it ends or is cancelled")
+    if why == "disk_away":
+        return tr("Arx's state directory is not mounted: Arx's gate takes codes again as soon as it is mounted (for "
+                  "example:  sudo mount -a)")
     return tr("wrong security key or code")
 
 

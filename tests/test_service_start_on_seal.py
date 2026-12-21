@@ -27,6 +27,10 @@ class _StateDir(unittest.TestCase):
         importlib.reload(config)
         from arx.modules import service
         self.service = service
+        # R3 (rev-sudopath4): install mira quién puede escribir el intérprete y el paquete; el árbol de las pruebas no es de root
+        p = mock.patch.object(service, "install_writers", return_value=[])
+        p.start()
+        self.addCleanup(p.stop)
         self.units = {n: str(Path(d) / n) for n in ("UNIT_PATH", "EARLY_UNIT_PATH", "DOWN_UNIT_PATH",
                                                      "REVIVE_UNIT_PATH", "REVIVE_TIMER_PATH",
                                                      "MAINTENANCE_SLICE_PATH")}

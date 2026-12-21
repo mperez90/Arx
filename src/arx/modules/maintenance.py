@@ -16,6 +16,7 @@ import threading
 import time
 
 from arx import runcmd
+from arx.textio import textlines
 
 SLICE = "arx-maintenance.slice"
 CGROUP = "/proc/self/cgroup"
@@ -60,7 +61,7 @@ class NoAnswer(Exception):
 def _in_arx_service() -> bool:
     """La unidad final del cgroup v2, no una coincidencia textual en otra jerarquía."""
     try:
-        with open(CGROUP, encoding="utf-8") as fh:
+        with open(CGROUP, encoding="utf-8", newline="\n") as fh:
             for line in fh:
                 if not line.startswith("0::"):
                     continue
@@ -88,6 +89,13 @@ def _scope_launch(argv: list[str], cwd: str | None, env: dict | None) -> tuple[l
     runner = runcmd.tool("systemd-run")   # el del sistema, no el primero del PATH del servicio
     if not runner:
         raise MaintenanceUnavailable("systemd-run is unavailable inside arx.service")
+    # 0.1.2 · apagado: con el disco en reposo (un apagado en curso, o los directorios de Arx aún sin volver a montarse
+    # tras uno cancelado) no se crea ningún scope: su BindsTo=arx.service arrastraría las dependencias de arx.service
+    # (sysinit.target, local-fs.target), y con un montaje que no puede volver, local-fs.target fallaría y su OnFailure=
+    # pondría el sistema en modo de emergencia. La operación espera a que vuelva el disco.
+    from arx import config
+    if config.disk_resting():
+        raise MaintenanceUnavailable("the disk is at rest (a shutdown, or Arx's directories not mounted yet)")
     if cwd is None:
         try:
             cwd = os.getcwd()
@@ -150,6 +158,21 @@ class MaintenanceProcess:
         if not self._released:
             self._released = True
             self._lock.release()
+        self._reap()
+
+    def _reap(self) -> None:
+        """M4 (revisión): al acabar, lo que el ayudante dejó vivo en su scope (un demonio que arrancó un postinst por su
+        cuenta) se mata: un scope de mantenimiento no sobrevive a su orden. Sin lanzar nada: el cgroup del scope."""
+        if not self._scope or self._scope_stopped:
+            return
+        try:
+            with open(os.path.join(CGROUP_ROOT, SLICE, self._scope, "cgroup.procs"), encoding="ascii", newline="\n") as fh:
+                alive = fh.read().split()
+        except OSError:
+            self._scope_stopped = True   # ya no existe (--collect lo quitó al quedarse vacío)
+            return
+        if alive:
+            self._scope_stopped = _kill_cgroup(self._scope)
 
     def _stop_scope(self) -> bool:
         if not self._scope:
@@ -301,7 +324,11 @@ def Popen(argv: list[str], cwd: str | None = None, env: dict | None = None,
 def run(argv: list[str], input=None, capture_output: bool = False,
         timeout: float | None = None, check: bool = False,
         cwd: str | None = None, env: dict | None = None, **kwargs) -> subprocess.CompletedProcess:
-    """CompletedProcess con el argv original y timeout que detiene también el scope."""
+    """CompletedProcess con el argv original y timeout que detiene también el scope. R6 (revisión de detección): en
+    modo texto, la salida se lee en bytes y se decodifica sin convertir un «\r» suelto en «\n» (como runcmd)."""
+    text = runcmd._text_mode(kwargs)
+    if text is not None and isinstance(input, str):
+        input = input.encode(*text)
     if capture_output:
         kwargs.setdefault("stdout", subprocess.PIPE)
         kwargs.setdefault("stderr", subprocess.PIPE)
@@ -325,6 +352,8 @@ def run(argv: list[str], input=None, capture_output: bool = False,
     except BaseException:
         proc.close()
         raise
+    if text is not None:
+        stdout, stderr = (x.decode(*text) if isinstance(x, (bytes, bytearray)) else x for x in (stdout, stderr))
     if proc._scope and proc.returncode == 1 and _scope_not_created(stderr):
         # systemd-run sale con 1 sin ejecutar nada si no pudo crear el scope: el mismo 1 que un
         # «dpkg-query -S: no es de ningún paquete». Una respuesta negativa tiene que venir del auxiliar.
@@ -337,7 +366,7 @@ def run(argv: list[str], input=None, capture_output: bool = False,
 def _first_line(text) -> str:
     if isinstance(text, bytes):
         text = text.decode("utf-8", "replace")
-    return (text or "").strip().splitlines()[0][:200] if (text or "").strip() else ""
+    return textlines((text or "").strip())[0][:200] if (text or "").strip() else ""
 
 
 def _scope_not_created(stderr) -> bool:
@@ -355,7 +384,7 @@ def stop_all() -> list[str]:
         return []
     names = []
     if result.returncode == 0:
-        for line in result.stdout.splitlines():
+        for line in textlines(result.stdout):
             fields = line.split()
             if fields and fields[0].startswith("arx-maint-") and fields[0].endswith(".scope"):
                 names.append(fields[0])

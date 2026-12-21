@@ -210,6 +210,25 @@ ES = {
         "alguien ha tocado a Arx: puede ser un intento de dejarlo ciego",
     "Arx stopped: {why}":
         "Arx se detuvo: {why}",
+    "Arx stopped for a system shutdown: {why}":
+        "Arx se detuvo por un apagado del sistema: {why}",
+    "Arx stopped at {when} UTC for a system shutdown that did not happen (the shutdown was cancelled); it is running "
+    "again":
+        "Arx se detuvo a las {when} UTC por un apagado del sistema que no ocurrió (se canceló); vuelve a estar en marcha",
+    "Arx stopped at {when} UTC for a system shutdown that did not happen (the shutdown was cancelled), and it is still "
+    "stopped while the system runs":
+        "Arx se detuvo a las {when} UTC por un apagado del sistema que no ocurrió (se canceló), y sigue parado con el "
+        "sistema en marcha",
+    "⚠ {detail} on {host}. If it wasn't you, someone may have used a shutdown to stop it.":
+        "⚠ {detail} en {host}. Si no fuiste tú, alguien puede haber usado un apagado para pararlo.",
+    "say whether a shutdown Arx stopped for did happen (systemd runs it)":
+        "decir si ocurrió el apagado por el que se detuvo Arx (lo ejecuta systemd)",
+    "it said it was shutting down {m} ago, but the server still answers (port {p}/tcp) and Arx has not said it started "
+    "again: a shutdown that did not happen, or Arx did not come back after it. If it wasn't you, someone may have used "
+    "a shutdown to stop it.":
+        "dijo que se apagaba hace {m}, pero el servidor sigue contestando (puerto {p}/tcp) y Arx no ha dicho que haya "
+        "vuelto a arrancar: un apagado que no ocurrió, o Arx no volvió después. Si no fuiste tú, alguien puede haber "
+        "usado un apagado para pararlo.",
     "⚠ Arx stopped on {host}: {why}. If it wasn't you, someone may be trying to blind it.":
         "⚠ Arx se detuvo en {host}: {why}. Si no fuiste tú, alguien puede estar intentando dejarlo ciego.",
     "log and alert outside the host":
@@ -6723,6 +6742,12 @@ ES = {
         "{file} no es solo de root: Arx no toma de él ni el proxy ni el idioma",
     "sudo chown root:root {file} && sudo chmod go-w {file}":
         "sudo chown root:root {file} && sudo chmod go-w {file}",
+    "✗ others than root can write Arx's interpreter or package ({who}): the service is not installed (leave them to root only: chown root, chmod go-w)":
+        '✗ otros además de root pueden escribir el intérprete o el paquete de Arx ({who}): no se instala el servicio (déjalos solo para root: chown root, chmod go-w)',
+    "{file} is a link (to {target}): Arx does not follow links to take the proxy or the language, so it uses neither; that whole path is root's, so on a system whose /etc is made of links (NixOS) this is expected":
+        '{file} es un enlace (a {target}): Arx no sigue enlaces para tomar el proxy ni el idioma, así que no usa ninguno; todo ese camino es de root, así que en un sistema con /etc hecho de enlaces (NixOS) es lo esperado',
+    'nothing to do if your /etc is made of links (NixOS); otherwise, make {file} a regular file of root':
+        'nada que hacer si tu /etc está hecho de enlaces (NixOS); si no, haz de {file} un fichero normal de root',
     "others than root can write Arx's interpreter or package ({who}): nothing installed (leave them to root only: chown root, chmod go-w)":
         'otros además de root pueden escribir el intérprete o el paquete de Arx ({who}): no se instala nada (déjalos solo para root: chown root, chmod go-w)',
     "others than root can write Arx's interpreter or package ({who}): they would be root through Arx's service and arx remote":
@@ -9598,6 +9623,10 @@ ES = {
         "escribir en los mapas del núcleo que guardan esos secretos",
     "only Arx's gate and guardian touch what guards those secrets":
         "solo el gate y el guardián de Arx tocan lo que guarda esos secretos",
+    "in the set that guards the secrets of the Arx accounts' codes ({set}), what was pinned as {pins} was not Arx's program: someone replaced it. The gate put Arx's back":
+        "en el conjunto que guarda los secretos de los códigos de las cuentas de Arx ({set}), lo fijado como {pins} no era el programa de Arx: alguien lo sustituyó. El gate volvió a poner el de Arx",
+    "⚠ gate: it could not put Arx's programs back on the set that guards the secrets ({why}); it tries again later":
+        "⚠ gate: no pudo volver a poner los programas de Arx en el conjunto que guarda los secretos ({why}); lo vuelve a intentar más tarde",
     "the file with the secrets of the accounts' codes ({path}) was removed behind the gate's back: the gate wrote it again from what it holds":
         "el fichero de los secretos de los códigos de las cuentas ({path}) se borró a espaldas del gate: el gate lo volvió a escribir con lo que tiene",
     "the file with the secrets of the accounts' codes ({path}) was replaced behind the gate's back: the gate wrote it again from what it holds":
@@ -9888,6 +9917,62 @@ ES = {
         "respuestas",
     "systemd's answers decide when Arx lets itself be stopped; nobody legitimate puts something else in its place":
         "lo que contesta systemd decide cuándo se deja parar Arx; nadie legítimo pone otra cosa en su lugar",
+    "during a shutdown, Arx's gate set aside {kept} event(s), written in order when its disk came back, and {n} more summed up in this count":
+        "durante un apagado, el gate de Arx apartó {kept} evento(s), escritos en orden al volver su disco, y {n} más "
+        "sumados en esta cuenta",
+    "that many events while a shutdown is pending is unusual: look at what was running on the server then":
+        "tantos eventos mientras un apagado no termina no es lo normal: mira qué se ejecutaba entonces en el servidor",
+    "Arx's gate: {paths} is not the directory of this boot (it was unmounted and has not come back); Arx writes nothing in its place and keeps what it would write in memory and in /run until it is mounted again":
+        "gate de Arx: {paths} no es el directorio de este arranque (se desmontó y no ha vuelto); Arx no escribe nada en "
+        "su lugar y guarda lo que escribiría en memoria y en /run hasta que vuelva a montarse",
+    "after a cancelled shutdown, {paths} took more than {s} s to be mounted again; meanwhile Arx's gate wrote nothing in its place and kept what it had to write, now written in order":
+        "tras un apagado cancelado, {paths} tardó más de {s} s en volver a montarse; mientras, el gate de Arx no "
+        "escribió nada en su lugar y guardó lo que tenía que escribir, ya escrito en orden",
+    "a shutdown cancelled after unmounting leaves the empty directory of the root disk in place of Arx's: if it was not you, look at who started and cancelled it":
+        "un apagado cancelado después de desmontar deja el directorio vacío del disco raíz en lugar del de Arx: si no "
+        "fuiste tú, mira quién lo empezó y lo canceló",
+    "{path}, where Arx writes, was deleted while Arx was running: Arx created it again and goes on":
+        "{path}, donde escribe Arx, se borró con Arx en marcha: Arx lo volvió a crear y sigue",
+    "nothing legitimate deletes Arx's directories while it runs: look at who did it":
+        "nada legítimo borra los directorios de Arx mientras está en marcha: mira quién lo hizo",
+    "{path}, where Arx writes, was replaced by another directory while Arx was running; Arx goes on writing there":
+        "{path}, donde escribe Arx, se sustituyó por otro directorio con Arx en marcha; Arx sigue escribiendo ahí",
+    "nothing legitimate swaps Arx's directories while it runs (restoring a copy is done with Arx stopped): look at who did it and what is missing from the one before":
+        "nada legítimo cambia los directorios de Arx mientras está en marcha (una copia se restaura con Arx parado): "
+        "mira quién lo hizo y qué falta del de antes",
+    "Arx's gate: {path} was deleted while it ran; it starts again":
+        "gate de Arx: {path} se borró con el gate en marcha; vuelve a arrancar",
+    "{path} was deleted while Arx's gate ran; the gate started again":
+        "{path} se borró con el gate de Arx en marcha; el gate volvió a arrancar",
+    "there is something mounted over {paths} (another filesystem, or another directory of the same one), where Arx "
+    "keeps its state: it was not expected, and Arx neither takes it nor reads or writes in it; it goes on with its own "
+    "directory":
+        "hay algo montado sobre {paths} (otro sistema de ficheros, u otro directorio del mismo), donde Arx guarda su "
+        "estado: no se esperaba, y Arx no lo toma ni lee ni escribe en él; sigue con su propio directorio",
+    "nothing legitimate mounts something over Arx's directories while it runs: look at who mounted it and what is in it":
+        "nada legítimo monta algo sobre los directorios de Arx mientras está en marcha: mira quién lo montó y qué hay "
+        "en él",
+    "{paths} is not mounted yet: the guard puts containment back in the kernel when it starts":
+        "{paths} aún no está montado: el guardián repone lo contenido en el núcleo cuando arranque",
+    "Arx's gate: {path} was mounted again after it started; it starts again to see it":
+        "Gate de Arx: {path} se volvió a montar después de que arrancara; vuelve a arrancar para verlo",
+    "DNS watch: the mount of its directory arrived after it started; starting again to see it":
+        "Vigía del DNS: el montaje de su directorio llegó después de que arrancara; vuelve a arrancar para verlo",
+    "DNS watch: its directory is not mounted yet; starting again to see it when it is back":
+        "vigía de DNS: su directorio aún no está montado; vuelve a arrancar para verlo cuando vuelva",
+    "a shutdown is in progress: Arx's gate takes codes again when it ends or is cancelled":
+        "hay un apagado en curso: el gate de Arx vuelve a tomar códigos cuando termine o se cancele",
+    "Arx's state directory is not mounted: Arx's gate takes codes again as soon as it is mounted (for example:  sudo mount -a)":
+        "el directorio de estado de Arx no está montado: el gate de Arx vuelve a tomar códigos en cuanto se monte (por "
+        "ejemplo:  sudo mount -a)",
+    "Arx's gate: waiting for {paths} to be mounted again before reading its state":
+        "gate de Arx: espera a que {paths} vuelva a montarse antes de leer su estado",
+    "{paths} is not the directory of this boot: it was unmounted and has not come back. Arx writes nothing in its place and keeps what it would write in memory and in /run until it is mounted again":
+        "{paths} no es el directorio de este arranque: se desmontó y no ha vuelto. Arx no escribe nada en su lugar y "
+        "guarda lo que escribiría en memoria y en /run hasta que vuelva a montarse",
+    "a shutdown cancelled after unmounting leaves the empty directory of the root disk in place of Arx's; mount it again (for example:  sudo mount -a) and Arx writes everything in order":
+        "un apagado cancelado después de desmontar deja el directorio vacío del disco raíz en lugar del de Arx; vuelve "
+        "a montarlo (por ejemplo:  sudo mount -a) y Arx lo escribe todo en orden",
     "DNS watch: stopping ({why})":
         "vigía de DNS: se para ({why})",
     "watch the DNS answers this host receives, from boot (systemd runs it)":
@@ -10019,6 +10104,105 @@ ES = {
         "      ⚠ hoy no se puede: {why}",
     "arx proposals apply {pid} (read first what it changes in: arx proposals; it takes effect after a reboot)":
         "arx proposals apply {pid} (antes lee qué cambia en: arx proposals; entra en vigor al reiniciar)",
+    # campo 0.1.2rc3 (detección): H4, H6, H9, H12, H14, H17, H18, H19, H20
+    "  ⚠ {path} could not be written ({err}): it waits in memory and is written on the next turn":
+        "  ⚠ no se pudo escribir {path} ({err}): espera en memoria y se escribe en la vuelta siguiente",
+    "confine the service: no outbound network, it keeps running (it comes back when the update passes the trust "
+    "checks; if it fails them, until you decide)":
+        "confinar el servicio: sin red de salida, sigue funcionando (la recupera cuando la actualización pasa las "
+        "pruebas de confianza; si no las pasa, hasta que decidas)",
+    "public seal of the log":
+        "sello público del registro",
+    "package seal":
+        "sello de los paquetes",
+    "maintainer keys":
+        "llaves del mantenedor",
+    "log rotation":
+        "rotación del registro",
+    "log compaction":
+        "compactación del registro",
+    "vaccines":
+        "vacunas",
+    "    (and Arx's own records of the last 24 h: {what})":
+        "    (y lo que Arx anotó de sí mismo en 24 h: {what})",
+    "⚠ gate: the kernel cover could not be rebuilt with the process lineage ({e})":
+        "⚠ gate: no se pudo rehacer la cobertura del núcleo con el linaje de procesos ({e})",
+    "(empty)":
+        "(vacío)",
+    "network channel":
+        "canal de la red",
+    "decoy channel":
+        "canal de los señuelos",
+    "{vid} updated (+{n})":
+        "{vid} actualizada (+{n})",
+    "{channel}: {what}":
+        "{channel}: {what}",
+    "not verified against the signature yet (the guard does it in the background)":
+        "aún sin verificar contra la firma (lo hace el guardián en segundo plano)",
+    "confined without outbound network: {what}. It keeps running; its network comes back by itself when the update "
+    "passes the trust checks (if it fails them, you decide)":
+        "confinado sin red saliente: {what}. Sigue funcionando; recupera la red solo cuando la actualización pasa las "
+        "pruebas de confianza (si no las pasa, decides tú)",
+    # campo 0.1.2rc3 (H4, segunda parte): la fuerza bruta contra Samba por sus conexiones, y la auditoría propuesta
+    "{n} connections to Samba (SMB) from {ip} completed and closed within minutes, with no login accepted from "
+    "there: one connection per password tried":
+        "{n} conexiones a Samba (SMB) desde {ip} completas y cerradas en pocos minutos, sin ningún inicio de sesión "
+        "aceptado desde allí: una conexión por contraseña probada",
+    "Samba already writes its logins: nothing to change":
+        "Samba ya escribe sus inicios de sesión: no hay nada que cambiar",
+    "not applied: {conf} has no [global] section":
+        "no aplicado: {conf} no tiene sección [global]",
+    "not applied: Samba does not accept it (testparm). It was left as it was":
+        "no aplicado: Samba no lo acepta (testparm). Se ha dejado como estaba",
+    "done: Samba writes every login attempt from now on. Undo with:  arx proposals revert {pid}":
+        "hecho: desde ahora Samba escribe cada intento de inicio de sesión. Se deshace con:  arx proposals revert {pid}",
+    ". Note: could not reload Samba, do it by hand":
+        ". Ojo: no se pudo recargar Samba, hazlo a mano",
+    # campo 0.1.2rc3: arreglos de la revisión de detección (A3, M1, M4, M5, M6, B5)
+    "a process (pid {pid}), already ended, changed its login session (loginuid) from {old} to {new}":
+        "un proceso (pid {pid}), ya terminado, cambió su sesión de inicio (loginuid) de {old} a {new}",
+    "the login session is how Arx tells an administrator from someone who is not; which program did this is not "
+    "recorded":
+        "la sesión de inicio es como Arx distingue a quien administra de quien no; qué programa lo hizo no quedó "
+        "registrado",
+    "Arx could not write {files} since {at}":
+        "Arx no pudo escribir {files} desde {at}",
+    "a failing disk or a file someone made immutable stops Arx from keeping what it sees":
+        "un disco que falla o un fichero que alguien hizo inmutable impide a Arx guardar lo que ve",
+    'Arx sealed the rpm header of its build {ver}: its files are compared with it from now on':
+        'Arx selló la cabecera rpm de su compilación {ver}: desde ahora compara sus ficheros con ella',
+    'the rpm header of Arx in the package database is not the one Arx sealed when it first ran this build: someone rewrote it':
+        'la cabecera rpm de Arx en la base de paquetes no es la que Arx selló la primera vez que corrió esta compilación: alguien la reescribió',
+    'rewriting the header changes the digests Arx compares its own files with':
+        'reescribir la cabecera cambia los resúmenes con los que Arx compara sus propios ficheros',
+    'Samba: write every login attempt, with the time and source of each message, so Arx knows which accounts were tried (log level = 1 auth_audit:3)':
+        'Samba: que escriba cada intento de inicio de sesión, con la hora y el origen de cada mensaje, para que Arx sepa qué cuentas se probaron (log level = 1 auth_audit:3)',
+    '{ip} kept completing connections to Samba (SMB) for {m} minutes, more than {rate}, with no login accepted from there: one connection per password tried':
+        '{ip} siguió completando conexiones con Samba (SMB) durante {m} minutos, más de {rate}, sin ningún inicio de sesión aceptado desde allí: una conexión por cada contraseña probada',
+    'brute force against SMB: the kernel counted the connections (complete TCP handshakes, which a forged address cannot do)':
+        'fuerza bruta contra SMB: el núcleo contó las conexiones (saludos TCP completos, que una dirección falsificada no puede hacer)',
+    'Samba writes its messages without their header (debug timestamp = no): with it, Arx reads which accounts were tried, besides blocking a brute force by its connections':
+        'Samba escribe sus mensajes sin su cabecera (debug timestamp = no): con ella, Arx lee qué cuentas se probaron, además de bloquear una fuerza bruta por sus conexiones',
+    'with its configuration Samba does not write failed logins: Arx blocks a brute force by its connections; with this, it also names the accounts that were tried':
+        'con su configuración, Samba no escribe los inicios de sesión fallidos: Arx bloquea una fuerza bruta por sus conexiones; con esto, también nombra las cuentas que se probaron',
+    "Samba connection counter almost full ({what}): Arx counts Samba connections from the kernel's connection table until it empties":
+        'contador de conexiones de Samba casi lleno ({what}): Arx cuenta las conexiones de Samba en la tabla de conexiones del núcleo hasta que se vacíe',
+    'many addresses completing connections at once fill the counter; Arx keeps counting from the connection table meanwhile':
+        'muchas direcciones que completan conexiones a la vez llenan el contador; mientras tanto, Arx sigue contando en la tabla de conexiones',
+    'in [global] of {conf}: {lines}; undo with:  arx proposals revert {pid}':
+        'en [global] de {conf}: {lines}; se deshace con:  arx proposals revert {pid}',
+    "Arx {ver} comes from a package whose version its maintainer did not publish (the signed index of Arx's repository says so: a release candidate or a build of your own); Arx compares its files with what it sealed when it first ran this build":
+        'Arx {ver} viene de un paquete cuya versión no publicó su mantenedor (lo dice el índice firmado del repositorio de Arx: una candidata o una compilación propia); Arx compara sus ficheros con lo que selló la primera vez que corrió esta compilación',
+    "published versions carry their maintainer's signature and Arx verifies them against it":
+        'las versiones publicadas llevan la firma de su mantenedor y Arx las comprueba con ella',
+    'files compared with the rpm header Arx sealed when it first ran this build':
+        'ficheros comparados con la cabecera rpm que Arx selló la primera vez que corrió esta compilación',
+    'Arx could not write {file} ({code}) since {at}: it keeps it in memory and tries again on every turn':
+        'Arx no pudo escribir {file} ({code}) desde {at}: lo guarda en memoria y lo vuelve a intentar en cada vuelta',
+    ' · it keeps failing with the block in place: high':
+        ' · sigue fallando con el bloqueo puesto: alto',
+    ' · it keeps failing with the block in place ({m} min): high':
+        ' · sigue fallando con el bloqueo puesto ({m} min): alto',
     "SAFETY BRAKE: the hourly quota of {quota} is used up ({n} of {limit}) → observing only":
         "FRENO DE SEGURIDAD: agotado el cupo por hora de {quota} ({n} de {limit}) → solo observo",
     "blocks of addresses with verified evidence":
@@ -10097,10 +10281,6 @@ ES = {
         "{n} bloqueos más soltados antes de tiempo para no pasar de {max}",
     "automatic blocks are at their ceiling with stronger evidence: this address is watched, not blocked yet":
         "los bloqueos automáticos están en su techo con pruebas más fuertes: esta dirección queda vigilada, aún sin bloquear",
-    "network {net}: blocked as a whole for a short time, the automatic blocks are at their ceiling ({n} of its addresses already in)":
-        "red {net}: bloqueada entera por poco tiempo, los bloqueos automáticos están en su techo ({n} de sus direcciones ya dentro)",
-    "covered by the block of its network {net} for a short time (the automatic blocks are at their ceiling)":
-        "cubierta por el bloqueo de su red {net} por poco tiempo (los bloqueos automáticos están en su techo)",
     "already covered by the block of its network {net}":
         "ya cubierta por el bloqueo de su red {net}",
     "                 ⚠ the block sets could not be rebuilt with their element ceiling: {error}  ·  arx doctor":
@@ -10113,4 +10293,102 @@ ES = {
         "ya frenada en el núcleo",
     "automatic blocks are at their ceiling with stronger evidence: new SSH connections from this address are slowed down in the kernel ({d})":
         "los bloqueos automáticos están en su techo con pruebas más fuertes: las conexiones SSH nuevas desde esta dirección se frenan en el núcleo ({d})",
+    'Samba refused passwords from {ip} for {m} minutes, more than {rate}: a password tried again and again':
+        'Samba rechazó contraseñas de {ip} durante {m} minutos, más de {rate}: una contraseña tras otra',
+    'Samba refused more than {burst} passwords from {ip} in a short time: a brute force against SMB':
+        'Samba rechazó más de {burst} contraseñas de {ip} en poco tiempo: una fuerza bruta contra SMB',
+    "the kernel counted Samba's refusals (STATUS_LOGON_FAILURE) on complete connections, also when several passwords go through the same connection":
+        'el núcleo contó los rechazos de Samba (STATUS_LOGON_FAILURE) en conexiones completas, también cuando varias contraseñas van por la misma conexión',
+    'done: Arx no longer counts the connections of {ip} to Samba (its failed logins still count). Undo with:  arx proposals revert {pid}':
+        'hecho: Arx deja de contar las conexiones de {ip} a Samba (sus inicios de sesión fallidos siguen contando). Se deshace con:  arx proposals revert {pid}',
+    'undone: Arx counts the connections of {ip} to Samba again':
+        'deshecho: Arx vuelve a contar las conexiones de {ip} a Samba',
+    'Samba: {ip} is a monitor of yours (it opens many connections with no failed login): Arx stops counting its connections':
+        'Samba: {ip} es un monitor tuyo (abre muchas conexiones sin ningún inicio de sesión fallido): Arx deja de contar sus conexiones',
+    'Arx said it opens connections to Samba very often; failed logins from it are still counted and blocked':
+        'Arx avisó de que abre conexiones con Samba muy a menudo; sus inicios de sesión fallidos se siguen contando y bloqueando',
+    'Samba monitor declared: {ip}':
+        'monitor de Samba declarado: {ip}',
+    'Samba monitor no longer declared: {ip}':
+        'monitor de Samba ya no declarado: {ip}',
+    'undo with:  arx proposals revert {pid}':
+        'se deshace con:  arx proposals revert {pid}',
+    'the kernel counted the guest sessions Samba gave instead of a refusal (map to guest): wrong passwords of existing accounts, or names that do not exist':
+        'el núcleo contó las sesiones de invitado que dio Samba en lugar de un rechazo (map to guest): contraseñas malas de cuentas que existen, o nombres que no existen',
+    "Samba's refusals were counted inside smbd, where they are decided, whatever way its answers travel":
+        'los rechazos de Samba se contaron dentro de smbd, donde se deciden, viajen como viajen sus respuestas',
+    'with map to guest = bad password a wrong password of an existing account becomes a guest session, and SMB1 is the oldest and weakest dialect: Arx turns both to what Samba does by default, so every wrong password is refused and counted':
+        'con map to guest = bad password una contraseña mala de una cuenta que existe se convierte en una sesión de invitado, y SMB1 es el dialecto más viejo y débil: Arx pone los dos como los trae Samba de serie, y así cada contraseña mala se rechaza y se cuenta',
+    'Samba refused at least {n} passwords from {ip} in the last hour, with pauses or without: it keeps trying':
+        'Samba rechazó al menos {n} contraseñas de {ip} en la última hora, con pausas o sin ellas: sigue probando',
+    'not applied: {ip} is not among the addresses Arx proposes as monitors':
+        'no aplicado: {ip} no está entre las direcciones que Arx propone como monitores',
+    'Samba refused more than {burst} passwords from {ip} in a short time; logins with an account are also accepted from there':
+        'Samba rechazó más de {burst} contraseñas de {ip} en poco tiempo; desde allí también entran cuentas de verdad',
+    "Samba's refused logins are counted on their way out to the network (counting inside smbd: {why}); with Samba's auditing, every attempt is named":
+        'los inicios de sesión que rechaza Samba se cuentan a su salida a la red (contarlos dentro de smbd: {why}); con la auditoría de Samba, cada intento lleva su nombre',
+    'no Samba on this server':
+        'no hay Samba en este servidor',
+    "Samba's refused logins are counted inside smbd ({lib}): {mode}":
+        'los inicios de sesión que rechaza Samba se cuentan dentro de smbd ({lib}): {mode}',
+    'Samba writes every login attempt and Arx reads it (counting inside smbd: {why})':
+        'Samba escribe cada intento de inicio de sesión y Arx lo lee (contarlos dentro de smbd: {why})',
+    'Samba also writes every login attempt and Arx reads it':
+        'Samba también escribe cada intento de inicio de sesión y Arx lo lee',
+    'not yet':
+        'aún no',
+    'smb.conf: {what}':
+        'smb.conf: {what}',
+    'log and alert: logins with an account are also accepted from that address; it is blocked if the refusals keep adding up within the hour':
+        'registrar y avisar: desde esa dirección también entran cuentas de verdad; se bloquea si los rechazos siguen sumando en la hora',
+    'blocking it now would leave its legitimate users out':
+        'bloquearla ahora dejaría fuera a sus usuarios de verdad',
+    '  samba          refusals counted inside smbd: {mode}':
+        '  samba          rechazos contados dentro de smbd: {mode}',
+    '  samba          refusals counted on the network only: {why}  ·  arx doctor':
+        '  samba          rechazos contados solo en la red: {why}  ·  arx doctor',
+    "Samba refused {n} passwords in one smbd process that can serve a client's connections from several addresses (now {ips}): it is not known which address sent them":
+        'Samba rechazó {n} contraseñas en un proceso smbd que puede atender las conexiones de un cliente desde varias direcciones (ahora {ips}): no se sabe qué dirección las mandó',
+    "Samba's refusals were counted inside smbd, by process: with multichannel, one process serves a client's connections from several addresses":
+        'los rechazos de Samba se contaron dentro de smbd, por proceso: con multicanal, un proceso atiende las conexiones de un cliente desde varias direcciones',
+    'this kernel has no uprobes':
+        'este núcleo no tiene uprobes',
+    'smbd is not running':
+        'smbd no está en marcha',
+    'smbd runs in another mount namespace (a container): Arx attaches only to the smbd of this system':
+        'smbd corre en otro espacio de montajes (un contenedor): Arx solo se engancha al smbd de este sistema',
+    'no Samba library loaded by smbd exports {symbol}':
+        'ninguna biblioteca de Samba que carga smbd exporta {symbol}',
+    'the Samba library smbd loads is not a root file in a system directory ({lib})':
+        'la biblioteca de Samba que carga smbd no es un fichero de root en un directorio del sistema ({lib})',
+    'smbd may run with a shadow stack and this kernel ({kernel}) cannot return from a probe in such a process: Arx puts none there':
+        'smbd puede correr con pila de sombra y este núcleo ({kernel}) no sabe volver de una sonda en un proceso así: Arx no pone ninguna',
+    'this kernel ({kernel}) returns from probes with a system call that a process with a system call filter may not make (tested here): Arx puts none':
+        'este núcleo ({kernel}) vuelve de las sondas con una llamada al sistema que un proceso con filtro de llamadas no puede hacer (probado aquí): Arx no pone ninguna',
+    'the probe could not be attached ({error})':
+        'no se pudo poner la sonda ({error})',
+    'each refusal by the address of its connection':
+        'cada rechazo, por la dirección de su conexión',
+    'by the address of its connection once it matches the sockets of smbd (Samba {version})':
+        'por la dirección de su conexión en cuanto casa con los sockets de smbd (Samba {version})',
+    'by the connection of each smbd process':
+        'por la conexión de cada proceso smbd',
+    'this kernel cannot read the address inside smbd ({error})':
+        'este núcleo no deja leer la dirección dentro de smbd ({error})',
+    'the address read inside smbd did not match its connections {n} times':
+        'la dirección leída dentro de smbd no casó con sus conexiones {n} veces',
+    'log and alert: the refusals came from a Samba process that serves several addresses, so it is not known which one sent them; nothing is blocked':
+        'registrar y avisar: los rechazos vinieron de un proceso de Samba que atiende a varias direcciones, así que no se sabe cuál los mandó; no se bloquea ninguna',
+    'blocking one of them could leave out someone who did nothing':
+        'bloquear una de ellas podría dejar fuera a quien no hizo nada',
+    "someone this server knows logs in from this address: new SSH connections from it are slowed down in the kernel ({d}); its open sessions and other services go on · if it is yours:  arx unblock {ip}":
+        "alguien que este servidor conoce entra desde esta dirección: sus conexiones SSH nuevas se frenan en el núcleo ({d}); sus sesiones abiertas y sus demás servicios siguen · si es tuya:  arx unblock {ip}",
+    "automatic blocks are at their ceiling with stronger evidence: new SSH connections from its network {net} are slowed down in the kernel, with one limit for the whole network ({d})":
+        "los bloqueos automáticos están en su techo con pruebas más fuertes: las conexiones SSH nuevas desde su red {net} se frenan en el núcleo, con un solo límite para toda la red ({d})",
+    "someone this server knows logs in from this address: new SSH connections from it are slowed down by ufw ({d}); its open sessions and other services go on · if it is yours:  arx unblock {ip}":
+        "alguien que este servidor conoce entra desde esta dirección: ufw frena sus conexiones SSH nuevas ({d}); sus sesiones abiertas y sus demás servicios siguen · si es tuya:  arx unblock {ip}",
+    "IP {ip} already has a rule of yours in ufw: left as it is":
+        "la IP {ip} ya tiene una regla tuya en ufw: se deja como está",
+    "this address already has a rule of yours in ufw for SSH: left as it is":
+        "esta dirección ya tiene una regla tuya de ufw para SSH: se deja como está",
 }

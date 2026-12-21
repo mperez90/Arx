@@ -32,6 +32,7 @@ import time
 from arx import config
 from arx.i18n import tr
 from arx.modules import vitals
+from arx.textio import textread
 
 GROUP = 10
 PREFIX = "arxdnse:"        # las respuestas que llegan
@@ -230,7 +231,7 @@ def rule_identity() -> tuple | None:
 # ── lo que dice el host al empezar ───────────────────────────────────────────
 def boot_id() -> str:
     try:
-        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii", newline="\n") as f:
             return f.read(64).strip()
     except OSError:
         return ""
@@ -240,14 +241,14 @@ def network_up(proc: str = "/proc") -> bool:
     """¿Tiene ya el host red fuera de sí mismo (una ruta por una interfaz que no es lo, sin contar las de enlace local
     de IPv6)? Antes de eso nadie pudo resolver un nombre en Internet."""
     try:
-        with open(f"{proc}/net/route", encoding="ascii") as f:
+        with open(f"{proc}/net/route", encoding="ascii", newline="\n") as f:
             next(f, None)
             if any(len(p) > 1 and p[0] != "lo" for p in (ln.split() for ln in f)):
                 return True
     except OSError:
         return True   # sin poder mirarlo, se supone que sí (nada se afirma de antes)
     try:
-        with open(f"{proc}/net/ipv6_route", encoding="ascii") as f:
+        with open(f"{proc}/net/ipv6_route", encoding="ascii", newline="\n") as f:
             for ln in f:
                 p = ln.split()
                 if len(p) < 10 or p[9] == "lo":
@@ -263,7 +264,7 @@ def network_up(proc: str = "/proc") -> bool:
 def uptime(proc: str = "/proc") -> float | None:
     """Segundos desde el arranque del host (el reloj del núcleo: no salta si el de pared se corrige)."""
     try:
-        with open(f"{proc}/uptime", encoding="ascii") as f:
+        with open(f"{proc}/uptime", encoding="ascii", newline="\n") as f:
             return float(f.read(64).split()[0])
     except (OSError, ValueError, IndexError):
         return None
@@ -577,6 +578,11 @@ class Watch:
         if not (force or due):
             return False
         self.saved = now
+        # su directorio no va después de los montajes (ver unit_text): uno que se desmonta con el vigía en marcha (un
+        # montaje de red, en un apagado) se ve aquí, antes de escribir, y lo que queda en su lugar no se toca
+        if config.places_differ() and _away_now():
+            config.disk_rest(True)
+            return False
         try:
             config.write_json(self.path, self.snapshot())
         except (OSError, TypeError, ValueError):
@@ -654,12 +660,48 @@ PENDING_EVERY_S = 5.0   # arrancado con un apagado sin terminar: cada cuánto se
 
 
 def _shutdown_pending() -> bool:
-    """¿El gestor está apagándose (SystemState «stopping»)?"""
-    from arx import sdbus
+    """¿Arranca con un apagado en curso? Lo mismo que decide el gate (selfprotect.shutdown_pending)."""
+    from arx.modules import selfprotect
     try:
-        return sdbus.system_state() == "stopping"
+        return selfprotect.shutdown_pending() is True
     except Exception as _err:  # noqa: BLE001 - sin poder saberlo, como siempre
         vitals.swallowed("dnsearly._shutdown_pending", _err)
+        return False
+
+
+def _shutdown_over(wait) -> bool:
+    """¿Ya no sigue el apagado con el que arrancó? (selfprotect.ShutdownWait)"""
+    try:
+        return wait.over()
+    except Exception as _err:  # noqa: BLE001 - sin poder saberlo, sigue como está
+        vitals.swallowed("dnsearly._shutdown_over", _err)
+        return False
+
+
+GATE_WAIT_S = 300.0   # al arrancar sin los directorios que publica el gate: lo más que se esperan
+
+
+def _own_places() -> list[str]:
+    """Lo que el vigía mira: su directorio de estado (lo único donde escribe) y el de configuración (lo que decide su
+    parada). Con otro sistema de ficheros encima del de configuración, sigue con lo último que leyó de él."""
+    return [str(d) for d in (config.existing_state_dir(), config.existing_config_dir()) if d is not None]
+
+
+def _away_now() -> bool:
+    try:
+        return bool(config.places_away())
+    except Exception as _err:  # noqa: BLE001 - sin poder saberlo, como está
+        vitals.swallowed("dnsearly._away_now", _err)
+        return False
+
+
+def _quietly_places() -> bool:
+    """¿Ya publicó el gate los directorios de este arranque? (los toma: selfprotect.service_places)"""
+    from arx.modules import selfprotect
+    try:
+        return selfprotect.service_places(_own_places())
+    except Exception as _err:  # noqa: BLE001 - sin poder saberlo, aún no
+        vitals.swallowed("dnsearly._quietly_places", _err)
         return False
 
 
@@ -679,8 +721,20 @@ def run_service(cfg: dict | None = None) -> int:
     w = Watch()
     # 0.1.2 · apagado: arrancado con un apagado sin terminar (lo arranca el gate cuando lleva más de 5 min): escucha sin
     # escribir su estado en el disco, que se va a desmontar; si el apagado se cancela, vuelve a guardarlo
+    # (y si sus directorios no son los de este arranque, tampoco: se desmontaron y no han vuelto; los que dejó el gate)
+    # sus directorios son los que publica el gate (arranca después de sus montajes, también de uno de red): hasta que
+    # los publica, nada se escribe en su lugar
+    awaiting = False
+    try:
+        awaiting = not selfprotect.service_places(_own_places())
+        config.enforce_rest()            # con el disco en reposo, nada escribe en sus directorios por ningún camino
+    except Exception as _err:  # noqa: BLE001 - sin poder saberlo, los de ahora
+        vitals.swallowed("dnsearly.run_service.places", _err)
+    since = time.monotonic()
     pending = _shutdown_pending()
-    if pending:
+    pending_wait = selfprotect.ShutdownWait()
+    resting = pending or awaiting or bool(config.places_away())
+    if resting:
         config.disk_rest(True)
     last_pending = time.monotonic()
     # la vuelta del hilo principal y lo que hace el hilo que decide la parada (anotar una parada negada, la salida), de
@@ -703,6 +757,8 @@ def run_service(cfg: dict | None = None) -> int:
         try:
             w._drain_answers()
             w.close()
+            if config.places_away():     # en un apagado, su directorio pudo desmontarse ya: nada en su lugar
+                config.disk_rest(True)
             w.persist(force=True)
         except Exception as _err:  # noqa: BLE001 - salir no depende de poder guardar
             vitals.swallowed("dnsearly.run_service.leaving", _err)
@@ -724,11 +780,39 @@ def run_service(cfg: dict | None = None) -> int:
             with stepping:
                 w.step()
             policy.poll()   # R7b: un SIGTERM apuntado sin el hilo que decide (o el hilo, vivo otra vez)
-            if pending and time.monotonic() - last_pending >= PENDING_EVERY_S:
+            if not resting and time.monotonic() - last_pending >= PENDING_EVERY_S:
                 last_pending = time.monotonic()
-                if not _shutdown_pending():
+                if _away_now():                  # un directorio desmontado con el vigía en marcha: el disco, en reposo
+                    resting = True
+                    config.disk_rest(True)
+            if resting and time.monotonic() - last_pending >= PENDING_EVERY_S:
+                last_pending = time.monotonic()
+                if pending and _shutdown_over(pending_wait):
                     pending = False
+                if awaiting and not pending:
+                    if _quietly_places():
+                        awaiting = False
+                        if config.places_differ():
+                            # su espacio de montajes se fijó al arrancar, antes de un montaje: uno nuevo, para verlo
+                            print(tr("DNS watch: the mount of its directory arrived after it started; starting again "
+                                     "to see it"), flush=True)
+                            return 0
+                    elif time.monotonic() - since >= GATE_WAIT_S:
+                        awaiting = False         # sin gate que los publique: los de ahora
+                if not pending and not awaiting:   # con los directorios de este arranque (config.places_away)
                     config.disk_rest(False)
+                    resting = config.disk_resting()
+                    if resting and config.places_stale():
+                        # arrancó con su directorio desmontado: su espacio de montajes no ve el montaje que volvió
+                        print(tr("DNS watch: the mount of its directory arrived after it started; starting again "
+                                 "to see it"), flush=True)
+                        return 0
+                    if resting and (config.rest_held() or 0) >= selfprotect.REMOUNT_WAIT_S and \
+                            [p for p in config.places_away() if p not in config.places_held()]:
+                        # su espacio de montajes se fijó al arrancar: uno nuevo, para ver el montaje cuando vuelva
+                        print(tr("DNS watch: its directory is not mounted yet; starting again to see it when it is "
+                                 "back"), flush=True)
+                        return 0
             if time.monotonic() - last_dog >= WATCHDOG_EVERY_S:
                 last_dog = time.monotonic()
                 gate._sd_notify("WATCHDOG=1")
@@ -941,6 +1025,10 @@ After=local-fs.target arx-firewall.service
 Before=network-pre.target cloud-init-local.service arx.service shutdown.target
 Wants=network-pre.target
 Conflicts=shutdown.target
+# Not ordered after the mounts of its state directory: one that waits for the network (a network mount) would make a
+# cycle with network-pre.target. Its directories are the ones the gate publishes once it starts (after those mounts):
+# until then it listens and keeps what it would write in memory; if the gate's are not the ones it sees (a mount that
+# arrived after it started), it starts again to see them.
 StartLimitIntervalSec=300
 StartLimitBurst=30
 
@@ -993,7 +1081,7 @@ def install_unit(exec_start: str, start: bool = True) -> bool:
         return False
     text = unit_text(exec_start)
     try:
-        current = Path(UNIT_PATH).read_text()
+        current = textread(Path(UNIT_PATH))
     except OSError:
         current = None
     try:

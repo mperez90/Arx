@@ -25,6 +25,7 @@ import stat
 from arx import config
 from arx.i18n import tr
 from arx.modules import statsig
+from arx.textio import textlines
 
 ROOTS_MAX = 16
 DIRS_MAX = 20000          # directorios por raíz que se siguen; más (un sitio enorme) se dice y se recorta
@@ -94,7 +95,7 @@ def config_signature(path: str, data: bytes, root: str | None = None) -> bool:
             if rel is None or full.startswith(("/tmp/", "/var/tmp/", "/dev/shm/")) or UPLOAD_DIRS.match(rel or ""):
                 return True
     context = None
-    for line in text.splitlines():
+    for line in textlines(text):
         fm = _FILESMATCH.search(line)
         if fm:
             context = fm.group(1)
@@ -141,7 +142,7 @@ _SYSTEM_PREFIXES = ("/proc", "/sys", "/dev", "/etc", "/boot", "/bin", "/sbin", "
 
 def _read(path: str, limit: int = 1 << 20) -> str:
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
             return f.read(limit)
     except OSError:
         return ""

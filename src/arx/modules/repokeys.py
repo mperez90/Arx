@@ -45,7 +45,7 @@ def _pgp():
 
 def retired(path: str = RETIRED) -> set[str]:
     try:
-        with open(path, encoding="ascii") as f:
+        with open(path, encoding="ascii", newline="\n") as f:
             return {ln.split("#", 1)[0].strip().upper() for ln in f if ln.split("#", 1)[0].strip()}
     except (OSError, UnicodeDecodeError):
         return set()
@@ -219,7 +219,7 @@ def _same(a: str, b: str) -> bool:
 def _remote_gpgkey(repofile: str) -> bool:
     """El arx.repo de Pages de antes de 0.1.2 tomaba la llave de la red (gpgkey=https://…, S-H6)."""
     try:
-        with open(repofile, encoding="utf-8", errors="replace") as f:
+        with open(repofile, encoding="utf-8", errors="replace", newline="\n") as f:
             return any(ln.strip().lower().startswith(("gpgkey=http://", "gpgkey=https://")) for ln in f)
     except OSError:
         return False

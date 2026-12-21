@@ -54,7 +54,7 @@ def _readings() -> tuple[float, float, str]:
         boot = time.monotonic()
     wall = time.time()
     try:
-        with open("/proc/sys/kernel/random/boot_id", encoding="ascii") as f:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii", newline="\n") as f:
             boot_id = f.read().strip()
     except OSError:
         boot_id = ""
@@ -217,7 +217,13 @@ def _adjtimex() -> bool | None:
 
 
 def _timedatectl() -> bool | None:
+    """NTPSynchronized de timedated. Solo con sysinit.target en marcha (o sin poder saberlo, fuera de root): si
+    timedated no está en marcha, timedatectl lo arranca por D-Bus, y tras un apagado cancelado tarde eso volvería a
+    arrancar sysinit.target y local-fs.target."""
     import subprocess
+    from arx import sdbus
+    if sdbus.sysinit_active() is False:
+        return None
     try:
         r = runcmd.run(["timedatectl", "show", "-p", "NTPSynchronized", "--value"], capture_output=True,
                            text=True, timeout=5)

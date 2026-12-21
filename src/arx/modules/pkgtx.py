@@ -44,6 +44,7 @@ import re
 import time
 
 from arx.modules import integrity, pkgdb, procring, provenance, sensors, statsig
+from arx.textio import textlines
 
 DPKG_LOGS = ("/var/log/dpkg.log.1", "/var/log/dpkg.log")
 # W9: en un host rpm, el registro de dnf (dnf4: EL9/EL10, Amazon Linux 2023). Cada ejecución de dnf empieza con
@@ -171,7 +172,7 @@ def _tail_lines(path: str) -> list[str]:
         return []
     if start:
         data = data[data.find(b"\n") + 1:]  # la primera línea del final puede venir cortada
-    return data.decode("utf-8", "replace").splitlines()
+    return textlines(data.decode("utf-8", "replace"))
 
 
 def _parse(lines: list[str]) -> dict[str, list[dict]]:
@@ -287,6 +288,14 @@ def windows() -> dict[str, list[dict]]:
             found.setdefault(name, []).extend(ws)
         _windows_cache.update(sig=sig, windows=found)
     return _windows_cache["windows"]
+
+
+def open_now(now: float | None = None) -> bool:
+    """¿Hay en dpkg.log (o en el de dnf) una acción de paquete empezada hace menos de DEFER_MAX_S que aún no ha
+    cerrado? (H6, campo rc3: lo que lee dpkg a medias no se juzga)"""
+    now = time.time() if now is None else now
+    return any(w.get("t1") is None and "pid" not in w and 0 <= now - float(w.get("t0") or 0) < DEFER_MAX_S
+               for ws in windows().values() for w in ws)
 
 
 def transaction(name: str, ts: float, pids=None) -> dict | None:

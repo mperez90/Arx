@@ -29,6 +29,7 @@ from __future__ import annotations
 import os
 import re
 import stat
+from arx.textio import textlines
 
 # Lo que se protegería por ser el servicio que mantiene el servidor accesible o a Arx con vista. OpenSSH ≥ 9.8 parte
 # sshd en `sshd-session` (la sesión) y, desde la 10.0, `sshd-auth` (la autenticación): los tres son sshd.
@@ -94,8 +95,8 @@ def _fuse_devs() -> frozenset:
         return _fuse_cache["v"]
     devs = set()
     try:
-        with open(f"{PROC}/self/mountinfo", encoding="utf-8", errors="replace") as f:
-            for line in f.read(1 << 20).splitlines():
+        with open(f"{PROC}/self/mountinfo", encoding="utf-8", errors="replace", newline="\n") as f:
+            for line in textlines(f.read(1 << 20)):
                 fields = line.split()
                 try:
                     sep = fields.index("-")
@@ -149,9 +150,9 @@ def started_at(pid) -> float | None:
     if not isinstance(pid, int) or isinstance(pid, bool) or pid <= 0:
         return None
     try:
-        with open(f"{PROC}/stat", encoding="ascii", errors="replace") as f:
+        with open(f"{PROC}/stat", encoding="ascii", errors="replace", newline="\n") as f:
             btime = next(int(line.split()[1]) for line in f if line.startswith("btime "))
-        with open(f"{PROC}/{pid}/stat", encoding="ascii", errors="replace") as f:
+        with open(f"{PROC}/{pid}/stat", encoding="ascii", errors="replace", newline="\n") as f:
             ticks = int(f.read().rsplit(")", 1)[1].split()[19])
         hz = os.sysconf("SC_CLK_TCK") if hasattr(os, "sysconf") else 100
     except (OSError, StopIteration, ValueError, IndexError):
@@ -230,8 +231,8 @@ def _own_unit(pid, base: str) -> bool:
 def _status(pid: int) -> dict | None:
     """Uid (real, efectivo…), PPid y TracerPid de /proc/<pid>/status."""
     try:
-        with open(f"{PROC}/{pid}/status", encoding="ascii", errors="replace") as f:
-            lines = f.read(16384).splitlines()
+        with open(f"{PROC}/{pid}/status", encoding="ascii", errors="replace", newline="\n") as f:
+            lines = textlines(f.read(16384))
     except OSError:
         return None
     out: dict = {}
@@ -292,8 +293,8 @@ def _maps_check(pid: int, started: float | None, strict: bool) -> tuple[bool, se
     o un agente de ld.so.preload en un directorio escribible por su grupo, y con ellos todas las sesiones del admin. Se
     aceptan y se avisa; solo se rechaza lo que pudo poner un usuario sin privilegios y lo que viene de un memfd."""
     try:
-        with open(f"{PROC}/{pid}/maps", encoding="utf-8", errors="replace") as f:
-            lines = f.read(1 << 20).splitlines()
+        with open(f"{PROC}/{pid}/maps", encoding="utf-8", errors="replace", newline="\n") as f:
+            lines = textlines(f.read(1 << 20))
     except OSError:
         return False, set()
     notes: set[str] = set()

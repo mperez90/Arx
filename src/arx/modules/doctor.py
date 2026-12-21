@@ -27,6 +27,7 @@ from pathlib import Path
 
 from arx import __version__, config, redact, runcmd
 from arx.i18n import tr
+from arx.textio import textlines, textread
 
 OK, WARN, FAIL = "ok", "warn", "fail"
 SYMBOL = {OK: "✓", WARN: "⚠", FAIL: "✗"}
@@ -60,7 +61,7 @@ def _now() -> datetime:
 
 def _uptime_s() -> float | None:
     try:
-        return float(Path("/proc/uptime").read_text().split()[0])
+        return float(textread(Path("/proc/uptime")).split()[0])
     except (OSError, ValueError, IndexError):
         return None
 
@@ -111,7 +112,7 @@ def _show(unit: str, *props: str) -> dict | None:
     out = _run(argv)
     if out is None or out[0] != 0:
         return None
-    return {k: v for k, _, v in (line.partition("=") for line in out[1].splitlines())}
+    return {k: v for k, _, v in (line.partition("=") for line in textlines(out[1]))}
 
 
 def _systemd() -> bool:
@@ -369,7 +370,7 @@ def check_auditd(c: dict) -> dict:
 
 def _audit_lag(log: str) -> int | None:
     try:
-        saved = json.loads((config.state_dir() / "audit-tail.json").read_text())
+        saved = json.loads(textread((config.state_dir() / "audit-tail.json")))
         size = os.stat(log)
         if (int(saved["dev"]), int(saved["ino"])) != (size.st_dev, size.st_ino):
             return None  # rotado: lo lee el lector en su siguiente vuelta
@@ -457,8 +458,11 @@ def check_self(c: dict) -> dict:
         return _check("self", WARN, tr("Arx's units are not sealed yet: seal them and Arx checks on every sweep that it was not changed"),
                       "sudo arx service install")
     parts = [tr("units sealed and intact")]
-    parts.append(tr("files match their package") if service._runs_from_package()
-                 else tr("file check skipped: this is not the packaged copy"))
+    if any(f.get("kind") == "self_unsigned_build" for f in findings) and service.host_pkg_kind() == "rpm":
+        parts.append(tr("files compared with the rpm header Arx sealed when it first ran this build"))
+    else:
+        parts.append(tr("files match their package") if service._runs_from_package()
+                     else tr("file check skipped: this is not the packaged copy"))
     if _systemd() and os.path.exists(REVIVE_TIMER):
         out = _run(["systemctl", "is-active", "arx-revive.timer"])
         if out is None or out[1].strip() != "active":
@@ -816,6 +820,15 @@ def check_host(c: dict) -> dict:
     parts.append(tr("paths opened with openat2") if o2["mode"] == "openat2"
                  else tr("paths opened by walking them (no openat2: {why})", why=o2["reason"] or "?"))
     for path in runcmd.untrusted_env_files():   # el proxy o el idioma de un fichero que no es solo de root: fuera
+        target = runcmd.root_link(path)
+        if target:   # R4 (rev-sudopath4): un enlace de root (un /etc hecho de enlaces, NixOS): a salvo, pero se dice
+            parts.append(tr("{file} is a link (to {target}): Arx does not follow links to take the proxy or the "
+                            "language, so it uses neither; that whole path is root's, so on a system whose /etc is "
+                            "made of links (NixOS) this is expected", file=path, target=target))
+            statuses.append(WARN)
+            fixes.append(tr("nothing to do if your /etc is made of links (NixOS); otherwise, make {file} a regular file "
+                            "of root", file=path))
+            continue
         parts.append(tr("{file} is not only root's: Arx does not take the proxy nor the language from it", file=path))
         statuses.append(WARN)
         fixes.append(tr("sudo chown root:root {file} && sudo chmod go-w {file}", file=path))
@@ -824,7 +837,7 @@ def check_host(c: dict) -> dict:
     if mine:      # B1 (rev-sudopath3): con pip, el intérprete o el paquete de Arx que puede escribir otro
         parts.append(tr("others than root can write Arx's interpreter or package ({who}): they would be root through "
                         "Arx's service and arx remote", who="; ".join(mine[:3])))
-        statuses.append(WARN)
+        statuses.append(FAIL)   # R3 (rev-sudopath4): quien pueda escribir ahí es root
         fixes.append(tr("leave Arx's interpreter and package (and the folders above them) to root only: chown root, "
                         "chmod go-w"))
     writers = runcmd.usr_local_writers()
@@ -873,7 +886,7 @@ def _avc_denials(ctx: str) -> int | None:
     except OSError:
         return None
     needle = f"scontext={ctx} ".encode()
-    return sum(1 for line in data.splitlines() if line.startswith(b"type=AVC ") and b" denied " in line
+    return sum(1 for line in textlines(data) if line.startswith(b"type=AVC ") and b" denied " in line
                and needle in line + b" ")
 
 
@@ -978,7 +991,8 @@ def check_packages(c: dict) -> dict:
     bad = pkgseal.findings()
     detail = tr("{s} package(s) verified against the distribution's signature · {t} sealed, still to verify · "
                 "{l} not from a signed repository · {k} pinned repository key(s)", s=levels.get("signed", 0),
-                t=levels.get("tofu", 0) + levels.get("pending", 0), l=levels.get("local", 0),
+                t=levels.get("tofu", 0) + levels.get("pending", 0),
+                l=levels.get("local", 0) + levels.get("self_unsigned", 0),
                 k=len(st.get("anchors") or {}))
     if levels.get("tofu") and not pkgseal.snapshot_enabled():
         detail += " · " + tr("versions no signed index keeps any more stay sealed on first use; to check them against "
@@ -1170,13 +1184,40 @@ def check_dns_boot(c: dict) -> dict:
     return _check("dns_boot", OK, " · ".join(parts))
 
 
+def check_samba(c: dict) -> dict:
+    """S4 (cuarta revisión de detección): con Samba, ¿se cuentan sus rechazos dentro de smbd (smbprobe), y cómo? Si no,
+    la auditoría de Samba es lo que los nombra todos, se vean o no en la red. T7: el porqué, traducido."""
+    from arx.modules import smbprobe, smbwatch
+    if not smbwatch.served():
+        return _check("samba", OK, tr("no Samba on this server"))
+    st = smbprobe.status()
+    text = smbwatch._read(smbwatch.SMB_CONF) or ""
+    want = smbwatch.needs(text)
+    if st.get("active"):
+        parts = [tr("Samba's refused logins are counted inside smbd ({lib}): {mode}",
+                    lib=os.path.basename(str(st.get("lib"))), mode=smbprobe.mode_text(st))]
+        if "audit" not in want:
+            parts.append(tr("Samba also writes every login attempt and Arx reads it"))
+        if want:
+            return _check("samba", WARN, " · ".join(parts + [tr("smb.conf: {what}", what=", ".join(want))]),
+                          "sudo arx proposals apply smb-auth-audit")
+        return _check("samba", OK, " · ".join(parts))
+    if not want:
+        return _check("samba", OK, tr("Samba writes every login attempt and Arx reads it (counting inside smbd: {why})",
+                                      why=smbprobe.why_text(st)))
+    return _check("samba", WARN, tr("Samba's refused logins are counted on their way out to the network (counting "
+                                    "inside smbd: {why}); with Samba's auditing, every attempt is named",
+                                    why=smbprobe.why_text(st)),
+                  "sudo arx proposals apply smb-auth-audit")
+
+
 CHECKS = (("version", check_version), ("service", check_service), ("exec_watch", check_exec_watch),
           ("file_watch", check_file_watch), ("vitals", check_vitals), ("auditd", check_auditd), ("maintenance", check_maintenance),
           ("baseline", check_baseline), ("self", check_self), ("model", check_model), ("alerts", check_alerts),
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
-          ("tpm", check_tpm), ("kshield", check_kshield), ("dns_boot", check_dns_boot))
+          ("tpm", check_tpm), ("kshield", check_kshield), ("dns_boot", check_dns_boot), ("samba", check_samba))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

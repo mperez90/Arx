@@ -99,7 +99,7 @@ def _unit_texts(roots=UNIT_DIRS, limit: int = 4096):
                 if n > limit:
                     return
                 try:
-                    with open(f, encoding="utf-8", errors="replace") as fh:
+                    with open(f, encoding="utf-8", errors="replace", newline="\n") as fh:
                         yield fh.read(65536)
                 except OSError:
                     continue
