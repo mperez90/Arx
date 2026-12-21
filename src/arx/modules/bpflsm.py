@@ -951,7 +951,7 @@ NSEC_PER_TICK = 10_000_000  # /proc da el comienzo en ticks de USER_HZ = 100
 HELPER_CURRENT_TASK, HELPER_PROBE_READ_KERNEL = 35, 113
 BPF_FS_MAGIC = 0xCAFE4A11
 FMODE_WRITE_BIT = 0x2
-MAX_WHO, MAX_SEC_FILES, MAX_PINS, MAX_IDS = 8, MAX_SECRETS, 32, 16
+MAX_WHO, MAX_SEC_FILES, MAX_PINS, MAX_IDS = 8, MAX_SECRETS, 32, 32
 
 
 def sec_offsets(btf: BTF) -> dict | None:
@@ -1691,19 +1691,23 @@ def anchor_value(at: float, digest: bytes) -> bytes:
     return struct.pack("<d", float(at)) + bytes(digest or b"")[:32].ljust(32, b"\0")
 
 
-def anchor_entries(root: str | None = None) -> list[dict]:
+def anchor_entries(root: str | None = None) -> list[dict] | None:
     """Las anclas de todos los conjuntos fijados (leer lo deja el núcleo a todos): [{"set", "kind", "aux", "id", "at",
-    "digest"}]. Un conjunto sin el mapa (de antes) no aporta ninguna."""
+    "digest"}]. Un conjunto sin el mapa (de antes) no aporta ninguna; None si uno que lo tiene no se puede leer (quien
+    lo usa falla cerrado)."""
+    import errno as _errno
     out = []
     for path in secret_sets(root):
         try:
             fd = obj_get(os.path.join(path, "anchors"), BPF_F_RDONLY)
-        except OSError:
-            continue
+        except OSError as e:
+            if e.errno == _errno.ENOENT:
+                continue
+            return None
         try:
             items = map_items(fd, 16, 40, SEC_MAP_SPECS["anchors"][2])
         except OSError:
-            continue
+            return None
         finally:
             os.close(fd)
         for k, v in items.items():
@@ -2270,7 +2274,7 @@ class SecretGuard:
     def prune_ids(self, keep=()) -> int:
         """Revisión de gatepin (G2): fuera de «ids» todo lo que no es del conjunto ni está en `keep` (lo del backend
         de ahora): los de backends anteriores, de este gate o de otro, no se acumulan hasta llenarlo. Cuántos quitó."""
-        own = {int(v) for k, v in self.ids.items() if k in SEC_MAPS}
+        own = {int(v) for k, v in self.ids.items() if k in SEC_MAPS + SEC_OPTIONAL}
         want = own | {int(x) for x in keep}
         gone = 0
         for k in list(map_items(self.fds["ids"], 4, 4, MAX_IDS)):
@@ -2278,7 +2282,7 @@ class SecretGuard:
             if mid not in want:
                 map_delete(self.fds["ids"], k)
                 gone += 1
-        for name in [n for n, v in self.ids.items() if n not in SEC_MAPS and int(v) not in want]:
+        for name in [n for n, v in self.ids.items() if n not in SEC_MAPS + SEC_OPTIONAL and int(v) not in want]:
             self.ids.pop(name, None)
         return gone
 
@@ -2327,6 +2331,16 @@ class SecretGuard:
                     map_delete(fd, k)
         map_update(fd, anchor_key(kind, aux, aid), anchor_value(at, digest))
         return True
+
+    def anchors(self) -> dict:
+        """Las de este conjunto: {(tipo, aux, id): (at, digest)}."""
+        fd = self.fds.get("anchors")
+        if fd is None:
+            return {}
+        out = {}
+        for k, v in map_items(fd, 16, 40, SEC_MAP_SPECS["anchors"][2]).items():
+            out[struct.unpack("<IIQ", k)] = (struct.unpack_from("<d", v)[0], bytes(v[8:40]))
+        return out
 
     def episode_drop(self, eid: int) -> None:
         fd = self.fds.get("episode")

@@ -276,6 +276,37 @@ class TheGateLeavesAHandoffWhenRemovedWithAPermit(_Gate):
             self.assertTrue(self.k._removed_with_permit())
 
 
+class TheAnchorsMap(unittest.TestCase):
+    """El mapa de anclas del conjunto: lo que se lee de todos, lo que no se puede leer y su id en «ids»."""
+
+    def setUp(self):
+        self.fs = Bpffs(self)
+        self.fs.MAPS = Bpffs.MAPS + ("ids",)
+
+    def test_what_every_set_holds_is_read_and_an_unreadable_one_fails_closed(self):
+        g = self.fs.make("/sys/fs/bpf/arx-sec-1")
+        g.anchor_put(bpflsm.ANCHOR_PURGE_HANDOFF, 2, 9, 1.5, b"d" * 32)
+        g.anchor_put(bpflsm.ANCHOR_PURGE_HANDOFF, 2, 10, 2.5, b"e" * 32, only=True)
+        self.assertEqual(list(g.anchors()), [(bpflsm.ANCHOR_PURGE_HANDOFF, 2, 10)])
+        self.assertEqual([(e["kind"], e["aux"], e["id"], e["digest"]) for e in bpflsm.anchor_entries()],
+                         [(bpflsm.ANCHOR_PURGE_HANDOFF, 2, 10, b"e" * 32)])
+        self.fs.sets["/sys/fs/bpf/arx-sec-2"] = {}                          # un conjunto de antes, sin el mapa
+        self.assertEqual(len(bpflsm.anchor_entries()), 1)
+        with mock.patch.object(bpflsm, "map_items", mock.Mock(side_effect=OSError(errno.EPERM, "denied"))):
+            self.assertIsNone(bpflsm.anchor_entries())
+            self.assertTrue(selfprotect._holds_handoff("/sys/fs/bpf/arx-sec-1"))   # sin leerlo, no se descarta
+
+    def test_pruning_ids_keeps_the_optional_maps_of_the_set(self):
+        g = self.fs.make("/sys/fs/bpf/arx-sec-1")
+        g.ids = {"who": 1, "files": 2, "episode": 7, "anchors": 8, "l_old": 30}
+        for mid in (1, 2, 7, 8, 30):
+            self.fs.sets["/sys/fs/bpf/arx-sec-1"]["ids"][struct.pack("<I", mid)] = struct.pack("<I", 1)
+        self.assertEqual(g.prune_ids(), 1)
+        self.assertEqual(sorted(struct.unpack("<I", k)[0] for k in self.fs.sets["/sys/fs/bpf/arx-sec-1"]["ids"]),
+                         [1, 2, 7, 8])
+        self.assertEqual(sorted(g.ids), ["anchors", "episode", "files", "who"])
+
+
 class TheNextGateOfThisBoot(_WithTPM, _Gate):
     """Sin estado, en el mismo arranque: el traspaso decide antes que el contador."""
 

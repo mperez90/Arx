@@ -379,6 +379,8 @@ def _purge_handoff(nv: int) -> tuple[bool, bool]:
         return False, True
     if not sets:
         return False, False
+    if entries is None:
+        return False, True
     seen = {(e["aux"], e["id"], e["digest"]) for e in entries if e["kind"] == bpflsm.ANCHOR_PURGE_SEEN}
     want, soft = _purge_digest("remove", _boot_id(), nv), _soft_count()
     for e in entries:
@@ -395,7 +397,9 @@ def _holds_handoff(path: str) -> bool:
     try:
         entries = bpflsm.anchor_entries()
     except Exception:  # noqa: BLE001
-        return False
+        entries = None
+    if entries is None:
+        return True                       # sin poder leerlo, se queda (vacante no guarda nada; se va al reiniciar)
     seen = {(e["aux"], e["id"], e["digest"]) for e in entries if e["kind"] == bpflsm.ANCHOR_PURGE_SEEN}
     return any(e["set"] == path and e["kind"] == bpflsm.ANCHOR_PURGE_HANDOFF and e["aux"] == _soft_count()
                and (e["aux"], e["id"], e["digest"]) not in seen for e in entries)
