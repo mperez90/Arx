@@ -1174,6 +1174,7 @@ def mkdir_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, file
 # (protect.tpm_strict, que pone el administrador). Opcional: si el núcleo no lo admite, el TPM queda como estaba.
 DEV_MARK = 252             # 253 es SECRET_MARK (pista cuentas)
 DEV_STRICT = 1 << 8
+EXEW_MARK = 248            # 248 = abrir para escribir un ejecutable de la lista del TPM (rev-gatepin13, N2)
 
 
 def _exe_in(off: dict, task_reg: int, exes_fd: int, fail: str) -> list:
@@ -1258,6 +1259,37 @@ def devfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, de
                    target_is_task=False),
     ]
     return assemble(parts)
+
+
+def exewrite_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, exes_fd: int) -> bytes:
+    """rev-gatepin13 (N2): file_open PARA ESCRIBIR un ejecutable de la lista del TPM (`exes`: su inodo y el dispositivo
+    de su superbloque), también por el enlace mágico de /proc (el systemd-executor de antes que PID 1 retiene tras una
+    actualización): nadie, tampoco PID 1. Lo que la lista permite se permite por inodo: escribir encima cambiaría lo que
+    pasó sin cambiar el inodo. dpkg y rpm no escriben encima: crean el nuevo y lo renombran sobre la ruta. Lo negado se
+    anota en `tries` (EXEW_MARK, destino = el inodo); pasa con la ventana de tu palabra."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(1, 6, 0),                       # file
+        ldx_w(2, 1, off["f_mode"]),
+        and_imm(2, FMODE_WRITE),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(2, 1, off["f_inode"]),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(8, 2, off["i_ino"]),
+        stx_dw(10, 8, -104),
+        ldx_dw(3, 2, off["i_sb"]),
+        ("jeq_imm", 3, 0, "allow"),
+        ldx_w(4, 3, off["s_dev"]),
+        stx_w(10, 4, -96),
+        st_w(10, -92, 0),
+        ld_map_fd(1, exes_fd),
+        mov_reg(2, 10), add_imm(2, -104),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        st_w(10, -8, 0),                       # sin rol: ni los hijos de Arx
+        mov_imm(7, EXEW_MARK),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=False, sigterm_ok=False, target_is_task=False),
+    ])
 
 
 def sec_pin_program(off: dict, m: dict) -> bytes:
@@ -1519,6 +1551,16 @@ class SelfGuard:
                     self.tpm_guarded = True
                 except BpfError:
                     self.tpm_guarded = False
+            self.exes_write_guarded = False
+            if self.tpm_guarded and self.exes_fd is not None and self.off.get("s_dev") is not None:
+                try:   # N2: opcional (sin él, lo que cambie en el sitio sale de la lista en la vuelta siguiente)
+                    fd, _log = prog_load(exewrite_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
+                                                          self.exes_fd), self.off["open"], b"arx_self_tpmw")
+                    self.fds.append(fd)
+                    self.fds.append(attach(fd))
+                    self.exes_write_guarded = True
+                except BpfError:
+                    self.exes_write_guarded = False
             self.mkdir_guarded = False
             if self.off.get("mkdir") is not None:
                 try:   # L3-6: si este núcleo no lo admite, sigue lo demás (y el repaso de 2 s del gate)

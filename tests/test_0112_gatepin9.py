@@ -563,6 +563,20 @@ class TheTpmListFollowsAnUpdate(unittest.TestCase):
         self.assertEqual(dict(k.sg.tpm_exes), {})
         self.assertEqual(self.tpm_events(k), [("changed", "systemd-executor")])
 
+    def test_a_change_in_place_is_said_also_without_a_verdict(self):
+        """rev-gatepin13 (N1): el contenido cambiado en el sitio mientras dpkg no contesta (veredicto None): fuera y aviso
+        igual (el sha de cuando pasó contra el de ahora no depende de dpkg)."""
+        w, k = self.world(), self.keeper()
+        k._tpm_recompute()
+        w.verdicts.pop(100)
+        w.content[100] = "a-cambiado"
+        k._tpm_recompute()
+        self.assertEqual(dict(k.sg.tpm_exes), {})
+        self.assertEqual(self.tpm_events(k), [("changed", "systemd-executor")])
+        w.verdicts[100] = False
+        k._tpm_recompute()
+        self.assertEqual(self.tpm_events(k), [("changed", "systemd-executor")], "una vez")
+
     def test_what_stops_passing_without_changing_goes_without_an_alarm(self):
         w, k = self.world(), self.keeper()
         k._tpm_recompute()
@@ -1063,6 +1077,37 @@ class AWriteInPlaceIsSeenAtOnce(unittest.TestCase):
                 f.write(b"dos")
             self.assertEqual(os.stat(exe).st_ino, ino)
             self.assertNotEqual(tpmusers.exe_stats(), before)
+
+
+class NobodyWritesOverATpmUser(unittest.TestCase):
+    """rev-gatepin13 (N2): el LSM niega abrir PARA ESCRIBIR un inodo de la lista del TPM (lo que pasa y lo que PID 1
+    conserva), también por el enlace mágico de /proc: lo permitido por inodo no cambia sin cambiar de inodo."""
+    OFF = {"f_mode": 8, "f_inode": 16, "i_ino": 24, "i_sb": 32, "s_dev": 40}
+
+    @staticmethod
+    def insns(code):
+        return [code[i:i + 8] for i in range(0, len(code), 8)]
+
+    def test_the_program_looks_at_write_opens_of_the_list(self):
+        import struct
+        code = bpflsm.exewrite_program(self.OFF, 3, 4, 5, 7)
+        ins = self.insns(code)
+        # and r2, FMODE_WRITE (op 0x57: ALU64 and con inmediato)
+        self.assertTrue(any(i[0] == 0x57 and i[1] & 0x0F == 2 and struct.unpack("<i", i[4:])[0] == bpflsm.FMODE_WRITE
+                            for i in ins))
+        # ld_imm64 del mapa `exes` (src = BPF_PSEUDO_MAP_FD, imm = su descriptor)
+        self.assertTrue(any(i[0] == 0x18 and i[1] >> 4 == 1 and struct.unpack("<i", i[4:])[0] == 7 for i in ins))
+        # r7 = EXEW_MARK (mov64 con inmediato)
+        self.assertTrue(any(i[0] == 0xB7 and i[1] & 0x0F == 7 and struct.unpack("<i", i[4:])[0] == bpflsm.EXEW_MARK
+                            for i in ins))
+        # ni «el propio proceso» (jeq r9, r8): el destino es un inodo
+        self.assertFalse(any(i[0] == 0x1D and i[1] == (8 << 4 | 9) for i in ins))
+
+    def test_the_kernel_saying_it_is_a_finding(self):
+        got = selfprotect.findings([{"action": "self_denied", "sig": bpflsm.EXEW_MARK, "comm": "cp", "sender": 7,
+                                     "uid": 0, "n": 1, "exe": "/usr/bin/cp"}])
+        self.assertEqual(got[0]["sev"], "crit")
+        self.assertIn("TPM", got[0]["detail"])
 
 
 class ThePostInvokeNeverStopsDpkg(unittest.TestCase):

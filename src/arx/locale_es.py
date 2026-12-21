@@ -10564,12 +10564,17 @@ ES = {
     "kernel no longer lets it open the TPM":
         "el {name} de antes que PID 1 sigue usando tras una actualización ya no es lo que pasó (cambió su contenido); el "
         "núcleo ya no le deja abrir el TPM",
-    "PID 1 still uses the previous {name} {m} min after it was updated (systemd was not re-executed); the kernel no "
-    "longer lets that one open the TPM":
-        "PID 1 sigue usando el {name} de antes {m} min después de actualizarse (systemd no se re-ejecutó); el núcleo ya no "
-        "le deja abrir el TPM a ese",
+    "PID 1 still uses the previous {name} {m} min after it was updated (systemd was not re-executed, or something left "
+    "PID 1 a descriptor of the previous one); the kernel no longer lets that one open the TPM":
+        "PID 1 sigue usando el {name} de antes {m} min después de actualizarse (systemd no se re-ejecutó, o algo le dejó a "
+        "PID 1 un descriptor del de antes); el núcleo ya no le deja abrir el TPM a ese",
     "a TPM user is what its signed package installed, unchanged; if you updated systemd, «systemctl daemon-reexec» "
     "puts the new one in use":
         "un usuario del TPM es lo que instaló su paquete firmado, sin tocar; si actualizaste systemd, «systemctl "
         "daemon-reexec» pone en uso el nuevo",
+    "write over a program that may use the TPM":
+        "escribir encima de un programa que puede usar el TPM",
+    "a TPM user is what its signed package installed, unchanged: the package manager replaces it, nobody writes over it":
+        "un usuario del TPM es lo que instaló su paquete firmado, sin tocar: el gestor de paquetes lo sustituye, nadie "
+        "escribe encima",
 }

@@ -3067,6 +3067,7 @@ class Keeper:
             st = {}
         return {**st, "guarded": bool(self.sg is not None and getattr(self.sg, "tpm_guarded", False)),
                 "strict": bool(self.sg is not None and getattr(self.sg, "tpm_strict", False)),
+                "write_guarded": bool(self.sg is not None and getattr(self.sg, "exes_write_guarded", False)),
                 "exes": sorted(set((getattr(self.sg, "tpm_exes", None) or {}).values())) if self.sg is not None
                 else [], "checked": getattr(self, "_tpm_checked", None)}
 
@@ -3150,7 +3151,6 @@ class Keeper:
         from arx.modules import tpmusers
         before = getattr(self, "_tpm_passed", None) or {}
         at_path = {tuple(v) for v in (report.get("inodes") or {}).values()}
-        unknown = {tuple(v) for v in (report.get("unknown") or {}).values()}
         passed = {}
         for p, v in (report.get("allowed") or {}).items():
             k = tuple(v)
@@ -3162,8 +3162,10 @@ class Keeper:
             if k in passed or k in cand:
                 continue
             if k in at_path:
-                if k not in unknown and tpmusers.content_sha(v.get("path") or "") != v.get("sha"):
-                    self._tpm_exe_event("changed", v)   # su contenido cambió en el sitio (no solo lo que se sabe de él)
+                # su contenido cambió en el sitio (no solo lo que se sabe de él): el sha de cuando pasó contra el de
+                # ahora, también sin veredicto (unas listas de dpkg que no contestan no lo esconden)
+                if tpmusers.content_sha(v.get("path") or "") != v.get("sha"):
+                    self._tpm_exe_event("changed", v)
                 continue
             cand[k] = {**v, "since": now}
         held = tpmusers.pid1_held() if cand else {}
@@ -7644,7 +7646,8 @@ def findings(events: list[dict]) -> list[dict]:
                                          "passed (its content changed); the kernel no longer lets it open the TPM",
                                          name=name),
                       "kept_long": tr("PID 1 still uses the previous {name} {m} min after it was updated (systemd was "
-                                      "not re-executed); the kernel no longer lets that one open the TPM", name=name,
+                                      "not re-executed, or something left PID 1 a descriptor of the previous one); the "
+                                      "kernel no longer lets that one open the TPM", name=name,
                                       m=int(TPM_KEEP_MAX_S // 60))}.get(str(e.get("why")))
             if detail:
                 out.append({"sev": "high", "kind": "self_tamper", "detail": detail,
@@ -7696,10 +7699,13 @@ def findings(events: list[dict]) -> list[dict]:
                 else tr("read the key that unlocks what Arx seals in the TPM") if e.get("sig") == 251 \
                 else tr("remove or unmount what keeps those secrets guarded in the kernel") if e.get("sig") == 250 \
                 else tr("write into the kernel maps that guard those secrets") if e.get("sig") == 249 \
+                else tr("write over a program that may use the TPM") if e.get("sig") == 248 \
                 else tr("send signal {s} to Arx", s=e.get("sig"))
             why = tr("only Arx's gate reads the secrets of the accounts' codes") if e.get("sig") == 253 else \
                 tr("only Arx's gate and guardian touch what guards those secrets") if e.get("sig") in (249, 250) \
                 else tr("only Arx and the known TPM users of this server use it") if e.get("sig") in (251, 252) \
+                else tr("a TPM user is what its signed package installed, unchanged: the package manager replaces it, "
+                        "nobody writes over it") if e.get("sig") == 248 \
                 else tr("nobody legitimate kills or traces the guard without the word")
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} "
