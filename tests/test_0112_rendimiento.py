@@ -654,7 +654,8 @@ class CapsArxInstallsAndCapsAbove(StateDir):
                  ([exe, "--config", conf_systemd], None),
                  ([exe], None),                                    # sin decirlo, no se supone
                  ([exe, "--cgroup-driver", "systemd"], None))
-        with mock.patch.object(vitals, "_root_only", lambda path: True):
+        with mock.patch.object(vitals, "_root_only", lambda path: True), \
+                mock.patch.object(vitals, "kubelet_package_file", lambda exe: True):
             for args, want in cases:
                 vitals.reset()
                 self.assertEqual(vitals.slice_writer(proc=self.proc({"4242": ("kubelet", args, exe)}), mode="auto"),
@@ -668,11 +669,15 @@ class CapsArxInstallsAndCapsAbove(StateDir):
         """protect.slice_writer: «kubelet» lo fija quien tiene cuenta; «none» lo quita aunque haya un kubelet."""
         exe = "/usr/bin/kubelet"
         p = self.proc({"4242": ("kubelet", [exe, "--cgroup-driver=cgroupfs"], exe)})
-        with mock.patch.object(vitals, "_root_only", lambda path: True):
+        with mock.patch.object(vitals, "_root_only", lambda path: True), \
+                mock.patch.object(vitals, "kubelet_package_file", lambda exe: True):
             self.assertIsNone(vitals.slice_writer(proc=p, mode="none"))
         self.assertEqual(vitals.slice_writer(proc=self.proc({}), mode="kubelet"), "kubelet (protect.slice_writer)")
         self.assertEqual(vitals.slice_mode({"protect": {"slice_writer": "kubelet"}}), "kubelet")
-        self.assertEqual(vitals.slice_mode({"protect": {"slice_writer": "x"}}), "auto")
+        with mock.patch.object(vitals, "kubelet_installed", lambda status_path=None: False):
+            self.assertEqual(vitals.slice_mode({"protect": {}}), "none")         # sin paquete kubelet: nadie
+        with mock.patch.object(vitals, "kubelet_installed", lambda status_path=None: True):
+            self.assertEqual(vitals.slice_mode({"protect": {"slice_writer": "x"}}), "auto")
         from arx.modules import selfprotect
         old = {"protect": {"enabled": True}}
         self.assertEqual(selfprotect.config_suspicious(old, {"protect": {"enabled": True, "slice_writer": "kubelet"}}),
@@ -680,10 +685,81 @@ class CapsArxInstallsAndCapsAbove(StateDir):
         self.assertEqual(selfprotect.config_suspicious(old, {"protect": {"enabled": True, "slice_writer": "none"}}),
                          [])                                                # endurecer, no
 
+    def test_kubelet_is_known_by_its_package(self):
+        """Revisión R1 de rendimiento3: el paquete kubelet, de la base de paquetes; su ejecutable, el del paquete tal como
+        lo instaló (su md5 en kubelet.md5sums). Un programa renombrado (prctl) o una unidad kubelet.service hecha a mano
+        con otro ejecutable no son kubelet."""
+        status = os.path.join(self.d, "status")
+        with open(status, "w") as f:
+            f.write("Package: kubelet\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.31.0-1.1\n\n")
+        self.assertTrue(vitals.kubelet_installed(status))
+        with open(status, "w") as f:
+            f.write("Package: openssh-server\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1:9.6\n\n")
+        self.assertFalse(vitals.kubelet_installed(status))
+        import hashlib
+        exe = os.path.join(self.d, "usr", "bin", "kubelet")
+        os.makedirs(os.path.dirname(exe))
+        with open(exe, "wb") as f:
+            f.write(b"kubelet de verdad")
+        info = os.path.join(self.d, "info")
+        os.makedirs(info)
+        with open(os.path.join(info, "kubelet.md5sums"), "w") as f:
+            f.write(f"{hashlib.md5(b'kubelet de verdad').hexdigest()}  {exe.lstrip('/')}\n")
+        self.assertTrue(vitals.kubelet_package_file(exe, status_path=status, info_dir=info))
+        vitals.reset()
+        with open(exe, "wb") as f:
+            f.write(b"otro programa con ese nombre")
+        self.assertFalse(vitals.kubelet_package_file(exe, status_path=status, info_dir=info))
+        vitals.reset()
+        other = os.path.join(self.d, "python3")
+        open(other, "w").close()
+        self.assertFalse(vitals.kubelet_package_file(other, status_path=status, info_dir=info))
+
+    def test_a_renamed_program_in_a_kubelet_unit_is_not_kubelet(self):
+        """prctl(PR_SET_NAME, "kubelet") en `systemd-run --unit=kubelet`, con --cgroup-driver=cgroupfs: su ejecutable no
+        es el del paquete kubelet, no cambia nada."""
+        exe = "/usr/bin/python3"
+        p = self.proc({"4242": ("kubelet", [exe, "--cgroup-driver=cgroupfs"], exe)})
+        with mock.patch.object(vitals, "_root_only", lambda path: True), \
+                mock.patch.object(vitals, "kubelet_package_file", lambda exe: exe == "/usr/bin/kubelet"):
+            self.assertIsNone(vitals.slice_writer(proc=p, mode="auto"))
+
+    def test_the_guard_takes_it_from_the_gate(self):
+        """Revisión R2 de rendimiento3: el guardián toma quién exime los topes del estado del gate (su configuración buena
+        y lo que ve), no del config.json del disco; con un gate que manda y calla, nadie."""
+        from arx import accounts
+        from arx.modules import selfprotect
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {"ok": True, "slice_writer": "kubelet (cgroupfs)"}), \
+                mock.patch.object(vitals, "slice_writer", side_effect=AssertionError("ni el disco ni /proc")):
+            self.assertEqual(vitals.effective_slice_writer(now=1.0), "kubelet (cgroupfs)")
+        vitals.reset()
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None), \
+                mock.patch.object(accounts, "gate_was_ruling", lambda: True), \
+                mock.patch.object(vitals, "slice_writer", lambda **k: "kubelet (protect.slice_writer)"):
+            self.assertIsNone(vitals.effective_slice_writer(now=1.0))
+        vitals.reset()
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None), \
+                mock.patch.object(accounts, "gate_was_ruling", lambda: False), \
+                mock.patch.object(accounts, "governs_mark", lambda: False), \
+                mock.patch.object(vitals, "slice_writer", lambda **k: "kubelet (cgroupfs)"):
+            self.assertEqual(vitals.effective_slice_writer(now=1.0), "kubelet (cgroupfs)")   # sin gate: lo de aquí
+
+    def test_a_kubelet_that_appears_is_said_high_and_again_if_it_comes_back(self):
+        _sl, cg = self.tree({"memory.high": "max", "memory.max": "max", "pids.max": "max"})
+        vitals.take_findings()
+        who = ["kubelet (cgroupfs)"]
+        with mock.patch.object(vitals, "effective_slice_writer", lambda now=None: who[0]):
+            for t, w in ((1.0, "kubelet (cgroupfs)"), (2.0, "kubelet (cgroupfs)"), (3.0, None), (4.0, "kubelet (cgroupfs)")):
+                who[0] = w
+                vitals.check_memory(vitals.own_memory(cg), now=t, uptime=3600.0, unit_caps=lambda: self.UNIT,
+                                    slice_caps=lambda unit: None)
+        said = [(f["sev"], f["item"]) for f in vitals.take_findings() if f["item"] == "system.slice"]
+        self.assertEqual(said, [("high", "system.slice"), ("high", "system.slice")])   # al aparecer, y al volver
+
     def test_with_kubelet_only_what_it_writes_is_said_not_put_back(self):
         sl, cg = self.tree({"memory.high": str(60 * MB), "memory.max": str(500 * MB), "pids.max": "max"})
         vitals.take_findings()
-        with mock.patch.object(vitals, "slice_writer", lambda proc="/proc", now=None, mode=None: "kubelet (cgroupfs)"):
+        with mock.patch.object(vitals, "effective_slice_writer", lambda now=None: "kubelet (cgroupfs)"):
             vitals.check_memory(vitals.own_memory(cg), now=1.0, uptime=3600.0, unit_caps=lambda: self.UNIT,
                                 slice_caps=lambda unit: {"high": None, "max": None, "pids_max": None,
                                                          "swap_max": None})

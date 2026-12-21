@@ -2398,6 +2398,12 @@ class Keeper:
                 self._remember_dns_watch()
             except Exception as _err:  # noqa: BLE001 - recordarlo nunca tumba al gate
                 vitals.swallowed("selfprotect.Keeper.sync", _err)
+        with section("keeper.slice_writer"):
+            try:   # protect.slice_writer, de la configuración buena: lo usa el núcleo y lo lee el guardián (estado)
+                _cgfiles_mode[0] = self._slice_writer_mode()
+                self.slice_who = vitals.slice_writer(mode=_cgfiles_mode[0])
+            except Exception as _err:  # noqa: BLE001
+                vitals.swallowed("selfprotect.Keeper.sync", _err)
         with section("keeper.arx_procs"):
             procs = arx_procs()   # una vez por repaso: la usan el guardián de módulos y la autoprotección
         with section("keeper.identity"):
@@ -2466,7 +2472,6 @@ class Keeper:
             with section("keeper.procs"):
                 self.sg.protect(procs)
             with section("keeper.cgfiles"):
-                _cgfiles_mode[0] = self._slice_writer_mode()   # protect.slice_writer, de la configuración buena
                 self.sg.protect_files(arx_cgfiles())
                 self._sync_arx_files()
                 if getattr(self.sg, "tpm_guarded", False):
@@ -3493,6 +3498,9 @@ class Keeper:
                      "secrets_set": self.sec.path if self.sec is not None else None,
                      "totp_sealed": getattr(self, "_totp_key", None) is not None, "memory_locked": _memory["locked"],
                      "files": _files_print(self.files), "auth": self._auth_summary(),
+                     # revisión R2 de rendimiento3: quién exime memory.max y pids.max de los slices (kubelet con
+                     # cgroupfs), de la configuración buena y lo que ve el gate; el guardián lo toma de aquí
+                     "slice_writer": getattr(self, "slice_who", None),
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
