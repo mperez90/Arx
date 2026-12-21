@@ -1856,7 +1856,10 @@ class N1ReservedSlots(unittest.TestCase):
             c.connect(path)
             idle.append(c)
         self.addCleanup(lambda: [c.close() for c in idle])
-        time.sleep(0.2)
+        end = time.monotonic() + 10      # sin plazo fijo: hasta que el gate dio los dos huecos a las ociosas
+        while k._slots._value and time.monotonic() < end:
+            time.sleep(0.01)
+        self.assertEqual(k._slots._value, 0, "las dos conexiones ociosas tienen los huecos")
         return path
 
     def ask(self, path):
