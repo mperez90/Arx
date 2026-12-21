@@ -9,8 +9,11 @@ Necesita root (una VM desechable) y Samba (smbd y smbclient; impacket, si está,
      sonda de vuelta pudiera parar a smbd: pila de sombra o filtro de llamadas, T8);
   C. 12 contraseñas malas desde 198.51.100.242 (un espacio de red propio, con smbclient) cuentan para esa IP, que
      completó sus conexiones, y para ninguna otra;
+  A2. un proceso con un filtro de llamadas al sistema que no deja hacer la de la vuelta de una sonda (uretprobe, x86
+     6.11+) sobrevive a ella en este núcleo; si no, la sonda no se pone (B2);
   D. otro proceso que carga la biblioteca de Samba y llama a la función no suma nada para nadie: ni desde una cuenta
-     sin privilegios, ni desde root con un nombre de hilo «smbd…» mientras sigue vivo (T1);
+     sin privilegios, ni desde root con un nombre de hilo «smbd…», vivo o ya salido y con la IP de un cliente de
+     verdad (T1, B1: con BTF, el núcleo mira que el ejecutable sea el de smbd);
   E. (con impacket) 12 contraseñas malas en UNA conexión abierta cuentan sin que haga falta la conexión completa
      anotada: el socket del proceso smbd lo confirma.
 
@@ -129,8 +132,14 @@ def main() -> int:
     finally:
         for fd in fds:
             os.close(fd)
+    pid, _o = smbprobe.main_smbd()
+    where = smbprobe.locate(pid) if pid else ()
+    survives = smbprobe.seccomp_ok(where[0], where[1]) if len(where) == 4 else None
     ok = smbprobe.ensure()
     sp = smbprobe.status()
+    check("A2. la vuelta de la sonda no para a un proceso con filtro de llamadas, o no se pone",
+          survives is True or (survives is False and sp.get("why") == "seccomp"),
+          f"{'sobrevive' if survives else 'muere'} · {smbprobe.why_text(sp) if not ok else 'sonda puesta'}")
     if not ok:
         why = sp.get("why")
         check("B. sin sonda, por un motivo que lo dice", why in ("shstk", "seccomp"), smbprobe.why_text(sp))
@@ -158,11 +167,15 @@ def main() -> int:
                              text=True)
     alive.stdout.readline()
     root = sh([sys.executable, "-c", FORGE, lib, VICTIM2, "python3", "0"], timeout=60)
+    gone = sh([sys.executable, "-c", FORGE, lib, CLIENT, "smbdfake", "0"], timeout=60) \
+        if smbprobe._live.get("exes") is not None else None
     got, shared = smbprobe.take(ports, assured=lambda: {CLIENT, VICTIM})
     alive.wait(timeout=30)
     check("D. otro proceso que llama a la función de Samba no suma nada (sin privilegios, o root sin ser smbd)",
-          "forja" in nobody.stdout and "forja" in root.stdout and got == {} and shared == {},
-          f"{got} {shared} {nobody.stderr.strip()[-120:]}")
+          "forja" in nobody.stdout and "forja" in root.stdout and (gone is None or "forja" in gone.stdout)
+          and got == {} and shared == {},
+          f"{got} {shared} · ejecutable mirado en el núcleo: {'sí' if gone is not None else 'no (sin BTF)'}"
+          f" {nobody.stderr.strip()[-120:]}")
 
     try:
         import impacket  # noqa: F401

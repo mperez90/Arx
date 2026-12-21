@@ -8,8 +8,11 @@ recepción y manda un ECHO delante): ese rechazo no se ve. Aquí se cuentan dond
     en la biblioteca de Samba que tiene cargada smbd. A la entrada, la dirección del cliente que Samba guardó en
     user_info; a la vuelta, si el NTSTATUS no es 0, +1 para (proceso, esa dirección), o para el proceso si no la hay.
     Cubre también SMB1 y `map to guest = bad password` (la contraseña se rechaza ahí, antes del invitado);
-  · solo cuenta un hilo con uid real 0 cuyo nombre empieza por «smbd» (T1 de la quinta revisión): la biblioteca la
-    puede cargar cualquier cuenta, y la sonda es del fichero, no del proceso. Lo que llega se comprueba además aquí:
+  · solo cuenta un hilo con uid real 0 cuyo nombre empieza por «smbd» (T1 de la quinta revisión) y, con BTF, cuyo
+    ejecutable (task->mm->exe_file) es el de smbd (B1 de la sexta): la biblioteca la puede cargar cualquiera, y la
+    sonda es del fichero, no del proceso. (Ponerla solo en el árbol del smbd principal, con pid e «inherit», no vale:
+    el núcleo no sabe heredar una sonda de la PMU de uprobes y cada fork de smbd falla con EFAULT, comprobado en
+    Debian 13: Samba dejaría de aceptar conexiones.) Lo que llega se comprueba además aquí:
     si el proceso sigue vivo, tiene que ser un smbd de verdad (su binario, uid real 0, hijo del smbd principal) y la
     dirección, la de uno de sus sockets a los puertos de Samba o (multicanal: un canal suyo que ya se cerró) una que
     completó una conexión TCP a Samba en la última hora (smbwatch: `smbc_peer`, lo que una dirección falsificada no
@@ -19,8 +22,10 @@ recepción y manda un ECHO delante): ese rechazo no se ve. Aquí se cuentan dond
     multicanal (T3: con él, un proceso atiende las conexiones de un cliente desde varias IP, también las ya cerradas);
     si no, se avisa sin bloquear.
 
-No se pone nada donde pueda parar a smbd (T8): en x86, ni la sonda de vuelta en un núcleo que no la sabe devolver con
-pila de sombra, ni en uno que la devuelve con una llamada al sistema si smbd corre con un filtro de llamadas. Solo el
+No se pone nada que pueda parar a smbd ni a ningún otro proceso que cargue la biblioteca, como winbindd (T8, B2): ni
+la sonda de vuelta con pila de sombra de usuario (CET en x86 antes de 6.11, GCS en arm64), ni en un núcleo x86 que la
+devuelve con una llamada al sistema que un filtro de llamadas no deja hacer: eso se prueba de verdad en este núcleo,
+con una copia de la biblioteca y un proceso aparte con ese filtro (una vez por arranque). Solo el
 smbd de este sistema, de root, con bibliotecas de root (T5); uno en un contenedor no (T6). Si cambia la biblioteca, se
 vuelve a poner en el barrido siguiente (T4). Lo que no se puede se dice en doctor y en `arx status` (T7).
 """
@@ -46,7 +51,10 @@ ARG2_OFF = {"x86_64": 96, "aarch64": 16, "arm64": 16}  # pt_regs: rdx / regs[2] 
 HELPER_PROBE_READ_USER = 112
 HELPER_PROBE_READ = 4    # Linux < 5.5: el de antes, que en x86_64 y arm64 también lee la memoria del proceso
 HELPER_MAP_DELETE = 3
+HELPER_CURRENT_TASK, HELPER_PROBE_READ_KERNEL = 35, 113
 SMBD_COMM = 0x64626D73   # «smbd»: los 4 primeros bytes del nombre del hilo, en little endian
+MAX_EXES = 16
+NR_URETPROBE = 335       # x86_64 (Linux 6.11+): la llamada al sistema con la que vuelve una sonda de vuelta
 # Samba (auth/common_auth.h, lib/tsocket): auth_usersupplied_info.remote_host (+8) → tsocket_address.private_data (+16)
 # → tsocket_address_bsd.u (+8): una sockaddr_in (familia, puerto, IPv4 en +4) o sockaddr_in6 (IPv6 en +8). Iguales en
 # las versiones de LAYOUT_KNOWN (comprobado con sockets de verdad en 4.15, 4.22 y 4.24); en otra, se comprueban así
@@ -64,10 +72,12 @@ MAP_MAX = 16384
 RETRY_S = 600
 RETRY_IDLE_S = 60      # sin smbd en marcha: se mira otra vez al minuto
 SHSTK_OK = (6, 11)     # x86: desde aquí el núcleo devuelve una sonda de vuelta en un proceso con pila de sombra
-SECCOMP_OK = (6, 14)   # x86: la llamada al sistema con la que vuelve la sonda pasa los filtros de llamadas
+SECCOMP_OK = (6, 14)   # x86: la llamada al sistema con la que vuelve la sonda pasa los filtros de llamadas (antes, se
+                       # prueba en este núcleo: puede venir con el arreglo o vivir aún con la trampa de int3)
 STATE = "smbprobe.json"
 SYSTEM_DIRS = ("/usr/", "/lib/", "/lib64/", "/opt/")
 _live: dict = {"map": None, "prog": None, "perf": None, "peer": None, "ips": None, "eprog": None, "eperf": None,
+               "exes": None, "exe_keys": set(),
                "lib": None, "ino": None, "at": -1e9, "retry": RETRY_S, "why": None, "mode": None, "known": False}
 _layout = {"ok": 0, "bad": 0}
 _last: dict[int, int] = {}          # tgid → lo ya leído de su contador (por proceso)
@@ -90,8 +100,8 @@ WHY = {
                               lib=_v(a, "lib")),
     "shstk": lambda a: tr("smbd may run with a shadow stack and this kernel ({kernel}) cannot return from a probe in "
                           "such a process: Arx puts none there", kernel=_v(a, "kernel")),
-    "seccomp": lambda a: tr("smbd runs with a system call filter and this kernel ({kernel}) returns from probes with a "
-                            "system call: Arx puts none there", kernel=_v(a, "kernel")),
+    "seccomp": lambda a: tr("this kernel ({kernel}) returns from probes with a system call that a process with a "
+                            "system call filter may not make (tested here): Arx puts none", kernel=_v(a, "kernel")),
     "attach": lambda a: tr("the probe could not be attached ({error})", error=_v(a, "error")),
 }
 MODE = {
@@ -376,7 +386,7 @@ def _cpu_flags() -> set[str]:
         try:
             with open("/proc/cpuinfo", encoding="ascii", errors="replace", newline="\n") as f:
                 for line in f:
-                    if line.startswith("flags"):
+                    if line.startswith(("flags", "Features")):
                         found = set(line.partition(":")[2].split())
                         break
         except OSError:
@@ -386,17 +396,80 @@ def _cpu_flags() -> set[str]:
 
 
 def risk(pid: int | None) -> str | None:
-    """T8: ¿podría la sonda de vuelta parar a smbd? En x86, con pila de sombra de usuario (CET) en un núcleo que no
-    sabe devolverla en ese caso, o con un filtro de llamadas al sistema en uno que vuelve con una llamada propia."""
-    if platform.machine() != "x86_64":
-        return None   # arm64: la sonda va a la primera instrucción (bti/paciasp incluidas), antes de firmar la vuelta
+    """T8: ¿podría la sonda de vuelta parar a un proceso? La sonda es de la biblioteca: la ejecuta también winbindd o
+    cualquiera que la cargue (B2 de la sexta revisión), así que se mira lo que vale para todos, el núcleo y la CPU. En
+    x86, una pila de sombra de usuario (CET) en un núcleo que no sabe devolver la sonda con ella; en arm64, la suya
+    (GCS). El filtro de llamadas al sistema lo prueba `seccomp_ok` en este núcleo."""
     k = _kernel()
-    st = _status(pid) if pid else {}
-    if k < SHSTK_OK and ("shstk" in st.get("x86_Thread_features", "").split() or "user_shstk" in _cpu_flags()):
+    if platform.machine() == "x86_64":
+        st = _status(pid) if pid else {}
+        if k < SHSTK_OK and ("shstk" in st.get("x86_Thread_features", "").split() or "user_shstk" in _cpu_flags()):
+            return "shstk"
+        return None
+    if "gcs" in _cpu_flags():   # arm64: la sonda va a la primera instrucción (bti/paciasp), antes de firmar la vuelta
         return "shstk"
-    if k < SECCOMP_OK and st.get("Seccomp", "0") != "0":
-        return "seccomp"
     return None
+
+
+SECCOMP_TEST = r"""
+import ctypes, struct, sys
+f = ctypes.CDLL(sys.argv[1]).auth_check_ntlm_password
+f.restype, f.argtypes = ctypes.c_uint32, [ctypes.c_void_p] * 5
+libc = ctypes.CDLL(None, use_errno=True)
+libc.prctl.argtypes = [ctypes.c_int] + [ctypes.c_ulong] * 4
+code = [(0x20, 0, 0, 0), (0x15, 0, 1, int(sys.argv[2])), (0x06, 0, 0, 0x80000000), (0x06, 0, 0, 0x7FFF0000)]
+filt = ctypes.create_string_buffer(b"".join(struct.pack("<HBBI", *c) for c in code))
+prog = ctypes.create_string_buffer(struct.pack("<H6xQ", len(code), ctypes.addressof(filt)))
+if libc.prctl(38, 1, 0, 0, 0) != 0 or libc.prctl(22, 2, ctypes.addressof(prog), 0, 0) != 0:
+    sys.exit(3)
+f(None, None, None, None, None)
+sys.stdout.write("ok\n")
+"""
+
+
+def _boot_id() -> str:
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii", newline="\n") as f:
+            return f.read().strip()
+    except OSError:
+        return ""
+
+
+def seccomp_ok(lib: str, off: int) -> bool:
+    """B2: ¿vuelve la sonda de vuelta de un proceso con un filtro de llamadas al sistema que no deja hacer la llamada
+    con la que vuelve (uretprobe, x86 6.11+)? Se prueba de verdad, en una copia de la biblioteca (un inodo que solo
+    carga la prueba): un proceso aparte pone ese filtro y llama a la función. Si muere, este núcleo pararía a winbindd
+    o a cualquier smbd con un filtro así. Una vez por arranque."""
+    import shutil
+    import sys
+    import tempfile
+    key = f"{_boot_id()}|{platform.release()}"
+    old = status().get("seccomp_test") or {}
+    if old.get("key") == key and isinstance(old.get("ok"), bool):
+        return old["ok"]
+    ok, fd, d = False, None, None
+    try:
+        d = tempfile.mkdtemp(prefix="smbprobe-", dir=str(config.state_dir()))
+        copy = os.path.join(d, "lib.so")
+        shutil.copyfile(lib, copy)
+        fd = _perf_open(copy, off)
+        r = runcmd.run([sys.executable, "-I", "-c", SECCOMP_TEST, copy, str(NR_URETPROBE)], timeout=30,
+                       capture_output=True, text=True, check=False)
+        ok = r.returncode == 0 and "ok" in (r.stdout or "")
+    except (OSError, subprocess.SubprocessError):
+        ok = False
+    finally:
+        if fd is not None:
+            os.close(fd)
+        if d:
+            shutil.rmtree(d, ignore_errors=True)
+    st = status()
+    st["seccomp_test"] = {"key": key, "ok": ok}
+    try:
+        config.write_json(config.state_dir() / STATE, st)
+    except OSError:
+        pass
+    return ok
 
 
 # ── los programas ─────────────────────────────────────────────────────────────
@@ -416,18 +489,59 @@ def _count(b, map_fd: int, key_off: int, label: str) -> list:
     ]
 
 
-def _only_smbd(b) -> list:
-    """T1: sigue solo un hilo con uid real 0 cuyo nombre empieza por «smbd». Otra cuenta que cargue la biblioteca y
-    llame a la función no llega a los mapas. Usa la pila en -80 (16 bytes)."""
+def exe_offsets() -> dict | None:
+    """B1: lo que hace falta de ESTE núcleo (BTF) para leer el ejecutable de quien llama: task->mm->exe_file->f_inode
+    (i_ino, i_sb->s_dev). None sin BTF."""
+    from arx.modules import bpflsm
+    try:
+        with open(bpflsm.BTF_PATH, "rb") as f:
+            btf = bpflsm.BTF(f.read())
+    except (OSError, ValueError, struct.error):
+        return None
+    out = {"mm": btf.member("task_struct", "mm"), "exe_file": btf.member("mm_struct", "exe_file"),
+           "f_inode": btf.member("file", "f_inode"), "i_ino": btf.member("inode", "i_ino"),
+           "i_sb": btf.member("inode", "i_sb"), "s_dev": btf.member("super_block", "s_dev")}
+    return out if all(isinstance(v, int) for v in out.values()) else None
+
+
+def _exe_is_smbd(b, off: dict, exes_fd: int, kread: int) -> list:
+    """B1 (sexta revisión): sigue solo si el ejecutable de quien llama (task->mm->exe_file: inodo y dispositivo) es uno
+    de los de smbd (`exes`). Un root ajeno que se llame «smbd…» no lo es. Usa la pila en [-112, -89)."""
+    def rd(dst, size):
+        return [b.mov_reg(1, 10), b.add_imm(1, dst), b.mov_imm(2, size), b.call(kread), ("jne_imm", 0, 0, "out")]
+
+    def follow(field):   # [r10-112] = *([r10-112] + field)
+        return [b.ldx_dw(3, 10, -112), ("jeq_imm", 3, 0, "out"), b.add_imm(3, off[field]), *rd(-112, 8)]
     return [
+        b.call(HELPER_CURRENT_TASK), b.mov_reg(3, 0), b.add_imm(3, off["mm"]), *rd(-112, 8),
+        *follow("exe_file"), *follow("f_inode"),
+        b.ldx_dw(3, 10, -112), ("jeq_imm", 3, 0, "out"), b.add_imm(3, off["i_ino"]), *rd(-104, 8),
+        *follow("i_sb"),
+        b.ldx_dw(3, 10, -112), ("jeq_imm", 3, 0, "out"), b.add_imm(3, off["s_dev"]), *rd(-96, 4),
+        b.st_w(10, -92, 0),
+        b.ld_map_fd(1, exes_fd), b.mov_reg(2, 10), b.add_imm(2, -104),
+        b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "out"),
+    ]
+
+
+def _only_smbd(b, off: dict | None = None, exes_fd: int | None = None,
+               kread: int = HELPER_PROBE_READ_KERNEL) -> list:
+    """T1: sigue solo un hilo con uid real 0 cuyo nombre empieza por «smbd» y, con BTF, cuyo ejecutable es el de smbd
+    (B1). Otra cuenta que cargue la biblioteca y llame a la función no llega a los mapas, ni un root que solo se llame
+    así. Usa la pila en -80 (16 bytes) y en [-112, -89)."""
+    out = [
         b.call(b.HELPER_UID_GID), ("jne32_imm", 0, 0, "out"),
         b.mov_reg(1, 10), b.add_imm(1, -80), b.mov_imm(2, 16), b.call(b.HELPER_COMM),
         ("jne_imm", 0, 0, "out"),
         b.ldx_w(2, 10, -80), ("jne32_imm", 2, SMBD_COMM, "out"),
     ]
+    if off is not None and exes_fd is not None:
+        out += _exe_is_smbd(b, off, exes_fd, kread)
+    return out
 
 
-def entry_program(peer_fd: int, arg_off: int, helper: int = HELPER_PROBE_READ_USER) -> bytes:
+def entry_program(peer_fd: int, arg_off: int, helper: int = HELPER_PROBE_READ_USER, off: dict | None = None,
+                  exes_fd: int | None = None, kread: int = HELPER_PROBE_READ_KERNEL) -> bytes:
     """A la entrada: la dirección del cliente (user_info→remote_host→sockaddr) en peer[pid_tgid], como IPv6 (una IPv4,
     como ::ffff:a.b.c.d). Lo que no sea una sockaddr_in ni una sockaddr_in6 no se guarda."""
     from arx.modules import bpflsm as b
@@ -437,7 +551,7 @@ def entry_program(peer_fd: int, arg_off: int, helper: int = HELPER_PROBE_READ_US
                 b.call(helper), ("jne_imm", 0, 0, "out")]
     return b.assemble([
         b.mov_reg(6, 1),
-        *_only_smbd(b),
+        *_only_smbd(b, off, exes_fd, kread),
         b.ldx_dw(3, 6, arg_off),                       # user_info
         ("jeq_imm", 3, 0, "out"),
         *read(-8, 8, UI_REMOTE),                       # remote_host
@@ -466,7 +580,8 @@ def entry_program(peer_fd: int, arg_off: int, helper: int = HELPER_PROBE_READ_US
     ])
 
 
-def program(map_fd: int, rc_off: int, peer_fd: int | None = None, ips_fd: int | None = None) -> bytes:
+def program(map_fd: int, rc_off: int, peer_fd: int | None = None, ips_fd: int | None = None,
+            off: dict | None = None, exes_fd: int | None = None, kread: int = HELPER_PROBE_READ_KERNEL) -> bytes:
     """A la vuelta: la dirección que guardó la entrada de este hilo sale del mapa (siempre: la llamada siguiente no la
     hereda). Si el NTSTATUS (32 bits bajos del registro de retorno) no es 0, +1 en ips[(tgid, dirección)] o, sin
     dirección, en map[tgid]."""
@@ -489,7 +604,7 @@ def program(map_fd: int, rc_off: int, peer_fd: int | None = None, ips_fd: int | 
             b.call(HELPER_MAP_DELETE),
             "nopeer",
         ]
-    parts += [*_only_smbd(b), b.ldx_dw(7, 6, rc_off), ("jeq32_imm", 7, 0, "out")]
+    parts += [*_only_smbd(b, off, exes_fd, kread), b.ldx_dw(7, 6, rc_off), ("jeq32_imm", 7, 0, "out")]
     if peer_fd is not None and ips_fd is not None:
         parts += [("jeq_imm", 8, 0, "bypid"), *_count(b, ips_fd, -32, "newip"), ("ja", "out"), "bypid"]
     parts += [*_count(b, map_fd, -36, "newpid"), "out", b.mov_imm(0, 0), b.exit_()]
@@ -536,7 +651,7 @@ def _close_entry() -> None:
 
 def _close() -> None:
     _close_entry()
-    for k in ("perf", "prog", "map", "peer", "ips"):
+    for k in ("perf", "prog", "map", "peer", "ips", "exes"):
         fd = _live.get(k)
         if fd is not None:
             try:
@@ -544,7 +659,7 @@ def _close() -> None:
             except OSError:
                 pass
         _live[k] = None
-    _live.update(lib=None, ino=None, mode=None)
+    _live.update(lib=None, ino=None, mode=None, exe_keys=set())
     _last.clear()
 
 
@@ -553,6 +668,8 @@ def _note(active: bool, why: str | None, args: dict | None = None, lib: str | No
     st = {"active": active, "why": why, "args": args or {}, "lib": lib, "mode": mode, "mode_why": mode_why,
           "mode_args": mode_args or {}, "at": int(time.time())}
     old = config.read_json(config.state_dir() / STATE, {}) or {}
+    if isinstance(old.get("seccomp_test"), dict):
+        st["seccomp_test"] = old["seccomp_test"]   # la prueba de este arranque se guarda con el estado
     if {k: old.get(k) for k in st if k != "at"} != {k: st[k] for k in st if k != "at"}:
         try:
             config.write_json(config.state_dir() / STATE, st)
@@ -576,6 +693,8 @@ def ensure(now: float | None = None) -> bool:
         # T4: mientras el smbd principal tenga cargado el inodo sondeado (también el viejo, « (deleted)», hasta que se
         # reinicie tras actualizar Samba), sigue; si ya carga otro, se vuelve a poner ahora
         if why is None and (pid is None or _live["ino"] in {e[2] for e in mapped_libs(pid)}):
+            if pid:
+                _fill_exes(pid)   # tras actualizar Samba, el smbd nuevo es otro inodo: también cuenta
             return True
         _close()   # Samba se actualizó (los smbd nuevos cargan otro inodo) o smbd ya no es seguro de sondear
         if why:
@@ -611,30 +730,43 @@ def _attach(pid: int, rc: int) -> bool:
                 libc.ioctl(ctypes.c_int(perf_fd), ctypes.c_ulong(PERF_EVENT_IOC_ENABLE), ctypes.c_int(0)) < 0:
             e = ctypes.get_errno()
             raise OSError(e, os.strerror(e))
+    if platform.machine() == "x86_64" and _kernel() < SECCOMP_OK and not seccomp_ok(lib, off):
+        return _fail("seccomp", {"kernel": platform.release()})
+    exe_off = exe_offsets()
     entry_error = None
+
+    def load(build, name):
+        """El programa con los ayudantes de lectura de ahora y, si este núcleo no los tiene (< 5.5), con probe_read."""
+        err = None
+        for user, kern in ((HELPER_PROBE_READ_USER, HELPER_PROBE_READ_KERNEL), (HELPER_PROBE_READ, HELPER_PROBE_READ)):
+            try:
+                return bpflsm.prog_load(build(user, kern), 0, name, 0, prog_type=BPF_PROG_TYPE_KPROBE,
+                                        attach_type=0)[0]
+            except bpflsm.BpfError as e:
+                err = e
+        raise err
     try:
         _live["map"] = bpflsm.map_create(4, 8, MAP_MAX, b"arx_smb_fail")
         _live["peer"] = bpflsm.map_create(8, 16, MAP_MAX, b"arx_smb_peer")
         _live["ips"] = bpflsm.map_create(24, 8, MAP_MAX, b"arx_smb_ips")
+        if exe_off is not None:
+            _live["exes"] = bpflsm.map_create(16, 4, MAX_EXES, b"arx_smb_exes")
+            _fill_exes(pid)
+        exes = _live["exes"]
         arg = ARG2_OFF.get(platform.machine())
         if arg is not None:   # la dirección del cliente, al entrar: sin carrera con un proceso que ya salió
             try:
-                try:
-                    _live["eprog"], _ = bpflsm.prog_load(entry_program(_live["peer"], arg), 0, b"arx_smb_peer", 0,
-                                                         prog_type=BPF_PROG_TYPE_KPROBE, attach_type=0)
-                except bpflsm.BpfError:   # sin probe_read_user (Linux < 5.5): con probe_read
-                    _live["eprog"], _ = bpflsm.prog_load(entry_program(_live["peer"], arg, HELPER_PROBE_READ), 0,
-                                                         b"arx_smb_peer", 0, prog_type=BPF_PROG_TYPE_KPROBE,
-                                                         attach_type=0)
+                _live["eprog"] = load(lambda u, k: entry_program(_live["peer"], arg, u, exe_off, exes, k),
+                                      b"arx_smb_peer")
                 _live["eperf"] = _perf_open(lib, off, ret=False)
                 hook(_live["eperf"], _live["eprog"])
             except Exception as e:  # noqa: BLE001 - sin ella, por proceso
                 entry_error = f"{type(e).__name__}: {str(e)[:80]}"
                 _close_entry()
         with_peer = _live["eperf"] is not None
-        _live["prog"], _ = bpflsm.prog_load(program(_live["map"], rc, _live["peer"] if with_peer else None,
-                                                    _live["ips"] if with_peer else None),
-                                            0, b"arx_smb_fail", 0, prog_type=BPF_PROG_TYPE_KPROBE, attach_type=0)
+        _live["prog"] = load(lambda u, k: program(_live["map"], rc, _live["peer"] if with_peer else None,
+                                                  _live["ips"] if with_peer else None, exe_off, exes, k),
+                             b"arx_smb_fail")
         _live["perf"] = _perf_open(lib, off)
         hook(_live["perf"], _live["prog"])
     except Exception as e:  # noqa: BLE001 - sin la sonda, el contador de nftables y la auditoría
@@ -647,6 +779,41 @@ def _attach(pid: int, rc: int) -> bool:
     _note(True, None, lib=shown, mode=mode, mode_why="entry" if entry_error else None,
           mode_args={"error": entry_error, "version": vtext} if entry_error else {"version": vtext})
     return True
+
+
+def exe_keys(pid: int | None) -> set[tuple[int, int]]:
+    """{(inodo, dispositivo del núcleo)} de los ejecutables de smbd: los de siempre y el que corre ahora (aunque se haya
+    sustituido en disco)."""
+    from arx.modules import bpflsm, sensors
+    out = set()
+    for path in [p for p in sensors.SMBD_EXES if os.path.exists(p)] + ([f"/proc/{pid}/exe"] if pid else []):
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+        except OSError:
+            continue
+        try:
+            st = os.fstat(fd)
+            if stat.S_ISREG(st.st_mode):
+                out.add((st.st_ino, bpflsm.kernel_dev_of(fd, st.st_dev)))
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+    return out
+
+
+def _fill_exes(pid: int | None) -> None:
+    from arx.modules import bpflsm
+    if _live.get("exes") is None:
+        return
+    for ino, dev in exe_keys(pid) - _live["exe_keys"]:
+        if len(_live["exe_keys"]) >= MAX_EXES:
+            break
+        try:
+            bpflsm.map_update(_live["exes"], struct.pack("<QII", ino, dev, 0), struct.pack("<I", 1))
+            _live["exe_keys"].add((ino, dev))
+        except Exception:  # noqa: BLE001
+            continue
 
 
 def _to_process(n: int) -> None:

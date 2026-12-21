@@ -98,6 +98,19 @@ class OnlySmbdCounts(_Live):
             self.assertIn(smbprobe.HELPER_PROBE_READ, _calls(smbprobe.entry_program(4, 16, smbprobe.HELPER_PROBE_READ)))
         self.assertEqual(struct.pack("<I", smbprobe.SMBD_COMM), b"smbd")
 
+    def test_b1_with_btf_only_the_smbd_executable_reaches_the_maps(self):
+        """Un root que se llame «smbd…» no es el ejecutable de smbd (task->mm->exe_file, en `exes`)."""
+        off = {"mm": 0x400, "exe_file": 0x3a0, "f_inode": 0x20, "i_ino": 0x40, "i_sb": 0x28, "s_dev": 0x10}
+        for arch in ("x86_64", "aarch64"):
+            for prog in (smbprobe.entry_program(4, smbprobe.ARG2_OFF[arch], off=off, exes_fd=6),
+                         smbprobe.program(3, smbprobe.RC_OFF[arch], 4, 5, off=off, exes_fd=6)):
+                calls = _calls(prog)
+                self.assertIn(smbprobe.HELPER_CURRENT_TASK, calls)
+                self.assertGreaterEqual(calls.count(smbprobe.HELPER_PROBE_READ_KERNEL), 6)
+            old = smbprobe.program(3, smbprobe.RC_OFF[arch], 4, 5, off=off, exes_fd=6, kread=smbprobe.HELPER_PROBE_READ)
+            self.assertNotIn(smbprobe.HELPER_PROBE_READ_KERNEL, _calls(old))     # Linux < 5.5
+            self.assertNotIn(smbprobe.HELPER_CURRENT_TASK, _calls(smbprobe.program(3, smbprobe.RC_OFF[arch], 4, 5)))
+
     def test_t1_a_live_process_that_is_not_smbd_does_not_count(self):
         self.alive.add(4242)
         self.fails(4242, C, 100)
@@ -249,21 +262,57 @@ class AttachOnlyWhereSafe(unittest.TestCase):
             _status=lambda pid: {"Uid": f"{procs[pid][1]} 0 0 0", "PPid": str(procs[pid][2])} if pid in procs else {},
             _host_ns=lambda pid: procs.get(pid, (0, 0, 0, True))[3], _start=lambda pid: "1")
 
-    def test_t8_no_return_probe_where_it_could_stop_smbd(self):
-        st = {"x86_Thread_features": "", "Seccomp": "0"}
+    def test_t8_b2_no_return_probe_with_a_shadow_stack_the_kernel_cannot_handle(self):
+        """Se mira lo que vale para cualquier proceso que cargue la biblioteca (winbindd también): el núcleo y la CPU."""
+        st = {"x86_Thread_features": ""}
         with mock.patch.object(smbprobe.platform, "machine", lambda: "x86_64"), \
                 mock.patch.object(smbprobe, "_status", lambda pid: dict(st)):
             for kernel, flags, extra, want in (((6, 8), {"user_shstk"}, {}, "shstk"),
                                                ((6, 8), set(), {"x86_Thread_features": "shstk wrss"}, "shstk"),
-                                               ((6, 8), set(), {}, None), ((6, 12), {"user_shstk"}, {}, None),
-                                               ((6, 12), set(), {"Seccomp": "2"}, "seccomp"),
-                                               ((6, 14), {"user_shstk"}, {"Seccomp": "2"}, None)):
-                st.update({"x86_Thread_features": "", "Seccomp": "0", **extra})
+                                               ((6, 8), set(), {}, None), ((6, 12), {"user_shstk"}, {}, None)):
+                st.update({"x86_Thread_features": "", **extra})
                 with mock.patch.object(smbprobe, "_kernel", lambda k=kernel: k), \
                         mock.patch.object(smbprobe, "_cpu_flags", lambda f=flags: f):
                     self.assertEqual(smbprobe.risk(1), want, (kernel, flags, extra))
         with mock.patch.object(smbprobe.platform, "machine", lambda: "aarch64"):
-            self.assertIsNone(smbprobe.risk(1))
+            with mock.patch.object(smbprobe, "_cpu_flags", lambda: {"paca", "bti"}):
+                self.assertIsNone(smbprobe.risk(1))
+            with mock.patch.object(smbprobe, "_cpu_flags", lambda: {"paca", "bti", "gcs"}):
+                self.assertEqual(smbprobe.risk(1), "shstk")    # la pila de sombra de arm64
+
+    def test_b2_a_system_call_filter_is_tested_on_this_kernel_once_per_boot(self):
+        runs = []
+
+        def run(argv, **kw):
+            runs.append(argv)
+            return SimpleNamespace(returncode=self.rc, stdout="ok\n" if self.rc == 0 else "")
+        lib = os.path.join(self.tmp, "libauth.so")
+        with open(lib, "wb") as f:
+            f.write(b"\x7fELF")
+        with mock.patch.object(smbprobe, "_perf_open", lambda path, off, ret=True: os.open(path, os.O_RDONLY)), \
+                mock.patch.object(smbprobe.runcmd, "run", run), \
+                mock.patch.object(smbprobe, "_boot_id", lambda: "arranque-1"):
+            self.rc = -9   # el proceso con el filtro murió al volver de la función
+            self.assertFalse(smbprobe.seccomp_ok(lib, 0x10))
+            self.assertFalse(smbprobe.seccomp_ok(lib, 0x10))
+            self.assertEqual(len(runs), 1)                        # una vez por arranque
+            self.assertIn(str(smbprobe.NR_URETPROBE), runs[0])
+            self.assertNotEqual(runs[0][-2], lib)                 # en una copia: un inodo que solo carga la prueba
+            with mock.patch.object(smbprobe, "_boot_id", lambda: "arranque-2"):
+                self.rc = 0
+                self.assertTrue(smbprobe.seccomp_ok(lib, 0x10))
+        self.assertEqual(sorted(os.listdir(self.tmp)), ["libauth.so", "smbprobe.json"])   # la copia, fuera
+
+    def test_b2_without_it_nothing_is_attached(self):
+        with mock.patch.object(smbprobe, "locate", lambda pid: ("/usr/lib/x/libauth.so.0", 0x10, 5, "/usr/lib/x")), \
+                mock.patch.object(smbprobe, "samba_version", lambda pid, lib: (4, 22)), \
+                mock.patch.object(smbprobe, "_kernel", lambda: (6, 12)), \
+                mock.patch.object(smbprobe.platform, "machine", lambda: "x86_64"), \
+                mock.patch.object(smbprobe, "seccomp_ok", lambda lib, off: False), \
+                mock.patch("arx.modules.bpflsm.map_create", side_effect=AssertionError("enganchado")):
+            self.assertFalse(smbprobe._attach(321, 80))
+        self.assertEqual(smbprobe.status()["why"], "seccomp")
+        self.assertIn("probado aquí", smbprobe.why_text())
 
     def test_t8_with_a_risk_nothing_is_attached_and_an_attached_probe_comes_off(self):
         attach = mock.Mock(return_value=True)

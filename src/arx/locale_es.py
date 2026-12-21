@@ -10247,8 +10247,8 @@ ES = {
         'la biblioteca de Samba que carga smbd no es un fichero de root en un directorio del sistema ({lib})',
     'smbd may run with a shadow stack and this kernel ({kernel}) cannot return from a probe in such a process: Arx puts none there':
         'smbd puede correr con pila de sombra y este núcleo ({kernel}) no sabe volver de una sonda en un proceso así: Arx no pone ninguna',
-    'smbd runs with a system call filter and this kernel ({kernel}) returns from probes with a system call: Arx puts none there':
-        'smbd corre con un filtro de llamadas al sistema y este núcleo ({kernel}) vuelve de las sondas con una llamada al sistema: Arx no pone ninguna',
+    'this kernel ({kernel}) returns from probes with a system call that a process with a system call filter may not make (tested here): Arx puts none':
+        'este núcleo ({kernel}) vuelve de las sondas con una llamada al sistema que un proceso con filtro de llamadas no puede hacer (probado aquí): Arx no pone ninguna',
     'the probe could not be attached ({error})':
         'no se pudo poner la sonda ({error})',
     'each refusal by the address of its connection':
