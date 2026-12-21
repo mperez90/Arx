@@ -79,7 +79,7 @@ def verdict(path: str) -> bool | None:
         if not provenance.available():
             return False
         real = os.path.realpath(path)
-        pkg = provenance.package_of(real) or provenance.package_of(path)
+        pkg = owner_of(path)
         if not pkg:
             return False
         ok = provenance.intact(real, pkg)
@@ -200,7 +200,7 @@ def origins() -> dict[str, bool]:
             if not os.path.exists(p):
                 continue
             try:
-                pkg = provenance.package_of(os.path.realpath(p)) or provenance.package_of(p)
+                pkg = owner_of(p)
                 if pkg and pkg.partition(":")[0] not in out:
                     out[pkg.partition(":")[0]] = bool(provenance.signed_origin(pkg, installed_only=True)[0])
             except provenance.NoAnswer:   # dpkg o apt no contestan ahora: de ese, nada (no un «no»)
@@ -217,7 +217,6 @@ def allowed_exes(report: dict | None = None) -> dict[tuple[int, int], str]:
     names = {p: name for name, paths in EXES for p in paths}
     out, allowed, unknown = {}, {}, {}
     inodes = exe_inodes(mounts)
-    _owners_at_once(inodes)
     for p, (ino, dev) in inodes.items():
         v = verdict(p)
         if v is True:
@@ -239,14 +238,45 @@ def owner_pkgs() -> list[str]:
     return sorted({v.partition(":")[0] for v in got.values() if v})
 
 
-def _owners_at_once(paths) -> None:
-    """Los dueños de todas las rutas (y de sus destinos) de una vez: un recorrido de las listas de dpkg en el gate, no
-    uno por ruta (pkgdb los guarda por generación de dpkg, y verdict los lee de ahí)."""
+_owner_mem: dict = {}   # ruta → su dueño la última vez (una actualización no cambia de dueño)
+
+
+def _list_has(name: str, paths) -> bool:
+    """¿La lista de dpkg `name` (lo que dpkg-query -S diría: «systemd» o «libc6:arm64») tiene alguna de esas rutas?
+    Un fichero, sin procesos."""
+    from arx.modules import pkgdb
     try:
-        from arx.modules import pkgdb
-        pkgdb.owners(list(dict.fromkeys(q for p in paths for q in (os.path.realpath(p), p))))
-    except Exception:  # noqa: BLE001 - sin respuesta ahora: cada verdict lo dice (None)
-        pass
+        with open(os.path.join(pkgdb.INFO_DIR, name + ".list"), "rb") as f:
+            text = f.read().decode("utf-8", "surrogateescape")
+    except OSError:
+        return False
+    want = set(paths)
+    return any(line in want for line in text.split("\n"))   # solo «\n» separa, como en pkgdb
+
+
+def owner_of(path: str) -> str | None:
+    """El paquete dueño de una ruta de EXES, como lo diría dpkg-query -S. Primero sus candidatos (el dueño de la
+    última vez y los paquetes cuyo origen dijo el guardián), mirando solo su lista de dpkg: en el gate, una
+    actualización no gasta los recorridos de todas las listas que pkgdb permite por minuto (ni espera a que vuelva a
+    haberlos). Si no es de ninguno, pkgdb. NoAnswer sube."""
+    from arx.modules import pkgdb, provenance
+    want = pkgdb.variants(path)
+    cands = [c for c in (_owner_mem.get(path),) if c] + list((provenance._told.get("pkgs") or {}))
+    seen: set = set()
+    for c in cands:
+        base = c.partition(":")[0]
+        names = [c] + sorted(os.path.basename(q)[:-len(".list")]
+                             for q in glob.glob(os.path.join(pkgdb.INFO_DIR, glob.escape(base) + ":*.list")))
+        for n in names:
+            if n not in seen:
+                seen.add(n)
+                if _list_has(n, want):
+                    _owner_mem[path] = n
+                    return n
+    pkg = provenance.package_of(os.path.realpath(path)) or provenance.package_of(path)
+    if pkg:
+        _owner_mem[path] = pkg
+    return pkg
 
 
 def holders(skip: set | None = None) -> list[dict]:

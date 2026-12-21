@@ -473,7 +473,7 @@ class TheTpmListFollowsAnUpdate(unittest.TestCase):
         stack.enter_context(mock.patch.object(tpmusers, "exe_inodes",
                                               lambda mounts=None: {self.EXE: [w.ino, 7]} if w.present else {}))
         stack.enter_context(mock.patch.object(tpmusers, "_mounts", lambda path=None: []))
-        stack.enter_context(mock.patch.object(tpmusers, "_owners_at_once", lambda paths: None))
+        stack.enter_context(mock.patch.dict(tpmusers._owner_mem, {}, clear=True))
         stack.enter_context(mock.patch.object(tpmusers, "verdict", lambda path: w.verdicts.get(w.ino)))
         stack.enter_context(mock.patch.object(provenance, "_pkg_mark", lambda pkg: list(w.mark)))
         from arx.modules import pkgseal
@@ -489,6 +489,7 @@ class TheTpmListFollowsAnUpdate(unittest.TestCase):
         k.sg.allow_tpm_exes = lambda exes: k.sg.tpm_exes.clear() or k.sg.tpm_exes.update(exes)
         k._tpm_strict = lambda: False
         k._tpm_held_told = True
+        k._persist_auth = lambda: None           # el estado del gate, en ningún disco (ni en el de otra prueba)
         return k
 
     def gate_of(self, k, service=True):
@@ -849,7 +850,9 @@ class TheVerdictSaysWhatIsNotKnownYet(unittest.TestCase):
     P = "/usr/lib/systemd/systemd-executor"
 
     def run_verdict(self, signed, unknown, intact=True, owner=lambda p: "systemd"):
-        with mock.patch.object(provenance, "available", lambda: True), \
+        with mock.patch.dict(tpmusers._owner_mem, {}, clear=True), \
+                mock.patch.dict(provenance._told, {"at": None, "pkgs": {}, "marks": {}}), \
+                mock.patch.object(provenance, "available", lambda: True), \
                 mock.patch.object(provenance, "package_of", owner), \
                 mock.patch.object(provenance, "intact", lambda path, pkg: intact), \
                 mock.patch.object(provenance, "signed_origin", lambda pkg, installed_only=False: (signed, "x")), \
@@ -872,6 +875,56 @@ class TheVerdictSaysWhatIsNotKnownYet(unittest.TestCase):
         def broken(p):
             raise RuntimeError("x")
         self.assertIs(self.run_verdict(True, False, owner=broken), False)
+
+
+class TheOwnerWithoutScanningEveryList(unittest.TestCase):
+    """tpmusers.owner_of: el dueño de un ejecutable del TPM, primero en la lista de dpkg de sus candidatos (el de la
+    última vez, los paquetes cuyo origen dijo el guardián). En el gate, recorrer todas las listas tiene un tope por
+    minuto (pkgdb.LIST_SCANS_PER_MIN) que una transacción agota: una actualización no lo necesita."""
+    P = "/usr/lib/systemd/systemd-executor"
+
+    def setUp(self):
+        import shutil
+        import tempfile
+        from arx.modules import pkgdb
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        with open(os.path.join(self.d, "systemd.list"), "w", encoding="utf-8") as f:
+            f.write("/.\n/usr\n/usr/lib/systemd/systemd\n/usr/lib/systemd/systemd-executor\n")
+        with open(os.path.join(self.d, "tpm2-abrmd.list"), "w", encoding="utf-8") as f:
+            f.write("/usr/sbin/tpm2-abrmd\n")
+        for p in (mock.patch.object(pkgdb, "INFO_DIR", self.d), mock.patch.dict(tpmusers._owner_mem, {}, clear=True),
+                  mock.patch.dict(provenance._told, {"at": None, "pkgs": {}, "marks": {}})):
+            p.start()
+            self.addCleanup(p.stop)
+        self.scans = []
+
+        def scan(path):
+            self.scans.append(path)
+            raise provenance.NoAnswer("dpkg lists: too many scans this minute")
+        p = mock.patch.object(provenance, "package_of", scan)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_the_owner_of_last_time_without_a_scan(self):
+        tpmusers._owner_mem[self.P] = "systemd"
+        self.assertEqual(tpmusers.owner_of(self.P), "systemd")
+        self.assertEqual(self.scans, [])
+
+    def test_a_package_the_guardian_spoke_of_without_a_scan(self):
+        provenance._told["pkgs"] = {"tpm2-abrmd": True}
+        self.assertEqual(tpmusers.owner_of("/usr/sbin/tpm2-abrmd"), "tpm2-abrmd")
+        self.assertEqual(self.scans, [])
+
+    def test_otherwise_pkgdb_and_its_no_answer(self):
+        with self.assertRaises(provenance.NoAnswer):
+            tpmusers.owner_of(self.P)
+        self.assertEqual(len(self.scans), 1)
+
+    def test_a_candidate_whose_list_no_longer_has_it(self):
+        tpmusers._owner_mem[self.P] = "tpm2-abrmd"
+        with self.assertRaises(provenance.NoAnswer):
+            tpmusers.owner_of(self.P)
 
 
 class WhatPid1Holds(unittest.TestCase):
