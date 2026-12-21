@@ -2228,10 +2228,11 @@ def _stop_policy(g: Gate, keeper) -> None:
             keeper.events.append({"at": time.time(), "action": "self_gate_stop_refused",
                                   "detail": str(entry.get("detail") or "")[:300]})
     try:
-        policy = selfprotect.GateStopPolicy(keeper, keeper.cfg, record=refused, on_leave=leave)
+        policy = selfprotect.GateStopPolicy(keeper, getattr(keeper, "cfg", None) or g.cfg, record=refused,
+                                            on_leave=leave)
         policy.install()
         g.stop_policy = policy
-    except (OSError, ValueError, RuntimeError) as _err:
+    except Exception as _err:  # noqa: BLE001 - sin política, el SIGTERM para como antes (_stop_on_signals)
         vitals.swallowed("gate._stop_policy", _err)
 
 
@@ -2741,6 +2742,8 @@ def run_service(cfg: dict | None = None) -> int:
         brake, g.brake = g.brake, None   # al salir, el estado dice que ya no hay freno (nadie espera su confirmación)
         if brake is not None:
             brake.close()
+        if (pol := getattr(g, "stop_policy", None)) is not None:
+            pol.close()
         if keeper is not None:
             keeper.close()
         # el escritor, despierto ya y esperado (con tope, T1): lo suyo se escribe ahora, en vida del gate, y no hasta
