@@ -2854,6 +2854,8 @@ def _vitals_tick() -> None:
     _quietly(vitals.check_disk, None)
     _quietly(vitals.check_state, None)
     _quietly(vitals.check_sensors, None)
+    from arx.modules import selfprotect
+    _quietly(selfprotect.poll_stop, None)   # R7b: un SIGTERM apuntado sin el hilo que decide, decidido aquí
     for rec in vitals.take_records():
         _quietly(lambda rec=rec: response.record(rec), None)
 
@@ -2904,11 +2906,14 @@ def _memwatch_start(cfg: dict) -> bool:
         return False
     _memwatch_on[0] = True
 
+    from arx.modules import selfprotect
+
     def loop() -> None:
         while True:
             time.sleep(vitals.MEM_CHECK_S)
             try:
                 _drain_stray_signals()   # también si el barrido está parado
+                selfprotect.poll_stop()   # R7b: el SIGTERM apuntado sin el hilo que decide, a los 10 s como mucho
                 vitals.trim_malloc()   # cada 5 min, lo que glibc retiene libre vuelve al sistema
                 act = vitals.check_memory()
             except Exception as _err:  # noqa: BLE001 - un fallo al leer el cgroup no tumba nada
@@ -2932,7 +2937,10 @@ def _memory_restart(cfg: dict, act: dict, exit_now=None) -> None:
     detail = tr("Arx restarted itself in an orderly way because of its memory ({mem}); what it keeps when stopping "
                 "was saved and systemd starts it again in seconds", mem=mem)
     if n >= 3:
-        detail += " · " + tr("{n} recent restarts: its memory keeps growing (see arx doctor)", n=n)
+        # revisión R6a: con el tope por debajo del que instala Arx, lo que se repite es el tope bajado, no que Arx crezca
+        detail += " · " + (tr("{n} recent restarts: its cap was lowered below what Arx installs (see arx doctor)", n=n)
+                           if vitals.cap_lowered(m) else
+                           tr("{n} recent restarts: its memory keeps growing (see arx doctor)", n=n))
     _quietly(lambda: response.record({"kind": "self_memory_restart", "sev": "crit" if n >= 3 else "high",
                                       "detail": detail, "reason": act.get("reason"), "anon": m.get("anon"),
                                       "cap": vitals.memory_limit(m), "events_high": m.get("events_high"),

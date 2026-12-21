@@ -322,10 +322,19 @@ def _respond_ip(finding: dict, target: dict, cfg, ttl_min) -> tuple[str, dict | 
                           group=None if ttl_min else finding.get("group")) as w:   # 03-H8: ufw sobrevive a reinicios
             if not w.ok:
                 return w.refusal, None
+            if actuators.ufw_foreign_same(ip):
+                # W2: el administrador ya tiene una regla para esa dirección: no se añade ni se registra (ufw le
+                # pondría el comentario de Arx, o la saltaría, y al caducar Arx borraría la suya o una que no existe).
+                # Salir sin commit retira la intención.
+                return (tr("IP {ip} already has a rule of yours in ufw: left as it is", ip=ip),
+                        {**revert, "existing": True})
             r = runcmd.run(["ufw", "prepend", "deny", "from", ip, "comment", actuators.UFW_COMMENT],
                                capture_output=True, text=True, timeout=15)
-            if r.returncode == 0:
+            added = actuators.ufw_added(r, revert)
+            if added:
                 w.commit()
+        if r.returncode == 0 and not added:   # W2: «Rule updated» o «Skipping» de una ajena: no es nuestra
+            return tr("IP {ip} already has a rule of yours in ufw: left as it is", ip=ip), {**revert, "existing": True}
         if r.returncode == 0:
             if not ttl_min:
                 return tr("IP {ip} blocked in ufw with no time limit, until you decide (arx blocks); only new "

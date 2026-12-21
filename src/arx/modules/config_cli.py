@@ -159,6 +159,11 @@ def _schema() -> dict[str, dict]:
                                "doc": tr("the kernel denies the TPM to whatever is neither Arx nor a known TPM user "
                                          "(systemd, crypttab, tpm2-abrmd…); off, it is only warned (arx doctor lists "
                                          "the other TPM users here)")},
+        "protect.slice_writer": {"type": "choice", "choices": ["auto", "kubelet", "none"], "default": "auto",
+                                 "harden": ["none"],   # revisión N1 de rendimiento2
+                                 "doc": tr("who writes memory.max and pids.max of system.slice outside systemd: auto (a "
+                                           "real kubelet with the cgroupfs driver), kubelet (said here) or none; those "
+                                           "two are then warned about instead of put back and guarded in the kernel")},
         "pkgseal.snapshot": {"type": "bool", "default": False,   # revisión de L3 (R9): opción explícita (privacidad)
                              "doc": tr("check package versions that no signed index keeps any more against the "
                                        "distribution's archives (snapshot.debian.org, Launchpad, snapshot.ubuntu.com); "

@@ -693,15 +693,20 @@ def self_offsets(btf: BTF) -> dict | None:
 
 
 def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, sigterm_ok: bool = True,
-               strict_slot: int | None = None) -> list:
+               strict_slot: int | None = None, target_is_task: bool = True) -> list:
     """Lo común tras saber que el destino (r8) es de Arx, con r7 = señal (o PTRACE_MARK) y el rol en [r10-8].
     `strict_slot`: con él, lo de fuera se anota igual pero solo se niega si en [r10+strict_slot] hay un 1 (T1: el
-    TPM, por omisión, se avisa)."""
+    TPM, por omisión, se avisa). `target_is_task`: r8 es el tgid de un proceso (una señal, ptrace) y «el propio
+    proceso» pasa. Si r8 es un inodo o un número de dispositivo (ficheros de cgroup, mkdir, dispositivos), no: un
+    proceso cuyo pid coincidiera con ese número (se puede buscar a base de fork) pasaba como si fuera el destino."""
     out = [
         call(HELPER_PID_TGID),
         rsh_imm(0, 32),
         mov_reg(9, 0),                          # r9 = quién lo intenta (tgid)
-        ("jeq_reg", 9, 8, "allow"),             # el propio proceso
+    ]
+    if target_is_task:
+        out += [("jeq_reg", 9, 8, "allow")]     # el propio proceso
+    out += [
         stx_w(10, 9, -12),
         ld_map_fd(1, protect_fd),
         mov_reg(2, 10), add_imm(2, -12),
@@ -818,7 +823,7 @@ def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fil
         ldx_w(3, 0, 0),
         stx_w(10, 3, -8),                      # el rol de la unidad dueña del fichero
         mov_imm(7, CG_MARK),
-        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False, target_is_task=False),
     ])
 
 
@@ -1048,7 +1053,7 @@ def mkdir_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, file
         ldx_w(3, 0, 0),
         stx_w(10, 3, -8),                      # el rol de la unidad dueña del directorio
         mov_imm(7, CG_MARK),
-        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False, target_is_task=False),
     ])
 
 
@@ -1144,7 +1149,8 @@ def devfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, de
         "own",
         ldx_w(8, 10, -36),                     # «destino»: el número del dispositivo
         mov_imm(7, DEV_MARK),
-        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=False, sigterm_ok=False, strict_slot=-40),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=False, sigterm_ok=False, strict_slot=-40,
+                   target_is_task=False),
     ]
     return assemble(parts)
 

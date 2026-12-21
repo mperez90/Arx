@@ -181,12 +181,13 @@ _NFT_ELEMENT = {"nft": lambda r: (f"block_{_proto_of(r)}", str(_port_of(r))),
                 "nft_ctr_iso": lambda r: (f"ctr_iso{_ip_of(r).version}", str(_ip_of(r))),
                 "nft_net": lambda r: (f"block_net{_net_of(r).version}", str(_net_of(r))),
                 "nft_scan": lambda r: (f"scan_block{_ip_of(r).version}", str(_ip_of(r))),
-                "nft_sshslow": lambda r: (f"sshslow{_ip_of(r).version}", str(_ip_of(r)))}
+                "nft_sshslow": lambda r: (f"sshslow{_ip_of(r).version}", str(_ip_of(r))),
+                "nft_sshslownet": lambda r: ("sshslow6n", str(_net64_of(r)))}
 
 # 05-B R1b: la preparación de los sets que la necesitan antes de reponer sus elementos, por herramienta (el registro la
 # da como `setup`). Con enlace tardío: lo que una prueba sustituya en nft también llega, y ruff ve los nombres
 SETUPS = {"nft_net": lambda: _nft_setup_net(), "nft_scan": lambda: _nft_setup_scan(),
-          "nft_sshslow": lambda: _nft_setup_sshslow()}
+          "nft_sshslow": lambda: _nft_setup_sshslow(), "nft_sshslownet": lambda: _nft_setup_sshslow_net()}
 
 
 def _element_of(r) -> tuple[str, str]:
@@ -206,6 +207,14 @@ def _net_of(r: dict):
     net = ipaddress.ip_network(raw, strict=True)
     if net.prefixlen < (16 if net.version == 4 else 32):
         raise ValueError("network too wide")
+    return net
+
+
+def _net64_of(r: dict):
+    """V1: el /64 de un freno de SSH por red, validado (IPv6, exactamente /64: nunca más ancho)."""
+    net = _net_of(r)
+    if net.version != 6 or net.prefixlen != 64:
+        raise ValueError("not a /64")
     return net
 
 
@@ -255,6 +264,9 @@ def _nft_replace(name: str, element: str, timeout: str):
         return subprocess.CompletedProcess(["nft", "-f", "-"], 1, "", str(e))
 
 
+_INTERVAL_SETS = ("block_net", "sshslow6n")   # los sets de redes (intervalos)
+
+
 def _nft_put(name: str, element: str, timeout_min: int | None):
     """Añade un elemento a un set de Arx con su plazo. Si ya estaba, `nft add` no le cambia el plazo: se cambia en una
     sola transacción (un bloqueo largo sobre uno de 60 min caducaría a los 60 min con el viejo; quitarlo y ponerlo en
@@ -262,7 +274,7 @@ def _nft_put(name: str, element: str, timeout_min: int | None):
     antiguos no aceptan quitar y poner el mismo intervalo en una transacción."""
     timeout = _native_timeout(timeout_min)
     if _NftView().state(name, element):   # revisión I: por netlink, solo ese set (sin saberlo: se añade)
-        if not name.startswith("block_net"):
+        if not name.startswith(_INTERVAL_SETS):
             r = _nft_replace(name, element, timeout)
             if r.returncode == 0:
                 return r
@@ -881,6 +893,8 @@ def _ruleset_generation() -> int | None:
 # (restore_kernel_blocks, desde el registro).
 _BLOCK_SETS = {"block_ipv4": "ipv4_addr", "block_ipv6": "ipv6_addr"}
 MIGRATE_RETRY_S = 3600.0
+MIGRATE_LOCK_S = 3.0      # V3: lo que la migración espera al cerrojo del estado
+MIGRATE_DEFER_S = 60.0    # …y si estaba ocupado, cuándo lo vuelve a intentar (el barrido siguiente)
 _migration = {"tried": float("-inf"), "done_at": float("-inf")}
 _MIGRATE_CHUNK = 500
 _DUR_RE = re.compile(r"(\d+)(ms|d|h|m|s)")
@@ -1000,8 +1014,13 @@ def migrate_block_sets(listing: str | None = None) -> bool | None:
     terse = _table_listing() if listing is None else listing
     todo = _needs_size(terse or "")
     if not todo:
+        if terse and _migration_state().exists():   # S3: ya tienen su techo (por la vía que sea): nada que avisar
+            try:
+                _migration_state().unlink()
+            except OSError:
+                pass
         return None
-    with config.locked():
+    with config.locked(timeout=MIGRATE_LOCK_S):   # V3: espera poco; si está ocupado, en el barrido siguiente
         return _migrate(todo)
 
 
@@ -1110,7 +1129,15 @@ def _nft_setup() -> bool:
         return False
     if _needs_size(ruleset) and time.monotonic() - _migration["tried"] >= MIGRATE_RETRY_S:
         _migration["tried"] = time.monotonic()   # M2: los de una versión anterior, sin techo (si nft la rechaza, en una hora)
-        migrate_block_sets(ruleset)
+        try:
+            migrate_block_sets(ruleset)
+        except config.LockTimeout as _err:   # S4/V3: el cerrojo ocupado: el montaje sigue, y se reintenta en el barrido
+            _migration["tried"] = time.monotonic() - MIGRATE_RETRY_S + MIGRATE_DEFER_S   # siguiente, no en cada llamada
+            vitals.swallowed("response._nft_setup", _err)
+        except Exception as _err:  # noqa: BLE001 - la migración nunca deja el montaje a medias
+            vitals.swallowed("response._nft_setup", _err)
+    elif not _needs_size(ruleset) and "table inet arx" in ruleset and _migration_state().exists():
+        migrate_block_sets(ruleset)   # S3: retira el aviso de un rechazo que ya no aplica
     cmds = []
     if "table inet arx" not in ruleset:
         cmds.append(["nft", "add", "table", "inet", "arx"])
@@ -1435,6 +1462,64 @@ def _nft_setup_sshslow() -> bool:
         for fam, addr in (("4", "ip"), ("6", "ip6")):
             script.append(f"add rule inet arx input ct state new tcp dport @sshports {addr} saddr @sshslow{fam} "
                           f"meter arx_sshs{fam} {{ {addr} saddr limit rate over {SSHSLOW_RATE} }} drop")
+    try:
+        r = runcmd.run(["nft", "-f", "-"], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=15)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    from arx.modules import sweepcache
+    sweepcache.forget(("nft",))
+    return r.returncode == 0
+
+
+def _sshslow_ok6() -> list[str]:
+    """W1: las direcciones IPv6 que nunca comparten el freno de su /64: los orígenes de un acceso que la base conoce, las
+    sesiones de administración recientes (ssh-peers) y lo propio del host (selfnet)."""
+    out = set()
+    try:
+        for ip in set(netmem._known_origins()) | set(selfnet.raw()):
+            c = selfnet.canon(ip)
+            if c and ":" in c and ipaddress.ip_address(c).is_global:
+                out.add(c)
+    except Exception as _err:  # noqa: BLE001 - sin saberlo, el freno del /64 no exime a nadie
+        vitals.swallowed("response._sshslow_ok6", _err)
+    return sorted(out)[:SSHSLOW_OK_MAX]
+
+
+SSHSLOW_OK_MAX = 4096
+
+
+def _nft_setup_sshslow_net() -> bool:
+    """V1/W1: el freno de SSH por /64. Un /64 es de un mismo sitio: quien rota direcciones dentro de él comparte UN límite
+    (la clave del medidor es el /64, no la dirección). Lo legítimo que haya dentro (sshslow_ok6, que se pone al día cada
+    vez) no pasa por ese límite: si no, el atacante se quedaría cada hueco y quien administra apenas entraría. Aparte
+    del freno por dirección: un nft o un kernel que no lo admita no deja al host sin aquel."""
+    if not _nft_setup_sshslow():
+        return False
+    listing = _table_listing()
+    if listing is None:
+        return False
+    script = []
+    if "set sshslow6n " not in listing:
+        script.append(f"add set inet arx sshslow6n {{ type ipv6_addr; flags interval, timeout; "
+                      f"size {_base.NFT_SET_SIZE}; }}")
+    if "set sshslow_ok6 " not in listing:
+        script.append(f"add set inet arx sshslow_ok6 {{ type ipv6_addr; size {SSHSLOW_OK_MAX}; }}")
+    ok = _sshslow_ok6()
+    script += ["flush set inet arx sshslow_ok6"] + ([f"add element inet arx sshslow_ok6 {{ {', '.join(ok)} }}"] if ok else [])
+    chain = _nft_chain(listing, "input")
+    if "@sshslow6n" in chain and "@sshslow_ok6" not in chain:   # la regla de antes, sin la excepción: se cambia
+        try:
+            handles = runcmd.run(["nft", "-a", "list", "chain", "inet", "arx", "input"], capture_output=True,
+                                 text=True, timeout=15).stdout or ""
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        for line in handles.splitlines():
+            if "@sshslow6n" in line and (m := re.search(r"# handle (\d+)\s*$", line)):
+                script.append(f"delete rule inet arx input handle {m.group(1)}")
+    if "@sshslow_ok6" not in chain:
+        script.append("add rule inet arx input ct state new tcp dport @sshports ip6 saddr @sshslow6n "
+                      "ip6 saddr != @sshslow_ok6 meter arx_sshn6 "
+                      f"{{ ip6 saddr & ffff:ffff:ffff:ffff:: limit rate over {SSHSLOW_RATE} }} drop")
     try:
         r = runcmd.run(["nft", "-f", "-"], input="\n".join(script) + "\n", capture_output=True, text=True, timeout=15)
     except (OSError, subprocess.TimeoutExpired):
