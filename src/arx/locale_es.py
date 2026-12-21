@@ -8949,6 +8949,14 @@ ES = {
     # 0.1.2 · lim-confianza
     "its signature claims key {k} but does not verify: the installed header was forged or changed":
         "su firma dice ser de la llave {k} pero no cuadra: la cabecera instalada se fabricó o se cambió",
+    "a key that was already in apt's trusted keyrings when Arx was installed and is not the distribution's: {fpr} "
+    "({files})":
+        'una llave que ya estaba en los llaveros de confianza de apt al instalar Arx y no es de la distribución: {fpr} '
+        '({files})',
+    "Arx does not use it to verify anything until someone with an account accepts it (a third-party repository you "
+    "added, or a key planted before installing Arx)":
+        'Arx no la usa para verificar nada hasta que la acepte alguien con cuenta (un repositorio de terceros que '
+        'añadiste, o una llave plantada antes de instalar Arx)',
     "a new key in apt's trusted keyrings that no verified package brought: {fpr} ({files})":
         "una llave nueva en los llaveros de confianza de apt que no trajo ningún paquete verificado: {fpr} ({files})",
     "whoever adds a key there can sign packages apt will install; Arx does not use it to verify anything until you accept it":
