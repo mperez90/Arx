@@ -1081,24 +1081,34 @@ def kubelet_installed(status_path: str | None = None) -> bool:
 
 
 def kubelet_package_file(exe: str, status_path: str | None = None, info_dir: str | None = None) -> bool:
-    """¿`exe` es el fichero del paquete kubelet, tal como lo instaló? dpkg: está en kubelet.list y su md5 es el de
-    kubelet.md5sums; rpm: está en la cabecera del paquete y su resumen es el de la cabecera. Sin procesos. En caché
-    mientras el fichero no cambie."""
+    """¿`exe` es el fichero del paquete kubelet, tal como lo instaló, y ese paquete lo verificó pkgseal contra el índice
+    firmado? (revisión R1b: la base de dpkg o rpm la puede editar root; lo que vale es el sello). dpkg: el paquete
+    «signed» en el sello, su kubelet.md5sums el sellado y el md5 de `exe` el de esa lista; rpm: «signed» y el resumen de
+    `exe` el de su cabecera. Sin procesos. En caché mientras no cambien el fichero ni el sello."""
+    from arx.modules import pkgseal
     try:
         st = os.stat(exe)
     except OSError:
         return False
-    sig = (exe, st.st_ino, st.st_size, st.st_mtime_ns)
+    try:
+        seal = os.stat(pkgseal._path()).st_mtime_ns
+    except OSError:
+        seal = None
+    sig = (exe, st.st_ino, st.st_size, st.st_mtime_ns, seal)
     if _kubelet_pkg["sig"] == sig:
         return _kubelet_pkg["ok"]
     ok = False
     status_path = status_path or DPKG_STATUS
-    if os.path.exists(status_path):
+    if pkgseal.origin("kubelet") != "signed":
+        pass   # sin verificar contra la firma (o la llave de su repositorio sin aceptar): no cuenta
+    elif os.path.exists(status_path):
         info = info_dir or DPKG_INFO
         names = [n for n in (os.listdir(info) if os.path.isdir(info) else [])
                  if n.split(":", 1)[0].removesuffix(".md5sums") == "kubelet" and n.endswith(".md5sums")]
         rel = exe.lstrip("/")
         for n in names:
+            if pkgseal.manifest_ok("kubelet", os.path.join(info, n)) is not True:
+                continue   # la lista no es la que selló pkgseal
             for line in (_read(os.path.join(info, n)) or "").splitlines():
                 digest, _, path = line.partition("  ")
                 if path.strip() == rel:
@@ -1210,7 +1220,7 @@ def effective_slice_writer(now: float | None = None) -> str | None:
         st = selfprotect.ask_gate({"op": "status"})
         if isinstance(st, dict) and "slice_writer" in st:
             who = st.get("slice_writer") or None
-        elif st is None and (accounts.gate_was_ruling() or accounts.governs_mark()):
+        elif st is None and (accounts.gate_was_ruling() or accounts.governed()):   # R2b: con cuentas, nunca el disco
             who = None
         else:
             who = slice_writer()
