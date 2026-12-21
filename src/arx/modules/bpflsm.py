@@ -767,6 +767,9 @@ def self_offsets(btf: BTF) -> dict | None:
     # pasar lo que PID 1 lanza para usar el TPM (systemd-executor, systemd-cryptsetup, tpm2-abrmd…)
     out["mm"] = btf.member("task_struct", "mm")
     out["exe_file"] = btf.member("mm_struct", "exe_file")
+    # rev-gatepin13 (N2): la generación del inodo en la clave de `exes` (un inodo liberado y reutilizado por otro
+    # fichero no es el que pasó: ni abre el TPM ni se le niega escribir)
+    out["i_generation"] = btf.member("inode", "i_generation")
     return out
 
 
@@ -1193,12 +1196,19 @@ def _exe_in(off: dict, task_reg: int, exes_fd: int, fail: str) -> list:
         ("jeq_imm", 3, 0, fail),
         ldx_w(4, 3, off["s_dev"]),
         stx_w(10, 4, -96),
-        st_w(10, -92, 0),
+        *_exe_gen(off, 1),
         ld_map_fd(1, exes_fd),
         mov_reg(2, 10), add_imm(2, -104),
         call(HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, fail),
     ]
+
+
+def _exe_gen(off: dict, inode_reg: int) -> list:
+    """La generación del inodo en [-92, -88) de la clave de `exes` (0 si este núcleo no la da por BTF)."""
+    if off.get("i_generation") is None:
+        return [st_w(10, -92, 0)]
+    return [ldx_w(4, inode_reg, off["i_generation"]), stx_w(10, 4, -92)]
 
 
 def devfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, devs_fd: int,
@@ -1281,7 +1291,7 @@ def exewrite_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, e
         ("jeq_imm", 3, 0, "allow"),
         ldx_w(4, 3, off["s_dev"]),
         stx_w(10, 4, -96),
-        st_w(10, -92, 0),
+        *_exe_gen(off, 2),
         ld_map_fd(1, exes_fd),
         mov_reg(2, 10), add_imm(2, -104),
         call(HELPER_MAP_LOOKUP),
@@ -1634,17 +1644,21 @@ class SelfGuard:
             out.append(p)
         return out
 
-    def allow_tpm_exes(self, exes: dict[tuple[int, int], str]) -> None:
-        """T1: exactamente esos ejecutables ((inodo, dispositivo del núcleo) → nombre) pasan si los lanzó PID 1."""
+    def allow_tpm_exes(self, exes: dict[tuple, str]) -> None:
+        """T1: exactamente esos ejecutables ((inodo, dispositivo del núcleo[, generación]) → nombre) pasan si los lanzó
+        PID 1. rev-gatepin13 (N2): con la generación del inodo si el núcleo la da (si no, 0 en la clave)."""
         if self.exes_fd is None:
             return
-        want = dict(list(exes.items())[:MAX_TPM_EXES])
+        gen = (getattr(self, "off", None) or {}).get("i_generation") is not None
+        want = {(int(k[0]), int(k[1]), int(k[2]) if gen and len(k) > 2 else 0): name
+                for k, name in list(exes.items())[:MAX_TPM_EXES]}
         for k in [k for k in self.tpm_exes if k not in want]:
-            map_delete(self.exes_fd, struct.pack("<QII", k[0], k[1], 0))
+            map_delete(self.exes_fd, struct.pack("<QII", k[0], k[1] & 0xFFFFFFFF, k[2] & 0xFFFFFFFF))
             self.tpm_exes.pop(k, None)
         for k, name in want.items():
             if k not in self.tpm_exes:
-                map_update(self.exes_fd, struct.pack("<QII", k[0], k[1], 0), struct.pack("<I", 1))
+                map_update(self.exes_fd, struct.pack("<QII", k[0], k[1] & 0xFFFFFFFF, k[2] & 0xFFFFFFFF),
+                           struct.pack("<I", 1))
             self.tpm_exes[k] = name
 
     def _state(self) -> None:

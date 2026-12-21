@@ -1050,10 +1050,37 @@ class WhatPid1Holds(unittest.TestCase):
             f.write("aaaa-bbbb r--p 00000000 fd:01 88782                      /usr/lib/systemd/systemd (deleted)\n"
                     "cccc-dddd r--p 00000000 fd:01 2013                       /usr/sbin/tpm2-abrmd\n"
                     "eeee-ffff r--p 00000000 fd:01 77                         /usr/lib/libc.so.6\n")
-        got = tpmusers.pid1_held(proc=d)
+        opened = []
+        ident = {f"{d}/fd/9": (88804, 5), f"{d}/exe": (88782, 6)}
+        with mock.patch.object(tpmusers, "_ident", lambda p: opened.append(p) or ident.get(p)):
+            got = tpmusers.pid1_held(proc=d)
         dev = (253 << 20) | 1
-        self.assertEqual(got, {(88804, dev): f"{d}/fd/9", (88782, dev): f"{d}/exe"},
-                         "el ejecutor de antes y el binario en ejecución; nada más")
+        self.assertEqual(got, {(88804, dev, 5): f"{d}/fd/9", (88782, dev, 6): f"{d}/exe"},
+                         "el ejecutor de antes y el binario en ejecución, con su generación; nada más")
+        self.assertEqual(sorted(opened), sorted(ident), "solo se abre lo que ya se sabe que es uno de ellos")
+
+    def test_the_generation_goes_into_the_kernel_key(self):
+        """rev-gatepin13 (N2): con la generación del inodo en la clave de `exes`, un inodo liberado y reutilizado por otro
+        fichero (lo que dpkg crea al desempaquetar) no es el que pasó: ni abre el TPM ni se le niega escribir."""
+        import struct
+        sg = bpflsm.SelfGuard.__new__(bpflsm.SelfGuard)
+        sg.exes_fd, sg.tpm_exes, sg.off = 10, {}, {"i_generation": 80}
+        seen = []
+        with mock.patch.object(bpflsm, "map_update", lambda fd, k, v: seen.append(k)), \
+                mock.patch.object(bpflsm, "map_delete", lambda fd, k: seen.append(("del", k))):
+            sg.allow_tpm_exes({(1234, (8 << 20) | 1, 777): "systemd-executor"})
+            sg.allow_tpm_exes({(1234, (8 << 20) | 1, 778): "systemd-executor"})
+        self.assertEqual(seen, [struct.pack("<QII", 1234, (8 << 20) | 1, 777),
+                                ("del", struct.pack("<QII", 1234, (8 << 20) | 1, 777)),
+                                struct.pack("<QII", 1234, (8 << 20) | 1, 778)])
+        code = bpflsm.exewrite_program({"f_mode": 8, "f_inode": 16, "i_ino": 24, "i_sb": 32, "s_dev": 40,
+                                        "i_generation": 80}, 3, 4, 5, 7)
+        ins = [code[i:i + 8] for i in range(0, len(code), 8)]
+        # ldx_w r4, [r2 + 80] (la generación del inodo) y stx_w [r10 - 92], r4
+        self.assertTrue(any(i[0] == 0x61 and i[1] == (2 << 4 | 4) and struct.unpack("<h", i[2:4])[0] == 80
+                            for i in ins))
+        self.assertTrue(any(i[0] == 0x63 and i[1] == (4 << 4 | 10) and struct.unpack("<h", i[2:4])[0] == -92
+                            for i in ins))
 
 
 class AWriteInPlaceIsSeenAtOnce(unittest.TestCase):

@@ -115,31 +115,47 @@ def exe_stats() -> dict[str, tuple[int, int, int]]:
 
 
 def exe_inodes(mounts: list | None = None) -> dict[str, list]:
-    """{ruta: [inodo, dispositivo del núcleo]} de las rutas de EXES que hay ahora (siguiendo enlaces)."""
+    """{ruta: [inodo, dispositivo del núcleo, generación]} de las rutas de EXES que hay ahora (siguiendo enlaces).
+    rev-gatepin13 (N2): la generación del inodo (la que lee el LSM), abriéndolo para leer; 0 si no la da."""
     mounts = _mounts() if mounts is None else mounts
     out = {}
     for _name, paths in EXES:
         for p in paths:
-            try:
-                st = os.stat(p)
-            except OSError:
+            got = _ident(p)
+            if got is None:
                 continue
             dev = kernel_dev_of(p, mounts)
             if dev is not None:
-                out[p] = [st.st_ino, dev]
+                out[p] = [got[0], dev, got[1]]
     return out
+
+
+def _ident(path: str) -> tuple[int, int] | None:
+    """(inodo, generación) de lo que hay en esa ruta (también /proc/1/exe o /proc/1/fd/N), abierto para leer."""
+    from arx.modules import bpflsm
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0))
+    except OSError:
+        return None
+    try:
+        return os.fstat(fd).st_ino, bpflsm.file_generation(fd)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
 
 EXECUTOR = ("/usr/lib/systemd/systemd-executor", "/lib/systemd/systemd-executor")
 
 
-def pid1_held(proc: str = "/proc/1", limit: int = 4096) -> dict[tuple[int, int], str]:
-    """{(inodo, dispositivo del núcleo): ruta por la que leerlo} de lo que PID 1 sigue usando de EXES aunque ya no esté
-    en su ruta: tras una actualización, systemd sigue con su binario de antes y con el systemd-executor de antes (lo
-    abre al arrancar con O_PATH|O_CLOEXEC y lanza con él cada servicio) hasta que se re-ejecuta. Cuenta su ejecutable
-    (maps y exe) y, de sus descriptores, solo el del ejecutor: su ruta exacta y los flags con que lo abre systemd (lo
-    que un servicio deje a PID 1 por FDSTORE o sd_notify no cuenta). Sin seguir los enlaces mágicos: readlink, fdinfo
-    y maps; la ruta que devuelve (/proc/1/exe, /proc/1/fd/N) es por donde se vuelve a leer su contenido."""
+def pid1_held(proc: str = "/proc/1", limit: int = 4096) -> dict[tuple[int, int, int], str]:
+    """{(inodo, dispositivo del núcleo, generación): ruta por la que leerlo} de lo que PID 1 sigue usando de EXES
+    aunque ya no esté en su ruta: tras una actualización, systemd sigue con su binario de antes y con el systemd-executor
+    de antes (lo abre al arrancar con O_PATH|O_CLOEXEC y lanza con él cada servicio) hasta que se re-ejecuta. Cuenta su
+    ejecutable (maps y exe) y, de sus descriptores, solo el del ejecutor: su ruta exacta y los flags con que lo abre
+    systemd (lo que un servicio deje a PID 1 por FDSTORE o sd_notify no cuenta). Qué es cada uno, por readlink, fdinfo y
+    maps; solo lo que ya se sabe que es uno de esos ejecutables se abre para leer (su generación), por la ruta que
+    devuelve (/proc/1/exe, /proc/1/fd/N), que es por donde se vuelve a leer su contenido."""
     want = {q for _n, ps in EXES for q in ps}
     out: dict[tuple[int, int], str] = {}
     devs = dict(_mount_ids(f"{proc}/mountinfo"))
@@ -167,7 +183,9 @@ def pid1_held(proc: str = "/proc/1", limit: int = 4096) -> dict[tuple[int, int],
         if flags & ~0o400000 & ~0o100000 != want_flags:   # O_LARGEFILE (aarch64, x86_64) aparte
             continue
         if mid in devs:
-            out[(ino, devs[mid])] = f"{proc}/fd/{n}"
+            got = _ident(f"{proc}/fd/{n}")
+            if got is not None and got[0] == ino:
+                out[(ino, devs[mid], got[1])] = f"{proc}/fd/{n}"
     try:
         exe = os.readlink(f"{proc}/exe").removesuffix(" (deleted)")
     except OSError:
@@ -179,7 +197,9 @@ def pid1_held(proc: str = "/proc/1", limit: int = 4096) -> dict[tuple[int, int],
                     parts = line.split(None, 5)
                     if len(parts) == 6 and parts[5].strip().removesuffix(" (deleted)") == exe and ":" in parts[3]:
                         major, minor = (int(x, 16) for x in parts[3].split(":", 1))
-                        out[(int(parts[4]), (major << 20) | minor)] = f"{proc}/exe"
+                        got = _ident(f"{proc}/exe")
+                        if got is not None and got[0] == int(parts[4]):
+                            out[(int(parts[4]), (major << 20) | minor, got[1])] = f"{proc}/exe"
                         break
         except (OSError, ValueError):
             pass
@@ -230,21 +250,22 @@ def origins() -> dict[str, bool]:
 
 
 
-def allowed_exes(report: dict | None = None) -> dict[tuple[int, int], str]:
-    """{(inodo, dispositivo del núcleo): nombre} de los ejecutables de EXES que hay aquí (siguiendo enlaces) y que son,
-    sin tocar, los de un paquete firmado (M1: la ruta sola no basta). Con `report`: «inodes» (las rutas de ahora),
-    «allowed» y «unknown» (las que todavía no tienen veredicto), {ruta: [inodo, dispositivo]}."""
+def allowed_exes(report: dict | None = None) -> dict[tuple[int, int, int], str]:
+    """{(inodo, dispositivo del núcleo, generación): nombre} de los ejecutables de EXES que hay aquí (siguiendo
+    enlaces) y que son, sin tocar, los de un paquete firmado (M1: la ruta sola no basta). Con `report`: «inodes» (las
+    rutas de ahora), «allowed» y «unknown» (las que todavía no tienen veredicto), {ruta: [inodo, dispositivo,
+    generación]}."""
     mounts = _mounts()
     names = {p: name for name, paths in EXES for p in paths}
     out, allowed, unknown = {}, {}, {}
     inodes = exe_inodes(mounts)
-    for p, (ino, dev) in inodes.items():
+    for p, ident in inodes.items():
         v = verdict(p)
         if v is True:
-            out[(ino, dev)] = names[p]
-            allowed[p] = [ino, dev]
+            out[tuple(ident)] = names[p]
+            allowed[p] = list(ident)
         elif v is None:
-            unknown[p] = [ino, dev]
+            unknown[p] = list(ident)
     if report is not None:
         report.update(inodes=inodes, allowed=allowed, unknown=unknown)
     return out
@@ -342,11 +363,8 @@ def excepted(info: dict, exes: dict | None = None) -> bool:
     if info.get("ppid") != 1 or not info.get("exe"):
         return False
     exes = allowed_exes() if exes is None else exes
-    try:
-        st = os.stat(info["exe"])
-    except OSError:
-        return False
-    return (st.st_ino, kernel_dev_of(info["exe"])) in exes
+    got = _ident(info["exe"])
+    return got is not None and (got[0], kernel_dev_of(info["exe"]), got[1]) in exes
 
 
 def detect() -> list[dict]:
