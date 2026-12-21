@@ -61,7 +61,7 @@ class _Live(unittest.TestCase):
         smbprobe._layout.update(ok=0, bad=0)
         smbprobe._last.clear()
         self.maps = {MAP: {}, PEER: {}, IPS: {}}
-        self.alive, self.real, self.socks, self.closed = set(), set(), {}, []
+        self.alive, self.real, self.socks, self.closed, self.kid_why = set(), set(), {}, [], {}
         for name, fn in (("map_items", lambda fd, ks, vs, limit=0: dict(self.maps[fd])),
                          ("map_delete", lambda fd, key: self.maps[fd].pop(key, None) is not None)):
             p = mock.patch(f"arx.modules.bpflsm.{name}", fn)
@@ -69,7 +69,8 @@ class _Live(unittest.TestCase):
             self.addCleanup(p.stop)
         for name, fn in (("_alive", lambda pid: pid in self.alive), ("genuine", lambda pid: pid in self.real),
                          ("clients", lambda pid, ports, cache=None: set(self.socks.get(pid, ()))),
-                         ("_close_entry", lambda: self.closed.append(True) or smbprobe._live.update(eperf=None))):
+                         ("_close_entry", lambda: self.closed.append(True) or smbprobe._live.update(eperf=None)),
+                         ("proc_trust", lambda pid, main=True: list(self.kid_why.get(pid, ())))):
             p = mock.patch.object(smbprobe, name, fn)
             p.start()
             self.addCleanup(p.stop)

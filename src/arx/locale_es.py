@@ -10562,14 +10562,10 @@ ES = {
         'no se pudo probar si este núcleo ({kernel}) deja volver de una sonda a un proceso con filtro de llamadas ({reason}): Arx no pone ninguna hasta poder probarlo',
     'without BTF, a refusal counts only while its smbd is still alive with that connection':
         'sin BTF, un rechazo solo cuenta mientras su smbd sigue vivo con esa conexión',
-    'its {what} cannot be read':
-        'no se puede leer su {what}',
     "Samba's refusals are not counted inside smbd: its main process ({pid}) is not trusted: {why}":
         'los rechazos de Samba no se cuentan dentro de smbd: su proceso principal ({pid}) no es de fiar: {why}',
     'it is not from any package':
         'no es de ningún paquete',
-    'its package is not verified against a signature':
-        'su paquete no está verificado contra una firma',
     'its package is not verified yet':
         'su paquete aún no está verificado',
     'it cannot be proven intact':
@@ -10582,8 +10578,6 @@ ES = {
         'memoria ejecutable que no es de un fichero ({range})',
     'code from a memory file ({path})':
         'código de un fichero en memoria ({path})',
-    'uses a file replaced on disk, restart smbd ({path})':
-        'usa un fichero sustituido en disco; reinicia smbd ({path})',
     'its executable {path}: {state}':
         'su ejecutable {path}: {state}',
     'the library {path}: {state}':
@@ -10612,4 +10606,28 @@ ES = {
     "puts the new one in use":
         "un usuario del TPM es lo que instaló su paquete firmado, sin tocar; si actualizaste systemd, «systemctl "
         "daemon-reexec» pone en uso el nuevo",
+    'its {what} cannot be read ({error})':
+        'no se puede leer su {what} ({error})',
+    'its package does not match what its distribution signed':
+        'su paquete no es el que firmó su distribución',
+    'uses a file replaced on disk that Arx had not verified ({path})':
+        'usa un fichero sustituido en disco que Arx no había verificado ({path})',
+    'library updated on disk, restart smbd ({path})':
+        'biblioteca actualizada en disco, reinicia smbd ({path})',
+    'its code in memory was rewritten ({path}, {kb} kB)':
+        'su código en memoria fue reescrito ({path}, {kb} kB)',
+    'smbd ({pid}) still uses libraries that were updated on disk: {why}':
+        'smbd ({pid}) sigue usando bibliotecas que se actualizaron en disco: {why}',
+    "it keeps counting Samba's refusals inside smbd; restarting smbd loads the new version":
+        'sigue contando los rechazos de Samba dentro de smbd; al reiniciar smbd carga la versión nueva',
+    'checking the main smbd takes {ms} ms per sweep':
+        'comprobar el smbd principal cuesta {ms} ms por barrido',
+    "Samba's refusals are not counted inside smbd until Arx verifies the packages of what smbd ({pid}) loads: {why}":
+        'los rechazos de Samba no se cuentan dentro de smbd hasta que Arx verifique los paquetes de lo que carga smbd ({pid}): {why}',
+    'after an update, the new libraries are verified against their signed packages first':
+        'tras una actualización, las bibliotecas nuevas se verifican antes contra sus paquetes firmados',
+    "Samba's refusals are not counted inside smbd: Arx cannot read what smbd ({pid}) loads: {why}":
+        'los rechazos de Samba no se cuentan dentro de smbd: Arx no puede leer lo que carga smbd ({pid}): {why}',
+    'a security profile (such as AppArmor) for smbd that does not let root read its /proc':
+        'un perfil de seguridad (como AppArmor) para smbd que no deja a root leer su /proc',
 }

@@ -31,9 +31,14 @@ vuelve a poner en el barrido siguiente (T4). Lo que no se puede se dice en docto
 
 El smbd principal entra en el mapa del núcleo (y sus hijos cuentan) solo si en cada barrido: su entorno no lleva
 LD_PRELOAD, LD_LIBRARY_PATH ni LD_AUDIT; nadie lo traza (TracerPid 0); su ejecutable y todo lo ejecutable que tiene
-cargado son ficheros intactos de paquetes verificados (pkgseal; la cabecera firmada en rpm) o de la propia Samba si no
-es de paquete; y no tiene memoria ejecutable anónima, memfd ni ficheros borrados. Si no, sale un aviso
-(smbd_untrusted), salvo por lo que aún no se puede juzgar (un paquete por verificar), que solo se dice en status.
+cargado son ficheros intactos de paquetes verificados (pkgseal, también «local» intacto; la cabecera firmada en rpm)
+o de la propia Samba si no es de paquete; no tiene memoria ejecutable anónima ni memfd; y (octava revisión) en sus
+zonas de código con fichero smaps no da páginas anónimas (código reescrito por /proc/<pid>/mem o process_vm_writev),
+salvo la que copia la propia sonda. Una biblioteca sustituida en disco que ya dio «ok» por su inodo (map_files) sigue
+valiendo: tras actualizar glibc sin reiniciar smbd se sigue contando, con un aviso bajo. El hijo vivo que cuenta pasa
+las mismas comprobaciones, y mientras no haya un principal admitido no cuenta nada de lo leído. El aviso
+(smbd_untrusted) es alto por lo inyectado o cambiado, medio si su /proc no se puede leer (un perfil de AppArmor), bajo
+por lo actualizado en disco e informativo por lo que aún no está verificado.
 """
 from __future__ import annotations
 
@@ -62,8 +67,11 @@ SMBD_COMM = 0x64626D73   # «smbd»: los 4 primeros bytes del nombre del hilo, e
 MAX_EXES = 16
 TRUST_ENV = (b"LD_PRELOAD", b"LD_LIBRARY_PATH", b"LD_AUDIT")
 SPECIAL_MAPS = ("[vdso]", "[vsyscall]", "[uprobes]", "[vectors]", "[sigpage]")   # del núcleo, no código cargado
-TRUST_LEVELS = ("signed", "launchpad", "tofu", "accepted")   # pkgseal: lo que se puede comparar con lo sellado
-QUIET = ("pending", "unproven")                               # sin aviso: aún no se puede juzgar
+# pkgseal: lo que se puede comparar con lo sellado. «local» (un .deb sin índice firmado) intacto es lo mismo que «tofu»:
+# lo que había cuando Arx lo selló (hallazgo 4 de la octava revisión)
+TRUST_LEVELS = ("signed", "launchpad", "tofu", "accepted", "local")
+QUIET = ("pending", "unproven")                               # aviso informativo: aún no se puede juzgar
+OK_INODES_MAX = 1024
 NR_URETPROBE = 335       # x86_64 (Linux 6.11+): la llamada al sistema con la que vuelve una sonda de vuelta
 # Samba (auth/common_auth.h, lib/tsocket): auth_usersupplied_info.remote_host (+8) → tsocket_address.private_data (+16)
 # → tsocket_address_bsd.u (+8): una sockaddr_in (familia, puerto, IPv4 en +4) o sockaddr_in6 (IPv6 en +8). Iguales en
@@ -864,7 +872,7 @@ def _attach(pid: int, rc: int) -> bool:
     _layout.update(ok=0, bad=0)
     mode = ("address" if known else "probation") if _live["eperf"] is not None else "process"
     vtext = ".".join(map(str, version)) if version else "?"
-    _live.update(lib=lib, ino=ino, why=None, retry=RETRY_S, mode=mode, known=known, version=vtext,
+    _live.update(lib=lib, ino=ino, off=off, why=None, retry=RETRY_S, mode=mode, known=known, version=vtext,
                  lineage=exe_off is not None)
     _note(True, None, lib=shown, mode=mode, mode_why="entry" if entry_error else (None if exe_off else "nobtf"),
           mode_args={"error": entry_error, "version": vtext} if entry_error else {"version": vtext})
@@ -971,7 +979,7 @@ def file_verdicts(paths: list[str], own: str | None = None) -> dict[str, str]:
         else:
             lvl = None if rpm else pkgseal.level(pkg)
             if not rpm and lvl not in TRUST_LEVELS:
-                v = "pending" if lvl in (None, "pending") else "unsigned"
+                v = "pending" if lvl in (None, "pending") else "unsigned"   # mismatch: la distribución firmó otro
             else:
                 ok = provenance.intact(p, pkg)
                 v = "ok" if ok is True else "changed" if ok is False else "unproven"
@@ -980,20 +988,64 @@ def file_verdicts(paths: list[str], own: str | None = None) -> dict[str, str]:
             while len(_verdicts) > 2048:
                 _verdicts.pop(next(iter(_verdicts)))
             _verdicts[p] = (sig, v)
+        if v == "ok" and sig is not None:
+            _remember_ok((sig[0], sig[1]))
     return out
 
 
-def main_trust(pid: int) -> list[tuple[str, dict]]:
-    """Hallazgo de la octava revisión: ¿se puede admitir este smbd principal? [(código, datos)] de lo que no cumple;
-    vacío si cumple. Su entorno sin LD_PRELOAD, LD_LIBRARY_PATH ni LD_AUDIT; sin nadie que lo traza (TracerPid 0);
-    su ejecutable y todo lo ejecutable que tiene cargado, ficheros de paquetes verificados (o de la propia Samba si no
-    es de paquete), sin memoria ejecutable anónima, memfd ni ficheros borrados."""
+_ok_inodes: set[tuple[int, int]] = set()   # (dispositivo, inodo) de lo que ya dio «ok»: sigue valiendo «(deleted)»
+
+
+def _remember_ok(key: tuple[int, int]) -> None:
+    """Hallazgo 2 (octava revisión): el inodo de un fichero que dio «ok». Si luego se sustituye en disco (una
+    actualización sin reiniciar smbd), lo que smbd sigue teniendo cargado es ese mismo inodo: sigue valiendo."""
+    if not _ok_inodes:
+        _ok_inodes.update(tuple(x) for x in (status().get("ok_inodes") or []) if isinstance(x, list) and len(x) == 2)
+    if key in _ok_inodes:
+        return
+    _ok_inodes.add(key)
+    while len(_ok_inodes) > OK_INODES_MAX:
+        _ok_inodes.pop()
+    st = status()
+    st["ok_inodes"] = sorted(list(k) for k in _ok_inodes)
+    try:
+        config.write_json(config.state_dir() / STATE, st)
+    except OSError:
+        pass
+
+
+def _was_ok(path: str) -> bool:
+    """¿Es (por su inodo, por /proc/<pid>/map_files o /proc/<pid>/exe) un fichero que ya dio «ok»?"""
+    if not _ok_inodes:
+        _ok_inodes.update(tuple(x) for x in (status().get("ok_inodes") or []) if isinstance(x, list) and len(x) == 2)
+    try:
+        st = os.stat(path)
+    except OSError:
+        return False
+    return (st.st_dev, st.st_ino) in _ok_inodes
+
+
+def _page_kb() -> int:
+    try:
+        return max(4, os.sysconf("SC_PAGE_SIZE") // 1024)
+    except (ValueError, OSError):
+        return 4
+
+
+def proc_trust(pid: int, main: bool = True) -> list[tuple[str, dict]]:
+    """¿Se puede fiar de este smbd? [(código, datos)] de lo que no cumple; vacío si cumple. Su entorno sin LD_PRELOAD,
+    LD_LIBRARY_PATH ni LD_AUDIT; nadie que lo traza (TracerPid 0); su ejecutable y todo lo ejecutable que tiene
+    cargado, ficheros de paquetes verificados (o de la propia Samba si no es de paquete); sin memoria ejecutable
+    anónima ni memfd; y (hallazgo 1 de la octava revisión) sin código reescrito en memoria: en una zona ejecutable con
+    fichero, smaps no da páginas anónimas, salvo la que copia la propia sonda en la biblioteca sondeada. Un fichero
+    sustituido en disco que ya dio «ok» por su inodo sigue valiendo («updated», no impide contar). `main`: el
+    principal (o un hijo vivo, con las mismas comprobaciones)."""
     why: list[tuple[str, dict]] = []
     try:
         with open(f"{PROC}/{pid}/environ", "rb") as f:
             env = f.read(1 << 20).split(b"\0")
-    except OSError:
-        return [("unreadable", {"what": "environ"})]
+    except OSError as e:
+        return [("unreadable", {"what": "environ", "error": e.strerror or type(e).__name__})]
     for item in env:
         k, _, v = item.partition(b"=")
         if k in TRUST_ENV and v.strip():
@@ -1003,16 +1055,40 @@ def main_trust(pid: int) -> list[tuple[str, dict]]:
         why.append(("traced", {"tracer": tracer}))
     exe = _exe(pid) or ""
     try:
-        with open(f"{PROC}/{pid}/maps", encoding="utf-8", errors="replace", newline="\n") as f:
+        with open(f"{PROC}/{pid}/smaps", encoding="utf-8", errors="replace", newline="\n") as f:
             lines = f.read().split("\n")
-    except OSError:
-        return why + [("unreadable", {"what": "maps"})]
+    except OSError as e:
+        return why + [("unreadable", {"what": "smaps", "error": e.strerror or type(e).__name__})]
     files: list[str] = []
-    for line in lines:
+    page = _page_kb()
+    probe_ino, probe_off = _live.get("ino"), _live.get("off")
+    vma = None
+    for line in lines + [""]:
         part = line.split(None, 5)
-        if len(part) < 5 or "x" not in part[1]:
+        is_head = len(part) >= 5 and "-" in part[0] and len(part[1]) == 4
+        if not is_head:
+            if vma is not None and line.startswith("Anonymous:"):
+                try:
+                    vma["anon"] = int(line.split()[1])
+                except (IndexError, ValueError):
+                    pass
+            if line:
+                continue
+        if vma is not None and vma["file"] and vma["anon"]:   # el código de un fichero, con páginas propias
+            allow = page if (probe_ino is not None and vma["ino"] == probe_ino and probe_off is not None and
+                             vma["off"] <= probe_off < vma["off"] + vma["size"]) else 0
+            if vma["anon"] > allow:
+                why.append(("rewritten", {"path": vma["path"], "kb": str(vma["anon"])}))
+        vma = None
+        if not is_head or "x" not in part[1]:
             continue
         path = part[5].strip() if len(part) > 5 else ""
+        try:
+            lo, hi = (int(x, 16) for x in part[0].split("-"))
+            vma = {"file": False, "anon": 0, "path": path, "ino": int(part[4]), "off": int(part[2], 16),
+                   "size": hi - lo}
+        except ValueError:
+            vma = None
         if path in SPECIAL_MAPS:
             continue
         if not path or path.startswith("["):
@@ -1020,11 +1096,19 @@ def main_trust(pid: int) -> list[tuple[str, dict]]:
         elif path.startswith("/memfd:"):
             why.append(("memfd", {"path": path}))
         elif path.endswith(" (deleted)"):
-            why.append(("deleted", {"path": path.removesuffix(" (deleted)")}))
-        elif path not in files:
-            files.append(path)
+            real = path.removesuffix(" (deleted)")
+            code = "updated" if _was_ok(f"{PROC}/{pid}/map_files/{part[0]}") else "deleted"
+            if (code, {"path": real}) not in why:
+                why.append((code, {"path": real}))
+            if vma is not None:
+                vma["file"] = True
+        else:
+            if vma is not None:
+                vma["file"] = True
+            if path not in files:
+                files.append(path)
     if exe.endswith(" (deleted)"):
-        why.append(("deleted", {"path": exe.removesuffix(" (deleted)")}))
+        why.append(("updated" if _was_ok(f"{PROC}/{pid}/exe") else "deleted", {"path": exe.removesuffix(" (deleted)")}))
     elif exe and exe not in files:
         files.insert(0, exe)
     own = None
@@ -1043,17 +1127,28 @@ def main_trust(pid: int) -> list[tuple[str, dict]]:
     return why
 
 
+def main_trust(pid: int) -> list[tuple[str, dict]]:
+    """El smbd principal (hallazgo de la octava revisión): proc_trust del principal."""
+    return proc_trust(pid, main=True)
+
+
+def blocking(why: list[tuple[str, dict]]) -> list[tuple[str, dict]]:
+    """Lo que impide admitirlo: todo menos «updated» (una biblioteca actualizada en disco que ya dio «ok»)."""
+    return [(c, a) for c, a in why if c != "updated"]
+
+
 def _fill_mains(pid: int | None) -> None:
     """Los principales de verdad, en el mapa del núcleo: solo los que pasan main_trust (el resto, con su porqué, en
     _live["untrusted"], para el aviso, doctor y status)."""
     from arx.modules import bpflsm
     t0 = time.monotonic()
     cand = set(list(mains(pid))[:MAX_EXES])
-    bad = {k: why for k in cand if (why := main_trust(k))}
-    want = cand - set(bad)
+    seen = {k: main_trust(k) for k in cand}
+    bad = {k: why for k, why in seen.items() if why}
+    want = {k for k in cand if not blocking(seen[k])}
     _live["trust_ms"] = round((time.monotonic() - t0) * 1000, 1)
     _live["trusted"], _live["untrusted"] = want, bad
-    _note_trust(bad)
+    _note_trust({k: blocking(v) for k, v in bad.items() if blocking(v)}, _live["trust_ms"])
     if _live.get("mains") is None:
         return
     for k in _live["main_keys"] - want:
@@ -1067,40 +1162,76 @@ def _fill_mains(pid: int | None) -> None:
             continue
 
 
-def _note_trust(bad: dict) -> None:
+def _bucket(ms: float) -> float:
+    """El coste, redondeado (lo que se guarda solo cambia cuando cambia de verdad)."""
+    return round(ms) if ms < 10 else round(ms, -1) if ms < 100 else round(ms, -2)
+
+
+def _note_trust(bad: dict, ms: float | None = None) -> None:
     st = status()
-    codes = sorted({(c, a.get("path") or a.get("var") or a.get("range") or "") for why in bad.values() for c, a in why})
+    codes = sorted({(c, a.get("path") or a.get("var") or a.get("range") or a.get("what") or "")
+                    for why in bad.values() for c, a in why})
     want = [list(x) for x in codes[:16]]
-    if st.get("untrusted", []) != want:
-        st["untrusted"] = want
+    cost = _bucket(ms) if ms is not None else st.get("trust_ms")
+    if st.get("untrusted", []) != want or st.get("trust_ms") != cost:
+        st["untrusted"], st["trust_ms"] = want, cost
         try:
             config.write_json(config.state_dir() / STATE, st)
         except OSError:
             pass
 
 
+_SEV = ("info", "low", "med", "high")
+
+
+def _sev_of(code: str, a: dict) -> str:
+    if code == "updated":
+        return "low"                       # hallazgo 2: actualizada en disco; sigue contando
+    if code == "unreadable":
+        return "med"                       # hallazgo 5: un perfil (AppArmor) que no deja leer su /proc
+    if code in ("lib", "exe") and a.get("state") in QUIET:
+        return "info"                      # hallazgo 3: aún sin verificar (tras actualizar)
+    return "high"
+
+
 def findings() -> list[dict]:
-    """El aviso: un smbd principal que no se admite (salvo lo que aún no se puede juzgar, QUIET)."""
+    """El aviso de un smbd (principal, o hijo vivo con rechazos) del que no se puede fiar: alto por lo inyectado o
+    cambiado, medio si su /proc no se puede leer, bajo por una biblioteca actualizada en disco sin reiniciar smbd (que
+    sigue contando) e informativo por lo que aún no está verificado."""
     out = []
-    for pid, why in sorted((_live.get("untrusted") or {}).items()):
-        loud = [(c, a) for c, a in why if not (c in ("lib", "exe") and a.get("state") in QUIET)]
-        if not loud:
+    every = {**(_live.get("untrusted") or {}), **(_live.get("untrusted_kids") or {})}
+    for pid, why in sorted(every.items()):
+        if not why:
             continue
-        sev = "low" if all(c == "deleted" for c, _a in loud) else "high"
-        detail = tr("Samba's refusals are not counted inside smbd: its main process ({pid}) is not trusted: {why}",
-                    pid=pid, why="; ".join(trust_text(c, a) for c, a in loud[:6]))
-        out.append({"sev": sev, "kind": "smbd_untrusted", "detail": detail,
-                    "why": tr("a main smbd started with an injected library, traced, or running code that is not from "
-                              "its packages could make its children count refusals for anyone"),
+        sev = max((_sev_of(c, a) for c, a in why), key=_SEV.index)
+        shown = sorted(why, key=lambda x: -_SEV.index(_sev_of(*x)))[:6]
+        text = "; ".join(trust_text(c, a) for c, a in shown)
+        if sev == "low":
+            detail = tr("smbd ({pid}) still uses libraries that were updated on disk: {why}", pid=pid, why=text)
+            why_t = tr("it keeps counting Samba's refusals inside smbd; restarting smbd loads the new version")
+        elif sev == "info":
+            detail = tr("Samba's refusals are not counted inside smbd until Arx verifies the packages of what smbd "
+                        "({pid}) loads: {why}", pid=pid, why=text)
+            why_t = tr("after an update, the new libraries are verified against their signed packages first")
+        elif sev == "med":
+            detail = tr("Samba's refusals are not counted inside smbd: Arx cannot read what smbd ({pid}) loads: {why}",
+                        pid=pid, why=text)
+            why_t = tr("a security profile (such as AppArmor) for smbd that does not let root read its /proc")
+        else:
+            detail = tr("Samba's refusals are not counted inside smbd: its main process ({pid}) is not trusted: {why}",
+                        pid=pid, why=text)
+            why_t = tr("a main smbd started with an injected library, traced, or running code that is not from "
+                       "its packages could make its children count refusals for anyone")
+        out.append({"sev": sev, "kind": "smbd_untrusted", "detail": detail, "why": why_t,
                     "target": {"pid": pid, "exe": _exe(pid), "service": "smb"},
-                    "fp_key": "smbd_untrusted|" + "|".join(sorted({f"{c}:{a.get('path') or a.get('var') or ''}"
-                                                                    for c, a in loud}))})
+                    "fp_key": "smbd_untrusted|" + "|".join(sorted({f"{c}:{a.get('path') or a.get('var') or a.get('what') or ''}"
+                                                                    for c, a in why}))})
     return out
 
 
 def trust_text(code: str, a: dict) -> str:
     st = {"unowned": tr("it is not from any package"), "changed": tr("changed since its package installed it"),
-          "unsigned": tr("its package is not verified against a signature"),
+          "unsigned": tr("its package does not match what its distribution signed"),
           "pending": tr("its package is not verified yet"), "unproven": tr("it cannot be proven intact")}
     if code == "env":
         return tr("started with {var} in its environment", var=_v(a, "var"))
@@ -1111,12 +1242,16 @@ def trust_text(code: str, a: dict) -> str:
     if code == "memfd":
         return tr("code from a memory file ({path})", path=_v(a, "path"))
     if code == "deleted":
-        return tr("uses a file replaced on disk, restart smbd ({path})", path=_v(a, "path"))
+        return tr("uses a file replaced on disk that Arx had not verified ({path})", path=_v(a, "path"))
+    if code == "updated":
+        return tr("library updated on disk, restart smbd ({path})", path=_v(a, "path"))
+    if code == "rewritten":
+        return tr("its code in memory was rewritten ({path}, {kb} kB)", path=_v(a, "path"), kb=_v(a, "kb"))
     if code == "exe":
         return tr("its executable {path}: {state}", path=_v(a, "path"), state=st.get(a.get("state"), "?"))
     if code == "lib":
         return tr("the library {path}: {state}", path=_v(a, "path"), state=st.get(a.get("state"), "?"))
-    return tr("its {what} cannot be read", what=_v(a, "what"))
+    return tr("its {what} cannot be read ({error})", what=_v(a, "what"), error=_v(a, "error"))
 
 
 def _to_process(n: int) -> None:
@@ -1245,6 +1380,19 @@ def take(ports: set[int], assured=None) -> tuple[dict[str, int], dict[str, int]]
     shared: dict[str, int] = {}
     cache: dict = {}
     seen = multi = None
+    kids: dict[int, bool] = {}
+    _live["untrusted_kids"] = {}
+    none_trusted = _live.get("trusted") is not None and not _live["trusted"]
+
+    def kid_ok(tgid: int) -> bool:
+        """Hallazgo 1b (octava revisión): el hijo vivo que cuenta, con las mismas comprobaciones que el principal (un
+        módulo que solo cargan los hijos, código reescrito en uno de ellos)."""
+        if tgid not in kids:
+            why = blocking(proc_trust(tgid, main=False))
+            kids[tgid] = not why
+            if why:
+                _live["untrusted_kids"][tgid] = why
+        return kids[tgid]
     if _live["ips"] is not None:
         try:
             items = bpflsm.map_items(_live["ips"], 24, 8, limit=MAP_MAX)
@@ -1255,7 +1403,11 @@ def take(ports: set[int], assured=None) -> tuple[dict[str, int], dict[str, int]]
             tgid, n, ip = struct.unpack_from("<I", key)[0], struct.unpack("<Q", val)[0], _ip16(key[8:24])
             if not ip or not n:
                 continue
+            if none_trusted:   # el principal no se admite ahora: nada de lo leído cuenta (hallazgo 1c)
+                continue
             v = verify(tgid, ip, ports, cache)
+            if v in ("ok", "unmatched") and not kid_ok(tgid):
+                continue
             if v == "ok":
                 _layout["ok"] += 1
                 out[ip] = out.get(ip, 0) + int(n)
@@ -1292,7 +1444,7 @@ def take(ports: set[int], assured=None) -> tuple[dict[str, int], dict[str, int]]
     for key, val in items.items():
         tgid, n = struct.unpack("<I", key)[0], struct.unpack("<Q", val)[0]
         new = n - _last.get(tgid, 0)
-        if new > 0 and genuine(tgid):
+        if new > 0 and not none_trusted and genuine(tgid) and kid_ok(tgid):
             peers = clients(tgid, ports, cache) or set()
             if multi is None:
                 multi = multichannel()
@@ -1333,9 +1485,11 @@ def mode_text(st: dict | None = None) -> str:
     text = _fmt(MODE, st.get("mode"), st.get("mode_args")) or ""
     why = _fmt(MODE_WHY, st.get("mode_why"), st.get("mode_args"))
     text = f"{text} ({why})" if text and why else text
+    if isinstance(st.get("trust_ms"), (int, float)) and text:
+        text += " · " + tr("checking the main smbd takes {ms} ms per sweep", ms=st["trust_ms"])
     bad = [x for x in (st.get("untrusted") or []) if isinstance(x, list) and len(x) == 2 and isinstance(x[0], str)]
     if bad:
         text += " · " + tr("nothing counts while the main smbd is not trusted: {why}",
                            why="; ".join(trust_text(c, {"path": d, "var": d, "range": d, "tracer": d, "what": d,
-                                                        "state": "?"}) for c, d in bad[:4]))
+                                                        "state": "?", "kb": "?", "error": "?"}) for c, d in bad[:4]))
     return text

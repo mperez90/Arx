@@ -21,7 +21,9 @@ Necesita root (una VM desechable) y Samba (smbd y smbclient; impacket, si está,
      tampoco los de su conexión; sin ptrace, vuelven a contar (hallazgo 2);
   D4. un smbd principal arrancado con LD_PRELOAD, y uno al que se le inyecta (con gdb) memoria ejecutable anónima, no
      entran en el mapa: sus hijos no suman y sale el aviso; reiniciado limpio, vuelven a contar. Y lo que cuesta
-     admitirlo en cada barrido (la primera vez y las siguientes);
+     admitirlo en cada barrido (la primera vez y las siguientes). Octava revisión: con una biblioteca suya actualizada
+     en disco sin reiniciar smbd, sigue contando y sale el aviso bajo (2); con su código reescrito por /proc/<pid>/mem,
+     el principal no entra (1a), y un hijo vivo así no suma (1b);
   E. (con impacket) 12 contraseñas malas en UNA conexión abierta cuentan sin que haga falta la conexión completa
      anotada: el socket del proceso smbd lo confirma.
 
@@ -283,6 +285,102 @@ def _fails(n: int = 12) -> None:
     time.sleep(2)
 
 
+def _text_of(pid: int, name: str = "libc.so") -> tuple[str, int] | None:
+    """(ruta, dirección) de una página del código de esa biblioteca en ese proceso."""
+    with open(f"/proc/{pid}/maps", encoding="utf-8", newline="\n") as f:
+        for line in f:
+            p = line.split()
+            if len(p) >= 6 and "x" in p[1] and name in os.path.basename(p[5]):
+                return p[5], int(p[0].split("-")[0], 16) + 4096
+    return None
+
+
+def _poke(pid: int, addr: int) -> bool:
+    """Reescribe un byte de código con el mismo valor por /proc/<pid>/mem: la página pasa a ser una copia anónima."""
+    try:
+        with open(f"/proc/{pid}/mem", "r+b", buffering=0) as f:
+            f.seek(addr)
+            b = f.read(1)
+            f.seek(addr)
+            f.write(b)
+        return True
+    except OSError:
+        return False
+
+
+def updated(ports: set, unit: str) -> None:
+    """D4 (octava, 2): una biblioteca del principal actualizada en disco sin reiniciar smbd (aquí, libc sustituida por
+    una copia igual, como hace dpkg: otro inodo)."""
+    from arx.modules import smbprobe
+    main, _o = smbprobe.main_smbd()
+    where = _text_of(main)
+    if not where:
+        print("  · D4: sin libc en los mapas de smbd, no se prueba la biblioteca actualizada", flush=True)
+        return
+    lib = os.path.realpath(where[0])
+    tmp = lib + ".arxlab"
+    shutil.copy2(lib, tmp)
+    os.replace(tmp, lib)
+    try:
+        smbprobe.ensure()
+        why = [c for c, _a in (smbprobe._live.get("untrusted") or {}).get(main, [])]
+        _fails()
+        got, _s = smbprobe.take(ports, assured=lambda: {CLIENT})
+        sevs = [(f["sev"], "reinicia smbd" in f["detail"]) for f in smbprobe.findings()]
+        check("D4. con libc actualizada en disco sin reiniciar smbd, sigue contando y avisa en bajo",
+              why == ["updated"] and got.get(CLIENT, 0) >= 12 and sevs == [("low", True)],
+              f"{why} · {got} · {sevs}")
+    finally:
+        _restart(unit)
+
+
+def rewritten(ports: set, unit: str) -> None:
+    """D4 (octava, 1a y 1b): código reescrito por /proc/<pid>/mem en el principal, y en un hijo vivo."""
+    from arx.modules import smbprobe
+    main, _o = smbprobe.main_smbd()
+    where = _text_of(main)
+    if where and _poke(main, where[1]):
+        try:
+            t0 = time.monotonic()
+            smbprobe.ensure()
+            ms = (time.monotonic() - t0) * 1000
+            why = [c for c, _a in (smbprobe._live.get("untrusted") or {}).get(main, [])]
+            _fails()
+            got, _s = smbprobe.take(ports, assured=lambda: {CLIENT})
+            check("D4. con su código reescrito por /proc/<pid>/mem, el principal no entra y sus hijos no suman",
+                  "rewritten" in why and not got.get(CLIENT), f"{why} · {got} · barrido {ms:.0f} ms")
+        finally:
+            _restart(unit)
+    try:
+        import impacket  # noqa: F401
+    except ImportError:
+        return
+    smbprobe.ensure()
+    hold = subprocess.Popen(["ip", "netns", "exec", NS, sys.executable, "-c", HOLD, HOST, USER, "12"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        if hold.stdout.readline().strip() != "listo":
+            return
+        child = _child_of(CLIENT)
+        where = _text_of(child) if child else None
+        poked = bool(where and _poke(child, where[1]))
+        hold.stdin.write("\n")
+        hold.stdin.flush()
+        fails = hold.stdout.readline().strip()
+        got, _s = smbprobe.take(ports, assured=set)
+        kids = smbprobe._live.get("untrusted_kids") or {}
+        check("D4. un hijo vivo con su código reescrito no suma, y se avisa",
+              poked and fails == "12" and not got.get(CLIENT) and child in kids,
+              f"hijo {child} · rechazos {fails} · {got} · {kids.get(child)}")
+    finally:
+        try:
+            hold.stdin.write("\n")
+            hold.stdin.flush()
+        except OSError:
+            pass
+        hold.wait(timeout=60)
+
+
 def injected(ports: set) -> None:
     """D4: el principal con LD_PRELOAD y el principal con memoria ejecutable anónima inyectada."""
     from arx.modules import smbprobe
@@ -343,6 +441,8 @@ def injected(ports: set) -> None:
             _restart(unit)
     elif gdb is None:
         print("  · D4: sin gdb, no se prueba la memoria inyectada", flush=True)
+    updated(ports, unit)
+    rewritten(ports, unit)
     smbprobe.ensure()
     main, _o = smbprobe.main_smbd()
     _fails()

@@ -92,7 +92,7 @@ class LineageInTheKernel(unittest.TestCase):
         with mock.patch("arx.modules.bpflsm.map_update", lambda fd, k, v: maps.__setitem__(k, v)), \
                 mock.patch("arx.modules.bpflsm.map_delete", lambda fd, k: maps.pop(k, None) is not None), \
                 mock.patch.object(smbprobe, "main_trust", lambda pid: []), \
-                mock.patch.object(smbprobe, "_note_trust", lambda bad: None):
+                mock.patch.object(smbprobe, "_note_trust", lambda bad, ms=None: None):
             with mock.patch.object(smbprobe, "mains", lambda pid: {100}):
                 smbprobe._fill_mains(100)
             with mock.patch.object(smbprobe, "mains", lambda pid: {200}):
@@ -207,10 +207,23 @@ class FilterTest(unittest.TestCase):
 LIBC = "/usr/lib/x86_64-linux-gnu/libc.so.6"
 LIBAUTH = "/usr/lib/x86_64-linux-gnu/samba/libauth-private-samba.so.0"
 SMBD = "/usr/sbin/smbd"
+def _smaps(text: str, anon: dict | None = None) -> str:
+    """De líneas de maps a smaps: tras cada zona, sus campos (Anonymous: lo que diga `anon` para ese rango, si no 0)."""
+    out = []
+    for line in text.split("\n"):
+        if not line:
+            continue
+        out.append(line)
+        rng = line.split()[0]
+        out += ["Size:                 64 kB", "Rss:                  64 kB",
+                f"Anonymous:            {(anon or {}).get(rng, 0)} kB", "VmFlags: rd ex mr mw me"]
+    return "\n".join(out) + "\n"
+
+
 CLEAN_MAPS = (f"55d0-55e0 r-xp 00000000 08:01 11 {SMBD}\n"
               f"7f00-7f10 r-xp 00000000 08:01 12 {LIBC}\n"
               f"7f10-7f20 r--p 00000000 08:01 12 {LIBC}\n"
-              f"7f20-7f30 r-xp 00000000 08:01 13 {LIBAUTH}\n"
+              f"7f20000-7f30000 r-xp 00009000 08:01 13 {LIBAUTH}\n"
               "7f30-7f40 rw-p 00000000 00:00 0 \n"
               "7ffe-7fff r-xp 00000000 00:00 0 [vdso]\n"
               "7fff-8000 r-xp 00000000 00:00 0 [uprobes]\n")
@@ -241,15 +254,15 @@ class MainAdmission(unittest.TestCase):
             self.addCleanup(m.stop)
         self.write(env=b"PATH=/usr/sbin:/usr/bin\0LANG=C\0", maps=CLEAN_MAPS)
 
-    def write(self, env=None, maps=None):
-        d = os.path.join(self.proc, "100")
+    def write(self, env=None, maps=None, anon=None, pid="100"):
+        d = os.path.join(self.proc, pid)
         os.makedirs(d, exist_ok=True)
         if env is not None:
             with open(os.path.join(d, "environ"), "wb") as f:
                 f.write(env)
         if maps is not None:
-            with open(os.path.join(d, "maps"), "w", encoding="utf-8") as f:
-                f.write(maps)
+            with open(os.path.join(d, "smaps"), "w", encoding="utf-8") as f:
+                f.write(_smaps(maps, anon))
 
     def codes(self):
         return [c for c, _a in smbprobe.main_trust(100)]
@@ -311,11 +324,20 @@ class MainAdmission(unittest.TestCase):
         self.assertEqual(smbprobe.findings(), [])
         self.assertNotIn("no cuenta nada", smbprobe.mode_text())
 
-    def test_what_cannot_be_judged_yet_keeps_it_out_without_an_alert_and_a_replaced_file_is_low(self):
+    def test_each_case_has_its_own_severity_and_text(self):
         smbprobe._live["untrusted"] = {100: [("lib", {"path": LIBAUTH, "state": "pending"})]}
-        self.assertEqual(smbprobe.findings(), [])
-        smbprobe._live["untrusted"] = {100: [("deleted", {"path": LIBC})]}
-        self.assertEqual([x["sev"] for x in smbprobe.findings()], ["low"])
+        self.assertEqual([x["sev"] for x in smbprobe.findings()], ["info"])       # hallazgo 3: informativo
+        smbprobe._live["untrusted"] = {100: [("updated", {"path": LIBC})]}
+        f = smbprobe.findings()
+        self.assertEqual([x["sev"] for x in f], ["low"])
+        self.assertIn("biblioteca actualizada en disco, reinicia smbd", f[0]["detail"])
+        self.assertNotIn("inyectada", f[0]["why"])                                # su propio porqué
+        smbprobe._live["untrusted"] = {100: [("unreadable", {"what": "smaps", "error": "Permission denied"})]}
+        f = smbprobe.findings()
+        self.assertEqual([x["sev"] for x in f], ["med"])                         # hallazgo 5: medio, con el motivo
+        self.assertIn("Permission denied", f[0]["detail"])
+        smbprobe._live["untrusted"] = {100: [("updated", {"path": LIBC}), ("env", {"var": "LD_PRELOAD"})]}
+        self.assertEqual([x["sev"] for x in smbprobe.findings()], ["high"])     # lo peor manda
 
     def test_smbwatch_says_it(self):
         from arx.modules import response, smbwatch
@@ -331,6 +353,76 @@ class MainAdmission(unittest.TestCase):
                 mock.patch.object(smbwatch, "fill", lambda read=None: {}):
             out = smbwatch.sweep(now=1e9, flows=[], local={"192.0.2.1"}, ensure_fn=lambda: True)
         self.assertEqual([x["kind"] for x in out], ["smbd_untrusted"])
+
+
+class EighthReview(MainAdmission):
+    """rev-deteccion8: código reescrito en memoria (1a), el hijo vivo (1b), nada cuenta sin principal admitido (1c),
+    la biblioteca actualizada en disco que sigue valiendo (2) y el coste a la vista."""
+
+    def test_1a_code_rewritten_in_memory_keeps_it_out_but_not_the_page_of_the_probe(self):
+        smbprobe._live.update(ino=13, off=0x9ff0)
+        self.write(maps=CLEAN_MAPS, anon={"7f00-7f10": 4})                    # una página de libc, copiada
+        self.assertEqual(smbprobe.main_trust(100), [("rewritten", {"path": LIBC, "kb": "4"})])
+        self.write(maps=CLEAN_MAPS, anon={"7f20000-7f30000": smbprobe._page_kb()})   # la de la sonda, en libauth
+        self.assertEqual(smbprobe.main_trust(100), [])
+        self.write(maps=CLEAN_MAPS, anon={"7f20000-7f30000": 2 * smbprobe._page_kb()})
+        self.assertEqual(self.codes(), ["rewritten"])                          # más que la de la sonda
+        smbprobe._live.update(off=0x1)                                         # la sonda no está en esa zona
+        self.write(maps=CLEAN_MAPS, anon={"7f20000-7f30000": smbprobe._page_kb()})
+        self.assertEqual(self.codes(), ["rewritten"])
+        self.write(maps=CLEAN_MAPS, anon={"7f30-7f40": 64})                    # memoria de datos: no es código
+        self.assertEqual(self.codes(), [])
+
+    def test_2_a_library_updated_on_disk_that_was_ok_keeps_counting(self):
+        d = os.path.join(self.proc, "100", "map_files")
+        os.makedirs(d)
+        old = os.path.join(d, "7f00-7f10")
+        with open(old, "w") as f:
+            f.write("la libc de antes")
+        st = os.stat(old)
+        deleted = CLEAN_MAPS.replace(f"{LIBC}\n", f"{LIBC} (deleted)\n")
+        self.write(maps=deleted)
+        self.assertEqual(self.codes(), ["deleted"])                            # sin saber que era buena: fuera
+        smbprobe._ok_inodes.clear()
+        self.addCleanup(smbprobe._ok_inodes.clear)
+        smbprobe._remember_ok((st.st_dev, st.st_ino))
+        why = smbprobe.main_trust(100)
+        self.assertEqual(why, [("updated", {"path": LIBC})])
+        self.assertEqual(smbprobe.blocking(why), [])                           # sigue admitido
+        smbprobe._ok_inodes.clear()                                            # tras reiniciar Arx: del estado
+        self.assertEqual(self.codes(), ["updated"])
+
+    def test_1b_a_live_child_with_rewritten_code_does_not_count_and_is_said(self):
+        from test_0112_campo3_revision5 import A
+        smbprobe._live.update(map=101, peer=102, ips=103, perf=7, prog=8, eperf=9, eprog=10, known=True, lineage=True,
+                              trusted={1}, untrusted={})
+        maps = {101: {}, 102: {}, 103: {struct.pack("<II", 6000, 0) + __import__("ipaddress").IPv6Address(
+            f"::ffff:{A}").packed: struct.pack("<Q", 11)}}
+        with mock.patch("arx.modules.bpflsm.map_items", lambda fd, ks, vs, limit=0: dict(maps[fd])), \
+                mock.patch("arx.modules.bpflsm.map_delete", lambda fd, key: maps[fd].pop(key, None) is not None), \
+                mock.patch.object(smbprobe, "_alive", lambda pid: True), \
+                mock.patch.object(smbprobe, "genuine", lambda pid: True), \
+                mock.patch.object(smbprobe, "clients", lambda pid, ports, cache=None: {A}), \
+                mock.patch.object(smbprobe, "proc_trust",
+                                  lambda pid, main=True: [("rewritten", {"path": LIBC, "kb": "4"})]):
+            self.assertEqual(smbprobe.take({445}), ({}, {}))
+        self.assertEqual([x["kind"] for x in smbprobe.findings()], ["smbd_untrusted"])
+        self.assertIn(6000, smbprobe._live["untrusted_kids"])
+
+    def test_1c_while_no_main_is_admitted_nothing_read_counts(self):
+        from test_0112_campo3_revision5 import A
+        smbprobe._live.update(map=101, peer=102, ips=103, perf=7, prog=8, eperf=None, eprog=None, known=True,
+                              lineage=True, trusted=set(), untrusted={})
+        maps = {101: {}, 102: {}, 103: {struct.pack("<II", 5000, 0) + __import__("ipaddress").IPv6Address(
+            f"::ffff:{A}").packed: struct.pack("<Q", 30)}}
+        with mock.patch("arx.modules.bpflsm.map_items", lambda fd, ks, vs, limit=0: dict(maps[fd])), \
+                mock.patch("arx.modules.bpflsm.map_delete", lambda fd, key: maps[fd].pop(key, None) is not None), \
+                mock.patch.object(smbprobe, "_alive", lambda pid: False):
+            self.assertEqual(smbprobe.take({445}, assured=lambda: {A}), ({}, {}))
+
+    def test_the_cost_is_shown(self):
+        self.assertIn("cuesta 3 ms por barrido", smbprobe.mode_text({"mode": "address", "trust_ms": 3}))
+        self.assertEqual([smbprobe._bucket(x) for x in (2.6, 47.0, 314.0)], [3, 50, 300])
 
 
 class FileVerdicts(unittest.TestCase):
@@ -365,16 +457,31 @@ class FileVerdicts(unittest.TestCase):
     def test_only_a_sealed_package_file_that_is_intact_is_ok(self):
         f = self.files
         got = self.verdicts({f["a.so"]: "libc6", f["b.so"]: "samba-libs", f["c.so"]: "evil", f["d.so"]: "new"},
-                            {"libc6": "signed", "samba-libs": "tofu", "evil": "local", "new": "pending"},
+                            {"libc6": "signed", "samba-libs": "tofu", "evil": "mismatch", "new": "pending"},
                             {f["a.so"]: True, f["b.so"]: False})
         self.assertEqual(got, {f["a.so"]: "ok", f["b.so"]: "changed", f["c.so"]: "unsigned", f["d.so"]: "pending",
                                f["e.so"]: "unowned"})
         self.intact_calls.clear()
         again = self.verdicts({f["a.so"]: "libc6", f["b.so"]: "samba-libs", f["c.so"]: "evil", f["d.so"]: "new"},
-                              {"libc6": "signed", "samba-libs": "tofu", "evil": "local", "new": "signed"},
+                              {"libc6": "signed", "samba-libs": "tofu", "evil": "mismatch", "new": "signed"},
                               {f["a.so"]: True, f["b.so"]: False, f["d.so"]: True})
         self.assertEqual(self.intact_calls, [f["d.so"]])     # lo ya juzgado no se vuelve a leer; lo pendiente, sí
         self.assertEqual(again[f["d.so"]], "ok")
+
+    def test_4_a_local_package_file_that_is_intact_is_like_tofu(self):
+        f = self.files
+        got = self.verdicts({f["a.so"]: "libnss-x", f["b.so"]: "libnss-x"}, {"libnss-x": "local"},
+                            {f["a.so"]: True, f["b.so"]: False})
+        self.assertEqual((got[f["a.so"]], got[f["b.so"]]), ("ok", "changed"))   # alto solo si cambió
+
+    def test_what_was_ok_is_remembered_by_its_inode(self):
+        f = self.files
+        smbprobe._ok_inodes.clear()
+        self.addCleanup(smbprobe._ok_inodes.clear)
+        self.verdicts({f["a.so"]: "libc6"}, {"libc6": "signed"}, {f["a.so"]: True})
+        st = os.stat(f["a.so"])
+        self.assertIn((st.st_dev, st.st_ino), smbprobe._ok_inodes)
+        self.assertIn([st.st_dev, st.st_ino], smbprobe.status()["ok_inodes"])
 
     def test_rpm_trusts_the_signed_header_and_an_own_samba_its_prefix(self):
         f = self.files
