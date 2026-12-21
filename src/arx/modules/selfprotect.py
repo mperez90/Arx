@@ -5861,6 +5861,12 @@ def mounts_to_come(paths: list[str]) -> list[str]:
     return [e["point"] for e in fstab_to_come(paths)]
 
 
+def fstab_declared(m: dict) -> bool:
+    """¿Es ese montaje (de mountinfo) lo que /etc/fstab declara en su punto (fstab_matches)?"""
+    entry = _fstab_entry(str(m.get("point") or ""))
+    return bool(entry) and fstab_matches(entry, m)
+
+
 def _fstab_entry(point: str) -> dict | None:
     """La línea de /etc/fstab de ese punto de montaje: {point, spec, type}. None si no la hay o no se puede leer."""
     try:
@@ -6044,8 +6050,8 @@ def judge_places(paths: list[str]) -> tuple[list[str], list[str], list[str]]:
         nofail): es el directorio de este arranque desde ahora;
       · si el sistema (PID 1) lo ve en su sistema de ficheros de este arranque y este proceso no, es la vista de este
         proceso la que es de antes: fuera, hasta volver a arrancar (places_stale);
-      · con el directorio como era, algo montado dentro que no montó este proceso (config.inner_foreign): como lo de
-        encima;
+      · con el directorio como era, algo montado dentro (config.inner_foreign): lo que /etc/fstab declara en ese
+        punto, de este arranque; lo demás, como lo de encima;
       · cualquier otro sistema de ficheros encima no es de Arx: se dice (con otro encima) y no se toma nunca. Este
         proceso se lo quita de delante en su propio espacio de montajes (el del sistema no se toca) y sigue con su
         directorio; si no puede, fuera: nada se lee ni se escribe ahí."""
@@ -6062,8 +6068,14 @@ def judge_places(paths: list[str]) -> tuple[list[str], list[str], list[str]]:
             continue
         want = ref.get(path)
         if isinstance(want, dict) and config._same_place(config._fs_id(path), want):
-            # el directorio es el suyo y lo de este proceso que no está como era es algo montado dentro (inner_foreign):
-            # tampoco se toma; se quita de delante como lo de encima
+            # el directorio es el suyo y lo que no está como era es algo montado dentro (inner_foreign). Lo que
+            # /etc/fstab declara en ese punto (su origen y su tipo) es de este arranque, como un montaje esperado en la
+            # raíz; lo demás no se toma: se quita de delante como lo de encima
+            for m in config.inner_foreign(path):
+                if fstab_declared(m):
+                    config.accept_inner(m)
+            if not config.inner_foreign(path):
+                continue
             covered.append(path)
             if not detach_over(path, want):
                 away.append(path)
@@ -6200,8 +6212,9 @@ def host_covered() -> list[str]:
             continue
         dev = host_dev(path)
         src = config.place_src(path, host=True, info=HOST_MOUNTINFO) if want.get("src") else None
-        if (dev is not None and dev != want.get("dev")) or (src is not None and src != want.get("src")) or \
-                config.inner_foreign(path, config.mount_table(HOST_MOUNTINFO), own=False):
+        inner = [m for m in config.inner_foreign(path, config.mount_table(HOST_MOUNTINFO), own=False)
+                 if not fstab_declared(m)]
+        if (dev is not None and dev != want.get("dev")) or (src is not None and src != want.get("src")) or inner:
             out.append(path)
     return out
 

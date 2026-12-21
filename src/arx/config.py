@@ -624,7 +624,8 @@ def _fd_in_place(fd: int, path: str) -> bool:
         return True
     pm, _real = mount_at(place)
     if pm is not None and b is not None and pm["id"] != b:
-        return inner_own(b)     # dentro del directorio de Arx, solo lo que montó este proceso
+        # dentro del directorio de Arx, solo lo que /etc/fstab declara ahí (y ya se aceptó)
+        return inner_accepted(next((m for m in (mount_table() or []) if m["id"] == b), None))
     if st.st_dev != want["dev"]:
         try:
             fsid = int(os.fstatvfs(fd).f_fsid)
@@ -1051,7 +1052,7 @@ def take_covered() -> list[str]:
 def _raw_away() -> list[str]:
     """De los directorios recordados, los que no están como eran: en otro sistema de ficheros, con otro directorio
     del mismo montado encima (otro place_src: lo decide el montaje por el que se llega, no el dispositivo), o con
-    algo montado dentro que no montó este proceso (inner_foreign)."""
+    algo montado dentro (inner_foreign)."""
     ref = _places["ref"]
     if not ref:
         return []
@@ -1060,57 +1061,38 @@ def _raw_away() -> list[str]:
             (not _same_place(_fs_id(path), want) or inner_foreign(path, table))]
 
 
-# lo que este proceso monta dentro de sus directorios (las versiones de LVM que se abren para leer): sus mnt_id, y el
-# punto de uno que está montando
-_inner: dict = {"ids": set(), "pending": set(), "lock": threading.Lock()}
+# lo montado dentro de un directorio de Arx que /etc/fstab declara ahí (fstab_matches: su origen y su tipo): es de este
+# arranque, como un montaje esperado en la raíz. Por su identidad entera (mnt_id, punto, origen y tipo): un número que el
+# núcleo dé después a otro montaje no lo hereda
+_inner: dict = {"accepted": set(), "lock": threading.Lock()}
+
+
+def _inner_key(m: dict) -> tuple:
+    return (m.get("id"), m.get("point"), m.get("source"), m.get("fstype"))
+
+
+def accept_inner(m: dict) -> None:
+    """Lo montado dentro que /etc/fstab declara en ese punto (lo comprueba quien juzga): de este arranque."""
+    with _inner["lock"]:
+        _inner["accepted"].add(_inner_key(m))
+
+
+def inner_accepted(m: dict | None) -> bool:
+    with _inner["lock"]:
+        return m is not None and _inner_key(m) in _inner["accepted"]
 
 
 def inner_foreign(path, table: list[dict] | None = None, own: bool = True) -> list[dict]:
-    """Los montajes con su punto dentro de `path` (no en `path` mismo) que no son de este proceso: ni los que recordó
-    al montarlos (own_inner_mount) ni el que está montando. Con `own` falso (la tabla de otro espacio de montajes),
-    todos. Del de arriba al de abajo, para quitarlos en ese orden."""
+    """Los montajes con su punto dentro de `path` (no en `path` mismo), salvo los que /etc/fstab declara ahí y ya se
+    aceptaron (accept_inner; con `own` falso, la tabla de otro espacio de montajes, todos). Del de arriba al de abajo,
+    para quitarlos en ese orden."""
     if table is None:
         table = mount_table()
     if not table:
         return []
     inside = os.path.normpath(str(path)).rstrip("/") + "/"
-    with _inner["lock"]:
-        ids, pending = set(_inner["ids"]) if own else set(), set(_inner["pending"]) if own else set()
-    got = [m for m in table if m["point"].startswith(inside) and m["id"] not in ids and m["point"] not in pending]
+    got = [m for m in table if m["point"].startswith(inside) and not (own and inner_accepted(m))]
     return list(reversed(got))
-
-
-@contextlib.contextmanager
-def own_inner_mount(point):
-    """Para montar algo dentro de un directorio de Arx: mientras se monta, su punto es de este proceso; montado, se
-    recuerda su mnt_id (y lo que se monte después en ese punto ya no lo es)."""
-    point = os.path.normpath(os.path.abspath(str(point)))
-    with _inner["lock"]:
-        _inner["pending"].add(point)
-    try:
-        yield
-    finally:
-        m, _real = mount_at(point)
-        with _inner["lock"]:
-            if m is not None and m["point"] == point:
-                _inner["ids"].add(m["id"])
-            _inner["pending"].discard(point)
-
-
-def forget_inner_mount() -> None:
-    """Tras desmontar lo que este proceso montó dentro: de los mnt_id recordados, se olvidan los que ya no están
-    montados (un número se puede volver a dar a otro montaje)."""
-    table = mount_table()
-    if table is None:
-        return
-    present = {m["id"] for m in table}
-    with _inner["lock"]:
-        _inner["ids"] &= present
-
-
-def inner_own(mid: int | None) -> bool:
-    with _inner["lock"]:
-        return mid is not None and mid in _inner["ids"]
 
 
 def _judged(raw: list[str]) -> list[str]:

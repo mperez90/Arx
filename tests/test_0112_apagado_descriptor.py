@@ -165,7 +165,7 @@ class SomethingMountedInside(_Root):
     def setUp(self):
         super().setUp()
         self.addCleanup(config._places.update, held=[])
-        self.addCleanup(lambda: config._inner.update(ids=set(), pending=set()))
+        self.addCleanup(lambda: config._inner.update(accepted=set()))
         self.table = [_m(10, os.path.dirname(self.root)), _m(20, os.path.join(self.root, "vault"), parent=10),
                       _m(21, os.path.join(self.root, "vault", "x"), parent=20)]
         p = mock.patch.object(config, "mount_table", lambda info=None: list(self.table))
@@ -175,8 +175,11 @@ class SomethingMountedInside(_Root):
     def test_it_is_not_as_it_was(self):
         self.assertEqual(config._raw_away(), [self.root])
         self.assertEqual([m["id"] for m in config.inner_foreign(self.root)], [21, 20])     # el de arriba primero
-        config._inner["ids"].update({20, 21})
-        self.assertEqual(config._raw_away(), [])                                            # los suyos
+        for m in self.table[1:]:
+            config.accept_inner(m)
+        self.assertEqual(config._raw_away(), [])                                            # los aceptados
+        self.table[1] = dict(self.table[1], source="otro")                                  # el mismo id, otro origen
+        self.assertEqual([m["id"] for m in config.inner_foreign(self.root)], [20])
 
     def test_taken_off_from_the_top_in_its_own_namespace(self):
         taken = []
@@ -214,14 +217,62 @@ class SomethingMountedInside(_Root):
         with mock.patch.object(config, "mount_at", lambda p, host=False, info=None: (self.table[0], p)), \
                 mock.patch.object(config, "mnt_id", lambda fd: ids.get(fd, 20)):
             self.assertFalse(config._fd_in_place(dfd, path))
-            config._inner["ids"].add(20)
+            config.accept_inner(self.table[1])
             self.assertTrue(config._fd_in_place(dfd, path))
 
     def test_the_system_still_sees_it(self):
         with mock.patch.object(selfprotect, "host_dev", lambda p: config.places_ref()[self.root]["dev"]), \
                 mock.patch.object(config, "place_src", lambda p, host=False, info=None: None):
-            config._inner["ids"].update({20, 21})                  # en su espacio, suyos; en el del sistema, no
+            for m in self.table[1:]:
+                config.accept_inner(m)                              # aceptados aquí: en el sistema no cuentan
             self.assertEqual(selfprotect.host_covered(), [self.root])
+
+
+class TakenOffItGoesOnWriting(SomethingMountedInside):
+    """Lo de dentro, quitado de delante bien: el directorio vuelve a estar como era y se escribe en él."""
+
+    def test_after_the_judgement_it_writes(self):
+        config.set_places_judge(selfprotect.judge_places)
+
+        def umount(point):
+            self.table = [m for m in self.table if m["point"] != point]
+            return True
+        with mock.patch.object(selfprotect, "own_mount_ns", lambda: True), \
+                mock.patch.object(selfprotect, "_umount_detach", umount), \
+                mock.patch.object(sdbus, "show_many", lambda names, props, path=None: {}):
+            self.assertEqual(config.places_away(), [])
+            config.write_check(os.path.join(self.root, "f"))           # no lanza
+        self.assertEqual(config.take_covered(), [self.root])
+        self.assertEqual(config.places_held(), [])
+
+
+class WhatFstabDeclaresInside(SomethingMountedInside):
+    """Lo montado dentro que /etc/fstab declara en ese punto (la cuarentena en su propio disco) es de este arranque:
+    ni encima ni aviso; lo que se monte en su lugar con otro origen, sí."""
+
+    def fstab(self, rows):
+        path = os.path.join(self.d, "fstab")
+        with open(path, "w") as f:
+            f.write("\n".join(rows) + "\n")
+        return mock.patch.object(selfprotect, "FSTAB", path)
+
+    def test_declared_is_of_this_boot(self):
+        self.table = self.table[:2]
+        vault = os.path.join(self.root, "vault")
+        config.set_places_judge(selfprotect.judge_places)
+        with self.fstab([f"x {vault} tmpfs defaults 0 0"]), \
+                mock.patch.object(selfprotect, "detach_over", lambda path, want, tries=8: self.fail("no se quita")), \
+                mock.patch.object(sdbus, "show_many", lambda names, props, path=None: {}):
+            self.assertEqual(config.places_away(), [])
+            self.assertEqual(config.take_covered(), [])
+            with mock.patch.object(selfprotect, "host_dev", lambda p: config.places_ref()[self.root]["dev"]), \
+                    mock.patch.object(config, "place_src", lambda p, host=False, info=None: None):
+                self.assertEqual(selfprotect.host_covered(), [])
+        self.table[1] = dict(self.table[1], id=40, source="/dev/otro")         # otro, en su lugar
+        with self.fstab([f"x {vault} tmpfs defaults 0 0"]), \
+                mock.patch.object(selfprotect, "detach_over", lambda path, want, tries=8: False), \
+                mock.patch.object(sdbus, "show_many", lambda names, props, path=None: {}):
+            self.assertEqual(config.places_away(), [self.root])
 
 
 if __name__ == "__main__":
