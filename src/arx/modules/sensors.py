@@ -2890,7 +2890,7 @@ def _cursor_dir():
                 state = config.existing_state_dir()
                 seed = state / "journal-sshd.cursor" if state is not None else None
                 if seed is not None and seed.is_file():
-                    _write_text_atomic(run / "journal-sshd.cursor", seed.read_text(encoding="utf-8", errors="replace"))
+                    _write_text_atomic(run / "journal-sshd.cursor", textread(seed, encoding="utf-8", errors="replace"))
                 elif state is not None and (state / "journal-sshd.fresh").is_file():
                     _write_text_atomic(run / "journal-sshd.fresh", "")
         except OSError:
@@ -2901,7 +2901,7 @@ def _cursor_dir():
         try:
             if (run / "journal-sshd.cursor").is_file():
                 _write_text_atomic(state / "journal-sshd.cursor",
-                                   (run / "journal-sshd.cursor").read_text(encoding="utf-8", errors="replace"))
+                                   textread((run / "journal-sshd.cursor"), encoding="utf-8", errors="replace"))
                 (state / "journal-sshd.fresh").unlink(missing_ok=True)
             else:
                 _write_text_atomic(state / "journal-sshd.fresh", "")

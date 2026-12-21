@@ -29,6 +29,7 @@ import time
 from pathlib import Path
 
 from arx.i18n import tr
+from arx.textio import textlines
 
 try:
     import fcntl
@@ -588,7 +589,7 @@ def _within(p: str, roots) -> bool:
 def mnt_id(fd: int) -> int | None:
     """El identificador del montaje de un descriptor (/proc/self/fdinfo). None si no se puede saber."""
     try:
-        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii", errors="replace") as f:
+        with open(f"/proc/self/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
                 if line.startswith("mnt_id:"):
                     return int(line.split()[1])
@@ -825,7 +826,7 @@ def _unescape(x: str) -> str:
 def parse_mountinfo(text: str) -> list[dict]:
     """Las líneas de un mountinfo: {id, parent, dev, root, point, fstype, source}."""
     out = []
-    for line in text.splitlines():
+    for line in textlines(text):
         parts = line.split()
         if len(parts) < 7 or "-" not in parts[6:]:
             continue
@@ -887,7 +888,7 @@ def mount_table(info: str | None = None) -> list[dict] | None:
     if info is None or info == MOUNTINFO:
         return _own_mounts.get()
     try:
-        with open(info, encoding="utf-8", errors="replace") as f:
+        with open(info, encoding="utf-8", errors="replace", newline="\n") as f:
             return parse_mountinfo(f.read())
     except OSError:
         return None
@@ -989,8 +990,8 @@ def mount_point(path, info: str = "/proc/self/mountinfo") -> str | None:
                 return None
             p = parent
     try:
-        with open(info, encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
+        with open(info, encoding="utf-8", errors="replace", newline="\n") as f:
+            lines = textlines(f.read())
     except OSError:
         return None
     best = None
@@ -1297,7 +1298,7 @@ class RestSpool:
     @staticmethod
     def _parse(raw: bytes) -> list:
         out = []
-        for line in raw.splitlines():
+        for line in textlines(raw):
             try:
                 out.append(json.loads(line))
             except ValueError:

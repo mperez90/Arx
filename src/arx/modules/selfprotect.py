@@ -5837,9 +5837,9 @@ def fstab_to_come(paths: list[str]) -> list[dict]:
     def unescape(x: str) -> str:
         return _MOUNTINFO_ESC.sub(lambda m: chr(int(m.group(1), 8)), x)
     try:
-        with open(MOUNTINFO, encoding="utf-8", errors="replace") as f:
+        with open(MOUNTINFO, encoding="utf-8", errors="replace", newline="\n") as f:
             mounted = {unescape(line.split()[4]) for line in f if len(line.split()) > 4}
-        with open(FSTAB, encoding="utf-8", errors="replace") as f:
+        with open(FSTAB, encoding="utf-8", errors="replace", newline="\n") as f:
             table = [line.split() for line in f if line.strip() and not line.lstrip().startswith("#")]
     except OSError:
         return []
@@ -5864,7 +5864,7 @@ def mounts_to_come(paths: list[str]) -> list[str]:
 def _fstab_entry(point: str) -> dict | None:
     """La línea de /etc/fstab de ese punto de montaje: {point, spec, type}. None si no la hay o no se puede leer."""
     try:
-        with open(FSTAB, encoding="utf-8", errors="replace") as f:
+        with open(FSTAB, encoding="utf-8", errors="replace", newline="\n") as f:
             table = [line.split() for line in f if line.strip() and not line.lstrip().startswith("#")]
     except OSError:
         return None
@@ -5902,7 +5902,7 @@ def fstab_matches(entry: dict, mount: dict) -> bool:
             loop = os.path.basename(source)
             if not loop.startswith("loop"):
                 return False
-            with open(f"/sys/block/{loop}/loop/backing_file", encoding="utf-8", errors="replace") as f:
+            with open(f"/sys/block/{loop}/loop/backing_file", encoding="utf-8", errors="replace", newline="\n") as f:
                 return os.path.realpath(f.read().strip()) == os.path.realpath(spec)
         return spec == source
     except OSError:
@@ -6202,8 +6202,8 @@ def host_dev(path: str) -> int | None:
     if got is not None:
         return got["dev"]
     try:
-        with open(HOST_MOUNTINFO, encoding="utf-8", errors="replace") as f:
-            lines = f.read().splitlines()
+        with open(HOST_MOUNTINFO, encoding="utf-8", errors="replace", newline="\n") as f:
+            lines = textlines(f.read())
     except OSError:
         return None
     p = os.path.normpath("/" + str(path).lstrip("/"))
