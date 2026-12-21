@@ -3,7 +3,8 @@
   · el descriptor se mira después del juicio de los directorios (lo de encima, ya quitado de delante) y contra lo
     recordado de su directorio de Arx: el mismo dispositivo y el mismo directorio de su sistema de ficheros;
   · la última parada anotada en el registro encadenado, «por apagado» y con su arranque, basta para decirlo al volver
-    el guardián en el mismo arranque."""
+    el guardián en el mismo arranque;
+  · algo montado dentro de un directorio de Arx que no montó el propio proceso es como lo de encima."""
 import errno
 import json
 import os
@@ -150,6 +151,77 @@ class TheLastStopInTheChainedLog(t._Clean):
         self.boot, self.soft = "arranque-1", 1
         self.assertEqual(service.shutdown_stop_check(at_start=True), 0)
         self.assertEqual(self.told, [])
+
+
+def _m(mid, point, parent=1, root="/"):
+    return {"id": mid, "parent": parent, "dev": os.makedev(254, 1), "root": root, "point": point, "fstype": "tmpfs",
+            "source": "x"}
+
+
+class SomethingMountedInside(_Root):
+    """Un montaje con su punto dentro de un directorio de Arx (vault/, act/…) que no montó este proceso: el directorio
+    no está como era; se juzga, se quita de delante del de arriba al de abajo, y si no se puede, no se escribe."""
+
+    def setUp(self):
+        super().setUp()
+        self.addCleanup(config._places.update, held=[])
+        self.addCleanup(lambda: config._inner.update(ids=set(), pending=set()))
+        self.table = [_m(10, os.path.dirname(self.root)), _m(20, os.path.join(self.root, "vault"), parent=10),
+                      _m(21, os.path.join(self.root, "vault", "x"), parent=20)]
+        p = mock.patch.object(config, "mount_table", lambda info=None: list(self.table))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_it_is_not_as_it_was(self):
+        self.assertEqual(config._raw_away(), [self.root])
+        self.assertEqual([m["id"] for m in config.inner_foreign(self.root)], [21, 20])     # el de arriba primero
+        config._inner["ids"].update({20, 21})
+        self.assertEqual(config._raw_away(), [])                                            # los suyos
+
+    def test_taken_off_from_the_top_in_its_own_namespace(self):
+        taken = []
+
+        def umount(point):
+            taken.append(point)
+            self.table = [m for m in self.table if m["point"] != point]
+            return True
+        want = config.places_ref()[self.root]
+        with mock.patch.object(selfprotect, "own_mount_ns", lambda: True), \
+                mock.patch.object(selfprotect, "_umount_detach", umount):
+            self.assertTrue(selfprotect.detach_over(self.root, want))
+        self.assertEqual(taken, [os.path.join(self.root, "vault", "x"), os.path.join(self.root, "vault")])
+        with mock.patch.object(selfprotect, "own_mount_ns", lambda: False):
+            self.table.append(_m(30, os.path.join(self.root, "act")))
+            self.assertFalse(selfprotect.detach_over(self.root, want))
+
+    def test_judged_like_something_over_it(self):
+        config.set_places_judge(selfprotect.judge_places)
+        with mock.patch.object(selfprotect, "detach_over", lambda path, want, tries=8: False), \
+                mock.patch.object(sdbus, "show_many", lambda names, props, path=None: {}):
+            self.assertEqual(config.places_away(), [self.root])
+        self.assertEqual(config.places_held(), [self.root])
+        self.assertEqual(config.take_covered(), [self.root])
+        with self.assertRaises(OSError):
+            config.write_check(os.path.join(self.root, "vault", "f"))
+
+    def test_a_descriptor_on_it_is_not_in_its_directory(self):
+        path = os.path.join(self.root, "vault", "f")
+        with config.rest_exempt():
+            os.makedirs(os.path.dirname(path))
+        dfd = os.open(os.path.dirname(path), os.O_RDONLY)
+        self.addCleanup(os.close, dfd)
+        ids = {dfd: 20}
+        with mock.patch.object(config, "mount_at", lambda p, host=False, info=None: (self.table[0], p)), \
+                mock.patch.object(config, "mnt_id", lambda fd: ids.get(fd, 20)):
+            self.assertFalse(config._fd_in_place(dfd, path))
+            config._inner["ids"].add(20)
+            self.assertTrue(config._fd_in_place(dfd, path))
+
+    def test_the_system_still_sees_it(self):
+        with mock.patch.object(selfprotect, "host_dev", lambda p: config.places_ref()[self.root]["dev"]), \
+                mock.patch.object(config, "place_src", lambda p, host=False, info=None: None):
+            config._inner["ids"].update({20, 21})                  # en su espacio, suyos; en el del sistema, no
+            self.assertEqual(selfprotect.host_covered(), [self.root])
 
 
 if __name__ == "__main__":

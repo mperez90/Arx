@@ -805,7 +805,7 @@ vsh "printf '[Unit]\nDescription=lab: tarda en pararse\n[Service]\nType=oneshot\
 limactl shell "$VM" sudo tee /var/lib/arxlab-d4.sh >/dev/null <<'SH'
 #!/bin/sh
 out=/var/lib/arxlab-d4.txt
-said() { grep -c 'did not happen\|no ocurrió' /var/lib/arx/incidents.jsonl 2>/dev/null || echo 0; }
+said() { n=$(grep -c 'did not happen\|no ocurrió' /var/lib/arx/incidents.jsonl 2>/dev/null); echo "${n:-0}"; }
 checks() { for t in $(systemctl list-units --all --type=timer --plain --no-legend 'run-*' | awk '{print $1}'); do
              u=$(systemctl show -p Unit --value "$t")
              systemctl show -p ExecStart --value "$u" | grep -q shutdown-check && \
@@ -849,8 +849,9 @@ vsh "systemctl disable --now arxlab-slowstop.service >/dev/null 2>&1; rm -f /etc
 # desde un proceso de root con su propio espacio de montajes (como los servicios de Arx; unshare) y desde uno en el del
 # sistema: sin nada encima, todo en su sitio; con otro sistema de ficheros montado sobre /var/lib/arx y /var/log/arx
 # DESPUÉS de abrir el fichero de exportación, el primero se lo quita de delante y escribe en su directorio (debajo, que
-# el lab mira montando las imágenes aparte) y el segundo no escribe; en lo de encima, nada. Con un montaje legítimo
-# dentro de sus directorios (/var/lib/arx/arxlab-sub, /var/log/arx/arxlab-sub), escribe en él
+# el lab mira montando las imágenes aparte) y el segundo no escribe; en lo de encima, nada. Algo montado dentro de sus
+# directorios (/var/lib/arx/arxlab-sub, /var/log/arx/arxlab-sub) que no montó el propio proceso es como lo de encima:
+# se lo quita de delante y escribe en su directorio
 within 60 v systemctl is-active -q arx || true
 limactl shell "$VM" sudo tee /var/lib/arxlab-e13.py >/dev/null <<'PY'
 import json, os, subprocess, sys, time
@@ -937,18 +938,20 @@ host13() { echo "$OUT13H" | grep -q '"own_ns": false' && ! echo "$OUT13H" | grep
            case "$R13H" in "s=0 copia=0 e="[01]" e2=0") true;; *) false;; esac; }
 check "E13: desde el espacio del sistema, con lo de encima, no escribe ni encima ni en su lugar" host13
 vsh "umount /var/lib/arx; umount /var/log/arx; true"
-# un montaje legítimo dentro de sus directorios
+# algo montado dentro de sus directorios por otro
 vsh "mkdir -p -m 700 /var/lib/arx/arxlab-sub /var/log/arx/arxlab-sub && \
      mount -t tmpfs -o mode=700 arxlab-e13-sublib /var/lib/arx/arxlab-sub && \
      mount -t tmpfs -o mode=700 arxlab-e13-sublog /var/log/arx/arxlab-sub"
-OUT13S=$(e13 ns ns sub); echo "  E13 con un montaje dentro: $OUT13S"
-S13=$(vsh "printf 's=%s e=%s e2=%s' \$(ls /var/lib/arx/arxlab-sub/s-sub-ns.txt 2>/dev/null | wc -l) \
-  \$(cat /var/log/arx/arxlab-sub/e-sub-ns.jsonl 2>/dev/null | wc -l) \$(cat /var/log/arx/arxlab-sub/e2-sub-ns.jsonl 2>/dev/null | wc -l)")
-echo "  E13 en el montaje de dentro: $S13"
+OUT13S=$(e13 ns ns sub); echo "  E13 con algo montado dentro: $OUT13S"
+S13=$(vsh "printf 's=%s e=%s e2=%s' \$(ls /mnt/arxlab-r13l/arxlab-sub/s-sub-ns.txt 2>/dev/null | wc -l) \
+  \$(cat /mnt/arxlab-r13v/arx/arxlab-sub/e-sub-ns.jsonl 2>/dev/null | wc -l) \
+  \$(cat /mnt/arxlab-r13v/arx/arxlab-sub/e2-sub-ns.jsonl 2>/dev/null | wc -l)")
+T13S=$(vsh "find /var/lib/arx/arxlab-sub /var/log/arx/arxlab-sub -xdev -mindepth 1 2>/dev/null | wc -l" | tail -1)
+echo "  E13 debajo: $S13 · en lo montado dentro: $T13S"
 sub13() { echo "$OUT13S" | grep -q '"safepath": true' && echo "$OUT13S" | grep -q '"export_again": true' && \
-          [ "$S13" = "s=1 e=2 e2=2" ]; }
-check "E13: con un montaje legítimo dentro de sus directorios, escribe en él" sub13
-vsh "umount /var/lib/arx/arxlab-sub /var/log/arx/arxlab-sub; rmdir /var/lib/arx/arxlab-sub /var/log/arx/arxlab-sub; \
+          [ "$S13" = "s=1 e=2 e2=2" ] && [ "$T13S" = 0 ]; }
+check "E13: con algo montado dentro por otro, se lo quita de delante y escribe en su directorio; ahí, nada" sub13
+vsh "umount /var/lib/arx/arxlab-sub /var/log/arx/arxlab-sub; rm -rf /var/lib/arx/arxlab-sub /var/log/arx/arxlab-sub; \
      rm -rf /var/lib/arx/arxlab-e13 /var/log/arx/arxlab-e13 /var/lib/arxlab-e13.py /srv/arxlab-e13 /tmp/arxlab-e13-*; \
      umount -l /mnt/arxlab-r13l /mnt/arxlab-r13v; true"
 

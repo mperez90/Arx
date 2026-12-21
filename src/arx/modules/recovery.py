@@ -501,7 +501,9 @@ class _View:
             self.mnt = str(config.state_dir() / "recovery-mnt" / self.name)
             os.makedirs(self.mnt, mode=0o700, exist_ok=True)
             opts = "ro,nouuid" if self.b.get("fstype") == "xfs" else "ro,noload"
-            if _run(["mount", "-o", opts, dev, self.mnt])[0] != 0:
+            with config.own_inner_mount(self.mnt):   # montado por Arx dentro de su directorio de estado: suyo
+                rc = _run(["mount", "-o", opts, dev, self.mnt])[0]
+            if rc != 0:
                 _run(["lvchange", "-q", "-an", f"{self.b['vg']}/{self.name}"])
                 raise OSError(errno.EIO, "mount")
         if kind == "copies":
@@ -515,6 +517,7 @@ class _View:
     def __exit__(self, *exc):
         if self.mnt:
             _run(["umount", self.mnt])
+            config.forget_inner_mount()
             _run(["lvchange", "-q", "-an", f"{self.b['vg']}/{self.name}"])
             try:
                 os.rmdir(self.mnt)
