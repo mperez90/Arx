@@ -826,7 +826,7 @@ def agent_mark_program(off: dict, fds: dict) -> bytes:
 
 
 # ── revisión de L1 (punto 5c): árboles valiosos (opcional) ───────────────────
-VALUABLE_HOOKS = {"vt_unlink": ("bpf_lsm_inode_unlink", "dentry", 1), "vt_rename": ("bpf_lsm_inode_rename", "dentry", 1),
+VALUABLE_HOOKS = {"vt_unlink": ("bpf_lsm_inode_unlink", "dentry", 1), "vt_rename": ("bpf_lsm_inode_rename", "rename", 1),
                   "vt_truncate": ("bpf_lsm_path_truncate", "path", 0),
                   "vt_ftruncate": ("bpf_lsm_file_truncate", "file", 0)}
 VT_DEPTH = 24                     # niveles de directorio que se suben buscando la raíz de un árbol
@@ -866,42 +866,55 @@ def valuable_settings(cfg: dict | None) -> dict:
             "refused": [t for t in trees if not valuable_tree_ok(t)]}
 
 
-def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
-    """Revisión de L1 (punto 5c): un borrado, renombre o truncado dentro de un árbol valioso (se sube por d_parent hasta
-    VT_DEPTH niveles buscando su raíz por (inodo, dispositivo)) cuenta para (cuenta, árbol) en una ventana; pasado el
-    presupuesto se niega (EPERM) hasta que pase la ventana: un borrador va como mucho a `budget` ficheros por ventana y
-    el gate avisa (vbraked). Arx (su cgroup) no cuenta."""
-    out = [b.mov_reg(6, 1), b.ldx_dw(7, 6, 8 * arg), ("jeq_imm", 7, 0, "allow")]
+def _vt_candidate(off: dict, fds: dict, kind: str, arg: int, p: str, miss: str) -> list:
+    """r6 = ctx. El dentry del argumento `arg` en r7; si es un fichero con datos, no escrito en los últimos VT_RECENT_S
+    y dentro de un árbol valioso (se sube por d_parent hasta VT_DEPTH niveles buscando su raíz por (inodo,
+    dispositivo)), salta a «hit» con r0 = el valor del árbol en vtrees; si no, a `miss`. `p`: prefijo de etiquetas."""
+    out = [b.ldx_dw(7, 6, 8 * arg), ("jeq_imm", 7, 0, miss)]
     if kind == "path":
-        out += [b.ldx_dw(7, 7, off["path_dentry"]), ("jeq_imm", 7, 0, "allow")]
+        out += [b.ldx_dw(7, 7, off["path_dentry"]), ("jeq_imm", 7, 0, miss)]
     elif kind == "file":
-        out += [b.ldx_dw(7, 7, off["f_path"] + off["path_dentry"]), ("jeq_imm", 7, 0, "allow")]
-    out += [b.st_w(10, -4, 0), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
-            b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"), b.ldx_dw(1, 0, 0), ("jeq_imm", 1, 0, "allow")]
+        out += [b.ldx_dw(7, 7, off["f_path"] + off["path_dentry"]), ("jeq_imm", 7, 0, miss)]
     # verificación de 5e578fe: solo lo destructivo de verdad: un fichero con datos (un O_TRUNC de uno nuevo o vacío no
     # cuenta) y que no se escribió en los últimos VT_RECENT_S (temporales, lo que se está creando y se renombra)
-    out += [b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, "allow"),
-            b.ldx_dw(2, 1, off["i_size"]), ("jeq_imm", 2, 0, "allow")]
+    out += [b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, miss),
+            b.ldx_dw(2, 1, off["i_size"]), ("jeq_imm", 2, 0, miss)]
     if off.get("mtime_sec") is not None:
         out += [b.ldx_dw(8, 1, off["mtime_sec"]),                                         # r8 = mtime (s)
                 b.st_w(10, -4, 3), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
-                b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "vt_old"), b.ldx_dw(9, 0, 0),   # r9 = real - monótono
-                ("jeq_imm", 9, 0, "vt_old"),
+                b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, f"{p}old"), b.ldx_dw(9, 0, 0),   # r9 = real - monótono
+                ("jeq_imm", 9, 0, f"{p}old"),
                 b.call(b.HELPER_KTIME), b.insn(0x0F, 0, 9), b.insn(0x37, 0, 0, 0, 1_000_000_000),
                 b.add_imm(0, -VT_RECENT_S),                                                   # r0 = ahora - reciente
-                ("jgt_reg", 8, 0, "allow"),
-                "vt_old"]
+                ("jgt_reg", 8, 0, miss),
+                f"{p}old"]
     for i in range(VT_DEPTH):
-        out += [b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, f"up{i}"),
+        out += [b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, f"{p}up{i}"),
                 b.ldx_dw(2, 1, off["i_ino"]), b.stx_dw(10, 2, -24),
-                b.ldx_dw(2, 1, off["i_sb"]), ("jeq_imm", 2, 0, f"up{i}"), b.ldx_w(2, 2, off["s_dev"]),
+                b.ldx_dw(2, 1, off["i_sb"]), ("jeq_imm", 2, 0, f"{p}up{i}"), b.ldx_w(2, 2, off["s_dev"]),
                 b.stx_dw(10, 2, -16),
                 b.ld_map_fd(1, fds["vtrees"]), b.mov_reg(2, 10), b.add_imm(2, -24), b.call(b.HELPER_MAP_LOOKUP),
                 ("jne_imm", 0, 0, "hit"),
-                f"up{i}", b.ldx_dw(2, 7, off["d_parent"]), ("jeq_imm", 2, 0, "allow"), ("jeq_reg", 2, 7, "allow"),
+                f"{p}up{i}", b.ldx_dw(2, 7, off["d_parent"]), ("jeq_imm", 2, 0, miss), ("jeq_reg", 2, 7, miss),
                 b.mov_reg(7, 2)]
-    out += [("ja", "allow"),
-            "hit",
+    return out + [("ja", miss)]
+
+
+def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
+    """Revisión de L1 (punto 5c): un borrado, renombre o truncado dentro de un árbol valioso cuenta para (cuenta,
+    árbol) en una ventana; pasado el presupuesto se niega (EPERM) hasta que pase la ventana: un borrador va como mucho
+    a `budget` ficheros por ventana y el gate avisa (vbraked). Arx (su cgroup) no cuenta. En un renombre (`rename`,
+    inode_rename(old_dir, old_dentry, new_dir, new_dentry)) cuenta el fichero que se mueve o, si ese no cuenta, el que
+    había en el destino y el renombre sustituye; una vez por llamada."""
+    out = [b.mov_reg(6, 1),
+           b.st_w(10, -4, 0), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
+           b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"), b.ldx_dw(1, 0, 0), ("jeq_imm", 1, 0, "allow")]
+    if kind == "rename":
+        out += _vt_candidate(off, fds, "dentry", arg, "s", "dst")
+        out += ["dst", *_vt_candidate(off, fds, "dentry", 3, "d", "allow")]
+    else:
+        out += _vt_candidate(off, fds, kind, arg, "s", "allow")
+    out += ["hit",
             b.ldx_w(8, 0, 0),                                                    # r8 = el árbol
             b.call(HELPER_CURRENT_CGROUP), b.stx_dw(10, 0, -32),
             b.ld_map_fd(1, fds["arxcg"]), b.mov_reg(2, 10), b.add_imm(2, -32), b.call(b.HELPER_MAP_LOOKUP),

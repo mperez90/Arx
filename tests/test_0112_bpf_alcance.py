@@ -450,3 +450,55 @@ class IncompleteHooks(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RenamePrograms(unittest.TestCase):
+    """inode_rename(old_dir, old_dentry, new_dir, new_dentry): el programa de los árboles valiosos y el filtro de rename
+    del freno leen el dentry de origen y el de destino; los demás ganchos, su único dentry."""
+    KOFF = {"hooks": {k: 100 + i for i, k in enumerate(kbrake.HOOKS)}, "f_mode": 20, "perm_mask": 1, "mmap_prot": 2,
+            "mmap_flags": 3, "arg": {"permission": 0, "open": 0, "ftruncate": 0, "mmap": 0, "unlink": 1, "rename": 1,
+                                     "truncate": 0},
+            "f_inode": 32, "i_mode": 0, "d_inode": 48, "p_dentry": 8, "real_parent": 1400, "tgid": 1300,
+            "start_boottime": 1600, "group_leader": 1700}
+
+    @staticmethod
+    def ctx_reads(code: bytes, upto: int | None = None) -> list[int]:
+        """Los desplazamientos que se leen de ctx (r6, su copia) antes de la instrucción `upto`."""
+        n = len(code) // 8 if upto is None else upto
+        return sorted({struct.unpack_from("<h", code, 8 * i + 2)[0] for i in range(n)
+                       if code[8 * i] == 0x79 and code[8 * i + 1] >> 4 == 6 and code[8 * i + 1] & 0xF != 6})
+
+    def test_the_valuable_tree_programs(self):
+        fds = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7}
+        for name, want in (("vt_rename", [8, 24]), ("vt_unlink", [8])):
+            _f, kind, arg = kshield.VALUABLE_HOOKS[name]
+            code = kshield.valuable_program(FULL_OFF, fds, kind, arg)
+            self.assertEqual(cfg_problems(code), [], name)
+            self.assertEqual(self.ctx_reads(code), want, name)
+
+    def test_the_brake_rename_filter(self):
+        for extra, want in (({"rename_new": 3}, [8, 24]), ({}, [8])):
+            code = kbrake.program("rename", {**self.KOFF, **extra}, 3, 4, 5, 6)
+            self.assertEqual(cfg_problems(code), [], extra)
+            first_call = next(i for i in range(len(code) // 8) if code[8 * i] == 0x85)
+            self.assertEqual(self.ctx_reads(code, first_call), want, extra)   # antes de mirar ningún mapa
+        code = kbrake.program("unlink", self.KOFF, 3, 4, 5, 6)
+        self.assertEqual(self.ctx_reads(code, next(i for i in range(len(code) // 8) if code[8 * i] == 0x85)), [8])
+
+    def test_the_brake_takes_both_dentries_from_btf(self):
+        params = {"bpf_lsm_file_permission": ["file", "mask"], "bpf_lsm_file_open": ["file"],
+                  "bpf_lsm_inode_unlink": ["dir", "dentry"], "bpf_lsm_path_truncate": ["path"],
+                  "bpf_lsm_file_truncate": ["file"], "bpf_lsm_mmap_file": ["file", "reqprot", "prot", "flags"],
+                  "bpf_lsm_inode_rename": ["old_dir", "old_dentry", "new_dir", "new_dentry"]}
+
+        class FakeBTF:
+            KIND_FUNC = 12
+
+            def member(self, struct_name, member):
+                return 8
+
+            def find(self, kind, name):
+                return 100
+        with mock.patch.object(kbrake, "func_params", lambda btf, func: params[func]):
+            off = kbrake.offsets(FakeBTF())
+        self.assertEqual((off["arg"]["rename"], off["rename_new"]), (1, 3))
