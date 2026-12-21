@@ -3485,6 +3485,8 @@ class Keeper:
                      "totp_wait": self.totp_wait, "totp_wait_why": self.totp_wait_why, "secrets": self.sec_state,
                      "secrets_pinned": bool(self.sec is not None and self.sec.pinned),
                      "secrets_set": self.sec.path if self.sec is not None else None,
+                     "secrets_unheld": sorted(getattr(self.sec, "unheld", None) or {})
+                     if self.sec is not None and isinstance(getattr(self.sec, "unheld", None), dict) else None,
                      "totp_sealed": getattr(self, "_totp_key", None) is not None, "memory_locked": _memory["locked"],
                      "files": _files_print(self.files), "auth": self._auth_summary(),
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
@@ -6898,21 +6900,44 @@ def _refresh_seen(st: dict) -> None:
 
 
 _set_holds: dict = {}   # en el guardián (pinguard): {ruta del conjunto: {"dir": fd O_PATH, "links": {nombre: (fd, inodo)}}}
+GUARD_SETS_MAX = 4      # conjuntos que el guardián sujeta como mucho (uno por gate; los de antes, hasta descartarlos)
+
+
+def _guard_registered(path: str) -> bool:
+    """¿Está este guardián registrado en el «who» de ese conjunto? (para leerlo basta un descriptor de lectura)"""
+    from arx.modules import bpflsm
+    st = _stat(os.getpid())
+    key = bpflsm.who_key(os.getpid(), bpflsm.ROLE_GUARD, st[1] if st else 0)
+    try:
+        fd = bpflsm.obj_get(os.path.join(path, "who"), bpflsm.BPF_F_RDONLY)
+    except OSError:
+        return False
+    try:
+        bpflsm._elem(bpflsm.BPF_MAP_LOOKUP_ELEM, fd, key, b"\0" * 4)
+        return True
+    except OSError:
+        return False
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
 
 
 def guardian_hold_sets(st: dict | None) -> None:
-    """En cada barrido del guardián: sujeta el directorio de cada conjunto fijado (O_PATH: el montaje de bpffs, y con
-    él los pins, sigue aunque lo desmonten por encima) y sus enlaces fijados (si alguien pone otra cosa en su sitio,
-    el programa no se suelta). Un cambio en lo fijado solo se sigue cuando el gate dice que tiene ese conjunto con sus
-    programas («kernel»: lo adoptó y lo repuso); hasta entonces se sujeta lo de antes. Lo de un conjunto que ya no
-    está se suelta."""
+    """En cada barrido del guardián: sujeta el directorio de cada conjunto fijado donde está registrado (O_PATH: el
+    montaje de bpffs, y con él los pins, sigue aunque lo desmonten por encima) y sus enlaces fijados (si alguien pone
+    otra cosa en su sitio, el programa no se suelta), hasta GUARD_SETS_MAX. Un cambio en lo fijado solo se sigue cuando
+    el gate dice que tiene ese conjunto con sus programas («kernel») y sin enlaces por reponer (secrets_unheld vacío);
+    hasta entonces se sujeta lo de antes. Lo de un conjunto que ya no está se suelta."""
     from arx.modules import bpflsm
     sets = set(bpflsm.secret_sets())
     for path in [p for p in _set_holds if p not in sets]:
         _drop_set_hold(path)
     st = st if isinstance(st, dict) else {}
-    follow_name = os.path.basename(str(st.get("secrets_set") or "")) if st.get("secrets") == "kernel" else None
+    follow_name = os.path.basename(str(st.get("secrets_set") or "")) \
+        if st.get("secrets") == "kernel" and st.get("secrets_unheld") == [] else None
     for path in sorted(sets):
+        if path not in _set_holds and (len(_set_holds) >= GUARD_SETS_MAX or not _guard_registered(path)):
+            continue
         h = _set_holds.setdefault(path, {"dir": None, "links": {}})
         if h["dir"] is None:
             h["dir"] = bpflsm.set_dir_fd(path)

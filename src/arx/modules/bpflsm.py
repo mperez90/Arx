@@ -1699,8 +1699,8 @@ class SecretGuard:
 
     def hold_links(self, off: dict | None) -> dict:
         """Los enlaces fijados del conjunto, sujetos también por este proceso (como los sujeta quien lo crea): solo un
-        enlace de LSM en su gancho cuyo programa es uno de Arx: su tag (lo calcula el núcleo de las instrucciones; el
-        nombre lo pone quien carga) y los mapas que usa, exactamente los de este conjunto. {enlace: por qué no} de los que no: «missing» (no está),
+        enlace de LSM en su gancho cuyo programa es uno de Arx: su tag (lo calcula el núcleo de las instrucciones) y
+        los mapas que usa, exactamente los que usa el de Arx con los mapas de este conjunto. {enlace: por qué no} de los que no: «missing» (no está),
         «foreign» (lo fijado no es eso) u «old» (de una versión anterior: se sujeta igual y recibe el de esta, mend).
         Sin `off` (sin BTF) no se puede comprobar: no se sujeta nada."""
         out: dict[str, str] = {}

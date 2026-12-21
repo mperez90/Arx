@@ -272,8 +272,8 @@ class TheAdoptingGateHoldsTheLinks(unittest.TestCase):
         self.assertEqual(unheld, {"l_rename": "old"})
         self.assertIn("l_rename", g.fds, "se sujeta igual hasta reponerlo")
 
-    def test_the_name_is_not_what_counts(self):
-        """P1: un programa de LSM con el nombre de Arx en su gancho, pero con otras instrucciones (otro tag)."""
+    def test_a_program_with_another_tag_is_foreign(self):
+        """Un programa de LSM en su gancho con otras instrucciones (otro tag), aunque tenga el nombre de Arx."""
         h = HOOK_IDS["open"]
         g, unheld, fds, by_fd = self.guard({"l_open": (b"ELSEWHAT", h, h)})
         self.assertEqual(unheld, {"l_open": "foreign"})
@@ -281,7 +281,7 @@ class TheAdoptingGateHoldsTheLinks(unittest.TestCase):
         self.assertTrue([fd for fd, n in by_fd.items() if n == "l_open"][0] in fds.closed)
 
     def test_the_maps_count(self):
-        """Q1: el programa de Arx (mismo tag, mismo gancho) cargado con otros mapas: no guarda este conjunto."""
+        """El programa de Arx (mismo tag, mismo gancho) con otros mapas que los de este conjunto."""
         for maps in ({11, 12, 99}, {11, 12}, {11, 12, 13, 14}):
             g, unheld, _fds, _ = self.guard({}, maps={"l_open": maps})
             self.assertEqual(unheld, {"l_open": "foreign"}, maps)
@@ -312,6 +312,21 @@ class TheAdoptingGateHoldsTheLinks(unittest.TestCase):
         self.assertIn("g.dir_fd = set_dir_fd(path)", inspect.getsource(bpflsm.SecretGuard.create))
 
 
+class CloseLetsGoOfTheDirectory(unittest.TestCase):
+    def test_close_closes_the_directory_and_the_descriptors(self):
+        g = bpflsm.SecretGuard(SET, {"who": 3, "files": 4, "l_open": 5}, {}, False)
+        g.dir_fd = 77
+        closed = []
+        with mock.patch.object(bpflsm.os, "close", closed.append):
+            g.close()
+        self.assertEqual(sorted(closed), [3, 4, 5, 77])
+        self.assertIsNone(g.dir_fd)
+
+    def test_the_gate_status_says_what_is_left_to_put_back(self):
+        import inspect
+        self.assertIn('"secrets_unheld"', inspect.getsource(selfprotect.Keeper._dispatch))
+
+
 class LinkProgramIsByKind(unittest.TestCase):
     def run_it(self, ltype, ptype, fdinfo="link_id:\t7\n"):
         infos = {5: struct.pack("<III", ltype, 7, 8) + bytes(52), 9: _pinfo(CUR, 1, ptype=ptype)}
@@ -326,7 +341,7 @@ class LinkProgramIsByKind(unittest.TestCase):
         (pfd, linfo, pinfo), _ = self.run_it(bpflsm.BPF_LINK_TYPE_TRACING, bpflsm.BPF_PROG_TYPE_LSM)
         self.assertEqual((pfd, bpflsm.prog_tag(pinfo)), (9, CUR))
 
-    def test_p18_a_program_that_is_not_lsm_is_foreign(self):
+    def test_a_program_that_is_not_lsm_is_refused(self):
         with self.assertRaises(bpflsm.BpfError):
             self.run_it(bpflsm.BPF_LINK_TYPE_TRACING, 26)
 
@@ -381,8 +396,8 @@ class TheExpectedTagsComeFromTheKernel(unittest.TestCase):
 
 
 class TheGuardianHoldsTheSets(unittest.TestCase):
-    """P2 y P3: el guardián sujeta el directorio (O_PATH) y los enlaces de cada conjunto; un cambio en lo fijado solo se
-    sigue cuando el gate dice que tiene ese conjunto con sus programas."""
+    """El guardián sujeta el directorio (O_PATH) y los enlaces de los conjuntos donde está registrado; un cambio en lo
+    fijado solo se sigue cuando el gate dice que tiene ese conjunto con sus programas y nada por reponer."""
 
     def setUp(self):
         selfprotect._set_holds.clear()
@@ -401,7 +416,9 @@ class TheGuardianHoldsTheSets(unittest.TestCase):
             if n not in self.inodes:
                 raise FileNotFoundError(path)
             return mock.Mock(st_ino=self.inodes[n])
+        self.registered = {SET}
         for p in (mock.patch.object(bpflsm, "secret_sets", lambda root=None: list(self.sets)),
+                  mock.patch.object(selfprotect, "_guard_registered", lambda path: path in self.registered),
                   mock.patch.object(bpflsm, "set_dir_fd", lambda path: 900),
                   mock.patch.object(bpflsm, "obj_get", obj_get),
                   mock.patch.object(selfprotect.os, "stat", stat),
@@ -424,8 +441,23 @@ class TheGuardianHoldsTheSets(unittest.TestCase):
         self.assertEqual(selfprotect._set_holds[SET]["links"]["l_open"][0], first)
         self.assertNotIn(first, self.closed)
         selfprotect.guardian_hold_sets({"secrets": "kernel", "secrets_set": SET})
+        selfprotect.guardian_hold_sets({"secrets": "kernel", "secrets_set": SET, "secrets_unheld": ["l_open"]})
+        self.assertEqual(selfprotect._set_holds[SET]["links"]["l_open"][0], first,
+                         "«kernel» con enlaces por reponer (o sin decirlo): aún no se sigue")
+        self.assertNotIn(first, self.closed)
+        selfprotect.guardian_hold_sets({"secrets": "kernel", "secrets_set": SET, "secrets_unheld": []})
         self.assertNotEqual(selfprotect._set_holds[SET]["links"]["l_open"][0], first)
         self.assertIn(first, self.closed, "el gate lo repuso: se sigue lo nuevo")
+
+    def test_only_sets_where_it_is_registered_and_a_ceiling(self):
+        others = [SET + str(i) for i in range(8)]
+        self.sets = [SET] + others
+        selfprotect.guardian_hold_sets(None)
+        self.assertEqual(set(selfprotect._set_holds), {SET}, "los que no son suyos no se sujetan")
+        self.registered = set(self.sets)
+        selfprotect.guardian_hold_sets(None)
+        self.assertEqual(len(selfprotect._set_holds), selfprotect.GUARD_SETS_MAX)
+        self.assertIn(SET, selfprotect._set_holds)
 
     def test_a_set_that_goes_is_let_go(self):
         selfprotect.guardian_hold_sets(None)
