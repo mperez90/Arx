@@ -364,7 +364,7 @@ _NO_PLAN = (
     "kernel_code_denied", "kernel_code_load", "kernel_shield_degraded", "landlock_healed", "landlock_stale",
     "landlock_suspect", "local_auth_failure", "log_chain_restart", "log_compacted", "log_epoch",
     "log_queue_overflow", "log_rotated", "maintainers_tampered", "manifest_mismatch", "manifest_tamper",
-    "modules_signed", "own_memory", "pkg_distro_unknown", "pkg_manifest_sealed", "pkg_replaced_unsigned", "pkg_seal_tampered", "pkg_unverified",
+    "modules_signed", "own_memory", "pkg_distro_changed", "pkg_distro_mixed", "pkg_distro_unknown", "pkg_manifest_sealed", "pkg_replaced_unsigned", "pkg_seal_tampered", "pkg_unverified",
     "privileged_files", "recovery", "remote_breakglass", "repo_key_untrusted", "repo_unauthenticated",
     "root_unexplained", "self_accounts", "self_authorized", "self_check_unavailable", "self_permit",
     "self_secrets_read", "self_state_unsaved", "self_unsigned_build", "self_writes_untaken", "sensitive_denied",

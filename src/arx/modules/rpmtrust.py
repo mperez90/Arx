@@ -305,9 +305,11 @@ VERIFIED_CACHE_MAX = 8192
 
 
 def repo_certs() -> list:
-    """Las llaves de los ficheros `gpgkey=file://` de los repositorios habilitados con gpgcheck, que Arx fijó."""
+    """Las llaves de los repositorios que Arx fijó (sus `gpgkey=file://` y las aceptadas de la base de rpm). Dentro de una
+    pasada de pkgseal, en su hilo, las de esa pasada (rev-pkgtofu2, N4: en el primer sello aún no hay sello guardado)."""
     from arx.modules import pkgseal
-    return pkgseal.anchor_certs(pkgseal.load())
+    certs = pkgseal.pass_certs()
+    return certs if certs is not None else pkgseal.anchor_certs(pkgseal.load())
 
 
 def header_verified(h, certs: list | None = None):

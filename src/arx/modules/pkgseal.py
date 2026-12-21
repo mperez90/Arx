@@ -177,8 +177,10 @@ RESEAL_S = 86400                # el sello se repite cada día aunque no cambie 
 
 def _seal_from(obj: dict) -> dict:
     anchors = obj.get("anchors")
+    distro = obj.get("distro")
     return {"root": obj.get("root"), "prev": obj.get("prev"),
-            "anchors": sorted(a for a in anchors if isinstance(a, str)) if isinstance(anchors, list) else None}
+            "anchors": sorted(a for a in anchors if isinstance(a, str)) if isinstance(anchors, list) else None,
+            "distro": sorted(d for d in distro if isinstance(d, str)) if isinstance(distro, list) else None}
 
 
 def last_seal() -> dict | None:
@@ -358,9 +360,34 @@ def _keep_keys_load() -> list:
         return []
 
 
-def _keep_keys(files: list[str]) -> None:
+def _copy_blocks() -> dict:
+    """{huella: bytes de esa llave} de la copia de Arx (pkgseal-keys.gpg): lo que se fijó de la base de rpm sigue ahí
+    aunque root la quite de la base."""
+    from arx import openpgp, pgpkeys
+    try:
+        with open(config.state_dir() / "pkgseal-keys.gpg", "rb") as fh:
+            data = fh.read(openpgp.MAX_KEYRING + 1)
+    except OSError:
+        return {}
+    out: dict = {}
+    fpr = None
+    try:
+        for tag, body, raw in pgpkeys.raw_packets(data):
+            if tag == 6:
+                try:
+                    fpr = openpgp._pubkey(body, strict=False).fpr
+                except openpgp.Error:
+                    fpr = None
+            if fpr:
+                out[fpr] = out.get(fpr, b"") + raw
+    except (pgpkeys.PGPError, IndexError):
+        return out
+    return out
+
+
+def _keep_keys(files: list[str], extra: list[bytes] | None = None) -> None:
     """Copia de los llaveros fijados (binarios, concatenados) en el estado de Arx: si root borra o cambia uno, Arx sigue
-    pudiendo comprobar con la llave que fijó."""
+    pudiendo comprobar con la llave que fijó. `extra`: llaves que no están en ningún fichero (las de la base de rpm)."""
     from arx import openpgp
     blobs = []
     for f in files:
@@ -371,6 +398,7 @@ def _keep_keys(files: list[str]) -> None:
                          if raw[:5] == b"-----" else raw)
         except (OSError, openpgp.Error):
             continue
+    blobs += [b for b in extra or [] if b]
     if blobs:
         p = config.state_dir() / "pkgseal-keys.gpg"
         data = b"".join(blobs)
@@ -392,7 +420,19 @@ def _keep_keys(files: list[str]) -> None:
         _announce("pkgseal-keys", digest)
 
 
-KEYRING_WAIT_MAX_S = 48 * 3600   # una llave de un llavero de la distribución que no se puede comprobar en tanto: se dice
+# rev-pkgtofu2 (observación): una llave que espera a que su paquete se verifique se ve al momento en `arx status`, y si
+# sigue esperando tras la SIGUIENTE pasada completa, aviso medio. Por qué una: cada pasada fija las llaves antes de
+# verificar los paquetes, y lo de una transacción se verifica en la pasada que la ve, el primero y sin tope si su .deb
+# está a mano (el depósito del gancho de dpkg, la caché de apt). Un paquete de llaves que llega con su llave nueva queda
+# verificado en esa pasada y su llave se fija al empezar la siguiente; si tras esa sigue sin poder comprobarse, no es la
+# espera normal y se dice. Una pasada es completa si no dejó para luego nada de una transacción (`left` = 0).
+KEYRING_WAIT_PASSES = 1
+_pass = threading.local()      # en el hilo de una pasada: las llaves de esa pasada (rpmtrust.repo_certs; N4)
+
+
+def pass_certs() -> list | None:
+    """Las llaves de la pasada en curso, si este hilo está en una (rpmtrust las usa en vez de las del sello guardado)."""
+    return getattr(_pass, "certs", None)
 
 
 def _keys_step(store: dict, anchors: dict, pkgs: dict, disk: dict, distros: tuple, initial: bool, now: float,
@@ -403,13 +443,16 @@ def _keys_step(store: dict, anchors: dict, pkgs: dict, disk: dict, distros: tupl
       · las de un llavero de un paquete de llaves de la distribución esperan (keyring_wait) a que ese paquete quede
         verificado contra una llave oficial y el fichero sea el que trajo; si no puede ser (fichero cambiado, una ruta
         puesta a mano, un paquete que nadie firmó), quedan por mirar; y si espera demasiado, se dice (H2);
-      · una llave que trae un paquete verificado contra una llave oficial se fija sin aviso; la de un paquete de un
-        repositorio de terceros (aceptado) queda por mirar (observación de la revisión);
+      · solo se fija sin aviso lo que trae un paquete de llaves de la distribución (KEYRING_PACKAGES) verificado por un
+        firmante de la distribución; lo de cualquier otro paquete, aunque lo firme la distribución (debian-keyring,
+        distribution-gpg-keys: llaves de otros como datos), queda por mirar con «via», como el de terceros
+        (rev-pkgtofu2, N1);
       · lo demás queda por mirar: «first» si ya estaba en el primer sello (aviso medio), y una entrada que ya está por
         mirar no se reescribe (H1: ni pierde «first» ni su fecha)."""
     anchors = dict(anchors or {})
     waiting = dict(store.get("keyring_wait") or {})
     untrusted = dict(store.get("untrusted_keys") or {})
+    cur = int(store.get("full_passes") or 0)
     for fpr, files in disk.items():
         if fpr in anchors:
             if sorted(anchors[fpr].get("files") or []) != sorted(files):
@@ -435,15 +478,41 @@ def _keys_step(store: dict, anchors: dict, pkgs: dict, disk: dict, distros: tupl
         keep = {"since": old.get("since", int(now)), **({"first": True} if initial or old.get("first") else {})}
         distro_owned = any(archivekeys.keyring_package(_package_name(f), distros) for f in files)
         if not owner and fpr not in untrusted and (distro_owned or _package_pending(files, pkgs)) \
-                and not _keyring_failed(files, pkgs, distros):
-            # su paquete aún no se ha verificado (el de la distribución, o uno instalado en esta misma transacción)
-            waiting[fpr] = {"files": files, **keep}
+                and not _keyring_failed(files, pkgs, distros, initial):
+            # su paquete aún no se ha verificado (el de la distribución, o uno instalado en esta misma transacción): se
+            # ve en `arx status` y, tras la pasada completa siguiente, aviso medio (KEYRING_WAIT_PASSES)
+            waiting[fpr] = {"files": files, **keep, "pass": int((waiting.get(fpr) or {}).get("pass", cur))}
             continue
         waiting.pop(fpr, None)
         # H1: una entrada que ya estaba por mirar conserva «first» y su fecha
         untrusted[fpr] = {**(untrusted.get(fpr) or {}), "files": files, **keep, **({"via": owner} if owner else {})}
     store["keyring_wait"] = {k: v for k, v in waiting.items() if k in disk and k not in anchors}
     return anchors, {k: v for k, v in untrusted.items() if k not in anchors}
+
+
+def _sealed_distro(store: dict, distros: tuple, how: str, rid: str | None, present: tuple, initial: bool,
+                   accepted: set, now: float) -> tuple:
+    """La distribución con cuyas listas se fija (rev-pkgtofu2, N3): la del primer sello, guardada en el sello y en el
+    registro. Si después las llaves y os-release dicen otra (o una más), no se fija nada nuevo por la lista de la otra y
+    se dice (alto) hasta que alguien con cuenta acepte el cambio; con llaves oficiales de varias distribuciones, la del
+    sello, nunca la del ID. Que haya llaves oficiales de varias, se dice (medio)."""
+    prev = store.get("distro") or {}
+    sealed = tuple(sorted((last_seal() or {}).get("distro") or prev.get("sealed") or ()))
+    new = tuple(sorted(distros))
+    changed = None
+    if not sealed or initial:
+        sealed = new
+    elif new != sealed:
+        if not set(new) <= set(sealed) and f"distro_change|{'+'.join(new)}" not in accepted:
+            old = prev.get("changed") or {}
+            changed = {"to": list(new), "since": old.get("since", int(now)) if old.get("to") == list(new) else int(now)}
+            distros = tuple(d for d in distros if d in sealed) or sealed
+        else:
+            sealed = new   # menos distribuciones (más estricto), o un cambio aceptado con cuenta
+    store["distro"] = {"use": list(distros), "how": how, "id": rid, "sealed": list(sealed),
+                       **({"changed": changed} if changed else {}),
+                       **({"mixed": list(present)} if len(present) > 1 else {})}
+    return tuple(distros)
 
 
 def _package_name(path: str) -> str | None:
@@ -519,8 +588,9 @@ def _file_from_package(path: str, owner: str) -> bool | None:
 
 
 def _key_package(files: list[str], pkgs: dict, anchors: dict, distros: tuple) -> tuple[str | None, bool]:
-    """(el paquete verificado que trae ese llavero tal cual, ¿lo firmó la distribución?). Sin paquete verificado o con el
-    fichero cambiado, (None, False)."""
+    """(el paquete verificado que trae ese llavero tal cual, ¿es un paquete de llaves de la distribución que firmó la
+    distribución?). Sin paquete verificado o con el fichero cambiado, (None, False). rev-pkgtofu2 (N1): que lo firme la
+    distribución no basta; también firma paquetes que llevan llaves de otros como datos."""
     from arx.modules import provenance
     for f in files:
         try:
@@ -532,8 +602,9 @@ def _key_package(files: list[str], pkgs: dict, anchors: dict, distros: tuple) ->
         verified, signers = _package_signers(owner, pkgs)
         if not verified or _file_from_package(f, owner) is not True:
             continue
-        official_origin = any(_distro_signer(s, anchors, distros) for s in signers) if signers else \
-            archivekeys.keyring_package(owner.split(":", 1)[0], distros)   # un sello de antes, sin «by»
+        keyring = archivekeys.keyring_package(owner.split(":", 1)[0], distros)
+        official_origin = keyring and (any(_distro_signer(s, anchors, distros) for s in signers)
+                                       if signers else True)   # un sello de antes, sin «by»: su paquete de llaves
         return owner, official_origin
     return None, False
 
@@ -553,11 +624,12 @@ def _package_pending(files: list[str], pkgs: dict) -> bool:
     return False
 
 
-def _keyring_failed(files: list[str], pkgs: dict, distros: tuple = ()) -> bool:
+def _keyring_failed(files: list[str], pkgs: dict, distros: tuple = (), initial: bool = False) -> bool:
     """¿El paquete de llaves dueño de esos llaveros ya no va a poder dar por buena la llave? Sin dueño; un paquete con
     su manifiesto distinto del firmado («bad»); uno que nadie firmó («local», «mismatch»…); verificado pero con el
     fichero cambiado; o un fichero que su paquete no describe (ni en su .md5sums ni en sus Conffiles sellados: una ruta
-    puesta a mano en su lista). Entonces lo que esperaba queda por mirar (H2)."""
+    puesta a mano en su lista). Entonces lo que esperaba queda por mirar (H2). En rpm, en el primer sello, una cabecera
+    que aún no se pudo comprobar espera una pasada (rev-pkgtofu2, N4), a la vista y con su aviso si sigue."""
     for f in files:
         name = _package_name(f)
         if name is None:
@@ -565,6 +637,8 @@ def _keyring_failed(files: list[str], pkgs: dict, distros: tuple = ()) -> bool:
         if _backend() == "rpm":
             verified, _signers = _package_signers(name, pkgs)
             if not verified or _file_from_package(f, name) is not True:
+                if initial and archivekeys.keyring_package(name, distros):
+                    continue
                 return True   # en rpm no hay «pendiente»: la cabecera se verifica o no
             continue
         rec = next((r for k, r in pkgs.items() if k.split(":", 1)[0] == name), None)
@@ -737,31 +811,42 @@ def update(record=None, now: float | None = None, download: bool = True, status_
     disk = current_anchors()
     keep_first = None
     initial = first and not anchors   # C2: solo la primera vez de verdad (nunca tras un sello borrado o reescrito)
-    distros, dhow, rid = archivekeys.resolve(disk, _backend())
-    store["distro"] = {"use": list(distros), "how": dhow, "id": rid}
-    anchors, untrusted_now = _keys_step(store, anchors, pkgs, disk, distros, initial, now, events)
-    if initial:
-        # la copia de las llaves, DESPUÉS del sello en el registro: una copia sin sello es rastro de un sello borrado
-        # (bound la da por manipulada). Escrita antes, una primera pasada cortada (el guardián reiniciado al poner la
-        # autoprotección, una actualización) dejaba la copia sin sello y el guardián siguiente daba el crítico
-        keep_first = sorted({f for a in anchors.values() for f in a.get("files") or []})
-    else:
-        _keep_keys(sorted({f for a in anchors.values() for f in a.get("files") or []}))
     accepted = _accepted()
+    distros, dhow, rid = archivekeys.resolve(disk, _backend())
+    distros = _sealed_distro(store, distros, dhow, rid, archivekeys.present(disk, _backend()), initial, accepted, now)
+    # N4: lo que se verifica en esta pasada (la cabecera de un paquete de llaves en rpm), con sus llaves: las fijadas y
+    # las oficiales que hay en el disco (en el primer sello aún no hay sello guardado)
+    pre = {**anchors, **{f: {"files": fs} for f, fs in disk.items() if archivekeys.official(f, distros)}}
+    _pass.certs = anchor_certs({"anchors": pre}, set(pre))
+    try:
+        anchors, untrusted_now = _keys_step(store, anchors, pkgs, disk, distros, initial, now, events)
+    finally:
+        _pass.certs = None
     for fpr in [*untrusted_now, *(store.get("keyring_wait") or {})]:
         if f"key|{fpr}" in accepted and fpr in disk:   # `arx accept` con cuenta: pasa a fijada
             anchors[fpr] = {"files": disk[fpr], "how": "accepted", "since": int(now)}
             (store.get("keyring_wait") or {}).pop(fpr, None)
     untrusted = {k: v for k, v in untrusted_now.items() if k in disk and k not in anchors}
+    material: dict = {}
     if _backend() == "rpm":
         # L3-4: en rpm lo que decide es la base (rpm --import); una llave importada a mano que ningún repositorio con
         # gpgcheck usa (ni aceptó una cuenta) firma paquetes que rpm instalará: se dice, y Arx no la usa. Las que dnf
-        # importa en el primer sello (gpgkey=https:// de docker-ce, pkgs.k8s.io…) ya estaban: por mirar, medio (H1)
+        # importa en el primer sello (gpgkey=https:// de docker-ce, pkgs.k8s.io…) ya estaban: por mirar, medio (H1).
+        # rev-pkgtofu2 (N2): aceptada con cuenta, se fija, y su material va a la copia de Arx (pkgseal-keys.gpg): no
+        # está en ningún fichero, y sin fijarla las cabeceras que firma (kubelet de pkgs.k8s.io) no se verificaban
         try:
             from arx.modules import repokeys
             before = store.get("untrusted_keys") or {}
             for nvr, k in repokeys.imported():
-                if k.fpr in anchors or f"key|{k.fpr}" in accepted or archivekeys.official(k.fpr, distros):
+                if getattr(k, "material", None) and k.fpr in anchors:
+                    material[k.fpr] = k.material
+                if k.fpr in anchors or archivekeys.official(k.fpr, distros):
+                    continue
+                if f"key|{k.fpr}" in accepted:
+                    anchors[k.fpr] = {"files": [f"rpmdb:{nvr}"], "how": "accepted", "since": int(now)}
+                    untrusted.pop(k.fpr, None)
+                    if getattr(k, "material", None):
+                        material[k.fpr] = k.material
                     continue
                 if k.fpr not in untrusted:
                     old = before.get(k.fpr) or {}
@@ -769,6 +854,18 @@ def update(record=None, now: float | None = None, download: bool = True, status_
                                         **({"first": True} if initial or old.get("first") else {})}
         except Exception:  # noqa: BLE001 - sin respuesta de rpm, nada nuevo que decir
             pass
+    kept = _copy_blocks() if any(f.startswith("rpmdb:") for a in anchors.values() for f in a.get("files") or []) \
+        else {}
+    extra = [material.get(fpr) or kept.get(fpr) for fpr, a in sorted(anchors.items())
+             if any(f.startswith("rpmdb:") for f in a.get("files") or [])]
+    files_now = sorted({f for a in anchors.values() for f in a.get("files") or [] if not f.startswith("rpmdb:")})
+    if initial:
+        # la copia de las llaves, DESPUÉS del sello en el registro: una copia sin sello es rastro de un sello borrado
+        # (bound la da por manipulada). Escrita antes, una primera pasada cortada (el guardián reiniciado al poner la
+        # autoprotección, una actualización) dejaba la copia sin sello y el guardián siguiente daba el crítico
+        keep_first = (files_now, extra)
+    else:
+        _keep_keys(files_now, extra)
     store["untrusted_keys"] = untrusted
     store["anchors"] = anchors
     if _backend() == "rpm":
@@ -955,10 +1052,14 @@ def update(record=None, now: float | None = None, download: bool = True, status_
             pkgs[key] = rec
     store["pkgs"] = pkgs
     store["budget"] = budget
+    if left == 0:   # una pasada completa: nada de una transacción quedó para luego (KEYRING_WAIT_PASSES)
+        store["full_passes"] = int(store.get("full_passes") or 0) + 1
     store["root"] = root_of(store)
     before = load() or {}
     old_root = before.get("root") if state != "tampered" else None
-    if store["root"] != old_root or first or now - (store.get("sealed_at") or 0) >= RESEAL_S:
+    sealed_distro = sorted((store.get("distro") or {}).get("sealed") or [])
+    if store["root"] != old_root or first or now - (store.get("sealed_at") or 0) >= RESEAL_S \
+            or (last_seal() or {}).get("distro") != sealed_distro:
         # C2: primero el registro (con la raíz nueva, la de antes y las huellas fijadas), después el fichero: un corte
         # entre los dos deja un fichero con la raíz anterior, que el registro también nombra
         store["sealed_at"] = int(now)
@@ -967,7 +1068,7 @@ def update(record=None, now: float | None = None, download: bool = True, status_
             return {"pkgs": len(pkgs), "unsaid": True}
         from arx.modules import response
         entry = {"kind": "pkg_manifest_sealed", "sev": "info", "root": store["root"], "prev": old_root,
-                 "anchors": sorted(anchors), "packages": len(pkgs),
+                 "anchors": sorted(anchors), "distro": sealed_distro, "packages": len(pkgs),
                  "signed": sum(1 for r in pkgs.values() if r.get("lvl") == "signed"),
                  "fp_key": "pkg_manifest_sealed",
                  "detail": tr("package manifests sealed: {n} packages, {s} verified against the distribution's "
@@ -978,7 +1079,7 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         _save(store, said=True)
         _remember_seal(entry, saved=True)
         if keep_first is not None:
-            _keep_keys(keep_first)
+            _keep_keys(*keep_first)
     elif store != before:
         _save(store)
     # R2: lo que aún espera a verificarse (una transacción sin probar) no sale nunca del depósito
@@ -993,6 +1094,17 @@ def update(record=None, now: float | None = None, download: bool = True, status_
         pass
     return {"packages": len(pkgs), "verified": verified, "mismatch": mismatched, "anchors": len(anchors),
             "untrusted_keys": len(untrusted), "left": left}
+
+
+def waiting_lines(store: dict | None = None) -> list[str]:
+    """Lo que `arx status` dice al momento de las llaves que esperan a que su paquete se verifique (rev-pkgtofu2)."""
+    store = load() if store is None else store
+    out = []
+    for fpr, info in sorted((store.get("keyring_wait") or {}).items()):
+        files = ", ".join(info.get("files") or [])[:160]
+        out.append(tr("package key    {fpr} waits for its package to be verified ({files}); until then Arx does not "
+                      "use it", fpr=fpr[-16:], files=files))
+    return out
 
 
 def _lists_sig() -> str:
@@ -1595,18 +1707,38 @@ def findings(known=None) -> list[dict]:
                     "why": tr("whoever adds a key there can sign packages apt will install; Arx does not use it to "
                               "verify anything until you accept it"),
                     "target": {"key": fpr}, "fp_key": f"repo_key_untrusted|{fpr}"})
-    now_wall = time.time()
+    passes = int(store.get("full_passes") or 0)
     for fpr, info in (store.get("keyring_wait") or {}).items():
-        if f"key|{fpr}" in known or now_wall - float(info.get("since") or now_wall) < KEYRING_WAIT_MAX_S:
+        if f"key|{fpr}" in known or passes - int(info.get("pass", passes)) <= KEYRING_WAIT_PASSES:
             continue
         out.append({"sev": "med", "kind": "repo_key_untrusted", "set": "pkg_trust", "item": f"key|{fpr}",
-                    "detail": tr("a key in the keyring of an installed package that could not be checked for more than "
-                                 "{h} h: {fpr} ({files})", h=KEYRING_WAIT_MAX_S // 3600, fpr=fpr[-16:],
+                    "detail": tr("a key in the keyring of an installed package that still could not be checked after a "
+                                 "full pass: {fpr} ({files})", fpr=fpr[-16:],
                                  files=", ".join(info.get("files") or [])[:200]),
                     "why": tr("its package has not been verified against a signed index yet; Arx does not use it to "
                               "verify anything until then, or until someone with an account accepts it"),
                     "target": {"key": fpr}, "fp_key": f"repo_key_untrusted|{fpr}"})
     d = store.get("distro") or {}
+    ch = d.get("changed") if isinstance(d.get("changed"), dict) else None
+    if ch and f"distro_change|{'+'.join(ch.get('to') or [])}" not in known:
+        out.append({"sev": "high", "kind": "pkg_distro_changed", "set": "pkg_trust",
+                    "item": f"distro_change|{'+'.join(ch.get('to') or [])}",
+                    "detail": tr("the distribution changed since the first seal: from {old} to {new} (official keys "
+                                 "present and os-release); Arx keeps the official keys of {old} and pins nothing from "
+                                 "the list of {new}", old=", ".join(d.get("sealed") or []) or "—",
+                                 new=", ".join(ch.get("to") or []) or "—"),
+                    "why": tr("a server does not change distribution; os-release and the keyrings are edited by root. "
+                              "If you did change it, accept it with an account:  sudo arx accept"),
+                    "fp_key": f"pkg_distro_changed|{'+'.join(ch.get('to') or [])}"})
+    mixed = d.get("mixed") if isinstance(d.get("mixed"), list) else None
+    if mixed and f"distro_mixed|{'+'.join(mixed)}" not in known:
+        out.append({"sev": "med", "kind": "pkg_distro_mixed", "set": "pkg_trust",
+                    "item": f"distro_mixed|{'+'.join(mixed)}",
+                    "detail": tr("the keyrings hold official keys of several distributions: {all}; Arx uses those of "
+                                 "{use}", all=", ".join(mixed), use=", ".join(d.get("use") or []) or "—"),
+                    "why": tr("a server has those of its own distribution; the others stay to be reviewed (a source "
+                              "added by hand, or keys left there to pass for another distribution)"),
+                    "fp_key": f"pkg_distro_mixed|{'+'.join(mixed)}"})
     if d and not archivekeys.known_id(d.get("id")) and f"distro|{d.get('id')}" not in known:
         out.append({"sev": "med", "kind": "pkg_distro_unknown", "set": "pkg_trust", "item": f"distro|{d.get('id')}",
                     "detail": tr("the distribution (ID={id} in os-release) is not one Arx knows: the official keys "

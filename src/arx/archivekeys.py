@@ -144,17 +144,23 @@ def resolve(fprs, backend: str, root: str = "") -> tuple[tuple[str, ...], str, s
     paquetes); si no hay ninguna, el ID de os-release si es de esa familia; si tampoco, la familia entera (las llaves de
     una derivada quedan por mirar, que es lo honesto). De dónde: «keys», «os-release» o «family»."""
     fam = FAMILY.get(backend) or tuple(OFFICIAL)
-    have = {str(f).upper() for f in fprs}
     rid = os_release_id(root)
     known = _ALIASES.get(rid, rid) if rid else None
-    present = tuple(d for d in fam if have & set(OFFICIAL.get(d, {})))
-    if len(present) == 1:
-        return present, "keys", rid
-    if present:
-        return ((known,) if known in present else present), "keys", rid
+    found = present(fprs, backend)
+    if len(found) == 1:
+        return found, "keys", rid
+    if found:
+        return ((known,) if known in found else found), "keys", rid
     if known in fam:
         return (known,), "os-release", rid
     return fam, "family", rid
+
+
+def present(fprs, backend: str) -> tuple[str, ...]:
+    """Las distribuciones de la familia del gestor de paquetes con alguna llave oficial entre esas huellas."""
+    fam = FAMILY.get(backend) or tuple(OFFICIAL)
+    have = {str(f).upper() for f in fprs}
+    return tuple(d for d in fam if have & set(OFFICIAL.get(d, {})))
 
 
 def known_id(rid: str | None) -> bool:

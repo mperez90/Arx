@@ -1111,8 +1111,10 @@ def kubelet_installed(status_path: str | None = None) -> bool:
 def kubelet_package_file(exe: str, status_path: str | None = None, info_dir: str | None = None) -> bool:
     """¿`exe` es el fichero del paquete kubelet, tal como lo instaló, y ese paquete lo verificó pkgseal contra el índice
     firmado? (revisión R1b: la base de dpkg o rpm la puede editar root; lo que vale es el sello). dpkg: el paquete
-    «signed» en el sello, su kubelet.md5sums el sellado y el md5 de `exe` el de esa lista; rpm: «signed» y el resumen de
-    `exe` el de su cabecera. Sin procesos. En caché mientras no cambien el fichero ni el sello."""
+    «signed» en el sello, su kubelet.md5sums el sellado y el md5 de `exe` el de esa lista; rpm: `rpmtrust.intact`, la
+    cabecera instalada verificada con las llaves fijadas (la que dnf importó de pkgs.k8s.io, cuando alguien con cuenta
+    la acepta) y el resumen de `exe` el de esa cabecera. Sin procesos. En caché mientras no cambien el fichero ni el
+    sello."""
     from arx.modules import pkgseal
     try:
         st = os.stat(exe)

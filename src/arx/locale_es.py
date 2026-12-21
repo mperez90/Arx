@@ -8984,8 +8984,25 @@ ES = {
     "repository's key)":
         'Arx no la usa para verificar nada hasta que la acepte alguien con cuenta (suele ser la renovación de la llave '
         'de ese repositorio)',
-    "a key in the keyring of an installed package that could not be checked for more than {h} h: {fpr} ({files})":
-        'una llave del llavero de un paquete instalado que lleva más de {h} h sin poder comprobarse: {fpr} ({files})',
+    "a key in the keyring of an installed package that still could not be checked after a full pass: {fpr} ({files})":
+        'una llave del llavero de un paquete instalado que sigue sin poder comprobarse tras una pasada completa: {fpr} '
+        '({files})',
+    "the distribution changed since the first seal: from {old} to {new} (official keys present and os-release); Arx "
+    "keeps the official keys of {old} and pins nothing from the list of {new}":
+        "la distribución cambió desde el primer sello: de {old} a {new} (llaves oficiales presentes y os-release); Arx "
+        "sigue con las llaves oficiales de {old} y no fija nada de la lista de {new}",
+    "a server does not change distribution; os-release and the keyrings are edited by root. If you did change it, "
+    "accept it with an account:  sudo arx accept":
+        "un servidor no cambia de distribución; os-release y los llaveros los edita root. Si la cambiaste tú, acéptalo "
+        "con una cuenta:  sudo arx accept",
+    "the keyrings hold official keys of several distributions: {all}; Arx uses those of {use}":
+        "los llaveros tienen llaves oficiales de varias distribuciones: {all}; Arx usa las de {use}",
+    "a server has those of its own distribution; the others stay to be reviewed (a source added by hand, or keys left "
+    "there to pass for another distribution)":
+        "un servidor tiene las de su propia distribución; las demás quedan por mirar (una fuente añadida a mano, o "
+        "llaves puestas ahí para pasar por otra distribución)",
+    "package key    {fpr} waits for its package to be verified ({files}); until then Arx does not use it":
+        "llave de paquete {fpr} espera a que su paquete se verifique ({files}); hasta entonces Arx no la usa",
     "its package has not been verified against a signed index yet; Arx does not use it to verify anything until then, "
     "or until someone with an account accepts it":
         'su paquete aún no se ha verificado contra un índice firmado; Arx no la usa para verificar nada hasta entonces, '

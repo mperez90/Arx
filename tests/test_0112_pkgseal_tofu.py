@@ -131,10 +131,12 @@ class TheDistributionKeyringPackage(_Base):
             f.write(rotated.keyring() + self.planted.keyring())
         self.sshd()
         with self.owned_by({kr: "testdistro-keyring"}):
-            self.passes(3)
+            self.passes(2)
             self.assertEqual(pkgseal.origin("testdistro-keyring"), "signed")
         store = pkgseal.load()
         self.assertNotIn(self.planted.fpr, store["anchors"])
+        self.assertIn(self.planted.fpr, store["untrusted_keys"])           # por mirar ya, no esperando
+        self.assertNotIn(self.planted.fpr, store.get("keyring_wait") or {})
         self.assertEqual(self.sev(self.planted.fpr), ["med"])
 
     def test_a_file_the_package_does_not_describe_is_said(self):
@@ -178,23 +180,42 @@ class TheDistributionKeyringPackage(_Base):
         self.keyring_pkg("testdistro-keyring", {planted_file.lstrip("/"): data}, version="2099.1", publish=False)
         self.sshd()
         with self.owned_by({planted_file: "testdistro-keyring"}):
-            self.passes(3)
+            self.passes(2)
             self.assertEqual(pkgseal.origin("testdistro-keyring"), "local")
-        self.assertNotIn(self.planted.fpr, pkgseal.load()["anchors"])
+        store = pkgseal.load()
+        self.assertNotIn(self.planted.fpr, store["anchors"])
+        self.assertIn(self.planted.fpr, store["untrusted_keys"])           # por mirar ya, no esperando
+        self.assertNotIn(self.planted.fpr, store.get("keyring_wait") or {})
         self.assertEqual(self.sev(self.planted.fpr), ["med"])
 
-    def test_waiting_too_long_is_said(self):
-        """Nada espera en silencio: pasado KEYRING_WAIT_MAX_S, un aviso medio."""
+    def test_waiting_is_seen_at_once_and_said_after_the_next_full_pass(self):
+        """Observación de rev-pkgtofu2: nada espera en silencio. La llave que espera a su paquete sale al momento en
+        `arx status`; si sigue esperando tras la pasada completa siguiente, aviso medio."""
         kr = os.path.join(self.r.d, "trusted.gpg.d", "testdistro-rotated.gpg")
         self.r.add_key(self.planted, "testdistro-rotated.gpg")
         self.sshd()
         with self.owned_by({kr: "testdistro-keyring"}):
             self.passes()
-        self.assertIn(self.planted.fpr, pkgseal.load()["keyring_wait"])
-        self.assertEqual(self.findings(), [])
-        later = pkgseal.time.time() + pkgseal.KEYRING_WAIT_MAX_S + 1
-        with mock.patch.object(pkgseal.time, "time", lambda: later):
-            self.assertEqual(self.sev(self.planted.fpr), ["med"])
+            self.assertIn(self.planted.fpr, pkgseal.load()["keyring_wait"])
+            self.assertEqual(self.findings(), [])
+            self.assertTrue(any(self.planted.fpr[-16:] in line for line in pkgseal.waiting_lines()))
+            self.passes()
+        self.assertEqual(self.sev(self.planted.fpr), ["med"])
+
+    def test_a_pass_that_left_a_transaction_for_later_does_not_count(self):
+        """Una pasada que no llegó a verificar algo de una transacción (sin su .deb a mano, por el tope) no es completa."""
+        from arx.modules import aptchain
+        self.sshd()
+        self.passes()
+        n = pkgseal.load()["full_passes"]
+        deb = make_deb("openssh-server", "1:9.3p1-1", "amd64", SSHD)
+        self.r.install(deb, "openssh-server", "1:9.3p1-1", "amd64")         # una transacción nueva, por verificar
+        with mock.patch.object(pkgseal, "VERIFY_PER_RUN", 0), \
+                mock.patch.object(aptchain, "local_debs", lambda *a, **k: []):
+            self.passes()
+        self.assertEqual(pkgseal.load()["full_passes"], n)
+        self.passes()
+        self.assertEqual(pkgseal.load()["full_passes"], n + 1)
 
 
 class TheDistributionIsNotWhatOsReleaseSays(unittest.TestCase):
@@ -295,12 +316,51 @@ class OnlyTheDistributionKeysAreAdoptedSilently(_Base):
             f.write(self.newkey.keyring())
 
     def test_from_a_package_the_distribution_signed(self):
+        """rev-pkgtofu2 (N1): la distribución firma también paquetes que llevan llaves de otros como datos
+        (debian-keyring, distribution-gpg-keys). Lo que no es un paquete de llaves de la distribución queda por mirar,
+        con «via», en medio, aunque lo firme ella."""
+        self.sshd()
+        self.passes()
+        self.install_vendor_keyring(self.official)
+        with self.owned_by({self.kr: "vendor-keyring"}):
+            self.passes(2)
+            self.assertEqual(pkgseal.origin("vendor-keyring"), "signed")
+        store = pkgseal.load()
+        self.assertNotIn(self.newkey.fpr, store["anchors"])
+        self.assertEqual(store["untrusted_keys"][self.newkey.fpr]["via"], "vendor-keyring")
+        self.assertEqual(self.sev(self.newkey.fpr), ["med"])
+
+    def test_from_the_keyring_package_of_the_distribution(self):
+        """Lo que trae un paquete de llaves de la distribución, firmado por ella: sin aviso."""
+        archivekeys.KEYRING_PACKAGES["testdistro"] = ("testdistro-keyring", "vendor-keyring")
         self.sshd()
         self.passes()
         self.install_vendor_keyring(self.official)
         with self.owned_by({self.kr: "vendor-keyring"}):
             self.passes(2)
         self.assertEqual(pkgseal.load()["anchors"][self.newkey.fpr]["how"], "package:vendor-keyring")
+        self.assertEqual(self.sev(self.newkey.fpr), [])
+
+    def test_the_epel_chain_stops_at_epel_release(self):
+        """En Rocky y Alma la llave de EPEL se fija por epel-release; un paquete de EPEL que no es de llaves
+        (distribution-gpg-keys) no adopta nada sin aviso por estar firmado con ella."""
+        epel = _pgptest.Key(b"\x10" * 32)
+        anchors = {epel.fpr: {"files": ["/etc/pki/rpm-gpg/RPM-GPG-KEY-EPEL-9"], "how": "package:epel-release"}}
+        archivekeys.KEYRING_PACKAGES["testdistro"] = ("testdistro-keyring", "epel-release")
+        with self.owned_by({"/k": "distribution-gpg-keys"}), \
+                mock.patch.object(pkgseal, "_package_signers", lambda owner, pkgs: (True, [epel.fpr])), \
+                mock.patch.object(pkgseal, "_file_from_package", lambda path, owner: True):
+            self.assertEqual(pkgseal._key_package(["/k"], {}, anchors, ("testdistro",)),
+                             ("distribution-gpg-keys", False))
+        with self.owned_by({"/k": "epel-release"}), \
+                mock.patch.object(pkgseal, "_package_signers", lambda owner, pkgs: (True, [epel.fpr])), \
+                mock.patch.object(pkgseal, "_file_from_package", lambda path, owner: True):
+            self.assertEqual(pkgseal._key_package(["/k"], {}, anchors, ("testdistro",)), ("epel-release", True))
+        for owner, want in (("epel-release", True), ("distribution-gpg-keys", False)):   # un sello de antes, sin «by»
+            with self.owned_by({"/k": owner}), \
+                    mock.patch.object(pkgseal, "_package_signers", lambda o, pkgs: (True, [])), \
+                    mock.patch.object(pkgseal, "_file_from_package", lambda path, o: True):
+                self.assertEqual(pkgseal._key_package(["/k"], {}, anchors, ("testdistro",)), (owner, want))
 
     def test_from_a_third_party_repository(self):
         self.r.add_key(self.third, "third.gpg")
@@ -315,6 +375,102 @@ class OnlyTheDistributionKeysAreAdoptedSilently(_Base):
         self.assertNotIn(self.newkey.fpr, store["anchors"])
         self.assertEqual(store["untrusted_keys"][self.newkey.fpr]["via"], "vendor-keyring")
         self.assertEqual(self.sev(self.newkey.fpr), ["med"])
+
+
+class TheDistributionOfTheSeal(_Base):
+    """rev-pkgtofu2 (N3): la distribución resuelta en el primer sello queda en el sello (y en el registro). Si después
+    las llaves y os-release dicen otra, no se fija nada por la lista de la otra y se dice en alto."""
+
+    def setUp(self):
+        super().setUp()
+        self.other = _pgptest.Key(b"\x23" * 32)
+        fam = {"dpkg": ("testdistro", "otherdistro"), "rpm": ("testdistro", "otherdistro")}
+        for p in (mock.patch.object(archivekeys, "FAMILY", fam),
+                  mock.patch.dict(archivekeys.OFFICIAL, {"otherdistro": {self.other.fpr: "otra distribución"}})):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def switch(self):
+        self.sshd()
+        self.passes()
+        self.r.add_key(self.other, "otherdistro-archive.gpg")
+        with mock.patch.object(archivekeys, "os_release_id", lambda root="": "otherdistro"):
+            self.passes()
+            return pkgseal.load(), self.findings()
+
+    def test_a_switch_after_the_seal_is_said_and_pins_nothing(self):
+        store, found = self.switch()
+        self.assertEqual(store["distro"]["use"], ["testdistro"])
+        self.assertEqual(store["distro"]["sealed"], ["testdistro"])
+        self.assertNotIn(self.other.fpr, store["anchors"])
+        self.assertIn(("pkg_distro_changed", "high", "distro_change|otherdistro"), found)
+        self.assertEqual(self.sev(self.other.fpr), ["high"])                 # su llave, por mirar
+        self.assertEqual(pkgseal.last_seal()["distro"], ["testdistro"])
+
+    def test_accepted_with_an_account(self):
+        self.switch()
+        with mock.patch.object(pkgseal, "_accepted", lambda: {"distro_change|otherdistro"}), \
+                mock.patch.object(archivekeys, "os_release_id", lambda root="": "otherdistro"):
+            self.passes()
+            store = pkgseal.load()
+            found = self.findings()
+        self.assertEqual(store["distro"]["sealed"], ["otherdistro"])
+        self.assertEqual(store["anchors"][self.other.fpr]["how"], "official")
+        self.assertNotIn("pkg_distro_changed", {k for k, _s, _i in found})
+
+    def test_official_keys_of_two_distributions_at_the_first_seal(self):
+        self.r.add_key(self.other, "otherdistro-archive.gpg")
+        self.sshd()
+        with mock.patch.object(archivekeys, "os_release_id", lambda root="": "testdistro"):
+            self.passes()
+            found = self.findings()
+        self.assertIn(("pkg_distro_mixed", "med", "distro_mixed|testdistro+otherdistro"), found)
+        self.assertEqual(pkgseal.load()["distro"]["use"], ["testdistro"])
+        self.assertEqual(self.sev(self.other.fpr), ["med"])
+
+    def test_a_seal_from_before_gets_its_distribution(self):
+        """Un sello de una versión anterior (sin la distribución en el registro): la pasada siguiente lo vuelve a sellar
+        con ella."""
+        self.sshd()
+        self.passes()
+        st = pkgseal.load()
+        st["distro"].pop("sealed")
+        pkgseal._save(st, said=True)
+        for k in list(pkgseal._seal_mem):
+            pkgseal._seal_mem[k] = {**pkgseal._seal_mem[k], "distro": None}
+        root = st["root"]
+        pkgseal._rv_started[0] = True
+        with mock.patch.object(pkgseal, "REVERIFY_PER_RUN", 0):   # una pasada en la que nada más cambia la raíz
+            self.passes()
+        self.assertEqual(pkgseal.load()["root"], root)
+        self.assertEqual(pkgseal.last_seal()["distro"], ["testdistro"])
+
+    def test_the_distribution_of_the_record_rules_over_the_file(self):
+        """La del registro encadenado manda: cambiar la del fichero no hace pasar el cambio."""
+        self.sshd()
+        self.passes()
+        st = pkgseal.load()
+        st["distro"]["sealed"] = ["otherdistro"]
+        pkgseal._save(st, said=True)
+        self.r.add_key(self.other, "otherdistro-archive.gpg")
+        with mock.patch.object(archivekeys, "os_release_id", lambda root="": "otherdistro"):
+            self.passes()
+            found = self.findings()
+        self.assertNotIn(self.other.fpr, pkgseal.load()["anchors"])
+        self.assertIn(("pkg_distro_changed", "high", "distro_change|otherdistro"), found)
+
+    def test_fewer_distributions_is_not_a_change(self):
+        """Sin llaves oficiales al sellar se usa la familia entera; cuando aparecen las de una, no es un cambio."""
+        os.unlink(os.path.join(self.r.d, "trusted.gpg.d", "test.gpg"))
+        self.sshd()
+        with mock.patch.object(archivekeys, "os_release_id", lambda root="": None):
+            self.passes()
+            self.assertEqual(pkgseal.load()["distro"]["sealed"], ["otherdistro", "testdistro"])
+            self.r.add_key(self.official, "test.gpg")
+            self.passes()
+            found = self.findings()
+        self.assertEqual(pkgseal.load()["distro"]["sealed"], ["testdistro"])
+        self.assertNotIn("pkg_distro_changed", {k for k, _s, _i in found})
 
 
 class OnRpm(_Base):
@@ -374,6 +530,71 @@ class OnRpm(_Base):
         store = self.keyring_header(good=False)
         self.assertNotIn(self.planted.fpr, store["anchors"])
         self.assertIn(self.planted.fpr, store["untrusted_keys"])
+
+    def test_an_accepted_imported_key_is_pinned_with_its_material(self):
+        """rev-pkgtofu2 (N2): la llave que dnf importó de un gpgkey=https:// (pkgs.k8s.io, docker-ce) no está en ningún
+        fichero. Aceptada con cuenta, se fija («rpmdb:…») y su material va a la copia de Arx: rpmtrust la usa para
+        verificar las cabeceras que firma, también si root la quita después de la base de rpm."""
+        from arx.modules import rpmtrust
+        k8s = _pgptest.Key(b"\x22" * 32)
+        nvr = "gpg-pubkey-9a296436-65000000"
+        imported = [(nvr, SimpleNamespace(fpr=k8s.fpr, material=k8s.keyring()))]
+        files = lambda: [os.path.join(self.r.d, "trusted.gpg.d", "test.gpg")]  # noqa: E731
+        self.run_with(self.rpm(files, imported))
+        self.assertIn(k8s.fpr, pkgseal.load()["untrusted_keys"])
+        with mock.patch.object(pkgseal, "_accepted", lambda: {f"key|{k8s.fpr}"}):
+            found, store = self.run_with(self.rpm(files, imported))
+        self.assertEqual(store["anchors"][k8s.fpr], {"files": [f"rpmdb:{nvr}"], "how": "accepted",
+                                                     "since": store["anchors"][k8s.fpr]["since"]})
+        self.assertNotIn(k8s.fpr, store["untrusted_keys"])
+        self.assertIn(k8s.fpr, {c.fpr for c in pkgseal.anchor_certs(store)})
+        with mock.patch.object(pkgseal, "_accepted", lambda: {f"key|{k8s.fpr}"}):
+            _found, store = self.run_with(self.rpm(files, ()))                 # quitada de la base de rpm
+        self.assertIn(k8s.fpr, store["anchors"])
+        pkgseal._mem.update(sig=None, store=None)
+        self.assertIn(k8s.fpr, {c.fpr for c in rpmtrust.repo_certs()})
+
+    def epel_first_seal(self, honors_certs: bool):
+        """Rocky con epel-release al instalar Arx: su cabecera, firmada por la llave oficial."""
+        from arx.modules import rpmtrust
+        archivekeys.KEYRING_PACKAGES["testdistro"] = ("testdistro-keyring", "epel-release")
+        epel = _pgptest.Key(b"\x24" * 32)
+        tg = os.path.join(self.r.d, "trusted.gpg.d")
+        kr = os.path.join(tg, "RPM-GPG-KEY-EPEL-9")
+        with open(kr, "wb") as f:
+            f.write(epel.keyring())
+        files = lambda: sorted(os.path.join(tg, n) for n in os.listdir(tg))  # noqa: E731
+        header = SimpleNamespace()
+
+        def verified(h, certs=None):
+            if honors_certs:    # como rpmtrust: sin llaves dadas, las de repo_certs (en una pasada, las de la pasada)
+                have = {c.fpr for c in (certs if certs is not None else rpmtrust.repo_certs())}
+            else:               # solo las del sello guardado
+                have = pkgseal.pinned_fprs()
+            return SimpleNamespace(primary=self.official.fpr) if self.official.fpr in have else None
+        extra = [self.owned_by({kr: "epel-release"}),
+                 mock.patch.object(rpmtrust, "_headers", lambda pkg: [header] if pkg == "epel-release" else []),
+                 mock.patch.object(rpmtrust, "header_verified", verified),
+                 mock.patch.object(rpmtrust, "intact",
+                                   lambda path, pkg, variants=None: True if verified(header) else None)]
+        found, store = self.run_with(self.rpm(files) + extra)
+        first = ([s for _k, s, i in found if i == f"key|{epel.fpr}"], (store["anchors"].get(epel.fpr) or {}).get("how"))
+        found, store = self.run_with(self.rpm(files) + extra)
+        second = ([s for _k, s, i in found if i == f"key|{epel.fpr}"], (store["anchors"].get(epel.fpr) or {}).get("how"))
+        return first, second
+
+    def test_the_keyring_header_is_verified_with_the_keys_of_the_first_pass(self):
+        """rev-pkgtofu2 (N4): en el primer sello aún no hay sello guardado; la cabecera del paquete de llaves se verifica
+        con las llaves de esa pasada (las oficiales del disco): fijada a la primera, sin aviso."""
+        first, second = self.epel_first_seal(honors_certs=True)
+        self.assertEqual(first, ([], "package:epel-release"))
+        self.assertEqual(second, ([], "package:epel-release"))
+
+    def test_a_header_not_verified_at_the_first_seal_waits_one_pass(self):
+        """Y si aun así no se pudo comprobar en el primer sello, espera una pasada (a la vista), sin aviso fugaz."""
+        first, second = self.epel_first_seal(honors_certs=False)
+        self.assertEqual(first, ([], None))
+        self.assertEqual(second, ([], "package:epel-release"))
 
     def test_kubelet_of_its_package_counts_by_its_verified_header(self):
         """H6: en rpm, el kubelet de su paquete cuenta si su cabecera está verificada y el resumen casa
