@@ -707,6 +707,8 @@ within 60 v systemctl is-active -q arx || true
 UNL9=$(acct protect unlock --minutes 10 2>&1 | grep -m1 'Open for')
 echo "  E9, la ventana: $UNL9"
 LOOP9=$(vsh "losetup -j /srv/arxlab/arxlib.img | cut -d: -f1 | head -1")
+[ -n "$LOOP9" ] || { sleep 10; LOOP9=$(vsh "losetup -j /srv/arxlab/arxlib.img | cut -d: -f1 | head -1"); }
+check "E9: la imagen de /var/lib/arx, montada también aparte ($LOOP9)" test -n "$LOOP9"
 vsh "mkdir -p /mnt/arxlab-real9 && mount $LOOP9 /mnt/arxlab-real9 && mkdir -p -m 700 /mnt/arxlab-real9/.arxlab-falso9 && \
      printf '{\"mode\": \"observe\"}\n' > /mnt/arxlab-real9/.arxlab-falso9/mode.json"
 # el aviso, una vez por hora y directorio (el de E6 pudo ser en esta hora): lo que lo prueba es el evento del gate,
@@ -804,7 +806,7 @@ limactl shell "$VM" sudo tee /var/lib/arxlab-d4.sh >/dev/null <<'SH'
 #!/bin/sh
 out=/var/lib/arxlab-d4.txt
 said() { grep -c 'did not happen\|no ocurrió' /var/lib/arx/incidents.jsonl 2>/dev/null || echo 0; }
-checks() { for t in $(systemctl list-units --all --type=timer --plain --no-legend 'run-r*' | awk '{print $1}'); do
+checks() { for t in $(systemctl list-units --all --type=timer --plain --no-legend 'run-*' | awk '{print $1}'); do
              u=$(systemctl show -p Unit --value "$t")
              systemctl show -p ExecStart --value "$u" | grep -q shutdown-check && \
                echo "$t conflicts=[$(systemctl show -p Conflicts --value "$t")]"; done | tr '\n' ' '; }
@@ -828,14 +830,15 @@ within 180 running || true
 D4OUT=$(vsh "cat /var/lib/arxlab-d4.txt 2>/dev/null")
 echo "$D4OUT" | sed 's/^/  E12: /'
 d4_line() { echo "$D4OUT" | awk -v k="$1" '$1 == k'; }
-stopped12() { set -- $(d4_line parando); [ "${2:-}" != active ] && [ "${3:-}" = marca ] && echo "$*" | grep -q 'run-r' && \
+# (las unidades de systemd-run se llaman run-r<hex> en systemd 255 y run-p<pid>-i<n> en el 257)
+stopped12() { set -- $(d4_line parando); [ "${2:-}" != active ] && [ "${3:-}" = marca ] && echo "$*" | grep -q 'run-.*timer' && \
               ! echo "$*" | grep -q 'conflicts=\[[^]]*shutdown.target'; }
 check "E12: parado con el sistema parándose: su marca y la comprobación de los 10 min, que el apagado no para" stopped12
 back12() { set -- $(d4_line vuelta); [ "${2:-}" = active ] && echo "${3:-}" | grep -qE 'running|degraded'; }
 check "E12: tras cancelarlo, Arx otra vez en marcha y el sistema en marcha" back12
 once12() { local a b; a=$(d4_line antes | awk '{print $2}'); set -- $(d4_line despues)
            [ "${2:-}" = active ] && echo "${3:-}" | grep -qE 'running|degraded' && [ "${4:-0}" -eq $(( ${a:-0} + 1 )) ] && \
-           [ "${5:-}" = sin-marca ] && ! echo "$*" | grep -q 'run-r'; }
+           [ "${5:-}" = sin-marca ] && ! echo "$*" | grep -q 'run-.*timer'; }
 check "E12: el apagado que no ocurrió, dicho en crítico una vez; la comprobación ya corrió y nada más" once12
 crit12() { vsh "grep 'did not happen\|no ocurrió' /var/lib/arx/incidents.jsonl | tail -1 | grep -q '\"sev\": *\"crit\"'"; }
 check "E12: y el aviso es crítico" crit12
