@@ -151,7 +151,10 @@ class W4TheGateRunsWithWhatItVouchedFor(_Restart):
                     got["cfg"] = cfg
                     raise Started
                 with self._tpm(tpm), mock.patch.object(gate.sys, "platform", "linux"), \
-                        mock.patch.object(gate, "effective_mode", effective_mode):
+                        mock.patch.object(gate, "effective_mode", effective_mode), \
+                        mock.patch.object(selfprotect, "gate_places", lambda *a, **k: None), \
+                        mock.patch.object(selfprotect, "wait_places", lambda *a, **k: True), \
+                        mock.patch.object(gate.config, "enforce_rest", lambda *a, **k: None):   # sus directorios, aparte
                     with self.assertRaises(Started):
                         gate.run_service()
                 self.assertTrue(selfprotect.settings(got["cfg"])["enabled"])
