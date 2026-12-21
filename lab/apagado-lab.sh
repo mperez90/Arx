@@ -76,6 +76,10 @@ if not s and e.exists():
 print(totp._code(base64.b32decode(s), $w))"
 }
 acct() { local c; c=$(acode); printf '%s\n%s\n' "$KEY" "$c" | limactl shell "$VM" sudo env ARX_ACCOUNT="$ACCT" arx "$@"; }
+# la ventana para parar o reiniciar Arx (con la cuenta del lab); si la primera petición no la abre, otra a los 30 s
+unlock() { local out; out=$(acct protect unlock --minutes "$1" 2>&1 | grep -m1 'Open for')
+           [ -n "$out" ] || { sleep 30; out=$(acct protect unlock --minutes "$1" 2>&1 | grep -m1 'Open for'); }
+           echo "$out"; }
 # el gate tiene los secretos de los códigos (no espera a que se los devuelva el guardián)
 secrets_back() { [ "$(vpy "from arx.modules import selfprotect
 print((selfprotect.ask_gate({'op': 'status'}) or {}).get('totp_wait'))" 2>/dev/null | tail -1)" = False ]; }
@@ -618,7 +622,7 @@ check "E5: otro sistema de ficheros sobre /var/log/arx con Arx en marcha: lo avi
 gate_cov() { vsh "grep -q '\"self_place_covered\"' /var/lib/arx/gate_events.jsonl"; }
 check "E5: el gate también lo ve" gate_cov
 # el guardián, muerto con la ventana abierta (SIGKILL): su Restart= lo vuelve a arrancar con el otro encima
-UNL5=$(acct protect unlock --minutes 5 2>&1 | grep -m1 'Open for')
+UNL5=$(unlock 5)
 echo "  E5, la ventana: $UNL5"
 P5=$(guard_pid); G5=$(gate_pid); T5=$(vsh "date +%s")
 v kill -KILL "$P5"
@@ -638,7 +642,7 @@ v umount /var/log/arx
 # arrancar por ello, y lo que escriben va a su directorio (debajo, que el lab mira montando la misma imagen aparte);
 # en lo de encima, nada de Arx. La ventana se abre antes (la orden lee el estado de verdad)
 within 60 v systemctl is-active -q arx || true
-UNL6=$(acct protect unlock --minutes 10 2>&1 | grep -m1 'Open for')
+UNL6=$(unlock 10)
 echo "  E6, la ventana: $UNL6"
 LOOP6=$(vsh "losetup -j /srv/arxlab/arxlib.img | cut -d: -f1 | head -1")
 vsh "mkdir -p /mnt/arxlab-real6 && mount $LOOP6 /mnt/arxlab-real6"
@@ -677,7 +681,7 @@ vsh "umount /var/lib/arx; umount -l /mnt/arxlab-real6"
 # marcha, y con el guardián y el gate que vuelven a arrancar con él encima: no se toma. Lo avisan en crítico, y con la
 # ventana ya cerrada la protección sigue puesta (un SIGTERM que no es un apagado sigue negado)
 within 60 v systemctl is-active -q arx || true
-UNL7=$(acct protect unlock --minutes 3 2>&1 | grep -m1 'Open for')
+UNL7=$(unlock 3)
 echo "  E7, la ventana: $UNL7"
 T7=$(vsh "date +%s"); G7=$(gate_pid); P7=$(guard_pid)
 vsh "mkdir -p /run/arxlab-etc && printf '{\"lang\": \"en\", \"protect\": {\"enabled\": false}}\n' > /run/arxlab-etc/config.json && \
@@ -704,7 +708,7 @@ vsh "umount /etc/arx; rm -rf /run/arxlab-etc"
 # dispositivo, otro montaje. Como otro sistema de ficheros: lo avisan en crítico, no lo toman, lo que escriben va a su
 # directorio (debajo) y, en el espacio de montajes del gate, /var/lib/arx vuelve a ser la raíz de su montaje
 within 60 v systemctl is-active -q arx || true
-UNL9=$(acct protect unlock --minutes 10 2>&1 | grep -m1 'Open for')
+UNL9=$(unlock 10)
 echo "  E9, la ventana: $UNL9"
 LOOP9=$(vsh "losetup -j /srv/arxlab/arxlib.img | cut -d: -f1 | head -1")
 [ -n "$LOOP9" ] || { sleep 10; LOOP9=$(vsh "losetup -j /srv/arxlab/arxlib.img | cut -d: -f1 | head -1"); }
@@ -748,7 +752,7 @@ vsh "umount /var/lib/arx; rm -rf /mnt/arxlab-real9/.arxlab-falso9; umount -l /mn
 # E10: otro directorio del mismo disco montado sobre /etc/arx con una configuración falsa (la protección, quitada), con
 # Arx en marcha y al volver a arrancar: no se toma. Con la ventana ya cerrada, la protección sigue puesta
 within 60 v systemctl is-active -q arx || true
-UNL10=$(acct protect unlock --minutes 3 2>&1 | grep -m1 'Open for')
+UNL10=$(unlock 3)
 echo "  E10, la ventana: $UNL10"
 T10=$(vsh "date +%s"); G10=$(gate_pid); P10=$(guard_pid)
 cov10() { vsh "grep '\"self_place_covered\"' /var/lib/arx/gate_events.jsonl 2>/dev/null | grep -c '/etc/arx' || true" | tail -1; }
@@ -1193,7 +1197,7 @@ check "D11: y el guardián también («${GUARD_AWAY}»)" grep -aq "$GUARD_AWAY" 
 # D12: como D11, con el temporizador de rearranque instalado y el montaje fuera 16 min; la ventana, abierta con la cuenta
 # antes de empezar (así el lab puede matar al guardián)
 check "D12: el temporizador de rearranque, instalado y en marcha" v systemctl is-active -q arx-revive.timer
-UNL=$(acct protect unlock --minutes 30 2>&1 | grep -m1 'Open for')
+UNL=$(unlock 30)
 echo "  D12, la ventana: $UNL"
 check "D12: la ventana, abierta con la cuenta" bash -c "echo \"\$1\" | grep -q 'Open for'" _ "$UNL"
 latecancel d12 umount.target 90 1080
