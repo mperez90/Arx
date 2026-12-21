@@ -24,6 +24,7 @@ import subprocess
 import time
 
 from arx import runcmd
+from arx.textio import textlines
 
 PROC = "/proc"
 DNAT_EVERY_S = 600
@@ -53,8 +54,8 @@ def proc_listeners(proc: str = PROC) -> set[int] | None:
     got = False
     for name in ("tcp", "tcp6"):
         try:
-            with open(f"{proc}/net/{name}", encoding="ascii", errors="replace") as f:
-                lines = f.read(64 << 20).splitlines()[1:]
+            with open(f"{proc}/net/{name}", encoding="ascii", errors="replace", newline="\n") as f:
+                lines = textlines(f.read(64 << 20))[1:]
         except OSError:
             continue
         got = True
@@ -78,7 +79,7 @@ _DPORT = re.compile(r"\btcp dport (\{[^}]*\}|[0-9]+(?:-[0-9]+)?)")
 def dnat_ports(ruleset: str) -> set[int]:
     """Los puertos TCP que una regla DNAT reenvía (Docker sin docker-proxy, kube-proxy, reenvíos a mano)."""
     out: set[int] = set()
-    for line in ruleset.splitlines():
+    for line in textlines(ruleset):
         if "dnat" not in line:
             continue
         for m in _DPORT.finditer(line):
@@ -112,8 +113,8 @@ def _v6_addrs(proc: str = PROC) -> set[str]:
     """Las IPv6 de las interfaces (fib_trie solo tiene las IPv4), sin las de enlace local ni loopback."""
     out: set[str] = set()
     try:
-        with open(f"{proc}/net/if_inet6", encoding="ascii", errors="replace") as f:
-            lines = f.read(1 << 20).splitlines()
+        with open(f"{proc}/net/if_inet6", encoding="ascii", errors="replace", newline="\n") as f:
+            lines = textlines(f.read(1 << 20))
     except OSError:
         return out
     for line in lines:

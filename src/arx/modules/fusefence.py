@@ -32,6 +32,7 @@ import os
 import sys
 import threading
 import time
+from arx.textio import textlines
 
 PROC = "/proc"
 FUSECTL = "/sys/fs/fuse/connections"
@@ -63,7 +64,7 @@ def _unescape(s: str) -> str:
 def parse(text: str) -> list[dict]:
     """Las líneas de mountinfo: [{id, parent, dev, root, point, fstype, source, opts (del superbloque)}]."""
     out = []
-    for line in text.splitlines():
+    for line in textlines(text):
         f = line.split()
         try:
             sep = f.index("-")
@@ -157,7 +158,7 @@ def _table() -> dict:
     if c["at"] is not None and 0 <= now - c["at"] < TTL_S and not changed:
         return c
     try:
-        with open(f"{PROC}/self/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+        with open(f"{PROC}/self/mountinfo", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
             raw = f.read()   # entera (revisión L4, B4: cortarla a 4 MiB dejaba fuera montajes de un nodo grande)
     except OSError:
         raw = ""
@@ -265,7 +266,7 @@ def mount_of_fd(fd: int, pid: int | None = None) -> dict | None:
     """El montaje de un descriptor por su `mnt_id` (/proc/self/fdinfo): sin llamar al sistema de ficheros. Si el montaje
     es de otro espacio de montajes (un enlace mágico de un proceso en un contenedor), se busca en el de ese proceso."""
     try:
-        with open(f"{PROC}/self/fdinfo/{fd}", encoding="ascii", errors="replace") as f:
+        with open(f"{PROC}/self/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
             mnt = next((int(line.split()[1]) for line in f if line.startswith("mnt_id:")), None)
     except (OSError, ValueError, IndexError):
         return None
@@ -277,7 +278,7 @@ def mount_of_fd(fd: int, pid: int | None = None) -> dict | None:
         hit = _table().get("by_id", {}).get(mnt)
     if hit is None and pid:
         try:
-            with open(f"{PROC}/{int(pid)}/mountinfo", encoding="utf-8", errors="surrogateescape") as f:
+            with open(f"{PROC}/{int(pid)}/mountinfo", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
                 hit = next((m for m in parse(f.read(4 << 20)) if m["id"] == mnt), None)
         except (OSError, ValueError):
             hit = None
@@ -308,7 +309,7 @@ def fd_risky(fd: int, pid: int | None = None) -> bool:
         return True
     if m is None:
         try:
-            with open(f"{PROC}/self/fdinfo/{fd}", encoding="ascii", errors="replace") as f:
+            with open(f"{PROC}/self/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
                 has = any(line.startswith("mnt_id:") for line in f)
         except OSError:
             return False   # sin /proc (fuera de Linux): no hay FUSE que mirar
@@ -530,8 +531,8 @@ def conf_allows_other(paths=FUSE_CONF) -> str | None:
     """La ruta de la configuración de FUSE que activa `user_allow_other`, o None."""
     for p in paths:
         try:
-            with open(p, encoding="utf-8", errors="replace") as f:
-                for line in f.read(65536).splitlines():
+            with open(p, encoding="utf-8", errors="replace", newline="\n") as f:
+                for line in textlines(f.read(65536)):
                     if line.split("#", 1)[0].strip() == "user_allow_other":
                         return p
         except OSError:
@@ -602,7 +603,7 @@ def waiting(m: dict) -> int | None:
     if d is None:
         return None
     try:
-        with open(f"{d}/waiting", encoding="ascii") as f:
+        with open(f"{d}/waiting", encoding="ascii", newline="\n") as f:
             return int(f.read().strip() or 0)
     except (OSError, ValueError):
         return None

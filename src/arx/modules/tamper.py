@@ -33,6 +33,7 @@ import time
 
 from arx import runcmd
 from arx.i18n import tr
+from arx.textio import textlines
 
 # ── el cortafuegos del host ──────────────────────────────────────────────────
 NFNLGRP_NFTABLES = 7
@@ -307,7 +308,7 @@ def sysctl_items(proc_sys: str = PROC_SYS) -> list[str]:
     out = []
     for key in SYSCTLS:
         try:
-            with open(os.path.join(proc_sys, *key.split(".")), encoding="utf-8", errors="replace") as f:
+            with open(os.path.join(proc_sys, *key.split(".")), encoding="utf-8", errors="replace", newline="\n") as f:
                 out.append(f"{key}={f.read(4096).strip()}")
         except OSError:
             continue
@@ -509,9 +510,9 @@ def _journald_storage(paths=JOURNALD_CONF) -> str:
     value = "auto"
     for path in ([main] if main else []) + [files[n] for n in sorted(files)]:
         try:
-            with open(path, encoding="utf-8", errors="replace") as f:
+            with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
                 section = ""
-                for line in f.read(65536).splitlines():
+                for line in textlines(f.read(65536)):
                     s = line.strip()
                     if s.startswith("["):
                         section = s

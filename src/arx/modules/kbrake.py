@@ -239,7 +239,7 @@ def _cg_has_procs(path: str | None) -> bool:
     if not path:
         return True
     try:
-        with open(os.path.join(b.CGROUP_ROOT, path.strip("/"), "cgroup.procs"), encoding="ascii") as f:
+        with open(os.path.join(b.CGROUP_ROOT, path.strip("/"), "cgroup.procs"), encoding="ascii", newline="\n") as f:
             return bool(f.read(16).strip())
     except OSError:
         return False

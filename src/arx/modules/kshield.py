@@ -64,6 +64,7 @@ import time
 from arx import runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
+from arx.textio import textlines
 
 # ── lo que se suma a kguard ───────────────────────────────────────────────────
 HOOKS = {"memexec": "bpf_lsm_bprm_check_security", "mmapx": "bpf_lsm_mmap_file", "memopen": "bpf_lsm_file_open",
@@ -1158,7 +1159,7 @@ def _mount_of(path: str, mountinfo: str = "/proc/self/mountinfo") -> tuple[str, 
     """(punto de montaje, tipo, origen) del montaje que contiene `path` (el más largo)."""
     best = None
     try:
-        with open(mountinfo, encoding="utf-8", errors="replace") as f:
+        with open(mountinfo, encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 left, sep, right = line.partition(" - ")
                 parts, rest = left.split(), right.split()
@@ -1512,7 +1513,7 @@ def lineage_offsets(btf: b.BTF) -> dict | None:
 
 def threads_max() -> int:
     try:
-        with open("/proc/sys/kernel/threads-max", encoding="ascii") as f:
+        with open("/proc/sys/kernel/threads-max", encoding="ascii", newline="\n") as f:
             return max(4096, int(f.read().strip()))
     except (OSError, ValueError):
         return 65536
@@ -1550,7 +1551,7 @@ class PinStore:
     @staticmethod
     def _bpffs(mnt: str, mountinfo: str) -> bool:
         try:
-            with open(mountinfo, encoding="utf-8", errors="replace") as f:
+            with open(mountinfo, encoding="utf-8", errors="replace", newline="\n") as f:
                 for line in f:
                     left, sep, right = line.partition(" - ")
                     parts = left.split()
@@ -1647,7 +1648,7 @@ def _map_spec_ok(fd: int, kind: int, k: int, v: int, n: int, flags: int) -> bool
 
 def proc_ticks(pid: int, proc: str = "/proc") -> int | None:
     try:
-        with open(f"{proc}/{pid}/stat", encoding="utf-8", errors="replace") as f:
+        with open(f"{proc}/{pid}/stat", encoding="utf-8", errors="replace", newline="\n") as f:
             return int(f.read().rsplit(")", 1)[1].split()[19])
     except (OSError, IndexError, ValueError):
         return None
@@ -1681,7 +1682,7 @@ def seed_containers(lin: "Lineage", proc: str = "/proc") -> int:
             continue
         cg = 0
         try:
-            with open(f"{proc}/{pid}/cgroup", encoding="utf-8", errors="replace") as f:
+            with open(f"{proc}/{pid}/cgroup", encoding="utf-8", errors="replace", newline="\n") as f:
                 path = next((ln[3:].strip() for ln in f if ln.startswith("0::")), "")
             cg = (b.cgroup_id(path) or 0) if path else 0
         except OSError:
@@ -1704,7 +1705,7 @@ def _proc_ids(pid: int, proc: str = "/proc") -> tuple | None:
     """(uids (real, efectivo, guardado, fs), ppid) de /proc/<pid>/status; None si no se puede leer."""
     uids, ppid = None, None
     try:
-        with open(f"{proc}/{pid}/status", encoding="utf-8", errors="replace") as f:
+        with open(f"{proc}/{pid}/status", encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 if line.startswith("Uid:"):
                     uids = tuple(int(x) for x in line.split()[1:5])
@@ -2216,7 +2217,7 @@ def _dpkg_owners(paths, info: str = "/var/lib/dpkg/info") -> dict[str, str]:
     found: dict[str, str] = {}
     for lst in sorted(glob.glob(os.path.join(info, "*.list"))):
         try:
-            with open(lst, encoding="utf-8", errors="replace") as f:
+            with open(lst, encoding="utf-8", errors="replace", newline="\n") as f:
                 for line in f:
                     p = want.get(line.rstrip("\n"))
                     if p is not None and p not in found:
@@ -2415,7 +2416,7 @@ def running_engines(proc: str = "/proc") -> set[str]:
         return out
     for pid in pids:
         try:
-            with open(f"{proc}/{pid}/comm", encoding="utf-8", errors="replace") as f:
+            with open(f"{proc}/{pid}/comm", encoding="utf-8", errors="replace", newline="\n") as f:
                 comm = f.read().strip()
             if comm not in want or comm in out:
                 continue
@@ -2452,7 +2453,7 @@ def engine_runtimes(proc: str = "/proc") -> list[str]:
         pids = []
     for pid in pids:
         try:
-            with open(f"{proc}/{pid}/comm", encoding="utf-8", errors="replace") as f:
+            with open(f"{proc}/{pid}/comm", encoding="utf-8", errors="replace", newline="\n") as f:
                 comm = f.read().strip()
             if comm not in ENGINE_COMMS and not comm.startswith("containerd-shim"):
                 continue
@@ -2466,7 +2467,7 @@ def engine_runtimes(proc: str = "/proc") -> list[str]:
     for pattern in RUNTIME_CONFIGS:
         for conf in glob.glob(pattern)[:16]:
             try:
-                with open(conf, encoding="utf-8", errors="replace") as f:
+                with open(conf, encoding="utf-8", errors="replace", newline="\n") as f:
                     cand += [m for m in _CONF_PATH_RE.findall(f.read(1 << 20))]
             except OSError:
                 continue
@@ -2499,10 +2500,10 @@ def inner_runtimes(proc: str = "/proc") -> list[str]:
         return out
     for pid in pids:
         try:
-            with open(f"{proc}/{pid}/comm", encoding="utf-8", errors="replace") as f:
+            with open(f"{proc}/{pid}/comm", encoding="utf-8", errors="replace", newline="\n") as f:
                 if f.read().strip() not in ENGINES:
                     continue
-            with open(f"{proc}/{pid}/status", encoding="utf-8", errors="replace") as f:
+            with open(f"{proc}/{pid}/status", encoding="utf-8", errors="replace", newline="\n") as f:
                 nspid = next((ln.split()[1:] for ln in f if ln.startswith("NSpid:")), [])
         except OSError:
             continue
@@ -2526,8 +2527,8 @@ def _root_overlay_upper(pid: int, proc: str = "/proc") -> str | None:
     """La capa escribible (upperdir) del overlay que es la raíz de ese proceso, de su mountinfo; None si su raíz no es
     un overlay (o no se sabe)."""
     try:
-        with open(f"{proc}/{pid}/mountinfo", encoding="utf-8", errors="replace") as f:
-            lines = f.read(1 << 20).splitlines()
+        with open(f"{proc}/{pid}/mountinfo", encoding="utf-8", errors="replace", newline="\n") as f:
+            lines = textlines(f.read(1 << 20))
     except OSError:
         return None
     for line in lines:
@@ -2578,7 +2579,7 @@ def swap_devices(swaps: str | None = None, dev_root: str = "") -> set[int]:
     if swaps is None:
         swaps = kguard._read("/proc/swaps", 65536)
     out = set()
-    for line in swaps.splitlines()[1:]:
+    for line in textlines(swaps)[1:]:
         parts = line.split()
         if len(parts) >= 2 and parts[1] == "partition" and parts[0].startswith("/dev/"):
             rd = kguard._rdev(dev_root + parts[0].replace("\\040", " "))
@@ -2597,7 +2598,7 @@ def strict_devmem() -> bool | None:
                 with gzip.open(path, "rt", errors="replace") as f:
                     text = f.read()
             else:
-                with open(path, encoding="utf-8", errors="replace") as f:
+                with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
                     text = f.read()
         except OSError:
             continue

@@ -257,7 +257,7 @@ def fs_type(path: str, mounts: str = "/proc/self/mounts") -> str | None:
     mp = mount_point(path)
     found = None
     try:
-        with open(mounts, encoding="utf-8", errors="replace") as f:
+        with open(mounts, encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 parts = line.split()
                 if len(parts) >= 3 and parts[1].replace("\\040", " ") == mp:

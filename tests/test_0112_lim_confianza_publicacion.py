@@ -129,6 +129,34 @@ class ReleaseStatement(unittest.TestCase):
         self.assertFalse(relsig.verify_package(self.deb, raw, self.sign(st, namespace="git"), keys, "0.1.3",
                                                hardware=False)[0])
 
+    @unittest.skipUnless(shutil.which("git"), "hace falta git")
+    def test_every_tagged_statement_is_published_and_listed(self):
+        """N4 (segunda revisión de detección): la CI publica las declaraciones de TODAS las etiquetas (Pages se sustituye
+        entero) y la lista de sus versiones va firmada en el índice del repositorio (Arx-Releases)."""
+        st = self.statement()
+        self.sign(st)
+        msg = subprocess.run([sys.executable, TOOL, "tag-message", "--statement", st, "--sig", st + ".sig"],
+                             capture_output=True, text=True, check=True).stdout
+        repo = os.path.join(self.d, "repo")
+        env = {**os.environ, "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@test.invalid", "GIT_COMMITTER_NAME": "t",
+               "GIT_COMMITTER_EMAIL": "t@test.invalid", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        git = lambda *a: subprocess.run(["git", *a], cwd=repo, env=env, check=True, capture_output=True)  # noqa: E731
+        os.makedirs(repo)
+        git("init", "-q")
+        git("commit", "-q", "--allow-empty", "-m", "x")
+        with open(os.path.join(self.d, "msg"), "w") as f:
+            f.write(msg)
+        git("tag", "-a", "v0.1.3", "-F", os.path.join(self.d, "msg"))
+        git("tag", "-a", "v0.1.4rc1", "-m", "Arx 0.1.4rc1")
+        git("tag", "-a", "v0.1.9", "-F", os.path.join(self.d, "msg"))   # la declaración dice 0.1.3: no es de esta
+        out = os.path.join(self.d, "all")
+        r = subprocess.run([sys.executable, TOOL, "all-from-tags", out], cwd=repo, env=env, capture_output=True,
+                           text=True)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "0.1.3"), r.stderr)
+        self.assertEqual(sorted(os.listdir(out)), ["0.1.3.json", "0.1.3.json.sig"])
+        with open(os.path.join(out, "0.1.3.json"), "rb") as f, open(st, "rb") as g:
+            self.assertEqual(f.read(), g.read())
+
     def test_the_tag_carries_the_statement_and_the_ci_checks_it_with_the_previous_keys(self):
         st = self.statement()
         self.sign(st)

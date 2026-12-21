@@ -9,6 +9,7 @@ import time
 from arx import config, obstime, statefile
 from arx.i18n import tr
 from arx.modules.response import _base, accounts_lock, actuators, blocking, findings_store, identity, intents, policy, quarantine, tier1, vault
+from arx.textio import textlines
 
 
 def restore_pending(item: dict) -> bool:
@@ -206,7 +207,7 @@ def _legacy_incidents() -> list[dict]:
         except OSError:
             continue
         budget -= len(raw)
-        for line in raw.splitlines():
+        for line in textlines(raw):
             if b'"fp"' not in line or b'"finding_kind"' not in line:
                 continue
             try:
