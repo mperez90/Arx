@@ -1810,29 +1810,65 @@ class Keeper:
             self.sec.set_who(want)
         except OSError as e:
             self.sec_state = f"error: {type(e).__name__}: {str(e)[:120]}"
-        if getattr(self.sec, "schema", bpflsm.SET_SCHEMA) < bpflsm.SET_SCHEMA and \
-                time.monotonic() >= getattr(self, "_upgrade_next", 0.0) and self._registered():
-            # rev-gatepin8 (G1): un conjunto heredado de un gate anterior lleva sus programas: los de ahora, encima.
-            # Lab de G1: si falla, no cada 2 s (cargaba y soltaba nueve programas en cada vuelta): espera que se dobla
-            # hasta UPGRADE_WAIT_MAX_S, y se dice una vez
-            try:
-                self.sec.upgrade_programs()
-                self._upgrade_wait = None
-            except (OSError, bpflsm.BpfError) as e:
-                wait = min(UPGRADE_WAIT_MAX_S, 2 * (getattr(self, "_upgrade_wait", None) or UPGRADE_WAIT_S / 2))
-                self._upgrade_wait, self._upgrade_next = wait, time.monotonic() + wait
-                self.sec_state = f"kernel (old programs: {type(e).__name__}: {str(e)[:80]})"
-                if not getattr(self, "_upgrade_said", False):
-                    self._upgrade_said = True
-                    print(tr("⚠ gate: the set it inherited keeps the programs of the gate that made it ({why}); it "
-                             "tries again later", why=f"{type(e).__name__}: {str(e)[:80]}"), flush=True)
-        if self.totp_inode is not None and not getattr(self, "totp_gen", None):
-            with contextlib.suppress(OSError):   # la generación, en cuanto el gate registrado puede abrirlo
-                key = self._totp_guard_key()
-                if key[2]:
-                    self.sec.set_files({key})
+        unheld = getattr(self.sec, "unheld", None)
+        unheld = dict(unheld) if isinstance(unheld, dict) else {}
+        old = getattr(self.sec, "schema", bpflsm.SET_SCHEMA) < bpflsm.SET_SCHEMA
+        if (old or unheld) and time.monotonic() >= getattr(self, "_mend_next", 0.0) and self._registered():
+            self._mend_set(unheld, upgrade=old)
+        if self.totp_inode is not None:
+            with contextlib.suppress(OSError):
+                self._sync_generation()
         if self.totp_wait:
             self._load_held()
+
+    def _mend_set(self, unheld: dict, upgrade: bool = False) -> None:
+        """Un conjunto adoptado con enlaces fijados que no son el programa de Arx de ahora (SecretGuard.hold_links): si
+        lo fijado no era de Arx, se dice (crítico); y el gate registrado pone el programa de ahora. rev-gatepin8 (G1):
+        uno de esquema menor lleva los programas del gate que lo creó: los de ahora en todos (upgrade_programs) y el
+        esquema sube. Si falla, otra vez con una espera que se dobla hasta MEND_WAIT_MAX_S (lab de G1: no cargar y
+        soltar nueve programas en cada vuelta), y se dice una vez."""
+        from arx.modules import bpflsm
+        bad = sorted(n for n, why in unheld.items() if why != "old")
+        if bad and getattr(self, "_mend_told", None) != bad:
+            self._mend_told = bad
+            self._event("self_set_pin_replaced", set=os.path.basename(str(self.sec.path or "")), pins=bad)
+        try:
+            if upgrade:
+                self.sec.upgrade_programs()
+            else:
+                self.sec.mend(list(unheld))
+        except (OSError, bpflsm.BpfError) as e:
+            wait = min(MEND_WAIT_MAX_S, 2 * (getattr(self, "_mend_wait", None) or MEND_WAIT_S / 2))
+            self._mend_wait, self._mend_next = wait, time.monotonic() + wait
+            why = f"{type(e).__name__}: {str(e)[:80]}"
+            self.sec_state = f"kernel ({'old programs' if upgrade else 'not mended'}: {why})"
+            if not getattr(self, "_mend_said", False):
+                self._mend_said = True
+                print(tr("⚠ gate: the set it inherited keeps the programs of the gate that made it ({why}); it tries "
+                         "again later", why=why) if upgrade else
+                      tr("⚠ gate: it could not put Arx's programs back on the set that guards the secrets ({why}); it "
+                         "tries again later", why=why), flush=True)
+            return
+        self._mend_wait = None
+        if str(getattr(self, "sec_state", "")).startswith("kernel ("):
+            self.sec_state = "kernel"
+
+    def _sync_generation(self) -> None:
+        """La generación del inodo de los secretos en su clave de «files», en cuanto el gate registrado puede abrir el
+        fichero y el programa del conjunto la busca (esquema ≥ GEN_SCHEMA). rev-gatepin9 (n16): también cuando el
+        esquema sube después de haberla leído (la primera vez, con un conjunto heredado, la clave se escribe con 0)."""
+        from arx.modules import bpflsm
+        known = getattr(self, "totp_gen", None)
+        if known and known[0] == self.totp_inode:
+            key = (*tuple(self.totp_inode), known[1])
+            if not key[2] or getattr(self.sec, "schema", bpflsm.SET_SCHEMA) < bpflsm.GEN_SCHEMA or \
+                    key in set(getattr(self.sec, "files", None) or ()):
+                return
+        else:
+            key = self._totp_guard_key()
+            if not key[2]:
+                return
+        self.sec.set_files({key})
 
     def _establish_secrets(self, force: bool = False) -> None:
         """`force`: un conjunto nuevo aunque otro siga ocupado (se dejan atrás los secretos que guarda: ver
@@ -6230,6 +6266,8 @@ def bpflsm_dev_mark() -> int:
 
 
 TPM_EXES_EVERY_S = 60.0
+MEND_WAIT_S = 30.0               # pinguard: un enlace del conjunto que no se pudo reponer, otra vez pasado esto…
+MEND_WAIT_MAX_S = 3600.0         # …doblándose hasta una hora
 AUTH_RECHECK_S = 30.0      # A1: el estado del gate que no se pudo comprobar al arrancar, otra vez cada 30 s
 
 
@@ -6329,6 +6367,13 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": why,
                         "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
                         "fp_key": f"self_tamper|kernel|{e.get('exe')}|{e.get('sig')}"})
+        elif a == "self_set_pin_replaced":   # pinguard: lo fijado en el conjunto de los secretos no es de Arx
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("in the set that guards the secrets of the Arx accounts' codes ({set}), what was "
+                                     "pinned as {pins} was not Arx's program: someone replaced it. The gate put Arx's "
+                                     "back", set=e.get("set") or "?", pins=", ".join(map(str, e.get("pins") or []))),
+                        "why": tr("only Arx's gate and guardian touch what guards those secrets"),
+                        "fp_key": f"self_tamper|set_pin|{e.get('set')}|{','.join(map(str, e.get('pins') or []))}"})
         elif a == "self_shutdown_cancelled":   # 0.1.2 · apagado
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("a shutdown started and was cancelled: Arx is back ({units})",
@@ -7451,8 +7496,6 @@ def _gate_tampered(pid: int, proc: str = "/proc", preload: str = "/etc/ld.so.pre
 
 
 _handover_lock = threading.Lock()
-UPGRADE_WAIT_S = 30.0          # lab de G1: un conjunto heredado que no se pudo poner al día, otra vez pasado esto…
-UPGRADE_WAIT_MAX_S = 3600.0    # …doblándose hasta esto
 
 
 def _set_orphan(path: str) -> str | None:

@@ -19,10 +19,18 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx.modules import doctor, kcover, pkgdb, provenance, selfprotect, tpmusers  # noqa: E402
+from arx.modules import bpflsm, doctor, kcover, pkgdb, provenance, selfprotect, tpmusers  # noqa: E402
 
 
 class TheDoctorSaysHowTheSetIs(unittest.TestCase):
+    def setUp(self):
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        p = mock.patch.dict(os.environ, {"ARX_CONFIG_DIR": d, "ARX_STATE_DIR": d})
+        p.start()
+        self.addCleanup(p.stop)
+
     def check(self, st):
         with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: st):
             return doctor.check_gate_secrets({})
@@ -144,6 +152,104 @@ class TheGuardianTellsTheGate(unittest.TestCase):
     def test_the_dispatch_passes_it(self):
         import inspect
         self.assertIn('tpm_origins=req.get("tpm_origins")', inspect.getsource(selfprotect.Keeper._dispatch))
+
+
+class _OldSet:
+    """Un conjunto heredado de esquema `schema`: lo que escribe en «files» según su esquema, y el orden de todo."""
+
+    def __init__(self, schema, files, order, fail=0):
+        self.schema, self.files, self.order, self.fail = schema, set(files), order, fail
+        self.path, self.unheld = "/sys/fs/bpf/arx-sec-77", {}
+
+    def set_who(self, want):
+        pass
+
+    def upgrade_programs(self):
+        if self.fail:
+            self.fail -= 1
+            raise bpflsm.BpfError(1, "Operation not permitted")
+        self.order.append("upgrade")
+        self.schema = bpflsm.SET_SCHEMA
+
+    def set_files(self, want):
+        gen = self.schema >= bpflsm.GEN_SCHEMA
+        self.files = {(d, i, g if gen else 0) for d, i, g in want}
+        self.order.append(("files", frozenset(self.files)))
+
+
+class Rev9TheGenerationAfterTheSchema(unittest.TestCase):
+    """n7 y n16 de rev-gatepin9: en un conjunto heredado, el esquema sube y DESPUÉS la clave del fichero de los
+    secretos lleva su generación; también si la subida llega en otra vuelta, después de haberla leído con el esquema
+    viejo (antes quedaba con 0 para siempre)."""
+
+    def keeper(self, fail=0):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.order = []
+        k.sec = _OldSet(1, {(8, 77, 0)}, k.order, fail)
+        k.totp_inode, k.totp_gen, k.totp_wait, k.sec_state = (8, 77), None, False, "kernel"
+        k.lock, k.events = __import__("threading").Lock(), []
+        k._me = lambda: (1, 2)
+        k._registered = lambda: True
+
+        def guard_key():
+            k.totp_gen = ((8, 77), 5)
+            return (8, 77, 5)
+        k._totp_guard_key = guard_key
+        return k
+
+    def sync(self, k):
+        with mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: None), \
+                contextlib.redirect_stdout(io.StringIO()):
+            k._sync_secrets()
+
+    def test_in_the_same_pass(self):
+        k = self.keeper()
+        self.sync(k)
+        self.assertEqual(k.order, ["upgrade", ("files", frozenset({(8, 77, 5)}))])
+
+    def test_when_the_upgrade_comes_later(self):
+        k = self.keeper(fail=1)
+        self.sync(k)
+        self.assertEqual(k.sec.files, {(8, 77, 0)}, "con el esquema viejo, lo que busca su programa")
+        k._mend_next = 0.0
+        self.sync(k)
+        self.assertEqual(k.sec.schema, bpflsm.SET_SCHEMA)
+        self.assertEqual(k.sec.files, {(8, 77, 5)}, "n16: tras subir, con la generación")
+        i_up = k.order.index("upgrade")
+        self.assertTrue(all(o[1] == frozenset({(8, 77, 0)}) for o in k.order[:i_up] if o != "upgrade"))
+        self.sync(k)
+        self.assertEqual(k.order.count(("files", frozenset({(8, 77, 5)}))), 1, "y no se reescribe en cada vuelta")
+
+    def test_the_state_comes_back_after_a_late_upgrade(self):
+        k = self.keeper(fail=1)
+        self.sync(k)
+        self.assertIn("old programs", k.sec_state)
+        k._mend_next = 0.0
+        self.sync(k)
+        self.assertEqual(k.sec_state, "kernel")
+
+
+class MendSkipsWhatThisKernelLacks(unittest.TestCase):
+    def test_optional_hooks_missing_here_leave_the_list(self):
+        g = bpflsm.SecretGuard("/sys/fs/bpf/arx-sec-77", {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7,
+                                                          "tries": 8}, {}, False)
+        g.unheld = {"l_kill": "missing", "l_ioctl": "missing"}
+        off = {h: 1 for h in bpflsm.SEC_HOOKS if h != "ioctl"}
+        off.update({"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7,
+                    "mnt_sb": 8, "map_id": 9, "i_generation": 10, "tgid": 11})
+        pinned = []
+        with mock.patch("builtins.open", mock.mock_open(read_data=b"")), \
+                mock.patch.object(bpflsm, "BTF", lambda data: None), \
+                mock.patch.object(bpflsm, "sec_offsets", lambda btf: off), \
+                mock.patch.object(bpflsm, "prog_load", lambda insns, btf_id, name: (300, "")), \
+                mock.patch.object(bpflsm, "attach", lambda pfd: 301), \
+                mock.patch.object(bpflsm, "obj_pin", lambda fd, path: pinned.append(os.path.basename(path))), \
+                mock.patch.object(bpflsm.os, "unlink", lambda p: None), \
+                mock.patch.object(bpflsm.os, "replace", lambda a, b: None), \
+                mock.patch.object(bpflsm.os, "close", lambda fd: None):
+            g.mend(list(g.unheld))
+        self.assertEqual(pinned, ["l_kill-new"])
+        self.assertEqual(g.unheld, {}, "sin el gancho en este núcleo, no se vuelve a intentar")
 
 
 if __name__ == "__main__":

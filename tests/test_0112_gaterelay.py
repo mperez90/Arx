@@ -2393,7 +2393,14 @@ class RevGatepin8(unittest.TestCase):
         self.assertEqual(struct.unpack("<I", k.m[7][struct.pack("<I", 0)])[0], bpflsm.SET_SCHEMA)
         first_replace = next(i for i, o in enumerate(order) if isinstance(o, tuple) and o[0] == "replace")
         self.assertTrue(all(o == "attach" for o in order[:first_replace]), "todos enganchados antes de sustituir")
-        self.assertIn("l_open", [o[1] for o in order if isinstance(o, tuple) and o[0] == "replace"])
+        # n4 (rev-gatepin9): los nueve, no uno: ningún enlace se sustituye hasta que todos los nuevos están enganchados
+        self.assertEqual(order[:first_replace].count("attach"), len(bpflsm.SEC_PROGRAMS))
+        replaced = [o[1] for o in order if isinstance(o, tuple) and o[0] == "replace"]
+        self.assertEqual(sorted(replaced), sorted(link for _h, link, _b, _n in bpflsm.SEC_PROGRAMS))
+        self.assertTrue(all("." not in os.path.basename(p) for p in pinned), "H0: bpffs niega los nombres con punto")
+        # el esquema sube después de la última sustitución
+        i_schema = max(i for i, o in enumerate(order) if o == ("upd", 7))
+        self.assertGreater(i_schema, max(i for i, o in enumerate(order) if isinstance(o, tuple) and o[0] == "replace"))
 
     def test_the_gate_upgrades_an_inherited_set_once_registered(self):
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
@@ -2407,7 +2414,7 @@ class RevGatepin8(unittest.TestCase):
         # lab de G1: si falla, no en cada vuelta (espera creciente) y se dice una vez
         k.sec.upgrade_programs.reset_mock()
         k.sec.upgrade_programs.side_effect = OSError(1, "Operation not permitted")
-        k._upgrade_next = 0.0
+        k._mend_next = 0.0
         with mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: None), \
                 contextlib.redirect_stdout(io.StringIO()) as out:
             k._sync_secrets()
