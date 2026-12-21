@@ -7223,7 +7223,7 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
     try:     # pinguard: el directorio y los enlaces de cada conjunto, sujetos también por el guardián
         guardian_hold_sets(st)
     except Exception as _err:  # noqa: BLE001
-        vitals.swallowed("selfprotect.keep_dropin.hold", _err)
+        vitals.swallowed("selfprotect.keep_dropin", _err)
     try:     # verificación N1 y N2: ¿systemd sigue diciendo que el proceso principal es este, y sigue en su cgroup?
         extra += self_identity_findings()
     except Exception as _err:  # noqa: BLE001
