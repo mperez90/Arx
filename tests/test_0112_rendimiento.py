@@ -10,6 +10,7 @@ sincronizado el reloj?» no lanza procesos cada minuto.
 
 Corre con:  python -m unittest discover -s tests
 """
+import contextlib
 import os
 
 os.environ["ARX_LANG"] = "es"
@@ -272,7 +273,7 @@ class OrderlyRestart(StateDir):
             return None
         return ask
 
-    def restart(self, ask, env=None, records=None):
+    def restart(self, ask, env=None, records=None, reading=None):
         records = [] if records is None else records
         marker = os.path.join(self.d, "run", "memory-restart")
         with mock.patch.object(guard.response, "record", records.append), \
@@ -281,7 +282,7 @@ class OrderlyRestart(StateDir):
                 mock.patch("arx.modules.selfprotect.ask_gate", ask), \
                 mock.patch.object(guard.notify, "channels", return_value=[]), \
                 mock.patch.object(guard, "persist_watch_status", lambda: {}):
-            guard._memory_restart({}, {"reason": "anon", "reading": {}}, exit_now=lambda code: None)
+            guard._memory_restart({}, {"reason": "anon", "reading": reading or {}}, exit_now=lambda code: None)
         return marker
 
     def stopped(self, ask, env, marker=None):
@@ -326,7 +327,16 @@ class OrderlyRestart(StateDir):
             vitals.memory_restart_done()
         self.restart(self.gate(), records=records)
         self.assertEqual(records[0]["sev"], "crit")
-        self.assertIn("3 reinicios recientes", records[0]["detail"])
+        self.assertIn("3 reinicios recientes: su memoria sigue creciendo", records[0]["detail"])
+
+    def test_repeated_with_a_lowered_cap_says_so(self):
+        """Revisión R6a: con el tope por debajo del que instala Arx, repetirse no es que Arx crezca."""
+        records = []
+        for _ in range(2):
+            vitals.memory_restart_done()
+        self.restart(self.gate(), records=records, reading={"anon": 70 * MB, "high": 80 * MB, "max": 536870912})
+        self.assertIn("3 reinicios recientes: su tope está por debajo del que pone Arx", records[0]["detail"])
+        self.assertIn("lo bajaron", records[0]["detail"])
 
     def test_its_stop_post_is_not_a_stop(self):
         """ExecStopPost tras el reinicio por memoria: el guardián ya lo registró, avisó y se lo anunció al gate."""
@@ -437,7 +447,10 @@ class LoweredCap(StateDir):
         act = vitals.check_memory(vitals.own_memory(self.cg), now=1000.0, uptime=3600.0,
                                   unit_caps=lambda: {"high": 80 * MB, "max": 536870912})
         self.assertEqual(act["reason"], "anon")
-        self.assertEqual([f["kind"] for f in vitals.take_findings()], ["own_memory"])
+        found = vitals.take_findings()
+        # R6a: dicho una vez (medio, sin reponer), y el aviso de memoria dice que el tope lo bajaron
+        self.assertEqual([(f["kind"], f["sev"]) for f in found], [("self_tamper", "med"), ("own_memory", "high")])
+        self.assertIn("lo bajaron", found[1]["detail"])
 
     def test_a_cap_that_is_not_a_whole_page_is_not_lowered(self):
         """Revisión R3: el núcleo guarda memory.high en páginas: 300000001 queda en 299999232, y eso no es rebajarlo."""
@@ -446,7 +459,7 @@ class LoweredCap(StateDir):
         cg = self.cgroup(70 * MB, high=300000001 - 300000001 % page, name="pages")
         vitals.check_memory(vitals.own_memory(cg), now=1.0, uptime=3600.0,
                             unit_caps=lambda: {"high": 300000001, "max": 536870912})
-        self.assertEqual(vitals.take_findings(), [])
+        self.assertNotIn("crit", [f["sev"] for f in vitals.take_findings()])   # sí el medio de R6a (300 < 384)
 
     def test_pids_and_swap_limits_too(self):
         """Revisión R4: un pids.max de 1 deja al guardián sin hilos: también se compara con TasksMax."""
@@ -481,6 +494,324 @@ class LoweredCap(StateDir):
                             uptime=3600.0, unit_caps=lambda: None)
         vitals.check_memory(vitals.own_memory(self.cg), now=2.0, uptime=3600.0, unit_caps=lambda: None)
         self.assertIn("self_tamper", [f["kind"] for f in vitals.take_findings()])
+
+
+class CapsArxInstallsAndCapsAbove(StateDir):
+    """Revisión R6. (a) Un tope bajado por systemd (set-property, también con la autoprotección apagada) deja unidad y
+    cgroup iguales: se compara con lo que instala Arx y se dice, sin reponer; y el aviso de memoria dice que lo bajaron.
+    (c) Los topes de los cgroups de encima (system.slice) también limitan al guardián: el efectivo es el menor de la
+    cadena, se comparan con su unidad y el núcleo los guarda como los del guardián."""
+
+    UNIT = {"high": 402653184, "max": 536870912, "pids_max": 256, "swap_max": None}
+
+    def tree(self, slice_files: dict):
+        root = os.path.join(self.d, "fs")
+        sl = os.path.join(root, "system.slice")
+        os.makedirs(sl)
+        for name, text in slice_files.items():
+            with open(os.path.join(sl, name), "w") as f:
+                f.write(text + "\n")
+        old = vitals.CGROUP_ROOT
+        vitals.CGROUP_ROOT = root
+        self.addCleanup(setattr, vitals, "CGROUP_ROOT", old)
+        cg = self.cgroup(70 * MB, name=os.path.join("fs", "system.slice", "arx.service"))
+        return sl, cg
+
+    def test_what_arx_installs_is_read_from_its_unit(self):
+        self.assertEqual(vitals.factory_caps(), {"high": 384 << 20, "max": 512 << 20, "pids_max": 256,
+                                                 "swap_max": None})
+
+    def test_a_unit_below_what_arx_installs_is_said_once_and_left(self):
+        vitals.take_findings()
+        cg = self.cgroup(30 * MB, high=80 * MB, name="low")
+        lowered = lambda: {**self.UNIT, "high": 80 * MB}  # noqa: E731
+        vitals.check_memory(vitals.own_memory(cg), now=1.0, uptime=3600.0, unit_caps=lowered)
+        found = vitals.take_findings()
+        self.assertEqual([(f["kind"], f["sev"], f["item"]) for f in found],
+                         [("self_tamper", "med", "arx.service/memory.high")])
+        self.assertIn("80 MB en vez de 402 MB", found[0]["detail"])
+        with open(os.path.join(cg, "memory.high")) as f:
+            self.assertEqual(f.read().strip(), str(80 * MB))                    # no se repone: es de systemd
+        vitals.check_memory(vitals.own_memory(cg), now=2.0, uptime=3600.0, unit_caps=lowered)
+        self.assertEqual(vitals.take_findings(), [])                            # una vez por valor
+
+    def test_the_memory_notice_says_the_cap_was_lowered(self):
+        m = vitals.own_memory(self.cgroup(70 * MB, high=80 * MB, name="n"))
+        self.assertIn("lo bajaron", vitals.memory_text(m))
+        self.assertNotIn("lo bajaron", vitals.memory_text(vitals.own_memory(self.cgroup(70 * MB, name="ok"))))
+
+    def test_the_effective_cap_is_the_lowest_of_the_chain(self):
+        _sl, cg = self.tree({"memory.high": str(60 * MB), "memory.max": "max", "pids.max": "max"})
+        m = vitals.own_memory(cg)
+        self.assertEqual(m["high"], 402653184)                                   # el suyo, sin cambiar
+        self.assertEqual(vitals.memory_limit(m), 60 * MB)                        # pero lo frena el de encima
+
+    def test_a_slice_cap_lower_than_its_unit_is_tamper_and_is_put_back(self):
+        sl, cg = self.tree({"memory.high": str(60 * MB), "memory.max": "max", "pids.max": "max"})
+        vitals.take_findings()
+        asked = []
+
+        def slice_caps(unit):
+            asked.append(unit)
+            return {"high": None, "max": None, "pids_max": None, "swap_max": None}
+        act = vitals.check_memory(vitals.own_memory(cg), now=1.0, uptime=3600.0, unit_caps=lambda: self.UNIT,
+                                  slice_caps=slice_caps)
+        self.assertIsNone(act)                                                   # no es la memoria del guardián
+        self.assertEqual(asked, ["system.slice"])
+        found = vitals.take_findings()
+        self.assertEqual([(f["kind"], f["sev"], f["item"]) for f in found],
+                         [("self_tamper", "crit", "system.slice/memory.high")])
+        with open(os.path.join(sl, "memory.high")) as f:
+            self.assertEqual(f.read().strip(), "max")                            # repuesto el de su unidad
+
+    def test_a_slice_cap_set_through_systemd_is_said_as_below_what_arx_installs(self):
+        _sl, cg = self.tree({"memory.high": "max", "memory.max": "max", "pids.max": "100"})
+        vitals.take_findings()
+        vitals.check_memory(vitals.own_memory(cg), now=1.0, uptime=3600.0, unit_caps=lambda: self.UNIT,
+                            slice_caps=lambda unit: {"high": None, "max": None, "pids_max": 100, "swap_max": None})
+        found = vitals.take_findings()
+        self.assertEqual([(f["kind"], f["sev"], f["item"]) for f in found],
+                         [("self_tamper", "med", "system.slice/pids.max")])
+
+    def test_a_slice_without_caps_asks_nobody(self):
+        _sl, cg = self.tree({"memory.high": "max", "memory.max": "max", "pids.max": "max"})
+        vitals.take_findings()
+        asked = []
+        vitals.check_memory(vitals.own_memory(cg), now=1.0, uptime=3600.0, unit_caps=lambda: self.UNIT,
+                            slice_caps=lambda unit: asked.append(unit))
+        self.assertEqual((asked, vitals.take_findings()), ([], []))
+
+    def test_systemd_is_asked_on_the_interface_of_the_unit_type(self):
+        """Revisión R1 de rendimiento2: los topes de un slice están en org.freedesktop.systemd1.Slice (los de un
+        servicio, en …Service), nunca en …Unit. Preguntar siempre por Service dejaba sin topes a system.slice."""
+        from arx import sdbus
+        slice_props = {"MemoryHigh": str(60 * MB), "MemoryMax": str((1 << 64) - 1),
+                       "MemorySwapMax": str((1 << 64) - 1), "TasksMax": "4915"}
+        unit_props = {"MemoryHigh": "402653184", "MemoryMax": "536870912", "MemorySwapMax": str((1 << 64) - 1),
+                      "TasksMax": "256"}
+
+        def get_all(s, serial, path, iface, deadline):   # como systemd: lo de recursos, en la interfaz de su tipo
+            kind = "Slice" if path.endswith("_2eslice") else "Service"
+            if iface == "org.freedesktop.systemd1.Unit":
+                return {"Id": "x", "ActiveState": "active"}
+            if iface == f"org.freedesktop.systemd1.{kind}":
+                return dict(slice_props if kind == "Slice" else unit_props)
+            raise sdbus.Refused("org.freedesktop.DBus.Error.UnknownInterface")
+        with mock.patch.object(sdbus, "_get_all", get_all), \
+                mock.patch.object(sdbus, "_session", lambda path, deadline: contextlib.nullcontext((None, lambda: 1))):
+            self.assertEqual(vitals._unit_caps("system.slice"), {"high": 60 * MB, "max": None, "swap_max": None,
+                                                                 "pids_max": 4915})
+            self.assertEqual(vitals._unit_caps("arx.service")["high"], 402653184)
+            # y de punta a punta: system.slice bajado a mano por debajo de su unidad, crítico y repuesto
+            sl, cg = self.tree({"memory.high": str(30 * MB), "memory.max": "max", "pids.max": "max"})
+            vitals.take_findings()
+            vitals.check_memory(vitals.own_memory(cg), now=1.0, uptime=3600.0, unit_caps=lambda: self.UNIT)
+        found = [(f["sev"], f["item"]) for f in vitals.take_findings()]
+        self.assertIn(("crit", "system.slice/memory.high"), found)
+        with open(os.path.join(sl, "memory.high")) as f:
+            self.assertEqual(f.read().strip(), str(60 * MB))
+        self.assertEqual(sdbus.type_iface("kubelet.service"), "org.freedesktop.systemd1.Service")
+        self.assertEqual(sdbus.type_iface("user-1000.slice"), "org.freedesktop.systemd1.Slice")
+        self.assertEqual(sdbus.type_iface("session-4.scope"), "org.freedesktop.systemd1.Scope")
+        self.assertEqual(sdbus.type_iface("ssh.socket"), "org.freedesktop.systemd1.Socket")
+
+    def proc(self, procs: dict, uid="0", cgroup="/system.slice/kubelet.service"):
+        """Un /proc con los procesos dados: {pid: (comm, argumentos, ejecutable)}."""
+        import shutil as _sh
+        p = os.path.join(self.d, "proc")
+        _sh.rmtree(p, True)
+        for pid, (comm, args, exe) in procs.items():
+            os.makedirs(os.path.join(p, pid))
+            for name, text in (("comm", comm + "\n"), ("cmdline", "\0".join(args) + "\0"),
+                               ("status", f"Name:\t{comm}\nUid:\t{uid}\t{uid}\t{uid}\t{uid}\n"),
+                               ("cgroup", f"0::{cgroup}\n")):
+                with open(os.path.join(p, pid, name), "w") as f:
+                    f.write(text)
+            os.symlink(exe, os.path.join(p, pid, "exe"))
+        return p
+
+    def test_a_process_named_kubelet_is_not_kubelet(self):
+        """Revisión N1: `cp /bin/sleep /tmp/kubelet; /tmp/kubelet 1d` no cambia nada: el ejecutable no es solo de root
+        (aquí, ni de root), y sin decir su driver no se supone cgroupfs."""
+        fake = os.path.join(self.d, "kubelet")
+        open(fake, "w").close()
+        for args in ([fake, "1d"], [fake, "--cgroup-driver=cgroupfs"]):
+            vitals.reset()
+            self.assertIsNone(vitals.slice_writer(proc=self.proc({"4242": ("kubelet", args, fake)}), mode="auto"))
+        self.assertFalse(vitals._root_only(fake))
+        self.assertFalse(vitals._root_only("/tmp"))                         # un directorio que escribe cualquiera
+
+    def test_a_real_kubelet_says_its_driver(self):
+        conf = os.path.join(self.d, "config.yaml")
+        exe = "/usr/bin/kubelet"
+        with open(conf, "w") as f:
+            f.write("kind: KubeletConfiguration\ncgroupDriver: cgroupfs\n")
+        conf_systemd = os.path.join(self.d, "config-systemd.yaml")
+        with open(conf_systemd, "w") as f:
+            f.write("kind: KubeletConfiguration\ncgroupDriver: systemd\n")
+        cases = (([exe, "--cgroup-driver=cgroupfs"], "kubelet (cgroupfs)"),
+                 ([exe, "--config", conf], "kubelet (cgroupfs)"),
+                 ([exe, "--config", conf_systemd], None),
+                 ([exe], None),                                    # sin decirlo, no se supone
+                 ([exe, "--cgroup-driver", "systemd"], None))
+        with mock.patch.object(vitals, "_root_only", lambda path: True), \
+                mock.patch.object(vitals, "kubelet_package_file", lambda exe: True):
+            for args, want in cases:
+                vitals.reset()
+                self.assertEqual(vitals.slice_writer(proc=self.proc({"4242": ("kubelet", args, exe)}), mode="auto"),
+                                 want, args)
+            for uid, cg in (("1000", "/system.slice/kubelet.service"), ("0", "/user.slice/session-3.scope")):
+                vitals.reset()
+                p = self.proc({"4242": ("kubelet", [exe, "--cgroup-driver=cgroupfs"], exe)}, uid=uid, cgroup=cg)
+                self.assertIsNone(vitals.slice_writer(proc=p, mode="auto"), (uid, cg))
+
+    def test_the_setting_decides_before_any_guess(self):
+        """protect.slice_writer: «kubelet» lo fija quien tiene cuenta; «none» lo quita aunque haya un kubelet."""
+        exe = "/usr/bin/kubelet"
+        p = self.proc({"4242": ("kubelet", [exe, "--cgroup-driver=cgroupfs"], exe)})
+        with mock.patch.object(vitals, "_root_only", lambda path: True), \
+                mock.patch.object(vitals, "kubelet_package_file", lambda exe: True):
+            self.assertIsNone(vitals.slice_writer(proc=p, mode="none"))
+        self.assertEqual(vitals.slice_writer(proc=self.proc({}), mode="kubelet"), "kubelet (protect.slice_writer)")
+        self.assertEqual(vitals.slice_mode({"protect": {"slice_writer": "kubelet"}}), "kubelet")
+        with mock.patch.object(vitals, "kubelet_installed", lambda status_path=None: False):
+            self.assertEqual(vitals.slice_mode({"protect": {}}), "none")         # sin paquete kubelet: nadie
+        with mock.patch.object(vitals, "kubelet_installed", lambda status_path=None: True):
+            self.assertEqual(vitals.slice_mode({"protect": {"slice_writer": "x"}}), "auto")
+        from arx.modules import selfprotect
+        old = {"protect": {"enabled": True}}
+        self.assertEqual(selfprotect.config_suspicious(old, {"protect": {"enabled": True, "slice_writer": "kubelet"}}),
+                         ["protect.slice_writer"])                         # aflojar pide cuenta
+        self.assertEqual(selfprotect.config_suspicious(old, {"protect": {"enabled": True, "slice_writer": "none"}}),
+                         [])                                                # endurecer, no
+
+    def test_kubelet_is_known_by_its_package(self):
+        """Revisión R1 de rendimiento3: el paquete kubelet, de la base de paquetes; su ejecutable, el del paquete tal como
+        lo instaló (su md5 en kubelet.md5sums). Un programa renombrado (prctl) o una unidad kubelet.service hecha a mano
+        con otro ejecutable no son kubelet."""
+        status = os.path.join(self.d, "status")
+        with open(status, "w") as f:
+            f.write("Package: kubelet\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1.31.0-1.1\n\n")
+        self.assertTrue(vitals.kubelet_installed(status))
+        with open(status, "w") as f:
+            f.write("Package: openssh-server\nStatus: install ok installed\nArchitecture: amd64\nVersion: 1:9.6\n\n")
+        self.assertFalse(vitals.kubelet_installed(status))
+        import hashlib
+        exe = os.path.join(self.d, "usr", "bin", "kubelet")
+        os.makedirs(os.path.dirname(exe))
+        with open(exe, "wb") as f:
+            f.write(b"kubelet de verdad")
+        info = os.path.join(self.d, "info")
+        os.makedirs(info)
+        with open(os.path.join(info, "kubelet.md5sums"), "w") as f:
+            f.write(f"{hashlib.md5(b'kubelet de verdad').hexdigest()}  {exe.lstrip('/')}\n")
+        self.assertTrue(vitals.kubelet_package_file(exe, status_path=status, info_dir=info))
+        vitals.reset()
+        with open(exe, "wb") as f:
+            f.write(b"otro programa con ese nombre")
+        self.assertFalse(vitals.kubelet_package_file(exe, status_path=status, info_dir=info))
+        vitals.reset()
+        other = os.path.join(self.d, "python3")
+        open(other, "w").close()
+        self.assertFalse(vitals.kubelet_package_file(other, status_path=status, info_dir=info))
+
+    def test_a_renamed_program_in_a_kubelet_unit_is_not_kubelet(self):
+        """prctl(PR_SET_NAME, "kubelet") en `systemd-run --unit=kubelet`, con --cgroup-driver=cgroupfs: su ejecutable no
+        es el del paquete kubelet, no cambia nada."""
+        exe = "/usr/bin/python3"
+        p = self.proc({"4242": ("kubelet", [exe, "--cgroup-driver=cgroupfs"], exe)})
+        with mock.patch.object(vitals, "_root_only", lambda path: True), \
+                mock.patch.object(vitals, "kubelet_package_file", lambda exe: exe == "/usr/bin/kubelet"):
+            self.assertIsNone(vitals.slice_writer(proc=p, mode="auto"))
+
+    def test_the_guard_takes_it_from_the_gate(self):
+        """Revisión R2 de rendimiento3: el guardián toma quién exime los topes del estado del gate (su configuración buena
+        y lo que ve), no del config.json del disco; con un gate que manda y calla, nadie."""
+        from arx import accounts
+        from arx.modules import selfprotect
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {"ok": True, "slice_writer": "kubelet (cgroupfs)"}), \
+                mock.patch.object(vitals, "slice_writer", side_effect=AssertionError("ni el disco ni /proc")):
+            self.assertEqual(vitals.effective_slice_writer(now=1.0), "kubelet (cgroupfs)")
+        vitals.reset()
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None), \
+                mock.patch.object(accounts, "gate_was_ruling", lambda: True), \
+                mock.patch.object(vitals, "slice_writer", lambda **k: "kubelet (protect.slice_writer)"):
+            self.assertIsNone(vitals.effective_slice_writer(now=1.0))
+        vitals.reset()
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None), \
+                mock.patch.object(accounts, "gate_was_ruling", lambda: False), \
+                mock.patch.object(accounts, "governs_mark", lambda: False), \
+                mock.patch.object(vitals, "slice_writer", lambda **k: "kubelet (cgroupfs)"):
+            self.assertEqual(vitals.effective_slice_writer(now=1.0), "kubelet (cgroupfs)")   # sin gate: lo de aquí
+
+    def test_a_kubelet_that_appears_is_said_high_and_again_if_it_comes_back(self):
+        _sl, cg = self.tree({"memory.high": "max", "memory.max": "max", "pids.max": "max"})
+        vitals.take_findings()
+        who = ["kubelet (cgroupfs)"]
+        with mock.patch.object(vitals, "effective_slice_writer", lambda now=None: who[0]):
+            for t, w in ((1.0, "kubelet (cgroupfs)"), (2.0, "kubelet (cgroupfs)"), (3.0, None), (4.0, "kubelet (cgroupfs)")):
+                who[0] = w
+                vitals.check_memory(vitals.own_memory(cg), now=t, uptime=3600.0, unit_caps=lambda: self.UNIT,
+                                    slice_caps=lambda unit: None)
+        said = [(f["sev"], f["item"]) for f in vitals.take_findings() if f["item"] == "system.slice"]
+        self.assertEqual(said, [("high", "system.slice"), ("high", "system.slice")])   # al aparecer, y al volver
+
+    def test_with_kubelet_only_what_it_writes_is_said_not_put_back(self):
+        sl, cg = self.tree({"memory.high": str(60 * MB), "memory.max": str(500 * MB), "pids.max": "max"})
+        vitals.take_findings()
+        with mock.patch.object(vitals, "effective_slice_writer", lambda now=None: "kubelet (cgroupfs)"):
+            vitals.check_memory(vitals.own_memory(cg), now=1.0, uptime=3600.0, unit_caps=lambda: self.UNIT,
+                                slice_caps=lambda unit: {"high": None, "max": None, "pids_max": None,
+                                                         "swap_max": None})
+            status = vitals.memory_status()
+        found = {(f["sev"], f["item"]) for f in vitals.take_findings() if f["kind"] == "self_tamper"}
+        self.assertIn(("med", "system.slice/memory.max"), found)           # lo de kubelet: dicho, sin reponer
+        self.assertIn(("crit", "system.slice/memory.high"), found)         # lo que kubelet no escribe: como siempre
+        with open(os.path.join(sl, "memory.max")) as f:
+            self.assertEqual(f.read().strip(), str(500 * MB))
+        with open(os.path.join(sl, "memory.high")) as f:
+            self.assertEqual(f.read().strip(), "max")
+        _bad, warn = vitals.memory_problems({**status, "anon": 1 * MB, "high": 402653184, "max": 536870912})
+        self.assertTrue(any("kubelet (cgroupfs)" in w and "memory.max y pids.max" in w for w in warn), warn)
+
+    def test_with_kubelet_the_kernel_leaves_only_what_it_writes(self):
+        from arx.modules import bpflsm, selfprotect
+        root = os.path.join(self.d, "lsm2")
+        sl = os.path.join(root, "system.slice")
+        unit = os.path.join(sl, "arx.service")
+        os.makedirs(unit)
+        for d in (root, sl):
+            open(os.path.join(d, "cgroup.controllers"), "w").close()
+        for name in ("memory.high", "memory.max", "memory.swap.max", "pids.max"):
+            open(os.path.join(sl, name), "w").close()
+            open(os.path.join(unit, name), "w").close()
+        got = selfprotect._arx_cgfiles(sl, writer_mode="kubelet")
+        ino = {n: os.stat(os.path.join(sl, n)).st_ino for n in ("memory.high", "memory.max", "memory.swap.max",
+                                                                 "pids.max")}
+        self.assertNotIn(ino["memory.max"], got)                            # lo que kubelet escribe, no
+        self.assertNotIn(ino["pids.max"], got)
+        self.assertEqual(got.get(ino["memory.high"]), bpflsm.ROLE_GATE)    # lo demás, sí
+        self.assertEqual(got.get(ino["memory.swap.max"]), bpflsm.ROLE_GATE)
+        self.assertEqual(got.get(os.stat(os.path.join(unit, "memory.max")).st_ino), bpflsm.ROLE_GATE)  # el suyo, sí
+        none = selfprotect._arx_cgfiles(sl, writer_mode="none")
+        self.assertEqual(none.get(ino["memory.max"]), bpflsm.ROLE_GATE)
+
+    def test_the_kernel_keeps_the_slice_caps_like_the_guards(self):
+        from arx.modules import bpflsm, selfprotect
+        root = os.path.join(self.d, "lsm")
+        sl = os.path.join(root, "system.slice")
+        unit = os.path.join(sl, "arx.service")
+        os.makedirs(unit)
+        for d in (root, sl):
+            open(os.path.join(d, "cgroup.controllers"), "w").close()
+        for name in ("cgroup.kill", "cgroup.freeze", "memory.high", "memory.max", "memory.swap.max", "pids.max"):
+            open(os.path.join(sl, name), "w").close()
+        got = selfprotect._arx_cgfiles(sl)
+        role = {name: got.get(os.stat(os.path.join(sl, name)).st_ino) for name in os.listdir(sl)
+                if name != "arx.service"}
+        self.assertEqual({role[n] for n in ("memory.high", "memory.max", "memory.swap.max", "pids.max")},
+                         {bpflsm.ROLE_GATE})                                     # solo pid 1 (y Arx)
+        self.assertEqual((role["cgroup.kill"], role["cgroup.freeze"]), (bpflsm.ROLE_GUARD, bpflsm.ROLE_GUARD))
 
 
 class SaturationBlamesWhatCannotBeGivenBack(unittest.TestCase):

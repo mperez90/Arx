@@ -1353,6 +1353,7 @@ The keys:
 | `pkgseal.snapshot` | true / false | false | check package versions no signed index keeps any more against the distribution's archives (snapshot.debian.org, Launchpad, snapshot.ubuntu.com), which then see which versions this server runs |
 | `ports.bind_trace` | on / off | on | see in the kernel which program opens each listening port |
 | `protect.tpm_strict` | true / false | false | the kernel denies the TPM to whatever is neither Arx nor a known TPM user; off, it is alerted (11.16) |
+| `protect.slice_writer` | auto / kubelet / none | auto (none without a kubelet package) | who writes `memory.max` and `pids.max` of `system.slice` outside systemd (kubelet with the cgroupfs driver): those two are then warned about instead of put back and guarded in the kernel, with a high alert when it appears; `auto` only recognizes the kubelet of its package, unchanged, that says it uses cgroupfs |
 | `public_ports` | port, port… | — | public ports: a scan never cuts new connections to them (the ones many networks reach are found by themselves) |
 | `ransomware.canaries` | true / false | true | bait files an encryptor finds first |
 | `ransomware.canary_max_dirs` | 10–5000 | 500 | at most this many directories get a bait file |

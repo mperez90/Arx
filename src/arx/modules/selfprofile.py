@@ -289,6 +289,7 @@ def measure(seconds: int, hz: int = SAMPLE_HZ, cpu_ns=_thread_cpu_ns) -> str:
     idents = {t.ident: t.name for t in threading.enumerate()}
     clocked = cpu_ns(me) is not None
     last_ns: dict[int, int] = {}
+    at_start: set[int] = set()                               # los hilos que ya estaban al empezar la ventana
     last_stack: dict[int, list[str] | None] = {}
     period = 1.0 / max(1, hz)
     _sections_start()
@@ -313,7 +314,11 @@ def measure(seconds: int, hz: int = SAMPLE_HZ, cpu_ns=_thread_cpu_ns) -> str:
                 ns = cpu_ns(ident)
                 if ns is None:
                     continue
-                delta = ns - last_ns.get(ident, ns)
+                # un hilo que no estaba al empezar parte de 0 (su reloj de CPU empieza al nacer: lo gastado antes de
+                # su primera muestra también es de la ventana); uno que estaba, de su punto de partida. Un reloj que
+                # baja es otro hilo con el mismo identificador: también desde 0
+                prev = last_ns.get(ident, ns if ident in at_start else 0)
+                delta = ns - prev if ns >= prev else ns
                 last_ns[ident] = ns
                 if delta <= 0:
                     last_stack[ident] = None   # no gastó: ni se recorre su pila
@@ -340,8 +345,10 @@ def measure(seconds: int, hz: int = SAMPLE_HZ, cpu_ns=_thread_cpu_ns) -> str:
             # el punto de partida de cada hilo, al empezar: con la máquina cargada, el muestreo puede tomar una sola
             # muestra (o ninguna) en la ventana, y lo gastado antes de la primera se perdía entero
             for ident in sys._current_frames():
-                if ident != me and (ns := cpu_ns(ident)) is not None:
-                    last_ns[ident] = ns
+                if ident != me:
+                    at_start.add(ident)
+                    if (ns := cpu_ns(ident)) is not None:
+                        last_ns[ident] = ns
         end = t0 + seconds
         while _clock() < end:
             take()
