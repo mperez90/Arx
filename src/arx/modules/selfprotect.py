@@ -4956,6 +4956,16 @@ class Keeper:
             return True
         return False
 
+    def _service_file_adopted(self, key: str, cur) -> None:
+        """gatepin: el pkgseal.json adoptado (el guardián dijo su huella al escribirlo) es con el que el gate juzga los
+        paquetes desde ahora (pkgseal.vouch), y la lista del TPM se rehace en la vuelta siguiente: un veredicto que
+        esperaba a ese sello."""
+        if key != "pkgseal" or not isinstance(cur, dict):
+            return
+        from arx.modules import pkgseal
+        pkgseal.vouch(cur.get("sha256"))
+        self._tpm_exes_at = 0.0
+
     def _wrote(self, req: dict, pid) -> dict:
         """Quien cambió un fichero lo anuncia con su pase (o es el guardián). Se adopta lo que esa cuenta puede cambiar;
         lo demás se queda como estaba y se avisa."""
@@ -5061,6 +5071,7 @@ class Keeper:
             w.update(sig=(sig,) if sig is not None else None, since=0.0, told=None)
             if key in SERVICE_ONLY and isinstance(cur, dict):   # la huella anunciada antes, ya usada: no vale más
                 ((getattr(self, "expect", None) or {}).get(key) or {}).pop(cur.get("sha256"), None)
+                self._service_file_adopted(key, cur)
         return {"ok": ok, **({} if ok else {"why": "grant"})}
 
     def _announced_accounts(self, want) -> dict | None:
@@ -5483,6 +5494,7 @@ class Keeper:
                     self.files[key], same = cur, True
                 elif not same and key in SERVICE_ONLY and self._expected(key, cur):
                     self.files[key], same = cur, True   # lo que el guardián anunció antes de escribirlo
+                    self._service_file_adopted(key, cur)
             if same:
                 w.update(since=0.0, told=None)
                 continue

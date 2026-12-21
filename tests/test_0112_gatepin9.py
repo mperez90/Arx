@@ -18,8 +18,11 @@ import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import bpflsm, doctor, kcover, pkgdb, provenance, selfprotect, tpmusers  # noqa: E402
+from arx import accounts, config  # noqa: E402
+from arx.modules import bpflsm, doctor, kcover, pkgdb, pkgseal, provenance, selfprotect, tpmusers  # noqa: E402
+from _cuentas_fake import _Gate  # noqa: E402
 
 
 class TheDoctorSaysHowTheSetIs(unittest.TestCase):
@@ -581,6 +584,77 @@ class TheTpmListFollowsAnUpdate(unittest.TestCase):
         text = open(os.path.join(os.path.dirname(__file__), "..", "packaging", "build-deb.sh")).read()
         self.assertIn("post-invoke=", text)
         self.assertIn("arx protect tpm-sync", text)
+
+
+class TheGateJudgesWithWhatTheGuardianSealed(_Gate):
+    """El gate conoce el último sello del registro que leyó al arrancar (pkgseal.last_seal). Lo que el guardián sella
+    después lo atestigua la huella que le anuncia al escribirlo: con ese pkgseal.json juzga el gate desde ahí
+    (pkgseal.vouch), y la lista del TPM se rehace en la vuelta siguiente."""
+
+    def setUp(self):
+        super().setUp()
+        self.start()
+        accounts._forget_gate()
+        for d, v in ((pkgseal._vouched, {"sha256": None}), (pkgseal._mem, {"sig": None, "store": None, "sha": None}),
+                     (pkgseal._bind, {"key": None, "value": None})):
+            p = mock.patch.dict(d, v)
+            p.start()
+            self.addCleanup(p.stop)
+        self.addCleanup(pkgseal._unsaid.__setitem__, slice(None), [0.0, 0])
+        pkgseal._unsaid[:] = [0.0, 0]
+        first = self.store(17)
+        config.write_json(config.state_dir() / pkgseal.STATE, first)
+        # lo que el gate leyó del registro al arrancar: el sello de esa pasada
+        p = mock.patch.object(pkgseal, "last_seal", lambda: {"root": first["root"], "prev": None, "anchors": None})
+        p.start()
+        self.addCleanup(p.stop)
+        self.k._tpm_exes_at = 123.0
+
+    @staticmethod
+    def store(n):
+        s = {"v": 1, "sealed": True, "anchors": {},
+             "pkgs": {"systemd:arm64": {"ver": f"255.4-1ubuntu8.{n}", "md5": "x", "lvl": "signed"}}}
+        s["root"] = pkgseal.root_of(s)
+        return s
+
+    def guardian_writes(self, n, **patches):
+        with self.as_guardian(), mock.patch.object(config, "in_service", lambda: True), \
+                contextlib.ExitStack() as st:
+            for name, fn in patches.items():
+                st.enter_context(mock.patch.object(pkgseal, name, fn))
+            self.assertTrue(pkgseal._save(self.store(n)))
+
+    def test_the_seal_at_start_is_good(self):
+        self.assertEqual(pkgseal.bound(), "ok")
+
+    def test_a_seal_written_after_the_gate_started(self):
+        self.guardian_writes(19)
+        self.assertEqual(pkgseal.bound(), "ok")
+        self.assertEqual(self.k._tpm_exes_at, 0.0, "la lista del TPM, otra vez en la vuelta siguiente")
+
+    def test_also_when_only_the_announcement_before_arrives(self):
+        self.guardian_writes(19, _announce=lambda *a, **k: None)
+        self.watch()
+        self.assertEqual(pkgseal.bound(), "ok")
+        self.assertEqual(self.k._tpm_exes_at, 0.0)
+
+    def test_the_log_alone_does_not_know_that_seal(self):
+        with mock.patch.object(self.k, "_service_file_adopted", lambda key, cur: None):
+            self.guardian_writes(19)
+        self.assertEqual(pkgseal.bound(), "tampered")
+
+    def test_what_another_process_writes_after_it_is_not(self):
+        self.guardian_writes(19)
+        config.write_json(config.state_dir() / pkgseal.STATE, self.store(20))
+        self.assertEqual(pkgseal.bound(), "tampered")
+        pkgseal.vouch("no es una huella")
+        self.assertIsNone(pkgseal._vouched["sha256"])
+
+    def test_the_bytes_judged_are_the_bytes_vouched(self):
+        self.guardian_writes(19)
+        got = pkgseal.load()
+        self.assertEqual(got["pkgs"]["systemd:arm64"]["ver"], "255.4-1ubuntu8.19")
+        self.assertEqual(pkgseal._mem["sha"], pkgseal._vouched["sha256"])
 
 
 if __name__ == "__main__":
