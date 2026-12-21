@@ -691,10 +691,10 @@ def refresh_maintenance() -> int:
         m = _EXEC_RE.search(textread(Path(UNIT_PATH)))
         if m:
             _install_gate(isolated(m.group(1)))
-    else:  # el preinst lo paró antes de sustituir el zipapp: vuelve con el código nuevo
+    else:  # el preinst lo paró antes de sustituir el zipapp: vuelve con el código nuevo (arrancarlo no lo niega nada)
         try:
             runcmd.run(["systemctl", "daemon-reload"], check=False, timeout=20)
-            runcmd.run(["systemctl", "restart", "arx-gate"], check=False, timeout=60)
+            runcmd.run(["systemctl", "start", "arx-gate"], check=False, timeout=60)
         except (OSError, subprocess.TimeoutExpired):
             pass
     try:

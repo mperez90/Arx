@@ -483,9 +483,9 @@ class SelfProtectionTests(unittest.TestCase):
         self.assertEqual(sealed[self.unit], "preserve-the-existing-unit-seal")
         self.assertEqual(sealed[self.s.MAINTENANCE_SLICE_PATH], self.s._sha(self.s.MAINTENANCE_SLICE_PATH))
         self.assertIn("MemoryMax=512M", open(self.s.MAINTENANCE_SLICE_PATH).read())
-        # el guardián no se rearranca (lo hace el postinst si el preinst lo paró); el gate sí: el preinst lo paró
+        # el guardián no se rearranca (lo hace el postinst si el preinst lo paró); el gate se arranca: el preinst lo paró
         self.assertEqual([c.args[0] for c in systemctl.call_args_list],
-                         [["systemctl", "daemon-reload"], ["systemctl", "restart", "arx-gate"],
+                         [["systemctl", "daemon-reload"], ["systemctl", "start", "arx-gate"],
                           ["systemctl", "daemon-reload"]])
 
     def test_an_upgrade_from_before_the_gate_installs_it_and_starts_only_it(self):

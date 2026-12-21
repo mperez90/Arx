@@ -210,6 +210,18 @@ ES = {
         "alguien ha tocado a Arx: puede ser un intento de dejarlo ciego",
     "Arx stopped: {why}":
         "Arx se detuvo: {why}",
+    "someone tried to stop Arx's gate without an Arx account (SIGTERM from systemd: systemctl stop, restart or kill): "
+    "it keeps guarding":
+        "alguien intentó parar el gate de Arx sin una cuenta de Arx (SIGTERM de systemd: systemctl stop, restart o "
+        "kill): sigue vigilando",
+    "stopping the gate is what an intruder does to run what Arx would stop; to stop it on purpose: arx protect unlock "
+    "(with an account)":
+        "parar el gate es lo que hace un intruso para ejecutar lo que Arx pararía; para pararlo a propósito: arx protect "
+        "unlock (con una cuenta)",
+    "  Self-protection keeps the gate running: it takes the new mode within 15 s; a new backend, the next time it "
+    "starts (arx protect unlock, then: systemctl restart arx-gate).":
+        "  La autoprotección mantiene el gate en marcha: toma el modo nuevo en 15 s; un motor nuevo, la próxima vez que "
+        "arranque (arx protect unlock y después: systemctl restart arx-gate).",
     "Arx stopped for a system shutdown: {why}":
         "Arx se detuvo por un apagado del sistema: {why}",
     "Arx stopped at {when} UTC for a system shutdown that did not happen (the shutdown was cancelled); it is running "

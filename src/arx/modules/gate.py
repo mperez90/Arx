@@ -2212,6 +2212,29 @@ def _stop_on_signals(g: Gate) -> None:
             pass
 
 
+def _stop_policy(g: Gate, keeper) -> None:
+    """El SIGTERM del gate lo decide su política (selfprotect.GateStopPolicy: un apagado, una transacción del paquete de
+    Arx con su permiso o la ventana): si se va, la parada ordenada de siempre (_take_stop_signal); si no, lo anota y
+    sigue. SIGINT sigue parando (lo manda solo quien tiene el gate en primer plano)."""
+    from arx.modules import selfprotect
+
+    def leave(_why) -> None:
+        if getattr(g.stop, "at", 0) is None:
+            g.stop.at = time.monotonic()
+        g.stop_signal = signal.SIGTERM
+
+    def refused(entry: dict) -> None:
+        with keeper.lock:
+            keeper.events.append({"at": time.time(), "action": "self_gate_stop_refused",
+                                  "detail": str(entry.get("detail") or "")[:300]})
+    try:
+        policy = selfprotect.GateStopPolicy(keeper, keeper.cfg, record=refused, on_leave=leave)
+        policy.install()
+        g.stop_policy = policy
+    except (OSError, ValueError, RuntimeError) as _err:
+        vitals.swallowed("gate._stop_policy", _err)
+
+
 def _take_stop_signal(g) -> bool:
     """La señal de parar que apuntó el manejador, hecha g.stop aquí, fuera de él (R7a). True si hay que parar."""
     if getattr(g, "stop_signal", None) is not None and not g.stop.is_set():
@@ -2260,6 +2283,7 @@ def _verifier_only(cfg: dict | None) -> int:
                 _append_events(_kernel_paths(got))
             if keeper.accept_ok():        # verificación O-N1: vivo pero sordo no late; systemd lo reinicia
                 _sd_notify("WATCHDOG=1")
+                keeper.alive()
     except KeyboardInterrupt:
         pass
     finally:
@@ -2595,6 +2619,7 @@ def run_service(cfg: dict | None = None) -> int:
         writer.start()
         threading.Thread(target=watchdog, name="arx-gate-watchdog", daemon=True).start()
         _stop_on_signals(g)
+        _stop_policy(g, keeper)
         # gatefix: las marcas de PERMISO, lo último antes del bucle. Hasta aquí nadie espera al gate (arrancar el
         # backend, el freno y la autoprotección lleva su tiempo); desde aquí, cada apertura retenida tiene quien la
         # conteste
@@ -2657,6 +2682,7 @@ def run_service(cfg: dict | None = None) -> int:
                 with sec("gate.2s.watchdog_ping"):
                     if keeper.accept_ok():     # verificación O-N1: vivo pero sordo no late; systemd lo reinicia
                         _sd_notify("WATCHDOG=1")   # congelado, systemd lo reinicia
+                        keeper.alive()             # y el núcleo lo deja (un gate colgado, systemd puede con él)
             if time.monotonic() - last_mark > REMARK_EVERY_S:
                 last_mark = time.monotonic()
                 if g.bpf is not None:
