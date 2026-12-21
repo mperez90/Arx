@@ -814,10 +814,11 @@ def update(record=None, now: float | None = None, download: bool = True, status_
     accepted = _accepted()
     distros, dhow, rid = archivekeys.resolve(disk, _backend())
     distros = _sealed_distro(store, distros, dhow, rid, archivekeys.present(disk, _backend()), initial, accepted, now)
-    # N4: lo que se verifica en esta pasada (la cabecera de un paquete de llaves en rpm), con sus llaves: las fijadas y
-    # las oficiales que hay en el disco (en el primer sello aún no hay sello guardado)
+    # N4: en rpm, lo que se verifica en esta pasada (la cabecera de un paquete de llaves), con sus llaves: las fijadas
+    # y las oficiales que hay en el disco (en el primer sello aún no hay sello guardado). En dpkg no hace falta: los
+    # paquetes se juzgan con los registros del sello
     pre = {**anchors, **{f: {"files": fs} for f, fs in disk.items() if archivekeys.official(f, distros)}}
-    _pass.certs = anchor_certs({"anchors": pre}, set(pre))
+    _pass.certs = anchor_certs({"anchors": pre}, set(pre)) if _backend() == "rpm" else None
     try:
         anchors, untrusted_now = _keys_step(store, anchors, pkgs, disk, distros, initial, now, events)
     finally:
