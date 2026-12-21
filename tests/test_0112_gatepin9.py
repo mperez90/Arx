@@ -341,7 +341,7 @@ class TheMergedSetKnowsItsSchema(unittest.TestCase):
         with mock.patch.object(bpflsm, "obj_get", obj_get), mock.patch.object(bpflsm, "link_program", link_program), \
                 mock.patch.object(bpflsm.SecretGuard, "expected_tags", lambda self, off: tags), \
                 mock.patch.object(bpflsm, "prog_map_ids",
-                                  lambda pfd: sorted((maps or {}).get(by_fd[pfd - 500], SET_MAPS))), \
+                                  lambda pfd: list((maps or {}).get(by_fd[pfd - 500], SET_MAPS))), \
                 mock.patch.object(bpflsm.os, "close", lambda fd: None):
             return g.hold_links(HOOK_IDS), HOOK_IDS
 
@@ -351,9 +351,9 @@ class TheMergedSetKnowsItsSchema(unittest.TestCase):
         self.assertEqual(unheld, {"l_open": "old", "l_kill": "old"})
 
     def test_an_earlier_schema_with_maps_of_another_set_is_foreign(self):
-        unheld, _h = self.hold(1, {"l_open": (b"EARLIER1", 0)}, maps={"l_open": {11, 12, 99}})
+        unheld, _h = self.hold(1, {"l_open": (b"EARLIER1", 0)}, maps={"l_open": (11, 12, 99)})
         self.assertEqual(unheld, {"l_open": "foreign"})
-        unheld, _h = self.hold(1, {}, maps={"l_unlink": {11, 99}})
+        unheld, _h = self.hold(1, {}, maps={"l_unlink": (11, 99)})
         self.assertEqual(unheld, {"l_unlink": "foreign"}, "con el tag de esta versión, los mapas también cuentan")
 
     def test_this_schema_with_an_unknown_tag_is_foreign(self):
