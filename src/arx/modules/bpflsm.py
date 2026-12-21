@@ -1273,8 +1273,8 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("rename", "l_rename", sec_rename_program, b"arx_sec_rename2"),
                 ("umount", "l_umount", sec_umount_program, b"arx_sec_umount"),
                 ("map", "l_map", sec_map_program, b"arx_sec_map"))
-# nombres de programa de versiones anteriores de Arx: un conjunto que los lleve recibe los de esta versión (mend)
-SEC_OLD_PROGRAMS = {"l_rename": (b"arx_sec_rename",)}
+# programas de versiones anteriores de Arx (sus constructores): un conjunto que los lleve recibe los de esta (mend)
+SEC_OLD_BUILDS = {"l_rename": (sec_pin_program,)}
 MEND_SUFFIX = "-new"        # el nombre temporal al reponer un enlace fijado (bpffs niega los nombres con punto)
 BPF_LINK_TYPE_TRACING = 2
 
@@ -1512,9 +1512,9 @@ def discard_set(path: str) -> None:
 BPF_PROG_GET_FD_BY_ID = 13
 
 
-def link_program(lfd: int) -> tuple[int, str]:
-    """De un descriptor de un enlace de LSM: un descriptor de su programa y el nombre de este. OSError si no es un
-    enlace de LSM (otra clase de objeto, otro tipo de enlace o de programa)."""
+def link_program(lfd: int) -> tuple[int, bytes, bytes]:
+    """De un descriptor de un enlace de LSM: un descriptor de su programa, bpf_link_info y bpf_prog_info. OSError si no
+    es un enlace de LSM (otra clase de objeto, otro tipo de enlace o de programa)."""
     try:
         with open(f"/proc/self/fdinfo/{lfd}", encoding="ascii", errors="replace") as f:
             text = f.read(4096)
@@ -1522,19 +1522,46 @@ def link_program(lfd: int) -> tuple[int, str]:
         raise BpfError(e.errno or 0, "no fdinfo") from e
     if "\nlink_id:" not in "\n" + text:
         raise BpfError(0, "not a link")
-    info = obj_info(lfd, 64)
-    ltype, prog_id = struct.unpack_from("<I", info, 0)[0], struct.unpack_from("<I", info, 8)[0]
+    linfo = obj_info(lfd, 64)
+    ltype, prog_id = struct.unpack_from("<I", linfo, 0)[0], struct.unpack_from("<I", linfo, 8)[0]
     if ltype != BPF_LINK_TYPE_TRACING:
         raise BpfError(0, "not an LSM link")
     pfd = _sys(BPF_PROG_GET_FD_BY_ID, _attr([(0, "I", prog_id)]))
     try:
-        pinfo = obj_info(pfd, 232)
+        pinfo = obj_info(pfd, PROG_INFO_SIZE)
         if struct.unpack_from("<I", pinfo, 0)[0] != BPF_PROG_TYPE_LSM:
             raise BpfError(0, "not an LSM program")
     except BaseException:
         os.close(pfd)
         raise
-    return pfd, pinfo[64:80].split(b"\0", 1)[0].decode("ascii", "replace")
+    return pfd, linfo, pinfo
+
+
+PROG_INFO_SIZE = 232     # bpf_prog_info hasta attach_btf_id (offset 224)
+
+
+def prog_tag(pinfo: bytes) -> bytes:
+    """bpf_prog_info.tag: el resumen de las instrucciones que calcula el núcleo (con las referencias a mapas puestas a
+    cero: el mismo programa con otros mapas da el mismo)."""
+    return bytes(pinfo[8:16])
+
+
+def link_hook_ok(linfo: bytes, pinfo: bytes, btf_id: int) -> bool:
+    """¿Ese enlace de LSM y su programa están en el gancho `btf_id`? (bpf_link_info.tracing: attach_type, target_btf_id;
+    bpf_prog_info.attach_btf_id. Un núcleo que no los da deja 0: entonces no cuentan.)"""
+    attach_type, target = struct.unpack_from("<I", linfo, 16)[0], struct.unpack_from("<I", linfo, 24)[0]
+    pbtf = struct.unpack_from("<I", pinfo, 224)[0] if len(pinfo) >= 228 else 0
+    return (not attach_type or attach_type == BPF_LSM_MAC) and (not target or target == btf_id) and \
+        (not pbtf or pbtf == btf_id)
+
+
+def set_dir_fd(path: str) -> int | None:
+    """Un descriptor O_PATH del directorio de un conjunto: sujeta el montaje de bpffs (y con él los pins) aunque lo
+    desmonten por encima. None si no se pudo."""
+    try:
+        return os.open(path, getattr(os, "O_PATH", os.O_RDONLY) | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return None
 
 
 class SecretGuard:
@@ -1546,6 +1573,7 @@ class SecretGuard:
         self.who: set[tuple[int, int, int]] = set()
         self.seen: dict[int, int] = {}
         self.unheld: dict[str, str] = {}     # enlaces fijados que no son el programa de ahora (hold_links)
+        self.dir_fd: int | None = None       # O_PATH del directorio: sujeta el montaje de bpffs (set_dir_fd)
 
     @property
     def pinned(self) -> bool:
@@ -1598,10 +1626,11 @@ class SecretGuard:
             raise
         g = cls(path, fds, ids, True)
         g.who = {(me[0], ROLE_GATE, me[1])}
+        g.dir_fd = set_dir_fd(path) if path else None
         return g
 
     @classmethod
-    def adopt(cls, path: str, ids: dict) -> "SecretGuard":
+    def adopt(cls, path: str, ids: dict, btf_path: str = BTF_PATH) -> "SecretGuard":
         """El conjunto de antes, cuando el guardián registró aquí a este gate (relevo): descriptores de sus mapas para
         escribir (el núcleo solo los da a quien está registrado) y los mismos ids que dijo el guardián."""
         fds: dict[str, int] = {}
@@ -1624,31 +1653,63 @@ class SecretGuard:
         g.who = {struct.unpack("<IIQ", k) for k in map_items(fds["who"], 16, 4, MAX_WHO)}
         g.files = {(struct.unpack("<QII", k)[1], struct.unpack("<QII", k)[0])
                    for k in map_items(fds["files"], 16, 4, MAX_SEC_FILES)}
-        g.unheld = g.hold_links()
+        try:
+            with open(btf_path, "rb") as f:
+                off = sec_offsets(BTF(f.read()))
+        except (OSError, ValueError):
+            off = None
+        g.dir_fd = set_dir_fd(path)
+        g.unheld = g.hold_links(off)
         return g
 
-    def hold_links(self) -> dict:
-        """Los enlaces fijados del conjunto, sujetos también por este proceso (como los sujeta quien lo crea). Solo el
-        enlace de LSM del programa de Arx de ese nombre. {enlace: por qué no} de los que no: «missing» (no está), «foreign» (lo fijado no es eso) u «old» (de una
-        versión anterior: se sujeta igual y recibe el de esta, mend)."""
+    def expected_tags(self, off: dict) -> dict:
+        """{enlace: {tag: «ok» u «old»}}: los programas de Arx de esta versión para cada gancho (y los de versiones
+        anteriores, SEC_OLD_BUILDS), cargados con los mapas de este conjunto para leer su tag. No se enganchan."""
+        out: dict[str, dict[bytes, str]] = {}
+        for hook, link, build, kname in SEC_PROGRAMS:
+            if off.get(hook) is None:
+                continue
+            for bld, kind in [(build, "ok")] + [(b, "old") for b in SEC_OLD_BUILDS.get(link, ())]:
+                try:
+                    pfd, _log = prog_load(bld(off, self.fds), off[hook], kname)
+                except BpfError:
+                    continue
+                try:
+                    out.setdefault(link, {})[prog_tag(obj_info(pfd, PROG_INFO_SIZE))] = kind
+                except OSError:
+                    pass
+                finally:
+                    os.close(pfd)
+        return out
+
+    def hold_links(self, off: dict | None) -> dict:
+        """Los enlaces fijados del conjunto, sujetos también por este proceso (como los sujeta quien lo crea): solo un
+        enlace de LSM en su gancho cuyo programa es uno de Arx, comparado por su tag (lo calcula el núcleo de las
+        instrucciones; el nombre lo pone quien carga). {enlace: por qué no} de los que no: «missing» (no está),
+        «foreign» (lo fijado no es eso) u «old» (de una versión anterior: se sujeta igual y recibe el de esta, mend).
+        Sin `off` (sin BTF) no se puede comprobar: no se sujeta nada."""
         out: dict[str, str] = {}
-        for _hook, link, _build, kname in SEC_PROGRAMS:
-            if link in self.fds or not self.path:
+        if not self.path or off is None:
+            return out
+        tags = self.expected_tags(off)
+        for hook, link, _build, _kname in SEC_PROGRAMS:
+            if link in self.fds:
                 continue
             try:
                 lfd = obj_get(os.path.join(self.path, link))
             except OSError:
                 out[link] = "missing"
                 continue
-            pfd = None
+            pfd = kind = None
             try:
-                pfd, name = link_program(lfd)
+                pfd, linfo, pinfo = link_program(lfd)
+                if link_hook_ok(linfo, pinfo, off.get(hook) or 0):
+                    kind = tags.get(link, {}).get(prog_tag(pinfo))
             except OSError:
-                name = None
-            if name is not None and (name == kname.decode() or
-                                     name in (n.decode() for n in SEC_OLD_PROGRAMS.get(link, ()))):
+                pass
+            if kind is not None:
                 self.fds[link], self.fds["p_" + link[2:]] = lfd, pfd
-                if name != kname.decode():
+                if kind == "old":
                     out[link] = "old"
                 continue
             for fd in (lfd, pfd):
@@ -1752,12 +1813,12 @@ class SecretGuard:
 
     def close(self) -> None:
         """Suelta los descriptores de este proceso. Lo fijado sigue (y con ello la protección)."""
-        for fd in self.fds.values():
+        for fd in list(self.fds.values()) + ([self.dir_fd] if getattr(self, "dir_fd", None) is not None else []):
             try:
                 os.close(fd)
             except OSError:
                 pass
-        self.fds = {}
+        self.fds, self.dir_fd = {}, None
 
     def unpin(self) -> None:
         """Quita el conjunto (la protección se va): solo con una salida que lo permite (tu cuenta, la protección
