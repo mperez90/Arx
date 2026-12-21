@@ -207,6 +207,7 @@ class _Fds:
 
 HOOK_IDS = {h: 100 + i for i, h in enumerate(bpflsm.SEC_HOOKS)}
 CUR, OLD = b"CURTAG00", b"OLDTAG00"
+SET_MAPS = frozenset({11, 12, 13})        # los mapas del conjunto que usa el programa
 
 
 def _linfo(btf_id, attach_type=bpflsm.BPF_LSM_MAC):
@@ -225,9 +226,10 @@ def _pinfo(tag, btf_id, name=b"", ptype=bpflsm.BPF_PROG_TYPE_LSM):
 class TheAdoptingGateHoldsTheLinks(unittest.TestCase):
     """El programa de cada enlace fijado se reconoce por su tag (lo calcula el núcleo) y su gancho, no por su nombre."""
 
-    def guard(self, pins, off=HOOK_IDS):
+    def guard(self, pins, off=HOOK_IDS, maps=None):
         """`pins`: {enlace: (tag, gancho del enlace, gancho del programa) | None (no es un enlace de LSM) | «missing»}.
-        Lo que no está, el programa de esta versión en su gancho."""
+        Lo que no está, el programa de esta versión en su gancho. `maps`: {enlace: ids de los mapas que usa lo fijado}
+        (si no, los del conjunto)."""
         g = bpflsm.SecretGuard(SET, {"who": 3, "files": 4}, {}, False)
         fds, by_fd = _Fds(), {}
 
@@ -247,10 +249,12 @@ class TheAdoptingGateHoldsTheLinks(unittest.TestCase):
                 raise bpflsm.BpfError(0, "not a link")
             tag, lbtf, pbtf = got
             return 500 + lfd, _linfo(lbtf), _pinfo(tag, pbtf, name=b"arx_sec_" + hook.encode())
-        tags = {p[1]: {CUR: "ok", **({OLD: "old"} if p[1] in bpflsm.SEC_OLD_BUILDS else {})}
+        tags = {p[1]: {CUR: ("ok", SET_MAPS), **({OLD: ("old", SET_MAPS)} if p[1] in bpflsm.SEC_OLD_BUILDS else {})}
                 for p in bpflsm.SEC_PROGRAMS}
         with mock.patch.object(bpflsm, "obj_get", obj_get), mock.patch.object(bpflsm, "link_program", link_program), \
                 mock.patch.object(bpflsm.SecretGuard, "expected_tags", lambda self, off: tags), \
+                mock.patch.object(bpflsm, "prog_map_ids", lambda pfd: sorted((maps or {}).get(by_fd[pfd - 500],
+                                                                                              SET_MAPS))), \
                 mock.patch.object(bpflsm.os, "close", fds.close):
             unheld = g.hold_links(off)
         return g, unheld, fds, by_fd
@@ -275,6 +279,13 @@ class TheAdoptingGateHoldsTheLinks(unittest.TestCase):
         self.assertEqual(unheld, {"l_open": "foreign"})
         self.assertNotIn("l_open", g.fds)
         self.assertTrue([fd for fd, n in by_fd.items() if n == "l_open"][0] in fds.closed)
+
+    def test_the_maps_count(self):
+        """Q1: el programa de Arx (mismo tag, mismo gancho) cargado con otros mapas: no guarda este conjunto."""
+        for maps in ({11, 12, 99}, {11, 12}, {11, 12, 13, 14}):
+            g, unheld, _fds, _ = self.guard({}, maps={"l_open": maps})
+            self.assertEqual(unheld, {"l_open": "foreign"}, maps)
+            self.assertNotIn("l_open", g.fds)
 
     def test_the_hook_counts(self):
         h, other = HOOK_IDS["open"], HOOK_IDS["unlink"]
@@ -326,6 +337,24 @@ class LinkProgramIsByKind(unittest.TestCase):
             self.run_it(bpflsm.BPF_LINK_TYPE_TRACING, bpflsm.BPF_PROG_TYPE_LSM, fdinfo="map_id:\t3\n")
 
 
+class ProgMapIds(unittest.TestCase):
+    def test_it_reads_the_ids_the_kernel_writes(self):
+        import ctypes
+
+        def sys_(cmd, attr):
+            info_addr = struct.unpack_from("<Q", attr, 8)[0]
+            info = (ctypes.c_char * bpflsm.PROG_INFO_SIZE).from_address(info_addr)
+            cap = struct.unpack_from("<I", bytes(info), 52)[0]
+            ids_addr = struct.unpack_from("<Q", bytes(info), 56)[0]
+            arr = (ctypes.c_uint32 * cap).from_address(ids_addr)
+            for i, v in enumerate((41, 42, 43)):
+                arr[i] = v
+            struct.pack_into("<I", info, 52, 3)
+            return 0
+        with mock.patch.object(bpflsm, "_sys", sys_):
+            self.assertEqual(bpflsm.prog_map_ids(7), [41, 42, 43])
+
+
 class TheExpectedTagsComeFromTheKernel(unittest.TestCase):
     def test_this_version_and_the_earlier_rename(self):
         g = bpflsm.SecretGuard(SET, {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8}, {}, False)
@@ -339,13 +368,16 @@ class TheExpectedTagsComeFromTheKernel(unittest.TestCase):
         off = {**HOOK_IDS, **FULL_OFF}
         with mock.patch.object(bpflsm, "prog_load", prog_load), \
                 mock.patch.object(bpflsm, "obj_info", lambda fd, size=88: _pinfo(bytes([fd % 256]) * 8, 0)), \
+                mock.patch.object(bpflsm, "prog_map_ids", lambda pfd: [21, 22, pfd]), \
                 mock.patch.object(bpflsm.os, "close", lambda fd: None):
             tags = g.expected_tags(off)
         self.assertEqual(set(tags), {p[1] for p in bpflsm.SEC_PROGRAMS})
-        self.assertEqual(sorted(tags["l_rename"].values()), ["ok", "old"])
-        self.assertEqual(list(tags["l_open"].values()), ["ok"])
+        self.assertEqual(sorted(k for k, _m in tags["l_rename"].values()), ["ok", "old"])
+        self.assertEqual([k for k, _m in tags["l_open"].values()], ["ok"])
         old_fd = [fd for fd, ins in loaded.items() if ins == bpflsm.sec_pin_program(off, g.fds)]
         self.assertTrue(old_fd and bytes([old_fd[-1] % 256]) * 8 in tags["l_rename"])
+        self.assertEqual(tags["l_rename"][bytes([old_fd[-1] % 256]) * 8][1], frozenset({21, 22, old_fd[-1]}),
+                         "con los mapas que usa")
 
 
 class TheGuardianHoldsTheSets(unittest.TestCase):
