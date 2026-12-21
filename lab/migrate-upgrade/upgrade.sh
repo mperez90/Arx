@@ -171,11 +171,27 @@ if [ -n "$DOWN" ]; then
     check "de vuelta al paquete nuevo" test "$?" = 0
     check "arx-gate activo de vuelta" waitfor 60 systemctl is-active --quiet arx-gate
     check "el gate tiene las cuentas de vuelta" waitfor 30 gate_q "r.get('accounts')"
-    check "el gate avala la configuración de la otra versión" waitfor 30 attest_same True
-    check "la clave nueva vale (sin bloqueo)" unlock_with "$NEWKEY"
-    sleep 100   # lo que espera el gate al arrancar antes de avisar de lo cambiado con él parado
-    check "la configuración de la otra versión sigue en el disco" grep -q '"assisted"' /etc/arx/config.json
-    check "sin aviso de «cambiado con el gate parado»" test "$(stopped_alerts)" = "$BEFORE_UP"
+    if [ -e /dev/tpmrm0 ]; then
+        # con TPM: el TPM dice que el gate se paró con el permiso de bajar en este arranque, y se toma el disco
+        check "con TPM: el gate avala la configuración de la otra versión" waitfor 30 attest_same True
+        check "la clave nueva vale (sin bloqueo)" unlock_with "$NEWKEY"
+        sleep 20
+        check "la configuración de la otra versión sigue en el disco" grep -q '"assisted"' /etc/arx/config.json
+        check "sin aviso de «cambiado con el gate parado»" test "$(stopped_alerts)" = "$BEFORE_UP"
+    else
+        # sin TPM: el mismo programa que antes de bajar: se compara con lo sellado (lo cambiado en la otra versión,
+        # en crítico y sin tomarlo); la cuenta lo adopta
+        CURKEY=$KEY
+        check "sin TPM: el gate no avala la configuración de la otra versión" waitfor 30 attest_same False
+        check "la clave de antes sigue valiendo" unlock_with "$KEY"
+        more_stopped() { [ "$(stopped_alerts)" -gt "$BEFORE_UP" ]; }
+        check "aviso crítico de «cambiado con el gate parado»" waitfor 60 more_stopped
+        c=$(fresh)
+        printf '%s\n%s\ny\n' "$KEY" "$c" | ARX_LANG=en ARX_ACCOUNT="$ACCT" arx protect adopt >/tmp/arxlab-mig-adopt.log 2>&1
+        check "la cuenta lo adopta y el gate lo avala" waitfor 30 attest_same True
+        unlock_with "$NEWKEY" 2>/dev/null && CURKEY=$NEWKEY
+        check "y entra con la clave que tiene ahora la cuenta" unlock_with "$CURKEY"
+    fi
 fi
 
 echo "▸ una orden cuyo anuncio no llega porque el gate se reinicia: lo repite ella misma (Y5)"
