@@ -172,9 +172,11 @@ class Repo:
         from arx import archivekeys
         archivekeys.OFFICIAL["testdistro"] = {key.fpr: "llave de prueba"}
         tc.addCleanup(archivekeys.OFFICIAL.pop, "testdistro", None)
-        old_distro = archivekeys.host_distro
-        archivekeys.host_distro = lambda root="": "testdistro"
-        tc.addCleanup(setattr, archivekeys, "host_distro", old_distro)
+        for name, value in (("FAMILY", {"dpkg": ("testdistro",), "rpm": ("testdistro",)}),
+                            ("os_release_id", lambda root="": "testdistro")):
+            old = getattr(archivekeys, name)
+            setattr(archivekeys, name, value)
+            tc.addCleanup(setattr, archivekeys, name, old)
         with open(os.path.join(self.d, "sources.list.d", "t.sources"), "w") as f:
             f.write("Types: deb\nURIs: http://repo.test.invalid/debian\nSuites: stable\nComponents: main\n")
         self.packages = []

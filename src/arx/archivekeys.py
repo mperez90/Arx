@@ -36,6 +36,11 @@ OFFICIAL: dict[str, dict[str, str]] = {
         "56F7650A24C9E9ECF87C4D8D4067E40313CB4B13": "Ubuntu Pro ESM Infra",
         "E23341B2A1467EDBF07057D6C1997C40EDE22758": "Ubuntu Pro FIPS",
         "E08191B355E9A0701FCD0E60EBA0EF82EF4E64CE": "Ubuntu Pro FIPS Preview",
+        "8783C0C396EAD8CAFD2D3CEF4FBD3CB7AE80FF02": "Ubuntu Pro Anbox Cloud",
+        "9F912DADD99EE1CC6BFFFF243A186E733F491C46": "Ubuntu Pro CC EAL",
+        "9332399C20CC94E700E604DC81CF06E53F2C513A": "Ubuntu Pro USG (CIS)",
+        "08FE5643EC69FE8117B13990F6D1E58F4DCD9F91": "Ubuntu Pro Real-time Kernel",
+        "CDA6B23806726AEFB24BBFA5853874C8B0F10896": "Ubuntu Pro ROS",
     },
     # https://access.redhat.com/security/team/key
     "rhel": {
@@ -78,21 +83,36 @@ OFFICIAL: dict[str, dict[str, str]] = {
 
 # los paquetes de llaves de cada distribución: una llave nueva que trae uno de ellos, ya verificado contra la firma
 # (pkgseal la fija como «package:<paquete>»), vale como oficial (la rotación entre dos versiones de Arx)
+# epel-release cuenta en Rocky y Alma, donde lo sirve su repositorio extras firmado por la distribución (su llave se fija
+# cuando ese paquete queda verificado contra las oficiales); en RHEL viene de fuera de la distribución y no
 KEYRING_PACKAGES: dict[str, tuple[str, ...]] = {
     "debian": ("debian-archive-keyring",),
     "ubuntu": ("ubuntu-keyring", "ubuntu-pro-client"),
     "rhel": ("redhat-release",),
-    "rocky": ("rocky-gpg-keys", "rocky-release"),
-    "almalinux": ("almalinux-gpg-keys", "almalinux-release"),
+    "rocky": ("rocky-gpg-keys", "rocky-release", "epel-release"),
+    "almalinux": ("almalinux-gpg-keys", "almalinux-release", "epel-release"),
     "fedora": ("fedora-gpg-keys",),
     "amzn": ("system-release", "amazon-linux-repo-cdn", "amazon-linux-repo-s3"),
 }
 
+# <arx-keys> las primarias de los repositorios de Arx: las escribe packaging/pgp.py sync desde arx-archive-keyring.asc,
+# sin las de retired-keys.txt. Van en su paquete firmado y valen en toda distribución (su propio paquete «signed»)
+ARX: dict[str, str] = {
+    "BE3213E2D5C9AF816C30283CD9443626F449916A": "Arx archive key",
+}
+# </arx-keys>
+
 _ALIASES = {"redhat": "rhel", "rocky": "rocky", "almalinux": "almalinux", "alma": "almalinux"}
 
+# las distribuciones de cada gestor de paquetes: root no cambia de gestor sin romper apt o dnf
+FAMILY: dict[str, tuple[str, ...]] = {
+    "dpkg": ("debian", "ubuntu"),
+    "rpm": ("rhel", "rocky", "almalinux", "fedora", "amzn"),
+}
 
-def host_distro(root: str = "") -> str | None:
-    """La distribución de este servidor (el ID de /etc/os-release), si es una de las que Arx trae llaves; None si no."""
+
+def os_release_id(root: str = "") -> str | None:
+    """El ID de /etc/os-release, o el de /usr/lib/os-release si el primero no lo tiene (en minúsculas); None si ninguno."""
     for path in (f"{root}/etc/os-release", f"{root}/usr/lib/os-release"):
         try:
             with open(path, encoding="utf-8", errors="replace") as fh:
@@ -103,23 +123,64 @@ def host_distro(root: str = "") -> str | None:
             k, sep, v = line.partition("=")
             if sep and k.strip() == "ID":
                 d = v.strip().strip("\"'").lower()
-                d = _ALIASES.get(d, d)
-                return d if d in OFFICIAL else None
-        return None
+                if d:
+                    return d
     return None
 
 
-def official(fpr: str | None, distro: str | None) -> bool:
-    """¿Es `fpr` una llave oficial de los archivos de `distro`?"""
-    return bool(fpr and distro) and fpr.upper() in OFFICIAL.get(distro, {})
+def host_distro(root: str = "") -> str | None:
+    """La distribución que dice os-release (su ID), si es una de las que Arx trae llaves; None si no. Solo es una pista:
+    lo que decide es `resolve` (las huellas de los llaveros y el gestor de paquetes)."""
+    d = os_release_id(root)
+    d = _ALIASES.get(d, d) if d else None
+    return d if d in OFFICIAL else None
+
+
+def resolve(fprs, backend: str, root: str = "") -> tuple[tuple[str, ...], str, str | None]:
+    """(las distribuciones cuyas listas valen aquí, de dónde se sabe, el ID de os-release). No se decide por un fichero
+    que root edita: primero las huellas oficiales presentes en los llaveros (dentro de la familia del gestor de
+    paquetes); si no hay ninguna, el ID de os-release si es de esa familia; si tampoco, la familia entera (las llaves de
+    una derivada quedan por mirar, que es lo honesto). De dónde: «keys», «os-release» o «family»."""
+    fam = FAMILY.get(backend) or tuple(OFFICIAL)
+    have = {str(f).upper() for f in fprs}
+    rid = os_release_id(root)
+    known = _ALIASES.get(rid, rid) if rid else None
+    present = tuple(d for d in fam if have & set(OFFICIAL.get(d, {})))
+    if len(present) == 1:
+        return present, "keys", rid
+    if present:
+        return ((known,) if known in present else present), "keys", rid
+    if known in fam:
+        return (known,), "os-release", rid
+    return fam, "family", rid
+
+
+def known_id(rid: str | None) -> bool:
+    """¿El ID de os-release es el de una distribución que Arx conoce?"""
+    return bool(rid) and _ALIASES.get(rid, rid) in OFFICIAL
+
+
+def official(fpr: str | None, distro) -> bool:
+    """¿Es `fpr` una llave oficial de los archivos de `distro` (un nombre, o varios)? Las de Arx valen en todas."""
+    if not fpr:
+        return False
+    f = fpr.upper()
+    if f in ARX:
+        return True
+    names = (distro,) if isinstance(distro, str) or distro is None else tuple(distro)
+    return any(d and f in OFFICIAL.get(d, {}) for d in names)
 
 
 def label(fpr: str) -> str | None:
     f = (fpr or "").upper()
-    return next((names[f] for names in OFFICIAL.values() if f in names), None)
+    return ARX.get(f) or next((names[f] for names in OFFICIAL.values() if f in names), None)
 
 
-def keyring_package(name: str | None, distro: str | None) -> bool:
-    return bool(name and distro) and name in KEYRING_PACKAGES.get(distro, ())
+def keyring_package(name: str | None, distro) -> bool:
+    """¿Es `name` un paquete de llaves de `distro` (un nombre, o varios)?"""
+    if not name or not distro:
+        return False
+    names = (distro,) if isinstance(distro, str) else tuple(distro)
+    return any(name in KEYRING_PACKAGES.get(d, ()) for d in names)
 
 

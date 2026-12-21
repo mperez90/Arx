@@ -1099,14 +1099,14 @@ def kubelet_package_file(exe: str, status_path: str | None = None, info_dir: str
         return _kubelet_pkg["ok"]
     ok = False
     status_path = status_path or DPKG_STATUS
-    if pkgseal.origin("kubelet") != "signed":
-        pass   # sin verificar contra la firma (o la llave de su repositorio sin aceptar): no cuenta
-    elif os.path.exists(status_path):
+    if os.path.exists(status_path):
+        # dpkg: el paquete «signed» en el sello (verificado contra un índice firmado por una llave fijada; la de
+        # pkgs.k8s.io, cuando alguien con cuenta la acepta), su .md5sums el sellado y el md5 de `exe` el de esa lista
         info = info_dir or DPKG_INFO
         names = [n for n in (os.listdir(info) if os.path.isdir(info) else [])
                  if n.split(":", 1)[0].removesuffix(".md5sums") == "kubelet" and n.endswith(".md5sums")]
         rel = exe.lstrip("/")
-        for n in names:
+        for n in names if pkgseal.origin("kubelet") == "signed" else []:
             if pkgseal.manifest_ok("kubelet", os.path.join(info, n)) is not True:
                 continue   # la lista no es la que selló pkgseal
             for line in (_read(os.path.join(info, n)) or "").splitlines():
@@ -1115,14 +1115,11 @@ def kubelet_package_file(exe: str, status_path: str | None = None, info_dir: str
                     ok = _file_digest(exe, "md5") == digest.strip()
                     break
     else:
+        # rpm (revisión H6 de pkgtofu): pkgseal no guarda registros de paquetes aquí; lo que vale es la cabecera
+        # instalada, verificada con las llaves fijadas, y el resumen de `exe` en ella (rpmtrust.intact hace las dos)
         try:
-            from arx.modules import rpmdb
-            d = rpmdb.db()
-            h = d.header_of("kubelet") if d is not None else None
-            if h is not None:
-                entry = next((f for f in h.files() if f.path == exe), None)
-                ok = entry is not None and bool(entry.digest) and \
-                    rpmdb._digest(exe, h.digest_algo()) == entry.digest
+            from arx.modules import rpmtrust
+            ok = rpmtrust.intact(exe, "kubelet") is True
         except Exception:  # noqa: BLE001
             ok = False
     _kubelet_pkg.update(sig=sig, ok=ok)

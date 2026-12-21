@@ -8949,10 +8949,33 @@ ES = {
     # 0.1.2 · lim-confianza
     "its signature claims key {k} but does not verify: the installed header was forged or changed":
         "su firma dice ser de la llave {k} pero no cuadra: la cabecera instalada se fabricó o se cambió",
-    "a key that was already in apt's trusted keyrings when Arx was installed and is not the distribution's: {fpr} "
-    "({files})":
-        'una llave que ya estaba en los llaveros de confianza de apt al instalar Arx y no es de la distribución: {fpr} '
-        '({files})',
+    "a key that was already among the package manager's trusted keys when Arx was installed and is not the "
+    "distribution's: {fpr} ({files})":
+        'una llave que ya estaba entre las de confianza del gestor de paquetes al instalar Arx y no es de la '
+        'distribución: {fpr} ({files})',
+    "a new key brought by the package {pkg}, from a repository that is not the distribution's: {fpr} ({files})":
+        'una llave nueva que trae el paquete {pkg}, de un repositorio que no es de la distribución: {fpr} ({files})',
+    "Arx does not use it to verify anything until someone with an account accepts it (usually the rotation of that "
+    "repository's key)":
+        'Arx no la usa para verificar nada hasta que la acepte alguien con cuenta (suele ser la renovación de la llave '
+        'de ese repositorio)',
+    "a key in the keyring of an installed package that could not be checked for more than {h} h: {fpr} ({files})":
+        'una llave del llavero de un paquete instalado que lleva más de {h} h sin poder comprobarse: {fpr} ({files})',
+    "its package has not been verified against a signed index yet; Arx does not use it to verify anything until then, "
+    "or until someone with an account accepts it":
+        'su paquete aún no se ha verificado contra un índice firmado; Arx no la usa para verificar nada hasta entonces, '
+        'o hasta que la acepte alguien con cuenta',
+    "the distribution (ID={id} in os-release) is not one Arx knows: the official keys of {use} are used ({how})":
+        'la distribución (ID={id} en os-release) no es una de las que Arx conoce: se usan las llaves oficiales de '
+        '{use} ({how})',
+    'by the keys present': 'por las llaves presentes',
+    "by its package manager; the keys of a derivative stay to be reviewed":
+        'por su gestor de paquetes; las llaves de una derivada quedan por mirar',
+    "Arx does not decide by that file alone (root edits it): it goes by the official keys present and the package "
+    "manager":
+        'Arx no lo decide solo por ese fichero (lo edita root): se guía por las llaves oficiales presentes y por el '
+        'gestor de paquetes',
+    'official key {fpr} pinned ({label})': 'llave oficial {fpr} fijada ({label})',
     "Arx does not use it to verify anything until someone with an account accepts it (a third-party repository you "
     "added, or a key planted before installing Arx)":
         'Arx no la usa para verificar nada hasta que la acepte alguien con cuenta (un repositorio de terceros que '
