@@ -11,6 +11,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import copy  # noqa: E402
+import contextlib  # noqa: E402
 import io  # noqa: E402
 import json  # noqa: E402
 import sys  # noqa: E402
@@ -37,6 +38,15 @@ def as_tpm():
         verdict, body = real(name, obj)
         return ("ok" if verdict == "plain" else verdict), body
     return mock.patch.object(tpmseal, "state_open", opened)
+
+
+@contextlib.contextmanager
+def _places_apart():
+    """run_service sin juzgar los directorios del sistema (apagado4 los recuerda para el proceso)."""
+    with mock.patch.object(selfprotect, "gate_places", lambda *a, **k: None), \
+            mock.patch.object(selfprotect, "wait_places", lambda *a, **k: True), \
+            mock.patch.object(config, "enforce_rest", lambda *a, **k: None):
+        yield
 
 
 def repeated(path) -> dict:
@@ -267,7 +277,8 @@ class TheRealStartOfTheGateWithARepeatedKey(_Gate):
         def effective_mode(cfg):
             got["cfg"] = cfg
             raise Started
-        with mock.patch.object(gate.sys, "platform", "linux"), mock.patch.object(gate, "effective_mode", effective_mode):
+        with mock.patch.object(gate.sys, "platform", "linux"), mock.patch.object(gate, "effective_mode", effective_mode), \
+                _places_apart():
             with self.assertRaises(Started):
                 gate.run_service()
         cfg = got["cfg"]
@@ -294,7 +305,7 @@ class TheRealStartOfTheGateWithARepeatedKey(_Gate):
                 got["cfg"] = cfg
                 raise Started
             with mock.patch.object(gate.sys, "platform", "linux"), \
-                    mock.patch.object(gate, "effective_mode", effective_mode):
+                    mock.patch.object(gate, "effective_mode", effective_mode), _places_apart():
                 with self.assertRaises(Started):
                     gate.run_service()
             self.assertEqual(got["cfg"], good)                                    # la configuración avalada, entera
