@@ -90,6 +90,8 @@ def verdict(path: str) -> bool | None:
         if provenance.signed_origin(pkg, installed_only=True)[0]:
             return True
         return None if provenance.origin_unknown(pkg) else False
+    except provenance.NoAnswer:   # las listas de dpkg no contestan ahora (una transacción, el tope de recorridos)
+        return None
     except Exception:  # noqa: BLE001 - sin poder probarlo, no entra en la lista (con protect.tpm_strict, se niega)
         return False
 
@@ -153,6 +155,7 @@ def allowed_exes(report: dict | None = None) -> dict[tuple[int, int], str]:
     names = {p: name for name, paths in EXES for p in paths}
     out, allowed, unknown = {}, {}, {}
     inodes = exe_inodes(mounts)
+    _owners_at_once(inodes)
     for p, (ino, dev) in inodes.items():
         v = verdict(p)
         if v is True:
@@ -163,6 +166,25 @@ def allowed_exes(report: dict | None = None) -> dict[tuple[int, int], str]:
     if report is not None:
         report.update(inodes=inodes, allowed=allowed, unknown=unknown)
     return out
+
+
+def owner_pkgs() -> list[str]:
+    """En el guardián (el vigía del TPM): los paquetes dueños de los ejecutables de EXES que hay aquí, sin arquitectura,
+    de una consulta (pkgdb la guarda por generación de dpkg)."""
+    from arx.modules import pkgdb
+    paths = [p for _n, ps in EXES for p in ps if os.path.exists(p)]
+    got = pkgdb.owners(list(dict.fromkeys(q for p in paths for q in (os.path.realpath(p), p))))
+    return sorted({v.partition(":")[0] for v in got.values() if v})
+
+
+def _owners_at_once(paths) -> None:
+    """Los dueños de todas las rutas (y de sus destinos) de una vez: un recorrido de las listas de dpkg en el gate, no
+    uno por ruta (pkgdb los guarda por generación de dpkg, y verdict los lee de ahí)."""
+    try:
+        from arx.modules import pkgdb
+        pkgdb.owners(list(dict.fromkeys(q for p in paths for q in (os.path.realpath(p), p))))
+    except Exception:  # noqa: BLE001 - sin respuesta ahora: cada verdict lo dice (None)
+        pass
 
 
 def holders(skip: set | None = None) -> list[dict]:

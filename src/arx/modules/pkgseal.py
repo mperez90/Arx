@@ -562,9 +562,11 @@ def _deferred_cap() -> float | None:
     return min(ts) + BUSY_MAX_S if ts else None
 
 
-def update_safely(record=None) -> None:
-    if not _run_lock.acquire(blocking=False):
-        return
+def update_safely(record=None, wait: float = 0.0) -> bool:
+    """Una pasada, si no va otra (`wait`: segundos que espera a que acabe la que va, y entonces hace la suya con lo de
+    ahora). Devuelve si pasó."""
+    if not (_run_lock.acquire(timeout=wait) if wait > 0 else _run_lock.acquire(blocking=False)):
+        return False
     try:
         from arx.modules import pkgdb
         _last[1] = pkgdb.generation()
@@ -577,6 +579,7 @@ def update_safely(record=None) -> None:
         pass
     finally:
         _run_lock.release()
+    return True
 
 
 def update(record=None, now: float | None = None, download: bool = True, status_path: str | None = None) -> dict:

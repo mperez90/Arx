@@ -3116,9 +3116,10 @@ class Keeper:
 
     def _tpm_recompute(self, now: float | None = None) -> dict:
         """Los ejecutables del TPM, otra vez: los que pasan, al núcleo; y lo comprobado (_tpm_checked: los inodos de
-        ahora y las rutas que esperan veredicto). Espera una ruta sin veredicto todavía que pasaba con otro inodo o cuyo
-        inodo acaba de cambiar (la versión nueva que pkgseal o el guardián no han comprobado aún): lo mira
-        `arx protect tpm-sync` al terminar una transacción del gestor de paquetes."""
+        ahora y las rutas que esperan veredicto). Espera toda ruta sin veredicto todavía (None: una versión nueva o un
+        paquete recién instalado cuyo origen el guardián aún no ha dicho, o unas listas de dpkg que ahora no contestan;
+        lo que no pasa, False, no espera): lo mira `arx protect tpm-sync` al terminar una transacción del gestor de
+        paquetes, con su tope."""
         from arx.modules import tpmusers
         lock = self.__dict__.setdefault("_tpm_lock", threading.Lock())
         with lock:
@@ -3128,16 +3129,18 @@ class Keeper:
             self._tpm_sig = tpmusers.exe_stats()
             exes = tpmusers.allowed_exes(report)
             self.sg.allow_tpm_exes(exes)
-            before = getattr(self, "_tpm_allowed_paths", {}) or {}
-            checked = getattr(self, "_tpm_checked", None) or {}
-            waiting = set(checked.get("waiting") or ())
-            seen, now_inodes = checked.get("inodes") or {}, report.get("inodes") or {}
-            unknown = report.get("unknown") or {}
-            waiting = {p for p in unknown if p in before or p in waiting
-                       or (p in seen and list(seen[p]) != list(now_inodes.get(p) or ()))}
             self._tpm_allowed_paths = dict(report.get("allowed") or {})
-            self._tpm_checked = {"inodes": report.get("inodes") or {}, "waiting": sorted(waiting)}
+            self._tpm_checked = {"inodes": report.get("inodes") or {}, "waiting": sorted(report.get("unknown") or {})}
             return exes
+
+    def _tpm_check(self) -> dict:
+        """Para `arx protect tpm-sync`: la lista del TPM rehecha con lo que hay ahora (dpkg ya terminó de escribir los
+        ficheros y sus resúmenes; una vuelta de antes pudo verlos a medias), como mucho cada TPM_CHECK_EVERY_S."""
+        guarded = bool(self.sg is not None and getattr(self.sg, "tpm_guarded", False))
+        if guarded and time.monotonic() - getattr(self, "_tpm_checked_at", -1e9) >= TPM_CHECK_EVERY_S:
+            self._tpm_checked_at = time.monotonic()
+            self._tpm_recompute()
+        return {"guarded": guarded, "checked": getattr(self, "_tpm_checked", None) if guarded else None}
 
     def _restore_origins(self) -> None:
         """gatepin: antes de que el guardián diga nada en este arranque, lo que dijo al anterior (guardado en el estado
@@ -4280,6 +4283,8 @@ class Keeper:
                 self._tpm_recompute()
                 checked = getattr(self, "_tpm_checked", None)
             reply = {"ok": True, "checked": checked}
+        elif op == "tpm_check":   # gatepin: `arx protect tpm-sync`, al terminar dpkg: lo de ahora, juzgado ahora
+            reply = {"ok": True, "tpm": self._tpm_check()}
         elif op == "kcover_state" and is_service(pid):   # 0.1.2: solo el guardián verificado (N4 y gatefix 2), no sus hijos
             self.set_kernel_state(req.get("sessions"), req.get("marked"), req.get("fcaps"), req.get("admins"),
                                   req.get("nonadmins"), req.get("zfs"), exempt=req.get("exempt"),
@@ -7483,6 +7488,7 @@ def bpflsm_dev_mark() -> int:
 
 
 TPM_EXES_EVERY_S = 60.0
+TPM_CHECK_EVERY_S = 1.0   # tpm_check (lo pide tpm-sync al terminar dpkg): la lista, rehecha como mucho esto a menudo
 MEND_WAIT_S = 30.0               # pinguard: un enlace del conjunto que no se pudo reponer, otra vez pasado esto…
 MEND_WAIT_MAX_S = 3600.0         # …doblándose hasta una hora
 AUTH_RECHECK_S = 30.0      # A1: el estado del gate que no se pudo comprobar al arrancar, otra vez cada 30 s
@@ -9079,55 +9085,81 @@ def _drop_set_hold(path: str) -> None:
 
 
 TPM_WATCH_S = 1.0           # el vigía del guardián mira las listas de dpkg de los paquetes del TPM cada esto
-TPM_OWNERS_EVERY_S = 300.0  # y vuelve a mirar qué paquetes son cada esto
+TPM_OWNERS_EVERY_S = 300.0  # y qué paquetes son cada esto (y en cuanto cambia un ejecutable o la base de dpkg)
+TPM_SETTLE_S = 2.0          # con sus listas quietas esto, los orígenes otra vez: lo que dejó la transacción
+TPM_SEAL_WAIT_S = 300.0     # el sello del refresco espera esto a la pasada de pkgseal que vaya
+TPM_BUSY_MAX_S = 1800.0     # y a que dpkg termine (H6: no se sella a mitad de una transacción), como mucho esto
 
 
 def guardian_tpm_watch(stop=None, sleep=time.sleep) -> None:
     """En el guardián (hilo arx-tpm-watch): en cuanto cambia la lista de dpkg de uno de los paquetes de los ejecutables
-    que pasan por el TPM (una actualización), pkgseal comprueba lo nuevo contra lo firmado y el gate rehace su lista
-    (tpm_refresh), sin esperar al barrido. Lo espera `arx protect tpm-sync`, que corre al terminar cada operación de
+    que pasan por el TPM (una actualización) o aparece uno nuevo (los dueños se recalculan en cuanto cambia uno de esos
+    ejecutables o la base de dpkg), el gate recibe lo que diría apt de ellos y rehace su lista (tpm_refresh), sin esperar
+    al barrido ni a pkgseal; con las listas quietas TPM_SETTLE_S, otra vez (lo que dejó la transacción). pkgseal lo sella
+    después, en su hilo, cuando dpkg termina. Lo espera `arx protect tpm-sync`, que corre al terminar cada operación de
     dpkg."""
-    from arx.modules import provenance, tpmusers
-    last, pkgs, pkgs_at = None, [], -1e9
+    from arx.modules import pkgdb, provenance, tpmusers
+    last, pkgs, pkgs_at, seen, settle, sealer = None, [], -1e9, None, None, None
     while not (stop is not None and stop.is_set()):
         try:
-            if time.monotonic() - pkgs_at >= TPM_OWNERS_EVERY_S:
-                pkgs, pkgs_at = sorted(tpmusers.origins()), time.monotonic()
+            now_seen = (tpmusers.exe_stats(), pkgdb.generation())
+            if now_seen != seen or time.monotonic() - pkgs_at >= TPM_OWNERS_EVERY_S:
+                pkgs, pkgs_at, seen = tpmusers.owner_pkgs(), time.monotonic(), now_seen
             marks = {p: provenance._pkg_mark(p) for p in pkgs}
             if last is not None and marks != last:
-                guardian_tpm_refresh()
-                pkgs_at = -1e9            # los dueños, otra vez (un paquete nuevo o quitado)
+                guardian_tpm_tell()
+                settle = time.monotonic()
+                if sealer is None or not sealer.is_alive():
+                    sealer = threading.Thread(target=guardian_tpm_seal, name="arx-tpm-seal", daemon=True)
+                    sealer.start()
+            elif settle is not None and time.monotonic() - settle >= TPM_SETTLE_S:
+                settle = None
+                guardian_tpm_tell()
             last = marks
         except Exception as _err:  # noqa: BLE001 - un fallo no para al vigía
             vitals.swallowed("selfprotect.guardian_tpm_watch", _err)
         sleep(TPM_WATCH_S)
 
 
-def guardian_tpm_refresh() -> dict | None:
-    """Lo que diría apt de los paquetes del TPM, al gate, que rehace su lista enseguida (sin esperar a una pasada de
-    pkgseal, que en un primer día puede durar minutos); después pkgseal sobre lo nuevo (si ya va una pasada, se espera a
-    que acabe) y otra vez al gate, que juzga con ese sello. La última respuesta del gate (con lo que comprobó), o None."""
-    from arx.modules import pkgseal, tpmusers
-    first = ask_gate({"op": "tpm_refresh", "tpm_origins": tpmusers.origins()}, timeout=10.0)
-    for _ in range(300):              # una pasada en curso (la del barrido): se espera y se hace otra con lo de ahora
-        if pkgseal._run_lock.acquire(timeout=1.0):
-            pkgseal._run_lock.release()
-            break
-    pkgseal.update_safely()
-    return ask_gate({"op": "tpm_refresh", "tpm_origins": tpmusers.origins()}, timeout=10.0) or first
+def guardian_tpm_tell() -> dict | None:
+    """Lo que diría apt de los paquetes de los ejecutables del TPM (si la versión instalada la sirve un repositorio
+    firmado), al gate, que rehace su lista con eso (tpm_refresh). La respuesta del gate (con lo que comprobó), o None."""
+    from arx.modules import tpmusers
+    return ask_gate({"op": "tpm_refresh", "tpm_origins": tpmusers.origins()}, timeout=10.0)
+
+
+def guardian_tpm_seal(sleep=time.sleep) -> dict | None:
+    """En su hilo (arx-tpm-seal): cuando dpkg termina (como mucho TPM_BUSY_MAX_S), pkgseal sobre lo nuevo (si ya va una
+    pasada, espera a que acabe y hace la suya con lo de ahora: TPM_SEAL_WAIT_S) y los orígenes otra vez al gate, que
+    juzga con ese sello. La respuesta del gate, o None."""
+    from arx.modules import pkgseal
+    end = time.monotonic() + TPM_BUSY_MAX_S
+    while pkgseal.dpkg_busy() and time.monotonic() < end:
+        sleep(1.0)
+    pkgseal.update_safely(wait=TPM_SEAL_WAIT_S)
+    return guardian_tpm_tell()
+
+
+def guardian_tpm_refresh(sleep=time.sleep) -> dict | None:
+    """Los dos pasos seguidos: los orígenes al gate (lo que resuelve el veredicto) y, después, el sello."""
+    first = guardian_tpm_tell()
+    return guardian_tpm_seal(sleep=sleep) or first
 
 
 def tpm_sync(timeout: float = 120.0, sleep=time.sleep) -> str:
     """`arx protect tpm-sync` (al terminar cada operación de dpkg): espera a que el gate tenga en su lista del TPM los
-    ejecutables de ahora (los inodos que comprobó son los que hay y ninguna ruta espera veredicto). «ok», «none» (sin
-    TPM o sin gate que lo guarde) o «timeout»."""
+    ejecutables de ahora, juzgados ahora (tpm_check: dpkg ya escribió los ficheros y sus resúmenes): los inodos que
+    comprobó son los que hay y ninguna ruta espera veredicto. «ok», «none» (sin TPM o sin gate que lo guarde) o
+    «timeout»."""
     from arx.modules import tpmusers
     if not any(os.path.exists(d) for d in tpmusers.DEVICES):
         return "none"
     end = time.monotonic() + timeout
     while True:
-        st = ask_gate({"op": "status"}, timeout=5.0) or {}
-        tpm = st.get("tpm") or {}
+        st = ask_gate({"op": "tpm_check"}, timeout=10.0)
+        if isinstance(st, dict) and not isinstance(st.get("tpm"), dict):
+            st = ask_gate({"op": "status"}, timeout=5.0)   # un gate de antes de tpm_check
+        tpm = (st or {}).get("tpm") or {}
         if not st or not tpm.get("guarded"):
             return "none"
         checked = tpm.get("checked") or {}
