@@ -38,6 +38,12 @@ class _Launch(unittest.TestCase):
         self.addCleanup(selfprotect.forget_identity)
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
+        for sub in ("state", "conf"):
+            os.makedirs(os.path.join(self.d, sub))
+        env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(self.d, "state"),
+                                           "ARX_CONFIG_DIR": os.path.join(self.d, "conf")})
+        env.start()
+        self.addCleanup(env.stop)
         self.procs = {1: (0, 1, "/usr/lib/systemd/systemd", ["/sbin/init"])}
         self.show: dict = {}
         self.main: dict = {}

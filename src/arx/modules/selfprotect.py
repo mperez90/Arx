@@ -4417,22 +4417,27 @@ class Keeper:
         self._auth_dirty = False
         try:
             from arx import tpmseal
+            # 0.1.2 (lanzamiento): todo bajo el cerrojo del estado, también escribir y apuntar su huella. Antes la
+            # escritura iba fuera: el repaso del gate (watch_auth_file, con el cerrojo) podía leer el fichero ya escrito
+            # por un cliente y aún con la huella de antes, y daba su propia escritura por la de otro (crítico, visto
+            # reiniciando arx-gate en el lab); y dos clientes a la vez podían dejar en el disco la más vieja
             with self.state_lock if hasattr(self, "state_lock") else _nolock():
                 d = {"governs": bool(self.accts.get("accounts")), "dnsearly": bool(getattr(self, "dns_watch", False)),
                      **{k: self.auth.get(k) or {} for k in ("counters", "fails", "sk_counters")},
                      **({"sk_relearn": self.auth["sk_relearn"]} if self.auth.get("sk_relearn") else {}),
                      **({"prudent": self.auth["prudent"]} if self.auth.get("prudent") else {})}
-            nv = getattr(self, "_auth_nv", None)
-            ending = nv is not None and getattr(self, "_nv_episode", False)
-            d = tpmseal.state_seal(GATE_SEAL, d, nv=nv + 1 if ending else nv)
-            path = config.state_dir() / accounts.GATE_STATE
-            config.write_json(path, d, despite_rest=now)
+                nv = getattr(self, "_auth_nv", None)
+                ending = nv is not None and getattr(self, "_nv_episode", False)
+                d = tpmseal.state_seal(GATE_SEAL, d, nv=nv + 1 if ending else nv)
+                path = config.state_dir() / accounts.GATE_STATE
+                config.write_json(path, d, despite_rest=now)
+                self._auth_sig = hashlib.sha256(path.read_bytes()).hexdigest()
+                if ending:
+                    # tmpleak5: el episodio acaba con otra época: una copia de una marca suya ya no vale después
+                    self._auth_nv, self._nv_episode = nv + 1, False
             if ending:
-                # tmpleak5: el episodio acaba con otra época: una copia de una marca suya ya no vale después
-                self._auth_nv, self._nv_episode = nv + 1, False
                 tpmseal.state_commit(d)
             self._auth_saved()
-            self._auth_sig = hashlib.sha256(path.read_bytes()).hexdigest()
             return True
         except (OSError, TypeError, ValueError) as e:
             self._auth_dirty = self._auth_dirty or config.disk_resting()
