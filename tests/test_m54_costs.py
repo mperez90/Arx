@@ -28,7 +28,13 @@ import _settled  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -46,7 +52,7 @@ def _local_port(port=631):
 class RepeatedFindingsAreCountedNotRewritten(unittest.TestCase):
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.r._pending_seen.clear()
@@ -230,7 +236,7 @@ class RepeatedFindingsAreCountedNotRewritten(unittest.TestCase):
 class PreparedFindingsAreRemembered(unittest.TestCase):
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import guard, pkgdb, provenance, recon
         self.g, self.prov, self.pkgdb, self.recon = guard, provenance, pkgdb, recon
         tmp = tempfile.mkdtemp()
@@ -387,7 +393,7 @@ class PreparedFindingsAreRemembered(unittest.TestCase):
 class AptGenerationOncePerSweep(unittest.TestCase):
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import pkgdb, provenance, sweepcache
         self.prov, self.pkgdb, self.sc = provenance, pkgdb, sweepcache
         self.n = [0]
@@ -477,7 +483,7 @@ class FakeNft:
 class DnsWatchRulesAreIncremental(unittest.TestCase):
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import dnswatch
         self.d = dnswatch
         self.nft = FakeNft()

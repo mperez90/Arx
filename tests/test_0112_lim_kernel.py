@@ -11,8 +11,11 @@ import tempfile
 os.environ["ARX_LANG"] = "es"
 _TMP = tempfile.mkdtemp(prefix="arx-limk-")
 __import__("atexit").register(__import__("shutil").rmtree, _TMP, True)   # nada se queda en el disco
-os.environ["ARX_STATE_DIR"] = os.path.join(_TMP, "state")
-os.environ["ARX_CONFIG_DIR"] = os.path.join(_TMP, "cfg")
+from unittest import mock  # noqa: E402
+# El estado y la configuración de este módulo, solo mientras corren sus pruebas (setUpModule y tearDownModule): unittest importa todos
+# los módulos antes de correr ninguno, y lo puesto aquí al importar se quedaba para las pruebas de los demás
+_ARX_ENV = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(_TMP, "state"),
+                                        "ARX_CONFIG_DIR": os.path.join(_TMP, "cfg")})
 
 import struct  # noqa: E402
 import sys  # noqa: E402
@@ -1255,6 +1258,14 @@ class GateOps(unittest.TestCase):
             refresh.assert_called_once()
         self.assertEqual(k.shield_learned, {"/usr/bin/falco": kshield.X_BPFREAD})
         self.assertTrue(k.shield_strict)
+
+
+def setUpModule():
+    _ARX_ENV.start()
+
+
+def tearDownModule():
+    _ARX_ENV.stop()
 
 
 if __name__ == "__main__":

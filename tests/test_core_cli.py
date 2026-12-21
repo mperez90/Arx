@@ -19,7 +19,7 @@ from _core_fixture import _isolate, setUpModule, tearDownModule  # noqa: E402,F4
 class StatusJsonTests(unittest.TestCase):
     def test_status_as_json(self):
         import json
-        _isolate()
+        _isolate(self)
         from arx import cli
         with mock.patch("sys.stdout") as out:
             self.assertEqual(cli.main(["status", "--json"]), 0)
@@ -159,7 +159,7 @@ class LanguageTests(unittest.TestCase):
 
     def test_the_service_keeps_the_language_chosen_in_setup(self):
         """systemd no hereda el locale del operador: el idioma tiene que quedar escrito."""
-        _isolate()
+        _isolate(self)
         from arx import config
         from arx.modules import setup
         answers = {"Language / Idioma (en/es)": "es"}
@@ -174,7 +174,7 @@ class LanguageTests(unittest.TestCase):
 
     def test_setup_without_a_terminal_gives_up_instead_of_looping(self):
         """Con la entrada cerrada, la palabra llegaba vacía para siempre: `arx setup` no terminaba."""
-        _isolate()
+        _isolate(self)
         from arx import config
         from arx.modules import setup
         with mock.patch.object(setup, "_ask", lambda p, d=None, key=None: d or ""), \
@@ -186,7 +186,7 @@ class LanguageTests(unittest.TestCase):
 
     def test_yes_is_accepted_in_both_languages(self):
         for answer in ("y", "s"):
-            _isolate()
+            _isolate(self)
             from arx import config
             from arx.modules import setup
 
@@ -222,7 +222,7 @@ class SetupAuthenticatorKeyTests(unittest.TestCase):
 
     def test_a_lost_authenticator_gets_a_new_key_only_when_asked(self):
         """Si perdiste el móvil: `arx setup` daba la clave una sola vez y no había forma de pedir otra."""
-        _isolate()
+        _isolate(self)
         from arx import config, i18n
         i18n.set_lang("en")
         self.addCleanup(i18n.set_lang, "es")
@@ -241,7 +241,7 @@ class SetupAuthenticatorKeyTests(unittest.TestCase):
 class VaccineChannelLanguageTests(unittest.TestCase):
     def test_a_closed_channel_is_not_an_error_in_either_language(self):
         """Se decidía buscando «falta la clave» en el mensaje: en inglés salía error."""
-        _isolate()
+        _isolate(self)
         from arx import i18n
         from arx.modules import vaccines
         self.addCleanup(i18n.set_lang, "es")
@@ -257,7 +257,7 @@ class VaccineChannelLanguageTests(unittest.TestCase):
 
 class TelegramLanguageTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx import config
         from arx.modules import telegram
         self.t = telegram
@@ -392,7 +392,7 @@ class ArxConsoleTests(unittest.TestCase):
     """`arx shell`: un error o un --help nunca cierran la consola; los colores solo dentro de ella."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx import cli, shell, term
         self.shell, self.parser = shell, cli.build_parser()
         self.gram = term.grammar(self.parser)

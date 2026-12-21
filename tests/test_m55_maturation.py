@@ -22,7 +22,13 @@ from unittest import mock
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -34,7 +40,7 @@ def _isolate():
 class Fixture(unittest.TestCase):
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import baseline, guard
         self.g, self.b = guard, baseline
         self.calls = {"unit": 0, "ok": 0, "strict": 0}
