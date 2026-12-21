@@ -814,16 +814,20 @@ checks() { for t in $(systemctl list-units --all --type=timer --plain --no-legen
              u=$(systemctl show -p Unit --value "$t")
              systemctl show -p ExecStart --value "$u" | grep -q shutdown-check && \
                echo "$t conflicts=[$(systemctl show -p Conflicts --value "$t")]"; done | tr '\n' ' '; }
+anchors() { python3 -I -c 'import sys; sys.path.insert(0, "/usr/lib/arx/arx.pyz")
+from arx.modules import bpflsm
+a = bpflsm.open_anchors() or []
+print("anclas=%d/%d" % (sum(x["kind"] == 1 for x in a), sum(x["kind"] == 2 for x in a)))' 2>/dev/null || echo anclas=?; }
 echo "antes $(said)" > $out
 systemctl start --no-block poweroff.target
 sleep 10
 echo "parando $(systemctl is-active arx) $(test -e /run/arx/stopped-for-shutdown.json && echo marca || echo sin-marca) $(checks)" >> $out
 systemctl cancel
 sleep 120
-echo "vuelta $(systemctl is-active arx) $(systemctl is-system-running) $(said) $(checks)" >> $out
+echo "vuelta $(systemctl is-active arx) $(systemctl is-system-running) $(said) $(anchors) $(checks)" >> $out
 sync
 sleep 540
-echo "despues $(systemctl is-active arx) $(systemctl is-system-running) $(said) $(test -e /run/arx/stopped-for-shutdown.json && echo marca || echo sin-marca) $(checks)" >> $out
+echo "despues $(systemctl is-active arx) $(systemctl is-system-running) $(said) $(test -e /run/arx/stopped-for-shutdown.json && echo marca || echo sin-marca) $(anchors) $(checks)" >> $out
 sync
 SH
 vsh "chmod 755 /var/lib/arxlab-d4.sh; rm -f /var/lib/arxlab-d4.txt; \
@@ -846,6 +850,9 @@ once12() { local a b; a=$(d4_line antes | awk '{print $2}'); set -- $(d4_line de
 check "E12: el apagado que no ocurrió, dicho en crítico una vez; la comprobación ya corrió y nada más" once12
 crit12() { vsh "grep 'did not happen\|no ocurrió' /var/lib/arx/incidents.jsonl | tail -1 | grep -q '\"sev\": *\"crit\"'"; }
 check "E12: y el aviso es crítico" crit12
+# la parada, anclada por el gate en el conjunto fijado (de la parada y ya vista): lo que el guardián compara con el registro
+anchor12() { d4_line despues | grep -q 'anclas=1/1'; }
+check "E12: la parada, anclada en el núcleo y marcada como vista al decirlo" anchor12
 vsh "systemctl disable --now arxlab-slowstop.service >/dev/null 2>&1; rm -f /etc/systemd/system/arxlab-slowstop.service \
   /var/lib/arxlab-d4.sh /var/lib/arxlab-d4.txt; systemctl daemon-reload"
 
