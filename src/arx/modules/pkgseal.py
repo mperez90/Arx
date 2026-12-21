@@ -1343,9 +1343,13 @@ def conffiles_ok(pkg: str) -> bool | None:
 
 def origin(pkg: str) -> str | None:
     """«signed» (verificado contra la firma), «local» (ningún índice firmado sirve esa versión), «mismatch» o None
-    (sin verificar todavía, o con un sello que no es el del registro)."""
+    (sin verificar todavía, o con un sello que no es el del registro). Habla de la versión que juzgó: con otra instalada
+    (una actualización de hace segundos), None hasta la pasada siguiente."""
     rec, valid = _judged(pkg)
     if not rec or not valid:
+        return None
+    st = _status_for(pkg)
+    if st is not None and st.get("version") != rec.get("ver"):
         return None
     if (rec.get("bad") or {}).get("kind") in ("mismatch", "unverified"):
         return "mismatch" if rec["bad"]["kind"] == "mismatch" else None

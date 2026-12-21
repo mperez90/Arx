@@ -527,7 +527,45 @@ class TheTpmListFollowsAnUpdate(unittest.TestCase):
                 mock.patch.object(tpmusers, "origins", lambda: {"systemd": True}), \
                 mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: order.append(req["op"]) or {"ok": True}):
             selfprotect.guardian_tpm_refresh()
-        self.assertEqual(order, ["pkgseal", "tpm_refresh"])
+        self.assertEqual(order, ["tpm_refresh", "pkgseal", "tpm_refresh"], "lo de apt primero; el sello, después")
+
+    def test_the_gate_has_it_before_the_pkgseal_pass(self):
+        """Una pasada de pkgseal en un primer día puede durar minutos: lo que dice apt llega antes al gate."""
+        import threading
+        from arx.modules import pkgseal
+        w, k = self.world(), self.keeper()
+        k._sync_tpm({})
+        w.ino = 200
+        told = lambda path: True if provenance._told["pkgs"].get("systemd") and w.ino == 200 else None  # noqa: E731
+        listed = []
+
+        def gate(req, **kw):
+            with mock.patch.object(selfprotect, "is_service", lambda pid: True):
+                return k._dispatch(req["op"], req, 9)
+        with mock.patch.object(pkgseal, "_run_lock", threading.Lock()), \
+                mock.patch.object(pkgseal, "update_safely", lambda: listed.append((200, 7) in k.sg.tpm_exes)), \
+                mock.patch.object(tpmusers, "origins", lambda: {"systemd": True}), \
+                mock.patch.object(tpmusers, "verdict", told), \
+                mock.patch.object(selfprotect, "ask_gate", gate), \
+                mock.patch.dict(provenance._told, {"at": None, "pkgs": {}, "marks": {}}):
+            selfprotect.guardian_tpm_refresh()
+        self.assertEqual(listed, [True])
+
+    def test_a_path_whose_inode_just_changed_waits_too(self):
+        """Lo que no pasaba (una versión que ningún índice firmado sirve) y se actualiza: la versión nueva, sin veredicto
+        todavía, también espera (tpm-sync no termina antes de que el gate la juzgue)."""
+        w, k = self.world(), self.keeper()
+        w.verdicts = {100: False}
+        k._tpm_recompute()
+        self.assertEqual(k._tpm_checked["waiting"], [])
+        w.ino = 200
+        k._tpm_recompute()
+        self.assertEqual(k._tpm_checked["waiting"], [self.EXE])
+        k._tpm_recompute()
+        self.assertEqual(k._tpm_checked["waiting"], [self.EXE], "sigue esperando mientras no tenga veredicto")
+        w.verdicts[200] = True
+        k._tpm_recompute()
+        self.assertEqual((k._tpm_checked["waiting"], dict(k.sg.tpm_exes)), ([], {(200, 7): "systemd-executor"}))
 
     def test_tpm_sync_waits_for_the_gate(self):
         w = self.world()
@@ -649,6 +687,13 @@ class TheGateJudgesWithWhatTheGuardianSealed(_Gate):
         self.assertEqual(pkgseal.bound(), "tampered")
         pkgseal.vouch("no es una huella")
         self.assertIsNone(pkgseal._vouched["sha256"])
+
+    def test_the_seal_speaks_of_the_version_it_judged(self):
+        self.guardian_writes(17)
+        with mock.patch.object(pkgseal, "_status_for", lambda pkg: {"name": "systemd", "version": "255.4-1ubuntu8.17"}):
+            self.assertEqual(pkgseal.origin("systemd"), "signed")
+        with mock.patch.object(pkgseal, "_status_for", lambda pkg: {"name": "systemd", "version": "255.4-1ubuntu8.19"}):
+            self.assertIsNone(pkgseal.origin("systemd"), "la versión instalada aún no la juzgó")
 
     def test_the_bytes_judged_are_the_bytes_vouched(self):
         self.guardian_writes(19)
