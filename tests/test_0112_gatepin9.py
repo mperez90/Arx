@@ -12,7 +12,6 @@ os.environ["ARX_LANG"] = "es"
 
 import contextlib  # noqa: E402
 import io  # noqa: E402
-import struct  # noqa: E402
 import sys  # noqa: E402
 import types  # noqa: E402
 import unittest  # noqa: E402
@@ -317,7 +316,7 @@ class TheMergedSetKnowsItsSchema(unittest.TestCase):
     que no es de esta versión no es ajeno si es un enlace de LSM en su gancho); los opcionales que el núcleo no admite
     no cuentan; el relevo también sujeta el directorio y los enlaces."""
 
-    def hold(self, schema, pins, tags_missing=(), maps=None):
+    def hold(self, schema, pins, tags_missing=(), maps=None, older=None):
         sys.path.insert(0, os.path.dirname(__file__))
         from test_0112_setlinks import CUR, HOOK_IDS, SET_MAPS, _linfo, _pinfo
         g = bpflsm.SecretGuard("/sys/fs/bpf/arx-sec-77", {"who": 3, "files": 4},
@@ -340,7 +339,9 @@ class TheMergedSetKnowsItsSchema(unittest.TestCase):
             if got is None:
                 raise bpflsm.BpfError(0, "not a link")
             return 500 + lfd, _linfo(got[1]), _pinfo(got[0], got[1])
-        tags = {p[1]: {CUR: ("ok", SET_MAPS, HOOK_IDS[p[0]])} for p in bpflsm.SEC_PROGRAMS if p[1] not in tags_missing}
+        tags = {p[1]: {CUR: ("ok", SET_MAPS, HOOK_IDS[p[0]]),
+                       **({(older or {})[p[1]]: ("old", SET_MAPS, HOOK_IDS[p[0]])} if p[1] in (older or {}) else {})}
+                for p in bpflsm.SEC_PROGRAMS if p[1] not in tags_missing}
         with mock.patch.object(bpflsm, "obj_get", obj_get), mock.patch.object(bpflsm, "link_program", link_program), \
                 mock.patch.object(bpflsm.SecretGuard, "expected_tags", lambda self, off: tags), \
                 mock.patch.object(bpflsm, "prog_map_ids",
@@ -348,13 +349,19 @@ class TheMergedSetKnowsItsSchema(unittest.TestCase):
                 mock.patch.object(bpflsm.os, "close", lambda fd: None):
             return g.hold_links(HOOK_IDS), HOOK_IDS
 
-    def test_an_earlier_schema_is_old_not_foreign(self):
-        from test_0112_setlinks import HOOK_IDS  # noqa: F401 (para el path)
-        unheld, hooks = self.hold(1, {"l_open": (b"EARLIER1", HOOK_IDS_["open"]), "l_kill": "missing"})
+    def test_an_earlier_schema_with_an_earlier_program_is_old(self):
+        unheld, _h = self.hold(1, {"l_open": (b"EARLIER1", HOOK_IDS_["open"]), "l_kill": "missing"},
+                               older={"l_open": b"EARLIER1"})
         self.assertEqual(unheld, {"l_open": "old", "l_kill": "old"})
 
+    def test_an_earlier_schema_with_a_program_of_nobody_is_foreign(self):
+        """Un programa propio en su gancho que usa solo los mapas del conjunto, en un conjunto de esquema anterior."""
+        unheld, _h = self.hold(1, {"l_open": (b"NOBODYS1", HOOK_IDS_["open"])})
+        self.assertEqual(unheld, {"l_open": "foreign"})
+
     def test_an_earlier_schema_with_maps_of_another_set_is_foreign(self):
-        unheld, _h = self.hold(1, {"l_open": (b"EARLIER1", HOOK_IDS_["open"])}, maps={"l_open": (11, 12, 99)})
+        unheld, _h = self.hold(1, {"l_open": (b"EARLIER1", HOOK_IDS_["open"])}, maps={"l_open": (11, 12, 99)},
+                               older={"l_open": b"EARLIER1"})
         self.assertEqual(unheld, {"l_open": "foreign"})
         unheld, _h = self.hold(1, {}, maps={"l_unlink": (11, 99)})
         self.assertEqual(unheld, {"l_unlink": "foreign"}, "con el tag de esta versión, los mapas también cuentan")
@@ -393,23 +400,37 @@ class TheMergedSetKnowsItsSchema(unittest.TestCase):
 
 
 class EarlierProgramsAreKnown(unittest.TestCase):
-    OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
-           "map_id": 9, "i_generation": 10, "tgid": 11}
-    M = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8}
+    def test_each_one_is_byte_for_byte_its_version(self):
+        import hashlib
+        from arx.modules import bpflsm_hist as h
+        for name, digest in h.DIGESTS.items():
+            code = getattr(h, name)(h.DIGEST_OFF, h.DIGEST_MAPS)
+            self.assertEqual(hashlib.sha1(code).hexdigest()[:8], digest, name)
 
-    def files_lookups(self, code):
-        n = len(code) // 8
-        return sum(1 for i in range(n) if code[8 * i] == 0x18 and code[8 * i + 1] >> 4 == 1 and
-                   struct.unpack_from("<i", code, 8 * i + 4)[0] == self.M["files"])
+    def test_the_links_know_them(self):
+        from arx.modules import bpflsm_hist as h
+        for link in ("l_open", "l_ioctl", "l_lock", "l_rename", "l_unlink", "l_umount", "l_map"):
+            self.assertTrue(bpflsm.old_builds(link), link)
+        self.assertIn(h._v_open_ce9c4381, bpflsm.old_builds("l_open"), "el open del esquema 1, con relevo")
+        self.assertIn(h._v_open_c5c46f5e, bpflsm.old_builds("l_open"), "y el de release")
+        for _hook, link, build, _n in bpflsm.SEC_PROGRAMS:
+            off, m = h.DIGEST_OFF, h.DIGEST_MAPS
+            self.assertNotIn(build(off, m), [b(off, m) for b in bpflsm.old_builds(link)], "el de ahora no es anterior")
 
-    def test_the_schema_1_open_is_an_earlier_program(self):
-        for link in ("l_open", "l_ioctl", "l_lock"):
-            self.assertIn(bpflsm.sec_open_program_v1, bpflsm.SEC_OLD_BUILDS[link])
-        self.assertIn(bpflsm.sec_pin_program, bpflsm.SEC_OLD_BUILDS["l_rename"])
-        v1 = bpflsm.sec_open_program_v1(self.OFF, self.M)
-        self.assertEqual(self.files_lookups(v1), 1, "esquema 1: una búsqueda, sin generación")
-        self.assertEqual(self.files_lookups(bpflsm.sec_open_program(self.OFF, self.M)), 2)
-        self.assertNotEqual(v1, bpflsm._sec_open_v1_gate(self.OFF, self.M), "con el relevo y sin él")
+
+class TheUpgradeSaysWhatWasForeign(unittest.TestCase):
+    def test_an_earlier_schema_with_something_foreign_is_said_and_upgraded(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lock, k.events, k.totp_wait, k.sec_state, k.totp_inode = __import__("threading").Lock(), [], False, "kernel", None
+        k._me = lambda: (1, 2)
+        k._registered = lambda: True
+        k.sec = mock.Mock(path="/sys/fs/bpf/arx-sec-77", unheld={"l_open": "foreign", "l_kill": "old"}, schema=1)
+        with mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: None):
+            k._sync_secrets()
+        k.sec.upgrade_programs.assert_called_once()
+        ev = [e for e in k.events if e["action"] == "self_set_pin_replaced"]
+        self.assertEqual([e["pins"] for e in ev], [["l_open"]])
+        self.assertEqual(selfprotect.findings(ev)[0]["sev"], "crit")
 
 
 class TheGateStateKeepsTheOrigins(unittest.TestCase):

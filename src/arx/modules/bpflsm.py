@@ -1445,36 +1445,13 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 # file_ioctl(file, cmd, arg) y file_lock(file, cmd): el primer argumento es el mismo que el de file_open
                 ("ioctl", "l_ioctl", sec_open_program, b"arx_sec_ioctl"),
                 ("lock", "l_lock", sec_open_program, b"arx_sec_lock"))
-def sec_open_program_v1(off: dict, m: dict, roles: tuple = (ROLE_GATE, ROLE_RELAY)) -> bytes:
-    """El de file_open (y file_ioctl, file_lock) del esquema 1: una sola búsqueda en `files`, sin generación. Con el
-    relevo (gatepin) o sin él (la versión de release: solo el gate)."""
-    return assemble([
-        mov_reg(6, 1),
-        ldx_dw(1, 6, 0),                       # file
-        ldx_dw(2, 1, off["f_inode"]),
-        ldx_dw(8, 2, off["i_ino"]),
-        stx_dw(10, 8, -40),
-        ldx_dw(3, 2, off["i_sb"]),
-        ldx_w(9, 3, off["s_dev"]),
-        stx_w(10, 9, -32),
-        st_w(10, -28, 0),
-        ld_map_fd(1, m["files"]),
-        mov_reg(2, 10), add_imm(2, -40),
-        call(HELPER_MAP_LOOKUP),
-        ("jeq_imm", 0, 0, "allow"),
-        *_sec_who(off, m["who"], roles, "allow"),
-        mov_imm(7, SECRET_MARK),
-        *_sec_tail(m["tries"]),
-    ])
+def old_builds(link: str) -> tuple:
+    """Los constructores de los programas de versiones anteriores de Arx para ese enlace (bpflsm_hist): un conjunto que
+    los lleve se reconoce como de Arx y recibe los de esta versión (mend)."""
+    from arx.modules import bpflsm_hist
+    return tuple(bpflsm_hist.OLD_BUILDS.get(link, ()))
 
 
-def _sec_open_v1_gate(off: dict, m: dict) -> bytes:
-    return sec_open_program_v1(off, m, (ROLE_GATE,))
-
-
-# programas de versiones anteriores de Arx (sus constructores): un conjunto que los lleve recibe los de esta (mend)
-SEC_OLD_BUILDS = {"l_rename": (sec_pin_program,), "l_open": (sec_open_program_v1, _sec_open_v1_gate),
-                  "l_ioctl": (sec_open_program_v1,), "l_lock": (sec_open_program_v1,)}
 MEND_SUFFIX = "-new"        # el nombre temporal al reponer un enlace fijado (bpffs niega los nombres con punto)
 BPF_LINK_TYPE_TRACING = 2
 
@@ -2112,14 +2089,14 @@ class SecretGuard:
 
     def expected_tags(self, off: dict) -> dict:
         """{enlace: {tag: («ok» u «old», ids de sus mapas en orden, attach_btf_id)}}: los programas de Arx de esta
-        versión para cada gancho (y los de versiones anteriores, SEC_OLD_BUILDS), cargados con los mapas de este conjunto
+        versión para cada gancho (y los de versiones anteriores, old_builds), cargados con los mapas de este conjunto
         para leer su tag, qué mapas usan, en el orden en que los nombran (el del núcleo: la primera aparición), y el
-        gancho que dice el núcleo (0 si no lo da). No se enganchan."""
+        gancho que dice el núcleo (0 si no lo da). No se enganchan. Los de versiones anteriores, de bpflsm_hist."""
         out: dict[str, dict[bytes, str]] = {}
         for hook, link, build, kname in SEC_PROGRAMS:
             if off.get(hook) is None:
                 continue
-            for bld, kind in [(build, "ok")] + [(b, "old") for b in SEC_OLD_BUILDS.get(link, ())]:
+            for bld, kind in [(build, "ok")] + [(b, "old") for b in old_builds(link)]:
                 try:
                     pfd, _log = prog_load(bld(off, self.fds), off[hook], kname)
                 except BpfError:
@@ -2141,15 +2118,14 @@ class SecretGuard:
         mapas de la misma forma, uno en el sitio del otro, no valen). {enlace: por qué no} de los que no: «missing» (no está),
         «foreign» (lo fijado no es eso) u «old» (de una versión anterior: se sujeta igual y recibe el de esta, mend).
         Sin `off` (sin BTF) no se puede comprobar: no se sujeta nada. Un gancho opcional que este núcleo no admite no
-        cuenta (el conjunto va sin él, como al crearlo). En un conjunto de esquema anterior los programas son los de la
-        versión que lo creó: un enlace de LSM en su gancho que usa solo mapas de este conjunto es «old» aunque su tag no
-        sea uno de los conocidos, y un opcional que falte también (upgrade_programs los sustituye todos)."""
+        cuenta (el conjunto va sin él, como al crearlo). En un conjunto de esquema anterior, un opcional que falte es de
+        la versión que lo creó («old»; upgrade_programs los pone todos); un programa que no es de esta versión ni de una
+        anterior (bpflsm_hist), ajeno."""
         out: dict[str, str] = {}
         if not self.path or off is None:
             return out
         tags = self.expected_tags(off)
         old_schema = getattr(self, "schema", SET_SCHEMA) < SET_SCHEMA
-        own_maps = frozenset(int(v) for k, v in (self.ids or {}).items() if k in SEC_MAPS)
         for hook, link, _build, _kname in SEC_PROGRAMS:
             if link in self.fds or (hook in SEC_OPTIONAL_HOOKS and link not in tags):
                 continue
@@ -2163,12 +2139,9 @@ class SecretGuard:
                 pfd, linfo, pinfo = link_program(lfd)
                 want = tags.get(link, {}).get(prog_tag(pinfo))
                 ref = (want or next(iter(tags.get(link, {}).values()), None) or (None, None, None))[2]
-                if link_hook_ok(linfo, pinfo, off.get(hook) or 0, ref):
-                    maps = tuple(prog_map_ids(pfd))
-                    if want is not None and maps == want[1]:
-                        kind = want[0]
-                    elif want is None and old_schema and maps and set(maps) <= own_maps:
-                        kind = "old"      # de la versión que creó el conjunto: con sus mapas
+                if want is not None and link_hook_ok(linfo, pinfo, off.get(hook) or 0, ref) and \
+                        tuple(prog_map_ids(pfd)) == want[1]:
+                    kind = want[0]
             except OSError:
                 pass
             if kind is not None:

@@ -190,8 +190,10 @@ class TheSetRenameProgram(unittest.TestCase):
         rename = [p for p in bpflsm.SEC_PROGRAMS if p[0] == "rename"][0]
         self.assertIs(rename[2], bpflsm.sec_rename_program)
         self.assertLessEqual(len(rename[3]), 15, "BPF_OBJ_NAME_LEN")
-        self.assertIn(bpflsm.sec_pin_program, bpflsm.SEC_OLD_BUILDS["l_rename"])
-        self.assertNotIn(rename[2], bpflsm.SEC_OLD_BUILDS["l_rename"])
+        off = {**HOOK_IDS, **FULL_OFF}
+        m = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8}
+        self.assertIn(bpflsm.sec_pin_program(off, m), [b(off, m) for b in bpflsm.old_builds("l_rename")])
+        self.assertNotIn(rename[2](off, m), [b(off, m) for b in bpflsm.old_builds("l_rename")])
         self.assertNotIn(".", bpflsm.MEND_SUFFIX, "bpffs niega los nombres con punto")
 
 
@@ -252,7 +254,7 @@ class TheAdoptingGateHoldsTheLinks(unittest.TestCase):
             return 500 + lfd, _linfo(lbtf), _pinfo(tag, pbtf, name=b"arx_sec_" + hook.encode())
         tags = {p[1]: {CUR: ("ok", SET_MAPS, ref_btf.get(p[0], HOOK_IDS[p[0]])),
                        **({OLD: ("old", SET_MAPS, ref_btf.get(p[0], HOOK_IDS[p[0]]))}
-                          if p[1] in bpflsm.SEC_OLD_BUILDS else {})}
+                          if bpflsm.old_builds(p[1]) else {})}
                 for p in bpflsm.SEC_PROGRAMS}
         with mock.patch.object(bpflsm, "obj_get", obj_get), mock.patch.object(bpflsm, "link_program", link_program), \
                 mock.patch.object(bpflsm.SecretGuard, "expected_tags", lambda self, off: tags), \
@@ -450,10 +452,11 @@ class TheExpectedTagsComeFromTheKernel(unittest.TestCase):
                 mock.patch.object(bpflsm.os, "close", lambda fd: None):
             tags = g.expected_tags(off)
         self.assertEqual(set(tags), {p[1] for p in bpflsm.SEC_PROGRAMS})
-        self.assertEqual(sorted(v[0] for v in tags["l_rename"].values()), ["ok", "old"])
+        self.assertEqual(sorted(v[0] for v in tags["l_rename"].values()),
+                         ["ok"] + ["old"] * len(bpflsm.old_builds("l_rename")))
         for link in tags:
             self.assertEqual(sorted(v[0] for v in tags[link].values()),
-                             ["ok"] + ["old"] * len(bpflsm.SEC_OLD_BUILDS.get(link, ())), link)
+                             ["ok"] + ["old"] * len(bpflsm.old_builds(link)), link)
         old_fd = [fd for fd, ins in loaded.items() if ins == bpflsm.sec_pin_program(off, g.fds)]
         self.assertTrue(old_fd and bytes([old_fd[-1] % 256]) * 8 in tags["l_rename"])
         self.assertEqual(tags["l_rename"][bytes([old_fd[-1] % 256]) * 8][1], (21, 22, old_fd[-1]),
