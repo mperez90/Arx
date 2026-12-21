@@ -324,6 +324,14 @@ class NotSilent(unittest.TestCase):
     """Un programa del escudo que no carga se dice en `arx doctor` (y ya en `arx protect modules status`, en el hallazgo
     kernel_shield_degraded cada 5 min y en el latido del testigo), con el motivo que dio el núcleo."""
 
+    def setUp(self):
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, d, True)
+        env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": d, "ARX_CONFIG_DIR": d})   # su propio estado y configuración
+        env.start()
+        self.addCleanup(env.stop)
+
     def doc(self, st):
         from arx import i18n
         i18n.set_lang("en")
