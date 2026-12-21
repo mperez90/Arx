@@ -2236,14 +2236,25 @@ def _stop_on_signals(g: Gate) -> None:
     g.wake_fd = r
 
     def stop(signum, _frame) -> None:
+        # R7a: solo se apunta. g.stop.set() toma el cerrojo del Event (no reentrante): si la señal llegaba con el hilo
+        # principal dentro de g.stop, el manejador se quedaba esperándolo, y la parada con él. El bucle (despierto por
+        # el wakeup_fd) y el vigía (cada segundo) lo convierten en g.stop fuera de aquí: _take_stop_signal
+        if getattr(g.stop, "at", 0) is None:
+            g.stop.at = time.monotonic()   # el plazo de la parada cuenta desde la señal
         g.stop_signal = signum   # parar lo pidió systemd (o tú): salir no es un fallo (ver _watch_stop)
-        g.stop.set()
 
     for sig in (signal.SIGTERM, signal.SIGINT):
         try:
             signal.signal(sig, stop)
         except (OSError, ValueError):
             pass
+
+
+def _take_stop_signal(g) -> bool:
+    """La señal de parar que apuntó el manejador, hecha g.stop aquí, fuera de él (R7a). True si hay que parar."""
+    if getattr(g, "stop_signal", None) is not None and not g.stop.is_set():
+        g.stop.set()
+    return g.stop.is_set()
 
 
 def _cfg_sig() -> tuple:
@@ -2655,6 +2666,8 @@ def run_service(cfg: dict | None = None) -> int:
             STOP_TOTAL_S (_watch_stop)."""
             from arx.modules import fanfd
             while not g.stop.wait(1.0):
+                if _take_stop_signal(g):   # R7a: una señal con el bucle ocupado también para, desde aquí
+                    break
                 since = g.pending_since
                 if since and time.monotonic() - since > STALL_S:
                     print(tr("⚠ gate: a decision got stuck; releasing every pending exec and restarting"), flush=True)
@@ -2692,7 +2705,7 @@ def run_service(cfg: dict | None = None) -> int:
         last_mark = last_ping = last_files = last_self = time.monotonic()
         cfg_sig = _cfg_sig()
         sec = selfprofile.section   # rc12: `arx profile --gate` mide cada tramo (nada fuera de un perfilado)
-        while not g.stop.is_set():
+        while not _take_stop_signal(g):
             with sec("gate.loop_once"):
                 g.loop_once()
             with sec("gate.bpf_poll"):

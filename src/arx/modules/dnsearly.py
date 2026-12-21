@@ -723,6 +723,7 @@ def run_service(cfg: dict | None = None) -> int:
         while True:
             with stepping:
                 w.step()
+            policy.poll()   # R7b: un SIGTERM apuntado sin el hilo que decide (o el hilo, vivo otra vez)
             if pending and time.monotonic() - last_pending >= PENDING_EVERY_S:
                 last_pending = time.monotonic()
                 if not _shutdown_pending():

@@ -27,6 +27,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import signal
 import socket
 import struct
@@ -1068,21 +1069,27 @@ def _cgfiles_key(root: str) -> tuple | None:
     return tuple(key)
 
 
-def arx_cgfiles(root: str = CGROUP, now: float | None = None) -> dict[int, int]:
+_cgfiles_mode: list = [None]   # en el gate: protect.slice_writer de la configuración que tiene por buena (sync)
+
+
+def arx_cgfiles(root: str = CGROUP, now: float | None = None, writer_mode: str | None = None) -> dict[int, int]:
     """{inodo: rol} de los ficheros de control (kill, freeze, procs, threads) de los cgroups de Arx (también los de
     dentro) y de kill/freeze de system.slice, que los contiene a todos. rc12: el gate lo pide cada 2 s con la
     autoprotección puesta; los mismos cgroups (sin nada dentro) no se recorren otra vez antes de CGFILES_EVERY_S."""
     now = time.monotonic() if now is None else now
+    writer_mode = _cgfiles_mode[0] if writer_mode is None else writer_mode
     key = _cgfiles_key(root)
+    if key is not None:
+        key = (key, bool(vitals.slice_writer(mode=writer_mode)))   # kubelet que llega o se va: se vuelve a recorrer
     c = _cgfiles_cache
     if key is not None and key == c["key"] and c["value"] is not None and 0 <= now - c["at"] < CGFILES_EVERY_S:
         return dict(c["value"])
-    value = _arx_cgfiles(root)
+    value = _arx_cgfiles(root, writer_mode)
     c.update(key=key, at=now, value=dict(value))
     return value
 
 
-def _arx_cgfiles(root: str) -> dict[int, int]:
+def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
     from arx.modules import bpflsm
     out: dict[int, int] = {}
     for unit, role in PROTECTED_UNITS:
@@ -1103,6 +1110,24 @@ def _arx_cgfiles(root: str) -> dict[int, int]:
             out.setdefault(os.stat(os.path.join(root, name)).st_ino, bpflsm.ROLE_GUARD)
         except OSError:
             continue
+    # revisión R6c: los topes de system.slice (y de los cgroups de encima, mientras sean del sistema de ficheros de
+    # cgroups) también limitan al guardián: con el rol que pid 1 puede tocar, como los suyos (systemd los vuelve a
+    # aplicar); nadie más
+    # con kubelet (driver cgroupfs) escribiendo la reserva del sistema en system.slice, memory.max y pids.max no: lo que
+    # kubelet escribe es legítimo y estable, y el núcleo se lo negaría (vitals.slice_writer; se avisa sin reponer y lo
+    # dice arx doctor). memory.high y memory.swap.max, siempre
+    skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer(mode=writer_mode) else set()
+    d = root.rstrip("/")
+    while d and os.path.exists(os.path.join(d, "cgroup.controllers")):
+        for name in (n for n in bpflsm.CG_ATTR_FILES if n not in skip):
+            try:
+                out.setdefault(os.stat(os.path.join(d, name)).st_ino, bpflsm.ROLE_GATE)
+            except OSError:
+                continue
+        up = os.path.dirname(d)
+        if up == d:
+            break
+        d = up
     return out
 
 
@@ -2759,6 +2784,7 @@ class Keeper:
             with section("keeper.procs"):
                 self.sg.protect(procs)
             with section("keeper.cgfiles"):
+                _cgfiles_mode[0] = self._slice_writer_mode()   # protect.slice_writer, de la configuración buena
                 self.sg.protect_files(arx_cgfiles())
                 self._sync_arx_files()
                 if getattr(self.sg, "tpm_guarded", False):
@@ -2801,6 +2827,11 @@ class Keeper:
             pass
         if hasattr(self.sg, "protect_arx_files"):
             self.sg.protect_arx_files(files)
+
+    def _slice_writer_mode(self) -> str:
+        """`protect.slice_writer`, de la configuración que el gate tiene por buena (aflojarlo pide cuenta)."""
+        good = self.files.get("config") if isinstance(getattr(self, "files", None), dict) else None
+        return vitals.slice_mode(good or self.cfg)
 
     def _tpm_strict(self) -> bool:
         """`protect.tpm_strict`, de la configuración que el gate tiene por buena (endurecer; aflojarlo pide cuenta)."""
@@ -6026,11 +6057,14 @@ class StopPolicy:
         self.why_refused: str | None = None
         self.undecided = False   # el último decide() no pudo leer los trabajos de systemd
         self.left: str | None = None
-        self._term = threading.Event()
         self._thread: threading.Thread | None = None
         self._leaving = threading.Lock()
         self._pid = os.getpid()
         self._closed = False
+        self._installed = False   # su manejador de SIGTERM, puesto (install)
+        self._pending = False     # un SIGTERM apuntado por el manejador, por decidir (el hilo o `poll`)
+        self._take = threading.Lock()          # tomar lo apuntado: una sola vez, lo decida quien lo decida (R2)
+        self._wake: tuple[int, int] | None = None   # la tubería que despierta al hilo que decide (install)
 
     def decide(self) -> str | None:
         """Por qué puede irse («shutdown», «package», «unlocked», «off»), o None."""
@@ -6117,15 +6151,78 @@ class StopPolicy:
         return out
 
     def on_term(self, signum, frame) -> None:
-        """El manejador de SIGTERM (en el hilo principal): solo avisa al hilo que decide. Sin ese hilo, decide aquí."""
+        """El manejador de SIGTERM (en el hilo principal): solo apunta la señal y despierta al hilo que decide con un
+        byte por su tubería (os.write: sin cerrojos; revisión R2, antes Event.set, que toma el suyo). Decidir lee la
+        configuración, pregunta al gate y a systemd y escribe: nada de eso va dentro de un manejador. Sin ese hilo (no
+        pudo arrancar, o murió) lo decide `poll`, desde el barrido o el vigía de la memoria, que también lo vuelve a
+        arrancar (R7b). Sin instalar (nadie la llama como manejador: las pruebas), se decide aquí mismo."""
         if os.getpid() != self._pid:   # un hijo de un fork (una comprobación de un instante): no es quien decide
             os._exit(128 + signal.SIGTERM)
             return
         self._term_at = time.monotonic()   # el plazo de systemd cuenta desde esta señal
-        if self._thread is not None and self._thread.is_alive():
-            self._term.set()
+        if not self._installed:
+            self.handle(watch=False)
             return
-        self.handle(watch=False)
+        self._pending = True
+        self._poke()
+
+    def _poke(self) -> None:
+        """Un byte por la tubería: el hilo que decide se despierta (sin cerrojos; vale dentro de un manejador)."""
+        w = self._wake
+        if w is not None:
+            try:
+                os.write(w[1], b"\0")
+            except OSError:
+                pass   # llena (ya hay uno esperando) o cerrada: el hilo mira lo apuntado igual, cada segundo
+
+    def _take_pending(self) -> bool:
+        """Lo apuntado, tomado una vez: si el barrido y el vigía de la memoria (o el hilo) llegan a la vez, una
+        negativa no se cuenta dos veces."""
+        with self._take:
+            got, self._pending = self._pending, False
+        return got
+
+    def _woken(self, timeout: float) -> bool:
+        """Espera `timeout` o hasta que llegue algo: un SIGTERM nuevo o el cierre (un byte en la tubería, lo apuntado).
+        True si llegó; no lo consume (lo recoge el bucle del hilo)."""
+        if self._pending or self._closed:
+            return True
+        w = self._wake
+        ready = False
+        if w is None:
+            time.sleep(timeout)
+        else:
+            try:
+                ready = bool(select.select([w[0]], [], [], timeout)[0])
+            except (OSError, ValueError):
+                time.sleep(timeout)
+        return ready or self._pending or self._closed
+
+    def _drain(self) -> None:
+        w = self._wake
+        if w is None:
+            return
+        try:
+            while os.read(w[0], 64):
+                pass
+        except OSError:
+            pass
+
+    def poll(self) -> None:
+        """Fuera del manejador (el barrido, el vigía de la memoria): el hilo que decide, vivo otra vez si murió; y un
+        SIGTERM apuntado, decidido: por el hilo (despertado por la tubería) o, si no hay hilo, aquí."""
+        if not self._installed or self._closed or os.getpid() != self._pid:
+            return
+        t = self._thread
+        if t is None or not t.is_alive():
+            self._start()
+            t = self._thread
+        if not self._pending:
+            return
+        if t is not None and t.is_alive():
+            self._poke()
+        elif self._take_pending():
+            self.handle(watch=False)
 
     def handle(self, watch: bool = True) -> bool:
         """Un SIGTERM: True si se va (y entonces no vuelve). Con `watch`, si lo niega y systemd se queda esperando,
@@ -6161,7 +6258,7 @@ class StopPolicy:
         no deja nada que esperar. Un SIGTERM nuevo corta la espera (se atiende aparte)."""
         unit = self.unit or own_unit()
         end = time.monotonic() + STOP_RECHECK_MAX_S
-        while time.monotonic() < end and not self._term.wait(STOP_RECHECK_S):
+        while time.monotonic() < end and not self._woken(STOP_RECHECK_S):
             why = self.decide()
             if why:
                 self.leave(why)
@@ -6174,7 +6271,7 @@ class StopPolicy:
                 recorded = True
             if unit is None or not stop_pending(jobs, unit):
                 return False
-        if not recorded and not self._term.is_set():
+        if not recorded and not self._pending:
             self._refused_note()
         return False
 
@@ -6199,10 +6296,12 @@ class StopPolicy:
 
     def _loop(self) -> None:
         while not self._closed:
-            self._term.wait()
-            self._term.clear()
+            self._woken(1.0)       # la tubería lo despierta en el acto; sin ella, mira lo apuntado cada segundo
+            self._drain()
             if self._closed:
                 return
+            if not self._take_pending():
+                continue
             try:
                 self.handle()
             except Exception as _err:  # noqa: BLE001 - un fallo al decidir no se lleva el hilo: se sigue mirando
@@ -6211,20 +6310,51 @@ class StopPolicy:
                     self._watch(recorded=False)
 
     def close(self) -> None:
-        """Sin hilo que decida (las pruebas): la señal se decide en el manejador."""
+        """Sin hilo que decida (las pruebas)."""
         self._closed = True
-        self._term.set()
+        with contextlib.suppress(ValueError):
+            _POLICIES.remove(self)
+        self._poke()
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(2)
         self._thread = None
+        w, self._wake = self._wake, None
+        for fd in w or ():
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    def _start(self) -> None:
+        try:
+            t = threading.Thread(target=self._loop, name="arx-stop", daemon=True)
+            t.start()
+            self._thread = t
+        except (OSError, RuntimeError):
+            self._thread = None
 
     def install(self) -> None:
         try:
-            self._thread = threading.Thread(target=self._loop, name="arx-stop", daemon=True)
-            self._thread.start()
-        except (OSError, RuntimeError):
-            self._thread = None
+            r, w = os.pipe()
+            for fd in (r, w):
+                os.set_blocking(fd, False)
+            self._wake = (r, w)
+        except OSError:
+            self._wake = None   # sin tubería, el hilo mira lo apuntado cada segundo
+        self._start()
+        self._installed = True
+        _POLICIES.append(self)
         signal.signal(signal.SIGTERM, self.on_term)
+
+
+_POLICIES: list = []   # las de este proceso con su manejador puesto (poll_stop)
+
+
+def poll_stop() -> None:
+    """R7b: lo que el manejador de SIGTERM apuntó sin hilo que decida, decidido aquí (fuera del manejador)."""
+    for pol in list(_POLICIES):
+        try:
+            pol.poll()
+        except Exception as _err:  # noqa: BLE001 - quien llama (el barrido) sigue
+            vitals.swallowed("selfprotect.poll_stop", _err)
 
 
 # ── el drop-in de systemd ────────────────────────────────────────────────────
@@ -6319,6 +6449,33 @@ def _backup_tool(e: dict) -> str | None:
     return None
 
 
+def _slice_thaw(target, root: str = CGROUP) -> str | None:
+    """¿Ese inodo es el cgroup.freeze de un slice de encima de Arx (system.slice…) y systemd no lo está congelando
+    (FreezerState «running»)? Entonces lo que pid 1 escribía era el descongelado de cada arranque de un servicio: el
+    nombre del slice. None si no (un intento de congelar sigue siendo crítico)."""
+    if not isinstance(target, int):
+        return None
+    d = root.rstrip("/")
+    while d and os.path.exists(os.path.join(d, "cgroup.controllers")):
+        try:
+            hit = os.stat(os.path.join(d, "cgroup.freeze")).st_ino == target
+        except OSError:
+            hit = False
+        if hit:
+            unit = os.path.basename(d)
+            try:
+                from arx import sdbus
+                state = ((sdbus.show_many((unit,), ("FreezerState",)) or {}).get(unit) or {}).get("FreezerState")
+            except Exception:  # noqa: BLE001
+                state = None
+            return unit if state == "running" else None
+        up = os.path.dirname(d)
+        if up == d:
+            break
+        d = up
+    return None
+
+
 def findings(events: list[dict]) -> list[dict]:
     """Los intentos que negó el núcleo y las ventanas abiertas, como hallazgos del guardián."""
     out = []
@@ -6372,6 +6529,16 @@ def findings(events: list[dict]) -> list[dict]:
                                   "treat it as an attempt", tool=tool),
                         "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
                         "fp_key": f"self_secrets_read|{tool}"})
+        elif a == "self_denied" and e.get("sig") == 254 and e.get("sender") == 1 and _slice_thaw(e.get("target")):
+            # systemd (desde la 25x) descongela el slice de encima cada vez que arranca un servicio: escribe 0 en su
+            # cgroup.freeze. El núcleo se lo niega (ese fichero lo guarda: congelar system.slice congela a Arx) y systemd
+            # lo apunta en su diario («Failed to thaw slice»), pero no es un intento de congelar: dicho una vez al día
+            out.append({"sev": "info", "kind": "self_tamper",
+                        "detail": tr("systemd thaws {slice} every time it starts a service; the kernel holds that write "
+                                     "from pid 1 so nobody can freeze Arx through the slice ({n} time(s)). systemd logs "
+                                     "«Failed to thaw slice»: it is expected", slice=_slice_thaw(e.get("target")),
+                                     n=e.get("n")),
+                        "fp_key": f"self_tamper|slice_thaw|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_denied":
             what = tr("trace Arx") if e.get("sig") == 255 else tr("freeze, kill or limit Arx through its cgroup") \
                 if e.get("sig") == 254 else tr("read the secrets of the Arx accounts' codes") \
