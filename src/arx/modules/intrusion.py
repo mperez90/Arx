@@ -178,8 +178,15 @@ def actor_of(finding: dict) -> tuple[str | None, list[str]]:
             if name and name != "root":
                 return name, []
         return None, []
+    # tmpleak3: con el inicio del proceso en el hallazgo, la cuenta sale de ESE proceso (el inicio en ticks antes y
+    # después de leerla); un hallazgo se mira barridos después, y su pid puede ser ya de otro usuario. Sin él, como antes
+    start = t.get("start") if isinstance(t.get("start"), int) and not isinstance(t.get("start"), bool) else None
     for pid in _pids_of(t):
+        birth = start if pid == t.get("pid") else None
+        if not _same_birth(pid, birth):
+            continue
         owner = _owner_of_pid(pid)
+        origin = None
         if owner == "root":
             # 0.1.2 (idea B, revisión 0.1.2 anexo 06): un root que desciende de una escalada sin razón sigue siendo de la
             # cuenta que la hizo (`test` que se hizo root sigue siendo `test`): lo que haga cuenta en su historia
@@ -188,11 +195,23 @@ def actor_of(finding: dict) -> tuple[str | None, list[str]]:
                 origin = privwatch.origin_of(pid)
             except Exception:  # noqa: BLE001
                 origin = None
-            if origin:
-                return origin, []
+        if not _same_birth(pid, birth):
+            continue
+        if origin:
+            return origin, []
         if owner:
             return owner, []
     return None, []
+
+
+def _same_birth(pid: int, birth: int | None) -> bool:
+    """¿Sigue siendo el proceso que nació en `birth` (ticks)? Sin inicio que comparar, o si ya no está, no se sabe: sí
+    (lo que se lea de él fallará igual)."""
+    if birth is None:
+        return True
+    from arx.modules import procsig
+    now = procsig.birth_of(pid)
+    return now is None or now == birth
 
 
 def _verified_origins(user: str, ip: str, finding: dict) -> list[str]:

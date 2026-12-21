@@ -20,6 +20,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import config  # noqa: E402
 from arx.modules import bpflsm, gate, selfprotect, service  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 class Base(unittest.TestCase):
@@ -164,6 +165,7 @@ class DropIn(Base):
         self.assertEqual(selfprotect.keep_dropin({}), [])                 # sin protección: nada
 
 
+@_fakeproc.isolated
 class GateSocket(Base):
     def handle(self, keeper, req, peer=4242):
         a, b = socket.socketpair()

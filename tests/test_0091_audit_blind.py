@@ -15,6 +15,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import runcmd  # noqa: E402
 from arx import i18n  # noqa: E402
 from arx.modules import sensors  # noqa: E402
 
@@ -80,7 +81,7 @@ class AuditRulesCheckTests(unittest.TestCase):
             p = mock.patch.object(sensors, name, value)
             p.start()
             self.addCleanup(p.stop)
-        p = mock.patch.object(sensors.shutil, "which", lambda n: f"/sbin/{n}")
+        p = mock.patch.object(runcmd, "tool", lambda n: f"/sbin/{n}")
         p.start()
         self.addCleanup(p.stop)
 

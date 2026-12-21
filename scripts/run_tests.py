@@ -36,6 +36,7 @@ Uso:  python3 scripts/run_tests.py [opciones de unittest, p. ej. -v]
 """
 from __future__ import annotations
 
+import atexit
 import json
 import os
 import shutil
@@ -58,9 +59,29 @@ SKIP = {"__pycache__", ".pytest_cache", ".ruff_cache", ".DS_Store"}
 PRIVATE_TOP_SKIP = {".git", ".github", ".gitignore", "README.md"}
 
 
+# Cada entrada que aparece en el temporal de la ejecución, con la prueba durante la que apareció (o tras cuál, si fue
+# entre dos: un hilo o un proceso que llega tarde). Al acabar, cada resto se dice con la suya (_say_leftovers): el
+# nombre (tmpXXXXXXXX) no dice de quién es, y así un resto que solo sale en otra máquina (la CI) se encuentra a la primera.
+_APPEARED: dict[str, str] = {}
+
+
+def _temp_entries(base: str | None = None) -> set:
+    try:
+        return {n for n in os.listdir(base or tempfile.gettempdir()) if n not in (DEFAULT, TREE)}
+    except OSError:
+        return set()
+
+
 class _EnvResult(unittest.TextTestResult):
+    base: str | None = None   # el temporal que se mira (None: el de esta ejecución)
+
     def startTest(self, test):
         self._env = {k: os.environ.get(k) for k in ENV_DIRS}
+        now = _temp_entries(self.base)
+        prev = getattr(self, "_prev", None)
+        for n in now - getattr(self, "_after", now):
+            _APPEARED[n] = f"tras {prev}" if prev else "antes de la primera prueba"
+        self._before = now
         super().startTest(test)
 
     def stopTest(self, test):
@@ -70,9 +91,25 @@ class _EnvResult(unittest.TextTestResult):
                 os.environ.pop(k, None)
             else:
                 os.environ[k] = v
+        self._after = _temp_entries(self.base)
+        for n in self._after - getattr(self, "_before", self._after):
+            _APPEARED[n] = test.id()
+        self._prev = test.id()
+
+
+def _say_leftovers(base: str | None = None) -> list[str]:
+    """Lo que queda en el temporal al acabar, cada entrada con la prueba durante la que apareció (lo que tiene dentro
+    lo dice el lanzador de fuera). Devuelve las líneas."""
+    lines = [f"▸ en el temporal queda {n}: apareció durante {_APPEARED.get(n, 'ninguna prueba (al importar o al salir)')}"
+             for n in sorted(_temp_entries(base))]
+    for line in lines:
+        print(line, file=sys.stderr, flush=True)
+    return lines
 
 
 def _inner(argv: list[str]) -> int:
+    # lo primero que se registra sale lo último: después de lo que las pruebas borran al salir (sus atexit)
+    atexit.register(_say_leftovers)
     start = "tests"
     if argv[:1] == ["--start"]:
         start, argv = argv[1], argv[2:]
@@ -117,6 +154,7 @@ def _load(start: str, patterns: list[str]) -> list:
 def _inner_public(argv: list[str]) -> int:
     """La suite pública, a la vista como siempre; antes de correr, deja la lista de lo que cargó (argv[0])."""
     ids_out, argv = argv[0], argv[1:]
+    atexit.register(_say_leftovers)   # el último en salir (ver _inner)
     patterns, verbose, failfast = _sealed_args(argv)
     tests = _load(os.path.abspath("tests"), patterns)
     with open(ids_out, "w", encoding="utf-8") as f:

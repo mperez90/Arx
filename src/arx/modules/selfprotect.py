@@ -26,6 +26,7 @@ import hashlib
 import json
 import os
 import re
+import select
 import signal
 import socket
 import struct
@@ -92,6 +93,12 @@ USES = {"unlock": ("protect-unlock", "protect-off"), "unlock_modules": ("protect
 GRANTS_MAX = 64
 PERMIT_TTL_S = 15 * 60
 WATCH_GRACE_S = 6.0        # lo que se espera a que quien cambió un fichero se lo anuncie al gate antes de avisar
+MEMORY_RESTART_S = 300.0   # lo que vale el anuncio del guardián de que se reinicia por su memoria
+# Lo que el guardián dice que VA a escribir en un fichero que solo escribe él (SERVICE_ONLY): su huella vale hasta
+# EXPECT_S; si el disco pasa a tener justo eso, es suyo, llegue cuando llegue su anuncio de después (un guardián
+# ocupado, o un gate que tarda en contestarle o en reconocerlo: con solo WATCH_GRACE_S salía un crítico falso).
+EXPECT_S = 120.0
+EXPECT_MAX = 8
 # 0.1.2 · lim-confianza (L3-6): también los equipos de `arx remote` (remote.json): root añadía un equipo «de confianza»
 # a mano y el canal le obedecía; ahora un cambio que no anuncie alguien con cuenta es un aviso crítico y lo sensible
 # por ese canal solo vale con la lista que el gate reconoce.
@@ -101,6 +108,9 @@ CHANGED_UNDER_LOCK_EVERY_S = 300   # K1: el aviso de un fichero cambiado bajo el
 # los escribe el guardián (que lo anuncia); cualquier otro cambio es un aviso crítico. Nadie con cuenta los cambia.
 SERVICE_ONLY = ("pkgseal", "pkgseal-keys", "trusttime", "maintainers")
 GATE_SEAL = "arx-gate-auth"   # revisión de L3: el nombre del sello TPM del estado del gate
+AUTH_UNSAVED = "gate-auth.unsaved"   # P5 (revisión de tmpleak): la marca de que ese estado no se pudo guardar
+AUTH_KEPT = ("counters", "fails", "sk_counters", "sk_relearn")   # tmpleak4: lo que lleva la marca de /run
+AUTH_CLOSED_TOLD_S = 3600.0   # lo que el guardián sigue viendo de un arranque que rechazó la ventana en curso
 
 
 def settings(cfg: dict | None) -> dict:
@@ -922,10 +932,64 @@ def _procs_of(unit: str, root: str = CGROUP, now: float | None = None) -> list[i
     return _lineage(main)
 
 
+def _stop_post_of_guard(pid) -> bool:
+    """¿Ese pid es lo que systemd está ejecutando ahora para arx.service (su ControlPID: el ExecStopPost de una parada),
+    dentro del cgroup de la unidad? Preguntado a systemd en el momento, no a la caché."""
+    if pid is None or _proc_cgroup(pid) != _unit_cgroup("arx.service"):
+        return False
+    try:
+        from arx import sdbus
+        got = sdbus.show_many(("arx.service",), ("ControlPID",)) or {}
+        return str((got.get("arx.service") or {}).get("ControlPID")) == str(pid)
+    except Exception as _err:  # noqa: BLE001 - sin systemd no se puede comprobar: no
+        vitals.swallowed("selfprotect._stop_post_of_guard", _err)
+        return False
+
+
 def is_service(pid) -> bool:
     """¿Ese pid es el guardián? Solo su proceso principal (verificación N4: sus hijos se protegen, pero no hablan por él)."""
     procs = _procs_of("arx.service") if pid is not None else []
     return bool(procs) and pid == procs[0]          # el primero del linaje es el MainPID comprobado
+
+
+FRESH_WAIT_S = 1.0    # lo que el gate espera, como mucho, a releer lo de systemd ante un guardián que aún no reconoce
+FRESH_EVERY_S = 1.0   # y como mucho un refresco por esta vía cada tanto, pidan los que pidan (S1)
+_fresh: dict = {"at": float("-inf"), "busy": False}
+_fresh_lock = threading.Lock()
+
+
+def is_service_now(pid, wait: float = FRESH_WAIT_S) -> bool:
+    """is_service, y si no cuadra y quien habla puede ser el guardián recién (re)arrancado (hijo de pid 1 y en el cgroup
+    de arx.service): relee lo de systemd en el acto, sin esperar al repaso siguiente ni al plazo de «sin resolver», y
+    vuelve a mirar. Así el gate lo reconoce desde su primer anuncio. La comprobación es la misma de siempre.
+
+    Revisión S1: espera, así que va FUERA del cerrojo del estado (lo necesita el repaso que contesta al núcleo y late
+    para systemd): `_answer` la llama antes de tomarlo. Y como mucho un refresco cada FRESH_EVERY_S: root pone las dos
+    condiciones, y con muchas peticiones seguidas solo la primera espera."""
+    if is_service(pid):
+        return True
+    if pid is None:
+        return False
+    st = _stat(pid)
+    if not st or st[0] != 1 or _proc_cgroup(pid) != _unit_cgroup("arx.service"):
+        return False
+    with _fresh_lock:
+        if _fresh["busy"] or 0 <= time.monotonic() - _fresh["at"] < FRESH_EVERY_S:
+            return is_service(pid)    # otra petición lo está releyendo, o acaba de hacerlo: lo que haya
+        _fresh["busy"] = True
+    try:
+        _unresolved.pop("arx.service", None)
+        if _unit_cache["on"]:
+            before = _unit_cache["at"].get("arx.service")
+            refresh_soon()
+            until = time.monotonic() + wait
+            while _unit_cache["at"].get("arx.service") == before and time.monotonic() < until:
+                time.sleep(0.05)
+            _unresolved.pop("arx.service", None)
+    finally:
+        with _fresh_lock:
+            _fresh.update(busy=False, at=time.monotonic())   # el tope cuenta desde que acabó
+    return is_service(pid)
 
 
 _identity_seen: dict = {}
@@ -991,21 +1055,27 @@ def _cgfiles_key(root: str) -> tuple | None:
     return tuple(key)
 
 
-def arx_cgfiles(root: str = CGROUP, now: float | None = None) -> dict[int, int]:
+_cgfiles_mode: list = [None]   # en el gate: protect.slice_writer de la configuración que tiene por buena (sync)
+
+
+def arx_cgfiles(root: str = CGROUP, now: float | None = None, writer_mode: str | None = None) -> dict[int, int]:
     """{inodo: rol} de los ficheros de control (kill, freeze, procs, threads) de los cgroups de Arx (también los de
     dentro) y de kill/freeze de system.slice, que los contiene a todos. rc12: el gate lo pide cada 2 s con la
     autoprotección puesta; los mismos cgroups (sin nada dentro) no se recorren otra vez antes de CGFILES_EVERY_S."""
     now = time.monotonic() if now is None else now
+    writer_mode = _cgfiles_mode[0] if writer_mode is None else writer_mode
     key = _cgfiles_key(root)
+    if key is not None:
+        key = (key, bool(vitals.slice_writer(mode=writer_mode)))   # kubelet que llega o se va: se vuelve a recorrer
     c = _cgfiles_cache
     if key is not None and key == c["key"] and c["value"] is not None and 0 <= now - c["at"] < CGFILES_EVERY_S:
         return dict(c["value"])
-    value = _arx_cgfiles(root)
+    value = _arx_cgfiles(root, writer_mode)
     c.update(key=key, at=now, value=dict(value))
     return value
 
 
-def _arx_cgfiles(root: str) -> dict[int, int]:
+def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
     from arx.modules import bpflsm
     out: dict[int, int] = {}
     for unit, role in PROTECTED_UNITS:
@@ -1016,8 +1086,9 @@ def _arx_cgfiles(root: str) -> dict[int, int]:
                 pass
             for name in bpflsm.CG_FILES:
                 if name in files:
-                    try:
-                        out[os.stat(os.path.join(dirpath, name)).st_ino] = role
+                    try:   # los topes, con el rol que pid 1 puede tocar: systemd los vuelve a aplicar (bpflsm)
+                        out[os.stat(os.path.join(dirpath, name)).st_ino] = \
+                            bpflsm.ROLE_GATE if name in bpflsm.CG_ATTR_FILES else role
                     except OSError:
                         continue
     for name in ("cgroup.kill", "cgroup.freeze"):
@@ -1025,6 +1096,24 @@ def _arx_cgfiles(root: str) -> dict[int, int]:
             out.setdefault(os.stat(os.path.join(root, name)).st_ino, bpflsm.ROLE_GUARD)
         except OSError:
             continue
+    # revisión R6c: los topes de system.slice (y de los cgroups de encima, mientras sean del sistema de ficheros de
+    # cgroups) también limitan al guardián: con el rol que pid 1 puede tocar, como los suyos (systemd los vuelve a
+    # aplicar); nadie más
+    # con kubelet (driver cgroupfs) escribiendo la reserva del sistema en system.slice, memory.max y pids.max no: lo que
+    # kubelet escribe es legítimo y estable, y el núcleo se lo negaría (vitals.slice_writer; se avisa sin reponer y lo
+    # dice arx doctor). memory.high y memory.swap.max, siempre
+    skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer(mode=writer_mode) else set()
+    d = root.rstrip("/")
+    while d and os.path.exists(os.path.join(d, "cgroup.controllers")):
+        for name in (n for n in bpflsm.CG_ATTR_FILES if n not in skip):
+            try:
+                out.setdefault(os.stat(os.path.join(d, name)).st_ino, bpflsm.ROLE_GATE)
+            except OSError:
+                continue
+        up = os.path.dirname(d)
+        if up == d:
+            break
+        d = up
     return out
 
 
@@ -1564,6 +1653,7 @@ class Keeper:
             except Exception:  # noqa: BLE001
                 self.files[key] = None
         self.watch: dict = {}
+        self.expect: dict = {}       # fichero de SERVICE_ONLY → {huella: monotonic} que el guardián anunció antes de escribir
         self.sg = None
         self.why: str | None = None
         self.unlocked_until = 0.0              # reloj de pared, para contestar
@@ -2374,6 +2464,7 @@ class Keeper:
             with section("keeper.procs"):
                 self.sg.protect(procs)
             with section("keeper.cgfiles"):
+                _cgfiles_mode[0] = self._slice_writer_mode()   # protect.slice_writer, de la configuración buena
                 self.sg.protect_files(arx_cgfiles())
                 self._sync_arx_files()
                 if getattr(self.sg, "tpm_guarded", False):
@@ -2416,6 +2507,11 @@ class Keeper:
             pass
         if hasattr(self.sg, "protect_arx_files"):
             self.sg.protect_arx_files(files)
+
+    def _slice_writer_mode(self) -> str:
+        """`protect.slice_writer`, de la configuración que el gate tiene por buena (aflojarlo pide cuenta)."""
+        good = self.files.get("config") if isinstance(getattr(self, "files", None), dict) else None
+        return vitals.slice_mode(good or self.cfg)
 
     def _tpm_strict(self) -> bool:
         """`protect.tpm_strict`, de la configuración que el gate tiene por buena (endurecer; aflojarlo pide cuenta)."""
@@ -3311,6 +3407,10 @@ class Keeper:
             lookup = getattr(self, "authored", None)
             reply = {"ok": True, "authored": lookup(req.get("dev"), req.get("ino")) if lookup else None}
         else:
+            if op == "wrote":
+                # un guardián recién arrancado que el gate aún no reconoce: lo de systemd se relee aquí, antes del
+                # cerrojo del estado (S1), para que lo reconozca desde su primer anuncio
+                is_service_now(pid)
             with self.state_lock:
                 reply = self._dispatch(op, req, pid)
         c.sendall((json.dumps(reply) + "\n").encode())
@@ -3320,7 +3420,8 @@ class Keeper:
         if op == "auth_begin" and has_accounts:
             from arx import accounts
             reply = accounts.begin(self.accts, self.auth, str(req.get("account") or "")[:32],
-                                   str(req.get("perm") or "")[:16], str(req.get("action") or "")[:120])
+                                   str(req.get("perm") or "")[:16], str(req.get("action") or "")[:120],
+                                   channel=str(req.get("channel") or accounts.LOCAL)[:40])
         elif op == "grant_check":
             reply = self._grant_check(req, pid)
         elif op == "wrote":
@@ -3381,6 +3482,12 @@ class Keeper:
             reply = self._hold_op(req)   # 0.1.2 · lim-kernel (L1-8)
         elif op == "lineage" and is_service(pid):   # 0.1.2 · lim-kernel (L1-9); N4: el guardián, no sus hijos
             reply = self._lineage_reply()
+        elif op == "memory_restart" and is_service(pid):   # el guardián va a reiniciarse por su memoria (solo él)
+            self.mem_restart = {"invocation": str(req.get("invocation") or "")[:64],
+                                "nonce": str(req.get("nonce") or "")[:64], "at": time.monotonic()}
+            reply = {"ok": True}
+        elif op == "memory_restart_check":   # el ExecStopPost de esa parada: ¿la anunció el guardián?
+            reply = self._memory_restart_check(req, pid)
         elif op == "bind_owner":
             reply = self._bind_owner(req.get("proto"), req.get("port"), bool(req.get("any_age")))
         elif op == "unlock":
@@ -3449,6 +3556,7 @@ class Keeper:
                      "kcover_accounts": self._accounts_status(),
                      "mod_unlocked_until": self.mod_unlocked_until if self.mod_unlocked_until > time.time() else 0,
                      "tpm": self._tpm_status()}
+            reply.update(self._health())   # tmpleak3: lo que el guardián tiene que saber aunque el disco no admita nada
         return reply
 
     # ── 0.1.2 (01-H2): el gate comprueba, da pases y adopta solo cambios autenticados ──
@@ -3566,6 +3674,12 @@ class Keeper:
                 if unverifiable and k == "sk_counters":
                     continue   # R6: un estado que no se puede comprobar no aporta contadores (los pone quien lo trae)
                 self.auth[k] = {n: x for n, x in v.items() if k == "sk_counters" or n in known}
+        # tmpleak4: las llaves que aún tienen que reaprender su contador (de un arranque que no pudo recuperarlo); solo
+        # endurece, así que vale también de un estado que no se puede comprobar
+        rl = d.get("sk_relearn")
+        if isinstance(rl, dict):
+            ids = {k.get("id") for a in (self.accts.get("accounts") or {}).values() for k in accounts.keys_of(a)}
+            self.auth["sk_relearn"] = {str(k): v for k, v in rl.items() if k in ids}
         pr = d.get("prudent") if not unverifiable else None
         if isinstance(pr, dict) and float(pr.get("until") or 0) > time.time():
             self.auth["prudent"] = {"until": float(pr["until"]), "why": str(pr.get("why") or "")[:20]}
@@ -3593,6 +3707,30 @@ class Keeper:
         # y, con o sin TPM: tras arrancar el gate no vale ningún código de antes (si el estado se perdió o se volvió
         # atrás, un código ya usado y visto no se puede repetir; el titular espera como mucho 30 s)
         step = int(accounts._now() // totp.STEP_S) - 1    # los de la ventana en curso aún valen (≤ 30 s de espera)
+        # P5 (revisión de tmpleak): si el gate anterior no pudo guardar estos contadores (su marca), tampoco los de la
+        # ventana en curso: mejor pedir el código siguiente (≤ 60 s) que aceptar uno quizá gastado. Tras reiniciar el
+        # sistema la marca de /run ya no está: como en la CLI (B1), ningún código de antes del arranque
+        unsaved = _unsaved_found()
+        if unsaved is not None and not known:
+            _unsaved_clear()          # sin cuentas no hay contadores que proteger
+        elif unsaved is not None:
+            self._unsaved_marked = True                     # se quita al guardar bien
+            # tmpleak4 (a): la marca de /run lleva lo que no cupo, sellado como el estado; de cada contador, el mayor
+            if self._recover_unsaved(unsaved.get("state"), known):
+                print(tr("▸ gate: the gate before could not save the counters of used codes and keys; this one took "
+                         "them from where it left them in /run"), flush=True)
+            else:
+                # sin poder recuperarlo (un reinicio del sistema, /run sin escribir, una marca que no se puede creer):
+                # el respaldo. Ni los códigos de la ventana en curso, lo remoto espera el máximo (R6: no se olvida un
+                # fallo) y cada llave pide el código la primera vez que se use (b)
+                step = int(accounts._now() // totp.STEP_S) + 1   # la ventana acepta un paso de más: también ese
+                self.auth_closed = {**{k: v for k, v in unsaved.items() if k != "state"}, "at": time.time()}
+                self._prudent("unsaved")
+                self._relearn_keys()
+                print(tr("⚠ gate: the gate before could not save the counters of used codes and keys; this one refuses "
+                         "the codes of the window in progress, makes remote channels wait and asks each security key "
+                         "for the account's code the first time it is used"), flush=True)
+        step = max(step, accounts._boot_counter(accounts._now()))
         counters = self.auth.setdefault("counters", {})
         for n in known:
             if int(counters.get(n, -1)) < step:
@@ -3670,6 +3808,123 @@ class Keeper:
         if now != getattr(self, "_auth_sig", None):
             self._event("self_state_tampered", file="gate-auth.json", what=["gate-auth.json"], by=None)
             self._persist_auth()
+        self._watch_unsaved_mark()
+
+    def _watch_unsaved_mark(self) -> None:
+        """R2 de rev-tmpleak4: mientras dura un episodio sin guardar, la marca de /run solo la escribe el gate. Si otra
+        mano la cambia o la quita (para que el gate siguiente no aplique el respaldo), se avisa y se vuelve a escribir."""
+        if getattr(self, "auth_unsaved", None) is None:
+            return
+        run = _unsaved_paths()[0]
+        if run is None or _file_sha(run) == getattr(self, "_mark_sig", None):
+            return
+        self._event("self_state_tampered", file="gate-auth.json", what=[AUTH_UNSAVED], by=None)
+        self._write_unsaved_mark()
+
+    def _auth_snapshot(self) -> dict:
+        """tmpleak4 (a): lo que no cupo en disco (contadores de códigos, fallos, contadores de las llaves sk- y las que
+        tienen que reaprenderlo), sellado como el estado (tpmseal), para la marca de /run. Sin el TPM ahora, sin sello: la
+        marca es de root (0700) y al arrancar solo puede subir contadores, nunca bajarlos."""
+        from arx import tpmseal
+        with self.state_lock if hasattr(self, "state_lock") else _nolock():
+            d = json.loads(json.dumps({k: self.auth.get(k) or {} for k in AUTH_KEPT}, default=str))
+        try:
+            return tpmseal.state_seal(GATE_SEAL, d, nv=getattr(self, "_auth_nv", None))
+        except Exception as _err:  # noqa: BLE001 - sin sello, lo de dentro igual, y que lo diga
+            vitals.swallowed("selfprotect.Keeper._auth_snapshot", _err)
+            return {**d, "sealed": False}   # R2 de rev-tmpleak4: el gate siguiente no la da por recuperada
+
+    def _recover_unsaved(self, raw, known: set) -> bool:
+        """tmpleak4 (a): lo de la marca de /run, mezclado con lo del disco: de cada contador el mayor, con tope
+        (_merge_max). R2 y R3 de rev-tmpleak4: solo de una marca que se pueda creer, con su sello comprobado (el del TPM,
+        o el MAC con la llave del estado sin TPM); una sin sello, o que dice que no se pudo sellar, no se mezcla y no
+        cuenta como recuperada: el respaldo. True si se recuperó."""
+        from arx import tpmseal
+        if not isinstance(raw, dict) or raw.get("sealed") is False or not isinstance(raw.get("tpm"), dict):
+            return False
+        if not tpmseal.can_verify(GATE_SEAL):
+            return False
+        verdict, d = tpmseal.state_open(GATE_SEAL, dict(raw))
+        if verdict not in ("ok", "plain") or not isinstance(d, dict):
+            return False
+        from arx import accounts
+        ids = {k.get("id") for a in (self.accts.get("accounts") or {}).values() for k in accounts.keys_of(a)}
+        _merge_max(self.auth, d, known, ids=ids)
+        return True
+
+    def _prudent(self, why: str) -> None:
+        """R6, la medida de un estado que se sabe atrasado: cada canal con fallos anotados y todo lo remoto esperan lo
+        máximo antes de volver a probar (la terminal del servidor no)."""
+        from arx import throttle
+        until = time.time() + throttle.CAP_S
+        for box in (self.auth.get("fails") or {}).values():
+            for e in (box or {}).values():
+                if isinstance(e, dict):
+                    e["until"] = max(float(e.get("until") or 0), until)
+        self.auth["prudent"] = {"until": until, "why": why}
+
+    def _relearn_keys(self) -> None:
+        """tmpleak4 (b): sin su último contador, una copia de la llave con uno intermedio no se distinguiría: cada llave
+        de cada cuenta pide además el código la primera vez que se use (por cualquier canal: el gate no sabe de verdad
+        cuál es la terminal del servidor, R1 de rev-tmpleak4), y esa firma fija el suelo nuevo."""
+        from arx import accounts
+        box = self.auth.setdefault("sk_relearn", {})
+        now = time.time()
+        for a in (self.accts.get("accounts") or {}).values():
+            for k in accounts.keys_of(a):
+                if k.get("id"):
+                    box.setdefault(str(k["id"]), now)
+
+    def _auth_unsaved(self, err: BaseException) -> None:
+        """P5 (revisión de tmpleak): los contadores de códigos usados y los fallos no se pudieron guardar (sin sitio, solo
+        lectura…), fuera del reposo de un apagado. En memoria siguen valiendo; tras un reinicio del gate, no. Se dice una
+        vez por episodio (alto: al guardián por este socket, _health; con el disco sin sitio, lo que el gate escribe en
+        disco no llega) y se deja la marca (_unsaved_mark): el gate que arranque con ella no acepta los códigos de la
+        ventana en curso, que pudieron gastarse sin quedar apuntados."""
+        import errno as _errno
+        if getattr(self, "auth_unsaved", None) is None:
+            code = _errno.errorcode.get(getattr(err, "errno", None) or 0) or type(err).__name__
+            self.auth_unsaved = {"since": time.time(), "why": code}
+            print(tr("⚠ gate: the counters of used codes and the failures could not be saved ({e}); if it restarted "
+                     "now it would refuse the codes of the window in progress", e=code), flush=True)
+        self._write_unsaved_mark()
+
+    def _write_unsaved_mark(self) -> None:
+        """tmpleak4 (a): la marca, con lo que no cupo (en cada fallo: va siempre al día), y su huella para vigilarla."""
+        info = {**self.auth_unsaved, "state": self._auth_snapshot()}
+        self._unsaved_marked = _unsaved_mark(info) or getattr(self, "_unsaved_marked", False)
+        run = _unsaved_paths()[0]
+        self._mark_sig = _file_sha(run) if run is not None else None
+
+    def _auth_saved(self) -> None:
+        """Guardado: el episodio acaba y la marca se quita (también la que dejó un gate anterior)."""
+        if getattr(self, "auth_unsaved", None) is not None:
+            self.auth_unsaved = None
+            print(tr("▸ gate: the counters of used codes and the failures are saved again"), flush=True)
+        if getattr(self, "_unsaved_marked", False):
+            self._unsaved_marked = False
+            _unsaved_clear()
+
+    def _health(self) -> dict:
+        """Lo que el guardián tiene que saber aunque el disco no admita nada (va por este socket, en el estado): el estado
+        de las cuentas sin guardar (P5), el arranque que por eso rechazó la ventana en curso y el escritor del gate
+        colgado o con descartes por cola llena (Q2, lo da el gate en writer_health)."""
+        out: dict = {}
+        if getattr(self, "auth_unsaved", None) is not None:
+            out["auth_unsaved"] = dict(self.auth_unsaved)
+        closed = getattr(self, "auth_closed", None)
+        if closed is not None and time.time() - float(closed.get("at") or 0) < AUTH_CLOSED_TOLD_S:
+            out["auth_closed"] = dict(closed)
+        health = getattr(self, "writer_health", None)
+        if callable(health):
+            try:
+                w = health()
+            except Exception as _err:  # noqa: BLE001 - contestar el estado nunca falla por esto
+                vitals.swallowed("selfprotect.Keeper._health", _err)
+                w = None
+            if w:
+                out["writer"] = w
+        return out
 
     def _persist_auth(self, now: bool = False) -> bool:
         """Lo que hay que conservar del verificador, en /var/lib/arx (el gate puede escribir ahí). También la marca de
@@ -3686,14 +3941,18 @@ class Keeper:
             with self.state_lock if hasattr(self, "state_lock") else _nolock():
                 d = {"governs": bool(self.accts.get("accounts")), "dnsearly": bool(getattr(self, "dns_watch", False)),
                      **{k: self.auth.get(k) or {} for k in ("counters", "fails", "sk_counters")},
+                     **({"sk_relearn": self.auth["sk_relearn"]} if self.auth.get("sk_relearn") else {}),
                      **({"prudent": self.auth["prudent"]} if self.auth.get("prudent") else {})}
             d = tpmseal.state_seal(GATE_SEAL, d, nv=getattr(self, "_auth_nv", None))
             path = config.state_dir() / accounts.GATE_STATE
             config.write_json(path, d, despite_rest=now)
+            self._auth_saved()
             self._auth_sig = hashlib.sha256(path.read_bytes()).hexdigest()
             return True
-        except (OSError, TypeError, ValueError):
+        except (OSError, TypeError, ValueError) as e:
             self._auth_dirty = self._auth_dirty or config.disk_resting()
+            if not config.disk_resting():   # en el reposo de un apagado, lo que no puede esperar ya falla cerrado
+                self._auth_unsaved(e)
             return False   # en memoria sigue valiendo: guardarlo es para después de un reinicio
 
     def _state_writable(self) -> bool:
@@ -3726,6 +3985,36 @@ class Keeper:
         return {"ok": True, "account": g["account"], "perm": perm, "channel": g["channel"], "factor": g["factor"],
                 "full": g["full"]}
 
+    def _memory_restart_check(self, req: dict, pid=None) -> dict:
+        """¿El guardián de esa invocación anunció, hace menos de MEMORY_RESTART_S, un reinicio por memoria con ese valor?
+        Vale una vez. Lo que anuncia solo lo puede anunciar el guardián (is_service): una marca en /run/arx escrita por
+        otro no lo confirma. Solo contesta al ExecStopPost de esa parada (el ControlPID de arx.service, en su cgroup):
+        otro no puede gastar el anuncio antes que él."""
+        import hmac
+        if not _stop_post_of_guard(pid):
+            return {"ok": False, "why": "peer"}
+        m = getattr(self, "mem_restart", None) or {}
+        nonce = str(req.get("nonce") or "")
+        ok = bool(m.get("nonce")) and hmac.compare_digest(m["nonce"], nonce) \
+            and m.get("invocation") == str(req.get("invocation") or "") \
+            and 0 <= time.monotonic() - float(m.get("at") or -1e18) < MEMORY_RESTART_S
+        if ok:
+            self.mem_restart = None
+        return {"ok": True, "confirmed": ok}
+
+    def _expected(self, key: str, cur) -> bool:
+        """¿`cur` (la huella de lo que hay en disco) es algo que el guardián anunció que iba a escribir, hace menos de
+        EXPECT_S? Vale una vez."""
+        now = time.monotonic()
+        exp = (getattr(self, "expect", None) or {}).get(key) or {}
+        for h in [h for h, t in exp.items() if not 0 <= now - t < EXPECT_S]:
+            exp.pop(h, None)
+        digest = cur.get("sha256") if isinstance(cur, dict) else None
+        if isinstance(digest, str) and digest in exp:
+            exp.pop(digest, None)
+            return True
+        return False
+
     def _wrote(self, req: dict, pid) -> dict:
         """Quien cambió un fichero lo anuncia con su pase (o es el guardián). Se adopta lo que esa cuenta puede cambiar;
         lo demás se queda como estaba y se avisa."""
@@ -3734,7 +4023,20 @@ class Keeper:
         if key not in WATCHED:
             return {"ok": False, "why": "file"}
         g = self._grant(req.get("grant"), pid)
-        service = is_service(pid)
+        service = is_service(pid)   # un guardián recién arrancado ya se releyó antes del cerrojo (_answer, S1)
+        if req.get("intent"):
+            # antes de escribir un fichero de SERVICE_ONLY, el guardián (y solo él) dice la huella de lo que va a escribir
+            digest = req.get("sha256")
+            if not service:
+                return {"ok": False, "why": "grant"}
+            if key not in SERVICE_ONLY or not (isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest)):
+                return {"ok": False, "why": "file"}
+            exp = self.__dict__.setdefault("expect", {}).setdefault(key, {})
+            exp.pop(digest, None)
+            exp[digest] = time.monotonic()
+            while len(exp) > EXPECT_MAX:
+                exp.pop(next(iter(exp)))
+            return {"ok": True}
         w = self.watch.setdefault(key, {"sig": None, "since": 0.0, "told": None})
         if key == "accounts":
             if not self.accts.get("accounts"):
@@ -3816,6 +4118,8 @@ class Keeper:
         if ok:
             self.files[key] = cur
             w.update(sig=(sig,) if sig is not None else None, since=0.0, told=None)
+            if key in SERVICE_ONLY and isinstance(cur, dict):   # la huella anunciada antes, ya usada: no vale más
+                ((getattr(self, "expect", None) or {}).get(key) or {}).pop(cur.get("sha256"), None)
         return {"ok": ok, **({} if ok else {"why": "grant"})}
 
     def _announced_accounts(self, want) -> dict | None:
@@ -4191,7 +4495,9 @@ class Keeper:
         from arx import accounts
         if not self.accts.get("accounts"):
             return   # sin cuentas en la foto no hay «cambio autenticado» posible: lo vigila la palabra, como siempre
-        now = time.time() if now is None else now
+        # el plazo con el reloj monotónico: un salto de la hora de pared (la primera sincronización tras arrancar, una
+        # VM que despierta) no convierte un cambio aún por anunciar en un aviso al momento
+        now = time.monotonic() if now is None else now
         for key in WATCHED:
             sig = _watch_sig(key)
             w = self.watch.setdefault(key, {"sig": None, "since": 0.0, "told": None})
@@ -4230,6 +4536,8 @@ class Keeper:
                         what = _remote_differ(self.files.get(key), cur)
                 elif not same and _hardens_state(key, cur):
                     self.files[key], same = cur, True
+                elif not same and key in SERVICE_ONLY and self._expected(key, cur):
+                    self.files[key], same = cur, True   # lo que el guardián anunció antes de escribirlo
             if same:
                 w.update(since=0.0, told=None)
                 continue
@@ -4688,12 +4996,20 @@ def ask_gate(req: dict, timeout: float = 3.0, path: str = SOCK, limit: int = 819
     for wait in (0.0, *BUSY_RETRY_S):
         if wait:
             time.sleep(wait)   # el gate atiende un cuerpo cada vez: si está con otro, se vuelve a pedir
+        # quién es el gate, ANTES de conectar: preguntarlo a systemd puede tardar, y el gate solo espera la petición
+        # REQUEST_DEADLINE_S desde que acepta (una comprobación lenta la dejaba fuera de plazo y se perdía). Sin su
+        # socket no hay a quién preguntar, y tampoco se le pregunta a systemd
+        if not os.path.exists(path):
+            return None
+        gate = _main_pid("arx-gate.service")
+        if gate is None:
+            return None
         try:
             with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                 s.settimeout(timeout)
                 s.connect(path)
                 peer = _peer_pid(s)
-                if peer is None or peer != _main_pid("arx-gate.service"):
+                if peer is None or peer != gate:
                     return None
                 r = exchange(s, req, limit)
         except (OSError, ValueError):
@@ -5082,11 +5398,14 @@ class StopPolicy:
         self.why_refused: str | None = None
         self.undecided = False   # el último decide() no pudo leer los trabajos de systemd
         self.left: str | None = None
-        self._term = threading.Event()
         self._thread: threading.Thread | None = None
         self._leaving = threading.Lock()
         self._pid = os.getpid()
         self._closed = False
+        self._installed = False   # su manejador de SIGTERM, puesto (install)
+        self._pending = False     # un SIGTERM apuntado por el manejador, por decidir (el hilo o `poll`)
+        self._take = threading.Lock()          # tomar lo apuntado: una sola vez, lo decida quien lo decida (R2)
+        self._wake: tuple[int, int] | None = None   # la tubería que despierta al hilo que decide (install)
 
     def decide(self) -> str | None:
         """Por qué puede irse («shutdown», «package», «unlocked», «off»), o None."""
@@ -5165,15 +5484,78 @@ class StopPolicy:
         return out
 
     def on_term(self, signum, frame) -> None:
-        """El manejador de SIGTERM (en el hilo principal): solo avisa al hilo que decide. Sin ese hilo, decide aquí."""
+        """El manejador de SIGTERM (en el hilo principal): solo apunta la señal y despierta al hilo que decide con un
+        byte por su tubería (os.write: sin cerrojos; revisión R2, antes Event.set, que toma el suyo). Decidir lee la
+        configuración, pregunta al gate y a systemd y escribe: nada de eso va dentro de un manejador. Sin ese hilo (no
+        pudo arrancar, o murió) lo decide `poll`, desde el barrido o el vigía de la memoria, que también lo vuelve a
+        arrancar (R7b). Sin instalar (nadie la llama como manejador: las pruebas), se decide aquí mismo."""
         if os.getpid() != self._pid:   # un hijo de un fork (una comprobación de un instante): no es quien decide
             os._exit(128 + signal.SIGTERM)
             return
         self._term_at = time.monotonic()   # el plazo de systemd cuenta desde esta señal
-        if self._thread is not None and self._thread.is_alive():
-            self._term.set()
+        if not self._installed:
+            self.handle(watch=False)
             return
-        self.handle(watch=False)
+        self._pending = True
+        self._poke()
+
+    def _poke(self) -> None:
+        """Un byte por la tubería: el hilo que decide se despierta (sin cerrojos; vale dentro de un manejador)."""
+        w = self._wake
+        if w is not None:
+            try:
+                os.write(w[1], b"\0")
+            except OSError:
+                pass   # llena (ya hay uno esperando) o cerrada: el hilo mira lo apuntado igual, cada segundo
+
+    def _take_pending(self) -> bool:
+        """Lo apuntado, tomado una vez: si el barrido y el vigía de la memoria (o el hilo) llegan a la vez, una
+        negativa no se cuenta dos veces."""
+        with self._take:
+            got, self._pending = self._pending, False
+        return got
+
+    def _woken(self, timeout: float) -> bool:
+        """Espera `timeout` o hasta que llegue algo: un SIGTERM nuevo o el cierre (un byte en la tubería, lo apuntado).
+        True si llegó; no lo consume (lo recoge el bucle del hilo)."""
+        if self._pending or self._closed:
+            return True
+        w = self._wake
+        ready = False
+        if w is None:
+            time.sleep(timeout)
+        else:
+            try:
+                ready = bool(select.select([w[0]], [], [], timeout)[0])
+            except (OSError, ValueError):
+                time.sleep(timeout)
+        return ready or self._pending or self._closed
+
+    def _drain(self) -> None:
+        w = self._wake
+        if w is None:
+            return
+        try:
+            while os.read(w[0], 64):
+                pass
+        except OSError:
+            pass
+
+    def poll(self) -> None:
+        """Fuera del manejador (el barrido, el vigía de la memoria): el hilo que decide, vivo otra vez si murió; y un
+        SIGTERM apuntado, decidido: por el hilo (despertado por la tubería) o, si no hay hilo, aquí."""
+        if not self._installed or self._closed or os.getpid() != self._pid:
+            return
+        t = self._thread
+        if t is None or not t.is_alive():
+            self._start()
+            t = self._thread
+        if not self._pending:
+            return
+        if t is not None and t.is_alive():
+            self._poke()
+        elif self._take_pending():
+            self.handle(watch=False)
 
     def handle(self, watch: bool = True) -> bool:
         """Un SIGTERM: True si se va (y entonces no vuelve). Con `watch`, si lo niega y systemd se queda esperando,
@@ -5209,7 +5591,7 @@ class StopPolicy:
         no deja nada que esperar. Un SIGTERM nuevo corta la espera (se atiende aparte)."""
         unit = self.unit or own_unit()
         end = time.monotonic() + STOP_RECHECK_MAX_S
-        while time.monotonic() < end and not self._term.wait(STOP_RECHECK_S):
+        while time.monotonic() < end and not self._woken(STOP_RECHECK_S):
             why = self.decide()
             if why:
                 self.leave(why)
@@ -5222,7 +5604,7 @@ class StopPolicy:
                 recorded = True
             if unit is None or not stop_pending(jobs, unit):
                 return False
-        if not recorded and not self._term.is_set():
+        if not recorded and not self._pending:
             self._refused_note()
         return False
 
@@ -5247,10 +5629,12 @@ class StopPolicy:
 
     def _loop(self) -> None:
         while not self._closed:
-            self._term.wait()
-            self._term.clear()
+            self._woken(1.0)       # la tubería lo despierta en el acto; sin ella, mira lo apuntado cada segundo
+            self._drain()
             if self._closed:
                 return
+            if not self._take_pending():
+                continue
             try:
                 self.handle()
             except Exception as _err:  # noqa: BLE001 - un fallo al decidir no se lleva el hilo: se sigue mirando
@@ -5259,20 +5643,51 @@ class StopPolicy:
                     self._watch(recorded=False)
 
     def close(self) -> None:
-        """Sin hilo que decida (las pruebas): la señal se decide en el manejador."""
+        """Sin hilo que decida (las pruebas)."""
         self._closed = True
-        self._term.set()
+        with contextlib.suppress(ValueError):
+            _POLICIES.remove(self)
+        self._poke()
         if self._thread is not None and self._thread is not threading.current_thread():
             self._thread.join(2)
         self._thread = None
+        w, self._wake = self._wake, None
+        for fd in w or ():
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+    def _start(self) -> None:
+        try:
+            t = threading.Thread(target=self._loop, name="arx-stop", daemon=True)
+            t.start()
+            self._thread = t
+        except (OSError, RuntimeError):
+            self._thread = None
 
     def install(self) -> None:
         try:
-            self._thread = threading.Thread(target=self._loop, name="arx-stop", daemon=True)
-            self._thread.start()
-        except (OSError, RuntimeError):
-            self._thread = None
+            r, w = os.pipe()
+            for fd in (r, w):
+                os.set_blocking(fd, False)
+            self._wake = (r, w)
+        except OSError:
+            self._wake = None   # sin tubería, el hilo mira lo apuntado cada segundo
+        self._start()
+        self._installed = True
+        _POLICIES.append(self)
         signal.signal(signal.SIGTERM, self.on_term)
+
+
+_POLICIES: list = []   # las de este proceso con su manejador puesto (poll_stop)
+
+
+def poll_stop() -> None:
+    """R7b: lo que el manejador de SIGTERM apuntó sin hilo que decida, decidido aquí (fuera del manejador)."""
+    for pol in list(_POLICIES):
+        try:
+            pol.poll()
+        except Exception as _err:  # noqa: BLE001 - quien llama (el barrido) sigue
+            vitals.swallowed("selfprotect.poll_stop", _err)
 
 
 # ── el drop-in de systemd ────────────────────────────────────────────────────
@@ -5365,6 +5780,33 @@ def _backup_tool(e: dict) -> str | None:
     return None
 
 
+def _slice_thaw(target, root: str = CGROUP) -> str | None:
+    """¿Ese inodo es el cgroup.freeze de un slice de encima de Arx (system.slice…) y systemd no lo está congelando
+    (FreezerState «running»)? Entonces lo que pid 1 escribía era el descongelado de cada arranque de un servicio: el
+    nombre del slice. None si no (un intento de congelar sigue siendo crítico)."""
+    if not isinstance(target, int):
+        return None
+    d = root.rstrip("/")
+    while d and os.path.exists(os.path.join(d, "cgroup.controllers")):
+        try:
+            hit = os.stat(os.path.join(d, "cgroup.freeze")).st_ino == target
+        except OSError:
+            hit = False
+        if hit:
+            unit = os.path.basename(d)
+            try:
+                from arx import sdbus
+                state = ((sdbus.show_many((unit,), ("FreezerState",)) or {}).get(unit) or {}).get("FreezerState")
+            except Exception:  # noqa: BLE001
+                state = None
+            return unit if state == "running" else None
+        up = os.path.dirname(d)
+        if up == d:
+            break
+        d = up
+    return None
+
+
 def findings(events: list[dict]) -> list[dict]:
     """Los intentos que negó el núcleo y las ventanas abiertas, como hallazgos del guardián."""
     out = []
@@ -5418,8 +5860,18 @@ def findings(events: list[dict]) -> list[dict]:
                                   "treat it as an attempt", tool=tool),
                         "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
                         "fp_key": f"self_secrets_read|{tool}"})
+        elif a == "self_denied" and e.get("sig") == 254 and e.get("sender") == 1 and _slice_thaw(e.get("target")):
+            # systemd (desde la 25x) descongela el slice de encima cada vez que arranca un servicio: escribe 0 en su
+            # cgroup.freeze. El núcleo se lo niega (ese fichero lo guarda: congelar system.slice congela a Arx) y systemd
+            # lo apunta en su diario («Failed to thaw slice»), pero no es un intento de congelar: dicho una vez al día
+            out.append({"sev": "info", "kind": "self_tamper",
+                        "detail": tr("systemd thaws {slice} every time it starts a service; the kernel holds that write "
+                                     "from pid 1 so nobody can freeze Arx through the slice ({n} time(s)). systemd logs "
+                                     "«Failed to thaw slice»: it is expected", slice=_slice_thaw(e.get("target")),
+                                     n=e.get("n")),
+                        "fp_key": f"self_tamper|slice_thaw|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_denied":
-            what = tr("trace Arx") if e.get("sig") == 255 else tr("freeze or kill Arx through its cgroup") \
+            what = tr("trace Arx") if e.get("sig") == 255 else tr("freeze, kill or limit Arx through its cgroup") \
                 if e.get("sig") == 254 else tr("read the secrets of the Arx accounts' codes") \
                 if e.get("sig") == 253 else tr("use the TPM that seals Arx's state") if e.get("sig") == 252 \
                 else tr("read the key that unlocks what Arx seals in the TPM") if e.get("sig") == 251 \
@@ -5493,6 +5945,9 @@ def findings(events: list[dict]) -> list[dict]:
                                      "process explains it: self-protection decided with what the command had read",
                                      file=names.get(e.get("file"), "?"), what=what)
                         if e.get("under_lock") else
+                        tr("{file} changed and it was not Arx's guardian, the only one that writes it: "
+                           "self-protection does not take it", file=names.get(e.get("file"), "?"))
+                        if e.get("file") in SERVICE_ONLY and not e.get("by") else
                         tr("{file} changed without an Arx account behind the change ({what}): "
                            "self-protection does not take it", file=names.get(e.get("file"), "?"), what=what)
                         if not e.get("by") else
@@ -6678,12 +7133,218 @@ def gate_trusted(st: dict) -> bool:
     return st.get("started") == started or st.get("accounts") == acc
 
 
+def _unsaved_paths() -> tuple:
+    """P5: dónde deja el gate la marca de que no pudo guardar sus contadores: (/run/arx, junto al estado). La de /run
+    (tmpfs) sobrevive a un reinicio del gate, no depende del disco lleno y lleva desde cuándo y por qué; la de junto al
+    estado va vacía (sin sitio para datos suele caber igual) y sobrevive también a un reinicio del sistema."""
+    out = []
+    for where in (config.run_dir, config.state_dir):
+        try:
+            d = where()
+        except (OSError, SystemExit):
+            d = None
+        out.append(None if d is None else os.path.join(str(d), AUTH_UNSAVED))
+    return tuple(out)
+
+
+def _unsaved_mark(info: dict) -> bool:
+    """Deja la marca donde se pueda. True si quedó alguna. La de /run, entera o nada (temporal y rename): lleva el estado
+    (tmpleak4) y una a medias no se cree; si no se puede escribir, se quita la de antes, que ya no está al día."""
+    run, state = _unsaved_paths()
+    done = False
+    if run is not None:
+        tmp = f"{run}.{os.getpid()}.tmp"
+        try:
+            os.makedirs(os.path.dirname(run), mode=0o700, exist_ok=True)
+            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
+                         | getattr(os, "O_CLOEXEC", 0), 0o600)
+            try:
+                body = json.dumps(info, default=str).encode()
+                if os.write(fd, body) != len(body):
+                    raise OSError("short write")
+            finally:
+                os.close(fd)
+            os.replace(tmp, run)
+            done = True
+        except OSError:
+            for p in (tmp, run):
+                with contextlib.suppress(OSError):
+                    os.unlink(p)
+    if state is not None:
+        try:
+            fd = os.open(state, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
+                         0o600)
+            os.close(fd)
+            done = True
+        except OSError:
+            pass
+    return done
+
+
+SK_MARGIN = 10000          # R3 de rev-tmpleak4: lo que una llave puede haber firmado de más sin guardarse (un episodio)
+STREAK_MAX = 64            # una racha de fallos más larga ya no alarga la espera (throttle.CAP_S)
+
+
+def _merge_max(auth: dict, d: dict, known: set, now: float | None = None, ids: set | None = None) -> None:
+    """tmpleak4: lo de `d` en `auth`, de cada contador el mayor: el de códigos de cada cuenta, el de cada llave, y de los
+    fallos de cada (cuenta, canal) la racha, la espera y cada día. Las llaves por reaprender, juntas. R3 de
+    rev-tmpleak4: con tope, para que «solo sube» no deje fuera al titular: un código no pasa del paso de ahora + 1
+    (la ventana no acepta más), una llave no pasa de lo que ya se sabía + SK_MARGIN, una espera no pasa de
+    throttle.CAP_S desde ahora, una racha de STREAK_MAX y los días, solo hasta hoy y como mucho el tope de la ventana."""
+    from arx import accounts, throttle, totp
+    now = accounts._now() if now is None else now
+
+    def num(x, default=-1):
+        try:
+            return int(x)
+        except (TypeError, ValueError):
+            return default
+    code_cap = int(now // totp.STEP_S) + 1
+    counters = auth.setdefault("counters", {})
+    for n, v in (d.get("counters") or {}).items():
+        if n in known and num(v) > num(counters.get(n)):
+            counters[n] = min(num(v), max(code_cap, num(counters.get(n))))
+    sk = auth.setdefault("sk_counters", {})
+    for kid, v in (d.get("sk_counters") or {}).items():
+        if ids is not None and kid not in ids:
+            continue
+        if num(v, 0) > num(sk.get(kid), 0):
+            sk[kid] = min(num(v, 0), max(num(sk.get(kid), 0), 0) + SK_MARGIN)
+    fails = auth.setdefault("fails", {})
+    for n, box in (d.get("fails") or {}).items():
+        if n not in known or not isinstance(box, dict):
+            continue
+        mine = fails.setdefault(n, {})
+        for channel, e in box.items():
+            if not isinstance(e, dict):
+                continue
+            cur = mine.get(channel) if isinstance(mine.get(channel), dict) else {}
+            days = dict(cur.get("days") or {}) if isinstance(cur.get("days"), dict) else {}
+            today = time.strftime("%Y%m%d", time.gmtime(now))
+            for day, c in (e.get("days") or {}).items() if isinstance(e.get("days"), dict) else ():
+                if isinstance(day, str) and day <= today and num(c, 0) > num(days.get(day), 0):
+                    days[day] = min(num(c, 0), throttle.WINDOW_MAX)
+            try:
+                theirs = min(float(e.get("until") or 0), now + throttle.CAP_S)
+            except (TypeError, ValueError):
+                theirs = 0.0
+            try:
+                until = max(float(cur.get("until") or 0), theirs)
+            except (TypeError, ValueError):
+                until = theirs
+            mine[channel] = {**cur, "streak": max(num(cur.get("streak"), 0), min(num(e.get("streak"), 0), STREAK_MAX)),
+                             "until": until, "days": days}
+    rl = d.get("sk_relearn")
+    if isinstance(rl, dict) and rl:
+        box = auth.setdefault("sk_relearn", {})
+        for kid, v in rl.items():
+            if ids is None or kid in ids:
+                box.setdefault(str(kid), v)
+
+
+def _unsaved_found() -> dict | None:
+    """La marca de un gate anterior: {"since", "why"} y, de la de /run, el estado que no cupo ("state", tmpleak4), o
+    None si no hay ninguna."""
+    run, state = _unsaved_paths()
+    for path in (run, state):
+        if path is None:
+            continue
+        try:
+            info = {"since": os.stat(path).st_mtime, "why": "?"}
+        except OSError:
+            continue
+        if path == run:
+            try:
+                with open(path, encoding="utf-8") as f:
+                    d = json.load(f)
+                if isinstance(d, dict):
+                    info.update({k: d[k] for k in ("since", "why") if isinstance(d.get(k), (int, float, str))})
+                    if isinstance(d.get("state"), dict):
+                        info["state"] = d["state"]
+            except (OSError, ValueError):
+                pass
+        return info
+    return None
+
+
+def _file_sha(path: str) -> str | None:
+    try:
+        with open(path, "rb") as f:
+            return hashlib.sha256(f.read()).hexdigest()
+    except OSError:
+        return None
+
+
+def _unsaved_clear() -> None:
+    for path in _unsaved_paths():
+        if path is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(path)
+
+
+def _at(t) -> str:
+    try:
+        return time.strftime("%Y-%m-%d %H:%M:%S UTC", time.gmtime(float(t)))
+    except (TypeError, ValueError, OverflowError):
+        return "?"
+
+
+def gate_health_findings(st: dict | None) -> list[dict]:
+    """En cada barrido del guardián, del estado que el gate da por su socket (llega aunque el disco no admita nada):
+      · P5: no pudo guardar los contadores de códigos usados y los fallos (alto, una vez por episodio), o arrancó sin
+        ellos guardados y por eso rechazó la ventana en curso (alto, una vez);
+      · Q2: su escritor está colgado con cosas en cola (alto, una vez por episodio), o la cola llena descartó lo más
+        viejo (medio, una vez por episodio)."""
+    if not isinstance(st, dict):
+        return []
+    out = []
+    u = st.get("auth_unsaved")
+    if isinstance(u, dict):
+        out.append({"sev": "high", "kind": "self_state_unsaved",
+                    "detail": tr("Arx's gate could not save the counters of used codes and the failed attempts ({why}) "
+                                 "since {at}: they hold in its memory, but a restart of the gate would forget them",
+                                 why=str(u.get("why"))[:20], at=_at(u.get("since"))),
+                    "why": tr("free space where Arx keeps its state (/var/lib/arx). Meanwhile, if the gate restarts it "
+                              "refuses the codes of the window in progress (the next code works)"),
+                    "fp_key": f"self_state_unsaved|{int(float(u.get('since') or 0))}"})
+    c = st.get("auth_closed")
+    if isinstance(c, dict):
+        out.append({"sev": "high", "kind": "self_state_unsaved",
+                    "detail": tr("Arx's gate restarted without being able to recover the counters of used codes, of the "
+                                 "security keys and the failed attempts (unsaved since {at}): it refuses the codes of the "
+                                 "window in progress, remote channels wait the maximum and each security key needs the "
+                                 "account's code the first time it is used", at=_at(c.get("since"))),
+                    "why": tr("a restart of the gate while it could not write its state: look at the free space where "
+                              "Arx keeps its state and at who restarted the gate"),
+                    "fp_key": f"self_state_unsaved|restart|{int(float(c.get('at') or 0))}"})
+    w = st.get("writer") if isinstance(st.get("writer"), dict) else {}
+    if w.get("stuck_since") is not None:
+        out.append({"sev": "high", "kind": "gate_writer_stuck", "item": "arx-gate-writer",
+                    "detail": tr("the gate's writer has not finished a round since {at} with {n} waiting: what the gate "
+                                 "decides and sees does not reach the disk", at=_at(w.get("stuck_since")),
+                                 n=int(w.get("queued") or 0)),
+                    "why": tr("a write that does not return (a disk or a mount that does not answer): the gate keeps "
+                              "deciding, but its record of what it saw waits in memory and the oldest is dropped when "
+                              "it fills up"),
+                    "fp_key": f"gate_writer_stuck|{int(float(w.get('stuck_since') or 0))}"})
+    d = w.get("dropped")
+    if isinstance(d, dict) and int(d.get("n") or 0) > 0:
+        out.append({"sev": "med", "kind": "gate_events_dropped", "item": "arx-gate",
+                    "detail": tr("the gate's queue was full and it dropped {n} of the oldest things it had seen since "
+                                 "{at} (it counts what it drops)", n=int(d.get("n") or 0), at=_at(d.get("since"))),
+                    "why": tr("the gate decides faster than it can write down: a burst of activity, or a slow or full "
+                              "disk"),
+                    "fp_key": f"gate_events_dropped|{int(float(d.get('since') or 0))}"})
+    return out
+
+
 def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
     """En cada barrido del guardián: con la protección puesta (según la configuración con la que ARRANCÓ: cambiarla en
     disco no la quita) y sin ventana abierta, el drop-in está; si alguien lo quitó, vuelve y se avisa. 0.1.2: y si el
     gate se reinició con otras cuentas, también se avisa."""
     try:     # con o sin autoprotección: el gate es quien comprueba las cuentas
-        extra = gate_restart_findings(ask_gate({"op": "status"}))
+        st = ask_gate({"op": "status"})
+        extra = gate_restart_findings(st) + gate_health_findings(st)
     except Exception:  # noqa: BLE001 - mirar al gate nunca rompe el barrido
         extra = []
     try:     # verificación N1 y N2: ¿systemd sigue diciendo que el proceso principal es este, y sigue en su cgroup?
@@ -6691,6 +7352,8 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("selfprotect.keep_dropin", _err)
         pass
+    from arx import accounts
+    extra += accounts.untaken_findings()   # revisión S2: lo que el gate lleva rato sin tomar
     return extra + _keep_dropin(cfg_at_start)
 
 

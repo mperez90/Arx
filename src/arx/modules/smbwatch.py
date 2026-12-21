@@ -41,7 +41,6 @@ import ipaddress
 import json
 import os
 import re
-import shutil
 import subprocess
 import time
 
@@ -413,7 +412,7 @@ def account_sessions(run=None, now: float | None = None) -> dict[str, set[str]]:
     if _state["status"] is not None and mono - _state["status_at"] < STATUS_TTL_S:
         return _state["status"]
     run = run or runcmd.run
-    tool = shutil.which("smbstatus") or "/usr/bin/smbstatus"
+    tool = runcmd.tool("smbstatus") or "/usr/bin/smbstatus"
     text = ""
     for argv in ([tool, "-b", "--json"], [tool, "-b"]):
         try:
@@ -927,7 +926,7 @@ def _check(conf: str, run=None) -> bool:
     """testparm acepta el fichero y lee su log level (testparm solo enseña el nivel global, no el de cada clase: lo que
     se escribió lo dice el propio fichero)."""
     run = run or runcmd.run
-    tp = shutil.which("testparm") or "/usr/bin/testparm"
+    tp = runcmd.tool("testparm") or "/usr/bin/testparm"
     try:
         r = run([tp, "-s", "--parameter-name=log level", conf], capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.TimeoutExpired):

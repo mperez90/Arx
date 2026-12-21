@@ -24,6 +24,7 @@ from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from _debian_host import setUpModule, tearDownModule  # noqa: E402,F401 - un host Debian también en un runner RHEL
+from arx import runcmd  # noqa: E402
 import _settled  # noqa: E402
 
 DATA = os.path.join(os.path.dirname(__file__), "data")
@@ -85,7 +86,7 @@ class Base(unittest.TestCase):
         self.now = NOW
         for obj, name, value in (
                 (sensors, "AUDIT_LOG", self.log), (sensors, "AUDIT_CONF", os.path.join(d, "no-auditd.conf")),
-                (sensors.time, "time", lambda: self.now), (sensors.shutil, "which", lambda *a, **k: None),
+                (sensors.time, "time", lambda: self.now), (runcmd, "tool", lambda *a, **k: None),
                 (pkgdb, "owner", lambda path: self.owners.get(path)),
                 (provenance, "intact", lambda path, pkg: pkg not in self.not_intact),
                 (provenance, "signed_origin",

@@ -17,6 +17,7 @@ import tempfile  # noqa: E402
 import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
@@ -45,6 +46,7 @@ def tearDownModule():
 
 
 # ── B109 ───────────────────────────────────────────────────────────────────────────────────────────────────────────
+@_fakeproc.isolated
 class B109_AChrootOfTheHostIsNotAnEscape(unittest.TestCase):
     HOST_PID, HOST_MNT = "pid:[4026531836]", "mnt:[4026531841]"
 

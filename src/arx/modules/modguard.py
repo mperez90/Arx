@@ -28,7 +28,6 @@ import glob
 import lzma
 import os
 import re
-import shutil
 import struct
 import subprocess
 import time
@@ -86,7 +85,7 @@ def _signed(path: str) -> bool | None:
             import gzip
             with gzip.open(path) as f:
                 return f.read().endswith(SIG_MAGIC)
-        if path.endswith(".ko.zst") and shutil.which("zstd"):
+        if path.endswith(".ko.zst") and runcmd.tool("zstd"):
             r = runcmd.run(["zstd", "-dcq", path], capture_output=True, timeout=30)
             return r.returncode == 0 and r.stdout.endswith(SIG_MAGIC)
     except (OSError, lzma.LZMAError, ValueError, subprocess.TimeoutExpired):
@@ -95,7 +94,7 @@ def _signed(path: str) -> bool | None:
 
 
 def _signer(path: str) -> str | None:
-    if not shutil.which("modinfo"):
+    if not runcmd.tool("modinfo"):
         return None
     try:
         r = runcmd.run(["modinfo", "-F", "signer", path], capture_output=True, text=True, timeout=15)

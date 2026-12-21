@@ -91,6 +91,16 @@ PROGRESS_WAIT_S = 0.02
 _command_re: list = [None]
 
 
+def _expire(table: collections.OrderedDict, ttl: float, now: float, stamp=lambda v: v[0]) -> None:
+    """Lo que ya no vale (más viejo que su plazo) se olvida, no solo al llegar al tope: en orden de llegada, lo
+    caducado está al principio. Sin esto, estas tablas se quedaban llenas para siempre tras una ráfaga de exec."""
+    while table:
+        v = next(iter(table.values()))
+        if now - stamp(v) <= ttl:
+            break
+        table.popitem(last=False)
+
+
 def parse(data: bytes) -> list[tuple[int, int, int]]:
     """(máscara, fd, pid) de cada evento de un bloque leído de fanotify."""
     out, off = [], 0
@@ -186,9 +196,13 @@ def _snapshot(efd: int, pid: int, root: str) -> dict | None:
     match = _service_match(cg)
     if not match:
         if cg:  # leído y no es de un servicio: netlink no tiene que esperar un aviso que nunca se guardará
-            _rejected[pid] = time.monotonic()
-            if len(_rejected) > REJECTED_MAX:
-                _rejected.popitem(last=False)
+            now = time.monotonic()
+            with _lock:   # rejected() lo consume desde el hilo de netlink
+                _rejected.pop(pid, None)
+                _rejected[pid] = now
+                _expire(_rejected, REJECTED_TTL_S, now, stamp=lambda v: v)
+                if len(_rejected) > REJECTED_MAX:
+                    _rejected.popitem(last=False)
         return None
     st = _stat(pid)
     if not st:
@@ -210,7 +224,9 @@ def _snapshot(efd: int, pid: int, root: str) -> dict | None:
         "_captured_ns": time.monotonic_ns(), "_root": root,
     }
     _identities.pop(pid, None)
-    _identities[pid] = (time.monotonic(), {k: v for k, v in ev.items() if k not in ("exe", "_captured_ns")})
+    now = time.monotonic()
+    _identities[pid] = (now, {k: v for k, v in ev.items() if k not in ("exe", "_captured_ns")})
+    _expire(_identities, IDENTITY_TTL_S, now)
     while len(_identities) > IDENTITY_MAX:
         _identities.popitem(last=False)
     return ev
@@ -270,7 +286,8 @@ def take_exec_counts() -> dict[str, int]:
 def rejected(pid: int) -> bool:
     """¿El hilo de fanotify acaba de leer este exec y no era de un servicio? Se consume al preguntar. Solo vale lo
     reciente (REJECTED_TTL_S): un descarte viejo pudo ser de otro proceso con el mismo pid."""
-    at = _rejected.pop(pid, None)
+    with _lock:
+        at = _rejected.pop(pid, None)
     return at is not None and time.monotonic() - at <= REJECTED_TTL_S
 
 
@@ -479,6 +496,7 @@ def _note_shell(efd: int, pid: int) -> None:
     with _lock:
         _shells.pop(pid, None)
         _shells[pid] = rec
+        _expire(_shells, SHELL_TTL_S, rec[0])
         while len(_shells) > SHELLS_MAX:
             _shells.popitem(last=False)
 

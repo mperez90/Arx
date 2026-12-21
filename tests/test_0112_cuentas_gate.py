@@ -24,9 +24,11 @@ from arx import accounts, config, totp  # noqa: E402
 from arx.modules import pause, selfprotect, telegram  # noqa: E402
 from arx.modules import upgrade_permit as up  # noqa: E402
 from _cuentas_fake import AKEY, CLI, GATE, GUARD, KEY, LKEY, TestKey, _Gate, code_at  # noqa: E402,F401
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 
+@_fakeproc.isolated
 class RootWritesAnAccount(_Gate):
     """PoC B."""
 
@@ -110,6 +112,7 @@ class RootWritesAnAccount(_Gate):
         self.assertEqual(self.tampered(), [])
 
 
+@_fakeproc.isolated
 class OneVerifier(_Gate):
     def test_a_code_is_good_once_in_total(self):
         """01-L3: la terminal y el gate tenían cada uno su contador: el mismo código valía dos veces."""
@@ -160,6 +163,7 @@ class OneVerifier(_Gate):
         self.assertEqual(self.login("mperez", KEY), "mperez")
 
 
+@_fakeproc.isolated
 class KeysAtTheGate(_Gate):
     """PoC C, en el gate: el código calculado con el secreto de secrets.json y la clave ya no abren."""
 
@@ -204,6 +208,7 @@ class KeysAtTheGate(_Gate):
         self.assertFalse(self.ask({"op": "grant_check", "grant": g, "perm": "configure"})["ok"])
 
 
+@_fakeproc.isolated
 class AdoptingChanges(_Gate):
     def setUp(self):
         super().setUp()
@@ -521,6 +526,7 @@ class TheGateRestarted(_Gate):
         self.assertEqual(self.sweep(), [])
 
 
+@_fakeproc.isolated
 class RemovingArx(_Gate):
     """01-H3."""
 

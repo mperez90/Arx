@@ -107,10 +107,13 @@ def _names(gate: bool) -> tuple[str, str, str]:
         (REQUEST, "profile-", "profile-last.json")
 
 
-def request(seconds: int, gate: bool = False) -> dict:
-    """Lo que hace `arx profile`: deja la petición para el guardián (o el gate) en marcha."""
-    seconds = max(10, min(int(seconds), MAX_SECONDS))
+def request(seconds: int, gate: bool = False, memory: bool = False) -> dict:
+    """Lo que hace `arx profile`: deja la petición para el guardián (o el gate) en marcha. `memory`: qué memoria crece
+    (tracemalloc) en vez de en qué se gasta la CPU."""
+    seconds = max(10, min(int(seconds), MEMORY_MAX_SECONDS if memory else MAX_SECONDS))
     req = {"seconds": seconds, "at": time.time()}
+    if memory:
+        req["memory"] = True
     config.write_json(_path(_names(gate)[0]), req)
     return req
 
@@ -130,9 +133,16 @@ def maybe_start(gate: bool = False) -> bool:
         os.unlink(_path(_names(gate)[0]))
     except OSError:
         pass
+    memory = bool(req.get("memory"))
+    if memory and gate:
+        return False   # el gate contesta a fanotify con su memoria bloqueada (mlockall): tracemalloc ahí, no
+    try:   # la petición es un fichero: lo que diga se recorta aquí también, no solo en `request`
+        seconds = max(10, min(int(req["seconds"]), MEMORY_MAX_SECONDS if memory else MAX_SECONDS))
+    except (TypeError, ValueError, OverflowError):
+        return False
     _running.set()
-    threading.Thread(target=_run, args=(int(req["seconds"]),), kwargs={"gate": gate}, name="arx-profile",
-                     daemon=True).start()
+    kwargs = {"gate": gate, **({"memory": True} if memory else {})}
+    threading.Thread(target=_run, args=(seconds,), kwargs=kwargs, name="arx-profile", daemon=True).start()
     return True
 
 
@@ -241,12 +251,12 @@ def _count_spawns(counter: collections.Counter, lock: threading.Lock, callers: c
     return original, init
 
 
-def _run(seconds: int, gate: bool = False) -> None:
+def _run(seconds: int, gate: bool = False, memory: bool = False) -> None:
     _req, prefix, last = _names(gate)
     try:
-        report = measure(seconds)
+        report = measure_memory(seconds) if memory else measure(seconds)
         stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-        path = _path(f"{prefix}{stamp}.txt")
+        path = _path(f"{prefix}{'mem-' if memory else ''}{stamp}.txt")
         path.write_text(report, encoding="utf-8")
         os.chmod(path, 0o600)
         config.write_json(_path(last), {"file": str(path), "at": time.time()}, soft=True)
@@ -254,6 +264,11 @@ def _run(seconds: int, gate: bool = False) -> None:
         config.write_json(_path(last), {"error": f"{type(e).__name__}: {e}"[:300], "at": time.time()}, soft=True)
     finally:
         _running.clear()
+
+
+# el reloj y la espera de las medidas (aparte: las pruebas los cambian sin tocar el módulo time del proceso)
+_clock = time.monotonic
+_sleep = time.sleep
 
 
 def measure(seconds: int, hz: int = SAMPLE_HZ, cpu_ns=_thread_cpu_ns) -> str:
@@ -265,7 +280,7 @@ def measure(seconds: int, hz: int = SAMPLE_HZ, cpu_ns=_thread_cpu_ns) -> str:
     lock = threading.Lock()
     original, wrapped = _count_spawns(spawns, lock, callers)
     subprocess.Popen.__init__ = wrapped
-    t0, c0, tc0 = time.monotonic(), _process_cpu(), _threads_cpu()
+    t0, c0, tc0 = _clock(), _process_cpu(), _threads_cpu()
     samples: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     leaves: dict[str, collections.Counter] = collections.defaultdict(collections.Counter)
     busy_samples: collections.Counter = collections.Counter()
@@ -274,6 +289,7 @@ def measure(seconds: int, hz: int = SAMPLE_HZ, cpu_ns=_thread_cpu_ns) -> str:
     idents = {t.ident: t.name for t in threading.enumerate()}
     clocked = cpu_ns(me) is not None
     last_ns: dict[int, int] = {}
+    at_start: set[int] = set()                               # los hilos que ya estaban al empezar la ventana
     last_stack: dict[int, list[str] | None] = {}
     period = 1.0 / max(1, hz)
     _sections_start()
@@ -283,49 +299,68 @@ def measure(seconds: int, hz: int = SAMPLE_HZ, cpu_ns=_thread_cpu_ns) -> str:
         with lock:
             writes[(os.path.basename(str(path)), _caller(3))] += 1
     config._write_observers.append(on_write)
-    try:
-        end = t0 + seconds
-        while time.monotonic() < end:
-            for ident, frame in sys._current_frames().items():
-                if ident == me:
+
+    def take() -> None:
+        nonlocal idents
+        for ident, frame in sys._current_frames().items():
+            if ident == me:
+                continue
+            name = idents.get(ident)
+            if name is None:
+                idents = {t.ident: t.name for t in threading.enumerate()}
+                name = idents.get(ident, f"thread-{ident}")
+            total_samples[name] += 1
+            if clocked:
+                ns = cpu_ns(ident)
+                if ns is None:
                     continue
-                name = idents.get(ident)
-                if name is None:
-                    idents = {t.ident: t.name for t in threading.enumerate()}
-                    name = idents.get(ident, f"thread-{ident}")
-                total_samples[name] += 1
-                if clocked:
-                    ns = cpu_ns(ident)
-                    if ns is None:
-                        continue
-                    delta = ns - last_ns.get(ident, ns)
-                    last_ns[ident] = ns
-                    if delta <= 0:
-                        last_stack[ident] = None   # no gastó: ni se recorre su pila
-                        continue
-                    stack = _frames_key(frame)
-                    target = _charged(stack, last_stack.get(ident))
-                    last_stack[ident] = None if _idle(stack) else stack
-                    if target is None:
-                        unseen[name] += delta
-                        continue
-                    weight = delta
-                else:
-                    target = _frames_key(frame)
-                    if _idle(target):
-                        continue
-                    weight = 1
-                busy_samples[name] += weight
-                leaves[name][target[-1]] += weight
-                for fn in dict.fromkeys(target):
-                    samples[name][fn] += weight
-            time.sleep(period)
+                # un hilo que no estaba al empezar parte de 0 (su reloj de CPU empieza al nacer: lo gastado antes de
+                # su primera muestra también es de la ventana); uno que estaba, de su punto de partida. Un reloj que
+                # baja es otro hilo con el mismo identificador: también desde 0
+                prev = last_ns.get(ident, ns if ident in at_start else 0)
+                delta = ns - prev if ns >= prev else ns
+                last_ns[ident] = ns
+                if delta <= 0:
+                    last_stack[ident] = None   # no gastó: ni se recorre su pila
+                    continue
+                stack = _frames_key(frame)
+                target = _charged(stack, last_stack.get(ident))
+                last_stack[ident] = None if _idle(stack) else stack
+                if target is None:
+                    unseen[name] += delta
+                    continue
+                weight = delta
+            else:
+                target = _frames_key(frame)
+                if _idle(target):
+                    continue
+                weight = 1
+            busy_samples[name] += weight
+            leaves[name][target[-1]] += weight
+            for fn in dict.fromkeys(target):
+                samples[name][fn] += weight
+
+    try:
+        if clocked:
+            # el punto de partida de cada hilo, al empezar: con la máquina cargada, el muestreo puede tomar una sola
+            # muestra (o ninguna) en la ventana, y lo gastado antes de la primera se perdía entero
+            for ident in sys._current_frames():
+                if ident != me:
+                    at_start.add(ident)
+                    if (ns := cpu_ns(ident)) is not None:
+                        last_ns[ident] = ns
+        end = t0 + seconds
+        while _clock() < end:
+            take()
+            _sleep(period)
+        if clocked:
+            take()   # y lo gastado desde la última muestra hasta el final de la ventana
     finally:
         subprocess.Popen.__init__ = original
         sections = _sections_stop()
         if on_write in config._write_observers:
             config._write_observers.remove(on_write)
-    wall = time.monotonic() - t0
+    wall = _clock() - t0
     c1, tc1 = _process_cpu(), _threads_cpu()
     names.update({t.native_id: t.name for t in threading.enumerate() if getattr(t, "native_id", None)})
     tck = _clk()
@@ -387,6 +422,143 @@ def measure(seconds: int, hz: int = SAMPLE_HZ, cpu_ns=_thread_cpu_ns) -> str:
     return "\n".join(lines) + "\n"
 
 
+# ── memoria ─────────────────────────────────────────────
+# `arx profile --memory`: qué crece dentro del proceso, por línea de código. tracemalloc se enciende al empezar (si no
+# lo estaba ya, p. ej. con PYTHONTRACEMALLOC en un laboratorio) y solo ve lo reservado desde entonces: justo lo que
+# crece. Al final: la diferencia por línea y por pila entre la primera y la última instantánea, los objetos de cada
+# tipo que hay de más (gc), los hilos por nombre y la memoria del proceso y de su cgroup a cada minuto. Cuesta memoria
+# mientras dura (las pilas de lo reservado): por eso tiene su propio tope de tiempo y se apaga al acabar.
+MEMORY_MAX_SECONDS = 4 * 3600
+MEMORY_FRAMES = 12
+MEMORY_TOP = 40
+MEMORY_TRACES = 12
+
+
+def _status_kb() -> dict[str, int]:
+    out = {}
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                key, _sep, rest = line.partition(":")
+                if key in ("VmRSS", "RssAnon", "RssFile", "VmHWM", "Threads"):
+                    out[key] = int(rest.split()[0])
+    except (OSError, ValueError, IndexError):
+        pass
+    return out
+
+
+def _type_counts() -> collections.Counter:
+    import gc
+    c: collections.Counter = collections.Counter()
+    for o in gc.get_objects():
+        c[type(o).__qualname__] += 1
+    return c
+
+
+def _mem_line(t0: float) -> str:
+    import tracemalloc
+    from arx.modules import vitals
+    st, own = _status_kb(), vitals.own_memory()
+    traced = tracemalloc.get_traced_memory()[0] >> 10 if tracemalloc.is_tracing() else 0
+    cg = (f" · cgroup anon {own['anon'] >> 20} MiB file {own['file'] >> 20} MiB"
+          if own.get("anon") is not None else "")
+    return (f"  +{int(_clock() - t0):>6} s  rss {st.get('VmRSS', 0) >> 10} MiB  anon {st.get('RssAnon', 0) >> 10} MiB"
+            f"  traced {traced >> 10} MiB  threads {st.get('Threads', 0)}{cg}")
+
+
+def _mallinfo() -> dict | None:
+    """Lo que glibc tiene en sus arenas (mallinfo2, glibc ≥ 2.33): reservado, en uso, libre y en mmap."""
+    import ctypes
+    from arx.modules import vitals
+    lib = vitals._glibc()
+    if lib is None or not hasattr(lib, "mallinfo2"):
+        return None
+
+    class _MI(ctypes.Structure):
+        _fields_ = [(n, ctypes.c_size_t) for n in ("arena", "ordblks", "smblks", "hblks", "hblkhd", "usmblks",
+                                                     "fsmblks", "uordblks", "fordblks", "keepcost")]
+    try:
+        lib.mallinfo2.restype = _MI
+        mi = lib.mallinfo2()
+    except (OSError, AttributeError, ctypes.ArgumentError):
+        return None
+    return {"heap": mi.arena, "in_use": mi.uordblks, "free": mi.fordblks, "mmapped": mi.hblkhd}
+
+
+def _mallinfo_line(mi: dict | None) -> str:
+    if not mi:
+        return "  glibc: sin mallinfo2"
+    return (f"  glibc: arenas {mi['heap'] >> 20} MiB (en uso {mi['in_use'] >> 20} MiB, libre {mi['free'] >> 20} MiB)"
+            f" · mmap {mi['mmapped'] >> 20} MiB")
+
+
+def measure_memory(seconds: int, frames: int = MEMORY_FRAMES, step_s: float = 60.0) -> str:
+    """Mide `seconds` y devuelve el informe de qué memoria creció."""
+    import gc
+    import tracemalloc
+    started = not tracemalloc.is_tracing()
+    if started:
+        tracemalloc.start(frames)
+    try:
+        gc.collect()
+        types0, snap0 = _type_counts(), tracemalloc.take_snapshot()
+        # la ventana empieza con la foto de partida ya tomada: en un proceso con muchos objetos vivos, recogerlos y
+        # contarlos lleva segundos, y contados dentro la medida quedaba más corta que lo pedido (o sin ningún paso)
+        t0 = _clock()
+        curve = [_mem_line(t0)]
+        end = t0 + seconds
+        while _clock() < end:
+            _sleep(max(0.0, min(step_s, end - _clock())))
+            curve.append(_mem_line(t0))
+        gc.collect()
+        types1, snap1 = _type_counts(), tracemalloc.take_snapshot()
+        names = collections.Counter(t.name.rstrip("0123456789-_") or t.name for t in threading.enumerate())
+        garbage = len(gc.garbage)
+        overhead = tracemalloc.get_tracemalloc_memory()
+    finally:
+        if started:
+            tracemalloc.stop()
+    from arx.modules import vitals
+    mi_before = _mallinfo()
+    released = vitals.trim_malloc(force=True)
+    mi_after = _mallinfo()
+    flt = (tracemalloc.Filter(False, tracemalloc.__file__), tracemalloc.Filter(False, __file__))
+    snap0, snap1 = snap0.filter_traces(flt), snap1.filter_traces(flt)
+    by_line = snap1.compare_to(snap0, "lineno")
+    by_tb = snap1.compare_to(snap0, "traceback")
+    grew = sum(d.size_diff for d in by_line)
+    lines = [f"Arx · memoria durante {seconds} s (tracemalloc, {frames} marcos{'' if started else ', ya encendido'})",
+             f"  crecimiento trazado: {grew / 1048576:+.2f} MiB en {sum(d.count_diff for d in by_line):+d} bloques"
+             f" · gc.garbage {garbage} · lo que costó tracemalloc: {overhead >> 20} MiB",
+             _mallinfo_line(mi_before),
+             f"  malloc_trim al acabar: {(released or 0) >> 20} MiB devueltos al sistema", _mallinfo_line(mi_after),
+             "", "Memoria a cada paso:", *curve, "",
+             f"Lo que más creció, por línea (top {MEMORY_TOP}):"]
+    for d in by_line[:MEMORY_TOP]:
+        fr = d.traceback[0]
+        lines.append(f"  {d.size_diff / 1024:+10.1f} KiB {d.count_diff:+8d} bloques  ({d.size / 1024:.1f} KiB)  "
+                     f"{_short(fr.filename)}:{fr.lineno}")
+    lines += ["", f"Las pilas que más crecieron (top {MEMORY_TRACES}):"]
+    for d in by_tb[:MEMORY_TRACES]:
+        lines.append(f"  {d.size_diff / 1024:+10.1f} KiB {d.count_diff:+8d} bloques")
+        for fr in list(d.traceback)[-8:]:
+            lines.append(f"      {_short(fr.filename)}:{fr.lineno}")
+    diff = sorted(((types1[k] - types0.get(k, 0), k) for k in types1), reverse=True)
+    lines += ["", "Objetos de más, por tipo (gc):"]
+    lines += [f"  {n:+9d}  {k}  ({types1[k]})" for n, k in diff[:25] if n > 0]
+    lines += ["", "Hilos vivos al acabar: " + ", ".join(f"{k}×{v}" for k, v in names.most_common())]
+    return "\n".join(lines) + "\n"
+
+
+def _short(path: str) -> str:
+    """De la ruta, lo que dice el módulo (arx/modules/x.py, o el de la biblioteca estándar): nada del host."""
+    path = str(path)
+    i = path.rfind("/arx/")
+    if i >= 0:
+        return path[i + 1:]
+    return "/".join(path.split("/")[-2:])
+
+
 def last_report(gate: bool = False) -> tuple[str | None, str | None]:
     """(texto del último informe, error) para `arx profile`."""
     meta = config.read_json(_path(_names(gate)[2]), {}) or {}
@@ -402,8 +574,11 @@ def last_report(gate: bool = False) -> tuple[str | None, str | None]:
 SYSTEMCTL_TIMEOUT_S = 15
 
 
-def run_cli(seconds: int, wait: bool = True, gate: bool = False) -> int:
+def run_cli(seconds: int, wait: bool = True, gate: bool = False, memory: bool = False) -> int:
     from arx.i18n import tr
+    if memory and gate:
+        print(tr("the memory profile is for the guard only: the gate keeps its memory locked and answers the kernel"))
+        return 2
     if not (hasattr(os, "geteuid") and os.geteuid() == 0):
         print(tr("arx profile needs root (it reads Arx's state)"))
         return 2
@@ -423,7 +598,7 @@ def run_cli(seconds: int, wait: bool = True, gate: bool = False) -> int:
         return 1
     last = _names(gate)[2]
     before = (config.read_json(_path(last), {}) or {}).get("at", 0)
-    req = request(seconds, gate=gate)
+    req = request(seconds, gate=gate, memory=memory)
     print(tr("profile requested for {s} s: the gate starts it within 2 s", s=req["seconds"]) if gate else
           tr("profile requested for {s} s: the guard starts it at its next sweep (30 s at most)", s=req["seconds"]))
     if not wait:

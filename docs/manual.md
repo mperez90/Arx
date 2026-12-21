@@ -1353,6 +1353,7 @@ The keys:
 | `pkgseal.snapshot` | true / false | false | check package versions no signed index keeps any more against the distribution's archives (snapshot.debian.org, Launchpad, snapshot.ubuntu.com), which then see which versions this server runs |
 | `ports.bind_trace` | on / off | on | see in the kernel which program opens each listening port |
 | `protect.tpm_strict` | true / false | false | the kernel denies the TPM to whatever is neither Arx nor a known TPM user; off, it is alerted (11.16) |
+| `protect.slice_writer` | auto / kubelet / none | auto | who writes `memory.max` and `pids.max` of `system.slice` outside systemd (kubelet with the cgroupfs driver): those two are then warned about instead of put back and guarded in the kernel; `auto` only recognizes a real kubelet that says it uses cgroupfs |
 | `public_ports` | port, port… | — | public ports: a scan never cuts new connections to them (the ones many networks reach are found by themselves) |
 | `ransomware.canaries` | true / false | true | bait files an encryptor finds first |
 | `ransomware.canary_max_dirs` | 10–5000 | 500 | at most this many directories get a bait file |
@@ -2939,18 +2940,24 @@ arx metrics --from summary.json --html index.html # a summary from another serve
   attacker's hands, so `--from` checks the whole file (schema, types, ranges, technique ids) and refuses it whole if
   anything does not fit; it never publishes "what could be read".
 
-### 11.7 `arx profile`: where the guard spends its CPU
+### 11.7 `arx profile`: where the guard spends its CPU and what memory grows
 
 ```bash
 sudo arx profile --seconds 300   # measured inside the running service, without restarting it
 sudo arx profile --no-wait       # leave the request and come back later
 sudo arx profile --last          # the last report
+sudo arx profile --memory --seconds 3600   # what memory grows instead of the CPU (the guard only)
 ```
 
 The guard takes the request at its next sweep and, for that long, measures the CPU of each of its
 threads, of the programs it runs (`nft`, `auditctl`, `ss`…) and how many it runs, and samples where
 each thread spends it. The report stays in Arx's state, readable only by root, and holds only names of
 Arx's own functions. Useful when Arx costs more than it should on a host; attach it to a report.
+
+With `--memory`, the guard traces its allocations for that long (Python's `tracemalloc`) and reports what grew by line
+of code and by stack, the extra objects by type, the memory of the process and of its cgroup at each minute and what
+the C allocator keeps. Tracing costs memory and CPU while it lasts; it stops on its own at the end. `arx doctor`
+suggests it when the guard's memory is close to its cap.
 
 ### 11.8 `arx doctor`: is Arx really protecting this server?
 
@@ -2966,7 +2973,9 @@ It checks the version, the 24/7 service and the age of its last sweep, the proce
 sensitive-file watchers, auditd and its rules, the isolation of helpers, the baseline, that Arx itself
 was not changed, the model, the alert channels, the improvement program, SELinux and AppArmor (`mac`: the
 mode, any domain made permissive, how many profiles enforce, and whether the policy denied Arx anything) and
-the host (clock, disk, nftables, cgroup v2), and that the key of Arx's repository on this server is the one of this
+the host (clock, disk, nftables, cgroup v2, and each program Arx uses that is only outside the system folders,
+such as a docker from snap or a zfs built by hand, with what Arx does not do because of it; a file the system proxy
+or language would come from that is not only root's; and whether only root can write in /usr/local), and that the key of Arx's repository on this server is the one of this
 version (`repo_keys`). Each problem comes with the one command that fixes it. Exit code: 0 everything
 ok, 1 warnings, 2 failures, so it can run from cron or a monitor.
 
@@ -3959,7 +3968,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx network` | `status`, `join`, `leave`, `sync`, `reviews`, `preview <ref>` | the Arx network (peer jury) |
 | `arx proposals` | `list`, `apply <id>`, `revert <id>` | what Arx suggests (an account: section 7.12) |
 | `arx metrics` | `--days <n>`, `--json`, `--public`, `--html <file>`, `--from <file>`, `--title <text>` | noise on this host; what Arx did here, in public (section 11.6) |
-| `arx profile` | `--seconds <n>`, `--no-wait`, `--last`, `--gate` | where the running guard spends its CPU |
+| `arx profile` | `--seconds <n>`, `--no-wait`, `--last`, `--gate`, `--memory` | where the running guard spends its CPU, or what memory grows |
 | `arx doctor` | `--json`, `--model`, `--send-test`, `--network` | what fails and how to fix it |
 | `arx notify` | `test` | test the alert channels |
 | `arx telemetry` | `status`, `show`, `enable`, `disable`, `send`, `ask` | improvement program |

@@ -11,6 +11,8 @@ import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
 from _core_fixture import _isolate, _settled, setUpModule, tearDownModule  # noqa: E402,F401
+from arx import runcmd  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 class BaselineTests(unittest.TestCase):
@@ -215,6 +217,7 @@ class ProcfsPortsTests(unittest.TestCase):
         self.assertEqual(recon._procfs_host("0A000001"), "0A000001")  # iface: hex crudo
 
 
+@_fakeproc.isolated
 class ConnOwnersTests(unittest.TestCase):
     """Correlación conexión→proceso por inode de socket (base del L6)."""
 
@@ -260,6 +263,7 @@ class ConnOwnersTests(unittest.TestCase):
         self.assertEqual(ev[0]["target"]["pids"], [10, 11])
 
 
+@_fakeproc.isolated
 class AuditLogTailTests(unittest.TestCase):
     """B50: `ausearch --checkpoint` no entregaba los eventos nuevos en auditd 4.0 (Debian 13, medido); Arx sigue el
     log de auditd por su cuenta, como el JSONL de Falco: sin historia al empezar, sin perder ni repetir eventos."""
@@ -359,7 +363,7 @@ class AuditLogTailTests(unittest.TestCase):
             n = kw["input"].count("type=SYSCALL")
             return mock.Mock(returncode=0, stdout="".join(f"At 06:58:40 www-data opened-file #{i}\n"
                                                           for i in range(n)))
-        with mock.patch.object(self.s.shutil, "which", return_value="/usr/sbin/ausearch"), \
+        with mock.patch.object(runcmd, "tool", return_value="/usr/sbin/ausearch"), \
                 mock.patch.object(self.s.subprocess, "run", side_effect=fake_run):
             got = self.s.read_auditd_events()
         self.assertEqual([e["kind"] for e in got], ["auditd", "canary"])
@@ -368,7 +372,7 @@ class AuditLogTailTests(unittest.TestCase):
         self.assertIn('name="/etc/passwd"', fed[0][1])
         self.assertNotIn("-k", fed[0][0])  # nada de buscar en el log ni de checkpoints
         self.write(self.event(602, key="arx_canary", name="/root/.aws/credentials"))
-        with mock.patch.object(self.s.shutil, "which", return_value=None):
+        with mock.patch.object(runcmd, "tool", return_value=None):
             got = self.s.read_auditd_events()
         self.assertEqual(len(got), 1)
         self.assertIn("/usr/bin/cat", got[0]["detail"])
@@ -383,7 +387,7 @@ class AuditLogTailTests(unittest.TestCase):
         done = [l.replace("success=no exit=-13", "success=yes exit=0") for l in
                 self.event(702, key="arx_ident", name="/etc/passwd")]
         self.write(gone + perm + done)
-        with mock.patch.object(self.s.shutil, "which", return_value=None):
+        with mock.patch.object(runcmd, "tool", return_value=None):
             got = self.s.read_auditd_events()
         self.assertEqual(len(got), 2)
         self.assertFalse([e for e in got if "sudoers.d/" in e["detail"]])

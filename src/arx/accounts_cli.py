@@ -18,7 +18,6 @@ from __future__ import annotations
 import argparse
 import os
 import secrets
-import shutil
 import subprocess
 import sys
 
@@ -168,7 +167,7 @@ def show_totp(name: str, secret: str) -> None:
     import socket
     uri = totp.uri(secret, f"{name}@{socket.gethostname()}")
     print(tr("\nAdd this account to your authenticator app (Google Authenticator, Microsoft Authenticator…):"))
-    if shutil.which("qrencode") and sys.stdout.isatty():
+    if runcmd.tool("qrencode") and sys.stdout.isatty():
         try:   # el QR es una ayuda: la clave y el enlace salen igual
             runcmd.run(["qrencode", "-t", "ANSIUTF8", uri], check=False, timeout=QR_TIMEOUT_S)
         except (OSError, subprocess.TimeoutExpired):

@@ -350,10 +350,12 @@ writes it as a static page with a strict CSP and no JavaScript;
 .B \-\-from
 checks a summary from another server in full before drawing it.
 .TP
-.BR "profile " [ "\-\-seconds \fIn\fP" ] " " [ \-\-no\-wait ] " " [ \-\-last ]
+.BR "profile " [ "\-\-seconds \fIn\fP" ] " " [ \-\-no\-wait ] " " [ \-\-last ] " " [ \-\-gate ] " " [ \-\-memory ]
 Where the running guard spends its CPU, measured inside the service without restarting it: CPU of each thread and of
-the programs it runs, how many it runs, and sampled stacks of each thread. The report stays in Arx's state, readable
-only by root.
+the programs it runs, how many it runs, and sampled stacks of each thread. With
+.BR \-\-memory ,
+what memory grows instead (tracemalloc, by line of code and by stack; the guard only).
+The report stays in Arx's state, readable only by root.
 .TP
 .BR "verify-disk " [ \fIdevice\fR ] " " [ \-\-manifest " " \fIfile\fR ] " " [ \-\-make\-manifest " " \fIfile\fR ] " " [ \-\-json ]
 Checks a server's disk from outside it (a rescue system, or another machine with an image): reads the ext2/3/4 file

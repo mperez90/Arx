@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import ext4hash, gate, ransomcanary, ransomware  # noqa: E402
 from pidfd_shim import legacy_signals  # noqa: E402  (0.1.2, 03-H15: el gate señala por procsig, no por os.kill)
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 # un descriptor que no puede estar abierto (por encima de cualquier RLIMIT_NOFILE): el gate hace fstat del cebo, y con
@@ -153,6 +154,7 @@ class Placement(Base):
         self.assertEqual(ransomcanary.mount_types(t.name), {"/": "ext4", "/srv/mis datos": "xfs"})
         self.assertEqual(ransomcanary.fs_of("/srv/mis datos/a/b", ransomcanary.mount_types(t.name)), "xfs")
 
+@_fakeproc.isolated
 @legacy_signals
 class TheGateDecides(Base):
     def syscall(self, text):

@@ -30,8 +30,10 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from _fulldisk import FullDisk  # noqa: E402
 
+from arx import runcmd  # noqa: E402
 from arx import config  # noqa: E402
 from arx.modules import response  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 DEAD_PID = 4_194_000 + 777   # por encima de pid_max por defecto (4194304 en 64 bits): nunca un proceso vivo
 
@@ -95,6 +97,7 @@ class Base(unittest.TestCase):
                 pass
 
 
+@_fakeproc.isolated
 class IntentBeforeAction(Base):
     def test_an_ip_block_is_written_down_before_nft_and_replaced_after(self):
         status, revert = response._execute_tier1(brute("198.51.100.20"), {}, ttl_min=60)
@@ -176,6 +179,7 @@ class IntentBeforeAction(Base):
         self.assertEqual([b["revert"]["pids"] for b in response._load_intents()], [[4244]])
 
 
+@_fakeproc.isolated
 class NowhereToWrite(Base):
     """Disco lleno y /run que no admite nada: solo lo que el kernel deshace solo, con plazo corto."""
 
@@ -212,7 +216,7 @@ class NowhereToWrite(Base):
     def test_a_ufw_rule_is_not_added_without_a_record(self):
         self.patch(response, "_nft_available", lambda: False)
         self.patch(response, "_ufw_active", lambda: True)
-        self.patch(response.shutil, "which", lambda c: f"/usr/sbin/{c}")
+        self.patch(runcmd, "tool", lambda c: f"/usr/sbin/{c}")
         with FullDisk(os.environ["ARX_STATE_DIR"], free=0):
             status, revert = response._execute_tier1(brute("198.51.100.22"), {}, ttl_min=60)
         self.assertIsNone(revert)
@@ -316,6 +320,7 @@ class Reconcile(Base):
         self.assertFalse([c for c in self.calls if c[:3] == ["nft", "add", "element"] and "198.51.100.33" in c[-1]])
 
 
+@_fakeproc.isolated
 class ExceptionsMidway(Base):
     """Revisión D: si algo lanza a mitad, se comprueba en el momento si llegó a hacerse (poc_writeahead D, D')."""
 
@@ -463,7 +468,7 @@ class Orphans(Base):
             "[Service]\nNFTSet=\nNFTSet=cgroup:inet:admin:web\nNFTSet=cgroup:inet:arx:confined2\n")
         self.patch(response, "_SYSTEMD_DIR", str(sysd))
         self.patch(response, "_SYSTEMD_CONTROL_DIR", str(ctl))
-        self.patch(response.shutil, "which", lambda c: f"/usr/sbin/{c}")
+        self.patch(runcmd, "tool", lambda c: f"/usr/sbin/{c}")
         response._save_blocks([{"fp": "m", "expires_at": None, "revert": {
             "tool": "confine", "exe": None, "scopes": [],
             "units": [{"unit": "mio.service", "path": "system.slice/mio.service", "set": "confined2"}]}},
@@ -504,7 +509,7 @@ class Orphans(Base):
 
     def test_a_block_registered_meanwhile_is_not_swept(self):
         """N8: se relee bajo el cerrojo justo antes de cada borrado."""
-        self.patch(response.shutil, "which", lambda c: f"/usr/sbin/{c}")
+        self.patch(runcmd, "tool", lambda c: f"/usr/sbin/{c}")
         status = "[ 1] Anywhere                   DENY IN     203.0.113.30               # arx\n"
 
         def run(argv, **kw):

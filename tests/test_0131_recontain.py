@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import _intrusion_base as T  # noqa: E402
 from arx.modules import intrusion, response  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 BAIT = "/srv/empresa/contabilidad/cebo.docx"   # la ruta no importa aquí: lo que se prueba es la decisión
 
@@ -32,6 +33,7 @@ def bait(pid):
             "target": {"exe": "/usr/sbin/smbd", "pids": [pid], "path": BAIT}}
 
 
+@_fakeproc.isolated
 class HumanDecisionStands(T.Base):
     def setUp(self):
         super().setUp()

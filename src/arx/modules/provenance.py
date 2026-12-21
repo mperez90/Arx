@@ -16,7 +16,6 @@ from __future__ import annotations
 import glob
 import os
 import re
-import shutil
 import stat as stat_mod
 import subprocess
 import time
@@ -122,7 +121,7 @@ def _q(argv: list[str], timeout: int = 10, strict: bool = False, ok: tuple = (0,
     Con `strict`, un código fuera de `ok` o la falta de respuesta lanzan NoAnswer en vez de devolver None."""
     try:
         r = runcmd.run(argv, capture_output=True, text=True, errors="replace", timeout=timeout,
-                            env={**os.environ, "LC_ALL": "C", "LANG": "C"}, via="maintenance")
+                            env={"LC_ALL": "C", "LANG": "C"}, via="maintenance")
     except (maintenance.MaintenanceUnavailable, subprocess.TimeoutExpired) as e:
         if strict:
             raise NoAnswer(f"{os.path.basename(argv[0])}: {e}") from e
@@ -141,7 +140,7 @@ def available() -> bool:
     (rpmdb.sqlite, leída en proceso)."""
     if pkgdb.backend() == "rpm":
         return True
-    return bool(shutil.which("dpkg-query") and shutil.which("apt-cache") and os.path.isdir(DPKG_INFO))
+    return bool(runcmd.tool("dpkg-query") and runcmd.tool("apt-cache") and os.path.isdir(DPKG_INFO))
 
 
 _variants = pkgdb.variants  # la misma ruta antes y después de la fusión de /usr

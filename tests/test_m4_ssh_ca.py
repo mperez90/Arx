@@ -223,7 +223,7 @@ class SshdTRuns(unittest.TestCase):
 
     def test_it_returns_the_text_on_success(self):
         out = types.SimpleNamespace(returncode=0, stdout="port 22\n", stderr="")
-        with mock.patch("shutil.which", lambda n: "/usr/sbin/sshd"), \
+        with mock.patch("arx.runcmd.tool", lambda n: "/usr/sbin/sshd"), \
                 mock.patch("subprocess.run", return_value=out) as run:
             self.assertEqual(self.i._sshd_T(), "port 22\n")
         self.assertEqual(run.call_args.args[0], ["/usr/sbin/sshd", "-T"])
@@ -231,11 +231,11 @@ class SshdTRuns(unittest.TestCase):
 
     def test_a_failure_is_none(self):
         bad = types.SimpleNamespace(returncode=255, stdout="", stderr="Missing privilege separation directory")
-        with mock.patch("shutil.which", lambda n: "/usr/sbin/sshd"), mock.patch("subprocess.run", return_value=bad):
+        with mock.patch("arx.runcmd.tool", lambda n: "/usr/sbin/sshd"), mock.patch("subprocess.run", return_value=bad):
             self.assertIsNone(self.i._sshd_T())
-        with mock.patch("shutil.which", lambda n: "/usr/sbin/sshd"), mock.patch("subprocess.run", side_effect=OSError):
+        with mock.patch("arx.runcmd.tool", lambda n: "/usr/sbin/sshd"), mock.patch("subprocess.run", side_effect=OSError):
             self.assertIsNone(self.i._sshd_T())
-        with mock.patch("shutil.which", lambda n: None), mock.patch("os.path.exists", lambda p: False):
+        with mock.patch("arx.runcmd.tool", lambda n: None), mock.patch("os.path.exists", lambda p: False):
             self.assertIsNone(self.i._sshd_T())
 
 
@@ -563,7 +563,7 @@ class JournalOnlyTrustsSshdItself(unittest.TestCase):
 
         socket = os.path.join(self.d, "journal-socket")
         open(socket, "w").close()
-        for p in (mock.patch("shutil.which", lambda n: "/usr/bin/" + n),
+        for p in (mock.patch("arx.runcmd.tool", lambda n: "/usr/bin/" + n),
                   mock.patch.object(self.s, "JOURNAL_SOCKET", socket),
                   mock.patch("subprocess.run", run),
                   mock.patch.object(self.s, "sshd_exes_filter", lambda: ["/usr/sbin/sshd", "/usr/lib/openssh/sshd-session"])):

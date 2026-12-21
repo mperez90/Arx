@@ -17,7 +17,6 @@ from __future__ import annotations
 
 import os
 import re
-import shutil
 import struct
 import subprocess
 
@@ -475,15 +474,15 @@ def remove(name: str) -> bool:
 # ── en el análisis ───────────────────────────────────────────────────────────
 def _system_yara(path: str) -> list[dict] | None:
     """Con el programa yara instalado, él decide (todo YARA). None si no está o falla."""
-    exe = shutil.which("yara")
+    exe = runcmd.tool("yara")   # el del sistema (SYSTEM_PATH), nunca el primero del PATH del proceso
     fs = files()
     if not exe or not fs:
         return None
     hits = []
     for f in fs:
-        try:
-            r = runcmd.run([exe, "--no-warnings", f, path], capture_output=True, text=True,
-                               timeout=YARA_TIMEOUT_S)
+        try:   # por su ruta y con el entorno mínimo: runcmd.run
+            r = runcmd.run(["yara", "--no-warnings", f, path], capture_output=True, text=True,
+                           timeout=YARA_TIMEOUT_S)
         except (OSError, subprocess.TimeoutExpired):
             return None
         if r.returncode != 0:

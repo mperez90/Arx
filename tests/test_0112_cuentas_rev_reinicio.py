@@ -17,6 +17,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from arx import accounts, config, totp  # noqa: E402
 from arx.modules import selfprotect  # noqa: E402
 from test_0112_cuentas_gate import KEY, LKEY, _Gate, code_at  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 class _Restart(_Gate):
@@ -65,6 +66,7 @@ class S3_TheFingerprintCoversTheWholePhoto(_Restart):
         self.assertTrue(self.sweep())
 
 
+@_fakeproc.isolated
 class S3_StopPolicyFollowsTheGateTheGuardianSaw(_Restart):
     def decide(self, policy):
         with mock.patch.object(selfprotect, "shutting_down", lambda: False), \
@@ -158,6 +160,7 @@ class _Tainted(_Restart):
             return policy.decide()
 
 
+@_fakeproc.isolated
 class ON3_ATaintedGate(_Tainted):
     """Verificación O-N3: tras un reinicio del gate con otras cuentas (también el camino documentado: recrear las cuentas
     perdidas y reiniciarlo), el guardián no acepta sus ventanas hasta reiniciarse, y con el bpf eso es un reinicio del
@@ -220,6 +223,7 @@ class _RootsGate(_Tainted):
         return self.decide(selfprotect.StopPolicy(config.load_config())) == "unlocked"
 
 
+@_fakeproc.isolated
 class VF_N2_OnlyAnAccountFromBeforeVouches(_RootsGate):
     """Verificación final N2 (poc_trust.py): root borra las cuentas, crea un superadmin suyo, reinicia el gate (el
     guardián lo marca «tainted»), responde de él con SU cuenta (`arx protect trust`) y abre la ventana: StopPolicy decía
@@ -293,6 +297,7 @@ class VF_N2_OnlyAnAccountFromBeforeVouches(_RootsGate):
         self.assertEqual(self.ask({"op": "trust", **creds.gate})["why"], "unknown")
 
 
+@_fakeproc.isolated
 class VF2_TaintSurvivesBothRestarting(_RootsGate):
     """Verificación de 7db36d6 (test_probe_n2.py): el guardián se reinicia (el núcleo lo mata por memoria) y, mientras
     systemd espera RestartSec, root reinicia el gate otra vez: el gate pierde lo que el guardián le dijo, el fichero
@@ -450,6 +455,7 @@ class N1_EveryUnexplainedRestartOfTheGateIsTold(_Restart):
         self.assertEqual(self.sweep(), [])
 
 
+@_fakeproc.isolated
 class S3_TheVerifierStateSurvivesARestart(_Restart):
     def test_a_used_code_stays_used_and_a_wait_stays(self):
         self.start()

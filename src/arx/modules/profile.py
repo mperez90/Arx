@@ -32,7 +32,6 @@ import os
 import queue
 import random
 import re
-import shutil
 import subprocess
 import sys
 import threading
@@ -1384,7 +1383,7 @@ def nft_text(path: str, s: dict, watched: str = "watched2") -> str:
 
 
 def dropin_text(file: str) -> str:
-    nft = shutil.which("nft") or "/usr/sbin/nft"
+    nft = runcmd.tool("nft") or "/usr/sbin/nft"
     # «-» el fallo no impide el arranque (la tabla puede no existir aún en el boot);
     # «+» corre como root: con User=www-data el ExecStartPre heredaría ese usuario y no
     # podría leer el archivo (dir 0700) ni tocar nft sin CAP_NET_ADMIN (B55, prueba real F2)
@@ -1673,7 +1672,7 @@ def _unit_execs(unit: str) -> set[str]:
                         "ExecStop,ExecStopPost,ExecCondition"]) or ""
     paths = set(re.findall(r"\bpath=(/\S+)", out))
     paths |= {"/usr/lib/systemd/systemd-executor", "/lib/systemd/systemd-executor",
-              shutil.which("nft") or "/usr/sbin/nft"}  # el drop-in de Arx recarga su lista con nft
+              runcmd.tool("nft") or "/usr/sbin/nft"}  # el drop-in de Arx recarga su lista con nft
     paths |= {os.path.realpath(p) for p in paths}
     _unit_exec_cache[unit] = (time.monotonic(), paths)
     return paths

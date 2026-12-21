@@ -14,6 +14,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.ai import operator  # noqa: E402
 from _operator_fake import FakeEng, _Op, final  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 FACTS = ["F1"]
 
@@ -31,6 +32,7 @@ class Roles:
         return self.engines.get(role, self.first)
 
 
+@_fakeproc.isolated
 class Deliberation(_Op):
     CFG = {"ai": {"deliberation": True, "levels": {"crit": 3, "high": 3}, "shadow": False}}
 
