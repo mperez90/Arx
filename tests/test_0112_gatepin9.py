@@ -12,6 +12,7 @@ os.environ["ARX_LANG"] = "es"
 
 import contextlib  # noqa: E402
 import io  # noqa: E402
+import struct  # noqa: E402
 import sys  # noqa: E402
 import types  # noqa: E402
 import unittest  # noqa: E402
@@ -386,6 +387,34 @@ class TheMergedSetKnowsItsSchema(unittest.TestCase):
             h.close()
         self.assertIn(900, closed)
         self.assertEqual(len(closed), 3 + 1 + len(bpflsm.SEC_LINKS))
+
+
+class EarlierProgramsAreKnown(unittest.TestCase):
+    OFF = {"group_leader": 1, "start": 2, "f_inode": 3, "i_ino": 4, "i_sb": 5, "s_dev": 6, "d_inode": 7, "mnt_sb": 8,
+           "map_id": 9, "i_generation": 10, "tgid": 11}
+    M = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8}
+
+    def files_lookups(self, code):
+        n = len(code) // 8
+        return sum(1 for i in range(n) if code[8 * i] == 0x18 and code[8 * i + 1] >> 4 == 1 and
+                   struct.unpack_from("<i", code, 8 * i + 4)[0] == self.M["files"])
+
+    def test_the_schema_1_open_is_an_earlier_program(self):
+        for link in ("l_open", "l_ioctl", "l_lock"):
+            self.assertIn(bpflsm.sec_open_program_v1, bpflsm.SEC_OLD_BUILDS[link])
+        self.assertIn(bpflsm.sec_pin_program, bpflsm.SEC_OLD_BUILDS["l_rename"])
+        v1 = bpflsm.sec_open_program_v1(self.OFF, self.M)
+        self.assertEqual(self.files_lookups(v1), 1, "esquema 1: una búsqueda, sin generación")
+        self.assertEqual(self.files_lookups(bpflsm.sec_open_program(self.OFF, self.M)), 2)
+        self.assertNotEqual(v1, bpflsm._sec_open_v1_gate(self.OFF, self.M), "con el relevo y sin él")
+
+
+class TheGateStateKeepsTheOrigins(unittest.TestCase):
+    def test_written_and_read(self):
+        import inspect
+        self.assertIn('"tpm_origins"', inspect.getsource(selfprotect.Keeper._persist_auth))
+        self.assertIn('d.get("tpm_origins")', inspect.getsource(selfprotect.Keeper._load_auth))
+        self.assertIn('d.get("tpm_origins")', inspect.getsource(selfprotect.Keeper._recheck_auth))
 
 
 if __name__ == "__main__":

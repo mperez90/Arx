@@ -941,7 +941,7 @@ GEN_SCHEMA = 2             # desde aquí los programas buscan la generación en 
 # 0.1.2 (gatepin): el relevo del gate en una actualización (gaterelay) se registra con su propio rol: pide los mapas del
 # conjunto como el guardián, y nadie de fuera (ni pid 1) lo mata, lo para ni lo traza (sec_kill/sec_ptrace)
 ROLE_RELAY = 5
-SEC_OPTIONAL = ("kill", "ptrace", "ioctl", "lock")   # si un núcleo no los acepta, el conjunto se crea igual (sin la
+SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock")   # si un núcleo no los acepta, el conjunto se crea igual (sin la
 #                                                     guarda del relevo; sin la de ioctl y bloqueos, el relevo no da el
 #                                                     reto y no atiende cuentas)
 RELAY_OK_SIGNALS = (0, 17, 18, 23, 28, 15, 2)   # las inofensivas, y SIGTERM y SIGINT (decide él: StopPolicy)
@@ -963,7 +963,7 @@ def sec_offsets(btf: BTF) -> dict | None:
                 "i_generation": btf.member("inode", "i_generation"),
                 "d_inode": btf.member("dentry", "d_inode"), "mnt_sb": btf.member("vfsmount", "mnt_sb"),
                 "map_id": btf.member("bpf_map", "id"), "tgid": btf.member("task_struct", "tgid")})
-    return out if all(v is not None for k, v in out.items() if k not in SEC_OPTIONAL) else None
+    return out if all(v is not None for k, v in out.items() if k not in SEC_OPTIONAL_HOOKS) else None
 
 
 def _sec_who(off: dict, who_fd: int, roles: tuple, yes: str) -> list:
@@ -1445,8 +1445,36 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 # file_ioctl(file, cmd, arg) y file_lock(file, cmd): el primer argumento es el mismo que el de file_open
                 ("ioctl", "l_ioctl", sec_open_program, b"arx_sec_ioctl"),
                 ("lock", "l_lock", sec_open_program, b"arx_sec_lock"))
+def sec_open_program_v1(off: dict, m: dict, roles: tuple = (ROLE_GATE, ROLE_RELAY)) -> bytes:
+    """El de file_open (y file_ioctl, file_lock) del esquema 1: una sola búsqueda en `files`, sin generación. Con el
+    relevo (gatepin) o sin él (la versión de release: solo el gate)."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(1, 6, 0),                       # file
+        ldx_dw(2, 1, off["f_inode"]),
+        ldx_dw(8, 2, off["i_ino"]),
+        stx_dw(10, 8, -40),
+        ldx_dw(3, 2, off["i_sb"]),
+        ldx_w(9, 3, off["s_dev"]),
+        stx_w(10, 9, -32),
+        st_w(10, -28, 0),
+        ld_map_fd(1, m["files"]),
+        mov_reg(2, 10), add_imm(2, -40),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        *_sec_who(off, m["who"], roles, "allow"),
+        mov_imm(7, SECRET_MARK),
+        *_sec_tail(m["tries"]),
+    ])
+
+
+def _sec_open_v1_gate(off: dict, m: dict) -> bytes:
+    return sec_open_program_v1(off, m, (ROLE_GATE,))
+
+
 # programas de versiones anteriores de Arx (sus constructores): un conjunto que los lleve recibe los de esta (mend)
-SEC_OLD_BUILDS = {"l_rename": (sec_pin_program,)}
+SEC_OLD_BUILDS = {"l_rename": (sec_pin_program,), "l_open": (sec_open_program_v1, _sec_open_v1_gate),
+                  "l_ioctl": (sec_open_program_v1,), "l_lock": (sec_open_program_v1,)}
 MEND_SUFFIX = "-new"        # el nombre temporal al reponer un enlace fijado (bpffs niega los nombres con punto)
 BPF_LINK_TYPE_TRACING = 2
 
@@ -1645,8 +1673,16 @@ PIN_PREFIX = "arx-sec-"  # bpffs no admite puntos en los nombres (EPERM)
 # programa escribe en ellos (los nuestros solo los leen); `tries` sí lo escriben nuestros programas.
 SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_SEC_FILES, b"arx_sec_files"),
                  "pins": (16, 4, MAX_PINS, b"arx_sec_pins"), "ids": (4, 4, MAX_IDS, b"arx_sec_ids"),
-                 "occupied": (4, 4, 1, b"arx_sec_occ"), "tries": (4, TRIES_VALUE, MAX_DENIED, b"arx_sec_tries")}
-SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied")
+                 "occupied": (4, 4, 1, b"arx_sec_occ"), "tries": (4, TRIES_VALUE, MAX_DENIED, b"arx_sec_tries"),
+                 "episode": (16, 40, 16, b"arx_sec_epis")}
+SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode")
+# tmpleak5: el episodio del gate sin poder guardar sus contadores (P5), donde root no lo quita con el gate parado: un
+# mapa más del conjunto, fijado en su directorio (no se quita ni se mueve) y en `ids` (solo el gate o el guardián lo
+# escriben). Clave {tipo, 0, id del episodio}: EPISODE_OPEN con {desde, sha256 de la marca de /run} mientras dura;
+# EPISODE_SEEN, el de otro conjunto (que ya no se puede escribir) que un gate ya tuvo en cuenta. Un conjunto de antes,
+# sin este mapa, sigue valiendo (opcional al adoptarlo y en el relevo)
+SEC_OPTIONAL = ("episode",)
+EPISODE_OPEN, EPISODE_SEEN = 1, 2
 
 
 def pin_root() -> str:
@@ -1663,6 +1699,50 @@ def secret_sets(root: str | None = None) -> list[str]:
     except OSError:
         return []
     return [os.path.join(root, n) for n in sorted(names, key=lambda n: (len(n), n))]
+
+
+def episode_key(kind: int, eid: int) -> bytes:
+    return struct.pack("<IIQ", int(kind), 0, int(eid))
+
+
+def episode_value(since: float, sha: str | None) -> bytes:
+    try:
+        digest = bytes.fromhex(sha or "")[:32]
+    except ValueError:
+        digest = b""
+    return struct.pack("<d", float(since)) + digest.ljust(32, b"\0")
+
+
+def open_episodes(root: str | None = None) -> dict:
+    """tmpleak5: los episodios sin guardar (P5) que siguen abiertos en los conjuntos fijados, de cualquiera (leer lo
+    deja el núcleo a todos): {id: {"since", "sha"}}, sin los que algún conjunto da por vistos. Un conjunto con el mapa que
+    no se puede leer cuenta como un episodio abierto sin marca (id 0): falla cerrado."""
+    import errno as _errno
+    opened: dict = {}
+    seen: set = set()
+    for path in secret_sets(root):
+        try:
+            fd = obj_get(os.path.join(path, "episode"), BPF_F_RDONLY)
+        except OSError as e:
+            if e.errno != _errno.ENOENT:
+                opened[0] = {"since": None, "sha": None}
+            continue
+        try:
+            items = map_items(fd, 16, 40, SEC_MAP_SPECS["episode"][2])
+        except OSError:
+            opened[0] = {"since": None, "sha": None}
+            continue
+        finally:
+            os.close(fd)
+        for k, v in items.items():
+            kind, _pad, eid = struct.unpack("<IIQ", k)
+            if kind == EPISODE_SEEN:
+                seen.add(eid)
+            elif kind == EPISODE_OPEN:
+                digest = v[8:40]
+                opened[eid] = {"since": struct.unpack_from("<d", v)[0],
+                               "sha": digest.hex() if digest.strip(b"\0") else None}
+    return {eid: e for eid, e in opened.items() if eid not in seen}
 
 
 def who_key(tgid: int, role: int, ticks: int) -> bytes:
@@ -1926,12 +2006,12 @@ class SecretGuard:
             map_update(fds["occupied"], struct.pack("<I", 0), struct.pack("<I", SET_SCHEMA))
             map_update(fds["who"], who_key(me[0], ROLE_GATE, me[1]), struct.pack("<I", 1))
             for hook, link, build, kname in SEC_PROGRAMS:
-                if off.get(hook) is None and hook in SEC_OPTIONAL:
+                if off.get(hook) is None and hook in SEC_OPTIONAL_HOOKS:
                     continue
                 try:
                     pfd, _log = prog_load(build(off, fds), off[hook], kname)
                 except BpfError:
-                    if hook in SEC_OPTIONAL:
+                    if hook in SEC_OPTIONAL_HOOKS:
                         continue          # sin la guarda del relevo, el conjunto sigue guardando sus secretos
                     raise
                 fds["p_" + hook] = pfd
@@ -1943,7 +2023,7 @@ class SecretGuard:
                 kdev = kernel_dev(st.st_dev)
                 map_update(fds["pins"], file_key(kdev, st.st_ino), struct.pack("<I", 1))
                 map_update(fds["pins"], file_key(kdev, 0), struct.pack("<I", 1))      # el bpffs entero: no se desmonta
-                for name in SEC_MAPS + SEC_LINKS:
+                for name in SEC_MAPS + SEC_OPTIONAL + SEC_LINKS:
                     if name in fds:
                         obj_pin(fds[name], os.path.join(path, name))
         except BaseException:
@@ -1968,10 +2048,16 @@ class SecretGuard:
     def adopt(cls, path: str, ids: dict, btf_path: str = BTF_PATH) -> "SecretGuard":
         """El conjunto de antes, cuando el guardián registró aquí a este gate (relevo): descriptores de sus mapas para
         escribir (el núcleo solo los da a quien está registrado) y los mismos ids que dijo el guardián."""
+        import errno as _errno
         fds: dict[str, int] = {}
         try:
-            for name in SEC_MAPS:
-                fds[name] = obj_get(os.path.join(path, name))
+            for name in SEC_MAPS + SEC_OPTIONAL:
+                try:
+                    fds[name] = obj_get(os.path.join(path, name))
+                except OSError as e:
+                    if name in SEC_OPTIONAL and e.errno == _errno.ENOENT and name not in (ids or {}):
+                        continue          # un conjunto de antes de tmpleak5
+                    raise
                 got = map_info(fds[name])
                 ks, vs, n, kname = SEC_MAP_SPECS[name]
                 if got["id"] != int((ids or {}).get(name) or -1) or (got["key"], got["value"]) != (ks, vs) or \
@@ -2039,8 +2125,8 @@ class SecretGuard:
 
     def hold_links(self, off: dict | None) -> dict:
         """Los enlaces fijados del conjunto, sujetos también por este proceso (como los sujeta quien lo crea): solo un
-        enlace de LSM en su gancho cuyo programa es uno de Arx: su tag (lo calcula el núcleo de las instrucciones; el
-        nombre lo pone quien carga) y los mapas que usa, exactamente los de este conjunto. {enlace: por qué no} de los que no: «missing» (no está),
+        enlace de LSM en su gancho cuyo programa es uno de Arx: su tag (lo calcula el núcleo de las instrucciones) y
+        los mapas que usa, exactamente los que usa el de Arx con los mapas de este conjunto. {enlace: por qué no} de los que no: «missing» (no está),
         «foreign» (lo fijado no es eso) u «old» (de una versión anterior: se sujeta igual y recibe el de esta, mend).
         Sin `off` (sin BTF) no se puede comprobar: no se sujeta nada. Un gancho opcional que este núcleo no admite no
         cuenta (el conjunto va sin él, como al crearlo). En un conjunto de esquema anterior los programas son los de la
@@ -2053,12 +2139,12 @@ class SecretGuard:
         old_schema = getattr(self, "schema", SET_SCHEMA) < SET_SCHEMA
         own_maps = frozenset(int(v) for k, v in (self.ids or {}).items() if k in SEC_MAPS)
         for hook, link, _build, _kname in SEC_PROGRAMS:
-            if link in self.fds or (hook in SEC_OPTIONAL and link not in tags):
+            if link in self.fds or (hook in SEC_OPTIONAL_HOOKS and link not in tags):
                 continue
             try:
                 lfd = obj_get(os.path.join(self.path, link))
             except OSError:
-                out[link] = "old" if old_schema and hook in SEC_OPTIONAL else "missing"
+                out[link] = "old" if old_schema and hook in SEC_OPTIONAL_HOOKS else "missing"
                 continue
             pfd = kind = None
             try:
@@ -2101,13 +2187,13 @@ class SecretGuard:
         skipped = []
         try:
             for hook, link, build, kname in want:
-                if off.get(hook) is None and hook in SEC_OPTIONAL:
+                if off.get(hook) is None and hook in SEC_OPTIONAL_HOOKS:
                     skipped.append(link)      # este núcleo no lo tiene: el conjunto sigue sin él, como al crearlo
                     continue
                 try:
                     pfd, _log = prog_load(build(off, self.fds), off[hook], kname)
                 except BpfError:
-                    if hook in SEC_OPTIONAL:
+                    if hook in SEC_OPTIONAL_HOOKS:
                         skipped.append(link)
                         continue
                     raise
@@ -2200,6 +2286,30 @@ class SecretGuard:
 
     def lists(self, kdev: int, ino: int) -> bool:
         return any((d, i) == (int(kdev), int(ino)) for d, i, _g in self.files)
+
+    def episode_put(self, kind: int, eid: int, since: float = 0.0, sha: str | None = None) -> bool:
+        """tmpleak5: anota un episodio (abierto, o de otro conjunto ya visto). False sin el mapa (un conjunto de antes)."""
+        fd = self.fds.get("episode")
+        if fd is None:
+            return False
+        map_update(fd, episode_key(kind, eid), episode_value(since, sha))
+        return True
+
+    def episode_drop(self, eid: int) -> None:
+        fd = self.fds.get("episode")
+        if fd is not None:
+            map_delete(fd, episode_key(EPISODE_OPEN, eid))
+
+    def episodes(self) -> dict:
+        """Los de este conjunto: {(tipo, id): (desde, sha)}."""
+        fd = self.fds.get("episode")
+        if fd is None:
+            return {}
+        out = {}
+        for k, v in map_items(fd, 16, 40, SEC_MAP_SPECS["episode"][2]).items():
+            kind, _pad, eid = struct.unpack("<IIQ", k)
+            out[(kind, eid)] = (struct.unpack_from("<d", v)[0], v[8:40].hex())
+        return out
 
     def vacate(self, me: tuple[int, int, int]) -> bool:
         """Se va `me` por una salida aceptada: fuera su registro y, si no queda nadie, vacante. ¿Quedó vacante?

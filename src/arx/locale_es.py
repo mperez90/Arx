@@ -6723,6 +6723,12 @@ ES = {
         "{file} no es solo de root: Arx no toma de él ni el proxy ni el idioma",
     "sudo chown root:root {file} && sudo chmod go-w {file}":
         "sudo chown root:root {file} && sudo chmod go-w {file}",
+    "✗ others than root can write Arx's interpreter or package ({who}): the service is not installed (leave them to root only: chown root, chmod go-w)":
+        '✗ otros además de root pueden escribir el intérprete o el paquete de Arx ({who}): no se instala el servicio (déjalos solo para root: chown root, chmod go-w)',
+    "{file} is a link (to {target}): Arx does not follow links to take the proxy or the language, so it uses neither; that whole path is root's, so on a system whose /etc is made of links (NixOS) this is expected":
+        '{file} es un enlace (a {target}): Arx no sigue enlaces para tomar el proxy ni el idioma, así que no usa ninguno; todo ese camino es de root, así que en un sistema con /etc hecho de enlaces (NixOS) es lo esperado',
+    'nothing to do if your /etc is made of links (NixOS); otherwise, make {file} a regular file of root':
+        'nada que hacer si tu /etc está hecho de enlaces (NixOS); si no, haz de {file} un fichero normal de root',
     "others than root can write Arx's interpreter or package ({who}): nothing installed (leave them to root only: chown root, chmod go-w)":
         'otros además de root pueden escribir el intérprete o el paquete de Arx ({who}): no se instala nada (déjalos solo para root: chown root, chmod go-w)',
     "others than root can write Arx's interpreter or package ({who}): they would be root through Arx's service and arx remote":

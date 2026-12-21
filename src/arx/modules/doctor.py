@@ -816,6 +816,15 @@ def check_host(c: dict) -> dict:
     parts.append(tr("paths opened with openat2") if o2["mode"] == "openat2"
                  else tr("paths opened by walking them (no openat2: {why})", why=o2["reason"] or "?"))
     for path in runcmd.untrusted_env_files():   # el proxy o el idioma de un fichero que no es solo de root: fuera
+        target = runcmd.root_link(path)
+        if target:   # R4 (rev-sudopath4): un enlace de root (un /etc hecho de enlaces, NixOS): a salvo, pero se dice
+            parts.append(tr("{file} is a link (to {target}): Arx does not follow links to take the proxy or the "
+                            "language, so it uses neither; that whole path is root's, so on a system whose /etc is "
+                            "made of links (NixOS) this is expected", file=path, target=target))
+            statuses.append(WARN)
+            fixes.append(tr("nothing to do if your /etc is made of links (NixOS); otherwise, make {file} a regular file "
+                            "of root", file=path))
+            continue
         parts.append(tr("{file} is not only root's: Arx does not take the proxy nor the language from it", file=path))
         statuses.append(WARN)
         fixes.append(tr("sudo chown root:root {file} && sudo chmod go-w {file}", file=path))
@@ -824,7 +833,7 @@ def check_host(c: dict) -> dict:
     if mine:      # B1 (rev-sudopath3): con pip, el intérprete o el paquete de Arx que puede escribir otro
         parts.append(tr("others than root can write Arx's interpreter or package ({who}): they would be root through "
                         "Arx's service and arx remote", who="; ".join(mine[:3])))
-        statuses.append(WARN)
+        statuses.append(FAIL)   # R3 (rev-sudopath4): quien pueda escribir ahí es root
         fixes.append(tr("leave Arx's interpreter and package (and the folders above them) to root only: chown root, "
                         "chmod go-w"))
     writers = runcmd.usr_local_writers()
