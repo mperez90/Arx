@@ -182,7 +182,7 @@ def offsets(btf: b.BTF) -> dict:
            "f_path": m("file", "f_path"), "path_mnt": m("path", "mnt"), "mnt_flags": m("vfsmount", "mnt_flags"),
            "i_nlink": m("inode", "i_nlink") if m("inode", "i_nlink") is not None else m("inode", "__i_nlink"),
            "i_flags": m("inode", "i_flags"), "i_size": m("inode", "i_size"),
-           "i_generation": m("inode", "i_generation"),
+           "i_generation": m("inode", "i_generation"), "task_sessionid": m("task_struct", "sessionid"),
            "s_magic": m("super_block", "s_magic"),
            "seals": m("shmem_inode_info", "seals"), "shmem_vfs": m("shmem_inode_info", "vfs_inode"),
            "proc_pid": m("proc_inode", "pid"), "proc_vfs": m("proc_inode", "vfs_inode"),
@@ -200,7 +200,31 @@ def offsets(btf: b.BTF) -> dict:
            "mnt_idmap": m("vfsmount", "mnt_idmap") if m("vfsmount", "mnt_idmap") is not None else
            m("vfsmount", "mnt_userns")}
     out.update(_ctime(btf))
+    out.update(_mkdir_proto(btf))
     return out
+
+
+def _mkdir_proto(btf: b.BTF) -> dict:
+    """vfs_mkdir, para el fexit que apunta los directorios nuevos: dónde va el dentry, cuántos parámetros (el retorno
+    va detrás) y si devuelve un puntero (6.15+: el dentry creado, o ERR_PTR) o un int (0 si se creó). Cambió de firma
+    (5.12: mnt_userns delante; 6.3: mnt_idmap): todo sale del BTF."""
+    tid = btf.find(btf.KIND_FUNC, "vfs_mkdir")
+    if tid is None or not 0 < btf.types[tid][3] < len(btf.types):
+        return {}
+    _n, kind, vlen, ret, at, _f = btf.types[btf.types[tid][3]]
+    if kind != 13:
+        return {}
+    names = [btf.name(struct.unpack_from("<II", btf.data, at + 8 * i)[0]) for i in range(vlen)]
+    if "dentry" not in names:
+        return {}
+    for _ in range(8):   # typedef, volatile, const, restrict
+        if not 0 < ret < len(btf.types) or btf.types[ret][1] not in (8, 9, 10, 11):
+            break
+        ret = btf.types[ret][3]
+    kind = btf.types[ret][1] if 0 < ret < len(btf.types) else 0
+    if kind not in (1, 2):
+        return {}
+    return {"mkdir_dentry": names.index("dentry"), "mkdir_nargs": vlen, "mkdir_ret_ptr": kind == 2}
 
 
 def _mntns_inum(btf: b.BTF) -> int | None:
@@ -701,7 +725,7 @@ def _arx_itself(fds: dict, yes: str, tag: str) -> list:
 TRACK_FUNCS = ("bpf_lsm_bprm_committing_creds", "bpf_lsm_task_fix_setuid", "bpf_lsm_socket_listen",
                "bpf_lsm_socket_accept", "bpf_lsm_sk_free_security", "bpf_lsm_inode_unlink", "bpf_lsm_inode_rename",
                "bpf_lsm_bpf_map", "bpf_lsm_path_truncate", "bpf_lsm_file_truncate", "bpf_lsm_file_open",
-               "bpf_lsm_mmap_file")
+               "bpf_lsm_mmap_file", "vfs_mkdir")
 FILTERS = {"memexec": filter_memexec, "mmapx": filter_mmapx, "memopen": filter_memopen,
            "credexec": filter_credexec, "memdev": filter_memdev}
 # Estos dos pueden cargarse dormibles (bpf_ima_file_hash solo existe ahí): primero así y, si el núcleo no puede, sin él
@@ -828,7 +852,11 @@ VT_WRITTEN_MAX = 16384            # los ficheros ya contados (o vistos fuera de 
 FMODE_CREATED = 0x100000          # f_mode: el open que creó el fichero
 FMODE_WRITE = 0x2
 VT_WK = -104                      # la clave de vwritten: [-104, -88) (16 bytes)
-VT_SRC_TREE, VT_DIROUT = -72, -80  # el árbol de un directorio que se mueve; «negar sin contar»
+VT_SRC_TREE, VT_DIROUT = -72, -80  # el árbol de un directorio que se mueve; 1: negar, 2: con permiso
+VT_WIN = -128                     # (loginuid, sesión) de quien llama: [-128, -120)
+VT_DV = -144                      # un valor de vdir: [-144, -128) (16 bytes)
+VT_WINDOWS_MAX = 16
+DIR_REFUSED, DIR_MOVED = 0, 8     # los dos contadores de vdir
 S_IFMT, S_IFDIR, S_IFREG = 0o170000, 0o040000, 0o100000
 PROT_WRITE, MAP_SHARED = 0x2, 0x1
 MMAP_PROT, MMAP_FLAGS = 2, 3      # mmap_file(file, reqprot, prot, flags)
@@ -951,18 +979,100 @@ def _vt_write_candidate(off: dict, fds: dict) -> list:
         *_vt_walk(off, fds, "w", "hit", "wrote")]
 
 
+def _vt_recent(off: dict, fds: dict, yes: str, no: str) -> list:
+    """r1 = un inodo: a `yes` si está en vcreated desde hace menos de VT_RECENT_S; si no, a `no`. Usa [r10-48..-33]."""
+    return [*_vt_created_key(off, no),
+            b.ld_map_fd(1, fds["vcreated"]), b.mov_reg(2, 10), b.add_imm(2, -48), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, no), b.ldx_dw(8, 0, 0),
+            b.call(b.HELPER_KTIME), b.insn(0x1F, 0, 8), b.insn(0x37, 0, 0, 0, 1_000_000_000),
+            ("jgt_imm", 0, VT_RECENT_S, no), ("ja", yes)]
+
+
+def _vt_unrecent(off: dict, fds: dict) -> list:
+    """r7 = un dentry de directorio: él y los de encima, hasta la raíz del árbol, dejan de contar como recién creados
+    (lo que se mete en ellos no es nuevo). Acaba en «dirin_done»."""
+    out = []
+    for i in range(VT_DEPTH):
+        out += [b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, f"un{i}"),
+                *_vt_created_key(off, f"un{i}"),
+                b.ld_map_fd(1, fds["vcreated"]), b.mov_reg(2, 10), b.add_imm(2, -48), b.call(b.HELPER_MAP_DELETE),
+                b.ldx_dw(2, 10, -48), b.stx_dw(10, 2, -24), b.ldx_w(2, 10, -40), b.stx_dw(10, 2, -16),
+                b.ld_map_fd(1, fds["vtrees"]), b.mov_reg(2, 10), b.add_imm(2, -24), b.call(b.HELPER_MAP_LOOKUP),
+                ("jne_imm", 0, 0, "dirin_done"),
+                f"un{i}", b.ldx_dw(2, 7, off["d_parent"]), ("jeq_imm", 2, 0, "dirin_done"),
+                ("jeq_reg", 2, 7, "dirin_done"), b.mov_reg(7, 2)]
+    return out + [("ja", "dirin_done")]
+
+
+def _vt_window_ready(off: dict, fds: dict) -> bool:
+    return off.get("loginuid") is not None and off.get("task_sessionid") is not None and fds.get("vwin") is not None
+
+
+def _vt_window(off: dict, fds: dict, yes: str, no: str) -> list:
+    """A `yes` si quien llama es de la sesión (loginuid, sesión de auditoría) que abrió con su cuenta una ventana de Arx
+    que sigue abierta (vwin, la pone el gate); si no, a `no`."""
+    if not _vt_window_ready(off, fds):
+        return [("ja", no)]
+    return [b.call(HELPER_CURRENT_TASK), b.mov_reg(9, 0),
+            b.mov_reg(2, 9), b.add_imm(2, off["loginuid"]), *_probe(VT_WIN, 4, 2), ("jne_imm", 0, 0, no),
+            b.mov_reg(2, 9), b.add_imm(2, off["task_sessionid"]), *_probe(VT_WIN + 4, 4, 2), ("jne_imm", 0, 0, no),
+            b.ld_map_fd(1, fds["vwin"]), b.mov_reg(2, 10), b.add_imm(2, VT_WIN), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, no), b.ldx_dw(8, 0, 0),                           # r8 = hasta cuándo (ns)
+            b.call(b.HELPER_KTIME), ("jgt_reg", 8, 0, yes), ("ja", no)]
+
+
+def _vt_dir_note(fds: dict, field: int, tag: str) -> list:
+    """vdir[uid << 32 | árbol] (la clave en [r10-40]): +1 en el contador `field` (DIR_REFUSED o DIR_MOVED)."""
+    return [b.ld_map_fd(1, fds["vdir"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, f"{tag}_new"), b.mov_imm(1, 1), b.atomic_add_dw(0, 1, field), ("ja", f"{tag}_done"),
+            f"{tag}_new", b.st_dw(10, VT_DV, 0), b.st_dw(10, VT_DV + 8, 0), b.st_dw(10, VT_DV + field, 1),
+            b.ld_map_fd(1, fds["vdir"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.mov_reg(3, 10), b.add_imm(3, VT_DV),
+            b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+            f"{tag}_done"]
+
+
 def _vt_dir_out(off: dict, fds: dict) -> list:
-    """En un renombre, r7 = el dentry de un directorio que se mueve: si está dentro de un árbol valioso (sin ser su
-    raíz) y el destino (new_dentry->d_parent) no está en ese árbol, a «dirout» (se niega); si el destino está en el
-    mismo, a «hit» (cuenta uno); fuera de todo árbol, a «src» (lo de siempre)."""
+    """En un renombre, r7 = el dentry de un directorio que se mueve. Si está dentro de un árbol valioso (sin ser su
+    raíz) y no se creó en los últimos VT_RECENT_S:
+      · con el destino (new_dentry->d_parent) en el mismo árbol, cuenta uno, y el destino y lo de encima dejan de contar
+        como recién creados;
+      · con el destino fuera (o en otro árbol), cuenta uno y se apunta en vdir si quien lo mueve es de la sesión que
+        abrió una ventana de Arx con su cuenta; si no, se niega y se apunta en vdir.
+    Recién creado, o fuera de todo árbol, lo de siempre («src» / «dst»)."""
     return [
         "sdir", b.ldx_dw(7, 7, off["d_parent"]), ("jeq_imm", 7, 0, "src"),
         *_vt_walk(off, fds, "sd", "sdhit", "src"),
         "sdhit", b.ldx_w(8, 0, 0), b.stx_w(10, 8, VT_SRC_TREE),
+        b.ldx_dw(1, 6, 8), b.ldx_dw(1, 1, off["d_inode"]), ("jeq_imm", 1, 0, "dst"),
+        *_vt_recent(off, fds, "dst", "dirold"),
+        "dirold",
         b.ldx_dw(7, 6, 24), ("jeq_imm", 7, 0, "dirout"), b.ldx_dw(7, 7, off["d_parent"]), ("jeq_imm", 7, 0, "dirout"),
         *_vt_walk(off, fds, "nd", "ndhit", "dirout"),
-        "ndhit", b.ldx_w(1, 0, 0), b.ldx_w(2, 10, VT_SRC_TREE), ("jeq_reg", 1, 2, "hit"),
-        "dirout", b.ldx_w(8, 10, VT_SRC_TREE), b.st_dw(10, VT_DIROUT, 1), ("ja", "tree")]
+        "ndhit", b.ldx_w(1, 0, 0), b.ldx_w(2, 10, VT_SRC_TREE), ("jne_reg", 1, 2, "dirout"),
+        b.ldx_dw(7, 6, 24), b.ldx_dw(7, 7, off["d_parent"]), ("jeq_imm", 7, 0, "dirin_done"),
+        *_vt_unrecent(off, fds),
+        "dirin_done", b.ldx_w(8, 10, VT_SRC_TREE), b.st_dw(10, VT_DIROUT, 0), ("ja", "tree"),
+        "dirout", *_vt_window(off, fds, "dirok", "dirno"),
+        *(["dirok", b.ldx_w(8, 10, VT_SRC_TREE), b.st_dw(10, VT_DIROUT, 2), ("ja", "tree")]
+          if _vt_window_ready(off, fds) else []),
+        "dirno", b.ldx_w(8, 10, VT_SRC_TREE), b.st_dw(10, VT_DIROUT, 1), ("ja", "tree")]
+
+
+def _vt_mkdir_program(off: dict, fds: dict) -> bytes:
+    """fexit de vfs_mkdir: un directorio creado dentro de un árbol valioso se apunta en vcreated, como los ficheros."""
+    di, ret = 8 * off["mkdir_dentry"], 8 * off["mkdir_nargs"]
+    out = [b.mov_reg(6, 1),
+           b.st_w(10, -4, 0), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
+           b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"), b.ldx_dw(1, 0, 0), ("jeq_imm", 1, 0, "allow"),
+           b.ldx_dw(7, 6, ret)]
+    if off.get("mkdir_ret_ptr"):
+        out += [("jgt_imm", 7, -4096, "allow"), ("jne_imm", 7, 0, "have"), b.ldx_dw(7, 6, di), "have"]
+    else:
+        out += [("jne_imm", 7, 0, "allow"), b.ldx_dw(7, 6, di)]
+    out += [("jeq_imm", 7, 0, "allow"), b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, "allow"),
+            *_vt_record_created(off, fds),
+            "allow", b.mov_imm(0, 0), b.exit_()]
+    return b.assemble(out)
 
 
 def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
@@ -975,8 +1085,12 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
       · `open` (file_open): lo que el open crea se apunta en vcreated; abrir para escribir un fichero que no se creó
         hace poco cuenta, una vez por fichero y ventana. `mmap` (mmap_file) con escritura compartida, igual."""
     write = kind in ("open", "mmap")
-    if (write or kind == "rename") and off.get("i_generation") is None:
+    if (write or kind in ("rename", "mkdir")) and off.get("i_generation") is None:
         raise b.BpfError(0, tr("this kernel's BTF lacks what the program needs"))
+    if kind == "mkdir":
+        if off.get("mkdir_dentry") is None:
+            raise b.BpfError(0, tr("this kernel's BTF lacks what the program needs"))
+        return _vt_mkdir_program(off, fds)
     out = [b.mov_reg(6, 1),
            b.st_w(10, -4, 0), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
            b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"), b.ldx_dw(1, 0, 0), ("jeq_imm", 1, 0, "allow")]
@@ -1012,7 +1126,9 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
             ("jne_imm", 0, 0, "allow"),
             *exempt(off, fds, X_PKGMGR, "allow", "vp"),                         # un gestor de paquetes verificado
             b.call(b.HELPER_UID_GID), _lsh(0, 32), b.insn(0x4F, 0, 8), b.stx_dw(10, 0, -40),   # uid << 32 | árbol
-            b.ldx_dw(1, 10, VT_DIROUT), ("jne_imm", 1, 0, "brake"),             # un directorio que sale del árbol
+            b.ldx_dw(1, 10, VT_DIROUT), ("jne_imm", 1, 1, "count"),             # un directorio que sale del árbol
+            *_vt_dir_note(fds, DIR_REFUSED, "dno"), ("ja", "deny"),
+            "count",
             b.call(b.HELPER_KTIME), b.mov_reg(9, 0),                             # r9 = ahora
             b.ld_map_fd(1, fds["vcount"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.call(b.HELPER_MAP_LOOKUP),
             ("jeq_imm", 0, 0, "fresh"),
@@ -1024,11 +1140,14 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
             b.mov_imm(1, 1), b.atomic_add_dw(7, 1, 8), b.ldx_dw(6, 7, 8),       # r6 = cuenta
             b.st_w(10, -4, 1), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
             b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"), b.ldx_dw(1, 0, 0),   # r1 = presupuesto
-            ("jgt_reg", 6, 1, "brake"), ("ja", ok),
+            ("jgt_reg", 6, 1, "brake"), ("ja", "counted"),
             "fresh",
             b.stx_dw(10, 9, -56), b.st_dw(10, -48, 1),
             b.ld_map_fd(1, fds["vcount"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.mov_reg(3, 10), b.add_imm(3, -56),
-            b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE), ("ja", ok),
+            b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+            "counted",                                                           # con permiso: se apunta para el aviso
+            b.ldx_dw(1, 10, VT_DIROUT), ("jne_imm", 1, 2, ok),
+            *_vt_dir_note(fds, DIR_MOVED, "dmv"), ("ja", ok),
             "brake",
             b.ld_map_fd(1, fds["vbraked"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.call(b.HELPER_MAP_LOOKUP),
             ("jeq_imm", 0, 0, "bfirst"), b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0), ("ja", "deny"),
@@ -1042,6 +1161,31 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
                 b.add_imm(3, -56), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE)]
     out += ["allow", b.mov_imm(0, 0), b.exit_()]
     return b.assemble(out)
+
+
+def valuable_dir_findings(e: dict) -> list[dict]:
+    """Directorios de un árbol valioso: los que no salieron (medio, con cómo hacerlo) y los que salieron con la ventana
+    de una cuenta (bajo)."""
+    tree, user = str(e.get("tree") or "?"), str(e.get("user") or e.get("uid"))
+    out = []
+    if int(e.get("refused") or 0) > 0:
+        out.append({"sev": "med", "kind": "valuable_dir_refused", "set": "valuable_dir_refused",
+                    "item": f"{user}|{tree}",
+                    "detail": tr("the kernel did not let account {user} move a folder out of the valuable tree {tree} "
+                                 "({n} times)", user=user, tree=tree, n=e.get("refused")),
+                    "why": tr("a folder of a valuable tree leaves it only with a window of an Arx account: open it "
+                              "with  sudo arx protect unlock  from that session and repeat the move (it counts as one "
+                              "and is reported)"),
+                    "target": {"uid": e.get("uid"), "tree": tree},
+                    "fp_key": f"valuable_dir_refused|{e.get('uid')}|{tree}"})
+    if int(e.get("moved") or 0) > 0:
+        out.append({"sev": "low", "kind": "valuable_dir_moved", "set": "valuable_dir_moved", "item": f"{user}|{tree}",
+                    "detail": tr("account {user} moved {n} folder(s) out of the valuable tree {tree} with an Arx "
+                                 "window", user=user, tree=tree, n=e.get("moved")),
+                    "why": tr("for your records: a window opened with an Arx account allowed it"),
+                    "target": {"uid": e.get("uid"), "tree": tree},
+                    "fp_key": f"valuable_dir_moved|{e.get('uid')}|{tree}|{int(float(e.get('at') or 0)) // 3600}"})
+    return out
 
 
 def valuable_finding(e: dict) -> dict:
@@ -1075,9 +1219,11 @@ class ValuableBrake:
             self.vbraked = self._map(8, 8, 1024, b"arx_vt_braked", 9)
             self.vcreated = self._map(16, 8, VT_CREATED_MAX, b"arx_vt_created", 9)   # LRU
             self.vwritten = self._map(16, 8, VT_WRITTEN_MAX, b"arx_vt_written", 9)   # LRU
+            self.vdir = self._map(8, 16, 1024, b"arx_vt_dir", 9)
+            self.vwin = self._map(8, 8, VT_WINDOWS_MAX, b"arx_vt_win")
             fds = {"vtrees": self.vtrees, "vstate": self.vstate, "vcount": self.vcount, "vbraked": self.vbraked,
-                   "vcreated": self.vcreated, "vwritten": self.vwritten, "arxcg": arxcg_fd,
-                   **({"exempt": exempt_fd} if exempt_fd is not None else {})}
+                   "vcreated": self.vcreated, "vwritten": self.vwritten, "vdir": self.vdir, "vwin": self.vwin,
+                   "arxcg": arxcg_fd, **({"exempt": exempt_fd} if exempt_fd is not None else {})}
             for name, (func, kind, arg) in VALUABLE_HOOKS.items():
                 tid = (off.get("func_ids") or {}).get(func)
                 if tid is None:
@@ -1092,10 +1238,58 @@ class ValuableBrake:
                     self.why[name] = str(e)[:200]
             if not self.loaded.get("vt_unlink"):
                 raise b.BpfError(0, self.why.get("vt_unlink", "?"))
+            self._load_mkdir(off, fds)
         except BaseException:
             self.close()
             raise
         self._sb_dev = kguard.sb_dev
+        self.windows: dict[bytes, int] = {}
+        self.dir_seen: dict[bytes, tuple[int, int]] = {}
+
+    def _load_mkdir(self, off: dict, fds: dict) -> None:
+        """Los directorios nuevos, en un fexit de vfs_mkdir (no hay gancho LSM con el inodo creado)."""
+        tid = (off.get("func_ids") or {}).get("vfs_mkdir")
+        if tid is None:
+            self.why["vt_mkdir"] = tr("this kernel has no {h} hook", h="vfs_mkdir")
+            return
+        try:
+            fd, _log = b.prog_load(valuable_program(off, fds, "mkdir", 0), tid, b"arx_vt_mkdir", 0,
+                                   b.BPF_PROG_TYPE_TRACING, b.BPF_TRACE_FEXIT)
+            self.fds.append(fd)
+            self.fds.append(b.attach(fd))
+            self.loaded["vt_mkdir"] = True
+        except b.BpfError as e:
+            self.why["vt_mkdir"] = str(e)[:200]
+
+    def set_windows(self, windows) -> None:
+        """Las ventanas de Arx abiertas con una cuenta: [(loginuid, sesión de auditoría, hasta, en tiempo real)]."""
+        want = {}
+        now, mono = time.time(), time.monotonic_ns()
+        for lu, ses, until in list(windows)[:VT_WINDOWS_MAX]:
+            if until > now:
+                want[struct.pack("<II", int(lu) & 0xFFFFFFFF, int(ses) & 0xFFFFFFFF)] = \
+                    mono + int((until - now) * 1_000_000_000)
+        for k in [k for k in self.windows if k not in want]:
+            b.map_delete(self.vwin, k)
+        for k, v in want.items():
+            if self.windows.get(k) != v:
+                b.map_update(self.vwin, k, struct.pack("<Q", v))
+        self.windows = want
+
+    def dir_attempts(self) -> list[dict]:
+        """[{uid, tree, refused, moved}]: directorios que no salieron de un árbol y los que salieron con una ventana."""
+        names = {i: t for t, i in self.trees.items()}
+        out = []
+        for k, v in b.map_items(self.vdir, 8, 16, limit=1024).items():
+            refused, moved = struct.unpack("<QQ", v)
+            old_r, old_m = self.dir_seen.get(k, (0, 0))
+            if refused <= old_r and moved <= old_m:
+                continue
+            self.dir_seen[k] = (refused, moved)
+            key = struct.unpack("<Q", k)[0]
+            out.append({"uid": key >> 32, "tree": names.get(key & 0xFFFFFFFF, "?"),
+                        "refused": max(0, refused - old_r), "moved": max(0, moved - old_m)})
+        return out
 
     def _map(self, k: int, v: int, n: int, name: bytes, kind: int = b.BPF_MAP_TYPE_HASH) -> int:
         fd = b.map_create(k, v, n, name, kind)

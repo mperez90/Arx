@@ -215,8 +215,8 @@ def sweep() -> tuple[list, list]:
             run(f"agent_free [{name}]", lambda f=fds: kshield.agent_free_program(f))
     run("track_commit", lambda: kshield.track_commit_program({"credexp": 9, "pending": 10}))
     for vname, (_func, kind, arg) in kshield.VALUABLE_HOOKS.items():
-        for fds in ({"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "exempt": 8, "vcreated": 9, "vwritten": 10},
-                    {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10}):
+        for fds in ({"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "exempt": 8, "vcreated": 9, "vwritten": 10, "vdir": 11, "vwin": 12},
+                    {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11, "vwin": 12}):
             run(f"{vname} exempt={'exempt' in fds}", lambda f=fds, k=kind, a=arg: kshield.valuable_program(FULL_OFF, f, k, a))
     for dirs in ((0,), (0, 2), None):
         run(f"pin_guard {dirs}", lambda d=dirs: kshield.pin_guard_program(FULL_OFF, AnyFds(_fds(LINEAGE)), d))
@@ -469,12 +469,22 @@ class RenamePrograms(unittest.TestCase):
                        if code[8 * i] == 0x79 and code[8 * i + 1] >> 4 == 6 and code[8 * i + 1] & 0xF != 6})
 
     def test_the_valuable_tree_programs(self):
-        fds = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10}
+        fds = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11, "vwin": 12}
         for name, want in (("vt_rename", [8, 24]), ("vt_unlink", [8])):
             _f, kind, arg = kshield.VALUABLE_HOOKS[name]
             code = kshield.valuable_program(FULL_OFF, fds, kind, arg)
             self.assertEqual(cfg_problems(code), [], name)
             self.assertEqual(self.ctx_reads(code), want, name)
+
+    def test_the_valuable_tree_variants_have_clean_jumps(self):
+        fds = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10,
+               "vdir": 11, "vwin": 12}
+        off = {**OFF, "i_generation": 72, "mkdir_dentry": 2, "mkdir_nargs": 4}
+        for ret_ptr in (False, True):
+            self.assertEqual(cfg_problems(kshield.valuable_program({**off, "mkdir_ret_ptr": ret_ptr}, fds, "mkdir", 0)),
+                             [], ret_ptr)
+        for extra in ({}, {"loginuid": 2000, "task_sessionid": 2004}):   # sin y con la sesión de la tarea
+            self.assertEqual(cfg_problems(kshield.valuable_program({**off, **extra}, fds, "rename", 1)), [], extra)
 
     def test_the_brake_rename_filter(self):
         for extra, want in (({"rename_new": 3}, [8, 24]), ({}, [8, 24])):

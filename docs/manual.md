@@ -2528,8 +2528,10 @@ in the writable layer of its overlay); a changed one is not exempt and `arx stat
 **Valuable trees (optional).** For folders whose loss would hurt (shares, databases' dumps, documents), the kernel can
 brake whoever empties them: each account may delete, rename, truncate or open for writing at most `budget` files per
 `window_s` seconds inside each tree (each file once per window when it is written); beyond that it gets EPERM until
-the window passes, and a high alert says who and where. A folder from inside a tree does not leave it (moving it
-elsewhere inside the same tree counts as one). Only what destroys counts: files with data not created in the last 10
+the window passes, and a high alert says who and where. A folder from inside a tree leaves it only from the session
+that opened a window with an Arx account (`sudo arx protect unlock`): it counts as one and is reported; otherwise the
+move gets EPERM and an alert says how to do it. Moving a folder elsewhere inside the same tree counts as one, and a
+folder created in the last 10 minutes (an unpacked archive, for example) moves freely. Only what destroys counts: files with data not created in the last 10
 minutes, also the one a rename replaces (temporary and new files do not), and a verified package manager does not
 count. A system directory (`/etc`, `/usr`, `/var/log`…) is not taken as a tree. With
 `snapshots`, Arx takes a read-only snapshot every hour and when it brakes, if the tree is a btrfs subvolume or a ZFS

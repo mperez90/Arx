@@ -3323,6 +3323,11 @@ def findings(events: list[dict] | None = None) -> list[dict]:
             f = kshield.valuable_finding({**e, "snapshot": kcover.valuable_snapshot(e.get("tree"))})
             groups[(f["fp_key"],)] = f
             continue
+        if action == "valuable_dir":     # un directorio que no salió de un árbol valioso, o salió con una ventana
+            from arx.modules import kshield
+            for f in kshield.valuable_dir_findings(e):
+                groups[(f["fp_key"],)] = f
+            continue
         if action == "root_unexplained":   # 0.1.2 · lim-kernel (revisión de L1, punto 5b): root de antes de armar
             from arx.modules import baseline, kshield
             accepted = set((((baseline.load() or {}).get("sets") or {}).get("root_unexplained") or {}))

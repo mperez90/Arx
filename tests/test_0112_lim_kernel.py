@@ -955,7 +955,7 @@ class ValuableTrees(unittest.TestCase):
 
     def test_the_programs_assemble(self):
         off = {**OFF, "func_ids": {}, "i_generation": 72}
-        fds = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10}
+        fds = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11, "vwin": 12}
         for _name, (_f, kind, arg) in kshield.VALUABLE_HOOKS.items():
             self.assertGreater(len(kshield.valuable_program(off, fds, kind, arg)), 8 * kshield.VT_DEPTH * 10)
 

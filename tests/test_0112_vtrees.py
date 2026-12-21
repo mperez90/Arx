@@ -7,7 +7,9 @@ ensamblados de kshield ejecutados en un intérprete de eBPF (memoria por bytes y
     (otra generación). Volver a abrirlo sin crearlo no lo hace nuevo.
   · Abrir para escribir (vt_open) o proyectar compartido con escritura (vt_mmap) un fichero de antes cuenta una vez por
     fichero y ventana.
-  · Un directorio de dentro de un árbol que sale de él se niega; dentro del árbol cuenta uno.
+  · Un directorio de dentro de un árbol que sale de él se niega (y se apunta para el aviso); dentro del árbol cuenta
+    uno. Uno creado hace poco (vt_mkdir, fexit de vfs_mkdir) sale sin contar, salvo que se le haya metido algo de antes.
+    Desde la sesión que abrió una ventana de Arx con su cuenta, sale, cuenta uno y se apunta.
   · Pasado el presupuesto, se niega.
   · kbrake: el filtro de rename, con los modos de los dos lados.
 En un núcleo de verdad: el lab de la VM.
@@ -26,10 +28,13 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from arx.modules import bpflsm, kshield  # noqa: E402
 
 OFF = {"d_inode": 48, "d_parent": 24, "i_ino": 64, "i_sb": 40, "s_dev": 16, "i_size": 80, "i_generation": 88,
-       "i_mode": 0, "f_mode": 20, "f_path": 16, "path_dentry": 8}
-FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10}
-KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16}
-VALUE = {3: 4, 4: 8, 5: 16, 6: 8, 7: 8, 9: 8, 10: 8}
+       "i_mode": 0, "f_mode": 20, "f_path": 16, "path_dentry": 8, "loginuid": 200, "task_sessionid": 204,
+       "mkdir_dentry": 2, "mkdir_nargs": 4, "mkdir_ret_ptr": False}
+FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11,
+       "vwin": 12}
+KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 8, 12: 8}
+VALUE = {3: 4, 4: 8, 5: 16, 6: 8, 7: 8, 9: 8, 10: 8, 11: 16, 12: 8}
+TASK, LOGINUID, SES = 0x50000, 1000, 4242
 S_IFREG, S_IFDIR, S_IFLNK, S_IFBLK = 0o100000, 0o040000, 0o120000, 0o060000
 M64 = (1 << 64) - 1
 SEC = 1_000_000_000
@@ -139,8 +144,15 @@ class VM:
             return (UID << 32) | UID
         if n == kshield.HELPER_CURRENT_CGROUP:
             return 77
+        if n == kshield.HELPER_CURRENT_TASK:
+            return TASK
+        if n == kshield.HELPER_PROBE_READ_KERNEL:
+            self.write(r[1], self.read(r[3], r[2]))
+            return 0
         fd = r[1][1]
         key = self.read(r[2], KEY[fd])
+        if n == bpflsm.HELPER_MAP_DELETE:
+            return 0 if self.maps[fd].pop(key, None) is not None else -2
         if n == bpflsm.HELPER_MAP_LOOKUP:
             return self.maps[fd].get(key, 0)
         if n == bpflsm.HELPER_MAP_UPDATE:
@@ -166,9 +178,30 @@ class Fs:
             self.vm.update(4, struct.pack("<I", i), struct.pack("<Q", v))
         self.code = {name: kshield.valuable_program(OFF, FDS, kind, arg)
                      for name, (_f, kind, arg) in kshield.VALUABLE_HOOKS.items()}
+        self.code["vt_mkdir"] = kshield.valuable_program(OFF, FDS, "mkdir", 0)
+        self.vm.put(TASK + OFF["loginuid"], 4, LOGINUID)
+        self.vm.put(TASK + OFF["task_sessionid"], 4, SES)
 
     def dir(self, parent):
         return self.dentry(parent, size=4096, mode=S_IFDIR | 0o755)
+
+    def mkdir(self, parent, rc=0):
+        """vfs_mkdir(idmap, dir, dentry, mode) que vuelve con `rc` (el fexit ve los argumentos y el retorno)."""
+        d = self.dir(parent)
+        self.assertzero(self.call("vt_mkdir", 0, 0, d, 0o755, rc & ((1 << 64) - 1)))
+        return d
+
+    def window(self, until_s):
+        self.vm.update(12, struct.pack("<II", LOGINUID, SES), struct.pack("<Q", self.vm.now + int(until_s * SEC)))
+
+    def dir_notes(self):
+        v = self.vm.value(11, struct.pack("<Q", (UID << 32) | 1))
+        return (0, 0) if v is None else struct.unpack("<QQ", v)
+
+    def free(self, parent):
+        d = self.dentry(parent)
+        self.vm.put(d + OFF["d_inode"], 8, 0)
+        return d
 
     def dentry(self, parent, size=6, ino=None, gen=1, mode=S_IFREG | 0o644):
         vm = self.vm
@@ -311,7 +344,8 @@ class Directories(unittest.TestCase):
         fs.vm.put(dst + OFF["d_inode"], 8, 0)                 # el nombre nuevo, fuera del árbol
         self.assertEqual(fs.rename(sub, dst), -bpflsm.EPERM)
         self.assertEqual(fs.spent(), 0)
-        self.assertTrue(fs.vm.maps[6])                        # apuntado para el aviso
+        self.assertEqual(fs.dir_notes(), (1, 0))              # apuntado para el aviso
+        self.assertEqual(fs.vm.maps[6], {})                   # no es el freno del presupuesto
 
     def test_a_directory_that_moves_inside_its_tree_counts_one(self):
         fs = Fs()
@@ -338,6 +372,62 @@ class Directories(unittest.TestCase):
         self.assertEqual(fs.spent(), 1)
         self.assertEqual(fs.rename(fs.dir(fs.outside), dst), 0)
         self.assertEqual(fs.spent(), 1)
+
+
+    def test_a_directory_created_in_the_window_moves_out_freely(self):
+        fs = Fs()
+        new = fs.mkdir(fs.tree)
+        fs.dentry(new)
+        self.assertEqual(fs.rename(new, fs.free(fs.outside)), 0)
+        self.assertEqual((fs.spent(), fs.dir_notes()), (0, (0, 0)))
+        fs.vm.now += (kshield.VT_RECENT_S + 1) * SEC
+        self.assertEqual(fs.rename(new, fs.free(fs.outside)), -bpflsm.EPERM)   # pasado el plazo, ya no es nueva
+
+    def test_only_a_successful_mkdir_inside_a_tree_is_recorded(self):
+        fs = Fs()
+        fs.mkdir(fs.outside)
+        fs.mkdir(fs.tree, rc=-17)                             # EEXIST
+        self.assertEqual(fs.vm.maps[9], {})
+        fs.mkdir(fs.tree)
+        self.assertEqual(len(fs.vm.maps[9]), 1)
+
+    def test_a_mkdir_that_returns_the_new_dentry_is_recorded_from_it(self):
+        fs = Fs()
+        fs.code["vt_mkdir"] = kshield.valuable_program({**OFF, "mkdir_ret_ptr": True}, FDS, "mkdir", 0)
+        passed, made = fs.free(fs.tree), fs.dir(fs.tree)      # 6.15+: puede devolver otro dentry
+        fs.call("vt_mkdir", 0, 0, passed, 0o755, made)
+        made_ino = fs.vm.get(fs.vm.get(made + OFF["d_inode"], 8) + OFF["i_ino"], 8)
+        self.assertEqual([struct.unpack("<QII", k)[0] for k in fs.vm.maps[9]], [made_ino])
+        fs.call("vt_mkdir", 0, 0, fs.dir(fs.tree), 0o755, (-17) & ((1 << 64) - 1))   # ERR_PTR
+        self.assertEqual(len(fs.vm.maps[9]), 1)
+
+    def test_an_older_directory_moved_into_a_new_one_makes_it_not_new(self):
+        fs = Fs()
+        new = fs.mkdir(fs.tree)
+        inner = fs.mkdir(new)
+        old = fs.dir(fs.tree)
+        self.assertEqual(fs.rename(old, fs.free(inner)), 0)  # dentro del árbol: cuenta uno
+        self.assertEqual(fs.spent(), 1)
+        self.assertEqual(fs.rename(new, fs.free(fs.outside)), -bpflsm.EPERM)
+        self.assertEqual(fs.rename(inner, fs.free(fs.outside)), -bpflsm.EPERM)
+
+    def test_with_an_account_window_of_its_session_a_directory_leaves_and_is_reported(self):
+        fs = Fs()
+        fs.window(300)
+        self.assertEqual(fs.rename(fs.dir(fs.tree), fs.free(fs.outside)), 0)
+        self.assertEqual((fs.spent(), fs.dir_notes()), (1, (0, 1)))
+        fs.vm.now += 301 * SEC                                # la ventana se cerró
+        self.assertEqual(fs.rename(fs.dir(fs.tree), fs.free(fs.outside)), -bpflsm.EPERM)
+        self.assertEqual(fs.dir_notes(), (1, 1))
+        fs.vm.update(12, struct.pack("<II", LOGINUID, SES + 1), struct.pack("<Q", fs.vm.now + 300 * SEC))
+        self.assertEqual(fs.rename(fs.dir(fs.tree), fs.free(fs.outside)), -bpflsm.EPERM)   # otra sesión: no
+
+    def test_without_the_session_fields_there_is_no_window(self):
+        fs = Fs()
+        off = {k: v for k, v in OFF.items() if k != "task_sessionid"}
+        fs.code["vt_rename"] = kshield.valuable_program(off, FDS, "rename", 1)
+        fs.window(300)
+        self.assertEqual(fs.rename(fs.dir(fs.tree), fs.free(fs.outside)), -bpflsm.EPERM)
 
 
 class Writing(unittest.TestCase):
@@ -374,6 +464,54 @@ class Writing(unittest.TestCase):
         files = [fs.dentry(fs.tree) for _ in range(3)]
         self.assertEqual([fs.open(f) for f in files], [0, 0, -bpflsm.EPERM])
         self.assertEqual(fs.open(files[2]), -bpflsm.EPERM)    # lo negado no queda como contado
+
+
+class TheGateAndItsWindows(unittest.TestCase):
+    """Las ventanas abiertas con una cuenta llegan al freno con su sesión; lo apuntado en vdir llega como aviso."""
+
+    def test_open_windows_reach_the_brake_with_their_session(self):
+        import threading
+        import time
+        import types
+
+        from arx.modules import selfprotect
+        got = []
+        kc = types.SimpleNamespace(set_valuable_windows=got.append, valuable_attempts=lambda: [],
+                                   valuable_dir_attempts=lambda: [{"uid": 0, "tree": "/srv/d", "refused": 2,
+                                                                   "moved": 1}])
+        now = time.time()
+        k = types.SimpleNamespace(kc=kc, lock=threading.Lock(), events=[],
+                                  windows=[{"account": "ana", "loginuid": 1000, "ses": 7, "until": now + 300},
+                                           {"account": "ana", "loginuid": 1000, "ses": 6, "until": now - 1},
+                                           {"account": "bob", "loginuid": None, "ses": None, "until": now + 300}])
+        k._valuable_windows = types.MethodType(selfprotect.Keeper._valuable_windows, k)
+        selfprotect.Keeper._valuable_tick(k, kc)
+        self.assertEqual(got, [[(1000, 7, now + 300)]])
+        self.assertEqual([(e["action"], e["refused"], e["moved"]) for e in k.events], [("valuable_dir", 2, 1)])
+
+    def test_the_gate_says_what_happened_and_how_to_do_it(self):
+        from arx.modules import gate
+        f = gate.findings([{"at": 1.0, "action": "valuable_dir", "uid": 1000, "user": "ana", "tree": "/srv/d",
+                            "refused": 2, "moved": 1}])
+        got = {x["kind"]: x for x in f}
+        self.assertEqual(got["valuable_dir_refused"]["sev"], "med")
+        self.assertIn("sudo arx protect unlock", got["valuable_dir_refused"]["why"])
+        self.assertEqual(got["valuable_dir_moved"]["sev"], "low")
+
+    def test_the_brake_keeps_only_open_windows(self):
+        import time
+        vb = kshield.ValuableBrake.__new__(kshield.ValuableBrake)
+        vb.vwin, vb.windows, calls = 12, {}, []
+        orig = (bpflsm.map_update, bpflsm.map_delete)
+        bpflsm.map_update = lambda fd, k, v: calls.append(("set", struct.unpack("<II", k)))
+        bpflsm.map_delete = lambda fd, k: calls.append(("del", struct.unpack("<II", k)))
+        try:
+            now = time.time()
+            vb.set_windows([(1000, 7, now + 60), (1000, 8, now - 1)])
+            vb.set_windows([])
+        finally:
+            bpflsm.map_update, bpflsm.map_delete = orig
+        self.assertEqual(calls, [("set", (1000, 7)), ("del", (1000, 7))])
 
 
 class BrakeRenameFilter(unittest.TestCase):

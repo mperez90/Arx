@@ -1397,6 +1397,16 @@ class KernelCover:
         vb = getattr(self, "valuable", None)
         return vb.attempts() if vb is not None else []
 
+    def valuable_dir_attempts(self) -> list[dict]:
+        vb = getattr(self, "valuable", None)
+        return vb.dir_attempts() if vb is not None else []
+
+    def set_valuable_windows(self, windows) -> None:
+        """Las ventanas de Arx abiertas con una cuenta, para que su sesión pueda sacar un directorio de un árbol."""
+        vb = getattr(self, "valuable", None)
+        if vb is not None:
+            vb.set_windows(windows)
+
     def pin_attempts(self) -> list[dict]:
         """Quién intentó tocar lo clavado del linaje (y el núcleo se lo negó): como los intentos de pedir por su id un
         objeto BPF de Arx (modguard), para el hallazgo self_tamper."""
