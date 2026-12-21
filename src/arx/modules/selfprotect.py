@@ -7888,6 +7888,53 @@ def _refresh_seen(st: dict) -> None:
         _save_seen()
 
 
+_set_holds: dict = {}   # en el guardián (pinguard): {ruta del conjunto: {"dir": fd O_PATH, "links": {nombre: (fd, inodo)}}}
+
+
+def guardian_hold_sets(st: dict | None) -> None:
+    """En cada barrido del guardián: sujeta el directorio de cada conjunto fijado (O_PATH: el montaje de bpffs, y con
+    él los pins, sigue aunque lo desmonten por encima) y sus enlaces fijados (si alguien pone otra cosa en su sitio,
+    el programa no se suelta). Un cambio en lo fijado solo se sigue cuando el gate dice que tiene ese conjunto con sus
+    programas («kernel»: lo adoptó y lo repuso); hasta entonces se sujeta lo de antes. Lo de un conjunto que ya no
+    está se suelta."""
+    from arx.modules import bpflsm
+    sets = set(bpflsm.secret_sets())
+    for path in [p for p in _set_holds if p not in sets]:
+        _drop_set_hold(path)
+    st = st if isinstance(st, dict) else {}
+    follow_name = os.path.basename(str(st.get("secrets_set") or "")) if st.get("secrets") == "kernel" else None
+    for path in sorted(sets):
+        h = _set_holds.setdefault(path, {"dir": None, "links": {}})
+        if h["dir"] is None:
+            h["dir"] = bpflsm.set_dir_fd(path)
+        follow = follow_name is not None and follow_name == os.path.basename(path)
+        for name in bpflsm.SEC_LINKS:
+            pin = os.path.join(path, name)
+            try:
+                ino = os.stat(pin).st_ino
+            except OSError:
+                continue
+            held = h["links"].get(name)
+            if held is not None and (held[1] == ino or not follow):
+                continue          # lo mismo, o cambió sin que el gate lo haya repuesto: se sigue sujetando el de antes
+            try:
+                fd = bpflsm.obj_get(pin)
+            except OSError:
+                continue
+            if held is not None:
+                with contextlib.suppress(OSError):
+                    os.close(held[0])
+            h["links"][name] = (fd, ino)
+
+
+def _drop_set_hold(path: str) -> None:
+    h = _set_holds.pop(path, None) or {}
+    for fd in [h.get("dir")] + [v[0] for v in (h.get("links") or {}).values()]:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
 def guardian_leave_secrets(why: str | None = None) -> None:
     """En el guardián, al irse por una salida aceptada (StopPolicy): fuera su registro de cada conjunto fijado y, si
     no queda nadie registrado, vacante (el siguiente gate crea uno nuevo).
@@ -8685,11 +8732,15 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
         st = ask_gate({"op": "status"})
         extra = gate_restart_findings(st) + gate_health_findings(st)
     except Exception:  # noqa: BLE001 - mirar al gate nunca rompe el barrido
-        extra = []
+        st, extra = None, []
     try:     # 0.1.2 (gatepin): el relevo de una actualización
         extra += relay_findings()
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("selfprotect.keep_dropin", _err)
+    try:     # pinguard: el directorio y los enlaces de cada conjunto, sujetos también por el guardián
+        guardian_hold_sets(st)
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("selfprotect.keep_dropin.hold", _err)
     try:     # verificación N1 y N2: ¿systemd sigue diciendo que el proceso principal es este, y sigue en su cgroup?
         extra += self_identity_findings()
     except Exception as _err:  # noqa: BLE001

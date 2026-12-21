@@ -355,16 +355,15 @@ _told: dict = {"at": None, "pkgs": {}, "marks": {}}
 
 
 def _pkg_mark(pkg: str) -> list | None:
-    """Lo instalado de ese paquete, sin procesos: el fichero de su lista de dpkg ([nombre, inodo, mtime en ns, tamaño]).
-    None si no está o no se puede mirar."""
-    names = [pkg] + sorted(os.path.basename(p)[:-len(".list")]
-                           for p in glob.glob(os.path.join(pkgdb.INFO_DIR, glob.escape(pkg) + ":*.list")))
+    """Lo instalado de ese paquete, sin procesos: el fichero de su lista de dpkg ([nombre, inodo, mtime en ns, tamaño]),
+    mirado por fsworker. None si no está o no se puede mirar."""
+    from arx.modules import fsworker
+    found = fsworker.glob(os.path.join(pkgdb.INFO_DIR, glob.escape(pkg) + ":*.list"), limit=8) or []
+    names = [pkg] + sorted(os.path.basename(p)[:-len(".list")] for p in found)
     for name in names:
-        try:
-            st = os.stat(os.path.join(pkgdb.INFO_DIR, name + ".list"))
-        except OSError:
-            continue
-        return [name, st.st_ino, st.st_mtime_ns, st.st_size]
+        st = fsworker.stat(os.path.join(pkgdb.INFO_DIR, name + ".list"))
+        if isinstance(st, dict) and st.get("ino") is not None:
+            return [name, st["ino"], st.get("mtime_ns"), st.get("size")]
     return None
 
 

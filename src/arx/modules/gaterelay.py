@@ -324,6 +324,8 @@ class Hold:
         self.offset = 0
         self.cg_keys: list[bytes] = []
         self.guarded = False
+        self.dir_fd: int | None = None
+        self.links: list[int] = []
 
     def open(self) -> None:
         from arx.modules import bpflsm
@@ -337,6 +339,12 @@ class Hold:
                 raise OSError("gate maps")
         self.offset = bpflsm.timens_monotonic_offset_ns()
         self.guarded = all(os.path.exists(os.path.join(self.path, n)) for n in ("l_kill", "l_ptrace"))
+        # pinguard: el directorio (O_PATH: el montaje de bpffs sigue aunque lo desmonten por encima) y los enlaces
+        # fijados (si alguien pone otra cosa en su sitio, el programa no se suelta), sujetos mientras dure el relevo
+        self.dir_fd = bpflsm.set_dir_fd(self.path)
+        for n in bpflsm.SEC_LINKS:
+            with contextlib.suppress(OSError):
+                self.links.append(bpflsm.obj_get(os.path.join(self.path, n)))
 
     def guard_cgroup(self, cgroup: str) -> None:
         """Los ficheros de su cgroup (y cgroup.kill/freeze del de encima) entre los del conjunto: solo el gate
@@ -382,11 +390,12 @@ class Hold:
             return getattr(e, "errno", None) != errno.ENOENT
 
     def close(self) -> None:
-        for fd in (self.who, self.occ, self.files, self.hb, self.denied):
+        for fd in (self.who, self.occ, self.files, self.hb, self.denied, self.dir_fd, *self.links):
             if isinstance(fd, int) and fd >= 0:
                 with contextlib.suppress(OSError):
                     os.close(fd)
-        self.who = self.occ = self.files = self.hb = self.denied = None
+        self.who = self.occ = self.files = self.hb = self.denied = self.dir_fd = None
+        self.links = []
 
 
 class Relay:

@@ -176,6 +176,9 @@ class TheSetRenameProgram(unittest.TestCase):
         self.assertEqual(self.rename(self.OUTSIDER, self.SETDIR, self.L_OPEN, self.ROOT, None), "deny")
         self.assertEqual(self.rename(self.OUTSIDER, self.ROOT, self.SETDIR, self.ROOT, None), "deny", "el directorio")
 
+    def test_another_directory_over_the_set_directory_is_denied(self):
+        self.assertEqual(self.rename(self.OUTSIDER, self.ROOT, 7000, self.ROOT, self.SETDIR), "deny")
+
     def test_the_registered_gate_may(self):
         self.assertEqual(self.rename(self.GATE, self.SETDIR, 1300, self.SETDIR, self.L_OPEN), "allow")
 
@@ -187,7 +190,8 @@ class TheSetRenameProgram(unittest.TestCase):
         rename = [p for p in bpflsm.SEC_PROGRAMS if p[0] == "rename"][0]
         self.assertIs(rename[2], bpflsm.sec_rename_program)
         self.assertLessEqual(len(rename[3]), 15, "BPF_OBJ_NAME_LEN")
-        self.assertNotIn(rename[3], bpflsm.SEC_OLD_PROGRAMS["l_rename"])
+        self.assertIn(bpflsm.sec_pin_program, bpflsm.SEC_OLD_BUILDS["l_rename"])
+        self.assertNotIn(rename[2], bpflsm.SEC_OLD_BUILDS["l_rename"])
         self.assertNotIn(".", bpflsm.MEND_SUFFIX, "bpffs niega los nombres con punto")
 
 
@@ -201,31 +205,54 @@ class _Fds:
         self.closed.append(fd)
 
 
+HOOK_IDS = {h: 100 + i for i, h in enumerate(bpflsm.SEC_HOOKS)}
+CUR, OLD = b"CURTAG00", b"OLDTAG00"
+
+
+def _linfo(btf_id, attach_type=bpflsm.BPF_LSM_MAC):
+    return struct.pack("<IIIIIII", bpflsm.BPF_LINK_TYPE_TRACING, 7, 8, 0, attach_type, 1, btf_id) + bytes(36)
+
+
+def _pinfo(tag, btf_id, name=b"", ptype=bpflsm.BPF_PROG_TYPE_LSM):
+    b = bytearray(bpflsm.PROG_INFO_SIZE)
+    struct.pack_into("<I", b, 0, ptype)
+    b[8:16] = tag
+    b[64:64 + len(name)] = name
+    struct.pack_into("<I", b, 224, btf_id)
+    return bytes(b)
+
+
 class TheAdoptingGateHoldsTheLinks(unittest.TestCase):
-    def guard(self, names):
-        """Un conjunto adoptado; `names`: lo que dice el núcleo del programa de cada enlace fijado (None: no es un
-        enlace de LSM; «missing»: no hay nada fijado)."""
+    """El programa de cada enlace fijado se reconoce por su tag (lo calcula el núcleo) y su gancho, no por su nombre."""
+
+    def guard(self, pins, off=HOOK_IDS):
+        """`pins`: {enlace: (tag, gancho del enlace, gancho del programa) | None (no es un enlace de LSM) | «missing»}.
+        Lo que no está, el programa de esta versión en su gancho."""
         g = bpflsm.SecretGuard(SET, {"who": 3, "files": 4}, {}, False)
-        fds = _Fds()
-        by_fd = {}
+        fds, by_fd = _Fds(), {}
 
         def obj_get(path, flags=0):
             n = os.path.basename(path)
-            if names.get(n) == "missing":
+            if pins.get(n) == "missing":
                 raise bpflsm.BpfError(2, "ENOENT")
             fd = 100 + len(by_fd)
             by_fd[fd] = n
             return fd
 
         def link_program(lfd):
-            got = names.get(by_fd[lfd], "default")
+            n = by_fd[lfd]
+            hook = [p[0] for p in bpflsm.SEC_PROGRAMS if p[1] == n][0]
+            got = pins.get(n, (CUR, HOOK_IDS[hook], HOOK_IDS[hook]))
             if got is None:
                 raise bpflsm.BpfError(0, "not a link")
-            kname = [p[3] for p in bpflsm.SEC_PROGRAMS if p[1] == by_fd[lfd]][0].decode()
-            return 500 + lfd, kname if got == "default" else got
+            tag, lbtf, pbtf = got
+            return 500 + lfd, _linfo(lbtf), _pinfo(tag, pbtf, name=b"arx_sec_" + hook.encode())
+        tags = {p[1]: {CUR: "ok", **({OLD: "old"} if p[1] in bpflsm.SEC_OLD_BUILDS else {})}
+                for p in bpflsm.SEC_PROGRAMS}
         with mock.patch.object(bpflsm, "obj_get", obj_get), mock.patch.object(bpflsm, "link_program", link_program), \
+                mock.patch.object(bpflsm.SecretGuard, "expected_tags", lambda self, off: tags), \
                 mock.patch.object(bpflsm.os, "close", fds.close):
-            unheld = g.hold_links()
+            unheld = g.hold_links(off)
         return g, unheld, fds, by_fd
 
     def test_its_own_programs_are_held(self):
@@ -236,20 +263,149 @@ class TheAdoptingGateHoldsTheLinks(unittest.TestCase):
             self.assertIn("p_" + link[2:], g.fds)
 
     def test_a_program_of_an_earlier_version_is_held_and_marked(self):
-        g, unheld, _fds, _ = self.guard({"l_rename": "arx_sec_rename"})
+        h = HOOK_IDS["rename"]
+        g, unheld, _fds, _ = self.guard({"l_rename": (OLD, h, h)})
         self.assertEqual(unheld, {"l_rename": "old"})
         self.assertIn("l_rename", g.fds, "se sujeta igual hasta reponerlo")
 
-    def test_what_is_not_arxs_is_not_held(self):
-        g, unheld, fds, by_fd = self.guard({"l_open": None, "l_unlink": "otro_programa", "l_umount": "missing"})
-        self.assertEqual(unheld, {"l_open": "foreign", "l_unlink": "foreign", "l_umount": "missing"})
+    def test_the_name_is_not_what_counts(self):
+        """P1: un programa de LSM con el nombre de Arx en su gancho, pero con otras instrucciones (otro tag)."""
+        h = HOOK_IDS["open"]
+        g, unheld, fds, by_fd = self.guard({"l_open": (b"ELSEWHAT", h, h)})
+        self.assertEqual(unheld, {"l_open": "foreign"})
         self.assertNotIn("l_open", g.fds)
-        opened = [fd for fd, n in by_fd.items() if n in ("l_open", "l_unlink")]
-        self.assertTrue(set(opened) <= set(fds.closed))
+        self.assertTrue([fd for fd, n in by_fd.items() if n == "l_open"][0] in fds.closed)
 
-    def test_adopt_holds_them(self):
+    def test_the_hook_counts(self):
+        h, other = HOOK_IDS["open"], HOOK_IDS["unlink"]
+        for pin in ((CUR, other, h), (CUR, h, other)):
+            _g, unheld, _fds, _ = self.guard({"l_open": pin})
+            self.assertEqual(unheld, {"l_open": "foreign"}, pin)
+        _g, unheld, _fds, _ = self.guard({"l_open": (CUR, 0, 0)})
+        self.assertEqual(unheld, {}, "un núcleo que no da el gancho: cuenta el tag")
+
+    def test_what_is_not_arxs_is_not_held(self):
+        g, unheld, fds, by_fd = self.guard({"l_open": None, "l_umount": "missing"})
+        self.assertEqual(unheld, {"l_open": "foreign", "l_umount": "missing"})
+        self.assertNotIn("l_open", g.fds)
+
+    def test_without_btf_nothing_is_held(self):
+        g, unheld, _fds, by_fd = self.guard({}, off=None)
+        self.assertEqual((unheld, by_fd), ({}, {}))
+
+    def test_adopt_holds_them_and_the_directory(self):
         import inspect
-        self.assertIn("g.unheld = g.hold_links()", inspect.getsource(bpflsm.SecretGuard.adopt))
+        src = inspect.getsource(bpflsm.SecretGuard.adopt)
+        self.assertIn("g.unheld = g.hold_links(off)", src)
+        self.assertIn("g.dir_fd = set_dir_fd(path)", src)
+        self.assertIn("g.dir_fd = set_dir_fd(path)", inspect.getsource(bpflsm.SecretGuard.create))
+
+
+class LinkProgramIsByKind(unittest.TestCase):
+    def run_it(self, ltype, ptype, fdinfo="link_id:\t7\n"):
+        infos = {5: struct.pack("<III", ltype, 7, 8) + bytes(52), 9: _pinfo(CUR, 1, ptype=ptype)}
+        closed = []
+        with mock.patch("builtins.open", mock.mock_open(read_data=fdinfo)), \
+                mock.patch.object(bpflsm, "obj_info", lambda fd, size=88: infos[fd]), \
+                mock.patch.object(bpflsm, "_sys", lambda cmd, attr: 9), \
+                mock.patch.object(bpflsm.os, "close", closed.append):
+            return bpflsm.link_program(5), closed
+
+    def test_an_lsm_program_on_a_tracing_link(self):
+        (pfd, linfo, pinfo), _ = self.run_it(bpflsm.BPF_LINK_TYPE_TRACING, bpflsm.BPF_PROG_TYPE_LSM)
+        self.assertEqual((pfd, bpflsm.prog_tag(pinfo)), (9, CUR))
+
+    def test_p18_a_program_that_is_not_lsm_is_foreign(self):
+        with self.assertRaises(bpflsm.BpfError):
+            self.run_it(bpflsm.BPF_LINK_TYPE_TRACING, 26)
+
+    def test_another_kind_of_link_or_object(self):
+        with self.assertRaises(bpflsm.BpfError):
+            self.run_it(1, bpflsm.BPF_PROG_TYPE_LSM)
+        with self.assertRaises(bpflsm.BpfError):
+            self.run_it(bpflsm.BPF_LINK_TYPE_TRACING, bpflsm.BPF_PROG_TYPE_LSM, fdinfo="map_id:\t3\n")
+
+
+class TheExpectedTagsComeFromTheKernel(unittest.TestCase):
+    def test_this_version_and_the_earlier_rename(self):
+        g = bpflsm.SecretGuard(SET, {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8}, {}, False)
+        loaded = {}
+        counter = iter(range(300, 400))
+
+        def prog_load(insns, btf_id, name):
+            fd = next(counter)
+            loaded[fd] = insns
+            return fd, ""
+        off = {**HOOK_IDS, **FULL_OFF}
+        with mock.patch.object(bpflsm, "prog_load", prog_load), \
+                mock.patch.object(bpflsm, "obj_info", lambda fd, size=88: _pinfo(bytes([fd % 256]) * 8, 0)), \
+                mock.patch.object(bpflsm.os, "close", lambda fd: None):
+            tags = g.expected_tags(off)
+        self.assertEqual(set(tags), {p[1] for p in bpflsm.SEC_PROGRAMS})
+        self.assertEqual(sorted(tags["l_rename"].values()), ["ok", "old"])
+        self.assertEqual(list(tags["l_open"].values()), ["ok"])
+        old_fd = [fd for fd, ins in loaded.items() if ins == bpflsm.sec_pin_program(off, g.fds)]
+        self.assertTrue(old_fd and bytes([old_fd[-1] % 256]) * 8 in tags["l_rename"])
+
+
+class TheGuardianHoldsTheSets(unittest.TestCase):
+    """P2 y P3: el guardián sujeta el directorio (O_PATH) y los enlaces de cada conjunto; un cambio en lo fijado solo se
+    sigue cuando el gate dice que tiene ese conjunto con sus programas."""
+
+    def setUp(self):
+        selfprotect._set_holds.clear()
+        self.addCleanup(selfprotect._set_holds.clear)
+        self.inodes = {n: 10 + i for i, n in enumerate(bpflsm.SEC_LINKS)}
+        self.sets, self.closed, self.got = [SET], [], []
+        counter = iter(range(600, 700))
+
+        def obj_get(path, flags=0):
+            fd = next(counter)
+            self.got.append((os.path.basename(path), fd))
+            return fd
+
+        def stat(path):
+            n = os.path.basename(path)
+            if n not in self.inodes:
+                raise FileNotFoundError(path)
+            return mock.Mock(st_ino=self.inodes[n])
+        for p in (mock.patch.object(bpflsm, "secret_sets", lambda root=None: list(self.sets)),
+                  mock.patch.object(bpflsm, "set_dir_fd", lambda path: 900),
+                  mock.patch.object(bpflsm, "obj_get", obj_get),
+                  mock.patch.object(selfprotect.os, "stat", stat),
+                  mock.patch.object(selfprotect.os, "close", self.closed.append)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def test_the_directory_and_every_link(self):
+        selfprotect.guardian_hold_sets(None)
+        h = selfprotect._set_holds[SET]
+        self.assertEqual(h["dir"], 900)
+        self.assertEqual(set(h["links"]), set(bpflsm.SEC_LINKS))
+
+    def test_a_pin_replaced_without_the_gate_keeps_the_old_link_held(self):
+        selfprotect.guardian_hold_sets(None)
+        first = selfprotect._set_holds[SET]["links"]["l_open"][0]
+        self.inodes["l_open"] = 99
+        selfprotect.guardian_hold_sets(None)
+        selfprotect.guardian_hold_sets({"secrets": "waiting", "secrets_set": SET})
+        self.assertEqual(selfprotect._set_holds[SET]["links"]["l_open"][0], first)
+        self.assertNotIn(first, self.closed)
+        selfprotect.guardian_hold_sets({"secrets": "kernel", "secrets_set": SET})
+        self.assertNotEqual(selfprotect._set_holds[SET]["links"]["l_open"][0], first)
+        self.assertIn(first, self.closed, "el gate lo repuso: se sigue lo nuevo")
+
+    def test_a_set_that_goes_is_let_go(self):
+        selfprotect.guardian_hold_sets(None)
+        self.sets = []
+        selfprotect.guardian_hold_sets(None)
+        self.assertNotIn(SET, selfprotect._set_holds)
+        self.assertIn(900, self.closed)
+        self.assertEqual(len(self.closed), 1 + len(bpflsm.SEC_LINKS))
+
+    def test_the_guardian_sweep_calls_it(self):
+        import inspect
+        self.assertIn("guardian_hold_sets(st)", inspect.getsource(selfprotect.keep_dropin))
 
 
 class MendingPutsTheProgramBack(unittest.TestCase):

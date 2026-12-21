@@ -308,5 +308,76 @@ class MendSkipsWhatThisKernelLacks(unittest.TestCase):
         self.assertEqual(g.unheld, {}, "sin el gancho en este núcleo, no se vuelve a intentar")
 
 
+class TheMergedSetKnowsItsSchema(unittest.TestCase):
+    """pinguard sobre gatepin: en un conjunto de esquema anterior los programas son los de la versión que lo creó (un tag
+    que no es de esta versión no es ajeno si es un enlace de LSM en su gancho); los opcionales que el núcleo no admite
+    no cuentan; el relevo también sujeta el directorio y los enlaces."""
+
+    def hold(self, schema, pins, tags_missing=()):
+        sys.path.insert(0, os.path.dirname(__file__))
+        from test_0112_setlinks import CUR, HOOK_IDS, _linfo, _pinfo
+        g = bpflsm.SecretGuard("/sys/fs/bpf/arx-sec-77", {"who": 3, "files": 4}, {}, False)
+        g.schema = schema
+        by_fd = {}
+
+        def obj_get(path, flags=0):
+            n = os.path.basename(path)
+            if pins.get(n) == "missing":
+                raise bpflsm.BpfError(2, "ENOENT")
+            fd = 100 + len(by_fd)
+            by_fd[fd] = n
+            return fd
+
+        def link_program(lfd):
+            n = by_fd[lfd]
+            hook = [p[0] for p in bpflsm.SEC_PROGRAMS if p[1] == n][0]
+            got = pins.get(n, (CUR, HOOK_IDS[hook]))
+            if got is None:
+                raise bpflsm.BpfError(0, "not a link")
+            return 500 + lfd, _linfo(got[1]), _pinfo(got[0], got[1])
+        tags = {p[1]: {CUR: "ok"} for p in bpflsm.SEC_PROGRAMS if p[1] not in tags_missing}
+        with mock.patch.object(bpflsm, "obj_get", obj_get), mock.patch.object(bpflsm, "link_program", link_program), \
+                mock.patch.object(bpflsm.SecretGuard, "expected_tags", lambda self, off: tags), \
+                mock.patch.object(bpflsm.os, "close", lambda fd: None):
+            return g.hold_links(HOOK_IDS), HOOK_IDS
+
+    def test_an_earlier_schema_is_old_not_foreign(self):
+        from test_0112_setlinks import HOOK_IDS  # noqa: F401 (para el path)
+        unheld, hooks = self.hold(1, {"l_open": (b"EARLIER1", 0), "l_kill": "missing"})
+        self.assertEqual(unheld, {"l_open": "old", "l_kill": "old"})
+
+    def test_this_schema_with_an_unknown_tag_is_foreign(self):
+        unheld, _h = self.hold(bpflsm.SET_SCHEMA, {"l_open": (b"EARLIER1", 0)})
+        self.assertEqual(unheld, {"l_open": "foreign"})
+
+    def test_wrong_hook_or_not_a_link_is_foreign_in_any_schema(self):
+        from test_0112_setlinks import HOOK_IDS
+        unheld, _h = self.hold(1, {"l_open": (b"EARLIER1", HOOK_IDS["unlink"]), "l_unlink": None})
+        self.assertEqual(unheld, {"l_open": "foreign", "l_unlink": "foreign"})
+
+    def test_an_optional_hook_this_kernel_refuses_does_not_count(self):
+        unheld, _h = self.hold(bpflsm.SET_SCHEMA, {"l_ioctl": "missing", "l_lock": "missing"},
+                               tags_missing=("l_ioctl", "l_lock"))
+        self.assertEqual(unheld, {})
+        unheld, _h = self.hold(bpflsm.SET_SCHEMA, {"l_ioctl": "missing"})
+        self.assertEqual(unheld, {"l_ioctl": "missing"}, "este núcleo lo admite y no está")
+
+    def test_the_relay_holds_the_directory_and_the_links(self):
+        from arx.modules import gaterelay
+        h = gaterelay.Hold("/sys/fs/bpf/arx-sec-77")
+        got, closed = [], []
+        with mock.patch.object(bpflsm, "obj_get", lambda path, flags=0: got.append(os.path.basename(path)) or 700 + len(got)), \
+                mock.patch.object(bpflsm, "set_dir_fd", lambda path: 900), \
+                mock.patch.object(bpflsm, "timens_monotonic_offset_ns", lambda: 0), \
+                mock.patch.object(gaterelay.os.path, "exists", lambda p: False):
+            h.open()
+        self.assertEqual(h.dir_fd, 900)
+        self.assertEqual(sorted(got[3:]), sorted(bpflsm.SEC_LINKS))
+        with mock.patch.object(gaterelay.os, "close", closed.append):
+            h.close()
+        self.assertIn(900, closed)
+        self.assertEqual(len(closed), 3 + 1 + len(bpflsm.SEC_LINKS))
+
+
 if __name__ == "__main__":
     unittest.main()
