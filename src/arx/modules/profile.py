@@ -42,6 +42,7 @@ from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import nftnl, pkgdb, statsig, sweepcache
 from arx.modules.maintenance import NoAnswer
+from arx.textio import textlines
 
 OBSERVE_DAYS = 40
 JITTER_DAYS = 15
@@ -125,7 +126,7 @@ def _package_transaction(pid, unit: str) -> bool:
         st = execwatch._stat(cur)
         cur = st[0] if st else None
     try:
-        with open(f"/sys/fs/cgroup/{unit}/cgroup.procs") as f:
+        with open(f"/sys/fs/cgroup/{unit}/cgroup.procs", newline="\n") as f:
             pids = [int(x) for x in f.read().split()[:64] if x.isdigit()]
     except OSError:
         return False
@@ -347,7 +348,7 @@ def _egress_push_rules(output: str, new: list) -> bool:
     permitido. Con límite de tasa: un servicio que insiste no inunda. Si no se puede (un núcleo sin nfnetlink_log), el
     vigía sigue leyendo los conjuntos cada 2 s: nunca tumba el resto de la estructura."""
     from arx.modules import netnew
-    rules = output.splitlines()
+    rules = textlines(output)
     lines = []
     for fam, addr in (("4", "ip"), ("6", "ip6")):
         for wset in ("watched2", "watched_obs"):
@@ -389,7 +390,7 @@ def _is_current_seen(rule: str) -> bool:
 def _seen_rule_state(output: str, fam: str) -> tuple[bool, bool, bool]:
     """(hay una regla de `seen` o de `seenp` de antes —sin la exclusión o sin el timeout—, hay la de `seen` de hoy, hay la de
     puertos de hoy) en la cadena `output`."""
-    rules = output.splitlines()
+    rules = textlines(output)
     adds = [r for r in rules if re.search(rf"add @seen{fam}\b", r)]
     ports = [r for r in rules if f"add @seenp{fam}" in r]
     return (any(not _is_current_seen(r) for r in adds) or any(f"timeout {SEEN_TIMEOUT}" not in r for r in ports),
@@ -408,7 +409,7 @@ def _replace_seen_rules(migrate: list) -> bool:
     ok = True
     for fam, seen_rule, ports_rule, have_new, have_ports in migrate:
         old_seen, old_ports, order = [], [], []
-        for line in listing.splitlines():
+        for line in textlines(listing):
             handle = re.search(r"# handle (\d+)", line)
             if not handle:
                 continue
@@ -936,7 +937,7 @@ def _package_docs(pkg: str, limit: int = 12000) -> str:
 def parse_doccheck(text: str, keys) -> dict:
     """{destino: (veredicto, motivo)}. Lo que no tenga exactamente la forma pedida no cuenta."""
     from arx import redact
-    lines = (text or "").rstrip().splitlines()
+    lines = textlines((text or "").rstrip())
     if not lines or not lines[-1].lstrip().startswith(DOC_PREFIX):
         return {}
     try:
@@ -1043,11 +1044,11 @@ def _loaded_libraries(unit: str) -> list[str]:
     """Las librerías que el proceso tiene cargadas de verdad: también lo cargado con dlopen o LD_PRELOAD."""
     out = provenance_q(["systemctl", "show", "-p", "MainPID", "--value", unit]) or ""
     try:
-        with open(f"/proc/{int(out.strip())}/maps", encoding="utf-8", errors="replace") as f:
+        with open(f"/proc/{int(out.strip())}/maps", encoding="utf-8", errors="replace", newline="\n") as f:
             maps = f.read(4 * 1024 * 1024)
     except (OSError, ValueError):
         return []
-    libs = {line.split(None, 5)[5].strip() for line in maps.splitlines() if len(line.split(None, 5)) == 6}
+    libs = {line.split(None, 5)[5].strip() for line in textlines(maps) if len(line.split(None, 5)) == 6}
     return sorted(p for p in libs if p.startswith("/") and (".so" in os.path.basename(p))
                   and not p.endswith(" (deleted)"))[:MAX_LIBS]
 
@@ -1282,9 +1283,10 @@ def _updates(subjects: dict, cfg: dict, now: datetime, check_versions: bool = Tr
                     # medio, no alto: casi siempre es una actualización legítima (unattended-upgrades) que pasa en
                     # segundos, y un aviso alto por cada una es ruido (piloto C, u24: rsyslog). El corte se hace
                     # igual (el nivel lo da el tipo, no la gravedad); lo alto o crítico es el veredicto, si falla
+                    # H20 (campo rc3): esta contención se levanta sola al pasar las pruebas: el texto lo dice
                     findings.append({**base, "sev": "med", "fp_key": key, "detail": tr(
                         "{unit}: {pkg} {version} was just updated; no outbound network while its trust is checked",
-                        unit=s["unit"], pkg=p, version=pv)})
+                        unit=s["unit"], pkg=p, version=pv), "target": {**base["target"], "until_trusted": True}})
                 continue
             if t["trusted"]:
                 lifted = bool(held.pop(key, None) and response.forget(response.fingerprint({"fp_key": key})))
@@ -1609,7 +1611,7 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
             if s.get("enforced"):
                 dropin = os.path.join(SYSTEMD_DIR, f"{s['unit']}.d", DROPIN)
                 try:
-                    with open(dropin, encoding="utf-8", errors="replace") as f:
+                    with open(dropin, encoding="utf-8", errors="replace", newline="\n") as f:
                         stale = f.read() != dropin_text(str(_files_dir() / f"{s['unit']}.nft"))
                 except OSError:
                     stale = False
@@ -2143,7 +2145,7 @@ def _mapped_libs(pid: int) -> tuple[set[str], str | None]:
     """(librerías mapeadas, LD_PRELOAD) de un proceso."""
     libs = set()
     try:
-        with open(f"/proc/{pid}/maps", encoding="utf-8", errors="replace") as f:
+        with open(f"/proc/{pid}/maps", encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 parts = line.split(None, 5)
                 if len(parts) == 6 and parts[5].startswith("/") and ".so" in os.path.basename(parts[5]):
@@ -2163,11 +2165,11 @@ def _started_after(path: str, when) -> bool:
     if not when:
         return False
     try:
-        with open("/proc/stat", encoding="ascii") as f:
+        with open("/proc/stat", encoding="ascii", newline="\n") as f:
             btime = next(int(line.split()[1]) for line in f if line.startswith("btime "))
         hz = os.sysconf("SC_CLK_TCK")
         for pid in _cgroup_pids(path):
-            with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+            with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace", newline="\n") as f:
                 start = btime + int(f.read().rsplit(")", 1)[1].split()[19]) / hz  # campo 22: starttime
             if start <= when.timestamp():
                 return False
@@ -2178,7 +2180,7 @@ def _started_after(path: str, when) -> bool:
 
 def _cgroup_pids(path: str) -> list[int]:
     try:
-        with open(f"/sys/fs/cgroup/{path}/cgroup.procs", encoding="ascii") as f:
+        with open(f"/sys/fs/cgroup/{path}/cgroup.procs", encoding="ascii", newline="\n") as f:
             return [int(x) for x in f.read().split()]
     except (OSError, ValueError):
         return []

@@ -280,6 +280,7 @@ class ACancelledShutdownBringsArxBack(_Clean):
                 mock.patch.object(selfprotect, "_unit_state", lambda u: (units or {}).get(u, "inactive")), \
                 mock.patch.object(selfprotect, "_unit_procs", lambda u: False), \
                 mock.patch.object(dnsearly, "installed", lambda ask=True: True), \
+                mock.patch.object(selfprotect, "local_fs_ready", lambda: True), \
                 mock.patch.object(selfprotect, "REVIVE_TIMER", os.path.join(self.d, "sin-temporizador")):
             self.k._follow_shutdown(self.now)
 

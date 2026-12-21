@@ -164,7 +164,7 @@ def describe(rec: dict, proc: str = "/proc") -> dict:
     out = dict(rec)
     out["alive"] = False
     try:
-        with open(f"{proc}/{rec['pid']}/comm", encoding="utf-8", errors="replace") as f:
+        with open(f"{proc}/{rec['pid']}/comm", encoding="utf-8", errors="replace", newline="\n") as f:
             same = f.read(64).strip() == rec.get("comm")
         if same:      # el mismo nombre: el mismo proceso, no otro que heredó el pid
             out["exe"] = os.readlink(f"{proc}/{rec['pid']}/exe")

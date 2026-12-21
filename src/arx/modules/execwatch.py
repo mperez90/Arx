@@ -30,6 +30,7 @@ import time
 
 from arx import runcmd
 from arx.modules import born, kexec, privwatch, procring, procsig, statsig, vitals
+from arx.textio import textlines
 
 NETLINK_CONNECTOR = 11
 CN_IDX_PROC = CN_VAL_PROC = 1
@@ -148,7 +149,7 @@ def container_exec(pid: int, proc_root: str = "/proc", now: float | None = None)
             return None
     st = _stat(pid)
     parent = st[0] if st else None
-    nspid = next((ln.split()[-1] for ln in _read(f"{proc_root}/{pid}/status").splitlines()
+    nspid = next((ln.split()[-1] for ln in textlines(_read(f"{proc_root}/{pid}/status"))
                   if ln.startswith("NSpid:")), "")
     admin = (parent is not None and nspid != "1"
              and containers.identify(_read(f"{proc_root}/{parent}/cgroup")) is None)
@@ -318,7 +319,7 @@ def describe(pid: int, root: str = "") -> dict | None:
         exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
     except OSError:
         return None
-    cg = next((ln[3:].strip().strip("/") for ln in _read(f"/proc/{pid}/cgroup").splitlines()
+    cg = next((ln[3:].strip().strip("/") for ln in textlines(_read(f"/proc/{pid}/cgroup"))
                if ln.startswith("0::")), "")
     if root:
         if not cg.startswith(root + "/"):
@@ -444,13 +445,13 @@ def config_commands(path: str | None = None, depth: int = 0, seen: set | None = 
     seen = set() if seen is None else seen
     path = path or SSHD_CONFIG
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
             text = f.read(1 << 20)
     except OSError:
         return set(), False
     commands, sure = set(), True
     seen.add(path)
-    for raw in text.splitlines():
+    for raw in textlines(text):
         m = _CONFIG_LINE_RE.match(raw.split("#", 1)[0].strip())
         if not m:
             continue
@@ -512,7 +513,7 @@ def script_commands(path: str, depth: int = 0, seen: set | None = None) -> tuple
     if not data.startswith(b"#!"):
         return runs, named  # un binario: solo él
     rest = data.decode("utf-8", "replace").partition("\n")[2]
-    for line in rest.splitlines():
+    for line in textlines(rest):
         for seg in re.split(r"[;&|`()]|\$\(", line.split("#", 1)[0]):
             try:
                 words = shlex.split(seg)
@@ -624,7 +625,7 @@ def sshd_allowed(refresh: bool = False, hot: bool = False) -> set[str]:
     except (OSError, subprocess.TimeoutExpired):
         out, sure = "", False
     keys_cmds = set()
-    for line in out.splitlines():
+    for line in textlines(out):
         key, _, value = line.partition(" ")
         if key in _COMMAND_KEYS and value.strip() not in ("", "none"):
             keys_cmds.add(value.split()[0])
@@ -642,7 +643,7 @@ def sshd_allowed(refresh: bool = False, hot: bool = False) -> set[str]:
         paths |= {f"akc:{x}" for x in runs} | {f"akcn:{x}" for x in named}
     read |= scripts
     for text in _pam_stack("sshd"):
-        for line in text.splitlines():
+        for line in textlines(text):
             tokens = line.split("#", 1)[0].split()
             if "pam_exec.so" in tokens:
                 cmd = next((t for t in tokens[tokens.index("pam_exec.so") + 1:] if t.startswith("/")), None)

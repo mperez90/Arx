@@ -42,6 +42,7 @@ import time
 
 from arx import config, runcmd
 from arx.i18n import tr
+from arx.textio import textlines
 
 ACCOUNT = "arx-admin"
 # plazos de lo que lanza `arx remote`: las órdenes de cuentas como la cuenta del testigo; visudo y sshd -t como al
@@ -937,7 +938,7 @@ def init(cfg: dict, run=runcmd.run) -> tuple[bool, list[str]]:
     if proposals._includes_dropins():
         prev = None
         if os.path.exists(SSHD_DROPIN):
-            with open(SSHD_DROPIN) as f:
+            with open(SSHD_DROPIN, newline="\n") as f:
                 prev = f.read()
         _write_root_file(SSHD_DROPIN, sshd_text(), 0o644)
         hung = missing = False
@@ -993,7 +994,7 @@ def _sshd_allowed(run=runcmd.run) -> str | None:
         r = run(["sshd", "-T"], capture_output=True, text=True, timeout=SSHD_TEST_TIMEOUT_S)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    for line in (r.stdout or "").splitlines():
+    for line in textlines((r.stdout or "")):
         k, _, v = line.partition(" ")
         if k in ("allowusers", "allowgroups") and ACCOUNT not in v.split():
             return f"{k} {v}"
@@ -1131,7 +1132,7 @@ def run(args) -> int:
         key = args.key
         if args.key_file:
             try:
-                with open(args.key_file, encoding="utf-8") as f:
+                with open(args.key_file, encoding="utf-8", newline="\n") as f:
                     key = f.readline()
             except OSError as e:
                 print(tr("cannot read {f}: {e}", f=args.key_file, e=type(e).__name__))

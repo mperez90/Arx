@@ -155,7 +155,7 @@ def _clk() -> int:
 
 def _stat_fields(path: str) -> list[str] | None:
     try:
-        with open(path) as f:
+        with open(path, newline="\n") as f:
             raw = f.read()
     except OSError:
         return None
@@ -437,7 +437,7 @@ MEMORY_TRACES = 12
 def _status_kb() -> dict[str, int]:
     out = {}
     try:
-        with open("/proc/self/status") as f:
+        with open("/proc/self/status", newline="\n") as f:
             for line in f:
                 key, _sep, rest = line.partition(":")
                 if key in ("VmRSS", "RssAnon", "RssFile", "VmHWM", "Threads"):
@@ -565,7 +565,7 @@ def last_report(gate: bool = False) -> tuple[str | None, str | None]:
     if meta.get("error"):
         return None, meta["error"]
     try:
-        with open(meta.get("file", ""), encoding="utf-8") as f:
+        with open(meta.get("file", ""), encoding="utf-8", newline="\n") as f:
             return f.read(), None
     except OSError:
         return None, None

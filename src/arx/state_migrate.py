@@ -23,6 +23,7 @@ import time
 from pathlib import Path
 
 from arx import __version__, config
+from arx.textio import textread
 
 MARK = ".state-migrated"
 NAMES_CONFIG = ("config.json", "accounts.json", "secrets.json", "remote.json")
@@ -176,7 +177,7 @@ def _mark_path() -> Path:
 
 def done_for_this_version() -> bool:
     try:
-        return _mark_path().read_text().strip() == __version__
+        return textread(_mark_path()).strip() == __version__
     except OSError:
         return False
 
@@ -189,7 +190,7 @@ def _transaction_mark_is_mine() -> bool:
     """¿El preinst del paquete de ESTA versión dejó su marca hace poco (root, en /run)?"""
     try:
         st = os.stat(TRANSACTION_MARK)
-        with open(TRANSACTION_MARK) as f:
+        with open(TRANSACTION_MARK, newline="\n") as f:
             text = f.read(64).strip()
     except OSError:
         return False

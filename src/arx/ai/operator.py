@@ -92,7 +92,7 @@ def _who(lead: dict) -> str:
     pids = [p for p in [t.get("pid"), *(t.get("pids") or [])] if isinstance(p, int)]
     if pids:
         try:
-            with open(f"/proc/{pids[0]}/status", encoding="utf-8", errors="replace") as f:
+            with open(f"/proc/{pids[0]}/status", encoding="utf-8", errors="replace", newline="\n") as f:
                 for line in f:
                     if line.startswith("Uid:"):
                         return "uid:" + line.split()[1]

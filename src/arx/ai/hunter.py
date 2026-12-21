@@ -26,6 +26,7 @@ import time
 from arx import config, redact
 from arx.ai import dossier as dos
 from arx.i18n import lang, tr
+from arx.textio import textlines, textread
 
 HUNT_EVERY_S = 6 * 3600
 HISTORY_DAYS = 3
@@ -211,7 +212,7 @@ def _remember_told(told: list, accounts: list, sigs: list, sev: str, verified: b
 def _incidents(limit: int) -> list[dict]:
     path = config.state_dir() / "incidents.jsonl"
     try:
-        lines = path.read_text(errors="replace").splitlines()[-2000:]
+        lines = textlines(textread(path, errors="replace"))[-2000:]
     except OSError:
         return []
     out = []

@@ -194,7 +194,7 @@ def _load_intents() -> list[dict]:
                 st = os.lstat(d / name)
                 if not stat.S_ISREG(st.st_mode) or (hasattr(os, "geteuid") and st.st_uid != os.geteuid()):
                     continue
-                with open(d / name, encoding="utf-8") as fh:
+                with open(d / name, encoding="utf-8", newline="\n") as fh:
                     rec = json.loads(fh.read(1 << 20))
             except (OSError, ValueError):
                 continue

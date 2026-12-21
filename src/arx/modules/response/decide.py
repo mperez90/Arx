@@ -89,6 +89,22 @@ def _reserve_fp(fp: str):
                 os.close(fd)
 
 
+ALREADY_BLOCKED_MED = frozenset({"auth_bruteforce", "port_scan"})
+BLOCK_LAG_S = 600   # lo que puede tardar en leerse una línea de antes del bloqueo (barrido de respaldo y diario)
+
+
+def _block_age(ip: str, now) -> float | None:
+    """Segundos desde el bloqueo más reciente de esa IP según el registro de bloqueos de Arx, o None. R5: con la
+    lectura única de esta decisión (M2 de respuesta), no una entera de más."""
+    ages = []
+    for b in blocking._blocks_for_reading():
+        rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+        t = _base._parse_dt(b.get("applied_at")) if rv.get("ip") == ip else None
+        if t is not None:
+            ages.append((now - t).total_seconds())
+    return min(ages) if ages else None
+
+
 def handle(finding: dict, enforce: bool = False, authorized: bool = False,
            cfg: dict | None = None, now=None) -> dict:
     """Decide y registra la respuesta a un hallazgo (ver `_handle`)."""
@@ -334,6 +350,21 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             outcome["pending_id"] = pid
             status = tr("PENDING (id {pid}): authorize with: arx authorize {pid}", pid=pid)
         outcome["status"] = status
+        rv = outcome.get("revert") if isinstance(outcome.get("revert"), dict) else {}
+        if rv.get("existing") and finding.get("kind") in ALREADY_BLOCKED_MED and outcome.get("sev") == "high":
+            # H19 (campo rc3): el escaneo o la fuerza bruta de una IP que ya estaba bloqueada (unos 130 altos al día en
+            # el servidor de pruebas) no es una amenaza nueva: medio. Se apunta la gravedad del hallazgo.
+            # M6 (revisión): la fuerza bruta solo si el bloqueo es reciente (lo leído puede ser de antes de él); si la
+            # IP sigue fallando mucho después de bloquearla, se queda en alto y se dice cuánto lleva bloqueada. Un
+            # escaneo se ve en paquetes ya descartados: siempre medio
+            age = _block_age(str(rv.get("ip") or (finding.get("target") or {}).get("ip") or ""), now)
+            if finding.get("kind") == "port_scan" or (age is not None and age <= BLOCK_LAG_S):
+                outcome["sev"], outcome["sev_found"] = "med", "high"
+                finding["sev"] = "med"   # y así lo ven el aviso, la consola y la IA que vienen detrás (guard)
+            else:
+                status += (tr(" · it keeps failing with the block in place: high") if age is None else
+                           tr(" · it keeps failing with the block in place ({m} min): high", m=int(age // 60)))
+                outcome["status"] = status
 
         changed = entry.get("status") != status
         entry["status"] = status

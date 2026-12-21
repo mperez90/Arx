@@ -36,6 +36,7 @@ import urllib.parse
 
 from arx import config
 from arx.i18n import tr
+from arx.textio import textlines
 
 REFRESH_S = 3600            # cada cuánto se vuelven a resolver los destinos de Arx
 KEEP_S = 24 * 3600          # una IP vista para un destino sigue intocable este tiempo tras la última vez
@@ -87,8 +88,8 @@ def resolvers(paths=None) -> set[str]:
     out: set[str] = set()
     for p in RESOLV_FILES if paths is None else paths:
         try:
-            with open(p, encoding="utf-8", errors="replace") as f:
-                lines = f.read(65536).splitlines()
+            with open(p, encoding="utf-8", errors="replace", newline="\n") as f:
+                lines = textlines(f.read(65536))
         except OSError:
             continue
         for line in lines:
@@ -161,11 +162,11 @@ def _mirror_urls() -> list[str]:
     for pattern in APT_SOURCES + YUM_REPOS:
         for path in sorted(glob.glob(pattern))[:64]:
             try:
-                with open(path, encoding="utf-8", errors="replace") as f:
+                with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
                     text = f.read(256 * 1024)
             except OSError:
                 continue
-            for line in text.splitlines():
+            for line in textlines(text):
                 s = line.strip()
                 if not s or s.startswith("#"):
                     continue
@@ -189,11 +190,11 @@ def _mirror_urls() -> list[str]:
 
 def _mirror_file(path: str) -> list[str]:
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
             text = f.read(64 * 1024)
     except OSError:
         return []
-    return [u for line in text.splitlines() if not line.lstrip().startswith("#") for u in _URL_RE.findall(line)][:32]
+    return [u for line in textlines(text) if not line.lstrip().startswith("#") for u in _URL_RE.findall(line)][:32]
 
 
 def _dnf_vars(text: str) -> str:
@@ -205,8 +206,8 @@ def _dnf_vars(text: str) -> str:
     for d in DNF_VARS:
         for p in glob.glob(os.path.join(d, "*"))[:64]:
             try:
-                with open(p, encoding="utf-8", errors="replace") as f:
-                    v = f.read(256).strip().splitlines()
+                with open(p, encoding="utf-8", errors="replace", newline="\n") as f:
+                    v = textlines(f.read(256).strip())
             except OSError:
                 continue
             if v and re.fullmatch(r"[A-Za-z0-9_.-]{1,128}", v[0]):
@@ -557,8 +558,8 @@ def own_cgroup(path: str = "/proc/self/cgroup") -> str | None:
     """El cgroup de nivel 2 del servicio de Arx («system.slice/arx.service»), o None si no corre en una unidad propia con
     cgroup v2 unificado (a mano, en una sesión, o un sistema híbrido): entonces no hay exención."""
     try:
-        with open(path, encoding="utf-8") as f:
-            lines = f.read(4096).splitlines()
+        with open(path, encoding="utf-8", newline="\n") as f:
+            lines = textlines(f.read(4096))
     except OSError:
         return None
     if len(lines) != 1 or not lines[0].startswith("0::/"):
@@ -575,7 +576,7 @@ def _mark_handles(listing: str) -> list[tuple[str, str, int]]:
     """(cadena, handle, posición en su cadena) de las reglas de la marca de Arx en un listado con handles."""
     out, chain, pos = [], None, 0
     mark = f"0x{OWN_MARK:08x}"
-    for raw in listing.splitlines():
+    for raw in textlines(listing):
         m = re.match(r"\s*chain (\w+) \{", raw)
         if m:
             chain, pos = m.group(1), 0

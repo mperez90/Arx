@@ -20,10 +20,13 @@ su módulo; la misma prueba lleva la lista cerrada de esos sitios.
 """
 from __future__ import annotations
 
+import locale
 import os
 import re
 import stat
 import subprocess
+
+from arx.textio import textlines
 
 
 VIAS = ("direct", "maintenance")
@@ -84,7 +87,7 @@ def _open_trusted(path: str):
         if not stat.S_ISREG(st.st_mode) or not _root_owned(st) or st.st_mode & 0o022:
             os.close(fd)
             return None
-        return os.fdopen(fd, encoding="utf-8", errors="replace")
+        return os.fdopen(fd, encoding="utf-8", errors="replace", newline="\n")
     except OSError:
         os.close(fd)
         return None
@@ -176,7 +179,7 @@ def _systemd_default_environment() -> dict:
                 text = f.read()
         except OSError:
             continue
-        for line in text.splitlines():
+        for line in textlines(text):
             key, eq, value = line.strip().partition("=")
             if not eq or key.strip() != "DefaultEnvironment":
                 continue
@@ -231,8 +234,8 @@ USERDB_RECORD_MAX = 65536
 def _read_lines(path: str) -> list[str] | None:
     """Las líneas de un fichero; [] si no está; None si está y no se puede leer."""
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
-            return f.read().splitlines()
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+            return textlines(f.read())
     except FileNotFoundError:
         return []
     except OSError:
@@ -448,7 +451,27 @@ def run(argv, *, timeout, via: str = "direct", **kw) -> subprocess.CompletedProc
         exe, env = prepare(argv, kw.get("env"))
         if exe is not None:
             kw["executable"], kw["env"] = exe, env
-    return subprocess.run(argv, **kw)
+    text = None if "input" in kw else _text_mode(kw)   # lo que se le pasa (un guion de nft) lo escribió Arx
+    if text is None:
+        return subprocess.run(argv, **kw)
+    enc, errs = text
+    r = subprocess.run(argv, **kw)
+    for name in ("stdout", "stderr"):
+        val = getattr(r, name, None)
+        if isinstance(val, (bytes, bytearray)):
+            setattr(r, name, bytes(val).decode(enc, errs))
+    return r
+
+
+def _text_mode(kw: dict) -> tuple[str, str] | None:
+    """N1 (revisión de detección): con `text=True`, subprocess convierte cada «\r» suelto de la salida en «\n», y la
+    salida de un programa lleva lo que escribió otro (el nombre de un proceso, un cgroup, una línea de log). Se lee en
+    bytes y se decodifica aquí, sin tocar los saltos de línea; quien la corta en líneas usa textio.textlines."""
+    text = bool(kw.pop("text", False)) | bool(kw.pop("universal_newlines", False))
+    enc, errs = kw.pop("encoding", None), kw.pop("errors", None)
+    if not (text or enc or errs):
+        return None
+    return enc or locale.getpreferredencoding(False), errs or "strict"
 
 
 def output(argv, *, timeout, via: str = "direct", strip: bool = False, need_binary: bool = False,
