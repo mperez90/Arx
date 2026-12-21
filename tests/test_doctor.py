@@ -1035,11 +1035,20 @@ class SystemEnvironmentTests(Host):
         self.assertIn("/etc/environment is not only root's", host["detail"])
         self.assertIn("others than root can write in /usr/local (/usr/local/bin: g+w staff (ana))", host["detail"])
 
+    def test_a_link_of_root_in_etc_is_explained(self):
+        """R4 (rev-sudopath4): un /etc hecho de enlaces de root (NixOS): se dice lo que es."""
+        self.untrusted[:] = ["/etc/environment"]
+        with mock.patch.object(runcmd, "root_link", lambda path: "/nix/store/abc-etc/environment"):
+            host = self.check("host")
+        self.assertEqual(host["status"], "warn")
+        self.assertIn("/etc/environment is a link (to /nix/store/abc-etc/environment)", host["detail"])
+        self.assertIn("nothing to do if your /etc is made of links (NixOS)", host["fix"])
+
     def test_arx_from_pip_writable_by_others_is_said(self):
         """B1 (rev-sudopath3): con pip, el intérprete o el paquete de Arx que puede escribir otro serían root."""
         self.mine[:] = ["/usr/local/lib/python3.12/dist-packages: g+w staff (ana)"]
         host = self.check("host")
-        self.assertEqual(host["status"], "warn")
+        self.assertEqual(host["status"], "fail")   # R3 (rev-sudopath4): quien pueda escribir ahí es root
         self.assertIn("others than root can write Arx's interpreter or package (/usr/local/lib/python3.12/dist-packages: "
                       "g+w staff (ana))", host["detail"])
 

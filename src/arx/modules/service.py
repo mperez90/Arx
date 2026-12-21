@@ -93,11 +93,50 @@ def arx_command() -> list[str]:
 INSTALL_ENTRIES_MAX = 20000   # lo que se mira del árbol del paquete de Arx (un lstat por entrada)
 
 
-def install_writers(argv: list[str] | None = None, pkg: str | None = None) -> list[str]:
+STARTUP_FILES = ("sitecustomize.py", "usercustomize.py")   # lo que el intérprete importa al arrancar, también con -I
+
+
+def _site_dirs() -> list[str]:
+    """Las carpetas de donde el intérprete de ahora (el mismo que lanza Arx con -I) carga al arrancar: las de
+    site-packages (sus .pth) y las de la biblioteca estándar (un sitecustomize ahí también se importa)."""
+    import site
+    import sysconfig
+    dirs = []
+    try:
+        dirs += list(site.getsitepackages())
+    except Exception as _err:  # noqa: BLE001 - un venv antiguo sin getsitepackages
+        from arx.modules import vitals
+        vitals.swallowed("service._site_dirs", _err)
+    paths = sysconfig.get_paths()
+    dirs += [paths[k] for k in ("purelib", "platlib", "stdlib", "platstdlib") if paths.get(k)]
+    return [d for d in dict.fromkeys(os.path.realpath(d) for d in dirs) if os.path.isdir(d)]
+
+
+def _loaded_files() -> list[str]:
+    """Los ficheros de los módulos que este proceso tiene cargados, con su .pyc: el mismo intérprete y casi las mismas
+    importaciones que el servicio."""
+    out = []
+    for m in list(sys.modules.values()):
+        for attr in ("__file__", "__cached__"):
+            try:
+                f = getattr(m, attr, None)
+            except Exception:
+                continue
+            if isinstance(f, str) and os.path.isabs(f):
+                out.append(f)
+    return out
+
+
+def install_writers(argv: list[str] | None = None, pkg: str | None = None, sites: list[str] | None = None,
+                    modules: list[str] | None = None) -> list[str]:
     """B1 (rev-sudopath3): con una instalación con pip (arx_command lanza el módulo), quién que no sea root puede
     escribir el intérprete o el paquete de Arx, lo que hay dentro o una carpeta de encima (un venv de otro usuario,
     /usr/local/lib/python3.X/dist-packages de root:staff 2775 en Debian): esa persona sería root por la regla de sudo de
-    `arx remote` y el ExecStart. Vacío si no es una instalación con pip o si solo root puede."""
+    `arx remote` y el ExecStart. R2 (rev-sudopath4): y lo que el intérprete ejecuta al arrancar aunque vaya con -I: cada
+    carpeta de site-packages (quien pueda escribir en ella deja un .pth), sus .pth y los sitecustomize/usercustomize de
+    ahí y de la biblioteca estándar. Y (rev-sudopath5) cada módulo cargado (`modules`, por omisión los de este
+    proceso), su .pyc y sus carpetas: un os.py escribible por otros dentro de una carpeta de root. Vacío si no es una
+    instalación con pip o si solo root puede."""
     argv = arx_command() if argv is None else argv
     if argv[1:3] != ["-I", "-m"]:
         return []
@@ -105,6 +144,30 @@ def install_writers(argv: list[str] | None = None, pkg: str | None = None) -> li
         import arx
         pkg = os.path.dirname(os.path.realpath(arx.__file__))
     out = runcmd.chain_writers(os.path.realpath(argv[0])) + runcmd.chain_writers(pkg)
+    for d in (_site_dirs() if sites is None else sites):
+        out += runcmd.chain_writers(d)
+        try:
+            names = sorted(os.listdir(d))
+        except OSError:
+            continue
+        for n in names:
+            if n.endswith(".pth") or n in STARTUP_FILES or n in ("sitecustomize", "usercustomize"):
+                p = os.path.join(d, n)
+                try:
+                    out += runcmd.mode_writers(p, os.lstat(p))
+                except OSError:
+                    continue
+    looked = set()
+    for f in (_loaded_files() if modules is None else modules):
+        real = os.path.realpath(f)
+        for p in (f, real, os.path.dirname(f), os.path.dirname(real)):
+            if p in looked:
+                continue
+            looked.add(p)
+            try:
+                out += runcmd.mode_writers(p, os.lstat(p))
+            except OSError:
+                continue
     seen = 0
     for top, dirs, files in os.walk(pkg):   # __pycache__ también: lo que el intérprete carga en lugar del .py
         for n in dirs + files:
@@ -443,6 +506,13 @@ def guarding() -> bool:
 
 
 def install(exec_start: str | None = None, enforce: bool = False) -> int:
+    # R3 (rev-sudopath4): el ExecStart lanza el mismo `python -I -m arx.cli` como root en cada arranque: si otro puede
+    # escribir el intérprete o el paquete (pip), sería root; no se instala, como arx remote init
+    writers = install_writers()
+    if writers:
+        print(tr("✗ others than root can write Arx's interpreter or package ({who}): the service is not installed "
+                 "(leave them to root only: chown root, chmod go-w)", who="; ".join(writers[:3])))
+        return 1
     pending = not _prereqs_ok()
     if pending:
         print(tr("⚠ Prerequisites missing to run 24/7:"))
