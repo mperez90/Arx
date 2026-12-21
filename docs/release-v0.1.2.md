@@ -523,8 +523,8 @@ every Arx.
   short format signature (DER, lzma, TZif…) no longer disguises one. Git objects, LUKS keys and credentials are not
   counted.
 - **Valuable folders (optional).** `kernel.valuable` brakes, in the kernel, whoever deletes, renames or truncates more
-  than a budget of files per minute in the folders you name (only files with data not written in the last 10 minutes;
-  a verified package manager does not count), and takes btrfs or ZFS snapshots every hour and when it brakes.
+  than a budget of files per minute in the folders you name (only files with data not created in the last 10 minutes,
+  also when a rename replaces them; a verified package manager does not count), and takes btrfs or ZFS snapshots every hour and when it brakes.
 - **Hidden in plain sight.** A mount over `/proc/<pid>` is critical; a new `hidepid=` is high; `touch -r/-d/-t` from a
   service, cron or a session that does not administer is medium. Each BPF program load is recorded at once; programs the
   kernel opens by id but its own list skips are critical; non-packaged programs using io_uring are reported. Every hour,

@@ -2526,8 +2526,8 @@ in the writable layer of its overlay); a changed one is not exempt and `arx stat
 **Valuable trees (optional).** For folders whose loss would hurt (shares, databases' dumps, documents), the kernel can
 brake whoever empties them: each account may delete, rename or truncate at most `budget` files per `window_s` seconds
 inside each tree; beyond that it gets EPERM until the window passes, and a high alert says who and where. Only what
-destroys counts: files with data not written in the last 10 minutes (temporary and new files do not), and a verified
-package manager does not count. A system directory (`/etc`, `/usr`, `/var/log`…) is not taken as a tree. With
+destroys counts: files with data not created in the last 10 minutes, also the one a rename replaces (temporary and
+new files do not), and a verified package manager does not count. A system directory (`/etc`, `/usr`, `/var/log`…) is not taken as a tree. With
 `snapshots`, Arx takes a read-only snapshot every hour and when it brakes, if the tree is a btrfs subvolume or a ZFS
 dataset (it keeps its last 24; ext4 and XFS have none, and it says so once).
 

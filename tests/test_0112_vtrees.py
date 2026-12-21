@@ -1,0 +1,286 @@
+"""0.1.2 · árboles valiosos (kernel.valuable): lo que cuenta para el presupuesto y lo que no, con los programas
+ensamblados de kshield ejecutados en un intérprete de eBPF (memoria por bytes y mapas en esa memoria).
+
+  · vt_create (file_open) apunta en vcreated, con la hora, el fichero que un open crea dentro de un árbol; fuera no.
+  · Borrar, truncar o renombrar encima no cuenta si el fichero afectado (en un renombre encima, el del destino) se creó
+    hace menos de VT_RECENT_S; cuenta si es de antes, si no está apuntado o si su número de inodo es de otro fichero
+    (otra generación). Volver a abrirlo sin crearlo no lo hace nuevo.
+  · Pasado el presupuesto, se niega.
+En un núcleo de verdad: el lab de la VM.
+Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import struct  # noqa: E402
+import sys  # noqa: E402
+import unittest  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx.modules import bpflsm, kshield  # noqa: E402
+
+OFF = {"d_inode": 48, "d_parent": 24, "i_ino": 64, "i_sb": 40, "s_dev": 16, "i_size": 80, "i_generation": 88,
+       "f_mode": 20, "f_path": 16, "path_dentry": 8}
+FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9}
+KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16}
+VALUE = {3: 4, 4: 8, 5: 16, 6: 8, 7: 8, 9: 8}
+M64 = (1 << 64) - 1
+SEC = 1_000_000_000
+UID, DEV = 1000, 9
+
+
+class VM:
+    """El subconjunto de eBPF que usan estos programas. Los valores de los mapas viven en la memoria: lo que el programa
+    cambia en ellos (atomic_add) queda en el mapa."""
+
+    def __init__(self):
+        self.mem: dict[int, int] = {}
+        self.maps: dict[int, dict[bytes, int]] = {fd: {} for fd in KEY}
+        self.heap = 0x100000
+        self.now = 1000 * SEC
+        for i in range(4):                                   # vstate es un array: sus 4 entradas existen
+            self.maps[4][struct.pack("<I", i)] = self.alloc(8)
+
+    def alloc(self, n):
+        a, self.heap = self.heap, self.heap + max(64, n)
+        return a
+
+    def put(self, addr, size, value):
+        for i in range(size):
+            self.mem[addr + i] = (value >> (8 * i)) & 0xFF
+
+    def get(self, addr, size):
+        return sum(self.mem.get(addr + i, 0) << (8 * i) for i in range(size))
+
+    def read(self, addr, n):
+        return bytes(self.mem.get(addr + i, 0) for i in range(n))
+
+    def write(self, addr, data):
+        for i, byte in enumerate(data):
+            self.mem[addr + i] = byte
+
+    def update(self, fd, key, value):
+        a = self.maps[fd].get(key)
+        if a is None:
+            a = self.maps[fd][key] = self.alloc(VALUE[fd])
+        self.write(a, value[:VALUE[fd]].ljust(VALUE[fd], b"\0"))
+
+    def value(self, fd, key):
+        a = self.maps[fd].get(key)
+        return None if a is None else self.read(a, VALUE[fd])
+
+    def run(self, code: bytes, ctx: int) -> int:
+        r = [0] * 11
+        r[1], r[10] = ctx, 0x7FFF0000
+        insns = [struct.unpack_from("<BBhi", code, i) for i in range(0, len(code), 8)]
+        pc = 0
+        for _ in range(20000):
+            op, regs, off, imm = insns[pc]
+            dst, src = regs & 0xF, regs >> 4
+            pc += 1
+            simm = imm & M64
+            if op == 0xBF:
+                r[dst] = r[src]
+            elif op == 0xB7:
+                r[dst] = simm
+            elif op == 0x07:
+                r[dst] = (r[dst] + imm) & M64
+            elif op == 0x0F:
+                r[dst] = (r[dst] + r[src]) & M64
+            elif op == 0x1F:
+                r[dst] = (r[dst] - r[src]) & M64
+            elif op == 0x37:
+                r[dst] = r[dst] // imm
+            elif op == 0x4F:
+                r[dst] = r[dst] | r[src]
+            elif op == 0x57:
+                r[dst] = r[dst] & simm
+            elif op == 0x67:
+                r[dst] = (r[dst] << imm) & M64
+            elif op == 0x77:
+                r[dst] = r[dst] >> imm
+            elif op in (0x79, 0x61, 0x69, 0x71):
+                r[dst] = self.get(r[src] + off, {0x79: 8, 0x61: 4, 0x69: 2, 0x71: 1}[op])
+            elif op in (0x7B, 0x63):
+                self.put(r[dst] + off, 8 if op == 0x7B else 4, r[src])
+            elif op in (0x7A, 0x62):
+                self.put(r[dst] + off, 8 if op == 0x7A else 4, simm)
+            elif op == 0xDB:
+                self.put(r[dst] + off, 8, (self.get(r[dst] + off, 8) + r[src]) & M64)
+            elif op == 0x18:
+                assert src == bpflsm.BPF_PSEUDO_MAP_FD
+                r[dst] = ("map", imm)
+                pc += 1
+            elif op & 0x07 == 0x05 and op not in (0x85, 0x95):
+                kind, other = op & 0xF0, (r[src] if op & 0x08 else simm)
+                taken = {0x00: True, 0x10: r[dst] == other, 0x50: r[dst] != other, 0x20: r[dst] > other,
+                         0x40: bool(r[dst] & other)}[kind]
+                if taken:
+                    pc += off
+            elif op == 0x85:
+                r[0] = self.helper(imm, r)
+            elif op == 0x95:
+                return r[0] - (1 << 64) if r[0] >= 1 << 63 else r[0]
+            else:
+                raise AssertionError(f"opcode {op:#x}")
+        raise AssertionError("no termina")
+
+    def helper(self, n, r):
+        if n == bpflsm.HELPER_KTIME:
+            return self.now
+        if n == bpflsm.HELPER_UID_GID:
+            return (UID << 32) | UID
+        if n == kshield.HELPER_CURRENT_CGROUP:
+            return 77
+        fd = r[1][1]
+        key = self.read(r[2], KEY[fd])
+        if n == bpflsm.HELPER_MAP_LOOKUP:
+            return self.maps[fd].get(key, 0)
+        if n == bpflsm.HELPER_MAP_UPDATE:
+            self.update(fd, key, self.read(r[3], VALUE[fd]))
+            return 0
+        raise AssertionError(n)
+
+
+class Fs:
+    """Directorios, ficheros y los programas: lo justo para llamar a cada gancho como lo haría el núcleo."""
+
+    def __init__(self, budget=100):
+        self.vm = VM()
+        self.sb = self.vm.alloc(64)
+        self.vm.put(self.sb + OFF["s_dev"], 4, DEV)
+        self.next_ino = 100
+        self.root = self.dentry(None, size=4096)
+        self.tree = self.dentry(self.root, size=4096)
+        self.outside = self.dentry(self.root, size=4096)
+        ino = self.vm.get(self.vm.get(self.tree + OFF["d_inode"], 8) + OFF["i_ino"], 8)
+        self.vm.update(3, struct.pack("<QQ", ino, DEV), struct.pack("<I", 1))      # el árbol 1
+        for i, v in ((0, 1), (1, budget), (2, 60 * SEC)):
+            self.vm.update(4, struct.pack("<I", i), struct.pack("<Q", v))
+        self.code = {name: kshield.valuable_program(OFF, FDS, kind, arg)
+                     for name, (_f, kind, arg) in kshield.VALUABLE_HOOKS.items()}
+
+    def dentry(self, parent, size=6, ino=None, gen=1):
+        vm = self.vm
+        d, inode = vm.alloc(128), vm.alloc(128)
+        if ino is None:
+            ino, self.next_ino = self.next_ino, self.next_ino + 1
+        vm.put(d + OFF["d_inode"], 8, inode)
+        vm.put(d + OFF["d_parent"], 8, parent if parent is not None else d)
+        vm.put(inode + OFF["i_ino"], 8, ino)
+        vm.put(inode + OFF["i_sb"], 8, self.sb)
+        vm.put(inode + OFF["i_size"], 8, size)
+        vm.put(inode + OFF["i_generation"], 4, gen)
+        return d
+
+    def call(self, hook, *args):
+        ctx = self.vm.alloc(64)
+        for i, a in enumerate(args):
+            self.vm.put(ctx + 8 * i, 8, a)
+        return self.vm.run(self.code[hook], ctx)
+
+    def create(self, parent, created=True, **kw):
+        """open(O_CREAT) de un fichero nuevo en `parent` (con `created` False: un open de uno que ya estaba)."""
+        d = self.dentry(parent, **kw)
+        f = self.vm.alloc(64)
+        self.vm.put(f + OFF["f_mode"], 4, (kshield.FMODE_CREATED if created else 0) | 0x2)
+        self.vm.put(f + OFF["f_path"] + OFF["path_dentry"], 8, d)
+        self.assertzero(self.call("vt_create", f))
+        return d
+
+    def assertzero(self, rc):
+        assert rc == 0, rc
+
+    def unlink(self, d):
+        return self.call("vt_unlink", 0, d)
+
+    def rename(self, src, dst):
+        """dst: el dentry del destino (con su fichero si había uno, sin él si no)."""
+        return self.call("vt_rename", 0, src, 0, dst)
+
+    def spent(self):
+        v = self.vm.value(5, struct.pack("<Q", (UID << 32) | 1))
+        return 0 if v is None else struct.unpack("<QQ", v)[1]
+
+
+class WhatCounts(unittest.TestCase):
+    def test_a_file_created_in_the_window_and_removed_does_not_count(self):
+        fs = Fs()
+        tmp = fs.create(fs.tree)
+        fs.vm.now += 30 * SEC
+        self.assertEqual(fs.unlink(tmp), 0)
+        self.assertEqual(fs.spent(), 0)
+
+    def test_a_file_from_before_counts(self):
+        fs = Fs()
+        old = fs.dentry(fs.tree)
+        self.assertEqual(fs.unlink(old), 0)
+        self.assertEqual(fs.spent(), 1)
+
+    def test_opening_an_existing_file_does_not_make_it_new(self):
+        fs = Fs()
+        old = fs.create(fs.tree, created=False)
+        self.assertEqual(fs.unlink(old), 0)
+        self.assertEqual(fs.spent(), 1)
+        self.assertEqual(fs.vm.maps[9], {})
+
+    def test_after_the_window_a_created_file_counts(self):
+        fs = Fs()
+        f = fs.create(fs.tree)
+        fs.vm.now += (kshield.VT_RECENT_S + 1) * SEC
+        fs.unlink(f)
+        self.assertEqual(fs.spent(), 1)
+
+    def test_creation_is_recorded_only_inside_a_tree(self):
+        fs = Fs()
+        fs.create(fs.outside)
+        self.assertEqual(fs.vm.maps[9], {})
+        fs.create(fs.dentry(fs.dentry(fs.tree, size=4096), size=4096))   # dos niveles por debajo, sí
+        self.assertEqual(len(fs.vm.maps[9]), 1)
+
+    def test_an_inode_number_of_another_generation_is_not_new(self):
+        fs = Fs()
+        fs.create(fs.tree, ino=500, gen=1)
+        other = fs.dentry(fs.tree, ino=500, gen=2)
+        fs.unlink(other)
+        self.assertEqual(fs.spent(), 1)
+
+    def test_an_empty_file_does_not_count(self):
+        fs = Fs()
+        fs.unlink(fs.dentry(fs.tree, size=0))
+        self.assertEqual(fs.spent(), 0)
+
+    def test_a_rename_over_counts_the_file_it_replaces_unless_it_is_new(self):
+        fs = Fs()
+        old = fs.dentry(fs.tree)
+        fs.rename(fs.create(fs.tree), old)                    # un temporal nuevo encima de uno de antes
+        self.assertEqual(fs.spent(), 1)
+        newer = fs.create(fs.tree)
+        fs.rename(fs.create(fs.tree), newer)                  # encima de uno nuevo: no
+        self.assertEqual(fs.spent(), 1)
+        fs.rename(fs.create(fs.outside), fs.dentry(fs.tree))  # desde fuera del árbol, igual
+        self.assertEqual(fs.spent(), 2)
+
+    def test_a_rename_to_a_free_name_counts_only_the_file_that_moves(self):
+        fs = Fs()
+        free = fs.dentry(fs.tree)
+        fs.vm.put(free + OFF["d_inode"], 8, 0)                # el nombre de destino, sin fichero
+        fs.rename(fs.create(fs.tree), free)
+        self.assertEqual(fs.spent(), 0)
+        free2 = fs.dentry(fs.tree)
+        fs.vm.put(free2 + OFF["d_inode"], 8, 0)
+        fs.rename(fs.dentry(fs.tree), free2)                  # uno de antes que se mueve
+        self.assertEqual(fs.spent(), 1)
+
+    def test_past_the_budget_it_is_refused(self):
+        fs = Fs(budget=3)
+        got = [fs.unlink(fs.dentry(fs.tree)) for _ in range(5)]
+        self.assertEqual(got, [0, 0, 0, -bpflsm.EPERM, -bpflsm.EPERM])
+        tmp = [fs.unlink(fs.create(fs.tree)) for _ in range(5)]   # lo recién creado sigue sin contar
+        self.assertEqual(tmp, [0] * 5)
+
+
+if __name__ == "__main__":
+    unittest.main()

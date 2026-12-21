@@ -181,6 +181,7 @@ def offsets(btf: b.BTF) -> dict:
            "f_path": m("file", "f_path"), "path_mnt": m("path", "mnt"), "mnt_flags": m("vfsmount", "mnt_flags"),
            "i_nlink": m("inode", "i_nlink") if m("inode", "i_nlink") is not None else m("inode", "__i_nlink"),
            "i_flags": m("inode", "i_flags"), "i_size": m("inode", "i_size"),
+           "i_generation": m("inode", "i_generation"),
            "s_magic": m("super_block", "s_magic"),
            "seals": m("shmem_inode_info", "seals"), "shmem_vfs": m("shmem_inode_info", "vfs_inode"),
            "proc_pid": m("proc_inode", "pid"), "proc_vfs": m("proc_inode", "vfs_inode"),
@@ -198,21 +199,7 @@ def offsets(btf: b.BTF) -> dict:
            "mnt_idmap": m("vfsmount", "mnt_idmap") if m("vfsmount", "mnt_idmap") is not None else
            m("vfsmount", "mnt_userns")}
     out.update(_ctime(btf))
-    out.update(_mtime(btf))
     return out
-
-
-def _mtime(btf: b.BTF) -> dict:
-    """Los segundos del mtime del inodo, según la versión (i_mtime_sec 6.11+, __i_mtime 6.6-6.10, i_mtime antes)."""
-    m = btf.member
-    sec = m("inode", "i_mtime_sec")
-    if sec is not None:
-        return {"mtime_sec": sec}
-    ts = m("inode", "__i_mtime")
-    if ts is None:
-        ts = m("inode", "i_mtime")
-    tv_sec = m("timespec64", "tv_sec")
-    return {"mtime_sec": ts + tv_sec if ts is not None and tv_sec is not None else None}
 
 
 def _mntns_inum(btf: b.BTF) -> int | None:
@@ -712,7 +699,7 @@ def _arx_itself(fds: dict, yes: str, tag: str) -> list:
 
 TRACK_FUNCS = ("bpf_lsm_bprm_committing_creds", "bpf_lsm_task_fix_setuid", "bpf_lsm_socket_listen",
                "bpf_lsm_socket_accept", "bpf_lsm_sk_free_security", "bpf_lsm_inode_unlink", "bpf_lsm_inode_rename",
-               "bpf_lsm_bpf_map", "bpf_lsm_path_truncate", "bpf_lsm_file_truncate")
+               "bpf_lsm_bpf_map", "bpf_lsm_path_truncate", "bpf_lsm_file_truncate", "bpf_lsm_file_open")
 FILTERS = {"memexec": filter_memexec, "mmapx": filter_mmapx, "memopen": filter_memopen,
            "credexec": filter_credexec, "memdev": filter_memdev}
 # Estos dos pueden cargarse dormibles (bpf_ima_file_hash solo existe ahí): primero así y, si el núcleo no puede, sin él
@@ -828,10 +815,13 @@ def agent_mark_program(off: dict, fds: dict) -> bytes:
 # ── revisión de L1 (punto 5c): árboles valiosos (opcional) ───────────────────
 VALUABLE_HOOKS = {"vt_unlink": ("bpf_lsm_inode_unlink", "dentry", 1), "vt_rename": ("bpf_lsm_inode_rename", "rename", 1),
                   "vt_truncate": ("bpf_lsm_path_truncate", "path", 0),
-                  "vt_ftruncate": ("bpf_lsm_file_truncate", "file", 0)}
+                  "vt_ftruncate": ("bpf_lsm_file_truncate", "file", 0),
+                  "vt_create": ("bpf_lsm_file_open", "create", 0)}
 VT_DEPTH = 24                     # niveles de directorio que se suben buscando la raíz de un árbol
 VT_TREES_MAX = 32
-VT_RECENT_S = 600                 # lo escrito en los últimos 10 min no cuenta (temporales, lo que se está creando)
+VT_RECENT_S = 600                 # lo creado en los últimos 10 min no cuenta (temporales, lo que se está creando)
+VT_CREATED_MAX = 16384            # los ficheros creados en un árbol que se recuerdan (LRU: el que sale, cuenta)
+FMODE_CREATED = 0x100000          # f_mode: el open que creó el fichero
 VALUABLE_DEFAULTS = {"budget": 200, "window_s": 60, "snapshots": False}
 # verificación de 5e578fe: un árbol valioso es de datos; el sistema no (paquetes, registros, cachés: lo borran y lo
 # renombran sus dueños a todas horas)
@@ -866,38 +856,72 @@ def valuable_settings(cfg: dict | None) -> dict:
             "refused": [t for t in trees if not valuable_tree_ok(t)]}
 
 
-def _vt_candidate(off: dict, fds: dict, kind: str, arg: int, p: str, miss: str) -> list:
-    """r6 = ctx. El dentry del argumento `arg` en r7; si es un fichero con datos, no escrito en los últimos VT_RECENT_S
-    y dentro de un árbol valioso (se sube por d_parent hasta VT_DEPTH niveles buscando su raíz por (inodo,
-    dispositivo)), salta a «hit» con r0 = el valor del árbol en vtrees; si no, a `miss`. `p`: prefijo de etiquetas."""
-    out = [b.ldx_dw(7, 6, 8 * arg), ("jeq_imm", 7, 0, miss)]
-    if kind == "path":
-        out += [b.ldx_dw(7, 7, off["path_dentry"]), ("jeq_imm", 7, 0, miss)]
-    elif kind == "file":
-        out += [b.ldx_dw(7, 7, off["f_path"] + off["path_dentry"]), ("jeq_imm", 7, 0, miss)]
-    # verificación de 5e578fe: solo lo destructivo de verdad: un fichero con datos (un O_TRUNC de uno nuevo o vacío no
-    # cuenta) y que no se escribió en los últimos VT_RECENT_S (temporales, lo que se está creando y se renombra)
-    out += [b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, miss),
-            b.ldx_dw(2, 1, off["i_size"]), ("jeq_imm", 2, 0, miss)]
-    if off.get("mtime_sec") is not None:
-        out += [b.ldx_dw(8, 1, off["mtime_sec"]),                                         # r8 = mtime (s)
-                b.st_w(10, -4, 3), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
-                b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, f"{p}old"), b.ldx_dw(9, 0, 0),   # r9 = real - monótono
-                ("jeq_imm", 9, 0, f"{p}old"),
-                b.call(b.HELPER_KTIME), b.insn(0x0F, 0, 9), b.insn(0x37, 0, 0, 0, 1_000_000_000),
-                b.add_imm(0, -VT_RECENT_S),                                                   # r0 = ahora - reciente
-                ("jgt_reg", 8, 0, miss),
-                f"{p}old"]
+def _vt_walk(off: dict, fds: dict, p: str, hit: str, miss: str) -> list:
+    """r7 = un dentry: se sube por d_parent hasta VT_DEPTH niveles buscando la raíz de un árbol valioso por (inodo,
+    dispositivo); salta a `hit` con r0 = su valor en vtrees, o a `miss`. Usa [r10-24..-9]."""
+    out = []
     for i in range(VT_DEPTH):
         out += [b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, f"{p}up{i}"),
                 b.ldx_dw(2, 1, off["i_ino"]), b.stx_dw(10, 2, -24),
                 b.ldx_dw(2, 1, off["i_sb"]), ("jeq_imm", 2, 0, f"{p}up{i}"), b.ldx_w(2, 2, off["s_dev"]),
                 b.stx_dw(10, 2, -16),
                 b.ld_map_fd(1, fds["vtrees"]), b.mov_reg(2, 10), b.add_imm(2, -24), b.call(b.HELPER_MAP_LOOKUP),
-                ("jne_imm", 0, 0, "hit"),
+                ("jne_imm", 0, 0, hit),
                 f"{p}up{i}", b.ldx_dw(2, 7, off["d_parent"]), ("jeq_imm", 2, 0, miss), ("jeq_reg", 2, 7, miss),
                 b.mov_reg(7, 2)]
     return out + [("ja", miss)]
+
+
+def _vt_created_key(off: dict, miss: str) -> list:
+    """r1 = un inodo: su clave en vcreated, {i_ino, s_dev, i_generation}, en [r10-48..-33]; sin superbloque, a `miss`."""
+    return [b.ldx_dw(2, 1, off["i_ino"]), b.stx_dw(10, 2, -48),
+            b.ldx_w(2, 1, off["i_generation"]), b.stx_w(10, 2, -36),
+            b.ldx_dw(2, 1, off["i_sb"]), ("jeq_imm", 2, 0, miss), b.ldx_w(2, 2, off["s_dev"]), b.stx_w(10, 2, -40)]
+
+
+def _vt_candidate(off: dict, fds: dict, kind: str, arg: int, p: str, miss: str) -> list:
+    """r6 = ctx. El dentry del argumento `arg` en r7; si es un fichero con datos que no se creó en los últimos
+    VT_RECENT_S (vcreated, lo apunta vt_create) y está dentro de un árbol valioso, salta a «hit» con r0 = el valor del
+    árbol en vtrees; si no, a `miss`. `p`: prefijo de etiquetas."""
+    out = [b.ldx_dw(7, 6, 8 * arg), ("jeq_imm", 7, 0, miss)]
+    if kind == "path":
+        out += [b.ldx_dw(7, 7, off["path_dentry"]), ("jeq_imm", 7, 0, miss)]
+    elif kind == "file":
+        out += [b.ldx_dw(7, 7, off["f_path"] + off["path_dentry"]), ("jeq_imm", 7, 0, miss)]
+    # solo lo destructivo de verdad: un fichero con datos (un O_TRUNC de uno vacío no cuenta) y que no se creó hace
+    # poco (temporales, lo que se está creando y se renombra). Escribirlo o cambiarle las fechas no lo hace nuevo; lo
+    # que no está en vcreated (o salió de él) cuenta
+    out += [b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, miss),
+            b.ldx_dw(2, 1, off["i_size"]), ("jeq_imm", 2, 0, miss)]
+    if off.get("i_generation") is not None and fds.get("vcreated") is not None:
+        out += [*_vt_created_key(off, f"{p}old"),
+                b.ld_map_fd(1, fds["vcreated"]), b.mov_reg(2, 10), b.add_imm(2, -48), b.call(b.HELPER_MAP_LOOKUP),
+                ("jeq_imm", 0, 0, f"{p}old"), b.ldx_dw(8, 0, 0),                     # r8 = cuándo se creó (ns)
+                b.call(b.HELPER_KTIME), b.insn(0x1F, 0, 8), b.insn(0x37, 0, 0, 0, 1_000_000_000),
+                ("jgt_imm", 0, VT_RECENT_S, f"{p}old"), ("ja", miss),
+                f"{p}old"]
+    return out + _vt_walk(off, fds, p, "hit", miss)
+
+
+def _vt_create_program(off: dict, fds: dict) -> bytes:
+    """file_open: un fichero que este open acaba de crear (FMODE_CREATED) dentro de un árbol valioso se apunta en
+    vcreated con la hora de creación (CLOCK_MONOTONIC). Nunca niega; escribirlo o reabrirlo no cambia la entrada."""
+    return b.assemble([
+        b.mov_reg(6, 1),
+        b.st_w(10, -4, 0), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
+        b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "out"), b.ldx_dw(1, 0, 0), ("jeq_imm", 1, 0, "out"),
+        b.ldx_dw(1, 6, 0), ("jeq_imm", 1, 0, "out"),
+        b.ldx_w(2, 1, off["f_mode"]), ("jset_imm", 2, FMODE_CREATED, "new"), ("ja", "out"),
+        "new",
+        b.ldx_dw(7, 1, off["f_path"] + off["path_dentry"]), ("jeq_imm", 7, 0, "out"),
+        b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, "out"),
+        *_vt_created_key(off, "out"),
+        *_vt_walk(off, fds, "c", "rec", "out"),
+        "rec",
+        b.call(b.HELPER_KTIME), b.stx_dw(10, 0, -56),
+        b.ld_map_fd(1, fds["vcreated"]), b.mov_reg(2, 10), b.add_imm(2, -48), b.mov_reg(3, 10), b.add_imm(3, -56),
+        b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+        "out", b.mov_imm(0, 0), b.exit_()])
 
 
 def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
@@ -906,6 +930,10 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
     a `budget` ficheros por ventana y el gate avisa (vbraked). Arx (su cgroup) no cuenta. En un renombre (`rename`,
     inode_rename(old_dir, old_dentry, new_dir, new_dentry)) cuenta el fichero que se mueve o, si ese no cuenta, el que
     había en el destino y el renombre sustituye; una vez por llamada."""
+    if kind == "create":
+        if off.get("i_generation") is None:
+            raise b.BpfError(0, tr("this kernel's BTF lacks what the program needs"))
+        return _vt_create_program(off, fds)
     out = [b.mov_reg(6, 1),
            b.st_w(10, -4, 0), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
            b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"), b.ldx_dw(1, 0, 0), ("jeq_imm", 1, 0, "allow")]
@@ -977,8 +1005,10 @@ class ValuableBrake:
             self.vstate = self._map(4, 8, 4, b"arx_vt_state", b.BPF_MAP_TYPE_ARRAY)
             self.vcount = self._map(8, 16, 4096, b"arx_vt_count", 9)
             self.vbraked = self._map(8, 8, 1024, b"arx_vt_braked", 9)
+            self.vcreated = self._map(16, 8, VT_CREATED_MAX, b"arx_vt_created", 9)   # LRU
             fds = {"vtrees": self.vtrees, "vstate": self.vstate, "vcount": self.vcount, "vbraked": self.vbraked,
-                   "arxcg": arxcg_fd, **({"exempt": exempt_fd} if exempt_fd is not None else {})}
+                   "vcreated": self.vcreated, "arxcg": arxcg_fd,
+                   **({"exempt": exempt_fd} if exempt_fd is not None else {})}
             for name, (func, kind, arg) in VALUABLE_HOOKS.items():
                 tid = (off.get("func_ids") or {}).get(func)
                 if tid is None:
@@ -1022,9 +1052,6 @@ class ValuableBrake:
             b.map_update(self.vtrees, k, struct.pack("<I", i))
         b.map_update(self.vstate, struct.pack("<I", 1), struct.pack("<Q", int(budget)))
         b.map_update(self.vstate, struct.pack("<I", 2), struct.pack("<Q", int(window_s) * 1_000_000_000))
-        # el reloj de pared menos el monótono (el de bpf_ktime_get_ns): para comparar con el mtime de los ficheros
-        b.map_update(self.vstate, struct.pack("<I", 3),
-                     struct.pack("<Q", max(1, time.time_ns() - time.monotonic_ns())))
         b.map_update(self.vstate, struct.pack("<I", 0), struct.pack("<Q", len(want)))
         self.trees = {t: i for t, i in want.values()}
         self.budget, self.window_s = int(budget), int(window_s)
