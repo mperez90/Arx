@@ -1860,12 +1860,14 @@ class N1ReservedSlots(unittest.TestCase):
         return path
 
     def ask(self, path):
+        """La respuesta, o b"" si no la hay. Con los huecos llenos, el gate cierra la conexión de quien no tiene hueco
+        propio en cuanto la acepta: según llegue ese cierre, falla el envío (EPIPE) o la lectura devuelve vacío."""
         import socket
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as c:
             c.settimeout(2.0)
             c.connect(path)
-            c.sendall(b'{"op": "status"}\n')
             try:
+                c.sendall(b'{"op": "status"}\n')
                 return c.recv(4096)
             except OSError:
                 return b""
@@ -1895,7 +1897,7 @@ class N1ReservedSlots(unittest.TestCase):
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: os.getpid()):
             self.assertEqual(k._priority_peer(C()), "self")
 
-    def test_anyone_else_waits(self):
+    def test_anyone_else_gets_no_answer(self):
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: 9999), \
                 mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: 4321), \
                 mock.patch.object(selfprotect, "relay_sender", lambda pid, path: False):
