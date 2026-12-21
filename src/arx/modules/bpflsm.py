@@ -770,6 +770,12 @@ def self_offsets(btf: BTF) -> dict | None:
     # rev-gatepin13 (N2): la generación del inodo en la clave de `exes` (un inodo liberado y reutilizado por otro
     # fichero no es el que pasó: ni abre el TPM ni se le niega escribir)
     out["i_generation"] = btf.member("inode", "i_generation")
+    # N2 de raíz (con protect.tpm_strict): lo que se escribe por un descriptor de antes o por una proyección compartida
+    out["perm"] = btf.find(BTF.KIND_FUNC, "bpf_lsm_file_permission")
+    out["mmap"] = btf.find(BTF.KIND_FUNC, "bpf_lsm_mmap_file")
+    out["mprot"] = btf.find(BTF.KIND_FUNC, "bpf_lsm_file_mprotect")
+    out["vm_flags"] = btf.member("vm_area_struct", "vm_flags")
+    out["vm_file"] = btf.member("vm_area_struct", "vm_file")
     return out
 
 
@@ -1271,6 +1277,105 @@ def devfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, de
     return assemble(parts)
 
 
+MAY_WRITE = 0x2            # el `mask` de file_permission
+PROT_WRITE = 0x2
+MAP_SHARED_BIT = 0x1       # MAP_SHARED y MAP_SHARED_VALIDATE (MAP_PRIVATE no lo lleva)
+VM_SHARED = 0x8
+
+
+def _exe_listed(off: dict, inode_reg: int, exes_fd: int, no: str) -> list:
+    """¿El inodo de `inode_reg` (inodo, dispositivo del superbloque, generación) está en `exes`? Si no, salta a `no`.
+    Deja el número del inodo en r8 (el «destino» que se anota). Usa r1-r4 y la pila en [-104, -88)."""
+    return [
+        ("jeq_imm", inode_reg, 0, no),
+        ldx_dw(8, inode_reg, off["i_ino"]),
+        stx_dw(10, 8, -104),
+        ldx_dw(3, inode_reg, off["i_sb"]),
+        ("jeq_imm", 3, 0, no),
+        ldx_w(4, 3, off["s_dev"]),
+        stx_w(10, 4, -96),
+        *_exe_gen(off, inode_reg),
+        ld_map_fd(1, exes_fd),
+        mov_reg(2, 10), add_imm(2, -104),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, no),
+    ]
+
+
+def _exe_denied(protect_fd: int, state_fd: int, tries_fd: int) -> list:
+    """Lo común de negar escribir un ejecutable de la lista: sin rol, EXEW_MARK, y pasa lo de Arx y la ventana."""
+    return [
+        st_w(10, -8, 0),                       # sin rol: ni los hijos de Arx
+        mov_imm(7, EXEW_MARK),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=False, sigterm_ok=False, target_is_task=False),
+    ]
+
+
+def permwrite_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, exes_fd: int) -> bytes:
+    """N2 de raíz (con protect.tpm_strict): file_permission con MAY_WRITE (cada write, pwrite, writev, copy_file_range,
+    splice…) sobre un inodo de la lista del TPM: un descriptor abierto para escribir ANTES de que el inodo entrara en la
+    lista no le cambia el contenido después. Lo primero que mira es la máscara: sin MAY_WRITE (toda lectura) sale ya."""
+    return assemble([
+        ldx_dw(2, 1, 8),                       # mask
+        and_imm(2, MAY_WRITE),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(1, 1, 0),                       # file
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_dw(2, 1, off["f_inode"]),
+        *_exe_listed(off, 2, exes_fd, "allow"),
+        *_exe_denied(protect_fd, state_fd, tries_fd),
+    ])
+
+
+def mmapwrite_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, exes_fd: int) -> bytes:
+    """N2 de raíz: mmap_file compartido y para escribir (PROT_WRITE y MAP_SHARED) de un inodo de la lista del TPM: lo
+    que se escribe en esa memoria va al fichero sin pasar por file_permission."""
+    return assemble([
+        ldx_dw(2, 1, 16),                      # prot
+        and_imm(2, PROT_WRITE),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(3, 1, 24),                      # flags
+        and_imm(3, MAP_SHARED_BIT),
+        ("jeq_imm", 3, 0, "allow"),
+        ldx_dw(1, 1, 0),                       # file (NULL: memoria anónima)
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_dw(2, 1, off["f_inode"]),
+        *_exe_listed(off, 2, exes_fd, "allow"),
+        *_exe_denied(protect_fd, state_fd, tries_fd),
+    ])
+
+
+def mprotwrite_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, exes_fd: int) -> bytes:
+    """N2 de raíz: file_mprotect a PROT_WRITE de una proyección compartida (VM_SHARED) de un inodo de la lista: la que
+    se proyectó para leer de un descriptor que también escribe."""
+    return assemble([
+        ldx_dw(2, 1, 16),                      # prot
+        and_imm(2, PROT_WRITE),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(1, 1, 0),                       # vma
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_dw(3, 1, off["vm_flags"]),
+        and_imm(3, VM_SHARED),
+        ("jeq_imm", 3, 0, "allow"),
+        ldx_dw(1, 1, off["vm_file"]),
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_dw(2, 1, off["f_inode"]),
+        *_exe_listed(off, 2, exes_fd, "allow"),
+        *_exe_denied(protect_fd, state_fd, tries_fd),
+    ])
+
+
+def _close_quiet(fd: int) -> None:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
+
+
+STRICT_WRITE_PROGRAMS = (("perm", permwrite_program, b"arx_self_tpmp"), ("mmap", mmapwrite_program, b"arx_self_tpmm"),
+                         ("mprot", mprotwrite_program, b"arx_self_tpmr"))
+
+
 def exewrite_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, exes_fd: int) -> bytes:
     """rev-gatepin13 (N2): file_open PARA ESCRIBIR un ejecutable de la lista del TPM (`exes`: su inodo y el dispositivo
     de su superbloque), también por el enlace mágico de /proc (el systemd-executor de antes que PID 1 retiene tras una
@@ -1284,21 +1389,8 @@ def exewrite_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, e
         and_imm(2, FMODE_WRITE),
         ("jeq_imm", 2, 0, "allow"),
         ldx_dw(2, 1, off["f_inode"]),
-        ("jeq_imm", 2, 0, "allow"),
-        ldx_dw(8, 2, off["i_ino"]),
-        stx_dw(10, 8, -104),
-        ldx_dw(3, 2, off["i_sb"]),
-        ("jeq_imm", 3, 0, "allow"),
-        ldx_w(4, 3, off["s_dev"]),
-        stx_w(10, 4, -96),
-        *_exe_gen(off, 2),
-        ld_map_fd(1, exes_fd),
-        mov_reg(2, 10), add_imm(2, -104),
-        call(HELPER_MAP_LOOKUP),
-        ("jeq_imm", 0, 0, "allow"),
-        st_w(10, -8, 0),                       # sin rol: ni los hijos de Arx
-        mov_imm(7, EXEW_MARK),
-        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=False, sigterm_ok=False, target_is_task=False),
+        *_exe_listed(off, 2, exes_fd, "allow"),
+        *_exe_denied(protect_fd, state_fd, tries_fd),
     ])
 
 
@@ -1633,6 +1725,7 @@ class SelfGuard:
             return out
         import os as _os
         self.tpm_strict = bool(strict)
+        self.strict_writes(self.tpm_strict)
         for p in paths:
             try:
                 st = _os.stat(p)
@@ -1643,6 +1736,32 @@ class SelfGuard:
                        struct.pack("<I", ROLE_CHILD | (DEV_STRICT if strict else 0)))
             out.append(p)
         return out
+
+    def strict_writes(self, on: bool) -> list[str]:
+        """N2 de raíz, solo con protect.tpm_strict: file_permission, mmap_file y file_mprotect niegan escribir en un
+        ejecutable de la lista del TPM por un descriptor o una proyección de antes. Se cargan al ponerlo y se sueltan al
+        quitarlo (una búsqueda en un mapa por escritura, solo mientras esté puesto). Devuelve los ganchos cargados."""
+        loaded = self.__dict__.setdefault("strict_fds", {})
+        off = getattr(self, "off", None) or {}
+        if not on or getattr(self, "exes_fd", None) is None:
+            for hook in list(loaded):
+                for fd in loaded.pop(hook):
+                    _close_quiet(fd)
+            return []
+        for hook, build, name in STRICT_WRITE_PROGRAMS:
+            needs = {"perm": (), "mmap": (), "mprot": ("vm_flags", "vm_file")}[hook]
+            if hook in loaded or off.get(hook) is None or any(off.get(k) is None for k in needs):
+                continue
+            try:
+                fd, _log = prog_load(build(off, self.protect_fd, self.state_fd, self.tries_fd, self.exes_fd),
+                                     off[hook], name)
+            except BpfError:
+                continue
+            try:
+                loaded[hook] = [fd, attach(fd)]
+            except (BpfError, OSError):
+                _close_quiet(fd)
+        return sorted(loaded)
 
     def allow_tpm_exes(self, exes: dict[tuple, str]) -> None:
         """T1: exactamente esos ejecutables ((inodo, dispositivo del núcleo[, generación]) → nombre) pasan si los lanzó
@@ -1689,6 +1808,7 @@ class SelfGuard:
         return out
 
     def close(self) -> None:
+        self.strict_writes(False)
         for fd in reversed(self.fds):
             try:
                 os.close(fd)

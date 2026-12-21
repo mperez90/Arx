@@ -1137,6 +1137,85 @@ class NobodyWritesOverATpmUser(unittest.TestCase):
         self.assertIn("TPM", got[0]["detail"])
 
 
+class WithStrictNothingWritesALaterTpmUser(unittest.TestCase):
+    """N2 de raíz, con protect.tpm_strict: file_permission (MAY_WRITE), mmap_file (PROT_WRITE y MAP_SHARED) y
+    file_mprotect (a PROT_WRITE una proyección compartida) niegan escribir en un inodo de la lista del TPM por un
+    descriptor o una proyección de antes de entrar en ella; se cargan con estricto y se sueltan sin él."""
+    OFF = {"f_inode": 16, "i_ino": 24, "i_sb": 32, "s_dev": 40, "i_generation": 80, "vm_flags": 32, "vm_file": 160,
+           "perm": 101, "mmap": 102, "mprot": 103}
+
+    @staticmethod
+    def insns(code):
+        import struct
+        return [(c[0], c[1], struct.unpack("<h", c[2:4])[0], struct.unpack("<i", c[4:8])[0])
+                for c in (code[i:i + 8] for i in range(0, len(code), 8))]
+
+    def common(self, code):
+        ins = self.insns(code)
+        self.assertIn((0x18, 1 << 4 | 1, 0, 7), ins, "el mapa `exes`")
+        self.assertIn((0xB7, 7, 0, bpflsm.EXEW_MARK), ins)
+        self.assertTrue(any(op == 0x61 and off == 80 for op, _r, off, _i in ins), "con la generación del inodo")
+        return ins
+
+    def test_file_permission_leaves_at_once_without_may_write(self):
+        ins = self.common(bpflsm.permwrite_program(self.OFF, 3, 4, 5, 7))
+        self.assertEqual(ins[0][:3], (0x79, 1 << 4 | 2, 8), "lo primero, la máscara (ctx[1])")
+        self.assertEqual(ins[1], (0x57, 2, 0, bpflsm.MAY_WRITE))
+        self.assertEqual((ins[2][0], ins[2][1] & 0x0F, ins[2][3]), (0x15, 2, 0), "sin MAY_WRITE, fuera")
+
+    def test_mmap_looks_at_write_and_shared(self):
+        ins = self.common(bpflsm.mmapwrite_program(self.OFF, 3, 4, 5, 7))
+        self.assertEqual(ins[0][:3], (0x79, 1 << 4 | 2, 16), "prot (ctx[2])")
+        self.assertEqual(ins[1], (0x57, 2, 0, bpflsm.PROT_WRITE))
+        self.assertEqual(ins[3][:3], (0x79, 1 << 4 | 3, 24), "flags (ctx[3])")
+        self.assertEqual(ins[4], (0x57, 3, 0, bpflsm.MAP_SHARED_BIT))
+
+    def test_mprotect_looks_at_write_and_a_shared_mapping(self):
+        ins = self.common(bpflsm.mprotwrite_program(self.OFF, 3, 4, 5, 7))
+        self.assertEqual(ins[1], (0x57, 2, 0, bpflsm.PROT_WRITE))
+        self.assertIn((0x57, 3, 0, bpflsm.VM_SHARED), ins)
+        self.assertTrue(any(op == 0x79 and off == 160 for op, _r, off, _i in ins), "vma->vm_file")
+
+    def guard(self):
+        sg = bpflsm.SelfGuard.__new__(bpflsm.SelfGuard)
+        sg.off, sg.exes_fd, sg.protect_fd, sg.state_fd, sg.tries_fd = dict(self.OFF), 7, 3, 4, 5
+        return sg
+
+    def test_loaded_with_strict_and_let_go_without(self):
+        sg = self.guard()
+        loads, closed, n = [], [], iter(range(50, 100))
+        with mock.patch.object(bpflsm, "prog_load", lambda code, btf_id, name: loads.append((btf_id, name)) or
+                               (next(n), "")), \
+                mock.patch.object(bpflsm, "attach", lambda fd: fd + 100), \
+                mock.patch.object(bpflsm.os, "close", lambda fd: closed.append(fd)):
+            self.assertEqual(sg.strict_writes(True), ["mmap", "mprot", "perm"])
+            self.assertEqual(sg.strict_writes(True), ["mmap", "mprot", "perm"], "una vez")
+            self.assertEqual(sorted(b for b, _n in loads), [101, 102, 103])
+            self.assertEqual(sg.strict_writes(False), [])
+            self.assertEqual(sorted(closed), sorted([50, 150, 51, 151, 52, 152]), "programas y enlaces soltados")
+
+    def test_what_this_kernel_lacks_or_refuses_is_skipped(self):
+        sg = self.guard()
+        sg.off.pop("mprot")
+
+        def load(code, btf_id, name):
+            if btf_id == 101:
+                raise bpflsm.BpfError("verificador")
+            return 60, ""
+        with mock.patch.object(bpflsm, "prog_load", load), mock.patch.object(bpflsm, "attach", lambda fd: fd + 100):
+            self.assertEqual(sg.strict_writes(True), ["mmap"])
+
+    def test_protect_devices_follows_strict(self):
+        sg = self.guard()
+        sg.tpm_guarded, sg.devs_fd = True, 9
+        calls = []
+        sg.strict_writes = lambda on: calls.append(on) or []
+        with mock.patch.object(bpflsm.os, "stat", side_effect=OSError()):
+            sg.protect_devices(strict=True)
+            sg.protect_devices(strict=False)
+        self.assertEqual(calls, [True, False])
+
+
 class ThePostInvokeNeverStopsDpkg(unittest.TestCase):
     """El post-invoke de dpkg, ejecutado en sh: sin Arx o sin TPM no hace nada; con los dos, `arx protect tpm-sync` con
     tope (`timeout -k 5 130`) y, salga como salga, dpkg sigue."""

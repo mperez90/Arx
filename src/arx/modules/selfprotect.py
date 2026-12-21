@@ -3068,6 +3068,7 @@ class Keeper:
         return {**st, "guarded": bool(self.sg is not None and getattr(self.sg, "tpm_guarded", False)),
                 "strict": bool(self.sg is not None and getattr(self.sg, "tpm_strict", False)),
                 "write_guarded": bool(self.sg is not None and getattr(self.sg, "exes_write_guarded", False)),
+                "strict_writes": sorted((getattr(self.sg, "strict_fds", None) or {})) if self.sg is not None else [],
                 "exes": sorted(set((getattr(self.sg, "tpm_exes", None) or {}).values())) if self.sg is not None
                 else [], "checked": getattr(self, "_tpm_checked", None)}
 
