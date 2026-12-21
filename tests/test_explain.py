@@ -15,6 +15,7 @@ import unittest
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import explain  # noqa: E402
+from unittest import mock  # noqa: E402
 
 
 def _integrity_incident(**kw):
@@ -111,6 +112,9 @@ class ActionsResolveToRealTargets(unittest.TestCase):
     """HZ#M1-2: cada acción sugerida, contra estado simulado, encuentra su objetivo (no basta argparse)."""
 
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         import tempfile
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)

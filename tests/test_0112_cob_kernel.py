@@ -11,8 +11,11 @@ import tempfile
 os.environ["ARX_LANG"] = "es"
 _TMP = tempfile.mkdtemp(prefix="arx-cobk-")
 __import__("atexit").register(__import__("shutil").rmtree, _TMP, True)   # nada se queda en el disco
-os.environ["ARX_STATE_DIR"] = os.path.join(_TMP, "state")
-os.environ["ARX_CONFIG_DIR"] = os.path.join(_TMP, "cfg")
+from unittest import mock  # noqa: E402
+# El estado y la configuración de este módulo, solo mientras corren sus pruebas (setUpModule y tearDownModule): unittest importa todos
+# los módulos antes de correr ninguno, y lo puesto aquí al importar se quedaba para las pruebas de los demás
+_ARX_ENV = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(_TMP, "state"),
+                                        "ARX_CONFIG_DIR": os.path.join(_TMP, "cfg")})
 
 import shutil  # noqa: E402
 import struct  # noqa: E402
@@ -2060,6 +2063,14 @@ class Settings(unittest.TestCase):
         self.assertEqual(k.events[-1]["action"], "self_kcover_config_refused")
         got = selfprotect.findings(k.events)
         self.assertEqual((got[0]["kind"], got[0]["sev"]), ("self_tamper", "high"))
+
+
+def setUpModule():
+    _ARX_ENV.start()
+
+
+def tearDownModule():
+    _ARX_ENV.stop()
 
 
 if __name__ == "__main__":

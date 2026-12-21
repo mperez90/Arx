@@ -21,7 +21,7 @@ class Tier2ExecutorTests(unittest.TestCase):
     """F5 — lo autorizado se EJECUTA: restauración desde el vault + cuarentena de evidencia."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         p = mock.patch.object(response, "_is_linux_root", lambda: True)
@@ -125,7 +125,7 @@ class Tier2ExecutorGapTests(unittest.TestCase):
     """Si una amenaza reaparece y autorizas, algo debe pasar: antes respondía "plan registrado"."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import response
         self.r = response
         self.calls = []
@@ -288,7 +288,7 @@ class AcceptFlowTests(unittest.TestCase):
     """Si dices que algo es normal, debe dejar de molestar en ese momento y sin reiniciar nada."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx import cli
         from arx.modules import baseline, guard, response
         self.cli, self.b, self.g, self.r = cli, baseline, guard, response
@@ -432,7 +432,7 @@ class ProposalTests(unittest.TestCase):
     """Arx propone, tú apruebas. Nunca se aplica solo y nunca te deja fuera."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx.modules import proposals, response
         self.p, self.r = proposals, response
         self.effective = {"passwordauthentication": "yes", "permitrootlogin": "no"}
