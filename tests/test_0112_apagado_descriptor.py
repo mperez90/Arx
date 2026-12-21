@@ -301,7 +301,7 @@ class TheLogCutWhileStopped(t._Clean):
                 anchors.append({"kind": bpflsm.ANCHOR_STOP_SEEN, "aux": req["aux"], "id": req["seq"], "at": 0,
                                 "digest": req["digest"]})
             return {"ok": True}
-        with mock.patch.object(bpflsm, "open_anchors", lambda root=None: list(anchors)), \
+        with mock.patch.object(bpflsm, "anchor_entries", lambda root=None: list(anchors)), \
                 mock.patch.object(selfprotect, "_boot_id", lambda: "b1"), \
                 mock.patch.object(selfprotect, "ask_gate", ask), \
                 mock.patch.object(sdbus, "manager_property", lambda name, path=None:
@@ -317,7 +317,7 @@ class TheLogCutWhileStopped(t._Clean):
     def test_after_a_soft_reboot_its_anchor_is_not_this_boots(self):
         from arx.modules import bpflsm
         anchors = [{"kind": bpflsm.ANCHOR_STOP_SHUTDOWN, "aux": 0, "id": 41, "at": time.time(), "digest": "x"}]
-        with mock.patch.object(bpflsm, "open_anchors", lambda root=None: list(anchors)):
+        with mock.patch.object(bpflsm, "anchor_entries", lambda root=None: list(anchors)):
             self.assertIsNone(service._stop_anchor_now(1))
             self.assertIsNotNone(service._stop_anchor_now(0))
 

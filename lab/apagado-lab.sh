@@ -816,7 +816,7 @@ checks() { for t in $(systemctl list-units --all --type=timer --plain --no-legen
                echo "$t conflicts=[$(systemctl show -p Conflicts --value "$t")]"; done | tr '\n' ' '; }
 anchors() { python3 -I -c 'import sys; sys.path.insert(0, "/usr/lib/arx/arx.pyz")
 from arx.modules import bpflsm
-a = bpflsm.open_anchors() or []
+a = bpflsm.anchor_entries() or []
 print("anclas=%d/%d" % (sum(x["kind"] == 1 for x in a), sum(x["kind"] == 2 for x in a)))' 2>/dev/null || echo anclas=?; }
 echo "antes $(said)" > $out
 systemctl start --no-block poweroff.target

@@ -791,7 +791,7 @@ class TheStopAnchor(t._Clean):
         asked, recorded = [], []
         os.makedirs(os.path.join(self.d, "run"), exist_ok=True)
         config.write_json(service._stop_mark(), {"boot": "b1", "soft": 0, "at": time.time()})
-        with mock.patch.object(bpflsm, "open_anchors", lambda root=None: list(anchors)), \
+        with mock.patch.object(bpflsm, "anchor_entries", lambda root=None: list(anchors)), \
                 mock.patch.object(selfprotect, "_boot_id", lambda: "b1"), \
                 mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=3.0: asked.append(req) or {"ok": True}), \
                 mock.patch.object(sdbus, "manager_property", lambda name, path=None:

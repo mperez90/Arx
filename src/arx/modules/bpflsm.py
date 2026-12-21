@@ -1714,7 +1714,7 @@ def _anchor_items(fd: int) -> list[dict]:
     return out
 
 
-def open_anchors(root: str | None = None) -> list[dict] | None:
+def anchor_entries(root: str | None = None) -> list[dict] | None:
     """Las anclas de los conjuntos fijados de este arranque (leer lo deja el núcleo a todos). None si un conjunto con el
     mapa no se puede leer (quien lo use, falla cerrado); [] sin ninguna."""
     import errno as _errno

@@ -1328,7 +1328,7 @@ def _stop_anchor_now(soft) -> dict | None:
     ninguna (o sin poder leerlas)."""
     from arx.modules import bpflsm, selfprotect
     try:
-        anchors = bpflsm.open_anchors()
+        anchors = bpflsm.anchor_entries()
     except Exception:  # noqa: BLE001 - sin bpffs ni conjunto: sin ancla
         return None
     if not anchors:
