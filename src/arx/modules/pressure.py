@@ -121,14 +121,14 @@ def _unreclaimable(rel: str) -> int | None:
     que no es tmpfs y menos el slab recuperable. Queda la anónima, tmpfs y lo del núcleo (tuberías, sockets con el búfer
     lleno, slab sin recuperar, tablas de páginas); la caché de leer ficheros, no. Sin memory.stat, memory.current."""
     try:
-        with open(os.path.join(CGROUP_ROOT, rel, "memory.stat")) as f:
+        with open(os.path.join(CGROUP_ROOT, rel, "memory.stat"), newline="\n") as f:
             text = f.read()
-        with open(os.path.join(CGROUP_ROOT, rel, "memory.current")) as f:
+        with open(os.path.join(CGROUP_ROOT, rel, "memory.current"), newline="\n") as f:
             current = int(f.read().strip())
     except (OSError, ValueError):
         return None
     vals = {}
-    for line in text.splitlines():
+    for line in textlines(text):
         parts = line.split()
         if len(parts) == 2 and parts[0] in ("file", "shmem", "slab_reclaimable"):
             try:

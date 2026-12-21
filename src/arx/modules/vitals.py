@@ -44,6 +44,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from arx import config
+from arx.textio import textlines
 from arx.i18n import tr
 
 DETECTOR_FAIL_AFTER = 3          # fallos de un detector en la ventana hasta avisar (G-N3: no solo seguidos)
@@ -652,7 +653,7 @@ _PAGE_CAPS = ("high", "max", "swap_max")   # el núcleo los guarda en páginas (
 
 def _read(path: str) -> str | None:
     try:
-        with open(path, encoding="ascii", errors="replace") as f:
+        with open(path, encoding="ascii", errors="replace", newline="\n") as f:
             return f.read(65536)
     except OSError:
         return None
@@ -661,7 +662,7 @@ def _read(path: str) -> str | None:
 def own_cgroup(proc: str = "/proc/self/cgroup", root: str | None = None) -> str | None:
     """El directorio del cgroup v2 de este proceso (`0::/system.slice/arx.service`), o None (v1, fuera de Linux)."""
     text = _read(proc)
-    for line in (text or "").splitlines():
+    for line in textlines(text or ""):
         if line.startswith("0::"):
             rel = line[3:].strip()
             if rel and "\n" not in rel and ".." not in rel.split("/"):
@@ -671,7 +672,7 @@ def own_cgroup(proc: str = "/proc/self/cgroup", root: str | None = None) -> str 
 
 def _kv(text: str | None) -> dict[str, str]:
     out = {}
-    for line in (text or "").splitlines():
+    for line in textlines(text or ""):
         parts = line.split()
         if len(parts) >= 2:
             out[parts[0]] = parts[1]
@@ -688,7 +689,7 @@ def _int(v) -> int | None:
 def _pressure(text: str | None) -> dict:
     """memory.pressure: {"some": {"avg10": .., "avg60": .., "total": µs}, "full": {...}}."""
     out: dict = {}
-    for line in (text or "").splitlines():
+    for line in textlines(text or ""):
         parts = line.split()
         if not parts or parts[0] not in ("some", "full"):
             continue
@@ -799,7 +800,7 @@ def tune_malloc() -> bool:
 
 def _rss_anon() -> int | None:
     try:
-        with open("/proc/self/status", encoding="ascii", errors="replace") as f:
+        with open("/proc/self/status", encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
                 if line.startswith("RssAnon:"):
                     return int(line.split()[1]) * 1024
@@ -1012,7 +1013,7 @@ def factory_caps() -> dict:
             swallowed("vitals.factory_caps", _err)
             return dict(out)
         props = {prop: key for key, prop in _CAP_PROPS.items()}
-        for line in text.splitlines():
+        for line in textlines(text):
             k, _, v = line.partition("=")
             if k.strip() in props:
                 out[props[k.strip()]] = _size(v)
@@ -1078,7 +1079,7 @@ def _kubelet_driver(pid: str, proc: str) -> str | None:
             conf = val
     if not conf or not _root_only(conf):
         return None
-    for line in (_read(conf) or "").splitlines():
+    for line in textlines(_read(conf) or ""):
         k, _, v = line.strip().partition(":")
         if k.strip() == "cgroupDriver":
             return v.strip().strip("\"'") or None
@@ -1097,7 +1098,7 @@ def _real_kubelet(pid: str, proc: str) -> bool:
         return False
     if exe.endswith(" (deleted)") or not _root_only(exe):
         return False
-    cg = next((ln[3:].strip() for ln in (_read(f"{proc}/{pid}/cgroup") or "").splitlines() if ln.startswith("0::")),
+    cg = next((ln[3:].strip() for ln in textlines(_read(f"{proc}/{pid}/cgroup") or "") if ln.startswith("0::")),
               None)
     return cg == "/system.slice/kubelet.service"
 

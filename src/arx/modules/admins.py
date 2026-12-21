@@ -100,8 +100,8 @@ def _includes(files: list[str]) -> tuple[str, ...]:
         if depth >= INCLUDE_DEPTH_MAX or os.path.isdir(f):
             continue
         try:
-            with open(f, encoding="utf-8", errors="replace") as fh:
-                lines = fh.read(1 << 20).splitlines()
+            with open(f, encoding="utf-8", errors="replace", newline="\n") as fh:
+                lines = textlines(fh.read(1 << 20))
         except OSError:
             continue
         for line in lines:
@@ -138,10 +138,10 @@ def network_sources(path: str | None = None) -> bool:
     if sig != _nss_seen["sig"]:
         network, systemd = True, False
         try:
-            with open(path, encoding="utf-8", errors="replace") as f:
+            with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
                 text = f.read(65536)
             network = False
-            for line in text.splitlines():
+            for line in textlines(text):
                 db, sep, rest = line.split("#", 1)[0].partition(":")
                 if not sep or db.strip() not in NSS_DATABASES:
                     continue

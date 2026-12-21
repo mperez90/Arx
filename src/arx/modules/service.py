@@ -715,7 +715,7 @@ def _stop_job() -> bool:
                          capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.TimeoutExpired):
         return False
-    return any(len(p) >= 3 and p[1] == "arx.service" and p[2] == "stop" for p in (line.split() for line in out.splitlines()))
+    return any(len(p) >= 3 and p[1] == "arx.service" and p[2] == "stop" for p in (line.split() for line in textlines(out)))
 
 
 def _memory_restart(env) -> tuple[bool | None, str | None]:

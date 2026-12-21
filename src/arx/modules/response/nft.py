@@ -1514,7 +1514,7 @@ def _nft_setup_sshslow_net() -> bool:
                                  text=True, timeout=15).stdout or ""
         except (OSError, subprocess.TimeoutExpired):
             return False
-        for line in handles.splitlines():
+        for line in textlines(handles):
             if "@sshslow6n" in line and (m := re.search(r"# handle (\d+)\s*$", line)):
                 script.append(f"delete rule inet arx input handle {m.group(1)}")
     if "@sshslow_ok6" not in chain:

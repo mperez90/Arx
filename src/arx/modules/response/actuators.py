@@ -313,7 +313,7 @@ def _ufw_has_rule(rv: dict) -> bool | None:
             ports = _UfwLimit.ports(rv)
             return bool(ports) and all(any("LIMIT" in ln and ln.split()[0] == f"{p}/tcp" and
                                            re.search(rf"(?:^|\s){re.escape(ip)}(?:\s|$)", ln) and ours(ln)
-                                           for ln in out.splitlines() if ln.split()) for p in ports)
+                                           for ln in textlines(out) if ln.split()) for p in ports)
         return any("DENY" in ln and re.search(rf"(?:^|\s){re.escape(ip)}(?:\s|$)", ln) and ours(ln)
                    for ln in textlines(out))
     port, proto = rv.get("port"), rv.get("proto")
@@ -336,7 +336,7 @@ def ufw_rules() -> list[dict] | None:
     except (OSError, subprocess.TimeoutExpired):
         return None
     rules = []
-    for line in out.splitlines():
+    for line in textlines(out):
         m = _UFW_NUM_RE.match(line.strip())
         if m:
             to, frm = m.group(2).strip(), m.group(4).strip()

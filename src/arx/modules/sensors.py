@@ -979,7 +979,7 @@ _AUDIT_TIME = re.compile(r"msg=audit\(([\d.]+):\d+\)")
 def _start_ticks(pid) -> int | None:
     """El inicio del proceso en ticks desde el arranque (/proc/<pid>/stat), o None si no está."""
     try:
-        with open(f"/proc/{int(pid)}/stat", encoding="ascii", errors="replace") as f:
+        with open(f"/proc/{int(pid)}/stat", encoding="ascii", errors="replace", newline="\n") as f:
             return int(f.read().rsplit(")", 1)[1].split()[19])
     except (OSError, ValueError, IndexError, TypeError):
         return None
@@ -987,7 +987,7 @@ def _start_ticks(pid) -> int | None:
 
 def _started_epoch(ticks: int) -> float | None:
     try:
-        with open("/proc/stat", encoding="ascii") as f:
+        with open("/proc/stat", encoding="ascii", newline="\n") as f:
             btime = next(int(line.split()[1]) for line in f if line.startswith("btime "))
         return btime + ticks / os.sysconf("SC_CLK_TCK")
     except (OSError, StopIteration, ValueError, IndexError, AttributeError):

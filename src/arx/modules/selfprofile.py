@@ -437,7 +437,7 @@ MEMORY_TRACES = 12
 def _status_kb() -> dict[str, int]:
     out = {}
     try:
-        with open("/proc/self/status") as f:
+        with open("/proc/self/status", newline="\n") as f:
             for line in f:
                 key, _sep, rest = line.partition(":")
                 if key in ("VmRSS", "RssAnon", "RssFile", "VmHWM", "Threads"):

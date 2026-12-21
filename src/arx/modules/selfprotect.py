@@ -7255,7 +7255,7 @@ def _unsaved_found() -> dict | None:
             continue
         if path == run:
             try:
-                with open(path, encoding="utf-8") as f:
+                with open(path, encoding="utf-8", newline="\n") as f:
                     d = json.load(f)
                 if isinstance(d, dict):
                     info.update({k: d[k] for k in ("since", "why") if isinstance(d.get(k), (int, float, str))})
