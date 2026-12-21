@@ -2193,8 +2193,8 @@ def config_after_places(load=None, fallback=None):
         return dict(_config_kept["v"])
     try:
         got = (load or load_config)()   # retenido y sin nada leído antes: lo que el cargador haga con lo que no se lee
-    except HeldUnreadable:
-        got = None
+    except OSError:                     # también HeldUnreadable: sin poder leerla, la última leída o `fallback`
+        got = dict(_config_kept["v"]) if _config_kept["v"] is not None else None
     if isinstance(got, dict) and got and not held:
         _config_kept["v"] = dict(got)
     return got or fallback

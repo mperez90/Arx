@@ -725,6 +725,14 @@ class TheConfigurationOnceTheDirectoriesAreJudged(t._Clean):
         with mock.patch.object(config, "_config_kept", {"v": None}):
             self.assertEqual(config.config_after_places(loader, fallback={"f": 1}), {"f": 1})
 
+    def test_a_configuration_that_cannot_be_read_keeps_the_last_one(self):
+        def broken():
+            raise OSError(errno.EIO, "io")
+        with mock.patch.object(config, "_config_kept", {"v": None}):
+            self.assertEqual(config.config_after_places(broken, fallback={"f": 1}), {"f": 1})
+            config.config_after_places()
+            self.assertEqual(config.config_after_places(broken, fallback={"f": 1}), {"protect": {"enabled": True}})
+
     def test_what_is_compared_at_start_is_unreadable_not_missing(self):
         path = os.path.join(self.c, "estado.json")
         config.write_json(path, {"a": 1})
