@@ -608,7 +608,7 @@ class TheTpmListFollowsAnUpdate(unittest.TestCase):
                 stop.set()
         with mock.patch.object(tpmusers, "owner_pkgs", owners), \
                 mock.patch.object(pkgdb, "generation", lambda: "g"), \
-                mock.patch.object(selfprotect, "guardian_tpm_tell", tell or (lambda: calls.append("tell"))), \
+                mock.patch.object(selfprotect, "guardian_tpm_tell", tell or (lambda: calls.append("tell") or {"ok": True})), \
                 mock.patch.object(selfprotect, "guardian_tpm_seal", seal or (lambda: calls.append("seal"))), \
                 mock.patch.object(selfprotect.threading, "Thread", _SyncThread), \
                 mock.patch.object(selfprotect, "TPM_SETTLE_S", 0.0):
@@ -636,6 +636,54 @@ class TheTpmListFollowsAnUpdate(unittest.TestCase):
             w.present = True
         calls, _ = self.watch(w, owners, {3: install})
         self.assertIn("tell", calls, "el paquete nuevo, sin esperar 300 s")
+
+    def test_the_guardian_watch_tells_a_new_gate_at_once(self):
+        """Un gate reiniciado a mitad de una transacción (needrestart, una actualización de Arx): el vigía lo ve por su
+        socket y le dice los orígenes enseguida, sin esperar al barrido."""
+        w = self.world()
+        socks = iter([None, (1, 1), (1, 1), (1, 1), (2, 5)])
+        with mock.patch.object(selfprotect, "_sock_print", lambda: next(socks, (2, 5))):
+            calls, _ = self.watch(w, lambda: ["systemd"], {}, tell=None)
+        self.assertEqual(calls.count("tell"), 2, "al aparecer el gate y al cambiar su socket")
+
+    def test_what_the_guardian_said_survives_a_gate_restart(self):
+        """tpm_refresh, como kcover_state: lo dicho va al estado del gate (con las marcas de dpkg) y el gate siguiente
+        lo recupera si la lista de dpkg es la misma."""
+        w, k = self.world(), self.keeper()
+        saved = []
+        k._persist_auth = lambda: saved.append(dict(k.auth))
+        with mock.patch.dict(provenance._told, {"at": None, "pkgs": {}, "marks": {}}):
+            self.gate_of(k)({"op": "tpm_refresh", "tpm_origins": {"systemd": True}})
+        self.assertEqual(saved[-1]["tpm_origins"]["pkgs"], {"systemd": True})
+        self.assertEqual(saved[-1]["tpm_origins"]["marks"], {"systemd": list(w.mark)})
+        k2 = self.keeper()
+        k2.auth = {"tpm_origins": saved[-1]["tpm_origins"]}
+        with mock.patch.dict(provenance._told, {"at": None, "pkgs": {}, "marks": {}}):
+            k2._restore_origins()
+            self.assertEqual(provenance._told_origin("systemd")[0], True)
+
+    def test_what_was_not_said_this_time_is_kept(self):
+        with mock.patch.dict(provenance._told, {"at": None, "pkgs": {}, "marks": {}}):
+            provenance.tell_origins({"systemd": True})
+            provenance.tell_origins({})
+            self.assertEqual(provenance._told["pkgs"], {"systemd": True}, "nada dicho no es «nada firmado»")
+            provenance.tell_origins({"tpm2-abrmd": True})
+            self.assertEqual(provenance._told["pkgs"], {"systemd": True, "tpm2-abrmd": True})
+            provenance.tell_origins({"systemd": False})
+            self.assertEqual(provenance._told["pkgs"]["systemd"], False)
+            provenance.tell_origins({f"p{i}": True for i in range(provenance.TOLD_MAX + 10)})
+            self.assertLessEqual(len(provenance._told["pkgs"]), provenance.TOLD_MAX)
+
+    def test_origins_skips_what_dpkg_does_not_answer_now(self):
+        def owner(p):
+            if "executor" in p:
+                raise provenance.NoAnswer("dpkg-query: could not run")
+            return "systemd"
+        with mock.patch.object(provenance, "available", lambda: True), \
+                mock.patch.object(tpmusers.os.path, "exists", lambda p: p in (self.EXE, "/usr/lib/systemd/systemd")), \
+                mock.patch.object(provenance, "package_of", owner), \
+                mock.patch.object(provenance, "signed_origin", lambda pkg, installed_only=False: (True, "x")):
+            self.assertEqual(tpmusers.origins(), {"systemd": True})
 
     def test_the_seal_waits_for_dpkg_and_a_running_pass_then_tells_again(self):
         import threading

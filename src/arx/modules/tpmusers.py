@@ -140,9 +140,12 @@ def origins() -> dict[str, bool]:
         for p in paths:
             if not os.path.exists(p):
                 continue
-            pkg = provenance.package_of(os.path.realpath(p)) or provenance.package_of(p)
-            if pkg and pkg.partition(":")[0] not in out:
-                out[pkg.partition(":")[0]] = bool(provenance.signed_origin(pkg, installed_only=True)[0])
+            try:
+                pkg = provenance.package_of(os.path.realpath(p)) or provenance.package_of(p)
+                if pkg and pkg.partition(":")[0] not in out:
+                    out[pkg.partition(":")[0]] = bool(provenance.signed_origin(pkg, installed_only=True)[0])
+            except provenance.NoAnswer:   # dpkg o apt no contestan ahora: de ese, nada (no un «no»)
+                continue
     return out
 
 

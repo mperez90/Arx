@@ -371,12 +371,16 @@ def _pkg_mark(pkg: str) -> list | None:
 
 def tell_origins(pkgs: dict, marks: dict | None = None) -> None:
     """En el gate: lo que dijo el guardián, {paquete: ¿la versión instalada la sirve un repositorio firmado?}. `marks`:
-    las de cuando se dijo (lo guardado en el estado del gate); sin ellas, las de ahora."""
+    las de cuando se dijo (lo guardado en el estado del gate); sin ellas, las de ahora. Se suma a lo dicho antes (lo de
+    un paquete que no viene esta vez sigue valiendo mientras su lista de dpkg sea la misma): un guardián que a mitad de
+    una transacción no pudo preguntar por uno no borra lo que se sabía de él."""
     got = {str(k): bool(v) for k, v in list((pkgs or {}).items())[:TOLD_MAX]
            if isinstance(k, str) and isinstance(v, bool)}
-    _told["pkgs"] = got
-    _told["marks"] = {k: (list(marks[k]) if isinstance(marks, dict) and isinstance(marks.get(k), list)
-                          else _pkg_mark(k)) for k in got}
+    new_marks = {k: (list(marks[k]) if isinstance(marks, dict) and isinstance(marks.get(k), list)
+                     else _pkg_mark(k)) for k in got}
+    keep = [k for k in _told["pkgs"] if k not in got][:max(0, TOLD_MAX - len(got))]
+    _told["pkgs"] = {**{k: _told["pkgs"][k] for k in keep}, **got}
+    _told["marks"] = {**{k: _told["marks"].get(k) for k in keep}, **new_marks}
     _told["at"] = time.monotonic()
 
 

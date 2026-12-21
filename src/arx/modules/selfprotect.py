@@ -3133,6 +3133,23 @@ class Keeper:
             self._tpm_checked = {"inodes": report.get("inodes") or {}, "waiting": sorted(report.get("unknown") or {})}
             return exes
 
+    def _tell_origins(self, tpm_origins: dict) -> bool:
+        """Lo que dijo el guardián del origen de los paquetes del TPM (kcover_state o tpm_refresh). Si cambia algo, la
+        lista otra vez en la vuelta siguiente y, para el arranque siguiente (un gate reiniciado a mitad de una
+        transacción, antes de que el guardián vuelva a decir nada), en el estado del gate, que con TPM va sellado: vale
+        para cada paquete mientras su lista de dpkg sea la misma. Devuelve si cambió."""
+        from arx.modules import provenance
+        before = provenance.told_record()
+        provenance.tell_origins(tpm_origins)
+        if provenance.told_record() == before:
+            return False
+        self._tpm_exes_at = 0.0
+        if isinstance(getattr(self, "auth", None), dict):
+            self.auth["tpm_origins"] = provenance.told_record()
+            with contextlib.suppress(Exception):
+                self._persist_auth()
+        return True
+
     def _tpm_check(self) -> dict:
         """Para `arx protect tpm-sync`: la lista del TPM rehecha con lo que hay ahora (dpkg ya terminó de escribir los
         ficheros y sus resúmenes; una vuelta de antes pudo verlos a medias), como mucho cada TPM_CHECK_EVERY_S."""
@@ -3539,17 +3556,7 @@ class Keeper:
         dueños de los ejecutables que pasan por el TPM, si la versión instalada la sirve un repositorio firmado (lo que
         diría `apt-cache policy`, provenance.tell_origins)."""
         if isinstance(tpm_origins, dict):
-            from arx.modules import provenance
-            before = provenance.told_record()
-            provenance.tell_origins(tpm_origins)
-            if provenance.told_record() != before:
-                self._tpm_exes_at = 0.0       # los ejecutables del TPM, otra vez en la vuelta siguiente
-                if isinstance(getattr(self, "auth", None), dict):
-                    # para el arranque siguiente, antes del primer barrido del guardián (en el estado del gate, que
-                    # con TPM va sellado): vale para cada paquete mientras su lista de dpkg sea la misma
-                    self.auth["tpm_origins"] = provenance.told_record()
-                    with contextlib.suppress(Exception):
-                        self._persist_auth()
+            self._tell_origins(tpm_origins)
         if isinstance(zfs, list):
             devs = sorted({d for d in zfs[:256] if _zfs_dev_ok(d)})
             self.zfs_at = time.monotonic()   # caduca como lo de quién administra (kguard.TOLD_TTL_S sin noticias)
@@ -4276,8 +4283,7 @@ class Keeper:
             reply = self._adopt_accounts(str(req.get("word") or ""), pid)
         elif op == "tpm_refresh" and is_service(pid):   # gatepin: el guardián comprobó lo nuevo de un paquete del TPM
             if isinstance(req.get("tpm_origins"), dict):
-                from arx.modules import provenance
-                provenance.tell_origins(req["tpm_origins"])
+                self._tell_origins(req["tpm_origins"])
             checked = None
             if self.sg is not None and getattr(self.sg, "tpm_guarded", False):
                 self._tpm_recompute()
@@ -9099,13 +9105,16 @@ def guardian_tpm_watch(stop=None, sleep=time.sleep) -> None:
     después, en su hilo, cuando dpkg termina. Lo espera `arx protect tpm-sync`, que corre al terminar cada operación de
     dpkg."""
     from arx.modules import pkgdb, provenance, tpmusers
-    last, pkgs, pkgs_at, seen, settle, sealer = None, [], -1e9, None, None, None
+    last, pkgs, pkgs_at, seen, settle, sealer, gate = None, [], -1e9, None, None, None, None
     while not (stop is not None and stop.is_set()):
         try:
             now_seen = (tpmusers.exe_stats(), pkgdb.generation())
             if now_seen != seen or time.monotonic() - pkgs_at >= TPM_OWNERS_EVERY_S:
                 pkgs, pkgs_at, seen = tpmusers.owner_pkgs(), time.monotonic(), now_seen
             marks = {p: provenance._pkg_mark(p) for p in pkgs}
+            now_gate = _sock_print()
+            if now_gate != gate:      # al arrancar y con un gate nuevo (reiniciado): lo de ahora, sin esperar al barrido
+                gate = now_gate if guardian_tpm_tell() is not None else None
             if last is not None and marks != last:
                 guardian_tpm_tell()
                 settle = time.monotonic()
@@ -9119,6 +9128,15 @@ def guardian_tpm_watch(stop=None, sleep=time.sleep) -> None:
         except Exception as _err:  # noqa: BLE001 - un fallo no para al vigía
             vitals.swallowed("selfprotect.guardian_tpm_watch", _err)
         sleep(TPM_WATCH_S)
+
+
+def _sock_print() -> tuple | None:
+    """(inodo, ctime) del socket del gate: otro, un gate nuevo."""
+    try:
+        st = os.stat(SOCK)
+    except OSError:
+        return None
+    return st.st_ino, st.st_ctime_ns
 
 
 def guardian_tpm_tell() -> dict | None:
