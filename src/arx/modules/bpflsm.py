@@ -1763,6 +1763,18 @@ class SelfGuard:
                 _close_quiet(fd)
         return sorted(loaded)
 
+    def strict_stats(self) -> dict[str, list[int]]:
+        """{gancho: [ns, veces]} de los programas de strict_writes (bpf_prog_info: run_time_ns y run_cnt). El núcleo solo
+        los cuenta con kernel.bpf_stats_enabled=1 (si no, 0): es cómo se mide lo que cuesta cada escritura."""
+        out = {}
+        for hook, fds in (getattr(self, "strict_fds", None) or {}).items():
+            try:
+                info = obj_info(fds[0], 232)
+                out[hook] = [struct.unpack_from("<Q", info, 192)[0], struct.unpack_from("<Q", info, 200)[0]]
+            except (OSError, struct.error):
+                continue
+        return out
+
     def allow_tpm_exes(self, exes: dict[tuple, str]) -> None:
         """T1: exactamente esos ejecutables ((inodo, dispositivo del núcleo[, generación]) → nombre) pasan si los lanzó
         PID 1. rev-gatepin13 (N2): con la generación del inodo si el núcleo la da (si no, 0 en la clave)."""

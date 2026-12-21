@@ -1205,6 +1205,16 @@ class WithStrictNothingWritesALaterTpmUser(unittest.TestCase):
         with mock.patch.object(bpflsm, "prog_load", load), mock.patch.object(bpflsm, "attach", lambda fd: fd + 100):
             self.assertEqual(sg.strict_writes(True), ["mmap"])
 
+    def test_its_cost_is_what_the_kernel_counts(self):
+        import struct
+        sg = self.guard()
+        sg.strict_fds = {"perm": [50, 150], "mmap": [51, 151]}
+        info = bytearray(232)
+        struct.pack_into("<QQ", info, 192, 4200, 100)
+        with mock.patch.object(bpflsm, "obj_info", lambda fd, size=88: bytes(info) if fd == 50 else
+                               (_ for _ in ()).throw(OSError())):
+            self.assertEqual(sg.strict_stats(), {"perm": [4200, 100]})
+
     def test_protect_devices_follows_strict(self):
         sg = self.guard()
         sg.tpm_guarded, sg.devs_fd = True, 9
