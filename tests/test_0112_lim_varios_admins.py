@@ -67,6 +67,9 @@ IMPORTS = {"fakeless": ("execv",), "fakevim": ("execvp",), "fakefind": ("execvp"
 
 class GrantIsRoot(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         old = os.umask(0o022)   # con umask 002 (lo habitual en una cuenta normal) el grupo podría reescribirlos
         self.addCleanup(os.umask, old)
         # el «sistema» de mentira, donde nadie más que root (o quien corre la prueba) escriba por encima: con un TMPDIR

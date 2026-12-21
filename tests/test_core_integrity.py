@@ -20,7 +20,7 @@ class IntegrityFileTests(unittest.TestCase):
     KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl\n"
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx import i18n
         from arx.modules import baseline, guard, integrity, response
         self.b, self.g, self.i, self.r = baseline, guard, integrity, response
@@ -418,7 +418,7 @@ class IntegrityAttributionTests(unittest.TestCase):
     ]
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx import i18n
         from arx.modules import guard, integrity, sensors
         self.g, self.i, self.s = guard, integrity, sensors

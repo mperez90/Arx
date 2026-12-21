@@ -57,6 +57,15 @@ MAX_PROTECT = 4096
 MAX_DENIED = 4096
 MAX_ZONES = 256
 LOG_SIZE = 1 << 20
+# 0.1.2 (gatepin): fijado en el conjunto protegido, el programa del gate mantiene la protección mientras el gate vuelve;
+# niega cuando el último latido del gate es más reciente que esto
+GATE_GRACE_S = 300
+GATE_GRACE_NS = GATE_GRACE_S * 1_000_000_000
+# Solo el enlace tiene ruta: mantiene vivo el programa y sus mapas. A lo negado llega el gate siguiente desde el enlace
+# (programa → mapas, por id); el conjunto solo da un descriptor de ese mapa al gate o al guardián registrados (o, para
+# leer, con el conjunto vacante). La política y el latido, por id, solo Arx (modguard)
+GATE_PINS = ("g_link",)
+IDS_ANY_FD = 2             # valor en «ids»: ningún descriptor (ni para leer) a quien no esté registrado
 
 
 # ── BTF ──────────────────────────────────────────────────────────────────────
@@ -249,7 +258,25 @@ def assemble(parts: list) -> bytes:
     return bytes(out)
 
 
-def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int) -> bytes:
+def _s32(v: int) -> int:
+    """Los 32 bits de un inmediato, con su patrón (insn los empaqueta con signo)."""
+    return v - (1 << 32) if v > 0x7FFFFFFF else v
+
+
+def _beat_ok(hb_fd: int | None) -> list:
+    """0.1.2 (gatepin): se niega cuando el gate latió hace menos de GATE_GRACE_S. Fijado, el programa sigue
+    enganchado aunque el gate muera, y mantiene la protección mientras el gate vuelve.
+    Usa r0-r3 y r9 (el programa no la usa)."""
+    if hb_fd is None:
+        return []
+    return [st_w(10, -36, 0), ld_map_fd(1, hb_fd), mov_reg(2, 10), add_imm(2, -36), call(HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, "allow"),
+            ldx_dw(9, 0, 0), call(HELPER_KTIME), insn(0x1F, 0, 9),        # r0 = ahora − latido (r9 sobrevive)
+            insn(0x18, 2, 0, 0, _s32(GATE_GRACE_NS & 0xFFFFFFFF)), insn(0, 0, 0, 0, _s32(GATE_GRACE_NS >> 32)),
+            ("jgt_reg", 0, 2, "allow")]
+
+
+def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int, hb_fd: int | None = None) -> bytes:
     """El programa LSM. r6 = ctx; r7 = inodo; r8 = cgroup de la UNIDAD de quien ejecuta.
 
     Solo los tmpfs que vigila el gate (los de escritura para todos: su s_dev en el mapa `zones`): un memfd vive en el
@@ -291,6 +318,7 @@ def program(off: dict, protect_fd: int, denied_fd: int, zones_fd: int) -> bytes:
         call(HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "allow"),            # no es un servicio protegido
         "hit",
+        *_beat_ok(hb_fd),
         ld_map_fd(1, denied_fd),
         mov_reg(2, 10), add_imm(2, -8),
         call(HELPER_MAP_LOOKUP),
@@ -405,6 +433,14 @@ def _elem(cmd: int, fd: int, key: bytes, value: bytes | None = None, flags: int 
 
 def map_update(fd: int, key: bytes, value: bytes) -> None:
     _elem(BPF_MAP_UPDATE_ELEM, fd, key, value, BPF_ANY)
+
+
+BPF_MAP_FREEZE = 22
+
+
+def map_freeze(fd: int) -> None:
+    """Desde aquí ninguna llamada cambia el mapa (ni con un descriptor que alguien tuviera antes)."""
+    _sys(BPF_MAP_FREEZE, _attr([(0, "I", fd)]))
 
 
 def map_delete(fd: int, key: bytes) -> bool:
@@ -563,18 +599,25 @@ class Enforcer:
             self.off = offsets(BTF(f.read()))
         if self.off is None:
             raise BpfError(0, tr("this kernel's BTF lacks what the program needs"))
-        self.protect_fd = map_create(8, 4, MAX_PROTECT, b"arx_protect")
+        # revisión de gatepin (G1): el programa solo LEE la política y el latido: BPF_F_RDONLY_PROG, como los mapas del
+        # conjunto (c0dbcc0: un programa BPF escribía a través de un descriptor de solo lectura). `denied` lo escribe
+        self.protect_fd = map_create(8, 4, MAX_PROTECT, b"arx_protect", flags=BPF_F_RDONLY_PROG)
         self.denied_fd = map_create(8, 16, MAX_DENIED, b"arx_denied")
-        self.zones_fd = map_create(4, 4, MAX_ZONES, b"arx_zones")
+        self.zones_fd = map_create(4, 4, MAX_ZONES, b"arx_zones", flags=BPF_F_RDONLY_PROG)
+        self.hb_fd = -1
+        self.mono_offset_ns = timens_monotonic_offset_ns()
         try:
-            self.prog_fd, self.log = prog_load(program(self.off, self.protect_fd, self.denied_fd, self.zones_fd),
-                                               self.off["hook"])
+            self.hb_fd = map_create(4, 8, 1, b"arx_gate_hb", BPF_MAP_TYPE_ARRAY, flags=BPF_F_RDONLY_PROG)
+            self.beat()
+            self.prog_fd, self.log = prog_load(program(self.off, self.protect_fd, self.denied_fd, self.zones_fd,
+                                                       self.hb_fd), self.off["hook"])
             self.link_fd = attach(self.prog_fd)
         except BaseException:
-            for fd in (self.protect_fd, self.denied_fd, self.zones_fd, getattr(self, "prog_fd", -1)):
+            for fd in (self.protect_fd, self.denied_fd, self.zones_fd, self.hb_fd, getattr(self, "prog_fd", -1)):
                 if fd >= 0:
                     os.close(fd)
             raise
+        self.pinned: str | None = None            # el conjunto protegido donde quedó fijado (gatepin)
         self.protected: dict[int, str] = {}       # cgroup id → unidad
         self.zones: set[int] = set()              # dev_t del núcleo de los tmpfs vigilados
         self.seen: dict[int, int] = {}            # cgroup id → veces ya contadas
@@ -600,20 +643,55 @@ class Enforcer:
             self.protected[cg] = unit
 
     def denials(self) -> list[dict]:
-        """Lo denegado desde la última vez: [{cgroup, unit, n, ino}]."""
+        """Lo denegado desde la última vez: [{cgroup, unit, n, ino}]. Cada entrada se consume al leerla (leer y borrar
+        en una llamada): en el mapa queda solo lo que nadie ha contado, que es lo que lee el gate siguiente si este
+        muere (revisión de gatepin, U1)."""
         out = []
-        for k, v in map_items(self.denied_fd, 8, 16).items():
+        for k in list(map_items(self.denied_fd, 8, 16)):
+            try:
+                v = map_take(self.denied_fd, k, 16)
+            except OSError:
+                continue
             cg = struct.unpack("<Q", k)[0]
-            n, ino = struct.unpack("<QQ", v)
-            new = n - self.seen.get(cg, 0)
-            if new > 0:
-                self.seen[cg] = n
-                out.append({"cgroup": cg, "unit": self.protected.get(cg), "n": new, "ino": ino})
+            n, ino = struct.unpack("<QQ", v[:16])
+            if n > 0:
+                out.append({"cgroup": cg, "unit": self.protected.get(cg), "n": n, "ino": ino})
         return out
 
+    def beat(self) -> None:
+        """El latido del gate, en el reloj de bpf_ktime_get_ns (CLOCK_MONOTONIC del espacio de tiempo inicial: dentro de
+        un espacio de nombres de tiempo se le quita su desplazamiento, G5). Lo llama el gate cada segundo; lanza si no
+        se pudo escribir (el gate lo dice y lo reintenta)."""
+        if self.hb_fd >= 0:
+            now = time.monotonic_ns() - self.mono_offset_ns
+            map_update(self.hb_fd, struct.pack("<I", 0), struct.pack("<Q", now))
+
+    def gate_ids(self) -> dict:
+        """Los ids de los mapas del gate, para «ids» del conjunto ANTES de fijar (G3). Todos, aunque no tengan ruta: se
+        pueden pedir por id, y el programa del conjunto (que sigue con el gate muerto, a diferencia de modguard) solo
+        guarda lo que está en «ids» (V1). Lo negado con IDS_ANY_FD; la política, las zonas y el latido, para escribir
+        solo el registrado (para leer no sirve de nada: BPF_F_RDONLY_PROG)."""
+        return {"g_denied": map_info(self.denied_fd)["id"], "g_protect": map_info(self.protect_fd)["id"],
+                "g_zones": map_info(self.zones_fd)["id"], "g_hb": map_info(self.hb_fd)["id"]}
+
+    def pin_into(self, path: str) -> None:
+        """0.1.2 (gatepin): fija el enlace (y lo negado) dentro del conjunto protegido de la autoprotección. Lo que
+        protege ese conjunto lo protege a él: nadie más que el gate o el guardián registrados lo quita, lo mueve ni
+        desmonta bpffs; lo negado, solo para leer (sus ids van antes a «ids»: gate_ids). Muerto el gate, el núcleo sigue
+        negando mientras el gate vuelve; el gate siguiente lee lo negado y lo sustituye por lo suyo."""
+        obj_pin(self.link_fd, os.path.join(path, "g_link"))
+        self.pinned = path
+
+    def unpin(self) -> None:
+        """Quita lo fijado (el gate deja de decidir en el núcleo: modo observar, otro backend, permisos por ruta)."""
+        if self.pinned:
+            path, self.pinned = self.pinned, None
+            drop_gate_pins(path)
+
     def close(self) -> None:
-        """Suelta el enlace: el núcleo deja de preguntar al programa (todo abierto)."""
-        for name in ("link_fd", "prog_fd", "protect_fd", "denied_fd", "zones_fd"):
+        """Suelta los descriptores. Sin fijar, el enlace se suelta y el núcleo deja de preguntar al programa; fijado en
+        el conjunto, sigue decidiendo mientras dure el latido o hasta que se quite el conjunto."""
+        for name in ("link_fd", "prog_fd", "protect_fd", "denied_fd", "zones_fd", "hb_fd"):
             fd = getattr(self, name, -1)
             if fd >= 0:
                 try:
@@ -862,9 +940,27 @@ def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fil
 # nadie lee los secretos hasta reiniciar el servidor (falla cerrado). Cada intento negado cuenta en `tries`, también con
 # el gate parado: el siguiente lo lee y avisa.
 SEC_HOOKS = {"open": "bpf_lsm_file_open", "unlink": "bpf_lsm_inode_unlink", "rename": "bpf_lsm_inode_rename",
-             "umount": "bpf_lsm_sb_umount", "map": "bpf_lsm_bpf_map"}
+             "umount": "bpf_lsm_sb_umount", "map": "bpf_lsm_bpf_map", "kill": "bpf_lsm_task_kill",
+             "ptrace": "bpf_lsm_ptrace_access_check", "ioctl": "bpf_lsm_file_ioctl", "lock": "bpf_lsm_file_lock"}
 SEC_MAPS = ("who", "files", "pins", "ids", "occupied", "tries")
-SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map")
+SEC_LINKS = ("l_open", "l_unlink", "l_rename", "l_umount", "l_map", "l_kill", "l_ptrace", "l_ioctl", "l_lock")
+# revisión gatepin (rev-gatepin7): un descriptor de un fichero de `files` que alguien no registrado llegue a tener (el
+# reto del relevo pasa uno sin acceso por SCM_RIGHTS) no sirve para ioctl (FS_IOC_SETFLAGS: inmutable) ni para flock,
+# bloqueos o arrendamientos (F_SETLEASE): file_ioctl y file_lock con la misma regla que file_open
+SEC_FD_GUARD = ("l_ioctl", "l_lock")
+# rev-gatepin8 (G1): el esquema del conjunto, en el valor de la clave 0 de `occupied` (los programas solo miran que esté).
+# Los programas de un conjunto son los del gate que lo creó: 1 = sin generación en las claves de `files` (hasta 85c5ba40,
+# y los de release); 2 = con generación (buscan con ella y sin ella); 3 = el de rename mira también el destino
+# (sec_rename_program). Un gate que adopta uno de esquema menor pone sus programas encima (upgrade_programs)
+SET_SCHEMA = 3
+GEN_SCHEMA = 2             # desde aquí los programas buscan la generación en «files»
+# 0.1.2 (gatepin): el relevo del gate en una actualización (gaterelay) se registra con su propio rol: pide los mapas del
+# conjunto como el guardián, y nadie de fuera (ni pid 1) lo mata, lo para ni lo traza (sec_kill/sec_ptrace)
+ROLE_RELAY = 5
+SEC_OPTIONAL_HOOKS = ("kill", "ptrace", "ioctl", "lock")   # si un núcleo no los acepta, el conjunto se crea igual (sin la
+#                                                     guarda del relevo; sin la de ioctl y bloqueos, el relevo no da el
+#                                                     reto y no atiende cuentas)
+RELAY_OK_SIGNALS = (0, 17, 18, 23, 28, 15, 2)   # las inofensivas, y SIGTERM y SIGINT (decide él: StopPolicy)
 PIN_MARK = 250             # 250 = quitar, mover o desmontar lo fijado de los secretos (252 es el TPM, L3)
 MAPW_MARK = 249            # 249 = pedir un descriptor para escribir en sus mapas (251 es tpm-auth.key, L3)
 NSEC_PER_TICK = 10_000_000  # /proc da el comienzo en ticks de USER_HZ = 100
@@ -880,9 +976,10 @@ def sec_offsets(btf: BTF) -> dict | None:
                 "start": btf.member("task_struct", "start_boottime") or btf.member("task_struct", "real_start_time"),
                 "f_inode": btf.member("file", "f_inode"), "i_ino": btf.member("inode", "i_ino"),
                 "i_sb": btf.member("inode", "i_sb"), "s_dev": btf.member("super_block", "s_dev"),
+                "i_generation": btf.member("inode", "i_generation"),
                 "d_inode": btf.member("dentry", "d_inode"), "mnt_sb": btf.member("vfsmount", "mnt_sb"),
-                "map_id": btf.member("bpf_map", "id")})
-    return out if all(v is not None for v in out.values()) else None
+                "map_id": btf.member("bpf_map", "id"), "tgid": btf.member("task_struct", "tgid")})
+    return out if all(v is not None for k, v in out.items() if k not in SEC_OPTIONAL_HOOKS) else None
 
 
 def _sec_who(off: dict, who_fd: int, roles: tuple, yes: str) -> list:
@@ -952,8 +1049,8 @@ def _sec_tail(tries_fd: int) -> list:
 
 
 def sec_open_program(off: dict, m: dict) -> bytes:
-    """file_open: un fichero de `files` solo lo abre el gate registrado (ni root, ni pid 1, ni el guardián, ni con la
-    ventana: nadie más los necesita)."""
+    """file_open: un fichero de `files` solo lo abre el gate registrado, o el relevo de una actualización (ni root, ni
+    pid 1, ni el guardián, ni con la ventana: nadie más los necesita)."""
     return assemble([
         mov_reg(6, 1),
         ldx_dw(1, 6, 0),                       # file
@@ -963,12 +1060,20 @@ def sec_open_program(off: dict, m: dict) -> bytes:
         ldx_dw(3, 2, off["i_sb"]),
         ldx_w(9, 3, off["s_dev"]),
         stx_w(10, 9, -32),
-        st_w(10, -28, 0),
+        ldx_w(4, 2, off["i_generation"]),      # lab de gatepin: la generación (un inodo reutilizado no es el mismo)
+        stx_w(10, 4, -28),
+        ld_map_fd(1, m["files"]),
+        mov_reg(2, 10), add_imm(2, -40),
+        call(HELPER_MAP_LOOKUP),
+        ("jne_imm", 0, 0, "listed"),
+        st_w(10, -28, 0),                      # lo que se apuntó sin generación (cgroupfs)
         ld_map_fd(1, m["files"]),
         mov_reg(2, 10), add_imm(2, -40),
         call(HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "allow"),
-        *_sec_who(off, m["who"], (ROLE_GATE,), "allow"),
+        "listed",
+        # gatepin (revisión M5): el relevo de una actualización atiende las cuentas con esos secretos mientras no hay gate
+        *_sec_who(off, m["who"], (ROLE_GATE, ROLE_RELAY), "allow"),
         mov_imm(7, SECRET_MARK),
         *_sec_tail(m["tries"]),
     ])
@@ -1271,12 +1376,10 @@ def sec_umount_program(off: dict, m: dict) -> bytes:
 def sec_map_program(off: dict, m: dict) -> bytes:
     """bpf_map: un descriptor para escribir en un mapa del conjunto (su id en `ids`) solo el gate o el guardián
     registrados. Vacante, nadie (verificación de c0dbcc0, baja: un conjunto vacante solo se descarta). Para leer,
-    cualquiera."""
+    cualquiera, salvo lo marcado IDS_ANY_FD (lo negado del gate, que su programa escribe: un descriptor de lectura
+    bastaría para escribirlo desde otro programa): ese, solo el registrado, también vacante (nadie)."""
     return assemble([
         mov_reg(6, 1),
-        ldx_dw(2, 6, 8),                       # fmode
-        and_imm(2, FMODE_WRITE_BIT),
-        ("jeq_imm", 2, 0, "allow"),
         ldx_dw(1, 6, 0),                       # bpf_map
         ldx_w(8, 1, off["map_id"]),
         stx_w(10, 8, -32),
@@ -1284,8 +1387,66 @@ def sec_map_program(off: dict, m: dict) -> bytes:
         mov_reg(2, 10), add_imm(2, -32),
         call(HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "allow"),
-        *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD), "allow"),
+        ldx_w(9, 0, 0),                        # el valor (r9: sobrevive a las llamadas)
+        ldx_dw(2, 6, 8),                       # fmode
+        and_imm(2, FMODE_WRITE_BIT),
+        ("jeq_imm", 9, IDS_ANY_FD, "strict"),
+        ("jeq_imm", 2, 0, "allow"),            # para leer: cualquiera
+        ("ja", "who"),
+        "strict",                              # lo negado del gate: para leer o escribir, solo el registrado
+        "who",
+        *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), "allow"),
         mov_imm(7, MAPW_MARK),
+        *_sec_tail(m["tries"]),
+    ])
+
+
+def _sec_target_relay(off: dict, who_fd: int, task_reg: int, no: str) -> list:
+    """¿El proceso `task_reg` (un task_struct del contexto) es el relevo registrado? Si no, salta a `no`. Deja su tgid
+    en r8."""
+    return [
+        ldx_w(8, task_reg, off["tgid"]),
+        stx_w(10, 8, -16),
+        st_w(10, -12, ROLE_RELAY),
+        ldx_dw(2, task_reg, off["group_leader"]),
+        ldx_dw(3, 2, off["start"]),
+        div_imm(3, NSEC_PER_TICK),
+        stx_dw(10, 3, -8),
+        ld_map_fd(1, who_fd), mov_reg(2, 10), add_imm(2, -16),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, no),
+        call(HELPER_PID_TGID), rsh_imm(0, 32),
+        ("jeq_reg", 0, 8, no),                 # él mismo
+    ]
+
+
+def sec_kill_program(off: dict, m: dict) -> bytes:
+    """task_kill: al relevo registrado solo le llegan de fuera las señales inofensivas, SIGTERM y SIGINT (las decide
+    él, como el guardián); SIGKILL, SIGSTOP y las demás, solo de un proceso registrado en el conjunto (tampoco pid 1:
+    `systemctl kill -s KILL` no lo saca; una parada de verdad le llega como SIGTERM)."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_w(7, 6, 16),                       # la señal (tercer argumento)
+        *[("jeq_imm", 7, sig, "allow") for sig in RELAY_OK_SIGNALS],
+        ldx_dw(1, 6, 0),                       # el destino
+        *_sec_target_relay(off, m["who"], 1, "allow"),
+        *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), "allow"),
+        *_sec_tail(m["tries"]),
+    ])
+
+
+def sec_ptrace_program(off: dict, m: dict) -> bytes:
+    """ptrace_access_check: adjuntarse al relevo (ptrace, /proc/<pid>/mem, process_vm_writev) solo desde un proceso
+    registrado en el conjunto; leer (ps, /proc/<pid>/exe) no se toca."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(2, 6, 8),                       # mode
+        and_imm(2, PTRACE_MODE_ATTACH),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(1, 6, 0),                       # el destino
+        *_sec_target_relay(off, m["who"], 1, "allow"),
+        *_sec_who(off, m["who"], (ROLE_GATE, ROLE_GUARD, ROLE_RELAY), "allow"),
+        mov_imm(7, PTRACE_MARK),
         *_sec_tail(m["tries"]),
     ])
 
@@ -1294,9 +1455,19 @@ SEC_PROGRAMS = (("open", "l_open", sec_open_program, b"arx_sec_open"),
                 ("unlink", "l_unlink", sec_pin_program, b"arx_sec_unlink"),
                 ("rename", "l_rename", sec_rename_program, b"arx_sec_rename2"),
                 ("umount", "l_umount", sec_umount_program, b"arx_sec_umount"),
-                ("map", "l_map", sec_map_program, b"arx_sec_map"))
-# programas de versiones anteriores de Arx (sus constructores): un conjunto que los lleve recibe los de esta (mend)
-SEC_OLD_BUILDS = {"l_rename": (sec_pin_program,)}
+                ("map", "l_map", sec_map_program, b"arx_sec_map"),
+                ("kill", "l_kill", sec_kill_program, b"arx_sec_kill"),
+                ("ptrace", "l_ptrace", sec_ptrace_program, b"arx_sec_ptrace"),
+                # file_ioctl(file, cmd, arg) y file_lock(file, cmd): el primer argumento es el mismo que el de file_open
+                ("ioctl", "l_ioctl", sec_open_program, b"arx_sec_ioctl"),
+                ("lock", "l_lock", sec_open_program, b"arx_sec_lock"))
+def old_builds(link: str) -> tuple:
+    """Los constructores de los programas de versiones anteriores de Arx para ese enlace (bpflsm_hist): un conjunto que
+    los lleve se reconoce como de Arx y recibe los de esta versión (mend)."""
+    from arx.modules import bpflsm_hist
+    return tuple(bpflsm_hist.OLD_BUILDS.get(link, ()))
+
+
 MEND_SUFFIX = "-new"        # el nombre temporal al reponer un enlace fijado (bpffs niega los nombres con punto)
 BPF_LINK_TYPE_TRACING = 2
 
@@ -1580,8 +1751,152 @@ def who_key(tgid: int, role: int, ticks: int) -> bytes:
     return struct.pack("<IIQ", int(tgid), int(role), int(ticks))
 
 
-def file_key(kdev: int, ino: int) -> bytes:
-    return struct.pack("<QII", int(ino), int(kdev) & 0xFFFFFFFF, 0)
+def file_key(kdev: int, ino: int, gen: int = 0) -> bytes:
+    """Clave de `files`: inodo, dispositivo y generación del inodo (lab de gatepin: un inodo que se libera y se
+    reutiliza para otro fichero tiene otra generación; 0 = sin generación, para lo que no la da, como cgroupfs)."""
+    return struct.pack("<QII", int(ino), int(kdev) & 0xFFFFFFFF, int(gen) & 0xFFFFFFFF)
+
+
+def file_listed(fd: int, kdev: int, ino: int) -> bool:
+    """¿Está ese fichero (dispositivo e inodo, con cualquier generación) en el mapa `files` de un conjunto?"""
+    head = struct.pack("<QI", int(ino), int(kdev) & 0xFFFFFFFF)
+    return any(k[:12] == head for k in map_items(fd, 16, 4, MAX_SEC_FILES))
+
+
+FS_IOC_GETVERSION = 0x80087601    # _IOR('v', 1, long): inode->i_generation en ext4, xfs, btrfs y f2fs
+
+
+def file_generation(fd: int) -> int:
+    """La generación del inodo de un descriptor abierto (FS_IOC_GETVERSION); 0 si el sistema de ficheros no la da."""
+    import fcntl
+    try:
+        got = fcntl.ioctl(fd, FS_IOC_GETVERSION, b"\0" * 8)
+    except OSError:
+        return 0
+    return struct.unpack_from("<I", got)[0]
+
+
+def timens_monotonic_offset_ns(path: str = "/proc/self/timens_offsets") -> int:
+    """El desplazamiento de CLOCK_MONOTONIC de este espacio de nombres de tiempo (0 en el inicial o sin timens)."""
+    try:
+        with open(path, encoding="ascii", errors="replace", newline="\n") as f:
+            for line in f:
+                p = line.split()
+                if len(p) == 3 and p[0] in ("monotonic", "1"):
+                    return int(p[1]) * 1_000_000_000 + int(p[2])
+    except (OSError, ValueError):
+        pass
+    return 0
+
+
+BPF_MAP_LOOKUP_AND_DELETE_ELEM, BPF_PROG_GET_FD_BY_ID, BPF_MAP_GET_FD_BY_ID = 21, 13, 14
+_TAKE_OK = [True]
+
+
+def map_take(fd: int, key: bytes, value_size: int) -> bytes:
+    """Lee y borra una entrada en una sola llamada (BPF_MAP_LOOKUP_AND_DELETE_ELEM, mapas hash desde 5.14); en núcleos
+    sin ella, leer y borrar (lo que llegue entre las dos se pierde, nunca se cuenta dos veces)."""
+    if _TAKE_OK[0]:
+        try:
+            got = _elem(BPF_MAP_LOOKUP_AND_DELETE_ELEM, fd, key, b"\0" * max(value_size, 8))
+            return got[:value_size]
+        except BpfError as e:
+            if e.errno not in (22, 95, 524):     # EINVAL, EOPNOTSUPP, ENOTSUPP: el núcleo no la tiene
+                raise
+            _TAKE_OK[0] = False
+    got = _elem(BPF_MAP_LOOKUP_ELEM, fd, key, b"\0" * max(value_size, 8))
+    _elem(BPF_MAP_DELETE_ELEM, fd, key)
+    return got[:value_size]
+
+
+def gate_map_fd(path: str, name: bytes, flags: int = BPF_F_RDONLY) -> int | None:
+    """Desde el enlace fijado del gate: su programa y, de sus mapas, el que se llama `name` (para leer, o con flags=0
+    para leer y escribir). Solo lo consigue el registrado en el conjunto (el programa del conjunto mira «ids»). None si
+    no hay enlace o no se pudo."""
+    try:
+        lfd = obj_get(os.path.join(path, "g_link"))            # un enlace solo se abre O_RDWR (no da más poder)
+    except OSError:
+        return None
+    try:
+        prog_id = struct.unpack_from("<I", obj_info(lfd, 64), 8)[0]
+    finally:
+        os.close(lfd)
+    try:
+        pfd = _sys(BPF_PROG_GET_FD_BY_ID, _attr([(0, "I", prog_id)]))
+    except OSError:
+        return None
+    try:
+        ids = (ctypes.c_uint32 * 16)()
+        info = ctypes.create_string_buffer(232)
+        struct.pack_into("<I", info, 52, 16)                     # nr_map_ids
+        struct.pack_into("<Q", info, 56, ctypes.addressof(ids))  # map_ids
+        _sys(BPF_OBJ_GET_INFO_BY_FD, _attr([(0, "I", pfd), (4, "I", 232), (8, "Q", ctypes.addressof(info))]))
+        n = struct.unpack_from("<I", info.raw, 52)[0]
+    finally:
+        os.close(pfd)
+    for mid in list(ids)[:min(n, 16)]:
+        try:
+            mfd = _sys(BPF_MAP_GET_FD_BY_ID, _attr([(0, "I", mid), (8, "I", flags)]))
+        except OSError:
+            continue
+        try:
+            if map_info(mfd)["name"] == name.decode():
+                return mfd
+        except OSError:
+            pass
+        os.close(mfd)
+    return None
+
+
+def _gate_denied_fd(path: str) -> int | None:
+    """Lo negado del gate fijado, para leer (gate_map_fd)."""
+    return gate_map_fd(path, b"arx_denied")
+
+
+# gatepin, relevo en una actualización: un latido «en el futuro» hace que el programa fijado deje de negar ya (resta
+# sin signo: ahora − latido da la vuelta y pasa de GATE_GRACE_NS). Lo escribe quien suelta el conjunto sin dejar a
+# nadie que apunte lo negado (el guardián si no pudo dejar el relevo, el relevo al irse sin pasarlo)
+BEAT_RELEASED = 1 << 63
+
+
+def take_denials(fd: int) -> list[dict]:
+    """Lo negado con el backend fijado, consumido (cada entrada se lee y se borra en una llamada): [{cgroup, n, ino}].
+    Pide un descriptor para escribir (el relevo, registrado)."""
+    out = []
+    for k in list(map_items(fd, 8, 16)):
+        try:
+            v = map_take(fd, k, 16)
+        except OSError:
+            continue
+        n, ino = struct.unpack("<QQ", v[:16])
+        if n > 0:
+            out.append({"cgroup": struct.unpack("<Q", k)[0], "n": int(n), "ino": int(ino)})
+    return out
+
+
+def stale_denials(path: str) -> tuple[list[dict], int | None]:
+    """Lo que negó el núcleo con el backend que fijó otro gate y nadie contó (el gate vivo consume cada entrada al
+    leerla): ([{cgroup, n, ino}], id del mapa). Se llega desde el enlace fijado; ([], None) si no hay o no se pudo."""
+    fd = _gate_denied_fd(path)
+    if fd is None:
+        return [], None
+    try:
+        mid = map_info(fd)["id"]
+        out = [{"cgroup": struct.unpack("<Q", k)[0], "n": struct.unpack("<QQ", v)[0],
+                "ino": struct.unpack("<QQ", v)[1]} for k, v in map_items(fd, 8, 16).items()]
+        return [d for d in out if d["n"] > 0], mid
+    finally:
+        os.close(fd)
+
+
+def drop_gate_pins(path: str, names=GATE_PINS) -> None:
+    """0.1.2 (gatepin): quita del conjunto lo fijado del gate (lo de un gate anterior, o el propio al dejar el núcleo).
+    Solo lo deja el núcleo al gate registrado o con el conjunto vacante."""
+    for n in names:
+        try:
+            os.unlink(os.path.join(path, n))
+        except FileNotFoundError:
+            pass
 
 
 def discard_set(path: str) -> None:
@@ -1590,9 +1905,6 @@ def discard_set(path: str) -> None:
     for n in os.listdir(path):
         os.unlink(os.path.join(path, n))
     os.rmdir(path)
-
-
-BPF_PROG_GET_FD_BY_ID = 13
 
 
 def link_program(lfd: int) -> tuple[int, bytes, bytes]:
@@ -1643,13 +1955,21 @@ def prog_map_ids(pfd: int, limit: int = 16) -> list[int]:
     return [int(x) for x in list(ids)[:n]]
 
 
-def link_hook_ok(linfo: bytes, pinfo: bytes, btf_id: int) -> bool:
-    """¿Ese enlace de LSM y su programa están en el gancho `btf_id`? (bpf_link_info.tracing: attach_type, target_btf_id;
-    bpf_prog_info.attach_btf_id. Un núcleo que no los da deja 0: entonces no cuentan.)"""
+def prog_attach_btf_id(pinfo: bytes) -> int:
+    """bpf_prog_info.attach_btf_id (0 si este núcleo no lo da)."""
+    return struct.unpack_from("<I", pinfo, 224)[0] if len(pinfo) >= 228 else 0
+
+
+def link_hook_ok(linfo: bytes, pinfo: bytes, btf_id: int, ref_prog_btf: int | None = None) -> bool:
+    """¿Ese enlace de LSM y su programa están en el gancho `btf_id`? El enlace, de tipo BPF_LSM_MAC y con
+    target_btf_id igual al gancho (bpf_link_info.tracing); el programa, con attach_btf_id igual al gancho
+    (bpf_prog_info). `ref_prog_btf`: el attach_btf_id del programa de Arx de referencia para ese gancho: si es 0, este
+    núcleo no da ese campo y el del fijado también tiene que ser 0. Sin gancho resuelto, no."""
     attach_type, target = struct.unpack_from("<I", linfo, 16)[0], struct.unpack_from("<I", linfo, 24)[0]
-    pbtf = struct.unpack_from("<I", pinfo, 224)[0] if len(pinfo) >= 228 else 0
-    return (not attach_type or attach_type == BPF_LSM_MAC) and (not target or target == btf_id) and \
-        (not pbtf or pbtf == btf_id)
+    if not btf_id or attach_type != BPF_LSM_MAC or target != btf_id:
+        return False
+    pbtf = prog_attach_btf_id(pinfo)
+    return pbtf == (0 if ref_prog_btf == 0 else btf_id)
 
 
 def set_dir_fd(path: str) -> int | None:
@@ -1694,10 +2014,17 @@ class SecretGuard:
             ids = {name: map_info(fd)["id"] for name, fd in fds.items()}
             for mid in ids.values():
                 map_update(fds["ids"], struct.pack("<I", mid), struct.pack("<I", 1))
-            map_update(fds["occupied"], struct.pack("<I", 0), struct.pack("<I", 1))
+            map_update(fds["occupied"], struct.pack("<I", 0), struct.pack("<I", SET_SCHEMA))
             map_update(fds["who"], who_key(me[0], ROLE_GATE, me[1]), struct.pack("<I", 1))
             for hook, link, build, kname in SEC_PROGRAMS:
-                pfd, _log = prog_load(build(off, fds), off[hook], kname)
+                if off.get(hook) is None and hook in SEC_OPTIONAL_HOOKS:
+                    continue
+                try:
+                    pfd, _log = prog_load(build(off, fds), off[hook], kname)
+                except BpfError:
+                    if hook in SEC_OPTIONAL_HOOKS:
+                        continue          # sin la guarda del relevo, el conjunto sigue guardando sus secretos
+                    raise
                 fds["p_" + hook] = pfd
                 fds[link] = attach(pfd)
             if pin:
@@ -1708,7 +2035,8 @@ class SecretGuard:
                 map_update(fds["pins"], file_key(kdev, st.st_ino), struct.pack("<I", 1))
                 map_update(fds["pins"], file_key(kdev, 0), struct.pack("<I", 1))      # el bpffs entero: no se desmonta
                 for name in SEC_MAPS + SEC_OPTIONAL + SEC_LINKS:
-                    obj_pin(fds[name], os.path.join(path, name))
+                    if name in fds:
+                        obj_pin(fds[name], os.path.join(path, name))
         except BaseException:
             for fd in fds.values():
                 try:
@@ -1723,6 +2051,7 @@ class SecretGuard:
             raise
         g = cls(path, fds, ids, True)
         g.who = {(me[0], ROLE_GATE, me[1])}
+        g.schema = SET_SCHEMA
         g.dir_fd = set_dir_fd(path) if path else None
         return g
 
@@ -1754,8 +2083,13 @@ class SecretGuard:
             raise
         g = cls(path, fds, {k: int(v) for k, v in ids.items()}, False)
         g.who = {struct.unpack("<IIQ", k) for k in map_items(fds["who"], 16, 4, MAX_WHO)}
-        g.files = {(struct.unpack("<QII", k)[1], struct.unpack("<QII", k)[0])
+        g.files = {(struct.unpack("<QII", k)[1], struct.unpack("<QII", k)[0], struct.unpack("<QII", k)[2])
                    for k in map_items(fds["files"], 16, 4, MAX_SEC_FILES)}
+        try:
+            val = _elem(BPF_MAP_LOOKUP_ELEM, fds["occupied"], struct.pack("<I", 0), b"\0" * 4)
+        except OSError:
+            val = None
+        g.schema = struct.unpack("<I", val)[0] if val else 1
         try:
             with open(btf_path, "rb") as f:
                 off = sec_offsets(BTF(f.read()))
@@ -1765,22 +2099,37 @@ class SecretGuard:
         g.unheld = g.hold_links(off)
         return g
 
+    def upgrade_programs(self, btf_path: str = BTF_PATH) -> bool:
+        """rev-gatepin8 (G1): el gate registrado que adopta un conjunto de esquema menor pone los programas de ahora en
+        todos sus enlaces fijados, con los mismos mapas (mend: primero se enganchan todos, mientras conviven niegan los
+        dos; después cada enlace se sustituye y el viejo se suelta), y entonces sube el esquema. Las claves de «files»
+        con generación las escribe después el repaso del gate (Keeper._sync_generation), ya con el esquema nuevo. True
+        si quedó; si algo falla, lanza y el esquema no cambia."""
+        if not self.path or getattr(self, "schema", 1) >= SET_SCHEMA:
+            return True
+        self.mend([link for _hook, link, _build, _kname in SEC_PROGRAMS], btf_path)
+        map_update(self.fds["occupied"], struct.pack("<I", 0), struct.pack("<I", SET_SCHEMA))
+        self.schema = SET_SCHEMA
+        return True
+
     def expected_tags(self, off: dict) -> dict:
-        """{enlace: {tag: («ok» u «old», ids de sus mapas en orden)}}: los programas de Arx de esta versión para cada
-        gancho (y los de versiones anteriores, SEC_OLD_BUILDS), cargados con los mapas de este conjunto para leer su tag
-        y qué mapas usan, en el orden en que los nombran (el del núcleo: la primera aparición). No se enganchan."""
+        """{enlace: {tag: («ok» u «old», ids de sus mapas en orden, attach_btf_id)}}: los programas de Arx de esta
+        versión para cada gancho (y los de versiones anteriores, old_builds), cargados con los mapas de este conjunto
+        para leer su tag, qué mapas usan, en el orden en que los nombran (el del núcleo: la primera aparición), y el
+        gancho que dice el núcleo (0 si no lo da). No se enganchan. Los de versiones anteriores, de bpflsm_hist."""
         out: dict[str, dict[bytes, str]] = {}
         for hook, link, build, kname in SEC_PROGRAMS:
             if off.get(hook) is None:
                 continue
-            for bld, kind in [(build, "ok")] + [(b, "old") for b in SEC_OLD_BUILDS.get(link, ())]:
+            for bld, kind in [(build, "ok")] + [(b, "old") for b in old_builds(link)]:
                 try:
                     pfd, _log = prog_load(bld(off, self.fds), off[hook], kname)
                 except BpfError:
                     continue
                 try:
-                    out.setdefault(link, {})[prog_tag(obj_info(pfd, PROG_INFO_SIZE))] = \
-                        (kind, tuple(prog_map_ids(pfd)))
+                    pinfo = obj_info(pfd, PROG_INFO_SIZE)
+                    out.setdefault(link, {})[prog_tag(pinfo)] = \
+                        (kind, tuple(prog_map_ids(pfd)), prog_attach_btf_id(pinfo))
                 except OSError:
                     pass
                 finally:
@@ -1793,24 +2142,29 @@ class SecretGuard:
         los mapas que usa, exactamente los que usa el de Arx con los mapas de este conjunto y en el mismo orden (dos
         mapas de la misma forma, uno en el sitio del otro, no valen). {enlace: por qué no} de los que no: «missing» (no está),
         «foreign» (lo fijado no es eso) u «old» (de una versión anterior: se sujeta igual y recibe el de esta, mend).
-        Sin `off` (sin BTF) no se puede comprobar: no se sujeta nada."""
+        Sin `off` (sin BTF) no se puede comprobar: no se sujeta nada. Un gancho opcional que este núcleo no admite no
+        cuenta (el conjunto va sin él, como al crearlo). En un conjunto de esquema anterior, un opcional que falte es de
+        la versión que lo creó («old»; upgrade_programs los pone todos); un programa que no es de esta versión ni de una
+        anterior (bpflsm_hist), ajeno."""
         out: dict[str, str] = {}
         if not self.path or off is None:
             return out
         tags = self.expected_tags(off)
+        old_schema = getattr(self, "schema", SET_SCHEMA) < SET_SCHEMA
         for hook, link, _build, _kname in SEC_PROGRAMS:
-            if link in self.fds:
+            if link in self.fds or (hook in SEC_OPTIONAL_HOOKS and link not in tags):
                 continue
             try:
                 lfd = obj_get(os.path.join(self.path, link))
             except OSError:
-                out[link] = "missing"
+                out[link] = "old" if old_schema and hook in SEC_OPTIONAL_HOOKS else "missing"
                 continue
             pfd = kind = None
             try:
                 pfd, linfo, pinfo = link_program(lfd)
                 want = tags.get(link, {}).get(prog_tag(pinfo))
-                if want is not None and link_hook_ok(linfo, pinfo, off.get(hook) or 0) and \
+                ref = (want or next(iter(tags.get(link, {}).values()), None) or (None, None, None))[2]
+                if want is not None and link_hook_ok(linfo, pinfo, off.get(hook) or 0, ref) and \
                         tuple(prog_map_ids(pfd)) == want[1]:
                     kind = want[0]
             except OSError:
@@ -1841,9 +2195,19 @@ class SecretGuard:
         if off is None:
             raise BpfError(0, tr("this kernel's BTF lacks what self-protection needs"))
         new: dict[str, tuple[int, int]] = {}
+        skipped = []
         try:
             for hook, link, build, kname in want:
-                pfd, _log = prog_load(build(off, self.fds), off[hook], kname)
+                if off.get(hook) is None and hook in SEC_OPTIONAL_HOOKS:
+                    skipped.append(link)      # este núcleo no lo tiene: el conjunto sigue sin él, como al crearlo
+                    continue
+                try:
+                    pfd, _log = prog_load(build(off, self.fds), off[hook], kname)
+                except BpfError:
+                    if hook in SEC_OPTIONAL_HOOKS:
+                        skipped.append(link)
+                        continue
+                    raise
                 try:
                     new[link] = (pfd, attach(pfd))
                 except BaseException:
@@ -1874,7 +2238,39 @@ class SecretGuard:
                     except OSError:
                         pass
                 self.fds[key] = fd
+        for link in list(new) + skipped:
             getattr(self, "unheld", {}).pop(link, None)
+
+    def guard_ids(self, ids: dict) -> None:
+        """0.1.2 (gatepin): mapas de fuera del conjunto fijados en él (los del gate): solo el registrado los pide para
+        escribir (sec_map_program mira «ids»). Si uno no entra, se deshace lo que entró y lanza."""
+        done = []
+        try:
+            for name, mid in ids.items():
+                value = IDS_ANY_FD if name == "g_denied" else 1
+                map_update(self.fds["ids"], struct.pack("<I", int(mid)), struct.pack("<I", value))
+                done.append(name)
+                self.ids[name] = int(mid)
+        except BaseException:
+            for name in done:
+                map_delete(self.fds["ids"], struct.pack("<I", int(ids[name])))
+                self.ids.pop(name, None)
+            raise
+
+    def prune_ids(self, keep=()) -> int:
+        """Revisión de gatepin (G2): fuera de «ids» todo lo que no es del conjunto ni está en `keep` (lo del backend
+        de ahora): los de backends anteriores, de este gate o de otro, no se acumulan hasta llenarlo. Cuántos quitó."""
+        own = {int(v) for k, v in self.ids.items() if k in SEC_MAPS}
+        want = own | {int(x) for x in keep}
+        gone = 0
+        for k in list(map_items(self.fds["ids"], 4, 4, MAX_IDS)):
+            mid = struct.unpack("<I", k)[0]
+            if mid not in want:
+                map_delete(self.fds["ids"], k)
+                gone += 1
+        for name in [n for n, v in self.ids.items() if n not in SEC_MAPS and int(v) not in want]:
+            self.ids.pop(name, None)
+        return gone
 
     def set_who(self, entries) -> None:
         """Exactamente esos registrados: {(tgid, rol, comienzo en ticks)}."""
@@ -1886,16 +2282,21 @@ class SecretGuard:
         self.who = want
 
     def set_files(self, files) -> None:
-        """Exactamente esos ficheros: {(dispositivo del núcleo, inodo)}."""
-        want = {(int(d), int(i)) for d, i in list(files)[:MAX_SEC_FILES] if i}
-        for d, i in self.files - want:
-            map_delete(self.fds["files"], file_key(d, i))
-        for d, i in want - self.files:
-            map_update(self.fds["files"], file_key(d, i), struct.pack("<I", 1))
+        """Exactamente esos ficheros: {(dispositivo del núcleo, inodo[, generación])} (sin generación, 0)."""
+        gen = getattr(self, "schema", SET_SCHEMA) >= GEN_SCHEMA   # G1: los programas viejos solo buscan sin generación
+        want = {(int(f[0]), int(f[1]), int(f[2]) if gen and len(f) > 2 else 0) for f in list(files)[:MAX_SEC_FILES]
+                if f[1]}
+        for d, i, g in want - self.files:          # G2: primero lo nuevo, después se quita lo viejo
+            map_update(self.fds["files"], file_key(d, i, g), struct.pack("<I", 1))
+        for d, i, g in self.files - want:
+            map_delete(self.fds["files"], file_key(d, i, g))
         self.files = want
 
-    def add_file(self, kdev: int, ino: int) -> None:
-        self.set_files(self.files | {(int(kdev), int(ino))})
+    def add_file(self, kdev: int, ino: int, gen: int = 0) -> None:
+        self.set_files(self.files | {(int(kdev), int(ino), int(gen))})
+
+    def lists(self, kdev: int, ino: int) -> bool:
+        return any((d, i) == (int(kdev), int(ino)) for d, i, _g in self.files)
 
     def episode_put(self, kind: int, eid: int, since: float = 0.0, sha: str | None = None) -> bool:
         """tmpleak5: anota un episodio (abierto, o de otro conjunto ya visto). False sin el mapa (un conjunto de antes)."""
@@ -1922,9 +2323,16 @@ class SecretGuard:
         return out
 
     def vacate(self, me: tuple[int, int, int]) -> bool:
-        """Se va `me` por una salida aceptada: fuera su registro y, si no queda nadie, vacante. ¿Quedó vacante?"""
+        """Se va `me` por una salida aceptada: fuera su registro y, si no queda nadie, vacante. ¿Quedó vacante?
+        Lo que queda se mira en el mapa, no en lo que este proceso recuerda: el guardián que se va a la vez (gate y
+        guardián parados juntos con la ventana de una cuenta) ya quitó el suyo, y con lo recordado el conjunto
+        quedaba ocupado sin nadie (lab de gatepin: el gate siguiente esperaba para siempre)."""
         self.set_who(self.who - {me})
-        if self.who:
+        try:
+            left = map_items(self.fds["who"], 16, 4, MAX_WHO)
+        except OSError:
+            left = self.who
+        if left:
             return False
         map_delete(self.fds["occupied"], struct.pack("<I", 0))
         return True

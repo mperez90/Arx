@@ -25,7 +25,13 @@ FP = "f" * 40  # el id que el expediente da al hallazgo
 GOOD = {"id": FP, "verdict": "suspicion", "confidence": 71, "reason": "clave nueva desde otra red"}
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -83,7 +89,7 @@ class Wire:
 
 class _Base(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx import config, engine
         from arx.modules import guard
         self.engine, self.g = engine, guard

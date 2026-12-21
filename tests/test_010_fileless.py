@@ -114,6 +114,9 @@ class EvidenceNeverDeletes(unittest.TestCase):
     """La copia de /proc/<pid>/exe nunca borra la ruta: en un contenedor, esa ruta del host puede ser otro fichero."""
 
     def test_copy_only_keeps_the_host_file(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")

@@ -27,6 +27,9 @@ SNAP = {"sets": {"executables": [], "listen_ports": [], "services": [], "login_u
 
 class LearningSeesEveryWatchedFile(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(self.d, "s")
