@@ -845,6 +845,113 @@ check "E12: y el aviso es crítico" crit12
 vsh "systemctl disable --now arxlab-slowstop.service >/dev/null 2>&1; rm -f /etc/systemd/system/arxlab-slowstop.service \
   /var/lib/arxlab-d4.sh /var/lib/arxlab-d4.txt; systemctl daemon-reload"
 
+# E13: lo que Arx escribe por descriptor y por ruta (safepath, la cuarentena, una copia de recuperación y la exportación),
+# desde un proceso de root con su propio espacio de montajes (como los servicios de Arx; unshare) y desde uno en el del
+# sistema: sin nada encima, todo en su sitio; con otro sistema de ficheros montado sobre /var/lib/arx y /var/log/arx
+# DESPUÉS de abrir el fichero de exportación, el primero se lo quita de delante y escribe en su directorio (debajo, que
+# el lab mira montando las imágenes aparte) y el segundo no escribe; en lo de encima, nada. Con un montaje legítimo
+# dentro de sus directorios (/var/lib/arx/arxlab-sub, /var/log/arx/arxlab-sub), escribe en él
+within 60 v systemctl is-active -q arx || true
+limactl shell "$VM" sudo tee /var/lib/arxlab-e13.py >/dev/null <<'PY'
+import json, os, subprocess, sys, time
+sys.path.insert(0, "/usr/lib/arx/arx.pyz")
+os.environ.setdefault("ARX_LANG", "en")
+from arx import config
+from arx.export import transports
+from arx.modules import recovery, response, safepath, selfprotect
+mode, case = sys.argv[1], sys.argv[2]
+selfprotect.service_places()
+config.enforce_rest()
+out = {"own_ns": selfprotect.own_mount_ns()}
+tag = f"{case}-{mode}"
+os.makedirs("/srv/arxlab-e13", exist_ok=True)
+with open("/srv/arxlab-e13/doc.txt", "w") as f:
+    f.write("datos %s\n" % tag)
+victim = f"/tmp/arxlab-e13-{tag}"
+with open(victim, "w") as f:
+    f.write("#!/bin/sh\necho lab\n")
+os.chmod(victim, 0o755)
+sub = "arxlab-sub" if case == "sub" else "arxlab-e13"
+lib, log = f"/var/lib/arx/{sub}", f"/var/log/arx/{sub}"
+for d in (lib, log):
+    os.makedirs(d, mode=0o700, exist_ok=True)
+exp = transports.JsonFile(f"{log}/e-{tag}.jsonl")
+exp.write([b'{"n": 0}\n'])                       # abierto antes de lo de encima
+if case == "over":
+    for what, where in (("arxlab-e13-lib", "/var/lib/arx"), ("arxlab-e13-log", "/var/log/arx")):
+        subprocess.run(["nsenter", "-t", "1", "-m", "mount", "-t", "tmpfs", "-o", "mode=700", what, where], check=True)
+res = {}
+
+def attempt(name, fn):
+    try:
+        res[name] = fn()
+    except Exception as e:  # noqa: BLE001
+        res[name] = "%s:%s" % (type(e).__name__, getattr(e, "errno", ""))
+attempt("safepath", lambda: safepath.write_file(f"{lib}/s-{tag}.txt", b"x\n", 0o600))
+attempt("quarantine", lambda: bool(response.quarantine_file(victim, persistence=True)))
+time.sleep(1.1)
+name = time.strftime("arx-%Y%m%dT%H%M%S")
+attempt("copy", lambda: recovery.copy_version({"root": "/srv/arxlab-e13"}, name)[0] is not None)
+attempt("export_open", lambda: exp.write([b'{"n": 1}\n']) or True)
+exp2 = transports.JsonFile(f"{log}/e2-{tag}.jsonl")
+attempt("export_new", lambda: exp2.write([b'{"n": 2}\n']) or True)
+attempt("export_again", lambda: exp2.write([b'{"n": 3}\n']) or True)
+out.update(res=res, victim_left=os.path.exists(victim), copy=name)
+print(json.dumps(out))
+PY
+LOOP13L=$(vsh "losetup -j /srv/arxlab/arxlib.img | cut -d: -f1 | head -1")
+LOOP13V=$(vsh "losetup -j /srv/arxlab/varlog.img | cut -d: -f1 | head -1")
+vsh "mkdir -p /mnt/arxlab-r13l /mnt/arxlab-r13v && mount $LOOP13L /mnt/arxlab-r13l && mount $LOOP13V /mnt/arxlab-r13v"
+check "E13: las imágenes de /var/lib/arx y /var/log, montadas también aparte ($LOOP13L, $LOOP13V)" \
+  vsh "mountpoint -q /mnt/arxlab-r13l && mountpoint -q /mnt/arxlab-r13v"
+e13() { v sh -c "${1:+unshare -m --propagation slave }python3 -I /var/lib/arxlab-e13.py $2 $3" 2>/dev/null | tail -1; }
+# lo que hay de Arx en el directorio de verdad (debajo): s-, la copia, las líneas de exportación; y en el vault, lo apartado
+real13() { vsh "t=$1; printf 's=%s ' \$(ls /mnt/arxlab-r13l/arxlab-e13/s-\$t.txt 2>/dev/null | wc -l); \
+  printf 'copia=%s ' \$(ls -d /mnt/arxlab-r13l/recovery/*/$2 2>/dev/null | wc -l); \
+  printf 'e=%s ' \$(cat /mnt/arxlab-r13v/arx/arxlab-e13/e-\$t.jsonl 2>/dev/null | wc -l); \
+  printf 'e2=%s' \$(cat /mnt/arxlab-r13v/arx/arxlab-e13/e2-\$t.jsonl 2>/dev/null | wc -l)"; }
+on_top13() { vsh "find /var/lib/arx /var/log/arx -xdev -mindepth 1 2>/dev/null | wc -l" | tail -1; }
+# sin nada encima, con su propio espacio de montajes
+OUT13C=$(e13 ns ns clean); echo "  E13 sin nada encima: $OUT13C"
+N13C=$(echo "$OUT13C" | python3 -c 'import json,sys; print(json.load(sys.stdin)["copy"])' 2>/dev/null)
+R13C=$(real13 clean-ns "$N13C"); echo "  E13 sin nada encima, debajo: $R13C"
+clean13() { echo "$OUT13C" | grep -q '"safepath": true' && echo "$OUT13C" | grep -q '"quarantine": true' && \
+            echo "$OUT13C" | grep -q '"copy": true' && echo "$OUT13C" | grep -q '"export_again": true' && \
+            [ "$R13C" = "s=1 copia=1 e=2 e2=2" ]; }
+check "E13: sin nada encima: safepath, cuarentena, copia y exportación escriben en su sitio" clean13
+# con lo de encima montado después de abrir la exportación, con su propio espacio de montajes
+OUT13N=$(e13 ns ns over); echo "  E13 con lo de encima, su propio espacio de montajes: $OUT13N"
+N13N=$(echo "$OUT13N" | python3 -c 'import json,sys; print(json.load(sys.stdin)["copy"])' 2>/dev/null)
+R13N=$(real13 over-ns "$N13N"); T13N=$(on_top13); echo "  E13 debajo: $R13N · en lo de encima: $T13N"
+over13() { echo "$OUT13N" | grep -q '"own_ns": true' && echo "$OUT13N" | grep -q '"safepath": true' && \
+           echo "$OUT13N" | grep -q '"quarantine": true' && echo "$OUT13N" | grep -q '"copy": true' && \
+           [ "$T13N" = 0 ] && case "$R13N" in "s=1 copia=1 e=2 e2="[12]) true;; *) false;; esac; }
+check "E13: con lo de encima, se lo quita de delante y escribe debajo; en lo de encima, nada" over13
+vsh "umount /var/lib/arx; umount /var/log/arx; true"
+# lo mismo desde el espacio de montajes del sistema: no puede quitárselo, no escribe
+OUT13H=$(e13 "" host over); echo "  E13 con lo de encima, desde el espacio del sistema: $OUT13H"
+N13H=$(echo "$OUT13H" | python3 -c 'import json,sys; print(json.load(sys.stdin)["copy"])' 2>/dev/null)
+R13H=$(real13 over-host "$N13H"); T13H=$(on_top13); echo "  E13 debajo: $R13H · en lo de encima: $T13H"
+host13() { echo "$OUT13H" | grep -q '"own_ns": false' && ! echo "$OUT13H" | grep -q '"safepath": true' && \
+           ! echo "$OUT13H" | grep -q '"copy": true' && [ "$T13H" = 0 ] && \
+           case "$R13H" in "s=0 copia=0 e="[01]" e2=0") true;; *) false;; esac; }
+check "E13: desde el espacio del sistema, con lo de encima, no escribe ni encima ni en su lugar" host13
+vsh "umount /var/lib/arx; umount /var/log/arx; true"
+# un montaje legítimo dentro de sus directorios
+vsh "mkdir -p -m 700 /var/lib/arx/arxlab-sub /var/log/arx/arxlab-sub && \
+     mount -t tmpfs -o mode=700 arxlab-e13-sublib /var/lib/arx/arxlab-sub && \
+     mount -t tmpfs -o mode=700 arxlab-e13-sublog /var/log/arx/arxlab-sub"
+OUT13S=$(e13 ns ns sub); echo "  E13 con un montaje dentro: $OUT13S"
+S13=$(vsh "printf 's=%s e=%s e2=%s' \$(ls /var/lib/arx/arxlab-sub/s-sub-ns.txt 2>/dev/null | wc -l) \
+  \$(cat /var/log/arx/arxlab-sub/e-sub-ns.jsonl 2>/dev/null | wc -l) \$(cat /var/log/arx/arxlab-sub/e2-sub-ns.jsonl 2>/dev/null | wc -l)")
+echo "  E13 en el montaje de dentro: $S13"
+sub13() { echo "$OUT13S" | grep -q '"safepath": true' && echo "$OUT13S" | grep -q '"export_again": true' && \
+          [ "$S13" = "s=1 e=2 e2=2" ]; }
+check "E13: con un montaje legítimo dentro de sus directorios, escribe en él" sub13
+vsh "umount /var/lib/arx/arxlab-sub /var/log/arx/arxlab-sub; rmdir /var/lib/arx/arxlab-sub /var/log/arx/arxlab-sub; \
+     rm -rf /var/lib/arx/arxlab-e13 /var/log/arx/arxlab-e13 /var/lib/arxlab-e13.py /srv/arxlab-e13 /tmp/arxlab-e13-*; \
+     umount -l /mnt/arxlab-r13l /mnt/arxlab-r13v; true"
+
 # E8: con el disco en reposo, una cuarentena y una copia de recuperación (el código de Arx, en un proceso de root que
 # reposa como el guardián): nada se escribe en /var/lib/arx, tampoco lo que va relativo a un descriptor de directorio
 limactl shell "$VM" sudo tee /var/lib/arxlab-e8.py >/dev/null <<'PY'
