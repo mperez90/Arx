@@ -3518,6 +3518,7 @@ sudo arx protect lock            # cerrar la ventana ya
 sudo arx protect adopt           # hacer tuyo lo que se cambió a mano en los ficheros de Arx (una cuenta con configure)
 sudo arx protect trust           # responder del gate cuando volvió con otras cuentas (una cuenta con accounts de antes)
 sudo arx protect reseal          # antes de cambiar el firmware o Secure Boot: la llave del TPM del estado del gate se renueva sin aviso crítico
+sudo arx protect tpm-sync        # (lo ejecuta dpkg al terminar cada operación) espera a que el gate tenga los usuarios del TPM de ahora
 sudo arx protect off             # apagarla (cuenta)
 ```
 

@@ -3462,6 +3462,7 @@ sudo arx protect lock            # close the window now
 sudo arx protect adopt           # make yours what was changed by hand in Arx's files (an account with configure)
 sudo arx protect trust           # vouch for the gate after it came back with other accounts (an account with accounts from before)
 sudo arx protect reseal          # before a firmware or Secure Boot change: the gate state's TPM key is renewed without a critical alert
+sudo arx protect tpm-sync        # (dpkg runs it after each operation) waits until the gate has the TPM users of now
 sudo arx protect off             # turn it off (account)
 ```
 

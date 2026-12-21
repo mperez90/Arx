@@ -69,21 +69,62 @@ def kernel_dev_of(path: str, mounts: list | None = None) -> int | None:
         return None
 
 
-def signed_intact(path: str) -> bool:
+def verdict(path: str) -> bool | None:
     """Cuarta revisión de L3 (M1): ¿es ese fichero el que instaló un paquete de un repositorio FIRMADO, sin tocar?
     (pkgseal/provenance: su dueño, su resumen contra el manifiesto sellado y la firma de la versión instalada). Un
-    binario puesto a mano en la ruta de tpm2-abrmd (sin el paquete) o uno cambiado, no."""
+    binario puesto a mano en la ruta de tpm2-abrmd (sin el paquete) o uno cambiado, no. None: todavía no se sabe (la
+    versión nueva de un paquete que pkgseal aún no ha comprobado, o cuyo origen aún no ha dicho el guardián)."""
     try:
         from arx.modules import provenance
         if not provenance.available():
             return False
         real = os.path.realpath(path)
         pkg = provenance.package_of(real) or provenance.package_of(path)
-        if not pkg or provenance.intact(real, pkg) is not True:
+        if not pkg:
             return False
-        return bool(provenance.signed_origin(pkg, installed_only=True)[0])
+        ok = provenance.intact(real, pkg)
+        if ok is None:
+            return None
+        if not ok:
+            return False
+        if provenance.signed_origin(pkg, installed_only=True)[0]:
+            return True
+        return None if provenance.origin_unknown(pkg) else False
     except Exception:  # noqa: BLE001 - sin poder probarlo, no entra en la lista (con protect.tpm_strict, se niega)
         return False
+
+
+def signed_intact(path: str) -> bool:
+    return verdict(path) is True
+
+
+def exe_stats() -> dict[str, tuple[int, int]]:
+    """{ruta: (inodo, st_dev)} de las rutas de EXES que hay ahora: barato (un stat por ruta), para ver si cambió algo."""
+    out = {}
+    for _name, paths in EXES:
+        for p in paths:
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            out[p] = (st.st_ino, st.st_dev)
+    return out
+
+
+def exe_inodes(mounts: list | None = None) -> dict[str, list]:
+    """{ruta: [inodo, dispositivo del núcleo]} de las rutas de EXES que hay ahora (siguiendo enlaces)."""
+    mounts = _mounts() if mounts is None else mounts
+    out = {}
+    for _name, paths in EXES:
+        for p in paths:
+            try:
+                st = os.stat(p)
+            except OSError:
+                continue
+            dev = kernel_dev_of(p, mounts)
+            if dev is not None:
+                out[p] = [st.st_ino, dev]
+    return out
 
 
 def origins() -> dict[str, bool]:
@@ -103,22 +144,24 @@ def origins() -> dict[str, bool]:
     return out
 
 
-def allowed_exes() -> dict[tuple[int, int], str]:
+
+def allowed_exes(report: dict | None = None) -> dict[tuple[int, int], str]:
     """{(inodo, dispositivo del núcleo): nombre} de los ejecutables de EXES que hay aquí (siguiendo enlaces) y que son,
-    sin tocar, los de un paquete firmado (M1: la ruta sola no basta)."""
+    sin tocar, los de un paquete firmado (M1: la ruta sola no basta). Con `report`: «inodes» (las rutas de ahora),
+    «allowed» y «unknown» (las que todavía no tienen veredicto), {ruta: [inodo, dispositivo]}."""
     mounts = _mounts()
-    out = {}
-    for name, paths in EXES:
-        for p in paths:
-            try:
-                st = os.stat(p)
-            except OSError:
-                continue
-            if not signed_intact(p):
-                continue
-            dev = kernel_dev_of(p, mounts)
-            if dev is not None:
-                out[(st.st_ino, dev)] = name
+    names = {p: name for name, paths in EXES for p in paths}
+    out, allowed, unknown = {}, {}, {}
+    inodes = exe_inodes(mounts)
+    for p, (ino, dev) in inodes.items():
+        v = verdict(p)
+        if v is True:
+            out[(ino, dev)] = names[p]
+            allowed[p] = [ino, dev]
+        elif v is None:
+            unknown[p] = [ino, dev]
+    if report is not None:
+        report.update(inodes=inodes, allowed=allowed, unknown=unknown)
     return out
 
 

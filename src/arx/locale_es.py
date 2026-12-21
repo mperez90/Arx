@@ -10288,4 +10288,8 @@ ES = {
         "la IP {ip} ya tiene una regla tuya en ufw: se deja como está",
     "this address already has a rule of yours in ufw for SSH: left as it is":
         "esta dirección ya tiene una regla tuya de ufw para SSH: se deja como está",
+    "wait until the gate has the TPM users of now (dpkg runs it after each operation)":
+        "espera a que el gate tenga los usuarios del TPM de ahora (lo ejecuta dpkg al terminar cada operación)",
+    "arx: the gate did not confirm the TPM users of now in time; it keeps checking":
+        "arx: el gate no confirmó a tiempo los usuarios del TPM de ahora; sigue comprobándolo",
 }

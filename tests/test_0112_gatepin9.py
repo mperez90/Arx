@@ -441,5 +441,147 @@ class TheGateStateKeepsTheOrigins(unittest.TestCase):
         self.assertIn('d.get("tpm_origins")', inspect.getsource(selfprotect.Keeper._recheck_auth))
 
 
+class TheTpmListFollowsAnUpdate(unittest.TestCase):
+    """Una actualización de systemd cambia el inodo de sus ejecutables: el gate lo ve en su vuelta, el guardián comprueba
+    lo nuevo en cuanto cambia la lista de dpkg y se lo dice (tpm_refresh), y `arx protect tpm-sync`, al terminar dpkg,
+    no deja seguir hasta que la lista del gate tiene los de ahora."""
+    EXE = "/usr/lib/systemd/systemd-executor"
+
+    def world(self):
+        """Un sistema de mentira: el inodo del ejecutable, el veredicto de cada inodo y lo que hace pkgseal."""
+        w = types.SimpleNamespace(ino=100, verdicts={100: True}, mark=["systemd", 1, 1, 1], refreshed=0)
+        stack = contextlib.ExitStack()
+        self.addCleanup(stack.close)
+        stack.enter_context(mock.patch.object(tpmusers, "exe_stats", lambda: {self.EXE: (w.ino, 7)}))
+        stack.enter_context(mock.patch.object(tpmusers, "exe_inodes", lambda mounts=None: {self.EXE: [w.ino, 7]}))
+        stack.enter_context(mock.patch.object(tpmusers, "_mounts", lambda path=None: []))
+        stack.enter_context(mock.patch.object(tpmusers, "verdict", lambda path: w.verdicts.get(w.ino)))
+        stack.enter_context(mock.patch.object(provenance, "_pkg_mark", lambda pkg: list(w.mark)))
+        return w
+
+    def keeper(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lock, k.events, k.auth, k.auth_seal = __import__("threading").Lock(), [], {}, "ok"
+        k.state_lock, k.accts = __import__("threading").RLock(), {"accounts": {}}
+        k.sg = types.SimpleNamespace(tpm_guarded=True, tpm_strict=False, tpm_exes={})
+        k.sg.protect_devices = lambda strict=False: []
+        k.sg.allow_tpm_exes = lambda exes: k.sg.tpm_exes.clear() or k.sg.tpm_exes.update(exes)
+        k._tpm_strict = lambda: False
+        k._tpm_held_told = True
+        return k
+
+    def test_the_gate_looks_again_as_soon_as_the_inode_changes(self):
+        w, k = self.world(), self.keeper()
+        k._sync_tpm({})
+        self.assertIn((100, 7), k.sg.tpm_exes)
+        w.ino = 200                              # dpkg puso la versión nueva: sin veredicto todavía
+        k._sync_tpm({})
+        self.assertEqual(k._tpm_checked["inodes"], {self.EXE: [200, 7]}, "en la vuelta siguiente, no a los 60 s")
+        self.assertEqual(k._tpm_checked["waiting"], [self.EXE], "pasaba con otro inodo: espera veredicto")
+        w.verdicts[200] = True
+        k._tpm_recompute()
+        self.assertEqual((k._tpm_checked["waiting"], dict(k.sg.tpm_exes)), ([], {(200, 7): "systemd-executor"}))
+
+    def test_a_path_that_never_passed_does_not_wait(self):
+        w, k = self.world(), self.keeper()
+        w.verdicts = {}
+        k._tpm_recompute()
+        self.assertEqual(k._tpm_checked["waiting"], [])
+
+    def test_the_guardian_refresh_reaches_the_gate(self):
+        w, k = self.world(), self.keeper()
+        k._sync_tpm({})
+        w.ino = 200
+        w.verdicts[200] = True
+        with mock.patch.object(selfprotect, "is_service", lambda pid: True), \
+                mock.patch.dict(provenance._told, {"at": None, "pkgs": {}, "marks": {}}):
+            got = k._dispatch("tpm_refresh", {"tpm_origins": {"systemd": True}}, 9)
+            self.assertEqual(provenance._told["pkgs"], {"systemd": True})
+        self.assertEqual(got["checked"]["inodes"], {self.EXE: [200, 7]})
+        self.assertIn((200, 7), k.sg.tpm_exes)
+
+    def test_the_guardian_watch_refreshes_when_the_dpkg_list_changes(self):
+        import threading
+        w = self.world()
+        stop, calls = threading.Event(), []
+
+        def sleep(_s):
+            if len(calls) == 0 and w.mark[2] == 1:
+                w.mark[2] = 2                    # dpkg reescribió la lista de systemd
+            elif calls:
+                stop.set()
+        with mock.patch.object(tpmusers, "origins", lambda: {"systemd": True}), \
+                mock.patch.object(selfprotect, "guardian_tpm_refresh", lambda: calls.append(1)):
+            selfprotect.guardian_tpm_watch(stop, sleep=sleep)
+        self.assertEqual(calls, [1])
+
+    def test_the_refresh_waits_for_a_pkgseal_pass_and_tells_the_gate(self):
+        import threading
+        from arx.modules import pkgseal
+        order = []
+        with mock.patch.object(pkgseal, "_run_lock", threading.Lock()), \
+                mock.patch.object(pkgseal, "update_safely", lambda: order.append("pkgseal")), \
+                mock.patch.object(tpmusers, "origins", lambda: {"systemd": True}), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: order.append(req["op"]) or {"ok": True}):
+            selfprotect.guardian_tpm_refresh()
+        self.assertEqual(order, ["pkgseal", "tpm_refresh"])
+
+    def test_tpm_sync_waits_for_the_gate(self):
+        w = self.world()
+        states = [{"tpm": {"guarded": True, "checked": {"inodes": {self.EXE: [100, 7]}, "waiting": []}}},
+                  {"tpm": {"guarded": True, "checked": {"inodes": {self.EXE: [200, 7]}, "waiting": [self.EXE]}}},
+                  {"tpm": {"guarded": True, "checked": {"inodes": {self.EXE: [200, 7]}, "waiting": []}}}]
+        w.ino = 200
+        seen = []
+        with mock.patch.object(selfprotect.os.path, "exists", lambda p: p in tpmusers.DEVICES), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: seen.append(1) or states[len(seen) - 1]):
+            self.assertEqual(selfprotect.tpm_sync(30, sleep=lambda s: None), "ok")
+        self.assertEqual(len(seen), 3, "los inodos viejos y luego el que espera veredicto no valen")
+        with mock.patch.object(selfprotect.os.path, "exists", lambda p: False):
+            self.assertEqual(selfprotect.tpm_sync(30, sleep=lambda s: None), "none")
+
+    def test_an_update_of_systemd_and_the_tpm_at_once(self):
+        """De punta a punta: systemd pasa; dpkg pone la versión nueva; el vigía del guardián ve la lista de dpkg
+        cambiada, pkgseal la comprueba y el gate rehace su lista; `tpm-sync` (el post-invoke de dpkg) termina; el
+        ejecutable nuevo, lanzado enseguida, abre el TPM (está en la lista del núcleo)."""
+        import threading
+        from arx.modules import pkgseal
+        w, k = self.world(), self.keeper()
+        k._sync_tpm({})
+        w.ino, w.mark = 200, ["systemd", 1, 2, 1]        # dpkg: el ejecutable nuevo y la lista reescrita
+
+        def pkgseal_pass():
+            w.verdicts[200] = True                      # lo comprobó contra lo firmado
+        stop = threading.Event()
+
+        def gate(req, **kw):
+            if req["op"] == "status":                    # lo del TPM del estado del gate, como lo da _tpm_status
+                return {"tpm": {"guarded": True, "checked": getattr(k, "_tpm_checked", None)}}
+            with mock.patch.object(selfprotect, "is_service", lambda pid: True):
+                return k._dispatch(req["op"], req, 9)
+        with mock.patch.object(pkgseal, "_run_lock", threading.Lock()), \
+                mock.patch.object(pkgseal, "update_safely", pkgseal_pass), \
+                mock.patch.object(tpmusers, "origins", lambda: {"systemd": True}), \
+                mock.patch.object(selfprotect, "ask_gate", gate), \
+                mock.patch.dict(provenance._told, {"at": None, "pkgs": {}, "marks": {}}):
+            seen = []
+
+            def sleep(_s):
+                seen.append(1)
+                if len(seen) >= 2:
+                    stop.set()
+            marks = [["systemd", 1, 1, 1]]
+            with mock.patch.object(provenance, "_pkg_mark", lambda pkg: list(marks.pop(0) if marks else w.mark)):
+                selfprotect.guardian_tpm_watch(stop, sleep=sleep)
+            with mock.patch.object(selfprotect.os.path, "exists", lambda p: p in tpmusers.DEVICES):
+                self.assertEqual(selfprotect.tpm_sync(5, sleep=lambda s: None), "ok")
+        self.assertIn((200, 7), k.sg.tpm_exes, "el ejecutable de la versión nueva abre el TPM nada más terminar dpkg")
+
+    def test_dpkg_runs_it_after_each_operation(self):
+        text = open(os.path.join(os.path.dirname(__file__), "..", "packaging", "build-deb.sh")).read()
+        self.assertIn("post-invoke=", text)
+        self.assertIn("arx protect tpm-sync", text)
+
+
 if __name__ == "__main__":
     unittest.main()

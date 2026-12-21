@@ -408,6 +408,21 @@ def _told_origin(pkg: str) -> tuple[bool, str] | None:
     return False, tr("the installed version is not served by a signed repository")
 
 
+def origin_unknown(pkg: str) -> bool:
+    """En el gate: ¿todavía no se sabe si la versión instalada la sirve un repositorio firmado? (ni el sello de pkgseal
+    ni el guardián lo han dicho para la versión de ahora)"""
+    if not pkgdb.NO_PROCESSES or pkgdb.backend() == "rpm":
+        return False
+    try:
+        from arx.modules import pkgseal
+        sealed = pkgseal.origin(pkg)
+    except Exception:  # noqa: BLE001
+        sealed = None
+    if sealed in ("signed", "launchpad", "mismatch", "local"):
+        return False
+    return _told_origin(pkg.partition(":")[0]) is None
+
+
 def signed_origin(pkg: str, installed_only: bool = False) -> tuple[bool, str]:
     """¿El paquete instalado vino de un repositorio firmado? (sí/no, de dónde).
 
