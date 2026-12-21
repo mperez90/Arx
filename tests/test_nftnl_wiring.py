@@ -25,7 +25,13 @@ from arx import runcmd  # noqa: E402
 from arx.modules import nftnl  # noqa: E402
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -46,7 +52,7 @@ class Wiring(unittest.TestCase):
     NAMES = {370: "system.slice/ssh.service", 805: "system.slice/nginx.service"}
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import profile, sensors, sweepcache
         self.p, self.s, self.sc = profile, sensors, sweepcache
         self.sets = {}             # nombre → lista de elementos, nftnl.ABSENT o None

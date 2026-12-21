@@ -9318,6 +9318,166 @@ ES = {
         "enlace que ya no es el suyo: {h}",
     "the credential canary was not refused":
         "el canario de credenciales no se negó",
+    " · denied in the kernel while the gate was not running":
+        " · negado en el núcleo mientras el gate no corría",
+    "▸ gate: the kernel heartbeat is written again":
+        "▸ gate: el latido del núcleo se vuelve a escribir",
+    "⚠ gate: the kernel heartbeat could not be written ({e}); retrying every second":
+        "⚠ gate: no se pudo escribir el latido del núcleo ({e}); se reintenta cada segundo",
+    "  pinned         in the self-protection set: the kernel keeps the protection while the gate comes back":
+        "  fijado         en el conjunto de la autoprotección: el núcleo mantiene la protección mientras el gate vuelve",
+    "  pinned         no: {why}":
+        "  fijado         no: {why}",
+    "  heartbeat      not written: {why}":
+        "  latido         sin escribir: {why}",
+    "the gate does not decide in the kernel here (bpf-lsm backend off)":
+        "el gate no decide en el núcleo aquí (backend bpf-lsm apagado)",
+    "not pinned in the self-protection set: {why}":
+        "sin fijar en el conjunto de la autoprotección: {why}",
+    "heartbeat not written: {why}":
+        "latido sin escribir: {why}",
+    "look at  arx gate status  and  journalctl -u arx-gate":
+        "mira  arx gate status  y  journalctl -u arx-gate",
+    "bpf-lsm backend pinned in the self-protection set: the kernel keeps the protection while the gate comes back":
+        "backend bpf-lsm fijado en el conjunto de la autoprotección: el núcleo mantiene la protección mientras el gate vuelve",
+    "bpf-lsm backend lives with the gate (self-protection off or not pinned yet)":
+        "el backend bpf-lsm vive con el gate (autoprotección apagada o aún sin fijar)",
+    "🔴 {unit}: someone moved Arx's relay out of its unit ({cg}) while it holds the protection of an update":
+        "🔴 {unit}: alguien sacó el relevo de Arx de su unidad ({cg}) mientras sujeta la protección de una "
+        "actualización",
+    "🔴 Arx's relay does not hand the protection to the gate that started after the update: {why}. It keeps holding it":
+        "🔴 el relevo de Arx no le pasa la protección al gate que arrancó tras la actualización: {why}. Sigue "
+        "sujetándola",
+    "🔴 Arx's relay has nothing to check the new gate against ({why}): it will not hand the protection to it, and "
+    "keeps holding it":
+        "🔴 el relevo de Arx no tiene con qué comprobar al gate nuevo ({why}): no le pasará la protección, y sigue "
+        "sujetándola",
+    "🔴 {unit}: no verified gate after {s} s; Arx's protection stays in the kernel and its relay keeps holding it "
+    "({why})":
+        "🔴 {unit}: ningún gate comprobado en {s} s; la protección de Arx sigue en el núcleo y su relevo la sujeta "
+        "({why})",
+    "Arx's relay ({pid}) is gone while it still held {set}: the protection of the update was not handed to the new "
+    "gate":
+        "el relevo de Arx ({pid}) ya no está y aún sujetaba {set}: la protección de la actualización no pasó al gate "
+        "nuevo",
+    "until the server restarts, the codes of the accounts cannot be checked: restart the server (keeps every code), "
+    "or each account makes its code again with its 12 words:  sudo arx account recover <name>":
+        "hasta reiniciar el servidor no se pueden comprobar los códigos de las cuentas: reinicia el servidor (conserva "
+        "todos los códigos), o cada cuenta rehace su código con sus 12 palabras:  sudo arx account recover <nombre>",
+    "{set} looks like a set of Arx's self-protection but the kernel does not guard it ({why}): Arx does not use it":
+        "{set} parece un conjunto de la autoprotección de Arx pero el núcleo no lo guarda ({why}): Arx no lo usa",
+    "only Arx creates those sets; look at who made it:  ls -l /sys/fs/bpf":
+        "esos conjuntos solo los crea Arx; mira quién lo hizo:  ls -l /sys/fs/bpf",
+    "Arx's relay left during an update without handing the protection over to the new gate ({why})":
+        "el relevo de Arx se fue durante una actualización sin pasar la protección al gate nuevo ({why})",
+    "the kernel let go of the gate's protection then; it is back when the gate takes its set. Look at:  journalctl -u "
+    "arx-gate-relay":
+        "el núcleo soltó entonces la protección del gate; vuelve cuando el gate toma su conjunto. Mira:  journalctl -u "
+        "arx-gate-relay",
+    "this kernel does not take the kernel guard of Arx's relay (task_kill, ptrace)":
+        "este núcleo no acepta la guarda del relevo de Arx en el núcleo (task_kill, ptrace)",
+    "Arx watches the relay from its set and says so if it is gone":
+        "Arx vigila el relevo desde su conjunto y lo dice si ya no está",
+    "Arx's relay does not hand the protection to the gate that started after the update: {why}":
+        "el relevo de Arx no le pasa la protección al gate que arrancó tras la actualización: {why}",
+    "the relay keeps holding it. An account can open the window or give the permit to remove Arx: the relay answers "
+    "them (the gate it did not accept sends them there)":
+        "el relevo la sigue sujetando. Una cuenta puede abrir la ventana o dar el permiso de retirada: los atiende el "
+        "relevo (el gate que no aceptó los manda allí)",
+    "Arx's relay stopped advancing during an update ({why}) and left in order: the kernel let go of the gate's "
+    "protection; the secrets of the codes stay guarded":
+        "el relevo de Arx dejó de avanzar durante una actualización ({why}) y salió en orden: el núcleo soltó la "
+        "protección del gate; los secretos de los códigos siguen guardados",
+    "until the server restarts, the codes of the accounts cannot be checked: restart the server (keeps every code), or "
+    "each account makes its code again with its 12 words:  sudo arx account recover <name>. Look at:  journalctl -u "
+    "arx-gate-relay":
+        "hasta que el servidor se reinicie no se pueden comprobar los códigos de las cuentas: reinicia el servidor "
+        "(conserva todos los códigos), o cada cuenta rehace su código con sus 12 palabras:  sudo arx account recover "
+        "<nombre>. Mira:  journalctl -u arx-gate-relay",
+    "⚠ gate: the set it inherited keeps the programs of the gate that made it ({why}); it tries again later":
+        "⚠ gate: el conjunto que heredó sigue con los programas del gate que lo creó ({why}); lo vuelve a intentar más "
+        "tarde",
+    "a set left by a previous Arx whose processes are gone ({sets}): there is no secrets file it could guard; Arx "
+    "guards its secrets in a new one":
+        "un conjunto que dejó un Arx anterior cuyos procesos ya no están ({sets}): no hay fichero de secretos que pueda "
+        "guardar; Arx guarda sus secretos en uno nuevo",
+    "it happens after removing Arx while part of it could not leave in order; the kernel keeps that set until the "
+    "server restarts, and it denies nothing to new files":
+        "pasa tras quitar Arx cuando una parte no pudo irse en orden; el núcleo conserva ese conjunto hasta reiniciar el "
+        "servidor, y no niega nada a ficheros nuevos",
+    "Arx's gate found a secrets file that the set left by the previous gate does not guard, with nobody alive holding "
+    "that set ({sets}): it does not read it and waits":
+        "el gate de Arx encontró un fichero de secretos que el conjunto del gate anterior no guarda, sin nadie vivo que "
+        "sujete ese conjunto ({sets}): no lo lee y espera",
+    "the secrets file was replaced while Arx was not watching. Restart the server, or each account makes its code "
+    "again with its 12 words:  sudo arx account recover <name>":
+        "el fichero de secretos se cambió mientras Arx no vigilaba. Reinicia el servidor, o cada cuenta rehace su código "
+        "con sus 12 palabras:  sudo arx account recover <nombre>",
+    "🔴 {unit}: its main loop did not advance for {s} s; it leaves in order (the kernel lets go of the gate's "
+    "protection; the secrets stay guarded)":
+        "🔴 {unit}: su bucle principal no avanzó en {s} s; sale en orden (el núcleo suelta la protección del gate; "
+        "los secretos siguen guardados)",
+    "the relay hands everything over as soon as a verified gate starts. Meanwhile an account can open the window or "
+    "give the permit to remove Arx. Look at:  journalctl -u arx-gate -u arx-gate-relay":
+        "el relevo lo pasa todo en cuanto arranca un gate comprobado. Mientras, una cuenta puede abrir la ventana o dar "
+        "el permiso de retirada. Mira:  journalctl -u arx-gate -u arx-gate-relay",
+    "Arx's gate was offered a set the kernel does not guard ({why}): it did not take it":
+        "al gate de Arx le ofrecieron un conjunto que el núcleo no guarda ({why}): no lo tomó",
+    "someone asked Arx's gate to take another set ({why}): it kept its own":
+        "alguien pidió al gate de Arx que tomara otro conjunto ({why}): se quedó con el suyo",
+    "only Arx's guardian or its relay hand a set to the gate, and only while it waits for one":
+        "solo el guardián de Arx o su relevo le pasan un conjunto al gate, y solo mientras espera uno",
+    "Arx's relay holds the protection of the update but has not beaten for {s} s":
+        "el relevo de Arx sujeta la protección de la actualización pero no late desde hace {s} s",
+    "without its beat the kernel lets go of the gate's protection; look at:  journalctl -u arx-gate-relay":
+        "sin su latido el núcleo suelta la protección del gate; mira:  journalctl -u arx-gate-relay",
+    "Arx's module guard could not start guarded ({why})":
+        "el guardián de módulos de Arx no pudo arrancar guardado ({why})",
+    "someone may have taken its maps while it was being created; it started again without them":
+        "alguien pudo tomar sus mapas mientras se creaba; arrancó otra vez sin ellos",
+    "▸ gate: a set nobody was holding was discarded, with the previous gate's backend":
+        "▸ gate: se descartó un conjunto que nadie sujetaba, con el backend del gate anterior",
+    "▸ {unit}: holding Arx's self-protection set and the gate's kernel protection until the new gate starts":
+        "▸ {unit}: sujeta el conjunto de la autoprotección de Arx y la protección del gate en el núcleo hasta que "
+        "arranque el gate nuevo",
+    "⚠ {unit}: the gate that started ({pid}) was not handed the set: {why}":
+        "⚠ {unit}: al gate que arrancó ({pid}) no se le pasa el conjunto: {why}",
+    "▸ {unit}: leaving ({why}) without handing the set over; the kernel lets go of the gate's protection":
+        "▸ {unit}: se va ({why}) sin pasar el conjunto; el núcleo suelta la protección del gate",
+    "⚠ {unit}: a stop without a reason was refused":
+        "⚠ {unit}: se negó una parada sin razón",
+    "▸ {unit}: the new gate took the set over":
+        "▸ {unit}: el gate nuevo tomó el conjunto",
+    " · denied in the kernel while the gate was being replaced":
+        " · negado en el núcleo durante la sustitución del gate",
+    "⚠ guardian: Arx's relay for the update could not start ({why}); the kernel lets go of the gate's protection "
+    "until the new gate starts":
+        "⚠ guardián: el relevo de Arx para la actualización no pudo arrancar ({why}); el núcleo suelta la protección "
+        "del gate hasta que arranque el gate nuevo",
+    "Arx was updated without its relay ({why}): during the update the kernel did not keep the gate's protection":
+        "Arx se actualizó sin su relevo ({why}): durante la actualización el núcleo no mantuvo la protección del gate",
+    "the relay keeps Arx's protection while the package changes; look at:  journalctl -u arx -u arx-gate-relay":
+        "el relevo mantiene la protección de Arx mientras cambia el paquete; mira:  journalctl -u arx -u "
+        "arx-gate-relay",
+    "the gate did not come back after Arx's update ({why}); Arx's relay keeps the protection in the kernel meanwhile":
+        "el gate no volvió tras la actualización de Arx ({why}); mientras, el relevo de Arx mantiene la protección en "
+        "el núcleo",
+    "no gate":
+        "ningún gate",
+    "▸ gate: while the gate was being replaced the kernel stopped {n} attempt(s): {what}":
+        "▸ gate: durante la sustitución del gate el núcleo frenó {n} intento(s): {what}",
+    "▸ gate: taken over from Arx's relay; the kernel stopped nothing while the gate was being replaced":
+        "▸ gate: tomado del relevo de Arx; durante la sustitución del gate el núcleo no frenó nada",
+    "while Arx was being updated the kernel stopped {n} attempt(s) to run a file from a writable place ({units}) and "
+    "Arx's relay refused {s} stop(s)":
+        "durante la actualización de Arx el núcleo frenó {n} intento(s) de ejecutar un fichero desde un sitio con "
+        "escritura ({units}) y el relevo de Arx negó {s} parada(s)",
+    "an update leaves no gap: each attempt is in the gate's log (arx gate log). If it was not a service of yours, "
+    "look at who started it":
+        "una actualización no deja hueco: cada intento está en el registro del gate (arx gate log). Si no fue un "
+        "servicio tuyo, mira quién lo lanzó",
+    "keeps the gate's protection during a package update (the guardian runs it)":
+        "mantiene la protección del gate durante una actualización del paquete (lo lanza el guardián)",
     "not checked: the gate does not answer (see the service check)":
         "sin comprobar: el gate no contesta (mira la comprobación del servicio)",
     "kernel shield not active: {why}":
@@ -10263,6 +10423,34 @@ ES = {
         "ya frenada en el núcleo",
     "automatic blocks are at their ceiling with stronger evidence: new SSH connections from this address are slowed down in the kernel ({d})":
         "los bloqueos automáticos están en su techo con pruebas más fuertes: las conexiones SSH nuevas desde esta dirección se frenan en el núcleo ({d})",
+    "served by a signed repository (as Arx's guardian found)":
+        "lo sirve un repositorio firmado (según vio el guardián de Arx)",
+    "the accounts' code secrets are not guarded in the kernel here (self-protection off or no bpf LSM)":
+        "aquí los secretos de los códigos de las cuentas no se guardan en el núcleo (autoprotección apagada o sin LSM bpf)",
+    "the accounts' code secrets are guarded in the kernel, also with the gate stopped (pinned set)":
+        "los secretos de los códigos de las cuentas se guardan en el núcleo, también con el gate parado (conjunto fijado)",
+    "the accounts' code secrets are guarded in the kernel while the gate runs":
+        "los secretos de los códigos de las cuentas se guardan en el núcleo mientras el gate funciona",
+    "the set that guards the accounts' code secrets keeps programs of a previous gate ({why}); the gate tries again by itself":
+        "el conjunto que guarda los secretos de los códigos de las cuentas sigue con programas de un gate anterior ({why}); el gate lo vuelve a intentar solo",
+    "if it lasts, look at  journalctl -u arx-gate":
+        "si sigue así, mira  journalctl -u arx-gate",
+    "the gate waits for the guardian to hand over the set that guards the accounts' code secrets ({state}): meanwhile no account code can be checked":
+        "el gate espera a que el guardián le pase el conjunto que guarda los secretos de los códigos de las cuentas ({state}): mientras, no se puede comprobar el código de ninguna cuenta",
+    "look at  arx protect status":
+        "mira  arx protect status",
+    "the accounts' code secrets are guarded in the kernel only while the gate runs ({state})":
+        "los secretos de los códigos de las cuentas se guardan en el núcleo solo mientras el gate funciona ({state})",
+    "mount bpffs at /sys/fs/bpf to keep them guarded when it stops":
+        "monta bpffs en /sys/fs/bpf para que sigan guardados cuando se pare",
+    "the set that guards the accounts' code secrets: {state}":
+        "el conjunto que guarda los secretos de los códigos de las cuentas: {state}",
+    "  kernel guard   the set that guards the code secrets keeps programs of a previous gate ({why}); the gate tries again by itself":
+        "  guarda núcleo   el conjunto que guarda los secretos de los códigos sigue con programas de un gate anterior ({why}); el gate lo vuelve a intentar solo",
+    "  kernel guard   {state}":
+        "  guarda núcleo   {state}",
+    "look at  journalctl -u arx-gate":
+        "mira  journalctl -u arx-gate",
     'Samba refused passwords from {ip} for {m} minutes, more than {rate}: a password tried again and again':
         'Samba rechazó contraseñas de {ip} durante {m} minutos, más de {rate}: una contraseña tras otra',
     'Samba refused more than {burst} passwords from {ip} in a short time: a brute force against SMB':
@@ -10361,4 +10549,24 @@ ES = {
         "la IP {ip} ya tiene una regla tuya en ufw: se deja como está",
     "this address already has a rule of yours in ufw for SSH: left as it is":
         "esta dirección ya tiene una regla tuya de ufw para SSH: se deja como está",
+    "wait until the gate has the TPM users of now (dpkg runs it after each operation)":
+        "espera a que el gate tenga los usuarios del TPM de ahora (lo ejecuta dpkg al terminar cada operación)",
+    "arx: the gate did not confirm the TPM users of now in time; it keeps checking":
+        "arx: el gate no confirmó a tiempo los usuarios del TPM de ahora; sigue comprobándolo",
+    "{name} ({path}) no longer passes as a TPM user: it changed in place, it is not what its package installed; the "
+    "kernel no longer lets it open the TPM":
+        "{name} ({path}) ya no pasa como usuario del TPM: cambió en su sitio, no es lo que instaló su paquete; el núcleo "
+        "ya no le deja abrir el TPM",
+    "the previous {name} that PID 1 still uses after an update is no longer what passed (its content changed); the "
+    "kernel no longer lets it open the TPM":
+        "el {name} de antes que PID 1 sigue usando tras una actualización ya no es lo que pasó (cambió su contenido); el "
+        "núcleo ya no le deja abrir el TPM",
+    "PID 1 still uses the previous {name} {m} min after it was updated (systemd was not re-executed); the kernel no "
+    "longer lets that one open the TPM":
+        "PID 1 sigue usando el {name} de antes {m} min después de actualizarse (systemd no se re-ejecutó); el núcleo ya no "
+        "le deja abrir el TPM a ese",
+    "a TPM user is what its signed package installed, unchanged; if you updated systemd, «systemctl daemon-reexec» "
+    "puts the new one in use":
+        "un usuario del TPM es lo que instaló su paquete firmado, sin tocar; si actualizaste systemd, «systemctl "
+        "daemon-reexec» pone en uso el nuevo",
 }

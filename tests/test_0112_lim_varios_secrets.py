@@ -21,6 +21,7 @@ import unittest  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx import redact  # noqa: E402
+from unittest import mock  # noqa: E402
 
 UUID = "3f2a9b1c-7d4e-4f5a-8b6c-1d2e3f4a5b6c"
 
@@ -112,6 +113,9 @@ CLEAN = (
 
 class ContextualSecrets(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")

@@ -22,7 +22,13 @@ from _debian_host import setUpModule, tearDownModule  # noqa: E402,F401 - un hos
 import _settled  # noqa: E402
 
 
-def _isolate():
+def _isolate(test):
+    _arx_env = mock.patch.dict(os.environ)  # lo que se cambie aquí del entorno se devuelve al acabar la prueba
+    _arx_env.start()
+    if isinstance(test, type):
+        test.addClassCleanup(_arx_env.stop)
+    else:
+        test.addCleanup(_arx_env.stop)
     d = tempfile.mkdtemp()
     atexit.register(shutil.rmtree, d, True)
     os.environ["ARX_CONFIG_DIR"] = os.path.join(d, "cfg")
@@ -35,7 +41,7 @@ class WriteOnlyIfChangedTests(unittest.TestCase):
     """P4 · `config.write_json` no toca el disco si lo que va a escribir es lo que ya hay."""
 
     def setUp(self):
-        self.d = _isolate()
+        self.d = _isolate(self)
         from arx import config
         self.c = config
         config._last_written.clear()
@@ -139,7 +145,7 @@ class SweepStateIsQuietTests(unittest.TestCase):
     """Lo que el barrido escribe cada vez: con el estado igual, ningún fichero se reescribe."""
 
     def test_the_mode_marker_is_not_rewritten_every_loop(self):
-        d = _isolate()
+        d = _isolate(self)
         from arx import config
         config._last_written.clear()
         path = config.state_dir() / "guard_mode.json"
@@ -155,7 +161,7 @@ class SshdAllowedRefreshTests(unittest.TestCase):
     algo de lo que se leyó (el sello de cada fichero y de cada directorio incluido)."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         import time
         from arx.modules import execwatch, profile
         self.x, self.p, self.time = execwatch, profile, time
@@ -234,7 +240,7 @@ class ScanTrackCadenceTests(unittest.TestCase):
     releen más de una vez cada SCAN_EVERY_S."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import sensors
         self.s = sensors
         sensors._scan_read.update(at=None, nft=False)
@@ -302,7 +308,7 @@ class TablePresenceByNetlinkTests(unittest.TestCase):
     ERROR = 2
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response, sweepcache
         self.r, self.sc = response, sweepcache
         sweepcache.end_sweep()
@@ -424,7 +430,7 @@ class IntactCacheTests(unittest.TestCase):
     `.md5sums` cambien (inodo, tamaño, mtime y ctime), y 10 min como mucho."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         import hashlib
         from arx.modules import provenance
         self.v = provenance
@@ -549,7 +555,7 @@ class SystemdPathsCacheTests(unittest.TestCase):
     llamada siguiente, no a los 5 min."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import integrity
         self.i = integrity
         self.d = tempfile.mkdtemp()
@@ -673,7 +679,7 @@ class ServicesCacheTests(unittest.TestCase):
             "  cron.service     loaded active running Regular background program processing daemon\n")
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import recon
         self.r = recon
         self.root = tempfile.mkdtemp()
@@ -792,7 +798,7 @@ class ListeningPortsCacheTests(unittest.TestCase):
           'udp   UNCONN 0 0   127.0.0.54:53 0.0.0.0:* users:(("systemd-resolve",pid=901,fd=12))\n')
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import recon
         self.r = recon
         self.net = tempfile.mkdtemp()
@@ -927,7 +933,7 @@ class EstablishedCountTests(unittest.TestCase):
     established`, sin lanzar `ss`."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import baseline, recon
         self.b, self.r = baseline, recon
         self.d = tempfile.mkdtemp()

@@ -24,6 +24,9 @@ IP = "185.220.101.5"
 
 class _Logs(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         self.tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.tmp, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(self.tmp, "s")

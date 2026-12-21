@@ -22,8 +22,10 @@ from unittest import mock
 os.environ["ARX_LANG"] = "es"
 _TMP = tempfile.mkdtemp(prefix="arx-gatefix5-")
 __import__("atexit").register(shutil.rmtree, _TMP, True)
-os.environ["ARX_STATE_DIR"] = os.path.join(_TMP, "state")
-os.environ["ARX_CONFIG_DIR"] = os.path.join(_TMP, "cfg")
+# El estado y la configuración de este módulo, solo mientras corren sus pruebas (setUpModule y tearDownModule): unittest importa todos
+# los módulos antes de correr ninguno, y lo puesto aquí al importar se quedaba para las pruebas de los demás
+_ARX_ENV = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(_TMP, "state"),
+                                        "ARX_CONFIG_DIR": os.path.join(_TMP, "cfg")})
 SRC = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src")
 sys.path.insert(0, SRC)
 
@@ -237,6 +239,14 @@ class TheWorkerThreadNeverEntersAFuse(unittest.TestCase):
             t.start()
             t.join(5)
         self.assertEqual(got, [False])
+
+
+def setUpModule():
+    _ARX_ENV.start()
+
+
+def tearDownModule():
+    _ARX_ENV.stop()
 
 
 if __name__ == "__main__":

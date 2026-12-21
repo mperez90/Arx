@@ -27,6 +27,9 @@ SESSION = "0::/user.slice/user-1000.slice/session-3.scope\n"
 
 class Base(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         self.d = Path(d)
@@ -155,6 +158,9 @@ class Loop(unittest.TestCase):
     """El camino de la respuesta, sin kernel: el grupo es un par de tuberías."""
 
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "s")
@@ -394,6 +400,9 @@ class Unit(unittest.TestCase):
 
     def test_uninstalling_arx_takes_the_gate_with_it(self):
         """Revisión de la fase 3: arx service uninstall dejaba arx-gate corriendo y habilitado."""
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         calls = []
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)

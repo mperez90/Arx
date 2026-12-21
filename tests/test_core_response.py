@@ -22,7 +22,7 @@ import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 @_fakeproc.isolated
 class ResponseTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.response = response
 
@@ -108,7 +108,7 @@ class ResponseSafetyTests(unittest.TestCase):
     """Salvaguardas contra el auto-daño: Arx no debe tumbar su propio servidor."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
         self.calls = []
@@ -201,7 +201,7 @@ class AdminLockoutTests(unittest.TestCase):
     """Pase lo que pase, siempre debe quedar alguien que pueda administrar el servidor."""
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
 
@@ -280,7 +280,7 @@ class AdminLockoutTests(unittest.TestCase):
 
 class LiveSessionTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import baseline, recon, response
         self.b, self.rc, self.r = baseline, recon, response
         import types
@@ -341,7 +341,7 @@ class LiveSessionTests(unittest.TestCase):
 
 class LocalPortTests(unittest.TestCase):
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.r = response
 
@@ -410,7 +410,7 @@ class ContainerRootTests(unittest.TestCase):
                                                   "system.slice/docker-abc.scope"))
 
     def test_deeper_services_get_a_deeper_set(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import response
         self.assertEqual(response._CONFINE_SETS[4], "confined4")
         self.assertTrue(response._CGROUP_PATH_RE.match("system.slice/docker-abc.scope/system.slice/nginx.service"))
@@ -441,7 +441,7 @@ class ProfileSetMigrationTests(unittest.TestCase):
                '}\n')
 
     def setUp(self):
-        _isolate()
+        _isolate(self)
         from arx.modules import profile, response
         self.p = profile
         self.cmds = []
