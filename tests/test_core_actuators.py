@@ -990,7 +990,9 @@ class FirewallOrderTests(unittest.TestCase):
 
             class R:
                 returncode, stderr = 0, ""
-                stdout = test.show_added if argv[:3] == ["ufw", "show", "added"] else ""
+                # lo que contesta ufw de verdad al añadir (W2: solo «Rule inserted/added» es una regla de Arx)
+                stdout = test.show_added if argv[:3] == ["ufw", "show", "added"] else \
+                    "Rule inserted\n" if argv[:2] in (["ufw", "prepend"], ["ufw", "insert"]) else ""
             return R()
         for obj, name, value in ((response, "_is_linux_root", lambda: True), (response, "_ufw_active", lambda: True),
                                  (response, "ssh_ports", lambda: {22}), (response, "_never_block_ips", lambda: set()),

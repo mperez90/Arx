@@ -6723,6 +6723,12 @@ ES = {
         "{file} no es solo de root: Arx no toma de él ni el proxy ni el idioma",
     "sudo chown root:root {file} && sudo chmod go-w {file}":
         "sudo chown root:root {file} && sudo chmod go-w {file}",
+    "✗ others than root can write Arx's interpreter or package ({who}): the service is not installed (leave them to root only: chown root, chmod go-w)":
+        '✗ otros además de root pueden escribir el intérprete o el paquete de Arx ({who}): no se instala el servicio (déjalos solo para root: chown root, chmod go-w)',
+    "{file} is a link (to {target}): Arx does not follow links to take the proxy or the language, so it uses neither; that whole path is root's, so on a system whose /etc is made of links (NixOS) this is expected":
+        '{file} es un enlace (a {target}): Arx no sigue enlaces para tomar el proxy ni el idioma, así que no usa ninguno; todo ese camino es de root, así que en un sistema con /etc hecho de enlaces (NixOS) es lo esperado',
+    'nothing to do if your /etc is made of links (NixOS); otherwise, make {file} a regular file of root':
+        'nada que hacer si tu /etc está hecho de enlaces (NixOS); si no, haz de {file} un fichero normal de root',
     "others than root can write Arx's interpreter or package ({who}): nothing installed (leave them to root only: chown root, chmod go-w)":
         'otros además de root pueden escribir el intérprete o el paquete de Arx ({who}): no se instala nada (déjalos solo para root: chown root, chmod go-w)',
     "others than root can write Arx's interpreter or package ({who}): they would be root through Arx's service and arx remote":
@@ -10066,10 +10072,6 @@ ES = {
         "{n} bloqueos más soltados antes de tiempo para no pasar de {max}",
     "automatic blocks are at their ceiling with stronger evidence: this address is watched, not blocked yet":
         "los bloqueos automáticos están en su techo con pruebas más fuertes: esta dirección queda vigilada, aún sin bloquear",
-    "network {net}: blocked as a whole for a short time, the automatic blocks are at their ceiling ({n} of its addresses already in)":
-        "red {net}: bloqueada entera por poco tiempo, los bloqueos automáticos están en su techo ({n} de sus direcciones ya dentro)",
-    "covered by the block of its network {net} for a short time (the automatic blocks are at their ceiling)":
-        "cubierta por el bloqueo de su red {net} por poco tiempo (los bloqueos automáticos están en su techo)",
     "already covered by the block of its network {net}":
         "ya cubierta por el bloqueo de su red {net}",
     "                 ⚠ the block sets could not be rebuilt with their element ceiling: {error}  ·  arx doctor":
@@ -10082,4 +10084,14 @@ ES = {
         "ya frenada en el núcleo",
     "automatic blocks are at their ceiling with stronger evidence: new SSH connections from this address are slowed down in the kernel ({d})":
         "los bloqueos automáticos están en su techo con pruebas más fuertes: las conexiones SSH nuevas desde esta dirección se frenan en el núcleo ({d})",
+    "someone this server knows logs in from this address: new SSH connections from it are slowed down in the kernel ({d}); its open sessions and other services go on · if it is yours:  arx unblock {ip}":
+        "alguien que este servidor conoce entra desde esta dirección: sus conexiones SSH nuevas se frenan en el núcleo ({d}); sus sesiones abiertas y sus demás servicios siguen · si es tuya:  arx unblock {ip}",
+    "automatic blocks are at their ceiling with stronger evidence: new SSH connections from its network {net} are slowed down in the kernel, with one limit for the whole network ({d})":
+        "los bloqueos automáticos están en su techo con pruebas más fuertes: las conexiones SSH nuevas desde su red {net} se frenan en el núcleo, con un solo límite para toda la red ({d})",
+    "someone this server knows logs in from this address: new SSH connections from it are slowed down by ufw ({d}); its open sessions and other services go on · if it is yours:  arx unblock {ip}":
+        "alguien que este servidor conoce entra desde esta dirección: ufw frena sus conexiones SSH nuevas ({d}); sus sesiones abiertas y sus demás servicios siguen · si es tuya:  arx unblock {ip}",
+    "IP {ip} already has a rule of yours in ufw: left as it is":
+        "la IP {ip} ya tiene una regla tuya en ufw: se deja como está",
+    "this address already has a rule of yours in ufw for SSH: left as it is":
+        "esta dirección ya tiene una regla tuya de ufw para SSH: se deja como está",
 }
