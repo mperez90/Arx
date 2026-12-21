@@ -368,7 +368,7 @@ _NO_PLAN = (
     "privileged_files", "recovery", "remote_breakglass", "repo_key_untrusted", "repo_unauthenticated",
     "root_unexplained", "self_accounts", "self_authorized", "self_check_unavailable", "self_permit",
     "self_secrets_read", "self_state_unsaved", "self_unsigned_build", "self_writes_untaken", "sensitive_denied",
-    "suid_scope_added", "unverified_change", "valuable_brake",
+    "smbd_untrusted", "suid_scope_added", "unverified_change", "valuable_brake",
     "valuable_no_snapshot", "valuable_refused", "web_inprocess_code"
 )
 

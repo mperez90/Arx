@@ -28,6 +28,12 @@ devuelve con una llamada al sistema que un filtro de llamadas no deja hacer: eso
 con una copia de la biblioteca y un proceso aparte con ese filtro (una vez por arranque). Solo el
 smbd de este sistema, de root, con bibliotecas de root (T5); uno en un contenedor no (T6). Si cambia la biblioteca, se
 vuelve a poner en el barrido siguiente (T4). Lo que no se puede se dice en doctor y en `arx status` (T7).
+
+El smbd principal entra en el mapa del núcleo (y sus hijos cuentan) solo si en cada barrido: su entorno no lleva
+LD_PRELOAD, LD_LIBRARY_PATH ni LD_AUDIT; nadie lo traza (TracerPid 0); su ejecutable y todo lo ejecutable que tiene
+cargado son ficheros intactos de paquetes verificados (pkgseal; la cabecera firmada en rpm) o de la propia Samba si no
+es de paquete; y no tiene memoria ejecutable anónima, memfd ni ficheros borrados. Si no, sale un aviso
+(smbd_untrusted), salvo por lo que aún no se puede juzgar (un paquete por verificar), que solo se dice en status.
 """
 from __future__ import annotations
 
@@ -54,6 +60,10 @@ HELPER_MAP_DELETE = 3
 HELPER_CURRENT_TASK, HELPER_PROBE_READ_KERNEL = 35, 113
 SMBD_COMM = 0x64626D73   # «smbd»: los 4 primeros bytes del nombre del hilo, en little endian
 MAX_EXES = 16
+TRUST_ENV = (b"LD_PRELOAD", b"LD_LIBRARY_PATH", b"LD_AUDIT")
+SPECIAL_MAPS = ("[vdso]", "[vsyscall]", "[uprobes]", "[vectors]", "[sigpage]")   # del núcleo, no código cargado
+TRUST_LEVELS = ("signed", "launchpad", "tofu", "accepted")   # pkgseal: lo que se puede comparar con lo sellado
+QUIET = ("pending", "unproven")                               # sin aviso: aún no se puede juzgar
 NR_URETPROBE = 335       # x86_64 (Linux 6.11+): la llamada al sistema con la que vuelve una sonda de vuelta
 # Samba (auth/common_auth.h, lib/tsocket): auth_usersupplied_info.remote_host (+8) → tsocket_address.private_data (+16)
 # → tsocket_address_bsd.u (+8): una sockaddr_in (familia, puerto, IPv4 en +4) o sockaddr_in6 (IPv6 en +8). Iguales en
@@ -75,9 +85,11 @@ SHSTK_OK = (6, 11)     # x86: desde aquí el núcleo devuelve una sonda de vuelt
 SECCOMP_OK = (6, 14)   # x86: la llamada al sistema con la que vuelve la sonda pasa los filtros de llamadas (antes, se
                        # prueba en este núcleo: puede venir con el arreglo o vivir aún con la trampa de int3)
 STATE = "smbprobe.json"
+PROC = "/proc"
 SYSTEM_DIRS = ("/usr/", "/lib/", "/lib64/", "/opt/")
 _live: dict = {"map": None, "prog": None, "perf": None, "peer": None, "ips": None, "eprog": None, "eperf": None,
                "exes": None, "exe_keys": set(), "mains": None, "main_keys": set(), "lineage": False,
+               "trusted": None, "untrusted": {}, "trust_ms": None,
                "lib": None, "ino": None, "at": -1e9, "retry": RETRY_S, "why": None, "mode": None, "known": False}
 _layout = {"ok": 0, "bad": 0}
 _last: dict[int, int] = {}          # tgid → lo ya leído de su contador (por proceso)
@@ -246,7 +258,9 @@ def genuine(pid: int) -> bool:
         ppid = int(_status(pid).get("PPid", "0"))
     except ValueError:
         return False
-    return ppid > 1 and _is_smbd(ppid)
+    if not (ppid > 1 and _is_smbd(ppid)):
+        return False
+    return _live.get("trusted") is None or ppid in _live["trusted"]   # el principal, admitido (_fill_mains)
 
 
 def main_smbd() -> tuple[int | None, bool]:
@@ -726,7 +740,8 @@ def _close() -> None:
             except OSError:
                 pass
         _live[k] = None
-    _live.update(lib=None, ino=None, mode=None, exe_keys=set(), main_keys=set(), lineage=False)
+    _live.update(lib=None, ino=None, mode=None, exe_keys=set(), main_keys=set(), lineage=False, trusted=None,
+                 untrusted={})
     _last.clear()
 
 
@@ -825,7 +840,7 @@ def _attach(pid: int, rc: int) -> bool:
             _live["exes"] = bpflsm.map_create(16, 4, MAX_EXES, b"arx_smb_exes")
             _live["mains"] = bpflsm.map_create(4, 4, MAX_EXES, b"arx_smb_mains")
             _fill_exes(pid)
-            _fill_mains(pid)
+        _fill_mains(pid)   # también sin BTF: lo que cuenta en espacio de usuario necesita un principal admitido
         exes, mains = _live["exes"], _live["mains"]
         arg = ARG2_OFF.get(platform.machine())
         if arg is not None:   # la dirección del cliente, al entrar: sin carrera con un proceso que ya salió
@@ -907,11 +922,140 @@ def mains(pid: int | None) -> set[int]:
     return out
 
 
+_verdicts: dict[str, tuple[tuple, str]] = {}   # ruta → (firma del fichero y del sello, veredicto)
+
+
+def _sig(path: str) -> tuple | None:
+    try:
+        st = os.stat(path)
+    except OSError:
+        return None
+    seal = None
+    try:
+        seal = os.stat(config.state_dir() / "pkgseal.json").st_mtime_ns
+    except (OSError, ValueError):
+        pass
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns, seal)
+
+
+def file_verdicts(paths: list[str], own: str | None = None) -> dict[str, str]:
+    """{ruta: «ok» | «unowned» | «changed» | «unsigned» | «pending» | «unproven»}: ¿es el fichero que trajo un paquete
+    verificado (pkgseal en deb; la cabecera firmada en rpm)? `own`: el prefijo de una Samba que no es de paquete
+    (/usr/local/samba): lo suyo vale si es de root en un directorio del sistema. Cada fichero se juzga una vez mientras
+    no cambie él ni el sello."""
+    from arx.modules import pkgdb, pkgseal, provenance
+    out: dict[str, str] = {}
+    todo = []
+    for p in dict.fromkeys(paths):
+        sig = _sig(p)
+        hit = _verdicts.get(p)
+        if sig is not None and hit and hit[0] == sig:
+            out[p] = hit[1]
+        else:
+            todo.append((p, sig))
+    if not todo:
+        return out
+    try:
+        owners = pkgdb.owners([p for p, _s in todo])
+    except Exception:  # noqa: BLE001 - sin respuesta de la base de paquetes: no se puede juzgar
+        owners = None
+    rpm = pkgdb.backend() == "rpm"
+    for p, sig in todo:
+        if owners is None:
+            out[p] = "pending"
+            continue
+        pkg = owners.get(p)
+        if not pkg:
+            v = "ok" if own and os.path.realpath(p).startswith(os.path.realpath(own).rstrip("/") + "/") \
+                and _root_file(p) else "unowned"
+        else:
+            lvl = None if rpm else pkgseal.level(pkg)
+            if not rpm and lvl not in TRUST_LEVELS:
+                v = "pending" if lvl in (None, "pending") else "unsigned"
+            else:
+                ok = provenance.intact(p, pkg)
+                v = "ok" if ok is True else "changed" if ok is False else "unproven"
+        out[p] = v
+        if sig is not None and v != "pending":
+            while len(_verdicts) > 2048:
+                _verdicts.pop(next(iter(_verdicts)))
+            _verdicts[p] = (sig, v)
+    return out
+
+
+def main_trust(pid: int) -> list[tuple[str, dict]]:
+    """Hallazgo de la octava revisión: ¿se puede admitir este smbd principal? [(código, datos)] de lo que no cumple;
+    vacío si cumple. Su entorno sin LD_PRELOAD, LD_LIBRARY_PATH ni LD_AUDIT; sin nadie que lo traza (TracerPid 0);
+    su ejecutable y todo lo ejecutable que tiene cargado, ficheros de paquetes verificados (o de la propia Samba si no
+    es de paquete), sin memoria ejecutable anónima, memfd ni ficheros borrados."""
+    why: list[tuple[str, dict]] = []
+    try:
+        with open(f"{PROC}/{pid}/environ", "rb") as f:
+            env = f.read(1 << 20).split(b"\0")
+    except OSError:
+        return [("unreadable", {"what": "environ"})]
+    for item in env:
+        k, _, v = item.partition(b"=")
+        if k in TRUST_ENV and v.strip():
+            why.append(("env", {"var": k.decode("ascii", "replace")}))
+    tracer = _status(pid).get("TracerPid", "0")
+    if tracer != "0":
+        why.append(("traced", {"tracer": tracer}))
+    exe = _exe(pid) or ""
+    try:
+        with open(f"{PROC}/{pid}/maps", encoding="utf-8", errors="replace", newline="\n") as f:
+            lines = f.read().split("\n")
+    except OSError:
+        return why + [("unreadable", {"what": "maps"})]
+    files: list[str] = []
+    for line in lines:
+        part = line.split(None, 5)
+        if len(part) < 5 or "x" not in part[1]:
+            continue
+        path = part[5].strip() if len(part) > 5 else ""
+        if path in SPECIAL_MAPS:
+            continue
+        if not path or path.startswith("["):
+            why.append(("anon_exec", {"range": part[0], "name": path or "-"}))
+        elif path.startswith("/memfd:"):
+            why.append(("memfd", {"path": path}))
+        elif path.endswith(" (deleted)"):
+            why.append(("deleted", {"path": path.removesuffix(" (deleted)")}))
+        elif path not in files:
+            files.append(path)
+    if exe.endswith(" (deleted)"):
+        why.append(("deleted", {"path": exe.removesuffix(" (deleted)")}))
+    elif exe and exe not in files:
+        files.insert(0, exe)
+    own = None
+    if exe and not exe.endswith(" (deleted)"):
+        from arx.modules import pkgdb
+        try:
+            if not pkgdb.owner(exe) and _root_file(exe):
+                own = os.path.dirname(os.path.dirname(exe))   # /usr/local/samba/sbin/smbd → /usr/local/samba
+        except Exception:  # noqa: BLE001
+            own = None
+    if own in ("/", "/usr", "/usr/local", "/opt"):
+        own = None   # una Samba propia vive en su prefijo, no en todo /usr
+    for path, v in file_verdicts(files, own).items():
+        if v != "ok":
+            why.append(("exe" if path == exe else "lib", {"path": path, "state": v}))
+    return why
+
+
 def _fill_mains(pid: int | None) -> None:
+    """Los principales de verdad, en el mapa del núcleo: solo los que pasan main_trust (el resto, con su porqué, en
+    _live["untrusted"], para el aviso, doctor y status)."""
     from arx.modules import bpflsm
+    t0 = time.monotonic()
+    cand = set(list(mains(pid))[:MAX_EXES])
+    bad = {k: why for k in cand if (why := main_trust(k))}
+    want = cand - set(bad)
+    _live["trust_ms"] = round((time.monotonic() - t0) * 1000, 1)
+    _live["trusted"], _live["untrusted"] = want, bad
+    _note_trust(bad)
     if _live.get("mains") is None:
         return
-    want = set(list(mains(pid))[:MAX_EXES])
     for k in _live["main_keys"] - want:
         bpflsm.map_delete(_live["mains"], struct.pack("<I", k))
         _live["main_keys"].discard(k)
@@ -921,6 +1065,58 @@ def _fill_mains(pid: int | None) -> None:
             _live["main_keys"].add(k)
         except Exception:  # noqa: BLE001
             continue
+
+
+def _note_trust(bad: dict) -> None:
+    st = status()
+    codes = sorted({(c, a.get("path") or a.get("var") or a.get("range") or "") for why in bad.values() for c, a in why})
+    want = [list(x) for x in codes[:16]]
+    if st.get("untrusted", []) != want:
+        st["untrusted"] = want
+        try:
+            config.write_json(config.state_dir() / STATE, st)
+        except OSError:
+            pass
+
+
+def findings() -> list[dict]:
+    """El aviso: un smbd principal que no se admite (salvo lo que aún no se puede juzgar, QUIET)."""
+    out = []
+    for pid, why in sorted((_live.get("untrusted") or {}).items()):
+        loud = [(c, a) for c, a in why if not (c in ("lib", "exe") and a.get("state") in QUIET)]
+        if not loud:
+            continue
+        sev = "low" if all(c == "deleted" for c, _a in loud) else "high"
+        detail = tr("Samba's refusals are not counted inside smbd: its main process ({pid}) is not trusted: {why}",
+                    pid=pid, why="; ".join(trust_text(c, a) for c, a in loud[:6]))
+        out.append({"sev": sev, "kind": "smbd_untrusted", "detail": detail,
+                    "why": tr("a main smbd started with an injected library, traced, or running code that is not from "
+                              "its packages could make its children count refusals for anyone"),
+                    "target": {"pid": pid, "exe": _exe(pid), "service": "smb"},
+                    "fp_key": "smbd_untrusted|" + "|".join(sorted({f"{c}:{a.get('path') or a.get('var') or ''}"
+                                                                    for c, a in loud}))})
+    return out
+
+
+def trust_text(code: str, a: dict) -> str:
+    st = {"unowned": tr("it is not from any package"), "changed": tr("changed since its package installed it"),
+          "unsigned": tr("its package is not verified against a signature"),
+          "pending": tr("its package is not verified yet"), "unproven": tr("it cannot be proven intact")}
+    if code == "env":
+        return tr("started with {var} in its environment", var=_v(a, "var"))
+    if code == "traced":
+        return tr("traced by process {tracer}", tracer=_v(a, "tracer"))
+    if code == "anon_exec":
+        return tr("executable memory that is not a file ({range})", range=_v(a, "range"))
+    if code == "memfd":
+        return tr("code from a memory file ({path})", path=_v(a, "path"))
+    if code == "deleted":
+        return tr("uses a file replaced on disk, restart smbd ({path})", path=_v(a, "path"))
+    if code == "exe":
+        return tr("its executable {path}: {state}", path=_v(a, "path"), state=st.get(a.get("state"), "?"))
+    if code == "lib":
+        return tr("the library {path}: {state}", path=_v(a, "path"), state=st.get(a.get("state"), "?"))
+    return tr("its {what} cannot be read", what=_v(a, "what"))
 
 
 def _to_process(n: int) -> None:
@@ -1131,8 +1327,15 @@ def why_text(st: dict | None = None) -> str:
 
 
 def mode_text(st: dict | None = None) -> str:
-    """Cómo se cuenta dentro de smbd, traducido (y por qué no por dirección, si es el caso)."""
+    """Cómo se cuenta dentro de smbd, traducido (y por qué no por dirección, si es el caso; y si el smbd principal no
+    se admite, que no cuenta y por qué)."""
     st = status() if st is None else st
     text = _fmt(MODE, st.get("mode"), st.get("mode_args")) or ""
     why = _fmt(MODE_WHY, st.get("mode_why"), st.get("mode_args"))
-    return f"{text} ({why})" if text and why else text
+    text = f"{text} ({why})" if text and why else text
+    bad = [x for x in (st.get("untrusted") or []) if isinstance(x, list) and len(x) == 2 and isinstance(x[0], str)]
+    if bad:
+        text += " · " + tr("nothing counts while the main smbd is not trusted: {why}",
+                           why="; ".join(trust_text(c, {"path": d, "var": d, "range": d, "tracer": d, "what": d,
+                                                        "state": "?"}) for c, d in bad[:4]))
+    return text

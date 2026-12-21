@@ -19,12 +19,17 @@ Necesita root (una VM desechable) y Samba (smbd y smbclient; impacket, si está,
      que forja rechazos para la IP del cliente: no suman (no nacen del smbd principal; hallazgo 2);
   D3. (con strace) con el smbd principal bajo ptrace, los rechazos de sus hijos no suman; y con un hijo bajo ptrace,
      tampoco los de su conexión; sin ptrace, vuelven a contar (hallazgo 2);
+  D4. un smbd principal arrancado con LD_PRELOAD, y uno al que se le inyecta (con gdb) memoria ejecutable anónima, no
+     entran en el mapa: sus hijos no suman y sale el aviso; reiniciado limpio, vuelven a contar. Y lo que cuesta
+     admitirlo en cada barrido (la primera vez y las siguientes);
   E. (con impacket) 12 contraseñas malas en UNA conexión abierta cuentan sin que haga falta la conexión completa
      anotada: el socket del proceso smbd lo confirma.
 
 Uso:  sudo python3 lab/lim-varios/smbprobe_lab.py /ruta/al/repo
 Debe salir:  ── N pasan, 0 fallan
 """
+from __future__ import annotations
+
 import os
 import platform
 import shutil
@@ -255,6 +260,98 @@ def traced(ports: set) -> None:
         hold.wait(timeout=60)
 
 
+def _unit() -> str:
+    for u in ("smbd", "smb"):
+        if sh(["systemctl", "cat", f"{u}.service"]).returncode == 0:
+            return u
+    return "smbd"
+
+
+def _restart(unit: str) -> None:
+    sh(["systemctl", "daemon-reload"])
+    sh(["systemctl", "restart", unit])
+    for _ in range(30):
+        if sh(f"ip netns exec {NS} timeout 3 bash -c 'echo > /dev/tcp/{HOST}/445'").returncode == 0:
+            return
+        time.sleep(1)
+
+
+def _fails(n: int = 12) -> None:
+    for k in range(n):
+        sh(["ip", "netns", "exec", NS, "smbclient", "-L", f"//{HOST}", "-U", f"{USER}%mal{k}", "-m", "SMB3"],
+           stdin=subprocess.DEVNULL, timeout=60)
+    time.sleep(2)
+
+
+def injected(ports: set) -> None:
+    """D4: el principal con LD_PRELOAD y el principal con memoria ejecutable anónima inyectada."""
+    from arx.modules import smbprobe
+    pid, _o = smbprobe.main_smbd()
+    smbprobe._verdicts.clear()
+    t0 = time.monotonic()
+    smbprobe.main_trust(pid)
+    cold = (time.monotonic() - t0) * 1000
+    t0 = time.monotonic()
+    for _ in range(10):
+        smbprobe.main_trust(pid)
+    warm = (time.monotonic() - t0) * 100
+    print(f"  · admitir al principal: {cold:.0f} ms la primera vez, {warm:.1f} ms cada barrido después", flush=True)
+    unit = _unit()
+    so = os.path.join(WORK, "forja.so")
+    if os.path.exists(so):
+        lib = "/usr/local/lib/arxlab-preload.so"
+        os.makedirs("/usr/local/lib", exist_ok=True)
+        shutil.copyfile(so, lib)
+        drop = f"/etc/systemd/system/{unit}.service.d/arxlab.conf"
+        os.makedirs(os.path.dirname(drop), exist_ok=True)
+        with open(drop, "w") as f:
+            f.write(f"[Service]\nEnvironment=LD_PRELOAD={lib}\n")
+        try:
+            _restart(unit)
+            smbprobe.ensure()
+            main, _o = smbprobe.main_smbd()
+            why = [c for c, _a in (smbprobe._live.get("untrusted") or {}).get(main, [])]
+            _fails()
+            got, _s = smbprobe.take(ports, assured=lambda: {CLIENT})
+            alert = [f["kind"] for f in smbprobe.findings()]
+            check("D4. un principal arrancado con LD_PRELOAD no entra: sus hijos no suman y sale el aviso",
+                  "env" in why and not got.get(CLIENT) and "smbd_untrusted" in alert, f"{why} · {got} · {alert}")
+        finally:
+            os.unlink(drop)
+            os.unlink(lib)
+            _restart(unit)
+    else:
+        print("  · D4: sin compilador de C, no se prueba el principal con LD_PRELOAD", flush=True)
+    gdb = shutil.which("gdb")
+    if gdb:
+        main, _o = smbprobe.main_smbd()
+        r = sh([gdb, "-p", str(main), "-batch", "-ex", "call (void*)mmap(0, 4096, 7, 0x22, -1, 0)"], timeout=120)
+        if "0xffffffffffffffff" in (r.stdout or "") or "(void *) 0x" not in (r.stdout or ""):
+            print("  · D4: la memoria no se pudo inyectar aquí (mmap dio error en smbd: SELinux u otra política lo "
+                  "impide), no hay nada que detectar", flush=True)
+            _restart(unit)
+            gdb = ""
+    if gdb:
+        try:
+            smbprobe.ensure()
+            why = [c for c, _a in (smbprobe._live.get("untrusted") or {}).get(main, [])]
+            _fails()
+            got, _s = smbprobe.take(ports, assured=lambda: {CLIENT})
+            check("D4. un principal con memoria ejecutable anónima inyectada no entra: sus hijos no suman",
+                  "anon_exec" in why and not got.get(CLIENT), f"{why} · {got} · gdb {r.returncode}")
+        finally:
+            _restart(unit)
+    elif gdb is None:
+        print("  · D4: sin gdb, no se prueba la memoria inyectada", flush=True)
+    smbprobe.ensure()
+    main, _o = smbprobe.main_smbd()
+    _fails()
+    got, _s = smbprobe.take(ports, assured=lambda: {CLIENT})
+    check("D4. reiniciado limpio, el principal entra y sus hijos vuelven a contar",
+          main in (smbprobe._live.get("trusted") or set()) and got.get(CLIENT, 0) >= 12,
+          f"{got} · {smbprobe._live.get('untrusted')}")
+
+
 def main() -> int:
     from arx.modules import bpflsm, smbprobe
     k = platform.release()
@@ -288,6 +385,11 @@ def main() -> int:
     pid, _o = smbprobe.main_smbd()
     where = smbprobe.locate(pid) if pid else ()
     res, _why = smbprobe.seccomp_test(where[0], where[1]) if len(where) == 4 else (None, {})
+    if True:   # el sello de los paquetes (TOFU) y las llaves fijadas: lo que mira la admisión del principal
+        from arx.modules import pkgseal
+        t0 = time.monotonic()
+        pkgseal.update(record=lambda e: None, download=False)
+        print(f"  · pkgseal: sellado en {time.monotonic() - t0:.1f} s", flush=True)
     ok = smbprobe.ensure()
     sp = smbprobe.status()
     check("A2. la vuelta de la sonda no para a un proceso con filtro de llamadas, o no se pone y se dice por qué",
@@ -335,6 +437,7 @@ def main() -> int:
 
     preload(lib, ports)
     traced(ports)
+    injected(ports)
     try:
         import impacket  # noqa: F401
     except ImportError:

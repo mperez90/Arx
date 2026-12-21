@@ -10374,4 +10374,34 @@ ES = {
         'no se pudo probar si este núcleo ({kernel}) deja volver de una sonda a un proceso con filtro de llamadas ({reason}): Arx no pone ninguna hasta poder probarlo',
     'without BTF, a refusal counts only while its smbd is still alive with that connection':
         'sin BTF, un rechazo solo cuenta mientras su smbd sigue vivo con esa conexión',
+    'its {what} cannot be read':
+        'no se puede leer su {what}',
+    "Samba's refusals are not counted inside smbd: its main process ({pid}) is not trusted: {why}":
+        'los rechazos de Samba no se cuentan dentro de smbd: su proceso principal ({pid}) no es de fiar: {why}',
+    'it is not from any package':
+        'no es de ningún paquete',
+    'its package is not verified against a signature':
+        'su paquete no está verificado contra una firma',
+    'its package is not verified yet':
+        'su paquete aún no está verificado',
+    'it cannot be proven intact':
+        'no se puede probar que esté intacto',
+    'started with {var} in its environment':
+        'arrancado con {var} en su entorno',
+    'traced by process {tracer}':
+        'trazado por el proceso {tracer}',
+    'executable memory that is not a file ({range})':
+        'memoria ejecutable que no es de un fichero ({range})',
+    'code from a memory file ({path})':
+        'código de un fichero en memoria ({path})',
+    'uses a file replaced on disk, restart smbd ({path})':
+        'usa un fichero sustituido en disco; reinicia smbd ({path})',
+    'its executable {path}: {state}':
+        'su ejecutable {path}: {state}',
+    'the library {path}: {state}':
+        'la biblioteca {path}: {state}',
+    'nothing counts while the main smbd is not trusted: {why}':
+        'no cuenta nada mientras el smbd principal no sea de fiar: {why}',
+    'a main smbd started with an injected library, traced, or running code that is not from its packages could make its children count refusals for anyone':
+        'un smbd principal arrancado con una biblioteca inyectada, trazado o con código que no es de sus paquetes podría hacer que sus hijos contasen rechazos para cualquiera',
 }

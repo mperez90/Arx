@@ -547,6 +547,9 @@ def sweep(now: float | None = None, flows=None, read=None, local=None, accepted=
     failing_nft = set(fail_hot)
     guest_hot = set(guests(read)) if metered else set()
     probe, shared = _probe_counts(now, probe_fn, read)
+    if probe_fn is None:   # el aviso de un smbd principal que no se admite (smbprobe.main_trust)
+        from arx.modules import smbprobe
+        out += smbprobe.findings()
     fail_hot |= {ip for ip, (recent, _hour) in probe.items() if recent >= FAIL_BURST} | guest_hot
     long_fail = {ip for ip, (_recent, hour) in probe.items() if hour >= FAIL_HOUR_MIN * 2}
     for ip in [k for k, v in _seen.items() if not any(now - t <= VERIFY_WINDOW_S for t in v.values())]:
