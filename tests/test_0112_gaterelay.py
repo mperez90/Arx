@@ -2383,6 +2383,7 @@ class RevGatepin8(unittest.TestCase):
                 mock.patch.object(bpflsm, "prog_load", lambda insns, btf_id, name: (100, "")), \
                 mock.patch.object(bpflsm, "attach", lambda pfd: (order.append("attach"), 200)[1]), \
                 mock.patch.object(bpflsm, "obj_pin", lambda fd, path: pinned.append(path)), \
+                mock.patch.object(bpflsm.os, "unlink", lambda p: None), \
                 mock.patch.object(bpflsm.os, "replace", lambda a, b: (order.append(("replace", os.path.basename(b))))), \
                 mock.patch.object(bpflsm.os, "close", lambda fd: None), \
                 mock.patch.object(bpflsm, "SEC_PROGRAMS", [(h, l, (lambda off, m: b""), b"x")
