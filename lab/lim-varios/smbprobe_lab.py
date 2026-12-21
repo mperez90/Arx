@@ -10,10 +10,15 @@ Necesita root (una VM desechable) y Samba (smbd y smbclient; impacket, si está,
   C. 12 contraseñas malas desde 198.51.100.242 (un espacio de red propio, con smbclient) cuentan para esa IP, que
      completó sus conexiones, y para ninguna otra;
   A2. un proceso con un filtro de llamadas al sistema que no deja hacer la de la vuelta de una sonda (uretprobe, x86
-     6.11+) sobrevive a ella en este núcleo; si no, la sonda no se pone (B2);
+     6.11+) sobrevive a ella en este núcleo; si muere, o si no se pudo probar, la sonda no se pone y se dice cuál de
+     las dos (B2; hallazgo 3 de la séptima revisión);
   D. otro proceso que carga la biblioteca de Samba y llama a la función no suma nada para nadie: ni desde una cuenta
      sin privilegios, ni desde root con un nombre de hilo «smbd…», vivo o ya salido y con la IP de un cliente de
      verdad (T1, B1: con BTF, el núcleo mira que el ejecutable sea el de smbd);
+  D2. (con un compilador de C) el binario de verdad de smbd, y un enlace duro suyo, con LD_PRELOAD de una biblioteca
+     que forja rechazos para la IP del cliente: no suman (no nacen del smbd principal; hallazgo 2);
+  D3. (con strace) con el smbd principal bajo ptrace, los rechazos de sus hijos no suman; y con un hijo bajo ptrace,
+     tampoco los de su conexión; sin ptrace, vuelven a contar (hallazgo 2);
   E. (con impacket) 12 contraseñas malas en UNA conexión abierta cuentan sin que haga falta la conexión completa
      anotada: el socket del proceso smbd lo confirma.
 
@@ -102,6 +107,154 @@ import time; time.sleep(float(sys.argv[4]))
 """
 
 
+PRELOAD_C = r"""
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdlib.h>
+#include <unistd.h>
+#include <arpa/inet.h>
+#include <netinet/in.h>
+typedef uint32_t (*auth_fn)(void *, void *, void *, void *, void *);
+__attribute__((constructor)) static void forja(void) {
+    const char *lib = getenv("ARXLAB_LIB"), *ip = getenv("ARXLAB_IP");
+    if (!lib || !ip) return;
+    void *h = dlopen(lib, RTLD_NOW);
+    if (!h) _exit(2);
+    auth_fn f = (auth_fn)dlsym(h, "auth_check_ntlm_password");
+    if (!f) _exit(3);
+    static unsigned char bsd[48];
+    struct sockaddr_in *sin = (struct sockaddr_in *)(bsd + 8);
+    sin->sin_family = AF_INET;
+    inet_pton(AF_INET, ip, &sin->sin_addr);
+    void *ta[3] = {0, 0, bsd};
+    void *ui[8] = {0, ta};
+    for (int i = 0; i < 60; i++) f(0, 0, ui, 0, 0);
+    if (write(1, "forja\n", 6) < 0) _exit(4);
+    _exit(0);
+}
+"""
+
+HOLD = r"""
+import sys
+from impacket.smbconnection import SMBConnection, SessionError
+c = SMBConnection(sys.argv[1], sys.argv[1], sess_port=445, timeout=15)
+print("listo", flush=True)
+sys.stdin.readline()
+fails = 0
+for i in range(int(sys.argv[3])):
+    try:
+        c.login(sys.argv[2], "mal%d" % i)
+    except SessionError:
+        fails += 1
+print(fails, flush=True)
+sys.stdin.readline()
+"""
+
+
+def preload(lib: str, ports: set) -> None:
+    """D2: el binario de verdad y un enlace duro suyo, con LD_PRELOAD."""
+    from arx.modules import sensors, smbprobe
+    cc = shutil.which("cc") or shutil.which("gcc")
+    exe = next((p for p in sensors.SMBD_EXES if os.path.basename(p) == "smbd" and os.path.exists(p)), None)
+    if not cc or not exe:
+        print("  · D2: sin compilador de C, no se prueba LD_PRELOAD", flush=True)
+        return
+    src, so = os.path.join(WORK, "forja.c"), os.path.join(WORK, "forja.so")
+    with open(src, "w") as f:
+        f.write(PRELOAD_C)
+    if sh([cc, "-shared", "-fPIC", "-O0", "-o", so, src, "-ldl"]).returncode != 0:
+        check("D2. LD_PRELOAD sobre smbd", False, "no compila")
+        return
+    link = os.path.join(os.path.dirname(exe), "smbdarxlab")
+    outs = []
+    try:
+        os.link(exe, link)
+    except OSError:
+        link = None
+    env = {**os.environ, "LD_PRELOAD": so, "ARXLAB_LIB": lib, "ARXLAB_IP": CLIENT}
+    try:
+        for path in [exe] + ([link] if link else []):
+            outs.append(subprocess.run([path, "-V"], env=env, capture_output=True, text=True, timeout=60,
+                                       check=False).stdout)
+    finally:
+        if link:
+            os.unlink(link)
+    got, shared = smbprobe.take(ports, assured=lambda: {CLIENT})
+    check("D2. el smbd de verdad, y un enlace duro suyo, con LD_PRELOAD no suman",
+          all("forja" in o for o in outs) and got == {} and shared == {},
+          f"{len(outs)} forjas · {got} · linaje en el núcleo: {'sí' if smbprobe._live.get('lineage') else 'no'}")
+
+
+def _child_of(ip: str) -> int | None:
+    from arx.modules import smbprobe
+    main, _o = smbprobe.main_smbd()
+    for p in (int(x) for x in os.listdir("/proc") if x.isdigit()):
+        try:
+            if smbprobe.genuine(p) and ip in (smbprobe.clients(p, {139, 445}) or set()):
+                return p
+        except OSError:
+            continue
+    return None
+
+
+def traced(ports: set) -> None:
+    """D3: el principal bajo ptrace, y un hijo bajo ptrace."""
+    from arx.modules import smbprobe
+    st = shutil.which("strace")
+    main, _o = smbprobe.main_smbd()
+    if not st or not main:
+        print("  · D3: sin strace, no se prueba ptrace", flush=True)
+        return
+    tr = subprocess.Popen([st, "-p", str(main), "-o", "/dev/null"], stdout=subprocess.DEVNULL,
+                          stderr=subprocess.DEVNULL)
+    time.sleep(1.5)
+    try:
+        for n in range(12):
+            sh(["ip", "netns", "exec", NS, "smbclient", "-L", f"//{HOST}", "-U", f"{USER}%mal{n}", "-m", "SMB3"],
+               stdin=subprocess.DEVNULL, timeout=60)
+        time.sleep(2)
+        under, _s = smbprobe.take(ports, assured=lambda: {CLIENT})
+    finally:
+        tr.terminate()
+        tr.wait(timeout=30)
+    for n in range(12):
+        sh(["ip", "netns", "exec", NS, "smbclient", "-L", f"//{HOST}", "-U", f"{USER}%mal{n}", "-m", "SMB3"],
+           stdin=subprocess.DEVNULL, timeout=60)
+    time.sleep(2)
+    after, _s = smbprobe.take(ports, assured=lambda: {CLIENT})
+    check("D3. con el smbd principal bajo ptrace no suman sus hijos; sin ptrace, sí",
+          not under.get(CLIENT) and after.get(CLIENT, 0) >= 12, f"bajo ptrace {under} · después {after}")
+    try:
+        import impacket  # noqa: F401
+    except ImportError:
+        return
+    hold = subprocess.Popen(["ip", "netns", "exec", NS, sys.executable, "-c", HOLD, HOST, USER, "12"],
+                            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        if hold.stdout.readline().strip() != "listo":
+            check("D3. un hijo bajo ptrace", False, hold.stderr.read()[-200:])
+            return
+        child = _child_of(CLIENT)
+        tr = subprocess.Popen([st, "-p", str(child), "-o", "/dev/null"], stdout=subprocess.DEVNULL,
+                              stderr=subprocess.DEVNULL)
+        time.sleep(1.5)
+        hold.stdin.write("\n")
+        hold.stdin.flush()
+        fails = hold.stdout.readline().strip()
+        got, _s = smbprobe.take(ports, assured=set)
+        tr.terminate()
+        tr.wait(timeout=30)
+        check("D3. con un hijo bajo ptrace no suman los rechazos de su conexión", fails == "12" and not got.get(CLIENT),
+              f"hijo {child} · rechazos {fails} · {got}")
+    finally:
+        try:
+            hold.stdin.write("\n")
+            hold.stdin.flush()
+        except OSError:
+            pass
+        hold.wait(timeout=60)
+
+
 def main() -> int:
     from arx.modules import bpflsm, smbprobe
     k = platform.release()
@@ -134,15 +287,18 @@ def main() -> int:
             os.close(fd)
     pid, _o = smbprobe.main_smbd()
     where = smbprobe.locate(pid) if pid else ()
-    survives = smbprobe.seccomp_ok(where[0], where[1]) if len(where) == 4 else None
+    res, _why = smbprobe.seccomp_test(where[0], where[1]) if len(where) == 4 else (None, {})
     ok = smbprobe.ensure()
     sp = smbprobe.status()
-    check("A2. la vuelta de la sonda no para a un proceso con filtro de llamadas, o no se pone",
-          survives is True or (survives is False and sp.get("why") == "seccomp"),
-          f"{'sobrevive' if survives else 'muere'} · {smbprobe.why_text(sp) if not ok else 'sonda puesta'}")
+    check("A2. la vuelta de la sonda no para a un proceso con filtro de llamadas, o no se pone y se dice por qué",
+          res == "ok" or (res == "killed" and sp.get("why") == "seccomp")
+          or (res == "untested" and sp.get("why") == "seccomp_untested"),
+          f"{ {'ok': 'sobrevive', 'killed': 'muere', 'untested': 'no se pudo probar'}.get(res, res)} · "
+          f"{smbprobe.why_text(sp) if not ok else 'sonda puesta'}")
     if not ok:
         why = sp.get("why")
-        check("B. sin sonda, por un motivo que lo dice", why in ("shstk", "seccomp"), smbprobe.why_text(sp))
+        check("B. sin sonda, por un motivo que lo dice", why in ("shstk", "seccomp", "seccomp_untested"),
+              smbprobe.why_text(sp))
         return 0
     check("B. sonda puesta en el smbd de este sistema", True, f"{os.path.basename(str(sp.get('lib')))}: "
                                                                 f"{smbprobe.mode_text(sp)}")
@@ -177,6 +333,8 @@ def main() -> int:
           f"{got} {shared} · ejecutable mirado en el núcleo: {'sí' if gone is not None else 'no (sin BTF)'}"
           f" {nobody.stderr.strip()[-120:]}")
 
+    preload(lib, ports)
+    traced(ports)
     try:
         import impacket  # noqa: F401
     except ImportError:

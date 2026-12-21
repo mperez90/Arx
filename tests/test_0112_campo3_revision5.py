@@ -56,7 +56,7 @@ class _Live(unittest.TestCase):
         saved = dict(smbprobe._live)
         self.addCleanup(lambda: (smbprobe._live.clear(), smbprobe._live.update(saved), smbprobe._last.clear(),
                                  smbprobe._layout.update(ok=0, bad=0)))
-        smbprobe._live.update(map=MAP, peer=PEER, ips=IPS, perf=7, prog=8, eperf=9, eprog=10, known=True,
+        smbprobe._live.update(map=MAP, peer=PEER, ips=IPS, perf=7, prog=8, eperf=9, eprog=10, known=True, lineage=True,
                               mode="address", lib="/usr/lib/x/libauth-private-samba.so.0", ino=1, version="4.22")
         smbprobe._layout.update(ok=0, bad=0)
         smbprobe._last.clear()
@@ -138,7 +138,8 @@ class LayoutAndMultichannel(_Live):
         self.real.add(7000)
         self.socks[7000] = {A}
         self.fails(7000, B, 12)
-        self.assertEqual(self.take(assured=(A, B)), ({B: 12}, {}))
+        with mock.patch.object(smbprobe, "multichannel", lambda conf=None: True):
+            self.assertEqual(self.take(assured=(A, B)), ({B: 12}, {}))
         self.assertEqual(smbprobe._layout, {"ok": 0, "bad": 0})
 
     def test_t2_addresses_that_match_nothing_switch_to_counting_by_process(self):
@@ -292,15 +293,15 @@ class AttachOnlyWhereSafe(unittest.TestCase):
         with mock.patch.object(smbprobe, "_perf_open", lambda path, off, ret=True: os.open(path, os.O_RDONLY)), \
                 mock.patch.object(smbprobe.runcmd, "run", run), \
                 mock.patch.object(smbprobe, "_boot_id", lambda: "arranque-1"):
-            self.rc = -9   # el proceso con el filtro murió al volver de la función
-            self.assertFalse(smbprobe.seccomp_ok(lib, 0x10))
-            self.assertFalse(smbprobe.seccomp_ok(lib, 0x10))
+            self.rc = -31   # el proceso con el filtro murió por SIGSYS al volver de la función
+            self.assertEqual(smbprobe.seccomp_test(lib, 0x10), ("killed", {}))
+            self.assertEqual(smbprobe.seccomp_test(lib, 0x10), ("killed", {}))
             self.assertEqual(len(runs), 1)                        # una vez por arranque
             self.assertIn(str(smbprobe.NR_URETPROBE), runs[0])
             self.assertNotEqual(runs[0][-2], lib)                 # en una copia: un inodo que solo carga la prueba
             with mock.patch.object(smbprobe, "_boot_id", lambda: "arranque-2"):
                 self.rc = 0
-                self.assertTrue(smbprobe.seccomp_ok(lib, 0x10))
+                self.assertEqual(smbprobe.seccomp_test(lib, 0x10), ("ok", {}))
         self.assertEqual(sorted(os.listdir(self.tmp)), ["libauth.so", "smbprobe.json"])   # la copia, fuera
 
     def test_b2_without_it_nothing_is_attached(self):
@@ -308,7 +309,7 @@ class AttachOnlyWhereSafe(unittest.TestCase):
                 mock.patch.object(smbprobe, "samba_version", lambda pid, lib: (4, 22)), \
                 mock.patch.object(smbprobe, "_kernel", lambda: (6, 12)), \
                 mock.patch.object(smbprobe.platform, "machine", lambda: "x86_64"), \
-                mock.patch.object(smbprobe, "seccomp_ok", lambda lib, off: False), \
+                mock.patch.object(smbprobe, "seccomp_test", lambda lib, off: ("killed", {})), \
                 mock.patch("arx.modules.bpflsm.map_create", side_effect=AssertionError("enganchado")):
             self.assertFalse(smbprobe._attach(321, 80))
         self.assertEqual(smbprobe.status()["why"], "seccomp")
