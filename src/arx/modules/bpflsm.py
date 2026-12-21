@@ -1651,15 +1651,20 @@ PIN_PREFIX = "arx-sec-"  # bpffs no admite puntos en los nombres (EPERM)
 SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_SEC_FILES, b"arx_sec_files"),
                  "pins": (16, 4, MAX_PINS, b"arx_sec_pins"), "ids": (4, 4, MAX_IDS, b"arx_sec_ids"),
                  "occupied": (4, 4, 1, b"arx_sec_occ"), "tries": (4, TRIES_VALUE, MAX_DENIED, b"arx_sec_tries"),
-                 "episode": (16, 40, 16, b"arx_sec_epis")}
-SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode")
+                 "episode": (16, 40, 16, b"arx_sec_epis"), "anchors": (16, 40, 64, b"arx_sec_anchor")}
+SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchors")
 # tmpleak5: el episodio del gate sin poder guardar sus contadores (P5), donde root no lo quita con el gate parado: un
 # mapa más del conjunto, fijado en su directorio (no se quita ni se mueve) y en `ids` (solo el gate o el guardián lo
 # escriben). Clave {tipo, 0, id del episodio}: EPISODE_OPEN con {desde, sha256 de la marca de /run} mientras dura;
 # EPISODE_SEEN, el de otro conjunto (que ya no se puede escribir) que un gate ya tuvo en cuenta. Un conjunto de antes,
 # sin este mapa, sigue valiendo (opcional al adoptarlo y en el relevo)
-SEC_OPTIONAL = ("episode",)
+SEC_OPTIONAL = ("episode", "anchors")
 EPISODE_OPEN, EPISODE_SEEN = 1, 2
+# Anclas del arranque, en su propio mapa del conjunto (opcional, como `episode`): lo que un gate deja dicho al irse para
+# el siguiente de este arranque. Clave {tipo, aux, id}; valor {at, digest}. Escriben solo el gate o el guardián
+# registrados; leer lo deja el núcleo a todos. Tipos: la parada por apagado (1, y 2 ya avisada) y el traspaso de una
+# retirada con permiso (3, y 4 ya usado)
+ANCHOR_STOP_SHUTDOWN, ANCHOR_STOP_SEEN, ANCHOR_PURGE_HANDOFF, ANCHOR_PURGE_SEEN = 1, 2, 3, 4
 
 
 def pin_root() -> str:
@@ -1676,6 +1681,36 @@ def secret_sets(root: str | None = None) -> list[str]:
     except OSError:
         return []
     return [os.path.join(root, n) for n in sorted(names, key=lambda n: (len(n), n))]
+
+
+def anchor_key(kind: int, aux: int, aid: int) -> bytes:
+    return struct.pack("<IIQ", int(kind) & 0xFFFFFFFF, int(aux) & 0xFFFFFFFF, int(aid) & 0xFFFFFFFFFFFFFFFF)
+
+
+def anchor_value(at: float, digest: bytes) -> bytes:
+    return struct.pack("<d", float(at)) + bytes(digest or b"")[:32].ljust(32, b"\0")
+
+
+def anchor_entries(root: str | None = None) -> list[dict]:
+    """Las anclas de todos los conjuntos fijados (leer lo deja el núcleo a todos): [{"set", "kind", "aux", "id", "at",
+    "digest"}]. Un conjunto sin el mapa (de antes) no aporta ninguna."""
+    out = []
+    for path in secret_sets(root):
+        try:
+            fd = obj_get(os.path.join(path, "anchors"), BPF_F_RDONLY)
+        except OSError:
+            continue
+        try:
+            items = map_items(fd, 16, 40, SEC_MAP_SPECS["anchors"][2])
+        except OSError:
+            continue
+        finally:
+            os.close(fd)
+        for k, v in items.items():
+            kind, aux, aid = struct.unpack("<IIQ", k)
+            out.append({"set": path, "kind": kind, "aux": aux, "id": aid, "at": struct.unpack_from("<d", v)[0],
+                        "digest": bytes(v[8:40])})
+    return out
 
 
 def episode_key(kind: int, eid: int) -> bytes:
@@ -2279,6 +2314,18 @@ class SecretGuard:
         if fd is None:
             return False
         map_update(fd, episode_key(kind, eid), episode_value(since, sha))
+        return True
+
+    def anchor_put(self, kind: int, aux: int, aid: int, at: float, digest: bytes, only: bool = False) -> bool:
+        """Anota un ancla en este conjunto; con `only`, quita antes las demás de ese tipo. False sin el mapa."""
+        fd = self.fds.get("anchors")
+        if fd is None:
+            return False
+        if only:
+            for k in map_items(fd, 16, 40, SEC_MAP_SPECS["anchors"][2]):
+                if struct.unpack("<IIQ", k)[0] == int(kind):
+                    map_delete(fd, k)
+        map_update(fd, anchor_key(kind, aux, aid), anchor_value(at, digest))
         return True
 
     def episode_drop(self, eid: int) -> None:

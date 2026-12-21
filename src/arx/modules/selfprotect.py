@@ -24,6 +24,7 @@ import base64
 import contextlib
 import errno
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -333,14 +334,71 @@ def _missing_verdict() -> str:
     anotación en el registro encadenado): desapareció con el gate parado («forged» con TPM, «gone» sin él). Sin esos
     rastros pero con el contador del TPM pasado de cero: «previous», hubo antes una instalación de Arx y desde aquí no se
     puede comprobar cómo se quitó. Si no, una primera vez («empty»); si el TPM no contesta ahora, «unavailable» (se
-    vuelve a mirar el contador)."""
+    vuelve a mirar el contador).
+    En este mismo arranque, el conjunto fijado decide antes que el contador: con el traspaso que dejó el gate anterior
+    al quitarse Arx con permiso (y el contador donde lo dejó), una primera vez; con algún conjunto de este arranque y
+    ningún traspaso que case, desapareció con el gate parado."""
     from arx import tpmseal
     verdict = tpmseal.state_missing(GATE_SEAL)
     if verdict == "forged":
         return verdict
     if _state_traces():
         return "forged" if tpmseal.available() else "gone"
+    if verdict in ("previous", "empty"):
+        nv = (tpmseal._nv_seen() or 0) if tpmseal.available() else 0
+        matched, sets = _purge_handoff(nv)
+        if matched:
+            return "empty"
+        if sets:
+            return "forged" if tpmseal.available() else "gone"
     return verdict
+
+
+_handoff: dict = {"used": None}    # el traspaso de este arranque que tomó este gate (se da por usado en su conjunto)
+
+
+def _soft_count() -> int:
+    from arx import sdbus
+    soft = sdbus.manager_property("SoftRebootsCount")
+    return soft & 0xFFFFFFFF if isinstance(soft, int) and not isinstance(soft, bool) else 0
+
+
+def _purge_digest(what: str, boot: str | None, nv: int) -> bytes:
+    return hashlib.sha256(f"arx-purge|{what}|{boot}|{int(nv)}".encode()).digest()
+
+
+def _purge_handoff(nv: int) -> tuple[bool, bool]:
+    """(¿hay un traspaso de una retirada con permiso de este arranque que casa con el contador `nv` y nadie usó?, ¿hay
+    algún conjunto fijado?). Los conjuntos fijados no pasan de un arranque a otro (un soft-reboot sí: va su cuenta)."""
+    from arx.modules import bpflsm
+    try:
+        sets = bpflsm.secret_sets()
+        entries = bpflsm.anchor_entries() if sets else []
+    except Exception as _err:  # noqa: BLE001 - sin poder leerlos, como si hubiera conjunto y ningún traspaso
+        vitals.swallowed("selfprotect._purge_handoff", _err)
+        return False, True
+    if not sets:
+        return False, False
+    seen = {(e["aux"], e["id"], e["digest"]) for e in entries if e["kind"] == bpflsm.ANCHOR_PURGE_SEEN}
+    want, soft = _purge_digest("remove", _boot_id(), nv), _soft_count()
+    for e in entries:
+        if e["kind"] == bpflsm.ANCHOR_PURGE_HANDOFF and e["aux"] == soft and e["id"] == int(nv) and \
+                hmac.compare_digest(e["digest"], want) and (e["aux"], e["id"], e["digest"]) not in seen:
+            _handoff["used"] = e
+            return True, True
+    return False, True
+
+
+def _holds_handoff(path: str) -> bool:
+    """¿Ese conjunto guarda un traspaso de una retirada con permiso de este arranque que nadie ha usado?"""
+    from arx.modules import bpflsm
+    try:
+        entries = bpflsm.anchor_entries()
+    except Exception:  # noqa: BLE001
+        return False
+    seen = {(e["aux"], e["id"], e["digest"]) for e in entries if e["kind"] == bpflsm.ANCHOR_PURGE_SEEN}
+    return any(e["set"] == path and e["kind"] == bpflsm.ANCHOR_PURGE_HANDOFF and e["aux"] == _soft_count()
+               and (e["aux"], e["id"], e["digest"]) not in seen for e in entries)
 
 
 def _program_id() -> list | None:
@@ -2192,6 +2250,11 @@ class Keeper:
             if self.totp_inode is not None:
                 with contextlib.suppress(Exception):
                     self.sec.set_files({self._totp_guard_key()})   # el de ahora, antes de quitar los vacantes
+            used = _handoff.get("used")
+            if used:
+                # el traspaso que tomó este gate al arrancar, usado: ningún otro arranque sin estado lo vuelve a tomar
+                with contextlib.suppress(Exception):
+                    self.sec.anchor_put(bpflsm.ANCHOR_PURGE_SEEN, used["aux"], used["id"], time.time(), used["digest"])
         for p in sets:
             if p != self.sec.path and not _set_occupied(p):
                 # 0.1.2 (gatepin): una actualización del paquete no deja el conjunto vacante (el relevo lo sujeta y se
@@ -2504,7 +2567,22 @@ class Keeper:
         sec, self.sec = self.sec, None
         reason = reason or self._exit_reason()
         try:
-            if reason in ("off", "remove"):
+            if reason == "remove" and self._removed_with_permit():
+                # quitar Arx con el permiso ya usado y su paquete en marcha: el conjunto no guarda ya nada y queda
+                # vacante con el traspaso para el gate siguiente de este arranque (lo descarta ese gate al usarlo)
+                from arx import tpmseal
+                from arx.modules import bpflsm
+                nv = (tpmseal.nv_read() or 0) if tpmseal.available() else 0
+                try:
+                    sec.set_files(set())
+                    if not sec.anchor_put(bpflsm.ANCHOR_PURGE_HANDOFF, _soft_count(), nv, time.time(),
+                                          _purge_digest("remove", _boot_id(), nv), only=True):
+                        raise OSError("a set without anchors")
+                    me = self._me()
+                    sec.vacate((me[0], bpflsm.ROLE_GATE, me[1]))
+                except OSError:
+                    sec.unpin()             # sin traspaso, como siempre: el conjunto se quita
+            elif reason in ("off", "remove"):
                 sec.unpin()
             if reason == "remove" and self._totp_handed_back():
                 # bajando a un Arx que los lee de secrets.json (ya están allí): ninguna copia más, sin guarda, en el disco.
@@ -6408,20 +6486,17 @@ class Keeper:
                                 **({"account": account} if account else {})})
         return {"ok": True, "until": until, "session": bool(ident)}
 
-    def _purging(self) -> bool:
-        """¿Se para para quitar Arx o bajarlo de versión? Durante una transacción del paquete de Arx y, con cuentas, con
-        el permiso ya usado (lo consultó el paquete) y vivo; sin cuentas, root es quien decide. Un reinicio del gate con
-        el permiso vivo pero sin el paquete en marcha no es eso."""
-        if not package_transaction():
+    def _removed_with_permit(self) -> bool:
+        """¿Se para porque se quita Arx, con el permiso de quitarlo ya usado (lo consultó el paquete) y vivo, y con su
+        paquete en marcha?"""
+        p = (getattr(self, "permits", None) or {}).get("remove")
+        if not (isinstance(p, dict) and p.get("used_at") and float(p.get("until") or 0) > time.time()):
             return False
-        if not self.accts.get("accounts"):
-            return True
-        now = time.time()
-        for what in ("remove", "downgrade"):
-            p = (getattr(self, "permits", None) or {}).get(what)
-            if isinstance(p, dict) and p.get("used_at") and float(p.get("until") or 0) > now:
-                return True
-        return False
+        try:
+            return package_transaction()
+        except Exception as _err:  # noqa: BLE001
+            vitals.swallowed("selfprotect.Keeper._removed_with_permit", _err)
+            return False
 
     def close(self) -> None:
         _dns_known["gate"] = None
@@ -10240,7 +10315,7 @@ def release_relay(wait: float = 10.0) -> None:
         while time.monotonic() < end and _relay_holding() is not None:
             time.sleep(0.2)
     for path in bpflsm.secret_sets():
-        if not _set_occupied(path):
+        if not _set_occupied(path) and not _holds_handoff(path):   # el traspaso queda para el gate siguiente
             with contextlib.suppress(OSError):
                 bpflsm.discard_set(path)
 
