@@ -25,10 +25,7 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 # Lo que aún no cumple y otra rama arregla (dejar aquí el motivo; quitarlo cuando llegue)
-EXCEPTIONS = {
-    "_cuentas_fake.py": "lo arregla la rama de gatepin (dev/0.1.2-gatepin)",
-    "test_0112_bpf_alcance.py": "lo arregla la rama de gatepin (dev/0.1.2-gatepin)",
-}
+EXCEPTIONS: dict[str, str] = {}
 
 
 def _is_environ(node) -> bool:
