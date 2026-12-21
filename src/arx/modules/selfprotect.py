@@ -1842,11 +1842,40 @@ class Keeper:
             self.sec.set_who(want)
         except OSError as e:
             self.sec_state = f"error: {type(e).__name__}: {str(e)[:120]}"
+        unheld = getattr(self.sec, "unheld", None)
+        unheld = dict(unheld) if isinstance(unheld, dict) else {}
+        if unheld and time.monotonic() >= getattr(self, "_mend_next", 0.0):
+            self._mend_set(unheld)
         if self.totp_wait:
             self._load_held()
         self._kernel_record()                  # tmpleak5: un episodio de antes de tener conjunto
         if getattr(self, "_kernel_due", False):
             self._kernel_settle()
+
+    def _mend_set(self, unheld: dict) -> None:
+        """Un conjunto adoptado con enlaces fijados que no son el programa de Arx de ahora (SecretGuard.hold_links): si
+        lo fijado no era de Arx, se dice (crítico); y el gate registrado pone el programa de ahora. Si falla, otra vez
+        con una espera que se dobla hasta MEND_WAIT_MAX_S, y se dice una vez."""
+        from arx.modules import bpflsm
+        bad = sorted(n for n, why in unheld.items() if why != "old")
+        if bad and getattr(self, "_mend_told", None) != bad:
+            self._mend_told = bad
+            self._event("self_set_pin_replaced", set=os.path.basename(str(self.sec.path or "")), pins=bad)
+        try:
+            self.sec.mend(list(unheld))
+        except (OSError, bpflsm.BpfError) as e:
+            wait = min(MEND_WAIT_MAX_S, 2 * (getattr(self, "_mend_wait", None) or MEND_WAIT_S / 2))
+            self._mend_wait, self._mend_next = wait, time.monotonic() + wait
+            why = f"{type(e).__name__}: {str(e)[:80]}"
+            self.sec_state = f"kernel (not mended: {why})"
+            if not getattr(self, "_mend_said", False):
+                self._mend_said = True
+                print(tr("⚠ gate: it could not put Arx's programs back on the set that guards the secrets ({why}); it "
+                         "tries again later", why=why), flush=True)
+            return
+        self._mend_wait = None
+        if str(self.sec_state).startswith("kernel ("):
+            self.sec_state = "kernel"
 
     def _establish_secrets(self, force: bool = False) -> None:
         """`force`: un conjunto nuevo aunque otro siga ocupado (se dejan atrás los secretos que guarda: ver
@@ -3742,6 +3771,8 @@ class Keeper:
                      "totp_wait": self.totp_wait, "totp_wait_why": self.totp_wait_why, "secrets": self.sec_state,
                      "secrets_pinned": bool(self.sec is not None and self.sec.pinned),
                      "secrets_set": self.sec.path if self.sec is not None else None,
+                     "secrets_unheld": sorted(getattr(self.sec, "unheld", None) or {})
+                     if self.sec is not None and isinstance(getattr(self.sec, "unheld", None), dict) else None,
                      "totp_sealed": getattr(self, "_totp_key", None) is not None, "memory_locked": _memory["locked"],
                      "files": _files_print(self.files), "auth": self._auth_summary(),
                      # revisión R2 de rendimiento3: quién exime memory.max y pids.max de los slices (kubelet con
@@ -6679,6 +6710,8 @@ def bpflsm_dev_mark() -> int:
 
 
 TPM_EXES_EVERY_S = 60.0
+MEND_WAIT_S = 30.0               # pinguard: un enlace del conjunto que no se pudo reponer, otra vez pasado esto…
+MEND_WAIT_MAX_S = 3600.0         # …doblándose hasta una hora
 AUTH_RECHECK_S = 30.0      # A1: el estado del gate que no se pudo comprobar al arrancar, otra vez cada 30 s
 
 
@@ -6815,6 +6848,13 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": why,
                         "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
                         "fp_key": f"self_tamper|kernel|{e.get('exe')}|{e.get('sig')}"})
+        elif a == "self_set_pin_replaced":   # pinguard: lo fijado en el conjunto de los secretos no es de Arx
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("in the set that guards the secrets of the Arx accounts' codes ({set}), what was "
+                                     "pinned as {pins} was not Arx's program: someone replaced it. The gate put Arx's "
+                                     "back", set=e.get("set") or "?", pins=", ".join(map(str, e.get("pins") or []))),
+                        "why": tr("only Arx's gate and guardian touch what guards those secrets"),
+                        "fp_key": f"self_tamper|set_pin|{e.get('set')}|{','.join(map(str, e.get('pins') or []))}"})
         elif a == "self_shutdown_cancelled":   # 0.1.2 · apagado
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("a shutdown started and was cancelled: Arx is back ({units})",
@@ -8036,6 +8076,80 @@ def _refresh_seen(st: dict) -> None:
         _save_seen()
 
 
+_set_holds: dict = {}   # en el guardián (pinguard): {ruta del conjunto: {"dir": fd O_PATH, "links": {nombre: (fd, inodo)}}}
+GUARD_SETS_MAX = 4      # conjuntos que el guardián sujeta como mucho (uno por gate; los de antes, hasta descartarlos)
+
+
+def _guard_registered(path: str) -> bool:
+    """¿Está este guardián registrado en el «who» de ese conjunto? (para leerlo basta un descriptor de lectura)"""
+    from arx.modules import bpflsm
+    st = _stat(os.getpid())
+    key = bpflsm.who_key(os.getpid(), bpflsm.ROLE_GUARD, st[1] if st else 0)
+    try:
+        fd = bpflsm.obj_get(os.path.join(path, "who"), bpflsm.BPF_F_RDONLY)
+    except OSError:
+        return False
+    try:
+        bpflsm._elem(bpflsm.BPF_MAP_LOOKUP_ELEM, fd, key, b"\0" * 4)
+        return True
+    except OSError:
+        return False
+    finally:
+        with contextlib.suppress(OSError):
+            os.close(fd)
+
+
+def guardian_hold_sets(st: dict | None) -> None:
+    """En cada barrido del guardián: sujeta el directorio de cada conjunto fijado donde está registrado (O_PATH: el
+    montaje de bpffs, y con él los pins, sigue aunque lo desmonten por encima) y sus enlaces fijados (si alguien pone
+    otra cosa en su sitio, el programa no se suelta): el que declara el gate (secrets_set) siempre, y los demás donde
+    está registrado hasta GUARD_SETS_MAX. Un cambio en lo fijado solo se sigue cuando
+    el gate dice que tiene ese conjunto con sus programas («kernel») y sin enlaces por reponer (secrets_unheld vacío);
+    hasta entonces se sujeta lo de antes. Lo de un conjunto que ya no está se suelta."""
+    from arx.modules import bpflsm
+    sets = set(bpflsm.secret_sets())
+    for path in [p for p in _set_holds if p not in sets]:
+        _drop_set_hold(path)
+    st = st if isinstance(st, dict) else {}
+    gate_name = os.path.basename(str(st.get("secrets_set") or ""))
+    follow_name = gate_name if st.get("secrets") == "kernel" and st.get("secrets_unheld") == [] else None
+    # primero el del gate (aunque el guardián aún no esté registrado en él: lo registra el gate en su primera vuelta);
+    # los demás, solo si está registrado, y hasta el tope
+    for path in sorted(sets, key=lambda p: (os.path.basename(p) != gate_name, p)):
+        mine = bool(gate_name) and os.path.basename(path) == gate_name
+        if path not in _set_holds and not mine and (len(_set_holds) >= GUARD_SETS_MAX or not _guard_registered(path)):
+            continue
+        h = _set_holds.setdefault(path, {"dir": None, "links": {}})
+        if h["dir"] is None:
+            h["dir"] = bpflsm.set_dir_fd(path)
+        follow = follow_name is not None and follow_name == os.path.basename(path)
+        for name in bpflsm.SEC_LINKS:
+            pin = os.path.join(path, name)
+            try:
+                ino = os.stat(pin).st_ino
+            except OSError:
+                continue
+            held = h["links"].get(name)
+            if held is not None and (held[1] == ino or not follow):
+                continue          # lo mismo, o cambió sin que el gate lo haya repuesto: se sigue sujetando el de antes
+            try:
+                fd = bpflsm.obj_get(pin)
+            except OSError:
+                continue
+            if held is not None:
+                with contextlib.suppress(OSError):
+                    os.close(held[0])
+            h["links"][name] = (fd, ino)
+
+
+def _drop_set_hold(path: str) -> None:
+    h = _set_holds.pop(path, None) or {}
+    for fd in [h.get("dir")] + [v[0] for v in (h.get("links") or {}).values()]:
+        if fd is not None:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+
+
 def guardian_leave_secrets() -> None:
     """En el guardián, al irse por una salida aceptada (StopPolicy): fuera su registro de cada conjunto fijado y, si
     no queda nadie registrado, vacante (el siguiente gate crea uno nuevo; una actualización del paquete)."""
@@ -8327,7 +8441,11 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
         st = ask_gate({"op": "status"})
         extra = gate_restart_findings(st) + gate_health_findings(st)
     except Exception:  # noqa: BLE001 - mirar al gate nunca rompe el barrido
-        extra = []
+        st, extra = None, []
+    try:     # pinguard: el directorio y los enlaces de cada conjunto, sujetos también por el guardián
+        guardian_hold_sets(st)
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("selfprotect.keep_dropin", _err)
     try:     # verificación N1 y N2: ¿systemd sigue diciendo que el proceso principal es este, y sigue en su cgroup?
         extra += self_identity_findings()
     except Exception as _err:  # noqa: BLE001
