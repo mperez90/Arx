@@ -198,11 +198,19 @@ class Database(Base):
 class _ReviewOfW9Base(Base):
     def setUp(self):
         super().setUp()
+        import tempfile
         from unittest import mock
 
         from arx.modules import rpmtrust
         self.rt = rpmtrust
         self.mock = mock
+        # su propio estado (rpmtrust lee las anclas de pkgseal en state_dir): no el que haya dejado otra prueba
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        env = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(d, "state"),
+                                           "ARX_CONFIG_DIR": os.path.join(d, "cfg")})
+        env.start()
+        self.addCleanup(env.stop)
 
     def db(self):
         db = rpmdb.Db(self.dbfile)

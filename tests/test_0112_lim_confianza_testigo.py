@@ -184,6 +184,9 @@ class ExternalAnchorAndLatePairing(unittest.TestCase):
     historia de antes de conocer al servidor."""
 
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         from pathlib import Path
 
         from arx.modules import witness_server as ws

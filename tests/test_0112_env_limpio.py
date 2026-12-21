@@ -50,13 +50,38 @@ def _arx(keys) -> list:
     return [k for k in keys if isinstance(k, str) and k.startswith("ARX_")]
 
 
+def _loop_keys(node, parents) -> list:
+    """Si la clave es la variable de un `for` que recorre una lista literal (for k, sub in (("ARX_X", "s"), …)), las
+    ARX_* de esa lista."""
+    if not isinstance(node, ast.Name):
+        return []
+    p = parents.get(node)
+    while p is not None:
+        if isinstance(p, ast.For):
+            names = {n.id for n in ast.walk(p.target) if isinstance(n, ast.Name)}
+            if node.id in names and isinstance(p.iter, (ast.Tuple, ast.List, ast.Set)):
+                return sorted({c.value for c in ast.walk(p.iter) if isinstance(c, ast.Constant)
+                               and isinstance(c.value, str) and c.value.startswith("ARX_")})
+        if isinstance(p, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef, ast.Module)):
+            return []
+        p = parents.get(p)
+    return []
+
+
 def _writes(tree):
     """(nodo, claves ARX_*) de cada escritura en os.environ."""
+    parents = _parents(tree)
     for node in ast.walk(tree):
         if isinstance(node, ast.Assign):
+            subs = []
             for t in node.targets:
-                if isinstance(t, ast.Subscript) and _is_environ(t.value) and _arx(_keys(t.slice)):
-                    yield node, _arx(_keys(t.slice))
+                subs += t.elts if isinstance(t, (ast.Tuple, ast.List)) else [t]
+            keys = []
+            for t in subs:
+                if isinstance(t, ast.Subscript) and _is_environ(t.value):
+                    keys += _arx(_keys(t.slice)) or _loop_keys(t.slice, parents)
+            if keys:
+                yield node, keys
         elif isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and _is_environ(node.func.value) \
                 and node.func.attr in ("update", "setdefault"):
             keys = _arx(_keys(node.args[0]) if node.args else []) + _arx([kw.arg for kw in node.keywords])
@@ -85,10 +110,30 @@ def _parents(tree) -> dict:
     return out
 
 
-def _restores_in(fn, before_line: int) -> bool:
-    """¿En la función hay algo que devuelva os.environ al acabar la prueba? Un addCleanup (o addClassCleanup) con:
-    el .stop de un patch.dict(os.environ…) de la función, algo que nombra os.environ, o una función anidada que lo
-    toca."""
+ALL = "*"
+
+
+def _cleanup_keys(a, patchers, restorers) -> set:
+    """Qué claves devuelve ese argumento de addCleanup: ALL (todo el entorno) o las que nombra."""
+    if isinstance(a, ast.Attribute) and a.attr == "stop" and isinstance(a.value, ast.Name) and a.value.id in patchers:
+        return {ALL}
+    if isinstance(a, ast.Name) and a.id in restorers:
+        return {ALL}
+    if _is_patch_dict_environ(a):
+        return {ALL}
+    if isinstance(a, ast.Attribute) and _is_environ(a.value):
+        return {ALL} if a.attr in ("update", "clear") else set()      # pop / __setitem__: la clave va aparte
+    if isinstance(a, ast.Lambda) and _touches_environ(a):
+        keys = {c.value for c in ast.walk(a) if isinstance(c, ast.Constant) and isinstance(c.value, str)
+                and c.value.startswith("ARX_")}
+        return keys or {ALL}
+    return set()
+
+
+def _restored_keys(fn) -> set:
+    """Las claves que la función devuelve al acabar la prueba (ALL: todas): un addCleanup (o addClassCleanup) con el
+    .stop de un patch.dict(os.environ…) de la función, os.environ.update/clear, una lambda o una función anidada que
+    toca os.environ, o os.environ.pop / os.environ.__setitem__ con la clave."""
     patchers, restorers = set(), set()
     for n in ast.walk(fn):
         if isinstance(n, ast.Assign) and _is_patch_dict_environ(n.value):
@@ -97,20 +142,24 @@ def _restores_in(fn, before_line: int) -> bool:
                     patchers.add(t.id)
         if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n is not fn and _touches_environ(n):
             restorers.add(n.name)
+    out: set = set()
     for n in ast.walk(fn):
         if not (isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute)
                 and n.func.attr in ("addCleanup", "addClassCleanup", "enterContext", "enterClassContext")):
             continue
-        args = n.args + [kw.value for kw in n.keywords]
-        for a in args:
-            if _touches_environ(a) or _is_patch_dict_environ(a):
-                return True
-            if isinstance(a, ast.Attribute) and a.attr == "stop" and isinstance(a.value, ast.Name) \
-                    and a.value.id in patchers:
-                return True
-            if isinstance(a, ast.Name) and a.id in restorers:
-                return True
-    return False
+        if not n.args:
+            continue
+        first = n.args[0]
+        out |= _cleanup_keys(first, patchers, restorers)
+        if isinstance(first, ast.Attribute) and _is_environ(first.value) and first.attr in ("pop", "__setitem__") \
+                and len(n.args) > 1:
+            out |= set(_arx(_keys(n.args[1])))
+    return out
+
+
+def _restores_in(fn, keys) -> bool:
+    got = _restored_keys(fn)
+    return ALL in got or set(keys) <= got
 
 
 def _is_lang_es(node, keys) -> bool:
@@ -139,11 +188,22 @@ def _is_cleanup_fn(fn, parents) -> bool:
     return False
 
 
-def _class_tears_down(cls) -> bool:
+def _torn_down_keys(fn) -> set:
+    """Las claves que devuelve un tearDown*: ALL si usa os.environ entero (update, clear, un bucle por variable) o
+    las ARX_* que nombra con pop / del / asignación."""
+    if not _touches_environ(fn):
+        return set()
+    named = {c.value for c in ast.walk(fn) if isinstance(c, ast.Constant) and isinstance(c.value, str)
+             and c.value.startswith("ARX_")}
+    return named or {ALL}
+
+
+def _class_tears_down(cls, keys) -> bool:
+    got = set()
     for n in cls.body:
-        if isinstance(n, ast.FunctionDef) and n.name in ("tearDown", "tearDownClass") and _touches_environ(n):
-            return True
-    return False
+        if isinstance(n, ast.FunctionDef) and n.name in ("tearDown", "tearDownClass"):
+            got |= _torn_down_keys(n)
+    return ALL in got or (bool(got) and set(keys) <= got)
 
 
 def _module_tears_down(tree) -> bool:
@@ -192,11 +252,11 @@ def unrestored(src: str) -> list:
             continue
         if fn is not None and cls is None and fn.name == "setUpModule" and _module_tears_down(tree):
             continue
-        if fn is not None and _restores_in(fn, node.lineno):
+        if fn is not None and _restores_in(fn, keys):
             continue
         if fn is not None and _is_cleanup_fn(fn, parents):
             continue                    # es la propia restauración (una función que se registra con addCleanup)
-        if cls is not None and _class_tears_down(cls):
+        if cls is not None and _class_tears_down(cls, keys):
             continue
         out.append((node.lineno, keys, (cls.name + "." if cls else "") + (fn.name if fn else "<class>")))
     return out
@@ -218,6 +278,25 @@ class TheDetector(unittest.TestCase):
                "        os.environ.update({'ARX_CONFIG_DIR': '/c', 'HOME': '/h'})\n"
                "        os.environ.setdefault('ARX_RUN_DIR', '/r')\n")
         self.assertEqual([k for _l, k in _bad(src)], [["ARX_PIDFD"], ["ARX_CONFIG_DIR"], ["ARX_RUN_DIR"]])
+
+    def test_a_cleanup_that_gives_back_another_key_does_not_count(self):
+        """test_030_witness: addCleanup(os.environ.pop, "ARX_WITNESS_DIR") devolvía esa y no ARX_STATE_DIR."""
+        src = ("import os\nclass T:\n    def setUp(self):\n        os.environ['ARX_STATE_DIR'] = '/x'\n"
+               "        os.environ['ARX_WITNESS_DIR'] = '/w'\n"
+               "        self.addCleanup(os.environ.pop, 'ARX_WITNESS_DIR', None)\n")
+        self.assertEqual(_bad(src), [(4, ["ARX_STATE_DIR"])])
+
+    def test_a_tuple_assignment_is_marked(self):
+        src = ("import os\nclass T:\n    def setUp(self):\n"
+               "        os.environ['ARX_STATE_DIR'], os.environ['ARX_CONFIG_DIR'] = '/s', '/c'\n")
+        self.assertEqual(_bad(src), [(4, ["ARX_STATE_DIR", "ARX_CONFIG_DIR"])])
+
+    def test_a_key_taken_from_a_literal_loop_is_marked(self):
+        """lim_confianza_testigo: for k, sub in (("ARX_STATE_DIR", "s"), …): os.environ[k] = …"""
+        src = ("import os\nclass T:\n    def setUp(self):\n"
+               "        for k, sub in (('ARX_STATE_DIR', 's'), ('ARX_CONFIG_DIR', 'c')):\n"
+               "            os.environ[k] = sub\n")
+        self.assertEqual(_bad(src), [(5, ["ARX_CONFIG_DIR", "ARX_STATE_DIR"])])
 
     def test_a_helper_without_cleanup_is_marked(self):
         src = "import os\ndef _isolate():\n    os.environ['ARX_STATE_DIR'] = '/x'\n"

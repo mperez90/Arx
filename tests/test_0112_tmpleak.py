@@ -31,6 +31,9 @@ from arx import config  # noqa: E402
 
 class _Env(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         self.d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.d, True)
         for k in ("ARX_STATE_DIR", "ARX_CONFIG_DIR"):
