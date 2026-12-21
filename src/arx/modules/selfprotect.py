@@ -5420,14 +5420,19 @@ class Keeper:
         return {"ok": True, "until": until, "session": bool(ident)}
 
     def _purging(self) -> bool:
-        """¿Se para para quitar Arx o bajarlo de versión? Con cuentas, solo con el permiso ya usado (lo consultó el
-        paquete) y vivo; sin cuentas (donde root es quien decide), durante una transacción del paquete de Arx."""
+        """¿Se para para quitar Arx o bajarlo de versión? Durante una transacción del paquete de Arx y, con cuentas, con
+        el permiso ya usado (lo consultó el paquete) y vivo; sin cuentas, root es quien decide. Un reinicio del gate con
+        el permiso vivo pero sin el paquete en marcha no es eso."""
+        if not package_transaction():
+            return False
+        if not self.accts.get("accounts"):
+            return True
         now = time.time()
         for what in ("remove", "downgrade"):
             p = (getattr(self, "permits", None) or {}).get(what)
             if isinstance(p, dict) and p.get("used_at") and float(p.get("until") or 0) > now:
                 return True
-        return not self.accts.get("accounts") and package_transaction()
+        return False
 
     def close(self) -> None:
         _dns_known["gate"] = None

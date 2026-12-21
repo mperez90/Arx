@@ -232,12 +232,18 @@ class TheGateMarksItOnlyWhenRemovedWithAPermit(_Gate):
     def test_with_the_permit_used_it_marks_the_counter_it_stopped_at(self):
         permit = {"what": "remove", "to": None, "by": "mperez", "until": time.time() + 600, "used_at": time.time(),
                   "gate": True}
-        self.assertEqual(self._stopping(permit), [7])
+        self.assertEqual(self._stopping(permit, transaction=True), [7])
+
+    def test_a_restart_with_the_permit_used_but_no_package_running_does_not(self):
+        permit = {"what": "downgrade", "to": "0.1.1.1", "by": "mperez", "until": time.time() + 600,
+                  "used_at": time.time(), "gate": True}
+        self.assertEqual(self._stopping(permit), [])
 
     def test_a_permit_not_used_or_expired_does_not(self):
         base = {"what": "remove", "to": None, "by": "mperez", "gate": True}
-        self.assertEqual(self._stopping({**base, "until": time.time() + 600, "used_at": None}), [])
-        self.assertEqual(self._stopping({**base, "until": time.time() - 1, "used_at": time.time() - 900}), [])
+        self.assertEqual(self._stopping({**base, "until": time.time() + 600, "used_at": None}, transaction=True), [])
+        self.assertEqual(self._stopping({**base, "until": time.time() - 1, "used_at": time.time() - 900},
+                                        transaction=True), [])
 
     def test_without_a_permit_nor_a_package_removal_it_does_not(self):
         self.assertEqual(self._stopping(transaction=True), [])           # con cuentas, la transacción sola no basta
@@ -252,7 +258,8 @@ class TheGateMarksItOnlyWhenRemovedWithAPermit(_Gate):
         marked = []
         with mock.patch.object(tpmseal, "state_commit", lambda obj: None), \
                 mock.patch.object(tpmseal, "nv_read", lambda: 7), \
-                mock.patch.object(tpmseal, "mark_purged", lambda v: marked.append(v) or True):
+                mock.patch.object(tpmseal, "mark_purged", lambda v: marked.append(v) or True), \
+                mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": True):
             self.k.close()
         self.assertEqual(marked, [7])
 
@@ -264,7 +271,9 @@ class TheGateMarksItOnlyWhenRemovedWithAPermit(_Gate):
         self.k.permits["remove"] = {"what": "remove", "to": None, "by": "mperez", "until": time.time() + 600,
                                     "used_at": None, "gate": True}
         self.assertTrue(self.ask({"op": "permit_check", "what": "remove"})["permit"])
-        self.assertTrue(self.k._purging())
+        self.assertFalse(self.k._purging())                                       # sin el paquete en marcha, no
+        with mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": True):
+            self.assertTrue(self.k._purging())
         self.assertIn("reseal", json.loads((config.state_dir() / accounts.GATE_STATE).read_text()))
 
 
@@ -287,7 +296,8 @@ class TheGateWithATPM(_WithTPM, _Gate):
         self.k.permits[what] = {"what": what, "to": "0.1.1.1" if what == "downgrade" else None, "by": "mperez",
                                 "until": time.time() + 600, "used_at": None, "gate": True}
         self.assertTrue(self.ask({"op": "permit_check", "what": what, "to": "0.1.1.1"})["permit"])
-        self.k.close()
+        with mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": True):
+            self.k.close()                                                        # el paquete lo para
 
     def _loosen(self):
         p = config.config_path()
@@ -346,6 +356,17 @@ class TheGateWithATPM(_WithTPM, _Gate):
         self.assertEqual([e["action"] for e in self.k.events if e["action"] == "self_reseal_unused"],
                          ["self_reseal_unused"])
         self.assertTrue(selfprotect.settings(selfprotect.gate_config())["enabled"])
+
+    def test_a_restart_with_the_permit_used_and_no_package_compares_with_what_was_sealed(self):
+        self.start()
+        self.assertTrue(tpmseal.ensure_mark_indices())
+        self.k.permits["downgrade"] = {"what": "downgrade", "to": "0.1.1.1", "by": "mperez",
+                                       "until": time.time() + 600, "used_at": None, "gate": True}
+        self.ask({"op": "permit_check", "what": "downgrade", "to": "0.1.1.1"})
+        self.k.close()                                                            # systemctl restart, sin paquete
+        self._loosen()
+        self._restart()
+        self.assertIs(self.k.files["config"]["protect"]["enabled"], True)
 
     def test_another_version_installed_takes_the_disk_whatever_the_boot(self):
         self._stop_with("downgrade")
