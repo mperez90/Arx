@@ -23,6 +23,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import threading
 import time
 from pathlib import Path
@@ -547,33 +548,37 @@ def _cover_check(event: str, args: tuple) -> None:
     de encima, quitado de delante en el espacio de montajes del proceso). Si sigue fuera, no se escribe: lo que se
     escribiría en su lugar no llega ahí ni en el rato hasta la vuelta siguiente del proceso. Un juicio de hace menos de
     un segundo solo sirve para negar otra vez sin preguntar a systemd: un «fuera» nuevo se juzga siempre. Lo que se
-    escribe relativo a un descriptor de directorio, además, tiene que ir al montaje de su directorio de ahora (no a uno
-    abierto antes sobre lo de encima)."""
+    escribe relativo a un descriptor de directorio, además, tiene que ir a su directorio de este arranque: se mira
+    después del juicio (_fd_in_place)."""
     if getattr(_judging, "on", False):
         return
-    targets = [(p, fd) for p, fd in ((_absolute(x, fd), fd) for x, fd in _rest_paths(event, args))
-               if p is not None and _under_rest(p)]
+    _cover_targets([(p, fd) for p, fd in ((_absolute(x, fd), fd) for x, fd in _rest_paths(event, args))
+                    if p is not None and _under_rest(p)])
+
+
+def _cover_targets(targets: list) -> None:
+    """[(ruta, descriptor o None)] en los directorios de Arx: primero el juicio de los directorios (lo de encima,
+    quitado de delante, o negado si no se puede) y, con ellos ya como en este arranque, cada descriptor."""
     if not targets:
         return
+    raw = _raw_away()
+    hit = [p for p, _fd in targets if _within(p, raw)]
+    if hit:
+        now = time.monotonic()
+        if now - _cover_judged["at"] < 1.0 and all(_within(p, _cover_judged["away"]) for p in hit):
+            raise OSError(errno.EROFS, "Arx's directory is not the one of this boot", hit[0])
+        _judging.on = True
+        try:
+            away = places_away()
+        finally:
+            _judging.on = False
+        _cover_judged.update(at=time.monotonic(), away=list(away))
+        for p in hit:
+            if _within(p, away):
+                raise OSError(errno.EROFS, "Arx's directory is not the one of this boot", p)
     for p, fd in targets:
         if fd is not None and not _fd_in_place(fd, p):
             raise OSError(errno.EROFS, "the directory descriptor is not Arx's directory of this boot", p)
-    raw = _raw_away()
-    hit = [p for p, _fd in targets if _within(p, raw)]
-    if not hit:
-        return
-    now = time.monotonic()
-    if now - _cover_judged["at"] < 1.0 and all(_within(p, _cover_judged["away"]) for p in hit):
-        raise OSError(errno.EROFS, "Arx's directory is not the one of this boot", hit[0])
-    _judging.on = True
-    try:
-        away = places_away()
-    finally:
-        _judging.on = False
-    _cover_judged.update(at=time.monotonic(), away=list(away))
-    for p in hit:
-        if _within(p, away):
-            raise OSError(errno.EROFS, "Arx's directory is not the one of this boot", p)
 
 
 def _within(p: str, roots) -> bool:
@@ -593,9 +598,11 @@ def mnt_id(fd: int) -> int | None:
 
 
 def _fd_in_place(fd: int, path: str) -> bool:
-    """¿El descriptor `fd` (el directorio donde se escribe `path`, o el fichero ya abierto) está en el montaje que
-    tiene ahora el directorio de `path`, y en su mismo sistema de ficheros? Uno abierto antes sobre lo que se quitó de
-    delante, no. Sin poder saber el montaje (sin /proc), por el dispositivo."""
+    """¿El descriptor `fd` (el directorio donde se escribe `path`, o el fichero ya abierto) está en el directorio de
+    este arranque? En el montaje que tiene ahora el directorio de `path` (ya juzgado: lo de encima, quitado de delante)
+    y en su sistema de ficheros; y, si ese directorio está en el montaje de su directorio de Arx, en lo recordado de
+    él: el mismo dispositivo y, de su sistema de ficheros, el mismo directorio (place_src). Uno abierto antes sobre lo
+    que se quitó de delante, no. Sin poder saber el montaje (sin /proc), por el dispositivo."""
     try:
         st = os.fstat(fd)
         here = os.open(os.path.dirname(path) or os.sep, getattr(os, "O_PATH", os.O_RDONLY)
@@ -606,9 +613,47 @@ def _fd_in_place(fd: int, path: str) -> bool:
         if os.fstat(here).st_dev != st.st_dev:
             return False
         a, b = mnt_id(fd), mnt_id(here)
-        return a is None or b is None or a == b
+        if a is not None and b is not None and a != b:
+            return False
     finally:
         os.close(here)
+    place = next((r for r in _rest_guard["roots"] if _within(path, [r])), None)
+    want = (_places["ref"] or {}).get(place) if place is not None else None
+    if not isinstance(want, dict) or want.get("dev") is None:
+        return True
+    pm, _real = mount_at(place)
+    if pm is not None and b is not None and pm["id"] != b:
+        return True     # un montaje dentro del directorio de Arx: lo suyo, sin nada recordado de él
+    if st.st_dev != want["dev"]:
+        try:
+            fsid = int(os.fstatvfs(fd).f_fsid)
+        except (OSError, AttributeError, ValueError):
+            fsid = 0
+        if not (want.get("fsid") and fsid == want["fsid"]):
+            return False
+    if not want.get("src"):
+        return True
+    got = _fd_src(fd)
+    if got is None:
+        return True
+    rel = os.path.relpath(os.path.dirname(path), place)
+    expect = os.path.normpath(want["src"] if rel == "." else os.path.join(want["src"], rel))
+    return (got if stat.S_ISDIR(st.st_mode) else os.path.dirname(got)) == expect
+
+
+def _fd_src(fd: int) -> str | None:
+    """place_src de un descriptor: la raíz de su montaje (por su mnt_id) más su ruta (/proc/self/fd)."""
+    mid = mnt_id(fd)
+    table = mount_table()
+    if mid is None or not table:
+        return None
+    try:
+        real = os.readlink(f"/proc/self/fd/{fd}")
+    except OSError:
+        return None
+    if real.endswith(" (deleted)"):
+        real = real[:-len(" (deleted)")]
+    return _src_of(next((m for m in table if m["id"] == mid), None), real)
 
 
 def _rest_audit(event: str, args: tuple) -> None:
@@ -645,9 +690,9 @@ def write_check(path, dir_fd: int | None = None) -> None:
         return
     if _rest["on"]:
         raise OSError(errno.EROFS, "the disk is at rest", p)
-    if dir_fd is not None and not _fd_in_place(dir_fd, p):
-        raise OSError(errno.EROFS, "the directory descriptor is not Arx's directory of this boot", p)
-    _cover_check("open", (p, "w"))
+    if getattr(_judging, "on", False):
+        return
+    _cover_targets([(p, dir_fd)])
 
 
 def rest_check(path) -> None:
@@ -881,6 +926,10 @@ def place_src(path, host: bool = False, info: str | None = None) -> str | None:
     y el de PID 1) y cambia si encima se monta otro directorio, también del mismo sistema de ficheros (un bind). None
     si no se puede saber."""
     m, real = mount_at(path, host, info)
+    return _src_of(m, real)
+
+
+def _src_of(m: dict | None, real: str | None) -> str | None:
     if m is None or real is None:
         return None
     root, point = m["root"], m["point"]

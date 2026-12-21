@@ -1135,6 +1135,20 @@ class Witness:
         return {**v.report(), "host": a.get("host"), "agent": a["id"]}
 
 
+SCANNER_EVERY_S = 60
+
+
+def scanner_loop(w: "Witness", stop: threading.Event, every: float = SCANNER_EVERY_S) -> None:
+    """El hilo de la red del testigo: cada `every` s, los apagados sin arranque (check_shutdowns) y la vista desde
+    fuera (scan_round). Un fallo de una vuelta no para las siguientes."""
+    while not stop.wait(every):
+        for step in (w.check_shutdowns, w.scan_round):
+            try:
+                step()
+            except Exception as e:
+                print(f"witness scanner: {type(e).__name__}: {printable(e)[:200]}", file=sys.stderr, flush=True)
+
+
 TIER_DIR = "/run/arx-console"
 TIER_FILE = f"{TIER_DIR}/tier.json"
 TIER_TTL_S = 15 * 86400          # lo que root dijo vale como la gracia de la licencia (14 días) y un margen
@@ -1445,16 +1459,8 @@ def serve(listen: str | None = None, base: Path | None = None, ready=None) -> in
             except Exception as e:
                 print(f"witness monitor: {type(e).__name__}: {printable(e)[:200]}", file=sys.stderr, flush=True)
 
-    def scanner():
-        while not stop.wait(60):
-            try:
-                w.check_shutdowns()
-                w.scan_round()
-            except Exception as e:
-                print(f"witness scanner: {type(e).__name__}: {printable(e)[:200]}", file=sys.stderr, flush=True)
-
     threading.Thread(target=monitor, name="arx-witness-monitor", daemon=True).start()
-    threading.Thread(target=scanner, name="arx-witness-scanner", daemon=True).start()
+    threading.Thread(target=scanner_loop, args=(w, stop), name="arx-witness-scanner", daemon=True).start()
     if ready is not None:
         ready(srv)
     try:

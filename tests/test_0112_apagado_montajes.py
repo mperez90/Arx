@@ -11,6 +11,7 @@
     crítico (al volver el guardián, o a los 10 min), y el testigo lo dice si el servidor sigue contestando;
   · la configuración y lo que se compara al arrancar, leídos una vez juzgados los directorios."""
 import errno
+import json
 import os
 import shutil
 import sys
@@ -488,7 +489,8 @@ class AStopForAShutdownThatDidNotHappen(t._Clean):
 
     def setUp(self):
         super().setUp()
-        p = mock.patch.dict(os.environ, {"ARX_RUN_DIR": os.path.join(self.d, "run")})
+        p = mock.patch.dict(os.environ, {"ARX_RUN_DIR": os.path.join(self.d, "run"),
+                                         "ARX_STATE_DIR": os.path.join(self.d, "s")})
         p.start()
         self.addCleanup(p.stop)
         self.recorded, self.told, self.ran = [], [], []
@@ -524,6 +526,7 @@ class AStopForAShutdownThatDidNotHappen(t._Clean):
     def test_the_stop_leaves_its_mark_and_the_check_in_ten_minutes(self):
         self.stop()
         self.assertEqual([e["sev"] for e in self.recorded], ["low"])
+        self.assertEqual([(e["stop"], e["boot"], e["soft"]) for e in self.recorded], [("shutdown", "arranque-1", 0)])
         self.assertEqual(self.told, [])
         m = self.mark()
         self.assertEqual((m["boot"], m["soft"]), ("arranque-1", 0))
@@ -582,6 +585,30 @@ class AStopForAShutdownThatDidNotHappen(t._Clean):
         self.assertEqual(len(self.told), 1)
         self.assertIsNone(self.mark())
 
+    def test_the_guard_waits_for_the_system_to_leave_stopping(self):
+        self.stop()
+        self.recorded.clear()
+        states = iter(["stopping", "stopping", "running"])
+        with mock.patch.object(sdbus, "manager_property", lambda name, path=None:
+                               next(states) if name == "SystemState" else self.soft), \
+                mock.patch.object(service.time, "sleep", lambda s: None):
+            self.assertEqual(service.shutdown_stop_check(at_start=True, wait_s=60), 1)
+        self.assertEqual([e["sev"] for e in self.recorded], ["crit"])
+
+    def test_the_last_stop_is_read_from_the_end_of_the_log(self):
+        from arx.modules import response
+        path = response._incidents_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            for e in ({"kind": "self_stopped", "sev": "low", "stop": "shutdown", "boot": "a"},
+                      {"kind": "incident", "sev": "low", "detail": "self_stopped no es esto"},
+                      {"kind": "self_stopped", "sev": "crit", "stop": "shutdown_not_done", "boot": "a"},
+                      {"kind": "incident", "sev": "high"}):
+                f.write(json.dumps(e) + "\n")
+        self.assertEqual(service._last_stop_record()["stop"], "shutdown_not_done")
+        with mock.patch.object(service, "LAST_STOP_TAIL", 60):
+            self.assertIsNone(service._last_stop_record())          # fuera de lo que se lee
+
     def test_without_its_mark_the_check_says_nothing(self):
         self.assertEqual(service.shutdown_stop_check(), 0)
         self.assertEqual(service.shutdown_stop_check(at_start=True), 0)
@@ -614,13 +641,55 @@ class TheGuardLooksWhenItStarts(t._Clean):
                 mock.patch.object(guard.threading, "Thread", lambda target, args=(), **kw:
                                   mock.Mock(start=lambda: target(*args))), \
                 mock.patch.object(guard.config, "degrade_when_unwritable", stop), \
-                mock.patch.object(service, "shutdown_stop_check", lambda at_start=False: seen.append(at_start)):
+                mock.patch.object(service, "shutdown_stop_check", lambda at_start=False, **kw: seen.append(at_start)):
             with self.assertRaises(Stop):
                 guard.run(interval=30, enforce=False)
             for fn in quiet:
                 if "shutdown_stop_check" in getattr(getattr(fn, "__code__", None), "co_names", ()):
                     fn()
         self.assertEqual(seen, [True])
+
+
+class TheWitnessScannerThread(unittest.TestCase):
+    """El hilo de la red del testigo: en cada vuelta, los apagados sin arranque y la vista desde fuera; un fallo en
+    una no deja sin la otra."""
+
+    def test_each_round_does_both(self):
+        import threading
+        from arx.modules import witness_server as ws
+        stop, calls = threading.Event(), []
+
+        class W:
+            def check_shutdowns(self):
+                calls.append("apagados")
+                raise RuntimeError("una vuelta rota")
+
+            def scan_round(self):
+                calls.append("fuera")
+                if calls.count("fuera") == 2:
+                    stop.set()
+        ws.scanner_loop(W(), stop, every=0)
+        self.assertEqual(calls, ["apagados", "fuera", "apagados", "fuera"])
+
+
+class LookingWithoutReadingUnderHeld(t._Clean):
+    """En un directorio de Arx retenido no se lee; abrirlo con O_PATH (para saber qué montaje es, sin leer nada) sí se
+    puede."""
+
+    def test_an_o_path_open_is_not_a_read(self):
+        root = os.path.realpath(os.path.join(self.d, "estado"))
+        os.makedirs(root)
+        self.addCleanup(config._rest_guard.update, roots=())
+        self.addCleanup(config._places.update, held=[])
+        config.enforce_rest([root])
+        config._places["held"] = [root]
+        config.disk_rest(True)
+        o_path = 0o10000000
+        with mock.patch.object(config.os, "O_PATH", o_path, create=True):
+            config._rest_audit("open", (root, None, o_path | os.O_CLOEXEC))          # no lanza
+            with self.assertRaises(OSError) as cm:
+                config._rest_audit("open", (os.path.join(root, "mode.json"), "r", os.O_RDONLY))
+        self.assertEqual(cm.exception.errno, errno.EACCES)
 
 
 class TheConfigurationOnceTheDirectoriesAreJudged(t._Clean):

@@ -10,6 +10,7 @@ modo OBSERVAR; las acciones Tier 1 automáticas exigen `--enforce` explícito.
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -1002,30 +1003,77 @@ def _schedule_shutdown_check(after_s: int = SHUTDOWN_CHECK_S) -> bool:
         return False
 
 
-def shutdown_stop_check(at_start: bool = False, notify_send=None) -> int:
-    """Arx se paró con el sistema parándose (la marca de _mark_shutdown_stop). Si el arranque es el mismo (el mismo
-    boot_id y la misma cuenta de soft-reboots) y el sistema ya no se está parando, ese apagado no ocurrió: crítico, con
-    aviso. Lo mira el guardián al arrancar (`at_start`) y el temporizador de 10 min (Arx aún parado, o vuelto durante
-    el apagado); con el sistema aún parándose, el temporizador se vuelve a poner. 1 si avisó."""
+LAST_STOP_TAIL = 8 * 1024 * 1024   # del registro de incidentes, lo último que se lee buscando la última parada
+
+
+def _last_stop_record() -> dict | None:
+    """La última parada de Arx anotada (self_stopped) en el registro encadenado de incidentes, leído desde el final.
+    None si no hay ninguna en lo último del registro."""
+    from arx.modules import response
+    try:
+        with open(response._incidents_path(), "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            start = max(0, size - LAST_STOP_TAIL)
+            f.seek(start)
+            data = f.read()
+    except OSError:
+        return None
+    lines = data.split(b"\n")
+    if start:
+        lines = lines[1:]               # la primera, a medias
+    for raw in reversed(lines):
+        if b'"self_stopped"' not in raw:
+            continue
+        try:
+            got = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(got, dict) and got.get("kind") == "self_stopped":
+            return got
+    return None
+
+
+def _when(at) -> str:
+    try:
+        t = float(at) if isinstance(at, (int, float)) else datetime.fromisoformat(str(at)).timestamp()
+    except (TypeError, ValueError):
+        t = time.time()
+    return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="minutes")
+
+
+def shutdown_stop_check(at_start: bool = False, notify_send=None, wait_s: float = 0) -> int:
+    """Arx se paró con el sistema parándose: la marca de _mark_shutdown_stop o, en el registro encadenado, la última
+    parada de Arx, que fue «por apagado» y lleva su arranque. Si el arranque es el mismo (el mismo boot_id y la misma
+    cuenta de soft-reboots) y el sistema ya no se está parando, ese apagado no ocurrió: crítico, con aviso (que queda
+    como la última parada: se dice una vez). Lo mira el guardián al arrancar y cuando acaba el apagado que encontró
+    (`at_start`: espera hasta `wait_s` a que el sistema salga de «stopping») y el temporizador de 10 min (Arx aún
+    parado, o vuelto durante el apagado); con el sistema aún parándose, el temporizador se vuelve a poner. 1 si avisó."""
     import socket
     from arx import sdbus
     from arx.modules import response, selfprotect
     path = _stop_mark()
     mark = config.read_json(path, {}) if path is not None else None
     if not isinstance(mark, dict) or not mark:
-        return 0
+        last = _last_stop_record()
+        mark = last if isinstance(last, dict) and last.get("stop") == "shutdown" and last.get("boot") else None
+        if mark is None:
+            return 0
     soft = _soft_reboots()
     if mark.get("boot") != selfprotect._boot_id() or \
             (isinstance(mark.get("soft"), int) and soft is not None and mark["soft"] != soft):
         _drop(path)                        # el apagado (o el soft-reboot) ocurrió
         return 0
     state = sdbus.manager_property("SystemState")
+    end = time.monotonic() + max(0.0, float(wait_s))
+    while at_start and state not in ("running", "degraded") and time.monotonic() < end:
+        time.sleep(5)
+        state = sdbus.manager_property("SystemState")
     if state not in ("running", "degraded"):
         if not at_start and state in ("stopping", "starting", "initializing", "maintenance", None):
             _schedule_shutdown_check()     # aún no se sabe: otra vez dentro de 10 min
         return 0
     _drop(path)
-    when = datetime.fromtimestamp(float(mark.get("at") or time.time()), timezone.utc).isoformat(timespec="minutes")
+    when = _when(mark.get("at"))
     active = (sdbus.show("arx.service", ("ActiveState",)) or {}).get("ActiveState")
     if at_start or active in ("active", "activating", "reloading"):
         detail = tr("Arx stopped at {when} UTC for a system shutdown that did not happen (the shutdown was cancelled); "
@@ -1033,7 +1081,8 @@ def shutdown_stop_check(at_start: bool = False, notify_send=None) -> int:
     else:
         detail = tr("Arx stopped at {when} UTC for a system shutdown that did not happen (the shutdown was cancelled), "
                     "and it is still stopped while the system runs", when=when)
-    response.record({"kind": "self_stopped", "sev": "crit", "detail": detail, "boot": mark.get("boot")})
+    response.record({"kind": "self_stopped", "sev": "crit", "detail": detail, "stop": "shutdown_not_done",
+                     "boot": mark.get("boot")})
     _notify_and_record("self_stopped", tr("⚠ {detail} on {host}. If it wasn't you, someone may have used a shutdown "
                                           "to stop it.", detail=detail, host=socket.gethostname()), notify_send)
     return 1
@@ -1105,8 +1154,10 @@ def stopped(env=None, notify_send=None) -> int:
     if state == "stopping":  # un apagado (o un reinicio): se anota, y el testigo sabe que es un apagado
         # «stopping» es también un apagado pedido que aún se puede cancelar: si el sistema sigue en marcha después, se
         # dice (shutdown_stop_check: al volver el guardián, o a los 10 min si no ha vuelto)
+        from arx.modules import selfprotect
         response.record({"kind": "self_stopped", "sev": "low",
-                         "detail": tr("Arx stopped for a system shutdown: {why}", why=why)})
+                         "detail": tr("Arx stopped for a system shutdown: {why}", why=why),
+                         "stop": "shutdown", "boot": selfprotect._boot_id(), "soft": _soft_reboots()})
         _mark_shutdown_stop(why)
         _final_beat("shutdown")
         return 0

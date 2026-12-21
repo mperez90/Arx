@@ -2997,6 +2997,17 @@ def _disk_away_notice(cfg: dict) -> None:
                      name="arx-disk-away-notice", daemon=True).start()
 
 
+SHUTDOWN_CHECK_WAIT_S = 300   # lo que el guardián espera a que el sistema salga de «stopping» para decirlo
+
+
+def _shutdown_check_soon() -> None:
+    """service.shutdown_stop_check en su hilo (no espera a los canales ni a que el gestor salga de «stopping»)."""
+    from arx.modules import service as _service
+    threading.Thread(target=_quietly,
+                     args=(lambda: _service.shutdown_stop_check(at_start=True, wait_s=SHUTDOWN_CHECK_WAIT_S), 0),
+                     name="arx-shutdown-check", daemon=True).start()
+
+
 def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: bool = False,
         verbose: bool = False) -> int:
     if hasattr(sys.stdout, "reconfigure"):  # bajo systemd, sin esto el journal queda vacío
@@ -3030,9 +3041,7 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     if service and not pending:
         # parado antes con el sistema parándose y de vuelta en el mismo arranque: ese apagado no ocurrió (crítico, con
         # aviso; en su hilo, para no esperar a los canales)
-        from arx.modules import service as _service
-        threading.Thread(target=_quietly, args=(lambda: _service.shutdown_stop_check(at_start=True), 0),
-                         name="arx-shutdown-check", daemon=True).start()
+        _shutdown_check_soon()
     if not once and response._is_linux_root():
         # 0.1.2 · lim-red (L2-6, L2-7): desde el primer socket, los canales de Arx llevan su marca y ningún bloqueo de
         # Arx los toca (las cadenas aceptan lo marcado en cabeza), sepa o no Arx que esa IP es suya
@@ -3226,6 +3235,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
     while True:
         if pending and _quietly(pending_wait.over, False):
             pending = False             # el apagado se canceló
+            if service:
+                _shutdown_check_soon()  # y el que paró a Arx, tampoco ocurrió
         # con un apagado en curso, journalctl no abre el diario de /var/log (que se va a desmontar); sin él, en reposo
         # se sigue leyendo, con su cursor en /run (sensors._cursor_dir)
         sensors.hold_journal(pending)
