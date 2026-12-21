@@ -547,16 +547,16 @@ def _stream(key: bytes, n: int) -> bytes:
     return out[:n]
 
 
-def _seal_tpm(name: str, data: bytes, pcrs: list[int], use_auth: bool = True) -> bytes:
+def _seal_tpm(name: str, data: bytes, pcrs: list[int]) -> bytes:
     k = secrets.token_bytes(32)
     inner = name.encode("ascii") + b"\0" + k
     if len(inner) > MAX_SEALED:
         raise ValueError("name too long")
-    auth = _auth_value(create=True) if use_auth else b""
+    auth = _auth_value(create=True)
     with _Tpm(_device()) as t:
         primary, ppub, pname = t.create_primary()
         bank, values = t.pcr_read(pcrs) if pcrs else (TPM_ALG_SHA256, [])
-        policy = pcr_policy(bank, pcrs, values, auth_value=use_auth)
+        policy = pcr_policy(bank, pcrs, values, auth_value=True)
         s = t.start_session(primary, ppub, policy=False)
         params = _b2(_b2(auth) + _b2(inner)) + _b2(sealed_template(policy)) + _b2(b"") + struct.pack(">I", 0)
         _rh, out = t.run(CC_CREATE, [primary], params, names=[pname], session=s, attrs=ATTR_CONTINUE | ATTR_DECRYPT)
@@ -564,8 +564,7 @@ def _seal_tpm(name: str, data: bytes, pcrs: list[int], use_auth: bool = True) ->
         pub, _off = _take2(out, off)
     enc_key, mac_key = kdfa(k, b"arx-seal-enc", b"", b"", 256), kdfa(k, b"arx-seal-mac", b"", b"", 256)
     ct = _xor(data, _stream(enc_key, len(data)))
-    env = {"v": 2, "srk": pname.hex(), "pub": pub.hex(), "priv": priv.hex(), "pcrs": pcrs, "bank": bank,
-           "auth": 1 if use_auth else 0,
+    env = {"v": 2, "srk": pname.hex(), "pub": pub.hex(), "priv": priv.hex(), "pcrs": pcrs, "bank": bank, "auth": 1,
            "ct": ct.hex(), "tag": hmac.new(mac_key, name.encode() + b"\0" + ct, hashlib.sha256).hexdigest()}
     return HEADER2 + b" tpm2\n" + json.dumps(env, sort_keys=True, separators=(",", ":")).encode()
 
@@ -615,25 +614,10 @@ CC_NV_DEFINE = 0x0000012A
 CC_NV_INCREMENT = 0x00000134
 CC_NV_READ = 0x0000014E
 CC_NV_READPUBLIC = 0x00000169
-CC_NV_WRITE = 0x00000137
-CC_NV_WRITELOCK = 0x00000138
-CC_READ_CLOCK = 0x00000181
-RC_NV_LOCKED = 0x0148
 RC_NV_UNINITIALIZED = 0x014A
+RC_HANDLE = 0x008B          # formato 1, TPM_RC_HANDLE (el número del handle va en los bits 8-11): ese índice no existe
 # TPMA_NV: OWNERWRITE | AUTHWRITE | TPM_NT_COUNTER (1 << 4) | OWNERREAD | AUTHREAD | NO_DA
 NV_COUNTER_ATTRS = 0x00000002 | 0x00000004 | 0x00000010 | 0x00020000 | 0x00040000 | 0x02000000
-# F1: la marca de «el gate se paró con un permiso usado» (8 bytes, el HMAC con la llave de la marca) y el sobre de esa
-# llave, sellado a este TPM. Índices ordinarios con su propia autorización (vacía), sin los permisos del propietario:
-# se leen y se escriben sin él (también si después le ponen contraseña). El de la llave se escribe una vez y se cierra.
-TPMA_NV_AUTHWRITE, TPMA_NV_WRITELOCKED, TPMA_NV_WRITEDEFINE = 0x00000004, 0x00000800, 0x00002000
-TPMA_NV_AUTHREAD, TPMA_NV_NO_DA, TPMA_NV_WRITTEN = 0x00040000, 0x02000000, 0x20000000
-NV_ORDINARY_ATTRS = TPMA_NV_AUTHWRITE | TPMA_NV_AUTHREAD | TPMA_NV_NO_DA
-NV_KEY_ATTRS = NV_ORDINARY_ATTRS | TPMA_NV_WRITEDEFINE
-PURGE_INDEX = 0x01005259           # junto al contador: la marca de la parada con permiso
-MARK_SIZE = 12                     # el resetCount del TPM (4) y el HMAC (8)
-PURGE_KEY_INDEX = 0x0100525A       # el sobre de la llave de la marca
-PURGE_KEY_SIZE = 512
-PURGE_NAME = "arx-permit-mark"
 NV_INDEX = 0x01005258           # rango del propietario (0x01000000-0x013FFFFF); 5258 = «RX»
 
 
@@ -724,65 +708,6 @@ class NVCounter:
         return self.read()
 
 
-class NVMark(NVCounter):
-    """Un índice ordinario del TPM (la marca de 8 bytes, o el sobre de su llave), con su propia autorización."""
-
-    def __init__(self, index: int = PURGE_INDEX, device: str | None = None, size: int = 8,
-                 attrs: int = NV_ORDINARY_ATTRS):
-        super().__init__(index, device)
-        self.size, self.attrs = size, attrs
-
-    def define(self) -> None:
-        public = struct.pack(">IHIHH", self.index, TPM_ALG_SHA256, self.attrs, 0, self.size)
-        body = struct.pack(">I", TPM_RH_OWNER) + _pw_auth() + struct.pack(">H", 0) + \
-            struct.pack(">H", len(public)) + public
-        rc, _ = self._xfer(self._cmd(TPM_ST_SESSIONS, CC_NV_DEFINE, body))
-        if rc != 0:
-            raise TPMError(rc, "NV_DefineSpace (is the TPM owner password set?)")
-
-    def public(self) -> tuple[int, int, bytes] | None:
-        """(atributos, tamaño, política) de NV_ReadPublic, o None si el índice no está."""
-        rc, out = self._xfer(self._cmd(TPM_ST_NO_SESSIONS, CC_NV_READPUBLIC, struct.pack(">I", self.index)))
-        if rc != 0 or len(out) < 2 + 4 + 2 + 4 + 2:
-            return None
-        _size, idx, _alg, attrs = struct.unpack(">HIHI", out[:12])
-        policy, off = _take2(out, 12)
-        if idx != self.index or len(out) < off + 2:
-            return None
-        return attrs, struct.unpack(">H", out[off:off + 2])[0], policy
-
-    def write_bytes(self, data: bytes) -> None:
-        body = struct.pack(">II", self.index, self.index) + _pw_auth() + _b2(data) + struct.pack(">H", 0)
-        rc, _ = self._xfer(self._cmd(TPM_ST_SESSIONS, CC_NV_WRITE, body))
-        if rc != 0:
-            raise TPMError(rc, "NV_Write")
-
-    def write(self, value: int) -> None:
-        self.write_bytes(struct.pack(">Q", value))
-
-    def read_bytes(self) -> bytes:
-        body = struct.pack(">II", self.index, self.index) + _pw_auth() + struct.pack(">HH", self.size, 0)
-        rc, out = self._xfer(self._cmd(TPM_ST_SESSIONS, CC_NV_READ, body))
-        if rc != 0:
-            raise TPMError(rc, "NV_Read")
-        data, _off = _take2(out, 4)
-        return data
-
-    def lock(self) -> None:
-        body = struct.pack(">II", self.index, self.index) + _pw_auth()
-        rc, _ = self._xfer(self._cmd(TPM_ST_SESSIONS, CC_NV_WRITELOCK, body))
-        if rc != 0:
-            raise TPMError(rc, "NV_WriteLock")
-
-    def shaped(self) -> bool:
-        """¿Tiene la forma que le da Arx? (atributos sin contar los de estado, tamaño y sin política)"""
-        pub = self.public()
-        if pub is None:
-            return False
-        attrs, size, policy = pub
-        return (attrs & ~(TPMA_NV_WRITTEN | TPMA_NV_WRITELOCKED)) == self.attrs and size == self.size and not policy
-
-
 _nv: dict = {"counter": None, "why": None, "at": 0.0}
 
 
@@ -799,7 +724,6 @@ def nv_counter() -> NVCounter | None:
     try:
         c.ensure()
         _nv.update(counter=c, why=None)
-        ensure_mark_indices()   # F1: con el contador, la marca de la parada con permiso y su llave
     except (OSError, TPMError) as e:
         _nv.update(why=str(e)[:160], at=now)
     return _nv["counter"]
@@ -918,164 +842,26 @@ def _nv_raw() -> NVCounter:
     return NVCounter(device=TEST_DEVICE) if TEST_DEVICE else NVCounter()
 
 
-def _mark_raw() -> NVMark:
-    return NVMark(PURGE_INDEX, TEST_DEVICE or None, size=MARK_SIZE)
-
-
-def reset_count() -> int | None:
-    """El resetCount del TPM (TPM2_ReadClock): cuántas veces arrancó desde que se creó su jerarquía. Cambia con cada
-    arranque de la máquina; lo lee cualquiera."""
-    c = _nv_raw()
+def _nv_seen() -> int | None:
+    """El valor del contador de Arx sin crearlo: 0 si nunca se creó; None si el TPM no contesta ahora. ¿Ya selló Arx en
+    esta máquina?"""
+    c = _nv["counter"] or _nv_raw()   # el que ya usa este proceso, si lo hay
     try:
-        rc, out = c._xfer(c._cmd(TPM_ST_NO_SESSIONS, CC_READ_CLOCK, b""))
-    except (OSError, TPMError):
-        return None
-    if rc != 0 or len(out) < 8 + 8 + 4:
-        return None
-    return struct.unpack(">I", out[16:20])[0]
-
-
-def _key_raw() -> NVMark:
-    return NVMark(PURGE_KEY_INDEX, TEST_DEVICE or None, size=PURGE_KEY_SIZE, attrs=NV_KEY_ATTRS)
-
-
-def _seal_kp(kp: bytes) -> bytes:
-    """El sobre de la llave de la marca: sellado a este TPM y a su arranque medido, SIN el valor de autorización de Arx
-    (tiene que poder abrirlo la instalación siguiente a una purga con permiso). En binario, para el índice."""
-    env = json.loads(_seal_tpm(PURGE_NAME, kp, [int(x) for x in DEFAULT_PCRS.split("+")], use_auth=False)
-                     .split(b"\n", 1)[1])
-    return b"AK1" + _b2(bytes.fromhex(env["srk"])) + _b2(bytes.fromhex(env["pub"])) + \
-        _b2(bytes.fromhex(env["priv"])) + struct.pack(">HB", int(env["bank"]), len(env["pcrs"])) + \
-        bytes(int(x) for x in env["pcrs"]) + _b2(bytes.fromhex(env["ct"])) + bytes.fromhex(env["tag"])
-
-
-def _unseal_kp(blob: bytes) -> bytes:
-    if not blob.startswith(b"AK1"):
-        raise SealGone("not a mark key")
-    srk, off = _take2(blob, 3)
-    pub, off = _take2(blob, off)
-    priv, off = _take2(blob, off)
-    bank, n = struct.unpack(">HB", blob[off:off + 3])
-    pcrs = list(blob[off + 3:off + 3 + n])
-    ct, off = _take2(blob, off + 3 + n)
-    tag = blob[off:off + 32]
-    env = {"v": 2, "srk": srk.hex(), "pub": pub.hex(), "priv": priv.hex(), "pcrs": pcrs, "bank": bank, "auth": 0,
-           "ct": ct.hex(), "tag": tag.hex()}
-    return _unseal_tpm(PURGE_NAME, json.dumps(env).encode("ascii"))
-
-
-_kp_cache: dict = {}
-
-
-def ensure_mark_indices() -> bool:
-    """Con el contador: la llave de la marca (32 octetos al azar, sellada a este TPM, en su índice cerrado tras
-    escribirla) y el índice de la marca. Se definen con el propietario (una vez); si no se puede (su contraseña), no hay
-    marca, y tampoco contador de esta vez: lo que falta no se da por falsificado."""
-    if not available():
-        return False
-    key, mark = _key_raw(), _mark_raw()
-    try:
-        if not key.defined():
-            key.define()
-        if not key.shaped():
-            return False
-        if not (key.public()[0] & TPMA_NV_WRITELOCKED):
-            blob = _seal_kp(secrets.token_bytes(32))
-            if len(blob) + 2 > PURGE_KEY_SIZE:
-                return False
-            key.write_bytes(_b2(blob) + b"\0" * (PURGE_KEY_SIZE - len(blob) - 2))
-            key.lock()
-        if not mark.defined():
-            mark.define()
-        return mark.shaped()
-    except (OSError, TPMError, SealUnavailable, ValueError):
-        return False
-
-
-def _kp() -> bytes | None:
-    """La llave de la marca, del sobre de su índice (que tiene que estar cerrado y con la forma de Arx)."""
-    if "kp" in _kp_cache:
-        return _kp_cache["kp"]
-    key = _key_raw()
-    try:
-        pub = key.public()
-        if pub is None or not key.shaped() or not (pub[0] & TPMA_NV_WRITELOCKED):
+        rc, _ = c._xfer(c._cmd(TPM_ST_NO_SESSIONS, CC_NV_READPUBLIC, struct.pack(">I", c.index)))
+        if rc & 0xFF == RC_HANDLE:
+            return 0
+        if rc != 0:
             return None
-        raw = key.read_bytes()
-        blob, _off = _take2(raw, 0)
-        kp = _unseal_kp(blob)
-    except (OSError, TPMError, ValueError, SealGone, SealUnavailable, KeyError, struct.error):
-        return None
-    if len(kp) != 32:
-        return None
-    _kp_cache["kp"] = kp
-    return kp
-
-
-def _mark_value(kp: bytes, counter: int, reset: int) -> bytes:
-    """La marca: el resetCount del arranque en que se dejó y el HMAC de la llave sobre el contador y ese resetCount."""
-    return struct.pack(">I", reset) + hmac.new(kp, b"arx-permit|%d|%d" % (int(counter), int(reset)),
-                                               hashlib.sha256).digest()[:8]
-
-
-def _nv_seen() -> int:
-    """El valor del contador de Arx sin crearlo (0 si nunca se creó o no se lee): ¿ya selló esta máquina?"""
-    c = _nv_raw()
-    try:
-        return c.read() if c.defined() else 0
-    except (OSError, TPMError):
-        return 0
-
-
-def permit_mark(counter: int | None) -> str | None:
-    """F1: ¿dice el TPM que el gate se paró con un permiso usado (de quitar o de bajar) justo en este valor del
-    contador? «same» si fue en este mismo arranque, «older» si en uno anterior, None si no (o no se puede saber). Solo
-    con la marca y el sobre de su llave con la forma de Arx, y el HMAC de esa llave."""
-    if not available() or not isinstance(counter, int) or counter <= 0:
-        return None
-    kp = _kp()
-    now = reset_count()
-    if kp is None or now is None:
-        return None
-    mark = _mark_raw()
-    try:
-        if not mark.shaped():
-            return None
-        got = mark.read_bytes()
+        return c.read()
     except (OSError, TPMError):
         return None
-    if len(got) != MARK_SIZE:
-        return None
-    reset = struct.unpack(">I", got[:4])[0]
-    if reset > now or not hmac.compare_digest(got, _mark_value(kp, counter, reset)):
-        return None
-    return "same" if reset == now else "older"
-
-
-def mark_purged(value: int | None) -> bool:
-    """Al pararse el gate con un permiso usado (quitar Arx, o bajarlo de versión), ya parado su contador: deja en el
-    TPM la marca de ese valor y de este arranque. En cuanto el gate nuevo sella, el contador sube y no vale más."""
-    if not available() or not isinstance(value, int) or value <= 0:
-        return False
-    kp = _kp()
-    reset = reset_count()
-    if kp is None or reset is None:
-        return False
-    mark = _mark_raw()
-    try:
-        if not mark.shaped():
-            return False
-        mark.write_bytes(_mark_value(kp, value, reset))
-        return True
-    except (OSError, TPMError):
-        return False
 
 
 def state_missing(name: str) -> str:
-    """W5: el veredicto de un estado que no está (el fichero falta o está vacío). Con TPM, en una máquina que ya selló
-    (su llave sellada al TPM, o su contador pasado de cero), «forged», como uno sin sello; si no, «empty». Salvo la
-    marca de una parada con permiso con justo ese contador (permit_mark). Sin TPM, «empty» (lo demás lo decide quien
-    lo abre, con lo que quede en el disco)."""
+    """W5: el veredicto de un estado que no está (el fichero falta o está vacío). Con TPM: su llave sellada al TPM sin el
+    estado, «forged»; sin la llave pero con el contador pasado de cero, «previous» (hubo aquí una instalación de Arx
+    antes, y desde la máquina no se puede comprobar cómo se fue); si no, «empty». Sin TPM, «empty» (lo demás lo decide
+    quien lo abre, con lo que quede en el disco)."""
     if not available():
         return "empty"
     _key, kind = _state_key(name, create=False)
@@ -1084,11 +870,9 @@ def state_missing(name: str) -> str:
     if kind in ("tpm2", "lost"):
         return "forged"
     seen = _nv_seen()
-    if seen <= 0:
-        return "empty"
-    # F1: el contador ya pasó de cero. Una parada con permiso en este mismo arranque: una instalación nueva. De un
-    # arranque anterior: «reinstalled» (sin crítico, pero sin tomar del disco lo que afloja). Si no: «forged»
-    return {"same": "empty", "older": "reinstalled"}.get(permit_mark(seen), "forged")
+    if seen is None:
+        return "unavailable"
+    return "previous" if seen > 0 else "empty"
 
 
 def can_verify(name: str) -> bool:

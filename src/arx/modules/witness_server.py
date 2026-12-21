@@ -597,10 +597,7 @@ class Witness:
                                            "with root edited it while the gate was stopped"))
         oa, na = old.get("auth") or {}, new.get("auth") or {}
         if isinstance(oa, dict) and isinstance(na, dict):
-            if oa.get("sealed") and na.get("missing") and na.get("purged"):
-                self.alert(a, "high", None, tr("its gate came back as a new installation after Arx was removed or "
-                                               "taken back with a permit"))
-            elif oa.get("sealed") and na.get("missing"):
+            if oa.get("sealed") and na.get("missing"):
                 self.alert(a, "crit", None, tr("its gate was restarted without the sealed state it had: someone with "
                                                "root may have deleted it while the gate was stopped"))
             elif oa.get("tpm") is True and na.get("tpm") is False and na.get("state") != "key_lost":

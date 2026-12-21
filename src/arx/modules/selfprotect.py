@@ -297,7 +297,7 @@ def sealed_config() -> dict | None:
 
 
 SEALED_GOOD = ("ok", "plain", "unsealed")   # un estado del gate que se puede creer (con o sin TPM)
-NO_REFERENCE = ("forged", "gone", "reinstalled")   # W5/F1: sin referencia: del disco, solo lo que no afloja
+NO_REFERENCE = ("forged", "gone", "previous")   # W5: sin referencia: del disco, solo lo que no afloja
 STRICT_AT_START = NO_REFERENCE + ("unavailable",)   # al arrancar, del disco solo lo que no afloja
 STATE_SEALED_KIND = "gate_state_sealed"      # W5: en el registro encadenado, el primer sellado del estado del gate
 
@@ -329,15 +329,18 @@ def _state_traces() -> bool:
 
 
 def _missing_verdict() -> str:
-    """W5: gate-auth.json no está (o está vacío). Primero el TPM: en una máquina que ya selló (su llave sellada o su
-    contador pasado de cero) es «forged»; uno nunca usado es una primera vez. Con o sin TPM, si quedan rastros de que
-    este gate ya tuvo su estado (su llave, o la anotación en el registro encadenado), «gone»: desapareció con el gate
-    parado. Si no, una primera vez («empty»)."""
+    """W5: gate-auth.json no está (o está vacío). Con rastros de que este gate ya tuvo aquí su estado (su llave, o la
+    anotación en el registro encadenado): desapareció con el gate parado («forged» con TPM, «gone» sin él). Sin esos
+    rastros pero con el contador del TPM pasado de cero: «previous», hubo antes una instalación de Arx y desde aquí no se
+    puede comprobar cómo se quitó. Si no, una primera vez («empty»); si el TPM no contesta ahora, «unavailable» (se
+    vuelve a mirar el contador)."""
     from arx import tpmseal
     verdict = tpmseal.state_missing(GATE_SEAL)
-    if verdict != "empty":
+    if verdict == "forged":
         return verdict
-    return "gone" if _state_traces() else "empty"
+    if _state_traces():
+        return "forged" if tpmseal.available() else "gone"
+    return verdict
 
 
 def _program_id() -> list | None:
@@ -355,15 +358,11 @@ def _program_id() -> list | None:
 
 def _reseal_valid(mark) -> bool:
     """Y3/F2: la marca de «tomar el disco al arrancar» vale si desde que se dejó cambió el programa instalado (su
-    contenido o su versión) o, con TPM, si el TPM dice que el gate se paró con ese permiso en este mismo arranque (volver
-    a la misma versión tras bajar, sin reiniciar la máquina). Si no, se compara con lo sellado, como siempre."""
-    from arx import tpmseal
+    contenido o su versión). Si es el mismo, se compara con lo sellado, como siempre."""
     if not isinstance(mark, dict):
         return False
     prog, now = mark.get("program"), _program_id()
-    if isinstance(prog, list) and now is not None and list(prog) != list(now):
-        return True
-    return tpmseal.available() and tpmseal.permit_mark(tpmseal._nv_seen()) == "same"
+    return isinstance(prog, list) and now is not None and list(prog) != list(now)
 
 
 def _announced(w: dict) -> None:
@@ -4188,9 +4187,9 @@ class Keeper:
         self._auth_recheck = raw if verdict == "unavailable" else None
         if verdict == "unavailable":
             early.append({"at": time.time(), "action": "self_state_unchecked", "file": "gate-auth.json"})
-        if missing and verdict == "reinstalled":
-            # F1: el TPM dice que el gate se paró con un permiso usado, en un arranque anterior: una reinstalación
-            early.append({"at": time.time(), "action": "self_state_reinstalled", "file": "gate-auth.json"})
+        if missing and verdict == "previous":
+            # hubo una instalación de Arx antes (el contador del TPM) y no se puede comprobar cómo se quitó
+            early.append({"at": time.time(), "action": "self_state_previous", "file": "gate-auth.json"})
         elif missing and verdict in NO_REFERENCE:
             # W5: el estado desapareció con el gate parado (con TPM, en una máquina que ya selló: «forged»)
             early.append({"at": time.time(), "action": "self_state_gone", "file": "gate-auth.json",
@@ -4212,13 +4211,10 @@ class Keeper:
                           "what": [verdict], "by": None})
         self._mark_recheck = unsaved.get("state") if verdict == "unavailable" and unsaved and mark is None and \
             (not eps or self._kernel_says(unsaved, eps)) else None
-        unverifiable = verdict in ("forged", "gone", "reinstalled", "rolled_back", "key_lost", "unavailable")
+        unverifiable = verdict in ("forged", "gone", "previous", "rolled_back", "key_lost", "unavailable")
         # U1/U4: lo que el gate dejó sellado de la vez anterior. Que gobernaba con cuentas se cree aunque el estado no se
         # pueda comprobar (decirlo solo endurece); lo demás, solo de un estado bueno
-        self.sealed = {"governs": bool(d.get("governs") or raw.get("governs")), "verdict": verdict, "missing": missing,
-                       # F1: sin estado tras una parada con permiso que dice el TPM (este arranque o uno anterior)
-                       "purged": missing and verdict in ("empty", "reinstalled") and tpmseal.available()
-                       and tpmseal._nv_seen() > 0}
+        self.sealed = {"governs": bool(d.get("governs") or raw.get("governs")), "verdict": verdict, "missing": missing}
         if not unverifiable:
             for k in ("accounts_photo", "photos"):
                 if isinstance(d.get(k), dict):
@@ -4246,7 +4242,7 @@ class Keeper:
         if isinstance(rl, dict):
             ids = {k.get("id") for a in (self.accts.get("accounts") or {}).values() for k in accounts.keys_of(a)}
             self.auth["sk_relearn"] = {str(k): v for k, v in rl.items() if k in ids}
-        if verdict in ("forged", "gone", "reinstalled", "rolled_back", "key_lost"):
+        if verdict in ("forged", "gone", "previous", "rolled_back", "key_lost"):
             # tmpleak5: sin los contadores de las llaves (R6 no los toma de un estado que no se puede comprobar), la
             # primera firma de una copia fijaría el suelo sin pedir nada: cada llave pide también el código esa vez
             self._relearn_keys()
@@ -4308,8 +4304,10 @@ class Keeper:
             if int(counters.get(n, -1)) < step:
                 counters[n] = step
         # una época nueva del contador por arranque; A1: con el estado sin comprobar, después de comprobarlo (subirlo
-        # antes dejaría el estado del disco «de antes» y la comprobación lo daría por restaurado)
-        cur = tpmseal.nv_read() if verdict != "unavailable" else None
+        # antes dejaría el estado del disco «de antes» y la comprobación lo daría por restaurado). Una primera vez, el
+        # contador se crea después de escribir el estado: un corte entre ambas cosas no deja un contador sin su estado
+        first = verdict == "empty" and missing and tpmseal.available() and tpmseal._nv_seen() == 0
+        cur = 0 if first else tpmseal.nv_read() if verdict != "unavailable" else None
         self._auth_nv = cur + 1 if cur is not None else None
         if known or self._auth_nv is not None:
             self._persist_auth()
@@ -4327,11 +4325,25 @@ class Keeper:
             return
         self._auth_recheck_at = now
         from arx import throttle, tpmseal
-        verdict, d = tpmseal.state_open(GATE_SEAL, dict(raw))
+        if raw:
+            verdict, d = tpmseal.state_open(GATE_SEAL, dict(raw))
+        else:
+            # sin estado al arrancar y sin rastros suyos: queda el contador. El gate no lo sube mientras espera (su
+            # época llega después de esto), así que lo que diga es de antes de él
+            seen = tpmseal._nv_seen()
+            verdict, d = ("unavailable" if seen is None else "previous" if seen > 0 else "empty"), {}
         if verdict == "unavailable":
             return
         self._auth_recheck = None
         self.auth_seal = verdict
+        if not raw:
+            if isinstance(getattr(self, "sealed", None), dict):
+                self.sealed["verdict"] = verdict
+            if verdict == "previous":
+                with self.lock:
+                    self.events.append({"at": now, "action": "self_state_previous", "file": "gate-auth.json"})
+                self.auth["prudent"] = {"until": now + throttle.CAP_S, "why": verdict}
+                self._relearn_keys()
         mark, self._mark_recheck = getattr(self, "_mark_recheck", None), None
         if verdict in ("forged", "rolled_back", "key_lost"):
             ev = {"at": now, "action": "self_state_tampered", "file": "gate-auth.json", "what": [verdict],
@@ -4343,7 +4355,7 @@ class Keeper:
             if not ev.get("prepared"):
                 self.auth["prudent"] = {"until": now + throttle.CAP_S, "why": verdict}
             self._relearn_keys()          # tmpleak5: sin los contadores de las llaves de ese estado
-        else:
+        elif verdict != "previous":
             v = d.get("sk_counters")
             if isinstance(v, dict):
                 self.auth.setdefault("sk_counters", {}).update(v)
@@ -4426,8 +4438,7 @@ class Keeper:
                 "sealed_start": _sealed_print({k: sealed.get(k) for k in ("accounts_photo", "photos") if k in sealed}),
                 "tpm": sealed.get("verdict") == "ok",
                 # W5: cómo encontró su estado al arrancar (el testigo avisa si uno que tenía sellado aparece sin él)
-                "state": sealed.get("verdict"), "missing": bool(sealed.get("missing")),
-                "purged": bool(sealed.get("purged"))}
+                "state": sealed.get("verdict"), "missing": bool(sealed.get("missing"))}
 
     def watch_auth_file(self) -> None:
         """Verificación S-N9: gate-auth.json lo escribe solo el gate. Si cambia por otra mano (contadores a cero, la
@@ -5814,9 +5825,6 @@ class Keeper:
                 self._auth_nv += 1
                 self._persist_auth()
                 tpmseal.state_commit({"tpm": {"nv": self._auth_nv}})
-                if self._purging():
-                    # se quita con permiso: el TPM sabe que lo siguiente es una instalación nueva (no «forged»)
-                    tpmseal.mark_purged(tpmseal.nv_read())
             except Exception as _err:  # noqa: BLE001 - pararse nunca falla por esto
                 vitals.swallowed("selfprotect.Keeper.close", _err)
                 pass
@@ -7665,14 +7673,14 @@ def findings(events: list[dict]) -> list[dict]:
                                      "installed Arx is the same one: self-protection compares with what it sealed, as "
                                      "always"),
                         "fp_key": f"self_tamper|reseal|{int(float(e.get('at') or 0)) // 86400}"})
-        elif a == "self_state_reinstalled":   # F1: sin estado tras una parada con permiso de un arranque anterior
-            out.append({"sev": "high", "kind": "self_tamper", "item": "gate-auth.json",
-                        "detail": tr("Arx is installed again on a server whose TPM it used before; it was removed or "
-                                     "taken back with a permit in an earlier boot: self-protection takes from the disk "
-                                     "only what does not loosen it"),
-                        "why": tr("if you reinstalled Arx, make the configuration yours:  sudo arx protect adopt  · if "
-                                  "you did not, someone reinstalled it"),
-                        "fp_key": f"self_tamper|reinstalled|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "self_state_previous":   # sin estado; el TPM dice que hubo aquí una instalación de Arx antes
+            out.append({"sev": "crit", "kind": "self_tamper", "item": "gate-auth.json",
+                        "detail": tr("there was an earlier installation of Arx on this server and it cannot be checked "
+                                     "whether it was removed with a permit: self-protection takes from the disk only "
+                                     "what does not loosen it"),
+                        "why": tr("if you removed it yourself and rebooted before installing it again, this is "
+                                  "expected: make the configuration yours with  sudo arx protect adopt"),
+                        "fp_key": f"self_tamper|previous|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_state_gone":   # W5: gate-auth.json desapareció con el gate parado
             out.append({"sev": "crit", "kind": "self_tamper", "item": "gate-auth.json",
                         "detail": tr("the gate's state disappeared while the gate was not running: self-protection "

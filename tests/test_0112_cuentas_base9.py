@@ -355,10 +355,10 @@ class TheWitnessKnowsAboutWhatIsSealed(_Restart):
         self.assertEqual([a[0] for a in alerts], ["crit"])
         self.assertEqual(self._transition({"sealed": None}, {"sealed_start": None, "missing": True}), [])
 
-    def test_a_new_installation_after_a_stop_with_a_permit_is_high_not_critical(self):
+    def test_an_installation_that_finds_an_earlier_one_is_critical(self):
         alerts = self._transition({"tpm": True, "sealed": "x"},
-                                  {"tpm": False, "sealed_start": None, "missing": True, "state": "empty", "purged": True})
-        self.assertEqual([a[0] for a in alerts], ["high"])
+                                  {"tpm": False, "sealed_start": None, "missing": True, "state": "previous"})
+        self.assertEqual([a[0] for a in alerts], ["crit"])
 
     def test_a_tpm_key_that_no_longer_opens_is_told_by_the_gate_itself(self):
         self.assertEqual(self._transition({"tpm": True, "sealed": "x"},
@@ -389,12 +389,12 @@ class W5TheStateGoneWhileTheGateWasStopped(_FreshKeys):
         c["protect"] = {"enabled": False}
         config.config_path().write_text(json.dumps(c))
 
-    def _nothing_loosening_was_taken(self):
+    def _nothing_loosening_was_taken(self, said="self_state_gone"):
         self.assertIs(self.k.files["config"]["protect"]["enabled"], True)
         self.assertTrue(selfprotect.settings(self.k.cfg)["enabled"])              # y es lo que hace cumplir (W4)
         self.assertEqual(self.k.accts["accounts"]["luis"]["role"], "subadmin")
         self.assertNotIn("accounts", self.k.accts["accounts"]["luis"].get("perms") or [])
-        self.assertEqual([e["action"] for e in self.k.events if e["action"] == "self_state_gone"], ["self_state_gone"])
+        self.assertEqual([e["action"] for e in self.k.events if e["action"] == said], [said])
         self.assertTrue(self.k.auth.get("prudent"))                               # lo remoto espera
         f = [x for x in selfprotect.findings(list(self.k.events)) if x.get("item") == "gate-auth.json"]
         self.assertEqual([x["sev"] for x in f], ["crit"])
@@ -458,14 +458,16 @@ class W5TheStateGoneWhileTheGateWasStopped(_FreshKeys):
         self.assertEqual(self.k.auth_seal, "forged")
         self._nothing_loosening_was_taken()
 
-    def test_with_the_tpm_and_only_its_counter_left_it_is_forged(self):
+    def test_with_the_tpm_and_only_its_counter_left_it_is_an_earlier_installation(self):
         self._gone_and_changed(tpm=True, key_too=True)
         with mock.patch.object(tpmseal, "available", lambda: True), \
                 mock.patch.object(tpmseal, "_state_key", lambda name, create: (None, "plain")), \
+                mock.patch.object(selfprotect, "_chain_says_sealed", lambda: False), \
                 mock.patch.object(tpmseal, "_nv_seen", lambda: 7):
             self.restart(tpm=True)
-        self.assertEqual(self.k.auth_seal, "forged")
-        self._nothing_loosening_was_taken()
+        self.assertEqual(self.k.auth_seal, "previous")
+        self.assertEqual([e["action"] for e in self.k.events if e["action"] == "self_state_gone"], [])
+        self._nothing_loosening_was_taken(said="self_state_previous")
 
     def test_with_the_tpm_a_counter_never_used_is_a_first_time(self):
         with mock.patch.object(tpmseal, "available", lambda: True), \
@@ -620,7 +622,7 @@ class Z2TheProgramIsKnownByItsContentAndVersion(_Restart):
         with open(new, "wb") as f:
             f.write(b"PK un programa")                                           # otro inodo, el mismo contenido
         os.replace(new, self.pyz)
-        self.assertFalse(selfprotect._reseal_valid(mark))                         # sin TPM que diga otra cosa
+        self.assertFalse(selfprotect._reseal_valid(mark))
 
     def test_other_content_or_version_is_another(self):
         import arx

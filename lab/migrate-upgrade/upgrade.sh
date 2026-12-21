@@ -92,7 +92,30 @@ now = json.loads(open('$1', 'rb').read())['accounts']; old = json.loads(open('$2
 sys.exit(0 if {n: a.get('role') for n, a in now.items()} == {n: a.get('role') for n, a in old.items()} else 1)"
 }
 
+swtpm_restart() {   # otro arranque del TPM simulado; con «new», un TPM nuevo (que Arx nunca usó)
+    pkill -f "swtpm chardev" 2>/dev/null; sleep 1
+    [ "${1:-}" = new ] && rm -rf /var/lib/arxlab-swtpm && mkdir -p /var/lib/arxlab-swtpm
+    swtpm chardev --vtpm-proxy --tpm2 --tpmstate dir=/var/lib/arxlab-swtpm --daemon >/dev/null 2>&1
+    waitfor 10 test -e /dev/tpmrm0
+}
+SWTPM=0; [ -e /dev/tpmrm0 ] && pgrep -f "swtpm chardev" >/dev/null && SWTPM=1
+fresh_install() {   # el paquete nuevo, de cero: setup con el superadmin y el servicio
+    install_pkg "$NEW" >/tmp/arxlab-mig-fresh.log 2>&1
+    ( umask 077; printf '{"lang": "en", "admin_name": "%s", "admin_key": "%s", "baseline_days": 1, "tier": "core", "min_sev": "high", "ip_response": "block", "require_key": false}\n' \
+        "$ACCT" "$KEY" > /root/answers.json )
+    arx setup --answers /root/answers.json >/dev/null 2>&1; rm -f /root/answers.json /root/lab-win
+    arx service install >/dev/null 2>&1
+    CURKEY=$KEY
+}
+purge_with_permit() {
+    local r; r=$(acct "$CURKEY" authorize-upgrade --remove)
+    grep -q "allowed removing Arx" <<<"$r" || { sed 's/^/    · /' <<<"$r" | tail -3 >&2; return 1; }
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/tmp/arxlab-mig-purge.log 2>&1
+    ! dpkg -l arx 2>/dev/null | grep -q '^[ir]'
+}
+
 remove_arx
+[ "$SWTPM" = 1 ] && { swtpm_restart new || { bad "sin TPM simulado"; exit 1; }; }
 echo "▸ la versión anterior"
 install_pkg "$OLD" >/tmp/arxlab-mig-old.log 2>&1 || { bad "no se instaló $OLD"; tail -5 /tmp/arxlab-mig-old.log; exit 1; }
 ( umask 077; printf '{"lang": "en", "admin_name": "%s", "admin_key": "%s", "baseline_days": 1, "tier": "core", "min_sev": "high", "ip_response": "block", "require_key": false}\n' \
@@ -171,27 +194,18 @@ if [ -n "$DOWN" ]; then
     check "de vuelta al paquete nuevo" test "$?" = 0
     check "arx-gate activo de vuelta" waitfor 60 systemctl is-active --quiet arx-gate
     check "el gate tiene las cuentas de vuelta" waitfor 30 gate_q "r.get('accounts')"
-    if [ -e /dev/tpmrm0 ]; then
-        # con TPM: el TPM dice que el gate se paró con el permiso de bajar en este arranque, y se toma el disco
-        check "con TPM: el gate avala la configuración de la otra versión" waitfor 30 attest_same True
-        check "la clave nueva vale (sin bloqueo)" unlock_with "$NEWKEY"
-        sleep 20
-        check "la configuración de la otra versión sigue en el disco" grep -q '"assisted"' /etc/arx/config.json
-        check "sin aviso de «cambiado con el gate parado»" test "$(stopped_alerts)" = "$BEFORE_UP"
-    else
-        # sin TPM: el mismo programa que antes de bajar: se compara con lo sellado (lo cambiado en la otra versión,
-        # en crítico y sin tomarlo); la cuenta lo adopta
-        CURKEY=$KEY
-        check "sin TPM: el gate no avala la configuración de la otra versión" waitfor 30 attest_same False
-        check "la clave de antes sigue valiendo" unlock_with "$KEY"
-        more_stopped() { [ "$(stopped_alerts)" -gt "$BEFORE_UP" ]; }
-        check "aviso crítico de «cambiado con el gate parado»" waitfor 60 more_stopped
-        c=$(fresh)
-        printf '%s\n%s\ny\n' "$KEY" "$c" | ARX_LANG=en ARX_ACCOUNT="$ACCT" arx protect adopt >/tmp/arxlab-mig-adopt.log 2>&1
-        check "la cuenta lo adopta y el gate lo avala" waitfor 30 attest_same True
-        unlock_with "$NEWKEY" 2>/dev/null && CURKEY=$NEWKEY
-        check "y entra con la clave que tiene ahora la cuenta" unlock_with "$CURKEY"
-    fi
+    # el mismo programa que antes de bajar: se compara con lo sellado (lo cambiado en la otra versión, en crítico
+    # y sin tomarlo); la cuenta lo adopta
+    CURKEY=$KEY
+    check "el gate no avala la configuración de la otra versión" waitfor 30 attest_same False
+    check "la clave de antes sigue valiendo" unlock_with "$KEY"
+    more_stopped() { [ "$(stopped_alerts)" -gt "$BEFORE_UP" ]; }
+    check "aviso crítico de «cambiado con el gate parado»" waitfor 60 more_stopped
+    c=$(fresh)
+    printf '%s\n%s\ny\n' "$KEY" "$c" | ARX_LANG=en ARX_ACCOUNT="$ACCT" arx protect adopt >/tmp/arxlab-mig-adopt.log 2>&1
+    check "la cuenta lo adopta y el gate lo avala" waitfor 30 attest_same True
+    unlock_with "$NEWKEY" 2>/dev/null && CURKEY=$NEWKEY
+    check "y entra con la clave que tiene ahora la cuenta" unlock_with "$CURKEY"
 fi
 
 echo "▸ una orden cuyo anuncio no llega porque el gate se reinicia: lo repite ella misma (Y5)"
@@ -229,7 +243,7 @@ check "sin fichero intermedio" bash -c "! ls /var/lib/arx/announce-pending.json 
 sleep 100
 check "sin aviso de «cambiado con el gate parado»" test "$(stopped_alerts)" = "$BEFORE_Y5"
 
-echo "▸ quitar Arx con permiso (purga) y volver a instalarlo: una primera vez, sin aviso crítico"
+echo "▸ quitar Arx con permiso (purga) y volver a instalarlo"
 R=$(acct "$CURKEY" authorize-upgrade --remove)
 check "el permiso de quitar, con la cuenta" grep -q "allowed removing Arx" <<<"$R"
 if [ "$KIND" = deb ]; then
@@ -248,10 +262,27 @@ arx service install >/dev/null 2>&1
 CURKEY=$KEY
 check "arx-gate activo de nuevo" waitfor 60 systemctl is-active --quiet arx-gate
 check "el gate tiene las cuentas nuevas" waitfor 30 gate_q "r.get('accounts')"
-check "su estado: una primera vez (ni «forged» ni «gone»)" waitfor 30 gate_state empty
+earlier_alert() {   # el aviso crítico de una instalación anterior, sin el del estado desaparecido
+    grep -q "there was an earlier installation of Arx on this server" /var/lib/arx/incidents.jsonl 2>/dev/null \
+        && ! grep -q "state disappeared" /var/lib/arx/incidents.jsonl
+}
+if [ "$SWTPM" = 1 ]; then
+    # con TPM: su contador dice que Arx ya estuvo aquí y nada en la máquina dice cómo se quitó
+    check "con TPM: su estado, «previous»" waitfor 30 gate_state previous
+    check "aviso crítico de la instalación anterior" waitfor 90 earlier_alert
+    check "y sin aflojar nada: la autoprotección que hace cumplir, puesta" \
+        gate_q "not str(r.get('why') or '').startswith('off')"
+    echo "▸ con TPM: un TPM que Arx nunca usó y la instalación de cero: una primera vez"
+    remove_arx
+    check "un TPM nuevo" swtpm_restart new
+    fresh_install
+    check "arx-gate activo de nuevo" waitfor 60 systemctl is-active --quiet arx-gate
+    check "el gate tiene las cuentas" waitfor 30 gate_q "r.get('accounts')"
+fi
+check "su estado: una primera vez (ni «forged» ni «gone» ni «previous»)" waitfor 30 gate_state empty
 sleep 20
 check "sin aviso crítico del estado del gate" \
-    bash -c "! grep -qE 'gate-auth.json|state disappeared' /var/lib/arx/incidents.jsonl 2>/dev/null"
+    bash -c "! grep -qE 'gate-auth.json|state disappeared|earlier installation' /var/lib/arx/incidents.jsonl 2>/dev/null"
 
 echo "▸ la autoprotección puesta"
 arx protect on >/dev/null 2>&1
@@ -327,28 +358,8 @@ check "la marca no decide nada: el estado es «$GONE»" waitfor 30 gate_state "$
 check "y sigue sin avalar la autoprotección apagada en el disco" attest_same False
 rm -f /var/lib/arx/.gate-first
 
-fresh_install() {   # el paquete nuevo, de cero: setup con el superadmin y el servicio
-    install_pkg "$NEW" >/tmp/arxlab-mig-fresh.log 2>&1
-    ( umask 077; printf '{"lang": "en", "admin_name": "%s", "admin_key": "%s", "baseline_days": 1, "tier": "core", "min_sev": "high", "ip_response": "block", "require_key": false}\n' \
-        "$ACCT" "$KEY" > /root/answers.json )
-    arx setup --answers /root/answers.json >/dev/null 2>&1; rm -f /root/answers.json /root/lab-win
-    arx service install >/dev/null 2>&1
-    CURKEY=$KEY
-}
-purge_with_permit() {
-    local r; r=$(acct "$CURKEY" authorize-upgrade --remove)
-    grep -q "allowed removing Arx" <<<"$r" || { sed 's/^/    · /' <<<"$r" | tail -3 >&2; return 1; }
-    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/tmp/arxlab-mig-purge.log 2>&1
-    ! dpkg -l arx 2>/dev/null | grep -q '^[ir]'
-}
-swtpm_restart() {   # otro arranque, para el TPM (sube su resetCount); con NEW=1, un TPM nuevo
-    pkill -f "swtpm chardev" 2>/dev/null; sleep 1
-    [ "${1:-}" = new ] && rm -rf /var/lib/arxlab-swtpm && mkdir -p /var/lib/arxlab-swtpm
-    swtpm chardev --vtpm-proxy --tpm2 --tpmstate dir=/var/lib/arxlab-swtpm --daemon >/dev/null 2>&1
-    waitfor 10 test -e /dev/tpmrm0
-}
-if [ "$KIND" = deb ] && [ -e /dev/tpmrm0 ] && pgrep -f "swtpm chardev" >/dev/null; then
-    echo "▸ con TPM: quitar con permiso, otro arranque del TPM y volver a instalar: «reinstalled» (alto, sin aflojar)"
+if [ "$KIND" = deb ] && [ "$SWTPM" = 1 ]; then
+    echo "▸ con TPM: quitar con permiso, otro arranque del TPM y volver a instalar: «previous» (crítico, sin aflojar)"
     remove_arx
     check "un TPM nuevo" swtpm_restart new
     fresh_install
@@ -358,10 +369,8 @@ if [ "$KIND" = deb ] && [ -e /dev/tpmrm0 ] && pgrep -f "swtpm chardev" >/dev/nul
     check "otro arranque del TPM" swtpm_restart
     fresh_install
     check "el gate vuelve a arrancar" waitfor 60 systemctl is-active --quiet arx-gate
-    check "su estado: «reinstalled»" waitfor 30 gate_state reinstalled
-    check "aviso alto de reinstalación (no el crítico del estado desaparecido)" waitfor 90 \
-        bash -c "grep -q 'Arx is installed again on a server whose TPM it used before' /var/lib/arx/incidents.jsonl \
-                 && ! grep -q 'state disappeared' /var/lib/arx/incidents.jsonl"
+    check "su estado: «previous»" waitfor 30 gate_state previous
+    check "aviso crítico de la instalación anterior" waitfor 90 earlier_alert
     check "y sin aflojar nada: la autoprotección que hace cumplir, puesta" \
         gate_q "not str(r.get('why') or '').startswith('off')"
 fi

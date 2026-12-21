@@ -69,15 +69,17 @@ class _Waiting(_Gate):
     def setUp(self):
         super().setUp()
         tpm = Counter()
-        counter = T.NVCounter(device="/dev/fake-tpm")
-        counter._xfer = tpm.xfer
-        p = mock.patch.dict(T._nv, {"counter": counter, "why": None})
-        p.start()
-        self.addCleanup(p.stop)
+
+        class NV(T.NVCounter):
+            def _xfer(self, cmd):
+                return tpm.xfer(cmd)
+        for p in (mock.patch.object(T, "NVCounter", NV),
+                  mock.patch.dict(T._nv, {"counter": None, "why": None, "at": 0.0})):
+            p.start()
+            self.addCleanup(p.stop)
         self.fake = FakeTPM2()
         self.net = Silent(self.fake)
         patch_tpm(self, self.fake, raw=self.net)
-        counter.ensure()
 
     def _restart_silent(self):
         self.start()
