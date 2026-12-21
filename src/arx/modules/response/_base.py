@@ -203,7 +203,7 @@ def _signal(pid, sig: int, **ident) -> bool:
         p.close()
 
 
-def record(entry: dict) -> None:
+def record(entry: dict) -> dict:
     """Al registro de incidentes, nunca un secreto: claves de API, licencia, token del bot (DoD-9)."""
     from arx.modules import logchain
 
@@ -212,9 +212,10 @@ def record(entry: dict) -> None:
     # el disco lleno, espera en memoria y se escribe al volver el sitio (revisión 0.1.2, 04-A1)
     info = logchain.record(_incidents_path(), entry)
     if "seq" not in info:   # sin sellar o en la cola: lo grave lo despierta quien la vuelque
-        return
+        return info
     if entry.get("sev") in ("high", "crit") or info.get("tamper"):
         logchain.written.set()  # el latido no espera a su minuto: lo grave sale del host en segundos
+    return info
 
 
 def _is_linux_root() -> bool:

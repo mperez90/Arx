@@ -1270,12 +1270,15 @@ def shutdown_stop_check(at_start: bool = False, notify_send=None, wait_s: float 
     from arx.modules import response, selfprotect
     path = _stop_mark()
     mark = config.read_json(path, {}) if path is not None else None
+    soft = _soft_reboots()
+    anchor = _stop_anchor_now(soft)
     if not isinstance(mark, dict) or not mark:
         last = _last_stop_record()
         mark = last if isinstance(last, dict) and last.get("stop") == "shutdown" and last.get("boot") else None
+        if mark is None and anchor is not None:   # sin marca ni línea: lo que guardó el gate en el núcleo
+            mark = {"boot": selfprotect._boot_id(), "soft": anchor["aux"], "at": anchor["at"]}
         if mark is None:
             return 0
-    soft = _soft_reboots()
     if mark.get("boot") != selfprotect._boot_id() or \
             (isinstance(mark.get("soft"), int) and soft is not None and mark["soft"] != soft):
         _drop(path)                        # el apagado (o el soft-reboot) ocurrió
@@ -1300,9 +1303,62 @@ def shutdown_stop_check(at_start: bool = False, notify_send=None, wait_s: float 
                     "and it is still stopped while the system runs", when=when)
     response.record({"kind": "self_stopped", "sev": "crit", "detail": detail, "stop": "shutdown_not_done",
                      "boot": mark.get("boot")})
+    if anchor is not None and not anchor["line"]:
+        response.record({"kind": "self_tamper", "sev": "crit",
+                         "detail": tr("the incident log no longer has the line of Arx's stop at {when} UTC (the one the "
+                                      "gate kept in the kernel until the next boot): it was cut or changed after Arx "
+                                      "stopped", when=when),
+                         "why": tr("nothing legitimate removes lines of Arx's incident log: look at who had root while "
+                                   "Arx was stopped")})
     _notify_and_record("self_stopped", tr("⚠ {detail} on {host}. If it wasn't you, someone may have used a shutdown "
                                           "to stop it.", detail=detail, host=socket.gethostname()), notify_send)
+    if anchor is not None:
+        try:
+            selfprotect.ask_gate({"op": "stop_anchor_seen", "seq": anchor["id"], "aux": anchor["aux"],
+                                  "digest": anchor["digest"]}, timeout=3.0)
+        except Exception as _err:  # noqa: BLE001
+            from arx.modules import vitals
+            vitals.swallowed("service.shutdown_stop_check", _err)
     return 1
+
+
+def _stop_anchor_now(soft) -> dict | None:
+    """La parada por apagado que el gate ancló en el núcleo en este arranque (con esta cuenta de soft-reboots) y que
+    nadie ha dicho aún: {id, aux, at, digest, line} (`line`: su línea sigue en el registro con esa huella). None sin
+    ninguna (o sin poder leerlas)."""
+    from arx.modules import bpflsm, selfprotect
+    try:
+        anchors = bpflsm.open_anchors()
+    except Exception:  # noqa: BLE001 - sin bpffs ni conjunto: sin ancla
+        return None
+    if not anchors:
+        return None
+    seen = {(a["id"], a["aux"]) for a in anchors if a["kind"] == bpflsm.ANCHOR_STOP_SEEN}
+    mine = [a for a in anchors if a["kind"] == bpflsm.ANCHOR_STOP_SHUTDOWN and (a["id"], a["aux"]) not in seen
+            and (soft is None or a["aux"] == (int(soft) & 0xFFFFFFFF))]
+    if not mine:
+        return None
+    a = max(mine, key=lambda x: x["at"])
+    line = selfprotect.incident_line(a["id"])
+    ok = bool(line) and selfprotect.stop_digest(line["head"], selfprotect._boot_id()) == a["digest"]
+    return {**a, "line": ok}
+
+
+def _anchor_stop(info) -> None:
+    """ExecStopPost: la línea de la parada por apagado, anclada por el gate hasta reiniciar. El socket del gate puede
+    estar ocupado un instante (el guardián acaba de irse): se reintenta un poco."""
+    if not isinstance(info, dict) or "seq" not in info or not info.get("head"):
+        return
+    from arx.modules import selfprotect
+    for _ in range(3):
+        try:
+            if selfprotect.ask_gate({"op": "stop_anchor", "seq": info["seq"], "head": info["head"]},
+                                    timeout=2.0) is not None:
+                return
+        except Exception as _err:  # noqa: BLE001 - la parada sigue
+            from arx.modules import vitals
+            vitals.swallowed("service._anchor_stop", _err)
+        time.sleep(0.3)
 
 
 def _drop(path: Path | None) -> None:
@@ -1386,10 +1442,11 @@ def stopped(env=None, notify_send=None) -> int:
         # «stopping» es también un apagado pedido que aún se puede cancelar: si el sistema sigue en marcha después, se
         # dice (shutdown_stop_check: al volver el guardián, o a los 10 min si no ha vuelto)
         from arx.modules import selfprotect
-        response.record({"kind": "self_stopped", "sev": "crit" if bad_mark else "low",
-                         "detail": tr("Arx stopped: {why}", why=why) if bad_mark else
-                         tr("Arx stopped for a system shutdown: {why}", why=why),
-                         "stop": "shutdown", "boot": selfprotect._boot_id(), "soft": _soft_reboots()})
+        info = response.record({"kind": "self_stopped", "sev": "crit" if bad_mark else "low",
+                                "detail": tr("Arx stopped: {why}", why=why) if bad_mark else
+                                tr("Arx stopped for a system shutdown: {why}", why=why),
+                                "stop": "shutdown", "boot": selfprotect._boot_id(), "soft": _soft_reboots()})
+        _anchor_stop(info)
         _mark_shutdown_stop(why)
         _final_beat("shutdown")
         return 0

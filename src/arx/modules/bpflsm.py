@@ -951,7 +951,8 @@ NSEC_PER_TICK = 10_000_000  # /proc da el comienzo en ticks de USER_HZ = 100
 HELPER_CURRENT_TASK, HELPER_PROBE_READ_KERNEL = 35, 113
 BPF_FS_MAGIC = 0xCAFE4A11
 FMODE_WRITE_BIT = 0x2
-MAX_WHO, MAX_SEC_FILES, MAX_PINS, MAX_IDS = 8, MAX_SECRETS, 32, 16
+MAX_WHO, MAX_SEC_FILES, MAX_PINS, MAX_IDS = 8, MAX_SECRETS, 32, 32
+MAX_ANCHORS = 64
 
 
 def sec_offsets(btf: BTF) -> dict | None:
@@ -1651,15 +1652,20 @@ PIN_PREFIX = "arx-sec-"  # bpffs no admite puntos en los nombres (EPERM)
 SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_SEC_FILES, b"arx_sec_files"),
                  "pins": (16, 4, MAX_PINS, b"arx_sec_pins"), "ids": (4, 4, MAX_IDS, b"arx_sec_ids"),
                  "occupied": (4, 4, 1, b"arx_sec_occ"), "tries": (4, TRIES_VALUE, MAX_DENIED, b"arx_sec_tries"),
-                 "episode": (16, 40, 16, b"arx_sec_epis")}
-SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode")
+                 "episode": (16, 40, 16, b"arx_sec_epis"), "anchors": (16, 40, MAX_ANCHORS, b"arx_sec_anchor")}
+SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode", "anchors")
 # tmpleak5: el episodio del gate sin poder guardar sus contadores (P5), donde root no lo quita con el gate parado: un
 # mapa más del conjunto, fijado en su directorio (no se quita ni se mueve) y en `ids` (solo el gate o el guardián lo
 # escriben). Clave {tipo, 0, id del episodio}: EPISODE_OPEN con {desde, sha256 de la marca de /run} mientras dura;
 # EPISODE_SEEN, el de otro conjunto (que ya no se puede escribir) que un gate ya tuvo en cuenta. Un conjunto de antes,
 # sin este mapa, sigue valiendo (opcional al adoptarlo y en el relevo)
-SEC_OPTIONAL = ("episode",)
+# Las anclas del mismo arranque (`anchors`, opcional como `episode`): lo que el gate guarda de una parada para que el
+# guardián que vuelve lo compare con el registro. Clave {tipo, aux, id}, valor {cuándo, sha256}. Tipos: 1 la parada
+# del guardián por un apagado (id = número de su línea sellada, aux = SoftRebootsCount, sha256(cabeza de la línea ‖
+# boot_id)), 2 la misma ya vista; 3 y 4, el traspaso de una purga con permiso (cuentas)
+SEC_OPTIONAL = ("episode", "anchors")
 EPISODE_OPEN, EPISODE_SEEN = 1, 2
+ANCHOR_STOP_SHUTDOWN, ANCHOR_STOP_SEEN, ANCHOR_PURGE_HANDOFF, ANCHOR_PURGE_SEEN = 1, 2, 3, 4
 
 
 def pin_root() -> str:
@@ -1688,6 +1694,45 @@ def episode_value(since: float, sha: str | None) -> bytes:
     except ValueError:
         digest = b""
     return struct.pack("<d", float(since)) + digest.ljust(32, b"\0")
+
+
+def anchor_key(kind: int, aux: int, aid: int) -> bytes:
+    return struct.pack("<IIQ", int(kind), int(aux) & 0xFFFFFFFF, int(aid) & 0xFFFFFFFFFFFFFFFF)
+
+
+def anchor_value(at: float, digest: str | None) -> bytes:
+    return episode_value(at, digest)
+
+
+def _anchor_items(fd: int) -> list[dict]:
+    out = []
+    for k, v in map_items(fd, 16, 40, SEC_MAP_SPECS["anchors"][2]).items():
+        kind, aux, aid = struct.unpack("<IIQ", k)
+        digest = v[8:40]
+        out.append({"kind": kind, "aux": aux, "id": aid, "at": struct.unpack_from("<d", v)[0],
+                    "digest": digest.hex() if digest.strip(b"\0") else None})
+    return out
+
+
+def open_anchors(root: str | None = None) -> list[dict] | None:
+    """Las anclas de los conjuntos fijados de este arranque (leer lo deja el núcleo a todos). None si un conjunto con el
+    mapa no se puede leer (quien lo use, falla cerrado); [] sin ninguna."""
+    import errno as _errno
+    out: list[dict] = []
+    for path in secret_sets(root):
+        try:
+            fd = obj_get(os.path.join(path, "anchors"), BPF_F_RDONLY)
+        except OSError as e:
+            if e.errno != _errno.ENOENT:
+                return None
+            continue
+        try:
+            out += [dict(a, set=path) for a in _anchor_items(fd)]
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
+    return out
 
 
 def open_episodes(root: str | None = None) -> dict:
@@ -2235,7 +2280,7 @@ class SecretGuard:
     def prune_ids(self, keep=()) -> int:
         """Revisión de gatepin (G2): fuera de «ids» todo lo que no es del conjunto ni está en `keep` (lo del backend
         de ahora): los de backends anteriores, de este gate o de otro, no se acumulan hasta llenarlo. Cuántos quitó."""
-        own = {int(v) for k, v in self.ids.items() if k in SEC_MAPS}
+        own = {int(v) for k, v in self.ids.items() if k in SEC_MAPS + SEC_OPTIONAL}
         want = own | {int(x) for x in keep}
         gone = 0
         for k in list(map_items(self.fds["ids"], 4, 4, MAX_IDS)):
@@ -2243,7 +2288,7 @@ class SecretGuard:
             if mid not in want:
                 map_delete(self.fds["ids"], k)
                 gone += 1
-        for name in [n for n, v in self.ids.items() if n not in SEC_MAPS and int(v) not in want]:
+        for name in [n for n, v in self.ids.items() if n not in SEC_MAPS + SEC_OPTIONAL and int(v) not in want]:
             self.ids.pop(name, None)
         return gone
 
@@ -2280,6 +2325,22 @@ class SecretGuard:
             return False
         map_update(fd, episode_key(kind, eid), episode_value(since, sha))
         return True
+
+    def anchor_put(self, kind: int, aux: int, aid: int, at: float, digest: str | None, only: bool = False) -> bool:
+        """Un ancla en este conjunto; con `only`, la única de ese tipo (fuera las anteriores). False sin el mapa."""
+        fd = self.fds.get("anchors")
+        if fd is None:
+            return False
+        if only:
+            for a in _anchor_items(fd):
+                if a["kind"] == int(kind):
+                    map_delete(fd, anchor_key(a["kind"], a["aux"], a["id"]))
+        map_update(fd, anchor_key(kind, aux, aid), anchor_value(at, digest))
+        return True
+
+    def anchors(self) -> list[dict]:
+        fd = self.fds.get("anchors")
+        return _anchor_items(fd) if fd is not None else []
 
     def episode_drop(self, eid: int) -> None:
         fd = self.fds.get("episode")

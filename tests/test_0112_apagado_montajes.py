@@ -16,8 +16,10 @@ import os
 import shutil
 import sys
 import tempfile
+import struct
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 os.environ["ARX_LANG"] = "es"
@@ -712,6 +714,95 @@ class TheGateStopsAfterTheGuard(unittest.TestCase):
         from arx.modules import gate
         lines = gate.unit_text("/usr/bin/arx").splitlines()
         self.assertIn("arx.service", [u for line in lines if line.startswith("Before=") for u in line[7:].split()])
+
+
+class TheStopAnchor(t._Clean):
+    """La parada del guardián por un apagado, anclada por el gate en el conjunto fijado (mapa «anchors», opcional como
+    «episode»): el número de su línea sellada y sha256(cabeza ‖ boot_id), con la cuenta de soft-reboots."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(self.d, "s"),
+                                         "ARX_RUN_DIR": os.path.join(self.d, "run")})
+        p.start()
+        self.addCleanup(p.stop)
+        os.makedirs(os.path.join(self.d, "s"))
+
+    def line(self, seq, **kw):
+        from arx.modules import logchain, response
+        body = {"at": "2026-12-21T10:00:00+00:00", "kind": "self_stopped", "sev": "low", "stop": "shutdown",
+                **kw, logchain.FIELD: {"seq": seq, "ep": 0, "prev": "x", "mac": "y"}}
+        with open(response._incidents_path(), "a") as f:
+            f.write(json.dumps(body) + "\n")
+        return logchain.head_of(body)
+
+    def test_the_map_is_optional_and_kept_in_ids(self):
+        from arx.modules import bpflsm
+        self.assertIn("anchors", bpflsm.SEC_OPTIONAL)
+        self.assertIn("anchors", bpflsm.SEC_RDONLY_PROG)
+        self.assertEqual(bpflsm.SEC_MAP_SPECS["anchors"][:2], (16, 40))
+        self.assertEqual(bpflsm.anchor_key(1, 2, 3), struct.pack("<IIQ", 1, 2, 3))
+        sec = bpflsm.SecretGuard.__new__(bpflsm.SecretGuard)
+        sec.fds, sec.ids = {"ids": 9}, {"who": 1, "anchors": 2, "g_x": 3}
+        gone = []
+        with mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, n: {struct.pack("<I", i): b"" for i in (1, 2, 3)}), \
+                mock.patch.object(bpflsm, "map_delete", lambda fd, k: gone.append(struct.unpack("<I", k)[0])):
+            sec.prune_ids()
+        self.assertEqual(gone, [3])                          # el del conjunto se queda
+
+    def test_its_line_is_found_by_number(self):
+        head = self.line(7, boot="b1")
+        self.line(8)
+        got = selfprotect.incident_line(7)
+        self.assertEqual((got["head"], got["stop"]), (head, "shutdown"))
+        self.assertIsNone(selfprotect.incident_line(99))
+        self.assertNotEqual(selfprotect.stop_digest(head, "b1"), selfprotect.stop_digest(head, "b2"))
+
+    def test_the_gate_anchors_only_the_stop_posts_own_line(self):
+        head = self.line(7)
+        put = []
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.sec = SimpleNamespace(anchor_put=lambda *a, **kw: put.append((a, kw)) or True)
+        with mock.patch.object(selfprotect, "_stop_post_of_guard", lambda pid: pid == 42), \
+                mock.patch.object(selfprotect, "_boot_id", lambda: "b1"), \
+                mock.patch.object(sdbus, "manager_property", lambda name, path=None: 3):
+            self.assertEqual(k._stop_anchor({"seq": 7, "head": head}, 99)["why"], "peer")
+            self.assertEqual(k._stop_anchor({"seq": 7, "head": "otra"}, 42)["why"], "line")
+            self.assertTrue(k._stop_anchor({"seq": 7, "head": head}, 42)["ok"])
+        (args, kw), = put
+        self.assertEqual(args[:3], (1, 3, 7))
+        self.assertEqual(args[4], selfprotect.stop_digest(head, "b1"))
+        self.assertTrue(kw.get("only"))
+
+    def test_the_stop_post_asks_again_while_the_socket_is_busy(self):
+        answers = iter([None, None, {"ok": True}])
+        asked = []
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=3.0: asked.append(req) or next(answers)), \
+                mock.patch.object(service.time, "sleep", lambda s: None):
+            service._anchor_stop({"seq": 7, "head": "h"})
+        self.assertEqual(len(asked), 3)
+        self.assertEqual(asked[0], {"op": "stop_anchor", "seq": 7, "head": "h"})
+
+    def test_said_once_it_is_marked_as_seen(self):
+        from arx.modules import bpflsm, response
+        head = self.line(7, boot="b1")
+        anchors = [{"kind": bpflsm.ANCHOR_STOP_SHUTDOWN, "aux": 0, "id": 7, "at": time.time(),
+                    "digest": selfprotect.stop_digest(head, "b1")}]
+        asked, recorded = [], []
+        os.makedirs(os.path.join(self.d, "run"), exist_ok=True)
+        config.write_json(service._stop_mark(), {"boot": "b1", "soft": 0, "at": time.time()})
+        with mock.patch.object(bpflsm, "open_anchors", lambda root=None: list(anchors)), \
+                mock.patch.object(selfprotect, "_boot_id", lambda: "b1"), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=3.0: asked.append(req) or {"ok": True}), \
+                mock.patch.object(sdbus, "manager_property", lambda name, path=None:
+                                  {"SoftRebootsCount": 0, "SystemState": "running"}.get(name)), \
+                mock.patch.object(sdbus, "show", lambda unit, props, path=None: {"ActiveState": "active"}), \
+                mock.patch.object(service, "_notify_and_record", lambda *a, **k: None), \
+                mock.patch.object(response, "record", lambda ev, **k: recorded.append(ev) or {}):
+            self.assertEqual(service.shutdown_stop_check(at_start=True), 1)
+        self.assertEqual([e["kind"] for e in recorded], ["self_stopped"])      # la línea está: sin más avisos
+        self.assertEqual(asked[-1]["op"], "stop_anchor_seen")
+        self.assertEqual((asked[-1]["seq"], asked[-1]["aux"]), (7, 0))
 
 
 class TheWitnessScannerThread(unittest.TestCase):

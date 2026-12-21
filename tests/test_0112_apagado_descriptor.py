@@ -9,6 +9,7 @@ import errno
 import json
 import os
 import sys
+import time
 import unittest
 from unittest import mock
 
@@ -273,6 +274,52 @@ class WhatFstabDeclaresInside(SomethingMountedInside):
                 mock.patch.object(selfprotect, "detach_over", lambda path, want, tries=8: False), \
                 mock.patch.object(sdbus, "show_many", lambda names, props, path=None: {}):
             self.assertEqual(config.places_away(), [self.root])
+
+
+class TheLogCutWhileStopped(t._Clean):
+    """Con Arx parado, root quita la marca de /run y recorta el registro en un límite de línea: el ancla que guardó el
+    gate en el núcleo lo dice al volver el guardián en el mismo arranque (crítico de registro recortado y de apagado
+    que no ocurrió), una vez."""
+
+    def setUp(self):
+        super().setUp()
+        p = mock.patch.dict(os.environ, {"ARX_RUN_DIR": os.path.join(self.d, "run"),
+                                         "ARX_STATE_DIR": os.path.join(self.d, "s")})
+        p.start()
+        self.addCleanup(p.stop)
+        os.makedirs(os.path.join(self.d, "s"))
+
+    def test_the_anchor_says_it(self):
+        from arx.modules import bpflsm, response
+        anchors = [{"kind": bpflsm.ANCHOR_STOP_SHUTDOWN, "aux": 0, "id": 41, "at": time.time(),
+                    "digest": selfprotect.stop_digest("h41", "b1")}]
+        recorded, asked = [], []
+
+        def ask(req, timeout=3.0):
+            asked.append(req)
+            if req.get("op") == "stop_anchor_seen":
+                anchors.append({"kind": bpflsm.ANCHOR_STOP_SEEN, "aux": req["aux"], "id": req["seq"], "at": 0,
+                                "digest": req["digest"]})
+            return {"ok": True}
+        with mock.patch.object(bpflsm, "open_anchors", lambda root=None: list(anchors)), \
+                mock.patch.object(selfprotect, "_boot_id", lambda: "b1"), \
+                mock.patch.object(selfprotect, "ask_gate", ask), \
+                mock.patch.object(sdbus, "manager_property", lambda name, path=None:
+                                  {"SoftRebootsCount": 0, "SystemState": "running"}.get(name)), \
+                mock.patch.object(sdbus, "show", lambda unit, props, path=None: {"ActiveState": "active"}), \
+                mock.patch.object(service, "_notify_and_record", lambda *a, **k: None), \
+                mock.patch.object(response, "record", lambda ev, **k: recorded.append(ev) or {}):
+            self.assertEqual(service.shutdown_stop_check(at_start=True), 1)
+            self.assertEqual(service.shutdown_stop_check(at_start=True), 0)          # una vez
+        self.assertEqual([(e["kind"], e["sev"]) for e in recorded], [("self_stopped", "crit"), ("self_tamper", "crit")])
+        self.assertIn("recortó", recorded[1]["detail"])
+
+    def test_after_a_soft_reboot_its_anchor_is_not_this_boots(self):
+        from arx.modules import bpflsm
+        anchors = [{"kind": bpflsm.ANCHOR_STOP_SHUTDOWN, "aux": 0, "id": 41, "at": time.time(), "digest": "x"}]
+        with mock.patch.object(bpflsm, "open_anchors", lambda root=None: list(anchors)):
+            self.assertIsNone(service._stop_anchor_now(1))
+            self.assertIsNotNone(service._stop_anchor_now(0))
 
 
 if __name__ == "__main__":

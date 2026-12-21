@@ -210,6 +210,12 @@ ES = {
         "alguien ha tocado a Arx: puede ser un intento de dejarlo ciego",
     "Arx stopped: {why}":
         "Arx se detuvo: {why}",
+    "the incident log no longer has the line of Arx's stop at {when} UTC (the one the gate kept in the kernel until "
+    "the next boot): it was cut or changed after Arx stopped":
+        "el registro de incidentes ya no tiene la línea de la parada de Arx de las {when} UTC (la que el gate guardó en "
+        "el núcleo hasta el próximo arranque): se recortó o se cambió después de que Arx se parara",
+    "nothing legitimate removes lines of Arx's incident log: look at who had root while Arx was stopped":
+        "nada legítimo quita líneas del registro de incidentes de Arx: mira quién tenía root mientras Arx estaba parado",
     "Arx stopped for a system shutdown: {why}":
         "Arx se detuvo por un apagado del sistema: {why}",
     "Arx stopped at {when} UTC for a system shutdown that did not happen (the shutdown was cancelled); it is running "

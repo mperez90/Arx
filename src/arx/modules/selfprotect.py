@@ -954,6 +954,38 @@ def _procs_of(unit: str, root: str = CGROUP, now: float | None = None) -> list[i
     return _lineage(main)
 
 
+def stop_digest(head: str, boot: str | None) -> str:
+    """La huella de una parada por apagado en su ancla: sha256(cabeza de su línea sellada ‖ boot_id)."""
+    return hashlib.sha256((str(head) + "|" + str(boot or "")).encode()).hexdigest()
+
+
+def incident_line(seq: int, tail: int = 8 * 1024 * 1024) -> dict | None:
+    """La línea sellada número `seq` del registro de incidentes (leído desde el final, hasta `tail` bytes), con su
+    cabeza («head», la de logchain) y su «stop». None si no está."""
+    from arx.modules import logchain, response
+    try:
+        with open(response._incidents_path(), "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            start = max(0, size - tail)
+            f.seek(start)
+            data = f.read()
+    except OSError:
+        return None
+    lines = data.split(b"\n")
+    if start:
+        lines = lines[1:]
+    needles = (f'"seq": {int(seq)},'.encode(), f'"seq":{int(seq)},'.encode())
+    for raw in reversed(lines):
+        if not any(n in raw for n in needles):
+            continue
+        obj = logchain.parse(raw)
+        chain = (obj or {}).get(logchain.FIELD) if isinstance(obj, dict) else None
+        if isinstance(chain, dict) and chain.get("seq") == int(seq):
+            return {"head": logchain.head_of(obj), "stop": obj.get("stop"), "boot": obj.get("boot"),
+                    "soft": obj.get("soft"), "at": obj.get("at")}
+    return None
+
+
 def _stop_post_of_guard(pid) -> bool:
     """¿Ese pid es lo que systemd está ejecutando ahora para arx.service (su ControlPID: el ExecStopPost de una parada),
     dentro del cgroup de la unidad? Preguntado a systemd en el momento, no a la caché."""
@@ -4357,6 +4389,10 @@ class Keeper:
             reply = {"ok": True}
         elif op == "memory_restart_check":   # el ExecStopPost de esa parada: ¿la anunció el guardián?
             reply = self._memory_restart_check(req, pid)
+        elif op == "stop_anchor":    # el ExecStopPost de una parada por apagado: su línea, anclada hasta reiniciar
+            reply = self._stop_anchor(req, pid)
+        elif op == "stop_anchor_seen" and is_service(pid):   # el guardián ya lo dijo
+            reply = self._stop_anchor_seen(req)
         elif op == "bind_owner":
             reply = self._bind_owner(req.get("proto"), req.get("port"), bool(req.get("any_age")))
         elif op == "unlock":
@@ -4989,6 +5025,47 @@ class Keeper:
             return {"ok": False, "why": "account"}
         return {"ok": True, "account": g["account"], "perm": perm, "channel": g["channel"], "factor": g["factor"],
                 "full": g["full"]}
+
+    def _stop_anchor(self, req: dict, pid=None) -> dict:
+        """La parada del guardián por un apagado, anclada en el conjunto fijado (dura hasta reiniciar; root no la
+        rebobina): el número de su línea sellada en el registro de incidentes y sha256(cabeza ‖ boot_id), con la cuenta
+        de soft-reboots. Solo del ExecStopPost de esa parada (el ControlPID de arx.service) y solo si la línea está en el
+        registro con esa cabeza y es una parada por apagado."""
+        if not _stop_post_of_guard(pid):
+            return {"ok": False, "why": "peer"}
+        sec = self.sec
+        if sec is None:
+            return {"ok": False, "why": "no_set"}
+        try:
+            seq, head = int(req.get("seq")), str(req.get("head") or "")
+        except (TypeError, ValueError):
+            return {"ok": False, "why": "bad"}
+        line = incident_line(seq)
+        if line is None or line.get("head") != head or line.get("stop") != "shutdown":
+            return {"ok": False, "why": "line"}
+        from arx import sdbus
+        from arx.modules import bpflsm
+        soft = sdbus.manager_property("SoftRebootsCount")
+        soft = soft if isinstance(soft, int) and not isinstance(soft, bool) else 0
+        try:
+            ok = sec.anchor_put(bpflsm.ANCHOR_STOP_SHUTDOWN, soft, seq, time.time(), stop_digest(head, _boot_id()),
+                                only=True)
+        except OSError as e:
+            return {"ok": False, "why": f"map: {e.errno}"}
+        return {"ok": bool(ok)}
+
+    def _stop_anchor_seen(self, req: dict) -> dict:
+        """El guardián ya dijo lo de esa parada: queda como vista (no se repite en este arranque)."""
+        from arx.modules import bpflsm
+        sec = self.sec
+        if sec is None:
+            return {"ok": False, "why": "no_set"}
+        try:
+            seq, aux = int(req.get("seq")), int(req.get("aux") or 0)
+            return {"ok": bool(sec.anchor_put(bpflsm.ANCHOR_STOP_SEEN, aux, seq, time.time(),
+                                              str(req.get("digest") or "") or None))}
+        except (TypeError, ValueError, OSError):
+            return {"ok": False, "why": "bad"}
 
     def _memory_restart_check(self, req: dict, pid=None) -> dict:
         """¿El guardián de esa invocación anunció, hace menos de MEMORY_RESTART_S, un reinicio por memoria con ese valor?
