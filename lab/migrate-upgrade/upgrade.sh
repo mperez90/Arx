@@ -110,9 +110,65 @@ fresh_install() {   # el paquete nuevo, de cero: setup con el superadmin y el se
 purge_with_permit() {
     local r; r=$(acct "$CURKEY" authorize-upgrade --remove)
     grep -q "allowed removing Arx" <<<"$r" || { sed 's/^/    · /' <<<"$r" | tail -3 >&2; return 1; }
-    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/tmp/arxlab-mig-purge.log 2>&1
-    ! dpkg -l arx 2>/dev/null | grep -q '^[ir]'
+    if [ "$KIND" = deb ]; then
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/tmp/arxlab-mig-purge.log 2>&1
+        ! dpkg -l arx 2>/dev/null | grep -q '^[ir]'
+    else
+        dnf -y -q remove arx >/tmp/arxlab-mig-purge.log 2>&1; rm -rf /etc/arx /var/lib/arx
+        ! rpm -q arx >/dev/null 2>&1
+    fi
 }
+earlier_alert() {   # el aviso crítico de una instalación anterior, sin el del estado desaparecido
+    grep -q "there was an earlier installation of Arx on this server" /var/lib/arx/incidents.jsonl 2>/dev/null \
+        && ! grep -q "state disappeared" /var/lib/arx/incidents.jsonl
+}
+gone_said() { grep -q "the gate's state disappeared while the gate was not running" /var/lib/arx/incidents.jsonl 2>/dev/null; }
+pinned() { gate_q "r.get('loaded') and r.get('secrets_pinned')"; }
+
+if [ "${5:-}" = after-boot ]; then
+    # otro arranque de la máquina: bpffs vacío; el TPM simulado, el mismo (con su contador)
+    echo "▸ otro arranque de la máquina: una instalación de cero"
+    rm -rf /etc/arx /var/lib/arx
+    fresh_install
+    check "arx-gate activo" waitfor 60 systemctl is-active --quiet arx-gate
+    check "el gate tiene las cuentas" waitfor 30 gate_q "r.get('accounts')"
+    if [ "$SWTPM" = 1 ]; then
+        check "con TPM: el contador dice que hubo una instalación anterior: «previous»" waitfor 30 gate_state previous
+        check "aviso crítico de la instalación anterior" waitfor 90 earlier_alert
+        check "y sin aflojar nada: la autoprotección que hace cumplir, puesta" \
+            gate_q "not str(r.get('why') or '').startswith('off')"
+        GONE=forged
+    else
+        check "sin TPM: una primera vez" waitfor 30 gate_state empty
+        GONE=gone
+    fi
+    arx protect on >/dev/null 2>&1
+    if waitfor 60 pinned; then
+        echo "▸ quitar Arx con permiso y volver a instalarlo en el mismo arranque: una primera vez"
+        check "el permiso de quitar, con la cuenta, y Arx quitado" purge_with_permit
+        check "queda el conjunto con el traspaso" bash -c "ls -d /sys/fs/bpf/arx-sec-* >/dev/null 2>&1"
+        fresh_install
+        check "arx-gate activo de nuevo" waitfor 60 systemctl is-active --quiet arx-gate
+        check "su estado: una primera vez" waitfor 30 gate_state empty
+        sleep 20
+        check "sin aviso crítico del estado del gate" \
+            bash -c "! grep -qE 'gate-auth.json|state disappeared|earlier installation' /var/lib/arx/incidents.jsonl"
+        echo "▸ quitado sin permiso (el gate parado a mano y el paquete a la fuerza) y vuelto a instalar: «$GONE»"
+        arx protect on >/dev/null 2>&1
+        check "el conjunto fijado, de nuevo" waitfor 60 pinned
+        remove_arx
+        fresh_install
+        check "arx-gate activo de nuevo" waitfor 60 systemctl is-active --quiet arx-gate
+        check "su estado: «$GONE»" waitfor 30 gate_state "$GONE"
+        check "aviso crítico del estado desaparecido" waitfor 90 gone_said
+    else
+        echo "  (sin el LSM bpf: el traspaso del conjunto fijado no se prueba aquí)"
+    fi
+    remove_arx
+    echo "migrate-upgrade ($KIND, otro arranque): $PASS bien, $FAIL mal"
+    [ "$FAIL" = 0 ]
+    exit
+fi
 
 remove_arx
 [ "$SWTPM" = 1 ] && { swtpm_restart new || { bad "sin TPM simulado"; exit 1; }; }
@@ -244,6 +300,7 @@ sleep 100
 check "sin aviso de «cambiado con el gate parado»" test "$(stopped_alerts)" = "$BEFORE_Y5"
 
 echo "▸ quitar Arx con permiso (purga) y volver a instalarlo"
+PINNED=0; pinned && PINNED=1    # con el conjunto fijado, el traspaso decide; sin él, con TPM, el contador
 R=$(acct "$CURKEY" authorize-upgrade --remove)
 check "el permiso de quitar, con la cuenta" grep -q "allowed removing Arx" <<<"$R"
 if [ "$KIND" = deb ]; then
@@ -262,11 +319,7 @@ arx service install >/dev/null 2>&1
 CURKEY=$KEY
 check "arx-gate activo de nuevo" waitfor 60 systemctl is-active --quiet arx-gate
 check "el gate tiene las cuentas nuevas" waitfor 30 gate_q "r.get('accounts')"
-earlier_alert() {   # el aviso crítico de una instalación anterior, sin el del estado desaparecido
-    grep -q "there was an earlier installation of Arx on this server" /var/lib/arx/incidents.jsonl 2>/dev/null \
-        && ! grep -q "state disappeared" /var/lib/arx/incidents.jsonl
-}
-if [ "$SWTPM" = 1 ]; then
+if [ "$SWTPM" = 1 ] && [ "$PINNED" = 0 ]; then
     # con TPM: su contador dice que Arx ya estuvo aquí y nada en la máquina dice cómo se quitó
     check "con TPM: su estado, «previous»" waitfor 30 gate_state previous
     check "aviso crítico de la instalación anterior" waitfor 90 earlier_alert
@@ -357,23 +410,6 @@ check "arx-gate arranca" waitfor 30 systemctl is-active --quiet arx-gate
 check "la marca no decide nada: el estado es «$GONE»" waitfor 30 gate_state "$GONE"
 check "y sigue sin avalar la autoprotección apagada en el disco" attest_same False
 rm -f /var/lib/arx/.gate-first
-
-if [ "$KIND" = deb ] && [ "$SWTPM" = 1 ]; then
-    echo "▸ con TPM: quitar con permiso, otro arranque del TPM y volver a instalar: «previous» (crítico, sin aflojar)"
-    remove_arx
-    check "un TPM nuevo" swtpm_restart new
-    fresh_install
-    check "instalación nueva: el gate en marcha y su estado, una primera vez" waitfor 60 gate_state empty
-    sleep 5
-    check "el permiso de quitar, con la cuenta, y Arx purgado" purge_with_permit
-    check "otro arranque del TPM" swtpm_restart
-    fresh_install
-    check "el gate vuelve a arrancar" waitfor 60 systemctl is-active --quiet arx-gate
-    check "su estado: «previous»" waitfor 30 gate_state previous
-    check "aviso crítico de la instalación anterior" waitfor 90 earlier_alert
-    check "y sin aflojar nada: la autoprotección que hace cumplir, puesta" \
-        gate_q "not str(r.get('why') or '').startswith('off')"
-fi
 
 remove_arx
 echo "migrate-upgrade ($KIND): $PASS bien, $FAIL mal"

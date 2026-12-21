@@ -6,7 +6,10 @@
 # el paquete nuevo. Pasa si la actualización dice que los pasó, los tres quedan en forma estricta diciendo lo mismo, los
 # originales se guardan aparte, nada se aparta como dañado y arx y arx-gate arrancan con las cuentas. En el .deb, además,
 # la bajada con permiso al paquete publicado de ARX_MIG_DOWN (0.1.1.1), un cambio allí y la vuelta; y en los dos, la
-# autoprotección apagada a mano con el gate parado. ARX_MIG_TPM=1: con un TPM simulado (swtpm).
+# autoprotección apagada a mano con el gate parado. Después, otro arranque de la VM: una instalación de cero (con TPM, la
+# anterior se ve por su contador) y, con el LSM bpf, quitar con permiso y volver a instalar en el mismo arranque (una
+# primera vez) y quitar sin permiso (no lo es). ARX_MIG_TPM=1: con un TPM simulado
+# (swtpm).
 # Las VMs se crean si no están y se borran al terminar (ARX_LAB_KEEP=1 para dejarlas).
 #   bash lab/migrate-upgrade-lab.sh            ARX_MIG_ONLY=deb bash lab/migrate-upgrade-lab.sh
 set -uo pipefail
@@ -87,6 +90,16 @@ for spec in "${VMS[@]}"; do
     fi
     vb "cp /tmp/arxnew/lab/migrate-upgrade/upgrade.sh /var/tmp/arxlab-mig/"
     limactl shell "$VM" sudo timeout 1800 bash /var/tmp/arxlab-mig/upgrade.sh "$KIND" "$OLD" "$NEW" "$DOWN" || RC=1
+    # otro arranque de la máquina (bpffs vacío; el TPM simulado conserva su estado): lo que depende del arranque
+    echo "  ▸ otro arranque de $VM"
+    limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1 || { echo "  ✗ no volvió $VM"; RC=1; continue; }
+    if [ "${ARX_MIG_TPM:-0}" = 1 ]; then
+        vb "modprobe tpm_vtpm_proxy && swtpm chardev --vtpm-proxy --tpm2 --tpmstate dir=/var/lib/arxlab-swtpm --daemon \
+                >/dev/null 2>&1; for _ in 1 2 3 4 5; do test -e /dev/tpmrm0 && break; sleep 1; done; test -e /dev/tpmrm0" \
+            || { echo "  ✗ sin TPM simulado tras el arranque"; RC=1; continue; }
+    fi
+    limactl shell "$VM" sudo timeout 1800 bash /var/tmp/arxlab-mig/upgrade.sh "$KIND" "$OLD" "$NEW" "$DOWN" after-boot \
+        || RC=1
     vb "rm -rf /tmp/arxold /tmp/arxnew /var/tmp/arxlab-mig /tmp/arxlab-mig-*.log"
     if [ "${ARX_LAB_KEEP:-0}" != 1 ]; then
         limactl stop "$VM" >/dev/null 2>&1; limactl delete "$VM" >/dev/null 2>&1
