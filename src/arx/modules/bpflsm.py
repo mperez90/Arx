@@ -2338,9 +2338,12 @@ class SecretGuard:
         map_update(fd, anchor_key(kind, aux, aid), anchor_value(at, digest))
         return True
 
-    def anchors(self) -> list[dict]:
+    def anchors(self) -> dict:
+        """Las de este conjunto: {(tipo, aux, id): (cuándo, sha256)}."""
         fd = self.fds.get("anchors")
-        return _anchor_items(fd) if fd is not None else []
+        if fd is None:
+            return {}
+        return {(a["kind"], a["aux"], a["id"]): (a["at"], a["digest"]) for a in _anchor_items(fd)}
 
     def episode_drop(self, eid: int) -> None:
         fd = self.fds.get("episode")
