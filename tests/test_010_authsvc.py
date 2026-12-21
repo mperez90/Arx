@@ -90,9 +90,11 @@ class Ftp(_Logs):
 
 class Samba(_Logs):
     def entry(self, status="NT_STATUS_WRONG_PASSWORD", addr=f"ipv4:{IP}:51234", user="bob"):
-        return "  " + json.dumps({"type": "Authentication", "Authentication": {
-            "status": status, "remoteAddress": addr, "clientAccount": user,
-            "workstation": 'X] remote host [ipv4:45.1.1.1:1]'}})
+        # campo rc3 (A1 de la revisión): cada mensaje, detrás de la cabecera que escribe Samba
+        return ("[2026/12/08 10:00:00.000000,  2] ../../lib/audit_logging/audit_logging.c:97(audit_log_json)\n  "
+                + json.dumps({"type": "Authentication", "Authentication": {
+                    "status": status, "remoteAddress": addr, "clientAccount": user,
+                    "workstation": 'X] remote host [ipv4:45.1.1.1:1]'}}))
 
     def test_json_audit_failures(self):
         self.add("smb", *[self.entry() for _ in range(8)])

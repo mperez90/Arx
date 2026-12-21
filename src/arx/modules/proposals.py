@@ -20,6 +20,7 @@ from arx import runcmd
 from arx.i18n import N_, tr
 from arx.modules import procsig, response
 from arx.redact import printable
+from arx.textio import textlines
 
 SSHD_DROPIN_DIR = "/etc/ssh/sshd_config.d"
 SSHD_DROPIN = f"{SSHD_DROPIN_DIR}/00-arx-hardening.conf"
@@ -49,13 +50,13 @@ def _sshd_effective() -> dict[str, str] | None:
         return None
     if r.returncode != 0:
         return None
-    return {k.lower(): v.strip() for k, _, v in (line.partition(" ") for line in r.stdout.splitlines())}
+    return {k.lower(): v.strip() for k, _, v in (line.partition(" ") for line in textlines(r.stdout))}
 
 
 def _includes_dropins() -> bool:
     """Sin un `Include` del directorio, el fichero de Arx no tendría ningún efecto."""
     try:
-        with open("/etc/ssh/sshd_config", encoding="utf-8", errors="replace") as f:
+        with open("/etc/ssh/sshd_config", encoding="utf-8", errors="replace", newline="\n") as f:
             return re.search(r"^\s*Include\s+/etc/ssh/sshd_config\.d/", f.read(), re.M | re.I) is not None
     except OSError:
         return False
@@ -86,7 +87,7 @@ def _campaign_days() -> int:
 
 def _applied() -> list[str]:
     try:
-        with open(SSHD_DROPIN, encoding="utf-8") as f:
+        with open(SSHD_DROPIN, encoding="utf-8", newline="\n") as f:
             text = f.read()
     except OSError:
         return []
@@ -253,7 +254,7 @@ def _scan_incidents(ctx: dict) -> None:
             data = f.read()
     except OSError:
         return
-    for raw in data.splitlines():
+    for raw in textlines(data):
         if not (b'"crit"' in raw or b'"high"' in raw or b'"story"' in raw or b'"intrusion"' in raw):
             continue
         try:
@@ -361,7 +362,12 @@ def all_proposals(now: datetime | None = None) -> list[dict]:
         boot = bootlock.proposals()
     except Exception:
         boot = []
-    return _ssh_proposals() + execs + confine + kernel + boot + _repeat_proposals(now)
+    try:
+        from arx.modules import smbwatch   # campo rc3 (H4): que Samba escriba sus inicios de sesión
+        smb = smbwatch.proposals()
+    except Exception:
+        smb = []
+    return _ssh_proposals() + execs + confine + kernel + boot + smb + _repeat_proposals(now)
 
 
 def _print_score() -> None:
@@ -406,7 +412,7 @@ def _hup_sshd() -> bool:
     proceso (un HUP mata por defecto). Se lee el nacimiento y el ejecutable del que lo lleva AHORA, que ha de ser el sshd
     maestro (una sesión se retitula `sshd: ana [priv]`), y la señal sale por pidfd con esa identidad (procsig)."""
     try:
-        with open(SSHD_PIDFILE, encoding="ascii") as f:
+        with open(SSHD_PIDFILE, encoding="ascii", newline="\n") as f:
             pid = int(f.read().strip())
     except (OSError, ValueError):
         return False
@@ -470,13 +476,20 @@ def revert_ssh(pid: str) -> str:
                                                                  "by hand"))
 
 
+def _smb_owns(pid: str) -> bool:
+    from arx.modules import smbwatch
+    return smbwatch.owns(pid)
+
+
 def run(action: str = "list", pid: str | None = None) -> int:
 
     if action == "list":
         from arx.modules import bootlock, hardening, noexec
         props = all_proposals()
         from arx.modules import landlock
-        applied = _applied() + noexec.applied() + landlock.applied() + hardening.sysctl_applied() + bootlock.applied()
+        from arx.modules import smbwatch
+        applied = _applied() + noexec.applied() + landlock.applied() + hardening.sysctl_applied() + bootlock.applied() \
+            + smbwatch.applied()
         _print_score()
         if not props and not applied:
             print(tr("Arx has nothing to propose right now."))
@@ -514,6 +527,9 @@ def run(action: str = "list", pid: str | None = None) -> int:
     elif str(pid).startswith("boot:"):   # decisión 0.1.2: el lockdown del núcleo (tras reiniciar)
         from arx.modules import bootlock
         msg = bootlock.revert(str(pid)) if action == "revert" else bootlock.apply(str(pid))
+    elif _smb_owns(str(pid)):   # campo rc3 (H4): la auditoría de Samba, y los monitores declarados (R7)
+        from arx.modules import smbwatch
+        msg = smbwatch.revert(str(pid)) if action == "revert" else smbwatch.apply(str(pid))
     elif action == "revert":
         msg = revert_ssh(str(pid))
     elif pid in _SSH_FIXES:

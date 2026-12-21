@@ -841,10 +841,12 @@ journalctl -u arx --since today
 
 If someone stops Arx, or edits its unit or its files, you are told through your alert channels
 (critical). A `systemctl restart`, for example after a Python update with needrestart, is reported
-as medium and not sent.
+as medium and not sent. A stop for a system shutdown is recorded as low; if the shutdown does not
+happen (it was cancelled) and the system keeps running in the same boot, you are told in critical:
+when Arx comes back, or 10 minutes later if it is still stopped.
 
-The other `service` actions (`restore`, `dns-watch`, `stopped`, `down`, `refresh-maintenance`) are run by
-systemd and the package. You do not need to run them by hand.
+The other `service` actions (`restore`, `dns-watch`, `stopped`, `down`, `shutdown-check`,
+`refresh-maintenance`) are run by systemd and the package. You do not need to run them by hand.
 
 ---
 
@@ -3053,7 +3055,9 @@ server **goes silent** for 3 minutes (stopped, frozen, cut off, down), when **Ar
 restart, a shutdown or your pause, when the **guard stops sweeping** although the process answers, when the
 **log chain breaks, goes back or starts over**, when a sensor is lost or Arx goes to observe-only, when the host
 reboots without notice, when someone **declares a pause** (if it was not you, someone with root is preparing to
-stop Arx) and when a beat arrives with another signature or repeated. A server that comes back is told too.
+stop Arx), when a server said it was shutting down and 10 minutes later still answers on its ports without Arx
+having started again, and when a beat arrives with another signature or repeated. A server that comes back is told
+too.
 
 The connection is HTTPS with the witness certificate **pinned** by its sha256 at pairing: no certificate
 authority, nothing in between passes. The witness never acts on your servers; it only listens and tells you.
@@ -3991,9 +3995,10 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 `arx intel`, `arx vaccines`, `arx proposals`, `arx telemetry`).
 
 **Internal:** `witness serve` and `console serve` (foreground) are started by their systemd units; `remote serve` is
-the forced command of `arx remote`. `service stopped`, `service down` and `service refresh-maintenance` are run by the
-systemd units and the package upgrade. `gate relay` is started by the guardian during a package upgrade: it keeps the
-gate's protection in the kernel and hands it to the new gate. Not for manual use.
+the forced command of `arx remote`. `service stopped`, `service down`, `service shutdown-check` and
+`service refresh-maintenance` are run by the systemd units and the package upgrade. `gate relay` is started by the
+guardian during a package upgrade: it keeps the gate's protection in the kernel and hands it to the new gate. Not for
+manual use.
 
 **Telegram commands** (section 9.7; `<code>` = 6-digit one-time code; with Arx accounts, what loosens is a request confirmed from somewhere else):
 

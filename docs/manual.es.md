@@ -857,10 +857,12 @@ journalctl -u arx --since today
 
 Si alguien para Arx, o edita su unidad o sus ficheros, te avisa por tus canales (crítico). Un
 `systemctl restart`, por ejemplo tras una actualización de Python con needrestart, queda como aviso
-medio y no se envía.
+medio y no se envía. Una parada por un apagado del sistema queda como aviso bajo; si el apagado no
+ocurre (se canceló) y el sistema sigue en marcha en el mismo arranque, te avisa en crítico: cuando
+Arx vuelve, o a los 10 minutos si sigue parado.
 
-El resto de acciones de `service` (`restore`, `dns-watch`, `stopped`, `down`, `refresh-maintenance`) las
-ejecutan systemd y el paquete. No hace falta ejecutarlas a mano.
+El resto de acciones de `service` (`restore`, `dns-watch`, `stopped`, `down`, `shutdown-check`,
+`refresh-maintenance`) las ejecutan systemd y el paquete. No hace falta ejecutarlas a mano.
 
 ---
 
@@ -3095,7 +3097,9 @@ servidor **se calla** 3 minutos (parado, congelado, sin red, caído), cuando **A
 apagado ni tu pausa, cuando el **guardián deja de barrer** aunque el proceso responda, cuando la **cadena del
 registro se rompe, vuelve atrás o empieza de nuevo**, cuando se pierde un sensor o Arx pasa a solo observar, cuando
 el host se reinicia sin aviso, cuando alguien **declara una pausa** (si no fuiste tú, alguien con root se prepara
-para parar Arx) y cuando llega un latido con otra firma o repetido. Un servidor que vuelve también se avisa.
+para parar Arx), cuando un servidor dijo que se apagaba y 10 minutos después sigue contestando en sus puertos sin que
+Arx haya vuelto a arrancar, y cuando llega un latido con otra firma o repetido. Un servidor que vuelve también se
+avisa.
 
 La conexión es HTTPS con el certificado del testigo **fijado** por su sha256 al emparejar: sin autoridad de
 certificación, nada en medio pasa. El testigo nunca actúa sobre tus servidores; solo escucha y te avisa. Sin
@@ -4055,9 +4059,10 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 `arx intel`, `arx vaccines`, `arx proposals`, `arx telemetry`).
 
 **Internos:** `witness serve` y `console serve` (primer plano) los arrancan sus unidades de systemd; `remote serve` es
-la orden forzada de `arx remote`. `service stopped`, `service down` y `service refresh-maintenance` los ejecutan las
-unidades de systemd y la actualización del paquete. `gate relay` lo lanza el guardián durante una actualización del
-paquete: mantiene la protección del gate en el núcleo y se la pasa al gate nuevo. No son para uso manual.
+la orden forzada de `arx remote`. `service stopped`, `service down`, `service shutdown-check` y
+`service refresh-maintenance` los ejecutan las unidades de systemd y la actualización del paquete. `gate relay` lo lanza
+el guardián durante una actualización del paquete: mantiene la protección del gate en el núcleo y se la pasa al gate
+nuevo. No son para uso manual.
 
 **Comandos de Telegram** (sección 9.7; `<código>` = código de un solo uso de 6 dígitos; con cuentas de Arx, lo que afloja es una petición que se confirma desde otro sitio):
 

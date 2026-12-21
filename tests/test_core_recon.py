@@ -5,6 +5,8 @@ import os
 
 os.environ["ARX_LANG"] = "es"  # los textos de estas pruebas fijan el catálogo: si cambia uno sin querer, falla
 
+import shutil  # noqa: E402
+import tempfile  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -119,10 +121,11 @@ class ProcfsConnsTests(unittest.TestCase):
 \t        |-- 172.17.0.0
 \t           /16 link UNICAST
 """
-        fake = mock.Mock()
-        fake.read_text.return_value = trie
-        with mock.patch.object(recon, "Path", lambda *a: fake):
-            ips = recon.local_ips()
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "fib_trie"), "w") as f:
+            f.write(trie)
+        ips = recon.local_ips(fib_trie=os.path.join(d, "fib_trie"), if_inet6=os.path.join(d, "none"))
         self.assertIn("10.0.0.9", ips)      # /32 host LOCAL
         self.assertIn("127.0.0.1", ips)     # loopback siempre
         self.assertNotIn("172.17.0.0", ips)  # un /16 link no es IP propia

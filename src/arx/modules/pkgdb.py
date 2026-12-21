@@ -32,6 +32,7 @@ from types import MappingProxyType
 from typing import NamedTuple
 
 from arx.modules import maintenance, statsig
+from arx.textio import textlines
 
 STATUS = "/var/lib/dpkg/status"
 UPDATES = "/var/lib/dpkg/updates"
@@ -194,7 +195,7 @@ def _dpkg_generation() -> str | None:
 # ── versiones ────────────────────────────────────────────────────────────────
 def _parse_inventory(out: str) -> list[Package]:
     rows = []
-    for line in out.splitlines():
+    for line in textlines(out):
         f = line.split("\t")
         if len(f) == 5 and f[0] and f[2]:  # sin versión no hay nada que comparar (como antes)
             rows.append(Package(f[0], f[1], f[2], f[3] or f[0], f[4] or f[2]))
@@ -300,7 +301,7 @@ def _search(paths: list[str], dpkg_host: bool) -> dict[str, str]:
         out = _q(["dpkg-query", "-S", *batch], SEARCH_TIMEOUT_S, ok=(0, 1))  # 1: alguna de ningún paquete
         if out is None and dpkg_host:  # no poder ejecutarlo no es «de ningún paquete»: se guardaría días
             raise NoAnswer("dpkg-query: could not run")
-        for line in (out or "").splitlines():
+        for line in textlines((out or "")):
             if line.startswith(_DIVERSION):
                 continue
             pkgs, sep, f = line.partition(": ")

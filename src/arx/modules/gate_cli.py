@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 from arx import config
 from arx.i18n import tr
 from arx.redact import printable
+from arx.textio import textlines, textread
 
 
 def register(sub) -> None:
@@ -82,7 +83,7 @@ def _set(**values) -> dict:
 def _events(n: int = 2000) -> list[dict]:
     from arx.modules import gate
     try:
-        lines = gate.events_path().read_text(encoding="utf-8", errors="replace").splitlines()[-n:]
+        lines = textlines(textread(gate.events_path(), encoding="utf-8", errors="replace"))[-n:]
     except OSError:
         return []
     out = []

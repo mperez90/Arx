@@ -22,6 +22,7 @@ from pathlib import Path
 from arx import config, runcmd
 from arx.i18n import tr
 from arx.modules import maintenance, pkgdb, provenance
+from arx.textio import textlines, textread
 
 UNIT_PATH = "/etc/systemd/system/arx.service"
 EARLY_UNIT_PATH = "/etc/systemd/system/arx-firewall.service"
@@ -189,8 +190,18 @@ UNSET_ENV = ("LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT GLIBC_TUNABLES PYTHONPATH PYTH
 def unit_text(exec_start: str, enforce: bool = False) -> str:
     return f"""[Unit]
 Description=Arx - autonomous defensive agent
-After=network-online.target
-Wants=network-online.target
+# Its place in the boot and in a shutdown, written out and only as order: starting it (at boot, its own restart, the
+# revive timer, after a cancelled shutdown) never pulls in other units. With the default dependencies it would pull in
+# sysinit.target and local-fs.target, and after a cancelled shutdown with a mount that cannot come back,
+# local-fs.target would fail and its OnFailure= would put the system in emergency mode.
+DefaultDependencies=no
+After=sysinit.target basic.target local-fs.target network-online.target
+Conflicts=shutdown.target
+Before=shutdown.target
+# After the mounts of its state and log directories, when they have their own (only order: a mount that fails does not
+# keep it from starting; then it watches with its disk at rest and says so, and the gate asks systemd to mount them
+# again).
+After=var.mount var-lib.mount var-lib-arx.mount var-log.mount var-log-arx.mount
 StartLimitIntervalSec=600
 StartLimitBurst=10
 # every failure runs this, including a scheduled restart: arx-down records the real systemd state
@@ -281,6 +292,11 @@ WantedBy=sysinit.target
 def down_unit_text(exec_start: str) -> str:
     return f"""[Unit]
 Description=Arx - report its real systemd restart state
+# Only order (see arx.service): when systemd starts it on a failure of arx.service, it pulls in nothing else.
+DefaultDependencies=no
+After=sysinit.target local-fs.target
+Conflicts=shutdown.target
+Before=shutdown.target
 
 [Service]
 Type=oneshot
@@ -310,13 +326,24 @@ TasksMax=64
 
 
 def revive_unit_text() -> str:
-    """Solo si quedó en fallo: una parada hecha a mano no se deshace."""
+    """Solo si quedó en fallo: una parada hecha a mano no se deshace. H19 (campo rc3): cada 15 min, con Arx sano, systemd
+    escribía tres líneas («Starting…», «Skipped due to 'exec-condition'», «Condition check resulted in…»: 312 al día).
+    `LogLevelMax=notice` las calla (systemd aplica el nivel también a lo que él mismo escribe de la unidad); lo que
+    falla (warning o más) sigue saliendo, y el arranque de arx.service lo escribe su propia unidad. `SyslogLevel=warning`:
+    lo que escriba systemctl si reanimar falla llega como aviso y no lo calla ese tope (B6 de la revisión)."""
     systemctl = runcmd.tool("systemctl") or "/usr/bin/systemctl"
     return f"""[Unit]
 Description=Arx - start it again if it is down after a failure
+# Only order (see arx.service): when its timer starts it, it pulls in nothing else.
+DefaultDependencies=no
+After=sysinit.target local-fs.target
+Conflicts=shutdown.target
+Before=shutdown.target
 
 [Service]
 Type=oneshot
+LogLevelMax=notice
+SyslogLevel=warning
 ExecCondition={systemctl} is-failed -q arx.service
 ExecStart={systemctl} reset-failed arx.service
 ExecStart={systemctl} start arx.service
@@ -326,6 +353,13 @@ ExecStart={systemctl} start arx.service
 def revive_timer_text() -> str:
     return """[Unit]
 Description=Arx - every 15 minutes, start it again if it is down after a failure
+# Only order (see arx.service): with the default dependencies, starting it requires sysinit.target, and after a
+# cancelled shutdown that stopped it, it would start sysinit.target again with all it wants (local-fs.target too).
+DefaultDependencies=no
+After=sysinit.target time-set.target
+Before=timers.target
+Conflicts=shutdown.target
+Before=shutdown.target
 
 [Timer]
 OnBootSec=15min
@@ -363,7 +397,7 @@ def _seal_extra(paths: list[str], add: bool) -> None:
         if add:
             sealed[p] = _sha(p)
             try:
-                integrity.register_own(p, Path(p).read_text())
+                integrity.register_own(p, textread(Path(p)))
             except OSError:
                 pass
         else:
@@ -393,7 +427,7 @@ def auto_timer_scheduled() -> bool | None:
                              capture_output=True, text=True, timeout=10).stdout
     except (OSError, subprocess.TimeoutExpired):
         return None
-    props = dict(line.split("=", 1) for line in out.splitlines() if "=" in line)
+    props = dict(line.split("=", 1) for line in textlines(out) if "=" in line)
     if props.get("ActiveState") != "active":
         return False
     real = props.get("NextElapseUSecRealtime", "").strip()
@@ -645,7 +679,7 @@ def refresh_maintenance() -> int:
     _persist_audit_rules()  # 0.1.0: las instalaciones anteriores lo reciben con la actualización
     from arx.modules import dnsearly
     if not os.path.exists(dnsearly.UNIT_PATH):   # 0.1.2: el vigía del DNS desde el arranque llega con la actualización
-        m = _EXEC_RE.search(Path(UNIT_PATH).read_text())
+        m = _EXEC_RE.search(textread(Path(UNIT_PATH)))
         if m:
             _install_dnsearly(isolated(m.group(1)))
     # si ya estaba, sigue: con el código nuevo se reinicia él solo cuando el guardián mira el DNS (sin un tramo a ciegas)
@@ -654,7 +688,7 @@ def refresh_maintenance() -> int:
         selfprotect.write_dropin()
     from arx.modules import gate
     if not os.path.exists(gate.UNIT_PATH):  # 0.1.0: el proceso de permisos llega con la actualización
-        m = _EXEC_RE.search(Path(UNIT_PATH).read_text())
+        m = _EXEC_RE.search(textread(Path(UNIT_PATH)))
         if m:
             _install_gate(isolated(m.group(1)))
     else:  # el preinst lo paró antes de sustituir el zipapp: vuelve con el código nuevo
@@ -693,7 +727,7 @@ def _refresh_own_units(sealed: dict) -> list[str]:
     `service install` solo corre la primera vez. Se reescribe cada unidad de Arx que siga EXACTAMENTE como Arx la
     selló, con su misma ruta y su mismo modo (--enforce); la que alguien tocó no se toca, y se dice."""
     try:
-        current = Path(UNIT_PATH).read_text()
+        current = textread(Path(UNIT_PATH))
     except OSError:
         return []
     m = _EXEC_RE.search(current)
@@ -778,7 +812,7 @@ def _stop_job() -> bool:
                          capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.TimeoutExpired):
         return False
-    return any(len(p) >= 3 and p[1] == "arx.service" and p[2] == "stop" for p in (line.split() for line in out.splitlines()))
+    return any(len(p) >= 3 and p[1] == "arx.service" and p[2] == "stop" for p in (line.split() for line in textlines(out)))
 
 
 def _memory_restart(env) -> tuple[bool | None, str | None]:
@@ -889,6 +923,22 @@ def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
     verified, cause = provenance.verify_package_why("arx")
     out = ""
     changed = []
+    if cause == "self_unsigned":
+        # H12 (campo rc3): un .rpm de Arx de una versión que su mantenedor no publicó (una candidata): se dice en bajo, y
+        # sus ficheros se comparan con la cabecera que Arx selló la primera vez que la vio (N8 de la revisión)
+        from arx import __version__
+        from arx.modules import pkgseal
+        findings.append(pkgseal.self_unsigned_finding(__version__))
+        if verified is None:
+            return findings
+    if cause == "self_header_changed":
+        findings.append({"sev": "high", "kind": "self_tamper",
+                         "detail": tr("the rpm header of Arx in the package database is not the one Arx sealed when it "
+                                      "first ran this build: someone rewrote it"),
+                         "why": tr("rewriting the header changes the digests Arx compares its own files with"),
+                         "fix": "sudo dnf reinstall arx",
+                         "fp_key": "self_tamper|rpm-header"})
+        return findings
     if verified is not None:
         changed = [*verified[0], *verified[1]]
     elif cause == "unverified":
@@ -924,8 +974,8 @@ def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
             else:
                 changed, rc = parsed, 0
         else:
-            changed = [line.split()[-1] for line in out.splitlines() if len(line) > 2 and line[2] == "5"]
-            changed += [line.split(None, 1)[1].strip() for line in out.splitlines() if line.startswith("missing ")]
+            changed = [line.split()[-1] for line in textlines(out) if len(line) > 2 and line[2] == "5"]
+            changed += [line.split(None, 1)[1].strip() for line in textlines(out) if line.startswith("missing ")]
     if changed:
         findings.append(_tamper(tr("Arx's own files differ from its package: {files}", files=", ".join(changed[:3])),
                                 f"code|{','.join(changed)}"))
@@ -967,7 +1017,7 @@ def rpm_verify_changes(out: str) -> list[str] | None:
     como la prueba en proceso. None si una línea no tiene esa forma, si algo no se pudo mirar («?» en cualquier marca)
     o si lstat falló por otra cosa que no existir: eso no prueba nada."""
     changed = []
-    for line in (out or "").splitlines():
+    for line in textlines((out or "")):
         if not line.strip():
             continue
         m = _RPM_V_LINE.match(line)
@@ -1042,7 +1092,7 @@ def _restart_status() -> dict:
         return unknown
     if r.returncode != 0:
         return unknown
-    values = dict(line.split("=", 1) for line in r.stdout.splitlines() if "=" in line)
+    values = dict(line.split("=", 1) for line in textlines(r.stdout) if "=" in line)
     active, sub, result = (values.get(k) or None for k in ("ActiveState", "SubState", "Result"))
     try:
         restarts = int(values["NRestarts"])
@@ -1105,7 +1155,7 @@ def _restart_job() -> bool:
                              capture_output=True, text=True, timeout=5).stdout
     except (OSError, subprocess.TimeoutExpired):
         return False
-    for line in out.splitlines():
+    for line in textlines(out):
         parts = line.split()
         if len(parts) >= 3 and parts[1] == "arx.service" and "restart" in parts[2]:
             return True
@@ -1119,6 +1169,148 @@ def _final_beat(why: str) -> None:
         if witness.enabled():
             witness.final(why)
     except Exception:
+        pass
+
+
+STOP_FOR_SHUTDOWN = "stopped-for-shutdown.json"
+SHUTDOWN_CHECK_S = 600
+
+
+def _stop_mark() -> Path | None:
+    d = config.run_dir()
+    return None if d is None else d / STOP_FOR_SHUTDOWN
+
+
+def _soft_reboots():
+    from arx import sdbus
+    soft = sdbus.manager_property("SoftRebootsCount")
+    return soft if isinstance(soft, int) and not isinstance(soft, bool) else None
+
+
+def _mark_shutdown_stop(why: str) -> None:
+    """ExecStopPost con el sistema parándose: la marca en /run (este arranque y su cuenta de soft-reboots) y la
+    comprobación de dentro de 10 min (shutdown_stop_check), en un temporizador sin dependencias por defecto: ni lo para
+    el apagado ni, si se cancela, arrastra nada al arrancar."""
+    from arx.modules import selfprotect
+    path = _stop_mark()
+    if path is None:
+        return
+    try:
+        path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        config.write_json(path, {"boot": selfprotect._boot_id(), "soft": _soft_reboots(), "at": time.time(),
+                                 "why": why})
+    except Exception as _err:  # noqa: BLE001 - la parada sigue aunque esto falle
+        from arx.modules import vitals
+        vitals.swallowed("service._mark_shutdown_stop", _err)
+        return
+    _schedule_shutdown_check()
+
+
+def _schedule_shutdown_check(after_s: int = SHUTDOWN_CHECK_S) -> bool:
+    runner = runcmd.tool("systemd-run")   # el del sistema, no el primero del PATH del servicio
+    if not runner:
+        return False
+    try:
+        r = runcmd.run([runner, "--system", "--quiet", "--collect", f"--on-active={int(after_s)}s",
+                        "--timer-property=DefaultDependencies=no", "--property=DefaultDependencies=no",
+                        *arx_command(), "service", "shutdown-check"],
+                       capture_output=True, text=True, timeout=10)
+        return getattr(r, "returncode", None) == 0
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+
+
+LAST_STOP_TAIL = 8 * 1024 * 1024   # del registro de incidentes, lo último que se lee buscando la última parada
+
+
+def _last_stop_record() -> dict | None:
+    """La última parada de Arx anotada (self_stopped) en el registro encadenado de incidentes, leído desde el final.
+    None si no hay ninguna en lo último del registro."""
+    from arx.modules import response
+    try:
+        with open(response._incidents_path(), "rb") as f:
+            size = f.seek(0, os.SEEK_END)
+            start = max(0, size - LAST_STOP_TAIL)
+            f.seek(start)
+            data = f.read()
+    except OSError:
+        return None
+    lines = data.split(b"\n")
+    if start:
+        lines = lines[1:]               # la primera, a medias
+    for raw in reversed(lines):
+        if b'"self_stopped"' not in raw:
+            continue
+        try:
+            got = json.loads(raw)
+        except ValueError:
+            continue
+        if isinstance(got, dict) and got.get("kind") == "self_stopped":
+            return got
+    return None
+
+
+def _when(at) -> str:
+    try:
+        t = float(at) if isinstance(at, (int, float)) else datetime.fromisoformat(str(at)).timestamp()
+    except (TypeError, ValueError):
+        t = time.time()
+    return datetime.fromtimestamp(t, timezone.utc).isoformat(timespec="minutes")
+
+
+def shutdown_stop_check(at_start: bool = False, notify_send=None, wait_s: float = 0) -> int:
+    """Arx se paró con el sistema parándose: la marca de _mark_shutdown_stop o, en el registro encadenado, la última
+    parada de Arx, que fue «por apagado» y lleva su arranque. Si el arranque es el mismo (el mismo boot_id y la misma
+    cuenta de soft-reboots) y el sistema ya no se está parando, ese apagado no ocurrió: crítico, con aviso (que queda
+    como la última parada: se dice una vez). Lo mira el guardián al arrancar y cuando acaba el apagado que encontró
+    (`at_start`: espera hasta `wait_s` a que el sistema salga de «stopping») y el temporizador de 10 min (Arx aún
+    parado, o vuelto durante el apagado); con el sistema aún parándose, el temporizador se vuelve a poner. 1 si avisó."""
+    import socket
+    from arx import sdbus
+    from arx.modules import response, selfprotect
+    path = _stop_mark()
+    mark = config.read_json(path, {}) if path is not None else None
+    if not isinstance(mark, dict) or not mark:
+        last = _last_stop_record()
+        mark = last if isinstance(last, dict) and last.get("stop") == "shutdown" and last.get("boot") else None
+        if mark is None:
+            return 0
+    soft = _soft_reboots()
+    if mark.get("boot") != selfprotect._boot_id() or \
+            (isinstance(mark.get("soft"), int) and soft is not None and mark["soft"] != soft):
+        _drop(path)                        # el apagado (o el soft-reboot) ocurrió
+        return 0
+    state = sdbus.manager_property("SystemState")
+    end = time.monotonic() + max(0.0, float(wait_s))
+    while at_start and state not in ("running", "degraded") and time.monotonic() < end:
+        time.sleep(5)
+        state = sdbus.manager_property("SystemState")
+    if state not in ("running", "degraded"):
+        if not at_start and state in ("stopping", "starting", "initializing", "maintenance", None):
+            _schedule_shutdown_check()     # aún no se sabe: otra vez dentro de 10 min
+        return 0
+    _drop(path)
+    when = _when(mark.get("at"))
+    active = (sdbus.show("arx.service", ("ActiveState",)) or {}).get("ActiveState")
+    if at_start or active in ("active", "activating", "reloading"):
+        detail = tr("Arx stopped at {when} UTC for a system shutdown that did not happen (the shutdown was cancelled); "
+                    "it is running again", when=when)
+    else:
+        detail = tr("Arx stopped at {when} UTC for a system shutdown that did not happen (the shutdown was cancelled), "
+                    "and it is still stopped while the system runs", when=when)
+    response.record({"kind": "self_stopped", "sev": "crit", "detail": detail, "stop": "shutdown_not_done",
+                     "boot": mark.get("boot")})
+    _notify_and_record("self_stopped", tr("⚠ {detail} on {host}. If it wasn't you, someone may have used a shutdown "
+                                          "to stop it.", detail=detail, host=socket.gethostname()), notify_send)
+    return 1
+
+
+def _drop(path: Path | None) -> None:
+    if path is None:
+        return
+    try:
+        os.unlink(path)
+    except OSError:
         pass
 
 
@@ -1190,10 +1382,18 @@ def stopped(env=None, notify_send=None) -> int:
     why = f"{env.get('SERVICE_RESULT', '?')} ({env.get('EXIT_CODE', '?')} {env.get('EXIT_STATUS', '')})".strip()
     if bad_mark:   # una marca de reinicio por memoria que no cuadra: ya es una señal de manipulación
         why += " · " + tr("with a memory-restart mark that does not match ({why})", why=bad_mark)
-    response.record({"kind": "self_stopped", "sev": "crit", "detail": tr("Arx stopped: {why}", why=why)})
-    if state == "stopping":  # un apagado: sin prisa por avisar, pero el testigo sabe que es un apagado
+    if state == "stopping":  # un apagado (o un reinicio): se anota, y el testigo sabe que es un apagado
+        # «stopping» es también un apagado pedido que aún se puede cancelar: si el sistema sigue en marcha después, se
+        # dice (shutdown_stop_check: al volver el guardián, o a los 10 min si no ha vuelto)
+        from arx.modules import selfprotect
+        response.record({"kind": "self_stopped", "sev": "crit" if bad_mark else "low",
+                         "detail": tr("Arx stopped: {why}", why=why) if bad_mark else
+                         tr("Arx stopped for a system shutdown: {why}", why=why),
+                         "stop": "shutdown", "boot": selfprotect._boot_id(), "soft": _soft_reboots()})
+        _mark_shutdown_stop(why)
         _final_beat("shutdown")
         return 0
+    response.record({"kind": "self_stopped", "sev": "crit", "detail": tr("Arx stopped: {why}", why=why)})
     _final_beat(why)  # antes del aviso: el testigo avisa por su lado aunque aquí falle la red hacia tus canales
     _notify_and_record("self_stopped",
                        tr("⚠ Arx stopped on {host}: {why}. If it wasn't you, someone may be trying "
@@ -1209,7 +1409,7 @@ def _own_dropin(path: str) -> bool:
     if path not in own:
         return False
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8", newline="\n") as f:
             return f.read() == own[path]
     except OSError:
         return False
@@ -1346,15 +1546,35 @@ def status() -> int:
     return 0
 
 
+def _rest_if_away() -> None:
+    """`arx service stopped` y `arx service down` corren cuando arx.service se para o falla, también con los
+    directorios de Arx desmontados tras un apagado cancelado: entonces, con el disco en reposo, como el guardián (lo que
+    escribirían espera en memoria y en /run; en su lugar, nada)."""
+    try:
+        if os.geteuid() != 0:
+            return
+        from arx.modules import selfprotect
+        selfprotect.service_places()
+        config.enforce_rest()
+        if config.places_away():
+            config.degrade_when_unwritable(True)
+            config.disk_rest(True)
+    except Exception as _err:  # noqa: BLE001 - sin poder saberlo, como siempre
+        from arx.modules import vitals
+        vitals.swallowed("service._rest_if_away", _err)
+
+
 def run(action: str, exec_start: str | None = None, enforce: bool = False) -> int:
     if action == "restore":
         from arx.modules import response
         print(response.boot_restore())
         return 0
-    if action == "stopped":
-        return stopped()
-    if action == "down":
-        return down()
+    if action in ("stopped", "down"):
+        _rest_if_away()
+        return stopped() if action == "stopped" else down()
+    if action == "shutdown-check":
+        shutdown_stop_check()
+        return 0
     if action == "install":
         return install(exec_start, enforce)
     if action == "uninstall":

@@ -18,6 +18,7 @@ import collections
 import os
 import threading
 import time
+from arx.textio import textlines
 
 WATCHED = ("touch", "systemctl")
 SUDO = ("sudo", "sudo-rs")
@@ -95,8 +96,7 @@ def observe_exec(pid: int, proc: str = "/proc", now: float | None = None) -> dic
         lu = int(_read(f"{proc}/{pid}/loginuid", 32).strip() or b"-1")
     except ValueError:
         lu = -1
-    cg = next((ln[3:].strip().strip("/") for ln in _read(f"{proc}/{pid}/cgroup").decode("utf-8", "replace")
-               .splitlines() if ln.startswith("0::")), "")
+    cg = next((ln[3:].strip().strip("/") for ln in textlines(_read(f"{proc}/{pid}/cgroup").decode("utf-8", "replace")) if ln.startswith("0::")), "")
     try:
         uid = os.stat(f"{proc}/{pid}").st_uid
     except OSError:
@@ -146,8 +146,7 @@ def _note_run(pid: int, proc: str, now: float | None) -> None:
         lu = int(_read(f"{proc}/{pid}/loginuid", 32).strip() or b"-1")
     except ValueError:
         lu = -1
-    cg = next((ln[3:].strip().strip("/") for ln in _read(f"{proc}/{pid}/cgroup").decode("utf-8", "replace")
-               .splitlines() if ln.startswith("0::")), "")
+    cg = next((ln[3:].strip().strip("/") for ln in textlines(_read(f"{proc}/{pid}/cgroup").decode("utf-8", "replace")) if ln.startswith("0::")), "")
     try:
         uid = os.stat(f"{proc}/{pid}").st_uid
     except OSError:

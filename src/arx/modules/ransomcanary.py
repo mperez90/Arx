@@ -137,7 +137,7 @@ def mount_types(path: str = "/proc/self/mounts") -> dict[str, str]:
     """{punto de montaje: tipo}. El último montaje sobre un mismo punto es el que se ve."""
     out: dict[str, str] = {}
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 parts = line.split()
                 if len(parts) >= 3:

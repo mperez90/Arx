@@ -248,10 +248,18 @@ def _auth(m: re.Match) -> str:
     return m.group(1) + redacted()
 
 
+# H6 (campo rc3): «passwd:amd64» es un paquete y su arquitectura (dpkg, apt), no «passwd: <clave>»: salía
+# «passwd:«redactado»» en el aviso de un paquete. Solo pegado (sin espacios) y con una arquitectura de verdad.
+_PKG_ARCH = re.compile(r"^(?:all|any|amd64|arm64|armhf|armel|i386|i686|x86_64|aarch64|ppc64el|ppc64le|s390x|riscv64|"
+                       r"mips64el|mipsel|loong64|noarch|x32)[:,.;)]?$")
+
+
 def _assign(m: re.Match) -> str:
     name, sep, value = m.group(1), m.group(2), m.group(3)
     colon = sep.strip(" \t\"'\\") == ":"
     if colon and _SUDO_TAGS.match(name):   # NOPASSWD:SETENV:ALL de sudoers no es ninguna clave (revisor de operación)
+        return m.group(0)
+    if sep == ":" and _PKG_ARCH.match(value):
         return m.group(0)
     after = m.string[m.end():m.end() + 1]
     # entre comillas (también las que ya se comió el separador, en un JSON) o el valor entero hasta el final de la

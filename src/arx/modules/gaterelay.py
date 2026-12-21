@@ -68,7 +68,7 @@ PRELOAD = ("arx.config", "arx.i18n", "arx.locale_es", "arx.runcmd", "arx.modules
 
 def read_state(path: str = STATE) -> dict:
     try:
-        with open(path, encoding="utf-8") as f:
+        with open(path, encoding="utf-8", newline="\n") as f:
             got = json.load(f)
         return got if isinstance(got, dict) else {}
     except (OSError, ValueError):
@@ -133,7 +133,7 @@ def _tops() -> list[str]:
     """Los tmpfs de escritura para todos (donde vigila el backend): para dar la ruta de lo negado, que trae el inodo."""
     out = []
     try:
-        with open("/proc/self/mounts", encoding="utf-8", errors="replace") as f:
+        with open("/proc/self/mounts", encoding="utf-8", errors="replace", newline="\n") as f:
             for line in f:
                 p = line.split()
                 if len(p) >= 3 and p[2] == "tmpfs":
@@ -185,7 +185,7 @@ def interpreter_ok(exe: str) -> str | None:
         if pkgseal.manifest_ok(pkg, sums) is not True:
             return f"no proof: the manifest of {pkg} is not verified yet"
         from arx.modules import aptchain
-        with open(sums, encoding="utf-8", errors="replace") as f:
+        with open(sums, encoding="utf-8", errors="replace", newline="\n") as f:
             parsed = aptchain.parse_md5sums(f.read()) or {}
         for rel in {p.lstrip("/") for p in provenance._variants(exe)}:
             if rel in parsed:

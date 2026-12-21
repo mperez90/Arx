@@ -64,7 +64,7 @@ def settings(cfg: dict | None) -> dict:
 
 def sig_enforced(path: str = SIG_PARAM) -> bool | None:
     try:
-        with open(path) as f:
+        with open(path, newline="\n") as f:
             return f.read().strip() in ("Y", "1")
     except OSError:
         return None
@@ -109,7 +109,7 @@ def blockers(release: str | None = None, root: str = "/") -> list[str]:
     out = []
     for t in glob.glob(os.path.join(root, "sys/module/*/taint")):
         try:
-            with open(t) as f:
+            with open(t, newline="\n") as f:
                 if "E" in f.read():
                     out.append(tr("loaded without a valid signature: {m}", m=t.split("/")[-2]))
         except OSError:
@@ -399,7 +399,7 @@ STATE_EVERY_S = 30.0
 def obj_id(fd: int, proc: str = "/proc/self") -> tuple[int, int] | None:
     """(clase, id) de un programa, mapa o enlace BPF por su descriptor, de su fdinfo (prog_id / map_id / link_id)."""
     try:
-        with open(f"{proc}/fdinfo/{fd}", encoding="ascii", errors="replace") as f:
+        with open(f"{proc}/fdinfo/{fd}", encoding="ascii", errors="replace", newline="\n") as f:
             text = f.read(4096)
     except OSError:
         return None

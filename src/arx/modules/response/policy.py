@@ -13,6 +13,7 @@ from arx.i18n import N_, tr
 from arx.modules import admins, procid, recon, selfnet, vitals
 from arx.redact import printable
 from arx.modules.response import _base, accounts_lock, actuators, confinement, identity, intents, netmem
+from arx.textio import textlines
 
 
 def protected_daemon(exe, pid=None) -> str | None:
@@ -95,6 +96,18 @@ def classify(finding: dict, tx_wait_over: bool = False) -> dict:
         return {"tier": 0, "action": tr("log and alert: the kernel did not confirm that address talked to this "
                                         "server, so it is not blocked"), "reversible": True,
                 "why": tr("the address comes from a log line the client can influence")}
+    if kind == "auth_bruteforce" and (finding.get("target") or {}).get("shared"):
+        # T3 (quinta revisión de detección): rechazos de un proceso smbd que atiende conexiones de varias IP
+        # (multicanal): no se sabe de cuál vinieron, así que no se bloquea ninguna
+        return {"tier": 0, "action": tr("log and alert: the refusals came from a Samba process that serves several "
+                                        "addresses, so it is not known which one sent them; nothing is blocked"),
+                "reversible": True, "why": tr("blocking one of them could leave out someone who did nothing")}
+    if kind == "auth_bruteforce" and (finding.get("target") or {}).get("client"):
+        # S1 (cuarta revisión de detección): rechazos de Samba desde una IP de la que también entran cuentas de verdad
+        # (una oficina tras NAT): se avisa siempre; el bloqueo llega por lo que suma en una hora (smbwatch)
+        return {"tier": 0, "action": tr("log and alert: logins with an account are also accepted from that address; "
+                                        "it is blocked if the refusals keep adding up within the hour"),
+                "reversible": True, "why": tr("blocking it now would leave its legitimate users out")}
     if kind == "credential_guessed":
         rule, why = known_origin_rule(finding)
         if rule == "tier2":
@@ -479,8 +492,8 @@ def _package_manager_running(locks=PKG_LOCKS, proc_locks: str = "/proc/locks") -
     if not ids:
         return False
     try:
-        with open(proc_locks, encoding="ascii", errors="replace") as f:
-            lines = f.read(1 << 20).splitlines()
+        with open(proc_locks, encoding="ascii", errors="replace", newline="\n") as f:
+            lines = textlines(f.read(1 << 20))
     except OSError:
         return False
     for line in lines:
@@ -502,7 +515,7 @@ _PKG_SCRIPTS = {"unattended-upgrade", "unattended-upgrades", "dnf", "dnf-3", "yu
 def _real_pkg_manager(pid: int, proc: str = "/proc") -> bool:
     """¿Ese proceso es un gestor de paquetes que corre como root (por su ejecutable o el script de su intérprete)?"""
     try:
-        with open(f"{proc}/{pid}/status", encoding="ascii", errors="replace") as f:
+        with open(f"{proc}/{pid}/status", encoding="ascii", errors="replace", newline="\n") as f:
             uid = next((ln.split()[1:3] for ln in f if ln.startswith("Uid:")), None)
         exe = os.path.basename(os.readlink(f"{proc}/{pid}/exe"))
         with open(f"{proc}/{pid}/cmdline", "rb") as f:

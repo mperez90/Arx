@@ -22,6 +22,7 @@ import re
 
 from arx import redact
 from arx.modules import statsig
+from arx.textio import textlines
 
 PROC_ROOT = "/proc"
 DOCKER_ROOT = "/var/lib/docker/containers"
@@ -55,7 +56,7 @@ def identify(cgroup: str) -> dict | None:
     Relativo a Arx: si el propio Arx corre dentro de un contenedor (con cgroupns=host, que ve las rutas del host), ese
     contenedor es su «host»: sus procesos no son de otro contenedor, y solo cuenta lo que esté anidado dentro."""
     own = own_root()
-    for line in (cgroup or "").splitlines() or [""]:
+    for line in textlines((cgroup or "")) or [""]:
         path = line.split("::", 1)[1] if "::" in line else line
         start = 0
         if own and (path.strip("/") + "/").startswith(own + "/"):
@@ -88,7 +89,7 @@ _upper_cache: dict[str, tuple[str | None, str]] = {}  # id del contenedor → (u
 def _root_overlay(pid: int) -> dict:
     """Opciones de la raíz overlay del proceso, de /proc/<pid>/mountinfo: {upperdir, lowerdir} o {} si no es overlay
     (fuse-overlayfs, un contenedor sin overlay: el drift queda «desconocido», nunca se inventa)."""
-    for line in (_read(f"{PROC_ROOT}/{pid}/mountinfo", 1 << 20) or "").splitlines():
+    for line in textlines((_read(f"{PROC_ROOT}/{pid}/mountinfo", 1 << 20) or "")):
         parts = line.split(" - ", 1)
         head = parts[0].split()
         if len(parts) != 2 or len(head) < 5 or head[4] != "/":
@@ -202,7 +203,7 @@ def addresses(pid: int) -> list[str]:
     except OSError:
         return []
     out, candidate = [], None
-    for line in (_read(f"{PROC_ROOT}/{pid}/net/fib_trie", 1 << 20) or "").splitlines():
+    for line in textlines((_read(f"{PROC_ROOT}/{pid}/net/fib_trie", 1 << 20) or "")):
         s = line.strip()
         if s.startswith(("|--", "+--")):
             candidate = s[3:].strip()
@@ -210,7 +211,7 @@ def addresses(pid: int) -> list[str]:
             if not candidate.startswith("127.") and candidate not in out:
                 out.append(candidate)
             candidate = None
-    for line in (_read(f"{PROC_ROOT}/{pid}/net/if_inet6", 65536) or "").splitlines():
+    for line in textlines((_read(f"{PROC_ROOT}/{pid}/net/if_inet6", 65536) or "")):
         f = line.split()
         if len(f) < 6 or f[5] == "lo" or len(f[0]) != 32:
             continue
@@ -289,7 +290,7 @@ def _mounts(pid: int, box: dict) -> list[tuple[str, bool]]:
     if hit is not None:
         return hit
     out = []
-    for line in (_read(f"{PROC_ROOT}/{pid}/mountinfo", 1 << 20) or "").splitlines():
+    for line in textlines((_read(f"{PROC_ROOT}/{pid}/mountinfo", 1 << 20) or "")):
         head, _, tail = line.partition(" - ")
         f, t = head.split(), tail.split()
         if len(f) < 6 or not t or t[0] in _PSEUDO_FS:

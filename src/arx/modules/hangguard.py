@@ -57,19 +57,19 @@ def _task(tid: int) -> dict | None:
     """Estado, CPU y espera del núcleo de un hilo de este proceso; None si ya no existe."""
     base = f"{PROC_TASK}/{tid}"
     try:
-        with open(f"{base}/stat", encoding="ascii", errors="replace") as f:
+        with open(f"{base}/stat", encoding="ascii", errors="replace", newline="\n") as f:
             rest = f.read().rsplit(")", 1)[1].split()
         state, cpu = rest[0], int(rest[11]) + int(rest[12])
     except (OSError, IndexError, ValueError):
         return None
     wchan = stack = ""
     try:
-        with open(f"{base}/wchan", encoding="ascii", errors="replace") as f:
+        with open(f"{base}/wchan", encoding="ascii", errors="replace", newline="\n") as f:
             wchan = f.read(128).strip()
     except OSError:
         pass
     try:
-        with open(f"{base}/stack", encoding="ascii", errors="replace") as f:
+        with open(f"{base}/stack", encoding="ascii", errors="replace", newline="\n") as f:
             stack = f.read(4096)
     except OSError:
         pass
@@ -129,7 +129,7 @@ def syscall_target(tid: int) -> tuple[str | None, int | None]:
     """(ruta, descriptor) de lo que toca la llamada al sistema en la que espera el hilo; (None, None) si no se sabe."""
     import platform
     try:
-        with open(f"{PROC_TASK}/{tid}/syscall", encoding="ascii") as f:
+        with open(f"{PROC_TASK}/{tid}/syscall", encoding="ascii", newline="\n") as f:
             words = f.read().split()
         nr = int(words[0])
         args = [int(w, 16) for w in words[1:7]]
@@ -358,7 +358,7 @@ def _ledger(point: str | None, kind: str, path: str | None) -> None:
     try:
         os.makedirs(os.path.dirname(LEDGER), mode=0o700, exist_ok=True)
         try:
-            with open(LEDGER, encoding="utf-8") as f:
+            with open(LEDGER, encoding="utf-8", newline="\n") as f:
                 data = json.load(f)
         except (OSError, ValueError):
             data = {}
@@ -377,7 +377,7 @@ def load_ledger() -> None:
     """Al arrancar: lo que colgó a Arx antes del reinicio vuelve a quedar fuera (hasta 24 h)."""
     from arx.modules import fusefence
     try:
-        with open(LEDGER, encoding="utf-8") as f:
+        with open(LEDGER, encoding="utf-8", newline="\n") as f:
             data = json.load(f)
     except (OSError, ValueError):
         return

@@ -20,6 +20,10 @@ on:
         description: "Sign again even if the Release does not expire soon"
         type: boolean
         default: false
+      dry_run:
+        description: "Check only: build and verify the site with a throwaway key, publish nothing (artifact arx-refresh)"
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -40,6 +44,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           FORCE: ${{ inputs.force }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
           base="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}"
@@ -49,6 +54,10 @@ jobs:
           if [ "$latest" != "$highest" ]; then
             echo "::error::the release marked latest ($latest) is not the highest stable tag ($highest): not signing it again"
             echo "due=false" >> "$GITHUB_OUTPUT"; exit 1
+          fi
+          if [ "${DRY_RUN:-false}" = true ]; then
+            echo "dry run: the site of $latest is built and checked with a throwaway key, nothing is published"
+            echo "due=true" >> "$GITHUB_OUTPUT"; exit 0
           fi
           if ! gh release view "$latest" -R "$GITHUB_REPOSITORY" --json assets -q '.assets[].name' | grep -qx 'SHA256SUMS.asc'; then
             echo "$latest has no SHA256SUMS.asc (before 0.1.2): its repository has no Valid-Until, nothing to refresh"
@@ -78,8 +87,9 @@ jobs:
       contents: read
       pages: write
       id-token: write
+    # en una comprobación (dry_run), repo-check: sin el secreto de la llave de verdad ni despliegue
     environment:
-      name: github-pages
+      name: ${{ inputs.dry_run && 'repo-check' || 'github-pages' }}
     # O-H8: un solo despliegue de Pages a la vez, compartido con el job repos de ci.yml
     concurrency:
       group: pages
@@ -92,20 +102,36 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.due.outputs.tag }}
+          DRY_RUN: ${{ inputs.dry_run }}
         run: |
           set -euo pipefail
-          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D rel \
-            -p arx_all.deb -p arx.noarch.rpm -p SHA256SUMS -p SHA256SUMS.asc
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D rel -p arx_all.deb -p arx.noarch.rpm -p SHA256SUMS
+          gh release download "$TAG" -R "$GITHUB_REPOSITORY" -D rel -p SHA256SUMS.asc || [ "${DRY_RUN:-false}" = true ]
           python3 packaging/pgp.py dearmor packaging/arx-archive-keyring.asc "$RUNNER_TEMP/keyring.gpg"
-          gpgv --keyring "$RUNNER_TEMP/keyring.gpg" rel/SHA256SUMS.asc rel/SHA256SUMS
+          if [ -f rel/SHA256SUMS.asc ] || [ "${DRY_RUN:-false}" != true ]; then
+            gpgv --keyring "$RUNNER_TEMP/keyring.gpg" rel/SHA256SUMS.asc rel/SHA256SUMS
+          else
+            echo "::notice::dry run: $TAG has no SHA256SUMS.asc (before 0.1.2); its sums are checked unsigned"
+          fi
           (cd rel && sha256sum -c --ignore-missing SHA256SUMS)
           python3 packaging/pgp.py rpm-key packaging/arx-archive-keyring.asc "$RUNNER_TEMP/RPM-GPG-KEY-arx"
           mkdir -p "$RUNNER_TEMP/rpmdb"
           rpmkeys --dbpath "$RUNNER_TEMP/rpmdb" --import "$RUNNER_TEMP/RPM-GPG-KEY-arx"
-          rpmkeys --dbpath "$RUNNER_TEMP/rpmdb" --define '_pkgverify_level signature' --checksig rel/arx.noarch.rpm
+          rpmkeys --dbpath "$RUNNER_TEMP/rpmdb" --define '_pkgverify_level signature' --checksig rel/arx.noarch.rpm \
+            || [ "${DRY_RUN:-false}" = true ]
           v=$(dpkg-deb -f rel/arx_all.deb Version | sed 's/~//')
           [ "v$v" = "$TAG" ] || { echo "::error::the .deb of $TAG says version $v"; exit 1; }
+      - name: Throwaway signing key (dry run only; the release key never signs a check)
+        if: inputs.dry_run
+        run: |
+          set -euo pipefail
+          export GNUPGHOME="$RUNNER_TEMP/gnupg"
+          ARX_REPO_KEY_ALGO=rsa3072 tools/repo-key/repo-key.sh throwaway "$GNUPGHOME" "$RUNNER_TEMP/throwaway.asc"
+          python3 packaging/pgp.py ci-signers "$RUNNER_TEMP/throwaway.asc" >> "$GITHUB_ENV"
+          echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
+          echo "ARX_REPO_KEYRING=$RUNNER_TEMP/throwaway.asc" >> "$GITHUB_ENV"
       - name: Signing key from the CI secret, checked against the published keyring
+        if: ${{ !inputs.dry_run }}
         env:
           ARX_REPO_SIGNING_KEY: ${{ secrets.ARX_REPO_SIGNING_KEY }}
           # 05-A2: la subclave de la llave nueva, si va en un secreto aparte (cuando la heredada solo existe en el
@@ -123,12 +149,11 @@ jobs:
           echo "GNUPGHOME=$GNUPGHOME" >> "$GITHUB_ENV"
           echo "ARX_REPO_KEYRING=$PWD/packaging/arx-archive-keyring.asc" >> "$GITHUB_ENV"
       - name: Build, sign and verify
+        # el mismo código que el job repos de ci.yml (packaging/repo-site.sh): todas las declaraciones de las etiquetas,
+        # publicadas otra vez (el sitio se sustituye entero), y sus versiones firmadas en el índice (Arx-Releases)
         run: |
           ARX_REPO_VALID_DAYS="$VALID_DAYS" ARX_REPO_URL="https://${GITHUB_REPOSITORY_OWNER}.github.io/${GITHUB_REPOSITORY#*/}" \
-            packaging/build-repos.sh rel/arx_all.deb rel/arx.noarch.rpm site
-          printf '%s\n' '<!doctype html><meta charset="utf-8"><title>Arx packages</title>' \
-            '<p>Signed APT and dnf repositories of Arx. Instructions: the manual, section 3.2.</p>' > site/index.html
-          python3 packaging/pgp.py show site/arx-archive-keyring.asc | tee site/FINGERPRINT.txt
+            packaging/repo-site.sh rel/arx_all.deb rel/arx.noarch.rpm site
       - name: The signed .rpm verifies with rpm 4.16 (EL9, the oldest rpm Arx supports)
         # el rpm del runner (6.x) ve firmas que rpm 4.16 no ve: lo que cuenta es el de los clientes (revisión 0.1.2)
         run: |
@@ -144,9 +169,17 @@ jobs:
           [ "$(gh release view -R "$GITHUB_REPOSITORY" --json tagName -q .tagName)" = "$TAG" ] \
             && [ "$(packaging/latest-stable-tag.sh "https://github.com/${GITHUB_REPOSITORY}.git")" = "$TAG" ] \
             || { echo "::error::a newer release appeared while this waited for approval: not publishing $TAG over it"; exit 1; }
+      - name: Keep the result (dry run only)
+        if: inputs.dry_run
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: arx-refresh
+          path: site
       - name: Pages artifact
+        if: ${{ !inputs.dry_run }}
         uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
         with:
           path: site
       - name: Publish to GitHub Pages
+        if: ${{ !inputs.dry_run }}
         uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

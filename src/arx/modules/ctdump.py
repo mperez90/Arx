@@ -35,6 +35,17 @@ PROTOS = {6: "tcp", 17: "udp", 1: "icmp", 58: "icmpv6", 132: "sctp"}
 _PROC_LINE = re.compile(r"^\S+\s+\d+\s+(\S+)\s+(\d+)\s+\d+\s+(.*)$")
 
 
+def _ip(text: str | None) -> str | None:
+    """La IPv6 como la escriben inet_ntop y el resto de Arx: /proc/net/nf_conntrack la da entera («2a01:04f8:0000:…»),
+    y así no casaba con nada (revisión de detección, en la VM: smbwatch no veía ninguna conexión IPv6)."""
+    if not text or ":" not in text:
+        return text
+    try:
+        return socket.inet_ntop(socket.AF_INET6, socket.inet_pton(socket.AF_INET6, text))
+    except (OSError, ValueError):
+        return text
+
+
 def parse_proc_line(line: str) -> dict | None:
     """Una línea de /proc/net/nf_conntrack: «ipv4 2 tcp 6 431999 ESTABLISHED src=… dst=… sport=… dport=… src=… …»."""
     m = _PROC_LINE.match(line.strip())
@@ -56,9 +67,9 @@ def parse_proc_line(line: str) -> dict | None:
     if "src" not in orig or "dst" not in orig:
         return None
     try:
-        return {"proto": proto, "state": state, "src": orig["src"], "dst": orig["dst"],
+        return {"proto": proto, "state": state, "src": _ip(orig["src"]), "dst": _ip(orig["dst"]),
                 "sport": int(orig.get("sport") or 0), "dport": int(orig.get("dport") or 0),
-                "rsrc": reply.get("src"), "rdst": reply.get("dst"), "rsport": int(reply.get("sport") or 0),
+                "rsrc": _ip(reply.get("src")), "rdst": _ip(reply.get("dst")), "rsport": int(reply.get("sport") or 0),
                 "rdport": int(reply.get("dport") or 0), "assured": "[ASSURED]" in rest, "mark": mark}
     except ValueError:
         return None
@@ -166,7 +177,7 @@ def flows(proc: str = PROC, limit: int = MAX_FLOWS) -> list[dict]:
     out: list[dict] = []
     limit = max(1, min(int(limit), MAX_FLOWS))
     try:
-        with open(proc, encoding="ascii", errors="replace") as f:
+        with open(proc, encoding="ascii", errors="replace", newline="\n") as f:
             for line in f:
                 fl = parse_proc_line(line)
                 if fl:

@@ -18,6 +18,7 @@ import time
 
 from arx import config, runcmd
 from arx.i18n import tr
+from arx.textio import textlines
 
 SYSCTL_DROPIN = "/etc/sysctl.d/90-arx-hardening.conf"
 PROC_SYS = "/proc/sys"
@@ -54,7 +55,7 @@ WEAK_SSH = re.compile(r"(^|,)(diffie-hellman-group1-sha1|diffie-hellman-group-ex
 
 def _read(path: str) -> str | None:
     try:
-        with open(path, encoding="utf-8", errors="replace") as f:
+        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
             return f.read().strip()
     except OSError:
         return None
@@ -124,7 +125,7 @@ def firewall_default_deny(ruleset: str | None) -> bool | None:
         return None
     table = chain = None
     hook_input = False
-    for raw in ruleset.splitlines():
+    for raw in textlines(ruleset):
         line = raw.strip()
         if line.startswith("table "):
             table, chain, hook_input = line.split("{")[0].strip(), None, False
@@ -240,7 +241,7 @@ def _quiet_list(fn) -> list:
 # ── montajes ─────────────────────────────────────────────────────────────────
 def _mount_opts() -> dict[str, set[str]]:
     out: dict[str, set[str]] = {}
-    for line in (_read("/proc/mounts") or "").splitlines():
+    for line in textlines((_read("/proc/mounts") or "")):
         parts = line.split()
         if len(parts) >= 4:
             out[parts[1]] = set(parts[3].split(","))
@@ -459,7 +460,7 @@ def would_have_blocked(hours: float = 24, now: float | None = None) -> dict:
             f.seek(0, 2)
             size = f.tell()
             f.seek(max(0, size - TAIL_BYTES))
-            data = f.read().decode("utf-8", "replace").splitlines()
+            data = textlines(f.read().decode("utf-8", "replace"))
     except OSError:
         return out
     for line in data:

@@ -96,7 +96,7 @@ class TheGateNeverRunsAptCache(unittest.TestCase):
     def test_without_word_from_the_guardian_it_is_not_known(self):
         ok, why = provenance.signed_origin("systemd", installed_only=True)
         self.assertFalse(ok)
-        self.assertIn("guardián", why)
+        self.assertIn("guard", why)
 
     def test_what_the_guardian_said_counts_while_that_package_is_the_same(self):
         marks = {"systemd": ["systemd", 1, 2, 3], "tpm2-abrmd": ["tpm2-abrmd", 4, 5, 6]}
