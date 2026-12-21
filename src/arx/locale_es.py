@@ -9334,6 +9334,10 @@ ES = {
         "Arx",
     "for your records: a window opened with an Arx account allowed it":
         "para que conste: lo permitió una ventana abierta con una cuenta de Arx",
+    "without fexit on vfs_mkdir: new folders are not recorded as new and every folder counts as older":
+        "sin fexit en vfs_mkdir: las carpetas nuevas no se apuntan como nuevas y toda carpeta cuenta como de antes",
+    "without fentry on do_page_mkwrite: writing through a shared mapping made earlier counts only when it is made":
+        "sin fentry en do_page_mkwrite: escribir por una proyección compartida hecha antes solo cuenta al hacerla",
     "kernel shield not active: {why}":
         "escudo del núcleo sin activar: {why}",
     "the gate did not load it":

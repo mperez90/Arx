@@ -183,6 +183,9 @@ def offsets(btf: b.BTF) -> dict:
            "i_nlink": m("inode", "i_nlink") if m("inode", "i_nlink") is not None else m("inode", "__i_nlink"),
            "i_flags": m("inode", "i_flags"), "i_size": m("inode", "i_size"),
            "i_generation": m("inode", "i_generation"), "task_sessionid": m("task_struct", "sessionid"),
+           "vma_flags": m("vm_area_struct", "vm_flags"), "vma_file": m("vm_area_struct", "vm_file"),
+           "vmf_vma": m("vm_fault", "vma"), "d_flags": m("dentry", "d_flags"),
+           "dcache_disconnected": enum_values(btf, "dentry_flags").get("DCACHE_DISCONNECTED", DCACHE_DISCONNECTED),
            "s_magic": m("super_block", "s_magic"),
            "seals": m("shmem_inode_info", "seals"), "shmem_vfs": m("shmem_inode_info", "vfs_inode"),
            "proc_pid": m("proc_inode", "pid"), "proc_vfs": m("proc_inode", "vfs_inode"),
@@ -725,7 +728,8 @@ def _arx_itself(fds: dict, yes: str, tag: str) -> list:
 TRACK_FUNCS = ("bpf_lsm_bprm_committing_creds", "bpf_lsm_task_fix_setuid", "bpf_lsm_socket_listen",
                "bpf_lsm_socket_accept", "bpf_lsm_sk_free_security", "bpf_lsm_inode_unlink", "bpf_lsm_inode_rename",
                "bpf_lsm_bpf_map", "bpf_lsm_path_truncate", "bpf_lsm_file_truncate", "bpf_lsm_file_open",
-               "bpf_lsm_mmap_file", "vfs_mkdir", "bpf_lsm_file_permission", "bpf_lsm_inode_link")
+               "bpf_lsm_mmap_file", "vfs_mkdir", "bpf_lsm_file_permission", "bpf_lsm_inode_link",
+               "bpf_lsm_file_mprotect", "do_page_mkwrite")
 FILTERS = {"memexec": filter_memexec, "mmapx": filter_mmapx, "memopen": filter_memopen,
            "credexec": filter_credexec, "memdev": filter_memdev}
 # Estos dos pueden cargarse dormibles (bpf_ima_file_hash solo existe ahí): primero así y, si el núcleo no puede, sin él
@@ -839,13 +843,16 @@ def agent_mark_program(off: dict, fds: dict) -> bytes:
 
 
 # ── revisión de L1 (punto 5c): árboles valiosos (opcional) ───────────────────
+DCACHE_DISCONNECTED = 0x20         # dentry->d_flags: un dentry suelto (open_by_handle_at, NFS), sin camino a la raíz
 VALUABLE_HOOKS = {"vt_unlink": ("bpf_lsm_inode_unlink", "dentry", 1), "vt_rename": ("bpf_lsm_inode_rename", "rename", 1),
                   "vt_truncate": ("bpf_lsm_path_truncate", "path", 0),
                   "vt_ftruncate": ("bpf_lsm_file_truncate", "file", 0),
                   "vt_open": ("bpf_lsm_file_open", "open", 0),
                   "vt_perm": ("bpf_lsm_file_permission", "perm", 0),
                   "vt_mmap": ("bpf_lsm_mmap_file", "mmap", 0),
+                  "vt_mprotect": ("bpf_lsm_file_mprotect", "mprotect", 0),
                   "vt_link": ("bpf_lsm_inode_link", "link", 0)}
+VM_SHARED = 0x8
 VT_DEPTH = 24                     # niveles de directorio que se suben buscando la raíz de un árbol
 VT_TREES_MAX = 32
 VT_RECENT_S = 600                 # lo creado en los últimos 10 min no cuenta (temporales, lo que se está creando)
@@ -912,9 +919,37 @@ def _vt_walk(off: dict, fds: dict, p: str, hit: str, miss: str) -> list:
                 b.stx_dw(10, 2, -16),
                 b.ld_map_fd(1, fds["vtrees"]), b.mov_reg(2, 10), b.add_imm(2, -24), b.call(b.HELPER_MAP_LOOKUP),
                 ("jne_imm", 0, 0, hit),
-                f"{p}up{i}", b.ldx_dw(2, 7, off["d_parent"]), ("jeq_imm", 2, 0, miss), ("jeq_reg", 2, 7, miss),
+                f"{p}up{i}", b.ldx_dw(2, 7, off["d_parent"]), ("jeq_imm", 2, 0, miss),
+                ("jeq_reg", 2, 7, f"{p}root" if _vt_loose(off, fds) else miss),
                 b.mov_reg(7, 2)]
-    return out + [("ja", miss)]
+    out += [("ja", miss)]
+    if _vt_loose(off, fds):
+        # la raíz de lo que se subió: un dentry suelto (DCACHE_DISCONNECTED) de un sistema de ficheros que tiene un
+        # árbol valioso cuenta como de ese árbol (no se sabe dónde está)
+        out += [f"{p}root", b.ldx_w(2, 7, off["d_flags"]), b.and_imm(2, off["dcache_disconnected"]),
+                ("jeq_imm", 2, 0, miss),
+                b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, miss), b.ldx_dw(2, 1, off["i_sb"]),
+                ("jeq_imm", 2, 0, miss), b.ldx_w(2, 2, off["s_dev"]), b.stx_w(10, 2, -16),
+                b.ld_map_fd(1, fds["vsb"]), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
+                ("jne_imm", 0, 0, hit), ("ja", miss)]
+    return out
+
+
+def _vt_loose(off: dict, fds: dict) -> bool:
+    return off.get("d_flags") is not None and off.get("dcache_disconnected") and fds.get("vsb") is not None
+
+
+def _vt_fresh(off: dict, fds: dict, yes: str, no: str, p: str) -> list:
+    """r7 = un dentry: a `yes` si su inodo, o el de alguno de los directorios de encima, está en vcreated desde hace
+    menos de VT_RECENT_S (lo que pasó del cupo dentro de algo recién creado tampoco cuenta: un desempaquetado grande);
+    si no, a `no`. r7 sigue igual; usa r9 y [r10-48..-33]."""
+    out = [b.mov_reg(9, 7)]
+    for i in range(VT_DEPTH + 1):
+        out += [b.ldx_dw(1, 9, off["d_inode"]), ("jeq_imm", 1, 0, f"{p}n{i}"),
+                *_vt_recent(off, fds, yes, f"{p}n{i}"),
+                f"{p}n{i}", b.ldx_dw(2, 9, off["d_parent"]), ("jeq_imm", 2, 0, no), ("jeq_reg", 2, 9, no),
+                b.mov_reg(9, 2)]
+    return out + [("ja", no)]
 
 
 def _vt_created_key(off: dict, miss: str) -> list:
@@ -939,12 +974,8 @@ def _vt_candidate(off: dict, fds: dict, kind: str, arg: int, p: str, miss: str) 
     out += [b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, miss),
             b.ldx_dw(2, 1, off["i_size"]), ("jeq_imm", 2, 0, miss)]
     if off.get("i_generation") is not None and fds.get("vcreated") is not None:
-        out += [*_vt_created_key(off, f"{p}old"),
-                b.ld_map_fd(1, fds["vcreated"]), b.mov_reg(2, 10), b.add_imm(2, -48), b.call(b.HELPER_MAP_LOOKUP),
-                ("jeq_imm", 0, 0, f"{p}old"), b.ldx_dw(8, 0, 0),                     # r8 = cuándo se creó (ns)
-                b.call(b.HELPER_KTIME), b.insn(0x1F, 0, 8), b.insn(0x37, 0, 0, 0, 1_000_000_000),
-                ("jgt_imm", 0, VT_RECENT_S, f"{p}old"), ("ja", miss),
-                f"{p}old"]
+        out += [*_vt_fresh(off, fds, miss, f"{p}old", f"{p}f"),
+                f"{p}old", b.ldx_dw(1, 7, off["d_inode"]), *_vt_created_key(off, miss)]
         if kind in ("path", "file") and fds.get("vwritten") is not None:
             out += [*_vt_counted(fds, miss, f"{p}nc"), f"{p}nc"]   # truncar lo ya contado al escribirlo: no otra vez
     return out + _vt_walk(off, fds, p, "hit", miss)
@@ -960,7 +991,7 @@ def _vt_counted(fds: dict, yes: str, no: str) -> list:
             b.call(b.HELPER_KTIME), b.insn(0x1F, 0, 8), ("jgt_reg", 9, 0, yes), ("ja", no)]
 
 
-def _vt_record_created(off: dict, fds: dict) -> list:
+def _vt_record_created(off: dict, fds: dict, dirs: bool = False) -> list:
     """r7 = el dentry de un fichero que este open acaba de crear (FMODE_CREATED), r1 su inodo: si está dentro de un
     árbol valioso, se apunta en vcreated con la hora de creación (CLOCK_MONOTONIC). Escribirlo, reabrirlo o cambiarle
     las fechas no cambia la entrada. Acaba en «allow»."""
@@ -968,7 +999,10 @@ def _vt_record_created(off: dict, fds: dict) -> list:
            *_vt_walk(off, fds, "c", "rec", "allow"),
            "rec"]
     if fds.get("vcquota") is not None:   # cada cuenta apunta como mucho VT_CREATE_QUOTA por árbol en VT_RECENT_S
-        out += [b.ldx_w(8, 0, 0), b.call(b.HELPER_UID_GID), _lsh(0, 32), b.insn(0x4F, 0, 8), b.stx_dw(10, 0, VT_QK),
+        # (los directorios, con su propio cupo: un desempaquetado que llega tras otro sigue teniendo los suyos, y lo
+        # de dentro de ellos es reciente por su directorio)
+        out += [b.ldx_w(8, 0, 0), *([b.insn(0x44, 8, 0, 0, -0x80000000)] if dirs else []),   # (or de 32 bits)
+                b.call(b.HELPER_UID_GID), _lsh(0, 32), b.insn(0x4F, 0, 8), b.stx_dw(10, 0, VT_QK),
                 b.call(b.HELPER_KTIME), b.mov_reg(9, 0),
                 b.ld_map_fd(1, fds["vcquota"]), b.mov_reg(2, 10), b.add_imm(2, VT_QK), b.call(b.HELPER_MAP_LOOKUP),
                 ("jeq_imm", 0, 0, "qnew"), b.mov_reg(7, 0),
@@ -1006,8 +1040,8 @@ def _vt_write_candidate(off: dict, fds: dict) -> list:
         b.call(b.HELPER_KTIME), b.insn(0x1F, 0, 8), ("jgt_reg", 9, 0, "allow"),     # fuera, en esta ventana
         "wseen",
         *_vt_counted(fds, "allow", "wnew"),                                          # contado en esta ventana
-        "wnew", b.ldx_dw(1, 7, off["d_inode"]),
-        *_vt_recent(off, fds, "allow", "wold"),
+        "wnew",
+        *_vt_fresh(off, fds, "allow", "wold", "wf"),
         "wold",
         *_vt_walk(off, fds, "w", "hit", "wout"),
         "wout",
@@ -1080,8 +1114,8 @@ def _vt_dir_out(off: dict, fds: dict, src: int = 1, dst: int = 3, outside: str =
         "sdir", b.ldx_dw(7, 7, off["d_parent"]), ("jeq_imm", 7, 0, outside),
         *_vt_walk(off, fds, "sd", "sdhit", outside),
         "sdhit", b.ldx_w(8, 0, 0), b.stx_w(10, 8, VT_SRC_TREE),
-        b.ldx_dw(1, 6, 8 * src), b.ldx_dw(1, 1, off["d_inode"]), ("jeq_imm", 1, 0, recent),
-        *_vt_recent(off, fds, recent, "dirold"),
+        b.ldx_dw(7, 6, 8 * src),
+        *_vt_fresh(off, fds, recent, "dirold", "kf"),
         "dirold",
         b.ldx_dw(7, 6, 8 * dst), ("jeq_imm", 7, 0, "dirout"), b.ldx_dw(7, 7, off["d_parent"]),
         ("jeq_imm", 7, 0, "dirout"),
@@ -1108,7 +1142,7 @@ def _vt_mkdir_program(off: dict, fds: dict) -> bytes:
     else:
         out += [("jne_imm", 7, 0, "allow"), b.ldx_dw(7, 6, di)]
     out += [("jeq_imm", 7, 0, "allow"), b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, "allow"),
-            *_vt_record_created(off, fds),
+            *_vt_record_created(off, fds, dirs=True),
             "allow", b.mov_imm(0, 0), b.exit_()]
     return b.assemble(out)
 
@@ -1122,7 +1156,9 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
         árbol que sale de él (o va a otro árbol) se niega; dentro del mismo árbol cuenta uno.
       · `open` (file_open): lo que el open crea se apunta en vcreated; abrir para escribir un fichero que no se creó
         hace poco cuenta, una vez por fichero y ventana. `mmap` (mmap_file) con escritura compartida, igual."""
-    write = kind in ("perm", "mmap")
+    write = kind in ("perm", "mmap", "mprotect", "mkwrite")
+    if kind in ("mprotect", "mkwrite") and any(off.get(k) is None for k in ("vma_flags", "vma_file", "vmf_vma")):
+        raise b.BpfError(0, tr("this kernel's BTF lacks what the program needs"))
     if (write or kind in ("open", "rename", "mkdir", "link")) and off.get("i_generation") is None:
         raise b.BpfError(0, tr("this kernel's BTF lacks what the program needs"))
     if kind == "mkdir":
@@ -1149,6 +1185,16 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
         out += [b.ldx_dw(7, 6, 0), ("jeq_imm", 7, 0, "allow"), b.ldx_dw(1, 7, off["d_inode"]),
                 ("jeq_imm", 1, 0, "allow"), ("ja", "sdir"),
                 *_vt_dir_out(off, fds, src=0, dst=2, outside="allow", recent="allow")]
+    elif kind in ("mprotect", "mkwrite"):
+        # mprotect(PROT_WRITE) de una proyección compartida de un fichero (file_mprotect), o la primera escritura en
+        # una página limpia de una (fentry de do_page_mkwrite): como escribir
+        if kind == "mprotect":
+            out += [b.ldx_dw(2, 6, 16), b.and_imm(2, PROT_WRITE), ("jeq_imm", 2, 0, "allow"), b.ldx_dw(3, 6, 0)]
+        else:
+            out += [b.ldx_dw(3, 6, 0), ("jeq_imm", 3, 0, "allow"), b.ldx_dw(3, 3, off["vmf_vma"])]
+        out += [("jeq_imm", 3, 0, "allow"), b.ldx_dw(2, 3, off["vma_flags"]), b.and_imm(2, VM_SHARED),
+                ("jeq_imm", 2, 0, "allow"), b.ldx_dw(1, 3, off["vma_file"]), ("jeq_imm", 1, 0, "allow"),
+                *_vt_write_candidate(off, fds)]
     elif kind == "mmap":
         out += [b.ldx_dw(2, 6, 8 * MMAP_PROT), b.and_imm(2, PROT_WRITE), ("jeq_imm", 2, 0, "allow"),
                 b.ldx_dw(2, 6, 8 * MMAP_FLAGS), b.and_imm(2, MAP_SHARED), ("jeq_imm", 2, 0, "allow"),
@@ -1204,7 +1250,7 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
             "bfirst", b.st_dw(10, -64, 1),
             b.ld_map_fd(1, fds["vbraked"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.mov_reg(3, 10), b.add_imm(3, -64),
             b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
-            "deny", b.mov_imm(0, -b.EPERM), b.exit_()]
+            "deny", b.mov_imm(0, 0 if kind == "mkwrite" else -b.EPERM), b.exit_()]
     if write or truncating:   # contado en esta ventana: la próxima escritura o truncado de ese fichero no cuenta
         out += ["wrote", b.call(b.HELPER_KTIME), b.stx_dw(10, 0, -56),
                 b.ld_map_fd(1, fds["vwritten"]), b.mov_reg(2, 10), b.add_imm(2, VT_WK), b.mov_reg(3, 10),
@@ -1273,9 +1319,10 @@ class ValuableBrake:
             self.vwin = self._map(8, 8, VT_WINDOWS_MAX, b"arx_vt_win")
             self.vout = self._map(24, 8, VT_OUT_MAX, b"arx_vt_out", 9)              # LRU, aparte de lo contado
             self.vcquota = self._map(8, 16, 4096, b"arx_vt_cquota", 9)
+            self.vsb = self._map(4, 4, VT_TREES_MAX, b"arx_vt_sb")
             fds = {"vtrees": self.vtrees, "vstate": self.vstate, "vcount": self.vcount, "vbraked": self.vbraked,
                    "vcreated": self.vcreated, "vwritten": self.vwritten, "vdir": self.vdir, "vwin": self.vwin,
-                   "vout": self.vout, "vcquota": self.vcquota, "arxcg": arxcg_fd,
+                   "vout": self.vout, "vcquota": self.vcquota, "vsb": self.vsb, "arxcg": arxcg_fd,
                    **({"exempt": exempt_fd} if exempt_fd is not None else {})}
             for name, (func, kind, arg) in VALUABLE_HOOKS.items():
                 tid = (off.get("func_ids") or {}).get(func)
@@ -1292,6 +1339,7 @@ class ValuableBrake:
             if not self.loaded.get("vt_unlink"):
                 raise b.BpfError(0, self.why.get("vt_unlink", "?"))
             self._load_mkdir(off, fds)
+            self._load_mkwrite(off, fds)
         except BaseException:
             self.close()
             raise
@@ -1299,20 +1347,32 @@ class ValuableBrake:
         self.windows: dict[bytes, int] = {}
         self.dir_seen: dict[bytes, tuple[int, int]] = {}
 
-    def _load_mkdir(self, off: dict, fds: dict) -> None:
-        """Los directorios nuevos, en un fexit de vfs_mkdir (no hay gancho LSM con el inodo creado)."""
-        tid = (off.get("func_ids") or {}).get("vfs_mkdir")
-        if tid is None:
-            self.why["vt_mkdir"] = tr("this kernel has no {h} hook", h="vfs_mkdir")
-            return
+    def _load_tracing(self, name: str, func: str, kind: str, attach_type: int, off: dict, fds: dict,
+                      without: str) -> None:
+        tid = (off.get("func_ids") or {}).get(func)
         try:
-            fd, _log = b.prog_load(valuable_program(off, fds, "mkdir", 0), tid, b"arx_vt_mkdir", 0,
-                                   b.BPF_PROG_TYPE_TRACING, b.BPF_TRACE_FEXIT)
+            if tid is None:
+                raise b.BpfError(0, tr("this kernel has no {h} hook", h=func))
+            fd, _log = b.prog_load(valuable_program(off, fds, kind, 0), tid, f"arx_{name}"[:15].encode(), 0,
+                                   b.BPF_PROG_TYPE_TRACING, attach_type)
             self.fds.append(fd)
             self.fds.append(b.attach(fd))
-            self.loaded["vt_mkdir"] = True
+            self.loaded[name] = True
         except b.BpfError as e:
-            self.why["vt_mkdir"] = str(e)[:200]
+            self.why[name] = f"{without} ({str(e)[:160]})"
+
+    def _load_mkdir(self, off: dict, fds: dict) -> None:
+        """Los directorios nuevos, en un fexit de vfs_mkdir (no hay gancho LSM con el inodo creado)."""
+        self._load_tracing("vt_mkdir", "vfs_mkdir", "mkdir", b.BPF_TRACE_FEXIT, off, fds,
+                           tr("without fexit on vfs_mkdir: new folders are not recorded as new and every folder "
+                              "counts as older"))
+
+    def _load_mkwrite(self, off: dict, fds: dict) -> None:
+        """La primera escritura en una página limpia de una proyección compartida (fentry de do_page_mkwrite): cuenta
+        como escribir, también en una proyección hecha antes. Un fentry no niega: pasado el presupuesto, se apunta."""
+        self._load_tracing("vt_mkwrite", "do_page_mkwrite", "mkwrite", b.BPF_TRACE_FENTRY, off, fds,
+                           tr("without fentry on do_page_mkwrite: writing through a shared mapping made earlier "
+                              "counts only when it is made"))
 
     def set_windows(self, windows) -> None:
         """Las ventanas de Arx abiertas con una cuenta: [(loginuid, sesión de auditoría, hasta, en tiempo real)]."""
@@ -1368,6 +1428,14 @@ class ValuableBrake:
             b.map_update(self.vtrees, k, struct.pack("<I", i))
         b.map_update(self.vstate, struct.pack("<I", 1), struct.pack("<Q", int(budget)))
         b.map_update(self.vstate, struct.pack("<I", 2), struct.pack("<Q", int(window_s) * 1_000_000_000))
+        sbs = {}
+        for k, (_t, i) in want.items():   # el sistema de ficheros de cada árbol (para lo suelto: N2), el primero
+            sbs.setdefault(struct.unpack("<QQ", k)[1] & 0xFFFFFFFF, i)
+        for k in list(b.map_items(self.vsb, 4, 4, limit=VT_TREES_MAX)):
+            if struct.unpack("<I", k)[0] not in sbs:
+                b.map_delete(self.vsb, k)
+        for dev, i in sbs.items():
+            b.map_update(self.vsb, struct.pack("<I", dev), struct.pack("<I", i))
         b.map_update(self.vstate, struct.pack("<I", 0), struct.pack("<Q", len(want)))
         self.trees = {t: i for t, i in want.values()}
         self.budget, self.window_s = int(budget), int(window_s)

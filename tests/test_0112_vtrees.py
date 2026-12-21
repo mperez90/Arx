@@ -31,11 +31,12 @@ from arx.modules import bpflsm, kshield  # noqa: E402
 
 OFF = {"d_inode": 48, "d_parent": 24, "i_ino": 64, "i_sb": 40, "s_dev": 16, "i_size": 80, "i_generation": 88,
        "i_mode": 0, "f_mode": 20, "f_path": 16, "path_dentry": 8, "loginuid": 200, "task_sessionid": 204,
-       "mkdir_dentry": 2, "mkdir_nargs": 4, "mkdir_ret_ptr": False}
+       "mkdir_dentry": 2, "mkdir_nargs": 4, "mkdir_ret_ptr": False, "vma_flags": 32, "vma_file": 136, "vmf_vma": 0,
+       "d_flags": 4, "dcache_disconnected": 0x20}
 FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11,
-       "vwin": 12, "vout": 13, "vcquota": 14}
-KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 8, 12: 8, 13: 24, 14: 8}
-VALUE = {3: 4, 4: 8, 5: 16, 6: 8, 7: 8, 9: 8, 10: 8, 11: 16, 12: 8, 13: 8, 14: 16}
+       "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15}
+KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 8, 12: 8, 13: 24, 14: 8, 15: 4}
+VALUE = {3: 4, 4: 8, 5: 16, 6: 8, 7: 8, 9: 8, 10: 8, 11: 16, 12: 8, 13: 8, 14: 16, 15: 4}
 TASK, LOGINUID, SES = 0x50000, 1000, 4242
 S_IFREG, S_IFDIR, S_IFLNK, S_IFBLK = 0o100000, 0o040000, 0o120000, 0o060000
 M64 = (1 << 64) - 1
@@ -107,6 +108,8 @@ class VM:
                 r[dst] = r[dst] // imm
             elif op == 0x4F:
                 r[dst] = r[dst] | r[src]
+            elif op == 0x44:                                  # or de 32 bits: lo de arriba, a cero
+                r[dst] = (r[dst] | (imm & 0xFFFFFFFF)) & 0xFFFFFFFF
             elif op == 0x57:
                 r[dst] = r[dst] & simm
             elif op == 0x67:
@@ -176,11 +179,13 @@ class Fs:
         self.outside = self.dir(self.root)
         ino = self.vm.get(self.vm.get(self.tree + OFF["d_inode"], 8) + OFF["i_ino"], 8)
         self.vm.update(3, struct.pack("<QQ", ino, DEV), struct.pack("<I", 1))      # el árbol 1
+        self.vm.update(15, struct.pack("<I", DEV), struct.pack("<I", 1))          # su sistema de ficheros
         for i, v in ((0, 1), (1, budget), (2, 60 * SEC)):
             self.vm.update(4, struct.pack("<I", i), struct.pack("<Q", v))
         self.code = {name: kshield.valuable_program(OFF, FDS, kind, arg)
                      for name, (_f, kind, arg) in kshield.VALUABLE_HOOKS.items()}
         self.code["vt_mkdir"] = kshield.valuable_program(OFF, FDS, "mkdir", 0)
+        self.code["vt_mkwrite"] = kshield.valuable_program(OFF, FDS, "mkwrite", 0)
         self.vm.put(TASK + OFF["loginuid"], 4, LOGINUID)
         self.vm.put(TASK + OFF["task_sessionid"], 4, SES)
 
@@ -239,6 +244,20 @@ class Fs:
         """file_permission(file, mask): un write, un pwrite, io_uring, splice, copy_file_range, fallocate (MAY_WRITE)
         o un read (MAY_READ)."""
         return self.call("vt_perm", self.file(d, 0x3), mask)
+
+    def vma(self, d, shared=True):
+        v = self.vm.alloc(256)
+        self.vm.put(v + OFF["vma_flags"], 8, kshield.VM_SHARED if shared else 0)
+        self.vm.put(v + OFF["vma_file"], 8, self.file(d, 0x3))
+        return v
+
+    def mprotect(self, d, prot, shared=True):
+        return self.call("vt_mprotect", self.vma(d, shared), 0, prot)
+
+    def mkwrite(self, d, shared=True):
+        vmf = self.vm.alloc(64)
+        self.vm.put(vmf + OFF["vmf_vma"], 8, self.vma(d, shared))
+        return self.call("vt_mkwrite", vmf, 0)
 
     def truncate(self, d):
         return self.call("vt_ftruncate", self.file(d, 0x3))
@@ -529,6 +548,47 @@ class Writing(unittest.TestCase):
         self.assertEqual(fs.write(files[2]), -bpflsm.EPERM)   # lo negado no queda como contado
 
 
+class Mappings(unittest.TestCase):
+    def test_mprotect_to_write_a_shared_mapping_counts_once(self):
+        fs = Fs()
+        old = fs.dentry(fs.tree)
+        self.assertEqual(fs.mprotect(old, prot=0x1), 0)       # a lectura: no
+        self.assertEqual(fs.spent(), 0)
+        self.assertEqual(fs.mprotect(old, prot=0x3), 0)
+        self.assertEqual(fs.mprotect(old, prot=0x3), 0)
+        self.assertEqual(fs.spent(), 1)
+        fs.mprotect(fs.dentry(fs.tree), prot=0x3, shared=False)    # privada
+        fs.mprotect(fs.create(fs.tree), prot=0x3)                  # nuevo
+        fs.mprotect(fs.dentry(fs.outside), prot=0x3)               # de fuera
+        self.assertEqual(fs.spent(), 1)
+
+    def test_the_first_write_to_a_clean_page_counts_once_per_window_and_never_refuses(self):
+        fs = Fs(budget=2)
+        files = [fs.dentry(fs.tree) for _ in range(3)]
+        self.assertEqual([fs.mkwrite(f) for f in files], [0, 0, 0])   # un fentry no niega…
+        self.assertEqual(fs.spent(), 3)
+        self.assertTrue(fs.vm.maps[6])                                # …pasado el presupuesto, se apunta
+        fs.mkwrite(files[0])
+        self.assertEqual(fs.spent(), 3)                               # una vez por ventana
+        fs.mkwrite(fs.dentry(fs.tree), shared=False)
+        fs.mkwrite(fs.create(fs.tree))
+        self.assertEqual(fs.spent(), 3)
+
+
+class Loose(unittest.TestCase):
+    def test_a_disconnected_dentry_on_a_tree_filesystem_counts_as_inside(self):
+        fs = Fs()
+        loose = fs.dentry(None)                               # d_parent a sí mismo
+        fs.vm.put(loose + OFF["d_flags"], 4, 0x20)
+        fs.write(loose)
+        self.assertEqual(fs.spent(), 1)
+
+    def test_a_root_that_is_not_disconnected_is_outside(self):
+        fs = Fs()
+        fs.write(fs.dentry(None))
+        self.assertEqual(fs.spent(), 0)
+
+
 class Links(unittest.TestCase):
     def test_a_file_is_not_linked_out_of_its_tree(self):
         fs = Fs()
@@ -563,6 +623,55 @@ class Links(unittest.TestCase):
 
 
 class Creating(unittest.TestCase):
+    def test_past_the_quota_what_is_inside_a_new_folder_does_not_count(self):
+        quota = kshield.VT_CREATE_QUOTA
+        kshield.VT_CREATE_QUOTA = 3
+        try:
+            fs = Fs()
+        finally:
+            kshield.VT_CREATE_QUOTA = quota
+        new = fs.mkdir(fs.tree)                               # el desempaquetado crea su directorio…
+        made = [fs.create(new) for _ in range(6)]             # …y más ficheros que el cupo
+        self.assertEqual(len(fs.vm.maps[9]), 1 + 3)           # el directorio (su cupo) y 3 ficheros
+        self.assertEqual([fs.unlink(f) for f in made], [0] * 6)
+        self.assertEqual(fs.spent(), 0)
+        self.assertEqual(fs.rename(made[0], fs.free(fs.outside)), 0)
+        self.assertEqual(fs.spent(), 0)
+
+    def test_past_the_quota_folders_below_a_new_one_are_new_too(self):
+        quota = kshield.VT_CREATE_QUOTA
+        kshield.VT_CREATE_QUOTA = 2
+        try:
+            fs = Fs()
+        finally:
+            kshield.VT_CREATE_QUOTA = quota
+        top = fs.mkdir(fs.tree)
+        deep = fs.mkdir(fs.mkdir(fs.mkdir(top)))              # lo de debajo ya no cabe en el cupo
+        made = [fs.create(deep) for _ in range(3)]
+        self.assertEqual(len(fs.vm.maps[9]), 2 + 2)           # 2 de los 4 directorios y 2 de los 3 ficheros
+        self.assertEqual([fs.unlink(f) for f in made] + [fs.write(fs.create(deep))], [0] * 4)
+        self.assertEqual(fs.spent(), 0)
+        self.assertEqual(fs.rename(deep, fs.free(fs.outside)), 0)
+        old = fs.dentry(fs.dir(fs.tree))                      # lo de antes, en un directorio de antes: cuenta
+        fs.unlink(old)
+        self.assertEqual(fs.spent(), 1)
+
+    def test_folders_have_their_own_quota(self):
+        quota = kshield.VT_CREATE_QUOTA
+        kshield.VT_CREATE_QUOTA = 2
+        try:
+            fs = Fs()
+        finally:
+            kshield.VT_CREATE_QUOTA = quota
+        for _ in range(3):
+            fs.create(fs.tree)                                # el cupo de ficheros, gastado
+        second = fs.mkdir(fs.tree)                            # otro desempaquetado: su directorio se apunta igual
+        made = fs.create(second)
+        self.assertEqual(fs.unlink(made), 0)
+        self.assertEqual(fs.spent(), 0)
+        keys = {struct.unpack("<Q", k)[0] & 0xFFFFFFFF for k in fs.vm.maps[14]}
+        self.assertEqual(keys, {1, 0x80000001})
+
     def test_each_account_records_at_most_its_quota_per_tree(self):
         quota = kshield.VT_CREATE_QUOTA
         kshield.VT_CREATE_QUOTA = 3
@@ -625,6 +734,37 @@ class TheGateAndItsWindows(unittest.TestCase):
         finally:
             bpflsm.map_update, bpflsm.map_delete = orig
         self.assertEqual(calls, [("set", (1000, 7)), ("del", (1000, 7))])
+
+
+class WhatDidNotLoad(unittest.TestCase):
+    def test_a_missing_tracing_program_says_what_it_leaves(self):
+        vb = kshield.ValuableBrake.__new__(kshield.ValuableBrake)
+        vb.fds, vb.loaded, vb.why = [], {}, {}
+        vb._load_mkdir({"func_ids": {}}, FDS)
+        vb._load_mkwrite({"func_ids": {}}, FDS)
+        self.assertIn("vfs_mkdir", vb.why["vt_mkdir"])
+        self.assertIn("do_page_mkwrite", vb.why["vt_mkwrite"])
+        self.assertEqual(vb.loaded, {})
+
+
+class TheTreesFilesystems(unittest.TestCase):
+    def test_each_tree_filesystem_goes_to_vsb(self):
+        import tempfile
+        vb = kshield.ValuableBrake.__new__(kshield.ValuableBrake)
+        vb.vtrees, vb.vstate, vb.vsb = 3, 4, 15
+        vb._sb_dev = lambda path: 9
+        calls = []
+        orig = (bpflsm.map_update, bpflsm.map_delete, bpflsm.map_items)
+        bpflsm.map_update = lambda fd, k, v: calls.append((fd, k, v))
+        bpflsm.map_delete = lambda fd, k: calls.append(("del", fd, k))
+        bpflsm.map_items = lambda fd, ks, vs, limit=0: {}
+        try:
+            with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as c:
+                vb.set([a, c], 10, 60)
+        finally:
+            bpflsm.map_update, bpflsm.map_delete, bpflsm.map_items = orig
+        self.assertEqual([(k, v) for fd, k, v in calls if fd == 15],
+                         [(struct.pack("<I", 9), struct.pack("<I", 1))])     # el primero de ese sistema de ficheros
 
 
 class BrakeRenameFilter(unittest.TestCase):

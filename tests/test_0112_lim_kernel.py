@@ -954,8 +954,8 @@ class ValuableTrees(unittest.TestCase):
         self.assertEqual(kshield.valuable_settings({})["trees"], [])
 
     def test_the_programs_assemble(self):
-        off = {**OFF, "func_ids": {}, "i_generation": 72}
-        fds = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11, "vwin": 12, "vout": 13, "vcquota": 14}
+        off = {**OFF, "func_ids": {}, "i_generation": 72, "vma_flags": 32, "vma_file": 136, "vmf_vma": 0}
+        fds = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11, "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15}
         for _name, (_f, kind, arg) in kshield.VALUABLE_HOOKS.items():
             self.assertGreater(len(kshield.valuable_program(off, fds, kind, arg)), 8 * kshield.VT_DEPTH * 10)
 
