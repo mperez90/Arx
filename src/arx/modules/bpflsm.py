@@ -1953,13 +1953,21 @@ def prog_map_ids(pfd: int, limit: int = 16) -> list[int]:
     return [int(x) for x in list(ids)[:n]]
 
 
-def link_hook_ok(linfo: bytes, pinfo: bytes, btf_id: int) -> bool:
-    """¿Ese enlace de LSM y su programa están en el gancho `btf_id`? (bpf_link_info.tracing: attach_type, target_btf_id;
-    bpf_prog_info.attach_btf_id. Un núcleo que no los da deja 0: entonces no cuentan.)"""
+def prog_attach_btf_id(pinfo: bytes) -> int:
+    """bpf_prog_info.attach_btf_id (0 si este núcleo no lo da)."""
+    return struct.unpack_from("<I", pinfo, 224)[0] if len(pinfo) >= 228 else 0
+
+
+def link_hook_ok(linfo: bytes, pinfo: bytes, btf_id: int, ref_prog_btf: int | None = None) -> bool:
+    """¿Ese enlace de LSM y su programa están en el gancho `btf_id`? El enlace, de tipo BPF_LSM_MAC y con
+    target_btf_id igual al gancho (bpf_link_info.tracing); el programa, con attach_btf_id igual al gancho
+    (bpf_prog_info). `ref_prog_btf`: el attach_btf_id del programa de Arx de referencia para ese gancho: si es 0, este
+    núcleo no da ese campo y el del fijado también tiene que ser 0. Sin gancho resuelto, no."""
     attach_type, target = struct.unpack_from("<I", linfo, 16)[0], struct.unpack_from("<I", linfo, 24)[0]
-    pbtf = struct.unpack_from("<I", pinfo, 224)[0] if len(pinfo) >= 228 else 0
-    return (not attach_type or attach_type == BPF_LSM_MAC) and (not target or target == btf_id) and \
-        (not pbtf or pbtf == btf_id)
+    if not btf_id or attach_type != BPF_LSM_MAC or target != btf_id:
+        return False
+    pbtf = prog_attach_btf_id(pinfo)
+    return pbtf == (0 if ref_prog_btf == 0 else btf_id)
 
 
 def set_dir_fd(path: str) -> int | None:
@@ -2103,9 +2111,10 @@ class SecretGuard:
         return True
 
     def expected_tags(self, off: dict) -> dict:
-        """{enlace: {tag: («ok» u «old», ids de sus mapas en orden)}}: los programas de Arx de esta versión para cada
-        gancho (y los de versiones anteriores, SEC_OLD_BUILDS), cargados con los mapas de este conjunto para leer su tag
-        y qué mapas usan, en el orden en que los nombran (el del núcleo: la primera aparición). No se enganchan."""
+        """{enlace: {tag: («ok» u «old», ids de sus mapas en orden, attach_btf_id)}}: los programas de Arx de esta
+        versión para cada gancho (y los de versiones anteriores, SEC_OLD_BUILDS), cargados con los mapas de este conjunto
+        para leer su tag, qué mapas usan, en el orden en que los nombran (el del núcleo: la primera aparición), y el
+        gancho que dice el núcleo (0 si no lo da). No se enganchan."""
         out: dict[str, dict[bytes, str]] = {}
         for hook, link, build, kname in SEC_PROGRAMS:
             if off.get(hook) is None:
@@ -2116,8 +2125,9 @@ class SecretGuard:
                 except BpfError:
                     continue
                 try:
-                    out.setdefault(link, {})[prog_tag(obj_info(pfd, PROG_INFO_SIZE))] = \
-                        (kind, tuple(prog_map_ids(pfd)))
+                    pinfo = obj_info(pfd, PROG_INFO_SIZE)
+                    out.setdefault(link, {})[prog_tag(pinfo)] = \
+                        (kind, tuple(prog_map_ids(pfd)), prog_attach_btf_id(pinfo))
                 except OSError:
                     pass
                 finally:
@@ -2152,7 +2162,8 @@ class SecretGuard:
             try:
                 pfd, linfo, pinfo = link_program(lfd)
                 want = tags.get(link, {}).get(prog_tag(pinfo))
-                if link_hook_ok(linfo, pinfo, off.get(hook) or 0):
+                ref = (want or next(iter(tags.get(link, {}).values()), None) or (None, None, None))[2]
+                if link_hook_ok(linfo, pinfo, off.get(hook) or 0, ref):
                     maps = tuple(prog_map_ids(pfd))
                     if want is not None and maps == want[1]:
                         kind = want[0]

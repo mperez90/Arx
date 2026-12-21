@@ -226,12 +226,13 @@ def _pinfo(tag, btf_id, name=b"", ptype=bpflsm.BPF_PROG_TYPE_LSM):
 class TheAdoptingGateHoldsTheLinks(unittest.TestCase):
     """El programa de cada enlace fijado se reconoce por su tag (lo calcula el núcleo) y su gancho, no por su nombre."""
 
-    def guard(self, pins, off=HOOK_IDS, maps=None):
+    def guard(self, pins, off=HOOK_IDS, maps=None, ref_btf=None):
         """`pins`: {enlace: (tag, gancho del enlace, gancho del programa) | None (no es un enlace de LSM) | «missing»}.
         Lo que no está, el programa de esta versión en su gancho. `maps`: {enlace: ids de los mapas que usa lo fijado}
         (si no, los del conjunto)."""
         g = bpflsm.SecretGuard(SET, {"who": 3, "files": 4}, {}, False)
         fds, by_fd = _Fds(), {}
+        ref_btf = ref_btf or {}
 
         def obj_get(path, flags=0):
             n = os.path.basename(path)
@@ -249,7 +250,9 @@ class TheAdoptingGateHoldsTheLinks(unittest.TestCase):
                 raise bpflsm.BpfError(0, "not a link")
             tag, lbtf, pbtf = got
             return 500 + lfd, _linfo(lbtf), _pinfo(tag, pbtf, name=b"arx_sec_" + hook.encode())
-        tags = {p[1]: {CUR: ("ok", SET_MAPS), **({OLD: ("old", SET_MAPS)} if p[1] in bpflsm.SEC_OLD_BUILDS else {})}
+        tags = {p[1]: {CUR: ("ok", SET_MAPS, ref_btf.get(p[0], HOOK_IDS[p[0]])),
+                       **({OLD: ("old", SET_MAPS, ref_btf.get(p[0], HOOK_IDS[p[0]]))}
+                          if p[1] in bpflsm.SEC_OLD_BUILDS else {})}
                 for p in bpflsm.SEC_PROGRAMS}
         with mock.patch.object(bpflsm, "obj_get", obj_get), mock.patch.object(bpflsm, "link_program", link_program), \
                 mock.patch.object(bpflsm.SecretGuard, "expected_tags", lambda self, off: tags), \
@@ -301,8 +304,20 @@ class TheAdoptingGateHoldsTheLinks(unittest.TestCase):
         for pin in ((CUR, other, h), (CUR, h, other)):
             _g, unheld, _fds, _ = self.guard({"l_open": pin})
             self.assertEqual(unheld, {"l_open": "foreign"}, pin)
-        _g, unheld, _fds, _ = self.guard({"l_open": (CUR, 0, 0)})
-        self.assertEqual(unheld, {}, "un núcleo que no da el gancho: cuenta el tag")
+        for pin in ((CUR, 0, 0), (CUR, 0, h), (CUR, h, 0)):
+            _g, unheld, _fds, _ = self.guard({"l_open": pin})
+            self.assertEqual(unheld, {"l_open": "foreign"}, f"con el gancho resuelto, sin ceros: {pin}")
+        _g, unheld, _fds, _ = self.guard({"l_open": (CUR, h, 0)}, ref_btf={"open": 0})
+        self.assertEqual(unheld, {}, "un núcleo que no da attach_btf_id del programa: ese campo, a cero")
+        _g, unheld, _fds, _ = self.guard({"l_open": (CUR, h, h)}, ref_btf={"open": 0})
+        self.assertEqual(unheld, {"l_open": "foreign"})
+
+    def test_the_link_attach_type_counts(self):
+        h = HOOK_IDS["open"]
+        self.assertTrue(bpflsm.link_hook_ok(_linfo(h), _pinfo(CUR, h), h, h))
+        self.assertFalse(bpflsm.link_hook_ok(_linfo(h, attach_type=0), _pinfo(CUR, h), h, h))
+        self.assertFalse(bpflsm.link_hook_ok(_linfo(h, attach_type=24), _pinfo(CUR, h), h, h))
+        self.assertFalse(bpflsm.link_hook_ok(_linfo(h), _pinfo(CUR, h), 0, h), "sin gancho resuelto")
 
     def test_what_is_not_arxs_is_not_held(self):
         g, unheld, fds, by_fd = self.guard({"l_open": None, "l_umount": "missing"})
@@ -435,14 +450,15 @@ class TheExpectedTagsComeFromTheKernel(unittest.TestCase):
                 mock.patch.object(bpflsm.os, "close", lambda fd: None):
             tags = g.expected_tags(off)
         self.assertEqual(set(tags), {p[1] for p in bpflsm.SEC_PROGRAMS})
-        self.assertEqual(sorted(k for k, _m in tags["l_rename"].values()), ["ok", "old"])
+        self.assertEqual(sorted(v[0] for v in tags["l_rename"].values()), ["ok", "old"])
         for link in tags:
-            self.assertEqual(sorted(k for k, _m in tags[link].values()),
+            self.assertEqual(sorted(v[0] for v in tags[link].values()),
                              ["ok"] + ["old"] * len(bpflsm.SEC_OLD_BUILDS.get(link, ())), link)
         old_fd = [fd for fd, ins in loaded.items() if ins == bpflsm.sec_pin_program(off, g.fds)]
         self.assertTrue(old_fd and bytes([old_fd[-1] % 256]) * 8 in tags["l_rename"])
         self.assertEqual(tags["l_rename"][bytes([old_fd[-1] % 256]) * 8][1], (21, 22, old_fd[-1]),
                          "con los mapas que usa, en su orden")
+        self.assertEqual(tags["l_rename"][bytes([old_fd[-1] % 256]) * 8][2], 0, "y el gancho que da el núcleo")
 
 
 class TheGuardianHoldsTheSets(unittest.TestCase):
