@@ -175,6 +175,14 @@ class TheTPMKnowsAboutAStopWithAPermit(_WithTPM):
                 mark.write_bytes(planted)
                 self.assertEqual(tpmseal.state_missing(selfprotect.GATE_SEAL), "forged")
 
+    def test_a_mark_from_a_later_boot_than_this_one_is_worth_nothing(self):
+        """Una marca con la llave buena pero con un resetCount mayor que el de ahora no la dejó ningún arranque."""
+        self.sealed()
+        kp = tpmseal._kp()
+        tpmseal._mark_raw().write_bytes(tpmseal._mark_value(kp, tpmseal.nv_read(), self.tpm.reset + 1))
+        self.assertIsNone(tpmseal.permit_mark(tpmseal.nv_read()))
+        self.assertEqual(tpmseal.state_missing(selfprotect.GATE_SEAL), "forged")
+
     def test_a_mark_index_with_another_shape_is_worth_nothing(self):
         self.sealed()
         tpmseal.mark_purged(tpmseal.nv_read())
