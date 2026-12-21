@@ -409,6 +409,22 @@ class W5TheStateGoneWhileTheGateWasStopped(_FreshKeys):
         self.assertEqual([e for e in self.k.events if e["action"] == "self_state_gone"], [])
         self.assertFalse(self.k.auth.get("prudent"))
 
+    def test_with_the_state_its_key_and_the_log_deleted_the_chained_log_says_it(self):
+        """Sin TPM no queda nada local que diga que hubo estado: el arranque es una primera vez. Pero el registro
+        encadenado guarda su propio estado: la siguiente línea dice que lo borraron (crítico, y lo ve el testigo)."""
+        self.sealed_once()
+        gate.findings([e for e in self.k.events if e["action"] == "self_state_sealed"])   # el primer sellado, anotado
+        self._gone_and_changed(key_too=True)
+        from arx.modules import logchain, response
+        os.unlink(response._incidents_path())
+        self.restart()
+        self.assertEqual(self.k.auth_seal, "empty")
+        info = logchain.record(response._incidents_path(), {"at": "2026-12-21T00:00:00Z", "kind": "x", "sev": "low"})
+        self.assertTrue(info.get("tamper"))
+        tampered = logchain.records(response._incidents_path(), ("log_tamper",))
+        self.assertEqual([t["sev"] for t in tampered], ["crit"])
+        self.assertIn("se borró", tampered[0]["detail"])
+
     def test_without_the_key_the_chained_log_says_it_was_sealed(self):
         self.sealed_once()
         sealed = [e for e in self.k.events if e["action"] == "self_state_sealed"]
@@ -561,6 +577,51 @@ class Y4WithoutAReferenceTheAccountsKeepTheirCredentials(_FreshKeys):
         self.assertIsNotNone(self.k.accts_unknown)
         f = selfprotect.findings([e for e in self.k.events if e.get("file") == "accounts"])
         self.assertEqual([x["sev"] for x in f], ["crit"])
+
+    def test_without_the_summary_and_without_the_tpm_none_is_taken_either(self):
+        self._gone()
+        os.unlink(config.state_dir() / config.ACCOUNTS_SUMMARY)
+        self.restart()
+        self.assertEqual(self.k.auth_seal, "gone")
+        self.assertEqual(self.k.accts["accounts"], {})
+        self.assertEqual(self.k.accts_unknown, {"missing": True, "summary": False})
+        f = selfprotect.findings([e for e in self.k.events if e.get("file") == "accounts"])
+        self.assertEqual([x["sev"] for x in f], ["crit"])
+        self.assertIn("resumen", f[0]["detail"])
+
+
+class Z2TheProgramIsKnownByItsFileAndItsContent(_Restart):
+    def setUp(self):
+        super().setUp()
+        import arx
+        self.pyz = os.path.join(self.tmp, "arx.pyz")
+        with open(self.pyz, "wb") as f:
+            f.write(b"PK un programa")
+        p = mock.patch.object(arx, "__file__", os.path.join(self.pyz, "arx", "__init__.py"))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def test_a_touch_is_the_same_program(self):
+        mark = {"what": "downgrade", "program": selfprotect._program_id()}
+        os.utime(self.pyz, (time.time() + 60, time.time() + 60))
+        self.assertFalse(selfprotect._reseal_valid(mark))
+
+    def test_the_package_manager_putting_it_back_is_another(self):
+        mark = {"what": "downgrade", "program": selfprotect._program_id()}
+        new = self.pyz + ".dpkg-new"
+        with open(new, "wb") as f:
+            f.write(b"PK un programa")                                           # la misma versión, otra vez
+        os.replace(new, self.pyz)
+        self.assertTrue(selfprotect._reseal_valid(mark))
+
+    def test_other_content_or_version_is_another(self):
+        import arx
+        mark = {"what": "downgrade", "program": selfprotect._program_id()}
+        with mock.patch.object(arx, "__version__", "0.0.1"):
+            self.assertTrue(selfprotect._reseal_valid(mark))
+        with open(self.pyz, "r+b") as f:
+            f.write(b"PK otro")
+        self.assertTrue(selfprotect._reseal_valid(mark))
 
 
 if __name__ == "__main__":

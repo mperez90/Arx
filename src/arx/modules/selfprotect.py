@@ -326,8 +326,11 @@ def _missing_verdict() -> str:
 
 
 def _program_id() -> list | None:
-    """Y3: la identidad del programa de Arx instalado (el .pyz: dispositivo, inodo y ctime), o None si no corre de él."""
+    """Y3/Z2: la identidad del programa de Arx instalado: el fichero (dispositivo e inodo: el gestor de paquetes pone uno
+    nuevo, también al volver a la misma versión) y su contenido (sha256 del .pyz) con la versión. Un `touch` no cambia
+    nada de eso. None si no corre de un .pyz."""
     import arx
+    from arx import relsig
     f = str(getattr(arx, "__file__", "") or "")
     i = f.find(".pyz")
     if i < 0:
@@ -336,12 +339,13 @@ def _program_id() -> list | None:
         st = os.stat(f[:i + 4])
     except OSError:
         return None
-    return [st.st_dev, st.st_ino, st.st_ctime_ns]
+    digest = relsig.file_sha256(f[:i + 4])
+    return [st.st_dev, st.st_ino, digest, arx.__version__] if digest else None
 
 
 def _reseal_valid(mark) -> bool:
-    """Y3: la marca de «tomar el disco al arrancar» vale si desde que se dejó cambió el programa instalado (otra
-    versión, o el paquete quitado y puesto). Si es el mismo, o no se sabe, no hubo otra versión."""
+    """Y3: la marca de «tomar el disco al arrancar» vale si desde que se dejó cambió el programa instalado (Z2: su
+    contenido o su versión). Si es el mismo, o no se sabe, no hubo otra versión."""
     prog = mark.get("program") if isinstance(mark, dict) else None
     now = _program_id()
     return isinstance(prog, list) and now is not None and list(prog) != list(now)
@@ -4748,7 +4752,7 @@ class Keeper:
         """W5: sin estado con que comparar las cuentas (falsificado o desaparecido), lo que Arx dejó la última vez en su
         resumen (accounts-summary.json, en el directorio de estado): una cuenta que no está no se toma, y ninguna sube
         de papel, de permisos ni de estado. Devuelve las que no se tomaron tal cual."""
-        from arx import accounts, tpmseal
+        from arx import accounts
         try:
             summary = (config.read_json(config.state_dir() / config.ACCOUNTS_SUMMARY, {}) or {}).get("accounts")
         except (OSError, SystemExit, ValueError, AttributeError):
@@ -4757,10 +4761,10 @@ class Keeper:
         if not have:
             return []
         if not isinstance(summary, dict):
-            if tpmseal.available():
-                # sin resumen y con TPM, como sin estado: ninguna cuenta del disco se toma (desconocidas, y se dice)
-                self.accts = {"accounts": {}, "secrets": {}, "doc": {}}
-                self.accts_unknown = {"missing": True, "summary": False}
+            # Z1: sin resumen, como sin estado: ninguna cuenta del disco se toma (desconocidas, y se dice). Aquí solo se
+            # llega con el estado falsificado o desaparecido, nunca en una primera vez
+            self.accts = {"accounts": {}, "secrets": {}, "doc": {}}
+            self.accts_unknown = {"missing": True, "summary": False}
             return []
         rank = {r: i for i, r in enumerate(accounts.ROLES)}   # 0: el que más puede
         prints = config._account_summary({"accounts": have})
