@@ -74,6 +74,7 @@ from arx.modules import selfprotect
 r = selfprotect.ask_gate({'op': 'attest', 'file': 'config'}, timeout=10) or {}
 sys.exit(0 if r.get('same') is $1 else 1)"
 }
+gate_state() { gate_q "(r.get('auth') or {}).get('state') == '$1'"; }   # cómo encontró su estado al arrancar
 stopped_alerts() { grep -c "changed while Arx's gate was not running" /var/lib/arx/incidents.jsonl 2>/dev/null || true; }
 waitfor() { local t=$1; shift; for _ in $(seq "$t"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 
@@ -212,6 +213,30 @@ check "sin fichero intermedio" bash -c "! ls /var/lib/arx/announce-pending.json 
 sleep 100
 check "sin aviso de «cambiado con el gate parado»" test "$(stopped_alerts)" = "$BEFORE_Y5"
 
+echo "▸ quitar Arx con permiso (purga) y volver a instalarlo: una primera vez, sin aviso crítico"
+R=$(acct "$CURKEY" authorize-upgrade --remove)
+check "el permiso de quitar, con la cuenta" grep -q "allowed removing Arx" <<<"$R"
+if [ "$KIND" = deb ]; then
+    DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/tmp/arxlab-mig-purge.log 2>&1
+    check "Arx quitado y purgado" bash -c "! dpkg -l arx 2>/dev/null | grep -q '^[ir]'"
+else
+    dnf -y -q remove arx >/tmp/arxlab-mig-purge.log 2>&1; rm -rf /etc/arx /var/lib/arx
+    check "Arx quitado" bash -c "! rpm -q arx >/dev/null 2>&1"
+fi
+check "sin su estado ni su configuración" bash -c "! test -e /var/lib/arx/gate-auth.json && ! test -e /etc/arx/config.json"
+install_pkg "$NEW" >/tmp/arxlab-mig-reinstall.log 2>&1
+( umask 077; printf '{"lang": "en", "admin_name": "%s", "admin_key": "%s", "baseline_days": 1, "tier": "core", "min_sev": "high", "ip_response": "block", "require_key": false}\n' \
+    "$ACCT" "$KEY" > /root/answers.json )
+arx setup --answers /root/answers.json >/dev/null 2>&1; rm -f /root/answers.json /root/lab-win
+arx service install >/dev/null 2>&1
+CURKEY=$KEY
+check "arx-gate activo de nuevo" waitfor 60 systemctl is-active --quiet arx-gate
+check "el gate tiene las cuentas nuevas" waitfor 30 gate_q "r.get('accounts')"
+check "su estado: una primera vez (ni «forged» ni «gone»)" waitfor 30 gate_state empty
+sleep 20
+check "sin aviso crítico del estado del gate" \
+    bash -c "! grep -qE 'gate-auth.json|state disappeared' /var/lib/arx/incidents.jsonl 2>/dev/null"
+
 echo "▸ la autoprotección puesta"
 arx protect on >/dev/null 2>&1
 check "el gate avala la configuración con la autoprotección puesta" waitfor 60 attest_same True
@@ -276,10 +301,9 @@ fi
 
 # con TPM (ARX_MIG_TPM=1: uno simulado con swtpm), un estado que falta en una máquina que ya selló es «forged»
 GONE=gone; gate_q "(r.get('auth') or {}).get('tpm') or (r.get('auth') or {}).get('state') == 'forged'" && GONE=forged
-gate_state() { gate_q "(r.get('auth') or {}).get('state') == '$1'"; }
-echo "▸ el estado borrado con el gate parado y una marca de «primera vez» puesta a mano (Y1)"
+echo "▸ el estado y su llave borrados a mano con el gate parado, y una marca de «primera vez» puesta a mano (Y1)"
 systemctl stop arx-gate
-rm -f /var/lib/arx/gate-auth.json
+rm -f /var/lib/arx/gate-auth.json /var/lib/arx/arx-gate-auth.tpmkey   # el estado y su llave, a mano
 printf '0.1.2\n' > /var/lib/arx/.gate-first
 systemctl start arx-gate
 check "arx-gate arranca" waitfor 30 systemctl is-active --quiet arx-gate

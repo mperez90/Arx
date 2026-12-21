@@ -5216,6 +5216,14 @@ class Keeper:
                                 **({"account": account} if account else {})})
         return {"ok": True, "until": until, "session": bool(ident)}
 
+    def _purging(self) -> bool:
+        """¿Se para para quitar Arx? Con cuentas, solo con el permiso de quitar ya usado (lo consultó el paquete); sin
+        cuentas (donde root es quien decide), durante una transacción del paquete de Arx."""
+        p = (getattr(self, "permits", None) or {}).get("remove")
+        if isinstance(p, dict) and p.get("used_at") and float(p.get("until") or 0) > time.time():
+            return True
+        return not self.accts.get("accounts") and package_transaction()
+
     def close(self) -> None:
         _dns_known["gate"] = None
         self._follow_stop.set()
@@ -5226,6 +5234,9 @@ class Keeper:
                 self._auth_nv += 1
                 self._persist_auth()
                 tpmseal.state_commit({"tpm": {"nv": self._auth_nv}})
+                if self._purging():
+                    # se quita con permiso: el TPM sabe que lo siguiente es una instalación nueva (no «forged»)
+                    tpmseal.mark_purged(tpmseal.nv_read())
             except Exception as _err:  # noqa: BLE001 - pararse nunca falla por esto
                 vitals.swallowed("selfprotect.Keeper.close", _err)
                 pass

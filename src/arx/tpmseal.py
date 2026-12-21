@@ -614,9 +614,13 @@ CC_NV_DEFINE = 0x0000012A
 CC_NV_INCREMENT = 0x00000134
 CC_NV_READ = 0x0000014E
 CC_NV_READPUBLIC = 0x00000169
+CC_NV_WRITE = 0x00000137
 RC_NV_UNINITIALIZED = 0x014A
 # TPMA_NV: OWNERWRITE | AUTHWRITE | TPM_NT_COUNTER (1 << 4) | OWNERREAD | AUTHREAD | NO_DA
 NV_COUNTER_ATTRS = 0x00000002 | 0x00000004 | 0x00000010 | 0x00020000 | 0x00040000 | 0x02000000
+# el de la purga con permiso: un índice ordinario de 8 bytes (TPM_NT_ORDINARY), con los mismos permisos
+NV_ORDINARY_ATTRS = 0x00000002 | 0x00000004 | 0x00020000 | 0x00040000 | 0x02000000
+PURGE_INDEX = 0x01005259           # junto al contador: el valor que tenía en la última purga con permiso
 NV_INDEX = 0x01005258           # rango del propietario (0x01000000-0x013FFFFF); 5258 = «RX»
 
 
@@ -705,6 +709,28 @@ class NVCounter:
             self.define()
             return self.increment()
         return self.read()
+
+
+class NVMark(NVCounter):
+    """Un índice ordinario de 8 bytes del TPM: el valor del contador de Arx cuando se quitó con permiso."""
+
+    def __init__(self, index: int = PURGE_INDEX, device: str | None = None):
+        super().__init__(index, device)
+
+    def define(self) -> None:
+        public = struct.pack(">IHIHH", self.index, TPM_ALG_SHA256, NV_ORDINARY_ATTRS, 0, 8)
+        body = struct.pack(">I", TPM_RH_OWNER) + _pw_auth() + struct.pack(">H", 0) + \
+            struct.pack(">H", len(public)) + public
+        rc, _ = self._xfer(self._cmd(TPM_ST_SESSIONS, CC_NV_DEFINE, body))
+        if rc != 0:
+            raise TPMError(rc, "NV_DefineSpace (is the TPM owner password set?)")
+
+    def write(self, value: int) -> None:
+        body = struct.pack(">II", self.index, self.index) + _pw_auth() + struct.pack(">H", 8) + \
+            struct.pack(">Q", value) + struct.pack(">H", 0)
+        rc, _ = self._xfer(self._cmd(TPM_ST_SESSIONS, CC_NV_WRITE, body))
+        if rc != 0:
+            raise TPMError(rc, "NV_Write")
 
 
 _nv: dict = {"counter": None, "why": None, "at": 0.0}
@@ -837,25 +863,62 @@ def state_commit(obj: dict) -> None:
         pass
 
 
+def _nv_raw() -> NVCounter:
+    return NVCounter(device=TEST_DEVICE) if TEST_DEVICE else NVCounter()
+
+
+def _mark_raw() -> NVMark:
+    return NVMark(device=TEST_DEVICE) if TEST_DEVICE else NVMark()
+
+
 def _nv_seen() -> int:
     """El valor del contador de Arx sin crearlo (0 si nunca se creó o no se lee): ¿ya selló esta máquina?"""
-    c = NVCounter(device=TEST_DEVICE) if TEST_DEVICE else NVCounter()
+    c = _nv_raw()
     try:
         return c.read() if c.defined() else 0
     except (OSError, TPMError):
         return 0
 
 
+def purge_mark() -> int:
+    """El valor del contador que dejó dicho la última purga con permiso (0 si ninguna)."""
+    m = _mark_raw()
+    try:
+        return m.read() if m.defined() else 0
+    except (OSError, TPMError):
+        return 0
+
+
+def mark_purged(value: int | None) -> bool:
+    """Al quitar Arx con permiso, el gate, ya parado su contador, deja dicho al TPM ese valor: el arranque siguiente sin
+    estado con justo ese valor es una primera vez (una instalación nueva). En cuanto el gate nuevo sella, el contador
+    sube y la marca ya no vale para nada más."""
+    if not available() or not isinstance(value, int) or value <= 0:
+        return False
+    m = _mark_raw()
+    try:
+        if not m.defined():
+            m.define()
+        m.write(value)
+        return True
+    except (OSError, TPMError):
+        return False
+
+
 def state_missing(name: str) -> str:
     """W5: el veredicto de un estado que no está (el fichero falta o está vacío). Con TPM, en una máquina que ya selló
-    (su llave sellada al TPM, o su contador pasado de cero), «forged», como uno sin sello; si no, «empty». Sin TPM,
-    «empty» (lo demás lo decide quien lo abre, con lo que quede en el disco)."""
+    (su llave sellada al TPM, o su contador pasado de cero), «forged», como uno sin sello; si no, «empty». Salvo que el
+    contador siga justo en el valor que dejó dicho una purga con permiso: Arx se quitó así y esto es una instalación
+    nueva. Sin TPM, «empty» (lo demás lo decide quien lo abre, con lo que quede en el disco)."""
     if not available():
         return "empty"
     _key, kind = _state_key(name, create=False)
     if kind == "unavailable":
         return "unavailable"
-    if kind in ("tpm2", "lost") or _nv_seen() > 0:
+    if kind in ("tpm2", "lost"):
+        return "forged"
+    seen = _nv_seen()
+    if seen > 0 and seen != purge_mark():
         return "forged"
     return "empty"
 
