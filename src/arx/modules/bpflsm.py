@@ -1605,7 +1605,8 @@ def prog_tag(pinfo: bytes) -> bytes:
 
 
 def prog_map_ids(pfd: int, limit: int = 16) -> list[int]:
-    """Los ids de los mapas que usa un programa (bpf_prog_info.nr_map_ids y map_ids)."""
+    """Los ids de los mapas que usa un programa (bpf_prog_info.nr_map_ids y map_ids), en el orden del núcleo (el de su
+    primera aparición en las instrucciones). Más de `limit`: BpfError."""
     ids = (ctypes.c_uint32 * limit)()
     info = ctypes.create_string_buffer(PROG_INFO_SIZE)
     struct.pack_into("<I", info, 52, limit)
@@ -1740,9 +1741,9 @@ class SecretGuard:
         return g
 
     def expected_tags(self, off: dict) -> dict:
-        """{enlace: {tag: («ok» u «old», ids de sus mapas)}}: los programas de Arx de esta versión para cada gancho (y
-        los de versiones anteriores, SEC_OLD_BUILDS), cargados con los mapas de este conjunto para leer su tag y qué
-        mapas usan. No se enganchan."""
+        """{enlace: {tag: («ok» u «old», ids de sus mapas en orden)}}: los programas de Arx de esta versión para cada
+        gancho (y los de versiones anteriores, SEC_OLD_BUILDS), cargados con los mapas de este conjunto para leer su tag
+        y qué mapas usan, en el orden en que los nombran (el del núcleo: la primera aparición). No se enganchan."""
         out: dict[str, dict[bytes, str]] = {}
         for hook, link, build, kname in SEC_PROGRAMS:
             if off.get(hook) is None:
@@ -1754,7 +1755,7 @@ class SecretGuard:
                     continue
                 try:
                     out.setdefault(link, {})[prog_tag(obj_info(pfd, PROG_INFO_SIZE))] = \
-                        (kind, frozenset(prog_map_ids(pfd)))
+                        (kind, tuple(prog_map_ids(pfd)))
                 except OSError:
                     pass
                 finally:
@@ -1764,7 +1765,8 @@ class SecretGuard:
     def hold_links(self, off: dict | None) -> dict:
         """Los enlaces fijados del conjunto, sujetos también por este proceso (como los sujeta quien lo crea): solo un
         enlace de LSM en su gancho cuyo programa es uno de Arx: su tag (lo calcula el núcleo de las instrucciones) y
-        los mapas que usa, exactamente los que usa el de Arx con los mapas de este conjunto. {enlace: por qué no} de los que no: «missing» (no está),
+        los mapas que usa, exactamente los que usa el de Arx con los mapas de este conjunto y en el mismo orden (dos
+        mapas de la misma forma, uno en el sitio del otro, no valen). {enlace: por qué no} de los que no: «missing» (no está),
         «foreign» (lo fijado no es eso) u «old» (de una versión anterior: se sujeta igual y recibe el de esta, mend).
         Sin `off` (sin BTF) no se puede comprobar: no se sujeta nada."""
         out: dict[str, str] = {}
@@ -1784,7 +1786,7 @@ class SecretGuard:
                 pfd, linfo, pinfo = link_program(lfd)
                 want = tags.get(link, {}).get(prog_tag(pinfo))
                 if want is not None and link_hook_ok(linfo, pinfo, off.get(hook) or 0) and \
-                        frozenset(prog_map_ids(pfd)) == want[1]:
+                        tuple(prog_map_ids(pfd)) == want[1]:
                     kind = want[0]
             except OSError:
                 pass

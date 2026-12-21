@@ -7227,7 +7227,8 @@ def _guard_registered(path: str) -> bool:
 def guardian_hold_sets(st: dict | None) -> None:
     """En cada barrido del guardián: sujeta el directorio de cada conjunto fijado donde está registrado (O_PATH: el
     montaje de bpffs, y con él los pins, sigue aunque lo desmonten por encima) y sus enlaces fijados (si alguien pone
-    otra cosa en su sitio, el programa no se suelta), hasta GUARD_SETS_MAX. Un cambio en lo fijado solo se sigue cuando
+    otra cosa en su sitio, el programa no se suelta): el que declara el gate (secrets_set) siempre, y los demás donde
+    está registrado hasta GUARD_SETS_MAX. Un cambio en lo fijado solo se sigue cuando
     el gate dice que tiene ese conjunto con sus programas («kernel») y sin enlaces por reponer (secrets_unheld vacío);
     hasta entonces se sujeta lo de antes. Lo de un conjunto que ya no está se suelta."""
     from arx.modules import bpflsm
@@ -7235,10 +7236,13 @@ def guardian_hold_sets(st: dict | None) -> None:
     for path in [p for p in _set_holds if p not in sets]:
         _drop_set_hold(path)
     st = st if isinstance(st, dict) else {}
-    follow_name = os.path.basename(str(st.get("secrets_set") or "")) \
-        if st.get("secrets") == "kernel" and st.get("secrets_unheld") == [] else None
-    for path in sorted(sets):
-        if path not in _set_holds and (len(_set_holds) >= GUARD_SETS_MAX or not _guard_registered(path)):
+    gate_name = os.path.basename(str(st.get("secrets_set") or ""))
+    follow_name = gate_name if st.get("secrets") == "kernel" and st.get("secrets_unheld") == [] else None
+    # primero el del gate (aunque el guardián aún no esté registrado en él: lo registra el gate en su primera vuelta);
+    # los demás, solo si está registrado, y hasta el tope
+    for path in sorted(sets, key=lambda p: (os.path.basename(p) != gate_name, p)):
+        mine = bool(gate_name) and os.path.basename(path) == gate_name
+        if path not in _set_holds and not mine and (len(_set_holds) >= GUARD_SETS_MAX or not _guard_registered(path)):
             continue
         h = _set_holds.setdefault(path, {"dir": None, "links": {}})
         if h["dir"] is None:

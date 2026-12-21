@@ -207,7 +207,7 @@ class _Fds:
 
 HOOK_IDS = {h: 100 + i for i, h in enumerate(bpflsm.SEC_HOOKS)}
 CUR, OLD = b"CURTAG00", b"OLDTAG00"
-SET_MAPS = frozenset({11, 12, 13})        # los mapas del conjunto que usa el programa
+SET_MAPS = (11, 12, 13)                   # los mapas del conjunto que usa el programa, en su orden
 
 
 def _linfo(btf_id, attach_type=bpflsm.BPF_LSM_MAC):
@@ -253,8 +253,8 @@ class TheAdoptingGateHoldsTheLinks(unittest.TestCase):
                 for p in bpflsm.SEC_PROGRAMS}
         with mock.patch.object(bpflsm, "obj_get", obj_get), mock.patch.object(bpflsm, "link_program", link_program), \
                 mock.patch.object(bpflsm.SecretGuard, "expected_tags", lambda self, off: tags), \
-                mock.patch.object(bpflsm, "prog_map_ids", lambda pfd: sorted((maps or {}).get(by_fd[pfd - 500],
-                                                                                              SET_MAPS))), \
+                mock.patch.object(bpflsm, "prog_map_ids", lambda pfd: list((maps or {}).get(by_fd[pfd - 500],
+                                                                                           SET_MAPS))), \
                 mock.patch.object(bpflsm.os, "close", fds.close):
             unheld = g.hold_links(off)
         return g, unheld, fds, by_fd
@@ -282,10 +282,19 @@ class TheAdoptingGateHoldsTheLinks(unittest.TestCase):
 
     def test_the_maps_count(self):
         """El programa de Arx (mismo tag, mismo gancho) con otros mapas que los de este conjunto."""
-        for maps in ({11, 12, 99}, {11, 12}, {11, 12, 13, 14}):
+        for maps in ((11, 12, 99), (11, 12), (11, 12, 13, 14)):
             g, unheld, _fds, _ = self.guard({}, maps={"l_open": maps})
             self.assertEqual(unheld, {"l_open": "foreign"}, maps)
             self.assertNotIn("l_open", g.fds)
+
+    def test_the_same_maps_in_another_order_do_not_count(self):
+        """Dos mapas de la misma forma, uno en el sitio del otro (el tag pone a cero sus referencias): otro orden."""
+        import itertools
+        for perm in itertools.permutations(SET_MAPS):
+            if perm == SET_MAPS:
+                continue
+            _g, unheld, _fds, _ = self.guard({}, maps={"l_open": perm})
+            self.assertEqual(unheld, {"l_open": "foreign"}, perm)
 
     def test_the_hook_counts(self):
         h, other = HOOK_IDS["open"], HOOK_IDS["unlink"]
@@ -370,6 +379,45 @@ class ProgMapIds(unittest.TestCase):
             self.assertEqual(bpflsm.prog_map_ids(7), [41, 42, 43])
 
 
+class ProgMapIdsCeiling(unittest.TestCase):
+    def test_more_maps_than_room_is_refused(self):
+        import ctypes
+
+        def sys_(cmd, attr):
+            info_addr = struct.unpack_from("<Q", attr, 8)[0]
+            info = (ctypes.c_char * bpflsm.PROG_INFO_SIZE).from_address(info_addr)
+            struct.pack_into("<I", info, 52, 17)
+            return 0
+        with mock.patch.object(bpflsm, "_sys", sys_):
+            with self.assertRaises(bpflsm.BpfError):
+                bpflsm.prog_map_ids(7)
+
+
+class GuardRegistered(unittest.TestCase):
+    def registered(self, entries):
+        st = selfprotect._stat(os.getpid())
+        ticks = st[1] if st else 0
+
+        def elem(cmd, fd, key, value=None, flags=0):
+            if key in {bpflsm.who_key(p, r, ticks) for p, r in entries}:
+                return b"\1\0\0\0"
+            raise bpflsm.BpfError(2, "ENOENT")
+        with mock.patch.object(bpflsm, "obj_get", lambda path, flags=0: 9), \
+                mock.patch.object(bpflsm, "_elem", elem), mock.patch.object(selfprotect.os, "close", lambda fd: None):
+            return selfprotect._guard_registered(SET)
+
+    def test_with_the_guardian_role(self):
+        self.assertTrue(self.registered({(os.getpid(), bpflsm.ROLE_GUARD)}))
+
+    def test_with_the_gate_role_it_is_not(self):
+        self.assertFalse(self.registered({(os.getpid(), bpflsm.ROLE_GATE)}))
+        self.assertFalse(self.registered(set()))
+
+    def test_without_the_map(self):
+        with mock.patch.object(bpflsm, "obj_get", lambda path, flags=0: (_ for _ in ()).throw(OSError(2, "x"))):
+            self.assertFalse(selfprotect._guard_registered(SET))
+
+
 class TheExpectedTagsComeFromTheKernel(unittest.TestCase):
     def test_this_version_and_the_earlier_rename(self):
         g = bpflsm.SecretGuard(SET, {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8}, {}, False)
@@ -391,8 +439,8 @@ class TheExpectedTagsComeFromTheKernel(unittest.TestCase):
         self.assertEqual([k for k, _m in tags["l_open"].values()], ["ok"])
         old_fd = [fd for fd, ins in loaded.items() if ins == bpflsm.sec_pin_program(off, g.fds)]
         self.assertTrue(old_fd and bytes([old_fd[-1] % 256]) * 8 in tags["l_rename"])
-        self.assertEqual(tags["l_rename"][bytes([old_fd[-1] % 256]) * 8][1], frozenset({21, 22, old_fd[-1]}),
-                         "con los mapas que usa")
+        self.assertEqual(tags["l_rename"][bytes([old_fd[-1] % 256]) * 8][1], (21, 22, old_fd[-1]),
+                         "con los mapas que usa, en su orden")
 
 
 class TheGuardianHoldsTheSets(unittest.TestCase):
@@ -448,6 +496,17 @@ class TheGuardianHoldsTheSets(unittest.TestCase):
         selfprotect.guardian_hold_sets({"secrets": "kernel", "secrets_set": SET, "secrets_unheld": []})
         self.assertNotEqual(selfprotect._set_holds[SET]["links"]["l_open"][0], first)
         self.assertIn(first, self.closed, "el gate lo repuso: se sigue lo nuevo")
+
+    def test_the_gates_set_first_even_before_it_registers(self):
+        olds = [SET + str(i) for i in range(6)]
+        gate_set = "/sys/fs/bpf/arx-sec-99"
+        self.sets = olds + [gate_set]
+        self.registered = set(olds)
+        selfprotect.guardian_hold_sets(None)
+        self.assertEqual(len(selfprotect._set_holds), selfprotect.GUARD_SETS_MAX)
+        self.assertNotIn(gate_set, selfprotect._set_holds)
+        selfprotect.guardian_hold_sets({"secrets": "kernel", "secrets_set": gate_set})
+        self.assertIn(gate_set, selfprotect._set_holds, "el del gate, aunque el tope esté lleno y sin registro aún")
 
     def test_only_sets_where_it_is_registered_and_a_ceiling(self):
         others = [SET + str(i) for i in range(8)]
