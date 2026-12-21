@@ -10230,10 +10230,6 @@ ES = {
         "{n} bloqueos más soltados antes de tiempo para no pasar de {max}",
     "automatic blocks are at their ceiling with stronger evidence: this address is watched, not blocked yet":
         "los bloqueos automáticos están en su techo con pruebas más fuertes: esta dirección queda vigilada, aún sin bloquear",
-    "network {net}: blocked as a whole for a short time, the automatic blocks are at their ceiling ({n} of its addresses already in)":
-        "red {net}: bloqueada entera por poco tiempo, los bloqueos automáticos están en su techo ({n} de sus direcciones ya dentro)",
-    "covered by the block of its network {net} for a short time (the automatic blocks are at their ceiling)":
-        "cubierta por el bloqueo de su red {net} por poco tiempo (los bloqueos automáticos están en su techo)",
     "already covered by the block of its network {net}":
         "ya cubierta por el bloqueo de su red {net}",
     "                 ⚠ the block sets could not be rebuilt with their element ceiling: {error}  ·  arx doctor":
@@ -10276,4 +10272,14 @@ ES = {
         "  guarda núcleo   {state}",
     "look at  journalctl -u arx-gate":
         "mira  journalctl -u arx-gate",
+    "someone this server knows logs in from this address: new SSH connections from it are slowed down in the kernel ({d}); its open sessions and other services go on · if it is yours:  arx unblock {ip}":
+        "alguien que este servidor conoce entra desde esta dirección: sus conexiones SSH nuevas se frenan en el núcleo ({d}); sus sesiones abiertas y sus demás servicios siguen · si es tuya:  arx unblock {ip}",
+    "automatic blocks are at their ceiling with stronger evidence: new SSH connections from its network {net} are slowed down in the kernel, with one limit for the whole network ({d})":
+        "los bloqueos automáticos están en su techo con pruebas más fuertes: las conexiones SSH nuevas desde su red {net} se frenan en el núcleo, con un solo límite para toda la red ({d})",
+    "someone this server knows logs in from this address: new SSH connections from it are slowed down by ufw ({d}); its open sessions and other services go on · if it is yours:  arx unblock {ip}":
+        "alguien que este servidor conoce entra desde esta dirección: ufw frena sus conexiones SSH nuevas ({d}); sus sesiones abiertas y sus demás servicios siguen · si es tuya:  arx unblock {ip}",
+    "IP {ip} already has a rule of yours in ufw: left as it is":
+        "la IP {ip} ya tiene una regla tuya en ufw: se deja como está",
+    "this address already has a rule of yours in ufw for SSH: left as it is":
+        "esta dirección ya tiene una regla tuya de ufw para SSH: se deja como está",
 }

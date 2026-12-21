@@ -1,6 +1,7 @@
 """Arx · response · actuators: las acciones y su reversión: suspender, apartar, contener, estrangular, deshacer (revisión 0.1.2, 05-B R4)."""
 from __future__ import annotations
 
+import ipaddress
 import os
 import re
 import signal
@@ -302,15 +303,91 @@ def _ufw_has_rule(rv: dict) -> bool | None:
 
     def ours(ln: str) -> bool:
         return not mine or re.search(rf"#\s*{re.escape(UFW_COMMENT)}\s*$", ln) is not None
-    if rv.get("tool") == "ufw_ip":
+    if rv.get("tool") in ("ufw_ip", "ufw_limit"):
         try:
             ip = str(nft._strict_ip(rv.get("ip")))
         except ValueError:
             return False
+        if rv.get("tool") == "ufw_limit":   # V2: «22/tcp  LIMIT  <ip>  # arx», una por puerto
+            ports = _UfwLimit.ports(rv)
+            return bool(ports) and all(any("LIMIT" in ln and ln.split()[0] == f"{p}/tcp" and
+                                           re.search(rf"(?:^|\s){re.escape(ip)}(?:\s|$)", ln) and ours(ln)
+                                           for ln in out.splitlines() if ln.split()) for p in ports)
         return any("DENY" in ln and re.search(rf"(?:^|\s){re.escape(ip)}(?:\s|$)", ln) and ours(ln)
                    for ln in out.splitlines())
     port, proto = rv.get("port"), rv.get("proto")
     return any("DENY" in ln and ln.split()[0] == f"{port}/{proto}" and ours(ln) for ln in out.splitlines() if ln.split())
+
+
+# W2/W3 (revisión de la pista de respuesta): las reglas de ufw tal como las numera (`ufw status numbered`), para no adoptar
+# una regla igual del administrador (ufw le cambia el comentario a «arx», «Rule updated», y al caducar Arx la borraría)
+# y para poner un `limit` (que también acepta) justo antes de la primera ALLOW de SSH, nunca por delante de un deny suyo
+_UFW_NUM_RE = re.compile(r"^\[\s*(\d+)\]\s+(.+?)\s{2,}(ALLOW|DENY|REJECT|LIMIT)(?:\s+(?:IN|OUT|FWD))?\s{2,}(.+?)"
+                         r"\s*(?:#\s*(.*?))?\s*$")
+
+
+def ufw_rules() -> list[dict] | None:
+    """[{n, to, action, from, comment, v6}] de `ufw status numbered`, o None si no se puede preguntar."""
+    if not runcmd.tool("ufw"):
+        return None
+    try:
+        out = runcmd.run(["ufw", "status", "numbered"], capture_output=True, text=True, timeout=15).stdout or ""
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    rules = []
+    for line in out.splitlines():
+        m = _UFW_NUM_RE.match(line.strip())
+        if m:
+            to, frm = m.group(2).strip(), m.group(4).strip()
+            rules.append({"n": int(m.group(1)), "to": to.replace(" (v6)", ""), "action": m.group(3),
+                          "from": frm.replace(" (v6)", ""), "comment": (m.group(5) or "").strip() or None,
+                          "v6": "(v6)" in to or "(v6)" in frm})
+    return rules
+
+
+def ufw_foreign_same(ip: str, port: int | None = None, rules: list | None = None) -> bool:
+    """¿Tiene ya el administrador una regla para esa misma dirección y destino (sin el comentario «arx»), con la acción
+    que sea? Para `port` None, «from <ip>» hacia cualquier sitio (el deny de siempre); con `port`, «… port <port>/tcp»
+    (el limit). ufw no pondría la de Arx (la «salta», o le cambia el comentario a la suya): se respeta la suya."""
+    rules = ufw_rules() if rules is None else rules
+    want_to = "Anywhere" if port is None else f"{port}/tcp"
+    return any(r["to"] == want_to and r["from"] == ip and r["comment"] != UFW_COMMENT for r in rules or ())
+
+
+def ufw_limit_position(ip: str, port: int, rules: list | None = None) -> int | None:
+    """W3: dónde va el `limit` de esta dirección: en el sitio de la primera ALLOW que dejaría entrar a esa dirección por
+    ese puerto (lo de antes, también un deny del administrador, sigue mandando). None si no hay ninguna: entonces SSH no
+    está abierto por ufw para ella, y un `limit` (que también acepta) lo abriría."""
+    try:
+        a = ipaddress.ip_address(ip)
+    except ValueError:
+        return None
+    to_ok = {str(port), f"{port}/tcp", "Anywhere"} | ({"OpenSSH", "ssh", "SSH"} if port == 22 else set())
+    for r in ufw_rules() if rules is None else rules or ():
+        if r["action"] != "ALLOW" or r["v6"] != (a.version == 6):
+            continue
+        if r["to"] not in to_ok:   # el perfil OpenSSH es el 22: no abre otro puerto
+            continue
+        frm = r["from"]
+        try:
+            covers = frm == "Anywhere" or a in ipaddress.ip_network(frm, strict=False)
+        except ValueError:
+            covers = False
+        if covers:
+            return r["n"]
+    return None
+
+
+def ufw_added(r, rv: dict) -> bool:
+    """¿Lo que contestó ufw dice que la regla es de Arx? «Rule inserted/added» sí. «Rule updated» no (adoptó una igual
+    de otro y le cambió el comentario). «Skipping» solo si la que ya estaba es exactamente la de Arx, con su comentario
+    (ufw también «salta» una del administrador para el mismo destino con otra acción)."""
+    said = (getattr(r, "stdout", "") or "") + (getattr(r, "stderr", "") or "")
+    if getattr(r, "returncode", 1) != 0 or "Rule updated" in said:
+        return False
+    if "Rule inserted" in said or "Rule added" in said:
+        return True
+    return "Skipping" in said and _ufw_has_rule({**rv, "comment": UFW_COMMENT}) is True
 
 
 def _apply_revert(revert) -> str | None:
@@ -484,6 +561,36 @@ class _UfwIp(_UfwRule):
         return ["ufw", "delete", "deny", "from", str(ip)]
 
 
+class _UfwLimit(_UfwRule):
+    """V2: el freno de SSH de un origen sin nftables: `ufw limit` por dirección de origen hacia los puertos de SSH
+    (ufw deja pasar unas pocas conexiones nuevas por minuto y tira las demás). No corta a quien administra."""
+    tool = "ufw_limit"
+    liftable = True
+
+    @staticmethod
+    def ports(rv) -> list[int]:
+        ports = rv.get("ports") if isinstance(rv.get("ports"), list) else []
+        return [p for p in ports[:8] if isinstance(p, int) and not isinstance(p, bool) and 0 < p < 65536]
+
+    def argv(self, rv):
+        try:
+            ip = nft._ip_of(rv)
+        except ValueError:
+            return None
+        ports = self.ports(rv)
+        return ["ufw", "delete", "limit", "proto", "tcp", "from", str(ip), "to", "any", "port", str(ports[0])] \
+            if ports else None
+
+    def revert(self, rv):
+        out = []
+        for port in self.ports(rv):   # una regla por puerto de SSH
+            done = super().revert({**rv, "ports": [port]})
+            if done is None:
+                return None
+            out.append(done)
+        return " · ".join(out) if out else None
+
+
 class _NftExfil(Actuator):
     tool = "nft_exfil"
 
@@ -647,15 +754,16 @@ class _Usermod(Actuator):
 
 # los elementos de nft en el orden de nft._NFT_ELEMENT (la prueba de R1 lo comprueba)
 NFT_TOOLS = ("nft", "nft_ip", "nft_c2", "nft_c2u", "nft_c2s", "nft_c2u_peer", "nft_tarpit", "nft_flood", "nft_ctr_iso",
-             "nft_net", "nft_scan", "nft_sshslow")
+             "nft_net", "nft_scan", "nft_sshslow", "nft_sshslownet")
 _NFT_PROPS = {"nft_ip": {"liftable": True}, "nft_scan": {"liftable": True}, "nft_sshslow": {"liftable": True},
+              "nft_sshslownet": {"liftable": True},
               "nft_tarpit": {"liftable": True}, "nft_net": {"liftable": True},
               "nft_c2": {"liftable": True, "never_lifts": True}, "nft_c2u": {"never_lifts": True},
               "nft_c2s": {"never_lifts": True},
               # la marca de una inundación la gobierna el kernel: cae cuando PARA y Arx no la renueva ni la repone
               "nft_flood": {"renewable": False}}
 REGISTRY = MappingProxyType({a.tool: a for a in (*(_NftElement(t, **_NFT_PROPS.get(t, {})) for t in NFT_TOOLS), _Ufw(),
-                                                  _UfwIp(), _NftExfil(), _CpuQuota(), _Sigstop(), _Confine(),
+                                                  _UfwIp(), _UfwLimit(), _NftExfil(), _CpuQuota(), _Sigstop(), _Confine(),
                                                   _CtrFreeze(), _PkgRollback(), _Usermod())})
 _PERSISTENT_TOOLS = frozenset(t for t, a in REGISTRY.items() if a.persistent)
 _LIFTABLE_TOOLS = frozenset(t for t, a in REGISTRY.items() if a.liftable)

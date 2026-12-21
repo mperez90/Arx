@@ -79,6 +79,10 @@ class FakeUfw:
                 to = "Anywhere" if spec[:2] == ("deny", "from") else spec[1]
                 out += f"{to:27s}DENY        {frm:27s}" + (f"# {comment}" if comment else "") + "\n"
             return subprocess.CompletedProcess(argv, 0, out, "")
+        if argv[:2] == ["ufw", "prepend"]:   # lo que contesta ufw al poner una regla nueva
+            spec = tuple(argv[2:argv.index("comment")] if "comment" in argv else argv[2:])
+            self.rules.insert(0, (spec, argv[argv.index("comment") + 1] if "comment" in argv else None))
+            return subprocess.CompletedProcess(argv, 0, "Rule inserted\n", "")
         return subprocess.CompletedProcess(argv, 0, "", "")
 
 
