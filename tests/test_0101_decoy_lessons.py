@@ -22,8 +22,10 @@ from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import runcmd  # noqa: E402
 from arx import config  # noqa: E402
 from arx.modules import intrusion, response, sensors  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 class Isolated(unittest.TestCase):
@@ -212,7 +214,7 @@ class SystemAccountsWithAShell(Isolated):
         super().setUp()
         self.patch(response, "_shadow_state", lambda u: (False, ""))
         self.patch(response, "_leaves_no_admin", lambda u: False)
-        self.patch(response.shutil, "which", lambda c: f"/usr/sbin/{c}")
+        self.patch(runcmd, "tool", lambda c: f"/usr/sbin/{c}")
         self.home = os.path.join(self.tmp, "home")
         os.makedirs(os.path.join(self.home, ".ssh"))
 
@@ -255,6 +257,7 @@ class SystemAccountsWithAShell(Isolated):
         self.assertFalse(intrusion._can_log_in("backup"))
 
 
+@_fakeproc.isolated
 class GuessedFromInside(Isolated):
     def test_success_after_a_burst_by_password_is_a_guessed_password(self):
         w = {"fails": 40, "users": {"backup": 5, "root": 35}}
@@ -502,7 +505,7 @@ class ReviewFixes(Isolated):
                                                       "was_locked": False, "expire": ""}, "expires_at": None}])
         self.patch(response, "_shadow_state", lambda u: (False, ""))   # alguien la abrió
         self.patch(response, "_leaves_no_admin", lambda u: False)
-        self.patch(response.shutil, "which", lambda c: f"/usr/sbin/{c}")
+        self.patch(runcmd, "tool", lambda c: f"/usr/sbin/{c}")
 
         class Fail:
             returncode, stderr, stdout = 1, "shadow busy", ""
@@ -545,6 +548,7 @@ class ReviewFixes(Isolated):
         self.assertIn("os.fchown(f.fileno()", src)
 
 
+@_fakeproc.isolated
 class SecurityReviewFixes(Isolated):
     """/security-review de rc8: nadie sin privilegios hace que Arx bloquee a otro."""
 

@@ -2882,6 +2882,92 @@ ES = {
         'el gate (arx-gate.service) no está en marcha: no hay nada que medir',
     'profile requested for {s} s: the gate starts it within 2 s':
         'perfilado pedido para {s} s: el gate lo empieza en 2 s como mucho',
+    'what memory grows instead of where the CPU goes (tracemalloc, by line of code)':
+        'qué memoria crece en vez de en qué se gasta la CPU (tracemalloc, por línea de código)',
+    'the memory profile is for the guard only: the gate keeps its memory locked and answers the kernel':
+        'el perfil de memoria es solo del guardián: el gate tiene su memoria bloqueada y contesta al núcleo',
+    # la memoria del propio guardián
+    "Arx restarted itself in an orderly way because of its memory ({mem}); what it keeps when stopping was saved and "
+    "systemd starts it again in seconds":
+        "Arx se reinició solo, de forma ordenada, por su memoria ({mem}); lo que guarda al parar quedó guardado y "
+        "systemd lo vuelve a arrancar en segundos",
+    '{n} recent restarts: its memory keeps growing (see arx doctor)':
+        '{n} reinicios recientes: su memoria sigue creciendo (mira arx doctor)',
+    '♻ {host}: {detail}': '♻ {host}: {detail}',
+    'Arx restarts itself in an orderly way before its cap; to profile what grows:  sudo arx profile --memory '
+    '--seconds 3600':
+        'Arx se reinicia solo, de forma ordenada, antes de llegar a su tope; para ver qué crece:  sudo arx profile '
+        '--memory --seconds 3600',
+    "the guard's memory: {used} MB of its {cap} MB cap": 'la memoria del guardián: {used} MB de su tope de {cap} MB',
+    "the guard's memory: {used} MB": 'la memoria del guardián: {used} MB',
+    'it waits for memory {p} % of the time': 'espera a la memoria el {p} % del tiempo',
+    'near its cap the kernel slows the guard down and its alerts arrive late; at the cap Arx restarts itself in an '
+    'orderly way (what it keeps when stopping is saved)':
+        'cerca de su tope el núcleo frena al guardián y sus avisos llegan tarde; en el tope Arx se reinicia solo, de '
+        'forma ordenada (lo que guarda al parar queda guardado)',
+    'recent restarts of the guard because of its memory: {n} (last: {at})':
+        'reinicios recientes del guardián por su memoria: {n} (el último: {at})',
+    "the guard's limit {file} was lowered outside systemd: {cur} instead of {want}; Arx puts the unit's value back":
+        'el límite {file} del guardián se rebajó fuera de systemd: {cur} en vez de {want}; Arx repone el de la unidad',
+    "a lower limit than the unit's slows the guard down, makes it restart or leaves it without threads; nothing of Arx "
+    "writes it: look at who did":
+        'un límite más bajo que el de la unidad frena al guardián, lo hace reiniciarse o lo deja sin hilos; nada de Arx '
+        'lo escribe: mira quién fue',
+    "a cgroup above the guard limits it too: a lower limit there slows it down, makes it restart or leaves it without "
+    "threads; nothing of Arx writes it: look at who did":
+        'un cgroup de encima también limita al guardián: un límite más bajo ahí lo frena, lo hace reiniciarse o lo deja '
+        'sin hilos; nada de Arx lo escribe: mira quién fue',
+    "the guard's limit {file} is lower than the one Arx installs: {cur} instead of {want} ({where}, in systemd); Arx "
+    "leaves it as it is":
+        'el límite {file} del guardián es más bajo que el que pone Arx: {cur} en vez de {want} ({where}, en systemd); '
+        'Arx lo deja como está',
+    "with a lower limit the guard can restart over and over because of its memory, or run out of threads; if nobody "
+    "lowered it on purpose: systemctl show {where}":
+        'con un límite más bajo el guardián puede reiniciarse una y otra vez por su memoria, o quedarse sin hilos; si '
+        'nadie lo bajó a propósito: systemctl show {where}',
+    '{n} recent restarts: its cap was lowered below what Arx installs (see arx doctor)':
+        '{n} reinicios recientes: su tope está por debajo del que pone Arx (mira arx doctor)',
+    "the limit {file} above the guard is lower than its unit ({cur} instead of {want}); {who} writes it outside "
+    "systemd, so Arx does not put it back":
+        'el límite {file} de encima del guardián es más bajo que el de su unidad ({cur} en vez de {want}); lo escribe '
+        '{who} fuera de systemd, así que Arx no lo repone',
+    "a cgroup above the guard limits it too; with kubelet's systemd cgroup driver Arx would compare, put back and "
+    "protect it":
+        'un cgroup de encima también limita al guardián; con el driver de cgroups systemd de kubelet, Arx lo '
+        'compararía, lo repondría y lo protegería',
+    "{who} writes memory.max and pids.max of system.slice outside systemd: Arx warns about them but neither puts them "
+    "back nor protects them in the kernel; the rest, and the guard's own limits, as always":
+        '{who} escribe memory.max y pids.max de system.slice fuera de systemd: Arx avisa de ellos, pero ni los repone ni '
+        'los protege en el núcleo; el resto, y los límites del propio guardián, como siempre',
+    "memory.max and pids.max of system.slice are written by {who} outside systemd: Arx warns about them but neither "
+    "puts them back nor protects them in the kernel (with kubelet's systemd cgroup driver it would; "
+    "protect.slice_writer none turns it off); the rest, and the guard's own limits, as always":
+        'memory.max y pids.max de system.slice los escribe {who} fuera de systemd: Arx avisa de ellos, pero ni los '
+        'repone ni los protege en el núcleo (con el driver de cgroups systemd de kubelet lo haría; protect.slice_writer '
+        'none lo quita); el resto, y los límites del propio guardián, como siempre',
+    "who writes memory.max and pids.max of system.slice outside systemd: auto (a real kubelet with the cgroupfs "
+    "driver), kubelet (said here) or none; those two are then warned about instead of put back and guarded in the "
+    "kernel":
+        'quién escribe memory.max y pids.max de system.slice fuera de systemd: auto (un kubelet de verdad con el driver '
+        'cgroupfs), kubelet (dicho aquí) o none; esos dos se avisan entonces en vez de reponerse y guardarse en el '
+        'núcleo',
+    "systemd thaws {slice} every time it starts a service; the kernel holds that write from pid 1 so nobody can freeze "
+    "Arx through the slice ({n} time(s)). systemd logs «Failed to thaw slice»: it is expected":
+        'systemd descongela {slice} cada vez que arranca un servicio; el núcleo le retiene esa escritura a pid 1 para '
+        'que nadie pueda congelar a Arx a través del slice ({n} vez/veces). systemd lo apunta como «Failed to thaw '
+        'slice»: es lo esperado',
+    'its cap is below the {cap} MB Arx installs: it was lowered':
+        'su tope está por debajo de los {cap} MB que pone Arx: lo bajaron',
+    'the guard received {sig} and ignored it: only a stop that Arx decides ends it':
+        'el guardián recibió {sig} y lo ignoró: solo lo para una parada que decide Arx',
+    'nothing in Arx sends that signal to its guard; look at who did':
+        'nada de Arx le manda esa señal a su guardián; mira quién fue',
+    'Arx restarted, by its own account because of its memory, but its gate could not confirm it: it is coming back':
+        'Arx se reinició, según él por su memoria, pero su gate no lo pudo confirmar: vuelve enseguida',
+    'with a memory-restart mark that does not match ({why})':
+        'con una marca de reinicio por memoria que no cuadra ({why})',
+    'Arx restarted itself because of its memory: it should be back in seconds':
+        'Arx se reinició solo por su memoria: debería volver en segundos',
     ' · {v} from verified nodes': ' · {v} de nodos verificados',
     '  verified node  {v}': '  nodo verificado {v}',
     'off (network.attest = off)': 'apagada (network.attest = off)',
@@ -3997,6 +4083,38 @@ ES = {
         '⚠ gate: no pudo escribir su estado ({e})',
     '⚠ gate: its configuration could not be read again ({e}); it goes on with what it has':
         '⚠ gate: no pudo volver a leer su configuración ({e}); sigue con la que tenía',
+    '⚠ gate: the thread that writes what it sees has not finished a round in {s} s with {n} waiting; what the gate sees is not reaching the disk':
+        '⚠ gate: el hilo que escribe lo que ve lleva {s} s sin terminar una vuelta con {n} en espera; lo que ve el gate no llega al disco',
+    '▸ gate: the thread that writes what it sees is moving again':
+        '▸ gate: el hilo que escribe lo que ve vuelve a avanzar',
+    '⚠ gate: its queue was full and it dropped what it had seen first ({n}); it counts what it drops':
+        '⚠ gate: su cola estaba llena y descartó lo primero que había visto ({n}); cuenta lo que descarta',
+    '⚠ gate: the counters of used codes and the failures could not be saved ({e}); if it restarted now it would refuse the codes of the window in progress':
+        '⚠ gate: no pudo guardar los contadores de códigos usados ni los fallos ({e}); si se reiniciara ahora, rechazaría los códigos de la ventana en curso',
+    '▸ gate: the gate before could not save the counters of used codes and keys; this one took them from where it left them in /run':
+        '▸ gate: el gate anterior no pudo guardar los contadores de códigos usados ni de las llaves; este los tomó de donde los dejó en /run',
+    "this once, the security key also needs the account's authenticator code (the gate could not keep its counter): run the command again":
+        'esta vez, la llave de seguridad necesita además el código del autenticador de la cuenta (el gate no pudo conservar su contador): vuelve a ejecutar la orden',
+    '▸ gate: the counters of used codes and the failures are saved again':
+        '▸ gate: los contadores de códigos usados y los fallos vuelven a guardarse',
+    "⚠ gate: the gate before could not save the counters of used codes and keys; this one refuses the codes of the window in progress, makes remote channels wait and asks each security key for the account's code the first time it is used":
+        '⚠ gate: el gate anterior no pudo guardar los contadores de códigos usados ni de las llaves; este rechaza los códigos de la ventana en curso, hace esperar a los canales remotos y pide a cada llave de seguridad el código de la cuenta la primera vez que se use',
+    "Arx's gate could not save the counters of used codes and the failed attempts ({why}) since {at}: they hold in its memory, but a restart of the gate would forget them":
+        'el gate de Arx no puede guardar los contadores de códigos usados ni los intentos fallidos ({why}) desde {at}: siguen valiendo en su memoria, pero un reinicio del gate los olvidaría',
+    'free space where Arx keeps its state (/var/lib/arx). Meanwhile, if the gate restarts it refuses the codes of the window in progress (the next code works)':
+        'libera sitio donde Arx guarda su estado (/var/lib/arx). Mientras, si el gate se reinicia, rechaza los códigos de la ventana en curso (el siguiente código vale)',
+    "Arx's gate restarted without being able to recover the counters of used codes, of the security keys and the failed attempts (unsaved since {at}): it refuses the codes of the window in progress, remote channels wait the maximum and each security key needs the account's code the first time it is used":
+        'el gate de Arx se reinició sin poder recuperar los contadores de códigos usados, de las llaves de seguridad ni los intentos fallidos (sin guardar desde {at}): rechaza los códigos de la ventana en curso, los canales remotos esperan lo máximo y cada llave de seguridad pide el código de la cuenta la primera vez que se use',
+    'a restart of the gate while it could not write its state: look at the free space where Arx keeps its state and at who restarted the gate':
+        'un reinicio del gate mientras no podía escribir su estado: mira el sitio libre donde Arx guarda su estado y quién reinició el gate',
+    "the gate's writer has not finished a round since {at} with {n} waiting: what the gate decides and sees does not reach the disk":
+        'el escritor del gate no termina una vuelta desde {at} con {n} en espera: lo que el gate decide y ve no llega al disco',
+    'a write that does not return (a disk or a mount that does not answer): the gate keeps deciding, but its record of what it saw waits in memory and the oldest is dropped when it fills up':
+        'una escritura que no vuelve (un disco o un montaje que no contesta): el gate sigue decidiendo, pero el registro de lo que vio espera en memoria y lo más viejo se descarta cuando se llena',
+    "the gate's queue was full and it dropped {n} of the oldest things it had seen since {at} (it counts what it drops)":
+        'la cola del gate se llenó y descartó {n} de lo más viejo que había visto desde {at} (cuenta lo que descarta)',
+    'the gate decides faster than it can write down: a burst of activity, or a slow or full disk':
+        'el gate decide más deprisa de lo que puede apuntar: una ráfaga de actividad, o un disco lento o lleno',
     '⚠ gate: the permission group could not take its high descriptor ({why})':
         '⚠ gate: el grupo de permiso no pudo quedarse en su descriptor alto ({why})',
     '⚠ gate: the kernel barrier against new processes is not in place ({why}); the Python one is':
@@ -5349,8 +5467,8 @@ ES = {
         'trazar a Arx',
     'send signal {s} to Arx':
         'mandar la señal {s} a Arx',
-    'freeze or kill Arx through its cgroup':
-        'congelar o matar a Arx por su cgroup',
+    'freeze, kill or limit Arx through its cgroup':
+        'congelar, matar o limitar a Arx por su cgroup',
     'the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} ({n} time(s))':
         'el núcleo frenó a {comm} (pid {pid}, uid {uid}) cuando intentó {what} ({n} vez/veces)',
     '{cve} in {pkg} {ver}':
@@ -6614,6 +6732,69 @@ ES = {
         'no hay ningún cambio programado con id {id}',
     'account {a}: created (no password, key only)':
         'cuenta {a}: creada (sin contraseña, solo llave)',
+    "\nYour package manager did not answer (no network, or a proxy it cannot reach): what is waiting in your distribution's repository could not be checked. It is checked again on the next update (arx vulns update).":
+        "\nTu gestor de paquetes no contestó (sin red, o un proxy al que no llega): lo que espera en el repositorio de tu distribución no se pudo comprobar. Se vuelve a comprobar en la próxima actualización (arx vulns update).",
+    "→ {f} (your package manager did not answer)":
+        "→ {f} (tu gestor de paquetes no contestó)",
+    "Arx runs itself with its own Python interpreter instead (python -m arx.cli)":
+        "Arx se lanza con su propio intérprete de Python en su lugar (python -m arx.cli)",
+    "{file} is not only root's: Arx does not take the proxy nor the language from it":
+        "{file} no es solo de root: Arx no toma de él ni el proxy ni el idioma",
+    "sudo chown root:root {file} && sudo chmod go-w {file}":
+        "sudo chown root:root {file} && sudo chmod go-w {file}",
+    "✗ others than root can write Arx's interpreter or package ({who}): the service is not installed (leave them to root only: chown root, chmod go-w)":
+        '✗ otros además de root pueden escribir el intérprete o el paquete de Arx ({who}): no se instala el servicio (déjalos solo para root: chown root, chmod go-w)',
+    "{file} is a link (to {target}): Arx does not follow links to take the proxy or the language, so it uses neither; that whole path is root's, so on a system whose /etc is made of links (NixOS) this is expected":
+        '{file} es un enlace (a {target}): Arx no sigue enlaces para tomar el proxy ni el idioma, así que no usa ninguno; todo ese camino es de root, así que en un sistema con /etc hecho de enlaces (NixOS) es lo esperado',
+    'nothing to do if your /etc is made of links (NixOS); otherwise, make {file} a regular file of root':
+        'nada que hacer si tu /etc está hecho de enlaces (NixOS); si no, haz de {file} un fichero normal de root',
+    "others than root can write Arx's interpreter or package ({who}): nothing installed (leave them to root only: chown root, chmod go-w)":
+        'otros además de root pueden escribir el intérprete o el paquete de Arx ({who}): no se instala nada (déjalos solo para root: chown root, chmod go-w)',
+    "others than root can write Arx's interpreter or package ({who}): they would be root through Arx's service and arx remote":
+        'otros además de root pueden escribir el intérprete o el paquete de Arx ({who}): serían root a través del servicio de Arx y de arx remote',
+    "leave Arx's interpreter and package (and the folders above them) to root only: chown root, chmod go-w":
+        'deja el intérprete y el paquete de Arx (y las carpetas de encima) solo para root: chown root, chmod go-w',
+    "others than root can write in /usr/local ({who}): the package manager runs with the system folders only":
+        "en /usr/local puede escribir alguien que no es root ({who}): el gestor de paquetes corre solo con las carpetas del sistema",
+    "leave /usr/local, /usr/local/bin and /usr/local/sbin to root only (chown root, chmod go-w)":
+        "deja /usr/local, /usr/local/bin y /usr/local/sbin solo para root (chown root, chmod go-w)",
+    "the containers are not inspected":
+        "no se miran los contenedores",
+    "no blocks nor confinement in the firewall":
+        "sin bloqueos ni confinamiento en el cortafuegos",
+    "no kernel audit rules":
+        "sin reglas de auditoría del núcleo",
+    "the kernel audit log is not read":
+        "no se lee el registro de auditoría del núcleo",
+    "the SSH settings are neither checked nor proposed":
+        "la configuración de SSH ni se comprueba ni se propone",
+    "what sudo grants is read from sudoers only":
+        "lo que concede sudo se lee solo de sudoers",
+    "no recovery snapshots of ZFS":
+        "sin instantáneas de recuperación de ZFS",
+    "the ZFS pools are not checked":
+        "no se comprueban los pools de ZFS",
+    "no recovery snapshots of Btrfs":
+        "sin instantáneas de recuperación de Btrfs",
+    "no recovery snapshots of LVM":
+        "sin instantáneas de recuperación de LVM",
+    "arx scan uses its own YARA engine":
+        "arx scan usa su propio motor de YARA",
+    "osquery is not queried":
+        "no se consulta osquery",
+    "ufw is not used for blocks":
+        "no se usa ufw para los bloqueos",
+    "the journal is not read":
+        "no se lee el diario",
+    "services are not managed":
+        "no se gestionan los servicios",
+    "{name} is at {path}, outside the system folders: Arx does not run it from there ({effect})":
+        "{name} está en {path}, fuera de las carpetas del sistema: Arx no lo ejecuta desde ahí ({effect})",
+    "install {name} from your distribution's packages: Arx runs system programs from /usr/sbin, /usr/bin, /sbin and /bin":
+        "instala {name} con los paquetes de tu distribución: Arx ejecuta los programas del sistema desde /usr/sbin, /usr/bin, /sbin y /bin",
+    "⚠ sshd could not be run from the system folders to check the {a} block: left out (the key options still restrict it)":
+        "⚠ no se pudo ejecutar sshd desde las carpetas del sistema para probar el bloque de {a}: se deja fuera (las "
+        "opciones de la llave lo siguen limitando)",
     '⚠ sshd -t rejected the {a} block: left out (the key options still restrict it)':
         '⚠ sshd -t rechazó el bloque de {a}: queda fuera (las opciones de la llave la siguen restringiendo)',
     'sshd: {f}':
@@ -7293,6 +7474,16 @@ ES = {
         "autoprotección decidió con lo que la orden había leído",
     'Make these changes yours? [y/N] ':
         '¿Hacer tuyos estos cambios? [s/N] ',
+    "Arx's gate has not taken what the guard has to write for {m} min ({files}): Arx keeps it unwritten and asks "
+    "again later":
+        'el gate de Arx lleva {m} min sin tomar lo que el guardián tiene que escribir ({files}): Arx no lo escribe y lo '
+        'vuelve a pedir más tarde',
+    "the gate does not recognize the guard or does not answer it; until it does, the package seal and the trusted time "
+    "are not updated: look at arx status and the gate's journal":
+        'el gate no reconoce al guardián o no le contesta; hasta entonces ni el sello de los paquetes ni la hora de '
+        'confianza se ponen al día: mira arx status y el diario del gate',
+    "{file} changed and it was not Arx's guardian, the only one that writes it: self-protection does not take it":
+        '{file} cambió y no fue el guardián de Arx, el único que lo escribe: la autoprotección no lo toma',
     '{file} changed without an Arx account behind the change ({what}): self-protection does not take it':
         '{file} cambió sin una cuenta de Arx detrás del cambio ({what}): la autoprotección no lo toma',
     '{file}: the account {by} made a change, and with it came others that account cannot make ({what}): self-protection does not take those':
@@ -9956,10 +10147,6 @@ ES = {
         "{n} bloqueos más soltados antes de tiempo para no pasar de {max}",
     "automatic blocks are at their ceiling with stronger evidence: this address is watched, not blocked yet":
         "los bloqueos automáticos están en su techo con pruebas más fuertes: esta dirección queda vigilada, aún sin bloquear",
-    "network {net}: blocked as a whole for a short time, the automatic blocks are at their ceiling ({n} of its addresses already in)":
-        "red {net}: bloqueada entera por poco tiempo, los bloqueos automáticos están en su techo ({n} de sus direcciones ya dentro)",
-    "covered by the block of its network {net} for a short time (the automatic blocks are at their ceiling)":
-        "cubierta por el bloqueo de su red {net} por poco tiempo (los bloqueos automáticos están en su techo)",
     "already covered by the block of its network {net}":
         "ya cubierta por el bloqueo de su red {net}",
     "                 ⚠ the block sets could not be rebuilt with their element ceiling: {error}  ·  arx doctor":
@@ -9972,4 +10159,14 @@ ES = {
         "ya frenada en el núcleo",
     "automatic blocks are at their ceiling with stronger evidence: new SSH connections from this address are slowed down in the kernel ({d})":
         "los bloqueos automáticos están en su techo con pruebas más fuertes: las conexiones SSH nuevas desde esta dirección se frenan en el núcleo ({d})",
+    "someone this server knows logs in from this address: new SSH connections from it are slowed down in the kernel ({d}); its open sessions and other services go on · if it is yours:  arx unblock {ip}":
+        "alguien que este servidor conoce entra desde esta dirección: sus conexiones SSH nuevas se frenan en el núcleo ({d}); sus sesiones abiertas y sus demás servicios siguen · si es tuya:  arx unblock {ip}",
+    "automatic blocks are at their ceiling with stronger evidence: new SSH connections from its network {net} are slowed down in the kernel, with one limit for the whole network ({d})":
+        "los bloqueos automáticos están en su techo con pruebas más fuertes: las conexiones SSH nuevas desde su red {net} se frenan en el núcleo, con un solo límite para toda la red ({d})",
+    "someone this server knows logs in from this address: new SSH connections from it are slowed down by ufw ({d}); its open sessions and other services go on · if it is yours:  arx unblock {ip}":
+        "alguien que este servidor conoce entra desde esta dirección: ufw frena sus conexiones SSH nuevas ({d}); sus sesiones abiertas y sus demás servicios siguen · si es tuya:  arx unblock {ip}",
+    "IP {ip} already has a rule of yours in ufw: left as it is":
+        "la IP {ip} ya tiene una regla tuya en ufw: se deja como está",
+    "this address already has a rule of yours in ufw for SSH: left as it is":
+        "esta dirección ya tiene una regla tuya de ufw para SSH: se deja como está",
 }

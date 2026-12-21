@@ -506,7 +506,7 @@ class AStopForAShutdownThatDidNotHappen(t._Clean):
                   mock.patch.object(sdbus, "manager_property", lambda name, path=None:
                                     {"SoftRebootsCount": self.soft, "SystemState": self.state}.get(name)),
                   mock.patch.object(sdbus, "show", lambda unit, props, path=None: {"ActiveState": self.active}),
-                  mock.patch.object(service.shutil, "which", lambda name: "/usr/bin/" + name),
+                  mock.patch.object(service.runcmd, "tool", lambda name: "/usr/bin/" + name),
                   mock.patch.object(service.runcmd, "run", self.cmd)):
             p.start()
             self.addCleanup(p.stop)

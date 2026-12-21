@@ -78,7 +78,7 @@ def _save(d: dict) -> None:
 
 def _run(argv: list[str], timeout: int = CMD_TIMEOUT_S) -> tuple[int, str]:
     try:
-        r = runcmd.run(argv, capture_output=True, text=True, timeout=timeout, env={**os.environ, "LC_ALL": "C"})
+        r = runcmd.run(argv, capture_output=True, text=True, timeout=timeout, env={"LC_ALL": "C"})
         return r.returncode, (r.stdout or "") + (r.stderr or "")
     except (OSError, subprocess.TimeoutExpired) as e:
         return 127, type(e).__name__
@@ -166,8 +166,10 @@ def _backend_cached(root: str, cfg: dict | None, now: float) -> dict:
     return b
 
 
-def backend_for(root: str, cfg: dict | None = None, table: list[dict] | None = None, which=shutil.which) -> dict:
-    """{root, kind, …}: «btrfs», «zfs», «lvm-thin», «copies» o None (con `why`)."""
+def backend_for(root: str, cfg: dict | None = None, table: list[dict] | None = None, which=None) -> dict:
+    """{root, kind, …}: «btrfs», «zfs», «lvm-thin», «copies» o None (con `why`). La presencia de btrfs, zfs y lvs, por
+    runcmd.tool (las carpetas del sistema), como cuando se lanzan."""
+    which = which or runcmd.tool
     s = settings(cfg)
     m = mount_of(root, mounts() if table is None else table)
     if not m:

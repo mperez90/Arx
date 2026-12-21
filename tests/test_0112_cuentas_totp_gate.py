@@ -24,6 +24,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from arx import accounts, config, totp  # noqa: E402
 from arx.modules import bpflsm, selfprotect  # noqa: E402
 from test_0112_cuentas_gate import KEY, _Gate, code_at  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 def disk_secrets():
@@ -548,6 +549,7 @@ class V0c8_TheRelayIsQuick(_Held):
         self.assertNotIn("wait_told", selfprotect._gate_seen)
 
 
+@_fakeproc.isolated
 class V0c8_TheGuardiansOwnFanotifyReadIsNotAnAttack(_Isolated):
     """Lab de totp-gate: el vigía de ransomware del guardián (fanotify) recibe un descriptor de cada fichero escrito;
     el del fichero de los secretos se lo niega el núcleo. Sin aviso por eso; el de cualquier otro, crítico."""
@@ -725,7 +727,7 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
             with self.assertRaises(bpflsm.BpfError):
                 bpflsm.SecretGuard.create((1, 2))
         self.assertEqual(made[0], (b"arx_sec_who", bpflsm.BPF_F_RDONLY_PROG))
-        self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied"})
+        self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied", "episode"})   # tmpleak5
 
     def test_a_vacant_set_gives_no_write_descriptor(self):
         import struct as st
@@ -781,6 +783,7 @@ class C0d_ASealedFileThatDoesNotOpenIsNeverOverwritten(_Held):
         self.assertIn("TPM", f[0]["detail"])
 
 
+@_fakeproc.isolated
 class C0d_ASeedRecoveryIsTheWayOutWithoutARestart(_Held):
     """Verificación de c0dbcc0 (media): un admin legítimo (ventana, parar el guardián, reiniciar el gate) dejaba los
     códigos inservibles hasta reiniciar. Rehacer el código con las 12 palabras y la clave (comprobadas en el gate) es

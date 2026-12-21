@@ -15,6 +15,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import bpflsm, kbrake  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 OFF = {"hooks": {k: i + 100 for i, k in enumerate(kbrake.HOOKS)}, "f_mode": 20, "mmap_prot": 2, "mmap_flags": 3,
        "perm_mask": 1, "arg": {"permission": 0, "open": 0, "ftruncate": 0, "mmap": 0, "unlink": 1, "rename": 1,
@@ -220,6 +221,7 @@ class BrakeLogic(unittest.TestCase):
         self.assertGreater(until, kbrake._now_ns())
 
 
+@_fakeproc.isolated
 class GateIntegration(unittest.TestCase):
     """El gate frena en el núcleo lo que para, y suelta lo que Arx reanuda."""
 

@@ -19,6 +19,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import baseline, containers, execwatch, guard, response, sensors  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 H = "d" * 64
 K = "e" * 64
@@ -195,6 +196,7 @@ class LayerSymlinks(_FakeProc):
         self.assertIsNone(containers.open_in_layer(None, "/tmp/xmrig"))
 
 
+@_fakeproc.isolated
 class RealTime(_FakeProc):
     """W2: el hilo de exec ve el drift al momento; el barrido lo juzga aunque el proceso ya haya terminado."""
 

@@ -203,8 +203,9 @@ class StopSignal(unittest.TestCase):
         gate._stop_on_signals(g)
         self.assertGreaterEqual(g.wake_fd, 0)
         os.kill(os.getpid(), signal.SIGTERM)
-        self.assertTrue(g.stop.wait(2))
         self.assertEqual(g.stop_signal, signal.SIGTERM)
+        self.assertFalse(g.stop.is_set())            # R7a: el manejador solo la apunta
+        self.assertTrue(gate._take_stop_signal(g))   # y el bucle (o el vigía) la hace g.stop
         import select
         r, _, _ = select.select([g.wake_fd], [], [], 2)
         self.assertEqual(r, [g.wake_fd])

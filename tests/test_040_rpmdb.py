@@ -16,7 +16,9 @@ import unittest  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
+from arx import runcmd  # noqa: E402
 from arx.modules import rpmdb  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 T = rpmdb.TAG
 
@@ -384,7 +386,7 @@ class Multilib(Base):
 
     def test_what_would_be_an_option_to_dnf_is_never_asked(self):
         from unittest import mock
-        with mock.patch.object(self.trust.shutil, "which", lambda name: "/usr/bin/dnf"), \
+        with mock.patch.object(runcmd, "tool", lambda name: "/usr/bin/dnf"), \
                 mock.patch.object(self.trust, "_run_in", side_effect=AssertionError("no debe bajar nada")):
             for f in ({"package": "--installroot=/tmp/x", "version": "1-1", "arch": "x86_64"},
                       {"package": "bash", "version": "--setopt=x=1", "arch": "x86_64"},
@@ -393,7 +395,7 @@ class Multilib(Base):
 
     def test_without_an_architecture_nothing_is_downloaded(self):
         from unittest import mock
-        with mock.patch.object(self.trust.shutil, "which", lambda name: "/usr/bin/dnf"), \
+        with mock.patch.object(runcmd, "tool", lambda name: "/usr/bin/dnf"), \
                 mock.patch.object(self.trust, "_run_in", side_effect=AssertionError("no debe bajar nada")):
             c = self.trust._rpm_repository_copy({"package": "glibc", "version": "2.34-1.el9"})
         self.assertEqual(c["result"], "unknown")
@@ -623,6 +625,7 @@ class _ManagerStillRunningBase(unittest.TestCase):
         return c
 
 
+@_fakeproc.isolated
 class ManagerStillRunning(_ManagerStillRunningBase):
     """Lo que escribe un gestor aún vivo espera a que cierre su transacción (el plugin escribe al cerrar)."""
 

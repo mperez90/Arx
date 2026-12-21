@@ -1851,16 +1851,21 @@ def quiesce_writes(budget: float, stripes=None) -> None:
         vitals.swallowed("config.quiesce_writes", _err)
 
 
+def serialized(data) -> bytes:
+    """Los bytes exactos que write_json escribe para `data` (quien anuncia antes la huella de lo que va a escribir)."""
+    text = json.dumps(data, ensure_ascii=False)
+    try:
+        return text.encode("utf-8")
+    except UnicodeEncodeError:  # ruta no UTF-8 de un atacante: se escapa (ida y vuelta exacta)
+        return json.dumps(data).encode("ascii")
+
+
 def _write_json_locked(path: Path, data, soft: bool, despite_rest: bool = False) -> tuple[bool, bool]:
     """write_json con el cerrojo de ese fichero ya tomado. Devuelve (quedó con `data`, se escribió ahora)."""
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
     # sin sangría: en Python ≤ 3.12 `indent` obliga al codificador en Python puro (el doble de lento en u24, con el
     # estado escrito en cada barrido); sin ella, el de C en todas las versiones. `jq .` lo lee igual
-    text = json.dumps(data, ensure_ascii=False)
-    try:
-        raw = text.encode("utf-8")
-    except UnicodeEncodeError:  # ruta no UTF-8 de un atacante: se escapa (ida y vuelta exacta)
-        raw = json.dumps(data).encode("ascii")
+    raw = serialized(data)
     key, digest = str(path), hashlib.sha256(raw).digest()
     if _rests(path) and not despite_rest:
         if not soft:

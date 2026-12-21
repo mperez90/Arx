@@ -25,6 +25,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import (attack, intrusion, kcover, kexec, kguard, modguard, privwatch, ransomware,  # noqa: E402
                          response)
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 def cn_msg(what: int, a: int, b: int, c: int, d: int, ts: int = 123) -> bytes:
@@ -773,6 +774,7 @@ class Attack(unittest.TestCase):
                 self.assertIn(t, attack.NAMES)
 
 
+@_fakeproc.isolated
 class KernelPrograms(unittest.TestCase):
     """kguard: los programas se ensamblan (el verificador del núcleo los prueba en el test de root)."""
     OFF = {"hooks": {h: i for i, h in enumerate(kguard.HOOKS, 1)}, "loginuid": 2000, "tgid": 1200, "comm": 1800,
@@ -1422,6 +1424,7 @@ def _pe64(rest: bytes) -> bytes:
     return bytes(h)
 
 
+@_fakeproc.isolated
 class Wipers(unittest.TestCase):
     """H7: borrados masivos (FAN_DELETE con FID) y ficheros del sistema machacados."""
 

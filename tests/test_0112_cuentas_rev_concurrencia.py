@@ -23,9 +23,11 @@ sys.path.insert(0, os.path.dirname(__file__))
 from arx import accounts  # noqa: E402
 from arx.modules import selfprotect  # noqa: E402
 from _cuentas_fake import KEY, LKEY, _Gate  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 
 # ── bloque 4 ─────────────────────────────────────────────────────────────────
+@_fakeproc.isolated
 class S6_RevokingIsConfirmedByTheGate(_Gate):
     """La CLI decía «cuenta borrada» o «clave cambiada» aunque el gate no lo tomara: seguía aceptando lo de antes."""
 
@@ -83,6 +85,7 @@ class S6_RevokingIsConfirmedByTheGate(_Gate):
 
 
 # ── bloque 5 ─────────────────────────────────────────────────────────────────
+@_fakeproc.isolated
 class O5_TheGateServesSeveralAtOnce(_Gate):
     def test_a_slow_check_does_not_hold_the_others(self):
         self.start()

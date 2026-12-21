@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), ".."
 
 from arx import accounts, config, ed25519, sshsig, totp  # noqa: E402
 from arx.modules import selfprotect  # noqa: E402
+import _fakeproc  # noqa: E402  (pids inventados: su /proc, simulado)
 
 KEY = "una frase larga de verdad"
 MKEY = "otra frase distinta y larga"
@@ -71,6 +72,7 @@ class TestKey:
         return "\n".join([sshsig.BEGIN, *(b64[i:i + 70] for i in range(0, len(b64), 70)), sshsig.END])
 
 
+@_fakeproc.isolated
 class _Accounts(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -103,6 +105,7 @@ class _Accounts(unittest.TestCase):
         return secret, seed
 
 
+@_fakeproc.isolated
 class _Gate(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp()
@@ -173,7 +176,7 @@ class _Gate(unittest.TestCase):
 
     def watch(self, after=0.0):
         """Un repaso del gate, `after` segundos más tarde."""
-        self.k.watch_files(time.time() + after)
+        self.k.watch_files(time.monotonic() + after)
 
     def tampered(self):
         return [e for e in self.k.events if e["action"] == "self_state_tampered"]

@@ -642,7 +642,15 @@ SELF_HOOKS = ("bpf_lsm_task_kill", "bpf_lsm_ptrace_access_check", "bpf_lsm_file_
 # del destino.
 CGROUP2_MAGIC = 0x63677270
 FMODE_WRITE = 0x2
-CG_FILES = ("cgroup.kill", "cgroup.freeze")
+# Revisión A3 (rendimiento): también sus topes. Un memory.high o memory.max rebajado frena al guardián (y lo hace
+# reiniciarse), un memory.swap.max a cero le quita el swap y un pids.max de 1 lo deja sin hilos ni procesos. A
+# diferencia de kill y freeze (acciones), los topes son atributos que systemd vuelve a aplicar a una unidad en marcha
+# (set-property, un drop-in con daemon-reload): pid 1 los escribe siempre (el gate los registra con el rol que pid 1
+# puede tocar, ver selfprotect._arx_cgfiles); cualquier otro, no. El camino de root por systemd lo ven la vigilancia de
+# las unidades (un drop-in ajeno) y la comparación del guardián con el tope de la unidad.
+CG_ACTION_FILES = ("cgroup.kill", "cgroup.freeze")
+CG_ATTR_FILES = ("memory.high", "memory.max", "memory.swap.max", "pids.max")
+CG_FILES = CG_ACTION_FILES + CG_ATTR_FILES
 # Verificación 0.1.2 (S-N6): `cgroup.procs` y `cgroup.threads` NO. En systemd 249-257 el hijo de pid 1 se mete él mismo
 # en el cgroup antes del exec (cg_attach_everywhere con pid 0; si falla, 219/CGROUP), y también lo hacen ExecStartPre,
 # ExecStopPost y ExecReload: negarlo a quien no es pid 1 dejaba a Arx sin volver tras un fallo. Estar en el cgroup ya no
@@ -685,15 +693,20 @@ def self_offsets(btf: BTF) -> dict | None:
 
 
 def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, sigterm_ok: bool = True,
-               strict_slot: int | None = None) -> list:
+               strict_slot: int | None = None, target_is_task: bool = True) -> list:
     """Lo común tras saber que el destino (r8) es de Arx, con r7 = señal (o PTRACE_MARK) y el rol en [r10-8].
     `strict_slot`: con él, lo de fuera se anota igual pero solo se niega si en [r10+strict_slot] hay un 1 (T1: el
-    TPM, por omisión, se avisa)."""
+    TPM, por omisión, se avisa). `target_is_task`: r8 es el tgid de un proceso (una señal, ptrace) y «el propio
+    proceso» pasa. Si r8 es un inodo o un número de dispositivo (ficheros de cgroup, mkdir, dispositivos), no: un
+    proceso cuyo pid coincidiera con ese número (se puede buscar a base de fork) pasaba como si fuera el destino."""
     out = [
         call(HELPER_PID_TGID),
         rsh_imm(0, 32),
         mov_reg(9, 0),                          # r9 = quién lo intenta (tgid)
-        ("jeq_reg", 9, 8, "allow"),             # el propio proceso
+    ]
+    if target_is_task:
+        out += [("jeq_reg", 9, 8, "allow")]     # el propio proceso
+    out += [
         stx_w(10, 9, -12),
         ld_map_fd(1, protect_fd),
         mov_reg(2, 10), add_imm(2, -12),
@@ -810,7 +823,7 @@ def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fil
         ldx_w(3, 0, 0),
         stx_w(10, 3, -8),                      # el rol de la unidad dueña del fichero
         mov_imm(7, CG_MARK),
-        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False, target_is_task=False),
     ])
 
 
@@ -1040,7 +1053,7 @@ def mkdir_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, file
         ldx_w(3, 0, 0),
         stx_w(10, 3, -8),                      # el rol de la unidad dueña del directorio
         mov_imm(7, CG_MARK),
-        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False, target_is_task=False),
     ])
 
 
@@ -1136,7 +1149,8 @@ def devfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, de
         "own",
         ldx_w(8, 10, -36),                     # «destino»: el número del dispositivo
         mov_imm(7, DEV_MARK),
-        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=False, sigterm_ok=False, strict_slot=-40),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=False, sigterm_ok=False, strict_slot=-40,
+                   target_is_task=False),
     ]
     return assemble(parts)
 
@@ -1423,8 +1437,16 @@ PIN_PREFIX = "arx-sec-"  # bpffs no admite puntos en los nombres (EPERM)
 # programa escribe en ellos (los nuestros solo los leen); `tries` sí lo escriben nuestros programas.
 SEC_MAP_SPECS = {"who": (16, 4, MAX_WHO, b"arx_sec_who"), "files": (16, 4, MAX_SEC_FILES, b"arx_sec_files"),
                  "pins": (16, 4, MAX_PINS, b"arx_sec_pins"), "ids": (4, 4, MAX_IDS, b"arx_sec_ids"),
-                 "occupied": (4, 4, 1, b"arx_sec_occ"), "tries": (4, TRIES_VALUE, MAX_DENIED, b"arx_sec_tries")}
-SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied")
+                 "occupied": (4, 4, 1, b"arx_sec_occ"), "tries": (4, TRIES_VALUE, MAX_DENIED, b"arx_sec_tries"),
+                 "episode": (16, 40, 16, b"arx_sec_epis")}
+SEC_RDONLY_PROG = ("who", "files", "pins", "ids", "occupied", "episode")
+# tmpleak5: el episodio del gate sin poder guardar sus contadores (P5), donde root no lo quita con el gate parado: un
+# mapa más del conjunto, fijado en su directorio (no se quita ni se mueve) y en `ids` (solo el gate o el guardián lo
+# escriben). Clave {tipo, 0, id del episodio}: EPISODE_OPEN con {desde, sha256 de la marca de /run} mientras dura;
+# EPISODE_SEEN, el de otro conjunto (que ya no se puede escribir) que un gate ya tuvo en cuenta. Un conjunto de antes,
+# sin este mapa, sigue valiendo (opcional al adoptarlo y en el relevo)
+SEC_OPTIONAL = ("episode",)
+EPISODE_OPEN, EPISODE_SEEN = 1, 2
 
 
 def pin_root() -> str:
@@ -1441,6 +1463,50 @@ def secret_sets(root: str | None = None) -> list[str]:
     except OSError:
         return []
     return [os.path.join(root, n) for n in sorted(names, key=lambda n: (len(n), n))]
+
+
+def episode_key(kind: int, eid: int) -> bytes:
+    return struct.pack("<IIQ", int(kind), 0, int(eid))
+
+
+def episode_value(since: float, sha: str | None) -> bytes:
+    try:
+        digest = bytes.fromhex(sha or "")[:32]
+    except ValueError:
+        digest = b""
+    return struct.pack("<d", float(since)) + digest.ljust(32, b"\0")
+
+
+def open_episodes(root: str | None = None) -> dict:
+    """tmpleak5: los episodios sin guardar (P5) que siguen abiertos en los conjuntos fijados, de cualquiera (leer lo
+    deja el núcleo a todos): {id: {"since", "sha"}}, sin los que algún conjunto da por vistos. Un conjunto con el mapa que
+    no se puede leer cuenta como un episodio abierto sin marca (id 0): falla cerrado."""
+    import errno as _errno
+    opened: dict = {}
+    seen: set = set()
+    for path in secret_sets(root):
+        try:
+            fd = obj_get(os.path.join(path, "episode"), BPF_F_RDONLY)
+        except OSError as e:
+            if e.errno != _errno.ENOENT:
+                opened[0] = {"since": None, "sha": None}
+            continue
+        try:
+            items = map_items(fd, 16, 40, SEC_MAP_SPECS["episode"][2])
+        except OSError:
+            opened[0] = {"since": None, "sha": None}
+            continue
+        finally:
+            os.close(fd)
+        for k, v in items.items():
+            kind, _pad, eid = struct.unpack("<IIQ", k)
+            if kind == EPISODE_SEEN:
+                seen.add(eid)
+            elif kind == EPISODE_OPEN:
+                digest = v[8:40]
+                opened[eid] = {"since": struct.unpack_from("<d", v)[0],
+                               "sha": digest.hex() if digest.strip(b"\0") else None}
+    return {eid: e for eid, e in opened.items() if eid not in seen}
 
 
 def who_key(tgid: int, role: int, ticks: int) -> bytes:
@@ -1503,7 +1569,7 @@ class SecretGuard:
                 kdev = kernel_dev(st.st_dev)
                 map_update(fds["pins"], file_key(kdev, st.st_ino), struct.pack("<I", 1))
                 map_update(fds["pins"], file_key(kdev, 0), struct.pack("<I", 1))      # el bpffs entero: no se desmonta
-                for name in SEC_MAPS + SEC_LINKS:
+                for name in SEC_MAPS + SEC_OPTIONAL + SEC_LINKS:
                     obj_pin(fds[name], os.path.join(path, name))
         except BaseException:
             for fd in fds.values():
@@ -1525,10 +1591,16 @@ class SecretGuard:
     def adopt(cls, path: str, ids: dict) -> "SecretGuard":
         """El conjunto de antes, cuando el guardián registró aquí a este gate (relevo): descriptores de sus mapas para
         escribir (el núcleo solo los da a quien está registrado) y los mismos ids que dijo el guardián."""
+        import errno as _errno
         fds: dict[str, int] = {}
         try:
-            for name in SEC_MAPS:
-                fds[name] = obj_get(os.path.join(path, name))
+            for name in SEC_MAPS + SEC_OPTIONAL:
+                try:
+                    fds[name] = obj_get(os.path.join(path, name))
+                except OSError as e:
+                    if name in SEC_OPTIONAL and e.errno == _errno.ENOENT and name not in (ids or {}):
+                        continue          # un conjunto de antes de tmpleak5
+                    raise
                 got = map_info(fds[name])
                 ks, vs, n, kname = SEC_MAP_SPECS[name]
                 if got["id"] != int((ids or {}).get(name) or -1) or (got["key"], got["value"]) != (ks, vs) or \
@@ -1567,6 +1639,30 @@ class SecretGuard:
 
     def add_file(self, kdev: int, ino: int) -> None:
         self.set_files(self.files | {(int(kdev), int(ino))})
+
+    def episode_put(self, kind: int, eid: int, since: float = 0.0, sha: str | None = None) -> bool:
+        """tmpleak5: anota un episodio (abierto, o de otro conjunto ya visto). False sin el mapa (un conjunto de antes)."""
+        fd = self.fds.get("episode")
+        if fd is None:
+            return False
+        map_update(fd, episode_key(kind, eid), episode_value(since, sha))
+        return True
+
+    def episode_drop(self, eid: int) -> None:
+        fd = self.fds.get("episode")
+        if fd is not None:
+            map_delete(fd, episode_key(EPISODE_OPEN, eid))
+
+    def episodes(self) -> dict:
+        """Los de este conjunto: {(tipo, id): (desde, sha)}."""
+        fd = self.fds.get("episode")
+        if fd is None:
+            return {}
+        out = {}
+        for k, v in map_items(fd, 16, 40, SEC_MAP_SPECS["episode"][2]).items():
+            kind, _pad, eid = struct.unpack("<IIQ", k)
+            out[(kind, eid)] = (struct.unpack_from("<d", v)[0], v[8:40].hex())
+        return out
 
     def vacate(self, me: tuple[int, int, int]) -> bool:
         """Se va `me` por una salida aceptada: fuera su registro y, si no queda nadie, vacante. ¿Quedó vacante?"""

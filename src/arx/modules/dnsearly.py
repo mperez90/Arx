@@ -778,6 +778,7 @@ def run_service(cfg: dict | None = None) -> int:
         while True:
             with stepping:
                 w.step()
+            policy.poll()   # R7b: un SIGTERM apuntado sin el hilo que decide (o el hilo, vivo otra vez)
             if not resting and time.monotonic() - last_pending >= PENDING_EVERY_S:
                 last_pending = time.monotonic()
                 if _away_now():                  # un directorio desmontado con el vigía en marcha: el disco, en reposo

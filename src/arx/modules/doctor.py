@@ -48,7 +48,7 @@ def _run(argv: list[str], timeout: float = 8) -> tuple[int, str] | None:
     """(código, salida) de una orden del sistema, en inglés y sin shell. None si no se pudo ejecutar."""
     try:
         r = runcmd.run(argv, capture_output=True, text=True, timeout=timeout, errors="replace",
-                           env={**os.environ, "LC_ALL": "C", "LANG": "C"})
+                           env={"LC_ALL": "C", "LANG": "C"})
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.returncode, r.stdout or ""
@@ -270,6 +270,7 @@ def check_vitals(c: dict) -> dict:
     v = w.get("vitals") if isinstance(w, dict) else None
     if not v:
         return _check("vitals", WARN, tr("the guard has not reported its health yet"), _not_reported_fix())
+    v = vitals.with_live_memory(v)   # la memoria de su cgroup, leída ahora
     bad, warn = vitals.problems(v)
     try:   # 05-B R7: lo que el gate apartó sin decir nada (lo guarda en su estado)
         gate_silenced = gate.status().get("silenced")
@@ -286,8 +287,11 @@ def check_vitals(c: dict) -> dict:
     bad += net
     if bad:
         disk = (v.get("disk") or {})
+        mem_bad = bool(vitals.memory_problems(v.get("memory"))[0])
         fix = tr("free space where Arx keeps its state (/var/lib/arx): it keeps what it could not write in memory and "
                  "writes it when there is room") if disk.get("full") else \
+            tr("Arx restarts itself in an orderly way before its cap; to profile what grows:  sudo arx profile "
+               "--memory --seconds 3600") if mem_bad else \
             tr("see what failed:  journalctl -u arx -n 100  ·  if it persists:  sudo systemctl restart arx")
         return _check("vitals", FAIL, " · ".join(bad + warn), fix)
     if warn:
@@ -316,7 +320,7 @@ def _net_watch_problems(w: dict) -> list[str]:
 # ── 5. auditd ────────────────────────────────────────────────────────────────
 def check_auditd(c: dict) -> dict:
     from arx.modules import canaries, pkgdb, sensors
-    if not shutil.which("auditctl"):
+    if not runcmd.tool("auditctl"):
         return _check("auditd", FAIL, tr("auditd is not installed: install it and Arx also sees who opens identity files, canaries and denied reads"),
                       "sudo dnf install audit" if pkgdb.backend() == "rpm" else "sudo apt-get install auditd")
     if _systemd():
@@ -697,6 +701,46 @@ def _missing_key_sets() -> list[str] | None:
     return [k for k in KEY_SETS if k not in names]
 
 
+def _tool_effects() -> dict[str, str]:
+    """Lo que Arx deja de hacer sin cada programa del sistema que usa (para decirlo si solo está fuera de SYSTEM_PATH)."""
+    return {
+        "docker": tr("the containers are not inspected"),
+        "nft": tr("no blocks nor confinement in the firewall"),
+        "auditctl": tr("no kernel audit rules"),
+        "ausearch": tr("the kernel audit log is not read"),
+        "sshd": tr("the SSH settings are neither checked nor proposed"),
+        "sudo": tr("what sudo grants is read from sudoers only"),
+        "zfs": tr("no recovery snapshots of ZFS"),
+        "zpool": tr("the ZFS pools are not checked"),
+        "btrfs": tr("no recovery snapshots of Btrfs"),
+        "lvcreate": tr("no recovery snapshots of LVM"),
+        "yara": tr("arx scan uses its own YARA engine"),
+        "osqueryi": tr("osquery is not queried"),
+        "ufw": tr("ufw is not used for blocks"),
+        "journalctl": tr("the journal is not read"),
+        "systemctl": tr("services are not managed"),
+        "arx": tr("Arx runs itself with its own Python interpreter instead (python -m arx.cli)"),
+    }
+
+
+OUTSIDE_PLACES = "/usr/local/sbin:/usr/local/bin:/snap/bin:/opt/bin"
+
+
+def outside_tools() -> list[tuple[str, str, str]]:
+    """[(programa, dónde está, qué deja de hacer Arx)] de lo que Arx usa y no está en las carpetas del sistema
+    (runcmd.SYSTEM_PATH) pero sí fuera: en el PATH del proceso, /usr/local, /snap/bin u /opt/bin. Arx no lo ejecuta
+    desde ahí (un programa de esas carpetas se podría poner delante del del sistema)."""
+    places = os.pathsep.join([OUTSIDE_PLACES, os.environ.get("PATH", "")])
+    out = []
+    for name, effect in _tool_effects().items():
+        if runcmd.tool(name):
+            continue
+        where = shutil.which(name, path=places)
+        if where:
+            out.append((name, where, effect))
+    return out
+
+
 def check_host(c: dict) -> dict:
     from arx.modules import guard
     parts, statuses, fixes = [], [OK], []
@@ -771,6 +815,39 @@ def check_host(c: dict) -> dict:
     o2 = safepath.openat2_status()
     parts.append(tr("paths opened with openat2") if o2["mode"] == "openat2"
                  else tr("paths opened by walking them (no openat2: {why})", why=o2["reason"] or "?"))
+    for path in runcmd.untrusted_env_files():   # el proxy o el idioma de un fichero que no es solo de root: fuera
+        target = runcmd.root_link(path)
+        if target:   # R4 (rev-sudopath4): un enlace de root (un /etc hecho de enlaces, NixOS): a salvo, pero se dice
+            parts.append(tr("{file} is a link (to {target}): Arx does not follow links to take the proxy or the "
+                            "language, so it uses neither; that whole path is root's, so on a system whose /etc is "
+                            "made of links (NixOS) this is expected", file=path, target=target))
+            statuses.append(WARN)
+            fixes.append(tr("nothing to do if your /etc is made of links (NixOS); otherwise, make {file} a regular file "
+                            "of root", file=path))
+            continue
+        parts.append(tr("{file} is not only root's: Arx does not take the proxy nor the language from it", file=path))
+        statuses.append(WARN)
+        fixes.append(tr("sudo chown root:root {file} && sudo chmod go-w {file}", file=path))
+    from arx.modules import service
+    mine = service.install_writers()
+    if mine:      # B1 (rev-sudopath3): con pip, el intérprete o el paquete de Arx que puede escribir otro
+        parts.append(tr("others than root can write Arx's interpreter or package ({who}): they would be root through "
+                        "Arx's service and arx remote", who="; ".join(mine[:3])))
+        statuses.append(FAIL)   # R3 (rev-sudopath4): quien pueda escribir ahí es root
+        fixes.append(tr("leave Arx's interpreter and package (and the folders above them) to root only: chown root, "
+                        "chmod go-w"))
+    writers = runcmd.usr_local_writers()
+    if writers:   # el gestor de paquetes, sin /usr/local en su PATH
+        parts.append(tr("others than root can write in /usr/local ({who}): the package manager runs with the system "
+                        "folders only", who="; ".join(writers[:3])))
+        statuses.append(WARN)
+        fixes.append(tr("leave /usr/local, /usr/local/bin and /usr/local/sbin to root only (chown root, chmod go-w)"))
+    for name, where, effect in outside_tools():   # una línea por programa: dónde está y qué deja de hacer Arx
+        parts.append(tr("{name} is at {path}, outside the system folders: Arx does not run it from there ({effect})",
+                        name=name, path=where, effect=effect))
+        statuses.append(WARN)
+        fixes.append(tr("install {name} from your distribution's packages: Arx runs system programs from /usr/sbin, "
+                        "/usr/bin, /sbin and /bin", name=name))
     status = _worst(*statuses)
     return _check("host", status, " · ".join(parts), fixes[0] if fixes else "")
 

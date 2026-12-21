@@ -135,8 +135,9 @@ import signal  # noqa: E402
 import time  # noqa: E402
 from unittest import mock  # noqa: E402
 
-from arx.modules import (fanfd, gate, guard, opwrites, provenance, ransomcanary, selfprofile,  # noqa: E402,F401
-                         selfprotect, vitals)
+from arx import accounts, totp  # noqa: E402
+from arx.modules import (execwatch, fanfd, gate, guard, opwrites, provenance, ransomcanary,  # noqa: E402,F401
+                         selfprofile, selfprotect, sensors, vitals)
 
 
 class _Exit(BaseException):
@@ -676,7 +677,739 @@ class TheGuardWaitsWithoutItsState(_Env):
         self.assertFalse(os.path.exists(self.d))
 
 
+# ── segunda revisión de tmpleak (Q2, Q3, R1, P5) ──────────────────────────────────────────────────────────────────
+def _gate_only():
+    with mock.patch.object(gate, "_libc", lambda: None):
+        return gate.Gate({}, mode="observe")
+
+
+def _until(cond, limit=5.0):
+    end = time.monotonic() + limit
+    while not cond() and time.monotonic() < end:
+        time.sleep(0.02)
+    return cond()
+
+
+class NeverTwoWriters(_Env):
+    """Q3: el vigía arrancaba un escritor si llegaba antes que run_service a start(): podía haber dos a la vez."""
+
+    def test_the_watchdog_starts_nothing_before_run_service_does(self):
+        g = _gate_only()
+        w = gate._Writer(g)
+        before = set(threading.enumerate())
+        with mock.patch.object(gate, "_save_status", lambda g: None), contextlib.redirect_stdout(io.StringIO()):
+            try:
+                self.assertFalse(w.check())
+                self.assertIsNone(w.thread)
+                self.assertTrue(w.start())
+                self.assertFalse(w.start())                   # ya hay uno vivo: no arranca otro
+                self.assertFalse(w.check())
+                alive = [t for t in threading.enumerate()
+                         if t.name == "arx-gate-writer" and t.is_alive() and t not in before]
+                self.assertEqual(alive, [w.thread])
+            finally:
+                g.stop.set()
+                g.written.set()
+                if w.thread is not None:
+                    w.thread.join(5)
+
+    def test_run_service_starts_the_writer_before_the_watchdog(self):
+        order, real_start = [], threading.Thread.start
+
+        def start(t):
+            if t.name in ("arx-gate-writer", "arx-gate-watchdog"):
+                order.append(t.name)
+            return real_start(t)
+        r = _serve(lambda g: g.stop.set(), writes=lambda *a, **k: None, status=lambda g: None,
+                   patches=[mock.patch.object(threading.Thread, "start", start)])
+        self.assertIsNone(r["err"])
+        self.assertEqual(order[:2], ["arx-gate-writer", "arx-gate-watchdog"])
+
+
+class AStuckWriterIsSaid(_Env):
+    """Q2: el vigía solo veía un escritor muerto; uno colgado (un fsync que no vuelve) callaba para siempre, y la cola
+    descartaba lo más viejo sin contarlo."""
+
+    def test_a_writer_with_work_and_no_round_done_is_stuck(self):
+        g = _gate_only()
+        w = gate._Writer(g)
+        stuck, let_go = threading.Event(), threading.Event()
+
+        def hang(items, path=None):
+            if items:
+                stuck.set()
+                let_go.wait(10)
+        out = io.StringIO()
+        with mock.patch.object(gate, "_append_events", hang), mock.patch.object(gate, "_save_status", lambda g: None), \
+                contextlib.redirect_stdout(out):
+            try:
+                self.assertTrue(w.start())
+                g.queue.append({"id": "e1"})
+                g.written.set()
+                self.assertTrue(stuck.wait(5))
+                g.queue.append({"id": "e2"})
+                now = time.monotonic()
+                w.check(now=now + 1)
+                self.assertNotIn("stuck_since", w.health())  # aún no: una vuelta puede tardar
+                w.check(now=now + gate.WRITER_STUCK_S + 1)
+                w.check(now=now + gate.WRITER_STUCK_S + 60)
+                h = w.health()
+                self.assertIsNotNone(h.get("stuck_since"))
+                self.assertEqual(h.get("queued"), 1)
+                self.assertEqual(out.getvalue().count("lleva 120 s sin terminar una vuelta con 1 en espera"), 1)
+                let_go.set()
+                self.assertTrue(_until(lambda: w.done_at != w.stuck["done"]))
+                w.check()
+                self.assertNotIn("stuck_since", w.health())
+                self.assertIn("vuelve a avanzar", out.getvalue())
+            finally:
+                let_go.set()
+                g.stop.set()
+                g.written.set()
+                if w.thread is not None:
+                    w.thread.join(5)
+
+    def test_an_idle_writer_with_nothing_queued_is_not_stuck(self):
+        g = _gate_only()
+        w = gate._Writer(g)
+        with mock.patch.object(gate, "_save_status", lambda g: None), contextlib.redirect_stdout(io.StringIO()):
+            try:
+                self.assertTrue(w.start())
+                w.check(now=time.monotonic() + 10 * gate.WRITER_STUCK_S)
+                self.assertEqual(w.health(), {})
+            finally:
+                g.stop.set()
+                g.written.set()
+                w.thread.join(5)
+
+    def test_what_a_full_queue_drops_is_counted_and_said(self):
+        q = gate._Queue(maxlen=3)
+        for i in range(5):
+            q.append(i)
+        q.extend([5, 6])
+        self.assertEqual((list(q), q.dropped), ([4, 5, 6], 4))
+        g = _gate_only()
+        self.assertIsInstance(g.queue, gate._Queue)
+        self.assertIsInstance(g.files, gate._Queue)
+        self.assertEqual(g.queue.maxlen, gate.QUEUE_MAX)
+        g.queue, g.files = gate._Queue(maxlen=2), gate._Queue(maxlen=2)
+        w = gate._Writer(g)                              # sin hilo: solo la cuenta (check la hace igual)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            for i in range(5):
+                g.queue.append({"id": i})
+            g.files.extend([{"id": "f1"}, {"id": "f2"}, {"id": "f3"}])
+            w._count_drops()
+            g.queue.append({"id": 9})
+            w._count_drops()
+        self.assertEqual(w.health()["dropped"]["n"], 5)
+        self.assertEqual(out.getvalue().count("su cola estaba llena"), 1)   # una vez por episodio
+
+    def test_the_guard_hears_it_through_the_socket(self):
+        f = selfprotect.gate_health_findings({"writer": {"stuck_since": 1_800_000_000.0, "queued": 7,
+                                                         "dropped": {"n": 12, "since": 1_800_000_100.0}}})
+        self.assertEqual([(x["kind"], x["sev"]) for x in f], [("gate_writer_stuck", "high"),
+                                                               ("gate_events_dropped", "med")])
+        self.assertEqual(f[0]["fp_key"], selfprotect.gate_health_findings(
+            {"writer": {"stuck_since": 1_800_000_000.0, "queued": 99}})[0]["fp_key"])   # una vez por episodio
+        for junk in (None, {}, {"writer": "x"}, {"writer": {"dropped": {"n": 0}}}):
+            self.assertEqual(selfprotect.gate_health_findings(junk), [])
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {"writer": {"stuck_since": 1.0, "queued": 1}}), \
+                mock.patch.object(selfprotect, "gate_restart_findings", lambda st: []), \
+                mock.patch.object(selfprotect, "self_identity_findings", lambda: []), \
+                mock.patch.object(selfprotect, "_keep_dropin", lambda cfg: []):
+            self.assertEqual([x["kind"] for x in selfprotect.keep_dropin(None)], ["gate_writer_stuck"])
+
+    def test_the_gate_hands_its_writer_to_the_keeper(self):
+        seen = {}
+
+        def loop_once(g):
+            seen["health"] = getattr(keepers[0], "writer_health", None)
+            g.stop.set()
+        keepers = []
+
+        class K:
+            def __init__(self, *a, **k):
+                self.extra_fds = None
+                keepers.append(self)
+
+            def serve(self, *a, **k):
+                return None
+
+            start_follow = sync = close = serve
+
+            def poll(self, *a, **k):
+                return []
+
+            def accept_ok(self):
+                return False
+        r = _serve(loop_once, writes=lambda *a, **k: None, status=lambda g: None,
+                   patches=[mock.patch.object(selfprotect, "Keeper", K)])
+        self.assertIsNone(r["err"])
+        self.assertIsInstance(getattr(seen["health"], "__self__", None), gate._Writer)
+
+
+class TheReloadSaysWhatFailed(_Env):
+    """R1: la recarga iba entera bajo el try; un error de un repaso se decía como «no se pudo releer la configuración»."""
+
+    def _run(self, patches):
+        n = itertools.count()
+
+        def loop_once(g):
+            if next(n) >= 2:
+                g.stop.set()
+        sig = itertools.count()
+        return _serve(loop_once, writes=lambda *a, **k: None, status=lambda g: None,
+                      patches=[mock.patch.object(gate, "REMARK_EVERY_S", 0),
+                               mock.patch.object(gate, "_cfg_sig", lambda: next(sig)), *patches])
+
+    def test_a_config_that_cannot_be_read_is_said_as_such(self):
+        r = self._run([mock.patch.object(config, "load_config", side_effect=OSError(errno.EIO, "io"))])
+        self.assertIsNone(r["err"])
+        self.assertEqual(r["out"].count("no pudo volver a leer su configuración"), 1)
+
+    def test_a_failing_pass_is_not_said_as_the_config(self):
+        r = self._run([mock.patch.object(gate.Gate, "mark_zones", side_effect=OSError(errno.EIO, "zones"))])
+        self.assertNotIn("no pudo volver a leer su configuración", r["out"])
+        self.assertIsInstance(r["err"], OSError)
+        self.assertEqual(str(r["err"]), "[Errno 5] zones")
+
+
+sys.path.insert(0, HERE)
+from _cuentas_fake import KEY as _KEY, TestKey as TestKeyHw, _Gate as _AccountsGate, code_at as _code_at  # noqa: E402,E501
+
+
+class CountersThatCannotBeSaved(_AccountsGate):
+    """P5: _persist_auth que no podía guardar los contadores de códigos usados y los fallos no lo decía a nadie; un
+    reinicio del gate antes de guardarlos dejaba reutilizar un código ya gastado dentro de su ventana."""
+
+    def setUp(self):
+        for k in ("ARX_STATE_DIR", "ARX_CONFIG_DIR"):   # _Gate las cambia: se devuelven como estaban
+            self.addCleanup(lambda k=k, v=os.environ.get(k): os.environ.pop(k, None) if v is None
+                            else os.environ.__setitem__(k, v))
+        super().setUp()
+
+    def full(self):
+        real = config.write_json
+
+        def write(path, data, *a, **k):
+            if os.path.basename(str(path)) == accounts.GATE_STATE:
+                raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+            return real(path, data, *a, **k)
+        return mock.patch.object(config, "write_json", write)
+
+    def marks(self):
+        return [p for p in selfprotect._unsaved_paths() if p is not None and os.path.exists(p)]
+
+    def test_it_is_said_once_marked_and_cleared_when_saved(self):
+        self.start()
+        out = io.StringIO()
+        with self.full(), contextlib.redirect_stdout(out):
+            self.assertFalse(self.k._persist_auth())
+            self.assertFalse(self.k._persist_auth())
+        self.assertEqual(out.getvalue().count("no pudo guardar los contadores de códigos usados"), 1)
+        self.assertEqual(self.k.auth_unsaved["why"], "ENOSPC")
+        self.assertEqual(len(self.marks()), 2)                 # en /run (aquí, bajo el estado) y junto al estado
+        st = self.ask({"op": "status"})
+        f = selfprotect.gate_health_findings(st)
+        self.assertEqual([(x["kind"], x["sev"]) for x in f], [("self_state_unsaved", "high")])
+        with contextlib.redirect_stdout(out):
+            self.assertTrue(self.k._persist_auth())
+        self.assertIsNone(self.k.auth_unsaved)
+        self.assertEqual(self.marks(), [])
+        self.assertIn("vuelven a guardarse", out.getvalue())
+        self.assertEqual(selfprotect.gate_health_findings(self.ask({"op": "status"})), [])
+
+    def test_in_the_rest_of_a_shutdown_it_is_not_an_episode(self):
+        self.start()
+        with mock.patch.object(config, "disk_resting", lambda: True), contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.k._persist_auth())
+        self.assertIsNone(getattr(self.k, "auth_unsaved", None))
+        self.assertEqual(self.marks(), [])
+
+    def run_mark(self):
+        return selfprotect._unsaved_paths()[0]
+
+    def unsaved_restart(self, keep_run=True):
+        """Un código gastado (y lo que haya en memoria) sin poder guardarse; después, systemctl restart arx-gate: con la
+        marca de /run (el mismo arranque del sistema) o sin ella (un reinicio del sistema)."""
+        with self.full(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.k._persist_auth())
+        if not keep_run:
+            os.unlink(self.run_mark())
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.start()
+        return out.getvalue()
+
+    def test_a_gate_restarted_in_the_same_boot_recovers_everything_from_run(self):
+        """tmpleak4 (a): la marca de /run lleva lo que no cupo, sellado; de cada contador se toma el mayor."""
+        hw = TestKeyHw("fido", hardware=True)
+        self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
+        self.start()
+        kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
+        today = time.strftime("%Y%m%d", time.gmtime(self.now))
+        disk = self.k.auth["counters"]["mperez"]
+        with self.full(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(self.login("mperez", _KEY), "mperez")     # gastado con el disco lleno: solo en memoria
+        used = self.k.auth["counters"]["mperez"]
+        self.assertGreater(used, disk)
+        self.k.auth.setdefault("sk_counters", {})[kid] = 10
+        self.k.auth.setdefault("fails", {}).setdefault("mperez", {})["telegram"] = {"streak": 7, "until": 0,
+                                                                                    "days": {today: 7}}
+        out = self.unsaved_restart()
+        self.assertEqual(self.k.auth["counters"]["mperez"], used)          # exacto: el que se gastó
+        self.assertEqual(self.k.auth["sk_counters"][kid], 10)              # el del disco se quedó atrás
+        self.assertEqual(self.k.auth["fails"]["mperez"]["telegram"]["streak"], 7)
+        self.assertEqual(self.k.auth["fails"]["mperez"]["telegram"]["days"], {today: 7})
+        self.assertIsNone(self.k.auth.get("prudent"))                      # nada que el respaldo tenga que cubrir
+        self.assertFalse(self.k.auth.get("sk_relearn"))
+        self.assertIsNone(getattr(self.k, "auth_closed", None))
+        self.assertIn("los tomó de donde los dejó en /run", out)
+        self.assertEqual(self.marks(), [])
+        secret = self.secrets["mperez"]
+        self.assertNotEqual(self.login("mperez", _KEY, code=_code_at(secret, self.now)), "mperez")   # gastado
+        self.now += totp.STEP_S
+        self.assertEqual(self.login("mperez", _KEY, code=_code_at(secret, self.now)), "mperez")
+
+    def rewrite_mark(self, change):
+        import json as _json
+        with open(self.run_mark(), encoding="utf-8") as f:
+            info = _json.load(f)
+        change(info)
+        with open(self.run_mark(), "w", encoding="utf-8") as f:
+            _json.dump(info, f)
+
+    def restart_with_mark(self, change):
+        hw = TestKeyHw("fido", hardware=True)
+        self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
+        self.start()
+        kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
+        self.k.auth.setdefault("sk_counters", {})[kid] = 3
+        with self.full(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.k._persist_auth())
+        self.rewrite_mark(change)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.start()
+        return kid
+
+    def test_a_forged_mark_is_not_mixed_and_the_backup_goes(self):
+        """R2/R3 de rev-tmpleak4: el sello no casa: no se toma nada de ella, y el respaldo."""
+        kid = self.restart_with_mark(lambda i: i["state"]["sk_counters"].update({"x": 1}))
+        self.assertNotIn(kid, self.k.auth.get("sk_counters") or {})          # lo de la marca no se mezcla
+        self.assertEqual(self.k.auth["prudent"]["why"], "unsaved")
+        self.assertIn(kid, self.k.auth["sk_relearn"])
+        self.assertIsNotNone(getattr(self.k, "auth_closed", None))
+
+    def test_an_unsealed_mark_is_not_believed(self):
+        """R2 de rev-tmpleak4: root la cambiaba por una sin sello con los valores del disco y el gate se saltaba el
+        respaldo."""
+        kid = self.restart_with_mark(lambda i: i["state"].pop("tpm"))
+        self.assertEqual(self.k.auth["prudent"]["why"], "unsaved")
+        self.assertIn(kid, self.k.auth["sk_relearn"])
+
+    def test_a_mark_with_nothing_to_check_its_seal_is_not_believed(self):
+        """R2 de rev-tmpleak4: sin la llave del estado, state_open da «plain» sin haber comprobado nada."""
+        from arx import tpmseal
+        tpmseal._keys.pop(selfprotect.GATE_SEAL, None)     # la caché del módulo: la llave, la de esta prueba
+        self.addCleanup(tpmseal._keys.pop, selfprotect.GATE_SEAL, None)
+        hw = TestKeyHw("fido", hardware=True)
+        self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
+        self.start()
+        kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
+        with self.full(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.k._persist_auth())
+        os.unlink(tpmseal._key_path(selfprotect.GATE_SEAL))
+        tpmseal._keys.pop(selfprotect.GATE_SEAL, None)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.start()
+        self.assertIn(kid, self.k.auth["sk_relearn"])
+        self.assertEqual(self.k.auth["prudent"]["why"], "unsaved")
+
+    def test_a_mark_that_could_not_be_sealed_says_so_and_is_not_believed(self):
+        from arx import tpmseal
+        hw = TestKeyHw("fido", hardware=True)
+        self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
+        self.start()
+        kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
+        with self.full(), contextlib.redirect_stdout(io.StringIO()), \
+                mock.patch.object(tpmseal, "state_seal", side_effect=tpmseal.SealUnavailable("busy")):
+            self.assertFalse(self.k._persist_auth())
+        import json as _json
+        with open(self.run_mark(), encoding="utf-8") as f:
+            self.assertIs(_json.load(f)["state"]["sealed"], False)
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.start()
+        self.assertIn(kid, self.k.auth["sk_relearn"])
+
+    def test_what_is_mixed_has_a_ceiling(self):
+        """R3 de rev-tmpleak4: «solo sube» no puede dejar fuera al titular."""
+        from arx import throttle
+        hw = TestKeyHw("fido", hardware=True)
+        self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
+        self.start()
+        kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
+        today = time.strftime("%Y%m%d", time.gmtime(self.now))
+        self.k.auth["counters"]["mperez"] = 10 ** 12
+        self.k.auth.setdefault("sk_counters", {})[kid] = 2 ** 62
+        self.k.auth.setdefault("fails", {}).setdefault("mperez", {})["telegram"] = {
+            "streak": 10 ** 6, "until": self.now + 10 ** 9, "days": {"20991231": 500, today: 500}}
+        with self.full(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.k._persist_auth())
+        self.k.auth["counters"]["mperez"] = 0                               # que no se cuele lo de esta memoria
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.start()
+        self.assertLessEqual(self.k.auth["counters"]["mperez"], int(self.now // totp.STEP_S) + 1)
+        self.assertLessEqual(self.k.auth["sk_counters"][kid], selfprotect.SK_MARGIN)
+        e = self.k.auth["fails"]["mperez"]["telegram"]
+        self.assertLessEqual(e["until"], self.now + throttle.CAP_S + 5)   # el reloj del gate (accounts._now)
+        self.assertLessEqual(e["streak"], selfprotect.STREAK_MAX)
+        self.assertEqual(e["days"], {today: throttle.WINDOW_MAX})
+
+    def test_the_gate_keeps_its_mark_while_it_cannot_save(self):
+        """R2 de rev-tmpleak4: la marca de /run la escribe solo el gate; cambiada o quitada, se dice y vuelve."""
+        self.start()
+        with self.full(), contextlib.redirect_stdout(io.StringIO()):
+            self.assertFalse(self.k._persist_auth())
+        good = selfprotect._file_sha(self.run_mark())
+        for spoil in (lambda: self.rewrite_mark(lambda i: i["state"].pop("tpm")), lambda: os.unlink(self.run_mark())):
+            spoil()
+            self.k.events.clear()
+            with self.full():
+                self.k.watch_auth_file()
+            self.assertTrue([e for e in self.k.events if e["action"] == "self_state_tampered"
+                             and selfprotect.AUTH_UNSAVED in (e.get("what") or [])])
+            self.assertEqual(selfprotect._file_sha(self.run_mark()), self.k._mark_sig)
+            self.assertIsNotNone(self.k._mark_sig)
+        self.assertTrue(good)
+        self.k.events.clear()
+        with self.full():
+            self.k.watch_auth_file()                                       # sin tocarla: nada
+        self.assertFalse([e for e in self.k.events if e["action"] == "self_state_tampered"])
+
+    def test_after_a_reboot_the_backup_closes_codes_channels_and_keys(self):
+        """tmpleak4: sin la marca de /run (reinicio del sistema), el respaldo: ni la ventana en curso, R6 para lo remoto
+        y cada llave por reaprender."""
+        hw = TestKeyHw("fido", hardware=True)
+        self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
+        self.start()
+        self.assertEqual(self.login("mperez", _KEY), "mperez")
+        out = self.unsaved_restart(keep_run=False)
+        step = int(self.now // totp.STEP_S)
+        self.assertEqual(self.k.auth["counters"]["mperez"], step + 1)   # tampoco el paso de más que acepta la ventana
+        self.assertEqual(self.k.auth["prudent"]["why"], "unsaved")
+        kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
+        self.assertIn(kid, self.k.auth["sk_relearn"])
+        self.assertIn("pide a cada llave de seguridad el código de la cuenta", out)
+        f = selfprotect.gate_health_findings(self.ask({"op": "status"}))
+        self.assertEqual([(x["kind"], x["sev"]) for x in f], [("self_state_unsaved", "high")])
+        self.assertIn("cada llave de seguridad pide el código", f[0]["detail"])
+        self.assertEqual(self.marks(), [])                     # ya guardado: la marca se quita
+        self.assertIn(kid, (config.read_json(config.state_dir() / accounts.GATE_STATE, {}) or {}).get("sk_relearn", {}))
+
+    def key_request(self, hw, channel, code=None):
+        b = self.ask({"op": "auth_begin", "account": "mperez", "perm": "maintain", "action": "protect unlock",
+                      "channel": channel})
+        req = {"op": "authorize", "account": "mperez", "key": _KEY, "perm": "maintain", "action": "protect unlock",
+               "channel": channel, "sig": hw.sign(b["challenge"]["text"]), "nonce": b["challenge"]["nonce"]}
+        if code is not None:
+            req["code"] = code
+        return b, self.ask(req)
+
+    def test_a_key_to_relearn_needs_the_code_from_afar_once(self):
+        hw = TestKeyHw("fido", hardware=True)
+        self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
+        self.start()
+        kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
+        self.k.auth["sk_relearn"] = {kid: 1.0}
+        self.k.auth.pop("prudent", None)
+        secret, remote = self.secrets["mperez"], "remote:0a1b2c3d"
+        b, r = self.key_request(hw, remote)
+        self.assertTrue(b.get("code_too"))                               # el gate lo pide de antemano
+        self.assertEqual((r["ok"], r["why"]), (False, "key_code"))         # sin el código, no (y no cuenta como fallo)
+        self.now += totp.STEP_S
+        _b, r = self.key_request(hw, remote, code="000000" if _code_at(secret, self.now) != "000000" else "111111")
+        self.assertFalse(r["ok"])                                          # un código malo, tampoco
+        self.now += totp.STEP_S
+        _b, r = self.key_request(hw, remote, code=_code_at(secret, self.now))
+        self.assertTrue(r["ok"], r)
+        self.assertNotIn(kid, self.k.auth.get("sk_relearn") or {})        # reaprendida: su contador, el suelo nuevo
+        self.assertEqual(self.k.auth["sk_counters"][kid], hw.counter)
+        b, r = self.key_request(hw, remote)
+        self.assertFalse(b.get("code_too"))
+        self.assertTrue(r["ok"], r)                                        # ya sin código
+
+    def test_a_key_to_relearn_needs_the_code_also_from_the_local_channel(self):
+        """R1 de rev-tmpleak4: «local» lo dice la petición y el socket es de root: cualquier root (también por SSH) lo
+        diría. El código, por todos los canales."""
+        hw = TestKeyHw("fido", hardware=True)
+        self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
+        self.start()
+        kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
+        self.k.auth["sk_relearn"] = {kid: 1.0}
+        for channel in ("local", None):
+            b, r = self.key_request(hw, channel)
+            self.assertTrue(b.get("code_too"), channel)
+            self.assertEqual((r["ok"], r["why"]), (False, "key_code"), channel)
+        self.now += totp.STEP_S
+        _b, r = self.key_request(hw, "local", code=_code_at(self.secrets["mperez"], self.now))
+        self.assertTrue(r["ok"], r)
+        self.assertNotIn(kid, self.k.auth.get("sk_relearn") or {})
+
+    def test_the_clients_send_the_code_with_the_signature_when_the_gate_asks(self):
+        hw = TestKeyHw("fido", hardware=True)
+        self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
+        self.start()
+        kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
+        secret, remote = self.secrets["mperez"], "remote:0a1b2c3d"
+        for client in ("session_auth", "_gate_auth"):
+            self.k.auth["sk_relearn"] = {kid: 1.0}
+            self.k.auth.pop("prudent", None)
+            asked = []
+
+            def ask(prompt):
+                low = prompt.lower()
+                if "código" in low:
+                    asked.append("code")
+                    self.now += totp.STEP_S
+                    return _code_at(secret, self.now)
+                if not hasattr(ask, "lines"):
+                    text = self.out.getvalue().rsplit("printf %s '", 1)[1].split("'", 1)[0]
+                    ask.lines = hw.sign(text).split("\n")
+                return ask.lines.pop(0) if ask.lines else ""
+            with contextlib.redirect_stdout(self.out):
+                if client == "session_auth":
+                    why, _grant = accounts.session_auth("mperez", "maintain", "protect unlock",
+                                                        lambda: ask("código"), lambda: _KEY, ask, channel=remote)
+                else:
+                    why, _r = accounts._gate_auth("mperez", "maintain", "protect unlock", ask, lambda p: _KEY,
+                                                  channel=remote)
+            self.assertIsNone(why, (client, why, self.out.getvalue()[-400:]))
+            self.assertEqual(asked, ["code"], client)
+            self.assertNotIn(kid, self.k.auth.get("sk_relearn") or {})
+
+    def test_a_copy_with_a_middle_counter_does_not_get_in_from_afar(self):
+        """El PoC del revisor (R1): con el contador perdido, una copia con uno intermedio entraba sin detectarse. Ahora,
+        sin el código de la cuenta, no entra; y la legítima sigue."""
+        hw = TestKeyHw("fido", hardware=True)
+        self.assertTrue(accounts.key_add("mperez", hw.line, "fido")[0])
+        self.start()
+        kid = accounts.keys_of(self.k.accts["accounts"]["mperez"])[0]["id"]
+        self.k.auth["sk_relearn"] = {kid: 1.0}
+        self.k.auth.setdefault("sk_counters", {})[kid] = 5        # lo del disco; la legítima va por 10
+        copy = TestKeyHw("fido", hardware=True)
+        copy.counter = 7
+        _b, r = self.key_request(copy, "remote:0a1b2c3d")
+        self.assertEqual((r["ok"], r["why"]), (False, "key_code"))
+        self.assertEqual(self.k.auth["sk_counters"][kid], 5)       # ni fija el suelo
+
+
+    def test_a_clean_restart_keeps_the_window_in_progress(self):
+        self.start()
+        self.start()
+        self.assertEqual(self.k.auth["counters"]["mperez"], int(self.now // totp.STEP_S) - 1)
+        self.assertIsNone(getattr(self.k, "auth_closed", None))
+        self.assertEqual(self.login("mperez", _KEY, code=_code_at(self.secrets["mperez"], self.now)), "mperez")
+
+    def test_after_a_reboot_no_code_from_before_the_boot(self):
+        """Tras reiniciar el sistema la marca de /run ya no está: como la CLI (B1), ningún código de antes del arranque."""
+        step = int(self.now // totp.STEP_S)
+        with mock.patch.object(accounts, "_boot_counter", lambda now=None: step):
+            self.start()
+        self.assertGreaterEqual(self.k.auth["counters"]["mperez"], step)
+
+
+class AnEventsPidThatIsAnotherProcess(unittest.TestCase):
+    """Lo que se lee de /proc/<pid> por un evento (en el barrido, segundos después) solo vale si el pid sigue siendo ese
+    proceso: el inicio en ticks antes y después de leer, como hizo flakeexec con el entorno de un comando de claves."""
+
+    def ev(self, **over):
+        return {"pid": 4194500, "start": 100, "exe": "/usr/bin/bash", "argv": ["bash", "x.sh"], "ppid": None,
+                "unit": "system.slice/app.service", "parent_title": "", **over}
+
+    def births(self, *starts):
+        it = iter(starts)
+        return mock.patch.object(execwatch, "_stat", lambda pid: (1, next(it, starts[-1])))
+
+    def test_a_relative_script_is_read_only_from_the_same_process(self):
+        links = {"/proc/4194500/cwd": "/tmp"}
+        with mock.patch.object(execwatch.os, "readlink", lambda p: links[p]), \
+                mock.patch.object(execwatch, "script_root", lambda pid, start=None: "host"):
+            with self.births(100):
+                self.assertEqual(execwatch.writable_script(self.ev()), "/tmp/x.sh")
+            with self.births(200):                       # su pid ya es de otro: su directorio no dice nada
+                self.assertIsNone(execwatch.writable_script(self.ev()))
+            with self.births(100, 200):                  # y si pasa a serlo mientras se lee, tampoco
+                self.assertIsNone(execwatch.writable_script(self.ev()))
+            with mock.patch.object(execwatch, "_stat", lambda pid: None):   # ya no está: lo de /proc falla solo
+                self.assertEqual(execwatch.writable_script(self.ev()), "/tmp/x.sh")
+            ev = self.ev()
+            ev.pop("start")                              # sin inicio no se puede comprobar: como antes
+            self.assertEqual(execwatch.writable_script(ev), "/tmp/x.sh")
+
+    def test_where_its_script_lives_only_from_the_same_process(self):
+        read = []
+
+        def readlink(p):
+            read.append(p)
+            return "mnt:[1]"
+        from arx.modules import fsworker
+        root = os.stat("/")
+        with mock.patch.object(execwatch.os, "readlink", readlink), \
+                mock.patch.object(fsworker, "stat", lambda p: {"dev": root.st_dev, "ino": root.st_ino}):
+            with self.births(200):
+                self.assertEqual(execwatch.script_root(4194500, 100), "unknown")
+            self.assertEqual(read, [])                   # ni lo mira
+            with self.births(100):
+                self.assertEqual(execwatch.script_root(4194500, 100), "host")
+            with self.births(100, 200):                  # reutilizado mientras se miraba
+                self.assertEqual(execwatch.script_root(4194500, 100), "unknown")
+
+    def test_its_input_only_from_the_same_process(self):
+        ev = self.ev(argv=["bash"], parent_title="sh -c curl x | bash")
+        with mock.patch.object(execwatch.os, "readlink", lambda p: "/dev/null"):
+            with self.births(100):
+                self.assertIsNone(execwatch._piped(ev))  # el mismo, y su entrada no es una tubería: no
+            with self.births(200):                       # otro: como si no se pudiera ver (manda el título)
+                self.assertEqual(execwatch._piped(ev), "| sh -c curl x | bash")
+            with self.births(100, 200):                  # y si pasa a serlo mientras se lee, igual
+                self.assertEqual(execwatch._piped(ev), "| sh -c curl x | bash")
+
+    def test_the_unit_of_an_audited_pid_only_if_it_is_still_that_process(self):
+        with mock.patch.object(sensors, "_unit_of_pid", lambda pid: "app.service"):
+            with mock.patch.object(sensors, "_start_ticks", lambda pid: 10), \
+                    mock.patch.object(sensors, "_started_epoch", lambda t: 900.0):
+                self.assertEqual(sensors._unit_of_event(4194500, 1000.0), "app.service")
+            with mock.patch.object(sensors, "_start_ticks", lambda pid: 10), \
+                    mock.patch.object(sensors, "_started_epoch", lambda t: 2000.0):
+                self.assertIsNone(sensors._unit_of_event(4194500, 1000.0))   # empezó después del evento: es otro
+            ticks = iter([10, 11])
+            with mock.patch.object(sensors, "_start_ticks", lambda pid: next(ticks)), \
+                    mock.patch.object(sensors, "_started_epoch", lambda t: 900.0):
+                self.assertIsNone(sensors._unit_of_event(4194500, 1000.0))   # reutilizado mientras se leía
+            with mock.patch.object(sensors, "_start_ticks", lambda pid: None):
+                self.assertEqual(sensors._unit_of_event(4194500, 1000.0), "app.service")   # sin /proc: como antes
+
+    def test_the_audit_time_reaches_the_check(self):
+        seen = []
+        lines = ['type=SYSCALL msg=audit(1700000000.123:42): arch=c000003e syscall=257 success=no exit=-13 '
+                 'pid=4194500 auid=4294967295 uid=33 exe="/usr/bin/cat"',
+                 'type=PATH msg=audit(1700000000.123:42): item=0 name="/etc/shadow"']
+        with mock.patch.object(sensors, "_unit_of_event", lambda pid, at: seen.append((pid, at))):
+            sensors.read_denied_opens(lines)
+        self.assertEqual(seen, [("4194500", 1700000000.123)])
+
+
+class AnEventsParentAndAFindingsProcess(unittest.TestCase):
+    """El mismo criterio para el padre de un evento (¿un gestor de paquetes?) y para el proceso de un hallazgo (¿de qué
+    cuenta es?): un pid reutilizado no habla por el de antes."""
+
+    def test_a_parent_born_after_its_child_is_another_process(self):
+        from arx.modules import procring
+        ev = {"pid": 4194500, "start": 100, "ppid": 4194501}
+        asked = []
+
+        def manager(pid):
+            asked.append(pid)
+            return True
+        with mock.patch.object(procring, "package_manager", manager):
+            with mock.patch.object(execwatch, "_stat", lambda pid: (1, 50)):
+                self.assertTrue(execwatch._parent_is_manager(ev))
+            asked.clear()
+            with mock.patch.object(execwatch, "_stat", lambda pid: (1, 150)):
+                self.assertFalse(execwatch._parent_is_manager(ev))       # nació después que su hijo: otro
+            self.assertEqual(asked, [])
+            births = iter([(1, 50), (1, 60)])
+            with mock.patch.object(execwatch, "_stat", lambda pid: next(births)):
+                self.assertFalse(execwatch._parent_is_manager(ev))       # reutilizado mientras se miraba
+            with mock.patch.object(execwatch, "_stat", lambda pid: None):
+                self.assertTrue(execwatch._parent_is_manager(ev))        # sin /proc: como antes
+            self.assertTrue(execwatch._parent_is_manager({"pid": 1, "ppid": 4194501}))   # sin inicio: como antes
+        self.assertFalse(execwatch._parent_is_manager({"pid": 1, "start": 5}))
+
+    def test_the_account_of_a_findings_process_comes_from_that_process(self):
+        from arx.modules import intrusion, procsig
+        f = {"kind": "cryptominer", "target": {"pid": 4194502, "start": 10}}
+        with mock.patch.object(intrusion, "_owner_of_pid", lambda pid: "ana"):
+            for births, want in (([10, 10], "ana"), ([11], None), ([None, None], "ana"), ([10, 11], None)):
+                it = iter(births)
+                with mock.patch.object(procsig, "birth_of", lambda pid: next(it)):
+                    self.assertEqual(intrusion.actor_of(f)[0], want, births)
+            with mock.patch.object(procsig, "birth_of", lambda pid: 99):
+                self.assertEqual(intrusion.actor_of({"kind": "cryptominer", "target": {"pid": 4194502}})[0], "ana")
+
+
+class TheFakeProcIsolation(unittest.TestCase):
+    """tests/_fakeproc: un pid inventado no tiene /proc; este proceso, sus hilos, sus hijos y el 1 sí (los de verdad)."""
+
+    def test_only_what_belongs_to_the_test_is_real(self):
+        import _fakeproc
+        self.assertTrue(_fakeproc._gone("/proc/4194300/environ"))   # por encima de PID_MAX_LIMIT: nunca de nadie
+        self.assertFalse(_fakeproc._gone(f"/proc/{os.getpid()}/stat"))
+        self.assertFalse(_fakeproc._gone("/proc/1/comm"))
+        self.assertFalse(_fakeproc._gone("/proc/self/stat"))
+        self.assertFalse(_fakeproc._gone("/etc/hostname"))
+
+    @unittest.skipUnless(os.path.isdir("/proc/self"), "sin /proc")
+    def test_a_child_of_the_test_is_real(self):
+        import _fakeproc
+        child = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(5)"])
+        self.addCleanup(child.wait)
+        self.addCleanup(child.kill)
+        self.assertFalse(_fakeproc._gone(f"/proc/{child.pid}/stat"))
+
+    def test_inside_an_isolated_test_a_made_up_pid_has_no_proc(self):
+        import _fakeproc
+        _fakeproc.isolate(self)
+        for path in ("/proc/4194300/environ", "/proc/4194300"):
+            with self.assertRaises(FileNotFoundError):
+                open(path, "rb")
+            with self.assertRaises(FileNotFoundError):
+                os.stat(path)
+        self.assertFalse(os.path.exists("/proc/4194300/exe"))
+        self.assertFalse(os.access("/proc/4194300/exe", os.R_OK))
+        with mock.patch("builtins.open", mock.mock_open(read_data="x")):   # los dobles de la prueba, por encima
+            with open("/proc/4194300/comm") as f:
+                self.assertEqual(f.read(), "x")
+        self.assertIsInstance(os.listdir(), list)        # sin ruta (el directorio actual), como siempre
+        with os.scandir() as it:
+            list(it)
+        with self.assertRaises(FileNotFoundError):       # la ruta por nombre, también
+            open(file="/proc/4194300/stat")
+        with self.assertRaises(FileNotFoundError):
+            os.stat(path="/proc/4194300")
+
+
 class TheRunnerSaysWhatIsInside(unittest.TestCase):
+    def test_a_leftover_comes_with_the_test_it_appeared_in(self):
+        import run_tests
+        base = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, base, True)
+        self.addCleanup(run_tests._APPEARED.clear)
+
+        class T(unittest.TestCase):
+            def test_a_clean(self):
+                pass
+
+            def test_b_leaves(self):
+                os.makedirs(os.path.join(base, "tmpleft0001", "s"))
+
+            def test_c_clean(self):
+                pass
+
+        class R(run_tests._EnvResult):
+            pass
+        R.base = base
+        suite = unittest.TestSuite(T(n) for n in ("test_a_clean", "test_b_leaves", "test_c_clean"))
+        unittest.TextTestRunner(stream=io.StringIO(), resultclass=R).run(suite)
+        os.makedirs(os.path.join(base, "tmplate0002"))    # lo que llega después de la última
+        with contextlib.redirect_stderr(io.StringIO()) as err:
+            lines = run_tests._say_leftovers(base)
+        by = {line.split(": ", 1)[0].rsplit(" ", 1)[-1]: line for line in lines}
+        self.assertEqual(sorted(by), ["tmplate0002", "tmpleft0001"])
+        self.assertTrue(by["tmpleft0001"].endswith("T.test_b_leaves"))
+        self.assertIn("apareció durante ninguna prueba", by["tmplate0002"])
+        self.assertIn("tmpleft0001", err.getvalue())
+
     def test_a_leftover_comes_with_what_it_holds(self):
         import run_tests
         base = tempfile.mkdtemp()

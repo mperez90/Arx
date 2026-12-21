@@ -924,10 +924,9 @@ def rename_noreplace(src_dirfd: int, src_name: str, dst_dirfd: int, dst_name: st
     """Revisión L4 (B2): un `rename` que NUNCA pisa lo que haya en el destino (renameat2 con RENAME_NOREPLACE; sin él,
     link + unlink, que tampoco pisa). Lanza OSError (EEXIST si ya hay algo; EXDEV entre montajes)."""
     import ctypes
-    import ctypes.util
     if sys.platform.startswith("linux"):
-        if _libc["h"] is None:
-            _libc["h"] = ctypes.CDLL(ctypes.util.find_library("c") or None, use_errno=True)
+        if _libc["h"] is None:   # los símbolos del intérprete (dlopen(NULL)): sin find_library, que lanza ldconfig -p
+            _libc["h"] = ctypes.CDLL(None, use_errno=True)
         fn = getattr(_libc["h"], "renameat2", None)
         if fn is not None:
             if fn(src_dirfd, os.fsencode(src_name), dst_dirfd, os.fsencode(dst_name), _RENAME_NOREPLACE) == 0:

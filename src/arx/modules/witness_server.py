@@ -630,6 +630,11 @@ class Witness:
             elif why == "upgrade":
                 a["expect"] = {"why": "restart", "until": now + UPGRADE_GRACE_S}
                 self.event(a, tr("Arx is being upgraded"))
+            elif why == "memory":
+                # el guardián se reinició solo por su memoria (su ExecStopPost lo comprobó con el gate): vuelve en
+                # segundos; si no vuelve en el plazo, el silencio se avisa como siempre
+                a["expect"] = {"why": "restart", "until": now + RESTART_GRACE_S}
+                self.alert(a, "med", None, tr("Arx restarted itself because of its memory: it should be back in seconds"))
             elif why == "shutdown":
                 a["expect"] = {"why": "shutdown", "until": now + REBOOT_GRACE_S, "since": now}
                 self.event(a, tr("the host is shutting down or rebooting"))

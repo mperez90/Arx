@@ -31,7 +31,6 @@ ahora no vale para medir nada.
 from __future__ import annotations
 
 import ctypes
-import ctypes.util
 import os
 import secrets
 import threading
@@ -170,24 +169,49 @@ TIME_ERROR = 5
 
 TIMESYNC_FLAG = "/run/systemd/timesync/synchronized"
 SYNCED_CACHE_S = 60.0
+# «sincronizado» cambia muy de tarde en tarde. Con el sandbox negando adjtimex, cada minuto era un
+# `ldconfig -p` (find_library) y, con chrony, un `timedatectl show` que además despierta a systemd-timedated por D-Bus.
+# Ahora la biblioteca se abre una vez, un adjtimex negado (EPERM: ProtectClock) no se vuelve a intentar en este proceso,
+# y la respuesta de timedated vale SYNCED_YES_S mientras diga «sí» y el reloj no dé un salto (la diferencia entre la
+# pared y el monotónico se mueve más de STEP_S): un paso del reloj vuelve a preguntar en la vuelta siguiente.
+SYNCED_YES_S = 3600.0
+STEP_S = 1.0
 _synced_cache: dict = {}
+_libc: dict = {"h": None, "denied": False}
+
+
+def _libc_handle():
+    """libc, una vez por proceso y sin lanzar nada: los símbolos del propio intérprete (dlopen(NULL)) o libc.so.6."""
+    if _libc["h"] is None:
+        for name in (None, "libc.so.6"):
+            try:
+                h = ctypes.CDLL(name, use_errno=True)
+                h.adjtimex   # noqa: B018 - que exista
+            except (OSError, AttributeError):
+                continue
+            _libc["h"] = h
+            break
+    return _libc["h"]
 
 
 def _adjtimex() -> bool | None:
     """adjtimex(2) con modes=0 solo lee: TIME_ERROR (5) = sin sincronizar (STA_UNSYNC). None si no se puede preguntar:
     fuera de Linux, o dentro del servicio de Arx, donde ProtectClock=yes (y el seccomp de @clock) lo niegan con EPERM
-    (revisión N4: synced() quedaba siempre en False en producción)."""
-    try:
-        libc = ctypes.CDLL(ctypes.util.find_library("c") or "libc.so.6", use_errno=True)
-        fn = libc.adjtimex
-    except (OSError, AttributeError):
+    (revisión N4: synced() quedaba siempre en False en producción). Negado una vez, negado para todo el proceso."""
+    if _libc["denied"]:
+        return None
+    libc = _libc_handle()
+    if libc is None:
+        _libc["denied"] = True
         return None
     buf = ctypes.create_string_buffer(512)   # struct timex (208 bytes en 64 bits) con modes = 0
     try:
-        rc = fn(buf)
+        rc = libc.adjtimex(buf)
     except OSError:
         return None
     if rc < 0:
+        if ctypes.get_errno() in (1, 38):    # EPERM (el sandbox), ENOSYS: no cambia en la vida del proceso
+            _libc["denied"] = True
         return None
     return rc != TIME_ERROR
 
@@ -209,21 +233,28 @@ def _timedatectl() -> bool | None:
     return True if v == "yes" else False if v == "no" else None
 
 
+def _offset() -> float:
+    return time.time() - time.monotonic()
+
+
 def synced() -> bool:
     """¿Está sincronizado el reloj del sistema? adjtimex primero; si lo niega el sandbox, la marca de
     systemd-timesyncd y, si no, timedated (NTPSynchronized, que lee adjtimex fuera del sandbox y vale también con
-    chrony). Sin forma de saberlo, se da por bueno (lo que importa ya va por tiempo observado). Un minuto de caché."""
-    now = time.monotonic()
+    chrony). Sin forma de saberlo, se da por bueno (lo que importa ya va por tiempo observado). Un minuto de caché; lo
+    que dijo timedated, una hora mientras diga «sí» y el reloj no salte."""
+    now, off = time.monotonic(), _offset()
     hit = _synced_cache.get("v")
-    if hit is not None and now - hit[0] < SYNCED_CACHE_S:
-        return hit[1]
-    got = _adjtimex()
+    if hit is not None:
+        ttl = SYNCED_YES_S if hit[2] == "timedated" and hit[1] else SYNCED_CACHE_S
+        if now - hit[0] < ttl and abs(off - hit[3]) < STEP_S:
+            return hit[1]
+    got, src = _adjtimex(), "adjtimex"
     if got is None and os.path.exists(TIMESYNC_FLAG):
-        got = True
+        got, src = True, "timesyncd"
     if got is None:
-        got = _timedatectl()
+        got, src = _timedatectl(), "timedated"
     v = True if got is None else got
-    _synced_cache["v"] = (now, v)
+    _synced_cache["v"] = (now, v, src if got is not None else None, off)
     return v
 
 

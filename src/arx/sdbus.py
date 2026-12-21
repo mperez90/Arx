@@ -737,6 +737,20 @@ def _text(name: str, v) -> str:
     return ""
 
 
+# la interfaz del tipo de unidad, por su sufijo: ahí viven las propiedades de recursos (MemoryHigh, TasksMax…) y las
+# propias del tipo (MainPID en Service, Listen en Socket). Revisión R1 de rendimiento: preguntar siempre por Service
+# dejaba sin respuesta a un slice (system.slice: sus topes están en …systemd1.Slice)
+_TYPE_IFACES = {"service": "Service", "slice": "Slice", "scope": "Scope", "socket": "Socket", "mount": "Mount",
+                "swap": "Swap", "timer": "Timer", "path": "Path", "automount": "Automount", "device": "Device",
+                "target": "Target"}
+
+
+def type_iface(unit: str) -> str:
+    """«arx.service» → org.freedesktop.systemd1.Service; «system.slice» → …Slice (sin sufijo conocido, Service)."""
+    kind = unit.rsplit(".", 1)[-1] if "." in unit else ""
+    return "org.freedesktop.systemd1." + _TYPE_IFACES.get(kind, "Service")
+
+
 def _show_once(units: tuple[str, ...], props: tuple[str, ...], path: str, deadline: float) -> dict:
     out = {}
     with _session(path, deadline) as (s, nxt):
@@ -745,7 +759,7 @@ def _show_once(units: tuple[str, ...], props: tuple[str, ...], path: str, deadli
             got = _get_all(s, nxt(), obj, "org.freedesktop.systemd1.Unit", deadline)
             if any(p not in got for p in props):
                 try:
-                    got = {**_get_all(s, nxt(), obj, "org.freedesktop.systemd1.Service", deadline), **got}
+                    got = {**_get_all(s, nxt(), obj, type_iface(unit), deadline), **got}
                 except Refused:
                     pass
             out[unit] = {p: _text(p, got[p]) for p in props if p in got}
@@ -764,6 +778,32 @@ def show_many(units, props: tuple[str, ...], path: str = PRIVATE) -> dict | None
             if time.monotonic() >= deadline:
                 return None
             continue                    # la carrera de BEGIN (o una conexión cortada): otra conexión
+        except (OSError, ValueError, IndexError, KeyError, TypeError, struct.error, RecursionError, Error):
+            return None
+    return None
+
+
+def show_raw(units, props: tuple[str, ...], iface: str = "org.freedesktop.systemd1.Unit",
+             path: str = PRIVATE) -> dict | None:
+    """{unidad: {propiedad: valor tal cual}} de una interfaz de systemd (p. ej. Socket: `Listen`, a(ss)), por una sola
+    conexión; una unidad sin esa interfaz (o que no existe) no sale. None si no se pudo preguntar."""
+    units = tuple(units)
+    deadline = time.monotonic() + DEADLINE_S
+    for _ in range(TRIES):
+        try:
+            out = {}
+            with _session(path, deadline) as (s, nxt):
+                for unit in units:
+                    try:
+                        got = _get_all(s, nxt(), unit_path(unit), iface, deadline)
+                    except Refused:
+                        continue
+                    out[unit] = {p: got[p] for p in props if p in got}
+            return out
+        except (TimeoutError, socket.timeout, Closed, ConnectionError):
+            if time.monotonic() >= deadline:
+                return None
+            continue
         except (OSError, ValueError, IndexError, KeyError, TypeError, struct.error, RecursionError, Error):
             return None
     return None

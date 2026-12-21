@@ -1181,7 +1181,7 @@ class SshWhileTheDiskRests(t._Clean):
         def run(argv, **kw):
             calls.append(argv)
             return mock.Mock(returncode=0, stdout="", stderr="")
-        with mock.patch.object(self.sensors.shutil, "which", lambda name: "/usr/bin/journalctl"), \
+        with mock.patch.object(self.sensors.runcmd, "tool", lambda name: "/usr/bin/journalctl"), \
                 mock.patch.object(self.sensors, "JOURNAL_SOCKET", self.d), \
                 mock.patch.object(self.sensors, "_follow_drain", lambda: None), \
                 mock.patch.object(self.sensors.runcmd, "run", run):
@@ -1633,6 +1633,9 @@ class TheWatchWaitsForTheGatesDirectories(t._Clean):
 
             def install(self):
                 pass
+
+            def poll(self):
+                pass
         self.addCleanup(config.disk_rest, False)
         self.addCleanup(config._rest.update, held=None)
         out = []
@@ -1808,7 +1811,7 @@ class NoMaintenanceScopeWhileTheDiskRests(t._Clean):
 
     def test_it_waits_for_the_disk(self):
         from arx.modules import maintenance
-        with mock.patch.object(maintenance.shutil, "which", lambda name: "/usr/bin/systemd-run"):
+        with mock.patch.object(maintenance.runcmd, "tool", lambda name: "/usr/bin/systemd-run"):
             config.disk_rest(True)
             with self.assertRaises(maintenance.MaintenanceUnavailable):
                 maintenance._scope_launch(["dpkg-query", "-S", "/x"], "/", {})
