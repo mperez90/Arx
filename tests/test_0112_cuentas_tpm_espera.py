@@ -1,0 +1,158 @@
+"""0.1.2 · el gate que arranca con el TPM sin contestar («unavailable»): del disco toma solo lo que no afloja, el aviso
+es alto y el vigilante espera a que se compruebe; comprobado el estado, lo del disco se mira frente a lo sellado.
+Corre con:  python3 scripts/run_tests.py
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import json  # noqa: E402
+import struct  # noqa: E402
+import sys  # noqa: E402
+import time  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(__file__))
+
+from arx import config, tpmseal as T  # noqa: E402
+from arx.modules import selfprotect  # noqa: E402
+from _cuentas_fake import _Gate  # noqa: E402
+from _tpm2fake import FakeTPM2, patch_tpm  # noqa: E402
+
+
+class Counter:
+    """El contador de Arx en un TPM de mentira: NV_ReadPublic, NV_DefineSpace, NV_Increment y NV_Read."""
+
+    def __init__(self):
+        self.nv: dict[int, int | None] = {}
+
+    def xfer(self, cmd: bytes):
+        _tag, _size, cc = struct.unpack(">HII", cmd[:10])
+        body = cmd[10:]
+        if cc == T.CC_NV_READPUBLIC:
+            return (0, b"") if struct.unpack(">I", body[:4])[0] in self.nv else (0x18B, b"")
+        if cc == T.CC_NV_DEFINE:
+            p = 8 + struct.unpack(">I", body[4:8])[0]
+            p += 2 + struct.unpack(">H", body[p:p + 2])[0]
+            idx = struct.unpack(">I", body[p + 2:p + 6])[0]
+            if idx in self.nv:
+                return 0x14C, b""
+            self.nv[idx] = None
+            return 0, b""
+        idx = struct.unpack(">I", body[4:8])[0]
+        if idx not in self.nv:
+            return 0x18B, b""
+        if cc == T.CC_NV_INCREMENT:
+            self.nv[idx] = (self.nv[idx] or 0) + 1
+            return 0, b""
+        if cc == T.CC_NV_READ:
+            if self.nv[idx] is None:
+                return T.RC_NV_UNINITIALIZED, b""
+            return 0, struct.pack(">I", 10) + struct.pack(">H", 8) + struct.pack(">Q", self.nv[idx]) + b"\0" * 5
+        return 0x143, b""
+
+
+class Silent:
+    """El transporte del TPM de mentira; con `down`, cada CreatePrimary contesta TPM_RC_RETRY."""
+
+    def __init__(self, fake: FakeTPM2):
+        self.fake, self.down = fake, False
+
+    def __call__(self, _t, cmd: bytes) -> bytes:
+        if self.down and struct.unpack(">I", cmd[6:10])[0] == T.CC_CREATE_PRIMARY:
+            return struct.pack(">HII", T.TPM_ST_NO_SESSIONS, 10, 0x922)
+        return self.fake.raw(cmd)
+
+
+class _Waiting(_Gate):
+    def setUp(self):
+        super().setUp()
+        tpm = Counter()
+        counter = T.NVCounter(device="/dev/fake-tpm")
+        counter._xfer = tpm.xfer
+        p = mock.patch.dict(T._nv, {"counter": counter, "why": None})
+        p.start()
+        self.addCleanup(p.stop)
+        self.fake = FakeTPM2()
+        self.net = Silent(self.fake)
+        patch_tpm(self, self.fake, raw=self.net)
+        counter.ensure()
+
+    def _restart_silent(self):
+        self.start()
+        self.k.close()
+        T._keys.clear()
+        self.net.down = True
+        self.start()
+        self.assertEqual(self.k.auth_seal, "unavailable")
+        return self.k
+
+    def _back(self):
+        self.net.down = False
+        self.k._recheck_auth(now=10 ** 10)
+
+    def _said(self, *actions):
+        return [e for e in self.k.events if e["action"] in actions]
+
+
+class TheGateWaitingForTheTPM(_Waiting):
+    def test_meanwhile_the_disk_counts_only_for_what_does_not_loosen(self):
+        disk = config.load_config()
+        self._restart_silent()
+        self.assertEqual(self.k.files["config"], selfprotect.without_loosening(disk))
+        self.assertTrue(selfprotect.settings(selfprotect.gate_config())["enabled"])
+        self.assertTrue(selfprotect.gate_config()["accounts"]["require_key"])
+        self.assertEqual(self._said("self_state_tampered", "self_state_gone"), [])
+
+    def test_the_notice_that_the_tpm_did_not_answer_is_high(self):
+        self._restart_silent()
+        self.assertEqual(len(self._said("self_state_unchecked")), 1)
+        found = selfprotect.findings([{"action": "self_state_unchecked", "at": 0}])
+        self.assertEqual([x["sev"] for x in found], ["high"])
+
+    def test_the_watcher_waits_for_the_check_before_telling(self):
+        self._restart_silent()
+        t0 = time.monotonic()
+        for dt in (0, selfprotect.WATCH_GRACE_S + 1, selfprotect.WATCH_GRACE_S * 3):
+            self.k.watch_files(now=t0 + dt)
+        self.assertEqual(self._said("self_state_tampered"), [])
+
+    def test_once_checked_what_matches_the_seal_comes_back_from_the_disk(self):
+        disk = config.load_config()
+        self._restart_silent()
+        self._back()
+        self.assertEqual(self.k.auth_seal, "ok")
+        self.assertEqual(self.k.files["config"], disk)
+        self.assertEqual(self.k.sealed["verdict"], "ok")
+        t0 = time.monotonic()
+        for dt in (0, selfprotect.START_GRACE_S + 1):
+            self.k.watch_files(now=t0 + dt)
+        self.assertEqual(self._said("self_state_tampered"), [])
+        self.assertEqual(sorted(self.k.accts["accounts"]), ["ana", "luis", "mperez"])
+
+    def test_what_an_account_vouched_for_meanwhile_stays(self):
+        self._restart_silent()
+        vouched = {**self.k.files["config"], "note": "vouched"}
+        self.k.files["config"] = vouched
+        self._back()
+        self.assertEqual(self.k.files["config"], vouched)
+
+    def test_what_only_hardens_since_the_seal_is_taken_from_the_disk(self):
+        self.start()
+        self.k.close()
+        p = config.config_path()
+        d = json.loads(p.read_text())
+        d.setdefault("accounts", {})["require_key"] = True
+        p.write_text(json.dumps(d))
+        T._keys.clear()
+        self.net.down = True
+        self.start()
+        self._back()
+        self.assertEqual(self.k.files["config"], d)
+        self.assertEqual(self._said("self_state_tampered"), [])
+
+
+if __name__ == "__main__":
+    import unittest
+    unittest.main()

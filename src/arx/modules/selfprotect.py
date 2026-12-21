@@ -268,9 +268,10 @@ def gate_config() -> dict:
     """La configuración con la que arranca el gate y que hace cumplir (Y3, U4, W4): la que tiene avalada. config.json
     con el cargador estricto si es lo sellado, o si lo que cambió solo endurece o es contabilidad; si cambió con el gate
     parado y pide cuenta, o no se puede leer, lo sellado. Sin nada sellado, el disco (o lo más estricto si no se lee).
-    W5: con el estado falsificado o desaparecido, del disco solo lo que no afloja."""
+    W5: con el estado falsificado o desaparecido, del disco solo lo que no afloja; también mientras el TPM no deja
+    comprobarlo («unavailable»: al comprobarlo, el gate vuelve a mirar el disco frente a lo sellado)."""
     verdict, body = _state_at_start()
-    if verdict in NO_REFERENCE:
+    if verdict in STRICT_AT_START:
         try:
             return without_loosening(read_capped(config.config_path()))
         except (ValueError, RecursionError):
@@ -297,6 +298,7 @@ def sealed_config() -> dict | None:
 
 SEALED_GOOD = ("ok", "plain", "unsealed")   # un estado del gate que se puede creer (con o sin TPM)
 NO_REFERENCE = ("forged", "gone", "reinstalled")   # W5/F1: sin referencia: del disco, solo lo que no afloja
+STRICT_AT_START = NO_REFERENCE + ("unavailable",)   # al arrancar, del disco solo lo que no afloja
 STATE_SEALED_KIND = "gate_state_sealed"      # W5: en el registro encadenado, el primer sellado del estado del gate
 
 
@@ -4316,8 +4318,9 @@ class Keeper:
 
     def _recheck_auth(self, now: float | None = None) -> None:
         """A1: el estado que no se pudo comprobar al arrancar (el TPM no contestaba), otra vez, cada AUTH_RECHECK_S.
-        Si resulta bueno, se levanta la espera de lo remoto y se toman sus contadores sk-; si no, se dice como al
-        arrancar (falsificado, de antes o la llave perdida) y lo remoto sigue esperando."""
+        Si resulta bueno, se levanta la espera de lo remoto, se toman sus contadores sk- y lo del disco se mira frente a
+        lo sellado; si no, se dice como al arrancar (falsificado, de antes o la llave perdida), lo remoto sigue
+        esperando y del disco sigue sin tomarse lo que afloja."""
         raw = getattr(self, "_auth_recheck", None)
         now = time.time() if now is None else now
         if raw is None or now - getattr(self, "_auth_recheck_at", 0.0) < AUTH_RECHECK_S:
@@ -4346,6 +4349,7 @@ class Keeper:
                 self.auth.setdefault("sk_counters", {}).update(v)
             if (self.auth.get("prudent") or {}).get("why") == "unavailable":
                 self.auth.pop("prudent", None)
+            self._after_waiting(verdict, d, now)
         if getattr(self, "_auth_nv", None) is None:
             cur = tpmseal.nv_read()
             if cur is not None:
@@ -4353,6 +4357,55 @@ class Keeper:
         self._persist_auth()
         if getattr(self, "_auth_nv", None) is not None:
             tpmseal.state_commit({"tpm": {"nv": self._auth_nv}})
+
+    def _after_waiting(self, verdict: str, d: dict, now: float) -> None:
+        """El estado que no se pudo comprobar al arrancar ya se comprobó y es bueno: lo que se tomó del disco sin aflojar
+        se mira ahora frente a lo sellado, como en un arranque con el TPM contestando (lo que coincide o solo endurece,
+        del disco; lo demás, lo sellado, y el aviso crítico de «cambiado con el gate parado»). Lo que una cuenta avaló
+        mientras tanto se queda como está."""
+        with self.state_lock:
+            sealed = self.__dict__.setdefault("sealed", {})
+            sealed["verdict"] = verdict
+            for k in ("accounts_photo", "photos"):
+                if isinstance(d.get(k), dict):
+                    sealed[k] = d.get(k)
+            if d.get("reseal") and _reseal_valid(d.get("reseal")):
+                sealed["reseal"] = d.get("reseal")
+            photos = {} if sealed.get("reseal") else (sealed.get("photos") or {})
+            held, self._strict_files = dict(getattr(self, "_strict_files", None) or {}), {}
+            out = []
+            for key, strict in held.items():
+                if self.files.get(key) != strict:
+                    continue
+                try:
+                    cur = read_watched(key)
+                except Exception:  # noqa: BLE001
+                    cur = None
+                if key in photos and cur != photos[key] and not (not _unreadable(cur)
+                                                                 and self._hardens_from(key, photos[key], cur)):
+                    self.files[key] = photos[key]
+                    if not _unreadable(cur):
+                        self.watch[key] = {"sig": None, "since": 0.0, "told": _cur_digest(cur)}
+                        what = config_suspicious(photos.get(key), cur) if key == "config" else \
+                            _remote_differ(photos.get(key), cur) if key == "remote" else []
+                        out.append({"at": now, "action": "self_state_tampered", "file": key,
+                                    "what": [str(x)[:60] for x in what[:12]], "by": None, "while_stopped": True})
+                    continue
+                self.files[key] = UNKNOWN if _unreadable(cur) else cur
+                self.watch[key] = {"sig": None, "since": 0.0, "told": None}
+            waiting, self._accts_waiting = getattr(self, "_accts_waiting", None), None
+            strict_accts, self._accts_strict = getattr(self, "_accts_strict", None), None
+            if waiting is not None and strict_accts is not None and self.accts == strict_accts:
+                self.accts, self.accts_unknown = waiting
+                early, self._early_events = self.__dict__.get("_early_events"), []
+                try:
+                    self._accounts_against_seal()
+                    out.extend(self._early_events)
+                finally:
+                    self._early_events = early if early is not None else []
+        if out:
+            with self.lock:
+                self.events.extend(out)
 
     def _auth_summary(self) -> dict:
         """Para el testigo (verificación S-N9): lo que no debe bajar entre un arranque del gate y el siguiente, sin
@@ -5145,7 +5198,9 @@ class Keeper:
         el disco, que se sella de nuevo."""
         sealed = (getattr(self, "sealed", None) or {}) if against_seal else {}
         photos = {} if sealed.get("reseal") else (sealed.get("photos") or {})   # W2: tras bajar o quitar con permiso
-        no_reference = sealed.get("verdict") in NO_REFERENCE
+        no_reference = sealed.get("verdict") in STRICT_AT_START
+        waiting = sealed.get("verdict") == "unavailable"   # el TPM no deja comprobar el estado todavía
+        self._strict_files = {}
         stopped = []
         for key in [k for k in WATCHED if k != "accounts"]:
             try:
@@ -5161,6 +5216,10 @@ class Keeper:
                     self.files[key] = without_loosening(cur if isinstance(cur, dict) else {})
                 else:
                     self.files[key] = cur if self._hardens_from(key, None, cur) else UNKNOWN
+                if waiting:
+                    # lo que difiera del disco no se avisa aún: se vuelve a mirar al comprobar el estado (con START_GRACE_S
+                    # de margen; si el TPM sigue sin contestar, el vigilante lo dice después)
+                    self._strict_files[key] = self.files[key]
                 continue
             if key in photos and cur != photos[key] and not (not _unreadable(cur)
                                                              and self._hardens_from(key, photos[key], cur)):
@@ -5171,7 +5230,8 @@ class Keeper:
             # Y2: lo que el cargador estricto no acepta nunca es la foto: queda «desconocido» (de él se lee lo más
             # estricto) y el vigilante avisa en su primer repaso (su marca no es esa foto)
             self.files[key] = UNKNOWN if _unreadable(cur) else cur
-        self.watch = {}
+        self.watch = {key: {"sig": None, "since": time.monotonic(), "told": None, "grace": START_GRACE_S}
+                      for key in self._strict_files}
         defer = bool(stopped) and self._relay_alive()
         for key, cur in stopped:
             if defer:
@@ -5199,10 +5259,16 @@ class Keeper:
     def _accounts_against_seal(self) -> None:
         """Al arrancar: las cuentas del disco frente a las que el gate dejó selladas. Distintas (cambiadas con el gate
         parado), o que faltan o no se leen: el gate sigue con las suyas, con o sin TPM (se puede entrar, y revert rehace
-        el fichero), y avisa en crítico. Tras una bajada o una retirada con permiso (W2), el disco."""
+        el fichero), y avisa en crítico. Tras una bajada o una retirada con permiso (W2), el disco. Sin poder comprobar
+        el estado todavía, como sin referencia; lo del disco queda aparte para mirarlo al comprobarlo."""
         sealed = getattr(self, "sealed", None) or {}
-        if sealed.get("verdict") in NO_REFERENCE:
+        if sealed.get("verdict") in STRICT_AT_START:
+            if sealed.get("verdict") == "unavailable":
+                self._accts_waiting = (json.loads(json.dumps(self.accts)),
+                                       dict(self.accts_unknown) if self.accts_unknown is not None else None)
             out = self._accounts_without_reference()
+            if sealed.get("verdict") == "unavailable":
+                self._accts_strict = json.loads(json.dumps(self.accts))
             if out:
                 self.__dict__.setdefault("_early_events", []).append(
                     {"at": time.time(), "action": "self_state_tampered", "file": "accounts", "what": out, "by": None})
@@ -7400,12 +7466,13 @@ def findings(events: list[dict]) -> list[dict]:
                         "fp_key": f"self_tamper|tpm|{e.get('exe')}"})
             continue
         if a == "self_state_unchecked":
-            # A1: no es un ataque por sí mismo: el TPM no contestó al arrancar el gate (se vuelve a mirar)
-            out.append({"sev": "med", "kind": "self_tamper",
+            # A1: el TPM no contestó al arrancar el gate (se vuelve a mirar); mientras, del disco solo lo que no afloja
+            out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("the TPM did not answer when the gate started: its saved state is checked as "
-                                     "soon as it does; meanwhile the remote channels wait"),
+                                     "soon as it does; meanwhile the remote channels wait and self-protection takes "
+                                     "from the disk only what does not loosen it"),
                         "why": tr("a TPM busy or in self-test answers a little later; if it does not come back, "
-                                  "check the TPM device"),
+                                  "check the TPM device and which processes have it open"),
                         "fp_key": f"self_tamper|tpm_unchecked|{int(float(e.get('at') or 0)) // 3600}"})
             continue
         if a == "self_tpm_held":

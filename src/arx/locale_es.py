@@ -9303,11 +9303,13 @@ ES = {
     "read the key that unlocks what Arx seals in the TPM":
         "leer la llave que abre lo que Arx sella en el TPM",
     "the TPM did not answer when the gate started: its saved state is checked as soon as it does; meanwhile the "
-    "remote channels wait":
+    "remote channels wait and self-protection takes from the disk only what does not loosen it":
         "el TPM no contestó al arrancar el gate: su estado guardado se comprueba en cuanto conteste; mientras, los "
-        "canales remotos esperan",
-    "a TPM busy or in self-test answers a little later; if it does not come back, check the TPM device":
-        "un TPM ocupado o en autoprueba contesta un poco después; si no vuelve, revisa el dispositivo del TPM",
+        "canales remotos esperan y la autoprotección toma del disco solo lo que no la afloja",
+    "a TPM busy or in self-test answers a little later; if it does not come back, check the TPM device and which "
+    "processes have it open":
+        "un TPM ocupado o en autoprueba contesta un poco después; si no vuelve, revisa el dispositivo del TPM y qué "
+        "procesos lo tienen abierto",
     "TPM storage key {fpr} (trusted on first use)":
         "llave de almacenamiento del TPM {fpr} (confiada al primer uso)",
     "other TPM users here: {names}":

@@ -249,7 +249,7 @@ class A1_TheGateWaitsForTheTpm(unittest.TestCase):
         self.assertEqual(k2.auth_seal, "unavailable")
         self.assertFalse(any(e["action"] in ("self_state_tampered", "self_state_key_lost") for e in k2.events))
         self.assertTrue(any(e["action"] == "self_state_unchecked" for e in k2.events))
-        self.assertEqual(selfprotect.findings([{"action": "self_state_unchecked", "at": 0}])[0]["sev"], "med")
+        self.assertEqual(selfprotect.findings([{"action": "self_state_unchecked", "at": 0}])[0]["sev"], "high")
         req = {"account": "mperez", "perm": "read", "channel": "telegram", "code": "000000", "mode": "code"}
         self.assertEqual(accounts.verify_request(k2.accts, k2.auth, req)[0], "locked")
         self.net.rc = None
