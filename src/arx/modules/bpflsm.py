@@ -1574,7 +1574,7 @@ def link_program(lfd: int) -> tuple[int, bytes, bytes]:
     """De un descriptor de un enlace de LSM: un descriptor de su programa, bpf_link_info y bpf_prog_info. OSError si no
     es un enlace de LSM (otra clase de objeto, otro tipo de enlace o de programa)."""
     try:
-        with open(f"/proc/self/fdinfo/{lfd}", encoding="ascii", errors="replace") as f:
+        with open(f"/proc/self/fdinfo/{lfd}", encoding="ascii", errors="replace", newline="\n") as f:
             text = f.read(4096)
     except OSError as e:
         raise BpfError(e.errno or 0, "no fdinfo") from e
