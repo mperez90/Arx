@@ -2866,7 +2866,8 @@ def run_service(cfg: dict | None = None) -> int:
                         g.bpf_sync()       # servicios nuevos o parados: el mapa del núcleo al día
                 sig_now = _cfg_sig()
                 due = time.monotonic() - last_files > REMARK_FILES_S
-                if sig_now == cfg_sig and not due:
+                refresh, keeper.cfg_refresh = getattr(keeper, "cfg_refresh", False), False
+                if sig_now == cfg_sig and not due and not refresh:
                     continue           # nada cambió: ni se lee la configuración ni se repasa nada
                 cfg_sig = sig_now
                 if due:

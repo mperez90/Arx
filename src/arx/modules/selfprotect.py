@@ -5090,6 +5090,7 @@ class Keeper:
                     out.extend(self._early_events)
                 finally:
                     self._early_events = early if early is not None else []
+            self.cfg_refresh = True         # la configuración que hace cumplir, al día sin esperar al repaso de 2 min
         if out:
             with self.lock:
                 self.events.extend(out)

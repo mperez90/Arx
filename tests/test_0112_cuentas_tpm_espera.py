@@ -132,6 +132,7 @@ class TheGateWaitingForTheTPM(_Waiting):
             self.k.watch_files(now=t0 + dt)
         self.assertEqual(self._said("self_state_tampered"), [])
         self.assertEqual(sorted(self.k.accts["accounts"]), ["ana", "luis", "mperez"])
+        self.assertTrue(self.k.cfg_refresh)                                  # lo que hace cumplir, al día ya
 
     def test_what_an_account_vouched_for_meanwhile_stays(self):
         self._restart_silent()

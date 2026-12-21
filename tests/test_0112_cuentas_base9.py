@@ -360,6 +360,27 @@ class TheWitnessKnowsAboutWhatIsSealed(_Restart):
                                   {"tpm": False, "sealed_start": None, "missing": True, "state": "previous"})
         self.assertEqual([a[0] for a in alerts], ["crit"])
 
+    def test_a_gate_that_could_not_check_its_state_yet_is_judged_once_it_does(self):
+        from arx.modules import witness_server as ws
+        alerts = []
+        srv = ws.Witness.__new__(ws.Witness)
+        srv.alert = lambda a, sev, key, text, **k: alerts.append(sev)
+        a = {"last": {"gate": {"started": 1, "accounts": "a", "files": "f", "auth": {"tpm": True, "sealed": "x"}}}}
+
+        def beat(auth):
+            g = {"started": 2, "accounts": "a", "files": "f", "auth": auth}
+            srv._gate_transition(a, {"gate": g})
+            a["last"]["gate"] = g
+        beat({"tpm": False, "sealed_start": None, "state": "unavailable"})
+        self.assertEqual(alerts, [])                                              # aún sin comprobar: se espera
+        beat({"tpm": True, "sealed_start": "x", "state": "ok"})
+        self.assertEqual(alerts, [])                                              # comprobado y el mismo: nada
+        a["last"]["gate"] = {"started": 2, "accounts": "a", "files": "f", "auth": {"tpm": True, "sealed": "x"}}
+        a["last"]["gate"]["started"] = 1
+        beat({"tpm": False, "sealed_start": None, "state": "unavailable"})
+        beat({"tpm": False, "sealed_start": None, "state": "forged"})
+        self.assertEqual(alerts, ["crit"])                                        # comprobado y sin el sello: crítico
+
     def test_a_tpm_key_that_no_longer_opens_is_told_by_the_gate_itself(self):
         self.assertEqual(self._transition({"tpm": True, "sealed": "x"},
                                           {"tpm": False, "sealed_start": None, "state": "key_lost"}), [])
