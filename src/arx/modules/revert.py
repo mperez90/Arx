@@ -244,18 +244,18 @@ def plan(name: str, since: float | None = None, cfg: dict | None = None, now: fl
               "why_not": None, "warnings": [], "history": len(hist), "last": dict(last)}
         if last.get("certainty") != actionlog.STRONG:
             it["default"] = False
-            it["warnings"].append(tr(WARN["weak"], why=actionlog.reasons(last)))
+            it["warnings"].append(tr("weak: {why}", why=actionlog.reasons(last)))
         by = _changed_by(last, later)
         left = still_as_left(last)
         if by is not None or left is False:
             it["default"] = False
-            it["warnings"].append(tr(WARN["changed_since"], who=printable(by or tr("someone without a record"))))
+            it["warnings"].append(tr("changed since by {who}: reverting it would undo that too", who=printable(by or tr("someone without a record"))))
         _more_cares(it, name)
         out["items"].append(it)
     try:
         from arx.modules import contain
         if name not in contain.load():
-            out["notes"].append(tr(WARN["still_active"], name=printable(name)))
+            out["notes"].append(tr("the account is not contained: what is undone it can do again (arx users contain {name})", name=printable(name)))
     except Exception:  # noqa: BLE001
         pass
     return out
@@ -282,12 +282,12 @@ def _more_cares(it: dict, name: str) -> None:
     if op in ("remove", "reinstall", "install_version"):
         drags, needed = _simulate(u)
         if needed:
-            it.update(available=False, why_not=tr(WARN["needed_by"], pkgs=", ".join(needed[:8])), default=False)
+            it.update(available=False, why_not=tr("other packages need it: {pkgs}", pkgs=", ".join(needed[:8])), default=False)
         elif drags:
             it["default"] = False
-            it["warnings"].append(tr(WARN["drags"], pkgs=", ".join(drags[:8])))
+            it["warnings"].append(tr("the package manager would also take: {pkgs}", pkgs=", ".join(drags[:8])))
         if drags is None:
-            it.update(available=False, why_not=tr(WARN["not_available"], version=printable(str(u.get("version")))),
+            it.update(available=False, why_not=tr("the version {version} is no longer in the repositories", version=printable(str(u.get("version")))),
                       default=False)
     if op in ("group_remove", "lock_account") and _would_leave_no_admin(u, name):
         it["default"] = False
