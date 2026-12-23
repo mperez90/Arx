@@ -10631,4 +10631,18 @@ ES = {
     "puts the new one in use":
         "un usuario del TPM es lo que instaló su paquete firmado, sin tocar; si actualizaste systemd, «systemctl "
         "daemon-reexec» pone en uso el nuevo",
+    '  YARA       {v}':
+        '  YARA       {v}',
+    'the yara program, without privileges or network, on the bytes Arx read':
+        'el programa yara, sin privilegios ni red, sobre los bytes que leyó Arx',
+    "Arx's own engine ({why})":
+        'el motor propio de Arx ({why})',
+    "Arx's own engine":
+        'el motor propio de Arx',
+    'the yara program could not run without privileges':
+        'el programa yara no se pudo ejecutar sin privilegios',
+    'the yara program failed':
+        'el programa yara falló',
+    'the yara program ran out of time':
+        'al programa yara se le acabó el plazo',
 }

@@ -28,7 +28,11 @@ MAX_RULES_BYTES = 2 * 1024 * 1024
 MAX_HEX_JUMP = 1024
 MAX_MATCHES = 1000
 MAX_PATTERN = 4096
-YARA_TIMEOUT_S = 30
+YARA_TIMEOUT_S = 30             # un solo plazo para todas las reglas (rev-caza-012c, Y1)
+YARA_CPU_S = 25
+YARA_MEM_MB = 1024
+NOBODY = 65534
+_last: dict = {"engine": None, "why": None}
 
 
 class YaraError(ValueError):
@@ -472,33 +476,112 @@ def remove(name: str) -> bool:
 
 
 # ── en el análisis ───────────────────────────────────────────────────────────
-def _system_yara(path: str) -> list[dict] | None:
-    """Con el programa yara instalado, él decide (todo YARA). None si no está o falla."""
+def _memfd(name: str, data: bytes) -> int:
+    """Un fichero en memoria con esos bytes (heredable: el hijo lo abre por /proc/self/fd/N)."""
+    fd = os.memfd_create(name, 0)
+    try:
+        view = memoryview(data)
+        while view:
+            view = view[os.write(fd, view):]
+        os.lseek(fd, 0, os.SEEK_SET)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _unprivileged() -> None:
+    """El hijo, antes de ejecutar yara: sin red (un espacio de red propio, vacío), con límites de CPU, memoria y
+    ficheros, sin poder ganar privilegios, y como nobody. Si algo de esto falla, el hijo no ejecuta nada."""
+    import ctypes
+    import resource
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.unshare(0x40000000) != 0:   # CLONE_NEWNET
+        os._exit(97)
+    for lim, val in ((resource.RLIMIT_CPU, YARA_CPU_S), (resource.RLIMIT_AS, YARA_MEM_MB * 1024 * 1024),
+                     (resource.RLIMIT_FSIZE, 0), (resource.RLIMIT_CORE, 0), (resource.RLIMIT_NPROC, 0)):
+        resource.setrlimit(lim, (val, val))
+    if libc.prctl(38, 1, 0, 0, 0) != 0:   # PR_SET_NO_NEW_PRIVS
+        os._exit(97)
+    os.setgroups([])
+    os.setresgid(NOBODY, NOBODY, NOBODY)
+    os.setresuid(NOBODY, NOBODY, NOBODY)
+    if os.geteuid() == 0 or os.getuid() == 0:
+        os._exit(97)
+
+
+def _system_yara(data: bytes) -> list[dict] | None:
+    """Con el programa yara instalado, él decide (todo YARA), sobre los MISMOS bytes que leyó y comprobó Arx
+    (rev-caza-012c, Y1): en un fichero en memoria que el hijo hereda (/proc/self/fd/N); las reglas también así (nobody
+    no lee el estado de Arx); un solo proceso y un solo plazo para todas; y sin privilegios (_unprivileged). None si
+    no está, si no se puede bajar de privilegios o si falla: entonces juzga el motor propio, y se dice (last())."""
     exe = runcmd.tool("yara")   # el del sistema (SYSTEM_PATH), nunca el primero del PATH del proceso
     fs = files()
+    _last.update(engine="own", why=None)
     if not exe or not fs:
         return None
+    if not hasattr(os, "memfd_create") or not hasattr(os, "setresuid") or os.geteuid() != 0:
+        _last["why"] = "unprivileged"   # sin root no se puede pasar a nobody (ni dejar la red): el motor propio
+        return None
+    fds: list[int] = []
+    try:
+        for f in fs:
+            with open(f, "rb") as fh:
+                fds.append(_memfd("arx-yara-rules", fh.read(MAX_RULES_BYTES + 1)[:MAX_RULES_BYTES]))
+        target = _memfd("arx-yara-target", data)
+        fds.append(target)
+        # cada fichero de reglas en su espacio de nombres (n0, n1…): dos reglas con el mismo nombre no chocan, y la
+        # salida dice de qué fichero es cada una
+        argv = [exe, "--no-warnings", "--print-namespace", *(f"n{i}:/proc/self/fd/{fd}" for i, fd in enumerate(fds[:-1])),
+                f"/proc/self/fd/{target}"]
+        r = runcmd.run(argv, capture_output=True, text=True, timeout=YARA_TIMEOUT_S, pass_fds=tuple(fds),
+                       preexec_fn=_unprivileged, env={"PATH": runcmd.SYSTEM_PATH, "LC_ALL": "C"})
+    except (OSError, subprocess.SubprocessError) as e:
+        _last["why"] = "failed" if not isinstance(e, subprocess.TimeoutExpired) else "timeout"
+        return None
+    finally:
+        for fd in fds:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    if r.returncode == 97:
+        _last["why"] = "unprivileged"
+        return None
+    if r.returncode != 0:
+        _last["why"] = "failed"
+        return None
     hits = []
-    for f in fs:
-        try:   # por su ruta y con el entorno mínimo: runcmd.run
-            r = runcmd.run(["yara", "--no-warnings", f, path], capture_output=True, text=True,
-                           timeout=YARA_TIMEOUT_S)
-        except (OSError, subprocess.TimeoutExpired):
-            return None
-        if r.returncode != 0:
-            return None
-        for line in textlines(r.stdout):
-            name = line.split(" ", 1)[0]
-            if name:
-                hits.append({"rule": f"yara:{name}", "sev": "malicious",
-                             "why": tr("YARA rule {n} ({f})", n=name, f=os.path.basename(f))})
+    for line in textlines(r.stdout):
+        ns, _, name = line.split(" ", 1)[0].partition(":")
+        idx = int(ns[1:]) if ns[:1] == "n" and ns[1:].isdigit() else -1
+        if name and 0 <= idx < len(fs):
+            hits.append({"rule": f"yara:{name}", "sev": "malicious",
+                         "why": tr("YARA rule {n} ({f})", n=name, f=os.path.basename(fs[idx]))})
+    _last.update(engine="system", why=None)
     return hits
+
+
+def last() -> dict:
+    """Qué juzgó las reglas YARA la última vez: el programa yara sin privilegios o el motor propio, y por qué."""
+    return dict(_last)
+
+
+def last_text() -> str | None:
+    if _last.get("engine") == "system":
+        return tr("the yara program, without privileges or network, on the bytes Arx read")
+    if _last.get("engine") == "own":
+        why = {"unprivileged": tr("the yara program could not run without privileges"),
+               "failed": tr("the yara program failed"),
+               "timeout": tr("the yara program ran out of time")}.get(_last.get("why") or "")
+        return tr("Arx's own engine ({why})", why=why) if why else tr("Arx's own engine")
+    return None
 
 
 def hits(data: bytes, size: int, path: str | None = None) -> list[dict]:
     """Las reglas YARA importadas que casan (el programa yara si está; si no, el motor propio)."""
-    if path:
-        sys_hits = _system_yara(path)
+    if path:   # solo en `arx scan` (con ruta); lo que se le da es lo leído, nunca la ruta
+        sys_hits = _system_yara(data)
         if sys_hits is not None:
             return sys_hits
     out = []
