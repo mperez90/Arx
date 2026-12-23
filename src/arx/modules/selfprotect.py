@@ -6086,6 +6086,9 @@ class Keeper:
                                                                     "channel": channel,
                                                                     "mode": "code" if code_only else None},
                                             lock=self.state_lock, require_key=self._require_key())
+        if why == "pending":
+            # sin el secreto de esa cuenta todavía (tomándolo, o esperando su conjunto): no es un fallo de nadie
+            return {"ok": False, "why": why, "wait": 0}
         if why:
             if why not in ("used", "challenge"):
                 self._event("self_auth_refused", peer=pid, comm=_comm(pid) if pid else None, account=name,
@@ -11511,10 +11514,18 @@ def run(args) -> int:
             _wait_guard_registered()
             runcmd.run(["systemctl", "try-restart", "arx-gate.service"], capture_output=True, timeout=120)
         ok = write_dropin()
+        if not ok:
+            print(tr("⚠ Self-protection on, but the systemd drop-in could not be written."))
+            return 1
+        # nunca un ✓ sin que el gate diga que la tiene puesta (en el núcleo, si el núcleo la admite) y, con cuentas,
+        # con sus cuentas y los secretos de sus códigos ya tomados
+        why = _protect_in_force()
+        if why:
+            print(why)
+            return 1
         print(tr("✓ Self-protection on: systemctl stop/restart arx is refused, the guard only leaves on a shutdown, an "
-                 "Arx update or your word, and where the kernel allows it nobody outside Arx can kill or trace it.")
-              if ok else tr("⚠ Self-protection on, but the systemd drop-in could not be written."))
-        return 0 if ok else 1
+                 "Arx update or your word, and where the kernel allows it nobody outside Arx can kill or trace it."))
+        return 0
     if cmd == "limits":
         return limits_cmd(args)
     if cmd == "reseal":
@@ -12211,6 +12222,44 @@ def _guard_in_sets(pid: int, start: int) -> bool | None:
             with contextlib.suppress(OSError):
                 os.close(fd)
     return False
+
+
+PROTECT_ON_CHECK_S = 60.0     # `arx protect on`: lo más que espera a que el gate diga que la tiene puesta
+
+
+def _protect_in_force(timeout: float = PROTECT_ON_CHECK_S, sleep=time.sleep) -> str | None:
+    """`arx protect on`, al final: None cuando el gate dice que la protección está puesta de verdad (cargada en el
+    núcleo, si el núcleo la admite) y, con cuentas, que ya tiene sus cuentas y los secretos de sus códigos. Si no, con
+    tope, por qué, y la orden que lo arregla."""
+    from arx import accounts
+    from arx.modules import bpflsm
+    try:
+        lsm = bool(bpflsm.available()[0])
+    except Exception:  # noqa: BLE001
+        lsm = False
+    deadline = time.monotonic() + timeout
+    st: dict = {}
+    while True:
+        st = ask_gate({"op": "status"}, timeout=3.0) or {}
+        loaded = bool(st.get("loaded")) or (not lsm and st and not str(st.get("why") or "").startswith("off"))
+        held = not st.get("totp_wait") and (not accounts.exist() or bool(st.get("accounts")))
+        if st and loaded and held:
+            return None
+        if time.monotonic() >= deadline:
+            break
+        sleep(1.0)
+    if not st:
+        return tr("⚠ Self-protection is in the configuration, but Arx's gate does not answer, so nothing says it is in "
+                  "force: {fix}", fix=accounts.gate_fix())
+    why = str(st.get("why") or "")
+    if not st.get("loaded") and (lsm or why.startswith("off")):
+        if why.startswith("off") and accounts.exist():
+            return tr("⚠ Self-protection is in the configuration on disk, but Arx's gate keeps the one an account "
+                      "vouched, where it is off: vouch it with an account:  sudo arx protect adopt")
+        return tr("⚠ Self-protection is in the configuration, but Arx's gate did not put it in the kernel ({why}): "
+                  "look at  sudo arx protect status  and  journalctl -u arx-gate", why=why or "?")
+    return tr("⚠ Self-protection is on, but Arx's gate is still taking the accounts and the secrets of their codes "
+              "({state}): run  sudo arx protect status  in a moment", state=str(st.get("totp_wait_why") or "waiting"))
 
 
 def _wait_gate_set(timeout: float = GUARD_REGISTER_WAIT_S, sleep=time.sleep) -> bool:

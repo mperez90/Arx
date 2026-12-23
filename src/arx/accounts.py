@@ -596,6 +596,10 @@ def check_code(name: str, code: str, now: float | None = None, channel: str = LO
         block = throttle.blocked(e, now, hard=channel != LOCAL) or _mem_blocked(name, channel, now)
         if block:
             return _blocked_text(name, channel, block)
+        if not _secret_of(name):
+            # sin el secreto de su código aquí (lo tiene ya el gate, que aún no contesta como verificador): nada que
+            # comprobar ni que contar como fallo
+            return _gate_why(name, channel, {"ok": False, "why": "pending"})
         counter = totp.counter_for(str(code or "").strip(), _secret_of(name), now)
         if counter is not None and counter <= max(int(a.get("totp_counter", -1)), _mem_used(name), _boot_counter(now)):
             # revisión O7: dos órdenes en la misma ventana de 30 s; no es un fallo. Revisión B1: tampoco vale un código
@@ -1849,6 +1853,10 @@ def _gate_why(name: str, channel: str, r: dict | None) -> str:
                   "again and sign the new challenge")
     if why == "shutting_down":
         return tr("a shutdown is in progress: Arx's gate takes codes again when it ends or is cancelled")
+    if why == "pending":
+        return tr("Arx's gate does not have the code of {name} yet (it is still taking the accounts' secrets): nothing "
+                  "was counted against the account; try again in a few seconds. If it lasts:  sudo arx protect status",
+                  name=name)
     if why == "disk_away":
         return tr("Arx's state directory is not mounted: Arx's gate takes codes again as soon as it is mounted (for "
                   "example:  sudo mount -a)")
@@ -2480,6 +2488,10 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
             return (None, {"factor": "seed", "pw": False, "action": action}) if ok else fail(a)
         return "account", {}
     key = str(req.get("key") or "")
+    if ch is None and not secret:
+        # quien comprueba no tiene aún el secreto del código de esta cuenta (el gate lo está tomando): no se puede
+        # comprobar nada y no se cuenta como un fallo; antes de mirar la clave, para no decir si era buena
+        return "pending", {}
     if not code_only and not verify_pw(key, stored):
         return fail(a)
     prints = [] if code_only else [_pw_print(stored)]     # lo que demostró (verificación final N2)

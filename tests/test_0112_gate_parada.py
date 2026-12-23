@@ -434,9 +434,54 @@ class ProtectOn(_Env):
         ran = []
         with mock.patch.object(selfprotect.runcmd, "run", lambda argv, **kw: ran.append(argv) or
                                mock.Mock(returncode=0, stdout="")), \
-                mock.patch.object(selfprotect, "write_dropin", lambda: True), mock.patch("sys.stdout"):
+                mock.patch.object(selfprotect, "write_dropin", lambda: True), \
+                mock.patch.object(selfprotect, "_protect_in_force", lambda *a, **k: None), mock.patch("sys.stdout"):
             selfprotect.run(SimpleNamespace(protect_cmd="on", minutes=5))
         return ran
+
+    def _in_force(self, replies, lsm=True, accounts_exist=True):
+        from arx import accounts
+        asked = []
+
+        def ask(req, timeout=None):
+            asked.append(1)
+            return replies(len(asked))
+        with mock.patch.object(selfprotect, "ask_gate", ask), \
+                mock.patch.object(bpflsm, "available", lambda: (lsm, "")), \
+                mock.patch.object(accounts, "exist", lambda: accounts_exist), \
+                mock.patch.object(accounts, "gate_fix", lambda: "sudo systemctl start arx-gate"):
+            return selfprotect._protect_in_force(timeout=5.0, sleep=lambda s: None), len(asked)
+
+    def test_it_is_only_on_once_the_gate_has_it_and_the_accounts(self):
+        """Nunca un ✓ sin que el gate diga que la tiene puesta en el núcleo y, con cuentas, que ya tiene sus cuentas y
+        los secretos de sus códigos."""
+        good = {"loaded": True, "accounts": "x", "totp_wait": False}
+        self.assertEqual(self._in_force(lambda n: good if n >= 3 else {**good, "totp_wait": True}), (None, 3))
+        self.assertEqual(self._in_force(lambda n: good if n >= 2 else {**good, "loaded": False}), (None, 2))
+
+    def test_what_it_says_when_it_is_not(self):
+        why, _ = self._in_force(lambda n: {})
+        self.assertIn("no contesta", why)
+        why, _ = self._in_force(lambda n: {"loaded": False, "why": "off (arx protect on)", "accounts": "x"})
+        self.assertIn("arx protect adopt", why)
+        why, _ = self._in_force(lambda n: {"loaded": False, "why": "OSError: no bpf", "accounts": "x"})
+        self.assertIn("no la puso en el núcleo", why)
+        why, _ = self._in_force(lambda n: {"loaded": True, "accounts": "x", "totp_wait": True, "totp_wait_why": "kernel"})
+        self.assertIn("aún está tomando", why)
+
+    def test_without_the_bpf_lsm_the_drop_in_level_is_enough(self):
+        self.assertEqual(self._in_force(lambda n: {"loaded": False, "why": None, "accounts": "x"}, lsm=False)[0], None)
+
+    def test_a_failed_check_is_not_a_tick(self):
+        config.write_json(config.config_path(), {})
+        out = []
+        with mock.patch.object(selfprotect.runcmd, "run", lambda argv, **kw: mock.Mock(returncode=0, stdout="")), \
+                mock.patch.object(selfprotect, "write_dropin", lambda: True), \
+                mock.patch.object(selfprotect, "_protect_in_force", lambda *a, **k: "⚠ no"), \
+                mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            rc = selfprotect.run(SimpleNamespace(protect_cmd="on", minutes=5))
+        self.assertEqual((rc, out[-1]), (1, "⚠ no"))
+        self.assertFalse(any(line.startswith("✓") for line in out))
 
     def test_turning_it_on_restarts_them_before_the_drop_in(self):
         ran = self.run_on({})

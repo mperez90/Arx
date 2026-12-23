@@ -10338,6 +10338,25 @@ ES = {
         "vigía de DNS: su directorio aún no está montado; vuelve a arrancar para verlo cuando vuelva",
     "a shutdown is in progress: Arx's gate takes codes again when it ends or is cancelled":
         "hay un apagado en curso: el gate de Arx vuelve a tomar códigos cuando termine o se cancele",
+    "⚠ Self-protection is in the configuration, but Arx's gate does not answer, so nothing says it is in force: {fix}":
+        "⚠ La autoprotección está en la configuración, pero el gate de Arx no contesta, así que nada dice que esté "
+        "puesta: {fix}",
+    "⚠ Self-protection is in the configuration on disk, but Arx's gate keeps the one an account vouched, where it is "
+    "off: vouch it with an account:  sudo arx protect adopt":
+        "⚠ La autoprotección está en la configuración del disco, pero el gate de Arx mantiene la que avaló una cuenta, "
+        "donde está apagada: aválala con una cuenta:  sudo arx protect adopt",
+    "⚠ Self-protection is in the configuration, but Arx's gate did not put it in the kernel ({why}): look at  sudo arx "
+    "protect status  and  journalctl -u arx-gate":
+        "⚠ La autoprotección está en la configuración, pero el gate de Arx no la puso en el núcleo ({why}): mira  sudo "
+        "arx protect status  y  journalctl -u arx-gate",
+    "⚠ Self-protection is on, but Arx's gate is still taking the accounts and the secrets of their codes ({state}): "
+    "run  sudo arx protect status  in a moment":
+        "⚠ La autoprotección está puesta, pero el gate de Arx aún está tomando las cuentas y los secretos de sus códigos "
+        "({state}): ejecuta  sudo arx protect status  en un momento",
+    "Arx's gate does not have the code of {name} yet (it is still taking the accounts' secrets): nothing was counted "
+    "against the account; try again in a few seconds. If it lasts:  sudo arx protect status":
+        "el gate de Arx aún no tiene el código de {name} (todavía está tomando los secretos de las cuentas): no se contó "
+        "nada contra la cuenta; prueba otra vez en unos segundos. Si sigue:  sudo arx protect status",
     "Arx's state directory is not mounted: Arx's gate takes codes again as soon as it is mounted (for example:  sudo mount -a)":
         "el directorio de estado de Arx no está montado: el gate de Arx vuelve a tomar códigos en cuanto se monte (por "
         "ejemplo:  sudo mount -a)",
