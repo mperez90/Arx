@@ -185,6 +185,8 @@ def offsets(btf: b.BTF) -> dict:
            "i_generation": m("inode", "i_generation"), "task_sessionid": m("task_struct", "sessionid"),
            "vma_flags": m("vm_area_struct", "vm_flags"), "vma_file": m("vm_area_struct", "vm_file"),
            "vmf_vma": m("vm_fault", "vma"), "d_flags": m("dentry", "d_flags"), "f_flags": m("file", "f_flags"),
+           "bf_user_path": m("backing_file", "user_path"), "backing_file_tid": btf.find(btf.KIND_STRUCT, "backing_file"),
+           "kf_rdonly_cast": btf.find(btf.KIND_FUNC, "bpf_rdonly_cast"),
            "dcache_disconnected": enum_values(btf, "dentry_flags").get("DCACHE_DISCONNECTED", DCACHE_DISCONNECTED),
            "s_magic": m("super_block", "s_magic"),
            "seals": m("shmem_inode_info", "seals"), "shmem_vfs": m("shmem_inode_info", "vfs_inode"),
@@ -854,6 +856,7 @@ VALUABLE_HOOKS = {"vt_unlink": ("bpf_lsm_inode_unlink", "dentry", 1), "vt_rename
                   "vt_ioctl": ("bpf_lsm_file_ioctl", "ioctl", 0),
                   "vt_link": ("bpf_lsm_inode_link", "link", 0)}
 VM_SHARED = 0x8
+FMODE_BACKING = 0x2000000         # f_mode: un fichero de respaldo (struct backing_file: overlayfs desde 6.6, y EL9)
 # ioctl que cambian el contenido de un fichero sin pasar por file_permission, o borran un subvolumen entero:
 # (dirección | tipo | número, sin el tamaño). Sobre el propio fichero: como escribirlo. Los que intercambian o mueven
 # bloques entre dos ficheros (uno de ellos en sus argumentos): uno por llamada en un sistema de ficheros con árbol.
@@ -1086,13 +1089,38 @@ def _vt_record_created(off: dict, fds: dict, dirs: bool = False) -> list:
                   b.add_imm(3, -56), b.mov_imm(4, BPF_NOEXIST), b.call(b.HELPER_MAP_UPDATE), ("ja", "allow")]
 
 
-def _vt_write_candidate(off: dict, fds: dict) -> list:
+def _vt_backing_ready(off: dict, fds: dict) -> bool:
+    return all(off.get(k) is not None for k in ("bf_user_path", "backing_file_tid", "kf_rdonly_cast", "f_mode")) \
+        and fds.get("vsb") is not None
+
+
+def _vt_mapped_dentry(off: dict, fds: dict) -> list:
+    """r1 = el fichero de una proyección: r7 = su dentry. Si es un fichero de respaldo (FMODE_BACKING: overlayfs pone
+    en la proyección el de su capa) y la ruta que ve quien lo abrió (backing_file.user_path, leída con
+    bpf_rdonly_cast) está en un sistema de ficheros con árbol (vsb), la de esa ruta. Usa r0-r5 y r9."""
+    out = [b.ldx_dw(7, 1, off["f_path"] + off["path_dentry"])]
+    if not _vt_backing_ready(off, fds):
+        return out
+    return out + [
+        b.ldx_w(2, 1, off["f_mode"]), b.and_imm(2, FMODE_BACKING), ("jeq_imm", 2, 0, "bk_done"),
+        b.mov_imm(2, off["backing_file_tid"]), b.insn(0x85, 0, 2, 0, off["kf_rdonly_cast"]),   # (kfunc)
+        ("jeq_imm", 0, 0, "bk_done"),
+        b.ldx_dw(9, 0, off["bf_user_path"] + off["path_dentry"]), ("jeq_imm", 9, 0, "bk_done"),
+        b.ldx_dw(2, 9, off["d_inode"]), ("jeq_imm", 2, 0, "bk_done"),
+        b.ldx_dw(2, 2, off["i_sb"]), ("jeq_imm", 2, 0, "bk_done"), b.ldx_w(2, 2, off["s_dev"]), b.stx_w(10, 2, -16),
+        b.ld_map_fd(1, fds["vsb"]), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "bk_done"), b.mov_reg(7, 9),
+        "bk_done"]
+
+
+def _vt_write_candidate(off: dict, fds: dict, dentry_in_r7: bool = False) -> list:
     """r1 = un fichero en el que se escribe (file_permission con MAY_WRITE, o proyectado compartido con escritura): si
     es un fichero regular con datos, no creado en los últimos VT_RECENT_S y dentro de un árbol valioso, a «hit»
     (cuenta), una vez por fichero y ventana (vwritten, solo lo contado). Lo visto fuera de todo árbol va a vout, por
-    inodo y directorio y con la misma ventana: la próxima escritura sale con esa sola búsqueda. Si no, a «allow»."""
+    inodo y directorio y con la misma ventana: la próxima escritura sale con esa sola búsqueda. Si no, a «allow».
+    Con `dentry_in_r7`, el dentry ya está en r7."""
     return [
-        b.ldx_dw(7, 1, off["f_path"] + off["path_dentry"]), ("jeq_imm", 7, 0, "allow"),
+        *([] if dentry_in_r7 else [b.ldx_dw(7, 1, off["f_path"] + off["path_dentry"])]), ("jeq_imm", 7, 0, "allow"),
         b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, "allow"),
         _ldx_h(2, 1, off["i_mode"]), b.and_imm(2, S_IFMT), ("jne_imm", 2, S_IFREG, "allow"),
         b.ldx_dw(2, 1, off["i_size"]), ("jeq_imm", 2, 0, "allow"),
@@ -1334,7 +1362,7 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
             out += [b.ldx_dw(3, 6, 0), ("jeq_imm", 3, 0, "allow"), b.ldx_dw(3, 3, off["vmf_vma"])]
         out += [("jeq_imm", 3, 0, "allow"), b.ldx_dw(2, 3, off["vma_flags"]), b.and_imm(2, VM_SHARED),
                 ("jeq_imm", 2, 0, "allow"), b.ldx_dw(1, 3, off["vma_file"]), ("jeq_imm", 1, 0, "allow"),
-                *_vt_write_candidate(off, fds)]
+                *_vt_mapped_dentry(off, fds), *_vt_write_candidate(off, fds, dentry_in_r7=True)]
     elif kind == "mmap":
         out += [b.ldx_dw(2, 6, 8 * MMAP_PROT), b.and_imm(2, PROT_WRITE), ("jeq_imm", 2, 0, "allow"),
                 b.ldx_dw(2, 6, 8 * MMAP_FLAGS), b.and_imm(2, MAP_SHARED), ("jeq_imm", 2, 0, "allow"),
@@ -1520,7 +1548,7 @@ class ValuableBrake:
                     self.why[name] = tr("this kernel has no {h} hook", h=func.removeprefix("bpf_lsm_"))
                     continue
                 try:
-                    fd, _log = b.prog_load(valuable_program(off, fds, kind, arg), tid, f"arx_{name}"[:15].encode())
+                    fd = self._prog_load(name, kind, arg, off, fds, tid)
                     self.fds.append(fd)
                     self.fds.append(b.attach(fd))
                     self.loaded[name] = True
@@ -1537,14 +1565,27 @@ class ValuableBrake:
         self.windows: dict[bytes, int] = {}
         self.dir_seen: dict[bytes, tuple[int, int]] = {}
 
+    def _prog_load(self, name: str, kind: str, arg: int, off: dict, fds: dict, tid: int, *how) -> int:
+        """Carga un programa. Si con la lectura de los ficheros de respaldo (un kfunc) no carga, sin ella: lo demás
+        sigue igual (queda en `plain`)."""
+        label = f"arx_{name}"[:15].encode()
+        extra = (0, *how) if how else ()
+        try:
+            return b.prog_load(valuable_program(off, fds, kind, arg), tid, label, *extra)[0]
+        except b.BpfError as e:
+            if kind not in ("mprotect", "mkwrite") or not _vt_backing_ready(off, fds):
+                raise
+            fd = b.prog_load(valuable_program({**off, "kf_rdonly_cast": None}, fds, kind, arg), tid, label, *extra)[0]
+            self.__dict__.setdefault("plain", {})[name] = str(e)[:200]
+            return fd
+
     def _load_tracing(self, name: str, func: str, kind: str, attach_type: int, off: dict, fds: dict,
                       without: str) -> None:
         tid = (off.get("func_ids") or {}).get(func)
         try:
             if tid is None:
                 raise b.BpfError(0, tr("this kernel has no {h} hook", h=func))
-            fd, _log = b.prog_load(valuable_program(off, fds, kind, 0), tid, f"arx_{name}"[:15].encode(), 0,
-                                   b.BPF_PROG_TYPE_TRACING, attach_type)
+            fd = self._prog_load(name, kind, 0, off, fds, tid, b.BPF_PROG_TYPE_TRACING, attach_type)
             self.fds.append(fd)
             self.fds.append(b.attach(fd))
             self.loaded[name] = True

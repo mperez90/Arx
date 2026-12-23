@@ -33,7 +33,7 @@ OFF = {"d_inode": 48, "d_parent": 24, "i_ino": 64, "i_sb": 40, "s_dev": 16, "i_s
        "i_mode": 0, "f_mode": 20, "f_path": 16, "path_dentry": 8, "loginuid": 200, "task_sessionid": 204,
        "mkdir_dentry": 2, "mkdir_nargs": 4, "mkdir_ret_ptr": False, "vma_flags": 32, "vma_file": 136, "vmf_vma": 0,
        "d_flags": 4, "dcache_disconnected": 0x20, "f_inode": 40, "task_cred": 208, "cred_fsuid": 20,
-       "f_flags": 48}
+       "f_flags": 48, "bf_user_path": 72, "backing_file_tid": 4040, "kf_rdonly_cast": 5050}
 FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11,
        "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17}
 KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 16, 12: 8, 13: 24, 14: 8, 15: 4, 16: 16, 17: 8}
@@ -142,6 +142,9 @@ class VM:
                          0x40: bool(r[dst] & other)}[kind]
                 if taken:
                     pc += off
+            elif op == 0x85 and src == 2:                     # kfunc: bpf_rdonly_cast(obj, tipo) = obj
+                assert (imm, r[2]) == (OFF["kf_rdonly_cast"], OFF["backing_file_tid"]), (imm, r[2])
+                r[0] = r[1]
             elif op == 0x85:
                 r[0] = self.helper(imm, r)
             elif op == 0x95:
@@ -287,6 +290,28 @@ class Fs:
         self.vm.put(v + OFF["vma_flags"], 8, kshield.VM_SHARED if shared else 0)
         self.vm.put(v + OFF["vma_file"], 8, self.file(d, 0x3))
         return v
+
+    def backing(self, real, user, backing=True):
+        """El fichero de respaldo que overlayfs pone en la proyección: f_path, el de su capa (`real`); user_path, el
+        que se abrió (`user`)."""
+        f = self.vm.alloc(128)
+        self.vm.put(f + OFF["f_mode"], 4, 0x3 | (kshield.FMODE_BACKING if backing else 0))
+        self.vm.put(f + OFF["f_path"] + OFF["path_dentry"], 8, real)
+        self.vm.put(f + OFF["bf_user_path"] + OFF["path_dentry"], 8, user)
+        v = self.vm.alloc(256)
+        self.vm.put(v + OFF["vma_flags"], 8, kshield.VM_SHARED)
+        self.vm.put(v + OFF["vma_file"], 8, f)
+        return v
+
+    def layer(self):
+        """Un directorio de la capa de arriba: otro sistema de ficheros, sin árbol."""
+        sb = self.vm.alloc(64)
+        self.vm.put(sb + OFF["s_dev"], 4, DEV + 1)
+        d = self.dir(None)
+        self.vm.put(self.vm.get(d + OFF["d_inode"], 8) + OFF["i_sb"], 8, sb)
+        f = self.dentry(d)
+        self.vm.put(self.vm.get(f + OFF["d_inode"], 8) + OFF["i_sb"], 8, sb)
+        return f
 
     def mprotect(self, d, prot, shared=True):
         return self.call("vt_mprotect", self.vma(d, shared), 0, prot)
@@ -659,7 +684,7 @@ class KernelConnection(unittest.TestCase):
 
     FUNCS = ("do_page_mkwrite", "vfs_mkdir", "bpf_lsm_file_mprotect", "bpf_lsm_file_ioctl", "bpf_lsm_mmap_file",
              "bpf_lsm_file_open", "bpf_lsm_file_permission", "bpf_lsm_inode_unlink", "bpf_lsm_inode_rename",
-             "bpf_lsm_inode_link", "bpf_lsm_path_truncate", "bpf_lsm_file_truncate")
+             "bpf_lsm_inode_link", "bpf_lsm_path_truncate", "bpf_lsm_file_truncate", "bpf_rdonly_cast")
 
     def btf(self, flags_enum=None):
         import struct as st
@@ -674,6 +699,8 @@ class KernelConnection(unittest.TestCase):
         bb.struct_("file", 256, [("f_mode", u64, 20 * 8), ("f_flags", u64, 56 * 8), ("f_inode", ptr, 40 * 8)])
         bb.struct_("task_struct", 4096, [("cred", ptr, 1800 * 8)])
         bb.struct_("cred", 200, [("uid", u64, 4 * 8), ("fsuid", u64, 20 * 8)])
+        bb.struct_("path", 16, [("mnt", ptr, 0), ("dentry", ptr, 8 * 8)])
+        self.bf_tid = bb.struct_("backing_file", 272, [("user_path", ptr, 256 * 8)])
         if flags_enum is not None:
             bb.add("dentry_flags", 6, 1, 4, st.pack("<Ii", bb.s("DCACHE_DISCONNECTED"), flags_enum))
         proto = bb.add("", 13, 0, 0)
@@ -686,7 +713,10 @@ class KernelConnection(unittest.TestCase):
         off = kguard.offsets(self.btf())
         self.assertEqual((off["vma_flags"], off["vma_file"], off["vmf_vma"], off["d_flags"]), (32, 136, 0, 4))
         self.assertEqual(off["dcache_disconnected"], 0x20)    # sin el enum (hasta 6.12): el valor del núcleo
+        self.assertEqual(kshield.FMODE_BACKING, 1 << 25)      # include/linux/fs.h, de 6.6 a 6.12 (y EL9)
         self.assertEqual((off["f_flags"], off["task_cred"], off["cred_fsuid"]), (56, 1800, 20))
+        self.assertEqual((off["bf_user_path"], off["backing_file_tid"]), (256, self.bf_tid))
+        self.assertIsNotNone(off["kf_rdonly_cast"])
         need = {f for f, _k, _a in kshield.VALUABLE_HOOKS.values()} | {"do_page_mkwrite", "vfs_mkdir"}
         self.assertEqual({f for f in need if off["func_ids"].get(f) is None}, set())
         self.assertEqual(kguard.offsets(self.btf(flags_enum=0x4000))["dcache_disconnected"], 0x4000)
@@ -712,6 +742,27 @@ class KernelConnection(unittest.TestCase):
                          (ids["vfs_mkdir"], (0, bpflsm.BPF_PROG_TYPE_TRACING, bpflsm.BPF_TRACE_FEXIT)))
         self.assertEqual(set(vb.loaded), set(kshield.VALUABLE_HOOKS) | {"vt_mkwrite", "vt_mkdir"})
         self.assertEqual(vb.why, {})
+
+    def test_without_the_kfunc_the_mapping_programs_load_without_it(self):
+        import itertools
+        from unittest import mock
+        ids = {f: 500 + i for i, f in enumerate(self.FUNCS)}
+        fds, loads = itertools.count(100), []
+
+        def load(code, tid, name, *rest):
+            kfunc = any(code[i] == 0x85 and code[i + 1] >> 4 == 2 for i in range(0, len(code), 8))
+            loads.append((name, kfunc))
+            if kfunc:
+                raise bpflsm.BpfError(22, "kernel function calls are not supported")
+            return next(fds), ""
+        off = {**OFF, "func_ids": ids}
+        with mock.patch.object(bpflsm, "map_create", side_effect=lambda *a, **k: next(fds)), \
+                mock.patch.object(bpflsm, "prog_load", side_effect=load), \
+                mock.patch.object(bpflsm, "attach", side_effect=lambda fd: next(fds)), mock.patch("os.close"):
+            vb = kshield.ValuableBrake(off, 7)
+        self.assertEqual(set(vb.loaded), set(kshield.VALUABLE_HOOKS) | {"vt_mkwrite", "vt_mkdir"})
+        self.assertEqual(sorted(vb.plain), ["vt_mkwrite", "vt_mprotect"])
+        self.assertEqual(sorted(n.decode() for n, k in loads if k), ["arx_vt_mkwrite", "arx_vt_mprotect"])
 
     def test_a_program_that_does_not_load_is_named_in_why(self):
         import itertools
@@ -901,6 +952,30 @@ class TheTreeRootAndDepth(unittest.TestCase):
         self.reparent(fs, old, new)
         fs.vm.put(dst + OFF["d_inode"], 8, fs.vm.get(old + OFF["d_inode"], 8))
         self.assertEqual(fs.rename(new, fs.free(fs.outside)), -bpflsm.EPERM)
+
+
+class Overlay(unittest.TestCase):
+    """overlayfs (desde 6.6, y EL9) pone en la proyección el fichero de su capa: cuenta por la ruta que se abrió."""
+
+    def test_writing_a_mapping_of_a_tree_on_overlayfs_counts(self):
+        fs = Fs()
+        v = fs.backing(fs.layer(), fs.dentry(fs.tree))
+        self.assertEqual(fs.call("vt_mprotect", v, 0, 0x3), 0)
+        self.assertEqual(fs.spent(), 1)
+        vmf = fs.vm.alloc(64)
+        fs.vm.put(vmf + OFF["vmf_vma"], 8, fs.backing(fs.layer(), fs.dentry(fs.tree)))
+        fs.call("vt_mkwrite", vmf, 0)
+        self.assertEqual(fs.spent(), 2)
+
+    def test_without_fmode_backing_the_layer_is_what_counts(self):
+        fs = Fs()
+        fs.call("vt_mprotect", fs.backing(fs.layer(), fs.dentry(fs.tree), backing=False), 0, 0x3)
+        self.assertEqual(fs.spent(), 0)
+
+    def test_a_backing_file_opened_outside_any_tree_filesystem_keeps_its_own_path(self):
+        fs = Fs()
+        fs.call("vt_mprotect", fs.backing(fs.dentry(fs.tree), fs.layer()), 0, 0x3)   # p. ej. FUSE sin árbol
+        self.assertEqual(fs.spent(), 1)
 
 
 class TmpFiles(unittest.TestCase):
