@@ -85,6 +85,8 @@ class A1_TransientIsNotLost(Base):
             T.state_seal("arx-gate-auth", {"a": 2})                                   # ni escrita sin el TPM
         self.assertNotIn("arx-gate-auth", T._keys)                                    # ni recordada
         self.net.rc = None
+        self.assertEqual(T.state_open("arx-gate-auth", st)[0], "unavailable")         # en BUSY_TTL_S, sin preguntarle
+        T._busy["until"] = 0.0
         self.assertEqual(T.state_open("arx-gate-auth", st)[0], "ok")                  # vuelve el TPM: bueno
 
     def test_sealing_never_falls_back_to_plain_with_a_tpm(self):
@@ -197,7 +199,11 @@ class M1_TheSealedObjectNeedsArxsAuthValue(Base):
         own = os.path.join(d, "tpm2-abrmd")
         with open(own, "w") as f:
             f.write("#!/bin/sh\n")
-        with mock.patch.object(tpmusers, "EXES", (("tpm2-abrmd", (own,)),)):
+        from arx.modules import bpflsm
+        # con generación (ext4, xfs, btrfs): el directorio temporal de la prueba puede no darla (tmpfs, macOS), y sin
+        # ella no pasa nunca (rev-gatepin14, N2; lo prueba test_0112_gatepin9)
+        with mock.patch.object(tpmusers, "EXES", (("tpm2-abrmd", (own,)),)), \
+                mock.patch.object(bpflsm, "file_generation_or_none", lambda fd: 1):
             with mock.patch.object(tpmusers, "verdict", lambda p: False):
                 self.assertEqual(tpmusers.allowed_exes(), {})          # un binario puesto a mano en la ruta: no
             with mock.patch.object(tpmusers, "verdict", lambda p: None):
@@ -251,10 +257,11 @@ class A1_TheGateWaitsForTheTpm(unittest.TestCase):
         self.assertEqual(k2.auth_seal, "unavailable")
         self.assertFalse(any(e["action"] in ("self_state_tampered", "self_state_key_lost") for e in k2.events))
         self.assertTrue(any(e["action"] == "self_state_unchecked" for e in k2.events))
-        self.assertEqual(selfprotect.findings([{"action": "self_state_unchecked", "at": 0}])[0]["sev"], "med")
+        self.assertEqual(selfprotect.findings([{"action": "self_state_unchecked", "at": 0}])[0]["sev"], "high")
         req = {"account": "mperez", "perm": "read", "channel": "telegram", "code": "000000", "mode": "code"}
         self.assertEqual(accounts.verify_request(k2.accts, k2.auth, req)[0], "locked")
         self.net.rc = None
+        T._busy["until"] = 0.0                       # pasado BUSY_TTL_S (la recomprobación llega a los AUTH_RECHECK_S)
         k2._recheck_auth(now=10 ** 10)
         self.assertEqual(k2.auth_seal, "ok")
         self.assertNotIn("prudent", k2.auth)
@@ -306,6 +313,7 @@ class A1_TheTotpKeyIsNotReplacedOnATransientFailure(Base):
         self.assertIsNone(selfprotect.totp_data_key(create=True))                        # sin llave AHORA…
         self.assertEqual(path.read_bytes(), before)                                       # …y la de antes, intacta
         self.net.rc = None
+        T._busy["until"] = 0.0                                                            # pasado BUSY_TTL_S
         self.assertEqual(selfprotect.totp_data_key(create=True), key)                    # vuelve el TPM: la misma
 
 

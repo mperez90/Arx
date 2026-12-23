@@ -187,6 +187,14 @@ UNSET_ENV = ("LD_PRELOAD LD_LIBRARY_PATH LD_AUDIT GLIBC_TUNABLES PYTHONPATH PYTH
              "PYTHONINSPECT PYTHONEXECUTABLE PYTHONPLATLIBDIR PYTHONBREAKPOINT PYTHONWARNINGS")
 
 
+# lo que la unidad del guardián declara de sus topes y de su puntuación para el OOM: lo que el guardián repone en cada
+# barrido con la autoprotección puesta (selfprotect.keep_units)
+GUARD_MEMORY_HIGH_TEXT, GUARD_MEMORY_MAX_TEXT = "384M", "512M"
+GUARD_TASKS_MAX = 256
+GUARD_OOM_SCORE = -900
+GUARD_LIMITS = {"memory.high": 384 << 20, "memory.max": 512 << 20, "memory.swap.max": None, "pids.max": GUARD_TASKS_MAX}
+
+
 def unit_text(exec_start: str, enforce: bool = False) -> str:
     return f"""[Unit]
 Description=Arx - autonomous defensive agent
@@ -228,15 +236,15 @@ RestartSec=10
 # leak still hits MemoryMax inside its cgroup, never the host.
 MemoryMin=64M
 MemoryLow=128M
-MemoryHigh=384M
-MemoryMax=512M
+MemoryHigh={GUARD_MEMORY_HIGH_TEXT}
+MemoryMax={GUARD_MEMORY_MAX_TEXT}
 CPUQuota=50%
 CPUWeight=1000
 IOWeight=1000
-TasksMax=256
+TasksMax={GUARD_TASKS_MAX}
 IOSchedulingClass=best-effort
 IOSchedulingPriority=2
-OOMScoreAdjust=-900
+OOMScoreAdjust={GUARD_OOM_SCORE}
 ManagedOOMPreference=avoid
 # Runs as root: it contains threats (firewall, signals, system files).
 # Hardened without blocking its job. No ProtectHome: authorizing from the chat happens inside this
@@ -325,13 +333,17 @@ TasksMax=64
 """
 
 
+GATE_CGROUP_PROCS = "/sys/fs/cgroup/system.slice/arx-gate.service/cgroup.procs"
+
+
 def revive_unit_text() -> str:
-    """Solo si quedó en fallo: una parada hecha a mano no se deshace. H19 (campo rc3): cada 15 min, con Arx sano, systemd
+    """Solo si quedó en fallo (el guardián o el gate): una parada hecha a mano no se deshace. H19 (campo rc3): cada 15 min, con Arx sano, systemd
     escribía tres líneas («Starting…», «Skipped due to 'exec-condition'», «Condition check resulted in…»: 312 al día).
     `LogLevelMax=notice` las calla (systemd aplica el nivel también a lo que él mismo escribe de la unidad); lo que
     falla (warning o más) sigue saliendo, y el arranque de arx.service lo escribe su propia unidad. `SyslogLevel=warning`:
     lo que escriba systemctl si reanimar falla llega como aviso y no lo calla ese tope (B6 de la revisión)."""
     systemctl = runcmd.tool("systemctl") or "/usr/bin/systemctl"
+    sh = runcmd.tool("sh") or "/bin/sh"
     return f"""[Unit]
 Description=Arx - start it again if it is down after a failure
 # Only order (see arx.service): when its timer starts it, it pulls in nothing else.
@@ -344,8 +356,12 @@ Before=shutdown.target
 Type=oneshot
 LogLevelMax=notice
 SyslogLevel=warning
-ExecCondition={systemctl} is-failed -q arx.service
+# The guard and the gate (the gate may not be installed: its lines may fail without stopping the rest). The gate only
+# if no process is left in its cgroup: one that refused its stop keeps running there, and another would leave at once.
+ExecCondition={systemctl} is-failed -q arx.service arx-gate.service
+ExecStart=-{systemctl} reset-failed arx-gate.service
 ExecStart={systemctl} reset-failed arx.service
+ExecStart=-{sh} -c 'grep -q . {GATE_CGROUP_PROCS} 2>/dev/null || exec {systemctl} start arx-gate.service'
 ExecStart={systemctl} start arx.service
 """
 
@@ -691,10 +707,10 @@ def refresh_maintenance() -> int:
         m = _EXEC_RE.search(textread(Path(UNIT_PATH)))
         if m:
             _install_gate(isolated(m.group(1)))
-    else:  # el preinst lo paró antes de sustituir el zipapp: vuelve con el código nuevo
+    else:  # el preinst lo paró antes de sustituir el zipapp: vuelve con el código nuevo (arrancarlo no lo niega nada)
         try:
             runcmd.run(["systemctl", "daemon-reload"], check=False, timeout=20)
-            runcmd.run(["systemctl", "restart", "arx-gate"], check=False, timeout=60)
+            runcmd.run(["systemctl", "start", "arx-gate"], check=False, timeout=60)
         except (OSError, subprocess.TimeoutExpired):
             pass
     try:
@@ -1406,6 +1422,11 @@ def _own_dropin(path: str) -> bool:
     manual); con cualquier otra cosa dentro, es de otro."""
     from arx.modules import selfprotect
     own = selfprotect.dropins()
+    if os.path.basename(path) == selfprotect.LIMITS_DROPIN_NAME:
+        # los topes que aceptó una cuenta (arx protect limits), con el contenido que guarda el gate
+        unit = os.path.basename(os.path.dirname(path))[:-2]
+        st = selfprotect.ask_gate({"op": "status"}) or {}
+        return selfprotect.own_limits_dropin(unit, selfprotect.clean_unit_limits(st.get("unit_limits")), path)
     if path not in own:
         return False
     try:
@@ -1521,6 +1542,11 @@ def uninstall() -> int:
         except OSError:
             pass
     _seal_extra([gate.UNIT_PATH, DNSEARLY_UNIT_PATH], add=False)
+    for unit in selfprotect.LIMITS_UNITS.values():   # los topes que aceptó una cuenta (arx protect limits)
+        try:
+            os.unlink(selfprotect.dropin_limits(unit))
+        except OSError:
+            pass
     for d in DROPIN_DIRS:   # sin sus drop-ins, sus directorios vacíos tampoco quedan
         try:
             os.rmdir(d)

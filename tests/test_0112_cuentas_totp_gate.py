@@ -11,6 +11,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import base64  # noqa: E402
+import contextlib  # noqa: E402
 import json  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
@@ -232,15 +233,85 @@ class V0c8_BackupToolsAreHighNotCritical(_Isolated):
         return {"action": "self_denied", "sender": 4242, "comm": comm, "exe": exe, "uid": 0, "sig": sig, "n": 3,
                 "target": 99, "at": 1000.0}
 
+    def packaged(self, ok=True, same=True, signed=True):
+        """El ejecutable de un paquete: sin cambios, el mismo que corre y de un repositorio firmado (o no)."""
+        from arx.modules import provenance
+        st = contextlib.ExitStack()
+        self.addCleanup(st.close)
+        for p in (mock.patch.object(provenance, "available", lambda: True),
+                  mock.patch.object(provenance, "package_of", lambda path: "paquete" if path.startswith("/usr/bin/")
+                                    else None),
+                  mock.patch.object(provenance, "intact", lambda path, pkg: ok),
+                  mock.patch.object(provenance, "signed_origin", lambda pkg, installed_only=False: (signed, "x")),
+                  mock.patch.object(selfprotect, "_same_exe", lambda path, ident: same)):
+            st.enter_context(p)
+        return st
+
     def test_a_backup_is_high_and_says_what_to_exclude(self):
-        for comm, exe in (("restic", "/usr/bin/restic"), ("borg", "/usr/bin/python3.11"), ("rsync", "/usr/bin/rsync"),
+        self.packaged()
+        for comm, exe in (("restic", "/usr/bin/restic"), ("otro", "/usr/bin/rsync"),
                           ("clamscan", "/usr/bin/clamscan"), ("aide", "/usr/bin/aide")):
             f = selfprotect.findings([self.ev(comm, exe)])[0]
             self.assertEqual(f["sev"], "high", comm)
             self.assertEqual(f["kind"], "self_secrets_read")
             self.assertIn("gate-totp.json", f["detail"])
             self.assertIn("Excluye", f["why"])
-            self.assertEqual(f["fp_key"], f"self_secrets_read|{comm}")
+            self.assertEqual(f["fp_key"], f"self_secrets_read|{exe}|0")
+
+    def test_each_day_and_each_executable_is_told(self):
+        self.packaged()
+        keys = [selfprotect.findings([{**self.ev("rsync", exe), "at": at}])[0]["fp_key"]
+                for exe, at in (("/usr/bin/rsync", 1000.0), ("/usr/bin/rsync", 80_000.0), ("/usr/bin/rsync", 90_000.0),
+                                ("/usr/bin/tar", 1000.0))]
+        self.assertEqual(keys[0], keys[1])
+        self.assertEqual(len(set(keys)), 3)
+        crit = [selfprotect.findings([{**self.ev("x", "/usr/bin/cat"), "at": at}])[0]["fp_key"]
+                for at in (1000.0, 90_000.0)]
+        self.assertNotEqual(crit[0], crit[1])
+
+    def test_the_name_alone_leaves_it_critical_with_the_hint(self):
+        self.packaged()
+        for comm, exe in (("rsync", "/usr/bin/cat"), ("borg", "/usr/bin/python3.11"), ("rsync", None),
+                          ("rsync", "/opt/rsync"), ("rsync", "/usr/bin/rsync (deleted)")):
+            f = selfprotect.findings([self.ev(comm, exe)])[0]
+            self.assertEqual((f["sev"], f["kind"]), ("crit", "self_tamper"), (comm, exe))
+            self.assertIn(f"Se llama {comm}", f["why"])
+        self.assertNotIn("Se llama", selfprotect.findings([self.ev("cat", "/usr/bin/cat")])[0]["why"])
+
+    def test_its_executable_has_to_be_the_one_of_the_package(self):
+        for kw in ({"ok": False}, {"ok": None}, {"same": False}, {"signed": False}):
+            st = self.packaged(**kw)
+            self.assertEqual(selfprotect.findings([self.ev("rsync", "/usr/bin/rsync")])[0]["sev"], "crit", kw)
+            st.close()
+        from arx.modules import provenance
+        self.packaged()
+        with mock.patch.object(provenance, "package_of", mock.Mock(side_effect=provenance.NoAnswer("dpkg"))):
+            self.assertEqual(selfprotect.findings([self.ev("rsync", "/usr/bin/rsync")])[0]["sev"], "crit")
+        with mock.patch.object(provenance, "available", lambda: False):
+            self.assertEqual(selfprotect.findings([self.ev("rsync", "/usr/bin/rsync")])[0]["sev"], "crit")
+
+    def test_the_same_file(self):
+        import tempfile
+        with tempfile.NamedTemporaryFile() as a, tempfile.NamedTemporaryFile() as b:
+            fd = os.open(a.name, os.O_RDONLY)
+            self.addCleanup(os.close, fd)
+            st = os.fstat(fd)
+            ident = [bpflsm.kernel_dev_of(fd, st.st_dev), st.st_ino]
+            self.assertTrue(selfprotect._same_exe(a.name, ident))
+            self.assertFalse(selfprotect._same_exe(b.name, ident))
+            for none in (None, [], "?", [ident[0], ident[1] + 1], [ident[0] + 1, ident[1]]):
+                self.assertFalse(selfprotect._same_exe(a.name, none), none)
+            self.assertFalse(selfprotect._same_exe(a.name + "-no", ident))
+
+    def test_what_a_process_runs_comes_from_its_maps(self):
+        text = ("55d0-55d1 r--p 00000000 fe:01 77 /usr/bin/rsync\n7f00-7f01 r-xp 00000000 fe:01 88 /lib/libc.so.6\n"
+                "7ffd-7ffe rw-p 00000000 00:00 0 [stack]\n")
+        with mock.patch("builtins.open", mock.mock_open(read_data=text)):
+            self.assertEqual(selfprotect._exe_ident(9, "/usr/bin/rsync"), [(0xfe << 20) | 1, 77])
+            self.assertIsNone(selfprotect._exe_ident(9, "/usr/bin/tar"))
+            self.assertIsNone(selfprotect._exe_ident(9, None))
+        with mock.patch("builtins.open", mock.Mock(side_effect=OSError)):
+            self.assertIsNone(selfprotect._exe_ident(9, "/usr/bin/rsync"))
 
     def test_anything_else_is_critical_with_its_own_reason(self):
         f = selfprotect.findings([self.ev("cat", "/usr/bin/cat")])[0]
@@ -401,10 +472,10 @@ class V0c8_PinnedSecretsInTheGate(_Held):
         self.sets, self.occupied = ["/sys/fs/bpf/arx-sec-1"], {"/sys/fs/bpf/arx-sec-1"}
         real = selfprotect.load_totp
 
-        def guarded(p=None, strict=False, key=None, open_key=True):
+        def guarded(p=None, strict=False, key=None, open_key=True, plain_ok=True, meta=None):
             if strict and not self.adopted:
                 raise selfprotect.TotpUnreadable("EPERM")
-            return real(p, strict, key, open_key)
+            return real(p, strict, key, open_key, plain_ok, meta)
         with mock.patch.object(selfprotect, "load_totp", guarded):
             self.start()
             self.assertTrue(self.k.totp_wait)
@@ -503,7 +574,8 @@ class V0c8_TheGuardianHandsOver(_Held):
                 mock.patch.object(bpflsm, "map_delete", lambda fd, k: True), \
                 mock.patch.object(selfprotect, "probe_outsider", lambda path: None), \
                 mock.patch.object(selfprotect.os, "close", lambda fd: None), \
-                mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: told.append(req) or {"ok": True}):
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: told.append(req) or {"ok": True}), \
+                mock.patch.object(selfprotect, "_guard_registered", lambda path: True):
             self.assertEqual(selfprotect.secrets_handover({"started": 5.0, "totp_wait": True}), [])
         self.assertEqual(calls, [(50, bpflsm.who_key(600, bpflsm.ROLE_GATE, 4000))])
         self.assertEqual([t["op"] for t in told if t["op"] != "secrets_state"],
@@ -522,9 +594,26 @@ class V0c8_TheGuardianHandsOver(_Held):
                 mock.patch.object(bpflsm, "obj_get", lambda p, f=0: 60 if p.endswith("/who") else 61), \
                 mock.patch.object(bpflsm, "map_delete", lambda fd, k: deleted.append(fd) or True), \
                 mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, n=0: {}), \
-                mock.patch.object(selfprotect.os, "close", lambda fd: None):
+                mock.patch.object(selfprotect.os, "close", lambda fd: None), \
+                mock.patch.object(selfprotect, "_guard_registered", lambda path: True):
             selfprotect.guardian_leave_secrets()
         self.assertEqual(deleted, [60, 61])
+
+    def test_where_it_is_not_registered_it_asks_for_nothing_to_write(self):
+        """Lab de gatestop (reinstalar con permiso): el guardián sin registrar pedía «who» para escribir en cada vuelta y
+        el núcleo lo apuntaba como un intento ajeno (crítico). Ni para pasar el conjunto ni para dejar su registro."""
+        asked = []
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: ["/sys/fs/bpf/arx-sec-9"]), \
+                mock.patch.object(bpflsm, "obj_get", lambda p, f=0: asked.append((p, f)) or 60), \
+                mock.patch.object(selfprotect, "_guard_registered", lambda path: False), \
+                mock.patch.object(selfprotect, "_main_pid", lambda u: 600), \
+                mock.patch.object(selfprotect, "unit_foreign", lambda u: ([], [])), \
+                mock.patch.object(selfprotect, "_gate_tampered", lambda pid: None), \
+                mock.patch.object(selfprotect, "_relay_holding", lambda: None), \
+                mock.patch.object(selfprotect.os, "close", lambda fd: None):
+            selfprotect.guardian_leave_secrets()
+            selfprotect._try_handover_locked({"started": 5.0, "totp_wait": True})
+        self.assertEqual([a for a in asked if not a[1]], [], "nada para escribir")
 
     def test_the_gate_down_with_the_file_there_is_critical(self):
         self.held_and_scrubbed()
@@ -658,11 +747,14 @@ class V0c8_GoingBackKeepsTheSecrets(_Held):
         self.assertEqual(disk_secrets(), {})
 
     def test_a_version_that_keeps_them_in_the_gate_gets_nothing(self):
-        self.assertFalse(selfprotect.totp_back_for("0.1.2"))
-        self.assertFalse(selfprotect.totp_back_for("0.1.3"))
-        self.assertTrue(selfprotect.totp_back_for("0.1.2rc4"))       # una candidata puede ser de antes
-        self.assertTrue(selfprotect.totp_back_for("0.1.1.1"))
-        self.assertFalse(selfprotect.totp_back_for("nope"))
+        with mock.patch("arx.__version__", "0.1.2"):
+            self.assertFalse(selfprotect.totp_back_for("0.1.2"))
+            self.assertFalse(selfprotect.totp_back_for("0.1.3"))
+            self.assertTrue(selfprotect.totp_back_for("0.1.2rc4"))       # una candidata puede ser de antes
+            self.assertTrue(selfprotect.totp_back_for("0.1.1.1"))
+            self.assertFalse(selfprotect.totp_back_for("nope"))
+        with mock.patch("arx.__version__", "0.1.2rc4"):
+            self.assertFalse(selfprotect.totp_back_for("0.1.2rc4"))      # la que ya corre: los guarda el gate
 
     def test_without_the_permit_nobody_gets_them(self):
         self.held_and_scrubbed()
@@ -744,7 +836,7 @@ class C0d_MapsNoProgramWrites(unittest.TestCase):
             with self.assertRaises(bpflsm.BpfError):
                 bpflsm.SecretGuard.create((1, 2))
         self.assertEqual(made[0], (b"arx_sec_who", bpflsm.BPF_F_RDONLY_PROG))
-        self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied", "episode"})   # tmpleak5
+        self.assertEqual(set(bpflsm.SEC_RDONLY_PROG), {"who", "files", "pins", "ids", "occupied", "episode", "anchors"})
 
     def test_a_vacant_set_gives_no_write_descriptor(self):
         """Ejecutado (0.1.2 · gatepin: un descriptor para escribir, vacante, nunca; lo negado del gate, ni para
