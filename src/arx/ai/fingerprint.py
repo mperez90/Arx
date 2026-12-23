@@ -22,6 +22,7 @@ import json
 from arx.modules import statsig
 import re
 import stat
+from arx import redact
 
 HASH_MAX_BYTES = 64 * 1024 * 1024   # más grande no se hashea: la huella usa entonces el tamaño
 _CACHE_MAX = 4096
@@ -74,7 +75,7 @@ def content_hash(path: str | None = None, pids=()) -> str | None:
 def argv_shape(argv) -> str | None:
     if not isinstance(argv, (list, tuple)) or not argv:
         return None
-    text = " ".join(str(a) for a in argv[:8])[:300]
+    text = redact.cut(" ".join(str(a) for a in argv[:8]), 300)
     return _NUM_RE.sub("N", _HEX_RE.sub("H", text))
 
 
@@ -108,7 +109,7 @@ def parts_of(finding: dict) -> dict:
     if t.get("image") or (box and box.get("image")):
         parts["image"] = str(t.get("image") or box.get("image"))
     elif box:
-        parts["container"] = f"{box.get('runtime')}:{str(box.get('id'))[:12]}"
+        parts["container"] = f"{box.get('runtime')}:{redact.cut(box.get('id'), 12)}"
     user = t.get("user")
     if isinstance(user, str) and user:
         name, _, origin = user.partition("@")

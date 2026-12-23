@@ -113,7 +113,7 @@ def keyboard(offers: list[dict] | None, cfg: dict | None = None) -> dict | None:
             rows.append(row)
             row = []
         last_fp = o.get("fp")
-        text = str(o.get("text") or actions.label(o["action"])) + (f" · {str(o.get('fp') or '')[:6]}" if many else "")
+        text = str(o.get("text") or actions.label(o["action"])) + (f" · {redact.cut(o.get('fp') or '', 6)}" if many else "")
         row.append({"text": text, "callback_data": "a:" + actions.issue(o)})
         if len(rows) >= MAX_BUTTON_ROWS:
             break
@@ -132,7 +132,7 @@ def send(text: str, cfg: dict | None = None, post=None, budget_s: float | None =
     """
     post = _post if post is None else post
     n = settings(cfg)
-    text = redact.scrub(text)[:3900]  # límite de Telegram: 4096
+    text = redact.cut(text, 3900)  # límite de Telegram: 4096
     host = socket.gethostname()
     results: dict = {}
     failed_with: dict = {}
@@ -291,7 +291,7 @@ def defer_findings(items: list) -> None:
     contarlo en el resumen. Acotado a 200."""
     cur = config.read_json(_deferred_path(), []) or []
     for f, o in items:
-        cur.append({"at": o.get("at") or "", "sev": f.get("sev"), "detail": str(f.get("detail", ""))[:200],
+        cur.append({"at": o.get("at") or "", "sev": f.get("sev"), "detail": redact.cut(f.get("detail", ""), 200),
                     "fp": o.get("fp")})
     config.write_json(_deferred_path(), cur[-200:], soft=True)
 

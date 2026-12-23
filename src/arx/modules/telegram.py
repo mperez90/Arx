@@ -169,8 +169,8 @@ def _sender(chat: dict, frm: dict | None, cfg: dict, msg: dict | None = None) ->
 def _how_to_allow(frm: dict | None) -> str:
     """T1/T1-e: lo que se contesta en el grupo, una vez al día, a quien escribe sin poder mandar. Sin ningún id: la
     orden exacta, con el suyo, la ve quien administra en el servidor (arx status)."""
-    who = redact.printable(" ".join(str((frm or {}).get(k) or "") for k in ("first_name", "last_name")).strip()
-                           or (frm or {}).get("username") or tr("someone"))[:60]
+    who = redact.cut(" ".join(str((frm or {}).get(k) or "") for k in ("first_name", "last_name")).strip()
+                           or (frm or {}).get("username") or tr("someone"), 60, show=True)
     return tr("{who} cannot give orders to Arx from this group yet: only the alerts come here. Whoever administers the "
               "server sees how to allow it in  arx status", who=who)
 
@@ -179,7 +179,7 @@ def allow_command(fid: str, cfg: dict | None = None) -> str:
     """T1: la orden exacta, en el servidor, para que `fid` mande desde un grupo."""
     from arx import accounts
     if accounts.exist():
-        acct = f"telegram-{fid}"[:32]
+        acct = redact.cut(f"telegram-{fid}", 32)
         return (f"sudo arx account invite {acct} --role subadmin --perms read,operate,decide  ·  sudo arx account "
                 f"enroll {acct}  ·  sudo arx account channel telegram {acct} --person {fid}")
     cfg = cfg if cfg is not None else (config.load_config() or {})
@@ -208,8 +208,8 @@ def _tell_once(cfg: dict, chat, frm: dict | None, post, now: float | None) -> in
         return 0
     st = _load()
     told = {k: v for k, v in (st.get("told") or {}).items() if isinstance(v, (int, float)) and now - v < TOLD_AGAIN_S}
-    name = redact.printable(" ".join(str((frm or {}).get(k) or "") for k in ("first_name", "last_name")).strip()
-                            or (frm or {}).get("username") or "")[:60]
+    name = redact.cut(" ".join(str((frm or {}).get(k) or "") for k in ("first_name", "last_name")).strip()
+                            or (frm or {}).get("username") or "", 60, show=True)
     box = {k: v for k, v in (st.get("asked") or {}).items() if isinstance(v, dict)}
     box.pop(fid, None)
     box[fid] = {"name": name, "at": now}
@@ -298,7 +298,7 @@ def _api(cfg: dict, method: str, payload: dict, post=_post, timeout: int = 15) -
 
 
 def _reply(cfg: dict, chat_id, text: str, post=_post) -> None:
-    _api(cfg, "sendMessage", {"chat_id": chat_id, "text": redact.scrub(text)[:3900],
+    _api(cfg, "sendMessage", {"chat_id": chat_id, "text": redact.cut(text, 3900),
                               "disable_web_page_preview": True}, post)
 
 
@@ -413,7 +413,7 @@ def _hallazgos() -> str:
     rows = sorted(response.load_findings().items(), key=lambda kv: kv[1].get("last_seen", ""), reverse=True)[:12]
     if not rows:
         return tr("No findings.")
-    return "\n".join(f"{fp}  {redact.printable(e.get('detail'))[:90]}" for fp, e in rows)
+    return "\n".join(f"{fp}  {redact.cut(e.get('detail'), 90, show=True)}" for fp, e in rows)
 
 
 def _pendientes() -> str:
@@ -422,7 +422,7 @@ def _pendientes() -> str:
     pend, locked = response.list_pending(), response.locked_accounts()
     if not pend and not locked:
         return tr("Nothing is waiting on your decision.")
-    lines = [f"{p['id']} [{p.get('sev')}] {redact.printable(p.get('detail'))[:90]}\n  → {p.get('remediation')}" for p in pend]
+    lines = [f"{p['id']} [{p.get('sev')}] {redact.cut(p.get('detail'), 90, show=True)}\n  → {p.get('remediation')}" for p in pend]
     if pend:
         lines.append(tr("Authorize with: /authorize <id> <code>"))
     lines += [tr("Locked account: {user}: /unlock {user} <code>", user=a['user']) for a in locked]
@@ -531,7 +531,7 @@ def daily_text() -> str:
     text = head + "\n\n" + _informe()  # las estadísticas, al final: son lo primero que se recorta
     if len(text) <= 4096:
         return text
-    return text[:4000].rsplit("\n", 1)[0] + "\n\n" + tr("(more on the server: arx status)")
+    return redact.cut(text, 4000).rsplit("\n", 1)[0] + "\n\n" + tr("(more on the server: arx status)")
 
 
 def _ask_model(text: str, cfg: dict) -> str:
@@ -938,11 +938,11 @@ def detect_chat_id(token: str, post=_post, base: str = API, wait_s: int = 90, in
                 if info is not None:
                     frm, c = msg.get("from") or {}, msg.get("chat") or {}
                     info.update({
-                        "name": redact.printable(" ".join(str(frm.get(k) or "") for k in ("first_name", "last_name"))
-                                                 .strip())[:60],
-                        "username": redact.printable(frm.get("username") or "")[:40],
-                        "from_id": str(frm.get("id") or ""), "type": str(c.get("type") or "private")[:20],
-                        "title": redact.printable(c.get("title") or "")[:60]})
+                        "name": redact.cut(" ".join(str(frm.get(k) or "") for k in ("first_name", "last_name"))
+                                                 .strip(), 60, show=True),
+                        "username": redact.cut(frm.get("username") or "", 40, show=True),
+                        "from_id": str(frm.get("id") or ""), "type": redact.cut(c.get("type") or "private", 20),
+                        "title": redact.cut(c.get("title") or "", 60, show=True)})
                 return str(chat)
     return None
 

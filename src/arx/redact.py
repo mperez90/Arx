@@ -36,15 +36,24 @@ import os
 import re
 import secrets
 import time
+import unicodedata
 import urllib.parse
 
 from arx import config
 from arx.i18n import tr
 
+# los caracteres de formato (categoría Cf de Unicode 15): un filtro rápido; normal_view mira cada carácter
+_CF_HINT = re.compile("[\u00ad\u0600-\u0605\u061c\u06dd\u070f\u0890\u0891\u08e2\u180e\u200b-\u200f\u202a-\u202e"
+                      "\u2060-\u2064\u2066-\u206f\ufeff\ufff9-\ufffb\U000110bd\U000110cd\U00013430-\U0001343f"
+                      "\U0001bca0-\U0001bca3\U0001d173-\U0001d17a\U000e0001\U000e0020-\U000e007f]")
+_SENT = "\ue000"   # lo que tapa el paso sobre el texto normalizado (_unmasked): un carácter que no está en el texto
+_SENTINEL: contextvars.ContextVar[bool] = contextvars.ContextVar("arx_redact_sentinel", default=False)
+
+
 def redacted() -> str:
     """El texto que sustituye a un secreto, en el idioma de ahora (no en el del primer import: traducir al
     importar congelaba el idioma del proceso entero antes de leer la configuración)."""
-    return tr("«redacted»")
+    return _SENT if _SENTINEL.get() else tr("«redacted»")
 
 # Prefijos de llave habituales, como red de seguridad ante secretos no registrados (02-H8: los de gitleaks con pocos
 # falsos positivos, por su prefijo y su longitud).
@@ -72,6 +81,16 @@ _PREFIX_PATTERNS = [(m, re.compile(rx)) for m, rx in (
     ("ey", r"\bey[A-Za-z0-9_-]{17,1024}\.ey[A-Za-z0-9_/\\-]{17,16384}\.[A-Za-z0-9_/\\-]{10,65536}"),    # JWT
 )]
 _AWS = ("AKIA", "ASIA", "ABIA", "ACCA", "A3T")
+# una llave que otro ya cortó (auditd, journald, `comm`): un prefijo inconfundible al final del texto o de una línea, con
+# 6 caracteres o más detrás, se tapa aunque ya no tenga la forma entera
+_CUT_TAIL = re.compile(r"(?m)(?:(?<![A-Za-z0-9_])(?:gh[pousr]_|github_pat_|glpat-|glptt-|gldt-|glrt-|xox[abposer]-|"
+                       r"xapp-|sk-ant-|sk-proj-|[sr]k_(?:live|test|prod)_|whsec_|(?:AKIA|ASIA|ABIA|ACCA)(?=[A-Z2-7])|"
+                       r"AIza|npm_|hf_|hv[sbr]\.|dop_v1_|do[or]_v1_|dckr_pat_|pypi-AgEI|glsa_|glc_|lin_api_|ntn_|figd_|"
+                       r"sntrys_|xai-|gsk_|nvapi-|shippo_|FLWSECK|AGE-SECRET-KEY-1|ATATT|polar_)|"
+                       r"(?<![0-9])\d{5,16}:A)[A-Za-z0-9_./+=-]{6,4096}(?=[\s.…]{0,8}$)")
+_CUT_MARKS = ("gh", "github_pat_", "gl", "xox", "xapp-", "sk-", "k_", "whsec_", "AKIA", "ASIA", "ABIA", "ACCA", "AIza",
+              "npm_", "hf_", "hv", "_v1_", "dckr_pat_", "pypi-", "lin_api_", "ntn_", "figd_", "sntrys_", "xai-", "gsk_",
+              "nvapi-", "shippo_", "FLWSECK", "AGE-SECRET", "ATATT", "polar_", ":A")
 # el secreto de una llave de AWS, suelto: 40 de base64 con mayúsculas, minúsculas y cifras, muy disperso, que no es una
 # huella, una llave pública ni una ruta (`_aws_secret`)
 _AWS_SECRET = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/]{40}(?![A-Za-z0-9+/=_-])")
@@ -452,7 +471,30 @@ def _triggered(text: str) -> bool:
     low = text.lower()
     return any(t in low for t in _TRIGGERS) or ("s." in text and bool(_VAULT_OLD.search(text))) or \
         any(t in low for t in _CTX_TRIGGERS) or any(m in text for m in _MORE_MARKERS) or \
-        bool(_AWS_SECRET.search(text)) or bool(_PEM_LINE.search(text))
+        bool(_AWS_SECRET.search(text)) or bool(_PEM_LINE.search(text)) or _masked(text)
+
+
+def _masked(text: str) -> bool:
+    """¿Se lee distinto de como se escribe? (caracteres de formato, o lo que NFKC cambia: el ancho completo)"""
+    return not text.isascii() and (bool(_CF_HINT.search(text)) or unicodedata.normalize("NFKC", text) != text)
+
+
+# los bloques de PEM y de armadura PGP que son públicos: sus líneas se quedan a la vista
+_PEM_HEAD = re.compile(r"-----(BEGIN|END) ([A-Z0-9 ]{1,40})-----")
+_PEM_PUBLIC = ("CERTIFICATE", "TRUSTED CERTIFICATE", "CERTIFICATE REQUEST", "NEW CERTIFICATE REQUEST", "X509 CRL",
+               "PUBLIC KEY", "RSA PUBLIC KEY", "PGP PUBLIC KEY BLOCK", "PGP SIGNATURE", "SSH2 PUBLIC KEY")
+
+
+def _pem_lines(text: str) -> str:
+    heads = [(h.start(), h.group(1), h.group(2)) for h in _PEM_HEAD.finditer(text)] if "-----" in text else []
+    at = [h[0] for h in heads]
+
+    def one(m: re.Match) -> str:
+        k = bisect.bisect_left(at, m.start()) - 1
+        if k >= 0 and heads[k][1] == "BEGIN" and heads[k][2] in _PEM_PUBLIC:
+            return m.group(0)   # dentro de un certificado o de una llave pública
+        return _pem_line(m)
+    return _PEM_LINE.sub(one, text)
 
 
 def _pem_line(m: re.Match) -> str:
@@ -808,9 +850,12 @@ def _structural(text: str, decode_urls: bool = True) -> str:
             _tick()
             text = pat.sub(red, text)
     _tick()
+    if any(m in text for m in _CUT_MARKS):
+        text = _CUT_TAIL.sub(red, text)   # lo que otro ya cortó: el prefijo y lo que queda de la llave
+    _tick()
     text = _AWS_SECRET.sub(_aws_secret, text)
     _tick()
-    text = _PEM_LINE.sub(_pem_line, text)
+    text = _pem_lines(text)
     _tick()
     if "PRIVATE KEY" in text:
         text = _private_keys(text)
@@ -847,7 +892,94 @@ def _structural(text: str, decode_urls: bool = True) -> str:
     if decode_urls and "%" in text:   # una cabecera o un parámetro URL-codificados: se mira lo decodificado
         _tick()
         text = _URLENC_RUN.sub(lambda m: _urlenc(m) if _PCT_HEX.search(m.group(0)) else m.group(0), text)
+    if not _SENTINEL.get() and _masked(text):
+        text = _unmasked(text)        # lo escrito con caracteres de formato (ancho cero) o de ancho completo
     return text
+
+
+_NON_ASCII = re.compile(r"[^\x00-\x7f]+")
+
+
+def normal_view(text: str) -> tuple[str, list[int]] | None:
+    """El texto como se lee: sin caracteres de formato (categoría Cf: el espacio de ancho cero, el guion blando, las
+    marcas de dirección…) y en NFKC (lo de ancho completo, como ASCII); con la posición en el original de cada carácter.
+    None si se lee igual que se escribe. Lo ASCII va por tramos: solo se mira carácter a carácter lo demás."""
+    if not _masked(text):
+        return None
+    out, where, at = [], [], 0
+    for m in _NON_ASCII.finditer(text):
+        a, b = m.span()
+        if a > at:
+            out.append(text[at:a])
+            where.extend(range(at, a))
+        for i in range(a, b):
+            c = text[i]
+            if unicodedata.category(c) == "Cf":
+                continue
+            n = unicodedata.normalize("NFKC", c)
+            out.append(n)
+            where.extend([i] * len(n))
+        at = b
+    if at < len(text):
+        out.append(text[at:])
+        where.extend(range(at, len(text)))
+    return "".join(out), where
+
+
+def _spans(plain: str, got: str) -> list[tuple[int, int]] | None:
+    """De `got` (= `plain` con tramos cambiados por _SENT), qué tramos de `plain` se taparon; None si no se puede saber."""
+    pieces = got.split(_SENT)
+    if not plain.startswith(pieces[0]):
+        return None
+    spans, start = [], len(pieces[0])
+    for k in range(1, len(pieces)):
+        piece = pieces[k]
+        if k == len(pieces) - 1:
+            end = len(plain) - len(piece)
+            if end <= start or not plain.endswith(piece):
+                return None
+            spans.append((start, end))
+            break
+        if not piece:
+            continue   # dos tapados seguidos: un tramo
+        end = plain.find(piece, start + 1)
+        if end < 0:
+            return None
+        spans.append((start, end))
+        start = end + len(piece)
+    rebuilt, at = [], 0
+    for a, b in spans:
+        rebuilt += [plain[at:a], _SENT]
+        at = b
+    rebuilt.append(plain[at:])
+    return spans if "".join(rebuilt) == re.sub(_SENT + "+", _SENT, got) else None
+
+
+def _unmasked(text: str) -> str:
+    """Lo que se tapa leyendo el texto como se lee (normal_view), tapado en el original por posiciones; si no se pueden
+    saber, cada línea que se lee distinto, entera."""
+    view = normal_view(text)
+    if view is None:
+        return text
+    plain, where = view
+    _tick()
+    token = _SENTINEL.set(True)
+    try:
+        got = _structural(plain, decode_urls=True)
+    finally:
+        _SENTINEL.reset(token)
+    if got == plain:
+        return text
+    spans = _spans(plain, got)
+    if spans is None:
+        return "\n".join(redacted() if normal_view(line) is not None else line for line in text.split("\n"))
+    out, at = [], 0
+    for a, b in spans:
+        lo, hi = max(where[a], at), where[b - 1] + 1
+        out += [text[at:lo], redacted()]
+        at = max(at, hi)
+    out.append(text[at:])
+    return "".join(out)
 
 
 def _urlenc(m: re.Match) -> str:
@@ -929,64 +1061,123 @@ _QUICK_PIPE_GAP = re.compile(r"[\s|]*")
 
 
 def _quick_any(s: str) -> bool:
+    view = normal_view(s)
+    if view is not None and _quick_any(view[0]):
+        return True
+    if _CUT_TAIL.search(s):
+        return True
     if _QUICK_WORDS.search(s) or _QUICK_TOOLS.search(s) or _QUICK_MIXED.search(s) or _AWS_SECRET.search(s):
         return True
     return any((marker in s or (not marker and any(a in s for a in _AWS))) and pat.search(s)
                for marker, pat in _PREFIX_PATTERNS + _MORE_PREFIXES)
 
 
-def _quick_lines(text: str, lines: list[str], starts: list[int]) -> bytearray:
-    hit = bytearray(len(lines))
+def _marked(strings: list[str]) -> set[int]:
+    """Cuáles de `strings` (sin saltos de línea) llevan la marca de alguna regla del completo; todas juntas, con cada
+    regla una vez sobre el conjunto, también leídas sin formato y en NFKC."""
+    if not strings:
+        return set()
+    text = "\n".join(strings)
+    starts, at = [], 0
+    for x in strings:
+        starts.append(at)
+        at += len(x) + 1
+    found: set[int] = set()
 
-    def mark(pat: re.Pattern) -> None:
+    def mark(pat: re.Pattern, where: str, pos_of=None) -> None:
         pos = 0
         while True:
-            m = pat.search(text, pos)
+            m = pat.search(where, pos)
             if not m:
                 return
-            i = bisect.bisect_right(starts, m.start()) - 1
-            hit[i] = 1
-            if i + 1 >= len(starts):
+            found.add(bisect.bisect_right(starts, pos_of[m.start()] if pos_of else m.start()) - 1)
+            nl = where.find("\n", m.end())
+            if nl < 0:
                 return
-            pos = starts[i + 1]
+            pos = nl + 1
 
-    for pat in (_QUICK_WORDS, _QUICK_TOOLS, _QUICK_MIXED, _AWS_SECRET):
-        mark(pat)
-    for marker, pat in _PREFIX_PATTERNS + _MORE_PREFIXES:   # los prefijos de llave, con su forma exacta
-        if marker in text or (not marker and any(a in text for a in _AWS)):
-            mark(pat)
-    for i, line in enumerate(lines):   # lo URL-codificado, decodificado una vez o más (como `_urlenc`)
-        if not hit[i] and "%" in line and _PCT_HEX.search(line) and any(_quick_any(x) for x in _decodings(line)):
-            hit[i] = 1
+    views = [(text, None)]
+    view = normal_view(text)
+    if view is not None:
+        views.append(view)
+    for where, pos_of in views:
+        for pat in (_QUICK_WORDS, _QUICK_TOOLS, _QUICK_MIXED, _AWS_SECRET, _CUT_TAIL, _PEM_LINE):
+            mark(pat, where, pos_of)
+        for marker, pat in _PREFIX_PATTERNS + _MORE_PREFIXES:   # los prefijos de llave, con su forma exacta
+            if marker in where or (not marker and any(a in where for a in _AWS)):
+                mark(pat, where, pos_of)
+    return found
+
+
+def _quick_lines(text: str, lines: list[str], starts: list[int]) -> bytearray:
+    hit = bytearray(len(lines))
+    for i in _marked(lines):
+        hit[i] = 1
+    # lo URL-codificado, decodificado una vez o más (como `_urlenc`), también lo que se lee distinto: todas las líneas
+    # de cada vuelta juntas
+    cur = {}
+    for i, line in enumerate(lines):
+        if hit[i] or "%" not in line:
+            continue
+        if _PCT_HEX.search(line):
+            cur[i] = line
+        view = normal_view(line)
+        if view is not None and _PCT_HEX.search(view[0]):
+            cur[-1 - i] = view[0]   # la lectura normalizada, aparte (clave negativa)
+    for _ in range(URL_DECODE_LEVELS):
+        nxt = {}
+        for i, x in cur.items():
+            try:
+                d = urllib.parse.unquote_plus(x)
+            except Exception:  # noqa: BLE001 - lo que no se decodifica se queda como está
+                continue
+            if d != x:
+                nxt[i] = d
+        if not nxt:
+            break
+        keys = list(nxt)
+        for k in _marked([nxt[i].replace("\n", " ") for i in keys]):
+            i = keys[k]
+            hit[i if i >= 0 else -1 - i] = 1
+        cur = {i: d for i, d in nxt.items() if not hit[i if i >= 0 else -1 - i] and "%" in d and _PCT_HEX.search(d)}
     cover = bytearray(hit)
-    for a, b in _private_key_spans(text):
+    spans = _private_key_spans(text)
+    view = normal_view(text) if "KEY" in text.upper() or not text.isascii() else None
+    if view is not None:   # un bloque de clave privada que solo se ve leído sin formato y en NFKC
+        spans += [(view[1][a], view[1][b - 1] + 1) for a, b in _private_key_spans(view[0]) if b > a]
+    for a, b in spans:
         for i in range(bisect.bisect_right(starts, a) - 1, bisect.bisect_right(starts, max(a, b - 1))):
             cover[i] = 1
     n = len(lines)
+    rd = view[0].split("\n") if view is not None else lines   # cada línea como se lee (sin formato, en NFKC)
+    if len(rd) != n:
+        rd = lines
     ahead = yaml_to = 0   # Q1: hasta dónde llegó ya cada recorrido hacia delante (no se vuelve a pasar por ahí)
     for i in range(n):
         if not hit[i]:
             continue
         if i >= ahead:   # adelante: los separadores y blancos, y la primera línea con algo
             j = i + 1
-            while j < n and _QUICK_GAP.fullmatch(lines[j]):
+            while j < n and (_QUICK_GAP.fullmatch(lines[j]) or _QUICK_GAP.fullmatch(rd[j])):
                 cover[j] = 1
                 j += 1
             if j < n:
                 cover[j] = 1
             ahead = j
-        if i >= yaml_to and _YAML_TAIL.search(lines[i]):   # el bloque de YAML que abre esta línea, entero
-            indent, j = len(lines[i]) - len(lines[i].lstrip(" \t")), i + 1
-            while j < n and (not lines[j].strip() or len(lines[j]) - len(lines[j].lstrip(" \t")) > indent):
+        if i >= yaml_to and (_YAML_TAIL.search(lines[i]) or _YAML_TAIL.search(rd[i])):   # el bloque que abre, entero
+            line = rd[i] if _YAML_TAIL.search(rd[i]) else lines[i]
+            indent, j = len(line) - len(line.lstrip(" \t")), i + 1
+            while j < n and (not rd[j].strip() or len(rd[j]) - len(rd[j].lstrip(" \t")) > indent
+                             or not lines[j].strip() or len(lines[j]) - len(lines[j].lstrip(" \t")) > indent):
                 cover[j] = 1
                 j += 1
             yaml_to = j
-        j, piped = i - 1, lines[i].lstrip().startswith("|")   # atrás: el valor que va por «|» a esta línea
-        while j >= 0 and _QUICK_PIPE_GAP.fullmatch(lines[j]):
-            piped = piped or "|" in lines[j]
+        j, piped = i - 1, lines[i].lstrip().startswith("|") or rd[i].lstrip().startswith("|")   # atrás: por «|»
+        while j >= 0 and (_QUICK_PIPE_GAP.fullmatch(lines[j]) or _QUICK_PIPE_GAP.fullmatch(rd[j])):
+            piped = piped or "|" in lines[j] or "|" in rd[j]
             cover[j] = 1
             j -= 1
-        if j >= 0 and (piped or lines[j].rstrip().endswith("|")):
+        if j >= 0 and (piped or lines[j].rstrip().endswith("|") or rd[j].rstrip().endswith("|")):
             cover[j] = 1
     return cover
 
@@ -994,35 +1185,46 @@ def _quick_lines(text: str, lines: list[str], starts: list[int]) -> bytearray:
 EVIDENCE_KEY = "redact-evidence.key"
 
 
+EVIDENCE_KEY_LEN = 32
+
+
+def _read_evidence_key(path) -> bytes | None:
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    except FileNotFoundError:
+        return None
+    try:
+        return os.read(fd, 64)
+    finally:
+        os.close(fd)
+
+
 def _evidence_key() -> bytes | None:
-    """La llave del HMAC del original (en el directorio de estado, 0600, se crea la primera vez); None sin ella."""
+    """La llave del HMAC del original (en el directorio de estado, 0600). Si no está, o tiene menos de
+    EVIDENCE_KEY_LEN bytes (un corte al escribirla), se hace bajo un cerrojo: dos procesos no hacen dos. Mientras otro la
+    hace, o sin poder hacerla, None (sale solo la longitud)."""
     from arx.modules import vitals
     path = config.state_dir() / EVIDENCE_KEY
-    for _ in range(2):
-        try:
-            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    try:
+        key = _read_evidence_key(path)
+        if key is not None and len(key) >= EVIDENCE_KEY_LEN:
+            return key[:EVIDENCE_KEY_LEN]
+        with config.locked("redact-evidence", timeout=0):
+            key = _read_evidence_key(path)
+            if key is not None and len(key) >= EVIDENCE_KEY_LEN:
+                return key[:EVIDENCE_KEY_LEN]
+            key = secrets.token_bytes(EVIDENCE_KEY_LEN)
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
             try:
-                key = os.read(fd, 64)
+                os.fchmod(fd, 0o600)
+                os.write(fd, key)
+                os.fsync(fd)
             finally:
                 os.close(fd)
-            return key if len(key) >= 32 else None
-        except FileNotFoundError:
-            pass
-        except OSError as e:
-            vitals.swallowed("redact._evidence_key", e)
-            return None
-        try:
-            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        except FileExistsError:
-            continue   # la creó otro proceso a la vez: se lee la suya
-        except OSError as e:
-            vitals.swallowed("redact._evidence_key", e)
-            return None
-        try:
-            os.write(fd, secrets.token_bytes(32))
-        finally:
-            os.close(fd)
-    return None
+            return key
+    except (OSError, config.LockTimeout) as e:
+        vitals.swallowed("redact._evidence_key", e)
+        return None
 
 
 def covered(text: str) -> str:
@@ -1126,6 +1328,19 @@ def _blob(m: re.Match) -> str:
                           scrub(text))
         return "«base64: " + printable(inner)[:300] + "»"
     return redacted() if entropy(core) >= BLOB_MIN_ENTROPY else tok
+
+
+def cut(text, n: int, free: bool = False, show: bool | str = False) -> str:
+    """Lo que sale recortado (Telegram, la IA, un webhook, el correo, la exportación): primero se tapa (`scrub`, o
+    `scrub_free` con `free`), luego se hace imprimible si se pide (`show`: True, o "lines" para printable_lines) y al
+    final se corta a `n`. Cortar antes dejaba una llave sin su forma entera, y ya no casaba con su patrón."""
+    s = "" if text is None else text if isinstance(text, str) else str(text)
+    s = scrub_free(s) if free else scrub(s)
+    if show == "lines":
+        s = printable_lines(s)
+    elif show:
+        s = printable(s)
+    return s[:max(0, int(n))]
 
 
 def scrub_free(text):

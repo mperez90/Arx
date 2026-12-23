@@ -541,6 +541,9 @@ class WitnessPairingFailuresAreBounded(unittest.TestCase):
 
 
 class TheRedactionOutOfTimeKeepsTheEvidence(unittest.TestCase):
+    def setUp(self):
+        _isolate(self)
+
     def test_lines_with_nothing_to_cover_stay_and_the_original_is_named(self):
         """S1: pasado el tope, las líneas en que no hay nada que tapar se quedan; cada una de las demás sale tapada
         entera, y la siguiente también (el valor puede ir en ella); y queda la longitud y el sha256 del original."""
@@ -622,6 +625,7 @@ def _split(form: str, rng: random.Random) -> str:
 
 class TheQuickPassNeverCoversLessThanTheFullOne(unittest.TestCase):
     def setUp(self):
+        _isolate(self)
         from arx import redact
         self.redact = redact
         for patch in (mock.patch.object(redact, "redacted", lambda: R), mock.patch.object(redact, "known_secrets",
@@ -675,10 +679,86 @@ class TheQuickPassNeverCoversLessThanTheFullOne(unittest.TestCase):
         self.assertEqual(self.shown_by_quick(text), text.split("\n"))
 
 
+class TheEvidenceKeyIsWhole(unittest.TestCase):
+    """La llave del HMAC: si falta o tiene menos de 32 bytes, se hace (bajo un cerrojo); mientras otro la hace, sale
+    solo la longitud."""
+
+    def setUp(self):
+        _isolate(self)
+
+    def test_a_short_or_empty_key_is_made_again(self):
+        import hashlib
+        import hmac
+        from arx import config, redact
+        path = config.state_dir() / redact.EVIDENCE_KEY
+        os.makedirs(path.parent, exist_ok=True)
+        for old in (b"", b"x" * 10, b"y" * 31):
+            with open(path, "wb") as f:
+                f.write(old)
+            with mock.patch.object(redact, "SCRUB_BUDGET_S", -1.0), mock.patch.object(redact, "known_secrets", lambda: []):
+                out = redact.scrub("password=secreto123")
+            with open(path, "rb") as f:
+                key = f.read()
+            self.assertEqual(len(key), 32, old)
+            self.assertNotEqual(key[:len(old)] if old else b"-", old or b"")
+            self.assertIn(hmac.new(key, b"password=secreto123", hashlib.sha256).hexdigest(), out)
+            self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
+
+    def test_the_key_another_made_meanwhile_is_kept(self):
+        """Dos procesos ven a la vez la llave corta: el segundo, ya con el cerrojo, vuelve a leer y usa la del primero."""
+        from arx import config, redact
+        path = config.state_dir() / redact.EVIDENCE_KEY
+        os.makedirs(path.parent, exist_ok=True)
+        good = b"k" * 32
+        with open(path, "wb") as f:
+            f.write(good)
+        real, calls = redact._read_evidence_key, []
+
+        def stale_first(p):
+            calls.append(p)
+            return b"" if len(calls) == 1 else real(p)
+        with mock.patch.object(redact, "_read_evidence_key", stale_first):
+            self.assertEqual(redact._evidence_key(), good)
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), good)
+
+    def test_while_another_makes_it_only_the_length(self):
+        import threading
+        from arx import config, redact
+        path = config.state_dir() / redact.EVIDENCE_KEY
+        os.makedirs(path.parent, exist_ok=True)
+        with open(path, "wb") as f:
+            f.write(b"")
+        held, done = threading.Event(), threading.Event()
+
+        def other():
+            with config.locked("redact-evidence"):
+                held.set()
+                done.wait(10)
+        t = threading.Thread(target=other)
+        t.start()
+        try:
+            held.wait(10)
+            t0 = time.monotonic()
+            with mock.patch.object(redact, "SCRUB_BUDGET_S", -1.0), mock.patch.object(redact, "known_secrets", lambda: []):
+                out = redact.scrub("password=secreto123")
+            self.assertLess(time.monotonic() - t0, 1.0)   # no espera al otro
+        finally:
+            done.set()
+            t.join(10)
+        self.assertNotIn("HMAC", out)
+        self.assertIn("19", out)   # la longitud del original
+        with open(path, "rb") as f:
+            self.assertEqual(f.read(), b"")   # nadie más la hizo a la vez
+
+
 class BothPassesCoverTheSameHardForms(unittest.TestCase):
     """Un bloque de YAML, lo codificado dos veces en una URL, un espacio duro entre nombre y valor, una línea de clave
     privada sin su BEGIN y un secreto de AWS tras «=»: los tapan los dos caminos."""
     S = "hunter2Xq9"
+
+    def setUp(self):
+        _isolate(self)
 
     def cases(self):
         import urllib.parse
@@ -709,6 +789,13 @@ class BothPassesCoverTheSameHardForms(unittest.TestCase):
             out = redact.structural(f"password: |\n  {self.S}\nhost: db1\ncomment: >\n  hola")
         self.assertIn("host: db1", out)
         self.assertIn("hola", out)   # el bloque de un nombre que no es de secreto se queda
+        pem = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7" + "Vq3kL9zX2mN7"
+        with mock.patch.object(redact, "known_secrets", lambda: []):
+            for head in ("CERTIFICATE", "PUBLIC KEY", "PGP PUBLIC KEY BLOCK"):   # lo público, por su cabecera
+                text = f"-----BEGIN {head}-----\n{pem}\n-----END {head}-----"
+                self.assertEqual(redact.structural(text), text, head)
+            out = redact.structural(f"-----BEGIN CERTIFICATE-----\nx\n-----END CERTIFICATE-----\n{pem}")
+            self.assertNotIn(pem[10:40], out)   # pasado su END, ya no es del certificado
         for line in ("Aa1" * 21, "AAAA" + "Bb3dE5f7Gh9jK1mN3pQ5rS7tU9vW1xY3zA5bC7dE9fG1hJ3kL5mN7pQ9r", "a" * 64,
                      "0123456789abcdef" * 4):   # poco disperso, el cuerpo de una llave pública, sin mezcla, hex
             with self.subTest(line=line[:12]), mock.patch.object(redact, "known_secrets", lambda: []):
@@ -716,6 +803,9 @@ class BothPassesCoverTheSameHardForms(unittest.TestCase):
 
 
 class TheFullPassCoversLooseKeys(unittest.TestCase):
+    def setUp(self):
+        _isolate(self)
+
     def test_a_loose_aws_secret_and_a_bot_token_in_its_url(self):
         """Un secreto de AWS sin nombre delante, y el token de un bot también dentro de la URL de la API y acabado en
         «-», salen tapados; una huella, un hash de git y una ruta, no."""

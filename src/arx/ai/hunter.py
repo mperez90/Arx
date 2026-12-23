@@ -253,10 +253,10 @@ def _signal_findings(h: dict, v: dict) -> list[dict]:
     tactic = next((t for t in (h.get("tactics") or []) if str(t).lower() in _TACTIC_CLASS), "discovery")
     cls = _TACTIC_CLASS.get(str(tactic).lower(), "discovery")
     sev = "high" if v["verified"] and int(h.get("confidence") or 0) >= 70 else "med"
-    key = str(v.get("key") or "")[:12] or \
+    key = redact.cut(v.get("key") or "", 12) or \
         hashlib.sha256(json.dumps([h.get("summary"), v["cited"]], sort_keys=True).encode()).hexdigest()[:12]
     return [{"kind": "ai_hunt", "sev": sev,
-             "detail": tr("AI hunt: {summary}", summary=redact.printable(str(h.get("summary") or ""))[:300]),
+             "detail": tr("AI hunt: {summary}", summary=redact.cut(h.get("summary") or "", 300, show=True)),
              "target": {"user": user, "cls": cls, "evidence": v["trusted"][:8]},
              "fp_key": f"ai_hunt|{user}|{key}"} for user in v["accounts"]]
 
@@ -292,7 +292,7 @@ def hunt(cfg: dict | None, eng_factory=None, events=None, now: float | None = No
                 [{"role": "user", "content": f"{data}\nFind the stories the rules missed."}],
                 redact.fenced(system_prompt(), fence), _SCHEMA, name="hunt")
         except Exception as e:  # noqa: BLE001 - sin modelo, las reglas siguen
-            response.record({"kind": "ai_hunt_error", "sev": "info", "detail": f"{type(e).__name__}: {str(e)[:200]}"})
+            response.record({"kind": "ai_hunt_error", "sev": "info", "detail": f"{type(e).__name__}: {redact.cut(e, 200)}"})
             return []
         out, signals = [], []
         for h in (obj or {}).get("hypotheses") or []:
@@ -300,7 +300,7 @@ def hunt(cfg: dict | None, eng_factory=None, events=None, now: float | None = No
                 continue
             h = {k: anon.restore(x) for k, x in h.items()}
             # 02-H11: lo que escribe el modelo va al registro, a la terminal y a los avisos: sin caracteres de control
-            h["accounts"] = [redact.printable(str(a))[:64] for a in (h.get("accounts") or []) if isinstance(a, str)]
+            h["accounts"] = [redact.cut(a, 64, show=True) for a in (h.get("accounts") or []) if isinstance(a, str)]
             v = verify(h, d, owner)
             who = v["accounts"] or h["accounts"]
             v["key"], fact_sigs = story_key(d, v["cited"], who)
@@ -311,14 +311,14 @@ def hunt(cfg: dict | None, eng_factory=None, events=None, now: float | None = No
                 continue   # H8: la misma historia, con los mismos hechos, ya se contó: no se repite cada 6 h
             told = _remember_told(told, who, fact_sigs, sev, v["verified"], now)
             rec = {"kind": "incident", "finding_kind": "ai_hunt", "sev": sev,
-                   "tier": 0, "detail": tr("AI hunt: {summary}", summary=redact.printable(str(h.get("summary") or ""))[:300]),
+                   "tier": 0, "detail": tr("AI hunt: {summary}", summary=redact.cut(h.get("summary") or "", 300, show=True)),
                    "status": (tr("verified ({n} trusted facts): added to the story of {who}", n=len(v["trusted"]),
                                  who=", ".join(v["accounts"])) if v["verified"] else
                               tr("not verified ({n} trusted facts cited): kept as something to watch",
                                  n=len(v["trusted"]))),
                    "target": {"users": v["accounts"], "proposed": h.get("action"), "provider": prov},
                    "evidence": [d.by_id[f] for f in v["cited"]][:12], "new": True,
-                   "fp": "ai_hunt:" + v["key"][:10], "fp_key": "ai_hunt|" + v["key"]}
+                   "fp": "ai_hunt:" + redact.cut(v["key"], 10), "fp_key": "ai_hunt|" + v["key"]}
             response.record(rec)
             out.append(rec)
         config.write_json(_state_path(), {**prev, "at": now, "digest": dig, "told": told})
