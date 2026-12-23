@@ -68,6 +68,9 @@ class InstallReplacesChatModeTests(unittest.TestCase):
     def test_installing_again_replaces_the_mode_chosen_from_telegram(self):
         """Un `/mode observe` anterior desde el chat seguía mandando después de `arx service install --enforce`, sin
         decirlo: lo que se pide en el servidor manda, y se dice."""
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         from arx import config
         from arx.modules import telegram
         with tempfile.TemporaryDirectory() as d:

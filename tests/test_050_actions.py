@@ -19,7 +19,9 @@ from arx import config, notify, totp  # noqa: E402
 from arx.ai import decisions, fingerprint  # noqa: E402
 from arx.modules import actions, response, telegram  # noqa: E402
 
-NOW = datetime(2026, 12, 8, 12, 0, tzinfo=timezone.utc)
+# ahora: lo aprendido se marca también con el reloj observado (obstime), que mide desde el de verdad; con una fecha
+# fija, a los LEARNED_TTL_DAYS de ella todo lo aprendido en la prueba ya estaría caducado
+NOW = datetime.now(timezone.utc).replace(second=0, microsecond=0)
 
 
 class _State(unittest.TestCase):
