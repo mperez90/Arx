@@ -19,7 +19,8 @@ from arx.modules import response  # noqa: E402
 # las claves que quedan guardadas en el estado: no se renombran nunca
 TOOLS = {"nft", "nft_ip", "nft_c2", "nft_c2u", "nft_c2s", "nft_c2u_peer", "nft_tarpit", "nft_flood", "nft_ctr_iso",
          "nft_net", "nft_scan", "nft_sshslow", "nft_sshslownet", "ufw", "ufw_ip", "ufw_limit", "nft_exfil", "cpuquota", "sigstop", "confine", "ctr_freeze",
-         "pkg_rollback", "usermod"}
+         "pkg_rollback", "usermod",
+         "user_freeze", "gpasswd", "linger"}   # 0.1.3 (F3): containing an account
 
 
 class FakeActuator(response.Actuator):
@@ -111,7 +112,8 @@ class TheProperties(unittest.TestCase):
         return {t for t, a in response.REGISTRY.items() if getattr(a, prop)}
 
     def test_each_property_names_the_same_tools(self):
-        self.assertEqual(self.by("persistent"), {"usermod", "confine", "ufw", "ufw_ip", "ufw_limit", "pkg_rollback"})
+        self.assertEqual(self.by("persistent"), {"usermod", "confine", "ufw", "ufw_ip", "ufw_limit", "pkg_rollback",
+                                                 "gpasswd", "linger"})
         self.assertEqual(self.by("liftable"), {"nft_ip", "ufw_ip", "nft_scan", "nft_c2", "nft_tarpit", "nft_net",
                                                "nft_sshslow", "nft_sshslownet", "ufw_limit"})
         self.assertEqual(self.by("self_expiring"), set(response._NFT_ELEMENT))

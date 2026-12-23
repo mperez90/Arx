@@ -121,21 +121,22 @@ def _key_files(acc: dict) -> list[dict]:
         sshd = users.sshd_settings()
     except Exception:  # noqa: BLE001
         sshd = None
+    from arx.modules import cfgsem, safepath
     for path in users.key_files(acc, sshd):
+        # the account's own folder: held before it is opened, and only a regular file (safepath), never a link
+        got = safepath.open_regular(path, strict=False)
+        if got is None:
+            continue
+        fd, st = got
         try:
-            st = os.lstat(path)
+            if st.st_size == 0:
+                continue
+            text = os.read(fd, 1 << 20).decode("utf-8", "replace")
         except OSError:
             continue
-        if not (st.st_mode & 0o170000) == 0o100000 or st.st_size == 0:
-            continue
-        fps = []
-        try:
-            from arx.modules import cfgsem
-            with open(path, "rb") as f:
-                text = f.read(1 << 20).decode("utf-8", "replace")
-            fps = [e[2] for e in (cfgsem.authorized_keys(text).canon or ()) if len(e) >= 4 and e[0] == "key"]
-        except OSError:
-            pass
+        finally:
+            os.close(fd)
+        fps = [e[2] for e in (cfgsem.authorized_keys(text).canon or ()) if len(e) >= 4 and e[0] == "key"]
         out.append({"path": path, "fingerprints": fps[:20]})
     return out
 
