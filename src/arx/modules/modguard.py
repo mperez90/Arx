@@ -480,6 +480,7 @@ REQ_KEY, REQ_NAME = 32, 56      # clave: tgid y el principio del alias; el alias
 REQ_VALUE = 40 + 16 + REQ_NAME  # n, ktime, uid_gid, loginuid, cgroup de 2º nivel, comm[16], alias[56]
 MAX_REQ = 512
 REQ_AGAIN_S, REQ_BATCH, MAX_ASKED = 3600.0, 32, 4096
+MODPROBE_D = "/etc/modprobe.d"
 # los alias que no escribe quien pregunta: una familia de red, uno de sus protocolos o una clase de AF_ALG
 PROTO_ALIAS = re.compile(r"net-pf-\d+(-proto-\d+(-type-\d+)?)?$|algif-(aead|hash|rng|skcipher)$|can-proto-\d+$|"
                          r"xfrm-type-\d+-\d+$")
@@ -642,6 +643,7 @@ class ModGuard:
             raise
         self.fds += self.links
         self.asked: dict[tuple, float] = {}
+        self.asked_under: int | None = None
         self.seen: dict[int, int] = {}
         self.seen_denied: dict[int, int] = {}
         self.enforce, self.user_cg, self.unlock_until_ns = False, 0, 0
@@ -705,6 +707,12 @@ class ModGuard:
         if not self.requests_on:
             return []
         now = time.monotonic() if now is None else now
+        try:   # con otras reglas en modprobe.d, la misma petición acaba de otra manera: se vuelve a contar
+            under = os.stat(MODPROBE_D).st_mtime_ns
+        except OSError:
+            under = None
+        if under != self.asked_under:
+            self.asked, self.asked_under = {}, under
         rows, extra = [], {}
         for k, v in b.map_items(self.reqs_fd, REQ_KEY, REQ_VALUE, limit=MAX_REQ).items():
             b.map_delete(self.reqs_fd, k)

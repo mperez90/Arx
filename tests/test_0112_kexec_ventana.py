@@ -21,7 +21,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import bpflsm as b, intrusion, modguard as m, selfprotect  # noqa: E402
+from arx.modules import bpflsm as b, intrusion, kdoors, modguard as m, selfprotect  # noqa: E402
 from test_0112_cuentas_gate import _Gate  # noqa: E402
 
 M64 = (1 << 64) - 1
@@ -419,7 +419,7 @@ class Requests(unittest.TestCase):
 
     def guard(self, rows):
         g = m.ModGuard.__new__(m.ModGuard)
-        g.requests_on, g.reqs_fd, g.asked = True, REQS, {}
+        g.requests_on, g.reqs_fd, g.asked, g.asked_under = True, REQS, {}, None
         items = {}
         for uid, alias in rows:
             k = Run(uid=uid, comm=b"x").alias(alias)
@@ -439,6 +439,17 @@ class Requests(unittest.TestCase):
                          [("net-pf-21", 33, "web.service", "module_request")])
         self.assertEqual(g.requests(now=100.0), [])
         self.assertEqual(len(g.requests(now=m.REQ_AGAIN_S + 1)), 1)
+
+    def test_asked_again_under_other_modprobe_rules(self):
+        self.assertEqual(m.MODPROBE_D, os.path.dirname(kdoors.DROPIN))
+        g = self.guard([(33, "algif-aead")])
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(m, "MODPROBE_D", d):
+            os.utime(d, ns=(1, 1))
+            self.assertEqual(len(g.requests(now=0.0)), 1)
+            self.assertEqual(g.requests(now=10.0), [])                  # la misma respuesta: una vez por hora
+            os.utime(d, ns=(2, 2))                                      # se puso o se quitó una regla
+            self.assertEqual([e["alias"] for e in g.requests(now=20.0)], ["algif-aead"])
+            self.assertEqual(g.requests(now=30.0), [])
 
     def test_many_at_once_do_not_hide_a_protocol(self):
         g = self.guard([(33, f"crypto-{i:03}") for i in range(m.REQ_BATCH + 20)] + [(33, "net-pf-21")])

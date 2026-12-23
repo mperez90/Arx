@@ -695,8 +695,7 @@ every Arx.
 - With the bpf LSM, `kernel.guard` is `enforce` by default: the kernel refuses what "The kernel cover" lists to
   services and sessions that do not administer (step 10 above).
 - With self-protection on and the bpf LSM, restarting through kexec needs a window (`sudo arx protect modules unlock`),
-  also for a service that does it on its own, such as Debian's `LOAD_KEXEC=true`: without it, that reboot is a normal
-  one.
+  also for a service that loads the kernel on its own; so does restarting kdump after boot.
 - A scan with only SYN evidence blocks only new connections from that address, not everything, and never towards the
   host's public ports.
 - A Landlock confinement proposed from now on also limits reads: the homes it was not seen using are out of reach.
