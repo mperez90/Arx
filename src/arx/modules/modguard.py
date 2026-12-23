@@ -262,13 +262,18 @@ BPF_F_ENFORCE = 2
 LV = -216                # el valor del registro de una carga, en la pila: [LV, LV+72) (debajo de lo de kguard.classify)
 
 
-def _load_branch(off: dict, state_fd: int, maps: dict | None, loads_fd: int, seq_fd: int) -> list:
-    """La rama de BPF_PROG_LOAD (r6 = ctx). Termina en «allow» o niega."""
+def _load_branch(off: dict, state_fd: int, maps: dict | None, loads_fd: int, seq_fd: int,
+                 what: list | None = None) -> list:
+    """La rama de BPF_PROG_LOAD (r6 = ctx). Termina en «allow» o niega. `what`: lo que deja en r4 el tipo y las
+    instrucciones; de serie, el `attr` del gancho `bpf` (bpfgrant pone lo suyo). La clave del registro es (proceso,
+    decisión): una carga posterior del mismo proceso con otra decisión no borra la primera."""
     lu = off.get("loginuid")
+    if what is None:
+        what = [b.ldx_dw(3, 6, 8 * off["arg"]["attr"]), ("jeq_imm", 3, 0, "allow"),
+                b.ldx_w(4, 3, 0), b.ldx_w(5, 3, 4), kbrake_lsh(5, 32), add_reg(4, 5)]     # tipo | instrucciones << 32
     out = ["load", *[b.st_dw(10, LV + i, 0) for i in range(0, LOADS_VALUE, 8)], b.st_dw(10, -16, 0),
            b.st_dw(10, -8, 0),
-           b.ldx_dw(3, 6, 8 * off["arg"]["attr"]), ("jeq_imm", 3, 0, "allow"),
-           b.ldx_w(4, 3, 0), b.ldx_w(5, 3, 4), kbrake_lsh(5, 32), add_reg(4, 5),     # tipo | instrucciones << 32
+           *what,
            b.stx_dw(10, 4, LV + 40),
            b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, -8),
            b.call(b.HELPER_KTIME), b.stx_dw(10, 0, LV + 8),
@@ -299,7 +304,7 @@ def _load_branch(off: dict, state_fd: int, maps: dict | None, loads_fd: int, seq
             b.mov_imm(7, 3), ("jgt_reg", 3, 0, "lrec"),              # dentro de la ventana de tu palabra
             b.mov_imm(7, 1)]                                         # negado
     out += ["lrec",
-            b.stx_dw(10, 7, LV + 48),
+            b.stx_dw(10, 7, LV + 48), b.stx_w(10, 7, -4),
             b.ld_map_fd(1, loads_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
             b.mov_imm(1, 1), ("jeq_imm", 0, 0, "lfresh"),
             b.ldx_dw(1, 0, 0), b.add_imm(1, 1),
@@ -338,10 +343,16 @@ def _hold_branch(ids_fd: int, procs_fd: int, hold_fd: int) -> list:
 
 def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int, state_fd: int | None = None,
                 maps: dict | None = None, loads_fd: int | None = None, seq_fd: int | None = None,
-                hold_fd: int | None = None) -> bytes:
+                hold_fd: int | None = None, grant: dict | None = None) -> bytes:
     """Pedir por su id un descriptor de un programa, mapa o enlace de Arx: solo Arx. Con los mapas de cargas (0.1.2),
-    también cada BPF_PROG_LOAD (`_load_branch`). Con `hold_fd`, también lo que Arx está creando (_hold_branch)."""
-    loads = None not in (state_fd, maps, loads_fd, seq_fd)
+    también cada BPF_PROG_LOAD (`_load_branch`). Con `hold_fd`, también lo que Arx está creando (_hold_branch).
+    `grant`: las cargas las decide el gancho de bpfgrant; aquí, como mucho, se apunta qué se pide."""
+    from arx.modules import bpfgrant
+    if grant is not None:
+        loads = bpfgrant.ask_branch(off, grant)
+    else:
+        loads = _load_branch(off, state_fd, maps, loads_fd, seq_fd) if None not in (state_fd, maps, loads_fd, seq_fd) \
+            else []
     return b.assemble([
         b.mov_reg(6, 1),
         b.ldx_dw(2, 6, 8 * off["arg"]["bpf"]),
@@ -375,7 +386,7 @@ def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int, state_fd:
         b.st_dw(10, -24, 1),
         b.ld_map_fd(1, denied_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
         b.mov_reg(3, 10), b.add_imm(3, -24), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
-        *([("ja", "deny"), *_load_branch(off, state_fd, maps, loads_fd, seq_fd)] if loads else []),
+        *([("ja", "deny"), *loads] if loads else []),
         "deny",
         b.mov_imm(0, -b.EPERM),
         b.exit_(),
@@ -420,7 +431,8 @@ class ModGuard:
         si tienen algo que Arx no puso, no vale (BpfError). Después no se cambian: se cierra cuando ya está el de
         verdad."""
         with open(btf_path, "rb") as f:
-            self.off = offsets(b.BTF(f.read()))
+            btf = b.BTF(f.read())
+        self.off = offsets(btf)
         if self.off is None:
             raise b.BpfError(0, tr("this kernel's BTF lacks the hooks the module guard needs"))
         self.maps = maps            # 0.1.2: los mapas de sesión de kguard (quién administra), compartidos
@@ -452,7 +464,7 @@ class ModGuard:
                 self.procs_fd = self._map(4, 4, MAX_IDS, b"arx_mod_procs")
             self.denied_fd = self._map(4, 8, MAX_LOG, b"arx_mod_denied")
             # 0.1.2 (H11): las cargas de programas BPF, quién administra y un contador que el gate mira a menudo
-            self.loads_fd = self._map(4, LOADS_VALUE, MAX_LOG, b"arx_mod_loads", BPF_MAP_TYPE_LRU_HASH)
+            self.loads_fd = self._map(8, LOADS_VALUE, MAX_LOG, b"arx_mod_loads", BPF_MAP_TYPE_LRU_HASH)
             self.seq_fd = self._map(4, 8, 1, b"arx_mod_seq", b.BPF_MAP_TYPE_ARRAY)
             # 0.1.2 (Z2): lo negado mientras Arx creaba sus objetos (tgid → id pedido, veces)
             self.hold_fd = self._map(4, 8, MAX_LOG, b"arx_mod_hold", BPF_MAP_TYPE_LRU_HASH)
@@ -463,13 +475,14 @@ class ModGuard:
                 self.links.append(b.attach(fd))
             self.bpf_hook = "bpf" in self.off["hooks"]
             self.bpf_loads = False
+            self.grant = self._grant(btf) if self.bpf_hook and self.maps is not None else None
             if self.bpf_hook:
                 try:
                     if self.maps is None:
                         raise b.BpfError(0, "sin mapas de sesión")
                     fd, _log = b.prog_load(bpf_program(self.off, self.ids_fd, self.procs_fd, self.denied_fd,
                                                        self.state_fd, self.maps.fds_dict(), self.loads_fd,
-                                                       self.seq_fd, self.hold_fd),
+                                                       self.seq_fd, self.hold_fd, grant=self.grant),
                                            self.off["hooks"]["bpf"], b"arx_mod_bpf")
                     self.bpf_loads = True
                 except b.BpfError:   # sin lo de las cargas (un núcleo sin bpf_get_current_task_btf): lo de siempre
@@ -478,6 +491,7 @@ class ModGuard:
                                            self.off["hooks"]["bpf"], b"arx_mod_bpf")
                 self.fds.append(fd)
                 self.links.append(b.attach(fd))
+                self.bpf_loads = self.bpf_loads or self.grant is not None
         except BaseException:
             self.close()
             raise
@@ -490,6 +504,30 @@ class ModGuard:
             self.ids: set = set()
         self.bpf_flags = 0
         self.last_seq = 0
+
+    def _grant(self, btf: b.BTF) -> dict | None:
+        """0.1.2: el gancho al que el núcleo llega con una carga ya concedida (bpfgrant), cargado y enganchado ANTES que
+        `bpf`, para que no haya un momento sin nadie que decida. None: no lo hay o no se pudo; decide `bpf`."""
+        from arx.modules import bpfgrant
+        g = bpfgrant.offsets(btf)
+        if g is None:
+            return None
+        asked = fd = None
+        try:
+            if g["asks"]:
+                asked = g["asked_fd"] = b.map_create(bpfgrant.ASKED_KEY, bpfgrant.ASKED_VALUE, bpfgrant.MAX_ASKED,
+                                                     b"arx_mod_asked", BPF_MAP_TYPE_LRU_HASH)
+            fd, _log = b.prog_load(bpfgrant.program(self.off, g, self.state_fd, self.maps.fds_dict(), self.loads_fd,
+                                                    self.seq_fd), g["btf_id"], b"arx_mod_grant")
+            link = b.attach(fd)
+        except b.BpfError:
+            for x in (fd, asked):
+                if x is not None:
+                    os.close(x)
+            return None
+        self.fds += [x for x in (asked, fd) if x is not None]
+        self.links.append(link)
+        return g
 
     def _map(self, k: int, v: int, n: int, name: bytes, kind: int = b.BPF_MAP_TYPE_HASH, flags: int = 0) -> int:
         fd = b.map_create(k, v, n, name, kind, flags=flags)
@@ -525,10 +563,10 @@ class ModGuard:
     def loads(self) -> list[dict]:
         """0.1.2 (H11): las cargas de programas BPF apuntadas desde la última vez (y fuera del mapa)."""
         out = []
-        for k, v in b.map_items(self.loads_fd, 4, LOADS_VALUE, limit=MAX_LOG).items():
+        for k, v in b.map_items(self.loads_fd, 8, LOADS_VALUE, limit=MAX_LOG).items():
             b.map_delete(self.loads_fd, k)
             n, kt, ug, lu, cg, ti, dec = struct.unpack_from("<QQQQQQQ", v)
-            out.append({"pid": struct.unpack("<I", k)[0], "n": int(n), "kind": "bpf_load",
+            out.append({"pid": struct.unpack_from("<I", k)[0], "n": int(n), "kind": "bpf_load",
                         "class": {1: "nonadmin", 2: "nonadmin", 3: "nonadmin", 4: "admin", 5: "unknown"}.get(
                             int(dec), "service"),
                         "decision": LOAD_DECIDED.get(int(dec), "?"), "uid": int(ug & 0xFFFFFFFF),

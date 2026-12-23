@@ -1,0 +1,482 @@
+"""0.1.2 · lo que systemd hace al abrir la primera sesión de una cuenta se reconoce por lo que es.
+
+Las cargas de BPF se deciden y se apuntan en el gancho al que el núcleo llega con la carga ya concedida (bpfgrant); y el
+loginuid que pone el systemd-executor de PID 1, por lo que systemd dice de ese proceso.
+Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import shutil  # noqa: E402
+import struct  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(__file__))
+
+from arx.modules import bpfgrant, bpflsm, kbrake, kcover, kguard, modguard, procid, selfprotect, sensors  # noqa: E402
+from test_0112_gaterelay import ByteVM  # noqa: E402
+
+NAMES = ("ids", "procs", "denied", "state", "loads", "seq", "asked", "marked", "nonadmins", "admins", "sessions", "slices")
+FD = {n: 20 + i for i, n in enumerate(NAMES)}
+KEYS = {"ids": 8, "procs": 4, "denied": 4, "state": 4, "loads": 8, "seq": 4, "asked": 8, "marked": 4, "nonadmins": 4,
+        "admins": 4, "sessions": 8, "slices": 4}
+VALUES = {"loads": modguard.LOADS_VALUE}
+OFF = {"arg": {"bpf": 0, "attr": 1}, "loginuid": 64}
+MAPS = {n: FD[n] for n in ("marked", "nonadmins", "admins", "sessions", "slices")}
+ADMIN, BOB = 1000, 1001
+CTX, ATTR, TASK = 0x1000, 0x2000, 0x3000
+CGROUP_SKB, KPROBE = 8, 2
+
+
+class Machine(ByteVM):
+    """ByteVM con las instrucciones y las ayudas que además usa la rama de las cargas."""
+    M64 = ByteVM.M64
+
+    def __init__(self, tables, pid, loginuid, cgroup=77):
+        super().__init__(FD, tables, KEYS, pid)
+        self.cgroup = cgroup
+        self.put(TASK + OFF["loginuid"], 4, loginuid)
+
+    def run(self, code, ctx):
+        r = [0] * 11
+        r[1], r[10] = ctx, 0x7FFF0000
+        insns = [struct.unpack_from("<BBhi", code, i) for i in range(0, len(code), 8)]
+        pc = 0
+        for _ in range(5000):
+            op, regs, off, imm = insns[pc]
+            dst, src = regs & 0xF, regs >> 4
+            pc += 1
+            if op == 0x67:
+                r[dst] = (r[dst] << imm) & self.M64
+            elif op == 0x0F:
+                r[dst] = (r[dst] + r[src]) & self.M64
+            elif op == 0xBF:
+                r[dst] = r[src]
+            elif op == 0xB7:
+                r[dst] = imm & self.M64
+            elif op == 0x07:
+                r[dst] = (r[dst] + imm) & self.M64
+            elif op == 0x57:
+                r[dst] &= imm & self.M64
+            elif op == 0x77:
+                r[dst] >>= imm
+            elif op in (0x79, 0x61):
+                r[dst] = self.get(r[src] + off, 8 if op == 0x79 else 4)
+            elif op in (0x7B, 0x63):
+                self.put(r[dst] + off, 8 if op == 0x7B else 4, r[src])
+            elif op in (0x7A, 0x62):
+                self.put(r[dst] + off, 8 if op == 0x7A else 4, imm & self.M64)
+            elif op == 0xDB:
+                self.put(r[dst] + off, 8, self.get(r[dst] + off, 8) + r[src])
+            elif op == 0x18:
+                r[dst] = ("map", imm)
+                pc += 1
+            elif op in (0x15, 0x55):
+                pc += off if (r[dst] == (imm & self.M64)) == (op == 0x15) else 0
+            elif op == 0x1D:
+                pc += off if r[dst] == r[src] else 0
+            elif op == 0x2D:
+                pc += off if r[dst] > r[src] else 0
+            elif op == 0x05:
+                pc += off
+            elif op == 0x85:
+                r[0] = self.helper(imm, r)
+                r[1:6] = [0xDEAD] * 5            # el núcleo no conserva r1-r5
+            elif op == 0x95:
+                v = r[0] - (1 << 64) if r[0] >= 1 << 63 else r[0]
+                return {0: "allow", -bpflsm.EPERM: "deny"}[v]
+            else:
+                raise AssertionError(f"opcode {op:#x}")
+        raise AssertionError("no termina")
+
+    def helper(self, n, r):
+        if n == bpflsm.HELPER_CURRENT_TASK_BTF:
+            return TASK
+        if n == bpflsm.HELPER_ANCESTOR_CGROUP:
+            return self.cgroup
+        if n == bpflsm.HELPER_KTIME:
+            return 1000
+        if n == bpflsm.HELPER_MAP_UPDATE:
+            name = self._name(r[1])
+            key = bytes(self.mem.get(r[2] + i, 0) for i in range(KEYS[name]))
+            self.tables.setdefault(name, {})[key] = bytes(self.mem.get(r[3] + i, 0) for i in range(VALUES.get(name, 8)))
+            return 0
+        return super().helper(n, r)
+
+
+def u32(x):
+    return struct.pack("<I", x)
+
+
+class GrantedLoads(unittest.TestCase):
+    """Los dos programas ejecutados: el gancho `bpf` (la petición) y el de la carga concedida."""
+
+    def setUp(self):
+        self.tables = {"state": {u32(0): struct.pack("<QQQQ", 0, 1, 5, modguard.BPF_F_ENFORCE)},
+                       "nonadmins": {u32(BOB): u32(1)}, "admins": {u32(ADMIN): struct.pack("<Q", 77)},
+                       "seq": {u32(0): b"\0" * 8}}
+
+    def grant(self, asks=False, asked=True):
+        return {"arg": 1, "asks": asks, "asked_fd": FD["asked"] if asks and asked else None}
+
+    def machine(self, loginuid, pid=300, ptype=KPROBE, insns=40):
+        vm = Machine(self.tables, pid, loginuid)
+        vm.put(CTX, 8, modguard.BPF_PROG_LOAD)
+        vm.put(CTX + 8, 8, ATTR)
+        vm.put(ATTR, 4, ptype)
+        vm.put(ATTR + 4, 4, insns)
+        return vm
+
+    def request(self, g, *a, **kw):
+        """El gancho `bpf`, con las cargas decididas en el otro."""
+        code = modguard.bpf_program(OFF, FD["ids"], FD["procs"], FD["denied"], FD["state"], MAPS, FD["loads"], FD["seq"],
+                                    grant=g)
+        return self.machine(*a, **kw).run(code, CTX)
+
+    def granted(self, g, *a, **kw):
+        code = bpfgrant.program(OFF, g, FD["state"], MAPS, FD["loads"], FD["seq"])
+        return self.machine(*a, **kw).run(code, CTX)
+
+    def records(self):
+        mg = modguard.ModGuard.__new__(modguard.ModGuard)
+        mg.loads_fd = FD["loads"]
+        store = self.tables.get("loads", {})
+        with mock.patch.object(modguard.b, "map_items", lambda fd, ks, vs, limit=0: dict(store)), \
+                mock.patch.object(modguard.b, "map_delete", lambda fd, k: store.pop(k)):
+            return mg.loads()
+
+    def test_a_request_leaves_nothing_until_the_kernel_grants_it(self):
+        for asks in (False, True):
+            with self.subTest(asks=asks):
+                self.assertEqual(self.request(self.grant(asks), BOB, ptype=CGROUP_SKB, insns=2), "allow")
+                self.assertEqual(self.records(), [])
+
+    def test_a_granted_load_from_an_account_that_does_not_administer_is_refused_and_recorded(self):
+        g = self.grant()
+        self.assertEqual(self.granted(g, BOB, ptype=CGROUP_SKB, insns=2), "deny")
+        got = self.records()
+        self.assertEqual([(e["pid"], e["class"], e["decision"], e["loginuid"], e["prog_type"], e["insns"]) for e in got],
+                         [(300, "nonadmin", "denied", BOB, CGROUP_SKB, 2)])
+
+    def test_the_older_hook_takes_what_was_asked_from_the_same_thread(self):
+        g = self.grant(asks=True)
+        self.assertEqual(self.request(g, BOB, pid=300, ptype=KPROBE, insns=40), "allow")
+        self.assertEqual(self.request(g, ADMIN, pid=301, ptype=CGROUP_SKB, insns=2), "allow")
+        self.assertEqual(self.granted(g, BOB, pid=300), "deny")
+        self.assertEqual([(e["pid"], e["prog_type"], e["insns"]) for e in self.records()], [(300, KPROBE, 40)])
+
+    def test_the_older_hook_decides_the_same_without_it(self):
+        for asked in (True, False):
+            with self.subTest(asked=asked):
+                self.assertEqual(self.granted(self.grant(asks=True, asked=asked), BOB), "deny")
+                self.assertEqual([(e["decision"], e["prog_type"]) for e in self.records()], [("denied", 0)])
+
+    def test_who_administers_and_services_are_recorded_and_let_through(self):
+        for lu, decision in ((ADMIN, "admin"), (0xFFFFFFFF, "allowed")):
+            with self.subTest(decision=decision):
+                self.assertEqual(self.granted(self.grant(), lu), "allow")
+                self.assertEqual([e["decision"] for e in self.records()], [decision])
+
+    def test_only_watching_records_without_refusing(self):
+        self.tables["state"] = {u32(0): struct.pack("<QQQQ", 0, 0, 5, 0)}
+        self.assertEqual(self.granted(self.grant(), BOB), "allow")
+        self.assertEqual([e["decision"] for e in self.records()], ["observed"])
+
+    def test_a_later_load_with_another_decision_does_not_replace_the_first(self):
+        self.granted(self.grant(), BOB)
+        self.granted(self.grant(), 0xFFFFFFFF, ptype=CGROUP_SKB)
+        self.granted(self.grant(), BOB)
+        self.assertEqual(sorted((e["pid"], e["decision"], e["n"]) for e in self.records()),
+                         [(300, "allowed", 1), (300, "denied", 2)])
+
+    def test_each_recorded_load_moves_the_counter_the_gate_watches(self):
+        self.request(self.grant(asks=True), BOB)
+        self.assertEqual(self.tables["seq"][u32(0)], b"\0" * 8)
+        vm = self.machine(BOB)
+        added = []
+        put = vm.put
+        vm.put = lambda a, size, v: (added.append((size, v)) if a >= 0x900000 and size == 8 else None, put(a, size, v))
+        vm.run(bpfgrant.program(OFF, self.grant(), FD["state"], MAPS, FD["loads"], FD["seq"]), CTX)
+        self.assertIn((8, 1), added)
+
+    def test_without_that_hook_the_request_decides_as_before(self):
+        code = modguard.bpf_program(OFF, FD["ids"], FD["procs"], FD["denied"], FD["state"], MAPS, FD["loads"], FD["seq"])
+        self.assertEqual(self.machine(BOB).run(code, CTX), "deny")
+        self.assertEqual([(e["decision"], e["prog_type"], e["insns"]) for e in self.records()], [("denied", KPROBE, 40)])
+
+
+class WhichHook(unittest.TestCase):
+    def pick(self, funcs):
+        btf = mock.Mock(KIND_FUNC=12)
+        btf.find = lambda kind, name: list(funcs).index(name) + 100 if name in funcs else None
+        with mock.patch.object(kbrake, "func_params", lambda _b, name: funcs.get(name)):
+            return bpfgrant.offsets(btf)
+
+    def test_the_one_that_gets_the_request_is_preferred(self):
+        new = {"bpf_lsm_bpf_prog_load": ["prog", "attr", "token"], "bpf_lsm_bpf_prog_alloc_security": ["aux"]}
+        self.assertEqual({k: v for k, v in self.pick(new).items() if k != "btf_id"},
+                         {"hook": "bpf_prog_load", "arg": 1, "asks": False, "asked_fd": None})
+
+    def test_the_older_one_needs_what_was_asked(self):
+        got = self.pick({"bpf_lsm_bpf_prog_alloc_security": ["aux"]})
+        self.assertEqual((got["hook"], got["btf_id"], got["asks"]), ("bpf_prog_alloc_security", 100, True))
+
+    def test_neither(self):
+        self.assertIsNone(self.pick({"bpf_lsm_bpf": ["cmd", "attr", "size"]}))
+
+
+class Attaching(unittest.TestCase):
+    """ModGuard: el gancho de la carga concedida, enganchado antes que el de la petición; si no se puede, decide ese."""
+
+    def build(self, asks=True, refuse=(), maps=True, refusals=99):
+        self.log, self.fds, self.closed = [], iter(range(100, 200)), []
+        left = [refusals]
+
+        def load(code, btf_id, name=b"", **_kw):
+            if name in refuse and left[0] > 0:
+                left[0] -= 1
+                raise bpflsm.BpfError(22, "no")
+            fd = next(self.fds)
+            self.log.append(("load", name, fd))
+            return fd, ""
+
+        def attach(fd):
+            self.log.append(("attach", fd))
+            return next(self.fds)
+        g = {"hook": "bpf_prog_alloc_security" if asks else "bpf_prog_load", "btf_id": 9, "arg": 1, "asks": asks,
+             "asked_fd": None}
+        self.programs = []
+        real = modguard.bpf_program
+
+        def program(*a, **kw):
+            self.programs.append(kw.get("grant"))
+            return real(*a, **kw)
+        m = mock.Mock()
+        m.fds_dict = lambda: MAPS
+        with mock.patch.object(modguard.b, "map_create", lambda *a, **kw: next(self.fds)), \
+                mock.patch.object(modguard.b, "prog_load", load), mock.patch.object(modguard.b, "attach", attach), \
+                mock.patch.object(modguard, "load_program", lambda *a, **kw: b""), \
+                mock.patch.object(modguard, "bpf_program", program), \
+                mock.patch.object(modguard, "offsets", lambda btf: {"hooks": {"read": 1, "load": 2, "bpf": 3}, **OFF}), \
+                mock.patch.object(modguard.b, "BTF", lambda data: None), \
+                mock.patch.object(bpfgrant, "offsets", lambda btf: dict(g)), \
+                mock.patch.object(modguard.os, "close", self.closed.append), \
+                mock.patch("builtins.open", mock.mock_open(read_data=b"")):
+            return modguard.ModGuard(maps=m if maps else None)
+
+    def names(self):
+        return [x[1] for x in self.log if x[0] == "load"]
+
+    def test_it_is_attached_before_the_request_stops_deciding(self):
+        mg = self.build()
+        self.assertEqual(self.names(), [b"arx_mod_read", b"arx_mod_load", b"arx_mod_grant", b"arx_mod_bpf"])
+        grant = next(x[2] for x in self.log if x[:2] == ("load", b"arx_mod_grant"))
+        self.assertLess(self.log.index(("attach", grant)), self.log.index(next(x for x in self.log if b"arx_mod_bpf" in x)))
+        self.assertTrue(mg.bpf_loads)
+        self.assertEqual([p["asked_fd"] for p in self.programs], [mg.grant["asked_fd"]])
+        self.assertIn(mg.grant["asked_fd"], mg.own_fds())        # lo suyo es de Arx: nadie más lo pide por su id
+        self.assertIn(grant, mg.own_fds())
+
+    def test_if_the_kernel_does_not_take_it_the_request_decides(self):
+        mg = self.build(refuse=(b"arx_mod_grant",))
+        self.assertIsNone(mg.grant)
+        self.assertEqual(self.programs, [None])
+        self.assertTrue(mg.bpf_loads)
+        self.assertEqual(len(self.closed), 1)                    # el mapa que ya no usa nadie
+
+    def test_the_loads_are_still_read_if_only_the_request_program_is_refused(self):
+        mg = self.build(refuse=(b"arx_mod_bpf",), refusals=1)
+        self.assertEqual(self.names()[-1], b"arx_mod_bpf")       # el de reserva, sin lo de las cargas
+        self.assertIsNotNone(mg.grant)
+        self.assertTrue(mg.bpf_loads)
+
+    def test_without_the_session_maps_there_is_nobody_to_classify(self):
+        mg = self.build(maps=False)
+        self.assertIsNone(mg.grant)
+        self.assertFalse(mg.bpf_loads)
+        self.assertNotIn(b"arx_mod_grant", self.names())
+
+
+EXE = "/usr/lib/systemd/systemd-executor"
+PID = 999999941
+AT = 1797607201.580
+
+
+def login(auid=BOB, old=4294967295, uid=0, pid=PID, serial=11):
+    return (f"type=LOGIN msg=audit({AT:.3f}:{serial}): pid={pid} uid={uid} subj=unconfined old-auid={old} auid={auid} "
+            f"tty=(none) old-ses=4294967295 ses=3 res=1")
+
+
+def syscall(ppid=1, exe=EXE, pid=PID, serial=11):
+    return (f"type=SYSCALL msg=audit({AT:.3f}:{serial}): arch=c000003e syscall=1 success=yes exit=4 ppid={ppid} "
+            f"pid={pid} auid={BOB} uid=0 comm=\"(systemd)\" exe=\"{exe}\" key=(null)")
+
+
+def started(uid=BOB, after=0.4, pid=1, serial=12):
+    return (f"type=SERVICE_START msg=audit({AT + after:.3f}:{serial}): pid={pid} uid=0 auid=4294967295 ses=4294967295 "
+            f"subj=unconfined msg='unit=user@{uid} comm=\"systemd\" exe=\"/usr/lib/systemd/systemd\" hostname=? addr=? "
+            f"terminal=? res=success'")
+
+
+class WhoSetsALoginuid(unittest.TestCase):
+    def setUp(self):
+        kcover._state.pop("login_wait", None)
+        kcover._state.pop("login_starts", None)
+        self.addCleanup(kcover._state.pop, "login_wait", None)
+        self.addCleanup(kcover._state.pop, "login_starts", None)
+        self.units = {}                      # unidad → lo que dice systemd
+        self.asked = []
+        self.cgroup, self.born, self.file, self.package = "", None, True, "intact"
+
+        def show(unit, props):
+            self.asked.append(unit)
+            return self.units.get(unit, {"MainPID": "0", "ExecMainPID": "0", "ControlPID": "0"}) \
+                if self.units is not None else {}
+        for target, name, value in (
+                (selfprotect, "_systemd_show", show), (kcover, "_cgroup_text", lambda pid: self.cgroup),
+                (procid, "started_at", lambda pid: self.born),
+                (procid, "trusted_file", lambda p: object() if self.file else None),
+                (procid, "package_state", lambda p: self.package)):
+            p = mock.patch.object(target, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def alive(self, unit=f"user@{BOB}.service", slice_=f"user.slice/user-{BOB}.slice"):
+        self.born, self.cgroup = AT - 0.1, f"0::/{slice_}/{unit}/init.scope\n"
+
+    def records(self, *records, starts=()):
+        return [(f["sev"], f["target"]["loginuid"]) for f in
+                kcover.login_records([list(records)], kcover.user_starts([[s] for s in starts]))]
+
+    def test_the_main_process_of_the_accounts_systemd(self):
+        self.alive()
+        self.units[f"user@{BOB}.service"] = {"MainPID": str(PID), "PAMName": "systemd-user", "User": str(BOB)}
+        self.assertEqual(self.records(login(), syscall()), [])
+
+    def test_another_process_with_that_program_is_told(self):
+        self.alive()
+        self.units[f"user@{BOB}.service"] = {"MainPID": "4242", "ExecMainPID": "4242", "ControlPID": "0"}
+        got = kcover.login_records([[login(), syscall()]], [(AT + 0.4, BOB)])     # vivo: no vale el arranque de otro
+        self.assertEqual([(f["sev"], f["kind"]) for f in got], [("med", "self_tamper")])
+        self.assertIn("systemd no lo lanzó", got[0]["detail"])
+
+    def test_the_systemd_of_one_account_does_not_open_the_session_of_another(self):
+        self.alive()
+        self.units[f"user@{BOB}.service"] = {"MainPID": str(PID), "PAMName": "systemd-user", "User": str(BOB)}
+        self.assertEqual(self.records(login(auid=ADMIN), syscall()), [("med", ADMIN)])
+
+    def test_changing_one_that_was_already_set_is_told(self):
+        self.alive()
+        self.units[f"user@{BOB}.service"] = {"MainPID": str(PID), "PAMName": "systemd-user", "User": str(BOB)}
+        got = kcover.login_records([[login(old=ADMIN), syscall()]])
+        self.assertEqual([(f["sev"], f["target"]["old_loginuid"], f["target"]["loginuid"]) for f in got],
+                         [("med", ADMIN, BOB)])
+        self.assertIn(f"de {ADMIN} a {BOB}", got[0]["detail"])
+        self.assertEqual(kcover.login_records([[login(old=BOB), syscall()]]), [])     # el mismo: no cambió nada
+
+    def test_the_parent_has_to_be_pid_1(self):
+        self.alive()
+        self.units[f"user@{BOB}.service"] = {"MainPID": str(PID)}
+        self.assertEqual(self.records(login(), syscall(ppid=900)), [("med", BOB)])
+
+    def test_the_program_has_to_be_the_one_of_its_package(self):
+        self.alive()
+        self.units[f"user@{BOB}.service"] = {"MainPID": str(PID)}
+        for file, package in ((True, "modified"), (True, "foreign"), (False, "intact")):
+            with self.subTest(file=file, package=package):
+                self.file, self.package = file, package
+                self.assertEqual(self.records(login(), syscall()), [("med", BOB)])
+        self.file, self.package = True, None                    # sin gestor de paquetes que conteste
+        self.assertEqual(self.records(login(), syscall()), [])
+        self.assertEqual(self.records(login(), syscall(exe="/opt/x/systemd-executor")), [("med", BOB)])
+
+    def test_an_installed_unit_with_its_own_pam_session(self):
+        self.alive("copia.service", "system.slice")
+        unit = {"ControlPID": str(PID), "PAMName": "login", "User": str(BOB), "Transient": "no"}
+        for change, told in (({}, []), ({"PAMName": ""}, [("med", BOB)]), ({"User": str(ADMIN)}, [("med", BOB)]),
+                             ({"Transient": "yes"}, [("med", BOB)]), ({"ControlPID": "7"}, [("med", BOB)])):
+            with self.subTest(change=change):
+                self.units["copia.service"] = {**unit, **change}
+                self.assertEqual(self.records(login(), syscall()), told)
+
+    def test_one_that_already_ended_by_the_start_pid_1_recorded(self):
+        self.assertEqual(self.records(login(), syscall(), starts=[started()]), [])
+        self.assertEqual(self.records(login(), syscall()), [("med", BOB)])
+        for other in (started(uid=ADMIN), started(pid=812), started(after=300), started(after=-30)):
+            self.assertEqual(self.records(login(), syscall(), starts=[other]), [("med", BOB)], other)
+
+    def test_each_start_stands_for_one_process(self):
+        two = [[login(), syscall()], [login(pid=PID + 1, serial=13), syscall(pid=PID + 1, serial=13)]]
+        self.assertEqual([f["target"]["pid"] for f in kcover.login_records(two, [(AT + 0.4, BOB)])], [PID + 1])
+        self.assertEqual(kcover.login_records(two, [(AT + 0.4, BOB), (AT + 0.6, BOB)]), [])
+
+    def test_a_number_that_went_to_another_process_counts_as_ended(self):
+        self.alive("nginx.service", "system.slice")
+        self.born = AT + 40
+        self.assertEqual(self.records(login(), syscall(), starts=[started()]), [])
+
+    def test_it_waits_while_systemd_does_not_answer(self):
+        self.units = None
+        clock = [5000.0]
+        queue = {"arx_login": [[login(), syscall()], [login(pid=PID + 1, serial=14), syscall(pid=PID + 1, serial=14)]],
+                 "arx_units": []}
+        with mock.patch.object(sensors, "_audit_new", lambda key: queue.pop(key, [])), \
+                mock.patch.object(kcover.time, "monotonic", lambda: clock[0]):
+            self.assertEqual(kcover.login_records(), [])
+            self.assertEqual(len(self.asked), 1)                 # no contestó a uno: a los demás no se les pregunta
+            queue["arx_units"] = [[started()]]
+            self.units = {}
+            clock[0] += 60                                        # contesta: uno con su arranque; el otro, no
+            self.assertEqual([f["target"]["pid"] for f in kcover.login_records()], [PID + 1])
+            self.assertEqual(kcover.login_records(), [])
+            self.units, queue["arx_login"] = None, [[login(), syscall()]]
+            self.assertEqual(kcover.login_records(), [])
+            clock[0] += kcover.LOGIN_WAIT_S + 1
+            self.assertEqual(len(kcover.login_records()), 1)      # no contestó nunca: se dice
+
+    def test_a_start_read_while_waiting_is_kept(self):
+        self.units = None
+        self.alive()
+        queue = {"arx_login": [[login(), syscall()]], "arx_units": [[started()]]}
+        with mock.patch.object(sensors, "_audit_new", lambda key: queue.pop(key, [])):
+            self.assertEqual(kcover.login_records(), [])
+            self.units, self.born, self.cgroup = {}, None, ""
+            self.assertEqual(kcover.login_records(), [])
+            self.assertEqual((kcover._state["login_wait"], kcover._state["login_starts"]), ([], []))
+
+    def test_the_audit_reader_keeps_the_sessions_pid_1_started(self):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        log = os.path.join(tmp, "audit.log")
+        with open(log, "w", encoding="utf-8", newline="\n") as f:
+            f.write("type=DAEMON_START msg=audit(1797600000.000:1): op=start\n")
+        sensors._audit_pending.clear()
+        self.addCleanup(sensors._audit_pending.clear)
+        with mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(tmp, "s")}), \
+                mock.patch.object(sensors, "_audit_log_path", lambda: log):
+            sensors._audit_poll()
+            with open(log, "a", encoding="utf-8", newline="\n") as f:
+                f.write("\n".join([login(), syscall(), started(), started(pid=812, serial=15),
+                                   started().replace("user@1001", "cron"),
+                                   "type=SYSCALL msg=audit(1797607299.000:16): pid=1 exe=\"/bin/true\""]) + "\n")
+            self.assertEqual(kcover.login_records(), [])
+            self.assertNotIn("arx_units", sensors._audit_pending)
+
+
+class WhatTheMapHolds(unittest.TestCase):
+    def test_the_shared_stack_is_not_stepped_on(self):
+        """Lo que apunta bpfgrant va fuera del registro de la carga y de los huecos de kguard.classify."""
+        used = [(modguard.LV, modguard.LV + modguard.LOADS_VALUE), (kguard.SCRATCH, kguard.SCRATCH + 8),
+                (kguard.SC3, kguard.SC3 + 8), (-16, 0)]
+        for at in (bpfgrant.KEY_AT, bpfgrant.VALUE_AT):
+            self.assertTrue(all(at + 8 <= lo or at >= hi for lo, hi in used), at)
+        self.assertGreaterEqual(abs(bpfgrant.KEY_AT - bpfgrant.VALUE_AT), 8)
+
+
+if __name__ == "__main__":
+    unittest.main()

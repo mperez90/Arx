@@ -2474,7 +2474,7 @@ después contra su paquete: si no lo instaló ninguno, llega un aviso alto y no 
 |---|---|---|---|
 | Hacerse root con una capacidad abusada (`setuid`) | **Se niega** y se para | **Se niega** y se para | Se apunta (informativo) |
 | Tomar un grupo sensible (0, disk, docker, shadow, sudo, wheel, adm) con `setgid`/`setgroups`, desde el espacio de nombres de usuario del host | **Se niega** y se para | Se apunta | Se apunta (informativo) |
-| Cargar un programa BPF (modguard) | **Se niega** | Se apunta | Se apunta |
+| Cargar un programa BPF, con lo que el núcleo pide para cargarlo (modguard) | **Se niega** | Se apunta | Se apunta |
 | Abrir la memoria de sshd, sudo o un agente de claves | Se apunta (alto) | Se apunta (alto si su programa es de un paquete; crítico, y se suspende al lector, si no) | Se apunta (informativo) |
 | Escribir un disco montado, BLKPG, su dispositivo de paso directo | Se apunta (alto) | Se apunta; se para solo desde un sitio temporal o un programa de ningún paquete | Se apunta (informativo) |
 | Conectarse al agente de SSH de otra persona | Se apunta (alto) | Se apunta; se para solo desde un sitio temporal o un programa de ningún paquete | Se apunta (informativo) |

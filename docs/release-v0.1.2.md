@@ -497,6 +497,10 @@ every Arx.
   agents, writing a mounted disk and using another person's SSH agent are recorded; `kernel.strict: true` refuses them
   too. An SSH agent is recognised by who listens on its socket, whatever its path. Loosening any of it needs the window
   of an Arx account.
+- **What systemd does when an account logs in is recognised by what it is.** A BPF load is decided where the kernel has
+  just granted it, after its own checks of capabilities, user namespace and BPF token: what it does not grant loads
+  nothing and is not an alarm. The login uid that systemd sets when it opens an account's session is recognised because
+  systemd says which process that is, not by the name of a program.
 - **Running a program from memory is refused in the kernel.** A file with no name (a memfd, an `O_TMPFILE`, a deleted
   file of /dev/shm) can no longer be executed, nor mapped as code the way `ld.so /proc/self/fd/N` does it, nor can a
   process rewrite its own code through `/proc/self/mem`, from a service or a session that does not administer, on any
