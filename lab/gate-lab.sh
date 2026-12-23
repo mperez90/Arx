@@ -13,19 +13,40 @@
 #   8. ficheros sensibles: el gate captura quién abre /etc/shadow (siempre permite); con el guardián CONGELADO, sudo y
 #      los inicios de sesión no esperan (el guardián ya no retiene aperturas: 2026-12-08, sudo colgado 15 min).
 # Como root en un host Linux con systemd (VM de Lima o el runner de la CI).
-#   sudo bash lab/gate-lab.sh
+#   sudo bash lab/gate-lab.sh                    (ARX_LAB_LANG=es: el gate, el guardián y las órdenes en español)
+# El gate corre como la unidad de verdad, arx-gate (las órdenes con cuenta solo aceptan como gate al proceso principal
+# de arx-gate.service): por eso se niega a empezar donde ya hay un Arx instalado o una unidad de Arx en disco.
 set -uo pipefail
 cd "$(dirname "$0")/.."
 [ "$(id -u)" = 0 ] || { echo "run as root"; exit 2; }
+arx_here() {   # ¿hay aquí un Arx instalado o una unidad de Arx? (dice cuál)
+    local u d
+    for u in arx.service arx-gate.service arx-dnsearly.service; do
+        systemctl cat "$u" >/dev/null 2>&1 && { echo "unidad $u"; return 0; }
+    done
+    for d in /etc/systemd/system /run/systemd/system /run/systemd/transient /lib/systemd/system /usr/lib/systemd/system; do
+        for u in "$d"/arx.service "$d"/arx-gate.service "$d"/arx.service.d "$d"/arx-gate.service.d; do
+            [ -e "$u" ] && { echo "$u"; return 0; }
+        done
+    done
+    [ -e /usr/lib/arx ] && { echo /usr/lib/arx; return 0; }
+    command -v dpkg-query >/dev/null 2>&1 && dpkg-query -W -f='${Status}' arx 2>/dev/null | grep -q ' installed' \
+        && { echo "paquete deb arx"; return 0; }
+    command -v rpm >/dev/null 2>&1 && rpm -q arx >/dev/null 2>&1 && { echo "paquete rpm arx"; return 0; }
+    return 1
+}
+if HERE=$(arx_here); then echo "gate-lab: aquí ya hay Arx ($HERE); solo corre en un host sin Arx"; exit 2; fi
+LAB_LANG=${ARX_LAB_LANG:-en}
 W=$(mktemp -d /var/tmp/arx-gate-lab.XXXXXX)
-export PYTHONPATH="$PWD/src" ARX_STATE_DIR="$W/state" ARX_CONFIG_DIR="$W/cfg" ARX_LANG=en
+LAB_T0=$(date '+%Y-%m-%d %H:%M:%S')
+export PYTHONPATH="$PWD/src" ARX_STATE_DIR="$W/state" ARX_CONFIG_DIR="$W/cfg" ARX_LANG=$LAB_LANG
 PASS=0; FAIL=0
 pass() { echo "  ✓ $1"; PASS=$((PASS + 1)); }
 fail() { echo "  ✗ $1"; FAIL=$((FAIL + 1)); }
 check() { local name=$1; shift; if "$@"; then pass "$name"; else fail "$name"; fi; }
 step() { printf '\n▸ %s\n' "$1"; }
 py() { python3 -c "$1"; }
-GATE_UNIT=arxlab-gate
+GATE_UNIT=arx-gate
 SCRIPT_SHM=/dev/shm/arxlab-run.sh
 SCRIPT_TMP=/tmp/arxlab-dir/run.sh
 mkdir -p "$ARX_STATE_DIR" "$ARX_CONFIG_DIR" /tmp/arxlab-dir
@@ -38,6 +59,7 @@ cleanup() {
     systemctl kill -s CONT "$GATE_UNIT" 2>/dev/null
     systemctl stop "$GATE_UNIT" 2>/dev/null
     systemctl reset-failed "$GATE_UNIT" 2>/dev/null
+    drop_unit_file
     systemctl stop arxlab-ne 2>/dev/null; rm -f /etc/systemd/system/arxlab-ne.service
     rm -rf /etc/systemd/system/arxlab-ne.service.d; systemctl daemon-reload 2>/dev/null
     rm -rf "$W" /tmp/arxlab-dir "$SCRIPT_SHM" /dev/shm/arxlab-*
@@ -49,8 +71,8 @@ trap cleanup EXIT
 ACCT=labadmin
 KEY="una clave larga del laboratorio del gate"
 arx() { python3 -m arx.cli "$@"; }
-( umask 077; printf '{"lang": "en", "admin_name": "%s", "admin_key": "%s", "baseline_days": 1, "tier": "core", "min_sev": "high", "ip_response": "block", "require_key": false}\n' \
-    "$ACCT" "$KEY" > "$W/answers.json" )
+( umask 077; printf '{"lang": "%s", "admin_name": "%s", "admin_key": "%s", "baseline_days": 1, "tier": "core", "min_sev": "high", "ip_response": "block", "require_key": false}\n' \
+    "$LAB_LANG" "$ACCT" "$KEY" > "$W/answers.json" )
 arx setup --answers "$W/answers.json" >"$W/setup.log" 2>&1 || { echo "  ✗ arx setup --answers"; tail -5 "$W/setup.log"; }
 rm -f "$W/answers.json"
 arx guard --once --enforce >/dev/null 2>&1
@@ -64,20 +86,45 @@ h = hmac.new(base64.b32decode(s), struct.pack('>Q', int(time.time() // 30)), has
 print(str((struct.unpack('>I', h[o:o + 4])[0] & 0x7FFFFFFF) % 10 ** 6).zfill(6))"
 }
 acct() { local c; c=$(code); printf '%s\n%s\n' "$KEY" "$c" | ARX_ACCOUNT="$ACCT" python3 -m arx.cli "$@" 2>&1; }
-gate_mode() {  # gate_mode MODO [PATRÓN]: con el gate en marcha (lo que pide cuenta lo comprueba él)
-    local now; now=$(py "from arx.modules import gate; print(gate.settings()['mode'])")
+allowed() { ALLOW=$1 py "import os, sys; from arx.modules import gate
+sys.exit(0 if any(a.get('path') == os.environ['ALLOW'] for a in gate.settings()['allow']) else 1)"; }
+not_allowed() { ! allowed "$1"; }
+tampered() { local n; n=$(grep -c self_state_tampered "$ARX_STATE_DIR/gate_events.jsonl" 2>/dev/null); echo "${n:-0}"; }
+mode_now() { py "from arx.modules import gate; print(gate.settings()['mode'])"; }
+gate_journal() { journalctl -u "$GATE_UNIT" --since "$LAB_T0" --no-pager -o cat 2>/dev/null; }
+lab_stop() {   # lo que no dejó lo pedido: el texto entero y el final del gate, y aquí se acaba (un fallo, claro)
+    fail "$1"; sed 's/^/      | /' <<<"$2"
+    echo "      ── gate ──"; gate_journal | tail -n 15 | cut -c1-220 | sed 's/^/      /'
+    printf '\n%s pasan · %s fallan\n' "$PASS" "$FAIL"; exit 1
+}
+gate_mode() {  # gate_mode MODO [PATRÓN]: con el gate en marcha (lo que pide cuenta lo comprueba él); comprueba que
+               # la orden dejó el modo (y lo permitido) pedido
+    local now out=""; now=$(mode_now)
     case "$1" in
-        observe) if [ "$now" = off ]; then arx gate on; elif [ "$now" != observe ]; then acct gate observe; fi ;;
-        prevent) acct gate prevent --force ;;
-        off) [ "$now" = off ] || acct gate off ;;
-    esac | tail -1 | sed 's/^/    | /'
-    if [ -n "${2:-}" ]; then acct gate allow "$2" | tail -1 | sed 's/^/    | /'; fi
-    true
+        observe) if [ "$now" = off ]; then out=$(arx gate on 2>&1); elif [ "$now" != observe ]; then out=$(acct gate observe); fi ;;
+        prevent) out=$(acct gate prevent --force) ;;
+        off) [ "$now" = off ] || out=$(acct gate off) ;;
+    esac
+    [ -n "$out" ] && tail -1 <<<"$out" | sed 's/^/    | /'
+    now=$(mode_now)
+    [ "$now" = "$1" ] || lab_stop "arx gate $1: el modo sigue en $now" "$out"
+    if [ -n "${2:-}" ]; then
+        out=$(acct gate allow "$2"); tail -1 <<<"$out" | sed 's/^/    | /'
+        allowed "$2" || lab_stop "arx gate allow $2: no quedó permitido" "$out"
+    fi
+}
+drop_unit_file() {   # la unidad que escribe arx gate (on|observe|prevent…) con su nombre: aquí no había ninguna (arx_here)
+    if [ -e /etc/systemd/system/arx-gate.service ] || ls /etc/systemd/system/*.wants/arx-gate.service >/dev/null 2>&1; then
+        systemctl disable arx-gate.service >/dev/null 2>&1
+        rm -f /etc/systemd/system/arx-gate.service /etc/systemd/system/*.wants/arx-gate.service
+        systemctl daemon-reload
+    fi
 }
 start_gate() {
     systemctl stop "$GATE_UNIT" 2>/dev/null; systemctl reset-failed "$GATE_UNIT" 2>/dev/null
+    drop_unit_file
     systemd-run --unit="$GATE_UNIT" -p Type=notify -p NotifyAccess=main -p WatchdogSec=5s -p Restart=no \
-        -p Environment="PYTHONPATH=$PYTHONPATH ARX_STATE_DIR=$ARX_STATE_DIR ARX_CONFIG_DIR=$ARX_CONFIG_DIR ARX_LANG=en" \
+        -p Environment="PYTHONPATH=$PYTHONPATH ARX_STATE_DIR=$ARX_STATE_DIR ARX_CONFIG_DIR=$ARX_CONFIG_DIR ARX_LANG=$LAB_LANG" \
         python3 -m arx.cli gate run >/dev/null 2>&1
 }
 gate_pid() { systemctl show -p MainPID --value "$GATE_UNIT"; }
@@ -91,10 +138,11 @@ has() { grep -qi -- "$1" <<<"$2"; }
 denied_not_ran() { grep -qiE "not permitted|permission denied" <<<"$1" && ! grep -q '^ran' <<<"$1"; }
 
 step "observar: lo que un servicio ejecuta desde zonas escribibles corre y queda anotado"
+start_gate   # antes de la orden: arx gate reinicia arx-gate.service, que tiene que ser este
 gate_mode observe
 start_gate
 check "el gate arranca (Type=notify: marcó sus zonas)" bash -c "systemctl is-active -q $GATE_UNIT"
-journalctl -u "$GATE_UNIT" --no-pager -o cat | grep "Arx gate" | sed 's/^/    /'
+gate_journal | grep "Arx gate" | sed 's/^/    /'
 OUT=$(as_service shm "$SCRIPT_SHM"); echo "    servicio → $OUT"
 check "corrió" has ran "$OUT"
 OUT=$(as_service tmp "$SCRIPT_TMP"); echo "    servicio (/tmp) → $OUT"
@@ -153,7 +201,7 @@ OUT=$(as_service frozen-shm "$SCRIPT_SHM")
 T_SHM=$(python3 -c "import time; print(round(time.time() - $T0, 2))")
 echo "    /dev/shm con el gate congelado: ${T_SHM}s → $OUT"
 check "nada espera más que el watchdog de systemd (WatchdogSec=5s)" python3 -c "import sys; sys.exit(0 if $T_SHM < 12 else 1)"
-check "y systemd lo mató por el watchdog" bash -c "journalctl -u $GATE_UNIT --no-pager | grep -qi watchdog"
+check "y systemd lo mató por el watchdog" bash -c "journalctl -u $GATE_UNIT --since '$LAB_T0' --no-pager | grep -qi watchdog"
 start_gate
 sleep 1
 ( sleep 1; kill -9 "$(gate_pid)" ) &
@@ -191,7 +239,8 @@ for i in $(seq 20); do
     python3 -c "import sys; sys.exit(0 if $D < 10 else 1)" || { BAD=$((BAD + 1)); echo "    vuelta $i: ${D}s"; }
 done
 check "20/20 sin cuelgue" test "$BAD" -eq 0
-check "y en modo prevent de verdad" bash -c "journalctl -u $GATE_UNIT --no-pager -o cat | grep 'Arx gate ·' | tail -n 1 | grep -q 'exec prevention: prevent'"
+check "y en modo prevent de verdad" py "
+import json, sys; sys.exit(0 if json.load(open('$ARX_STATE_DIR/gate_state.json')).get('mode') == 'prevent' else 1)"
 
 step "parar o morir con una apertura retenida sin contestar: el gate nunca se cuelga (gatefix)"
 # Revisión 0.1.2: `arx protect on` colgaba la VM. El gate moría con alguien esperando su respuesta a una apertura de
@@ -246,6 +295,14 @@ python3 -m arx.cli learn --seal >/dev/null 2>&1
 # el gate que arranca rechazando un cambio hecho a mano con él parado (afloja: amplía lo permitido) y con lo sellado:
 # sigue vivo y sigue siendo él quien captura las aperturas; el guardián que arranca entonces no abre grupo propio
 systemctl stop "$GATE_UNIT"
+# con el gate parado, arx gate allow no escribe nada (es el gate quien comprueba la cuenta) ni deja nada de qué acusarse
+OUT=$(acct gate allow "/tmp/arxlab-parado*"); echo "    | $(tail -1 <<<"$OUT")"
+check "arx gate allow con el gate parado no escribe nada" not_allowed "/tmp/arxlab-parado*"
+TAMPERED0=$(tampered)
+start_gate
+sleep 5
+check "y al volver el gate no se acusa de nada" test "$(tampered)" = "$TAMPERED0"
+systemctl stop "$GATE_UNIT"
 py "
 from arx import config
 c = config.load_config() or {}
@@ -255,9 +312,10 @@ start_gate
 check "el gate rechaza lo escrito a mano con él parado" bash -c "for _ in \$(seq 30); do grep -q self_state_tampered '$ARX_STATE_DIR/gate_events.jsonl' 2>/dev/null && exit 0; sleep 1; done; exit 1"
 python3 -m arx.cli guard --interval 10 > "$W/guard.txt" 2>&1 &
 GUARD=$!
-for _ in $(seq 30); do grep -q "sensitive files" "$W/guard.txt" && break; sleep 1; done
-echo "    guardián: $(grep 'sensitive files' "$W/guard.txt" | sed 's/^ *//')"
-check "con arx-gate, el guardián no abre grupo propio" grep -q "sensitive files: arx-gate" "$W/guard.txt"
+SENS=$(py "from arx.i18n import tr; print(tr('  sensitive files: {mode}', mode='').strip())")
+for _ in $(seq 30); do grep -qF "$SENS" "$W/guard.txt" && break; sleep 1; done
+echo "    guardián: $(grep -F "$SENS" "$W/guard.txt" | sed 's/^ *//')"
+check "con arx-gate, el guardián no abre grupo propio" grep -qF "$SENS arx-gate (" "$W/guard.txt"
 kill -STOP "$GUARD"
 T0=$(date +%s.%N)
 as_service shadow2 /bin/cat /etc/shadow >/dev/null
@@ -314,7 +372,7 @@ sys.exit(0 if len(kinds) == 3 else 1)"
 
 printf '\n%s pasan · %s fallan\n' "$PASS" "$FAIL"
 if [ "$FAIL" -gt 0 ]; then
-    echo "── gate ──"; journalctl -u "$GATE_UNIT" --no-pager -n 40 -o cat | cut -c1-220
+    echo "── gate ──"; gate_journal | tail -n 40 | cut -c1-220
     echo "── eventos ──"; tail -n 20 "$ARX_STATE_DIR/gate_events.jsonl" 2>/dev/null | cut -c1-240
 fi
 [ "$FAIL" -eq 0 ]
