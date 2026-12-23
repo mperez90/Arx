@@ -540,6 +540,7 @@ class GuardToGate(unittest.TestCase):
         t = threading.Thread(target=b.sendall, args=(req,))   # más de lo que cabe en el búfer: a la vez que se lee
         t.start()
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: peer), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_procs_of", lambda unit, root=None: [77] if unit == "arx.service"
                                   else []):
             k._handle(a)
@@ -578,7 +579,8 @@ class GuardToGate(unittest.TestCase):
         self.addCleanup(lambda: (stop.set(), t.join(2)))
         t0 = _t.monotonic()
         with mock.patch.object(selfprotect, "REQUEST_DEADLINE_S", 0.5), \
-                mock.patch.object(selfprotect, "_peer_pid", lambda c: 999):
+                mock.patch.object(selfprotect, "_peer_pid", lambda c: 999), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True):
             k._handle(a)
         self.assertLess(_t.monotonic() - t0, 2.0)
         self.assertEqual(told, [])

@@ -1599,7 +1599,7 @@ def other_gate(path: str = SOCK, timeout: float = GATE_PROBE_S) -> int | None:
 def _second_gate(pid) -> bool:
     """¿Quien pregunta es otro gate de Arx en el cgroup de su unidad (uno que systemd lanzó con este vivo)?"""
     return bool(pid) and pid != os.getpid() and _looks_like_arx(pid, "arx-gate.service") \
-        and _proc_cgroup(pid) == _unit_cgroup("arx-gate.service")
+        and _proc_cgroup(pid) == _unit_cgroup("arx-gate.service") and _peer_ok(pid, cloexec=True)
 
 
 def _stop_post_of_guard(pid) -> bool:
@@ -1610,7 +1610,7 @@ def _stop_post_of_guard(pid) -> bool:
     try:
         from arx import sdbus
         got = sdbus.show_many(("arx.service",), ("ControlPID",)) or {}
-        return str((got.get("arx.service") or {}).get("ControlPID")) == str(pid)
+        return str((got.get("arx.service") or {}).get("ControlPID")) == str(pid) and _peer_ok(pid)
     except Exception as _err:  # noqa: BLE001 - sin systemd no se puede comprobar: no
         vitals.swallowed("selfprotect._stop_post_of_guard", _err)
         return False
@@ -1619,7 +1619,9 @@ def _stop_post_of_guard(pid) -> bool:
 def is_service(pid) -> bool:
     """¿Ese pid es el guardián? Solo su proceso principal (verificación N4: sus hijos se protegen, pero no hablan por él)."""
     procs = _procs_of("arx.service") if pid is not None else []
-    return bool(procs) and pid == procs[0]          # el primero del linaje es el MainPID comprobado
+    # el primero del linaje es el MainPID comprobado; V1 (peerid): y, si habla por una conexión del gate, es él quien
+    # tiene ahora su otro extremo
+    return bool(procs) and pid == procs[0] and _peer_ok(pid)
 
 
 FRESH_WAIT_S = 1.0    # lo que el gate espera, como mucho, a releer lo de systemd ante un guardián que aún no reconoce
@@ -5544,15 +5546,24 @@ class Keeper:
             return None
         if pid == os.getpid():
             return "self"
+        # V1 (peerid): el hueco reservado, solo para quien tiene de verdad el otro extremo (el pidfd de la conexión)
+        pidfd = _peer_pidfd(c, pid)
         try:
+            who = None
             if pid == _main_pid("arx.service"):
-                return "guard"
-            sec = getattr(self, "sec", None)
-            if sec is not None and relay_sender(pid, sec.path):
-                return "relay"
+                who = "guard"
+            else:
+                sec = getattr(self, "sec", None)
+                if sec is not None and relay_sender(pid, sec.path):
+                    who = "relay"
+            return who if who is not None and _conn_verified(c, pidfd, pid) else None
         except Exception as _err:  # noqa: BLE001 - sin saberlo, como cualquier otro cliente
             vitals.swallowed("selfprotect.Keeper._priority_peer", _err)
-        return None
+            return None
+        finally:
+            if pidfd is not None:
+                with contextlib.suppress(OSError):
+                    os.close(pidfd)
 
     def _serve_one(self, c: socket.socket, slots) -> None:
         try:
@@ -5573,10 +5584,12 @@ class Keeper:
             self._tl = threading.local()
         pidfd = _peer_pidfd(c, pid)
         self._tl.peer = (pid, pidfd)
+        _PEER.cur = {"pid": pid, "pidfd": pidfd, "conn": c}
         try:
             self._handle_request(c, pid)
         finally:
             self._tl.peer = None
+            _PEER.cur = None
             if pidfd is not None:
                 try:
                     os.close(pidfd)
@@ -8133,19 +8146,52 @@ WINDOWS_KEPT = 16          # B101: las ventanas de cuenta que se recuerdan, con 
 
 
 def _peer_pidfd(c: socket.socket, pid) -> int | None:
-    """Un pidfd del proceso al otro lado del socket: SO_PEERPIDFD (el de connect, núcleo ≥ 6.5) o, si no, pidfd_open del
-    pid de SO_PEERCRED al aceptar. None si no se puede."""
+    """Un pidfd del proceso al otro lado del socket: SO_PEERPIDFD (el de connect, núcleo ≥ 6.5) o, si el núcleo no lo
+    da, pidfd_open del pid de SO_PEERCRED al aceptar. V1 (peerid): si lo da y falla (quien conectó ya no existe),
+    ninguno: ese número es ya de otro. None si no se puede."""
+    from arx.modules import peerid
     try:
-        fd = c.getsockopt(socket.SOL_SOCKET, SO_PEERPIDFD)
-        if isinstance(fd, int) and fd >= 0:
-            return fd
-    except (OSError, ValueError):
-        pass
-    if not isinstance(pid, int) or pid <= 0:
+        fd, _why = peerid.peer_pidfd(c, pid if isinstance(pid, int) else None)
+    except Exception as _err:  # noqa: BLE001 - sin pidfd, sin papel
+        vitals.swallowed("selfprotect._peer_pidfd", _err)
         return None
-    from arx.modules import opwrites
-    fd = opwrites._pidfd(pid)
-    return fd if isinstance(fd, int) and fd >= 0 else None
+    return fd
+
+
+_PEER = threading.local()    # V1 (peerid): la conexión que atiende este hilo del gate: {pid, pidfd, conn}
+_peer_why: dict = {}         # por qué no se pudo comprobar la última vez (arx doctor)
+
+
+def _peer_ok(pid, cloexec: bool = False) -> bool:
+    """V1 (peerid): ¿quien habla por esta conexión es de verdad el proceso `pid`? Fuera de una conexión del gate (o si
+    se pregunta por otro pid), lo de siempre. En ella: el pidfd de la conexión, del proceso `pid`, y que ese proceso
+    tenga AHORA el otro extremo (peerid.holds: pidfd_getfd, SO_COOKIE y sock_diag en los dos sentidos). Sin pidfd, o
+    sin con qué comprobarlo, no (y se apunta el motivo)."""
+    cur = getattr(_PEER, "cur", None)
+    if not cur or cur.get("pid") != pid:
+        return True
+    return _conn_verified(cur["conn"], cur.get("pidfd"), pid, cloexec=cloexec)
+
+
+def _conn_verified(conn, pidfd, pid, cloexec: bool = False) -> bool:
+    """V1 (peerid): ¿el proceso `pid` es el de `pidfd` (el de la conexión) y tiene AHORA el otro extremo de `conn`? Sin
+    pidfd, o sin con qué comprobarlo, no; el motivo queda apuntado para arx doctor."""
+    from arx.modules import peerid
+    if pidfd is None:
+        why = "no pidfd"
+    elif peerid.pidfd_pid(pidfd) != pid:
+        why = "another process"
+    else:
+        try:
+            why = peerid.holds(conn, pidfd, cloexec=cloexec)
+        except peerid.Unverifiable as e:
+            why = f"unverifiable: {e}"
+        except Exception as _err:  # noqa: BLE001 - sin poder comprobarlo, no
+            vitals.swallowed("selfprotect._conn_verified", _err)
+            why = "error"
+    if why is not None:
+        _peer_why.update(last=why, at=time.time())
+    return why is None
 
 
 SO_PEERPIDFD = 77
@@ -12664,7 +12710,7 @@ def relay_sender(pid, path: str) -> bool:
         return False
     try:
         return bpflsm._elem(bpflsm.BPF_MAP_LOOKUP_ELEM, fd, bpflsm.who_key(pid, bpflsm.ROLE_RELAY, st[1]),
-                            b"\0" * 4) is not None
+                            b"\0" * 4) is not None and _peer_ok(pid)     # V1 (peerid): y es él quien habla
     except OSError:
         return False
     finally:

@@ -485,6 +485,7 @@ class _Gate(_Clean):
         a.sendall(b'{"op": "shutdown"}\n')
         states = units or {}
         with mock.patch.object(selfprotect, "_peer_pid", lambda c: pid), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True), \
                 mock.patch.object(selfprotect, "_procs_of", lambda unit, root=None: [7] if unit == "arx.service" else []), \
                 mock.patch.object(selfprotect, "shutting_down", lambda: down), \
                 mock.patch.object(selfprotect, "_unit_state", lambda u: states.get(u, "inactive")), \
@@ -970,7 +971,8 @@ class ACodeSpentWhileTheDiskRests(_Clean):
         self.addCleanup(b.close)
         a.sendall((json.dumps({"op": "authorize", "account": "mperez", "key": "una frase larga de verdad",
                                "code": code, "perm": "read"}) + "\n").encode())
-        with mock.patch.object(selfprotect, "_peer_pid", lambda c: 4242):
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: 4242), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True):
             k._handle(b)
         return json.loads(a.recv(65536).decode())
 

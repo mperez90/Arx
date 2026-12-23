@@ -172,7 +172,8 @@ class GateSocket(Base):
         self.addCleanup(a.close)
         self.addCleanup(b.close)
         a.sendall((json.dumps(req) + "\n").encode())
-        with mock.patch.object(selfprotect, "_peer_pid", lambda c: peer):
+        with mock.patch.object(selfprotect, "_peer_pid", lambda c: peer), \
+                mock.patch.object(selfprotect, "_conn_verified", lambda *a, **k: True):
             keeper._handle(b)
         return json.loads(a.recv(4096).decode())
 
