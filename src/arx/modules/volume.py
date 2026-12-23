@@ -1,7 +1,6 @@
 """Arx · volume — cuánto manda cada actor a cada destino en un día (0.1.2).
 
-`exfil` mira ventanas de 5 minutos por servicio, con un suelo de 200 MB: lo que sale despacio no pasa por ahí. Aquí se suma
-el día entero, por actor (una cuenta, una sesión, un cron, un servicio) y destino (su dominio; lo que va a direcciones sin
+`exfil` mira cada servicio en ventanas de 5 minutos. Aquí se suma el día entero, por actor (una cuenta, una sesión, un cron, un servicio) y destino (su dominio; lo que va a direcciones sin
 nombre, junto):
 
   · el kernel cuenta los bytes de las conexiones que abre este host hacia Internet (sentido original: las respuestas de una
@@ -32,11 +31,10 @@ SETTLED_S = 7 * 86400         # un nivel más alto que dura tanto sin pasar del 
 GRID = tuple((f, g) for f in (3, 5, 10) for g in (0.5, 1, 5))
 JUDGE_EVERY_S = 600
 WAIT_S = 6 * 3600             # lo que se espera a que termine de crecer lo que se va a decir
-TELL_EVERY_S = 24 * 3600
 UNNAMED, ALL = "ip", "*"
 TAG = "arx-volume-1"
 _lock = threading.Lock()
-_state: dict = {"last": {}, "acc": {}, "judged": 0.0, "told": {}, "reads": 0,
+_state: dict = {"last": {}, "acc": {}, "judged": 0.0, "reads": 0,
                 "waiting": {}}
 
 
@@ -173,6 +171,21 @@ def ripe(e: dict, total: int, over: bool, now: float) -> bool:
     return now - since >= WAIT_S or (now > since and total - before < 0.02 * total)
 
 
+def anew(e: dict, total: int, now: float) -> bool:
+    """¿Es noticia? La primera vez, si es el doble del día que ya se dijo (ese día termina de sumarse), o un mes después. Lo
+    apunta."""
+    from arx.modules import egressbook
+    told = e.get("told")
+    if isinstance(told, list) and len(told) == 2 and now - told[0] < egressbook.SAID_KEEP_S:
+        if now - told[0] < 86400:
+            told[1] = max(told[1], total)
+            return False
+        if total < 2 * told[1]:
+            return False
+    e["told"] = [round(now), total]
+    return True
+
+
 def _fold(now: float, cgroup_path, eyes) -> dict[str, dict]:
     """Lo acumulado desde el último juicio, al cuaderno por (quién, destino) y por (quién, todo). {par: quién es}."""
     from arx.modules import beacon, egress, egressbook
@@ -218,9 +231,7 @@ def judge(known=(), cgroup_path=None, eyes=None, now: float | None = None, force
     _state["judged"] = now
     who_is = {**_state["waiting"], **_fold(now, cgroup_path, eyes)}
     _state["waiting"] = {}
-    ok, told, out, said = accepted_max(known), _state["told"], [], set()
-    for k in [k for k, t in told.items() if now - t > TELL_EVERY_S]:
-        told.pop(k, None)
+    ok, out, said = accepted_max(known), [], set()
     table = egressbook.part("days")
     with egressbook._lock:
         # primero los destinos y luego la suma de cada actor: si ya se dijo un destino suyo, la suma no añade nada
@@ -251,9 +262,8 @@ def judge(known=(), cgroup_path=None, eyes=None, now: float | None = None, force
                 continue
             said.add(w["who"])
             item = item_of(pair, total)
-            if pair in told:
+            if not anew(e, total, now):
                 continue
-            told[pair] = now
             gb, top = round(total / GB, 1), round(learned / GB, 2)
             where = {ALL: tr("all its destinations"), UNNAMED: tr("addresses with no name ({ip})", ip=e.get("ip") or "?")
                      }.get(w["dest"], w["dest"])

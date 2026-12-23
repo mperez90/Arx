@@ -19,7 +19,7 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import baseline, beacon, dnstunnel, egress, flowwatch, imds, intrusion, netcover, nftnl, profile  # noqa: E402
+from arx.modules import baseline, beacon, dnstunnel, egress, egressbook, flowwatch, imds, intrusion, netcover, nftnl, profile  # noqa: E402
 from test_0112_limred_beacon import C2, NOW, feed, jittered, reset  # noqa: E402
 
 DAY = 86400
@@ -235,6 +235,7 @@ class Services(unittest.TestCase):
 
     def look(self, learning=False, known=(), **kw):
         beacon._state["told"] = {}
+        egressbook.reset()                                         # como si fuera la primera vez
         return beacon.analyze(learning, known, cgroup_path=self.PATHS.get, now=NOW, force=True,
                               eyes=eyes(learning=learning, **kw))[:2]
 
@@ -299,6 +300,32 @@ class Services(unittest.TestCase):
         dnstunnel._resolved.clear()                                # lo que no tiene nombre se sigue diciendo
         found, _l = self.look(known=(f["item"],), start=NOW - 8 * 3600)
         self.assertTrue(found and all(x["sev"] == "high" for x in found))
+
+    def test_one_more_site_of_a_monitor_is_not_news(self):
+        """Un monitor con ocho sitios aprendidos: el noveno no se dice; una dirección sin nombre, sí."""
+        known = [f"unit:nginx.service|web{i}.example|443" for i in range(beacon.MANY_KNOWN)]
+        self.named("93.184.216.10")
+        self.poll("93.184.216.10")
+        self.assertEqual(self.look(known=known)[0], [])
+        self.assertEqual(len(self.look(known=known[1:])[0]), 1)
+        self.assertEqual(len(self.look(known=[k.replace("|443", "|8443") for k in known])[0]), 1)     # de otro puerto
+        dnstunnel._resolved.clear()
+        (f,), _l = self.look(known=known, start=NOW - 8 * 3600)
+        self.assertEqual(f["sev"], "high")
+
+    def test_a_destination_is_said_once(self):
+        """Ni otra vez al día siguiente, ni por cada dirección del mismo nombre, ni agrupado con otros."""
+        self.named("93.184.216.10", "93.184.217.10", zone="svc.example")
+        self.poll("93.184.216.10", "93.184.217.10")
+        found, _l = self.look()
+        self.assertEqual([f["item"] for f in found], ["unit:nginx.service|svc.example|443"])
+        beacon._state["told"] = {}
+        self.named("93.184.218.10", zone="otro.example")
+        self.poll("93.184.218.10")
+        found = beacon.analyze(False, (), cgroup_path=self.PATHS.get, now=NOW, force=True, eyes=eyes())[0]
+        self.assertEqual([f["item"] for f in found], ["unit:nginx.service|otro.example|443"])
+        self.assertTrue(egressbook.said("unit:nginx.service|svc.example|443", NOW + 29 * DAY))
+        self.assertFalse(egressbook.said("unit:nginx.service|svc.example|443", NOW + 31 * DAY))
 
     def test_infrastructure_several_accounts_use_does_not_count(self):
         self.named("93.184.216.10")

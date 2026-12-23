@@ -1,8 +1,8 @@
 """Arx · sensorcap — cuánto puede ocupar cada cuenta de los sensores de red (0.1.2).
 
 Los sensores de salida (`netnew`, `beacon`, QUIC, el volumen por destino) anotan en sets del kernel, que tienen un tamaño,
-y con un límite de tasa. Los dos eran de todo el servidor. Aquí van por cuenta: lo que una abre de más deja de anotarse
-una a una para ella, y las demás conservan su sitio.
+y con un límite de tasa. Los dos van por cuenta: lo que una abre de más deja de anotarse uno a uno para ella, y las demás
+conservan su sitio.
 
 Cada sensor tiene una cadena propia (`cap_<sensor>`) a la que salta la regla que ve un destino que aún no está anotado:
 

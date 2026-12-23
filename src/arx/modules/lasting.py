@@ -23,10 +23,9 @@ WINDOWS = (6, 12, 24)             # se mide con las tres; se dice con la última
 COVERAGE = 0.9
 BEATS_PER_HOUR = 1                # y de media, al menos un minuto con conexiones por hora
 QUARTER_SHARE = 0.5
-MANY_NEW = 20                     # quien estrena tantos destinos en una semana (un proxy, un rastreador): que uno sea nuevo no dice nada
+MANY_NEW, MANY_USED = 20, 40      # quien estrena tantos en una semana, o habla con tantos (un proxy, un monitor): uno más no es noticia
 NEW_SPAN_S = 7 * 86400
-TELL_EVERY_S = 24 * 3600
-_state: dict = {"told": {}, "cands": []}
+_state: dict = {"cands": []}
 
 
 def offer(cands: list[dict]) -> None:
@@ -78,9 +77,7 @@ def judge(known=(), accepted=(), since: float | None = None, now: float | None =
     from arx.modules import beacon, dnswatch, egress, egressbook
     now = time.time() if now is None else now
     cands, _state["cands"] = _state["cands"], []
-    known, accepted, told = set(known or ()), set(accepted or ()), _state["told"]
-    for k in [k for k, t in told.items() if now - t > TELL_EVERY_S]:
-        told.pop(k, None)
+    known, accepted = set(known or ()), set(accepted or ())
     out, learn, inodes = [], [], {}
     for k, c in _merge(cands).items():
         first = egressbook.use(c["who"], c["dest"], c["port"], now)
@@ -98,7 +95,8 @@ def judge(known=(), accepted=(), since: float | None = None, now: float | None =
         if c["dest"] != c["ip"] and dnswatch.dga_like(c["dest"]):
             reasons.append("generated")
         fresh = first >= (since or 0) + NEW_SPAN_S and now - first < 4 * NEW_SPAN_S
-        if fresh and not c["learns"] and not c["who"].startswith("container:") and egressbook.newcomers(c["who"], now - NEW_SPAN_S) < MANY_NEW:
+        if fresh and not c["learns"] and not c["who"].startswith("container:") and \
+                egressbook.newcomers(c["who"], now - NEW_SPAN_S) < MANY_NEW and egressbook.newcomers(c["who"], 0) < MANY_USED:
             reasons.append("new")
         got = passed[WINDOWS[-1]]
         # lo que ya estaba cuando se empezó a apuntar no es de ahora
@@ -114,7 +112,7 @@ def judge(known=(), accepted=(), since: float | None = None, now: float | None =
         if learns:
             learn.append(k)
             continue
-        if not reasons or k in told:
+        if not reasons or egressbook.said(k, now):
             continue
         inodes[k] = c.get("inode")
         why = {"bare": tr("an address nobody looked up by DNS"), "reputation": tr("an address with a bad reputation"),
@@ -132,7 +130,7 @@ def judge(known=(), accepted=(), since: float | None = None, now: float | None =
                        **({"user": c["user"], "uid": c["uid"]} if c.get("user") else {})},
             "fp_key": f"egress_lasting|{k}"})
     out = _without_ssh(out, inodes)
-    told.update({f["item"]: now for f in out})
+    egressbook.say([f["item"] for f in out], now)
     egressbook.save(now)
     return egress.grouped(out, everyone=True), sorted(set(learn))
 

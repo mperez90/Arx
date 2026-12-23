@@ -69,8 +69,8 @@ class Judge(unittest.TestCase):
         reset(self)
         egressbook.reset()
         self.addCleanup(egressbook.reset)
-        lasting._state.update(told={}, cands=[])
-        self.addCleanup(lasting._state.update, {"told": {}, "cands": []})
+        lasting._state.update(cands=[])
+        self.addCleanup(lasting._state.update, {"cands": []})
 
     def cand(self, dest=C2, ip=C2, who="uid:deploy", hours=None, **kw):
         return {"who": who, "label": "account deploy", "user": "deploy", "uid": 1001, "dest": dest, "ip": ip, "port": 443,
@@ -103,7 +103,8 @@ class Judge(unittest.TestCase):
     def test_accepting_it_silences_it(self):
         self.used_since(1, C2)
         (f,), _l = self.look(self.cand())
-        lasting._state["told"] = {}
+        self.assertEqual(self.look(self.cand()), ([], []))                             # se dice una vez
+        egressbook.part("uses")[f["item"]].pop("said")
         self.assertEqual(self.look(self.cand(), known=(f["item"],)), ([], []))
         self.assertEqual(self.look(self.cand(), accepted=(f["item"],)), ([], []))      # o si ya se aceptó como latido
         self.assertEqual(self.look(self.cand(), accepted=("uid:deploy|any|443",)), ([], []))
@@ -127,6 +128,19 @@ class Judge(unittest.TestCase):
         for i in range(lasting.MANY_NEW):
             self.used_since(3, f"sitio{i}.example")
         self.used_since(2, "nuevo.example")
+        self.assertEqual(self.look(self.cand("nuevo.example", "93.184.216.10")), ([], []))
+
+    def test_one_more_destination_of_who_talks_to_many_is_not_news(self):
+        for i in range(lasting.MANY_USED):
+            self.used_since(60 + i, f"sitio{i}.example")
+        self.used_since(2, "nuevo.example")
+        self.assertEqual(self.look(self.cand("nuevo.example", "93.184.216.10")), ([], []))
+        self.used_since(2, C2)
+        self.assertEqual(len(self.look(self.cand())[0]), 1)                            # sin nombre, sí
+
+    def test_what_beacon_said_is_not_repeated(self):
+        self.used_since(2, "nuevo.example")
+        egressbook.say(["uid:deploy|nuevo.example|443"], NOW - DAY)
         self.assertEqual(self.look(self.cand("nuevo.example", "93.184.216.10")), ([], []))
 
     def test_infrastructure_that_several_accounts_share(self):
@@ -208,7 +222,7 @@ class Fed(unittest.TestCase):
         reset(self)
         egressbook.reset()
         self.addCleanup(egressbook.reset)
-        lasting._state.update(told={}, cands=[])
+        lasting._state.update(cands=[])
         p = mock.patch.object(time, "time", lambda: NOW)
         p.start()
         self.addCleanup(p.stop)

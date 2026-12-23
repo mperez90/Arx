@@ -23,6 +23,7 @@ HOURS_MAX, HOURS_KEEP = 1024, 48
 DAYS_MAX = 1024
 MEASURE_MAX, MEASURE_KEEP_S = 256, 60 * 86400
 USE_KEEP_S = 100 * 86400          # más de un trimestre: lo que se hace cada mes no vuelve a ser nuevo
+SAID_KEEP_S = 30 * 86400
 _lock = threading.RLock()
 _book: dict = {"loaded": False, "saved": 0.0}
 _PARTS = ("uses", "hours", "days", "measure")
@@ -99,9 +100,25 @@ def use(who: str, dest: str, port, now: float) -> float:
 
 
 def newcomers(who: str, since: float) -> int:
-    """Cuántos destinos estrenó ese actor desde `since`."""
+    """Cuántos destinos estrenó ese actor desde `since` (0: todos los que se le conocen)."""
     with _lock:
         return sum(1 for v in part("uses").values() if v.get("who") == who and v["first"] >= since)
+
+
+def say(items, now: float) -> None:
+    """Esos pares («quién|destino|puerto») ya se dijeron."""
+    with _lock:
+        for k in items:
+            who, dest, port = (str(k).rsplit("|", 2) + ["", ""])[:3]
+            use(who, dest, port, now)
+            part("uses")[key(who, dest, port)]["said"] = round(now)
+
+
+def said(k: str, now: float) -> bool:
+    """¿Se dijo ya ese par en los últimos SAID_KEEP_S? Lo mismo visto por otra prueba, o agrupado con otros, no es nuevo."""
+    with _lock:
+        at = (part("uses").get(k) or {}).get("said")
+        return _num(at) and 0 <= now - at < SAID_KEEP_S
 
 
 # ── en qué horas ─────────────────────────────────────────────────────────────

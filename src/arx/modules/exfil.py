@@ -178,9 +178,8 @@ def _day(path: str, s: dict, window: int, learning: bool, now: float, exposed: b
     egressbook.measure("day", pair, [f"{f}x{g}G" for f, g in volume.GRID if total >= max(g * volume.GB, f * learned)], now,
                        day=total, max=learned, exposed=exposed, verdict="learned" if learning else "told" if over else "short")
     volume.settle(e, total, learning, now)
-    if not volume.ripe(e, total, over, now) or now - float(e.get("told") or 0) < volume.TELL_EVERY_S:
+    if not volume.ripe(e, total, over, now) or not volume.anew(e, total, now):
         return None
-    e["told"] = round(now)
     item = volume.item_of(pair, total)
     return {"kind": "egress_volume", "sev": "med", "set": volume.SET_KEY, "item": item,
             "detail": tr("{unit} sent {gb} GB in the last 24 h, answers included; its highest day was {top} GB", unit=unit,

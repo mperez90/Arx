@@ -57,8 +57,8 @@ class Days(unittest.TestCase):
     def setUp(self):
         reset(self)
         egressbook.reset()
-        volume._state.update(last={}, acc={}, judged=0.0, told={}, reads=1, waiting={})
-        self.addCleanup(volume._state.update, {"last": {}, "acc": {}, "judged": 0.0, "told": {}, "reads": 0, "waiting": {}})
+        volume._state.update(last={}, acc={}, judged=0.0, reads=1, waiting={})
+        self.addCleanup(volume._state.update, {"last": {}, "acc": {}, "judged": 0.0, "reads": 0, "waiting": {}})
         self.addCleanup(egressbook.reset)
         p = mock.patch.object(dnstunnel, "domain_of", lambda ip, now=None: {S3: "amazonaws.com"}.get(ip))
         p.start()
@@ -80,7 +80,7 @@ class Days(unittest.TestCase):
         return [f for d in range(first, first + days) for f in self.day(d, sends, learning=True)]
 
     def test_a_slow_copy_of_the_data_is_said(self):
-        """190 MB cada 5 minutos: ninguna ventana corta pasa de su suelo."""
+        """190 MB cada 5 minutos, todo el día."""
         self.assertEqual(self.week({(33, 7, C2): (5 * MB, range(24))}), [])
         found = self.day(9, {(33, 7, C2): (190 * MB * 288, range(24))})
         self.assertEqual([(f["kind"], f["sev"]) for f in found][:1], [("egress_volume", "med")])
@@ -120,6 +120,12 @@ class Days(unittest.TestCase):
                 self.assertEqual(self.day(d, new), [], d)
             found = self.day(14, {(0, 8, "93.184.216.10"): (300 * GB, range(2, 4))})      # quince veces lo aceptado: otra cosa
             self.assertEqual(len(found), 1)
+
+    def test_the_same_every_night_is_said_once(self):
+        self.week({(0, 8, S3): (MB, range(2, 4))})
+        nightly = {(0, 8, C2): (20 * GB, range(2, 4))}
+        self.assertEqual([len(self.day(d, nightly)) for d in range(9, 14)], [1, 0, 0, 0, 0])
+        self.assertEqual(len(self.day(14, {(0, 8, C2): (60 * GB, range(2, 4))})), 1)                 # el triple, otra vez
 
     def test_little_is_never_said(self):
         self.week({(1001, 9, C2): (MB, range(24))})
@@ -179,7 +185,7 @@ class Days(unittest.TestCase):
 class Reading(unittest.TestCase):
     def setUp(self):
         volume._state.update(last={}, acc={}, reads=0)
-        self.addCleanup(volume._state.update, {"last": {}, "acc": {}, "judged": 0.0, "told": {}, "reads": 0, "waiting": {}})
+        self.addCleanup(volume._state.update, {"last": {}, "acc": {}, "judged": 0.0, "reads": 0, "waiting": {}})
 
     def test_the_first_reading_is_the_reference(self):
         """Tras reiniciar Arx el kernel conserva lo contado: un elemento con semanas de copias no es de hoy."""

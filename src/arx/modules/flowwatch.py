@@ -717,7 +717,7 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
             force: bool = False, owner=None, eyes=None) -> tuple[list[dict], list[str]]:
     """(hallazgos, lo que se aprende) de los flujos largos con latido. `owner(flow) -> (who, label, user, pid)` para
     las pruebas; `eyes`: cómo se miran los servicios (beacon._Eyes)."""
-    from arx.modules import beacon, egress
+    from arx.modules import beacon, egress, egressbook
     now = time.time() if now is None else now
     if not force and now - _state["analyzed"] < ANALYZE_EVERY_S:
         return [], []
@@ -769,7 +769,8 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
             res["target"]["flow_minutes"] = int((now - f["first"]) // 60)
             res["fp_key"] = res["fp_key"] + "|flow"
             out.append(res)
-    return egress.grouped(out), sorted(set(learn))
+    egressbook.say([f["item"] for f in out if f["kind"] == "beacon"], now)
+    return egress.grouped(beacon._once(out)), sorted(set(learn))
 
 
 # ── QUIC: el set de nftables ─────────────────────────────────────────────────

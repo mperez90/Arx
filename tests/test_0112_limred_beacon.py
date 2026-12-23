@@ -20,7 +20,7 @@ os.environ["ARX_LANG"] = "es"
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "src"))
 
-from arx.modules import beacon, dnsearly, dnstunnel, flowwatch, selfnet  # noqa: E402
+from arx.modules import beacon, dnsearly, dnstunnel, egressbook, flowwatch, selfnet  # noqa: E402
 from _nft_listing import listing  # noqa: E402
 
 NOW = 1_765_400_000.0
@@ -32,6 +32,7 @@ def reset(test):
     beacon._watched.clear()
     beacon._bytes_last.clear()
     beacon._packets.clear()
+    egressbook.reset()
     beacon._state.update(analyzed=0.0, told={})
     flowwatch._flows.clear()
     for m in (flowwatch._per_uid, flowwatch._overflow, flowwatch._cg_of):

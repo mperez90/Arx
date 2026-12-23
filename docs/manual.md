@@ -1750,6 +1750,10 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "… asked the cloud metadata service (169.254.169.254) for the machine's cloud credentials" (high; instance data only, or an administrator: medium) | Recorded it as a credential-access step in that account's story; with a webshell or a reverse shell in the same story, the account is contained. From a service unit or any other principal of a system account (an SDK, a WP-CLI cron job) it is a weak step that needs another serious one; from a login session it is never learned in silence. What used it while the baseline matured (provider agents, services, images) is normal, learned by who and what: reading the instance id does not authorise asking for credentials | Not yours: rotate that role's credentials and look for how it got in. Yours: `sudo arx accept <id>` |
 | "This instance answers metadata requests without a session token (IMDSv1)" (medium) | Nothing: it is a setting of the cloud instance. Only said when the answer comes from AWS (`Server: EC2ws`): Hetzner, DigitalOcean, OpenStack or Linode answer without a token by design | Require IMDSv2 with the `aws ec2 modify-instance-metadata-options` command in the alert |
 | "… connects to IP:port every N s or so" (medium; high if nobody resolved that IP by DNS, it has a bad reputation, or the calls rotate among several bare IPs) | Nothing on its own: a regular call home is a command-and-control step in that account's story. A beacon to a bare IP is never learned in silence, not even while learning. If the server takes part in the Arx network, a beacon to a bare IP can become a report that other hosts corroborate (never from a container or to a CDN). | An agent of yours: `sudo arx accept <id>` (it accepts that account, that destination, by its domain when it has one, and that port; not every destination on that port). Otherwise find the process (`arx explain <id>`) |
+| "service X … connects to … every N s or so" or "service X makes regular connections to N destinations" (medium; high if nobody resolved that IP by DNS since the service started, or it has a bad reputation) (since 0.1.2) | Nothing on its own. A service is looked at like this while its behavior profile is not watching it yet (it is still being observed, it is allowed by ports, or it is only observed); once the profile watches it, a new destination is its business. One alert per service, with its destinations; a proxy or a monitor that talks regularly to many is said once | Yours: `sudo arx accept <id>` (all the destinations in the alert) |
+| "… has been talking to … at every hour of the last 24 h" (medium) (since 0.1.2) | Alerted only: it acts on nothing and does not count in the account's story. No rhythm is needed: it is said when the destination is also unusual for whoever talks to it (an address nobody resolved, a name that looks generated, a bad reputation, or one it started using after Arx had learned) | A new integration, a queue or a replica: `sudo arx accept <id>`. Otherwise find the process |
+| "… sent N GB to … in the last 24 h; its highest day was …" (medium) (since 0.1.2) | Alerted only, once the transfer stops growing (6 h at most), with its whole size. The comparison is by who sends and where to, over the last 24 hours | The first run of a new backup: `sudo arx accept <id>` takes a day of that size as normal. Otherwise see what that account or service is sending |
+| "… opens more destinations than Arx notes for one account" (medium), or "the limit of what Arx notes for the whole server was reached" (high) (since 0.1.2) | Alerted. Each account has its own room in what the kernel notes, so the others keep theirs | A proxy, a crawler or a mail server: `sudo arx accept <id>`. Otherwise see what opens so many connections |
 | "Account … asked for N different names under domain in 5 min" (high: encoded names or TXT/NULL; medium: mostly NXDOMAIN) | Recorded it in that account's story. The local resolver and the mail server are watched too, only for encoded names (mail to x@<data>.evil.com makes the mail server resolve that domain); an encoded or TXT tunnel is never learned in silence | Find what runs as that account; a legitimate tool: `sudo arx accept <id>` |
 | "… talks to the public DNS resolver … over port 443/853" (medium, once a day) | Alerted: something that is not a browser or a packaged resolver hiding its DNS (curl or python3 count too; an interpreter is accepted together with its script) | Yours: `sudo arx accept <id>` |
 | "Service account … opened SSH connections to …" (high), or "account … opened SSH to N internal machines in 10 min" (medium) | Recorded it in that account's story | A deployment or backup of yours: `sudo arx accept <id>`. Otherwise treat that account as compromised |
@@ -2912,6 +2916,15 @@ an implant with an ordinary rhythm shows itself when a command arrives and a she
 before 6.15 a service broken by its Landlock confinement after an update is brought back by a trial start under the
 kernel's audit, widened only with what its package or root's configuration declares (never removed on a hunch).
 
+**Who looks at each outgoing connection (0.1.2).** Either the behavior profile of its service or the watchers of
+regular, long and persistent connections; the watchers only leave out what a profile is really comparing in the
+kernel at that moment. A `systemctl --user` unit counts as its account. Services have a profile by the real path of
+their cgroup, so the instances of a template (`postgresql@15-main`) and what runs in a slice of its own
+(`web.slice/app.service`) are learned and watched like the rest; the instances of one template share what they
+learn, and what you accept for one is accepted for all. In `/var/lib/arx/egress.json` (it never leaves the server) Arx
+keeps who talks to whom, since when, at which hours and how much, and, under `measure`, when each of the two medium
+checks above would have spoken with other thresholds.
+
 ### 11.6 `arx metrics`: how much noise
 
 ```bash
@@ -3798,7 +3811,10 @@ closes it lists, once, everything it learned; then it alerts on what is new. Hig
 not even in the window: cloud credentials asked from a login session, beacons to a bare IP, encoded or TXT DNS tunnels
 and `ssh -R` from a person's account. What was learned or accepted for a container goes by image repository, so a new
 image version does not make it new again; the 15-minute grace of a new image applies only to a new version of a
-repository already known, never to one never seen.
+repository already known, never to one never seen. Services and `systemctl --user` units have a window of their own,
+also 7 days, from the first sweep that looks at their connections: what a service already talked to is learned, with a
+name or without one, and it is listed once when the window closes. The profiles you had are kept as they were; the
+instances of a template and the services of other slices start being observed.
 
 **Witnesses before servers.** From 0.1.2 the key of the sealed log evolves without the chain head (it no longer needs
 a "step" for every epoch that compaction removes). A witness older than 0.1.2 does not know that derivation and would

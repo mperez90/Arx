@@ -90,6 +90,7 @@ ANALYZE_EVERY_S = 600
 TELL_EVERY_S = 24 * 3600
 SET_KEY = "beacons"
 ANY = "any"                   # «este servicio habla con muchos por ese puerto» (un proxy, un monitor)
+MANY_KNOWN = 8                # y con tantos ya aprendidos o aceptados en ese puerto, lo es
 
 _lock = threading.Lock()
 _series: dict[tuple, dict] = {}      # clave → {"m": array('I'), "c": array('H'), "last": paquetes, "b": array('f')}
@@ -359,13 +360,24 @@ def bounded(minutes: list[int]) -> tuple[float, float, int] | None:
 SHORT_PERIOD_MIN = 4
 
 
-def scattered(minutes: list[int]) -> bool:
-    """¿Intervalos cortos sin un periodo de verdad? (su coeficiente de variación, por encima del de un latido con jitter)"""
+# y con pocos latidos, la dispersión (MAD y asimetría) de llegadas al azar parece por suerte la de un latido: el 2,1 % de las
+# series de 12, que miradas cada 10 minutos y por cada destino son avisos. Con 20 y el CV acotado, el 0,07 %.
+DISPERSION_MIN_BEATS = 20
+
+
+def variation(minutes: list[int]) -> float | None:
+    """El coeficiente de variación de los intervalos."""
     deltas = [b - a for a, b in zip(minutes, minutes[1:])]
-    if not deltas or _pct(sorted(deltas), 0.5) > SHORT_PERIOD_MIN:
-        return False
+    if not deltas:
+        return None
     mean = sum(deltas) / len(deltas)
-    return math.sqrt(sum((d - mean) ** 2 for d in deltas) / len(deltas)) > BOUNDED_CV_MAX * mean
+    return math.sqrt(sum((d - mean) ** 2 for d in deltas) / len(deltas)) / mean if mean > 0 else None
+
+
+def scattered(minutes: list[int]) -> bool:
+    """¿Intervalos cortos sin un periodo de verdad? (su variación, por encima de la de un latido con jitter)"""
+    deltas = sorted(b - a for a, b in zip(minutes, minutes[1:]))
+    return bool(deltas) and _pct(deltas, 0.5) <= SHORT_PERIOD_MIN and (variation(minutes) or 0.0) > BOUNDED_CV_MAX
 
 
 def persistent(minutes: list[int], now_min: int) -> tuple[float, float] | None:
@@ -397,7 +409,8 @@ def tests(s: dict, now_min: int) -> dict:
     pers = persistent(minutes, now_min)
     cv = bytes_cv(s.get("b") or ())
     rv_ok = rv is not None and rv < RV_MAX
-    disp_ok = disp is not None and disp[0] <= MADM_MAX and abs(disp[1]) <= SKEW_MAX   # S11: jitter del 50 %
+    disp_ok = disp is not None and disp[0] <= MADM_MAX and abs(disp[1]) <= SKEW_MAX and \
+        len(minutes) >= DISPERSION_MIN_BEATS and (variation(minutes) or 0.0) <= BOUNDED_CV_MAX   # S11: jitter del 50 %
     bnd_ok = bnd is not None and bnd[0] <= BOUNDED_CV_MAX and bnd[1] <= BOUNDED_TAIL_MAX   # L2-1: jitter del 90 %
     coherent = per is not None and per[0] >= COHERENCE_MIN and not scattered(minutes)
     per_ok = coherent or disp_ok or bnd_ok
@@ -746,9 +759,10 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
             learn.append(_item(who, "*", port))
         elif f:
             out.append(f)
-    from arx.modules import egress
+    from arx.modules import egress, egressbook
     _offer_lasting(now, results, names, paths, skipped, own, shared, bare, eyes, cgroup_path, image_of)
-    return egress.grouped(_many(out, egress)), sorted(set(learn)), (watch + watch_units[:WATCH_MAX // 2])[:WATCH_MAX]
+    egressbook.say([f["item"] for f in out], now)
+    return egress.grouped(_many(_once(out), egress)), sorted(set(learn)), (watch + watch_units[:WATCH_MAX // 2])[:WATCH_MAX]
 
 
 def _offer_lasting(now, results, names, paths, skipped, own, shared, bare, eyes, cgroup_path, image_of) -> None:
@@ -780,6 +794,13 @@ def _offer_lasting(now, results, names, paths, skipped, own, shared, bare, eyes,
             "learns": eyes.learns(paths[key]) if unit else eyes.learning or (_boxed(key, who) and egress.young(who, now)),
             "knew": eyes.knew(paths[key], dst, port) if unit else eyes.used(key, dst, port)})
     lasting.offer(cands)
+
+
+def _once(found: list[dict]) -> list[dict]:
+    """De un servicio, un aviso por destino: las direcciones de un mismo nombre no son varios."""
+    seen: set = set()
+    return [f for f in found if not (str((f.get("target") or {}).get("principal") or "").startswith("unit:")
+                                     and (f["item"] in seen or seen.add(f["item"])))]
 
 
 def _many(found: list[dict], egress) -> list[dict]:
@@ -855,14 +876,20 @@ def _finding(learning, known, told, now, key, who, label, user, dst, port, r, ey
         return None
     rotating = r.get("rotating")
     group = r.get("group")
+    from arx.modules import egressbook
     unit = who.startswith("unit:")
+    if who.startswith("user-unit:") and eyes is not None:   # se miran desde ahora: lo que tiene nombre, una semana aprendiendo
+        learning = learning or eyes.learning
     if unit:
         # un servicio que nadie más vigila: habla con regularidad por diseño. Lo que tiene nombre, y lo que ya usaba antes
         # de que Arx empezara a mirarlo, se aprende mientras se aprende (la base, o los primeros días del servicio)
         ip = r.get("ip") or (rotating[0] if rotating else dst)
         named = not r.get("literal") and not rotating and not _bad_reputation(ip)
-        if named and f"{who}|{ANY}|{port}" in known:
-            return None   # un proxy o un monitor, aceptado como tal: solo importa lo que no tiene nombre
+        if named and (f"{who}|{ANY}|{port}" in known or
+                      sum(k.startswith(f"{who}|") and k.endswith(f"|{port}") for k in known) >= MANY_KNOWN):
+            return None   # un proxy o un monitor (aceptado como tal, o por lo que se le aprendió): uno más no es noticia
+        if egressbook.said(item, now):
+            return None
         if (eyes.learns(path) if eyes else learning) and not _bad_reputation(ip) and \
                 (named or (eyes is not None and eyes.knew(path, ip, port))):
             return "learn"
