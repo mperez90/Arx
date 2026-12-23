@@ -3500,7 +3500,7 @@ class Keeper:
             v = kshield.valuable_settings(config.load_config())
             now = time.time()
             accept = any(float(w.get("until") or 0) > now for w in list(getattr(self, "windows", []) or []))
-            kc.set_valuable(v["trees"], v["budget"], v["window_s"], accept=accept)
+            kc.set_valuable(v["trees"], v["budget"], v["window_s"], accept=accept, budgets=v.get("budgets"))
             vb = getattr(kc, "valuable", None)
             told = self.__dict__.setdefault("_vt_lost_told", set())
             for tree, key in (getattr(vb, "lost", None) or {}).items():   # la ruta ya no lleva a su carpeta: se dice

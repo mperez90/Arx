@@ -1370,7 +1370,7 @@ class KernelCover:
             except b.BpfError as e:
                 self.why[name] = str(e)[:300]
 
-    def set_valuable(self, trees, budget: int, window_s: int, accept: bool = False) -> dict:
+    def set_valuable(self, trees, budget: int, window_s: int, accept: bool = False, budgets: dict | None = None) -> dict:
         """Revisión de L1 (punto 5c): el freno de árboles valiosos, cargado la primera vez que hay árboles; sin árboles se
         suelta. {árbol: id}."""
         vb = getattr(self, "valuable", None)
@@ -1391,7 +1391,7 @@ class KernelCover:
                 self.valuable = None
                 return {}
             self.why.update(vb.why)
-        return vb.set(trees, budget, window_s, accept=accept)
+        return vb.set(trees, budget, window_s, accept=accept, budgets=budgets)
 
     def valuable_attempts(self) -> list[dict]:
         vb = getattr(self, "valuable", None)

@@ -894,6 +894,7 @@ VT_QK, VT_QV = -184, -200         # la clave y un valor nuevo de vcquota
 VT_DK = -224                      # la clave de vdir: [-224, -208) (uid << 32 | árbol, loginuid, 0)
 VT_WHO = -232                     # cuenta: lo leído de las credenciales de quien escribe
 VT_SK, VT_SV = -240, -272         # la clave de vstop (tgid, árbol) y un valor nuevo: [-272, -240)
+VT_BUD = -280                     # el presupuesto que vale para este árbol
 VT_STOP_MAX = 1024                # los procesos detenidos que se recuerdan (por proceso y árbol)
 SIGSTOP = 19
 HELPER_PID_TGID, HELPER_COMM, HELPER_SEND_SIGNAL = 14, 16, 109
@@ -903,6 +904,7 @@ S_IFMT, S_IFDIR, S_IFREG = 0o170000, 0o040000, 0o100000
 PROT_WRITE, MAP_SHARED = 0x2, 0x1
 MMAP_PROT, MMAP_FLAGS = 2, 3      # mmap_file(file, reqprot, prot, flags)
 VALUABLE_DEFAULTS = {"budget": 200, "window_s": 60, "snapshots": False}
+VT_BUDGET_MAX = 1_000_000
 # verificación de 5e578fe: un árbol valioso es de datos; el sistema no (paquetes, registros, cachés: lo borran y lo
 # renombran sus dueños a todas horas)
 VT_SYSTEM = ("/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/run", "/sbin",
@@ -920,18 +922,31 @@ def valuable_tree_ok(path: str) -> bool:
 
 
 def valuable_settings(cfg: dict | None) -> dict:
-    """`kernel.valuable` en config.json: {"trees": [rutas], "budget": borrados/renombres/truncados por cuenta y árbol en
-    la ventana, "window_s": la ventana, "snapshots": instantáneas btrfs/ZFS cada hora y al frenar}. Sin árboles, nada."""
+    """`kernel.valuable` en config.json: {"trees": [rutas, o {"path": ruta, "budget": n}], "budget": ficheros borrados,
+    renombrados, truncados o escritos por cuenta y árbol en la ventana (el de los árboles sin uno propio), "window_s": la
+    ventana, "snapshots": instantáneas btrfs/ZFS cada hora y al frenar}. Sin árboles, nada."""
     v = ((cfg or {}).get("kernel") or {}).get("valuable") or {}
-    given = [str(t) for t in (v.get("trees") or []) if str(t).startswith("/")][:VT_TREES_MAX]
+    given, own = [], {}
+    for t in v.get("trees") or []:   # una ruta, o {"path": ruta, "budget": n} con su propio presupuesto
+        path = t.get("path") if isinstance(t, dict) else t
+        if isinstance(path, str) and path.startswith("/") and len(given) < VT_TREES_MAX:
+            given.append(path)
+            if isinstance(t, dict) and t.get("budget") is not None:
+                try:
+                    own[path] = max(10, min(VT_BUDGET_MAX, int(t["budget"])))
+                except (TypeError, ValueError):
+                    pass
     # el nombre que se dio y el real (un enlace no cuela un directorio del sistema)
-    trees = [os.path.realpath(t) if valuable_tree_ok(os.path.normpath(t)) else os.path.normpath(t) for t in given]
+    real = {t: os.path.realpath(t) if valuable_tree_ok(os.path.normpath(t)) else os.path.normpath(t) for t in given}
+    trees = list(real.values())
     try:
-        budget = max(10, int(v.get("budget", VALUABLE_DEFAULTS["budget"])))
+        budget = max(10, min(VT_BUDGET_MAX, int(v.get("budget", VALUABLE_DEFAULTS["budget"]))))
         window = max(5, min(3600, int(v.get("window_s", VALUABLE_DEFAULTS["window_s"]))))
     except (TypeError, ValueError):
         budget, window = VALUABLE_DEFAULTS["budget"], VALUABLE_DEFAULTS["window_s"]
+    budgets = {real[t]: n for t, n in own.items() if valuable_tree_ok(real[t])}
     return {"trees": [t for t in trees if valuable_tree_ok(t)], "budget": budget, "window_s": window,
+            "budgets": budgets,
             "snapshots": bool(v.get("snapshots", False)),
             "refused": [t for t in trees if not valuable_tree_ok(t)]}
 
@@ -1192,6 +1207,17 @@ def _vt_stop(off: dict, fds: dict) -> list:
             "ssig", b.mov_imm(1, SIGSTOP), b.call(HELPER_SEND_SIGNAL), ("ja", "allow")]
 
 
+def _vt_tree_budget(fds: dict) -> list:
+    """r1 = el presupuesto general, r8 = el árbol: si ese árbol tiene uno propio (vtbudget), r1 = ese. r6-r9 siguen
+    igual; usa r0-r5 y [VT_BUD]."""
+    if fds.get("vtbudget") is None:
+        return []
+    return [b.stx_dw(10, 1, VT_BUD), b.stx_w(10, 8, -4),
+            b.ld_map_fd(1, fds["vtbudget"]), b.mov_reg(2, 10), b.add_imm(2, -4), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, "tb_done"), b.ldx_dw(2, 0, 0), ("jeq_imm", 2, 0, "tb_done"), b.stx_dw(10, 2, VT_BUD),
+            "tb_done", b.ldx_dw(1, 10, VT_BUD)]
+
+
 def _vt_window_ready(off: dict, fds: dict) -> bool:
     return off.get("loginuid") is not None and off.get("task_sessionid") is not None and fds.get("vwin") is not None
 
@@ -1404,6 +1430,7 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
             b.mov_imm(1, 1), b.atomic_add_dw(7, 1, 8), b.ldx_dw(6, 7, 8),       # r6 = cuenta
             b.st_w(10, -4, 1), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
             b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"), b.ldx_dw(1, 0, 0),   # r1 = presupuesto
+            *_vt_tree_budget(fds),
             ("jgt_reg", 6, 1, "brake"), ("ja", "counted"),
             "fresh",
             b.stx_dw(10, 9, -56), b.st_dw(10, -48, 1),
@@ -1537,10 +1564,11 @@ class ValuableBrake:
             self.vsb = self._map(4, 4, VT_TREES_MAX, b"arx_vt_sb")
             self.vanc = self._map(16, 4, VT_ANC_MAX, b"arx_vt_anc")
             self.vstop = self._map(8, 32, VT_STOP_MAX, b"arx_vt_stop", 9)            # LRU
+            self.vtbudget = self._map(4, 8, VT_TREES_MAX + 1, b"arx_vt_budget", b.BPF_MAP_TYPE_ARRAY)
             fds = {"vtrees": self.vtrees, "vstate": self.vstate, "vcount": self.vcount, "vbraked": self.vbraked,
                    "vcreated": self.vcreated, "vwritten": self.vwritten, "vdir": self.vdir, "vwin": self.vwin,
                    "vout": self.vout, "vcquota": self.vcquota, "vsb": self.vsb, "vanc": self.vanc, "vstop": self.vstop,
-                   "arxcg": arxcg_fd,
+                   "vtbudget": self.vtbudget, "arxcg": arxcg_fd,
                    **({"exempt": exempt_fd} if exempt_fd is not None else {})}
             for name, (func, kind, arg) in VALUABLE_HOOKS.items():
                 tid = (off.get("func_ids") or {}).get(func)
@@ -1645,7 +1673,8 @@ class ValuableBrake:
         self.fds.append(fd)
         return fd
 
-    def set(self, trees, budget: int, window_s: int, accept: bool = False, mountinfo: str | None = None) -> dict:
+    def set(self, trees, budget: int, window_s: int, accept: bool = False, mountinfo: str | None = None,
+            budgets: dict | None = None) -> dict:
         """Pone los árboles y el presupuesto. Devuelve {ruta: id}. Un árbol es la carpeta que su ruta daba: si la ruta
         deja de llevar a ella (renombrada, sustituida, un montaje encima), se siguen protegiendo las dos y queda en
         `lost` para el aviso, salvo con `accept` (una ventana de Arx abierta: el administrador la cambió) o si su sistema
@@ -1706,6 +1735,12 @@ class ValuableBrake:
         for k, i in list(anc.items())[:VT_ANC_MAX]:
             b.map_update(self.vanc, k, struct.pack("<I", i))
         b.map_update(self.vstate, struct.pack("<I", 0), struct.pack("<Q", len(want)))
+        own = {t: int(n) for t, n in (budgets or {}).items()}
+        if getattr(self, "vtbudget", None) is not None:   # el presupuesto propio de cada árbol (0: el general)
+            for i in range(1, VT_TREES_MAX + 1):
+                t = next((t for t, j in want.values() if j == i), None)
+                b.map_update(self.vtbudget, struct.pack("<I", i), struct.pack("<Q", own.get(t, 0) if t else 0))
+        self.budgets = {t: n for t, n in own.items() if t in {x for x, _i in want.values()}}
         self.trees = {t: i for t, i in want.values()}
         self.budget, self.window_s = int(budget), int(window_s)
         return self.trees
@@ -1725,9 +1760,13 @@ class ValuableBrake:
                 continue
             self.seen[k] = n
             key = struct.unpack("<Q", k)[0]
-            out.append({"uid": key >> 32, "tree": names.get(key & 0xFFFFFFFF, "?"), "n": new,
-                        "budget": getattr(self, "budget", None), "window_s": getattr(self, "window_s", None)})
+            tree = names.get(key & 0xFFFFFFFF, "?")
+            out.append({"uid": key >> 32, "tree": tree, "n": new, "budget": self._budget_of(tree),
+                        "window_s": getattr(self, "window_s", None)})
         return out
+
+    def _budget_of(self, tree: str):
+        return (getattr(self, "budgets", None) or {}).get(tree) or getattr(self, "budget", None)
 
     def stops(self) -> list[dict]:
         """[{uid, tree, pid, comm, n (veces nuevas), budget, window_s}]: los procesos detenidos por escribir por una
@@ -1744,9 +1783,10 @@ class ValuableBrake:
                 continue
             seen[k] = n
             pid = struct.unpack_from("<I", k)[0]
-            out.append({"uid": who >> 32, "tree": names.get(who & 0xFFFFFFFF, "?"), "pid": pid,
+            tree = names.get(who & 0xFFFFFFFF, "?")
+            out.append({"uid": who >> 32, "tree": tree, "pid": pid,
                         "comm": v[16:32].split(b"\0", 1)[0].decode("utf-8", "replace"), "n": new,
-                        "budget": getattr(self, "budget", None), "window_s": getattr(self, "window_s", None)})
+                        "budget": self._budget_of(tree), "window_s": getattr(self, "window_s", None)})
         for k in [k for k in seen if k not in items]:
             seen.pop(k, None)
         return out

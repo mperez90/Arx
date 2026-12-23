@@ -35,9 +35,9 @@ OFF = {"d_inode": 48, "d_parent": 24, "i_ino": 64, "i_sb": 40, "s_dev": 16, "i_s
        "d_flags": 4, "dcache_disconnected": 0x20, "f_inode": 40, "task_cred": 208, "cred_fsuid": 20,
        "f_flags": 48, "bf_user_path": 72, "backing_file_tid": 4040, "kf_rdonly_cast": 5050}
 FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11,
-       "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17}
-KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 16, 12: 8, 13: 24, 14: 8, 15: 4, 16: 16, 17: 8}
-VALUE = {3: 4, 4: 8, 5: 16, 6: 8, 7: 8, 9: 8, 10: 8, 11: 16, 12: 8, 13: 8, 14: 16, 15: 4, 16: 4, 17: 32}
+       "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17, "vtbudget": 18}
+KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 16, 12: 8, 13: 24, 14: 8, 15: 4, 16: 16, 17: 8, 18: 4}
+VALUE = {3: 4, 4: 8, 5: 16, 6: 8, 7: 8, 9: 8, 10: 8, 11: 16, 12: 8, 13: 8, 14: 16, 15: 4, 16: 4, 17: 32, 18: 8}
 TASK, LOGINUID, SES = 0x50000, 1000, 4242
 S_IFREG, S_IFDIR, S_IFLNK, S_IFBLK = 0o100000, 0o040000, 0o120000, 0o060000
 M64 = (1 << 64) - 1
@@ -1110,7 +1110,7 @@ class TheTreeStays(unittest.TestCase):
         finally:
             config.load_config = orig
         self.assertEqual([e["action"] for e in k.events], ["valuable_tree_moved"])
-        self.assertEqual(calls[0], {"accept": False})
+        self.assertEqual(calls[0], {"accept": False, "budgets": {}})
         import time
         k.windows = [{"account": "ana", "loginuid": 1000, "ses": 1, "since": time.time(), "until": time.time() + 60}]
         config.load_config = lambda: {"kernel": {"valuable": {"trees": ["/srv/datos"]}}}
@@ -1118,10 +1118,57 @@ class TheTreeStays(unittest.TestCase):
             selfprotect.Keeper._valuable_sync(k, kc)
         finally:
             config.load_config = orig
-        self.assertEqual(calls[-1], {"accept": True})               # con una ventana abierta, se toma lo nuevo
+        self.assertEqual(calls[-1]["accept"], True)                 # con una ventana abierta, se toma lo nuevo
         f = kshield.valuable_tree_moved_finding(k.events[0])
         self.assertEqual((f["sev"], f["kind"]), ("med", "valuable_tree_moved"))
         self.assertIn("sudo arx protect unlock", f["why"])
+
+
+class TreeBudgets(unittest.TestCase):
+    """Un árbol puede llevar su propio presupuesto (un servicio con muchos ficheros); los demás, el general."""
+
+    def test_a_tree_with_its_own_budget_uses_it(self):
+        fs = Fs(budget=100)
+        fs.vm.update(18, struct.pack("<I", 1), struct.pack("<Q", 2))
+        self.assertEqual([fs.unlink(fs.dentry(fs.tree)) for _ in range(3)], [0, 0, -bpflsm.EPERM])
+
+    def test_zero_means_the_general_one(self):
+        fs = Fs(budget=2)
+        fs.vm.update(18, struct.pack("<I", 1), struct.pack("<Q", 0))
+        fs.vm.update(18, struct.pack("<I", 2), struct.pack("<Q", 1000))   # el de otro árbol no cuenta aquí
+        self.assertEqual([fs.unlink(fs.dentry(fs.tree)) for _ in range(3)], [0, 0, -bpflsm.EPERM])
+
+    def test_the_settings_take_a_budget_per_tree(self):
+        v = kshield.valuable_settings({"kernel": {"valuable": {"budget": 200, "trees": [
+            "/srv/share", {"path": "/srv/pg", "budget": 5000}, {"path": "/srv/q", "budget": 1}, {"path": "rel"},
+            {"path": "/srv/x", "budget": "no"}, {"budget": 9}, {"path": "/etc", "budget": 9999}]}}})
+        real = os.path.realpath
+        self.assertEqual(v["trees"], [real("/srv/share"), real("/srv/pg"), real("/srv/q"), real("/srv/x")])
+        self.assertEqual(v["budgets"], {real("/srv/pg"): 5000, real("/srv/q"): 10})
+        self.assertEqual(kshield.valuable_settings({"kernel": {"valuable": {"budget": 10 ** 9}}})["budget"],
+                         kshield.VT_BUDGET_MAX)
+
+    def test_set_fills_each_trees_budget_and_alerts_say_it(self):
+        import tempfile
+        vb = kshield.ValuableBrake.__new__(kshield.ValuableBrake)
+        vb.vtrees, vb.vstate, vb.vsb, vb.vanc, vb.vtbudget, vb.vbraked, vb.seen = 3, 4, 15, 16, 18, 6, {}
+        vb._sb_dev = lambda path: 9
+        maps = {3: {}, 4: {}, 15: {}, 16: {}, 18: {}, 6: {}}
+        orig = (bpflsm.map_update, bpflsm.map_delete, bpflsm.map_items)
+        bpflsm.map_update = lambda fd, k, v: maps[fd].__setitem__(k, v)
+        bpflsm.map_delete = lambda fd, k: maps[fd].pop(k, None) is not None
+        bpflsm.map_items = lambda fd, ks, vs, limit=0: dict(maps[fd])
+        self.addCleanup(lambda: setattr(bpflsm, "map_update", orig[0]) or setattr(bpflsm, "map_delete", orig[1])
+                        or setattr(bpflsm, "map_items", orig[2]))
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as c:
+            vb.set([a, c], 200, 60, budgets={c: 5000})
+            self.assertEqual({struct.unpack("<I", k)[0]: struct.unpack("<Q", v)[0] for k, v in maps[18].items()
+                              if struct.unpack("<Q", v)[0]}, {2: 5000})
+            self.assertEqual(len(maps[18]), kshield.VT_TREES_MAX)
+            maps[6][struct.pack("<Q", (1000 << 32) | 2)] = struct.pack("<Q", 3)
+            self.assertEqual([x["budget"] for x in vb.attempts()], [5000])
+            vb.set([a], 200, 60)
+            self.assertEqual({v for v in maps[18].values()}, {struct.pack("<Q", 0)})
 
 
 class FileServers(unittest.TestCase):
