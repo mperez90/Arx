@@ -93,15 +93,6 @@ check "python3, auditd and sshd" vb "command -v python3 >/dev/null && systemctl 
 printf 'true\n' | limactl shell "$VM" sudo tee /root/noop.sh >/dev/null
 check "the operators log in over SSH" as labop /root/noop.sh
 
-step "does auditd's file watch fire in this VM? (self-test)"
-vb 'install -d -m 700 /root/probe; echo a > /root/probe/f
-    auditctl -w /root/probe/f -p wa -k arxlabprobe >/dev/null 2>&1; sleep 1; echo x >> /root/probe/f; sleep 2
-    ausearch -k arxlabprobe 2>/dev/null | grep -c "type=SYSCALL" > /root/probe.n
-    auditctl -W /root/probe/f -p wa -k arxlabprobe >/dev/null 2>&1; rm -rf /root/probe'
-WATCH=$(v cat /root/probe.n | tr -d '[:space:]')
-if [ "${WATCH:-0}" -gt 0 ]; then WATCHES=1; echo "  auditd file watches fire ($WATCH events): writes are strong"
-else WATCHES=0; echo "  auditd file watches do not fire in this VM: writes are attributed by the command that names them"; fi
-
 step "Arx: the package of this tree and an unattended arx setup (start guarding now)"
 check "package built and installed" vb "cd /tmp/arxsrc && packaging/build-deb.sh >/dev/null 2>&1 && \
     DEBIAN_FRONTEND=noninteractive dpkg -i ./dist/arx_all.deb >/dev/null 2>&1 && arx --version"
@@ -157,6 +148,11 @@ nohup python3 -m http.server 18765 >/dev/null 2>&1 &
 sleep 6
 SH
 as labop /root/scen-op.sh
+# do auditd's file watches fire here? Arx's own watch on cron.d says it (some kernels of virtual machines never fire
+# them): if they do, the writes are strong; if not, they are attributed by the sudo command that names them
+sleep 5
+if vb "ausearch -k arx_cfg 2>/dev/null | grep -q 'cron.d/labf2'"; then WATCHES=1; echo "  auditd file watches fire: writes are strong"
+else WATCHES=0; echo "  auditd file watches do not fire in this VM: writes are attributed by the command that names them"; fi
 check "sudo: strong, by labop" waitfor labop sudo "a['certainty'] == 'strong' and 'useradd' in a['object']['command']"
 check "package installed: sl, strong (labop's dpkg run)" waitfor labop package_install \
     "a['object']['package'] == 'sl' and a['certainty'] == 'strong' and 'package_run' in a['why']"
