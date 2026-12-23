@@ -6176,6 +6176,12 @@ class Keeper:
     def close(self) -> None:
         _dns_known["gate"] = None
         self._follow_stop.set()
+        # lab de relevo: el conjunto, lo primero (son unas escrituras en sus mapas). Lo de después (sellar el estado
+        # con otra época del contador, soltar los programas) puede pasar del tope de la parada (gate._watch_stop sale
+        # sin ello) y el registro de este gate se quedaba: con la ventana y el guardián ido también, nadie vivo lo
+        # sujetaba y el gate siguiente lo esperaba hasta reiniciar el servidor
+        with contextlib.suppress(Exception):
+            self.leave_secrets()             # verificación de 0c8abc4: según por qué se va (ver leave_secrets)
         if getattr(self, "_auth_nv", None) is not None and not config.disk_resting():
             # parada en orden: otra época del contador, así una copia del estado de esta vida ya no vale al volver
             try:
@@ -6204,8 +6210,6 @@ class Keeper:
         if self.sg is not None:
             self.sg.close()
             self.sg = None
-        with contextlib.suppress(Exception):
-            self.leave_secrets()             # verificación de 0c8abc4: según por qué se va (ver leave_secrets)
         if self._server is not None:
             try:
                 self._server.close()
@@ -9680,7 +9684,7 @@ def start_secrets_relay() -> None:
 
 
 GUARD_REGISTER_WAIT_S = 20.0   # `arx protect on`: lo más que espera a que el gate registre al guardián nuevo
-LEAVE_GUARD_WAIT_S = 2.0       # el gate que se va: lo más que espera a ver al guardián recién arrancado
+LEAVE_GUARD_WAIT_S = 1.0       # el gate que se va: lo más que espera a ver al guardián recién arrancado
 
 
 def _guard_in_sets(pid: int, start: int) -> bool | None:

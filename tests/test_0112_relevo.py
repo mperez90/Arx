@@ -129,6 +129,24 @@ class TheGateLeavesItsSetToTheLiveGuard(_Held):
                 self.assertIsNone(self.k._live_guard())
 
 
+class TheSetIsLetGoFirstWhenTheGateCloses(_Held):
+    """Lab de relevo: «its last writes took too long; leaving without them». Sellar el estado con otra época del
+    contador y soltar los programas pueden pasar del tope de la parada; el conjunto va antes."""
+
+    def test_the_set_before_the_sealed_state_and_the_programs(self):
+        self.start()
+        order = []
+        self.k._auth_nv = 7
+        with mock.patch.object(self.k, "leave_secrets", lambda reason=None: order.append("set")), \
+                mock.patch.object(self.k, "_persist_auth", lambda now=False: order.append("state") or True), \
+                mock.patch.object(tpmseal, "state_commit", lambda obj: None):
+            self.k.sg = mock.Mock(close=lambda: order.append("programs"))
+            self.k.close()
+        self.assertEqual(order[0], "set")
+        self.assertEqual(order.count("set"), 1)
+        self.assertLess(order.index("set"), order.index("state"))
+
+
 class ProtectOnWaitsForTheGuardToBeRegistered(unittest.TestCase):
     def test_it_waits_between_the_two_restarts(self):
         order = []
