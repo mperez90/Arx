@@ -124,12 +124,16 @@ class Plan(Isolated):
                     act(2, "package_install", {"package": "libx", "version": "2"}, {"op": "remove", "package": "libx"}),
                     act(3, "package_upgrade", {"package": "web", "version": "3"},
                         {"op": "install_version", "package": "web", "version": "1"})]
-        self.sim = {"libx": (["app"], []), "web": (None, [])}
+        self.log.append(act(4, "package_install", {"package": "core", "version": "1"},
+                            {"op": "remove", "package": "core"}))
+        self.sim = {"libx": (["app"], []), "web": (None, []), "core": ([], ["app2"])}
         items = {i["object"]["package"]: i for i in self.plan()["items"]}
         self.assertTrue(items["miner"]["default"])
         self.assertFalse(items["libx"]["default"])
         self.assertTrue(any("app" in w for w in items["libx"]["warnings"]))
         self.assertFalse(items["web"]["available"])         # that version is gone
+        self.assertFalse(items["core"]["available"])        # others need it
+        self.assertIn("app2", items["core"]["why_not"])
 
     def test_the_last_administrator_and_an_account_still_free(self):
         self.log = [act(1, "group_add", {"account": "ana", "group": "sudo"},
@@ -266,6 +270,14 @@ class Tools(unittest.TestCase):
         self.assertEqual(target.read_bytes(), b"keep\n")
         self.assertFalse(actuators._write_over(str(link), b"x", None))
         self.assertEqual(target.read_bytes(), b"keep\n")
+        self.assertTrue(os.path.islink(link))                # nor is the link replaced
+
+    def test_a_copy_that_is_not_what_was_kept_is_not_put(self):
+        f = Path(self.d, "cron")
+        f.write_bytes(b"now\n")
+        sha = actionlog.keep_blob(b"old\n")
+        self.assertFalse(actuators.REGISTRY["file_restore"].apply({"path": str(f), "blob": sha, "sha256": "0" * 64}))
+        self.assertEqual(f.read_bytes(), b"now\n")
 
     def test_a_key_line_out_and_back(self):
         key = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl x"
@@ -298,6 +310,7 @@ class Tools(unittest.TestCase):
                              ["downgrade", "web-1.0"])
         e = actuators.REGISTRY["account_entry"]
         self.assertFalse(e._ok({"account": "root", "entry": [0, 0, "/root", "/bin/bash"]}))
+        self.assertFalse(e._ok({"account": "root", "entry": [1003, 1003, "/root", "/bin/bash"]}))
         self.assertFalse(e._ok({"account": "x", "entry": [0, 0, "/root", "/bin/bash"]}))
         self.assertTrue(e._ok({"account": "x", "entry": [1003, 1003, "/home/x", "/bin/bash"]}))
 
