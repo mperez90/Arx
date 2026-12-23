@@ -631,7 +631,7 @@ class WhatItLaunchedAsRoot(unittest.TestCase):
         from arx.modules import actionlog
         born = os.stat(os.path.join(self.cg, "system.slice", "run-u55.service")).st_ctime
         rows = self.acts(("service_run", "strong", {"unit": "job1"}, T0),
-                         ("service_enable", "weak", {"unit": "web.service"}, T0),
+                         ("service_enable", "strong", {"unit": "web.service"}, T0),
                          ("service_enable", "strong", {"unit": "backup.timer"}, T0),
                          ("service_create", "strong", {"unit": "gone.service"}, T0),     # not running: nothing
                          ("service_run", "strong", {"unit": None}, born),
@@ -644,7 +644,7 @@ class WhatItLaunchedAsRoot(unittest.TestCase):
         self.assertEqual(set(items), {"unit:job1.service", "unit:web.service", "timer:backup.timer",
                                       "unit:run-u55.service", "task:/etc/cron.d/x"})
         self.assertTrue(items["unit:job1.service"]["default"])
-        self.assertFalse(items["unit:web.service"]["default"])            # weak, and a package's unit
+        self.assertFalse(items["unit:web.service"]["default"])            # a package's unit, even if strong
         self.assertFalse(items["unit:run-u55.service"]["default"])        # systemd-run without --unit: by when
         self.assertTrue(items["timer:backup.timer"]["default"])
         self.assertTrue(items["task:/etc/cron.d/x"]["default"])
@@ -655,13 +655,16 @@ class WhatItLaunchedAsRoot(unittest.TestCase):
         from arx.modules.response import freezer
         a = actuators.REGISTRY["unit_freeze"]
         Path(self.cg, "system.slice", "job1.service", "cgroup.freeze").write_text("0")
-        for bad in ("arx.service", "systemd-journald.service", "ssh.service", "../user.slice", "job1.service/../x"):
-            os.makedirs(os.path.join(self.cg, "system.slice", bad.replace("/", "_")), exist_ok=True)
+        for bad in ("arx.service", "systemd-journald.service", "ssh.service"):
+            os.makedirs(os.path.join(self.cg, "system.slice", bad), exist_ok=True)
+            Path(self.cg, "system.slice", bad, "cgroup.freeze").write_text("0")    # they exist: never touched
         with mock.patch.object(freezer, "CGROUP_FS", self.cg):
             self.assertTrue(a.apply({"unit": "job1.service"}))
             self.assertEqual(Path(self.cg, "system.slice", "job1.service", "cgroup.freeze").read_text(), "1")
             for bad in ("arx.service", "systemd-journald.service", "ssh.service", "../user.slice"):
                 self.assertFalse(a.apply({"unit": bad}), bad)
+            for bad in ("arx.service", "systemd-journald.service", "ssh.service"):
+                self.assertEqual(Path(self.cg, "system.slice", bad, "cgroup.freeze").read_text(), "0")
             self.assertIn("job1", a.revert({"unit": "job1.service"}))
         t = actuators.REGISTRY["unit_stop"]
         with mock.patch("arx.runcmd.tool", return_value="/usr/bin/systemctl"), \
@@ -742,6 +745,13 @@ class SecondRound(Isolated):
         self.origins = ["198.51.100.1", "203.0.113.9"]
         pl = self.plan(me={"user": "admin", "loginuid": 1000, "ip": "198.51.100.1"})
         self.assertNotIn("origin:198.51.100.1", self.ids(pl))
+
+    def test_an_address_other_accounts_used_is_not_by_default(self):
+        self.shared = {"203.0.113.9": ["admin"]}
+        pl = self.plan()
+        it = {i["id"]: i for i in pl["items"]}["origin:203.0.113.9"]
+        self.assertFalse(it["default"])
+        self.assertIn("admin", it["text"])
 
     def test_the_last_admin_is_checked_again_when_it_is_locked(self):
         pl = self.plan()
