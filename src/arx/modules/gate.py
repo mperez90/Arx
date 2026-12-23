@@ -100,6 +100,9 @@ _RESPONSE = struct.Struct("=iI")
 
 DECIDE_BUDGET_S = 0.1          # una decisión que tarda más, permite
 STALL_S = 2.0                  # un permiso sin contestar más que esto: se suelta el grupo (el kernel permite)
+# frenado por el núcleo por sus topes de memoria (memory.events: high, max), el gate no está colgado: la decisión tiene
+# hasta esto (cada frenazo dura como mucho 2 s; por debajo de los 9 s sin latir que el núcleo da al gate)
+STALL_THROTTLED_S = 6.0
 STOP_BUDGET_S = 2.0            # gatefix: pedido parar, lo que tiene el bucle para empezar a soltar los grupos…
 RELEASE_BUDGET_S = 2.0         # …y lo que puede tardar en soltarlos; si no, el vigía suelta el de permiso y sale
 BRAKE_IDLE_S = 60.0           # rc12: sin nada frenado, el repaso completo del freno, una vez por minuto
@@ -2320,7 +2323,7 @@ def wake_watch_start(wake) -> bool:
 
 
 RESTART_EXIT = 75  # salir para volver a empezar sin las marcas de zonas (systemd reinicia: Restart=on-failure)
-GATE_TAKEN_EXIT = 76   # otro gate vivo tiene el socket y contesta: este se va sin quitárselo (RestartPreventExitStatus)
+GATE_TAKEN_EXIT = 76   # otro gate de Arx vivo tiene el socket: este se va sin quitárselo (RestartPrevent/SuccessExitStatus)
 # lo que la unidad del gate declara de sus topes y de su puntuación para el OOM: lo que el gate repone en cada vuelta
 GATE_MEMORY_MAX_TEXT, GATE_MEMORY_MAX = "512M", 512 << 20
 GATE_TASKS_MAX = 64
@@ -2377,11 +2380,66 @@ def _keep_limits(keeper) -> list[str]:
             getattr(keeper, "unlocked_until", 0.0) > time.time() or \
             selfprotect._proc_cgroup(os.getpid()) != selfprotect._unit_cgroup("arx-gate.service"):
         return []
-    restored = keep_own_limits()
+    restored = keep_own_limits(selfprotect.declared_limits(
+        GATE_LIMITS, (getattr(keeper, "auth", None) or {}).get("unit_limits", {}).get("arx-gate.service")))
     if restored:
         with keeper.lock:
             keeper.events.append({"at": time.time(), "action": "self_limits_restored", "what": restored[:8]})
     return restored
+
+
+LIMITS_EVERY_S = 0.5   # cada cuánto mira el gate sus topes y su OOM (un hilo propio: su bucle puede ir frenado)
+
+
+def _limits_watch(keeper, stop: threading.Event) -> threading.Thread | None:
+    """El hilo que mantiene los topes y el OOM de su unidad (arx-gate-limits), aparte del bucle: con un memory.high
+    rebajado el núcleo frena cada paso del bucle, y este hilo, que apenas pide memoria, los repone enseguida."""
+    def loop():
+        while not stop.wait(LIMITS_EVERY_S):
+            try:
+                _keep_limits(keeper)
+            except Exception as _err:  # noqa: BLE001 - mirar los topes nunca tumba al gate
+                vitals.swallowed("gate._limits_watch.loop", _err)
+    t = threading.Thread(target=loop, name="arx-gate-limits", daemon=True)
+    try:
+        t.start()
+    except RuntimeError:
+        return None
+    return t
+
+
+def throttle_mark(cgroup_root: str = "/sys/fs/cgroup", proc: str = "/proc/self") -> int | None:
+    """Cuántas veces ha frenado el núcleo a este proceso por topes de memoria: memory.events (high y max) de su cgroup
+    y de cada uno de encima (el frenado lo paga el proceso, pero lo cuenta el cgroup que tiene el tope: un
+    set-property sobre system.slice frena al gate desde arriba). None si no se sabe."""
+    try:
+        with open(f"{proc}/cgroup", encoding="ascii", errors="replace", newline="\n") as f:
+            rel = next((line.split("::", 1)[1].strip() for line in f if line.startswith("0::")), None)
+    except OSError:
+        return None
+    if not rel:
+        return None
+    total, seen, parts = 0, False, [p for p in rel.strip("/").split("/") if p]
+    for i in range(len(parts), 0, -1):
+        try:
+            with open(os.path.join(cgroup_root, *parts[:i], "memory.events"), encoding="ascii", errors="replace",
+                      newline="\n") as f:
+                ev = dict(line.split(None, 1) for line in f if " " in line)
+            total += int(ev.get("high", 0)) + int(ev.get("max", 0))
+            seen = True
+        except (OSError, ValueError):
+            continue
+    return total if seen else None
+
+
+def _stuck(pending_s: float, throttled_s: float | None) -> bool:
+    """¿La decisión en curso lleva lo bastante sin contestar para soltar el grupo? Más de STALL_S; si el núcleo frenó al
+    gate por sus topes de memoria hace menos de STALL_THROTTLED_S, más de STALL_THROTTLED_S."""
+    if pending_s <= STALL_S:
+        return False
+    if throttled_s is not None and throttled_s < STALL_THROTTLED_S:
+        return pending_s > STALL_THROTTLED_S
+    return True
 
 
 def _stop_on_signals(g: Gate) -> None:
@@ -2516,9 +2574,9 @@ def _drop_stale_gate_pins(keeper) -> None:
 
 
 def _gate_taken(pid: int) -> int:
-    """Otro gate de Arx sigue vivo y contesta en su socket: este se va sin quitárselo, y lo dice."""
-    print(tr("⚠ gate: another Arx gate (pid {pid}) is running and answering on its socket: this one leaves without "
-             "taking its place", pid=pid), flush=True)
+    """Otro gate de Arx sigue vivo con su socket: este se va sin quitárselo, y lo dice."""
+    print(tr("⚠ gate: another Arx gate (pid {pid}) is running and holds its socket: this one leaves without taking "
+             "its place", pid=pid), flush=True)
     return GATE_TAKEN_EXIT
 
 
@@ -2539,6 +2597,8 @@ def _verifier_only(cfg: dict | None) -> int:
     keeper.start_follow()
     keeper.sync()
     keeper.signer.note_held()
+    limits_stop = threading.Event()
+    _limits_watch(keeper, limits_stop)
     _drop_stale_gate_pins(keeper)    # gatepin: sin bloqueo previo, nada del gate anterior sigue negando
     _sd_notify("READY=1")
     print(tr("▸ Arx gate: only the account checks and self-protection (the rest is off or unavailable here)"),
@@ -2547,7 +2607,6 @@ def _verifier_only(cfg: dict | None) -> int:
         while True:
             time.sleep(2.0)
             keeper.sync()
-            _keep_limits(keeper)
             _drop_stale_gate_pins(keeper)
             got = keeper.poll()
             if got:
@@ -2558,6 +2617,7 @@ def _verifier_only(cfg: dict | None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        limits_stop.set()
         keeper.close()
     return 0
 
@@ -2871,6 +2931,7 @@ def run_service(cfg: dict | None = None) -> int:
         keeper.start_follow()
         keeper.sync()
         keeper.signer.note_held()
+        _limits_watch(keeper, g.stop)   # los topes y el OOM de su unidad, también si alguien los bajó
         # revisión Z2: el backend y el freno, con la autoprotección ya puesta: sus mapas nacen guardados (ver _creating)
         g.bpf_sync()
         g.brake_sync()
@@ -2883,11 +2944,17 @@ def run_service(cfg: dict | None = None) -> int:
             aquí y se sale; y lo que viene después (esperar al escritor, lo último que se escribe), tampoco pasa de
             STOP_TOTAL_S (_watch_stop)."""
             from arx.modules import fanfd
+            mark, throttled_at = throttle_mark(), None
             while not g.stop.wait(1.0):
                 if _take_stop_signal(g):   # R7a: una señal con el bucle ocupado también para, desde aquí
                     break
+                now_mark = throttle_mark()
+                if now_mark is not None and mark is not None and now_mark != mark:
+                    throttled_at = time.monotonic()   # el núcleo lo frenó por sus topes de memoria: no está colgado
+                mark = now_mark if now_mark is not None else mark
                 since = g.pending_since
-                if since and time.monotonic() - since > STALL_S:
+                now = time.monotonic()
+                if since and _stuck(now - since, None if throttled_at is None else now - throttled_at):
                     print(tr("⚠ gate: a decision got stuck; releasing every pending exec and restarting"), flush=True)
                     fanfd.retire(g.fd)
                     os._exit(3)
@@ -2945,10 +3012,6 @@ def run_service(cfg: dict | None = None) -> int:
                     g.brake_poll(force=True)
             if time.monotonic() - last_self >= 2.0:   # B4: quién es Arx (un guardián reiniciado tiene otro pid)
                 last_self = time.monotonic()
-                with sec("gate.2s.limits"):
-                    # lo primero: los topes y el OOM de su unidad, también si alguien los bajó (con la memoria por
-                    # encima de un memory.high rebajado, el núcleo frena cada paso que viene después)
-                    _keep_limits(keeper)
                 if _leave_if_final(g):
                     break
                 if getattr(keeper, "restart_needed", False):
@@ -3360,8 +3423,10 @@ ExecStart={exec_start} gate run
 UnsetEnvironment={_unset_env()}
 Restart=on-failure
 RestartSec=2
-# Another gate already holds the socket and answers on it (a start after a refused stop): it leaves without taking over.
+# Another Arx gate is running and holds the socket (a start after a refused stop): it leaves without taking over, and
+# the unit is left inactive, not failed (nothing starts it again every quarter of an hour).
 RestartPreventExitStatus={GATE_TAKEN_EXIT}
+SuccessExitStatus={GATE_TAKEN_EXIT}
 # It is ordered before ssh and logins: READY comes before the heavy kernel loads (they run in their own thread), and a
 # hung start never holds a login for more than half a minute.
 TimeoutStartSec=30

@@ -10672,9 +10672,8 @@ ES = {
     "purpose needs the window of an account (arx protect unlock)":
         "una parada que systemd no pudo terminar deja la unidad en fallo con el gate en marcha; reiniciarlo a "
         "propósito pide la ventana de una cuenta (arx protect unlock)",
-    "⚠ gate: another Arx gate (pid {pid}) is running and answering on its socket: this one leaves without taking its "
-    "place":
-        "⚠ gate: otro gate de Arx (pid {pid}) está en marcha y contesta en su socket: este se va sin ocupar su sitio",
+    "⚠ gate: another Arx gate (pid {pid}) is running and holds its socket: this one leaves without taking its place":
+        "⚠ gate: otro gate de Arx (pid {pid}) está en marcha y tiene su socket: este se va sin ocupar su sitio",
     "drop-ins that Arx did not put changed its units ({files}): {v}":
         "drop-ins que Arx no puso cambiaban sus unidades ({files}): {v}",
     "removed, and systemd read the units again":
@@ -10713,4 +10712,54 @@ ES = {
         "los testigos la reciben por su canal fijado",
     "its incident log key was replaced from epoch {ep} on (by its gate)":
         "su llave del registro de incidentes se sustituyó desde la época {ep} (su gate)",
+    # gatestop (3): los topes de las unidades de Arx y de los slices de encima, arx protect limits
+    "systemd tried to apply limits to {file} outside a window of an Arx account; the kernel held it ({n} time(s)): Arx "
+    "keeps the ones its unit declares":
+        "systemd intentó aplicar topes a {file} fuera de una ventana de una cuenta de Arx; el núcleo lo retuvo ({n} "
+        "vez/veces): Arx mantiene los que declara su unidad",
+    "to change the limits of Arx's units: arx protect limits (with an Arx account)":
+        "para cambiar los topes de las unidades de Arx: arx protect limits (con una cuenta de Arx)",
+    "the limits of the slice above Arx's units were below what Arx needs ({what}): put back":
+        "los topes del slice de encima de las unidades de Arx estaban por debajo de lo que necesita Arx ({what}): "
+        "repuestos",
+    "a lower limit on the slice above (systemctl set-property system.slice) slows Arx down as much as one on its own "
+    "unit: look at who changed it":
+        "un tope más bajo en el slice de encima (systemctl set-property system.slice) frena a Arx tanto como uno en su "
+        "propia unidad: mira quién lo cambió",
+    "the memory and task limits of Arx's units; to change them, an account with configure":
+        "los topes de memoria y de tareas de las unidades de Arx; para cambiarlos, una cuenta con configure",
+    "arx, arx-gate or arx-dnsearly":
+        "arx, arx-gate o arx-dnsearly",
+    "MemoryHigh, MemoryMax, MemorySwapMax or TasksMax (as in a systemd unit: 256M, infinity…)":
+        "MemoryHigh, MemoryMax, MemorySwapMax o TasksMax (como en una unidad de systemd: 256M, infinity…)",
+    "back to the ones its unit declares":
+        "volver a los que declara su unidad",
+    "▸ Arx: limits of its units (memory and tasks)":
+        "▸ Arx: topes de sus unidades (memoria y tareas)",
+    "accepted: {v}":
+        "aceptados: {v}",
+    "as its unit declares them":
+        "como los declara su unidad",
+    "now: {v}":
+        "ahora: {v}",
+    "Say each limit as PROP=VALUE (for example MemoryMax=256M).":
+        "Di cada tope como PROP=VALOR (por ejemplo MemoryMax=256M).",
+    "Say the limits to accept (PROP=VALUE …) or --default.":
+        "Di los topes que aceptar (PROP=VALOR …) o --default.",
+    "Those limits are not valid ({why}); memory at least 64M and tasks at least 32.":
+        "Esos topes no valen ({why}); la memoria, al menos 64M, y las tareas, al menos 32.",
+    "Changing the limits of Arx's units needs Arx accounts (arx account init <name>).":
+        "Cambiar los topes de las unidades de Arx necesita cuentas de Arx (arx account init <nombre>).",
+    "The gate did not take those limits ({why}): nothing changed.":
+        "El gate no tomó esos topes ({why}): no cambió nada.",
+    "⚠ The gate took the limits, but their drop-in could not be written ({e}).":
+        "⚠ El gate tomó los topes, pero su drop-in no se pudo escribir ({e}).",
+    "✓ Limits of {unit}: {v}.":
+        "✓ Topes de {unit}: {v}.",
+    "⚠ The limits were accepted, but systemd did not reload its units: systemctl daemon-reload":
+        "⚠ Los topes quedaron aceptados, pero systemd no volvió a leer sus unidades: systemctl daemon-reload",
+    "{account} changed the limits of {unit}: {limits}":
+        "{account} cambió los topes de {unit}: {limits}",
+    "an Arx account with configure accepted them (arx protect limits)":
+        "una cuenta de Arx con configure los aceptó (arx protect limits)",
 }

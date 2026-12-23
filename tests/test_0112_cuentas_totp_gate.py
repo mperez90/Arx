@@ -661,11 +661,14 @@ class V0c8_GoingBackKeepsTheSecrets(_Held):
         self.assertEqual(disk_secrets(), {})
 
     def test_a_version_that_keeps_them_in_the_gate_gets_nothing(self):
-        self.assertFalse(selfprotect.totp_back_for("0.1.2"))
-        self.assertFalse(selfprotect.totp_back_for("0.1.3"))
-        self.assertTrue(selfprotect.totp_back_for("0.1.2rc4"))       # una candidata puede ser de antes
-        self.assertTrue(selfprotect.totp_back_for("0.1.1.1"))
-        self.assertFalse(selfprotect.totp_back_for("nope"))
+        with mock.patch("arx.__version__", "0.1.2"):
+            self.assertFalse(selfprotect.totp_back_for("0.1.2"))
+            self.assertFalse(selfprotect.totp_back_for("0.1.3"))
+            self.assertTrue(selfprotect.totp_back_for("0.1.2rc4"))       # una candidata puede ser de antes
+            self.assertTrue(selfprotect.totp_back_for("0.1.1.1"))
+            self.assertFalse(selfprotect.totp_back_for("nope"))
+        with mock.patch("arx.__version__", "0.1.2rc4"):
+            self.assertFalse(selfprotect.totp_back_for("0.1.2rc4"))      # la que ya corre: los guarda el gate
 
     def test_without_the_permit_nobody_gets_them(self):
         self.held_and_scrubbed()

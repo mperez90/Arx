@@ -723,11 +723,13 @@ CGROUP2_MAGIC = 0x63677270
 FMODE_WRITE = 0x2
 # Revisión A3 (rendimiento): también sus topes. Un memory.high o memory.max rebajado frena al guardián (y lo hace
 # reiniciarse), un memory.swap.max a cero le quita el swap y un pids.max de 1 lo deja sin hilos ni procesos. A
-# diferencia de kill y freeze (acciones), los topes son atributos que systemd vuelve a aplicar a una unidad en marcha
-# (set-property, un drop-in con daemon-reload): pid 1 los escribe siempre (el gate los registra con ROLE_LIMITS, ver
-# selfprotect._arx_cgfiles); el guardián y el gate, también; cualquier otro, no. Lo que root cambie por systemd, con la
-# autoprotección puesta: el guardián quita el drop-in ajeno (selfprotect.keep_units) y el guardián y el gate vuelven a
-# escribir sus topes como los declara su unidad (gate.keep_own_limits).
+# diferencia de kill y freeze (acciones), los topes son atributos que systemd escribe al crear el cgroup de la unidad
+# (antes de que el gate los anote) y vuelve a aplicar a una unidad en marcha (set-property, daemon-reload). Los de las
+# unidades de Arx (ROLE_LIMITS): el guardián y el gate; pid 1, con la ventana de una cuenta, en un apagado o con el
+# guardián colgado, como lo demás de Arx; cualquier otro, no. Los de los cgroups de encima (system.slice…,
+# ROLE_SLICE_LIMITS): pid 1 siempre (el administrador los cambia por systemd); el guardián y el gate, también. Con la
+# autoprotección puesta, el guardián quita los drop-ins ajenos (selfprotect.keep_units) y el guardián y el gate escriben
+# sus topes como los declara su unidad (gate.keep_own_limits).
 CG_ACTION_FILES = ("cgroup.kill", "cgroup.freeze")
 CG_ATTR_FILES = ("memory.high", "memory.max", "memory.swap.max", "pids.max")
 CG_FILES = CG_ACTION_FILES + CG_ATTR_FILES
@@ -748,9 +750,10 @@ ROLE_WATCH = 3   # 0.1.2: el vigía del DNS: protegido como el guardián, sin po
 # Verificación N4: lo que lanzan el guardián y el gate se protege igual (nadie de fuera lo mata ni lo traza), pero
 # como actor solo puede con otros hijos: un nft cambiado o un ld.so.preload no traza al gate ni le manda señales.
 ROLE_CHILD = 4
-# En el mapa de ficheros de los cgroups: los topes que systemd vuelve a aplicar (memory.high, memory.max…), que pid 1
-# escribe siempre; nadie más
+# En el mapa de ficheros de los cgroups: los topes de las unidades de Arx (memory.high, memory.max…), que pid 1 escribe
+# solo cuando puede con Arx (ventana, apagado, guardián colgado), y los de los cgroups de encima, que escribe siempre
 ROLE_LIMITS = 5
+ROLE_SLICE_LIMITS = 6
 # el estado: {hasta cuándo dura la ventana, systemd puede, desde cuándo el gate se da por colgado} (CLOCK_MONOTONIC)
 STATE_VALUE = 24
 GATE_STALE_NS = 9 * 10**9     # sin decir que sigue vivo; por debajo del WatchdogSec=10s de su unidad
@@ -845,7 +848,7 @@ def _self_tail(protect_fd: int, state_fd: int, tries_fd: int, pid1_rules: bool, 
             out += [("jeq_imm", 7, SIGTERM, "allow")]
         out += [
             ldx_w(4, 10, -8),
-            ("jeq_imm", 4, ROLE_LIMITS, "allow"),   # los topes que systemd vuelve a aplicar
+            ("jeq_imm", 4, ROLE_SLICE_LIMITS, "allow"),   # los topes de los cgroups de encima (system.slice…)
             ("jne_imm", 3, 0, "allow"),
             # el gate, colgado (lleva GATE_STALE_NS sin decir que sigue vivo): su WatchdogSec lo mata y lo vuelve a
             # arrancar
