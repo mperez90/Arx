@@ -2606,6 +2606,11 @@ def scrub_totp(held: dict | None) -> list[str]:
     return gone
 
 
+def _sysctl_guard(keeper):
+    """El programa de sysctl del gate (sysctlguard.SysctlGuard), o None fuera de él."""
+    return getattr(getattr(keeper, "fg", None), "cg", None)
+
+
 class Keeper:
     """Lo que hace el gate: los programas del núcleo, la lista de procesos de Arx, la ventana y el socket."""
 
@@ -2984,7 +2989,8 @@ class Keeper:
             self._event("self_set_pin_replaced", set=os.path.basename(str(self.sec.path or "")), pins=bad)
         try:
             if upgrade:
-                self.sec.upgrade_programs()
+                with self.creating():       # trae mapas nuevos
+                    self.sec.upgrade_programs()
             else:
                 self.sec.mend(list(unheld))
         except (OSError, bpflsm.BpfError) as e:
@@ -4513,6 +4519,17 @@ class Keeper:
                         self._event("kernel_switch", **e)
                 except Exception as _err:  # noqa: BLE001 - los interruptores nunca tumban al gate
                     vitals.swallowed("selfprotect.Keeper.sync", _err)
+        cg = _sysctl_guard(self)
+        if cg is not None:
+            with section("keeper.sysctl"):
+                try:                        # con el conjunto de la vuelta anterior: el provisional sigue hasta entonces
+                    cg.creating = self.creating
+                    want = settings(self.cfg)["enabled"] or self.sg is not None
+                    for e in cg.round(want and (cg.state != "off" or bpflsm.available()[0]),
+                                      self.sec if self.sec is not None and self._registered() else None):
+                        self._event("kernel_switch", **e)
+                except Exception as _err:  # noqa: BLE001
+                    vitals.swallowed("selfprotect.Keeper.sync", _err)
         with section("keeper.dns_watch"):
             try:
                 self._remember_dns_watch()
@@ -5449,7 +5466,8 @@ class Keeper:
             (list(self.lin.fds) if getattr(self, "lin", None) is not None else []) + \
             (list(self.maps.fds) if getattr(self, "maps", None) is not None else []) + \
             ([fd for fd in self.sec.fds.values() if isinstance(fd, int) and fd >= 0]
-             if getattr(self, "sec", None) is not None else [])
+             if getattr(self, "sec", None) is not None else []) + \
+            (cg.own_fds() if (cg := _sysctl_guard(self)) is not None else [])
         if self.extra_fds is not None:
             try:
                 fds += list(self.extra_fds() or [])
@@ -5537,6 +5555,10 @@ class Keeper:
                             "sig": a["sig"], "n": a["n"], "target": a["target"],
                             **({"soft": True} if a["sig"] == bpflsm_dev_mark() and soft else {})})
             out += _tries_full(self.sg)
+        if (cg := _sysctl_guard(self)) is not None:      # los de antes de tener conjunto
+            out += [{"at": time.time(), "action": "self_denied", "sender": a["sender"],
+                     "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
+                     "sig": a["sig"], "n": a["n"], "target": a["target"]} for a in cg.attempts()]
         if self.sec is not None:     # los del conjunto fijado: también los de mientras el gate estaba parado
             try:
                 got = self.sec.attempts()
@@ -6094,6 +6116,7 @@ class Keeper:
                                 "mounts": list(getattr(self.sg, "mounts_guarded", None) or []) if self.sg else []},
                      "slice_seal": getattr(self, "slice_seal", None),
                      "switches": self.fg.status() if getattr(self, "fg", None) is not None else None,
+                     "sysctl": cg.status() if (cg := _sysctl_guard(self)) is not None else None,
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
@@ -8235,8 +8258,11 @@ class Keeper:
                 hook()   # el gate marca (o deja de marcar) antes de que la ventana se dé por abierta (o cerrada)
             except Exception as _err:  # noqa: BLE001 - la ventana se abre igual
                 vitals.swallowed("selfprotect.Keeper._unlock_until", _err)
+        until_ns = time.monotonic_ns() + int(max(0.0, until - time.time()) * 1e9) if until else 0
         if self.sg is not None:
-            self.sg.unlock(time.monotonic_ns() + int(max(0.0, until - time.time()) * 1e9) if until else 0)
+            self.sg.unlock(until_ns)
+        if (cg := _sysctl_guard(self)) is not None:
+            cg.window(until_ns)
         if what == "unlock":   # también se adopta la palabra de ahora (la cambiaste con la de antes)
             try:
                 self.word = (config.load_config() or {}).get("auth_word") or self.word
@@ -8282,6 +8308,9 @@ class Keeper:
         # sujetaba y el gate siguiente lo esperaba hasta reiniciar el servidor
         with part("secrets"), contextlib.suppress(Exception):
             self.leave_secrets()             # verificación de 0c8abc4: según por qué se va (ver leave_secrets)
+        if (cg := _sysctl_guard(self)) is not None:
+            with part("sysctl"), contextlib.suppress(Exception):
+                cg.leave()                   # después del conjunto: lo que siga fijado en él, se queda
         with part("state"):
             self._close_epoch()
         # los programas del núcleo, a la vez: soltar cada enlace espera al núcleo (un periodo de gracia por
@@ -10487,6 +10516,9 @@ def findings(events: list[dict]) -> list[dict]:
                                      file=_unit_limit(e.get("target")), n=e.get("n")),
                         "why": tr("to change the limits of Arx's units: arx protect limits (with an Arx account)"),
                         "fp_key": f"self_tamper|unit_limits|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "self_denied" and e.get("sig") in (241, 244, 245):
+            from arx.modules import sysctlguard
+            out.append(sysctlguard.denied_finding(e))
         elif a == "self_denied":
             what = tr("trace Arx") if e.get("sig") == 255 else tr("freeze, kill or limit Arx through its cgroup") \
                 if e.get("sig") == 254 else tr("read the secrets of the Arx accounts' codes") \
@@ -12947,6 +12979,9 @@ def release_relay(wait: float = 10.0) -> None:
         if not _set_occupied(path) and not _holds_handoff(path):   # el traspaso queda para el gate siguiente
             with contextlib.suppress(OSError):
                 bpflsm.discard_set(path)
+    from arx.modules import sysctlguard
+    with contextlib.suppress(OSError):
+        sysctlguard.sweep()
 
 
 RELAY_CONTRACT = 1              # lo que el relevo y el gate se dicen (secrets_probe y secrets_handover, con sus campos)

@@ -1172,6 +1172,9 @@ def check_kernel_switches(c: dict) -> dict:
     bad = ftguard.problems(st)
     if bad:
         return _check("switches", FAIL, "; ".join(t for t, _ in bad), bad[0][1])
+    bad = ftguard.sysctl_problems(st)
+    if bad:
+        return _check("switches", WARN, "; ".join(t for t, _ in bad), bad[0][1])
     return _check("switches", OK, tr("Arx keeps at 1 what its kernel programs need ({keys})",
                                      keys=", ".join(sorted(st["switches"]))))
 

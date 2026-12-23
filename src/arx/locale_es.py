@@ -11181,6 +11181,41 @@ ES = {
     "⚠ gate: no kernel program is loaded ({why}): the gate goes on with fanotify":
         "⚠ gate: no se carga ningún programa del núcleo ({why}): el gate sigue con fanotify",
     "  kernel switch  ✗ {what}: {todo}": "  interruptor    ✗ {what}: {todo}",
+    "  kernel switch  ⚠ {what}: {todo}": "  interruptor    ⚠ {what}: {todo}",
+    "Arx's sysctl program is not in place ({why}); the gate checks those keys on every round":
+        "el programa de sysctl de Arx no está puesto ({why}); el gate mira esas claves en cada vuelta",
+    "Arx's sysctl program needs cgroup2, and this server does not mount it; the gate checks those keys on every round":
+        "el programa de sysctl de Arx necesita cgroup2 y este servidor no lo monta; el gate mira esas claves en cada "
+        "vuelta",
+    "start the server with systemd.unified_cgroup_hierarchy=1":
+        "arranca el servidor con systemd.unified_cgroup_hierarchy=1",
+    "this kernel did not take the program that decides who changes the sysctl programs; the gate checks its own on every "
+    "round":
+        "este núcleo no admitió el programa que decide quién cambia los de sysctl; el gate mira el suyo en cada vuelta",
+    "Arx's sysctl program was no longer on the root cgroup: Arx put it back":
+        "el programa de sysctl de Arx ya no estaba en el cgroup raíz: Arx lo volvió a poner",
+    "only Arx's gate changes the sysctl programs of the cgroups while self-protection is on":
+        "solo el gate de Arx cambia los programas de sysctl de los cgroups mientras la autoprotección está puesta",
+    "it did not let Arx's program run next to it": "no dejaba que el de Arx corriera junto a él",
+    "with it there, the kernel refused to set {key} to 1": "con él puesto, el núcleo no dejaba poner {key} en 1",
+    "Arx removed a sysctl program that is not its own from the cgroup {cgroup}: {name} (id {id}, tag {tag}, loaded by uid "
+    "{uid})":
+        "Arx quitó del cgroup {cgroup} un programa de sysctl que no es suyo: {name} (id {id}, tag {tag}, lo cargó el uid "
+        "{uid})",
+    "systemd-networkd did not put its sysctl program ({n} time(s)): Arx has not checked yet that its file is the one its "
+    "signed package installed":
+        "systemd-networkd no puso su programa de sysctl ({n} vez/veces): Arx aún no ha comprobado que su fichero sea el "
+        "que instaló su paquete firmado",
+    "systemd-networkd works the same without it; once checked, it can the next time it starts":
+        "systemd-networkd funciona igual sin él; una vez comprobado, puede en cuanto vuelva a arrancar",
+    "put or remove a sysctl program on a cgroup": "poner o quitar un programa de sysctl en un cgroup",
+    "give kernel.sysrq functions it did not have on this server":
+        "dar a kernel.sysrq funciones que no tenía en este servidor",
+    "if it was you: sudo arx protect unlock, change it, and Arx keeps the new value":
+        "si fuiste tú: sudo arx protect unlock, cámbialo, y Arx se queda con el valor nuevo",
+    "change {key}": "cambiar {key}",
+    "Arx's kernel programs need it at 1; if a file of /etc/sysctl.d sets it, take that line out":
+        "los programas de Arx en el núcleo lo necesitan en 1; si lo pone un fichero de /etc/sysctl.d, quita esa línea",
     "no kernel program of Arx is used here": "aquí Arx no usa ningún programa del núcleo",
     "Arx keeps at 1 what its kernel programs need ({keys})":
         "Arx mantiene en 1 lo que usan sus programas del núcleo ({keys})",

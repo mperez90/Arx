@@ -35,6 +35,7 @@ ACTION = "kernel_switch"
 _lock = threading.RLock()
 _failed: dict[str, tuple[float, "SwitchOff"]] = {}
 _log: collections.deque = collections.deque(maxlen=64)
+_unblock: list = [None]
 
 
 class SwitchOff(bpflsm.BpfError):
@@ -60,6 +61,11 @@ def needed(prog_type: int) -> tuple[str, ...]:
     return (JIT_KEY, FTRACE_KEY) if prog_type in FUNCTION_TYPES else (JIT_KEY,)
 
 
+def set_unblock(fn) -> None:
+    """`fn(clave)` → bool: lo que se prueba cuando el núcleo no deja escribir el valor (sysctlguard, en el gate)."""
+    _unblock[0] = fn
+
+
 def switch_on(key: str, phase: str = "load") -> None:
     """Deja puesto ese interruptor, o SwitchOff. Un núcleo que no tiene la clave no la necesita."""
     good = SWITCHES[key]
@@ -72,6 +78,10 @@ def switch_on(key: str, phase: str = "load") -> None:
         if last is not None and time.monotonic() - last[0] < FAILED_S:
             raise SwitchOff(key, now, last[1].why)
         r = procsys.write(key, good[0])
+    # sin el cerrojo: quien lo prueba tiene el suyo, y carga programas con él tomado
+    if not r.ok and r.why == "refused" and _unblock[0] is not None and _unblock[0](key):
+        r = procsys.Wrote(True, good[0])
+    with _lock:
         off = None if r.ok else SwitchOff(key, r.value, r.why or "kept")
         _log.append({"at": time.time(), "key": key, "was": now, "now": r.value, "ok": r.ok,
                      "why": off.why if off is not None else None, "phase": phase})
@@ -93,6 +103,8 @@ class Guard:
     """El del gate: los interruptores puestos desde antes de su primer programa, y en cada vuelta."""
 
     def __init__(self):
+        self.cg = None                        # el gate: el programa que los mantiene (sysctlguard.SysctlGuard)
+        self.early: list[dict] = []           # sus eventos de antes de la primera vuelta
         self.on = False                       # sin programas de Arx en este núcleo, no toca nada
         self.now: dict[str, dict] = {}        # clave → {value, ok, why}
         self._said: dict[str, dict] = {}      # clave → lo último que se contó
@@ -110,7 +122,8 @@ class Guard:
             self.now = {}
             self.on = bool(wanted) and bpflsm.available()[0]
         self._look("round")
-        return self.drain()
+        early, self.early = self.early, []
+        return early + self.drain()
 
     def _look(self, phase: str) -> None:
         if not self.on:
@@ -183,15 +196,58 @@ def problems(st: dict | None) -> list[tuple[str, str]]:
     return out
 
 
+def sysctl_problems(st: dict | None) -> list[tuple[str, str]]:
+    """[(texto, qué hacer)] del programa que mantiene esas claves (sysctlguard), según el estado del gate."""
+    cg = (st or {}).get("sysctl")
+    if not isinstance(cg, dict):
+        return []
+    look = "sudo journalctl -u arx-gate -n 50"
+    if cg.get("state") == "error":
+        return [(tr("Arx's sysctl program is not in place ({why}); the gate checks those keys on every round",
+                    why=cg.get("why") or "?"), look)]
+    if cg.get("state") == "none":
+        return [(tr("Arx's sysctl program needs cgroup2, and this server does not mount it; the gate checks those keys "
+                    "on every round"), tr("start the server with systemd.unified_cgroup_hierarchy=1"))]
+    if cg.get("state") == "on" and cg.get("guarded") is False:
+        return [(tr("this kernel did not take the program that decides who changes the sysctl programs; the gate checks "
+                    "its own on every round"), look)]
+    return []
+
+
 def status_lines(st: dict | None) -> list[str]:
     """Lo mismo, para `arx status` y `arx protect status`."""
-    return [tr("  kernel switch  ✗ {what}: {todo}", what=what, todo=todo) for what, todo in problems(st)]
+    return [tr("  kernel switch  ✗ {what}: {todo}", what=what, todo=todo) for what, todo in problems(st)] + \
+        [tr("  kernel switch  ⚠ {what}: {todo}", what=what, todo=todo) for what, todo in sysctl_problems(st)]
+
+
+def _program_finding(e: dict) -> dict:
+    """El hallazgo de un evento del programa de sysctl: «evicted» (uno ajeno que se quitó) o «lost» (el de Arx no
+    estaba)."""
+    p = e.get("prog") or {}
+    if e.get("what") == "lost":
+        return {"kind": "kernel_switch", "sev": "crit", "item": "sysctl", "target": {"phase": e.get("phase")},
+                "detail": tr("Arx's sysctl program was no longer on the root cgroup: Arx put it back"),
+                "why": tr("only Arx's gate changes the sysctl programs of the cgroups while self-protection is on"),
+                "fp_key": f"kernel_switch|program|lost|{int(float(e.get('at') or 0)) // 3600}"}
+    why = {"exclusive": tr("it did not let Arx's program run next to it"),
+           "blocks": tr("with it there, the kernel refused to set {key} to 1", key=dotted(str(e.get("key") or "?")))
+           }.get(str(e.get("why")), tr("only Arx's gate changes the sysctl programs of the cgroups while self-protection "
+                                       "is on"))
+    return {"kind": "kernel_switch", "sev": "crit", "item": "sysctl",
+            "target": {"prog": p, "cgroup": e.get("cgroup"), "why": e.get("why")},
+            "detail": tr("Arx removed a sysctl program that is not its own from the cgroup {cgroup}: {name} (id {id}, "
+                         "tag {tag}, loaded by uid {uid})", cgroup=e.get("cgroup") or "/", name=p.get("name") or "?",
+                         id=p.get("id"), tag=p.get("tag"), uid=p.get("uid")),
+            "why": why, "fp_key": f"kernel_switch|program|{e.get('cgroup')}|{p.get('tag')}"}
 
 
 def findings(events: list[dict]) -> list[dict]:
     """Los hallazgos de los eventos `kernel_switch` del gate."""
     out = []
     for e in events:
+        if e.get("what") in ("evicted", "lost"):
+            out.append(_program_finding(e))
+            continue
         key = str(e.get("key") or "")
         if key not in SWITCHES:
             continue

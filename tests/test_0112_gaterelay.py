@@ -2435,7 +2435,8 @@ class RevGatepin8(unittest.TestCase):
                 mock.patch.object(bpflsm, "SEC_PROGRAMS", [(h, l, (lambda off, m: b""), b"x")
                                                            for h, l, _b, _n in bpflsm.SEC_PROGRAMS]):
             g.files = {(8, 77, 0)}
-            self.assertTrue(g.upgrade_programs())
+            with mock.patch.object(g, "_new_maps", lambda: None):      # test_0112_sysctlguard
+                self.assertTrue(g.upgrade_programs())
         self.assertEqual(g.schema, bpflsm.SET_SCHEMA)
         self.assertEqual(struct.unpack("<I", k.m[7][struct.pack("<I", 0)])[0], bpflsm.SET_SCHEMA)
         first_replace = next(i for i, o in enumerate(order) if isinstance(o, tuple) and o[0] == "replace")

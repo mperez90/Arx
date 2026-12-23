@@ -75,7 +75,8 @@ class TheRootOfTheTree(_Tree):
     def test_it_has_to_be_cgroup2_and_the_real_root(self):
         with self.assertRaises(cgroupfs.ViewError):
             cgroupfs.Root(self.d)                                   # un directorio temporal no es cgroup2
-        with mock.patch.object(cgroupfs, "fstype", lambda fd: cgroupfs.CGROUP2_SUPER_MAGIC):
+        with mock.patch.object(cgroupfs, "fstype", lambda fd: cgroupfs.CGROUP2_SUPER_MAGIC), \
+                mock.patch.object(cgroupfs, "ROOT_INO", os.stat(self.d).st_ino):
             cgroupfs.Root(self.d).close()
             open(os.path.join(self.d, "cgroup.events"), "w").close()   # la raíz de un espacio de nombres de cgroups
             with self.assertRaises(cgroupfs.ViewError):

@@ -2478,6 +2478,11 @@ def _switches_now(g: Gate) -> dict | None:
     return fg.status() if fg is not None else None
 
 
+def _sysctl_now(g: Gate) -> dict | None:
+    cg = getattr(getattr(getattr(g, "keeper", None), "fg", None), "cg", None)
+    return cg.status() if cg is not None else None
+
+
 def _save_status(g: Gate) -> None:
     """El estado (para `arx gate` y el guardián). Solo cuando cambia: la vida del gate la dice su pid y su arranque,
     no una escritura periódica (medido: 0,09 % de CPU en reposo con fsync cada 30 s). Con el disco en reposo (un
@@ -2490,7 +2495,7 @@ def _save_status(g: Gate) -> None:
            g.bpf is not None, g.bpf_why, len(g.kernel_cgroups()), getattr(g, "brake", None) is not None,
            getattr(g.bpf, "pinned", None), getattr(g, "bpf_pin_why", None), getattr(g, "bpf_beat_why", None),
            getattr(g, "brake_why", None), getattr(g, "brake_denied", 0),
-           g.apart.stamp() if getattr(g, "apart", None) is not None else None, repr(_switches_now(g)),
+           g.apart.stamp() if getattr(g, "apart", None) is not None else None, repr((_switches_now(g), _sysctl_now(g))),
            vitals.silenced_status(0)["total"].bit_length())   # 05-B R7: al doblarse lo apartado, no en cada uno
     if getattr(g, "_saved_sig", None) == sig:
         return
@@ -2515,7 +2520,7 @@ def _save_status(g: Gate) -> None:
             "no_processes": {"kernel": bool(_seccomp_state.get("on")), "why": _seccomp_state.get("why"),
                              "abi": _seccomp_state.get("abi"), "log": bool(_seccomp_state.get("log")),
                              "refused": sorted(_refused_where)[:20]},
-            "switches": _switches_now(g),
+            "switches": _switches_now(g), "sysctl": _sysctl_now(g),
             "silenced": vitals.silenced_status(5)})
         if getattr(g, "apart", None) is not None:
             st["apart"] = g.apart.dump()
@@ -2983,10 +2988,14 @@ def _gate_taken(pid: int) -> int:
 
 
 def _switches(cfg: dict | None):
-    """Los interruptores del núcleo que usan los programas de Arx, puestos antes de cargar ninguno (ftguard)."""
-    from arx.modules import ftguard, selfprotect
+    """Los interruptores del núcleo que usan los programas de Arx, puestos antes de cargar ninguno (ftguard), y antes
+    aún el programa que los mantiene (sysctlguard)."""
+    from arx.modules import bpflsm, ftguard, selfprotect, sysctlguard
     fg = ftguard.Guard()
-    if not fg.start(selfprotect.settings(cfg if cfg is not None else {})["enabled"]):
+    wanted = selfprotect.settings(cfg if cfg is not None else {})["enabled"]
+    fg.cg = sysctlguard.SysctlGuard()
+    fg.early = fg.cg.round(wanted and bpflsm.available()[0])
+    if not fg.start(wanted):
         print(tr("⚠ gate: no kernel program is loaded ({why}): the gate goes on with fanotify", why=fg.why()),
               flush=True)
     return fg
@@ -3995,7 +4004,8 @@ RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
 SystemCallArchitectures=native
-CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_KILL CAP_LEASE CAP_SYS_RESOURCE
+# CAP_NET_ADMIN, to list the BPF programs of a cgroup (BPF_PROG_QUERY; the gate never touches the network)
+CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_KILL CAP_LEASE CAP_SYS_RESOURCE CAP_NET_ADMIN
 # Revisión B3 (L3): sin volcados de memoria (el estado del gate y los secretos que maneja)
 LimitCORE=0
 

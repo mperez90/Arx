@@ -24,6 +24,7 @@ import struct
 import sys
 
 CGROUP2_SUPER_MAGIC = 0x63677270
+ROOT_INO = 1                      # el inodo de la raíz de kernfs (los demás directorios tienen su id de cgroup)
 SYS_OPENAT2 = 437                 # el mismo número en x86_64 y aarch64 (la tabla unificada)
 RESOLVE_NO_XDEV, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, RESOLVE_BENEATH = 0x01, 0x02, 0x04, 0x08
 RESOLVE = RESOLVE_BENEATH | RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
@@ -129,6 +130,8 @@ class Root:
             self.verified = self.checkable()
             if magic is not None and fstype(self.fd) != magic:
                 raise ViewError(errno.EXDEV, "not cgroup2", path)
+            if magic is not None and os.fstat(self.fd).st_ino != ROOT_INO:
+                raise ViewError(errno.EXDEV, "not the root of the cgroup tree", path)
             if magic is not None and self.exists("cgroup.events"):
                 raise ViewError(errno.EXDEV, "not the root of the cgroup tree (a cgroup namespace)", path)
         except BaseException:
