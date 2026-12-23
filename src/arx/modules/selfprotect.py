@@ -804,6 +804,20 @@ def _arx_argv(pid: int) -> list[str] | None:
     return argv if _arx_marks(argv) else None
 
 
+def _said_channel(req: dict) -> str:
+    """El canal que dijo una petición, para un aviso: solo si tiene forma de nombre; si no, «?»."""
+    said = req.get("channel")
+    return said if isinstance(said, str) and re.fullmatch(r"[a-z0-9:._-]{1,40}", said) else "?"
+
+
+def _serves_device(pid, did: str) -> bool:
+    """¿Ese proceso es la orden que atiende a ese equipo de `arx remote`? (el programa de Arx con «remote serve --device
+    <id>», como lo lanza la orden forzada de su llave en authorized_keys)."""
+    argv = (_arx_argv(pid) if isinstance(pid, int) and pid > 0 else None) or []
+    want = ["remote", "serve", "--device", did]
+    return any(argv[i:i + len(want)] == want for i in range(len(argv)))
+
+
 def _looks_like_arx(pid: int, unit: str) -> bool:
     argv = _arx_argv(pid)
     return argv is not None and all(w in argv for w in _ROLE_ARGS.get(unit, ()))
@@ -1941,6 +1955,8 @@ class Keeper:
                 self.files[key] = read_watched(key)
             except Exception:  # noqa: BLE001
                 self.files[key] = None
+        if self._tidy_fails():
+            self._persist_auth()
         self.watch: dict = {}
         self.expect: dict = {}       # fichero de SERVICE_ONLY → {huella: monotonic} que el guardián anunció antes de escribir
         self.sg = None
@@ -2422,6 +2438,7 @@ class Keeper:
                     elif f not in merged:
                         merged[f] = v
                 mine[chan] = merged
+        self._tidy_fails()
         self._persist_auth(now=True)
 
     @staticmethod
@@ -4544,7 +4561,7 @@ class Keeper:
         elif op == "permit" and has_accounts:
             reply = self._permit(req, pid)
         elif op == "permit_check":
-            reply = self._permit_check(str(req.get("what") or ""), req.get("to"))
+            reply = self._permit_check(str(req.get("what") or ""), req.get("to"), pid)
         elif op == "trust" and has_accounts:
             reply = self._trust(req, pid)
         elif op == "secrets_state":
@@ -4765,11 +4782,40 @@ class Keeper:
             g["spent"] = True
         return g
 
+    def _remote_channels(self, name: str, active: bool = True) -> set[str]:
+        """Los canales de `arx remote` de esa cuenta: sus equipos en la lista que el gate da por buena (no la del disco).
+        Con `active`, sin los desactivados."""
+        devs = ((getattr(self, "files", None) or {}).get("remote") or {}).get("devices")
+        return {f"remote:{i}" for i, d in (devs if isinstance(devs, dict) else {}).items()
+                if isinstance(d, dict) and d.get("account") == name and not (active and d.get("disabled"))}
+
+    def _channel(self, req: dict, pid) -> str:
+        """Por qué canal viene un intento. Lo decide el gate por el proceso que pregunta, no por lo que diga: Telegram y la
+        consola, solo del guardián comprobado; un equipo de `arx remote`, si está dado de alta para esa cuenta en la lista
+        que el gate da por buena y lo pide el guardián o la orden que atiende a ese equipo (`arx remote serve --device`,
+        que lanza sshd, no el guardián). La terminal del servidor es la de cualquier otro. Lo que no cuadra va al contador
+        de los no reconocidos, aparte de los demás: llenarlo no cierra ningún otro."""
+        from arx import accounts
+        said = accounts.channel_of(req.get("channel"))
+        if said in (accounts.LOCAL, accounts.UNKNOWN):
+            return said
+        if said in accounts.CHANNELS:
+            return said if is_service_now(pid) else accounts.UNKNOWN
+        if said not in self._remote_channels(str(req.get("account") or "")[:32]):
+            return accounts.UNKNOWN
+        return said if _serves_device(pid, said.split(":", 1)[1]) or is_service_now(pid) else accounts.UNKNOWN
+
+    def _tidy_fails(self) -> bool:
+        """Los fallos anotados en canales que no son de los de su cuenta, al contador de los no reconocidos."""
+        from arx import accounts
+        return accounts.tidy_fails(self.auth, lambda name: self._remote_channels(name, active=False)
+                                   | set(accounts.CHANNELS))
+
     def _authorize(self, req: dict, pid, code_only: bool = False) -> dict:
         from arx import accounts
         name = str(req.get("account") or "")[:32]
         perm = str(req.get("perm") or "")[:16]
-        channel = str(req.get("channel") or accounts.LOCAL)[:40]
+        channel = self._channel(req, pid)
         # 0.1.2 · apagado: con el disco en reposo, un código solo vale si su contador queda escrito al momento (si no,
         # tras un reinicio valdría otra vez)
         resting = config.disk_resting()
@@ -4782,11 +4828,12 @@ class Keeper:
         if why:
             if why not in ("used", "challenge"):
                 self._event("self_auth_refused", peer=pid, comm=_comm(pid) if pid else None, account=name,
-                            channel=channel, why=why, perm=perm)
+                            channel=channel, why=why, perm=perm,
+                            **({"said": _said_channel(req)} if channel == accounts.UNKNOWN else {}))
             if info.get("closed_now"):
                 self._event("self_channel_closed", account=name, channel=channel)
             self._persist_auth()
-            return {"ok": False, "why": why, "wait": info.get("wait") or 0}
+            return {"ok": False, "why": why, "wait": info.get("wait") or 0, "channel": channel}
         with self.state_lock:
             token, until = self._issue(name, perm, str(req.get("action") or ""), channel, info, pid)
         if not self._persist_auth(now=resting) and resting:
@@ -5732,7 +5779,10 @@ class Keeper:
                         n=len(out["totp"]))
         return out
 
-    def _permit_check(self, what: str, to) -> dict:
+    def _permit_check(self, what: str, to, pid=None) -> dict:
+        """El permiso vigente para eso, o ninguno. Contestar no lo gasta ni lo da por usado: eso lo anota el gate, con
+        quién preguntó, cuando pregunta quien lo va a usar (un gestor de paquetes de verdad, el guardián o el propio
+        proceso). «counted»: si con esta pregunta quedó anotado su uso (o ya lo estaba)."""
         from arx.modules import upgrade_permit as up
         p = self.permits.get(what)
         now = time.time()
@@ -5743,7 +5793,20 @@ class Keeper:
             p = None
         out = {"ok": True, "accounts": bool(self.accts.get("accounts")), "permit": dict(p) if p else None}
         if p and not p.get("used_at"):
-            p["used_at"] = now          # quien pregunta primero lo apunta y avisa: un aviso, no cuatro
+            by = {"pid": pid, "comm": _comm(pid) if pid else None}
+            if pid is not None and (pid == os.getpid() or is_service(pid)):
+                by["via"] = "arx"
+            elif (via := up.asking_manager(pid)) is not None:
+                by["via"], by["via_pid"] = via
+            out["permit"]["counted"] = "via" in by
+            if "via" in by:
+                p["used_at"], p["used_by"] = now, by   # un aviso, no uno por cada comprobación del paquete
+                self._event("self_permit_used", account=p.get("by"), what=what, to=p.get("to"), peer=pid,
+                            comm=by["comm"], via=by["via"], via_pid=by.get("via_pid"))
+            elif not p.get("asked"):
+                p["asked"] = True
+                self._event("self_permit_asked", account=p.get("by"), what=what, to=p.get("to"), peer=pid,
+                            comm=by["comm"])
         return out
 
     def _trust(self, req: dict, pid) -> dict:
@@ -7937,6 +8000,7 @@ def _slice_thaw(target, root: str = CGROUP) -> str | None:
 
 def findings(events: list[dict]) -> list[dict]:
     """Los intentos que negó el núcleo y las ventanas abiertas, como hallazgos del guardián."""
+    from arx import accounts
     out = []
     for e in events:
         a = e.get("action")
@@ -8159,6 +8223,18 @@ def findings(events: list[dict]) -> list[dict]:
         elif a == "self_auth_refused":
             if e.get("why") in ("locked", "closed"):
                 continue                              # ya se avisó al empezar la espera
+            if e.get("channel") == accounts.UNKNOWN:
+                out.append({"sev": "high", "kind": "self_tamper",
+                            "detail": tr("{comm} (pid {pid}) asked Arx's gate to check credentials of {a} as if they came "
+                                         "from {said}, and the gate does not see them come from there: it counts them "
+                                         "apart", comm=e.get("comm") or "?", pid=e.get("peer") or "?",
+                                         a=e.get("account") or "?", said=e.get("said") or "?"),
+                            "why": tr("Telegram and the console only speak through Arx's guardian, and arx remote "
+                                      "through the command of an enrolled device: look at that process"),
+                            "target": {"pid": e.get("peer")},
+                            "fp_key": f"self_tamper|auth|{e.get('account')}|{accounts.UNKNOWN}|"
+                                      f"{int(float(e.get('at') or 0)) // 600}"})
+                continue
             out.append({"sev": "med", "kind": "self_tamper",
                         "detail": tr("Arx's gate refused the credentials of {a} through {c} (from {comm})",
                                      a=e.get("account") or "?", c=e.get("channel") or "?", comm=e.get("comm") or "?"),
@@ -8167,8 +8243,12 @@ def findings(events: list[dict]) -> list[dict]:
                                   f"{int(float(e.get('at') or 0)) // 600}"})
         elif a == "self_channel_closed":
             out.append({"sev": "crit", "kind": "self_tamper",
-                        "detail": tr("account {a}: too many failed attempts through {c} in 30 days; that channel is "
-                                     "closed for it", a=e.get("account") or "?", c=e.get("channel") or "?"),
+                        "detail": tr("account {a}: too many failed attempts in 30 days through channels Arx's gate does "
+                                     "not recognise; it checks no more of them. Its other channels go on as before",
+                                     a=e.get("account") or "?")
+                        if e.get("channel") == accounts.UNKNOWN else
+                        tr("account {a}: too many failed attempts through {c} in 30 days; that channel is "
+                           "closed for it", a=e.get("account") or "?", c=e.get("channel") or "?"),
                         "why": tr("someone is guessing its codes. Reopen it on the server:  sudo arx account reopen "
                                   "{a} {c}", a=e.get("account") or "?", c=str(e.get("channel") or "").split(":")[0]),
                         "fp_key": f"self_tamper|closed|{e.get('account')}|{e.get('channel')}"})
@@ -8184,6 +8264,25 @@ def findings(events: list[dict]) -> list[dict]:
                                      what=tr("remove Arx") if e.get("what") == "remove" else
                                      tr("go back to Arx {to}", to=e.get("to") or "?")),
                         "fp_key": f"self_permit|{e.get('what')}|{int(float(e.get('at') or 0))}"})
+        elif a == "self_permit_used":
+            who = tr("Arx itself") if e.get("via") == "arx" else tr("{tool} (pid {pid})", tool=e.get("via") or "?",
+                                                                    pid=e.get("via_pid") or "?")
+            out.append({"sev": "high", "kind": "self_permit",
+                        "detail": tr("the permit of {a} to {what} is being used: {who} asked for it",
+                                     a=e.get("account") or "?", who=who,
+                                     what=tr("remove Arx") if e.get("what") == "remove" else
+                                     tr("go back to Arx {to}", to=e.get("to") or "?")),
+                        "target": {"pid": e.get("peer"), "comm": e.get("comm")},
+                        "fp_key": f"self_permit|used|{e.get('what')}|{int(float(e.get('at') or 0))}"})
+        elif a == "self_permit_asked":
+            out.append({"sev": "info", "kind": "self_permit",
+                        "detail": tr("{comm} (pid {pid}) asked for the permit of {a} to {what}; it is not a package "
+                                     "manager, so the permit does not count as used", comm=e.get("comm") or "?",
+                                     pid=e.get("peer") or "?", a=e.get("account") or "?",
+                                     what=tr("remove Arx") if e.get("what") == "remove" else
+                                     tr("go back to Arx {to}", to=e.get("to") or "?")),
+                        "target": {"pid": e.get("peer"), "comm": e.get("comm")},
+                        "fp_key": f"self_permit|asked|{e.get('what')}|{int(float(e.get('at') or 0))}"})
         elif a == "self_unlock_stale":
             out.append({"sev": "low", "kind": "self_tamper",
                         "detail": tr("the new authorization word was used to unlock Arx's self-protection, which still "

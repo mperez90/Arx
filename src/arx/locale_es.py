@@ -10631,4 +10631,31 @@ ES = {
     "puts the new one in use":
         "un usuario del TPM es lo que instaló su paquete firmado, sin tocar; si actualizaste systemd, «systemctl "
         "daemon-reexec» pone en uso el nuevo",
+    # canales de las cuentas y uso del permiso (0.1.2)
+    "Arx's gate does not see this request come from {channel}, so it did not check the code. If Arx has just started, "
+    "try again in a few seconds; for arx remote, check on the server that the device is enrolled, active and of this "
+    "account:  sudo arx remote status":
+        "El gate de Arx no ve que esta petición venga de {channel}, así que no comprobó el código. Si Arx acaba de "
+        "arrancar, repítelo en unos segundos; con arx remote, mira en el servidor que el equipo esté dado de alta, activo "
+        "y sea de esta cuenta:  sudo arx remote status",
+    "{comm} (pid {pid}) asked Arx's gate to check credentials of {a} as if they came from {said}, and the gate does not "
+    "see them come from there: it counts them apart":
+        "{comm} (pid {pid}) pidió al gate de Arx que comprobara credenciales de {a} como si vinieran de {said}, y el gate "
+        "no ve que vengan de ahí: las cuenta aparte",
+    "Telegram and the console only speak through Arx's guardian, and arx remote through the command of an enrolled "
+    "device: look at that process":
+        "Telegram y la consola solo hablan por el guardián de Arx, y arx remote por la orden de un equipo dado de alta: "
+        "mira ese proceso",
+    "account {a}: too many failed attempts in 30 days through channels Arx's gate does not recognise; it checks no more "
+    "of them. Its other channels go on as before":
+        "cuenta {a}: demasiados intentos fallidos en 30 días por canales que el gate de Arx no reconoce; no comprueba más. "
+        "Sus otros canales siguen como estaban",
+    "Arx itself": "el propio Arx",
+    "{tool} (pid {pid})": "{tool} (pid {pid})",
+    "the permit of {a} to {what} is being used: {who} asked for it":
+        "se está usando el permiso de {a} para {what}: lo pidió {who}",
+    "{comm} (pid {pid}) asked for the permit of {a} to {what}; it is not a package manager, so the permit does not count "
+    "as used":
+        "{comm} (pid {pid}) preguntó por el permiso de {a} para {what}; no es un gestor de paquetes, así que el permiso no "
+        "cuenta como usado",
 }

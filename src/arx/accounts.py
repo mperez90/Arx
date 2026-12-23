@@ -49,6 +49,8 @@ PW_MIN, PW_MAX = 12, 128
 DISPLAY_MAX = 64
 TOTP_FAILS_MAX = 5   # intentos de un código de alta antes de anular la invitación
 LOCAL = "local"      # el canal de la terminal del servidor (root): su propio contador, sin tope duro
+UNKNOWN = "unknown"  # todo canal que el gate no reconoce: un solo contador para todos, con el tope de los remotos
+FAILS_MAX = 64       # canales con contador propio por cuenta; los que pasen de ahí, al de los no reconocidos
 SEED_WORDS = 12
 TRANSFER_TTL_S = 24 * 3600
 EMERGENCY_WAIT_S = 72 * 3600
@@ -1784,8 +1786,12 @@ def _gate_why(name: str, channel: str, r: dict | None) -> str:
         return tr("Arx's gate did not answer: nothing was authorized (is arx-gate running?  systemctl status arx-gate)")
     why = r.get("why")
     if why in ("locked", "closed"):
-        return _blocked_text(name, _channel_kind(channel), ("closed" if why == "closed" else "wait",
-                                                              int(r.get("wait") or 1)))
+        return _blocked_text(name, _channel_kind(r.get("channel") or channel),
+                             ("closed" if why == "closed" else "wait", int(r.get("wait") or 1)))
+    if why == "channel":
+        return tr("Arx's gate does not see this request come from {channel}, so it did not check the code. If Arx has "
+                  "just started, try again in a few seconds; for arx remote, check on the server that the device is "
+                  "enrolled, active and of this account:  sudo arx remote status", channel=_channel_kind(channel))
     if why == "account":
         return tr("unknown or disabled account, or it has no permission for this")
     if why == "used":
@@ -2286,6 +2292,44 @@ CODE_ONLY_REMOTE = ("read", "operate")
 _REMOTE_CHANNEL = re.compile(r"remote:[0-9a-f]{8}")
 
 
+def channel_of(said) -> str:
+    """El canal que nombra una petición, con la forma de uno de los que hay (la terminal, Telegram, la consola o un equipo
+    de `arx remote`); lo demás, UNKNOWN. Quién puede decir cada uno lo decide el gate (selfprotect.Keeper._channel)."""
+    c = str(said or LOCAL)[:40]
+    return c if c in (LOCAL, *CHANNELS) or _REMOTE_CHANNEL.fullmatch(c) else UNKNOWN
+
+
+def _fails_entry(box: dict, channel: str, now: float) -> dict:
+    """El contador de ese canal en los de una cuenta (`box`), nuevo si no lo había. Con FAILS_MAX, sobran primero los que
+    no llevan ningún fallo reciente ni una espera; si aun así no cabe, el de los no reconocidos."""
+    if channel not in box and len(box) >= FAILS_MAX:
+        for c in [c for c, e in box.items() if not isinstance(e, dict)
+                  or not (throttle.recent(e, now) or throttle.blocked(e, now))]:
+            box.pop(c, None)
+        if len(box) >= FAILS_MAX:
+            channel = UNKNOWN
+    e = box.get(channel) if isinstance(box.get(channel), dict) else {}
+    box[channel] = e
+    return e
+
+
+def tidy_fails(state: dict, known, now: float | None = None) -> bool:
+    """Los contadores de canales que no son de los de esa cuenta (`known(cuenta)`: sus canales) pasan al de los no
+    reconocidos: los días, sumados (hasta el tope); la racha y la espera, la mayor. Los de sus canales no se tocan.
+    True si cambió algo."""
+    now = _now() if now is None else now
+    changed = False
+    for name, box in (state.get("fails") or {}).items():
+        if not isinstance(box, dict):
+            continue
+        keep = set(known(name)) | {LOCAL, UNKNOWN}
+        for c in [c for c in box if c not in keep]:
+            e, changed = box.pop(c), True
+            if isinstance(e, dict):
+                throttle.join(box.setdefault(UNKNOWN, {}), e, now)
+    return changed
+
+
 def _code_only_allowed(snap: dict, a: dict, name: str, perm: str, channel: str) -> bool:
     if channel in CHANNELS:
         return ((snap.get("doc") or {}).get("channels") or {}).get(channel) == name and a.get("role") == "subadmin" \
@@ -2302,7 +2346,10 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
     """La comprobación de una credencial contra la foto. `req`: account, perm, channel, action y lo escrito (key +
     code, o key + sig + nonce; con mode «code», solo el código; con perm «self», el código de alta o la semilla).
     Devuelve (None, {factor, pw, action, …}) si vale; si no, («account» | «denied» | «used» | «challenge» | «locked» |
-    «closed», {wait}).
+    «closed» | «channel», {wait}).
+
+    El canal es el que decidió el gate (Keeper._channel). Por uno que no reconoce (UNKNOWN), un código solo no se
+    comprueba («channel») y cuenta como fallo, en el contador que comparten todos ellos.
 
     Lo que haya en disco en ese momento no cuenta, ni para dar ni para quitar. Hasta la 0.1.1 «el disco solo quitaba»:
     una cuenta borrada de accounts.json dejaba de valer en el acto. Eso servía para que un cambio de clave llegara al
@@ -2318,15 +2365,13 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
     now = _now() if now is None else now
     name = str(req.get("account") or "")[:32]
     perm = str(req.get("perm") or "")[:16]
-    channel = str(req.get("channel") or LOCAL)[:40]
+    channel = channel_of(req.get("channel"))
     code_only = req.get("mode") == "code"
     action = _slug(str(req.get("action"))) if req.get("action") else ""
 
     def entry(a) -> tuple[dict, dict]:
         box = state.setdefault("fails", {}).setdefault(name, {})
-        e = box.get(channel) if isinstance(box.get(channel), dict) else {}
-        box[channel] = e
-        return box, e
+        return box, _fails_entry(box, channel, now)
 
     def fail(a) -> tuple[str, dict]:
         """Apunta el fallo (bajo el cerrojo)."""
@@ -2351,6 +2396,9 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
                 block = ("wait", int(prudent - now) + 1)
             if block:
                 return ("closed" if block[0] == "closed" else "locked"), {"wait": block[1]}
+    if code_only and channel == UNKNOWN and a is not None:
+        return "channel", fail(a)[1]
+    with lock:
         if perm != "self":
             if not a or a.get("status") not in ("active", "pending") \
                     or (perm not in ("accounts", "activate") and perm not in perms_of(a)):
