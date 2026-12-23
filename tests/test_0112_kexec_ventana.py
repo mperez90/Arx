@@ -376,6 +376,18 @@ class Told(unittest.TestCase):
         self.assertIn("web.service", f["detail"])
         self.assertEqual(m.findings([self.ev(decision="allowed", unit="kdump.service", typed=False)]), [])   # no se sabe
 
+    def test_kdump_at_boot_is_not_news(self):
+        """Su unidad (oneshot) ya no tiene cgroup cuando se lee: no es una unidad efímera de systemd-run."""
+        def told(loaded="0", **kw):
+            with mock.patch.object(m, "_first_line", lambda path: loaded):
+                return len(m.findings([self.ev(decision="allowed", **kw)]))
+        self.assertEqual(told(kind="kdump", unit="", typed=True), 0)
+        self.assertEqual(told(kind="kdump", unit="run-u7.service", typed=True), 1)
+        self.assertEqual(told(kind="kexec", unit="", typed=False), 0)
+        self.assertEqual(told(kind="kexec", unit="", typed=False, loaded="1"), 1)      # quedó uno para reiniciar
+        self.assertEqual(told(kind="kexec", unit="", typed=True), 1)
+        self.assertEqual(told(kind="module", unit=""), 1)
+
     def test_two_units_are_two_alerts(self):
         fps = {m.findings([self.ev(unit=u)])[0]["fp_key"] for u in ("a.service", "b.service")}
         self.assertEqual(len(fps), 2)

@@ -63,6 +63,7 @@ UNLOCK_MAX_MIN = 60
 # 0.1.2: kdump carga su kernel al arrancar, y rehacer su initramfs la primera vez lleva minutos
 KDUMP_BOOT_S = 900
 KEXEC_SYS = ("/sys/kernel/kexec_crash_loaded", "/sys/kernel/kexec_crash_size")
+KEXEC_LOADED = "/sys/kernel/kexec_loaded"
 HELPER_TASK_PT_REGS = 175
 # la llamada con que se carga: su número y dónde están sus banderas, por arquitectura (kexec_load, con su número de
 # segmentos: 0 es descargar; y kexec_file_load)
@@ -902,6 +903,8 @@ def findings(events: list[dict]) -> list[dict]:
         if e.get("kind") in ("kexec", "kdump") and d == "denied":
             out.append(_kexec_finding(e, who))
             continue
+        if d == "allowed" and e.get("unit") == "" and _was_kdump(e):
+            continue   # el servicio de kdump al arrancar: su cgroup desaparece en cuanto acaba (oneshot)
         what = tr("a crash kernel (kdump)") if e.get("kind") == "kdump" else \
             tr("a kernel for kexec") if e.get("kind") == "kexec" else tr("a kernel module")
         if e.get("kind") == "arx_pin":   # 0.1.2 · lim-kernel (revisión de L1, #11)
@@ -963,6 +966,12 @@ def findings(events: list[dict]) -> list[dict]:
                                      what=what),
                         "fp_key": f"kernel_code_window|{e.get('pid')}|{int(float(e.get('at') or 0))}"})
     return out
+
+
+def _was_kdump(e: dict) -> bool:
+    """¿Era el kernel de volcado? Lo dice la llamada; donde no se pudo leer, que no haya otro cargado para reiniciar."""
+    return e.get("kind") == "kdump" or (e.get("kind") == "kexec" and e.get("typed") is False
+                                        and _first_line(KEXEC_LOADED) == "0")
 
 
 def _kexec_finding(e: dict, who: str) -> dict:
