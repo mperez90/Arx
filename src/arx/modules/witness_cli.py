@@ -128,12 +128,9 @@ def _isolate(ws, args) -> int:
             print(tr("✓ {host}: its firewalls are back and the isolation firewall {fw} is gone (the snapshot stays)",
                      host=host, fw=rec.get("firewall")))
         if args.off:
-            data = isolate.load(base)
-            if (data.get(aid) or {}).get("isolated"):
+            if not isolate.forget(base, aid):
                 print(tr("It is isolated now: undo it first (--undo)."))
                 return 1
-            data.pop(aid, None)
-            isolate.save(base, data)
             print(tr("✓ {host}: no isolation from the provider", host=host))
         if not (args.token_stdin or args.hetzner or args.now or args.undo or args.off):
             e = isolate.load(base).get(aid)

@@ -139,6 +139,48 @@ class Isolation(Base):
         self.assertEqual(done, [self.aid])
         self.assertTrue(any("AISLADO" in t or "ISOLATED" in t for t in self.alerts), self.alerts)
 
+    def test_two_notices_at_once_check_and_mark_under_the_witness_lock(self):
+        self.conf(auto=True)
+        seen = []
+        w = self.w
+
+        class Probe(dict):
+            def get(self, k, d=None):
+                if k == "isolating":
+                    seen.append(w.lock._is_owned())
+                return super().get(k, d)
+        text = '{"kind": "incident", "sev": "crit", "finding_kind": "rootkit_process", "detail": "x"}'
+        with mock.patch.object(isolate, "isolate", lambda *a, **k: {"firewall": 1}):
+            w._maybe_rootkit(Probe({"id": self.aid, "host": "h"}), text)
+        self.assertEqual(seen, [True])
+
+    def test_it_does_not_isolate_over_an_undo_left_halfway(self):
+        self.conf()
+        data = isolate.load(self.d / "w")
+        data[self.aid]["undoing"] = {"firewall": 99, "removed": [11], "put_back": []}
+        isolate.save(self.d / "w", data)
+        api = FakeAPI()
+        with self.assertRaises(isolate.IsolateError):
+            isolate.isolate(self.d / "w", self.aid, "h", "r", api=api)
+        self.assertEqual(api.calls, [])
+
+    def test_a_firewall_created_but_not_written_down_is_found_not_made_again(self):
+        self.conf()
+        data = isolate.load(self.d / "w")
+        data[self.aid]["in_progress"] = {"at": 1, "firewall": None, "name": "arx-isolate-h-1", "previous": [11, 12],
+                                         "reason": "r", "snapshot": None, "removed": [], "applied": False}
+        isolate.save(self.d / "w", data)
+
+        class Found(FakeAPI):
+            def firewall_named(self, name):
+                self.calls.append(("named", name))
+                return 77
+        api = Found()
+        rec = isolate.isolate(self.d / "w", self.aid, "h", "r", api=api)
+        self.assertEqual(rec["firewall"], 77)
+        self.assertNotIn("create", [c[0] for c in api.calls])
+        self.assertIn(("apply", 77), api.calls)
+
     def test_without_configuration_nothing_happens(self):
         self.rootkit_beat()
         self.assertNotIn("isolate", self.texts())

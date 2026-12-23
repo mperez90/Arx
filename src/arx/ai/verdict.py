@@ -302,8 +302,8 @@ def clean(obj) -> dict | None:
         return None
     # revisión 0.1.2, 02-H11 (OWASP LLM05): lo que escribe el modelo va a Telegram, a la terminal y al registro; un
     # salto de línea o un ESC inyectados por el expediente (que pudo escribir un atacante) no pasan tal cual
-    text = {k: redact.printable(str(obj.get(k) or ""))[:600] for k in ("summary", "reason", "next_step")}
-    return {"verdict": v, "confidence": c, "action": a, "evidence_used": [e[:8] for e in ev[:40]], **text}
+    text = {k: redact.cut(obj.get(k) or "", 600, show=True) for k in ("summary", "reason", "next_step")}
+    return {"verdict": v, "confidence": c, "action": a, "evidence_used": [redact.cut(e, 8) for e in ev[:40]], **text}
 
 
 def certainty(v: dict, kind: str, sev: str | None, d: dos.Dossier) -> dict:
