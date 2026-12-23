@@ -946,6 +946,54 @@ class SecondRoundApplying(Applying):
         self.assertTrue(rep["done"][0]["ok"])
 
 
+class AfterACut(SecondRoundApplying):
+    """I3: a step whose result never got written: the real state decides, and the record stays until it is settled."""
+
+    def test_the_intention_of_each_tool_is_on_the_disk_before_it_acts(self):
+        from arx.modules.response import intents
+        pl = self.plan()
+        seen = []
+
+        def apply_and_die(rv):
+            seen.append(len(intents._load_intents()))
+            raise SystemExit
+        with mock.patch.object(actuators.REGISTRY["gpasswd"], "apply", side_effect=apply_and_die):
+            with self.assertRaises(SystemExit):
+                contain.apply(pl, [i for i in pl["items"] if i["id"] == "group:sudo"], "m", {}, now=T0)
+        self.assertEqual(seen, [1])                     # its intention was already there
+
+    def test_undo_settles_by_the_real_state(self):
+        pl = self.plan()
+        stamp = "20270115T080000Z"
+        items = {i["id"]: i for i in pl["items"]}
+        rec = {"uid": 1001, "stamp": stamp, "items": [
+            {"id": "lock", "ok": None, "undo": None, "stamp": stamp,
+             "expect": contain._expected("alice", items["lock"], stamp, "m")},
+            {"id": "group:sudo", "ok": None, "undo": None, "stamp": stamp,
+             "expect": contain._expected("alice", items["group:sudo"], stamp, "m")},
+            {"id": "keys:/home/alice/.ssh/authorized_keys", "ok": None, "undo": None, "stamp": stamp,
+             "expect": contain._expected("alice", items["keys:/home/alice/.ssh/authorized_keys"], stamp, "m")}]}
+        contain._save({"alice": rec})
+        # the group step was done before the cut: its block is in the registry
+        f = contain._finding("alice", items["group:sudo"], stamp, "m")
+        contain._register(f, {"tool": "gpasswd", "user": "alice", "uid": 1001, "group": "sudo"})
+        with mock.patch.object(accounts_lock, "_shadow_state", return_value=(True, "1")), \
+                mock.patch.object(accounts_lock, "unlock_account", side_effect=lambda u: self.calls.append(("unlock", u))
+                                  or "usermod -U"), \
+                mock.patch.object(blocking, "unblock", side_effect=lambda q, **k: self.calls.append(("unblock", q))
+                                  or (True, "ok")), \
+                mock.patch.object(quarantine, "list_quarantine", return_value=[]), \
+                mock.patch("os.path.lexists", return_value=False):
+            out = dict((i, ok) for i, ok, _m in contain.undo_all("alice", "m"))
+        self.assertTrue(out["lock"])
+        self.assertIn(("unlock", "alice"), self.calls)
+        self.assertTrue(out["group:sudo"])
+        from arx.modules.response import policy
+        self.assertIn(("unblock", policy.fingerprint(f)), self.calls)
+        self.assertFalse(out["keys:/home/alice/.ssh/authorized_keys"])        # cannot be told: it stays, said
+        self.assertEqual([x["id"] for x in contain.load()["alice"]["items"]], ["keys:/home/alice/.ssh/authorized_keys"])
+
+
 class OwnProcessesAndRequester(unittest.TestCase):
     """C6: whoever asks is never stopped, nor its parent; it is known by its login identity."""
 

@@ -882,11 +882,31 @@ def _finding(name: str, item: dict, stamp: str, by: str) -> dict:
             "target": {"user": name}}
 
 
-def _register(finding: dict, revert: dict) -> str:
-    """In the block registry (what `arx undo` lists and undoes), by the fingerprint of this item."""
+def _register(finding: dict, revert: dict, intent: str | None = None) -> str:
+    """In the block registry (what `arx undo` lists and undoes), by the fingerprint of this item; it takes the place
+    of its intention, if there was one."""
     from arx.modules.response import blocking, policy
-    blocking.register_block(finding, revert, ttl_min=None)
+    blocking.register_block(finding, revert, ttl_min=None, **({"replaces": intent} if intent else {}))
     return policy.fingerprint(finding)
+
+
+def _intended(finding: dict, revert: dict, do) -> tuple[bool, str | None]:
+    """The intention on the disk BEFORE the step (how to undo it, if Arx dies in the middle; reconcile_intents looks at
+    it after a restart), then the step, then the registry in its place. (done, fingerprint). Without room on the disk
+    for the intention, the step is not done."""
+    from arx.modules.response import intents, policy
+    intent = policy._intend_block(finding, revert)
+    if intent is None:
+        return False, None
+    try:
+        ok = bool(do())
+    except Exception:
+        intents._drop_intent(intent)
+        raise
+    if not ok:
+        intents._drop_intent(intent)
+        return False, None
+    return True, _register(finding, revert, intent)
 
 
 def _run(argv: list[str]) -> tuple[bool, str]:
@@ -915,18 +935,24 @@ def _apply_one(name: str, uid: int, item: dict, stamp: str, by: str, cfg: dict |
             res.update(ok=True, done=tr("it has no session now: nothing to freeze"))
             return res
         already = actuators.REGISTRY["user_freeze"].applied({}, rv)[0] is True
-        ok = already or actuators.REGISTRY["user_freeze"].apply(rv)
         fps = []
-        if ok and not already:      # frozen before (by someone else): thawing it is not ours to do
-            fps.append(_register(f, rv))
+        if already:                 # frozen before (by someone else): thawing it is not ours to do
+            ok = True
+        else:
+            ok, fp = _intended(f, rv, lambda: actuators.REGISTRY["user_freeze"].apply(rv))
+            if fp:
+                fps.append(fp)
         for exe, procs in (item.get("outside") or {}).items():
             pids = [int(p) for p, _b in procs if not _stopped_now(int(p))]   # what was already stopped stays so
             births = {str(p): b for p, b in procs if isinstance(b, int)}
-            stopped = [p for p in pids if _stop(p, births.get(str(p)))]
-            if stopped:
+            if not pids:
+                continue
+            f2 = dict(f, fp_key=f"{f['fp_key']}|{exe}")
+            done2, fp2 = _intended(f2, {"tool": "sigstop", "pids": pids, "exe": exe, "births": births},
+                                   lambda pids=pids: [p for p in pids if _stop(p, births.get(str(p)))])
+            if fp2:
                 ok = True
-                f2 = dict(f, fp_key=f"{f['fp_key']}|{exe}")
-                fps.append(_register(f2, {"tool": "sigstop", "pids": stopped, "exe": exe, "births": births}))
+                fps.append(fp2)
         res.update(ok=ok, undo=fps, done=tr("frozen: nothing it runs moves until it is thawed (arx undo)"))
     elif k == "lock":
         # checked again now: between the plan and this, another administrator may have been contained
@@ -944,8 +970,8 @@ def _apply_one(name: str, uid: int, item: dict, stamp: str, by: str, cfg: dict |
                    tr("could not move {path}", path=item["path"]))
     elif k == "group":
         rv = {"tool": "gpasswd", "user": name, "uid": uid, "group": item["group"]}
-        ok = actuators.REGISTRY["gpasswd"].apply(rv)
-        res.update(ok=ok, undo=[_register(f, rv)] if ok else None, done=tr("out of {group}", group=item["group"]))
+        ok, fp = _intended(f, rv, lambda: actuators.REGISTRY["gpasswd"].apply(rv))
+        res.update(ok=ok, undo=[fp] if fp else None, done=tr("out of {group}", group=item["group"]))
     elif k == "sudoers":
         kept = quarantine.quarantine_file(item["path"], restorable=True, persistence=True)
         ok = bool(kept)
@@ -978,20 +1004,20 @@ def _apply_one(name: str, uid: int, item: dict, stamp: str, by: str, cfg: dict |
         if _frozen_now(item["cgroup"]):     # paused before: unpausing it is not ours to do
             res.update(ok=True, done=tr("it was already paused"))
             return res
-        ok = freezer._freeze_container(item["cgroup"], True)
-        res.update(ok=ok, undo=[_register(f, rv)] if ok else None, done=tr("paused"))
+        ok, fp = _intended(f, rv, lambda: freezer._freeze_container(item["cgroup"], True))
+        res.update(ok=ok, undo=[fp] if fp else None, done=tr("paused"))
     elif k == "unit":
         rv = {"tool": "unit_freeze", "unit": item["unit"]}
         if actuators.REGISTRY["unit_freeze"].applied({}, rv)[0] is True:
             res.update(ok=True, done=tr("it was already frozen"))
             return res
-        ok = actuators.REGISTRY["unit_freeze"].apply(rv)
-        res.update(ok=ok, undo=[_register(f, rv)] if ok else None, done=tr("frozen") if ok else
+        ok, fp = _intended(f, rv, lambda: actuators.REGISTRY["unit_freeze"].apply(rv))
+        res.update(ok=ok, undo=[fp] if fp else None, done=tr("frozen") if ok else
                    tr("could not freeze {unit}", unit=item["unit"]))
     elif k == "timer":
         rv = {"tool": "unit_stop", "unit": item["unit"]}
-        ok = actuators.REGISTRY["unit_stop"].apply(rv)
-        res.update(ok=ok, undo=[_register(f, rv)] if ok else None, done=tr("stopped") if ok else
+        ok, fp = _intended(f, rv, lambda: actuators.REGISTRY["unit_stop"].apply(rv))
+        res.update(ok=ok, undo=[fp] if fp else None, done=tr("stopped") if ok else
                    tr("could not stop {unit}", unit=item["unit"]))
     elif k == "task":
         kept = quarantine.quarantine_file(item["path"], restorable=True, persistence=True)
@@ -1001,8 +1027,8 @@ def _apply_one(name: str, uid: int, item: dict, stamp: str, by: str, cfg: dict |
                    tr("could not move {path}", path=item["path"]))
     elif k == "linger":
         rv = {"tool": "linger", "user": name, "uid": uid}
-        ok = actuators.REGISTRY["linger"].apply(rv)
-        res.update(ok=ok, undo=[_register(f, rv)] if ok else None, done=tr("linger off"))
+        ok, fp = _intended(f, rv, lambda: actuators.REGISTRY["linger"].apply(rv))
+        res.update(ok=ok, undo=[fp] if fp else None, done=tr("linger off"))
     elif k == "kill":
         closed, alive = accounts_lock._close_sessions(uid)
         res.update(ok=not alive, done=tr("{n} process(es) ended, {m} still alive", n=len(closed), m=len(alive)))
@@ -1042,7 +1068,8 @@ def apply(pl: dict, items: list[dict], by: str, cfg: dict | None = None, now: fl
     d[name] = rec
     done = []
     for item in items:
-        entry = {"id": item["id"], "text": item["text"], "ok": None, "undo": None, "done": "…", "stamp": stamp}
+        entry = {"id": item["id"], "text": item["text"], "ok": None, "undo": None, "done": "…", "stamp": stamp,
+                 "expect": _expected(name, item, stamp, by)}
         rec["items"].append(entry)
         _save(d)                         # the intention, before the step
         try:
@@ -1082,6 +1109,71 @@ def _refresh_gate() -> None:
         vitals.swallowed("contain._refresh_gate", _err)
 
 
+def _expected(name: str, item: dict, stamp: str, by: str) -> dict:
+    """What a step leaves behind if it gets done, to find it after a cut: the fingerprints it registers, and for the
+    rest, what to look at (the path, the address)."""
+    from arx.modules.response import policy
+    f = _finding(name, item, stamp, by)
+    fps = [policy.fingerprint(f)]
+    for exe in (item.get("outside") or {}):
+        fps.append(policy.fingerprint(dict(f, fp_key=f"{f['fp_key']}|{exe}")))
+    return {"fps": fps, **({"path": item["path"]} if item.get("path") else {}),
+            **({"ip": item["ip"]} if item.get("ip") else {})}
+
+
+def _settle_cut(name: str, it: dict, by: str) -> tuple[bool | None, str]:
+    """A step whose result never got written (the order died after its intention): what the real state says. (True:
+    undone or nothing had been done; None: it cannot be told, it stays in the record, said)."""
+    from arx.modules.response import accounts_lock, blocking, intents, quarantine
+    try:
+        intents.reconcile_intents()      # an intention of a step that was done becomes its block, or goes
+    except Exception as _err:  # noqa: BLE001
+        from arx.modules import vitals
+        vitals.swallowed("contain._settle_cut", _err)
+    exp = it.get("expect") or {}
+    blocks = {b.get("fp"): b for b in blocking._load_blocks()}
+    hits = [fp for fp in exp.get("fps") or [] if fp in blocks]
+    if hits:
+        msgs = [blocking.unblock(fp, by=by, exact=True) for fp in hits]
+        return all(ok for ok, _m in msgs), "; ".join(m for _ok, m in msgs)
+    kind = it["id"].split(":", 1)[0]
+    if kind == "lock":
+        st = accounts_lock._shadow_state(name)
+        if st is None:
+            return None, tr("its lock could not be checked: look at it (arx undo)")
+        if st[0]:
+            msg = accounts_lock.unlock_account(name) or ""
+            return not blocking.revert_failed(msg), msg
+        return True, tr("it had not been locked")
+    if kind == "origin" and exp.get("ip"):
+        ok, msg = blocking.unblock(exp["ip"], by=by)
+        return True, msg if ok else tr("its address had not been blocked")
+    if kind in ("keys", "sudoers", "task") and exp.get("path"):
+        if os.path.lexists(exp["path"]):
+            return True, tr("{path} is in its place", path=exp["path"])
+        q = _quarantined(exp["path"])
+        if q:
+            msg = quarantine.restore_quarantined(q) or ""
+            return msg.startswith(tr("restored")), msg
+        return None, tr("{path} is not in its place and Arx does not find it in the vault: look at arx undo",
+                        path=exp["path"])
+    if kind in ("sudo_cache", "kill", "window"):
+        return True, tr("nothing to undo")
+    return True, tr("it had not been done")
+
+
+def _quarantined(path: str) -> str | None:
+    """The newest copy of `path` in the vault (its quarantine id), or None."""
+    from arx.modules.response import quarantine
+    try:
+        entries = quarantine.list_quarantine()
+    except Exception:  # noqa: BLE001
+        return None
+    mine = [e for e in entries or [] if e.get("origin") == path and not e.get("hash_only")]
+    mine.sort(key=lambda e: str(e.get("at") or ""))
+    return str(mine[-1].get("id")) if mine and mine[-1].get("id") else None
+
+
 def undo_all(name: str, by: str) -> list[tuple[str, bool, str]]:
     """Put back what is still in force of the containments of `name`. A sudoers file comes back only if sudo still
     parses with it; what could not be undone stays in the record (another --undo tries it again)."""
@@ -1093,6 +1185,12 @@ def undo_all(name: str, by: str) -> list[tuple[str, bool, str]]:
         return out
     left = []
     for it in reversed(rec.get("items") or []):
+        if it.get("ok") is None:     # an intention without its result: the real state decides
+            ok, msg = _settle_cut(name, it, by)
+            out.append((it["id"], bool(ok), msg))
+            if not ok:
+                left.append(it)
+            continue
         undos = [u for u in it.get("undo") or [] if u]
         failed = []
         for u in undos:
