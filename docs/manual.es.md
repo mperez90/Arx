@@ -834,6 +834,84 @@ escribible, un set-uid nuevo, un servicio. Lo hace cuando cambia algo de lo que 
 2 a 4 llega a tus canales; lo de nivel 0-1 y un nivel que baja quedan en el resumen diario. Dentro de una pausa de
 mantenimiento la regla es la misma: el aviso dice quién abrió la pausa y la gravedad no baja.
 
+### 5.1.4 `arx users actions`: lo que hizo cada cuenta
+
+```bash
+sudo arx users actions                 # una línea por cuenta: cuántas acciones, cuántas fuertes y débiles
+sudo arx users actions deploy          # lo que hizo deploy, con la certeza de Arx sobre cada cosa
+sudo arx users actions deploy --days 7
+sudo arx users actions --verify        # el registro está entero: su cadena, sus ficheros y sus anclas
+sudo arx users retention               # cuánto tiempo guarda lo que registra (90 días por defecto)
+sudo arx users retention --days 180    # guardarlo más tiempo (pide tu cuenta)
+sudo arx users expired                 # lo que llegó al plazo: borrarlo, exportarlo o enviarlo por correo
+```
+
+Mientras vigila, Arx registra lo que hace cada cuenta que cambia el servidor:
+
+- paquetes instalados, actualizados, bajados de versión o desinstalados, con la versión de antes y la de después;
+- programas que no instaló ningún paquete y que una sesión ejecuta donde pueden cambiar el servidor (una descarga en
+  `/tmp`, un script que corre como administrador), con su SHA-256;
+- cambios en los ficheros sensibles que vigila Arx: sudoers, cron y at, unidades y temporizadores de systemd,
+  `authorized_keys`, `/etc/passwd`, `ld.so.preload`, PAM, sshd y el resto de la configuración que vigila Arx;
+- tareas programadas, servicios y temporizadores creados, cambiados, activados, desactivados, enmascarados o quitados,
+  y servicios arrancados o parados con systemctl;
+- llaves SSH añadidas o quitadas (por su huella);
+- puertos abiertos;
+- cuentas creadas, borradas o cambiadas, pertenencia a grupos, contraseñas cambiadas, cuentas bloqueadas o
+  desbloqueadas;
+- órdenes ejecutadas con sudo y cambios de cuenta con su;
+- contenedores arrancados, y la orden de `docker`, `podman` o `nerdctl` que los arrancó.
+
+Solo lo que tiene efecto en el sistema: nunca cada orden tecleada. La misma acción repetida por la misma sesión sobre lo
+mismo en diez minutos es una sola línea con un contador.
+
+Cada línea dice **quién**: la identidad que da el núcleo al iniciar sesión, que sigue a `sudo` y a `su` (lo que instala
+`sudo apt install` queda a nombre de quien hizo sudo), la cuenta efectiva, el proceso y cuándo empezó, y la cuenta de Arx
+cuya ventana de cambios estaba abierta en esa sesión; o el servicio, cuando no venía de un inicio de sesión. Dice
+**qué**, el **objeto** exacto (ruta, dispositivo, inodo, SHA-256 antes y después; el paquete y sus versiones),
+**cuándo** (el reloj de pared y el reloj desde el arranque) y **cómo deshacerlo**, con el estado anterior guardado (los
+ficheros pequeños se guardan por su SHA-256 en el directorio de estado de Arx, que solo puede leer root).
+
+Y dice con **qué certeza** lo sabe Arx, y por qué:
+
+| Certeza | En qué se apoya |
+|---|---|
+| fuerte | la identidad que el núcleo anotó en ese instante (su registro de auditoría, o el proceso leído mientras corría) y el objeto exacto (su inodo y su SHA-256, o la ejecución del gestor de paquetes que tenía el cerrojo) |
+| débil | el dueño del fichero, sus fechas, o estar cerca en el tiempo de una orden de esa cuenta |
+
+Una línea débil se enseña con su motivo y nunca se deshace sola. Lo que pasó antes de instalar Arx aparece aparte, como
+**Antes de Arx**, con lo que dicen los propios registros del sistema (los paquetes que apt dice que pidió la cuenta, las
+fechas de su crontab y de sus llaves): siempre débil.
+
+```
+▸ Arx: lo que hizo deploy (4 acción(es) · 4 fuerte(s) · 0 débil(es) · no se cambia nada)
+  2026-12-20 10:01 · ejecutó con sudo: apt install htop · fuerte: el registro de auditoría del núcleo de ese cambio nombra la sesión
+      deploy, sesión 7
+  2026-12-20 10:01 · instaló el paquete htop 3.3.0-1 · fuerte: la identidad de inicio de sesión que el núcleo da al proceso, leída mientras corría; la ejecución del gestor de paquetes de esa sesión era la que corría
+      deploy, sesión 7 (como root)
+```
+
+El registro (`/var/lib/arx/actions.jsonl`) va encadenado como el de incidentes (11.10): cada línea lleva el hash de la
+anterior y un sello con una llave que avanza, así que quitar, reordenar o editar una línea rompe la cadena. Cada día es
+un fichero aparte, y la primera línea de cada fichero nombra el anterior con su tamaño y su SHA-256. Cada cuarto de hora
+con líneas nuevas, la cabeza de la cadena (solo su número de línea y su hash) va al registro de incidentes, que guarda tu
+testigo. `arx users actions --verify` lo comprueba todo. Nada del registro sale del servidor salvo que lo exportes.
+
+**Plazo.** 90 días por defecto (`actions.retention_days`, de 7 a 3650), con un tope de tamaño que protege el disco
+(`actions.max_mb`, 256 MiB). Cada 8 días Arx te recuerda por tus canales que lo más antiguo se borrará, para que puedas
+guardarlo más tiempo con `arx users retention --days N`. Cuando un día llega al plazo, Arx no borra nada por su cuenta:
+te avisa, y `arx users expired` te pregunta qué hacer con él:
+
+- **borrarlo** (`delete`);
+- **exportarlo** a un fichero (`export`: gzip, una línea JSON por acción, nunca encima de un fichero que ya exista), y
+  sale del registro;
+- **enviarlo por correo** (`mail`): Arx te pregunta la dirección y lo envía, comprimido y en partes de 10 MiB como
+  mucho, por el servidor de correo que configuraste para Arx (`arx export add smtp …`, 11.12); una vez enviado, sale
+  del registro.
+
+Cada decisión pide tu cuenta y queda en la cadena y en el registro de incidentes: qué días, sus líneas, su SHA-256, cómo
+y quién.
+
 ### 5.2 `arx recon`: el mapa del servidor
 
 ```bash
@@ -1478,6 +1556,9 @@ Las claves:
 
 | Clave | Valores | Por defecto | Qué hace |
 |---|---|---|---|
+| `actions.enabled` | true / false | true | registrar lo que hace cada cuenta en el servidor (5.1.4) |
+| `actions.max_mb` | 16–65536 | 256 | tope de tamaño del registro de acciones por cuenta, en MiB: pasado, se va el día más antiguo, y queda registrado |
+| `actions.retention_days` | 7–3650 | 90 | días que guarda el registro de acciones por cuenta; Arx lo recuerda cada 8 días y pregunta antes de borrar (5.1.4) |
 | `accounts.require_key` | true / false | false (true en una instalación nueva) | lo crítico pide a todas las cuentas la firma de una llave; una cuenta sin llave no hace nada crítico hasta que da de alta una (7.12) |
 | `ai.anonymize` | true / false | false | los nombres de cuenta, el del servidor y las IP internas van al modelo como marcadores |
 | `ai.critical_reserve` | 0–0.9 | 0.2 | parte de cada tope diario que solo pueden usar los incidentes críticos |
@@ -4245,6 +4326,8 @@ BotFather con `/deletebot` si ya no lo necesitas.
 | `/sys/fs/bpf/arx-sec-*` | la guarda de ese fichero en el núcleo, fijada (se va al reiniciar, al apagar la autoprotección o al quitar Arx) |
 | `/var/lib/arx/baseline.json` | la línea base |
 | `/var/lib/arx/incidents.jsonl` | todos los incidentes, un JSON por línea |
+| `/var/lib/arx/actions.jsonl`, `actions-<fecha>.jsonl` | lo que hizo cada cuenta, un JSON por línea, encadenado; un fichero por día (5.1.4) |
+| `/var/lib/arx/actions-vault/` | los ficheros pequeños como estaban antes de que una cuenta los cambiara, por su SHA-256 (0600) |
 | `/var/lib/arx/findings.json` | los hallazgos conocidos y sus ids |
 | `/var/lib/arx/watch.json` | estado de los vigilantes, tal como lo muestra `arx status` |
 | `/var/lib/arx/mode.json` | el modo elegido desde Telegram, si lo hay |
@@ -4364,7 +4447,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx blocks` | `[keep\|permanent\|share\|lift <ref>] [--preview]` | lo que una intrusión dejó bloqueado sin plazo: mantener, permanente, compartir con la red, levantar (cuenta) |
 | `arx triage` | `[--json]` | ¿este servidor ya está comprometido? (sección 5.1.1) |
 | `arx report` | `[--format text\|md\|json\|pdf] [-o <fichero>] [--no-ai]` | lo que Arx encuentra en este servidor, en llano, y lo que está limpio (sección 5.1.2) |
-| `arx users` | `[--all] [--json]`, `explain <cuenta> [--no-ai] [--json]` | quién puede entrar o actuar, su nivel de peligro y sus señales (sección 5.1.3) |
+| `arx users` | `[--all] [--json]`, `explain <cuenta> [--no-ai] [--json]`, `actions [<cuenta>] [--days N] [--verify] [--json]`, `retention [--days N]`, `expired [delete\|export\|mail] [--to <dirección>] [-o <fichero>]` | quién puede entrar o actuar, su nivel de peligro y sus señales (sección 5.1.3); lo que hizo cada cuenta y su plazo (sección 5.1.4) |
 | `arx ai` | `status`, `level <sev>=<0-3>…`, `shadow on\|off`, `history [-n N]`, `label <id> tp\|fp\|unsure`, `decisions [--forget F]`, `spend`, `learned [add <fp>] [--forget F]`, `pending [list\|run\|show [<id>]\|undo <id>\|choose <id> <n>]`, `key set\|remove\|test <provider> [--model M] [--stdin] [--no-test]` | el operador IA y lo que decide sobre los pendientes (sección 7.9) |
 | `arx account` | `list`, `init <nombre>`, `invite <nombre> --role admin\|subadmin [--perms …]`, `enroll <nombre>`, `remove <nombre>`, `perms <nombre> <permisos>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <nombre>`, `reopen <nombre> [canal]`, `key [list\|add\|remove]`, `channel telegram\|console [<nombre>]` | las cuentas de Arx: superadmin, admins y subadmins (sección 7.12) |
 | `arx config` | `show [--all]`, `keys`, `get <clave>`, `set <clave> <valor>`, `unset <clave>`, `tree-budget <árbol> <n\|auto>`, `--json` | toda la configuración por consola (sección 7.11) |

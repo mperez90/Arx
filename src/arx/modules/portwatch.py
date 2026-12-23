@@ -172,6 +172,32 @@ def set_known(items) -> None:
     _known = set(items or ())
 
 
+ACTIONS_MAX = 256
+_actions: list[dict] = []
+
+
+def _note_action(rec: dict, proto: str) -> None:
+    """0.1.3 (F2): the new listener for the per-account action log, with the login identity of the process that holds
+    it (read pinned by a pidfd while it listens), apart from what the guard takes."""
+    from arx.modules import sessexec
+    pid = rec.get("pid")
+    ident = sessexec.identity(pid) if isinstance(pid, int) else None
+    cg = str(rec.get("cgroup") or "")
+    unit = cg.rsplit("/", 1)[-1] if cg.endswith(".service") else None
+    item = {**{k: rec.get(k) for k in ("at", "item", "host", "port", "uid", "pid", "exe", "container")},
+            "proto": proto, "unit": unit, "loginuid": (ident or {}).get("loginuid"), "ses": (ident or {}).get("ses"),
+            "start": (ident or {}).get("start"), "pinned": bool(ident and ident.get("pinned"))}
+    with _lock:
+        _actions.append(item)
+        del _actions[:-ACTIONS_MAX]
+
+
+def take_actions() -> list[dict]:
+    with _lock:
+        out, _actions[:] = list(_actions), []
+    return out
+
+
 def take() -> list[dict]:
     with _lock:
         out, _pending[:] = list(_pending), []
@@ -206,6 +232,7 @@ def poll(prev: dict | None, wake=None, now: float | None = None) -> dict:
         with _lock:
             _pending.append(rec)
             del _pending[:-PENDING_MAX]
+        _note_action(rec, "udp" if len(key) == 4 else "tcp")
         if wake:
             wake("port")
     return cur

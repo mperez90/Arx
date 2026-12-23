@@ -3368,12 +3368,20 @@ def run_cli(as_json: bool = False, show_all: bool = False) -> int:
         print("  · " + printable(p))
     print()
     quiet = []
+    try:
+        from arx.modules import actionlog
+        index = actionlog.load_state().get("index") or {}
+    except Exception:  # noqa: BLE001 - without the action log, the inventory alone
+        index = {}
     for a in accounts:
         if a["level"] == 0 and not a["signals"] and not show_all:
             quiet.append(a["name"])
             continue
         for line in card(a):
             print("  " + line)
+        rec = recorded_line(a["name"], index)
+        if rec:
+            print("      " + printable(rec))
     if quiet:
         print(tr("\n  {n} account(s) cannot log in or act: {names}", n=len(quiet),
                  names=printable(_short(quiet, 12))))
@@ -3442,8 +3450,43 @@ def timeline(a: dict, ctx: dict) -> list[tuple[float, str]]:
         for i in items[-5:]:
             how = f" ({i['method']})" if i.get("method") else ""
             ev.append((i["t"], tr("login from {origin}{how}", origin=i["origin"], how=how)))
+    for act in recorded_actions(a["name"], ctx)[-8:]:   # 0.1.3 (F2): what it did, from the action log
+        ev.append((float(act["when"]["t"]), _action_text(act)))
     ev.sort(key=lambda x: x[0])
     return ev
+
+
+def recorded_actions(name: str, ctx: dict) -> list[dict]:
+    """0.1.3 (F2): what the account did, as the action log recorded it (read once per explanation)."""
+    cache = ctx.setdefault("_actions", {})
+    if name not in cache:
+        try:
+            from arx.modules import actionlog
+            cache[name] = [x for x in actionlog.read(name) if isinstance((x.get("when") or {}).get("t"), (int, float))]
+        except Exception:  # noqa: BLE001 - without the log, the rest of the explanation
+            cache[name] = []
+    return cache[name]
+
+
+def _action_text(act: dict) -> str:
+    from arx.modules import actionlog
+    sure = tr("strong") if act.get("certainty") == actionlog.STRONG else tr("weak")
+    return tr("{what} ({sure}: {why})", what=actionlog.describe(act), sure=sure, why=actionlog.reasons(act))
+
+
+def recorded_line(name: str, index: dict | None = None) -> str | None:
+    """0.1.3 (F2): one line for the card: how many actions the log has of the account."""
+    if index is None:
+        try:
+            from arx.modules import actionlog
+            index = actionlog.load_state().get("index") or {}
+        except Exception:  # noqa: BLE001
+            return None
+    e = index.get(name) or {}
+    if not e.get("n"):
+        return None
+    return tr("Recorded: {n} action(s) ({s} strong, {w} weak), the last {last} · arx users actions {name}",
+              n=e["n"], s=e.get("strong", 0), w=e.get("weak", 0), last=str(e.get("last") or "?"), name=name)
 
 
 def dossier(a: dict, ctx: dict):
@@ -3474,6 +3517,12 @@ def dossier(a: dict, ctx: dict):
         d.add("logins.last", f"{lg.get('last')} from {lg.get('last_origin')}", W)
     for t, what in timeline(a, ctx)[-12:]:
         d.add("timeline", f"{_iso(t)} {what}", W)
+    acts = recorded_actions(a["name"], ctx)   # 0.1.3 (F2): what it did, with how sure Arx is
+    if acts:
+        strong = sum(1 for x in acts if x.get("certainty") == "strong")
+        d.add("actions.count", f"{len(acts)} ({strong} strong, {len(acts) - strong} weak)", "arx")
+        for i, x in enumerate(acts[-12:], 1):
+            d.add(f"action{i}", f"{_iso(float(x['when']['t']))} {_action_text(x)}", W)
     d.add("activity.processes_now", a["activity"]["processes"], "kernel")
     d.add("activity.programs", a["activity"]["programs"], W)
     d.add("activity.ports", a["activity"]["ports"], "kernel")
@@ -3561,6 +3610,9 @@ def explain_cli(name: str, ai: bool = True, as_json: bool = False) -> int:
     print(tr("▸ Arx: the account {name} in depth (nothing is changed)", name=printable(name)))
     for line in card(a):
         print("  " + line)
+    rec = recorded_line(name)
+    if rec:
+        print("      " + printable(rec))
     if len(a["paths"]) > 1:
         print(tr("\n  What gives it that level:"))
         for p in a["paths"][:10]:

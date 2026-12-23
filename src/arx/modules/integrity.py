@@ -682,7 +682,20 @@ def snapshot(cached: bool = False, writers=None) -> tuple[dict[str, dict], list[
     if cached:
         for p in [p for p in _cache if p not in out]:
             _cache.pop(p, None)  # lo que ya no se vigila no ocupa memoria
+        _last_snap[:] = [time.monotonic(), out]
     return out, overflow
+
+
+_last_snap: list = [None, None]
+
+
+def last_snapshot(max_age_s: float) -> dict | None:
+    """0.1.3 (F2): the cached snapshot of this sweep, if it is at most `max_age_s` old (the action log reads the same
+    view instead of statting every file again)."""
+    at, snap = _last_snap
+    if at is None or time.monotonic() - at > max_age_s:
+        return None
+    return snap
 
 
 # ── M4: qué claves SSH autoriza lo sellado ───────────────────────────────────

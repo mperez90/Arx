@@ -1722,6 +1722,9 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     findings += uid0 or []
     from arx.modules import users   # 0.1.3 (F1, §9-5): cada cuenta nueva y cada cambio de nivel (con las rutas del servidor)
     findings += _quietly(lambda: users.account_findings(base=base), [])
+    from arx.modules import actionlog   # 0.1.3 (F2): what each account did, attributed and chained
+    with sec("sweep.actions"):
+        findings += _quietly(lambda: actionlog.collect(cfg), [])
     try:   # 0.1.2 · lim-kernel: con --enforce y la base madura, kshield niega también a los servicios no aprendidos
         from arx.modules import kcover
         kcover.set_shield_mode(bool(enforce) and bool((base.get("meta") or {}).get("sealed"))

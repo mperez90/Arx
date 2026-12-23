@@ -29,7 +29,7 @@ import threading
 import time
 
 from arx import runcmd
-from arx.modules import born, kexec, piprun, privwatch, procring, procsig, statsig, vitals, weblog
+from arx.modules import born, kexec, piprun, privwatch, procring, procsig, sessexec, statsig, vitals, weblog
 from arx.textio import textlines
 
 NETLINK_CONNECTOR = 11
@@ -238,9 +238,11 @@ def _observe(what: int, pid: int) -> None:
             procring.observe_exec(pid)
             kexec.observe_exec(pid)   # 0.1.2 (H7, H8): `touch -d`, `systemctl stop` en ráfaga (un readlink por exec)
             weblog.observe_exec(pid)  # rev-caza-012d (W1): quién abre un registro web y sale en ms (una recarga)
+            sessexec.observe_exec(pid)   # 0.1.3 (F2): the command line of a session tool (a dict lookup)
         elif what == PROC_EVENT_EXIT:
             procring.observe_exit(pid)
             weblog.observe_exit(pid)
+            sessexec.observe_exit(pid)   # 0.1.3 (F2): when a package run of a session ended
     except Exception as _err:
         vitals.swallowed("execwatch._observe", _err)
         pass
