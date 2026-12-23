@@ -1101,6 +1101,7 @@ FMODE_WRITE_BIT = 0x2
 # que firman (una más mientras una sustituye a otra): con 8 no quedaba margen. Un conjunto de antes (de este arranque,
 # adoptado en un relevo) conserva el tamaño con que se creó: el tope de cada conjunto es el de su mapa (files_cap)
 MAX_WHO, MAX_SEC_FILES, MAX_PINS, MAX_IDS = 8, 16, 32, 32
+HOLD_MAX_S = 120.0   # lo más que se retiene en «files» un fichero que se escribe aparte (SecretGuard.hold_file)
 
 
 def sec_offsets(btf: BTF) -> dict | None:
@@ -2871,7 +2872,13 @@ class SecretGuard:
         self.files = want
 
     def _held(self) -> dict:
-        return self.__dict__.setdefault("held", {})       # {clave: dueño}
+        """{clave: (dueño, desde)}. Una retención de más de HOLD_MAX_S se suelta (su fichero no llegó a su ruta, o lo
+        quitaron antes de que el que pide lo viera): no ocupa un sitio para siempre."""
+        held = self.__dict__.setdefault("held", {})
+        now = time.monotonic()
+        for key in [k for k, v in held.items() if now - v[1] > HOLD_MAX_S]:
+            held.pop(key, None)
+        return held
 
     def set_files(self, files) -> None:
         """Exactamente esos ficheros: {(dispositivo del núcleo, inodo[, generación])} (sin generación, 0), más los que
@@ -2897,14 +2904,14 @@ class SecretGuard:
         with self._guard_lock():
             key = next(iter(self._norm([(kdev, ino, gen)])))
             self._apply(self.files | {key})
-            self._held()[key] = owner
+            self._held()[key] = (owner, time.monotonic())
 
     def release_file(self, kdev: int, ino: int, owner: str = "") -> None:
         """Fuera del conjunto: uno sustituido o uno que no llegó a su sitio. Uno retenido por otro dueño se queda."""
         with self._guard_lock():
             held = self._held()
             mine = {f for f in self.files if (f[0], f[1]) == (int(kdev), int(ino))}
-            if any(held.get(f, owner) != owner for f in mine):
+            if any(held.get(f, (owner,))[0] != owner for f in mine):
                 return
             for f in mine:
                 held.pop(f, None)

@@ -1527,6 +1527,26 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
         self.assertEqual(set(os.pread(watch, 64, 0)), {0})
         self.assertNotIn(old_ino, {i for _d, i, _g in self.g.files})
 
+    def test_the_new_name_goes_to_disk_also_without_a_file_before(self):
+        from arx.modules import vitals
+        vitals.reset()
+        self.addCleanup(vitals.reset)
+        key = self.state / "logchain.key"
+        data = key.read_bytes()
+        synced = []
+        key.unlink()
+        self.sync()
+        with mock.patch.object(logchain, "_dir_sync", lambda d: synced.append(str(d))):
+            logchain._put_back(key, data)
+        self.assertEqual(synced, [str(self.state)])
+        self.sync()                                          # el gate la ve en su sitio
+        key.unlink()
+        self.sync()
+        with mock.patch.object(logchain, "_dir_sync", mock.Mock(side_effect=OSError(5, "EIO"))):
+            logchain._put_back(key, data)                    # no lanza: se cuenta
+        self.assertEqual(key.read_bytes(), data)
+        self.assertIn("logchain._key_file_new", vitals.silenced_status()["where"])
+
     def test_a_retirement_that_keeps_failing_waits_for_the_next_turn(self):
         fd = os.open(self.state / "logchain.key", os.O_RDONLY)
         self.k.signer._retiring.append((fd, None))
@@ -1543,9 +1563,21 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
         self.g.release_file(1, 990900, owner="otro")         # ni otro dueño
         self.sync()                                          # ni el repaso que aún no lo ve en su ruta
         self.assertIn((1, 990900, 0), self.g.files)
-        self.assertEqual(self.g.held, {(1, 990900, 0): gatesign.HOLD_OWNER})
+        self.assertEqual({k: v[0] for k, v in self.g.held.items()}, {(1, 990900, 0): gatesign.HOLD_OWNER})
         self.g.release_file(1, 990900, owner=gatesign.HOLD_OWNER)
         self.assertNotIn((1, 990900, 0), self.g.files)
+
+    def test_a_hold_whose_file_never_appears_does_not_stay_forever(self):
+        for name in ("witness.key", "node.key"):
+            (self.state / name).unlink()
+        self.sync()
+        self.g.hold_file(1, 990950, 0, owner=gatesign.HOLD_OWNER)
+        self.sync()
+        self.assertIn((1, 990950, 0), self.g.files)
+        later = time.monotonic() + bpflsm.HOLD_MAX_S + 1
+        with mock.patch.object(bpflsm.time, "monotonic", lambda: later):
+            self.sync()
+        self.assertNotIn((1, 990950, 0), self.g.files)
 
     def test_the_replaced_key_is_kept_in_memory_even_if_the_old_file_cannot_be_wiped(self):
         from arx.modules import vitals

@@ -440,7 +440,13 @@ def _key_file_new(path: Path, data: bytes) -> tuple[int, int]:
     os.close(fd)
     _key_file_written(path, data, ident)    # K1c: en cuanto está en su ruta, lo que el gate repondría es esto
     if old is not None:
-        _retire(old, d)
+        _retire(old, d)                      # con el nombre nuevo en disco (lo asegura antes de poner a ceros)
+    else:
+        try:                                 # sin fichero de antes que retirar: el nombre nuevo, en disco igual
+            _dir_sync(d)
+        except OSError as err:
+            from arx.modules import vitals
+            vitals.counted("logchain._key_file_new", err)
     return ident
 
 
