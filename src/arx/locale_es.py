@@ -11666,4 +11666,142 @@ ES = {
         "{unit} descongelada",
     "{unit} started again":
         "{unit} arrancado otra vez",
+    "reverted by a person: each step is in arx undo":
+        "revertido por una persona: cada paso está en arx undo",
+    "what was undone was chosen item by item: arx users revert <account> --undo puts it back":
+        "lo deshecho se eligió elemento a elemento: arx users revert <cuenta> --undo lo vuelve a poner",
+    "undo what an account did, item by item: the list first; only what is attributed with certainty is marked, and each step can be undone":
+        "deshacer lo que hizo una cuenta, elemento a elemento: primero la lista; solo se marca lo atribuido con certeza, y cada paso se puede deshacer",
+    "only these items of the list (their id)":
+        "solo estos elementos de la lista (su id)",
+    "only what it did from that day":
+        "solo lo que hizo desde ese día",
+    "put back what was reverted and is still in force":
+        "volver a poner lo revertido que siga en vigor",
+    "only if you name it":
+        "solo si lo nombras",
+    "changed since by {who}: reverting it would undo that too":
+        "lo cambió después {who}: revertirlo desharía eso también",
+    "weak: {why}":
+        "débil: {why}",
+    "a file a package installed":
+        "un fichero que instaló un paquete",
+    "written by Arx itself":
+        "lo escribió el propio Arx",
+    "the package manager would also take: {pkgs}":
+        "el gestor de paquetes también se llevaría: {pkgs}",
+    "other packages need it: {pkgs}":
+        "otros paquetes lo necesitan: {pkgs}",
+    "there is no copy of how it was (a file with a secret is kept only by its hash)":
+        "no hay copia de cómo estaba (un fichero con un secreto se guarda solo por su hash)",
+    "it would leave nobody who administers and can get in":
+        "dejaría sin nadie que administre y pueda entrar",
+    "the version {version} is no longer in the repositories":
+        "la versión {version} ya no está en los repositorios",
+    "the account is not contained: what is undone it can do again (arx users contain {name})":
+        "la cuenta no está contenida: lo que se deshaga lo puede volver a hacer (arx users contain {name})",
+    "revert of {name} ({by}): {what}":
+        "reversión de {name} ({by}): {what}",
+    "it changed since the plan: not done":
+        "cambió desde el plan: no se hace",
+    "▸ Arx: nothing of {name} is reverted: {why}":
+        "▸ Arx: no se revierte nada de {name}: {why}",
+    "▸ Arx: reverting what {name} did would do this (nothing has been changed):":
+        "▸ Arx: revertir lo que hizo {name} haría esto (no se ha cambiado nada):",
+    "\n  [x] is done with  arx users revert {name} --apply  (or choose:  --items id,id). Each step goes to  arx undo.":
+        "\n  [x] se hace con  arx users revert {name} --apply  (o elige:  --items id,id). Cada paso entra en  arx undo.",
+    "\n  Undo a step:  arx undo  ·  undo all of it:  arx users revert {name} --undo":
+        "\n  Deshacer un paso:  arx undo  ·  deshacerlo todo:  arx users revert {name} --undo",
+    "what {name} did, reverted by {by}: {n} of {m} item(s) done":
+        "lo que hizo {name}, revertido por {by}: {n} de {m} elemento(s) hechos",
+    "revert of {name} undone by {by}":
+        "reversión de {name} deshecha por {by}",
+    "arx users revert needs root (it moves, restores and changes what the account left)":
+        "arx users revert necesita root (mueve, restaura y cambia lo que dejó la cuenta)",
+    "{w} is not in the plan (see it with  arx users revert {name})":
+        "{w} no está en el plan (míralo con  arx users revert {name})",
+    "The action log has nothing of {name} to revert.":
+        "El registro de acciones no tiene nada de {name} que revertir.",
+    "Arx has nothing reverted of {name} in force.":
+        "Arx no tiene nada revertido de {name} en vigor.",
+    "⚠ This needs a second Arx account to approve it (revert.double_approval): nothing was changed.":
+        "⚠ Esto necesita que lo apruebe una segunda cuenta de Arx (revert.double_approval): no se ha cambiado nada.",
+    "--since takes a date: YYYY-MM-DD":
+        "--since lleva una fecha: AAAA-MM-DD",
+    "move {path} to the vault":
+        "llevar {path} a la bóveda",
+    "put {path} back as it was before":
+        "poner {path} como estaba antes",
+    "take the key {fp} out of {path}":
+        "quitar la llave {fp} de {path}",
+    "put the key {fp} back in {path}":
+        "volver a poner la llave {fp} en {path}",
+    "disable {unit}":
+        "desactivar {unit}",
+    "enable {unit} again":
+        "volver a activar {unit}",
+    "unmask {unit}":
+        "desenmascarar {unit}",
+    "stop and disable {unit}, its file to the vault":
+        "parar y desactivar {unit}, su fichero a la bóveda",
+    "remove the package {pkg} with the package manager":
+        "quitar el paquete {pkg} con el gestor de paquetes",
+    "install the package {pkg} {ver} again":
+        "volver a instalar el paquete {pkg} {ver}",
+    "put the package {pkg} back to {ver}":
+        "volver el paquete {pkg} a {ver}",
+    "lock the account {name}":
+        "bloquear la cuenta {name}",
+    "take {name} out of the group {group}":
+        "sacar a {name} del grupo {group}",
+    "put {name} back in the group {group}":
+        "volver a meter a {name} en el grupo {group}",
+    "put the account {name} back as it was (uid, group, home, shell)":
+        "poner la cuenta {name} como estaba (uid, grupo, home, shell)",
+    "create the account {name} again, locked":
+        "volver a crear la cuenta {name}, bloqueada",
+    "stop what listens on port {port} (its program to the vault first)":
+        "parar lo que escucha en el puerto {port} (antes, su programa a la bóveda)",
+    "stop the container {id}, keeping its image":
+        "parar el contenedor {id}, conservando su imagen",
+    "{path} is as it was before":
+        "{path} está como estaba antes",
+    "could not put {path} back":
+        "no se pudo volver a poner {path}",
+    "sudo would not work with it: left as it was":
+        "sudo no funcionaría con eso: se deja como estaba",
+    "not done":
+        "no se hizo",
+    "someone without a record":
+        "alguien sin registro",
+    "done with the package manager":
+        "hecho con el gestor de paquetes",
+    "the package manager did not do it":
+        "el gestor de paquetes no lo hizo",
+    "  Revert it now? [y/N] ":
+        "  ¿Lo revierto ahora? [s/N] ",
+    "account '{user}' no longer exists":
+        "la cuenta «{user}» ya no existe",
+    "what listened is stopped, its program in the vault":
+        "lo que escuchaba está parado, su programa en la bóveda",
+    "stopped, its image kept":
+        "parado, con su imagen conservada",
+    "what listened on port {port} is not started again by Arx: start it by hand if it was yours":
+        "Arx no vuelve a arrancar lo que escuchaba en el puerto {port}: arráncalo a mano si era tuyo",
+    "{path} is again as it was after":
+        "{path} vuelve a estar como quedó",
+    "the key {fp} is as it was":
+        "la llave {fp} está como estaba",
+    "{unit}: {verb}":
+        "{unit}: {verb}",
+    "package {pkg} as it was":
+        "paquete {pkg} como estaba",
+    "{user} as it was in {group}":
+        "{user} como estaba en {group}",
+    "account {user} as it was after":
+        "cuenta {user} como quedó",
+    "container {id} started again":
+        "contenedor {id} arrancado otra vez",
+    "account {user} removed again":
+        "cuenta {user} quitada otra vez",
 }

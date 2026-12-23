@@ -20,7 +20,9 @@ from arx.modules import response  # noqa: E402
 TOOLS = {"nft", "nft_ip", "nft_c2", "nft_c2u", "nft_c2s", "nft_c2u_peer", "nft_tarpit", "nft_flood", "nft_ctr_iso",
          "nft_net", "nft_scan", "nft_sshslow", "nft_sshslownet", "ufw", "ufw_ip", "ufw_limit", "nft_exfil", "cpuquota", "sigstop", "confine", "ctr_freeze",
          "pkg_rollback", "usermod",
-         "user_freeze", "gpasswd", "linger", "unit_freeze", "unit_stop"}   # 0.1.3 (F3): containing an account
+         "user_freeze", "gpasswd", "linger", "unit_freeze", "unit_stop",   # 0.1.3 (F3): containing an account
+         "file_restore", "key_line", "unit_state", "pkg_revert", "gpasswd_back", "account_entry", "port_stop",
+         "ctr_state"}   # 0.1.3 (F4): reverting what it did
 
 
 class FakeActuator(response.Actuator):
@@ -113,7 +115,7 @@ class TheProperties(unittest.TestCase):
 
     def test_each_property_names_the_same_tools(self):
         self.assertEqual(self.by("persistent"), {"usermod", "confine", "ufw", "ufw_ip", "ufw_limit", "pkg_rollback",
-                                                 "gpasswd", "linger"})
+                                                 "gpasswd", "linger", "gpasswd_back", "pkg_revert", "account_entry"})
         self.assertEqual(self.by("liftable"), {"nft_ip", "ufw_ip", "nft_scan", "nft_c2", "nft_tarpit", "nft_net",
                                                "nft_sshslow", "nft_sshslownet", "ufw_limit"})
         self.assertEqual(self.by("self_expiring"), set(response._NFT_ELEMENT))

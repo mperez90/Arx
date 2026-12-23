@@ -312,6 +312,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     # 0.1.3 (F3): each item of a containment a person ordered (arx users contain), in arx undo
     "account_contained": (0, N_("contained by a person: each item is in arx undo"), True,
                           N_("someone with an Arx account decided it after seeing the list")),
+    "account_reverted": (0, N_("reverted by a person: each step is in arx undo"), True,
+                         N_("what was undone was chosen item by item: arx users revert <account> --undo puts it back")),
     "actions_log_tamper": (0, N_("log and alert"), True,
                            N_("whoever hides what an account did edits its record: compare with the anchors "
                               "(arx users actions --verify)")),
@@ -399,6 +401,7 @@ EVENT_KINDS: frozenset[str] = frozenset({
     "action", "actions_anchor", "actions_chain_cont", "actions_chain_start", "actions_compacted", "actions_expired",
     "actions_gap", "actions_lost", "actions_removed", "actions_retention", "actions_size_warning", "adopted_while_maturing", "ai_action", "ai_budget_exhausted",
     "account_released",   # 0.1.3 (F3): a containment undone
+    "account_revert_undone",   # 0.1.3 (F4): a revert undone
     "ai_hunt_error", "ai_local_url_refused", "ai_pending_choice", "ai_pending_error", "ai_pending_resolved",
     "ai_pending_undone", "ai_provider_back", "ai_provider_down", "ai_shadow_left", "ai_shadow_returned",
     "ai_verdict", "block_decision", "block_expired", "block_held", "block_lifted", "block_made_indefinite",

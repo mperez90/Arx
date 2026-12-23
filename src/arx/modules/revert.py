@@ -207,7 +207,7 @@ def _undo_text(a: dict) -> str | None:
         "set_account": lambda: tr("put the account {name} back as it was (uid, group, home, shell)",
                                   name=printable(str(u.get("account")))),
         "restore_account": lambda: tr("create the account {name} again, locked", name=printable(str(u.get("account")))),
-        "stop_and_block": lambda: tr("stop what listens on port {port} and block it", port=u.get("port")),
+        "stop_and_block": lambda: tr("stop what listens on port {port} (its program to the vault first)", port=u.get("port")),
         "stop_container": lambda: tr("stop the container {id}, keeping its image", id=str(u.get("id"))[:12]),
     }.get(op, lambda: None)()
 
@@ -481,7 +481,7 @@ def _apply_one(name: str, item: dict, stamp: str, by: str) -> dict:
               "start": u.get("start")}
         ok = actuators.REGISTRY["port_stop"].apply(rv)
         res.update(ok=ok, undo=[_register(name, item, stamp, by, rv)] if ok else [],
-                   done=tr("what listened is stopped and the port blocked") if ok else tr("not done"))
+                   done=tr("what listened is stopped, its program in the vault") if ok else tr("not done"))
     elif op == "stop_container":
         rv = {"tool": "ctr_state", "id": u.get("id")}
         ok = actuators.REGISTRY["ctr_state"].apply(rv)

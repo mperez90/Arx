@@ -833,6 +833,11 @@ def cmd_users(args: argparse.Namespace) -> int:
         return contain.cli(args.account, do_apply=args.apply, items=args.items, yes=args.yes,
                            accept_lockout=args.accept_lockout, undo=args.undo, as_json=getattr(args, "json", False),
                            authorize=lambda perm, action: _account_ok(perm, action))
+    if ua == "revert":   # 0.1.3 (F4): undo what an account did, item by item, after seeing the list
+        from arx.modules import revert
+        return revert.cli(args.account, do_apply=args.apply, items=args.items, yes=args.yes, undo=args.undo,
+                          since=args.since, as_json=getattr(args, "json", False),
+                          authorize=lambda perm, action: _account_ok(perm, action))
     if ua in ("actions", "retention", "expired"):   # 0.1.3 (F2): what each account did, and its retention
         from arx.modules import actionlog
         if ua == "actions" and args.verify:
@@ -1213,6 +1218,16 @@ def build_parser() -> argparse.ArgumentParser:
                       help=tr("also what could lock you out (the last administrator, your own account), if named"))
     p_uc.add_argument("--undo", action="store_true", help=tr("put back what is still in force of its containment"))
     p_uc.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=tr("machine-readable output"))
+    p_ur2 = usub.add_parser("revert", help=tr("undo what an account did, item by item: the list first; only what is "
+                                              "attributed with certainty is marked, and each step can be undone"))
+    p_ur2.add_argument("account", help=tr("the account name"))
+    p_ur2.add_argument("--apply", action="store_true", help=tr("do it (asks for your Arx account); without it, only "
+                                                               "the list"))
+    p_ur2.add_argument("--items", default=None, metavar="ID,ID", help=tr("only these items of the list (their id)"))
+    p_ur2.add_argument("--since", default=None, metavar="YYYY-MM-DD", help=tr("only what it did from that day"))
+    p_ur2.add_argument("--yes", action="store_true", help=tr("do not ask for the confirmation (the Arx account, yes)"))
+    p_ur2.add_argument("--undo", action="store_true", help=tr("put back what was reverted and is still in force"))
+    p_ur2.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=tr("machine-readable output"))
     # 0.1.3 (F2): the per-account action log
     p_ua = usub.add_parser("actions", help=tr("what an account did on this server, with how sure Arx is (strong or "
                                               "weak); without an account, a line per account"))
