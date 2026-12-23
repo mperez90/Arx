@@ -851,14 +851,19 @@ class N6_SystemdPlacesItsOwnChild(unittest.TestCase):
             for name in ("cgroup.kill", "cgroup.freeze", "cgroup.procs", "cgroup.threads"):
                 open(os.path.join(self.root, unit, name), "w").close()
 
-    def test_procs_and_threads_are_not_guarded_by_the_kernel(self):
+    def test_procs_and_threads_only_with_the_program_that_lets_systemd_in(self):
+        """Sin el programa de cgprocs (b), que deja pasar al hijo de PID 1 con el ejecutable de systemd, no se guardan;
+        con él, con su propio papel (ROLE_PROCS)."""
         files = selfprotect._arx_cgfiles(self.root)
         for unit in ("arx.service", "arx-gate.service"):
             for name in ("cgroup.procs", "cgroup.threads"):
                 self.assertNotIn(os.stat(os.path.join(self.root, unit, name)).st_ino, files)
             for name in ("cgroup.kill", "cgroup.freeze"):
                 self.assertIn(os.stat(os.path.join(self.root, unit, name)).st_ino, files)
-        self.assertFalse(hasattr(bpflsm, "ROLE_PROCS"))
+        files = selfprotect._arx_cgfiles(self.root, procs=True)
+        for unit in ("arx.service", "arx-gate.service"):
+            for name in ("cgroup.procs", "cgroup.threads"):
+                self.assertEqual(files[os.stat(os.path.join(self.root, unit, name)).st_ino], bpflsm.ROLE_PROCS)
 
     def test_the_program_still_assembles(self):
         code = bpflsm.cgfile_program({"f_mode": 1, "f_inode": 2, "i_sb": 3, "i_ino": 4, "s_magic": 5}, 3, 4, 5, 6)

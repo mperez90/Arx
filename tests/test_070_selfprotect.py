@@ -333,7 +333,7 @@ class GateSocket(Base):
                                "protect_files": lambda me, f, keep=False: None, "allow_systemd": lambda me, b: None,
                                "attempts": lambda me: []})()
         with mock.patch.object(selfprotect, "arx_procs", lambda root=None: {}), \
-                mock.patch.object(selfprotect, "arx_cgfiles", lambda root=None: []):
+                mock.patch.object(selfprotect, "arx_cgfiles", lambda root=None, **kw: []):
             k.sync({"protect": {"enabled": False}, "auth_word": self.word})
             self.assertEqual(closed, [])
             self.assertIsNotNone(k.sg)

@@ -2348,7 +2348,8 @@ def _cgfiles_key(root: str) -> tuple | None:
 _cgfiles_mode: list = [None]   # en el gate: protect.slice_writer de la configuración que tiene por buena (sync)
 
 
-def arx_cgfiles(root: str = CGROUP, now: float | None = None, writer_mode: str | None = None) -> dict[int, int]:
+def arx_cgfiles(root: str = CGROUP, now: float | None = None, writer_mode: str | None = None,
+                procs: bool = False) -> dict[int, int]:
     """{inodo: rol} de los ficheros de control (kill, freeze, procs, threads) de los cgroups de Arx (también los de
     dentro) y de kill/freeze de su slice, que los contiene a todos. rc12: el gate lo pide cada 2 s con la
     autoprotección puesta; los mismos cgroups (sin nada dentro) no se recorren otra vez antes de CGFILES_EVERY_S."""
@@ -2356,11 +2357,11 @@ def arx_cgfiles(root: str = CGROUP, now: float | None = None, writer_mode: str |
     writer_mode = _cgfiles_mode[0] if writer_mode is None else writer_mode
     key = _cgfiles_key(root)
     if key is not None:
-        key = (key, bool(vitals.slice_writer(mode=writer_mode)))   # kubelet que llega o se va: se vuelve a recorrer
+        key = (key, bool(vitals.slice_writer(mode=writer_mode)), procs)   # kubelet que llega o se va: otra vez
     c = _cgfiles_cache
     if key is not None and key == c["key"] and c["value"] is not None and 0 <= now - c["at"] < CGFILES_EVERY_S:
         return dict(c["value"])
-    value = _arx_cgfiles(root, writer_mode)
+    value = _arx_cgfiles(root, writer_mode, procs)
     c.update(key=key, at=now, value=dict(value))
     return value
 
@@ -2368,9 +2369,10 @@ def arx_cgfiles(root: str = CGROUP, now: float | None = None, writer_mode: str |
 _cgfiles_view: dict = {"units": (), "verified": False, "real": False, "why": None}
 
 
-def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
+def _arx_cgfiles(root: str, writer_mode: str | None = None, procs: bool = False) -> dict[int, int]:
     """cgvista: desde la raíz del árbol, sin cruzar montajes; lo que se vio queda en _cgfiles_view (qué directorios de
-    unidad, y si la vista se pudo comprobar con openat2) para que el gate no quite nada con una vista cambiada."""
+    unidad, y si la vista se pudo comprobar con openat2) para que el gate no quite nada con una vista cambiada. Con
+    `procs` (cgprocs, b: el programa del núcleo los sabe juzgar), también cgroup.procs y cgroup.threads (ROLE_PROCS)."""
     from arx.modules import bpflsm
     out: dict[int, int] = {}
     seen: list[str] = []
@@ -2396,6 +2398,12 @@ def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
                             try:   # los topes, con su propio papel: pid 1 solo cuando puede con Arx (bpflsm)
                                 out[r.stat(_rel(dirpath, name)).st_ino] = \
                                     bpflsm.ROLE_LIMITS if name in bpflsm.CG_ATTR_FILES else role
+                            except OSError:
+                                continue
+                    for name in (bpflsm.CG_PROCS_FILES if procs else ()):
+                        if name in files:
+                            try:
+                                out[r.stat(_rel(dirpath, name)).st_ino] = bpflsm.ROLE_PROCS
                             except OSError:
                                 continue
             for name in ("cgroup.kill", "cgroup.freeze"):
@@ -4315,7 +4323,7 @@ class Keeper:
     def _sync_cgfiles(self, procs: dict[int, int]) -> None:
         """Lo de los cgroups de Arx en el núcleo (cgvista): con una vista que no se puede comprobar no se quita nada, y
         se dice si dura; y sobre qué y desde dónde no se monta."""
-        files = arx_cgfiles(CGROUP)
+        files = arx_cgfiles(CGROUP, procs=bool(getattr(self.sg, "procs_guarded", False)))
         keep = not cgfiles_complete()
         self.sg.protect_files(files, keep=keep)
         self._cgview_event(keep)
@@ -4394,7 +4402,8 @@ class Keeper:
                 told.add(key)
                 # cgprocs (a): un suceso que no llegó (el gate estaba congelado o arrancando): vuelve igual
                 got = cg_moved_back({"role": role, "pid": pid, "by": 0, "comm": "?", "at_ns": 0}, _cg_mover[0],
-                                    getattr(self, "_cgmv_insist", None) or _NoInsist())
+                                    getattr(self, "_cgmv_insist", None) or _NoInsist()) \
+                    if _cg_mover[0] is not None else None
                 with self.lock:
                     self.events.append({**got, "missed": True} if got is not None else
                                        {"at": time.time(), "action": "self_moved_cgroup", "unit": unit, "pid": pid,
@@ -5096,6 +5105,8 @@ class Keeper:
                 self._sync_arx_files()
                 if getattr(self.sg, "tpm_guarded", False):
                     self._sync_tpm(procs)   # revisión de L3 (R6, T1): el TPM, para Arx y sus usuarios legítimos
+                elif getattr(self.sg, "procs_guarded", False):
+                    self._sync_systemd_exes()   # cgprocs (b): sin el TPM, los ejecutables de systemd igual
             with section("keeper.allow_systemd"):
                 self.sg.allow_systemd(self.shutdown_power or self._guard_stale())
         except OSError as e:
@@ -5193,6 +5204,16 @@ class Keeper:
             with self.lock:
                 self.events.append({"at": now, "action": "self_tpm_held", "holders": held[:8]})
 
+    def _sync_systemd_exes(self) -> None:
+        """cgprocs (b), sin la guarda del TPM: los ejecutables de systemd y systemd-executor (comprobados por su paquete,
+        y los de antes de una actualización que PID 1 sigue usando), con la cadencia de los del TPM."""
+        from arx.modules import tpmusers
+        now = time.time()
+        if getattr(self, "_tpm_sig", None) == tpmusers.exe_stats() and \
+                now - getattr(self, "_tpm_exes_at", 0.0) < TPM_EXES_EVERY_S:
+            return
+        self._tpm_recompute(now)
+
     def _tpm_recompute(self, now: float | None = None) -> dict:
         """Los ejecutables del TPM, otra vez: los que pasan, al núcleo; y lo comprobado (_tpm_checked: los inodos de
         ahora y las rutas que esperan veredicto). Espera toda ruta sin veredicto todavía (None: una versión nueva o un
@@ -5210,6 +5231,9 @@ class Keeper:
             kept = self._tpm_keep(exes, report, time.monotonic())
             exes = {**exes, **{k: v["name"] for k, v in kept.items()}}
             self.sg.allow_tpm_exes(exes)
+            if hasattr(self.sg, "allow_systemd_exes"):   # cgprocs (b): de esa misma lista, systemd y su executor
+                from arx.modules import bpflsm
+                self.sg.allow_systemd_exes({k: v for k, v in exes.items() if v in bpflsm.SYSTEMD_EXES})
             self._tpm_allowed_paths = dict(report.get("allowed") or {})
             self._tpm_checked = {"inodes": report.get("inodes") or {}, "waiting": sorted(report.get("unknown") or {})}
             if report.get("unknown") or kept:   # lo que aún no se sabe o lo de antes, otra vez en TPM_RETRY_S

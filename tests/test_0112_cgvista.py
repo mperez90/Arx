@@ -270,7 +270,7 @@ class NothingIsRemovedWithAViewThatCannotBeChecked(_Tree):
         calls = []
         k.sg = mock.Mock(mounts_guarded=[], protect_files=lambda files, keep=False: calls.append(keep))
         for complete in (True, False):
-            with mock.patch.object(selfprotect, "arx_cgfiles", lambda root=None: {1: 1}), \
+            with mock.patch.object(selfprotect, "arx_cgfiles", lambda root=None, **kw: {1: 1}), \
                     mock.patch.object(selfprotect, "cgfiles_complete", lambda c=complete: c):
                 k._sync_cgfiles({})
         self.assertEqual(calls, [False, True])

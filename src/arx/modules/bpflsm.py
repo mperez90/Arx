@@ -794,6 +794,11 @@ FMODE_WRITE = 0x2
 CG_ACTION_FILES = ("cgroup.kill", "cgroup.freeze")
 CG_ATTR_FILES = ("memory.high", "memory.max", "memory.swap.max", "pids.max")
 CG_FILES = CG_ACTION_FILES + CG_ATTR_FILES
+# cgprocs (b): cgroup.procs y cgroup.threads de los cgroups de Arx, con su propio papel (ROLE_PROCS): los escribe PID 1, un
+# hijo directo suyo que sigue con el ejecutable de systemd (systemd o systemd-executor, por su inodo: el que se mete él
+# mismo en el cgroup antes del exec, S-N6) y lo de Arx (el guardián y el gate, que devuelven a uno que alguien sacó)
+CG_PROCS_FILES = ("cgroup.procs", "cgroup.threads")
+SYSTEMD_EXES = ("systemd", "systemd-executor")
 # Verificación 0.1.2 (S-N6): `cgroup.procs` y `cgroup.threads` NO. En systemd 249-257 el hijo de pid 1 se mete él mismo
 # en el cgroup antes del exec (cg_attach_everywhere con pid 0; si falla, 219/CGROUP), y también lo hacen ExecStartPre,
 # ExecStopPost y ExecReload: negarlo a quien no es pid 1 dejaba a Arx sin volver tras un fallo. Estar en el cgroup ya no
@@ -815,6 +820,7 @@ ROLE_CHILD = 4
 # solo cuando puede con Arx (ventana, apagado, guardián colgado), y los de los cgroups de encima, que escribe siempre
 ROLE_LIMITS = 5
 ROLE_SLICE_LIMITS = 6
+ROLE_PROCS = 7    # cgprocs (b): cgroup.procs/threads de un cgroup de Arx (ver CG_PROCS_FILES)
 # el estado: {hasta cuándo dura la ventana, systemd puede, desde cuándo el gate se da por colgado} (CLOCK_MONOTONIC)
 STATE_VALUE = 24
 GATE_STALE_NS = 9 * 10**9     # sin decir que sigue vivo; por debajo del WatchdogSec=10s de su unidad
@@ -1024,9 +1030,32 @@ def _target(off: dict, protect_fd: int) -> list:
     ]
 
 
-def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, files_fd: int) -> bytes:
+def procs_checkable(off: dict) -> bool:
+    return all(off.get(k) is not None for k in ("real_parent", "mm", "exe_file", "s_dev"))
+
+
+def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, files_fd: int,
+                   sdexes_fd: int | None = None) -> bytes:
     """file_open: abrir PARA ESCRIBIR un fichero de control de un cgroup de Arx (su inodo, en `files`, con el rol de
-    su unidad). r8 = inodo (lo que se anota como «destino»), r7 = CG_MARK."""
+    su unidad). r8 = inodo (lo que se anota como «destino»), r7 = CG_MARK. cgprocs (b), con `sdexes_fd`: uno con
+    ROLE_PROCS (cgroup.procs/threads) lo abre además PID 1 y su hijo directo con un ejecutable de systemd."""
+    procs = []
+    if sdexes_fd is not None and procs_checkable(off):
+        procs = [
+            ("jne_imm", 3, ROLE_PROCS, "cgtail"),
+            call(HELPER_CURRENT_TASK_BTF),
+            mov_reg(7, 0),                     # r7 = quien lo abre
+            ldx_w(1, 7, off["tgid"]),
+            ("jeq_imm", 1, 1, "allow"),        # PID 1
+            ldx_dw(6, 7, off["real_parent"]),
+            ("jeq_imm", 6, 0, "cgtail"),
+            ldx_w(2, 6, off["tgid"]),
+            ("jne_imm", 2, 1, "cgtail"),       # su padre es PID 1…
+            *_exe_in(off, 7, sdexes_fd, "cgtail"),
+            ("ja", "allow"),                   # …y sigue con el ejecutable de systemd
+            "cgtail",
+            ldx_dw(8, 10, -40),                # r8 = el inodo, otra vez
+        ]
     return assemble([
         mov_reg(6, 1),
         ldx_dw(1, 6, 0),                       # file
@@ -1045,6 +1074,7 @@ def cgfile_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fil
         ("jeq_imm", 0, 0, "allow"),
         ldx_w(3, 0, 0),
         stx_w(10, 3, -8),                      # el rol de la unidad dueña del fichero
+        *procs,
         mov_imm(7, CG_MARK),
         *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False, target_is_task=False),
     ])
@@ -1821,11 +1851,17 @@ class SelfGuard:
             self.fds.append(self.files_fd)
             self.arxfiles_fd = map_create(8, 4, MAX_SECRETS, b"arx_self_own")   # L3, M1
             self.fds.append(self.arxfiles_fd)
+            # cgprocs (b): los ejecutables de systemd que pueden meterse en un cgroup de Arx (opcional, según el BTF)
+            self.sdexes_fd = None
+            if procs_checkable(self.off):
+                self.sdexes_fd = map_create(16, 4, 8, b"arx_self_sdx")
+                self.fds.append(self.sdexes_fd)
+            self.procs_guarded = self.sdexes_fd is not None
             for prog, hook, name in ((kill_program, "kill", b"arx_self_kill"),
                                      (ptrace_program, "ptrace", b"arx_self_trace"),
                                      (cgfile_program, "open", b"arx_self_cgf")):
                 args = (self.off, self.protect_fd, self.state_fd, self.tries_fd) + \
-                    ((self.files_fd,) if prog is cgfile_program else ())
+                    ((self.files_fd, self.sdexes_fd) if prog is cgfile_program else ())
                 fd, _log = prog_load(prog(*args), self.off[hook], name)
                 self.fds.append(fd)
                 self.fds.append(attach(fd))
@@ -2055,6 +2091,24 @@ class SelfGuard:
             except (OSError, struct.error):
                 continue
         return out
+
+    def allow_systemd_exes(self, exes: dict[tuple, str]) -> None:
+        """cgprocs (b): exactamente esos ejecutables de systemd ((inodo, dispositivo[, generación]) → nombre) pueden
+        meterse en un cgroup de Arx si los lanzó PID 1."""
+        if self.sdexes_fd is None:
+            return
+        have = self.__dict__.setdefault("sd_exes", {})
+        gen = (getattr(self, "off", None) or {}).get("i_generation") is not None
+        want = {(int(k[0]), int(k[1]), int(k[2]) if gen and len(k) > 2 else 0): name
+                for k, name in list(exes.items())[:8]}
+        for k in [k for k in have if k not in want]:
+            map_delete(self.sdexes_fd, struct.pack("<QII", k[0], k[1] & 0xFFFFFFFF, k[2] & 0xFFFFFFFF))
+            have.pop(k, None)
+        for k, name in want.items():
+            if k not in have:
+                map_update(self.sdexes_fd, struct.pack("<QII", k[0], k[1] & 0xFFFFFFFF, k[2] & 0xFFFFFFFF),
+                           struct.pack("<I", 1))
+            have[k] = name
 
     def allow_tpm_exes(self, exes: dict[tuple, str]) -> None:
         """T1: exactamente esos ejecutables ((inodo, dispositivo del núcleo[, generación]) → nombre) pasan si los lanzó
