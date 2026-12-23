@@ -1913,6 +1913,10 @@ def sec_free_program(off: dict, m: dict) -> bytes:
         ldx_w(2, 1, off["pid"]),
         ldx_w(3, 1, off["tgid"]),
         ("jne_reg", 2, 3, "out"),              # un hilo: el proceso sigue
+        # P2 (rev-pinancla): una tarea que no llegó a nacer (copy_process falló en alloc_pid) se libera siendo aún copia
+        # de quien la creaba: su pid, tgid y comienzo, pero su líder es el de aquella. Solo el líder de verdad se apunta
+        ldx_dw(2, 1, off["group_leader"]),
+        ("jne_reg", 2, 1, "out"),
         stx_w(10, 3, -16),
         ldx_dw(2, 1, off["start"]),            # su propio comienzo (es el líder)
         div_imm(2, NSEC_PER_TICK),
@@ -3019,6 +3023,17 @@ class SecretGuard:
                 raise
             self.fds[name], self.ids[name] = fd, mid
         self.set_lead()
+
+    def not_gone(self, key: bytes) -> None:
+        """P2 (rev-pinancla): el registrado que sigue vivo quita su clave de `gone` (la que una tarea copiada de él dejó al
+        liberarse en un núcleo que no la distinga): `lead` vuelve a contar con él."""
+        fd = self.fds.get("gone")
+        if fd is None:
+            return
+        try:
+            map_delete(fd, key)
+        except OSError:
+            pass
 
     def set_lead(self) -> None:
         """pinroot: `lead` con lo que hay en `who` del gate y del relevo (o vacío): lo que mira sec_name_program para

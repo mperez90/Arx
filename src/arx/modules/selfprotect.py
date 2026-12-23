@@ -3039,6 +3039,9 @@ class Keeper:
             self._record_set()             # P1: lo que no se pudo guardar al crearlo, en cada vuelta hasta que quede
         me = self._me()
         want = {(me[0], bpflsm.ROLE_GATE, me[1])}
+        drop = getattr(self.sec, "not_gone", None)
+        if callable(drop):
+            drop(bpflsm.who_key(me[0], bpflsm.ROLE_GATE, me[1]))   # P2: vivo, fuera de `gone`
         guard = self._live_guard()
         if guard is not None:
             want.add(guard)

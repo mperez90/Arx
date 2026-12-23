@@ -26,7 +26,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from arx.modules import bpflsm, selfprotect  # noqa: E402
 from test_0112_setlinks import ByteVM  # noqa: E402
 
-OFF = {"group_leader": 1, "start": 2, "map_id": 9, "i_ino": 64, "i_sb": 40, "s_dev": 16, "d_inode": 48,
+OFF = {"group_leader": 400, "start": 500, "map_id": 9, "i_ino": 64, "i_sb": 40, "s_dev": 16, "d_inode": 48,
        "s_magic": 24, "d_name": 32, "qstr_name": 8, "p_dentry": 8, "d_parent": 56, "pid": 80, "tgid": 84}
 MAPS = {"who": 3, "files": 4, "pins": 5, "ids": 6, "occupied": 7, "tries": 8, "lead": 9, "gone": 10}
 KEYS = {"who": 16, "ids": 4, "occupied": 4, "pins": 16, "tries": 4, "files": 16, "lead": 4, "gone": 16}
@@ -243,7 +243,7 @@ class MountingOverWhatIsPinned(_Kernel, unittest.TestCase):
 class TheDeathOfWhoIsRegistered(_Kernel, unittest.TestCase):
     """task_free: el líder de un proceso registrado se apunta en `gone` al liberarse; un hilo o alguien de fuera, no."""
 
-    def free(self, pid, tgid, role=bpflsm.ROLE_GATE, registered=True):
+    def free(self, pid, tgid, role=bpflsm.ROLE_GATE, registered=True, leader=None):
         tables = self.tables(gate_registered=False)
         if registered:
             tables["who"][bpflsm.who_key(tgid, role, self.TICKS)] = struct.pack("<I", 1)
@@ -252,9 +252,17 @@ class TheDeathOfWhoIsRegistered(_Kernel, unittest.TestCase):
         vm.put(ctx, 8, task)
         vm.put(task + OFF["pid"], 4, pid)
         vm.put(task + OFF["tgid"], 4, tgid)
+        vm.put(task + OFF["group_leader"], 8, task if leader is None else leader)
         vm.put(task + OFF["start"], 8, self.TICKS * bpflsm.NSEC_PER_TICK + 5)
         self.assertEqual(vm.run(bpflsm.sec_free_program(OFF, MAPS), ctx), "allow", "no niega nada")
         return set(vm.tables.get("gone", {}))
+
+    def test_a_task_that_was_never_born_is_not_its_creator(self):
+        """P2 (rev-pinancla): copy_process falla en alloc_pid y la tarea se libera aún copia del gate (su pid, tgid y
+        comienzo) con el líder de él: el gate vivo no se apunta en `gone`."""
+        self.assertEqual(self.free(self.GATE, self.GATE, leader=0x9000), set())
+        self.assertEqual(self.free(self.GATE, self.GATE), {bpflsm.who_key(self.GATE, bpflsm.ROLE_GATE, self.TICKS)},
+                         "control: el líder de verdad, sí")
 
     def test_a_registered_process_that_goes(self):
         for role in (bpflsm.ROLE_GATE, bpflsm.ROLE_GUARD, bpflsm.ROLE_RELAY):
@@ -263,6 +271,28 @@ class TheDeathOfWhoIsRegistered(_Kernel, unittest.TestCase):
     def test_a_thread_or_someone_unregistered(self):
         self.assertEqual(self.free(self.GATE + 1, self.GATE), set(), "un hilo")
         self.assertEqual(self.free(self.OUTSIDER, self.OUTSIDER, registered=False), set())
+
+
+class TheLiveGateIsNotGone(unittest.TestCase):
+    def test_it_takes_its_own_key_out_of_gone(self):
+        g = bpflsm.SecretGuard("/sys/fs/bpf/arx-sec-60", {"gone": 9}, {}, True)
+        done = []
+        with mock.patch.object(bpflsm, "map_delete", lambda fd, k: done.append((fd, k))):
+            g.not_gone(b"k" * 16)
+        self.assertEqual(done, [(9, b"k" * 16)])
+        with mock.patch.object(bpflsm, "map_delete", mock.Mock(side_effect=OSError(2, "ENOENT"))):
+            g.not_gone(b"k" * 16)
+        bpflsm.SecretGuard("/sys/fs/bpf/arx-sec-61", {}, {}, True).not_gone(b"k" * 16)   # un conjunto de antes
+
+    def test_the_gate_does_it_in_each_pass(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lock, k.events, k._me = __import__("threading").Lock(), [], lambda: (300, 9)
+        k.sec, k.sec_state = mock.Mock(path=SET, pinned=True, created=False), "kernel"
+        k._live_guard = lambda: None
+        k.sec.set_who.side_effect = RuntimeError("stop")
+        with self.assertRaises(RuntimeError):
+            k._sync_secrets()
+        k.sec.not_gone.assert_called_once_with(bpflsm.who_key(300, bpflsm.ROLE_GATE, 9))
 
 
 class TheSetCarriesItsPlace(unittest.TestCase):
