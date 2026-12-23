@@ -1197,7 +1197,7 @@ def _file_who(st: dict, path: str, before: dict | None, after: dict | None, grou
     tool = None
     # what systemctl writes through systemd is a link (enable, disable, mask, link, add-wants) or a drop-in (edit,
     # revert): a unit file appearing or going is someone else's write
-    via_systemd = "link" in (after or before or {}) or "/" + unit.rsplit(".", 1)[0] in path and ".d/" in path
+    via_systemd = bool((after or before or {}).get("link")) or ("/" + unit.rsplit(".", 1)[0] in path and ".d/" in path)
     if group in UNIT_GROUPS and via_systemd:
         tool = _tool_for(st, since, now, lambda x: x.get("tool") == "systemctl"
                          and any(u == unit or u + ".service" == unit or path.endswith("/" + u)
@@ -1266,7 +1266,7 @@ def _file_actions(path: str, group: str, before: dict | None, after: dict | None
         unit = _unit_of_path(path)
         obj["unit"] = unit
         parent = os.path.basename(os.path.dirname(path))
-        if "link" in (after or before or {}):
+        if (after or before or {}).get("link"):
             if after is not None and after.get("link") == "/dev/null":
                 return [("service_mask", obj, {"op": "unmask", "unit": unit})]
             if parent.endswith((".wants", ".requires", ".upholds")):

@@ -342,6 +342,17 @@ class SessionExecs(Isolated):
         sessexec.observe_exit(4242)
         self.assertIsNotNone(sessexec.runs()[0]["exit"])
 
+    def test_the_command_line_only_once_the_exec_is_that_file(self):
+        with mock.patch("os.readlink", return_value="/usr/bin/bash"), mock.patch.object(sessexec, "_start",
+                                                                                      return_value=5), \
+                mock.patch.object(sessexec, "_read", return_value=b"systemctl\0start\0x\0"):
+            self.assertIsNone(sessexec._argv(7, 5, "/usr/bin/systemctl"))      # still the shell before the exec
+        with mock.patch("os.readlink", return_value="/usr/bin/systemctl"), mock.patch.object(sessexec, "_start",
+                                                                                           return_value=5), \
+                mock.patch.object(sessexec, "_read", return_value=b"systemctl\0start\0x\0"):
+            self.assertEqual(sessexec._argv(7, 5, "/usr/bin/systemctl"), ["systemctl", "start", "x"])
+            self.assertIsNone(sessexec._argv(7, 6, "/usr/bin/systemctl"))      # another process with that pid
+
     def test_without_its_command_line_it_still_comes_after_a_while(self):
         self._note("/usr/bin/systemctl", argv=None)
         got = sessexec.take(now_m=time.monotonic() + sessexec.ARGV_WAIT_S + 1)
@@ -490,6 +501,33 @@ class AuditRecords(Isolated):
         got = sensors.take_action_records()
         self.assertEqual(len(got), 5)
         self.assertEqual(sensors.take_action_records(), [])
+
+    def test_an_exec_record_reaches_the_queue_from_the_audit_log(self):
+        from arx.modules import sensors
+        log = os.path.join(self.d, "audit.log")
+        Path(log).write_text("")
+        sensors._action_pending.clear()
+        ev = (f"type=SYSCALL msg=audit({T0:.3f}:500): arch=c00000b7 syscall=221 success=yes exit=0 ppid=1 pid=2 "
+              f"auid=1000 uid=0 euid=0 ses=3 comm=\"x\" exe=\"/tmp/x\" key=\"arx_exec\"\n"
+              f"type=EXECVE msg=audit({T0:.3f}:500): argc=1 a0=\"/tmp/x\"\n"
+              f"type=PATH msg=audit({T0:.3f}:500): item=0 name=\"/tmp/x\" inode=9 dev=fd:01 nametype=NORMAL\n")
+        with mock.patch.object(sensors, "_audit_log_path", return_value=log):
+            sensors._audit_poll(now=T0 + 100)
+            with open(log, "a", encoding="utf-8", newline="\n") as f:
+                f.write(ev)
+            sensors._audit_poll(now=T0 + 100)
+        got = sensors.take_action_records()
+        self.assertEqual([(r["type"], r["path"]) for r in got], [("EXEC", "/tmp/x")])
+        self.assertEqual(sensors._audit_pending.get("arx_exec"), None)    # never a finding
+
+    def test_the_lock_record_keeps_the_effective_uid(self):
+        from arx.modules import sensors
+        st = {}
+        with mock.patch.object(sensors, "poll_writers"), mock.patch.object(sensors, "take_action_records", return_value=[
+                {"type": "PKGLOCK", "t": T0, "auid": "1000", "ses": "3", "uid": "0", "euid": "0", "pid": "5",
+                 "exe": "/usr/bin/dpkg"}]):
+            actionlog._from_audit(st, T0 + 1, [])
+        self.assertEqual((st["pkglock"][0]["who"]["loginuid"], st["pkglock"][0]["who"]["euid"]), (1000, 0))
 
     def test_the_dpkg_lock_record(self):
         from arx.modules import sensors
@@ -754,9 +792,9 @@ class FromFiles(Isolated):
     def test_a_unit_file_that_goes_is_not_the_last_systemctl_of_a_session(self):
         u = "/etc/systemd/system/web.service"
         self.run_files(self.state(u, "systemd", b"[Service]\nExecStart=/opt/web\n", uid=0))
-        self.st["tools"] = [{"t": T0 + 20, "tool": "systemctl", "verb": "enable", "units": ["web"],
+        self.st["tools"] = [{"t": T0 + 40, "tool": "systemctl", "verb": "enable", "units": ["web"],
                              "who": actionlog.who_session(1000, 3), "sure": "strong", "why": ["kernel_session"]}]
-        out = self.run_files({})
+        out = self.run_files({}, now=T0 + 60)
         self.assertEqual(out[0]["what"], "service_remove")
         self.assertNotEqual(out[0]["who"].get("loginuid"), 1000)
         self.assertEqual(out[0]["certainty"], "weak")
