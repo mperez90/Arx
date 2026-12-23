@@ -11,7 +11,6 @@ import io  # noqa: E402
 import subprocess  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
-import threading  # noqa: E402
 import unittest  # noqa: E402
 from contextlib import redirect_stdout  # noqa: E402
 from types import SimpleNamespace  # noqa: E402
