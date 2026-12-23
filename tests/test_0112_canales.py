@@ -18,6 +18,7 @@ from arx import accounts, config, throttle  # noqa: E402
 from arx.modules import remote, selfprotect  # noqa: E402
 
 DEV, OTHER = "0a1b2c3d", "11223344"
+RELAY = 3333
 
 
 def _bad(good: str) -> str:
@@ -209,6 +210,19 @@ class TheCountsOfBefore(_Gate):
         state = {"fails": {"mperez": {"local": {"streak": 1, "until": 0, "days": {day: 1}}}, "ana": None}}
         self.assertFalse(accounts.tidy_fails(state, lambda n: {"telegram"}, self.now))
         self.assertEqual(state["fails"]["mperez"]["local"]["days"], {day: 1})
+
+    def test_the_relay_brings_them_however_many_there_are(self):
+        """El traspaso del conjunto lleva los contadores de las cuentas: cabe entero si quien lo manda es el relevo."""
+        from arx.modules import bpflsm
+        self.start()
+        self.pid = RELAY
+        req = {"op": "names", "auth": {"fails": {"mperez": {f"remote:{i:08x}": {"streak": 1} for i in range(1000)}}}}
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: ["/sys/fs/bpf/arx-sec-7", "/sys/fs/bpf/arx-sec-8"]), \
+                mock.patch.object(selfprotect, "relay_sender", lambda pid, path: (pid, path) == (RELAY,
+                                                                                               "/sys/fs/bpf/arx-sec-8")):
+            self.assertEqual((self.ask(req) or {}).get("names"), ["ana", "luis", "mperez"])
+            self.pid = CLI
+            self.assertNotIn("names", self.ask(req) or {})
 
     def test_what_the_relay_brings_is_tidied_too(self):
         self.enrol(DEV, "mperez")

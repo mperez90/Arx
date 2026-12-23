@@ -4447,7 +4447,7 @@ class Keeper:
             nl = data.find(b"\n", start)
             if nl >= 0:
                 break
-            if len(data) >= limit == REQUEST_SMALL and is_service(pid):
+            if len(data) >= limit == REQUEST_SMALL and (is_service(pid) or self._from_relay(pid)):
                 limit = REQUEST_MAX
         head, rest = (bytes(data[:nl]), bytes(data[nl + 1:])) if nl >= 0 else (bytes(data[:limit]), b"")
         try:
@@ -4476,6 +4476,13 @@ class Keeper:
         finally:
             if slot:
                 self.bodies.release()
+
+    @staticmethod
+    def _from_relay(pid) -> bool:
+        """¿Quien habla es el relevo de una actualización, registrado en alguno de los conjuntos que hay? Con el conjunto
+        trae los contadores de las cuentas (_merge_auth), que con muchas cuentas o canales pasan de REQUEST_SMALL."""
+        from arx.modules import bpflsm
+        return any(relay_sender(pid, p) for p in bpflsm.secret_sets())
 
     def _body_why(self, req: dict, pid) -> str | None:
         """W1: ¿se lee el cuerpo de esta petición? None: sí; «skip»: no hace falta (sin pase ni guardián, lo que traiga
