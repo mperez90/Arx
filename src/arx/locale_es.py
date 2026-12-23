@@ -5467,6 +5467,10 @@ ES = {
         'trazar a Arx',
     'send signal {s} to Arx':
         'mandar la señal {s} a Arx',
+    "mount something over Arx's cgroup tree":
+        "montar algo encima del árbol de cgroups de Arx",
+    "Arx reads its cgroup tree from its root; nothing legitimate is mounted over it":
+        "Arx lee su árbol de cgroups desde la raíz; nada legítimo se monta encima",
     'freeze, kill or limit Arx through its cgroup':
         'congelar, matar o limitar a Arx por su cgroup',
     'the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} ({n} time(s))':

@@ -126,6 +126,13 @@ class WithoutOpenat2(_Tree):
                 read()
         self.assertEqual(r.read("system.slice/arx-gate.service/cgroup.procs"), b"10\n")   # lo de al lado, sí
 
+    def test_a_mount_higher_up_the_way(self):
+        r = self.root([self.sl])
+        with self.assertRaises(cgroupfs.ViewError):
+            r.read("system.slice/arx.service/cgroup.procs")
+        with self.assertRaises(cgroupfs.ViewError):
+            r.stat("system.slice/arx.service")
+
     def test_a_space_in_the_mount_point(self):
         os.makedirs(os.path.join(self.sl, "a b"))
         r = self.root([os.path.join(self.sl, "a b")])
@@ -138,6 +145,11 @@ class WithoutOpenat2(_Tree):
         r._below = (0.0, None)
         self.assertFalse(r.checkable())
         self.assertEqual(r.read("system.slice/arx.service/cgroup.procs"), b"10\n")   # se lee, pero sin comprobar
+        with mock.patch.object(selfprotect, "CGROUP_ROOT", self.d), mock.patch.object(selfprotect, "CGROUP", self.sl), \
+                mock.patch.object(selfprotect, "_cg_root", lambda: r):
+            selfprotect._arx_cgfiles(self.sl)
+        self.addCleanup(selfprotect._cgfiles_view.update, {"units": (), "verified": False, "real": False})
+        self.assertFalse(selfprotect._cgfiles_view["verified"])
 
     def test_the_view_says_it(self):
         r = self.root([os.path.join(self.sl, "arx.service")])
@@ -306,6 +318,17 @@ class TheMountProgram(unittest.TestCase):
         self.assertEqual(self.kernel(ROOT)[0], "deny")
         self.assertEqual(self.kernel(ROOT, ino=ROOT_DIR)[0], "deny")
         self.assertIn(struct.pack("<I", ROOT), self.kernel(ROOT)[1].get("tries", {}))
+
+    def test_it_is_said_as_a_mount(self):
+        """Lo que se anota es un montaje (MOUNT_MARK), no un fichero de control (CG_MARK)."""
+        code = bpflsm.mount_program(OFF, 3, 4, 5, 6, 7, 8, 1)
+        marks = {imm for op, regs, _o, imm in (struct.unpack_from("<BBhi", code, k) for k in range(0, len(code), 8))
+                 if op == 0xB7 and regs & 0xF == 7}
+        self.assertEqual(marks, {bpflsm.MOUNT_MARK})
+        f = selfprotect.findings([{"at": 0, "action": "self_denied", "sender": ROOT, "comm": "mount", "uid": 0,
+                                   "sig": bpflsm.MOUNT_MARK, "n": 1, "target": UNIT_DIR}])
+        self.assertIn("montar algo encima del árbol de cgroups de Arx", f[0]["detail"])
+        self.assertEqual(f[0]["sev"], "crit")
 
     def test_both_hooks_by_the_position_of_the_target(self):
         for arg in (0, 1):

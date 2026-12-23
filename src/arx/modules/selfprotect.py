@@ -7995,11 +7995,13 @@ def findings(events: list[dict]) -> list[dict]:
                 else tr("read the key that unlocks what Arx seals in the TPM") if e.get("sig") == 251 \
                 else tr("remove or unmount what keeps those secrets guarded in the kernel") if e.get("sig") == 250 \
                 else tr("write into the kernel maps that guard those secrets") if e.get("sig") == 249 \
+                else tr("mount something over Arx's cgroup tree") if e.get("sig") == 248 \
                 else tr("send signal {s} to Arx", s=e.get("sig"))
             why = tr("only Arx's gate reads the secrets of the accounts' codes") if e.get("sig") == 253 else \
                 tr("only Arx's gate and guardian touch what guards those secrets") if e.get("sig") in (249, 250) \
                 else tr("only Arx and the known TPM users of this server use it") if e.get("sig") in (251, 252) \
-                else tr("nobody legitimate kills or traces the guard without the word")
+                else tr("Arx reads its cgroup tree from its root; nothing legitimate is mounted over it") \
+                if e.get("sig") == 248 else tr("nobody legitimate kills or traces the guard without the word")
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} "
                                      "({n} time(s))", comm=e.get("comm") or "?", pid=e.get("sender"),

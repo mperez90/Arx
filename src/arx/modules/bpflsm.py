@@ -1223,6 +1223,7 @@ def setattr_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, fi
 # unidad (ProtectControlGroups=, ReadOnlyPaths=…) en un espacio de montajes nuevo, y lo de un contenedor va en el suyo:
 # eso no se toca.
 MOUNT_HOOKS = {"mount": ("bpf_lsm_sb_mount", "path"), "move_mount": ("bpf_lsm_move_mount", "to_path")}
+MOUNT_MARK = 248           # 248 = montar sobre el árbol de cgroups de Arx (249 es MAPW_MARK)
 MAX_MNTNS = 16
 MOUNT_KEYS = ("p_dentry", "d_inode", "nsproxy", "mnt_ns", "mntns_inum")
 
@@ -1230,7 +1231,7 @@ MOUNT_KEYS = ("p_dentry", "d_inode", "nsproxy", "mnt_ns", "mntns_inum")
 def mount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, files_fd: int, mnts_fd: int,
                   mntns_fd: int, arg: int) -> bytes:
     """sb_mount(dev, path, …) o move_mount(from, to): el destino (`arg`: la posición del struct path) es un inodo de
-    `files` o de `mnts`, y quien monta está en un espacio de montajes de `mntns`. r8 = el inodo, r7 = CG_MARK."""
+    `files` o de `mnts`, y quien monta está en un espacio de montajes de `mntns`. r8 = el inodo, r7 = MOUNT_MARK."""
     return assemble([
         mov_reg(6, 1),
         call(HELPER_CURRENT_TASK_BTF),
@@ -1267,7 +1268,7 @@ def mount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, file
         "found",
         ldx_w(3, 0, 0),
         stx_w(10, 3, -8),                      # el rol
-        mov_imm(7, CG_MARK),
+        mov_imm(7, MOUNT_MARK),
         *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False, target_is_task=False),
     ])
 
