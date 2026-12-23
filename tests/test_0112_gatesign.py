@@ -463,6 +463,19 @@ class TheSetListsTheKeys(_Signed):
         other = selfprotect.findings([{**e, "target": 1}])
         self.assertNotIn("node.key", other[0]["detail"])
 
+    def test_while_it_waits_for_its_set_the_gate_makes_no_new_key(self):
+        self.k.sec, self.k.sec_state = None, "waiting"
+        self.k.signer.cache.clear()
+        with self.assertRaises(gatesign.Waiting):
+            self.k.signer.seed(gatesign.WITNESS)
+        self.assertFalse((Path(os.environ["ARX_STATE_DIR"]) / "witness.key").exists())
+        self.pid = GUARD
+        self.assertEqual(self.ask({"op": "lc_genesis"})["why"], "waiting")
+        self.assertEqual(self.ask({"op": "lc_sign_start", "ep": 1})["why"], "waiting")
+        self.assertFalse((Path(os.environ["ARX_STATE_DIR"]) / "logchain.key").exists())
+        self.k.sec_state = "off"                      # sin conjunto que esperar (protección apagada, sin LSM bpf)
+        self.assertEqual(len(self.k.signer.seed(gatesign.WITNESS)), 32)
+
     def test_walkers_of_the_state_leave_them_alone(self):
         for name in gatesign.KEY_FILES:
             self.assertTrue(statefile._guarded_name(name), name)

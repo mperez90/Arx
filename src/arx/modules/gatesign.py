@@ -324,6 +324,8 @@ class Signer:
             try:
                 key = _read_hex(path)
             except FileNotFoundError:
+                if self.waiting_for_set():
+                    raise Waiting(name) from None   # una llave nueva iría fuera del conjunto que la guarda
                 key = _create_hex(path)
                 created = True
             except PermissionError:
@@ -355,6 +357,13 @@ class Signer:
             k._persist_auth()
         except Exception:  # noqa: BLE001 - kept in memory; written with the next change
             pass
+
+    def waiting_for_set(self) -> bool:
+        """Does this gate wait for the pinned set that guards the keys (handed over by the guardian or the relay)? Then
+        it makes no new key: it would be outside the set. Without the BPF LSM or with self-protection off there is no
+        set to wait for."""
+        return str(getattr(self.keeper, "sec_state", "") or "").startswith("waiting") and \
+            getattr(self.keeper, "sec", None) is None
 
     def pub(self, name: str) -> str:
         seed = self.seed(name)
@@ -469,6 +478,8 @@ class Signer:
             return {"ok": bool(got), **(got or {})}
         if self.role(pid) is None:
             return {"ok": False, "why": "who"}
+        if op in ("lc_genesis", "lc_sign_start") and self.waiting_for_set():
+            return {"ok": False, "why": "waiting"}   # llaves nuevas del registro, solo con el conjunto que las guarda
         return logchain.gate_op(op, _content(req))
 
     def _check(self, req: dict, pid) -> dict:
