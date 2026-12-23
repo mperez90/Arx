@@ -1936,6 +1936,22 @@ cuenta de subadmin dedicada que le ligues (`sudo arx account channel telegram <c
 `<código>` es el que muestra el autenticador de esa cuenta. Mientras no ligues ninguna, el chat solo lee y endurece.
 La clave que se describe arriba es solo para los servidores que todavía usan la palabra de autorización.
 
+**El chat que se queda.** Cuando llega el mensaje, `arx setup` enseña quién lo escribió (su nombre, su usuario y su
+id de Telegram) y en qué chat, y manda a ese chat un código de 6 dígitos que hay que teclear en la terminal. Si no
+coincide, el chat no se guarda y se escribe a mano.
+
+**Un grupo.** Las alertas pueden ir a un grupo: llegan a todos sus miembros. Las órdenes y los botones, en cambio, solo
+los atiende Arx de quien esté autorizado:
+
+- Sin cuentas de Arx: los ids de Telegram de `channels.telegram_people`. Por omisión, quien escribió el mensaje en
+  `arx setup`; para añadir a alguien, `sudo arx config set channels.telegram_people <id>,<id>` (pide tu palabra).
+- Con cuentas: cada persona con su propia cuenta de subadmin, ligada a su id de Telegram:
+  `sudo arx account channel telegram <cuenta> --person <id>`. Sus códigos son los de su cuenta, y lo que hace queda a
+  su nombre. `--remove` deshace la ligadura.
+
+A quien escribe en el grupo sin estar autorizado, Arx le contesta (una vez al día) cómo autorizarlo desde la terminal,
+y no hace nada más. En un chat privado no cambia nada: manda ese chat.
+
 Después vienen las preguntas del webhook y de la severidad (sección 5.1). Termina `arx setup`.
 
 El bot responde a los comandos **mientras Arx está de guardia** (el servicio, o `arx guard` en una
@@ -3502,7 +3518,9 @@ mandan código**: en el servidor se convierten en una petición (sección 7.12) 
 lo que diga la consola. Al revés, **Confirmar** en la consola confirma una petición hecha desde Telegram y sí lleva un
 código de 6 dígitos: el de la cuenta de la consola en ese servidor, que el servidor comprueba una vez, con el permiso
 de esa cuenta para la acción. Una consola robada o comprometida puede pedir, pero no puede hacer que pase por sí sola
-nada que afloje. Bloquear una IP endurece y no pide código. Con `channels.loosen code`, Deshacer, Autorizar, Levantar y
+nada que afloje. Bloquear una IP endurece y no pide código; cada bloqueo pedido desde la consola se avisa también
+por los canales de ese servidor, y una consola que pide demasiados en una hora deja de poder hacerlo hasta que pase.
+Con `channels.loosen code`, Deshacer, Autorizar, Levantar y
 Silenciar llevan en su lugar el código de la cuenta de la consola y actúan en el acto. En un servidor sin cuentas
 llevan el código de 6 dígitos de ese servidor (`actions on` lo crea si no tiene), que el servidor comprueba con su
 propio secreto, una vez. Una petición que nadie recoge en 10 minutos caduca. Un código tecleado en la consola llega

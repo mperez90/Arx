@@ -24,7 +24,7 @@ import stat
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import statsig
+from arx.modules import safepath, statsig
 from arx.textio import textlines
 
 ROOTS_MAX = 16
@@ -204,13 +204,13 @@ def _web_uids(now: float | None = None) -> set[int]:
 
 
 def signature(path: str, root: str | None = None) -> bool:
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | getattr(os, "O_NOFOLLOW", 0))
-    except OSError:
+    # Se sujeta primero sin abrirlo y sin seguir enlaces por el camino (safepath), y solo un fichero regular se reabre
+    # para leerlo
+    got = safepath.open_regular(path, strict=False)
+    if got is None:
         return False
+    fd = got[0]
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return False
         data = os.read(fd, READ_MAX)
     except OSError:
         return False

@@ -872,6 +872,23 @@ def warning(cfg: dict | None = None) -> str | None:
 
 # ── canales: Telegram y la consola hablan como UNA cuenta ────────────────────
 CHANNELS = ("telegram", "console")
+# T1: en un grupo de Telegram manda cada persona con SU cuenta: el canal «telegram:<su id de Telegram>», ligado como los
+# otros a un subadmin activo (y en la foto del gate). El chat privado sigue siendo «telegram».
+TG_PERSON = re.compile(r"telegram:[1-9][0-9]{0,19}")
+
+
+def is_channel(channel: str) -> bool:
+    """¿Es un canal que se liga a una cuenta (Telegram, la consola, o una persona de Telegram)?"""
+    return channel in CHANNELS or bool(TG_PERSON.fullmatch(str(channel)))
+
+
+def telegram_people() -> dict[str, str]:
+    """T1: {id de Telegram: cuenta} de las personas ligadas a su propia cuenta (subadmin activo)."""
+    out = {}
+    for ch in ((load().get("channels") or {}) if exist() else {}):
+        if TG_PERSON.fullmatch(str(ch)) and (name := channel_account(ch)):
+            out[ch.partition(":")[2]] = name
+    return out
 
 
 def channel_account(channel: str) -> str | None:
@@ -899,7 +916,7 @@ def channel_hint(channel: str) -> str:
 def bind_channel(channel: str, name: str) -> tuple[bool, str]:
     """Liga el canal a una cuenta activa. Quien lo pide ya pasó `authorize("configure", …)`. 0.1.2 (01-M2): solo a un
     subadmin (una cuenta dedicada al canal, con los permisos justos), nunca al superadmin ni a un admin."""
-    if channel not in CHANNELS:
+    if not is_channel(channel):
         return False, tr("unknown channel {c} (telegram or console)", c=channel)
     with config.locked("accounts"):
         d = load()
@@ -916,6 +933,22 @@ def bind_channel(channel: str, name: str) -> tuple[bool, str]:
     _record("account_channel", "med", tr("{c} now acts as the account {name}", c=channel, name=name),
             account=name, channel=channel)
     return True, tr("{c} now acts as the account {name}: its codes and its permissions.", c=channel, name=name)
+
+
+def unbind_channel(channel: str) -> tuple[bool, str]:
+    """T1: deshace la ligadura de un canal (lo que quita no pide más que quien lo pide ya pasó «configure»)."""
+    if not is_channel(channel):
+        return False, tr("unknown channel {c} (telegram or console)", c=channel)
+    with config.locked("accounts"):
+        d = load()
+        if channel not in (d.get("channels") or {}):
+            return True, tr("{c} was not linked to any account", c=channel)
+        name = d["channels"].pop(channel)
+        _save(d)
+        announce("accounts", [])
+    _record("account_channel", "med", tr("{c} no longer acts as the account {name}", c=channel, name=name),
+            account=name, channel=channel)
+    return True, tr("{c} no longer acts as the account {name}.", c=channel, name=name)
 
 
 def channel_check(channel: str, perm: str, code: str | None = None, now: float | None = None) -> tuple[str | None, str | None]:
@@ -2287,7 +2320,7 @@ _REMOTE_CHANNEL = re.compile(r"remote:[0-9a-f]{8}")
 
 
 def _code_only_allowed(snap: dict, a: dict, name: str, perm: str, channel: str) -> bool:
-    if channel in CHANNELS:
+    if is_channel(channel):
         return ((snap.get("doc") or {}).get("channels") or {}).get(channel) == name and a.get("role") == "subadmin" \
             and a.get("status") == "active" and perm in perms_of(a) and not needs_key(a, perm)
     if _REMOTE_CHANNEL.fullmatch(channel):

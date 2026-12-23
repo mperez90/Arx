@@ -10631,4 +10631,48 @@ ES = {
     "puts the new one in use":
         "un usuario del TPM es lo que instaló su paquete firmado, sin tocar; si actualizaste systemd, «systemctl "
         "daemon-reexec» pone en uso el nuevo",
+    "{c} no longer acts as the account {name}":
+        "{c} ya no actúa como la cuenta {name}",
+    "{c} no longer acts as the account {name}.":
+        "{c} ya no actúa como la cuenta {name}.",
+    "{c} was not linked to any account":
+        "{c} no estaba ligado a ninguna cuenta",
+    "Telegram only: the Telegram user id of one person, who then gives orders from a group with this account of their own":
+        "solo Telegram: el id de usuario de Telegram de una persona, que entonces da órdenes desde un grupo con esta cuenta suya",
+    "undo the link":
+        "deshacer la ligadura",
+    "--person is a Telegram user id (only digits), and only for telegram":
+        "--person es un id de usuario de Telegram (solo cifras), y solo para telegram",
+    "  Telegram user {id} gives orders from a group as {a}":
+        "  el usuario de Telegram {id} da órdenes desde un grupo como {a}",
+    "{who} cannot give orders to Arx from this group yet: only the alerts come here. To let them, on the server (it asks for your word):  sudo arx config set channels.telegram_people {ids}":
+        "{who} aún no puede dar órdenes a Arx desde este grupo: aquí solo llegan los avisos. Para que pueda, en el servidor (pide tu palabra):  sudo arx config set channels.telegram_people {ids}",
+    "{who}, Telegram user {id}, in {where}":
+        "{who}, usuario de Telegram {id}, en {where}",
+    "{who} cannot give orders to Arx from this group yet: only the alerts come here. To let them, with their own account, on the server:  sudo arx account invite {a} --role subadmin --perms read,operate,decide  ·  sudo arx account enroll {a}  ·  sudo arx account channel telegram {a} --person {id}":
+        "{who} aún no puede dar órdenes a Arx desde este grupo: aquí solo llegan los avisos. Para que pueda, con su propia cuenta, en el servidor:  sudo arx account invite {a} --role subadmin --perms read,operate,decide  ·  sudo arx account enroll {a}  ·  sudo arx account channel telegram {a} --person {id}",
+    "someone":
+        "alguien",
+    "a private chat":
+        "un chat privado",
+    "the group «{t}»":
+        "el grupo «{t}»",
+    "Arx setup: type this code in the terminal to link this chat: {c}":
+        "arx setup: teclea este código en la terminal para ligar este chat: {c}",
+    "   A message came from {who}.":
+        "   Ha llegado un mensaje de {who}.",
+    "   Type the code Arx has just sent to that chat":
+        "   Teclea el código que Arx acaba de mandar a ese chat",
+    "   The code does not match (or could not be sent): that chat is not kept. Type the chat_id by hand.":
+        "   El código no coincide (o no se pudo mandar): ese chat no se guarda. Escribe el chat_id a mano.",
+    "   It is a group: only {who} gives orders from it (more people:  sudo arx config set channels.telegram_people <ids>); the alerts go to everyone in it.":
+        "   Es un grupo: desde él solo da órdenes {who} (más personas:  sudo arx config set channels.telegram_people <ids>); los avisos llegan a todos sus miembros.",
+    "without Arx accounts, the Telegram user ids that may give orders when the alerts chat is a group (comma-separated); a private chat needs nothing here":
+        "sin cuentas de Arx, los ids de usuario de Telegram que pueden dar órdenes cuando el chat de avisos es un grupo (separados por comas); un chat privado no necesita nada aquí",
+    "{p} is not a Telegram user id (only digits)":
+        "{p} no es un id de usuario de Telegram (solo cifras)",
+    "too many blocks asked from this console in the last hour":
+        "demasiados bloqueos pedidos desde esta consola en la última hora",
+    "«{n} characters covered: they could not be checked in time»":
+        "«{n} caracteres tapados: no se pudieron revisar a tiempo»",
 }

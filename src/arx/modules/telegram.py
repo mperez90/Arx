@@ -3,7 +3,9 @@
 Arx no tiene interfaz gráfica: la consola para todo, y este chat para enterarte y decidir desde
 donde estés. Bot propio de cada cliente, por long-polling: el agente solo hace conexiones salientes.
 
-  · Solo manda el chat configurado; a cualquier otro no se le contesta ni se le dice que existe.
+  · Solo manda el chat configurado; a cualquier otro no se le contesta ni se le dice que existe. T1: y dentro de él,
+    una persona: el chat privado, o en un grupo quien esté autorizado (con cuentas, cada una con la suya). Los avisos
+    pueden ir a un grupo; mandar, no cualquiera de sus miembros.
   · Lo que actúa sobre el servidor exige un código TOTP de un solo uso. La palabra de autorización
     jamás viaja por el chat, y quien robe la cuenta de Telegram no puede hacer nada con ella.
   · Tras 5 códigos fallidos se deja de aceptarlos durante 15 minutos, y se avisa.
@@ -14,6 +16,7 @@ camino. El texto libre va al modelo, que no tiene actuadores.
 """
 from __future__ import annotations
 
+import contextvars
 import hashlib
 import json
 import os
@@ -62,6 +65,78 @@ def _load() -> dict:
 
 def _save(st: dict) -> None:
     config.write_json(_state_path(), st)
+
+
+# T1: quién manda en el mensaje o el botón que se atiende ahora: su canal («telegram», el chat privado, o
+# «telegram:<id>», una persona con su propia cuenta) y su id de Telegram
+_WHO: contextvars.ContextVar[dict | None] = contextvars.ContextVar("arx_telegram_who", default=None)
+TOLD_AGAIN_S = 24 * 3600   # a quien no puede mandar se le explica cómo, como mucho una vez al día
+
+
+def _chan() -> str:
+    return (_WHO.get() or {}).get("channel") or "telegram"
+
+
+def _who_id() -> str | None:
+    return (_WHO.get() or {}).get("from")
+
+
+def _people(cfg: dict) -> set[str]:
+    """T1: sin cuentas de Arx, los ids de Telegram autorizados a mandar desde un grupo (channels.telegram_people)."""
+    raw = (cfg.get("channels") or {}).get("telegram_people") or []
+    return {str(x) for x in (raw if isinstance(raw, list) else [raw]) if str(x).isdigit()}
+
+
+def _sender(chat: dict, frm: dict | None, cfg: dict) -> tuple[bool, str, str]:
+    """T1: (¿manda?, su canal, su id) para un mensaje o un botón del chat configurado. Un chat privado manda como
+    siempre (con cuentas, como la cuenta del chat, o como la suya si está ligada). En un grupo, solo quien está
+    autorizado: con cuentas, quien tiene su propia cuenta ligada («arx account channel telegram <cuenta> --person
+    <id>»); sin cuentas, quien está en channels.telegram_people."""
+    from arx import accounts
+    fid = str((frm or {}).get("id") or "")
+    fid = fid if fid.isdigit() else ""
+    person = f"telegram:{fid}" if fid else ""
+    if str(chat.get("type") or "private") == "private":
+        return True, (person if person and accounts.exist() and accounts.channel_account(person) else "telegram"), fid
+    if not fid:
+        return False, "", ""
+    if accounts.exist():
+        return accounts.channel_account(person) is not None, person, fid
+    return fid in _people(cfg), "telegram", fid
+
+
+def _how_to_allow(frm: dict | None, cfg: dict) -> str:
+    """T1: lo que se contesta, una vez al día, a quien escribe en el grupo sin poder mandar."""
+    from arx import accounts
+    fid = str((frm or {}).get("id") or "")
+    who = redact.printable(" ".join(str((frm or {}).get(k) or "") for k in ("first_name", "last_name")).strip()
+                           or (frm or {}).get("username") or fid)[:60]
+    if accounts.exist():
+        acct = f"telegram-{fid}"[:32]
+        return tr("{who} cannot give orders to Arx from this group yet: only the alerts come here. To let them, with "
+                  "their own account, on the server:  sudo arx account invite {a} --role subadmin --perms "
+                  "read,operate,decide  ·  sudo arx account enroll {a}  ·  sudo arx account channel telegram {a} "
+                  "--person {id}", who=who, a=acct, id=fid)
+    ids = ",".join(sorted(_people(cfg) | {fid}, key=int))
+    return tr("{who} cannot give orders to Arx from this group yet: only the alerts come here. To let them, on the "
+              "server (it asks for your word):  sudo arx config set channels.telegram_people {ids}", who=who, ids=ids)
+
+
+def _tell_once(cfg: dict, chat, frm: dict | None, post, now: float | None) -> int:
+    """T1: a quien escribe en el grupo sin poder mandar, se le dice cómo, una vez al día por persona."""
+    now = time.time() if now is None else now
+    fid = str((frm or {}).get("id") or "")
+    if not fid.isdigit():
+        return 0
+    st = _load()
+    told = {k: v for k, v in (st.get("told") or {}).items() if isinstance(v, (int, float)) and now - v < TOLD_AGAIN_S}
+    if fid in told:
+        return 0
+    told[fid] = now
+    st["told"] = dict(list(told.items())[-256:])
+    _save(st)
+    _reply(cfg, chat, _how_to_allow(frm, cfg), post)
+    return 1
 
 
 def _post(url: str, payload: dict, timeout: int = 15) -> dict:
@@ -113,7 +188,7 @@ def _save_quiet(st: dict) -> bool:
 def _by() -> str:
     """Quién actúa por el chat, para el registro sellado: la cuenta ligada a Telegram (rc14) o «telegram»."""
     from arx import accounts
-    name = accounts.channel_account("telegram")
+    name = accounts.channel_account(_chan())
     return f"telegram:{name}" if name else "telegram"
 
 
@@ -122,7 +197,7 @@ def _may(perm: str) -> str | None:
     from arx import accounts
     if not accounts.exist():
         return None
-    why, _name = accounts.channel_check("telegram", perm)
+    why, _name = accounts.channel_check(_chan(), perm)
     return (tr("Not allowed: {why}.", why=why)) if why else None
 
 
@@ -132,7 +207,7 @@ def _check_code(code: str, now: float | None = None, perm: str = "decide") -> st
     from arx import accounts
     now = time.time() if now is None else now
     if accounts.exist():
-        why, _name = accounts.channel_check("telegram", perm, code, now)
+        why, _name = accounts.channel_check(_chan(), perm, code, now)
         return (tr("Nothing was done: {why}.", why=why)) if why else None
     st = _load()
     # revisión 0.1.2 (01-M1): retroceso exponencial y tope de 100 fallos en 30 días, como en las cuentas (antes: 5
@@ -169,7 +244,7 @@ def _loosen(op: list, perm: str, what: str, now: float | None, run) -> str:
     from arx.modules import confirm
     if not confirm.needed():
         return run()
-    e = confirm.request("telegram", accounts.channel_account("telegram"), perm, op, what, now)
+    e = confirm.request("telegram", accounts.channel_account(_chan()), perm, op, what, now)
     return confirm.reply(e) if e else confirm.not_noted()
 
 
@@ -337,7 +412,7 @@ def _ask_model(text: str, cfg: dict) -> str:
     # lectura; tu texto va fuera del bloque. 0.1.2 (02-H1): gasta del mismo tope duro diario que todo lo demás
     try:
         from arx import accounts
-        asker = chat.asker_of(accounts.channel_account("telegram"))
+        asker = chat.asker_of(accounts.channel_account(_chan()))
         return chat.answer(text, cfg, asker=asker) or tr("No model provider responded.")
     except engine.BudgetExhausted as e:
         return tr("The AI cannot answer now: {why}", why=str(e))
@@ -476,14 +551,16 @@ def _awaiting(now: float | None = None) -> str | None:
     """El testigo de un botón que espera tu código (si aún está a tiempo)."""
     now = time.time() if now is None else now
     w = _load().get("await") or {}
-    return w.get("token") if isinstance(w, dict) and w.get("until", 0) >= now else None
+    if not isinstance(w, dict) or w.get("until", 0) < now or w.get("who") not in (None, _who_id()):
+        return None   # T1: el código lo manda quien tocó el botón, no otro del grupo
+    return w.get("token")
 
 
 def _set_awaiting(token: str | None, now: float | None = None) -> None:
     now = time.time() if now is None else now
     st = _load()
     if token:
-        st["await"] = {"token": token, "until": now + AWAIT_CODE_S}
+        st["await"] = {"token": token, "until": now + AWAIT_CODE_S, **({"who": w} if (w := _who_id()) else {})}
     else:
         st.pop("await", None)
     _save(st)
@@ -509,12 +586,27 @@ def _confirm_with_code(token: str, code: str, now: float | None = None) -> str:
 
 
 def _on_button(cfg: dict, cq: dict, allowed: str, post=_post, now: float | None = None) -> int:
-    """Un toque en un botón. Solo del chat configurado; a cualquier otro, ni respuesta."""
-    from arx.modules import actions
+    """Un toque en un botón. Solo del chat configurado; a cualquier otro, ni respuesta. T1: y de quien puede mandar."""
     msg = cq.get("message") or {}
     chat = (msg.get("chat") or {}).get("id")
     if str(chat) != allowed:
         return 0   # el mismo criterio que los mensajes: solo el chat configurado
+    ok, channel, fid = _sender(msg.get("chat") or {}, cq.get("from"), cfg)
+    if not ok:   # T1: en un grupo, un botón solo lo toca quien puede mandar
+        try:
+            _api(cfg, "answerCallbackQuery", {"callback_query_id": cq.get("id")}, post)
+        except Exception:  # noqa: BLE001
+            pass
+        return _tell_once(cfg, chat, cq.get("from"), post, now)
+    who = _WHO.set({"channel": channel, "from": fid})
+    try:
+        return _on_button_as(cfg, cq, msg, chat, post, now)
+    finally:
+        _WHO.reset(who)
+
+
+def _on_button_as(cfg: dict, cq: dict, msg: dict, chat, post, now: float | None) -> int:
+    from arx.modules import actions
     try:   # que deje de girar el reloj del botón (y nada más: el resultado va en un mensaje)
         _api(cfg, "answerCallbackQuery", {"callback_query_id": cq.get("id")}, post)
     except Exception:  # noqa: BLE001
@@ -603,10 +695,21 @@ def poll_once(cfg: dict, post=_post, now: float | None = None, timeout: int = PO
         chat = (msg.get("chat") or {}).get("id")
         if str(chat) != allowed or not isinstance(msg.get("text"), str):
             continue  # a un desconocido no se le contesta: ni se le confirma que aquí hay un Arx
+        live = config.load_config() or cfg
+        ok, channel, fid = _sender(msg.get("chat") or {}, msg.get("from"), live)
+        if not ok:   # T1: en un grupo manda una persona autorizada, no cualquiera de sus miembros
+            try:
+                handled += _tell_once(cfg, chat, msg.get("from"), post, now)
+            except Exception:  # noqa: BLE001 - explicarlo nunca para el canal
+                pass
+            continue
+        who = _WHO.set({"channel": channel, "from": fid})
         try:
-            answer = handle_text(msg["text"], config.load_config() or cfg, now)
+            answer = handle_text(msg["text"], live, now)
         except Exception as e:  # un comando roto no puede parar el canal
             answer = tr("Could not handle it ({name}).", name=type(e).__name__)
+        finally:
+            _WHO.reset(who)
         _reply(cfg, chat, answer, post)
         handled += 1
     return handled
@@ -642,8 +745,9 @@ def bot_name(token: str, post=_post, base: str = API) -> str | None:
     return (r.get("result") or {}).get("username") if r.get("ok") else None
 
 
-def detect_chat_id(token: str, post=_post, base: str = API, wait_s: int = 90) -> str | None:
-    """Espera el primer mensaje que reciba el bot y devuelve su chat_id."""
+def detect_chat_id(token: str, post=_post, base: str = API, wait_s: int = 90, info: dict | None = None) -> str | None:
+    """Espera el primer mensaje que reciba el bot y devuelve su chat_id. T2: en `info`, quién lo escribió y en qué chat
+    (nombre, usuario, id, tipo y título), para enseñarlo en la terminal: un número no dice de quién es."""
     deadline = time.monotonic() + wait_s
     while time.monotonic() < deadline:
         try:
@@ -651,7 +755,40 @@ def detect_chat_id(token: str, post=_post, base: str = API, wait_s: int = 90) ->
         except (urllib.error.URLError, OSError, ValueError, TimeoutError, Conflict):
             return None
         for up in reversed(r.get("result") or []):
-            chat = ((up.get("message") or {}).get("chat") or {}).get("id")
+            msg = up.get("message") or {}
+            chat = (msg.get("chat") or {}).get("id")
             if chat is not None:
+                if info is not None:
+                    frm, c = msg.get("from") or {}, msg.get("chat") or {}
+                    info.update({
+                        "name": redact.printable(" ".join(str(frm.get(k) or "") for k in ("first_name", "last_name"))
+                                                 .strip())[:60],
+                        "username": redact.printable(frm.get("username") or "")[:40],
+                        "from_id": str(frm.get("id") or ""), "type": str(c.get("type") or "private")[:20],
+                        "title": redact.printable(c.get("title") or "")[:60]})
                 return str(chat)
     return None
+
+
+def who_text(info: dict) -> str:
+    """T2: quién escribió y dónde, para la terminal de `arx setup`."""
+    who = info.get("name") or tr("someone")
+    if info.get("username"):
+        who += f" (@{info['username']})"
+    where = tr("a private chat") if info.get("type") == "private" else \
+        tr("the group «{t}»", t=info.get("title") or "?")
+    return tr("{who}, Telegram user {id}, in {where}", who=who, id=info.get("from_id") or "?", where=where)
+
+
+def send_setup_code(token: str, chat: str, post=_post, base: str = API) -> str | None:
+    """T2: manda a ese chat un código de un solo uso que hay que teclear en la terminal; el código, o None si no se
+    pudo mandar. Así el chat que se queda es el de quien está en la terminal, no el de quien escribió al bot a la vez."""
+    import secrets
+    code = f"{secrets.randbelow(10 ** 6):06d}"
+    try:
+        r = post(f"{base}/bot{token}/sendMessage",
+                 {"chat_id": chat, "text": tr("Arx setup: type this code in the terminal to link this chat: {c}", c=code)},
+                 timeout=15)
+    except (urllib.error.URLError, OSError, ValueError, TimeoutError, Conflict):
+        return None
+    return code if isinstance(r, dict) and r.get("ok") else None

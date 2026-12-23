@@ -28,9 +28,11 @@ from __future__ import annotations
 
 import base64
 import bisect
+import contextvars
 import math
 import re
 import secrets
+import time
 import urllib.parse
 
 from arx import config
@@ -101,7 +103,10 @@ _FLAG = re.compile(r"(?i)(?<![\w-])(--?(?:[a-z0-9]+-)*(?:passw(?:or)?d|pass|pass
 _USER_PCT = re.compile(r"((?<!\S)(?:-U|--user(?:name)?)(?:=|\s+)" + _Q + r"[^\s%'\"\\]{1,64}%)([^\s'\"\\]{1,200})")
 _CHPASSWD = re.compile(r"((?:echo|printf)\s+(?:-[en]+\s+)?[\"']?[A-Za-z0-9_.-]{1,32}:)([^\s\"'|]+)"
                        r"([\"']?\s*\|\s*(?:sudo\s+)?chpasswd\b)")
-_URLENC = re.compile(r"[^\s\"'<>]*%[0-9A-Fa-f]{2}[^\s\"'<>]*")
+# Un token URL-codificado: el trozo entero sin espacios ni comillas que lleva un «%XX». Se cortan los trozos en una
+# pasada y se mira cada uno una vez.
+_URLENC_RUN = re.compile(r"[^\s\"'<>]+")
+_PCT_HEX = re.compile(r"%[0-9A-Fa-f]{2}")
 # Lo barato primero (revisor de corrección: `scrub` iba 11 veces más lento en cada `record`): si en el texto, en
 # minúsculas, no aparece ninguna de estas subcadenas, no se pasa ninguna regla (`in` sobre str va en C)
 _TRIGGERS = ("pass", "pwd", "secret", "token", "key", "auth", "cred", "cookie", "sess", "private", "://", "sk-",
@@ -431,6 +436,7 @@ def _assign_all(text: str) -> str:
     """`_ASSIGN` anclado en cada nombre de secreto que aparece (mirando hacia atrás hasta el inicio del nombre)."""
     out, pos = [], 0
     for k in _KW.finditer(text):
+        _tick()
         if k.start() < pos:
             continue
         st = k.start()
@@ -612,6 +618,7 @@ def _contextual(text: str) -> str:
     """Un valor tras un nombre o una opción de secreto, si el contexto y su forma lo dicen (ver arriba)."""
     out, pos, n = [], 0, len(text)
     for k in _CTX_KW.finditer(text):
+        _tick()
         if k.start() < pos:
             continue
         st, en = k.start(), k.end()
@@ -697,36 +704,46 @@ def _structural(text: str, decode_urls: bool = True) -> str:
     low = text.lower()
     for marker, pat in _PREFIX_PATTERNS:   # cada patrón, solo si su marca aparece (en C, sin regex)
         if marker in text or (not marker and any(a in text for a in _AWS)):
+            _tick()
             text = pat.sub(red, text)
     for marker, pat in _MORE_PREFIXES:     # L4-1: más prefijos con forma propia (gitleaks, trufflehog)
         if marker in text:
+            _tick()
             text = pat.sub(red, text)
+    _tick()
     if "PRIVATE KEY" in text:
         text = _private_keys(text)
     if "authorization" in low:
         text = _AUTH_HEADER.sub(_auth, text)
     if "cookie" in low:
         text = _COOKIE.sub(lambda m: m.group(1) + red, text)
+    _tick()
     if "://" in text:
         text = _URL_USERINFO.sub(lambda m: f"{m.group(1)}{m.group(2)}:{red}@", text)
         text = _URL_TOKEN.sub(lambda m: f"{m.group(1)}{red}@", text)
     if "chpasswd" in low:
         text = _CHPASSWD.sub(lambda m: m.group(1) + red + m.group(3), text)
+    _tick()
     if any(t in low for t in _TOOLS_HINT):
         text = _SEGMENT.sub(lambda m: _segment(m.group(0)), text)
+    _tick()
     if "%" in text:
         text = _USER_PCT.sub(_keep_first, text)
     if "-" in text:
         text = _FLAG.sub(_keep_first, text)
+    _tick()
     text = _assign_all(text)
+    _tick()
     if ("echo" in low or "printf" in low or "<<<" in text) and ("stdin" in low or "sudo" in low or "kinit" in low
                                                                 or "token" in low or "cryptsetup" in low
                                                                 or "passwd" in low or "wg " in low
                                                                 or "ldappasswd" in low or "vault" in low):
         text = _stdin_secrets(text)   # L4-1: lo que se le pasa por la entrada a quien lee de ahí una clave
+    _tick()
     text = _contextual(text)          # L4-1: un nombre o una opción de secreto con un valor que parece una llave
     if decode_urls and "%" in text:   # una cabecera o un parámetro URL-codificados: se mira lo decodificado
-        text = _URLENC.sub(_urlenc, text)
+        _tick()
+        text = _URLENC_RUN.sub(lambda m: _urlenc(m) if _PCT_HEX.search(m.group(0)) else m.group(0), text)
     return text
 
 
@@ -753,6 +770,27 @@ def structural(text: str) -> str:
 SCRUB_MAX_CHARS = 64 * 1024
 
 
+# Y un tope de CPU por llamada (de este hilo). Pasado el tope, el trozo entero sale tapado: nunca sin revisar.
+SCRUB_BUDGET_S = 0.5
+_DEADLINE: contextvars.ContextVar[float | None] = contextvars.ContextVar("arx_scrub_deadline", default=None)
+
+
+class _Overtime(Exception):
+    pass
+
+
+def _tick() -> None:
+    """Entre paso y paso de la redacción: ¿se pasó del tope de esta llamada?"""
+    deadline = _DEADLINE.get()
+    if deadline is not None and time.thread_time() > deadline:
+        raise _Overtime()
+
+
+def covered(n: int) -> str:
+    """Lo que sale en lugar de un texto que la redacción no pudo revisar a tiempo."""
+    return tr("«{n} characters covered: they could not be checked in time»", n=n)
+
+
 def scrub(text: str) -> str:
     if not text:
         return text
@@ -763,7 +801,14 @@ def scrub(text: str) -> str:
     for sec in known_secrets():
         if sec in text:
             text = text.replace(sec, redacted())
-    return structural(text) + cut
+    token = _DEADLINE.set(time.thread_time() + SCRUB_BUDGET_S)
+    try:
+        _tick()
+        return structural(text) + cut
+    except _Overtime:
+        return covered(len(text)) + cut
+    finally:
+        _DEADLINE.reset(token)
 
 
 def _scrub_pieces(text: str) -> str:
