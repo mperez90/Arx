@@ -8974,6 +8974,54 @@ ES = {
     # 0.1.2 · lim-confianza
     "its signature claims key {k} but does not verify: the installed header was forged or changed":
         "su firma dice ser de la llave {k} pero no cuadra: la cabecera instalada se fabricó o se cambió",
+    "a key that was already among the package manager's trusted keys when Arx was installed and is not the "
+    "distribution's: {fpr} ({files})":
+        'una llave que ya estaba entre las de confianza del gestor de paquetes al instalar Arx y no es de la '
+        'distribución: {fpr} ({files})',
+    "a new key brought by the package {pkg}, from a repository that is not the distribution's: {fpr} ({files})":
+        'una llave nueva que trae el paquete {pkg}, de un repositorio que no es de la distribución: {fpr} ({files})',
+    "Arx does not use it to verify anything until someone with an account accepts it (usually the rotation of that "
+    "repository's key)":
+        'Arx no la usa para verificar nada hasta que la acepte alguien con cuenta (suele ser la renovación de la llave '
+        'de ese repositorio)',
+    "a key in the keyring of an installed package that still could not be checked after a full pass: {fpr} ({files})":
+        'una llave del llavero de un paquete instalado que sigue sin poder comprobarse tras una pasada completa: {fpr} '
+        '({files})',
+    "the distribution changed since the first seal: from {old} to {new} (official keys present and os-release); Arx "
+    "keeps the official keys of {old} and pins nothing from the list of {new}":
+        "la distribución cambió desde el primer sello: de {old} a {new} (llaves oficiales presentes y os-release); Arx "
+        "sigue con las llaves oficiales de {old} y no fija nada de la lista de {new}",
+    "a server does not change distribution; os-release and the keyrings are edited by root. If you did change it, "
+    "accept it with an account:  sudo arx accept":
+        "un servidor no cambia de distribución; os-release y los llaveros los edita root. Si la cambiaste tú, acéptalo "
+        "con una cuenta:  sudo arx accept",
+    "the keyrings hold official keys of several distributions: {all}; Arx uses those of {use}":
+        "los llaveros tienen llaves oficiales de varias distribuciones: {all}; Arx usa las de {use}",
+    "a server has those of its own distribution; the others stay to be reviewed (a source added by hand, or keys left "
+    "there to pass for another distribution)":
+        "un servidor tiene las de su propia distribución; las demás quedan por mirar (una fuente añadida a mano, o "
+        "llaves puestas ahí para pasar por otra distribución)",
+    "package key    {fpr} waits for its package to be verified ({files}); until then Arx does not use it":
+        "llave de paquete {fpr} espera a que su paquete se verifique ({files}); hasta entonces Arx no la usa",
+    "its package has not been verified against a signed index yet; Arx does not use it to verify anything until then, "
+    "or until someone with an account accepts it":
+        'su paquete aún no se ha verificado contra un índice firmado; Arx no la usa para verificar nada hasta entonces, '
+        'o hasta que la acepte alguien con cuenta',
+    "the distribution (ID={id} in os-release) is not one Arx knows: the official keys of {use} are used ({how})":
+        'la distribución (ID={id} en os-release) no es una de las que Arx conoce: se usan las llaves oficiales de '
+        '{use} ({how})',
+    'by the keys present': 'por las llaves presentes',
+    "by its package manager; the keys of a derivative stay to be reviewed":
+        'por su gestor de paquetes; las llaves de una derivada quedan por mirar',
+    "Arx does not decide by that file alone (root edits it): it goes by the official keys present and the package "
+    "manager":
+        'Arx no lo decide solo por ese fichero (lo edita root): se guía por las llaves oficiales presentes y por el '
+        'gestor de paquetes',
+    'official key {fpr} pinned ({label})': 'llave oficial {fpr} fijada ({label})',
+    "Arx does not use it to verify anything until someone with an account accepts it (a third-party repository you "
+    "added, or a key planted before installing Arx)":
+        'Arx no la usa para verificar nada hasta que la acepte alguien con cuenta (un repositorio de terceros que '
+        'añadiste, o una llave plantada antes de instalar Arx)',
     "a new key in apt's trusted keyrings that no verified package brought: {fpr} ({files})":
         "una llave nueva en los llaveros de confianza de apt que no trajo ningún paquete verificado: {fpr} ({files})",
     "whoever adds a key there can sign packages apt will install; Arx does not use it to verify anything until you accept it":
