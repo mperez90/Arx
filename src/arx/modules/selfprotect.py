@@ -839,6 +839,12 @@ CONFIG_KEYS = {
     "gate.mode": "rule", "gate.since": "rule", "gate.files": "rule", "gate.allow": "rule", "gate.immutable": "rule",
     "gate.deny_sha256": "rule", "gate.dirs": "rule", "gate.backend": "account", "ransomware": "rule",
     "accounts": "account", "canaries": "account", "network.participate": "account", "witness.targets": "account",
+    # alta12: lo que escriben arx setup y las órdenes de la IA, la exportación, la inteligencia y el testigo (todo con
+    # cuenta: ninguna tiene una regla de lo que solo endurece)
+    "providers": "account", "fallback_order": "account", "ai.models": "account", "ai": "account",
+    "baseline_days": "account", "console": "account", "crowdsec": "account", "export": "account", "intel": "account",
+    "ip_response": "account", "license_tier": "account", "llm_identity_actions": "account", "network": "account",
+    "notify": "account", "out_of_bounds": "account", "scope": "account", "vulns": "account", "witness": "account",
 }
 
 

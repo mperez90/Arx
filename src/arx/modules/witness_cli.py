@@ -190,6 +190,8 @@ def run(args: argparse.Namespace) -> int:
         rep = ws.Witness(quiet=True).verify_copy(args.server)
         return _print_verify(rep)
     if cmd == "add":
+        if not _word(config.load_config() or {}, action="witness add"):
+            return 1
         r = witness.pair(args.url, args.pin, args.code, args.name)
         if r.get("ok"):
             print(tr("✓ Paired. The witness now receives this server's beat every minute and its incident log as "
@@ -208,6 +210,8 @@ def run(args: argparse.Namespace) -> int:
         print(tr("✓ Witness removed (it was told).") if ok else tr("No witness with that URL or name."))
         return 0 if ok else 1
     if cmd == "deadman":
+        if (args.off or args.url) and not _word(config.load_config() or {}, action="witness deadman"):
+            return 1   # la cuenta, antes del cerrojo
         with config.locked():
             c = config.load_config() or {}
             w = c.setdefault("witness", {})
@@ -224,7 +228,11 @@ def run(args: argparse.Namespace) -> int:
             else:
                 print(tr("dead-man: {v}", v=printable(w.get("deadman_url") or tr("none"))))
                 return 0
-            config.save_config(c)
+            from arx.modules import config_cli
+            ok, why = config_cli.official_save(c, "witness deadman", asked=True)
+        if not ok:
+            print("⛔ " + why)
+            return 1
         print(tr("✓ Dead-man URL off.") if args.off else tr("✓ Dead-man URL set: it is called on every healthy beat."))
         return 0
     if cmd == "pause":
