@@ -616,10 +616,36 @@ class TheReviveTimer(unittest.TestCase):
         self.assertEqual(len(cond), 1)
         self.assertTrue(cond[0].endswith("is-failed -q arx.service arx-gate.service"))
         starts = [x.split("=", 1)[1] for x in text if x.startswith("ExecStart=")]
-        self.assertEqual([x.lstrip("-").split()[1:] for x in starts],
+        self.assertEqual([x.lstrip("-").split()[1:] for x in (starts[0], starts[1], starts[3])],
                          [["reset-failed", "arx-gate.service"], ["reset-failed", "arx.service"],
-                          ["start", "arx-gate.service"], ["start", "arx.service"]])
+                          ["start", "arx.service"]])
         self.assertEqual([x.startswith("-") for x in starts], [True, False, True, False])
+
+    def test_the_gate_only_if_nothing_is_left_in_its_cgroup(self):
+        """Un gate que negó su parada sigue en su cgroup: arrancar otro solo lo haría salir (76) y dejar la unidad en
+        fallo cada cuarto de hora. Se le quita el fallo y no se arranca otro."""
+        import subprocess
+        from arx.modules import service
+        line = [x for x in service.revive_unit_text().splitlines() if "arx-gate.service'" in x][0]
+        script = line.split(" -c ", 1)[1].strip("'")
+        self.assertIn(service.GATE_CGROUP_PROCS, script)
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        procs, calls = os.path.join(d, "cgroup.procs"), os.path.join(d, "calls")
+        fake = os.path.join(d, "systemctl")
+        with open(fake, "w") as f:
+            f.write(f'#!/bin/sh\necho "$*" >> {calls}\n')
+        os.chmod(fake, 0o755)
+        run = script.replace(service.GATE_CGROUP_PROCS, procs).replace(script.split("exec ", 1)[1].split()[0], fake)
+        with open(procs, "w") as f:
+            f.write("4242\n")
+        subprocess.run(["/bin/sh", "-c", run], check=False)
+        self.assertFalse(os.path.exists(calls))                  # queda uno: no se arranca otro
+        with open(procs, "w") as f:
+            f.write("")
+        subprocess.run(["/bin/sh", "-c", run], check=False)
+        with open(calls) as f:
+            self.assertEqual(f.read().split(), ["start", "arx-gate.service"])
 
 
 class TheSameVersionAgain(_Env):
