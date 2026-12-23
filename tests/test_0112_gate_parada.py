@@ -836,7 +836,10 @@ class ThePackageScripts(unittest.TestCase):
 echo "$*" >> "$FAKE/calls"
 case "$*" in
   "show -p ActiveState --value arx-gate.service") cat "$FAKE/gate" 2>/dev/null; exit 0 ;;
+  "show -p ActiveState -p MainPID arx-gate.service") echo "ActiveState=$(cat "$FAKE/gate")"; echo MainPID=0; exit 0 ;;
+  "stop arx-gate.service") echo inactive > "$FAKE/gate"; exit 0 ;;
   *arx-gate*) exit 0 ;;
+  "show -p ActiveState -p MainPID arx.service") echo "ActiveState=$(cat "$FAKE/state")"; echo MainPID=0; exit 0 ;;
 esac
 case "$1" in
   show) cat "$FAKE/state" ;;
@@ -871,7 +874,9 @@ exit 0
         self.put("state", guard)
         self.put("gate", gate)
         text = self.build.split('cat > "$PKG/DEBIAN/preinst" <<\'EOF\'\n', 1)[1].split("\nEOF", 1)[0]
-        for prefix in ("/run/", "/etc/", "/var/lib/"):
+        with open(os.path.join(ROOT, "packaging", "pkg-stop.sh"), encoding="utf-8") as fh:
+            text = text.replace("@ARX_PKG_STOP@\n", fh.read())   # como build-deb.sh
+        for prefix in ("/run/", "/etc/", "/var/lib/", "/sys/fs/cgroup/"):
             text = text.replace(prefix, self.d + prefix)
         path = os.path.join(self.d, "preinst")
         with open(path, "w") as f:

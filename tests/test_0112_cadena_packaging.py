@@ -316,7 +316,8 @@ class DnfPriority(unittest.TestCase):
 
 def deb_script(name):
     text = read("packaging/build-deb.sh")
-    return text.split(f'cat > "$PKG/DEBIAN/{name}" <<\'EOF\'\n', 1)[1].split("\nEOF\n", 1)[0]
+    text = text.split(f'cat > "$PKG/DEBIAN/{name}" <<\'EOF\'\n', 1)[1].split("\nEOF\n", 1)[0]
+    return text.replace("@ARX_PKG_STOP@\n", read("packaging/pkg-stop.sh"))   # como build-deb.sh
 
 
 class PackageKeyring(unittest.TestCase):

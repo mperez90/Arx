@@ -140,6 +140,69 @@ class AUnitThatReallyStopped(unittest.TestCase):
         self.assertFalse(self.gone({}))
 
 
+class TheUninstall(unittest.TestCase):
+    """service.uninstall does not go on while the guardian keeps running, and leaves things as they were."""
+
+    def setUp(self):
+        self.calls = []
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.planned = os.path.join(self.d, "planned-stop")
+        self.dns_unit = os.path.join(self.d, "arx-dnsearly.service")
+        self.alive = set()
+
+        def sc(*args, **kw):
+            self.calls.append(args)
+            return subprocess.CompletedProcess(args, 0, "", "")
+        for p in (mock.patch.object(service, "_systemd_available", lambda: True),
+                  mock.patch.object(service, "_is_root", lambda: True),
+                  mock.patch.object(service, "systemctl", sc),
+                  mock.patch.object(service, "PLANNED_STOP", self.planned),
+                  mock.patch.object(service, "DNSEARLY_UNIT_PATH", self.dns_unit),
+                  mock.patch.object(service.config, "load_config", lambda: {"protect": {"enabled": True}}),
+                  mock.patch.object(selfprotect, "window_open", lambda: True),
+                  mock.patch.object(selfprotect, "remove_dropin", lambda: self.calls.append(("remove_dropin",))),
+                  mock.patch.object(selfprotect, "write_dropin", lambda: self.calls.append(("write_dropin",))),
+                  mock.patch.object(selfprotect, "unit_gone", lambda u: u not in self.alive),
+                  mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: self.calls.append(("gate", req["op"]))),
+                  mock.patch.object(selfprotect, "release_relay", lambda **kw: self.calls.append(("relay",)))):
+            p.start()
+            self.addCleanup(p.stop)
+        with open(self.dns_unit, "w") as f:
+            f.write("[Unit]\n")
+
+    def test_a_guardian_that_keeps_running_leaves_everything_in_place(self):
+        self.alive = {"arx.service"}
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.assertEqual(service.uninstall(), service.UNINSTALL_STILL_RUNNING)
+        self.assertIn("arx.service no se paró", out.getvalue())
+        self.assertIn("arx protect unlock", out.getvalue())
+        self.assertFalse(os.path.exists(self.planned))
+        self.assertTrue(os.path.exists(self.dns_unit))
+        self.assertIn(("enable", "arx"), [c[:2] for c in self.calls])
+        self.assertIn(("write_dropin",), self.calls)
+        self.assertNotIn(("gate", "forget_dns_watch"), self.calls)
+        self.assertFalse([c for c in self.calls if c[:3] == ("disable", "--now", "arx-gate")])
+
+    def test_a_gate_that_keeps_running_keeps_what_it_holds(self):
+        self.alive = {"arx-gate.service"}
+        cleared = []
+        from arx.modules import kshield
+        with mock.patch.object(kshield, "PinStore", lambda create=False: mock.Mock(clear=lambda: cleared.append(1))), \
+                mock.patch.object(service, "_gate_holds_removal", lambda: False), \
+                mock.patch.object(service.maintenance, "stop_all", lambda: None), \
+                mock.patch.object(service, "runcmd", mock.Mock(tool=lambda n: None, run=mock.Mock())), \
+                redirect_stdout(io.StringIO()) as out:
+            try:
+                service.uninstall()
+            except Exception:  # noqa: BLE001 - lo que viene después (las unidades) no es de esta prueba
+                pass
+        self.assertIn("arx-gate no se paró", out.getvalue())
+        self.assertEqual(cleared, [])
+        self.assertEqual([c for c in self.calls if c == ("relay",)], [("relay",)])   # solo el de antes de pararlo
+
+
 class _Scripts(unittest.TestCase):
     """The scripts of the packages, as the builders leave them, run with a systemctl and an Arx of their own and the
     paths in a temporary directory."""
