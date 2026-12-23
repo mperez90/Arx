@@ -437,6 +437,14 @@ class Command(Isolated):
 
 
 class Telegram(Isolated):
+    def setUp(self):
+        super().setUp()
+        contain.config.write_json(contain._bindings_path(), {"ana": {"1000": {"user": "admin"}}})   # ana is admin
+        from arx.modules import telegram
+        p = mock.patch.object(telegram, "_by", return_value="telegram:ana")
+        p.start()
+        self.addCleanup(p.stop)
+
     def test_the_plan_then_with_the_code(self):
         from arx.modules import response, telegram
         with mock.patch.object(response, "record"):
@@ -873,6 +881,29 @@ class SecondRound(Isolated):
             rep = contain.apply(pl, [i for i in pl["items"] if i["kind"] == "lock"], "m", {}, now=T0)
         lk.assert_not_called()
         self.assertFalse(rep["done"][0]["ok"])
+
+    def test_without_a_binding_the_chat_asks_and_changes_nothing(self):
+        from arx.modules import response
+        with mock.patch.object(response, "record"), mock.patch.object(contain, "apply") as ap:
+            text = contain.telegram("alice", "123456", "nadie", {})
+            ap.assert_not_called()
+            self.assertIn("ajena", text)
+            contain.telegram("alice", "123456", "nadie", {}, not_mine=True)
+            ap.assert_called_once()
+
+    def test_the_binding_is_by_the_session_never_by_the_name(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "self"))
+        Path(d, "self", "loginuid").write_text("1001")
+        with mock.patch("pwd.getpwuid", return_value=fake_pw("alice")), \
+                mock.patch.object(contain, "_session_ip", return_value=None):
+            contain.bind("mauricio", proc=d)
+        me = contain.chat_requester("mauricio")
+        self.assertEqual((me["loginuids"], me["bound"]), ([1001], True))
+        self.assertEqual(contain.chat_requester("alice")["loginuids"], [])     # same name as an account: nothing
+        pl = contain.plan("alice", {}, me=me, now=T0)
+        self.assertEqual({i["id"]: i for i in pl["items"]}["lock"]["danger"], "self")
 
     def test_in_the_chat_your_own_account_is_marked(self):
         from arx.modules import actionlog

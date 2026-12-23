@@ -442,13 +442,14 @@ def handle_text(text: str, cfg: dict, now: float | None = None) -> str:
         from arx.modules import contain
         if len(args) == 1:
             return contain.telegram(args[0], None, _by(), cfg)
-        if len(args) != 2:
-            return tr("Usage: /contain <account> [<6-digit code>]")
+        not_mine = len(args) == 3 and args[2].lower() in ("notmine", "ajena", "noesmia")
+        if len(args) not in (2, 3) or (len(args) == 3 and not not_mine):
+            return tr("Usage: /contain <account> [<6-digit code> [notmine]]")
         problem = _check_code(args[1], now, "decide")
         if problem:
             return problem
         response.record({"kind": "telegram_command", "detail": f"/contain {redact.printable(args[0])}", "by": _by()})
-        return contain.telegram(args[0], args[1], _by(), cfg)
+        return contain.telegram(args[0], args[1], _by(), cfg, not_mine=not_mine)
     if cmd not in ("/authorize", "/unlock", "/accept", "/mode", "/pause"):
         return tr("I don't know that command. ") + tr(HELP)
     if len(args) != 2:

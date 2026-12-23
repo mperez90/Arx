@@ -119,22 +119,51 @@ def _run_out(argv: list[str]) -> tuple[bool, str]:
     return r.returncode == 0, (r.stdout or "")[:4096]
 
 
+BINDINGS = "arx-bindings.json"
+
+
+def _bindings_path():
+    return config.state_dir() / BINDINGS
+
+
+def bindings() -> dict:
+    d = config.read_json(_bindings_path(), {})
+    return d if isinstance(d, dict) else {}
+
+
+def bind(account: str | None, proc: str = "/proc") -> None:
+    """An Arx account authorized from a session of this server: that session's account (its login identity) is
+    bound to it. Only ever used to protect: an account bound to whoever asks is never contained by default."""
+    if not account or not isinstance(account, str) or account in ("root", "word"):
+        return
+    me = requester(proc)
+    if me.get("loginuid") is None:
+        return
+    try:
+        d = bindings()
+        mine = d.setdefault(account, {})
+        mine[str(me["loginuid"])] = {"user": me.get("user"), "at": int(_now())}
+        config.write_json(_bindings_path(), d)
+    except OSError:
+        pass
+
+
 def chat_requester(account: str | None) -> dict:
-    """Who asks from a chat: the Arx account bound to it, as the server knows it (its account of the same name and the
-    login identities its change windows were opened from)."""
-    me = {"user": None, "loginuid": None, "ip": None, "loginuids": []}
+    """Who asks from a chat: the Arx account bound to it, as the server knows it: the system accounts bound to that
+    Arx account (from where it authorized on this server) and the login identities its change windows were opened
+    from. Never by its name. `bound`: whether Arx knows any (if not, the chat asks)."""
+    me = {"user": None, "loginuid": None, "ip": None, "loginuids": [], "bound": False}
     if not account:
         return me
-    try:
-        me["user"] = pwd.getpwnam(account).pw_name
-    except KeyError:
-        pass
+    uids = {int(u) for u in (bindings().get(account) or {}) if str(u).isdigit()}
     try:
         from arx.modules import actionlog
-        me["loginuids"] = sorted({w["loginuid"] for w in actionlog._gate_windows()
-                                  if w.get("account") == account and type(w.get("loginuid")) is int})
+        uids |= {w["loginuid"] for w in actionlog._gate_windows()
+                 if w.get("account") == account and type(w.get("loginuid")) is int}
     except Exception:  # noqa: BLE001
         pass
+    me["loginuids"] = sorted(uids)
+    me["bound"] = bool(uids)
     return me
 
 
@@ -1340,6 +1369,7 @@ def cli(name: str, do_apply: bool = False, items: str | None = None, yes: bool =
     who = authorize("decide", f"users contain {name} " + ",".join(i["id"] for i in todo)) if authorize else "root"
     if not who:
         return 1
+    bind(who if isinstance(who, str) else None)
     rep = apply(pl, todo, who if isinstance(who, str) else "root", cfg)
     for d in rep["done"]:
         print(("  ✓ " if d["ok"] else "  ⚠ ") + f"{d['id']}: {printable(str(d.get('done') or ''))}")
@@ -1379,19 +1409,27 @@ def _chat_lines(items: list[dict], marks: bool = True) -> list[str]:
     return out
 
 
-def telegram(name: str, code: str | None, by: str, cfg: dict | None = None) -> str:
+def telegram(name: str, code: str | None, by: str, cfg: dict | None = None, not_mine: bool = False) -> str:
     """`/contain <account>`: the plan; with the code (checked by the caller), the default items applied. Who asks is
-    the Arx account bound to the chat, as the server knows it: its own account is said and never by default."""
-    pl = plan(name, cfg, me=chat_requester(by))
+    the Arx account bound to the chat, as the server knows it: its own accounts are said and never by default; if Arx
+    knows none, it asks (`notmine` says that one is not)."""
+    account = by.partition(":")[2] if by.startswith("telegram:") else (None if by == "telegram" else by)
+    me = chat_requester(account)
+    pl = plan(name, cfg, me=me)
     if pl.get("refusal"):
         return preview_text(pl)
+    ask = "" if me["bound"] or not_mine else "\n" + tr(
+        "Arx does not know which accounts of this server are yours (none bound to your Arx account). If {name} is not "
+        "yours, add  notmine  at the end:  /contain {name} <code> notmine", name=name)
     if code is None:
         head = tr("▸ Arx: containing {name} would do this (nothing has been changed):", name=printable(name))
         return "\n".join([head] + _chat_lines(pl["items"]) + ["", tr(
             "[x] is applied with  /contain {name} <code>  (the code of your authenticator). The details, choosing items "
-            "and what could lock you out, only on the server:  arx users contain {name}", name=name)])
+            "and what could lock you out, only on the server:  arx users contain {name}", name=name)]) + ask
     if (cfg or {}).get("observe_only"):
         return tr("Arx is in its test mode (observe_only): it applies nothing.")
+    if ask:
+        return tr("Nothing was changed.") + ask
     todo, _problems = chosen(pl, None)
     rep = apply(pl, todo, by, cfg)
     ok = [x for x in rep["done"] if x["ok"]]
