@@ -142,5 +142,71 @@ class WithTheStateNotCheckedYet(_Plant):
         self.assertTrue(st["totp_wait"], "espera los secretos: el guardián le pasa el conjunto")
 
 
+class Rev15TheWholeFileAndOnlyOnceChecked(_Plant):
+    """rev-gatepin15: el fichero casa ENTERO con lo que el gate escribió (también los nombres de las cuentas), y un
+    fichero que se lee al llegar el conjunto no se toma antes de comprobar el estado."""
+
+    def test_another_account_name_is_not_taken(self):
+        """La foto sale de accounts.json, que otro pudo cambiar con todo parado: una cuenta con otro nombre (y su semilla)
+        y las demás como estaban."""
+        self.held_and_scrubbed()
+        self.start()
+        planted = {"evil": totp.new_secret(), **{n: self.secrets[n] for n in ("ana", "luis")}}
+        self.k.accts["accounts"] = {n: {"status": "active"} for n in planted}
+        self.assertFalse(self.k._totp_fits(planted))
+        self.assertFalse(self.k._totp_check(planted))
+        self.assertEqual(self.k.totp_wait_why, "replaced")
+
+    def test_one_account_more_or_less_is_not_the_same_file(self):
+        self.held_and_scrubbed()
+        self.start()
+        mine = {n: self.secrets[n] for n in NAMES}
+        self.assertTrue(self.k._totp_fits(mine))
+        self.assertFalse(self.k._totp_fits({n: mine[n] for n in ("mperez", "ana")}))
+        self.assertFalse(self.k._totp_fits({**mine, "otra": totp.new_secret()}))
+
+    def test_its_file_is_its_file_whatever_the_accounts_say(self):
+        """Una cuenta quitada mientras tanto: el fichero sigue siendo el que escribió el gate."""
+        self.held_and_scrubbed()
+        self.start()
+        self.k.accts["accounts"].pop("luis", None)
+        self.assertTrue(self.k._totp_fits({n: self.secrets[n] for n in NAMES}))
+
+    def _start_kernel_wait(self):
+        """El fichero no se deja leer al arrancar (lo guarda el conjunto) y el estado aún no se comprueba."""
+        def unreadable(*a, **k):
+            raise selfprotect.TotpUnreadable("kernel")
+        with mock.patch.object(tpmseal, "state_open", lambda name, d: ("unavailable", dict(d))), \
+                mock.patch.object(selfprotect, "load_totp", unreadable):
+            self.start()
+        self.assertEqual((self.k.totp_wait, self.k.totp_wait_why), (True, "kernel"))
+        self.assertIsNotNone(self.k._auth_recheck)
+
+    def check_now(self):
+        self.k._auth_recheck_at = 0.0
+        self.k._recheck_auth(now=time.time() + 3600)
+
+    def test_the_set_comes_before_the_check_and_a_planted_file_waits(self):
+        self.held_and_scrubbed()
+        self._start_kernel_wait()
+        other = {n: totp.new_secret() for n in NAMES}
+        self.plant(other)
+        self.k._load_held()                              # el conjunto ya está: el fichero se lee
+        self.assertEqual((self.k.totp_wait, self.k.totp_wait_why), (True, "unchecked"), "aún sin comprobar: no")
+        self.assertNotIn(other["mperez"], (self.k.accts.get("secrets") or {}).values())
+        self.check_now()
+        self.assertEqual(self.k.totp_wait_why, "replaced")
+        self.assertIn("self_secrets_replaced", self.actions())
+
+    def test_the_set_comes_before_the_check_and_its_own_file_is_taken_then(self):
+        self.held_and_scrubbed()
+        self._start_kernel_wait()
+        self.k._load_held()
+        self.assertEqual(self.k.totp_wait_why, "unchecked")
+        self.check_now()
+        self.assertFalse(self.k.totp_wait)
+        self.assertEqual(self.k.accts["secrets"]["mperez"], self.secrets["mperez"])
+
+
 if __name__ == "__main__":
     unittest.main()
