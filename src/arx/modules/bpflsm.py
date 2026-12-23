@@ -1231,21 +1231,12 @@ MOUNT_KEYS = ("p_dentry", "d_inode", "nsproxy", "mnt_ns", "mntns_inum")
 def mount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, files_fd: int, mnts_fd: int,
                   mntns_fd: int, arg: int) -> bytes:
     """sb_mount(dev, path, …) o move_mount(from, to): el destino (`arg`: la posición del struct path) es un inodo de
-    `files` o de `mnts`, y quien monta está en un espacio de montajes de `mntns`. r8 = el inodo, r7 = MOUNT_MARK."""
+    `files` (el directorio de una unidad de Arx o sus ficheros de control: desde cualquier espacio de montajes, que un
+    montaje en otro le llega por propagación) o de `mnts` (la raíz de cgroup2 y system.slice: solo desde un espacio de
+    montajes de `mntns`; systemd los vuelve a montar al preparar una unidad con ProtectControlGroups=, en uno nuevo).
+    r8 = el inodo, r7 = MOUNT_MARK."""
     return assemble([
         mov_reg(6, 1),
-        call(HELPER_CURRENT_TASK_BTF),
-        ("jeq_imm", 0, 0, "allow"),
-        ldx_dw(1, 0, off["nsproxy"]),
-        ("jeq_imm", 1, 0, "allow"),
-        ldx_dw(1, 1, off["mnt_ns"]),
-        ("jeq_imm", 1, 0, "allow"),
-        ldx_w(1, 1, off["mntns_inum"]),
-        stx_w(10, 1, -44),
-        ld_map_fd(1, mntns_fd),
-        mov_reg(2, 10), add_imm(2, -44),
-        call(HELPER_MAP_LOOKUP),
-        ("jeq_imm", 0, 0, "allow"),            # otro espacio de montajes: el de una unidad que se prepara, un contenedor
         ldx_dw(2, 6, 8 * arg),                 # struct path * del destino
         ("jeq_imm", 2, 0, "allow"),
         ldx_dw(2, 2, off["p_dentry"]),
@@ -1260,14 +1251,30 @@ def mount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, file
         ld_map_fd(1, files_fd),
         mov_reg(2, 10), add_imm(2, -40),
         call(HELPER_MAP_LOOKUP),
-        ("jne_imm", 0, 0, "found"),
+        ("jne_imm", 0, 0, "mnt_files"),        # lo de las unidades de Arx: sin mirar el espacio de montajes
         ld_map_fd(1, mnts_fd),
         mov_reg(2, 10), add_imm(2, -40),
         call(HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "allow"),
-        "found",
         ldx_w(3, 0, 0),
         stx_w(10, 3, -8),                      # el rol
+        call(HELPER_CURRENT_TASK_BTF),
+        ("jeq_imm", 0, 0, "allow"),
+        ldx_dw(1, 0, off["nsproxy"]),
+        ("jeq_imm", 1, 0, "allow"),            # una tarea que sale
+        ldx_dw(1, 1, off["mnt_ns"]),
+        ("jeq_imm", 1, 0, "allow"),
+        ldx_w(1, 1, off["mntns_inum"]),
+        stx_w(10, 1, -44),
+        ld_map_fd(1, mntns_fd),
+        mov_reg(2, 10), add_imm(2, -44),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),            # la raíz o system.slice en otro espacio: una unidad que se prepara
+        ("ja", "mnt_rules"),
+        "mnt_files",
+        ldx_w(3, 0, 0),
+        stx_w(10, 3, -8),                      # el rol
+        "mnt_rules",
         mov_imm(7, MOUNT_MARK),
         *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False, target_is_task=False),
     ])
@@ -1694,14 +1701,21 @@ class SelfGuard:
                 map_update(self.protect_fd, struct.pack("<I", p), struct.pack("<I", role))
             self.procs[p] = role
 
-    def protect_files(self, inodes: dict[int, int], keep: bool = False) -> None:
+    def protect_files(self, inodes: dict[int, int], keep: bool = False, core=()) -> None:
         """Exactamente esos ficheros de control de cgroup (inodo → rol de su unidad). `keep` (cgvista, M1): la vista del
         árbol no se pudo comprobar o le falta el directorio de una unidad en marcha: se añade lo que se ve y no se quita
-        nada (un inodo de cgroupfs no se reutiliza en un arranque: lo que sobra no protege a nadie más)."""
-        want = dict(list(inodes.items())[:MAX_SELF])
-        if keep:
-            want = {**{i: r for i, r in self.cgfiles.items() if i not in want}, **want}
-            want = dict(list(want.items())[-MAX_SELF:])
+        nada (un inodo de cgroupfs no se reutiliza en un arranque: lo que sobra no protege a nadie más). `core`: lo de
+        cada unidad (su directorio y sus ficheros de control, los de system.slice y los topes de encima): con más de
+        MAX_SELF, lo primero que se guarda, también lo de antes con `keep` (rev-cgvista N1); luego lo que se ve ahora y,
+        de lo de antes, lo más reciente."""
+        core = set(core or ())
+        old_core = set(getattr(self, "cgcore", None) or ()) if keep else set()
+        old = [(i, r) for i, r in self.cgfiles.items() if i not in inodes] if keep else []
+        new = list(inodes.items())
+        ranked = [p for p in new if p[0] in core] + [p for p in old if p[0] in old_core] + \
+            [p for p in new if p[0] not in core] + [p for p in reversed(old) if p[0] not in old_core]
+        want = dict(ranked[:MAX_SELF])
+        self.cgcore = {i for i in want if i in core or i in old_core}
         for i in [i for i in self.cgfiles if i not in want]:
             map_delete(self.files_fd, struct.pack("<Q", i))
             self.cgfiles.pop(i, None)

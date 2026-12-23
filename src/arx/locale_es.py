@@ -9795,6 +9795,12 @@ ES = {
     "/sys/fs/cgroup":
         "algo montado encima del árbol de cgroups, o falta el directorio de una unidad de Arx en marcha. Mira:  "
         "findmnt -R /sys/fs/cgroup",
+    "Arx's gate does not see the cgroup of {what} in the cgroup tree: it cannot protect it in the kernel":
+        "el gate de Arx no ve el cgroup de {what} en el árbol de cgroups: no puede protegerlo en el núcleo",
+    "the gate reads its own cgroup and the guardian's from the root of cgroup2, and they are running. Something mounted "
+    "over the tree or a changed tree. Look at:  findmnt -R /sys/fs/cgroup":
+        "el gate lee su propio cgroup y el del guardián desde la raíz de cgroup2, y están en marcha. Algo montado encima "
+        "del árbol, o un árbol cambiado. Mira:  findmnt -R /sys/fs/cgroup",
     "nothing guards them in the kernel now":
         "el núcleo no los guarda ahora",
     "only the gate holds those secrets. If nobody stopped it on purpose, start it and look at:  journalctl -u "

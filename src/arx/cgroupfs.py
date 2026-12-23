@@ -1,19 +1,22 @@
-"""0.1.2 · cgvista (rev-lanzamiento2, M1): el árbol de cgroups se lee desde un descriptor de su raíz, no por ruta.
+"""0.1.2 · cgvista (rev-lanzamiento2, M1; rev-cgvista, C1 y C3): el árbol de cgroups se lee desde un descriptor de su
+raíz, no por ruta.
 
 El gate decide qué inodos protege (los directorios de las unidades de Arx y sus ficheros de control) y el ancla del
 lanzamiento lee las horas del directorio de cada unidad: los dos leen el árbol de cgroups de verdad, no lo que haya en
 la ruta. Para eso:
-  · la raíz se abre una vez (`Root`): tiene que ser cgroup2 (fstatfs: CGROUP2_SUPER_MAGIC) y la raíz de verdad, no la
-    de un espacio de nombres de cgroups (la raíz de verdad no tiene cgroup.events);
-  · todo lo de debajo se resuelve desde ese descriptor con openat2(RESOLVE_BENEATH | RESOLVE_NO_XDEV |
-    RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS): un montaje en el camino (de cualquier sistema de ficheros, también
-    otro bind de cgroup2) da EXDEV y no se lee nada de él;
-  · sin openat2 (un núcleo anterior a 5.6; o una unidad con RestrictSUIDSGID=, que lo deja en ENOSYS porque seccomp
-    no puede mirar el modo dentro de struct open_how: el guardián y el gate la llevan), componente a componente sin
-    seguir enlaces, con el mismo st_dev que la raíz, y sin pasar por ningún punto de montaje de los que da
-    /proc/self/mountinfo bajo la raíz (un bind del mismo sistema de ficheros tiene el mismo st_dev). Sin mountinfo que
-    leer, `verified` es falso, y quien lee lo tiene en cuenta (el gate no quita nada de lo que protege con una vista que
-    no puede comprobar).
+  · la raíz sale de un montaje propio sin colgar: fsopen("cgroup2") + fsmount() (núcleo 5.2) o, si no se puede,
+    open_tree(OPEN_TREE_CLONE) de /sys/fs/cgroup sin recursión: un montaje que no está en ningún espacio de montajes y
+    no tiene nada debajo, así que nada montado en ninguno lo tapa (ni encima ni más arriba), y lo de debajo se resuelve
+    con openat normal, componente a componente;
+  · tiene que ser cgroup2 (fstatfs: CGROUP2_SUPER_MAGIC) y la raíz de verdad, no la de un espacio de nombres de cgroups
+    (la raíz de verdad no tiene cgroup.events);
+  · si el núcleo no lo deja, la raíz se abre por su ruta, y lo de debajo con openat2(RESOLVE_BENEATH | RESOLVE_NO_XDEV
+    | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS): un montaje en el camino da EXDEV;
+  · sin openat2 (un núcleo anterior a 5.6, o una unidad con RestrictSUIDSGID=, que lo deja en ENOSYS: el guardián y el
+    gate la llevan), componente a componente sin seguir enlaces, y cada descriptor del mismo montaje que la raíz (su
+    mnt_id, de statx con STATX_MNT_ID o de /proc/self/fdinfo): un bind del mismo sistema de ficheros tiene otro.
+    Sin poder saberlo, `verified` es falso, y quien lee lo tiene en cuenta (el gate no quita nada de lo que protege con
+    una vista que no puede comprobar).
 """
 from __future__ import annotations
 
@@ -24,15 +27,21 @@ import struct
 import sys
 
 CGROUP2_SUPER_MAGIC = 0x63677270
-SYS_OPENAT2 = 437                 # el mismo número en x86_64 y aarch64 (la tabla unificada)
+# la tabla unificada de llamadas (424 en adelante): el mismo número en x86_64 y aarch64
+SYS_OPEN_TREE, SYS_FSOPEN, SYS_FSCONFIG, SYS_FSMOUNT, SYS_OPENAT2 = 428, 430, 431, 432, 437
+SYS_STATX = {"x86_64": 332, "aarch64": 291}
 RESOLVE_NO_XDEV, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, RESOLVE_BENEATH = 0x01, 0x02, 0x04, 0x08
 RESOLVE = RESOLVE_BENEATH | RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
+FSOPEN_CLOEXEC, FSCONFIG_CMD_CREATE, FSMOUNT_CLOEXEC = 0x01, 6, 0x01
+MOUNT_ATTR_RDONLY, MOUNT_ATTR_NOSUID, MOUNT_ATTR_NODEV, MOUNT_ATTR_NOEXEC = 0x01, 0x02, 0x04, 0x08
+OPEN_TREE_CLONE = 0x01
+AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW = 0x1000, 0x100
+STATX_MNT_ID = 0x1000
 O_PATH = getattr(os, "O_PATH", None)
 O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _libc: list = [None]
-MOUNTINFO = "/proc/self/mountinfo"
-MOUNTINFO_TTL_S = 1.0
+FDINFO = "/proc/self/fdinfo"
 
 
 class ViewError(OSError):
@@ -62,6 +71,73 @@ def fstype(fd: int) -> int | None:
         return None
 
 
+def _syscall(nr: int, *args) -> int:
+    """Una llamada por número (solo en Linux); OSError con su errno (ENOSYS si no la hay)."""
+    if not sys.platform.startswith("linux"):
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS))
+    try:
+        r = _lib().syscall(ctypes.c_long(nr), *args)
+    except (OSError, AttributeError) as e:
+        raise OSError(errno.ENOSYS, os.strerror(errno.ENOSYS)) from e
+    if r < 0:
+        e = ctypes.get_errno()
+        raise OSError(e, os.strerror(e))
+    return int(r)
+
+
+def detached_cgroup2() -> tuple[int, str]:
+    """(descriptor, cómo) de la raíz de cgroup2 en un montaje propio sin colgar, de solo lectura: fsopen + fsmount o,
+    si no, open_tree(OPEN_TREE_CLONE) de /sys/fs/cgroup sin AT_RECURSIVE (el montaje de esa ruta, sin nada de lo que
+    tiene debajo). OSError si el núcleo (o su seccomp, o sus capacidades) no lo deja."""
+    attrs = MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC
+    first = None
+    try:
+        fsfd = _syscall(SYS_FSOPEN, ctypes.c_char_p(b"cgroup2"), ctypes.c_uint(FSOPEN_CLOEXEC))
+        try:
+            _syscall(SYS_FSCONFIG, ctypes.c_int(fsfd), ctypes.c_uint(FSCONFIG_CMD_CREATE), None, None, ctypes.c_int(0))
+            return _syscall(SYS_FSMOUNT, ctypes.c_int(fsfd), ctypes.c_uint(FSMOUNT_CLOEXEC), ctypes.c_uint(attrs)), \
+                "fsmount"
+        finally:
+            os.close(fsfd)
+    except OSError as e:
+        first = e
+    try:
+        return _syscall(SYS_OPEN_TREE, ctypes.c_int(-100), ctypes.c_char_p(b"/sys/fs/cgroup"),
+                        ctypes.c_uint(OPEN_TREE_CLONE | O_CLOEXEC)), "open_tree"
+    except OSError as e:
+        raise OSError(e.errno, f"fsmount: {first.strerror if first else '?'}; open_tree: {e.strerror}") from e
+
+
+def mnt_id(fd: int) -> int | None:
+    """El montaje de un descriptor (statx con STATX_MNT_ID, núcleo 5.8; si no, /proc/self/fdinfo), o None."""
+    if not sys.platform.startswith("linux"):
+        return None
+    buf = ctypes.create_string_buffer(256)
+    lib = _lib()
+    try:
+        fn = getattr(lib, "statx", None)
+        if fn is not None:
+            r = fn(ctypes.c_int(fd), ctypes.c_char_p(b""), ctypes.c_int(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW),
+                   ctypes.c_uint(STATX_MNT_ID), buf)
+        else:
+            nr = SYS_STATX.get(os.uname().machine)
+            r = -1 if nr is None else lib.syscall(ctypes.c_long(nr), ctypes.c_int(fd), ctypes.c_char_p(b""),
+                                                   ctypes.c_int(AT_EMPTY_PATH | AT_SYMLINK_NOFOLLOW),
+                                                   ctypes.c_uint(STATX_MNT_ID), buf)
+        if r == 0 and struct.unpack_from("<I", buf.raw, 0)[0] & STATX_MNT_ID:
+            return struct.unpack_from("<Q", buf.raw, 0x90)[0]
+    except (OSError, AttributeError, ValueError):
+        pass
+    try:
+        with open(f"{FDINFO}/{int(fd)}", "rb") as f:
+            for line in f.read(4096).split(b"\n"):
+                if line.startswith(b"mnt_id:"):
+                    return int(line.split(b":", 1)[1])
+    except (OSError, ValueError):
+        pass
+    return None
+
+
 def openat2(dirfd: int, path: str, flags: int, resolve: int = RESOLVE) -> int:
     """openat2(2) por syscall; OSError con su errno (ENOSYS si no lo hay). Solo en Linux: el número es suyo."""
     if not sys.platform.startswith("linux"):
@@ -79,35 +155,6 @@ def openat2(dirfd: int, path: str, flags: int, resolve: int = RESOLVE) -> int:
     return int(fd)
 
 
-def _unescape(field: str) -> str:
-    """mountinfo escribe el espacio, el tabulador, el salto de línea y la barra invertida en octal (\\ooo)."""
-    out, i = [], 0
-    while i < len(field):
-        if field[i] == "\\" and field[i + 1:i + 4].isdigit() and len(field[i + 1:i + 4]) == 3:
-            out.append(chr(int(field[i + 1:i + 4], 8)))
-            i += 4
-            continue
-        out.append(field[i])
-        i += 1
-    return "".join(out)
-
-
-def mount_points(path: str | None = None) -> list[str] | None:
-    """Los puntos de montaje del espacio de montajes de este proceso, o None si no se pueden leer."""
-    path = MOUNTINFO if path is None else path
-    try:
-        with open(path, "rb") as f:
-            raw = f.read(1 << 22)
-    except OSError:
-        return None
-    out = []
-    for line in raw.decode("utf-8", "replace").split("\n"):
-        parts = line.split(" ")
-        if len(parts) > 4:
-            out.append(_unescape(parts[4]))
-    return out
-
-
 def _parts(rel: str) -> list[str]:
     parts = [p for p in rel.strip("/").split("/") if p not in ("", ".")]
     if ".." in parts:
@@ -116,16 +163,39 @@ def _parts(rel: str) -> list[str]:
 
 
 class Root:
-    """La raíz del árbol de cgroups, abierta una vez. `verified`: lo de debajo se resuelve con openat2 (un montaje en
-    el camino no pasa). `magic`: el tipo que tiene que tener (None: no se mira; solo para las pruebas)."""
+    """La raíz del árbol de cgroups, abierta una vez. `how`: «fsmount» u «open_tree» (un montaje propio sin colgar:
+    nada lo tapa), «openat2» (por su ruta; un montaje en el camino no pasa), «mnt_id» (por su ruta, componente a
+    componente, cada uno del montaje de la raíz) o «path» (sin poder comprobarlo). `verified`: lo de debajo es lo de la
+    raíz, sin cruzar montajes. `magic`: el tipo que tiene que tener (None: no se mira; solo para las pruebas, que
+    tampoco montan nada)."""
 
-    def __init__(self, path: str = "/sys/fs/cgroup", magic: int | None = CGROUP2_SUPER_MAGIC):
+    def __init__(self, path: str = "/sys/fs/cgroup", magic: int | None = CGROUP2_SUPER_MAGIC,
+                 detached: bool | None = None):
         self.path = os.path.abspath(path)
-        self._below: tuple = (0.0, None)
-        self.fd = os.open(path, os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        self.why = None
+        self.how = "path"
+        self.detached = False
+        if detached is None:
+            detached = magic is not None and self.path == "/sys/fs/cgroup"
+        mfd = None
+        if detached:
+            try:
+                mfd, self.how = detached_cgroup2()
+                self.detached = True
+            except OSError as e:
+                self.why = str(e)
+        try:
+            self.fd = os.open(".", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC, dir_fd=mfd) if mfd is not None else \
+                os.open(path, os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        finally:
+            if mfd is not None:
+                os.close(mfd)
         try:
             self.dev = os.fstat(self.fd).st_dev
-            self.openat2 = self._probe()
+            self.openat2 = False if self.detached else self._probe()
+            self.mnt = None if self.detached or self.openat2 else mnt_id(self.fd)
+            if not self.detached:
+                self.how = "openat2" if self.openat2 else ("mnt_id" if self.mnt is not None else "path")
             self.verified = self.checkable()
             if magic is not None and fstype(self.fd) != magic:
                 raise ViewError(errno.EXDEV, "not cgroup2", path)
@@ -136,7 +206,6 @@ class Root:
             raise
 
     def _probe(self) -> bool:
-        self.why = None
         if O_PATH is None:
             self.why = "no O_PATH"
             return False
@@ -147,32 +216,22 @@ class Root:
             self.why = f"openat2: {e.strerror or e}"
             return False
 
-    def mounts_below(self, now: float | None = None) -> set[str] | None:
-        """Las rutas (relativas a la raíz) donde hay algo montado debajo de ella, según mountinfo; None si no se puede
-        leer. Se vuelve a leer como mucho cada MOUNTINFO_TTL_S."""
-        import time
-        now = time.monotonic() if now is None else now
-        at, got = self._below
-        if got is not None and 0 <= now - at < MOUNTINFO_TTL_S:
-            return got
-        points = mount_points()
-        got = None if points is None else {p[len(self.path) + 1:] for p in points if p.startswith(self.path + "/")}
-        self._below = (now, got)
-        return got
-
     def checkable(self) -> bool:
-        """¿Se ve ahora un montaje en el camino? Con openat2, siempre; sin él, si mountinfo se puede leer."""
-        return bool(self.openat2) or self.mounts_below() is not None
+        """¿Lo de debajo es lo de la raíz, sin cruzar montajes? Con un montaje propio o con openat2, siempre; si no, si
+        se sabe el montaje de cada descriptor."""
+        return bool(self.detached or self.openat2 or self.mnt is not None)
 
-    def _no_mount_on(self, rel: str) -> None:
-        """Sin openat2: que ningún prefijo de `rel` (ni ella) sea un punto de montaje."""
-        below = self.mounts_below()
-        if not below:
-            return
-        parts = _parts(rel)
-        for i in range(1, len(parts) + 1):
-            if "/".join(parts[:i]) in below:
+    def _same(self, fd: int, rel: str) -> None:
+        """Sin montaje propio ni openat2: el descriptor tiene que ser del mismo sistema de ficheros y del mismo montaje
+        que la raíz (un bind de cgroup2 tiene el mismo st_dev, pero otro mnt_id). Si no, ViewError (y lo cierra)."""
+        try:
+            if os.fstat(fd).st_dev != self.dev:
+                raise ViewError(errno.EXDEV, "another filesystem on the way", rel)
+            if not self.detached and self.mnt is not None and mnt_id(fd) != self.mnt:
                 raise ViewError(errno.EXDEV, "a mount on the way", rel)
+        except BaseException:
+            os.close(fd)
+            raise
 
     def close(self) -> None:
         if self.fd >= 0:
@@ -183,17 +242,14 @@ class Root:
         """Un descriptor del directorio `rel` (para leerlo o para resolver desde él)."""
         if self.openat2:
             return openat2(self.fd, rel.strip("/") or ".", os.O_RDONLY | O_DIRECTORY)
-        self._no_mount_on(rel)
         fd = os.dup(self.fd)
         for part in _parts(rel):
             try:
                 nxt = os.open(part, os.O_RDONLY | O_DIRECTORY | os.O_NOFOLLOW | O_CLOEXEC, dir_fd=fd)
             finally:
                 os.close(fd)
+            self._same(nxt, rel)
             fd = nxt
-            if os.fstat(fd).st_dev != self.dev:
-                os.close(fd)
-                raise ViewError(errno.EXDEV, "another filesystem on the way", rel)
         return fd
 
     def stat(self, rel: str) -> os.stat_result:
@@ -206,15 +262,22 @@ class Root:
         parent, _, name = rel.strip("/").rpartition("/")
         if not name:
             return os.fstat(self.fd)
-        self._no_mount_on(rel)
         pfd = self._dir(parent)
         try:
-            st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+            if self.detached:
+                st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
+                if st.st_dev != self.dev:
+                    raise ViewError(errno.EXDEV, "another filesystem on the way", rel)
+                return st
+            # O_PATH (Linux): también un fichero de solo escritura, como cgroup.kill
+            fd = os.open(name, (O_PATH if O_PATH is not None else os.O_RDONLY) | os.O_NOFOLLOW | O_CLOEXEC, dir_fd=pfd)
         finally:
             os.close(pfd)
-        if st.st_dev != self.dev:
-            raise ViewError(errno.EXDEV, "another filesystem on the way", rel)
-        return st
+        self._same(fd, rel)
+        try:
+            return os.fstat(fd)
+        finally:
+            os.close(fd)
 
     def exists(self, rel: str) -> bool:
         try:
@@ -227,16 +290,13 @@ class Root:
         if self.openat2:
             fd = openat2(self.fd, rel.strip("/"), os.O_RDONLY)
         else:
-            self._no_mount_on(rel)
             parent, _, name = rel.strip("/").rpartition("/")
             pfd = self._dir(parent)
             try:
                 fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | O_CLOEXEC, dir_fd=pfd)
             finally:
                 os.close(pfd)
-            if os.fstat(fd).st_dev != self.dev:
-                os.close(fd)
-                raise ViewError(errno.EXDEV, "another filesystem on the way", rel)
+            self._same(fd, rel)
         try:
             with os.fdopen(fd, "rb", closefd=False) as f:
                 return f.read(limit)

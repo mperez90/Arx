@@ -1281,7 +1281,7 @@ def arx_cgfiles(root: str = CGROUP, now: float | None = None, writer_mode: str |
     return value
 
 
-_cgfiles_view: dict = {"units": (), "verified": False, "real": False, "why": None}
+_cgfiles_view: dict = {"units": (), "verified": False, "real": False, "why": None, "core": ()}
 
 
 def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
@@ -1290,32 +1290,43 @@ def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
     from arx.modules import bpflsm
     out: dict[int, int] = {}
     seen: list[str] = []
+    core: set[int] = set()   # rev-cgvista N1: lo de cada unidad (no lo de sus cgroups de dentro), lo primero que se guarda
     with _cg_view(root) as (r, base, real):
         if r is None:
-            _cgfiles_view.update(units=(), verified=False, real=real, why=_cgroot.get("why") or "no cgroup2 root")
+            _cgfiles_view.update(units=(), verified=False, real=real, why=_cgroot.get("why") or "no cgroup2 root",
+                                 core=())
             return out
         for unit, role in PROTECTED_UNITS:
             for dirpath, files in r.walk(_rel(base, unit)):
+                top = dirpath == _rel(base, unit)
                 try:   # L3-6: el directorio (crear dentro un subcgroup lo niega el núcleo, mkdir_program)
-                    out[r.stat(dirpath).st_ino] = role
+                    ino = r.stat(dirpath).st_ino
                 except OSError:
                     continue
-                if dirpath == _rel(base, unit):
+                out[ino] = role
+                if top:
                     seen.append(unit)
+                    core.add(ino)
                 for name in bpflsm.CG_FILES:
                     if name in files:
                         try:   # los topes, con el rol que pid 1 puede tocar: systemd los vuelve a aplicar (bpflsm)
-                            out[r.stat(_rel(dirpath, name)).st_ino] = \
-                                bpflsm.ROLE_GATE if name in bpflsm.CG_ATTR_FILES else role
+                            ino = r.stat(_rel(dirpath, name)).st_ino
                         except OSError:
                             continue
+                        out[ino] = bpflsm.ROLE_GATE if name in bpflsm.CG_ATTR_FILES else role
+                        if top:
+                            core.add(ino)
         for name in ("cgroup.kill", "cgroup.freeze"):
             try:
-                out.setdefault(r.stat(_rel(base, name)).st_ino, bpflsm.ROLE_GUARD)
+                ino = r.stat(_rel(base, name)).st_ino
             except OSError:
                 continue
-        _cgfiles_view.update(units=tuple(seen), verified=r.checkable(), real=real, why=None)
+            out.setdefault(ino, bpflsm.ROLE_GUARD)
+            core.add(ino)
+        before = set(out)
         _cg_caps_above(r, base, out, writer_mode)
+        core |= set(out) - before
+        _cgfiles_view.update(units=tuple(seen), verified=r.checkable(), real=real, why=None, core=tuple(core))
     return out
 
 
@@ -1373,6 +1384,8 @@ def mount_namespaces(procs: dict[int, int]) -> list[int]:
 
 
 CGVIEW_TELL_S = 30.0           # una vista incompleta que dura más que esto se dice (un rearranque la deja segundos)
+CGVIEW_OWN = ("arx-gate.service", "arx.service")   # el cgroup del gate y el del guardián: sin verlos, crítico al momento
+CGVIEW_BLIND_N = 2             # el del guardián, en dos vistas seguidas (un reinicio suyo lo quita un instante)
 _UP_STATES = ("active", "reloading", "deactivating")
 
 
@@ -2577,16 +2590,19 @@ class Keeper:
         se dice si dura; y sobre qué y desde dónde no se monta."""
         files = arx_cgfiles(CGROUP)
         keep = not cgfiles_complete()
-        self.sg.protect_files(files, keep=keep)
+        self.sg.protect_files(files, keep=keep, core=_cgfiles_view.get("core") or ())
         self._cgview_event(keep)
         if getattr(self.sg, "mounts_guarded", None):
             self.sg.protect_mounts(cg_mount_points(), mount_namespaces(procs))
 
     def _cgview_event(self, keep: bool, now: float | None = None) -> None:
         """cgvista (M1): una vista del árbol de cgroups que no se puede comprobar, o sin el directorio de una unidad de
-        Arx en marcha, más de CGVIEW_TELL_S seguidos: se dice una vez por episodio (lo protegido se conserva)."""
+        Arx en marcha, más de CGVIEW_TELL_S seguidos: se dice una vez por episodio (lo protegido se conserva).
+        rev-cgvista (C3): sin la raíz de cgroup2, o sin el cgroup del propio gate o el del guardián en marcha (dos
+        vistas seguidas: un reinicio del guardián lo quita un instante), en crítico y en el acto: no puede protegerlos."""
         now = time.monotonic() if now is None else now
         st = self.__dict__.setdefault("_cgview", {"since": None, "told": False})
+        self._cgview_blind()
         if not keep:
             st.update(since=None, told=False)
             return
@@ -2600,6 +2616,33 @@ class Keeper:
         with self.lock:
             self.events.append({"at": time.time(), "action": "self_cgroup_view", "missing": missing,
                                 "verified": bool(v.get("verified")), "why": v.get("why")})
+
+    def _cgview_blind(self) -> None:
+        v = _cgfiles_view
+        st = self.__dict__.setdefault("_cgblind", {"n": {}, "told": None})
+        if not v.get("real"):
+            return
+        units = set(v.get("units") or ())
+        rootless = v.get("why") is not None and not units
+        expected = set(_cg_expected())
+        blind = [] if not rootless else ["cgroup2"]
+        for unit in CGVIEW_OWN:
+            if unit in expected and unit not in units:
+                st["n"][unit] = st["n"].get(unit, 0) + 1
+                if unit == CGVIEW_OWN[0] or st["n"][unit] >= CGVIEW_BLIND_N:
+                    blind.append(unit)
+            else:
+                st["n"].pop(unit, None)
+        key = tuple(sorted(blind))
+        if not blind:
+            st["told"] = None
+            return
+        if st["told"] == key:
+            return
+        st["told"] = key
+        with self.lock:
+            self.events.append({"at": time.time(), "action": "self_cgroup_blind", "missing": list(key),
+                                "why": v.get("why")})
 
     def _identity_events(self, procs: dict[int, int]) -> None:
         """Verificación N1 y N2: un MainPID que systemd da y no es Arx, y un proceso de Arx fuera de su cgroup. Se apunta
@@ -4702,6 +4745,7 @@ class Keeper:
                      # cgvista: la vista del árbol de cgroups (arx doctor y el lab)
                      "cgview": {"units": list(_cgfiles_view.get("units") or ()),
                                 "verified": bool(_cgfiles_view.get("verified")),
+                                "root": getattr(_cgroot.get("root"), "how", None),
                                 "why": getattr(_cgroot.get("root"), "why", None) or _cgroot.get("why"),
                                 "keep": (getattr(self, "_cgview", None) or {}).get("since") is not None,
                                 "mounts": list(getattr(self.sg, "mounts_guarded", None) or []) if self.sg else []},
@@ -8169,6 +8213,15 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("only Arx tells systemd its main process. Find and stop that process"),
                         "target": {"pid": e.get("pid")},
                         "fp_key": f"self_tamper|forged|{e.get('unit')}|{e.get('pid')}"})
+        elif a == "self_cgroup_blind":   # rev-cgvista (C3)
+            what = ", ".join(e.get("missing") or []) or "?"
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("Arx's gate does not see the cgroup of {what} in the cgroup tree: it cannot "
+                                     "protect it in the kernel", what=what),
+                        "why": tr("the gate reads its own cgroup and the guardian's from the root of cgroup2, and they "
+                                  "are running. Something mounted over the tree or a changed tree. Look at:  "
+                                  "findmnt -R /sys/fs/cgroup"),
+                        "fp_key": f"self_tamper|cgblind|{what}"})
         elif a == "self_cgroup_view":   # cgvista (M1)
             what = ", ".join(e.get("missing") or []) or (tr("the view cannot be checked without crossing mounts")
                                                          if not e.get("verified") else "—")
