@@ -946,6 +946,11 @@ def config_suspicious(old: dict | None, new: dict | None) -> list[str]:
             if a.get(k) != b.get(k) and not _free_change(k, a.get(k), b.get(k), k in b, schema)]
 
 
+def _accounts_body(snap: dict | None) -> str | None:
+    from arx import accounts
+    return accounts.body_print(snap)
+
+
 def _accounts_print(snap: dict | None) -> str | None:
     from arx import accounts
     return accounts.snapshot_print(snap)
@@ -6127,6 +6132,7 @@ class Keeper:
                      "last_window": self.last_window, "word": word_print(self.word),
                      "unit_limits": dict(self.auth.get("unit_limits") or {}),
                      "accounts": _accounts_print(self.accts), "started": self.started,
+                     "accounts_body": _accounts_body(self.accts),
                      "trusted": getattr(self, "trusted", None),
                      "distrusted": getattr(self, "distrust", None) is not None, "vouchers": self._vouchers(),
                      # lo escrito: lo que el guardián puede quitar (nada mientras están devueltos para una bajada)
@@ -6315,7 +6321,17 @@ class Keeper:
             return {"ok": False, "why": why, "wait": info.get("wait") or 0, "channel": channel}
         with self.state_lock:
             token, until = self._issue(name, perm, str(req.get("action") or ""), channel, info, pid)
-        if not self._persist_auth(now=resting) and resting:
+            # una cuenta «pendiente» que acaba de dar su código bueno (la misma prueba que la activa en accounts.json):
+            # activa también en lo que el gate tiene, y sellado ya con el código gastado. Así la activación no se
+            # pierde si el gate se reinicia antes del anuncio, ni queda la foto en «pendiente» con el disco activo
+            a = (self.accts.get("accounts") or {}).get(name)
+            activated = info.get("factor") == "totp" and isinstance(a, dict) and a.get("status") == "pending"
+            if activated:
+                self.accts = {**self.accts, "accounts": {**self.accts["accounts"], name: {**a, "status": "active"}}}
+                self._accts_vouched = True
+        if activated:
+            self._event("self_account_activated", peer=pid, account=name, channel=channel)
+        if not self._persist_auth(now=resting or activated) and resting:
             with self.state_lock:
                 self.grants.pop(token, None)
             return {"ok": False, "why": self._rest_why(), "wait": 0}
@@ -7510,7 +7526,8 @@ class Keeper:
             disk = self._sent_accounts({"accounts": content})
             mine = self.accts
             what = sorted(n for n in set(disk["accounts"]) | set(mine.get("accounts") or {})
-                          if disk["accounts"].get(n) != (mine.get("accounts") or {}).get(n)) + \
+                          if disk["accounts"].get(n) != (mine.get("accounts") or {}).get(n)
+                          and not _only_activated(disk["accounts"].get(n), (mine.get("accounts") or {}).get(n))) + \
                 [k for k in sorted(set(disk.get("doc") or {}) | set(mine.get("doc") or {}))
                  if (disk.get("doc") or {}).get(k) != (mine.get("doc") or {}).get(k)]
             if what:
@@ -8530,6 +8547,36 @@ def arx_bpf_ids() -> set[int]:
         return {int(i) for i in config.read_json(config.state_dir() / IDS_FILE, []) or []}
     except (TypeError, ValueError):
         return set()
+
+
+def gate_holds_accounts(timeout: float = 5.0, sleep=time.sleep) -> bool:
+    """Antes de reiniciar el gate: ¿tiene ya (sellado) lo que hay en accounts.json? Con tope. True sin cuentas, sin gate
+    que conteste (nada que perder en él) o cuando coincide."""
+    from arx import accounts
+    if not accounts.exist():
+        return True
+    deadline = time.monotonic() + timeout
+    while True:
+        st = ask_gate({"op": "status"}, timeout=2.0) or {}
+        if not st or not st.get("accounts"):
+            return True
+        if "accounts_body" not in st:
+            return True                  # un gate de antes, que no lo dice: como hasta ahora
+        try:
+            if st.get("accounts_body") == accounts.body_print(accounts.snapshot()):
+                return True
+        except Exception as _err:  # noqa: BLE001 - sin poder leer las cuentas: no se reinicia a ciegas
+            vitals.swallowed("selfprotect.gate_holds_accounts", _err)
+        if time.monotonic() >= deadline:
+            return False
+        sleep(0.25)
+
+
+def _only_activated(read, held) -> bool:
+    """¿La cuenta que leyó la orden y la que tiene el gate solo difieren en que el gate ya la activó (su código bueno,
+    visto por él)? Lo leído, un paso por detrás: no es un cambio de nadie."""
+    return isinstance(read, dict) and isinstance(held, dict) and read.get("status") == "pending" \
+        and held.get("status") == "active" and {**read, "status": None} == {**held, "status": None}
 
 
 def _peer_pid(c: socket.socket) -> int | None:
