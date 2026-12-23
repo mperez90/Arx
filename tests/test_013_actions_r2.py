@@ -271,6 +271,46 @@ class Rationing(Isolated):
                          {"ssh_key_add", "task_change", "service_create", "port_open", "container_cmd"})
         self.assertNotIn("many", [a["what"] for a in out])
 
+    def test_the_last_program_before_root_is_never_left_out(self):
+        """20 written, 20 decoys of distinct hashes, then the exploit, then root in that same session."""
+        t = T0
+        acts = [actionlog.action("exec_file", actionlog.who_session(1001, 9, euid=1001),
+                                 {"path": f"/tmp/w/d{i}", "sha256": f"{i:064d}"}, t + i * 0.01, "strong",
+                                 ["kernel_session"], None, src="test", now=t) for i in range(40)]
+        acts.append(actionlog.action("exec_file", actionlog.who_session(1001, 9, euid=1001),
+                                     {"path": "/tmp/w/pwnkit", "sha256": "e" * 64}, t + 1, "strong",
+                                     ["kernel_session"], None, src="test", now=t))
+        root = actionlog.action("file_write", actionlog.who_session(1001, 9, euid=0), {"path": "/etc/passwd"},
+                                t + 2, "strong", ["kernel_audit"], None, src="test", now=t)
+        out, _ = self.sweep(acts + [root], t + 3)
+        written = [a["object"].get("path") for a in out if a["what"] == "exec_file"]
+        self.assertIn("/tmp/w/pwnkit", written)
+        pw = [a for a in out if a["object"].get("path") == "/tmp/w/pwnkit"][0]
+        self.assertIn("before_root", pw["why"])
+
+    def test_and_also_when_root_comes_in_a_later_sweep(self):
+        t = T0
+        acts = [actionlog.action("exec_file", actionlog.who_session(1001, 9, euid=1001),
+                                 {"path": f"/tmp/w/d{i}", "sha256": f"{i:064d}"}, t + i * 0.01, "strong",
+                                 ["kernel_session"], None, src="test", now=t) for i in range(25)]
+        out, _ = self.sweep(acts, t + 1)
+        self.assertNotIn("/tmp/w/d24", [a["object"].get("path") for a in out if a["what"] == "exec_file"])
+        root = actionlog.action("sudo", actionlog.who_session(1001, 9, euid=0), {"command": "id"}, t + 40,
+                                "strong", ["kernel_audit"], None, src="test", now=t + 40)
+        out, _ = self.sweep([root], t + 41)
+        self.assertIn("/tmp/w/d24", [a["object"].get("path") for a in out if a["what"] == "exec_file"])
+
+    def test_a_many_line_keeps_the_first_and_the_last_and_counts_distinct(self):
+        acts = [actionlog.action("exec_file", actionlog.who_session(1001, 9, euid=1001),
+                                 {"path": f"/tmp/f/x{i}", "sha256": f"{i:064d}"}, T0, "strong",
+                                 ["kernel_session"], None, src="test", now=T0) for i in range(60)]
+        out, _ = self.sweep(acts, T0)
+        many = [a for a in out if a["what"] == "many"][0]["object"]
+        self.assertEqual((many["n"], many["distinct"]), (40, 40))
+        self.assertIn("/tmp/f/x20", many["paths"])           # the first ones after the burst
+        self.assertIn("/tmp/f/x59", many["paths"])           # and the last ones: decoys go before
+        self.assertLessEqual(len(many["paths"]), actionlog.MANY_KEEP)
+
     def test_a_many_line_keeps_the_distinct_paths_and_hashes(self):
         acts = [actionlog.action("exec_file", actionlog.who_session(1001, 9, euid=1001),
                                  {"path": f"/tmp/f/x{i % 3}", "sha256": f"{i % 3}" * 64}, T0, "strong",

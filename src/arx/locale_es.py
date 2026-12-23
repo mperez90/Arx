@@ -11445,4 +11445,6 @@ ES = {
         "Arx · registro de acciones por cuenta: ocupa {mb} MiB de su tope de {cap} MiB ({pct} %). Pasado el tope, se van primero los programas que cuentas sin privilegios ejecutaron desde donde cualquiera puede dejar uno (los de quien inunda antes que los de nadie) y luego los días que llegaron a su plazo; el resto se queda hasta su plazo. Para guardarlo todo: sube el tope (arx config set actions.max_mb N) o saca lo vencido (arx users expired).",
     "Arx · account action log: it reached its size cap of {cap} MiB. It took out {lines} line(s) of programs run without privileges from where anyone can drop one, and {n} day(s) that had reached their {d} days of retention; the rest stays. Which lines and days they were stays in the chain. To avoid it: arx config set actions.max_mb N":
         "Arx · registro de acciones por cuenta: llegó a su tope de {cap} MiB. Quitó {lines} línea(s) de programas ejecutados sin privilegios desde donde cualquiera puede dejar uno y {n} día(s) que habían llegado a sus {d} días de plazo; el resto se queda. Qué líneas y qué días eran queda en la cadena. Para evitarlo: arx config set actions.max_mb N",
+    "the last program that session ran before it went to root: never left out":
+        "el último programa que ejecutó esa sesión antes de pasar a root: nunca se deja fuera",
 }
