@@ -1384,7 +1384,7 @@ class _PortStop(Actuator):
             exe = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
             quarantine.quarantine_file(exe, source=f"/proc/{pid}/exe", remove=False)
         except Exception as _err:  # noqa: BLE001 - the copy is evidence: stopping it does not wait for it
-            vitals.swallowed("actuators._PortStop.apply", _err)
+            vitals.swallowed("response._PortStop.apply", _err)
         return bool(_base._signal(pid, signal.SIGTERM, **kw)) and bool(_base._signal(pid, signal.SIGCONT, **kw))
 
     def revert(self, rv):
