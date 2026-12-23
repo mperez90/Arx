@@ -151,6 +151,19 @@ class TheSlowLaunchOfSystemd252(_Launch):
         self.main[UNIT] = 500
         self.assertEqual(selfprotect._main_pid(UNIT), 500)
 
+    def test_exec_main_start_is_not_a_ceiling(self):
+        """rev-lanzamiento (r8): root mueve ExecMainStart con MAINPID= (en systemd 249, a la hora del aviso). Si contara
+        como techo, un cgroup con horas posteriores al lanzamiento (un fichero de control nuevo, un touch) entraría en
+        el tramo y el de verdad saldría «de antes»."""
+        self.rocky()
+        self.show[UNIT]["ExecMainStartTimestampMonotonic"] = str(int((self.IE + 10.0) * 1e6))
+        self.show[UNIT]["ExecMainStartTimestamp"] = str(int((self.IE + 10.0 + OFF) * 1e6))
+        self.cgroup(self.IE + 5.0)
+        self.proc(500, self.IE - 0.0550)
+        self.main[UNIT] = 500
+        self.assertEqual(selfprotect._main_pid(UNIT), 500)
+        self.assertNotIn("ExecMainStartTimestamp", selfprotect.LAUNCH_CEIL)
+
     def test_a_clock_step_back_during_the_launch_never_makes_it_later(self):
         """El reloj de pared retrocede 30 ms entre la creación del cgroup y la salida de «inactive»: con el desfase de
         la salida, el cgroup parecería creado 30 ms más tarde, después del fork."""
@@ -217,8 +230,45 @@ class ProcessesBornBeforeTheLaunch(_Launch):
         self.proc(500, 510.0, OTHER_ARGV)          # el rearrancado (con otro ExecStart)
         self.main[UNIT] = 500
         self.proc(950, 499.0)                       # nacido antes de la muerte del anterior
-        self.assertAlmostEqual(selfprotect._launch_anchor(UNIT), 500.0, places=5)
+        self.assertAlmostEqual(selfprotect._launch_anchor(UNIT), 510.060 - selfprotect.LAUNCH_MAX_S, places=5)
         self.assertEarly(950)
+
+    def test_without_the_condition_check_the_launch_bounds_it(self):
+        """rev-lanzamiento (L1): sin ConditionTimestamp, el suelo es la muerte del anterior, RestartSec (10 s) antes
+        del fork. Lo acota la entrada en «active» de este lanzamiento (Type=simple): uno nacido 5 s antes es de antes."""
+        self.systemd(InactiveExitTimestamp=100.060, ActiveExitTimestamp=500.0, ActiveEnterTimestamp=510.060)
+        self.cgroup(100.0003)                       # el que sobrevive
+        self.proc(500, 510.0, OTHER_ARGV)
+        self.main[UNIT] = 500
+        self.proc(950, 505.0)
+        self.assertEarly(950)
+
+    def test_and_the_real_one_without_it_keeps_its_identity(self):
+        self.systemd(InactiveExitTimestamp=100.060, ActiveExitTimestamp=500.0, ActiveEnterTimestamp=510.060)
+        self.cgroup(100.0003)
+        self.proc(500, 510.0)
+        self.main[UNIT] = 500
+        self.assertEqual(selfprotect._main_pid(UNIT), 500)
+
+    def test_a_notify_unit_is_not_bounded_by_ready(self):
+        """Type=notify: «active» es READY, segundos después del fork; acotar con ella dejaría al gate de verdad «de
+        antes». Rearranque automático de systemd 252, sin la comprobación de condiciones."""
+        gate = "arx-gate.service"
+        self.systemd(gate, "notify", InactiveExitTimestamp=100.060, ActiveExitTimestamp=500.0,
+                     ActiveEnterTimestamp=505.2)
+        self.cgroup(100.0003, unit=gate)
+        self.proc(600, 502.0, GATE_ARGV)            # READY llega 3,2 s después
+        self.main[gate] = 600
+        self.assertEqual(selfprotect._main_pid(gate), 600)
+
+    def test_nor_a_simple_unit_with_exec_start_post(self):
+        """Con ExecStartPost, «active» llega cuando acaba: tampoco acota."""
+        self.systemd(InactiveExitTimestamp=100.060, ActiveExitTimestamp=500.0, ActiveEnterTimestamp=515.0)
+        self.show[UNIT]["ExecStartPost"] = "{ path=/bin/true ; argv[]=/bin/true ; ignore_errors=no }"
+        self.cgroup(100.0003)
+        self.proc(500, 510.0)
+        self.main[UNIT] = 500
+        self.assertEqual(selfprotect._main_pid(UNIT), 500)
 
     def test_and_the_real_one_restarted_keeps_its_identity(self):
         self.systemd(ConditionTimestamp=99.9997, InactiveExitTimestamp=100.060, ActiveExitTimestamp=500.0,

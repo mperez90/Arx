@@ -788,12 +788,18 @@ LAUNCH_TOL_S = 0.05
 #     MONOTONIC que el propio systemd midió en el suelo y en el techo, el mayor de los dos (un salto del reloj durante
 #     el lanzamiento solo puede adelantarla, nunca retrasarla). Solo vale dentro de [suelo, techo]: un cgroup que
 #     sobrevive a un rearranque (systemd < 254 no lo borra en un rearranque automático; tampoco uno con procesos que no
-#     salieron) queda por debajo del suelo, y una hora movida con touch o un cgroup creado de nuevo, fuera.
+#     salieron) queda por debajo del suelo, y una hora movida con touch o un cgroup creado de nuevo, fuera. Y el LSM
+#     del gate niega a quien no es Arx cambiar esas horas (inode_setattr: bpflsm.setattr_program).
 # Nacer antes del ancla es nacer antes de que existiera este lanzamiento: «de antes». Sin suelo (systemd no lo dice),
 # la regla de antes (LAUNCH_TOL_S antes de la salida de «inactive»).
+# rev-lanzamiento (L1): sin la comprobación de condiciones, el suelo de último recurso puede ser la muerte del proceso
+# anterior, RestartSec antes del fork. El ancla nunca queda más de LAUNCH_MAX_S antes de la primera hora de systemd de
+# justo después del fork de este lanzamiento: la salida de «inactive», si no es anterior al suelo; y con Type=simple sin
+# ExecStartPost, la entrada en «active» (llega al lanzarlo). No la de un Type=notify: «active» es READY, segundos después.
 LAUNCH_FLOOR = ("ConditionTimestamp", "InactiveEnterTimestamp", "ActiveExitTimestamp")
 LAUNCH_CEIL = ("InactiveExitTimestamp", "ActiveEnterTimestamp")
 LAUNCH_PROPS = tuple(f"{k}{m}" for k in LAUNCH_FLOOR + LAUNCH_CEIL for m in ("", "Monotonic"))
+LAUNCH_MAX_S = 1.0             # lo más que va el fork por delante de esa hora (medido: 0,2-101 ms)
 
 
 def _cgroup_born(unit: str) -> float | None:
@@ -810,7 +816,7 @@ def _cgroup_born(unit: str) -> float | None:
 def _launch_anchor(unit: str) -> float | None:
     """La hora de antes del fork de este lanzamiento de la unidad, en segundos del reloj monotónico (ver arriba); None
     si systemd no da con qué."""
-    sh = _systemd_show(unit, LAUNCH_PROPS)
+    sh = _systemd_show(unit, LAUNCH_PROPS + ("Type", "ExecStartPost"))
 
     def stamp(key):
         try:
@@ -832,12 +838,18 @@ def _launch_anchor(unit: str) -> float | None:
     if not floors:
         return None
     floor = max(floors, key=lambda f: f[0])
+    anchor = floor[0]
     born = _cgroup_born(unit)
     if born is not None and floor[1] is not None and ceil[1] is not None:
         at = born - max(floor[1], ceil[1])         # con el desfase mayor: la conversión nunca la retrasa
         if floor[0] <= at <= ceil[0]:
-            return at
-    return floor[0]
+            anchor = at
+    after = [s[0] for s in (stamp("InactiveExitTimestamp"),) if s and s[0] >= floor[0]]
+    if str(sh.get("Type") or "") == "simple" and not str(sh.get("ExecStartPost") or "").strip():
+        after += [s[0] for s in (stamp("ActiveEnterTimestamp"),) if s and s[0] >= floor[0]]
+    if after:
+        anchor = max(anchor, min(after) - LAUNCH_MAX_S)
+    return anchor
 
 
 def _born_early(pid: int, times: tuple, anchor: float | None = None) -> bool:
