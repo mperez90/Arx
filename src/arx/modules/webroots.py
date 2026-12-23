@@ -204,13 +204,14 @@ def _web_uids(now: float | None = None) -> set[int]:
 
 
 def signature(path: str, root: str | None = None) -> bool:
-    try:
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | getattr(os, "O_NOFOLLOW", 0))
-    except OSError:
+    # 0.1.3 (F2 review): the web root is www-data's: a directory on the way swapped for a link to /dev made Arx open
+    # a device as root. Held first without opening it, and only a regular file is reopened
+    from arx.modules import safepath
+    got = safepath.open_regular(path, strict=False)
+    if got is None:
         return False
+    fd = got[0]
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return False
         data = os.read(fd, READ_MAX)
     except OSError:
         return False

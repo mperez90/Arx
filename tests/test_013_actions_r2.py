@@ -1,0 +1,640 @@
+"""0.1.3 · F2, second round: the account action log under load and when the identity can be steered.
+
+  · the chain: every new chain is an incident, compared with the last one the incident log knows; a day that is gone
+    counts as removed only with its sealed line AND its incident; the seal checked by the key (the gate's, when it
+    holds one for this chain);
+  · what is never lost: what changes the system is never rationed; what an account does without privileges is, per
+    account and day, so nobody pushes out someone else's lines; what a source could not keep is a sealed line with
+    its count and account; the size cap takes low value out first, and the flooder's first;
+  · reading programs: by inode, from a cache, within a budget per sweep, and never opening anything but a regular file;
+  · who: a changed loginuid, a scheduled job, systemd-run, a container, systemctl of another session;
+  · secrets: useradd -p and vault login redacted, no copy of a file with a secret, the export on the disk before the
+    days go, mail without encryption only after saying it and asking;
+  · holes: a sealed mark when the guard starts again and when the log is turned off and on.
+Runs with:  python3 scripts/run_tests.py
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import contextlib  # noqa: E402
+import io  # noqa: E402
+import json  # noqa: E402
+import stat  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+from contextlib import redirect_stdout  # noqa: E402
+from pathlib import Path  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from arx import config  # noqa: E402
+from arx.modules import actionlog, logchain, sessexec  # noqa: E402
+from test_013_actions import DAY, T0, Isolated, key_line  # noqa: E402
+
+EMPTY = {n: (lambda st, now, out: None) for n in ("_from_execs", "_from_audit", "_from_dpkg", "_from_files",
+                                                  "_from_accounts", "_from_ports", "_from_containers",
+                                                  "_from_webroots")}
+
+
+@contextlib.contextmanager
+def fake_gatesign(ask):
+    """The gate's signer as this log sees it (ask, held), for a gate that offers the chain of this log."""
+    import types
+
+    import arx.modules
+    mod = types.ModuleType("arx.modules.gatesign")
+    mod.ask = ask
+    mod.held = lambda: True
+    with mock.patch.dict(sys.modules, {"arx.modules.gatesign": mod}), \
+            mock.patch.object(arx.modules, "gatesign", mod, create=True):
+        yield mod
+
+
+def run_of(uid, ses, path, t, euid=None):
+    return actionlog.action("exec_file", actionlog.who_session(uid, ses, euid=uid if euid is None else euid),
+                            {"path": path}, t, "strong", ["kernel_session"], None, src="test", now=t)
+
+
+# ── the chain ────────────────────────────────────────────────────────────────
+class ChainStarts(Isolated):
+    def test_the_first_chain_is_an_incident_and_a_second_names_the_first(self):
+        actionlog.append([self.act()], now=T0)
+        first = [r for r in self.recorded if r["kind"] == "actions_chain_start"]
+        self.assertEqual((len(first), first[0]["sev"], first[0]["had"]), (1, "info", None))
+        cid = actionlog.load_chain()["id"]
+        # everything of the log gone: state, key and files. The incident log still knows the chain
+        for n in os.listdir(config.state_dir()):
+            if n.startswith("actions"):
+                os.unlink(config.state_dir() / n)
+        actionlog.append([self.act()], now=T0 + 10)
+        second = [r for r in self.recorded if r["kind"] == "actions_chain_start"][-1]
+        self.assertEqual((second["sev"], second["had"]), ("high", cid))
+        self.assertEqual([t["what"] for t in actionlog.take_tamper()], ["restart"])
+
+    def test_verify_says_the_anchored_chain_is_gone(self):
+        actionlog.append([self.act()], now=T0)
+        self.recorded.clear()
+        actionlog._rec(actionlog.anchor_tick(T0 + 1))
+        old = actionlog.load_chain()["id"]
+        for n in os.listdir(config.state_dir()):
+            if n.startswith("actions"):
+                os.unlink(config.state_dir() / n)
+        with mock.patch.object(actionlog, "last_known_chain", return_value=None):
+            actionlog.append([self.act()], now=T0 + 10)    # as if the start were not compared
+        r = actionlog.verify()
+        self.assertFalse(r["ok"])
+        self.assertTrue(any(old in p for p in r["problems"]), r["problems"])
+        got = actionlog.quick_check(T0 + 20)
+        self.assertIn("restart", [g["what"] for g in got])
+
+    def test_a_day_counts_as_removed_only_with_its_sealed_line_and_its_incident(self):
+        for d in range(3):
+            actionlog.append([self.act(t=T0 + d * DAY)], now=T0 + d * DAY)
+        segs = actionlog.load_chain()["segs"]
+        actionlog.remove(segs[:1], "delete", by="m", now=T0 + 3 * DAY)
+        self.assertTrue(actionlog.verify()["ok"])
+        sealed, comp = actionlog._sealed_removals(actionlog.disk_files())
+        with mock.patch.object(actionlog, "_sealed_removals", return_value=({}, comp)):
+            self.assertFalse(actionlog.verify()["ok"])      # the chain does not say so
+        inc = actionlog._incident_view()
+        with mock.patch.object(actionlog, "_incident_view", return_value=({}, *inc[1:])):
+            self.assertFalse(actionlog.verify()["ok"])      # the witness does not have it
+
+    def test_a_day_deleted_by_hand_is_a_cut(self):
+        for d in range(3):
+            actionlog.append([self.act(t=T0 + d * DAY)], now=T0 + d * DAY)
+        os.unlink(config.state_dir() / actionlog.load_chain()["segs"][0]["name"])
+        r = actionlog.verify()
+        self.assertFalse(r["ok"])
+
+    def test_the_seal_of_the_last_line_is_checked(self):
+        actionlog.append([self.act(), self.act(command="ls")], now=T0)
+        lines = actionlog.live_path().read_bytes().split(b"\n")
+        last = json.loads(lines[-2])
+        last["logchain"]["mac"] = "0" * 64
+        lines[-2] = json.dumps(last, separators=(",", ":"), ensure_ascii=False).encode()
+        actionlog.live_path().write_bytes(b"\n".join(lines))
+        r = actionlog.verify()
+        self.assertFalse(r["ok"])
+        self.assertTrue(any("sello" in p for p in r["problems"]), r["problems"])
+
+    def test_an_unreadable_key_never_starts_a_new_chain(self):
+        actionlog.append([self.act()], now=T0)
+        cid = actionlog.load_chain()["id"]
+        import errno
+        real = os.open
+
+        def refuse(path, *a, **k):
+            if str(path) == str(actionlog._key_path()):
+                raise PermissionError(errno.EACCES, "denied")
+            return real(path, *a, **k)
+        with mock.patch("os.open", side_effect=refuse):
+            with self.assertRaises(actionlog.KeyUnreadable):
+                actionlog.append([self.act()], now=T0 + 1)
+        self.assertEqual(actionlog.load_chain()["id"], cid)
+
+    def test_with_the_gate_holding_the_key_it_seals_and_checks(self):
+        """A gate that offers this chain: the lines are sealed by it, in batches, and checked through it."""
+        import hashlib
+        import hmac as _hmac
+        secret = b"k" * 32
+        calls = []
+
+        def ask(op, **kw):
+            calls.append(op)
+            if op == "lc_state":
+                return {"ep": 0, "chains": ["incidents", "actions"]}
+            if op == "lc_genesis":
+                return {}
+            if op == "lc_seal":
+                b = kw["body"]
+                seq, head, out = b["seq"], b["head"], []
+                for e, _x in b["items"]:
+                    ch = {"seq": seq + 1, "ep": b["ep"], "prev": head}
+                    body = {**e, "logchain": ch}
+                    ch["mac"] = _hmac.new(secret, logchain.canonical(body), hashlib.sha256).hexdigest()
+                    out.append(dict(ch))
+                    seq, head = seq + 1, logchain.head_of({**body, "logchain": ch})
+                return {"chains": out}
+            if op == "lc_check":
+                res = []
+                for body in kw["body"]["bodies"]:
+                    ch = dict(body["logchain"])
+                    mac = ch.pop("mac")
+                    want = _hmac.new(secret, logchain.canonical({**body, "logchain": ch}), hashlib.sha256)
+                    res.append(_hmac.compare_digest(mac, want.hexdigest()))
+                return {"checks": res}
+            raise AssertionError(op)
+        with mock.patch.object(actionlog, "_gate_seals", return_value=True), fake_gatesign(ask):
+            actionlog.append([self.act(), self.act(command="ls")], now=T0)
+            self.assertFalse((config.state_dir() / actionlog.KEY).exists())    # no key on the disk
+            r = actionlog.verify()
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["seals"], 3)
+        self.assertIn("lc_seal", calls)
+        self.assertIn("lc_check", calls)
+
+    def test_a_gate_that_seals_another_place_in_the_chain_is_refused(self):
+        def ask(op, **kw):
+            if op == "lc_state":
+                return {"ep": 0, "chains": ["actions"]}
+            if op == "lc_seal":
+                return {"chains": [{"seq": 99, "ep": 0, "prev": "x", "mac": "y"} for _ in kw["body"]["items"]]}
+            return {}
+        with mock.patch.object(actionlog, "_gate_seals", return_value=True), fake_gatesign(ask):
+            with self.assertRaises(actionlog.GateRefused):
+                actionlog.append([self.act()], now=T0)
+        self.assertFalse(actionlog.live_path().exists() and actionlog.live_path().stat().st_size)
+
+
+# ── what is never lost ───────────────────────────────────────────────────────
+class Rationing(Isolated):
+    def sweep(self, acts, now):
+        st = actionlog.load_state()
+        out, flooded = actionlog._ration(st, acts, now)
+        actionlog._save_state(st)
+        return out, flooded
+
+    def test_past_its_daily_quota_an_account_is_counted_and_others_are_untouched(self):
+        flooded_all = []
+        n = 0
+        for sweep in range(30):                      # 30 sweeps of 10 runs in different folders
+            t = T0 + sweep * 30
+            acts = [run_of(1001, 9, f"/tmp/d{sweep}-{i}/x", t) for i in range(10)]
+            acts += [run_of(1000, 3, f"/tmp/a{sweep}/y", t)]
+            out, flooded = self.sweep(acts, t)
+            flooded_all += flooded
+            n += sum(1 for a in out if a["what"] == "exec_file" and a["who"]["user"] == "bob")
+            self.assertEqual(sum(1 for a in out if a["who"]["user"] == "alice"), 1)
+        self.assertEqual(n, actionlog.LOW_DAY_MAX)
+        self.assertEqual(set(flooded_all), {"bob"})
+        out, _ = self.sweep([], T0 + 30 * 30 + 3600)
+        many = [a for a in out if a["what"] == "many"]
+        self.assertEqual([(m["who"]["user"], m["object"]["why"], m["object"]["n"]) for m in many],
+                         [("bob", "quota", 300 - actionlog.LOW_DAY_MAX)])
+        self.assertEqual(self.sweep([], T0 + 30 * 30 + 3700)[0], [])     # said once
+
+    def test_what_an_account_does_to_its_own_things_has_its_own_quota(self):
+        def key_add(i, t):
+            return actionlog.action("ssh_key_add", actionlog.who_session(1001, 9, euid=1001),
+                                    {"path": "/home/bob/.ssh/authorized_keys", "fingerprint": f"fp{i}"}, t,
+                                    "strong", ["kernel_audit"], None, src="test", now=t)
+        out, flooded = self.sweep([key_add(i, T0) for i in range(actionlog.OWN_DAY_MAX + 50)], T0)
+        self.assertEqual(sum(1 for a in out if a["what"] == "ssh_key_add"), actionlog.OWN_DAY_MAX)
+        self.assertEqual(flooded, ["bob"])
+        root = actionlog.action("ssh_key_add", actionlog.who_session(1001, 9, euid=0),
+                                {"path": "/root/.ssh/authorized_keys", "fingerprint": "r"}, T0, "strong",
+                                ["kernel_audit"], None, src="test", now=T0)
+        sudo = self.act("sudo", user="alice", t=T0)
+        out, _ = self.sweep([root, sudo], T0 + 1)
+        self.assertEqual([a["what"] for a in out], ["ssh_key_add", "sudo"])      # with privileges: always
+
+    def test_the_quota_is_per_day(self):
+        for i in range(actionlog.LOW_DAY_MAX):
+            self.sweep([run_of(1001, 9, f"/tmp/q{i}/x", T0)], T0)
+        out, _ = self.sweep([run_of(1001, 9, "/tmp/z/x", T0 + DAY)], T0 + DAY)
+        self.assertEqual([a["what"] for a in out], ["exec_file"])
+
+    def test_a_flood_is_a_finding_once_a_day(self):
+        st = {}
+        got = actionlog._flood_findings(st, ["bob"], T0)
+        self.assertEqual([(f["kind"], f["sev"], f["target"]) for f in got], [("actions_flood", "med", {"user": "bob"})])
+        self.assertEqual(actionlog._flood_findings(st, ["bob"], T0 + 60), [])
+        self.assertEqual(len(actionlog._flood_findings(st, ["bob"], T0 + DAY + 1)), 1)
+        from arx import kinds
+        self.assertTrue(kinds.known("actions_flood"))
+
+    def test_what_the_sources_lost_is_a_sealed_line_with_its_account(self):
+        from arx.modules import sensors
+        sensors._action_lost.clear()
+        self.addCleanup(sensors._action_lost.clear)
+        sensors._exec_pending.clear()
+        self.addCleanup(sensors._exec_pending.clear)
+        with mock.patch.object(sensors, "EXEC_QUEUE_MAX", 2):
+            for i in range(5):
+                sensors._queue_action({"type": "EXEC", "auid": "1001", "path": f"/tmp/{i}"})
+        sessexec._dropped_by[1001] += 7
+        st = {"kernel_lost": 10}
+        with mock.patch("arx.modules.auditnl.status", return_value={"lost": 14}):
+            got = actionlog._lost_lines(st, T0)
+        lost = got[0]["lost"]
+        self.assertIn({"source": "auditd", "what": "exec", "user": "bob", "n": 3}, lost)
+        self.assertIn({"source": "sessions", "what": "exec", "user": "bob", "n": 7}, lost)
+        self.assertIn({"source": "kernel_audit", "what": "any", "user": None, "n": 4}, lost)
+        with mock.patch("arx.modules.auditnl.status", return_value={"lost": 14}):
+            self.assertEqual(actionlog._lost_lines(st, T0 + 30), [])
+
+    def test_a_flood_of_runs_never_pushes_out_the_tools(self):
+        for i in range(sessexec.CANDIDATES_MAX + 10):
+            sessexec._push({"kind": "file", "loginuid": 1001, "_m": float(i)})
+        sessexec._push({"kind": "svc", "loginuid": 1000, "_m": 1e9})
+        got = sessexec.take()
+        self.assertEqual(sum(1 for r in got if r["kind"] == "svc"), 1)
+        self.assertEqual(sessexec.take_dropped(), {1001: 10})
+
+    def test_a_full_disk_keeps_what_matters_and_counts_the_rest(self):
+        import errno
+
+        def src(st, now, out):
+            out.extend(run_of(1001, 9, f"/tmp/p{i}/x", now) for i in range(30))
+            out.append(self.act("account_create", account="x", uid=0, t=now))
+        with mock.patch.multiple(actionlog, **{**EMPTY, "_from_execs": src}), \
+                mock.patch.object(actionlog, "_gate_windows", return_value=[]), \
+                mock.patch.object(actionlog, "PENDING_MAX", 5):
+            actionlog.collect({}, now=T0)
+            with mock.patch.object(logchain, "_write_all", side_effect=OSError(errno.ENOSPC, "full")):
+                actionlog.collect({}, now=T0 + 30)
+            pend = actionlog.load_state()["pending"]
+        self.assertIn("account_create", [p.get("what") for p in pend])
+        lost = [p for p in pend if p.get("kind") == "actions_lost"]
+        self.assertEqual(lost[0]["lost"][0]["source"], "disk_full")
+        self.assertEqual(lost[0]["lost"][0]["user"], "bob")
+
+
+# ── reading programs ─────────────────────────────────────────────────────────
+class ReadingPrograms(Isolated):
+    def setUp(self):
+        super().setUp()
+        self.dir = tempfile.mkdtemp(dir=self.d)
+
+    def test_hard_links_are_read_once_and_the_budget_holds(self):
+        p = Path(self.dir) / "prog"
+        p.write_bytes(b"x" * 5000)
+        for i in range(5):
+            os.link(p, Path(self.dir) / f"l{i}")
+        reads = []
+        real = os.read
+        with mock.patch("os.read", side_effect=lambda fd, n: reads.append(n) or real(fd, n)):
+            shas = {actionlog._sha_of(str(Path(self.dir) / f"l{i}"))[0] for i in range(5)}
+        self.assertEqual(len(shas), 1)
+        self.assertEqual(len(reads), 2)              # one file read (and its end), not five
+        q = Path(self.dir) / "other"
+        q.write_bytes(b"y" * 5000)
+        actionlog._hash_left[0] = 100
+        sha, same, ident, why = actionlog._sha_of(str(q))
+        self.assertEqual((sha, why), (None, "hash_budget"))
+        self.assertEqual(ident, (q.stat().st_dev, q.stat().st_ino))
+
+    def test_a_folder_swapped_for_a_link_never_opens_what_is_not_a_regular_file(self):
+        target = Path(self.dir) / "dev"
+        target.mkdir()
+        os.mkfifo(target / "watchdog")                # opening a FIFO for reading would wait for a writer
+        os.symlink(target, Path(self.dir) / "x")
+        t = time.monotonic()
+        from arx.modules import users, webroots
+        real = os.open
+        opened = []
+
+        def spy(path, flags, *a, **k):
+            if str(path).endswith("watchdog") and not flags & getattr(os, "O_PATH", 0):
+                opened.append(path)      # opened for real, not only held
+            return real(path, flags, *a, **k)
+        with mock.patch("os.open", side_effect=spy):
+            self.assertEqual(actionlog._sha_of(str(Path(self.dir) / "x" / "watchdog"))[:3], (None, False, None))
+            self.assertEqual(users.read_text(str(Path(self.dir) / "x" / "watchdog")), (None, False))
+            self.assertIsNone(users._open_lines(str(Path(self.dir) / "x" / "watchdog")))
+            self.assertFalse(webroots.signature(str(Path(self.dir) / "x" / "watchdog")))
+        self.assertEqual(opened, [])
+        self.assertLess(time.monotonic() - t, 2.0)
+        (target / "prog").write_bytes(b"ok")
+        self.assertIsNotNone(actionlog._sha_of(str(Path(self.dir) / "x" / "prog"))[0])    # a regular one, read
+        self.assertEqual(users.read_text(str(Path(self.dir) / "x" / "prog"))[0], "ok")
+
+    def test_the_inode_that_ran_is_the_one_read(self):
+        p = Path(self.dir) / "prog"
+        p.write_bytes(b"a")
+        st = p.stat()
+        sha, same, _ident, _why = actionlog._sha_of(str(p), st.st_dev, st.st_ino)
+        self.assertTrue(sha and same)
+        sha, same, _ident, _why = actionlog._sha_of(str(p), st.st_dev, st.st_ino + 1)
+        self.assertEqual((sha, same), (None, False))
+
+    def test_an_audit_exec_is_tied_to_its_inode_only_if_it_is_the_one_read(self):
+        from arx.modules import sensors
+        rec = {"type": "EXEC", "t": T0, "path": "/tmp/m", "inode": "2", "auid": "1000", "ses": "3", "uid": "1000",
+               "euid": "1000", "pid": "9", "exe": "/tmp/m", "args": ["/tmp/m"]}
+        for ident, want in (((1, 2), "ab" * 32), ((1, 3), None)):
+            actionlog._exec_seen_d.clear()
+            out = []
+            with mock.patch.object(sensors, "poll_writers"), \
+                    mock.patch.object(sensors, "take_action_records", return_value=[rec]), \
+                    mock.patch.object(actionlog, "_sha_of", return_value=("ab" * 32, True, ident, None)):
+                actionlog._from_audit({}, T0 + 1, out)
+            self.assertEqual(out[0]["object"]["sha256"], want, ident)
+
+    def test_seen_execs_cost_the_same_with_many(self):
+        t = time.process_time()
+        for i in range(20000):
+            actionlog._exec_seen({}, f"/tmp/{i}", i, 1001, 9, T0)
+        self.assertLess(time.process_time() - t, 1.0)
+        self.assertTrue(actionlog._exec_seen({}, "/tmp/other-name", 5, 1001, 9, T0))   # same inode, same session
+        actionlog._exec_seen_prune(T0 + actionlog.EXEC_SEEN_S + 1)
+        self.assertEqual(len(actionlog._exec_seen_d), 0)
+
+
+# ── who ──────────────────────────────────────────────────────────────────────
+class WhoReally(Isolated):
+    def execs(self, recs, st=None):
+        st = {} if st is None else st
+        out = []
+        with mock.patch.object(sessexec, "take", return_value=recs), mock.patch.object(sessexec, "alive_check"), \
+                mock.patch.object(actionlog, "_sha_of", return_value=("ab" * 32, True, (1, 2), None)):
+            actionlog._from_execs(st, T0 + 1, out)
+        return out, st
+
+    def rec(self, **kw):
+        base = {"kind": "file", "exe": "/tmp/m", "pid": 9, "start": 5, "loginuid": 1000, "ses": 3, "euid": 1000,
+                "pinned": True, "dev": 1, "ino": 2, "size": 3, "t": T0, "boot": 50.0, "slice_uid": 1000}
+        return {**base, **kw}
+
+    def audit(self, recs, st):
+        from arx.modules import sensors
+        out = []
+        with mock.patch.object(sensors, "poll_writers"), mock.patch.object(sensors, "take_action_records",
+                                                                           return_value=recs):
+            actionlog._from_audit(st, T0 + 2, out)
+        return out
+
+    def test_a_loginuid_that_is_not_the_session_s_account_is_weak(self):
+        out, _ = self.execs([self.rec(loginuid=1000, slice_uid=1001)])
+        self.assertEqual(out[0]["certainty"], "weak")
+        self.assertIn("loginuid_changed", out[0]["why"])
+
+    def test_a_changed_loginuid_is_an_action_and_what_follows_is_weak(self):
+        st = {}
+        login = {"type": "LOGIN", "t": T0, "pid": "50", "uid": "0", "old_auid": "1001", "auid": "1000",
+                 "old_ses": "9", "ses": "12", "exe": "/usr/bin/python3", "changed": True, "scheduled": False}
+        out = self.audit([login], st)
+        self.assertEqual(out[0]["what"], "loginuid_change")
+        self.assertEqual((out[0]["who"]["user"], out[0]["object"]["to"]), ("bob", "alice"))
+        later = [actionlog.action("sudo", actionlog.who_session(1000, 12), {"command": "id"}, T0 + 5, "strong",
+                                  ["kernel_audit"], None, now=T0 + 5)]
+        actionlog._downgrade(st, later, T0 + 6)
+        self.assertEqual(later[0]["certainty"], "weak")
+        self.assertIn("loginuid_changed", later[0]["why"])
+        self.assertEqual(later[0]["who"]["loginuid_forged"]["from"], "bob")
+
+    def test_a_scheduled_job_is_weak_and_names_who_wrote_the_crontab(self):
+        st = {"cron_by": {"alice": {"user": "root", "at": "x", "certainty": "strong"}}}
+        self.audit([{"type": "LOGIN", "t": T0, "pid": "60", "uid": "0", "old_auid": "4294967295", "auid": "1000",
+                     "ses": "20", "exe": "/usr/sbin/cron", "changed": False, "scheduled": True}], st)
+        acts = [run_of(1000, 20, "/tmp/j/x", T0 + 3)]
+        actionlog._downgrade(st, acts, T0 + 4)
+        self.assertEqual(acts[0]["certainty"], "weak")
+        self.assertIn("scheduled", acts[0]["why"])
+        self.assertEqual(acts[0]["who"]["job_by"]["user"], "root")
+
+    def test_the_audit_login_record_is_read(self):
+        from arx.modules import sensors
+        ev = [f"type=LOGIN msg=audit({T0:.3f}:200): pid=50 uid=0 subj=unconfined old-auid=1001 auid=1000 tty=(none) "
+              "old-ses=9 ses=12 res=1",
+              f"type=SYSCALL msg=audit({T0:.3f}:200): arch=c000003e syscall=1 success=yes exit=4 pid=50 uid=0 "
+              'auid=1001 ses=9 comm="python3" exe="/usr/bin/python3"']
+        r = sensors._login_record(ev)
+        self.assertEqual((r["changed"], r["old_auid"], r["auid"], r["ses"]), (True, "1001", "1000", "12"))
+        ev2 = [ev[0].replace("old-auid=1001", "old-auid=4294967295"), ev[1]]
+        self.assertIsNone(sensors._login_record(ev2))          # a first login: the normal case
+        ev3 = [ev2[0], ev[1].replace("/usr/bin/python3", "/usr/sbin/cron")]
+        self.assertTrue(sensors._login_record(ev3)["scheduled"])
+
+    def test_sudo_with_no_login_session_is_not_strong(self):
+        out = self.audit([{"type": "USER_CMD", "t": T0, "auid": "4294967295", "ses": "4294967295", "uid": "0",
+                           "pid": "5", "res": "success", "cmd": "id", "exe": "/usr/bin/sudo"}], {})
+        self.assertEqual(out[0]["certainty"], "weak")
+        self.assertTrue(out[0]["who"]["service"])
+
+    def test_systemd_run_is_an_action_and_its_unit_s_writes_go_under_who_launched_it(self):
+        out, st = self.execs([self.rec(kind="run", exe="/usr/bin/systemd-run",
+                                       argv=["systemd-run", "--uid=alice", "--unit=job1", "/tmp/x"])])
+        self.assertEqual(out[0]["what"], "service_run")
+        self.assertEqual((out[0]["object"]["unit"], out[0]["object"]["runs_as"]), ("job1", "alice"))
+        w = {"at": T0 + 3, "auid": "4294967295", "uid": "1000", "pid": "77", "exe": "/usr/bin/tee"}
+        with mock.patch.object(actionlog, "_cgroup_of", return_value="/system.slice/job1.service"):
+            who, sure, why, _t = actionlog._no_login_who(st, "/etc/x", w, T0, T0 + 10, T0 + 3)
+        self.assertEqual((who["user"], sure), ("alice", "weak"))
+        self.assertEqual(why, ["names_object", "via_service"])
+        with mock.patch.object(actionlog, "_cgroup_of", return_value="/system.slice/nginx.service"):
+            who, sure, why, _t = actionlog._no_login_who(st, "/etc/x", w, T0, T0 + 10, T0 + 3)
+        self.assertEqual((who["user"], who["unit"], why), ("service:nginx.service", "nginx.service",
+                                                          ["kernel_service", "no_login"]))
+        self.assertEqual(who["runs_as"], "alice")
+
+    def test_a_container_write_goes_under_the_command_that_bound_the_folder(self):
+        out, st = self.execs([self.rec(kind="ctr", exe="/usr/bin/docker",
+                                       argv=["docker", "run", "-v", "/etc:/h", "alpine", "sh"])])
+        w = {"at": T0 + 3, "auid": "4294967295", "uid": "0", "pid": "88", "exe": "/bin/sh"}
+        with mock.patch.object(actionlog, "_cgroup_of", return_value=None):
+            who, sure, why, _t = actionlog._no_login_who(st, "/etc/sudoers.d/x", w, T0, T0 + 10, T0 + 3)
+            self.assertEqual((who["user"], sure, why), ("alice", "weak", ["names_object", "via_container"]))
+            # a service writing elsewhere while someone used docker: the service, not the docker user
+            who, _s, why, _t = actionlog._no_login_who(st, "/var/lib/x", w, T0, T0 + 10, T0 + 3)
+            self.assertTrue(who["service"])
+        with mock.patch.object(actionlog, "_cgroup_of", return_value="/system.slice/docker-ab12.scope"):
+            who, _s, why, _t = actionlog._no_login_who(st, "/var/lib/x", w, T0, T0 + 10, T0 + 3)
+        self.assertEqual((who["user"], why), ("alice", ["near_command", "via_container"]))
+        self.assertEqual(actionlog._ctr_mounts(["docker", "run", "--mount", "type=bind,source=/srv/a,target=/a",
+                                                "--volume=/b/:/b", "-v", "named:/c"]), ["/srv/a", "/b"])
+
+    def test_systemctl_of_another_session_counts_only_as_root_and_when_it_ended_well(self):
+        tool = {"t": T0, "tool": "systemctl", "units": ["web"], "who": actionlog.who_session(1001, 9),
+                "sure": "strong", "why": ["kernel_session"], "pid": 7, "start": 1}
+        match = lambda x: True  # noqa: E731
+        for euid, code, want in ((1001, 0, None), (0, 1, None), (0, 0, "strong"), (0, None, "weak")):
+            st = {"tools": [{**tool, "euid": euid}]}
+            with mock.patch.object(sessexec, "exit_of", return_value=code):
+                got = actionlog._tool_for(st, T0 - 1, T0 + 1, match, privileged=True)
+            self.assertEqual(got and got["sure"], want, (euid, code))
+            if want == "weak":
+                self.assertIn("tool_unconfirmed", got["why"])
+
+    def test_the_exit_code_comes_from_the_netlink_reader(self):
+        import struct
+
+        from arx.modules import execwatch
+
+        def msg(tid, tgid, code):
+            body = bytearray(52)
+            struct.pack_into("=I", body, 0, execwatch.CN_IDX_PROC)
+            struct.pack_into("=I", body, 20, execwatch.PROC_EVENT_EXIT)
+            struct.pack_into("=III", body, 36, tid, tgid, code)
+            return struct.pack("=IHHII", 16 + len(body), 0, 0, 0, 0) + bytes(body)
+        got = execwatch.parse_exit_codes(msg(70, 70, 256) + msg(71, 70, 0) + msg(80, 80, 0))
+        self.assertEqual(got, {70: 256, 80: 0})       # a thread's exit is not the process's
+        sessexec._tool_runs[(70, 1)] = {"exit": None, "_m": 0.0}
+        sessexec.observe_exit(70, 256)
+        self.assertEqual(sessexec.exit_of(70, 1), 256)
+
+    def test_a_service_is_listed_under_the_service_never_under_the_account_it_runs_as(self):
+        w = actionlog.who_service(1000, exe="/usr/bin/x", unit="run-u5.service")
+        actionlog.append([actionlog.action("file_write", w, {"path": "/etc/x"}, T0, "weak",
+                                           ["kernel_service", "no_login"], None, now=T0)], now=T0)
+        self.assertEqual(actionlog.read("alice"), [])
+        self.assertEqual(len(actionlog.read("service:run-u5.service")), 1)
+
+
+# ── secrets ──────────────────────────────────────────────────────────────────
+class Secrets(Isolated):
+    def test_password_hashes_and_vault_tokens_are_redacted(self):
+        from arx.redact import scrub
+        for cmd, gone in (("useradd -m -p '$6$abc$Zx9Qhash' bob", "Zx9Qhash"),
+                          ("usermod -p $6$abc$def bob", "$def"),
+                          ("useradd --password=$y$j9T$abc$def bob", "j9T"),
+                          ('usermod -p"$6$a$b" bob', "$a$b"),
+                          ("groupmod -p '$1$x$y' g", "$x$y"),
+                          ("sudo useradd -o -u 0 -g 0 -p '$6$q$w' backdoor", "$q$w"),
+                          ('useradd -p "$(openssl passwd -1 Xy7pQ2mnRt8)" bob', "Xy7pQ2mnRt8"),
+                          ("useradd -p `openssl passwd -6 Xy7pQ2mnRt8` bob", "Xy7pQ2mnRt8"),
+                          ("vault login s.ABCDEFGHIJKLMNOP", "ABCDEFGHIJKLMNOP"),
+                          ("vault login -method=userpass username=bob password=hunter22", "hunter22")):
+            self.assertNotIn(gone, scrub(cmd), cmd)
+        for cmd in ('useradd -p "$HASH" bob', "useradd -P /mnt bob", "find / -name useradd -perm -4000",
+                    "vault login -", "vault login -method=userpass username=bob", "useradd -m -s /bin/bash bob"):
+            self.assertEqual(scrub(cmd), cmd)
+
+    def test_a_watched_file_with_a_secret_has_no_copy_in_the_vault(self):
+        st = {"started": T0}
+        path = "/etc/cron.d/job"
+        data = {"v": b"* * * * * root mysql -u root -pHunterHunter22 db\n"}
+        sig = lambda: {path: {"g": "cron", "sha": "a" * 64, "mode": 0o644, "uid": 0, "gid": 0}}  # noqa: E731
+        with mock.patch.object(actionlog, "_content", side_effect=lambda p: data["v"]), \
+                mock.patch("arx.modules.sensors.writers_of", return_value=[]), \
+                mock.patch("arx.modules.sensors.authors_of", return_value=[]):
+            actionlog._from_files(st, T0 + 1, [], now_files=sig())
+            self.assertIsNone(st["files"][path]["blob"])
+            self.assertTrue(st["files"][path]["secret"])
+            out = []
+            data["v"] = b"* * * * * root /bin/true\n"
+            actionlog._from_files(st, T0 + 2, out, now_files={path: {**sig()[path], "sha": "b" * 64}})
+        self.assertTrue(out[0]["object"]["secret"])
+        self.assertIsNone(out[0]["undo"]["blob"])
+        self.assertIsNotNone(st["files"][path]["blob"])          # without the secret, copied again
+        self.assertFalse(any(b"Hunter" in (p.read_bytes()) for p in (config.state_dir() / actionlog.VAULT).iterdir()))
+
+    def test_keys_are_compared_without_a_copy(self):
+        st = {"started": T0}
+        path = "/home/a/.ssh/authorized_keys"
+        k1, _f1 = key_line(b"1")
+        k2, f2 = key_line(b"2")
+        body = {"v": (k1 + "\n").encode()}
+        mk = lambda sha: {path: {"g": "authorized_keys_users", "sha": sha, "mode": 0o600, "uid": 1000,  # noqa: E731
+                                 "gid": 1000}}
+        with mock.patch.object(actionlog, "_content", side_effect=lambda p: body["v"]), \
+                mock.patch("arx.modules.sensors.writers_of", return_value=[]), \
+                mock.patch("arx.modules.sensors.authors_of", return_value=[]), \
+                mock.patch.object(actionlog, "keep_blob", return_value=None):
+            actionlog._from_files(st, T0 + 1, [], now_files=mk("a" * 64))
+            body["v"] = (k1 + "\n" + k2 + "\n").encode()
+            out = []
+            actionlog._from_files(st, T0 + 2, out, now_files=mk("b" * 64))
+        self.assertEqual([(a["what"], a["object"]["fingerprint"]) for a in out], [("ssh_key_add", f2)])
+
+    def expired(self):
+        for d in range(2):
+            actionlog.append([self.act(t=T0 + d * DAY)], now=T0 + d * DAY)
+        return mock.patch("time.time", return_value=T0 + 92.5 * DAY)
+
+    def test_the_export_is_on_the_disk_before_the_days_go(self):
+        order = []
+        real_fsync = os.fsync
+        dest = os.path.join(self.d, "out.jsonl.gz")
+        with self.expired(), mock.patch.object(actionlog, "_is_root", return_value=True), \
+                mock.patch("os.fsync", side_effect=lambda fd: order.append(
+                    "dir" if stat.S_ISDIR(os.fstat(fd).st_mode) else "file") or real_fsync(fd)), \
+                mock.patch.object(actionlog, "remove", side_effect=lambda *a, **k: order.append("remove")), \
+                redirect_stdout(io.StringIO()):
+            rc = actionlog.expired_cli("export", output=dest, authorize=lambda p, a: "m", cfg={})
+        self.assertEqual(rc, 0)
+        self.assertEqual(order[-3:], ["file", "dir", "remove"])     # the file and its folder, then the days go
+
+    def test_mail_without_encryption_is_said_and_asked(self):
+        cfg = {"export": {"sinks": [{"name": "m", "type": "smtp", "host": "127.0.0.1", "from": "a@b.co",
+                                     "security": "none"}]}}
+        for answer, rc_want, sent_n in (("no", 1, 0), ("sí", 0, 1)):
+            sent = []
+            out = io.StringIO()
+            with self.expired(), mock.patch.object(actionlog, "_is_root", return_value=True), redirect_stdout(out):
+                rc = actionlog.expired_cli("mail", to="ops@b.co", authorize=lambda p, a: "m", cfg=cfg,
+                                           ask=lambda q: answer, sender=lambda *a, **k: sent.append(a))
+            self.assertEqual((rc, len(sent)), (rc_want, sent_n), out.getvalue())
+            self.assertIn("sin cifrado", out.getvalue())
+
+
+# ── holes ────────────────────────────────────────────────────────────────────
+class Holes(Isolated):
+    def collect(self, now, cfg=None):
+        with mock.patch.multiple(actionlog, **EMPTY), mock.patch.object(actionlog, "_gate_windows", return_value=[]):
+            return actionlog.collect({} if cfg is None else cfg, now=now)
+
+    def gaps(self):
+        return [(x["why"], x.get("from")) for p in actionlog.files() for x in actionlog._lines(p)
+                if x.get("kind") == "actions_gap"]
+
+    def test_a_restart_of_the_guard_is_a_sealed_gap_from_the_last_sweep(self):
+        actionlog.append([self.act()], now=T0)
+        self.collect(T0 + 10)
+        actionlog._process_started[0] = True
+        self.collect(T0 + 400)
+        self.assertEqual(self.gaps(), [("restart", actionlog.iso(T0 + 10))])
+        self.collect(T0 + 430)
+        self.assertEqual(len(self.gaps()), 1)                     # once per start
+
+    def test_turning_the_log_off_and_on_leaves_its_hole_in_the_chain(self):
+        actionlog.append([self.act()], now=T0)
+        st = actionlog.load_state()
+        st["files_init"] = True
+        actionlog._save_state(st)
+        self.addCleanup(sessexec.ENABLED.__setitem__, 0, True)
+        self.collect(T0 + 10, {"actions": {"enabled": False}})
+        self.collect(T0 + 40, {"actions": {"enabled": False}})
+        self.collect(T0 + 900)
+        self.assertEqual(self.gaps(), [("turned_off", None), ("disabled", actionlog.iso(T0 + 10))])
+        self.assertTrue(actionlog.verify()["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()

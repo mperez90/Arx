@@ -11175,8 +11175,6 @@ ES = {
         "el registro de acciones por cuenta fue recortado: es más corto de como lo dejó Arx",
     "lines were added to the account action log by something other than Arx":
         "algo que no es Arx añadió líneas al registro de acciones por cuenta",
-    "the end of the account action log was edited":
-        "se editó el final del registro de acciones por cuenta",
     "a closed day of the account action log was changed or removed outside Arx":
         "un día cerrado del registro de acciones por cuenta se cambió o se borró fuera de Arx",
     "{user}, session {ses}":
@@ -11367,20 +11365,14 @@ ES = {
         "registrar lo que hace cada cuenta en el servidor (arx users actions)",
     "days the account action log keeps; Arx reminds you every 8 days and asks before deleting":
         "días que guarda el registro de acciones por cuenta; Arx lo recuerda cada 8 días y pregunta antes de borrar",
-    "size cap of the account action log (MiB): past it, the oldest day goes":
-        "tope de tamaño del registro de acciones por cuenta (MiB): pasado, se va el día más antiguo",
     "{what} ({sure}: {why})":
         "{what} ({sure}: {why})",
     "Recorded: {n} action(s) ({s} strong, {w} weak), the last {last} · arx users actions {name}":
         "Registrado: {n} acción(es) ({s} fuerte(s), {w} débil(es)), la última {last} · arx users actions {name}",
-    "{name} does not name the file before it as it is":
-        "{name} no nombra el fichero anterior tal como está",
+    "{name} does not name the file before it as it is (its SHA-256 is another)":
+        "{name} no nombra el fichero anterior tal como está (su SHA-256 es otro)",
     "Arx did it, as its own response":
         "lo hizo Arx, como respuesta propia",
-    "Arx · account action log: it takes {mb} MiB of its cap of {cap} MiB ({pct} %). Past the cap, the oldest day goes first ({day}), even if it has not reached its retention. To keep everything: raise the cap (arx config set actions.max_mb N) or take out what expired (arx users expired).":
-        "Arx · registro de acciones por cuenta: ocupa {mb} MiB de su tope de {cap} MiB ({pct} %). Pasado el tope, se va primero el día más antiguo ({day}), aunque no haya llegado a su plazo. Para guardarlo todo: sube el tope (arx config set actions.max_mb N) o saca lo vencido (arx users expired).",
-    "Arx · account action log: it reached its size cap of {cap} MiB and removed {n} day(s) ({a} to {b}); {e} of them had not reached the {d} days of retention. Which days they were stays in the chain. To avoid it: arx config set actions.max_mb N":
-        "Arx · registro de acciones por cuenta: llegó a su tope de {cap} MiB y quitó {n} día(s) (del {a} al {b}); {e} de ellos no habían llegado a los {d} días del plazo. Qué días eran queda en la cadena. Para evitarlo: arx config set actions.max_mb N",
     # ── 0.1.3 · F3: contener una cuenta ────────────────────────────────────────────────────────────────────────────
     "contain an account: freeze its sessions, lock it, take its SSH keys, groups and sudo rules away, block where it logs in from; shows the list first and everything can be undone":
         "contener una cuenta: congelar sus sesiones, bloquearla, quitarle las llaves SSH, los grupos y las reglas de sudo, bloquear desde dónde entra; enseña antes la lista y todo se puede deshacer",
@@ -11520,4 +11512,72 @@ ES = {
         "linger otra vez encendido para {user}",
     "Usage: /contain <account> [<6-digit code>]":
         "Uso: /contener <cuenta> [<código de 6 dígitos>]",
+    "a flood of small actions is how someone tries to bury an intrusion: look at what that account did (arx users actions)":
+        "una inundación de acciones pequeñas es como alguien intenta enterrar una intrusión: mira qué hizo esa cuenta (arx users actions)",
+    "size cap of the account action log (MiB): past it, the low-value lines go first, then what reached its retention":
+        "tope de tamaño del registro de acciones por cuenta (MiB): pasado, se van primero las líneas de poco valor y luego lo que llegó a su plazo",
+    "actions.max_mb {n} is less than what the account action log takes now ({mb} MiB): it would take lines out at once. First choose what goes with  arx users expired  (what reached its retention), or set at least {least}":
+        "actions.max_mb {n} es menos de lo que ocupa ahora el registro de acciones por cuenta ({mb} MiB): quitaría líneas al momento. Elige antes qué se va con  arx users expired  (lo que llegó a su plazo), o pon al menos {least}",
+    "root changed the login identity of that session: it does not prove who it was":
+        "root cambió la identidad de inicio de sesión de esa sesión: no prueba quién fue",
+    "a scheduled job (cron or at): it runs as the account; who wrote the job is said apart":
+        "un trabajo programado (cron o at): corre como la cuenta; quién escribió el trabajo se dice aparte",
+    "a process with no login session: it does not say on whose behalf":
+        "un proceso sin sesión de inicio: no dice en nombre de quién",
+    "written through a container: the session that ran the container command, by closeness":
+        "escrito a través de un contenedor: la sesión que dio la orden del contenedor, por cercanía",
+    "the command's result is not known":
+        "no se sabe cómo acabó la orden",
+    "too big to read its SHA-256: kept by its device and inode":
+        "demasiado grande para leer su SHA-256: se guarda por su dispositivo e inodo",
+    "too many programs at once to read each one: kept by its device and inode":
+        "demasiados programas a la vez para leer cada uno: se guarda por su dispositivo e inodo",
+    "a line of the account action log was edited or removed (its chain breaks there)":
+        "se editó o se quitó una línea del registro de acciones por cuenta (su cadena se rompe ahí)",
+    "{n} more of the same kind ({of}) in {folder}, counted in one line: {why}":
+        "{n} más del mismo tipo ({of}) en {folder}, contadas en una línea: {why}",
+    "changed the login identity of process {pid} from {before} to {after}":
+        "cambió la identidad de inicio de sesión del proceso {pid} de {before} a {after}",
+    "Arx · account action log: it takes {mb} MiB of its cap of {cap} MiB ({pct} %). Past the cap, the program runs of whoever floods go first, then those of every account, then the days that reached their retention; what has high value stays until its retention. To keep everything: raise the cap (arx config set actions.max_mb N) or take out what expired (arx users expired).":
+        "Arx · registro de acciones por cuenta: ocupa {mb} MiB de su tope de {cap} MiB ({pct} %). Pasado el tope, se van primero los programas que ejecutó quien inunda, luego los de todas las cuentas y luego los días que llegaron a su plazo; lo de alto valor se queda hasta su plazo. Para guardarlo todo: sube el tope (arx config set actions.max_mb N) o saca lo vencido (arx users expired).",
+    "Arx · account action log: it reached its size cap of {cap} MiB. It took out {lines} low-value line(s) (program runs, ports, container commands) and {n} day(s) that had reached their {d} days of retention; what has high value stays. Which lines and days they were stays in the chain. To avoid it: arx config set actions.max_mb N":
+        "Arx · registro de acciones por cuenta: llegó a su tope de {cap} MiB. Quitó {lines} línea(s) de poco valor (programas ejecutados, puertos, órdenes de contenedores) y {n} día(s) que habían llegado a sus {d} días de plazo; lo de alto valor se queda. Qué líneas y qué días eran queda en la cadena. Para evitarlo: arx config set actions.max_mb N",
+    "Arx · account action log: it takes {mb} MiB, past its cap of {cap} MiB, with only lines of high value that have not reached their {d} days of retention. Arx keeps them (they never go on their own). Raise the cap (arx config set actions.max_mb N) or shorten the retention (arx users retention --days N).":
+        "Arx · registro de acciones por cuenta: ocupa {mb} MiB, más que su tope de {cap} MiB, solo con líneas de alto valor que no han llegado a sus {d} días de plazo. Arx las guarda (nunca se van solas). Sube el tope (arx config set actions.max_mb N) o acorta el plazo (arx users retention --days N).",
+    "the chain {old} that the incident log anchored is gone: this is another one ({new})":
+        "la cadena {old} que anclaba el registro de incidentes ya no está: esta es otra ({new})",
+    "the chain {old} that the incident log anchored is gone: there is no log":
+        "la cadena {old} que anclaba el registro de incidentes ya no está: no hay registro",
+    "account action log: {n} low-value line(s) taken out of {name} by the size cap":
+        "registro de acciones por cuenta: el tope de tamaño quitó {n} línea(s) de poco valor de {name}",
+    "⚠ Arx's mail server is set without encryption (security none): Arx hands the log to the relay on this server in clear, and cannot know whether the relay sends it on with TLS.":
+        "⚠ El servidor de correo de Arx está configurado sin cifrado (security none): Arx entrega el registro en claro al relé de este servidor y no puede saber si el relé lo reenvía con TLS.",
+    "the incident log anchored line {n}, but the log ends at {m}: lines are missing":
+        "el registro de incidentes ancló la línea {n}, pero el registro acaba en la {m}: faltan líneas",
+    "account {user} went past its daily quota in the action log ({n} program runs, or {m} changes to its own things): Arx keeps counting the rest, in one line per hour; what others do is never pushed out":
+        "la cuenta {user} pasó de su cupo diario en el registro de acciones ({n} programas ejecutados, o {m} cambios en lo suyo): Arx sigue contando el resto, en una línea por hora; lo que hacen las demás nunca se expulsa",
+    "a flood of small actions is how someone tries to push the record of an intrusion out":
+        "una inundación de acciones pequeñas es como alguien intenta echar fuera el registro de una intrusión",
+    "Nothing was sent or removed.":
+        "No se envió ni se quitó nada.",
+    "account action log: a new chain {id} starts":
+        "registro de acciones por cuenta: empieza una cadena nueva {id}",
+    "account action log: a new chain {id} starts where {had} was":
+        "registro de acciones por cuenta: empieza una cadena nueva {id} donde estaba {had}",
+    "line {n} does not carry the seal of the log's key":
+        "la línea {n} no lleva el sello de la llave del registro",
+    "past its daily quota":
+        "pasado su cupo diario",
+    "in one burst":
+        "en una ráfaga",
+    "{name} starts another chain in the middle":
+        "{name} empieza otra cadena en medio",
+    "{name} does not start where a chain starts or continues":
+        "{name} no empieza donde empieza o sigue una cadena",
+    "  Send it like that? (yes/no) ":
+        "  ¿Lo envío así? (sí/no) ",
+    "written by a unit that systemd-run launched for that session":
+        "escrito por una unidad que systemd-run lanzó para esa sesión",
+    "ran with systemd-run (unit {unit}, as {user}): {command}":
+        "ejecutó con systemd-run (unidad {unit}, como {user}): {command}",
 }

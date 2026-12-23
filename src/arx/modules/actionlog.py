@@ -4,9 +4,12 @@ DevelopDocs/coord/0.1.3-diseno-informe-usuarios.md, §5, with the decisions of 2
 Each action is one line of `actions.jsonl`, chained like the incident log: every line carries the hash of the one
 before it and an HMAC with a key that moves forward every EPOCH_S and is overwritten in place (logchain's primitives),
 so removing, reordering or editing a line breaks the chain from there, and whoever is root later does not have the key
-of earlier lines. The head of the chain is anchored in the incident log every ANCHOR_EVERY_S (only its sequence number
-and hash: the content never leaves the server unless the administrator exports it), and the incident log goes to the
-witness. `arx users actions --verify` walks the files and the anchors.
+of earlier lines. The key is the gate's once the gate holds a key for this chain (it seals and checks through
+gatesign); until then it lives in the state directory. Every new chain is an incident, compared with the last chain
+the incident log knows; a day that is gone counts as removed only if a sealed line of the chain AND its incident name
+it with its SHA-256. The head of the chain is anchored in the incident log every ANCHOR_EVERY_S (only its sequence
+number and hash: the content never leaves the server unless the administrator exports it), and the incident log goes
+to the witness. `arx users actions --verify` walks the files on the disk, the removals and the anchors.
 
 A line says:
   who     the loginuid and audit session the kernel gave at login (inherited through sudo and su), the effective uid,
@@ -29,13 +32,19 @@ Only actions with an effect on the system are recorded, never each command typed
 with a counter. Retention: `actions.retention_days` (90 by default); every REMIND_EVERY_S Arx reminds the administrator
 that what is older will be deleted, so it can be extended; when it is reached, nothing is deleted until the
 administrator chooses to delete it, export it to a file or send it by mail (Arx asks for the address). A size cap
-(`actions.max_mb`) protects the disk: past it, the oldest day goes, and that is recorded in the chain and the incident
-log.
+(`actions.max_mb`) protects the disk: past it, the low-value lines (program runs, ports, container commands) of
+whoever went past its quota go first, then those of every account, then the days that reached their retention; what
+has high value and has not reached its retention never goes. Each step is recorded in the chain and the incident log.
+What an account does without privileges is rationed per account and day, so no account pushes out another's lines;
+what a source could not keep, and where the record has a hole (the guard started again, the log was turned off), is
+a sealed line with its count.
 """
 from __future__ import annotations
 
 import gzip
 import hashlib
+import hmac
+import collections
 import io
 import json
 import os
@@ -43,7 +52,6 @@ import pwd
 import re
 import secrets
 import shutil
-import stat
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -69,7 +77,6 @@ MAX_MB = 256
 MAX_MB_MIN, MAX_MB_MAX = 16, 65536
 REMIND_EVERY_S = 8 * 86400
 REPEAT_S = 600.0
-PER_SWEEP_MAX = 2000
 PENDING_MAX = 5000
 BLOB_MAX = 256 << 10
 VAULT_MAX = 64 << 20
@@ -98,8 +105,17 @@ REASONS = {
     "before_arx": N_("before Arx was installed"),
     "no_audit": N_("no audit record of who wrote it"),
     "arx_itself": N_("Arx did it, as its own response"),
+    "loginuid_changed": N_("root changed the login identity of that session: it does not prove who it was"),
+    "scheduled": N_("a scheduled job (cron or at): it runs as the account; who wrote the job is said apart"),
+    "no_login": N_("a process with no login session: it does not say on whose behalf"),
+    "via_container": N_("written through a container: the session that ran the container command, by closeness"),
+    "tool_unconfirmed": N_("the command's result is not known"),
+    "via_service": N_("written by a unit that systemd-run launched for that session"),
+    "hash_size": N_("too big to read its SHA-256: kept by its device and inode"),
+    "hash_budget": N_("too many programs at once to read each one: kept by its device and inode"),
 }
-LIFECYCLE = ("actions_chain_start", "actions_chain_cont", "actions_log_tamper", "actions_removed")
+LIFECYCLE = ("actions_chain_start", "actions_chain_cont", "actions_log_tamper", "actions_removed", "actions_compacted",
+             "actions_gap", "actions_lost")
 
 
 def settings(cfg: dict | None = None) -> dict:
@@ -177,7 +193,10 @@ def who_session(loginuid, ses, euid=None, pid=None, start=None, exe=None, uid=No
 
 
 def who_service(uid, pid=None, exe=None, unit=None) -> dict:
-    out = {"service": True, "uid": uid, "user": user_name(uid)}
+    """A process with no login session: listed under the service (its unit, or its program), never under the account
+    it runs as (`systemd-run --uid=alice` is not alice)."""
+    label = unit or (os.path.basename(str(exe)) if exe else None) or "?"
+    out = {"service": True, "uid": uid, "user": f"service:{label}", "runs_as": user_name(uid)}
     for k, v in (("pid", pid), ("exe", exe), ("unit", unit)):
         if v is not None:
             out[k] = v
@@ -203,11 +222,18 @@ def _key_path() -> Path:
     return config.state_dir() / KEY
 
 
+class KeyUnreadable(OSError):
+    """The key is there but cannot be read (the kernel refuses it: it belongs to the gate). Never taken for a missing
+    key: that would start a new chain."""
+
+
 def _read_key() -> tuple[int, bytes] | None:
     try:
         fd = os.open(_key_path(), os.O_RDONLY | logchain.NOFOLLOW | logchain.CLOEXEC)
-    except OSError:
+    except FileNotFoundError:
         return None
+    except OSError as e:
+        raise KeyUnreadable(e.errno, str(e)) from None
     try:
         raw = os.read(fd, logchain.KEY_LEN + 1)
     finally:
@@ -234,33 +260,151 @@ def load_chain() -> dict:
     return st if isinstance(st, dict) else {}
 
 
-def _seal(entry: dict, st: dict, k: tuple[int, bytes], extra: dict | None = None) -> bytes:
+# ── who seals: the gate (its key never leaves it) or, until the gate offers it, the local key ────────────────────
+# The contract with gatesign (dev/0.1.2-gatesign-r2): the same lc_* operations as the incident log with chain="actions"
+# and the gate's own actions.key: lc_genesis, lc_seal (data or content {ep, seq, head, items: [[entry, extra|None]]},
+# up to 512) → {chains}, lc_evolve, lc_check (up to 64, open to anyone with a cap) and lc_state, whose «chains» says
+# whether the gate understands it. Until then, the local key: the hook is this one function.
+GATE = object()      # the key, when it is the gate's
+
+
+class GateRefused(OSError):
+    """The gate did not seal what was asked, as asked: nothing is written (the lines wait for the next sweep)."""
+
+SEAL_BATCH = 512
+CHECK_BATCH = 64
+_gate_seen: dict = {"at": float("-inf"), "ok": False}
+
+
+def _gate_seals(now_m: float | None = None) -> bool:
+    now_m = time.monotonic() if now_m is None else now_m
+    if now_m - _gate_seen["at"] < 60.0:
+        return _gate_seen["ok"]
+    ok = False
+    try:
+        from arx.modules import gatesign   # 0.1.2 · gatesign: the gate holds the signing keys
+        if gatesign.held():
+            ok = "actions" in (gatesign.ask("lc_state", chain="actions").get("chains") or [])
+    except Exception:  # noqa: BLE001 - no gatesign, or a gate that does not offer this chain: the local key
+        ok = False
+    _gate_seen.update(at=now_m, ok=ok)
+    return ok
+
+
+def _key() -> tuple[int, object] | None:
+    if _gate_seals():
+        from arx.modules import gatesign
+        r = gatesign.ask("lc_state", chain="actions")
+        return (int(r["ep"]), GATE) if type(r.get("ep")) is int else None
+    return _read_key()
+
+
+def _seal_body(entry: dict, st: dict, k: tuple[int, object], extra: dict | None = None) -> dict:
     ep, key = k
     chain = {"seq": int(st["seq"]) + 1, "ep": ep, "prev": st["head"], **(extra or {})}
     body = {**entry, FIELD: chain}
     chain["mac"] = logchain.mac_of(key, body)
     st["seq"], st["head"] = chain["seq"], logchain.head_of(body)
-    return logchain._line_bytes(body)
+    return body
 
 
-def _evolve(st: dict, k: tuple[int, bytes], now: float) -> tuple[int, bytes]:
+def _seal_many(items: list[dict], st: dict, k: tuple[int, object]) -> list[bytes]:
+    """The lines in a row: with the local key one by one; with the gate's, in batches (the gate seals the same chain
+    this process would write, and it is checked before it is written)."""
+    if k[1] is not GATE:
+        return [logchain._line_bytes(_seal_body(e, st, k)) for e in items]
+    from arx.modules import gatesign
+    out: list[bytes] = []
+    for i in range(0, len(items), SEAL_BATCH):
+        part = [json.loads(json.dumps(e)) for e in items[i:i + SEAL_BATCH]]
+        r = gatesign.ask("lc_seal", chain="actions", body={"ep": k[0], "seq": st["seq"], "head": st["head"],
+                                                           "kd2": None, "items": [[e, None] for e in part]})
+        chains = r.get("chains")
+        if not isinstance(chains, list) or len(chains) != len(part):
+            raise GateRefused("seal")
+        for e, got in zip(part, chains):
+            want = {"seq": st["seq"] + 1, "ep": k[0], "prev": st["head"]}
+            if not isinstance(got, dict) or any(got.get(n) != v for n, v in want.items()) \
+                    or not isinstance(got.get("mac"), str):
+                raise GateRefused("seal")
+            body = {**e, FIELD: {**want, "mac": got["mac"]}}
+            st["seq"], st["head"] = want["seq"], logchain.head_of(body)
+            out.append(logchain._line_bytes(body))
+    return out
+
+
+def _seal(entry: dict, st: dict, k: tuple[int, object], extra: dict | None = None) -> bytes:
+    return logchain._line_bytes(_seal_body(entry, st, k, extra))
+
+
+def mac_checks(bodies: list[dict], k: tuple[int, object] | None) -> list:
+    """Do these lines carry the seal of the key of now? [True | False | None (another epoch, or no answer)]."""
+    if k is None:
+        return [None] * len(bodies)
+    if k[1] is GATE:
+        from arx.modules import gatesign
+        out: list = []
+        for i in range(0, len(bodies), CHECK_BATCH):
+            part = bodies[i:i + CHECK_BATCH]
+            try:
+                got = gatesign.ask("lc_check", chain="actions", body={"bodies": part}).get("checks") or []
+            except Exception:  # noqa: BLE001 - no answer: not checkable now
+                got = []
+            out += [g if isinstance(g, bool) else None for g in got[:len(part)]] + [None] * (len(part) - len(got))
+        return out
+    return [None if (b.get(FIELD) or {}).get("ep") != k[0] else
+            hmac.compare_digest(str((b.get(FIELD) or {}).get("mac") or ""), logchain.mac_of(k[1], b))
+            for b in bodies]
+
+
+def _evolve(st: dict, k: tuple[int, object], now: float) -> tuple[int, object]:
     """The key moves forward when lines are written and its epoch is over; the old one is overwritten in place."""
     if now - float(st.get("ep_at") or 0) < EPOCH_S and not (now < float(st.get("ep_at") or 0) - 600):
         return k
     ep, key = k
-    new = (ep + 1, logchain.evolve2(key, ep))
-    _write_key(*new)
+    if key is GATE:
+        from arx.modules import gatesign
+        r = gatesign.ask("lc_evolve", chain="actions", ep=int(ep))
+        new = (int(r.get("ep") or ep + 1), GATE)
+    else:
+        new = (ep + 1, logchain.evolve2(key, ep))
+        _write_key(*new)
     st["ep"], st["ep_at"] = new[0], now
     return new
 
 
-def _genesis(now: float) -> tuple[dict, tuple[int, bytes]]:
+def _genesis(now: float) -> tuple[dict, tuple[int, object]]:
     cid = secrets.token_hex(8)
-    key = secrets.token_bytes(32)
-    _write_key(0, key)
+    if _gate_seals():
+        from arx.modules import gatesign
+        gatesign.ask("lc_genesis", chain="actions")
+        k: tuple[int, object] = (0, GATE)
+    else:
+        key = secrets.token_bytes(32)
+        _write_key(0, key)
+        k = (0, key)
     st = {"id": cid, "seq": 0, "head": logchain.genesis_prev(cid), "ep": 0, "ep_at": now, "segs": [],
           "live": None, "removed": [], "anchored": {"seq": 0, "at": 0}}
-    return st, (0, key)
+    return st, k
+
+
+def _incidents_path() -> Path:
+    from arx.modules import response
+    return response._incidents_path()
+
+
+def last_known_chain() -> dict | None:
+    """The last chain of this log the incident log knows (its start, an anchor or a removal: what the witness has)."""
+    best = None
+    for kind in ("actions_chain_start", "actions_anchor", "actions_removed", "actions_compacted"):
+        try:
+            rec = logchain.last_record(_incidents_path(), kind, max_bytes=16 << 20)
+        except Exception:  # noqa: BLE001 - without the incident log, nothing to compare with
+            rec = None
+        seq = ((rec or {}).get(FIELD) or {}).get("seq")
+        if rec and rec.get("chain") and isinstance(seq, int) and (best is None or seq > best[0]):
+            best = (seq, rec)
+    return best[1] if best else None
 
 
 def _problem(fd: int, fst: os.stat_result, st: dict) -> dict | None:
@@ -284,7 +428,7 @@ def _problem(fd: int, fst: os.stat_result, st: dict) -> dict | None:
 TAMPER_TEXT = {"replaced": N_("the account action log was replaced or deleted (another file at its path)"),
                "cut": N_("the account action log was cut: it is shorter than Arx left it"),
                "added": N_("lines were added to the account action log by something other than Arx"),
-               "edited": N_("the end of the account action log was edited"),
+               "edited": N_("a line of the account action log was edited or removed (its chain breaks there)"),
                "segment": N_("a closed day of the account action log was changed or removed outside Arx")}
 
 
@@ -345,16 +489,20 @@ def append(entries: list[dict], now: float | None = None) -> list[dict]:
     entries = [{k: v for k, v in logchain.normalize(e).items() if k != FIELD} for e in entries if e]
     tampers: list[dict] = []
     written: list[dict] = []
+    started = None
     with config.locked(LOCK):
-        st, k = load_chain(), _read_key()
+        st, k = load_chain(), _key()
         lines: list[bytes] = []
         if not st.get("id") or k is None:
             prior = st if st.get("id") else None
+            known = last_known_chain()   # what the incident log (and the witness) says existed: not the state file
             st, k = _genesis(now)
             start = {"kind": "actions_chain_start", "when": when(now), "id": st["id"]}
-            if prior is not None or live_path().exists():
-                start["restarted"] = {"had_id": (prior or {}).get("id"), "had_seq": (prior or {}).get("seq")}
+            had = (prior or {}).get("id") or (known or {}).get("chain")
+            if prior is not None or live_path().exists() or known is not None:
+                start["restarted"] = {"had_id": had, "had_seq": (prior or {}).get("seq") or (known or {}).get("seq")}
                 tampers.append({"what": "restart", "had": start["restarted"]})
+            started = {"chain": st["id"], "had": had}
             if live_path().exists() and live_path().stat().st_size:
                 os.rename(live_path(), config.state_dir() / _seg_name(now, set()).replace(".jsonl", ".orphan"))
             entries.insert(0, start)
@@ -374,11 +522,9 @@ def append(entries: list[dict], now: float | None = None) -> list[dict]:
                     lines.append(b"\n" if fst.st_size and logchain._needs_nl(fd, fst.st_size) else b"")
             k = _evolve(st, k, now)
             pre_seq = st["seq"]
-            for t in tampers:
-                if t.get("what") != "restart":
-                    lines.append(_seal({"kind": "actions_log_tamper", "when": when(now), **t}, st, k))
-            for e in entries:
-                lines.append(_seal(e, st, k))
+            sealed = [{"kind": "actions_log_tamper", "when": when(now), **t} for t in tampers
+                      if t.get("what") != "restart"] + entries
+            lines += _seal_many(sealed, st, k)
             data = b"".join(lines)
             pre = fst.st_size
             logchain._write_all(fd, data)
@@ -407,6 +553,15 @@ def append(entries: list[dict], now: float | None = None) -> list[dict]:
                     written.append(obj)
     if tampers:
         _last_tamper[:] = tampers
+    if started is not None:
+        # every start of a chain goes to the incident log (and the witness) with its id and its first head: a chain
+        # deleted whole, state and key included, is then a start that names a chain the witness had
+        _rec({"kind": "actions_chain_start", "sev": "high" if started["had"] else "info", "chain": started["chain"],
+              "had": started["had"], "seq": st["seq"], "head": st["head"],
+              "fp_key": f"actions_chain_start|{started['chain']}",
+              "detail": tr("account action log: a new chain {id} starts", id=started["chain"]) if not started["had"]
+              else tr("account action log: a new chain {id} starts where {had} was", id=started["chain"],
+                      had=started["had"])})
     return written
 
 
@@ -468,67 +623,188 @@ def read(account: str | None = None, since: float | None = None, what: tuple = (
     return out
 
 
-def verify() -> dict:
-    """Walk the closed days and the live file as one chain: each line's `prev` is the hash of the one before, the
-    numbers follow, each new file names the one before it (its size and SHA-256), what was removed is in the chain,
-    and each anchor in the incident log matches the line it names."""
-    st = load_chain()
-    problems: list[str] = []
-    n = 0
-    head = None
-    seq = None
-    removed = {r.get("name"): r for r in st.get("removed") or [] if isinstance(r, dict)}
-    heads: dict[int, str] = {}
-    first_file = True
-    prev_sha = None
-    for seg in [*(st.get("segs") or []), None]:
-        path = config.state_dir() / seg["name"] if seg else live_path()
-        if seg is None and not path.exists():
-            break
-        if seg is not None:
-            got = _file_sha(path)
-            if got is None:
-                problems.append(tr("{name} is missing", name=seg["name"]))
-                head, seq = seg.get("head"), seg.get("last")
-                first_file, prev_sha = False, None
+def disk_files() -> list[Path]:
+    """The closed days as they are on the disk (by name, oldest first) and the live file: not the state's list, which
+    root can write."""
+    d = config.state_dir()
+    try:
+        names = sorted(n for n in os.listdir(d) if SEG_RE.match(n))
+    except OSError:
+        names = []
+    out = [d / n for n in names]
+    if live_path().exists():
+        out.append(live_path())
+    return out
+
+
+def _sealed_removals(paths: list[Path]) -> tuple[dict[str, str], set]:
+    """What sealed lines of the chain say Arx did to closed days: name → SHA-256 of each day it removed, and each
+    compaction (name, SHA-256 after, SHA-256 the day was born with, head and number of its last line)."""
+    out: dict[str, str] = {}
+    comp: set = set()
+    for p in paths:
+        for obj in _lines(p, b'"actions_'):
+            if obj.get("kind") not in ("actions_removed", "actions_compacted") or \
+                    not isinstance((obj.get(FIELD) or {}).get("seq"), int):
                 continue
-            if got[0] != seg.get("sha256"):
-                problems.append(tr("{name} is not what Arx closed (its SHA-256 changed)", name=seg["name"]))
+            for g in obj.get("segments") or []:
+                if not isinstance(g, dict) or not g.get("name"):
+                    continue
+                if obj["kind"] == "actions_removed":
+                    out[str(g["name"])] = str(g.get("sha256") or "")
+                else:
+                    comp.add(_comp_key(g))
+    return out, comp
+
+
+def _comp_key(g: dict) -> tuple:
+    return (str(g.get("name")), str(g.get("sha256") or ""), str(g.get("orig") or ""), str(g.get("head") or ""),
+            g.get("last") if isinstance(g.get("last"), int) else None)
+
+
+def _incident_view() -> tuple[dict[str, str], list[dict], dict | None, set]:
+    """From the incident log (what the witness has): the removals (name → SHA-256), the anchors, the last chain and
+    the compactions."""
+    try:
+        recs = logchain.records(_incidents_path(), ("actions_anchor", "actions_removed", "actions_chain_start",
+                                                    "actions_compacted"))
+    except Exception:  # noqa: BLE001 - without the incident log, nothing to compare with
+        recs = []
+    removed: dict[str, str] = {}
+    comp: set = set()
+    anchors = []
+    last = None
+    _chains_seen.clear()
+    for r in recs:
+        if r.get("chain"):
+            _chains_seen[str(r["chain"])] = r
+        if r.get("kind") == "actions_removed":
+            for g in r.get("segments") or []:
+                if isinstance(g, dict) and g.get("name"):
+                    removed[str(g["name"])] = str(g.get("sha256") or "")
+        elif r.get("kind") == "actions_compacted":
+            for g in r.get("segments") or []:
+                if isinstance(g, dict) and g.get("name"):
+                    comp.add(_comp_key(g))
+        elif r.get("kind") == "actions_anchor" and isinstance(r.get("seq"), int):
+            anchors.append(r)
+        if r.get("chain"):
+            last = r
+    return removed, anchors, last, comp
+
+
+_chains_seen: dict = {}      # chain id → its last incident, from the last _incident_view
+
+
+def _born(name: str, sha: str | None, comps: set) -> str | None:
+    """The SHA-256 a day was born with (the one the next day names), through its compactions."""
+    for c in comps:
+        if c[0] == name and c[1] == sha:
+            return c[2]
+    return sha
+
+
+def verify(macs: bool = True, live: bool = True) -> dict:
+    """Walk the files on the disk as one chain: each line's `prev` is the hash of the one before, the numbers follow,
+    each file names the one before it (its size and SHA-256), a missing day counts as removed only if a sealed
+    actions_removed line of the chain AND its incident name it with that SHA-256, every anchor in the incident log
+    matches its line, the chain is the last one the incident log knows, and the lines of the current epoch carry
+    the seal of the key (the gate's, through its verifier, once it holds it)."""
+    st = load_chain()
+    paths = disk_files()
+    problems: list[str] = []
+    sealed_removed, sealed_comp = _sealed_removals(paths)
+    inc_removed, anchors, last, inc_comp = _incident_view()
+    comps = sealed_comp & inc_comp      # a compaction counts only if the chain AND the witness have it
+    n, head, seq, chain_id = 0, None, None, None
+    heads: dict[int, str] = {}
+    prev_name, prev_sha = None, None
+    first_seq = None
+    current_epoch: list[dict] = []
+    k = None
+    if macs:
+        try:
+            k = _key()
+        except Exception:  # noqa: BLE001 - unreadable here: not checkable from this process
+            k = None
+    for idx, path in enumerate(paths):
+        got = _file_sha(path)
+        comp = next((c for c in comps if got and c[0] == path.name and c[1] == got[0]), None)
         file_first = True
+        # without `live`, the closed days and only the first line of the live file (which names the last day): the
+        # rest of the live file has its own walk, in quick_check
+        first_only = not live and path == live_path()
         for obj in _lines(path):
+            if first_only and not file_first:
+                break
             n += 1
             ch = obj.get(FIELD) or {}
             s = ch.get("seq")
             if not isinstance(s, int):
                 problems.append(tr("a line without its seal in {name}", name=path.name))
                 continue
-            if obj.get("kind") == "actions_chain_cont" and first_file:
-                cont = obj.get("cont") or {}
-                if cont.get("name") not in removed:
-                    problems.append(tr("the oldest kept file continues {name}, which Arx's retention never removed",
-                                       name=str(cont.get("name"))))
-                head, seq = ch.get("prev"), s - 1
-            elif obj.get("kind") == "actions_chain_cont" and file_first and prev_sha is not None \
-                    and (obj.get("cont") or {}).get("sha256") != prev_sha:
-                problems.append(tr("{name} does not name the file before it as it is", name=path.name))
-            if obj.get("kind") == "actions_chain_start":
-                head, seq = logchain.genesis_prev(str(obj.get("id"))), s - 1
+            if comp is not None and not file_first:
+                # a day the size cap compacted: its kept lines in order; the day as a whole is the SHA-256 that the
+                # sealed line and the witness have, and the next day follows its last line as it was born
+                if seq is not None and s <= seq:
+                    problems.append(tr("line {n} comes after {m}: lines are missing or out of order", n=s, m=seq))
+                head, seq = logchain.head_of(obj), s
+                heads[s] = head
+                if k is not None and ch.get("ep") == k[0]:
+                    current_epoch.append(obj)
+                continue
+            if file_first:
+                kind = obj.get("kind")
+                if kind == "actions_chain_start":
+                    if idx:
+                        problems.append(tr("{name} starts another chain in the middle", name=path.name))
+                    chain_id = str(obj.get("id") or "")
+                    head, seq = logchain.genesis_prev(chain_id), s - 1
+                elif kind == "actions_chain_cont":
+                    cont = obj.get("cont") or {}
+                    chain_id = chain_id or str(obj.get("id") or "")
+                    cname, csha = str(cont.get("name") or ""), str(cont.get("sha256") or "")
+                    if idx == 0:
+                        # the day before is gone: only if Arx removed it, sealed in the chain and told the witness
+                        if _born(cname, sealed_removed.get(cname), comps) != csha or \
+                                _born(cname, inc_removed.get(cname), comps) != csha:
+                            problems.append(tr("the oldest kept file continues {name}, which Arx's retention never "
+                                               "removed", name=cname))
+                        head, seq = ch.get("prev"), s - 1
+                    elif cname != prev_name or csha != prev_sha:
+                        problems.append(tr("{name} does not name the file before it as it is (its SHA-256 is another)",
+                                       name=path.name))
+                elif idx == 0:
+                    problems.append(tr("{name} does not start where a chain starts or continues", name=path.name))
+                file_first = False
             if seq is not None and s != seq + 1:
                 problems.append(tr("line {n} comes after {m}: lines are missing or out of order", n=s, m=seq))
             if head is not None and ch.get("prev") != head:
                 problems.append(tr("line {n} does not follow the one before it (edited or removed)", n=s))
             head, seq = logchain.head_of(obj), s
             heads[s] = head
-            first_file = file_first = False
-        prev_sha = got[0] if seg is not None else None
-    try:
-        from arx.modules import response
-        anchors = logchain.records(response._incidents_path(), ("actions_anchor",))
-    except Exception:  # noqa: BLE001 - without the incident log, the chain alone
-        anchors = []
+            first_seq = s if first_seq is None else first_seq
+            if k is not None and ch.get("ep") == k[0]:
+                current_epoch.append(obj)
+        prev_name, prev_sha = path.name, (got or ("", 0))[0]
+        if comp is not None:
+            prev_sha = comp[2]
+            if comp[4] is not None:
+                head, seq = comp[3], comp[4]
+    for old in [c for c in _chains_seen if chain_id and c != chain_id]:
+        # each chain the incident log (and the witness) knows and that is not the one on the disk: what it had is gone
+        problems.append(tr("the chain {old} that the incident log anchored is gone: this is another one ({new})",
+                           old=old, new=chain_id))
+    if last is not None and not paths and live:
+        problems.append(tr("the chain {old} that the incident log anchored is gone: there is no log", old=str(
+            last.get("chain"))))
     checked = 0
     for a in anchors:
-        if a.get("chain") != st.get("id") or not isinstance(a.get("seq"), int):
+        if a.get("chain") != chain_id:
+            continue
+        if seq is not None and a["seq"] > seq and live:
+            problems.append(tr("the incident log anchored line {n}, but the log ends at {m}: lines are missing",
+                               n=a["seq"], m=seq))
             continue
         h = heads.get(a["seq"])
         if h is None:
@@ -537,10 +813,17 @@ def verify() -> dict:
         if h != a.get("head"):
             problems.append(tr("line {n} is not the one anchored in the incident log on {at}", n=a["seq"],
                                at=str(a.get("at") or "?")))
-    if st.get("seq") is not None and seq is not None and seq != st.get("seq"):
+    seals = 0
+    for ok, obj in zip(mac_checks(current_epoch, k), current_epoch):
+        if ok is True:
+            seals += 1
+        elif ok is False:
+            problems.append(tr("line {n} does not carry the seal of the log's key", n=(obj.get(FIELD) or {})
+                               .get("seq")))
+    if live and st.get("seq") is not None and seq is not None and seq != st.get("seq"):
         problems.append(tr("the chain ends at line {n} but Arx wrote up to {m}", n=seq, m=st.get("seq")))
-    return {"ok": not problems, "lines": n, "files": len(files(st)), "last": seq, "anchors": checked,
-            "problems": problems[:50], "id": st.get("id")}
+    return {"ok": not problems, "lines": n, "files": len(paths), "last": seq, "anchors": checked, "seals": seals,
+            "problems": problems[:50], "id": chain_id}
 
 
 SEG_CHECK_S = 86400.0
@@ -548,8 +831,9 @@ SEG_CHECK_S = 86400.0
 
 def quick_check(now: float | None = None) -> list[dict]:
     """Before each anchor: the live file follows from its first line to the head Arx wrote (an edit in the middle
-    keeps the size and the last line: only the chain shows it), and once a day the closed days keep their SHA-256.
-    What is wrong goes in as a sealed tamper line (and an incident, by the caller)."""
+    keeps the size and the last line: only the chain shows it), and its chain is the one the incident log anchored
+    last; once a day, the whole walk of verify (days on the disk, removals, anchors). What is wrong goes in as a sealed
+    tamper line (and an incident, by the caller)."""
     now = time.time() if now is None else now
     st = load_chain()
     if not st.get("id"):
@@ -567,12 +851,17 @@ def quick_check(now: float | None = None) -> list[dict]:
     else:
         if head is not None and head != st.get("head"):
             found.append({"what": "edited", "seq": seq})
+    try:
+        last = logchain.last_record(_incidents_path(), "actions_anchor", max_bytes=8 << 20)
+    except Exception:  # noqa: BLE001
+        last = None
+    if last and last.get("chain") and last["chain"] != st["id"]:
+        found.append({"what": "restart", "had": last["chain"]})
     cst = load_state()
     if now - float(cst.get("seg_checked") or 0) >= SEG_CHECK_S:
-        for seg in st.get("segs") or []:
-            got = _file_sha(config.state_dir() / seg["name"])
-            if got is None or got[0] != seg.get("sha256"):
-                found.append({"what": "segment", "name": seg["name"], "missing": got is None})
+        r = verify(macs=False, live=False)
+        if not r["ok"]:
+            found.append({"what": "segment", "problems": r["problems"][:5]})
         cst["seg_checked"] = now
     reported = set(cst.get("tamper_seen") or [])
     fresh = [f for f in found if json.dumps(f, sort_keys=True) not in reported]
@@ -739,26 +1028,49 @@ _SYSTEMCTL_FILES = frozenset({"enable", "disable", "reenable", "mask", "unmask",
 _CTR_VERBS = frozenset({"run", "create", "start", "restart", "exec", "up", "pull", "load", "import"})
 
 
-def _sha_of(path: str, dev: int | None = None, ino: int | None = None) -> tuple[str | None, bool]:
-    """(SHA-256, it is the same inode) of the file now, read without following a link at the end."""
+HASH_BUDGET = 256 << 20     # bytes read to hash programs in one sweep; past it, a program goes by its inode
+HASH_CACHE_MAX = 4096
+_hash_cache: "collections.OrderedDict[tuple, str]" = collections.OrderedDict()
+_hash_left = [HASH_BUDGET]
+
+
+def _sha_of(path: str, dev: int | None = None, ino: int | None = None) -> tuple[str | None, bool, tuple | None, str | None]:
+    """(SHA-256, it is the inode that ran, (dev, ino) of what was read, why there is no hash) of the program at `path`.
+    The path is held first without opening it and only a regular file is reopened (safepath): a directory on the way
+    can be an account's, and a device in its place is never opened (opening some already acts). By its inode: the same
+    content under another name (a hard link) is read once, from a cache; and at most HASH_BUDGET bytes per sweep."""
+    from arx.modules import safepath
+    got = safepath.open_regular(path, expect=(dev, ino) if dev is not None and ino is not None else None,
+                                strict=False)
+    if got is None:
+        return None, False, None, None
+    fd, fst = got
     try:
-        fd = os.open(path, os.O_RDONLY | logchain.NOFOLLOW | logchain.CLOEXEC | getattr(os, "O_NONBLOCK", 0))
-    except OSError:
-        return None, False
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > HASH_MAX:
-            return None, False
-        same = dev is None or (st.st_dev, st.st_ino) == (dev, ino)
+        ident = (fst.st_dev, fst.st_ino)
+        same = dev is None or ident == (dev, ino)
+        if fst.st_size > HASH_MAX:
+            return None, same, ident, "hash_size"
+        key = (fst.st_dev, fst.st_ino, fst.st_size, fst.st_mtime_ns, fst.st_ctime_ns)
+        sha = _hash_cache.get(key)
+        if sha is not None:
+            _hash_cache.move_to_end(key)
+            return sha, same, ident, None
+        if fst.st_size > _hash_left[0]:
+            return None, same, ident, "hash_budget"
+        _hash_left[0] -= fst.st_size
         h = hashlib.sha256()
         while True:
             b = os.read(fd, 1 << 20)
             if not b:
                 break
             h.update(b)
-        return h.hexdigest(), same
+        sha = h.hexdigest()
+        _hash_cache[key] = sha
+        while len(_hash_cache) > HASH_CACHE_MAX:
+            _hash_cache.popitem(last=False)
+        return sha, same, ident, None
     except OSError:
-        return None, False
+        return None, False, None, None
     finally:
         os.close(fd)
 
@@ -786,14 +1098,18 @@ def _from_execs(st: dict, now: float, out: list) -> None:
         who = who_session(luid, ses, euid=r.get("euid"), pid=r.get("pid"), start=r.get("start"), exe=r.get("exe"))
         base_why = ["kernel_session"] if r.get("pinned") and luid is not None else ["unpinned"]
         sure = STRONG if base_why == ["kernel_session"] else WEAK
+        if luid is not None and r.get("slice_uid") is not None and r["slice_uid"] != luid:
+            # the session belongs to one account and the login identity says another: root wrote /proc/<pid>/loginuid
+            base_why, sure = base_why + ["loginuid_changed"], WEAK
+        tool_id = {"pid": r.get("pid"), "start": r.get("start"), "euid": r.get("euid")}
         argv = r.get("argv") or []
         if r["kind"] == "file":
             if not r["exe"].startswith(sessexec.DROP_ZONES) and _packaged(r["exe"]):
                 continue   # a file of a package (a login script of /etc/update-motd.d, a vendor tool in /opt)
             if _exec_seen(st, r["exe"], r.get("ino"), luid, ses, now):
                 continue
-            sha, same = _sha_of(r["exe"], r.get("dev"), r.get("ino"))
-            why = base_why + (["inode"] if sha and same else [])
+            sha, same, _ident, skip = _sha_of(r["exe"], r.get("dev"), r.get("ino"))
+            why = base_why + (["inode"] if sha and same else []) + ([skip] if skip else [])
             obj = {"path": r["exe"], "dev": r.get("dev"), "ino": r.get("ino"), "sha256": sha if same else None,
                    "size": r.get("size"), "args": _scrub(" ".join(argv[1:16]))[:400]}
             out.append(action("exec_file", who, obj, r["t"], sure, why,
@@ -803,7 +1119,7 @@ def _from_execs(st: dict, now: float, out: list) -> None:
             verb, units = _verb_units(argv)
             if verb in _SYSTEMCTL_FILES:
                 _recent(st, "tools", {"t": r["t"], "tool": "systemctl", "verb": verb, "units": units[:20],
-                                      "who": who, "sure": sure, "why": base_why}, now, keep_s=600)
+                                      "who": who, "sure": sure, "why": base_why, **tool_id}, now, keep_s=600)
             elif verb in _SYSTEMCTL_EFFECT:
                 for u in units[:20] or [""]:
                     inverse = {"start": "stop", "restart": None, "stop": "start"}.get(verb)
@@ -819,30 +1135,86 @@ def _from_execs(st: dict, now: float, out: list) -> None:
                 name = next((argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "--name"), None) or \
                     next((a.split("=", 1)[1] for a in argv if a.startswith("--name=")), None)
                 _recent(st, "tools", {"t": r["t"], "tool": "ctr", "verb": verb, "name": name, "who": who,
-                                      "sure": sure, "why": base_why}, now, keep_s=600)
+                                      "sure": sure, "why": base_why, "mounts": _ctr_mounts(argv), **tool_id}, now,
+                        keep_s=600)
                 out.append(action("container_cmd", who, {"tool": os.path.basename(r["exe"]), "verb": verb,
                                                          "name": name,
                                                          "args": _scrub(" ".join(argv[1:16]))[:400]},
                                   r["t"], sure, base_why, None, src="exec", boot=r.get("boot"), now=now))
+        elif r["kind"] == "run":
+            # systemd-run: what the transient unit does runs under PID 1, with no login session; it goes under the
+            # session that launched it (by the unit it names, or by closeness)
+            unit = _opt(argv, ("--unit", "-u"))
+            runs_as = _opt(argv, ("--uid",))
+            cmd = [a for a in argv[1:] if not a.startswith("-")]
+            _recent(st, "tools", {"t": r["t"], "tool": "systemd-run", "unit": unit, "who": who, "sure": sure,
+                                  "why": base_why, **tool_id}, now, keep_s=600)
+            out.append(action("service_run", who, {"unit": unit, "runs_as": runs_as,
+                                                   "command": _scrub(" ".join(argv[1:16]))[:400]},
+                              r["t"], sure, base_why + (["names_object"] if cmd else []), None, src="exec",
+                              boot=r.get("boot"), now=now))
         elif r["kind"] == "cron":
             target = next((argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "-u"), None) or \
                 user_name(r.get("euid") if r.get("euid") not in (None, 0) else luid)
             _recent(st, "tools", {"t": r["t"], "tool": "crontab", "user": target, "who": who, "sure": sure,
-                                  "why": base_why}, now, keep_s=600)
+                                  "why": base_why, **tool_id}, now, keep_s=600)
     sessexec.alive_check(now)
 
 
+def _opt(argv: list[str], names: tuple) -> str | None:
+    """The value of an option (--unit X, --unit=X, -u X) in a command line."""
+    for i, a in enumerate(argv[1:], 1):
+        for n in names:
+            if a == n and i + 1 < len(argv):
+                return argv[i + 1]
+            if n.startswith("--") and a.startswith(n + "="):
+                return a[len(n) + 1:]
+    return None
+
+
+def _ctr_mounts(argv: list[str]) -> list[str]:
+    """The host folders a container command binds into the container (-v SRC:DST, --mount source=SRC)."""
+    out = []
+    for i, a in enumerate(argv):
+        val = None
+        if a in ("-v", "--volume", "--mount") and i + 1 < len(argv):
+            val = argv[i + 1]
+        elif a.startswith(("--volume=", "--mount=")):
+            val = a.split("=", 1)[1]
+        if not val:
+            continue
+        if a.startswith("--mount"):
+            fields = dict(x.partition("=")[::2] for x in val.split(","))
+            src = fields.get("source") or fields.get("src") or ""
+        else:
+            src = val.split(":", 1)[0]
+        if src.startswith("/"):
+            out.append(os.path.normpath(src))
+    return out[:20]
+
+
 EXEC_SEEN_S = 600.0
+EXEC_SEEN_MAX = 20000
+_exec_seen_d: "collections.OrderedDict[tuple, float]" = collections.OrderedDict()
+
+
+def _exec_seen_prune(now: float) -> None:
+    """Once per sweep: what is older than EXEC_SEEN_S goes (oldest first, so it stops at the first young one)."""
+    while _exec_seen_d:
+        k, t = next(iter(_exec_seen_d.items()))
+        if now - t < EXEC_SEEN_S and len(_exec_seen_d) <= EXEC_SEEN_MAX:
+            break
+        _exec_seen_d.popitem(last=False)
 
 
 def _exec_seen(st: dict, path: str, ino, luid, ses, now: float) -> bool:
-    """The same program of the same session is one line, whether the exec watcher or auditd saw it first."""
-    seen = {k: t for k, t in (st.get("exec_seen") or {}).items() if now - float(t) < EXEC_SEEN_S}
-    key = f"{path}|{ino}|{luid}|{ses}"
-    hit = key in seen
-    seen[key] = seen.get(key, now)
-    st["exec_seen"] = dict(list(seen.items())[-2000:])
-    return hit
+    """The same program (by its inode) of the same session is one line, whether the exec watcher or auditd saw it
+    first. Constant time per exec."""
+    key = (str(ino) if ino is not None else path, luid, ses)
+    if key in _exec_seen_d:
+        return True
+    _exec_seen_d[key] = now
+    return False
 
 
 def _scrub(text: str) -> str:
@@ -864,40 +1236,91 @@ def _from_audit(st: dict, now: float, out: list) -> None:
         uid, pid = _aid(r.get("uid")), _aid(r.get("pid"))
         who = who_session(luid, ses, uid=uid, euid=_aid(r.get("euid")), pid=pid, exe=r.get("exe")) \
             if luid is not None else who_service(uid, pid=pid, exe=r.get("exe"))
-        why = ["kernel_audit"] if luid is not None else ["kernel_service"]
+        why = ["kernel_audit"] if luid is not None else ["kernel_service", "no_login"]
+        sure_a = STRONG if luid is not None else WEAK
         ok = r.get("res") in ("success", "1", None)
         if typ == "USER_CMD" and ok:
             cmd = _scrub(r.get("cmd") or "")[:300]
             _recent(st, "sudo", {"t": t, "who": who, "cmd": cmd}, now)
             out.append(action("sudo", who, {"command": cmd, "cwd": _scrub(r.get("cwd") or "")[:200],
-                                            "terminal": r.get("terminal")}, t, STRONG, why, None, src="audit",
+                                            "terminal": r.get("terminal")}, t, sure_a, why, None, src="audit",
                               now=now))
         elif typ == "USER_START" and ok and os.path.basename(str(r.get("exe") or "")) == "su":
-            out.append(action("su", who, {"account": r.get("acct")}, t, STRONG, why, None, src="audit", now=now))
+            out.append(action("su", who, {"account": r.get("acct")}, t, sure_a, why, None, src="audit", now=now))
         elif typ in ("ADD_USER", "DEL_USER", "USER_MGMT", "ADD_GROUP", "DEL_GROUP", "GRP_MGMT", "USER_CHAUTHTOK",
                      "CHUSER_ID", "CHGRP_ID", "ACCT_LOCK", "ACCT_UNLOCK") and ok:
             _recent(st, "acct", {"t": t, "type": typ, "acct": r.get("acct"), "id": r.get("id"), "grp": r.get("grp"),
-                                 "op": r.get("op"), "who": who, "why": why}, now)
+                                 "op": r.get("op"), "who": who, "why": why, "sure": sure_a}, now)
         elif typ == "SOFTWARE_UPDATE" and ok:
             _rpm_action(r, who, why, t, now, out)
         elif typ == "PKGLOCK":
             _recent(st, "pkglock", {"t": t, "who": who, "why": why}, now, keep_s=6 * 3600, cap=200)
+        elif typ == "LOGIN":
+            _login(st, r, t, now, out)
         elif typ == "EXEC" and luid is not None and r.get("path"):
             ino = _aid(r.get("inode"))
             if _exec_seen(st, r["path"], ino, luid, ses, now):
                 continue
-            sha, same = _sha_of(r["path"])
-            try:
-                cur = os.stat(r["path"]).st_ino
-            except OSError:
-                cur = None
-            bound = bool(sha) and ino is not None and cur == ino
+            sha, _same, ident, skip = _sha_of(r["path"])
+            bound = bool(sha) and ino is not None and ident is not None and ident[1] == ino
             who = who_session(luid, ses, uid=uid, euid=_aid(r.get("euid")), pid=pid, exe=r.get("exe"))
             out.append(action("exec_file", who, {"path": r["path"], "ino": ino, "sha256": sha if bound else None,
                                                  "args": _scrub(" ".join((r.get("args") or [])[1:16]))[:400]},
-                              t, STRONG, ["kernel_audit"] + (["inode"] if bound else []),
+                              t, STRONG, ["kernel_audit"] + (["inode"] if bound else []) + ([skip] if skip else []),
                               {"op": "quarantine", "path": r["path"], "sha256": sha if bound else None},
                               src="audit", now=now))
+
+
+SES_KEEP_S = 7 * 86400
+
+
+def _ses_mem(st: dict, key: str, now: float) -> dict:
+    d = {k: v for k, v in (st.get(key) or {}).items() if isinstance(v, dict) and now - float(v.get("t") or 0)
+         < SES_KEEP_S}
+    st[key] = dict(list(d.items())[-2000:])
+    return st[key]
+
+
+def _login(st: dict, r: dict, t: float, now: float, out: list) -> None:
+    """A loginuid changed by root is an action of its own (and what that session does next is weak); the session of a
+    cron or at job is «scheduled»."""
+    new_ses = _aid(r.get("ses"))
+    if r.get("changed"):
+        old, new = _aid(r.get("old_auid")), _aid(r.get("auid"))
+        who = who_session(old, _aid(r.get("old_ses")), uid=_aid(r.get("uid")), pid=_aid(r.get("pid")),
+                          exe=r.get("exe") or None)
+        out.append(action("loginuid_change", who, {"pid": _aid(r.get("pid")), "from": user_name(old),
+                                                   "to": user_name(new), "ses": new_ses}, t, STRONG,
+                          ["kernel_audit"], None, src="audit", now=now))
+        if new_ses is not None:
+            _ses_mem(st, "forged_ses", now)[str(new_ses)] = {"t": t, "from": user_name(old), "to": user_name(new)}
+    if r.get("scheduled") and new_ses is not None:
+        _ses_mem(st, "sched_ses", now)[str(new_ses)] = {"t": t, "user": user_name(_aid(r.get("auid"))),
+                                                        "exe": r.get("exe")}
+
+
+def _downgrade(st: dict, acts: list, now: float) -> None:
+    """What a session with a forged login identity, or a scheduled job, did: never strong, and said why. The job's
+    author is the last one who wrote that account's crontab, when Arx saw it."""
+    forged, sched = st.get("forged_ses") or {}, st.get("sched_ses") or {}
+    if not (forged or sched):
+        return
+    by = st.get("cron_by") or {}
+    for a in acts:
+        who = a.get("who") or {}
+        ses = who.get("ses")
+        if ses is None or a.get("what") == "loginuid_change":
+            continue
+        if str(ses) in forged:
+            a["certainty"] = WEAK
+            a["why"] = list(dict.fromkeys([*a.get("why", []), "loginuid_changed"]))
+            who["loginuid_forged"] = forged[str(ses)]
+        if str(ses) in sched:
+            a["certainty"] = WEAK
+            a["why"] = list(dict.fromkeys([*a.get("why", []), "scheduled"]))
+            who["scheduled"] = True
+            if by.get(str(who.get("user"))):
+                who["job_by"] = by[str(who.get("user"))]
 
 
 def _aid(v) -> int | None:
@@ -925,7 +1348,8 @@ def _rpm_action(r: dict, who: dict, why: list, t: float, now: float, out: list) 
         {"op": "reinstall", "package": name, "version": ver} if what == "package_remove" else None
     out.append(action(what, who, {"package": name, "version": ver if what != "package_remove" else None,
                                   "before": ver if what == "package_remove" else None, "manager": "rpm"},
-                      t, STRONG, why + ["package_record"], undo, src="audit", now=now))
+                      t, STRONG if who.get("loginuid") is not None else WEAK, why + ["package_record"], undo,
+                      src="audit", now=now))
 
 
 # ── from dpkg's log ──────────────────────────────────────────────────────────
@@ -1022,7 +1446,8 @@ def _pkg_who(st: dict, t: float, package: str, runs: list[dict]) -> tuple[dict, 
     if locks:
         last = max(locks, key=lambda x: float(x["t"]))
         if t - float(last["t"]) <= 6 * 3600:
-            return last["who"], STRONG, last["why"] + ["package_run"]
+            sure = STRONG if (last.get("who") or {}).get("loginuid") is not None else WEAK
+            return last["who"], sure, last["why"] + ["package_run"] + ([] if sure == STRONG else ["no_login"])
     near = [x for x in _mem(st, "sudo") if 0 <= t - float(x["t"]) <= 3600
             and re.search(r"(^|/|\s)(apt|apt-get|aptitude|dpkg|unattended-upgrade)(\s|$)", x.get("cmd") or "")]
     if near:
@@ -1138,6 +1563,17 @@ def _content(path: str) -> bytes | None:
     return data
 
 
+def has_secret(data: bytes) -> bool:
+    """The file holds something the redaction takes out (a password, a token, a key): the vault never keeps it, only
+    its hash, so the secret does not stay in a copy once it is gone from the file."""
+    from arx.redact import scrub
+    text = data.decode("utf-8", "replace")
+    try:
+        return scrub(text) != text
+    except Exception:  # noqa: BLE001 - if it cannot be read through, it is not copied
+        return True
+
+
 def _key_fps(data: bytes | None) -> dict[str, str]:
     """fingerprint → key type, of an authorized_keys content."""
     if data is None:
@@ -1151,12 +1587,26 @@ def _unit_of_path(path: str) -> str:
     return os.path.basename(path)
 
 
-def _tool_for(st: dict, t0: float, t1: float, match) -> dict | None:
+def _tool_for(st: dict, t0: float, t1: float, match, privileged: bool = False) -> dict | None:
+    """The command of a session that explains a write made on its behalf (systemctl through systemd, crontab, docker).
+    `privileged` (systemctl): it has to have run as root and ended well; if its result is not known, it is said."""
     hits = [x for x in _mem(st, "tools") if t0 - 2 <= float(x["t"]) <= t1 + 2 and match(x)]
-    return max(hits, key=lambda x: float(x["t"])) if hits else None
+    if privileged:
+        hits = [x for x in hits if x.get("euid") == 0]
+    if not hits:
+        return None
+    x = dict(max(hits, key=lambda x: float(x["t"])))
+    if privileged:
+        from arx.modules import sessexec
+        code = sessexec.exit_of(x.get("pid"), x.get("start"))
+        if code is None:
+            x.update(sure=WEAK, why=list(x.get("why") or []) + ["tool_unconfirmed"])
+        elif code != 0:
+            return None      # it failed: what changed was not this command
+    return x
 
 
-ARX_WHO = {"service": True, "user": "root", "uid": 0, "exe": "arx", "arx": True}
+ARX_WHO = {"service": True, "user": "service:arx", "uid": 0, "runs_as": "root", "exe": "arx", "unit": "arx.service", "arx": True}
 ARX_OWN_S = 3600.0
 _arx_did: dict = {}
 
@@ -1201,7 +1651,7 @@ def _file_who(st: dict, path: str, before: dict | None, after: dict | None, grou
     if group in UNIT_GROUPS and via_systemd:
         tool = _tool_for(st, since, now, lambda x: x.get("tool") == "systemctl"
                          and any(u == unit or u + ".service" == unit or path.endswith("/" + u)
-                                 for u in x.get("units") or []))
+                                 for u in x.get("units") or []), privileged=True)
     elif group in TASK_GROUPS and ("/crontabs/" in path or path.startswith("/var/spool/cron/")):
         owner = os.path.basename(path)
         tool = _tool_for(st, since, now, lambda x: x.get("tool") == "crontab" and x.get("user") == owner)
@@ -1218,7 +1668,7 @@ def _file_who(st: dict, path: str, before: dict | None, after: dict | None, grou
                 STRONG, why, t_w
         if tool is not None and (exe in PID1_EXES or os.path.basename(str(exe)) in ("systemd", "crontab")):
             return tool["who"], tool["sure"], tool["why"] + ["names_object"], t_w
-        return who_service(uid, pid=_aid(w.get("pid")), exe=exe), STRONG, ["kernel_service"], t_w
+        return _no_login_who(st, path, w, since, now, t_w)
     if tool is not None:
         return tool["who"], tool["sure"], tool["why"] + ["names_object"], float(tool["t"])
     near = [x for x in _mem(st, "sudo") if since <= float(x["t"]) <= now and path in (x.get("cmd") or "")]
@@ -1234,6 +1684,52 @@ def _file_who(st: dict, path: str, before: dict | None, after: dict | None, grou
         min(mtime, now)
 
 
+_CTR_CGROUP = re.compile(r"(?:docker-|/docker/|libpod-|crio-|cri-containerd-|/containerd/|nerdctl-)")
+
+
+def _cgroup_of(pid: int | None) -> str | None:
+    """The cgroup of a process still alive (its unit, or its container scope); None if it is gone."""
+    if not pid:
+        return None
+    try:
+        with open(f"/proc/{int(pid)}/cgroup", "rb") as f:
+            raw = f.read(8192)
+    except (OSError, ValueError):
+        return None
+    for line in raw.split(b"\n"):
+        if line.startswith(b"0::"):
+            return line[3:].decode("utf-8", "replace")
+    return None
+
+
+def _no_login_who(st: dict, path: str, w: dict, since: float, now: float, t_w: float
+                  ) -> tuple[dict, str, list, float]:
+    """A write with no login session: a container (docker writes as root on behalf of whoever talked to its socket),
+    a unit that systemd-run launched for a session, or a service. Never strong: the kernel does not say on whose
+    behalf. A container command that binds a folder holding `path`, or the systemd-run that names the unit, names the
+    object; otherwise the closeness of a container command counts only if the writer is in a container."""
+    uid, pid, exe = _aid(w.get("uid")), _aid(w.get("pid")), w.get("exe")
+    ctrs = [x for x in _mem(st, "tools") if x.get("tool") == "ctr" and since - 600 <= float(x["t"]) <= now + 2]
+    bound = [x for x in ctrs if any(path == m or path.startswith(m.rstrip("/") + "/") for m in x.get("mounts") or [])]
+    if bound:
+        x = max(bound, key=lambda x: float(x["t"]))
+        return x["who"], WEAK, ["names_object", "via_container"], t_w
+    cg = _cgroup_of(pid) or ""
+    if ctrs and _CTR_CGROUP.search(cg):
+        x = max(ctrs, key=lambda x: float(x["t"]))
+        return x["who"], WEAK, ["near_command", "via_container"], t_w
+    unit = cg.rstrip("/").rsplit("/", 1)[-1] if cg.endswith((".service", ".scope")) else None
+    runs = [x for x in _mem(st, "tools") if x.get("tool") == "systemd-run" and since - 600 <= float(x["t"]) <= now + 2]
+    named = [x for x in runs if unit and x.get("unit") and unit in (x["unit"], x["unit"] + ".service")]
+    if named:
+        x = max(named, key=lambda x: float(x["t"]))
+        return x["who"], WEAK, ["names_object", "via_service"], t_w
+    if runs and unit and unit.startswith(("run-u", "run-r", "run-p")):
+        x = max(runs, key=lambda x: float(x["t"]))
+        return x["who"], WEAK, ["near_command", "via_service"], t_w
+    return who_service(uid, pid=pid, exe=exe, unit=unit), WEAK, ["kernel_service", "no_login"], t_w
+
+
 def _file_actions(path: str, group: str, before: dict | None, after: dict | None, bdata: bytes | None,
                   adata: bytes | None) -> list[tuple[str, dict, dict | None]]:
     """(what, object, undo) of one file change, by what the file is."""
@@ -1247,15 +1743,18 @@ def _file_actions(path: str, group: str, before: dict | None, after: dict | None
         {"op": "quarantine", "path": path, "sha256": obj["sha256_after"]}
     remove_new = {"op": "restore", "path": path, "sha256": obj["sha256_before"], "blob": (before or {}).get("blob")}
     created, deleted = before is None, after is None
+    if (after or {}).get("secret") or (before or {}).get("secret"):
+        obj["secret"] = True      # the vault has only its hash
     if group in KEY_GROUPS:
-        b, a = _key_fps(bdata), _key_fps(adata)
+        b = (before or {}).get("fps") if isinstance((before or {}).get("fps"), dict) else _key_fps(bdata)
+        a = _key_fps(adata)
         out = [("ssh_key_add", {**obj, "fingerprint": fp, "type": a[fp]},
                 {"op": "remove_key", "path": path, "fingerprint": fp, "blob": (after or {}).get("blob")})
                for fp in sorted(set(a) - set(b))]
         out += [("ssh_key_remove", {**obj, "fingerprint": fp, "type": b[fp]},
                  {"op": "add_key", "path": path, "fingerprint": fp, "blob": (before or {}).get("blob")})
                 for fp in sorted(set(b) - set(a))]
-        if out or (bdata is not None and adata is not None):
+        if out or ((bdata is not None or isinstance((before or {}).get("fps"), dict)) and adata is not None):
             return out
         return [("file_create" if created else "file_delete" if deleted else "file_write", obj,
                  restore if not deleted else remove_new)]
@@ -1313,13 +1812,21 @@ def _from_files(st: dict, now: float, out: list, now_files: dict | None = None, 
         a = _seen_of(s, path) if s is not None else None
         adata = _content(path) if a is not None and a.get("sha") else None
         if a is not None:
-            a["blob"] = keep_blob(adata) if adata is not None else None
+            secret = adata is not None and has_secret(adata)
+            a["blob"] = keep_blob(adata) if adata is not None and not secret else None
+            if secret:
+                a["secret"] = True
+            if group in KEY_GROUPS:
+                a["fps"] = _key_fps(adata) if adata is not None else None
             a["t"] = now
         if not init:
             seen[path] = a
             continue
         bdata = blob((b or {}).get("blob"))
         who, sure, why, t = _file_who(st, path, b, a, group, now)
+        if group in TASK_GROUPS and ("/crontabs/" in path or path.startswith("/var/spool/cron/")):
+            st.setdefault("cron_by", {})[os.path.basename(path)] = {"user": who.get("user"), "at": iso(t),
+                                                                    "certainty": sure}
         for what, obj, undo in _file_actions(path, group, b, a, bdata, adata):
             out.append(action(what, who, obj, t, sure, why, undo, src="files", now=now))
         if a is None:
@@ -1349,7 +1856,7 @@ def _acct_who(st: dict, path: str, name: str | None, group: str | None, types: t
             and (group is None or x.get("grp") in (None, group) or x.get("acct") == group)]
     if hits:
         x = max(hits, key=lambda x: float(x["t"]))
-        return x["who"], STRONG, x["why"] + ["names_object"], float(x["t"])
+        return x["who"], x.get("sure", STRONG), x["why"] + ["names_object"], float(x["t"])
     return _file_who(st, path, {"t": since + 5}, {"ino": None}, "passwd", now)
 
 
@@ -1478,7 +1985,7 @@ def _from_webroots(st: dict, now: float, out: list) -> None:
     web server itself (a service)."""
     from arx.modules import webroots
     for r in webroots.take_new():
-        sha, same = _sha_of(r["path"], r.get("dev"), r.get("ino"))
+        sha, same, _ident, _skip = _sha_of(r["path"], r.get("dev"), r.get("ino"))
         owner = r.get("uid")
         out.append(action("file_create", {"loginuid": None, "user": user_name(owner), "uid": owner},
                           {"path": r["path"], "group": "webroot", "dev": r.get("dev"), "ino": r.get("ino"),
@@ -1581,19 +2088,180 @@ def _index(st: dict, written: list) -> None:
         e["last"] = at
 
 
+# ── what never gets lost, and what an account cannot use to push others out ─────────────────────────────────────
+# What changes the system (accounts, sudo, su, packages, root's persistence and keys, sensitive files) is always
+# written. What an account can do on its own without privileges is rationed per account and day: the low-value kinds
+# (a program run, a port, a container command) first per session and folder in a sweep (the rest of a burst is one line
+# with its count) and then to LOW_DAY_MAX; the rest of what it does to its own things (its crontab, its keys, its user
+# units), to OWN_DAY_MAX. Past its quota it is counted, and written as one line per hour. So nobody pushes out someone
+# else's lines, and one flooding account fills at most its own quota on the disk.
+LOW = frozenset({"exec_file", "port_open", "container_cmd"})
+NEVER_RATIONED = frozenset({"sudo", "su", "loginuid_change", "many"})
+BURST_MAX = 20          # low-value lines of one session and folder in a sweep before they go into one line
+LOW_DAY_MAX = 200       # low-value lines per account and day
+OWN_DAY_MAX = 1000      # other lines per account and day of what it did without privileges
+FLOOD_NOTE_S = 86400.0
+
+
+def _acct(a: dict) -> str:
+    return str((a.get("who") or {}).get("user") or "?")
+
+
+def _folder(a: dict) -> str:
+    o = a.get("object") or {}
+    p = str(o.get("path") or o.get("exe") or "")
+    return os.path.dirname(p) if p else str(o.get("tool") or o.get("port") or "?")
+
+
+def _unprivileged(a: dict) -> bool:
+    """Done by an account with no privileges (its effective uid is not root's): what it can do to its own things."""
+    w = a.get("who") or {}
+    return a.get("what") not in NEVER_RATIONED and not w.get("service") and isinstance(w.get("euid"), int) \
+        and w["euid"] != 0
+
+
+def _many(acct: str, who: dict, what: str, folder: str, n: int, first: dict, now: float, why: str) -> dict:
+    o = first.get("object") or {}
+    return action("many", dict(who), {"of": what, "folder": folder, "n": n, "first": o.get("path") or o.get("port")
+                                      or o.get("verb"), "why": why},
+                  float((first.get("when") or {}).get("t") or now), first.get("certainty") or WEAK,
+                  list(first.get("why") or []), None, src="ration", now=now)
+
+
+def _ration(st: dict, acts: list, now: float) -> tuple[list, list]:
+    """(the lines to write, the accounts that flooded today). What changes the system, always."""
+    out, bursts, own = [], {}, []
+    for a in acts:
+        if a.get("what") in LOW:
+            key = (_acct(a), (a.get("who") or {}).get("ses"), _folder(a), a.get("what"))
+            bursts.setdefault(key, []).append(a)
+        elif _unprivileged(a):
+            own.append(a)
+        else:
+            out.append(a)
+    day = time.strftime("%Y-%m-%d", time.gmtime(now))
+    q = st.setdefault("quota", {})
+    if q.get("day") != day:
+        q.clear()
+        q["day"] = day
+    used = q.setdefault("used", {})
+    over = st.setdefault("quota_over", {})
+    flooded: list = []
+
+    def take(a: dict, acct: str, cls: str, limit: int, folder: str) -> None:
+        k = f"{cls}|{acct}"
+        if int(used.get(k, 0)) < limit:
+            used[k] = int(used.get(k, 0)) + 1
+            out.append(a)
+            return
+        o = over.setdefault(k, {"n": 0, "since": now, "who": a.get("who") or {}, "first": a,
+                                "what": a.get("what"), "folder": folder})
+        o["n"] += 1
+        if acct not in flooded:
+            flooded.append(acct)
+
+    for (acct, _ses, folder, what), group in bursts.items():
+        keep = group[:BURST_MAX]
+        rest = group[BURST_MAX:]
+        if rest:
+            out.append(_many(acct, keep[0].get("who") or {}, what, folder, len(rest), rest[0], now, "burst"))
+        for a in keep:
+            take(a, acct, "low", LOW_DAY_MAX, folder)
+    for a in own:
+        take(a, _acct(a), "own", OWN_DAY_MAX, _folder(a))
+    for k, o in list(over.items()):   # once an hour: one line per account with what went past its quota
+        if o["n"] and now - float(o.get("since") or now) >= 3600:
+            out.append(_many(k.partition("|")[2], o["who"], o["what"], o["folder"], o["n"], o["first"], now, "quota"))
+            over.pop(k, None)
+    return out, flooded
+
+
+def _flood_findings(st: dict, flooded: list, now: float) -> list[dict]:
+    seen = st.setdefault("flood_told", {})
+    out = []
+    for acct in flooded:
+        if now - float(seen.get(acct) or 0) < FLOOD_NOTE_S:
+            continue
+        seen[acct] = now
+        out.append({"sev": "med", "kind": "actions_flood", "fp_key": f"actions_flood|{acct}|{int(now // 86400)}",
+                    "detail": tr("account {user} went past its daily quota in the action log ({n} program runs, or "
+                                 "{m} changes to its own things): Arx keeps counting the rest, in one line per hour; "
+                                 "what others do is never pushed out", user=acct, n=LOW_DAY_MAX, m=OWN_DAY_MAX),
+                    "why": tr("a flood of small actions is how someone tries to push the record of an intrusion out"),
+                    "target": {"user": acct}})
+    return out
+
+
+def _lost_lines(st: dict, now: float) -> list[dict]:
+    """What the sources could not keep since the last sweep, sealed with its count and the account when known:
+    auditd's queues (by kind and loginuid), the session exec queues (by loginuid), and what the kernel's audit lost
+    (its counter: no account to say)."""
+    from arx.modules import sensors, sessexec
+    lost: list[dict] = []
+    try:
+        for (what, auid), n in sorted(sensors.take_action_lost().items(), key=lambda kv: str(kv[0])):
+            if n:
+                lost.append({"source": "auditd", "what": what, "user": user_name(_aid(auid)), "n": int(n)})
+    except Exception:  # noqa: BLE001
+        pass
+    for luid, n in sorted(sessexec.take_dropped().items(), key=lambda kv: str(kv[0])):
+        if n:
+            lost.append({"source": "sessions", "what": "exec", "user": user_name(luid) if luid is not None else None,
+                         "n": int(n)})
+    try:
+        from arx.modules import auditnl
+        k = (auditnl.status() or {}).get("lost")
+    except Exception:  # noqa: BLE001
+        k = None
+    if isinstance(k, int):
+        prev = st.get("kernel_lost")
+        if isinstance(prev, int) and k > prev:
+            lost.append({"source": "kernel_audit", "what": "any", "user": None, "n": k - prev})
+        st["kernel_lost"] = k
+    return [{"kind": "actions_lost", "when": when(now), "lost": lost}] if lost else []
+
+
+_process_started = [True]
+LAST_SWEEP_EVERY_S = 300.0
+
+
+def _gap_lines(st: dict, now: float, enabled: bool) -> list[dict]:
+    """A sealed mark where the record has a hole: the guard started again (what was in memory between the last sweep
+    and now), or the log was turned off and on."""
+    out = []
+    if _process_started[0] and st.get("last_sweep"):
+        out.append({"kind": "actions_gap", "when": when(now), "why": "restart", "from": iso(st.get("last_sweep"))})
+    _process_started[0] = False
+    if st.get("disabled_at") and enabled:
+        out.append({"kind": "actions_gap", "when": when(now), "why": "disabled", "from": iso(st.get("disabled_at"))})
+        st.pop("disabled_at", None)
+    return out
+
+
 def collect(cfg: dict | None = None, now: float | None = None, notify_send=None) -> list[dict]:
     """One sweep of the guard: what happened since the last one, attributed, sealed and written. The anchor and the
-    reminders go to the incident log from here; what is returned is a finding (the log was tampered with)."""
+    reminders go to the incident log from here; what is returned is a finding (the log was tampered with, or an
+    account floods)."""
     cfg = config.load_config() if cfg is None else cfg
     s = settings(cfg)
     from arx.modules import sessexec
     sessexec.ENABLED[0] = s["enabled"]
-    if not s["enabled"]:
-        return []
     now = time.time() if now is None else now
+    if not s["enabled"]:
+        st = load_state()
+        if st.get("files_init") and not st.get("disabled_at"):
+            st["disabled_at"] = now     # the hole starts here: it is sealed when the log is turned on again
+            try:
+                append([{"kind": "actions_gap", "when": when(now), "why": "turned_off"}], now)
+            except OSError:
+                pass
+            _save_state(st)
+        return []
     st = load_state()
     st.setdefault("started", now)
     acts: list[dict] = []
+    _exec_seen_prune(now)
+    _hash_left[0] = HASH_BUDGET
     for fn in (_from_execs, _from_audit, _from_dpkg, _from_files, _from_accounts, _from_ports, _from_containers,
                _from_webroots):
         try:
@@ -1601,29 +2269,35 @@ def collect(cfg: dict | None = None, now: float | None = None, notify_send=None)
         except Exception as _err:  # noqa: BLE001 - one source failing never stops the others
             from arx.modules import vitals
             vitals.swallowed(f"actionlog.{fn.__name__}", _err)
+    _downgrade(st, acts, now)
     _windows(st, acts, now)
     acts = _coalesce(st, acts, now)
     acts.sort(key=lambda a: float((a.get("when") or {}).get("t") or now))
-    overflow = None
-    if len(acts) > PER_SWEEP_MAX:
-        rest = acts[PER_SWEEP_MAX:]
-        acts = acts[:PER_SWEEP_MAX]
-        counts: dict = {}
-        for a in rest:
-            counts[a.get("what")] = counts.get(a.get("what"), 0) + 1
-        overflow = {"kind": "actions_overflow", "when": when(now), "counts": counts}
-    findings: list[dict] = []
-    batch = list(st.pop("pending", None) or []) + acts + ([overflow] if overflow else [])
+    acts, flooded = _ration(st, acts, now)
+    marks = _gap_lines(st, now, True) + _lost_lines(st, now)
+    findings: list[dict] = _flood_findings(st, flooded, now)
+    batch = list(st.pop("pending", None) or []) + marks + acts
     if batch:
         try:
             _index(st, append(batch, now))
         except OSError as e:
-            # a full disk or a lock that did not come: what was collected waits in the state (bounded) for the next
-            # sweep, in order; the sources do not read it again
-            st["pending"] = batch[-PENDING_MAX:]
-            st["pending_dropped"] = int(st.get("pending_dropped") or 0) + max(0, len(batch) - PENDING_MAX)
+            # a full disk or a lock that did not come: what was collected waits in the state for the next sweep, in
+            # order; past PENDING_MAX the low-value lines go first, and what goes is counted in a sealed line
+            keep = [b for b in batch if b.get("what") not in LOW]
+            low = [b for b in batch if b.get("what") in LOW]
+            room = max(0, PENDING_MAX - len(keep))
+            st["pending"] = keep[-PENDING_MAX:] + low[:room]
+            by: dict = {}
+            for cls, gone in (("high", keep[:-PENDING_MAX] if len(keep) > PENDING_MAX else []), ("low", low[room:])):
+                for g in gone:
+                    by[(cls, _acct(g))] = by.get((cls, _acct(g)), 0) + 1
+            if by:
+                st["pending"].append({"kind": "actions_lost", "when": when(now), "lost": [
+                    {"source": "disk_full", "what": c, "user": u, "n": n} for (c, u), n in sorted(by.items())]})
             from arx.modules import vitals
             vitals.swallowed("actionlog.collect.append", e)
+    if now - float(st.get("last_sweep") or 0) >= LAST_SWEEP_EVERY_S or now < float(st.get("last_sweep") or 0):
+        st["last_sweep"] = now      # where a hole would start if the guard stopped: early rather than late
     for t in take_tamper():
         findings.append(_tamper_finding(t))
     retention_tick(cfg, now, notify_send=notify_send, cst=st)
@@ -1684,6 +2358,8 @@ WHAT_TEXT = {
     "service_disable": lambda o: tr("disabled {unit}", unit=_o(o, "unit")),
     "service_mask": lambda o: tr("masked {unit}", unit=_o(o, "unit")),
     "service_cmd": lambda o: tr("ran systemctl {verb} {unit}", verb=_o(o, "verb"), unit=_o(o, "unit")),
+    "service_run": lambda o: tr("ran with systemd-run (unit {unit}, as {user}): {command}", unit=_o(o, "unit"),
+                                user=_o(o, "runs_as"), command=_o(o, "command")),
     "ssh_key_add": lambda o: tr("added the SSH key {fingerprint} to {path}", fingerprint=_o(o, "fingerprint"),
                                 path=_o(o, "path")),
     "ssh_key_remove": lambda o: tr("removed the SSH key {fingerprint} from {path}", fingerprint=_o(o, "fingerprint"),
@@ -1708,6 +2384,11 @@ WHAT_TEXT = {
     "container_start": lambda o: tr("started the container {container} ({image})", container=_o(o, "container"),
                                     image=_o(o, "image")),
     "container_cmd": lambda o: tr("ran {tool} {verb}", tool=_o(o, "tool"), verb=_o(o, "verb")),
+    "many": lambda o: tr("{n} more of the same kind ({of}) in {folder}, counted in one line: {why}", n=_o(o, "n"),
+                         of=_o(o, "of"), folder=_o(o, "folder"),
+                         why=tr("past its daily quota") if o.get("why") == "quota" else tr("in one burst")),
+    "loginuid_change": lambda o: tr("changed the login identity of process {pid} from {before} to {after}",
+                                    pid=_o(o, "pid"), before=_o(o, "from"), after=_o(o, "to")),
 }
 
 
@@ -1727,8 +2408,8 @@ def reasons(a: dict) -> str:
 def who_text(who: dict) -> str:
     from arx.redact import printable
     if who.get("service"):
-        return tr("the service {exe} (uid {uid}), no login session", exe=printable(str(who.get("exe") or "?")),
-                  uid=who.get("uid"))
+        return tr("the service {exe} (uid {uid}), no login session",
+                  exe=printable(str(who.get("unit") or who.get("exe") or "?")), uid=who.get("uid"))
     if who.get("loginuid") is None:
         return tr("{user} (no login session known)", user=printable(str(who.get("user") or "?")))
     out = tr("{user}, session {ses}", user=printable(str(who.get("user") or who.get("loginuid"))),
@@ -1765,6 +2446,12 @@ def status(cfg: dict | None = None, now: float | None = None) -> dict:
             "oldest": oldest, "next_due": (nxt + s["retention_days"] * 86400) if nxt else None,
             "expired": expired, "files": len(kept), "lines": int(st.get("seq") or 0),
             "removed": (st.get("removed") or [])[-5:]}
+
+
+def used_bytes() -> int:
+    """What the log takes on the disk now (closed days and the live file)."""
+    st = load_chain()
+    return sum(int(k.get("bytes") or 0) for k in _kept(st))
 
 
 def _rec(entry: dict) -> None:
@@ -1845,22 +2532,93 @@ CAP_WARN = 0.8       # at this share of the size cap, the administrator is told,
 CAP_REARM = 0.7      # below this, a later approach to the cap is told again
 
 
+def _flooders(objs: list[dict]) -> set:
+    """The accounts that went past their quota in a day (their «many» lines say so)."""
+    return {_acct(o) for o in objs if o.get("kind") == "action" and o.get("what") == "many"
+            and (o.get("object") or {}).get("why") == "quota"}
+
+
+def _compact(seg: dict, stage: str, now: float) -> dict | None:
+    """Take low-value lines out of a closed day (stage «flood»: those of the accounts that went past their quota that
+    day; «low»: those of every account), keeping its first line, every line that is not an action and everything of
+    high value. The day keeps its name; a sealed line of the chain and an incident say which lines went (how many of
+    each kind and account) and the SHA-256 before and after, so verify still walks it. None if nothing goes."""
+    path = config.state_dir() / str(seg["name"])
+    with config.locked(LOCK):
+        st = load_chain()
+        cur = next((x for x in st.get("segs") or [] if x.get("name") == seg["name"]), None)
+        if cur is None:
+            return None
+        try:
+            with open(path, "rb") as f:
+                raws = f.read().split(b"\n")
+        except OSError:
+            return None
+        data0 = b"\n".join(raws)
+        if hashlib.sha256(data0).hexdigest() != cur.get("sha256"):
+            return None          # changed outside Arx: left as it is, for verify to tell
+        objs = [logchain.parse(r) if r else None for r in raws]
+        flood = _flooders([o for o in objs if o]) if stage == "flood" else None
+        kept, counts, first = [], {}, True
+        for raw, obj in zip(raws, objs):
+            if not raw:
+                continue
+            drop = (not first and obj is not None and obj.get("kind") == "action" and obj.get("what") in LOW
+                    and (flood is None or _acct(obj) in flood))
+            first = False
+            if drop:
+                k = f"{obj.get('what')}|{_acct(obj)}"
+                counts[k] = counts.get(k, 0) + 1
+                continue
+            kept.append(raw + b"\n")
+        if not counts:
+            return None
+        data = b"".join(kept)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | logchain.NOFOLLOW | logchain.CLOEXEC, 0o600)
+        try:
+            logchain._write_all(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.replace(tmp, path)
+        _fsync_dir(str(path.parent))
+        after = hashlib.sha256(data).hexdigest()
+        info = {"name": cur["name"], "before": cur.get("sha256"), "sha256": after,
+                "orig": cur.get("orig") or cur.get("sha256"), "head": cur.get("head"), "last": cur.get("last"),
+                "bytes_before": len(data0), "bytes": len(data), "dropped": counts, "stage": stage}
+        cur["orig"] = info["orig"]
+        cur["sha256"], cur["bytes"] = after, len(data)
+        cur["compacted"] = int(cur.get("compacted") or 0) + 1
+        config.write_json(_chain_path(), st)
+        append([{"kind": "actions_compacted", "when": when(now), "why": "size_cap", "segments": [info]}], now)
+    _rec({"kind": "actions_compacted", "sev": "med", "chain": st.get("id"),
+          "fp_key": f"actions_compacted|{info['name']}|{after[:16]}",
+          "detail": tr("account action log: {n} low-value line(s) taken out of {name} by the size cap",
+                       n=sum(counts.values()), name=info["name"]),
+          "segments": [{k: info.get(k) for k in ("name", "before", "sha256", "orig", "head", "last", "bytes")}],
+          "how": "size_cap"})
+    return info
+
+
 def _cap(stt: dict, now: float, cfg: dict | None = None, notify_send=None, r: dict | None = None) -> bool:
-    """The size cap protects the disk, never silently: at CAP_WARN of it the administrator is told (what goes first
-    and how to avoid it), and when a day has to go, again, saying whether it had reached its retention. The days go
-    oldest first, recorded in the chain and in the incident log. True if the reminder state changed."""
+    """The size cap protects the disk, never silently and never with what matters: at CAP_WARN of it the
+    administrator is told, with time to act. Past it, first the low-value lines (program runs, ports, container
+    commands) of whoever went past its quota go, then those of every account, oldest day first; then the days that
+    reached their retention. What has high value and has not reached its retention never goes: past the cap with only
+    that, the administrator is told once a day. Each step is recorded in the chain and in the incident log. True if
+    the reminder state changed."""
     r = {} if r is None else r
     total, cap = stt["bytes"], stt["max_bytes"]
     changed = False
     st = load_chain()
     segs = list(st.get("segs") or [])
     if total >= CAP_WARN * cap and not r.get("cap_warned") and segs:
-        first = segs[0]
         text = tr("Arx · account action log: it takes {mb} MiB of its cap of {cap} MiB ({pct} %). Past the cap, the "
-                  "oldest day goes first ({day}), even if it has not reached its retention. To keep everything: "
-                  "raise the cap (arx config set actions.max_mb N) or take out what expired (arx users expired).",
-                  mb=round(total / (1 << 20), 1), cap=cap >> 20, pct=int(100 * total / cap),
-                  day=_day(float(first.get("t0") or now)))
+                  "program runs of whoever floods go first, then those of every account, then the days that reached "
+                  "their retention; what has high value stays until its retention. To keep everything: raise the cap "
+                  "(arx config set actions.max_mb N) or take out what expired (arx users expired).",
+                  mb=round(total / (1 << 20), 1), cap=cap >> 20, pct=int(100 * total / cap))
         _send(text, cfg or {}, notify_send)
         _rec({"kind": "actions_size_warning", "sev": "med", "detail": text,
               "fp_key": f"actions_size_warning|{int(now // 86400)}", "bytes": total, "max_bytes": cap})
@@ -1870,23 +2628,43 @@ def _cap(stt: dict, now: float, cfg: dict | None = None, notify_send=None, r: di
         changed = True
     if total <= cap:
         return changed
+    lines = 0
+    for stage in ("flood", "low"):
+        for sg in segs:
+            if total <= cap:
+                break
+            got = _compact(sg, stage, now)
+            if got:
+                total -= got["bytes_before"] - got["bytes"]
+                lines += sum(got["dropped"].values())
     victims = []
-    for s in segs:
-        if total <= cap:
-            break
-        victims.append(s)
-        total -= int(s.get("bytes") or 0)
-    if victims:
+    if total > cap:
         horizon = now - stt["days"] * 86400
-        early = [v for v in victims if float(v.get("t1") or now) >= horizon]
-        remove(victims, "size_cap", by="arx", now=now)
-        text = tr("Arx · account action log: it reached its size cap of {cap} MiB and removed {n} day(s) ({a} to {b}); "
-                  "{e} of them had not reached the {d} days of retention. Which days they were stays in the chain. "
-                  "To avoid it: arx config set actions.max_mb N",
-                  cap=cap >> 20, n=len(victims), a=_day(float(victims[0].get("t0") or now)),
-                  b=_day(float(victims[-1].get("t1") or now)), e=len(early), d=stt["days"])
+        for sg in list(load_chain().get("segs") or []):
+            if total <= cap or float(sg.get("t1") or now) >= horizon:
+                break
+            victims.append(sg)
+            total -= int(sg.get("bytes") or 0)
+        if victims:
+            remove(victims, "size_cap", by="arx", now=now)
+    if lines or victims:
+        text = tr("Arx · account action log: it reached its size cap of {cap} MiB. It took out {lines} low-value "
+                  "line(s) (program runs, ports, container commands) and {n} day(s) that had reached their {d} days "
+                  "of retention; what has high value stays. Which lines and days they were stays in the chain. To "
+                  "avoid it: arx config set actions.max_mb N", cap=cap >> 20, lines=lines, n=len(victims),
+                  d=stt["days"])
         _send(text, cfg or {}, notify_send)
         r.pop("cap_warned", None)
+        changed = True
+    if total > cap and now - float(r.get("cap_over") or 0) >= 86400:
+        text = tr("Arx · account action log: it takes {mb} MiB, past its cap of {cap} MiB, with only lines of high "
+                  "value that have not reached their {d} days of retention. Arx keeps them (they never go on their "
+                  "own). Raise the cap (arx config set actions.max_mb N) or shorten the retention (arx users "
+                  "retention --days N).", mb=round(total / (1 << 20), 1), cap=cap >> 20, d=stt["days"])
+        _send(text, cfg or {}, notify_send)
+        _rec({"kind": "actions_size_warning", "sev": "med", "detail": text,
+              "fp_key": f"actions_size_over|{int(now // 86400)}", "bytes": total, "max_bytes": cap})
+        r["cap_over"] = now
         changed = True
     return changed
 
@@ -1922,7 +2700,7 @@ def remove(segs: list[dict], how: str, to: str | None = None, by: str = "root", 
             append([{"kind": "actions_removed", "when": when(now), "how": how, "by": by,
                      **({"to": to} if to else {}), "segments": gone}], now)
     if gone:
-        _rec({"kind": "actions_removed", "sev": "med" if how == "size_cap" else "info",
+        _rec({"kind": "actions_removed", "sev": "med" if how == "size_cap" else "info", "chain": st.get("id"),
               "fp_key": "actions_removed|" + ",".join(sorted(g["name"] for g in gone))[:300],
               "detail": tr("account action log: {n} day(s) removed ({how})", n=len(gone), how=how),
               "segments": [{k: g.get(k) for k in ("name", "first", "last", "sha256", "bytes")} for g in gone],
@@ -2192,8 +2970,10 @@ def expired_cli(choice: str | None = None, to: str | None = None, output: str | 
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | logchain.NOFOLLOW, 0o600)
         try:
             logchain._write_all(fd, data)
+            os.fsync(fd)          # on the disk before the days go: a power cut loses neither
         finally:
             os.close(fd)
+        _fsync_dir(os.path.dirname(path))
         remove(segs, "export", to=path, by=by)
         print(tr("✓ Exported to {path} ({n} bytes, gzip) and removed from the log.", path=path, n=len(data)))
         return 0
@@ -2209,6 +2989,16 @@ def expired_cli(choice: str | None = None, to: str | None = None, output: str | 
     if not EMAIL_RE.fullmatch(to or ""):
         print(tr("⚠ That is not a mail address: nothing was sent or removed."))
         return 1
+    if str((mail_sink(cfg) or {}).get("security") or "starttls") == "none":
+        print(tr("⚠ Arx's mail server is set without encryption (security none): Arx hands the log to the relay on "
+                 "this server in clear, and cannot know whether the relay sends it on with TLS."))
+        try:
+            yes = ask(tr("  Send it like that? (yes/no) ")).strip().lower()
+        except EOFError:
+            yes = ""
+        if yes not in ("yes", "y", "si", "sí", "s"):
+            print(tr("Nothing was sent or removed."))
+            return 1
     try:
         mail(segs, to, cfg, sender=sender)
     except Exception as e:  # noqa: BLE001 - the server refused: nothing is removed
@@ -2218,6 +3008,19 @@ def expired_cli(choice: str | None = None, to: str | None = None, output: str | 
     remove(segs, "mail", to=to, by=by)
     print(tr("✓ Sent to {to} and removed from the log.", to=to))
     return 0
+
+
+def _fsync_dir(d: str) -> None:
+    try:
+        fd = os.open(d or ".", os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 def verify_cli(as_json: bool = False) -> int:

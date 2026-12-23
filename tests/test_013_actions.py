@@ -60,10 +60,24 @@ class Isolated(unittest.TestCase):
                                 clear=True)
         names.start()
         self.addCleanup(names.stop)
+        actionlog._exec_seen_d.clear()
+        actionlog._hash_cache.clear()
+        actionlog._hash_left[0] = actionlog.HASH_BUDGET
+        actionlog._arx_did.clear()
+        actionlog._process_started[0] = False
+        actionlog._gate_seen.update(at=float("-inf"), ok=False)
+        gate = mock.patch.object(actionlog, "_gate_seals", return_value=False)
+        gate.start()
+        self.addCleanup(gate.stop)
         self.recorded = []
-        p = mock.patch("arx.modules.response.record", side_effect=lambda e: self.recorded.append(e))
+        p = mock.patch("arx.modules.response.record", side_effect=self._record)
         p.start()
         self.addCleanup(p.stop)
+
+    def _record(self, e):
+        """What response.record would do: into the incident log (sealed), which the witness has."""
+        self.recorded.append(e)
+        logchain.append(actionlog._incidents_path(), dict(e))
 
     def act(self, what="sudo", user="alice", t=T0, sure="strong", **obj):
         who = actionlog.who_session(1000, 3) if user == "alice" else {"loginuid": None, "user": user}
@@ -388,7 +402,7 @@ class FromExecs(Isolated):
         return out, st
 
     def test_a_dropped_program_is_strong_with_its_hash(self):
-        with mock.patch.object(actionlog, "_sha_of", return_value=("ab" * 32, True)):
+        with mock.patch.object(actionlog, "_sha_of", return_value=("ab" * 32, True, (1, 2), None)):
             out, _ = self.run_execs([self.rec(argv=["/tmp/m", "--password=hunter2xyz"])])
         a = out[0]
         self.assertEqual(a["what"], "exec_file")
@@ -399,7 +413,7 @@ class FromExecs(Isolated):
         self.assertNotIn("hunter2xyz", json.dumps(a))
 
     def test_unpinned_is_weak_and_a_replaced_file_has_no_hash(self):
-        with mock.patch.object(actionlog, "_sha_of", return_value=("cd" * 32, False)):
+        with mock.patch.object(actionlog, "_sha_of", return_value=("cd" * 32, False, (1, 7), None)):
             out, _ = self.run_execs([self.rec(pinned=False)])
         self.assertEqual(out[0]["certainty"], "weak")
         self.assertIsNone(out[0]["object"]["sha256"])
@@ -421,7 +435,7 @@ class FromExecs(Isolated):
     def test_the_exec_watcher_and_auditd_seeing_the_same_run_is_one_line(self):
         from arx.modules import sensors
         st = {}
-        with mock.patch.object(actionlog, "_sha_of", return_value=("ab" * 32, True)):
+        with mock.patch.object(actionlog, "_sha_of", return_value=("ab" * 32, True, (1, 2), None)):
             out, st = self.run_execs([self.rec(ino=2)], st)
         rec = {"type": "EXEC", "t": T0, "path": "/tmp/m", "inode": "2", "auid": "1000", "ses": "3", "uid": "0",
                "euid": "0", "pid": "9", "exe": "/tmp/m", "args": ["/tmp/m"]}
@@ -557,7 +571,7 @@ class AuditRecords(Isolated):
         st, out = {}, []
         with mock.patch.object(sensors, "poll_writers"), mock.patch.object(sensors, "take_action_records",
                                                                            return_value=[r]), \
-                mock.patch.object(actionlog, "_sha_of", return_value=(None, False)):
+                mock.patch.object(actionlog, "_sha_of", return_value=(None, False, None, None)):
             actionlog._from_audit(st, T0 + 1, out)
         a = out[0]
         self.assertEqual((a["what"], a["certainty"], a["why"]), ("exec_file", "strong", ["kernel_audit"]))
@@ -650,7 +664,9 @@ class FromDpkg(Isolated):
         self.st["pkglock"] = [{"t": T0 + 5, "who": actionlog.who_service(0, exe="/usr/bin/dpkg"),
                                "why": ["kernel_service"]}]
         out = self.feed(dpkg_line(T0 + 10, "install", "a", "<none>", "1"))
-        self.assertEqual((out[0]["certainty"], out[0]["who"].get("service")), ("strong", True))
+        # the kernel says no login session ran it; on whose behalf, it does not say (systemd-run apt …)
+        self.assertEqual((out[0]["certainty"], out[0]["who"].get("service")), ("weak", True))
+        self.assertIn("no_login", out[0]["why"])
         self.st["pkglock"] = []
         self.st["sudo"] = [{"t": T0 + 100, "who": actionlog.who_session(1000, 3), "cmd": "apt-get install b"}]
         out = self.feed(dpkg_line(T0 + 130, "install", "b", "<none>", "1"))
@@ -753,7 +769,11 @@ class FromFiles(Isolated):
         link = "/etc/systemd/system/multi-user.target.wants/web.service"
         self.run_files(self.state(unit, "systemd", b"[Service]\nExecStart=/opt/web\n", uid=0))
         self.st["tools"] = [{"t": T0 + 20, "tool": "systemctl", "verb": "enable", "units": ["web"],
-                             "who": actionlog.who_session(1000, 3), "sure": "strong", "why": ["kernel_session"]}]
+                             "who": actionlog.who_session(1000, 3), "sure": "strong", "why": ["kernel_session"],
+                             "pid": 77, "start": 5, "euid": 0}]
+        exits = mock.patch.object(sessexec, "exit_of", return_value=0)
+        exits.start()
+        self.addCleanup(exits.stop)
         self.writers[link] = [{"at": T0 + 21, "auid": "4294967295", "ses": "4294967295", "uid": "0", "pid": "1",
                                "exe": "/usr/lib/systemd/systemd", "boot": actionlog.boot_id()}]
         now = {**self.state(unit, "systemd", b"[Service]\nExecStart=/opt/web\n", uid=0),
@@ -772,7 +792,7 @@ class FromFiles(Isolated):
                                "exe": "/usr/lib/systemd/systemd"}]
         out = self.run_files({link: {"g": "systemd", "sha": None, "link": "/x", "mode": 0o777, "uid": 0, "gid": 0}})
         self.assertTrue(out[0]["who"]["service"])
-        self.assertEqual(out[0]["why"], ["kernel_service"])
+        self.assertEqual((out[0]["certainty"], out[0]["why"]), ("weak", ["kernel_service", "no_login"]))
 
     def test_a_unit_created_changed_masked_and_removed(self):
         u = "/etc/systemd/system/m.service"
@@ -1005,7 +1025,9 @@ class Attribution(Isolated):
             self.assertEqual(got, [])
             self.assertEqual(len(actionlog.read("alice")), 1)
             self.assertEqual(actionlog.load_state()["index"]["alice"]["n"], 1)
-            self.assertEqual([r["kind"] for r in self.recorded], ["actions_anchor"])
+            # a new chain is an incident (the witness knows where each chain starts)
+            self.assertEqual([r["kind"] for r in self.recorded], ["actions_chain_start", "actions_anchor"])
+            self.assertEqual(self.recorded[0]["sev"], "info")       # the first one: nothing was there before
 
     def test_a_source_that_fails_does_not_stop_the_others(self):
         def bad(st, now, out):
@@ -1077,18 +1099,30 @@ class Attribution(Isolated):
             sessexec.note(3, 1, "user.slice/user-1000.slice/session-3.scope")
         rl.assert_not_called()
 
-    def test_too_many_in_one_sweep_are_counted(self):
+    def test_what_changes_the_system_is_never_rationed(self):
+        """The review's PoC: 2000 program runs from /tmp and, among them, the useradd of the intruder."""
         def many(st, now, out):
+            for i in range(2000):
+                out.append(actionlog.action("exec_file", actionlog.who_session(1001, 9, euid=1001),
+                                            {"path": f"/tmp/f/x{i}"}, now, "strong", ["kernel_session"], None,
+                                            src="test", now=now))
+            out.append(self.act("account_create", account="backdoor", uid=0, t=now))
             out.extend(self.act("package_install", package=f"p{i}", t=now) for i in range(30))
         empty = lambda st, now, out: None  # noqa: E731
         with mock.patch.multiple(actionlog, _from_execs=many, _from_audit=empty, _from_dpkg=empty,
                                  _from_files=empty, _from_accounts=empty, _from_ports=empty,
-                                 _from_containers=empty, _from_webroots=empty), mock.patch.object(actionlog, "PER_SWEEP_MAX", 10), \
+                                 _from_containers=empty, _from_webroots=empty), \
                 mock.patch.object(actionlog, "_gate_windows", return_value=[]):
             actionlog.collect({}, now=T0)
-        lines = self.lines()
-        self.assertEqual(sum(1 for x in lines if x.get("kind") == "action"), 10)
-        self.assertEqual(lines[-1]["counts"], {"package_install": 20})
+        acts = [x for x in self.lines() if x.get("kind") == "action"]
+        self.assertEqual(sum(1 for x in acts if x["what"] == "account_create"), 1)
+        self.assertEqual(sum(1 for x in acts if x["what"] == "package_install"), 30)
+        runs = [x for x in acts if x["what"] == "exec_file"]
+        self.assertEqual(len(runs), actionlog.BURST_MAX)
+        many_ = [x for x in acts if x["what"] == "many"]
+        self.assertEqual([(m["object"]["n"], m["object"]["why"], m["object"]["folder"]) for m in many_],
+                         [(2000 - actionlog.BURST_MAX, "burst", "/tmp/f")])
+        self.assertEqual(many_[0]["who"]["user"], "bob")
 
 
 # ── retention (decision 2) ───────────────────────────────────────────────────
@@ -1105,7 +1139,8 @@ class Retention(Isolated):
         self.assertEqual(len(sent), 3)        # days 8, 16 and 24
         self.assertIn("90 días", sent[0])
         self.assertIn("arx users retention --days N", sent[0])
-        self.assertEqual([r["kind"] for r in self.recorded], ["actions_retention"] * 3)
+        self.assertEqual([r["kind"] for r in self.recorded if r["kind"] != "actions_chain_start"],
+                         ["actions_retention"] * 3)
 
     def test_at_the_retention_it_asks_and_deletes_nothing_on_its_own(self):
         sent = []
@@ -1249,18 +1284,98 @@ class Retention(Isolated):
         self.assertTrue(sent[0][0].endswith(f".part1of{len(sent)}"))
         self.assertIn(b"arx_actions_export", gzip.decompress(b"".join(s[1] for s in sent)))
 
-    def test_the_size_cap_removes_the_oldest_day_and_says_so(self):
-        self.fill(4)
+    def low_and_high(self, days, runs=40, last_low=False):
+        """Days with program runs of bob from /tmp (low value) and one sudo of alice (high value) each; with
+        `last_low`, the day ends with a run (a line the size cap takes out)."""
+        for d in range(days):
+            t = T0 + d * DAY
+            lines = [actionlog.action("exec_file", actionlog.who_session(1001, 9, euid=1001),
+                                      {"path": f"/tmp/f/x{i}", "args": "y" * 200}, t, "strong", ["kernel_session"],
+                                      None, src="test", now=t) for i in range(runs)]
+            keep = [self.act(t=t, command=f"keep-{d}")]
+            actionlog.append(keep + lines if last_low else lines + keep, now=t)
+
+    def cap_to(self, cap, now, sent=None, days=90):
+        with mock.patch.object(actionlog, "settings", return_value={"enabled": True, "retention_days": days,
+                                                                    "max_bytes": cap}):
+            actionlog.retention_tick({}, now=now, notify_send=(sent.append if sent is not None else lambda t: None))
+
+    def test_the_size_cap_takes_out_low_value_first_and_keeps_what_matters(self):
+        self.low_and_high(4, last_low=True)
+        self.cap_to(10 ** 9, T0 + 4 * DAY)                    # the last day closes
+        before = actionlog.status({}, now=T0 + 4 * DAY)["bytes"]
         sent = []
-        with mock.patch.object(actionlog, "settings", return_value={"enabled": True, "retention_days": 90,
-                                                                    "max_bytes": 3000}):
-            actionlog.retention_tick({}, now=T0 + 4 * DAY, notify_send=sent.append)
+        self.cap_to(before // 2, T0 + 4 * DAY + 1, sent)
+        st = actionlog.load_chain()
+        self.assertEqual(st.get("removed") or [], [])        # no day went: none had reached its retention
+        self.assertTrue(any(s.get("compacted") for s in st["segs"]))
+        self.assertLessEqual(actionlog.status({}, now=T0 + 4 * DAY + 1)["bytes"], before // 2)
+        kept = [a["object"]["command"] for a in actionlog.read("alice", what=("sudo",))]
+        self.assertEqual(kept, [f"keep-{d}" for d in range(4)])     # every high-value line stays
+        r = actionlog.verify()
+        self.assertTrue(r["ok"], r)
+        self.assertIn("actions_compacted", [r["kind"] for r in self.recorded])
+        sealed = [x for p in actionlog.files() for x in actionlog._lines(p) if x.get("kind") == "actions_compacted"]
+        self.assertTrue(sealed)
+        self.assertEqual(sealed[0]["segments"][0]["dropped"], {"exec_file|bob": 40})
+        self.assertTrue(any("tope" in t and "línea(s) de poco valor" in t for t in sent), sent)   # never silently
+
+    def test_the_flooder_goes_first(self):
+        """A day where bob went past its quota: bob's runs go before alice's."""
+        t = T0
+        mk = lambda uid, ses, i: actionlog.action("exec_file", actionlog.who_session(uid, ses, euid=uid),  # noqa: E731
+                                                  {"path": f"/tmp/f/x{i}", "args": "y" * 200}, t, "strong",
+                                                  ["kernel_session"], None, src="test", now=t)
+        flood = actionlog._many("bob", actionlog.who_session(1001, 9), "exec_file", "/tmp/f", 5000,
+                                mk(1001, 9, 0), t, "quota")
+        actionlog.append([mk(1000, 3, i) for i in range(20)] + [mk(1001, 9, i) for i in range(40)] + [flood], now=t)
+        actionlog.append([self.act(t=T0 + DAY)], now=T0 + DAY)
+        size = actionlog.status({}, now=T0 + DAY)["bytes"]
+        self.cap_to(size - 1000, T0 + DAY + 1)
+        runs = [a for a in actionlog.read(what=("exec_file",))]
+        self.assertEqual({a["who"]["user"] for a in runs}, {"alice"})
+        self.assertEqual(len(runs), 20)
+        self.assertTrue(actionlog.verify()["ok"])
+
+    def test_past_the_cap_with_only_high_value_nothing_goes_and_it_is_said(self):
+        self.fill(4)
+        self.cap_to(10 ** 9, T0 + 4 * DAY)
+        sent = []
+        self.cap_to(100, T0 + 4 * DAY + 1, sent)
+        self.cap_to(100, T0 + 4 * DAY + 60, sent)
+        st = actionlog.load_chain()
+        self.assertEqual(st.get("removed") or [], [])
+        self.assertEqual(len(actionlog.read("alice")), 4)
+        over = [t for t in sent if "nunca se van solas" in t]
+        self.assertEqual(len(over), 1, sent)                  # once a day, not every sweep
+        self.assertTrue(actionlog.verify()["ok"])
+
+    def test_the_size_cap_removes_days_only_past_their_retention(self):
+        self.fill(4)
+        self.cap_to(10 ** 9, T0 + 4 * DAY)
+        sent = []
+        self.cap_to(3000, T0 + 4 * DAY + 1, sent, days=2)
         st = actionlog.load_chain()
         self.assertTrue(st["removed"])
-        self.assertEqual(st["removed"][0]["how"], "size_cap")
+        self.assertEqual({r["how"] for r in st["removed"]}, {"size_cap"})
+        horizon = T0 + 4 * DAY + 1 - 2 * DAY
+        self.assertTrue(all(float(r["t1"]) < horizon for r in st["removed"]))
         self.assertTrue(actionlog.verify()["ok"])
         self.assertIn("actions_removed", [r["kind"] for r in self.recorded])
-        self.assertTrue(any("quitó" in t and "no habían llegado" in t for t in sent), sent)   # never silently
+        self.assertTrue(any("quitó" in t.lower() for t in sent), sent)
+
+    def test_a_compacted_day_needs_its_sealed_line_and_its_incident(self):
+        self.low_and_high(3)
+        self.cap_to(10 ** 9, T0 + 3 * DAY)
+        before = actionlog.status({}, now=T0 + 3 * DAY)["bytes"]
+        self.cap_to(before // 2, T0 + 3 * DAY + 1)
+        self.assertTrue(actionlog.verify()["ok"])
+        with mock.patch.object(actionlog, "_incident_view", return_value=({}, [], None, set())):
+            r = actionlog.verify()       # the witness does not have it: a compaction made by hand
+        self.assertFalse(r["ok"])
+        seg = config.state_dir() / next(s["name"] for s in actionlog.load_chain()["segs"] if s.get("compacted"))
+        seg.write_bytes(seg.read_bytes() + b"\n")       # changed after the compaction
+        self.assertFalse(actionlog.verify()["ok"])
 
     def test_the_size_cap_is_told_in_advance_at_80_percent(self):
         self.fill(3)
@@ -1274,7 +1389,7 @@ class Retention(Isolated):
             actionlog.retention_tick({}, now=T0 + 3 * DAY + 60, notify_send=sent.append)
         warn = [t for t in sent if "tope" in t]
         self.assertEqual(len(warn), 1, sent)                # once, not every sweep
-        self.assertIn("aunque no haya llegado a su plazo", warn[0])
+        self.assertIn("lo de alto valor se queda hasta su plazo", warn[0])
         self.assertEqual(actionlog.load_chain().get("removed") or [], [])     # warned, nothing removed yet
         self.assertEqual([r["kind"] for r in self.recorded if r["kind"] == "actions_size_warning"],
                          ["actions_size_warning"])
@@ -1282,6 +1397,19 @@ class Retention(Isolated):
                                                                     "max_bytes": size * 4}):
             actionlog.retention_tick({}, now=T0 + 3 * DAY + 120, notify_send=sent.append)
         self.assertNotIn("cap_warned", actionlog.load_state().get("retention", {}))   # rearmed below 70 %
+
+    def test_lowering_the_cap_below_what_it_takes_is_refused(self):
+        from arx.modules import config_cli
+        self.fill(2)
+        with mock.patch.object(actionlog, "used_bytes", return_value=40 << 20):
+            ok, msg = config_cli.change("actions.max_mb", "16", word_ok=lambda: True)
+        self.assertFalse(ok)
+        self.assertIn("arx users expired", msg)
+        self.assertIn("40", msg)
+        with mock.patch.object(actionlog, "used_bytes", return_value=10 << 20), \
+                mock.patch("arx.modules.response.record"):
+            ok, _msg = config_cli.change("actions.max_mb", "16", word_ok=lambda: True)
+        self.assertTrue(ok)
 
     def test_the_settings_are_bounded(self):
         self.assertEqual(actionlog.settings({"actions": {"retention_days": 1}})["retention_days"], 7)
@@ -1409,7 +1537,7 @@ class PlugsIn(Isolated):
             execwatch._observe(execwatch.PROC_EVENT_EXEC, 7)
             execwatch._observe(execwatch.PROC_EVENT_EXIT, 7)
         oe.assert_called_once_with(7)
-        ox.assert_called_once_with(7)
+        ox.assert_called_once_with(7, None)
 
     def test_a_tampered_action_log_is_said_while_learning_too(self):
         from arx.modules import guard

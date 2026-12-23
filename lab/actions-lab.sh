@@ -12,6 +12,11 @@
 #     file are strong; if not, they are attributed to the session by the sudo command that names them (weak);
 #   · the chain verifies, its head is anchored in the incident log, an edited line is caught (--verify and the incident
 #     on the next write); retention and expiry orders answer;
+#   · a flood from /tmp: labfl runs 3000 different programs from /tmp and, in the middle, sudo useradd: the account
+#     is in the log, the runs past the quota are counted in one line, the flood is a finding; labop's own lines are
+#     all there; a 64 MiB program with 120 hard links is read once;
+#   · labfg, as root, changes the loginuid of its process to labop2's: that change is an action of labfg, and what runs
+#     after it is weak, with its reason;
 #   · cost: the guard's CPU at rest with the log on and off, an exec storm from a session with it on and off, the
 #     collector's cost per sweep, and the size of what was written.
 # Outputs go to $OUT (lab-out/actions next to this tree by default).
@@ -71,7 +76,7 @@ vb 'export DEBIAN_FRONTEND=noninteractive; apt-get -o DPkg::Lock::Timeout=300 up
     systemctl enable --now auditd ssh >/dev/null 2>&1
     install -d -m 700 /root/.ssh; touch /root/.ssh/authorized_keys; chmod 600 /root/.ssh/authorized_keys
     install -d -m 755 /etc/arxlab
-    for u in labop labop2 labbench; do
+    for u in labop labop2 labbench labfl labfg; do
       id $u >/dev/null 2>&1 || useradd -K SUB_UID_COUNT=0 -K SUB_GID_COUNT=0 -m -s /bin/bash $u
       echo "$u ALL=(ALL) NOPASSWD: ALL" > /etc/sudoers.d/80-$u; chmod 440 /etc/sudoers.d/80-$u
       [ -s /root/lab-$u-key ] || ssh-keygen -q -t ed25519 -N "" -C $u -f /root/lab-$u-key
@@ -202,6 +207,51 @@ as labbench /root/scen-bench.sh
 check "and before the next anchor Arx notes it (incident actions_log_tamper)" within 1200 vb \
     "grep -q '\"actions_log_tamper\"' /var/lib/arx/incidents.jsonl"
 
+step "a flood from /tmp, with an account created in the middle"
+limactl shell "$VM" sudo tee /root/scen-flood.sh >/dev/null <<'SH'
+mkdir -p /tmp/fl && for i in $(seq 3000); do cp /usr/bin/true /tmp/fl/x$i; done
+for i in $(seq 1500); do /tmp/fl/x$i; done
+sudo useradd -o -u 0 -g 0 -M -s /usr/sbin/nologin labbd
+for i in $(seq 1501 3000); do /tmp/fl/x$i; done
+SH
+a=$(cpu); T0=$(date +%s); as labfl /root/scen-flood.sh; T1=$(date +%s); sleep 40; b=$(cpu); FLOOD=$(secs "$a" "$b")
+echo "  guard CPU during 3000 runs from /tmp ($(( T1 - T0 )) s, and 40 s after): $FLOOD s"
+check "the account created in the middle of the flood is there: labbd, by labfl" waitfor labfl account_create \
+    "a['object']['account'] == 'labbd' and a['certainty'] == 'strong'"
+check "the runs past the quota are counted in one line" waitfor labfl many "a['object']['n'] > 0"
+check "the flood is a finding (actions_flood)" within 600 vb "grep -q '\"actions_flood\"' /var/lib/arx/incidents.jsonl"
+acts labfl
+check "at most the daily quota of runs is written one by one" vb "python3 - <<'PY'
+import json, sys
+d = json.load(open('/root/acts-labfl.json'))
+n = sum(1 for a in d['actions'] if a['what'] == 'exec_file' and a['object']['path'].startswith('/tmp/fl/'))
+print('  runs written one by one:', n)
+sys.exit(0 if 0 < n <= 200 else 1)
+PY"
+check "labop's lines are all still there" waitfor labop package_install "a['object']['package'] == 'sl'"
+limactl shell "$VM" sudo tee /root/scen-links.sh >/dev/null <<'SH'
+mkdir -p /tmp/ln && cp /usr/bin/true /tmp/ln/big && truncate -s 64M /tmp/ln/big
+for i in $(seq 120); do ln /tmp/ln/big /tmp/ln/l$i; done
+for i in $(seq 120); do /tmp/ln/l$i; done
+SH
+a=$(cpu); as labbench /root/scen-links.sh; sleep 40; b=$(cpu); LINKS=$(secs "$a" "$b")
+echo "  guard CPU for a 64 MiB program run through 120 hard links (and 40 s after): $LINKS s"
+
+step "root changes the loginuid of its process to labop2's"
+U2=$(vb "id -u labop2")
+limactl shell "$VM" sudo tee /root/scen-forge.sh >/dev/null <<SH
+cp /usr/bin/true /tmp/labf2-forged
+sudo bash -c 'if echo $U2 > /proc/self/loginuid 2>/dev/null; then /tmp/labf2-forged; echo forged; else echo immutable; fi; sleep 2'
+SH
+FORGED=$(as labfg /root/scen-forge.sh)
+if [ "$FORGED" = immutable ]; then
+  pass "the loginuid is immutable in this VM: nobody can change it (nothing to steer)"
+else
+  check "the change of loginuid is an action of labfg" waitfor labfg loginuid_change "a['object']['to'] == 'labop2'"
+  check "what runs after it is weak, and says why" waitfor labop2 exec_file \
+      "a['object']['path'] == '/tmp/labf2-forged' and a['certainty'] == 'weak' and 'loginuid_changed' in a['why']"
+fi
+
 step "retention (decision 2): the orders"
 v env ARX_COLOR=never arx users retention > "$OUT/retention.txt" 2>&1
 check "arx users retention: 90 days" grep -q "90 días" "$OUT/retention.txt"
@@ -253,7 +303,7 @@ t.sort()
 print(f'collect per sweep (CPU): median {t[10]*1000:.1f} ms, max {t[-1]*1000:.1f} ms')
 PY
 rm -rf /root/f2cost" | tee -a "$OUT/volume.txt"
-echo "rest_on=$ON rest_off=$OFF storm_on_s=$STORM storm_off_s=$STORM_OFF watches=$WATCHES rest_s=$REST_S" | tee -a "$OUT/volume.txt"
+echo "rest_on=$ON rest_off=$OFF storm_on_s=$STORM storm_off_s=$STORM_OFF flood_s=$FLOOD links_s=$LINKS watches=$WATCHES rest_s=$REST_S" | tee -a "$OUT/volume.txt"
 
 printf '\n%d passed, %d failed (outputs in %s)\n' "$PASS" "$FAIL" "$OUT"
 [ "$FAIL" -eq 0 ]

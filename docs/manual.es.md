@@ -840,7 +840,7 @@ Y dice con **qué certeza** lo sabe Arx, y por qué:
 | Certeza | En qué se apoya |
 |---|---|
 | fuerte | la identidad que el núcleo anotó en ese instante (su registro de auditoría, o el proceso leído mientras corría) y el objeto exacto (su inodo y su SHA-256, o la ejecución del gestor de paquetes que tenía el cerrojo) |
-| débil | el dueño del fichero, sus fechas, o estar cerca en el tiempo de una orden de esa cuenta |
+| débil | el dueño del fichero, sus fechas, o estar cerca en el tiempo de una orden de esa cuenta; también lo que no tiene sesión de inicio (un servicio, un trabajo programado, una unidad lanzada con `systemd-run`, un contenedor), una sesión cuya identidad de inicio cambió root, y un `systemctl` del que no se sabe cómo acabó |
 
 Una línea débil se enseña con su motivo y nunca se deshace sola. Lo que pasó antes de instalar Arx aparece aparte, como
 **Antes de Arx**, con lo que dicen los propios registros del sistema (los paquetes que apt dice que pidió la cuenta, las
@@ -858,11 +858,24 @@ El registro (`/var/lib/arx/actions.jsonl`) va encadenado como el de incidentes (
 anterior y un sello con una llave que avanza, así que quitar, reordenar o editar una línea rompe la cadena. Cada día es
 un fichero aparte, y la primera línea de cada fichero nombra el anterior con su tamaño y su SHA-256. Cada cuarto de hora
 con líneas nuevas, la cabeza de la cadena (solo su número de línea y su hash) va al registro de incidentes, que guarda tu
-testigo. `arx users actions --verify` lo comprueba todo. Nada del registro sale del servidor salvo que lo exportes.
+testigo. Cada cadena nueva también va allí, así que un registro borrado entero es una cadena que el testigo no tenía; y
+un día que falta solo cuenta como quitado si lo dicen la cadena y el registro de incidentes. `arx users actions
+--verify` lo comprueba todo. Nada del registro sale del servidor salvo que lo exportes.
+
+Lo que cambia el sistema (cuentas, sudo y su, paquetes, tareas, servicios y llaves de root, ficheros sensibles) se
+escribe siempre. Lo que hace una cuenta sin privilegios tiene un cupo diario: 200 programas ejecutados desde donde
+cualquiera puede dejar uno, y 1000 cambios en lo suyo (su crontab, sus llaves, sus unidades de usuario); pasado, Arx
+cuenta el resto en una línea por hora y te avisa una vez al día, así que ninguna cuenta puede echar fuera las líneas de
+otra. Una ráfaga del mismo tipo en una carpeta es una sola línea que dice cuántas fueron. Lo que una fuente no pudo
+guardar, y dónde estuvo parado el guardián o apagado el registro, es una línea sellada en la cadena, con cuántas fueron
+y la cuenta cuando se sabe.
 
 **Plazo.** 90 días por defecto (`actions.retention_days`, de 7 a 3650), con un tope de tamaño que protege el disco
-(`actions.max_mb`, 256 MiB): al 80 % Arx te dice qué día se iría primero, para que lo subas o saques lo vencido, y si un
-día tiene que irse te lo vuelve a decir, con si había llegado a su plazo. Cada 8 días Arx te recuerda por tus canales que lo más antiguo se borrará, para que puedas
+(`actions.max_mb`, 256 MiB): al 80 % Arx te avisa, para que lo subas o saques lo vencido. Pasado, se van primero los
+programas ejecutados, los puertos y las órdenes de contenedores, los de quien pasó de su cupo antes que los de nadie, y
+luego los días que llegaron a su plazo; lo de alto valor se queda hasta su plazo, y Arx te avisa si el registro pasa del
+tope solo con eso. Cada paso queda en la cadena y en el registro de incidentes. El tope no se puede poner por debajo de
+lo que ocupa el registro: lo que se va se elige con `arx users expired`. Cada 8 días Arx te recuerda por tus canales que lo más antiguo se borrará, para que puedas
 guardarlo más tiempo con `arx users retention --days N`. Cuando un día llega al plazo, Arx no borra nada por su cuenta:
 te avisa, y `arx users expired` te pregunta qué hacer con él:
 
@@ -871,7 +884,10 @@ te avisa, y `arx users expired` te pregunta qué hacer con él:
   sale del registro;
 - **enviarlo por correo** (`mail`): Arx te pregunta la dirección y lo envía, comprimido y en partes de 10 MiB como
   mucho, por el servidor de correo que configuraste para Arx (`arx export add smtp …`, 11.12); una vez enviado, sale
-  del registro.
+  del registro. Con un servidor de correo configurado sin cifrado, Arx te lo dice y te pregunta antes de enviarlo.
+
+Lo exportado está en el disco antes de que los días salgan del registro. Un fichero vigilado que lleva una contraseña o
+un token se guarda solo por su hash, nunca como copia.
 
 Cada decisión pide tu cuenta y queda en la cadena y en el registro de incidentes: qué días, sus líneas, su SHA-256, cómo
 y quién.
@@ -1505,7 +1521,7 @@ Las claves:
 | Clave | Valores | Por defecto | Qué hace |
 |---|---|---|---|
 | `actions.enabled` | true / false | true | registrar lo que hace cada cuenta en el servidor (5.1.4) |
-| `actions.max_mb` | 16–65536 | 256 | tope de tamaño del registro de acciones por cuenta, en MiB: Arx avisa al 80 %; pasado, se va el día más antiguo, Arx vuelve a avisar y queda registrado |
+| `actions.max_mb` | 16–65536 | 256 | tope de tamaño del registro de acciones por cuenta, en MiB: Arx avisa al 80 %; pasado, se van primero las líneas de poco valor y luego lo que llegó a su plazo; nunca por debajo de lo que ocupa |
 | `actions.retention_days` | 7–3650 | 90 | días que guarda el registro de acciones por cuenta; Arx lo recuerda cada 8 días y pregunta antes de borrar (5.1.4) |
 | `accounts.require_key` | true / false | false (true en una instalación nueva) | lo crítico pide a todas las cuentas la firma de una llave; una cuenta sin llave no hace nada crítico hasta que da de alta una (7.12) |
 | `ai.anonymize` | true / false | false | los nombres de cuenta, el del servidor y las IP internas van al modelo como marcadores |
