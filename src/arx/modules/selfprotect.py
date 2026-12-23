@@ -5007,9 +5007,9 @@ class Keeper:
             return
         self._auth_recheck = None
         self.auth_seal = verdict
+        if isinstance(getattr(self, "sealed", None), dict):
+            self.sealed["verdict"] = verdict     # lo que dice el resumen (el testigo, el estado), también si es malo
         if not raw:
-            if isinstance(getattr(self, "sealed", None), dict):
-                self.sealed["verdict"] = verdict
             if verdict == "previous":
                 with self.lock:
                     self.events.append({"at": now, "action": "self_state_previous", "file": "gate-auth.json"})
