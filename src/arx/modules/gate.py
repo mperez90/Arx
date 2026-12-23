@@ -2028,6 +2028,9 @@ def _no_gil_holding_spawn() -> None:
 _notify_sock: list = [None]   # rc12: un socket para todos los latidos (antes, uno nuevo cada 2 s)
 
 
+READY_HANDOVER_S = 10.0   # rev-gatepin15: lo más que espera a que le pasen su conjunto antes de darse por listo
+
+
 def _sd_notify(msg: str) -> None:
     addr = os.environ.get("NOTIFY_SOCKET")
     if not addr:
@@ -2971,6 +2974,17 @@ def run_service(cfg: dict | None = None) -> int:
             # P4a: sin sitio (o sin directorio de estado) al arrancar, el gate arranca igual: lo dice y el escritor lo
             # guarda en cuanto se pueda (la firma no quedó como guardada)
             writer.failed(e)
+        # rev-gatepin15 (Q1): con su conjunto en manos de otro de Arx vivo (el guardián, o el relevo de una
+        # actualización), listo cuando lo tiene y comprobó su estado con él, con la lista del TPM rehecha: quien lo
+        # reinicia (needrestart a mitad de una actualización) espera, y lo que arranca después abre el TPM. Con tope
+        waited, deadline = False, time.monotonic() + READY_HANDOVER_S
+        pending = getattr(keeper, "ready_pending", None)
+        while callable(pending) and pending() and time.monotonic() < deadline and not _take_stop_signal(g):
+            waited = True
+            time.sleep(0.5)
+            keeper.sync()
+        if waited:
+            keeper.sync()
         _sd_notify("READY=1")
         last_mark = last_ping = last_files = last_self = time.monotonic()
         cfg_sig = _cfg_sig()

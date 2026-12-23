@@ -1535,15 +1535,21 @@ class TotpUnreadable(Exception):
     verificación de 0c8abc4, punto 2). No es «no hay secretos»: nada se reescribe hasta poder leerlo."""
 
 
+class TotpPlain(TotpUnreadable):
+    """rev-gatepin15: un fichero en claro (v 1) donde el gate ya cifra (hay gate-totp.key): no es el que escribió."""
+
+
 class TotpSealed(TotpUnreadable):
     """El fichero está cifrado con la llave que sella el TPM y no abre (sin arx.tpmseal, el TPM aún no listo, otra
     máquina, un fallo). Verificación de c0dbcc0: antes daba «vacío» y el gate lo reescribía sin nada."""
 
 
-def load_totp(path: Path | None = None, strict: bool = False, key: bytes | None = None, open_key: bool = True) -> dict:
+def load_totp(path: Path | None = None, strict: bool = False, key: bytes | None = None, open_key: bool = True,
+              plain_ok: bool = True) -> dict:
     """{cuenta: secreto} del fichero del gate (vacío si no hay o no se puede leer/abrir el sello). Con `strict`, un
     fichero que está y el núcleo no deja abrir es TotpUnreadable, no un vacío. `key`: la llave de datos ya abierta (el
-    gate la abre al arrancar; sin ella, se abre aquí con el TPM)."""
+    gate la abre al arrancar; sin ella, se abre aquí con el TPM). Sin `plain_ok` (rev-gatepin15: el gate ya cifraba,
+    gate-totp.key estaba antes de arrancar), uno en claro es TotpPlain: lo puso otro."""
     path = path or _totp_path()
     try:
         raw = json.loads(textread(path))
@@ -1556,6 +1562,10 @@ def load_totp(path: Path | None = None, strict: bool = False, key: bytes | None 
     if not isinstance(raw, dict):
         return {}
     box = raw.get("secrets")
+    if raw.get("v") != 2 and not plain_ok:
+        if strict:
+            raise TotpPlain(str(path))
+        return {}
     if raw.get("v") == 2:                 # verificación de 0c8abc4: cifrado con la llave de datos sellada por el TPM
         key = key if key is not None or not open_key else totp_data_key()   # el gate no lanza nada: la trae abierta
         try:
@@ -1695,13 +1705,19 @@ class Keeper:
         self.totp_wait = False
         self.totp_wait_why: str | None = None            # "kernel" (guardado para el gate anterior) o "sealed" (TPM)
         # la llave de datos (TPM), una vez y aquí: al arrancar, antes de las marcas de permiso; después nada se lanza
+        # rev-gatepin15: con la llave de datos de antes de este arranque, el fichero va cifrado: uno en claro lo puso
+        # otro. Sin ella (sin TPM, o una instalación que venía en claro y ahora cifra por primera vez), en claro vale
+        self._totp_plain_ok = not _totp_key_path().exists()
         self._totp_key = _PREPARED["totp_key"] if "totp_key" in _PREPARED else totp_data_key(create=True)
         # U2: la llave de datos no abre porque el núcleo aún no le deja leer tpm-auth.key (la guarda el conjunto que el
         # guardián le pasará): se vuelve a abrir en cuanto lo tenga (_load_held), y mientras se espera el conjunto
         self._totp_key_retry = self._totp_key is None and _auth_denied()
         held: dict = {}
+        plain = False
         try:
-            held = load_totp(strict=True, key=self._totp_key, open_key=False)
+            held = load_totp(strict=True, key=self._totp_key, open_key=False, plain_ok=self._totp_plain_ok)
+        except TotpPlain:
+            plain = True
         except TotpUnreadable as e:
             self.totp_wait = True
             self.totp_wait_why = "sealed" if isinstance(e, TotpSealed) and not self._totp_key_retry else "kernel"
@@ -1719,6 +1735,8 @@ class Keeper:
         # canal, desafíos vivos), los pases que dio y los permisos de retirada viven solo en su memoria
         self.auth: dict = accounts.new_state()
         self._load_auth()
+        if plain:
+            self._totp_refuse()             # rev-gatepin15: en claro donde el gate cifra: como uno que no casa
         if held and not self.totp_wait:
             if getattr(self, "_auth_recheck", None) is not None:
                 self._totp_defer(held)      # U1: sin poder comprobar aún el estado, no se toma todavía
@@ -1838,7 +1856,11 @@ class Keeper:
         path = _totp_path()
         tmp = path.with_name(f".{TOTP_FILE}.{os.getpid()}.tmp")
         old = path.with_name(f".{TOTP_FILE}.{os.getpid()}.old")
-        # U1: el estado sellado sabe de antemano lo que va a haber (lo de antes y lo nuevo, por si se corta a medias)
+        # U1: el estado sellado sabe de antemano lo que va a haber (lo de antes y lo nuevo, por si se corta a medias).
+        # rev-gatepin15: con el estado aún sin comprobar (sus huellas no están cargadas ni se pueden guardar), todavía
+        # no: el repaso siguiente lo escribe
+        if getattr(self, "_auth_recheck", None) is not None:
+            return False
         new_prints = _totp_prints(held)
         before = [p for p in (self.auth.get("totp_prints") or []) if isinstance(p, dict)][-1:] \
             if isinstance(getattr(self, "auth", None), dict) else []
@@ -2032,7 +2054,13 @@ class Keeper:
                 self.sec = bpflsm.SecretGuard.adopt(os.path.join(bpflsm.pin_root(), name), ho.get("ids") or {})
                 self.sec_state = "kernel"
                 if getattr(self, "_auth_recheck", None) is not None:
-                    self._auth_recheck_at = 0.0     # registrado ya: lee tpm-auth.key y comprueba su estado enseguida
+                    # registrado ya: lee tpm-auth.key y comprueba su estado ahora, antes de leer el fichero de los
+                    # secretos (rev-gatepin15, Q2: _load_held lo aplaza mientras siga sin comprobar)
+                    self._auth_recheck_at = 0.0
+                    try:
+                        self._recheck_auth()
+                    except Exception as _err:  # noqa: BLE001 - se vuelve a intentar en la vuelta siguiente
+                        vitals.swallowed("selfprotect.Keeper._establish_secrets", _err)
             except (OSError, ValueError, TypeError) as e:
                 self.sec_state = f"waiting: handover refused ({type(e).__name__})"
         occupied = [p for p in sets if (self.sec is None or p != self.sec.path) and _set_occupied(p)]
@@ -2092,6 +2120,14 @@ class Keeper:
         _drop_unlocked()
         self._load_held()
         self._record_set()
+
+    def ready_pending(self) -> bool:
+        """rev-gatepin15 (Q1), para gate.run_service antes de READY: ¿espera aún su conjunto de otro de Arx vivo que
+        se lo pasará (el guardián, o el relevo de una actualización), o comprobar con él su estado?"""
+        if self.sec is None:
+            return str(getattr(self, "sec_state", "") or "").startswith("waiting") and \
+                any(_set_held_alive(p) for p in _secret_sets_quiet())
+        return getattr(self, "_auth_recheck", None) is not None and bool(getattr(self, "_auth_handover", False))
 
     def _probe_set(self, req: dict, relay: bool = False) -> dict:
         """El conjunto que van a pasarle, antes de que lo registren (revisión gatepin, H1/H2): a este gate, sin registrar,
@@ -2368,10 +2404,12 @@ class Keeper:
         sets = [p for p in (self.auth.get("totp_prints") or []) if isinstance(p, dict) and p]
         if not sets:
             return True
-        # rev-gatepin15: entero, cuenta por cuenta y con los mismos nombres (el gate escribe el fichero con lo que
-        # huella). Mirar solo las cuentas de la foto dejaba pasar un fichero con otro nombre de cuenta: la foto sale de
-        # accounts.json, que otro también pudo cambiar con todo parado
-        return _totp_prints(held) in sets
+        # rev-gatepin15 (U1-b): cada semilla del fichero, con su huella en alguno de los juegos sellados, sin mirar
+        # accounts.json (va en claro: con todo parado lo escribe otro, y una cuenta con otro nombre dejaba la
+        # comparación vacía). Lo que el estado conoce y falta en el fichero (una baja) no lo bloquea; una cuenta nueva
+        # la escribe el gate, con sus huellas en el estado antes que su semilla en el fichero
+        mine = _totp_prints(held)
+        return bool(mine) and any(all(p.get(n) == v for n, v in mine.items()) for p in sets)
 
     def _totp_check(self, held: dict) -> bool:
         """U1: un fichero que no casa con las huellas del estado sellado no se toma (lo puso otro con todo parado: sus
@@ -2381,7 +2419,15 @@ class Keeper:
             if not self.auth.get("totp_prints"):
                 self.auth["totp_prints"] = [_totp_prints(held)]
             return True
+        self._totp_refuse(set(held))
+        return False
+
+    def _totp_refuse(self, names: set | None = None) -> None:
+        """U1: el fichero no se toma: espera («replaced»), crítico, y (rev-gatepin15) lo que se dio con las semillas que
+        tenía tomadas (las de ese fichero o las de antes: un pase de código, la ventana y los permisos de esas cuentas)
+        se retira."""
         from arx import accounts
+        self._revoke_with(set(names or ()) | set(getattr(self, "totp_saved", None) or {}))
         self.totp_wait, self.totp_wait_why = True, "replaced"
         self._totp_sig, self.totp_saved = None, {}
         try:
@@ -2394,7 +2440,25 @@ class Keeper:
                 self.events.append(ev)
         else:
             self.__dict__.setdefault("_early_events", []).append(ev)
-        return False
+
+    def _revoke_with(self, names: set) -> None:
+        """rev-gatepin15: lo que dieron los códigos de esas cuentas mientras sus semillas estaban tomadas: sus pases de
+        código, la ventana que abrieron (también la de los módulos) y sus permisos."""
+        if not names:
+            return
+        grants = getattr(self, "grants", None) or {}
+        for tok in [t for t, g in grants.items() if g.get("account") in names and g.get("factor") == "totp"]:
+            grants.pop(tok, None)
+        now = time.time()
+        if float(getattr(self, "unlocked_until", 0) or 0) > now and \
+                any(w.get("account") in names and w.get("until", 0) > now for w in getattr(self, "windows", None) or []):
+            self._unlock_until(0.0, None, "lock")
+        if float(getattr(self, "mod_unlocked_until", 0) or 0) > now and \
+                getattr(self, "_mod_unlocked_by", None) in names:
+            self.mod_unlocked_until = 0.0
+        permits = getattr(self, "permits", None) or {}
+        for what in [w for w, p in permits.items() if isinstance(p, dict) and p.get("by") in names]:
+            permits.pop(what, None)
 
     def _totp_defer(self, held: dict) -> None:
         """U1: un fichero de secretos que se deja leer (ningún conjunto lo guarda) con el estado sellado aún sin
@@ -2434,7 +2498,11 @@ class Keeper:
             self._totp_key = totp_data_key(create=False)   # U2: con el conjunto ya, tpm-auth.key se deja leer
             self._totp_key_retry = self._totp_key is None and _auth_denied()
         try:
-            held = load_totp(strict=True, key=getattr(self, "_totp_key", None), open_key=False)
+            held = load_totp(strict=True, key=getattr(self, "_totp_key", None), open_key=False,
+                             plain_ok=getattr(self, "_totp_plain_ok", True))
+        except TotpPlain:
+            self._totp_refuse()
+            return
         except TotpUnreadable as e:
             self.totp_wait_why = "sealed" if isinstance(e, TotpSealed) and \
                 not getattr(self, "_totp_key_retry", False) else "kernel"
@@ -3335,6 +3403,12 @@ class Keeper:
         if not changed and now - getattr(self, "_tpm_exes_at", 0.0) < TPM_EXES_EVERY_S:
             return
         exes = self._tpm_recompute(now)
+        nogen = sorted(tpmusers.no_generation()) if self._tpm_strict() else []
+        if nogen != getattr(self, "_tpm_nogen_told", []):
+            self._tpm_nogen_told = nogen      # rev-gatepin15: el estricto con usuarios del TPM sin generación, una vez
+            if nogen:
+                with self.lock:
+                    self.events.append({"at": now, "action": "self_tpm_nogen", "paths": nogen[:8]})
         if getattr(self, "_tpm_held_told", False):
             return
         self._tpm_held_told = True
@@ -3421,8 +3495,6 @@ class Keeper:
         from arx.modules import provenance
         before = provenance.told_record()
         provenance.tell_origins(tpm_origins)
-        if getattr(self, "_origins_unchecked", None) and isinstance(tpm_origins, dict):
-            self._origins_unchecked -= set(tpm_origins)     # dicho otra vez por el guardián: ya no es a prueba
         if provenance.told_record() == before:
             return False
         self._tpm_exes_at = 0.0
@@ -3447,39 +3519,11 @@ class Keeper:
         from arx.modules import provenance
         auth = getattr(self, "auth", None)
         rec = auth.get("tpm_origins") if isinstance(auth, dict) else None
-        seal = getattr(self, "auth_seal", None)
-        # sin comprobar, solo lo que _load_auth tomó a prueba (el estado espera el conjunto, no el TPM)
-        pending = seal == "unavailable"
         if provenance._told.get("at") is not None or not isinstance(rec, dict) or \
-                seal in ("forged", "rolled_back", "key_lost"):
+                getattr(self, "auth_seal", None) in ("forged", "rolled_back", "key_lost", "unavailable"):
             return
         with contextlib.suppress(Exception):
             provenance.restore_told(rec)
-        if pending:   # a prueba: lo que el guardián no vuelva a decir se quita si el estado no resulta bueno
-            self._origins_unchecked = set(provenance._told.get("pkgs") or ())
-
-    def _origins_checked(self, good: bool) -> None:
-        """El estado del arranque, ya juzgado: lo dicho del origen que se tomó de él a prueba (_restore_origins) se
-        queda si es bueno; si no (falsificado, de antes, sin la llave o sin el conjunto a tiempo), fuera lo que el
-        guardián no haya vuelto a decir desde entonces, y la lista del TPM otra vez ya."""
-        from arx.modules import provenance
-        unchecked = getattr(self, "_origins_unchecked", None) or set()
-        self._origins_unchecked = set()
-        if good:
-            self._tpm_exes_at = 0.0      # con lo comprobado ahora, sin esperar a la vuelta siguiente
-            return
-        if not unchecked and not isinstance(self.auth.get("tpm_origins"), dict):
-            return
-        for k in unchecked:
-            provenance._told["pkgs"].pop(k, None)
-            provenance._told["marks"].pop(k, None)
-        if not provenance._told["pkgs"]:
-            provenance._told["at"] = None
-        if provenance._told["at"] is None:
-            self.auth.pop("tpm_origins", None)
-        else:
-            self.auth["tpm_origins"] = provenance.told_record()
-        self._tpm_exes_at = 0.0
 
     def _sync_binds(self) -> None:
         """Quién hizo bind a cada puerto (solo apunta, nunca niega): lo pregunta el guardián cuando un oyente nuevo se
@@ -4580,6 +4624,10 @@ class Keeper:
                 if self.sec is not None and self.sec.path == self._handover_path(req):
                     # las sondas de quien lo pasa (el guardián, o el guardián a través del relevo): no son intentos
                     self._probe_ok = set(getattr(self, "_probe_ok", ()) or ()) | self._probe_ok_from(req)
+                    if not relay and isinstance(req.get("tpm_origins"), dict):
+                        # rev-gatepin15 (Q1): lo que dijo del origen de los paquetes del TPM, de quien lo sabe (el
+                        # guardián, comprobado), no del disco: la lista del TPM sin esperar a su vuelta siguiente
+                        self._tell_origins(req["tpm_origins"])
                 if relay and self.sec is not None and self.sec.path == self._handover_path(req):
                     self._relay_gap(req.get("gap"))
                     self._merge_auth(req.get("auth"))    # N6
@@ -4805,12 +4853,20 @@ class Keeper:
         """Los contadores de códigos usados, las esperas y los contadores de las llaves sk- de antes de reiniciarse
         (revisión 0.1.2: un reinicio no deja reutilizar un código ni borra una espera)."""
         from arx import accounts, totp, tpmseal
-        d = config.read_json(config.state_dir() / accounts.GATE_STATE, {})
+        # lo que hay en disco es lo que este gate leyó y juzgó (state_open): mientras no pueda escribirlo (el sello no
+        # se puede hacer aún: U2, o el TPM no contesta), watch_auth_file lo compara con esto, no con nada.
+        # rev-gatepin15 (Q4): el contenido y su huella, de los mismos bytes (dos lecturas dejaban pasar un cambio entre
+        # ellas); dañado o ausente, lo de siempre (read_json: su copia .bak)
+        path = config.state_dir() / accounts.GATE_STATE
+        try:
+            raw_bytes = path.read_bytes()
+            d = config._parse(raw_bytes)
+            self._auth_sig = hashlib.sha256(raw_bytes).hexdigest()
+        except (OSError, ValueError):
+            d = config.read_json(path, {})
+            self._auth_sig = _file_sha(str(path))
         if not isinstance(d, dict):
             d = {}
-        # lo que hay en disco es lo que este gate leyó y juzgó (state_open): mientras no pueda escribirlo (el sello no
-        # se puede hacer aún: U2, o el TPM no contesta), watch_auth_file lo compara con esto, no con nada
-        self._auth_sig = _file_sha(str(config.state_dir() / accounts.GATE_STATE))
         # revisión de L3 («reiniciar el gate»): con TPM2, el estado lleva un MAC con una llave sellada al TPM (y a los
         # PCR) y el valor de un contador monotónico de su NVRAM. Un estado reescrito o restaurado de una copia anterior
         # (para volver a poner a cero las esperas) se dice en crítico; sin TPM, se dice en arx doctor
@@ -4856,11 +4912,9 @@ class Keeper:
                 self.auth[k] = {n: x for n, x in v.items() if k == "sk_counters" or n in known}
         if not unverifiable and isinstance(d.get("set"), dict):
             self.auth["set"] = d["set"]   # revisión gatepin N5: el conjunto del gate anterior de este arranque
-        if (not unverifiable or self._auth_handover) and isinstance(d.get("tpm_origins"), dict):
-            # gatepin: lo que dijo el guardián del origen de los paquetes. Con el estado sin comprobar solo porque el
-            # conjunto aún no le deja leer tpm-auth.key (un reinicio del gate a mitad de una actualización: needrestart),
-            # a prueba: sin ello, la lista del TPM queda vacía hasta que el guardián vuelve a hablar y un servicio que
-            # arranca entonces no abre el TPM. Si al comprobarlo el estado no es bueno, se quita (_origins_checked)
+        if not unverifiable and isinstance(d.get("tpm_origins"), dict):
+            # gatepin: lo que dijo el guardián del origen de los paquetes (solo de un estado que se comprueba; sin él,
+            # lo trae el guardián en el relevo: rev-gatepin15, Q1)
             self.auth["tpm_origins"] = d["tpm_origins"]
         if not unverifiable and isinstance(d.get("totp_prints"), list):
             # U1: las huellas del fichero de los secretos que escribió el gate (solo de un estado que se comprueba)
@@ -4936,6 +4990,7 @@ class Keeper:
         # antes dejaría el estado del disco «de antes» y la comprobación lo daría por restaurado)
         cur = tpmseal.nv_read() if verdict != "unavailable" else None
         self._auth_nv = cur + 1 if cur is not None else None
+        self._auth_loaded = self._auth_digest()   # relevo: lo que el gate siguiente rehará igual de este estado
         if known or self._auth_nv is not None:
             self._persist_auth()
             if self._auth_nv is not None:
@@ -4956,13 +5011,13 @@ class Keeper:
             if getattr(self, "_auth_handover", False) and \
                     time.monotonic() - getattr(self, "_auth_handover_at", 0.0) > AUTH_HANDOVER_S:
                 self._auth_handover = False
-                self._origins_checked(False)
                 with self.lock:
                     self.events.append({"at": now, "action": "self_state_unchecked", "file": "gate-auth.json"})
             return
         self._auth_recheck = None
         self.auth_seal = verdict
-        self._origins_checked(verdict not in ("forged", "rolled_back", "key_lost"))
+        if verdict not in ("forged", "rolled_back", "key_lost"):
+            self._tpm_exes_at = 0.0      # la lista del TPM, con lo del estado ya comprobado, sin esperar a otra vuelta
         mark, self._mark_recheck = getattr(self, "_mark_recheck", None), None
         if verdict in ("forged", "rolled_back", "key_lost"):
             ev = {"at": now, "action": "self_state_tampered", "file": "gate-auth.json", "what": [verdict],
@@ -5252,15 +5307,7 @@ class Keeper:
         try:
             from arx import tpmseal
             with self.state_lock if hasattr(self, "state_lock") else _nolock():
-                d = {"governs": bool(self.accts.get("accounts")), "dnsearly": bool(getattr(self, "dns_watch", False)),
-                     **{k: self.auth.get(k) or {} for k in ("counters", "fails", "sk_counters")},
-                     **({"sk_relearn": self.auth["sk_relearn"]} if self.auth.get("sk_relearn") else {}),
-                     **({"prudent": self.auth["prudent"]} if self.auth.get("prudent") else {}),
-                     **({"set": self.auth["set"]} if isinstance(self.auth.get("set"), dict) else {}),
-                     **({"tpm_origins": self.auth["tpm_origins"]} if isinstance(self.auth.get("tpm_origins"), dict)
-                        else {}),
-                     **({"totp_prints": self.auth["totp_prints"]} if isinstance(self.auth.get("totp_prints"), list)
-                        else {})}
+                d = self._auth_body()
             nv = getattr(self, "_auth_nv", None)
             ending = nv is not None and getattr(self, "_nv_episode", False)
             d = tpmseal.state_seal(GATE_SEAL, d, nv=nv + 1 if ending else nv)
@@ -5275,9 +5322,36 @@ class Keeper:
             return True
         except (OSError, TypeError, ValueError) as e:
             self._auth_dirty = self._auth_dirty or config.disk_resting()
+            from arx import tpmseal
+            if isinstance(e, tpmseal.SealUnavailable) and getattr(self, "_auth_handover", False) and \
+                    self._auth_digest() == getattr(self, "_auth_loaded", None):
+                # relevo: un gate que espera su conjunto (aún no le deja leer tpm-auth.key) y no ha cambiado nada desde
+                # que leyó su estado no tiene nada sin guardar: el gate siguiente rehace lo mismo de ese estado (y sube
+                # los contadores a su arranque). Sin marca de «sin guardar» (que haría al siguiente rechazar los
+                # códigos de la ventana y hacer esperar a lo remoto); se vuelve a intentar
+                self._auth_dirty = True
+                return False
             if not config.disk_resting():   # en el reposo de un apagado, lo que no puede esperar ya falla cerrado
                 self._auth_unsaved(e)
             return False   # en memoria sigue valiendo: guardarlo es para después de un reinicio
+
+    def _auth_body(self) -> dict:
+        """Lo que se guarda del verificador en gate-auth.json (sin el sello)."""
+        return {"governs": bool(self.accts.get("accounts")), "dnsearly": bool(getattr(self, "dns_watch", False)),
+                **{k: self.auth.get(k) or {} for k in ("counters", "fails", "sk_counters")},
+                **({"sk_relearn": self.auth["sk_relearn"]} if self.auth.get("sk_relearn") else {}),
+                **({"prudent": self.auth["prudent"]} if self.auth.get("prudent") else {}),
+                **({"set": self.auth["set"]} if isinstance(self.auth.get("set"), dict) else {}),
+                **({"tpm_origins": self.auth["tpm_origins"]} if isinstance(self.auth.get("tpm_origins"), dict)
+                   else {}),
+                **({"totp_prints": self.auth["totp_prints"]} if isinstance(self.auth.get("totp_prints"), list)
+                   else {})}
+
+    def _auth_digest(self) -> str | None:
+        try:
+            return hashlib.sha256(json.dumps(self._auth_body(), sort_keys=True, default=str).encode()).hexdigest()
+        except (TypeError, ValueError):
+            return None
 
     def _state_writable(self) -> bool:
         """¿El directorio de estado sigue siendo el de este arranque (no se desmontó: config.places_away, o sin ella el
@@ -5991,6 +6065,7 @@ class Keeper:
             except (TypeError, ValueError):
                 minutes = 10
             self.mod_unlocked_until = time.time() + 60 * minutes
+            self._mod_unlocked_by = name           # rev-gatepin15: quién la abrió (_revoke_with)
             self._sync_modules()
             with self.lock:
                 self.events.append({"at": time.time(), "action": "self_modules_unlock", "peer": pid,
@@ -8082,6 +8157,16 @@ def findings(events: list[dict]) -> list[dict]:
                             "target": {"exe": e.get("path"), "name": name},
                             "fp_key": f"self_tamper|tpm_exe|{e.get('why')}|{name}"})
             continue
+        if a == "self_tpm_nogen":
+            # rev-gatepin15 (N2-a): con el estricto, lo que no da generación (ZFS, tmpfs, overlayfs) nunca abre el TPM
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("with protect.tpm_strict, these TPM users never open the TPM: their filesystem "
+                                     "does not give the inode generation (ZFS, tmpfs, overlayfs): {paths}",
+                                     paths=", ".join(str(x) for x in (e.get("paths") or []))[:200]),
+                        "why": tr("turn protect.tpm_strict off for them, or keep their programs on a filesystem that "
+                                  "gives it (ext4, xfs, btrfs)"),
+                        "fp_key": "self_tamper|tpm_nogen|" + ",".join(sorted(str(x) for x in e.get("paths") or []))})
+            continue
         if a == "self_tpm_held":
             # T6: un descriptor del TPM abierto ANTES de que el LSM lo protegiera no pasa por file_open
             names = ", ".join(f"{h.get('comm')} (pid {h.get('pid')})" for h in (e.get("holders") or [])[:8])
@@ -9354,6 +9439,33 @@ def _gate_tampered(pid: int, proc: str = "/proc", preload: str = "/etc/ld.so.pre
 _handover_lock = threading.Lock()
 
 
+def _secret_sets_quiet() -> list:
+    from arx.modules import bpflsm
+    try:
+        return bpflsm.secret_sets()
+    except OSError:
+        return []
+
+
+def _set_held_alive(path: str) -> bool:
+    """¿Lo sujeta alguien vivo registrado? (leer «who» lo deja el núcleo a todos)"""
+    from arx.modules import bpflsm
+    try:
+        fd = bpflsm.obj_get(os.path.join(path, "who"), bpflsm.BPF_F_RDONLY)
+        try:
+            keys = bpflsm.map_items(fd, 16, 4, bpflsm.MAX_WHO)
+        finally:
+            os.close(fd)
+    except OSError:
+        return False
+    for k in keys:
+        tgid, _role, start = struct.unpack("<IIQ", k)
+        st = _stat(tgid)
+        if st and st[1] == start:
+            return True
+    return False
+
+
 def _set_orphan(path: str) -> str | None:
     """De un conjunto sin nadie vivo registrado: «orphan» si no hay fichero de secretos (lo que deja un Arx purgado y
     reinstalado); «unlisted» si hay uno y ese conjunto no lo lista (cambiado sin Arx: no se lee, se espera y se dice).
@@ -9393,6 +9505,14 @@ def _try_handover(st: dict) -> str | None:
         return _try_handover_locked(st)
 
 
+def _handover_origins() -> dict:
+    """{"tpm_origins": …} para el relevo: lo último que calculó el guardián (kcover, sin lanzar nada aquí). Sin ello (un
+    guardián que acaba de arrancar), el gate rehace la lista con lo de su estado en cuanto lo comprueba."""
+    from arx.modules import kcover
+    got = kcover.tpm_origins_known()
+    return {"tpm_origins": got} if got else {}
+
+
 def _try_handover_locked(st: dict) -> str | None:
     from arx.modules import bpflsm
     if st.get("why") == "sealed" or st.get("totp_wait_why") == "sealed":
@@ -9414,7 +9534,9 @@ def _try_handover_locked(st: dict) -> str | None:
         try:
             if probe_outsider(path):           # revisión gatepin (H1/H2): solo un conjunto que el núcleo guarda
                 continue
-            r = hand_set(path, who, gate, extra={"probes": list(_probe_pids)})   # sus sondas no son intentos
+            # sus sondas no son intentos; y (rev-gatepin15, Q1) lo que el guardián sabe del origen de los paquetes del
+            # TPM: el gate lo toma de aquí, no de su estado del disco sin comprobar
+            r = hand_set(path, who, gate, extra={"probes": list(_probe_pids), **_handover_origins()})
         except OSError:
             continue
         finally:
