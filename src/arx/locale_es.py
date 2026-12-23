@@ -13235,4 +13235,8 @@ ES = {
         "ejecutó con systemd-run (unidad {unit}, como {user}): {command}",
     "its change window was already closed (another one, if open, is not its own)":
         "su ventana de cambios ya estaba cerrada (otra, si hay, no es suya)",
+    "{path} is a link to {target}, which is not a file of the account in its home: Arx does not move it (the lock keeps the account out)":
+        "{path} es un enlace a {target}, que no es un fichero de la cuenta en su home: Arx no lo mueve (el bloqueo deja fuera a la cuenta)",
+    "(where the link {link} leads)":
+        "(adonde lleva el enlace {link})",
 }

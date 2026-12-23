@@ -65,7 +65,7 @@ class Isolated(unittest.TestCase):
             mock.patch("arx.modules.response._base.record", side_effect=lambda e: self.recorded.append(e)),
             mock.patch.object(contain, "_services_of", side_effect=lambda n: self.services.get(n, [])),
             mock.patch("arx.modules.users.read_groups", side_effect=lambda root="", wanted=None: self.groups),
-            mock.patch.object(contain, "_key_files", side_effect=lambda acc: list(self.keys)
+            mock.patch.object(contain, "_key_files", side_effect=lambda acc, notes=None: list(self.keys)
                               if acc["name"] == "alice" else []),
             mock.patch.object(accounts_lock, "_leaves_no_admin", side_effect=lambda u: self.last_admin),
             mock.patch.object(accounts_lock, "_login_shell", side_effect=lambda u: PW[u][3] == "/bin/bash"),
@@ -490,30 +490,50 @@ class TheWindowOfThatAccountOnly(unittest.TestCase):
 
 
 class KeyFiles(unittest.TestCase):
-    """What is read in the account's own folder: only a regular file, held before it is opened, never a link."""
+    """What is read in the account's own folder: only a regular file, held before it is opened. A link is followed
+    step by step: to a file of the account in its home, that file is the one taken; elsewhere, it is said."""
+    KEY = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl x\n"
 
-    def test_a_link_or_a_fifo_in_its_place_is_not_read(self):
-        d = tempfile.mkdtemp()
-        self.addCleanup(shutil.rmtree, d, True)
+    def setUp(self):
+        self.d = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)
+        self.home = os.path.join(self.d, "home", "alice")
+        os.makedirs(os.path.join(self.home, ".ssh"))
+        self.acc = {"name": "alice", "uid": os.getuid(), "home": self.home}
+
+    def files(self, paths, notes=None):
         from arx.modules import users
-        k = os.path.join(d, "authorized_keys")
-        secret = os.path.join(d, "shadow-like")
-        Path(secret).write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl x\n")
-        os.symlink(secret, k)
-        fifo = os.path.join(d, "authorized_keys2")
+        with mock.patch.object(users, "sshd_settings", return_value=None), \
+                mock.patch.object(users, "key_files", return_value=paths):
+            return contain._key_files(self.acc, notes)
+
+    def test_a_regular_file(self):
+        k = os.path.join(self.home, ".ssh", "authorized_keys")
+        Path(k).write_text(self.KEY)
+        got = self.files([k])
+        self.assertEqual([(g["path"], len(g["fingerprints"])) for g in got], [(k, 1)])
+
+    def test_a_link_to_its_own_file_takes_that_file(self):
+        real = os.path.join(self.home, "keys.txt")
+        Path(real).write_text(self.KEY)
+        k = os.path.join(self.home, ".ssh", "authorized_keys")
+        os.symlink("../keys.txt", k)
+        got = self.files([k])
+        self.assertEqual([(g["path"], g["link"], g["target"]) for g in got], [(real, k, "../keys.txt")])
+
+    def test_a_link_out_of_its_home_or_a_fifo_is_said_and_not_read(self):
+        outside = os.path.join(self.d, "elsewhere")
+        Path(outside).write_text(self.KEY)
+        k = os.path.join(self.home, ".ssh", "authorized_keys")
+        os.symlink(outside, k)
+        fifo = os.path.join(self.home, ".ssh", "authorized_keys2")
         os.mkfifo(fifo)
-        with mock.patch.object(users, "sshd_settings", return_value=None), \
-                mock.patch.object(users, "key_files", return_value=[k, fifo]):
-            t = time.monotonic()
-            self.assertEqual(contain._key_files({"name": "alice"}), [])
-            self.assertLess(time.monotonic() - t, 2.0)
-        os.unlink(k)
-        os.rename(secret, k)
-        with mock.patch.object(users, "sshd_settings", return_value=None), \
-                mock.patch.object(users, "key_files", return_value=[k]):
-            got = contain._key_files({"name": "alice"})
-        self.assertEqual([g["path"] for g in got], [k])
-        self.assertEqual(len(got[0]["fingerprints"]), 1)
+        notes = []
+        t = time.monotonic()
+        self.assertEqual(self.files([k, fifo], notes), [])
+        self.assertLess(time.monotonic() - t, 2.0)
+        self.assertEqual(len(notes), 1)
+        self.assertIn(outside, notes[0])
 
 
 if __name__ == "__main__":
