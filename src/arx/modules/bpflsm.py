@@ -2272,6 +2272,60 @@ def who_key(tgid: int, role: int, ticks: int) -> bytes:
     return struct.pack("<IIQ", int(tgid), int(role), int(ticks))
 
 
+# ── ¿es Arx quien corre? (rev-deteccion10, 1): por identidad, no por cgroup ──────────────────────────────────────────
+# Estar en el cgroup de una unidad de Arx no hace a nadie Arx (S-N6). La identidad es el proceso: su tgid y el comienzo
+# de su líder en ticks, los del guardián y el gate verificados (selfprotect.arx_identity), nunca sus hijos. Cada
+# programa que la necesita lleva su propio mapa de identidades (clave ident_key, valor u32 a 1) y lo pone al día con
+# sync_ident; en el núcleo, current_ident deja la clave de quien corre y is_ident salta si está.
+IDENT_MAX = 16
+
+
+def ident_key(tgid: int, ticks: int) -> bytes:
+    """Clave de un mapa de identidades: tgid, relleno a 0 y el comienzo del líder en ticks (como /proc/<pid>/stat)."""
+    return struct.pack("<IIQ", int(tgid), 0, int(ticks))
+
+
+def current_ident(off: dict, at: int) -> list:
+    """Deja en [r10+at, +16) la clave de quien corre (ident_key): su tgid y el comienzo de su group_leader en ticks. Lee
+    con probe_read_kernel (vale en todo programa de traza o LSM, sin puntero BTF de current). Usa r0-r3 y solo esos 16
+    bytes (el puntero al líder pasa por [at+8]); si una lectura falla, el comienzo queda en 0 y no casa con nadie."""
+    return [
+        call(HELPER_PID_TGID), rsh_imm(0, 32), stx_w(10, 0, at), st_w(10, at + 4, 0),
+        call(HELPER_CURRENT_TASK),
+        mov_reg(3, 0), add_imm(3, off["group_leader"]),
+        mov_reg(1, 10), add_imm(1, at + 8), mov_imm(2, 8),
+        call(HELPER_PROBE_READ_KERNEL),                # [at+8] = task->group_leader
+        ldx_dw(3, 10, at + 8), add_imm(3, off["start"]),
+        mov_reg(1, 10), add_imm(1, at + 8), mov_imm(2, 8),
+        call(HELPER_PROBE_READ_KERNEL),                # [at+8] = su comienzo, en ns
+        ldx_dw(1, 10, at + 8), div_imm(1, NSEC_PER_TICK), stx_dw(10, 1, at + 8),
+    ]
+
+
+def is_ident(fd: int, at: int, yes: str) -> list:
+    """Salta a `yes` si la clave de [r10+at] (current_ident) está en el mapa de identidades `fd`. Usa r0-r3."""
+    return [ld_map_fd(1, fd), mov_reg(2, 10), add_imm(2, at), call(HELPER_MAP_LOOKUP), ("jne_imm", 0, 0, yes)]
+
+
+def sync_ident(fd: int, want, have) -> set:
+    """Pone el mapa de identidades `fd` en `want` ({(tgid, ticks)}), sabiendo que tenía `have`. Devuelve lo que tiene
+    ahora: lo que no cupo o no se pudo poner, fuera; lo que no se pudo quitar, dentro."""
+    want = {(int(t), int(s)) for t, s in want}
+    now = set(have)
+    for t, s in now - want:
+        if map_delete(fd, ident_key(t, s)):
+            now.discard((t, s))
+    for t, s in sorted(want - now):
+        if len(now) >= IDENT_MAX:
+            break
+        try:
+            map_update(fd, ident_key(t, s), struct.pack("<I", 1))
+            now.add((t, s))
+        except (BpfError, OSError):
+            continue
+    return now
+
+
 def file_key(kdev: int, ino: int, gen: int = 0) -> bytes:
     """Clave de `files`: inodo, dispositivo y generación del inodo (lab de gatepin: un inodo que se libera y se
     reutiliza para otro fichero tiene otra generación; 0 = sin generación, para lo que no la da, como cgroupfs)."""

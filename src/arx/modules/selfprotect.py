@@ -1404,6 +1404,25 @@ def _candidates(unit: str, times: tuple | None = None) -> list[int]:
     return [pid for _start, pid in sorted(strict or lenient)]
 
 
+def arx_identity() -> set[tuple[int, int]]:
+    """{(tgid, comienzo en ticks)} de lo que es Arx (rev-deteccion10, 1): el guardián y el gate, cada uno el proceso
+    principal comprobado de su unidad (_main_pid: sin dudas ni MainPID falsificado), y nunca sus hijos ni nada por su
+    cgroup. El propio proceso que pregunta entra solo si es el guardián, el gate o el vigía del DNS en su servicio;
+    una orden suelta de la CLI, nunca."""
+    out: set[tuple[int, int]] = set()
+    me = os.getpid()
+    for unit in _identity_units():
+        pid = _main_pid(unit)
+        if pid is None or unit in _ambiguous or _forged.get(unit):
+            continue
+        if unit not in _UNITS and pid != me:   # el vigía, solo como quien pregunta
+            continue
+        st = _stat(pid)
+        if st:
+            out.add((pid, st[1]))
+    return out
+
+
 def _main_pid(unit: str, now: float | None = None) -> int | None:
     """El proceso principal de la unidad, comprobado (ver arriba); None si no hay ninguno o si hay más de uno."""
     now = time.monotonic() if now is None else now
