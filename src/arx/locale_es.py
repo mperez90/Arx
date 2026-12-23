@@ -10858,17 +10858,17 @@ ES = {
     "this address already has a rule of yours in ufw for SSH: left as it is":
         "esta dirección ya tiene una regla tuya de ufw para SSH: se deja como está",
     'the test process could not be started: {error}':
-        'no se pudo lanzar el proceso de prueba: {error}',
+        'el proceso de prueba no se pudo lanzar: {error}',
     'the test process could not load the copy of the library: a noexec mount or a missing dependency':
         'el proceso de prueba no pudo cargar la copia de la biblioteca: un montaje noexec o una dependencia que falta',
     'the kernel did not let the test process set its system call filter':
         'el núcleo no dejó al proceso de prueba poner su filtro de llamadas',
     'the probe could not be put on the copy of the library: {error}':
-        'no se pudo poner la sonda en la copia de la biblioteca: {error}',
+        'la sonda no se pudo poner en la copia de la biblioteca: {error}',
     'the test process ended with code {code}':
         'el proceso de prueba terminó con el código {code}',
     'it could not be tested whether this kernel ({kernel}) lets a process with a system call filter return from a probe ({reason}): Arx puts none until it can':
-        'no se pudo probar si este núcleo ({kernel}) deja volver de una sonda a un proceso con filtro de llamadas ({reason}): Arx no pone ninguna hasta poder probarlo',
+        'queda sin probar si este núcleo ({kernel}) deja volver de una sonda a un proceso con filtro de llamadas ({reason}): Arx no pone ninguna hasta poder probarlo',
     'without BTF, a refusal counts only while its smbd is still alive with that connection':
         'sin BTF, un rechazo solo cuenta mientras su smbd sigue vivo con esa conexión',
     "Samba's refusals are not counted inside smbd: its main process ({pid}) is not trusted: {why}":
