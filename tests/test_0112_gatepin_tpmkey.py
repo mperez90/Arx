@@ -142,8 +142,9 @@ class AGateThatCannotReadItYet(_Gate):
                 mock.patch.object(selfprotect, "_auth_denied", lambda: True):
             self.start()
         e = self.k.auth["fails"]["mperez"]["local"]
-        self.assertIsNone(throttle.blocked(e, now + 1, hard=False), "la terminal, sin esperar")
-        self.assertGreater(float(self.k.auth["prudent"]["until"]), now + 60, "lo remoto espera")
+        seen = self.k._seen_now()
+        self.assertIsNone(throttle.blocked(e, seen, hard=False), "la terminal, sin esperar")
+        self.assertGreater(throttle.paused(self.k.auth["prudent"], seen), 60, "lo remoto espera")
         self.k._auth_recheck_at = 0.0
         self.k._recheck_auth(now=time.time() + 3600)
         self.assertNotIn("prudent", self.k.auth, "comprobado: ya no")
@@ -157,7 +158,7 @@ class AGateThatCannotReadItYet(_Gate):
         self.k.close()
         with mock.patch.object(tpmseal, "state_open", lambda name, d: ("forged", dict(d))):
             self.start()
-        self.assertIsNotNone(throttle.blocked(self.k.auth["fails"]["mperez"]["local"], now + 1, hard=False))
+        self.assertIsNotNone(throttle.blocked(self.k.auth["fails"]["mperez"]["local"], self.k._seen_now(), hard=False))
 
     def test_while_it_waits_with_nothing_changed_it_leaves_no_unsaved_mark(self):
         """Lab de relevo: sin poder sellar aún su estado (espera el conjunto), el gate que no ha cambiado nada desde que lo

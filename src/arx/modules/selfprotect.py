@@ -25,6 +25,7 @@ from __future__ import annotations
 import atexit
 import base64
 import contextlib
+import copy
 import errno
 import hashlib
 import hmac
@@ -267,6 +268,7 @@ CHANGED_UNDER_LOCK_EVERY_S = 300   # K1: el aviso de un fichero cambiado bajo el
 SERVICE_ONLY = ("pkgseal", "pkgseal-keys", "trusttime", "maintainers")
 GATE_SEAL = "arx-gate-auth"   # revisión de L3: el nombre del sello TPM del estado del gate
 AUTH_UNSAVED = "gate-auth.unsaved"   # P5 (revisión de tmpleak): la marca de que ese estado no se pudo guardar
+CLOCK_SAVE_S = 3600.0   # cada cuánto se guarda el estado del verificador aunque no cambie, si hay fallos anotados
 AUTH_KEPT = ("counters", "fails", "sk_counters", "sk_relearn")   # tmpleak4: lo que lleva la marca de /run
 AUTH_CLOSED_TOLD_S = 3600.0   # lo que el guardián sigue viendo de un arranque que rechazó la ventana en curso
 
@@ -1257,32 +1259,34 @@ SESSION_DEPTH = 12   # la orden, sudo (y su monitor, con use_pty), la shell de l
 
 
 def _in_remote_session(pid) -> bool:
-    """¿Cuelga ese proceso de una sesión SSH de la cuenta de `arx remote`? Sube por sus padres hasta el primer sshd: tiene
-    que correr con esa cuenta y ser, él o los sshd de los que cuelga sin nada en medio, el del sistema (procid.protected:
-    el fichero que corre es el de su ruta, que solo escribe root, y el de su paquete, intacto; sin paquete, el de su
-    unidad). El nombre solo dice qué procesos mirar."""
+    """¿Cuelga ese proceso de una sesión SSH de la cuenta de `arx remote`? Sube por sus padres (cada uno empezó antes que lo
+    que lanzó) hasta el primer sshd: tiene que correr con esa cuenta, con todo lo ejecutable de fiar y sin depurador
+    (procid.user_session), y ser el del sistema, él o los sshd de root de los que cuelga sin nada en medio
+    (procid.protected: el fichero que corre es el de su ruta, que solo escribe root, y el de su paquete, intacto; sin
+    paquete, el de su unidad). El nombre solo dice qué procesos mirar."""
     from arx.modules import procid, remote
     import pwd
     try:
         uid = pwd.getpwnam(remote.ACCOUNT).pw_uid
     except KeyError:
         return False
-    session = False
+    session, st = False, _stat(pid)
     for _ in range(SESSION_DEPTH):
-        st = _stat(pid)
         pid = st[0] if st else 0
-        if pid <= 1:
+        up = _stat(pid) if pid > 1 else None
+        if up is None or up[1] > st[1]:
             return False
+        st = up
         exe = procid.running_exe(pid) or ""
         if os.path.basename(exe.removesuffix(" (deleted)")) not in procid.SSHD_FAMILY:
             if session:
                 return False
             continue
-        if not session:
-            who = procid._status(pid)
-            if who is None or who["uid"][:2] != [uid, uid]:
-                return False
-            session = True
+        who = procid._status(pid)
+        if who is None or who["uid"][:2] != ([0, 0] if session else [uid, uid]) \
+                or not (session or procid.user_session(pid)):
+            return False
+        session = True
         if procid.protected(None, pid) in procid.SSHD_FAMILY:
             return True
     return False
@@ -2587,6 +2591,7 @@ class Keeper:
         # Y3: con el cargador estricto y sin tocar el disco. Y2: si no se acepta, el gate no arranca «sin cuentas» (eso
         # tomaría las primeras que aparezcan): las da por desconocidas, lo avisa y no adopta ningunas hasta reiniciarse
         self.accts_unknown: dict | None = None
+        data = None
         try:
             data, sec = read_capped(config.config_dir() / "accounts.json"), read_capped(config.secrets_path())
             self.accts = accounts.snapshot(held=held, prefer_held=True, data=data if isinstance(data, dict) else {},
@@ -2605,7 +2610,7 @@ class Keeper:
         # canal, desafíos vivos), los pases que dio y los permisos de retirada viven solo en su memoria
         self.auth: dict = accounts.new_state()
         self._file_v = meta.get("v")
-        self._load_auth()
+        self._load_auth(data.get("accounts") if isinstance(data, dict) else None)
         said = getattr(self, "_state_totp_v", None)
         self._totp_plain_ok = not (said == 2 if said is not None else key_existed)
         if held and meta.get("v") != 2 and not self._totp_plain_ok:
@@ -3233,7 +3238,8 @@ class Keeper:
         aquí, ni se borra una espera."""
         if not isinstance(other, dict):
             return
-        known = set(self.accts.get("accounts") or {})
+        from arx import throttle
+        known, seen = set(self.accts.get("accounts") or {}), self._seen_now()
         for k in ("counters", "sk_counters"):
             mine = self.auth.setdefault(k, {})
             for n, v in (other.get(k) or {}).items() if isinstance(other.get(k), dict) else ():
@@ -3247,14 +3253,9 @@ class Keeper:
             for chan, e in box.items():
                 if not isinstance(e, dict):
                     continue
-                cur = mine.get(chan) if isinstance(mine.get(chan), dict) else {}
-                merged = dict(cur)
-                for f, v in e.items():
-                    if isinstance(v, (int, float)) and not isinstance(v, bool):
-                        merged[f] = max(v, cur.get(f, v)) if isinstance(cur.get(f, v), (int, float)) else v
-                    elif f not in merged:
-                        merged[f] = v
-                mine[chan] = merged
+                if not isinstance(mine.get(chan), dict):
+                    mine[chan] = {}
+                throttle.top(mine[chan], e, seen)
         self._tidy_fails()
         self._persist_auth(now=True)
 
@@ -6115,6 +6116,37 @@ class Keeper:
         own = _serves_device(pid, said.split(":", 1)[1]) and self._peer_is(pid)
         return said if own or is_service_now(pid) else accounts.UNKNOWN
 
+    def _clock(self):
+        """El tiempo observado del gate (obstime.Own): con él van las esperas y la ventana de fallos. Su base va en su estado
+        sellado; ni la hora de pared ni obstime.json, que escribe el guardián, lo mueven."""
+        from arx import obstime
+        own = self.__dict__.get("_own")
+        if own is None:
+            own = self._own = obstime.Own()
+        return own
+
+    def _seen_now(self) -> tuple[str, float]:
+        return self._clock().now()
+
+    def _take_clock(self, d: dict, mark: dict | None) -> None:
+        """La base de su reloj, de lo que guardó el gate de antes: `d`, un estado que se puede creer (o vacío: una época
+        nueva, y lo que hubiera de otra espera lo máximo), y la marca creída de /run, si va por delante."""
+        from arx import obstime
+        self._own = obstime.Own(d.get("clock"))
+        if mark is not None:
+            other = obstime.Own(mark.get("clock"))
+            if other.epoch == self._own.epoch and other.base > self._own.base:
+                self._own = other
+
+    def _settle_fails(self) -> None:
+        """Lo anotado por el gate de antes, en el tiempo de este (throttle.rebase)."""
+        from arx import throttle
+        seen = self._seen_now()
+        for box in (self.auth.get("fails") or {}).values():
+            for e in box.values() if isinstance(box, dict) else ():
+                if isinstance(e, dict):
+                    throttle.rebase(e, seen)
+
     def _tidy_fails(self) -> bool:
         """Los fallos anotados en canales que no son de los de su cuenta, al contador de los no reconocidos. Sin saber aún
         qué equipos hay (el estado sin comprobar), se quedan como están: se mira al comprobarlo."""
@@ -6122,7 +6154,7 @@ class Keeper:
         if _unknown((getattr(self, "files", None) or {}).get("remote")):
             return False
         return accounts.tidy_fails(self.auth, lambda name: self._remote_channels(name, active=False)
-                                   | set(accounts.CHANNELS))
+                                   | set(accounts.CHANNELS), self._seen_now())
 
     def _authorize(self, req: dict, pid, code_only: bool = False) -> dict:
         from arx import accounts
@@ -6137,7 +6169,8 @@ class Keeper:
         why, info = accounts.verify_request(self.accts, self.auth, {**req, "account": name, "perm": perm,
                                                                     "channel": channel,
                                                                     "mode": "code" if code_only else None},
-                                            lock=self.state_lock, require_key=self._require_key())
+                                            lock=self.state_lock, require_key=self._require_key(),
+                                            seen=self._seen_now())
         if why:
             if why not in ("used", "challenge"):
                 self._event("self_auth_refused", peer=pid, comm=_comm(pid) if pid else None, account=name,
@@ -6170,10 +6203,11 @@ class Keeper:
             return self._last_enforced("require_key")   # U4: lo último que una cuenta dejó
         return ((good or {}).get("accounts") or {}).get("require_key") is True
 
-    def _load_auth(self) -> None:
+    def _load_auth(self, in_file: dict | None = None) -> None:
         """Los contadores de códigos usados, las esperas y los contadores de las llaves sk- de antes de reiniciarse
-        (revisión 0.1.2: un reinicio no deja reutilizar un código ni borra una espera)."""
-        from arx import accounts, totp, tpmseal
+        (revisión 0.1.2: un reinicio no deja reutilizar un código ni borra una espera). `in_file`: las cuentas de
+        accounts.json, por los fallos que lleven si este gate no tiene estado de antes."""
+        from arx import accounts, throttle, totp, tpmseal
         # lo que hay en disco es lo que este gate leyó y juzgó (state_open): mientras no pueda escribirlo (el sello no
         # se puede hacer aún: U2, o el TPM no contesta), watch_auth_file lo compara con esto, no con nada.
         # rev-gatepin15 (Q4): el contenido y su huella, de los mismos bytes (dos lecturas dejaban pasar un cambio entre
@@ -6204,7 +6238,8 @@ class Keeper:
         # cuarta revisión de L3 (A1): el TPM no contestó (ocupado, en autoprueba, el dispositivo no está): no es un
         # estado falsificado ni una llave perdida. Se vuelve a comprobar cada AUTH_RECHECK_S; mientras, lo remoto
         # espera (sin TPM no se sabe si el estado es el bueno) y los contadores de las llaves sk- no se toman
-        self._auth_recheck = raw if verdict == "unavailable" else None
+        # tal como se leyó: lo de self.auth cambia mientras espera, y su sello es de esto
+        self._auth_recheck = copy.deepcopy(raw) if verdict == "unavailable" else None
         # U2: el núcleo no le deja leer aún tpm-auth.key: la lista un conjunto fijado que otro le pasará (un reinicio
         # del gate o una actualización). Se comprueba en cuanto lo reciba; si no llega en AUTH_HANDOVER_S, se dice
         self._auth_handover = verdict == "unavailable" and _auth_denied()
@@ -6236,6 +6271,7 @@ class Keeper:
         self._mark_recheck = unsaved.get("state") if verdict == "unavailable" and unsaved and mark is None and \
             (not eps or self._kernel_says(unsaved, eps)) else None
         unverifiable = verdict in ("forged", "gone", "previous", "reinstalled", "rolled_back", "key_lost", "unavailable")
+        self._take_clock(d if not unverifiable or verdict == "unavailable" or prepared else {}, mark)
         # U1/U4: lo que el gate dejó sellado de la vez anterior. Que gobernaba con cuentas se cree aunque el estado no se
         # pueda comprobar (decirlo solo endurece); lo demás, solo de un estado bueno
         self.sealed = {"governs": bool(d.get("governs") or raw.get("governs")), "verdict": verdict, "missing": missing}
@@ -6296,9 +6332,11 @@ class Keeper:
             # tmpleak5: sin los contadores de las llaves (R6 no los toma de un estado que no se puede comprobar), la
             # primera firma de una copia fijaría el suelo sin pedir nada: cada llave pide también el código esa vez
             self._relearn_keys()
+        seen = self._seen_now()
         pr = d.get("prudent") if not unverifiable else None
-        if isinstance(pr, dict) and float(pr.get("until") or 0) > time.time():
-            self.auth["prudent"] = {"until": float(pr["until"]), "why": str(pr.get("why") or "")[:20]}
+        if isinstance(pr, dict) and throttle.paused(pr, seen):
+            self.auth["prudent"] = {"e": pr.get("e"), "until": pr["until"], "why": str(pr.get("why") or "")[:20]}
+            throttle.rebase(self.auth["prudent"], seen)
         if unverifiable and not prepared:
             # R6: valor prudente: cada canal con fallos anotados espera la espera máxima antes de volver a probar (un
             # estado de antes no le quita a nadie las esperas). Tercera revisión (T9): y TODOS los canales remotos
@@ -6306,18 +6344,13 @@ class Keeper:
             # estado traído no dice nada), salvo un re-sellado preparado con cuenta (arx protect reseal). El canal
             # local (la terminal del servidor) no espera: por ahí se entra a ver qué pasó (y arx account reopen,
             # con cuenta, lo levanta)
-            from arx import throttle
-            until = time.time() + throttle.CAP_S
             if verdict != "unavailable":
                 # A1 (y U2: el conjunto aún no le deja leer tpm-auth.key): sin comprobar todavía, lo del estado sigue
                 # valiendo y solo espera lo remoto (prudent, que se levanta al comprobarlo). Lab de relevo: con esto
                 # también para «unavailable», cada reinicio del gate dejaba 15 min sin entrar por la terminal a quien
                 # tuvo algún fallo en los últimos días
-                for box in (self.auth.get("fails") or {}).values():
-                    for e in (box or {}).values():
-                        if isinstance(e, dict):
-                            e["until"] = max(float(e.get("until") or 0), until)
-            self.auth["prudent"] = {"until": until, "why": verdict}
+                self._hold_all(seen)
+            self.auth["prudent"] = throttle.pause(seen, verdict)
         if verdict == "unavailable":
             # A1: lo que diga el estado (esperas, contadores de códigos) sigue valiendo hasta comprobarlo; lo que se
             # añade es la espera de lo remoto, que se levanta si al comprobarlo resulta bueno
@@ -6325,6 +6358,13 @@ class Keeper:
                 v = d.get(k)
                 if isinstance(v, dict):
                     self.auth[k] = {n: x for n, x in v.items() if n in known}
+        if missing:
+            # el primer estado de este gate: los fallos de la 0.1.1.1 y los de antes de tener gate están en accounts.json
+            for n, a in in_file.items() if isinstance(in_file, dict) else ():
+                box = accounts.fails_in_file(a, seen) if n in known else {}
+                for c, e in box.items():
+                    throttle.join(self.auth.setdefault("fails", {}).setdefault(n, {}).setdefault(c, {}), e, seen)
+        self._settle_fails()
         # y, con o sin TPM: tras arrancar el gate no vale ningún código de antes (si el estado se perdió o se volvió
         # atrás, un código ya usado y visto no se puede repetir; el titular espera como mucho 30 s)
         step = int(accounts._now() // totp.STEP_S) - 1    # los de la ventana en curso aún valen (≤ 30 s de espera)
@@ -6337,7 +6377,7 @@ class Keeper:
             self._unsaved_marked = True                     # se quita al guardar bien
             # tmpleak4 (a): la marca de /run lleva lo que no cupo, sellado como el estado; de cada contador, el mayor
             if mark is not None and not explained:
-                _merge_max(self.auth, mark, known, ids=self._key_ids())
+                _merge_max(self.auth, mark, known, ids=self._key_ids(), seen=seen)
                 print(tr("▸ gate: the gate before could not save the counters of used codes and keys; this one took "
                          "them from where it left them in /run"), flush=True)
             else:
@@ -6401,7 +6441,7 @@ class Keeper:
             early.append({"at": time.time(), "action": "self_state_previous", "file": "gate-auth.json",
                           "counter": int(got)})
             from arx import throttle
-            self.auth["prudent"] = {"until": time.time() + throttle.CAP_S, "why": "previous"}
+            self.auth["prudent"] = throttle.pause(self._seen_now(), "previous")
             self._relearn_keys()
             self.cfg_refresh = True
 
@@ -6455,7 +6495,7 @@ class Keeper:
                           "while_stopped": True}
                 with self.lock:
                     self.events.append(ev)
-                self.auth["prudent"] = {"until": now + throttle.CAP_S, "why": verdict}
+                self.auth["prudent"] = throttle.pause(self._seen_now(), verdict)
                 self._relearn_keys()
         if verdict not in ("forged", "rolled_back", "key_lost"):
             self._tpm_exes_at = 0.0      # la lista del TPM, con lo del estado ya comprobado, sin esperar a otra vuelta
@@ -6472,7 +6512,7 @@ class Keeper:
                 with self.lock:
                     self.events.append(ev)
             if not ev.get("prepared"):
-                self.auth["prudent"] = {"until": now + throttle.CAP_S, "why": verdict}
+                self.auth["prudent"] = throttle.pause(self._seen_now(), verdict)
             self._relearn_keys()          # tmpleak5: sin los contadores de las llaves de ese estado
         elif verdict not in NO_REFERENCE:
             v = d.get("sk_counters")
@@ -6526,10 +6566,8 @@ class Keeper:
         la terminal, como siempre) y, pasados UNCHECKED_CRIT_S, se dice en crítico, otra vez cada UNCHECKED_EVERY_S, con
         quién tiene abierto el TPM."""
         from arx import throttle
-        pr = self.auth.get("prudent") or {}
-        if pr.get("why") in (None, "unavailable"):
-            self.auth["prudent"] = {"until": max(float(pr.get("until") or 0), now + throttle.CAP_S),
-                                    "why": "unavailable"}
+        if (self.auth.get("prudent") or {}).get("why") in (None, "unavailable"):
+            self.auth["prudent"] = throttle.pause(self._seen_now(), "unavailable")
         since = self.__dict__.setdefault("_unchecked_since", float(getattr(self, "started", None) or now))
         told = getattr(self, "_unchecked_told", None)
         if now - since < UNCHECKED_CRIT_S or (told is not None and now - told < UNCHECKED_EVERY_S):
@@ -6634,6 +6672,10 @@ class Keeper:
             self._event("self_state_tampered", file="gate-auth.json", what=["gate-auth.json"], by=None)
             if not self._persist_auth():
                 self._auth_sig = now      # sin poder escribirlo ahora: dicho una vez; el siguiente cambio, otra
+        elif time.monotonic() - self.__dict__.setdefault("_saved_at", time.monotonic()) >= CLOCK_SAVE_S \
+                and any((self.auth.get("fails") or {}).values()):
+            self._saved_at = time.monotonic()
+            self._persist_auth()          # con fallos anotados, el tiempo observado hasta aquí no se pierde al reiniciar
         self._watch_unsaved_mark()
 
     def _watch_unsaved_mark(self) -> None:
@@ -6653,7 +6695,8 @@ class Keeper:
         marca es de root (0700) y al arrancar solo puede subir contadores, nunca bajarlos."""
         from arx import tpmseal
         with self.state_lock if hasattr(self, "state_lock") else _nolock():
-            d = json.loads(json.dumps({k: self.auth.get(k) or {} for k in AUTH_KEPT}, default=str))
+            d = json.loads(json.dumps({**{k: self.auth.get(k) or {} for k in AUTH_KEPT}, "clock": self._clock().kept()},
+                                      default=str))
         try:
             return tpmseal.state_seal(GATE_SEAL, d, nv=getattr(self, "_auth_nv", None))
         except Exception as _err:  # noqa: BLE001 - sin sello, lo de dentro igual, y que lo diga
@@ -6683,7 +6726,7 @@ class Keeper:
         d = self._unsaved_trusted(raw)
         if d is None:
             return False
-        _merge_max(self.auth, d, known, ids=self._key_ids())
+        _merge_max(self.auth, d, known, ids=self._key_ids(), seen=self._seen_now())
         return True
 
     @staticmethod
@@ -6714,12 +6757,17 @@ class Keeper:
         """R6, la medida de un estado que se sabe atrasado: cada canal con fallos anotados y todo lo remoto esperan lo
         máximo antes de volver a probar (la terminal del servidor no)."""
         from arx import throttle
-        until = time.time() + throttle.CAP_S
+        seen = self._seen_now()
+        self._hold_all(seen)
+        self.auth["prudent"] = throttle.pause(seen, why)
+
+    def _hold_all(self, seen) -> None:
+        """Cada canal con fallos anotados espera lo máximo desde ahora."""
+        from arx import throttle
         for box in (self.auth.get("fails") or {}).values():
-            for e in (box or {}).values():
+            for e in box.values() if isinstance(box, dict) else ():
                 if isinstance(e, dict):
-                    e["until"] = max(float(e.get("until") or 0), until)
-        self.auth["prudent"] = {"until": until, "why": why}
+                    throttle.hold(e, seen)
 
     def _relearn_keys(self) -> None:
         """tmpleak4 (b): sin su último contador, una copia de la llave con uno intermedio no se distinguiría: cada llave
@@ -6893,6 +6941,7 @@ class Keeper:
             if ending:
                 tpmseal.state_commit(d)
             self._auth_saved()
+            self._saved_at = time.monotonic()
             if not getattr(self, "_chain_noted", False):
                 self._chain_noted = True
                 self._note_sealed()
@@ -7024,6 +7073,7 @@ class Keeper:
         """Lo que se guarda del verificador en gate-auth.json (sin el sello)."""
         return {"governs": bool(self.accts.get("accounts") or getattr(self, "accts_unknown", None)),
                 "dnsearly": bool(getattr(self, "dns_watch", False)), **self._sealed_memory(),
+                "clock": self._clock().kept(),
                 **{k: self.auth.get(k) or {} for k in ("counters", "fails", "sk_counters")},
                 "grants": self._grants_to_keep(),
                 **({"sk_relearn": self.auth["sk_relearn"]} if self.auth.get("sk_relearn") else {}),
@@ -7037,8 +7087,11 @@ class Keeper:
                 **({"unit_limits": self.auth["unit_limits"]} if self.auth.get("unit_limits") else {})}
 
     def _auth_digest(self) -> str | None:
+        """La huella de lo que hay que conservar (sin la hora de su reloj, que cambia sola)."""
         try:
-            return hashlib.sha256(json.dumps(self._auth_body(), sort_keys=True, default=str).encode()).hexdigest()
+            d = self._auth_body()
+            d.pop("clock", None)
+            return hashlib.sha256(json.dumps(d, sort_keys=True, default=str).encode()).hexdigest()
         except (TypeError, ValueError):
             return None
 
@@ -7806,6 +7859,7 @@ class Keeper:
         for c in [c for c in box if chan is None or c == chan or str(c).split(":", 1)[0] == chan]:
             box.pop(c, None)
         self.auth.pop("prudent", None)   # T9: quien reabre lo hace con un pase completo (estaba ahí y se autenticó)
+        self._persist_auth()             # reabierto también para el gate que venga después
         return {"ok": True}
 
     def watch_files(self, now: float | None = None) -> None:
@@ -7967,11 +8021,13 @@ class Keeper:
             return self._rest_why(), name   # 0.1.2 · apagado: ver _authorize
         why, _info = accounts.verify_request(self.accts, self.auth, {**req, "account": name, "perm": perm,
                                                                      "channel": accounts.LOCAL, "mode": None},
-                                             lock=self.state_lock, require_key=self._require_key())
+                                             lock=self.state_lock, require_key=self._require_key(),
+                                             seen=self._seen_now())
         if why:
             self._event("self_auth_refused", peer=pid, comm=_comm(pid) if pid else None, account=name,
                         channel=accounts.LOCAL, why=why, perm=perm)
-        elif resting and not self._persist_auth(now=True):
+        # como en _authorize: el fallo o el código gastado, guardado (un reinicio del gate no los olvida)
+        if not self._persist_auth(now=resting and not why) and resting and not why:
             return self._rest_why(), name
         return why, name
 
@@ -13190,14 +13246,15 @@ SK_MARGIN = 10000          # R3 de rev-tmpleak4: lo que una llave puede haber fi
 STREAK_MAX = 64            # una racha de fallos más larga ya no alarga la espera (throttle.CAP_S)
 
 
-def _merge_max(auth: dict, d: dict, known: set, now: float | None = None, ids: set | None = None) -> None:
+def _merge_max(auth: dict, d: dict, known: set, now: float | None = None, ids: set | None = None, seen=None) -> None:
     """tmpleak4: lo de `d` en `auth`, de cada contador el mayor: el de códigos de cada cuenta, el de cada llave, y de los
     fallos de cada (cuenta, canal) la racha, la espera y cada día. Las llaves por reaprender, juntas. R3 de
     rev-tmpleak4: con tope, para que «solo sube» no deje fuera al titular: un código no pasa del paso de ahora + 1
     (la ventana no acepta más), una llave no pasa de lo que ya se sabía + SK_MARGIN, una espera no pasa de
-    throttle.CAP_S desde ahora, una racha de STREAK_MAX y los días, solo hasta hoy y como mucho el tope de la ventana."""
+    throttle.CAP_S desde ahora, una racha de STREAK_MAX y los días, solo hasta hoy y como mucho el tope de la ventana.
+    `now`, la hora (los códigos); `seen`, el tiempo observado del gate (los fallos)."""
     from arx import accounts, throttle, totp
-    now = accounts._now() if now is None else now
+    now, seen = accounts._clocks(now, seen)
 
     def num(x, default=-1):
         try:
@@ -13223,22 +13280,9 @@ def _merge_max(auth: dict, d: dict, known: set, now: float | None = None, ids: s
         for channel, e in box.items():
             if not isinstance(e, dict):
                 continue
-            cur = mine.get(channel) if isinstance(mine.get(channel), dict) else {}
-            days = dict(cur.get("days") or {}) if isinstance(cur.get("days"), dict) else {}
-            today = time.strftime("%Y%m%d", time.gmtime(now))
-            for day, c in (e.get("days") or {}).items() if isinstance(e.get("days"), dict) else ():
-                if isinstance(day, str) and day <= today and num(c, 0) > num(days.get(day), 0):
-                    days[day] = min(num(c, 0), throttle.WINDOW_MAX)
-            try:
-                theirs = min(float(e.get("until") or 0), now + throttle.CAP_S)
-            except (TypeError, ValueError):
-                theirs = 0.0
-            try:
-                until = max(float(cur.get("until") or 0), theirs)
-            except (TypeError, ValueError):
-                until = theirs
-            mine[channel] = {**cur, "streak": max(num(cur.get("streak"), 0), min(num(e.get("streak"), 0), STREAK_MAX)),
-                             "until": until, "days": days}
+            if not isinstance(mine.get(channel), dict):
+                mine[channel] = {}
+            throttle.top(mine[channel], e, seen, STREAK_MAX)
     rl = d.get("sk_relearn")
     if isinstance(rl, dict) and rl:
         box = auth.setdefault("sk_relearn", {})

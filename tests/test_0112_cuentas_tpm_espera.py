@@ -184,8 +184,7 @@ class TheGateWaitingForTheTPM(_Waiting):
         self.assertEqual([x["sev"] for x in found], ["crit"])
         self.assertIn("holder (pid 77)", found[0]["detail"])
         from arx import throttle
-        self.assertGreaterEqual(self.k.auth["prudent"]["until"],
-                                t0 + selfprotect.UNCHECKED_CRIT_S + selfprotect.UNCHECKED_EVERY_S + throttle.CAP_S - 1)
+        self.assertGreaterEqual(throttle.paused(self.k.auth["prudent"], self.k._seen_now()), throttle.CAP_S - 1)
 
     def test_the_accounts_meanwhile_are_those_of_the_summary(self):
         """c24: con el estado sin comprobar, las cuentas del disco se miran como sin referencia (frente al resumen)."""

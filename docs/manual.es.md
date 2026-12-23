@@ -1421,8 +1421,8 @@ con el permiso necesario, su clave de seguridad y un código nuevo de su aplicac
     cuenta: los comparten la terminal y sus equipos de `arx remote` (Telegram y la consola tienen los suyos). Gastados en
     un sitio, el primer fallo en otro ya espera 30 s; una espera solo empieza con un fallo de ese mismo canal. Un canal
     remoto que llega a 100 fallos en 30 días se cierra para esa cuenta hasta `sudo arx account reopen <nombre> <canal>`;
-    la terminal no se cierra nunca. Arx avisa cuando empieza una espera y cuando se cierra un canal. El canal lo decide el
-    gate por el proceso que pregunta: Telegram y la consola, el guardián; `arx remote`, la orden de un equipo dado de
+    la terminal no se cierra nunca. Las esperas y los 30 días se cuentan por el tiempo que el servidor lleva encendido, no
+    por su reloj. Arx avisa cuando empieza una espera y cuando se cierra un canal. El canal lo decide el gate por el proceso que pregunta: Telegram y la consola, el guardián; `arx remote`, la orden de un equipo dado de
     alta para esa cuenta, dentro de su sesión en el sshd del sistema. Lo que dice venir de otro sitio cuenta aparte, con
     el mismo tope, y no cierra ningún canal tuyo.
 - **Llaves (recomendado).** Para lo crítico, una **llave** es más fuerte que el código: una llave SSH o, mejor aún, una

@@ -3,6 +3,7 @@ fallos y los que no reconoce comparten una.
 
 Con el gate de mentira de _cuentas_fake: nada de esto toca el núcleo ni systemd.
 """
+import contextlib
 import ipaddress
 import os
 import sys
@@ -96,7 +97,8 @@ class TheGateDecidesTheChannel(_Gate):
             self.assertTrue(selfprotect._serves_device(CLI, DEV))
             self.assertFalse(selfprotect._serves_device(CLI, OTHER))
             self.assertFalse(selfprotect._serves_device(None, DEV))
-        for other in (("python3", "arx", "remote", "serve", "--device"), ("python3", "arx", "status", DEV), ()):
+        for other in (("python3", "arx", "remote", "serve", "--device"), ("python3", "arx", "status", DEV), (),
+                      ("python3", "arx", "status", "--device", DEV), ("python3", "arx", "serve", "--device", DEV)):
             with argv(*other):
                 self.assertFalse(selfprotect._serves_device(CLI, DEV), other)
         with mock.patch.object(selfprotect, "_arx_argv", lambda pid: None):
@@ -135,20 +137,29 @@ class TheGateDecidesTheChannel(_Gate):
         self.assertEqual((peer[0], pid), (CLI, CLI))
         self.assertIs(peer[2], c)
 
+    def by_key(self, name, channel):
+        return self.ask({"op": "authorize", "account": name, "perm": "decide", "key": KEY, "code": "000000",
+                         "channel": channel})
+
     def test_the_channels_it_does_not_know_share_one_count_with_the_limit(self):
-        whys = [self.by_code("mperez", "operate", f"remote:{i:08x}", "000000")["why"] for i in range(40)]
-        self.assertEqual(whys[:throttle.FREE + 1], ["channel"] * (throttle.FREE + 1))
-        self.assertEqual(set(whys[throttle.FREE + 1:]), {"locked"})
-        self.assertEqual(set(self.fails()), {accounts.UNKNOWN})
-        full = [self.ask({"op": "authorize", "account": "ana", "perm": "decide", "key": KEY, "code": "000000",
-                          "channel": f"x{i}"})["why"] for i in range(8)]
-        self.assertEqual(full, ["denied"] * (throttle.FREE + 1) + ["locked"] * (7 - throttle.FREE))
+        whys = [self.by_key("ana", f"x{i}")["why"] for i in range(8)]
+        self.assertEqual(whys, ["denied"] * (throttle.FREE + 1) + ["locked"] * (7 - throttle.FREE))
+        self.assertEqual(set(self.fails("ana")), {accounts.UNKNOWN})
+
+    def test_a_request_that_checks_no_code_spends_nothing(self):
+        """Un código solo, por un canal que no se reconoce, no se mira: no es un fallo de nadie."""
+        for good in (False, True):
+            whys = {self.by_code("mperez", "operate", f"remote:{i:08x}", None if good else "000000")["why"]
+                    for i in range(20)}
+            self.assertEqual(whys, {"channel"})
+        self.assertFalse(any((e or {}).get("days") for e in self.fails().values()))
+        self.assertEqual([self.by_key("mperez", "local")["wait"] for _ in range(throttle.FREE)], [0] * throttle.FREE)
 
     def test_it_closes_after_a_hundred_and_says_so_once(self):
         for _ in range(throttle.WINDOW_MAX + 5):
-            self.by_code("mperez", "operate", "remote:ffffffff", "000000")
+            self.by_key("mperez", "remote:ffffffff")
             self.now += throttle.CAP_S + 1
-        r = self.by_code("mperez", "operate", "remote:eeeeeeee", "000000")
+        r = self.by_key("mperez", "remote:eeeeeeee")
         self.assertEqual(r["why"], "closed")
         self.assertEqual(self.events().count("self_channel_closed"), 1)
         got = selfprotect.findings([e for e in self.k.events if e["action"] == "self_channel_closed"])
@@ -212,20 +223,26 @@ class TheSessionOfADevice(unittest.TestCase):
     """De quién cuelga la orden de un equipo: una sesión de la cuenta de `arx remote` en el sshd del sistema."""
     SSHD, SESSION, UID = "/usr/sbin/sshd", "/usr/lib/openssh/sshd-session", 990
 
-    def seen(self, procs, good, pid=CLI, uid=UID):
-        """`procs`: {pid: (padre, ejecutable, cuenta)}; `good`: los que son el sshd del sistema."""
+    def seen(self, procs, good, pid=CLI, uid=UID, start=None, strict=lambda p: True):
+        """`procs`: {pid: (padre, ejecutable, cuenta o (real, efectiva))}; `good`: los que son el sshd del sistema;
+        `start`: cuándo empezó cada uno (si no se dice, todos a la vez); `strict`: procid.user_session."""
         def protected(exe, p, **kw):
             self.assertEqual((exe, kw), (None, {}), "el proceso, con la prueba de su paquete")
             return os.path.basename(procs[p][1].removesuffix(" (deleted)")) if p in good else None
 
         def account(name):
+            self.assertEqual(name, remote.ACCOUNT)
             if uid is None:
                 raise KeyError(name)
             return mock.Mock(pw_uid=uid)
-        with mock.patch.object(selfprotect, "_stat", lambda p: (procs[p][0], 0) if p in procs else None), \
+
+        def status(p):
+            who = procs[p][2] if p in procs else None
+            return None if who is None else {"uid": [*(who if isinstance(who, tuple) else (who, who)), 0, 0]}
+        with mock.patch.object(selfprotect, "_stat",
+                               lambda p: (procs[p][0], (start or {}).get(p, 1000)) if p in procs else None), \
                 mock.patch.multiple(procid, running_exe=lambda p: procs[p][1] if p in procs else None,
-                                    protected=protected,
-                                    _status=lambda p: {"uid": [procs[p][2]] * 4} if p in procs else None), \
+                                    protected=protected, user_session=strict, _status=status), \
                 mock.patch("pwd.getpwnam", account):
             return selfprotect._in_remote_session(pid)
 
@@ -254,6 +271,32 @@ class TheSessionOfADevice(unittest.TestCase):
         self.assertFalse(self.seen(self.chain(who=1000), {47, 46, 45}))
         under = {**self.chain(), 48: (40, "/usr/bin/su", 0), 40: (39, self.SESSION, 0), 39: (45, self.SESSION, 0)}
         self.assertFalse(self.seen(under, {39, 40, 45}))
+
+    def test_the_account_is_the_real_one_and_the_effective_one(self):
+        for who in ((self.UID, 0), (0, self.UID), (self.UID, 1000), None):
+            self.assertFalse(self.seen(self.chain(who=who), {47, 46, 45}), who)
+
+    def test_the_session_has_to_be_clean_whatever_its_binary(self):
+        """Lo estricto se pide a la sesión del usuario, aunque quien la reconozca sea el sshd de root de encima."""
+        asked = []
+        own = self.chain("/usr/local/libexec/sshd-session", listener="/usr/local/sbin/sshd")
+        for tree, good in ((own, {45}), (self.chain(), {47, 46, 45})):
+            self.assertFalse(self.seen(tree, good, strict=lambda p: asked.append(p)))
+        self.assertEqual(asked, [47, 47])
+        self.assertTrue(self.seen(own, {45}, strict=lambda p: p == 47), "a los de root se les pide lo suyo")
+
+    def test_above_the_session_only_root(self):
+        for who in (self.UID, 1000, (0, self.UID), None):
+            tree = {**self.chain("/usr/local/libexec/sshd-session"), 46: (45, self.SESSION, who)}
+            self.assertFalse(self.seen(tree, {46, 45}), who)
+
+    def test_each_one_started_before_what_it_runs(self):
+        tree = self.chain()
+        self.assertTrue(self.seen(tree, {47}, start={CLI: 9, 50: 8, 49: 8, 48: 7, 47: 7}))
+        self.assertFalse(self.seen(tree, {47}, start={CLI: 9, 50: 5, 49: 8, 48: 5, 47: 5}), "antes que su nieto, y no que su hijo")
+        for late in (50, 49, 48, 47):
+            self.assertFalse(self.seen(tree, {47, 46, 45}, start={late: 1001}), late)
+        self.assertFalse(self.seen(self.chain("/usr/local/libexec/sshd-session"), {46, 45}, start={46: 1001}))
 
     def test_without_ssh(self):
         self.assertFalse(self.seen({CLI: (50, "/usr/bin/python3.13", 0), 50: (1, "/usr/bin/bash", 0)}, set()))
@@ -287,11 +330,12 @@ class TheCountsOfBefore(_Gate):
         k = self.start()
         got = k.auth["fails"]["mperez"]
         self.assertEqual(set(got), set(mine) | {accounts.UNKNOWN})
-        for c, e in mine.items():
-            self.assertEqual(got[c]["days"], e["days"], c)
+        seen = k._seen_now()
+        for c, e in mine.items():                       # venían con hora de pared: en el tiempo del gate, lo máximo
+            self.assertEqual(got[c]["days"], {self.day(): sum(e["days"].values())}, c)
             self.assertEqual(got[c]["streak"], e["streak"], c)
-            self.assertGreaterEqual(got[c]["until"], e["until"], c)
-        self.assertEqual(got[accounts.UNKNOWN]["days"], {day: throttle.WINDOW_MAX})
+            self.assertEqual(got[c]["until"], seen[1] + throttle.CAP_S if e["until"] else 0, c)
+        self.assertEqual(got[accounts.UNKNOWN]["days"], {self.day(): throttle.WINDOW_MAX})
         self.assertEqual(got[accounts.UNKNOWN]["streak"], 7)
         saved = config.read_json(config.state_dir() / accounts.GATE_STATE, {})
         self.assertEqual(set(saved["fails"]["mperez"]), set(got), "y así queda escrito")
@@ -317,7 +361,7 @@ class TheCountsOfBefore(_Gate):
         with mock.patch.object(tpmseal, "state_open", lambda name, d: ("ok", {})), \
                 mock.patch.object(k, "_after_waiting", checked):
             k._recheck_auth()
-        self.assertEqual(k.auth["fails"]["mperez"]["remote:" + DEV]["days"], {day: 9})
+        self.assertEqual(sum(k.auth["fails"]["mperez"]["remote:" + DEV]["days"].values()), 9)
         self.assertEqual(set(k.auth["fails"]["mperez"]), {"remote:" + DEV, accounts.UNKNOWN})
 
     def test_with_nothing_to_tidy_nothing_changes(self):
@@ -355,7 +399,8 @@ class TheFreeTriesAreOfTheAccount(_Gate):
     def setUp(self):
         super().setUp()
         self.enrol(DEV, "mperez")
-        self.assertTrue(accounts.bind_channel("telegram", "luis")[0])
+        for c in ("telegram", "console"):
+            self.assertTrue(accounts.bind_channel(c, "luis")[0])
         self.start()
 
     def bad(self, channel, name="mperez", code="000000"):
@@ -404,14 +449,24 @@ class TheFreeTriesAreOfTheAccount(_Gate):
             self.bad("x")
         self.assertEqual(self.bad("local", "ana")["wait"], 0)
 
-    def test_telegram_has_its_own_in_both_directions(self):
-        def telegram():
+    def test_telegram_and_the_console_have_their_own_in_both_directions(self):
+        def chat(channel):
             with self.as_guardian():
                 return self.ask({"op": "code", "account": "luis", "code": "000000", "perm": "decide",
-                                 "channel": "telegram"})["wait"]
-        self.assertEqual([telegram() for _ in range(throttle.FREE)], [0] * throttle.FREE)
-        self.assertEqual([self.bad("local", "luis")["wait"] for _ in range(throttle.FREE)], [0] * throttle.FREE)
-        self.assertEqual(telegram(), throttle.BASE_S)
+                                 "channel": channel})["wait"]
+        for c in ("telegram", "console"):
+            for first, then in ((c, "local"), ("local", c)):
+                self.k.auth["fails"].clear()
+                for by in (first, then):
+                    waits = [chat(by) if by == c else self.bad("local", "luis")["wait"] for _ in range(throttle.FREE + 1)]
+                    self.assertEqual(waits, [0] * throttle.FREE + [throttle.BASE_S], (first, then, by))
+
+    def test_each_chat_is_telegram(self):
+        """Un canal con a quién detrás («telegram:7») es de los del guardián, y no gasta ni recibe los de otros."""
+        e = {"streak": 2, "days": {throttle._day(1.0): 2}}
+        for channel, other, spent in (("telegram:7", "local", 0), ("local", "telegram:7", 0), ("local", "telegramas", 2),
+                                      ("local", "remote:" + DEV, 2)):
+            self.assertEqual(accounts._free_spent({channel: {}, other: e}, channel, {}, (None, 1.0)), spent, (channel, other))
 
     def test_they_come_back_in_two_days(self):
         for _ in range(throttle.FREE):
@@ -430,6 +485,7 @@ class TheFreeTriesAreOfTheAccount(_Gate):
         self.assertEqual(spent([{"streak": 9, "days": {old: 9}}], now), 0)
         self.assertEqual(spent([{"streak": 9, "days": {old: 8, day: 1}}], now), 1)
         self.assertEqual(spent([None, "x", {"streak": "?", "days": {day: 1}}, {"streak": 1, "days": None}], now), 0)
+        self.assertEqual(spent([{"streak": -5, "days": {day: 5}}, {"streak": 2, "days": {day: 2}}], now), 2)
 
 
 class WithoutTheGate(_Accounts):
@@ -454,6 +510,42 @@ class WithoutTheGate(_Accounts):
         self.assertEqual(self.waits("local"), throttle.BASE_S)
         self.assertEqual(self.bad("telegram"), [])
         self.assertEqual(self.waits("telegram"), 0)
+
+    def test_the_ones_of_the_guardian_have_their_own(self):
+        for c in ("telegram", "console"):
+            for first, then in ((c, "local"), ("local", c)):
+                for full in (False, True):
+                    d = accounts.load()
+                    d["accounts"]["mperez"].pop("throttle", None)
+                    accounts._save(d)
+                    accounts._MEM["fails"].clear()
+                    with mock.patch.object(accounts, "_persist", lambda d: False) if full else contextlib.nullcontext():
+                        for by in (first, then):
+                            for _ in range(throttle.FREE):
+                                self.bad(by)
+                            self.assertEqual(0 if full else self.waits(by), 0, (first, then, by))
+                            self.assertIsNone(accounts._mem_blocked("mperez", by, T0), (first, then, by))
+
+    def test_the_first_wait_says_where_the_others_went(self):
+        said = []
+        with mock.patch.object(accounts, "_record", lambda kind, sev, detail, **e: said.append(detail)):
+            for c in ("remote:" + DEV, "remote:" + DEV, "local", "local"):
+                self.bad(c)
+            self.assertIn("ya se habían gastado por sus otras vías", said[-1])
+            self.assertNotIn("seguidos", said[-1])
+            for _ in range(2):
+                accounts.authenticate("mperez", "otra", "000000", T0 + throttle.CAP_S + 1, "telegram")
+            for _ in range(throttle.FREE):
+                self.bad("telegram")
+            self.assertTrue(any("4 intentos fallidos seguidos por telegram" in x for x in said), said)
+
+    def test_the_memory_of_another_account_is_not_of_this_one(self):
+        self.member("mperez", "ana", "admin")
+        with mock.patch.object(accounts, "_persist", lambda d: False):
+            for _ in range(throttle.FREE):
+                accounts.authenticate("ana", "otra", "000000", T0, "remote:" + DEV)
+            self.bad("local")
+            self.assertIsNone(accounts._mem_blocked("mperez", "local", T0))
 
     def test_the_longest_wait_is_said_once(self):
         now, said = T0, []

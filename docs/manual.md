@@ -1409,8 +1409,8 @@ right permission, its security key and a fresh code from its authenticator app.
     terminal and its `arx remote` devices share them (Telegram and the console have their own). Once spent in one place,
     the first failure in another already waits 30 s; a wait only starts with a failure of that same channel. A remote
     channel that reaches 100 failures in 30 days closes for that account until
-    `sudo arx account reopen <name> <channel>`; the terminal never closes. Arx tells you when a wait starts and when a
-    channel closes. The gate decides the channel by the process that asks: Telegram and the console, the guardian;
+    `sudo arx account reopen <name> <channel>`; the terminal never closes. Waits and the 30 days are counted by the time
+    the server has been on, not by its clock. Arx tells you when a wait starts and when a channel closes. The gate decides the channel by the process that asks: Telegram and the console, the guardian;
     `arx remote`, the command of a device enrolled for that account, inside its session on the system's sshd. What says
     it comes from elsewhere is counted apart, with the same limit, and closes none of your channels.
 - **Keys (recommended).** For what is critical, a **key** is stronger than the code: an SSH key or, best, a FIDO2
