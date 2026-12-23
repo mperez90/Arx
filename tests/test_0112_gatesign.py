@@ -1386,17 +1386,34 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
         self.k.sec = self.g = g2
         self.k.signer.close()
         self.k.signer = gatesign.Signer(self.k)
-        self.k.signer.tick()
-        self.assertTrue(tmp.exists(), "reciente: puede ser de un gate que aún vive")
-        self.assertEqual(self.k.signer.orphans_gone, 0)
-        old = time.time() - gatesign.ORPHAN_AGE_S - 5
-        os.utime(tmp, (old, old))
-        self.k.signer.tick()
+        with mock.patch.object(self.k.signer, "_other_gate", lambda: True):
+            self.k.signer.tick()                             # con otro gate registrado, nada
+        self.assertTrue(tmp.exists())
+        self.k.signer.tick()                                 # el primer repaso con su conjunto: también reciente
         self.assertFalse(tmp.exists())
         self.assertEqual(self.k.signer.orphans_gone, 1)
         self.sync()
         self.assertNotIn(orphan, {i for _d, i, _g in self.g.files})
         self.assertEqual(len(self.g.files), 6)
+
+    def test_after_the_first_sweep_a_recent_temporary_waits_and_one_being_written_stays(self):
+        self.k.signer.tick()                                 # el primero, con su conjunto
+        late = self.state / f".node.key.{'cd' * 8}.new"
+        late.write_bytes(b"de otro gate")
+        self.k.signer.tick()
+        self.assertTrue(late.exists(), "reciente: puede ser de un gate que aún vive")
+        old = time.time() - gatesign.ORPHAN_AGE_S - 5
+        os.utime(late, (old, old))
+        mine = self.state / f".node.key.{'ef' * 8}.new"
+        fd = os.open(mine, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        self.addCleanup(os.close, fd)
+        (self.state / "witness.key").unlink()                # sitio para retenerlo
+        self.sync()
+        self.k.signer.guard_new(fd, path=self.state / "node.key")
+        os.utime(mine, (old, old))                           # lo escribe este gate, y tarda
+        self.k.signer.tick()
+        self.assertFalse(late.exists())
+        self.assertTrue(mine.exists())
 
     def test_only_a_key_leaves_first_never_the_gates_other_files(self):
         auth = tpmseal.auth_path()
@@ -1567,17 +1584,161 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
         self.g.release_file(1, 990900, owner=gatesign.HOLD_OWNER)
         self.assertNotIn((1, 990900, 0), self.g.files)
 
-    def test_a_hold_whose_file_never_appears_does_not_stay_forever(self):
+    def _open_fds(self) -> int:
+        return len(os.listdir("/proc/self/fd" if os.path.isdir("/proc/self/fd") else "/dev/fd"))
+
+    def test_a_key_written_apart_stays_in_the_set_however_long_its_write_takes(self):
+        clock = {"m": time.monotonic(), "w": time.time()}
+        real_fsync, seen = os.fsync, []
+
+        def slow_fsync(fd):
+            clock["m"] += 3600.0                             # una hora de disco lento
+            clock["w"] += 3600.0
+            self.sync()                                      # el repaso del gate, que aún no la ve en su ruta
+            seen.append((os.fstat(fd).st_ino, self.k.signer._ident(fd) in self.g.files))
+            return real_fsync(fd)
+        ep = logchain._read_key_file()[0]
+        with mock.patch.object(bpflsm.time, "monotonic", lambda: clock["m"]), \
+                mock.patch.object(bpflsm.time, "time", lambda: clock["w"]), \
+                mock.patch.object(logchain.os, "fsync", slow_fsync):
+            self.assertTrue(logchain.gate_op("lc_rekey", {"ep": ep})["ok"])
+        new = os.stat(self.state / "logchain.key").st_ino
+        self.assertEqual([kept for ino, kept in seen if ino == new], [True])
+        self.assertIn(new, {i for _d, i, _g in self.g.files})
+        self.sync()
+        self.assertEqual(self.g.held, {})                    # vista en su ruta: suelta, y su descriptor cerrado
+        self.assertIn(new, {i for _d, i, _g in self.g.files})
+
+    def test_a_hold_whose_file_has_no_name_left_leaves_the_set(self):
         for name in ("witness.key", "node.key"):
             (self.state / name).unlink()
         self.sync()
-        self.g.hold_file(1, 990950, 0, owner=gatesign.HOLD_OWNER)
+        tmp = self.state / f".node.key.{'12' * 8}.tmp"
+        fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        key = self.k.signer._ident(fd)
+        before = self._open_fds()
+        self.k.signer.guard_new(fd, path=self.state / "node.key")
+        os.close(fd)
         self.sync()
-        self.assertIn((1, 990950, 0), self.g.files)
-        later = time.monotonic() + bpflsm.HOLD_MAX_S + 1
-        with mock.patch.object(bpflsm.time, "monotonic", lambda: later):
-            self.sync()
-        self.assertNotIn((1, 990950, 0), self.g.files)
+        self.assertIn(key, self.g.files)
+        self.assertEqual(self._open_fds(), before)           # la retención tiene el suyo (el de quien escribía, cerrado)
+        tmp.unlink()                                         # sin nombre: nadie lo abre ya por una ruta
+        self.sync()
+        self.assertNotIn(key, self.g.files)
+        self.assertEqual((self.g.held, self._open_fds()), ({}, before - 1))
+
+    def test_a_hold_seen_at_another_path_is_kept(self):
+        (self.state / "witness.key").unlink()
+        self.sync()
+        tmp = self.state / f".witness.key.{'34' * 8}.new"
+        fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        self.addCleanup(os.close, fd)
+        key = self.k.signer._ident(fd)
+        self.k.signer.guard_new(fd, path=self.state / "witness.key")
+        self.g.set_files({self.totp, key} | self.k._extra_guard())   # pedido, pero su ruta aún no es él
+        self.assertIn(key, self.g.held)
+        os.link(tmp, self.state / "witness.key")
+        self.sync()
+        self.assertEqual(self.g.held, {})
+
+    def test_a_write_that_fails_midway_removes_the_temporary_before_it_leaves_the_set(self):
+        order, real_unlink, real_released = [], os.unlink, self.k.signer.released
+
+        def unlink(p, *a, **kw):
+            if ".new" in str(p):
+                order.append("unlink")
+            return real_unlink(p, *a, **kw)
+
+        def released(fd):
+            order.append("released")
+            return real_released(fd)
+        before = self._open_fds()
+        held_before = dict(self.g.held)
+        ep = logchain._read_key_file()[0]
+        logchain._KEY_HOOKS["released"] = released
+        try:
+            with mock.patch.object(logchain.os, "pwrite", mock.Mock(side_effect=OSError(5, "EIO"))), \
+                    mock.patch.object(logchain.os, "unlink", unlink), self.assertRaises(OSError):
+                logchain.gate_op("lc_rekey", {"ep": ep})
+        finally:
+            logchain._KEY_HOOKS["released"] = real_released
+        self.assertEqual(order[:2], ["unlink", "released"])
+        self.assertEqual([n for n in os.listdir(self.state) if statefile.KEY_TEMP.match(n)], [])
+        self.sync()
+        self.assertEqual((self.g.held, self._open_fds()), (held_before, before))
+        order.clear()                                        # lo mismo en una llave que se repone (gatesign)
+        (self.state / "node.key").unlink()
+        self.sync()
+
+        def unlink_tmp(p, *a, **kw):
+            if str(p).endswith(".tmp"):
+                order.append("unlink")
+            return real_unlink(p, *a, **kw)
+
+        def unguard(fd):
+            order.append("released")
+            return real_released(fd)
+        with mock.patch.object(gatesign.os, "write", mock.Mock(side_effect=OSError(5, "EIO"))), \
+                mock.patch.object(gatesign.os, "unlink", unlink_tmp), self.assertRaises(OSError):
+            gatesign._create_hex(self.state / "node.key", self.k.signer.guard_new, unguard=unguard)
+        self.assertEqual(order, ["unlink", "released"])
+        self.assertEqual((self.g.held, self._open_fds()), (held_before, before))
+
+    def test_closing_the_set_closes_what_its_holds_keep(self):
+        (self.state / "witness.key").unlink()
+        self.sync()
+        tmp = self.state / f".witness.key.{'78' * 8}.new"
+        fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        before = self._open_fds()
+        self.k.signer.guard_new(fd, path=self.state / "witness.key")
+        os.close(fd)
+        self.g.fds = {}                                      # (el conjunto de la prueba no tiene mapas que cerrar)
+        self.g.close()
+        self.assertEqual((self.g.held, self._open_fds()), ({}, before - 1))
+
+    def test_the_names_of_the_temporaries_are_the_ones_the_state_registry_knows(self):
+        names, real_rename, real_link = [], os.rename, os.link
+
+        def rename(a, b, **kw):
+            names.extend(os.path.basename(str(x)) for x in (a, b))
+            return real_rename(a, b, **kw)
+
+        def link(a, b, **kw):
+            names.append(os.path.basename(str(a)))
+            return real_link(a, b, **kw)
+        ep = logchain._read_key_file()[0]
+        with mock.patch.object(logchain.os, "rename", rename):
+            self.assertTrue(logchain.gate_op("lc_rekey", {"ep": ep})["ok"])    # logchain._key_file_new
+        (self.state / "node.key").unlink()
+        self.sync()
+        with mock.patch.object(gatesign.os, "link", link):
+            self.k.signer.tick()                                                # gatesign._create_hex
+        left = self.state / f".witness.key.{'56' * 8}.tmp"
+        left.write_bytes(b"x")
+        old = time.time() - gatesign.ORPHAN_AGE_S - 5
+        os.utime(left, (old, old))
+        with mock.patch.object(gatesign.os, "rename", rename):
+            self.k.signer.tick()                                                # el reclamado de _drop_orphans
+        temps = [n for n in names if n not in gatesign.KEY_FILES]
+        self.assertEqual(len(temps), 4, names)
+        for n in temps:
+            self.assertTrue(statefile.KEY_TEMP.match(n), n)                     # lo que el gate quita al arrancar
+            self.assertTrue(statefile._guarded_name(n), n)                      # lo que los recorridos no abren
+            self.assertTrue(statefile.covers(n), n)                             # el registro del estado
+
+    def test_no_descriptor_is_lost_over_a_thousand_turns(self):
+        before = self._open_fds()
+        with mock.patch.object(logchain.os, "fsync", lambda fd: None), \
+                mock.patch.object(gatesign.os, "fsync", lambda fd: None):
+            for i in range(1000):
+                name = ("node.key", "logchain.key")[i % 2]
+                (self.state / name).unlink()
+                self.sync()                                  # su entrada de antes sale del conjunto
+                self.k.signer.tick()                         # se repone desde memoria, retenida y escrita aparte
+                self.sync()                                  # vista en su ruta: suelta
+        self.assertEqual(self.g.held, {})
+        self.assertEqual(self._open_fds(), before)
+        self.assertEqual([n for n in os.listdir(self.state) if statefile.KEY_TEMP.match(n)], [])
 
     def test_the_replaced_key_is_kept_in_memory_even_if_the_old_file_cannot_be_wiped(self):
         from arx.modules import vitals

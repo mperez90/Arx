@@ -413,7 +413,7 @@ def _key_file_new(path: Path, data: bytes) -> tuple[int, int]:
                 os.close(old)
                 old = None
         if _KEY_HOOKS["new"] is not None:
-            _KEY_HOOKS["new"](fd, old)
+            _KEY_HOOKS["new"](fd, old, path=path)
             guarded = True
         _nocow(fd)
         os.pwrite(fd, data, 0)
@@ -422,18 +422,18 @@ def _key_file_new(path: Path, data: bytes) -> tuple[int, int]:
         ident = (st.st_dev, st.st_ino)       # M1b: este, el que escribió el gate (no lo que haya después en la ruta)
         os.rename(tmp, path)
     except BaseException:
-        if guarded and _KEY_HOOKS["released"] is not None:
-            try:          # no llegó a su sitio: fuera del conjunto, y el de antes (que sigue ahí) dentro otra vez
-                _KEY_HOOKS["released"](fd)
-                if old is not None:
-                    _KEY_HOOKS["new"](old)
-            except Exception:  # noqa: BLE001 - el repaso del gate lo vuelve a poner (sigue en su ruta)
-                pass
-        os.close(fd)
-        try:
+        try:              # no llegó a su sitio: primero sin nombre (nadie lo abre ya por una ruta)
             os.unlink(tmp)
         except OSError:
             pass
+        if guarded and _KEY_HOOKS["released"] is not None:
+            try:          # después fuera del conjunto, y el de antes (que sigue ahí) dentro otra vez
+                _KEY_HOOKS["released"](fd)
+                if old is not None:
+                    _KEY_HOOKS["new"](old, path=path)
+            except Exception:  # noqa: BLE001 - el repaso del gate lo vuelve a poner (sigue en su ruta)
+                pass
+        os.close(fd)
         if old is not None:
             os.close(old)
         raise

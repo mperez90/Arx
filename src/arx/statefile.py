@@ -325,6 +325,9 @@ OUTSIDE = (
     (".{}.rot.{}", "el tramo nuevo del registro encadenado al rotar (logchain): existe hasta el rename"),
     (".{}.cmp.{}", "el tramo compactado del registro encadenado (logchain): existe hasta el rename"),
     (".{}.old", "el fichero sustituido, apartado hasta que el núcleo suelta su inodo (selfprotect): luego se borra"),
+    (".{}.new", "una llave del gate escrita aparte, ya en el conjunto fijado (logchain, gatesign): existe hasta el rename"),
+    (".arx-orphan.{}", "el temporal de una llave que dejó un gate anterior, reclamado para ponerlo a ceros (gatesign): "
+                       "existe hasta que se borra"),
     ("{}.corrupt-{}", "la copia apartada de un fichero dañado (config.read_json): para mirarla, no se lee como estado"),
 )
 
@@ -344,12 +347,18 @@ _GUARDED = tuple(e for e in _ENTRIES if e.kernel_guarded)
 # (gate-totp.json.locked-arx-sec-<ns>: bpflsm.PIN_PREFIX) y sus escrituras a medio hacer, las del gate y tpmseal
 # (.<nombre>.<pid>.tmp y .old) y las de config.write_json (.<nombre>.<pid>.<8 hex>.tmp)
 # 0.1.2 (gatesign): y las llaves de Arx que tiene el gate (witness.key, node.key, node.x25519, logchain.key,
-# logchain.sign) con sus escrituras a medio hacer (.<nombre>.<pid>.tmp)
+# logchain.sign) con sus escrituras a medio hacer: las de ahora (.<nombre>.<16 hex>.tmp de gatesign._create_hex y
+# .<nombre>.<16 hex>.new de logchain._key_file_new), las de antes (.<nombre>.<pid>.tmp) y el temporal de un gate
+# anterior ya reclamado para ponerlo a ceros (.arx-orphan.<16 hex>). KEY_TEMP es también lo que el gate quita al
+# arrancar (gatesign._drop_orphans): un solo patrón para los dos
+KEY_TEMP_RE = (r"\.(?:witness\.key|node\.key|node\.x25519|logchain\.(?:key|sign))\.(?:[0-9a-f]{16}|[0-9]+)"
+               r"\.(?:tmp|new)|\.arx-orphan\.[0-9a-f]{16}")
+KEY_TEMP = re.compile(r"^(?:" + KEY_TEMP_RE + r")$")
 _GUARDED_NAME = re.compile(r"^(?:gate-totp\.json(?:\.locked-arx-sec-\d+)?|tpm-auth\.key|witness\.key|node\.key|"
                            r"node\.x25519|logchain\.(?:key|sign)|"
                            r"\.(?:gate-totp\.json|tpm-auth\.key|witness\.key|node\.key|node\.x25519)\.\d+"
                            r"(?:\.[0-9a-f]{8})?"
-                           r"\.(?:tmp|old))$")
+                           r"\.(?:tmp|old)|" + KEY_TEMP_RE + r")$")
 
 
 def _guarded_name(filename: str) -> bool:

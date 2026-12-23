@@ -278,33 +278,36 @@ HOLD_OWNER = "gatesign"   # sus retenciones en el conjunto (bpflsm.SecretGuard.h
 ORPHAN_AGE_S = 300.0   # un temporal más reciente puede ser de un gate que aún vive (un relevo): no se toca
 
 
-def _drop_orphans(now: float | None = None) -> int:
+def _drop_orphans(now: float | None = None, young: bool = False, held=None) -> int:
     """The temporary key files a gate before this one left behind (it ended between creating one and putting it in its
     place): claimed first (renamed to a name of this gate), checked again (the same file, one name, a regular file) and
     only then overwritten with zeros and removed. Only names that are Arx's own temporaries for its keys
-    (.<key>.<random>.tmp or .new), older than ORPHAN_AGE_S, in the state directory; the caller does not run it while
-    another gate is registered (Signer.tick). How many."""
-    import re
+    (statefile.KEY_TEMP, the same pattern the walkers of the state leave alone) in the state directory, never one this
+    gate holds (`held(dev, ino)`: it is writing it now), and older than ORPHAN_AGE_S unless `young` (the first sweep
+    after this gate starts, with its set: nothing of another gate is being written then); the caller does not run it
+    while another gate is registered (Signer.tick). How many."""
     import stat as _stat
+    from arx import statefile
     now = time.time() if now is None else now
     d = config.state_dir()
-    pat = re.compile(r"^(?:\.(" + "|".join(re.escape(n) for n in KEY_FILES) + r")\.(?:[0-9a-f]{16}|[0-9]+)\.(?:tmp|new)"
-                     r"|\.arx-orphan\.[0-9a-f]{16})$")      # N2: uno ya reclamado que no se pudo quitar, otra vez
     n = 0
     try:
         names = os.listdir(d)
     except OSError:
         return 0
     for name in names:
-        if not pat.match(name):
+        if not statefile.KEY_TEMP.match(name):
             continue
         try:
             st = os.stat(d / name, follow_symlinks=False)
         except OSError:
             continue
         claimed = name.startswith(".arx-orphan.")       # N2: ya reclamado (y comprobado) antes: sin esperar más
-        if not _stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or (not claimed and now - st.st_mtime < ORPHAN_AGE_S):
+        if not _stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or \
+                (not claimed and not young and now - st.st_mtime < ORPHAN_AGE_S):
             continue
+        if held is not None and held(st.st_dev, st.st_ino):
+            continue                                     # lo está escribiendo este gate
         claim = d / f".arx-orphan.{secrets.token_hex(8)}"
         try:
             os.rename(d / name, claim)           # nadie más lo pone ya en su ruta con ese nombre
@@ -350,27 +353,21 @@ def _create_hex(path, guard=None, raw: bytes | None = None, unguard=None) -> byt
     guarded = False
     try:
         if guard is not None:
-            guard(fd)
+            guard(fd, path=path)
             guarded = True
         os.write(fd, (raw.hex() + "\n").encode("ascii"))
         os.fsync(fd)
-        try:
-            os.link(tmp, path)
-        except FileExistsError:
-            if guarded and unguard is not None:
-                unguard(fd)            # no llegó a su sitio: fuera del conjunto
-            raise
-    except FileExistsError:
-        os.close(fd)
-        os.unlink(tmp)
-        return _read_hex(path)
-    except BaseException:
+        os.link(tmp, path)
+    except BaseException as e:
+        # no llegó a su sitio: primero sin nombre (nadie lo abre ya por una ruta), después fuera del conjunto
+        with contextlib.suppress(OSError):
+            os.unlink(tmp)
         if guarded and unguard is not None:
             with contextlib.suppress(Exception):
                 unguard(fd)
         os.close(fd)
-        with contextlib.suppress(OSError):
-            os.unlink(tmp)
+        if isinstance(e, FileExistsError):
+            return _read_hex(path)      # otra apareció entretanto: esa
         raise
     os.close(fd)
     os.unlink(tmp)
@@ -417,6 +414,7 @@ class Signer:
         self._pubs: dict[str, tuple[bytes, str]] = {}     # la pública de cada llave (calcularla cuesta milisegundos)
         self.pause: dict | None = None                     # la pausa que firmó en un latido de la CLI (G2)
         self.log_copy: dict[str, bytes] = {}               # lo último escrito de logchain.key y logchain.sign (G3)
+        self._swept = False                                # el primer repaso de los temporales, con su conjunto
         self._failed: set[str] = set()                     # las que no se pudieron reponer (dicho una vez)
         self.full: dict | None = None                      # el conjunto sin sitio para una llave (hasta reiniciar)
         self.log_ident: dict[str, tuple[int, int]] = {}    # el fichero (dispositivo, inodo) que escribió (M1b)
@@ -455,9 +453,10 @@ class Signer:
     # reescribe poniendo el nuevo antes de soltar el de antes (Keeper._write_totp), y eso no puede quedarse sin sitio
     TOTP_ROOM = 1
 
-    def guard_new(self, fd: int, old: int | None = None) -> None:
+    def guard_new(self, fd: int, old: int | None = None, path=None) -> None:
         """The pinned set keeps this (still empty) file before anything is written into it, and no update of the set
-        drops it while it is written apart (hold_file); `old`, the file it replaces (released after it). The keys leave
+        drops it while it is written apart (hold_file), until it is seen at `path` (where it goes) or has no name left;
+        `old`, the file it replaces (released after it). The keys leave
         TOTP_ROOM free: with no room for both, the one being replaced leaves first; with no room at all, nothing is
         written (OSError, said in the gate's status until the next reboot): the set never drops another file to make
         room. Without a set there is nothing to wait for."""
@@ -476,7 +475,7 @@ class Signer:
             self.full = {"at": time.time(), "cap": cap}
             raise OSError(errno.ENOSPC, "the pinned set has no room for another key file")
         if isinstance(sec, bpflsm.SecretGuard):
-            sec.hold_file(*new, owner=HOLD_OWNER)
+            sec.hold_file(*new, owner=HOLD_OWNER, fd=fd, path=path)
         else:
             sec.add_file(*new)
         self.full = None
@@ -569,7 +568,14 @@ class Signer:
         for _ in range(len(self._retiring)):   # los de ahora (otro hilo puede añadir uno: va a la vuelta siguiente)
             logchain._retire(*self._retiring.pop(0))
         if not self._other_gate():   # O1: en cada vuelta (uno reciente se mira otra vez cuando ya no lo es)
-            self.orphans_gone = (self.orphans_gone or 0) + _drop_orphans()
+            sec = self._sec()
+            # el primer repaso con su conjunto, también los recientes: lo que dejó a medias un gate que ya no está
+            # (los del que aún viviera los ve _other_gate) no se queda fuera del conjunto hasta ORPHAN_AGE_S
+            young = sec is not None and not self._swept
+            held = getattr(sec, "holds", None)
+            self.orphans_gone = (self.orphans_gone or 0) + _drop_orphans(young=young,
+                                                                         held=held if callable(held) else None)
+            self._swept = self._swept or sec is not None
         for name in (WITNESS, NODE, X25519):
             key = self.cache.get(name)
             if key is None:
