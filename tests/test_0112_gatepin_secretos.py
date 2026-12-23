@@ -373,8 +373,9 @@ class APlainFileWhereTheGateEncrypts(_Plant):
             if head != tpmseal.HEADER + b" tpm2":
                 raise ValueError("no abre")
             return bytes(reversed(body))
+        # lo que un arranque anterior del proceso dejó preparado (la llave de datos) no vale aquí: la abre el gate
         for p in (mock.patch.object(tpmseal, "available", lambda: True), mock.patch.object(tpmseal, "seal", seal),
-                  mock.patch.object(tpmseal, "unseal", unseal)):
+                  mock.patch.object(tpmseal, "unseal", unseal), mock.patch.dict(selfprotect._PREPARED, {}, clear=True)):
             p.start()
             self.addCleanup(p.stop)
         super().setUp()
