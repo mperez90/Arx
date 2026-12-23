@@ -24,6 +24,7 @@ servicio) este backend no se activa: no puede casar rutas en el núcleo.
 from __future__ import annotations
 
 import ctypes
+import errno
 import os
 import platform
 import struct
@@ -1055,7 +1056,10 @@ NSEC_PER_TICK = 10_000_000  # /proc da el comienzo en ticks de USER_HZ = 100
 HELPER_CURRENT_TASK, HELPER_PROBE_READ_KERNEL = 35, 113
 BPF_FS_MAGIC = 0xCAFE4A11
 FMODE_WRITE_BIT = 0x2
-MAX_WHO, MAX_SEC_FILES, MAX_PINS, MAX_IDS = 8, MAX_SECRETS, 32, 32
+# 0.1.2 (gatesign): «files» guarda el fichero de los secretos (dos mientras se reescribe), tpm-auth.key y las cinco llaves
+# que firman (una más mientras una sustituye a otra): con 8 no quedaba margen. Un conjunto de antes (de este arranque,
+# adoptado en un relevo) conserva el tamaño con que se creó: el tope de cada conjunto es el de su mapa (files_cap)
+MAX_WHO, MAX_SEC_FILES, MAX_PINS, MAX_IDS = 8, 16, 32, 32
 
 
 def sec_offsets(btf: BTF) -> dict | None:
@@ -2515,6 +2519,10 @@ class SecretGuard:
     def __init__(self, path: str | None, fds: dict, ids: dict, created: bool):
         self.path, self.fds, self.ids, self.created = path, fds, ids, created
         self.files: set[tuple[int, int]] = set()
+        try:   # cuántos ficheros caben en el «files» de este conjunto (uno de antes puede ser más pequeño)
+            self.files_cap = int(map_info(fds["files"])["max"]) if "files" in fds else MAX_SEC_FILES
+        except Exception:  # noqa: BLE001 - sin poder leerlo (un mapa de prueba), el de esta versión
+            self.files_cap = MAX_SEC_FILES
         self.who: set[tuple[int, int, int]] = set()
         self.seen: dict[int, int] = {}
         self.unheld: dict[str, str] = {}     # enlaces fijados que no son el programa de ahora (hold_links)
@@ -2612,7 +2620,7 @@ class SecretGuard:
         g = cls(path, fds, {k: int(v) for k, v in ids.items()}, False)
         g.who = {struct.unpack("<IIQ", k) for k in map_items(fds["who"], 16, 4, MAX_WHO)}
         g.files = {(struct.unpack("<QII", k)[1], struct.unpack("<QII", k)[0], struct.unpack("<QII", k)[2])
-                   for k in map_items(fds["files"], 16, 4, MAX_SEC_FILES)}
+                   for k in map_items(fds["files"], 16, 4, max(g.files_cap, MAX_SEC_FILES))}
         try:
             val = _elem(BPF_MAP_LOOKUP_ELEM, fds["occupied"], struct.pack("<I", 0), b"\0" * 4)
         except OSError:
@@ -2810,10 +2818,12 @@ class SecretGuard:
         self.who = want
 
     def set_files(self, files) -> None:
-        """Exactamente esos ficheros: {(dispositivo del núcleo, inodo[, generación])} (sin generación, 0)."""
+        """Exactamente esos ficheros: {(dispositivo del núcleo, inodo[, generación])} (sin generación, 0). Si no caben
+        en el conjunto, no cambia nada y lanza (OSError ENOSPC): nunca se suelta uno para hacer sitio a otro."""
         gen = getattr(self, "schema", SET_SCHEMA) >= GEN_SCHEMA   # G1: los programas viejos solo buscan sin generación
-        want = {(int(f[0]), int(f[1]), int(f[2]) if gen and len(f) > 2 else 0) for f in list(files)[:MAX_SEC_FILES]
-                if f[1]}
+        want = {(int(f[0]), int(f[1]), int(f[2]) if gen and len(f) > 2 else 0) for f in list(files) if f[1]}
+        if len(want) > getattr(self, "files_cap", MAX_SEC_FILES):
+            raise OSError(errno.ENOSPC, f"the pinned set keeps at most {self.files_cap} files")
         for d, i, g in want - self.files:          # G2: primero lo nuevo, después se quita lo viejo
             map_update(self.fds["files"], file_key(d, i, g), struct.pack("<I", 1))
         for d, i, g in self.files - want:

@@ -1043,6 +1043,11 @@ class AKeyThatReplacesAnotherGoesToANewFile(_Signed):
         self.k.signer.guard_new(r, kfd)
         self.assertNotIn(self._ident(self.key), sec.files)
         self.assertEqual(len(sec.files), bpflsm.MAX_SEC_FILES)
+        small = self._set([(1, 2000 + n, 0) for n in range(4)])             # un conjunto de antes, más pequeño
+        small.files_cap = 4
+        with self.assertRaises(OSError):
+            self.k.signer.guard_new(r)
+        self.assertEqual(len(small.files), 4)
 
     def test_a_key_that_cannot_be_put_back_is_said_once_and_tried_again(self):
         self.k.signer.seed(gatesign.WITNESS)
@@ -1063,6 +1068,36 @@ class AKeyThatReplacesAnotherGoesToANewFile(_Signed):
         (self.state / f".node.key.{os.getpid()}.tmp").write_bytes(b"x")
         self.k.signer.cache.clear()
         self.assertEqual(len(self.k.signer.seed(gatesign.NODE)), 32)
+
+
+class TheSetHasRoomForTheKeys(unittest.TestCase):
+    """The pinned set's «files»: the secrets file (two while it is rewritten), tpm-auth.key and the signing keys (one
+    more while one replaces another) fit; what does not fit changes nothing and is said (never one dropped)."""
+
+    def guard(self, cap):
+        g = bpflsm.SecretGuard.__new__(bpflsm.SecretGuard)
+        g.fds, g.files, g.files_cap, g.schema = {"files": -1}, set(), cap, bpflsm.SET_SCHEMA
+        return g
+
+    def test_what_arx_keeps_there_fits_with_room_to_replace_a_key(self):
+        self.assertGreaterEqual(bpflsm.MAX_SEC_FILES, 2 + 1 + len(gatesign.KEY_FILES) + 1)
+        self.assertEqual(bpflsm.SEC_MAP_SPECS["files"][2], bpflsm.MAX_SEC_FILES)
+
+    def test_more_than_fits_changes_nothing(self):
+        g = self.guard(3)
+        with mock.patch.object(bpflsm, "map_update"), mock.patch.object(bpflsm, "map_delete"):
+            g.set_files({(1, 1, 0), (1, 2, 0)})
+            with self.assertRaises(OSError):
+                g.set_files({(1, n, 0) for n in range(1, 5)})
+            with self.assertRaises(OSError):
+                g.add_file(1, 3, 0) or g.add_file(1, 4, 0)
+        self.assertEqual(g.files, {(1, 1, 0), (1, 2, 0), (1, 3, 0)})
+
+    def test_a_set_keeps_the_size_it_was_made_with(self):
+        with mock.patch.object(bpflsm, "map_info", lambda fd: {"max": 8}):
+            self.assertEqual(bpflsm.SecretGuard(None, {"files": 5}, {}, False).files_cap, 8)
+        with mock.patch.object(bpflsm, "map_info", lambda fd: {"max": 16}):
+            self.assertEqual(bpflsm.SecretGuard(None, {"files": 5}, {}, False).files_cap, 16)
 
 
 class WhatTheGuardianWroteUnsealed(_Signed):

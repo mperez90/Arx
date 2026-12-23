@@ -385,10 +385,12 @@ class Signer:
             return
         from arx.modules import bpflsm
         new = self._ident(fd)
-        if old is not None and len(sec.files) >= bpflsm.MAX_SEC_FILES:
+        cap = getattr(sec, "files_cap", None)
+        cap = cap if isinstance(cap, int) else bpflsm.MAX_SEC_FILES   # el tope de ESE conjunto (uno de antes, menor)
+        if old is not None and len(sec.files) >= cap:
             d, i, _g = self._ident(old)
             sec.set_files({f for f in sec.files if (f[0], f[1]) != (d, i)})
-        if len(sec.files) >= bpflsm.MAX_SEC_FILES:
+        if len(sec.files) >= cap:
             raise OSError(errno.ENOSPC, "the pinned set has no room for another key file")
         sec.add_file(*new)
 
