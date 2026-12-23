@@ -13,6 +13,7 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import baseline, guard, imds, netcover, netnew  # noqa: E402
+from unittest import mock  # noqa: E402
 
 ME = os.getuid()
 CRED = b"GET /latest/meta-data/iam/security-credentials/role HTTP/1.1\r\nHost: 169.254.169.254\r\n\r\n"
@@ -27,6 +28,9 @@ def packet(payload: bytes) -> bytes:
 
 class Wiring(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         self.tmp = tempfile.mkdtemp()
         os.environ["ARX_STATE_DIR"] = self.tmp
         os.environ["ARX_CONFIG_DIR"] = self.tmp

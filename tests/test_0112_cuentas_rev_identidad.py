@@ -41,6 +41,7 @@ class FakeProcs:
         self.started = {}         # unidad → InactiveExitTimestampMonotonic en segundos
         self.active = {}          # unidad → ActiveEnterTimestampMonotonic en segundos
         self.types = {"arx.service": "simple", "arx-gate.service": "notify"}
+        self.anchor = {}          # unidad → ancla de antes del fork (sin ella, la regla de LAUNCH_TOL_S)
         self.members = {}
         self.cgroup = {}
         self.age, self.threads, self.comm = {}, {}, {}   # por defecto: viejo, un hilo, sin nombre
@@ -63,6 +64,7 @@ class FakeProcs:
                 mock.patch.object(selfprotect, "_systemd_main", lambda unit: self.main.get(unit)),
                 mock.patch.object(selfprotect, "_unit_times",
                                   lambda unit: (self.started.get(unit), self.active.get(unit), self.types.get(unit, ""))),
+                mock.patch.object(selfprotect, "_launch_anchor", lambda unit: self.anchor.get(unit)),
                 mock.patch.object(selfprotect, "_children", children),
                 mock.patch.object(selfprotect, "_all_pids", lambda: list(self.procs)),
                 mock.patch.object(selfprotect, "_clk_tck", lambda: TCK),
