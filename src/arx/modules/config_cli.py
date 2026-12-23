@@ -199,6 +199,10 @@ def _schema() -> dict[str, dict]:
         "actions.max_mb": {"type": "int", "min": 16, "max": 65536, "default": _d("actionlog", "MAX_MB", 256),
                            "doc": tr("size cap of the account action log (MiB): past it, the low-value lines go "
                                      "first, then what reached its retention")},
+        # 0.1.3 (F4): reverting what an account did
+        "revert.double_approval": {"type": "bool", "default": False, "harden": [True],
+                                   "doc": tr("removing a package or creating an account again, when reverting what an "
+                                             "account did, needs a second Arx account to approve it")},
         "vault.quota_mb": {"type": "int", "min": 64, "max": 1 << 20, "default": _d("response", "VAULT_QUOTA_MB", 2048),
                            "doc": tr("space Arx's vault may use for evidence, in MB (the backups of watched files "
                                      "do not count)")},
