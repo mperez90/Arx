@@ -2324,7 +2324,7 @@ def wake_watch_start(wake) -> bool:
 
 
 RESTART_EXIT = 75  # salir para volver a empezar sin las marcas de zonas (systemd reinicia: Restart=on-failure)
-GATE_TAKEN_EXIT = 76   # otro gate vivo tiene el socket y contesta: este se va sin quitárselo (RestartPreventExitStatus)
+GATE_TAKEN_EXIT = 76   # otro gate de Arx vivo tiene el socket: este se va sin quitárselo (RestartPrevent/SuccessExitStatus)
 # lo que la unidad del gate declara de sus topes y de su puntuación para el OOM: lo que el gate repone en cada vuelta
 GATE_MEMORY_MAX_TEXT, GATE_MEMORY_MAX = "512M", 512 << 20
 GATE_TASKS_MAX = 64
@@ -2373,19 +2373,110 @@ def keep_own_limits(limits: dict | None = None, oom: int = GATE_OOM_SCORE, cgrou
     return out
 
 
-def _keep_limits(keeper) -> list[str]:
-    """Con la autoprotección puesta y sin ventana abierta: los topes y el OOM que declara su unidad (keep_own_limits), y
-    lo repuesto, a sus avisos."""
+class HeldSliceLimits:
+    """Los topes de los cgroups de encima (memory.high, memory.max, pids.max), con sus ficheros abiertos de antemano:
+    mirarlos y reponerlos no abre nada ni apenas pide memoria (con un memory.high rebajado encima, cada página nueva
+    le cuesta al gate un frenazo del núcleo)."""
+
+    NAMES = ("memory.high", "memory.max", "pids.max")
+    REFRESH_S = 60.0
+
+    def __init__(self, root: str | None = None):
+        from arx.modules import selfprotect
+        self.fds: dict = {}
+        # lo que pide abrir ficheros o recorrer /proc (lo que necesita Arx, si kubelet escribe los topes, si este
+        # proceso está en su unidad) se calcula aparte, después de reponer: nunca antes de escribir
+        self.floor: dict = {}
+        self.skip: set = set()
+        self.in_unit: bool | None = None
+        self.at = float("-inf")
+        for d in selfprotect._slices_above(root or selfprotect.CGROUP):
+            for name in self.NAMES:
+                try:
+                    self.fds[(os.path.basename(d), name)] = os.open(os.path.join(d, name), os.O_RDWR | os.O_CLOEXEC)
+                except OSError:
+                    continue
+
+    def keep(self, floor: dict, skip=()) -> list[str]:
+        out = []
+        for (slice_, name), fd in self.fds.items():
+            want = floor.get(name)
+            if not want or name in skip:
+                continue
+            try:
+                cur = os.pread(fd, 32, 0).strip()
+            except OSError:
+                continue
+            if cur == b"max" or not cur.isdigit() or int(cur) >= want:
+                continue
+            try:
+                os.pwrite(fd, str(want).encode(), 0)
+            except OSError:
+                continue
+            out.append(f"{slice_}/{name}={cur.decode()}")
+        return out
+
+    def refresh(self, accepted: dict, now: float | None = None) -> None:
+        """Lo caro, como mucho cada REFRESH_S (o cuando cambian los topes aceptados)."""
+        from arx.modules import selfprotect
+        now = time.monotonic() if now is None else now
+        key = json.dumps(accepted, sort_keys=True, default=str)
+        if self.in_unit is None:
+            self.in_unit = selfprotect._proc_cgroup(os.getpid()) == selfprotect._unit_cgroup("arx-gate.service")
+        if key == getattr(self, "_key", None) and 0 <= now - self.at < self.REFRESH_S:
+            return
+        self._key, self.at = key, now
+        self.floor = selfprotect.arx_floor(accepted)
+        self.skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer() else set()
+
+    def close(self) -> None:
+        for fd in self.fds.values():
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        self.fds = {}
+
+
+def _keep_limits(keeper, held: HeldSliceLimits | None = None) -> list[str]:
+    """Con la autoprotección puesta y sin ventana abierta: los topes del slice de encima (lo primero: con los ficheros
+    ya abiertos, `held`) y los topes y el OOM que declara su unidad (keep_own_limits), y lo repuesto, a sus avisos."""
     from arx.modules import selfprotect
     if not selfprotect.settings(getattr(keeper, "cfg", None))["enabled"] or \
-            getattr(keeper, "unlocked_until", 0.0) > time.time() or \
-            selfprotect._proc_cgroup(os.getpid()) != selfprotect._unit_cgroup("arx-gate.service"):
+            getattr(keeper, "unlocked_until", 0.0) > time.time():
         return []
-    restored = keep_own_limits()
-    if restored:
+    accepted = (getattr(keeper, "auth", None) or {}).get("unit_limits") or {}
+    if held is not None:
+        # lo primero, sin abrir nada: con lo calculado en la vuelta anterior
+        above = held.keep(held.floor, held.skip) if held.in_unit else []
+        held.refresh(accepted)
+        if not held.in_unit:
+            return []
+    else:
+        if selfprotect._proc_cgroup(os.getpid()) != selfprotect._unit_cgroup("arx-gate.service"):
+            return []
+        above = selfprotect.keep_slices(_floor(accepted), control_roots=())[1]
+    restored = keep_own_limits(selfprotect.declared_limits(GATE_LIMITS, accepted.get("arx-gate.service")))
+    if restored or above:
         with keeper.lock:
-            keeper.events.append({"at": time.time(), "action": "self_limits_restored", "what": restored[:8]})
-    return restored
+            if restored:
+                keeper.events.append({"at": time.time(), "action": "self_limits_restored", "what": restored[:8]})
+            if above:
+                keeper.events.append({"at": time.time(), "action": "self_slice_limits_restored", "what": above[:8]})
+    return restored + above
+
+
+_floors: dict = {"at": float("-inf"), "key": None, "floor": {}}
+FLOOR_EVERY_S = 60.0
+
+
+def _floor(accepted: dict) -> dict:
+    """Lo que necesitan las unidades de Arx en los cgroups de encima (selfprotect.arx_floor), calculado como mucho cada
+    FLOOR_EVERY_S o cuando cambian los topes aceptados."""
+    from arx.modules import selfprotect
+    key = json.dumps(accepted, sort_keys=True, default=str)
+    now = time.monotonic()
+    if _floors["key"] != key or not 0 <= now - _floors["at"] < FLOOR_EVERY_S:
+        _floors.update(at=now, key=key, floor=selfprotect.arx_floor(accepted))
+    return _floors["floor"]
 
 
 LIMITS_EVERY_S = 0.5   # cada cuánto mira el gate sus topes y su OOM (un hilo propio: su bucle puede ir frenado)
@@ -2395,11 +2486,17 @@ def _limits_watch(keeper, stop: threading.Event) -> threading.Thread | None:
     """El hilo que mantiene los topes y el OOM de su unidad (arx-gate-limits), aparte del bucle: con un memory.high
     rebajado el núcleo frena cada paso del bucle, y este hilo, que apenas pide memoria, los repone enseguida."""
     def loop():
-        while not stop.wait(LIMITS_EVERY_S):
-            try:
-                _keep_limits(keeper)
-            except Exception as _err:  # noqa: BLE001 - mirar los topes nunca tumba al gate
-                vitals.swallowed("gate._limits_watch.loop", _err)
+        held = HeldSliceLimits()
+        with contextlib.suppress(Exception):
+            held.refresh((getattr(keeper, "auth", None) or {}).get("unit_limits") or {})
+        try:
+            while not stop.wait(LIMITS_EVERY_S):
+                try:
+                    _keep_limits(keeper, held)
+                except Exception as _err:  # noqa: BLE001 - mirar los topes nunca tumba al gate
+                    vitals.swallowed("gate._limits_watch.loop", _err)
+        finally:
+            held.close()
     t = threading.Thread(target=loop, name="arx-gate-limits", daemon=True)
     try:
         t.start()
@@ -2409,19 +2506,27 @@ def _limits_watch(keeper, stop: threading.Event) -> threading.Thread | None:
 
 
 def throttle_mark(cgroup_root: str = "/sys/fs/cgroup", proc: str = "/proc/self") -> int | None:
-    """Cuántas veces ha frenado el núcleo al cgroup de este proceso por sus topes de memoria (memory.events: high y
-    max); None si no se sabe."""
+    """Cuántas veces ha frenado el núcleo a este proceso por topes de memoria: memory.events (high y max) de su cgroup
+    y de cada uno de encima (el frenado lo paga el proceso, pero lo cuenta el cgroup que tiene el tope: un
+    set-property sobre system.slice frena al gate desde arriba). None si no se sabe."""
     try:
         with open(f"{proc}/cgroup", encoding="ascii", errors="replace", newline="\n") as f:
             rel = next((line.split("::", 1)[1].strip() for line in f if line.startswith("0::")), None)
-        if not rel:
-            return None
-        with open(os.path.join(cgroup_root, rel.lstrip("/"), "memory.events"), encoding="ascii", errors="replace",
-                  newline="\n") as f:
-            ev = dict(line.split(None, 1) for line in f if " " in line)
-        return int(ev.get("high", 0)) + int(ev.get("max", 0))
-    except (OSError, ValueError):
+    except OSError:
         return None
+    if not rel:
+        return None
+    total, seen, parts = 0, False, [p for p in rel.strip("/").split("/") if p]
+    for i in range(len(parts), 0, -1):
+        try:
+            with open(os.path.join(cgroup_root, *parts[:i], "memory.events"), encoding="ascii", errors="replace",
+                      newline="\n") as f:
+                ev = dict(line.split(None, 1) for line in f if " " in line)
+            total += int(ev.get("high", 0)) + int(ev.get("max", 0))
+            seen = True
+        except (OSError, ValueError):
+            continue
+    return total if seen else None
 
 
 def _stuck(pending_s: float, throttled_s: float | None) -> bool:
@@ -2566,9 +2671,9 @@ def _drop_stale_gate_pins(keeper) -> None:
 
 
 def _gate_taken(pid: int) -> int:
-    """Otro gate de Arx sigue vivo y contesta en su socket: este se va sin quitárselo, y lo dice."""
-    print(tr("⚠ gate: another Arx gate (pid {pid}) is running and answering on its socket: this one leaves without "
-             "taking its place", pid=pid), flush=True)
+    """Otro gate de Arx sigue vivo con su socket: este se va sin quitárselo, y lo dice."""
+    print(tr("⚠ gate: another Arx gate (pid {pid}) is running and holds its socket: this one leaves without taking "
+             "its place", pid=pid), flush=True)
     return GATE_TAKEN_EXIT
 
 
@@ -3422,8 +3527,10 @@ ExecStart={exec_start} gate run
 UnsetEnvironment={_unset_env()}
 Restart=on-failure
 RestartSec=2
-# Another gate already holds the socket and answers on it (a start after a refused stop): it leaves without taking over.
+# Another Arx gate is running and holds the socket (a start after a refused stop): it leaves without taking over, and
+# the unit is left inactive, not failed (nothing starts it again every quarter of an hour).
 RestartPreventExitStatus={GATE_TAKEN_EXIT}
+SuccessExitStatus={GATE_TAKEN_EXIT}
 # It is ordered before ssh and logins: READY comes before the heavy kernel loads (they run in their own thread), and a
 # hung start never holds a login for more than half a minute.
 TimeoutStartSec=30
@@ -3442,9 +3549,11 @@ OOMScoreAdjust={GATE_OOM_SCORE}
 MemoryMin=32M
 MemoryMax={GATE_MEMORY_MAX_TEXT}
 TasksMax={GATE_TASKS_MAX}
-# The limits of its own cgroup, kept: lowered from outside (set-property, a drop-in), it puts back these values each
-# round and says so.
+# The limits of its own cgroup, and those of the slice above that limit Arx too, kept: lowered from outside
+# (set-property, a drop-in), it puts back what Arx needs each round and says so.
 ReadWritePaths=-/sys/fs/cgroup/system.slice/arx-gate.service
+ReadWritePaths=-/sys/fs/cgroup/system.slice/memory.high -/sys/fs/cgroup/system.slice/memory.max
+ReadWritePaths=-/sys/fs/cgroup/system.slice/pids.max
 # It reads /proc and the marked places and writes its state; nothing else. In bpffs it pins its process lineage, so
 # that a restart or an update of the gate leaves no gap, and the guard of the accounts' code secrets, which stays in the
 # kernel when the gate stops. What ProtectKernelTunables=true does, written out: with it, /sys stays read-only even under
