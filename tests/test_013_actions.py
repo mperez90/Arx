@@ -1349,6 +1349,10 @@ class PlugsIn(Isolated):
         oe.assert_called_once_with(7)
         ox.assert_called_once_with(7)
 
+    def test_a_tampered_action_log_is_said_while_learning_too(self):
+        from arx.modules import guard
+        self.assertTrue(guard.learning_keeps(actionlog._tamper_finding({"what": "edited"})))
+
     def test_the_guard_sweep_collects(self):
         import inspect
         from arx.modules import guard
