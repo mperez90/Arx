@@ -985,7 +985,7 @@ def check_caps(m: dict, unit_caps=None, slice_caps=None) -> dict:
     m = _check_caps_above(m, slice_caps)
     _check_factory_caps(m)
     # lo que escribe kubelet es de system.slice: solo cuenta mientras el guardián aún corre ahí
-    legacy = any(os.path.basename(d) == LEGACY_SLICE for d in (m.get("above") or {}))
+    legacy = LEGACY_SLICE in str(m.get("cgroup") or "").split("/")
     who = effective_slice_writer() if m.get("above") is not None and legacy else None
     if not who:
         _slice_writer["told"] = None   # se fue: si vuelve a aparecer, se vuelve a decir
@@ -1499,18 +1499,14 @@ def memory_status() -> dict:
     with _lock:
         m = dict(_mem.get("reading") or {})
         level, reason, held = _mem["level"], _mem["reason"], _mem.get("held")
-    m.pop("cgroup", None)
+    # lo que kubelet escribe es de system.slice: solo le llega al guardián que aún corre ahí (instalado antes de su
+    # slice propio y sin volver a arrancar)
+    legacy = LEGACY_SLICE in str(m.pop("cgroup", None) or "").split("/")
     hist = _history()
     last = max((float(e.get("wall") or 0) for e in hist), default=0.0)
     return {**m, "cap": memory_limit(m), "level": level, "reason": reason, "held": held,
             "restarts_recent": len(hist), "last_restart": _iso(last) if last else None, "malloc": malloc_status(),
-            "slice_writer": effective_slice_writer() if _under_legacy() else None}
-
-
-def _under_legacy() -> bool:
-    """¿Corre este proceso aún en system.slice (una unidad instalada antes de su slice propio, sin volver a arrancar)?
-    Solo entonces le llega lo que kubelet escribe en system.slice."""
-    return LEGACY_SLICE in (own_cgroup() or "").split("/")
+            "slice_writer": effective_slice_writer() if legacy else None}
 
 
 def memory_problems(m: dict | None) -> tuple[list[str], list[str]]:
