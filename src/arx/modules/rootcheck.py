@@ -34,6 +34,7 @@ import time
 from arx.i18n import tr
 from arx.redact import printable
 from arx.textio import textlines
+from arx.statelock import serialized
 
 PROC = "/proc"
 SYS = "/sys"
@@ -838,6 +839,7 @@ def ftrace_call(code: bytes) -> bool:
     return c[:1] == b"\xe8"
 
 
+@serialized("rootcheck", soft=True)
 def _kcore_mark(boot: str | None = None) -> str | None:
     """El arranque en que /proc/kcore se pudo leer, guardado en el estado de Arx (o leído de él)."""
     try:

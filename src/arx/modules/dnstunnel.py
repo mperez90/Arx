@@ -41,7 +41,7 @@ import struct
 import threading
 import time
 
-from arx.modules import dnswatch
+from arx.modules import dnswatch, statsig
 
 PREFIX_Q, PREFIX_R = "arxdnsq:", "arxdnsr:"
 PREFIX_M = "arxdnsm:"   # ronda 3 (S-N5): las consultas de los resolutores y del correo, con su propio límite
@@ -355,7 +355,7 @@ def search_suffixes(now: float | None = None) -> tuple:
     for path in RESOLV_FILES:
         try:
             st = os.stat(path)
-            sig.append((path, st.st_mtime_ns, st.st_size))
+            sig.append((path, statsig.settling(st), st.st_size))
         except OSError:
             continue
     if tuple(sig) == _search["sig"]:
