@@ -42,6 +42,11 @@ FAN_MODIFY, FAN_CLOSE_WRITE, FAN_OPEN, FAN_Q_OVERFLOW = 0x2, 0x8, 0x20, 0x4000
 FAN_CLOSE_NOWRITE = 0x10   # H13 (campo rc3): quien lo abrió solo para leer lo cierra así
 FAN_EVENT_ON_CHILD = 0x08000000
 FAN_MARK_ADD, FAN_MARK_DONT_FOLLOW, FAN_MARK_ONLYDIR = 0x1, 0x4, 0x8
+FAN_REPORT_PIDFD = 0x80          # Linux 5.15+: el aviso trae un pidfd del que escribió (o que ya no existe)
+FAN_EVENT_INFO_TYPE_PIDFD = 4
+TRUSTED_SEEN_S = 120             # un escritor de confianza se recuerda como mucho esto desde que se le vio vivo
+REUSE_RATE = 200_000             # pids por segundo que puede crear una cuenta, como mucho: lo que tarda en dar la vuelta
+SUSTAINED_S = 1800               # escribir en el registro ajeno tanto tiempo: el aviso sube a crítico (N1)
 WRITE_ACCMODE = os.O_WRONLY | os.O_RDWR
 SETTLE_S = 0.3          # lo escrito justo antes de leer: su aviso ya está en la cola tras esto
 FOREIGN_KEEP_S = 3600
@@ -54,7 +59,7 @@ _state = {"mode": "off", "fd": -1, "marked": {}, "dirs": {}, "overflow": 0, "tol
 _reads: dict[str, list[float]] = {}     # registro → [lectura anterior, última lectura]
 _foreign: dict[str, list[float]] = {}   # registro → cuándo escribió alguien que no es de confianza
 _pending: list[dict] = []               # los avisos que aún no ha recogido el barrido
-_trusted_pids: dict[int, float] = {}    # pid de confianza ya visto → cuándo
+_trusted_pids: dict[int, dict] = {}     # pid de confianza → {"start": arranque, "alive": cuándo se le vio vivo}
 
 
 # ── el grupo y sus marcas ────────────────────────────────────────────────────
@@ -65,14 +70,18 @@ def start(libc=None) -> bool:
     try:
         libc = libc or webrce._libc()
         flags = os.O_RDONLY | getattr(os, "O_LARGEFILE", 0) | os.O_CLOEXEC
-        fd = libc.fanotify_init(webrce.FAN_CLASS_NOTIF | webrce.FAN_CLOEXEC | webrce.FAN_NONBLOCK, flags)
+        base = webrce.FAN_CLASS_NOTIF | webrce.FAN_CLOEXEC | webrce.FAN_NONBLOCK
+        fd = libc.fanotify_init(base | FAN_REPORT_PIDFD, flags)   # rev-caza-012d (W1): quién era, aunque haya salido
+        pidfd = fd >= 0
+        if fd < 0:
+            fd = libc.fanotify_init(base, flags)
     except (OSError, AttributeError):
         _state["mode"] = "unavailable"
         return False
     if fd < 0:
         _state["mode"] = "unavailable"
         return False
-    _state.update(fd=fd, mode="on", marked={}, dirs={})
+    _state.update(fd=fd, mode="on", marked={}, dirs={}, pidfd=pidfd)
     return True
 
 
@@ -311,24 +320,56 @@ def _opened_for_write(pid: int, path: str, proc: str = "/proc") -> bool | None:
     return False
 
 
+def _reuse_ttl(path: str = "/proc/sys/kernel/pid_max") -> float:
+    """Cuánto puede tardar, como poco, un pid en volver a darse: el núcleo los da en orden y da la vuelta al llegar a
+    pid_max. Con 4 millones (lo de systemd), segundos; con 32768, menos de uno."""
+    try:
+        pid_max = int(_read(path, 64).strip() or 0)
+    except ValueError:
+        pid_max = 0
+    return max(0.5, min(5.0, pid_max / REUSE_RATE)) if pid_max > 0 else 0.5
+
+
+def refresh_trusted(now: float | None = None, proc: str = "/proc") -> None:
+    """Los escritores de confianza que siguen vivos (el mismo proceso: su arranque), con la hora en que se les vio. Lo
+    llama drain, cada segundo: así, cuando un worker sale en una recarga, se sabe hasta cuándo vivió."""
+    now = time.time() if now is None else now
+    for pid, e in list(_trusted_pids.items()):
+        if _ppid_start(pid, proc)[1] == e["start"]:
+            e["alive"] = now
+        elif now - e["alive"] > TRUSTED_SEEN_S:
+            _trusted_pids.pop(pid, None)
+
+
 def note_event(pid: int, path: str, now: float | None = None, proc: str = "/proc", listeners=None,
-               exe_stat=None, opened: bool = False) -> str:
-    """Un aviso de escritura (o de apertura, `opened`) en un registro. Devuelve el veredicto."""
+               exe_stat=None, opened: bool = False, exited: bool = False) -> str:
+    """Un aviso de escritura (o de apertura, `opened`) en un registro. Devuelve el veredicto. `exited`: el núcleo dijo
+    (FAN_REPORT_PIDFD) que quien escribió ya no existe: lo que haya ahora con ese número es otro proceso."""
     now = time.time() if now is None else now
     if pid == os.getpid():
         return "trusted"   # Arx leyendo
-    verdict, info = writer(pid, proc, listeners, exe_stat)
+    if exited:
+        verdict, info = "unknown", {"pid": pid}
+    else:
+        verdict, info = writer(pid, proc, listeners, exe_stat)
     if opened and verdict != "trusted":
-        w = _opened_for_write(pid, path, proc)
+        w = _opened_for_write(pid, path, proc) if not exited else None
         if w is False:
             return "reader"   # lo abrió para leer: no cambia nada
         if w is None:
             verdict = "unknown"
+    seen = _trusted_pids.get(pid)
     if verdict == "trusted":
-        _trusted_pids[pid] = now   # un worker que luego sale (una recarga de nginx) sigue siendo de fiar
-        while len(_trusted_pids) > 512:
-            _trusted_pids.pop(next(iter(_trusted_pids)))
-    elif verdict == "unknown" and pid in _trusted_pids:
+        start = _ppid_start(pid, proc)[1]
+        if start is not None:
+            _trusted_pids[pid] = {"start": start, "alive": now}
+            while len(_trusted_pids) > 512:
+                _trusted_pids.pop(next(iter(_trusted_pids)))
+    elif verdict == "unknown" and seen and now - seen["alive"] <= _reuse_ttl() and \
+            _ppid_start(pid, proc)[1] != seen["start"]:
+        # rev-caza-012d (W1): el worker de confianza que salió en una recarga: ese mismo proceso (su arranque) se vio
+        # vivo hace menos de lo que tarda su número en poder darse a otro. Pasado ese plazo, el número solo no da
+        # confianza
         return "trusted"
     if verdict != "trusted":
         with _lock:
@@ -336,14 +377,61 @@ def note_event(pid: int, path: str, now: float | None = None, proc: str = "/proc
             lst.append(now)
             del lst[:-64]
         boxed = any(x in str(info.get("cgroup") or "") for x in ("/docker-", "containerd", "libpod-", "kubepods"))
+        reload = verdict == "unknown" and seen is not None   # un worker de confianza de hace poco: una recarga
         # «unknown»: salió antes de poder verlo (un `echo >>` dura un milisegundo). No es un worker del servidor, que
         # sigue vivo y ya se vio escribir: se avisa en medio, sin cuenta (no se puede atribuir)
-        if (verdict == "foreign" and info.get("cgroup") and not boxed) or verdict == "unknown":
+        if ((verdict == "foreign" and info.get("cgroup") and not boxed) or verdict == "unknown") and not reload:
             key = f"{path}|{info.get('exe')}|{info.get('uid')}"
-            if now - _state["told"].get(key, 0) >= TELL_EVERY_S:
+            since, last = _state.setdefault("since", {}), _state.setdefault("last", {})
+            if now - last.get(key, now) > FOREIGN_KEEP_S:
+                since.pop(key, None)   # una hora sin escribir: lo de antes ya pasó
+                _state.setdefault("told_sustained", {}).pop(key, None)
+            last[key] = now
+            first = since.setdefault(key, now)
+            sustained = now - first >= SUSTAINED_S
+            told_s = _state.setdefault("told_sustained", {})
+            if now - _state["told"].get(key, 0) >= TELL_EVERY_S or (sustained and key not in told_s):
                 _state["told"][key] = now
-                _pending.append({**info, "path": path, "at": now, "verdict": verdict})
+                if sustained:
+                    told_s[key] = now
+                _pending.append({**info, "path": path, "at": now, "verdict": verdict,
+                                 "minutes": int((now - first) // 60) if sustained else 0})
+            while len(last) > 256:
+                k0 = next(iter(last))
+                last.pop(k0, None)
+                since.pop(k0, None)
     return verdict
+
+
+def _pidfd_alive(pidfd: int) -> bool:
+    """¿Sigue vivo el proceso de ese pidfd? (fdinfo da «Pid: -1» si ya salió)."""
+    for line in textlines(_read(f"/proc/self/fdinfo/{pidfd}", 512)):
+        if line.startswith("Pid:"):
+            return line.split()[-1] != "-1"
+    return False
+
+
+def _exited(data: bytes, off: int, length: int, mlen: int) -> bool | None:
+    """Con FAN_REPORT_PIDFD: ¿ya no existía quien escribió al leer el aviso? None si el aviso no trae pidfd."""
+    import struct
+    pos = off + mlen
+    while pos + 8 <= off + length:
+        itype, _pad, ilen = struct.unpack_from("=BBH", data, pos)
+        if ilen < 4:
+            break
+        if itype == FAN_EVENT_INFO_TYPE_PIDFD:
+            pidfd = struct.unpack_from("=i", data, pos + 4)[0]
+            if pidfd < 0:
+                return True   # FAN_NOPIDFD o FAN_EPIDFD: no se sabe quién era, y no es el que tenga ahora el número
+            try:
+                return not _pidfd_alive(pidfd)
+            finally:
+                try:
+                    os.close(pidfd)
+                except OSError:
+                    pass
+        pos += ilen
+    return None
 
 
 def drain(now: float | None = None) -> int:
@@ -353,8 +441,9 @@ def drain(now: float | None = None) -> int:
     if fd < 0:
         return 0
     now = time.time() if now is None else now
+    refresh_trusted(now)
     n = 0
-    batch: list[tuple[int, str, int]] = []
+    batch: list[tuple] = []
     while True:
         try:
             data = os.read(fd, 64 * 1024)
@@ -369,6 +458,7 @@ def drain(now: float | None = None) -> int:
             length, version, _r, mlen, mask, efd, pid = webrce._EVENT.unpack_from(data, off)
             if version != webrce.FANOTIFY_METADATA_VERSION or mlen < webrce._EVENT.size or length < mlen:
                 break
+            gone = _exited(data, off, length, mlen) if length > mlen else None
             off += length
             n += 1
             if mask & FAN_Q_OVERFLOW:
@@ -391,7 +481,7 @@ def drain(now: float | None = None) -> int:
             real = path.removesuffix(" (deleted)")
             for p in list(_state["marked"]):
                 if real == p or real.startswith(p + "."):   # también el rotado (access.log.1) mientras se escribe
-                    batch.append((pid, p, mask))
+                    batch.append((pid, p, mask, bool(gone)))
                     break
     judge_batch(batch, now)
     return n
@@ -404,15 +494,17 @@ def judge_batch(batch: list[tuple[int, str, int]], now: float) -> None:
     se encola antes de que deje de existir): con FAN_MODIFY o FAN_CLOSE_WRITE escribió; con solo FAN_CLOSE_NOWRITE lo
     abrió para leer; sin cierre todavía y vivo, como siempre (/proc)."""
     masks: dict[tuple[int, str], int] = {}
-    for pid, p, mask in batch:
+    gone: dict[tuple[int, str], bool] = {}
+    for pid, p, mask, *rest in batch:
         masks[(pid, p)] = masks.get((pid, p), 0) | mask
+        gone[(pid, p)] = gone.get((pid, p), False) or bool(rest and rest[0])
     for (pid, p), mask in masks.items():
         if mask & (FAN_MODIFY | FAN_CLOSE_WRITE):
-            note_event(pid, p, now)
+            note_event(pid, p, now, exited=gone[(pid, p)])
         elif mask & FAN_OPEN and mask & FAN_CLOSE_NOWRITE:
             continue   # abrir y cerrar sin escribir: un lector
         elif mask & FAN_OPEN:
-            note_event(pid, p, now, opened=True)
+            note_event(pid, p, now, opened=True, exited=gone[(pid, p)])
 
 
 # ── lo que preguntan authsvc y webrce ────────────────────────────────────────
@@ -483,28 +575,36 @@ def findings(now: float | None = None) -> list[dict]:
     while _pending:
         e = _pending.pop(0)
         if e.get("verdict") == "unknown":
+            detail = tr("a short-lived process (pid {pid}) wrote into the web server's access log {path} and exited "
+                        "before it could be identified", pid=e.get("pid"), path=e["path"])
+            if e.get("minutes"):
+                detail += tr(" · it has been writing into it for {m} min: blocks from this log stay off while it does",
+                             m=e["minutes"])
             out.append({
-                "sev": "med", "kind": "web_log_forged",
-                "detail": tr("a short-lived process (pid {pid}) wrote into the web server's access log {path} and "
-                             "exited before it could be identified", pid=e.get("pid"), path=e["path"]),
+                "sev": "crit" if e.get("minutes") else "med", "kind": "web_log_forged",
+                "detail": detail,
                 "why": tr("only the web server writes its access log; nothing from that part of the log is acted upon"),
                 "target": {"path": e["path"], "pid": e.get("pid")},
-                "fp_key": f"web_log_forged|{e['path']}|exited"})
+                "fp_key": f"web_log_forged|{e['path']}|exited" + ("|sustained" if e.get("minutes") else "")})
             continue
         try:
             user = pwd.getpwuid(int(e.get("uid"))).pw_name
         except (KeyError, TypeError, ValueError):
             user = str(e.get("uid"))
+        detail = tr("{exe} (pid {pid}, account {user}) wrote into the web server's access log {path}",
+                    exe=e.get("exe") or "?", pid=e.get("pid"), user=user, path=e["path"])
+        if e.get("minutes"):   # N1 (rev-caza-012d): lo sostenido deja sin efecto los bloqueos de ese registro
+            detail += tr(" · it has been writing into it for {m} min: blocks from this log stay off while it does",
+                         m=e["minutes"])
         out.append({
-            "sev": "high", "kind": "web_log_forged",
-            "detail": tr("{exe} (pid {pid}, account {user}) wrote into the web server's access log {path}",
-                         exe=e.get("exe") or "?", pid=e.get("pid"), user=user, path=e["path"]),
+            "sev": "crit" if e.get("minutes") else "high", "kind": "web_log_forged",
+            "detail": detail,
             "why": tr("only the web server writes its access log; someone else writing in it is making up lines (to "
                       "get a visitor blocked or to hide its own requests). Nothing from that part of the log is acted "
                       "upon"),
             "target": {"path": e["path"], "pid": e.get("pid"), "exe": e.get("exe"), "user": user, "uid": e.get("uid"),
                        "cgroup": e.get("cgroup")},
-            "fp_key": f"web_log_forged|{e['path']}|{e.get('exe')}|{user}"})
+            "fp_key": f"web_log_forged|{e['path']}|{e.get('exe')}|{user}" + ("|sustained" if e.get("minutes") else "")})
     return out
 
 
