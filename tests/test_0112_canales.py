@@ -16,7 +16,7 @@ from _cuentas_fake import CLI, GUARD, KEY, _Accounts, _Gate  # noqa: E402
 import _fakeproc  # noqa: E402
 
 from arx import accounts, config, throttle, tpmseal  # noqa: E402
-from arx.modules import remote, selfprotect  # noqa: E402
+from arx.modules import canaryops, netguard, remote, selfprotect  # noqa: E402
 
 DEV, OTHER = "0a1b2c3d", "11223344"
 RELAY = 3333
@@ -327,7 +327,9 @@ class RemoteFromEndToEnd(_Gate):
         out = io.StringIO()
         with self.serving(DEV), mock.patch.object(remote, "_notify", lambda *a, **k: None), \
                 mock.patch.object(remote, "_record", lambda *a, **k: None), \
-                mock.patch.object(selfprotect, "ask_relaying", self.ask), contextlib.redirect_stdout(out):
+                mock.patch.object(selfprotect, "ask_relaying", self.ask), \
+                mock.patch.object(canaryops, "mark_cli", lambda: None), \
+                mock.patch.object(netguard, "install", lambda: None), contextlib.redirect_stdout(out):
             rc = remote.handle(["protect", "unlock"], dev, DEV, "192.0.2.7", {}, code=self.code("mperez"), nets=nets,
                                stdin=io.StringIO(KEY + "\n"))
         self.assertGreater(self.k.unlocked_until, 0, out.getvalue())
