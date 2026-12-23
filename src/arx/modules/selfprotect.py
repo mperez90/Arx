@@ -3454,8 +3454,10 @@ class Keeper:
             elif reason in ("window", "package"):
                 me = self._me()
                 from arx.modules import bpflsm
-                with contextlib.suppress(OSError):   # aún registrado: lo que este gate intente ya sin registro, suyo
-                    sec.anchor_put(bpflsm.ANCHOR_GATE_LEFT, me[0], me[1], time.time(), bytes(32), only=True)
+                put = getattr(sec, "anchor_put", None)
+                if put is not None:
+                    with contextlib.suppress(OSError):   # aún registrado: lo que este gate intente ya sin registro, suyo
+                        put(bpflsm.ANCHOR_GATE_LEFT, me[0], me[1], time.time(), bytes(32), only=True)
                 sec.vacate((me[0], bpflsm.ROLE_GATE, me[1]))
         except OSError:
             pass
@@ -5134,6 +5136,8 @@ class Keeper:
         try:
             anchors = self.sec.anchors()
         except (OSError, AttributeError):
+            return out
+        if not isinstance(anchors, dict):
             return out
         for (kind, pid, ticks), (at, _digest) in anchors.items():
             if kind != bpflsm.ANCHOR_GATE_LEFT or not 0 <= now - at < GATE_LEFT_S:
