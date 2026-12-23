@@ -181,6 +181,29 @@ class AGateThatCannotReadItYet(_Gate):
         self.assertIsNotNone(self.k.auth_unsaved, "con un cambio, la marca")
         self.assertTrue(run and os.path.exists(run))
 
+    def test_a_tpm_that_does_not_answer_still_leaves_the_mark(self):
+        """Mutante m22: sin conjunto que esperar (el TPM no contesta, A1), lo que no se pudo guardar se marca."""
+        self.start()
+        self.k.close()
+        with mock.patch.object(tpmseal, "state_open", lambda name, d: ("unavailable", dict(d))), \
+                mock.patch.object(selfprotect, "_auth_denied", lambda: False), \
+                mock.patch.object(tpmseal, "state_seal", mock.Mock(side_effect=tpmseal.SealUnavailable("tpm"))), \
+                mock.patch("sys.stdout"):
+            self.start()
+        self.assertIsNotNone(getattr(self.k, "auth_unsaved", None))
+
+    def test_without_a_print_of_what_it_read_it_is_not_unchanged(self):
+        """rev-gatepin16 (N2): sin huella de lo leído, «igual» no vale: se marca."""
+        self.start()
+        self.k.close()
+        with mock.patch.object(tpmseal, "state_open", lambda name, d: ("unavailable", dict(d))), \
+                mock.patch.object(selfprotect, "_auth_denied", lambda: True), \
+                mock.patch.object(selfprotect.Keeper, "_auth_digest", lambda k: None), \
+                mock.patch.object(tpmseal, "state_seal", mock.Mock(side_effect=tpmseal.SealUnavailable("u2"))), \
+                mock.patch("sys.stdout"):
+            self.start()
+        self.assertIsNotNone(getattr(self.k, "auth_unsaved", None))
+
     def test_if_the_set_never_comes_it_is_told(self):
         self._start_waiting()
         self.k._auth_handover_at = time.monotonic() - selfprotect.AUTH_HANDOVER_S - 1
@@ -201,7 +224,7 @@ class TheDataKeyOpensOnceTheSetComes(_Gate):
         def data_key(create=False):
             return keys[0]
 
-        def load(path=None, strict=False, key=None, open_key=True, plain_ok=True):
+        def load(path=None, strict=False, key=None, open_key=True, plain_ok=True, meta=None):
             if key is None:
                 raise selfprotect.TotpSealed("no key")
             return {"mperez": self.secrets["mperez"]}
@@ -218,7 +241,7 @@ class TheDataKeyOpensOnceTheSetComes(_Gate):
         self.assertEqual(self.k.accts["secrets"]["mperez"], self.secrets["mperez"])
 
     def test_a_real_sealed_file_is_still_sealed(self):
-        def load(path=None, strict=False, key=None, open_key=True, plain_ok=True):
+        def load(path=None, strict=False, key=None, open_key=True, plain_ok=True, meta=None):
             raise selfprotect.TotpSealed("no key")
         with mock.patch.object(selfprotect, "totp_data_key", lambda create=False: None), \
                 mock.patch.object(selfprotect, "_auth_denied", lambda: False), \
@@ -289,6 +312,20 @@ class TheOriginsComeFromWhoKnowsThem(_Gate):
                 self.assertIsNone(provenance._told["at"])
                 self.k.close()
 
+    def test_what_the_guardian_sends_the_gate_is_what_the_handover_brings(self):
+        """Mutante m27: de punta a punta, lo que kcover manda al gate (kcover_state) es lo que lleva el relevo."""
+        from arx.modules import kcover, privwatch, tpmusers
+        sent = []
+        with mock.patch.object(privwatch, "kernel_state", lambda: {"sessions": [], "marked": []}), \
+                mock.patch.object(tpmusers, "origins", lambda: {"systemd": True}), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: sent.append(req) or {"ok": True}), \
+                mock.patch.dict(kcover._state, {}, clear=False):
+            kcover._state.pop("tpm_origins", None)
+            kcover._state.pop("sent", None)
+            kcover._send_state(time.monotonic())
+            self.assertEqual(sent[0].get("tpm_origins"), {"systemd": True})
+            self.assertEqual(selfprotect._handover_origins(), {"tpm_origins": {"systemd": True}})
+
     def test_the_guardian_brings_what_it_last_worked_out(self):
         from arx.modules import kcover
         with mock.patch.object(kcover, "tpm_origins_known", lambda: {"systemd": True}):
@@ -358,11 +395,66 @@ class ReadyOnceItHasItsSet(_Gate):
             with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 701) if pid == 4100 else None):
                 self.assertFalse(selfprotect._set_held_alive("/s/arx-sec-1"), "otro con el mismo pid")
 
-    def test_the_gate_asks_before_ready(self):
-        import inspect
+    def _run(self, pending_for, deadline=None, clock=None):
+        """gate.run_service con dobles (los de tmpleak): un Keeper cuyo ready_pending dura `pending_for` preguntas; el
+        bucle para a las 12 vueltas. Lo que pasó, en orden."""
         from arx.modules import gate
-        src = inspect.getsource(gate.run_service)
-        self.assertLess(src.index("ready_pending"), src.rindex('_sd_notify("READY=1")'))
+        from test_0112_tmpleak import _serve
+        order, asked = [], [0]
+
+        class K:
+            def __init__(self, *a, **k):
+                self.extra_fds = None
+
+            def serve(self, *a, **k):
+                return None
+
+            start_follow = close = serve
+
+            def sync(self, *a, **k):
+                order.append("sync")
+
+            def poll(self, *a, **k):
+                return []
+
+            def accept_ok(self):
+                return False
+
+            def ready_pending(self):
+                asked[0] += 1
+                return asked[0] <= pending_for
+
+        def loop_once(g):
+            order.append("loop")
+            if order.count("loop") >= 12:
+                g.stop.set()
+        patches = [mock.patch.object(selfprotect, "Keeper", K), mock.patch.object(gate, "READY_POLL_S", 0.0),
+                   mock.patch.object(gate, "_sd_notify", lambda m: order.append(m))]
+        if deadline is not None:
+            patches.append(mock.patch.object(gate, "READY_HANDOVER_S", deadline))
+        r = _serve(loop_once, writes=lambda *a, **k: None, status=lambda g: None, patches=patches)
+        self.assertIsNone(r["err"])
+        return [c for c in order if c == "READY=1"], order, r
+
+    def test_while_it_waits_the_loop_answers(self):
+        """rev-gatepin16 (R1): esperando su conjunto, el bucle da vueltas (contesta lo retenido) y el READY sale de
+        dentro en cuanto lo tiene."""
+        ready, order, _r = self._run(pending_for=4)
+        self.assertEqual(ready, ["READY=1"])
+        before = order[:order.index("READY=1")]
+        self.assertGreaterEqual(before.count("loop"), 1, "el bucle contesta antes de estar listo")
+        self.assertGreaterEqual(before.count("sync"), 2, "y mira lo del conjunto mientras")
+
+    def test_with_nothing_to_wait_for_ready_goes_at_once(self):
+        ready, order, _r = self._run(pending_for=0)
+        self.assertEqual(ready, ["READY=1"])
+
+    def test_it_does_not_wait_past_its_limit(self):
+        ready, order, _r = self._run(pending_for=10 ** 6, deadline=0.0)
+        self.assertEqual(ready, ["READY=1"], "vencido el plazo, listo igual")
+
+    def test_the_wait_has_a_sane_limit(self):
+        from arx.modules import gate
         self.assertGreater(gate.READY_HANDOVER_S, 0)
         self.assertLess(gate.READY_HANDOVER_S, 20, "con el arranque, por debajo de TimeoutStartSec")
 

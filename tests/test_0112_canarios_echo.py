@@ -611,6 +611,7 @@ class Keys(Base):
         st.enter_context(mock.patch.object(tpmseal, "TEST_DEVICE", "/dev/fake-tpmrm0"))
         st.enter_context(mock.patch.object(tpmseal._Tpm, "__enter__", lambda t: t))
         st.enter_context(mock.patch.object(tpmseal._Tpm, "_raw", raw))
+        st.enter_context(mock.patch.dict(tpmseal._busy, {"until": 0.0}))   # lo que dejó otra prueba no cuenta aquí
         # el llavero lo sella y lo abre el gate (el único que lee tpm-auth.key): aquí, su respuesta en el mismo proceso
         from arx.modules import selfprotect
         in_gate = self._in_gate = threading.local()

@@ -373,7 +373,16 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
         _unset(cfg, key)
     else:
         _set(cfg, key, new)
-    config.save_config(cfg)
+    from arx import accounts
+    accounts.last_announced("config", forget=True)
+    try:
+        config.save_config(cfg)
+    except config.LockTimeout as e:
+        return False, str(e)
+    if (accounts.last_announced("config") or {}).get("why") == "stale":
+        # Y1: el gate no lo tomó porque el disco ya no lo tiene (otro lo volvió a cambiar justo después)
+        return False, tr("config.json changed again right after it was written and {key} is no longer there: nothing "
+                         "was changed. Run it again", key=key)
     response.record({"kind": "config_changed", "sev": "info" if _hardens(spec, new) else "med", "key": key,
                      "old": old if present else None, "new": new if raw is not None else None, "by": str(by)[:40],
                      "detail": tr("setting {key}: {old} → {new} (by {by})", key=key,

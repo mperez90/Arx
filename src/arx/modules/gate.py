@@ -57,7 +57,7 @@ import sys
 import threading
 import time
 
-from arx import config, runcmd
+from arx import config, runcmd, tpmseal
 from arx.i18n import tr
 from arx.modules import procid, statsig, vitals
 from arx.textio import textlines, textread
@@ -108,6 +108,7 @@ RELEASE_BUDGET_S = 2.0         # …y lo que puede tardar en soltarlos; si no, e
 BRAKE_IDLE_S = 60.0           # rc12: sin nada frenado, el repaso completo del freno, una vez por minuto
 POLL_MS = 2000                 # los eventos despiertan al instante; esto solo marca el paso del vigía de systemd
 WATCHDOG_PING_S = 2.0          # WatchdogSec=10s: cinco avisos de margen
+LOOP_TPM_BUDGET_S = 2.0        # lo que espera al TPM cada comando en el bucle (los fallos, BUSY_TTL_S sin preguntar)
 STOP_TOTAL_S = 4.0             # pedido parar, el gate se ha ido en esto (la unidad lo promete; TimeoutStopSec=5s)
 WRITER_STOP_S = 1.0            # al parar, lo que se espera al escritor tras soltar los grupos (una vuelta: milisegundos)…
 FINAL_WRITES_S = 0.5           # …dejando esto, dentro de STOP_TOTAL_S, a lo último que escribe el hilo principal
@@ -2029,6 +2030,7 @@ _notify_sock: list = [None]   # rc12: un socket para todos los latidos (antes, u
 
 
 READY_HANDOVER_S = 10.0   # rev-gatepin15: lo más que espera a que le pasen su conjunto antes de darse por listo
+READY_POLL_S = 0.5        # rev-gatepin16 (R1): cada cuánto, mientras tanto, mira si ya lo tiene
 
 
 def _sd_notify(msg: str) -> None:
@@ -2378,10 +2380,17 @@ class HeldSliceLimits:
     le cuesta al gate un frenazo del núcleo)."""
 
     NAMES = ("memory.high", "memory.max", "pids.max")
+    REFRESH_S = 60.0
 
     def __init__(self, root: str | None = None):
         from arx.modules import selfprotect
         self.fds: dict = {}
+        # lo que pide abrir ficheros o recorrer /proc (lo que necesita Arx, si kubelet escribe los topes, si este
+        # proceso está en su unidad) se calcula aparte, después de reponer: nunca antes de escribir
+        self.floor: dict = {}
+        self.skip: set = set()
+        self.in_unit: bool | None = None
+        self.at = float("-inf")
         for d in selfprotect._slices_above(root or selfprotect.CGROUP):
             for name in self.NAMES:
                 try:
@@ -2408,6 +2417,19 @@ class HeldSliceLimits:
             out.append(f"{slice_}/{name}={cur.decode()}")
         return out
 
+    def refresh(self, accepted: dict, now: float | None = None) -> None:
+        """Lo caro, como mucho cada REFRESH_S (o cuando cambian los topes aceptados)."""
+        from arx.modules import selfprotect
+        now = time.monotonic() if now is None else now
+        key = json.dumps(accepted, sort_keys=True, default=str)
+        if self.in_unit is None:
+            self.in_unit = selfprotect._proc_cgroup(os.getpid()) == selfprotect._unit_cgroup("arx-gate.service")
+        if key == getattr(self, "_key", None) and 0 <= now - self.at < self.REFRESH_S:
+            return
+        self._key, self.at = key, now
+        self.floor = selfprotect.arx_floor(accepted)
+        self.skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer() else set()
+
     def close(self) -> None:
         for fd in self.fds.values():
             with contextlib.suppress(OSError):
@@ -2420,14 +2442,18 @@ def _keep_limits(keeper, held: HeldSliceLimits | None = None) -> list[str]:
     ya abiertos, `held`) y los topes y el OOM que declara su unidad (keep_own_limits), y lo repuesto, a sus avisos."""
     from arx.modules import selfprotect
     if not selfprotect.settings(getattr(keeper, "cfg", None))["enabled"] or \
-            getattr(keeper, "unlocked_until", 0.0) > time.time() or \
-            selfprotect._proc_cgroup(os.getpid()) != selfprotect._unit_cgroup("arx-gate.service"):
+            getattr(keeper, "unlocked_until", 0.0) > time.time():
         return []
     accepted = (getattr(keeper, "auth", None) or {}).get("unit_limits") or {}
     if held is not None:
-        skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer() else set()
-        above = held.keep(_floor(accepted), skip)
+        # lo primero, sin abrir nada: con lo calculado en la vuelta anterior
+        above = held.keep(held.floor, held.skip) if held.in_unit else []
+        held.refresh(accepted)
+        if not held.in_unit:
+            return []
     else:
+        if selfprotect._proc_cgroup(os.getpid()) != selfprotect._unit_cgroup("arx-gate.service"):
+            return []
         above = selfprotect.keep_slices(_floor(accepted), control_roots=())[1]
     restored = keep_own_limits(selfprotect.declared_limits(GATE_LIMITS, accepted.get("arx-gate.service")))
     if restored or above:
@@ -2462,6 +2488,8 @@ def _limits_watch(keeper, stop: threading.Event) -> threading.Thread | None:
     rebajado el núcleo frena cada paso del bucle, y este hilo, que apenas pide memoria, los repone enseguida."""
     def loop():
         held = HeldSliceLimits()
+        with contextlib.suppress(Exception):
+            held.refresh((getattr(keeper, "auth", None) or {}).get("unit_limits") or {})
         try:
             while not stop.wait(LIMITS_EVERY_S):
                 try:
@@ -2657,7 +2685,8 @@ def _verifier_only(cfg: dict | None) -> int:
     _barriers()                      # gatefix4, también aquí: ni la red de Python ni seccomp dejan crear un proceso
     selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
     selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
-    keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
+    keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
+                                watch_path=str(config.state_dir() / "watch.json"))
     from arx.modules import gatesign
     keeper.signer = gatesign.Signer(keeper)   # 0.1.2: las llaves que firman lo que Arx dice de sí mismo
     if not keeper.serve() and getattr(keeper, "taken_by", None) is not None:
@@ -2671,6 +2700,7 @@ def _verifier_only(cfg: dict | None) -> int:
     _limits_watch(keeper, limits_stop)
     _drop_stale_gate_pins(keeper)    # gatepin: sin bloqueo previo, nada del gate anterior sigue negando
     _sd_notify("READY=1")
+    tpmseal.set_budget(LOOP_TPM_BUDGET_S, everywhere=True)   # ya en marcha: el TPM, menos que el watchdog
     print(tr("▸ Arx gate: only the account checks and self-protection (the rest is off or unavailable here)"),
           flush=True)
     try:
@@ -2935,8 +2965,9 @@ def run_service(cfg: dict | None = None) -> int:
     if not selfprotect.wait_places():
         return 1                # sus directorios siguen sin montarse: systemd lo vuelve a arrancar y espera otra vez
     # sus directorios ya juzgados (otro sistema de ficheros encima que no se esperaba se quita de delante en su espacio
-    # de montajes): la configuración, de su directorio y no de lo que hubiera encima
-    cfg = config.config_after_places(fallback=cfg)
+    # de montajes): la configuración, de su directorio y no de lo que hubiera encima. La que hace cumplir el gate es la
+    # avalada (Y3/U4/W4/W5: gate_config); con su directorio retenido, como si no se leyera
+    cfg = config.config_after_places(load=selfprotect.gate_config, fallback=cfg)
     mode = effective_mode(cfg)
     from arx.modules import ransomcanary
     if mode == "off" and not settings(cfg)["files"] and not selfprotect.settings(cfg)["enabled"] \
@@ -2972,7 +3003,8 @@ def run_service(cfg: dict | None = None) -> int:
             g.mark_data()   # rc8: el camino rápido contra lo destruido (notificación: no retiene a nadie)
         selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
         selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
-        keeper = selfprotect.Keeper(cfg or config.load_config(), watch_path=str(config.state_dir() / "watch.json"))
+        keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
+                                    watch_path=str(config.state_dir() / "watch.json"))
         from arx.modules import gatesign
         keeper.signer = gatesign.Signer(keeper)   # 0.1.2: las llaves que firman lo que Arx dice de sí mismo
         g.keeper = keeper
@@ -3059,22 +3091,37 @@ def run_service(cfg: dict | None = None) -> int:
             writer.failed(e)
         # rev-gatepin15 (Q1): con su conjunto en manos de otro de Arx vivo (el guardián, o el relevo de una
         # actualización), listo cuando lo tiene y comprobó su estado con él, con la lista del TPM rehecha: quien lo
-        # reinicia (needrestart a mitad de una actualización) espera, y lo que arranca después abre el TPM. Con tope
-        waited, deadline = False, time.monotonic() + READY_HANDOVER_S
-        pending = getattr(keeper, "ready_pending", None)
-        while callable(pending) and pending() and time.monotonic() < deadline and not _take_stop_signal(g):
-            waited = True
-            time.sleep(0.5)
-            keeper.sync()
-        if waited:
-            keeper.sync()
-        _sd_notify("READY=1")
+        # reinicia (needrestart a mitad de una actualización) espera, y lo que arranca después abre el TPM. Con tope.
+        # rev-gatepin16 (R1): esperando DENTRO del bucle (el READY lo manda él): lo retenido se contesta, el gate late y
+        # el vigía de STALL_S vale igual; mientras, lo del conjunto se mira cada READY_POLL_S en vez de cada 2 s
+        ready = {"sent": False, "at": time.monotonic() + READY_HANDOVER_S, "next": 0.0,
+                 "pending": getattr(keeper, "ready_pending", None)}
+
+        def ready_tick() -> None:
+            now_m = time.monotonic()
+            if ready["sent"] or now_m < ready["next"]:
+                return
+            ready["next"] = now_m + READY_POLL_S
+            pending = ready["pending"]
+            if callable(pending) and pending() and now_m < ready["at"]:
+                keeper.sync()
+                if pending():
+                    return
+            _sd_notify("READY=1")
+            ready["sent"] = True
+        ready_tick()
+        # A1: ya en el bucle, un comando del TPM espera como mucho LOOP_TPM_BUDGET_S (menos que WatchdogSec), en el bucle
+        # y en los hilos que atienden peticiones (sellan con el cerrojo del estado cogido, que el bucle también necesita):
+        # un TPM sin sesiones libres deja su estado por comprobar, no al gate sin latir
+        tpmseal.set_budget(LOOP_TPM_BUDGET_S, everywhere=True)   # N1: también los hilos que atienden peticiones
         last_mark = last_ping = last_files = last_self = time.monotonic()
         cfg_sig = _cfg_sig()
         sec = selfprofile.section   # rc12: `arx profile --gate` mide cada tramo (nada fuera de un perfilado)
         while not _take_stop_signal(g):
             with sec("gate.loop_once"):
                 g.loop_once()
+            if not ready["sent"]:
+                ready_tick()
             with sec("gate.bpf_poll"):
                 g.bpf_poll()
             if g.brake is not None and _thaw_changed():   # quien espera para reanudar no espera a los 2 s
@@ -3124,13 +3171,14 @@ def run_service(cfg: dict | None = None) -> int:
                         g.bpf_sync()       # servicios nuevos o parados: el mapa del núcleo al día
                 sig_now = _cfg_sig()
                 due = time.monotonic() - last_files > REMARK_FILES_S
-                if sig_now == cfg_sig and not due:
+                refresh, keeper.cfg_refresh = getattr(keeper, "cfg_refresh", False), False
+                if sig_now == cfg_sig and not due and not refresh:
                     continue           # nada cambió: ni se lee la configuración ni se repasa nada
                 cfg_sig = sig_now
                 if due:
                     last_files = time.monotonic()
                 try:   # R1: solo las lecturas (la configuración y el estado); los repasos, fuera
-                    cfg_now = config.load_config() or g.cfg
+                    cfg_now = keeper.config_in_force(g.cfg)   # W4: la avalada, no la del disco (Y3: con tope)
                     new_mode = effective_mode(cfg_now)
                     cleared = float((config.read_json(_state_path(), {}) or {}).get("avalanche_cleared") or 0)
                 except OSError as e:
@@ -3808,6 +3856,13 @@ def findings(events: list[dict] | None = None) -> list[dict]:
                                                                   kshield._journal_elevation(e["pid"])):
                 f = kshield.root_unexplained_finding(e)
                 groups[(f["fp_key"],)] = f
+            continue
+        if action == "self_state_sealed":   # W5: el primer sellado del estado del gate, al registro encadenado
+            from arx.modules import response, selfprotect
+            if not selfprotect._chain_says_sealed():
+                response.record({"kind": selfprotect.STATE_SEALED_KIND, "sev": "info",
+                                 "fp_key": selfprotect.STATE_SEALED_KIND,
+                                 "detail": tr("Arx's gate sealed its state on this server")})
             continue
         if str(action or "").startswith("self_"):   # B4: lo que negó la autoprotección, y las ventanas de tu palabra
             from arx.modules import selfprotect

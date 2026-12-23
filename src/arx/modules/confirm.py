@@ -244,10 +244,8 @@ def _execute(op: list, by: str, now: float) -> tuple[bool, str]:
         return True, tr("Authorized: {detail}\n{executed}", detail=item["detail"], executed=item.get("executed", "—"))
     if name == "mode" and args == ["observe"]:
         from arx.modules import telegram
-        telegram.set_mode("observe")
-        return True, tr("Mode {target}: applies on the next sweep. What is unequivocal (a confirmed intrusion, "
-                        "ransomware, a reverse shell, brute force) is still contained; what is only new is just "
-                        "alerted.", target="observe")
+        done = telegram.set_mode("observe")
+        return done != "refused", telegram.mode_text("observe", done)
     if name == "pause" and len(args) == 2:
         from arx.modules import pause
         return pause.start(int(args[0]), args[1], by, now)

@@ -597,7 +597,15 @@ def check_state() -> None:
             continue
         _corrupt_reported.add(aside)
         closed = bool(ev.get("fail_closed"))
-        if closed:
+        if ev.get("kept"):
+            path, bak = str(ev.get("path")), str(ev.get("path")) + ".bak"
+            detail = tr("{name} is damaged or not written the way Arx reads it: Arx left it where it is and authorizes "
+                        "nothing with it until it is right. To rebuild it from what self-protection holds:  sudo arx "
+                        "protect revert  ·  or, if the copy is right:  sudo cp {bak} {path}", name=name, bak=bak,
+                        path=path)
+            if name == "accounts.json":
+                detail += " " + _bak_diff_text(ev.get("bak_diff") or config.accounts_bak_diff(Path(path)))
+        elif closed:
             path, bak = str(ev.get("path")), str(ev.get("path")) + ".bak"
             detail = tr("{name} was damaged: Arx did NOT go back to its previous copy on its own (it could bring back "
                         "a removed account or a revoked key) and authorizes nothing until it is fixed. If the copy is "
@@ -1109,38 +1117,47 @@ def kubelet_installed(status_path: str | None = None) -> bool:
 
 
 def kubelet_package_file(exe: str, status_path: str | None = None, info_dir: str | None = None) -> bool:
-    """¿`exe` es el fichero del paquete kubelet, tal como lo instaló? dpkg: está en kubelet.list y su md5 es el de
-    kubelet.md5sums; rpm: está en la cabecera del paquete y su resumen es el de la cabecera. Sin procesos. En caché
-    mientras el fichero no cambie."""
+    """¿`exe` es el fichero del paquete kubelet, tal como lo instaló, y ese paquete lo verificó pkgseal contra el índice
+    firmado? (revisión R1b: la base de dpkg o rpm la puede editar root; lo que vale es el sello). dpkg: el paquete
+    «signed» en el sello, su kubelet.md5sums el sellado y el md5 de `exe` el de esa lista; rpm: `rpmtrust.intact`, la
+    cabecera instalada verificada con las llaves fijadas (la que dnf importó de pkgs.k8s.io, cuando alguien con cuenta
+    la acepta) y el resumen de `exe` el de esa cabecera. Sin procesos. En caché mientras no cambien el fichero ni el
+    sello."""
+    from arx.modules import pkgseal
     try:
         st = os.stat(exe)
     except OSError:
         return False
-    sig = (exe, st.st_ino, st.st_size, st.st_mtime_ns)
+    try:
+        seal = os.stat(pkgseal._path()).st_mtime_ns
+    except OSError:
+        seal = None
+    sig = (exe, st.st_ino, st.st_size, st.st_mtime_ns, seal)
     if _kubelet_pkg["sig"] == sig:
         return _kubelet_pkg["ok"]
     ok = False
     status_path = status_path or DPKG_STATUS
     if os.path.exists(status_path):
+        # dpkg: el paquete «signed» en el sello (verificado contra un índice firmado por una llave fijada; la de
+        # pkgs.k8s.io, cuando alguien con cuenta la acepta), su .md5sums el sellado y el md5 de `exe` el de esa lista
         info = info_dir or DPKG_INFO
         names = [n for n in (os.listdir(info) if os.path.isdir(info) else [])
                  if n.split(":", 1)[0].removesuffix(".md5sums") == "kubelet" and n.endswith(".md5sums")]
         rel = exe.lstrip("/")
-        for n in names:
+        for n in names if pkgseal.origin("kubelet") == "signed" else []:
+            if pkgseal.manifest_ok("kubelet", os.path.join(info, n)) is not True:
+                continue   # la lista no es la que selló pkgseal
             for line in textlines(_read(os.path.join(info, n)) or ""):
                 digest, _, path = line.partition("  ")
                 if path.strip() == rel:
                     ok = _file_digest(exe, "md5") == digest.strip()
                     break
     else:
+        # rpm (revisión H6 de pkgtofu): pkgseal no guarda registros de paquetes aquí; lo que vale es la cabecera
+        # instalada, verificada con las llaves fijadas, y el resumen de `exe` en ella (rpmtrust.intact hace las dos)
         try:
-            from arx.modules import rpmdb
-            d = rpmdb.db()
-            h = d.header_of("kubelet") if d is not None else None
-            if h is not None:
-                entry = next((f for f in h.files() if f.path == exe), None)
-                ok = entry is not None and bool(entry.digest) and \
-                    rpmdb._digest(exe, h.digest_algo()) == entry.digest
+            from arx.modules import rpmtrust
+            ok = rpmtrust.intact(exe, "kubelet") is True
         except Exception:  # noqa: BLE001
             ok = False
     _kubelet_pkg.update(sig=sig, ok=ok)
@@ -1238,7 +1255,7 @@ def effective_slice_writer(now: float | None = None) -> str | None:
         st = selfprotect.ask_gate({"op": "status"})
         if isinstance(st, dict) and "slice_writer" in st:
             who = st.get("slice_writer") or None
-        elif st is None and (accounts.gate_was_ruling() or accounts.governs_mark()):
+        elif st is None and (accounts.gate_was_ruling() or accounts.governed()):   # R2b: con cuentas, nunca el disco
             who = None
         else:
             who = slice_writer()

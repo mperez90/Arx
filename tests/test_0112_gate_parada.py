@@ -869,6 +869,22 @@ class TheSlicesAbove(_Env):
         held.close()
         self.assertEqual(held.keep(floor), [])
 
+    def test_it_writes_first_and_does_the_expensive_part_after(self):
+        import threading
+        from arx.modules import gate
+        order = []
+        held = gate.HeldSliceLimits("/nonexistent")
+        held.in_unit, held.floor = True, {"memory.high": 1 << 30}
+        held.keep = lambda floor, skip: order.append(("keep", floor)) or ["system.slice/memory.high=8388608"]
+        held.refresh = lambda accepted: order.append(("refresh", accepted))
+        k = SimpleNamespace(cfg={"protect": {"enabled": True}}, unlocked_until=0.0, lock=threading.Lock(), events=[],
+                            auth={})
+        with mock.patch.object(gate, "keep_own_limits", lambda *a, **kw: order.append(("own",)) or []), \
+                mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: self.fail("no abre nada en la vuelta")):
+            gate._keep_limits(k, held)
+        self.assertEqual([x[0] for x in order], ["keep", "refresh", "own"])
+        self.assertEqual([e["action"] for e in k.events], ["self_slice_limits_restored"])
+
     def test_what_kubelet_writes_is_left(self):
         root, sl, unit = self.cg()
         with open(os.path.join(sl, "memory.max"), "w") as f:
@@ -963,6 +979,23 @@ class TheLimitsAnAccountAccepts(_Env):
         self.assertEqual([e["action"] for e in k.events], ["self_slice_limits_restored"])
         f = selfprotect.findings(k.events)
         self.assertEqual([(x["sev"], x["kind"]) for x in f], [("crit", "self_tamper")])
+
+    def test_it_waits_until_systemd_wrote_them(self):
+        self.assertTrue(selfprotect._same_limit("max", None))
+        self.assertTrue(selfprotect._same_limit(str((768 << 20) - 4096), 768 << 20))   # en páginas
+        self.assertFalse(selfprotect._same_limit(str(512 << 20), 768 << 20))
+        self.assertEqual(selfprotect.unit_caps("[Service]\nMemoryMax=512M\nTasksMax=64\n")["memory.max"], 512 << 20)
+        unit = os.path.join(self.d, "cg", "arx-gate.service")
+        os.makedirs(unit)
+        with open(os.path.join(unit, "memory.max"), "w") as f:
+            f.write(str(512 << 20))
+        want = {"memory.max": 768 << 20, "memory.high": None, "pids.max": 64}
+        with mock.patch.object(selfprotect, "CGROUP", os.path.dirname(unit)), \
+                mock.patch.object(selfprotect, "expected_limits", lambda u, p: want):
+            self.assertFalse(selfprotect._wait_limits("arx-gate.service", {}, timeout=0.3))
+            with open(os.path.join(unit, "memory.max"), "w") as f:
+                f.write(str(768 << 20))
+            self.assertTrue(selfprotect._wait_limits("arx-gate.service", {}, timeout=0.3))
 
     def test_the_command_says_what_is_wrong_before_asking(self):
         from types import SimpleNamespace as NS

@@ -305,7 +305,8 @@ class GuardianLeavesTheRelay(unittest.TestCase):
                 (selfprotect, "probe_outsider", lambda path: self.fake.get(path)),
                 (selfprotect, "_set_not_arx_seen", lambda path, why: self.calls.append(("not arx", path))),
                 (selfprotect, "_release_gate_backend", lambda path: self.calls.append(("release", path))),
-                (selfprotect, "_relay_failed", lambda paths, why: self.calls.append(("failed", why)))):
+                (selfprotect, "_relay_failed", lambda paths, why: self.calls.append(("failed", why))),
+                (selfprotect, "_guard_registered", lambda path: path in sets)):
             p = mock.patch.object(obj, name, fn)
             p.start()
             self.addCleanup(p.stop)
@@ -340,11 +341,20 @@ class GuardianLeavesTheRelay(unittest.TestCase):
         self.leave("package", None)
         self.assertEqual(self.calls, [("not arx", SET2), ("start", [SET])])
 
-    def test_a_set_someone_else_still_holds_needs_no_relay(self):
-        self.k.update(31, bpflsm.who_key(77, bpflsm.ROLE_GATE, 5), b"\1\0\0\0")          # un gate muerto, p. ej.
-        self.leave("package", None)
+    def test_a_set_someone_else_alive_still_holds_needs_no_relay(self):
+        self.k.update(31, bpflsm.who_key(77, bpflsm.ROLE_GATE, 5), b"\1\0\0\0")
+        with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 5) if pid == 77 else
+                               ((1, self.ME[1]) if pid == self.ME[0] else None)):
+            self.leave("package", None)
         self.assertEqual(self.calls, [])
         self.assertIn(struct.pack("<I", 0), self.k.m[32])
+
+    def test_a_dead_holder_does_not_hold_it(self):
+        """Lab de relevo: un gate que salió sin dejar su registro (el tope de la parada) no sujeta el conjunto; sin el
+        relevo, el gate nuevo de la actualización lo esperaba hasta reiniciar."""
+        self.k.update(31, bpflsm.who_key(77, bpflsm.ROLE_GATE, 5), b"\1\0\0\0")          # ya no vive
+        self.leave("package", None)
+        self.assertEqual(self.calls, [("start", [SET])])
 
     def test_without_the_relay_the_backend_stops_denying_before_the_guardian_goes(self):
         self.leave("package", "systemd-run: failed")
