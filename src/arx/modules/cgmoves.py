@@ -115,7 +115,7 @@ class Moves:
             raise
         disp.on(bpfring.KIND_CGROUP_ATTACH, lambda raw: self._one(raw, handle))
         if lost is not None:
-            disp.on_lost(lambda _n: lost())
+            disp.on_lost(lambda _n: lost(), key=bpfring.KIND_CGROUP_ATTACH)
         self.watched: dict[int, int] = {}
 
     @staticmethod
