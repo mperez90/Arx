@@ -499,9 +499,14 @@ every Arx.
   is stopped the same way.
 - **The content of every program that gives privileges is checked on every run.** Set-uid and set-gid programs and
   files with capabilities, learned or not, are read the way the kernel reads them and compared with what their package
-  installed or with the disk, never with a date. If it is another program, the alert is critical and the process of an
-  account that does not administer is stopped; in `prevent` mode the gate refuses it before it runs. A package update
-  is not an alert.
+  installed or with the disk, never with a date. If it is another program, the alert is critical, the process of an
+  account that does not administer is stopped, and Arx drops the file from the kernel's memory so that the next run
+  reads the disk again. In `prevent` mode it is compared before it runs, for every account and in a thread of its own,
+  and a program that does not match is refused to everybody, root included, until it matches. A package update is not an
+  alert. `arx doctor` has a `privileged` line.
+- **A set-uid program explains the root it got from its own load, and nothing else.** Arx follows the order of the
+  kernel's notices: a root that comes after the program was loaded without its privileges, or that is not followed by
+  the end of the load, has no reason and is stopped at once.
 - **With the bpf LSM, the kernel refuses** becoming root through an abused capability to sessions that do not
   administer and to services (a capability learned in the baseline or installed by a verified package is let through),
   and taking a sensitive group (disk, docker, shadow, sudo…) or loading a BPF program to sessions that do not
