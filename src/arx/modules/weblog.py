@@ -61,6 +61,7 @@ _state = {"mode": "off", "fd": -1, "marked": {}, "dirs": {}, "overflow": 0, "tol
           "verdicts": {}}
 _reads: dict[str, list[float]] = {}     # registro → [lectura anterior, última lectura]
 _foreign: dict[str, list[float]] = {}   # registro → cuándo escribió alguien que no es de confianza
+_unattributed: dict[str, list[float]] = {}   # registro → cuándo escribió algo que no se pudo atribuir
 _pending: list[dict] = []               # los avisos que aún no ha recogido el barrido
 _trusted_pids: dict[int, dict] = {}     # pid de confianza → {"start": arranque, "alive": cuándo se le vio vivo}
 # pid → [(«exec», {"start", "ruid", "euid", "exe", "at"}) | («exit», cuándo)] de los últimos EXEC_KEEP_S (lo apunta
@@ -89,6 +90,8 @@ def start(libc=None) -> bool:
         _state["mode"] = "unavailable"
         return False
     _state.update(fd=fd, mode="on", marked={}, dirs={}, pidfd=pidfd)
+    from arx.modules import webopen
+    webopen.start()   # quién abre los registros, visto por el núcleo; sin él, el registro por exec
     return True
 
 
@@ -119,6 +122,9 @@ def watch(paths, libc=None, now: float | None = None) -> int:
         d = os.path.dirname(path)
         if _state["dirs"].get(d) and _state["marked"].get(path) is None:
             _state["marked"][path] = _state["dirs"][d]["since"]
+    if n:
+        from arx.modules import webopen
+        webopen.set_dirs(list(_state["dirs"]))
     return n
 
 
@@ -434,6 +440,59 @@ def exec_of(pid: int, now: float | None = None) -> dict | None:
     return dict(rec)
 
 
+def opener_of(pid: int, now: float | None = None) -> dict | None:
+    """Quién era un proceso que ya salió, por lo que el núcleo vio al abrir para escribir un registro (webopen): solo
+    con UNA apertura de ese número en los últimos EXEC_KEEP_S, sin que el conector de procesos viera salir antes a
+    otro con ese número (el que escribió pudo ser ese) y sin avisos perdidos del conector desde entonces."""
+    from arx.modules import webopen
+    now = time.time() if now is None else now
+    recs = [r for r in webopen.openers_of(pid) if 0 <= now - r["at"] <= EXEC_KEEP_S]
+    if len(recs) != 1:
+        return None
+    rec = recs[0]
+    if _execs_lost[0] and _execs_lost[0] >= rec["at"] - EXEC_KEEP_S:
+        return None
+    with _lock:
+        evs = list(_execs.get(pid, []))
+    if any(k == "exit" and v < rec["at"] for k, v in evs):
+        return None
+    return {**rec, "exe": exe_by_inode(rec.get("exe_dev"), rec.get("exe_ino"))}
+
+
+_exe_names: dict = {}   # (dispositivo del núcleo, inodo) → ruta del ejecutable (o None)
+EXE_DIRS = ("/usr/sbin", "/usr/bin", "/sbin", "/bin", "/usr/local/sbin", "/usr/local/bin", "/usr/libexec")
+
+
+def exe_by_inode(kdev: int | None, ino: int | None) -> str | None:
+    """La ruta de un ejecutable por su inodo (lo que guarda el núcleo de quien abrió el registro), buscada entre los
+    programas del sistema y recordada; «inodo dev:ino» si no está ahí."""
+    if not ino:
+        return None
+    key = (kdev, ino)
+    if key not in _exe_names:
+        from arx.modules import bpflsm
+        found = None
+        for d in EXE_DIRS:
+            try:
+                with os.scandir(d) as it:
+                    for e in it:
+                        try:
+                            st = e.stat(follow_symlinks=False)
+                        except OSError:
+                            continue
+                        if st.st_ino == ino and bpflsm.kernel_dev(st.st_dev) == kdev:
+                            found = e.path
+                            break
+            except OSError:
+                continue
+            if found:
+                break
+        while len(_exe_names) >= 256:
+            _exe_names.pop(next(iter(_exe_names)))
+        _exe_names[key] = found
+    return _exe_names[key] or f"inode {kdev}:{ino}"
+
+
 def note_event(pid: int, path: str, now: float | None = None, proc: str = "/proc", listeners=None,
                exe_stat=None, opened: bool = False, exited: bool = False) -> str:
     """Un aviso de escritura (o de apertura, `opened`) en un registro. Devuelve el veredicto. `exited`: el núcleo dijo
@@ -446,13 +505,13 @@ def note_event(pid: int, path: str, now: float | None = None, proc: str = "/proc
     else:
         verdict, info = writer(pid, proc, listeners, exe_stat)
     if verdict == "unknown":
-        # ya salió: quién era, por su exec reciente. Root de verdad (real y efectivo) escribe donde quiera; de otra
-        # cuenta, se sigue sin poder decir quién (un hijo de un servidor no hace exec)
-        rec = exec_of(pid, now)
+        # ya salió: quién era, por lo que vio el núcleo al abrirlo (webopen) o por su exec reciente. Root de verdad
+        # (real y efectivo) escribe donde quiera; de otra cuenta, sin atribuir, pero el aviso dice lo que se sabe
+        rec = opener_of(pid, now) or exec_of(pid, now)
         if rec and rec["ruid"] == 0 and rec["euid"] == 0:
             return "trusted"
         if rec:
-            info.update(exe=rec.get("exe"), uid=rec.get("euid"))
+            info.update(exe=rec.get("exe"), uid=rec.get("euid"), comm=rec.get("comm"))
     if opened and verdict != "trusted":
         w = _opened_for_write(pid, path, proc) if not exited else None
         if w is False:
@@ -473,8 +532,8 @@ def note_event(pid: int, path: str, now: float | None = None, proc: str = "/proc
         # confianza
         return "trusted"
     if verdict != "trusted":
-        with _lock:
-            lst = _foreign.setdefault(path, [])
+        with _lock:   # lo de otro proceso anula el tramo; lo que no se pudo atribuir solo le baja la confianza
+            lst = (_foreign if verdict == "foreign" else _unattributed).setdefault(path, [])
             lst.append(now)
             del lst[:-64]
         boxed = any(x in str(info.get("cgroup") or "") for x in ("/docker-", "containerd", "libpod-", "kubepods"))
@@ -566,7 +625,7 @@ def drain(now: float | None = None) -> int:
                 _state["overflow"] += 1
                 with _lock:
                     for p in list(_state["marked"]):
-                        _foreign.setdefault(p, []).append(now)   # se perdieron avisos: nada de ese tramo se fía
+                        _unattributed.setdefault(p, []).append(now)   # se perdieron avisos: sin atribuir
                 continue
             if efd < 0:
                 continue
@@ -637,8 +696,20 @@ def trusted(path: str | None, now: float | None = None, sleep=time.sleep) -> boo
     drain()
     with _lock:
         hits = [t for t in _foreign.get(path, []) if t >= span[0]]
-        _foreign[path] = [t for t in _foreign.get(path, []) if now - t <= FOREIGN_KEEP_S]
+        for d in (_foreign, _unattributed):
+            d[path] = [t for t in d.get(path, []) if now - t <= FOREIGN_KEEP_S]
     return not hits
+
+
+def doubtful(path: str | None) -> bool:
+    """¿Escribió en el último tramo de `path` algo que no se pudo atribuir (salió antes de verlo y el núcleo no dijo
+    quién lo abrió, o se perdieron avisos)? No anula el tramo: le baja la confianza (webrce: el régimen limitado y la
+    cuenta de lo que el núcleo vio de esa dirección). Llamar después de trusted(), que drena."""
+    if not watched(path):
+        return False
+    with _lock:
+        span = _reads.get(path)
+        return bool(span) and any(t >= span[0] for t in _unattributed.get(path, []))
 
 
 def inprocess(proc: str = "/proc", now: float | None = None) -> bool:
@@ -676,16 +747,26 @@ def findings(now: float | None = None) -> list[dict]:
     while _pending:
         e = _pending.pop(0)
         if e.get("verdict") == "unknown":
-            detail = tr("a short-lived process (pid {pid}) wrote into the web server's access log {path} and exited "
-                        "before it could be identified", pid=e.get("pid"), path=e["path"])
+            from arx.redact import printable
+            if e.get("exe") or e.get("comm"):   # rev-caza-012d (W1): lo que el núcleo vio al abrirlo
+                try:
+                    who = pwd.getpwuid(int(e.get("uid"))).pw_name
+                except (KeyError, TypeError, ValueError):
+                    who = str(e.get("uid"))
+                detail = tr("{comm} ({exe}, pid {pid}, account {user}) opened or wrote the web server's access log "
+                            "{path} and exited before Arx could check it", comm=printable(e.get("comm") or "?"),
+                            exe=printable(e.get("exe") or "?"), pid=e.get("pid"), user=who, path=e["path"])
+            else:
+                detail = tr("a process that already exited (pid {pid}) opened or wrote the web server's access log "
+                            "{path} and could not be identified", pid=e.get("pid"), path=e["path"])
             if e.get("minutes"):
-                detail += tr(" · it has been writing into it for {m} min: blocks from this log stay off while it does",
-                             m=e["minutes"])
+                detail += tr(" · it has been happening for {m} min", m=e["minutes"])
             out.append({
                 "sev": "crit" if e.get("minutes") else "med", "kind": "web_log_forged",
                 "detail": detail,
-                "why": tr("only the web server writes its access log; nothing from that part of the log is acted upon"),
-                "target": {"path": e["path"], "pid": e.get("pid")},
+                "why": tr("only the web server writes its access log; while this is not explained, blocks from that part "
+                          "of the log are limited to what the kernel saw from each address"),
+                "target": {"path": e["path"], "pid": e.get("pid"), **({"exe": e["exe"]} if e.get("exe") else {})},
                 "fp_key": f"web_log_forged|{e['path']}|exited" + ("|sustained" if e.get("minutes") else "")})
             continue
         try:

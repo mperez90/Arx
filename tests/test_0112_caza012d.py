@@ -44,7 +44,8 @@ class TrustIsNotANumber(unittest.TestCase):
         self.gone(10)                                                  # el worker salió hace una hora
         with mock.patch.object(weblog, "_reuse_ttl", lambda: 5.0):
             self.assertEqual(self.note(10, t0 + 3600), "unknown")      # otro con su número, que escribe y sale
-        self.assertTrue(weblog._foreign.get(LOG))                      # ese tramo no acusa a nadie
+        self.assertTrue(weblog._unattributed.get(LOG))                 # sin atribuir: ese tramo baja de confianza
+        self.assertFalse(weblog._foreign.get(LOG))                     # pero no se da por escrito por otro
 
     def test_w1_a_worker_that_exits_in_a_reload_is_still_trusted_and_says_nothing(self):
         t0 = time.time()
@@ -130,14 +131,14 @@ class WhoOpenedAndLeft(unittest.TestCase):
         self.leave(500)
         self.assertEqual(self.note(500, exited=True), "trusted")
         self.assertEqual(self.note(500, opened=True, exited=True), "trusted")
-        self.assertFalse(weblog._foreign.get(LOG))                    # el tramo sigue acusando (el ataque cuenta)
+        self.assertFalse(weblog._foreign.get(LOG) or weblog._unattributed.get(LOG))   # el tramo sigue acusando
         self.assertEqual(weblog._pending, [])
 
     def test_w1_another_account_that_writes_and_exits_is_still_unknown_with_what_it_ran(self):
         self.exec_(501, 33, "/usr/bin/bash")
         self.leave(501)
         self.assertEqual(self.note(501, exited=True), "unknown")
-        self.assertTrue(weblog._foreign.get(LOG))
+        self.assertTrue(weblog._unattributed.get(LOG))
         self.assertEqual(weblog._pending[0].get("exe"), "/usr/bin/bash")
 
     def test_w1_a_setuid_program_launched_by_another_account_is_not_root(self):
