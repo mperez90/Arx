@@ -286,6 +286,30 @@ class TheWholeActor(Base):
         self.assertFalse(self.frozen(1001))
         self.assertIn((901, signal.SIGSTOP), self.signals)
 
+    def test_unlocking_the_account_releases_it_and_keeps_the_flagged_processes(self):
+        self.attack(1001, 1001, self.slice(1001))
+        n = len(self.signals)
+        self.assertIn("bob", r.thaw_account("bob"))
+        self.assertFalse(self.frozen(1001))
+        self.assertEqual(self.signals[n:], [])
+        self.assertFalse([b for b in r._load_blocks() if b["revert"]["tool"] == "acct_freeze"])
+        self.assertIsNone(r.thaw_account("bob"))
+
+    def test_what_arx_froze_without_a_record_is_released_at_start(self):
+        marks = {}
+        self.slice(1001), self.slice(1002)
+        with mock.patch.object(os, "setxattr", lambda p, k, v: marks.__setitem__(p, v), create=True), \
+                mock.patch.object(os, "getxattr", lambda p, k: marks.get(p, b""), create=True), \
+                mock.patch.object(os, "removexattr", lambda p, k: marks.pop(p, None), create=True):
+            r._freeze_slice("user.slice/user-1001.slice", 1001, True)
+            with open(f"{self.fs}/user.slice/user-1002.slice/cgroup.freeze", "w") as f:
+                f.write("1")                                    # la congeló otro (systemctl freeze)
+            self.assertEqual([o["unit"] for o in r.sweep_frozen_accounts()], ["user-1001.slice"])
+            self.assertEqual((self.frozen(1001), self.frozen(1002)), (False, True))
+            self.attack(1001, 1001, "user.slice/user-1001.slice/session-4.scope")
+            self.assertEqual(r.sweep_frozen_accounts(), [])     # con registro, sigue
+            self.assertTrue(self.frozen(1001))
+
     def test_it_thaws_on_its_own(self):
         self.attack(1001, 1001, self.slice(1001))
         r.expire_blocks(NOW + timedelta(minutes=61))

@@ -581,6 +581,40 @@ def _outside_slice(uid: int) -> list[tuple[int, int]]:
     return out
 
 
+def thaw_account(user: str) -> str | None:
+    """Suelta la porción congelada de una cuenta (al desbloquearla): sus procesos señalados siguen retenidos."""
+    with config.locked():
+        blocks = blocking._load_blocks()
+        mine = [b for b in blocks if not b.get("intent") and (b.get("revert") or {}).get("tool") == "acct_freeze"
+                and b["revert"].get("user") == user]
+        done = [d for b in mine if (d := actuators._apply_revert(b["revert"]))]
+        if len(done) == len(mine) and mine:
+            blocking._save_blocks([b for b in blocks if b not in mine])
+    return done[0] if done else None
+
+
+def sweep_frozen_accounts() -> list[dict]:
+    """Las porciones que congeló Arx (su marca en el cgroup) y que ningún bloqueo ni intención nombra: se sueltan."""
+    out = []
+    base = _slice_path(0).rsplit("/", 1)[0]
+    try:
+        names = sorted(os.listdir(f"{freezer.CGROUP_FS}/{base}"))
+    except OSError:
+        return out
+    for name in names:
+        m = _USER_SLICE_RE.match(f"user.slice/{name}")
+        path = f"{base}/{name}"
+        if not m or not freezer._frozen_by_arx(path):
+            continue
+        with config.locked():
+            named = {str((b.get("revert") or {}).get("cgroup")) for b in blocking._load_blocks() + intents._load_intents()
+                     if isinstance(b, dict) and isinstance(b.get("revert"), dict)
+                     and b["revert"].get("tool") == "acct_freeze"}
+            if path not in named and freezer._freeze_slice(path, int(m.group(1)), False):
+                out.append({"what": "account", "unit": name})
+    return out
+
+
 def hold_account(user: str, findings: list[dict], cfg: dict | None = None, now=None) -> str:
     """Una intrusión confirmada cuando ya no caben más contenciones de cuentas en la hora: la contención reversible del
     actor (sus procesos señalados y, si se puede, la cuenta entera), en vez de solo esperar. Devuelve lo hecho."""

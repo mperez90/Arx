@@ -587,6 +587,7 @@ def _freeze_cgroup(path: str, on: bool) -> bool:
 
 
 CGROUP_FS = "/sys/fs/cgroup"
+_FROZEN_MARK = "trusted.arx_frozen"
 _ACCT_SLICE_RE = re.compile(r"(?:[A-Za-z0-9@_.:\\-]{1,200}/){0,8}user\.slice/user-(\d{1,10})\.slice")
 
 
@@ -605,8 +606,22 @@ def _freeze_slice(path: str, uid: int, on: bool) -> bool:
             return False
         with open(target, "w") as f:
             f.write("1" if on else "0")
-        return True
     except OSError:
+        return False
+    try:   # quién la congeló, en el propio cgroup: sin registro que la nombre, el guardián la suelta al arrancar
+        if on:
+            os.setxattr(f"{CGROUP_FS}/{path}", _FROZEN_MARK, b"1")
+        else:
+            os.removexattr(f"{CGROUP_FS}/{path}", _FROZEN_MARK)
+    except (OSError, AttributeError):
+        pass   # un núcleo sin atributos en cgroup2, o ya sin marca
+    return True
+
+
+def _frozen_by_arx(path: str) -> bool:
+    try:
+        return os.getxattr(f"{CGROUP_FS}/{path}", _FROZEN_MARK) == b"1" and _cgroup_frozen(path)
+    except (OSError, AttributeError):
         return False
 
 
