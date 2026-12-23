@@ -189,6 +189,15 @@ def _schema() -> dict[str, dict]:
         "remote.breakglass_delay_min": {"type": "int", "min": 5, "max": 240, "default": 15,
                                         "doc": tr("minutes a sensitive change requested from outside waits, so you can cancel it")},
         # 0.1.2 (03-H11): la evidencia no llena el disco
+        # 0.1.3 (F2): the per-account action log
+        "actions.enabled": {"type": "bool", "default": True, "harden": [True],
+                            "doc": tr("record what each account does on the server (arx users actions)")},
+        "actions.retention_days": {"type": "int", "min": 7, "max": 3650,
+                                   "default": _d("actionlog", "RETENTION_DAYS", 90),
+                                   "doc": tr("days the account action log keeps; Arx reminds you every 8 days and "
+                                             "asks before deleting")},
+        "actions.max_mb": {"type": "int", "min": 16, "max": 65536, "default": _d("actionlog", "MAX_MB", 256),
+                           "doc": tr("size cap of the account action log (MiB): past it, the oldest day goes")},
         "vault.quota_mb": {"type": "int", "min": 64, "max": 1 << 20, "default": _d("response", "VAULT_QUOTA_MB", 2048),
                            "doc": tr("space Arx's vault may use for evidence, in MB (the backups of watched files "
                                      "do not count)")},

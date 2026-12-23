@@ -14,6 +14,7 @@ detección por anomalía de la baseline.
 """
 from __future__ import annotations
 
+import collections
 import contextlib
 import errno
 import glob
@@ -57,7 +58,15 @@ CFG_WATCH = ["/etc/apt", "/etc/yum.repos.d", "/etc/dnf", "/etc/pki/rpm-gpg",   #
              "/etc/logrotate.conf", "/etc/logrotate.d", "/etc/default/grub", "/etc/default/grub.d", "/etc/grub.d",
              "/etc/kernel/cmdline", "/etc/polkit-1/rules.d", "/etc/NetworkManager/dispatcher.d", "/etc/dhcp",
              "/etc/network", "/etc/ppp", "/etc/networkd-dispatcher", "/etc/security/pam_env.conf",
-             "/etc/environment.d", "/etc/ssh/sshrc", "/etc/gitconfig", "/etc/fstab"]
+             "/etc/environment.d", "/etc/ssh/sshrc", "/etc/gitconfig", "/etc/fstab",
+             # 0.1.3 (F2): who wrote these too, for the per-account action log
+             "/etc/ld.so.preload", "/etc/pam.d", "/etc/ssh/sshd_config", "/etc/ssh/sshd_config.d",
+             "/etc/sudo.conf", "/usr/local/bin", "/usr/local/sbin"]
+# 0.1.3 (F2): who ran the package manager. dpkg and apt open its lock for writing once per run; the record carries
+# the loginuid and session the kernel gave at login (inherited through sudo), so a package log line is attributed
+# to the run that held the lock when it was written
+PKG_KEY = "arx_pkg"
+PKG_LOCKS = ("/var/lib/dpkg/lock",)
 WRITERS_STATE = "cfg-writers.json"
 WRITERS_PER_PATH = 8
 WRITERS_PATHS = 2000
@@ -309,6 +318,7 @@ def _wanted_rules(canary_paths: list[str] | None = None) -> list[list[str]]:
     watches = [(p, "wa", "arx_ident") for p in IDENT_WATCH if os.path.exists(p)]
     watches += [(p, "wa", CFG_KEY) for p in CFG_WATCH + glob.glob("/home/*/.ssh") if os.path.exists(p)]
     watches += [(p, "rwa", "arx_canary") for p in (canary_paths or []) if os.path.exists(p)]
+    watches += [(p, "w", PKG_KEY) for p in PKG_LOCKS if os.path.exists(p)]   # 0.1.3 (F2)
     try:   # 0.1.2 · canarios (R5): la llave de los cebos con eco; su lectura por otro que Arx avisa (y la rota)
         from arx.modules import canaryecho
         watches += [(p, "rwa", CANARYKEY_KEY) for p in canaryecho.key_paths() if os.path.exists(p)]
@@ -746,7 +756,7 @@ def _audit_poll(now: float | None = None) -> None:
     for text in lines:
         if text.startswith("type=SYSCALL") and ' key="arx_' in text:
             k, e = _AUDIT_KEY.search(text), _AUDIT_EVENT.search(text)
-            if k and e and (k.group(1) in AUDIT_KEYS or k.group(1) == CANARYKEY_KEY):
+            if k and e and (k.group(1) in AUDIT_KEYS or k.group(1) in (CANARYKEY_KEY, PKG_KEY)):
                 keyed[e.group(0)] = k.group(1)
         elif text.startswith("type=LOGIN "):   # 0.1.2 · cobertura-kernel (S5): quién cambia un loginuid (sin regla)
             # H9 (campo rc3): con el SYSCALL de su mismo evento (el `exe` lo pone el núcleo en ese instante); solo el
@@ -754,6 +764,10 @@ def _audit_poll(now: float | None = None) -> None:
             e = _AUDIT_EVENT.search(text)
             if e:
                 logins[e.group(0)] = [text]
+        elif text.startswith(_ACTION_PREFIXES):   # 0.1.3 (F2): sudo, su, the account tools and rpm
+            rec = _user_record(text)
+            if rec is not None:
+                _action_pending.append(rec)
     if logins:
         for text in lines:
             e = _AUDIT_EVENT.search(text) if text.startswith("type=SYSCALL") else None
@@ -770,6 +784,11 @@ def _audit_poll(now: float | None = None) -> None:
                 grouped.setdefault(e.group(0), []).append(text)
         changed = False
         for event_id, records in grouped.items():
+            if keyed[event_id] == PKG_KEY:   # 0.1.3 (F2): only for the action log, never a finding
+                rec = _pkglock_record(records)
+                if rec is not None:
+                    _action_pending.append(rec)
+                continue
             if keyed[event_id] in _WRITER_KEYS:
                 changed |= _note_writer(records)
             if keyed[event_id] == CFG_KEY:
@@ -814,6 +833,7 @@ def _note_writer(records: list[str]) -> bool:
     """Apunta quién escribió cada ruta de un evento de auditd (SYSCALL + CWD + PATH). True si apuntó algo."""
     sc, cwd, names, at = {}, "", [], None
     kinds: dict[str, set] = {}
+    inos: dict[str, str] = {}
     for line in records:
         e = _AUDIT_EVENT.search(line)
         if e and at is None:
@@ -827,6 +847,8 @@ def _note_writer(records: list[str]) -> bool:
             if fields["name"] not in kinds:
                 names.append(fields["name"])
             kinds.setdefault(fields["name"], set()).add(fields.get("nametype", ""))
+            if fields.get("nametype") != "DELETE" and fields.get("inode"):
+                inos[fields["name"]] = fields["inode"]   # 0.1.3 (F2): the exact file that was written
     if not sc or sc.get("success") != "yes" or not names:
         return False
     serial = None
@@ -837,13 +859,14 @@ def _note_writer(records: list[str]) -> bool:
             break
     who = {"at": at or time.time(), "serial": serial, "boot": _boot_id(), "exe": sc.get("exe", "?"), "comm": sc.get("comm", "?"),
            "pid": sc.get("pid", "?"), "ppid": sc.get("ppid", "?"), "uid": sc.get("uid", "?"),
-           "auid": sc.get("auid", "?"), "ses": sc.get("ses", "?")}
+           "auid": sc.get("auid", "?"), "ses": sc.get("ses", "?"), "euid": sc.get("euid", "?")}
     data = _writers_load()
     for name in names:
         path = os.path.normpath(name if name.startswith("/") or not cwd else os.path.join(cwd, name))
         # solo DELETE (rm, unlink, el origen de un mv): se borró, no se escribió. Un rename sobre un fichero existente
         # trae DELETE y CREATE del mismo nombre: eso es una escritura
-        data.setdefault(path, []).append({**who, "op": "delete"} if kinds.get(name) == {"DELETE"} else who)
+        data.setdefault(path, []).append({**who, "op": "delete"} if kinds.get(name) == {"DELETE"} else
+                                         {**who, "ino": inos[name]} if name in inos else who)
         del data[path][:-WRITERS_PER_PATH]
     return True
 
@@ -891,6 +914,72 @@ def poll_writers() -> None:
     except Exception as _err:  # noqa: BLE001 - sin autoría la integridad sigue funcionando
         vitals.swallowed("sensors.poll_writers", _err)
         pass
+
+
+# ── 0.1.3 (F2): the audit records the per-account action log reads ───────────
+# User-space records (sudo, su through PAM, useradd and its family, passwd, rpm) carry the loginuid and session that
+# the kernel adds to every message it receives: the identity of the session that ran the tool, which the tool cannot
+# choose. Only what changes something; USER_START only for su (every login and cron job also has one).
+_ACTION_TYPES = ("USER_CMD", "USER_START", "ADD_USER", "DEL_USER", "USER_MGMT", "ADD_GROUP", "DEL_GROUP", "GRP_MGMT",
+                 "USER_CHAUTHTOK", "CHUSER_ID", "CHGRP_ID", "ACCT_LOCK", "ACCT_UNLOCK", "SOFTWARE_UPDATE")
+_ACTION_PREFIXES = tuple(f"type={t} " for t in _ACTION_TYPES)
+ACTION_QUEUE_MAX = 4000
+_action_pending: collections.deque = collections.deque(maxlen=ACTION_QUEUE_MAX)
+_USER_KV = re.compile(r"""(\w+)=("(?:[^"\\]|\\.)*"|[^\s']+)""")
+_USER_FIELDS = ("pid", "uid", "auid", "ses", "op", "acct", "id", "grp", "exe", "res", "cmd", "cwd", "terminal", "sw",
+                "sw_type", "root_dir")
+_USER_HEX = ("cmd", "acct", "cwd", "grp", "exe")
+
+
+def _user_value(key: str, value: str) -> str:
+    if value.startswith('"'):
+        return value[1:-1]
+    if key in _USER_HEX and len(value) % 2 == 0 and re.fullmatch(r"(?:[0-9A-F]{2})+", value):
+        try:
+            return bytes.fromhex(value).decode("utf-8", "replace")
+        except ValueError:
+            return value
+    return value
+
+
+def _user_record(text: str) -> dict | None:
+    """One user-space audit record, as {type, t, serial, and its fields}; None if it is not one the log needs."""
+    e = _AUDIT_EVENT.search(text)
+    if not e:
+        return None
+    typ = text[5:text.find(" ")]
+    body = text.split("\x1d", 1)[0]
+    head, _sep, inner = body.partition(" msg='")
+    inner = inner.rsplit("'", 1)[0]
+    fields: dict = {}
+    for k, v in _USER_KV.findall(head) + _USER_KV.findall(inner):
+        if k in _USER_FIELDS and k not in fields:
+            fields[k] = _user_value(k, v)
+    if typ == "USER_START" and os.path.basename(fields.get("exe", "")) != "su":
+        return None
+    if typ == "SOFTWARE_UPDATE" and (fields.get("sw_type") != "rpm" or fields.get("root_dir") != "/"):
+        return None
+    return {"type": typ, "t": float(e.group(1)), "serial": e.group(2), **fields}
+
+
+def _pkglock_record(records: list[str]) -> dict | None:
+    """The package manager opened its lock: who (the SYSCALL record of that open)."""
+    for line in records:
+        if line.startswith("type=SYSCALL"):
+            f = {k: _audit_value(k, v) for k, v in _AUDIT_FIELD.findall(line)}
+            e = _AUDIT_EVENT.search(line)
+            if f.get("success") != "yes" or not e:
+                return None
+            return {"type": "PKGLOCK", "t": float(e.group(1)), "serial": e.group(2),
+                    **{k: f.get(k) for k in ("pid", "ppid", "uid", "euid", "auid", "ses", "exe", "comm")}}
+    return None
+
+
+def take_action_records() -> list[dict]:
+    """What the action log has not read yet (after `poll_writers`)."""
+    out = list(_action_pending)
+    _action_pending.clear()
+    return out
 
 
 def _audit_new(key: str) -> list[list[str]]:

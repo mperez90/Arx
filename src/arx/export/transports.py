@@ -375,7 +375,8 @@ def verify_signature(secret: bytes, body: bytes, header: str, tolerance_s: int =
 
 # ── correo ───────────────────────────────────────────────────────────────────
 def send_mail(host: str, port: int | None, security: str, sender: str, to: list[str], subject: str, body: str,
-              user: str | None = None, password: str | None = None, ca: str | None = None) -> None:
+              user: str | None = None, password: str | None = None, ca: str | None = None,
+              attachments: list | None = None) -> None:
     """SMTP con STARTTLS (587) o TLS directo (465), con el certificado verificado. Sin cifrar, solo a un relé local."""
     import smtplib
     from email.message import EmailMessage
@@ -396,6 +397,8 @@ def send_mail(host: str, port: int | None, security: str, sender: str, to: list[
     msg["Message-ID"] = make_msgid(domain=(sender.rpartition("@")[2] or None))
     msg["Auto-Submitted"] = "auto-generated"
     msg.set_content(body)
+    for name, data, maintype, subtype in attachments or ():   # 0.1.3 (F2): the expired action log, by mail
+        msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=name)
     port = int(port or (465 if security == "tls" else 587 if security == "starttls" else 25))
     try:
         if security == "tls":

@@ -825,8 +825,19 @@ def cmd_triage(args: argparse.Namespace) -> int:
 def cmd_users(args: argparse.Namespace) -> int:
     """0.1.3 (F1): quién puede entrar o actuar en el servidor, con su nivel de peligro y sus señales (solo lectura)."""
     from arx.modules import users
-    if getattr(args, "uaction", None) == "explain":
+    ua = getattr(args, "uaction", None)
+    if ua == "explain":
         return users.explain_cli(args.account, ai=not args.no_ai, as_json=getattr(args, "json", False))
+    if ua in ("actions", "retention", "expired"):   # 0.1.3 (F2): what each account did, and its retention
+        from arx.modules import actionlog
+        if ua == "actions" and args.verify:
+            return actionlog.verify_cli(as_json=getattr(args, "json", False))
+        if ua == "actions":
+            return actionlog.actions_cli(args.account, days=args.days, as_json=getattr(args, "json", False))
+        if ua == "retention":
+            return actionlog.retention_cli(args.days)
+        return actionlog.expired_cli(args.choice, to=args.to, output=args.output,
+                                     authorize=lambda perm, action: _account_ok(perm, action))
     return users.run_cli(as_json=getattr(args, "json", False), show_all=args.all)
 
 
@@ -1183,6 +1194,21 @@ def build_parser() -> argparse.ArgumentParser:
     p_ue.add_argument("account", help=tr("the account name"))
     p_ue.add_argument("--no-ai", action="store_true", help=tr("Arx's template, without asking the AI"))
     p_ue.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=tr("machine-readable output"))
+    # 0.1.3 (F2): the per-account action log
+    p_ua = usub.add_parser("actions", help=tr("what an account did on this server, with how sure Arx is (strong or "
+                                              "weak); without an account, a line per account"))
+    p_ua.add_argument("account", nargs="?", default=None, help=tr("the account name"))
+    p_ua.add_argument("--days", type=int, default=None, metavar="N", help=tr("only the last N days"))
+    p_ua.add_argument("--verify", action="store_true", help=tr("check that the log is whole: its chain, its files "
+                                                               "and its anchors in the incident log"))
+    p_ua.add_argument("--json", action="store_true", default=argparse.SUPPRESS, help=tr("machine-readable output"))
+    p_ur = usub.add_parser("retention", help=tr("how many days the action log keeps (90 by default), and changing it"))
+    p_ur.add_argument("--days", type=int, default=None, metavar="N", help=tr("keep N days (with your Arx account)"))
+    p_ux = usub.add_parser("expired", help=tr("what reached the retention: delete it, export it to a file or send "
+                                              "it by mail (Arx asks for the address)"))
+    p_ux.add_argument("choice", nargs="?", choices=["delete", "export", "mail"], default=None)
+    p_ux.add_argument("--to", default=None, metavar=tr("ADDRESS"), help=tr("mail: the address to send it to"))
+    p_ux.add_argument("-o", "--output", default=None, metavar=tr("FILE"), help=tr("export: the file to write (0600)"))
     p_rep = sub.add_parser("report", help=tr("what Arx finds on this server: intrusions, miners, backdoors, rootkits, "
                                              "files no package installed, ports and accounts, and what is clean"))
     p_rep.add_argument("--format", choices=["text", "md", "json", "pdf"], default="text",

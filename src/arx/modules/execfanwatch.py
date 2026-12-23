@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 
-from arx.modules import fanfd
+from arx.modules import fanfd, sessexec
 from arx.textio import textlines
 
 FAN_CLASS_NOTIF, FAN_CLASS_CONTENT, FAN_CLOEXEC, FAN_NONBLOCK = 0x0, 0x4, 0x1, 0x2
@@ -203,6 +203,8 @@ def _snapshot(efd: int, pid: int, root: str) -> dict | None:
                 _expire(_rejected, REJECTED_TTL_S, now, stamp=lambda v: v)
                 if len(_rejected) > REJECTED_MAX:
                     _rejected.popitem(last=False)
+            if "session-" in cg:   # 0.1.3 (F2): what a login session runs that changes the system
+                sessexec.note(efd, pid, cg)
         return None
     st = _stat(pid)
     if not st:

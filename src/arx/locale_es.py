@@ -11116,4 +11116,263 @@ ES = {
     "puts the new one in use":
         "un usuario del TPM es lo que instaló su paquete firmado, sin tocar; si actualizaste systemd, «systemctl "
         "daemon-reexec» pone en uso el nuevo",
+    # ── 0.1.3 · F2: el registro de acciones por cuenta ─────────────────────────────────────────────────────────────
+    "what an account did on this server, with how sure Arx is (strong or weak); without an account, a line per account":
+        "lo que hizo una cuenta en este servidor, con la certeza de Arx (fuerte o débil); sin cuenta, una línea por cuenta",
+    "only the last N days":
+        "solo los últimos N días",
+    "check that the log is whole: its chain, its files and its anchors in the incident log":
+        "comprobar que el registro está entero: su cadena, sus ficheros y sus anclas en el registro de incidentes",
+    "how many days the action log keeps (90 by default), and changing it":
+        "cuántos días guarda el registro de acciones (90 por defecto), y cambiarlo",
+    "keep N days (with your Arx account)":
+        "guardar N días (con tu cuenta de Arx)",
+    "what reached the retention: delete it, export it to a file or send it by mail (Arx asks for the address)":
+        "lo que llegó al plazo: borrarlo, exportarlo a un fichero o enviarlo por correo (Arx pregunta la dirección)",
+    "ADDRESS":
+        "DIRECCIÓN",
+    "mail: the address to send it to":
+        "correo: la dirección a la que enviarlo",
+    "export: the file to write (0600)":
+        "exportar: el fichero que se escribe (0600)",
+    "whoever hides what an account did edits its record: compare with the anchors (arx users actions --verify)":
+        "quien oculta lo que hizo una cuenta edita su registro: compáralo con las anclas (arx users actions --verify)",
+    "the kernel's audit record of the change names the login session":
+        "el registro de auditoría del núcleo de ese cambio nombra la sesión",
+    "the kernel's login identity of the process, read while it ran":
+        "la identidad de inicio de sesión que el núcleo da al proceso, leída mientras corría",
+    "the kernel's record says a service did it, not a login session":
+        "el registro del núcleo dice que lo hizo un servicio, no una sesión",
+    "tied to the exact file (device, inode and SHA-256)":
+        "atado al fichero exacto (dispositivo, inodo y SHA-256)",
+    "the package manager run of that session was the one running":
+        "la ejecución del gestor de paquetes de esa sesión era la que corría",
+    "the package manager's own audit record names the session":
+        "el registro de auditoría del propio gestor de paquetes nombra la sesión",
+    "the command names this exact object":
+        "la orden nombra este objeto exacto",
+    "inside the change window of an Arx account":
+        "dentro de la ventana de cambios de una cuenta de Arx",
+    "only the file owner":
+        "solo el dueño del fichero",
+    "only the file dates":
+        "solo las fechas del fichero",
+    "close in time to a command of that account":
+        "cerca en el tiempo de una orden de esa cuenta",
+    "only the package tool's own note":
+        "solo la nota de la propia herramienta de paquetes",
+    "no login session was running the package manager":
+        "ninguna sesión ejecutaba el gestor de paquetes",
+    "the process could not be pinned while it was read":
+        "no se pudo sujetar el proceso mientras se leía",
+    "before Arx was installed":
+        "antes de instalar Arx",
+    "no audit record of who wrote it":
+        "ningún registro de auditoría dice quién lo escribió",
+    "the account action log was replaced or deleted (another file at its path)":
+        "el registro de acciones por cuenta fue sustituido o borrado (otro fichero en su ruta)",
+    "the account action log was cut: it is shorter than Arx left it":
+        "el registro de acciones por cuenta fue recortado: es más corto de como lo dejó Arx",
+    "lines were added to the account action log by something other than Arx":
+        "algo que no es Arx añadió líneas al registro de acciones por cuenta",
+    "the end of the account action log was edited":
+        "se editó el final del registro de acciones por cuenta",
+    "a closed day of the account action log was changed or removed outside Arx":
+        "un día cerrado del registro de acciones por cuenta se cambió o se borró fuera de Arx",
+    "{user}, session {ses}":
+        "{user}, sesión {ses}",
+    "Arx · account action log: it keeps {d} days. What was recorded on {a} will be deleted on {b}, after you choose to delete, export or mail it. To keep it longer:  arx users retention --days N":
+        "Arx · registro de acciones por cuenta: guarda {d} días. Lo registrado el {a} se borrará el {b}, cuando elijas borrarlo, exportarlo o enviarlo por correo. Para guardarlo más tiempo:  arx users retention --days N",
+    "account action log anchored at line {n}":
+        "registro de acciones por cuenta anclado en la línea {n}",
+    "the account action log started a new chain: its state or its key was lost":
+        "el registro de acciones por cuenta empezó una cadena nueva: se perdió su estado o su llave",
+    "whoever wants to hide what an account did edits or removes its record":
+        "quien quiere ocultar lo que hizo una cuenta edita o borra su registro",
+    "installed package {package} {version}":
+        "instaló el paquete {package} {version}",
+    "upgraded package {package} from {before} to {version}":
+        "actualizó el paquete {package} de {before} a {version}",
+    "downgraded package {package} from {before} to {version}":
+        "bajó el paquete {package} de {before} a {version}",
+    "removed package {package} {before}":
+        "desinstaló el paquete {package} {before}",
+    "ran {path}, which no package installed":
+        "ejecutó {path}, que no instaló ningún paquete",
+    "created {path}":
+        "creó {path}",
+    "changed {path}":
+        "cambió {path}",
+    "deleted {path}":
+        "borró {path}",
+    "created the scheduled task {path}":
+        "creó la tarea programada {path}",
+    "changed the scheduled task {path}":
+        "cambió la tarea programada {path}",
+    "removed the scheduled task {path}":
+        "quitó la tarea programada {path}",
+    "created the unit {unit} ({path})":
+        "creó la unidad {unit} ({path})",
+    "changed the unit {unit} ({path})":
+        "cambió la unidad {unit} ({path})",
+    "removed the unit {unit} ({path})":
+        "quitó la unidad {unit} ({path})",
+    "enabled {unit}":
+        "activó {unit}",
+    "disabled {unit}":
+        "desactivó {unit}",
+    "masked {unit}":
+        "enmascaró {unit}",
+    "ran systemctl {verb} {unit}":
+        "ejecutó systemctl {verb} {unit}",
+    "added the SSH key {fingerprint} to {path}":
+        "añadió la llave SSH {fingerprint} a {path}",
+    "removed the SSH key {fingerprint} from {path}":
+        "quitó la llave SSH {fingerprint} de {path}",
+    "opened port {port}/{proto} ({exe})":
+        "abrió el puerto {port}/{proto} ({exe})",
+    "created the account {account} (uid {uid})":
+        "creó la cuenta {account} (uid {uid})",
+    "removed the account {account}":
+        "borró la cuenta {account}",
+    "changed the account {account}: {fields}":
+        "cambió la cuenta {account}: {fields}",
+    "added {account} to the group {group}":
+        "metió a {account} en el grupo {group}",
+    "took {account} out of the group {group}":
+        "sacó a {account} del grupo {group}",
+    "changed the password of {account}":
+        "cambió la contraseña de {account}",
+    "locked the account {account}":
+        "bloqueó la cuenta {account}",
+    "unlocked the account {account}":
+        "desbloqueó la cuenta {account}",
+    "changed the sudo rules in {path}":
+        "cambió las reglas de sudo en {path}",
+    "ran with sudo: {command}":
+        "ejecutó con sudo: {command}",
+    "switched to {account} with su":
+        "pasó a {account} con su",
+    "started the container {container} ({image})":
+        "arrancó el contenedor {container} ({image})",
+    "ran {tool} {verb}":
+        "ejecutó {tool} {verb}",
+    "the service {exe} (uid {uid}), no login session":
+        "el servicio {exe} (uid {uid}), sin sesión",
+    "{user} (no login session known)":
+        "{user} (sin sesión conocida)",
+    "Arx · account action log: what was recorded from {a} to {b} is {d} days old. Choose what to do with it: delete it, export it to a file or send it by mail (Arx asks for the address):  arx users expired. To keep it longer instead:  arx users retention --days N":
+        "Arx · registro de acciones por cuenta: lo registrado del {a} al {b} tiene {d} días. Elige qué hacer con ello: borrarlo, exportarlo a un fichero o enviarlo por correo (Arx te pregunta la dirección):  arx users expired. Para guardarlo más tiempo:  arx users retention --days N",
+    "strong":
+        "fuerte",
+    "weak":
+        "débil",
+    "▸ Arx: what {name} did ({n} action(s) · {s} strong · {w} weak · nothing is changed)":
+        "▸ Arx: lo que hizo {name} ({n} acción(es) · {s} fuerte(s) · {w} débil(es) · no se cambia nada)",
+    "\n  strong: the kernel's identity at that instant and the exact object; weak: shown, never undone on its own.":
+        "\n  fuerte: la identidad que da el núcleo en ese instante y el objeto exacto; débil: se enseña, nunca se deshace sola.",
+    "▸ Arx: the account action log keeps {d} days ({mb} MiB of at most {cap} MiB, {n} line(s)).":
+        "▸ Arx: el registro de acciones por cuenta guarda {d} días ({mb} MiB de {cap} MiB como mucho, {n} línea(s)).",
+    "▸ Arx: {n} day(s) of the account action log ({a} to {b}, {mb} MiB) reached its {d} days.":
+        "▸ Arx: {n} día(s) del registro de acciones por cuenta (del {a} al {b}, {mb} MiB) llegaron a sus {d} días.",
+    "✓ Sent to {to} and removed from the log.":
+        "✓ Enviado a {to} y quitado del registro.",
+    "✗ The account action log is not what Arx wrote:":
+        "✗ El registro de acciones por cuenta no es lo que escribió Arx:",
+    "the chain ends at line {n} but Arx wrote up to {m}":
+        "la cadena acaba en la línea {n} pero Arx escribió hasta la {m}",
+    "({n} more time(s), the last at {last})":
+        "({n} vez/veces más, la última a las {last})",
+    "(as root)":
+        "(como root)",
+    "change window of the Arx account {name}":
+        "ventana de cambios de la cuenta de Arx {name}",
+    "Arx · account action log of {host}, {a} to {b} ({i}/{n})":
+        "Arx · registro de acciones por cuenta de {host}, del {a} al {b} ({i}/{n})",
+    "The account action log of {host} from {a} to {b}, which reached its retention. It is attached, compressed (gzip, one JSON line per action, chained). Part {i} of {n}: join the parts in order before decompressing.":
+        "El registro de acciones por cuenta de {host} del {a} al {b}, que llegó a su plazo. Va adjunto, comprimido (gzip, una línea JSON por acción, encadenadas). Parte {i} de {n}: junta las partes en orden antes de descomprimir.",
+    "arx users actions needs root (the action log is Arx's, in its state directory)":
+        "arx users actions necesita root (el registro de acciones es de Arx, en su directorio de estado)",
+    "▸ Arx: what each account did ({n} recorded action(s) · nothing is changed)":
+        "▸ Arx: lo que hizo cada cuenta ({n} acción(es) registrada(s) · no se cambia nada)",
+    "\n  One account:  arx users actions <account>     Retention:  arx users retention":
+        "\n  Una cuenta:  arx users actions <cuenta>     Plazo:  arx users retention",
+    "  (the last {n}; all of them with --json, or fewer days with --days)":
+        "  (las últimas {n}; todas con --json, o menos días con --days)",
+    "  Arx has recorded nothing done by {name}.":
+        "  Arx no ha registrado nada hecho por {name}.",
+    "\n  Before Arx (only weak: what the system's records say; never undone on its own):":
+        "\n  Antes de Arx (solo débil: lo que dicen los registros del sistema; nunca se deshace solo):",
+    "  The oldest is from {a}.":
+        "  Lo más antiguo es del {a}.",
+    "  {n} day(s) reached the retention and wait for your choice:  arx users expired":
+        "  {n} día(s) llegaron al plazo y esperan tu decisión:  arx users expired",
+    "Nothing in the account action log has reached its {d} days.":
+        "Nada del registro de acciones por cuenta ha llegado a sus {d} días.",
+    "  What do you want to do with them?  delete · export (to a file) · mail (Arx asks for the address)":
+        "  ¿Qué quieres hacer con ellos?  delete (borrar) · export (a un fichero) · mail (por correo: Arx pregunta la dirección)",
+    "Choose delete, export or mail.":
+        "Elige delete (borrar), export (exportar) o mail (correo).",
+    "✓ Deleted. The chain keeps which days they were, with their SHA-256.":
+        "✓ Borrado. La cadena guarda qué días eran, con su SHA-256.",
+    "✓ Exported to {path} ({n} bytes, gzip) and removed from the log.":
+        "✓ Exportado a {path} ({n} bytes, gzip) y quitado del registro.",
+    "⚠ Arx has no mail server to send it through. Add one with  arx export add smtp <name> --host … --from …  and choose again; nothing was removed.":
+        "⚠ Arx no tiene un servidor de correo por el que enviarlo. Añade uno con  arx export add smtp <nombre> --host … --from …  y vuelve a elegir; no se ha quitado nada.",
+    "⚠ That is not a mail address: nothing was sent or removed.":
+        "⚠ Eso no es una dirección de correo: no se ha enviado ni quitado nada.",
+    "✓ The account action log is whole: {n} line(s) in {f} file(s), {a} anchor(s) in the incident log match.":
+        "✓ El registro de acciones por cuenta está entero: {n} línea(s) en {f} fichero(s), {a} ancla(s) del registro de incidentes coinciden.",
+    "line {n} is not the one anchored in the incident log on {at}":
+        "la línea {n} no es la que quedó anclada en el registro de incidentes el {at}",
+    "account action log: {n} day(s) removed ({how})":
+        "registro de acciones por cuenta: {n} día(s) quitado(s) ({how})",
+    "  Nothing recorded yet: Arx records what accounts do from the moment it guards the server.":
+        "  Aún no hay nada registrado: Arx registra lo que hacen las cuentas desde que vigila el servidor.",
+    "  {user}: {n} · strong {s} · weak {w} · last {last}":
+        "  {user}: {n} · fuertes {s} · débiles {w} · la última {last}",
+    "The retention goes from {a} to {b} days.":
+        "El plazo va de {a} a {b} días.",
+    "  The next day reaches it on {b}; Arx reminds you every 8 days and asks before deleting.":
+        "  El próximo día llega a él el {b}; Arx te lo recuerda cada 8 días y pregunta antes de borrar.",
+    "⚠ {path} already exists or is inside Arx's state: choose another file.":
+        "⚠ {path} ya existe o está dentro del estado de Arx: elige otro fichero.",
+    "⚠ The mail could not be sent ({err}): nothing was removed.":
+        "⚠ No se pudo enviar el correo ({err}): no se ha quitado nada.",
+    "{name} is missing":
+        "falta {name}",
+    "{name} is not what Arx closed (its SHA-256 changed)":
+        "{name} no es lo que cerró Arx (cambió su SHA-256)",
+    "a line without its seal in {name}":
+        "una línea sin su sello en {name}",
+    "line {n} comes after {m}: lines are missing or out of order":
+        "la línea {n} va después de la {m}: faltan líneas o están desordenadas",
+    "line {n} does not follow the one before it (edited or removed)":
+        "la línea {n} no sigue a la anterior (editada o quitada)",
+    "its crontab {path} was last changed":
+        "su crontab {path} cambió por última vez",
+    "{path} was last changed":
+        "{path} cambió por última vez",
+    "the oldest kept file continues {name}, which Arx's retention never removed":
+        "el fichero más antiguo que queda continúa {name}, que el plazo de Arx nunca quitó",
+    "  Which address should Arx send it to? ":
+        "  ¿A qué dirección lo envía Arx? ",
+    "  Your choice: ":
+        "  Tu decisión: ",
+    "  File to write ({default}): ":
+        "  Fichero que se escribe ({default}): ",
+    "apt says it asked to {op}: {pkgs}":
+        "apt dice que pidió {op}: {pkgs}",
+    "record what each account does on the server (arx users actions)":
+        "registrar lo que hace cada cuenta en el servidor (arx users actions)",
+    "days the account action log keeps; Arx reminds you every 8 days and asks before deleting":
+        "días que guarda el registro de acciones por cuenta; Arx lo recuerda cada 8 días y pregunta antes de borrar",
+    "size cap of the account action log (MiB): past it, the oldest day goes":
+        "tope de tamaño del registro de acciones por cuenta (MiB): pasado, se va el día más antiguo",
+    "{what} ({sure}: {why})":
+        "{what} ({sure}: {why})",
+    "Recorded: {n} action(s) ({s} strong, {w} weak), the last {last} · arx users actions {name}":
+        "Registrado: {n} acción(es) ({s} fuerte(s), {w} débil(es)), la última {last} · arx users actions {name}",
+    "{name} does not name the file before it as it is":
+        "{name} no nombra el fichero anterior tal como está",
 }

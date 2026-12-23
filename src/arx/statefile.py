@@ -189,6 +189,14 @@ _ENTRIES = (
     StateFile("guard_mode.json", "guard", run_overlay=True),
     StateFile("hardening.json", "hardening"),
     StateFile("human_cleared.json", "response"),
+    # 0.1.3 (F2): the per-account action log, its closed days, its chain, its key, its collector and its small copies
+    StateFile("actions.jsonl", "actionlog", shape="jsonl"),
+    StateFile("actions-{}.jsonl", "actionlog", shape="jsonl"),
+    StateFile("actions-{}.orphan", "actionlog", shape="jsonl"),
+    StateFile("actions-chain.json", "actionlog"),
+    StateFile("actions.key", "actionlog", shape="bin"),
+    StateFile("actions-state.json", "actionlog"),
+    StateFile("actions-vault", "actionlog", shape="dir"),
     StateFile("incidents-{}.jsonl", "logchain", shape="jsonl"),   # los tramos ya rotados del registro encadenado
     StateFile("incidents.jsonl", "response", shape="jsonl"),
     StateFile("integrity_bursts.json", "burst", run_overlay=True),

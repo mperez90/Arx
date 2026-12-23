@@ -4219,6 +4219,13 @@ class Keeper:
         if op in ("authorize", "code") and self.accts.get("accounts"):
             with self.heavy:                      # scrypt, fuera del cerrojo del estado y de pocos en pocos
                 reply = self._authorize(req, pid, code_only=op == "code")
+        elif op == "windows" and is_service(pid):
+            # 0.1.3 (F2): the change windows of Arx accounts with the kernel session that opened each one, only to the
+            # guardian (the action log attributes to the Arx account what that session did inside it); status never
+            # carries them
+            reply = {"ok": True, "windows": [{k: w.get(k) for k in ("account", "loginuid", "ses", "since", "until")}
+                                             for w in list(getattr(self, "windows", None) or [])
+                                             if isinstance(w, dict)]}
         elif op == "authored" and is_service(pid):
             # B101: el guardián pregunta por un inodo (fuera del cerrojo del estado: puede esperar a que el gate lea su
             # cola hasta el cierre de ese fichero)

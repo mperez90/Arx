@@ -60,6 +60,20 @@ Every account that can log in or act, with its danger level (4 Critical, 3 High,
 path that gives it and the signals that make it suspicious.
 .B explain
 is one account in depth: its timeline, what does not fit and a recommendation. Changes nothing.
+.B actions
+.RI [ account ]
+is what each account did that changes the server (packages, programs, sensitive files, tasks, services, SSH keys,
+ports, accounts, groups, sudo, containers), each line with how sure Arx is (strong: the kernel's identity at that
+instant and the exact object; weak: shown, never undone on its own), chained and anchored in the incident log;
+.B \-\-verify
+checks it.
+.B retention
+.RB [ \-\-days
+.IR N ]
+is how long it keeps it (90 days by default; Arx reminds every 8 days).
+.B expired
+.RB [ delete | export | mail ]
+is what to do with what reached it: delete it, export it to a file or mail it (Arx asks for the address).
 .TP
 .BR "recon " [ "\-\-json \fIpath\fP" ] " " [ \-\-no\-save ]
 Read-only map of the host: hardware, packages, services, ports, users, SUID, cron, network.

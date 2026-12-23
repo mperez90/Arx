@@ -308,6 +308,10 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     # 0.1.3 (F1, §9-5): cada cuenta nueva (de nivel 0-2) y cada cambio de nivel de una cuenta que ya existía
     "account_new": (0, N_("log and alert"), True,
                     N_("a new account may be one you created: look at it (arx users explain) and decide")),
+    # 0.1.3 (F2): the per-account action log was edited, cut, replaced or lost its chain
+    "actions_log_tamper": (0, N_("log and alert"), True,
+                           N_("whoever hides what an account did edits its record: compare with the anchors "
+                              "(arx users actions --verify)")),
     "account_level_changed": (0, N_("log and alert"), True,
                               N_("more or less power may be the change you made: look at it (arx users explain) and "
                                  "decide")),
@@ -383,7 +387,10 @@ _NO_PLAN = (
 
 # tipos de línea del registro de incidentes que no son hallazgos (record)
 EVENT_KINDS: frozenset[str] = frozenset({
-    "accepted", "account_kept_locked", "adopted_while_maturing", "ai_action", "ai_budget_exhausted",
+    "accepted", "account_kept_locked",
+    # 0.1.3 (F2): the per-account action log (its own lines and what it leaves in the incident log)
+    "action", "actions_anchor", "actions_chain_cont", "actions_chain_start", "actions_expired", "actions_overflow",
+    "actions_removed", "actions_retention", "adopted_while_maturing", "ai_action", "ai_budget_exhausted",
     "ai_hunt_error", "ai_local_url_refused", "ai_pending_choice", "ai_pending_error", "ai_pending_resolved",
     "ai_pending_undone", "ai_provider_back", "ai_provider_down", "ai_shadow_left", "ai_shadow_returned",
     "ai_verdict", "block_decision", "block_expired", "block_held", "block_lifted", "block_made_indefinite",
