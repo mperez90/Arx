@@ -1009,6 +1009,7 @@ firewall does not give the channel back: Arx puts it back. Brute-force sources a
 ```bash
 sudo arx unblock               # temporary blocks in force and when they expire
 sudo arx unblock <ip|id>       # lift one now (asks for your account)
+sudo arx unblock <network>     # lift the brake on a whole network (such as 2001:db8:1:2::/64)
 ```
 
 Tier 1 blocks (an IP, a port, a flood source slowed down) lift on their own after 60 minutes, or 30 for a flood. A
@@ -1019,6 +1020,18 @@ in IPv4, /64 in IPv6) are blocked within 24 hours, the whole network is blocked:
 that. A network is never blocked whole if it is private, holds an address of this server or of your session, is out of
 bounds, or someone this server knows logged in from it. Use this for a false positive you do not want to wait for. To
 stop it coming back, `arx accept <id>`.
+
+A tip if you administer from a network with other devices (an office, a home with several devices): reuse your SSH
+connection with `ControlMaster` and `ControlPersist`. Later sessions travel over the connection that is already open
+and authenticated, and what other devices on your network do does not cut it. In `~/.ssh/config` on the machine you
+connect from:
+
+```
+Host my-server
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%r@%h:%p
+    ControlPersist 4h
+```
 
 ### 7.6 `arx unlock`: locked accounts
 
