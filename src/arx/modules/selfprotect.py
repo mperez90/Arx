@@ -1615,8 +1615,9 @@ def _totp_ident() -> tuple[int, int] | None:
 
 
 def _drop_unlocked() -> None:
-    """Los ficheros dejados aparte (gate-totp.json.locked-<conjunto>) cuyo conjunto ya no existe (tras reiniciar): su
-    inodo ya no lo guarda nadie y se puede liberar."""
+    """Los ficheros dejados aparte (gate-totp.json.locked-<conjunto>, y con él su llave de datos y tpm-auth.key: relevo)
+    cuyo conjunto ya no existe (tras reiniciar): su inodo ya no lo guarda nadie y se puede liberar."""
+    from arx import tpmseal
     from arx.modules import bpflsm
     live = {os.path.basename(p) for p in bpflsm.secret_sets()}
     base = _totp_path()
@@ -1624,10 +1625,11 @@ def _drop_unlocked() -> None:
         names = os.listdir(base.parent)
     except OSError:
         return
-    for n in names:
-        if n.startswith(f"{TOTP_FILE}.locked-") and n[len(f"{TOTP_FILE}.locked-"):] not in live:
-            with contextlib.suppress(OSError):
-                os.unlink(base.with_name(n))
+    for stem in (TOTP_FILE, TOTP_KEY_FILE, tpmseal.AUTH_FILE):
+        for n in names:
+            if n.startswith(f"{stem}.locked-") and n[len(f"{stem}.locked-"):] not in live:
+                with contextlib.suppress(OSError):
+                    os.unlink(base.with_name(n))
 
 
 def _set_occupied(path: str) -> bool:
@@ -1921,11 +1923,9 @@ class Keeper:
             return
         me = self._me()
         want = {(me[0], bpflsm.ROLE_GATE, me[1])}
-        guard = _main_pid("arx.service")
-        if guard is not None and "arx.service" not in _ambiguous:
-            st = _stat(guard)
-            if st:
-                want.add((guard, bpflsm.ROLE_GUARD, st[1]))
+        guard = self._live_guard()
+        if guard is not None:
+            want.add(guard)
         try:
             self.sec.set_who(want)
         except OSError as e:
@@ -1943,6 +1943,28 @@ class Keeper:
         self._kernel_record()                  # tmpleak5: un episodio de antes de tener conjunto
         if getattr(self, "_kernel_due", False):
             self._kernel_settle()
+
+    @staticmethod
+    def _live_guard() -> tuple[int, int, int] | None:
+        """El guardián vivo y comprobado (el proceso principal de arx.service, sin duda sobre quién es), como se
+        registra en el conjunto: (pid, ROLE_GUARD, comienzo en ticks). None si no hay ninguno así."""
+        from arx.modules import bpflsm
+        guard = _main_pid("arx.service")
+        if guard is None or "arx.service" in _ambiguous:
+            return None
+        st = _stat(guard)
+        return (guard, bpflsm.ROLE_GUARD, st[1]) if st else None
+
+    def _leave_to_guard(self, sec) -> None:
+        """Al irse sin quitar el conjunto: que no quede solo con titulares muertos. El guardián vivo comprobado, si aún
+        no está (arrancó después de la última vuelta de _sync_secrets: dos reinicios seguidos, como `arx protect on`
+        la primera vez), se registra; los demás registrados (el relevo de una actualización) se quedan."""
+        from arx.modules import bpflsm
+        guard = self._live_guard()
+        if guard is None:
+            return
+        keep = {e for e in sec.who if e[1] != bpflsm.ROLE_GUARD}   # un guardián de antes, ya muerto, fuera
+        sec.set_who(keep | {guard})
 
     def _mend_set(self, unheld: dict, upgrade: bool = False) -> None:
         """Un conjunto adoptado con enlaces fijados que no son el programa de Arx de ahora (SecretGuard.hold_links): si
@@ -2310,12 +2332,27 @@ class Keeper:
         # verificación de e8f946b: el conjunto que lo guarda ya no se puede actualizar y lista su inodo hasta reiniciar.
         # Si se liberara (otro fichero encima), el sistema de ficheros lo daría a otro fichero cualquiera y nadie podría
         # abrirlo: se deja aparte, con el nombre del conjunto, y se borra cuando ese conjunto ya no existe
+        from arx import tpmseal
         from arx.modules import bpflsm
         stuck = [os.path.basename(p) for p in bpflsm.secret_sets() if self.sec is None or p != self.sec.path]
         path = _totp_path()
-        if stuck and path.exists():
-            with contextlib.suppress(OSError):
-                os.rename(path, path.with_name(f"{TOTP_FILE}.locked-{stuck[0]}"))
+        # relevo: con U2 el conjunto atascado guarda también tpm-auth.key, y lo sellado con ella no se abre hasta
+        # reiniciar: la llave de datos de ese fichero (gate-totp.key) y, si el núcleo le niega tpm-auth.key, el valor
+        # mismo. Se dejan aparte como el fichero; se crean otros (en el conjunto nuevo) y el estado sellado con el de antes
+        # se queda atrás como los secretos (no se comprueba: lo suyo, con prudencia, ya está en memoria)
+        auth_aside = bool(stuck) and _auth_denied()
+        key_aside = bool(stuck) and getattr(self, "_totp_key", None) is None   # la de ese fichero, que no abrió
+        aside = [path] + ([_totp_key_path()] if key_aside else []) + ([tpmseal.auth_path()] if auth_aside else [])
+        for p in aside if stuck else ():
+            if p.exists():
+                with contextlib.suppress(OSError):
+                    os.rename(p, p.with_name(f"{p.name}.locked-{stuck[0]}"))
+        if key_aside:
+            self._totp_key = totp_data_key(create=True)   # y, con el valor de antes aparte, un tpm-auth.key nuevo
+            self._totp_key_retry = False
+        if auth_aside:
+            self._auth_recheck, self._auth_handover, self.auth_seal = None, False, "key_lost"
+            self._origins_checked(False)
         self.totp_wait = False
         self.totp_wait_why = None
         self._totp_sig = None
@@ -2468,6 +2505,9 @@ class Keeper:
         sec, self.sec = self.sec, None
         reason = reason or self._exit_reason()
         try:
+            if reason not in ("off", "remove"):
+                with contextlib.suppress(OSError):
+                    self._leave_to_guard(sec)
             if reason in ("off", "remove"):
                 sec.unpin()
             if reason == "remove" and self._totp_handed_back():
@@ -8905,6 +8945,9 @@ def run(args) -> int:
             # el guardián y el gate deciden su SIGTERM con la protección de su arranque: se reinician ANTES de que el
             # drop-in lo impida (ya puesta, se quedan: pararlos es lo que la protección niega)
             runcmd.run(["systemctl", "try-restart", "arx.service"], capture_output=True, timeout=120)
+            # relevo: el gate no se reinicia hasta tener registrado al guardián nuevo en su conjunto (si no, el conjunto
+            # se quedaba con el gate y el guardián de antes, ya muertos, y el gate nuevo lo esperaba hasta reiniciar)
+            _wait_guard_registered()
             runcmd.run(["systemctl", "try-restart", "arx-gate.service"], capture_output=True, timeout=120)
         ok = write_dropin()
         print(tr("✓ Self-protection on: systemctl stop/restart arx is refused, the guard only leaves on a shutdown, an "
@@ -9492,6 +9535,52 @@ def start_secrets_relay() -> None:
     t = threading.Thread(target=loop, name="arx-secrets-relay", daemon=True)
     _relay["thread"] = t
     t.start()
+
+
+GUARD_REGISTER_WAIT_S = 20.0   # `arx protect on`: lo más que espera a que el gate registre al guardián nuevo
+
+
+def _guard_in_sets(pid: int, start: int) -> bool | None:
+    """¿Está ese guardián en el «who» de algún conjunto fijado? (para leerlo basta un descriptor de lectura). None si
+    no hay ningún conjunto: nada que esperar."""
+    from arx.modules import bpflsm
+    sets = bpflsm.secret_sets()
+    if not sets:
+        return None
+    key = bpflsm.who_key(pid, bpflsm.ROLE_GUARD, start)
+    for path in sets:
+        try:
+            fd = bpflsm.obj_get(os.path.join(path, "who"), bpflsm.BPF_F_RDONLY)
+        except OSError:
+            continue
+        try:
+            bpflsm._elem(bpflsm.BPF_MAP_LOOKUP_ELEM, fd, key, b"\0" * 4)
+            return True
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    return False
+
+
+def _wait_guard_registered(timeout: float = GUARD_REGISTER_WAIT_S, sleep=time.sleep) -> bool:
+    """`arx protect on`, entre reiniciar el guardián y reiniciar el gate: hasta que el gate que sigue en marcha registra
+    al guardián nuevo en su conjunto (lo hace en su vuelta, cada pocos segundos), con tope. True si quedó registrado o
+    si no hay nada que esperar (sin gate en marcha o sin conjunto)."""
+    deadline = time.monotonic() + timeout
+    while True:
+        if not _systemd_main("arx-gate.service"):
+            return True
+        guard = _systemd_main("arx.service")
+        st = _stat(guard) if guard else None
+        if st:
+            got = _guard_in_sets(guard, st[1])
+            if got is None or got:
+                return True
+        if time.monotonic() >= deadline:
+            return False
+        sleep(0.5)
 
 
 def _secrets_relay_once() -> None:

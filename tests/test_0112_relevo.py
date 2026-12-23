@@ -1,0 +1,211 @@
+"""0.1.2 · relevo: el conjunto fijado de los secretos nunca se queda solo con titulares muertos.
+
+Lab de gatesign: `arx protect on`, la primera vez, reiniciaba el guardián y enseguida el gate; si el gate se iba antes de
+registrar al guardián nuevo, el conjunto quedaba con el gate y el guardián de antes (ya muertos), el gate nuevo lo
+esperaba y el guardián nuevo no podía pasárselo («no-set») hasta reiniciar el servidor. Y, con tpm-auth.key en el
+conjunto (rev-gatepin14, U2), la salida sin reiniciar (una cuenta rehace su código con sus 12 palabras) dejaba al gate
+sin poder sellar nada.
+Corre con:  python3 scripts/run_tests.py
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import sys  # noqa: E402
+import unittest  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(__file__))
+
+from arx import config, tpmseal  # noqa: E402
+from arx.modules import bpflsm, selfprotect  # noqa: E402
+from test_0112_cuentas_totp_gate import FakeSet, _Held  # noqa: E402
+
+OLD_GATE = (4100, bpflsm.ROLE_GATE, 700)
+OLD_GUARD = (4000, bpflsm.ROLE_GUARD, 600)
+NEW_GUARD = (5000, bpflsm.ROLE_GUARD, 900)
+RELAY = (4200, bpflsm.ROLE_RELAY, 710)
+
+
+class TheGateLeavesItsSetToTheLiveGuard(_Held):
+    """Al irse sin quitar el conjunto, el gate registra al guardián vivo comprobado si aún no está (el que arrancó
+    después de su última vuelta)."""
+
+    def _leave(self, reason, guard=NEW_GUARD, ambiguous=False):
+        self.start()
+        sec = FakeSet()
+        sec.who = {OLD_GATE, OLD_GUARD, RELAY}
+        self.k.sec = sec
+        amb = {"arx.service": [guard[0], 77]} if ambiguous else {}
+        with mock.patch.object(selfprotect, "_main_pid",
+                               lambda unit, now=None: guard[0] if unit == "arx.service" and guard else None), \
+                mock.patch.object(selfprotect, "_stat",
+                                  lambda pid: (1, guard[2]) if guard and pid == guard[0] else None), \
+                mock.patch.dict(selfprotect._ambiguous, amb, clear=True):
+            self.k.leave_secrets(reason)
+        return sec
+
+    def test_a_plain_leave_registers_the_new_guard_and_keeps_the_relay(self):
+        sec = self._leave(None)
+        self.assertIn(NEW_GUARD, sec.who)
+        self.assertNotIn(OLD_GUARD, sec.who, "el guardián muerto, fuera")
+        self.assertIn(RELAY, sec.who, "el relevo de una actualización se queda")
+        self.assertTrue(sec.closed)
+
+    def test_with_the_window_the_guard_stays_and_the_set_is_not_vacant(self):
+        sec = self._leave("window")
+        self.assertIn(NEW_GUARD, sec.who)
+        self.assertIsNotNone(sec.vacated)
+        self.assertTrue(sec.who, "no vacante: lo sujeta el guardián vivo")
+
+    def test_off_and_remove_take_the_set_away_without_registering(self):
+        for reason in ("off", "remove"):
+            with self.subTest(reason=reason):
+                sec = self._leave(reason)
+                self.assertTrue(sec.unpinned)
+                self.assertNotIn(NEW_GUARD, sec.who)
+
+    def test_a_guard_in_doubt_is_not_registered(self):
+        sec = self._leave(None, ambiguous=True)
+        self.assertNotIn(NEW_GUARD, sec.who)
+
+    def test_without_a_live_guard_nothing_changes(self):
+        sec = self._leave(None, guard=None)
+        self.assertEqual(sec.who, {OLD_GATE, OLD_GUARD, RELAY})
+
+    def test_the_round_registers_the_same_guard(self):
+        """_sync_secrets y la salida usan el mismo criterio (_live_guard)."""
+        self.start()
+        with mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: NEW_GUARD[0]), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, NEW_GUARD[2]) if pid == NEW_GUARD[0] else
+                                  (1, 1)), \
+                mock.patch.dict(selfprotect._ambiguous, {}, clear=True):
+            self.assertEqual(self.k._live_guard(), NEW_GUARD)
+            with mock.patch.dict(selfprotect._ambiguous, {"arx.service": [1, 2]}):
+                self.assertIsNone(self.k._live_guard())
+
+
+class ProtectOnWaitsForTheGuardToBeRegistered(unittest.TestCase):
+    def test_it_waits_between_the_two_restarts(self):
+        order = []
+        cfg = {"protect": {"enabled": False}}
+        with mock.patch.object(selfprotect.config, "load_config", lambda: cfg), \
+                mock.patch.object(selfprotect.config, "save_config", lambda c: None), \
+                mock.patch.object(selfprotect.runcmd, "run",
+                                  lambda argv, **kw: order.append(" ".join(argv[1:]))), \
+                mock.patch.object(selfprotect, "_wait_guard_registered", lambda *a, **k: order.append("wait")), \
+                mock.patch.object(selfprotect, "write_dropin", lambda: True), \
+                mock.patch("sys.stdout"):
+            selfprotect.run(mock.Mock(protect_cmd="on"))
+        self.assertEqual(order, ["try-restart arx.service", "wait", "try-restart arx-gate.service"])
+
+    def _wait(self, registered, gate=4100, guard=5000, timeout=5.0):
+        polls = []
+
+        def in_sets(pid, start):
+            polls.append(pid)
+            return registered(len(polls))
+        with mock.patch.object(selfprotect, "_systemd_main",
+                               lambda unit: gate if unit == "arx-gate.service" else guard), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, 900) if pid == guard else None), \
+                mock.patch.object(selfprotect, "_guard_in_sets", in_sets):
+            got = selfprotect._wait_guard_registered(timeout=timeout, sleep=lambda s: None)
+        return got, polls
+
+    def test_until_the_gate_registers_it(self):
+        got, polls = self._wait(lambda n: n >= 3)
+        self.assertTrue(got)
+        self.assertEqual(len(polls), 3)
+
+    def test_with_no_set_or_no_gate_there_is_nothing_to_wait_for(self):
+        self.assertEqual(self._wait(lambda n: None), (True, [5000]))
+        got, polls = self._wait(lambda n: False, gate=None)
+        self.assertEqual((got, polls), (True, []))
+
+    def test_it_gives_up_at_its_limit(self):
+        got, _polls = self._wait(lambda n: False, timeout=0.0)
+        self.assertFalse(got)
+
+    def test_it_reads_who_in_each_set(self):
+        seen = []
+
+        def lookup(cmd, fd, key, value):
+            seen.append((fd, key))
+            if fd == 22:
+                return value
+            raise OSError(2, "no")
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: ["/s/arx-sec-1", "/s/arx-sec-2"]), \
+                mock.patch.object(bpflsm, "obj_get", lambda path, flags=0: 21 if path.endswith("1/who") else 22), \
+                mock.patch.object(bpflsm, "_elem", lookup), \
+                mock.patch.object(selfprotect.os, "close", lambda fd: None):
+            self.assertTrue(selfprotect._guard_in_sets(5000, 900))
+        self.assertEqual([fd for fd, _k in seen], [21, 22])
+        self.assertTrue(all(k == bpflsm.who_key(5000, bpflsm.ROLE_GUARD, 900) for _fd, k in seen))
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: []):
+            self.assertIsNone(selfprotect._guard_in_sets(5000, 900))
+
+
+class TheWayOutWithTheTwelveWordsAlsoWithTheTpmKey(_Held):
+    """Un conjunto sin nadie vivo que guarda el fichero de los secretos y tpm-auth.key: una cuenta rehace su código con
+    sus 12 palabras. Lo sellado con el valor de antes se deja aparte como el fichero; el gate sigue con otro."""
+    SET = "/sys/fs/bpf/arx-sec-77"
+
+    def _abandon(self, denied=True, key=None):
+        self.held_and_scrubbed()
+        d = config.state_dir()
+        for name in (selfprotect.TOTP_KEY_FILE, tpmseal.AUTH_FILE):
+            (d / name).write_bytes(b"old")
+        made = []
+
+        def data_key(create=False):
+            made.append(create)
+            return b"n" * 32
+        sets = [self.SET]
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: list(sets)), \
+                mock.patch.object(selfprotect.Keeper, "_secrets_expected", lambda k: False), \
+                mock.patch.object(selfprotect, "_auth_denied", lambda: denied), \
+                mock.patch.object(selfprotect, "totp_data_key", data_key):
+            self.k.sec = None
+            self.k._totp_key = key
+            self.k.totp_wait, self.k.totp_wait_why = True, "kernel"
+            self.k._auth_recheck, self.k._auth_handover, self.k.auth_seal = {"x": 1}, True, "unavailable"
+            self.k._abandon_locked("mperez")
+        return d, made, sets
+
+    def test_the_key_and_the_tpm_value_go_aside_and_new_ones_are_made(self):
+        d, made, _sets = self._abandon()
+        for name in (selfprotect.TOTP_FILE, selfprotect.TOTP_KEY_FILE, tpmseal.AUTH_FILE):
+            self.assertFalse((d / name).exists(), name)
+            self.assertTrue((d / f"{name}.locked-arx-sec-77").exists(), name)
+        self.assertEqual(made, [True])
+        self.assertEqual(self.k._totp_key, b"n" * 32)
+        self.assertFalse(self.k._totp_key_retry)
+        self.assertEqual((self.k._auth_recheck, self.k._auth_handover, self.k.auth_seal), (None, False, "key_lost"))
+        self.assertFalse(self.k.totp_wait)
+
+    def test_a_tpm_value_it_can_read_stays(self):
+        d, _made, _sets = self._abandon(denied=False)
+        self.assertTrue((d / tpmseal.AUTH_FILE).exists())
+        self.assertEqual(self.k.auth_seal, "unavailable")
+
+    def test_a_data_key_it_holds_stays(self):
+        d, made, _sets = self._abandon(key=b"h" * 32)
+        self.assertTrue((d / selfprotect.TOTP_KEY_FILE).exists())
+        self.assertEqual(made, [])
+        self.assertEqual(self.k._totp_key, b"h" * 32)
+
+    def test_all_three_are_freed_once_their_set_is_gone(self):
+        d, _made, sets = self._abandon()
+        aside = [d / f"{n}.locked-arx-sec-77" for n in (selfprotect.TOTP_FILE, selfprotect.TOTP_KEY_FILE,
+                                                        tpmseal.AUTH_FILE)]
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: list(sets)):
+            selfprotect._drop_unlocked()
+            self.assertTrue(all(p.exists() for p in aside))
+            sets.clear()
+            selfprotect._drop_unlocked()
+        self.assertFalse(any(p.exists() for p in aside))
+
+
+if __name__ == "__main__":
+    unittest.main()
