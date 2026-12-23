@@ -150,6 +150,56 @@ class TheGateSaysItIsAlive(unittest.TestCase):
         self.assertEqual(bpflsm.STATE_VALUE, 24)
         self.assertLess(bpflsm.GATE_STALE_NS, 10 * 10**9)        # antes de que venza el WatchdogSec=10s del gate
 
+    def _sg(self, wrote):
+        sg = bpflsm.SelfGuard.__new__(bpflsm.SelfGuard)
+        sg.state_fd, sg.unlock_until_ns, sg.pid1_ok, sg.gate_stale_ns = 7, 0, False, 0
+        p = mock.patch.object(bpflsm, "map_update", lambda fd, k, v: wrote.append(struct.unpack("<QQQ", v)))
+        p.start()
+        self.addCleanup(p.stop)
+        return sg
+
+    def test_once_it_decides_to_leave_its_beat_is_over_at_once(self):
+        """Una parada que el gate aceptó: su latido vence ya (pid 1 puede con él si la salida pasa del TimeoutStopSec
+        de la unidad) y no vuelve a renovarse."""
+        wrote = []
+        sg = self._sg(wrote)
+        sg.gate_alive(1_000)
+        sg.leaving()
+        sg.gate_alive(2_000)
+        sg.leaving()
+        self.assertEqual(wrote, [(0, 0, 1_000 + bpflsm.GATE_STALE_NS), (0, 0, 1)])
+
+    def test_the_beat_is_over_only_once_the_set_is_left(self):
+        """Lo que hace el vigía al pasar del tope: primero deja el conjunto (leave_secrets) y después vence el latido;
+        un SIGKILL antes lo dejaría sin nadie vivo."""
+        from arx.modules import gate
+        order, wrote = [], []
+        sg = self._sg(wrote)
+        real = sg._state
+        sg._state = lambda: (order.append("beat"), real())
+        keeper = SimpleNamespace(sg=sg, sec=object())
+        keeper.leave_secrets = lambda: (order.append("leave"), setattr(keeper, "sec", None))
+        g = SimpleNamespace(stop=gate.threading.Event(), keeper=keeper)
+        g.stop.at = time.monotonic()
+        gate._leave_secrets_before_exit(g)
+        gate._leave_secrets_before_exit(g)
+        self.assertEqual(order, ["leave", "beat"])
+        self.assertEqual(wrote, [(0, 0, 1)])
+
+    def test_the_orderly_exit_leaves_the_set_before_the_beat_is_over(self):
+        import inspect
+        from arx.modules import gate
+        src = inspect.getsource(gate.run_service)
+        self.assertLess(src.index("keeper.leave_secrets()"), src.index("_decided_to_leave(g)"))
+        self.assertLess(src.index("_decided_to_leave(g)"), src.index("g.bpf_exit(reason)"))
+
+    def test_the_rule_it_relies_on_is_pid_1_on_a_stale_gate(self):
+        """La regla del núcleo que lo deja pasar: pid 1, destino con el papel del gate, latido distinto de 0 y vencido."""
+        tail = bpflsm._self_tail(3, 4, 5, pid1_rules=True)
+        i = tail.index(("jne_imm", 4, bpflsm.ROLE_GATE, "record"))
+        self.assertEqual(tail[i + 2], ("jeq_imm", 1, 0, "record"))
+        self.assertEqual(tail[i + 4], ("jgt_reg", 2, 1, "allow"))
+
     def test_the_keeper_says_it_each_round(self):
         calls = []
         k = SimpleNamespace(sg=SimpleNamespace(gate_alive=lambda: calls.append(1)))

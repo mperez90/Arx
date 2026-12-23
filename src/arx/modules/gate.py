@@ -2615,6 +2615,21 @@ def _take_stop_signal(g) -> bool:
     return g.stop.is_set()
 
 
+def _decided_to_leave(g) -> None:
+    """El gate se va (su parada la aceptó él: su política, un apagado, la ventana o el paquete) y ya dejó el conjunto
+    de los secretos: su latido en el núcleo vence ya (SelfGuard.leaving). Así, si la salida pasa del TimeoutStopSec de
+    la unidad, el SIGKILL de pid 1 pasa en vez de negarse a un proceso que ya se está yendo (y systemd no se queda en
+    «stop-sigterm» con él). Después de dejar el conjunto, nunca antes: un SIGKILL antes lo dejaría sin nadie vivo."""
+    sg = getattr(getattr(g, "keeper", None), "sg", None)
+    if sg is None or getattr(g, "leaving_marked", False):
+        return
+    g.leaving_marked = True
+    try:
+        sg.leaving()
+    except Exception as _err:  # noqa: BLE001 - la parada sigue igual
+        vitals.swallowed("gate._decided_to_leave", _err)
+
+
 def _cfg_sig() -> tuple:
     """La firma de lo que cambia el comportamiento del gate: la configuración y su estado (avalancha, modo visto)."""
     out = []
@@ -3243,6 +3258,7 @@ def run_service(cfg: dict | None = None) -> int:
         if keeper is not None:
             with contextlib.suppress(Exception):
                 keeper.leave_secrets()
+        _decided_to_leave(g)
         if g.bpf is not None:
             g.bpf_exit(reason)
         brake, g.brake = g.brake, None   # al salir, el estado dice que ya no hay freno (nadie espera su confirmación)
@@ -3314,6 +3330,7 @@ def _leave_secrets_before_exit(g) -> None:
     según por qué se va), en otro hilo y hasta el tope de la parada más LEAVE_GRACE_S: si se cuelga, se sale igual."""
     keeper = getattr(g, "keeper", None)
     if keeper is None or getattr(keeper, "sec", None) is None:
+        _decided_to_leave(g)             # sin conjunto que dejar (o ya dejado)
         return
     budget = max(0.0, _stop_deadline(g) - time.monotonic()) + LEAVE_GRACE_S
 
@@ -3325,6 +3342,7 @@ def _leave_secrets_before_exit(g) -> None:
     t = threading.Thread(target=leave, name="arx-gate-leave", daemon=True)
     t.start()
     t.join(budget)
+    _decided_to_leave(g)
 
 
 _refused_where: set = set()
