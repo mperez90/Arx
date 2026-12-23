@@ -48,7 +48,8 @@ AT_FDCWD = -100
 _EVENT = struct.Struct("=IBBHQii")
 FANOTIFY_METADATA_VERSION = 3
 MARKS_MAX = 50000
-INSIDE_MAX = 20000            # lo que se mira dentro de un directorio recién llegado
+MARKS_EACH = 20000            # y de ellos, como mucho, los de una raíz: la de un sitio no deja sin vigilar las demás
+INSIDE_MAX = 2000             # lo que se mira dentro de un directorio recién llegado; lo demás, el barrido
 EVENTS_MAX = 1024
 FRESH_TTL_S = 24 * 3600
 FRESH_MAX = 1024
@@ -64,17 +65,19 @@ PROXY_SHARE = 0.3             # …esta parte del tráfico parece un proxy: se d
 CONNTRACK = "/proc/net/nf_conntrack"
 SEEN_TRUSTED_LOG, SEEN_WEB_LOG = 1, 2   # conexiones TCP establecidas que se exigen según quién puede escribir el log
 _traffic = {"t0": 0.0, "n": 0}
-_events: collections.deque = collections.deque(maxlen=EVENTS_MAX)
-_doubt: collections.deque = collections.deque(maxlen=EVENTS_MAX)   # (aviso, pid, cuándo): aún no se sabe quién escribió
+# lo que sobra de una cola llena es de quien más metió, y cuenta como visto a medias (webworkers.missed)
+_events = webworkers.FairQueue(EVENTS_MAX, lambda ev: (ev.get("uid"), bool(ev.get("signature"))), webworkers.missed)
+_doubt = webworkers.FairQueue(EVENTS_MAX, lambda d: (d[0].get("uid"), bool(d[0].get("signature"))),
+                              webworkers.missed)   # (aviso, pid, cuándo): aún no se sabe quién escribió
 DOUBT_NS = 5_000_000_000
-_fresh: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()  # ruta → (cuándo, cuenta, ¿sospechoso?)
+_fresh = webworkers.Shares(FRESH_MAX)   # ruta → (cuándo, cuenta, ¿sospechoso?)
 _ips: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
-_hits: collections.deque = collections.deque(maxlen=256)
+_hits = webworkers.FairQueue(256, lambda h: h.get("path"))
 _by_handle: dict[bytes, set] = {}   # identificador del núcleo → los directorios que lo tienen (dos discos pueden repetirlo)
 _lock = threading.Lock()
 # marked: directorio → «dispositivo:inodo» (uno borrado y vuelto a crear con el mismo nombre es otro); followed: los que
 # además avisan de sus directorios nuevos, por el identificador que da el núcleo
-_state = {"mode": "off", "fd": -1, "dirfd": -1, "marked": {}, "followed": {}, "overflow": 0, "told": {}, "errors": 0}
+_state = {"mode": "off", "fd": -1, "dirfd": -1, "marked": {}, "each": {}, "followed": {}, "overflow": 0, "told": {}, "errors": 0}
 
 ATTACK_PATTERNS = (
     ("log4shell", re.compile(r"\$\{(?:jndi|\$\{[^}]{0,20}\}|lower|upper|env|sys)[:}]", re.I)),
@@ -104,10 +107,7 @@ def note_fresh(path: str, user: str | None = None, now: float | None = None, ris
     usado se parecería a un webshell en uso)."""
     now = time.time() if now is None else now
     with _lock:
-        _fresh.pop(path, None)
-        _fresh[path] = (now, user, bool(risky))
-        while len(_fresh) > FRESH_MAX:
-            _fresh.popitem(last=False)
+        _fresh.put(path, (now, user, bool(risky)), (user, bool(risky)))
 
 
 def fresh(path: str, now: float | None = None) -> tuple | None:
@@ -159,7 +159,7 @@ def http_line(line: str, now: float | None = None, roots: list[str] | None = Non
         return
     now = time.time() if now is None else now
     ip, method, url, status, ua = m.group(1), m.group(3), m.group(4), int(m.group(5)), m.group(6) or ""
-    if _fresh:
+    if len(_fresh):
         roots = roots if roots is not None else _roots()
         for root, path in _candidates(url, roots):
             hit = fresh(path, now)
@@ -226,7 +226,7 @@ def _web_dirs() -> dict[str, str | None]:
     st = config.read_json(webroots._state_path(), {}) or {}
     out: dict[str, str | None] = {}
     for root, s in st.items():
-        for d, sig in (s.get("dirs") or {}).items():
+        for d, sig in list((s.get("dirs") or {}).items())[:MARKS_EACH]:
             out[d] = ":".join(sig.split(":", 2)[:2]) if isinstance(sig, str) else None
         out.setdefault(root, None)
         if len(out) >= MARKS_MAX:
@@ -246,9 +246,22 @@ def _handle_of(d: str, libc) -> bytes | None:
     return buf.raw[:8 + struct.unpack_from("=I", buf, 0)[0]]
 
 
+def _root_of(d: str) -> str:
+    """La raíz web de un directorio (la más larga; él mismo si no es de ninguna)."""
+    return max((r for r in _roots() if d == r or d.startswith(r.rstrip("/") + "/")), key=len, default=d)
+
+
+def _room(d: str, root: str) -> bool:
+    """¿Cabe otra marca? En total, y en la parte de su raíz."""
+    if d in _state["marked"]:
+        return True
+    return len(_state["marked"]) < MARKS_MAX and _state["each"].get(root, 0) < MARKS_EACH
+
+
 def _mark(d: str, libc) -> bool:
     """Vigila un directorio: lo que se escribe en él y, si hay sitios con su propia cuenta, los directorios que aparecen."""
-    if d not in _state["marked"] and len(_state["marked"]) >= MARKS_MAX:
+    root = _root_of(d)
+    if not _room(d, root):
         return False
     try:
         st = os.lstat(d)
@@ -257,6 +270,8 @@ def _mark(d: str, libc) -> bool:
     flags = FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW | FAN_MARK_ONLYDIR
     if libc.fanotify_mark(_state["fd"], flags, FAN_CLOSE_WRITE | FAN_EVENT_ON_CHILD, AT_FDCWD, os.fsencode(d)) != 0:
         return False
+    if d not in _state["marked"]:
+        _state["each"][root] = _state["each"].get(root, 0) + 1
     _state["marked"][d] = f"{st.st_dev}:{st.st_ino}"
     _forget(d)
     if _state["dirfd"] >= 0 and webworkers.tracking() and (key := _handle_of(d, libc)):
@@ -277,6 +292,7 @@ def mark_new(libc=None) -> int:
     for d in [d for d in list(_state["marked"]) if d not in now and not os.path.isdir(d)]:
         _state["marked"].pop(d, None)
         _forget(d)
+    _state["each"] = collections.Counter(map(_root_of, _state["marked"]))
     for d, ino in now.items():
         have = _state["marked"].get(d)
         if have is not None and ino in (None, have) and (not follow or d in _state["followed"]):
@@ -302,6 +318,7 @@ def _new_dir(d: str, pid: int, libc) -> None:
     while todo and left > 0:
         d = todo.pop()
         if not _mark(d, libc):
+            webworkers.missed()   # lo que se escriba ahí no se verá hasta el barrido
             continue
         try:
             with os.scandir(d) as it:
@@ -314,9 +331,16 @@ def _new_dir(d: str, pid: int, libc) -> None:
                     elif e.is_file(follow_symlinks=False):
                         st = e.stat(follow_symlinks=False)
                         if webworkers.writer_of(st) != "web":
-                            webworkers.note(st, who, pid)
+                            webworkers.note(st, who, pid, webroots.SCRIPT_EXT.search(e.name) is not None)
         except OSError:
             continue
+    if todo or left <= 0:   # no se miró entero: lo que no tenga autor se dirá
+        webworkers.missed()
+
+
+def _overflowed() -> None:
+    _state["overflow"] += 1
+    webworkers.missed()
 
 
 def _dir_events(data: bytes, libc) -> int:
@@ -325,7 +349,7 @@ def _dir_events(data: bytes, libc) -> int:
     n = 0
     for mask, pid, key, name in ransomware.parse_fid(data):
         if mask & FAN_Q_OVERFLOW:
-            _state["overflow"] += 1
+            _overflowed()
         if not (mask & FAN_ONDIR and mask & (FAN_CREATE | FAN_MOVED_TO) and key and name):
             continue
         for parent in list(_by_handle.get(key[8:], ())):   # el identificador, sin el del sistema de ficheros
@@ -379,7 +403,7 @@ def handle(fd: int, pid: int, roots: list[str], web_uids: set[int], now: float |
         return None
     who = webworkers.writer(pid) if script else webworkers.writer_soon(pid)
     at = time.monotonic_ns()
-    webworkers.note(st, who, pid)   # también lo que aún no se llama script: un cambio de nombre lo convierte en uno
+    webworkers.note(st, who, pid, script)   # también lo que aún no se llama script: un cambio de nombre lo convierte en uno
     if not script:
         return None
     uid, exe = _writer(pid)
@@ -452,7 +476,7 @@ def _listen(fd: int, libc) -> None:
                 break
             off += length
             if mask & FAN_Q_OVERFLOW:
-                _state["overflow"] += 1
+                _overflowed()
             if efd < 0:
                 continue
             try:
@@ -482,7 +506,7 @@ def start() -> bool:
         return False
     dirfd = libc.fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK | FAN_UNLIMITED_MARKS | FAN_REPORT_DFID_NAME,
                                os.O_RDONLY | os.O_CLOEXEC)   # núcleo ≥ 5.9; sin él, los directorios nuevos, en el barrido
-    _state.update(fd=fd, dirfd=dirfd, mode="on", marked={}, followed={}, nofollow=False)
+    _state.update(fd=fd, dirfd=dirfd, mode="on", marked={}, each={}, followed={}, nofollow=False)
     _by_handle.clear()
     webworkers.refresh()   # quién sirve la web, antes del primer aviso
     mark_new(libc)

@@ -275,6 +275,7 @@ def _walk(root: str, dirs: dict, budget: list) -> list[str]:
 
 _roots_seen: dict = {"at": None, "roots": []}
 _turn = [""]              # la raíz por la que empieza el barrido siguiente
+_misses_seen: dict[str, int] = {}   # raíz → avisos perdidos que se contaban en su último barrido
 _waiting: dict[str, int] = {}   # scripts con firma de los que aún no se sabe quién los escribió → inodo
 
 
@@ -292,14 +293,17 @@ def _by_turns(web_roots: list[str]) -> list[str]:
 
 
 def _author(st: os.stat_result, uids: set[int], sites) -> str | None:
-    """«web» si lo escribió el servidor web, «unknown» si es de la cuenta de un sitio y no se vio quién, None si no toca
-    mirarlo (lo subió una persona, o es de otra cuenta)."""
+    """«web» si lo escribió el servidor web; de la cuenta de un sitio, «other» si fue otro programa suyo (una tarea
+    programada, un despliegue) y «unknown» si no se vio quién; None si no toca mirarlo (lo subió una persona que entró, o
+    es de otra cuenta)."""
     if st.st_uid in uids:
         return "web"
     who = webworkers.writer_of(st)
     if who == "web":
         return "web"
-    return "unknown" if st.st_uid in sites and who != "session" else None
+    if st.st_uid not in sites or who == "session":
+        return None
+    return who or "unknown"
 
 
 def scan(web_roots: list[str] | None = None, uids: set[int] | None = None, sites=None) -> list[dict]:
@@ -325,6 +329,8 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None, sites
             continue
         prev = state.get(root) or {}
         seeded = bool(prev.get("dirs"))
+        lost = webworkers.misses()   # avisos perdidos hasta aquí: si son más que en su barrido anterior, no se vio todo
+        blind, _misses_seen[root] = lost > _misses_seen.get(root, lost), lost
         dirs: dict = dict(prev.get("dirs") or {})
         files: dict = dict(prev.get("files") or {})
         room = max(0, min(DIRS_MAX, len(dirs) + DIRS_ALL - total))
@@ -355,7 +361,8 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None, sites
                     if not isinstance(known, list) or len(known) < 2 or known[1] == st.st_ino or author is None:
                         files[e.path] = [st.st_uid, st.st_ino]
                         continue
-                if seeded and author == "unknown" and signature(e.path, root) and _waiting.get(e.path) != st.st_ino:
+                doubt = author in ("unknown", "other")
+                if seeded and doubt and signature(e.path, root) and _waiting.get(e.path) != st.st_ino:
                     # puede estar subiéndose todavía (el aviso llega al cerrarlo): se decide en el barrido siguiente
                     _waiting[e.path] = st.st_ino
                     dirs[d] = None
@@ -364,9 +371,12 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None, sites
                 waited = _waiting.pop(e.path, None) is not None
                 if not seeded or author is None:
                     continue
-                if author == "unknown":
+                if doubt:
                     if waited:
-                        out.append(_unseen(e.path, root))
+                        out.append(_unseen(e.path, root, author))
+                    elif author == "unknown" and blind and low < NEW_PER_SWEEP_MAX and (f := _blind(e.path, root)):
+                        low += 1
+                        out.append(f)
                     continue
                 sig = signature(e.path, root)
                 _fresh(e.path, sig)   # 0.1.2 · cobertura-red (06-H10): si se llama por HTTP en 24 h; sin firma no se actúa (S5)
@@ -397,14 +407,32 @@ def _fresh(path: str, risky: bool) -> None:
         pass
 
 
-def _unseen(path: str, root: str) -> dict:
-    """Un script con firma de la cuenta de un sitio, sin haber visto quién lo escribió: se avisa y no se mueve."""
+def _blind(path: str, root: str) -> dict | None:
+    """Un script nuevo sin firma, cuando se perdieron avisos de lo que se escribía: no saber de quién es ya no es lo
+    normal, y se dice."""
+    f = _finding(path, root, False)
+    if f is None:
+        return None
+    if f["sev"] == "low":
+        f["why"] = tr("it belongs to the account that serves that site; a deployment looks the same. If it is not yours, "
+                      "take it out")
+    return {**f, "detail": tr("a new script appeared in {root} while the kernel was dropping notices, and it was not seen "
+                              "who wrote it: {path}", root=root, path=path),
+            "target": {**f["target"], "writer": "unknown"}}
+
+
+def _unseen(path: str, root: str, author: str = "unknown") -> dict:
+    """Un script con firma de la cuenta de un sitio que no escribió su servidor web, o que no se vio quién lo escribió: se
+    avisa y no se mueve."""
     return {"sev": "high", "kind": "webshell_file",
             "detail": tr("a new script with the signature of a webshell appeared in {root}: {path}", root=root, path=path),
-            "why": tr("it belongs to the account that serves that site, and it was not seen who wrote it: an upload by "
-                      "SFTP or FTP looks the same, so nothing is moved. If it is not yours, take it out and change the "
-                      "passwords of the site"),
-            "target": {"path": path, "root": root, "signature": True, "writer": "unknown"},
+            "why": tr("another program of the account that serves that site wrote it (a scheduled task, a deployment), "
+                      "not someone who logged in: nothing is moved. If it is not yours, take it out and look at what that "
+                      "account has scheduled (crontab, at, timers)") if author == "other" else
+            tr("it belongs to the account that serves that site, and it was not seen who wrote it: an upload by "
+               "SFTP or FTP looks the same, so nothing is moved. If it is not yours, take it out and change the "
+               "passwords of the site"),
+            "target": {"path": path, "root": root, "signature": True, "writer": author},
             "fp_key": f"webshell_file|{path}"}
 
 

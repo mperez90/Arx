@@ -10,8 +10,10 @@ dueño de un fichero dicen quién lo escribió. Lo dice el proceso, y de él el 
   · Las cuentas con las que corre la web: las de esos procesos, las de las aplicaciones que atienden un puerto web
     (Gunicorn, Node…) y las que declaran los pools de PHP-FPM y Apache (con `ondemand` no hay trabajador hasta que llega
     una visita).
-  · `writer(pid)`: «web» (sale de un servidor web), «session» (una sesión de entrada o un servidor de ficheros: SFTP,
-    FTP, Samba) u «other» (cron, una tarea, un panel, una aplicación que despliega).
+  · `writer(pid)`: «web» (sale de un servidor web), «session» (alguien que entró: una sesión de logind, o lo que le
+    escribe el servidor de ficheros del sistema, SFTP, FTP o Samba) u «other» (cron, `at`, un temporizador, un panel, una
+    aplicación que despliega). Ningún nombre da nada: la sesión la dice logind (y quién la abrió), y el servidor de
+    ficheros es el binario que instaló su paquete, el mismo inodo, en su unidad.
   · La configuración de verdad de nginx y Apache: desde el fichero con el que corren, siguiendo sus `include` (los paneles
     los reparten por medio disco).
   · Un `cp`, un `git` o un `sftp-server` terminan antes de que llegue el aviso de lo que escribieron. De quién era cada
@@ -37,6 +39,7 @@ REFRESH_S = 60.0
 DECLARED_S = 300.0        # las cuentas de los pools, de la configuración
 WRITER_TTL_S = 2.0        # quién es un proceso que escribe muchos ficheros seguidos (una caché) que no son scripts
 NOTES_MAX = 20000         # inodos escritos en las raíces web de los que se recuerda quién los escribió
+NOTES_EACH = 5000         # y como mucho los de cada uno (quién, cuenta, si es un script): una avalancha es de quien la hace
 FAMILY_MAX = 8192         # procesos de una sesión o de un servidor web de los que se sigue de quién son
 FAMILY_KEEP_S = 120.0     # y cuánto se recuerdan después de terminar
 ENDED_SLACK_S = 10.0      # lo que puede tardar en atenderse el aviso de lo que escribió uno que ya terminó
@@ -53,19 +56,108 @@ _RUNTIMES = re.compile(r"^(?:python[\d.]*|pypy[\d.]*|ruby[\d.]*|node(?:js)?|deno
 _APP_SERVERS = re.compile(rb"gunicorn|uwsgi|uvicorn|hypercorn|daphne|waitress|granian|puma|unicorn|passenger|starman|"
                           rb"plackup", re.I)
 _JAVA_SERVERS = re.compile(rb"catalina|jetty|jboss|wildfly|undertow", re.I)   # sirven JSP: servidores, como PHP-FPM
-FILE_SERVERS = re.compile(r"^(?:sshd(?:-session)?|sftp-server|vsftpd|proftpd|in\.proftpd|pure-ftpd|smbd)$")
-_UNIT = re.compile(r"^((?:.+/)?([^/]+\.service))(?:/|$)")
+# los servidores de ficheros que escriben ellos mismos lo que alguien sube: la unidad de cada uno (la suya, o la del
+# superservidor que lo arranca) y dónde lo instala su paquete. SFTP va aparte: lo atiende sshd (_from_sshd)
+_SUPER = r"xinetd|inetd|openbsd-inetd"
+FILE_SERVERS = tuple((re.compile(rf"^(?:{unit}|{_SUPER})(?:@[^/]*)?\.service$"), frozenset(paths)) for unit, paths in (
+    ("vsftpd", ("/usr/sbin/vsftpd",)),
+    ("proftpd", ("/usr/sbin/proftpd", "/usr/sbin/in.proftpd")),
+    (r"pure-ftpd(?:-[a-z]+)?", ("/usr/sbin/pure-ftpd", "/usr/sbin/pure-ftpd-mysql", "/usr/sbin/pure-ftpd-ldap",
+                                "/usr/sbin/pure-ftpd-postgresql")),
+    ("smbd?", ("/usr/sbin/smbd",))))
+_SSH_UNIT = re.compile(r"^sshd?(?:@[^/]*)?\.service$")
+# la unidad es el PRIMER tramo .service (en un gestor de usuario, el primero de dentro): lo que cuelga de ella lo nombra
+# quien corre en ella, y no la cambia
+_UNIT = re.compile(r"^((?:(?!user@\d+\.service/)[^/]+/)*?(?:(user@\d+\.service)/(?:[^/]+\.slice/)*)?([^/]+\.service))(?:/|$)")
 _NOT_WEB_UNITS = re.compile(r"^(?:user@\d+|ssh|sshd|sshd@.*|cron|crond|atd|docker|containerd|podman|crio|"
                             r"arx[\w-]*)\.service$")
-_SESSION = re.compile(r"(?:^|/)user\.slice/user-\d+\.slice/session-[^/]+\.scope(?:/|$)")
+# el scope que abre logind. Por delante, nada que un usuario pueda crear (dentro de una unidad o de otro scope)
+_SESSION = re.compile(r"^(?:[^/]+(?<!\.service)(?<!\.scope)/)*?user\.slice/user-\d+\.slice/session-([\w-]+)\.scope(?:/|$)")
+LOGIND_SESSIONS = "/run/systemd/sessions"
+_SCHEDULERS = frozenset({"cron", "crond", "atd", "at", "anacron"})          # los servicios de PAM que logind apunta
+_UPLOADERS = frozenset({"vsftpd", "ftp", "proftpd", "pure-ftpd", "samba"})   # (solo root le registra una sesión)
 _PORT_PIDS = re.compile(r"pid=(\d+)")
 _EMPTY = {"servers": frozenset(), "boxes": frozenset(), "uids": frozenset(), "confs": ()}
 
 _lock = threading.Lock()
 _state: dict = {"at": None, "live": _EMPTY, "declared": frozenset(), "declared_at": None, "track": False}
-_notes: "collections.OrderedDict[tuple, object]" = collections.OrderedDict()   # (dispositivo, inodo) → quién lo escribió, o (pid, cuándo)
 _family: "collections.OrderedDict[int, list]" = collections.OrderedDict()   # pid → [de quién es, nació, terminó] (ns, reloj monotónico)
 _recent: dict[int, tuple[float, str | None]] = {}   # pid → (cuándo, quién es)
+
+
+class Shares:
+    """Un registro acotado que se reparte entre quienes lo llenan: cada uno, hasta `each`; y sin sitio para todos, sale lo
+    más antiguo de quien más ocupa. Lo que haga uno no borra lo de otro. Sin candado propio."""
+
+    def __init__(self, total: int, each: int | None = None):
+        self.total, self.each = total, each or total
+        self._by: dict[object, collections.OrderedDict] = {}
+        self._who: dict[object, object] = {}
+
+    def put(self, key, value, who=None) -> int:
+        """Lo guarda (si ya estaba, pasa a ser lo último) y devuelve cuántos salieron para hacerle sitio."""
+        self.pop(key)
+        mine = self._by.setdefault(who, collections.OrderedDict())
+        mine[key] = value
+        self._who[key] = who
+        out = 0
+        while len(mine) > self.each:
+            self.pop(next(iter(mine)))
+            out += 1
+        while len(self._who) > self.total:
+            self.pop(next(iter(max(self._by.values(), key=len))))
+            out += 1
+        return out
+
+    def get(self, key, default=None):
+        return self._by[self._who[key]].get(key, default) if key in self._who else default
+
+    def pop(self, key, default=None):
+        if key not in self._who:
+            return default
+        who = self._who.pop(key)
+        value = self._by[who].pop(key)
+        if not self._by[who]:
+            del self._by[who]
+        return value
+
+    def clear(self) -> None:
+        self._by.clear()
+        self._who.clear()
+
+    def __len__(self) -> int:
+        return len(self._who)
+
+
+class FairQueue:
+    """Una cola acotada en la que lo que sobra sale de quien más metió (`who(x)`), no de lo más antiguo de todos. Un hilo
+    mete y otro saca."""
+
+    def __init__(self, total: int, who, lost=None):
+        self._all, self._of, self._lost, self._n, self._lock = Shares(total), who, lost, 0, threading.Lock()
+
+    def append(self, x) -> None:
+        with self._lock:
+            self._n += 1
+            out = self._all.put(self._n, x, self._of(x))
+        if out and self._lost:
+            self._lost()
+
+    def popleft(self):
+        with self._lock:
+            if not len(self._all):
+                raise IndexError("empty")
+            return self._all.pop(min(next(iter(mine)) for mine in self._all._by.values()))
+
+    def clear(self) -> None:
+        with self._lock:
+            self._all.clear()
+
+    def __len__(self) -> int:
+        return len(self._all)
+
+
+_notes = Shares(NOTES_MAX, NOTES_EACH)   # (dispositivo, inodo) → quién lo escribió, o (pid, cuándo)
 
 
 def reset() -> None:
@@ -74,6 +166,8 @@ def reset() -> None:
         _notes.clear()
         _family.clear()
         _recent.clear()
+        _sessions.clear()
+        _judged.clear()
 
 
 # ── lo que corre ─────────────────────────────────────────────────────────────
@@ -85,7 +179,16 @@ def group_of(cgroup: str) -> str | None:
     """La unidad de servicio (del sistema o de un gestor de usuario) a la que pertenece un cgroup; None si es una sesión
     o algo que no sirve webs."""
     m = _UNIT.match(cgroup or "")
-    return m.group(1) if m and not _NOT_WEB_UNITS.match(m.group(2)) else None
+    if not m or m.group(3).startswith("user@"):
+        return None
+    # dentro de un gestor de usuario los nombres los pone la cuenta: «cron.service» ahí no es el del sistema
+    return m.group(1) if m.group(2) or not _NOT_WEB_UNITS.match(m.group(3)) else None
+
+
+def _system_unit(cgroup: str) -> str | None:
+    """El nombre de la unidad del sistema de un cgroup (nunca una de un gestor de usuario)."""
+    m = _UNIT.match(cgroup or "")
+    return m.group(3) if m and not m.group(2) else None
 
 
 def _cmdline(pid: int) -> bytes:
@@ -216,17 +319,19 @@ def _writer_now(pid: int) -> str | None:
         return "web" if box["id"] in live["boxes"] else "other"
     if (g := group_of(cg)) and g in live["servers"]:
         return "web"
-    if _SESSION.search(cg):
+    if _person_session(cg):
         return "session"
     chain = _ancestors(pid)
-    if any(FILE_SERVERS.match(b) for b in chain):
+    if not _SESSION.match(cg) and chain and (_from_sshd(pid, cg, chain) or _file_server(pid, cg)):
         return "session"
-    if not g and any(SERVERS.match(b) for b in chain):   # fuera de una unidad (sin cgroup v2, un LVE): por sus padres
+    # fuera de una unidad (sin cgroup v2, un LVE): por sus padres. Este nombre no da nada: se mira más, no menos
+    if not g and any(SERVERS.match(b) for _p, b in chain):
         return "web"
     return "other" if chain else None
 
 
-def _ancestors(pid: int, depth: int = 8) -> list[str]:
+def _ancestors(pid: int, depth: int = 8) -> list[tuple[int, str]]:
+    """[(pid, programa)] de un proceso y de los que lo lanzaron."""
     from arx.modules import procsig
     out = []
     for _ in range(depth):
@@ -235,13 +340,113 @@ def _ancestors(pid: int, depth: int = 8) -> list[str]:
         exe = procsig.exe_of(pid)
         if exe is None:
             break
-        out.append(os.path.basename(exe))
+        out.append((pid, os.path.basename(exe)))
         try:
             with open(f"/proc/{pid}/stat", "rb") as f:
                 pid = int(f.read().rpartition(b")")[2].split()[1])
         except (OSError, IndexError, ValueError):
             break
     return out
+
+
+def _person_session(cgroup: str) -> bool:
+    """¿El scope de una sesión que abrió alguien al entrar? Lo dice logind, que es quien crea el scope. No lo es la que
+    abre un planificador (con pam_systemd, cron y `at` abren una por tarea) ni la que abre una cuenta desde este mismo
+    servidor. Sin poder leerlo, no se da por hecho."""
+    m = _SESSION.match(cgroup or "")
+    if not m:
+        return False
+    path = f"{LOGIND_SESSIONS}/{m.group(1)}"
+    try:
+        st = os.stat(path)
+        sig = (st.st_ino, st.st_mtime_ns)
+        hit = _sessions.get(path)
+        if hit is None or hit[0] != sig:
+            with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+                hit = (sig, _entered(dict(ln.split("=", 1) for ln in textlines(f.read(8192)) if "=" in ln)))
+            if len(_sessions) >= 1024:
+                _sessions.clear()
+            _sessions[path] = hit
+    except OSError:
+        return False
+    return hit[1]
+
+
+def _entered(said: dict) -> bool:
+    kind, service, host = said.get("CLASS", ""), said.get("SERVICE", ""), said.get("REMOTE_HOST", "")
+    if service in _SCHEDULERS or not (kind.startswith("user") or (kind.startswith("background") and service in _UPLOADERS)):
+        return False
+    return not (host and _this_host(host))
+
+
+def _this_host(host: str) -> bool:
+    import ipaddress
+
+    from arx.modules import recon
+    if host == "localhost":
+        return True
+    try:
+        ip = ipaddress.ip_address(host.partition("%")[0].removeprefix("::ffff:"))
+    except ValueError:
+        return False
+    return ip.is_loopback or str(ip) in recon.local_ips()
+
+
+def _logged_in(pid: int) -> bool:
+    """¿Tiene puesta la cuenta con la que se entró (loginuid)?"""
+    try:
+        with open(f"/proc/{pid}/loginuid", encoding="ascii", newline="\n") as f:
+            return int(f.read().strip()) != 0xFFFFFFFF
+    except (OSError, ValueError):
+        return False
+
+
+def _from_sshd(pid: int, cgroup: str, chain: list[tuple[int, str]]) -> bool:
+    """Sin una sesión de logind (sin pam_systemd): lo que sale del sshd del sistema para alguien que entró. En su unidad
+    (o en un sistema sin unidades), con la cuenta de entrada puesta y con el sshd de root de verdad (procid: el binario de
+    su paquete, el mismo inodo) entre los que lo lanzaron. Un sshd que arranca otra cuenta no lo es."""
+    from arx.modules import procid
+    if cgroup and not _SSH_UNIT.match(_system_unit(cgroup) or "") or not _logged_in(pid):
+        return False
+    for p, _b in chain:
+        if _uid(p) != 0:
+            continue
+        k = ("sshd", p, procid.started_at(p))
+        if k not in _judged:
+            _remember(k, procid.protected(None, p) in procid.SSHD_FAMILY)
+        if _judged[k]:
+            return True
+    return False
+
+
+def _file_server(pid: int, cgroup: str) -> bool:
+    """¿Es él mismo un servidor de ficheros del sistema? En su unidad, y el binario que instaló su paquete ahí (de root, en
+    su sitio, el mismo inodo que corre). Lo que ese servidor lance (un guion al terminar) no."""
+    unit = _system_unit(cgroup)
+    paths = {p for rx, ps in FILE_SERVERS if unit and rx.match(unit) for p in ps}
+    return bool(paths) and _packaged(pid, paths)
+
+
+_sessions: dict[str, tuple] = {}   # fichero de logind → (firma, ¿entró alguien?)
+_judged: dict[tuple, bool] = {}    # un fichero (ruta, dispositivo, inodo, ctime) o un sshd (pid, nacimiento) → ¿lo es?
+
+
+def _remember(k: tuple, v: bool) -> None:
+    if len(_judged) >= 256:
+        _judged.clear()
+    _judged[k] = v
+
+
+def _packaged(pid: int, paths) -> bool:
+    from arx.modules import procid
+    path = procid.running_exe(pid)
+    st = procid.system_file(path) if path in paths else None
+    if st is None or not procid._same_inode(pid, st):
+        return False
+    k = (path, st.st_dev, st.st_ino, st.st_ctime_ns)
+    if k not in _judged:
+        _remember(k, procid.package_state(path) not in ("foreign", "modified"))
+    return _judged[k]
 
 
 # ── de quién es cada proceso, desde que nace ─────────────────────────────────
@@ -262,7 +467,7 @@ def _follow() -> None:
     for pid in proctable.pids():
         if pid not in _family:
             cg = _v2(proctable.cgroup_text(pid))
-            who = "web" if group_of(cg) in servers else "session" if _SESSION.search(cg) else None
+            who = "web" if group_of(cg) in servers else "session" if _person_session(cg) else None
             if who:
                 found[pid] = who
     old = time.monotonic_ns() - int(FAMILY_KEEP_S * 1e9)
@@ -313,6 +518,20 @@ def lost() -> None:
     """El núcleo tiró avisos: lo que se seguía ya no es seguro. El barrido siguiente vuelve a empezar."""
     with _lock:
         _family.clear()
+    missed()
+
+
+_misses = [0]
+
+
+def missed() -> None:
+    """Algo de lo que se escribió no se vio (el núcleo tiró avisos, o no cupo): hasta el barrido siguiente, no saber quién
+    escribió un script deja de ser lo normal."""
+    _misses[0] += 1
+
+
+def misses() -> int:
+    return _misses[0]
 
 
 def who_was(pid: int, at: int | None = None) -> str | None:
@@ -325,17 +544,16 @@ def who_was(pid: int, at: int | None = None) -> str | None:
     return e[0]
 
 
-def note(st: os.stat_result, who: str | None, pid: int | None = None) -> None:
+def note(st: os.stat_result, who: str | None, pid: int | None = None, script: bool = True) -> None:
     """Quién acaba de escribir ese inodo: un cambio de nombre posterior (rsync, un editor) lo conserva. Si aún no se sabe
-    (`pid` terminó y el aviso de que nació no se ha leído), se mira cuando haga falta."""
+    (`pid` terminó y el aviso de que nació no se ha leído), se mira cuando haga falta. Cada uno tiene su sitio: por quién
+    escribe, de qué cuenta es el fichero y si es un script (una caché de miles no saca los scripts, ni los de otro)."""
     if who is None and pid is None:
         return
-    k = (st.st_dev, st.st_ino)
     with _lock:
-        _notes.pop(k, None)
-        _notes[k] = who or (pid, time.monotonic_ns())
-        while len(_notes) > NOTES_MAX:
-            _notes.popitem(last=False)
+        out = _notes.put((st.st_dev, st.st_ino), who or (pid, time.monotonic_ns()), (who, st.st_uid, script))
+    if out and script:
+        missed()
 
 
 def writer_of(st: os.stat_result) -> str | None:
@@ -348,7 +566,7 @@ def writer_of(st: os.stat_result) -> str | None:
     if known:
         with _lock:
             if _notes.get(k) == who:
-                _notes[k] = known
+                _notes.put(k, known, (known, st.st_uid, True))
     return known
 
 
