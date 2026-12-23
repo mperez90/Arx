@@ -101,6 +101,16 @@ class _Waiting(_Gate):
 
 
 class TheGateWaitingForTheTPM(_Waiting):
+    def test_once_the_tpm_seals_again_the_state_is_checked_at_the_next_round(self):
+        self._restart_silent()
+        self.k._recheck_auth()                           # sin contestar: la siguiente, a los AUTH_RECHECK_S
+        self.assertEqual(self.k.auth_seal, "unavailable")
+        self.net.down = False
+        T._busy["until"] = 0.0
+        self.assertTrue(self.k._persist_auth())          # el TPM vuelve a sellar
+        self.k._recheck_auth()                           # en la vuelta siguiente, sin esperar
+        self.assertEqual(self.k.auth_seal, "ok")
+
     def test_meanwhile_the_disk_counts_only_for_what_does_not_loosen(self):
         disk = config.load_config()
         self._restart_silent()

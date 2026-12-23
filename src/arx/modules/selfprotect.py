@@ -6361,7 +6361,11 @@ class Keeper:
             self.__dict__.pop("_kernel_eid", None)
 
     def _auth_saved(self) -> None:
-        """Guardado: el episodio acaba y la marca se quita (también la que dejó un gate anterior), y en el núcleo."""
+        """Guardado: el episodio acaba y la marca se quita (también la que dejó un gate anterior), y en el núcleo. Con
+        el estado aún sin comprobar (A1), el TPM acaba de sellar: se comprueba en la vuelta siguiente, sin esperar a
+        AUTH_RECHECK_S."""
+        if getattr(self, "_auth_recheck", None) is not None:
+            self._auth_recheck_at = 0.0
         if getattr(self, "auth_unsaved", None) is not None:
             self.auth_unsaved = None
             print(tr("▸ gate: the counters of used codes and the failures are saved again"), flush=True)
@@ -9553,7 +9557,8 @@ TPM_KEEP_MAX_S = 600.0    # lo de antes de una actualización que PID 1 sigue us
                           # llega en segundos, en el postinst de systemd)
 MEND_WAIT_S = 30.0               # pinguard: un enlace del conjunto que no se pudo reponer, otra vez pasado esto…
 MEND_WAIT_MAX_S = 3600.0         # …doblándose hasta una hora
-AUTH_RECHECK_S = 30.0      # A1: el estado del gate que no se pudo comprobar al arrancar, otra vez cada 30 s
+AUTH_RECHECK_S = 10.0      # A1: el estado del gate que no se pudo comprobar al arrancar, otra vez cada 10 s (con el TPM
+#                            que no contesta, tpmseal no le vuelve a preguntar en BUSY_TTL_S: lo de en medio no espera)
 AUTH_HANDOVER_S = 60.0     # U2: lo que se espera el conjunto que le deja leer tpm-auth.key antes de decir que no se
 UNCHECKED_CRIT_S = 600.0   # A1-b: el estado sin comprobar pasado esto (el TPM sigue sin contestar) se dice en crítico
 UNCHECKED_EVERY_S = 3600.0  # y otra vez cada hora mientras dure
