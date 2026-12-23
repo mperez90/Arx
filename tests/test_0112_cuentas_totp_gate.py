@@ -584,7 +584,8 @@ class V0c8_TheGuardianHandsOver(_Held):
                 mock.patch.object(selfprotect, "set_foreign_why", lambda path, registered=False: None), \
                 mock.patch.object(selfprotect.os, "close", lambda fd: None), \
                 mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: told.append(req) or {"ok": True}), \
-                mock.patch.object(selfprotect, "_guard_registered", lambda path: True):
+                mock.patch.object(selfprotect, "_guard_registered", lambda path: True), \
+                mock.patch.object(selfprotect, "recorded_set_ok", lambda path, rec: None):   # el anotado (P1)
             self.assertEqual(selfprotect.secrets_handover({"started": 5.0, "totp_wait": True}), [])
         self.assertEqual(calls, [(50, bpflsm.who_key(600, bpflsm.ROLE_GATE, 4000))])
         self.assertEqual([t["op"] for t in told if t["op"] != "secrets_state"],

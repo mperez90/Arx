@@ -10015,6 +10015,28 @@ ES = {
         "al gate de Arx le pasaron un conjunto que no es el anotado en su estado sellado para este arranque ({path}: {why}): lo soltó y guarda los secretos de los códigos en el suyo",
     "only the set the gate made in this boot is handed over; look at who made that one:  ls -l /sys/fs/bpf":
         "solo se pasa el conjunto que hizo el gate en este arranque; mira quién hizo ese:  ls -l /sys/fs/bpf",
+    "▸ gate: the key of the code secrets is sealed with the TPM: their file is written encrypted":
+        "▸ gate: la llave de los secretos de los códigos está sellada con el TPM: su fichero se escribe cifrado",
+    "Arx's gate does not write the secrets of the accounts' codes until the TPM seals their key: {why}; they are never written unencrypted":
+        "el gate de Arx no escribe los secretos de los códigos de las cuentas hasta que el TPM selle su llave: {why}; nunca se escriben sin cifrar",
+    "the kernel keeps the TPM authorization value for a set that was left behind":
+        "el núcleo guarda el valor de autorización del TPM para un conjunto que se quedó atrás",
+    "the TPM did not answer":
+        "el TPM no contestó",
+    "it tries again by itself and says when it is done. Meanwhile the codes work, but a change of a code made now is lost if the gate restarts before":
+        "lo vuelve a intentar solo y dice cuándo queda. Mientras, los códigos funcionan, pero un cambio de código hecho ahora se pierde si el gate se reinicia antes",
+    "the key of the secrets of the accounts' codes is sealed with the TPM again: their file is written encrypted":
+        "la llave de los secretos de los códigos de las cuentas vuelve a estar sellada con el TPM: su fichero se escribe cifrado",
+    "  on disk        waiting for the key of the code secrets: the kernel keeps the TPM authorization value for a set that was left behind (arx doctor); nothing is written unencrypted, and the gate tries again by itself":
+        "  en el disco     esperando la llave de los secretos de los códigos: el núcleo guarda el valor de autorización del TPM para un conjunto que se quedó atrás (arx doctor); nada se escribe sin cifrar, y el gate lo vuelve a intentar solo",
+    "  on disk        waiting for the TPM to seal the key of the code secrets; nothing is written unencrypted, and the gate tries again by itself":
+        "  en el disco     esperando a que el TPM selle la llave de los secretos de los códigos; nada se escribe sin cifrar, y el gate lo vuelve a intentar solo",
+    "  config         {note}":
+        "  configuración  {note}",
+    "not vouched by an account since the gate's state could not be believed, so the strictest applies and what is critical needs a key: enroll one with your code (sudo arx account key add), then make the configuration yours (sudo arx protect adopt)":
+        "sin avalar por una cuenta desde que el estado del gate no se pudo creer, así que rige lo más estricto y lo crítico pide una llave: da de alta una con tu código (sudo arx account key add) y después haz tuya la configuración (sudo arx protect adopt)",
+    "Arx's configuration is {note}":
+        "la configuración de Arx está {note}",
     "▸ gate: the accounts' code secrets are now in a pinned set ({path}): they stay guarded also with the gate stopped":
         "▸ gate: los secretos de los códigos de las cuentas ya están en un conjunto fijado ({path}): siguen guardados también con el gate parado",
     "Arx's gate now keeps the accounts' code secrets in a pinned set ({path}): they stay guarded also with the gate stopped. It could not pin it at first ({why})":

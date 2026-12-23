@@ -28,6 +28,7 @@ API compartida: available(), seal(name, data[, pcrs]), unseal(name, blob). Solo 
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import hmac
 import json
@@ -67,6 +68,12 @@ def _mark_busy() -> None:
 class SealUnavailable(ValueError):
     """Cuarta revisión de L3 (A1): el TPM no pudo AHORA (ocupado, en autoprueba, sin memoria, sin respuesta, el
     dispositivo no está): hay que reintentar; nada se da por perdido ni se rota."""
+    expected = True        # una situación conocida, que se reintenta y se dice: no un error del código (vitals)
+
+
+class SealDenied(SealUnavailable):
+    """Lab de pinroot: el núcleo niega a este proceso leer el valor de autorización (tpm-auth.key lo guarda un conjunto
+    que no es suyo: el de un gate que se fue sin pasarlo). No es el TPM: no se da por ocupado, y se dice así."""
 
 
 class SealGone(ValueError):
@@ -118,6 +125,8 @@ def seal(name: str, data: bytes, pcrs: str | None = None, require_tpm: bool = Fa
             raise SealUnavailable("the TPM did not answer a moment ago: it is asked again shortly")
         try:
             return _seal_tpm(name, bytes(data), [int(x) for x in pcrs.split("+")] if pcrs else [])
+        except SealDenied:
+            raise                # el núcleo, no el TPM: ni ocupado ni otro mensaje
         except (OSError, TPMError, ValueError) as e:
             if not isinstance(e, TPMError) or not e.definitive:
                 _mark_busy()
@@ -154,7 +163,7 @@ def unseal(name: str, blob: bytes, auth: bytes | None = None) -> bytes:
         raise SealUnavailable("the TPM did not answer a moment ago: it is asked again shortly")
     try:
         return _unseal_tpm(name, body, auth=auth)
-    except SealGone:
+    except (SealGone, SealDenied):
         raise
     except SealUnavailable:
         _mark_busy()
@@ -573,6 +582,8 @@ def _auth_value(create: bool) -> bytes | None:
         if not create:
             return None
     except OSError as e:   # el LSM lo niega (no somos Arx todavía para el gate) o no se puede leer: pasajero
+        if e.errno in (errno.EPERM, errno.EACCES):
+            raise SealDenied(f"the kernel keeps the TPM authorization value for another set ({e})"[:200]) from None
         raise SealUnavailable(f"cannot read the TPM authorization value ({e})"[:200]) from None
     v = secrets.token_bytes(32)
     tmp = p.with_name(f".{AUTH_FILE}.{os.getpid()}.tmp")

@@ -987,7 +987,7 @@ class TheRecordedSetOnly(unittest.TestCase):
         return k
 
     def test_the_gate_waits_only_for_the_recorded_one(self):
-        for holder in ("arx", "unknown"):
+        for holder in ("arx",):
             for rec, ids, waited in ((self.REC, {"who": 5}, True), (self.REC, {"who": 50}, False), (None, {}, False)):
                 k = self.keeper(rec)
                 with mock.patch.object(selfprotect, "_gate_in_who", lambda p, me: False), \
@@ -999,12 +999,13 @@ class TheRecordedSetOnly(unittest.TestCase):
                 self.assertEqual(got == [self.SET], waited, (holder, rec, ids))
                 self.assertEqual(bool(k.events), not waited)
 
-    def test_nobody_alive_is_waited_for_as_before(self):
-        k = self.keeper(None)
-        with mock.patch.object(selfprotect, "_gate_in_who", lambda p, me: False), \
-                mock.patch.object(selfprotect, "set_foreign_why", lambda p, registered=False: None), \
-                mock.patch.object(selfprotect, "_set_holder", lambda p: "none"):
-            self.assertEqual(k._waitable([self.SET]), [self.SET])
+    def test_nobody_alive_or_no_answer_from_systemd_is_waited_for_as_before(self):
+        for holder in ("none", "unknown"):
+            k = self.keeper(None)
+            with mock.patch.object(selfprotect, "_gate_in_who", lambda p, me: False), \
+                    mock.patch.object(selfprotect, "set_foreign_why", lambda p, registered=False: None), \
+                    mock.patch.object(selfprotect, "_set_holder", lambda p, h=holder: h):
+                self.assertEqual(k._waitable([self.SET]), [self.SET], holder)
 
     def test_a_forged_state_records_nothing_to_wait_for(self):
         with mock.patch.object(selfprotect, "_boot_id", lambda: "b1"):

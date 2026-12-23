@@ -2379,7 +2379,27 @@ def prepare_gate() -> None:
         _PREPARED["totp_key"] = totp_data_key(create=True)
 
 
-_totp_key_unanswered: dict = {"now": False}   # la última vez que se abrió, el TPM no contestó (se pide otra vez)
+_totp_key_unanswered: dict = {"now": False, "why": None}   # la última vez que se abrió, el TPM no contestó (se pide otra vez)
+
+
+def _key_why(tpm, err) -> str:
+    """Por qué no hay llave de datos: «denied» (el núcleo niega tpm-auth.key: lo guarda un conjunto que se quedó),
+    «busy» (el TPM no contestó ahora) o «gone» (no abre aquí)."""
+    denied = getattr(tpm, "SealDenied", None)
+    if isinstance(denied, type) and isinstance(err, denied):
+        return "denied"
+    unanswered = getattr(tpm, "SealUnavailable", None)
+    return "busy" if isinstance(unanswered, type) and isinstance(err, unanswered) else "gone"
+
+
+def _tpm_present() -> bool:
+    """¿Hay aquí un TPM 2.0 que Arx usa? (Con él, los secretos de los códigos no se escriben nunca en claro.)"""
+    return _tpm() is not None
+
+
+class TotpKeyPending(Exception):
+    """Con TPM en la máquina y sin la llave de datos todavía: el fichero no se escribe (nunca en claro); _totp_key_again
+    la vuelve a pedir y entonces se escribe, cifrado."""
 
 
 def totp_data_key(create: bool = False) -> bytes | None:
@@ -2387,6 +2407,7 @@ def totp_data_key(create: bool = False) -> bytes | None:
     el sellado no fue de verdad con TPM2 (tpmseal degrada a «plain»: entonces no se cifra y se dice). Si el TPM no
     contestó al abrirla (SealUnavailable), _totp_key_unanswered lo dice: quien la pidió la vuelve a pedir."""
     _totp_key_unanswered["now"] = False
+    _totp_key_unanswered["why"] = None
     tpm = _tpm()
     if tpm is None:
         return None
@@ -2405,6 +2426,7 @@ def totp_data_key(create: bool = False) -> bytes | None:
         except Exception as _err:  # noqa: BLE001 - otra máquina u otro TPM: sin llave (el fichero no abre)
             unanswered = getattr(tpm, "SealUnavailable", None)
             _totp_key_unanswered["now"] = isinstance(unanswered, type) and isinstance(_err, unanswered)
+            _totp_key_unanswered["why"] = _key_why(tpm, _err)
             vitals.swallowed("selfprotect.totp_data_key", _err)
             return None
         return key if len(key) == 32 else None
@@ -2414,9 +2436,11 @@ def totp_data_key(create: bool = False) -> bytes | None:
     try:
         sealed = tpm.seal(TOTP_KEY_NAME, key)
     except Exception as _err:  # noqa: BLE001
+        _totp_key_unanswered["why"] = _key_why(tpm, _err)
         vitals.swallowed("selfprotect.totp_data_key", _err)
         return None
     if tpm.sealed_kind(sealed) != "tpm2":
+        _totp_key_unanswered["why"] = "busy"
         return None
     try:
         tmp = path.with_name(f".{TOTP_KEY_FILE}.{os.getpid()}.tmp")
@@ -2849,6 +2873,7 @@ class Keeper:
             return
         if self._secrets_expected() and self.sec is None:
             return
+        self._totp_key_again()
         held = self._held()
         sig = _totp_sig(held)
         now = _totp_ident()
@@ -2944,11 +2969,46 @@ class Keeper:
         self._state_unverified = False
         return True
 
+    def _totp_key_pending_said(self) -> None:
+        """Una vez por episodio: que los secretos esperan a que el TPM selle su llave, y por qué."""
+        if getattr(self, "_key_pending_told", False):
+            return
+        self._key_pending_told = True
+        self._event("self_totp_key_pending", why=_totp_key_unanswered.get("why") or "busy")
+
+    def _totp_key_again(self) -> None:
+        """Con TPM en la máquina y sin la llave de datos (no se pudo sellar ni abrir al arrancar, o al dejar aparte la de
+        un conjunto que se quedó): se vuelve a pedir con espera creciente (TOTP_KEY_RETRY_S, el doble, hasta
+        TOTP_KEY_RETRY_MAX_S). Conseguida, el fichero se vuelve a escribir, cifrado, encima del que hubiera."""
+        if getattr(self, "_totp_key", None) is not None or not _tpm_present():
+            return
+        now = time.monotonic()
+        if now < getattr(self, "_totp_key_next", 0.0):
+            return
+        wait = getattr(self, "_totp_key_wait", None)
+        wait = TOTP_KEY_RETRY_S if wait is None else min(TOTP_KEY_RETRY_MAX_S, wait * 2)
+        self._totp_key_wait, self._totp_key_next = wait, now + wait
+        key = totp_data_key(create=not _totp_key_path().exists())
+        if key is None:
+            return
+        self._totp_key, self._totp_key_retry, self._totp_key_wait = key, False, None
+        self._totp_sig = None                # se escribe otra vez, ya cifrado
+        if getattr(self, "_key_pending_told", False):
+            self._key_pending_told = False
+            self._event("self_totp_key_sealed")
+        print(tr("▸ gate: the key of the code secrets is sealed with the TPM: their file is written encrypted"),
+              flush=True)
+
     def _totp_doc(self, held: dict) -> dict:
         """Con TPM: el cuerpo cifrado (ChaCha20-Poly1305) con la llave de datos, que en claro solo vive en la memoria
         del gate (abierta o creada al arrancar; sellada en gate-totp.key). Sin TPM, sin cifrar (lo dice `arx protect`)."""
         key = getattr(self, "_totp_key", None)
         if key is None:
+            if _tpm_present():
+                # lab de pinroot: con TPM en la máquina, nunca en claro (tras la salida con las 12 palabras, con la llave
+                # de antes aparte, la nueva no se pudo sellar y el fichero nuevo se escribía sin cifrar)
+                self._totp_key_pending_said()
+                raise TotpKeyPending(_totp_key_unanswered.get("why") or "busy")
             return {"v": 1, "secrets": held}
         from arx import sealbox
         nonce = os.urandom(12)
@@ -3248,9 +3308,10 @@ class Keeper:
             holder = _set_holder(p) if why is None else None
             if holder == "other":
                 why = "held by a process that is not Arx"
-            elif holder in ("arx", "unknown"):
+            elif holder == "arx":
                 # P1 (rev-pinancla): quién lo sujeta se lee del propio conjunto, y su «who» lo escribe quien lo hizo; se
-                # espera solo al que anotó el gate de este arranque (mismo nombre e ids, únicos en un arranque)
+                # espera solo al que anotó el gate de este arranque (mismo nombre e ids, únicos en un arranque). Sin
+                # respuesta de systemd («unknown») se espera como antes: no se sabe quién es
                 why = recorded_set_ok(p, self._record_for_wait())
             if why is None:
                 out.append(p)               # sin nadie vivo, lo de siempre: guarda el fichero de ahora (_set_orphan)
@@ -3591,6 +3652,7 @@ class Keeper:
         if key_aside:
             self._totp_key = totp_data_key(create=True)   # y, con el valor de antes aparte, un tpm-auth.key nuevo
             self._totp_key_retry = False
+            self._totp_key_wait, self._totp_key_next = None, 0.0   # si no se pudo sellar, _totp_key_again enseguida
         if auth_aside:
             self._auth_recheck, self._auth_handover, self.auth_seal = None, False, "key_lost"
         self.totp_wait = False
@@ -3608,7 +3670,8 @@ class Keeper:
                 self._persist_auth()
         if self.sec is None and self._secrets_expected():
             self._establish_secrets(force=True)
-        self._event("self_totp_abandoned", account=by, lost=lost, why=why)
+        strict = _unknown((getattr(self, "files", None) or {}).get("config")) and self._require_key()
+        self._event("self_totp_abandoned", account=by, lost=lost, why=why, **({"strict": True} if strict else {}))
 
     def _totp_fits(self, held: dict) -> bool:
         """U1: ¿el fichero de los secretos es uno de los que escribió el gate? (las huellas del estado sellado, para las
@@ -6280,6 +6343,8 @@ class Keeper:
                      "secrets_unheld": sorted(getattr(self.sec, "unheld", None) or {})
                      if self.sec is not None and isinstance(getattr(self.sec, "unheld", None), dict) else None,
                      "totp_sealed": getattr(self, "_totp_key", None) is not None, "memory_locked": _memory["locked"],
+                     "totp_tpm": _tpm_present(), "totp_key_why": _totp_key_unanswered.get("why"),
+                     "config_unvouched": _unknown((getattr(self, "files", None) or {}).get("config")),
                      "files": _files_print(self.files), "auth": self._auth_summary(),
                      # revisión R2 de rendimiento3: quién exime memory.max y pids.max de los slices (kubelet con
                      # cgroupfs), de la configuración buena y lo que ve el gate; el guardián lo toma de aquí
@@ -11101,6 +11166,21 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("it happens after removing Arx while part of it could not leave in order; the kernel "
                                   "keeps that set until the server restarts, and it denies nothing to new files"),
                         "fp_key": f"self_tamper|set_orphan|{','.join(e.get('sets') or [])}"})
+        elif a == "self_totp_key_pending":   # lab de pinroot: con TPM, nunca en claro
+            denied = e.get("why") == "denied"
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("Arx's gate does not write the secrets of the accounts' codes until the TPM seals "
+                                     "their key: {why}; they are never written unencrypted",
+                                     why=tr("the kernel keeps the TPM authorization value for a set that was left "
+                                            "behind") if denied else tr("the TPM did not answer")),
+                        "why": tr("it tries again by itself and says when it is done. Meanwhile the codes work, but a "
+                                  "change of a code made now is lost if the gate restarts before"),
+                        "fp_key": f"self_tamper|totp_key_pending|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_totp_key_sealed":
+            out.append({"sev": "info", "kind": "self_tamper",
+                        "detail": tr("the key of the secrets of the accounts' codes is sealed with the TPM again: their "
+                                     "file is written encrypted"),
+                        "fp_key": f"self_tamper|totp_key_sealed|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_set_not_recorded":   # P1 (rev-pinancla): le pasaron uno que no es el anotado en su estado
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("Arx's gate was handed a set that is not the one recorded in its sealed state for "
@@ -11200,7 +11280,8 @@ def findings(events: list[dict]) -> list[dict]:
                                      "code secrets it could not open and starts a new file. Accounts that must make "
                                      "theirs again: {lost}", a=e.get("account") or "?", lost=lost),
                         "why": tr("each of them:  sudo arx account recover <name>  (with its 12 words). If it was not "
-                                  "{a}, someone has their words", a=e.get("account") or "?"),
+                                  "{a}, someone has their words", a=e.get("account") or "?")
+                               + ((" " + tr("Arx's configuration is {note}", note=strict_note())) if e.get("strict") else ""),
                         "fp_key": f"self_accounts|totp_abandoned|{int(float(e.get('at') or 0))}"})
         elif a == "self_totp_handed_back":   # verificación de 0c8abc4: bajar a un Arx que no los guarda en el gate
             out.append({"sev": "high", "kind": "self_permit",
@@ -11880,8 +11961,19 @@ def run(args) -> int:
             else:
                 print(tr("  code secrets   in the gate's file (the kernel guard needs the bpf LSM:  arx doctor)"))
             if st["enabled"]:
-                print(tr("  on disk        encrypted with a key sealed by the TPM") if gst.get("totp_sealed") else
-                      tr("  on disk        not encrypted (no TPM2 here)"))
+                if gst.get("totp_sealed"):
+                    print(tr("  on disk        encrypted with a key sealed by the TPM"))
+                elif gst.get("totp_tpm") and gst.get("totp_key_why") == "denied":
+                    print(tr("  on disk        waiting for the key of the code secrets: the kernel keeps the TPM "
+                             "authorization value for a set that was left behind (arx doctor); nothing is written "
+                             "unencrypted, and the gate tries again by itself"))
+                elif gst.get("totp_tpm"):
+                    print(tr("  on disk        waiting for the TPM to seal the key of the code secrets; nothing is "
+                             "written unencrypted, and the gate tries again by itself"))
+                else:
+                    print(tr("  on disk        not encrypted (no TPM2 here)"))
+                if gst.get("config_unvouched"):
+                    print(tr("  config         {note}", note=strict_note()))
                 print(tr("  gate memory    locked (never written to swap)") if gst.get("memory_locked") else
                       tr("  gate memory    not locked"))
         from arx.redact import printable
@@ -12525,6 +12617,14 @@ def _revoked_text(r) -> str:
                     "it.", what="; ".join(parts))
 
 
+def strict_note() -> str:
+    """Tras una salida que deja el estado del gate sin creer (la de las 12 palabras con un conjunto que se quedó), su
+    configuración no está avalada y rige lo más estricto: lo crítico pide una llave. Cómo se sale de ahí."""
+    return tr("not vouched by an account since the gate's state could not be believed, so the strictest applies and "
+              "what is critical needs a key: enroll one with your code (sudo arx account key add), then make the "
+              "configuration yours (sudo arx protect adopt)")
+
+
 def _secrets_way_out() -> str:
     """U1: cómo se sale cuando el gate no toma el fichero de los secretos (otro fichero, o un estado que no se puede
     creer): con las 12 palabras; y quien no las tiene, con otra cuenta que ya volvió."""
@@ -12756,6 +12856,7 @@ def start_secrets_relay() -> None:
 GUARD_REGISTER_WAIT_S = 20.0   # `arx protect on`: lo más que espera a que el gate registre al guardián nuevo
 LEAVE_GUARD_WAIT_S = 1.0       # el gate que se va: lo más que espera a ver al guardián recién arrancado
 REPIN_FIRST_S, REPIN_MAX_S = 30.0, 600.0   # pinroot: volver a intentar fijar el conjunto (el doble cada vez, con tope)
+TOTP_KEY_RETRY_S, TOTP_KEY_RETRY_MAX_S = 2.0, 60.0   # la llave de datos con TPM: otra vez, el doble cada vez, con tope
 RECORD_RETRY_S = 10.0          # P1: anotar el conjunto en el estado del disco, otra vez si no quedó
 
 
