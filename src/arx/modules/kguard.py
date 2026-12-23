@@ -1528,11 +1528,8 @@ class KernelCover:
                 # (#11), siguen apuntando y el gate siguiente lo retoma sin hueco
                 self.lineage.disarm()
             self.armed = False
-        for fd in reversed(self.fds):
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+        mine = set(self.fds)
+        b.close_fds(self.fds, links=[x[2] for x in getattr(self, "links", []) if x[2] in mine])
         self.fds = []
 
 

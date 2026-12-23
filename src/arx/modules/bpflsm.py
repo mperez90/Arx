@@ -27,6 +27,7 @@ import ctypes
 import os
 import platform
 import struct
+import threading
 import time
 
 from arx.i18n import tr
@@ -493,6 +494,57 @@ def prog_load(insns: bytes, attach_btf_id: int, name: bytes = b"arx_gate_tmpfs",
 def attach(prog_fd: int) -> int:
     """El enlace (un fd): mientras viva, el programa decide; al cerrarse, se suelta."""
     return _sys(BPF_RAW_TRACEPOINT_OPEN, _attr([(0, "Q", 0), (8, "I", prog_fd)]))
+
+
+CLOSE_WIDTH = 8        # los hilos que sueltan enlaces a la vez (cuentan en el TasksMax de la unidad)
+CLOSE_WAIT_S = 8.0     # lo que se espera, como mucho, a que los suelten
+
+
+def close_fds(fds, links=(), width: int = CLOSE_WIDTH, wait: float = CLOSE_WAIT_S) -> None:
+    """Cierra los descriptores, cada número una vez: primero los enlaces, varios a la vez (soltar uno hace al núcleo
+    rehacer el trampolín de su gancho; en serie, lo que tarda cada uno se suma), y después el resto, del último al
+    primero. Sin hilos, uno tras otro, en este."""
+    seen: set[int] = set()
+
+    def once(seq) -> list[int]:
+        out = []
+        for fd in seq:
+            if isinstance(fd, int) and fd >= 0 and fd not in seen:
+                seen.add(fd)
+                out.append(fd)
+        return out
+    first = once(links)
+    rest = once(reversed(list(fds)))
+    _close_together(first, width, wait)
+    _close_each(rest)
+
+
+def _close_each(fds: list[int]) -> None:
+    for fd in fds:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+
+def _close_together(fds: list[int], width: int, wait: float) -> None:
+    n = min(max(1, int(width)), len(fds))
+    if n <= 1:
+        _close_each(fds)
+        return
+    threads = []
+    for i in range(n):
+        share = fds[i::n]
+        t = threading.Thread(target=_close_each, args=(share,), name="arx-close-links", daemon=True)
+        try:
+            t.start()
+        except RuntimeError:   # sin hilos (TasksMax): los suyos, aquí
+            _close_each(share)
+            continue
+        threads.append(t)
+    end = time.monotonic() + wait
+    for t in threads:
+        t.join(max(0.0, end - time.monotonic()))
 
 
 BPF_OBJ_PIN, BPF_OBJ_GET, BPF_OBJ_GET_INFO_BY_FD = 6, 7, 15
@@ -2049,9 +2101,21 @@ class SelfGuard:
 
     def gate_alive(self, now_ns: int | None = None) -> None:
         """El gate sigue vivo (cada vuelta de su bucle): si deja de decirlo durante GATE_STALE_NS, systemd puede con él
-        (su WatchdogSec lo mata y lo vuelve a arrancar)."""
+        (su WatchdogSec lo mata y lo vuelve a arrancar). Una vez decidido irse (leaving), ya no lo dice."""
+        if getattr(self, "leaving_since", None) is not None:
+            return
         now = (time.monotonic_ns() - getattr(self, "mono_offset_ns", 0)) if now_ns is None else int(now_ns)
         self.gate_stale_ns = now + GATE_STALE_NS
+        self._state()
+
+    def leaving(self) -> None:
+        """El gate ya decidió irse (una parada que aceptó él mismo): deja de decir que sigue vivo y su latido vence desde
+        ya, como el de un gate colgado. Si su salida pasa del TimeoutStopSec de la unidad, pid 1 puede con él; nadie
+        más (la regla es solo de pid 1, y este mapa solo lo escribe el gate)."""
+        if getattr(self, "leaving_since", None) is not None:
+            return
+        self.leaving_since = time.monotonic()
+        self.gate_stale_ns = 1
         self._state()
 
     def allow_systemd(self, yes: bool) -> None:
@@ -2107,6 +2171,7 @@ EPISODE_OPEN, EPISODE_SEEN = 1, 2
 # registrados; leer lo deja el núcleo a todos. Tipos: la parada por apagado (1, y 2 ya avisada) y el traspaso de una
 # retirada con permiso (3, y 4 ya usado)
 ANCHOR_STOP_SHUTDOWN, ANCHOR_STOP_SEEN, ANCHOR_PURGE_HANDOFF, ANCHOR_PURGE_SEEN = 1, 2, 3, 4
+ANCHOR_GATE_LEFT = 5      # el gate que deja su registro al irse: (pid, comienzo en ticks), para no contarse como ajeno
 
 
 def pin_root() -> str:

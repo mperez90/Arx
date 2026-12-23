@@ -109,7 +109,7 @@ BRAKE_IDLE_S = 60.0           # rc12: sin nada frenado, el repaso completo del f
 POLL_MS = 2000                 # los eventos despiertan al instante; esto solo marca el paso del vigía de systemd
 WATCHDOG_PING_S = 2.0          # WatchdogSec=10s: cinco avisos de margen
 LOOP_TPM_BUDGET_S = 2.0        # lo que espera al TPM cada comando en el bucle (los fallos, BUSY_TTL_S sin preguntar)
-STOP_TOTAL_S = 4.0             # pedido parar, el gate se ha ido en esto (la unidad lo promete; TimeoutStopSec=5s)
+STOP_TOTAL_S = 12.0            # pedido parar, el gate se ha ido en esto (la unidad lo promete; TimeoutStopSec=15s)
 WRITER_STOP_S = 1.0            # al parar, lo que se espera al escritor tras soltar los grupos (una vuelta: milisegundos)…
 FINAL_WRITES_S = 0.5           # …dejando esto, dentro de STOP_TOTAL_S, a lo último que escribe el hilo principal
 WRITER_RETRY_S = 5.0           # el estado que no se pudo guardar, otra vez como pronto a los 5 s (no en cada evento)
@@ -695,6 +695,34 @@ class _Stop(threading.Event):
         super().set()
 
 
+class StopClock:
+    """Lo que tarda cada tramo de la parada del gate: lo dice en una línea al diario al irse (o, si sale por el tope,
+    hasta dónde llegó), para que su tope y el de su unidad casen con lo que se mide."""
+
+    def __init__(self, now=time.monotonic):
+        self.now = now
+        self.t0 = now()
+        self.parts: list = []
+        self.current: str | None = None
+
+    @contextlib.contextmanager
+    def part(self, name: str):
+        t = self.now()
+        self.current = name
+        try:
+            yield
+        finally:
+            self.parts.append((name, self.now() - t))
+            self.current = None
+
+    def text(self) -> str:
+        return ", ".join(f"{n} {d:.2f} s" for n, d in self.parts) or "—"
+
+
+def _part(clock, name: str):
+    return clock.part(name) if clock is not None else contextlib.nullcontext()
+
+
 def _stop_deadline(g) -> float:
     """Hasta cuándo puede durar la parada (monotónico): STOP_TOTAL_S desde que se pidió."""
     at = getattr(g.stop, "at", None)
@@ -828,6 +856,21 @@ class Gate:
                 with contextlib.suppress(OSError):
                     sec.prune_ids()
         bpf.close()
+
+    def bpf_exit_pins(self, reason: str | None) -> None:
+        """Lo primero al salir con permiso (o sin nadie más en el conjunto): quitar lo fijado del backend y sus ids,
+        mientras el gate sigue registrado en el conjunto (después, bpf_exit suelta los descriptores, que puede tardar)."""
+        bpf = self.bpf
+        if bpf is None or reason not in ("window", "off", "remove", "alone") or not getattr(bpf, "pinned", None):
+            return
+        try:
+            bpf.unpin()
+        except OSError as e:
+            self.bpf_pin_why = f"unpin: {type(e).__name__}: {str(e)[:160]}"
+        sec = getattr(getattr(self, "keeper", None), "sec", None)
+        if sec is not None:
+            with contextlib.suppress(OSError):
+                sec.prune_ids()
 
     def bpf_exit(self, reason: str | None) -> None:
         """Al salir: con permiso (la ventana de una cuenta, la protección apagada, quitar o bajar Arx) lo fijado también
@@ -2426,9 +2469,10 @@ class HeldSliceLimits:
             self.in_unit = selfprotect._proc_cgroup(os.getpid()) == selfprotect._unit_cgroup("arx-gate.service")
         if key == getattr(self, "_key", None) and 0 <= now - self.at < self.REFRESH_S:
             return
-        self._key, self.at = key, now
-        self.floor = selfprotect.arx_floor(accepted)
-        self.skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer() else set()
+        floor = selfprotect.arx_floor(accepted)
+        skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer() else set()
+        # la marca, después de calcular: un fallo no deja el suelo vacío hasta la vuelta de dentro de un minuto
+        self.floor, self.skip, self._key, self.at = floor, skip, key, now
 
     def close(self) -> None:
         for fd in self.fds.values():
@@ -2598,6 +2642,21 @@ def _take_stop_signal(g) -> bool:
     if getattr(g, "stop_signal", None) is not None and not g.stop.is_set():
         g.stop.set()
     return g.stop.is_set()
+
+
+def _decided_to_leave(g) -> None:
+    """El gate se va (su parada la aceptó él: su política, un apagado, la ventana o el paquete) y ya dejó el conjunto
+    de los secretos: su latido en el núcleo vence ya (SelfGuard.leaving). Así, si la salida pasa del TimeoutStopSec de
+    la unidad, el SIGKILL de pid 1 pasa en vez de negarse a un proceso que ya se está yendo (y systemd no se queda en
+    «stop-sigterm» con él). Después de dejar el conjunto, nunca antes: un SIGKILL antes lo dejaría sin nadie vivo."""
+    sg = getattr(getattr(g, "keeper", None), "sg", None)
+    if sg is None or getattr(g, "leaving_marked", False):
+        return
+    g.leaving_marked = True
+    try:
+        sg.leaving()
+    except Exception as _err:  # noqa: BLE001 - la parada sigue igual
+        vitals.swallowed("gate._decided_to_leave", _err)
 
 
 def _cfg_sig() -> tuple:
@@ -3109,11 +3168,12 @@ def run_service(cfg: dict | None = None) -> int:
                     return
             _sd_notify("READY=1")
             ready["sent"] = True
-        ready_tick()
         # A1: ya en el bucle, un comando del TPM espera como mucho LOOP_TPM_BUDGET_S (menos que WatchdogSec), en el bucle
         # y en los hilos que atienden peticiones (sellan con el cerrojo del estado cogido, que el bucle también necesita):
-        # un TPM sin sesiones libres deja su estado por comprobar, no al gate sin latir
+        # un TPM sin sesiones libres deja su estado por comprobar, no al gate sin latir. N1 de rev-integra: antes del
+        # primer ready_tick (su keeper.sync también puede esperar al TPM)
         tpmseal.set_budget(LOOP_TPM_BUDGET_S, everywhere=True)   # N1: también los hilos que atienden peticiones
+        ready_tick()
         last_mark = last_ping = last_files = last_self = time.monotonic()
         cfg_sig = _cfg_sig()
         sec = selfprofile.section   # rc12: `arx profile --gate` mide cada tramo (nada fuera de un perfilado)
@@ -3216,29 +3276,54 @@ def run_service(cfg: dict | None = None) -> int:
         pass
     finally:
         g.stop.set()
+        clock = g.stop_clock = StopClock()
         # gatefix: lo primero, soltar fanotify en orden (el de permiso, con todo contestado; después los demás). Con
         # SIGTERM sin atender, el núcleo los soltaba al revés y el gate podía quedar en D para siempre (ver Gate.open)
-        g.release()
-        if g.bpf is not None:
-            reason = None
-            if keeper is not None:
-                with contextlib.suppress(Exception):
-                    reason = keeper._exit_reason()
-                    if reason == "package" and keeper.last_out():
-                        reason = "alone"
-            g.bpf_exit(reason)
+        with clock.part("fanotify"):
+            g.release()
+        reason = None
+        if keeper is not None:
+            with contextlib.suppress(Exception):
+                reason = keeper._exit_reason()
+                if reason == "package" and keeper.last_out():
+                    reason = "alone"
+        # lab de relevo-r2: lo fijado del backend (rápido, aún registrado) y el conjunto de los secretos, antes de soltar
+        # los programas, el freno y lo demás: eso puede pasar del tope de la parada (_watch_stop sale sin ello) y el
+        # registro de este gate se quedaba, ya muerto, como único titular del conjunto
+        with clock.part("pins"):
+            g.bpf_exit_pins(reason)
+        if keeper is not None:
+            with clock.part("secrets"), contextlib.suppress(Exception):
+                keeper.leave_secrets()
+        _decided_to_leave(g)
+        # el backend y el freno, a la vez que lo del Keeper: soltar cada enlace del núcleo espera un periodo de gracia, y
+        # en serie se sumaban (close_together)
         brake, g.brake = g.brake, None   # al salir, el estado dice que ya no hay freno (nadie espera su confirmación)
+        early = []
+        if g.bpf is not None:
+            early.append(("backend", lambda: g.bpf_exit(reason)))
         if brake is not None:
-            brake.close()
+            early.append(("brake", brake.close))
+        side = threading.Thread(target=selfprotect.close_together, args=(early, clock), name="arx-close", daemon=True)
+        try:
+            side.start()
+        except RuntimeError:
+            selfprotect.close_together(early, clock)
+            side = None
         if (pol := getattr(g, "stop_policy", None)) is not None:
             pol.close()
         if keeper is not None:
-            keeper.close()
+            keeper.close(clock)
+        if side is not None:
+            side.join(max(0.0, _stop_deadline(g) - time.monotonic()))
         # el escritor, despierto ya y esperado (con tope, T1): lo suyo se escribe ahora, en vida del gate, y no hasta
         # un minuto después (cuando el proceso ya salió, o en el directorio de estado de otro); y lo que quede, aquí
         try:
-            writer.finish()
+            with clock.part("writer"):
+                writer.finish()
         finally:
+            print(tr("▸ gate: stopped in {s} s ({parts})", s=f"{clock.now() - clock.t0:.2f}", parts=clock.text()),
+                  flush=True)
             g.finished.set()
     return 0
 
@@ -3255,26 +3340,71 @@ def _leave_if_final(g) -> bool:
     return True
 
 
+def _say_where(g) -> None:
+    """Saliendo por el tope: hasta dónde llegó la parada (StopClock), al diario."""
+    clock = getattr(g, "stop_clock", None)
+    if clock is None:
+        return
+    print(tr("  gate: the stop got through {parts}; it was in {now}", parts=clock.text(), now=clock.current or "—"),
+          flush=True)
+
+
 def _watch_stop(g: Gate, exit_=os._exit) -> bool:
     """El vigía, ya pedido parar: True si el bucle empezó a soltar los grupos en STOP_BUDGET_S, acabó en
     RELEASE_BUDGET_S y lo que viene después (esperar al escritor, lo último que se escribe) terminó dentro de los
     STOP_TOTAL_S de la parada. Si no suelta los grupos, los suelta él (el de permiso: nada queda pendiente) y sale; si
     lo último se cuelga, sale sin ello (los grupos ya están sueltos): así systemd nunca llega a su SIGKILL
-    (TimeoutStopSec=5s). Sale con 0 si la parada la pidió una señal (systemctl stop no ve un fallo), con 4 si no."""
+    (TimeoutStopSec=15s). Sale con 0 si la parada la pidió una señal (systemctl stop no ve un fallo), con 4 si no."""
     if g.release_begun.wait(STOP_BUDGET_S) and g.released.wait(RELEASE_BUDGET_S):
         finished = getattr(g, "finished", None)
-        if finished is None or finished.wait(max(0.0, _stop_deadline(g) - time.monotonic())):
+        if finished is None:
+            return True
+        deadline = _stop_deadline(g)
+        reserve = LEAVE_RESERVE_S if getattr(getattr(g, "keeper", None), "sec", None) is not None else 0.0
+        if finished.wait(max(0.0, deadline - time.monotonic() - reserve)):
+            return True
+        _leave_secrets_before_exit(g)
+        if finished.wait(max(0.0, deadline - time.monotonic())):
             return True
         print(tr("⚠ gate: its last writes took too long; leaving without them"), flush=True)
+        _say_where(g)
         exit_(0 if getattr(g, "stop_signal", None) else 4)
         return False
     from arx.modules import fanfd
     fd = g.releasing if g.releasing >= 0 else g.fd
     print(tr("⚠ gate: stopping took too long; letting go of the permission group and leaving"), flush=True)
+    _say_where(g)
     if fd >= 0:
         fanfd.retire(fd)
+    _leave_secrets_before_exit(g)
     exit_(0 if getattr(g, "stop_signal", None) else 4)
     return False
+
+
+LEAVE_RESERVE_S = 1.2          # con el conjunto aún sin dejar, lo que el vigía guarda de STOP_TOTAL_S para dejarlo…
+LEAVE_GRACE_S = 0.5            # …y lo que puede pasar de STOP_TOTAL_S haciéndolo (TimeoutStopSec=15s: queda margen)
+
+
+def _leave_secrets_before_exit(g) -> None:
+    """Lab de relevo-r2: el vigía sale sin el `finally` del bucle, y con él se iba sin dejar el conjunto de los
+    secretos (gate y guardián parados juntos: el registro de este gate se quedaba, ya muerto, como único titular, y el
+    gate siguiente lo esperaba hasta reiniciar el servidor). Aquí se deja como al salir en orden (Keeper.leave_secrets:
+    según por qué se va), en otro hilo y hasta el tope de la parada más LEAVE_GRACE_S: si se cuelga, se sale igual."""
+    keeper = getattr(g, "keeper", None)
+    if keeper is None or getattr(keeper, "sec", None) is None:
+        _decided_to_leave(g)             # sin conjunto que dejar (o ya dejado)
+        return
+    budget = max(0.0, _stop_deadline(g) - time.monotonic()) + LEAVE_GRACE_S
+
+    def leave():
+        try:
+            keeper.leave_secrets()
+        except Exception as _err:  # noqa: BLE001 - el vigía sale igual
+            vitals.swallowed("gate._leave_secrets_before_exit.leave", _err)
+    t = threading.Thread(target=leave, name="arx-gate-leave", daemon=True)
+    t.start()
+    t.join(budget)
+    _decided_to_leave(g)
 
 
 _refused_where: set = set()
@@ -3551,8 +3681,8 @@ TimeoutStartSec=30
 # Frozen or hung, systemd restarts it within 10 s.
 WatchdogSec=10s
 # SIGTERM: it answers everything pending and lets go of its groups in a safe order, in well under a second; its own
-# watchdog makes sure it is gone within 4 s, and any other way of ending is just as clean (the permission group first).
-TimeoutStopSec=5s
+# watchdog makes sure it is gone within 12 s, and any other way of ending is just as clean (the permission group first).
+TimeoutStopSec=15s
 WatchdogSignal=SIGKILL
 # A pending exec waits for this process: no CPU cap, the highest weight, never the OOM killer's pick.
 CPUWeight=10000

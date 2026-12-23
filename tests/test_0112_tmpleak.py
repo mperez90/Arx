@@ -829,7 +829,7 @@ class AStuckWriterIsSaid(_Env):
         with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: {"writer": {"stuck_since": 1.0, "queued": 1}}), \
                 mock.patch.object(selfprotect, "gate_restart_findings", lambda st: []), \
                 mock.patch.object(selfprotect, "self_identity_findings", lambda: []), \
-                mock.patch.object(selfprotect, "_keep_dropin", lambda cfg: []):
+                mock.patch.object(selfprotect, "_keep_dropin", lambda cfg, *a, **k: []):
             self.assertEqual([x["kind"] for x in selfprotect.keep_dropin(None)], ["gate_writer_stuck"])
 
     def test_the_gate_hands_its_writer_to_the_keeper(self):

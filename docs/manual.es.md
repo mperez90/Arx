@@ -1016,6 +1016,7 @@ caducando (una dirección cambia de manos), y crece si vuelve.
 ```bash
 sudo arx unblock               # bloqueos temporales en vigor y cuándo caducan
 sudo arx unblock <ip|id>       # levantar uno ya (pide tu cuenta)
+sudo arx unblock <red>         # levantar el freno de una red entera (como 2001:db8:1:2::/64)
 ```
 
 Los bloqueos Tier 1 (una IP, un puerto, el origen de una inundación frenado) se levantan solos a los 60 minutos, o a los
@@ -1026,6 +1027,17 @@ misma red (/24 en IPv4, /64 en IPv6) quedan bloqueadas en 24 horas, se bloquea l
 días después. Una red nunca se bloquea entera si es privada, contiene una dirección de este servidor o de tu sesión,
 está fuera de límites, o desde ella entró alguien que este servidor conoce. Úsalo con un falso positivo que no quieras
 esperar. Para que no vuelva, `arx accept <id>`.
+
+Consejo para quien administra desde una red con más equipos (una oficina, una casa con varios dispositivos): reutiliza
+tu conexión SSH con `ControlMaster` y `ControlPersist`. Las sesiones siguientes viajan por la conexión ya abierta y
+autenticada, y lo que hagan otros equipos de tu red no la corta. En `~/.ssh/config` del equipo desde el que entras:
+
+```
+Host mi-servidor
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%r@%h:%p
+    ControlPersist 4h
+```
 
 ### 7.6 `arx unlock`: cuentas bloqueadas
 
@@ -3539,7 +3551,9 @@ sudo arx protect off             # apagarla (cuenta)
 Con la autoprotección encendida, los topes de las unidades de Arx (MemoryHigh, MemoryMax, MemorySwapMax, TasksMax) son
 los que declaran, o los que aceptó una cuenta con `arx protect limits`: systemd solo aplica otros con la ventana de una
 cuenta, un drop-in que Arx no puso se quita, y un tope del slice de encima (system.slice) más bajo de lo que necesita
-Arx se repone. Cada una de esas cosas es un aviso crítico.
+Arx se repone. Cada una de esas cosas es un aviso crítico. Aceptar otros topes necesita cuentas de Arx, y cada unidad
+tiene un suelo por debajo del cual no se aceptan (lo que necesita para hacer su trabajo, y nunca menos de lo que ocupa
+ahora).
 
 Un intruso con root para primero al guardián. Con la autoprotección encendida, tiene tres paredes delante:
 

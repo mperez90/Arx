@@ -101,7 +101,8 @@ for spec in "${VMS[@]}"; do
     vb "cp /tmp/arxnew/lab/migrate-upgrade/upgrade.sh /var/tmp/arxlab-mig/"
     # tres fases, cada una en un arranque de la VM (lo que depende del arranque: los conjuntos fijados de bpffs se van
     # al reiniciar; el TPM simulado conserva su estado)
-    for phase in main rest after-boot; do
+    # ARX_MIG_PHASES: las fases (por omisión las tres; «protect-loop»: arx protect off/on repetido, con la CPU ocupada)
+    for phase in ${ARX_MIG_PHASES:-main rest after-boot}; do
         if [ "$phase" != main ]; then
             echo "  ▸ otro arranque de $VM"
             limactl stop "$VM" >/dev/null 2>&1; limactl start "$VM" >/dev/null 2>&1 \
@@ -112,7 +113,7 @@ for spec in "${VMS[@]}"; do
                     test -e /dev/tpmrm0" || { echo "  ✗ sin TPM simulado tras el arranque"; RC=1; break; }
             fi
         fi
-        limactl shell "$VM" sudo timeout 1800 bash /var/tmp/arxlab-mig/upgrade.sh "$KIND" "$OLD" "$NEW" "$DOWN" "$phase" \
+        limactl shell "$VM" sudo timeout "${ARX_MIG_PHASE_TIMEOUT:-1800}" bash /var/tmp/arxlab-mig/upgrade.sh "$KIND" "$OLD" "$NEW" "$DOWN" "$phase" \
             || RC=1
     done
     vb "rm -rf /tmp/arxold /tmp/arxnew /var/tmp/arxlab-mig /tmp/arxlab-mig-*.log"

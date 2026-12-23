@@ -145,7 +145,7 @@ class TheGateWaitingForTheTPM(_Waiting):
 
     def test_a_thread_can_wait_less_for_the_tpm_than_the_others(self):
         import threading
-        with mock.patch.object(T, "RETRY_BUDGET_S", 10.0):
+        with mock.patch.object(T, "RETRY_BUDGET_S", 10.0), mock.patch.dict(T._budget_all, {"s": None}):
             T.set_budget(2.0)
             self.addCleanup(T.set_budget, None)
             got = []

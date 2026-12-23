@@ -393,6 +393,15 @@ class TheNextGateOfThisBoot(_WithTPM, _Gate):
         self.assertEqual(self._said("self_state_previous", "self_state_gone", "self_state_tampered"), [])
         self.assertEqual(selfprotect._handoff["used"]["kind"], bpflsm.ANCHOR_PURGE_HANDOFF)
 
+    def test_without_the_counter_at_that_moment_there_is_no_handoff(self):
+        """rev-integra (N2): el TPM que no contesta justo al irse: sin el valor del contador, ningún traspaso (con 0, el
+        gate siguiente lo daba por «forged» tras una retirada con permiso); el conjunto se quita, como siempre."""
+        with mock.patch.object(tpmseal, "nv_read", lambda: None):
+            self._removed()
+        self.assertEqual(self.fs.sets, {})
+        self._restart()
+        self.assertNotEqual(self.k.auth_seal, "empty")
+
     def test_once_used_it_is_not_taken_again(self):
         with mock.patch.object(tpmseal, "available", lambda: False):   # sin TPM: el contador no lo distingue
             self._removed()

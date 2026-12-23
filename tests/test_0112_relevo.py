@@ -183,6 +183,118 @@ class TheSetIsLetGoFirstWhenTheGateCloses(_Held):
         self.assertLess(order.index("set"), order.index("state"))
 
 
+class TheSetIsLetGoAlsoWhenTheStopRunsOutOfTime(unittest.TestCase):
+    """Lab de relevo-r2 (gate y guardián reiniciados juntos): «stopping took too long» (el bucle no llegó a soltar los
+    grupos en su tope) y «its last writes took too long». El vigía salía sin el `finally` del gate y el conjunto se
+    quedaba con el registro de este gate, ya muerto, como único titular: el gate siguiente lo esperaba y el guardián
+    nuevo no podía pasárselo («no-set») hasta reiniciar el servidor."""
+
+    def setUp(self):
+        import signal as _signal
+        from arx.modules import fanfd, gate
+        self.gate, self.signal = gate, _signal
+        with mock.patch.object(gate, "_libc", lambda: None):
+            self.g = gate.Gate({}, mode="observe")
+        self.g.fd = os.open(os.devnull, os.O_RDONLY)
+        self.addCleanup(lambda: os.close(self.g.fd) if self.g.fd >= 0 else None)
+        for name, v in (("STOP_BUDGET_S", 0.2), ("RELEASE_BUDGET_S", 0.2), ("STOP_TOTAL_S", 0.9),
+                        ("LEAVE_RESERVE_S", 0.3), ("LEAVE_GRACE_S", 0.2)):
+            p = mock.patch.object(gate, name, v)
+            p.start()
+            self.addCleanup(p.stop)
+        self.order = []
+        p = mock.patch.object(fanfd, "retire", lambda fd: self.order.append("retire"))
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _keeper(self, hang=None):
+        order = self.order
+
+        class K:
+            sec = object()
+
+            def leave_secrets(self):
+                if hang is not None:
+                    hang.wait(5)
+                order.append("left")
+                self.sec = None
+        self.g.keeper = K()
+        return self.g.keeper
+
+    def test_the_watchdog_leaves_the_set_before_it_exits(self):
+        self._keeper()
+        self.assertFalse(self.gate._watch_stop(self.g, exit_=lambda rc: self.order.append(("exit", rc))))
+        self.assertEqual(self.order, ["retire", "left", ("exit", 4)])
+
+    def test_also_when_what_comes_after_the_release_hangs(self):
+        self._keeper()
+        self.g.stop_signal = self.signal.SIGTERM
+        self.g.stop.set()
+        self.g.release_begun.set()
+        self.g.released.set()
+        self.assertFalse(self.gate._watch_stop(self.g, exit_=lambda rc: self.order.append(("exit", rc))))
+        self.assertEqual(self.order, ["left", ("exit", 0)])
+
+    def test_a_leave_that_hangs_does_not_hold_the_exit(self):
+        import threading
+        hang = threading.Event()
+        self.addCleanup(hang.set)
+        self._keeper(hang)
+        t0 = time.monotonic()
+        self.assertFalse(self.gate._watch_stop(self.g, exit_=lambda rc: self.order.append(("exit", rc))))
+        self.assertLess(time.monotonic() - t0, 0.9 + 0.2 + 0.4, "el tope de la parada y su margen")
+        self.assertEqual(self.order, ["retire", ("exit", 4)])
+
+    def test_with_the_set_already_left_it_does_not_wait(self):
+        k = self._keeper()
+        k.sec = None
+        self.assertFalse(self.gate._watch_stop(self.g, exit_=lambda rc: self.order.append(("exit", rc))))
+        self.assertEqual(self.order, ["retire", ("exit", 4)])
+
+    def test_the_gate_lets_go_of_the_set_before_its_programs(self):
+        with open(self.gate.__file__, encoding="utf-8") as f:
+            src = f.read()
+        run = src[src.index("def run_service("):src.index("def _leave_if_final(")]
+        tail = run[run.index("        g.release()\n        reason = None"):]
+        self.assertLess(tail.index("g.release()"), tail.index("g.bpf_exit_pins(reason)"))
+        self.assertLess(tail.index("g.bpf_exit_pins(reason)"), tail.index("keeper.leave_secrets()"))
+        self.assertLess(tail.index("keeper.leave_secrets()"), tail.index("g.bpf_exit(reason)"))
+        # el backend y el freno, después, a la vez que lo del Keeper (close_together)
+        self.assertLess(tail.index("keeper.leave_secrets()"), tail.index('("brake", brake.close)'))
+        self.assertLess(tail.index('("brake", brake.close)'), tail.index("target=selfprotect.close_together"))
+
+    def test_the_backend_pins_go_while_the_gate_is_still_registered(self):
+        calls = []
+        self.g.bpf = mock.Mock(pinned="/sys/fs/bpf/arx-sec-1", unpin=lambda: calls.append("unpin"),
+                               close=lambda: calls.append("close"))
+        self.g.keeper = mock.Mock(sec=mock.Mock(prune_ids=lambda: calls.append("prune")))
+
+        def unpin():
+            calls.append("unpin")
+            self.g.bpf.pinned = None
+        self.g.bpf.unpin = unpin
+        self.g.bpf_exit_pins(None)
+        self.assertEqual(calls, [], "sin razón, lo fijado se queda para el gate que vuelve")
+        self.g.bpf_exit_pins("off")
+        self.assertEqual(calls, ["unpin", "prune"])
+        self.g.keeper.sec = None
+        self.g.bpf_exit("off")
+        self.assertEqual(calls, ["unpin", "prune", "close"], "una vez")
+
+
+class TheSetIsLeftOnce(_Held):
+    def test_the_second_call_finds_nothing_to_leave(self):
+        self.start()
+        sec = FakeSet()
+        sec.who = {OLD_GATE}
+        self.k.sec = sec
+        with mock.patch.object(self.k, "_leave_to_guard", lambda s: None):
+            self.k.leave_secrets(None)
+            self.k.leave_secrets(None)
+        self.assertIsNone(self.k.sec)
+        self.assertTrue(sec.closed)
+
+
 class ProtectOnWaitsForTheGuardToBeRegistered(unittest.TestCase):
     def test_it_waits_between_the_two_restarts(self):
         order = []
@@ -192,10 +304,41 @@ class ProtectOnWaitsForTheGuardToBeRegistered(unittest.TestCase):
                 mock.patch.object(selfprotect.runcmd, "run",
                                   lambda argv, **kw: order.append(" ".join(argv[1:]))), \
                 mock.patch.object(selfprotect, "_wait_guard_registered", lambda *a, **k: order.append("wait")), \
+                mock.patch.object(selfprotect, "_wait_gate_set", lambda *a, **k: order.append("set")), \
                 mock.patch.object(selfprotect, "write_dropin", lambda: True), \
                 mock.patch("sys.stdout"):
             selfprotect.run(mock.Mock(protect_cmd="on"))
-        self.assertEqual(order, ["try-restart arx.service", "wait", "try-restart arx-gate.service"])
+        self.assertEqual(order, ["set", "try-restart arx.service", "wait", "try-restart arx-gate.service"])
+
+    def _set(self, replies, gate=4100, timeout=5.0, lsm=True):
+        from arx.modules import bpflsm
+        asked = []
+
+        def ask(req, timeout=None):
+            asked.append(req["op"])
+            return replies(len(asked))
+        with mock.patch.object(selfprotect, "_systemd_main", lambda unit: gate if unit == "arx-gate.service" else 5000), \
+                mock.patch.object(selfprotect, "ask_gate", ask), \
+                mock.patch.object(bpflsm, "available", lambda: (lsm, "")):
+            got = selfprotect._wait_gate_set(timeout=timeout, sleep=lambda s: None)
+        return got, len(asked)
+
+    def test_from_off_it_first_waits_for_the_gate_to_pin_its_set(self):
+        """Lab de rpm: sin esperar al conjunto, el gate se reiniciaba con el suyo recién hecho y el guardián nuevo sin
+        registrar en él."""
+        starting = {"loaded": True, "secrets": "off", "secrets_pinned": False}
+        got = self._set(lambda n: {"loaded": True, "secrets": "kernel", "secrets_pinned": True} if n >= 4 else starting)
+        self.assertEqual(got, (True, 4))
+
+    def test_nothing_to_wait_for_without_gate_without_lsm_or_without_a_pin(self):
+        self.assertEqual(self._set(lambda n: {}, gate=None), (True, 0))
+        self.assertEqual(self._set(lambda n: {}, lsm=False), (True, 0))
+        self.assertEqual(self._set(lambda n: {"loaded": True, "secrets": "unpinned (OSError: x)"}), (True, 1))
+
+    def test_it_gives_up_waiting_for_the_set_at_its_limit(self):
+        got, n = self._set(lambda n: {"loaded": False, "secrets": "off"}, timeout=0.0)
+        self.assertFalse(got)
+        self.assertEqual(n, 1)
 
     def _wait(self, registered, gate=4100, guard=5000, timeout=5.0):
         polls = []

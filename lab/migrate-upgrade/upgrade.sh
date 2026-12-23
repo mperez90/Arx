@@ -26,10 +26,14 @@ remove_arx() {
     pkill -9 -f "[a]rx.pyz" 2>/dev/null
     rm -rf /etc/arx /var/lib/arx /etc/systemd/system/arx*.service /etc/systemd/system/arx*.timer \
         /etc/systemd/system/arx-maintenance.slice /etc/systemd/system/arx.service.d /run/arx
+    # con la autoprotección puesta y sin códigos que abran la ventana (un estado que no se puede creer), los scripts del
+    # paquete no paran a Arx: el lab lo quita sin ellos (lo demás de este arranque se va al reiniciar la VM)
     if [ "$KIND" = deb ]; then
-        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1
+        DEBIAN_FRONTEND=noninteractive apt-get -o DPkg::Lock::Timeout=300 purge -y -qq arx >/dev/null 2>&1 || {
+            rm -f /var/lib/dpkg/info/arx.prerm /var/lib/dpkg/info/arx.postrm
+            dpkg --purge --force-all arx >/dev/null 2>&1; }
     else
-        dnf -y -q remove arx >/dev/null 2>&1
+        dnf -y -q remove arx >/dev/null 2>&1 || rpm -e --noscripts --nodeps arx >/dev/null 2>&1
     fi
     rm -rf /usr/lib/arx; nft delete table inet arx 2>/dev/null; systemctl daemon-reload
 }
@@ -135,6 +139,43 @@ gone_said() { grep -q "the gate's state disappeared while the gate was not runni
 pinned() { gate_q "r.get('loaded') and r.get('secrets_pinned')"; }
 
 PHASE=${5:-main}   # main: hasta la purga · rest: lo demás, en un arranque nuevo · after-boot: el último arranque
+if [ "$PHASE" = protect-loop ]; then
+    # arx protect off con la cuenta y arx protect on, ARX_MIG_LOOPS veces (10), con la CPU ocupada: cada vez el guardián y
+    # el gate se reinician con el conjunto recién puesto; el gate nuevo lo recibe, los códigos valen, systemd no se
+    # queda esperando a un gate que ya se va y el guardián no dice que no pudo pasarle los secretos
+    N=${ARX_MIG_LOOPS:-10}
+    echo "▸ la autoprotección apagada y puesta otra vez, $N veces, con la CPU ocupada"
+    rm -rf /etc/arx /var/lib/arx
+    fresh_install
+    check "arx-gate activo" waitfor 60 systemctl is-active --quiet arx-gate
+    check "el gate tiene las cuentas" waitfor 30 gate_q "r.get('accounts')"
+    BUSY=""
+    for _ in $(seq "$(nproc)"); do ( while :; do :; done ) & BUSY="$BUSY $!"; done
+    # shellcheck disable=SC2064
+    trap "kill $BUSY 2>/dev/null" EXIT
+    for i in $(seq "$N"); do
+        T0=$(date '+%Y-%m-%d %H:%M:%S')
+        R=$(acct "$CURKEY" protect off)
+        if ! grep -q "Self-protection off" <<<"$R"; then said_tail "$R"; bad "vuelta $i: apagarla con la cuenta"; continue; fi
+        arx protect on >/tmp/arxlab-mig-pon.log 2>&1
+        check "vuelta $i: el gate nuevo con su conjunto" waitfor 90 pinned
+        check "vuelta $i: los códigos valen (la ventana, con la cuenta)" unlock_with "$CURKEY"
+        sleep 2
+        J=$(journalctl -u arx-gate -u arx --since "$T0" --no-pager 2>/dev/null)
+        check "vuelta $i: systemd no se queda esperando a un gate que se va" \
+            bash -c '! grep -qE "stop-sigterm. timed out|Failed to kill main process" <<<"$1"' _ "$J"
+        check "vuelta $i: el guardián pasa los secretos al gate nuevo" \
+            bash -c '! grep -q "could not hand them over" <<<"$1"' _ "$J"
+        grep -hE "gate: stopped in|its last writes took too long|stopping took too long" <<<"$J" \
+            | sed 's/^.*python3[^:]*: /      /' | head -3
+    done
+    # shellcheck disable=SC2086
+    kill $BUSY 2>/dev/null
+    remove_arx
+    echo "migrate-upgrade ($KIND, protect on ×$N): $PASS bien, $FAIL mal"
+    [ "$FAIL" = 0 ]
+    exit
+fi
 if [ "$PHASE" = after-boot ]; then
     # otro arranque de la máquina: bpffs vacío; el TPM simulado, el mismo (con su contador)
     echo "▸ otro arranque de la máquina: una instalación de cero"
