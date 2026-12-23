@@ -357,6 +357,13 @@ def _missing_verdict() -> str:
 _handoff: dict = {"used": None}    # el traspaso de este arranque que tomó este gate (se da por usado en su conjunto)
 
 
+def _safe_package_transaction() -> bool:
+    try:
+        return package_transaction()
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _soft_count() -> int:
     from arx import sdbus
     soft = sdbus.manager_property("SoftRebootsCount")
@@ -2589,6 +2596,11 @@ class Keeper:
                 except OSError:
                     sec.unpin()             # sin traspaso, como siempre: el conjunto se quita
             elif reason in ("off", "remove"):
+                if reason == "remove":
+                    p = (getattr(self, "permits", None) or {}).get("remove")
+                    print(tr("▸ gate: leaving without a handoff for the next gate (permit to remove used: {used}; "
+                             "package of Arx running: {pkg})", used=bool(isinstance(p, dict) and p.get("used_at")),
+                             pkg=_safe_package_transaction()), flush=True)
                 sec.unpin()
             if reason == "remove" and self._totp_handed_back():
                 # bajando a un Arx que los lee de secrets.json (ya están allí): ninguna copia más, sin guarda, en el disco.

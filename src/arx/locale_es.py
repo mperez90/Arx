@@ -7526,6 +7526,10 @@ ES = {
         "autoprotección compara con lo que selló, como siempre",
     "Arx's gate is restarting: waiting for it to take this change…":
         "el gate de Arx se está reiniciando: esperando a que tome este cambio…",
+    "▸ gate: leaving without a handoff for the next gate (permit to remove used: {used}; package of Arx running: "
+    "{pkg})":
+        "▸ gate: se va sin traspaso para el gate siguiente (permiso de quitar usado: {used}; paquete de Arx en marcha: "
+        "{pkg})",
     "▸ gate: Arx removed with a permit: the pinned set stays, vacant, for the next gate of this boot":
         "▸ gate: Arx quitado con permiso: el conjunto fijado se queda, vacante, para el gate siguiente de este arranque",
     "there was an earlier installation of Arx on this server and it cannot be checked whether it was removed with a "
