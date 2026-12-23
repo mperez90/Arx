@@ -1,0 +1,340 @@
+"""Arx · webworkers — quién sirve la web en este servidor, por lo que corre, y quién escribe en ella (0.1.2).
+
+En un alojamiento cada sitio tiene su cuenta: PHP-FPM con un pool por sitio, cPanel, Plesk, un servicio con su `User=`.
+Esa cuenta es la del proceso web y, a la vez, la de la persona que sube su web por SFTP: ni el nombre de la cuenta ni el
+dueño de un fichero dicen quién lo escribió. Lo dice el proceso, y de él el núcleo: su cgroup y su sesión de entrada.
+
+  · Los grupos web: las unidades (y contenedores) en las que corre ahora un servidor web o de aplicaciones, por su
+    programa (nginx, Apache, PHP-FPM, LiteSpeed, uWSGI, Gunicorn, Node, Tomcat…) o porque atiende un puerto web. Todo lo
+    que sale de un trabajador web (el PHP de un sitio, el `sh` que lanza, el `cp` de ese `sh`) sigue en su cgroup: un
+    proceso sin privilegios no se cambia de unidad.
+  · Las cuentas de los sitios: las de esos procesos y las que declaran los pools de PHP-FPM y Apache (con `ondemand` no
+    hay trabajador hasta que llega una visita).
+  · `writer(pid)`: «web» (está en un grupo web), «session» (una sesión de entrada o un servidor de ficheros: SFTP, FTP,
+    Samba) u «other» (cron, una tarea, un panel).
+  · La configuración de verdad de nginx y Apache: desde el fichero con el que corren, siguiendo sus `include` (los paneles
+    los reparten por medio disco).
+
+Lo refresca el barrido, cada REFRESH_S como mucho; el hilo de fanotify solo lee lo último que se supo.
+"""
+from __future__ import annotations
+
+import collections
+import glob
+import os
+import re
+import stat
+import threading
+import time
+
+from arx.modules import vitals
+from arx.textio import textlines
+
+REFRESH_S = 60.0
+NOTES_MAX = 20000         # inodos escritos en las raíces web de los que se recuerda quién los escribió
+CONF_FILES_MAX = 4000
+CONF_DEPTH = 6
+CONF_READ_MAX = 1 << 20
+WEB_PORTS = frozenset({80, 443, 8080, 8443, 8000, 8008, 8888, 3000, 5000, 9000})
+# servidores web y de PHP: su unidad es un grupo web solo por correr en ella
+SERVERS = re.compile(r"^(?:nginx|openresty|angie|freenginx|apache2|httpd(?:[-.](?:worker|event|prefork))?|caddy|lighttpd|"
+                     r"litespeed|lshttpd(?:\.\S+)?|openlitespeed|lsphp[\d.]*|php-fpm[\d.]*|php[\d.]*-fpm|php-cgi[\d.]*|"
+                     r"frankenphp|unitd|h2o|uwsgi(?:-core)?|fcgiwrap|tomcat\d*)$")
+# lenguajes: solo si su línea de órdenes dice que es un servidor de aplicaciones, o si atiende un puerto web
+_RUNTIMES = re.compile(r"^(?:python[\d.]*|pypy[\d.]*|ruby[\d.]*|node(?:js)?|deno|bun|java|perl[\d.]*|dotnet)$")
+_APP_SERVERS = re.compile(rb"gunicorn|uwsgi|uvicorn|hypercorn|daphne|waitress|granian|puma|unicorn|passenger|starman|"
+                          rb"plackup|catalina|jetty|jboss|wildfly|undertow", re.I)
+FILE_SERVERS = re.compile(r"^(?:sshd(?:-session)?|sftp-server|vsftpd|proftpd|in\.proftpd|pure-ftpd|smbd)$")
+_UNIT = re.compile(r"^((?:.+/)?([^/]+\.service))(?:/|$)")
+_NOT_WEB_UNITS = re.compile(r"^(?:user@\d+|ssh|sshd|sshd@.*|cron|crond|atd|docker|containerd|podman|crio|"
+                            r"arx[\w-]*)\.service$")
+_SESSION = re.compile(r"(?:^|/)user\.slice/user-\d+\.slice/session-[^/]+\.scope(?:/|$)")
+_PORT_PIDS = re.compile(r"pid=(\d+)")
+_EMPTY = {"groups": frozenset(), "servers": frozenset(), "boxes": frozenset(), "uids": frozenset(), "confs": ()}
+
+_lock = threading.Lock()
+_state: dict = {"at": None, "live": _EMPTY, "declared": frozenset(), "declared_at": None}
+_notes: "collections.OrderedDict[tuple, str]" = collections.OrderedDict()   # (dispositivo, inodo) → quién lo escribió
+
+
+def reset() -> None:
+    with _lock:
+        _state.update(at=None, live=_EMPTY, declared=frozenset(), declared_at=None)
+        _notes.clear()
+
+
+# ── lo que corre ─────────────────────────────────────────────────────────────
+def _v2(text: str | None) -> str:
+    return next((ln[3:].strip().strip("/") for ln in textlines(text or "") if ln.startswith("0::")), "")
+
+
+def group_of(cgroup: str) -> str | None:
+    """La unidad de servicio (del sistema o de un gestor de usuario) a la que pertenece un cgroup; None si es una sesión
+    o algo que no sirve webs."""
+    m = _UNIT.match(cgroup or "")
+    return m.group(1) if m and not _NOT_WEB_UNITS.match(m.group(2)) else None
+
+
+def _cmdline(pid: int) -> bytes:
+    try:
+        with open(f"/proc/{pid}/cmdline", "rb") as f:
+            return f.read(4096)
+    except OSError:
+        return b""
+
+
+def _uid(pid: int) -> int | None:
+    try:
+        with open(f"/proc/{pid}/status", encoding="utf-8", errors="replace", newline="\n") as f:
+            return next((int(line.split()[1]) for line in f if line.startswith("Uid:")), None)
+    except (OSError, ValueError, IndexError):
+        return None
+
+
+def _listeners() -> set[int]:
+    """Los procesos que atienden un puerto web, sea cual sea su programa."""
+    from arx.modules import recon
+    out: set[int] = set()
+    for p in recon.collect_ports():
+        port = str(p.get("local") or "").rsplit(":", 1)[-1]
+        if str(p.get("proto") or "").startswith("tcp") and port.isdigit() and int(port) in WEB_PORTS:
+            out |= {int(x) for x in _PORT_PIDS.findall(str(p.get("process") or ""))}
+    return out
+
+
+def scan() -> dict:
+    """{groups, servers, boxes, uids, confs}: las unidades y contenedores con un servidor web, cuáles lo son por su
+    programa, las cuentas de sus procesos y los ficheros de configuración con los que corren nginx y Apache."""
+    from arx.modules import containers, proctable
+    try:
+        listening = _listeners()
+    except Exception as _err:  # noqa: BLE001 - sin los puertos quedan los programas conocidos
+        vitals.swallowed("webworkers.scan", _err)
+        listening = set()
+    groups, servers, boxes, uids, confs = set(), set(), set(), set(), []
+    for pid in proctable.pids():
+        exe = (proctable.exe_link(pid) or "").removesuffix(" (deleted)")
+        base = os.path.basename(exe)
+        server = bool(base) and SERVERS.match(base) is not None
+        if not server and pid not in listening and not (
+                _RUNTIMES.match(base) and _APP_SERVERS.search(_cmdline(pid).replace(b"\0", b" "))):
+            continue
+        text = proctable.cgroup_text(pid) or ""
+        box = containers.identify(text)
+        if box:
+            boxes.add(box["id"])
+        elif (g := group_of(_v2(text))):
+            groups.add(g)
+            if server:
+                servers.add(g)
+        elif _v2(text):
+            continue   # en una sesión (`php -S`, `npm run dev`): es de quien trabaja en ella
+        uid = _uid(pid)
+        if uid and not box:
+            uids.add(uid)
+        if uid == 0 and server and not box:
+            confs += [c for c in _conf_of(exe, _cmdline(pid)) if c not in confs]
+    return {"groups": frozenset(groups), "servers": frozenset(servers), "boxes": frozenset(boxes),
+            "uids": frozenset(uids), "confs": tuple(confs[:16])}
+
+
+def refresh(now: float | None = None, force: bool = False) -> dict:
+    """Lo que hay ahora, desde el barrido (cada REFRESH_S). Lo que no se pudo leer deja lo anterior."""
+    now = time.monotonic() if now is None else now
+    if not force and _state["at"] is not None and 0 <= now - _state["at"] < REFRESH_S:
+        return _state["live"]
+    try:
+        got = scan()
+        declared = declared_accounts()
+    except Exception as _err:  # noqa: BLE001 - quién sirve la web no puede parar un barrido
+        vitals.swallowed("webworkers.refresh", _err)
+        return _state["live"]
+    with _lock:
+        _state.update(at=now, live=got, declared=declared)
+    return got
+
+
+def site_uids() -> frozenset:
+    """Las cuentas con las que corre la web en este servidor (nunca root), las de verdad y las declaradas."""
+    return frozenset(_state["live"]["uids"] | _state["declared"])
+
+
+def serves(cgroup: str | None) -> bool:
+    """¿Es de la unidad de un servidor web o de PHP (por su programa, no por el puerto)?"""
+    g = group_of(str(cgroup or "").strip("/"))
+    # quien pregunta puede traer la ruta desde la raíz de este sistema (Arx en un contenedor que ve el árbol del host)
+    return bool(g) and any(s == g or s.endswith("/" + g) for s in _state["live"]["servers"])
+
+
+# ── quién escribe ────────────────────────────────────────────────────────────
+def writer(pid: int) -> str | None:
+    """«web», «session», «other», o None si ya no se puede leer."""
+    from arx.modules import containers
+    try:
+        with open(f"/proc/{pid}/cgroup", encoding="utf-8", errors="replace", newline="\n") as f:
+            text = f.read()
+    except OSError:
+        return None
+    live, cg = _state["live"], _v2(text)
+    box = containers.identify(text)
+    if box:
+        return "web" if box["id"] in live["boxes"] else "other"
+    if (g := group_of(cg)) and g in live["groups"]:
+        return "web"
+    if _SESSION.search(cg):
+        return "session"
+    chain = _ancestors(pid)
+    if any(FILE_SERVERS.match(b) for b in chain):
+        return "session"
+    if not cg and any(SERVERS.match(b) for b in chain):   # sin cgroup v2 no hay unidad: por sus padres
+        return "web"
+    return "other" if chain else None
+
+
+def _ancestors(pid: int, depth: int = 8) -> list[str]:
+    from arx.modules import procsig
+    out = []
+    for _ in range(depth):
+        if not isinstance(pid, int) or pid <= 1:
+            break
+        exe = procsig.exe_of(pid)
+        if exe is None:
+            break
+        out.append(os.path.basename(exe))
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as f:
+                pid = int(f.read().rpartition(b")")[2].split()[1])
+        except (OSError, IndexError, ValueError):
+            break
+    return out
+
+
+def note(st: os.stat_result, who: str | None) -> None:
+    """Quién acaba de escribir ese inodo: un cambio de nombre posterior (rsync, un editor) lo conserva."""
+    if who is None:
+        return
+    k = (st.st_dev, st.st_ino)
+    with _lock:
+        _notes.pop(k, None)
+        _notes[k] = who
+        while len(_notes) > NOTES_MAX:
+            _notes.popitem(last=False)
+
+
+def writer_of(st: os.stat_result) -> str | None:
+    with _lock:
+        return _notes.get((st.st_dev, st.st_ino))
+
+
+# ── la configuración con la que corren ───────────────────────────────────────
+_NGINX_INCLUDE = re.compile(r"^\s*include\s+[\"']?([^;\"']+)[\"']?\s*;", re.M)
+_APACHE_INCLUDE = re.compile(r"^\s*Include(?:Optional)?\s+[\"']?([^\"'\n]+?)[\"']?\s*$", re.M | re.I)
+_SERVER_ROOT = re.compile(r"^\s*ServerRoot\s+[\"']?([^\"'\n]+?)[\"']?\s*$", re.M | re.I)
+MAINS = {"nginx": ("/etc/nginx/nginx.conf", "/usr/local/openresty/nginx/conf/nginx.conf"),
+         "apache": ("/etc/apache2/apache2.conf", "/etc/httpd/conf/httpd.conf", "/etc/apache2/conf/httpd.conf")}
+POOLS = ("/etc/php/*/fpm/pool.d/*.conf", "/etc/php-fpm.d/*.conf", "/etc/php-fpm.conf", "/etc/php*/fpm/pool.d/*.conf",
+         "/etc/opt/remi/php*/php-fpm.d/*.conf", "/opt/cpanel/ea-php*/root/etc/php-fpm.d/*.conf",
+         "/opt/plesk/php/*/etc/php-fpm.d/*.conf", "/usr/local/etc/php-fpm.d/*.conf")
+_POOL = re.compile(r"^\s*\[([^\]\n]+)\]", re.M)
+_POOL_USER = re.compile(r"^\s*user\s*=\s*[\"']?([^\"'\s;]+)", re.M)
+_APACHE_USER = re.compile(r"^\s*(?:SuexecUserGroup|AssignUserID|RUidGid)\s+[\"']?#?([^\"'\s]+)", re.M | re.I)
+
+
+def read_conf(path: str) -> str:
+    """Un fichero de configuración, solo si es un fichero normal (un include puede ser de quien lleva un sitio: un FIFO
+    ahí no deja a Arx esperando)."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY | os.O_CLOEXEC)
+    except OSError:
+        return ""
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return ""
+        return os.read(fd, CONF_READ_MAX).decode("utf-8", "replace")
+    except OSError:
+        return ""
+    finally:
+        os.close(fd)
+
+
+def _conf_of(exe: str, cmdline: bytes) -> list[tuple[str, str]]:
+    """El fichero principal con el que se arrancó un nginx o un Apache que no usa el de siempre."""
+    argv = [a.decode("utf-8", "replace") for a in cmdline.split(b"\0") if a]
+    words = " ".join(argv).split()   # nginx reescribe su título: «nginx: master process /…/nginx -c /…/nginx.conf»
+    base = os.path.basename(exe)
+    nginx = re.match(r"^(?:nginx|openresty|angie|freenginx)$", base) is not None
+    if not nginx and not base.startswith(("apache2", "httpd")):
+        return []
+    kind, flag = ("nginx", "-c") if nginx else ("apache", "-f")
+    path = next((words[i + 1] for i, w in enumerate(words[:-1]) if w == flag), "")
+    home = os.path.dirname(os.path.dirname(exe))
+    if not path:
+        path = os.path.join(home, "conf", "nginx.conf" if nginx else "httpd.conf")
+    elif not path.startswith("/"):
+        path = os.path.join(home, path)
+    return [(kind, os.path.normpath(path))] if os.path.isfile(path) else []
+
+
+def conf_files(conf_root: str = "") -> dict[str, list[str]]:
+    """{nginx: […], apache: […]}: el fichero principal de cada servidor y todo lo que incluye."""
+    mains = [(k, conf_root + p) for k, ps in MAINS.items() for p in ps]
+    if not conf_root:
+        mains += [c for c in _state["live"]["confs"] if c not in mains]
+    out: dict[str, list[str]] = {"nginx": [], "apache": []}
+    seen: set[str] = set()
+    for kind, main in mains:
+        if not os.path.isfile(main):
+            continue
+        rx = _NGINX_INCLUDE if kind == "nginx" else _APACHE_INCLUDE
+        base = os.path.dirname(main)
+        todo = [(main, 0)]
+        while todo and len(seen) < CONF_FILES_MAX:
+            path, depth = todo.pop()
+            real = os.path.realpath(path)
+            if real in seen:
+                continue
+            seen.add(real)
+            out[kind].append(path)
+            text = read_conf(path)
+            if kind == "apache" and depth == 0 and (m := _SERVER_ROOT.search(text)) and "$" not in m.group(1):
+                base = conf_root + m.group(1)
+            if depth >= CONF_DEPTH:
+                continue
+            for m in rx.finditer(text):
+                pat = m.group(1).strip()
+                if "$" in pat:
+                    continue
+                pat = conf_root + pat if pat.startswith("/") else os.path.join(base, pat)
+                if os.path.isdir(pat):
+                    pat = os.path.join(pat, "*")
+                todo += [(p, depth + 1) for p in sorted(glob.glob(pat))[:CONF_FILES_MAX] if os.path.isfile(p)]
+    return out
+
+
+def declared_accounts(conf_root: str = "") -> frozenset:
+    """Las cuentas de los pools de PHP-FPM y de los sitios de Apache con cuenta propia (nunca root)."""
+    import pwd
+    names: set[str] = set()
+    for pat in POOLS:
+        for path in sorted(glob.glob(conf_root + pat))[:CONF_FILES_MAX]:
+            text = read_conf(path)
+            pool = ""
+            for line in textlines(text):
+                if (m := _POOL.match(line)):
+                    pool = m.group(1)
+                elif (m := _POOL_USER.match(line)):
+                    names.add(m.group(1).replace("$pool", pool))
+    for path in conf_files(conf_root)["apache"]:
+        names |= {m.group(1) for m in _APACHE_USER.finditer(read_conf(path))}
+    uids = set()
+    for name in names:
+        try:
+            uids.add(int(name) if name.isdigit() else pwd.getpwnam(name).pw_uid)
+        except KeyError:
+            continue
+    return frozenset(uids - {0})
+
+
+def status() -> dict:
+    live = _state["live"]
+    return {"groups": len(live["groups"]), "containers": len(live["boxes"]), "accounts": len(site_uids())}

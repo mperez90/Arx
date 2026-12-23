@@ -1,19 +1,26 @@
 """Arx · webroots: un script nuevo en la raíz de una web, escrito por el propio servidor web (W3, 0.1.0)
 
-Un webshell casi siempre llega igual: una subida o una vulnerabilidad hace que el servidor web (www-data, nginx,
-apache) escriba un `.php`/`.jsp` en su propia raíz, y después se le llama por HTTP. Lo que una persona despliega
-(rsync, git, un CI) lo escribe otro usuario: eso no se mira.
+Un webshell casi siempre llega igual: una subida o una vulnerabilidad hace que el servidor web escriba un
+`.php`/`.jsp` en su propia raíz, y después se le llama por HTTP. Lo que una persona despliega (rsync, git, un CI, SFTP)
+no lo escribe el servidor web: eso no se mira.
 
-Lo que se mira, en las raíces que declaran nginx, Apache y Caddy (y /var/www):
+Quién es el servidor web:
+  · las cuentas que solo son suyas (www-data, nginx, apache…): lo que es de ellas lo escribió él;
+  · la cuenta de cada sitio (un pool de PHP-FPM por sitio, cPanel, Plesk, un servicio con su `User=`), que es también la
+    de quien sube su web. Ahí el dueño del fichero no dice nada: cuenta quién lo escribió, según el núcleo (webworkers,
+    por el aviso de fanotify de webrce). Si no se vio quién y lleva la firma de un webshell, se avisa sin moverlo.
+
+Lo que se mira, en las raíces que declara la configuración con la que corren nginx, Apache, Caddy y LiteSpeed (y
+/var/www):
   · un script nuevo con firmas de webshell (eval de base64, system($_GET…), Runtime.exec(request…)) → crit;
   · un script nuevo en un directorio de subidas (uploads, images, media, files) → high: ahí no va código;
   · en las cachés de los frameworks (que el servidor web regenera con PHP) solo cuenta la firma;
   · cualquier otro script nuevo del servidor web (un plugin instalado desde el panel) → low.
 
 Coste: los directorios se recorren con su mtime (un fichero nuevo cambia el de su directorio) y solo se listan los
-que cambiaron; con tope de directorios y de lectura por fichero. El primer recorrido solo siembra el estado.
-Límite conocido: un script EXISTENTE que se modifica (código inyectado en index.php) no cambia su directorio y no se
-ve aquí; lo verá la integridad si esa raíz se vigila.
+que cambiaron; con tope de directorios y de lectura por fichero. Con muchos sitios, por turnos: cada barrido recorre
+SWEEP_DIRS directorios y el siguiente sigue por donde iba. El primer recorrido solo siembra el estado. Un script que ya
+existía y cambia (código inyectado en index.php) lo ve `webrce` cuando se escribe.
 """
 from __future__ import annotations
 
@@ -24,13 +31,16 @@ import stat
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import statsig
+from arx.modules import statsig, webworkers
 from arx.textio import textlines
 
-ROOTS_MAX = 16
+ROOTS_MAX = 512
 DIRS_MAX = 20000          # directorios por raíz que se siguen; más (un sitio enorme) se dice y se recorta
+DIRS_ALL = 320000         # y entre todas las raíces
+SWEEP_DIRS = 40000        # directorios que se miran por barrido (un lstat cada uno); el siguiente sigue por donde iba
+ROOTS_TTL_S = 120.0       # cada cuánto se vuelve a leer la configuración de los servidores
 READ_MAX = 256 * 1024     # lo que se lee de un script para buscar firmas
-NEW_PER_SWEEP_MAX = 50    # hallazgos por barrido como mucho (una restauración masiva no inunda)
+NEW_PER_SWEEP_MAX = 50    # hallazgos sin firma por barrido como mucho (una restauración masiva no inunda); con firma, todos
 # 0.1.2 · cobertura-red (revisión 0.1.2, S7): también los PHP de Drupal (.module, .theme, .install) y lo que hace que
 # PHP cargue otro fichero en cada petición (.user.ini y .htaccess con auto_prepend_file, o un manejador PHP para .jpg)
 SCRIPT_EXT = re.compile(r"(?:\.(?:php\d?|phtml|pht|phar|inc|jspx?|aspx?|ashx|cgi|pl|module|theme|install)|"
@@ -130,33 +140,35 @@ _CONF_GLOBS = {
     "apache": ("/etc/apache2/sites-enabled/*", "/etc/apache2/apache2.conf", "/etc/httpd/conf/httpd.conf",
                "/etc/httpd/conf.d/*.conf"),
     "caddy": ("/etc/caddy/Caddyfile",),
+    "litespeed": ("/usr/local/lsws/conf/vhosts/*/vhconf.conf", "/usr/local/lsws/conf/vhosts/*/vhost.conf"),
 }
 _ROOT_RES = {
     "nginx": re.compile(r"^\s*root\s+([^;\s]+)\s*;", re.M),
     "apache": re.compile(r"^\s*DocumentRoot\s+\"?([^\"\s]+)\"?", re.M | re.I),
     "caddy": re.compile(r"^\s*root\s+(?:\*\s+)?(/\S+)", re.M),
+    "litespeed": re.compile(r"^\s*docRoot\s+(/\S+)", re.M),
 }
 _SYSTEM_PREFIXES = ("/proc", "/sys", "/dev", "/etc", "/boot", "/bin", "/sbin", "/lib", "/usr/bin", "/usr/sbin",
                     "/usr/lib", "/run", "/root")
 
 
-def _read(path: str, limit: int = 1 << 20) -> str:
-    try:
-        with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
-            return f.read(limit)
-    except OSError:
-        return ""
-
-
 def roots(conf_root: str = "") -> list[str]:
     """Las raíces web declaradas (y /var/www/*), existentes, sin anidadas ni rutas del sistema."""
-    found: list[str] = []
+    files = {k: list(v) for k, v in webworkers.conf_files(conf_root).items()}
     for server, patterns in _CONF_GLOBS.items():
-        for pattern in patterns:
-            for path in sorted(glob.glob(conf_root + pattern))[:200]:
-                for m in _ROOT_RES[server].finditer(_read(path)):
-                    found.append(m.group(1).rstrip("/") or "/")
-    found += sorted(glob.glob(conf_root + "/var/www/*"))
+        known = set(files.setdefault(server, []))
+        files[server] += [p for pattern in patterns for p in sorted(glob.glob(conf_root + pattern))[:200] if p not in known]
+    found: list[str] = []
+    for server, paths in files.items():
+        for path in paths:
+            for m in _ROOT_RES[server].finditer(webworkers.read_conf(path)):
+                found.append(m.group(1).rstrip("/") or "/")
+    found = list(dict.fromkeys(found))
+    for top in sorted(glob.glob(conf_root + "/var/www/*")):
+        inside = [r for r in found if r.startswith(top + "/")]
+        # un directorio que reúne varios sitios (/var/www/vhosts): cada sitio, su raíz y su cupo de directorios
+        sites = {top + "/" + r[len(top) + 1:].split("/", 1)[0] for r in inside}
+        found += sorted(sites) if len(sites) > 1 else [top]
     out: list[str] = []
     for raw in found:
         if not raw.startswith("/") or "$" in raw:
@@ -180,7 +192,12 @@ _uids_cache: dict = {"sig": None, "uids": frozenset(), "at": 0.0}
 
 
 def _web_uids(now: float | None = None) -> set[int]:
-    """Las cuentas del servidor web. rc12: getpwnam de cada una en cada barrido costaba ~10 ms en Debian 13 (las que
+    """Todas las cuentas con las que corre la web: las que son solo suyas y las de cada sitio (webworkers)."""
+    return named_uids(now) | webworkers.site_uids()
+
+
+def named_uids(now: float | None = None) -> set[int]:
+    """Las cuentas que son solo del servidor web (WEB_USERS): lo suyo lo escribió él. rc12: getpwnam de cada una en cada barrido costaba ~10 ms en Debian 13 (las que
     no existen llegan hasta systemd-userdb): se guardan mientras /etc/passwd no cambie (firma con ctime, statsig) y
     como mucho UIDS_TTL_S (una cuenta de otra fuente, LDAP o userdb, se ve igual a los 10 min)."""
     import pwd
@@ -256,21 +273,65 @@ def _walk(root: str, dirs: dict, budget: list) -> list[str]:
     return changed
 
 
-def scan(web_roots: list[str] | None = None, uids: set[int] | None = None) -> list[dict]:
+_roots_seen: dict = {"at": None, "roots": []}
+_turn = [""]              # la raíz por la que empieza el barrido siguiente
+_waiting: dict[str, int] = {}   # scripts con firma de los que aún no se sabe quién los escribió → inodo
+
+
+def _roots_now() -> list[str]:
+    import time
+    now = time.monotonic()
+    if _roots_seen["at"] is None or not 0 <= now - _roots_seen["at"] < ROOTS_TTL_S:
+        _roots_seen.update(at=now, roots=roots())
+    return list(_roots_seen["roots"])
+
+
+def _by_turns(web_roots: list[str]) -> list[str]:
+    i = web_roots.index(_turn[0]) if _turn[0] in web_roots else 0
+    return web_roots[i:] + web_roots[:i]
+
+
+def _author(st: os.stat_result, uids: set[int], sites) -> str | None:
+    """«web» si lo escribió el servidor web, «unknown» si es de la cuenta de un sitio y no se vio quién, None si no toca
+    mirarlo (lo subió una persona, o es de otra cuenta)."""
+    if st.st_uid in uids:
+        return "web"
+    who = webworkers.writer_of(st)
+    if who == "web":
+        return "web"
+    return "unknown" if st.st_uid in sites and who != "session" else None
+
+
+def scan(web_roots: list[str] | None = None, uids: set[int] | None = None, sites=None) -> list[dict]:
     """Hallazgos de scripts nuevos escritos por el servidor web. El primer recorrido de cada raíz solo siembra."""
-    web_roots = roots() if web_roots is None else web_roots
-    uids = _web_uids() if uids is None else uids
+    if web_roots is None:
+        webworkers.refresh()
+        web_roots = _roots_now()
+    if uids is None:
+        uids = named_uids()
+        sites = webworkers.site_uids() if sites is None else sites
+    sites = frozenset(sites or ()) - set(uids)
     state = config.read_json(_state_path(), {}) or {}
     out: list[dict] = []
     new_state: dict = {}
     dirty = set(state) != set(web_roots)
-    for root in web_roots:
+    total = sum(len(s.get("dirs") or {}) for s in state.values() if isinstance(s, dict))
+    looked, low, turn = 0, 0, ""
+    for root in _by_turns(web_roots):
+        if looked >= SWEEP_DIRS:   # el resto, en el barrido siguiente
+            turn = turn or root
+            if root in state:
+                new_state[root] = state[root]
+            continue
         prev = state.get(root) or {}
         seeded = bool(prev.get("dirs"))
         dirs: dict = dict(prev.get("dirs") or {})
         files: dict = dict(prev.get("files") or {})
-        budget = [DIRS_MAX]
+        room = max(0, min(DIRS_MAX, len(dirs) + DIRS_ALL - total))
+        budget = [room]
         changed = _walk(root, dirs, budget)
+        looked += room - budget[0]
+        total += len(dirs) - len(prev.get("dirs") or {})
         for d in changed:
             try:
                 with os.scandir(d) as it:
@@ -287,25 +348,42 @@ def scan(web_roots: list[str] | None = None, uids: set[int] | None = None) -> li
                     continue
                 present.add(e.path)
                 known = files.get(e.path)
+                author = _author(st, uids, sites)
                 if known is not None:
                     # renombrar encima (index.txt → index.php: otro inodo en la misma ruta) es escribir un script nuevo
                     # (S7); antes, una ruta conocida no se miraba más
-                    if not isinstance(known, list) or len(known) < 2 or known[1] == st.st_ino or \
-                            st.st_uid not in uids:
+                    if not isinstance(known, list) or len(known) < 2 or known[1] == st.st_ino or author is None:
                         files[e.path] = [st.st_uid, st.st_ino]
                         continue
+                if seeded and author == "unknown" and signature(e.path, root) and _waiting.get(e.path) != st.st_ino:
+                    # puede estar subiéndose todavía (el aviso llega al cerrarlo): se decide en el barrido siguiente
+                    _waiting[e.path] = st.st_ino
+                    dirs[d] = None
+                    continue
                 files[e.path] = [st.st_uid, st.st_ino]
-                if seeded and st.st_uid in uids:   # 0.1.2 · cobertura-red (06-H10): si se llama por HTTP en 24 h
-                    _fresh(e.path, signature(e.path, root))   # sin firma de webshell no se actúa (S5)
-                if seeded and st.st_uid in uids and len(out) < NEW_PER_SWEEP_MAX:
-                    if (f := _finding(e.path, root)) is not None:
-                        out.append(f)
+                waited = _waiting.pop(e.path, None) is not None
+                if not seeded or author is None:
+                    continue
+                if author == "unknown":
+                    if waited:
+                        out.append(_unseen(e.path, root))
+                    continue
+                sig = signature(e.path, root)
+                _fresh(e.path, sig)   # 0.1.2 · cobertura-red (06-H10): si se llama por HTTP en 24 h; sin firma no se actúa (S5)
+                if not sig and low >= NEW_PER_SWEEP_MAX:
+                    continue
+                if (f := _finding(e.path, root, sig)) is not None:
+                    low += not sig
+                    out.append(f)
             # lo que se borró de este directorio sale del estado (si vuelve, es nuevo otra vez)
             for gone in [f for f in files if os.path.dirname(f) == d and f not in present]:
                 files.pop(gone, None)
         files = {f: u for f, u in files.items() if os.path.dirname(f) in dirs}
         new_state[root] = {"dirs": dirs, "files": files, "truncated": budget[0] <= 0}
         dirty = dirty or bool(changed) or len(dirs) != len(prev.get("dirs") or {})
+    _turn[0] = turn
+    for path in [p for p in _waiting if not os.path.lexists(p)]:
+        _waiting.pop(path, None)
     if dirty:
         config.write_json(_state_path(), new_state, soft=True)
     return out
@@ -319,8 +397,19 @@ def _fresh(path: str, risky: bool) -> None:
         pass
 
 
-def _finding(path: str, root: str) -> dict | None:
-    sig = signature(path, root)
+def _unseen(path: str, root: str) -> dict:
+    """Un script con firma de la cuenta de un sitio, sin haber visto quién lo escribió: se avisa y no se mueve."""
+    return {"sev": "high", "kind": "webshell_file",
+            "detail": tr("a new script with the signature of a webshell appeared in {root}: {path}", root=root, path=path),
+            "why": tr("it belongs to the account that serves that site, and it was not seen who wrote it: an upload by "
+                      "SFTP or FTP looks the same, so nothing is moved. If it is not yours, take it out and change the "
+                      "passwords of the site"),
+            "target": {"path": path, "root": root, "signature": True, "writer": "unknown"},
+            "fp_key": f"webshell_file|{path}"}
+
+
+def _finding(path: str, root: str, sig: bool | None = None) -> dict | None:
+    sig = signature(path, root) if sig is None else sig
     rel = path[len(root):]
     if not sig and CONFIG_NAMES.search(path):
         return None   # ronda 3 (O-N1): un .htaccess de WordPress o el .user.ini de un WAF, sin nada peligroso

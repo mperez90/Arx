@@ -746,6 +746,12 @@ def set_batch_logins(users) -> None:
     _batch_logins = frozenset(u for u in users or () if isinstance(u, str) and u)
 
 
+def _from_web_server(pid: int) -> bool:
+    """¿Corre en la unidad de un servidor web o de PHP, con la cuenta que sea (un pool por sitio)?"""
+    from arx.modules import response, webworkers
+    return webworkers.serves(response._cgroup_of(pid))
+
+
 def harm_signals(exe: str, pids: list[int], finding: dict, births: dict | None = None) -> list[str]:
     """Lo que hace pensar en daño local, más allá de la red: con cualquiera de estas, se suspende.
 
@@ -768,7 +774,7 @@ def harm_signals(exe: str, pids: list[int], finding: dict, births: dict | None =
     for p in live:
         parent = _ppid(p)
         pexe = os.path.basename((_exe(parent) or "").removesuffix(" (deleted)")) if parent else ""
-        if _user_of(p) in _NET_USERS or _NET_PARENT_RE.match(pexe):
+        if _user_of(p) in _NET_USERS or _NET_PARENT_RE.match(pexe) or _from_web_server(p):
             signals.append(tr("started by a network service (webshell pattern)"))
             break
     flagged = {str(e.get("item", "")).partition("@")[0]

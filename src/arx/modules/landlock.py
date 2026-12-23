@@ -717,7 +717,7 @@ def build_policy(unit: str) -> tuple[dict | None, str]:
     try:
         from arx import config
         state = config.read_json(webroots._state_path(), {}) or {}
-        web = webroots._web_uids()
+        web = webroots.named_uids()
         user_uid = None
         if show.get("User"):
             import pwd

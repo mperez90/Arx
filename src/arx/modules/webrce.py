@@ -1,14 +1,16 @@
 """Arx · webrce — la web por dentro: scripts que el servidor web reescribe y webshells que ya se están usando (0.1.2,
 revisión 0.1.2, 06-H10 a y b).
 
-`webroots.py` ve un script NUEVO en la raíz web por el mtime de su directorio. No veía (límite declarado) un script
-EXISTENTE al que se le inyecta código (`index.php` con un `eval` al principio), ni si un webshell recién soltado ya se
-estaba llamando. Dos piezas:
+`webroots.py` ve un script NUEVO en la raíz web por el mtime de su directorio. Aquí se ve además un script que ya
+existía y al que se le inyecta código (`index.php` con un `eval` al principio), quién escribió cada uno y si un webshell
+recién soltado ya se está llamando. Dos piezas:
 
   · un grupo de fanotify de notificación (`FAN_CLOSE_WRITE`, nunca retiene a nadie) con una marca por directorio de cada
     raíz web (las que ya recorre webroots, con `FAN_EVENT_ON_CHILD`): cada vez que alguien cierra un script tras
-    escribirlo, se sabe quién (su uid y su programa) y se lee lo escrito por el propio descriptor del aviso (sin carrera
-    con un cambio de nombre). Si lo escribió el servidor web:
+    escribirlo, se sabe quién (su uid, su programa, su unidad y su sesión) y se lee lo escrito por el propio descriptor
+    del aviso (sin carrera con un cambio de nombre). El servidor web es una cuenta que solo es suya (www-data…) o un
+    proceso que sale de un trabajador web, sea cual sea su cuenta (webworkers): el PHP de un sitio con cuenta propia, sí;
+    quien sube su web por SFTP con esa misma cuenta, no. Si lo escribió el servidor web:
       - con firma de webshell: crítico. Si el script era nuevo, `webshell_file` (a la cuarentena, como siempre); si ya
         existía (código inyectado en un fichero de la web), `web_script_modified` crítico y la cuarentena queda como
         propuesta: quitar `index.php` tumbaría la web, y eso lo decides tú;
@@ -36,7 +38,7 @@ import threading
 import time
 import urllib.parse
 
-from arx.modules import webroots
+from arx.modules import webroots, webworkers
 
 FAN_CLASS_NOTIF, FAN_CLOEXEC, FAN_NONBLOCK, FAN_UNLIMITED_MARKS = 0x0, 0x1, 0x2, 0x20
 FAN_CLOSE_WRITE, FAN_EVENT_ON_CHILD, FAN_Q_OVERFLOW = 0x8, 0x08000000, 0x4000
@@ -258,14 +260,16 @@ def _writer(pid: int) -> tuple[int | None, str | None]:
 def handle(fd: int, pid: int, roots: list[str], web_uids: set[int], now: float | None = None,
            path: str | None = None) -> dict | None:
     """Un aviso de fanotify (su descriptor lo cierra quien llama): el evento si es un script de una raíz web escrito por
-    el servidor web. La ruta, la del propio descriptor (no la que se pudiera pasar después por un cambio de nombre)."""
+    el servidor web: con una de sus cuentas propias (`web_uids`) o desde uno de sus trabajadores. La ruta, la del propio
+    descriptor (no la que se pudiera pasar después por un cambio de nombre)."""
     now = time.time() if now is None else now
     if path is None:
         try:
             path = os.readlink(f"/proc/self/fd/{fd}")
         except OSError:
             return None
-    if not webroots.SCRIPT_EXT.search(path):
+    script = webroots.SCRIPT_EXT.search(path) is not None
+    if not script and not webworkers.site_uids():
         return None
     root = next((r for r in roots if path.startswith(r.rstrip("/") + "/")), None)
     if root is None:
@@ -276,10 +280,14 @@ def handle(fd: int, pid: int, roots: list[str], web_uids: set[int], now: float |
         return None
     if not stat.S_ISREG(st.st_mode):
         return None
+    who = webworkers.writer(pid)
+    webworkers.note(st, who)   # también lo que aún no se llama script: un cambio de nombre lo convierte en uno
+    if not script:
+        return None
     uid, exe = _writer(pid)
     if uid is None:
         uid = st.st_uid   # ya terminó: el dueño del fichero (lo que crea el servidor web es suyo)
-    if uid not in web_uids:
+    if uid not in web_uids and who != "web":
         return None
     try:
         data = os.pread(fd, webroots.READ_MAX, 0)
@@ -311,7 +319,7 @@ def _listen(fd: int, libc) -> None:
             time.sleep(0.5)
             continue
         roots = _roots()
-        web = webroots._web_uids()
+        web = webroots.named_uids()
         off = 0
         while off + _EVENT.size <= len(data):
             length, version, _r, mlen, mask, efd, pid = _EVENT.unpack_from(data, off)
@@ -348,6 +356,7 @@ def start() -> bool:
         _state["mode"] = "unavailable"
         return False
     _state.update(fd=fd, mode="on", marked=set())
+    webworkers.refresh()   # quién sirve la web, antes del primer aviso
     mark_new(libc)
     threading.Thread(target=_listen, args=(fd, libc), name="arx-webwrite", daemon=True).start()
     return True
