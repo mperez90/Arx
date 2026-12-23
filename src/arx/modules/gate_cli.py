@@ -63,15 +63,16 @@ def register(sub) -> None:
 
 
 def _word(cfg: dict, perm: str = "configure", action: str = "gate") -> bool:
-    """rc14: una cuenta con el permiso, su clave y su código (sin cuentas todavía, la palabra de siempre). En un servidor
-    en el que nunca ha habido cuentas ni palabra (accounts.never_governed), no hay a quién pedirlo: lo decide root, como
-    con la configuración del disco, que es la que el gate hace cumplir sin cuentas."""
+    """rc14: una cuenta con el permiso, su clave y su código (sin cuentas todavía, la palabra de siempre; sin ninguna
+    de las dos, lo dice y la orden para crear la cuenta)."""
     from arx import accounts
-    if accounts.never_governed(cfg):
-        print(tr("  (no Arx accounts here yet: root decides; to require an account for this, create one:  sudo arx "
-                 "setup)"))
-        return True
     return accounts.authorize(perm, action) is not None
+
+
+def _hardening_free() -> bool:
+    """Sin ninguna cuenta todavía (ni palabra), lo que solo endurece no pide a nadie: arx gate on y subir a prevent."""
+    from arx import accounts
+    return not accounts.exist() and not (config.load_config() or {}).get("auth_word")
 
 
 def _set(**values) -> dict:
@@ -170,7 +171,7 @@ def run(args: argparse.Namespace) -> int:
             for (unit, sh), n in sorted(habits.items(), key=lambda kv: -kv[1])[:20]:
                 print(f"  {n:5}×  {printable(unit or '—')}  {printable(sh)}")
             return 1
-        if not _word(cfg):
+        if not _hardening_free() and not _word(cfg):
             return 1
         _set(mode="prevent")
         st = config.read_json(gate._state_path(), {}) or {}

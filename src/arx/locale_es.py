@@ -473,8 +473,6 @@ ES = {
         "\nAutoriza una con:  arx authorize <id>",
     "No pending action with id '{pending_id}'.":
         "No hay ninguna acción pendiente con id '{pending_id}'.",
-    "No authorization word configured. Run:  arx setup":
-        "No hay palabra de autorización configurada. Ejecuta:  arx setup",
     "Wrong word. Action NOT authorized.":
         "Palabra incorrecta. Acción NO autorizada.",
     "Accounts locked by Arx (they do not unlock on their own):":
@@ -10361,8 +10359,8 @@ ES = {
         "journalctl -u arx-gate",
     "The Arx command to change it (with an account for what asks for one): {cmds}":
         "La orden de Arx para cambiarlo (con una cuenta lo que la pide): {cmds}",
-    "  (no Arx accounts here yet: root decides; to require an account for this, create one:  sudo arx setup)":
-        "  (aquí aún no hay cuentas de Arx: decide root; para que esto pida una cuenta, crea una:  sudo arx setup)",
+    "⛔ This needs an Arx account and there is none yet: create it first:  sudo arx setup":
+        "⛔ Esto pide una cuenta de Arx y aún no hay ninguna: créala antes:  sudo arx setup",
     "Arx's gate does not have the code of {name} yet (it is still taking the accounts' secrets): nothing was counted "
     "against the account; try again in a few seconds. If it lasts:  sudo arx protect status":
         "el gate de Arx aún no tiene el código de {name} (todavía está tomando los secretos de las cuentas): no se contó "

@@ -166,9 +166,10 @@ class WhatTheGateCommandsLeaveWithTheGateStopped(_Gate):
         self.assertTrue(tampered)
 
 
-class WithoutAccountsEverRootDecides(unittest.TestCase):
-    """Un servidor en el que nunca ha habido cuentas ni palabra: arx gate observe|off|allow no piden a nadie (lo decide
-    root, como con la configuración del disco). Uno que tuvo cuentas o un Arx anterior en su TPM, sí."""
+class WithoutAnyAccountOnlyWhatHardens(unittest.TestCase):
+    """Sin ninguna cuenta (ni palabra): arx gate on y subir a prevent no piden a nadie (solo endurecen); lo que afloja no
+    se hace y dice qué falta y con qué orden. Y nadie queda encerrado: arx setup crea la primera cuenta también con el
+    gate en prevent y la protección puesta."""
 
     def setUp(self):
         import shutil
@@ -177,6 +178,7 @@ class WithoutAccountsEverRootDecides(unittest.TestCase):
         from arx import accounts
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
+        self.d = d
         for k, sub in (("ARX_STATE_DIR", "s"), ("ARX_CONFIG_DIR", "c")):
             os.makedirs(os.path.join(d, sub))
             p = mock.patch.dict(os.environ, {k: os.path.join(d, sub)})
@@ -184,33 +186,60 @@ class WithoutAccountsEverRootDecides(unittest.TestCase):
             self.addCleanup(p.stop)
         accounts._forget_gate()
         self.addCleanup(accounts._forget_gate)
+        from arx.modules import gate_cli, guard
+        for p in (mock.patch.object(gate_cli, "_restart_gate", lambda: None),
+                  mock.patch.object(guard, "mode_seen", lambda: True),
+                  mock.patch.object(accounts, "gate_state", lambda: "none")):
+            p.start()
+            self.addCleanup(p.stop)
 
-    def word(self):
-        from unittest import mock
+    def gate(self, cmd, **kw):
+        import argparse
+        import contextlib
+        import io
         from arx.modules import gate_cli
-        with mock.patch("builtins.print"):
-            return gate_cli._word({})
+        out = io.StringIO()
+        args = argparse.Namespace(**{"gate_cmd": cmd, "force": True, "learned": False, "pattern": None, "sha256": None,
+                                     "unit": None, "user": None, **kw})
+        with contextlib.redirect_stdout(out):
+            rc = gate_cli.run(args)
+        return rc, out.getvalue()
 
-    def test_never_governed_root_decides(self):
+    def mode(self):
+        from arx.modules import gate
+        return gate.settings()["mode"]
+
+    def test_on_and_prevent_are_free_and_what_loosens_says_how(self):
+        self.assertEqual(self.gate("on")[0], 0)
+        self.assertEqual(self.mode(), "observe")
+        self.assertEqual(self.gate("prevent")[0], 0)
+        self.assertEqual(self.mode(), "prevent")
+        for cmd, kw in (("observe", {}), ("off", {}), ("allow", {"pattern": "/tmp/x"})):
+            rc, text = self.gate(cmd, **kw)
+            self.assertEqual(rc, 1, cmd)
+            self.assertIn("créala antes:  sudo arx setup", text, cmd)
+            self.assertNotIn("palabra de autorización", text, cmd)
+        self.assertEqual(self.mode(), "prevent")                                # nada aflojado
+
+    def test_setup_still_creates_the_first_account(self):
+        import contextlib
+        import io
+        import json
         from unittest import mock
-        from arx import accounts, tpmseal
-        with mock.patch.object(tpmseal, "available", lambda: False), \
-                mock.patch.object(accounts, "authorize", lambda *a, **k: None):
-            self.assertTrue(self.word())
-
-    def test_once_governed_or_with_an_earlier_arx_in_the_tpm_it_asks(self):
-        from unittest import mock
-        from arx import accounts, config, tpmseal
-        with mock.patch.object(accounts, "authorize", lambda *a, **k: None):
-            with mock.patch.object(tpmseal, "available", lambda: True), mock.patch.object(tpmseal, "_nv_seen", lambda: 3):
-                self.assertFalse(self.word())
-            with mock.patch.object(tpmseal, "available", lambda: False):
-                config.write_json(config.state_dir() / accounts.GATE_STATE, {"governs": True})
-                self.assertFalse(self.word())
-                (config.state_dir() / accounts.GATE_STATE).unlink()
-                config.save_config({"accounts_since": "2026-01-01T00:00:00Z"})
-                self.assertFalse(self.word())
-
+        from arx import accounts, config
+        from arx.modules import setup
+        config.save_config({"gate": {"mode": "prevent"}, "protect": {"enabled": True}})
+        path = os.path.join(self.d, "respuestas.json")
+        with open(path, "w") as f:
+            json.dump({"lang": "es", "admin_name": "mperez", "admin_key": "una frase larga de verdad",
+                       "telemetry": False, "require_key": False}, f)
+        os.chmod(path, 0o600)
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch.object(sys, "stdin", io.StringIO("")):
+            rc = setup.run(answers=path)
+        self.assertEqual(rc, 0, out.getvalue())
+        self.assertIn("mperez", accounts.load()["accounts"])
+        self.assertEqual(self.mode(), "prevent")
 
 if __name__ == "__main__":
     unittest.main()
