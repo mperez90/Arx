@@ -261,7 +261,8 @@ def quarantine_file(path: str, source: str | None = None, remove: bool = True,
     ignora (tercera ronda, O-N1)."""
     try:   # 0.1.3 (F2): the account action log says Arx did this, not the account whose file it was
         from arx.modules import actionlog
-        actionlog.note_arx(path)
+        if remove:   # what Arx leaves: no file there (a copy only changes nothing of it)
+            actionlog.note_arx(path, sha=None)
     except Exception as _err:  # noqa: BLE001 - the quarantine goes on; the log then guesses who did it
         from arx.modules import vitals
         vitals.swallowed("response.quarantine_file", _err)

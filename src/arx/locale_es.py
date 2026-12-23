@@ -13491,4 +13491,52 @@ ES = {
         "Uso: /contener <cuenta> [<código de 6 dígitos> [ajena]]",
     "the last program that session ran before it went to root: never left out":
         "el último programa que ejecutó esa sesión antes de pasar a root: nunca se deja fuera",
+    "also what affects another account (its key, group, password or lock), if named":
+        "también lo que afecta a otra cuenta (su llave, grupo, contraseña o bloqueo), si se nombra",
+    "also what changes the system (a package, a unit, sudoers, a system file), if named":
+        "también lo que cambia el sistema (un paquete, una unidad, sudoers, un fichero del sistema), si se nombra",
+    "also what could leave nobody who administers and can get in, if named":
+        "también lo que podría dejar sin nadie que administre y pueda entrar, si se nombra",
+    "{pkg} is what lets people in or keeps this server running: Arx never removes or downgrades it":
+        "{pkg} es lo que deja entrar o mantiene en marcha este servidor: Arx nunca lo quita ni lo baja de versión",
+    "it changed since the plan: not done (look at it again with  arx users revert {name})":
+        "cambió desde el plan: no se hace (vuelve a mirarlo con  arx users revert {name})",
+    "not enough room on the disk for the record of this step: not done":
+        "no hay sitio en el disco para el registro de este paso: no se hace",
+    "it could leave nobody who administers and can get in: not done (name it with --accept-lockout)":
+        "podría dejar sin nadie que administre y pueda entrar: no se hace (nómbralo con --accept-lockout)",
+    "it could leave nobody who administers and can get in: only with --accept-lockout":
+        "podría dejar sin nadie que administre y pueda entrar: solo con --accept-lockout",
+    "{pkg} is essential, required or protected for the package manager: never removed or downgraded":
+        "{pkg} es esencial, requerido o protegido para el gestor de paquetes: nunca se quita ni se baja de versión",
+    "the version of {pkg} it installed came from a security repository: going back is never proposed":
+        "la versión de {pkg} que instaló vino de un repositorio de seguridad: volver atrás nunca se propone",
+    "the copy of how it is now could not be kept: not done":
+        "no se pudo guardar la copia de cómo está ahora: no se hace",
+    "nobody who administers can get in now (accepted with --accept-lockout)":
+        "ahora no puede entrar nadie que administre (aceptado con --accept-lockout)",
+    "its intention is still pending: look at arx undo":
+        "su intención sigue pendiente: mira arx undo",
+    "it affects another account, {who}: choose it with --accept-others":
+        "afecta a otra cuenta, {who}: elígelo con --accept-others",
+    "{unit} is how people get into this server: choose it with --accept-system":
+        "{unit} es por donde se entra a este servidor: elígelo con --accept-system",
+    "these need it: {units}":
+        "lo necesitan: {units}",
+    "a key it added to another account is also a way to come back":
+        "una llave que puso en otra cuenta también es una forma de volver",
+    "it changes the system: choose it with --accept-system":
+        "cambia el sistema: elígelo con --accept-system",
+    "{id} affects another account: to do it, add  --accept-others":
+        "{id} afecta a otra cuenta: para hacerlo, añade  --accept-others",
+    "{id} changes the system: to do it, add  --accept-system":
+        "{id} cambia el sistema: para hacerlo, añade  --accept-system",
+    "{id} could leave nobody who administers and can get in: to do it, add  --accept-lockout":
+        "{id} podría dejar sin nadie que administre y pueda entrar: para hacerlo, añade  --accept-lockout",
+    "not enough room on the disk for the package manager: not done":
+        "no hay sitio en el disco para el gestor de paquetes: no se hace",
+    "{path} changed after the revert: Arx does not overwrite it (its version of after is in the vault: {sha})":
+        "{path} cambió después de revertirlo: Arx no lo pisa (su versión de después está en la bóveda: {sha})",
+    "package {pkg} and what it took, as they were":
+        "el paquete {pkg} y lo que arrastró, como estaban",
 }

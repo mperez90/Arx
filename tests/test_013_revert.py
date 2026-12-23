@@ -28,6 +28,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 from arx.modules import actionlog, revert  # noqa: E402
 from arx.modules.response import actuators, blocking, quarantine  # noqa: E402
 
+REAL_PKG_NEVER = revert._pkg_never
+
 T0 = 1_800_000_000.0
 
 
@@ -51,15 +53,27 @@ class Isolated(unittest.TestCase):
         self.left = {}
         self.recorded = []
         self.sim = {}
+        self.never = {}
+        self.tokens = {}
+        self.doors = ["admin"]
+        homes = {"mallory": "/home/mallory", "alice": "/home/alice"}
         for p in (mock.patch.object(actionlog, "read", side_effect=lambda acct=None, since=None, what=(): [
                       a for a in self.log if acct is None or a["who"]["user"] == acct]),
                   mock.patch.object(revert, "still_as_left", side_effect=lambda a: self.left.get(
                       a["logchain"]["seq"], True)),
-                  mock.patch.object(revert, "_simulate", side_effect=lambda u: self.sim.get(u.get("package"),
-                                                                                             ([], []))),
+                  mock.patch.object(revert, "_simulate", side_effect=lambda u: self.sim.get(
+                      u.get("package"), {"drags": [], "needed": [], "set": {u.get("package"): None}, "disk": 0})),
+                  mock.patch.object(revert, "_pkg_never", side_effect=lambda u: self.never.get(u.get("package"))),
+                  mock.patch.object(revert, "_state_token", side_effect=lambda it: self.tokens.get(it["id"], "same")),
+                  mock.patch.object(revert, "_home", side_effect=lambda n: homes.get(n)),
+                  mock.patch.object(revert, "_path_owner", side_effect=lambda p: next(
+                      (n for n, h in homes.items() if p.startswith(h + "/")), "root")),
+                  mock.patch.object(revert, "_reverse_deps", return_value=[]),
+                  mock.patch.object(revert, "_free", return_value=1 << 40),
+                  mock.patch("arx.modules.contain.admin_doors", side_effect=lambda exclude=None: list(self.doors)),
                   mock.patch.object(actionlog, "_packaged", side_effect=lambda p: p.startswith("/usr/")),
                   mock.patch.object(actionlog, "blob", side_effect=lambda sha: b"x" if sha else None),
-                  mock.patch.object(revert, "_would_leave_no_admin", return_value=False),
+                  mock.patch.object(revert, "_would_leave_no_admin", side_effect=lambda u, n, p="": False),
                   mock.patch("arx.modules.contain.load", return_value={"mallory": {}}),
                   mock.patch("arx.modules.response._base.record", side_effect=self.recorded.append)):
             p.start()
@@ -72,77 +86,115 @@ class Isolated(unittest.TestCase):
         return {i["what"]: i for i in pl["items"]}
 
 
-# ── the plan ─────────────────────────────────────────────────────────────────
+# ── the plan (R1, R2) ────────────────────────────────────────────────────────
 class Plan(Isolated):
-    def test_strong_and_as_left_is_marked_weak_is_not(self):
-        self.log = [act(1, "exec_file", {"path": "/tmp/m", "sha256": "a" * 64},
-                        {"op": "quarantine", "path": "/tmp/m"}),
-                    act(2, "ssh_key_add", {"path": "/root/.ssh/authorized_keys", "fingerprint": "SHA256:f"},
-                        {"op": "remove_key", "path": "/root/.ssh/authorized_keys", "fingerprint": "SHA256:f"},
-                        sure="weak", why=("near_command",)),
-                    act(3, "sudo", {"command": "id"}, None)]
+    def test_marked_only_what_touches_its_own_access_and_persistence(self):
+        self.log = [act(1, "exec_file", {"path": "/tmp/m"}, {"op": "quarantine", "path": "/tmp/m"}),
+                    act(2, "ssh_key_add", {"path": "/home/mallory/.ssh/authorized_keys", "fingerprint": "f1"},
+                        {"op": "remove_key", "path": "/home/mallory/.ssh/authorized_keys", "fingerprint": "f1"}),
+                    act(3, "ssh_key_add", {"path": "/home/alice/.ssh/authorized_keys", "fingerprint": "f2"},
+                        {"op": "remove_key", "path": "/home/alice/.ssh/authorized_keys", "fingerprint": "f2"}),
+                    act(4, "group_add", {"account": "alice", "group": "sudo"},
+                        {"op": "group_remove", "account": "alice", "group": "sudo"}),
+                    act(5, "password_change", {"account": "alice"}, None),
+                    act(6, "package_install", {"package": "miner", "version": "1"}, {"op": "remove", "package": "miner"}),
+                    act(7, "service_create", {"unit": "x.service", "path": "/etc/systemd/system/x.service"},
+                        {"op": "disable_quarantine", "unit": "x.service", "path": "/etc/systemd/system/x.service"}),
+                    act(8, "sudo_change", {"path": "/etc/sudoers.d/x"}, {"op": "restore", "path": "/etc/sudoers.d/x",
+                                                                       "blob": "b" * 64}),
+                    act(9, "sudo", {"command": "id"}, None)]
         pl = self.plan()
-        by = self.by_what(pl)
-        self.assertNotIn("sudo", by)                      # context, nothing to undo by itself
-        self.assertTrue(by["exec_file"]["default"])
-        self.assertFalse(by["ssh_key_add"]["default"])
-        self.assertTrue(any("débil" in w for w in by["ssh_key_add"]["warnings"]))
+        by = {i["id"]: i for i in pl["items"]}
+        self.assertEqual({i for i, x in by.items() if x["default"]}, {"a1", "a2"})
+        for i in ("a3", "a4", "a5"):
+            self.assertEqual(by[i]["needs"], "others", i)
+        for i in ("a6", "a7", "a8"):
+            self.assertEqual(by[i]["needs"], "system", i)
+        self.assertEqual(pl["items"][0]["id"], "a3")                 # a key on another's file: first, with why
+        self.assertTrue(any("volver" in w for w in by["a3"]["warnings"]))
+        self.assertTrue(any("alice" in w for w in by["a4"]["warnings"]))
+        self.assertNotIn("a9", by)
 
-    def test_what_someone_else_changed_since_is_said_and_not_marked(self):
-        self.log = [act(1, "file_write", {"path": "/etc/cron.d/x", "sha256_after": "b" * 64},
-                        {"op": "restore", "path": "/etc/cron.d/x", "blob": "c" * 64}),
-                    act(2, "file_write", {"path": "/etc/cron.d/x", "sha256_after": "d" * 64},
-                        {"op": "restore", "path": "/etc/cron.d/x", "blob": "b" * 64}, user="ana")]
-        it = self.by_what(self.plan())["file_write"]
-        self.assertFalse(it["default"])
-        self.assertTrue(any("ana" in w for w in it["warnings"]), it["warnings"])
-        self.left = {1: False}
-        self.log = self.log[:1]
-        it = self.by_what(self.plan())["file_write"]
-        self.assertFalse(it["default"])                   # changed with no record of who
+    def test_weak_or_changed_since_is_not_marked(self):
+        self.log = [act(1, "exec_file", {"path": "/tmp/m"}, {"op": "quarantine", "path": "/tmp/m"}, sure="weak"),
+                    act(2, "file_create", {"path": "/tmp/n"}, {"op": "quarantine", "path": "/tmp/n"})]
+        self.left = {2: False}
+        by = {i["id"]: i for i in self.plan()["items"]}
+        self.assertFalse(by["a1"]["default"])
+        self.assertFalse(by["a2"]["default"])
 
-    def test_one_item_per_object_put_back_as_before_the_first_action(self):
-        self.log = [act(1, "file_create", {"path": "/etc/cron.d/x"}, {"op": "quarantine", "path": "/etc/cron.d/x"}),
-                    act(2, "file_write", {"path": "/etc/cron.d/x"}, {"op": "restore", "path": "/etc/cron.d/x",
-                                                                       "blob": "e" * 64})]
-        pl = self.plan()
-        self.assertEqual(len(pl["items"]), 1)
-        self.assertEqual((pl["items"][0]["undo"]["op"], pl["items"][0]["history"]), ("quarantine", 2))
-
-    def test_a_package_s_file_arx_s_own_and_a_missing_copy(self):
-        self.log = [act(1, "file_write", {"path": "/usr/lib/x.so"}, {"op": "restore", "path": "/usr/lib/x.so",
-                                                                       "blob": "f" * 64}),
-                    act(2, "file_create", {"path": "/etc/y"}, {"op": "quarantine", "path": "/etc/y"}, arx=True),
-                    act(3, "file_write", {"path": "/etc/z"}, {"op": "restore", "path": "/etc/z", "blob": None})]
-        items = {i["object"]["path"]: i for i in self.plan()["items"]}
-        self.assertFalse(items["/usr/lib/x.so"]["default"])
-        self.assertFalse(items["/etc/y"]["default"])
-        self.assertFalse(items["/etc/z"]["available"])
-
-    def test_packages_say_what_they_take_and_what_needs_them(self):
-        self.log = [act(1, "package_install", {"package": "miner", "version": "1"}, {"op": "remove", "package": "miner"}),
+    def test_packages_never_proposed_and_what_they_take(self):
+        self.log = [act(1, "package_upgrade", {"package": "openssl", "version": "3.0.2"},
+                        {"op": "install_version", "package": "openssl", "version": "3.0.1"}),
                     act(2, "package_install", {"package": "libx", "version": "2"}, {"op": "remove", "package": "libx"}),
                     act(3, "package_upgrade", {"package": "web", "version": "3"},
                         {"op": "install_version", "package": "web", "version": "1"})]
-        self.log.append(act(4, "package_install", {"package": "core", "version": "1"},
-                            {"op": "remove", "package": "core"}))
-        self.sim = {"libx": (["app"], []), "web": (None, []), "core": ([], ["app2"])}
-        items = {i["object"]["package"]: i for i in self.plan()["items"]}
-        self.assertTrue(items["miner"]["default"])
-        self.assertFalse(items["libx"]["default"])
-        self.assertTrue(any("app" in w for w in items["libx"]["warnings"]))
-        self.assertFalse(items["web"]["available"])         # that version is gone
-        self.assertFalse(items["core"]["available"])        # others need it
-        self.assertIn("app2", items["core"]["why_not"])
+        self.never = {"openssl": "security"}
+        self.sim = {"libx": {"drags": ["app"], "needed": ["app"], "set": {"libx": "2", "app": "1"}, "disk": 0},
+                    "web": None}
+        by = {i["object"]["package"]: i for i in self.plan()["items"]}
+        self.assertFalse(by["openssl"]["available"])
+        self.assertFalse(by["web"]["available"])              # that version is gone
+        self.assertTrue(by["libx"]["available"])
+        self.assertTrue(any("app" in w for w in by["libx"]["warnings"]))
+        self.assertEqual(by["libx"]["transaction"], {"libx": "2", "app": "1"})
 
-    def test_the_last_administrator_and_an_account_still_free(self):
-        self.log = [act(1, "group_add", {"account": "ana", "group": "sudo"},
-                        {"op": "group_remove", "account": "ana", "group": "sudo"})]
-        with mock.patch.object(revert, "_would_leave_no_admin", return_value=True), \
-                mock.patch("arx.modules.contain.load", return_value={}):
+    def test_the_package_guards_read_the_package_manager(self):
+        never = REAL_PKG_NEVER
+        for name in ("openssh-server", "sudo", "systemd", "arx"):
+            self.assertIsNotNone(never({"op": "remove", "package": name}), name)
+        with mock.patch.object(revert, "_pkg_kind", return_value="deb"):
+            with mock.patch.object(revert, "_run", return_value=(True, "yes required no")):
+                self.assertIsNotNone(never({"op": "remove", "package": "base-files"}))     # Essential
+            with mock.patch.object(revert, "_run", return_value=(True, "no important no")):
+                self.assertIsNotNone(never({"op": "remove", "package": "apt"}))            # Priority important
+            with mock.patch.object(revert, "_run", return_value=(True, "no optional no")):
+                self.assertIsNone(never({"op": "remove", "package": "miner"}))
+                with mock.patch.object(revert, "_from_security_deb", return_value=True):
+                    self.assertIsNotNone(never({"op": "install_version", "package": "openssl", "version": "1"}))
+                    self.assertIsNone(never({"op": "remove", "package": "openssl"}))
+        with mock.patch.object(revert, "_pkg_kind", return_value="rpm"), \
+                mock.patch.object(revert, "_dnf_protected", return_value={"glibc"}):
+            self.assertIsNotNone(never({"op": "remove", "package": "glibc"}))
+
+    def test_a_security_version_by_apt_policy(self):
+        out = ("openssl:\n  Installed: 3.0.2-0ubuntu1.15\n  Candidate: 3.0.2-0ubuntu1.15\n  Version table:\n"
+               " *** 3.0.2-0ubuntu1.15 500\n        500 http://archive.ubuntu.com/ubuntu jammy-security/main amd64 "
+               "Packages\n        100 /var/lib/dpkg/status\n     3.0.2-0ubuntu1 500\n        500 "
+               "http://archive.ubuntu.com/ubuntu jammy/main amd64 Packages\n")
+        with mock.patch.object(revert, "_run", return_value=(True, out)):
+            self.assertTrue(revert._from_security_deb("openssl"))
+        with mock.patch.object(revert, "_run", return_value=(True, out.replace("jammy-security", "jammy-updates"))):
+            self.assertFalse(revert._from_security_deb("openssl"))
+
+    def test_an_access_unit_and_what_needs_a_unit_are_said(self):
+        self.log = [act(1, "service_enable", {"unit": "ssh.service"}, {"op": "disable", "unit": "ssh.service"})]
+        with mock.patch.object(revert, "_reverse_deps", return_value=["web.service"]):
+            it = self.plan()["items"][0]
+        self.assertFalse(it["default"])
+        self.assertTrue(any("se entra" in w for w in it["warnings"]))
+        self.assertTrue(any("web.service" in w for w in it["warnings"]))
+
+    def test_what_could_leave_nobody_who_administers_needs_accept_lockout(self):
+        self.log = [act(1, "sudo_change", {"path": "/etc/sudoers.d/x"}, {"op": "restore", "path": "/etc/sudoers.d/x",
+                                                                           "blob": "b" * 64})]
+        with mock.patch.object(revert, "_would_leave_no_admin", side_effect=lambda u, n, p="": True):
             pl = self.plan()
-        self.assertFalse(pl["items"][0]["default"])
-        self.assertTrue(any("contenida" in n for n in pl["notes"]))
+        it = pl["items"][0]
+        self.assertEqual(it["danger"], "last_admin")
+        _todo, problems = revert.chosen(pl, ["a1"], accept_system=True)
+        self.assertTrue(problems)
+        todo, problems = revert.chosen(pl, ["a1"], accept_system=True, accept_lockout=True)
+        self.assertEqual((len(todo), problems), (1, []))
+
+    def test_others_and_system_need_their_flag(self):
+        self.log = [act(1, "group_add", {"account": "alice", "group": "docker"},
+                        {"op": "group_remove", "account": "alice", "group": "docker"}),
+                    act(2, "package_install", {"package": "miner", "version": "1"}, {"op": "remove", "package": "miner"})]
+        pl = self.plan()
+        self.assertEqual(len(revert.chosen(pl, ["a1", "a2"])[1]), 2)
+        todo, problems = revert.chosen(pl, ["a1", "a2"], accept_others=True, accept_system=True)
+        self.assertEqual((len(todo), problems), (2, []))
 
     def test_a_changed_password_is_locked_since_the_one_before_is_not_kept(self):
         self.log = [act(1, "password_change", {"account": "ana"}, None)]
@@ -156,7 +208,7 @@ class Plan(Isolated):
         self.assertEqual(self.plan()["items"], [])
 
 
-# ── doing it ─────────────────────────────────────────────────────────────────
+# ── doing it (R3, R4, R5) ────────────────────────────────────────────────────
 class Applying(Isolated):
     def setUp(self):
         super().setUp()
@@ -165,18 +217,27 @@ class Applying(Isolated):
         for p in (mock.patch.object(quarantine, "quarantine_file", side_effect=lambda p, **k: self.calls.append(
                       ("quarantine", p, k.get("remove", True))) or kept),
                   mock.patch.object(quarantine, "restore_quarantined", return_value="restaurado"),
-                  mock.patch.object(actionlog, "note_arx")):
+                  mock.patch.object(actionlog, "note_arx"),
+                  mock.patch("os.path.lexists", side_effect=lambda p: str(p).startswith("/etc/"))):
             p.start()
             self.addCleanup(p.stop)
-        for tool in ("file_restore", "key_line", "unit_state", "pkg_revert", "gpasswd", "gpasswd_back",
-                     "account_entry", "port_stop", "ctr_state"):
+        from arx.modules.response import intents
+        for tool in ("file_restore", "key_line", "unit_state", "pkg_revert", "gpasswd_back", "account_entry",
+                     "port_stop", "ctr_state"):
             p = mock.patch.object(actuators.REGISTRY[tool], "apply",
-                                  side_effect=lambda rv, t=tool: self.calls.append((t, rv.get("op") or
-                                                                                    rv.get("verb"))) or True)
+                                  side_effect=lambda rv, t=tool: self.calls.append(
+                                      (t, len(intents._load_intents()))) or True)
             p.start()
             self.addCleanup(p.stop)
 
-    def test_each_kind_goes_to_its_tool_with_a_copy_first_and_into_arx_undo(self):
+    def apply_all(self, pl, **k):
+        todo, problems = revert.chosen(pl, [i["id"] for i in pl["items"] if i["available"]], True, True, True)
+        self.assertEqual(problems, [])
+        with mock.patch.object(revert, "_run", return_value=(True, "")), \
+                mock.patch.object(revert, "_pkg_version", return_value="1"):
+            return revert.apply(pl, todo, "mauricio", now=T0 + 2000)
+
+    def test_each_step_writes_ahead_keeps_a_copy_and_goes_to_arx_undo(self):
         self.log = [act(1, "exec_file", {"path": "/tmp/m"}, {"op": "quarantine", "path": "/tmp/m"}),
                     act(2, "file_write", {"path": "/etc/cron.d/x"}, {"op": "restore", "path": "/etc/cron.d/x",
                                                                        "blob": "a" * 64}),
@@ -186,18 +247,34 @@ class Applying(Isolated):
                         {"op": "remove", "package": "miner"}),
                     act(5, "port_open", {"port": 4444}, {"op": "stop_and_block", "port": 4444, "pid": 99}),
                     act(6, "container_start", {"id": "a" * 64}, {"op": "stop_container", "id": "a" * 64})]
-        pl = self.plan()
-        with mock.patch.object(revert, "_run", return_value=(True, "")), \
-                mock.patch.object(revert, "_pkg_version", return_value="1"), \
-                mock.patch("os.path.lexists", side_effect=lambda p: str(p).startswith("/etc/")):
-            rep = revert.apply(pl, revert.chosen(pl, None)[0], "mauricio", now=T0 + 2000)
+        rep = self.apply_all(self.plan())
         self.assertTrue(all(d["ok"] for d in rep["done"]), rep)
-        tools = [c[0] for c in self.calls]
-        for t in ("file_restore", "unit_state", "pkg_revert", "port_stop", "ctr_state"):
-            self.assertIn(t, tools)
+        acted = [c for c in self.calls if c[0] in ("file_restore", "unit_state", "pkg_revert", "port_stop", "ctr_state")]
+        self.assertEqual(len(acted), 5)
+        self.assertTrue(all(n >= 1 for _t, n in acted))          # its intention was on the disk before it acted
         self.assertIn(("quarantine", "/etc/cron.d/x", False), self.calls)      # the forensic copy, kept in place
-        self.assertGreaterEqual(len(blocking.undoable()), 4)
+        self.assertGreaterEqual(len(blocking.undoable()), 5)
         self.assertEqual(self.recorded[-1]["kind"], "account_reverted")
+
+    def test_without_its_copy_or_room_on_the_disk_a_step_is_not_done(self):
+        self.log = [act(1, "file_write", {"path": "/etc/cron.d/x"}, {"op": "restore", "path": "/etc/cron.d/x",
+                                                                       "blob": "a" * 64})]
+        pl = self.plan()
+        with mock.patch.object(quarantine, "quarantine_file", return_value=None):
+            rep = self.apply_all(pl)
+        self.assertFalse(rep["done"][0]["ok"])
+        self.assertNotIn("file_restore", [c[0] for c in self.calls])
+        with mock.patch.object(revert, "_free", return_value=1):
+            rep = self.apply_all(self.plan())
+        self.assertFalse(rep["done"][0]["ok"])
+
+    def test_checked_right_before_also_when_chosen_by_hand(self):
+        self.log = [act(1, "exec_file", {"path": "/tmp/m"}, {"op": "quarantine", "path": "/tmp/m"}, sure="weak")]
+        pl = self.plan()
+        self.tokens = {"a1": "changed"}
+        rep = self.apply_all(pl)
+        self.assertFalse(rep["done"][0]["ok"])
+        self.assertNotIn(("quarantine", "/tmp/m", True), self.calls)
 
     def test_the_intention_comes_before_each_step(self):
         self.log = [act(1, "exec_file", {"path": "/tmp/m"}, {"op": "quarantine", "path": "/tmp/m"})]
@@ -212,37 +289,49 @@ class Applying(Isolated):
                 revert.apply(pl, revert.chosen(pl, None)[0], "m", now=T0)
         self.assertEqual(seen, [[None]])
 
-    def test_changed_between_the_plan_and_now_is_not_done(self):
-        self.log = [act(1, "exec_file", {"path": "/tmp/m"}, {"op": "quarantine", "path": "/tmp/m"})]
-        pl = self.plan()
-        self.left = {1: False}
-        rep = revert.apply(pl, revert.chosen(pl, None)[0], "m", now=T0)
-        self.assertFalse(rep["done"][0]["ok"])
-        self.assertNotIn("quarantine", [c[0] for c in self.calls if c[2]])
-
     def test_sudoers_put_back_only_if_sudo_parses(self):
         self.log = [act(1, "sudo_change", {"path": "/etc/sudoers.d/x"}, {"op": "restore", "path": "/etc/sudoers.d/x",
                                                                            "blob": "a" * 64})]
         pl = self.plan()
+        todo, _ = revert.chosen(pl, ["a1"], accept_system=True)
         with mock.patch.object(revert, "_run", return_value=(False, "parse error")), \
                 mock.patch("arx.runcmd.tool", return_value="/usr/sbin/visudo"), \
                 mock.patch.object(actuators.REGISTRY["file_restore"], "revert", return_value="ok") as back:
-            rep = revert.apply(pl, revert.chosen(pl, None)[0], "m", now=T0)
+            rep = revert.apply(pl, todo, "m", now=T0)
         self.assertFalse(rep["done"][0]["ok"])
         back.assert_called_once()
 
-    def test_undo_keeps_what_could_not_be_put_back(self):
+    def test_the_last_way_in_only_by_name_and_then_said(self):
+        self.log = [act(1, "sudo_change", {"path": "/etc/sudoers.d/x"}, {"op": "restore", "path": "/etc/sudoers.d/x",
+                                                                           "blob": "a" * 64})]
+        with mock.patch.object(revert, "_would_leave_no_admin", side_effect=lambda u, n, p="": True):
+            pl = self.plan()
+            item = dict(pl["items"][0])        # chosen without --accept-lockout (forced past chosen())
+            with mock.patch.object(revert, "_run", return_value=(True, "")):
+                rep = revert.apply(pl, [item], "m", now=T0)
+            self.assertFalse(rep["done"][0]["ok"])
+            todo, _ = revert.chosen(pl, ["a1"], accept_system=True, accept_lockout=True)
+            self.doors = []
+            with mock.patch.object(revert, "_run", return_value=(True, "")):
+                rep = revert.apply(pl, todo, "m", now=T0)
+        self.assertTrue(rep["done"][0]["ok"])
+        self.assertIn("aceptado", rep["done"][0]["done"])
+
+    def test_undo_keeps_what_could_not_be_put_back_and_settles_a_cut(self):
         self.log = [act(1, "exec_file", {"path": "/tmp/m"}, {"op": "quarantine", "path": "/tmp/m"}),
                     act(2, "file_create", {"path": "/tmp/n"}, {"op": "quarantine", "path": "/tmp/n"})]
         pl = self.plan()
         revert.apply(pl, revert.chosen(pl, None)[0], "m", now=T0)
+        d = revert.load()
+        d["mallory"]["items"].append({"id": "a9", "ok": None, "undo": [], "stamp": "x"})   # started, never closed
+        revert._save(d)
         with mock.patch.object(quarantine, "restore_quarantined", side_effect=["restaurado", "no"]):
-            out = revert.undo_all("mallory", "m")
-        self.assertEqual(sorted(ok for _i, ok, _m in out), [False, True])
+            out = dict((i, ok) for i, ok, _m in revert.undo_all("mallory", "m"))
+        self.assertTrue(out["a9"])                         # it had not been done (no block, no intention)
+        self.assertEqual(sorted(v for k, v in out.items() if k != "a9"), [False, True])
         self.assertEqual(len(revert.load()["mallory"]["items"]), 1)
 
 
-# ── the tools ────────────────────────────────────────────────────────────────
 class Tools(unittest.TestCase):
     def setUp(self):
         self.d = os.path.realpath(tempfile.mkdtemp())
@@ -265,6 +354,63 @@ class Tools(unittest.TestCase):
         self.assertTrue(a.applied({}, rv)[0])
         self.assertIsNotNone(a.revert(rv))
         self.assertEqual(f.read_bytes(), b"new\n")
+
+    def test_put_back_only_over_what_the_plan_saw_and_undone_only_over_what_it_left(self):
+        f = Path(self.d, "cron")
+        f.write_bytes(b"new\n")
+        sha_new = hashlib.sha256(b"new\n").hexdigest()
+        old = actionlog.keep_blob(b"old\n")
+        a = actuators.REGISTRY["file_restore"]
+        rv = {"path": str(f), "blob": old, "sha256": hashlib.sha256(b"old\n").hexdigest(), "expect_now": "0" * 64}
+        self.assertFalse(a.apply(rv))                       # it is not what the plan saw
+        self.assertEqual(f.read_bytes(), b"new\n")
+        rv["expect_now"] = sha_new
+        self.assertTrue(a.apply(rv))
+        f.write_bytes(b"someone else\n")                     # changed after the revert
+        msg = a.revert(rv)
+        self.assertIn("no lo pisa", msg)
+        self.assertEqual(f.read_bytes(), b"someone else\n")
+
+    def test_a_write_in_between_is_seen_by_the_same_descriptor(self):
+        f = Path(self.d, "cron")
+        f.write_bytes(b"now\n")
+        real_fsync = os.fsync
+        hit = {"n": 0}
+
+        def writer_in_between(fd):
+            if hit["n"] == 0:
+                hit["n"] += 1
+                with open(f, "r+b") as h:     # same inode, other content, right before the rename
+                    h.write(b"OTHER")
+            return real_fsync(fd)
+        with mock.patch("os.fsync", side_effect=writer_in_between):
+            ok = actuators._write_over(str(f), b"put\n", os.stat(f), expect_sha=hashlib.sha256(b"now\n").hexdigest())
+        self.assertFalse(ok)
+        self.assertEqual(f.read_bytes()[:5], b"OTHER")
+
+    def test_a_package_undo_puts_back_the_whole_transaction(self):
+        runs = []
+        with mock.patch.object(revert, "_pkg_kind", return_value="deb"), \
+                mock.patch.object(revert, "_pkg_version", side_effect=lambda p: {"newdep": "5"}.get(p)), \
+                mock.patch("arx.runcmd.run", side_effect=lambda argv, **k: runs.append(argv) or
+                           mock.Mock(returncode=0)):
+            msg = actuators.REGISTRY["pkg_revert"].revert({"op": "remove", "package": "miner", "before": "1",
+                                                           "set": {"miner": "1", "plugin": "2", "newdep": None}})
+        self.assertIsNotNone(msg)
+        flat = [" ".join(r) for r in runs]
+        self.assertTrue(any("miner=1" in x for x in flat))
+        self.assertTrue(any("plugin=2" in x for x in flat))
+        self.assertTrue(any(x.endswith("remove newdep") for x in flat))
+
+    def test_arx_s_own_write_is_that_write_only(self):
+        """R6: «Arx did it» only while the file is what Arx left; a later write by someone else is not Arx's."""
+        actionlog._arx_did.clear()
+        actionlog.note_arx("/etc/cron.d/x", now=T0, sha="a" * 64)
+        self.assertTrue(actionlog._arx_wrote("/etc/cron.d/x", T0 - 1, None, {"sha": "a" * 64}))
+        self.assertFalse(actionlog._arx_wrote("/etc/cron.d/x", T0 - 1, None, {"sha": "b" * 64}))
+        actionlog.note_arx("/tmp/m", now=T0, sha=None)
+        self.assertTrue(actionlog._arx_wrote("/tmp/m", T0 - 1, None, None))
+        self.assertFalse(actionlog._arx_wrote("/tmp/m", T0 - 1, None, {"sha": "c" * 64}))
 
     def test_never_through_a_link(self):
         target = Path(self.d, "shadow-like")
@@ -343,7 +489,8 @@ class Command(Isolated):
         self.log = [act(1, "package_install", {"package": "miner", "version": "1"}, {"op": "remove", "package": "miner"})]
         cfg = {"revert": {"double_approval": True}}
         with mock.patch.object(revert, "apply") as ap:
-            rc, out = self.run_cli("mallory", do_apply=True, yes=True, authorize=lambda p, a: "ana", cfg=cfg)
+            rc, out = self.run_cli("mallory", do_apply=True, yes=True, items="a1", accept_system=True,
+                                   authorize=lambda p, a: "ana", cfg=cfg)
         self.assertEqual(rc, 1)
         ap.assert_not_called()
         self.assertIn("segunda cuenta", out)
