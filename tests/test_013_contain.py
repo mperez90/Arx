@@ -19,6 +19,7 @@ import pwd  # noqa: E402
 import shutil  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 from contextlib import redirect_stdout  # noqa: E402
 from pathlib import Path  # noqa: E402
@@ -420,6 +421,50 @@ class Telegram(Isolated):
                 self.assertEqual(cc.call_args.args[2], "decide")
                 self.assertIn("contenida", text)
                 ap.assert_called_once()
+
+
+    def test_from_the_chat_only_the_default_items_and_never_in_test_mode(self):
+        from arx.modules import response, telegram
+        self.last_admin = True                          # what could lock someone out stays out of the chat
+        with mock.patch.object(response, "record"), mock.patch.object(telegram, "_check_code", return_value=None), \
+                mock.patch.object(telegram, "_may", return_value=None), \
+                mock.patch.object(contain, "apply", return_value={"done": []}) as ap:
+            telegram.handle_text("/contain alice 123456", {})
+            ids = [i["id"] for i in ap.call_args.args[1]]
+            self.assertNotIn("lock", ids)
+            self.assertNotIn("kill", ids)
+            self.assertIn("freeze", ids)
+            ap.reset_mock()
+            text = contain.telegram("alice", "123456", "ana", {"observe_only": True})
+            ap.assert_not_called()
+            self.assertIn("observe_only", text)
+
+
+class KeyFiles(unittest.TestCase):
+    """What is read in the account's own folder: only a regular file, held before it is opened, never a link."""
+
+    def test_a_link_or_a_fifo_in_its_place_is_not_read(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        from arx.modules import users
+        k = os.path.join(d, "authorized_keys")
+        secret = os.path.join(d, "shadow-like")
+        Path(secret).write_text("ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl x\n")
+        os.symlink(secret, k)
+        fifo = os.path.join(d, "authorized_keys2")
+        os.mkfifo(fifo)
+        with mock.patch.object(users, "sshd_settings", return_value=None), \
+                mock.patch.object(users, "key_files", return_value=[k, fifo]):
+            t = time.monotonic()
+            self.assertEqual(contain._key_files({"name": "alice"}), [])
+            self.assertLess(time.monotonic() - t, 2.0)
+        os.unlink(k)
+        os.rename(secret, k)
+        with mock.patch.object(users, "sshd_settings", return_value=None), \
+                mock.patch.object(users, "key_files", return_value=[k]):
+            got = contain._key_files({"name": "alice"})
+        self.assertEqual([g["path"] for g in got], [k])
+        self.assertEqual(len(got[0]["fingerprints"]), 1)
 
 
 if __name__ == "__main__":
