@@ -2,7 +2,8 @@
 
   · `unitpath.service`: de qué servicio es un cgroup, por su ruta;
   · quién ejecuta desde un sitio escribible y quién abre un fichero sensible, en cualquier slice;
-  · un gate que ya impedía aprende una semana lo que hacen esos servicios antes de negarlo."""
+  · un gate que ya impedía da a esos servicios una semana: aprende lo que solo root pudo dejar donde está, y lo demás espera
+    a que lo acepte una persona."""
 import json
 import os
 import shutil
@@ -16,10 +17,11 @@ from unittest import mock
 os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
-from arx import config  # noqa: E402
-from arx.modules import bpflsm, gate, gate_cli, unitpath  # noqa: E402
+from arx import config, obstime  # noqa: E402
+from arx.modules import bpflsm, containers, fsworker, gate, gate_cli, response, unitpath, vitals  # noqa: E402
 
-WEB = "web.slice/app.service"
+WEB, API = "web.slice/app.service", "web.slice/web-api.slice/api.service"
+INNER = "machine.slice/systemd-nspawn@uno.service/payload/system.slice/nginx.service"
 DAY = 86400
 
 
@@ -48,6 +50,26 @@ class Paths(unittest.TestCase):
             cg = f"{outer}/system.slice/nginx.service"
             self.assertEqual(unitpath.service(cg), (cg, "nginx.service"))
 
+    def test_a_name_is_of_this_system_and_a_path_of_that_unit(self):
+        inner = ("lxc.payload.uno/system.slice/nginx.service", "machine.slice/systemd-nspawn@u.service/payload/system.slice/nginx.service",
+                 "machine.slice/system.slice/nginx.service", "user.slice/system.slice/nginx.service")
+        for path in ("system.slice/nginx.service", "web.slice/web-api.slice/nginx.service", "nginx.service"):
+            self.assertTrue(unitpath.on_host(path), path)
+            self.assertEqual(unitpath.label(path), "nginx.service")
+            self.assertTrue(unitpath.named("nginx.service", path))
+        for path in inner:
+            self.assertFalse(unitpath.on_host(path), path)
+            self.assertEqual(unitpath.label(path), path)
+            self.assertFalse(unitpath.named("nginx.service", path))
+            self.assertTrue(unitpath.named("/" + path, path))
+        self.assertTrue(unitpath.named(WEB, WEB))
+        self.assertFalse(unitpath.named(WEB, "system.slice/app.service"))
+
+    def test_this_system_is_the_one_arx_runs_in(self):
+        with mock.patch.object(containers, "own_root", lambda: "system.slice/docker-abc.scope"):
+            self.assertEqual(unitpath.label("system.slice/docker-abc.scope/system.slice/nginx.service"), "nginx.service")
+            self.assertFalse(unitpath.on_host("system.slice/docker-abc.scope/lxc.payload.uno/system.slice/nginx.service"))
+
     def test_apart_is_a_slice_of_its_own(self):
         self.assertTrue(unitpath.apart(WEB + "/sub"))
         for cg in ("system.slice/nginx.service", "system.slice/system-x.slice/x@1.service", "user.slice/user-0.slice", ""):
@@ -70,9 +92,10 @@ class Running(unittest.TestCase):
                                            ("web.slice/web-api.slice/api.service", "api.service")])
 
     def test_what_the_kernel_program_gets(self):
-        got = gate.service_cgroups(skip={"x.service"}, root=str(self.d))
-        self.assertEqual(got, {os.stat(self.d / p).st_ino: p.rsplit("/", 1)[-1] for p in
-                               ("system.slice/nginx.service", WEB, "web.slice/web-api.slice/api.service")})
+        for skip in ({"x.service"}, {"a.slice/x.service"}):
+            got = gate.service_cgroups(skip=skip, root=str(self.d))
+            self.assertEqual(got, {os.stat(self.d / p).st_ino: p.rsplit("/", 1)[-1] for p in
+                                   ("system.slice/nginx.service", WEB, API)})
 
 
 class Base(unittest.TestCase):
@@ -92,8 +115,11 @@ class Base(unittest.TestCase):
     def as_pid(self, pid, cgroup):
         self.cg[f"/proc/{pid}/cgroup"] = f"0::/{cgroup}\n"
 
-    def state(self, **apart):
-        config.write_json(gate._state_path(), {"apart": apart} if apart else {})
+    def state(self, days, **apart):
+        config.write_json(gate._state_path(), {"apart": {"week": obstime.mark(-days * DAY), "done": days * DAY, **apart}})
+
+    def saved(self):
+        return json.loads(Path(gate._state_path()).read_text())
 
 
 class Who(Base):
@@ -110,102 +136,322 @@ class Who(Base):
         self.assertIsNone(gate.file_identity(21))
 
 
+def owned(path, uid=0, mode=0o755, top=0o755, ino=7):
+    """Lo que dice el trabajador de un fichero y de cada directorio por encima, todos de root menos el fichero y su carpeta."""
+    rows, cur = [[path, {"uid": uid, "mode": 0o100755, "dev": 1, "ino": ino}, None]], os.path.dirname(path)
+    rows.append([cur, {"uid": uid, "mode": 0o40000 | mode, "dev": 1, "ino": 2}, None])
+    while cur != "/":
+        cur = os.path.dirname(cur)
+        rows.append([cur, {"uid": 0, "mode": 0o40000 | top, "dev": 1, "ino": 3}, None])
+    return rows
+
+
 class Learning(Base):
+    TOOL, DROP = "/srv/app/bin/tool", "/tmp/app/helper"
+
     def setUp(self):
         super().setUp()
         self.as_pid(1, WEB)
         self.as_pid(2, "system.slice/nginx.service")
+        self.as_pid(3, API + "/sub")
+        self.asked = []
 
-    def gate(self, mode="prevent"):
+        def call(req, deadline_s=10.0, anyos=False):
+            self.asked.append((req["path"], deadline_s))
+            path = req["path"]
+            return {"chain": owned(path) if path.startswith("/srv/") else owned(path, 33, top=0o1777)}, b""
+        p = mock.patch.object(fsworker, "call", call)
+        p.start()
+        self.addCleanup(p.stop)
+        self.same = mock.patch.object(gate.os, "fstat", lambda fd: mock.Mock(st_dev=1, st_ino=7))
+
+    def gate(self, mode="prevent", cfg=None):
         libc = mock.Mock()
         with mock.patch.object(gate, "_libc", lambda: libc):
-            g = gate.Gate({}, mode=mode)
+            g = gate.Gate(cfg or {}, mode=mode)
         g.zones = {}
-        g.tops = ["/tmp"]
+        g.tops = ["/tmp", "/srv/app"]
         self.answers = []
         g._respond = lambda efd, allow: self.answers.append(allow)
         return g
 
     def run_from(self, g, path, pid=1):
-        with open(os.devnull, "rb") as f, mock.patch.object(gate, "_fd_path", lambda fd: path):
+        g.queue.clear()
+        with open(os.devnull, "rb") as f, mock.patch.object(gate, "_fd_path", lambda fd: path), self.same:
             g.handle(f.fileno(), pid)
         return self.answers[-1], (g.queue[-1]["action"] if g.queue else None)
 
-    def test_a_week_learning_and_then_only_the_learned_runs(self):
-        self.state(since=time.time() - 3 * DAY)
+    def test_what_only_root_put_there_is_learned(self):
+        self.state(3)
         g = self.gate()
-        self.assertEqual(self.run_from(g, "/tmp/app/helper"), (True, "would_deny"))
-        self.assertEqual(self.run_from(g, "/tmp/app/helper", pid=2), (False, "denied"))       # el de siempre, como siempre
+        self.assertEqual(self.run_from(g, self.TOOL), (True, "learned"))
+        self.assertEqual(self.run_from(g, self.TOOL), (True, None))                            # ya lo sabe
+        self.assertEqual(self.run_from(g, self.TOOL, pid=2), (False, "denied"))                # el de siempre, como siempre
         gate._save_status(g)
-        st = json.loads(Path(gate._state_path()).read_text())
-        self.assertEqual(st["apart"]["habits"], [["app.service", "/tmp/app/helper"]])
-        st["apart"]["since"] = time.time() - (gate.OBSERVE_DAYS + 1) * DAY
-        config.write_json(gate._state_path(), st)
+        self.assertEqual((self.saved()["apart"]["habits"], self.saved()["apart"]["pending"]), ([[WEB, self.TOOL]], []))
+        self.state(8, habits=self.saved()["apart"]["habits"])
         g = self.gate()
         g.load_policy()                                                                        # cambió la configuración
-        self.assertEqual(self.run_from(g, "/tmp/app/helper")[0], True)
-        self.assertEqual(len(g.queue), 0)                                                      # aprendido: ni se anota
-        self.assertEqual(self.run_from(g, "/tmp/app/otro"), (False, "denied"))
-        self.assertEqual(self.run_from(g, "/tmp/app/helper", pid=2), (False, "denied"))        # de su servicio, no de todos
+        self.assertEqual(self.run_from(g, self.TOOL), (True, None))
+        self.assertEqual(self.run_from(g, "/srv/app/bin/otro"), (False, "denied"))
+        for pid in (2, 3):                                                                     # de su servicio, no de todos
+            self.assertEqual(self.run_from(g, self.TOOL, pid=pid), (False, "denied"))
 
-    def test_the_week_starts_with_the_first_run_and_survives_a_restart(self):
+    def test_what_others_can_write_runs_that_week_and_waits_for_a_person(self):
+        self.state(3)
         g = self.gate()
-        self.assertTrue(g.apart.learning())
+        self.assertEqual(self.run_from(g, self.DROP), (True, "pending"))
+        self.assertAlmostEqual(g.queue[-1]["until"], time.time() + 4 * DAY, delta=60)
+        self.assertEqual(self.run_from(g, self.DROP), (True, None))                            # dicho, como mucho una vez por hora
+        with mock.patch.object(gate, "APART_SAID_S", 0.0):
+            self.assertEqual(self.run_from(g, self.DROP), (True, "pending"))
+        self.assertEqual((g.apart.habits, g.apart.pending), (set(), {(WEB, self.DROP)}))
+        self.assertEqual((g.counts["would_deny"], g.counts["denied"]), (3, 0))
         gate._save_status(g)
-        self.assertEqual(self.gate().apart.since, g.apart.since)
-        for bad in (None, 7, {"since": "x", "habits": 3}, {"since": time.time() + DAY}, {"since": -1, "habits": [1, ["a"]]}):
-            a = gate.Apart(bad)
-            self.assertTrue(a.learning())
-            self.assertLessEqual(a.since, time.time())
-            self.assertEqual(a.habits, set())
+        self.state(8, pending=self.saved()["apart"]["pending"])
+        g = self.gate()
+        self.assertEqual(self.run_from(g, self.DROP), (False, "denied"))
+        self.assertTrue(gate.accept_habit(f"{WEB}|{self.DROP}"))
+        self.assertTrue(gate.accept_habit(f"{WEB}|{self.DROP}"))
+        self.assertEqual(config.load_config()["gate"]["allow"], [{"unit": "app.service", "path": self.DROP}])
+        self.assertEqual(self.run_from(self.gate(cfg=config.load_config()), self.DROP), (True, None))
+
+    def test_only_an_item_of_a_service_is_accepted(self):
+        for bad in ("", "app.service", f"{WEB}|", f"{WEB}|tmp/x", "|/tmp/x", "uid:33|/tmp/x"):
+            self.assertFalse(gate.accept_habit(bad), bad)
+
+    def test_the_answer_does_not_wait_for_whose_it_is(self):
+        g, order = self.gate(), []
+        g._respond = lambda efd, allow: order.append(("answer", allow))
+        g.apart.note = lambda *a: order.append("note")
+        with open(os.devnull, "rb") as f, mock.patch.object(gate, "_fd_path", lambda fd: self.DROP):
+            g.handle(f.fileno(), 1)
+        self.assertEqual(order, [("answer", True), "note"])
+        self.assertTrue(gate.only_root_put(self.TOOL))
+        self.assertLessEqual(self.asked[-1][1], 0.5)
+
+    def test_who_could_have_put_a_file_there(self):
+        said = {}
+        with mock.patch.object(fsworker, "call", lambda req, deadline_s=0: said["is"]), self.same:
+            for rows, want in ((owned("/srv/a/b"), True), (owned("/srv/a/b", uid=33), False), (owned("/srv/a/b", mode=0o775), False),
+                               (owned("/srv/a/b", top=0o1777), False), (owned("/srv/a/b", mode=0o757), False),
+                               ([*owned("/srv/a/b"), ["/x", None, "gone"]], False), (owned("/srv/a/b", ino=8), False), ([], False)):
+                said["is"] = ({"chain": rows}, b"")
+                self.assertEqual(gate.only_root_put("/srv/a/b", 5), want, rows)
+            for none in (None, (None, b"")):
+                said["is"] = none
+                self.assertFalse(gate.only_root_put("/srv/a/b", 5))
+            said["is"] = ({"chain": [["/srv/a/b"]]}, b"")
+            before = vitals.silenced_status(50)["total"]
+            self.assertFalse(gate.only_root_put("/srv/a/b", 5))
+            self.assertEqual(vitals.silenced_status(50)["total"], before + 1)
+
+    def test_the_week_is_observed_time_whatever_the_clock_says(self):
+        self.state(3)
+        for jump in (-400 * DAY, 400 * DAY):
+            with mock.patch.object(gate.time, "time", lambda at=time.time() + jump: at):
+                a = gate.Apart(self.saved()["apart"])
+                self.assertTrue(a.learning())
+                self.assertAlmostEqual(a.elapsed(), 3 * DAY, delta=60)
+        with mock.patch.object(gate.time, "monotonic", lambda at=time.monotonic() + 5 * DAY: at):
+            self.assertFalse(a.learning())                                                     # y se cumple sin reiniciar el gate
+        self.assertFalse(gate.Apart({"week": obstime.mark(-8 * DAY), "done": 0}).learning())
+
+    def test_the_week_starts_once(self):
+        first = gate.Apart(None)
+        self.assertTrue(first.begins and first.learning())
+        self.assertAlmostEqual(first.elapsed(), 0, delta=5)
+        ahead = {"e": obstime.mark()["e"], "o": obstime.mark(DAY)["o"]}
+        for st in ({"week": ahead}, {"since": time.time() + DAY}, {"week": None, "habits": 3}, {"done": -1}, {"done": "x"},
+                   {"done": float("nan")}, {"done": True, "week": 7}, {"habits": [1, ["a"]], "pending": "x"}):
+            a = gate.Apart(st)
+            self.assertFalse(a.begins or a.learning(), st)
+            self.assertEqual((a.habits, a.pending), (set(), set()))
+        self.assertAlmostEqual(gate.Apart({"week": ahead, "done": 3 * DAY}).elapsed(), 3 * DAY, delta=60)
+
+    def test_another_observed_clock_goes_on_from_what_was_saved(self):
+        self.state(3)
+        obstime._cache.clear()
+        os.unlink(obstime._path())
+        a = gate.Apart(self.saved()["apart"])
+        self.assertAlmostEqual(a.elapsed(), 3 * DAY, delta=60)
+        self.assertAlmostEqual(obstime.elapsed(a.dump()["week"]), 3 * DAY, delta=60)
+
+    def test_the_beginning_is_written_at_once(self):
+        g = self.gate()
+        gate._begin_week(g)
+        self.assertEqual(self.saved()["apart"]["done"], 0)
+        self.assertAlmostEqual(obstime.elapsed(self.saved()["apart"]["week"]), 0, delta=60)
+        self.assertFalse(self.gate().apart.begins)                                             # el siguiente sigue la misma
+        with mock.patch.object(config, "write_json", side_effect=AssertionError("dos veces")):
+            gate._begin_week(g)
+        g.apart.begins = True
+        with mock.patch.object(config, "write_json", side_effect=OSError(28, "lleno")):
+            gate._begin_week(g)
+        self.assertTrue(g.apart.begins)                                                        # va con el estado, que lo reintenta
+        with mock.patch.object(config, "disk_resting", lambda: True), \
+                mock.patch.object(config, "write_json", side_effect=AssertionError("en reposo")):
+            gate._begin_week(g)
+
+    def test_the_service_writes_it_before_the_slow_part_of_its_start(self):
+        import inspect
+        src = inspect.getsource(gate.run_service)
+        self.assertLess(src.index("_begin_week(g)"), src.index("g.bpf_sync()"))
+
+    def test_what_goes_of_the_week_is_saved_as_it_goes(self):
+        a = gate.Apart({"done": 0})
+        before = a.stamp()
+        with mock.patch.object(gate.time, "monotonic", lambda at=time.monotonic() + 5 * 3600: at):
+            self.assertNotEqual(a.stamp(), before)
+            self.assertAlmostEqual(a.dump()["done"], 5 * 3600, delta=60)
+        g = self.gate()
+        gate._save_status(g)
+        with mock.patch.object(config, "write_json", side_effect=AssertionError("igual")):
+            gate._save_status(g)
+        g.apart.pending.add((WEB, "/tmp/z"))
+        gate._save_status(g)
+        self.assertEqual(self.saved()["apart"]["pending"], [[WEB, "/tmp/z"]])
 
     def test_a_gate_that_only_observes_learns_nothing(self):
         g = self.gate("observe")
-        self.assertEqual(self.run_from(g, "/tmp/app/helper"), (True, "would_deny"))
-        self.assertEqual(g.apart.habits, set())
+        self.assertEqual(self.run_from(g, self.TOOL), (True, "would_deny"))
+        self.assertEqual((g.apart.habits, g.apart.pending), (set(), set()))
 
     def test_a_malicious_hash_is_denied_and_never_learned(self):
         g = self.gate()
         g.policy.deny_sha256 = {"a" * 64}
         g.policy.sha256 = lambda fd: "a" * 64
-        self.assertEqual(self.run_from(g, "/tmp/app/helper"), (False, "denied"))
-        self.assertEqual(g.apart.habits, set())
+        self.assertEqual(self.run_from(g, self.TOOL), (False, "denied"))
+        self.assertEqual((g.apart.habits, g.apart.pending), (set(), set()))
 
-    def test_the_habits_have_a_ceiling(self):
-        a = gate.Apart()
-        w = {"kind": "service", "unit": "app.service", "cgroup": WEB}
-        with mock.patch.object(gate, "APART_HABITS_MAX", 3):
-            self.assertTrue(all(a.lets(f"/tmp/h{i}", w) for i in "abcde"))
-        self.assertEqual(len(a.habits), 3)
+    def test_each_service_has_its_own_room(self):
+        g = self.gate()
+        with mock.patch.object(gate, "APART_EACH", 3):
+            got = [self.run_from(g, f"/tmp/{i}/run")[1] for i in range(6)]
+            self.assertEqual(got, ["pending"] * 4 + [None] * 2)                                # la cuarta dice que no caben más
+            self.assertEqual(self.run_from(g, "/srv/app/bin/otra"), (True, None))              # corre, y no se aprende
+            self.assertEqual(self.run_from(g, self.TOOL, pid=3), (True, "learned"))            # el sitio de los demás, intacto
+            g2 = gate.Apart(json.loads(json.dumps(g.apart.dump())))
+            self.assertEqual(g2.note("/srv/app/bin/otra", {"kind": "service", "cgroup": WEB})["full"], True)
+        self.assertEqual((len(g.apart.pending), g.apart.habits), (3, {(API, self.TOOL)}))
+        with mock.patch.object(gate, "APART_UNITS", 2):
+            self.assertTrue(g.apart.note("/srv/x", {"kind": "service", "cgroup": "b.slice/b.service"})["full"])
+        self.assertTrue(gate.Apart().note("/srv/" + "x" * 600, {"kind": "service", "cgroup": WEB})["full"])
 
-    def test_the_kernel_program_waits_for_the_week_and_for_who_learned(self):
+    def test_one_alone_is_not_something_general(self):
+        g = self.gate()
+        g.apart._done = 8 * DAY
+        for i in range(5 * gate.AVALANCHE):
+            self.assertEqual(self.run_from(g, f"/tmp/h{i}"), (False, "denied"))
+        for pid in (2, 3):
+            self.run_from(g, "/tmp/uno", pid=pid)
+        self.assertEqual(g.mode, "prevent")
+        for i in range(gate.AVALANCHE_EACH):
+            self.run_from(g, f"/tmp/g{i}", pid=2)
+            self.run_from(g, f"/tmp/g{i}", pid=3)
+        self.assertEqual(g.mode, "observe")                                                    # varios, con varias cada uno: sí
+
+    def test_a_rule_with_a_name_is_for_the_unit_of_this_system(self):
+        zone = {"kind": "dir", "name": "/tmp"}
+        for unit, here, inside in (("nginx.service", False, True), (INNER, True, False), ("system.slice/nginx.service", False, True)):
+            pol = gate.Policy({"gate": {"allow": [{"unit": unit, "path": "/tmp/x"}]}}, admins=set())
+            self.as_pid(4, INNER)
+            self.assertEqual(gate.decide("/tmp/x", 2, zone, pol)[0], here, unit)
+            deny, why, _w = gate.decide("/tmp/x", 4, zone, pol)
+            self.assertEqual(deny, inside, unit)
+            self.assertTrue(not deny or INNER in why, why)
+        self.as_pid(5, "lxc.payload.uno/system.slice/nginx.service")                            # un sistema entero en un contenedor
+        self.as_pid(6, "system.slice/lxc@uno.service/lxc.payload.uno/system.slice/nginx.service")
+        for unit, runs in (("nginx.service", []), ("lxc@uno.service", []), ("lxc.payload.uno/system.slice/nginx.service", [5])):
+            pol = gate.Policy({"gate": {"allow": [{"unit": unit, "path": "/tmp/x"}]}}, admins=set())
+            self.assertEqual([p for p in (5, 6) if not gate.decide("/tmp/x", p, zone, pol)[0]], runs, unit)
+        pol = gate.Policy({}, admins=set())
+        pol.learned = {("system.slice/nginx.service", "/tmp/x")}
+        self.assertEqual([gate.decide("/tmp/x", pid, zone, pol)[0] for pid in (2, 4)], [False, True])
+
+    def test_the_kernel_program_waits_for_the_week_and_for_what_it_would_decide(self):
         running = [("system.slice/nginx.service", "nginx.service"), (WEB, "app.service"), ("b.slice/b.service", "b.service")]
         a = gate.Apart()
-        self.assertEqual(a.held(running), {"app.service", "b.service"})
-        a.habits, a.since = {("app.service", "/tmp/x")}, time.time() - 8 * DAY
-        self.assertEqual(a.held(running), {"app.service"})
+        self.assertEqual(a.held(running, ["/tmp"]), {WEB, "b.slice/b.service"})
+        a = gate.Apart({"done": 8 * DAY, "habits": [[WEB, "/run/user/0/x"]], "pending": [["b.slice/b.service", "/tmp/x"]]})
+        self.assertEqual(a.held(running, ["/tmp", "/run/user/0"]), {WEB})
+        for zones in ([], ["/tmp"], ["/run/us"]):
+            self.assertEqual(a.held(running, zones), set(), zones)
 
     def test_the_backend_sync_leaves_them_out(self):
+        self.state(8, habits=[[WEB, "/dev/shm/x"], [API, "/srv/app/x"]])
         g = self.gate()
+        g.zones = {1: {"fs": "tmpfs", "kind": "tmpfs", "path": "/dev/shm"}, 2: {"kind": "dir", "path": "/srv/app"}}
         g.cfg = {"gate": {"mode": "prevent", "backend": "bpf-lsm"}}
         g.bpf, asked = mock.Mock(), []
-        with mock.patch.object(unitpath, "running", lambda root, levels: [(WEB, "app.service")]), \
+        with mock.patch.object(unitpath, "running", lambda root, levels: [(WEB, "app.service"), (API, "api.service")]), \
                 mock.patch.object(gate, "service_cgroups", lambda skip=None, root=None: asked.append(skip) or {}), \
                 mock.patch.object(g, "_kernel_users", lambda: []), mock.patch.object(g, "_bpf_pin", lambda: None):
             g.bpf_sync()
-        self.assertEqual(asked, [{"app.service"}])
+        self.assertEqual(asked, [{WEB}])
 
-    def test_the_status_says_until_when(self):
-        at = time.time() - 2 * DAY
-        self.state(since=at, habits=[["app.service", "/tmp/app/helper"]])
-        self.assertTrue(gate_cli._covered(("app.service", "/tmp/app/helper"), {"allow": []}))
-        self.assertFalse(gate_cli._covered(("app.service", "/tmp/app/otro"), {"allow": []}))
+    def event(self, action="pending", cgroup=WEB, path=None, **kw):
+        unit = cgroup.rsplit("/", 1)[-1]
+        return {"at": time.time(), "action": action, "path": path or self.DROP, "pid": 9, "why": "w",
+                "who": {"kind": "service", "unit": unit, "cgroup": cgroup}, **kw}
+
+    def test_what_waits_is_said_high_and_accepted_by_a_person(self):
+        until = time.time() + 2 * DAY
+        day = time.strftime("%Y-%m-%d", time.gmtime(until))
+        f, full, seen = gate.findings([self.event(until=until), self.event(until=until), self.event(full=True, until=until),
+                                       self.event("learned")]) + [None]
+        self.assertEqual((f["kind"], f["sev"], f["set"], f["item"], f["target"]["unit"]),
+                         ("gate_pending", "high", "gate_habit", f"{WEB}|{self.DROP}", "app.service"))
+        self.assertIn(day, f["detail"])
+        self.assertIn(f"arx gate allow {self.DROP} --unit app.service", f["why"])
+        self.assertEqual((full["kind"], full.get("set")), ("gate_pending", None))
+        self.assertIn(str(gate.APART_EACH), full["detail"])
+        self.assertIn(b'"action": "pending"', gate.WAKE_ACTIONS)
+        entry = {"set": f["set"], "item": f["item"], "detail": f["detail"], "kind": f["kind"]}
+        from arx.modules.response import findings_store
+        with mock.patch.object(findings_store, "load_findings", lambda: {"abc": dict(entry)}):
+            self.assertIsNone(response.accept("abc", by="ai"))
+            self.assertFalse((config.load_config() or {}).get("gate"))
+            self.assertTrue(response.accept("abc", by="ana").startswith("✓"))
+        self.assertEqual(config.load_config()["gate"]["allow"], [{"unit": "app.service", "path": self.DROP}])
+
+    def test_the_same_name_inside_and_outside_are_two(self):
+        host = "system.slice/nginx.service"
+        got = gate.findings([self.event("denied", host), self.event("denied", INNER)])
+        self.assertEqual([f["target"]["unit"] for f in got], ["nginx.service", None])
+        self.assertIn(INNER, got[1]["detail"])
+        self.assertEqual(len({f["fp_key"] for f in got}), 2)
+        with open(gate.events_path(), "w", encoding="utf-8", newline="\n") as out:
+            out.writelines(json.dumps(e) + "\n" for e in (self.event("denied", host), self.event("pending", INNER), self.event("learned")))
+        self.assertEqual(gate_cli._observed_habits(), {(host, self.DROP): 1, (INNER, self.DROP): 1})
+        self.assertEqual([gate_cli._habit_rule(u, "/tmp/x")["unit"] for u in (host, WEB, INNER)], ["nginx.service", "app.service", INNER])
+        for unit, want in (("nginx.service", [True, False]), (INNER, [False, True])):
+            s = {"allow": [{"unit": unit, "path": "/tmp/x"}]}
+            self.assertEqual([gate_cli._covered((u, "/tmp/x"), s) for u in (host, INNER)], want)
+        self.assertTrue(gate_cli._covered((WEB, "/tmp/x"), {"allow": [], "learned": {(WEB, "/tmp/x")}}))
+
+    def status(self, allow=()):
         said = []
         with mock.patch("builtins.print", lambda *a, **k: said.append(" ".join(map(str, a)))), \
-                mock.patch.object(gate, "settings", lambda cfg=None: {**SETTINGS, "mode": "prevent"}):
+                mock.patch.object(gate, "settings", lambda cfg=None: {**SETTINGS, "mode": "prevent", "allow": list(allow)}):
             gate_cli.run(mock.Mock(gate_cmd="status"))
-        until = time.strftime("%Y-%m-%d", time.gmtime(at + gate.OBSERVE_DAYS * DAY))
-        self.assertTrue([ln for ln in said if "aprendiendo" in ln and until in ln and "1 costumbre" in ln], said)
+        return said
+
+    def test_the_status_says_until_when_and_what_waits(self):
+        self.state(2, habits=[[WEB, self.TOOL]], pending=[[WEB, self.DROP], [INNER, "/tmp/y"]])
+        with open(gate.events_path(), "w", encoding="utf-8", newline="\n") as out:
+            out.write(json.dumps(self.event()) + "\n")
+        until = time.strftime("%Y-%m-%d", time.gmtime(time.time() + 5 * DAY))
+        said = self.status()
+        self.assertTrue([ln for ln in said if "aprendiendo" in ln and until in ln and "1 aprendidas, 2 esperan" in ln], said)
+        for want in (f"arx gate allow {self.DROP} --unit app.service", f"arx gate allow /tmp/y --unit {INNER}"):
+            self.assertTrue([ln for ln in said if ln.strip() == want], said)
+        self.assertFalse([ln for ln in said if "denegaría" in ln], said)                       # lo que espera no se cuenta dos veces
+        said = self.status(allow=[{"unit": "app.service", "path": self.DROP}, {"unit": INNER, "path": "/tmp/y"}])
+        self.assertTrue([ln for ln in said if "0 esperan" in ln], said)
+        self.assertFalse([ln for ln in said if "en espera" in ln], said)
+        self.state(8, pending=[[WEB, self.DROP]])
+        self.assertFalse([ln for ln in self.status() if "aprendiendo" in ln or "en espera" in ln])
 
 
 SETTINGS = gate.settings({})

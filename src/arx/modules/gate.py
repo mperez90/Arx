@@ -58,7 +58,7 @@ import sys
 import threading
 import time
 
-from arx import config, runcmd, tpmseal
+from arx import config, obstime, runcmd, tpmseal
 from arx.i18n import tr
 from arx.modules import procid, statsig, unitpath, vitals
 from arx.textio import textlines, textread
@@ -126,9 +126,15 @@ MAX_DIR_MARKS = 4000           # directorios de /tmp y /var/tmp marcados uno a u
 AVALANCHE = 20                 # costumbres DISTINTAS denegadas en AVALANCHE_S…
 AVALANCHE_UNITS = 3            # …de al menos tantos servicios o contenedores: algo general (una actualización que lo
 AVALANCHE_S = 60               # rompió todo), no un atacante en un servicio repitiendo su exec (revisión de seguridad)
+AVALANCHE_EACH = 8             # lo que cuenta como mucho cada uno: algo general son varios con varias
 HASH_MAX_BYTES = 32 * 1024 * 1024
 OBSERVE_DAYS = 7
-APART_HABITS_MAX = 500         # costumbres aprendidas de los servicios de otros slices
+WEEK_S = OBSERVE_DAYS * 86400.0
+APART_EACH = 64                # programas distintos que se apuntan de cada servicio de otro slice en su semana…
+APART_UNITS = 256              # …y de cuántos servicios
+APART_SHAPE_MAX = 512
+NOTE_BUDGET_S = 0.25           # lo que se espera por saber de quién es un fichero que ya corre; si no contesta, no se aprende
+APART_SAID_S = 3600.0          # lo mismo que espera a que lo acepten, otra vez al registro como pronto en esto
 EVENTS_MAX_BYTES = 8 * 1024 * 1024
 ROOT_DIRS = ("/tmp", "/var/tmp")
 TMPFS_POINTS = ("/tmp", "/var/tmp", "/dev/shm", "/run/lock")
@@ -341,15 +347,17 @@ class Policy:
         self.allow = s["allow"]
         self.deny_sha256 = s["deny_sha256"]
         self.immutable = set(s["immutable"])
-        self.learned: set[tuple[str, str]] = set()   # (unidad, forma de la ruta) aprendidas (`Apart`)
+        self.learned: set[tuple[str, str]] = set()   # (ruta de la unidad, forma de la ruta) aprendidas (`Apart`)
         self.admins = read_admins() if admins is None else admins
         self._hashes: collections.OrderedDict = collections.OrderedDict()
 
     def allowed(self, path: str, unit: str | None, digest, uid: int | None = None) -> bool:
+        """`unit`: la ruta del cgroup de su unidad. Una regla con un nombre es de la unidad de este sistema; la de uno que
+        corre dentro se escribe con su ruta (`unitpath.named`)."""
         if self.learned and unit and (unit, shape(path)) in self.learned:
             return True
         for a in self.allow:
-            if a.get("unit") and a["unit"] != unit:
+            if a.get("unit") and not (unit and unitpath.named(a["unit"], unit)):
                 continue
             if a.get("uid") is not None and a.get("uid") != uid:
                 continue
@@ -394,40 +402,129 @@ class Policy:
 
 
 class Apart:
-    """Los servicios que no están en system.slice (web.slice/app.service) y su semana de aprendizaje, que empieza la primera
-    vez que corre este gate. Si ya impedía, durante OBSERVE_DAYS lo que ejecutan desde una zona escribible corre, se anota
-    y se aprende (servicio y forma de la ruta); después, lo aprendido sigue y lo nuevo se niega. Un gate que solo observa
-    no aprende: sus costumbres las revisa quien pasa a impedir, como las demás. Un hash maligno no se aprende nunca."""
+    """Los servicios que no están en system.slice (web.slice/app.service) y su semana: OBSERVE_DAYS de tiempo observado
+    (obstime) desde la primera vez que corre este gate, diga lo que diga el reloj. Si ya impedía, mientras dura corre lo que
+    después se negaría, y de cada servicio se apunta qué es:
+
+      · lo que solo root pudo dejar donde está: se aprende, y sigue corriendo después;
+      · lo demás (algo de /tmp, de un directorio donde escribe el propio servicio): se avisa, y espera a que lo acepte una
+        persona (`arx accept`, `arx gate allow`). Sin eso, después de la semana se niega.
+
+    Un servicio es la ruta del cgroup de su unidad, y cada uno tiene su propio cupo (APART_EACH). Un gate que solo observa no
+    aprende: sus costumbres las revisa quien pasa a impedir, como las demás. Un hash maligno no corre nunca."""
 
     def __init__(self, st: dict | None = None):
         d = st if isinstance(st, dict) else {}
-        now, since = time.time(), d.get("since")
-        self.since = float(since) if isinstance(since, (int, float)) and 0 < since <= now else now
-        rows = d.get("habits")
-        self.habits = {(str(h[0]), str(h[1])) for h in (rows if isinstance(rows, list) else [])
-                       if isinstance(h, list) and len(h) == 2}
+        self.begins = not d            # la semana empieza ahora
+        # lo que va de semana: su marca y lo que se había cumplido al guardar, lo que más diga. Sin ninguna de las dos que
+        # valga, ya pasó: solo empieza una vez
+        known = [float(x) for x in (d.get("done"), obstime.elapsed(d.get("week")))
+                 if isinstance(x, (int, float)) and not isinstance(x, bool) and x >= 0]
+        self._done = 0.0 if self.begins else max(known, default=WEEK_S)
+        self._from = time.monotonic()
+        self.habits = self._rows(d.get("habits"))
+        self.pending = self._rows(d.get("pending"))
+        self._each = collections.Counter(u for u, _ in self.habits | self.pending)
+        self._said: dict = {}
 
-    def learning(self, now: float | None = None) -> bool:
-        return (time.time() if now is None else now) - self.since < OBSERVE_DAYS * 86400
+    @staticmethod
+    def _rows(rows) -> set[tuple[str, str]]:
+        return {(str(h[0]), str(h[1])) for h in (rows if isinstance(rows, list) else [])
+                if isinstance(h, list) and len(h) == 2}
 
-    def lets(self, path: str, w: dict) -> bool:
-        """¿Esta negación se queda en aprenderla?"""
-        if w.get("kind") != "service" or w.get("rule") == "hash" or not self.learning() or \
-                not unitpath.apart(w.get("cgroup")):
-            return False
-        if len(self.habits) < APART_HABITS_MAX:
-            self.habits.add((str(w.get("unit")), shape(path)))
-        return True
+    def elapsed(self) -> float:
+        return self._done + time.monotonic() - self._from
 
-    def held(self, running: list[tuple[str, str]]) -> set[str]:
-        """Los servicios de otros slices que el programa del núcleo aún no puede llevar: todos mientras se aprende; después,
-        los que aprendieron algo (el núcleo no sabe de rutas; los decide fanotify)."""
+    def left(self) -> float:
+        return max(0.0, WEEK_S - self.elapsed())
+
+    def learning(self) -> bool:
+        return self.left() > 0
+
+    def until(self) -> float:
+        """La hora de pared a la que acaba, si todo sigue encendido: para decirla."""
+        return time.time() + self.left()
+
+    def lets(self, w: dict) -> bool:
+        """¿Corre esta vez, aunque la política lo negaría?"""
+        return w.get("kind") == "service" and w.get("rule") != "hash" and self.learning() and \
+            unitpath.apart(w.get("cgroup"))
+
+    def note(self, path: str, w: dict, efd: int = -1) -> dict | None:
+        """Apunta lo que acaba de correr. Devuelve lo que hay que dejar en el registro, o None si ya está dicho."""
+        key = (str(service_of(w)), shape(path))
+        if key in self.habits:
+            return None
+        if key not in self.pending:
+            unit = key[0]
+            if self._each[unit] >= APART_EACH or len(key[1]) > APART_SHAPE_MAX or \
+                    not self._each[unit] and len(self._each) >= APART_UNITS:
+                return self._once((unit, None), {"action": "pending", "full": True})
+            self._each[unit] += 1
+            if only_root_put(path, efd):
+                self.habits.add(key)
+                return {"action": "learned"}
+            self.pending.add(key)
+        return self._once(key, {"action": "pending"})
+
+    def _once(self, key: tuple, event: dict) -> dict | None:
+        now, last = time.monotonic(), self._said.get(key)
+        if last is not None and now - last < APART_SAID_S:
+            return None
+        if len(self._said) >= 4096:
+            self._said.clear()
+        self._said[key] = now
+        return {**event, "until": round(self.until())}
+
+    def held(self, running: list[tuple[str, str]], kernel_zones=()) -> set[str]:
+        """Las rutas de los servicios de otros slices que el programa del núcleo aún no puede llevar: todos en su semana;
+        después, los que aprendieron algo de una zona que él decide (no sabe de rutas; los decide fanotify)."""
         if self.learning():
-            return {unit for path, unit in running if unitpath.apart(path)}
-        return {unit for unit, _shape in self.habits}
+            return {path for path, _unit in running if unitpath.apart(path)}
+        tops = tuple(z.rstrip("/") + "/" for z in kernel_zones)
+        return {unit for unit, sh in self.habits if tops and sh.startswith(tops)}
+
+    def stamp(self) -> tuple:
+        """Cuándo hay algo que guardar: lo apuntado, y cada cuatro horas de la semana, lo que va de ella."""
+        return len(self.habits), len(self.pending), int(min(self.elapsed(), WEEK_S) // 14400)
 
     def dump(self) -> dict:
-        return {"since": self.since, "habits": [list(h) for h in sorted(self.habits)]}
+        done = self.elapsed()
+        return {"week": obstime.mark(-done), "done": round(done), "habits": [list(h) for h in sorted(self.habits)],
+                "pending": [list(h) for h in sorted(self.pending)]}
+
+
+def only_root_put(path: str, efd: int = -1) -> bool:
+    """¿Solo root pudo dejar ese fichero ahí? El fichero y cada directorio hasta la raíz son suyos y nadie más escribe en ellos.
+    Lo que no se puede mirar, o no es lo que se está ejecutando (`efd`), no se da por bueno. Por el trabajador con plazo."""
+    from arx.modules import fsworker
+    try:
+        said = fsworker.call({"op": "chain", "path": path}, deadline_s=NOTE_BUDGET_S)
+        got = ((said or ({},))[0] or {}).get("chain") or []
+        st = got[0][1] if got else None
+        if efd >= 0 and st:
+            real = os.fstat(efd)
+            if (real.st_dev, real.st_ino) != (st["dev"], st["ino"]):
+                return False   # una ruta de otro espacio de montajes
+        return bool(got) and all(x[1] and x[1]["uid"] == 0 and not x[1]["mode"] & 0o022 for x in got)
+    except (OSError, LookupError, TypeError) as err:
+        vitals.swallowed("gate.only_root_put", err)
+        return False
+
+
+def accept_habit(item: str) -> bool:
+    """«Que este servicio ejecute esto es normal», dicho por una persona: queda como un permiso suyo, y vale desde ya."""
+    unit, sep, sh = str(item).partition("|")
+    if not (sep and unit.endswith(".service") and sh.startswith("/")):
+        return False
+    rule = {"unit": unitpath.label(unit), "path": sh}
+    with config.locked():
+        cfg = config.load_config() or {}
+        allow = cfg.setdefault("gate", {}).setdefault("allow", [])
+        if rule not in allow:
+            allow.append(rule)
+            config.save_config(cfg)
+    return True
 
 
 def decide(path: str, pid: int, zone: dict, policy: Policy, fd: int = -1,
@@ -461,9 +558,11 @@ def decide(path: str, pid: int, zone: dict, policy: Policy, fd: int = -1,
     if kernel_cgroups and kernel_devs and w["kind"] == "service" and zone.get("dev") in kernel_devs and \
             _cgroup_id(_unit_cgroup(w.get("cgroup"))) in kernel_cgroups:
         return False, "", {**w, "kernel": True}
-    if policy.allowed(path, w.get("unit"), digest):
+    svc = service_of(w)
+    inside = _unit_cgroup(w.get("cgroup")) if w["kind"] == "container" else None   # la de dentro de un sistema en un LXC
+    if policy.allowed(path, svc or (inside if inside and not unitpath.on_host(inside) else None), digest):
         return False, "", w
-    who_text = w.get("unit") or tr("a container ({c})", c=w.get("container"))
+    who_text = unitpath.label(svc) if svc else tr("a container ({c})", c=w.get("container"))
     return True, tr("{who} tried to run a file from a writable place ({zone})", who=who_text,
                     zone=zone.get("name") or "?"), w
 
@@ -509,6 +608,13 @@ def _unit_cgroup(cg: str | None) -> str | None:
     """La ruta del cgroup de la unidad ([y.slice/]x.service) dentro de la de un proceso."""
     unit = unitpath.service(cg)
     return unit[0] if unit else None
+
+
+def service_of(w: dict) -> str | None:
+    """El servicio de quien ejecuta: la ruta del cgroup de su unidad. Lo que negó el núcleo trae su nombre, que es de aquí."""
+    if w.get("kind") not in (None, "service"):
+        return None
+    return _unit_cgroup(w.get("cgroup")) or w.get("unit")
 
 
 def _cgroup_id(cg: str | None) -> int | None:
@@ -876,7 +982,8 @@ class Gate:
                 print(tr("⚠ gate: bpf-lsm could not load ({e}); fanotify decides", e=self.bpf_why), flush=True)
                 return
         own = {u for a in self.policy.allow if (u := a.get("unit"))}
-        own |= self.apart.held(unitpath.running(bpflsm.CGROUP_ROOT, bpflsm.UNIT_LEVELS))
+        own |= self.apart.held(unitpath.running(bpflsm.CGROUP_ROOT, bpflsm.UNIT_LEVELS),
+                               [z["path"] for z in self.zones.values() if z.get("fs") == "tmpfs"])
         users = self._kernel_users()
         try:
             self.bpf.set_zones(kernel_zone_devs(self.zones))
@@ -1735,13 +1842,20 @@ class Gate:
                 deny, why = False, why + tr(" (decided too late: allowed)")
         except Exception as e:  # cualquier error permite: el gate nunca es la causa de una caída
             deny, why = False, f"error: {type(e).__name__}"
-        block = deny and self.mode == "prevent" and not self.apart.lets(path, w)
+        lets = deny and self.mode == "prevent" and self.apart.lets(w)
+        block = deny and self.mode == "prevent" and not lets
         if block:
             self._avalanche(start, w, path)   # puede pasar a observar desde el SIGUIENTE; este se deniega igual
         self._respond(efd, not block)
         self.pending_since = 0.0
         self.counts["decided"] += 1
-        if deny:
+        if lets:   # ya corre: con la respuesta dada se mira si se aprende o espera a que lo acepten
+            self.counts["would_deny"] += 1
+            news = self.apart.note(path, w, efd)
+            if news:
+                self.queue.append({"at": time.time(), "path": path, "pid": pid, "who": w, "why": why, "mode": self.mode, **news})
+                self.written.set()
+        elif deny:
             self.counts["denied" if block else "would_deny"] += 1
             self.queue.append({"at": time.time(), "path": path, "pid": pid, "who": w, "why": why,
                                "action": "denied" if block else "would_deny", "mode": self.mode})
@@ -1773,17 +1887,19 @@ class Gate:
 
         Revisión de seguridad de la fase 3: contar denegaciones a secas dejaba a un atacante repetir su exec 21 veces y
         apagar el gate. Ahora: los reintentos de la misma costumbre (servicio, forma de la ruta) cuentan una vez, hacen
-        falta varios servicios o contenedores, el exec que la dispara se deniega igual y un hash maligno no se relaja
-        nunca."""
+        falta varios servicios o contenedores, cada uno con su parte (AVALANCHE_EACH: lo que haga uno solo, por mucho que
+        sea, no la dispara), el exec que la dispara se deniega igual y un hash maligno no se relaja nunca."""
         if w.get("rule") == "hash":
             return False
-        key = (w.get("unit") or w.get("container") or (f"uid:{w['uid']}" if w.get("uid") is not None else None)
-               or w.get("kind") or "?", shape(path))
+        svc = service_of(w)
+        key = ((unitpath.label(svc) if svc else None) or w.get("container") or
+               (f"uid:{w['uid']}" if w.get("uid") is not None else None) or w.get("kind") or "?", shape(path))
         self.denies.append((now, key))
         while self.denies and now - self.denies[0][0] > AVALANCHE_S:
             self.denies.popleft()
         habits = {k for _, k in self.denies}
-        if len(habits) <= AVALANCHE or len({k[0] for k in habits}) < AVALANCHE_UNITS:
+        each = collections.Counter(k[0] for k in habits)
+        if sum(min(n, AVALANCHE_EACH) for n in each.values()) <= AVALANCHE or len(each) < AVALANCHE_UNITS:
             return False
         self.mode = "observe"
         self.avalanched = time.time()
@@ -1895,12 +2011,12 @@ def service_cgroups(skip: set | None = None, root: str | None = None) -> dict[in
     """{id del cgroup de la unidad: unidad} de los servicios en marcha, en system.slice o en otro slice, a la altura que mira
     el programa (UNIT_LEVELS: x.slice/x.service y x.slice/y.slice/x.service): mira ese ancestro, así que lo de dentro de
     cada unidad (sus subgrupos, delegados o no) va con ella. Uno más hondo lo decide fanotify. Nunca los de Arx ni los que
-    tienen permisos propios (`skip`: esos los decide fanotify, que sabe de rutas)."""
+    tienen permisos propios (`skip`, por nombre o por ruta: esos los decide fanotify, que sabe de rutas)."""
     from arx.modules import bpflsm
     base = root or bpflsm.CGROUP_ROOT
     out: dict[int, str] = {}
     for path, unit in unitpath.running(base, bpflsm.UNIT_LEVELS):
-        if _OWN_UNIT_RE.match(unit) or unit in (skip or set()):
+        if _OWN_UNIT_RE.match(unit) or skip and (unit in skip or path in skip):
             continue
         try:
             out[os.stat(os.path.join(base, path)).st_ino] = unit
@@ -2295,6 +2411,7 @@ def _save_status(g: Gate) -> None:
            g.bpf is not None, g.bpf_why, len(g.kernel_cgroups()), getattr(g, "brake", None) is not None,
            getattr(g.bpf, "pinned", None), getattr(g, "bpf_pin_why", None), getattr(g, "bpf_beat_why", None),
            getattr(g, "brake_why", None), getattr(g, "brake_denied", 0),
+           g.apart.stamp() if getattr(g, "apart", None) is not None else None,
            vitals.silenced_status(0)["total"].bit_length())   # 05-B R7: al doblarse lo apartado, no en cada uno
     if getattr(g, "_saved_sig", None) == sig:
         return
@@ -2326,13 +2443,27 @@ def _save_status(g: Gate) -> None:
     g._saved_sig = sig   # solo ya escrito: un estado que no cupo se reintenta (P4)
 
 
+def _begin_week(g: Gate) -> None:
+    """La semana de los servicios de otros slices, al disco en cuanto empieza: un gate que acabe pronto no la empieza otra vez.
+    Si ahora no se puede escribir, va con el estado, que lo reintenta."""
+    if not g.apart.begins or config.disk_resting():
+        return
+    try:
+        st = config.read_json(_state_path(), {}) or {}
+        st["apart"] = g.apart.dump()
+        config.write_json(_state_path(), st)
+        g.apart.begins = False
+    except OSError as e:
+        vitals.swallowed("gate._begin_week", e)
+
+
 SESSION_EXEC_GAP_S = 30.0
 
 
 # ── el guardián despierta con lo que anota el gate (P0-2) ─────────────────────
 # Un exec de sesión desde un sitio escribible o una denegación despiertan al guardián al instante: lo decide arx-gate,
 # en otro proceso, y lo deja en gate_events.jsonl; aquí, un inotify sobre su directorio y una lectura de lo nuevo.
-WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"', b'"action": "bait"',
+WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"', b'"action": "pending"', b'"action": "bait"',
                 b'"action": "brake_denied"', b'"action": "kernel_code"')
 _wake_state: dict = {"mode": "off", "wakes": 0}
 
@@ -3123,6 +3254,7 @@ def run_service(cfg: dict | None = None) -> int:
         keeper.start_follow()
         keeper.sync()
         _limits_watch(keeper, g.stop)   # los topes y el OOM de su unidad, también si alguien los bajó
+        _begin_week(g)
         # revisión Z2: el backend y el freno, con la autoprotección ya puesta: sus mapas nacen guardados (ver _creating)
         g.bpf_sync()
         g.brake_sync()
@@ -4033,12 +4165,18 @@ def findings(events: list[dict] | None = None) -> list[dict]:
             for f in selfprotect.findings([e]):
                 groups[(f["fp_key"],)] = f
             continue
-        if action not in ("denied", "would_deny"):
+        if action not in ("denied", "would_deny", "pending"):
             continue
         w = e.get("who") or {}
-        actor = w.get("unit") or (tr("container {c}", c=w.get("container")) if w.get("container") else None) or \
+        svc = service_of(w)
+        actor = (unitpath.label(svc) if svc else None) or \
+            (tr("container {c}", c=w.get("container")) if w.get("container") else None) or \
             (tr("account {name}", name=_account_name(w.get("uid"))) if w.get("uid") is not None else "?")
         path = str(e.get("path") or "?")
+        if action == "pending":
+            f = _pending_finding(e, svc or "?", path)
+            groups[(f["fp_key"],)] = f
+            continue
         key = (action, actor, shape(path))
         g = groups.get(key)
         if g:
@@ -4053,11 +4191,36 @@ def findings(events: list[dict] | None = None) -> list[dict]:
             kind, sev = "gate_would_deny", "low"
         groups[key] = {"kind": kind, "sev": sev, "detail": detail, "why": str(e.get("why") or ""),
                        "fp_key": f"gate|{action}|{actor}|{shape(path)}",
-                       "target": {"path": path, "pid": e.get("pid"), "unit": w.get("unit"),
+                       "target": {"path": path, "pid": e.get("pid"), "unit": w.get("unit") if svc and unitpath.on_host(svc) else None,
                                   "container": w.get("container"), "count": 1, "shape": shape(path),
                                   **({"uid": w.get("uid"), "user": _account_name(w.get("uid"))}
                                      if w.get("uid") is not None else {})}}
     return list(groups.values())
+
+
+def _pending_finding(e: dict, svc: str, path: str) -> dict:
+    """Un servicio de otro slice, en su semana, ejecutó algo que no se aprende solo: corre hasta que acabe, y lo decides tú."""
+    import shlex
+
+    from arx.redact import printable
+    who, sh, until = unitpath.label(svc), shape(path), e.get("until")
+    day = time.strftime("%Y-%m-%d", time.gmtime(float(until))) if isinstance(until, (int, float)) else "?"
+    out = {"kind": "gate_pending", "sev": "high",
+           "target": {"path": path, "pid": e.get("pid"), "unit": svc.rsplit("/", 1)[-1] if unitpath.on_host(svc) else None,
+                      "service": svc, "shape": sh}}
+    if e.get("full"):
+        return {**out, "fp_key": f"gate|pending|{svc}|*",
+                "detail": tr("{who} runs more than {n} different programs from places where not only root can write; from {day} on "
+                             "they are blocked unless you allow them (the last one: {path})", who=printable(who), n=APART_EACH,
+                             day=day, path=printable(path)),
+                "why": tr("if they are yours, allow them with a pattern: arx gate allow '/path/*/name' --unit {unit}",
+                          unit=printable(who))}
+    return {**out, "fp_key": f"gate|pending|{svc}|{sh}", "set": "gate_habit", "item": f"{svc}|{sh}",
+            "detail": tr("{who} ran {path}, from a place where not only root can write; from {day} on it is blocked unless you accept "
+                         "it", who=printable(who), path=printable(path), day=day),
+            "why": tr("in its first week Arx lets it run and learns what only root could put there; this waits for you. If it is "
+                      "yours: arx accept, or arx gate allow {path} --unit {unit}", path=shlex.quote(printable(sh)),
+                      unit=shlex.quote(printable(who)))}
 
 
 def _bait_finding(e: dict) -> dict | None:

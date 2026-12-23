@@ -43,6 +43,28 @@ def apart(cg: str | None) -> bool:
     return bool(got) and not _INNER_RE.match(got[0])
 
 
+def on_host(path: str) -> bool:
+    """¿Es una unidad de este sistema, y no de otro que corre dentro (LXC, nspawn, un contenedor)? Hasta ella solo hay slices.
+    Si Arx corre dentro de uno y ve las rutas de fuera, este sistema es el suyo."""
+    from arx.modules import containers
+    own = containers.own_root()
+    if own and path.startswith(own + "/"):
+        path = path[len(own) + 1:]
+    above = path.split("/")[:-1]
+    return all(p.endswith(".slice") for p in above) and (not above or above[0] not in (ACCOUNTS, MACHINES))
+
+
+def label(path: str) -> str:
+    """Cómo se llama en un aviso y en una regla: por su nombre si es de este sistema, y si no por su ruta entera."""
+    return path.rsplit("/", 1)[-1] if on_host(path) else path
+
+
+def named(rule: str, path: str) -> bool:
+    """¿La unidad que nombra esa regla es la de este cgroup? Un nombre es de este sistema; una ruta, la de esa unidad."""
+    rule = str(rule).strip("/")
+    return rule == (path if "/" in rule else label(path))
+
+
 def running(root: str, levels=(2, 3)) -> list[tuple[str, str]]:
     """[(ruta, unidad)] de los servicios en marcha en esos niveles del árbol de cgroups; primero los de system.slice."""
     out: list[tuple[str, str]] = []
