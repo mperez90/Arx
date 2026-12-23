@@ -64,7 +64,7 @@ class TheWatchIsItsMainPid(_WithWatch):
 
     def test_its_moved_cgroup_is_told_under_its_own_unit(self):
         self.f.cgroup[700] = "/system.slice/otra.service"
-        with mock.patch.object(selfprotect, "_unit_cgroup", lambda unit: f"/system.slice/{unit}"):
+        with mock.patch.object(selfprotect, "_unit_cgroup", lambda unit, *a, **k: f"/system.slice/{unit}"):
             self.k._identity_events(selfprotect.arx_procs())
         moved = [e for e in self.k.events if e["action"] == "self_moved_cgroup"]
         self.assertEqual([(e["unit"], e["pid"]) for e in moved], [("arx-dnsearly.service", 700)])

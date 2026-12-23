@@ -145,6 +145,14 @@ class WithoutOpenat2(_Tree):
         with self.assertRaises(cgroupfs.ViewError):
             r.stat("system.slice/arx.service")
 
+    def test_with_the_mount_of_each_descriptor_it_can(self):
+        """Sin mountinfo pero con el mnt_id de cada descriptor (paso a paso, cada uno del montaje de la raíz)."""
+        r = self.root([])
+        os.unlink(os.path.join(self.d, "mountinfo"))
+        r._below = (0.0, None)
+        r.mnt = 1
+        self.assertTrue(r.checkable())
+
     def test_a_space_in_the_mount_point(self):
         os.makedirs(os.path.join(self.sl, "a b"))
         r = self.root([os.path.join(self.sl, "a b")])
@@ -155,6 +163,7 @@ class WithoutOpenat2(_Tree):
         r = self.root([])
         os.unlink(os.path.join(self.d, "mountinfo"))
         r._below = (0.0, None)
+        r.mnt = None                                                   # ni el montaje de cada descriptor
         self.assertFalse(r.checkable())
         self.assertEqual(r.read("system.slice/arx.service/cgroup.procs"), b"10\n")   # se lee, pero sin comprobar
         with mock.patch.object(selfprotect, "CGROUP_ROOT", self.d), mock.patch.object(selfprotect, "CGROUP", self.sl), \
