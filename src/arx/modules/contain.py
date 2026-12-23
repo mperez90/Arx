@@ -820,14 +820,10 @@ def plan(name: str, cfg: dict | None = None, me: dict | None = None, now: float 
         it.update(available=False, why_not=why_service, default=False)
     elif myself:
         it.update(danger="own_session", default=False)
-    elif last_admin:   # with lock, keys and groups: never by default for the last administrator
-        it.update(danger="last_admin", default=False)
-    items.append(it)
+    items.append(it)     # the last administrator: the last word below takes it out of what goes by default
     it = _item("lock", "lock", tr("lock its password and expire the account (no entry by password or by SSH key)"))
     if serves:
         it.update(available=False, why_not=why_service, default=False)
-    elif last_admin or myself:
-        it.update(danger="last_admin" if last_admin else "self", default=False)
     items.append(it)
     for k in _key_files(acc, out["notes"]):
         fps = ", ".join(k["fingerprints"][:3]) + (" …" if len(k["fingerprints"]) > 3 else "")
@@ -835,23 +831,13 @@ def plan(name: str, cfg: dict | None = None, me: dict | None = None, now: float 
                   n=len(k["fingerprints"]), fps=printable(fps) or "—")
         if k.get("link"):
             text += " " + tr("(where the link {link} leads)", link=printable(k["link"]))
-        it = _item("keys", f"keys:{k['path']}", text, path=k["path"], fingerprints=k["fingerprints"])
-        if myself or last_admin:
-            it.update(danger="self" if myself else "last_admin", default=False)
-        items.append(it)
-    admin_groups = {"sudo", "wheel", "admin"}
+        items.append(_item("keys", f"keys:{k['path']}", text, path=k["path"], fingerprints=k["fingerprints"]))
     for g in _groups_of(name, p.pw_gid):
-        it = _item("group", f"group:{g}", tr("take it out of the group {group}", group=g), group=g)
-        if (last_admin or myself) and g in admin_groups:
-            it.update(danger="last_admin" if last_admin else "self", default=False)
-        items.append(it)
+        items.append(_item("group", f"group:{g}", tr("take it out of the group {group}", group=g), group=g))
     own, shared = _sudoers_of(name)
     for f in own:
-        it = _item("sudoers", f"sudoers:{f}", tr("move {path} (its sudo rules) to the vault", path=printable(f)),
-                   path=f)
-        if last_admin or myself:
-            it.update(danger="last_admin" if last_admin else "self", default=False)
-        items.append(it)
+        items.append(_item("sudoers", f"sudoers:{f}", tr("move {path} (its sudo rules) to the vault",
+                                                          path=printable(f)), path=f))
     for f in shared:
         out["notes"].append(tr("{path} also has rules that name {name} with others: Arx does not edit it; change it "
                                "with visudo", path=printable(f), name=printable(name)))
