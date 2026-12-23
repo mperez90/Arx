@@ -170,9 +170,15 @@ class Sealed(unittest.TestCase):
             self.assertEqual((verdict, lr.plan([T], {}, 200)[1]), ("missing", {(T, 1000): 600}))
             with open(os.path.join(d, vbudget.STATE), "w") as f:
                 json.dump({"v": 1, "trees": {}, "tpm": {"kind": "plain", "nv": None, "mac": "00"}}, f)
-            with mock.patch("arx.tpmseal.state_open", return_value=("forged", {})):
-                lr, verdict = vbudget.load(logged)
-            self.assertEqual((verdict, lr.plan([T], {}, 200)[1]), ("forged", {(T, 1000): 600}))
+            loose = vbudget._clean(self.state("fixed", budgets={"1000": 5000, "1001": 5000}))
+            loose["trees"]["/otro"] = dict(loose["trees"][T])                 # y un árbol que el registro no tiene
+            for bad_verdict in ("forged", "rolled_back", "key_lost"):     # lo que trae ese fichero no cuenta
+                with mock.patch("arx.tpmseal.state_open", return_value=(bad_verdict, dict(loose))):
+                    lr, verdict = vbudget.load(logged)
+                self.assertEqual((verdict, lr.plan([T, "/otro"], {}, 200)[1]), (bad_verdict, {(T, 1000): 600}))
+            with mock.patch("arx.tpmseal.state_open", return_value=("plain", dict(loose))):
+                lr, _v = vbudget.load(logged)                                 # sin TPM: lo más prudente de los dos
+            self.assertEqual(lr.plan([T], {}, 200)[1], {(T, 1000): 600})
             bad = {"state": fixed, "root": "0" * 64}                      # una línea del registro que no cuadra
             lr, _ = vbudget.load(bad)
             self.assertEqual(lr.state["trees"], {})
@@ -248,6 +254,21 @@ class Keeper(unittest.TestCase):
             k._valuable_learn(kc)
         self.assertEqual(calls[-1]["actor_budgets"], {(T, 1000): 300})
         self.assertIn("valuable_budget_fixed", [e["action"] for e in k.events])
+
+    def test_only_what_was_stopped_is_resumed(self):
+        kc, calls = self.kc()
+        k = self.keeper(kc)
+        added = []
+        k._vt_resume_add = lambda pid, birth, until: added.append(pid)
+        k._vt_resume_due = lambda: None
+        kc.valuable_attempts = lambda: []
+        kc.valuable_dir_attempts = lambda: []
+        kc.valuable_stops = lambda: [{"uid": 0, "tree": T, "pid": p, "sig": sig, "birth": 5, "until": 9}
+                                     for p, sig in ((1, 19), (2, 9), (3, 0))]
+        from arx.modules import selfprotect
+        k._valuable_learn = lambda kc_: None
+        selfprotect.Keeper._valuable_tick(k, kc)
+        self.assertEqual(added, [1])                                  # lo terminado o negado, no
 
     def test_closing_a_window_says_what_its_session_changed(self):
         kc, calls = self.kc(used={T: 42})

@@ -1496,6 +1496,61 @@ class Resume(unittest.TestCase):
         self.assertEqual(bl.SEC_HOOKS["ioctl32"], "bpf_lsm_file_ioctl_compat")
 
 
+class BtrfsSubvolumes(unittest.TestCase):
+    """En btrfs la raíz de todo subvolumen es el inodo 256 y el superbloque es uno: la raíz de un árbol vale solo en su
+    subvolumen (btrfs_inode.root->anon_dev)."""
+    BOFF = {**OFF, "btrfs_vfs_inode": 64, "btrfs_root": 8, "btrfs_anon_dev": 16}
+
+    def fs(self):
+        fs = Fs()
+        fs.code = {name: kshield.valuable_program(self.BOFF, FDS, kind, arg)
+                   for name, (_f, kind, arg) in kshield.VALUABLE_HOOKS.items()}
+        return fs
+
+    def subvol(self, fs, d, anon):
+        """El dentry `d` es de un subvolumen con ese anon_dev: su inodo, dentro de un btrfs_inode."""
+        inode = fs.vm.get(d + OFF["d_inode"], 8)
+        root = fs.vm.alloc(64)
+        fs.vm.put(root + self.BOFF["btrfs_anon_dev"], 4, anon)
+        fs.vm.put(inode - self.BOFF["btrfs_vfs_inode"] + self.BOFF["btrfs_root"], 8, root)
+
+    def test_the_tree_root_counts_only_in_its_subvolume(self):
+        fs = self.fs()
+        tino = fs.vm.get(fs.vm.get(fs.tree + OFF["d_inode"], 8) + OFF["i_ino"], 8)
+        fs.vm.update(3, struct.pack("<QQ", tino, DEV), struct.pack("<II", 1, 41))     # el árbol, del subvolumen 41
+        self.subvol(fs, fs.tree, 41)
+        fs.unlink(fs.dentry(fs.tree))
+        self.assertEqual(fs.spent(), 1)
+        other = fs.dir(fs.root)                                       # otra raíz con el mismo inodo, otro subvolumen
+        fs.vm.put(fs.vm.get(other + OFF["d_inode"], 8) + OFF["i_ino"], 8, tino)
+        self.subvol(fs, other, 42)
+        fs.unlink(fs.dentry(other))
+        self.assertEqual(fs.spent(), 1)
+
+
+class SetEdges(unittest.TestCase):
+    def test_vsb_takes_the_tree_with_the_least_budget_of_each_disk(self):
+        import tempfile
+        vb = kshield.ValuableBrake.__new__(kshield.ValuableBrake)
+        vb.vtrees, vb.vstate, vb.vsb, vb.vanc = 3, 4, 15, 16
+        vb._sb_dev = lambda path: 9
+        maps = {3: {}, 4: {}, 15: {}, 16: {}}
+        orig = (bpflsm.map_update, bpflsm.map_delete, bpflsm.map_items)
+        bpflsm.map_update = lambda fd, k, v: maps[fd].__setitem__(k, v)
+        bpflsm.map_delete = lambda fd, k: maps[fd].pop(k, None) is not None
+        bpflsm.map_items = lambda fd, ks, vs, limit=0: dict(maps[fd])
+        self.addCleanup(lambda: setattr(bpflsm, "map_update", orig[0]) or setattr(bpflsm, "map_delete", orig[1])
+                        or setattr(bpflsm, "map_items", orig[2]))
+        with tempfile.TemporaryDirectory() as a, tempfile.TemporaryDirectory() as c:
+            vb.set([a, c], 200, 60, budgets={a: 5000})
+        self.assertEqual(maps[15], {struct.pack("<I", 9): struct.pack("<I", 2)})   # el de 200, no el de 5000
+
+    def test_with_two_mounts_on_one_point_the_one_on_top_counts(self):
+        from arx.modules import kguard
+        mi = "1 0 8:1 / /srv rw - ext4 /dev/a rw\n2 1 0:55 / /srv rw - tmpfs t rw\n"
+        self.assertEqual(kguard.sb_dev("/srv/datos", mi), kguard.kernel_dev(0, 55))
+
+
 class TreeBudgets(unittest.TestCase):
     """Un árbol puede llevar su propio presupuesto (un servicio con muchos ficheros); los demás, el general."""
 
