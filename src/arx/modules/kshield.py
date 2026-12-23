@@ -1288,8 +1288,9 @@ def valuable_finding(e: dict) -> dict:
     """El hallazgo (alto) de un freno de árbol valioso."""
     tree, user = str(e.get("tree") or "?"), str(e.get("user") or e.get("uid"))
     return {"sev": "high", "kind": "valuable_brake", "set": "valuable_brake", "item": f"{user}|{tree}",
-            "detail": tr("the kernel braked account {user} in {tree}: more than {budget} files deleted, renamed or "
-                         "truncated in {window} s ({n} more refused)", user=user, tree=tree, budget=e.get("budget"),
+            "detail": tr("the kernel braked account {user} in {tree}: more than {budget} files deleted, renamed, "
+                         "truncated or written in {window} s ({n} more refused)", user=user, tree=tree,
+                         budget=e.get("budget"),
                          window=e.get("window_s"), n=e.get("n")),
             "why": tr("a wiper or a ransomware empties a valuable folder file after file; the brake lets it do at most "
                       "that many per window while you look. If it is a cleanup of yours, raise the budget in "
