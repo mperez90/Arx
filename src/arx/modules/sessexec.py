@@ -48,7 +48,8 @@ DROP_ZONES = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/", "/run/shm/")
 # what packages install: run from here as root it is a packaged program (the collector still checks the package)
 PACKAGE_TREES = ("/usr/bin/", "/usr/sbin/", "/usr/lib/", "/usr/lib32/", "/usr/lib64/", "/usr/libx32/",
                  "/usr/libexec/", "/usr/share/", "/usr/games/", "/usr/include/", "/bin/", "/sbin/", "/lib/", "/lib32/",
-                 "/lib64/", "/libx32/", "/snap/", "/nix/store/")
+                 "/lib64/", "/libx32/", "/snap/", "/nix/store/",
+                 "/var/lib/dpkg/info/")   # dpkg's maintainer scripts: part of the package run
 
 ENABLED = [True]           # actions.enabled: off, the readers' hooks return at once
 _lock = threading.Lock()

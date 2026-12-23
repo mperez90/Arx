@@ -746,12 +746,14 @@ def _from_execs(st: dict, now: float, out: list) -> None:
         sure = STRONG if base_why == ["kernel_session"] else WEAK
         argv = r.get("argv") or []
         if r["kind"] == "file":
-            if r["exe"].startswith(("/usr/", "/bin/", "/sbin/", "/lib", "/opt/")) and _packaged(r["exe"]):
+            if not r["exe"].startswith(sessexec.DROP_ZONES) and _packaged(r["exe"]):
+                continue   # a file of a package (a login script of /etc/update-motd.d, a vendor tool in /opt)
+            if _exec_seen(st, r["exe"], r.get("ino"), luid, ses, now):
                 continue
             sha, same = _sha_of(r["exe"], r.get("dev"), r.get("ino"))
             why = base_why + (["inode"] if sha and same else [])
             obj = {"path": r["exe"], "dev": r.get("dev"), "ino": r.get("ino"), "sha256": sha if same else None,
-                   "size": r.get("size"), "args": [_scrub(a)[:200] for a in argv[1:8]]}
+                   "size": r.get("size"), "args": _scrub(" ".join(argv[1:16]))[:400]}
             out.append(action("exec_file", who, obj, r["t"], sure, why,
                               {"op": "quarantine", "path": r["exe"], "sha256": sha if same else None},
                               src="exec", boot=r.get("boot"), now=now))
@@ -778,7 +780,7 @@ def _from_execs(st: dict, now: float, out: list) -> None:
                                       "sure": sure, "why": base_why}, now, keep_s=600)
                 out.append(action("container_cmd", who, {"tool": os.path.basename(r["exe"]), "verb": verb,
                                                          "name": name,
-                                                         "args": [_scrub(a)[:200] for a in argv[1:12]]},
+                                                         "args": _scrub(" ".join(argv[1:16]))[:400]},
                                   r["t"], sure, base_why, None, src="exec", boot=r.get("boot"), now=now))
         elif r["kind"] == "cron":
             target = next((argv[i + 1] for i, a in enumerate(argv[:-1]) if a == "-u"), None) or \
@@ -786,6 +788,19 @@ def _from_execs(st: dict, now: float, out: list) -> None:
             _recent(st, "tools", {"t": r["t"], "tool": "crontab", "user": target, "who": who, "sure": sure,
                                   "why": base_why}, now, keep_s=600)
     sessexec.alive_check(now)
+
+
+EXEC_SEEN_S = 600.0
+
+
+def _exec_seen(st: dict, path: str, ino, luid, ses, now: float) -> bool:
+    """The same program of the same session is one line, whether the exec watcher or auditd saw it first."""
+    seen = {k: t for k, t in (st.get("exec_seen") or {}).items() if now - float(t) < EXEC_SEEN_S}
+    key = f"{path}|{ino}|{luid}|{ses}"
+    hit = key in seen
+    seen[key] = seen.get(key, now)
+    st["exec_seen"] = dict(list(seen.items())[-2000:])
+    return hit
 
 
 def _scrub(text: str) -> str:
@@ -825,6 +840,22 @@ def _from_audit(st: dict, now: float, out: list) -> None:
             _rpm_action(r, who, why, t, now, out)
         elif typ == "PKGLOCK":
             _recent(st, "pkglock", {"t": t, "who": who, "why": why}, now, keep_s=6 * 3600, cap=200)
+        elif typ == "EXEC" and luid is not None and r.get("path"):
+            ino = _aid(r.get("inode"))
+            if _exec_seen(st, r["path"], ino, luid, ses, now):
+                continue
+            sha, same = _sha_of(r["path"])
+            try:
+                cur = os.stat(r["path"]).st_ino
+            except OSError:
+                cur = None
+            bound = bool(sha) and ino is not None and cur == ino
+            who = who_session(luid, ses, uid=uid, euid=_aid(r.get("euid")), pid=pid, exe=r.get("exe"))
+            out.append(action("exec_file", who, {"path": r["path"], "ino": ino, "sha256": sha if bound else None,
+                                                 "args": _scrub(" ".join((r.get("args") or [])[1:16]))[:400]},
+                              t, STRONG, ["kernel_audit"] + (["inode"] if bound else []),
+                              {"op": "quarantine", "path": r["path"], "sha256": sha if bound else None},
+                              src="audit", now=now))
 
 
 def _aid(v) -> int | None:

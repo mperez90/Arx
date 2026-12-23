@@ -67,6 +67,10 @@ CFG_WATCH = ["/etc/apt", "/etc/yum.repos.d", "/etc/dnf", "/etc/pki/rpm-gpg",   #
 # to the run that held the lock when it was written
 PKG_KEY = "arx_pkg"
 PKG_LOCKS = ("/var/lib/dpkg/lock",)
+# 0.1.3 (F2): a program run from where anyone can drop one, by a login session: the kernel's record of the exec (its
+# identity and the exact file), however briefly it ran
+EXEC_KEY = "arx_exec"
+EXEC_DIRS = ("/tmp", "/var/tmp", "/dev/shm")
 WRITERS_STATE = "cfg-writers.json"
 WRITERS_PER_PATH = 8
 WRITERS_PATHS = 2000
@@ -333,6 +337,8 @@ def _wanted_rules(canary_paths: list[str] | None = None) -> list[list[str]]:
                    "-k", PRIVBIT_KEY] for sc, arg in PRIVBIT_SYSCALLS]
         from arx.modules import kcover   # 0.1.2 · cobertura-kernel: process_vm_readv/writev y CLONE_NEWUSER
         rules += kcover.audit_rules(arch)
+        rules += [["-a", "always,exit", "-F", f"arch={arch}", "-S", sc, "-F", f"dir={d}", "-F", "auid!=4294967295",
+                   "-k", EXEC_KEY] for sc in ("execve", "execveat") for d in EXEC_DIRS if os.path.isdir(d)]
     from arx.modules import filewatch  # perezoso: los mismos ficheros que vigila fanotify
     for path in filewatch.sensitive_files()[:DENIED_MAX_PATHS]:
         rules += [["-a", "always,exit", "-F", f"arch={_audit_arch()}", "-S", syscall, "-F", f"path={path}",
@@ -353,6 +359,12 @@ def _rule_present(rule: list[str], current: str) -> bool:
     if key in ("arx_procmem", "arx_userns"):   # 0.1.2 · cobertura-kernel: la llamada, la clave y la arquitectura
         from arx.modules import kcover
         return kcover.rule_present(rule, current)
+    if key == EXEC_KEY:   # 0.1.3 (F2): the call, the folder, the key and the architecture
+        arch = next(v for v in fields if v.startswith("arch="))
+        sc = rule[rule.index("-S") + 1]
+        d = next(v for v in fields if v.startswith("dir="))
+        return any(f"-S {sc} " in f"{line} " and f"{d} " in f"{line} " and f"key={EXEC_KEY}" in line and arch in line
+                   for line in textlines(current))
     if key == PRIVBIT_KEY:   # auditctl -l reescribe la máscara a su manera: basta la llamada, la clave y la arquitectura
         arch = next(v for v in fields if v.startswith("arch="))
         sc = rule[rule.index("-S") + 1]
@@ -756,7 +768,7 @@ def _audit_poll(now: float | None = None) -> None:
     for text in lines:
         if text.startswith("type=SYSCALL") and ' key="arx_' in text:
             k, e = _AUDIT_KEY.search(text), _AUDIT_EVENT.search(text)
-            if k and e and (k.group(1) in AUDIT_KEYS or k.group(1) in (CANARYKEY_KEY, PKG_KEY)):
+            if k and e and (k.group(1) in AUDIT_KEYS or k.group(1) in (CANARYKEY_KEY, PKG_KEY, EXEC_KEY)):
                 keyed[e.group(0)] = k.group(1)
         elif text.startswith("type=LOGIN "):   # 0.1.2 · cobertura-kernel (S5): quién cambia un loginuid (sin regla)
             # H9 (campo rc3): con el SYSCALL de su mismo evento (el `exe` lo pone el núcleo en ese instante); solo el
@@ -784,8 +796,8 @@ def _audit_poll(now: float | None = None) -> None:
                 grouped.setdefault(e.group(0), []).append(text)
         changed = False
         for event_id, records in grouped.items():
-            if keyed[event_id] == PKG_KEY:   # 0.1.3 (F2): only for the action log, never a finding
-                rec = _pkglock_record(records)
+            if keyed[event_id] in (PKG_KEY, EXEC_KEY):   # 0.1.3 (F2): only for the action log, never a finding
+                rec = _pkglock_record(records) if keyed[event_id] == PKG_KEY else _exec_record(records)
                 if rec is not None:
                     _action_pending.append(rec)
                 continue
@@ -973,6 +985,34 @@ def _pkglock_record(records: list[str]) -> dict | None:
             return {"type": "PKGLOCK", "t": float(e.group(1)), "serial": e.group(2),
                     **{k: f.get(k) for k in ("pid", "ppid", "uid", "euid", "auid", "ses", "exe", "comm")}}
     return None
+
+
+def _exec_record(records: list[str]) -> dict | None:
+    """An exec from a drop folder by a login session: who (the SYSCALL record), the exact file (its PATH record) and
+    the first arguments (EXECVE)."""
+    sc, path, args = None, None, []
+    for line in records:
+        f = {k: _audit_value(k, v) for k, v in _AUDIT_FIELD.findall(line)}
+        if line.startswith("type=SYSCALL"):
+            sc = (line, f)
+        elif line.startswith("type=PATH") and path is None and f.get("name") and f.get("nametype") == "NORMAL":
+            path = f
+        elif line.startswith("type=EXECVE"):
+            args = [_user_value("cmd", f[f"a{i}"]) for i in range(min(8, int(f.get("argc") or 0))) if f"a{i}" in f]
+    if sc is None or path is None or sc[1].get("success") != "yes":
+        return None
+    e = _AUDIT_EVENT.search(sc[0])
+    if not e:
+        return None
+    f = sc[1]
+    name = path["name"]
+    if not name.startswith("/"):
+        cwd = next((_audit_value("cwd", m) for line in records if line.startswith("type=CWD")
+                    for k, m in _AUDIT_FIELD.findall(line) if k == "cwd"), "")
+        name = os.path.normpath(os.path.join(cwd or "/", name))
+    return {"type": "EXEC", "t": float(e.group(1)), "serial": e.group(2), "path": name, "inode": path.get("inode"),
+            "dev": path.get("dev"), "args": args, **{k: f.get(k) for k in ("pid", "ppid", "uid", "euid", "auid", "ses",
+                                                                             "exe", "comm")}}
 
 
 def take_action_records() -> list[dict]:
