@@ -289,7 +289,8 @@ class TheGateLeavesAHandoffWhenRemovedWithAPermit(_Gate):
     def test_the_permit_check_of_the_package_is_what_uses_it(self):
         self.start()
         self.k.permits["remove"] = _permit(used=False)
-        self.assertTrue(self.ask({"op": "permit_check", "what": "remove"})["permit"])
+        with self.from_package():
+            self.assertTrue(self.ask({"op": "permit_check", "what": "remove"})["permit"])
         self.assertFalse(self.k._removed_with_permit())                           # sin el paquete en marcha, no
         with mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": True):
             self.assertTrue(self.k._removed_with_permit())
@@ -520,7 +521,8 @@ class TheGateWithATPM(_WithTPM, _Gate):
         self.start()
         self.k.permits[what] = {"what": what, "to": "0.1.1.1" if what == "downgrade" else None, "by": "mperez",
                                 "until": time.time() + 600, "used_at": None, "gate": True}
-        self.assertTrue(self.ask({"op": "permit_check", "what": what, "to": "0.1.1.1"})["permit"])
+        with self.from_package():
+            self.assertTrue(self.ask({"op": "permit_check", "what": what, "to": "0.1.1.1"})["permit"])
         with mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": True):
             self.k.close()                                                        # el paquete lo para
 
