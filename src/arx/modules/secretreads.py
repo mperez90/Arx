@@ -12,7 +12,8 @@ el entorno), y solo si es todavía la misma imagen; si no cuadra, manda lo del n
   · una orden general (cat, cp, zgrep, y también rsync, tar o rclone): el guion que la lanzó, más la orden. Suelta,
     ninguno;
   · lo demás, su ejecutable (restic, un agente).
-Lo que cargue código de otro (LD_PRELOAD, perl -I, python -W con una clase, un .pth con un import…) forma parte de quién es.
+Lo que cargue código de otro (LD_PRELOAD, perl -I, python -W con una clase, un .pth con un import…) forma parte de quién es,
+y también los módulos que hay junto a un guion de Python, que es donde Python los busca primero.
 
 Es «de su paquete» si lo instaló un paquete de un repositorio firmado, sigue como lo instaló, su intérprete también, y no
 carga código de otro. Lo que lanza un guion se le atribuye solo si los ficheros que se le dieron (su configuración) son de
@@ -48,6 +49,8 @@ STORE = "secret-readers.json"
 MAX_SCRIPT = 300
 MAX_FILES = 16                     # ficheros que se miran de la línea de órdenes de un guion
 MAX_VALUE = 200
+MAX_ENV = 4 << 20                  # lo que se lee del entorno de un proceso
+MAX_MODULES = 512                  # módulos junto a un guion de Python
 PER_MINUTE = 60                    # programas que se reconocen por minuto
 HASH_LIMIT = 1024 * 1024 * 1024
 MARKS = (253, 251)                 # bpflsm.SECRET_MARK y ARXFILE_MARK
@@ -112,21 +115,51 @@ _INLINE = {"sh": r"-[A-Za-z]*c[A-Za-z]*", "python": r"-[uBEsSIOPqbdv]*[cm].*", "
 _CODE = {"python": ("-W", "-X"), "perl": ("-I", "-M", "-m"), "ruby": ("-I", "-r"),
          "node": ("--require", "--import", "--loader", "--experimental-loader", "-r"), "php": ("-c", "-d", "-z"),
          "lua": ("-l",)}
-_HARMLESS = {("python", "-W"): r"(?:ignore|default|error|always|module|once)(?:::[A-Za-z]*Warning)?",
+# (acción:mensaje:clase:módulo:línea; la clase, con un punto, es de un módulo que se importa)
+_WARNING = r"\w*(?::[^:,]*(?::\w*(?::[^:,]*(?::\d*)?)?)?)?"
+_HARMLESS = {("python", "-W"): _WARNING,
              ("python", "-X"): r"(?:dev|utf8(?:=[01])?|faulthandler|importtime|no_debug_ranges|tracemalloc(?:=\d+)?)"}
 _JAVA_PLAIN = re.compile(r"-server|-client|-X(?:m[snx]|ss)\d+[kKmMgGtT]?|-Xrs|-Xshare:\w+|-esa|-XX:[+-]\w+|"
                          r"-XX:\w+=[\d.]+[kKmMgGtT%]?|--add-(?:opens|exports|modules)=[\w./,=-]+|"
                          r"--enable-native-access=[\w.,-]+")
 _CONF_OPTION = frozenset({"-c", "-C", "-f", "--config", "--config-file", "--conf", "--configuration", "--cfg", "--file"})
-# lo del entorno que carga código, además de lo de execwatch
+# lo del entorno que carga código, además de lo de execwatch: en cualquier programa
 _ENV = frozenset({"JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS", "_JAVA_OPTIONS", "CLASSPATH", "MONO_PATH", "MONO_CONFIG",
                   "MONO_ENV_OPTIONS", "DOTNET_STARTUP_HOOKS", "DOTNET_ADDITIONAL_DEPS", "CORECLR_PROFILER_PATH",
-                  "PERL5DB", "PYTHONPYCACHEPREFIX", "TAR_OPTIONS", "GCONV_PATH"})
+                  "PERL5DB", "PYTHONPYCACHEPREFIX", "PYTHONUSERBASE", "PYTHONWARNINGS", "TAR_OPTIONS", "GCONV_PATH",
+                  "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES"})
+# y lo que empieza como lo de un intérprete (en el suyo; lo del cargador y lo de OpenSSL, en todos), mientras no se sepa
+# que no carga nada: {lenguaje: (cómo empieza, lo que no carga nada)}
+_OWN_ENV = {lang: (re.compile(starts), re.compile(plain)) for lang, starts, plain in (
+    (None, r"LD_|OPENSSL_|GCONV_",
+     r"LD_(?:BIND_NOT|BIND_NOW|DEBUG|DEBUG_OUTPUT|DYNAMIC_WEAK|HWCAP_MASK|SHOW_AUXV|VERBOSE|WARN)|"
+     r"OPENSSL_(?:\w+cap|ENABLE_\w+|FORCE_FIPS_MODE|MALLOC_\w+|TRACE)"),
+    ("sh", r"BASH_|ZDOTDIR|FPATH", r"BASH_(?:COMPAT|SILENCE_\w+|XTRACEFD)"),
+    ("python", r"PYTHON",
+     r"PYTHON(?:ASYNCIODEBUG|CASEOK|COERCECLOCALE|DEBUG|DEVMODE|DONTWRITEBYTECODE|FAULTHANDLER|HASHSEED|"
+     r"INTMAXSTRDIGITS|IOENCODING|LEGACY\w+|MALLOC|MALLOCSTATS|NODEBUGRANGES|NOUSERSITE|OPTIMIZE|PERFSUPPORT|"
+     r"PROFILEIMPORTTIME|SAFEPATH|TRACEMALLOC|UNBUFFERED|UTF8|VERBOSE|WARNDEFAULTENCODING)|"
+     r"PYTHON_(?:BASIC_REPL|COLORS|CPU_COUNT|FROZEN_MODULES|GIL|HISTORY|JIT|(?:\w+_)?(?:VERSION|SHA256|URL))"),
+    ("perl", r"PERL",
+     r"PERL_(?:BADLANG|DESTRUCT_LEVEL|DL_NONLAZY|HASH_SEED|HASH_SEED_DEBUG|LOCAL_LIB_ROOT|MB_OPT|MEM_LOG|MM_OPT|"
+     r"PERTURB_KEYS|RAND_SEED|SIGNALS|UNICODE)"),
+    ("ruby", r"RUBY|GEM_|BUNDLE_", r"RUBY_(?:FIBER_\w+|GC_\w+|MAX_CPU|THREAD_\w+|VERSION|YJIT_ENABLE)"),
+    ("java", r"_?JAVA_|JDK_", r"JAVA_(?:ARGS|BIN|HOME|OPTS|VENDOR|VERSION)|JDK_HOME"),
+    ("node", r"NODE_",
+     r"NODE_(?:DEBUG|DEBUG_NATIVE|DISABLE_COLORS|ENV|EXTRA_CA_CERTS|NO_WARNINGS|PENDING_DEPRECATION|REPL_\w+|"
+     r"TLS_REJECT_UNAUTHORIZED|V8_COVERAGE|VERSION)"),
+    ("php", r"PHP", r"PHP_(?:CLI_SERVER_WORKERS|FCGI_\w+|INI_DIR|MEMORY_LIMIT|SHA256|URL|VERSION)"),
+    ("lua", r"LUA_", r"LUA_VERSION"), ("tcl", r"TCL", r"TCL_VERSION"),
+    ("mono", r"MONO_", r"MONO_(?:GC_PARAMS|IOMAP|LOG_\w+|THREADS_PER_CPU|TLS_PROVIDER)"),
+    ("dotnet", r"DOTNET_|CORECLR_|COMPlus_|ASPNETCORE_",
+     r"DOTNET_(?:CLI_\w+|EnableDiagnostics\w*|GC\w+|GENERATE_\w+|NOLOGO|PRINT_\w+|RUNNING_IN_CONTAINERS?|"
+     r"SKIP_\w+|SYSTEM_GLOBALIZATION\w*|Tiered\w+|USE_POLLING\w*|VERSION|gc\w+)|"
+     r"ASPNETCORE_(?:ENVIRONMENT|HTTPS?_PORTS|URLS|VERSION)"))}
 
 # y de lo que carga código, lo que se dice con palabras (el nombre de un módulo) y no con una lista de rutas
 _WORDS = frozenset({"-M", "-m", "-r", "-W", "-X", "-d", "-z", "-l", "--require", "--import", "--loader", "PS4", "SHELLOPTS",
                     "--experimental-loader", "BASHOPTS", "PERL5OPT", "RUBYOPT", "PERL5DB", "LUA_INIT",
-                    "DOTNET_ADDITIONAL_DEPS"})
+                    "DOTNET_ADDITIONAL_DEPS", "PYTHONWARNINGS"})
 
 
 def _lang(exe: str) -> str | None:
@@ -272,20 +305,32 @@ def _line(pid: int, args: int) -> tuple | None:
     return got[0], got[1], cwd
 
 
-def _env(pid: int) -> dict[str, str]:
-    """Lo que lleva en su entorno que cargue código de otro: {nombre: valor}."""
+def _loads(name: str, value: str, lang: str | None) -> bool:
+    """¿Esa variable carga código de otro en un programa de ese lenguaje (None: en uno que no es un intérprete)?"""
     from arx.modules import execwatch
+    if name == "PYTHONWARNINGS":
+        return not re.fullmatch(rf"{_WARNING}(?:,{_WARNING})*", value)
+    if name in execwatch._INJECT_ENV or name in _ENV or name.startswith("BASH_FUNC_"):
+        return True
+    return any(starts.match(name) and not plain.fullmatch(name) for starts, plain in
+               (_OWN_ENV[k] for k in {None, lang} if k in _OWN_ENV))
+
+
+def _env(pid: int, lang: str | None = None) -> dict[str, str]:
+    """Lo que lleva en su entorno que cargue código de otro: {nombre: valor}. Lo que no se ve entero no vale para
+    reconocerlo (un valor más largo de lo que admite `_values`)."""
+    unseen = {"environ": "?" * (MAX_VALUE + 1)}
     try:
         with open(f"/proc/{int(pid)}/environ", "rb") as f:
-            data = f.read(1 << 18)
+            data = f.read(MAX_ENV + 1)
     except OSError:
-        return {}
+        return unseen
     out = {}
     for var in data.split(b"\0"):
         name, eq, value = var.decode("utf-8", "replace").partition("=")
-        if eq and value and (name in execwatch._INJECT_ENV or name in _ENV or name.startswith("BASH_FUNC_")):
-            out[name[:60]] = value
-    return dict(sorted(out.items())[:12])
+        if eq and value and _loads(name, value, lang):
+            out[name[:60]] = value[:MAX_VALUE + 1]
+    return unseen if len(data) > MAX_ENV or len(out) > MAX_FILES else dict(sorted(out.items()))
 
 
 def _named(pid: int, comm: str, names) -> bool:
@@ -313,7 +358,7 @@ def look(rec: dict) -> dict:
     pid, out = rec["pid"], {"kexe": rec["exe"].hex()}
     here = _line(pid, rec["args"])
     me = parse(*here) if here else {}
-    env = _env(pid) if here else {}
+    env = _env(pid, me.get("lang")) if here else {}
     if here and _image(pid) != rec["args"]:
         here, me = None, {}                # hizo otro exec mientras se miraba: lo leído no es suyo
     if here is None:
@@ -346,7 +391,8 @@ def _launcher(above: list, exe: str | None) -> dict | None:
             return None
         p = parse(*line)
         if p.get("script") and not _told_what(p["script"]):
-            got = {"exe": line[0], "exe_id": selfprotect._exe_ident(pid, line[0]), "env": _env(pid), "cwd": line[2],
+            got = {"exe": line[0], "exe_id": selfprotect._exe_ident(pid, line[0]), "env": _env(pid, p["lang"]),
+                   "cwd": line[2],
                    **{k: p[k] for k in ("lang", "script", "code", "files", "jars", "main") if k in p}}
             if p["lang"] == "python" and line[1][0].startswith("/"):
                 got["argv0"] = line[1][0][:MAX_SCRIPT]
@@ -496,7 +542,7 @@ def _nobody() -> dict:
 def identify(e: dict) -> dict:
     """{path, tool, pkg, id…}: el programa que intentó leer, su paquete si es de verdad lo que ese paquete instaló, y con
     qué nombre se recuerda y se acepta. Sin `id`, no se pudo reconocer (`loose`: la orden general que era)."""
-    from arx.modules import fusefence, kshield, pkgdb, selfprotect
+    from arx.modules import fsworker, fusefence, kshield, pkgdb, selfprotect
     key = str(e.get("kexe") or "")
     if not key or e.get("odd"):
         return _nobody()                   # el núcleo no dijo quién era, o lo que se ve no es lo que él vio
@@ -518,8 +564,14 @@ def identify(e: dict) -> dict:
     tried = _num(e.get("tried"), _num(e.get("at")))
     path = script or runner
     parts = [path, *(prog.get("jars") or [])]
-    # el guion se lee después: si cambió desde el intento, lo que hay ya no es lo que corría
-    if any(s is None or s[4] / 1e9 > tried for s in map(_sig, parts + commands[1:])):
+    near: list = []                        # los módulos que hay junto a cada guion de Python: [[ruta, firma, resumen]…]
+    for s in sorted({s for s, ln in ((script, prog.get("lang")), (own, lang)) if s and ln == "python"}):
+        got = fsworker.modules(s, MAX_MODULES)
+        if got is None:
+            return _nobody()
+        near += got
+    # todo se lee después: si algo cambió desde el intento, lo que hay ya no es lo que corría
+    if any(s is None or s[4] / 1e9 > tried for s in [*map(_sig, parts + commands[1:]), *(m[1] for m in near if m[1])]):
         return _nobody()
     code = _values({**(prog.get("code") or {}), **(prog.get("env") or {}), **(e.get("env") or {}), **(e.get("code") or {})},
                    prog.get("cwd"))
@@ -533,12 +585,14 @@ def identify(e: dict) -> dict:
     runs = ([runner] if script else []) + commands                 # su intérprete, y la orden que lanzó
     site = sorted({f for p in {runner, exe} if _lang(p) == "python"
                    for f in _site_code(p, prog.get("argv0"), e.get("uid"))})
-    around = hashlib.sha256(repr([_sig(p) for p in (*parts, *runs, *site)]).encode()).hexdigest()[:32]
+    around = hashlib.sha256(repr([[_sig(p) for p in (*parts, *runs, *site)], near]).encode()).hexdigest()[:32]
     out = {"path": path, "tool": tool, "tail": tail, "around": around}
     try:
         loose = [p for p in (*runs, *site) if not _signed(p)]
         owners = {_signed(p) for p in parts} if not loose and not code else {None}
         pkg = next(iter(owners)) if len(owners) == 1 else None
+        strange = [p for p, _s, h in near if not h or not _signed(p)] if pkg else []
+        pkg = None if strange else pkg
         ver = pkgdb.version_of(pkg) if pkg else None
     except Exception as _err:  # noqa: BLE001 - el gestor no contesta (una actualización en marcha): lo ya comprobado
         vitals.swallowed("secretreads.identify", _err)
@@ -552,8 +606,10 @@ def identify(e: dict) -> dict:
     if None in sums:
         return _nobody()
     others = "".join(f"|{p}#{h[:16]}" for p, h in list(zip((*parts, *loose), sums))[1:])
+    if near:
+        others += f"|+{hashlib.sha256(repr([[p, h] for p, _s, h in near]).encode()).hexdigest()[:16]}"
     return {**out, "pkg": None, "id": f"{path}|sha256:{sums[0][:32]}{tail}{others}{end}",
-            "with": [p for p in loose if p in site] + code}
+            "with": [p for p in loose if p in site] + code + strange, "near": 0 if strange else len(near)}
 
 
 def _load() -> dict:
@@ -712,6 +768,8 @@ def finding(e: dict) -> dict | None:
                                  "from it:  {line}", path=who["path"], line=line))
         if who.get("with"):
             out["why"] += "  · " + tr("It runs with code of others: {what}", what=", ".join(who["with"])[:300])
+        if who.get("near") and codes:
+            out["why"] += "  · " + tr("The Python modules next to it ({n}) count as part of it", n=who["near"])
     elif named := _called_like_a_tool({**e, "exe": who.get("loose") or e.get("exe")}):
         if os.path.basename(who.get("loose") or "").lower() == named:
             out["why"] += ". " + tr("{tool} reads whatever it is told, and nothing says whose copy this is. If it is "

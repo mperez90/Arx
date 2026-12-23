@@ -9990,6 +9990,7 @@ ES = {
     "It was {path}, which is not as a signed package installed it. If it is yours, exclude from it:  {line}":
         "Fue {path}, que no está como lo instaló un paquete firmado. Si es tuyo, exclúyele:  {line}",
     "It runs with code of others: {what}": "Corre con código de otros: {what}",
+    "The Python modules next to it ({n}) count as part of it": "Los módulos de Python que tiene al lado ({n}) cuentan como parte de él",
     "{tool} reads whatever it is told, and nothing says whose copy this is. If it is yours, exclude the files from it:  "
     "{line}  · Run from a script of yours, the script is what Arx recognises (and what you can accept)":
         "{tool} lee lo que se le diga, y nada dice de quién es esta copia. Si es tuya, excluye los ficheros:  {line}  · "

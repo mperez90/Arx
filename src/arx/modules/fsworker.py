@@ -14,7 +14,7 @@ FUSE que no es de fiar): lo normal es que ni siquiera haga falta matarlo.
 
 Operaciones (todas devuelven un dict o None): `stat`, `chain` (stat de la ruta y de todos sus antecesores, para «¿lo
 puede reescribir otro?»), `hash` (sha256 o md5 del contenido, con tope), `sample` (cabeza, cola y sha256 entero, para el
-análisis estático), `read` (hasta N bytes).
+análisis estático), `read` (hasta N bytes), `modules` (lo que un guion de Python puede importar de su directorio).
 """
 from __future__ import annotations
 
@@ -102,6 +102,64 @@ def _glob(pattern: str, limit: int) -> list[str]:
     return [p for p in found if fusefence.safe_stat(p, follow=False) is not None][:limit]
 
 
+def _modules(script: str, limit: int) -> list | None:
+    """Lo que un guion de Python puede importar de su propio directorio, que es donde Python busca primero: los .py, .pyc
+    y .so con nombre de módulo, y los paquetes enteros. [[ruta, [dev, ino, tamaño, mtime, ctime], sha256]…] (sin firma ni
+    resumen, lo que no se deja leer); None si no se pudo mirar o son más de `limit`."""
+    from arx.modules import fusefence
+    real = _real(script, True)
+    if real is None:
+        return None
+    out, todo, looked = [], [os.path.dirname(real)], 0
+    while todo:
+        folder = todo.pop()
+        top, looked = not looked, looked + 1
+        fd = fusefence.safe_open(folder, os.O_RDONLY | os.O_DIRECTORY)
+        try:
+            names = sorted(os.listdir(fd)) if fd is not None else None
+        except OSError:
+            names = None
+        finally:
+            if fd is not None:
+                os.close(fd)
+        if names is None:
+            if top:
+                return None
+            out.append([folder, None, None])
+            continue
+        if not top and not any(n.startswith("__init__.") and n.endswith(_IMPORTS) for n in names):
+            continue                       # un directorio cualquiera, no un paquete
+        for name in names:
+            path = os.path.join(folder, name)
+            if not name.split(".")[0].isidentifier() or path == real:
+                continue
+            if name.endswith(_IMPORTS):
+                st, digest = _digest(path)
+                out.append([path, [st[k] for k in ("dev", "ino", "size", "mtime_ns", "ctime_ns")] if st else None, digest])
+            elif "." not in name and _is_dir(path):
+                todo.append(path)
+            _beat()
+        if len(out) > limit or len(todo) + looked > limit * 4:
+            return None
+    return sorted(out, key=lambda m: m[0])
+
+
+_IMPORTS = (".py", ".pyc", ".so")
+
+
+def _is_dir(path: str) -> bool:
+    import stat as _stat
+    from arx.modules import fusefence
+    st = fusefence.safe_stat(path, follow=True)
+    return st is not None and _stat.S_ISDIR(st.st_mode)
+
+
+def _digest(path: str) -> tuple[dict | None, str | None]:
+    """(stat, sha256) de un fichero normal; el resumen, None si pasa de HASH_CAP."""
+    got, _data = _do({"op": "hash", "path": path})
+    return (got["st"], got.get("hex")) if got else (None, None)
+
+
 _hb = {"out": None, "t": 0.0}
 
 
@@ -149,6 +207,8 @@ def _do(req: dict) -> tuple[dict | None, bytes]:
         return {"chain": out}, b""
     if op == "glob":
         return {"hits": _glob(path, int(req.get("limit") or 256))}, b""
+    if op == "modules":
+        return {"modules": _modules(path, int(req.get("limit") or 256))}, b""
     if op == "fqdn":
         import socket
         return {"fqdn": socket.getfqdn(path or "")}, b""
@@ -507,3 +567,9 @@ def glob(pattern: str, limit: int = 256) -> list[str] | None:
     """Las rutas que casan con el patrón (hasta `limit`), o None si no se pudo mirar a tiempo."""
     got = call({"op": "glob", "path": pattern, "limit": limit})
     return (got[0] or {}).get("hits") if got and got[0] else None
+
+
+def modules(script: str, limit: int = 256) -> list | None:
+    """Los módulos que ese guion de Python puede importar de su directorio (ver _modules), o None si no se sabe."""
+    got = call({"op": "modules", "path": script, "limit": limit})
+    return (got[0] or {}).get("modules") if got and got[0] else None

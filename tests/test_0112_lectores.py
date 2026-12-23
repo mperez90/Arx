@@ -93,6 +93,7 @@ class TheCommandLine(unittest.TestCase):
             got = self.p(line, exe)
             self.assertEqual((got.get("script"), got.get("code")), ("/usr/bin/borg", code), line)
         for line in ("python3 -W ignore /usr/bin/borg", "python3 -W ignore::DeprecationWarning /usr/bin/borg",
+                     "python3 -W ignore:hola.adios:UserWarning:a.b:7 /usr/bin/borg",
                      "python3 -X utf8 -X dev /usr/bin/borg"):
             self.assertNotIn("code", self.p(line), line)
 
@@ -124,12 +125,16 @@ class Processes:
     """Un árbol de procesos: pid → (arg_start, ejecutable, argumentos, entorno)."""
 
     def __init__(self, test, tree):
-        self.tree = tree
+        self.tree, self.langs = tree, {}
         st = contextlib.ExitStack()
         test.addCleanup(st.close)
+
+        def env(pid, lang=None):
+            self.langs[pid] = lang
+            return dict(tree[pid][3]) if len(tree[pid]) > 3 else {}
         for p in (mock.patch.object(secretreads, "_image", lambda pid: tree[pid][0] if pid in tree else None),
                   mock.patch.object(secretreads, "_fixed", lambda pid, args: False),
-                  mock.patch.object(secretreads, "_env", lambda pid: dict(tree[pid][3]) if len(tree[pid]) > 3 else {}),
+                  mock.patch.object(secretreads, "_env", env),
                   mock.patch.object(secretreads.os, "readlink", lambda p: "/srv"),
                   mock.patch.object(secretreads.os, "listdir", mock.Mock(side_effect=OSError)),
                   mock.patch.object(selfprotect, "_exe_argv",
@@ -142,7 +147,7 @@ class WhoWasIt(unittest.TestCase):
     """Lo que se mira de un proceso, a partir de lo que apuntó el núcleo."""
 
     def look(self, tree, pid=100, above=(), args=None, comm=None):
-        Processes(self, tree)
+        self.seen = Processes(self, tree)
         exe = tree[pid][1] if pid in tree else "/usr/bin/x"
         return secretreads.look({"pid": pid, "exe": key(exe), "args": args if args is not None else pid * 10,
                                  "comm": comm or os.path.basename(exe)[:15],
@@ -194,6 +199,12 @@ class WhoWasIt(unittest.TestCase):
         tree = {k: v for k, v in self.TREE.items() if k != 100}
         got = self.look(tree, above=(95, 90), args=1000, comm="cp")
         self.assertEqual((got["gone"], got["by"]["script"]), (True, "/usr/bin/rsnapshot"))
+
+    def test_the_environment_is_read_as_its_interpreter_does(self):
+        self.look({100: (1000, PY, "python3 /usr/bin/borg")})
+        self.assertEqual(self.seen.langs, {100: "python"})
+        self.look({100: (1000, "/usr/bin/cp", "cp a b"), 95: (950, PERL, "perl /root/copia.pl")}, above=(95,))
+        self.assertEqual(self.seen.langs, {100: None, 95: "perl"})
 
     def test_through_what_only_runs_another(self):
         for exe, line in (("/usr/bin/nice", "nice cp"), ("/usr/bin/timeout", "timeout 5 cp"), ("/usr/bin/cp", "cp x"),
@@ -251,6 +262,62 @@ class WhoWasIt(unittest.TestCase):
         with mock.patch("builtins.open", lambda p, *a, **k: io.BytesIO(raw)):
             self.assertEqual(sorted(secretreads._env(100)), ["BASH_FUNC_ls%%", "LD_PRELOAD", "TAR_OPTIONS"])
 
+    def loads(self, lang, **env):
+        raw = b"\0".join(f"{k}={v}".encode() for k, v in env.items())
+        with mock.patch("builtins.open", lambda p, *a, **k: io.BytesIO(raw)):
+            return sorted(secretreads._env(100, lang))
+
+    def test_the_variables_of_each_interpreter(self):
+        for name in ("PYTHONWARNINGS", "PYTHONUSERBASE", "OPENSSL_CONF", "OPENSSL_MODULES", "OPENSSL_ENGINES", "GCONV_PATH",
+                     "LD_LIBRARY_PATH", "LD_OTRA", "OPENSSL_OTRA", "CLASSPATH", "NODE_OPTIONS", "RUBYOPT", "PERL5OPT"):
+            for lang in (None, "sh", "python"):
+                self.assertEqual(self.loads(lang, **{name: "a.b/c"}), [name], lang)
+        # las que no se conocen, en su intérprete; en otro programa no hacen nada
+        for lang, name in (("sh", "BASH_LOADABLES_PATH"), ("sh", "ZDOTDIR"), ("sh", "FPATH"), ("python", "PYTHONOTRA"),
+                           ("python", "PYTHONBREAKPOINT"), ("python", "PYTHON_PRESITE"), ("perl", "PERL5OTRA"),
+                           ("perl", "PERLIO"), ("ruby", "GEM_PATH"), ("ruby", "BUNDLE_GEMFILE"), ("ruby", "RUBYPATH"),
+                           ("java", "JAVA_OTRA"), ("java", "JAVA_HOME_OTRA"), ("java", "_JAVA_OTRA"), ("java", "JDK_OTRA"),
+                           ("node", "NODE_COMPILE_CACHE"), ("php", "PHP_OTRA"), ("lua", "LUA_CPATH_5_4"),
+                           ("tcl", "TCLLIBPATH"), ("mono", "MONO_OTRA"), ("dotnet", "DOTNET_ROOT"),
+                           ("dotnet", "ASPNETCORE_HOSTINGSTARTUPASSEMBLIES")):
+            self.assertEqual(self.loads(lang, **{name: "/opt/x"}), [name], name)
+            self.assertEqual(self.loads(None, **{name: "/opt/x"}), [], name)
+            self.assertEqual(self.loads("tcl" if lang != "tcl" else "lua", **{name: "/opt/x"}), [], name)
+
+    def test_the_ones_that_load_nothing(self):
+        for lang, names in ((None, "LD_BIND_NOW LD_DEBUG OPENSSL_ia32cap OPENSSL_FORCE_FIPS_MODE HOME PATH LANG"),
+                            ("sh", "BASH_COMPAT BASH_XTRACEFD"),
+                            ("python", "PYTHONUNBUFFERED PYTHONIOENCODING PYTHONDONTWRITEBYTECODE PYTHONUTF8 PYTHONHASHSEED "
+                                       "PYTHONNOUSERSITE PYTHON_VERSION PYTHON_PIP_VERSION PYTHON_GET_PIP_URL PYTHON_COLORS"),
+                            ("perl", "PERL_UNICODE PERL_MM_OPT PERL_LOCAL_LIB_ROOT"), ("ruby", "RUBY_GC_HEAP_INIT_SLOTS"),
+                            ("java", "JAVA_HOME JAVA_OPTS JDK_HOME"), ("node", "NODE_ENV NODE_EXTRA_CA_CERTS"),
+                            ("php", "PHP_INI_DIR"), ("dotnet", "DOTNET_NOLOGO DOTNET_CLI_HOME ASPNETCORE_URLS"),
+                            ("mono", "MONO_GC_PARAMS")):
+            self.assertEqual(self.loads(lang, **dict.fromkeys(names.split(), "1")), [], lang)
+        for value, there in (("ignore", []), ("ignore,error::UserWarning", []), ("default:hola", []),
+                             ("ignore::a.B", ["PYTHONWARNINGS"]), ("ignore,error::a.B", ["PYTHONWARNINGS"])):
+            self.assertEqual(self.loads("python", PYTHONWARNINGS=value), there, value)
+
+    def test_an_environment_that_is_not_seen_whole_does_not_count(self):
+        def unseen(op):
+            with mock.patch("builtins.open", op):
+                got = secretreads._env(100, "python")
+            return secretreads._values(got, "/") is None and bool(got)
+        self.assertTrue(unseen(mock.Mock(side_effect=PermissionError)))
+        self.assertTrue(unseen(lambda p, *a, **k: io.BytesIO(b"A=" + b"x" * secretreads.MAX_ENV)))
+        many = b"\0".join(b"BASH_FUNC_f%d%%%%=() { :; }" % i for i in range(secretreads.MAX_FILES + 1))
+        self.assertTrue(unseen(lambda p, *a, **k: io.BytesIO(many)))
+        self.assertFalse(unseen(lambda p, *a, **k: io.BytesIO(b"A=" + b"x" * 300000)))
+
+
+def _fresh(module):
+    """Ese módulo, cargado otra vez: sin lo que _Server cambia en el de siempre."""
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("sr_" + module.__name__.rsplit(".", 1)[-1], module.__file__)
+    out = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(out)
+    return out
+
 
 class _Server(unittest.TestCase):
     """Un servidor con su estado, sus paquetes (ruta → paquete) y sus ficheros (ruta → contenido)."""
@@ -267,6 +334,8 @@ class _Server(unittest.TestCase):
         self.versions, self.content = dict.fromkeys(self.packages.values(), "1.0"), {}
         self.broken, self.signed, self.same, self.answers = set(), True, True, True
         self.sets, self.stat, self.others, self.sites = {}, {}, set(), []
+        self.near = {}                     # guion → sus módulos de al lado
+        self.links = {}                    # enlace → adónde lleva (los de la máquina donde corre la prueba no cuentan)
         self.now = ("e", 0.0)
 
         def package_of(path):
@@ -298,16 +367,21 @@ class _Server(unittest.TestCase):
                   mock.patch.object(kshield, "exe_key_of", lambda path, *a: key(path) if path not in self.others
                                     and self.stat.get(path, 1) is not None else None),
                   mock.patch.object(fusefence, "risky", lambda path: None),
+                  mock.patch.object(secretreads.os.path, "realpath", self.real),
                   mock.patch.object(obstime, "now", lambda *a: self.now),
                   mock.patch.object(secretreads, "_asked", {"at": 0.0, "n": -10_000_000}),
                   mock.patch.object(secretreads.time, "monotonic", lambda: 1.0),
                   mock.patch.object(secretreads, "_site_code", lambda *a: list(self.sites)),
                   mock.patch.object(fsworker, "stat", stat), mock.patch.object(fsworker, "chain", chain),
+                  mock.patch.object(fsworker, "modules", lambda script, limit: self.near.get(script, [])),
                   mock.patch.object(fsworker, "file_hash", lambda path, *a, **k: {
                       "hex": self.content[path] * 64} if path in self.content else None),
                   mock.patch.object(baseline, "load", lambda *a, **k: {"sets": self.sets})):
             st.enter_context(p)
         os.makedirs(config.state_dir(), exist_ok=True)
+
+    def real(self, path, **_k):
+        return self.links.get(path, path)
 
     def ev(self, exe, script=None, at=T0, sig=253, **k):
         return {"action": "self_denied", "sender": 4242, "comm": os.path.basename(script or exe)[:15], "exe": exe,
@@ -449,6 +523,13 @@ class WhatTheKernelSaw(_Server):
         self.content["/root/copia.sh"] = "c"
         f = self.said({**self.ev("/usr/bin/cp", by=self.by("/root/copia.sh", BASH)), **gone})
         self.assertTrue(f["item"].startswith("/root/copia.sh|"), f["item"])
+        # la orden, donde está de verdad (Ubuntu enlaza /usr/bin/cp a la suya)
+        self.links["/usr/bin/cp"] = "/usr/lib/cargo/bin/coreutils/cp"
+        self.packages["/usr/lib/cargo/bin/coreutils/cp"] = "coreutils"
+        with mock.patch.object(kshield, "exe_key_of", lambda path, *a: key(self.links.get(path, path))):
+            f = self.said({**self.ev("/usr/lib/cargo/bin/coreutils/cp", by=self.by("/root/copia.sh", BASH)), **gone})
+        self.assertTrue(f["item"].startswith("/root/copia.sh|"), f)
+        self.assertIn("|cp|", f["item"])
         self.nobody({**self.ev(PY), **gone})
 
     def test_a_script_that_changed_after_the_attempt(self):
@@ -594,18 +675,129 @@ class CodeOfOthers(_Server):
                 "/usr/lib/python3/dist-packages/y.pth": b"/opt/otra\n", "/home/ana/.local/lib/python3.13/site-packages/z.pth":
                 b"\timport\tz\n", "/opt/venv/lib/python3.13/site-packages/v.pth": b"import v\n"}
         import fnmatch
-        real = secretreads._site_code
-        self.assertIsNotNone(real)
-        import importlib
-        fresh = importlib.util.spec_from_file_location("sr_fresh", secretreads.__file__)
-        mod = importlib.util.module_from_spec(fresh)
-        fresh.loader.exec_module(mod)
+        mod = _fresh(secretreads)
         pw = mock.Mock(pw_dir="/home/ana")
         with mock.patch.object(fsworker, "glob", lambda pat: [p for p in sorted(tree) if fnmatch.fnmatch(p, pat)
                                                               and p.count("/") == pat.count("/")]), \
                 mock.patch.object(fsworker, "read", lambda p, n: (None, tree[p])), mock.patch("pwd.getpwuid", lambda u: pw):
             got = mod._site_code(PY, "/opt/venv/bin/python3", 1003)
         self.assertEqual(got, sorted(p for p in tree if not p.endswith("y.pth")))
+
+
+class TheModulesNextToAScript(_Server):
+    """Los módulos que Python busca junto al guion cuentan como parte de él."""
+
+    def mod(self, path, sha="1" * 64, at=1):
+        return [path, [1, 7, 10, at, at], sha]
+
+    def test_a_script_of_yours(self):
+        self.content["/opt/c/copia.py"] = "c"
+        alone = self.said(self.ev(PY, "/opt/c/copia.py"))
+        self.assertNotIn("al lado", alone["why"])
+        self.near["/opt/c/copia.py"] = [self.mod("/opt/c/a.py"), self.mod("/opt/c/b.py")]
+        f = self.said(self.ev(PY, "/opt/c/copia.py"))
+        self.assertIn("Los módulos de Python que tiene al lado (2) cuentan como parte de él", f["why"])
+        self.assertNotEqual(f["item"], alone["item"])
+        self.accept(f)
+        self.assertIsNone(self.said(self.ev(PY, "/opt/c/copia.py")))
+        for changed in ([self.mod("/opt/c/a.py")], [self.mod("/opt/c/a.py"), self.mod("/opt/c/b.py", "2" * 64)],
+                        [self.mod("/opt/c/a.py"), self.mod("/opt/c/d.py")], [self.mod("/opt/c/a.py"), ["/opt/c/b.py", None, None]]):
+            self.near["/opt/c/copia.py"] = changed
+            f = self.said(self.ev(PY, "/opt/c/copia.py"))
+            self.assertEqual(f["sev"], "crit", changed)
+            self.assertIn("set", f)
+        self.near["/opt/c/copia.py"] = [self.mod("/opt/c/a.py"), self.mod("/opt/c/b.py", at=2)]
+        self.assertIsNone(self.said(self.ev(PY, "/opt/c/copia.py")), "el mismo contenido, tocado")
+
+    def test_a_script_of_a_package(self):
+        self.packages["/usr/bin/otro.py"] = "otro"
+        self.near["/usr/bin/borg"] = [self.mod("/usr/bin/otro.py")]
+        self.accept(self.said(self.ev(PY, "/usr/bin/borg")))
+        self.assertIsNone(self.said(self.ev(PY, "/usr/bin/borg")))
+        self.content["/usr/bin/borg"] = "b"
+        for strange in ([self.mod("/usr/bin/otro.py"), self.mod("/usr/bin/os.py")], [["/usr/bin/otro.py", None, None]]):
+            self.near["/usr/bin/borg"] = strange
+            f = self.said(self.ev(PY, "/usr/bin/borg"))
+            self.assertEqual((f["sev"], "=1.0" in f["item"]), ("crit", False))
+            self.assertIn(f"Corre con código de otros: {strange[-1][0]}", f["why"])
+            self.assertNotIn("al lado", f["why"])
+
+    def test_the_script_that_ran_the_command(self):
+        self.content["/root/copia.py"] = "c"
+        run = lambda: self.said(self.ev("/usr/bin/rsync", by=self.by("/root/copia.py", PY)))  # noqa: E731
+        before = run()["item"]
+        self.near["/root/copia.py"] = [self.mod("/root/a.py")]
+        self.assertNotEqual(run()["item"], before)
+        # y el de la orden que lanzó, si también es de Python
+        self.content["/usr/bin/copiar"], self.packages["/usr/bin/copiar"] = "x", "copiar"
+        run = lambda: self.said(self.ev(PY, "/usr/bin/copiar", by=self.by("/root/copia.sh", BASH)))  # noqa: E731
+        self.content["/root/copia.sh"] = "s"
+        before = run()["item"]
+        self.near["/usr/bin/copiar"] = [self.mod("/usr/bin/a.py")]
+        self.assertNotEqual(run()["item"], before)
+
+    def test_other_languages_do_not_look_there(self):
+        self.near["/usr/bin/rsnapshot"] = [self.mod("/usr/bin/a.py")]
+        self.assertEqual(self.said(self.ev(PERL, "/usr/bin/rsnapshot"))["sev"], "high")
+
+    def test_without_knowing_them_it_is_nobody(self):
+        self.near["/usr/bin/borg"] = None
+        self.nobody(self.ev(PY, "/usr/bin/borg"))
+        self.content["/usr/bin/borg"] = "b"
+        self.near["/usr/bin/borg"] = [self.mod("/usr/bin/a.py", at=int((T0 - 1) * 1e9))]
+        self.assertIn("set", self.said(self.ev(PY, "/usr/bin/borg")))
+        self.near["/usr/bin/borg"] = [self.mod("/usr/bin/a.py", at=int((T0 + 1) * 1e9))]
+        self.nobody(self.ev(PY, "/usr/bin/borg"), "cambió después")
+
+    def test_while_the_package_manager_does_not_answer(self):
+        self.near["/usr/bin/borg"] = [self.mod("/usr/bin/a.py")]
+        self.packages["/usr/bin/a.py"] = "otro"
+        self.accept(self.said(self.ev(PY, "/usr/bin/borg")))
+        self.answers = False
+        self.assertIsNone(self.said(self.ev(PY, "/usr/bin/borg")))
+        self.near["/usr/bin/borg"] = [self.mod("/usr/bin/a.py", "3" * 64)]
+        self.nobody(self.ev(PY, "/usr/bin/borg"))
+
+
+class WhatPythonImportsFromThere(unittest.TestCase):
+    def test_which_ones_they_are(self):
+        import hashlib
+        import shutil
+        d = os.path.realpath(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        for name in ("a.py", "b.pyc", "c.cpython-313-aarch64-linux-gnu.so", "copia.py", "no-vale.py", ".oculto.py", "nota.txt",
+                     "paq/__init__.py", "paq/x.py", "paq/sub/__init__.pyc", "paq/sub/y.py", "paq/datos/z.py", "suelto/w.py",
+                     "bin/__init__.sh", "bin/v.py", "nat/__init__.abi3.so"):
+            os.makedirs(os.path.dirname(os.path.join(d, name)), exist_ok=True)
+            with open(os.path.join(d, name), "w", encoding="utf-8", newline="\n") as f:
+                f.write(name)
+        os.makedirs(os.path.join(d, "otro"))
+        os.symlink(os.path.join(d, "copia.py"), os.path.join(d, "otro", "lanza"))
+        want = sorted(["a.py", "b.pyc", "c.cpython-313-aarch64-linux-gnu.so", "paq/__init__.py", "paq/x.py",
+                       "paq/sub/__init__.pyc", "paq/sub/y.py", "nat/__init__.abi3.so"])
+        with mock.patch.object(fsworker, "INPROC", True):
+            for script in ("copia.py", "otro/lanza"):                # el directorio del fichero de verdad, como Python
+                got = fsworker.modules(os.path.join(d, script), 50)
+                self.assertEqual([os.path.relpath(m[0], d) for m in got], want)
+            st = os.stat(os.path.join(d, "a.py"))
+            self.assertEqual(got[0][1:], [[st.st_dev, st.st_ino, 4, st.st_mtime_ns, st.st_ctime_ns],
+                                          hashlib.sha256(b"a.py").hexdigest()])
+            self.assertIsNone(fsworker.modules(os.path.join(d, "copia.py"), len(want) - 1))
+            self.assertEqual(len(fsworker.modules(os.path.join(d, "copia.py"), len(want))), len(want))
+            self.assertIsNone(fsworker.modules(os.path.join(d, "no-esta.py"), 50))
+            os.symlink(os.path.join(d, "paq"), os.path.join(d, "paq", "vuelta"))
+            self.assertIsNone(fsworker.modules(os.path.join(d, "copia.py"), 50))
+            os.unlink(os.path.join(d, "paq", "vuelta"))
+            os.symlink("/no/esta.py", os.path.join(d, "roto.py"))
+            self.assertIn([os.path.join(d, "roto.py"), None, None],
+                          fsworker.modules(os.path.join(d, "copia.py"), 50))
+            real = fusefence.safe_open
+            with mock.patch.object(fusefence, "safe_open", lambda p, *a, **k: None if p == os.path.join(d, "paq")
+                                   else real(p, *a, **k)):
+                self.assertIn([os.path.join(d, "paq"), None, None],
+                              fsworker.modules(os.path.join(d, "copia.py"), 50))
+            with mock.patch.object(fusefence, "safe_open", lambda p, *a, **k: None if p == d else real(p, *a, **k)):
+                self.assertIsNone(fsworker.modules(os.path.join(d, "copia.py"), 50))
 
 
 class AnInterpreterElsewhere(_Server):

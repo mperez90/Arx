@@ -106,6 +106,16 @@ def record(k: bytes, v: bytes) -> dict:
             "above": [a for a in above if a[0]]}
 
 
+def number(fd: int | None) -> int | None:
+    """El número que el núcleo da a ese programa, mapa o enlace; None si no hay, o no lo dice."""
+    if fd is None:
+        return None
+    try:
+        return struct.unpack_from("<I", b.obj_info(fd), 4)[0]
+    except OSError:
+        return None
+
+
 class ReaderLog:
     """En arx-gate: el programa, sus mapas y su enlace. Construirlo puede lanzar BpfError (este núcleo no lo acepta)."""
 

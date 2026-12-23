@@ -4502,7 +4502,11 @@ class Keeper:
                 self._sync_secrets()
             except Exception as e:  # noqa: BLE001 - el conjunto nunca tumba al gate
                 self.sec_state = f"error: {type(e).__name__}: {str(e)[:120]}"
-            self._sync_readers()
+            try:
+                self._sync_readers()
+            except Exception as e:  # noqa: BLE001 - quién lo abre tampoco: se dice (kernel_reads) y lo negado sigue negado
+                self.rl_why = f"{type(e).__name__}: {str(e)[:200]}"
+                vitals.swallowed("keeper.readers", e)
 
     def _sync_readers(self) -> None:
         """Quién abre lo guardado, apuntado por el núcleo (readerlog), delante de los programas que lo niegan: con los
@@ -4529,7 +4533,9 @@ class Keeper:
         fds = getattr(self.sec, "fds", None) or {}
         try:
             self._tell_readers()
-            self.rl.attach((id(self.sg), id(self.sec), *(fds.get(k) for k in bpflsm.SEC_LINKS)))
+            # los dos conjuntos que niegan, por el número que el núcleo da a cada enlace (un descriptor se reutiliza)
+            self.rl.attach((id(self.sg), id(self.sec), *(readerlog.number(fd) for fd in (
+                *(getattr(self.sg, "fds", None) or ()), *(fds.get(k) for k in bpflsm.SEC_LINKS)))))
             self.rl_why = None
         except OSError as e:
             self.rl_why = f"{type(e).__name__}: {str(e)[:200]}"

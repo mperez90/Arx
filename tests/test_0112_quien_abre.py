@@ -303,6 +303,30 @@ class TheGateLooks(unittest.TestCase):
                                                 (8, 60): readerlog.OWN_KEY})
         self.assertEqual(k.sec.on_files, k._files_changed)           # el fichero de los códigos se reescribe con otro inodo
 
+    def test_in_front_again_when_any_of_the_refusing_programs_is_another(self):
+        numbers = {7: 70, 8: 80, 9: 90}
+        sg = mock.Mock(fds=[7], arxfiles={})
+        k = keeper(rl=mock.Mock(ring_fd=None), rl_of=sg, sg=sg,
+                   sec=mock.Mock(files=set(), fds={bpflsm.SEC_LINKS[0]: 8}), totp_inode=None, rl_thread=None)
+        said = []
+        k.rl.attach = lambda on: said.append(on)
+        with mock.patch.object(bpflsm, "obj_info", lambda fd, *a: struct.pack("<II", 3, numbers[fd]) + bytes(80)):
+            k._sync_readers()
+            k._sync_readers()
+            self.assertEqual(said[0], said[1])
+            numbers[7] = 71                                          # otro enlace, con el mismo descriptor
+            k._sync_readers()
+            numbers[8] = 81
+            k._sync_readers()
+            sg.fds.append(9)
+            k._sync_readers()
+        self.assertEqual(len(set(said)), 4)
+
+    def test_the_number_of_an_object(self):
+        self.assertIsNone(readerlog.number(None))
+        with mock.patch.object(bpflsm, "obj_info", mock.Mock(side_effect=OSError)):
+            self.assertIsNone(readerlog.number(5))
+
     def test_the_set_says_when_its_files_change(self):
         g = bpflsm.SecretGuard(None, {"files": 1}, {}, True)
         told = []
