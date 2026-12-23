@@ -1,7 +1,7 @@
 """0.1.2 · lo que sale recortado (Telegram, la IA, un webhook, el correo, la exportación) se tapa ANTES de cortar.
 
-Un corte antes de redactar dejaba una llave sin su forma entera y ya no casaba con su patrón. En esas salidas, todo
-recorte de texto pasa por `redact.cut(texto, n)`, que tapa y después corta; esta guardiana lo comprueba por AST.
+En esas salidas, todo recorte de texto pasa por `redact.cut(texto, n)`, que tapa y después corta, para que cada llave
+se tape entera aunque el corte caiga dentro de ella; esta guardiana lo comprueba por AST.
 Corre con:  python3 scripts/run_tests.py
 """
 import os
@@ -105,6 +105,54 @@ class WhatGoesOutIsCoveredBeforeItIsCut(unittest.TestCase):
             self.assertNotIn(blob, redact.cut("x " + blob, 400, free=True))
 
 
+class CutNeverShowsWhatTheWholeTextCovers(unittest.TestCase):
+    """`cut` tapa solo hasta n + CUT_MARGIN: lo que empieza antes de n y sigue más allá (una clave privada larga, un
+    bloque de YAML, un base64 de varios KiB, un JWT o una llave larga) no puede quedar a la vista; un bloque que queda
+    abierto al recortar se tapa hasta el final. Comparado con scrub(texto)[:n], a los tamaños justos del margen."""
+
+    def setUp(self):
+        _isolate(self)
+
+    def cases(self, n):
+        import random
+        from arx import redact
+        rng = random.Random(n)
+        b64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/"
+        rand = lambda k, al=b64: "".join(rng.choice(al) for _ in range(k))   # noqa: E731
+        m = redact.CUT_MARGIN
+        for lead in (1, 50, 399):
+            for tail in (-100, -1, 0, 1, 100, 3000):
+                size = lead + m + tail   # lo que la cosa sigue más allá de n
+                pre = "x" * max(0, n - lead)
+                body = "\n".join(rand(64) for _ in range(size // 65 + 1))
+                yield pre + "-----BEGIN RSA PRIVATE KEY-----\n" + body + "\n-----END RSA PRIVATE KEY-----\nfin", body, False
+                yield pre + "-----BEGIN OPENSSH PRIVATE KEY-----\n" + body, body, False   # sin su END
+                yield pre + "password: |\n" + "\n".join("  " + rand(60) for _ in range(size // 63 + 1)), None, False
+                yield pre + " " + rand(size), None, True                                  # base64 suelto (scrub_free)
+                yield pre + " eyJhbGciOiJIUzI1NiJ9." + "eyJ" + rand(size, b64[:-2] + "_-") + ".sig1234567", None, False
+                yield pre + " sk-ant-" + rand(size, b64[:-2] + "_-"), None, False
+                yield pre + "Authorization: Bearer " + rand(size, b64[:-2]), None, False
+            # lo que se decide con algo que viene después: la «@» de una URL, el «| chpasswd», la comilla de cierre
+            for gap in (1, 40, 300, 900):
+                pre = "x" * max(0, n - lead)
+                yield pre + "https://ana:" + rand(gap, b64[:-2]) + "@h/x", None, False
+                yield pre + "echo root:" + rand(min(gap, 200), b64[:-2]) + " | chpasswd", None, False
+                yield pre + "echo " + rand(min(gap, 190), b64[:-2]) + " | sudo -S true", None, False
+                yield pre + '"password": "' + rand(min(gap, 190), b64[:-2]) + '"', None, False
+
+    def test_around_the_margin(self):
+        from arx import redact
+        with mock.patch.object(redact, "known_secrets", lambda: []):
+            for n in (100, 400, 3900):
+                for text, _body, free in self.cases(n):
+                    whole = (redact.scrub_free(text) if free else redact.scrub(text))[:n]
+                    shown = redact.cut(text, n, free=free)
+                    secret = text[max(0, n - 400):]
+                    windows = {secret[i:i + 12] for i in range(0, min(len(secret), 9000), 3)}
+                    leaked = [w for w in windows if w not in whole and w in shown and "x" * 12 != w]
+                    self.assertEqual(leaked, [], (n, text[n - 30:n + 30][:60], free))
+
+
 class AKeyCutByOthersIsStillCovered(unittest.TestCase):
     """Lo que ya llegó cortado (auditd, journald, `comm`): un prefijo inconfundible al final con 6 o más detrás."""
 
@@ -120,7 +168,8 @@ class AKeyCutByOthersIsStillCovered(unittest.TestCase):
                 with self.subTest(text=text[:20]):
                     self.assertNotIn(piece, redact.structural(text))
                     self.assertNotIn(piece, redact.covered(text))
-            for text in ("ghp_ab", "texto con ghp_" + "aB3dE5 y sigue", "AKIA es una palabra"):
+            for text in ("ghp_ab", "texto con ghp_" + "aB3dE5 y sigue", "AKIA es una palabra", "id x-ghp_abc",
+                         "fin x-xoxb-12345"):
                 with self.subTest(text=text):
                     self.assertEqual(redact.structural(text), text)
 
@@ -150,6 +199,11 @@ class WhatIsReadAsAnotherThingIsCovered(unittest.TestCase):
                 with self.subTest(text=text[:20]):
                     self.assertNotIn(piece, redact.structural(text))
                     self.assertNotIn(piece, redact.covered(text))
+            grows = "\ufdfa" * 6 + " ｔｏｋｅｎ=" + S   # crece 18 veces al normalizarse: esa línea, tapada entera
+            for out in (redact.structural("antes\n" + grows + "\ndespués"), redact.covered("antes\n" + grows + "\ndespués")):
+                self.assertNotIn(S, out)
+                self.assertNotIn("\ufdfa", out)
+                self.assertTrue(out.startswith("antes\n"))
             for text in ("usuario: José Pérez", "ñandú y café", "«redactado» ya"):
                 with self.subTest(text=text):
                     self.assertEqual(redact.structural(text), text)

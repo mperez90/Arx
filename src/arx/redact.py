@@ -83,14 +83,16 @@ _PREFIX_PATTERNS = [(m, re.compile(rx)) for m, rx in (
 _AWS = ("AKIA", "ASIA", "ABIA", "ACCA", "A3T")
 # una llave que otro ya cortó (auditd, journald, `comm`): un prefijo inconfundible al final del texto o de una línea, con
 # 6 caracteres o más detrás, se tapa aunque ya no tenga la forma entera
-_CUT_TAIL = re.compile(r"(?m)(?:(?<![A-Za-z0-9_])(?:gh[pousr]_|github_pat_|glpat-|glptt-|gldt-|glrt-|xox[abposer]-|"
+_CUT_HEAD = re.compile(r"(?<![A-Za-z0-9_])(?:gh[pousr]_|github_pat_|glpat-|glptt-|gldt-|glrt-|xox[abposer]-|"
                        r"xapp-|sk-ant-|sk-proj-|[sr]k_(?:live|test|prod)_|whsec_|(?:AKIA|ASIA|ABIA|ACCA)(?=[A-Z2-7])|"
                        r"AIza|npm_|hf_|hv[sbr]\.|dop_v1_|do[or]_v1_|dckr_pat_|pypi-AgEI|glsa_|glc_|lin_api_|ntn_|figd_|"
-                       r"sntrys_|xai-|gsk_|nvapi-|shippo_|FLWSECK|AGE-SECRET-KEY-1|ATATT|polar_)|"
-                       r"(?<![0-9])\d{5,16}:A)[A-Za-z0-9_./+=-]{6,4096}(?=[\s.…]{0,8}$)")
+                       r"sntrys_|xai-|gsk_|nvapi-|shippo_|FLWSECK|AGE-SECRET-KEY-1|ATATT|polar_|eyJ)|"
+                       r"(?<![0-9])\d{5,16}:A")
+_CUT_TOKEN = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_./+=:-"
+_CUT_TRAIL = " \t\r…"
 _CUT_MARKS = ("gh", "github_pat_", "gl", "xox", "xapp-", "sk-", "k_", "whsec_", "AKIA", "ASIA", "ABIA", "ACCA", "AIza",
               "npm_", "hf_", "hv", "_v1_", "dckr_pat_", "pypi-", "lin_api_", "ntn_", "figd_", "sntrys_", "xai-", "gsk_",
-              "nvapi-", "shippo_", "FLWSECK", "AGE-SECRET", "ATATT", "polar_", ":A")
+              "nvapi-", "shippo_", "FLWSECK", "AGE-SECRET", "ATATT", "polar_", ":A", "eyJ")
 # el secreto de una llave de AWS, suelto: 40 de base64 con mayúsculas, minúsculas y cifras, muy disperso, que no es una
 # huella, una llave pública ni una ruta (`_aws_secret`)
 _AWS_SECRET = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/]{40}(?![A-Za-z0-9+/=_-])")
@@ -474,9 +476,34 @@ def _triggered(text: str) -> bool:
         bool(_AWS_SECRET.search(text)) or bool(_PEM_LINE.search(text)) or _masked(text)
 
 
+def cut_tail(line: str) -> tuple[int, int] | None:
+    """(inicio, fin) de la llave que otro cortó al final de `line`: la última tira, si lleva un prefijo inconfundible
+    con 6 caracteres o más detrás. La tira se busca con rstrip, de una vez."""
+    core = line.rstrip(_CUT_TRAIL)
+    start = len(core.rstrip(_CUT_TOKEN))
+    if len(core) - start < 7:
+        return None
+    tok = core[start:]
+    for m in _CUT_HEAD.finditer(tok):
+        if len(tok) - m.end() >= 6:
+            return start + m.start(), len(core)
+    return None
+
+
+def _cut_tails(text: str) -> str:
+    red, lines, changed = redacted(), text.split("\n"), False
+    for i, line in enumerate(lines):
+        if not any(m in line for m in _CUT_MARKS):
+            continue
+        span = cut_tail(line)
+        if span:
+            lines[i], changed = line[:span[0]] + red + line[span[1]:], True
+    return "\n".join(lines) if changed else text
+
+
 def _masked(text: str) -> bool:
     """¿Se lee distinto de como se escribe? (caracteres de formato, o lo que NFKC cambia: el ancho completo)"""
-    return not text.isascii() and (bool(_CF_HINT.search(text)) or unicodedata.normalize("NFKC", text) != text)
+    return not text.isascii() and (bool(_CF_HINT.search(text)) or not unicodedata.is_normalized("NFKC", text))
 
 
 # los bloques de PEM y de armadura PGP que son públicos: sus líneas se quedan a la vista
@@ -703,28 +730,65 @@ def _strength(parts: list[str]) -> int:
 _FQDN = re.compile(r"^(?=.{4,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,24}\.?$")
 
 
+# lo de `_looks_random` que se mira carácter a carácter, en C (un texto con miles de valores largos no lo encarece)
+_ANY_SPACE = re.compile(r"\s")
+_PART = r"(?:\d+|[a-z]{2,}|[A-Z][a-z]+|[A-Z]{2,})"
+_WORDS_ONLY = re.compile(r"[:._\-/=,]*(?:" + _PART + r"(?:[:._\-/=,]+" + _PART + r")*)?[:._\-/=,]*")
+_HAS_LOWER, _HAS_UPPER, _HAS_DIGIT, _HAS_OTHER = (re.compile(r"[a-z]"), re.compile(r"[A-Z]"), re.compile(r"[0-9]"),
+                                                  re.compile(r"[^A-Za-z0-9]"))
+
+
+def _words_only(v: str) -> bool:
+    """¿Solo palabras y números con separadores? (`user:42:profile`, `en_US.UTF-8`, `prod-eu-west-1`)"""
+    if v.isascii():
+        return bool(_WORDS_ONLY.fullmatch(v))
+    return all(p.isdigit() or (p.isalpha() and (p.islower() or p.istitle() or p.isupper()) and len(p) >= 2)
+               for p in re.split(r"[:._\-/=,]+", v) if p)
+
+
+# lo ya mirado por `_looks_random` en ESTA llamada (un texto que repite el mismo valor miles de veces lo mira una);
+# solo mientras dura: los valores pueden ser secretos y no se quedan en la memoria del proceso
+_SEEN: contextvars.ContextVar[dict | None] = contextvars.ContextVar("arx_redact_seen", default=None)
+
+
 def _looks_random(value: str) -> bool:
+    seen, red = _SEEN.get(), redacted()
+    if seen is None:
+        return _seems_random(value, red)
+    key = (value, red)
+    if key not in seen:
+        if len(seen) >= 4096:
+            seen.clear()
+        seen[key] = _seems_random(value, red)
+    return seen[key]
+
+
+def _seems_random(value: str, red: str) -> bool:
     """¿Este valor parece una llave aleatoria y no evidencia ni una palabra? Para cuando el contexto ya apunta a un
     secreto: un UUID o un hex largo SÍ lo son ahí. Nunca: una IP (también dentro), una ruta o URL, una huella o llave
     pública, una plantilla o variable, un número, una versión, lo que no tiene letras o es una palabra."""
     v = value.strip("\"'")
-    if not 8 <= len(v) <= 300 or any(c.isspace() for c in v):
+    if not 8 <= len(v) <= 300 or _ANY_SPACE.search(v):
         return False
     low = v.lower()
-    if low in _NOT_SECRET or v == redacted() or redacted() in v or v.startswith(("$", "%", "<", "{{", "«", "@")) \
-            or v.startswith(_HOST_KEY_EVIDENCE) or _PATHISH.match(v) or "://" in v or _HAS_IP.search(v):
+    if low in _NOT_SECRET or v == red or red in v or v.startswith(("$", "%", "<", "{{", "«", "@")) \
+            or v.startswith(_HOST_KEY_EVIDENCE) or _PATHISH.match(v) or "://" in v \
+            or ((":" in v or "." in v) and _HAS_IP.search(v)):   # una IP lleva «.» o «:»: sin ellos, ni se busca
         return False
-    if _FQDN.match(v):
+    if "." in v and _FQDN.match(v):
         return False   # revisión L4 (B8): un nombre de dominio (`--key x7k2p9q4z.duckdns.org`) es evidencia
     if _UUID.match(v):
         return True
     if _VERSIONISH.match(v) or v.isdigit():
         return False
-    if all(p.isdigit() or (p.isalpha() and (p.islower() or p.istitle() or p.isupper()) and len(p) >= 2)
-           for p in re.split(r"[:._\-/=,]+", v) if p):
+    if _words_only(v):
         return False   # palabras y números con separadores: `user:42:profile`, `en_US.UTF-8`, `prod-eu-west-1`
-    lower, upper, digit = (any(c.islower() for c in v), any(c.isupper() for c in v), any(c.isdigit() for c in v))
-    other = any(not c.isalnum() for c in v)
+    if v.isascii():
+        lower, upper, digit, other = (bool(_HAS_LOWER.search(v)), bool(_HAS_UPPER.search(v)), bool(_HAS_DIGIT.search(v)),
+                                      bool(_HAS_OTHER.search(v)))
+    else:
+        lower, upper, digit = (any(c.islower() for c in v), any(c.isupper() for c in v), any(c.isdigit() for c in v))
+        other = any(not c.isalnum() for c in v)
     if "/" in v and not (len(v) >= 20 and re.fullmatch(r"[A-Za-z0-9+/=]+", v) and entropy(v) >= 4.0):
         return False   # una ruta relativa, una fracción, una fecha: solo un base64 largo de verdad lleva «/»
     if re.fullmatch(r"[0-9a-fA-F]+", v):
@@ -851,7 +915,7 @@ def _structural(text: str, decode_urls: bool = True) -> str:
             text = pat.sub(red, text)
     _tick()
     if any(m in text for m in _CUT_MARKS):
-        text = _CUT_TAIL.sub(red, text)   # lo que otro ya cortó: el prefijo y lo que queda de la llave
+        text = _cut_tails(text)   # lo que otro ya cortó: el prefijo y lo que queda de la llave
     _tick()
     text = _AWS_SECRET.sub(_aws_secret, text)
     _tick()
@@ -900,30 +964,47 @@ def _structural(text: str, decode_urls: bool = True) -> str:
 _NON_ASCII = re.compile(r"[^\x00-\x7f]+")
 
 
-def normal_view(text: str) -> tuple[str, list[int]] | None:
+NORMAL_GROWTH = 2   # una línea que, normalizada, crece más que esto (U+FDFA da 18 caracteres) no se lee: se tapa
+
+
+def normal_view(text: str) -> tuple[str, list[int], set[int]] | None:
     """El texto como se lee: sin caracteres de formato (categoría Cf: el espacio de ancho cero, el guion blando, las
-    marcas de dirección…) y en NFKC (lo de ancho completo, como ASCII); con la posición en el original de cada carácter.
-    None si se lee igual que se escribe. Lo ASCII va por tramos: solo se mira carácter a carácter lo demás."""
+    marcas de dirección…) y en NFKC (lo de ancho completo, como ASCII); con la posición en el original de cada carácter
+    y las líneas que crecen demasiado al normalizarse (en la vista, vacías: quien la usa las tapa enteras). None si se lee
+    igual que se escribe. Lo ASCII va por tramos: solo se mira carácter a carácter lo demás."""
     if not _masked(text):
         return None
-    out, where, at = [], [], 0
-    for m in _NON_ASCII.finditer(text):
-        a, b = m.span()
-        if a > at:
-            out.append(text[at:a])
-            where.extend(range(at, a))
-        for i in range(a, b):
-            c = text[i]
-            if unicodedata.category(c) == "Cf":
-                continue
-            n = unicodedata.normalize("NFKC", c)
-            out.append(n)
-            where.extend([i] * len(n))
-        at = b
-    if at < len(text):
-        out.append(text[at:])
-        where.extend(range(at, len(text)))
-    return "".join(out), where
+    out, where, big, at = [], [], set(), 0
+    for idx, line in enumerate(text.split("\n")):
+        if idx:
+            out.append("\n")
+            where.append(at - 1)
+        if line.isascii():
+            out.append(line)
+            where.extend(range(at, at + len(line)))
+        else:
+            mine, pos, cap, grown = [], [], NORMAL_GROWTH * len(line) + 16, 0
+            for i, c in enumerate(line):
+                if c < "\x80":
+                    mine.append(c)
+                    pos.append(at + i)
+                    grown += 1
+                    continue
+                if unicodedata.category(c) == "Cf":
+                    continue
+                n = unicodedata.normalize("NFKC", c)
+                grown += len(n)
+                if grown > cap:
+                    break
+                mine.append(n)
+                pos.extend([at + i] * len(n))
+            if grown > cap:
+                big.add(idx)
+            else:
+                out.extend(mine)
+                where.extend(pos)
+        at += len(line) + 1
+    return "".join(out), where, big
 
 
 def _spans(plain: str, got: str) -> list[tuple[int, int]] | None:
@@ -957,11 +1038,18 @@ def _spans(plain: str, got: str) -> list[tuple[int, int]] | None:
 
 def _unmasked(text: str) -> str:
     """Lo que se tapa leyendo el texto como se lee (normal_view), tapado en el original por posiciones; si no se pueden
-    saber, cada línea que se lee distinto, entera."""
+    saber, cada línea que se lee distinto, entera; y entera cada línea que crece demasiado al normalizarse."""
     view = normal_view(text)
     if view is None:
         return text
-    plain, where = view
+    plain, where, big = view
+    if big:   # C3: lo que crece demasiado no se lee: esas líneas, tapadas enteras (en el original y en la vista, vacías)
+        lines = text.split("\n")
+        text = "\n".join(redacted() if i in big else line for i, line in enumerate(lines))
+        view = normal_view(text)
+        if view is None:
+            return text
+        plain, where, _big = view
     _tick()
     token = _SENTINEL.set(True)
     try:
@@ -1015,7 +1103,14 @@ def _decodings(raw: str) -> list[str]:
 
 def structural(text: str) -> str:
     """Lo que solo por su forma es una credencial (02-H8). Lo usa `scrub`; aparte, para probarlo sin secretos guardados."""
-    return _structural(text) if text else text
+    if not text:
+        return text
+    token = _SEEN.set({}) if _SEEN.get() is None else None
+    try:
+        return _structural(text)
+    finally:
+        if token is not None:
+            _SEEN.reset(token)
 
 
 # Tercera ronda (revisor de corrección): el filtro es lineal, pero con 160 KB adversarios tardaba 150 ms, y `record` lo
@@ -1062,9 +1157,9 @@ _QUICK_PIPE_GAP = re.compile(r"[\s|]*")
 
 def _quick_any(s: str) -> bool:
     view = normal_view(s)
-    if view is not None and _quick_any(view[0]):
+    if view is not None and (view[2] or _quick_any(view[0])):
         return True
-    if _CUT_TAIL.search(s):
+    if any(m in s for m in _CUT_MARKS) and any(cut_tail(x) for x in s.split("\n")):
         return True
     if _QUICK_WORDS.search(s) or _QUICK_TOOLS.search(s) or _QUICK_MIXED.search(s) or _AWS_SECRET.search(s):
         return True
@@ -1099,10 +1194,13 @@ def _marked(strings: list[str]) -> set[int]:
     views = [(text, None)]
     view = normal_view(text)
     if view is not None:
-        views.append(view)
+        views.append(view[:2])
+        found.update(view[2])   # C3: lo que crece demasiado al normalizarse, tapado
     for where, pos_of in views:
-        for pat in (_QUICK_WORDS, _QUICK_TOOLS, _QUICK_MIXED, _AWS_SECRET, _CUT_TAIL, _PEM_LINE):
+        for pat in (_QUICK_WORDS, _QUICK_TOOLS, _QUICK_MIXED, _AWS_SECRET, _PEM_LINE):
             mark(pat, where, pos_of)
+        if any(m in where for m in _CUT_MARKS):   # la llave cortada al final de cada una (C1: sin regex de cola)
+            found.update(i for i, x in enumerate(where.split("\n")) if cut_tail(x))
         for marker, pat in _PREFIX_PATTERNS + _MORE_PREFIXES:   # los prefijos de llave, con su forma exacta
             if marker in where or (not marker and any(a in where for a in _AWS)):
                 mark(pat, where, pos_of)
@@ -1122,7 +1220,9 @@ def _quick_lines(text: str, lines: list[str], starts: list[int]) -> bytearray:
         if _PCT_HEX.search(line):
             cur[i] = line
         view = normal_view(line)
-        if view is not None and _PCT_HEX.search(view[0]):
+        if view is not None and view[2]:
+            hit[i] = 1
+        elif view is not None and _PCT_HEX.search(view[0]):
             cur[-1 - i] = view[0]   # la lectura normalizada, aparte (clave negativa)
     for _ in range(URL_DECODE_LEVELS):
         nxt = {}
@@ -1230,8 +1330,7 @@ def _evidence_key() -> bytes | None:
 def covered(text: str) -> str:
     """S1: lo que sale de un texto que la redacción no pudo revisar entera a tiempo: las líneas sin nada que el completo
     pudiera tapar, tal cual; cada una de las demás, tapada entera. Con la longitud del original y su HMAC con una llave
-    de este servidor (no su sha256: con la plantilla, una clave corta se probaría fuera), para que la prueba no se
-    pierda en el registro sellado."""
+    de este servidor, para que la prueba no se pierda en el registro sellado."""
     import hashlib
     lines = text.split("\n")
     starts, at = [], 0
@@ -1330,11 +1429,15 @@ def _blob(m: re.Match) -> str:
     return redacted() if entropy(core) >= BLOB_MIN_ENTROPY else tok
 
 
+CUT_MARGIN = 4096   # lo que `cut` tapa más allá de lo que enseña: más que cualquier llave, y su contexto
+
+
 def cut(text, n: int, free: bool = False, show: bool | str = False) -> str:
     """Lo que sale recortado (Telegram, la IA, un webhook, el correo, la exportación): primero se tapa (`scrub`, o
     `scrub_free` con `free`), luego se hace imprimible si se pide (`show`: True, o "lines" para printable_lines) y al
-    final se corta a `n`. Cortar antes dejaba una llave sin su forma entera, y ya no casaba con su patrón."""
+    final se corta a `n`, para que cada llave se tape entera aunque el corte caiga dentro de ella."""
     s = "" if text is None else text if isinstance(text, str) else str(text)
+    s = s[:max(0, int(n)) + CUT_MARGIN]   # C2: lo que se tapa, acotado; lo que queda abierto al final se tapa igual
     s = scrub_free(s) if free else scrub(s)
     if show == "lines":
         s = printable_lines(s)
