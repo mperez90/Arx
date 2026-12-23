@@ -70,6 +70,10 @@ RESERVED_ROLES = frozenset({"critical"})
 # (1 - reserva); lo crítico, todo.
 TRIAGE_SHARE = 0.3
 TRIAGE_ROLES = frozenset({"triage"})
+# Lo que provoca un solo actor (una cuenta, un servicio, un contenedor, una IP: response.actors) no gasta más que esta
+# parte de cada tope, tampoco de la reserva de lo crítico: sus señuelos no dejan sin modelo a los incidentes de los demás.
+ACTOR_SHARE = 0.25
+ACTORS_KEPT = 64          # actores que se cuentan por día (los que más gastaron)
 _lock = threading.Lock()
 # la cuenta de hoy de ESTE proceso (por si el disco falla) y las llamadas en vuelo (reservadas, aún sin contestar)
 _mem: dict = {"day": None, "calls": 0, "tokens": 0, "usd": 0.0, "inflight": 0}
@@ -202,6 +206,7 @@ def _record_in_file(prov: str, model: str, inp: int, out: int, role: str | None,
         r = d.setdefault("by_role", {}).setdefault(str(role)[:16], {"calls": 0, "tokens": 0})
         r["calls"] += 1
         r["tokens"] += int(inp) + int(out)
+    _count_actor(d, (res or {}).get("who"), int(inp) + int(out), usd)
     for old in sorted(days)[:-KEEP_DAYS]:
         days.pop(old, None)
     _write(data)
@@ -339,6 +344,7 @@ def _settle(data: dict, dead: list[dict], now: float | None) -> None:
         d["calls"] = int(d.get("calls") or 0) + 1
         d["in"] = int(d.get("in") or 0) + int(e.get("tokens") or 0)
         d["unrecorded"] = int(d.get("unrecorded") or 0) + 1
+        _count_actor(d, e.get("who"), int(e.get("tokens") or 0), e.get("usd"))
         if e.get("usd") is None:
             d["priced"] = False
         else:
@@ -361,6 +367,30 @@ def estimate(payload: dict, model: str, cfg: dict | None, max_tokens: int | None
     return inp + out, cost(model, inp, out, cfg=cfg)
 
 
+def of_actor(data: dict, live: list[dict], who: str | None, now: float | None = None) -> dict | None:
+    """{calls, tokens, usd} de lo que provocó hoy ese actor, con lo que tiene en vuelo; None si no se sabe quién es."""
+    if not who or who == "?":
+        return None
+    d = (((data.get("days") or {}).get(_day(now)) or {}).get("by_actor") or {}).get(who) or {}
+    mine = [e for e in live if e.get("who") == who]
+    return {"calls": int(d.get("calls") or 0) + len(mine),
+            "tokens": int(d.get("tokens") or 0) + sum(int(e.get("tokens") or 0) for e in mine),
+            "usd": float(d.get("usd") or 0.0) + sum(float(e.get("usd") or 0.0) for e in mine)}
+
+
+def _count_actor(d: dict, who: str | None, tokens: int, usd: float | None) -> None:
+    if not who or who == "?":
+        return
+    by = d.setdefault("by_actor", {})
+    a = by.setdefault(str(who)[:80], {"calls": 0, "tokens": 0, "usd": 0.0})
+    a["calls"] += 1
+    a["tokens"] += int(tokens)
+    a["usd"] = round(a["usd"] + float(usd or 0.0), 6)
+    for old in sorted(by, key=lambda k: (k != who, by[k]["tokens"]), reverse=True)[ACTORS_KEPT:]:
+        if old != who:
+            by.pop(old, None)
+
+
 def share_of(role: str | None, caps: dict) -> float:
     """La parte de cada tope que puede gastar un papel: lo crítico, todo; lo que clasifica lo leve, TRIAGE_SHARE; lo
     demás, hasta la reserva."""
@@ -371,8 +401,12 @@ def share_of(role: str | None, caps: dict) -> float:
     return 1.0 - caps["reserve"]
 
 
-def _state(caps: dict, spent: dict, role: str | None) -> dict:
+def _state(caps: dict, spent: dict, role: str | None, mine: dict | None = None, who: str | None = None) -> dict:
     share = share_of(role, caps)
+    for dim in ("usd", "tokens", "calls") if mine is not None else ():
+        if mine[dim] >= caps[dim] * ACTOR_SHARE:
+            return {"allowed": False, "dim": "actor", "who": who, "used": mine[dim], "cap": caps[dim],
+                    "limit": caps[dim] * ACTOR_SHARE, "caps": caps, "spent": spent, "role": role, "reserve_spent": False}
     for dim in ("usd", "tokens", "calls"):
         limit = caps[dim] * share
         if spent[dim] >= limit:
@@ -382,10 +416,14 @@ def _state(caps: dict, spent: dict, role: str | None) -> dict:
     return {"allowed": True, "dim": None, "caps": caps, "spent": spent, "role": role}
 
 
-def hard_state(cfg: dict | None, role: str | None = None, now: float | None = None) -> dict:
+def hard_state(cfg: dict | None, role: str | None = None, now: float | None = None, who: str | None = None) -> dict:
     """{allowed, dim, used, cap, limit, caps, spent, reserve_spent}: si una llamada de este papel cabe hoy en el tope
-    duro (por tramos: `share_of`)."""
-    return _state(hard_caps(cfg), used_today(now), role)
+    duro (por tramos: `share_of`; y con `who`, en la parte de ese actor)."""
+    mine = None
+    if who:
+        data = config.read_json(_path(), {}) or {}
+        mine = of_actor(data, _inflight(data)[0], who, now)
+    return _state(hard_caps(cfg), used_today(now), role, mine, who)
 
 
 TRANSIENT_DIMS = frozenset({"inflight", "busy", "unaccounted"})
@@ -397,7 +435,7 @@ def _refused(caps: dict, spent: dict, role: str | None, dim: str) -> dict:
 
 
 def reserve(cfg: dict | None, role: str | None = None, now: float | None = None, est_tokens: int = 0,
-            est_usd: float | None = 0.0, model: str | None = None) -> dict:
+            est_usd: float | None = 0.0, model: str | None = None, who: str | None = None) -> dict:
     """Reserva, de forma ATÓMICA entre hilos y entre procesos (L4-2), una llamada: comprobar el tope con lo apuntado más
     lo que está en vuelo en cualquier proceso, tomar una ranura y apuntar la reserva es una sola operación bajo el
     cerrojo de la cuenta (revisor de corrección: 8 hilos con tope 10 hacían 16 consultas; entre el guardián y la CLI,
@@ -423,7 +461,7 @@ def reserve(cfg: dict | None, role: str | None = None, now: float | None = None,
             if dead:
                 _settle(data, dead, now)
             spent = _spent(data, live, now)
-            st = _state(caps, spent, role)
+            st = _state(caps, spent, role, of_actor(data, live, who, now), who)
             if st["allowed"]:
                 where = _slot_dir()
                 held = {e["slot"] for e in live if e.get("where", where) == where}
@@ -443,13 +481,14 @@ def reserve(cfg: dict | None, role: str | None = None, now: float | None = None,
                         {"id": rid, "slot": slot, "where": where, "pid": os.getpid(), "at": round(time.time(), 3),
                          "day": _day(now),
                          "role": str(role or "")[:16], "model": str(model or "")[:80], "tokens": max(0, int(est_tokens)),
+                         **({"who": str(who)[:80]} if who else {}),
                          "usd": None if est_usd is None else round(max(0.0, float(est_usd)), 6)})
                     try:
                         _write(data)
                     except OSError:
                         _free(fd)
                         return _refused(caps, spent, role, "unaccounted")
-                    _local.res = {"id": rid, "fd": fd, "state": "reserved"}
+                    _local.res = {"id": rid, "fd": fd, "state": "reserved", "who": str(who)[:80] if who else None}
                     return st
             if dead:
                 try:
@@ -496,8 +535,8 @@ def release(now: float | None = None, sent: bool = False) -> None:
         _free(res["fd"])
 
 
-def over_hard_budget(cfg: dict | None, role: str | None = None, now: float | None = None) -> bool:
-    return not hard_state(cfg, role, now)["allowed"]
+def over_hard_budget(cfg: dict | None, role: str | None = None, now: float | None = None, who: str | None = None) -> bool:
+    return not hard_state(cfg, role, now, who)["allowed"]
 
 
 def number(v) -> str:
@@ -540,6 +579,10 @@ def hard_text(st: dict) -> str:
     if dim == "unaccounted":
         return tr("this AI query could not be written to the spending account (is the disk full?), so it did not go "
                   "out: every query is counted before it leaves")
+    if dim == "actor":
+        return tr("the share of the AI that {who} can use in a day is used up ({pct}% of the daily cap): what it does "
+                  "still gets Arx's usual response, and the incidents of others still go to the model",
+                  who=who_text(st.get("who")), pct=round(100 * ACTOR_SHARE))
     shown = {"usd": lambda v: f"{money(v)} USD", "tokens": lambda v: tr("{n} tokens", n=number(v)),
              "calls": lambda v: tr("{n} queries", n=number(v))}.get(dim, str)
     hint = _HINT.get(dim, "ai.daily_usd")
@@ -557,6 +600,15 @@ def hard_text(st: dict) -> str:
     return tr("the AI operator's daily cap is reached ({used} of {cap}), the reserve for critical incidents too: "
               "nothing more goes to the model today (to raise it: arx config set {key} …)", used=shown(used),
               cap=shown(cap), key=hint)
+
+
+def who_text(who: str | None) -> str:
+    """El actor de la cuenta de gasto, para una persona."""
+    from arx.i18n import tr
+    if str(who or "").startswith("ip:"):
+        return tr("the address {ip}", ip=str(who)[3:])
+    from arx.modules import response
+    return response.actor_key_text(who)
 
 
 def over_soft_budget(cfg: dict, now: float | None = None) -> bool:

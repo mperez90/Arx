@@ -492,17 +492,18 @@ def _note_exhausted(st: dict, role: str | None) -> None:
     try:
         from datetime import datetime, timezone
         today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-        tier = "reserve" if role in usage.RESERVED_ROLES else "triage" if role in usage.TRIAGE_ROLES else "general"
+        mine = st.get("dim") == "actor"   # la parte de un actor: a los demás no les quita nada
+        tier = f"actor {st.get('who')}"[:96] if mine else "reserve" if role in usage.RESERVED_ROLES else "triage" if role in usage.TRIAGE_ROLES else "general"
         path = config.state_dir() / "ai_budget_notice.json"
         with config.locked("ai_budget_notice"):
             seen = config.read_json(path, {}) or {}
             if seen.get(tier) == today:
                 return
-            seen[tier] = today
+            seen = {**{k: v for k, v in seen.items() if v == today or not k.startswith("actor ")}, tier: today}
             config.write_json(path, seen)
         from arx.modules import response
         # el tramo de lo leve agotado no deja sin modelo a nada grave: gravedad baja (tercera ronda, O-C)
-        response.record({"kind": "ai_budget_exhausted", "sev": "low" if tier == "triage" else "high",
+        response.record({"kind": "ai_budget_exhausted", "sev": "low" if tier == "triage" else "med" if mine else "high",
                          "dim": st.get("dim"), "tier": tier, "detail": usage.hard_text(st)})
     except Exception:  # noqa: BLE001 - avisar nunca cambia que la petición no sale
         pass
@@ -515,7 +516,7 @@ class Engine:
     real)."""
 
     def __init__(self, cfg: dict | None = None, post=_http_post, max_tokens: int = 16000, role: str | None = None,
-                 on_usage=None, budget_role: str | None = None):
+                 on_usage=None, budget_role: str | None = None, actor: str | None = None):
         self.cfg = cfg if cfg is not None else config.load_config()
         self._post = post
         self.max_tokens = max_tokens
@@ -523,6 +524,7 @@ class Engine:
         # 02-H1: de qué tramo del tope duro gasta (por defecto, el de su papel). Un pendiente crítico usa el modelo de
         # lo crítico, pero no su reserva; la segunda opinión de un incidente crítico, sí
         self.budget_role = budget_role or role
+        self.actor = actor   # quién provocó lo que se pregunta (response.actors): gasta como mucho su parte del día
         self.on_usage = on_usage
         self.last: dict = {}   # la última respuesta: proveedor, modelo, tokens
 
@@ -544,7 +546,8 @@ class Engine:
         más que puede costar; si no cabe, BudgetExhausted (y se dice una vez al día por tramo)."""
         from arx.ai import usage
         tokens, usd = usage.estimate(payload or {}, model or "", self.cfg, self.max_tokens)
-        st = usage.reserve(self.cfg, self.budget_role, est_tokens=tokens, est_usd=usd, model=model)
+        st = usage.reserve(self.cfg, self.budget_role, est_tokens=tokens, est_usd=usd, model=model,
+                           **({"who": self.actor} if self.actor else {}))
         if not st["allowed"]:
             if st.get("dim") not in usage.TRANSIENT_DIMS:   # lo pasajero no es «tope agotado»: no se registra como tal
                 _note_exhausted(st, self.budget_role)

@@ -373,6 +373,25 @@ def group_findings(pairs: list) -> list[dict]:
     return out
 
 
+def fair_order(items: list, sev, who) -> list:
+    """Por gravedad y, dentro de ella, por turnos: el primero de cada quien, luego el segundo de cada quien… Donde solo
+    cabe una parte (los botones de un aviso, lo que se pregunta al modelo), el ruido de uno no tapa lo de los demás."""
+    seen: dict[tuple, int] = {}
+    keyed = []
+    for i, x in enumerate(items):
+        k = (_SEV_ORDER.get(sev(x), 9), str(who(x)))
+        seen[k] = seen.get(k, 0) + 1
+        keyed.append((k[0], seen[k], i, x))
+    keyed.sort(key=lambda t: t[:3])
+    return [x for *_k, x in keyed]
+
+
+def fair_groups(groups: list) -> list:
+    """Los grupos de un aviso, por gravedad y por turnos entre quienes los provocan (outcome["actor"])."""
+    return fair_order(groups, lambda g: g.get("sev"),
+                      lambda g: next((o.get("actor") for _f, o in g.get("members") or [] if o.get("actor")), id(g)))
+
+
 def group_fps(group: dict) -> list[str]:
     return [o.get("fp") for _f, o in group["members"] if o.get("fp")]
 
@@ -419,7 +438,7 @@ def batch_alert(groups: list, assessment: str | None = None, channel: str = "tel
     if len(full) <= limit:
         return full
     short = []
-    for g in groups:
+    for g in fair_groups(groups):
         title = g.get("title") or (g["members"][0][0].get("detail", "") if g["members"] else "")
         short.append(f"[{g.get('sev', '?')}] {san(str(title))}")
         for f, o in g["members"][:2]:
@@ -443,7 +462,7 @@ def quiet_digest(items: list, channel: str = "telegram", limit: int = NOTIFY_LIM
         by_sev[e.get("sev")] = by_sev.get(e.get("sev"), 0) + 1
     counts = ", ".join(f"{n} {s}" for s, n in sorted(by_sev.items(), key=lambda kv: _SEV_ORDER.get(kv[0], 9)))
     lines = [tr("During quiet hours ({counts}):", counts=counts)]
-    for e in sorted(items, key=lambda e: _SEV_ORDER.get(e.get("sev"), 9))[:20]:
+    for e in fair_order(items, lambda e: e.get("sev"), lambda e: e.get("who") or id(e))[:20]:
         lines.append(tr("  [{sev}] {detail}  · id {fp}", sev=e.get("sev", "?"),
                         detail=san(str(e.get("detail", ""))), fp=str(e.get("fp") or "")[:6]))
     if len(items) > 20:

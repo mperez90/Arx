@@ -115,7 +115,7 @@ LEARNING_KINDS = frozenset({
     "kernel_shield_degraded",
     # 0.1.2 · canarios (idea A): el eco externo de un cebo no depende de lo normal del servidor
     "canary_echo", "canary_echo_hijack", "canary_echo_stale", "canary_echo_key", "canary_echo_flooded",
-    "canary_key_read"})
+    "canary_key_read", "bot_token_shared"})
 _last_signals: list = [None]   # lo que vio el último barrido, también lo que no se avisa al aprender (la historia)
 
 
@@ -566,7 +566,7 @@ def _offers(groups: list[dict]) -> list[dict]:
     from arx.modules import actions
     out: list[dict] = []
     try:
-        for g in sorted(groups, key=lambda g: explain._SEV_ORDER.get(g.get("sev"), 9)):
+        for g in explain.fair_groups(groups):
             for f, o in g.get("members") or []:
                 out += actions.offers(f, o)
                 if len(out) >= MAX_OFFERS:
@@ -1205,6 +1205,7 @@ def _detectors_010(base: dict, snap: dict, sets: dict) -> list[dict]:
     from arx.modules import smbwatch
     out += _quietly(smbwatch.sweep, [])   # H4 (campo rc3): la de Samba que Samba no escribe, por sus conexiones
     out += _quietly(_gate_findings, [])                           # W5: lo que el gate paró (o habría parado)
+    out += _quietly(telegram.findings, [])                        # otro programa lee los mensajes del bot
     out += _quietly(lambda: _kcover(sets), [])                    # 0.1.2: escaladas, memoria, montajes, BPF, T1554
     out += _quietly(lambda: _mac(sets, snap), [])                 # W9: SELinux o AppArmor que dejan de defender
     out += _quietly(lambda: _tamper(sets, snap), [])              # A4: cortafuegos, sysctl del núcleo y registros
@@ -2046,14 +2047,34 @@ def _budget_left(cfg: dict) -> int:
     return int(cfg.get("llm_daily_budget", LLM_DAILY_BUDGET)) - used
 
 
+def _batch_actors(batch: list[tuple[dict, dict]]) -> set[str]:
+    """Quiénes provocaron el lote (response.actors); lo que no se sabe de quién es, «?»."""
+    return {str(o.get("actor") or "?") for _f, o in batch}
+
+
+def _actors_budget_left(cfg: dict, who: set[str]) -> bool:
+    """¿Le queda a alguno de ellos parte del análisis de texto del día (usage.ACTOR_SHARE)? Un lote en el que hay algo de
+    otro se analiza."""
+    from arx.ai import usage
+    today = datetime.now(timezone.utc).date().isoformat()
+    by = config.read_json(_usage_path()).get("by") or {}
+    n = by.get("n") if by.get("day") == today and isinstance(by.get("n"), dict) else {}
+    cap = max(1, int(int(cfg.get("llm_daily_budget", LLM_DAILY_BUDGET)) * usage.ACTOR_SHARE))
+    return not who or "?" in who or any(int(n.get(w) or 0) < cap for w in who)
+
+
 _budget_lock = threading.Lock()  # el hilo del modelo y los demás gastan del mismo presupuesto
 
 
-def _spend_budget() -> None:
+def _spend_budget(who=()) -> None:
     today = datetime.now(timezone.utc).date().isoformat()
     with _budget_lock:
         u = config.read_json(_usage_path())
-        config.write_json(_usage_path(), {today: u.get(today, 0) + 1}, soft=True)  # solo el día en curso
+        by = u.get("by") if isinstance(u.get("by"), dict) and u["by"].get("day") == today else {"day": today, "n": {}}
+        for w in set(who) - {"?"}:
+            by["n"][w] = int(by["n"].get(w) or 0) + 1
+        config.write_json(_usage_path(), {today: u.get(today, 0) + 1, **({"by": by} if by["n"] else {})},
+                          soft=True)  # solo el día en curso
 
 
 def _recent_incidents(n: int = 15) -> list[dict]:
@@ -2147,13 +2168,16 @@ def _text_budget_role(new: list[tuple[dict, dict]]) -> str | None:
 
 
 def _assess_with_engine(new: list[tuple[dict, dict]], base: dict, cfg: dict) -> str | None:
+    who = _batch_actors(new)
+    if not _actors_budget_left(cfg, who):
+        return None
     try:
-        eng = engine.Engine(cfg, budget_role=_text_budget_role(new))
+        eng = engine.Engine(cfg, budget_role=_text_budget_role(new), actor=next(iter(who)) if len(who) == 1 else None)
         if not eng.providers_in_order():
             return None
         fence = redact.nonce()
         content = _request_for_model(new, base, ANALYSIS_REQUEST, fence)
-        _spend_budget()
+        _spend_budget(who)
         ans, _ = eng.ask([{"role": "user", "content": content}], system=redact.fenced(SYSTEM_PROMPT, fence))
         return ans
     except engine.ProviderError:
@@ -2578,7 +2602,7 @@ class SlowLayer:
         from arx.ai import operator, usage
         judgements: list[tuple] = []
         _quietly(lambda: intel.annotate([f for f, _o in batch], wait_s=3.0), None)  # el expediente, con su reputación
-        groups = sorted(explain.group_findings(batch), key=lambda g: explain._SEV_ORDER.get(g["sev"], 9))
+        groups = explain.fair_groups(explain.group_findings(batch))   # el ruido de uno no se queda los turnos de todos
         groups = [g for g in groups if not operator.settled({"members": g["members"]})]   # ya resuelto: sin modelo
         # H15 (campo de rc3): lo leve sin ninguna acción posible (web_attack, web_scan: solo se registran) no va al
         # modelo, tampoco al análisis de texto de abajo: ni puede cambiar nada ni aporta, y agotaba cada día el
@@ -2600,8 +2624,11 @@ class SlowLayer:
                 low += 1
             else:
                 role = "critical" if g["sev"] == "crit" else "decision"
+                who = operator.who_of({"lead": g["members"][0]})
                 cap = ("batch" if serious_n >= per_batch else "hour" if operator.steps_left(self.cfg, g["sev"]) <= 0
-                       else "day" if usage.over_hard_budget(self.cfg, role) else None)
+                       else "day" if usage.over_hard_budget(self.cfg, role)
+                       else "actor" if operator.steps_left(self.cfg, g["sev"], who=who) <= 0
+                       or usage.over_hard_budget(self.cfg, role, who=who) else None)
                 if cap:   # con el tope, solo un veredicto que ya hubiera (02-H1: reutilizar no gasta nada)
                     model_ok = False
             lead = min(g["members"], key=lambda m: explain._SEV_ORDER.get(m[0].get("sev"), 9))
@@ -2619,9 +2646,9 @@ class SlowLayer:
             if j:
                 judgements.append((j, lead))
         reasons = {"batch": tr("the cap of {n} per batch", n=per_batch), "hour": tr("the hourly cap"),
-                   "day": tr("the daily cap")}
+                   "day": tr("the daily cap"), "actor": tr("the share of whoever caused them")}
         note = tr("{n} serious incident(s) of this batch went without the AI operator ({why}); Arx's usual response "
-                  "applies to them", n=skipped, why=", ".join(reasons[w] for w in ("batch", "hour", "day")
+                  "applies to them", n=skipped, why=", ".join(reasons[w] for w in ("batch", "hour", "day", "actor")
                                                               if w in why)) if skipped else ""
         if not judgements:
             if skipped:   # los topes: tampoco el análisis de texto (sería otra consulta)

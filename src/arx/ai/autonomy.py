@@ -176,22 +176,30 @@ def _actions_path():
     return config.state_dir() / "ai_actions.json"
 
 
-def recent_actions(now: datetime | None = None) -> list[str]:
+def recent_actions(now: datetime | None = None, who: str | None = None) -> list[dict]:
+    """Las acciones automáticas de la última hora, {at, who}; con `who`, solo las que provocó ese actor."""
     now = now or datetime.now(timezone.utc)
     cut = now - timedelta(hours=1)
     out = []
-    for at in config.read_json(_actions_path(), []) or []:
+    for e in config.read_json(_actions_path(), []) or []:
+        e = e if isinstance(e, dict) else {"at": e}   # una versión anterior guardaba solo la hora
         try:
-            if datetime.fromisoformat(at) > cut:
-                out.append(at)
+            if datetime.fromisoformat(e.get("at")) > cut and (who is None or e.get("who") == who):
+                out.append(e)
         except (TypeError, ValueError):
             continue
     return out
 
 
-def note_action(now: datetime | None = None) -> None:
+def actor_cap(per_hour: int) -> int:
+    """Cuántas de las acciones de la hora puede provocar un solo actor: un tercio, y al menos una."""
+    return max(1, -(-per_hour // 3)) if per_hour > 0 else 0
+
+
+def note_action(now: datetime | None = None, who: str | None = None) -> None:
     now = now or datetime.now(timezone.utc)
-    config.write_json(_actions_path(), recent_actions(now) + [now.isoformat(timespec="seconds")])
+    config.write_json(_actions_path(), recent_actions(now) + [{"at": now.isoformat(timespec="seconds"),
+                                                               **({"who": who} if who else {})}])
 
 
 def decide(v: dict, cert: dict, kind: str, sev: str | None, ctx: dict, cfg: dict | None,
@@ -245,6 +253,11 @@ def decide(v: dict, cert: dict, kind: str, sev: str | None, ctx: dict, cfg: dict
             down(tr("the account has a verified live session: locking it needs your word"))
         elif len(recent_actions(now)) >= s["max_actions_per_hour"]:
             down(tr("already {n} automatic actions in the last hour", n=s["max_actions_per_hour"]))
+        elif ctx.get("who") not in (None, "?") and \
+                len(recent_actions(now, ctx["who"])) >= actor_cap(s["max_actions_per_hour"]):
+            from arx.ai import usage
+            down(tr("already {n} automatic actions in the last hour because of {who}",
+                    n=actor_cap(s["max_actions_per_hour"]), who=usage.who_text(ctx["who"])))
     if level == 0 and action == "escalate":
         action = "none"  # nivel «explica»: ni pregunta
     tier = ver.ACTION_TIER[action]

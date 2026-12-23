@@ -69,6 +69,7 @@ AFTER_H = 6
 LEAVE_AGAIN_H = 24
 MAX_PER_RUN = 4
 MAX_PER_DAY = 20
+MAX_PER_ACTOR = 5         # de ellas, por lo que provocó un mismo actor (response.actors)
 STEPS = 6
 RECENT_S = 3600
 LOGIN_MAX_AGE_S = 7 * 86400
@@ -234,8 +235,9 @@ def collect(cfg: dict | None, now: datetime | None = None, every: bool = False) 
             if at and now - at < timedelta(hours=LEAVE_AGAIN_H) and s.get("sig") == _sig(c):
                 continue   # ya analizado y sin cambios (dejado para ti, en sombra o sin poder aplicarse)
         keep.append(c)
-    order = {"crit": 0, "high": 1, "med": 2, "low": 3}
-    return sorted(keep, key=lambda c: (order.get(str(c.get("sev")), 4), str(c.get("since"))))
+    from arx.modules import explain   # por gravedad y, dentro de ella, por turnos entre quienes los provocaron
+    return explain.fair_order(sorted(keep, key=lambda c: str(c.get("since"))), lambda c: c.get("sev"),
+                              lambda c: _who(c) or c["cid"])
 
 
 def _gone(c: dict, now: datetime) -> bool:
@@ -552,7 +554,8 @@ def investigate(c: dict, cfg: dict, base: dict | None, eng_factory=None, now: da
                 "provenance": {"ok": (prov or {}).get("ok"), "why": (prov or {}).get("why")},
                 "author": author_facts(prov), "model": None, "steps": 0, "dossier": {}}
     d = _dossier(c, opts, human, base, prov, now)
-    make = eng_factory or (lambda r: engine.Engine(cfg, role=r, budget_role="decision"))   # 02-H1: nunca la reserva
+    make = eng_factory or (lambda r: engine.Engine(cfg, role=r, budget_role="decision",   # 02-H1: nunca la reserva
+                                                         actor=_who(c)))
     eng = make("critical" if c.get("sev") == "crit" else "decision")
     if not eng.providers_in_order():
         return None
@@ -632,11 +635,19 @@ def _finding(c: dict) -> dict:
             "fp_key": c.get("fp_key")}
 
 
-def _decided_today(now: datetime) -> int:
+def _who(c: dict) -> str | None:
+    """Quién provocó el pendiente (response.actors), por lo que quedó apuntado de él."""
+    from arx.modules import response
+    who = response.actor_spender({"kind": c.get("kind"), "target": c.get("target") or {}})
+    return who if who != "?" else None
+
+
+def _decided_today(now: datetime, who: str | None = None) -> int:
     st = _load()
     day = now - timedelta(days=1)
     return sum(1 for r in st["records"].values()
-               if r.get("decision") not in ("leave", None) and not r.get("shadow") and (_dt(r.get("at")) or now) > day)
+               if (who is None or r.get("who") == who)
+               and r.get("decision") not in ("leave", None) and not r.get("shadow") and (_dt(r.get("at")) or now) > day)
 
 
 LEGIT_MIN_TRUSTED = 3
@@ -746,6 +757,8 @@ def decide(c: dict, v: dict, cert: dict, opts: list[dict], cfg: dict, prov: dict
             return leave(tr("only against a serious attack in progress: {why}", why="; ".join(problems)))
     if cls != "neutral" and _decided_today(now) >= MAX_PER_DAY:
         return leave(tr("already {n} decisions in the last day", n=MAX_PER_DAY))
+    if cls != "neutral" and (who := _who(c)) and _decided_today(now, who) >= MAX_PER_ACTOR:
+        return leave(tr("already {n} decisions in the last day about {who}", n=MAX_PER_ACTOR, who=usage.who_text(who)))
     return {"option": chosen["id"], "recommended": chosen["id"], "why_not": None, "certainty": value}
 
 
@@ -1127,6 +1140,8 @@ def _finish(r: dict, cfg: dict, enforce: bool, notify_send=None) -> dict | None:
                              "recommended", "why_not", "provenance", "model", "steps")}
     if r.get("author"):
         rec["author"] = r["author"]
+    if (who := _who(r["case"])):
+        rec["who"] = who
     rec.update(rid=_rid(r["cid"], at), at=at, shadow=shadow and r["decision"] != "leave", applied=False)
     if not rec["shadow"]:
         ok, msg, u = _apply_option(r["decision"], r["case"], "ai")
