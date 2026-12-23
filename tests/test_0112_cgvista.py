@@ -90,6 +90,65 @@ class TheRootOfTheTree(_Tree):
         self.assertIn("system.slice/arx.service/sub", got)
 
 
+class WithoutOpenat2(_Tree):
+    """RestrictSUIDSGID= deja openat2 en ENOSYS (seccomp no puede mirar el modo dentro de struct open_how): entonces,
+    componente a componente y sin pasar por ningún punto de montaje de mountinfo."""
+
+    def root(self, points):
+        info = os.path.join(self.d, "mountinfo")
+        with open(info, "w") as f:
+            for i, p in enumerate(points):
+                f.write(f"{30 + i} 1 0:{40 + i} / {p.replace(' ', chr(92) + '040')} rw - cgroup2 cgroup2 rw\n")
+        p = mock.patch.object(cgroupfs, "MOUNTINFO", info)
+        p.start()
+        self.addCleanup(p.stop)
+        r = cgroupfs.Root(self.d, magic=None)
+        self.addCleanup(r.close)
+        r.openat2 = False
+        r._below = (0.0, None)
+        return r
+
+    def test_the_mount_points_of_mountinfo(self):
+        info = os.path.join(self.d, "mi")
+        with open(info, "w") as f:
+            f.write("36 25 0:30 / /sys/fs/cgroup rw - cgroup2 cgroup2 rw\n"
+                    "40 36 0:44 / /sys/fs/cgroup/a\\040b rw - tmpfs none rw\n")
+        self.assertEqual(cgroupfs.mount_points(info), ["/sys/fs/cgroup", "/sys/fs/cgroup/a b"])
+        self.assertIsNone(cgroupfs.mount_points(os.path.join(self.d, "nada")))
+
+    def test_nothing_is_read_across_a_mount_point(self):
+        r = self.root([self.d, os.path.join(self.sl, "arx.service")])
+        self.assertTrue(r.checkable())
+        self.assertEqual(r.mounts_below(), {"system.slice/arx.service"})
+        for read in (lambda: r.stat("system.slice/arx.service"), lambda: r.read("system.slice/arx.service/cgroup.procs"),
+                     lambda: r.listdir("system.slice/arx.service")):
+            with self.assertRaises(cgroupfs.ViewError):
+                read()
+        self.assertEqual(r.read("system.slice/arx-gate.service/cgroup.procs"), b"10\n")   # lo de al lado, sí
+
+    def test_a_space_in_the_mount_point(self):
+        os.makedirs(os.path.join(self.sl, "a b"))
+        r = self.root([os.path.join(self.sl, "a b")])
+        with self.assertRaises(cgroupfs.ViewError):
+            r.listdir("system.slice/a b")
+
+    def test_without_mountinfo_it_cannot_be_checked(self):
+        r = self.root([])
+        os.unlink(os.path.join(self.d, "mountinfo"))
+        r._below = (0.0, None)
+        self.assertFalse(r.checkable())
+        self.assertEqual(r.read("system.slice/arx.service/cgroup.procs"), b"10\n")   # se lee, pero sin comprobar
+
+    def test_the_view_says_it(self):
+        r = self.root([os.path.join(self.sl, "arx.service")])
+        with mock.patch.object(selfprotect, "CGROUP_ROOT", self.d), mock.patch.object(selfprotect, "CGROUP", self.sl), \
+                mock.patch.object(selfprotect, "_cg_root", lambda: r):
+            selfprotect._arx_cgfiles(self.sl)
+        self.addCleanup(selfprotect._cgfiles_view.update, {"units": (), "verified": False, "real": False})
+        self.assertEqual((selfprotect._cgfiles_view["units"], selfprotect._cgfiles_view["verified"]),
+                         (("arx-gate.service",), True))
+
+
 class WhatTheGateProtects(_Tree):
     def test_the_same_inodes_as_before(self):
         got = selfprotect._arx_cgfiles(self.sl)

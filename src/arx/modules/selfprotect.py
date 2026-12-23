@@ -1314,7 +1314,7 @@ def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
                 out.setdefault(r.stat(_rel(base, name)).st_ino, bpflsm.ROLE_GUARD)
             except OSError:
                 continue
-        _cgfiles_view.update(units=tuple(seen), verified=bool(r.verified), real=real, why=None)
+        _cgfiles_view.update(units=tuple(seen), verified=r.checkable(), real=real, why=None)
         _cg_caps_above(r, base, out, writer_mode)
     return out
 
@@ -4699,6 +4699,12 @@ class Keeper:
                      # revisión R2 de rendimiento3: quién exime memory.max y pids.max de los slices (kubelet con
                      # cgroupfs), de la configuración buena y lo que ve el gate; el guardián lo toma de aquí
                      "slice_writer": getattr(self, "slice_who", None),
+                     # cgvista: la vista del árbol de cgroups (arx doctor y el lab)
+                     "cgview": {"units": list(_cgfiles_view.get("units") or ()),
+                                "verified": bool(_cgfiles_view.get("verified")),
+                                "why": getattr(_cgroot.get("root"), "why", None) or _cgroot.get("why"),
+                                "keep": (getattr(self, "_cgview", None) or {}).get("since") is not None,
+                                "mounts": list(getattr(self.sg, "mounts_guarded", None) or []) if self.sg else []},
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,

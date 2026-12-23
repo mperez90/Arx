@@ -8,9 +8,12 @@ la ruta. Para eso:
   · todo lo de debajo se resuelve desde ese descriptor con openat2(RESOLVE_BENEATH | RESOLVE_NO_XDEV |
     RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS): un montaje en el camino (de cualquier sistema de ficheros, también
     otro bind de cgroup2) da EXDEV y no se lee nada de él;
-  · sin openat2 (un núcleo anterior a 5.6, o fuera de Linux), componente a componente sin seguir enlaces y con el mismo
-    st_dev que la raíz. Eso no ve un bind del mismo sistema de ficheros: `verified` es falso, y quien lee lo tiene en
-    cuenta (el gate no quita nada de lo que protege con una vista que no puede comprobar).
+  · sin openat2 (un núcleo anterior a 5.6; o una unidad con RestrictSUIDSGID=, que lo deja en ENOSYS porque seccomp
+    no puede mirar el modo dentro de struct open_how: el guardián y el gate la llevan), componente a componente sin
+    seguir enlaces, con el mismo st_dev que la raíz, y sin pasar por ningún punto de montaje de los que da
+    /proc/self/mountinfo bajo la raíz (un bind del mismo sistema de ficheros tiene el mismo st_dev). Sin mountinfo que
+    leer, `verified` es falso, y quien lee lo tiene en cuenta (el gate no quita nada de lo que protege con una vista que
+    no puede comprobar).
 """
 from __future__ import annotations
 
@@ -27,6 +30,8 @@ O_PATH = getattr(os, "O_PATH", None)
 O_CLOEXEC = getattr(os, "O_CLOEXEC", 0)
 O_DIRECTORY = getattr(os, "O_DIRECTORY", 0)
 _libc: list = [None]
+MOUNTINFO = "/proc/self/mountinfo"
+MOUNTINFO_TTL_S = 1.0
 
 
 class ViewError(OSError):
@@ -68,6 +73,35 @@ def openat2(dirfd: int, path: str, flags: int, resolve: int = RESOLVE) -> int:
     return int(fd)
 
 
+def _unescape(field: str) -> str:
+    """mountinfo escribe el espacio, el tabulador, el salto de línea y la barra invertida en octal (\\ooo)."""
+    out, i = [], 0
+    while i < len(field):
+        if field[i] == "\\" and field[i + 1:i + 4].isdigit() and len(field[i + 1:i + 4]) == 3:
+            out.append(chr(int(field[i + 1:i + 4], 8)))
+            i += 4
+            continue
+        out.append(field[i])
+        i += 1
+    return "".join(out)
+
+
+def mount_points(path: str | None = None) -> list[str] | None:
+    """Los puntos de montaje del espacio de montajes de este proceso, o None si no se pueden leer."""
+    path = MOUNTINFO if path is None else path
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(1 << 22)
+    except OSError:
+        return None
+    out = []
+    for line in raw.decode("utf-8", "replace").split("\n"):
+        parts = line.split(" ")
+        if len(parts) > 4:
+            out.append(_unescape(parts[4]))
+    return out
+
+
 def _parts(rel: str) -> list[str]:
     parts = [p for p in rel.strip("/").split("/") if p not in ("", ".")]
     if ".." in parts:
@@ -80,11 +114,13 @@ class Root:
     el camino no pasa). `magic`: el tipo que tiene que tener (None: no se mira; solo para las pruebas)."""
 
     def __init__(self, path: str = "/sys/fs/cgroup", magic: int | None = CGROUP2_SUPER_MAGIC):
-        self.path = path
+        self.path = os.path.abspath(path)
+        self._below: tuple = (0.0, None)
         self.fd = os.open(path, os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         try:
             self.dev = os.fstat(self.fd).st_dev
-            self.verified = self._probe()
+            self.openat2 = self._probe()
+            self.verified = self.checkable()
             if magic is not None and fstype(self.fd) != magic:
                 raise ViewError(errno.EXDEV, "not cgroup2", path)
             if magic is not None and self.exists("cgroup.events"):
@@ -94,13 +130,43 @@ class Root:
             raise
 
     def _probe(self) -> bool:
+        self.why = None
         if O_PATH is None:
+            self.why = "no O_PATH"
             return False
         try:
             os.close(openat2(self.fd, ".", O_PATH))
             return True
-        except OSError:
+        except OSError as e:
+            self.why = f"openat2: {e.strerror or e}"
             return False
+
+    def mounts_below(self, now: float | None = None) -> set[str] | None:
+        """Las rutas (relativas a la raíz) donde hay algo montado debajo de ella, según mountinfo; None si no se puede
+        leer. Se vuelve a leer como mucho cada MOUNTINFO_TTL_S."""
+        import time
+        now = time.monotonic() if now is None else now
+        at, got = self._below
+        if got is not None and 0 <= now - at < MOUNTINFO_TTL_S:
+            return got
+        points = mount_points()
+        got = None if points is None else {p[len(self.path) + 1:] for p in points if p.startswith(self.path + "/")}
+        self._below = (now, got)
+        return got
+
+    def checkable(self) -> bool:
+        """¿Se ve ahora un montaje en el camino? Con openat2, siempre; sin él, si mountinfo se puede leer."""
+        return bool(self.openat2) or self.mounts_below() is not None
+
+    def _no_mount_on(self, rel: str) -> None:
+        """Sin openat2: que ningún prefijo de `rel` (ni ella) sea un punto de montaje."""
+        below = self.mounts_below()
+        if not below:
+            return
+        parts = _parts(rel)
+        for i in range(1, len(parts) + 1):
+            if "/".join(parts[:i]) in below:
+                raise ViewError(errno.EXDEV, "a mount on the way", rel)
 
     def close(self) -> None:
         if self.fd >= 0:
@@ -109,8 +175,9 @@ class Root:
 
     def _dir(self, rel: str) -> int:
         """Un descriptor del directorio `rel` (para leerlo o para resolver desde él)."""
-        if self.verified:
+        if self.openat2:
             return openat2(self.fd, rel.strip("/") or ".", os.O_RDONLY | O_DIRECTORY)
+        self._no_mount_on(rel)
         fd = os.dup(self.fd)
         for part in _parts(rel):
             try:
@@ -124,7 +191,7 @@ class Root:
         return fd
 
     def stat(self, rel: str) -> os.stat_result:
-        if self.verified:
+        if self.openat2:
             fd = openat2(self.fd, rel.strip("/") or ".", O_PATH)
             try:
                 return os.fstat(fd)
@@ -133,6 +200,7 @@ class Root:
         parent, _, name = rel.strip("/").rpartition("/")
         if not name:
             return os.fstat(self.fd)
+        self._no_mount_on(rel)
         pfd = self._dir(parent)
         try:
             st = os.stat(name, dir_fd=pfd, follow_symlinks=False)
@@ -150,9 +218,10 @@ class Root:
             return False
 
     def read(self, rel: str, limit: int = 1 << 20) -> bytes:
-        if self.verified:
+        if self.openat2:
             fd = openat2(self.fd, rel.strip("/"), os.O_RDONLY)
         else:
+            self._no_mount_on(rel)
             parent, _, name = rel.strip("/").rpartition("/")
             pfd = self._dir(parent)
             try:
