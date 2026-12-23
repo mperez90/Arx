@@ -13024,4 +13024,6 @@ ES = {
         "Registrado: {n} acción(es) ({s} fuerte(s), {w} débil(es)), la última {last} · arx users actions {name}",
     "{name} does not name the file before it as it is":
         "{name} no nombra el fichero anterior tal como está",
+    "Arx did it, as its own response":
+        "lo hizo Arx, como respuesta propia",
 }

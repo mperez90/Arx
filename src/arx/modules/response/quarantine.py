@@ -259,6 +259,11 @@ def quarantine_file(path: str, source: str | None = None, remove: bool = True,
     `no_copy`: el barrido de una intrusión ya copió su cupo. `persistence`: lo plantado en un sitio que lee root (cron,
     systemd, sudoers.d, profile.d): si es pequeño se copia siempre; si no cabe, se aparta con un nombre que su lector
     ignora (tercera ronda, O-N1)."""
+    try:   # 0.1.3 (F2): the account action log says Arx did this, not the account whose file it was
+        from arx.modules import actionlog
+        actionlog.note_arx(path)
+    except Exception:  # noqa: BLE001
+        pass
     if fd is None and source is None:
         from arx.modules import safepath
         link = safepath.read_link(path)

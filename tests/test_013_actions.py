@@ -729,6 +729,33 @@ class FromFiles(Isolated):
         self.assertEqual(out[0]["what"], "service_remove")
         self.assertNotIn(u, self.st["files"])
 
+    def test_a_unit_file_that_goes_is_not_the_last_systemctl_of_a_session(self):
+        u = "/etc/systemd/system/web.service"
+        self.run_files(self.state(u, "systemd", b"[Service]\nExecStart=/opt/web\n", uid=0))
+        self.st["tools"] = [{"t": T0 + 20, "tool": "systemctl", "verb": "enable", "units": ["web"],
+                             "who": actionlog.who_session(1000, 3), "sure": "strong", "why": ["kernel_session"]}]
+        out = self.run_files({})
+        self.assertEqual(out[0]["what"], "service_remove")
+        self.assertNotEqual(out[0]["who"].get("loginuid"), 1000)
+        self.assertEqual(out[0]["certainty"], "weak")
+
+    def test_what_arx_itself_moves_away_is_arx(self):
+        u = "/etc/systemd/system/evil.service"
+        self.run_files(self.state(u, "systemd", b"[Service]\nExecStart=/tmp/m\n", uid=0))
+        actionlog.note_arx(u, now=T0 + 25)
+        self.addCleanup(actionlog._arx_did.clear)
+        out = self.run_files({})
+        self.assertEqual((out[0]["what"], out[0]["who"].get("arx"), out[0]["why"]),
+                         ("service_remove", True, ["arx_itself"]))
+
+    def test_quarantine_tells_the_log(self):
+        from arx.modules.response import quarantine
+        self.addCleanup(actionlog._arx_did.clear)
+        with mock.patch.object(quarantine, "_open_evidence", return_value=None), \
+                mock.patch("arx.modules.safepath.read_link", return_value=None):
+            quarantine.quarantine_file("/etc/cron.d/evil")
+        self.assertIn("/etc/cron.d/evil", actionlog._arx_did)
+
     def test_crontab_writing_for_its_session(self):
         p = "/var/spool/cron/crontabs/alice"
         self.run_files({})
