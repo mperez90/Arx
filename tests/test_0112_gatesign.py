@@ -560,6 +560,75 @@ class TheLogWaitsForTheGate(_Signed):
         self.assertLessEqual(len(logchain._queue), 2)
         self.assertEqual([x.get("n") for x in self.lines() if x.get("kind") == "incident"][1:], [0, 1, 2])
 
+    def incidents(self):
+        return [x for x in self.lines() if x.get("kind") == "incident"]
+
+    def test_while_the_gate_waits_for_its_set_lines_wait_and_come_back_sealed_with_their_time(self):
+        self.k.signer.starting = True                   # recién arrancado: contesta «waiting» a lo del registro
+        ats = []
+        for i in range(3):
+            at = f"2026-12-23T10:00:0{i}+00:00"
+            ats.append(at)
+            self.assertEqual(logchain.record(self.path, {"at": at, "kind": "incident", "sev": "low", "n": i}),
+                             {"queued": True})
+        logchain.flush_queued(self.path)               # el guardián lo intenta otra vez en su vuelta: sigue esperando
+        self.assertEqual([x.get("n") for x in self.incidents()], [-1])
+        self.assertEqual([q["entry"]["n"] for q in logchain._queue], [0, 1, 2])
+        self.k.signer.starting = False                  # ya sabe que no espera ningún conjunto: sella
+        logchain.tick(path=self.path)
+        got = self.incidents()
+        self.assertEqual([x.get("n") for x in got], [-1, 0, 1, 2])
+        self.assertEqual([x.get("at") for x in got[1:]], ats)             # la hora en que ocurrieron
+        self.assertTrue(all(set(x.get(logchain.FIELD) or {}) != {"error"} for x in got[1:]))   # selladas
+        self.assertIn("log_gate_late", [x.get("kind") for x in self.lines()])
+        with mock.patch.object(gatesign, "_HELD", [False]):
+            rep = logchain.verify(self.path)
+        self.assertTrue(rep["ok"], rep["problems"])
+
+    def test_what_does_not_fit_while_it_waits_is_in_the_chain_unsealed_and_said(self):
+        self.k.signer.starting = True
+        with mock.patch.object(logchain, "QUEUE_MAX", 2):
+            for i in range(6):
+                response.record({"kind": "incident", "sev": "low", "n": i})
+        self.assertLessEqual(len(logchain._queue), 2)
+        self.k.signer.starting = False
+        logchain.tick(path=self.path)
+        got = self.incidents()
+        self.assertEqual([x.get("n") for x in got], [-1, 0, 1, 2, 3, 4, 5])   # nada se pierde, en orden
+        unsealed = [x.get("n") for x in got if set(x.get(logchain.FIELD) or {}) == {"error"}]
+        self.assertEqual(unsealed, [0, 1, 2, 3])
+        late = [x for x in self.lines() if x.get("kind") == "log_gate_late"][-1]
+        self.assertEqual(late.get("unsealed"), 4)                           # dicho, sellado, en la propia cadena
+        with mock.patch.object(gatesign, "_HELD", [False]):
+            rep = logchain.verify(self.path)
+        self.assertTrue(rep["ok"], rep["problems"])
+
+    def test_a_guardian_that_stops_while_the_gate_waits_loses_no_line(self):
+        self.k.signer.starting = True
+        for i in range(3):
+            response.record({"at": f"2026-12-23T11:00:0{i}+00:00", "kind": "incident", "sev": "low", "n": i})
+        self.assertEqual(logchain.leave_queue(self.path), 0)                # al parar: al fichero, sin sellar
+        got = self.incidents()
+        self.assertEqual([x.get("n") for x in got], [-1, 0, 1, 2])
+        self.assertEqual([x.get("at") for x in got[1:]], [f"2026-12-23T11:00:0{i}+00:00" for i in range(3)])
+        self.assertEqual({tuple(set(x.get(logchain.FIELD) or {})) for x in got[1:]}, {("error",)})
+        for name in ("_queue", "_qindex"):                                  # el guardián siguiente, sin su memoria
+            getattr(logchain, name).clear()
+        logchain._gate_wait.update(since=None, unsealed=0, waited=0)
+        self.k.signer.starting = False
+        response.record({"kind": "incident", "sev": "low", "n": 3})        # sellada: ata lo de antes
+        self.assertEqual([x.get("n") for x in self.incidents()], [-1, 0, 1, 2, 3])
+        with mock.patch.object(gatesign, "_HELD", [False]):
+            rep = logchain.verify(self.path)
+        self.assertTrue(rep["ok"], rep["problems"])
+
+    def test_the_guardian_writes_what_waits_when_it_exits(self):
+        from arx.modules import guard
+        with open(guard.__file__, encoding="utf-8", newline="\n") as f:
+            src = f.read()
+        self.assertIn("atexit.register(lambda: _quietly(lambda: _logchain.leave_queue(response._incidents_path()), 0))",
+                      src)
+
     def test_outside_the_service_a_line_does_not_wait(self):
         self.k = None
         with mock.patch.object(config, "_degrade", [False]):

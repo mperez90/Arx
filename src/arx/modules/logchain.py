@@ -1408,14 +1408,14 @@ def _gate_wait_note() -> None:
     _gate_wait["waited"] += 1
 
 
-def _gate_spill(path: Path) -> None:
+def _gate_spill(path: Path, everything: bool = False) -> None:
     """Lo que espera al gate desde hace más de GATE_WAIT_S, o lo que pasa del tope de la cola, al fichero sin sellar,
-    del más viejo al más nuevo (lo de detrás sigue detrás)."""
+    del más viejo al más nuevo (lo de detrás sigue detrás). `everything`: todo lo que espera (el guardián se va)."""
     now = time.time()
     while True:
         with _queue_lock:
             item = _queue[0] if _queue else None
-            if item is None or (now - item["when"] < GATE_WAIT_S and len(_queue) <= QUEUE_MAX):
+            if item is None or (not everything and now - item["when"] < GATE_WAIT_S and len(_queue) <= QUEUE_MAX):
                 return
             _queue.popleft()
             _qindex.pop(item["key"], None)
@@ -1432,6 +1432,24 @@ def _gate_spill(path: Path) -> None:
                 _queue.appendleft(item)
                 _qindex[item["key"]] = item
             return
+
+
+def leave_queue(path: Path) -> int:
+    """El guardián se va (atexit): lo que espera en memoria no se pierde. Se intenta escribir una vez (sellado si el
+    gate ya sella); lo que sigue esperando al gate va al fichero sin sellar, en orden y con su hora (la siguiente línea
+    sellada, del guardián que venga, lo ata); con el disco en reposo, a /run/arx (spill_queue), como en cada vuelta.
+    Devuelve cuántas líneas quedan aún en memoria."""
+    if config.disk_resting():
+        spill_queue()
+        return len(_queue)
+    flush_queued(path)
+    if _gate_wait["since"] is not None and _queue:
+        if _flush_lock.acquire(timeout=5):
+            try:
+                _gate_spill(path, everything=True)
+            finally:
+                _flush_lock.release()
+    return len(_queue)
 
 
 def _gate_back(path: Path) -> None:

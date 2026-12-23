@@ -3381,6 +3381,8 @@ def run(once: bool = False, interval: int = 30, chat: bool = False, enforce: boo
         # (0.1.2 · apagado: por el mismo camino que con ella, desde su hilo y sin interrumpir al principal)
         from arx import obstime
         atexit.register(lambda: _quietly(obstime.save_now, None))
+        from arx.modules import logchain as _logchain   # 0.1.2 (gatesign): lo que esperaba al gate, también al parar
+        atexit.register(lambda: _quietly(lambda: _logchain.leave_queue(response._incidents_path()), 0))
         from arx.modules import privwatch as _privwatch   # revisión A6: lo que escale hasta el siguiente guardián
         atexit.register(lambda: _quietly(_privwatch.save_exit, False))
         import signal as _signal
