@@ -1370,6 +1370,21 @@ def _from_containers(st: dict, now: float, out: list, root: str = "") -> None:
     st["ctr_sig"] = sig
 
 
+def _from_webroots(st: dict, now: float, out: list) -> None:
+    """A new script in the root of a website (from the web root watcher): who wrote it is its owner (weak), or the
+    web server itself (a service)."""
+    from arx.modules import webroots
+    for r in webroots.take_new():
+        sha, same = _sha_of(r["path"], r.get("dev"), r.get("ino"))
+        owner = r.get("uid")
+        out.append(action("file_create", {"loginuid": None, "user": user_name(owner), "uid": owner},
+                          {"path": r["path"], "group": "webroot", "dev": r.get("dev"), "ino": r.get("ino"),
+                           "sha256_after": sha if same else None}, min(float(r.get("t") or now), now), WEAK,
+                          ["owner", "dates", "no_audit"], {"op": "quarantine", "path": r["path"],
+                                                           "sha256": sha if same else None},
+                          src="webroots", now=now))
+
+
 # ── the Arx account whose change window was open ─────────────────────────────
 WINDOWS_KEEP = 200
 
@@ -1476,7 +1491,8 @@ def collect(cfg: dict | None = None, now: float | None = None, notify_send=None)
     st = load_state()
     st.setdefault("started", now)
     acts: list[dict] = []
-    for fn in (_from_execs, _from_audit, _from_dpkg, _from_files, _from_accounts, _from_ports, _from_containers):
+    for fn in (_from_execs, _from_audit, _from_dpkg, _from_files, _from_accounts, _from_ports, _from_containers,
+               _from_webroots):
         try:
             fn(st, now, acts)
         except Exception as _err:  # noqa: BLE001 - one source failing never stops the others
