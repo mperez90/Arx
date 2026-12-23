@@ -25,6 +25,7 @@ import _fakeproc  # noqa: E402
 
 NOW = datetime(2026, 12, 23, 18, 0, tzinfo=timezone.utc)
 CID = "a" * 64
+OPERATOR_INSIDE = actors._operator_inside
 
 
 class Host:
@@ -582,6 +583,10 @@ class TheWholeActor(Base):
         self.assertIsNotNone(r.why_not_whole({**a, "name": "ana", "uid": 1003}, {}))           # administra
         self.assertIsNotNone(r.why_not_whole({**a, "name": "nadie", "uid": 1009}, {}))         # no se sabe si administra
         self.assertIsNotNone(r.why_not_whole({**a, "name": "www-data", "uid": 33}, {}))        # una cuenta del sistema
+        with mock.patch.object(admins, "account_is_admin", lambda *b, **k: False):
+            self.assertIsNotNone(r.why_not_whole({**a, "name": "backup", "uid": 34}, {}))      # tampoco si no administra
+            self.assertIsNotNone(r.why_not_whole({**a, "name": "svc", "uid": 999}, {}))
+            self.assertIsNone(r.why_not_whole({**a, "name": "eva", "uid": 1000}, {}))
         self.assertIsNotNone(r.why_not_whole({**a, "type": "service_account"}, {}))            # un servicio con su cuenta
         self.assertIsNotNone(r.why_not_whole({**a, "type": "unit"}, {}))
         self.assertIsNotNone(r.why_not_whole(a, {"out_of_bounds": "bob"}))
@@ -589,6 +594,59 @@ class TheWholeActor(Base):
             self.assertIsNotNone(r.why_not_whole(a, {}))
         self.host.add(os.getpid(), 1001, 1001, "user.slice/user-1001.slice/session-4.scope")
         self.assertIsNotNone(r.why_not_whole(a, {}))                                           # Arx corre ahí
+
+    def test_who_is_inside_the_slice_of_an_account(self):
+        """Root, o quien administra (o no se sabe), con su propia entrada en esa porción: hay un operador dentro."""
+        cg = self.slice(1001)
+        for uid, lu, inside in ((1001, 1001, False), (1002, 1002, False), (0, 0, True), (1003, 1003, True),
+                                (1009, 1009, True), (0, 1001, False), (0, None, False)):
+            self.host.procs.clear()
+            self.host.add(80, 1001, 1001, cg)
+            self.host.add(81, uid, lu, cg, "/bin/bash")
+            with mock.patch.object(actors, "_slice_pids", lambda u: [80, 81]), \
+                    mock.patch.object(privwatch, "admin_session", lambda pid: False):
+                self.assertEqual(OPERATOR_INSIDE(1001), inside, (uid, lu))
+        with mock.patch.object(actors, "_slice_pids", lambda u: [80]), \
+                mock.patch.object(privwatch, "admin_session", lambda pid: pid == 80):
+            self.assertTrue(OPERATOR_INSIDE(1001))                       # se hizo root autenticándose
+
+    def test_what_is_stopped_with_an_account_is_only_hers(self):
+        """De lo que no está en una sesión: lo que entró con su cuenta y corre con ella. Nunca un demonio protegido, ni un
+        servicio del sistema que corre con ese uid."""
+        self.slice(1001)
+        cron = "system.slice/cron.service"
+        mine = self.host.add(60, 1001, 1001, cron, "/usr/bin/dash")
+        self.host.add(61, 1001, None, "system.slice/app.service", "/srv/app")             # User=bob en su unidad
+        self.host.add(62, 1001, 1002, cron, "/usr/bin/dash")                              # entró otra cuenta
+        self.host.add(63, 1002, 1001, cron, "/usr/bin/dash")                              # corre con otra
+        self.host.add(64, 1001, 1001, cron, "/usr/sbin/sshd")
+        self.host.add(65, 1001, 1001, cron, "/usr/bin/arx")
+        with mock.patch.object(r, "protected_daemon", lambda exe, pid=None: "sshd" if pid == 64 else None), \
+                mock.patch.object(r, "_is_own_process", lambda pid: pid == 65):
+            self.assertEqual(actors._rest_of(1001), [(mine, 1060)])
+
+    def test_what_counts_as_clear_signs(self):
+        f = {"kind": "executables", "sev": "high", "target": {"exe": "/x"}}
+        self.assertFalse(r.clear_harm(f))
+        self.assertTrue(r.clear_harm({**f, "kind": "fileless_exec"}))            # inequívoco, aunque no se retenga
+        self.assertFalse(r.clear_harm({**f, "kind": "fileless_exec", "sev": "med"}))
+        with mock.patch.object(actors.policy, "_hold_worthy", lambda *a: False):
+            self.assertTrue(r.clear_harm({**f, "kind": "attack_tool"}))
+        with mock.patch.object(actors.policy, "unequivocal", lambda f: False):
+            self.assertTrue(r.clear_harm({**f, "kind": "cryptominer"}))
+
+    def test_with_one_process_still_running_it_is_not_contained_yet(self):
+        cg = "system.slice/php8.4-fpm.service"
+        a, b = self.host.add(60, 33, None, cg, "/srv/m"), self.host.add(61, 33, None, cg, "/srv/m")
+        f = self.program(a, "/srv/m")
+        f["target"]["pids"] = [a, b]
+        for actor in ({}, {"actor": "user:www-data"}):
+            for pids in ([a], [a, b]):
+                block = {"fp": "x", "applied_at": NOW.isoformat(), "expires_at": None, **actor,
+                         "revert": {"tool": "sigstop", "exe": "/srv/m", "pids": pids, "births": {"60": 1060, "61": 1061}}}
+                r._save_blocks([block])
+                own, whole = actors._held_alone(dict(f)), actors.actor_covering(dict(f), NOW)
+                self.assertEqual((bool(own), bool(whole)), (not actor and len(pids) == 2, bool(actor) and len(pids) == 2))
 
     def test_a_service_account_keeps_its_service(self):
         cg = "system.slice/php8.4-fpm.service"
