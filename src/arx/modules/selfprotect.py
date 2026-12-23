@@ -2858,7 +2858,7 @@ class Keeper:
                 self.totp_saved = held
         if self.sec is not None and self.totp_inode is not None:
             try:
-                self.sec.set_files({self._totp_guard_key()} | self._extra_guard())
+                self._set_files(lambda: {self._totp_guard_key()} | self._extra_guard())
             except Exception as _err:  # noqa: BLE001 - el núcleo suma; el fichero ya es 0600
                 vitals.swallowed("selfprotect.Keeper._sync_totp", _err)
                 pass
@@ -2923,8 +2923,7 @@ class Keeper:
         dropped = self.sec is None
         if self.sec is not None:
             try:
-                self.sec.set_files({(*ino, gen)} | self._extra_guard())
-                dropped = True
+                dropped = self._set_files(lambda: {(*ino, gen)} | self._extra_guard())   # sin eso, el de antes se queda
             except Exception as _err:  # noqa: BLE001 - si el núcleo aún lo lista, el de antes se queda aparte
                 vitals.swallowed("selfprotect.Keeper._write_totp", _err)
                 pass
@@ -3078,7 +3077,20 @@ class Keeper:
             key = self._totp_guard_key()
             if not key[2]:
                 return
-        self.sec.set_files({key} | self._extra_guard())
+        self._set_files(lambda: {key} | self._extra_guard())
+
+    def _set_files(self, compute) -> bool:
+        """«files» del conjunto con lo que se calcula por ruta (fuera de su cerrojo): con la generación leída ANTES de
+        calcular, una lista que no vio lo que entró entretanto (una llave asentada, un fichero retenido) solo añade, y
+        se calcula otra vez en el acto. True si quedó exactamente lo calculado."""
+        if not callable(getattr(self.sec, "generation", None)):
+            self.sec.set_files(compute())         # (un conjunto sin generación: el de las pruebas)
+            return True
+        for _ in range(4):
+            gen = self.sec.generation()
+            if self.sec.set_files(compute(), gen=gen) is not False:
+                return True
+        return False
 
     def _establish_secrets(self, force: bool = False) -> None:
         """`force`: un conjunto nuevo aunque otro siga ocupado (se dejan atrás los secretos que guarda: ver
@@ -3147,7 +3159,7 @@ class Keeper:
                 self.totp_inode = _totp_ident()
             if self.totp_inode is not None:
                 with contextlib.suppress(Exception):
-                    self.sec.set_files({self._totp_guard_key()} | self._extra_guard())   # antes de quitar los vacantes
+                    self._set_files(lambda: {self._totp_guard_key()} | self._extra_guard())   # antes de quitar vacantes
             used = _handoff.get("used")
             if used:
                 # el traspaso que tomó este gate al arrancar, usado: ningún otro arranque sin estado lo vuelve a tomar
@@ -3277,7 +3289,7 @@ class Keeper:
         files = getattr(self.sec, "files", None)
         listed = set(files) if isinstance(files, (set, frozenset, list, tuple)) else set()
         if want and want != listed:
-            self.sec.set_files(want)
+            self._set_files(self._extra_guard)   # con la generación de antes de calcular: lo que entró no sale
 
     def _auth_guard(self) -> set:
         """rev-gatepin14 (U2): tpm-auth.key en el conjunto fijado (la abre solo el gate registrado o el relevo, también
