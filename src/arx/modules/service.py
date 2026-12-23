@@ -411,13 +411,17 @@ _unit_runs: dict = {}      # (unidad, pid, comienzo) → True: ya lo dijo system
 
 def runs_unit(pid: int, cgroup: str) -> bool:
     """¿Lo lanzó systemd como una de esas unidades de tarea de Arx, o desciende de quien lanzó? `cgroup`: el suyo, relativo.
-    Lo dice systemd (MainPID o ControlPID), no el cgroup ni el nombre: una unidad «arx-algo» que Arx no instala no es suya,
-    y lo que otro mete en el cgroup de una que sí lo es tampoco."""
-    from arx.modules import selfprotect
+    El cgroup solo dice por qué unidad preguntar: una «arx-algo» que Arx no instala no es suya."""
     m = re.match(r"^system\.slice/([a-z-]+\.service)(?:/|$)", cgroup or "")
-    if not m or m.group(1) not in _task_units():
-        return False
-    unit, born = m.group(1), None
+    return bool(m) and m.group(1) in _task_units() and launched_as(pid, m.group(1))
+
+
+def launched_as(pid: int, unit: str) -> bool:
+    """¿Es `pid`, o desciende de, el proceso que systemd lanzó para `unit`? Lo dice systemd (MainPID o ControlPID), no el
+    cgroup ni el nombre: lo que otro mete en el cgroup de la unidad no es suyo. La cadena de padres se sube comprobando el
+    comienzo de cada uno; si algo no se puede leer, no."""
+    from arx.modules import selfprotect
+    born = None
     for _ in range(selfprotect.LINEAGE_DEPTH):
         st = selfprotect._stat(pid)
         if not st or pid <= 1 or (born is not None and st[1] > born):
