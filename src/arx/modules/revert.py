@@ -177,7 +177,11 @@ def _object_key(a: dict) -> str:
 
 # ── the plan ─────────────────────────────────────────────────────────────────
 def _item_id(a: dict) -> str:
-    return f"a{(a.get('logchain') or {}).get('seq') or abs(hash(json.dumps(a, sort_keys=True))) % 10 ** 8}"
+    """By the number of its line in the chain (the same in the plan and when it is applied, in any process)."""
+    seq = (a.get("logchain") or {}).get("seq")
+    if type(seq) is int:
+        return f"a{seq}"
+    return "h" + hashlib.sha256(json.dumps(a, sort_keys=True, default=str).encode()).hexdigest()[:10]
 
 
 def _undo_text(a: dict) -> str | None:
