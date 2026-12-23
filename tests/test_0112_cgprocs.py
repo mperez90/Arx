@@ -69,6 +69,125 @@ class TheProgram(unittest.TestCase):
         self.assertEqual(self.run_with(GATE, {GATE: bpflsm.ROLE_CHILD}), [])     # lo que lanza Arx, no
 
 
+CG_OFF = {"f_mode": 0x10, "f_inode": 0x20, "i_sb": 0x28, "i_ino": 0x40, "s_magic": 0x60, "s_dev": 0x10,
+          "tgid": 0x4C0, "real_parent": 0x4D0, "mm": 0x500, "exe_file": 0x30}
+CG_MAPS = {"protect": 3, "state": 4, "tries": 5, "files": 6, "sdexes": 7}
+CG_KEYS = {"protect": 4, "state": 4, "tries": 4, "files": 8, "sdexes": 16}
+PROCS_INO, SYSTEMD_INO, BASH_INO, DEV = 9001, 333, 444, 0x00800001
+
+
+class VMTask(VM):
+    """Con la tarea actual (bpf_get_current_task_btf) y las instrucciones de la cola común que ByteVM no lleva."""
+
+    def helper(self, n, r):
+        if n == bpflsm.HELPER_CURRENT_TASK_BTF:
+            return self.task[0]
+        return super().helper(n, r)
+
+    def run(self, code: bytes, ctx: int) -> str:
+        M64 = self.M64
+        r = [0] * 11
+        r[1], r[10] = ctx, 0x7FFF0000
+        insns = [struct.unpack_from("<BBhi", code, i) for i in range(0, len(code), 8)]
+        pc = 0
+        for _ in range(5000):
+            op, regs, off, imm = insns[pc]
+            dst, src = regs & 0xF, regs >> 4
+            pc += 1
+            if op in (0x2D, 0x5D, 0x1D):
+                if {0x2D: r[dst] > r[src], 0x5D: r[dst] != r[src], 0x1D: r[dst] == r[src]}[op]:
+                    pc += off
+            elif op == 0x57:
+                r[dst] &= imm & M64
+            elif op == 0xBF:
+                r[dst] = r[src]
+            elif op == 0xB7:
+                r[dst] = imm & M64
+            elif op == 0x07:
+                r[dst] = (r[dst] + imm) & M64
+            elif op == 0x77:
+                r[dst] >>= imm
+            elif op == 0x67:
+                r[dst] = (r[dst] << imm) & M64
+            elif op == 0x4F:
+                r[dst] |= r[src]
+            elif op == 0x37:
+                r[dst] //= imm
+            elif op in (0x79, 0x61):
+                r[dst] = self.get(r[src] + off, 8 if op == 0x79 else 4)
+            elif op in (0x7B, 0x63):
+                self.put(r[dst] + off, 8 if op == 0x7B else 4, r[src])
+            elif op in (0x7A, 0x62):
+                self.put(r[dst] + off, 8 if op == 0x7A else 4, imm & M64)
+            elif op == 0xDB:
+                self.put(r[dst] + off, 8, self.get(r[dst] + off, 8) + r[src])
+            elif op == 0x18:
+                r[dst] = ("map", imm)
+                pc += 1
+            elif op in (0x15, 0x55):
+                if (r[dst] == (imm & M64)) == (op == 0x15):
+                    pc += off
+            elif op == 0x05:
+                pc += off
+            elif op == 0x85:
+                r[0] = self.helper(imm, r)
+            elif op == 0x95:
+                v = r[0] - (1 << 64) if r[0] >= 1 << 63 else r[0]
+                return "allow" if v == 0 else ("deny" if v == -bpflsm.EPERM else f"exit {v}")
+            else:
+                raise AssertionError(f"opcode {op:#x}")
+        raise AssertionError("no termina")
+
+
+class WhoWritesProcs(unittest.TestCase):
+    """cgprocs (b): cgroup.procs de un cgroup de Arx, abierto para escribir."""
+
+    def run_as(self, tgid, parent=None, exe=BASH_INO, role=bpflsm.ROLE_PROCS, arx_role=None):
+        tables = {"files": {struct.pack("<Q", PROCS_INO): struct.pack("<I", role)},
+                  "sdexes": {struct.pack("<QII", SYSTEMD_INO, DEV, 0): struct.pack("<I", 1)},
+                  "protect": ({struct.pack("<I", tgid): struct.pack("<I", arx_role)} if arx_role else {}),
+                  "state": {struct.pack("<I", 0): struct.pack("<QQQ", 0, 0, 0)}}
+        task, ptask, mm, exef, exei, sb2 = 0x6000, 0x7000, 0x8000, 0x8100, 0x8200, 0x8300
+        vm = VMTask(CG_MAPS, tables, CG_KEYS, tgid, task=[task])
+        ctx, file, inode, sb = 0x1000, 0x2000, 0x3000, 0x4000
+        vm.put(ctx, 8, file)
+        vm.put(file + CG_OFF["f_mode"], 4, bpflsm.FMODE_WRITE)
+        vm.put(file + CG_OFF["f_inode"], 8, inode)
+        vm.put(inode + CG_OFF["i_sb"], 8, sb)
+        vm.put(inode + CG_OFF["i_ino"], 8, PROCS_INO)
+        vm.put(sb + CG_OFF["s_magic"], 8, bpflsm.CGROUP2_MAGIC)
+        vm.put(task + CG_OFF["tgid"], 4, tgid)
+        vm.put(task + CG_OFF["real_parent"], 8, ptask if parent is not None else 0)
+        vm.put(ptask + CG_OFF["tgid"], 4, parent or 0)
+        vm.put(task + CG_OFF["mm"], 8, mm)
+        vm.put(mm + CG_OFF["exe_file"], 8, exef)
+        vm.put(exef + CG_OFF["f_inode"], 8, exei)
+        vm.put(exei + CG_OFF["i_ino"], 8, exe)
+        vm.put(exei + CG_OFF["i_sb"], 8, sb2)
+        vm.put(sb2 + CG_OFF["s_dev"], 4, DEV)
+        code = bpflsm.cgfile_program(CG_OFF, CG_MAPS["protect"], CG_MAPS["state"], CG_MAPS["tries"],
+                                     CG_MAPS["files"], CG_MAPS["sdexes"])
+        return vm.run(code, ctx)
+
+    def test_pid1_and_its_systemd_child_and_arx(self):
+        self.assertEqual(self.run_as(1), "allow")
+        self.assertEqual(self.run_as(4100, parent=1, exe=SYSTEMD_INO), "allow")      # se mete él antes del exec
+        self.assertEqual(self.run_as(GUARD, parent=1, arx_role=bpflsm.ROLE_GUARD), "allow")
+        self.assertEqual(self.run_as(GATE, parent=1, arx_role=bpflsm.ROLE_GATE), "allow")
+
+    def test_nobody_else(self):
+        self.assertEqual(self.run_as(ROOTSH, parent=900), "deny")                     # un shell de root
+        self.assertEqual(self.run_as(ROOTSH, parent=1), "deny")                       # hijo de PID 1, otro programa
+        self.assertEqual(self.run_as(ROOTSH, parent=900, exe=SYSTEMD_INO), "deny")    # systemd, no lanzado por PID 1
+        self.assertEqual(self.run_as(ROOTSH, parent=1, exe=SYSTEMD_INO + 1), "deny")
+        self.assertEqual(self.run_as(5555, parent=GUARD, arx_role=bpflsm.ROLE_CHILD), "deny")   # lo que lanza Arx
+
+    def test_the_other_control_files_as_before(self):
+        # cgroup.freeze de una unidad (su rol): el hijo de systemd no pasa por esto
+        self.assertEqual(self.run_as(4100, parent=1, exe=SYSTEMD_INO, role=bpflsm.ROLE_GUARD), "deny")
+        self.assertEqual(self.run_as(GATE, parent=1, arx_role=bpflsm.ROLE_GATE, role=bpflsm.ROLE_GUARD), "allow")
+
+
 class TheRing(unittest.TestCase):
     def ring(self, size=64):
         r = cgmoves.Ring.__new__(cgmoves.Ring)
