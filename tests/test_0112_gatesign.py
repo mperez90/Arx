@@ -622,6 +622,16 @@ class TheLogWaitsForTheGate(_Signed):
             rep = logchain.verify(self.path)
         self.assertTrue(rep["ok"], rep["problems"])
 
+    def test_a_guardian_that_stops_once_the_gate_seals_again_writes_them_sealed(self):
+        self.k.signer.starting = True
+        for i in range(2):
+            response.record({"kind": "incident", "sev": "low", "n": i})
+        self.k.signer.starting = False                  # el gate ya sella; el guardián se para antes de su vuelta
+        self.assertEqual(logchain.leave_queue(self.path), 0)
+        got = self.incidents()
+        self.assertEqual([x.get("n") for x in got], [-1, 0, 1])
+        self.assertTrue(all(set(x.get(logchain.FIELD) or {}) != {"error"} for x in got))
+
     def test_the_guardian_writes_what_waits_when_it_exits(self):
         from arx.modules import guard
         with open(guard.__file__, encoding="utf-8", newline="\n") as f:
