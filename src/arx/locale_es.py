@@ -7818,8 +7818,8 @@ ES = {
         'se escribió una pausa de mantenimiento en pause.json sin una cuenta de Arx ({by}, hasta las {t} UTC): Arx no hace caso y sigue actuando',
     '🚨 Arx: someone wrote a maintenance pause by hand, without an Arx account. Arx ignores it and keeps acting. A pause is started with  sudo arx pause  (an account with «maintain»).':
         '🚨 Arx: alguien escribió a mano una pausa de mantenimiento, sin una cuenta de Arx. Arx no hace caso y sigue actuando. Una pausa se empieza con  sudo arx pause  (una cuenta con «maintain»).',
-    'Commands:\n/status · /findings · /pending · /report\n/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\nWith your 6-digit code:\n/authorize <id> <code>\n/unlock <account> <code>\n/accept <id> <code>\n/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\nWhat loosens (unlock, accept, observe, pause, mute) is a request: it is done when you confirm it from somewhere else (on the server: sudo arx confirm <id>).\n/confirm <id> <code>: confirm here what was asked from the console\nAny other text goes to the model, if there is one. It cannot act.':
-        'Comandos:\n/estado · /hallazgos · /pendientes · /informe\n/callar <horas> <código> — silencia las alertas no críticas\n/reanudar — termina la pausa de mantenimiento\nCon tu código de 6 dígitos:\n/autorizar <id> <código>\n/desbloquear <cuenta> <código>\n/aceptar <id> <código>\n/modo observar|proteger <código>\n/pausa <30m-4h> <código> — pausa de mantenimiento\nLo que afloja (desbloquear, aceptar, observar, pausar, silenciar) es una petición: se hace cuando la confirmas desde otro sitio (en el servidor: sudo arx confirm <id>).\n/confirm <id> <código>: confirmar aquí lo que se pidió desde la consola\nCualquier otro texto se lo pregunto al modelo, si lo hay. Él no puede actuar.',
+    'Commands:\n/status · /findings · /pending · /report\n/mute <hours> <code>: silence non-critical alerts\n/resume: end a maintenance pause\nWith your 6-digit code:\n/authorize <id> <code>\n/unlock <account> <code>\n/accept <id> <code>\n/mode observe|protect <code>\n/pause <30m-4h> <code>: maintenance pause\n/contain <account>: what containing it would do · /contain <account> <code>: do it\nWhat loosens (unlock, accept, observe, pause, mute) is a request: it is done when you confirm it from somewhere else (on the server: sudo arx confirm <id>).\n/confirm <id> <code>: confirm here what was asked from the console\nAny other text goes to the model, if there is one. It cannot act.':
+        'Comandos:\n/estado · /hallazgos · /pendientes · /informe\n/callar <horas> <código> — silencia las alertas no críticas\n/reanudar — termina la pausa de mantenimiento\nCon tu código de 6 dígitos:\n/autorizar <id> <código>\n/desbloquear <cuenta> <código>\n/aceptar <id> <código>\n/modo observar|proteger <código>\n/pausa <30m-4h> <código> — pausa de mantenimiento\n/contener <cuenta> — lo que haría contenerla · /contener <cuenta> <código> — hacerlo\nLo que afloja (desbloquear, aceptar, observar, pausar, silenciar) es una petición: se hace cuando la confirmas desde otro sitio (en el servidor: sudo arx confirm <id>).\n/confirm <id> <código>: confirmar aquí lo que se pidió desde la consola\nCualquier otro texto se lo pregunto al modelo, si lo hay. Él no puede actuar.',
     'a channel acts as a dedicated subadmin account with just the permissions it needs, never as the superadmin or an admin (their codes are not typed into a chat). Create one:  sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide':
         'un canal actúa como una cuenta de subadmin dedicada, con los permisos justos, nunca como el superadmin ni un admin (sus códigos no se teclean en un chat). Crea una:  sudo arx account invite {c}-ops --role subadmin --perms read,operate,decide',
     'This needs root:  sudo arx confirm …':
@@ -13030,4 +13030,143 @@ ES = {
         "Arx · registro de acciones por cuenta: ocupa {mb} MiB de su tope de {cap} MiB ({pct} %). Pasado el tope, se va primero el día más antiguo ({day}), aunque no haya llegado a su plazo. Para guardarlo todo: sube el tope (arx config set actions.max_mb N) o saca lo vencido (arx users expired).",
     "Arx · account action log: it reached its size cap of {cap} MiB and removed {n} day(s) ({a} to {b}); {e} of them had not reached the {d} days of retention. Which days they were stays in the chain. To avoid it: arx config set actions.max_mb N":
         "Arx · registro de acciones por cuenta: llegó a su tope de {cap} MiB y quitó {n} día(s) (del {a} al {b}); {e} de ellos no habían llegado a los {d} días del plazo. Qué días eran queda en la cadena. Para evitarlo: arx config set actions.max_mb N",
+    # ── 0.1.3 · F3: contener una cuenta ────────────────────────────────────────────────────────────────────────────
+    "contain an account: freeze its sessions, lock it, take its SSH keys, groups and sudo rules away, block where it logs in from; shows the list first and everything can be undone":
+        "contener una cuenta: congelar sus sesiones, bloquearla, quitarle las llaves SSH, los grupos y las reglas de sudo, bloquear desde dónde entra; enseña antes la lista y todo se puede deshacer",
+    "do it (asks for your Arx account); without it, only the list":
+        "hacerlo (pide tu cuenta de Arx); sin esto, solo la lista",
+    "only these items of the list (their id or their kind)":
+        "solo estos elementos de la lista (su id o su tipo)",
+    "do not ask for the confirmation (the Arx account, yes)":
+        "no pedir la confirmación (la cuenta de Arx, sí)",
+    "also what could lock you out (the last administrator, your own account), if named":
+        "también lo que podría dejarte fuera (el último administrador, tu propia cuenta), si lo nombras",
+    "put back what is still in force of its containment":
+        "devolver lo que siga en vigor de su contención",
+    "contained by a person: each item is in arx undo":
+        "contenido por una persona: cada elemento está en arx undo",
+    "someone with an Arx account decided it after seeing the list":
+        "alguien con una cuenta de Arx lo decidió tras ver la lista",
+    "it is the last account that can administer the server: you could lock yourself out":
+        "es la última cuenta que puede administrar el servidor: podrías quedarte fuera",
+    "it is your own account: you would lose this session and your way in":
+        "es tu propia cuenta: perderías esta sesión y tu forma de entrar",
+    "your current session runs in it: it would freeze under you":
+        "tu sesión de ahora corre dentro: se congelaría contigo",
+    "that is not an account name":
+        "eso no es un nombre de cuenta",
+    "{name} is the administrator (uid 0): Arx never contains it; contain the accounts that become it":
+        "{name} es el administrador (uid 0): Arx nunca lo contiene; contén las cuentas que se convierten en él",
+    "{name} is a system account that cannot log in: there is nothing to contain":
+        "{name} es una cuenta de sistema que no puede entrar: no hay nada que contener",
+    "it runs {units}: containing the account would stop them; contain the service instead":
+        "corre {units}: contener la cuenta los pararía; contén el servicio",
+    "it is a system account (uid {uid}): its processes are the system's":
+        "es una cuenta de sistema (uid {uid}): sus procesos son del sistema",
+    "freeze its sessions and its user services as they are (what runs in them, also as root through sudo)":
+        "congelar sus sesiones y sus servicios de usuario tal como están (lo que corre en ellos, también como root con sudo)",
+    "lock its password and expire the account (no entry by password or by SSH key)":
+        "bloquear su contraseña y caducar la cuenta (no entra ni con contraseña ni con llave SSH)",
+    "containment of {name} ({by}): {what}":
+        "contención de {name} ({by}): {what}",
+    "▸ Arx: containing {name} would do this (nothing has been changed):":
+        "▸ Arx: contener {name} haría esto (no se ha cambiado nada):",
+    "▸ Arx: {name} is not contained: {why}":
+        "▸ Arx: {name} no se contiene: {why}",
+    "\n  [x] is done with  arx users contain {name} --apply  (or choose:  --items id,id). Everything reversible goes to  arx undo.":
+        "\n  Lo marcado [x] se hace con  arx users contain {name} --apply  (o elige:  --items id,id). Todo lo reversible va a  arx undo.",
+    "\n  It will apply: {ids}":
+        "\n  Se aplicará: {ids}",
+    "\n  Undo an item:  arx undo  ·  undo all of it:  arx users contain {name} --undo":
+        "\n  Deshacer un elemento:  arx undo  ·  deshacerlo todo:  arx users contain {name} --undo",
+    "Arx is in its test mode (observe_only): it applies nothing.":
+        "Arx está en su modo de prueba (observe_only): no aplica nada.",
+    "there is no account {name} on this server":
+        "no hay ninguna cuenta {name} en este servidor",
+    "and stop {n} process(es) its sessions started outside them":
+        "y parar {n} proceso(s) que sus sesiones lanzaron fuera de ellas",
+    "take its SSH keys out of {path} to the vault ({n}: {fps})":
+        "sacar sus llaves SSH de {path} a la bóveda ({n}: {fps})",
+    "take it out of the group {group}":
+        "sacarla del grupo {group}",
+    "move {path} (its sudo rules) to the vault":
+        "mover {path} (sus reglas de sudo) a la bóveda",
+    "{path} also has rules that name {name} with others: Arx does not edit it; change it with visudo":
+        "{path} tiene además reglas que nombran a {name} junto a otras cuentas: Arx no lo edita; cámbialo con visudo",
+    "end its processes (after the analysis: never by default)":
+        "terminar sus procesos (después del análisis: nunca por defecto)",
+    "{name} is the account you are using right now":
+        "{name} es la cuenta que estás usando ahora",
+    "account {name} contained by {by}: {n} of {m} item(s) done":
+        "cuenta {name} contenida por {by}: {n} de {m} elemento(s) hechos",
+    "containment of {name} undone by {by}":
+        "contención de {name} deshecha por {by}",
+    "arx users contain needs root (it locks, freezes and moves what belongs to the account)":
+        "arx users contain necesita root (bloquea, congela y mueve lo que es de la cuenta)",
+    "⚠ Arx is in its test mode (observe_only): it applies nothing. Turn it off with  arx config set observe_only false":
+        "⚠ Arx está en su modo de prueba (observe_only): no aplica nada. Quítalo con  arx config set observe_only false",
+    "[x] is applied with  /contain {name} <code>  (the code of your authenticator). Choosing items, and what could lock you out, only on the server.":
+        "Lo marcado [x] se aplica con  /contener {name} <código>  (el código de tu autenticador). Elegir elementos, y lo que podría dejarte fuera, solo en el servidor.",
+    "close the change window of the Arx account {a}, opened from its session {s}":
+        "cerrar la ventana de cambios de la cuenta de Arx {a}, abierta desde su sesión {s}",
+    "forget its cached sudo credentials":
+        "olvidar sus credenciales de sudo en caché",
+    "block {ip}, where it logged in from lately (it expires on its own)":
+        "bloquear {ip}, desde donde entró hace poco (caduca solo)",
+    "pause the container {name} it started, keeping the image":
+        "pausar el contenedor {name} que arrancó, conservando la imagen",
+    "stop its user services from starting on their own at boot":
+        "que sus servicios de usuario no arranquen solos al encender",
+    "{w} is not in the plan (see it with  arx users contain {name})":
+        "{w} no está en el plan (míralo con  arx users contain {name})",
+    "{id}: {danger}. To do it anyway, add  --accept-lockout":
+        "{id}: {danger}. Para hacerlo igualmente, añade  --accept-lockout",
+    "the change window is closed":
+        "la ventana de cambios está cerrada",
+    "Arx has no containment of {name} in force.":
+        "Arx no tiene ninguna contención de {name} en vigor.",
+    "Nothing to apply.":
+        "Nada que aplicar.",
+    "Undo it on the server:  arx users contain {name} --undo":
+        "Para deshacerlo, en el servidor:  arx users contain {name} --undo",
+    "frozen: nothing it runs moves until it is thawed (arx undo)":
+        "congelado: nada de lo que corre se mueve hasta que se descongele (arx undo)",
+    "not available: {why}":
+        "no disponible: {why}",
+    "it cannot be undone":
+        "no se puede deshacer",
+    "Nothing was changed.":
+        "No se ha cambiado nada.",
+    "Account {name} contained:":
+        "Cuenta {name} contenida:",
+    "only if you name it, with --accept-lockout":
+        "solo si lo nombras, con --accept-lockout",
+    "{path} is in the vault (arx undo puts it back)":
+        "{path} está en la bóveda (arx undo lo devuelve)",
+    "could not move {path}":
+        "no se pudo mover {path}",
+    "out of {group}":
+        "fuera de {group}",
+    "sudo would not work without {path}: put back":
+        "sudo no funcionaría sin {path}: devuelto",
+    "{path} is in the vault":
+        "{path} está en la bóveda",
+    "  Contain {name} now? [y/N] ":
+        "  ¿Contener {name} ahora? [s/N] ",
+    "cached sudo credentials removed":
+        "credenciales de sudo en caché borradas",
+    "paused":
+        "pausado",
+    "linger off":
+        "linger apagado",
+    "{n} process(es) ended, {m} still alive":
+        "{n} proceso(s) terminados, {m} siguen vivos",
+    "sessions of uid {uid} thawed":
+        "sesiones del uid {uid} descongeladas",
+    "{user} back in the group {group}":
+        "{user} de vuelta en el grupo {group}",
+    "linger back on for {user}":
+        "linger otra vez encendido para {user}",
+    "Usage: /contain <account> [<6-digit code>]":
+        "Uso: /contener <cuenta> [<código de 6 dígitos>]",
 }

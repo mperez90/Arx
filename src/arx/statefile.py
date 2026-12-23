@@ -194,6 +194,7 @@ _ENTRIES = (
     StateFile("hardening.json", "hardening", lock="hardening"),
     StateFile("human_cleared.json", "response"),
     # 0.1.3 (F2): the per-account action log, its closed days, its chain, its key, its collector and its small copies
+    StateFile("contained.json", "contain"),   # 0.1.3 (F3): the containments in force and how to undo each item
     StateFile("actions.jsonl", "actionlog", shape="jsonl"),
     StateFile("actions-{}.jsonl", "actionlog", shape="jsonl"),
     StateFile("actions-{}.orphan", "actionlog", shape="jsonl"),

@@ -909,6 +909,113 @@ class _Usermod(Actuator):
             (tr(" · Samba access enabled again") if rv.get("samba") else "")
 
 
+class _UserFreeze(Actuator):
+    """0.1.3 (F3): the sessions and user services of an account, frozen whole (cgroup.freeze of its user slice): what
+    runs there, also as root through sudo, stays as it is; another process cannot undo it with a SIGCONT."""
+    tool = "user_freeze"
+
+    @staticmethod
+    def _path(rv) -> str | None:
+        uid = rv.get("uid")
+        if not (isinstance(uid, int) and uid >= 1000) or rv.get("slice") != f"user.slice/user-{uid}.slice":
+            return None
+        return f"{freezer.CGROUP_FS}/{rv['slice']}/cgroup.freeze"
+
+    def _write(self, rv, on: bool) -> bool:
+        p = self._path(rv)
+        if p is None:
+            return False
+        try:
+            with open(p, "w", newline="\n") as f:
+                f.write("1" if on else "0")
+            return True
+        except OSError:
+            return False
+
+    def apply(self, rv) -> bool:
+        return self._write(rv, True)
+
+    def revert(self, rv):
+        return tr("sessions of uid {uid} thawed", uid=rv.get("uid")) if self._write(rv, False) else None
+
+    def applied(self, b, rv, view=None):
+        p = self._path(rv)
+        if p is None:
+            return None, rv
+        try:
+            with open(p, encoding="ascii", newline="\n") as f:
+                return f.read(4).strip() == "1", rv
+        except OSError:
+            return False, rv
+
+
+class _Gpasswd(Actuator):
+    """0.1.3 (F3): an account out of a group (gpasswd -d), put back with gpasswd -a."""
+    tool = "gpasswd"
+    persistent = True
+
+    @staticmethod
+    def _ok(rv) -> bool:
+        import pwd
+        user, group, uid = rv.get("user"), rv.get("group"), rv.get("uid")
+        if not (isinstance(user, str) and _base._USERNAME_RE.fullmatch(user) and isinstance(group, str)
+                and _base._USERNAME_RE.fullmatch(group) and isinstance(uid, int)):
+            return False
+        try:
+            return pwd.getpwnam(user).pw_uid == uid   # the same account, not one recreated with the name
+        except KeyError:
+            return False
+
+    def _gpasswd(self, flag: str, rv) -> bool:
+        if not self._ok(rv) or not runcmd.tool("gpasswd"):
+            return False
+        note_own_write(runcmd.tool("gpasswd") or "gpasswd")
+        try:
+            r = runcmd.run(["gpasswd", flag, rv["user"], rv["group"]], capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return r.returncode == 0
+
+    def apply(self, rv) -> bool:
+        return self._gpasswd("-d", rv)
+
+    def revert(self, rv):
+        return tr("{user} back in the group {group}", user=rv.get("user"), group=rv.get("group")) \
+            if self._gpasswd("-a", rv) else None
+
+    def applied(self, b, rv, view=None):
+        import grp
+        try:
+            return rv.get("user") not in grp.getgrnam(str(rv.get("group"))).gr_mem, rv
+        except KeyError:
+            return None, rv
+
+
+class _Linger(Actuator):
+    """0.1.3 (F3): the user services of an account no longer start on their own (loginctl disable-linger)."""
+    tool = "linger"
+    persistent = True
+
+    def _loginctl(self, verb: str, rv) -> bool:
+        user = rv.get("user")
+        if not (isinstance(user, str) and _base._USERNAME_RE.fullmatch(user)) or not runcmd.tool("loginctl"):
+            return False
+        try:
+            r = runcmd.run(["loginctl", verb, user], capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            return False
+        return r.returncode == 0
+
+    def apply(self, rv) -> bool:
+        return self._loginctl("disable-linger", rv)
+
+    def revert(self, rv):
+        return tr("linger back on for {user}", user=rv.get("user")) if self._loginctl("enable-linger", rv) else None
+
+    def applied(self, b, rv, view=None):
+        return not os.path.exists(f"/var/lib/systemd/linger/{rv.get('user')}"), rv
+
+
 # los elementos de nft en el orden de nft._NFT_ELEMENT (la prueba de R1 lo comprueba)
 NFT_TOOLS = ("nft", "nft_ip", "nft_c2", "nft_c2u", "nft_c2s", "nft_c2u_peer", "nft_tarpit", "nft_flood", "nft_ctr_iso",
              "nft_net", "nft_scan", "nft_sshslow", "nft_sshslownet")
@@ -921,7 +1028,8 @@ _NFT_PROPS = {"nft_ip": {"liftable": True}, "nft_scan": {"liftable": True}, "nft
               "nft_flood": {"renewable": False}}
 REGISTRY = MappingProxyType({a.tool: a for a in (*(_NftElement(t, **_NFT_PROPS.get(t, {})) for t in NFT_TOOLS), _Ufw(),
                                                   _UfwIp(), _UfwLimit(), _NftExfil(), _CpuQuota(), _Sigstop(), _Confine(),
-                                                  _CtrFreeze(), _PkgRollback(), _Usermod())})
+                                                  _CtrFreeze(), _PkgRollback(), _Usermod(), _UserFreeze(), _Gpasswd(),
+                                                  _Linger())})
 _PERSISTENT_TOOLS = frozenset(t for t, a in REGISTRY.items() if a.persistent)
 _LIFTABLE_TOOLS = frozenset(t for t, a in REGISTRY.items() if a.liftable)
 
