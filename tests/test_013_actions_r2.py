@@ -124,9 +124,10 @@ class ChainStarts(Isolated):
         for d in range(3):
             actionlog.append([self.act(t=T0 + d * DAY)], now=T0 + d * DAY)
         segs = actionlog.load_chain()["segs"]
-        with mock.patch.object(actionlog, "status", return_value={"bytes": 10 ** 12, "max_bytes": 1 << 28,
+        with mock.patch.object(actionlog, "status", return_value={"bytes": 10 ** 12, "max_bytes": 1,
                                                                    "days": 90, "expired": []}):
-            actionlog.remove(segs[:1], "size_cap", by="arx", now=T0 + 3 * DAY)    # the process lies about its size
+            # the process lies about its size and about its cap (one byte): neither is believed
+            actionlog.remove(segs[:1], "size_cap", by="arx", now=T0 + 3 * DAY)
         r = actionlog.verify()
         self.assertFalse(r["ok"])
         self.assertTrue(any("tope de tamaño" in p for p in r["problems"]), r["problems"])
@@ -139,13 +140,18 @@ class ChainStarts(Isolated):
                       "at": actionlog.iso(T0), "fp_key": "cfg"})
         self.assertEqual(actionlog.recorded_cap(T0 + 10), 64 << 20)
         self.assertEqual(actionlog.recorded_cap(T0 - 10), actionlog.MAX_MB << 20)
-        # a cap lowered by hand in config.json (16) takes nothing out while the one that went through arx config is 64
+        # a cap lowered by hand in config.json takes nothing out while the one that went through arx config is 64
         for d in range(3):
-            actionlog.append([self.act(t=T0 + d * DAY)], now=T0 + d * DAY)
+            t = T0 + d * DAY
+            runs = [actionlog.action("exec_file", actionlog.who_session(1001, 9, euid=1001),
+                                     {"path": f"/tmp/f/x{i}", "args": "y" * 200}, t, "strong", ["kernel_session"],
+                                     None, src="test", now=t) for i in range(40)]
+            actionlog.append(runs + [self.act(t=t)], now=t)
         with mock.patch.object(actionlog, "settings", return_value={"enabled": True, "retention_days": 90,
                                                                     "max_bytes": 100}):
             actionlog.retention_tick({}, now=T0 + 3 * DAY, notify_send=lambda t: None)
         self.assertEqual(actionlog.load_chain().get("removed") or [], [])
+        self.assertFalse(any(s.get("compacted") for s in actionlog.load_chain().get("segs") or []))
 
     def test_deleting_without_an_authorization_the_gate_checked_is_high(self):
         for d in range(3):
@@ -341,6 +347,14 @@ class Rationing(Isolated):
         self.assertIn("/tmp/f/x20", many["paths"])           # the first ones after the burst
         self.assertIn("/tmp/f/x59", many["paths"])           # and the last ones: decoys go before
         self.assertLessEqual(len(many["paths"]), actionlog.MANY_KEEP)
+
+    def test_root_from_where_anyone_drops_programs_is_never_rationed(self):
+        acts = [actionlog.action("exec_file", actionlog.who_session(1001, 9, euid=0),
+                                 {"path": f"/tmp/r/x{i}", "sha256": f"{i:064d}"}, T0 + i, "strong",
+                                 ["kernel_session"], None, src="test", now=T0) for i in range(30)]
+        out, _ = self.sweep(acts, T0 + 40)
+        self.assertEqual(sum(1 for a in out if a["what"] == "exec_file"), 30)
+        self.assertNotIn("many", [a["what"] for a in out])
 
     def test_a_many_line_keeps_the_distinct_paths_and_hashes(self):
         acts = [actionlog.action("exec_file", actionlog.who_session(1001, 9, euid=1001),
