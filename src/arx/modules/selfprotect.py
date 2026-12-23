@@ -3262,6 +3262,8 @@ class Keeper:
             try:   # protect.slice_writer, de la configuración buena: lo usa el núcleo y lo lee el guardián (estado)
                 _cgfiles_mode[0] = self._slice_writer_mode()
                 self.slice_who = vitals.slice_writer(mode=_cgfiles_mode[0])
+                # el sello con que lo miró (solo en «auto»): el guardián no se queda con lo de un sello de antes
+                self.slice_seal = vitals._slice_writer.get("seal") if _cgfiles_mode[0] == "auto" else None
             except Exception as _err:  # noqa: BLE001
                 vitals.swallowed("selfprotect.Keeper.sync", _err)
         with section("keeper.arx_procs"):
@@ -4710,6 +4712,7 @@ class Keeper:
                                 "why": getattr(_cgroot.get("root"), "why", None) or _cgroot.get("why"),
                                 "keep": (getattr(self, "_cgview", None) or {}).get("since") is not None,
                                 "mounts": list(getattr(self.sg, "mounts_guarded", None) or []) if self.sg else []},
+                     "slice_seal": getattr(self, "slice_seal", None),
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
@@ -9514,31 +9517,48 @@ TPM_OWNERS_EVERY_S = 300.0  # y qué paquetes son cada esto (y en cuanto cambia 
 TPM_SETTLE_S = 2.0          # con sus listas quietas esto, los orígenes otra vez: lo que dejó la transacción
 TPM_SEAL_WAIT_S = 300.0     # el sello del refresco espera esto a la pasada de pkgseal que vaya
 TPM_BUSY_MAX_S = 1800.0     # y a que dpkg termine (H6: no se sella a mitad de una transacción), como mucho esto
+# fuera del TPM, los paquetes cuyo veredicto (pkgseal.origin) Arx usa en cuanto cambian: kubelet (protect.slice_writer:
+# el kubelet de una versión nueva cuenta cuando pkgseal la verifica, y el vigía no la deja esperando al barrido)
+WATCH_PKGS = ("kubelet",)
 
 
-def guardian_tpm_watch(stop=None, sleep=time.sleep) -> None:
+def pkg_watch_mode() -> str | None:
+    """Con qué vigila el guardián lo que dpkg cambia: «tpm» (hay TPM: los paquetes de sus ejecutables y los de
+    WATCH_PKGS), «pkgs» (sin TPM, en dpkg: los de WATCH_PKGS) o None."""
+    from arx.modules import pkgdb, tpmusers
+    if any(os.path.exists(d) for d in tpmusers.DEVICES):
+        return "tpm"
+    return "pkgs" if pkgdb.backend() == "dpkg" else None
+
+
+def guardian_tpm_watch(stop=None, sleep=time.sleep, tpm: bool = True) -> None:
     """En el guardián (hilo arx-tpm-watch): en cuanto cambia la lista de dpkg de uno de los paquetes de los ejecutables
     que pasan por el TPM (una actualización) o aparece uno nuevo (los dueños se recalculan en cuanto cambia uno de esos
     ejecutables o la base de dpkg), el gate recibe lo que diría apt de ellos y rehace su lista (tpm_refresh), sin esperar
     al barrido ni a pkgseal; con las listas quietas TPM_SETTLE_S, otra vez (lo que dejó la transacción). pkgseal lo sella
     después, en su hilo, cuando dpkg termina. Lo espera `arx protect tpm-sync`, que corre al terminar cada operación de
-    dpkg."""
+    dpkg. Lo mismo con los de WATCH_PKGS que hay instalados: su versión nueva, sellada en cuanto dpkg termina. `tpm`:
+    sin TPM, solo eso (nada que decir al gate)."""
     from arx.modules import pkgdb, provenance, tpmusers
     last, pkgs, pkgs_at, seen, settle, sealer, gate = None, [], -1e9, None, None, None, None
     while not (stop is not None and stop.is_set()):
         try:
-            now_seen = (tpmusers.exe_stats(), pkgdb.generation())
+            now_seen = (tpmusers.exe_stats() if tpm else None, pkgdb.generation())
             if now_seen != seen or time.monotonic() - pkgs_at >= TPM_OWNERS_EVERY_S:
-                pkgs, pkgs_at, seen = tpmusers.owner_pkgs(), time.monotonic(), now_seen
+                owners = tpmusers.owner_pkgs() if tpm else []
+                pkgs = owners + [p for p in WATCH_PKGS if p not in owners and provenance._pkg_mark(p) is not None]
+                pkgs_at, seen = time.monotonic(), now_seen
             marks = {p: provenance._pkg_mark(p) for p in pkgs}
-            now_gate = _sock_print()
-            if now_gate != gate:      # al arrancar y con un gate nuevo (reiniciado): lo de ahora, sin esperar al barrido
+            now_gate = _sock_print() if tpm else None
+            if tpm and now_gate != gate:   # al arrancar y con un gate nuevo (reiniciado): lo de ahora, sin esperar
                 gate = now_gate if guardian_tpm_tell() is not None else None
             if last is not None and marks != last:
-                guardian_tpm_tell()
-                settle = time.monotonic()
+                if tpm:
+                    guardian_tpm_tell()
+                    settle = time.monotonic()
                 if sealer is None or not sealer.is_alive():
-                    sealer = threading.Thread(target=guardian_tpm_seal, name="arx-tpm-seal", daemon=True)
+                    sealer = threading.Thread(target=guardian_tpm_seal, name="arx-tpm-seal", daemon=True,
+                                              **({} if tpm else {"kwargs": {"tell": False}}))
                     sealer.start()
             elif settle is not None and time.monotonic() - settle >= TPM_SETTLE_S:
                 settle = None
@@ -9565,16 +9585,16 @@ def guardian_tpm_tell() -> dict | None:
     return ask_gate({"op": "tpm_refresh", "tpm_origins": tpmusers.origins()}, timeout=10.0)
 
 
-def guardian_tpm_seal(sleep=time.sleep) -> dict | None:
+def guardian_tpm_seal(sleep=time.sleep, tell: bool = True) -> dict | None:
     """En su hilo (arx-tpm-seal): cuando dpkg termina (como mucho TPM_BUSY_MAX_S), pkgseal sobre lo nuevo (si ya va una
     pasada, espera a que acabe y hace la suya con lo de ahora: TPM_SEAL_WAIT_S) y los orígenes otra vez al gate, que
-    juzga con ese sello. La respuesta del gate, o None."""
+    juzga con ese sello (`tell`; sin TPM, nada que decirle). La respuesta del gate, o None."""
     from arx.modules import pkgseal
     end = time.monotonic() + TPM_BUSY_MAX_S
     while pkgseal.dpkg_busy() and time.monotonic() < end:
         sleep(1.0)
     pkgseal.update_safely(wait=TPM_SEAL_WAIT_S)
-    return guardian_tpm_tell()
+    return guardian_tpm_tell() if tell else None
 
 
 def guardian_tpm_refresh(sleep=time.sleep) -> dict | None:
