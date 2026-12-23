@@ -527,8 +527,9 @@ every Arx.
   in the last 10 minutes, also when a rename replaces them; a verified package manager does not count); past the
   budget, whoever writes through a shared memory mapping is stopped until resumed. It keeps their subfolders, hard
   links, the folder itself and the folders above it in place unless the session opened a window with an Arx account
-  (new folders move freely), each NFS client counts on its own, a busy service can get its own budget per folder, and
-  it takes btrfs or ZFS snapshots every hour and when it brakes.
+  (new folders move freely), each NFS client counts on its own, each folder learns its own budget from a week of use
+  (or takes the one you set), a session with an Arx account window is not braked, and it takes btrfs or ZFS snapshots
+  every hour and when it brakes.
 - **Hidden in plain sight.** A mount over `/proc/<pid>` is critical; a new `hidepid=` is high; `touch -r/-d/-t` from a
   service, cron or a session that does not administer is medium. Each BPF program load is recorded at once; programs the
   kernel opens by id but its own list skips are critical; non-packaged programs using io_uring are reported. Every hour,

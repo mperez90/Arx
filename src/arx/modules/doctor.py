@@ -1130,6 +1130,28 @@ def check_kshield(c: dict) -> dict:
     return _check("kshield", OK, count)
 
 
+def check_valuable(c: dict) -> dict:
+    """Los árboles valiosos (kernel.valuable): en qué punto está el presupuesto de cada uno (aprendiendo, día n de 7;
+    fijado; o el suyo propio)."""
+    from arx.modules import vbudget
+    rows = vbudget.status_from_disk(c.get("cfg"))
+    if not rows:
+        return _check("valuable", OK, tr("no valuable trees configured (kernel.valuable)"))
+    parts = []
+    for r in rows:
+        if r["mode"] == "explicit":
+            parts.append(tr("{tree}: its own budget, {n}", tree=r["tree"], n=r["budget"]))
+        elif r["mode"] == "learning":
+            parts.append(tr("{tree}: learning, day {d} of {of} (ceiling {c})", tree=r["tree"], d=r["day"],
+                            of=r["of"], c=r["ceiling"]))
+        elif r["mode"] == "fixed":
+            parts.append(tr("{tree}: fixed at up to {n} ({a} account(s); any other, {floor})", tree=r["tree"],
+                            n=r["budget"], a=r["actors"], floor=r["floor"]))
+        else:
+            parts.append(tr("{tree}: starts learning when the service takes it", tree=r["tree"]))
+    return _check("valuable", OK, "; ".join(parts))
+
+
 def check_log_anchor(c: dict) -> dict:
     """0.1.2 · lim-confianza (L3-2): la pública del sello del registro está fuera del servidor desde el principio."""
     from arx.modules import extanchor
@@ -1276,7 +1298,8 @@ CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", c
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
-          ("tpm", check_tpm), ("kshield", check_kshield), ("dns_boot", check_dns_boot), ("samba", check_samba))
+          ("tpm", check_tpm), ("kshield", check_kshield), ("valuable", check_valuable), ("dns_boot", check_dns_boot),
+          ("samba", check_samba))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

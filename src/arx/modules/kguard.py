@@ -1370,7 +1370,8 @@ class KernelCover:
             except b.BpfError as e:
                 self.why[name] = str(e)[:300]
 
-    def set_valuable(self, trees, budget: int, window_s: int, accept: bool = False, budgets: dict | None = None) -> dict:
+    def set_valuable(self, trees, budget: int, window_s: int, accept: bool = False, budgets: dict | None = None,
+                     actor_budgets: dict | None = None) -> dict:
         """Revisión de L1 (punto 5c): el freno de árboles valiosos, cargado la primera vez que hay árboles; sin árboles se
         suelta. {árbol: id}."""
         vb = getattr(self, "valuable", None)
@@ -1391,11 +1392,24 @@ class KernelCover:
                 self.valuable = None
                 return {}
             self.why.update(vb.why)
-        return vb.set(trees, budget, window_s, accept=accept, budgets=budgets)
+        return vb.set(trees, budget, window_s, accept=accept, budgets=budgets, actor_budgets=actor_budgets)
 
     def valuable_attempts(self) -> list[dict]:
         vb = getattr(self, "valuable", None)
         return vb.attempts() if vb is not None else []
+
+    def valuable_windows_done(self) -> dict:
+        vb = getattr(self, "valuable", None)
+        return vb.windows_done() if vb is not None else {"actor": [], "total": [], "now": {}}
+
+    def valuable_window_used(self, loginuid: int, ses: int) -> dict:
+        vb = getattr(self, "valuable", None)
+        return vb.window_used(loginuid, ses) if vb is not None else {}
+
+    def valuable_tree_keys(self) -> dict:
+        """{árbol: la clave (ino, s_dev) de su carpeta} de lo que el freno protege ahora."""
+        vb = getattr(self, "valuable", None)
+        return {t: sorted(k.hex() for k in keys) for t, keys in (getattr(vb, "roots", None) or {}).items()}
 
     def valuable_stops(self) -> list[dict]:
         vb = getattr(self, "valuable", None)

@@ -899,6 +899,11 @@ VT_DK = -224                      # la clave de vdir: [-224, -208) (uid << 32 | 
 VT_WHO = -232                     # cuenta: lo leído de las credenciales de quien escribe
 VT_SK, VT_SV = -240, -272         # la clave de vstop (tgid, árbol) y un valor nuevo: [-272, -240)
 VT_BUD = -280                     # el presupuesto que vale para este árbol
+VT_WINF = -288                    # 1: quien escribe tiene la ventana de una cuenta (no se frena)
+VT_UK, VT_UV = -304, -312         # la clave de vwinused (16 bytes: loginuid, sesión, árbol, 0) y un valor nuevo
+VT_TK = -316                      # la clave de vtotal (el árbol)
+VT_CV = -352                      # un valor nuevo de vcount: [-352, -320) (inicio, cuenta, la ventana anterior)
+VT_ACTORS_MAX = 4096              # los presupuestos aprendidos (por cuenta y árbol)
 VT_STOP_MAX = 1024                # los procesos detenidos que se recuerdan (por proceso y árbol)
 SIGSTOP = 19
 HELPER_PID_TGID, HELPER_COMM, HELPER_SEND_SIGNAL = 14, 16, 109
@@ -909,6 +914,7 @@ PROT_WRITE, MAP_SHARED = 0x2, 0x1
 MMAP_PROT, MMAP_FLAGS = 2, 3      # mmap_file(file, reqprot, prot, flags)
 VALUABLE_DEFAULTS = {"budget": 200, "window_s": 60, "snapshots": False}
 VT_BUDGET_MAX = 1_000_000
+JUMP_FACTOR = 4                   # (vbudget.JUMP)
 # verificación de 5e578fe: un árbol valioso es de datos; el sistema no (paquetes, registros, cachés: lo borran y lo
 # renombran sus dueños a todas horas)
 VT_SYSTEM = ("/", "/bin", "/boot", "/dev", "/etc", "/lib", "/lib32", "/lib64", "/libx32", "/proc", "/run", "/sbin",
@@ -1217,15 +1223,57 @@ def _vt_stop(off: dict, fds: dict) -> list:
             "ssig", b.mov_imm(1, SIGSTOP), b.call(HELPER_SEND_SIGNAL), ("ja", "allow")]
 
 
+def _vt_count_window(off: dict, fds: dict) -> list:
+    """Al contar: [VT_WINF] = 1 si quien escribe es de una sesión con la ventana de una cuenta abierta (no se frena; lo
+    tocado se suma en vwinused[{loginuid, sesión, árbol}] para el aviso al cerrarla), 0 si no. r8 = el árbol otra vez
+    (de [r10-40]); usa r0-r5, r7 y r9."""
+    if not _vt_window_ready(off, fds) or fds.get("vwinused") is None:
+        return [b.st_dw(10, VT_WINF, 0)]
+    return [*_vt_window(off, fds, "cw_yes", "cw_no"),
+            "cw_yes", b.st_dw(10, VT_WINF, 1),
+            b.ldx_dw(1, 10, VT_WIN), b.stx_dw(10, 1, VT_UK), b.ldx_w(1, 10, -40), b.stx_w(10, 1, VT_UK + 8),
+            b.st_w(10, VT_UK + 12, 0),
+            b.ld_map_fd(1, fds["vwinused"]), b.mov_reg(2, 10), b.add_imm(2, VT_UK), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, "cw_new"), b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0), ("ja", "cw_go"),
+            "cw_new", b.st_dw(10, VT_UV, 1),
+            b.ld_map_fd(1, fds["vwinused"]), b.mov_reg(2, 10), b.add_imm(2, VT_UK), b.mov_reg(3, 10),
+            b.add_imm(3, VT_UV), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE), ("ja", "cw_go"),
+            "cw_no", b.st_dw(10, VT_WINF, 0),
+            "cw_go", b.ldx_w(8, 10, -40)]
+
+
+def _vt_total(fds: dict) -> list:
+    """r8 = el árbol: vtotal[árbol] += 1 en su ventana, de todas las cuentas (para aprender: lo que se toca a la vez);
+    al pasar la ventana, la que acabó queda en [16, 32). r8 sigue igual; usa r0-r7."""
+    if fds.get("vtotal") is None:
+        return []
+    return [b.stx_w(10, 8, VT_TK), b.ld_map_fd(1, fds["vtotal"]), b.mov_reg(2, 10), b.add_imm(2, VT_TK),
+            b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "tt_done"), b.mov_reg(7, 0),
+            b.st_w(10, -4, 2), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
+            b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "tt_done"), b.ldx_dw(6, 0, 0),   # r6 = ventana (ns)
+            b.call(b.HELPER_KTIME), b.mov_reg(2, 0), b.ldx_dw(3, 7, 0), b.insn(0x1F, 2, 3),
+            ("jgt_reg", 2, 6, "tt_roll"),
+            b.mov_imm(1, 1), b.atomic_add_dw(7, 1, 8), ("ja", "tt_done"),
+            "tt_roll", b.ldx_dw(1, 7, 0), b.stx_dw(7, 1, 16), b.ldx_dw(1, 7, 8), b.stx_dw(7, 1, 24),
+            b.stx_dw(7, 0, 0), b.st_dw(7, 8, 1),
+            "tt_done"]
+
+
 def _vt_tree_budget(fds: dict) -> list:
-    """r1 = el presupuesto general, r8 = el árbol: si ese árbol tiene uno propio (vtbudget), r1 = ese. r6-r9 siguen
-    igual; usa r0-r5 y [VT_BUD]."""
+    """r1 = el presupuesto general, r8 = el árbol: si ese árbol tiene uno propio (vtbudget: el suyo, o el techo mientras
+    aprende), r1 = ese; y si esa cuenta tiene uno aprendido en ese árbol (vabudget[{cuenta, árbol}]), ese. r6-r9
+    siguen igual; usa r0-r5 y [VT_BUD]."""
     if fds.get("vtbudget") is None:
         return []
-    return [b.stx_dw(10, 1, VT_BUD), b.stx_w(10, 8, -4),
-            b.ld_map_fd(1, fds["vtbudget"]), b.mov_reg(2, 10), b.add_imm(2, -4), b.call(b.HELPER_MAP_LOOKUP),
-            ("jeq_imm", 0, 0, "tb_done"), b.ldx_dw(2, 0, 0), ("jeq_imm", 2, 0, "tb_done"), b.stx_dw(10, 2, VT_BUD),
-            "tb_done", b.ldx_dw(1, 10, VT_BUD)]
+    out = [b.stx_dw(10, 1, VT_BUD), b.stx_w(10, 8, -4),
+           b.ld_map_fd(1, fds["vtbudget"]), b.mov_reg(2, 10), b.add_imm(2, -4), b.call(b.HELPER_MAP_LOOKUP),
+           ("jeq_imm", 0, 0, "tb_own"), b.ldx_dw(2, 0, 0), ("jeq_imm", 2, 0, "tb_own"), b.stx_dw(10, 2, VT_BUD),
+           "tb_own"]
+    if fds.get("vabudget") is not None:
+        out += [b.ld_map_fd(1, fds["vabudget"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.call(b.HELPER_MAP_LOOKUP),
+                ("jeq_imm", 0, 0, "tb_done"), b.ldx_dw(2, 0, 0), ("jeq_imm", 2, 0, "tb_done"),
+                b.stx_dw(10, 2, VT_BUD)]
+    return out + ["tb_done", b.ldx_dw(1, 10, VT_BUD)]
 
 
 def _vt_window_ready(off: dict, fds: dict) -> bool:
@@ -1429,23 +1477,30 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
             b.ldx_dw(1, 10, VT_DIROUT), ("jne_imm", 1, 1, "count"),             # un directorio que sale del árbol
             *_vt_dir_note(off, fds, DIR_REFUSED, "dno"), ("ja", "deny"),
             "count",
+            *_vt_count_window(off, fds),                                         # [VT_WINF]: su sesión tiene ventana
+            *_vt_total(fds),
             b.call(b.HELPER_KTIME), b.mov_reg(9, 0),                             # r9 = ahora
             b.ld_map_fd(1, fds["vcount"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.call(b.HELPER_MAP_LOOKUP),
             ("jeq_imm", 0, 0, "fresh"),
-            b.mov_reg(7, 0),                                                     # r7 = {inicio, cuenta}
+            b.mov_reg(7, 0),                                                     # r7 = {inicio, cuenta, la anterior}
             b.st_w(10, -4, 2), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
             b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"), b.ldx_dw(1, 0, 0),   # r1 = ventana (ns)
             b.mov_reg(2, 9), b.ldx_dw(3, 7, 0), b.insn(0x1F, 2, 3),              # r2 = ahora - inicio
-            ("jgt_reg", 2, 1, "fresh"),                                          # ventana pasada: de nuevo
+            ("jgt_reg", 2, 1, "roll"),                                           # ventana pasada: de nuevo
             b.mov_imm(1, 1), b.atomic_add_dw(7, 1, 8), b.ldx_dw(6, 7, 8),       # r6 = cuenta
             b.st_w(10, -4, 1), b.ld_map_fd(1, fds["vstate"]), b.mov_reg(2, 10), b.add_imm(2, -4),
             b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "allow"), b.ldx_dw(1, 0, 0),   # r1 = presupuesto
             *_vt_tree_budget(fds),
-            ("jgt_reg", 6, 1, "brake"), ("ja", "counted"),
+            ("jgt_reg", 6, 1, "over"), ("ja", "counted"),
+            "roll",                                                              # la ventana que acabó, para aprender
+            b.ldx_dw(1, 7, 0), b.stx_dw(7, 1, 16), b.ldx_dw(1, 7, 8), b.stx_dw(7, 1, 24),
+            b.stx_dw(7, 9, 0), b.st_dw(7, 8, 1), ("ja", "counted"),
             "fresh",
-            b.stx_dw(10, 9, -56), b.st_dw(10, -48, 1),
-            b.ld_map_fd(1, fds["vcount"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.mov_reg(3, 10), b.add_imm(3, -56),
-            b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+            b.stx_dw(10, 9, VT_CV), b.st_dw(10, VT_CV + 8, 1), b.st_dw(10, VT_CV + 16, 0), b.st_dw(10, VT_CV + 24, 0),
+            b.ld_map_fd(1, fds["vcount"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.mov_reg(3, 10),
+            b.add_imm(3, VT_CV), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE), ("ja", "counted"),
+            "over",                                                              # pasado: con ventana, no se frena
+            b.ldx_dw(1, 10, VT_WINF), ("jne_imm", 1, 0, "counted"), ("ja", "brake"),
             "counted",                                                           # con permiso: se apunta para el aviso
             b.ldx_dw(1, 10, VT_DIROUT), ("jne_imm", 1, 2, ok),
             *_vt_dir_note(off, fds, DIR_MOVED, "dmv"), ("ja", ok),
@@ -1517,6 +1572,58 @@ def valuable_tree_moved_finding(e: dict) -> dict:
             "fp_key": f"valuable_tree_moved|{tree}|{e.get('key')}"}
 
 
+def tree_budget_command(tree: str, n: int) -> str:
+    return f"sudo arx config tree-budget {tree} {int(n)}"
+
+
+def suggested_budget(reached, budget) -> int:
+    """El presupuesto que se propone fijar para una carga que llegó a `reached`: el doble, como lo aprendido."""
+    try:
+        return max(int(budget or 0) + 1, min(VT_BUDGET_MAX, 2 * int(reached or 0)))
+    except (TypeError, ValueError):
+        return VALUABLE_DEFAULTS["budget"]
+
+
+def valuable_learning_finding(e: dict) -> dict:
+    """Medio: mientras un árbol aprende su presupuesto, una ventana llegó cerca del techo (o se disparó respecto a lo que
+    esa cuenta hacía): no se aprende de ella, por si es un cifrador."""
+    tree, n, ceiling = str(e.get("tree") or "?"), e.get("n"), e.get("ceiling")
+    who = tr("all accounts at once") if e.get("uid") is None else tr("account {user}", user=e.get("user") or e.get("uid"))
+    detail = tr("while {tree} learns its budget, {who} changed {n} files in one window (the ceiling is {ceiling})",
+                tree=tree, who=who, n=n, ceiling=ceiling) if e.get("why") != "jump" else \
+        tr("while {tree} learns its budget, {who} changed {n} files in one window, more than {x} times what it did "
+           "before ({peak})", tree=tree, who=who, n=n, x=JUMP_FACTOR, peak=e.get("peak"))
+    return {"sev": "med", "kind": "valuable_learning_peak", "set": "valuable_learning_peak",
+            "item": f"{tree}|{e.get('uid')}", "detail": detail,
+            "why": tr("it may be an encryptor: Arx does not learn from that window. If it was yours, the brake will stop "
+                      "it at the learned budget; set this tree's budget then with the command its alert gives"),
+            "target": {"tree": tree, "uid": e.get("uid"), "n": n},
+            "fp_key": f"valuable_learning_peak|{tree}|{e.get('uid')}|{int(float(e.get('at') or 0)) // 3600}"}
+
+
+def valuable_fixed_finding(e: dict) -> dict:
+    """Bajo: un árbol terminó de aprender; lo que queda para cada cuenta."""
+    tree, budgets = str(e.get("tree") or "?"), e.get("budgets") or {}
+    vals = sorted(int(v) for v in budgets.values())
+    return {"sev": "low", "kind": "valuable_budget_fixed", "set": "valuable_budget_fixed", "item": tree,
+            "detail": tr("{tree} learned its budget: {n} account(s) between {lo} and {hi} files per window; any other "
+                         "account, {floor}", tree=tree, n=len(vals), lo=vals[0] if vals else e.get("floor"),
+                         hi=vals[-1] if vals else e.get("floor"), floor=e.get("floor")),
+            "why": tr("for your records: from now on it does not rise by itself; arx doctor shows it"),
+            "target": {"tree": tree, "budgets": budgets}, "fp_key": f"valuable_budget_fixed|{tree}"}
+
+
+def valuable_window_used_finding(e: dict) -> dict:
+    """Bajo: lo que tocó en un árbol valioso la sesión de una ventana de cuenta, al cerrarse."""
+    tree, person = str(e.get("tree") or "?"), str(e.get("account") or e.get("loginuid") or "?")
+    return {"sev": "low", "kind": "valuable_window_used", "set": "valuable_window_used", "item": f"{person}|{tree}",
+            "detail": tr("with the window of {person} open, its session changed {n} files of {tree}", person=person,
+                         n=e.get("n"), tree=tree),
+            "why": tr("for your records: an Arx account window lifts the budget for its session"),
+            "target": {"tree": tree, "account": e.get("account"), "n": e.get("n")},
+            "fp_key": f"valuable_window_used|{person}|{tree}|{e.get('since')}"}
+
+
 def valuable_stopped_finding(e: dict) -> dict:
     """Alto: un proceso detenido (SIGSTOP) por escribir ficheros de un árbol valioso por una proyección compartida
     pasado el presupuesto. Lo que escribió hasta detenerse está escrito: no se dice negado."""
@@ -1536,16 +1643,19 @@ def valuable_stopped_finding(e: dict) -> dict:
 
 
 def valuable_finding(e: dict) -> dict:
-    """El hallazgo (alto) de un freno de árbol valioso."""
+    """El hallazgo (alto) de un freno de árbol valioso: lo que llegó a hacer y la orden para fijar el del árbol."""
     tree, user = str(e.get("tree") or "?"), str(e.get("user") or e.get("uid"))
+    reached = e.get("reached") or (int(e.get("budget") or 0) + int(e.get("n") or 0))
     return {"sev": "high", "kind": "valuable_brake", "set": "valuable_brake", "item": f"{user}|{tree}",
-            "detail": tr("the kernel braked account {user} in {tree}: more than {budget} files deleted, renamed, "
-                         "truncated or written in {window} s ({n} more refused)", user=user, tree=tree,
-                         budget=e.get("budget"),
-                         window=e.get("window_s"), n=e.get("n")),
+            "detail": tr("the kernel braked account {user} in {tree}: it reached {reached} files deleted, renamed, "
+                         "truncated or written in {window} s and its budget there is {budget} ({n} refused)",
+                         user=user, tree=tree, reached=reached, budget=e.get("budget"), window=e.get("window_s"),
+                         n=e.get("n")),
             "why": tr("a wiper or a ransomware empties a valuable folder file after file; the brake lets it do at most "
-                      "that many per window while you look. If it is a cleanup of yours, raise the budget in "
-                      "kernel.valuable or wait for the window"),
+                      "that many per window while you look. If it is a load of yours, set this tree's budget (it asks "
+                      "for your Arx account):  {cmd}  ; or do it from a session with an Arx account window open "
+                      "(sudo arx protect unlock), which is not braked",
+                      cmd=tree_budget_command(tree, suggested_budget(reached, e.get("budget")))),
             "target": {"uid": e.get("uid"), "tree": tree, "snapshot": e.get("snapshot")},
             "fp_key": f"valuable_brake|{e.get('uid')}|{tree}"}
 
@@ -1563,7 +1673,7 @@ class ValuableBrake:
         try:
             self.vtrees = self._map(16, 4, VT_TREES_MAX, b"arx_vt_trees")
             self.vstate = self._map(4, 8, 4, b"arx_vt_state", b.BPF_MAP_TYPE_ARRAY)
-            self.vcount = self._map(8, 16, 4096, b"arx_vt_count", 9)
+            self.vcount = self._map(8, 32, 4096, b"arx_vt_count", 9)
             self.vbraked = self._map(8, 8, 1024, b"arx_vt_braked", 9)
             self.vcreated = self._map(16, 8, VT_CREATED_MAX, b"arx_vt_created", 9)   # LRU
             self.vwritten = self._map(16, 8, VT_WRITTEN_MAX, b"arx_vt_written", 9)   # LRU
@@ -1575,10 +1685,14 @@ class ValuableBrake:
             self.vanc = self._map(16, 4, VT_ANC_MAX, b"arx_vt_anc")
             self.vstop = self._map(8, 32, VT_STOP_MAX, b"arx_vt_stop", 9)            # LRU
             self.vtbudget = self._map(4, 8, VT_TREES_MAX + 1, b"arx_vt_budget", b.BPF_MAP_TYPE_ARRAY)
+            self.vabudget = self._map(8, 8, VT_ACTORS_MAX, b"arx_vt_abudget")
+            self.vtotal = self._map(4, 32, VT_TREES_MAX + 1, b"arx_vt_total", b.BPF_MAP_TYPE_ARRAY)
+            self.vwinused = self._map(16, 8, 1024, b"arx_vt_winused", 9)               # LRU
             fds = {"vtrees": self.vtrees, "vstate": self.vstate, "vcount": self.vcount, "vbraked": self.vbraked,
                    "vcreated": self.vcreated, "vwritten": self.vwritten, "vdir": self.vdir, "vwin": self.vwin,
                    "vout": self.vout, "vcquota": self.vcquota, "vsb": self.vsb, "vanc": self.vanc, "vstop": self.vstop,
-                   "vtbudget": self.vtbudget, "arxcg": arxcg_fd,
+                   "vtbudget": self.vtbudget, "vabudget": self.vabudget, "vtotal": self.vtotal,
+                   "vwinused": self.vwinused, "arxcg": arxcg_fd,
                    **({"exempt": exempt_fd} if exempt_fd is not None else {})}
             for name, (func, kind, arg) in VALUABLE_HOOKS.items():
                 tid = (off.get("func_ids") or {}).get(func)
@@ -1684,7 +1798,7 @@ class ValuableBrake:
         return fd
 
     def set(self, trees, budget: int, window_s: int, accept: bool = False, mountinfo: str | None = None,
-            budgets: dict | None = None) -> dict:
+            budgets: dict | None = None, actor_budgets: dict | None = None) -> dict:
         """Pone los árboles y el presupuesto. Devuelve {ruta: id}. Un árbol es la carpeta que su ruta daba: si la ruta
         deja de llevar a ella (renombrada, sustituida, un montaje encima), se siguen protegiendo las dos y queda en
         `lost` para el aviso, salvo con `accept` (una ventana de Arx abierta: el administrador la cambió) o si su sistema
@@ -1753,13 +1867,85 @@ class ValuableBrake:
         self.budgets = {t: n for t, n in own.items() if t in {x for x, _i in want.values()}}
         self.trees = {t: i for t, i in want.values()}
         self.budget, self.window_s = int(budget), int(window_s)
+        if getattr(self, "vabudget", None) is not None:   # lo aprendido de cada cuenta en cada árbol
+            ab = {struct.pack("<Q", (int(uid) & 0xFFFFFFFF) << 32 | self.trees[t]): struct.pack("<Q", int(n))
+                  for (t, uid), n in list((actor_budgets or {}).items())[:VT_ACTORS_MAX] if t in self.trees}
+            for k in list(b.map_items(self.vabudget, 8, 8, limit=VT_ACTORS_MAX)):
+                if k not in ab:
+                    b.map_delete(self.vabudget, k)
+            for k, v in ab.items():
+                b.map_update(self.vabudget, k, v)
+            self.actor_budgets = {(t, int(uid)): int(n) for (t, uid), n in (actor_budgets or {}).items()
+                                  if t in self.trees}
         return self.trees
+
+    def windows_done(self, now_ns: int | None = None) -> dict:
+        """Lo que se contó por ventana desde la última llamada, para aprender: {"actor": [(árbol, cuenta, cuenta de la
+        ventana, su inicio)], "total": [(árbol, cuenta de la ventana, su inicio)], "now": {(árbol, cuenta): en la ventana
+        en curso}}. Cada ventana acabada, una vez: la anterior que guardan vcount y vtotal, y la en curso si ya pasó su
+        tiempo sin que nadie la cerrara (el reloj de bpf_ktime_get_ns es el monotónico)."""
+        names = {i: t for t, i in self.trees.items()}
+        seen = self.__dict__.setdefault("win_seen", {})
+        now_ns = time.monotonic_ns() if now_ns is None else int(now_ns)
+        win_ns = int(getattr(self, "window_s", 60) or 60) * 1_000_000_000
+        out: dict = {"actor": [], "total": [], "now": {}}
+
+        def finished(k, start, count, last_start, last_count) -> list:
+            done = seen.setdefault(k, [])
+            got = []
+            for s_, n in ((last_start, last_count), (start, count) if start + win_ns <= now_ns else (0, 0)):
+                if s_ and n and s_ not in done:
+                    done.append(s_)
+                    got.append((n, s_))
+            del done[:-4]
+            return got
+
+        items = b.map_items(self.vcount, 8, 32, limit=4096)
+        for k, v in items.items():
+            key = struct.unpack("<Q", k)[0]
+            tree = names.get(key & 0xFFFFFFFF)
+            if tree is None:
+                continue
+            start, count, last_start, last_count = struct.unpack("<QQQQ", v)
+            out["now"][(tree, key >> 32)] = count if start + win_ns > now_ns else 0
+            for n, s_ in finished(k, start, count, last_start, last_count):
+                out["actor"].append((tree, key >> 32, n, s_))
+        for k in [k for k in seen if len(k) == 8 and k not in items]:
+            seen.pop(k, None)
+        if getattr(self, "vtotal", None) is not None:
+            totals = b.map_items(self.vtotal, 4, 32, limit=VT_TREES_MAX + 1)
+            for i, tree in names.items():
+                k = struct.pack("<I", i)
+                v = totals.get(k)
+                if not v:
+                    continue
+                start, count, last_start, last_count = struct.unpack("<QQQQ", v)
+                out["now"][(tree, None)] = count if start + win_ns > now_ns else 0
+                for n, s_ in finished(k, start, count, last_start, last_count):
+                    out["total"].append((tree, n, s_))
+        return out
+
+    def window_used(self, loginuid: int, ses: int) -> dict:
+        """Lo que tocó en cada árbol la sesión de una ventana que se cierra: {árbol: ficheros}. Se borra al leerlo."""
+        names = {i: t for t, i in self.trees.items()}
+        out: dict = {}
+        if getattr(self, "vwinused", None) is None:
+            return out
+        for k, v in b.map_items(self.vwinused, 16, 8, limit=1024).items():
+            lu, s_, tree, _pad = struct.unpack("<IIII", k)
+            if (lu, s_) != (int(loginuid) & 0xFFFFFFFF, int(ses) & 0xFFFFFFFF):
+                continue
+            n = struct.unpack("<Q", v)[0]
+            out[names.get(tree, "?")] = out.get(names.get(tree, "?"), 0) + n
+            b.map_delete(self.vwinused, k)
+        return out
 
     def attempts(self) -> list[dict]:
         """[{uid, tree, n (negados nuevos), budget, window_s}]"""
         names = {i: t for t, i in self.trees.items()}
         out = []
         items = b.map_items(self.vbraked, 8, 8, limit=1024)
+        counts = None   # lo que llegó a hacer cada cuenta en su ventana (vcount), leído una vez
         for k in [k for k in self.seen if k not in items]:
             self.seen.pop(k, None)
         for k, v in items.items():
@@ -1771,12 +1957,23 @@ class ValuableBrake:
             self.seen[k] = n
             key = struct.unpack("<Q", k)[0]
             tree = names.get(key & 0xFFFFFFFF, "?")
-            out.append({"uid": key >> 32, "tree": tree, "n": new, "budget": self._budget_of(tree),
-                        "window_s": getattr(self, "window_s", None)})
+            if counts is None:
+                try:
+                    counts = b.map_items(self.vcount, 8, 32, limit=4096) if getattr(self, "vcount", None) else {}
+                except OSError:
+                    counts = {}
+            cur = counts.get(k)
+            reached = struct.unpack_from("<QQ", cur)[1] if cur and len(cur) >= 16 else None
+            out.append({"uid": key >> 32, "tree": tree, "n": new,
+                        "budget": self._budget_of(tree, key >> 32), "window_s": getattr(self, "window_s", None),
+                        **({"reached": int(reached)} if reached else {})})
         return out
 
-    def _budget_of(self, tree: str):
-        return (getattr(self, "budgets", None) or {}).get(tree) or getattr(self, "budget", None)
+    def _budget_of(self, tree: str, uid: int | None = None):
+        """El presupuesto de esa cuenta en ese árbol: el propio del árbol, lo aprendido de ella o el general."""
+        own = (getattr(self, "budgets", None) or {}).get(tree)
+        learned = (getattr(self, "actor_budgets", None) or {}).get((tree, int(uid))) if uid is not None else None
+        return learned or own or getattr(self, "budget", None)
 
     def stops(self) -> list[dict]:
         """[{uid, tree, pid, comm, n (veces nuevas), budget, window_s}]: los procesos detenidos por escribir por una

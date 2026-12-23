@@ -9617,10 +9617,64 @@ ES = {
         "un root conseguido antes de que Arx vigilara (un exploit del núcleo, una puerta trasera) lo conserva: desde ahora cuenta como legítimo. Revísalo; si es una herramienta tuya que eleva sin apuntarlo: arx accept",
     "Docker inside a container runs a runc that is not the one its image shipped ({why}): it may not start containers from memory":
         "Docker dentro de un contenedor ejecuta un runc que no es el que trae su imagen ({why}): puede que no arranque contenedores desde memoria",
-    "the kernel braked account {user} in {tree}: more than {budget} files deleted, renamed, truncated or written in {window} s ({n} more refused)":
-        "el núcleo frenó a la cuenta {user} en {tree}: más de {budget} ficheros borrados, renombrados, truncados o escritos en {window} s ({n} más negados)",
-    "a wiper or a ransomware empties a valuable folder file after file; the brake lets it do at most that many per window while you look. If it is a cleanup of yours, raise the budget in kernel.valuable or wait for the window":
-        "un borrador o un ransomware vacía una carpeta valiosa fichero a fichero; el freno le deja como mucho esos por ventana mientras miras. Si es una limpieza tuya, sube el presupuesto en kernel.valuable o espera a que pase la ventana",
+    "the kernel braked account {user} in {tree}: it reached {reached} files deleted, renamed, truncated or written in {window} s and its budget there is {budget} ({n} refused)":
+        "el núcleo frenó a la cuenta {user} en {tree}: llegó a {reached} ficheros borrados, renombrados, truncados o "
+        "escritos en {window} s y su presupuesto ahí es {budget} ({n} negados)",
+    "a wiper or a ransomware empties a valuable folder file after file; the brake lets it do at most that many per window while you look. If it is a load of yours, set this tree's budget (it asks for your Arx account):  {cmd}  ; or do it from a session with an Arx account window open (sudo arx protect unlock), which is not braked":
+        "un borrador o un ransomware vacía una carpeta valiosa fichero a fichero; el freno le deja como mucho esos por "
+        "ventana mientras miras. Si es una carga tuya, fija el presupuesto de este árbol (pide tu cuenta de Arx):  {cmd}"
+        "  ; o hazlo desde una sesión con la ventana de una cuenta de Arx abierta (sudo arx protect unlock), que no se "
+        "frena",
+    "all accounts at once":
+        "todas las cuentas a la vez",
+    "account {user}":
+        "la cuenta {user}",
+    "while {tree} learns its budget, {who} changed {n} files in one window (the ceiling is {ceiling})":
+        "mientras {tree} aprende su presupuesto, {who} cambió {n} ficheros en una ventana (el techo es {ceiling})",
+    "while {tree} learns its budget, {who} changed {n} files in one window, more than {x} times what it did before ({peak})":
+        "mientras {tree} aprende su presupuesto, {who} cambió {n} ficheros en una ventana, más de {x} veces lo que "
+        "hacía antes ({peak})",
+    "it may be an encryptor: Arx does not learn from that window. If it was yours, the brake will stop it at the learned budget; set this tree's budget then with the command its alert gives":
+        "puede ser un cifrador: Arx no aprende de esa ventana. Si fue tuyo, el freno lo parará en lo aprendido; fija "
+        "entonces el presupuesto del árbol con la orden que dé su aviso",
+    "{tree} learned its budget: {n} account(s) between {lo} and {hi} files per window; any other account, {floor}":
+        "{tree} aprendió su presupuesto: {n} cuenta(s) entre {lo} y {hi} ficheros por ventana; cualquier otra, {floor}",
+    "for your records: from now on it does not rise by itself; arx doctor shows it":
+        "para que conste: desde ahora no sube solo; arx doctor lo enseña",
+    "with the window of {person} open, its session changed {n} files of {tree}":
+        "con la ventana de {person} abierta, su sesión cambió {n} ficheros de {tree}",
+    "for your records: an Arx account window lifts the budget for its session":
+        "para que conste: la ventana de una cuenta de Arx levanta el presupuesto para su sesión",
+    "valuable trees' budgets sealed: {n} tree(s)":
+        "presupuestos de los árboles valiosos sellados: {n} árbol(es)",
+    "valuable trees' budgets":
+        "presupuestos de los árboles valiosos",
+    "no valuable trees configured (kernel.valuable)":
+        "sin árboles valiosos configurados (kernel.valuable)",
+    "{tree}: its own budget, {n}":
+        "{tree}: su propio presupuesto, {n}",
+    "{tree}: learning, day {d} of {of} (ceiling {c})":
+        "{tree}: aprendiendo, día {d} de {of} (techo {c})",
+    "{tree}: fixed at up to {n} ({a} account(s); any other, {floor})":
+        "{tree}: fijado en hasta {n} ({a} cuenta(s); cualquier otra, {floor})",
+    "{tree}: starts learning when the service takes it":
+        "{tree}: empieza a aprender cuando lo tome el servicio",
+    "{p} is not a valuable tree (kernel.valuable.trees)":
+        "{p} no es un árbol valioso (kernel.valuable.trees)",
+    "{v} is not a number (or auto)":
+        "{v} no es un número (ni auto)",
+    "{p} already has that budget":
+        "{p} ya tiene ese presupuesto",
+    "budget of the valuable tree {p}: {old} → {new} (by {by})":
+        "presupuesto del árbol valioso {p}: {old} → {new} (por {by})",
+    "learned":
+        "aprendido",
+    "✓ {p}: {v}. The service takes it within a minute":
+        "✓ {p}: {v}. El servicio lo toma en menos de un minuto",
+    "back to the learned budget":
+        "vuelve a lo aprendido",
+    "a valuable tree's own budget, or auto for the learned one":
+        "el presupuesto propio de un árbol valioso, o auto para el aprendido",
     "no snapshots of {tree}: {why}":
         "sin instantáneas de {tree}: {why}",
     "the brake still limits a wiper; to keep the state from before an attack, put this folder on a btrfs subvolume or a ZFS dataset":

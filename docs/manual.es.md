@@ -2571,8 +2571,11 @@ imagen (no está en la capa escribible de su overlay); uno cambiado no se exime 
 
 **Árboles valiosos (opcional).** Para carpetas cuya pérdida dolería (compartidas, volcados de bases de datos,
 documentos), el núcleo puede frenar a quien las vacía: cada cuenta puede borrar, renombrar, truncar o escribir como
-mucho `budget` ficheros cada `window_s` segundos dentro de cada árbol (cada fichero, una vez por ventana, al
-escribirlo); pasado eso recibe EPERM hasta que pase la ventana, y una alerta alta dice quién y dónde. Una carpeta (o un
+mucho su presupuesto de ficheros cada `window_s` segundos dentro de cada árbol (cada fichero, una vez por ventana, al
+escribirlo); pasado eso recibe EPERM hasta que pase la ventana, y una alerta alta dice quién y dónde, hasta dónde llegó y
+la orden exacta para fijar el presupuesto de ese árbol. Una sesión con la ventana de una cuenta de Arx abierta (`sudo arx
+protect unlock`) no se frena: lo que cambia se sigue contando y, al cerrarse la ventana, un aviso bajo dice cuántos
+ficheros tocó en cada árbol. Una carpeta (o un
 enlace duro de un fichero) de dentro de un árbol solo sale de él desde la sesión que abrió una ventana con una cuenta de Arx (`sudo arx protect
 unlock`): cuenta uno y se avisa; si no, el movimiento recibe EPERM y un aviso dice cómo hacerlo. Moverla a otro sitio del
 mismo árbol cuenta uno, y una carpeta creada en los últimos 10 minutos (un archivo desempaquetado, por ejemplo) se mueve
@@ -2592,14 +2595,20 @@ la que llevaba su ruta: si la ruta deja de llevar a ella (renombrada, sustituida
 protegiendo las dos y un aviso medio lo dice; con una ventana abierta, o cuando ese disco ya no está montado, toma solo
 lo que hay en la ruta.
 
-Un servicio que toca muchos ficheros distintos cada minuto pasa de 200: un broker de Kafka (el registro de cada
-partición y sus dos índices), un checkpoint de PostgreSQL (uno por fichero de relación escrito), `rsync --delete`,
-`git gc` o `make clean` sobre cientos de ficheros. Dale a ese árbol su propio presupuesto, el doble de los ficheros que
-toca en una ventana, en vez de dejarlo fuera: `{"path": "/var/lib/kafka", "budget": 5000}` en `trees`. Con `snapshots`, Arx hace una instantánea de solo lectura cada hora y al frenar, si el árbol es
+**El presupuesto aprende.** Un árbol sin `budget` propio pasa sus primeros 7 días de vigilancia (el tiempo que Arx
+está en marcha: un reinicio sigue donde iba, y cambiar la hora no lo acorta ni lo alarga) con un techo de 5000 por
+cuenta, mientras Arx guarda el pico de cada cuenta por ventana. Después, cada cuenta que vio queda en el doble de su
+pico, entre `budget` (el de toda cuenta que no vio) y 5000, y ya no sube solo. Una ventana que se acerca al techo, o que
+se dispara muy por encima de lo que esa cuenta hacía, no se aprende y es un aviso medio: puede ser un cifrador. Un árbol
+que se añade dentro o encima de uno que ya aprendió (o la misma carpeta por otra ruta) parte de lo que aprendió ese. Lo
+aprendido se guarda sellado y en el registro encadenado: un fichero cambiado o borrado no sube un presupuesto ni vuelve
+a empezar el aprendizaje. `arx doctor` dice en qué punto está cada árbol (aprendiendo, día n de 7; fijado). El
+presupuesto propio de un árbol siempre manda: `sudo arx config tree-budget /var/lib/kafka 5000` (o `auto` para volver a
+lo aprendido; subirlo pide tu cuenta de Arx). Con `snapshots`, Arx hace una instantánea de solo lectura cada hora y al frenar, si el árbol es
 un subvolumen de btrfs o un dataset de ZFS (guarda las 24 últimas; ext4 y XFS no tienen, y lo dice una vez).
 
 ```json
-"kernel": {"valuable": {"trees": ["/srv/compartida", "/var/backups", {"path": "/var/lib/postgresql", "budget": 5000}],
+"kernel": {"valuable": {"trees": ["/srv/compartida", "/var/lib/kafka", {"path": "/var/backups", "budget": 800}],
             "budget": 200, "window_s": 60, "snapshots": true}}
 ```
 
@@ -4061,7 +4070,7 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 | `arx triage` | `[--json]` | ¿este servidor ya está comprometido? (sección 5.1.1) |
 | `arx ai` | `status`, `level <sev>=<0-3>…`, `shadow on\|off`, `history [-n N]`, `label <id> tp\|fp\|unsure`, `decisions [--forget F]`, `spend`, `learned [add <fp>] [--forget F]`, `pending [list\|run\|show [<id>]\|undo <id>\|choose <id> <n>]`, `key set\|remove\|test <provider> [--model M] [--stdin] [--no-test]` | el operador IA y lo que decide sobre los pendientes (sección 7.9) |
 | `arx account` | `list`, `init <nombre>`, `invite <nombre> --role admin\|subadmin [--perms …]`, `enroll <nombre>`, `remove <nombre>`, `perms <nombre> <permisos>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <nombre>`, `reopen <nombre> [canal]`, `key [list\|add\|remove]`, `channel telegram\|console [<nombre>]` | las cuentas de Arx: superadmin, admins y subadmins (sección 7.12) |
-| `arx config` | `show [--all]`, `keys`, `get <clave>`, `set <clave> <valor>`, `unset <clave>`, `--json` | toda la configuración por consola (sección 7.11) |
+| `arx config` | `show [--all]`, `keys`, `get <clave>`, `set <clave> <valor>`, `unset <clave>`, `tree-budget <árbol> <n\|auto>`, `--json` | toda la configuración por consola (sección 7.11) |
 | `arx remote` | `status`, `init`, `add <nombre> --key\|--key-file … [--trusted] [--breakglass]`, `remove <id>`, `enable <id>`, `cancel <id>`, `queue`, `log`, `off` | administrar Arx desde otra terminal por SSH (sección 11.19) |
 | `arx verify-disk` | `[<disco>] [--manifest F] [--make-manifest F] [--json]` | el disco comprobado desde fuera del servidor (sección 11.18) |
 | `arx canaries` | `plant [--in <dir>]…`, `list`, `check`, `echo`, `rotate [--new-key]`, `trust <AS\|CIDR>`, `known-reader <path>`, `baits [place\|remove]` | señuelos (con eco externo); cebos contra ransomware |

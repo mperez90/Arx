@@ -36,9 +36,12 @@ OFF = {"d_inode": 48, "d_parent": 24, "i_ino": 64, "i_sb": 40, "s_dev": 16, "i_s
        "f_flags": 48, "bf_user_path": 72, "backing_file_tid": 4040, "kf_rdonly_cast": 5050,
        "path_mnt": 0, "vfs_sb": 8, "d_sb": 56}
 FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11,
-       "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17, "vtbudget": 18}
-KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 16, 12: 8, 13: 24, 14: 8, 15: 4, 16: 16, 17: 8, 18: 4}
-VALUE = {3: 4, 4: 8, 5: 16, 6: 8, 7: 8, 9: 8, 10: 8, 11: 16, 12: 8, 13: 8, 14: 16, 15: 4, 16: 4, 17: 32, 18: 8}
+       "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17, "vtbudget": 18,
+       "vabudget": 19, "vtotal": 20, "vwinused": 21}
+KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 16, 12: 8, 13: 24, 14: 8, 15: 4, 16: 16, 17: 8, 18: 4, 19: 8,
+       20: 4, 21: 16}
+VALUE = {3: 4, 4: 8, 5: 32, 6: 8, 7: 8, 9: 8, 10: 8, 11: 16, 12: 8, 13: 8, 14: 16, 15: 4, 16: 4, 17: 32, 18: 8, 19: 8,
+         20: 32, 21: 8}
 TASK, LOGINUID, SES = 0x50000, 1000, 4242
 S_IFREG, S_IFDIR, S_IFLNK, S_IFBLK = 0o100000, 0o040000, 0o120000, 0o060000
 M64 = (1 << 64) - 1
@@ -59,6 +62,8 @@ class VM:
         self.tgid, self.comm, self.signals = 4321, b"kworker-ish", []
         for i in range(4):                                   # vstate es un array: sus 4 entradas existen
             self.maps[4][struct.pack("<I", i)] = self.alloc(8)
+        for i in range(kshield.VT_TREES_MAX + 1):            # vtotal, también
+            self.maps[20][struct.pack("<I", i)] = self.alloc(32)
 
     def alloc(self, n):
         a, self.heap = self.heap, self.heap + max(64, n)
@@ -354,7 +359,7 @@ class Fs:
 
     def spent(self):
         v = self.vm.value(5, struct.pack("<Q", (UID << 32) | 1))
-        return 0 if v is None else struct.unpack("<QQ", v)[1]
+        return 0 if v is None else struct.unpack_from("<QQ", v)[1]
 
 
 class WhatCounts(unittest.TestCase):
@@ -1119,25 +1124,30 @@ class TheTreeStays(unittest.TestCase):
         vb = types.SimpleNamespace(lost={"/srv/datos": b"\x01" * 16})
         calls = []
         kc = types.SimpleNamespace(valuable=vb, set_valuable=lambda *a, **k: calls.append(k))
-        k = types.SimpleNamespace(windows=[], lock=threading.Lock(), events=[])
-        orig = config.load_config
+        from arx.modules import vbudget
+        k = types.SimpleNamespace(windows=[], lock=threading.Lock(), events=[], _vlearn=vbudget.Learner())
+        for name in ("_vlearner", "_vlearn_seal", "_event"):
+            setattr(k, name, types.MethodType(getattr(selfprotect.Keeper, name), k))
+        orig = config.load_config, vbudget.save
         config.load_config = lambda: {"kernel": {"valuable": {"trees": ["/srv/datos"]}}}
+        vbudget.save = lambda lr: {"state": {}, "root": "r"}
         try:
             selfprotect.Keeper._valuable_sync(k, kc)
             selfprotect.Keeper._valuable_sync(k, kc)
         finally:
-            config.load_config = orig
-        self.assertEqual([e["action"] for e in k.events], ["valuable_tree_moved"])
-        self.assertEqual(calls[0], {"accept": False, "budgets": {}})
+            config.load_config, vbudget.save = orig
+        self.assertEqual([e["action"] for e in k.events if e["action"] != "valuable_budget_sealed"],
+                         ["valuable_tree_moved"])
+        self.assertEqual(calls[0], {"accept": False, "budgets": {"/srv/datos": vbudget.CEILING}, "actor_budgets": {}})
         import time
         k.windows = [{"account": "ana", "loginuid": 1000, "ses": 1, "since": time.time(), "until": time.time() + 60}]
         config.load_config = lambda: {"kernel": {"valuable": {"trees": ["/srv/datos"]}}}
         try:
             selfprotect.Keeper._valuable_sync(k, kc)
         finally:
-            config.load_config = orig
+            config.load_config = orig[0]
         self.assertEqual(calls[-1]["accept"], True)                 # con una ventana abierta, se toma lo nuevo
-        f = kshield.valuable_tree_moved_finding(k.events[0])
+        f = kshield.valuable_tree_moved_finding(next(e for e in k.events if e["action"] == "valuable_tree_moved"))
         self.assertEqual((f["sev"], f["kind"]), ("med", "valuable_tree_moved"))
         self.assertIn("sudo arx protect unlock", f["why"])
 

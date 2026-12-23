@@ -1,0 +1,324 @@
+"""Arx · vbudget: el presupuesto que aprende cada árbol valioso sin `budget` propio (kernel.valuable).
+
+Un árbol nuevo aprende durante LEARN_S de vigilancia: el tiempo que Arx estuvo mirándolo, por el reloj monotónico (un
+reinicio sigue donde iba; ni un apagado ni cambiar la hora del sistema lo alargan ni lo acortan). Mientras, cada cuenta
+tiene un techo (CEILING). El núcleo cuenta por cuenta y por árbol en cada ventana, y también lo de todas a la vez; aquí
+se leen las ventanas que acaban y se guardan las más altas de cada cuenta.
+
+Al terminar, cada cuenta que se vio queda en 2 × su pico, entre el presupuesto general y CEILING; la que no se vio, el
+general. Después no sube solo: si una carga legítima pasa de lo aprendido, el aviso del freno dice cuánto llegó a hacer y
+la orden para fijar el del árbol.
+
+No se aprende de una ventana (y se avisa, en medio: puede ser un cifrador) que llega a SUSPECT del techo, la de una cuenta
+o la de todas a la vez, ni de una que multiplica por más de JUMP lo que esa cuenta ya hacía.
+
+Un árbol que se añade dentro o encima de uno ya fijado (o el mismo, por otra ruta o con su carpeta sustituida) no vuelve
+a empezar con el techo: aprende con el presupuesto de ese como techo.
+
+El estado va sellado a valuable-budget.json y, cada vez que cambia lo que decide (y como mucho cada SEAL_EVERY_S mientras
+aprende), al registro encadenado (`valuable_budget_sealed`). Al arrancar vale lo más prudente de los dos: un fichero
+cambiado o borrado no sube un presupuesto ni vuelve a empezar el aprendizaje.
+"""
+from __future__ import annotations
+
+import copy
+import hashlib
+import json
+import os
+import time
+
+LEARN_S = 7 * 86400
+CEILING = 5000
+SUSPECT = 0.8
+JUMP = 4
+JUMP_MIN = 25            # lo que una cuenta tiene que haber hecho antes para que un salto se mire
+JUMP_AFTER_S = 86400     # y desde cuándo (el primer día, todo es nuevo)
+TICK_MAX_S = 120.0       # lo que cuenta como vigilado entre dos lecturas, como mucho (un gate parado no aprende)
+SEAL_EVERY_S = 3600.0
+TOPS = 8                 # las ventanas más altas que se guardan de cada cuenta
+ACTORS_MAX = 64          # las cuentas que se recuerdan por árbol (las de más pico)
+STATE = "valuable-budget.json"
+SEAL = "arx-valuable-budget"
+KIND = "valuable_budget_sealed"
+
+
+def _now_boot() -> str:
+    try:
+        with open("/proc/sys/kernel/random/boot_id", encoding="ascii", newline="\n") as f:
+            return f.read().strip()[:36]
+    except OSError:
+        return "?"
+
+
+def _clean(state) -> dict:
+    """Lo que vale de un estado leído (de un fichero o del registro): nada que no sea de la forma esperada."""
+    out: dict = {"v": 1, "trees": {}}
+    trees = (state or {}).get("trees") if isinstance(state, dict) else None
+    for path, t in (trees or {}).items() if isinstance(trees, dict) else ():
+        if not isinstance(path, str) or not path.startswith("/") or not isinstance(t, dict):
+            continue
+        phase = t.get("phase") if t.get("phase") in ("learning", "fixed") else None
+        if phase is None:
+            continue
+        try:
+            st = {"phase": phase, "watched_s": max(0.0, float(t.get("watched_s") or 0)),
+                  "ceiling": max(1, min(CEILING, int(t.get("ceiling") or CEILING))),
+                  "keys": sorted({str(k) for k in (t.get("keys") or []) if isinstance(k, str)})[:8],
+                  "tops": {}, "total": [], "budgets": {}}
+            for uid, tops in (t.get("tops") or {}).items():
+                vals = sorted((_top(x) for x in tops or [] if _top(x)), key=lambda x: -x[0])[:TOPS]
+                if vals:
+                    st["tops"][str(int(uid))] = vals
+            st["total"] = sorted((_top(x) for x in t.get("total") or [] if _top(x)), key=lambda x: -x[0])[:TOPS]
+            for uid, n in (t.get("budgets") or {}).items():
+                st["budgets"][str(int(uid))] = max(1, min(CEILING, int(n)))
+        except (TypeError, ValueError):
+            continue
+        out["trees"][path] = st
+    return out
+
+
+def _top(x):
+    """[cuenta de la ventana, su inicio (ns, monotónico), arranque] o None."""
+    try:
+        n, start, boot = int(x[0]), int(x[1]), str(x[2])[:36]
+    except (TypeError, ValueError, IndexError, KeyError):
+        return None
+    return [n, start, boot] if n >= 0 else None
+
+
+def peak(tops) -> int:
+    return max((t[0] for t in tops or []), default=0)
+
+
+def root(state: dict) -> str:
+    return hashlib.sha256(json.dumps(state, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def merge(a: dict | None, b: dict | None) -> dict:
+    """Lo más prudente de dos estados (el del fichero y el del registro): fijado antes que aprendiendo; aprendiendo, lo más
+    vigilado, el techo más bajo y, de cada cuenta, lo menos aprendido (una cuenta que solo trae uno no cuenta: se le
+    queda el general); fijado, lo más bajo de cada cuenta."""
+    a, b = _clean(a), _clean(b)
+    out = {"v": 1, "trees": {}}
+    for path in sorted(set(a["trees"]) | set(b["trees"])):
+        x, y = a["trees"].get(path), b["trees"].get(path)
+        if x is None or y is None:
+            out["trees"][path] = copy.deepcopy(x or y)
+            continue
+        if x["phase"] != y["phase"]:
+            out["trees"][path] = copy.deepcopy(x if x["phase"] == "fixed" else y)
+            continue
+        m = {"phase": x["phase"], "watched_s": max(x["watched_s"], y["watched_s"]),
+             "ceiling": min(x["ceiling"], y["ceiling"]), "keys": sorted(set(x["keys"]) | set(y["keys"]))[:8],
+             "tops": {}, "total": [], "budgets": {}}
+        for uid in set(x["tops"]) & set(y["tops"]):
+            m["tops"][uid] = copy.deepcopy(min(x["tops"][uid], y["tops"][uid], key=peak))
+        m["total"] = copy.deepcopy(min(x["total"], y["total"], key=peak))
+        for uid in set(x["budgets"]) & set(y["budgets"]):
+            m["budgets"][uid] = min(x["budgets"][uid], y["budgets"][uid])
+        out["trees"][path] = m
+    return out
+
+
+class Learner:
+    """El estado de lo aprendido de cada árbol y lo que se le pasa al freno. Sin E/S: quien lo usa lo guarda y lo sella."""
+
+    def __init__(self, state: dict | None = None, boot: str | None = None):
+        self.state = _clean(state)
+        self.boot = boot or _now_boot()
+        self.flagged_totals: list[tuple[str, int, int]] = []   # (árbol, inicio, ventana ns) de lo de todas a la vez
+        self.dirty = False
+        self.decisive = False   # cambió lo que decide (fijado, un techo, un árbol nuevo): sellar ya
+
+    # ── lo que se pasa al freno ───────────────────────────────────────────────
+    def plan(self, trees, explicit: dict, floor: int, keys: dict | None = None) -> tuple[dict, dict]:
+        """(presupuesto propio de cada árbol para vtbudget, {(árbol, cuenta): presupuesto aprendido} para vabudget). Un
+        árbol con `budget` propio manda ese; aprendiendo, su techo; fijado, lo de cada cuenta (las demás, el general)."""
+        budgets, actors = {}, {}
+        keys = keys or {}
+        for t in trees:
+            if t in explicit:
+                budgets[t] = int(explicit[t])
+                continue
+            st = self.state["trees"].get(t) or self._new(t, keys.get(t) or [], explicit, floor)
+            if keys.get(t):
+                new = sorted(set(st["keys"]) | set(keys[t]))[:8]
+                if new != st["keys"]:
+                    st["keys"], self.dirty = new, True
+            if st["phase"] == "learning":
+                budgets[t] = st["ceiling"]
+            else:
+                for uid, n in st["budgets"].items():
+                    actors[(t, int(uid))] = n
+        return budgets, actors
+
+    def _new(self, path: str, keys, explicit: dict, floor: int) -> dict:
+        """Un árbol que no estaba: aprende con el techo, salvo si es la misma carpeta que uno ya conocido (otra ruta,
+        o su carpeta sustituida: se queda lo de ese) o está dentro o encima de uno fijado o con presupuesto propio (su
+        techo es el de ese)."""
+        same = next((st for p, st in self.state["trees"].items() if set(keys) & set(st["keys"])), None)
+        if same is not None:
+            st = copy.deepcopy(same)
+        else:
+            ceiling = CEILING
+            for p, other in self.state["trees"].items():
+                if _related(p, path):
+                    ceiling = min(ceiling, other["ceiling"] if other["phase"] == "learning"
+                                  else max([floor, *other["budgets"].values()]))
+            for p, n in explicit.items():
+                if _related(p, path):
+                    ceiling = min(ceiling, int(n))
+            st = {"phase": "learning", "watched_s": 0.0, "ceiling": max(1, ceiling), "keys": [], "tops": {},
+                  "total": [], "budgets": {}}
+        st["keys"] = sorted(set(st["keys"]) | set(keys))[:8]
+        self.state["trees"][path] = st
+        self.dirty = self.decisive = True
+        return st
+
+    # ── lo que se aprende ─────────────────────────────────────────────────────
+    def observe(self, done: dict, dt_s: float, trees, explicit: dict, floor: int, window_ns: int) -> list[dict]:
+        """Las ventanas acabadas (KernelCover.valuable_windows_done) y lo vigilado desde la última vez. Devuelve los
+        avisos: una ventana que no se aprende («valuable_learning_peak») y un árbol que termina («valuable_budget_fixed»)."""
+        out: list[dict] = []
+        dt = max(0.0, min(float(dt_s), TICK_MAX_S))
+        learning = {t for t in trees if t not in explicit
+                    and (self.state["trees"].get(t) or {}).get("phase") == "learning"}
+        for t in learning:
+            self.state["trees"][t]["watched_s"] += dt
+            self.dirty = True
+        for t, n, start in done.get("total") or []:
+            st = self.state["trees"].get(t)
+            if t not in learning or st is None:
+                continue
+            if n >= SUSPECT * st["ceiling"]:
+                self.flagged_totals = (self.flagged_totals + [(t, int(start), int(window_ns))])[-32:]
+                for uid in list(st["tops"]):   # lo de cada cuenta en esa ventana tampoco
+                    st["tops"][uid] = [x for x in st["tops"][uid] if not self._overlaps(t, x, window_ns)]
+                out.append({"action": "valuable_learning_peak", "tree": t, "uid": None, "n": int(n),
+                            "ceiling": st["ceiling"], "why": "near"})
+                self.dirty = True
+                continue
+            st["total"] = sorted(st["total"] + [[int(n), int(start), self.boot]], key=lambda x: -x[0])[:TOPS]
+            self.dirty = True
+        for t, uid, n, start in done.get("actor") or []:
+            st = self.state["trees"].get(t)
+            if t not in learning or st is None:
+                continue
+            key = str(int(uid))
+            prev = peak(st["tops"].get(key))
+            top = [int(n), int(start), self.boot]
+            if self._overlaps(t, top, window_ns):
+                continue
+            why = "near" if n >= SUSPECT * st["ceiling"] else \
+                "jump" if st["watched_s"] >= JUMP_AFTER_S and prev >= JUMP_MIN and n > JUMP * prev else None
+            if why:
+                out.append({"action": "valuable_learning_peak", "tree": t, "uid": int(uid), "n": int(n),
+                            "ceiling": st["ceiling"], "why": why, "peak": prev})
+                continue
+            st["tops"][key] = sorted(st["tops"].get(key, []) + [top], key=lambda x: -x[0])[:TOPS]
+            if len(st["tops"]) > ACTORS_MAX:   # las que más hicieron
+                for drop in sorted(st["tops"], key=lambda u: peak(st["tops"][u]))[:len(st["tops"]) - ACTORS_MAX]:
+                    st["tops"].pop(drop, None)
+            self.dirty = True
+        for t in sorted(learning):
+            st = self.state["trees"][t]
+            if st["watched_s"] >= LEARN_S:
+                out.append(self._fix(t, st, floor))
+        return out
+
+    def _overlaps(self, tree: str, top, window_ns: int) -> bool:
+        return any(t == tree and top[2] == self.boot and abs(top[1] - s) < max(w, window_ns)
+                   for t, s, w in self.flagged_totals)
+
+    def _fix(self, tree: str, st: dict, floor: int) -> dict:
+        lo, hi = max(1, int(floor)), max(int(floor), st["ceiling"])
+        st["budgets"] = {uid: max(lo, min(hi, 2 * peak(tops))) for uid, tops in st["tops"].items()}
+        st["phase"] = "fixed"
+        self.dirty = self.decisive = True
+        return {"action": "valuable_budget_fixed", "tree": tree, "budgets": dict(st["budgets"]), "floor": lo,
+                "total": peak(st["total"])}
+
+    # ── lo que se enseña ──────────────────────────────────────────────────────
+    def status(self, trees, explicit: dict, floor: int) -> list[dict]:
+        """Para doctor: [{tree, mode: explicit|learning|fixed|new, day, of, budget, actors}]."""
+        out = []
+        for t in trees:
+            st = self.state["trees"].get(t)
+            if t in explicit:
+                out.append({"tree": t, "mode": "explicit", "budget": int(explicit[t])})
+            elif st is None:
+                out.append({"tree": t, "mode": "new"})
+            elif st["phase"] == "learning":
+                out.append({"tree": t, "mode": "learning", "day": min(7, int(st["watched_s"] // 86400) + 1),
+                            "of": int(LEARN_S // 86400), "ceiling": st["ceiling"]})
+            else:
+                vals = sorted(st["budgets"].values())
+                out.append({"tree": t, "mode": "fixed", "budget": max(vals) if vals else int(floor),
+                            "actors": len(vals), "floor": int(floor)})
+        return out
+
+
+def _related(a: str, b: str) -> bool:
+    a, b = a.rstrip("/") or "/", b.rstrip("/") or "/"
+    return a == b or b.startswith(a + "/") or a.startswith(b + "/") or a == "/" or b == "/"
+
+
+def status_from_disk(cfg: dict | None = None) -> list[dict]:
+    """Lo que dice doctor (otro proceso): el estado del fichero, tal cual, con la configuración."""
+    from arx import config
+    from arx.modules import kshield
+    v = kshield.valuable_settings(cfg if cfg is not None else config.load_config())
+    st = config.read_json(config.state_dir() / STATE, {})
+    body = {k: x for k, x in (st or {}).items() if k != "tpm"} if isinstance(st, dict) else {}
+    return Learner(body).status(v["trees"], v.get("budgets") or {}, v["budget"])
+
+
+def save(learner: Learner) -> dict:
+    """Escribe el estado sellado; devuelve lo que va al registro (el estado y su raíz)."""
+    from arx import config, tpmseal
+    body = copy.deepcopy(learner.state)
+    try:
+        sealed = tpmseal.state_seal(SEAL, body, nv=None)
+    except Exception as _err:  # noqa: BLE001 - sin el sello, el fichero va sin él (el registro sigue mandando)
+        from arx.modules import vitals
+        vitals.swallowed("vbudget.save", _err)
+        sealed = dict(body)
+    config.write_json(config.state_dir() / STATE, sealed)
+    learner.dirty = learner.decisive = False
+    return {"state": body, "root": root(body)}
+
+
+def load(last_logged: dict | None) -> tuple[Learner, str]:
+    """El estado al arrancar: lo más prudente del fichero y del último sellado en el registro. (aprendiz, veredicto del
+    fichero: ok, plain, forged, missing…)."""
+    from arx import config, tpmseal
+    raw = config.read_json(config.state_dir() / STATE, None)
+    verdict, body = ("missing", {}) if not isinstance(raw, dict) or not raw else tpmseal.state_open(SEAL, raw)
+    if verdict in ("forged", "rolled_back", "key_lost"):
+        body = {}
+    logged = (last_logged or {}).get("state") if isinstance(last_logged, dict) else None
+    if isinstance(logged, dict) and (last_logged or {}).get("root") != root(_clean(logged)):
+        logged = None
+    return Learner(merge(body, logged) if logged else body), verdict
+
+
+def last_logged() -> dict | None:
+    """El último `valuable_budget_sealed` del registro encadenado (con su MAC), o None."""
+    try:
+        from arx.modules import logchain, response
+        obj = logchain.last_record(response._incidents_path(), KIND, 64 * 1024 * 1024)
+    except Exception as _err:  # noqa: BLE001 - sin registro legible, solo el fichero
+        from arx.modules import vitals
+        vitals.swallowed("vbudget.last_logged", _err)
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def monotonic() -> float:
+    return time.monotonic()
+
+
+def path_of_state():
+    from arx import config
+    return os.fspath(config.state_dir() / STATE)

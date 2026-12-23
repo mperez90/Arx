@@ -2539,9 +2539,11 @@ to classify. Docker inside a container: its own runc is exempt by its inode only
 in the writable layer of its overlay); a changed one is not exempt and `arx status` says so.
 
 **Valuable trees (optional).** For folders whose loss would hurt (shares, databases' dumps, documents), the kernel can
-brake whoever empties them: each account may delete, rename, truncate or write at most `budget` files per
+brake whoever empties them: each account may delete, rename, truncate or write at most its budget of files per
 `window_s` seconds inside each tree (each file once per window, when it is written); beyond that it gets EPERM until
-the window passes, and a high alert says who and where. A folder (or a hard link of a file) from inside a tree leaves
+the window passes, and a high alert says who and where, how far it got and the exact command to set that tree's
+budget. A session with an Arx account window open (`sudo arx protect unlock`) is not braked: what it changes is still
+counted, and when the window closes a low alert says how many files it touched in each tree. A folder (or a hard link of a file) from inside a tree leaves
 it only from the session
 that opened a window with an Arx account (`sudo arx protect unlock`): it counts as one and is reported; otherwise the
 move gets EPERM and an alert says how to do it. Moving a folder elsewhere inside the same tree counts as one, and a
@@ -2559,15 +2561,21 @@ renamed without a window either. A tree is the folder its path led to: if the pa
 replaced, something mounted on top), Arx keeps protecting both and a medium alert says so; with a window open, or once
 that disk is unmounted, it takes only what is at the path.
 
-A service that touches many different files every minute goes past 200: a Kafka broker (each partition's log and its
-two indexes), a PostgreSQL checkpoint (one per relation file written), `rsync --delete`, `git gc` or `make clean` over
-hundreds of files. Give that tree its own budget, about twice the files it touches in a window, instead of leaving it
-out: `{"path": "/var/lib/kafka", "budget": 5000}` in `trees`. With
+**The budget learns.** A tree without a `budget` of its own spends its first 7 days of watching (the time Arx is
+running; a restart carries on, and changing the clock does not shorten or lengthen it) with a ceiling of 5000 per
+account, while Arx keeps each account's peak per window. Then each account it saw stays at twice its peak, between
+`budget` (the one for every account it did not see) and 5000, and it never rises by itself again. A window that comes
+close to the ceiling, or that jumps far above what that account did before, is not learned from and is a medium alert:
+it may be an encryptor. A tree added inside or above one that already learned (or the same folder by another path)
+starts from what that one learned. What was learned is kept sealed and in the chained log: a changed or deleted file
+does not raise a budget or restart the learning. `arx doctor` says where each tree is (learning, day n of 7; fixed). A
+tree's own budget always rules: `sudo arx config tree-budget /var/lib/kafka 5000` (or `auto` to go back to the
+learned one; raising it asks for your Arx account). With
 `snapshots`, Arx takes a read-only snapshot every hour and when it brakes, if the tree is a btrfs subvolume or a ZFS
 dataset (it keeps its last 24; ext4 and XFS have none, and it says so once).
 
 ```json
-"kernel": {"valuable": {"trees": ["/srv/share", "/var/backups", {"path": "/var/lib/postgresql", "budget": 5000}],
+"kernel": {"valuable": {"trees": ["/srv/share", "/var/lib/kafka", {"path": "/var/backups", "budget": 800}],
             "budget": 200, "window_s": 60, "snapshots": true}}
 ```
 
@@ -3997,7 +4005,7 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx triage` | `[--json]` | is this server already compromised? (section 5.1.1) |
 | `arx ai` | `status`, `level <sev>=<0-3>…`, `shadow on\|off`, `history [-n N]`, `label <id> tp\|fp\|unsure`, `decisions [--forget F]`, `spend`, `learned [add <fp>] [--forget F]`, `pending [list\|run\|show [<id>]\|undo <id>\|choose <id> <n>]`, `key set\|remove\|test <provider> [--model M] [--stdin] [--no-test]` | the AI operator and what it decides about pending items (section 7.9) |
 | `arx account` | `list`, `init <name>`, `invite <name> --role admin\|subadmin [--perms …]`, `enroll <name>`, `remove <name>`, `perms <name> <perms>`, `passwd`, `transfer <admin>`, `accept`, `claim`, `veto`, `recover <name>`, `reopen <name> [channel]`, `key [list\|add\|remove]`, `channel telegram\|console [<name>]` | the Arx accounts: superadmin, admins and subadmins (section 7.12) |
-| `arx config` | `show [--all]`, `keys`, `get <key>`, `set <key> <value>`, `unset <key>`, `--json` | every setting from the console (section 7.11) |
+| `arx config` | `show [--all]`, `keys`, `get <key>`, `set <key> <value>`, `unset <key>`, `tree-budget <tree> <n\|auto>`, `--json` | every setting from the console (section 7.11) |
 | `arx remote` | `status`, `init`, `add <name> --key\|--key-file … [--trusted] [--breakglass]`, `remove <id>`, `enable <id>`, `cancel <id>`, `queue`, `log`, `off` | manage Arx from another terminal over SSH (section 11.19) |
 | `arx verify-disk` | `[<device>] [--manifest F] [--make-manifest F] [--json]` | check the disk from outside the server (section 11.18) |
 | `arx canaries` | `plant [--in <dir>]…`, `list`, `check`, `echo`, `rotate [--new-key]`, `trust <AS\|CIDR>`, `known-reader <path>`, `baits [place\|remove]` | decoys (with external echo); ransomware baits |
