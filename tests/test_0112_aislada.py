@@ -1,0 +1,50 @@
+"""0.1.2 · la suite se aísla sola: con `python -m unittest` a secas (sin scripts/run_tests.py, sin ARX_STATE_DIR ni
+ARX_CONFIG_DIR) nada va al /var/lib/arx, /etc/arx o ~/.arx de la máquina (tests/__init__.py)."""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import shutil  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import unittest  # noqa: E402
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+ENV_DIRS = ("ARX_STATE_DIR", "ARX_CONFIG_DIR", "ARX_RUN_DIR", "ARX_WITNESS_DIR")
+
+
+class TheSuiteIsolatesItself(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.mkdtemp()
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.home, True)
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def run_bare(self, *args: str, **extra: str) -> subprocess.CompletedProcess:
+        """Python como lo lanza quien no usa run_tests.py: sin los directorios de Arx, con un HOME y un temporal propios."""
+        env = {k: v for k, v in os.environ.items() if k not in ENV_DIRS}
+        env.update(HOME=self.home, TMPDIR=self.tmp, PYTHONDONTWRITEBYTECODE="1", **extra)
+        return subprocess.run([sys.executable, *args], cwd=ROOT, env=env, capture_output=True, text=True, timeout=120)
+
+    def test_a_test_that_writes_state_writes_it_to_a_temporary_of_its_own(self):
+        # test_0117_modguard escribe gate-auth.json en el estado: sin aislarse, en ~/.arx/state (o /var/lib/arx como root)
+        r = self.run_bare("-m", "unittest", "tests/test_0117_modguard.py")
+        self.assertEqual(r.returncode, 0, r.stderr[-2000:])
+        self.assertIn("OK", r.stderr)                                   # testigo: las pruebas corrieron
+        self.assertEqual(os.listdir(self.home), [], "algo fue al HOME de la máquina")
+        self.assertEqual(os.listdir(self.tmp), [], "el temporal de la ejecución no se borró al salir")
+
+    def test_the_package_sets_both_and_only_if_missing(self):
+        code = "import os, tests; print(os.environ['ARX_STATE_DIR']); print(os.environ['ARX_CONFIG_DIR'])"
+        state, conf = self.run_bare("-c", code).stdout.split()
+        for p in (state, conf):
+            self.assertTrue(os.path.realpath(p).startswith(os.path.realpath(self.tmp) + os.sep), p)
+        mine = os.path.join(self.tmp, "mio")
+        got = self.run_bare("-c", code, ARX_STATE_DIR=mine, ARX_CONFIG_DIR=mine).stdout.split()
+        self.assertEqual(got, [mine, mine])
+        self.assertEqual(os.listdir(self.tmp), [])                      # ni un temporal de más cuando ya venían puestos
+
+
+if __name__ == "__main__":
+    unittest.main()
