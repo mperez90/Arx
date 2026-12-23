@@ -7898,6 +7898,9 @@ class Keeper:
             by["via"] = "arx"
         elif (via := up.asking_manager(pid)) is not None:
             by["via"], by["via_pid"] = via
+            st = _stat(via[1]) if isinstance(via[1], int) else None
+            if st:
+                by["via_born"] = st[1]   # B1: la transacción que lo usó, por su gestor (pid y nacimiento)
         reply["counted"] = "via" in by
         if "via" in by:
             p["used_by"] = by
@@ -10239,10 +10242,30 @@ class GateStopPolicy(StopPolicy):
                 time.monotonic() < float(getattr(self.keeper, "package_stop_until", 0.0) or 0.0):
             # el preinst de una actualización (o el prerm de una retirada) de Arx, que el guardián comprobó al irse
             return "package"
+        if self._permitted_transaction():
+            # B1: una bajada (o una retirada) con el permiso de una cuenta para ESA versión, ya usado por el gestor de
+            # paquetes que sigue en marcha: el prerm de la versión instalada para al gate antes que al guardián, porque
+            # el preinst de una versión anterior no sabe parar una unidad que niega la parada a mano
+            return "permit"
         until = getattr(self.keeper, "unlocked_until", 0) or 0
         if float(until) > time.time():
             return "unlocked"
         return None
+
+    def _permitted_transaction(self) -> bool:
+        """¿Hay un permiso de bajada o de retirada vigente, ya usado por un gestor de paquetes (el que preguntó desde su
+        script), y esa misma transacción sigue (su proceso, por pid y nacimiento)? Lo sabe el gate, sin lanzar nada."""
+        now = time.time()
+        for what in ("downgrade", "remove"):
+            p = (getattr(self.keeper, "permits", None) or {}).get(what)
+            if not isinstance(p, dict) or float(p.get("until") or 0) <= now or not p.get("used_at"):
+                continue
+            by = p.get("used_by") if isinstance(p.get("used_by"), dict) else {}
+            vp, born = by.get("via_pid"), by.get("via_born")
+            st = _stat(vp) if isinstance(vp, int) else None
+            if st and born is not None and st[1] == born:
+                return True
+        return False
 
     def leave(self, why: str) -> None:
         with self._leaving:
