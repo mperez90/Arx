@@ -426,26 +426,101 @@ def _descendants(d: str) -> int | None:
     return None
 
 
+# ── el árbol de cgroups, desde un descriptor de su raíz (0.1.2 · cgvista, rev-lanzamiento2 M1) ───────────────────
+# Lo que el gate protege en el núcleo (los directorios de las unidades de Arx y sus ficheros de control), las horas del
+# ancla del lanzamiento y quién hay en cada cgroup se leen desde la raíz de cgroup2 abierta una vez (arx.cgroupfs.Root:
+# cgroup2 de verdad, y la raíz, no la de un espacio de nombres), con openat2 sin cruzar montajes. Un árbol que no es el
+# de /sys/fs/cgroup (las pruebas) se abre donde está.
+_cgroot: dict = {"root": None, "why": None}
+
+
+def _cg_root():
+    """La raíz de verdad (cgroup2): CGROUP_ROOT o, en un árbol híbrido, su unified/. None si no hay (y por qué, en
+    _cgroot["why"])."""
+    from arx import cgroupfs
+    r = _cgroot["root"]
+    if r is not None and r.fd >= 0:
+        return r
+    why = None
+    for path in (CGROUP_ROOT, os.path.join(CGROUP_ROOT, "unified")):
+        try:
+            r = cgroupfs.Root(path)
+        except OSError as e:
+            why = why or f"{path}: {e}"
+            continue
+        _cgroot.update(root=r, why=None)
+        return r
+    _cgroot.update(root=None, why=why)
+    return None
+
+
+@contextlib.contextmanager
+def _cg_view(root: str):
+    """(raíz, ruta relativa de `root` en ella, ¿es la de verdad?). Para /sys/fs/cgroup, la raíz abierta una vez; para un
+    árbol de prueba, uno abierto en el directorio más alto que sigue siendo del árbol (tiene cgroup.controllers)."""
+    from arx import cgroupfs
+    ab = os.path.abspath(root)
+    if ab == CGROUP_ROOT or ab.startswith(CGROUP_ROOT + "/"):
+        r = _cg_root()
+        if r is None:
+            yield None, None, True
+            return
+        yield r, os.path.relpath(ab, CGROUP_ROOT).replace("unified/", "", 1) if ab != CGROUP_ROOT else "", True
+        return
+    top = ab
+    while os.path.exists(os.path.join(os.path.dirname(top), "cgroup.controllers")) and os.path.dirname(top) != top:
+        top = os.path.dirname(top)
+    try:
+        r = cgroupfs.Root(top, magic=None)
+    except OSError:
+        yield None, None, False
+        return
+    try:
+        yield r, os.path.relpath(ab, top) if ab != top else "", False
+    finally:
+        r.close()
+
+
+def _rel(*parts: str) -> str:
+    return "/".join(p.strip("/") for p in parts if p and p.strip("/") not in ("", "."))
+
+
+def _cg_descendants(r, rel: str) -> int | None:
+    """Como _descendants, desde la raíz."""
+    try:
+        for line in textlines(r.read(_rel(rel, "cgroup.stat")).decode("ascii", "replace")):
+            if line.startswith("nr_descendants "):
+                return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+def _cg_pids(r, rel: str, name: str) -> list[int] | None:
+    try:
+        return [int(x) for x in r.read(_rel(rel, name)).split() if x.isdigit()]
+    except OSError:
+        return None
+
+
 def _cgroup_members(unit: str, root: str = CGROUP) -> list[int]:
     """Los procesos del cgroup de la unidad y de sus cgroups de dentro. rc12: el gate lo pide cada 2 s y os.walk listaba
     los ~35 ficheros de control de cada cgroup (0,7-0,9 ms); cgroup.stat dice si hay cgroups dentro, y casi nunca los
-    hay. Estar aquí NO es ser Arx (revisión S2): ver `_procs_of`."""
+    hay. Estar aquí NO es ser Arx (revisión S2): ver `_procs_of`. cgvista: desde la raíz, sin cruzar montajes."""
     out: list[int] = []
-    stack = [os.path.join(root, unit)]
-    while stack:
-        d = stack.pop()
-        try:
-            with open(os.path.join(d, "cgroup.procs"), newline="\n") as f:
-                out += [int(x) for x in f.read().split() if x.isdigit()]
-        except OSError:
-            pass
-        if _descendants(d) == 0:
-            continue
-        try:
-            with os.scandir(d) as it:
-                stack += [e.path for e in it if e.is_dir(follow_symlinks=False)]
-        except OSError:
-            continue
+    with _cg_view(root) as (r, base, _real):
+        if r is None:
+            return out
+        stack = [_rel(base, unit)]
+        while stack:
+            d = stack.pop()
+            out += _cg_pids(r, d, "cgroup.procs") or []
+            if _cg_descendants(r, d) == 0:
+                continue
+            try:
+                stack += [_rel(d, n) for n, isdir in r.listdir(d) if isdir]
+            except OSError:
+                continue
     return out
 
 
@@ -571,7 +646,8 @@ def _identity_units() -> tuple[str, ...]:
 def _gate_props() -> tuple[str, ...]:
     return ("MainPID", "ControlPID", "ActiveState", "Type", "InactiveExitTimestampMonotonic",
             "ActiveEnterTimestampMonotonic", "StateChangeTimestampMonotonic", "DropInPaths", "InvocationID",
-            "NRestarts") + UNIT_EXEC_PROPS
+            "NRestarts", "ExecMainStartTimestampMonotonic") + UNIT_EXEC_PROPS + \
+        tuple(p for p in LAUNCH_PROPS if p not in ("InactiveExitTimestampMonotonic", "ActiveEnterTimestampMonotonic"))
 
 
 def _refresh_units() -> None:
@@ -764,18 +840,123 @@ LAUNCH_SLACK_S = 5.0
 # allá de esta tolerancia, no se lleva la identidad. No es un tick: /proc trunca a ticks y systemd apunta la salida de
 # «inactive» 0,2 ms DESPUÉS de lanzarlo; con un tick, el de verdad caía fuera una de cada ~50 veces (y para siempre, la
 # duda no se va mientras viva). 50 ms: el de verdad solo, si pid 1 tarda más que eso entre lanzarlo y apuntarlo.
+# 0.1.2, lanzamiento: ya no es la regla, solo lo que queda cuando systemd no da horas de antes del fork (ver abajo).
 LAUNCH_TOL_S = 0.05
 
+# ── el ancla de antes del fork (0.1.2, lanzamiento) ──
+# Todas las horas que systemd da de un arranque son de DESPUÉS del fork: ExecMainStart, la salida de «inactive», la
+# entrada en «active». En systemd 252 (Rocky 9, núcleo 5.14) el padre, tras el fork, mete al hijo en el cgroup de la
+# unidad (cg_attach: escribe su pid en cgroup.procs) y solo después apunta ExecMainStart. Esa escritura toma el cerrojo
+# de escritura de cgroup_threadgroup_rwsem (percpu_down_write, que espera un periodo de gracia de RCU): medido con
+# ftrace en pid 1, 51-56 ms; desde /proc, el proceso nacía 52-62 ms antes de ExecMainStart, más que LAUNCH_TOL_S, y el
+# guardián y el gate de verdad salían como «nacidos antes del lanzamiento» (aviso crítico).
+# El ancla es, por eso, una hora de ANTES del fork:
+#   · el suelo: lo último que systemd apuntó antes de este lanzamiento, en su reloj monotónico: la comprobación de
+#     condiciones (ConditionTimestamp, al pedir el arranque), la entrada en «inactive» y la salida de «active» (un
+#     rearranque automático sale de «active» al morir el proceso, también en systemd < 254, donde no pasa por
+#     «inactive»). Solo cuenta lo que no es posterior a este lanzamiento (el techo: la salida de «inactive» o la
+#     entrada en «active», la más tardía; no ExecMainStart, que root mueve con `MAINPID=`): una parada en curso
+#     apunta la salida de «active» con el proceso aún vivo;
+#   · la creación del cgroup de la unidad, si es de este lanzamiento: systemd lo crea antes del fork y kernfs da su hora
+#     en ns (la más temprana de las tres del directorio: la de acceso no la mueve un fichero de control nuevo, y la de
+#     cambio solo avanza). Esa hora es de CLOCK_REALTIME: se pasa al reloj de systemd con el desfase REALTIME −
+#     MONOTONIC que el propio systemd midió en el suelo y en el techo, el mayor de los dos (un salto del reloj durante
+#     el lanzamiento solo puede adelantarla, nunca retrasarla). Solo vale dentro de [suelo, techo]: un cgroup que
+#     sobrevive a un rearranque (systemd < 254 no lo borra en un rearranque automático; tampoco uno con procesos que no
+#     salieron) queda por debajo del suelo, y una hora movida con touch o un cgroup creado de nuevo, fuera. Y el LSM
+#     del gate niega a quien no es Arx cambiar esas horas (inode_setattr: bpflsm.setattr_program).
+# Nacer antes del ancla es nacer antes de que existiera este lanzamiento: «de antes». Sin suelo (systemd no lo dice),
+# la regla de antes (LAUNCH_TOL_S antes de la salida de «inactive»).
+# rev-lanzamiento (L1): sin la comprobación de condiciones, el suelo de último recurso puede ser la muerte del proceso
+# anterior, RestartSec antes del fork. El ancla nunca queda más de LAUNCH_MAX_S antes de la primera hora de systemd de
+# justo después del fork de este lanzamiento: la salida de «inactive», si no es anterior al suelo; y con Type=simple sin
+# ExecStartPost, la entrada en «active» (llega al lanzarlo). No la de un Type=notify: «active» es READY, segundos después.
+# rev-lanzamiento2: solo si el suelo NO es la comprobación de condiciones (L1-b: esa ya está a milisegundos del fork, y
+# con pid 1 parado más de LAUNCH_MAX_S el tope dejaría al de verdad «de antes»); y si no hay ninguna de esas horas (un
+# Type=notify rearrancado por systemd < 254), ExecMainStart (L1-c): se apunta al lanzarlo, y solo la mueve un MAINPID=
+# del propio proceso principal (NotifyAccess=main). Como suelo de último recurso, nunca como techo (r8).
+LAUNCH_FLOOR = ("ConditionTimestamp", "InactiveEnterTimestamp", "ActiveExitTimestamp")
+LAUNCH_CEIL = ("InactiveExitTimestamp", "ActiveEnterTimestamp")
+LAUNCH_PROPS = tuple(f"{k}{m}" for k in LAUNCH_FLOOR + LAUNCH_CEIL for m in ("", "Monotonic"))
+LAUNCH_MAX_S = 1.0             # lo más que va el fork por delante de esa hora (medido: 0,2-101 ms)
 
-def _born_early(pid: int, times: tuple) -> bool:
-    """¿Nació, seguro, antes de que systemd lanzara este arranque de la unidad (más de LAUNCH_TOL_S antes)? Sin corregir
-    la suspensión: el comienzo en /proc (CLOCK_BOOTTIME) nunca es anterior al del reloj de systemd, así que lo que ya es
-    anterior sin corregir lo es seguro; una suspensión después del lanzamiento no convierte al de verdad en «de antes»."""
-    began = times[0] if times else None
+
+def _cgroup_born(unit: str) -> float | None:
+    """La hora (CLOCK_REALTIME, s) más temprana del directorio del cgroup de la unidad, o None. cgvista: desde la raíz
+    de cgroup2 (la de /sys/fs/cgroup, o la de unified/ en un árbol híbrido: la misma que recorre _arx_cgfiles, así que
+    su directorio está en `files` y su hora la guarda el núcleo); la jerarquía v1 de systemd, no (N2-a)."""
+    with _cg_view(CGROUP) as (r, base, _real):
+        if r is None:
+            return None
+        try:
+            st = r.stat(_rel(base, unit))
+        except OSError:
+            return None
+    return min(st.st_atime_ns, st.st_mtime_ns, st.st_ctime_ns) / 1e9
+
+
+def _launch_anchor(unit: str) -> float | None:
+    """La hora de antes del fork de este lanzamiento de la unidad, en segundos del reloj monotónico (ver arriba); None
+    si systemd no da con qué."""
+    sh = _systemd_show(unit, LAUNCH_PROPS + ("Type", "ExecStartPost", "ExecMainStartTimestampMonotonic"))
+
+    def stamp(key):
+        try:
+            mono = int(sh.get(key + "Monotonic") or 0)
+        except ValueError:
+            return None
+        if mono <= 0:
+            return None
+        try:
+            real = int(sh.get(key) or 0)
+        except ValueError:
+            real = 0                               # `systemctl show` la da como fecha: sin desfase
+        return mono / 1e6, ((real - mono) / 1e6 if real > 0 else None)
+    ceils = [c for c in (stamp(k) for k in LAUNCH_CEIL) if c]
+    if not ceils:
+        return None
+    ceil = max(ceils, key=lambda c: c[0])
+    try:
+        main = int(sh.get("ExecMainStartTimestampMonotonic") or 0) / 1e6
+    except ValueError:
+        main = 0.0
+    # L1-c: un Type=notify rearrancado por systemd < 254 tiene las dos horas del techo del lanzamiento anterior (la
+    # muerte, su salida de «active», queda después): para elegir el suelo cuenta también ExecMainStart (solo eso: el
+    # techo de la hora del cgroup sigue sin ella, r8)
+    floors = [(f, k) for f, k in ((stamp(k), k) for k in LAUNCH_FLOOR) if f and f[0] <= max(ceil[0], main)]
+    if not floors:
+        return None
+    floor, floor_key = max(floors, key=lambda fk: fk[0][0])
+    anchor = floor[0]
+    born = _cgroup_born(unit)
+    if born is not None and floor[1] is not None and ceil[1] is not None:
+        at = born - max(floor[1], ceil[1])         # con el desfase mayor: la conversión nunca la retrasa
+        if floor[0] <= at <= ceil[0]:
+            anchor = at
+    after = [s[0] for s in (stamp("InactiveExitTimestamp"),) if s and s[0] >= floor[0]]
+    if str(sh.get("Type") or "") == "simple" and not str(sh.get("ExecStartPost") or "").strip():
+        after += [s[0] for s in (stamp("ActiveEnterTimestamp"),) if s and s[0] >= floor[0]]
+    if not after and main > 0:
+        after = [main]                         # la de un lanzamiento anterior queda bajo el suelo: max() la ignora
+    if after and floor_key != "ConditionTimestamp":
+        anchor = max(anchor, min(after) - LAUNCH_MAX_S)
+    return anchor
+
+
+def _born_early(pid: int, times: tuple, anchor: float | None = None) -> bool:
+    """¿Nació, seguro, antes de que systemd empezara este lanzamiento de la unidad? Contra el ancla de antes del fork
+    (`_launch_anchor`); sin ella, más de LAUNCH_TOL_S antes de la salida de «inactive». Sin corregir la suspensión: el
+    comienzo en /proc (CLOCK_BOOTTIME) nunca es anterior al del reloj de systemd, así que lo que ya es anterior sin
+    corregir lo es seguro; una suspensión después del lanzamiento no convierte al de verdad en «de antes»."""
     st = _stat(pid)
-    if began is None or not st:
+    if not st:
         return False
     tick = 1.0 / _clk_tck()
+    if anchor is not None:
+        return (st[1] + 1) * tick < anchor
+    began = times[0] if times else None
+    if began is None:
+        return False
     return (st[1] + 1) * tick < began - LAUNCH_TOL_S
 
 
@@ -860,7 +1041,7 @@ def _main_pid(unit: str, now: float | None = None) -> int | None:
         return None
     times = _unit_times(unit)
     cands = _candidates(unit, times)
-    early = len(cands) == 1 and _born_early(cands[0], times)
+    early = len(cands) == 1 and _born_early(cands[0], times, _launch_anchor(unit))
     if len(cands) == 1 and not early:
         pid = cands[0]
         _ambiguous.pop(unit, None)
@@ -1097,15 +1278,18 @@ def _cgfiles_key(root: str) -> tuple | None:
     """Qué cgroup es cada unidad (su inodo, que cambia si systemd la recrea); None si alguna tiene cgroups dentro o no
     se sabe: entonces se recorre siempre (uno de dentro recreado tendría ficheros nuevos con la misma cuenta)."""
     key = []
-    for unit, _role in PROTECTED_UNITS:
-        d = os.path.join(root, unit)
-        try:
-            ino = os.stat(d).st_ino
-        except OSError:
-            ino = None
-        if ino is not None and _descendants(d) != 0:
+    with _cg_view(root) as (r, base, _real):
+        if r is None:
             return None
-        key.append((unit, ino))
+        for unit, _role in PROTECTED_UNITS:
+            d = _rel(base, unit)
+            try:
+                ino = r.stat(d).st_ino
+            except OSError:
+                ino = None
+            if ino is not None and _cg_descendants(r, d) != 0:
+                return None
+            key.append((unit, ino))
     return tuple(key)
 
 
@@ -1129,27 +1313,46 @@ def arx_cgfiles(root: str = CGROUP, now: float | None = None, writer_mode: str |
     return value
 
 
+_cgfiles_view: dict = {"units": (), "verified": False, "real": False, "why": None}
+
+
 def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
+    """cgvista: desde la raíz del árbol, sin cruzar montajes; lo que se vio queda en _cgfiles_view (qué directorios de
+    unidad, y si la vista se pudo comprobar con openat2) para que el gate no quite nada con una vista cambiada."""
     from arx.modules import bpflsm
     out: dict[int, int] = {}
-    for unit, role in PROTECTED_UNITS:
-        for dirpath, _dirs, files in os.walk(os.path.join(root, unit)):
-            try:   # L3-6: el directorio (crear dentro un subcgroup lo niega el núcleo, mkdir_program)
-                out[os.stat(dirpath).st_ino] = role
+    seen: list[str] = []
+    with _cg_view(root) as (r, base, real):
+        if r is None:
+            _cgfiles_view.update(units=(), verified=False, real=real, why=_cgroot.get("why") or "no cgroup2 root")
+            return out
+        for unit, role in PROTECTED_UNITS:
+            for dirpath, files in r.walk(_rel(base, unit)):
+                try:   # L3-6: el directorio (crear dentro un subcgroup lo niega el núcleo, mkdir_program)
+                    out[r.stat(dirpath).st_ino] = role
+                except OSError:
+                    continue
+                if dirpath == _rel(base, unit):
+                    seen.append(unit)
+                for name in bpflsm.CG_FILES:
+                    if name in files:
+                        try:   # los topes, con el rol que pid 1 puede tocar: systemd los vuelve a aplicar (bpflsm)
+                            out[r.stat(_rel(dirpath, name)).st_ino] = \
+                                bpflsm.ROLE_GATE if name in bpflsm.CG_ATTR_FILES else role
+                        except OSError:
+                            continue
+        for name in ("cgroup.kill", "cgroup.freeze"):
+            try:
+                out.setdefault(r.stat(_rel(base, name)).st_ino, bpflsm.ROLE_GUARD)
             except OSError:
-                pass
-            for name in bpflsm.CG_FILES:
-                if name in files:
-                    try:   # los topes, con el rol que pid 1 puede tocar: systemd los vuelve a aplicar (bpflsm)
-                        out[os.stat(os.path.join(dirpath, name)).st_ino] = \
-                            bpflsm.ROLE_GATE if name in bpflsm.CG_ATTR_FILES else role
-                    except OSError:
-                        continue
-    for name in ("cgroup.kill", "cgroup.freeze"):
-        try:
-            out.setdefault(os.stat(os.path.join(root, name)).st_ino, bpflsm.ROLE_GUARD)
-        except OSError:
-            continue
+                continue
+        _cgfiles_view.update(units=tuple(seen), verified=r.checkable(), real=real, why=None)
+        _cg_caps_above(r, base, out, writer_mode)
+    return out
+
+
+def _cg_caps_above(r, base: str, out: dict, writer_mode: str | None) -> None:
+    from arx.modules import bpflsm
     # revisión R6c: los topes de system.slice (y de los cgroups de encima, mientras sean del sistema de ficheros de
     # cgroups) también limitan al guardián: con el rol que pid 1 puede tocar, como los suyos (systemd los vuelve a
     # aplicar); nadie más
@@ -1157,18 +1360,79 @@ def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
     # kubelet escribe es legítimo y estable, y el núcleo se lo negaría (vitals.slice_writer; se avisa sin reponer y lo
     # dice arx doctor). memory.high y memory.swap.max, siempre
     skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer(mode=writer_mode) else set()
-    d = root.rstrip("/")
-    while d and os.path.exists(os.path.join(d, "cgroup.controllers")):
+    d = base
+    while r.exists(_rel(d, "cgroup.controllers")):
         for name in (n for n in bpflsm.CG_ATTR_FILES if n not in skip):
             try:
-                out.setdefault(os.stat(os.path.join(d, name)).st_ino, bpflsm.ROLE_GATE)
+                out.setdefault(r.stat(_rel(d, name)).st_ino, bpflsm.ROLE_GATE)
             except OSError:
                 continue
-        up = os.path.dirname(d)
-        if up == d:
+        if not d:
             break
-        d = up
+        d = d.rpartition("/")[0]
+
+
+def cg_mount_points() -> dict[int, int]:
+    """cgvista (M1, pieza 3): lo de más sobre lo que no se monta: la raíz de cgroup2 y system.slice (rol 2: pid 1 pasa;
+    no van en `files`, ver bpflsm.mount_program)."""
+    from arx.modules import bpflsm
+    out: dict[int, int] = {}
+    with _cg_view(CGROUP) as (r, base, _real):
+        if r is None:
+            return out
+        for rel in ("", base):
+            try:
+                out.setdefault(r.stat(rel).st_ino, bpflsm.ROLE_GATE)
+            except OSError:
+                continue
     return out
+
+
+def mount_namespaces(procs: dict[int, int]) -> list[int]:
+    """Los espacios de montajes desde los que se mira: el de pid 1 y los de los procesos principales de Arx (el
+    guardián, el gate, el vigía del DNS: sus unidades lo tienen propio y les llega lo del de pid 1 por propagación)."""
+    from arx.modules import bpflsm
+    out: list[int] = []
+    for pid in [1, *(p for p, role in procs.items() if role in (bpflsm.ROLE_GUARD, bpflsm.ROLE_GATE,
+                                                                 bpflsm.ROLE_WATCH))]:
+        try:
+            ino = os.stat(f"/proc/{int(pid)}/ns/mnt").st_ino
+        except (OSError, ValueError):
+            continue
+        if ino not in out:
+            out.append(ino)
+    return out
+
+
+CGVIEW_TELL_S = 30.0           # una vista incompleta que dura más que esto se dice (un rearranque la deja segundos)
+_UP_STATES = ("active", "reloading", "deactivating")
+
+
+def _cg_expected() -> list[str]:
+    """Las unidades de Arx cuyo cgroup tiene que estar: en marcha según systemd (o arrancando con su proceso principal
+    ya lanzado). Sin respuesta de systemd, todas las que se vieron la última vez."""
+    out = []
+    for unit, _role in PROTECTED_UNITS:
+        sh = _systemd_show(unit, ("ActiveState", "MainPID"))
+        if not sh:
+            if unit in _cgfiles_view.get("units", ()):
+                out.append(unit)
+            continue
+        state = sh.get("ActiveState")
+        if state in _UP_STATES or (state == "activating" and _int(sh.get("MainPID")) > 0):
+            out.append(unit)
+    return out
+
+
+def cgfiles_complete() -> bool:
+    """cgvista (M1): ¿la última vista del árbol es fiable para QUITAR inodos de lo protegido? En el árbol de verdad, solo
+    si se resolvió con openat2 (sin cruzar montajes) y están los directorios de las unidades de Arx en marcha."""
+    v = _cgfiles_view
+    if not v.get("real"):
+        return True
+    if not v.get("verified"):
+        return False
+    return set(_cg_expected()) <= set(v.get("units") or ())
 
 
 def arx_procs(root: str = CGROUP) -> dict[int, int]:
@@ -1228,41 +1492,39 @@ def _task_ids(pid: int) -> set[int]:
 
 def _cgroup_tree(unit: str, root: str = CGROUP) -> dict[str, list[int]]:
     """{directorio: pids} del cgroup de la unidad y de los de dentro: los procesos de cgroup.procs y los de los hilos de
-    cgroup.threads que no son de ninguno de ellos (verificación final N3: en un subgrupo «threaded» van hilos sueltos)."""
+    cgroup.threads que no son de ninguno de ellos (verificación final N3: en un subgrupo «threaded» van hilos sueltos).
+    cgvista: se lee desde la raíz, sin cruzar montajes; las claves siguen siendo rutas (las de verdad)."""
     out: dict[str, list[int]] = {}
-    stack = [os.path.join(root, unit)]
-    while stack:
-        d = stack.pop()
-        try:
-            with open(os.path.join(d, "cgroup.procs"), newline="\n") as f:
-                pids = [int(x) for x in f.read().split() if x.isdigit()]
-        except OSError:
-            pids = []
-        try:
-            with open(os.path.join(d, "cgroup.threads"), newline="\n") as f:
-                tids = [int(x) for x in f.read().split() if x.isdigit()]
-        except OSError:
-            tids = None
-        if tids is None and not pids and not os.path.isdir(d):
-            continue
-        if tids:
-            known = set(pids)
-            for p in pids:
-                known |= _task_ids(p)
-            for t in tids:
-                if t not in known:
-                    g = _tgid(t)
-                    if g is not None and g not in pids:
-                        pids.append(g)
-                        known |= _task_ids(g)
-        out[d] = pids
-        if _descendants(d) == 0:
-            continue
-        try:
-            with os.scandir(d) as it:
-                stack += [e.path for e in it if e.is_dir(follow_symlinks=False)]
-        except OSError:
-            continue
+    with _cg_view(root) as (r, base, _real):
+        if r is None:
+            return out
+        stack = [_rel(base, unit)]
+        while stack:
+            d = stack.pop()
+            pids = _cg_pids(r, d, "cgroup.procs") or []
+            tids = _cg_pids(r, d, "cgroup.threads")
+            if tids is None and not pids:
+                try:
+                    r.listdir(d)
+                except OSError:
+                    continue
+            if tids:
+                known = set(pids)
+                for p in pids:
+                    known |= _task_ids(p)
+                for t in tids:
+                    if t not in known:
+                        g = _tgid(t)
+                        if g is not None and g not in pids:
+                            pids.append(g)
+                            known |= _task_ids(g)
+            out[os.path.join(r.path, d) if d else r.path] = pids
+            if _cg_descendants(r, d) == 0:
+                continue
+            try:
+                stack += [_rel(d, n) for n, isdir in r.listdir(d) if isdir]
+            except OSError:
+                continue
     return out
 
 
@@ -2342,6 +2604,35 @@ class Keeper:
             sec.close()
         self.sec_state = "off"
 
+    def _sync_cgfiles(self, procs: dict[int, int]) -> None:
+        """Lo de los cgroups de Arx en el núcleo (cgvista): con una vista que no se puede comprobar no se quita nada, y
+        se dice si dura; y sobre qué y desde dónde no se monta."""
+        files = arx_cgfiles(CGROUP)
+        keep = not cgfiles_complete()
+        self.sg.protect_files(files, keep=keep)
+        self._cgview_event(keep)
+        if getattr(self.sg, "mounts_guarded", None):
+            self.sg.protect_mounts(cg_mount_points(), mount_namespaces(procs))
+
+    def _cgview_event(self, keep: bool, now: float | None = None) -> None:
+        """cgvista (M1): una vista del árbol de cgroups que no se puede comprobar, o sin el directorio de una unidad de
+        Arx en marcha, más de CGVIEW_TELL_S seguidos: se dice una vez por episodio (lo protegido se conserva)."""
+        now = time.monotonic() if now is None else now
+        st = self.__dict__.setdefault("_cgview", {"since": None, "told": False})
+        if not keep:
+            st.update(since=None, told=False)
+            return
+        if st["since"] is None:
+            st["since"] = now
+        if st["told"] or now - st["since"] < CGVIEW_TELL_S:
+            return
+        st["told"] = True
+        v = _cgfiles_view
+        missing = sorted(set(_cg_expected()) - set(v.get("units") or ()))
+        with self.lock:
+            self.events.append({"at": time.time(), "action": "self_cgroup_view", "missing": missing,
+                                "verified": bool(v.get("verified")), "why": v.get("why")})
+
     def _identity_events(self, procs: dict[int, int]) -> None:
         """Verificación N1 y N2: un MainPID que systemd da y no es Arx, y un proceso de Arx fuera de su cgroup. Se apunta
         una vez por valor; el guardián lo convierte en un aviso crítico."""
@@ -3073,7 +3364,7 @@ class Keeper:
             with section("keeper.procs"):
                 self.sg.protect(procs)
             with section("keeper.cgfiles"):
-                self.sg.protect_files(arx_cgfiles())
+                self._sync_cgfiles(procs)
                 self._sync_arx_files()
                 if getattr(self.sg, "tpm_guarded", False):
                     self._sync_tpm(procs)   # revisión de L3 (R6, T1): el TPM, para Arx y sus usuarios legítimos
@@ -4444,6 +4735,12 @@ class Keeper:
                      # revisión R2 de rendimiento3: quién exime memory.max y pids.max de los slices (kubelet con
                      # cgroupfs), de la configuración buena y lo que ve el gate; el guardián lo toma de aquí
                      "slice_writer": getattr(self, "slice_who", None),
+                     # cgvista: la vista del árbol de cgroups (arx doctor y el lab)
+                     "cgview": {"units": list(_cgfiles_view.get("units") or ()),
+                                "verified": bool(_cgfiles_view.get("verified")),
+                                "why": getattr(_cgroot.get("root"), "why", None) or _cgroot.get("why"),
+                                "keep": (getattr(self, "_cgview", None) or {}).get("since") is not None,
+                                "mounts": list(getattr(self.sg, "mounts_guarded", None) or []) if self.sg else []},
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
@@ -4968,6 +5265,10 @@ class Keeper:
         self._auth_dirty = False
         try:
             from arx import tpmseal
+            # 0.1.2 (lanzamiento): todo bajo el cerrojo del estado, también escribir y apuntar su huella. Antes la
+            # escritura iba fuera: el repaso del gate (watch_auth_file, con el cerrojo) podía leer el fichero ya escrito
+            # por un cliente y aún con la huella de antes, y daba su propia escritura por la de otro (crítico, visto
+            # reiniciando arx-gate en el lab); y dos clientes a la vez podían dejar en el disco la más vieja
             with self.state_lock if hasattr(self, "state_lock") else _nolock():
                 d = {"governs": bool(self.accts.get("accounts")), "dnsearly": bool(getattr(self, "dns_watch", False)),
                      **{k: self.auth.get(k) or {} for k in ("counters", "fails", "sk_counters")},
@@ -4976,17 +5277,18 @@ class Keeper:
                      **({"set": self.auth["set"]} if isinstance(self.auth.get("set"), dict) else {}),
                      **({"tpm_origins": self.auth["tpm_origins"]} if isinstance(self.auth.get("tpm_origins"), dict)
                         else {})}
-            nv = getattr(self, "_auth_nv", None)
-            ending = nv is not None and getattr(self, "_nv_episode", False)
-            d = tpmseal.state_seal(GATE_SEAL, d, nv=nv + 1 if ending else nv)
-            path = config.state_dir() / accounts.GATE_STATE
-            config.write_json(path, d, despite_rest=now)
+                nv = getattr(self, "_auth_nv", None)
+                ending = nv is not None and getattr(self, "_nv_episode", False)
+                d = tpmseal.state_seal(GATE_SEAL, d, nv=nv + 1 if ending else nv)
+                path = config.state_dir() / accounts.GATE_STATE
+                config.write_json(path, d, despite_rest=now)
+                self._auth_sig = hashlib.sha256(path.read_bytes()).hexdigest()
+                if ending:
+                    # tmpleak5: el episodio acaba con otra época: una copia de una marca suya ya no vale después
+                    self._auth_nv, self._nv_episode = nv + 1, False
             if ending:
-                # tmpleak5: el episodio acaba con otra época: una copia de una marca suya ya no vale después
-                self._auth_nv, self._nv_episode = nv + 1, False
                 tpmseal.state_commit(d)
             self._auth_saved()
-            self._auth_sig = hashlib.sha256(path.read_bytes()).hexdigest()
             return True
         except (OSError, TypeError, ValueError) as e:
             self._auth_dirty = self._auth_dirty or config.disk_resting()
@@ -7799,11 +8101,13 @@ def findings(events: list[dict]) -> list[dict]:
                 else tr("read the key that unlocks what Arx seals in the TPM") if e.get("sig") == 251 \
                 else tr("remove or unmount what keeps those secrets guarded in the kernel") if e.get("sig") == 250 \
                 else tr("write into the kernel maps that guard those secrets") if e.get("sig") == 249 \
+                else tr("mount something over Arx's cgroup tree") if e.get("sig") == 248 \
                 else tr("send signal {s} to Arx", s=e.get("sig"))
             why = tr("only Arx's gate reads the secrets of the accounts' codes") if e.get("sig") == 253 else \
                 tr("only Arx's gate and guardian touch what guards those secrets") if e.get("sig") in (249, 250) \
                 else tr("only Arx and the known TPM users of this server use it") if e.get("sig") in (251, 252) \
-                else tr("nobody legitimate kills or traces the guard without the word")
+                else tr("Arx reads its cgroup tree from its root; nothing legitimate is mounted over it") \
+                if e.get("sig") == 248 else tr("nobody legitimate kills or traces the guard without the word")
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} "
                                      "({n} time(s))", comm=e.get("comm") or "?", pid=e.get("sender"),
@@ -7971,6 +8275,15 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("only Arx tells systemd its main process. Find and stop that process"),
                         "target": {"pid": e.get("pid")},
                         "fp_key": f"self_tamper|forged|{e.get('unit')}|{e.get('pid')}"})
+        elif a == "self_cgroup_view":   # cgvista (M1)
+            what = ", ".join(e.get("missing") or []) or (tr("the view cannot be checked without crossing mounts")
+                                                         if not e.get("verified") else "—")
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("what Arx's gate sees under /sys/fs/cgroup is not the cgroup tree it opened "
+                                     "({what}): it keeps protecting what it protected before", what=what),
+                        "why": tr("something mounted over the cgroup tree, or the directory of a running Arx unit "
+                                  "is not there. Look at:  findmnt -R /sys/fs/cgroup"),
+                        "fp_key": f"self_tamper|cgview|{what}"})
         elif a == "self_identity_ambiguous" and e.get("early"):   # verificación de 0c8abc4, punto 4
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the only process that passes for the main process of {unit} ({what}) was born "

@@ -279,7 +279,8 @@ def sync(check_only: bool = False, root: str = ROOT) -> list[str]:
     armored = armored_keyring_text(os.path.join(root, "packaging", "arx-archive-keyring.asc"))
     keys = parse(dearmor(armored))
     changed = []
-    targets = {"packaging/install.sh": lambda t: _min_version(embed(t, armored, keys), root)}
+    targets = {"packaging/install.sh": lambda t: _min_version(embed(t, armored, keys), root),
+               "src/arx/archivekeys.py": lambda t: _archivekeys(t, keys, root)}
     for doc in ("README.md", "docs/manual.md", "docs/manual.es.md"):
         targets[doc] = lambda t, d=doc: _doc(t, keys, d)
     for rel, fn in targets.items():
@@ -295,6 +296,24 @@ def sync(check_only: bool = False, root: str = ROOT) -> list[str]:
                 os.chmod(path + ".tmp", os.stat(path).st_mode & 0o777)
                 os.replace(path + ".tmp", path)
     return changed
+
+
+ARXKEYS_MARK = re.compile(r"(# </?arx-keys>[^\n]*\n(?:#[^\n]*\n)*ARX: dict\[str, str\] = \{\n)(.*?)(\}\n# </arx-keys>)", re.S)
+
+
+def _archivekeys(text: str, keys: list[Key], root: str = ROOT) -> str:
+    """La lista ARX de src/arx/archivekeys.py: las primarias publicadas, sin revocar y sin las de retired-keys.txt
+    (pkgseal las cuenta como oficiales: van dentro del paquete firmado de Arx)."""
+    if not ARXKEYS_MARK.search(text):
+        raise PGPError("src/arx/archivekeys.py has no # <arx-keys> … # </arx-keys> block")
+    retired = set()
+    try:
+        with open(os.path.join(root, "packaging", "retired-keys.txt"), encoding="utf-8") as f:
+            retired = {ln.split("#", 1)[0].strip().upper() for ln in f if ln.split("#", 1)[0].strip()}
+    except OSError:
+        pass
+    body = "".join(f'    "{k.fpr}": "Arx archive key",\n' for k in keys if not k.revoked and k.fpr not in retired)
+    return ARXKEYS_MARK.sub(lambda m: m.group(1) + body + m.group(3), text)
 
 
 def _doc(text: str, keys: list[Key], name: str) -> str:
