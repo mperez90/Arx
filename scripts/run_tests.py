@@ -43,6 +43,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -64,6 +65,59 @@ PRIVATE_TOP_SKIP = {".git", ".github", ".gitignore", "README.md"}
 # nombre (tmpXXXXXXXX) no dice de quién es, y así un resto que solo sale en otra máquina (la CI) se encuentra a la primera.
 _APPEARED: dict[str, str] = {}
 
+# Y quién creó lo último dentro de cada una. Durante qué prueba apareció no basta: un hilo que otra prueba dejó vivo
+# crea en el temporal de la que esté corriendo (o lo vuelve a crear cuando esta ya lo borró), y la que se nombraba no
+# tenía la culpa. Lo apunta un gancho de auditoría: solo os.mkdir y las aperturas que crean, dentro de este temporal.
+_CREATED: dict[str, tuple] = {}   # entrada → (lo creado, hilo, prueba en la que nació el hilo, prueba en curso, pila)
+_CREATED_MAX = 4096               # a partir de aquí se olvidan las de lo que ya no está
+_NOW = {"test": "antes de la primera prueba"}
+_STDLIB = os.path.dirname(os.path.abspath(os.__file__))
+
+
+def _trace(base: str) -> None:
+    """Empieza a apuntar quién crea dentro de `base` (una vez por proceso: un gancho de auditoría no se quita)."""
+    prefixes = tuple({os.path.join(p, "") for p in (os.path.abspath(base), os.path.realpath(base))})
+
+    def hook(event, args):
+        if event == "open":
+            if not (isinstance(args[2], int) and args[2] & os.O_CREAT):
+                return
+        elif event != "os.mkdir":
+            if event in ("_thread.start_new_thread", "_thread.start_joinable_thread"):
+                th = getattr(args[0], "__self__", None)
+                if isinstance(th, threading.Thread):
+                    th._born_in = _NOW["test"]
+            return
+        try:
+            path = os.fsdecode(args[0])
+        except TypeError:
+            return                # un descriptor
+        for p in prefixes:
+            if path.startswith(p):
+                break
+        else:
+            return
+        name, _, inside = path[len(p):].partition(os.sep)
+        frames, f = [], sys._getframe(1)
+        while f is not None and len(frames) < 6:
+            if not f.f_code.co_filename.startswith((_STDLIB, "<")):
+                frames.append((f.f_code.co_filename, f.f_lineno, f.f_code.co_name))
+            f = f.f_back
+        th = threading.current_thread()
+        born = None if th is threading.main_thread() else getattr(th, "_born_in", "?")
+        _CREATED[name] = (inside.rstrip(os.sep), th.name, born, _NOW["test"], frames)
+    sys.addaudithook(hook)
+
+
+def _who_created(name: str) -> str:
+    hit = _CREATED.get(name)
+    if hit is None:
+        return "nada en ella lo creó este proceso (¿un proceso hijo?)" if _CREATED else ""
+    inside, thread, born, test, frames = hit
+    who = f"el hilo {thread} (nacido en: {born})" if born is not None else "el hilo principal"
+    where = " < ".join(f"{os.path.basename(f)}:{n} {fn}" for f, n, fn in frames)
+    return f"lo último creado: {inside or 'ella misma'}, por {who}, en: {test} [{where}]"
+
 
 def _temp_entries(base: str | None = None) -> set:
     try:
@@ -82,6 +136,7 @@ class _EnvResult(unittest.TextTestResult):
         for n in now - getattr(self, "_after", now):
             _APPEARED[n] = f"tras {prev}" if prev else "antes de la primera prueba"
         self._before = now
+        _NOW["test"] = test.id()
         super().startTest(test)
 
     def stopTest(self, test):
@@ -95,13 +150,20 @@ class _EnvResult(unittest.TextTestResult):
         for n in self._after - getattr(self, "_before", self._after):
             _APPEARED[n] = test.id()
         self._prev = test.id()
+        _NOW["test"] = f"tras {self._prev}"
+        if len(_CREATED) > _CREATED_MAX:
+            for n in set(_CREATED) - self._after:
+                _CREATED.pop(n, None)
 
 
 def _say_leftovers(base: str | None = None) -> list[str]:
-    """Lo que queda en el temporal al acabar, cada entrada con la prueba durante la que apareció (lo que tiene dentro
-    lo dice el lanzador de fuera). Devuelve las líneas."""
-    lines = [f"▸ en el temporal queda {n}: apareció durante {_APPEARED.get(n, 'ninguna prueba (al importar o al salir)')}"
-             for n in sorted(_temp_entries(base))]
+    """Lo que queda en el temporal al acabar, cada entrada con la prueba durante la que apareció y quién creó lo último
+    en ella (lo que tiene dentro lo dice el lanzador de fuera). Devuelve las líneas."""
+    lines = []
+    for n in sorted(_temp_entries(base)):
+        who = _who_created(n)
+        lines.append(f"▸ en el temporal queda {n}: apareció durante "
+                     f"{_APPEARED.get(n, 'ninguna prueba (al importar o al salir)')}" + (f"; {who}" if who else ""))
     for line in lines:
         print(line, file=sys.stderr, flush=True)
     return lines
@@ -110,6 +172,7 @@ def _say_leftovers(base: str | None = None) -> list[str]:
 def _inner(argv: list[str]) -> int:
     # lo primero que se registra sale lo último: después de lo que las pruebas borran al salir (sus atexit)
     atexit.register(_say_leftovers)
+    _trace(tempfile.gettempdir())
     start = "tests"
     if argv[:1] == ["--start"]:
         start, argv = argv[1], argv[2:]
@@ -155,6 +218,7 @@ def _inner_public(argv: list[str]) -> int:
     """La suite pública, a la vista como siempre; antes de correr, deja la lista de lo que cargó (argv[0])."""
     ids_out, argv = argv[0], argv[1:]
     atexit.register(_say_leftovers)   # el último en salir (ver _inner)
+    _trace(tempfile.gettempdir())
     patterns, verbose, failfast = _sealed_args(argv)
     tests = _load(os.path.abspath("tests"), patterns)
     with open(ids_out, "w", encoding="utf-8") as f:
@@ -166,6 +230,8 @@ def _inner_public(argv: list[str]) -> int:
 def _inner_private(argv: list[str]) -> int:
     """Lo que la suite entera (el árbol, argv[0]) tiene y la pública (argv[1]) no; el resumen, en argv[2]."""
     start, ids_in, summary, argv = argv[0], argv[1], argv[2], argv[3:]
+    atexit.register(_say_leftovers)   # con nombres de pruebas privadas: esta salida entera va al registro sellado
+    _trace(tempfile.gettempdir())
     patterns, _verbose, failfast = _sealed_args(argv)
     every = _load(start, patterns)
     with open(ids_in, encoding="utf-8") as f:
@@ -240,7 +306,8 @@ def _left(base: str, skip: tuple) -> list[str]:
         path, inside = os.path.join(base, name), []
         for top, dirs, files in os.walk(path):
             dirs.sort()
-            inside += [os.path.relpath(os.path.join(top, n), path) for n in sorted(files) + [d + "/" for d in dirs]]
+            rel = os.path.relpath(top, path)
+            inside += [n if rel == "." else os.path.join(rel, n) for n in sorted(files) + [d + "/" for d in dirs]]
             if len(inside) > 8:
                 break
         out.append(f"{name} ({', '.join(inside[:8])}{', …' if len(inside) > 8 else ''})" if inside else name)
