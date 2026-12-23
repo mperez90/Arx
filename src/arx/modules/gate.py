@@ -134,6 +134,7 @@ APART_EACH = 64                # programas distintos que se apuntan de cada serv
 APART_UNITS = 256              # …y de cuántos servicios
 APART_SHAPE_MAX = 512
 NOTE_BUDGET_S = 0.25           # lo que se espera por saber de quién es un fichero que ya corre; si no contesta, no se aprende
+SETTLE_AGAIN_S = 5.0           # lo que tarda en volver a mirarse lo que se quedó sin saber
 APART_SAID_S = 3600.0          # lo mismo que espera a que lo acepten, otra vez al registro como pronto en esto
 EVENTS_MAX_BYTES = 8 * 1024 * 1024
 ROOT_DIRS = ("/tmp", "/var/tmp")
@@ -427,6 +428,7 @@ class Apart:
         self._each = collections.Counter(u for u, _ in self.habits | self.pending)
         self._said: dict = {}
         self._ask: dict = {}           # lo que falta por saber de quién es (settle): ya tiene su sitio, y no se guarda
+        self._lock = threading.Lock()  # lo apuntado y lo que falta por saber: un hilo apunta y otro pregunta. Dentro, nada que espere
 
     @staticmethod
     def _rows(rows) -> set[tuple[str, str]]:
@@ -454,29 +456,32 @@ class Apart:
     def note(self, path: str, w: dict, ident: tuple | None = None, row: dict | None = None) -> dict | None:
         """Apunta lo que acaba de correr (`ident`: su dispositivo e inodo). Devuelve lo que hay que dejar en el registro, o None
         si ya está dicho o si antes hay que preguntar de quién es: eso lo hace `settle`, sin que ningún exec lo espere."""
-        key = (str(service_of(w)), shape(path))
-        if key in self.habits or key in self._ask:
-            return None
-        if key not in self.pending:
-            unit = key[0]
-            if self._each[unit] >= APART_EACH or len(key[1]) > APART_SHAPE_MAX or \
-                    not self._each[unit] and len(self._each) >= APART_UNITS:
-                return self._once((unit, None), {"action": "pending", "full": True})
-            self._each[unit] += 1
-            self._ask[key] = (path, ident, row or {})
-            return None
-        return self._once(key, {"action": "pending"})
+        key = unit, _ = (str(service_of(w)), shape(path))
+        with self._lock:
+            if key in self.habits or key in self._ask:
+                return None
+            waits = key in self.pending
+            if not waits and self._each[unit] < APART_EACH and len(key[1]) <= APART_SHAPE_MAX and \
+                    (self._each[unit] or len(self._each) < APART_UNITS):
+                self._each[unit] += 1
+                self._ask[key] = (path, ident, row or {})
+                return None
+        return self._once(key, {"action": "pending"}) if waits else self._once((unit, None), {"action": "pending", "full": True})
 
     def asking(self) -> bool:
         return bool(self._ask)
 
     def settle(self) -> dict | None:
         """Lo primero que falta por saber: aprendido o en espera. Devuelve lo que hay que dejar en el registro, o None."""
-        key = next(iter(self._ask))
-        path, ident, row = self._ask[key]
+        with self._lock:
+            key = next(iter(self._ask), None)
+            if key is None:
+                return None
+            path, ident, row = self._ask[key]
         learned = only_root_put(path, ident)
-        (self.habits if learned else self.pending).add(key)
-        del self._ask[key]   # después de estar en su conjunto: `note` no lo pregunta dos veces
+        with self._lock:   # las dos cosas a la vez: `note` no lo pregunta dos veces
+            (self.habits if learned else self.pending).add(key)
+            del self._ask[key]
         news = {"action": "learned"} if learned else self._once(key, {"action": "pending"})
         return {**row, **news} if news else None
 
@@ -495,7 +500,9 @@ class Apart:
         if self.learning():
             return {path for path, _unit in running if unitpath.apart(path)}
         tops = tuple(z.rstrip("/") + "/" for z in kernel_zones)
-        return {unit for unit, sh in self.habits if tops and sh.startswith(tops)}
+        with self._lock:
+            habits = list(self.habits)
+        return {unit for unit, sh in habits if tops and sh.startswith(tops)}
 
     def stamp(self) -> tuple:
         """Cuándo hay algo que guardar: lo apuntado, y cada cuatro horas de la semana, lo que va de ella."""
@@ -503,8 +510,10 @@ class Apart:
 
     def dump(self) -> dict:
         done = self.elapsed()
-        return {"week": obstime.mark(-done), "done": round(done), "habits": [list(h) for h in sorted(self.habits)],
-                "pending": [list(h) for h in sorted(self.pending)]}
+        with self._lock:
+            habits, pending = list(self.habits), list(self.pending)
+        return {"week": obstime.mark(-done), "done": round(done), "habits": [list(h) for h in sorted(habits)],
+                "pending": [list(h) for h in sorted(pending)]}
 
 
 def only_root_put(path: str, ident: tuple | None = None) -> bool:
@@ -1898,9 +1907,13 @@ class Gate:
 
     def _settle_loop(self) -> None:
         while not self.release_begun.is_set():
-            if self.unsettled.wait(5.0):
-                self.unsettled.clear()
-                self.settle()
+            try:
+                if self.unsettled.wait(SETTLE_AGAIN_S) or self.apart.asking():   # o lo que se quedó a medias
+                    self.unsettled.clear()
+                    self.settle()
+            except Exception as err:  # noqa: BLE001 - se cuenta, y lo que falta por saber se vuelve a mirar en un momento
+                vitals.swallowed("gate.Gate._settle_loop", err)
+                self.release_begun.wait(SETTLE_AGAIN_S)
 
     def settle(self) -> None:
         while self.apart.asking():

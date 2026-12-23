@@ -263,6 +263,71 @@ class Learning(Base):
         self.assertTrue(g.written.is_set())
         self.assertEqual((g.apart.habits, g.apart.pending, g.settler is first), ({(WEB, self.TOOL)}, {(WEB, self.DROP)}, True))
 
+    def test_one_thread_notes_while_the_other_asks(self):
+        apart, w = gate.Apart(), {"kind": "service", "cgroup": WEB}
+        lock, touched = apart._lock, []
+
+        class Held(dict):                                                                       # lo toca quien tiene el cerrojo
+            def __iter__(self):
+                touched.append(lock.locked())
+                return super().__iter__()
+
+            def __setitem__(self, *a):
+                touched.append(lock.locked())
+                super().__setitem__(*a)
+
+            def __delitem__(self, *a):
+                touched.append(lock.locked())
+                super().__delitem__(*a)
+        apart._ask = Held()
+        fails, done, n = [], threading.Event(), 4000
+
+        def ask():
+            try:
+                while not done.is_set() or apart.asking():
+                    apart.settle()
+            except Exception as err:  # noqa: BLE001 - lo mira la prueba
+                fails.append(err)
+
+        every = sys.getswitchinterval()
+        self.addCleanup(sys.setswitchinterval, every)
+        sys.setswitchinterval(1e-6)
+        with mock.patch.object(gate, "only_root_put", lambda *a: True), mock.patch.object(gate, "APART_EACH", n):
+            t = threading.Thread(target=ask, daemon=True)
+            t.start()
+            for i in range(n):
+                apart.note(f"/srv/{chr(97 + i // 676 % 26)}{chr(97 + i // 26 % 26)}{chr(97 + i % 26)}/tool", w)
+            done.set()
+            t.join(30)
+        self.assertEqual((fails, t.is_alive(), len(apart.habits), apart._each[WEB]), ([], False, n, n))
+        self.assertTrue(len(touched) >= 3 * n and all(touched))
+        with mock.patch.object(gate, "only_root_put", lambda *a: not lock.locked()), \
+                mock.patch.object(gate, "APART_EACH", n + 1):                                   # se pregunta sin él
+            apart.note("/srv/other/tool", w)
+            self.assertEqual(apart.settle()["action"], "learned")
+        self.assertIsNone(apart.settle())
+
+    def test_the_thread_counts_what_fails_and_goes_on(self):
+        g, real, times = self.gate(), gate.Apart.settle, []
+        del g._settle_soon
+        self.addCleanup(g.release_begun.set)
+
+        def once(apart):
+            times.append(1)
+            if len(times) == 1:
+                raise ValueError("x")
+            return real(apart)
+        before = vitals.silenced_status(50)["total"]
+        with mock.patch.object(gate, "SETTLE_AGAIN_S", 0.05), mock.patch.object(gate.Apart, "settle", once):
+            self.run_from(g, self.TOOL)
+            for _ in range(400):
+                if g.apart.habits:
+                    break
+                time.sleep(0.05)
+        self.assertEqual(g.apart.habits, {(WEB, self.TOOL)})                                    # sin otro exec que lo pida
+        self.assertTrue(g.settler.is_alive())
+        self.assertEqual(vitals.silenced_status(50)["total"], before + 1)
+
     def test_without_room_for_a_thread_it_is_asked_with_the_next(self):
         g = self.gate()
         del g._settle_soon
