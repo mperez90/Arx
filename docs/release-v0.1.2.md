@@ -116,6 +116,10 @@ Most servers upgrade with nothing to do. Read this list first; some steps change
     `sudo arx protect reseal`. Another program that opens the TPM, besides systemd, `crypttab` volumes, tpm2-abrmd and
     the like, is a high alert; `arx doctor` and `sudo arx service install` list them, and
     `sudo arx config set protect.tpm_strict true` makes the kernel deny them.
+16. **Services in a slice of their own** (`Slice=web.slice`), with the gate in prevent mode: they have 7 days in which
+    what they run from a writable place runs. What only root could have put there is learned; the rest is a high finding
+    that waits for you. `sudo arx gate` lists it with the command that keeps each one. If an `arx gate allow --unit`
+    was for a service of an nspawn system, write the path of its cgroup instead of its name (manual, 11.11).
 
 The upgrade itself is the usual one: `sudo apt upgrade` / `sudo dnf upgrade` from the signed repository, or
 `sudo sh install.sh`. It needs no permit.
