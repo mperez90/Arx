@@ -10655,6 +10655,37 @@ ES = {
         "la versión anterior exacta a la que volver, o la instalada para instalarla otra vez",
     "{by} allowed installing Arx {to} again for 15 min":
         "{by} permitió instalar otra vez Arx {to} durante 15 min",
+    "someone replaced it while Arx was not running: whoever writes that file would decide the accounts' codes.":
+        "alguien lo cambió con Arx parado: quien escribe ese fichero decidiría los códigos de las cuentas.",
+    "rewritten by someone else":
+        "reescrito por otro",
+    "an older copy put back":
+        "puesta otra vez una copia de antes",
+    "its TPM key no longer opens it":
+        "su llave del TPM ya no lo abre",
+    "Arx's gate does not take the secrets file of the accounts' codes: its own sealed state does not check out "
+    "({what}), so nothing tells that file is the one it wrote. Until then the accounts' codes do not work":
+        "el gate de Arx no toma el fichero de los secretos de los códigos de las cuentas: su propio estado sellado no "
+        "se comprueba ({what}), así que nada dice que ese fichero sea el que escribió. Hasta entonces los códigos de "
+        "las cuentas no valen",
+    "with its state and that file both put there while Arx was not running, whoever did it would decide the "
+    "accounts' codes. Restarting does not change it.":
+        "con su estado y ese fichero puestos los dos con Arx parado, quien lo hizo decidiría los códigos de las "
+        "cuentas. Reiniciar no lo cambia.",
+    "Way out: each account makes its code again with its 12 recovery words:  sudo arx account recover <name>  (the "
+    "first one gives the gate a new file; the codes of the others are left behind until each does the same). An "
+    "account that does not have its 12 words: once another account is back, the superadmin (or an admin above it) "
+    "removes it and invites it again:  sudo arx account remove <name>  and  sudo arx account invite <name> --role "
+    "admin|subadmin ; a superadmin without them: two admins that are back ask for the role with  sudo arx account "
+    "claim  (72 h, the superadmin can veto it). If no account has its 12 words, there is no way in without an "
+    "authenticator: that is on purpose":
+        "Salida: cada cuenta rehace su código con sus 12 palabras de recuperación:  sudo arx account recover <nombre>  "
+        "(la primera le da al gate un fichero nuevo; los códigos de las demás se quedan atrás hasta que cada una haga "
+        "lo mismo). Una cuenta que no tiene sus 12 palabras: en cuanto otra cuenta ha vuelto, el superadmin (o un "
+        "admin por encima) la quita y la invita otra vez:  sudo arx account remove <nombre>  y  sudo arx account "
+        "invite <nombre> --role admin|subadmin ; un superadmin sin ellas: dos admins que ya volvieron piden el puesto "
+        "con  sudo arx account claim  (72 h, el superadmin puede vetarlo). Si ninguna cuenta tiene sus 12 palabras, no "
+        "hay forma de entrar sin un autenticador: es a propósito",
     "with protect.tpm_strict, these TPM users never open the TPM: their filesystem does not give the inode generation "
     "(ZFS, tmpfs, overlayfs): {paths}":
         "con protect.tpm_strict, estos usuarios del TPM nunca lo abren: su sistema de ficheros no da la generación del "

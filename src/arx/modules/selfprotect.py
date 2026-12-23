@@ -1740,6 +1740,8 @@ class Keeper:
         if held and not self.totp_wait:
             if getattr(self, "_auth_recheck", None) is not None:
                 self._totp_defer(held)      # U1: sin poder comprobar aún el estado, no se toma todavía
+            elif getattr(self, "_state_unverified", False):
+                self._totp_unverified(held)  # U1: con un estado que no se puede creer, no se toma
             else:
                 self._totp_check(held)      # U1: el fichero, contra las huellas del estado sellado
         self.state_lock = threading.RLock()    # el estado del verificador (varios clientes a la vez: revisión O5)
@@ -2408,6 +2410,12 @@ class Keeper:
         self._totp_sig = None
         self.totp_saved = {}
         self.totp_inode = None
+        if getattr(self, "_state_unverified", False):
+            # U1: lo que el gate guarda desde aquí es suyo (su estado, sellado otra vez; el fichero, el que escribe)
+            self._state_unverified = False
+            self.auth["totp_prints"] = []
+            with contextlib.suppress(Exception):
+                self._persist_auth()
         if self.sec is None and self._secrets_expected():
             self._establish_secrets(force=True)
         self._event("self_totp_abandoned", account=by, lost=lost, why=why)
@@ -2436,24 +2444,31 @@ class Keeper:
         self._totp_refuse(set(held))
         return False
 
-    def _totp_refuse(self, names: set | None = None) -> None:
-        """U1: el fichero no se toma: espera («replaced»), crítico, y (rev-gatepin15) lo que se dio con las semillas que
-        tenía tomadas (las de ese fichero o las de antes: un pase de código, la ventana y los permisos de esas cuentas)
-        se retira."""
+    def _totp_refuse(self, names: set | None = None, why: str = "replaced") -> None:
+        """U1: el fichero no se toma: espera, crítico, y (rev-gatepin15) lo que se dio con las semillas que tenía tomadas
+        (las de ese fichero o las de antes: un pase de código, la ventana y los permisos de esas cuentas) se retira.
+        `why`: «replaced» (no casa con las huellas del estado sellado) o «unverified» (ese estado no se puede creer:
+        falsificado, de antes o sin su llave del TPM; no hay con qué compararlo)."""
         from arx import accounts
         self._revoke_with(set(names or ()) | set(getattr(self, "totp_saved", None) or {}))
-        self.totp_wait, self.totp_wait_why = True, "replaced"
+        self.totp_wait, self.totp_wait_why = True, why
         self._totp_sig, self.totp_saved = None, {}
         try:
             self.accts = accounts.snapshot(held={}, prefer_held=True)
         except Exception:  # noqa: BLE001
             self.accts = {"accounts": {}, "secrets": {}, "doc": {}}
-        ev = {"at": time.time(), "action": "self_secrets_replaced", "file": TOTP_FILE}
+        ev = {"at": time.time(), "action": "self_secrets_replaced", "file": TOTP_FILE} if why == "replaced" else \
+            {"at": time.time(), "action": "self_secrets_unverified", "file": TOTP_FILE,
+             "seal": getattr(self, "auth_seal", None)}
         if hasattr(self, "events"):
             with self.lock:
                 self.events.append(ev)
         else:
             self.__dict__.setdefault("_early_events", []).append(ev)
+
+    def _totp_unverified(self, held: dict) -> None:
+        """U1 (decisión de rev-gatepin15): con el estado sellado que no se puede creer, el fichero no se toma."""
+        self._totp_refuse(set(held or ()), why="unverified")
 
     def _revoke_with(self, names: set) -> None:
         """rev-gatepin15: lo que dieron los códigos de esas cuentas mientras sus semillas estaban tomadas: sus pases de
@@ -2494,6 +2509,9 @@ class Keeper:
         if pending is None or self.totp_wait_why != "unchecked":
             return
         self.totp_wait, self.totp_wait_why = False, None
+        if getattr(self, "_state_unverified", False):
+            self._totp_unverified(pending)
+            return
         if not self._totp_check(pending):
             return
         from arx import accounts
@@ -2506,7 +2524,7 @@ class Keeper:
 
     def _load_held(self) -> None:
         """Ya con acceso: lo del fichero, por encima de lo de secrets.json (como al arrancar con `prefer_held`)."""
-        if not self.totp_wait or self.totp_wait_why in ("replaced", "unchecked"):
+        if not self.totp_wait or self.totp_wait_why in ("replaced", "unchecked", "unverified"):
             return
         if getattr(self, "_totp_key", None) is None and getattr(self, "_totp_key_retry", False):
             self._totp_key = totp_data_key(create=False)   # U2: con el conjunto ya, tpm-auth.key se deja leer
@@ -2527,6 +2545,9 @@ class Keeper:
             # rev-gatepin15: con el estado aún sin comprobar (el conjunto acaba de llegar y _recheck_auth no ha leído
             # todavía las huellas), tampoco ahora: se compara con ellas en cuanto se comprueba (_totp_settle)
             self._totp_defer(held)
+            return
+        if held and getattr(self, "_state_unverified", False):
+            self._totp_unverified(held)
             return
         if held and not self._totp_check(held):
             return
@@ -4918,6 +4939,12 @@ class Keeper:
         self._mark_recheck = unsaved.get("state") if verdict == "unavailable" and unsaved and mark is None and \
             (not eps or self._kernel_says(unsaved, eps)) else None
         unverifiable = verdict in ("forged", "rolled_back", "key_lost", "unavailable")
+        # U1 (decisión de rev-gatepin15): con el estado falsificado, de antes sin la marca que lo explica o con la llave
+        # del TPM perdida sin un re-sellado preparado con cuenta, no se puede saber si el fichero de los secretos es el
+        # que escribió el gate: no se toma (_totp_unverified). Una instalación nueva («empty»), la actualización desde
+        # 0.1.1.1 (sin estado del gate) y lo explicado o preparado con cuenta, no
+        self._state_unverified = verdict == "forged" or (verdict == "rolled_back" and not explained) or \
+            (verdict == "key_lost" and not prepared)
         for k in ("counters", "fails", "sk_counters"):
             v = d.get(k)
             if isinstance(v, dict):
@@ -5038,6 +5065,9 @@ class Keeper:
         if verdict not in ("forged", "rolled_back", "key_lost"):
             self._tpm_exes_at = 0.0      # la lista del TPM, con lo del estado ya comprobado, sin esperar a otra vuelta
         mark, self._mark_recheck = getattr(self, "_mark_recheck", None), None
+        self._state_unverified = verdict == "forged" or \
+            (verdict == "rolled_back" and self._unsaved_trusted(mark) is None) or \
+            (verdict == "key_lost" and not _reseal_prepared())
         if verdict in ("forged", "rolled_back", "key_lost"):
             ev = {"at": now, "action": "self_state_tampered", "file": "gate-auth.json", "what": [verdict],
                   "by": None} if verdict != "key_lost" else \
@@ -8486,9 +8516,20 @@ def findings(events: list[dict]) -> list[dict]:
                         "detail": tr("the secrets file of the Arx accounts' codes is not the one Arx's gate sealed "
                                      "(its sealed state remembers others): the gate does not take it and waits"),
                         "why": tr("someone replaced it while Arx was not running: whoever writes that file would "
-                                  "decide the accounts' codes. Restart the server, and each account makes its code "
-                                  "again with its 12 words:  sudo arx account recover <name>"),
+                                  "decide the accounts' codes.") + " " + _secrets_way_out(),
                         "fp_key": f"self_tamper|secrets_replaced|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_secrets_unverified":   # U1 (decisión de rev-gatepin15): el estado sellado no se puede creer
+            seal = str(e.get("seal") or "?")
+            what = {"forged": tr("rewritten by someone else"), "rolled_back": tr("an older copy put back"),
+                    "key_lost": tr("its TPM key no longer opens it")}.get(seal, seal)
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("Arx's gate does not take the secrets file of the accounts' codes: its own sealed "
+                                     "state does not check out ({what}), so nothing tells that file is the one it "
+                                     "wrote. Until then the accounts' codes do not work", what=what),
+                        "why": tr("with its state and that file both put there while Arx was not running, whoever "
+                                  "did it would decide the accounts' codes. Restarting does not change it.") + " "
+                               + _secrets_way_out(),
+                        "fp_key": f"self_tamper|secrets_unverified|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_handover_refused":   # revisión gatepin (H1): un conjunto que el gate no pidió
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("someone asked Arx's gate to take another set ({why}): it kept its own",
@@ -9487,6 +9528,18 @@ def _set_held_alive(path: str) -> bool:
         if st and st[1] == start:
             return True
     return False
+
+
+def _secrets_way_out() -> str:
+    """U1: cómo se sale cuando el gate no toma el fichero de los secretos (otro fichero, o un estado que no se puede
+    creer): con las 12 palabras; y quien no las tiene, con otra cuenta que ya volvió."""
+    return tr("Way out: each account makes its code again with its 12 recovery words:  sudo arx account recover <name>  "
+              "(the first one gives the gate a new file; the codes of the others are left behind until each does the "
+              "same). An account that does not have its 12 words: once another account is back, the superadmin (or "
+              "an admin above it) removes it and invites it again:  sudo arx account remove <name>  and  sudo arx "
+              "account invite <name> --role admin|subadmin ; a superadmin without them: two admins that are back ask "
+              "for the role with  sudo arx account claim  (72 h, the superadmin can veto it). If no account has its "
+              "12 words, there is no way in without an authenticator: that is on purpose")
 
 
 def _set_orphan(path: str) -> str | None:

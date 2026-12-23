@@ -437,5 +437,107 @@ class TheStateAndItsPrintFromOneRead(_Plant):
         self.assertEqual(self.k._auth_sig, hashlib.sha256(raw).hexdigest())
 
 
+class AStateThatDoesNotCheckOut(_Plant):
+    """U1 (decisión de rev-gatepin15): con el estado sellado del gate falsificado, de antes sin la marca que lo explica o
+    con su llave del TPM perdida sin re-sellado preparado, el fichero de los secretos no se toma (no hay con qué saber
+    que es el del gate): espera, crítico con la salida exacta. Una instalación nueva, lo de una versión sin estado del
+    gate, lo explicado y lo preparado con cuenta, sí."""
+
+    def start_as(self, verdict, **patches):
+        ps = [mock.patch.object(tpmseal, "state_open", lambda name, d: (verdict, dict(d)))]
+        ps += [mock.patch.object(selfprotect, k, v) for k, v in patches.items()]
+        for p in ps:
+            p.start()
+        try:
+            self.start()
+        finally:
+            for p in reversed(ps):
+                p.stop()
+
+    def unverified(self):
+        return [e for e in self.k.events if e["action"] == "self_secrets_unverified"]
+
+    def test_forged_rolled_back_and_key_lost_are_not_taken(self):
+        for verdict in ("forged", "rolled_back", "key_lost"):
+            with self.subTest(verdict=verdict):
+                self.held_and_scrubbed()
+                self.start_as(verdict, _reseal_prepared=lambda now=None: False)
+                self.assertEqual((self.k.totp_wait, self.k.totp_wait_why), (True, "unverified"))
+                self.assertNotIn(self.secrets["mperez"], (self.k.accts.get("secrets") or {}).values())
+                got = selfprotect.findings(self.unverified())
+                self.assertEqual(got[0]["sev"], "crit")
+                self.k._load_held()
+                self.assertEqual(self.k.totp_wait_why, "unverified", "una vuelta después tampoco")
+                self.assertEqual(len(self.unverified()), 1, "y no lo vuelve a decir en cada vuelta")
+                self.k.close()
+
+    def test_the_way_out_says_exactly_what_to_do(self):
+        self.held_and_scrubbed()
+        self.start_as("forged")
+        f = selfprotect.findings(self.unverified())[0]
+        for want in ("sudo arx account recover <nombre>", "sudo arx account remove <nombre>",
+                     "sudo arx account invite <nombre> --role", "sudo arx account claim", "reescrito por otro"):
+            self.assertIn(want, f["detail"] + " " + f["why"])
+        r = selfprotect.findings([{"action": "self_secrets_replaced", "at": 1}])[0]
+        self.assertIn("sudo arx account invite <nombre> --role", r["why"], "también cuando no casa")
+        self.assertNotIn("Reinicia el servidor", r["why"])
+
+    def test_what_is_explained_or_prepared_with_an_account_is_taken(self):
+        self.held_and_scrubbed()
+        self.start_as("key_lost", _reseal_prepared=lambda now=None: True)
+        self.assertFalse(self.k.totp_wait, "un re-sellado preparado con cuenta")
+        self.k.close()
+        with mock.patch.object(selfprotect.Keeper, "_unsaved_episode", lambda k, known: ({}, {"state": {}}, [])):
+            self.start_as("rolled_back")
+        self.assertFalse(self.k.totp_wait, "lo de antes que explica la marca de un gate que no pudo guardar")
+
+    def test_a_new_install_and_states_without_a_seal_are_taken(self):
+        for verdict in ("ok", "plain", "unsealed"):
+            with self.subTest(verdict=verdict):
+                self.held_and_scrubbed()
+                self.start_as(verdict)
+                self.assertFalse(self.k.totp_wait, verdict)
+                self.k.close()
+        self.held_and_scrubbed()
+        (config.state_dir() / accounts.GATE_STATE).unlink()          # nueva, o desde 0.1.1.1 (sin estado del gate)
+        self.start()
+        self.assertFalse(self.k.totp_wait)
+
+    def test_a_verdict_that_comes_late_decides_too(self):
+        self.held_and_scrubbed()
+        self.start_as("unavailable")
+        self.assertEqual(self.k.totp_wait_why, "unchecked")
+        self.k._auth_recheck_at = 0.0
+        with mock.patch.object(tpmseal, "state_open", lambda name, d: ("forged", dict(d))):
+            self.k._recheck_auth(now=time.time() + 3600)
+        self.assertEqual((self.k.totp_wait, self.k.totp_wait_why), (True, "unverified"))
+        self.assertTrue(self.unverified())
+
+    def test_read_when_the_set_comes_it_is_not_taken_either(self):
+        self.held_and_scrubbed()
+
+        def unreadable(*a, **k):
+            raise selfprotect.TotpUnreadable("kernel")
+        with mock.patch.object(selfprotect, "load_totp", unreadable):
+            self.start_as("forged")
+        self.assertEqual(self.k.totp_wait_why, "kernel")
+        self.k._load_held()
+        self.assertEqual(self.k.totp_wait_why, "unverified")
+
+    def test_the_twelve_words_leave_a_state_of_its_own(self):
+        self.held_and_scrubbed()
+        self.start_as("forged")
+        self.assertTrue(self.k._state_unverified)
+        with mock.patch.object(selfprotect.Keeper, "_secrets_expected", lambda k: False):
+            self.k._abandon_locked("mperez")
+        self.assertFalse(self.k._state_unverified)
+        self.assertFalse(self.k.totp_wait)
+        state = json.loads((config.state_dir() / accounts.GATE_STATE).read_text(encoding="utf-8"))
+        self.assertEqual(state.get("totp_prints"), [])
+        self.k.close()
+        self.start()                                     # su estado, ya del gate: se comprueba y el fichero suyo, se toma
+        self.assertFalse(self.k.totp_wait, self.k.totp_wait_why)
+
+
 if __name__ == "__main__":
     unittest.main()
