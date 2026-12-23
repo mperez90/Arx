@@ -27,7 +27,8 @@ for spec in "${VMS[@]}"; do
     [ -n "${ARX_MIG_ONLY:-}" ] && [ "$ARX_MIG_ONLY" != "$KIND" ] && continue
     echo "━━ $KIND en $VM ($TPL)"
     # limactl list falla a veces un momento (otras VMs arrancando a la vez): se mira otra vez antes de crearla
-    exists() { for _ in 1 2 3 4 5; do limactl list --format '{{.Name}}' 2>/dev/null | grep -qx "$VM" && return 0; sleep 3
+    exists() { test -d "${LIMA_HOME:-$HOME/.lima}/$VM" && return 0
+               for _ in 1 2 3 4 5; do limactl list --format '{{.Name}}' 2>/dev/null | grep -qx "$VM" && return 0; sleep 3
                done; return 1; }
     if ! exists; then
         limactl create --name "$VM" --tty=false --cpus 2 --memory 2 --disk "${ARX_MIG_DISK:-8}" "template://$TPL" \
