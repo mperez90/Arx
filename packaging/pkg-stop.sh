@@ -61,7 +61,7 @@ arx_stop_verdict() {
   arx_help=$($T /usr/bin/arx authorize-upgrade --help 2>/dev/null) || arx_help=""
   case "$arx_help" in *upgrade,remove,stop*) ;; *) return 0 ;; esac
   arx_rc=0
-  $T /usr/bin/arx authorize-upgrade --check stop || arx_rc=$?
+  ARX_PKG_SCRIPT=1 $T /usr/bin/arx authorize-upgrade --check stop || arx_rc=$?
   if [ "$arx_rc" = 124 ] || [ "$arx_rc" = 137 ]; then
     if governed; then
       echo "arx: Arx did not say in 20 s whether it would stop for this package, and this server is governed by Arx accounts: refused (fix Arx: systemctl status arx)" >&2

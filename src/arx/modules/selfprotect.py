@@ -9545,6 +9545,9 @@ class StopPolicy:
                 return None
         else:
             why = tr("no transaction of the Arx package is running")
+            if os.environ.get("DPKG_MAINTSCRIPT_NAME") or os.environ.get("ARX_PKG_SCRIPT"):
+                # desde el script de un paquete: sí la hay, pero Arx reconoce su paquete por el nombre del fichero
+                why += tr(" (Arx recognizes its package by the file name: arx_<version>_<arch>.deb or arx-<version>.rpm)")
         return None if self._window() else why
 
     def _ask(self):

@@ -73,6 +73,9 @@ class TheStopVerdict(unittest.TestCase):
     def test_outside_a_transaction_of_the_package_it_does_not_leave(self):
         with mock.patch.object(selfprotect, "package_transaction", lambda: False):
             self.assertIn("transacción", self.pol.package_verdict())
+            self.assertNotIn("nombre del fichero", self.pol.package_verdict())
+            with mock.patch.dict(os.environ, {"DPKG_MAINTSCRIPT_NAME": "preinst"}):
+                self.assertIn("arx_<versión>", self.pol.package_verdict())   # desde un paquete con otro nombre
             self.window = True
             self.assertIsNone(self.pol.package_verdict())
         self.assertEqual(self.seen, [])
