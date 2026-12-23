@@ -232,6 +232,8 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
         elif tier == 1 and (blk := actors.actor_covering(finding, now)):
             status = tr("already contained together with the rest of {who} ({blk})",
                         who=actors.actor_key_text(blk.get("actor")), blk=blocking._until(blk))
+            if enforce:
+                actors.join_covering(blk, finding)
         elif tier in (1, 2) and (exc := blocking._learned_exception(finding)):
             # E6: lo confirmaste tú como normal. Queda en el registro, sin acción ni aviso, hasta que caduque
             outcome["tier"] = 0

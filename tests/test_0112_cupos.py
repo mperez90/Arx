@@ -193,6 +193,9 @@ class TheQuotaIsOfWhoSpendsIt(Base):
         self.assertIsNotNone(o.get("revert"))
         self.assertNotIn("cupo", o["status"])
         self.assertIn((other, signal.SIGSTOP), self.signals)
+        calm = self.host.add(901, 1002, 1002, self.slice(1002), "/tmp/a")
+        self.assertIsNotNone(self.handle(self.program(calm, "/tmp/a")).get("revert"))
+        self.assertFalse([b for b in r._load_blocks() if b.get("actor")])    # cada cosa con su contención, no en la suya
 
     def test_one_actor_never_fills_the_total(self):
         for i in range(r.MAX_TIER1_PER_HOUR * 3):
@@ -232,6 +235,46 @@ class TheQuotaIsOfWhoSpendsIt(Base):
                 o = self.handle(self.program(last, self.host.field(last, 4)), NOW + timedelta(minutes=minutes))
             self.assertIn("junto con lo demás de la cuenta www-data", o["status"])
         self.assertEqual(len(self.signals), n)
+
+    def test_releasing_it_releases_what_each_one_did(self):
+        cg = "system.slice/php8.4-fpm.service"
+        self.noisy(33, None, cg, r.CLASS_LIMIT["proc"] + 4)
+        (b,) = [b for b in r._load_blocks() if b.get("actor")]
+        names = ["/srv/uno", "/opt/dos", "/var/tres"]          # comportamientos distintos, en la misma contención
+        pids = [self.host.add(800 + i, 33, None, cg, exe) for i, exe in enumerate(names)]
+        fs = [self.program(p, exe, harm=(f"señal {exe}",)) for p, exe in zip(pids, names)]
+        for f in fs:
+            self.assertIsNotNone(self.handle(dict(f)).get("revert"))
+        self.assertTrue(r.undo(b["fp"])[0])
+        n = len(self.signals)
+        for f in fs:
+            o = self.handle(dict(f), NOW + timedelta(minutes=2))
+            self.assertIn("revertiste", o["status"])
+        self.assertEqual(self.signals[n:], [])
+
+    def test_what_is_already_held_by_itself_is_not_put_in_twice(self):
+        cg = "system.slice/php8.4-fpm.service"
+        self.noisy(33, None, cg, r.CLASS_LIMIT["proc"] - 1)
+        pid = self.host.add(800, 33, None, cg, "/srv/m")
+        self.handle(self.program(pid, "/srv/m", "cryptominer"))
+        (own,) = [b for b in r._load_blocks() if b["revert"]["pids"] == [pid]]
+        f = self.program(pid, "/srv/m")                         # el mismo proceso, visto por otro sensor
+        n = len(self.signals)
+        self.assertIn(own["fp"], self.handle(dict(f))["status"])
+        self.assertFalse([b for b in r._load_blocks() if b.get("actor")])
+        self.assertEqual(self.signals[n:], [])
+        self.assertTrue(r.undo(own["fp"])[0])
+        self.assertIn("revertiste", self.handle(dict(f), NOW + timedelta(minutes=2))["status"])
+
+    def test_clear_signs_later_keep_it_past_its_time(self):
+        cg = "system.slice/php8.4-fpm.service"
+        self.noisy(33, None, cg, r.CLASS_LIMIT["proc"])
+        pid = self.host.add(800, 33, None, cg, "/srv/m")
+        self.handle(self.program(pid, "/srv/m"))
+        self.assertFalse(any(b.get("hold") for b in r._load_blocks() if b.get("actor")))
+        o = self.handle(self.program(pid, "/srv/m", "cryptominer"))
+        self.assertIn("junto con lo demás", o["status"])
+        self.assertTrue(all(b.get("hold") for b in r._load_blocks() if b.get("actor")))
 
     def test_an_unknown_origin_only_observes(self):
         for i in range(r.CLASS_LIMIT["proc"]):
@@ -301,6 +344,16 @@ class TheWholeActor(Base):
         self.assertFalse([b for b in r._load_blocks() if b["revert"]["tool"] == "acct_freeze"])
         self.assertIsNone(r.thaw_account("bob"))
 
+    def test_the_unlock_of_an_account_thaws_it(self):
+        self.attack(1001, 1001, self.slice(1001))
+        r.register_block({"kind": "login_users", "detail": "bob", "target": {"user": "bob"}},
+                         {"tool": "usermod", "user": "bob"}, now=NOW)
+        real = r._apply_revert
+        with mock.patch.object(r, "_apply_revert", lambda rv: "hecho" if rv.get("tool") == "usermod" else real(rv)), \
+                mock.patch.object(intrusion, "human_cleared", lambda user: None):
+            self.assertEqual(r.unlock_account("bob"), "hecho")
+        self.assertFalse(self.frozen(1001))
+
     def test_what_arx_froze_without_a_record_is_released_at_start(self):
         marks = {}
         self.slice(1001), self.slice(1002)
@@ -310,11 +363,21 @@ class TheWholeActor(Base):
             r._freeze_scope("user.slice/user-1001.slice/session-4.scope", 1001, True)
             with open(f"{self.fs}/user.slice/user-1002.slice/session-4.scope/cgroup.freeze", "w") as f:
                 f.write("1")                                    # la congeló otro (systemctl freeze)
-            self.assertEqual([o["unit"] for o in r.sweep_frozen_accounts()], ["session-4.scope"])
+            with mock.patch.object(r, "_sweep_ufw", lambda: []), mock.patch.object(r, "_sweep_exfil", lambda: []):
+                self.assertEqual([o["unit"] for o in r.sweep_orphans()], ["session-4.scope"])
             self.assertEqual((self.frozen(1001), self.frozen(1002)), (False, True))
             self.attack(1001, 1001, "user.slice/user-1001.slice/session-4.scope")
             self.assertEqual(r.sweep_frozen_accounts(), [])     # con registro, sigue
             self.assertTrue(self.frozen(1001))
+
+    def test_what_is_in_a_frozen_session_is_contained_already_unless_it_does_harm(self):
+        cg = self.slice(1001)
+        self.attack(1001, 1001, cg)
+        quiet, loud = self.host.add(910, 1001, 1001, cg, "/srv/q"), self.host.add(911, 1001, 1001, cg, "/srv/l")
+        self.assertIn("junto con lo demás de la cuenta bob", self.handle(self.program(quiet, "/srv/q"))["status"])
+        self.assertNotIn((quiet, signal.SIGSTOP), self.signals)
+        self.handle(self.program(loud, "/srv/l", "cryptominer"))    # la sesión se suelta a su hora; él, no
+        self.assertIn((loud, signal.SIGSTOP), self.signals)
 
     def test_it_thaws_on_its_own(self):
         self.attack(1001, 1001, self.slice(1001))

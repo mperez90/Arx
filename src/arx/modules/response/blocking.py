@@ -158,12 +158,13 @@ def _bfp(finding: dict) -> str | None:
 
 def _note_reverted(blocks: list[dict], by: str) -> None:
     """E5: lo levantado por una persona queda en la memoria de decisiones, por su huella de comportamiento. Lo que
-    suelta el propio operador IA no es una decisión tuya: no se anota."""
+    suelta el propio operador IA no es una decisión tuya: no se anota. De una contención que reúne varios (`also`, la de
+    un actor), todos: soltarla no puede dejar que cada uno vuelva a contenerse por su lado."""
     from arx.ai import corpus, decisions
     if by == "ai":
         return
     seen = set()
-    for b in blocks:
+    for b in [m for b in blocks for m in [*(b.get("also") or []), b]]:
         h = b.get("bfp")
         if h and h not in seen:
             seen.add(h)

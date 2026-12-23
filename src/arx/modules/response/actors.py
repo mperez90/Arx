@@ -38,6 +38,7 @@ from arx.modules.response import _base, accounts_lock, actuators, blocking, conf
 ACTOR_UNKNOWN = "?"
 ACTOR_UID_MIN = 1000      # por debajo, cuentas del sistema: nunca se congelan enteras
 ACTOR_PIDS_MAX = 64       # procesos de un hallazgo que se miran para saber de quién es
+MEMBERS_MAX = 128         # comportamientos que recuerda una contención: soltarla es soltarlos todos
 _LOGINUID_UNSET = 0xFFFFFFFF
 _USER_SLICE_RE = re.compile(r"^user\.slice/user-(\d+)\.slice(?=/|$)")
 _TRANSIENT_RE = re.compile(r"^run-[\w-]+\.(?:service|scope)$")
@@ -272,14 +273,63 @@ def actor_covering(finding: dict, now=None) -> dict | None:
         rv = b.get("revert") or {}
         if rv.get("tool") == "ctr_freeze" and a["type"] == "container" and rv.get("cgroup") == a.get("cgroup"):
             return b
-    held: dict[tuple, dict] = {}
-    for b in recs:
-        rv = b.get("revert") or {}
-        for p in rv.get("pids") or []:
-            held[(p, (rv.get("births") or {}).get(str(p)))] = b
-    scopes = {s.get("path"): b for b in recs for s in (b.get("revert") or {}).get("scopes") or [] if s.get("path")}
+    held = _held_pids(recs)
+    # con señales claras de daño, estar en una sesión congelada (que se suelta a su hora) no basta: se retiene él mismo
+    scopes = {} if policy._hold_worthy(finding, {"tool": "sigstop"}) else {
+        s: b for b in recs for s in _scope_paths(b.get("revert") or {})}
     hits = [held.get(x) or scopes.get(confinement._cgroup_of(x[0])) for x in live]
     return hits[0] if all(hits) else None
+
+
+def _held_pids(recs: list[dict]) -> dict[tuple, dict]:
+    """{(pid, nacimiento): su contención} de lo que está parado."""
+    return {(p, (rv.get("births") or {}).get(str(p))): b for b in recs
+            if isinstance(rv := b.get("revert"), dict) and rv.get("tool") == "sigstop" for p in rv.get("pids") or []}
+
+
+def _scope_paths(rv: dict) -> list[str]:
+    """Los scopes de una reversión: rutas (`acct_freeze`) o entradas con la suya (`confine`)."""
+    paths = [s.get("path") if isinstance(s, dict) else s for s in rv.get("scopes") or []]
+    return [p for p in paths if isinstance(p, str) and p]
+
+
+def _held_alone(finding: dict) -> dict | None:
+    """La contención propia (no la del actor) que ya tiene parados TODOS los procesos vivos de este hallazgo."""
+    live = _actor_live(finding)
+    held = _held_pids([b for b in blocking._load_blocks() if not b.get("actor") and not b.get("intent")])
+    hits = [held.get(x) for x in live]
+    return hits[0] if hits and all(hits) else None
+
+
+def _member(finding: dict) -> dict:
+    return {k: v for k, v in (("bfp", blocking._bfp(finding)), ("kind", finding.get("kind")), ("sev", finding.get("sev")),
+                              ("detail", str(finding.get("detail") or "")[:200])) if v}
+
+
+def _add_member(b: dict, m: dict) -> bool:
+    also = b.get("also") or []
+    if not m.get("bfp") or any(x.get("bfp") == m["bfp"] for x in also) or len(also) >= MEMBERS_MAX:
+        return False
+    b["also"] = [*also, m]
+    return True
+
+
+def join_covering(blk: dict, finding: dict) -> None:
+    """Un hallazgo cuyos procesos ya están en `blk` pasa a ser parte de ella: quien la suelte suelta también este
+    comportamiento, y si trae señales claras de daño lo parado ya no se suelta por el reloj."""
+    m, hold = _member(finding), policy._hold_worthy(finding, blk.get("revert") or {})
+    if not _add_member(dict(blk), m) and (blk.get("hold") or not hold):
+        return   # ya está: en cada barrido se vuelve a ver
+    with config.locked():
+        blocks = blocking._load_blocks()
+        done = False
+        for b in blocks:
+            if b.get("fp") == blk.get("fp") and b.get("revert") == blk.get("revert") and not b.get("intent"):
+                done |= _add_member(b, m)
+                if hold and not b.get("hold"):
+                    b["hold"] = done = True
+        if done:
+            blocking._save_blocks(blocks)
 
 
 def _unit_confined(unit: str) -> bool:
@@ -301,10 +351,14 @@ def contain_actor(finding: dict, cfg: dict | None = None, now=None) -> tuple[str
         return tr("already contained: {who} has no outbound network", who=tr("the service {name}", name=t["unit"])), None
     if kind in _FILE_KINDS or kind in _UNIT_KINDS or kind == "canary":
         return tier1._execute_tier1(finding, cfg)
-    work = _actor_work(finding, a, kind)
-    if work is None:
-        return None
-    status, revert = tier1._execute_tier1(work, cfg)
+    if (own := _held_alone(finding)):   # no se mete dos veces: soltar lo del actor no lo toca, y soltar lo suyo lo suelta
+        join_covering(own, finding)
+        status, revert, work = tr("already contained by itself (arx undo {fp})", fp=own.get("fp")), None, None
+    else:
+        work = _actor_work(finding, a, kind)
+        if work is None:
+            return None
+        status, revert = tier1._execute_tier1(work, cfg)
     if revert:
         _actor_fold(work, finding, a, now)
         status = tr("{who}: added to one single containment of its own (arx undo {fp}) · {done}", who=actor_text(a),
@@ -387,6 +441,7 @@ def _actor_fold(work: dict, finding: dict, a: dict, now=None, rest: bool = False
                     for k in ("expires_at", "exp_o"):
                         if b.get(k) is not None:
                             base[k] = b[k]
+            _add_member(base, _member(finding))
             base["detail"] = tr("{who}: {n} process(es) contained together", who=actor_text(a), n=base["n"])
         blocking._save_blocks(keep)
 

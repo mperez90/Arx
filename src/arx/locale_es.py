@@ -10437,6 +10437,8 @@ ES = {
         "un origen desconocido",
     "{actions} of {who}":
         "{actions} de {who}",
+    "already contained by itself (arx undo {fp})":
+        "ya contenido por su cuenta (arx undo {fp})",
     "already contained together with the rest of {who} ({blk})":
         "ya contenido junto con lo demás de {who} ({blk})",
     "already contained: {who} has no outbound network":
