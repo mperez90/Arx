@@ -244,6 +244,8 @@ class TheCounts(_Accounts):
         waiting = {"streak": 5, "until": now + 60, "days": {}}
         box["remote:00000006"] = waiting
         self.assertIs(accounts._fails_entry(box, "remote:00000006", now), waiting)
+        accounts._fails_entry(box, "remote:" + OTHER, now)["streak"] = 1            # al hacer sitio, el que espera se queda
+        self.assertIs(box["remote:00000006"], waiting)
 
     def test_joining_two_counts(self):
         now = 1_800_000_000.0
