@@ -32,8 +32,8 @@ Only actions with an effect on the system are recorded, never each command typed
 with a counter. Retention: `actions.retention_days` (90 by default); every REMIND_EVERY_S Arx reminds the administrator
 that what is older will be deleted, so it can be extended; when it is reached, nothing is deleted until the
 administrator chooses to delete it, export it to a file or send it by mail (Arx asks for the address). A size cap
-(`actions.max_mb`) protects the disk: past it, the low-value lines (program runs, ports, container commands) of
-whoever went past its quota go first, then those of every account, then the days that reached their retention; what
+(`actions.max_mb`) protects the disk: past it, the programs accounts without privileges ran from where anyone can
+drop one go first (those of whoever went past its quota before anyone else's), then the days that reached their retention; what
 has high value and has not reached its retention never goes. Each step is recorded in the chain and the incident log.
 What an account does without privileges is rationed per account and day, so no account pushes out another's lines;
 what a source could not keep, and where the record has a hole (the guard started again, the log was turned off), is
@@ -2661,9 +2661,10 @@ def _cap(stt: dict, now: float, cfg: dict | None = None, notify_send=None, r: di
     segs = list(st.get("segs") or [])
     if total >= CAP_WARN * cap and not r.get("cap_warned") and segs:
         text = tr("Arx · account action log: it takes {mb} MiB of its cap of {cap} MiB ({pct} %). Past the cap, the "
-                  "program runs of whoever floods go first, then those of every account, then the days that reached "
-                  "their retention; what has high value stays until its retention. To keep everything: raise the cap "
-                  "(arx config set actions.max_mb N) or take out what expired (arx users expired).",
+                  "programs accounts without privileges ran from where anyone can drop one go first (those of whoever "
+                  "floods before anyone else's), then the days that reached their retention; the rest stays until its "
+                  "retention. To keep everything: raise the cap (arx config set actions.max_mb N) or take out what "
+                  "expired (arx users expired).",
                   mb=round(total / (1 << 20), 1), cap=cap >> 20, pct=int(100 * total / cap))
         _send(text, cfg or {}, notify_send)
         _rec({"kind": "actions_size_warning", "sev": "med", "detail": text,
@@ -2694,9 +2695,9 @@ def _cap(stt: dict, now: float, cfg: dict | None = None, notify_send=None, r: di
         if victims:
             remove(victims, "size_cap", by="arx", now=now)
     if lines or victims:
-        text = tr("Arx · account action log: it reached its size cap of {cap} MiB. It took out {lines} low-value "
-                  "line(s) (program runs, ports, container commands) and {n} day(s) that had reached their {d} days "
-                  "of retention; what has high value stays. Which lines and days they were stays in the chain. To "
+        text = tr("Arx · account action log: it reached its size cap of {cap} MiB. It took out {lines} line(s) of "
+                  "programs run without privileges from where anyone can drop one, and {n} day(s) that had reached "
+                  "their {d} days of retention; the rest stays. Which lines and days they were stays in the chain. To "
                   "avoid it: arx config set actions.max_mb N", cap=cap >> 20, lines=lines, n=len(victims),
                   d=stt["days"])
         _send(text, cfg or {}, notify_send)

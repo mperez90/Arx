@@ -1320,7 +1320,7 @@ class Retention(Isolated):
         sealed = [x for p in actionlog.files() for x in actionlog._lines(p) if x.get("kind") == "actions_compacted"]
         self.assertTrue(sealed)
         self.assertEqual(sealed[0]["segments"][0]["dropped"], {"exec_file|bob": 40})
-        self.assertTrue(any("tope" in t and "línea(s) de poco valor" in t for t in sent), sent)   # never silently
+        self.assertTrue(any("tope" in t and "línea(s) de programas ejecutados sin privilegios" in t for t in sent), sent)
 
     def test_the_flooder_goes_first(self):
         """A day where bob went past its quota: bob's runs go before alice's."""
@@ -1391,7 +1391,7 @@ class Retention(Isolated):
             actionlog.retention_tick({}, now=T0 + 3 * DAY + 60, notify_send=sent.append)
         warn = [t for t in sent if "tope" in t]
         self.assertEqual(len(warn), 1, sent)                # once, not every sweep
-        self.assertIn("lo de alto valor se queda hasta su plazo", warn[0])
+        self.assertIn("el resto se queda hasta su plazo", warn[0])
         self.assertEqual(actionlog.load_chain().get("removed") or [], [])     # warned, nothing removed yet
         self.assertEqual([r["kind"] for r in self.recorded if r["kind"] == "actions_size_warning"],
                          ["actions_size_warning"])

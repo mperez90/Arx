@@ -845,17 +845,18 @@ witness keeps. Each new chain goes there too, so a log deleted whole is a chain 
 that is gone counts as removed only if the chain and the incident log both say Arx removed it. `arx users actions
 --verify` checks all of it. Nothing of the log leaves the server unless you export it.
 
-What changes the system (accounts, sudo and su, packages, root's tasks, services and keys, sensitive files) is always
-written. What an account does without privileges has a daily quota: 200 programs run from where anyone can drop one,
-and 1000 changes to its own things (its crontab, its keys, its user units); past it Arx counts the rest in one line an
-hour and tells you once a day, so no account can push another's lines out. A burst of the same program runs in one
-folder is one line with its count. What a source could not keep, and where the guard was stopped or the log turned off,
+Everything done as root (also through sudo) and whatever gives access or stays (accounts, packages, keys, tasks,
+services and units, ports, containers, sensitive files) is always written, each line. Only one kind of line has a daily
+quota: the programs an account without privileges runs from where anyone can drop one (200 a day); past it Arx counts
+the rest in one line an hour, with their distinct paths and SHA-256s, and tells you once a day, so no account can push
+another's lines out or hide something of value under a flood. A burst of them in one folder is one line with its count
+and its paths. What a source could not keep, and where the guard was stopped or the log turned off,
 is a sealed line in the chain, with its count and the account when known.
 
 **Retention.** 90 days by default (`actions.retention_days`, from 7 to 3650), with a size cap that protects the disk
 (`actions.max_mb`, 256 MiB): at 80 % of it Arx tells you, so you can raise it or take out what expired. Past it, the
-program runs, ports and container commands go first, those of whoever went past its quota before anyone else's, then
-the days that reached their retention; what has high value stays until its retention, and Arx tells you if the log
+programs accounts without privileges ran from where anyone can drop one go first, those of whoever went past its quota
+before anyone else's, then the days that reached their retention; the rest stays until its retention, and Arx tells you if the log
 is over the cap with only that. Each step stays in the chain and in the incident log. The cap cannot be set below what
 the log takes: what goes is chosen with `arx users expired`. Every 8 days Arx reminds you on your channels that what is older will be deleted, so you
 can keep it longer with `arx users retention --days N`. When a day reaches the retention, Arx deletes nothing on its
