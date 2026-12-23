@@ -1762,7 +1762,7 @@ resumen:
 | «hay algo montado sobre /proc/N» (crítico) o «/proc esconde ahora los procesos de las demás cuentas» (alto) (desde 0.1.2) | Avisó | Guarda la evidencia y desmóntalo (`umount`): alguien con root está escondiendo un proceso |
 | «un programa BPF … desde una sesión de X, que no administra» (crítico si se negó) (desde 0.1.2) | El núcleo lo negó; lo que llama el programa se mira al momento | Un rootkit eBPF instalándose: trata el servidor como comprometido |
 | «… ya no es lo que instaló su paquete» (crítico) (desde 0.1.2) | Avisó (comprueba cada hora ~50 programas y bibliotecas críticos contra su paquete) | Reinstala ese paquete desde tu distribución y trata el servidor como comprometido |
-| «el núcleo impidió a … cargar un núcleo para kexec desde … sin una ventana abierta» (crítico), o «… cambiar el núcleo de volcado (kdump) …» (alto) (desde 0.1.2) | El núcleo lo negó; siguen el núcleo en marcha y el de volcado que se cargó al arrancar | Si no fuiste tú: alguien con root intentó cambiar el núcleo, trata el servidor como comprometido. Si fuiste tú: `sudo arx protect modules unlock --minutes 10` y repítelo |
+| «el núcleo impidió a … cargar un núcleo para kexec desde … sin una ventana abierta» (crítico), o «… cargar un núcleo de volcado (kdump) …» (alto) (desde 0.1.2) | El núcleo lo negó. Con kdump, el aviso dice si sigue habiendo uno de volcado cargado | Si no fuiste tú: alguien con root intentó cambiar el núcleo, trata el servidor como comprometido. Si fuiste tú, o una actualización que reinició kdump: `sudo arx protect modules unlock --minutes 10` y repítelo |
 | «… hizo que el núcleo cargara X, que nunca se había cargado en este servidor» (alto si el núcleo en marcha tiene un fallo conocido en ese módulo; medio si es un protocolo poco usado; bajo lo que usan los contenedores y los túneles) (desde 0.1.2) | Avisó, con quién lo pidió, el programa y por qué vía | Alto: actualiza el núcleo y reinicia, y mientras tanto `sudo arx proposals`. Si es tuyo: `sudo arx accept <id>` |
 | «… pidió el módulo X, que decidiste no cargar a demanda» (alto; bajo si fue root) (desde 0.1.2) | El módulo no se cargó | Si lo necesita algo tuyo: `sudo arx undo modblock:<nombre>`. Si no, mira esa cuenta |
 | «… usa io_uring y no es de un paquete» (medio) (desde 0.1.2) | Avisó | Si es tuyo (una base de datos, un agente): `sudo arx accept <id>` |
@@ -2524,7 +2524,7 @@ Con el LSM bpf y `kernel.guard: enforce`, el propio núcleo niega además, en la
 | `/proc/kcore`; BPF que escribe en otro proceso | **Negado** | **Negado** | Apuntado |
 | `/dev/mem`, `/dev/port` | **Negado** | Apuntado (negado si el núcleo no tiene `STRICT_DEVMEM`) | Apuntado |
 | Cargar BPF que lee la memoria del núcleo; leer el swap | **Negado** | **Negado** si su programa lo puede escribir alguien que no es root o vive en memoria o en un tmpfs; si no, apuntado, y negado en el host con `--enforce` y la base madura salvo lo aprendido o aceptado | Apuntado |
-| Cargar un núcleo para kexec, o cambiar el de volcado (kdump), con la autoprotección puesta | **Negado** sin una ventana abierta | **Negado** sin una ventana abierta | **Negado** sin una ventana abierta (`arx protect modules unlock`) |
+| Cargar un núcleo para kexec, o uno de volcado (kdump) después del arranque, con la autoprotección puesta | **Negado** sin una ventana abierta | **Negado** sin una ventana abierta | **Negado** sin una ventana abierta (`arx protect modules unlock`) |
 | MSR, puertos de E/S, PCI, hibernar (lo que negaría el lockdown del núcleo) | Apuntado | Apuntado | Apuntado |
 
 Los runtimes de contenedores siguen funcionando: runc ejecuta desde memoria una copia sellada de sí mismo, y esa copia
@@ -3619,8 +3619,8 @@ sudo arx protect modules guard enforce|observe|off   # la regla de la sesión (o
    sesión, a un servicio, a una unidad de systemd-run o a un contenedor, con un aviso crítico que dice quién, desde
    dónde y cómo se hace. Para reiniciar por kexec: `sudo arx protect modules unlock --minutes 10` y después
    `sudo systemctl kexec`. Un reinicio normal y `systemctl soft-reboot` no piden nada. Los volcados siguen funcionando:
-   kdump carga su núcleo al arrancar (o tras un soft-reboot) como siempre; cambiar el que ya está cargado, o cargarlo
-   más tarde, pide la ventana, y después `sudo systemctl restart kdump` (familia RHEL) o `kdump-tools` (Debian, Ubuntu).
+   kdump carga su núcleo al arrancar (o tras un soft-reboot) como siempre; reiniciarlo más tarde pide antes la ventana,
+   y después `sudo systemctl restart kdump` (familia RHEL) o `kdump-tools` (Debian, Ubuntu).
    En Linux 6.3 o posterior, `arx proposals` ofrece además `sysctl:kernel.kexec_load_limit_reboot`: ningún reinicio por
    kexec hasta el próximo arranque, donde nada lo usa.
 3. **Los programas de Arx no se pueden tomar.** Un tercer programa niega a todo lo que no es Arx un descriptor de los

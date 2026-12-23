@@ -10632,12 +10632,16 @@ ES = {
     # 0.1.2 · núcleo: kexec con ventana para todos, y los módulos que se cargan a demanda (kdoors)
     "a crash kernel (kdump)": "un núcleo de volcado (kdump)",
     "a session of {user}": "una sesión de {user}",
-    "the kernel refused {who} replacing the crash kernel (kdump) from {place} without an open window":
-        "el núcleo impidió a {who} cambiar el núcleo de volcado (kdump) desde {place} sin una ventana abierta",
-    "the crash kernel is what runs if the server panics; the one loaded at boot stays. If it was you:  arx protect "
-    "modules unlock --minutes 10  and restart kdump (systemctl restart kdump, or kdump-tools)":
-        "el núcleo de volcado es lo que corre si el servidor se cae; sigue el que se cargó al arrancar. Si fuiste tú:  "
-        "arx protect modules unlock --minutes 10  y reinicia kdump (systemctl restart kdump, o kdump-tools)",
+    "the kernel refused {who} loading a crash kernel (kdump) from {place} without an open window; {now}":
+        "el núcleo impidió a {who} cargar un núcleo de volcado (kdump) desde {place} sin una ventana abierta; {now}",
+    "the one that was loaded is still there": "sigue el que estaba cargado",
+    "there is none loaded now: if the server panics it will not save a dump":
+        "ahora no hay ninguno cargado: si el servidor se cae, no guardará el volcado",
+    "the crash kernel is what runs if the server panics. If it was you, or an update that restarted kdump:  arx protect "
+    "modules unlock --minutes 10  and then systemctl restart kdump (kdump-tools on Debian and Ubuntu)":
+        "el núcleo de volcado es lo que corre si el servidor se cae. Si fuiste tú, o una actualización que reinició "
+        "kdump:  arx protect modules unlock --minutes 10  y después systemctl restart kdump (kdump-tools en Debian y "
+        "Ubuntu)",
     "the kernel refused {who} loading a kernel for kexec from {place} without an open window":
         "el núcleo impidió a {who} cargar un núcleo para kexec desde {place} sin una ventana abierta",
     "kexec swaps the running kernel for another one without going through the firmware. If you want to restart that "

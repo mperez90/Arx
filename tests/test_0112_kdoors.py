@@ -369,6 +369,18 @@ class WhoAsked(Host):
         (proc / "modules").write_text("rds 1 0 - Live 0x0 (OE)\n")
         self.assertEqual(got(), ["rds"])                                    # uno de fuera del árbol se dice siempre
 
+    def test_a_new_module_waits_a_sweep_for_who(self):
+        from arx.modules import guard
+        guard._modules_waiting.clear()
+        self.addCleanup(guard._modules_waiting.clear)
+        low = {"sev": "low", "kind": "kernel_module_new", "item": "rds"}
+        bad = {"sev": "crit", "kind": "kernel_module_new", "item": "raro"}
+        hidden = {"sev": "crit", "kind": "kernel_module_hidden"}
+        self.assertEqual(guard._who_first([low, bad, hidden]), [bad, hidden])      # lo grave no espera
+        self.assertEqual(guard._who_first([low, bad]), [low, bad])
+        self.assertEqual(guard._who_first([]), [])                                  # lo contó el gate entre tanto
+        self.assertEqual(guard._who_first([low]), [])
+
     def test_someone_asks_for_what_was_closed(self):
         kdoors.apply("modblock:rxrpc")
         f, = kdoors.findings([self.ev("net-pf-33")])

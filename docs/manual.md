@@ -1747,7 +1747,7 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "something is mounted over /proc/N" (critical) or "/proc now hides the processes of other accounts" (high) (since 0.1.2) | Alerted | Keep the evidence, then `umount` it: someone with root is hiding a process |
 | "a BPF program … from a session of X, who does not administer" (critical if refused) (since 0.1.2) | The kernel refused it; what the program calls is checked at once | An eBPF rootkit being installed: treat the server as compromised |
 | "… no longer matches what its package installed" (critical) (since 0.1.2) | Alerted (it checks ~50 critical programs and libraries every hour against their package) | Reinstall that package from your distribution and treat the server as compromised |
-| "the kernel refused … loading a kernel for kexec from … without an open window" (critical), or "… replacing the crash kernel (kdump) …" (high) (since 0.1.2) | The kernel refused it; the running kernel and the crash kernel loaded at boot stay | Not yours: someone with root tried to swap the kernel, treat the server as compromised. Yours: `sudo arx protect modules unlock --minutes 10` and do it again |
+| "the kernel refused … loading a kernel for kexec from … without an open window" (critical), or "… loading a crash kernel (kdump) …" (high) (since 0.1.2) | The kernel refused it. For kdump, the alert says whether a crash kernel is still loaded | Not yours: someone with root tried to swap the kernel, treat the server as compromised. Yours, or an update that restarted kdump: `sudo arx protect modules unlock --minutes 10` and do it again |
 | "… made the kernel load X, never loaded on this server before" (high if the running kernel has a known flaw in that module; medium for a rare protocol; low for what containers and tunnels use) (since 0.1.2) | Alerted, with who asked, the program and through what | High: update the kernel and reboot, and meanwhile `sudo arx proposals`. Yours: `sudo arx accept <id>` |
 | "… asked for the module X, which you chose not to load on demand" (high; low if it was root) (since 0.1.2) | The module did not load | Something of yours needs it: `sudo arx undo modblock:<name>`. If not, look at that account |
 | "… uses io_uring and is not from a package" (medium) (since 0.1.2) | Alerted | Yours (a database, an agent): `sudo arx accept <id>` |
@@ -2493,7 +2493,7 @@ With the bpf LSM and `kernel.guard: enforce`, the kernel itself also refuses, in
 | `/proc/kcore`; BPF writing into another process | **Refused** | **Refused** | Recorded |
 | `/dev/mem`, `/dev/port` | **Refused** | Recorded (refused if the kernel lacks `STRICT_DEVMEM`) | Recorded |
 | Loading BPF that reads kernel memory; reading the swap | **Refused** | **Refused** if its program can be written by someone other than root or lives in memory or a tmpfs; otherwise recorded, and refused on the host with `--enforce` and a mature baseline unless learned or accepted | Recorded |
-| Loading a kernel for kexec, or replacing the crash kernel (kdump), with self-protection on | **Refused** without an open window | **Refused** without an open window | **Refused** without an open window (`arx protect modules unlock`) |
+| Loading a kernel for kexec, or a crash kernel (kdump) after boot, with self-protection on | **Refused** without an open window | **Refused** without an open window | **Refused** without an open window (`arx protect modules unlock`) |
 | MSR, I/O ports, PCI, hibernation (what kernel lockdown would refuse) | Recorded | Recorded | Recorded |
 
 Container runtimes keep working: runc runs a sealed copy of itself from memory, and that copy is let through only once
@@ -3561,8 +3561,8 @@ sudo arx protect modules guard enforce|observe|off   # the session rule (observe
    session, a service, a systemd-run unit or a container alike, with a critical alert that says who, from where and how
    to do it. To restart through kexec: `sudo arx protect modules unlock --minutes 10`, then `sudo systemctl kexec`. A
    normal reboot and `systemctl soft-reboot` need nothing. Crash dumps keep working: kdump loads its kernel at boot (or
-   after a soft-reboot) as always; replacing the one already loaded, or loading it later, needs the window, then
-   `sudo systemctl restart kdump` (RHEL family) or `kdump-tools` (Debian, Ubuntu). On Linux 6.3 or later
+   after a soft-reboot) as always; restarting it later needs the window first, then `sudo systemctl restart kdump` (RHEL
+   family) or `kdump-tools` (Debian, Ubuntu). On Linux 6.3 or later
    `arx proposals` also offers `sysctl:kernel.kexec_load_limit_reboot`: no restart through kexec at all until the next
    reboot, where nothing uses it.
 3. **Arx's own programs can't be taken.** A third program refuses anything that is not Arx a descriptor of Arx's BPF

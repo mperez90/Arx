@@ -974,12 +974,15 @@ def _kexec_finding(e: dict, who: str) -> dict:
               "unit": None if session else e.get("unit"), **({"user": e.get("user")} if session else {})}
     key = f"{e.get('exe') or e.get('comm')}|{e.get('uid') if session else e.get('unit')}"
     if e.get("kind") == "kdump":
+        # quien reinicia kdump descarga primero el que había (eso no pasa por ningún gancho): se dice cómo quedó
+        now = tr("the one that was loaded is still there") if _first_line(KEXEC_SYS[0]) == "1" else \
+            tr("there is none loaded now: if the server panics it will not save a dump")
         return {"sev": "high", "kind": "kernel_code_denied", "target": target,
-                "detail": tr("the kernel refused {who} replacing the crash kernel (kdump) from {place} without an open "
-                             "window", who=who, place=place),
-                "why": tr("the crash kernel is what runs if the server panics; the one loaded at boot stays. If it was "
-                          "you:  arx protect modules unlock --minutes 10  and restart kdump (systemctl restart kdump, "
-                          "or kdump-tools)"),
+                "detail": tr("the kernel refused {who} loading a crash kernel (kdump) from {place} without an open "
+                             "window; {now}", who=who, place=place, now=now),
+                "why": tr("the crash kernel is what runs if the server panics. If it was you, or an update that "
+                          "restarted kdump:  arx protect modules unlock --minutes 10  and then systemctl restart kdump "
+                          "(kdump-tools on Debian and Ubuntu)"),
                 "fp_key": f"kernel_code_denied|kdump|{key}"}
     return {"sev": "crit", "kind": "kernel_code_denied", "target": target,
             "detail": tr("the kernel refused {who} loading a kernel for kexec from {place} without an open window",

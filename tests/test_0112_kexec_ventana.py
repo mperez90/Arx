@@ -362,7 +362,10 @@ class Told(unittest.TestCase):
         self.assertEqual(intrusion.actor_of(f)[0], "ana")
 
     def test_the_crash_kernel_says_how_to_reload_it(self):
-        f = m.findings([self.ev(kind="kdump", unit="kdump-tools.service")])[0]
+        for loaded, words in (("1", "sigue el que estaba"), ("0", "no guardará el volcado")):
+            with mock.patch.object(m, "_first_line", lambda path: loaded):
+                f = m.findings([self.ev(kind="kdump", unit="kdump-tools.service")])[0]
+            self.assertIn(words, f["detail"])
         self.assertEqual((f["sev"], f["kind"]), ("high", "kernel_code_denied"))
         self.assertIn("kdump-tools", f["why"])
         self.assertEqual(m.findings([self.ev(kind="kdump", decision="allowed", unit="kdump-tools.service")]), [])
