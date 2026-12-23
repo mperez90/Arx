@@ -555,6 +555,15 @@ class Secrets(Isolated):
         self.assertIsNotNone(st["files"][path]["blob"])          # without the secret, copied again
         self.assertFalse(any(b"Hunter" in (p.read_bytes()) for p in (config.state_dir() / actionlog.VAULT).iterdir()))
 
+    def test_a_binary_is_not_read_for_secrets_and_the_reading_has_a_budget(self):
+        from arx import redact
+        with mock.patch.object(redact, "scrub", side_effect=AssertionError("read")):
+            self.assertFalse(actionlog.has_secret(b"\x7fELF\x00\x01password=hunter22"))
+        actionlog._secret_left[0] = 0.0
+        self.assertTrue(actionlog.has_secret(b"plain text"))      # past the budget: not copied
+        actionlog._secret_left[0] = actionlog.SECRET_SCAN_S
+        self.assertFalse(actionlog.has_secret(b"plain text"))
+
     def test_keys_are_compared_without_a_copy(self):
         st = {"started": T0}
         path = "/home/a/.ssh/authorized_keys"
