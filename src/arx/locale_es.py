@@ -10713,20 +10713,34 @@ ES = {
         "ya contenido: {who} está sin salida a la red",
     "{quota}: {n} of {limit}":
         "{quota}: {n} de {limit}",
-    "{who}: added to one single containment of its own (arx undo {fp}) · {done}":
-        "{who}: va a una sola contención suya (arx undo {fp}) · {done}",
+    "{who}: added to one single containment of its own (arx undo {fp}; only this: arx undo {own}) · {done}":
+        "{who}: va a una sola contención suya (arx undo {fp}; solo esto: arx undo {own}) · {done}",
+    "actions on what is of unknown origin": "acciones sobre lo que no se sabe de quién es",
+    "you released this on {at}, together with other things of {who}: only watching it until {until} UTC. Anything new is contained as always":
+        "soltaste esto el {at}, junto con otras cosas de {who}: solo se vigila hasta el {until} UTC. Lo nuevo se contiene como siempre",
+    "released: {detail}": "soltado: {detail}",
+    "noted: {detail}. Its processes are also part of something else, and stay contained":
+        "apuntado: {detail}. Sus procesos son también parte de otra cosa, y siguen contenidos",
+    " · {who} stays frozen whole because of something else: arx undo {fp} releases it":
+        " · {who} sigue con todo congelado por otra cosa: arx undo {fp} lo suelta",
+    " and {n} more": " y {n} más",
+    " · it held: {what}. If any of it comes back, new, it is contained again":
+        " · reunía: {what}. Si algo de eso vuelve, nuevo, se contiene otra vez",
+    "Released together with everything else of whoever did it (for one day, and only that):":
+        "Soltado junto con todo lo demás de quien lo hizo (durante un día, y solo eso):",
+    "  {bfp}  until {until} UTC  {who}  {detail}": "  {bfp}  hasta {until} UTC  {who}  {detail}",
     "{who}: {n} process(es) contained together":
         "{who}: {n} proceso(s) contenidos juntos",
     "{who} frozen whole: clear signs of an attack":
         "{who}, todo congelado: señales claras de ataque",
     "{who} could not be frozen whole":
-        "no se pudo congelar entero a {who}",
+        "{who}: no se pudo congelar entero",
     "{who} frozen whole for {m} min (arx undo {fp} releases it)":
         "{who}, todo congelado {m} min (arx undo {fp} lo suelta)",
     "{who} is not frozen whole: {why}":
         "{who} no se congela entero: {why}",
-    "you already released {who} whole: only its flagged processes":
-        "ya soltaste entero a {who}: solo sus procesos señalados",
+    "you already released {who} whole today, with this in it: only its flagged processes":
+        "ya soltaste hoy entero a {who}, con esto dentro: solo sus procesos señalados",
     "an ordinary account opening one port after another":
         "una cuenta corriente que abre un puerto tras otro",
     "its processes are not all from one single origin":

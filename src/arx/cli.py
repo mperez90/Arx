@@ -788,6 +788,8 @@ def cmd_undo(args: argparse.Namespace) -> int:
             until = tr("until you decide") if not it.get("until") else tr("until {t} UTC", t=str(it["until"])[11:16])
             print(tr("  {id}  {kind:<14} {detail}  ·  {until}", id=printable(it["id"]), kind=names[it["kind"]],
                      detail=printable(str(it.get("detail") or "")), until=until))
+            for m in (it.get("holds") or [])[:12]:
+                print(f"      · {printable(m['id'])}  {printable(str(m.get('detail') or ''))}")
         print(tr("\nUndo one with:  arx undo <id>"))
         return 0
     if not _authorized("decide", "undo"):

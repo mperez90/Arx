@@ -195,13 +195,19 @@ def decisions_cmd(forget: str | None) -> int:
         ok = decisions.forget(forget)
         print(tr("✓ forgotten: Arx will act again on that behavior") if ok else tr("nothing with that fingerprint"))
         return 0 if ok else 1
-    rows = decisions.listed()
-    if not rows:
+    rows, whole = decisions.listed(), decisions.released_list()
+    if not rows and not whole:
         print(tr("You have not reverted anything Arx remembers."))
         return 0
     for r in rows:
         print(tr("  {bfp}  {at}  by {by}  ×{n}  {detail}", bfp=r["bfp"], at=str(r.get("at", ""))[:16], by=r.get("by"),
                  n=r.get("n", 1), detail=printable(str(r.get("detail") or ""))[:100]))
+    if whole:
+        from arx.ai import usage
+        print(tr("Released together with everything else of whoever did it (for one day, and only that):"))
+        for r in whole:
+            print(tr("  {bfp}  until {until} UTC  {who}  {detail}", bfp=r["bfp"], until=str(r.get("expires", ""))[:16],
+                     who=printable(usage.who_text(r["who"])), detail=printable(str(r.get("detail") or ""))[:100]))
     print(tr("\nTo have Arx act again on one:  arx ai decisions --forget <fingerprint>"))
     return 0
 

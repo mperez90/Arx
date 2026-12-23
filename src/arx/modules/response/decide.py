@@ -248,6 +248,12 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             status = tr("you reverted this same behavior on {at}: watching it, not acting again on my own. To have "
                         "Arx act again:  arx ai decisions --forget {bfp}", at=str(rev.get("at"))[:16],
                         bfp=finding.get("bfp"))
+        elif tier == 1 and (rev := actors.released_by_you(finding)):
+            outcome["tier"] = 0
+            outcome["released_before"] = rev.get("at")
+            status = tr("you released this on {at}, together with other things of {who}: only watching it until {until} "
+                        "UTC. Anything new is contained as always", who=actors.actor_key_text(actors.actor_key(finding)),
+                        at=str(rev.get("at"))[:16].replace("T", " "), until=str(rev.get("expires"))[:16].replace("T", " "))
         elif tier == 1 and enforce and finding.get("kind") in _base.NET_ORIGIN_KINDS \
                 and (finding.get("target") or {}).get("ip") \
                 and (entry.get("blocked_before") or netmem.repeat_ttl((finding.get("target") or {})["ip"], now) > _base.DEFAULT_TTL_MIN) \
@@ -319,7 +325,7 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             # texto dice qué cupo se agotó (antes nombraba la IP, como si ella lo hubiera gastado). El de un actor no
             # deja de contenerlo: lo que siga haciendo va a una sola contención suya
             over = None
-            if brk["quota"] in ("actor", "origin"):
+            if brk["quota"] in ("actor", "origin", "unknown"):
                 with config.released():   # 04-M2
                     over = actors.contain_actor(finding, cfg, now)
             if over:

@@ -15,7 +15,8 @@ La contención del actor nunca corta nada que ese actor no pudiera cortar por su
   · un servicio, una cuenta de servicio, quien administra, root: sus procesos señalados, uno a uno, nunca el servicio ni
     sus sesiones.
 Nunca se congela entera a quien administra (ni si no se sabe), una cuenta con una sesión de administración abierta,
-la sesión desde la que corre Arx, lo marcado fuera de límites, ni a quien tú ya soltaste.
+la sesión desde la que corre Arx, ni lo marcado fuera de límites. Lo que sueltas entero se recuerda un día, cosa a cosa y
+con sus procesos: algo nuevo de ese actor se contiene otra vez.
 """
 from __future__ import annotations
 
@@ -28,7 +29,7 @@ from arx.i18n import tr
 from arx.modules import actorkey, procsig, vitals
 from arx.modules.response import _base, actuators, blocking, confinement, freezer, intents, policy, tier1
 
-ACTOR_UNKNOWN = "?"
+ACTOR_UNKNOWN = "?"        # y lo que empieza por ella: lo que sí se sabe de algo cuyo autor no se sabe
 ACTOR_UID_MIN = 1000      # por debajo, cuentas del sistema: nunca se congelan enteras
 ACTOR_PIDS_MAX = 64       # procesos de un hallazgo que se miran para saber de quién es
 MEMBERS_MAX = 128         # comportamientos que recuerda una contención: soltarla es soltarlos todos
@@ -40,8 +41,8 @@ _UNIT_KINDS = frozenset({"exfiltration", "injected_library", "sensitive_read", "
 
 # ── quién es ─────────────────────────────────────────────────────────────────
 def actor_of(finding: dict | None) -> dict:
-    """{key, type, name, uid, cgroup, proven, pids} del actor de un hallazgo; `key` es «?» si no se puede saber. Se
-    calcula una vez por decisión: al contener un proceso cambia de cgroup."""
+    """{key, type, name, uid, cgroup, proven, pids} del actor de un hallazgo; `key` empieza por «?» si no se puede saber.
+    Se calcula una vez por decisión: al contener un proceso cambia de cgroup."""
     f = finding if isinstance(finding, dict) else {}
     hit = f.get("_actor")
     if isinstance(hit, dict) and hit.get("key"):
@@ -50,7 +51,7 @@ def actor_of(finding: dict | None) -> dict:
         a = _actor_resolve(f)
     except Exception as _err:  # noqa: BLE001 - sin saber quién, cuenta en el cupo de lo desconocido
         vitals.swallowed("response.actors.of", _err)
-        a = _actor_unknown()
+        a = _actor_unknown(f)
     if finding is not None:
         finding["_actor"] = a
     return a
@@ -60,16 +61,38 @@ def actor_key(finding: dict | None) -> str:
     return actor_of(finding)["key"]
 
 
+def unknown(key: str | None) -> bool:
+    return str(key or ACTOR_UNKNOWN).startswith(ACTOR_UNKNOWN)
+
+
 def actor_spender(finding: dict) -> str:
     """A la cuenta de quién va lo que cuesta juzgar este hallazgo: su actor o, si lo que hay es un origen de red, su
     dirección (en IPv6, su /64)."""
     ip = (finding.get("target") or {}).get("ip") if isinstance(finding.get("target"), dict) else None
     k = ACTOR_UNKNOWN if ip and finding.get("kind") in _base.NET_ORIGIN_KINDS else actor_key(finding)
-    return f"ip:{blocking._quota_key(ip)}" if ip and k == ACTOR_UNKNOWN else k
+    if unknown(k):   # lo desconocido, junto: nadie reparte su gasto entre muchos nombres
+        return f"ip:{blocking._quota_key(ip)}" if ip else ACTOR_UNKNOWN
+    return k
 
 
-def _actor_unknown() -> dict:
-    return {"key": ACTOR_UNKNOWN, "type": "unknown", "name": ACTOR_UNKNOWN, "proven": False, "pids": []}
+def _actor_unknown(f: dict) -> dict:
+    """Sin autor: cada cosa lleva su cuenta por lo que sí se sabe de ella (quien lanzó el proceso, si vive; el fichero, por
+    su inodo; si no, su clase), para que unas no dejen sin respuesta a otras."""
+    t = f.get("target") if isinstance(f.get("target"), dict) else {}
+    for pid in (t.get("ppid"), t.get("parent")):
+        a = actor_of_pid(pid) if isinstance(pid, int) and not isinstance(pid, bool) and pid > 1 else None
+        if a and (a["type"] == "container" or a.get("uid")):   # no un servicio de root: cron lanza lo de todos
+            return {**a, "proven": False, "pids": []}
+    key = f"{ACTOR_UNKNOWN}kind:{f.get('kind') or ''}"
+    for path in (t.get("exe"), t.get("path"), t.get("file")):
+        try:
+            st = os.lstat(path) if isinstance(path, str) and path.startswith("/") else None
+        except OSError:
+            continue
+        if st:
+            key = f"{ACTOR_UNKNOWN}file:{st.st_dev:x}:{st.st_ino}"
+            break
+    return {"key": key, "type": "unknown", "name": ACTOR_UNKNOWN, "proven": False, "pids": []}
 
 
 def _actor_account(uid=None, name: str | None = None, cgroup: str | None = None, proven: bool = False,
@@ -171,10 +194,10 @@ def _actor_resolve(f: dict) -> dict:
             owner = None
         return {**next((a for a in found.values() if a.get("uid") == owner), next(iter(found.values()))),
                 "proven": False}
-    return _actor_from_text(t)
+    return _actor_from_text(t) or _actor_unknown(f)
 
 
-def _actor_from_text(t: dict) -> dict:
+def _actor_from_text(t: dict) -> dict | None:
     """Sin proceso vivo: lo que el sensor apuntó. Vale para llevar la cuenta, nunca para congelar a nadie."""
     from arx.modules import containers, provenance
     box = t.get("container") if isinstance(t.get("container"), dict) else None
@@ -199,7 +222,7 @@ def _actor_from_text(t: dict) -> dict:
                 continue
             if owner:
                 return _actor_account(uid=owner)
-    return _actor_account(uid=0, name="root") if user == "root" else _actor_unknown()
+    return _actor_account(uid=0, name="root") if user == "root" else None
 
 
 def actor_text(a: dict) -> str:
@@ -273,17 +296,59 @@ def _held_alone(finding: dict) -> dict | None:
     return hits[0] if hits and all(hits) else None
 
 
-def _member(finding: dict) -> dict:
-    return {k: v for k, v in (("bfp", blocking._bfp(finding)), ("kind", finding.get("kind")), ("sev", finding.get("sev")),
-                              ("detail", str(finding.get("detail") or "")[:200])) if v}
+def _member(finding: dict, rv: dict | None = None, a: dict | None = None) -> dict:
+    """Lo que una contención recuerda de cada hallazgo que reúne: su comportamiento, la huella de su aviso, de quién es,
+    sus procesos y, de lo que va sin red, su parte (`rv`: lo que acaba de registrar el respondedor)."""
+    a, rv = a or actor_of(finding), rv or {}
+    births = rv.get("births") if isinstance(rv.get("births"), dict) else {}
+    procs = [[p, births[str(p)]] for p in rv.get("pids") or [] if str(p) in births] or _procs_of(finding, a)
+    part = {"scopes": _scope_paths(rv), "units": [u.get("path") for u in rv.get("units") or [] if isinstance(u, dict)],
+            "stopped": list(rv.get("stopped") or []), "frozen_cgroups": list(rv.get("frozen_cgroups") or [])} \
+        if rv.get("tool") == "confine" else None
+    return {k: v for k, v in (("bfp", blocking._bfp(finding)), ("fp", policy.fingerprint(finding)), ("who", a["key"]),
+                              ("kind", finding.get("kind")), ("sev", finding.get("sev")), ("procs", procs),
+                              ("part", part), ("detail", str(finding.get("detail") or "")[:200])) if v}
+
+
+def _procs_of(finding: dict, a: dict) -> list[list[int]]:
+    return [list(x) for x in a.get("pids") or _actor_live(finding)]
 
 
 def _add_member(b: dict, m: dict) -> bool:
+    """Añade `m`, o junta sus procesos con los que ya tenía. False si no cambia nada."""
     also = b.get("also") or []
-    if not m.get("bfp") or any(x.get("bfp") == m["bfp"] for x in also) or len(also) >= MEMBERS_MAX:
+    if not m.get("bfp"):
         return False
-    b["also"] = [*also, m]
+    old = next((x for x in also if (x.get("bfp"), x.get("fp")) == (m["bfp"], m.get("fp"))), None)
+    if old is None:
+        if len(also) >= MEMBERS_MAX:
+            return False
+        b["also"] = [*also, m]
+        return True
+    new = dict(old)
+    if m.get("cause"):
+        new["cause"] = True
+    new["procs"] = [list(p) for p in dict.fromkeys(tuple(p) for p in [*(old.get("procs") or []), *(m.get("procs") or [])])
+                    ][-4 * ACTOR_PIDS_MAX:]
+    if m.get("part"):
+        new["part"] = {k: list(dict.fromkeys([*((old.get("part") or {}).get(k) or []), *v])) for k, v in m["part"].items()}
+    if new == {"procs": [], **old}:
+        return False
+    b["also"] = [new if x is old else x for x in also]
     return True
+
+
+def released_by_you(finding: dict, a: dict | None = None) -> dict | None:
+    """¿Soltaste hoy la contención de su actor con esto mismo dentro? Con señales inequívocas de ataque, solo si son los
+    mismos procesos."""
+    from arx.ai import decisions
+    a = a or actor_of(finding)
+    try:
+        return decisions.released(a["key"], blocking._bfp(finding), finding.get("sev"), _procs_of(finding, a),
+                                  exact=clear_harm(finding))
+    except Exception as _err:  # noqa: BLE001 - sin memoria legible se actúa como siempre
+        vitals.swallowed("response.actors.released", _err)
+        return None
 
 
 def join_covering(blk: dict, finding: dict) -> None:
@@ -313,16 +378,17 @@ def _unit_confined(unit: str) -> bool:
 
 def contain_actor(finding: dict, cfg: dict | None = None, now=None) -> tuple[str, dict | None] | None:
     """Lo que toca hacer con un hallazgo de un actor que ya agotó su cupo: (estado, reversión), o None si solo se
-    observa (no se sabe quién es, o es un puerto nuevo sin señales de daño)."""
+    observa (no se sabe quién es, o es un puerto nuevo sin señales de daño). Lo que se contiene por el fichero o la unidad
+    no necesita saber de quién es."""
     a = actor_of(finding)
     kind = finding.get("kind")
-    if a["key"] == ACTOR_UNKNOWN:
-        return None
     t = finding.get("target") if isinstance(finding.get("target"), dict) else {}
     if kind in _UNIT_KINDS and _unit_confined(str(t.get("unit") or "")):
         return tr("already contained: {who} has no outbound network", who=tr("the service {name}", name=t["unit"])), None
     if kind in _FILE_KINDS or kind in _UNIT_KINDS or kind == "canary":
         return tier1._execute_tier1(finding, cfg)
+    if a["type"] == "unknown":
+        return None
     if (own := _held_alone(finding)):   # no se mete dos veces: soltar lo del actor no lo toca, y soltar lo suyo lo suelta
         join_covering(own, finding)
         status, revert, work = tr("already contained by itself (arx undo {fp})", fp=own.get("fp")), None, None
@@ -333,9 +399,10 @@ def contain_actor(finding: dict, cfg: dict | None = None, now=None) -> tuple[str
         status, revert = tier1._execute_tier1(work, cfg)
     if revert:
         _actor_fold(work, finding, a, now)
-        status = tr("{who}: added to one single containment of its own (arx undo {fp}) · {done}", who=actor_text(a),
-                    fp=_actor_fp(a, revert.get("tool") == "confine"), done=status)
-    whole = _freeze_actor(a, finding, cfg, now) if clear_harm(finding) else None
+        status = tr("{who}: added to one single containment of its own (arx undo {fp}; only this: arx undo {own}) · {done}",
+                    who=actor_text(a), fp=_actor_fp(a, revert.get("tool") == "confine"), own=policy.fingerprint(finding),
+                    done=status)
+    whole = _freeze_actor(a, [finding], cfg, now) if clear_harm(finding) else None
     return (f"{status} · {whole}" if whole else status), revert
 
 
@@ -413,7 +480,8 @@ def _actor_fold(work: dict, finding: dict, a: dict, now=None, rest: bool = False
                     for k in ("expires_at", "exp_o"):
                         if b.get(k) is not None:
                             base[k] = b[k]
-            _add_member(base, _member(finding))
+            if not rest:
+                _add_member(base, _member(finding, rv, a))
             base["detail"] = tr("{who}: {n} process(es) contained together", who=actor_text(a), n=base["n"])
         blocking._save_blocks(keep)
 
@@ -463,13 +531,18 @@ def _freeze_finding(a: dict) -> dict:
             "detail": tr("{who} frozen whole: clear signs of an attack", who=actor_text(a))}
 
 
-def _actor_mark(fp: str, a: dict) -> None:
+def _actor_mark(fp: str, a: dict, causes: list[dict]) -> None:
+    members = [{**_member(c, a=a), "cause": True} for c in causes]
     with config.locked():
-        blocks = blocking._load_blocks()
+        blocks, changed = blocking._load_blocks(), False
         for b in blocks:
             if b.get("fp") == fp and not b.get("intent"):
+                changed |= b.get("actor") != a["key"]
                 b["actor"] = a["key"]
-        blocking._save_blocks(blocks)
+                if (b.get("revert") or {}).get("tool") in _WHOLE:
+                    changed |= any([_add_member(b, m) for m in members])
+        if changed:
+            blocking._save_blocks(blocks)
 
 
 def _actor_oob(a: dict, cfg: dict | None) -> bool:
@@ -543,17 +616,22 @@ def _operator_inside(uid: int) -> bool:
     return False
 
 
-def _freeze_actor(a: dict, finding: dict, cfg: dict | None, now=None) -> str | None:
-    """Congela al actor entero si se puede; la frase para el estado."""
+_WHOLE = ("acct_freeze", "ctr_freeze")
+
+
+def _freeze_actor(a: dict, causes: list[dict], cfg: dict | None, now=None) -> str | None:
+    """Congela al actor entero si se puede; la frase para el estado. `causes`: los hallazgos por los que se hace, que
+    quedan apuntados con ella (si la sueltas, solo algo distinto lo vuelve a congelar ese día)."""
     if not _base._is_linux_root():
         return None
     f = _freeze_finding(a)
     fp = policy.fingerprint(f)
-    if any(b.get("fp") == fp and not b.get("intent") and (b.get("revert") or {}).get("tool") in ("acct_freeze", "ctr_freeze")
+    if any(b.get("fp") == fp and not b.get("intent") and (b.get("revert") or {}).get("tool") in _WHOLE
            for b in blocking._load_blocks()):
+        _actor_mark(fp, a, causes)
         return None
-    if blocking._reverted_by_you(f):
-        return tr("you already released {who} whole: only its flagged processes", who=actor_text(a))
+    if causes and all(released_by_you(c, a) for c in causes):
+        return tr("you already released {who} whole today, with this in it: only its flagged processes", who=actor_text(a))
     if (why := why_not_whole(a, cfg)):
         return tr("{who} is not frozen whole: {why}", who=actor_text(a), why=why)
     if a["type"] == "container":
@@ -562,7 +640,7 @@ def _freeze_actor(a: dict, finding: dict, cfg: dict | None, now=None) -> str | N
         done = _freeze_account(f, a, now)
     if not done:
         return tr("{who} could not be frozen whole", who=actor_text(a))
-    _actor_mark(fp, a)
+    _actor_mark(fp, a, causes)
     _base.record({"kind": "actor_frozen", "sev": "high", "detail": f["detail"], "actor": a["key"], "fp": fp})
     return tr("{who} frozen whole for {m} min (arx undo {fp} releases it)", who=actor_text(a), m=_base.DEFAULT_TTL_MIN, fp=fp)
 
@@ -649,15 +727,119 @@ def extend_frozen_accounts(now=None) -> int:
 
 
 def thaw_account(user: str) -> str | None:
-    """Suelta las sesiones congeladas de una cuenta (al desbloquearla): sus procesos señalados siguen retenidos."""
+    """Suelta las sesiones congeladas de una cuenta y lo demás suyo que se paró con ellas (al desbloquearla): sus procesos
+    señalados siguen retenidos."""
+    from arx.ai import decisions
     with config.locked():
         blocks = blocking._load_blocks()
-        mine = [b for b in blocks if not b.get("intent") and (b.get("revert") or {}).get("tool") == "acct_freeze"
-                and b["revert"].get("user") == user]
-        done = [d for b in mine if (d := actuators._apply_revert(b["revert"]))]
-        if len(done) == len(mine) and mine:
-            blocking._save_blocks([b for b in blocks if b not in mine])
-    return done[0] if done else None
+        mine = [b for b in blocks if not b.get("intent") and (
+            (b.get("revert") or {}).get("tool") == "acct_freeze" and b["revert"].get("user") == user
+            or b.get("rest") and b.get("actor") == f"user:{user}")]
+        done = [(b, d) for b in mine if (d := actuators._apply_revert(b["revert"]))]
+        if done:
+            gone = [b for b, _d in done]
+            blocking._save_blocks([b for b in blocks if b not in gone])
+            decisions.record_released([m for b in gone for m in b.get("also") or []], "unlock")
+    return next((d for b, d in done if not b.get("rest")), None)
+
+
+# ── soltar solo una cosa de las que reúne ────────────────────────────────────
+def release_member(ref: str) -> tuple[bool, str] | None:
+    """Suelta lo de UN aviso (por su huella) de la contención de su actor: sus procesos, y la congelación entera si era lo
+    único que la causaba; lo demás sigue contenido. None si ninguna contención de actor lo reúne. Lo que nombras tú se
+    recuerda como cualquier otra cosa que deshaces."""
+    if len(ref) < 6:
+        return None
+    with config.locked():
+        blocks = blocking._load_blocks()
+        named = {m["fp"]: m for b in blocks if b.get("actor") and not b.get("intent") for m in b.get("also") or []
+                 if str(m.get("fp") or "").startswith(ref)}
+        if not named:
+            return None
+        if len(named) > 1:
+            return False, tr("several actions match {q}: be more specific", q=ref)
+        (fp, m), = named.items()
+        keep, done, failed, whole = [], [], 0, None
+        for b in blocks:
+            mine = [x for x in b.get("also") or [] if x.get("fp") == fp] if b.get("actor") and not b.get("intent") else []
+            if not mine:
+                keep.append(b)
+                continue
+            others = [x for x in b["also"] if x.get("fp") != fp]
+            rv = b["revert"]
+            if rv.get("tool") in _WHOLE and not (mine[0].get("cause") and not any(x.get("cause") for x in others)):
+                whole, go = b, None                                        # congelado entero por otra cosa
+            elif not others or rv.get("tool") in _WHOLE:
+                go = rv
+            else:
+                go = _part_of(rv, mine[0], others)
+            if go and not (d := actuators._apply_revert(go)):
+                failed += 1
+                keep.append(b)
+                continue
+            if go:
+                done.append(d)
+            if go is not rv:
+                keep.append({**b, "also": others, "revert": _without(rv, go) if go else rv})
+        if rests := [b for b in keep if b.get("rest") and b.get("actor") == m.get("who")]:
+            if not any(b.get("actor") == m.get("who") and (b.get("revert") or {}).get("tool") in _WHOLE for b in keep):
+                for b in rests:   # se paró al congelar la cuenta entera, que ya no lo está
+                    if d := actuators._apply_revert(b["revert"]):
+                        keep.remove(b)
+                        done.append(d)
+        blocking._save_blocks(keep)
+        blocking._note_reverted([{k: v for k, v in m.items() if k != "who"}], "undo")
+    if failed and not done:
+        return False, tr("the revert of that block is not valid: it stays in force")
+    _base.record({"kind": "block_lifted", "detail": m.get("detail"), "by": "operator", "reverted": done})
+    msg = tr("released: {detail}", detail=m.get("detail")) if done else \
+        tr("noted: {detail}. Its processes are also part of something else, and stay contained", detail=m.get("detail"))
+    if whole:
+        msg += tr(" · {who} stays frozen whole because of something else: arx undo {fp} releases it",
+                  who=actor_key_text(whole.get("actor")), fp=str(whole.get("fp"))[:10])
+    return True, msg
+
+
+def _part_of(rv: dict, m: dict, others: list[dict]) -> dict | None:
+    """La parte de la reversión que es solo de `m` (lo que también sea de otro sigue), o None si no hay."""
+    if rv.get("tool") == "confine":
+        part = m.get("part") or {}
+        shared = {k: {x for o in others for x in (o.get("part") or {}).get(k) or []} for k in part}
+        mine = {k: [x for x in v if x not in shared[k]] for k, v in part.items()}
+        out = {**{k: v for k, v in rv.items() if k != "templates"}, "units": [u for u in rv.get("units") or [] if u.get("path") in mine.get("units", ())],
+               "scopes": [s for s in rv.get("scopes") or [] if s.get("path") in mine.get("scopes", ())],
+               "stopped": [p for p in rv.get("stopped") or [] if p in mine.get("stopped", ())],
+               "frozen_cgroups": [c for c in rv.get("frozen_cgroups") or [] if c in mine.get("frozen_cgroups", ())]}
+        return out if any(out[k] for k in part) else None
+    kept = {tuple(p) for o in others for p in o.get("procs") or []}
+    births = rv.get("births") or {}
+    go = [p for p, b in m.get("procs") or [] if p in (rv.get("pids") or []) and births.get(str(p)) == b and (p, b) not in kept]
+    if not go:
+        return None
+    cells = [c for c in rv.get("frozen") or [] if set(freezer._cell_procs(c)) & set(go)]
+    return {**rv, "pids": go, "births": {str(p): births[str(p)] for p in go},
+            "origins": {k: v for k, v in (rv.get("origins") or {}).items() if int(k) in go}, "frozen": cells,
+            "shared": [c for c in cells if set(freezer._cell_procs(c)) - set(go)]}
+
+
+def _without(rv: dict, go: dict) -> dict:
+    if rv.get("tool") == "confine":
+        out = {**rv, **{k: [x for x in rv.get(k) or [] if x not in (go.get(k) or [])]
+                        for k in ("units", "scopes", "stopped", "frozen_cgroups")}}
+        return {**out, "stopped_exes": {k: v for k, v in (rv.get("stopped_exes") or {}).items() if int(k) in out["stopped"]}}
+    return _join_stopped({**rv, "pids": [p for p in rv.get("pids") or [] if p not in go["pids"]]}, {})
+
+
+def lifted_text(blocks: list[dict]) -> str:
+    """Lo más grave que reunían las contenciones de actor que acabas de soltar, para que lo sepas."""
+    rank = {"crit": 0, "high": 1}
+    seen = {m.get("detail"): m for b in blocks if b.get("actor") for m in b.get("also") or [] if m.get("detail")}
+    worst = sorted(seen.values(), key=lambda m: rank.get(m.get("sev"), 2))
+    if not worst:
+        return ""
+    more = tr(" and {n} more", n=len(worst) - 4) if len(worst) > 4 else ""
+    return tr(" · it held: {what}. If any of it comes back, new, it is contained again",
+              what="; ".join(str(m["detail"]) for m in worst[:4]) + more)
 
 
 def sweep_frozen_accounts() -> list[dict]:
@@ -700,7 +882,10 @@ def hold_account(user: str, findings: list[dict], cfg: dict | None = None, now=N
             continue
         if (got := contain_actor(f, cfg, now)) and got[1]:
             done.append(got[0])
-    if (w := _freeze_actor(a, {}, cfg, now)):
+    causes = [f for f in findings[:16] if f.get("kind")] or [
+        {"kind": "intrusion", "sev": "crit", "detail": tr("intrusion confirmed on {user}", user=user),
+         "target": {"user": user}}]
+    if (w := _freeze_actor(a, causes, cfg, now)):
         done.append(w)
     return " · ".join(dict.fromkeys(done))[:1200]
 

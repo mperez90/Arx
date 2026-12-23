@@ -284,7 +284,7 @@ def _context(lead: dict, outcome: dict, base: dict | None, cfg: dict) -> dict:
     t = lead.get("target") if isinstance(lead.get("target"), dict) else {}
     ctx: dict = {"bfp": lead.get("bfp")}
     rev = decisions.still_reverted(lead.get("bfp"), lead.get("sev"))
-    if rev:
+    if rev or (rev := response.released_by_you(lead)):
         ctx["reverted"] = rev.get("at")
     try:
         ctx["protected"] = response.protected_reason({**lead, "decided": True}, cfg)

@@ -360,7 +360,8 @@ def _release_cells(revert: dict) -> set[int]:
     origins = revert.get("origins") if isinstance(revert.get("origins"), dict) else {}
     cells = [c for c in revert.get("frozen") or [] if isinstance(c, str) and _ours_frozen_path(c)]
     for cell in cells:
-        _freeze_cgroup(cell, False)
+        if cell not in (revert.get("shared") or ()):   # con procesos que siguen retenidos: salen los demás, sin descongelarla
+            _freeze_cgroup(cell, False)
     ended: set[int] = set()
     for key, origin in origins.items():
         b = births.get(key)

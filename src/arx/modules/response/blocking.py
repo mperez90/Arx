@@ -128,6 +128,8 @@ def _reverted_by_you(finding: dict) -> dict | None:
     """E5: ¿revertiste tú este mismo comportamiento (misma huella, gravedad no mayor)?"""
     from arx.ai import decisions
     from arx.ai import fingerprint as bfp
+    if finding.get("kind") == "actor_frozen":   # lo de un actor entero se recuerda por lo que lo causó (actors)
+        return None
     try:
         return decisions.still_reverted(bfp.of(finding), finding.get("sev"))
     except Exception as _err:  # noqa: BLE001 - sin memoria legible se actúa como siempre
@@ -159,13 +161,17 @@ def _bfp(finding: dict) -> str | None:
 
 def _note_reverted(blocks: list[dict], by: str) -> None:
     """E5: lo levantado por una persona queda en la memoria de decisiones, por su huella de comportamiento. Lo que
-    suelta el propio operador IA no es una decisión tuya: no se anota. De una contención que reúne varios (`also`, la de
-    un actor), todos: soltarla no puede dejar que cada uno vuelva a contenerse por su lado."""
+    suelta el propio operador IA no es una decisión tuya: no se anota. De lo que reúne una contención (`also`, la de un
+    actor) no has dicho nada, cosa a cosa: se recuerda un día y aparte (decisions.record_released)."""
     from arx.ai import corpus, decisions
     if by == "ai":
         return
+    if also := [{"who": b.get("actor"), **m} for b in blocks for m in b.get("also") or []]:
+        decisions.record_released(also, by)
     seen = set()
-    for b in [m for b in blocks for m in [*(b.get("also") or []), b]]:
+    for b in blocks:
+        if b.get("actor"):
+            continue
         h = b.get("bfp")
         if h and h not in seen:
             seen.add(h)
@@ -819,10 +825,11 @@ def unblock(query: str, now=None, by: str = "unblock", exact: bool = False) -> t
     b = lifted[0]
     _base.record({"kind": "block_lifted", "detail": b.get("detail"), "by": "operator",
             "reverted": dones[0] if len(dones) == 1 else dones})
+    held = actors.lifted_text(lifted)
     if len(lifted) < len(hits):
         return True, tr("block lifted: {detail} ({n} action(s) could not be reverted and stay in force)",
-                        detail=b.get("detail"), n=len(hits) - len(lifted))
-    return True, tr("block lifted: {detail}", detail=b.get("detail"))
+                        detail=b.get("detail"), n=len(hits) - len(lifted)) + held
+    return True, tr("block lifted: {detail}", detail=b.get("detail")) + held
 
 
 # ── deshacer (W0, 0.1.0): un solo sitio para todo lo que Arx hizo por su cuenta ─────────────────────────────────
@@ -846,8 +853,13 @@ def undoable(now=None) -> list[dict]:
         kind = "account" if _is_account_lock(b) else "confinement" if revert.get("tool") == "confine" else "block"
         item = {"id": str(b.get("fp") or "")[:10], "kind": kind, "detail": b.get("detail"),
                 "since": b.get("applied_at"), "until": None if held else b.get("expires_at")}
+        if b.get("actor") and (parts := [{"id": str(m["fp"])[:10], "detail": m.get("detail")}
+                                         for m in b.get("also") or [] if m.get("fp")]):
+            item["holds"] = parts   # cada cosa que reúne se puede soltar sola, por la huella de su aviso
         if kind == "block" and b.get("fp") and (prev := seen.get(str(b["fp"]))):
             prev["actions"] += 1  # B85: las acciones de un mismo hallazgo se deshacen juntas
+            if more := [m for m in item.get("holds") or [] if m not in (prev.get("holds") or [])]:
+                prev["holds"] = [*(prev.get("holds") or []), *more]
             if revert.get("ip") and not prev.get("ip"):
                 prev["ip"] = str(revert["ip"])
             continue
@@ -886,7 +898,7 @@ def release_confinement(fp_prefix: str, now=None) -> tuple[bool, str]:
     if b.get("fp"):
         accounts_lock._mark_cleared(b["fp"], now)
     _base.record({"kind": "confinement_lifted", "detail": b.get("detail"), "by": "operator", "reverted": done})
-    return True, tr("confinement lifted: {detail}", detail=b.get("detail"))
+    return True, tr("confinement lifted: {detail}", detail=b.get("detail")) + actors.lifted_text([b])
 
 
 def undo(ref: str, now=None) -> tuple[bool, str]:
@@ -898,7 +910,7 @@ def undo(ref: str, now=None) -> tuple[bool, str]:
     exact = [i for i in items if i["id"] == ref or i.get("user") == ref or i.get("ip") == ref]
     hits = exact or [i for i in items if i["kind"] != "quarantine" and i["id"].startswith(ref)]
     if not hits:
-        return False, tr("nothing Arx did matches {q}", q=ref)
+        return actors.release_member(ref) or (False, tr("nothing Arx did matches {q}", q=ref))
     if len(hits) > 1:
         return False, tr("several actions match {q}: be more specific", q=ref)
     it = hits[0]
@@ -1071,6 +1083,10 @@ def brake_state(now=None, sev: str | None = None, finding: dict | None = None, e
     n = _used([e for e in local if (e.get("actor") or actors.ACTOR_UNKNOWN) == actor], cls)
     if n >= limit:
         return {"quota": "actor", "actor": actor, "cls": cls, "n": n, "limit": limit}
+    if actors.unknown(actor):   # y todo lo desconocido junto, el del servidor: en el techo cuenta como uno
+        n, limit = sum(1 for e in local if actors.unknown(e.get("actor"))), _base.MAX_TIER1_PER_HOUR + reserve
+        if n >= limit:
+            return {"quota": "unknown", "actor": actor, "n": n, "limit": limit}
     origin = brake_origin(finding)
     # El límite por origen acota el daño de un falso positivo en algo LOCAL (una unidad, un programa, una cuenta). A la IP
     # de un atacante no se le aplica: volver a cortarla no añade riesgo, y frenarla dejaba sin contener la cuarta fase
@@ -1084,11 +1100,12 @@ def brake_state(now=None, sev: str | None = None, finding: dict | None = None, e
 
 def _total(local: list[dict]) -> int:
     """Lo que cuenta en el techo total: de cada actor, como mucho ACTOR_TOTAL (las entradas sin actor, de una versión
-    anterior, enteras)."""
+    anterior, enteras). Lo que no se sabe de quién es, junto."""
     by: dict[str, int] = {}
     for e in local:
         if e.get("actor"):
-            by[e["actor"]] = by.get(e["actor"], 0) + 1
+            k = actors.ACTOR_UNKNOWN if actors.unknown(e["actor"]) else e["actor"]
+            by[k] = by.get(k, 0) + 1
     return sum(min(n, _base.ACTOR_TOTAL) for n in by.values()) + sum(1 for e in local if not e.get("actor"))
 
 
@@ -1096,13 +1113,17 @@ def exhausted_quotas(now=None) -> list[dict]:
     """B3: los cupos agotados ahora (los de la red, los de cada actor y el techo de lo local), para status y Telegram."""
     entries = _action_entries(now)
     by: dict[tuple, int] = {}
+    lost = 0
     for e in entries:
         if e.get("actor") and e.get("cls") not in _base.OWN_QUOTAS:
             by[(e["actor"], e.get("cls"))] = by.get((e["actor"], e.get("cls")), 0) + 1
+            lost += actors.unknown(e["actor"])
     out = [{"quota": cls, "n": n, "limit": _base.CLASS_LIMIT[cls]} for cls in _base.OWN_QUOTAS
            if (n := _used(entries, cls)) >= _base.CLASS_LIMIT[cls]]
     out += [{"quota": "actor", "actor": a, "cls": c, "n": n, "limit": limit} for (a, c), n in by.items()
             if n >= (limit := _base.CLASS_LIMIT.get(c, _base.CLASS_LIMIT["other"]))]
+    if lost >= _base.MAX_TIER1_PER_HOUR:
+        out.append({"quota": "unknown", "n": lost, "limit": _base.MAX_TIER1_PER_HOUR})
     if (st := brake_state(now, entries=entries)):
         out.append(st)
     return out
@@ -1119,6 +1140,7 @@ _QUOTA_TEXT = {"ip": N_("blocks of addresses with verified evidence"),
                "flood": N_("brakes on connection floods"), "port": N_("actions on new ports"),
                "net": N_("other network actions"), "proc": N_("actions on processes"),
                "svc": N_("actions on services"), "other": N_("other actions"),
+               "unknown": N_("actions on what is of unknown origin"),
                "total": N_("automatic actions on this host")}
 
 

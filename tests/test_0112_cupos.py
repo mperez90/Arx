@@ -17,6 +17,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
+from arx.ai import corpus, decisions  # noqa: E402
 from arx.modules import admins, containers, intrusion, privwatch, procsig, proctable  # noqa: E402
 from arx.modules import response as r  # noqa: E402
 from arx.modules.response import actors  # noqa: E402
@@ -244,12 +245,17 @@ class TheQuotaIsOfWhoSpendsIt(Base):
         fs = [self.program(p, exe, harm=(f"señal {exe}",)) for p, exe in zip(pids, names)]
         for f in fs:
             self.assertIsNotNone(self.handle(dict(f)).get("revert"))
-        self.assertTrue(r.undo(b["fp"], NOW)[0])
+        with mock.patch.object(corpus, "label_by_behavior") as label:
+            self.assertTrue(r.undo(b["fp"], NOW)[0])
         n = len(self.signals)
         for f in fs:
             o = self.handle(dict(f), NOW + timedelta(minutes=2))
-            self.assertIn("revertiste", o["status"])
+            self.assertIn("soltaste esto", o["status"])
         self.assertEqual(self.signals[n:], [])
+        self.assertEqual(decisions.listed(), [])                # nada de eso lo has dado por normal
+        label.assert_not_called()
+        with mock.patch.object(decisions, "_now", lambda: datetime.now(timezone.utc) + timedelta(hours=25)):
+            self.assertIsNotNone(self.handle(dict(fs[0]), NOW + timedelta(minutes=3)).get("revert"))    # dura un día
 
     def test_what_is_already_held_by_itself_is_not_put_in_twice(self):
         cg = "system.slice/php8.4-fpm.service"
@@ -263,7 +269,8 @@ class TheQuotaIsOfWhoSpendsIt(Base):
         self.assertFalse([b for b in r._load_blocks() if b.get("actor")])
         self.assertEqual(self.signals[n:], [])
         self.assertTrue(r.undo(own["fp"], NOW)[0])
-        self.assertIn("revertiste", self.handle(dict(f), NOW + timedelta(minutes=2))["status"])
+        self.assertIn("soltaste esto", self.handle(dict(f), NOW + timedelta(minutes=2))["status"])
+        self.assertEqual([e["kind"] for e in decisions.listed()], ["cryptominer"])     # lo que nombraste, y solo eso
 
     def test_clear_signs_later_keep_it_past_its_time(self):
         cg = "system.slice/php8.4-fpm.service"
@@ -281,6 +288,64 @@ class TheQuotaIsOfWhoSpendsIt(Base):
         o = self.handle({"kind": "fileless_exec", "sev": "high", "detail": "x", "target": {"exe": "/gone", "pids": [4]}})
         self.assertIn("FRENO", o["status"])
         self.assertIsNone(o.get("revert"))
+
+    def test_some_unknown_things_do_not_leave_the_others_unanswered(self):
+        """Lo desconocido va por lo que se sepa de ello: agotar el cupo de una cosa no toca el de otra."""
+        d = os.path.dirname(os.environ["ARX_STATE_DIR"])
+        paths = [f"{d}/{n}" for n in ("uno", "dos")]
+        for p in paths:
+            open(p, "w").close()
+        real = os.lstat
+
+        def lstat(path, *a, **k):          # ficheros de root: su dueño no dice de quién son
+            st = real(path, *a, **k)
+            return mock.Mock(st_uid=0, st_dev=st.st_dev, st_ino=st.st_ino) if path in paths else st
+        fs = [{"kind": "processes", "sev": "high", "target": {"exe": p}} for p in paths]
+        with mock.patch.object(os, "lstat", lstat):
+            for _ in range(r.CLASS_LIMIT["proc"]):
+                r._note_action(NOW, finding={"kind": "processes", "target": {"exe": paths[0]}})
+            self.assertEqual(r.brake_state(NOW, "high", dict(fs[0]))["quota"], "actor")
+            self.assertIsNone(r.brake_state(NOW, "high", dict(fs[1])))
+            self.assertIsNone(r.brake_state(NOW, "high", {"kind": "fileless_exec", "target": {}}))
+            self.assertEqual({actors.actor_spender(dict(f)) for f in fs}, {"?"})     # el gasto de la IA, junto
+        self.assertTrue(all(k.startswith("?") for k in (actors.actor_key({"kind": "x"}), actors.actor_key(None))))
+
+    def test_all_the_unknown_together_has_a_limit_and_counts_as_one_for_the_server(self):
+        for i in range(r.MAX_TIER1_PER_HOUR):
+            self.assertIsNone(r.brake_state(NOW, "high", {"kind": "y", "target": {}}))
+            r._note_action(NOW, finding={"kind": f"x{i}", "target": {}})
+        st = r.brake_state(NOW, "high", {"kind": "y", "target": {}})
+        self.assertEqual((st["quota"], st["n"]), ("unknown", r.MAX_TIER1_PER_HOUR))
+        self.assertIsNone(r.brake_state(NOW, "crit", {"kind": "y", "target": {}}))
+        self.assertIn("no se sabe de quién es", r.quota_text(st))
+        self.assertIn("unknown", [q["quota"] for q in r.exhausted_quotas(NOW)])
+        self.assertFalse(r.breaker_tripped(NOW))
+        self.assertIsNone(r.brake_state(NOW, "high", {"kind": "processes", "target": {"user": "bob"}}))
+
+    def test_what_is_contained_by_its_file_does_not_need_an_author(self):
+        for i in range(r.CLASS_LIMIT["proc"] * 2):
+            r._note_action(NOW, finding={"kind": "webshell_file", "target": {}})
+        f = {"kind": "webshell_file", "sev": "crit", "detail": "x", "fp_key": "w|x", "target": {}}
+        with mock.patch.object(actors.tier1, "_execute_tier1", return_value=("apartado", {"tool": "x"})) as act:
+            o = self.handle(f)
+        act.assert_called_once()
+        self.assertIn("apartado", o["status"])
+
+    def test_past_every_quota_it_is_still_said(self):
+        for i in range(r.MAX_TIER1_PER_HOUR * 2):
+            r._note_action(NOW, finding={"kind": f"x{i}", "target": {}})
+        o = self.handle({"kind": "fileless_exec", "sev": "high", "detail": "algo", "target": {"exe": "/gone", "pids": [4]}})
+        self.assertTrue(o["new"])
+        self.assertEqual(o["sev"], "high")
+        self.assertIn("FRENO", o["status"])
+
+    def test_an_unknown_process_is_charged_to_who_started_it(self):
+        bob = self.host.add(700, 1001, 1001, self.slice(1001), "/bin/bash")
+        cron = self.host.add(701, 0, None, "system.slice/cron.service", "/usr/sbin/cron")
+        a = actors.actor_of({"kind": "fileless_exec", "target": {"exe": "/gone", "ppid": bob}})
+        self.assertEqual((a["key"], a["proven"], a["pids"]), ("user:bob", False, []))
+        self.assertEqual(actors.actor_key({"kind": "fileless_exec", "target": {"exe": "/gone", "ppid": cron}}),
+                         "?kind:fileless_exec")
 
     def test_status_names_who_used_up_its_quota(self):
         self.noisy(33, None, "system.slice/php8.4-fpm.service", r.CLASS_LIMIT["proc"])
@@ -329,10 +394,121 @@ class TheWholeActor(Base):
         self.assertTrue(ok, msg)
         self.assertFalse(self.frozen(1001))
         self.assertIn((900, signal.SIGCONT), self.signals)
-        self.host.add(901, 1001, 1001, cg, "/tmp/m2")      # lo soltaste tú: no se congela entera otra vez
-        self.handle(self.program(901, "/tmp/m2", "cryptominer"))
-        self.assertFalse(self.frozen(1001))
+        self.assertIn("reunía: /tmp/m.", msg)
+        n = len(self.signals)
+        o = self.handle(self.program(900, "/tmp/m", "cryptominer"), NOW + timedelta(minutes=1))    # lo mismo: lo soltaste tú
+        self.assertIn("soltaste esto", o["status"])
+        self.assertEqual((self.signals[n:], self.frozen(1001)), ([], False))
+        self.host.add(901, 1001, 1001, cg, "/tmp/m2")
+        self.handle(self.program(901, "/tmp/m2", "cryptominer"), NOW + timedelta(minutes=2))       # otra cosa: otra vez
         self.assertIn((901, signal.SIGSTOP), self.signals)
+        self.assertTrue(self.frozen(1001))
+
+    def test_a_new_process_of_the_same_program_is_not_what_you_released(self):
+        cg = self.slice(1001)
+        self.attack(1001, 1001, cg)
+        self.assertTrue(r.undo(r._actor_fp({"key": "user:bob"}), NOW)[0])
+        self.host.add(902, 1001, 1001, cg, "/tmp/m")
+        o = self.handle(self.program(902, "/tmp/m", "cryptominer"), NOW + timedelta(minutes=1))
+        self.assertIn((902, signal.SIGSTOP), self.signals)
+        self.assertTrue(self.frozen(1001), o["status"])
+
+    def test_what_is_worse_than_what_you_released_is_contained(self):
+        self.attack(1001, 1001, self.slice(1001))
+        r.undo(r._actor_fp({"key": "user:bob"}), NOW)
+        o = self.handle(self.program(900, "/tmp/m", "cryptominer", "crit"), NOW + timedelta(minutes=1))
+        self.assertIsNotNone(o.get("revert"))
+
+    def test_while_it_is_frozen_the_other_causes_are_noted_too(self):
+        cg = self.slice(1001)
+        self.attack(1001, 1001, cg)
+        self.host.add(903, 1001, 1001, cg, "/tmp/m3")
+        self.handle(self.program(903, "/tmp/m3", "cryptominer"))
+        r.undo(r._actor_fp({"key": "user:bob"}), NOW)
+        for pid, exe in ((900, "/tmp/m"), (903, "/tmp/m3")):
+            self.assertIn("soltaste esto", self.handle(self.program(pid, exe, "cryptominer"))["status"])
+        self.assertFalse(self.frozen(1001))
+
+    def test_only_what_you_name_is_released(self):
+        """`arx undo` con la huella de un aviso: lo suyo, y nada más; la cuenta sigue congelada si había otra causa."""
+        cg = self.slice(1001)
+        one = self.attack(1001, 1001, cg)
+        self.host.add(903, 1001, 1001, cg, "/tmp/m3")
+        two = self.handle(self.program(903, "/tmp/m3", "cryptominer"))
+        self.assertIn(f"solo esto: arx undo {two['fp']}", two["status"])
+        (item,) = [i for i in r.undoable(NOW) if i.get("holds")]
+        self.assertEqual({m["id"] for m in item["holds"]}, {one["fp"][:10], two["fp"][:10]})
+        n = len(self.signals)
+        ok, msg = r.undo(two["fp"], NOW)
+        self.assertTrue(ok, msg)
+        self.assertEqual(self.signals[n:], [(903, signal.SIGCONT)])
+        self.assertIn("sigue con todo congelado", msg)
+        self.assertTrue(self.frozen(1001))
+        (held,) = [b for b in r._load_blocks() if b.get("actor") and b["revert"]["tool"] == "sigstop"]
+        self.assertEqual((held["revert"]["pids"], list(held["revert"]["births"])), ([900], ["900"]))
+        self.assertEqual([e["detail"] for e in decisions.listed()], ["/tmp/m3"])
+        ok, msg = r.undo(one["fp"][:8], NOW)                       # y con la última causa, la cuenta
+        self.assertTrue(ok, msg)
+        self.assertNotIn("sigue con todo congelado", msg)
+        self.assertFalse(self.frozen(1001))
+        self.assertFalse([b for b in r._load_blocks() if b.get("actor")])
+        self.assertEqual(r.undo(one["fp"], NOW)[0], False)
+
+    def test_naming_the_only_cause_releases_the_rest_of_the_account(self):
+        cg = self.slice(1001)
+        job = self.host.add(62, 1001, 1001, "system.slice/cron.service", "/usr/bin/dash")
+        o = self.attack(1001, 1001, cg)
+        self.assertIn((job, signal.SIGSTOP), self.signals)
+        self.assertTrue(r.undo(o["fp"], NOW)[0])
+        self.assertIn((job, signal.SIGCONT), self.signals)
+        self.assertFalse([b for b in r._load_blocks() if b.get("actor")])
+
+    def test_what_two_share_stays_until_both_are_released(self):
+        cg = self.slice(1001)
+        one = self.attack(1001, 1001, cg)
+        two = self.handle({**self.program(900, "/tmp/m", "reverse_shell", "crit"), "detail": "otra cosa"})
+        self.assertIn("junto con lo demás", two["status"])
+        n = len(self.signals)
+        ok, msg = r.undo(two["fp"], NOW)
+        self.assertTrue(ok, msg)
+        self.assertIn("también parte de otra cosa", msg)
+        self.assertEqual(self.signals[n:], [])
+        self.assertTrue(r.undo(one["fp"], NOW)[0])
+        self.assertIn((900, signal.SIGCONT), self.signals[n:])
+
+    def test_a_short_or_ambiguous_reference_releases_nothing(self):
+        o = self.attack(1001, 1001, self.slice(1001))
+        n = len(self.signals)
+        self.assertFalse(r.undo(o["fp"][:5], NOW)[0])
+        with r.config.locked():
+            blocks = r._load_blocks()
+            for b in blocks:
+                if b.get("actor"):
+                    b["also"] = [{"bfp": "a", "fp": "abcdef11"}, {"bfp": "b", "fp": "abcdef22"}]
+            r._save_blocks(blocks)
+        self.assertIn("concreta", r.undo("abcdef", NOW)[1])
+        self.assertEqual(self.signals[n:], [])
+
+    def test_the_part_of_one_in_a_shared_cell_leaves_it_frozen(self):
+        rv = {"tool": "sigstop", "exe": "/tmp/x", "pids": [1, 2, 3], "births": {"1": 11, "2": 12, "3": 13},
+              "origins": {"1": "o/1", "2": "o/2"}, "frozen": ["c1", "c2"]}
+        cells = {"c1": [1, 2], "c2": [3]}
+        with mock.patch.object(actors.freezer, "_cell_procs", lambda c: cells.get(c, [])):
+            go = actors._part_of(rv, {"procs": [[1, 11], [3, 99]]}, [{"procs": [[2, 12]]}])
+        self.assertEqual((go["pids"], go["births"], go["origins"]), ([1], {"1": 11}, {"1": "o/1"}))
+        self.assertEqual((go["frozen"], go["shared"]), (["c1"], ["c1"]))        # el 3 es ya otro proceso
+        self.assertIsNone(actors._part_of(rv, {"procs": [[2, 12]]}, [{"procs": [[2, 12]]}]))
+
+    def test_the_part_of_one_in_what_has_no_network(self):
+        rv = {"tool": "confine", "scopes": [{"path": "a", "pid": 1}, {"path": "b", "pid": 2}], "units": [], "stopped": [1, 2],
+              "frozen_cgroups": ["a", "b"], "templates": ["ssh"], "stopped_exes": {"1": "/x", "2": "/y"}}
+        part = {"units": [], "scopes": ["a", "b"], "stopped": [1, 2], "frozen_cgroups": ["a", "b"]}
+        go = actors._part_of(rv, {"part": part}, [{"part": {k: v[1:] for k, v in part.items()}}])
+        self.assertEqual((go["scopes"], go["stopped"], go["frozen_cgroups"]), ([{"path": "a", "pid": 1}], [1], ["a"]))
+        self.assertNotIn("templates", go)
+        left = actors._without(rv, go)
+        self.assertEqual((left["scopes"], left["stopped"], left["stopped_exes"]), ([{"path": "b", "pid": 2}], [2], {"2": "/y"}))
+        self.assertIsNone(actors._part_of(rv, {"part": part}, [{"part": part}]))
 
     def test_unlocking_the_account_releases_it_and_keeps_the_flagged_processes(self):
         self.attack(1001, 1001, self.slice(1001))
@@ -342,6 +518,16 @@ class TheWholeActor(Base):
         self.assertEqual(self.signals[n:], [])
         self.assertFalse([b for b in r._load_blocks() if b["revert"]["tool"] == "acct_freeze"])
         self.assertIsNone(r.thaw_account("bob"))
+        self.assertFalse(self.frozen(1001))
+        self.assertTrue(decisions.released_list())                  # y por lo mismo no se vuelve a congelar
+
+    def test_unlocking_the_account_releases_what_was_stopped_only_to_freeze_it(self):
+        manager = self.host.add(60, 1001, 1001, "user.slice/user-1001.slice/user@1001.service/init.scope", "/usr/lib/systemd/systemd")
+        self.attack(1001, 1001, self.slice(1001))
+        self.assertIn((manager, signal.SIGSTOP), self.signals)
+        self.assertIn("bob", r.thaw_account("bob"))
+        self.assertIn((manager, signal.SIGCONT), self.signals)
+        self.assertNotIn((900, signal.SIGCONT), self.signals)
 
     def test_the_unlock_of_an_account_thaws_it(self):
         self.attack(1001, 1001, self.slice(1001))
@@ -489,6 +675,24 @@ class TheWholeActor(Base):
         self.assertTrue(later)
 
 
+    def test_what_you_released_is_listed_and_can_be_forgotten(self):
+        import contextlib
+        import io
+        from arx.ai import cli, operator
+        self.attack(1001, 1001, self.slice(1001))
+        r.undo(r._actor_fp({"key": "user:bob"}), NOW)
+        f = self.program(900, "/tmp/m", "cryptominer")
+        f["bfp"] = r._bfp(f)
+        self.assertTrue(operator._context(f, {}, None, {}).get("reverted"))      # la IA pregunta: tampoco actúa sola
+        with contextlib.redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(cli.decisions_cmd(None), 0)
+        self.assertIn("la cuenta bob", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()):
+            self.assertEqual(cli.decisions_cmd(f["bfp"]), 0)
+        self.assertIsNone(actors.released_by_you(dict(f)))
+        self.assertFalse(decisions.forget(f["bfp"]))
+
+
 class Intrusions(Base):
     def test_the_same_account_again_does_not_take_the_place_of_the_others(self):
         d = {"contained": [{"at": NOW.isoformat(), "user": "www-data"}] * 5}
@@ -510,6 +714,14 @@ class Intrusions(Base):
         said = [e for e in self.records if e.get("kind") == "intrusion_brake"]
         self.assertEqual(len(said), 1)
         self.assertIn("congelado", said[0]["result"])
+
+    def test_the_same_intrusion_does_not_freeze_what_you_released_and_a_new_sign_does(self):
+        cg = self.slice(1001)
+        for signals in ([], [{"finding": self.program(self.host.add(900, 1001, 1001, cg, "/tmp/m"), "/tmp/m", "cryptominer")}]):
+            for m in (0, 61):
+                intrusion._over_cap("bob", {"signals": signals}, {}, True, NOW + timedelta(minutes=m))
+                self.assertEqual(self.frozen(1001), m == 0, (signals, m))
+                r.undo(r._actor_fp({"key": "user:bob"}), NOW)
 
     def test_observing_it_only_says_so(self):
         self.slice(1001)
