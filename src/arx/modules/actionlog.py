@@ -97,6 +97,7 @@ REASONS = {
     "unpinned": N_("the process could not be pinned while it was read"),
     "before_arx": N_("before Arx was installed"),
     "no_audit": N_("no audit record of who wrote it"),
+    "arx_itself": N_("Arx did it, as its own response"),
 }
 LIFECYCLE = ("actions_chain_start", "actions_chain_cont", "actions_log_tamper", "actions_removed")
 
@@ -820,8 +821,8 @@ def _from_audit(st: dict, now: float, out: list) -> None:
         typ, t = r.get("type"), float(r.get("t") or now)
         luid, ses = _aid(r.get("auid")), _aid(r.get("ses"))
         uid, pid = _aid(r.get("uid")), _aid(r.get("pid"))
-        who = who_session(luid, ses, uid=uid, pid=pid, exe=r.get("exe")) if luid is not None else \
-            who_service(uid, pid=pid, exe=r.get("exe"))
+        who = who_session(luid, ses, uid=uid, euid=_aid(r.get("euid")), pid=pid, exe=r.get("exe")) \
+            if luid is not None else who_service(uid, pid=pid, exe=r.get("exe"))
         why = ["kernel_audit"] if luid is not None else ["kernel_service"]
         ok = r.get("res") in ("success", "1", None)
         if typ == "USER_CMD" and ok:
@@ -1114,6 +1115,31 @@ def _tool_for(st: dict, t0: float, t1: float, match) -> dict | None:
     return max(hits, key=lambda x: float(x["t"])) if hits else None
 
 
+ARX_WHO = {"service": True, "user": "root", "uid": 0, "exe": "arx", "arx": True}
+ARX_OWN_S = 3600.0
+_arx_did: dict = {}
+
+
+def note_arx(path: str, now: float | None = None) -> None:
+    """Arx itself is about to move or change `path` (its response): the log says so instead of guessing."""
+    now = time.time() if now is None else now
+    _arx_did[str(path)] = now
+    for p in [p for p, t in _arx_did.items() if now - t > ARX_OWN_S]:
+        _arx_did.pop(p, None)
+
+
+def _arx_wrote(path: str, since: float, w: dict | None = None) -> bool:
+    if float(_arx_did.get(path, 0)) >= since:
+        return True
+    if w is None:
+        return False
+    try:
+        from arx.modules.response import actuators
+        return bool(actuators.own_write(w.get("pid"), w.get("ppid"), w.get("exe"), w.get("at")))
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _file_who(st: dict, path: str, before: dict | None, after: dict | None, group: str, now: float,
               ) -> tuple[dict, str, list, float]:
     """Who wrote `path` since Arx last saw it, and how sure: auditd's record (the kernel's identity at the write);
@@ -1124,9 +1150,14 @@ def _file_who(st: dict, path: str, before: dict | None, after: dict | None, grou
     ws = sensors.writers_of(path, since) if after is None else sensors.authors_of(path, since)
     ws = [w for w in ws if w.get("boot") in (None, "?", boot_id()) or float(w.get("at") or 0) >= since]
     t_w = float(ws[-1].get("at") or now) if ws else now
+    if _arx_wrote(path, since, ws[-1] if ws else None):
+        return dict(ARX_WHO), STRONG, ["arx_itself"], t_w
     unit = _unit_of_path(path)
     tool = None
-    if group in UNIT_GROUPS:
+    # what systemctl writes through systemd is a link (enable, disable, mask, link, add-wants) or a drop-in (edit,
+    # revert): a unit file appearing or going is someone else's write
+    via_systemd = "link" in (after or before or {}) or "/" + unit.rsplit(".", 1)[0] in path and ".d/" in path
+    if group in UNIT_GROUPS and via_systemd:
         tool = _tool_for(st, since, now, lambda x: x.get("tool") == "systemctl"
                          and any(u == unit or u + ".service" == unit or path.endswith("/" + u)
                                  for u in x.get("units") or []))
