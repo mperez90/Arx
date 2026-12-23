@@ -1550,7 +1550,11 @@ def retro_hunt(cfg: dict | None = None, enforce: bool = True, days: int = RETRO_
         seen = {u: dict((d["actors"].get(u) or {}).get("cleared") or {}) for u in hits}
     reports = []
     now = _now()
-    for user, actor in hits.items():
+    for user, actor in list(hits.items()):
+        with _lock, config.locked("intrusion"):   # justo antes: lo que una persona desbloqueó no se bloquea ni un momento
+            if _cleared_since(load()["actors"].get(user) or {}, seen.get(user) or {}, actor):
+                hits.pop(user)
+                continue
         rep = contain(user, actor, cfg, enforce)
         rep["retro"] = True
         if actor.get("sibling_of"):

@@ -160,5 +160,20 @@ class EveryReadModifyWriteIsUnderItsLock(unittest.TestCase):
         self.assertEqual(missing, [])
 
 
+class WhatReportsAWriteLooksAtItsResult(unittest.TestCase):
+    def test_no_call_to_update_the_gate_state_throws_away_its_answer(self):
+        """`gate._update_state` contesta False si no consiguió el cerrojo: quien lo llama lo mira (no dice ✓, lo
+        reintenta o lo dice)."""
+        bare = []
+        for path in sorted(glob.glob(os.path.join(SRC, "**", "*.py"), recursive=True)):
+            with open(path, encoding="utf-8") as f:
+                tree = ast.parse(f.read())
+            for n in ast.walk(tree):
+                if isinstance(n, ast.Expr) and isinstance(n.value, ast.Call) and \
+                        getattr(n.value.func, "attr", getattr(n.value.func, "id", "")) == "_update_state":
+                    bare.append(f"{os.path.relpath(path, SRC)}:{n.lineno}")
+        self.assertEqual(bare, [])
+
+
 if __name__ == "__main__":
     unittest.main()

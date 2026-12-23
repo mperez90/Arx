@@ -4013,6 +4013,27 @@ ES = {
         '  directorios    {n} marcados uno a uno',
     '  not marked     {f}':
         '  sin marcar     {f}',
+    "  learning       until {date}, the services outside system.slice: {n} learned, {p} waiting for you":
+        "  aprendiendo    hasta el {date}, los servicios de fuera de system.slice: {n} aprendidas, {p} esperan por ti",
+    "  waiting        they run until {date}; to keep them:":
+        "  en espera      corren hasta el {date}; para que sigan:",
+    "it ran, and it waits for you: alert": "corrió, y espera por ti: aviso",
+    "a service in its first week ran something that not only root could put there; it is blocked after that week unless you "
+    "accept it":
+        "un servicio en su primera semana ejecutó algo que no solo root pudo dejar ahí; pasada esa semana se bloquea si no lo "
+        "aceptas",
+    "{who} runs more than {n} different programs from places where not only root can write; from {day} on they are blocked "
+    "unless you allow them (the last one: {path})":
+        "{who} ejecuta más de {n} programas distintos desde sitios donde no solo escribe root; desde el {day} se bloquean si no "
+        "los permites (el último: {path})",
+    "if they are yours, allow them with a pattern: arx gate allow '/path/*/name' --unit {unit}":
+        "si son tuyos, permítelos con un patrón: arx gate allow '/ruta/*/nombre' --unit {unit}",
+    "{who} ran {path}, from a place where not only root can write; from {day} on it is blocked unless you accept it":
+        "{who} ejecutó {path}, desde un sitio donde no solo escribe root; desde el {day} se bloquea si no lo aceptas",
+    "in its first week Arx lets it run and learns what only root could put there; this waits for you. If it is yours: arx "
+    "accept, or arx gate allow {path} --unit {unit}":
+        "en su primera semana Arx lo deja correr y aprende lo que solo root pudo dejar ahí; esto espera por ti. Si es tuyo: arx "
+        "accept, o arx gate allow {path} --unit {unit}",
     '  would deny     {n} habit(s) in the last {d} days (arx gate log; arx gate allow …)':
         '  denegaría      {n} costumbre(s) en los últimos {d} días (arx gate log; arx gate allow …)',
     'The gate is already on ({mode}).':
@@ -5403,6 +5424,10 @@ ES = {
         ' · ⚠ {e}',
     '✓ Self-protection off. Arx can be stopped like any service; it still reports who stops it.':
         '✓ Autoprotección apagada. Arx se puede parar como cualquier servicio; sigue avisando de quién lo para.',
+    "⚠ The gate is in prevent mode in the configuration, but its state could not be updated (another Arx process holds it): the avalanche mark stays. Run  arx gate prevent  again in a moment.":
+        "⚠ El gate queda en modo prevent en la configuración, pero su estado no se pudo poner al día (lo tiene otro proceso de Arx): la marca de la avalancha sigue. Repite  arx gate prevent  en un momento.",
+    "⚠ gate: its state could not be written (another Arx process holds it)":
+        "⚠ gate: su estado no se pudo escribir (lo tiene otro proceso de Arx)",
     'off (arx protect on)':
         'apagada (arx protect on)',
     'self-protection: nobody, not even root, stops, kills or traces Arx without the word':

@@ -191,6 +191,32 @@ print('hecho')"""
         self.assertEqual(a.get("history") or [], [])
         self.assertIn("f1", a.get("cleared") or {})
 
+    def test_an_account_unlocked_before_its_turn_is_not_locked_even_for_a_moment(self):
+        """Dos cuentas: mientras se contiene la primera, la persona desbloquea la segunda: esa ya no se contiene."""
+        d = intrusion.load()
+        d["actors"]["luis"] = {"signals": [{"fp": "f2", "cls": "access"}], "ips": ["203.0.113.10"]}
+        config.write_json(intrusion._path(), d)
+        p = _child("""
+import time
+from arx.modules import intrusion
+hit = {'ana': {'signals': [{'fp': 'f1', 'cls': 'access'}], 'ips': ['203.0.113.9']},
+       'luis': {'signals': [{'fp': 'f2', 'cls': 'access'}], 'ips': ['203.0.113.10']}}
+intrusion.history_intrusions = lambda *a, **k: hit
+intrusion.announce = lambda *a, **k: None
+def contain(user, actor, cfg, enforce):
+    print('conteniendo', user, flush=True)
+    time.sleep(1.5)
+    return {'user': user, 'done': []}
+intrusion.contain = contain
+intrusion.retro_hunt({}, enforce=True, force=True)
+print('hecho')""", self.env)
+        self.assertIn("conteniendo ana", p.stdout.readline())
+        self.wait(_child("from arx.modules import intrusion; intrusion.human_cleared('luis')", self.env))
+        out = self.wait(p)
+        self.assertNotIn("conteniendo luis", out)
+        self.assertNotIn("contained_at", intrusion.load()["actors"]["luis"])
+        self.assertIn("contained_at", intrusion.load()["actors"]["ana"])
+
     def test_without_anyone_in_between_it_is_recorded_as_contained(self):
         self.assertIn("hecho", self.wait(_child(self.HUNT % "0", self.env)))
         self.assertIn("contained_at", intrusion.load()["actors"]["ana"])
@@ -219,6 +245,23 @@ gate._update_state(cleared, wait=config.LOCK_WAIT_S)""", self.env)
         self.wait(q)
         st = config.read_json(gate._state_path(), {})
         self.assertEqual((st.get("mode"), st.get("avalanche_cleared"), "avalanche" in st), ("observe", 5, False))
+
+    def test_arx_gate_prevent_does_not_say_done_without_its_state(self):
+        from types import SimpleNamespace
+        from arx.modules import gate_cli, guard
+        with mock.patch.object(gate, "_update_state", lambda *a, **k: False), \
+                mock.patch.object(guard, "mode_seen", lambda: True), \
+                mock.patch.object(gate_cli, "_observed_habits", lambda *a, **k: {}), \
+                mock.patch.object(gate, "settings", lambda *a, **k: {"mode": "observe", "files": True, "allow": [],
+                                                                      "backend": "fanotify"}), \
+                mock.patch.object(gate_cli, "_set", lambda **k: None), \
+                mock.patch.object(gate_cli, "_restart_gate", lambda: self.fail("no debe reiniciar")), \
+                mock.patch.object(gate_cli, "_word", lambda *a, **k: True), \
+                mock.patch("builtins.print") as out:
+            rc = gate_cli.run(SimpleNamespace(gate_cmd="prevent", force=True, pattern=None, days=None))
+        said = " ".join(str(c.args[0]) for c in out.call_args_list if c.args)
+        self.assertEqual(rc, 1)
+        self.assertNotIn("✓", said)
 
     def test_the_gate_does_not_wait_for_it(self):
         p = _child("""
