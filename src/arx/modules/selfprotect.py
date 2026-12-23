@@ -528,14 +528,33 @@ def _purge_handoff(nv: int, seen_then: tuple | None = None) -> tuple[bool, bool]
         return False, False
     if entries is None:
         return False, True
+    # pinroot (H1 de rev-cuentasfix4h): solo las anclas de un conjunto de Arx (sus programas por tag, gancho y mapas)
+    arx = _arx_sets(sets)
+    entries = [e for e in entries if e.get("set") in arx]
     seen = {(e["aux"], e["id"], e["digest"]) for e in entries if e["kind"] == bpflsm.ANCHOR_PURGE_SEEN}
     want, soft = _purge_digest("remove", _boot_id(), nv), _soft_count()
     for e in entries:
         if e["kind"] == bpflsm.ANCHOR_PURGE_HANDOFF and e["aux"] == soft and e["id"] == int(nv) and \
                 hmac.compare_digest(e["digest"], want) and (e["aux"], e["id"], e["digest"]) not in seen:
+            if _orphans_besides(arx, e["set"]):
+                return False, True
             _handoff["used"] = e
             return True, True
     return False, True
+
+
+def _arx_sets(sets) -> list:
+    """pinroot (H1, A1): de los conjuntos fijados, los de Arx (_set_shape_why: sus programas, por tag, gancho y mapas).
+    Un directorio con mapas sueltos, o con programas que no son los de Arx, no aporta anclas."""
+    return [p for p in sets if _set_shape_why(p) is None]
+
+
+def _orphans_besides(arx, path) -> list:
+    """pinroot (H1): conjuntos de Arx, aparte de `path`, ocupados y sin nadie vivo: lo que deja un Arx que se fue a la
+    fuerza, y que nadie quita hasta reiniciar (el núcleo no deja quitar uno ocupado a quien no está registrado). Una
+    retirada con permiso deja el suyo vacante con el traspaso; con uno de esos al lado, este arranque no acabó solo en
+    esa retirada (un traspaso fabricado con Arx parado a la fuerza no vale)."""
+    return [p for p in arx if p != path and _set_occupied(p) and _set_holder(p) == "none"]
 
 
 def _holds_handoff(path: str) -> bool:
@@ -1200,6 +1219,20 @@ def _arx_argv(pid: int) -> list[str] | None:
     if not os.path.basename(exe).startswith("python"):
         return None
     return argv if _arx_marks(argv) else None
+
+
+def _said_channel(req: dict) -> str:
+    """El canal que dijo una petición, para un aviso: solo si tiene forma de nombre; si no, «?»."""
+    said = req.get("channel")
+    return said if isinstance(said, str) and re.fullmatch(r"[a-z0-9:._-]{1,40}", said) else "?"
+
+
+def _serves_device(pid, did: str) -> bool:
+    """¿Ese proceso es la orden que atiende a ese equipo de `arx remote`? (el programa de Arx con «remote serve --device
+    <id>», como lo lanza la orden forzada de su llave en authorized_keys)."""
+    argv = (_arx_argv(pid) if isinstance(pid, int) and pid > 0 else None) or []
+    want = ["remote", "serve", "--device", did]
+    return any(argv[i:i + len(want)] == want for i in range(len(argv)))
 
 
 def _looks_like_arx(pid: int, unit: str) -> bool:
@@ -2720,6 +2753,8 @@ class Keeper:
         self.watch_path = watch_path
         self.events: list[dict] = list(getattr(self, "_early_events", []))   # lo que vio _load_auth al arrancar
         self.lock = threading.Lock()
+        if self._tidy_fails():                  # los contadores de antes, por los canales de ahora (la lista de equipos ya está)
+            self._persist_auth()
         self._server: socket.socket | None = None
         self.mg = None                          # rc10: el guardián de módulos (modguard), con su propia ventana
         self.mg_why: str | None = None
@@ -3003,6 +3038,7 @@ class Keeper:
                 if not name.startswith(bpflsm.PIN_PREFIX) or not name[len(bpflsm.PIN_PREFIX):].isdigit():
                     raise ValueError(name)
                 self.sec = bpflsm.SecretGuard.adopt(os.path.join(bpflsm.pin_root(), name), ho.get("ids") or {})
+                self._relay_cg = _cgroup_inodes(getattr(self.sec, "files", None) or ())
                 self.sec_state = "kernel"
                 if getattr(self, "_auth_recheck", None) is not None:
                     # registrado ya: lee tpm-auth.key y comprueba su estado ahora, antes de leer el fichero de los
@@ -3035,6 +3071,8 @@ class Keeper:
         # de secretos que ese conjunto no lista y nadie vivo, esperar dejaba el fichero sin guardar (y el gate ya lo leyó
         # al arrancar): se guarda en un conjunto nuevo, y el crítico de arriba lo dice igual
         occupied = [p for p in occupied if p not in orphans and p not in unlisted]
+        if self.sec is None and occupied:
+            occupied = self._waitable(occupied)
         if self.sec is None and occupied and not force:
             self.sec_state = "waiting"
             return
@@ -3077,12 +3115,30 @@ class Keeper:
         self._load_held()
         self._record_set()
 
+    def _waitable(self, occupied: list) -> list:
+        """pinroot (N3): de los conjuntos ocupados que no son el suyo, los que se esperan: de Arx (set_foreign_why) y
+        sujetos por un proceso de Arx vivo y comprobado (_set_held_by_arx). Lo demás no se espera; lo que no es de Arx,
+        se dice (crítico, una vez por conjunto y motivo)."""
+        out = []
+        told = self.__dict__.setdefault("_foreign_told", {})
+        for p in occupied:
+            why = set_foreign_why(p)
+            if why is None and _set_holder(p) == "other":
+                why = "held by a process that is not Arx"
+            if why is None:
+                out.append(p)               # sin nadie vivo, lo de siempre: guarda el fichero de ahora (_set_orphan)
+                continue
+            if told.get(p) != why:
+                told[p] = why
+                self._event("self_set_not_arx", path=p[:120], why=why, waiting=True)
+        return out
+
     def ready_pending(self) -> bool:
         """rev-gatepin15 (Q1), para gate.run_service antes de READY: ¿espera aún su conjunto de otro de Arx vivo que
         se lo pasará (el guardián, o el relevo de una actualización), o comprobar con él su estado?"""
         if self.sec is None:
             return str(getattr(self, "sec_state", "") or "").startswith("waiting") and \
-                any(_set_held_alive(p) for p in _secret_sets_quiet())
+                any(_set_holder(p) in ("arx", "unknown") for p in _secret_sets_quiet())
         return getattr(self, "_auth_recheck", None) is not None and bool(getattr(self, "_auth_handover", False))
 
     def _probe_set(self, req: dict, relay: bool = False) -> dict:
@@ -3351,6 +3407,7 @@ class Keeper:
                     elif f not in merged:
                         merged[f] = v
                 mine[chan] = merged
+        self._tidy_fails()
         self._persist_auth(now=True)
 
     @staticmethod
@@ -5531,6 +5588,7 @@ class Keeper:
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"],
                             **({"soft": True} if a["sig"] == bpflsm_dev_mark() and soft else {})})
+            out += _tries_full(self.sg)
         if self.sec is not None:     # los del conjunto fijado: también los de mientras el gate estaba parado
             try:
                 got = self.sec.attempts()
@@ -5560,9 +5618,17 @@ class Keeper:
                     # cuenta en el estado sin avisar
                     self.left_gate_tries = int(getattr(self, "left_gate_tries", 0) or 0) + int(a.get("n") or 1)
                     continue
+                if a["sig"] == bpflsm.SECRET_MARK and a.get("target") in (getattr(self, "_relay_cg", None) or ()):
+                    # lab de canales: lo negado mientras el relevo sujetaba el conjunto, sobre un fichero de su cgroup
+                    # (gaterelay.guard_cgroup los pone en «files»): no es leer los secretos sino tocar su cgroup
+                    a = {**a, "sig": bpflsm.CG_MARK, "relay_cg": True}
+                exe = _exe(a["sender"])
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
-                            "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
-                            "sig": a["sig"], "n": a["n"], "target": a["target"]})
+                            "comm": a.get("comm") or _comm(a["sender"]), "exe": exe, "uid": a.get("uid"),
+                            "sig": a["sig"], "n": a["n"], "target": a["target"],
+                            **({"relay_cg": True} if a.get("relay_cg") else {}),
+                            **({"exe_id": _exe_ident(a["sender"], exe)} if a["sig"] == bpflsm.SECRET_MARK else {})})
+            out += _tries_full(self.sec)
         if self.mg is not None or self.kc is not None:
             try:
                 got = self.mg.attempts() if self.mg is not None else []
@@ -5760,7 +5826,7 @@ class Keeper:
             nl = data.find(b"\n", start)
             if nl >= 0:
                 break
-            if len(data) >= limit == REQUEST_SMALL and is_service(pid):
+            if len(data) >= limit == REQUEST_SMALL and (is_service(pid) or self._from_relay(pid)):
                 limit = REQUEST_MAX
         head, rest = (bytes(data[:nl]), bytes(data[nl + 1:])) if nl >= 0 else (bytes(data[:limit]), b"")
         try:
@@ -5789,6 +5855,13 @@ class Keeper:
         finally:
             if slot:
                 self.bodies.release()
+
+    @staticmethod
+    def _from_relay(pid) -> bool:
+        """¿Quien habla es el relevo de una actualización, registrado en alguno de los conjuntos que hay? Con el conjunto
+        trae los contadores de las cuentas (_merge_auth), que con muchas cuentas o canales pasan de REQUEST_SMALL."""
+        from arx.modules import bpflsm
+        return any(relay_sender(pid, p) for p in bpflsm.secret_sets())
 
     def _body_why(self, req: dict, pid) -> str | None:
         """W1: ¿se lee el cuerpo de esta petición? None: sí; «skip»: no hace falta (sin pase ni guardián, lo que traiga
@@ -5900,7 +5973,7 @@ class Keeper:
         elif op == "permit" and has_accounts:
             reply = self._permit(req, pid)
         elif op == "permit_check":
-            reply = self._permit_check(str(req.get("what") or ""), req.get("to"))
+            reply = self._permit_check(str(req.get("what") or ""), req.get("to"), pid)
         elif op == "trust" and has_accounts:
             reply = self._trust(req, pid)
         elif op == "secrets_state":
@@ -6144,11 +6217,43 @@ class Keeper:
             g["spent"] = True
         return g
 
+    def _remote_channels(self, name: str, active: bool = True) -> set[str]:
+        """Los canales de `arx remote` de esa cuenta: sus equipos en la lista que el gate da por buena (no la del disco).
+        Con `active`, sin los desactivados."""
+        devs = ((getattr(self, "files", None) or {}).get("remote") or {}).get("devices")
+        return {f"remote:{i}" for i, d in (devs if isinstance(devs, dict) else {}).items()
+                if isinstance(d, dict) and d.get("account") == name and not (active and d.get("disabled"))}
+
+    def _channel(self, req: dict, pid) -> str:
+        """Por qué canal viene un intento. Lo decide el gate por el proceso que pregunta, no por lo que diga: Telegram y la
+        consola, solo del guardián comprobado; un equipo de `arx remote`, si está dado de alta para esa cuenta en la lista
+        que el gate da por buena y lo pide el guardián o la orden que atiende a ese equipo (`arx remote serve --device`,
+        que lanza sshd, no el guardián). La terminal del servidor es la de cualquier otro. Lo que no cuadra va al contador
+        de los no reconocidos, aparte de los demás: llenarlo no cierra ningún otro."""
+        from arx import accounts
+        said = accounts.channel_of(req.get("channel"))
+        if said in (accounts.LOCAL, accounts.UNKNOWN):
+            return said
+        if said in accounts.CHANNELS:
+            return said if is_service_now(pid) else accounts.UNKNOWN
+        if said not in self._remote_channels(str(req.get("account") or "")[:32]):
+            return accounts.UNKNOWN
+        return said if _serves_device(pid, said.split(":", 1)[1]) or is_service_now(pid) else accounts.UNKNOWN
+
+    def _tidy_fails(self) -> bool:
+        """Los fallos anotados en canales que no son de los de su cuenta, al contador de los no reconocidos. Sin saber aún
+        qué equipos hay (el estado sin comprobar), se quedan como están: se mira al comprobarlo."""
+        from arx import accounts
+        if _unknown((getattr(self, "files", None) or {}).get("remote")):
+            return False
+        return accounts.tidy_fails(self.auth, lambda name: self._remote_channels(name, active=False)
+                                   | set(accounts.CHANNELS))
+
     def _authorize(self, req: dict, pid, code_only: bool = False) -> dict:
         from arx import accounts
         name = str(req.get("account") or "")[:32]
         perm = str(req.get("perm") or "")[:16]
-        channel = str(req.get("channel") or accounts.LOCAL)[:40]
+        channel = self._channel(req, pid)
         # 0.1.2 · apagado: con el disco en reposo, un código solo vale si su contador queda escrito al momento (si no,
         # tras un reinicio valdría otra vez)
         resting = config.disk_resting()
@@ -6161,11 +6266,12 @@ class Keeper:
         if why:
             if why not in ("used", "challenge"):
                 self._event("self_auth_refused", peer=pid, comm=_comm(pid) if pid else None, account=name,
-                            channel=channel, why=why, perm=perm)
+                            channel=channel, why=why, perm=perm,
+                            **({"said": _said_channel(req)} if channel == accounts.UNKNOWN else {}))
             if info.get("closed_now"):
                 self._event("self_channel_closed", account=name, channel=channel)
             self._persist_auth()
-            return {"ok": False, "why": why, "wait": info.get("wait") or 0}
+            return {"ok": False, "why": why, "wait": info.get("wait") or 0, "channel": channel}
         with self.state_lock:
             token, until = self._issue(name, perm, str(req.get("action") or ""), channel, info, pid)
         if not self._persist_auth(now=resting) and resting:
@@ -6529,6 +6635,7 @@ class Keeper:
                 with self.lock:
                     self.events.extend(early)
         self._totp_settle()            # U1: lo que se dejó sin tomar al arrancar, ya contra las huellas
+        self._tidy_fails()             # la lista de equipos ya se sabe
         self._vouch_seeds()            # S1: y las semillas de secrets.json, con el estado ya comprobado
         self._totp_missing()
         self._persist_auth()
@@ -7753,7 +7860,10 @@ class Keeper:
                         n=len(out["totp"]))
         return out
 
-    def _permit_check(self, what: str, to) -> dict:
+    def _permit_check(self, what: str, to, pid=None) -> dict:
+        """El permiso vigente para eso, o ninguno. Contestar no lo gasta ni lo da por usado: eso lo anota el gate, con
+        quién preguntó, cuando pregunta quien lo va a usar (un gestor de paquetes de verdad, el guardián o el propio
+        proceso). «counted»: si con esta pregunta quedó anotado su uso (o ya lo estaba)."""
         from arx.modules import upgrade_permit as up
         p = self.permits.get(what)
         now = time.time()
@@ -7763,13 +7873,35 @@ class Keeper:
         if p and what == "downgrade" and not (to and p.get("to") and up.same_version(p["to"], str(to))):
             p = None
         out = {"ok": True, "accounts": bool(self.accts.get("accounts")), "permit": dict(p) if p else None}
-        if p and not p.get("used_at"):
+        if p and not p.get("used_at") and self._permit_counts(p, pid, out["permit"]):
             p["used_at"] = now          # quien pregunta primero lo apunta y avisa: un aviso, no cuatro
             # W2: la bajada o la retirada se está haciendo con permiso; otra versión (o ninguna) puede cambiar lo
             # vigilado mientras tanto. Queda dicho, sellado: en el arranque siguiente se toma el disco y se sella de nuevo
             self._reseal = {"what": what, "at": now, "program": _program_id()}   # Y3: con el programa de ahora
             self._persist_auth()
         return out
+
+    def _permit_counts(self, p: dict, pid, reply: dict) -> bool:
+        """¿Quien pregunta por ese permiso es quien lo usa? Lo es un hijo de un gestor de paquetes de verdad, el guardián
+        y este proceso: queda anotado y avisado con quién. De otro (alguien que mira a mano) se anota la primera vez que
+        preguntó, y el permiso sigue sin usar."""
+        from arx.modules import upgrade_permit as up
+        by = {"pid": pid, "comm": _comm(pid) if pid else None}
+        if pid is not None and (pid == os.getpid() or is_service(pid)):
+            by["via"] = "arx"
+        elif (via := up.asking_manager(pid)) is not None:
+            by["via"], by["via_pid"] = via
+        reply["counted"] = "via" in by
+        if "via" in by:
+            p["used_by"] = by
+            self._event("self_permit_used", account=p.get("by"), what=p.get("what"), to=p.get("to"), peer=pid,
+                        comm=by["comm"], via=by["via"], via_pid=by.get("via_pid"))
+            return True
+        if not p.get("asked"):
+            p["asked"] = True
+            self._event("self_permit_asked", account=p.get("by"), what=p.get("what"), to=p.get("to"), peer=pid,
+                        comm=by["comm"])
+        return False
 
     def _trust(self, req: dict, pid) -> dict:
         """Verificación O-N3: una cuenta con el permiso «accounts» (su clave, y su firma si tiene llave) responde de este
@@ -10193,6 +10325,16 @@ def bpflsm_dev_mark() -> int:
     return bpflsm.DEV_MARK
 
 
+def _tries_full(guard) -> list[dict]:
+    """El evento de los intentos negados que no cupieron en el registro de ese programa desde la última lectura (n: None
+    si no se sabe cuántos), una vez por lectura."""
+    lost = getattr(guard, "lost", 0)
+    if lost is not None and not (isinstance(lost, int) and lost > 0):
+        return []
+    guard.lost = 0
+    return [{"at": time.time(), "action": "self_tries_full", "n": lost}]
+
+
 TPM_EXES_EVERY_S = 60.0
 TPM_CHECK_EVERY_S = 1.0   # tpm_check (lo pide tpm-sync al terminar dpkg): la lista, rehecha como mucho esto a menudo
 TPM_RETRY_S = 5.0         # con rutas sin veredicto (unas listas de dpkg que no contestaban), la lista otra vez a esto
@@ -10210,8 +10352,10 @@ UNCHECKED_EVERY_S = 3600.0  # y otra vez cada hora mientras dure
 
 
 # Verificación de 0c8abc4, punto 3: herramientas de copia de seguridad, de integridad y antivirus que recorren /var/lib.
-# Por el nombre del programa o del proceso: quien quiera puede llamarse así, pero el núcleo lo niega igual; solo cambia
-# la gravedad del aviso (alto, uno por herramienta, con la indicación de excluir el fichero).
+# Lo que baja la gravedad del aviso (alto, uno al día por ejecutable, con la indicación de excluir el fichero) es el
+# ejecutable: uno de estos, de un paquete de un repositorio firmado, sin cambios, y el mismo fichero que corre el proceso.
+# El nombre que el proceso se pone solo añade la indicación: una herramienta escrita en Python o Perl corre con el
+# ejecutable del intérprete, y ese no dice cuál es.
 BACKUP_TOOLS = frozenset({
     "restic", "borg", "borgbackup", "rsync", "rclone", "duplicity", "duply", "rdiff-backup", "rsnapshot", "kopia",
     "bacula-fd", "bareos-fd", "urbackupclientbackend", "urbackupclientb", "tar", "bsdtar", "cpio", "dar", "zip", "7z",
@@ -10222,12 +10366,61 @@ BACKUP_TOOLS = frozenset({
 })
 
 
+def _exe_ident(pid, exe: str | None) -> list | None:
+    """[dispositivo del núcleo, inodo] del ejecutable que corre ese proceso, de /proc/<pid>/maps (sin abrir el fichero: su
+    ruta puede ser de otro espacio de montajes o de un FUSE). None si no se sabe."""
+    if not exe:
+        return None
+    try:
+        with open(f"/proc/{int(pid)}/maps", encoding="utf-8", errors="replace", newline="\n") as f:
+            for line in f:
+                parts = line.rstrip("\n").split(None, 5)
+                if len(parts) == 6 and parts[5] == exe and parts[4] != "0":
+                    major, minor = (int(x, 16) for x in parts[3].split(":"))
+                    return [(major << 20) | minor, int(parts[4])]
+    except (OSError, ValueError, TypeError):
+        pass
+    return None
+
+
+def _same_exe(path: str, ident) -> bool:
+    """¿Lo que hay en esa ruta es el fichero de `ident` (_exe_ident)?"""
+    from arx.modules import bpflsm
+    try:
+        fd = os.open(path, getattr(os, "O_PATH", os.O_RDONLY) | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        return False
+    try:
+        st = os.fstat(fd)
+        return isinstance(ident, (list, tuple)) and list(ident) == [bpflsm.kernel_dev_of(fd, st.st_dev), st.st_ino]
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+
+
 def _backup_tool(e: dict) -> str | None:
-    """El nombre de la herramienta de copia o de análisis que intentó abrir los secretos, si lo es."""
+    """El nombre de la herramienta de copia o de análisis que intentó abrir los secretos, si su ejecutable es de verdad
+    el de su paquete; None si no (o si ahora no se puede comprobar)."""
+    exe = str(e.get("exe") or "")
+    tool = os.path.basename(exe).lower()
+    if tool not in BACKUP_TOOLS:
+        return None
+    from arx.modules import provenance
+    try:
+        pkg = provenance.package_of(exe) if provenance.available() else None
+        good = bool(pkg and _same_exe(exe, e.get("exe_id")) and provenance.intact(exe, pkg)
+                    and provenance.signed_origin(pkg)[0])
+    except Exception as _err:  # noqa: BLE001 - sin poder comprobarlo, el aviso es el de cualquiera
+        vitals.swallowed("selfprotect._backup_tool", _err)
+        return None
+    return tool if good else None
+
+
+def _called_like_a_tool(e: dict) -> str | None:
+    """El nombre de una de esas herramientas, si el proceso o su ejecutable se llaman así (no dice que lo sea)."""
     for name in (os.path.basename(str(e.get("exe") or "")), str(e.get("comm") or "")):
         base = name.split(" ")[0].lower()
-        if base.startswith("python") or base.startswith("perl"):
-            continue
         if base in BACKUP_TOOLS:
             return base
     return None
@@ -10248,6 +10441,17 @@ def _unit_limit(target, root: str | None = None) -> str | None:
             except OSError:
                 continue
     return None
+
+
+def _cgroup_inodes(files) -> set:
+    """Los inodos de cgroup2 entre las claves de «files» de un conjunto ({(dispositivo del núcleo, inodo, gen)}): los
+    del cgroup del relevo (gaterelay.guard_cgroup), que el gate recuerda al adoptarlo."""
+    from arx.modules import bpflsm
+    try:
+        dev = bpflsm.kernel_dev(os.stat("/sys/fs/cgroup").st_dev)
+    except OSError:
+        return set()
+    return {int(e[1]) for e in files if len(e) >= 2 and int(e[0]) == dev}
 
 
 def _slice_thaw(target, root: str = CGROUP) -> str | None:
@@ -10279,6 +10483,7 @@ def _slice_thaw(target, root: str = CGROUP) -> str | None:
 
 def findings(events: list[dict]) -> list[dict]:
     """Los intentos que negó el núcleo y las ventanas abiertas, como hallazgos del guardián."""
+    from arx import accounts
     out = []
     for e in events:
         a = e.get("action")
@@ -10371,7 +10576,15 @@ def findings(events: list[dict]) -> list[dict]:
                                   "on another server, the accounts enrol their codes again). If {tool} is not yours, "
                                   "treat it as an attempt", tool=tool),
                         "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
-                        "fp_key": f"self_secrets_read|{tool}"})
+                        "fp_key": f"self_secrets_read|{e.get('exe')}|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "self_denied" and e.get("sig") == 254 and e.get("sender") == 1 and e.get("relay_cg") and \
+                not _slice_thaw(e.get("target")):
+            # lab de canales: systemd vuelve a aplicar lo de la unidad del relevo (daemon-reload en una actualización)
+            # mientras sujeta el conjunto; el núcleo se lo niega y el relevo sigue con lo que pidió al nacer
+            out.append({"sev": "info", "kind": "self_tamper",
+                        "detail": tr("systemd touched the cgroup of Arx's gate relay while it held the secrets during an "
+                                     "update ({n} time(s)); the kernel held it, as it holds anyone else", n=e.get("n")),
+                        "fp_key": f"self_tamper|relay_cg|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_denied" and e.get("sig") == 254 and e.get("sender") == 1 and _slice_thaw(e.get("target")):
             # systemd (desde la 25x) descongela el slice de encima cada vez que arranca un servicio: escribe 0 en su
             # cgroup.freeze. El núcleo se lo niega (ese fichero lo guarda: congelar system.slice congela a Arx) y systemd
@@ -10413,9 +10626,13 @@ def findings(events: list[dict]) -> list[dict]:
                 else tr("write into the kernel maps that guard those secrets") if e.get("sig") == 249 \
                 else tr("mount something over Arx's cgroup tree") if e.get("sig") == 248 \
                 else tr("write over a program that may use the TPM") if e.get("sig") == 247 \
+                else tr("make, in bpffs, something named like the sets that guard those secrets") \
+                if e.get("sig") == 246 \
                 else tr("send signal {s} to Arx", s=e.get("sig"))
             why = tr("only Arx's gate reads the secrets of the accounts' codes") if e.get("sig") == 253 else \
                 tr("only Arx's gate and guardian touch what guards those secrets") if e.get("sig") in (249, 250) \
+                else tr("only Arx's gate makes those sets, and the one there keeps the place while Arx runs") \
+                if e.get("sig") == 246 \
                 else tr("only Arx and the known TPM users of this server use it") if e.get("sig") in (251, 252) \
                 else tr("Arx reads its cgroup tree from its root; nothing legitimate is mounted over it") \
                 if e.get("sig") == 248 \
@@ -10428,7 +10645,22 @@ def findings(events: list[dict]) -> list[dict]:
                                      uid=e.get("uid") if e.get("uid") is not None else "?", what=what, n=e.get("n")),
                         "why": why,
                         "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
-                        "fp_key": f"self_tamper|kernel|{e.get('exe')}|{e.get('sig')}"})
+                        "fp_key": f"self_tamper|kernel|{e.get('exe')}|{e.get('sig')}"
+                                  + (f"|{int(float(e.get('at') or 0)) // 86400}" if e.get("sig") == 253 else "")})
+            if e.get("sig") == 253 and (named := _called_like_a_tool(e)):
+                out[-1]["why"] += ". " + tr("It is called {tool}, like a backup or antivirus tool, but its executable is "
+                                            "not the one of a signed package, or it could not be checked: if it is yours, "
+                                            "exclude {path} from it", tool=named, path=str(_totp_path()))
+        elif a == "self_tries_full":
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("the kernel stopped {n} more attempt(s) against Arx than its record holds between two "
+                                     "reads: they were denied, but who made them and what they tried was not noted", n=e.get("n"))
+                        if e.get("n") else
+                        tr("the kernel's record of attempts against Arx was full when it was read: some may have been "
+                           "denied without being noted"),
+                        "why": tr("thousands of processes trying to touch Arx at once is not normal use: look at what was "
+                                  "running on the server then"),
+                        "fp_key": f"self_tamper|tries_full|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_set_pin_replaced":   # pinguard: lo fijado en el conjunto de los secretos no es de Arx
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("in the set that guards the secrets of the Arx accounts' codes ({set}), what was "
@@ -10676,6 +10908,18 @@ def findings(events: list[dict]) -> list[dict]:
         elif a == "self_auth_refused":
             if e.get("why") in ("locked", "closed"):
                 continue                              # ya se avisó al empezar la espera
+            if e.get("channel") == accounts.UNKNOWN:
+                out.append({"sev": "high", "kind": "self_tamper",
+                            "detail": tr("{comm} (pid {pid}) asked Arx's gate to check credentials of {a} as if they came "
+                                         "from {said}, and the gate does not see them come from there: it counts them "
+                                         "apart", comm=e.get("comm") or "?", pid=e.get("peer") or "?",
+                                         a=e.get("account") or "?", said=e.get("said") or "?"),
+                            "why": tr("Telegram and the console only speak through Arx's guardian, and arx remote "
+                                      "through the command of an enrolled device: look at that process"),
+                            "target": {"pid": e.get("peer")},
+                            "fp_key": f"self_tamper|auth|{e.get('account')}|{accounts.UNKNOWN}|"
+                                      f"{int(float(e.get('at') or 0)) // 600}"})
+                continue
             out.append({"sev": "med", "kind": "self_tamper",
                         "detail": tr("Arx's gate refused the credentials of {a} through {c} (from {comm})",
                                      a=e.get("account") or "?", c=e.get("channel") or "?", comm=e.get("comm") or "?"),
@@ -10684,8 +10928,12 @@ def findings(events: list[dict]) -> list[dict]:
                                   f"{int(float(e.get('at') or 0)) // 600}"})
         elif a == "self_channel_closed":
             out.append({"sev": "crit", "kind": "self_tamper",
-                        "detail": tr("account {a}: too many failed attempts through {c} in 30 days; that channel is "
-                                     "closed for it", a=e.get("account") or "?", c=e.get("channel") or "?"),
+                        "detail": tr("account {a}: too many failed attempts in 30 days through channels Arx's gate does "
+                                     "not recognise; it checks no more of them. Its other channels go on as before",
+                                     a=e.get("account") or "?")
+                        if e.get("channel") == accounts.UNKNOWN else
+                        tr("account {a}: too many failed attempts through {c} in 30 days; that channel is "
+                           "closed for it", a=e.get("account") or "?", c=e.get("channel") or "?"),
                         "why": tr("someone is guessing its codes. Reopen it on the server:  sudo arx account reopen "
                                   "{a} {c}", a=e.get("account") or "?", c=str(e.get("channel") or "").split(":")[0]),
                         "fp_key": f"self_tamper|closed|{e.get('account')}|{e.get('channel')}"})
@@ -10701,6 +10949,25 @@ def findings(events: list[dict]) -> list[dict]:
                                      what=tr("remove Arx") if e.get("what") == "remove" else
                                      tr("go back to Arx {to}", to=e.get("to") or "?")),
                         "fp_key": f"self_permit|{e.get('what')}|{int(float(e.get('at') or 0))}"})
+        elif a == "self_permit_used":
+            who = tr("Arx itself") if e.get("via") == "arx" else tr("{tool} (pid {pid})", tool=e.get("via") or "?",
+                                                                    pid=e.get("via_pid") or "?")
+            out.append({"sev": "high", "kind": "self_permit",
+                        "detail": tr("the permit of {a} to {what} is being used: {who} asked for it",
+                                     a=e.get("account") or "?", who=who,
+                                     what=tr("remove Arx") if e.get("what") == "remove" else
+                                     tr("go back to Arx {to}", to=e.get("to") or "?")),
+                        "target": {"pid": e.get("peer"), "comm": e.get("comm")},
+                        "fp_key": f"self_permit|used|{e.get('what')}|{int(float(e.get('at') or 0))}"})
+        elif a == "self_permit_asked":
+            out.append({"sev": "info", "kind": "self_permit",
+                        "detail": tr("{comm} (pid {pid}) asked for the permit of {a} to {what}; it is not a package "
+                                     "manager, so the permit does not count as used", comm=e.get("comm") or "?",
+                                     pid=e.get("peer") or "?", a=e.get("account") or "?",
+                                     what=tr("remove Arx") if e.get("what") == "remove" else
+                                     tr("go back to Arx {to}", to=e.get("to") or "?")),
+                        "target": {"pid": e.get("peer"), "comm": e.get("comm")},
+                        "fp_key": f"self_permit|asked|{e.get('what')}|{int(float(e.get('at') or 0))}"})
         elif a == "self_unlock_stale":
             out.append({"sev": "low", "kind": "self_tamper",
                         "detail": tr("the new authorization word was used to unlock Arx's self-protection, which still "
@@ -10748,6 +11015,14 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("someone may have taken its maps while it was being created; it started again "
                                   "without them"),
                         "fp_key": f"self_tamper|modguard_provisional|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_set_not_arx" and e.get("waiting"):   # pinroot (N3): uno ocupado que no es de Arx no se espera
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("Arx's gate found in /sys/fs/bpf a set it did not make and that is not Arx's "
+                                     "({why}): it does not wait for it and keeps the secrets of the codes in its own",
+                                     why=e.get("why") or "?"),
+                        "why": tr("only Arx creates those sets, and only its guardian or its relay hands one over; "
+                                  "look at who made it:  ls -l /sys/fs/bpf"),
+                        "fp_key": f"self_tamper|set_not_arx_wait|{e.get('path')}|{e.get('why')}"})
         elif a == "self_set_not_arx":   # revisión gatepin (H1/H2): lo que tiene forma de conjunto y el núcleo no guarda
             out.append({"sev": "high", "kind": "self_tamper",
                         "detail": tr("Arx's gate was offered a set the kernel does not guard ({why}): it did not take "
@@ -11984,6 +12259,93 @@ def _set_held_alive(path: str) -> bool:
     return False
 
 
+_SHAPE_CACHE_S = 60.0
+_shape_cache: dict = {}
+
+
+def set_foreign_why(path: str, registered: bool = False) -> str | None:
+    """pinroot: antes de creer un conjunto que no es el suyo (esperar a que se lo pasen, o un traspaso): que sea de Arx.
+    Sus programas, por tag, gancho y mapas (bpflsm.set_shape_why), y, sin estar registrado en él, que el núcleo le niegue
+    escribir en su «who» (lo de probe_outsider, desde este mismo proceso). None si lo es; si no, por qué. Se recuerda un
+    minuto por conjunto (su «who» de ahora)."""
+    from arx.modules import bpflsm
+    if not _set_name_ok(path):
+        return "name"
+    try:
+        who_ino = os.stat(os.path.join(path, "who")).st_ino
+    except OSError:
+        return "who"
+    why = _set_shape_why(path, who_ino)
+    if why is None and not registered:
+        try:
+            os.close(bpflsm.obj_get(os.path.join(path, "who")))
+            why = "gives its maps to who is not registered"
+        except OSError as e:
+            if getattr(e, "errno", None) != errno.EPERM:
+                why = f"who: {getattr(e, 'errno', '?')}"
+    return why
+
+
+def _set_shape_why(path: str, who_ino: int | None = None) -> str | None:
+    """bpflsm.set_shape_why, recordado un minuto por conjunto (su «who» de ahora: cargar los programas para comparar
+    sus tags cuesta)."""
+    from arx.modules import bpflsm
+    if who_ino is None:
+        try:
+            who_ino = os.stat(os.path.join(path, "who")).st_ino
+        except OSError:
+            return "who"
+    hit = _shape_cache.get(path)
+    if hit and hit[0] == who_ino and time.monotonic() - hit[2] < _SHAPE_CACHE_S:
+        return hit[1]
+    why = bpflsm.set_shape_why(path)
+    _shape_cache[path] = (who_ino, why, time.monotonic())
+    if len(_shape_cache) > 64:
+        _shape_cache.pop(next(iter(_shape_cache)))
+    return why
+
+
+def _set_holder(path: str) -> str:
+    """pinroot (N3 de rev-gatepin16): ¿quién lo sujeta vivo? «arx»: el guardián (el proceso principal de arx.service,
+    sin duda) o el relevo de una actualización (el de su unidad), el que se lo pasaría; «other»: alguien vivo en «who»
+    que systemd dice que no es ninguno de los dos; «unknown»: systemd no lo dice ahora (se espera, como antes); «none»:
+    nadie vivo."""
+    from arx.modules import bpflsm
+    try:
+        fd = bpflsm.obj_get(os.path.join(path, "who"), bpflsm.BPF_F_RDONLY)
+        try:
+            keys = bpflsm.map_items(fd, 16, 4, bpflsm.MAX_WHO)
+        finally:
+            os.close(fd)
+    except OSError:
+        return "unknown"
+    seen = set()
+    for k in keys:
+        tgid, role, start = struct.unpack("<IIQ", k)
+        st = _stat(tgid)
+        if not st or st[1] != start:
+            continue
+        unit = "arx.service" if role == bpflsm.ROLE_GUARD else RELAY_UNIT if role == bpflsm.ROLE_RELAY else None
+        if unit is None:
+            seen.add("other")          # otro gate vivo: el de la unidad es este
+            continue
+        if unit in _ambiguous:
+            seen.add("unknown")
+            continue
+        sh = _systemd_show(unit, ("MainPID", "ActiveState"))
+        try:
+            main = int(sh.get("MainPID") or 0)
+        except ValueError:
+            main = 0
+        seen.add("arx" if main == tgid else "other" if sh.get("ActiveState") else "unknown")
+    return next((v for v in ("arx", "unknown", "other") if v in seen), "none")
+
+
+def _set_held_by_arx(path: str) -> bool:
+    """¿Lo sujeta vivo el guardián o el relevo comprobados? (_set_holder)"""
+    return _set_holder(path) == "arx"
+
+
 def _revoked_text(r) -> str:
     """rev-gatepin16 (N1): lo que el gate retiró al dejar de tomar esas semillas (dicho para que se sepa que hubo uso)."""
     if not isinstance(r, dict) or not r:
@@ -12083,6 +12445,8 @@ def _try_handover_locked(st: dict) -> str | None:
         try:
             if probe_outsider(path):           # revisión gatepin (H1/H2): solo un conjunto que el núcleo guarda
                 continue
+            if set_foreign_why(path, registered=True):   # pinroot: y con los programas de Arx (tag, gancho y mapas)
+                continue
             # sus sondas no son intentos; y (rev-gatepin15, Q1) lo que el guardián sabe del origen de los paquetes del
             # TPM: el gate lo toma de aquí, no de su estado del disco sin comprobar
             r = hand_set(path, who, gate, extra={"probes": list(_probe_pids), **_handover_origins()})
@@ -12107,7 +12471,8 @@ def set_ids(path: str) -> dict:
         try:
             fd = bpflsm.obj_get(os.path.join(path, name), bpflsm.BPF_F_RDONLY)
         except OSError as e:
-            if name in bpflsm.SEC_OPTIONAL and e.errno == errno.ENOENT:
+            if name in bpflsm.SEC_OPTIONAL and (e.errno == errno.ENOENT or
+                                                (e.errno == errno.EPERM and name in bpflsm.SEC_ANY_FD)):
                 continue
             raise
         try:
@@ -12661,6 +13026,22 @@ def accepted_pyz_digest() -> tuple[str, str] | str:
         return f"package: {type(e).__name__}: {str(e)[:80]}"
 
 
+def _put_lead(path: str, slot: int, key: bytes) -> None:
+    """pinroot: el relevo, en `lead` del conjunto (el guardián, registrado, pide su descriptor): mientras viva, nadie
+    crea al lado otro conjunto (bpflsm.sec_name_program). Un conjunto de antes, sin `lead`, no lo lleva."""
+    from arx.modules import bpflsm
+    try:
+        fd = bpflsm.obj_get(os.path.join(path, "lead"))
+    except OSError:
+        return
+    try:
+        bpflsm.map_update(fd, struct.pack("<I", slot), key)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
+
+
 def _start_relay(relay: dict) -> str | None:
     """Lanza el relevo (systemd-run: su unidad, fuera del cgroup del guardián, que systemd está parando), espera a que
     conteste READY con todo cargado, lo comprueba (el proceso principal de su unidad, el programa de Arx con «relay»,
@@ -12702,8 +13083,9 @@ def _start_relay(relay: dict) -> str | None:
         _stop_relay()
         return "unverified"
     key = bpflsm.who_key(pid, bpflsm.ROLE_RELAY, st[1])
-    for who_fd in relay.values():
+    for path, who_fd in relay.items():
         bpflsm.map_update(who_fd, key, struct.pack("<I", 1))
+        _put_lead(path, bpflsm.LEAD_RELAY, key)
     end = time.monotonic() + 15.0
     got: dict = {}
     while time.monotonic() < end:
@@ -12799,7 +13181,7 @@ def set_not_arx(path: str, registered: bool) -> str | None:
         return "gives its maps to who is not registered" if writable else "does not give its maps to who is registered"
     present = _guarded_idents()
     if not present:
-        return None
+        return _set_shape_why(path)        # pinroot: y sus programas, los de Arx (tag, gancho y mapas)
     try:
         ffd = bpflsm.obj_get(os.path.join(path, "files"), bpflsm.BPF_F_RDONLY)
     except OSError:
@@ -12826,7 +13208,7 @@ def set_not_arx(path: str, registered: bool) -> str | None:
         if opened != registered:
             return "the secrets file opens without being registered" if opened else \
                 "the secrets file does not open while registered"
-    return None
+    return _set_shape_why(path)            # pinroot: y sus programas, los de Arx (tag, gancho y mapas)
 
 
 def _guarded_idents() -> list[tuple[str, tuple[int, int]]]:

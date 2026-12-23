@@ -105,6 +105,22 @@ def ok(entry: dict) -> None:
         entry.update(streak=0, until=0)
 
 
+def join(entry: dict, other: dict, now: float) -> None:
+    """Los fallos de `other`, sumados a `entry` (lo modifica): los días, hasta WINDOW_MAX; la racha y la espera, la mayor
+    (la espera, como mucho CAP_S desde ahora)."""
+    days = _window(entry, now)
+    for d, n in _window(other, now).items():
+        days[d] = min(WINDOW_MAX, days.get(d, 0) + n)
+
+    def num(e: dict, key: str) -> float:
+        try:
+            return max(0.0, float(e.get(key) or 0))
+        except (TypeError, ValueError):
+            return 0.0
+    entry.update(streak=int(min(WINDOW_MAX, max(num(entry, "streak"), num(other, "streak")))),
+                 until=max(num(entry, "until"), min(num(other, "until"), now + CAP_S)), days=days)
+
+
 def clear(entry: dict) -> None:
     """Reabrir a mano (en el servidor, con una cuenta): todo a cero."""
     entry.clear()

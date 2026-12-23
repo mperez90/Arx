@@ -376,12 +376,14 @@ class ReadyOnceItHasItsSet(_Gate):
         return k
 
     def test_waiting_for_a_set_someone_alive_holds(self):
+        """pinroot (N3): alguien de Arx vivo y comprobado que se lo pasaría (el guardián o el relevo); otro vivo
+        cualquiera en «who» no hace esperar."""
         with mock.patch.object(selfprotect, "_secret_sets_quiet", lambda: ["/s/arx-sec-1"]), \
-                mock.patch.object(selfprotect, "_set_held_alive", lambda p: True):
+                mock.patch.object(selfprotect, "_set_holder", lambda p: "arx"):
             self.assertTrue(self._k().ready_pending())
         with mock.patch.object(selfprotect, "_secret_sets_quiet", lambda: ["/s/arx-sec-1"]), \
-                mock.patch.object(selfprotect, "_set_held_alive", lambda p: False):
-            self.assertFalse(self._k().ready_pending(), "sin nadie vivo que se lo pase: no espera")
+                mock.patch.object(selfprotect, "_set_holder", lambda p: "other"):
+            self.assertFalse(self._k().ready_pending(), "sin nadie de Arx vivo que se lo pase: no espera")
         self.assertFalse(self._k(state="off").ready_pending())
 
     def test_with_its_set_until_the_state_is_checked(self):
