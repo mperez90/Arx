@@ -725,8 +725,9 @@ FMODE_WRITE = 0x2
 # reiniciarse), un memory.swap.max a cero le quita el swap y un pids.max de 1 lo deja sin hilos ni procesos. A
 # diferencia de kill y freeze (acciones), los topes son atributos que systemd vuelve a aplicar a una unidad en marcha
 # (set-property, un drop-in con daemon-reload): pid 1 los escribe siempre (el gate los registra con ROLE_LIMITS, ver
-# selfprotect._arx_cgfiles); cualquier otro, no. El camino de root por systemd lo ven la vigilancia de
-# las unidades (un drop-in ajeno) y la comparación del guardián con el tope de la unidad.
+# selfprotect._arx_cgfiles); el guardián y el gate, también; cualquier otro, no. Lo que root cambie por systemd, con la
+# autoprotección puesta: el guardián quita el drop-in ajeno (selfprotect.keep_units) y el guardián y el gate vuelven a
+# escribir sus topes como los declara su unidad (gate.keep_own_limits).
 CG_ACTION_FILES = ("cgroup.kill", "cgroup.freeze")
 CG_ATTR_FILES = ("memory.high", "memory.max", "memory.swap.max", "pids.max")
 CG_FILES = CG_ACTION_FILES + CG_ATTR_FILES
@@ -1723,6 +1724,9 @@ class SelfGuard:
         self.unlock_until_ns = 0
         self.pid1_ok = False
         self.gate_stale_ns = 0
+        # el reloj de bpf_ktime_get_ns: CLOCK_MONOTONIC del espacio de tiempo inicial (dentro de uno con desfase se le
+        # quita, como en Enforcer.beat)
+        self.mono_offset_ns = timens_monotonic_offset_ns()
 
     def _load_exe_writes(self) -> None:
         """N2 y N1 (rev-gatepin13/14): abrir para escribir y truncar un ejecutable de la lista del TPM, negado (programas
@@ -1864,14 +1868,16 @@ class SelfGuard:
                    struct.pack("<QQQ", self.unlock_until_ns, int(self.pid1_ok), self.gate_stale_ns))
 
     def unlock(self, until_ns: int) -> None:
-        """Hasta `until_ns` (CLOCK_MONOTONIC del núcleo), nada se niega: lo abrió tu palabra."""
-        self.unlock_until_ns = max(0, int(until_ns))
+        """Hasta `until_ns` (CLOCK_MONOTONIC de este proceso; al núcleo, sin el desfase de su espacio de tiempo), nada
+        se niega: lo abrió tu palabra."""
+        until_ns = int(until_ns)
+        self.unlock_until_ns = max(0, until_ns - getattr(self, "mono_offset_ns", 0)) if until_ns else 0
         self._state()
 
     def gate_alive(self, now_ns: int | None = None) -> None:
         """El gate sigue vivo (cada vuelta de su bucle): si deja de decirlo durante GATE_STALE_NS, systemd puede con él
         (su WatchdogSec lo mata y lo vuelve a arrancar)."""
-        now = time.monotonic_ns() if now_ns is None else int(now_ns)
+        now = (time.monotonic_ns() - getattr(self, "mono_offset_ns", 0)) if now_ns is None else int(now_ns)
         self.gate_stale_ns = now + GATE_STALE_NS
         self._state()
 

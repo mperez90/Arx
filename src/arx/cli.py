@@ -1129,7 +1129,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_conf.add_argument("--discard", action="store_true", help=tr("discard it instead (asks for nothing)"))
     p_aup = sub.add_parser("authorize-upgrade", help=tr("allow going back to an older Arx or removing it, for 15 min "
                                                         "(an account with «configure»; upgrading needs nothing)"))
-    p_aup.add_argument("--to", default=None, help=tr("the exact older version to go back to"))
+    p_aup.add_argument("--to", default=None, help=tr("the exact older version to go back to, or the installed one to "
+                                                      "install it again"))
     p_aup.add_argument("--remove", action="store_true", help=tr("allow removing Arx"))
     p_aup.add_argument("--check", choices=["upgrade", "remove"], default=None,
                        help=tr("for the package scripts: exit 0 if it is allowed"))
