@@ -16,6 +16,7 @@ sys.path.insert(0, HERE)
 
 from arx import config, consensus, jury  # noqa: E402
 from arx.modules import attack, beacon, intrusion, nftnl  # noqa: E402
+from unittest import mock  # noqa: E402
 
 NOW = 1_765_400_000.0
 C2 = "45.9.148.99"
@@ -119,6 +120,9 @@ class Statistics(unittest.TestCase):
 
 class Findings(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         reset()
         self.tmp = tempfile.mkdtemp()
         os.environ["ARX_STATE_DIR"] = self.tmp
@@ -674,6 +678,9 @@ class AuthorityQuorum(unittest.TestCase):
 
 class PeersReport(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         self.tmp = tempfile.mkdtemp()
         os.environ["ARX_STATE_DIR"] = self.tmp
         os.environ["ARX_CONFIG_DIR"] = self.tmp
