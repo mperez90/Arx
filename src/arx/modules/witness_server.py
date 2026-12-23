@@ -498,6 +498,8 @@ class Witness:
                 return 403, {"ok": False, "error": "bad signature"}
             if p.get("agent") != aid or p.get("v") != 1 or p.get("type") != "beat":
                 return 400, {"ok": False, "error": "bad beat"}
+            if p.get("signer") == "gate":
+                a["gate_signed"] = True   # 0.1.2 (gatesign): sus llaves las tiene su gate (lo de su CLI va sin sellar)
             # cada fuente su cuenta: el servicio, la CLI (arx witness test|pause) y el último latido de la parada
             source = p.get("source") if p.get("source") in ("service", "cli", "stop") else "service"
             key = "hseq" if source == "service" else f"hseq_{source}"
@@ -1173,6 +1175,9 @@ class Witness:
         keys = {int(anc["ep"]): bytes.fromhex(anc["key"])} if _hex(anc.get("key"), 64) else {}
         v = logchain.Verifier(keys, keys_for=anc.get("id"), chain_id=anc.get("id"), seq=anc.get("seq"),
                               head=anc.get("head"))
+        # 0.1.2 (gatesign): en un servidor cuyo gate firma, lo que escribió su CLI llega sin sellar y lo ata la siguiente
+        # línea del guardián: al final de la copia, aún no es un problema
+        v.pending_ok = a.get("gate_signed") is True
         try:
             for n, raw in logchain.lines_of(self._copy_path(a["id"])):
                 _cid, seq = _seq(raw)

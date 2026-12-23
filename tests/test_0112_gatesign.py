@@ -542,6 +542,25 @@ class WhatTheWitnessSaw(_Signed):
         self.assertEqual(last[0], "med")
         self.assertIn("mperez", last[1])
 
+    def test_the_copy_of_a_server_whose_gate_signs_waits_for_its_guardian(self):
+        r = self.paired()
+        self.assertNotIn("gate_signed", self.w.agents[r["agent"]])
+        self.w.beat(self.stopped("restart", signer="gate"))
+        a = self.w.agents[r["agent"]]
+        self.assertIs(a.get("gate_signed"), True)
+        self.pid = GUARD
+        path = Path(os.environ["ARX_STATE_DIR"]) / "incidents.jsonl"
+        logchain.append(path, {"kind": "incident", "sev": "low"})
+        a["chain"] = {"anchor": logchain.anchor(), **logchain.anchor()}
+        logchain.append(path, {"kind": "incident", "sev": "low"})
+        logchain.append_unsealed(path, {"kind": "account_authorized", "sev": "info"}, "cli")
+        self.w._copy_path(a["id"]).write_bytes(path.read_bytes())
+        rep = self.w.verify_copy(a["id"])
+        self.assertTrue(rep["ok"], rep["problems"])
+        self.assertEqual(rep["waiting"], 1)
+        a.pop("gate_signed")
+        self.assertFalse(self.w.verify_copy(a["id"])["ok"])
+
     def test_pairing_again_the_witness_signs_what_it_saw(self):
         r = self.paired()
         self.w.agents[r["agent"]].update(status="uninstalled", removed={"permit": True, "who": "mperez",
