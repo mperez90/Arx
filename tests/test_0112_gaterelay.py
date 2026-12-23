@@ -102,6 +102,9 @@ class ByteVM:
             elif op == 0x2D:
                 if r[dst] > r[src]:
                     pc += off
+            elif op == 0x45:
+                if r[dst] & imm & self.M64:
+                    pc += off
             elif op == 0x25:
                 if r[dst] > (imm & self.M64):
                     pc += off

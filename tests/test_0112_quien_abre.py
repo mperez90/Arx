@@ -98,7 +98,7 @@ class WhatTheKernelNotes(unittest.TestCase):
         self.assertEqual((got, woken), ("allow", 1))                 # nunca niega: lo hacen los otros programas
         self.assertEqual(self.one(log), {
             "pid": PID, "exe": EXE, "class": 1, "args": 1000, "ino": INO, "n": 1, "ktime": 99, "birth": 777_000,
-            "uid": 1003, "comm": "copia", "above": [(PID - i, 1000 * (i + 1)) for i in range(1, 5)]})
+            "uid": 1003, "comm": "copia", "script": None, "above": [(PID - i, 1000 * (i + 1), None) for i in range(1, 5)]})
 
     def test_again_is_counted_and_does_not_wake(self):
         _got, log, _w = opened()
@@ -118,10 +118,10 @@ class WhatTheKernelNotes(unittest.TestCase):
 
     def test_what_is_missing_is_left_out(self):
         got, log, _w = opened(above=1)
-        self.assertEqual((got, self.one(log)["above"]), ("allow", [(PID - 1, 2000)]))
+        self.assertEqual((got, self.one(log)["above"]), ("allow", [(PID - 1, 2000, None)]))
         got, log, _w = opened(mm=False)
         r = self.one(log)
-        self.assertEqual((got, r["exe"], r["args"], r["above"][0]), ("allow", b"\0" * 24, 0, (PID - 1, 0)))
+        self.assertEqual((got, r["exe"], r["args"], r["above"][0]), ("allow", b"\0" * 24, 0, (PID - 1, 0, None)))
         got, log, woken = opened(ring=False)
         self.assertEqual((got, len(log), woken), ("allow", 1, 0))
 
@@ -186,7 +186,7 @@ class TheLogOfTheGate(unittest.TestCase):
 def keeper(**k):
     out = selfprotect.Keeper.__new__(selfprotect.Keeper)
     out.lock, out.rl, out.rl_why, out.sg, out.sec, out.mg, out.lin = threading.Lock(), None, None, None, None, None, None
-    out.totp_inode = None
+    out.totp_inode, out.retry = None, {"readers": selfprotect.Backoff()}
     for name, v in k.items():
         setattr(out, name, v)
     return out
@@ -214,7 +214,7 @@ class Log:
 class TheGateLooks(unittest.TestCase):
     def setUp(self):
         self.looked = []
-        p = mock.patch.object(secretreads, "look", lambda r: self.looked.append(r["pid"]) or {
+        p = mock.patch.object(secretreads, "look", lambda r, scripts=None: self.looked.append(r["pid"]) or {
             "exe": f"/usr/bin/p{r['pid']}", "kexe": r["exe"].hex()})
         p.start()
         self.addCleanup(p.stop)
@@ -306,7 +306,7 @@ class TheGateLooks(unittest.TestCase):
     def test_in_front_again_when_any_of_the_refusing_programs_is_another(self):
         numbers = {7: 70, 8: 80, 9: 90}
         sg = mock.Mock(fds=[7], arxfiles={})
-        k = keeper(rl=mock.Mock(ring_fd=None), rl_of=sg, sg=sg,
+        k = keeper(rl=mock.Mock(ring_fd=None, scripts=None), rl_of=sg, sg=sg,
                    sec=mock.Mock(files=set(), fds={bpflsm.SEC_LINKS[0]: 8}), totp_inode=None, rl_thread=None)
         said = []
         k.rl.attach = lambda on: said.append(on)

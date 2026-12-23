@@ -379,8 +379,8 @@ def _attested(line: tuple | None, said: dict, scripts) -> dict | None:
     lang = _lang(runs) or (_lang(head[1].split()[0]) if env and len(head) > 1 else None)
     if lang in (None, "any"):
         return None
-    code = parse(runs, [runs, *head[1:], path], cwd).get("code") if len(head) > 1 and not env else None
-    return {"lang": lang, "script": path, **({"code": code} if code else {}),
+    given = parse(runs, [runs, *head[1:], path], cwd) if len(head) > 1 and not env else {}
+    return {"lang": lang, "script": path, **{k: given[k] for k in ("code", "alone") if given.get(k)},
             # con otra línea de órdenes que la suya, lo que se le dio no se sabe
             "files": p["files"] if p.get("script") == path and "files" in p else [["c", None]],
             "told": {"key": said["key"].hex(), "at": _wall(said["at"]), "same": same}}

@@ -17,7 +17,9 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
 from arx import config, obstime  # noqa: E402
-from arx.modules import baseline, fsworker, fusefence, kshield, pkgdb, provenance, secretreads, selfprotect  # noqa: E402
+from arx.modules import (  # noqa: E402
+    baseline, execscript, exeid, fsworker, fusefence, kshield, pkgdb, provenance, secretreads, selfprotect,
+)
 
 DAY = 86400.0
 T0 = 1_000_000.0
@@ -122,17 +124,31 @@ class TheCommandLine(unittest.TestCase):
 
 
 class Processes:
-    """Un árbol de procesos: pid → (arg_start, ejecutable, argumentos, entorno)."""
+    """Un árbol de procesos: pid → (arg_start, ejecutable, argumentos, entorno). Los guiones se ejecutaron por su ruta: el
+    núcleo apuntó cuál es cada uno (`said`)."""
 
     def __init__(self, test, tree):
         self.tree, self.langs = tree, {}
+        scripts = {}
+        for _at, exe, line, *_env in tree.values():
+            argv = line.split(" ")
+            script = secretreads.parse(exe, argv).get("script")
+            if script:
+                opts = " ".join(argv[1:argv.index(script)]) if script in argv else ""
+                scripts[script] = [exe, *([opts] if opts else [])]
+        self.scripts = mock.Mock()
+        self.scripts.name = lambda said: next((s for s in scripts if key(s) == said["key"]), None)
+        self.first = scripts               # su primera línea: el intérprete y sus opciones
         st = contextlib.ExitStack()
         test.addCleanup(st.close)
 
         def env(pid, lang=None):
             self.langs[pid] = lang
             return dict(tree[pid][3]) if len(tree[pid]) > 3 else {}
-        for p in (mock.patch.object(secretreads, "_image", lambda pid: tree[pid][0] if pid in tree else None),
+        for p in (mock.patch.object(execscript, "is_it", lambda path, said: key(path) == said["key"]),
+                  mock.patch.object(execscript, "shebang", lambda path: self.first.get(path, [])),
+                  mock.patch.object(kshield, "boottime_ns", lambda: 10 ** 12),
+                  mock.patch.object(secretreads, "_image", lambda pid: tree[pid][0] if pid in tree else None),
                   mock.patch.object(secretreads, "_fixed", lambda pid, args: False),
                   mock.patch.object(secretreads, "_env", env),
                   mock.patch.object(secretreads.os, "readlink", lambda p: "/srv"),
@@ -142,16 +158,26 @@ class Processes:
                   mock.patch.object(selfprotect, "_exe_ident", lambda pid, exe: [1, exe])):
             st.enter_context(p)
 
+    def said(self, pid, flags=0):
+        """Lo que apuntó el núcleo del guion de ese proceso; None si no corre ninguno."""
+        _at, exe, line, *_env = self.tree.get(pid, (0, "", ""))
+        script = secretreads.parse(exe, line.split(" ")).get("script")
+        return {"key": key(script), "gen": 0, "flags": flags, "at": 0} if script else None
+
+    def record(self, pid, **k):
+        exe = self.tree[pid][1] if pid in self.tree else "/usr/bin/x"
+        rec = {"pid": pid, "exe": key(exe), "args": pid * 10, "comm": os.path.basename(exe)[:15], "birth": 0,
+               "script": self.said(pid), "above": (), **k}
+        return {**rec, "above": [(p, p * 10, self.said(p)) for p in rec["above"]]}
+
 
 class WhoWasIt(unittest.TestCase):
     """Lo que se mira de un proceso, a partir de lo que apuntó el núcleo."""
 
     def look(self, tree, pid=100, above=(), args=None, comm=None):
         self.seen = Processes(self, tree)
-        exe = tree[pid][1] if pid in tree else "/usr/bin/x"
-        return secretreads.look({"pid": pid, "exe": key(exe), "args": args if args is not None else pid * 10,
-                                 "comm": comm or os.path.basename(exe)[:15],
-                                 "above": [(p, p * 10) for p in above]})
+        return secretreads.look(self.seen.record(pid, above=above, **({"args": args} if args is not None else {}),
+                                                 **({"comm": comm} if comm else {})), self.seen.scripts)
 
     def test_the_program_and_its_script(self):
         got = self.look({100: (1000, PY, "/usr/bin/python3 /usr/bin/borg create", {"PYTHONPATH": "/x"})}, comm="borg")
@@ -168,10 +194,10 @@ class WhoWasIt(unittest.TestCase):
 
     def test_one_that_changes_while_it_is_looked_at(self):
         tree = {100: (1000, "/usr/bin/restic", "restic backup")}
-        Processes(self, tree)
+        rec = Processes(self, tree).record(100, exe=key("/usr/bin/cat"), comm="cat")
         seen = iter([1000, 2000, 2000, 2000])
         with mock.patch.object(secretreads, "_image", lambda pid: next(seen)):
-            got = secretreads.look({"pid": 100, "exe": key("/usr/bin/cat"), "args": 1000, "comm": "cat", "above": []})
+            got = secretreads.look(rec)
         self.assertTrue(got["gone"])
         self.assertNotIn("exe", got)
 
@@ -229,12 +255,11 @@ class WhoWasIt(unittest.TestCase):
         self.assertNotIn("by", self.look(self.TREE, above=(0, 90)))
 
     def test_with_fixed_addresses_nobody_is_named(self):
-        Processes(self, self.TREE)
+        seen = Processes(self, self.TREE)
         with mock.patch.object(secretreads, "_fixed", lambda pid, args: pid == 95):
-            self.assertNotIn("by", secretreads.look({"pid": 100, "exe": key("/usr/bin/cp"), "args": 1000, "comm": "cp",
-                                                     "above": [(95, 950), (90, 900)]}))
+            self.assertNotIn("by", secretreads.look(seen.record(100, above=(95, 90)), seen.scripts))
         with mock.patch.object(secretreads, "_fixed", lambda pid, args: pid == 100):
-            got = secretreads.look({"pid": 100, "exe": key("/usr/bin/cp"), "args": 1000, "comm": "cp", "above": []})
+            got = secretreads.look(seen.record(100), seen.scripts)
         self.assertEqual((got.get("gone"), got.get("exe")), (True, None))
 
     def test_only_what_reads_what_it_is_told_belongs_to_another(self):
@@ -400,11 +425,16 @@ class _Server(unittest.TestCase):
     def ev(self, exe, script=None, at=T0, sig=253, **k):
         return {"action": "self_denied", "sender": 4242, "comm": os.path.basename(script or exe)[:15], "exe": exe,
                 "kexe": key(exe).hex() if exe else None, "uid": 0, "sig": sig, "n": 3, "target": 99, "at": at,
-                "tried": at, "codes": sig == 253, **({"lang": secretreads._lang(exe)} if exe else {}),
-                **({"script": script} if script else {}), **k}
+                "tried": at, "born": at - 60, "codes": sig == 253, **({"lang": secretreads._lang(exe)} if exe else {}),
+                **({"script": script, "told": self.told(script)} if script else {}), **k}
 
     def by(self, script="/usr/bin/rsnapshot", exe=PERL, **k):
-        return {"exe": exe, "exe_id": [1, 2], "script": script, "lang": secretreads._lang(exe), "cwd": "/srv", **k}
+        return {"exe": exe, "exe_id": [1, 2], "script": script, "lang": secretreads._lang(exe), "cwd": "/srv",
+                "told": self.told(script), **k}
+
+    def told(self, script):
+        """Lo que apuntó el núcleo al ejecutarlo: es ese fichero."""
+        return {"key": key(script).hex(), "at": T0 - 60, "same": True}
 
     def said(self, e):
         got = selfprotect.findings([e])
@@ -546,11 +576,45 @@ class WhatTheKernelSaw(_Server):
         self.assertIn("|cp|", f["item"])
         self.nobody({**self.ev(PY), **gone})
 
-    def test_a_script_that_changed_after_the_attempt(self):
-        self.stat["/usr/bin/borg"] = {"ctime_ns": int((T0 + 1) * 1e9)}
-        self.nobody(self.ev(PY, "/usr/bin/borg"))
-        self.stat["/usr/bin/borg"] = {"ctime_ns": int((T0 - 1) * 1e9)}
-        self.assertEqual(self.said(self.ev(PY, "/usr/bin/borg"))["sev"], "high")
+    def test_a_script_that_is_no_longer_the_one_that_ran(self):
+        """El núcleo apuntó cuál era en el exec: si en su ruta hay otro, solo lo sigue siendo si se actualizó su paquete."""
+        e, since = {**self.ev(PY, "/usr/bin/borg")}, []
+        e["told"] = {**e["told"], "key": key("otro").hex()}
+        updated = lambda pkg, at: since.append((pkg, at)) or self.updated  # noqa: E731
+        with mock.patch.object(exeid, "changed_since", updated):
+            self.updated = False
+            self.nobody(e)
+            self.updated = True
+            f = self.said(e)
+            self.assertEqual((f["sev"], f["item"]), ("high", "/usr/bin/borg|borgbackup=1.0|gate-totp.json"))
+            self.assertEqual(since, [("borgbackup", T0 - 60)] * 2)
+            self.packages["/root/copia.py"], self.content["/root/copia.py"] = None, "c"               # sin paquete, nunca
+            e = self.ev(PY, "/root/copia.py")
+            self.assertIn("item", self.said(e))
+            self.nobody({**e, "told": {**e["told"], "key": key("otro").hex()}})
+
+    def test_what_only_its_command_line_says(self):
+        """`python3 /ruta`: nadie más dice que sea ese guion. Se dice cuál parece, y no se puede aceptar."""
+        for script, tool in (("/usr/bin/borg", "borg"), ("/root/copia.py", None)):
+            self.content[script] = "c"
+            e = {k: v for k, v in self.ev(PY, script).items() if k != "told"}
+            f = self.said(e)
+            self.assertEqual((f["sev"], f["kind"], "set" in f), ("high", "self_secrets_read", False), script)
+            self.assertIn(script, f["detail"])
+            self.assertIn("por su ruta", f["why"])
+            self.assertNotEqual(self.said({**e, "uid": 5})["fp_key"], f["fp_key"])
+            # donde el núcleo no lo dice de ninguno, no se manda hacer lo que no sirve
+            mute = self.said({**e, "mute": True})["why"]
+            self.assertNotIn("por su ruta", mute)
+            self.assertIn("arx doctor", mute)
+            self.nobody({**e, "code": {"-c": "/tmp/x.py"}}, "con código de otro")
+            self.others.add(script)
+            self.nobody(e, "que otro puede escribir")
+            self.others.clear()
+        # lo que lanzó un guion que sí se sabe, es de ese guion
+        e = {k: v for k, v in self.ev(PY, "/root/copia.py", by=self.by("/root/copia.sh", BASH)).items() if k != "told"}
+        self.content["/root/copia.sh"] = "s"
+        self.assertTrue(self.said(e)["item"].startswith("/root/copia.sh|"))
 
     def test_two_unknown_programs_are_two_alerts(self):
         a, b, c = (self.nobody({**self.ev(x), "exe": None, "gone": True, "lang": None})

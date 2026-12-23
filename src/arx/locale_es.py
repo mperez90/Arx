@@ -10018,6 +10018,18 @@ ES = {
         "Fue {path}, que no está como lo instaló un paquete firmado. Si es tuyo, exclúyele:  {line}",
     "It runs with code of others: {what}": "Corre con código de otros: {what}",
     "The Python modules next to it ({n}) count as part of it: a change in any of them is told again. If it does not use them, put it in a directory of its own": "Los módulos de Python que tiene al lado ({n}) cuentan como parte de él: si cambia alguno, se vuelve a decir. Si no los usa, ponlo en un directorio para él solo",
+    "this kernel does not tell which script each process runs (arx doctor says why), and a command line says whatever its "
+    "process wants: it cannot be accepted. If it is yours, exclude from it:  {line}":
+        "este núcleo no dice qué guion corre cada proceso (arx doctor dice por qué), y una línea de órdenes dice lo que "
+        "quiera su proceso: no se puede aceptar. Si es tuyo, excluye de él:  {line}",
+    "only its command line says that it is {path}, and a process writes there whatever it wants. If it is yours, exclude "
+    "from it:  {line}":
+        "que es {path} solo lo dice su línea de órdenes, y ahí cada proceso escribe lo que quiere. Si es tuyo, excluye de "
+        "él:  {line}",
+    "  · To be able to accept it, run it by its path (its first line `#!` and the interpreter, and chmod +x), or from a "
+    "script that is run that way: the kernel then says which one it is":
+        "  · Para poder aceptarlo, lánzalo por su ruta (su primera línea con `#!` y el intérprete, y chmod +x), o desde un "
+        "guion que se lance así: entonces el núcleo dice cuál es",
     "It says it was {path}, and next to it there are more Python modules than Arx compares: put it in a directory of its own and you will be able to accept it": "Dice que fue {path}, y a su lado hay más módulos de Python de los que Arx compara: ponlo en un directorio para él solo y podrás aceptarlo",
     "{tool} reads whatever it is told, and nothing says whose copy this is. If it is yours, exclude the files from it:  "
     "{line}  · Run from a script of yours, the script is what Arx recognises (and what you can accept)":
