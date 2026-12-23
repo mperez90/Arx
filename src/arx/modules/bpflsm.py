@@ -761,6 +761,13 @@ def self_offsets(btf: BTF) -> dict | None:
     if not all(v is not None for v in out.values()):
         return None
     out["mkdir"] = btf.find(BTF.KIND_FUNC, MKDIR_HOOK)   # L3-6: opcional (un núcleo sin él sigue con el repaso de 2 s)
+    # 0.1.2 · lanzamiento (rev-lanzamiento, N2): opcional. El dentry de inode_setattr va en otra posición según el
+    # núcleo (5.14: dentry, attr; 6.3 en adelante: idmap, dentry, attr): se toma de los nombres de su BTF
+    out["setattr"] = btf.find(BTF.KIND_FUNC, SETATTR_HOOK)
+    out["d_inode"] = btf.member("dentry", "d_inode")
+    from arx.modules import kbrake
+    params = kbrake.func_params(btf, SETATTR_HOOK) or []
+    out["setattr_dentry"] = params.index("dentry") if "dentry" in params else None
     # revisión de L3 (R6): opcionales, para negar el TPM a quien no es Arx
     out["i_rdev"] = btf.member("inode", "i_rdev")
     out["real_parent"] = btf.member("task_struct", "real_parent")
@@ -1163,6 +1170,40 @@ def mkdir_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, file
     ])
 
 
+# 0.1.2 · lanzamiento (rev-lanzamiento, N2): `inode_setattr` sobre lo de los cgroups de Arx. La identidad del proceso
+# principal se coteja con la hora de creación del cgroup de su unidad (selfprotect._launch_anchor), y root cambiaba
+# esas horas con touch (utimensat) o el dueño y los permisos con chown/chmod. Ahora el núcleo lo niega a quien no es
+# Arx en los directorios de las unidades de Arx y en sus ficheros de control (los mismos inodos de `files`), con las
+# reglas de pid 1 (systemd no cambia atributos de los cgroups de una unidad sin Delegate=; si lo hiciera, pid 1 pasa en
+# lo que puede tocar). Opcional: si el núcleo no lo admite, el ancla sigue acotada entre su suelo y su techo.
+SETATTR_HOOK = "bpf_lsm_inode_setattr"
+
+
+def setattr_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, files_fd: int) -> bytes:
+    """inode_setattr(…, dentry, attr): cambiar las horas, el dueño o los permisos de un inodo de un cgroup de Arx (en
+    `files`). r8 = el inodo (lo que se anota como «destino»), r7 = CG_MARK."""
+    return assemble([
+        mov_reg(6, 1),
+        ldx_dw(2, 6, 8 * off["setattr_dentry"]),   # dentry
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(2, 2, off["d_inode"]),
+        ("jeq_imm", 2, 0, "allow"),
+        ldx_dw(3, 2, off["i_sb"]),
+        ldx_dw(3, 3, off["s_magic"]),
+        ("jne_imm", 3, CGROUP2_MAGIC, "allow"),
+        ldx_dw(8, 2, off["i_ino"]),
+        stx_dw(10, 8, -40),
+        ld_map_fd(1, files_fd),
+        mov_reg(2, 10), add_imm(2, -40),
+        call(HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        ldx_w(3, 0, 0),
+        stx_w(10, 3, -8),                      # el rol de la unidad dueña
+        mov_imm(7, CG_MARK),
+        *_self_tail(protect_fd, state_fd, tries_fd, pid1_rules=True, sigterm_ok=False, target_is_task=False),
+    ])
+
+
 # Revisión de L3 (R6): el TPM (/dev/tpmrm0, /dev/tpm0) solo para Arx. Quien sea root podía pedirle al TPM lo mismo que
 # el gate (abrir la llave sellada del estado del gate, subir el contador hasta dejar inservible el estado guardado).
 # file_open de un dispositivo de caracteres cuyo número (i_rdev, en el formato del núcleo) está en `devs`.
@@ -1530,6 +1571,16 @@ class SelfGuard:
                     self.mkdir_guarded = True
                 except BpfError:
                     self.mkdir_guarded = False
+            self.setattr_guarded = False
+            if all(self.off.get(k) is not None for k in ("setattr", "setattr_dentry", "d_inode")):
+                try:   # rev-lanzamiento (N2): si este núcleo no lo admite, sigue lo demás
+                    fd, _log = prog_load(setattr_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
+                                                         self.files_fd), self.off["setattr"], b"arx_self_attr")
+                    self.fds.append(fd)
+                    self.fds.append(attach(fd))
+                    self.setattr_guarded = True
+                except BpfError:
+                    self.setattr_guarded = False
         except BaseException:
             self.close()
             raise

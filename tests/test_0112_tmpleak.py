@@ -497,6 +497,9 @@ class TheWriterSurvivesTheDisk(_Env):
         self.assertFalse(os.path.exists(self.d))
 
     def test_the_run_dir_without_the_tree_is_none(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         os.environ.pop("ARX_RUN_DIR", None)
         config.state_dir()
         shutil.rmtree(self.d)
