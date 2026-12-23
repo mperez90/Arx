@@ -13109,8 +13109,6 @@ ES = {
         "olvidar sus credenciales de sudo en caché",
     "block {ip}, where it logged in from lately (it expires on its own)":
         "bloquear {ip}, desde donde entró hace poco (caduca solo)",
-    "pause the container {name} it started, keeping the image":
-        "pausar el contenedor {name} que arrancó, conservando la imagen",
     "stop its user services from starting on their own at boot":
         "que sus servicios de usuario no arranquen solos al encender",
     "{w} is not in the plan (see it with  arx users contain {name})":
@@ -13239,4 +13237,6 @@ ES = {
         "{path} es un enlace a {target}, que no es un fichero de la cuenta en su home: Arx no lo mueve (el bloqueo deja fuera a la cuenta)",
     "(where the link {link} leads)":
         "(adonde lleva el enlace {link})",
+    "pause the {runtime} container {name} it started, keeping the image":
+        "pausar el contenedor de {runtime} {name} que arrancó, conservando la imagen",
 }
