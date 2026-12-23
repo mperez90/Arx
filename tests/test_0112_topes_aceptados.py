@@ -88,6 +88,26 @@ class TheGrantForTheLimits(_Env):
         self.assertFalse(k.auth.get("unit_limits"))
         self.assertIn("self_auth_refused", [e["action"] for e in k.events])
 
+    def test_never_below_what_the_unit_uses_now(self):
+        k = self.keeper()
+        props = {"MemoryMax": "512M"}                                   # por encima del suelo del gate
+        self.grant(k, selfprotect.limits_action(GATE, props))
+        cg = os.path.join(self.d, "cg")
+        os.makedirs(os.path.join(cg, GATE))
+        with open(os.path.join(cg, GATE, "memory.current"), "w", encoding="ascii") as f:
+            f.write(str(600 << 20))                                     # ocupa 600M ahora
+        with mock.patch.object(selfprotect, "CGROUP", cg), \
+                mock.patch.object(k, "_persist_auth", lambda now=False: self.fail("no se guarda nada")):
+            r = k._unit_limits({"unit": GATE, "set": props, "grant": "t"}, 500)
+        self.assertEqual(r, {"ok": False, "why": "in use"})
+        self.assertFalse(k.auth.get("unit_limits"))
+        self.assertFalse(k.grants["t"]["spent"])                         # el pase sigue sin gastar
+        with open(os.path.join(cg, GATE, "memory.current"), "w", encoding="ascii") as f:
+            f.write(str(300 << 20))
+        with mock.patch.object(selfprotect, "CGROUP", cg), \
+                mock.patch.object(k, "_persist_auth", lambda now=False: True):
+            self.assertTrue(k._unit_limits({"unit": GATE, "set": props, "grant": "t"}, 500).get("ok"))
+
     def test_what_is_accepted_is_kept_at_once(self):
         k = self.keeper()
         props = {"MemoryMax": "768M"}
