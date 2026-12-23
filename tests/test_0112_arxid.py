@@ -6,7 +6,6 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
-import collections  # noqa: E402
 import contextlib  # noqa: E402
 import errno  # noqa: E402
 import struct  # noqa: E402

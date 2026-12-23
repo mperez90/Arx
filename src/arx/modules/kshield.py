@@ -66,7 +66,7 @@ import weakref
 from arx import runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
-from arx.modules import vitals
+from arx.modules import statsig, vitals
 from arx.textio import textlines
 
 # ── lo que se suma a kguard ───────────────────────────────────────────────────
@@ -2155,11 +2155,7 @@ def verified_files(paths) -> frozenset:
 
 
 def _sig(path: str):
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return (st.st_ino, st.st_dev, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    return statsig.settling_at(path)
 
 
 def exempt_paths(learned: dict | None = None) -> dict[str, int]:

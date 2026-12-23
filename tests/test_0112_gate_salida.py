@@ -3,13 +3,15 @@
   · al cerrar, los enlaces de los programas (lo que hace al núcleo rehacer el trampolín de cada gancho) se cierran
     varios a la vez y antes que el resto; cada descriptor, una sola vez; sin hilos, uno tras otro;
   · los programas del núcleo, los de módulos y los del freno cierran así los suyos;
-  · el tope de la parada (STOP_TOTAL_S) y el TimeoutStopSec de la unidad casan con lo que tarda."""
+  · el tope de la parada (STOP_TOTAL_S) y el TimeoutStopSec de la unidad casan con lo que tarda;
+  · el vigía que sale por el tope deja el conjunto y, en esa misma salida, vence su latido antes de irse."""
 import os
 import re
 import sys
 import threading
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 os.environ["ARX_LANG"] = "es"
@@ -153,6 +155,35 @@ class TheProgramsCloseTheirLinksTogether(unittest.TestCase):
         # gate, por debajo de su TasksMax
         self.assertLessEqual(3 * bpflsm.CLOSE_WIDTH + 6 + 16, gate.GATE_TASKS_MAX)
         self.assertLess(bpflsm.CLOSE_WAIT_S, gate.STOP_TOTAL_S)
+
+
+class TheWatcherLeavingByTheDeadline(unittest.TestCase):
+
+    def gate_with(self, order, sec=True):
+        sg = SimpleNamespace(leaving=lambda: order.append("beat"))
+        keeper = SimpleNamespace(sg=sg, sec=object() if sec else None)
+        keeper.leave_secrets = lambda: (order.append("leave"), setattr(keeper, "sec", None))
+        g = SimpleNamespace(stop=threading.Event(), keeper=keeper, release_begun=threading.Event(),
+                            released=threading.Event(), releasing=-1, fd=-1, stop_signal=15)
+        g.stop.at = time.monotonic()
+        return g
+
+    def test_leaving_the_set_its_beat_is_over_in_the_same_exit(self):
+        order = []
+        gate._leave_secrets_before_exit(self.gate_with(order))
+        self.assertEqual(order, ["leave", "beat"])
+
+    def test_without_a_set_its_beat_is_over_too(self):
+        order = []
+        gate._leave_secrets_before_exit(self.gate_with(order, sec=False))
+        self.assertEqual(order, ["beat"])
+
+    def test_stopping_too_long_it_leaves_the_set_and_its_beat_before_it_goes(self):
+        order = []
+        g = self.gate_with(order)
+        with mock.patch.object(gate, "STOP_BUDGET_S", 0.05), mock.patch("builtins.print", lambda *a, **k: None):
+            self.assertFalse(gate._watch_stop(g, exit_=lambda code: order.append(("exit", code))))
+        self.assertEqual(order, ["leave", "beat", ("exit", 0)])
 
 
 class TheStopFitsTheUnit(unittest.TestCase):

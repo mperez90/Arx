@@ -28,6 +28,7 @@ import time
 
 from arx import config, runcmd
 from arx.i18n import tr
+from arx.statelock import serialized
 
 UNIT_HARDEN = ("ProtectKernelTunables=yes", "ProtectKernelModules=yes", "ProtectKernelLogs=yes",
                "ProtectControlGroups=yes", "RestrictSUIDSGID=yes", "LockPersonality=yes", "RestrictRealtime=yes",
@@ -379,6 +380,7 @@ def _applied_path():
     return config.state_dir() / "review-applied.json"
 
 
+@serialized("review")
 def apply(pid: str) -> tuple[bool, str]:
     """Una propuesta del catálogo de AHORA (se recalcula: lo que ya no aplica, no se aplica)."""
     from arx.modules import hardening, proposals, vulns
@@ -433,6 +435,7 @@ def _record(kind: str, pid: str, status: str) -> None:
         pass
 
 
+@serialized("review")
 def undo(pid: str) -> tuple[bool, str]:
     from arx.modules import hardening, proposals, vulns
     done = config.read_json(_applied_path(), {}) or {}

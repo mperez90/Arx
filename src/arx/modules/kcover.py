@@ -37,6 +37,7 @@ import time
 
 from arx import config
 from arx.i18n import tr
+from arx.modules import statsig
 from arx.textio import textlines
 
 AUDIT_PROCMEM, AUDIT_USERNS = "arx_procmem", "arx_userns"
@@ -389,11 +390,14 @@ FCAP_RESCAN_S = 6 * 3600
 
 
 def pkgdb_signature(files=PKGDB_FILES) -> tuple:
+    """La firma de la base de paquetes: cambia al escribirla y otra vez cuando se asienta (la regla de statsig, sobre el
+    mtime: el ctime de la de rpm lo mueve cualquiera que la abra, ver rpmdb.generation)."""
+    limit = statsig._clock() - statsig.RACY_NS
     out = []
     for f in files:
         try:
             st = os.stat(f)
-            out.append((f, st.st_mtime_ns, st.st_size))
+            out.append((f, st.st_mtime_ns, st.st_size, st.st_mtime_ns < limit))
         except OSError:
             continue
     return tuple(out)

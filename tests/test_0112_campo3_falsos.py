@@ -16,7 +16,6 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import shutil  # noqa: E402
-import socket  # noqa: E402
 import sys  # noqa: E402
 import tempfile  # noqa: E402
 import unittest  # noqa: E402

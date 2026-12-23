@@ -529,8 +529,11 @@ class Relay(Base):
                 mock.patch.object(relay.threading, "Thread", lambda target, **k: mock.Mock(start=target)):
             relay.handle(URL, [self.act(id="0a" * 8)])
             relay.handle(URL, [self.act(id="0b" * 8, action="block", ref="203.0.113.8", code="")])
-        self.assertEqual(len(sent), 1)                                    # bloquear endurece: no hace falta
+        # R1: bloquear endurece y no pide código, pero también se avisa (una consola comprometida cortaría lo que no
+        # está en la lista que nunca se bloquea)
+        self.assertEqual(len(sent), 2)
         self.assertIn("arx console actions off", sent[0])
+        self.assertIn("203.0.113.8", sent[1])
 
     def test_bad_shapes_are_ignored(self):
         config.save_config({"console": {"actions_from": [URL]}})

@@ -31,6 +31,7 @@ from arx import config
 from arx.i18n import tr
 from arx.modules import recon, statsig
 from arx.textio import textlines
+from arx.statelock import serialized
 
 # Severidad del desvío según qué conjunto introduce algo nuevo.
 KIND_SEV = {
@@ -931,6 +932,7 @@ def _parse(s):
 HWM_PERSIST_S = 300
 
 
+@serialized("baseline_hwm", soft=True)
 def _maturation_hwm(now):
     """Marca MÁXIMA de tiempo vista, persistida: un reloj que retrocede no la encoge, así que no reabre ni alarga
     la ventana de maduración (HZ#M3-4)."""
