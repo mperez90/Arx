@@ -253,7 +253,75 @@ class TheBytecodePythonKept(_Tree):
             self.assertEqual(self.near(), ["a.py"])
             self.put("c/b.py")
             self.assertIs(self.near(limit=1), False)
-        self.addCleanup(lambda: [fsworker._idle.pop().kill() for _ in range(len(fsworker._idle))])
+
+    def test_a_process_of_its_own_each_time(self):
+        self.put("c/a.py")
+        made, spawn = [], fsworker._spawn
+        with mock.patch.object(fsworker, "INPROC", False), mock.patch.dict(os.environ, {"ARX_FSWORKER": "1"}), \
+             mock.patch.object(fsworker, "_idle", []) as idle, \
+             mock.patch.object(fsworker, "_spawn", lambda: made.append(spawn()) or made[-1]):
+            fsworker.stat(self.d)                                  # uno que ya hizo otra cosa no le vale
+            self.addCleanup(made[0].stdout.close)
+            self.addCleanup(made[0].stdin.close)
+            self.addCleanup(made[0].wait)
+            self.addCleanup(made[0].kill)
+            for n in (2, 3):
+                self.assertEqual(self.near(), ["a.py"])
+                self.assertEqual((len(made), idle), (n, [made[0]]))
+                self.assertEqual(made[-1].wait(10), -9)            # y no queda para nadie más
+            with mock.patch.object(fsworker, "NO_PROCESSES", True):
+                self.assertIsNone(fsworker.modules(os.path.join(self.d, "copia.py"), 100))
+            self.assertEqual(len(made), 3)
+
+    def test_the_most_it_can_have(self):
+        import resource
+        for system, calls in (("linux", 1), ("darwin", 0)):
+            with mock.patch.object(sys, "platform", system), mock.patch.object(resource, "setrlimit") as put, \
+                 mock.patch.object(fsworker, "_do", return_value=({}, b"1000 5 5 1 0 5 0\n")):
+                fsworker._bounded(7)
+            self.assertEqual(put.call_count, calls)
+            if calls:
+                put.assert_called_once_with(resource.RLIMIT_AS, (1000 * resource.getpagesize() + 7,) * 2)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "RLIMIT_AS solo cuenta en Linux")
+    def test_with_so_much_memory_and_no_more(self):
+        """Una fuente que pide mucha más memoria que un módulo de verdad: no se compara, y cuenta lo que lleva su bytecode."""
+        self.put("c/a.py", code="0;" * ((fsworker.SOURCE_CAP - 2) // 2))
+        subprocess.run([sys.executable, "-c", "import py_compile, sys; py_compile.compile(sys.argv[1], doraise=True)",
+                        os.path.join(self.d, "a.py")], check=True, timeout=120)
+        self.put("c/b.py", code=SOURCE.decode())
+        py_compile.compile(os.path.join(self.d, "b.py"), doraise=True)
+        self.assertEqual(self.near(), ["a.py", "b.py"])            # sin tope, es el de su fuente
+        with mock.patch.object(fsworker, "INPROC", False):
+            got = self.near()
+        self.assertEqual([p.split("/")[0] for p in got], ["__pycache__", "a.py", "b.py"])
+        self.assertTrue(all(m[1] and m[2] for m in self.whole))
+
+    def test_only_for_so_long(self):
+        self.put("c/a.py")
+        self.assertEqual(fsworker.modules(os.path.join(self.d, "copia.py"), 100, 0.0), False)
+        self.assertEqual(len(fsworker.modules(os.path.join(self.d, "copia.py"), 100, 9.0)), 1)
+        with mock.patch.object(fsworker, "WALK_S", 0.0):           # nunca más que esto, le quede lo que le quede
+            self.assertEqual(fsworker.modules(os.path.join(self.d, "copia.py"), 100, 9.0), False)
+
+
+class AZipNextToIt(_Tree):
+    def test_python_does_not_look_inside(self):
+        """Con el Python de verdad: un zip al lado del guion no se busca, tampoco si se llama como el módulo."""
+        import zipfile
+        for name in ("dentro.zip", "todo.zip", "python313.zip", "dentro", "copia.zip"):
+            with zipfile.ZipFile(os.path.join(self.d, name), "w") as z:
+                z.writestr("dentro.py", "print('cargado')\n")
+        self.put("c/copia.py", code="import sys\nsys.path += sys.argv[1:]\nimport dentro\n")
+
+        def run(*args):
+            p = subprocess.run([sys.executable, *args], capture_output=True, text=True, timeout=60, cwd=self.d)
+            return p.stdout.strip() or p.stderr.strip().split("\n")[-1]
+        script, no = os.path.join(self.d, "copia.py"), "ModuleNotFoundError: No module named 'dentro'"
+        for flags in ((), ("-I",), ("-P",) if sys.version_info >= (3, 11) else ("-E",)):
+            self.assertEqual(run(*flags, script), no, flags)
+            self.assertEqual(run(*flags, script, os.path.join(self.d, "todo.zip")), "cargado", flags)   # el zip vale
+        self.assertEqual(self.near(), [])
 
 
 class TheComparison(unittest.TestCase):

@@ -585,10 +585,11 @@ def identify(e: dict) -> dict:
     tried = _num(e.get("tried"), _num(e.get("at")))
     path = script or runner
     parts = [path, *(prog.get("jars") or [])]
+    until = time.monotonic() + max(1.0, SPEND_S - _asked["spent"])     # lo que queda de este minuto: espera el barrido
     near: list = []                        # lo que Python puede cargar de junto a cada guion: [[ruta, firma, resumen]…]
     for s in sorted({s for s, ln, x in ((own, lang, e), (script, prog.get("lang"), prog))
                      if s and ln == "python" and not x.get("alone")}):
-        got = fsworker.modules(s, MAX_MODULES)
+        got = fsworker.modules(s, MAX_MODULES, until - time.monotonic())
         if not got and got != []:
             return {**_nobody(), **({"crowd": s} if got is False else {})}
         near += got
@@ -613,7 +614,7 @@ def identify(e: dict) -> dict:
         pkgdb.owners([m[0] for m in near])                         # de una vez: _signed los pregunta de uno en uno
         began, others = time.monotonic(), []
         for m in near:                                             # lo que puso un paquete, y sigue como lo puso, no cuenta
-            if time.monotonic() - began > NEAR_S:
+            if time.monotonic() > min(began + NEAR_S, until):
                 return {**_nobody(), "crowd": path}
             if not _signed(m[0]):
                 others.append(m)

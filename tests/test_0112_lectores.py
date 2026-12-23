@@ -386,7 +386,7 @@ class _Server(unittest.TestCase):
                   mock.patch.object(secretreads, "_site_code", lambda *a: list(self.sites)),
                   mock.patch.object(fsworker, "stat", stat), mock.patch.object(fsworker, "chain", chain),
                   mock.patch.object(fsworker, "realpath", self.real),
-                  mock.patch.object(fsworker, "modules", lambda script, limit: (
+                  mock.patch.object(fsworker, "modules", lambda script, limit, seconds: (
                       self.asked.append(script), self.near.get(script, []))[1]),
                   mock.patch.object(fsworker, "file_hash", lambda path, *a, **k: {
                       "hex": self.content[path] * 64} if path in self.content else None),
@@ -841,6 +841,22 @@ class TheModulesNextToAScript(_Server):
         clock = iter(range(0, 10 ** 6, 4))
         with mock.patch.object(secretreads.time, "monotonic", lambda: float(next(clock))):         # cuatro segundos cada uno
             self.assertIn("a su lado hay más módulos", self.nobody(self.ev(PY, "/root/copia.py"))["why"])
+
+    def test_with_what_is_left_of_the_minute(self):
+        self.content["/root/copia.py"], self.near["/root/copia.py"] = "c", [self.mod("/root/a.py"), self.mod("/root/b.py")]
+        given = []
+        with mock.patch.object(fsworker, "modules", lambda s, n, left: given.append(left) or self.near[s]):
+            for spent in (0.0, 15.0, 100.0):
+                secretreads._asked["spent"] = spent
+                secretreads.identify(self.ev(PY, "/root/copia.py"))
+            self.assertEqual(given, [secretreads.SPEND_S, secretreads.SPEND_S - 15.0, 1.0])
+            clock = iter(range(0, 10 ** 6))
+            for spent, most, crowd in ((0.0, 10.0, None), (secretreads.SPEND_S - 2.0, 10.0, "/root/copia.py"),
+                                       (0.0, 1.5, "/root/copia.py")):
+                secretreads._asked["spent"] = spent
+                with mock.patch.object(secretreads.time, "monotonic", lambda: float(next(clock))), \
+                     mock.patch.object(secretreads, "NEAR_S", most):
+                    self.assertEqual(secretreads.identify(self.ev(PY, "/root/copia.py")).get("crowd"), crowd)
 
     def test_the_script_that_ran_the_command(self):
         self.content["/root/copia.py"] = "c"
