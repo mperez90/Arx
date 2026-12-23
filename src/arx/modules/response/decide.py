@@ -10,7 +10,7 @@ import time
 from arx import config
 from arx.i18n import tr
 from arx.modules import vitals
-from arx.modules.response import _base, accounts_lock, actuators, blocking, confinement, findings_store, netmem, policy, tier1, tier2
+from arx.modules.response import _base, accounts_lock, actors, actuators, blocking, confinement, findings_store, netmem, policy, tier1, tier2
 
 
 # Revisión independiente (baja): la hora de la decisión viaja a las acciones (lo que ya estaba bloqueado se mide con
@@ -118,6 +118,7 @@ def handle(finding: dict, enforce: bool = False, authorized: bool = False,
         with _reserve_fp(policy.fingerprint(finding)):
             return _handle(finding, enforce, authorized, cfg, now)
     finally:
+        finding.pop("_actor", None)   # quién lo provocó se supo para esta decisión (outcome lleva su clave)
         _decision.now, _decision.blocks, _decision.blocks_read = prev, prev_blocks, prev_read
 
 
@@ -228,6 +229,9 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
                     more, revert = actuators._contain_process(finding.get("target") or {}, finding)
                 if revert:
                     status += f" · {more}"
+        elif tier == 1 and (blk := actors.actor_covering(finding, now)):
+            status = tr("already contained together with the rest of {who} ({blk})",
+                        who=actors.actor_key_text(blk.get("actor")), blk=blocking._until(blk))
         elif tier in (1, 2) and (exc := blocking._learned_exception(finding)):
             # E6: lo confirmaste tú como normal. Queda en el registro, sin acción ni aviso, hasta que caduque
             outcome["tier"] = 0
@@ -310,9 +314,21 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
                 and (brk := blocking.brake_state(now, finding.get("sev"), finding)) \
                 and not (finding.get("target") or {}).get("stopped"):
             # lo que el vigilante ya congeló se registra igual: si no, quedaría congelado sin forma de soltarlo. H3: el
-            # texto dice qué cupo se agotó (antes nombraba la IP, como si ella lo hubiera gastado)
-            status = tr("SAFETY BRAKE: the hourly quota of {quota} is used up ({n} of {limit}) → observing only",
-                        quota=blocking.quota_text(brk), n=brk["n"], limit=brk["limit"])
+            # texto dice qué cupo se agotó (antes nombraba la IP, como si ella lo hubiera gastado). El de un actor no
+            # deja de contenerlo: lo que siga haciendo va a una sola contención suya
+            over = None
+            if brk["quota"] in ("actor", "origin"):
+                with config.released():   # 04-M2
+                    over = actors.contain_actor(finding, cfg, now)
+            if over:
+                status, revert = over
+                status = tr("{quota}: {n} of {limit}", quota=blocking.quota_text(brk), n=brk["n"],
+                            limit=brk["limit"]) + f" · {status}"
+                if revert:
+                    outcome["revert"] = revert
+            else:
+                status = tr("SAFETY BRAKE: the hourly quota of {quota} is used up ({n} of {limit}) → observing only",
+                            quota=blocking.quota_text(brk), n=brk["n"], limit=brk["limit"])
         elif tier == 1:
             with config.released():   # 04-M2: nft, systemctl o usermod, sin que la CLI y Telegram esperen detrás
                 if finding.get("kind") in _base.NET_ORIGIN_KINDS and (finding.get("target") or {}).get("ip"):
@@ -350,6 +366,8 @@ def _handle(finding: dict, enforce: bool = False, authorized: bool = False,
             outcome["pending_id"] = pid
             status = tr("PENDING (id {pid}): authorize with: arx authorize {pid}", pid=pid)
         outcome["status"] = status
+        if outcome["new"] or "_actor" in finding:   # quién lo provocó: el gasto de la IA y los avisos se reparten por él
+            outcome["actor"] = actors.actor_spender(finding)
         rv = outcome.get("revert") if isinstance(outcome.get("revert"), dict) else {}
         if rv.get("existing") and finding.get("kind") in ALREADY_BLOCKED_MED and outcome.get("sev") == "high":
             # H19 (campo rc3): el escaneo o la fuerza bruta de una IP que ya estaba bloqueada (unos 130 altos al día en

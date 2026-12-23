@@ -694,6 +694,23 @@ class _CtrFreeze(Actuator):
         return got, rv
 
 
+class _AcctFreeze(Actuator):
+    """La porción de cgroups de una cuenta, congelada (response.actors): sus sesiones y lo que lancen."""
+    tool = "acct_freeze"
+
+    def revert(self, rv):
+        path, uid = str(rv.get("cgroup") or ""), rv.get("uid")
+        if not isinstance(uid, int) or isinstance(uid, bool):
+            return None
+        if not os.path.isdir(f"{freezer.CGROUP_FS}/{path}"):
+            return tr("the sessions of account {name} had already ended", name=str(rv.get("user") or uid))
+        return tr("account {name} released: its sessions run again", name=str(rv.get("user") or uid)) \
+            if freezer._freeze_slice(path, uid, False) else None
+
+    def applied(self, b, rv, view=None):
+        return freezer._cgroup_frozen(str(rv.get("cgroup") or "")), rv
+
+
 class _PkgRollback(Actuator):
     tool = "pkg_rollback"
     persistent = True
@@ -765,7 +782,7 @@ _NFT_PROPS = {"nft_ip": {"liftable": True}, "nft_scan": {"liftable": True}, "nft
               "nft_flood": {"renewable": False}}
 REGISTRY = MappingProxyType({a.tool: a for a in (*(_NftElement(t, **_NFT_PROPS.get(t, {})) for t in NFT_TOOLS), _Ufw(),
                                                   _UfwIp(), _UfwLimit(), _NftExfil(), _CpuQuota(), _Sigstop(), _Confine(),
-                                                  _CtrFreeze(), _PkgRollback(), _Usermod())})
+                                                  _CtrFreeze(), _AcctFreeze(), _PkgRollback(), _Usermod())})
 _PERSISTENT_TOOLS = frozenset(t for t, a in REGISTRY.items() if a.persistent)
 _LIFTABLE_TOOLS = frozenset(t for t, a in REGISTRY.items() if a.liftable)
 
@@ -848,7 +865,8 @@ def _quarantine_webshell(target: dict) -> tuple[str, dict | None]:
         return tr("could not move it to quarantine"), None
     if getattr(q, "how", "moved") == "copy":
         return tr("copy kept in quarantine: {q}", q=os.path.basename(q)), None
-    blocking._note_action(finding={"kind": "webshell_file", "target": target})  # el freno cuenta también lo que se mueve
+    # el freno cuenta también lo que se mueve, a cargo de quien lo escribió (el fichero ya no está para preguntárselo)
+    blocking._note_action(finding={"kind": "webshell_file", "target": {**target, "uid": target.get("uid", _st.st_uid)}})
     if getattr(q, "how", "moved") in ("neutralized", "renamed"):
         return quarantine.kept_text(q, path), None
     return tr("script moved to quarantine: {q} (arx restore puts it back)", q=os.path.basename(q)), None

@@ -1683,13 +1683,18 @@ class Gate:
         nunca."""
         if w.get("rule") == "hash":
             return False
-        key = (w.get("unit") or w.get("container") or (f"uid:{w['uid']}" if w.get("uid") is not None else None)
-               or w.get("kind") or "?", shape(path))
+        # lo que corre dentro de la porción de una cuenta es de esa cuenta, se llame como se llame su cgroup (los de
+        # `systemd-run --user` y los contenedores sin root los crea ella): una sola no reúne «varios servicios»
+        m = _USER_SLICE_RE.match(w.get("cgroup") or "")
+        key = (f"uid:{m.group(2)}" if m else w.get("unit") or w.get("container")
+               or (f"uid:{w['uid']}" if w.get("uid") is not None else None) or w.get("kind") or "?", shape(path))
         self.denies.append((now, key))
         while self.denies and now - self.denies[0][0] > AVALANCHE_S:
             self.denies.popleft()
         habits = {k for _, k in self.denies}
-        if len(habits) <= AVALANCHE or len({k[0] for k in habits}) < AVALANCHE_UNITS:
+        by = collections.Counter(k[0] for k in habits)
+        # de cada uno cuentan como mucho las que le tocan a partes iguales: el ruido de uno no completa la cuenta
+        if sum(min(n, AVALANCHE // AVALANCHE_UNITS + 1) for n in by.values()) <= AVALANCHE or len(by) < AVALANCHE_UNITS:
             return False
         self.mode = "observe"
         self.avalanched = time.time()

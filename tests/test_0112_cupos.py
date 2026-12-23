@@ -1,0 +1,393 @@
+"""0.1.2 · cupos: el cupo de acciones automáticas es de cada actor (una cuenta, un servicio, un contenedor), nadie
+gasta solo el techo total, y quien agota el suyo sigue contenido, en una sola contención que se deshace de una vez.
+Corre con:  python3 scripts/run_tests.py
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import shutil  # noqa: E402
+import signal  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import unittest  # noqa: E402
+from datetime import datetime, timedelta, timezone  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(__file__))
+
+from arx import config  # noqa: E402
+from arx.modules import admins, containers, intrusion, privwatch, procsig  # noqa: E402
+from arx.modules import response as r  # noqa: E402
+from arx.modules.response import actors  # noqa: E402
+import _fakeproc  # noqa: E402
+
+NOW = datetime(2026, 12, 23, 18, 0, tzinfo=timezone.utc)
+CID = "a" * 64
+
+
+class Host:
+    """Un host fingido: {pid: (nacimiento, uid, loginuid, cgroup, ejecutable)}."""
+
+    def __init__(self):
+        self.procs = {}
+
+    def add(self, pid, uid, lu, cg, exe="/tmp/x"):
+        self.procs[pid] = (1000 + pid, uid, lu, cg, exe)
+        return pid
+
+    def field(self, pid, i):
+        return self.procs[pid][i] if pid in self.procs else None
+
+
+@_fakeproc.isolated
+class Base(unittest.TestCase):
+    def setUp(self):
+        env = mock.patch.dict(os.environ)
+        env.start()
+        self.addCleanup(env.stop)
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.environ["ARX_STATE_DIR"], os.environ["ARX_CONFIG_DIR"] = d + "/s", d + "/c"
+        self.fs = d + "/cg"
+        os.makedirs(self.fs)
+        self.host = h = Host()
+        self.signals, self.records = [], []
+        accounts = {0: "root", 33: "www-data", 1001: "bob", 1002: "alice", 1003: "ana"}
+        by_name = {v: k for k, v in accounts.items()}
+
+        def getpwuid(uid):
+            return mock.Mock(pw_name=accounts[uid], pw_uid=uid)
+
+        def getpwnam(name):
+            return mock.Mock(pw_name=name, pw_uid=by_name[name])
+
+        def send(pid, sig, **ident):
+            if pid not in h.procs or ident.get("birth") not in (None, h.field(pid, 0)):
+                return False
+            self.signals.append((pid, sig))
+            return True
+
+        def procs_of(cg):
+            return [p for p, v in h.procs.items() if v[3] == cg]
+        real_stat = os.stat
+
+        def stat(path, *a, **k):   # en un servidor, estos ficheros son de root
+            st = real_stat(path, *a, **k)
+            return mock.Mock(st_uid=0) if str(path).endswith("/cgroup.freeze") else st
+        for obj, name, value in (
+                (os, "stat", stat),
+                (procsig, "birth_of", lambda pid: h.field(pid, 0)),
+                (procsig, "exe_of", lambda pid: h.field(pid, 4)),
+                (r, "_status_uid", lambda pid: h.field(pid, 1)),
+                (r, "_loginuid", lambda pid: h.field(pid, 2)),
+                (r, "_cgroup_of", lambda pid: h.field(pid, 3)),
+                (r, "_cgroup_procs", procs_of),
+                (r, "_signal", send),
+                (r, "_is_linux_root", lambda: True),
+                (r, "_can_freeze", lambda: False),
+                (r, "_can_confine", lambda: False),
+                (r, "_in_container", lambda pid: "docker-" in str(h.field(pid, 3))),
+                (r, "_outside_slice", lambda uid: []),
+                (r, "_operator_inside", lambda uid: False),
+                (r, "CGROUP_FS", self.fs),
+                (r, "protected_daemon", lambda exe, pid=None: None),
+                (r, "quarantine_file", lambda *a, **k: None),
+                (r, "_packaged", lambda exe: False),
+                (r, "record", self.records.append),
+                (containers, "of_process", lambda pid: containers.identify(str(h.field(pid, 3)))),
+                (privwatch, "origin_of", lambda pid, proc=None, depth=16: None),
+                (admins, "account_is_admin", lambda name, uid=None, **k: {"ana": True, "bob": False,
+                                                                          "alice": False}.get(name)),
+                (actors.pwd, "getpwuid", getpwuid), (actors.pwd, "getpwnam", getpwnam)):
+            p = mock.patch.object(obj, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def slice(self, uid):
+        d = f"{self.fs}/user.slice/user-{uid}.slice"
+        os.makedirs(d, exist_ok=True)
+        with open(d + "/cgroup.freeze", "w") as f:
+            f.write("0\n")
+        return f"user.slice/user-{uid}.slice/session-4.scope"
+
+    def frozen(self, uid):
+        with open(f"{self.fs}/user.slice/user-{uid}.slice/cgroup.freeze") as f:
+            return f.read().strip() == "1"
+
+    def program(self, pid, exe, kind="executables", sev="high", harm=("runs from a temporary directory",), **target):
+        return {"kind": kind, "sev": sev, "detail": f"{exe}", "fp_key": f"{kind}|{exe}", "harm": list(harm),
+                "provenance": {"verified": False}, "target": {"exe": exe, "pids": [pid], **target}}
+
+    def handle(self, f, now=NOW):
+        return r.handle(f, enforce=True, cfg={}, now=now)
+
+    def noisy(self, uid, lu, cg, n, start=5000, now=NOW):
+        """`n` programas distintos de una cuenta, cada uno con su proceso."""
+        out = []
+        for i in range(n):
+            pid = self.host.add(start + i, uid, lu, cg, f"/tmp/p{start}-{i}")
+            out.append(self.handle(self.program(pid, f"/tmp/p{start}-{i}"), now))
+        return out
+
+
+class WhoTheActorIs(Base):
+    def key(self, pid, **t):
+        return r.actor_key({"kind": "cryptominer", "target": {"exe": self.host.field(pid, 4), "pids": [pid], **t}})
+
+    def test_everything_inside_the_slice_of_an_account_is_hers(self):
+        base = "user.slice/user-1001.slice/"
+        for i, cg in enumerate(("session-4.scope", "user@1001.service/app.slice/run-r3f.service",
+                                f"user@1001.service/app.slice/docker-{CID}.scope", "session-9.scope/x.service")):
+            self.assertEqual(self.key(self.host.add(100 + i, 1001, 1001, base + cg)), "user:bob")
+
+    def test_changing_the_uid_does_not_change_who_logged_in(self):
+        self.assertEqual(self.key(self.host.add(100, 1002, 1001, "system.slice/cron.service")), "user:bob")   # su, sudo
+        self.assertEqual(self.key(self.host.add(101, 33, None, "system.slice/php8.4-fpm.service")), "user:www-data")
+        self.assertEqual(self.key(self.host.add(102, 33, 33, "system.slice/cron.service")), "user:www-data")   # su cron
+
+    def test_a_root_that_came_from_an_account_is_still_that_account(self):
+        pid = self.host.add(100, 0, None, "system.slice/x.service")
+        with mock.patch.object(privwatch, "origin_of", lambda p, proc=None, depth=16: "bob"):
+            self.assertEqual(self.key(pid), "user:bob")
+
+    def test_the_services_of_root_by_their_unit_and_new_instances_do_not_add_up(self):
+        for i, (unit, want) in enumerate((("nginx.service", "unit:nginx.service"), ("run-r1.service", "unit:run-*"),
+                                          ("run-r2.service", "unit:run-*"), ("app@1.service", "unit:app@.service"),
+                                          ("app@2.service", "unit:app@.service"))):
+            self.assertEqual(self.key(self.host.add(100 + i, 0, None, "system.slice/" + unit)), want)
+
+    def test_a_container_is_one_actor(self):
+        pid = self.host.add(100, 1000, None, f"system.slice/docker-{CID}.scope")
+        self.assertEqual(self.key(pid), "container:" + CID[:12])
+
+    def test_a_program_several_accounts_run_is_charged_to_who_put_it_there(self):
+        a = self.host.add(100, 1001, 1001, "user.slice/user-1001.slice/session-4.scope")
+        b = self.host.add(101, 1002, 1002, "user.slice/user-1002.slice/session-5.scope")
+        who = r.actor_of({"kind": "cryptominer", "target": {"exe": "/tmp/x", "pids": [a, b]}})
+        self.assertFalse(who["proven"])
+        with mock.patch.object(actors.os, "lstat", lambda p: mock.Mock(st_uid=1002)):
+            self.assertEqual(r.actor_key({"kind": "cryptominer", "target": {"exe": "/tmp/x", "pids": [a, b]}}),
+                             "user:alice")
+
+    def test_a_reused_pid_is_not_the_process_of_the_finding(self):
+        pid = self.host.add(100, 1001, 1001, "user.slice/user-1001.slice/session-4.scope")
+        f = {"kind": "cryptominer", "target": {"exe": "/tmp/x", "pids": [pid], "births": {str(pid): 7}, "user": "alice"}}
+        self.assertEqual(r.actor_key(f), "user:alice")          # lo que apuntó el sensor
+        self.assertFalse(r.actor_of(f)["proven"])
+
+
+class TheQuotaIsOfWhoSpendsIt(Base):
+    def test_what_one_spends_the_others_do_not_pay(self):
+        cg = self.slice(1001)
+        self.noisy(1001, 1001, cg, r.CLASS_LIMIT["proc"])
+        other = self.host.add(900, 33, None, "system.slice/php8.4-fpm.service", "/tmp/m")
+        o = self.handle(self.program(other, "/tmp/m", "cryptominer", "crit"))
+        self.assertIsNotNone(o.get("revert"))
+        self.assertNotIn("cupo", o["status"])
+        self.assertIn((other, signal.SIGSTOP), self.signals)
+
+    def test_one_actor_never_fills_the_total(self):
+        for i in range(r.MAX_TIER1_PER_HOUR * 3):
+            r._note_action(NOW, finding={"kind": f"k{i % 9}", "target": {"user": "bob"}})
+        self.assertFalse(r.breaker_tripped(NOW))
+        for n in range(r.MAX_TIER1_PER_HOUR // r.ACTOR_TOTAL):
+            for i in range(r.ACTOR_TOTAL):
+                r._note_action(NOW, finding={"kind": f"k{i % 9}", "target": {"user": f"u{n}"}})
+        self.assertTrue(r.breaker_tripped(NOW))
+
+    def test_past_its_quota_an_actor_is_still_contained(self):
+        got = self.noisy(33, None, "system.slice/php8.4-fpm.service", r.CLASS_LIMIT["proc"] + 5)
+        self.assertTrue(all(o.get("revert") for o in got), [o["status"] for o in got])
+        stopped = {p for p, s in self.signals if s == signal.SIGSTOP}
+        self.assertEqual(stopped, set(self.host.procs))
+        self.assertIn("www-data", got[-1]["status"])
+
+    def test_the_rest_goes_into_one_single_containment_undone_at_once(self):
+        n = r.CLASS_LIMIT["proc"]
+        got = self.noisy(33, None, "system.slice/php8.4-fpm.service", n + 6)
+        blocks = r._load_blocks()
+        mine = [b for b in blocks if b.get("actor")]
+        self.assertEqual((len(blocks), len(mine), mine[0]["n"]), (n + 1, 1, 6))
+        self.assertEqual(len(mine[0]["revert"]["pids"]), 6)
+        ok, msg = r.undo(mine[0]["fp"])
+        self.assertTrue(ok, msg)
+        self.assertEqual({p for p, s in self.signals if s == signal.SIGCONT}, set(mine[0]["revert"]["pids"]))
+        self.assertIn(mine[0]["fp"], got[-1]["status"])
+
+    def test_what_is_already_in_it_is_not_contained_again(self):
+        self.noisy(33, None, "system.slice/php8.4-fpm.service", r.CLASS_LIMIT["proc"] + 1)
+        last = max(self.host.procs)
+        n = len(self.signals)
+        for minutes in (1, 90):   # también cuando el cupo ya se renovó
+            with mock.patch.object(r, "_blocks_for_reading", lambda: [
+                    {**b, "expires_at": None} for b in r._load_blocks()]):
+                o = self.handle(self.program(last, self.host.field(last, 4)), NOW + timedelta(minutes=minutes))
+            self.assertIn("junto con lo demás de la cuenta www-data", o["status"])
+        self.assertEqual(len(self.signals), n)
+
+    def test_an_unknown_origin_only_observes(self):
+        for i in range(r.CLASS_LIMIT["proc"]):
+            r._note_action(NOW, finding={"kind": "fileless_exec", "target": {"exe": f"/gone{i}"}})
+        o = self.handle({"kind": "fileless_exec", "sev": "high", "detail": "x", "target": {"exe": "/gone", "pids": [4]}})
+        self.assertIn("FRENO", o["status"])
+        self.assertIsNone(o.get("revert"))
+
+    def test_status_names_who_used_up_its_quota(self):
+        self.noisy(33, None, "system.slice/php8.4-fpm.service", r.CLASS_LIMIT["proc"])
+        (q,) = r.exhausted_quotas(NOW)
+        self.assertEqual((q["quota"], q["actor"]), ("actor", "user:www-data"))
+        self.assertIn("la cuenta www-data", r.quota_text(q))
+
+    def test_the_same_unit_has_a_quota_for_each_kind_of_action(self):
+        f = {"kind": "unexpected_exec", "target": {"unit": "app.service"}}
+        for _ in range(r.PER_ORIGIN_LIMIT):
+            r._note_action(NOW, finding=dict(f))
+        self.assertTrue(r.breaker_tripped(NOW, "high", dict(f)))
+        self.assertFalse(r.breaker_tripped(NOW, "high", {"kind": "sensitive_read", "target": {"unit": "app.service"}}))
+
+    def test_ports_past_the_quota_stop_who_listens_only_with_signs_of_harm(self):
+        for i in range(r.CLASS_LIMIT["port"]):
+            r._note_action(NOW, finding={"kind": "listen_ports", "target": {"port": i, "user": "bob"}})
+            r._note_action(NOW - timedelta(minutes=1), finding={"kind": "listen_ports",
+                                                                "target": {"port": i, "unit": "ftp.service"}})
+        bob = self.host.add(700, 1001, 1001, self.slice(1001), "/usr/bin/nc")
+        ftp = self.host.add(701, 0, None, "system.slice/ftp.service", "/usr/sbin/ftpd")
+
+        def port(pid, n):
+            return self.handle({"kind": "listen_ports", "sev": "high", "detail": f"puerto {n}", "fp_key": f"p{n}",
+                                "provenance": {"verified": False, "pids": [pid]},
+                                "target": {"port": n, "proto": "tcp", "exposed": "all"}})
+        self.assertIsNotNone(port(bob, 4444).get("revert"))
+        self.assertIn((bob, signal.SIGSTOP), self.signals)
+        self.assertIsNone(port(ftp, 4445).get("revert"))
+        self.assertNotIn((ftp, signal.SIGSTOP), self.signals)
+
+
+class TheWholeActor(Base):
+    def attack(self, uid, lu, cg, exe="/tmp/m"):
+        self.noisy(uid, lu, cg, r.CLASS_LIMIT["proc"])
+        pid = self.host.add(900, uid, lu, cg, exe)
+        return self.handle(self.program(pid, exe, "cryptominer"))
+
+    def test_an_ordinary_account_with_clear_signs_is_frozen_whole_and_released_at_once(self):
+        cg = self.slice(1001)
+        o = self.attack(1001, 1001, cg)
+        self.assertTrue(self.frozen(1001), o["status"])
+        self.assertIn("todo congelado", o["status"])
+        fp = next(b["fp"] for b in r._load_blocks() if b["revert"]["tool"] == "acct_freeze")
+        ok, msg = r.undo(fp)
+        self.assertTrue(ok, msg)
+        self.assertFalse(self.frozen(1001))
+        self.assertIn((900, signal.SIGCONT), self.signals)
+        self.host.add(901, 1001, 1001, cg, "/tmp/m2")      # lo soltaste tú: no se congela entera otra vez
+        self.handle(self.program(901, "/tmp/m2", "cryptominer"))
+        self.assertFalse(self.frozen(1001))
+        self.assertIn((901, signal.SIGSTOP), self.signals)
+
+    def test_it_thaws_on_its_own(self):
+        self.attack(1001, 1001, self.slice(1001))
+        r.expire_blocks(NOW + timedelta(minutes=61))
+        self.assertFalse(self.frozen(1001))
+
+    def test_programs_from_tmp_alone_do_not_freeze_an_account(self):
+        cg = self.slice(1001)
+        got = self.noisy(1001, 1001, cg, r.CLASS_LIMIT["proc"] + 4)
+        self.assertFalse(self.frozen(1001))
+        self.assertTrue(all(o.get("revert") for o in got))
+
+    def test_what_is_never_frozen_whole(self):
+        a = {"type": "account", "name": "bob", "uid": 1001, "proven": True, "pids": []}
+        self.assertIsNone(r.why_not_whole(a, {}))
+        self.assertIsNotNone(r.why_not_whole({**a, "proven": False}, {}))
+        self.assertIsNotNone(r.why_not_whole({**a, "name": "ana", "uid": 1003}, {}))           # administra
+        self.assertIsNotNone(r.why_not_whole({**a, "name": "nadie", "uid": 1009}, {}))         # no se sabe si administra
+        self.assertIsNotNone(r.why_not_whole({**a, "name": "www-data", "uid": 33}, {}))        # una cuenta del sistema
+        self.assertIsNotNone(r.why_not_whole({**a, "type": "service_account"}, {}))            # un servicio con su cuenta
+        self.assertIsNotNone(r.why_not_whole({**a, "type": "unit"}, {}))
+        self.assertIsNotNone(r.why_not_whole(a, {"out_of_bounds": "bob"}))
+        with mock.patch.object(r, "_operator_inside", lambda uid: True):
+            self.assertIsNotNone(r.why_not_whole(a, {}))
+        self.host.add(os.getpid(), 1001, 1001, "user.slice/user-1001.slice/session-4.scope")
+        self.assertIsNotNone(r.why_not_whole(a, {}))                                           # Arx corre ahí
+
+    def test_a_service_account_keeps_its_service(self):
+        cg = "system.slice/php8.4-fpm.service"
+        master = self.host.add(50, 0, None, cg, "/usr/sbin/php-fpm8.4")
+        worker = self.host.add(51, 33, None, cg, "/usr/sbin/php-fpm8.4")
+        self.slice(33)
+        o = self.attack(33, None, cg)
+        self.assertIn((900, signal.SIGSTOP), self.signals)
+        self.assertFalse({master, worker} & {p for p, _s in self.signals})
+        self.assertFalse(self.frozen(33))
+        self.assertIn("un servicio sigue en marcha", o["status"])
+
+    def test_who_administers_keeps_the_session(self):
+        o = self.attack(1003, 1003, self.slice(1003))
+        self.assertFalse(self.frozen(1003))
+        self.assertIn((900, signal.SIGSTOP), self.signals)
+        self.assertIn("administra este servidor", o["status"])
+
+    def test_sudo_to_another_account_never_reaches_that_account(self):
+        self.slice(1002)
+        self.attack(1002, 1001, self.slice(1001))          # bob, con el uid de alice
+        self.assertTrue(self.frozen(1001))
+        self.assertFalse(self.frozen(1002))
+
+    def container(self, uid, init=0):
+        cg = f"system.slice/docker-{CID}.scope"
+        self.host.add(40, init, None, cg, "/init")
+        frozen = []
+        with mock.patch.object(r, "_freeze_container", lambda c, on: frozen.append((c, on)) or True):
+            o = self.attack(uid, None, cg)
+        return cg, frozen, o
+
+    def test_a_container_is_frozen_whole_when_its_own_account_does_it(self):
+        cg, frozen, _o = self.container(0)
+        self.assertEqual(frozen, [(cg, True)])
+
+    def test_a_container_is_not_frozen_for_an_account_that_does_not_run_it(self):
+        _cg, frozen, _o = self.container(1000)
+        self.assertEqual(frozen, [])
+        self.assertIn((900, signal.SIGSTOP), self.signals)
+
+    def test_only_the_slice_of_that_account_can_be_frozen(self):
+        self.slice(1001)
+        self.assertTrue(r._freeze_slice("user.slice/user-1001.slice", 1001, True) or os.getuid() != 0)
+        for path, uid in (("user.slice/user-1001.slice", 1002), ("user.slice", 1001), ("system.slice/ssh.service", 1001),
+                          ("user.slice/user-1001.slice/user@1001.service", 1001), ("../user.slice/user-1001.slice", 1001),
+                          ("x.slice/user.slice/user-1001.slice", 1001)):
+            self.assertFalse(r._freeze_slice(path, uid, True), path)
+
+
+class Intrusions(Base):
+    def test_the_same_account_again_does_not_take_the_place_of_the_others(self):
+        d = {"contained": [{"at": NOW.isoformat(), "user": "www-data"}] * 5}
+        self.assertFalse(intrusion._capped(d, "bob"))
+        self.assertFalse(intrusion._capped(d, "www-data"))
+        d["contained"] += [{"at": NOW.isoformat(), "user": u} for u in ("a", "b")]
+        self.assertTrue(intrusion._capped(d, "bob"))
+        self.assertFalse(intrusion._capped(d, "a"))
+        self.assertTrue(intrusion._capped({"contained": [NOW.isoformat()] * intrusion.MAX_PER_HOUR}, "bob"))
+
+    def test_past_the_cap_it_is_held_and_said_once_an_hour(self):
+        cg = self.slice(1001)
+        pid = self.host.add(900, 1001, 1001, cg, "/tmp/m")
+        actor = {"signals": [{"finding": self.program(pid, "/tmp/m", "cryptominer", "crit")}]}
+        for m in (0, 10):
+            intrusion._over_cap("bob", actor, {}, True, NOW + timedelta(minutes=m))
+        self.assertTrue(self.frozen(1001))
+        self.assertIn((pid, signal.SIGSTOP), self.signals)
+        said = [e for e in self.records if e.get("kind") == "intrusion_brake"]
+        self.assertEqual(len(said), 1)
+        self.assertIn("congelado", said[0]["result"])
+
+    def test_observing_it_only_says_so(self):
+        self.slice(1001)
+        intrusion._over_cap("bob", {"signals": []}, {}, False, NOW)
+        self.assertFalse(self.frozen(1001))
+
+
+if __name__ == "__main__":
+    unittest.main()

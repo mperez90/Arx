@@ -123,6 +123,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                         N_("without its key, a bait's echo cannot be opened: plant new ones with a new key")),
     "canary_echo_flooded": (0, N_("log and alert outside the host, with the bait's story"), True,
                             N_("the bait is in use: someone flooded the relay after its first uses")),
+    "bot_token_shared": (0, N_("log and alert on every channel; renew the bot's token"), True,
+                         N_("only you can give the bot a new token; until then, whoever has it reads the chat")),
     "canary_key_read": (0, N_("log and alert; with the key on disk, rotate the echo baits with a new key"), True,
                         N_("whoever read it knows which files are baits")),
     "intel_ip": (1, N_("block the IP in the firewall (temporary, auto-expires)"), True,
@@ -374,7 +376,7 @@ _NO_PLAN = (
 
 # tipos de línea del registro de incidentes que no son hallazgos (record)
 EVENT_KINDS: frozenset[str] = frozenset({
-    "accepted", "account_kept_locked", "adopted_while_maturing", "ai_action", "ai_budget_exhausted",
+    "accepted", "account_kept_locked", "actor_frozen", "adopted_while_maturing", "ai_action", "ai_budget_exhausted",
     "ai_hunt_error", "ai_local_url_refused", "ai_pending_choice", "ai_pending_error", "ai_pending_resolved",
     "ai_pending_undone", "ai_provider_back", "ai_provider_down", "ai_shadow_left", "ai_shadow_returned",
     "ai_verdict", "block_decision", "block_expired", "block_held", "block_lifted", "block_made_indefinite",

@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from arx import config, obstime, runcmd, statefile
 from arx.i18n import N_, tr
 from arx.modules import vitals
-from arx.modules.response import _base, accounts_lock, actuators, confinement, decide, findings_store, freezer, intents, netmem, nft, policy, quarantine, tier2
+from arx.modules.response import _base, accounts_lock, actors, actuators, confinement, decide, findings_store, freezer, intents, netmem, nft, policy, quarantine, tier2
 
 
 # ── bloqueos activos con auto-expiración (Tier 1 reversible) ──────────────────
@@ -1036,30 +1036,50 @@ def brake_state(now=None, sev: str | None = None, finding: dict | None = None, e
             return None   # M1: al llenarse, lo más claro sigue
         return {"quota": cls, "n": n, "limit": limit}
     local = [e for e in entries if e.get("cls") not in _base.OWN_QUOTAS]
-    if len(local) >= _base.MAX_TIER1_PER_HOUR + reserve:
-        return {"quota": "total", "n": len(local), "limit": _base.MAX_TIER1_PER_HOUR + reserve}
+    n = _total(local)
+    if n >= _base.MAX_TIER1_PER_HOUR + reserve:
+        return {"quota": "total", "n": n, "limit": _base.MAX_TIER1_PER_HOUR + reserve}
     if finding is None:
         return None
-    origin = brake_origin(finding)
+    # El cupo de cada clase es del actor (la cuenta, el servicio o el contenedor que lo provoca): el que lo agota sigue
+    # contenido, en una sola contención suya (response.actors), y los demás conservan el suyo
+    actor = actors.actor_key(finding)
     limit = _base.CLASS_LIMIT.get(cls, _base.CLASS_LIMIT["other"]) + reserve
-    n = _used(local, cls)
+    n = _used([e for e in local if (e.get("actor") or actors.ACTOR_UNKNOWN) == actor], cls)
     if n >= limit:
-        return {"quota": cls, "n": n, "limit": limit}
+        return {"quota": "actor", "actor": actor, "cls": cls, "n": n, "limit": limit}
+    origin = brake_origin(finding)
     # El límite por origen acota el daño de un falso positivo en algo LOCAL (una unidad, un programa, una cuenta). A la IP
     # de un atacante no se le aplica: volver a cortarla no añade riesgo, y frenarla dejaba sin contener la cuarta fase
     # de un ataque encadenado desde una sola IP (lab 6b de la 0.1.0: escaneo, fuerza bruta, shell bash, shell python).
     if not origin or origin.startswith("ip:"):
         return None
-    n = sum(1 for e in entries if e.get("origin") == origin)
+    n = sum(1 for e in entries if e.get("origin") == origin and e.get("cls") == cls)
     limit = _base.PER_ORIGIN_LIMIT + reserve
-    return {"quota": "origin", "origin": origin, "n": n, "limit": limit} if n >= limit else None
+    return {"quota": "origin", "origin": origin, "actor": actor, "n": n, "limit": limit} if n >= limit else None
+
+
+def _total(local: list[dict]) -> int:
+    """Lo que cuenta en el techo total: de cada actor, como mucho ACTOR_TOTAL (las entradas sin actor, de una versión
+    anterior, enteras)."""
+    by: dict[str, int] = {}
+    for e in local:
+        if e.get("actor"):
+            by[e["actor"]] = by.get(e["actor"], 0) + 1
+    return sum(min(n, _base.ACTOR_TOTAL) for n in by.values()) + sum(1 for e in local if not e.get("actor"))
 
 
 def exhausted_quotas(now=None) -> list[dict]:
-    """B3: los cupos agotados ahora (los de la red y el techo de lo local), para status y Telegram."""
+    """B3: los cupos agotados ahora (los de la red, los de cada actor y el techo de lo local), para status y Telegram."""
     entries = _action_entries(now)
+    by: dict[tuple, int] = {}
+    for e in entries:
+        if e.get("actor") and e.get("cls") not in _base.OWN_QUOTAS:
+            by[(e["actor"], e.get("cls"))] = by.get((e["actor"], e.get("cls")), 0) + 1
     out = [{"quota": cls, "n": n, "limit": _base.CLASS_LIMIT[cls]} for cls in _base.OWN_QUOTAS
            if (n := _used(entries, cls)) >= _base.CLASS_LIMIT[cls]]
+    out += [{"quota": "actor", "actor": a, "cls": c, "n": n, "limit": limit} for (a, c), n in by.items()
+            if n >= (limit := _base.CLASS_LIMIT.get(c, _base.CLASS_LIMIT["other"]))]
     if (st := brake_state(now, entries=entries)):
         out.append(st)
     return out
@@ -1082,6 +1102,9 @@ _QUOTA_TEXT = {"ip": N_("blocks of addresses with verified evidence"),
 def quota_text(state: dict | None) -> str:
     """El nombre del cupo agotado, para el estado del hallazgo (H3: nombraba la IP como si ella lo hubiera agotado)."""
     st = state or {}
+    if st.get("quota") == "actor":
+        return tr("{actions} of {who}", actions=tr(_QUOTA_TEXT.get(str(st.get("cls")), _QUOTA_TEXT["other"])),
+                  who=actors.actor_key_text(st.get("actor")))
     if st.get("quota") == "origin":
         return tr("actions on {origin}", origin=st.get("origin") or "?")
     return tr(_QUOTA_TEXT.get(str(st.get("quota")), _QUOTA_TEXT["other"]))
@@ -1089,7 +1112,9 @@ def quota_text(state: dict | None) -> str:
 
 def _note_action(now=None, budget: str = "", finding: dict | None = None) -> None:
     now = now or _base._now()
-    entry = {"at": _base._iso(now), "cls": brake_class(finding) if finding else "other",
+    cls = brake_class(finding) if finding else "other"
+    entry = {"at": _base._iso(now), "cls": cls,
+             **({"actor": actors.actor_key(finding)} if finding and cls not in _base.OWN_QUOTAS else {}),
              "origin": brake_origin(finding) if finding else "", **({"o": m} if (m := _obs_for(now)) else {}),
              **({"fp": policy.fingerprint(finding), "by": f"{os.getpid()}:{threading.get_ident()}"} if finding else {})}
     with config.locked():   # 03-H7: el origen de una intrusión (sin cerrojo) y el barrido a la vez se comían acciones

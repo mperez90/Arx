@@ -587,6 +587,27 @@ def _freeze_cgroup(path: str, on: bool) -> bool:
 
 
 CGROUP_FS = "/sys/fs/cgroup"
+_ACCT_SLICE_RE = re.compile(r"(?:[A-Za-z0-9@_.:\\-]{1,200}/){0,8}user\.slice/user-(\d{1,10})\.slice")
+
+
+def _freeze_slice(path: str, uid: int, on: bool) -> bool:
+    """Congela o suelta la porción de cgroups de UNA cuenta (`user.slice/user-N.slice`): sus sesiones, su `systemd
+    --user` y lo que lancen. Solo la de ese uid, colgando de la raíz de este sistema y con su `cgroup.freeze` de root (lo
+    que un usuario se fabrique dentro de su parte delegada no vale)."""
+    from arx.modules import provenance
+    m = _ACCT_SLICE_RE.fullmatch(str(path or ""))
+    root = provenance.system_root()
+    if not m or int(m.group(1)) != uid or path != f"{root + '/' if root else ''}user.slice/user-{uid}.slice":
+        return False
+    target = f"{CGROUP_FS}/{path}/cgroup.freeze"
+    try:
+        if os.stat(target).st_uid != 0:
+            return False
+        with open(target, "w") as f:
+            f.write("1" if on else "0")
+        return True
+    except OSError:
+        return False
 
 
 def _freeze_container(cgroup: str, on: bool) -> bool:

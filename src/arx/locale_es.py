@@ -9229,10 +9229,10 @@ ES = {
         "antes de cambiar el firmware o Secure Boot: la llave del TPM del estado del gate se renueva en el siguiente arranque sin aviso crítico (una cuenta con configure)",
     "gate state sealed to the TPM and to the measured boot (Secure Boot, PCR 7), with a monotonic counter":
         "estado del gate sellado al TPM y al arranque medido (Secure Boot, PCR 7), con un contador monotónico",
-    "no TPM2 here: the gate state is not sealed to this machine (a restored copy of it is not detected); with or without it, no code from before the gate started is accepted":
-        "aquí no hay TPM2: el estado del gate no está sellado a esta máquina (una copia restaurada no se detecta); con o sin él, no vale ningún código de antes de arrancar el gate",
-    "TPM2 without a usable monotonic counter ({why}): a restored copy of the gate state is not detected":
-        "TPM2 sin un contador monotónico utilizable ({why}): una copia restaurada del estado del gate no se detecta",
+    "no TPM2 here: the gate keeps its state without sealing it to the hardware; with or without it, no code from before the gate started is accepted":
+        "aquí no hay TPM2: el gate guarda su estado sin sellarlo al hardware; con o sin él, no vale ningún código de antes de arrancar el gate",
+    "TPM2 without a usable monotonic counter ({why}): the gate state is sealed without it":
+        "TPM2 sin un contador monotónico utilizable ({why}): el estado del gate se sella sin él",
     "gate state sealed to the TPM, but with no boot binding: Secure Boot is off, so PCR 7 does not tell a trusted boot from another":
         "estado del gate sellado al TPM, pero sin atadura de arranque: Secure Boot está apagado y el PCR 7 no distingue un arranque de confianza de otro",
     "turn Secure Boot on in the firmware (before:  sudo arx protect reseal)":
@@ -10395,6 +10395,90 @@ ES = {
         ' · sigue fallando con el bloqueo puesto: alto',
     ' · it keeps failing with the block in place ({m} min): high':
         ' · sigue fallando con el bloqueo puesto ({m} min): alto',
+    "container {name}":
+        "el contenedor {name}",
+    "the service {name}":
+        "el servicio {name}",
+    "account {name}":
+        "la cuenta {name}",
+    "the address {ip}":
+        "la dirección {ip}",
+    "the share of the AI that {who} can use in a day is used up ({pct}% of the daily cap): what it does still gets Arx's usual response, and the incidents of others still go to the model":
+        "se agotó la parte de la IA que puede gastar en un día {who} ({pct} % del tope diario): lo que haga sigue con la respuesta de siempre de Arx, y los incidentes de los demás siguen yendo al modelo",
+    "already {n} automatic actions in the last hour because of {who}":
+        "ya hubo {n} acciones automáticas en la última hora por {who}",
+    "already {n} decisions in the last day about {who}":
+        "ya hubo {n} decisiones en el último día sobre {who}",
+    "the share of whoever caused them":
+        "la parte de quien los provocó",
+    "a new script with the signature of a webshell appeared in {root}: {path}":
+        "apareció en {root} un script nuevo con la firma de un webshell: {path}",
+    "it belongs to the account that serves that site, and it was not seen who wrote it: an upload by SFTP or FTP looks the same, so nothing is moved. If it is not yours, take it out and change the passwords of the site":
+        "es de la cuenta que sirve ese sitio y no se vio quién lo escribió: una subida por SFTP o FTP se ve igual, así que no se mueve nada. Si no es tuyo, quítalo y cambia las contraseñas del sitio",
+    "log and alert: it was not seen who wrote it, so it is not moved":
+        "registrar y avisar: no se vio quién lo escribió, así que no se mueve",
+    "the account of the site also uploads its pages":
+        "la cuenta del sitio también sube sus páginas",
+    "log and alert on every channel; renew the bot's token":
+        "registrar y avisar por todos los canales; renueva el token del bot",
+    "only you can give the bot a new token; until then, whoever has it reads the chat":
+        "solo tú puedes darle al bot un token nuevo; hasta entonces, quien lo tenga lee el chat",
+    "another program is reading the messages of Arx's Telegram bot: someone else has its token":
+        "otro programa está leyendo los mensajes del bot de Telegram de Arx: alguien más tiene su token",
+    "someone redirected the messages of Arx's Telegram bot to an address of theirs: they have its token":
+        "alguien desvió los mensajes del bot de Telegram de Arx a una dirección suya: tiene su token",
+    "whoever has the token reads what you write to the bot, codes included, before Arx does. Renew it: {how}":
+        "quien tiene el token lee lo que le escribes al bot, códigos incluidos, antes que Arx. Renuévalo: {how}",
+    "in Telegram, open @BotFather, send /revoke, choose this bot and paste the new token into  sudo arx setup  (step 6). Until then, do not send codes in this chat. If you run another Arx with this same bot, give each server its own":
+        "en Telegram, abre @BotFather, manda /revoke, elige este bot y pega el token nuevo en  sudo arx setup  (paso 6). Hasta entonces, no mandes códigos por este chat. Si tienes otro Arx con este mismo bot, dale a cada servidor el suyo",
+    "another program reads the messages of the Telegram bot: its token is in other hands":
+        "otro programa lee los mensajes del bot de Telegram: su token está en otras manos",
+    "an unknown origin":
+        "un origen desconocido",
+    "{actions} of {who}":
+        "{actions} de {who}",
+    "already contained together with the rest of {who} ({blk})":
+        "ya contenido junto con lo demás de {who} ({blk})",
+    "already contained: {who} has no outbound network":
+        "ya contenido: {who} está sin salida a la red",
+    "{quota}: {n} of {limit}":
+        "{quota}: {n} de {limit}",
+    "{who}: added to one single containment of its own (arx undo {fp}) · {done}":
+        "{who}: va a una sola contención suya (arx undo {fp}) · {done}",
+    "{who}: {n} process(es) contained together":
+        "{who}: {n} proceso(s) contenidos juntos",
+    "{who} frozen whole: clear signs of an attack":
+        "{who}, todo congelado: señales claras de ataque",
+    "{who} could not be frozen whole":
+        "no se pudo congelar entero a {who}",
+    "{who} frozen whole for {m} min (arx undo {fp} releases it)":
+        "{who}, todo congelado {m} min (arx undo {fp} lo suelta)",
+    "{who} is not frozen whole: {why}":
+        "{who} no se congela entero: {why}",
+    "you already released {who} whole: only its flagged processes":
+        "ya soltaste entero a {who}: solo sus procesos señalados",
+    "an ordinary account opening one port after another":
+        "una cuenta corriente que abre un puerto tras otro",
+    "its processes are not all from one single origin":
+        "sus procesos no son todos de un mismo origen",
+    "marked out-of-bounds":
+        "marcado fuera de límites",
+    "whoever runs this container would restart it frozen":
+        "quien gestiona este contenedor lo reiniciaría al verlo congelado",
+    "it is not the account that runs the container":
+        "no es la cuenta que lleva el contenedor",
+    "a service keeps running: only its flagged processes are stopped":
+        "un servicio sigue en marcha: solo se paran sus procesos señalados",
+    "it administers this server":
+        "administra este servidor",
+    "Arx itself runs in one of its sessions":
+        "el propio Arx corre en una de sus sesiones",
+    "someone who administers this server has a session open in it":
+        "alguien que administra este servidor tiene ahí una sesión abierta",
+    "the sessions of account {name} had already ended":
+        "las sesiones de la cuenta {name} ya habían terminado",
+    "account {name} released: its sessions run again":
+        "la cuenta {name}, suelta: sus sesiones siguen",
     "SAFETY BRAKE: the hourly quota of {quota} is used up ({n} of {limit}) → observing only":
         "FRENO DE SEGURIDAD: agotado el cupo por hora de {quota} ({n} de {limit}) → solo observo",
     "blocks of addresses with verified evidence":

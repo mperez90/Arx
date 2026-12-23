@@ -71,9 +71,13 @@ VAULT_RESERVE_FRACTION = 8   # una octava parte de la cuota, para lo pequeño
 # W0 (0.1.0): el freno es por clase y por origen, con un techo total. Antes era uno solo de 5 por hora y un atacante lo
 # agotaba a propósito con cinco acciones baratas (cinco IP escaneando) para que lo siguiente ya no se contuviera.
 MAX_TIER1_PER_HOUR = 40   # techo total: Arx nunca se desboca, venga de donde venga
+# El techo total es del servidor: ningún actor (cuenta, servicio, contenedor: response.actors) cuenta en él más que esto,
+# y los cupos por clase de abajo son de cada actor. Uno solo ni llena el techo ni gasta el cupo de los demás.
+ACTOR_TOTAL = 8
 CRIT_RESERVE = 3          # cupo extra por clase, solo para hallazgos críticos
 PER_ORIGIN_LIMIT = 3      # una misma unidad, programa o cuenta no recibe más que esto por hora (las IP no: ver abajo)
 BRAKE_CLASS = {k: s.brake for k, s in kinds.FINDING_KINDS.items() if s.brake}   # la clase de cada tipo: arx.kinds
+# los de la red, del servidor; los demás («port», «proc», «svc», «other»), de cada actor
 CLASS_LIMIT = {"ip": 300, "guessed": 60, "net": 20, "scan": 20, "flood": 20,
                "port": 20, "proc": 10, "svc": 6, "other": 6}
 # H3 (campo de rc3, 19-dic): el cupo «net» lo compartían la fuerza bruta, los escaneos y los puertos nuevos, y un escaneo
