@@ -13161,8 +13161,6 @@ ES = {
         "{user} de vuelta en el grupo {group}",
     "linger back on for {user}":
         "linger otra vez encendido para {user}",
-    "Usage: /contain <account> [<6-digit code>]":
-        "Uso: /contener <cuenta> [<código de 6 dígitos>]",
     "a flood of small actions is how someone tries to bury an intrusion: look at what that account did (arx users actions)":
         "una inundación de acciones pequeñas es como alguien intenta enterrar una intrusión: mira qué hizo esa cuenta (arx users actions)",
     "size cap of the account action log (MiB): past it, the low-value lines go first, then what reached its retention":
@@ -13487,4 +13485,8 @@ ES = {
         "{unit}: la activó; la creó {who} el {when}: solo si la nombras",
     "someone before Arx":
         "alguien antes de Arx",
+    "Arx does not know which accounts of this server are yours (none bound to your Arx account). If {name} is not yours, add  notmine  at the end:  /contain {name} <code> notmine":
+        "Arx no sabe qué cuentas de este servidor son tuyas (ninguna ligada a tu cuenta de Arx). Si {name} no es tuya, añade  ajena  al final:  /contener {name} <código> ajena",
+    "Usage: /contain <account> [<6-digit code> [notmine]]":
+        "Uso: /contener <cuenta> [<código de 6 dígitos> [ajena]]",
 }

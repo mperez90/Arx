@@ -92,7 +92,11 @@ def _account_ok(perm: str, action: str) -> str | None:
     from arx import accounts
     if not accounts.governed():   # 0.1.2 (01-H3): el disco o, si lo borraron, la foto del gate
         return "root"
-    return accounts.authorize(perm, action)
+    who = accounts.authorize(perm, action)
+    if who:   # 0.1.3 (F3, I5): the session it authorized from is bound to that Arx account (only ever to protect it)
+        from arx.modules import contain
+        contain.bind(who)
+    return who
 
 
 def cmd_canaries(args: argparse.Namespace) -> int:
