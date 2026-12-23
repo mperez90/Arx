@@ -9536,14 +9536,16 @@ def guardian_tpm_watch(stop=None, sleep=time.sleep, tpm: bool = True) -> None:
     sin TPM, solo eso (nada que decir al gate)."""
     from arx.modules import pkgdb, provenance, tpmusers
     last, pkgs, pkgs_at, seen, settle, sealer, gate = None, [], -1e9, None, None, None, None
+    watched: dict = {}   # las marcas de WATCH_PKGS: solo se miran cuando cambia la base de dpkg, no cada segundo
     while not (stop is not None and stop.is_set()):
         try:
             now_seen = (tpmusers.exe_stats() if tpm else None, pkgdb.generation())
             if now_seen != seen or time.monotonic() - pkgs_at >= TPM_OWNERS_EVERY_S:
                 owners = tpmusers.owner_pkgs() if tpm else []
-                pkgs = owners + [p for p in WATCH_PKGS if p not in owners and provenance._pkg_mark(p) is not None]
+                watched = {p: m for p in WATCH_PKGS if p not in owners and (m := provenance._pkg_mark(p)) is not None}
+                pkgs = owners + list(watched)
                 pkgs_at, seen = time.monotonic(), now_seen
-            marks = {p: provenance._pkg_mark(p) for p in pkgs}
+            marks = {p: watched[p] if p in watched else provenance._pkg_mark(p) for p in pkgs}
             now_gate = _sock_print() if tpm else None
             if tpm and now_gate != gate:   # al arrancar y con un gate nuevo (reiniciado): lo de ahora, sin esperar
                 gate = now_gate if guardian_tpm_tell() is not None else None

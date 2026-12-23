@@ -9010,6 +9010,22 @@ ES = {
     "package index  {repo}: signed in a format Arx does not accept ({why}); what it installs is not checked against it":
         "índice         {repo}: firmado en un formato que Arx no admite ({why}); lo que instala no se comprueba "
         "con él",
+    "the pinned package key {fpr} ({files}) is revoked{removed}: Arx verifies nothing new with it; the {n} packages "
+    "verified with it before keep their verification":
+        "la llave de paquetes fijada {fpr} ({files}) está revocada{removed}: Arx no verifica nada nuevo con ella; los "
+        "{n} paquetes verificados antes con ella conservan su verificación",
+    " (and the keyring on disk no longer carries the revocation)":
+        " (y el llavero del disco ya no trae la revocación)",
+    "whoever publishes that repository revoked it. Install its new key and accept it with your account; if it was "
+    "revoked because it was compromised, reinstall what it verified from the repository signed with the new key":
+        "la revocó quien publica ese repositorio. Instala su llave nueva y acéptala con tu cuenta; si se revocó porque "
+        "se vio comprometida, vuelve a instalar lo que verificó desde el repositorio firmado con la llave nueva",
+    "kubelet (pid {pid}) still runs the program of its previous version ({prev}), replaced by the update: restart it "
+    "so it runs the installed one":
+        "kubelet (pid {pid}) sigue con el programa de su versión anterior ({prev}), sustituido por la actualización: "
+        "reinícialo para que use el instalado",
+    "until it restarts, the kubelet that runs is not the one installed:  systemctl restart kubelet":
+        "hasta que se reinicie, el kubelet que corre no es el instalado:  systemctl restart kubelet",
     "OpenPGP v3 signatures":
         "firmas OpenPGP v3",
     "signatures with {h}":

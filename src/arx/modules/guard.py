@@ -2905,6 +2905,7 @@ def _vitals_tick() -> None:
     _quietly(vitals.check_writes, None)   # M5: lo que no se pudo escribir por otra cosa que el disco lleno
     _quietly(vitals.check_state, None)
     _quietly(vitals.check_sensors, None)
+    _quietly(vitals.check_kubelet, None)   # rev-firmas (H3): un kubelet que sigue con el binario de antes
     from arx.modules import selfprotect
     _quietly(selfprotect.poll_stop, None)   # R7b: un SIGTERM apuntado sin el hilo que decide, decidido aquí
     for rec in vitals.take_records():

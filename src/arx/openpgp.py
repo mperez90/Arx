@@ -465,8 +465,9 @@ def _pinned_material(primary: PubKey) -> frozenset | None:
 
 
 def _legacy_self_ok(sig: Signature, key: PubKey, data: bytes) -> bool:
-    """Una autofirma SHA-1 (v4, RSA) de una llave fijada por el SHA-256 de su material: su matemática, con SHA-1. Solo
-    para autofirmas (identidades, uniones de subllaves y revocaciones); una firma de datos con SHA-1 no vale nunca."""
+    """Una autofirma SHA-1 (v4, RSA): su matemática, con SHA-1. La de una llave fijada por el SHA-256 de su material
+    (identidades, uniones de subllaves), o una revocación de cualquier llave (solo quita confianza); una firma de datos
+    con SHA-1 no vale nunca."""
     if sig.version != 4 or key.version != 4 or sig.algo not in (1, 3) or key.material[0] != "rsa" or \
             len(sig.body) < 4 or sig.body[3] != 2 or sig.critical_unknown or len(sig.mpis) != 1:
         return False
@@ -589,8 +590,10 @@ def _cert(group: list) -> Cert | None:
     # revisión de L3 (R5): los paquetes repetidos (la misma llave del disco y de la copia sellada) cuentan una vez; las
     # revocaciones de la primaria se miran ANTES y fuera del tope (unas firmas basura delante ya no las esconden); y una
     # llave con más autofirmas que el tope no vale (se falla cerrado, no se miran «las primeras»)
+    # rev-firmas (H1): las firmas repetidas cuentan una vez; una identidad o una subllave repetida (de otra fuente: la
+    # copia de Arx con lo que el disco ya no trae) es la misma, y lo que la sigue le corresponde a ella
     seen: set = set()
-    group = [g for g in group if not (g in seen or seen.add(g))]
+    group = [g for g in group if g[0] != 2 or not (g in seen or seen.add(g))]
     # tercera revisión (T2): con más revocaciones que el tope, la llave tampoco vale (antes se miraban las 1024
     # primeras y una auténtica detrás de 1025 basura no contaba); se cuentan antes de hacer ninguna cuenta
     revocations: list = []
@@ -619,22 +622,34 @@ def _cert(group: list) -> Cert | None:
             return True
         return pinned is not None and (subkey is None or material_sha256(subkey) in pinned) and \
             _legacy_self_ok(sig, primary, blob)
+
+    def revocation_ok(sig: Signature, blob: bytes) -> bool:
+        # rev-firmas (H2): una revocación, aunque lleve SHA-1, cuenta en cualquier llave: solo quita confianza
+        return _check_math(sig, primary, blob) or _legacy_self_ok(sig, primary, blob)
     for sig in revocations:
-        if self_ok(sig, _key_blob(primary)):
+        if revocation_ok(sig, _key_blob(primary)):
             _revoke(cert, sig)
     checked = 0
     best_uid = None
     sub: Subkey | None = None
     uid_blob = b""
     sub_states: list[tuple[Subkey, list[Signature]]] = []
+    sub_at: dict = {}            # cuerpo de la subllave → su sitio en sub_states
+    cur = -1
     for tag, body in group[1:]:
         if tag in (13, 17):   # identidad (o atributo): sus firmas vienen detrás
             prefix = b"\xb4" if tag == 13 else b"\xd1"
             uid_blob = prefix + len(body).to_bytes(4, "big") + body
-            if tag == 13:
-                cert.uids.append(body.decode("utf-8", "replace"))
+            name = body.decode("utf-8", "replace")
+            if tag == 13 and name not in cert.uids:
+                cert.uids.append(name)
             sub = None
         elif tag == 14:
+            if body in sub_at:
+                cur = sub_at[body]
+                sub = sub_states[cur][0]
+                uid_blob = b""
+                continue
             try:
                 sub = Subkey(_pubkey(body))
             except Error:
@@ -642,6 +657,7 @@ def _cert(group: list) -> Cert | None:
                 uid_blob = b""
                 continue
             sub_states.append((sub, []))
+            cur = sub_at[body] = len(sub_states) - 1
             uid_blob = b""
         elif tag == 2:
             try:
@@ -654,7 +670,7 @@ def _cert(group: list) -> Cert | None:
             if sig.type == 0x20:
                 continue   # ya miradas arriba
             if sub is not None and sig.type in (0x18, 0x28):
-                sub_states[-1][1].append(sig)
+                sub_states[cur][1].append(sig)
             elif uid_blob and 0x10 <= sig.type <= 0x13:
                 if self_ok(sig, _key_blob(primary) + uid_blob) and \
                         (best_uid is None or sig.created >= best_uid.created):
@@ -680,7 +696,7 @@ def _cert(group: list) -> Cert | None:
                                                    pinned is not None and material_sha256(s.key) in pinned):
             s.flags &= ~FLAG_SIGN      # sin firma cruzada no firma por la primaria (ataque de subclave ajena)
         for g in sigs:
-            if g.type == 0x28 and self_ok(g, blob, s.key):
+            if g.type == 0x28 and revocation_ok(g, blob):
                 soft = g.reason in REASON_SOFT
                 if s.revoked_at is None or not soft or g.created < s.revoked_at:
                     s.revoked_at = g.created if soft else 0
