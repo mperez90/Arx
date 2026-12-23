@@ -124,7 +124,7 @@ def _quiet(fn, default):
 def sweep(cfg: dict | None = None, sets: dict | None = None, now: float | None = None,
           connector: bool = True) -> list[dict]:
     """Desde el barrido del guardián (guard._detectors_010), después de los eventos del gate."""
-    from arx.modules import privwatch
+    from arx.modules import privcontent, privwatch
     now = time.monotonic() if now is None else now
     sets = sets or {}
     out: list[dict] = []
@@ -132,6 +132,7 @@ def sweep(cfg: dict | None = None, sets: dict | None = None, now: float | None =
     learned = [str(it).partition("|")[0] for it in sets.get("file_caps") or () if re.search(r"cap_set[ug]id", str(it))]
     privwatch.set_known(suid=list(sets.get("suid_binaries") or ()) + list(sets.get("sgid_binaries") or ()),
                         fcaps=sorted(set(learned) | set(_quiet(packaged_fcaps, []))))
+    _quiet(lambda: privcontent.prime(privileged_paths(sets)), None)   # el contenido comprobado de cada versión nueva
     # revisión de L1 (#4, #9): las excepciones de kshield aprendidas o aceptadas (arx accept), al gate
     from arx.modules import kshield
     _state["exempt"] = kshield.learned_exemptions(sets.get("kernel_exempt") or ())
@@ -160,6 +161,24 @@ def sweep(cfg: dict | None = None, sets: dict | None = None, now: float | None =
         _quiet(agent_scan, None)
     out += _quiet(lambda: critical_check(now), [])
     return out
+
+
+# los que dan root en casi cualquier servidor, para comprobarlos también antes de que haya base ni recorrido del disco
+PRIVILEGED = ("/usr/bin/su", "/usr/bin/sudo", "/usr/bin/passwd", "/usr/bin/mount", "/usr/bin/umount",
+              "/usr/bin/newgrp", "/usr/bin/gpasswd", "/usr/bin/chsh", "/usr/bin/chfn", "/usr/bin/pkexec",
+              "/usr/bin/chage", "/usr/bin/crontab", "/usr/bin/fusermount3", "/usr/sbin/unix_chkpwd",
+              "/usr/bin/newuidmap", "/usr/bin/newgidmap", "/usr/sbin/pam_timestamp_check")
+
+
+def privileged_paths(sets: dict) -> list[str]:
+    """Los set-uid, set-gid y ficheros con capacidades que se conocen aquí: los de la base, los del último recorrido del
+    disco y los de siempre."""
+    from arx.modules import recon
+    scan = recon._suid_cache[1][1] if recon._suid_cache and recon._suid_cache[1] else []
+    out = [*PRIVILEGED, *(str(p) for p in sets.get("suid_binaries") or ()),
+           *(str(p) for p in sets.get("sgid_binaries") or ()), *scan, *(recon.last_sgid() or ()),
+           *(str(it).partition("|")[0] for it in sets.get("file_caps") or ()), *_quiet(packaged_fcaps, [])]
+    return list(dict.fromkeys(os.path.realpath(p) if p in PRIVILEGED else p for p in out))
 
 
 def _due(key: str, every: float, now: float) -> bool:
@@ -350,9 +369,11 @@ def _send_state(now: float) -> None:
     escaló sin razón, (gatefix) quién administra y quién no y (gatefix3) los discos de ZFS, cuando cambian o cada
     minuto. Lo que pide un proceso (sudo -n -l -U, zpool) se calcula aquí: el gate no lanza ninguno. 0.1.2 · lim-kernel:
     y si kshield niega también a los servicios no aprendidos (BPF que lee el núcleo, el swap), las excepciones
-    aprendidas o aceptadas y los pares (set-uid, biblioteca) aceptados."""
-    from arx.modules import kguard, privwatch, selfprotect
+    aprendidas o aceptadas y los pares (set-uid, biblioteca) aceptados. Y el contenido comprobado de cada programa
+    privilegiado (privcontent): en modo «prevent», el gate lo compara antes de que corra."""
+    from arx.modules import kguard, privcontent, privwatch, selfprotect
     st = {**privwatch.kernel_state(), "strict_services": bool(_state.get("shield_strict")),
+          "privileged": _quiet(privcontent.refs, []),
           "exempt": dict(_state.get("exempt") or {}), "suid_pairs": list(_state.get("suid_pairs") or [])}
     admins_ = _state.get("admins")
     if admins_ is not None:   # sin calcular todavía, nada: el gate no confunde «aún no se sabe» con «nadie»
@@ -366,7 +387,8 @@ def _send_state(now: float) -> None:
     st["tpm_origins"] = _quiet(tpmusers.origins, {})
     sig = (tuple(st["sessions"]), tuple(st["marked"]), tuple(st.get("fcaps") or ()), tuple(st.get("admins") or ()),
            tuple(st.get("nonadmins") or ()), tuple(st["zfs"]), st["strict_services"],
-           tuple(sorted(st["exempt"].items())), tuple(st["suid_pairs"]), tuple(sorted(st["tpm_origins"].items())))
+           tuple(sorted(st["exempt"].items())), tuple(st["suid_pairs"]), tuple(sorted(st["tpm_origins"].items())),
+           tuple(map(tuple, st["privileged"])))
     if sig == _state.get("sent") and now - (_state.get("sent_at") or -1e9) < 60:
         return
     if selfprotect.ask_gate({"op": "kcover_state", **st}, timeout=1.0) is not None:
@@ -1367,8 +1389,9 @@ def agent_scan(unix: str | None = None) -> None:
 
 
 def status() -> dict:
-    from arx.modules import kexec, privwatch
+    from arx.modules import kexec, privcontent, privwatch
     d = _load()
-    return {"privwatch": privwatch.status(), "exec_tap": kexec.status(), "observed_days": round(_observed_days(d), 1),
+    return {"privwatch": privwatch.status(), "exec_tap": kexec.status(), "privcontent": privcontent.status(),
+            "observed_days": round(_observed_days(d), 1),
             "touched": len(_state["timestomp"]),
             "io_uring": d.get("io_uring") or {}, "userns": d.get("userns") or {}}

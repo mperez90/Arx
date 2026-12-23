@@ -557,9 +557,20 @@ def shell_exec(pid: int, start: int | None = None, wait: float = 0.2,
     return (rec[1], rec[3], rec[4]) if rec else None
 
 
+def _privileged(efd: int, pid: int) -> None:
+    """Un programa que da poderes: su contenido se resume en otro hilo (privcontent); aquí, un fstat y un xattr."""
+    from arx.modules import privcontent
+    try:
+        privcontent.offer(efd, pid)
+    except Exception as _err:  # noqa: BLE001 - la identidad del exec se apunta igual
+        from arx.modules import vitals
+        vitals.swallowed("execfanwatch._privileged", _err)
+
+
 def _notified(efd: int, pid: int, root: str) -> None:
     """Un aviso (no un permiso): el exec ya siguió su curso; se apunta lo que `/proc` todavía diga."""
     try:
+        _privileged(efd, pid)
         _note_shell(efd, pid)
         snapshot = _snapshot(efd, pid, root)
         if snapshot:

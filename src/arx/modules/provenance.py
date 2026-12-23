@@ -301,6 +301,30 @@ def conffile_intact(path: str, pkg: str) -> bool | None:
     return None
 
 
+def expected_digests(path: str, pkg: str) -> set[tuple[str, str]] | None:
+    """{(algoritmo, resumen)} que el paquete dice de ese fichero, para quien ya tiene su contenido leído (privcontent);
+    None si no lo dice o no se puede probar (las mismas condiciones que `intact`)."""
+    if pkgdb.backend() == "rpm":
+        from arx.modules import rpmtrust
+        return rpmtrust.expected_digests(path, pkg, _variants)
+    from arx.modules import aptchain
+    wanted = [p.lstrip("/") for p in _variants(path)]
+    for s in _md5sums_files(pkg):
+        if os.path.isfile(s) and _sealed_manifest(pkg, s) is False:
+            return None
+        try:
+            with open(s, encoding="utf-8", errors="replace", newline="\n") as f:
+                parsed = aptchain.parse_md5sums(f.read())
+        except OSError:
+            continue
+        if parsed is None:
+            return None
+        found = {("md5", parsed[rel]) for rel in wanted if rel in parsed}
+        if found:
+            return found
+    return None
+
+
 def _intact_uncached(path: str, pkg: str) -> bool | None:
     if pkgdb.backend() == "rpm":
         from arx.modules import rpmtrust

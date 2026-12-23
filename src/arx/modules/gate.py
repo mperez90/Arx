@@ -122,6 +122,7 @@ AVALANCHE = 20                 # costumbres DISTINTAS denegadas en AVALANCHE_S�
 AVALANCHE_UNITS = 3            # …de al menos tantos servicios o contenedores: algo general (una actualización que lo
 AVALANCHE_S = 60               # rompió todo), no un atacante en un servicio repitiendo su exec (revisión de seguridad)
 HASH_MAX_BYTES = 32 * 1024 * 1024
+PRIVILEGED_MAX_BYTES = 32 * 1024 * 1024   # más grande, lo comprueba solo el guardián (en paralelo): aquí se espera
 OBSERVE_DAYS = 7
 EVENTS_MAX_BYTES = 8 * 1024 * 1024
 ROOT_DIRS = ("/tmp", "/var/tmp")
@@ -743,6 +744,8 @@ class Gate:
         self.bpf_polled = 0.0
         self.session_seen: dict[str, float] = {}   # ruta → cuándo se anotó su último exec de sesión
         self.canaries: set[tuple[int, int]] = set()  # rc8: (dispositivo, inodo) de cada cebo marcado
+        self.privileged: dict[tuple[int, int], tuple[str, str, str]] = {}  # (dev, ino) → (ruta, firma, sha256)
+        self.privileged_from: tuple | None = None    # de qué lista y qué modo salieron esas marcas
         self.brake = None                         # rc9 (3c): el freno en el núcleo (kbrake.Brake), si se puede
         self.brake_why: str | None = None
         self.brake_denied = 0
@@ -1016,6 +1019,70 @@ class Gate:
                 marked.add((st.st_dev, st.st_ino))
         self.canaries = marked
         return len(marked)
+
+    def mark_privileged(self) -> int:
+        """Los programas que dan poderes (set-uid, set-gid, capacidades) cuyo contenido comprobó el guardián
+        (privcontent.refs): en modo «prevent», su exec espera a que se compare. Marca por inodo y solo en la versión
+        comprobada: tras una actualización el fichero es otro, y espera a que el guardián lo compruebe."""
+        refs = (getattr(self.keeper, "privileged", None) or {}) if self.mode == "prevent" else {}
+        if self.privileged_from == (self.mode, refs):
+            return len(self.privileged)
+        self.privileged_from = (self.mode, dict(refs))
+        want: dict[tuple[int, int], tuple[str, str, str]] = {}
+        for path, (stamp, sha) in refs.items():
+            try:
+                st = os.stat(path)
+            except OSError:
+                continue
+            if statsig.stamp(st) == stamp and self._mark(0, FAN_OPEN_EXEC_PERM, path):
+                want[(st.st_dev, st.st_ino)] = (path, stamp, sha)
+        for key, (path, _stamp, _sha) in self.privileged.items():
+            if key in want:
+                continue
+            try:   # ya no se compara: si su inodo sigue en esa ruta (y no es otro, ya marcado), nadie espera por él
+                st = os.stat(path)
+            except OSError:
+                continue
+            if (st.st_dev, st.st_ino) == key:
+                self.libc.fanotify_mark(self.fd, FAN_MARK_REMOVE, FAN_OPEN_EXEC_PERM, AT_FDCWD, path.encode())
+        self.privileged = want
+        return len(want)
+
+    def handle_privileged(self, efd: int, pid: int) -> bool:
+        """El exec de un programa que da poderes. Root y quien administra pasan sin más; para los demás se resume su
+        contenido (como lo va a leer el núcleo) y, si no es el comprobado, se niega. False si ese fichero no es uno de
+        esos: lo decide `handle`."""
+        try:
+            st = os.fstat(efd)
+        except OSError:
+            return False
+        ref = self.privileged.get((st.st_dev, st.st_ino))
+        if ref is None:
+            return False
+        self.pending_since = time.monotonic()
+        deny, uid, got = False, None, None
+        try:
+            uid = _uid(pid)
+            known = self.policy.admins
+            if self.mode == "prevent" and uid not in (None, 0) and (uid not in known if known is not None
+                                                                    else who(pid)["kind"] != "session"):
+                from arx.modules import privcontent
+                path, stamp, sha = ref
+                if statsig.stamp(st) == stamp:
+                    got = privcontent.digest(efd, limit=PRIVILEGED_MAX_BYTES)
+                    deny = got is not None and got["sha256"] != sha
+        except Exception as _err:  # noqa: BLE001 - lo que no se puede saber, se permite (y lo mira el guardián)
+            vitals.swallowed("gate.Gate.handle_privileged", _err)
+            deny = False
+        self._respond(efd, not deny)
+        self.pending_since = 0.0
+        self.counts["privileged"] += 1
+        if deny:
+            self.counts["denied"] += 1
+            self.queue.append({"at": time.time(), "action": "content_denied", "path": ref[0], "pid": pid, "uid": uid,
+                               "sha256": got["sha256"], "expected": ref[2]})
+            self.written.set()
+        return True
 
     def observing(self) -> bool:
         """`observe_only` (solo para probar): nada automático, ni siquiera lo inequívoco."""
@@ -1742,7 +1809,8 @@ class Gate:
                             if mask & PERM_EVENTS:
                                 self._respond(efd, True)
                         elif mask & FAN_OPEN_EXEC_PERM:
-                            self.handle(efd, pid)
+                            if not (self.privileged and self.handle_privileged(efd, pid)):
+                                self.handle(efd, pid)
                         elif mask & FAN_OPEN_PERM and self.canaries and self._is_canary(efd):
                             self.handle_canary(efd, pid)
                         elif mask & FAN_OPEN_PERM:
@@ -2846,6 +2914,8 @@ def run_service(cfg: dict | None = None) -> int:
                         g._bpf_pin()
                 with sec("gate.2s.authorship"):
                     g.authorship.sync()           # B101: una ventana que caducó deja de marcar
+                with sec("gate.2s.mark_privileged"):
+                    g.mark_privileged()
                 with sec("gate.2s.keeper_poll"):
                     got = keeper.poll()
                 if got:
@@ -3512,6 +3582,12 @@ def findings(events: list[dict] | None = None) -> list[dict]:
             from arx.modules import modguard
             for f in modguard.findings([e]):
                 groups[(f["fp_key"],)] = f
+            continue
+        if action == "content_denied":   # un programa que da poderes, con un contenido que no es el comprobado
+            from arx.modules import privcontent
+            f = privcontent.finding({"verdict": "memory", "path": str(e.get("path") or "?"), "sha256": e.get("sha256"),
+                                     "want": e.get("expected")}, who=_account_name(e.get("uid")), denied=True)
+            groups[(f["fp_key"],)] = f
             continue
         if action == "kcover":   # 0.1.2 · cobertura-kernel: setuid, memoria, discos montados, agentes (kguard)
             from arx.modules import kguard

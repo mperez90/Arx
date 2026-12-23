@@ -1,0 +1,407 @@
+"""0.1.2 · el contenido de los programas que dan poderes (privcontent): de dónde sale el comprobado, cuándo se lee y qué
+recibe el gate. Lo del núcleo de verdad (fanotify, O_DIRECT, el conector) se prueba como root en un laboratorio.
+Corre con:  python -m unittest discover -s tests
+"""
+import os
+import tempfile
+
+os.environ["ARX_LANG"] = "es"
+_TMP = tempfile.mkdtemp(prefix="arx-privc-")
+__import__("atexit").register(__import__("shutil").rmtree, _TMP, True)
+from unittest import mock  # noqa: E402
+_ARX_ENV = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(_TMP, "state"),
+                                        "ARX_CONFIG_DIR": os.path.join(_TMP, "cfg")})
+
+import hashlib  # noqa: E402
+import sys  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+
+from arx.modules import execfanwatch, gate, kcover, privcontent as pc, privwatch, provenance, rpmtrust, statsig  # noqa: E402
+
+
+def setUpModule():
+    _ARX_ENV.start()
+
+
+def tearDownModule():
+    _ARX_ENV.stop()
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(dir=_TMP)
+        self.paths: dict = {}
+        pc.reset()
+        self.addCleanup(pc.reset)
+        self.pkg = {}            # ruta → {(algoritmo, resumen)}
+        self.disk = lambda fd, size: None
+        self.busy = False
+        for target, name, new in (
+                (pc, "_path", lambda fd: self.paths.get(os.fstat(fd).st_ino, "?")),
+                (pc, "disk_digest", lambda fd, size: self.disk(fd, size)),
+                (pc, "_start", lambda: None),
+                (provenance, "package_of", lambda p: "demo" if p in self.pkg else None),
+                (provenance, "expected_digests", lambda p, pkg: self.pkg.get(p)),
+                (__import__("arx.modules.response", fromlist=["x"]), "_package_manager_running", lambda: self.busy)):
+            p = mock.patch.object(target, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    def program(self, name="su", data=b"A" * 5000, mode=0o4755, age=3600):
+        path = os.path.join(self.dir, name)
+        with open(path, "wb") as f:
+            f.write(data)
+        os.chmod(path, mode)
+        self.paths[os.stat(path).st_ino] = path
+        self.age(age)
+        return path
+
+    def age(self, seconds):
+        """Los ficheros de la prueba, cambiados hace `seconds`: el reloj va por delante de ellos."""
+        p = mock.patch.object(statsig, "_clock", lambda: time.time_ns() + int(seconds * 1e9))
+        p.start()
+        self.addCleanup(p.stop)
+        t = mock.patch.object(pc, "time", mock.Mock(wraps=time, time=lambda: time.time() + seconds))
+        t.start()
+        self.addCleanup(t.stop)
+
+    def judge(self, path):
+        fd = os.open(path, os.O_RDONLY)
+        try:
+            return pc.judge(fd)
+        finally:
+            os.close(fd)
+
+
+def md5(data):
+    return ("md5", hashlib.md5(data, usedforsecurity=False).hexdigest())
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class Privileged(Base):
+    def test_which_files_give_privileges(self):
+        path = self.program()
+        for mode, want in ((0o4755, True), (0o2755, True), (0o2644, False), (0o755, False)):
+            with mock.patch.object(os, "getxattr", side_effect=OSError(61, "no"), create=True):
+                self.assertIs(pc.privileged(mock.Mock(st_mode=0o100000 | mode), path), want, oct(mode))
+        with mock.patch.object(os, "getxattr", return_value=b"\1\0\0\2" + b"\0" * 16, create=True):
+            self.assertTrue(pc.privileged(os.stat(self.program("cap", mode=0o755)), path))
+        self.assertFalse(pc.privileged(os.stat(self.dir), self.dir))
+
+
+class Judge(Base):
+    def test_the_content_its_package_installed(self):
+        path = self.program()
+        self.pkg[path] = {md5(b"A" * 5000)}
+        got = self.judge(path)
+        self.assertEqual((got["verdict"], got["package"], got["sha256"]), ("ok", "demo", sha(b"A" * 5000)))
+        self.pkg[path] = {("sha256", sha(b"A" * 5000))}   # rpm
+        pc.reset()
+        self.assertEqual(self.judge(path)["verdict"], "ok")
+
+    def test_every_run_reads_the_content_again(self):
+        path = self.program()
+        self.pkg[path] = {md5(b"A" * 5000)}
+        with mock.patch.object(pc, "digest", wraps=pc.digest) as reads:
+            for _ in range(4):
+                self.assertEqual(self.judge(path)["verdict"], "ok")
+        self.assertEqual(reads.call_count, 4)
+
+    def test_an_update_waits_for_its_package_and_is_not_reported(self):
+        path = self.program(data=b"new" * 900, age=5)
+        self.pkg[path] = {md5(b"old" * 900)}               # el fichero nuevo llega antes que su resumen
+        self.assertEqual(self.judge(path)["verdict"], "wait")
+        self.assertEqual(pc._check({"fd": os.open(path, os.O_RDONLY), "st": os.stat(path), "runs": []})["verdict"], "wait")
+        self.assertEqual(privwatch.take(), [])
+        self.pkg[path] = {md5(b"new" * 900)}
+        self.assertEqual(self.judge(path)["verdict"], "ok")
+
+    def test_a_long_transaction_waits_while_the_package_manager_runs(self):
+        path = self.program(data=b"new" * 900, age=600)
+        self.pkg[path] = {md5(b"old" * 900)}
+        self.busy = True
+        self.assertEqual(self.judge(path)["verdict"], "wait")
+        self.busy = False
+        self.assertEqual(self.judge(path)["verdict"], "package")
+
+    def test_a_program_built_here_is_the_one_on_disk(self):
+        path = self.program(data=b"mine" * 700)
+        self.pkg[path] = {md5(b"theirs" * 700)}
+        self.disk = lambda fd, size: sha(b"mine" * 700)
+        self.assertEqual(self.judge(path)["verdict"], "disk")   # lo juzga el repaso de paquetes, como siempre
+        self.assertEqual(self.judge(path)["verdict"], "ok")     # y desde aquí, ese es su contenido
+        other = self.program("vendor", data=b"v" * 300)         # de ningún paquete
+        self.disk = lambda fd, size: sha(b"v" * 300)
+        self.assertEqual(self.judge(other)["verdict"], "ok")
+        self.assertEqual(privwatch.take(), [])
+
+    def test_a_file_being_written_is_looked_at_again(self):
+        path = self.program(data=b"x" * 3000)
+        self.disk = lambda fd, size: (os.pwrite(self.w, b"y", 0), sha(b"other"))[1]
+        self.w = os.open(path, os.O_WRONLY)
+        self.addCleanup(os.close, self.w)
+        self.assertEqual(self.judge(path)["verdict"], "wait")
+
+    def test_without_the_disk_nor_the_package_only_an_alert(self):
+        path = self.program(data=b"q" * 4000)
+        self.pkg[path] = {md5(b"p" * 4000)}
+        fd = os.open(path, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        with mock.patch.object(privwatch, "content_elevation") as stop:
+            got = pc._check({"fd": fd, "st": os.fstat(fd), "runs": [{"pid": 9, "birth": 1, "uid": 1000, "ts": 1}]})
+        self.assertEqual(got["verdict"], "package")
+        stop.assert_not_called()
+        f, = privwatch.take()
+        self.assertEqual((f["kind"], f["sev"], f["target"]["path"], f["target"]["how"]),
+                         ("system_binary_modified", "crit", path, "package"))
+        self.assertIn("demo", f["detail"])
+
+
+class Runs(Base):
+    def test_runs_waiting_for_the_same_file_share_the_next_digest(self):
+        path = self.program()
+        with mock.patch.object(privwatch, "_stat", lambda pid, proc=None: (1, pid * 10)), \
+                mock.patch.object(privwatch, "_status", lambda pid, proc=None: {"uid": (1000, 0, 0, 0)}):
+            fd = os.open(path, os.O_RDONLY)
+            self.addCleanup(os.close, fd)
+            for pid in (11, 12, 13):
+                self.assertTrue(pc.offer(fd, pid))
+        (job,), = [list(pc._queue.values())]
+        self.assertEqual([(r["pid"], r["birth"], r["uid"]) for r in job["runs"]], [(11, 110, 1000), (12, 120, 1000),
+                                                                                  (13, 130, 1000)])
+        self.assertEqual(pc.status()["waiting"], 1)
+
+    def test_a_run_that_arrives_during_a_digest_gets_one_that_starts_after_it(self):
+        path = self.program()
+        self.pkg[path] = {md5(b"A" * 5000)}
+        begun, go, n = threading.Event(), threading.Event(), []
+        real = pc.digest
+
+        def slow(fd, *a, **k):
+            n.append(time.monotonic())
+            begun.set()
+            go.wait(5)
+            return real(fd, *a, **k)
+        st = os.stat(path)
+        with mock.patch.object(pc, "digest", slow):
+            pc._submit(os.open(path, os.O_RDONLY), st, {"pid": 1, "birth": 1, "uid": 5, "ts": 0})
+            t = threading.Thread(target=pc._drain)
+            t.start()
+            self.assertTrue(begun.wait(5))
+            asked = time.monotonic()
+            pc._submit(os.open(path, os.O_RDONLY), st, {"pid": 2, "birth": 2, "uid": 5, "ts": 0})
+            go.set()
+            t.join(5)
+            self.assertEqual(pc._drain(), 1)
+        self.assertEqual((len(n), pc.status()["ok"]), (2, 2))
+        self.assertGreater(n[1], asked)
+
+    def test_files_of_other_accounts_do_not_fill_the_queue_nor_go_first(self):
+        real = os.stat(self.program())
+        order = []
+
+        def st(uid, ino, size):
+            return mock.Mock(st_dev=1, st_ino=ino, st_uid=uid, st_size=size, st_mode=real.st_mode)
+        for i in range(pc.OTHERS_MAX + 5):
+            pc._submit(os.open(os.devnull, os.O_RDONLY), st(1000, i, 1), {"pid": i})
+        self.assertEqual(len(pc._queue), pc.OTHERS_MAX)
+        self.assertEqual(pc.status()["dropped"], 5)
+        pc._submit(os.open(os.devnull, os.O_RDONLY), st(0, 900, 5000), {"pid": 1})
+        pc._submit(os.open(os.devnull, os.O_RDONLY), st(0, 901, 10), {"pid": 1})
+        def check(job):
+            order.append((job["st"].st_uid, job["st"].st_ino))
+
+        with mock.patch.object(pc, "_check", check):
+            pc._drain()
+        self.assertEqual(order[:2], [(0, 901), (0, 900)])
+        self.assertEqual(len(order), pc.OTHERS_MAX + 2)
+
+    def test_the_exec_notice_offers_the_open_file(self):
+        fd = os.open(self.program(), os.O_RDONLY)
+        with mock.patch.object(pc, "offer") as offer, mock.patch.object(execfanwatch, "_snapshot", return_value=None), \
+                mock.patch.object(execfanwatch, "_note_shell"):
+            execfanwatch._notified(fd, 77, "")
+        offer.assert_called_once_with(fd, 77)
+        fd = os.open(self.program(), os.O_RDONLY)
+        with mock.patch.object(pc, "offer", side_effect=ValueError), \
+                mock.patch.object(execfanwatch, "_note_shell") as after, \
+                mock.patch.object(execfanwatch, "_snapshot", return_value=None):
+            execfanwatch._notified(fd, 77, "")
+        after.assert_called_once()   # la identidad del exec se apunta igual
+
+    def test_a_justified_root_has_its_program_checked(self):
+        with mock.patch.object(privwatch, "_stat", lambda pid, proc=None: (50, 9)), \
+                mock.patch.object(privwatch, "_status", lambda pid, proc=None: {"uid": (1000, 1000, 1000, 1000)}), \
+                mock.patch.object(privwatch, "_exe", lambda pid, proc=None: "/usr/bin/su"), \
+                mock.patch.object(privwatch, "program_reason", return_value="learned"), \
+                mock.patch.object(privwatch, "_own", return_value=False), \
+                mock.patch.object(privwatch, "_in_container", return_value=False), \
+                mock.patch.object(pc, "note") as note:
+            self.assertIsNone(privwatch._judge(60, (1000,) * 4, 7, None, "uid"))
+        note.assert_called_once_with(60, 9, 1000, 7, "/proc")
+
+
+class Sweep(Base):
+    def test_each_version_is_checked_once_before_anyone_runs_it(self):
+        path = self.program()
+        self.pkg[path] = {md5(b"A" * 5000)}
+        self.assertEqual(pc.prime([path, path, "/no/such/file"]), 1)
+        job, = pc._queue.values()
+        pc._check(job)
+        os.close(job["fd"])
+        pc._queue.clear()
+        self.assertEqual(pc.prime([path]), 0)
+        plain = self.program("plain", mode=0o755)
+        self.assertEqual(pc.prime([plain]), 0)
+
+    def test_the_known_privileged_programs(self):
+        with mock.patch.object(kcover, "packaged_fcaps", return_value=["/usr/bin/ping"]):
+            got = kcover.privileged_paths({"suid_binaries": {"/opt/a": 1}, "sgid_binaries": {"/opt/b": 1},
+                                           "file_caps": {"/opt/c|cap_setuid": 1}})
+        for path in ("/opt/a", "/opt/b", "/opt/c", "/usr/bin/ping"):
+            self.assertIn(path, got)
+
+    def test_what_the_gate_receives(self):
+        path = self.program()
+        real = os.stat
+        with mock.patch.object(pc, "_known", pc._known):
+            st = real(path)
+            pc._remember(st, statsig.stamp(st), "a" * 64, path, "package")
+            self.assertEqual(pc.refs(), [] if st.st_uid else [[path, statsig.stamp(st), "a" * 64]])
+            pc._known[(st.st_dev, st.st_ino)]["root"] = True
+            self.assertEqual(pc.refs(), [[path, statsig.stamp(st), "a" * 64]])
+            os.chmod(path, 0o4711)                      # otra versión: no va hasta que se compruebe
+            pc._known[(st.st_dev, st.st_ino)]["stamp"] = "old"
+            self.assertEqual(pc.refs(), [])
+        good = ["/usr/bin/su", "1:2:3:4:5", "b" * 64]
+        self.assertEqual(pc.parse_refs([good, ["rel", "s", "b" * 64], ["/x", "s", "zz"], ["/y", 3, "b" * 64], "no"]),
+                         {"/usr/bin/su": ("1:2:3:4:5", "b" * 64)})
+
+    def test_a_package_transaction_holds_the_ownership_check(self):
+        privwatch._verify["/usr/bin/su"] = (1,)
+        self.addCleanup(privwatch._verify.clear)
+        self.busy = True
+        with mock.patch.object(provenance, "package_of", side_effect=AssertionError):
+            self.assertEqual(privwatch.verify_pending(), [])
+        self.assertIn("/usr/bin/su", privwatch._verify)
+
+
+class Expected(unittest.TestCase):
+    def test_dpkg_says_the_md5_only_from_a_manifest_it_can_use(self):
+        d = tempfile.mkdtemp(dir=_TMP)
+        sums = os.path.join(d, "demo.md5sums")
+        with open(sums, "w") as f:
+            f.write("0" * 32 + "  usr/bin/other\n" + "a" * 32 + "  usr/bin/su\n")
+        with mock.patch.object(provenance.pkgdb, "backend", return_value="dpkg"), \
+                mock.patch.object(provenance, "_md5sums_files", return_value=[sums]), \
+                mock.patch.object(provenance, "_variants", lambda p: [p]):
+            for sealed, want in ((True, {("md5", "a" * 32)}), (None, {("md5", "a" * 32)}), (False, None)):
+                with mock.patch.object(provenance, "_sealed_manifest", return_value=sealed):
+                    self.assertEqual(provenance.expected_digests("/usr/bin/su", "demo"), want, sealed)
+            with mock.patch.object(provenance, "_sealed_manifest", return_value=True):
+                self.assertIsNone(provenance.expected_digests("/usr/bin/none", "demo"))
+
+    def test_rpm_says_the_digest_of_a_signed_header(self):
+        def header(signed, digest="c" * 64, vflags=rpmtrust.rpmdb.VERIFY_DIGEST, state=0):
+            f = mock.Mock(path="/usr/bin/su", digest=digest, vflags=vflags, state=state)
+            return mock.Mock(digest_algo=lambda: "sha256", files=lambda: [f], signed=signed)
+        for hs, want in (([header(True)], {("sha256", "c" * 64)}), ([header(False)], None),
+                         ([header(True, vflags=0)], None), ([header(True, state=1)], None), ([], None)):
+            with mock.patch.object(rpmtrust, "_headers", return_value=hs), \
+                    mock.patch.object(rpmtrust, "header_verified", lambda h: "k" if h.signed else None):
+                self.assertEqual(rpmtrust.expected_digests("/usr/bin/su", "util-linux", lambda p: [p]), want)
+
+
+class GateSide(Base):
+    def gate(self, mode="prevent", admins=(1000,)):
+        with mock.patch.object(gate, "_libc"):
+            g = gate.Gate({"gate": {"mode": mode}}, mode=mode)
+        g.policy.admins = set(admins) if admins is not None else None
+        g.libc = mock.Mock(fanotify_mark=mock.Mock(return_value=0))
+        g._respond = mock.Mock()
+        g.keeper = mock.Mock(privileged={})
+        return g
+
+    def refs(self, *paths):
+        return {p: (statsig.stamp(os.stat(p)), sha(open(p, "rb").read())) for p in paths}
+
+    def test_only_checked_versions_wait_and_only_in_prevent_mode(self):
+        path, other = self.program(), self.program("ping", data=b"p" * 100)
+        g = self.gate()
+        g.keeper.privileged = {**self.refs(path), other: ("otra firma", "0" * 64), "/no/such": ("x", "0" * 64)}
+        self.assertEqual(g.mark_privileged(), 1)
+        st = os.stat(path)
+        self.assertEqual(list(g.privileged), [(st.st_dev, st.st_ino)])
+        n = g.libc.fanotify_mark.call_count
+        self.assertEqual(g.mark_privileged(), 1)
+        self.assertEqual(g.libc.fanotify_mark.call_count, n)            # nada cambió: nada se repasa
+        g.mode = "observe"
+        self.assertEqual(g.mark_privileged(), 0)
+        self.assertEqual(g.libc.fanotify_mark.call_args[0][1], gate.FAN_MARK_REMOVE)
+        self.assertEqual(self.gate("observe").mark_privileged(), 0)
+
+    def test_an_update_does_not_lose_the_mark_of_the_new_file(self):
+        path = self.program()
+        g = self.gate()
+        g.keeper.privileged = self.refs(path)
+        g.mark_privileged()
+        new = self.program("su.dpkg-new", data=b"B" * 10)
+        os.rename(new, path)
+        g.keeper.privileged = self.refs(path)
+        g.libc.fanotify_mark.reset_mock()
+        self.assertEqual(g.mark_privileged(), 1)
+        self.assertEqual([c[0][1] for c in g.libc.fanotify_mark.call_args_list], [gate.FAN_MARK_ADD])
+
+    def test_the_checked_content_runs(self):
+        path = self.program()
+        g = self.gate()
+        g.keeper.privileged = self.refs(path)
+        g.mark_privileged()
+        fd = os.open(path, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        for uid, reads in ((2000, 1), (1000, 0), (0, 0), (None, 0)):   # quien administra y root, sin esperar
+            with mock.patch.object(gate, "_uid", return_value=uid), \
+                    mock.patch.object(pc, "digest", wraps=pc.digest) as digest:
+                self.assertTrue(g.handle_privileged(fd, 4242))
+            self.assertEqual(digest.call_count, reads, uid)
+        self.assertEqual([c[0][1] for c in g._respond.call_args_list], [True] * 4)
+        self.assertEqual(list(g.queue), [])
+        plain = os.open(self.program("ls", mode=0o755), os.O_RDONLY)
+        self.addCleanup(os.close, plain)
+        self.assertFalse(g.handle_privileged(plain, 4242))              # lo decide `handle`, como siempre
+
+    def test_what_cannot_be_read_is_allowed(self):
+        path = self.program()
+        g = self.gate()
+        g.keeper.privileged = self.refs(path)
+        g.mark_privileged()
+        fd = os.open(path, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        for digest in (mock.Mock(return_value=None), mock.Mock(side_effect=ValueError)):
+            with mock.patch.object(gate, "_uid", return_value=2000), mock.patch.object(pc, "digest", digest):
+                self.assertTrue(g.handle_privileged(fd, 4242))
+            g._respond.assert_called_with(fd, True)
+
+
+@unittest.skipUnless(sys.platform.startswith("linux"), "O_DIRECT y /proc de Linux")
+class Disk(unittest.TestCase):
+    def test_the_disk_and_the_cache_of_an_untouched_file_agree(self):
+        for size in (1, 511, 4096, 70001, (1 << 20) + 3):
+            with tempfile.NamedTemporaryFile(dir=_TMP) as f:
+                data = os.urandom(size)
+                f.write(data)
+                f.flush()
+                got = pc.disk_digest(f.fileno(), size)
+                self.assertIn(got, (None, sha(data)), size)             # None donde O_DIRECT no va al disco (tmpfs)
+                self.assertEqual(pc._path(f.fileno()), f.name)
+
+
+if __name__ == "__main__":
+    unittest.main()

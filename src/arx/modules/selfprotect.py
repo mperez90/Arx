@@ -1987,6 +1987,7 @@ class Keeper:
         self.bt = None                          # rc11: quién hizo bind a cada puerto (bindtrace, B93)
         self.bt_why: str | None = None
         self.kc = None                          # 0.1.2 · cobertura-kernel: setuid, memoria, discos, agentes (kguard)
+        self.privileged: dict = {}              # ruta → (firma, sha256) de lo que da poderes, del guardián (privcontent)
         self.zfs_devices: list[str] | None = None   # gatefix3: los discos de ZFS, del guardián (el gate no lanza zpool)
         self.kc_why: str | None = None
         self.kc_failed = False                  # se intentó cargar y no pudo (no es «apagado» ni «sin LSM bpf»)
@@ -3888,14 +3889,18 @@ class Keeper:
             self.kc_why = f"{type(e).__name__}: {str(e)[:200]}"
 
     def set_kernel_state(self, sessions, marked, fcaps=None, admins=None, nonadmins=None, zfs=None, exempt=None,
-                         strict_services=None, suid_pairs=None, tpm_origins=None) -> None:
+                         strict_services=None, suid_pairs=None, tpm_origins=None, privileged=None) -> None:
         """Del guardián (por el socket, solo arx.service): las sesiones que se hicieron root con un su/sudo/doas/pkexec
         autenticado (rutas de su cgroup de sesión), los procesos que escalaron sin razón, los programas con
         cap_setuid/cap_setgid de fichero aprendidos (bloque 7: el gate comprueba él mismo la capacidad en cada uno) y
         (gatefix) quién administra y quién no, por uid, calculado allí con `sudo -n -l -U`, que el gate no puede lanzar,
         y (gatefix3) los discos de los pools de ZFS, que allí dice `zpool`: el gate no lanza procesos. gatepin: y de los
         dueños de los ejecutables que pasan por el TPM, si la versión instalada la sirve un repositorio firmado (lo que
-        diría `apt-cache policy`, provenance.tell_origins)."""
+        diría `apt-cache policy`, provenance.tell_origins). Y el contenido comprobado de cada programa privilegiado, que
+        el gate compara antes de que corra (Gate.mark_privileged)."""
+        if isinstance(privileged, list):
+            from arx.modules import privcontent
+            self.privileged = privcontent.parse_refs(privileged)
         if isinstance(tpm_origins, dict):
             self._tell_origins(tpm_origins)
         if isinstance(zfs, list):
@@ -4636,7 +4641,7 @@ class Keeper:
             self.set_kernel_state(req.get("sessions"), req.get("marked"), req.get("fcaps"), req.get("admins"),
                                   req.get("nonadmins"), req.get("zfs"), exempt=req.get("exempt"),
                                   strict_services=req.get("strict_services"), suid_pairs=req.get("suid_pairs"),
-                                  tpm_origins=req.get("tpm_origins"))
+                                  tpm_origins=req.get("tpm_origins"), privileged=req.get("privileged"))
             reply = {"ok": True}
         elif op in ("hold_mark", "hold_family", "hold_clear") and is_service(pid):   # N4: el guardián, no sus hijos
             reply = self._hold_op(req)   # 0.1.2 · lim-kernel (L1-8)

@@ -7894,6 +7894,18 @@ ES = {
         "{exe} (pid {pid}) pasó de la cuenta {who} a root sin ninguna razón del sistema: ni sudo, ni su, ni otro programa set-uid de un paquete, y su padre no era root",
     "becoming root without passing through anything that grants it is what a local exploit does (a kernel bug, an abused capability); Arx stops it the instant the kernel reports the change":
         "hacerse root sin pasar por nada que lo conceda es lo que hace un exploit local (un fallo del núcleo, una capacidad abusada); Arx lo para en el instante en que el núcleo avisa del cambio",
+    "account {who} ran {program} (pid {pid}), which gives root or part of it, and its content is not the one that was checked":
+        "la cuenta {who} ejecutó {program} (pid {pid}), que da root o parte de sus poderes, y su contenido no es el comprobado",
+    "a program that gives privileges is a reason to have them only if it is the one that was installed; whoever ran it may not be who changed it":
+        "un programa que da poderes es una razón para tenerlos solo si es el que se instaló; quien lo ejecutó puede no ser quien lo cambió",
+    "{path} is not the program that was checked: the content the kernel runs changed and the file system recorded no change":
+        "{path} no es el programa que se comprobó: el contenido que ejecuta el núcleo cambió y el sistema de ficheros no apuntó ningún cambio",
+    "this program gives root (or part of it) to whoever runs it, and nobody changes it that way for a good reason. Do not use it: update the kernel, reboot and compare it with its package":
+        "este programa da root (o parte de sus poderes) a quien lo ejecuta, y nadie lo cambia así con un buen motivo. No lo uses: actualiza el núcleo, reinicia y compáralo con su paquete",
+    "this program gives root (or part of it) to whoever runs it; reinstall the package from your distribution and find out who changed it":
+        "este programa da root (o parte de sus poderes) a quien lo ejecuta; reinstala el paquete desde tu distribución y averigua quién lo cambió",
+    " · Arx denied it to {who} before it ran":
+        " · Arx se lo negó a {who} antes de que corriera",
     "a set-uid root program planted or changed is a backdoor that hands out root":
         "un programa set-uid de root plantado o cambiado es una puerta trasera que reparte root",
     "{path} gave root to an account and it is not the program its package installed":

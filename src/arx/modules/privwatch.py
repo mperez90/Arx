@@ -22,6 +22,8 @@ Lo que hace este módulo, desde el MISMO hilo del conector de procesos (execwatc
   · Un set-uid de sistema nunca visto (no aprendido) se acepta en caliente solo si el fichero que corre ES el de la ruta
     de sistema en el espacio de nombres del host (mismo dispositivo e inodo: no uno montado por el atacante en su propio
     espacio de nombres) y queda pendiente de verificar contra el paquete en el barrido (`verify_pending`).
+  · Aprendido o no, el CONTENIDO del programa que da los poderes se comprueba en cada ejecución (privcontent); si no es
+    el comprobado, su razón deja de valer y es una escalada como las demás (`content_elevation`).
 
 Falsos positivos (y por qué no hay): bajar privilegios (sshd, cron, servicios) no es subir; volver a root con el uid
 guardado 0 (smbd, un set-uid que suelta y recupera) no es subir; lo que nació antes de Arx no se juzga; contenedores no
@@ -1054,8 +1056,65 @@ def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None,
             if origin is not None and _is_admin(origin) is False:
                 return _elevation(tgid, birth, ppid, exe, origin, ts, enforce, "uid", via="sudo-chroot")
         _note_why(tgid, birth, rec)
+        _check_content(tgid, birth, origin, ts, proc)
         return None
     return _elevation(tgid, birth, ppid, exe, origin, ts, enforce, what, gid=gid)
+
+
+def _check_content(tgid: int, birth: int, origin: int | None, ts: int, proc: str) -> None:
+    """Lo que corre con esos poderes, ¿es el programa comprobado? Se resume en el hilo de privcontent."""
+    try:
+        from arx.modules import privcontent
+        privcontent.note(tgid, birth, origin, ts, proc)
+    except Exception as _err:  # noqa: BLE001 - el hilo del conector sigue; el aviso de fanotify también lo trae
+        from arx.modules import vitals
+        vitals.swallowed("privwatch._check_content", _err)
+
+
+def content_elevation(pid: int, birth: int | None, program: str, uid: int | None, ts: int, enforce=None) -> dict | None:
+    """De privcontent: `pid` ejecutó `program`, que da poderes, y su contenido no es el comprobado. Lo que lo hacía
+    legítimo no vale: a quien no administra se le para (el proceso, lo que corra ahora aunque ya hiciera otro exec, y lo
+    que lanzó) y se anota como una escalada. Root, quien administra y los contenedores: solo el aviso del fichero, que
+    da privcontent. Devuelve el hallazgo, o None."""
+    if uid in (None, 0) or birth is None or _own(pid) or _is_admin(uid) is True or admin_session(pid):
+        return None
+    if _in_container(pid, _state["proc"]):
+        return None
+    enforce = enforce if enforce is not None else _state.get("enforce_fn")
+    if pid in _marked and _marked[pid].get("birth") == birth:
+        return None   # ya está parado por esto (los dos avisos de la misma ejecución)
+    children = _born_from(pid, birth)
+    st = _stat(pid)
+    if st and st[1] == birth:
+        f = _elevation(pid, birth, st[0], _exe(pid) or program, uid, ts, enforce, "uid", via="content",
+                       program=program)
+    else:
+        f = elevation_finding(pid, birth, 0, program, uid, _name(uid), "uid", via="content", program=program)
+        _push(f)
+    mark = {"pid": pid, "birth": birth, "uid": uid, "user": _name(uid), "root": (pid, birth)}
+    for child in children:
+        if child not in _marked and not _own(child):
+            _inherit_mark(child, mark, enforce)
+    return f
+
+
+def _born_from(pid: int, birth: int) -> list[int]:
+    """Los procesos vivos que nacieron de ese, y los suyos (por el aviso de fork: también los que quedaron huérfanos)."""
+    from arx.modules import born
+    with born._lock:
+        kids: dict = {}
+        for child, e in born._alive.items():
+            kids.setdefault(e.get("parent"), []).append(child)
+    out, todo = [], list(kids.get(pid) or ())
+    while todo and len(out) < INHERIT_MAX:
+        child = todo.pop()
+        st = _stat(child)
+        if child in out or child == pid or (st and st[1] < birth):   # más viejo: el número era antes de otro proceso
+            continue
+        if st:
+            out.append(child)
+        todo += kids.get(child) or ()
+    return out
 
 
 def _born_parent(tgid: int) -> int | None:
@@ -1247,7 +1306,7 @@ def _note_why(tgid: int, birth: int, rec: dict) -> None:
 
 
 def _elevation(tgid: int, birth: int, ppid: int, exe: str, origin: int | None, ts: int, enforce, what: str,
-               gid: int | None = None, via: str = "connector") -> dict:
+               gid: int | None = None, via: str = "connector", program: str | None = None) -> dict:
     """Una escalada sin razón: parar YA (pidfd y nacimiento), anotar de quién era, y que el barrido la registre."""
     from arx.modules import procsig
     stopped, latency = False, None
@@ -1266,7 +1325,7 @@ def _elevation(tgid: int, birth: int, ppid: int, exe: str, origin: int | None, t
     _note_why(tgid, birth, {"why": "none", "exe": exe, "uid": origin, "user": user, "unjustified": True, "via": via,
                             **({"gid": gid} if gid is not None else {})})
     f = elevation_finding(tgid, birth, ppid, exe, origin, user, what, gid=gid, via=via, stopped=stopped,
-                          latency=latency, crit=crit)
+                          latency=latency, crit=crit, program=program)
     if stopped:
         # lo lento (su familia, su scope congelado) fuera de este hilo: el conector sigue leyendo
         threading.Thread(target=_contain_later, args=(f,), name="arx-privwatch", daemon=True).start()
@@ -1304,7 +1363,7 @@ def _push(f: dict) -> None:
 
 def elevation_finding(tgid: int, birth: int, ppid: int, exe: str, origin: int | None, user: str | None, what: str,
                       gid: int | None = None, via: str = "connector", stopped: bool = False,
-                      latency: float | None = None, crit: bool = True) -> dict:
+                      latency: float | None = None, crit: bool = True, program: str | None = None) -> dict:
     who = user or (str(origin) if origin is not None else "?")
     parent = _exe(ppid)
     if via == "sudo-chroot":
@@ -1319,6 +1378,11 @@ def elevation_finding(tgid: int, birth: int, ppid: int, exe: str, origin: int | 
                     pid=tgid, who=who)
         why = tr("every legitimate way to root (sudo, su, pkexec, a set-uid program) goes through a change the "
                  "kernel reports; credentials written straight into memory (DirtyCred and its kind) do not")
+    elif via == "content":
+        detail = tr("account {who} ran {program} (pid {pid}), which gives root or part of it, and its content is not "
+                    "the one that was checked", who=who, program=program or exe, pid=tgid)
+        why = tr("a program that gives privileges is a reason to have them only if it is the one that was installed; "
+                 "whoever ran it may not be who changed it")
     elif via == "inherited":
         detail = tr("{exe} (pid {pid}) was born from a process of account {who} that had just become root with no "
                     "reason: it carries the same escalation", exe=exe or "?", pid=tgid, who=who)
@@ -1342,6 +1406,7 @@ def elevation_finding(tgid: int, birth: int, ppid: int, exe: str, origin: int | 
             "target": {"pid": tgid, "start": birth, "births": {str(tgid): birth}, "exe": exe, "ppid": ppid,
                        "parent_exe": parent, "uid": origin, "account_admin": _is_admin(origin),
                        "user": user, "via": via, "stopped": stopped, **({"gid": gid} if gid is not None else {}),
+                       **({"program": program} if program else {}),
                        **({"latency_ms": latency} if latency is not None else {})},
             "fp_key": f"{'gid' if what == 'gid' else 'uid'}_elevation|{exe}|{who}|{tgid}|{birth}"}
 
@@ -1579,9 +1644,12 @@ def _elevation_point(pid: int, proc: str) -> tuple[int, int, int] | None:
 
 def verify_pending(limit: int = 16) -> list[dict]:
     """Los set-uid aceptados en caliente, contra su paquete (en el barrido: dpkg/rpm pueden tardar). Uno que no es de
-    ningún paquete ni está aprendido, o que no es el que instaló su paquete, se avisa: dio root a alguien."""
-    from arx.modules import provenance
+    ningún paquete ni está aprendido, o que no es el que instaló su paquete, se avisa: dio root a alguien. Con una
+    transacción de paquetes en curso se espera: el fichero nuevo llega antes que su resumen."""
+    from arx.modules import provenance, response
     out = []
+    if _verify and response._package_manager_running():
+        return out
     for path in list(_verify)[:limit]:
         sig = _verify.pop(path, None)
         if path in _state["known_suid"]:
