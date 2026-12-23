@@ -12,6 +12,7 @@ from unittest import mock  # noqa: E402
 _ARX_ENV = mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(_TMP, "state"),
                                         "ARX_CONFIG_DIR": os.path.join(_TMP, "cfg")})
 
+import collections  # noqa: E402
 import hashlib  # noqa: E402
 import sys  # noqa: E402
 import threading  # noqa: E402
@@ -35,6 +36,11 @@ class Base(unittest.TestCase):
     def setUp(self):
         self.dir = tempfile.mkdtemp(dir=_TMP)
         self.paths: dict = {}
+        # una cola solo de esta prueba: el hilo que dejó en marcha otra prueba del mismo proceso no la vacía
+        for name, new in (("_cond", threading.Condition()), ("_queue", collections.OrderedDict())):
+            p = mock.patch.object(pc, name, new)
+            p.start()
+            self.addCleanup(p.stop)
         pc.reset()
         self.addCleanup(pc.reset)
         self.pkg = {}            # ruta → {(algoritmo, resumen)}
@@ -279,6 +285,92 @@ class Runs(Base):
                 mock.patch.object(pc, "note") as note:
             self.assertIsNone(privwatch._judge(60, (1000,) * 4, 7, None, "uid"))
         note.assert_called_once_with(60, 9, 1000, 7, "/proc")
+
+
+class BriefPrograms(Base):
+    """Un programa que da poderes y termina enseguida, o que una actualización sustituye mientras corre."""
+    def setUp(self):
+        super().setUp()
+        self.proc = os.path.join(self.dir, "proc")
+        os.makedirs(os.path.join(self.proc, "60"))
+        self.root = mock.patch.object(os, "fstat", self._as_root(os.fstat))
+        self.root.start()
+        self.addCleanup(self.root.stop)
+        for target, name, new in ((os, "stat", self._as_root(os.stat)),
+                                  (execfanwatch, "caught_up", lambda *a, **k: True),
+                                  (privwatch, "_stat", lambda pid, proc=None: (1, 500)),
+                                  (privwatch, "_status", lambda pid, proc=None: {"uid": (1000, 0, 0, 0)})):
+            p = mock.patch.object(target, name, new)
+            p.start()
+            self.addCleanup(p.stop)
+
+    @staticmethod
+    def _as_root(real):
+        def stat_(*a, **k):
+            st = real(*a, **k)
+            return mock.Mock(st_dev=st.st_dev, st_ino=st.st_ino, st_uid=0, st_gid=st.st_gid, st_mode=st.st_mode,
+                             st_size=st.st_size, st_mtime_ns=st.st_mtime_ns, st_ctime_ns=st.st_ctime_ns)
+        return stat_
+
+    def runs(self, path, pid=60):
+        fd = os.open(path, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        return pc.offer(fd, pid)
+
+    def reason(self, path, birth=500, exe=None):
+        link = os.path.join(self.proc, "60", "exe")
+        if os.path.lexists(link):
+            os.unlink(link)
+        if exe:
+            os.symlink(exe, link)
+        return privwatch._ran_reason(60, birth, path, None, self.proc)
+
+    def test_it_already_ended(self):
+        su = self.program()
+        self.assertIsNone(self.reason(su))                  # sin su aviso de exec no hay razón
+        self.assertTrue(self.runs(su))
+        self.assertEqual(self.reason(su), "suid")
+        self.assertIsNone(self.reason(su, birth=501))       # otro proceso con ese número
+        self.assertIsNone(self.reason(self.program("sudo", data=b"s" * 10)))   # no es lo que ejecutó
+
+    def test_it_was_replaced_while_it_ran(self):
+        su = self.program()
+        self.runs(su)
+        old = os.path.join(self.dir, "su.old")
+        os.link(su, old)
+        os.rename(self.program("su.dpkg-new", data=b"B" * 30), su)
+        self.assertEqual(self.reason(su, exe=old), "suid")
+
+    def test_only_while_it_is_what_the_process_runs(self):
+        su, tool = self.program(), self.program("tool", data=b"t" * 40, mode=0o755)
+        self.runs(su)
+        self.assertIsNone(self.reason(su, exe=su))          # vivo y en su ruta: lo dice program_reason
+        self.assertIsNone(self.reason(su, exe=tool))
+        with mock.patch.object(pc, "ran") as asked:         # esa ruta no da poderes: ni se pregunta ni se espera
+            self.assertIsNone(self.reason(tool))
+        asked.assert_not_called()
+        with mock.patch.object(execfanwatch, "is_loader", return_value=True):
+            self.assertFalse(self.runs(tool))               # su cargador va con él
+        self.assertEqual(self.reason(su), "suid")
+        self.assertFalse(self.runs(tool))                   # ejecutó otra cosa después
+        self.assertIsNone(self.reason(su))
+
+    def test_a_file_that_is_not_the_one_of_its_path_is_no_reason(self):
+        su, other = self.program(), self.program("copy", data=b"c" * 60)
+        self.paths[os.stat(other).st_ino] = su              # se ve con esa ruta en otro espacio de montajes
+        self.runs(other)
+        self.assertIsNone(self.reason(su))
+
+    def test_the_connector_asks_for_it(self):
+        with mock.patch.object(privwatch, "_exe", return_value="/usr/bin/su"), \
+                mock.patch.object(privwatch, "program_reason", return_value=None), \
+                mock.patch.object(privwatch, "_own", return_value=False), \
+                mock.patch.object(privwatch, "_in_container", return_value=False), \
+                mock.patch.object(privwatch, "_check_content"), \
+                mock.patch.object(privwatch, "_elevation", return_value={"kind": "uid_elevation"}):
+            for reason, found in (("suid", None), (None, {"kind": "uid_elevation"})):
+                with mock.patch.object(privwatch, "_ran_reason", return_value=reason):
+                    self.assertEqual(privwatch._judge(60, (1000,) * 4, 7, None, "uid"), found)
 
 
 class Sweep(Base):

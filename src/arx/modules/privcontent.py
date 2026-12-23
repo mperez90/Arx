@@ -53,11 +53,14 @@ KNOWN_MAX = 1024
 CHANGING_S = 1800.0        # con una transacción de paquetes en curso, lo cambiado hace menos que esto espera
 CHANGED_S = 120.0          # y lo cambiado hace un instante, también sin ella (dpkg escribe su resumen al final)
 REFS_MAX = 256
+RAN_MAX = 1024
+RAN_S = 10.0               # lo que se recuerda qué ejecutó un proceso (el conector lo pregunta en milisegundos)
 
 _SHA_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 _cond = threading.Condition()
 _queue: collections.OrderedDict = collections.OrderedDict()   # (dev, ino) → {fd, st, runs, more}
+_ran: collections.OrderedDict = collections.OrderedDict()     # pid → {birth, at, path, st} de su última ejecución
 _known: collections.OrderedDict = collections.OrderedDict()   # (dev, ino) → {stamp, sha256, path, how}
 _thread: list = [None]
 _state = {"runs": 0, "digests": 0, "ok": 0, "memory": 0, "package": 0, "disk": 0, "wait": 0, "unread": 0, "dropped": 0,
@@ -275,20 +278,63 @@ def offer(fd: int, pid: int) -> bool:
     """Del aviso de fanotify de un exec, con el fichero abierto (sigue siendo de quien llama). ¿Era privilegiado?"""
     st = os.fstat(fd)
     if not privileged(st, fd):
+        if pid in _ran:
+            _ran_other(fd, st, pid)
         return False
     from arx.modules import privwatch
+    path = _path(fd)
+    if st.st_uid == 0 and (path if _here(path, st) else _known_path(st)):
+        with _cond:
+            _ran[pid] = {"birth": None, "at": time.monotonic(), "path": path, "st": st}
+            _ran.move_to_end(pid)
+            while len(_ran) > RAN_MAX:
+                _ran.popitem(last=False)
     born, status = privwatch._stat(pid), privwatch._status(pid)
+    if born and pid in _ran:
+        _ran[pid]["birth"] = born[1]
     _state["runs"] += 1
     _submit(os.dup(fd), st, {"pid": pid, "birth": born[1] if born else None, "uid": status["uid"][0] if status else None,
                              "ts": time.monotonic_ns()})
     return True
 
 
+def _ran_other(fd: int, st: os.stat_result, pid: int) -> None:
+    """Ese proceso ejecuta ahora otra cosa: lo que ejecutó antes ya no dice nada de él. El cargador del sistema va con
+    el programa: su aviso llega detrás del suyo."""
+    from arx.modules import execfanwatch
+    path = _path(fd)
+    if not (st.st_uid == 0 and execfanwatch.is_loader(path) and _here(path, st)):
+        with _cond:
+            _ran.pop(pid, None)
+
+
+def _known_path(st: os.stat_result) -> str | None:
+    """La ruta en la que se comprobó ese inodo: una actualización acaba de poner otro fichero en ella."""
+    with _cond:
+        known = _known.get((st.st_dev, st.st_ino))
+    return known["path"] if known and known["root"] else None
+
+
+def ran(pid: int, birth: int, exe: str, wait: float = 0.1) -> os.stat_result | None:
+    """El fichero de root, con poderes y en su ruta del host, que ejecutó ese proceso, según el aviso de fanotify: vale
+    aunque el proceso ya haya terminado o una actualización acabe de sustituirlo. None si no fue así o `exe` es otro.
+    Espera, como mucho `wait`, a que se haya leído lo que el núcleo ya encoló."""
+    for again in (False, True):
+        with _cond:
+            r = _ran.get(pid)
+        if r is not None and r["birth"] in (None, birth) and time.monotonic() - r["at"] <= RAN_S:
+            return r["st"] if r["path"] == exe else None
+        if not again:
+            from arx.modules import execfanwatch
+            execfanwatch.caught_up(wait, since=time.monotonic())
+    return None
+
+
 def note(pid: int, birth: int, uid: int | None, ts: int, proc: str = "/proc") -> bool:
     """Del conector: ese proceso acaba de tomar los poderes de su programa, que ya está cargado."""
-    try:
-        fd = os.open(f"{proc}/{pid}/exe", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NONBLOCK", 0))
-    except OSError:
+    from arx.modules import fusefence
+    fd = fusefence.safe_open(f"{proc}/{pid}/exe")   # nunca espera al demonio de un FUSE ajeno
+    if fd is None:
         return False
     st = os.fstat(fd)
     if not privileged(st, fd):   # ya ejecutó otra cosa: su aviso de exec trae el fichero
@@ -430,5 +476,6 @@ def reset() -> None:
             os.close(job["fd"])
         _queue.clear()
         _known.clear()
+        _ran.clear()
         for k in _state:
             _state[k] = None if k == "last_ms" else 0

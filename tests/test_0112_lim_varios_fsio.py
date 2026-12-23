@@ -45,7 +45,7 @@ ALLOWED = {
     ("modules/provenance.py", "available"): "/var/lib/dpkg/info (root)",
     ("modules/provenance.py", "_md5sums_files"): "/var/lib/dpkg/info (root)",
     ("modules/provenance.py", "verify_package_why"): "md5sums de dpkg (root)",
-    ("modules/provenance.py", "_intact_uncached"): "md5sums de dpkg (root); el fichero va por fsworker",
+    ("modules/provenance.py", "expected_digests"): "md5sums de dpkg (root); el fichero, quien pregunta (por fsworker)",
     ("modules/provenance.py", "_trusted_yes_urls"): "/etc/apt (root)",
     ("modules/provenance.py", "unit_of"): "/proc/<pid>/cgroup",
     ("modules/provenance.py", "system_root"): "/proc/1/cgroup",

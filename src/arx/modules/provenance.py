@@ -311,10 +311,10 @@ def expected_digests(path: str, pkg: str) -> set[tuple[str, str]] | None:
     wanted = [p.lstrip("/") for p in _variants(path)]
     for s in _md5sums_files(pkg):
         if os.path.isfile(s) and _sealed_manifest(pkg, s) is False:
-            return None
+            return None   # 0.1.2 (L3-1): reescrito o fabricado: con él no se prueba nada
         try:
             with open(s, encoding="utf-8", errors="replace", newline="\n") as f:
-                parsed = aptchain.parse_md5sums(f.read())
+                parsed = aptchain.parse_md5sums(f.read())   # revisión A2: el único lector, estricto
         except OSError:
             continue
         if parsed is None:
@@ -329,23 +329,9 @@ def _intact_uncached(path: str, pkg: str) -> bool | None:
     if pkgdb.backend() == "rpm":
         from arx.modules import rpmtrust
         return rpmtrust.intact(path, pkg, _variants)
-    wanted = {p.lstrip("/") for p in _variants(path)}
-    for s in _md5sums_files(pkg):
-        if os.path.isfile(s) and _sealed_manifest(pkg, s) is False:
-            return None   # 0.1.2 (L3-1): reescrito o fabricado: con él no se prueba nada
-        try:
-            with open(s, encoding="utf-8", errors="replace", newline="\n") as f:
-                from arx.modules import aptchain
-                parsed = aptchain.parse_md5sums(f.read())   # revisión A2: el único lector, estricto
-        except OSError:
-            continue
-        if parsed is None:
-            return None
-        for rel in wanted:
-            if rel in parsed:
-                current = _md5_file(path)
-                return None if current is None else current == parsed[rel]
-    return None
+    want = expected_digests(path, pkg)
+    current = _md5_file(path) if want else None
+    return None if current is None else ("md5", current) in want
 
 
 def _trusted_yes_urls() -> list[str]:

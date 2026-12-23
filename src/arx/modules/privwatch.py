@@ -712,6 +712,30 @@ def program_reason(pid: int, exe: str, want_gid: int | None = None, proc: str | 
     return None
 
 
+def _ran_reason(tgid: int, birth: int, exe: str, want_gid: int | None, proc: str) -> str | None:
+    """Un programa que da poderes y termina en un milisegundo (`sudo -V`, `mount` sin nada que montar), o que una
+    actualización sustituye mientras corre, ya no se puede comparar con el de su ruta: vale el fichero que trajo el
+    aviso de su exec (privcontent.ran). Solo entonces: mientras viva y sea el de su ruta, lo dice `program_reason`."""
+    try:
+        run = os.stat(f"{proc}/{tgid}/exe")
+    except OSError:
+        run = None
+    try:
+        here = os.stat(exe)
+    except OSError:
+        return None
+    if here.st_uid != 0 or not here.st_mode & (stat.S_ISUID | stat.S_ISGID) or \
+            (run is not None and (run.st_dev, run.st_ino) == (here.st_dev, here.st_ino)):
+        return None   # en esa ruta no hay un programa que dé poderes, o es el que corre y ya se ha comparado
+    from arx.modules import privcontent
+    st = privcontent.ran(tgid, birth, exe)
+    if st is None or (run is not None and (run.st_dev, run.st_ino) != (st.st_dev, st.st_ino)):
+        return None
+    if want_gid is not None and st.st_mode & stat.S_ISGID and st.st_gid == want_gid:
+        return "sgid"
+    return "suid" if st.st_mode & stat.S_ISUID else None
+
+
 _verified: dict = {}
 
 
@@ -1047,7 +1071,8 @@ def _judge(tgid: int, prev, ts: int, enforce, what: str, gid: int | None = None,
         # como sudo no deja leer su /proc/<pid>/exe; o ya terminó): sin saber qué programa es, no hay veredicto
         return None
     origin = _origin_uid(tgid, prev if what == "uid" else _creds.get(tgid), pstat)
-    reason = program_reason(tgid, exe, gid if what == "gid" else None)
+    reason = program_reason(tgid, exe, gid if what == "gid" else None) or \
+        _ran_reason(tgid, birth, exe, gid if what == "gid" else None, proc)
     if reason:
         rec = {"why": reason, "exe": exe, "uid": origin}
         if what == "uid" and os.path.basename(exe) in _SUDO and _sudo_chroot(_argv(tgid)):
