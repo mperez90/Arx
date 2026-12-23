@@ -100,6 +100,9 @@ _RESPONSE = struct.Struct("=iI")
 
 DECIDE_BUDGET_S = 0.1          # una decisión que tarda más, permite
 STALL_S = 2.0                  # un permiso sin contestar más que esto: se suelta el grupo (el kernel permite)
+# frenado por el núcleo por sus topes de memoria (memory.events: high, max), el gate no está colgado: la decisión tiene
+# hasta esto (cada frenazo dura como mucho 2 s; por debajo de los 9 s sin latir que el núcleo da al gate)
+STALL_THROTTLED_S = 6.0
 STOP_BUDGET_S = 2.0            # gatefix: pedido parar, lo que tiene el bucle para empezar a soltar los grupos…
 RELEASE_BUDGET_S = 2.0         # …y lo que puede tardar en soltarlos; si no, el vigía suelta el de permiso y sale
 BRAKE_IDLE_S = 60.0           # rc12: sin nada frenado, el repaso completo del freno, una vez por minuto
@@ -2401,6 +2404,32 @@ def _limits_watch(keeper, stop: threading.Event) -> threading.Thread | None:
     return t
 
 
+def throttle_mark(cgroup_root: str = "/sys/fs/cgroup", proc: str = "/proc/self") -> int | None:
+    """Cuántas veces ha frenado el núcleo al cgroup de este proceso por sus topes de memoria (memory.events: high y
+    max); None si no se sabe."""
+    try:
+        with open(f"{proc}/cgroup", encoding="ascii", errors="replace", newline="\n") as f:
+            rel = next((line.split("::", 1)[1].strip() for line in f if line.startswith("0::")), None)
+        if not rel:
+            return None
+        with open(os.path.join(cgroup_root, rel.lstrip("/"), "memory.events"), encoding="ascii", errors="replace",
+                  newline="\n") as f:
+            ev = dict(line.split(None, 1) for line in f if " " in line)
+        return int(ev.get("high", 0)) + int(ev.get("max", 0))
+    except (OSError, ValueError):
+        return None
+
+
+def _stuck(pending_s: float, throttled_s: float | None) -> bool:
+    """¿La decisión en curso lleva lo bastante sin contestar para soltar el grupo? Más de STALL_S; si el núcleo frenó al
+    gate por sus topes de memoria hace menos de STALL_THROTTLED_S, más de STALL_THROTTLED_S."""
+    if pending_s <= STALL_S:
+        return False
+    if throttled_s is not None and throttled_s < STALL_THROTTLED_S:
+        return pending_s > STALL_THROTTLED_S
+    return True
+
+
 def _stop_on_signals(g: Gate) -> None:
     """SIGTERM (systemd al parar o reiniciar) y SIGINT: el bucle termina en su vuelta y suelta los grupos en orden
     (Gate.release). Sin esto, la acción por defecto mataba el proceso a mitad y el núcleo soltaba los grupos al revés.
@@ -2899,11 +2928,17 @@ def run_service(cfg: dict | None = None) -> int:
             aquí y se sale; y lo que viene después (esperar al escritor, lo último que se escribe), tampoco pasa de
             STOP_TOTAL_S (_watch_stop)."""
             from arx.modules import fanfd
+            mark, throttled_at = throttle_mark(), None
             while not g.stop.wait(1.0):
                 if _take_stop_signal(g):   # R7a: una señal con el bucle ocupado también para, desde aquí
                     break
+                now_mark = throttle_mark()
+                if now_mark is not None and mark is not None and now_mark != mark:
+                    throttled_at = time.monotonic()   # el núcleo lo frenó por sus topes de memoria: no está colgado
+                mark = now_mark if now_mark is not None else mark
                 since = g.pending_since
-                if since and time.monotonic() - since > STALL_S:
+                now = time.monotonic()
+                if since and _stuck(now - since, None if throttled_at is None else now - throttled_at):
                     print(tr("⚠ gate: a decision got stuck; releasing every pending exec and restarting"), flush=True)
                     fanfd.retire(g.fd)
                     os._exit(3)
