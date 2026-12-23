@@ -148,7 +148,7 @@ class TheDataKeyOpensOnceTheSetComes(_Gate):
         def data_key(create=False):
             return keys[0]
 
-        def load(path=None, strict=False, key=None, open_key=True):
+        def load(path=None, strict=False, key=None, open_key=True, plain_ok=True):
             if key is None:
                 raise selfprotect.TotpSealed("no key")
             return {"mperez": self.secrets["mperez"]}
@@ -165,7 +165,7 @@ class TheDataKeyOpensOnceTheSetComes(_Gate):
         self.assertEqual(self.k.accts["secrets"]["mperez"], self.secrets["mperez"])
 
     def test_a_real_sealed_file_is_still_sealed(self):
-        def load(path=None, strict=False, key=None, open_key=True):
+        def load(path=None, strict=False, key=None, open_key=True, plain_ok=True):
             raise selfprotect.TotpSealed("no key")
         with mock.patch.object(selfprotect, "totp_data_key", lambda create=False: None), \
                 mock.patch.object(selfprotect, "_auth_denied", lambda: False), \
@@ -174,13 +174,11 @@ class TheDataKeyOpensOnceTheSetComes(_Gate):
         self.assertEqual(self.k.totp_wait_why, "sealed")
 
 
-class TheOriginsWhileTheSetComes(_Gate):
-    """Lab de swtpm: needrestart reinicia el gate a mitad de una actualización de systemd y el gate nuevo aún no puede
-    comprobar su estado (espera el conjunto). Lo que el guardián dijo del origen de los paquetes del TPM, de ese estado,
-    a prueba: un servicio que arranca entonces abre el TPM. Si el estado no resulta bueno (o el conjunto no llega), fuera
-    lo que el guardián no haya vuelto a decir."""
-    REC = {"pkgs": {"systemd": True, "tpm2-abrmd": True},
-           "marks": {"systemd": ["systemd", 1, 2, 3], "tpm2-abrmd": ["tpm2-abrmd", 4, 5, 6]}}
+class TheOriginsComeFromWhoKnowsThem(_Gate):
+    """rev-gatepin15 (Q1): lo que el guardián dijo del origen de los paquetes del TPM llega en el relevo (el guardián,
+    comprobado) o del estado del gate cuando ya se comprobó; de un estado sin comprobar, nada."""
+    REC = {"pkgs": {"systemd": True}, "marks": {"systemd": ["systemd", 1, 2, 3]}}
+    SET = "/sys/fs/bpf/arx-sec-9"
 
     def setUp(self):
         super().setUp()
@@ -196,67 +194,124 @@ class TheOriginsWhileTheSetComes(_Gate):
     def _forget():
         provenance._told.update({"at": None, "pkgs": {}, "marks": {}})
 
-    def _restart(self, denied=True):
+    def _restart_unchecked(self, denied=True):
         self.start()
         self.k.auth["tpm_origins"] = self.REC
         self.assertTrue(self.k._persist_auth())
         self.k.close()
-        self._forget()                                          # otro proceso: aún no le ha dicho nada el guardián
+        self._forget()
         with mock.patch.object(tpmseal, "state_open", lambda name, d: ("unavailable", dict(d))), \
                 mock.patch.object(selfprotect, "_auth_denied", lambda: denied):
             self.start()
         self.k._restore_origins()
 
-    def _judge(self, verdict, late=False):
+    def _judge(self, verdict):
         self.k._auth_recheck_at = 0.0
-        if late:
-            self.k._auth_handover_at = time.monotonic() - selfprotect.AUTH_HANDOVER_S - 1
         with mock.patch.object(tpmseal, "state_open", lambda name, d: (verdict, dict(d))):
             self.k._recheck_auth(now=time.time() + 3600)
 
-    def test_meanwhile_it_uses_them(self):
-        self._restart()
-        self.assertEqual(provenance._told["pkgs"], self.REC["pkgs"])
-        self.assertEqual(self.k._origins_unchecked, set(self.REC["pkgs"]))
-
-    def test_a_good_state_keeps_them_and_lists_again_at_once(self):
-        self._restart()
-        self.k._tpm_exes_at = time.time()
-        self._judge("ok")
-        self.assertEqual(provenance._told["pkgs"], self.REC["pkgs"])
-        self.assertEqual(self.k._origins_unchecked, set())
-        self.assertEqual(self.k._tpm_exes_at, 0.0)
-
-    def test_a_bad_state_takes_back_what_the_guardian_did_not_say_again(self):
-        for verdict in ("forged", "rolled_back", "key_lost"):
-            with self.subTest(verdict=verdict):
-                self._restart()
-                self.k._tell_origins({"systemd": True})              # el guardián, otra vez: ya no es a prueba
-                self.k._tpm_exes_at = time.time()
-                self._judge(verdict)
-                self.assertEqual(provenance._told["pkgs"], {"systemd": True})
-                self.assertEqual(self.k.auth["tpm_origins"]["pkgs"], {"systemd": True})
-                self.assertEqual(self.k._tpm_exes_at, 0.0)
+    def test_an_unchecked_state_lends_nothing(self):
+        for denied in (True, False):
+            with self.subTest(denied=denied):
+                self._restart_unchecked(denied)
+                self.assertIsNone(provenance._told["at"])
+                self.assertNotIn("tpm_origins", self.k.auth)
                 self.k.close()
 
-    def test_a_bad_state_with_nothing_said_again_leaves_nothing(self):
-        self._restart()
-        self._judge("forged")
-        self.assertIsNone(provenance._told["at"])
-        self.assertEqual(provenance._told["pkgs"], {})
-        self.assertNotIn("tpm_origins", self.k.auth)
+    def test_once_checked_they_count_and_the_list_is_redone_at_once(self):
+        self._restart_unchecked()
+        self.k._tpm_exes_at = time.time()
+        self._judge("ok")
+        self.assertEqual(self.k.auth["tpm_origins"], self.REC)
+        self.assertEqual(self.k._tpm_exes_at, 0.0)
+        self.k._restore_origins()
+        self.assertEqual(provenance._told["pkgs"], self.REC["pkgs"])
 
-    def test_if_the_set_never_comes_they_go(self):
-        self._restart()
-        self._judge("unavailable", late=True)
-        self.assertEqual(provenance._told["pkgs"], {})
-        self.assertNotIn("tpm_origins", self.k.auth)
+    def test_a_bad_state_gives_none(self):
+        for verdict in ("forged", "rolled_back", "key_lost"):
+            with self.subTest(verdict=verdict):
+                self._restart_unchecked()
+                self._judge(verdict)
+                self.k._restore_origins()
+                self.assertIsNone(provenance._told["at"])
+                self.k.close()
 
-    def test_a_tpm_that_does_not_answer_takes_nothing(self):
-        """A1 (el TPM no contesta, no es el conjunto): como antes, nada de un estado sin comprobar."""
-        self._restart(denied=False)
-        self.assertIsNone(provenance._told["at"])
-        self.assertNotIn("tpm_origins", self.k.auth)
+    def test_the_guardian_brings_what_it_last_worked_out(self):
+        from arx.modules import kcover
+        with mock.patch.object(kcover, "tpm_origins_known", lambda: {"systemd": True}):
+            self.assertEqual(selfprotect._handover_origins(), {"tpm_origins": {"systemd": True}})
+        with mock.patch.object(kcover, "tpm_origins_known", lambda: None):
+            self.assertEqual(selfprotect._handover_origins(), {})
+
+    def _handover(self, guardian, origins):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lock, k.state_lock = __import__("threading").Lock(), __import__("threading").RLock()
+        k.events, k.auth, k.accts = [], {}, {"accounts": {}}
+        k.sec, k.totp_wait, k.sec_state = None, False, "waiting"
+        told = []
+        k._tell_origins = lambda o: told.append(o) or True
+        k._relay_gap = k._merge_auth = lambda *a, **kw: None
+
+        def establish(force=False):
+            k.sec = mock.Mock(path=self.SET)
+        k._establish_secrets = establish
+        with mock.patch.object(selfprotect, "is_service", lambda pid: guardian), \
+                mock.patch.object(selfprotect, "relay_sender", lambda pid, path: not guardian), \
+                mock.patch.object(selfprotect, "recorded_set_ok", lambda path, rec: None), \
+                mock.patch.object(selfprotect.Keeper, "_trusted_record", lambda self: {}), \
+                mock.patch.object(selfprotect.Keeper, "_handover_proof", lambda self, req: None):
+            k._dispatch("secrets_handover", {"path": self.SET, "tpm_origins": origins}, 9)
+        return told
+
+    def test_the_gate_takes_them_from_the_guardians_handover(self):
+        self.assertEqual(self._handover(True, {"systemd": True}), [{"systemd": True}])
+
+    def test_not_from_the_relay_nor_anything_but_a_dict(self):
+        self.assertEqual(self._handover(False, {"systemd": True}), [])
+        self.assertEqual(self._handover(True, ["systemd"]), [])
+
+
+class ReadyOnceItHasItsSet(_Gate):
+    """rev-gatepin15 (Q1): el gate no se da por listo (READY) mientras otro de Arx vivo le tiene que pasar su conjunto,
+    ni con su estado sin comprobar tras recibirlo (con tope en gate.run_service)."""
+
+    def _k(self, sec=None, state="waiting", recheck=None, handover=False):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.sec, k.sec_state, k._auth_recheck, k._auth_handover = sec, state, recheck, handover
+        return k
+
+    def test_waiting_for_a_set_someone_alive_holds(self):
+        with mock.patch.object(selfprotect, "_secret_sets_quiet", lambda: ["/s/arx-sec-1"]), \
+                mock.patch.object(selfprotect, "_set_held_alive", lambda p: True):
+            self.assertTrue(self._k().ready_pending())
+        with mock.patch.object(selfprotect, "_secret_sets_quiet", lambda: ["/s/arx-sec-1"]), \
+                mock.patch.object(selfprotect, "_set_held_alive", lambda p: False):
+            self.assertFalse(self._k().ready_pending(), "sin nadie vivo que se lo pase: no espera")
+        self.assertFalse(self._k(state="off").ready_pending())
+
+    def test_with_its_set_until_the_state_is_checked(self):
+        s = mock.Mock()
+        self.assertTrue(self._k(sec=s, state="kernel", recheck={"x": 1}, handover=True).ready_pending())
+        self.assertFalse(self._k(sec=s, state="kernel", recheck={"x": 1}).ready_pending(), "el TPM, no el conjunto")
+        self.assertFalse(self._k(sec=s, state="kernel").ready_pending())
+
+    def test_alive_is_read_from_who(self):
+        key = bpflsm.who_key(4100, bpflsm.ROLE_GUARD, 700)
+        with mock.patch.object(bpflsm, "obj_get", lambda path, flags=0: 31), \
+                mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, n: {key: b"\1\0\0\0"}), \
+                mock.patch.object(selfprotect.os, "close", lambda fd: None):
+            with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 700) if pid == 4100 else None):
+                self.assertTrue(selfprotect._set_held_alive("/s/arx-sec-1"))
+            with mock.patch.object(selfprotect, "_stat", lambda pid: (1, 701) if pid == 4100 else None):
+                self.assertFalse(selfprotect._set_held_alive("/s/arx-sec-1"), "otro con el mismo pid")
+
+    def test_the_gate_asks_before_ready(self):
+        import inspect
+        from arx.modules import gate
+        src = inspect.getsource(gate.run_service)
+        self.assertLess(src.index("ready_pending"), src.rindex('_sd_notify("READY=1")'))
+        self.assertGreater(gate.READY_HANDOVER_S, 0)
+        self.assertLess(gate.READY_HANDOVER_S, 20, "con el arranque, por debajo de TimeoutStartSec")
 
 
 class ItsOwnStateWhileItCannotWriteIt(_Gate):

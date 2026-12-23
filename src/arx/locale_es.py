@@ -10593,4 +10593,11 @@ ES = {
         "TPM{strict}: {paths}",
     " (with protect.tpm_strict)":
         " (con protect.tpm_strict)",
+    "with protect.tpm_strict, these TPM users never open the TPM: their filesystem does not give the inode generation "
+    "(ZFS, tmpfs, overlayfs): {paths}":
+        "con protect.tpm_strict, estos usuarios del TPM nunca lo abren: su sistema de ficheros no da la generación del "
+        "inodo (ZFS, tmpfs, overlayfs): {paths}",
+    "turn protect.tpm_strict off for them, or keep their programs on a filesystem that gives it (ext4, xfs, btrfs)":
+        "quita protect.tpm_strict para ellos, o deja sus programas en un sistema de ficheros que la dé (ext4, xfs, "
+        "btrfs)",
 }

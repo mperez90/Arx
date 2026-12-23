@@ -1326,6 +1326,41 @@ class Rev14TruncateGenerationAndLoading(unittest.TestCase):
         self.assertIn("/usr/lib/systemd/systemd-executor", got["detail"])
         self.assertIn("reutilizado", got["detail"])
 
+    def test_doctor_warns_with_the_strict_mode_and_says_the_way_out(self):
+        """rev-gatepin15 (N2-a): ZFS, tmpfs u overlayfs sin generación y el estricto puesto: aviso, con la salida."""
+        from arx.modules import doctor
+        for strict, status in ((True, doctor.WARN), (False, doctor.OK)):
+            gate = {"tpm": {"tpm2": True, "nv": True, "secure_boot": True, "strict": strict}}
+            with mock.patch.object(selfprotect, "ask_gate", lambda req, **kw: gate), \
+                    mock.patch.object(tpmusers, "detect", lambda: []), \
+                    mock.patch.object(tpmusers, "no_generation", lambda: ["/usr/lib/systemd/systemd-executor"]):
+                got = doctor.check_tpm({})
+            self.assertEqual(got["status"], status, strict)
+            if strict:
+                self.assertIn("ZFS", got["detail"])
+                self.assertIn("tpm_strict", got.get("fix") or "")
+
+    def test_the_gate_says_it_once_when_the_strict_mode_is_on(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lock, k.events, k._tpm_held_told = __import__("threading").Lock(), [], True
+        k.sg = mock.Mock()
+        k._tpm_recompute = lambda now=None: {}
+        strict = [True]
+        k._tpm_strict = lambda: strict[0]
+        with mock.patch.object(tpmusers, "exe_stats", lambda: object()), \
+                mock.patch.object(tpmusers, "no_generation", lambda: ["/z/systemd-executor"]):
+            for _ in range(3):
+                k._sync_tpm({})
+            strict[0] = False
+            k._sync_tpm({})
+            strict[0] = True
+            k._sync_tpm({})
+        got = [e for e in k.events if e["action"] == "self_tpm_nogen"]
+        self.assertEqual(len(got), 2, "una vez por vez que se pone")
+        f = selfprotect.findings(got[:1])[0]
+        self.assertEqual(f["sev"], "high")
+        self.assertIn("/z/systemd-executor", f["detail"])
+
     def test_the_texts_say_what_happened(self):
         """q9: los textos de self_tpm_exe dicen lo que pasó (cambiado en su sitio, cambiado lo de antes, sin re-ejecutar o
         un descriptor dejado a PID 1)."""
