@@ -9281,6 +9281,16 @@ def _secret_sets_quiet() -> list:
         return []
 
 
+def _who_alive(key: bytes) -> bool:
+    """¿Vive el proceso de esa clave de «who» (el mismo pid y el mismo comienzo)?"""
+    try:
+        tgid, _role, start = struct.unpack("<IIQ", key)
+    except struct.error:
+        return False
+    st = _stat(tgid)
+    return bool(st and st[1] == start)
+
+
 def _set_held_alive(path: str) -> bool:
     """¿Lo sujeta alguien vivo registrado? (leer «who» lo deja el núcleo a todos)"""
     from arx.modules import bpflsm
@@ -9373,6 +9383,8 @@ def _try_handover_locked(st: dict) -> str | None:
     if tampered:
         return tampered
     for path in bpflsm.secret_sets():
+        if not _guard_registered(path):
+            continue    # sin registrar, el núcleo le niega «who» para escribir, y lo apunta como un intento ajeno
         try:
             who = bpflsm.obj_get(os.path.join(path, "who"))   # para escribir: solo si el guardián está registrado
         except OSError:
@@ -9718,6 +9730,8 @@ def guardian_leave_secrets(why: str | None = None) -> None:
     mine = bpflsm.who_key(os.getpid(), bpflsm.ROLE_GUARD, st[1] if st else 0)
     held: list[tuple[str, int, int]] = []
     for path in bpflsm.secret_sets():
+        if not _guard_registered(path):
+            continue    # donde no está registrado no tiene registro que dejar (y pedirlo para escribir se apunta)
         # los dos descriptores ANTES de borrar su registro: después ya no es nadie y el núcleo no se los da (lab de
         # totp-gate, paso 7: quedaba `who` vacío y el conjunto ocupado, y el gate nuevo esperaba para siempre)
         try:
@@ -9740,11 +9754,13 @@ def guardian_leave_secrets(why: str | None = None) -> None:
                     _set_not_arx_seen(path, fake)
                     continue
                 try:
-                    others = [k for k in bpflsm.map_items(who, 16, 4, bpflsm.MAX_WHO) if k != mine]
+                    others = [k for k in bpflsm.map_items(who, 16, 4, bpflsm.MAX_WHO) if k != mine and _who_alive(k)]
                 except OSError:
                     others = []
                 if others:
-                    continue        # alguien más sigue registrado (vivo o no): no se queda vacante
+                    continue        # alguien más VIVO sigue registrado: no se queda vacante
+                # (uno muerto no sujeta nada: un gate que salió sin dejar su registro, por el tope de la parada, dejaba
+                # el conjunto sin relevo y el gate nuevo de la actualización esperando hasta reiniciar)
                 if skip in ("removal", "downgrade"):
                     _release_gate_backend(path)      # con permiso: nada que sujetar para un gate que no lo tomaría
                 else:
