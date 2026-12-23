@@ -13469,4 +13469,18 @@ ES = {
         "bloquear la cuenta {name}: le cambiaron la contraseña y la de antes no se puede poner (dale una nueva)",
     "it has no session now: nothing to freeze":
         "no tiene ninguna sesión ahora: nada que congelar",
+    "its lock could not be checked: look at it (arx undo)":
+        "no se pudo comprobar su bloqueo: míralo (arx undo)",
+    "it had not been locked":
+        "no se había bloqueado",
+    "its address had not been blocked":
+        "su dirección no se había bloqueado",
+    "{path} is in its place":
+        "{path} está en su sitio",
+    "{path} is not in its place and Arx does not find it in the vault: look at arx undo":
+        "{path} no está en su sitio y Arx no lo encuentra en la bóveda: mira arx undo",
+    "nothing to undo":
+        "nada que deshacer",
+    "it had not been done":
+        "no se había hecho",
 }
