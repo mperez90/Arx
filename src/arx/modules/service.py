@@ -1303,19 +1303,21 @@ def shutdown_stop_check(at_start: bool = False, notify_send=None, wait_s: float 
                     "and it is still stopped while the system runs", when=when)
     response.record({"kind": "self_stopped", "sev": "crit", "detail": detail, "stop": "shutdown_not_done",
                      "boot": mark.get("boot")})
-    if anchor is not None and not anchor["line"]:
+    for a in (anchor or {}).get("all") or []:
+        if a["line"]:
+            continue
         response.record({"kind": "self_tamper", "sev": "crit",
                          "detail": tr("the incident log no longer has the line of Arx's stop at {when} UTC (the one the "
                                       "gate kept in the kernel until the next boot): it was cut or changed after Arx "
-                                      "stopped", when=when),
+                                      "stopped", when=_when(a.get("at"))),
                          "why": tr("nothing legitimate removes lines of Arx's incident log: look at who had root while "
                                    "Arx was stopped")})
     _notify_and_record("self_stopped", tr("⚠ {detail} on {host}. If it wasn't you, someone may have used a shutdown "
                                           "to stop it.", detail=detail, host=socket.gethostname()), notify_send)
-    if anchor is not None:
+    for a in (anchor or {}).get("all") or []:
         try:
-            selfprotect.ask_gate({"op": "stop_anchor_seen", "seq": anchor["id"], "aux": anchor["aux"],
-                                  "digest": anchor["digest"]}, timeout=3.0)
+            selfprotect.ask_gate({"op": "stop_anchor_seen", "seq": a["id"], "aux": a["aux"], "digest": a["digest"]},
+                                 timeout=3.0)
         except Exception as _err:  # noqa: BLE001
             from arx.modules import vitals
             vitals.swallowed("service.shutdown_stop_check", _err)
@@ -1324,24 +1326,32 @@ def shutdown_stop_check(at_start: bool = False, notify_send=None, wait_s: float 
 
 def _stop_anchor_now(soft) -> dict | None:
     """La parada por apagado que el gate ancló en el núcleo en este arranque (con esta cuenta de soft-reboots) y que
-    nadie ha dicho aún: {id, aux, at, digest, line} (`line`: su línea sigue en el registro con esa huella). None sin
-    ninguna (o sin poder leerlas)."""
+    nadie ha dicho aún: {id, aux, at, digest, line, all} (`line`: su línea sigue en el registro con esa huella; `all`:
+    todas las de ese tipo, por si discrepan). Solo de los conjuntos de Arx (selfprotect.anchor_sets): el del gate y
+    aquellos donde este proceso está registrado; un «ya vista» de otro directorio no apaga nada. None sin ninguna (o
+    sin poder leerlas)."""
     from arx.modules import bpflsm, selfprotect
     try:
         anchors = bpflsm.anchor_entries()
+        trusted = selfprotect.anchor_sets()
     except Exception:  # noqa: BLE001 - sin bpffs ni conjunto: sin ancla
         return None
-    if not anchors:
+    if not anchors or not trusted:
         return None
+    anchors = [a for a in anchors if os.path.realpath(str(a.get("set") or "")) in trusted]
     seen = {(a["id"], a["aux"]) for a in anchors if a["kind"] == bpflsm.ANCHOR_STOP_SEEN}
     mine = [a for a in anchors if a["kind"] == bpflsm.ANCHOR_STOP_SHUTDOWN and (a["id"], a["aux"]) not in seen
             and (soft is None or a["aux"] == (int(soft) & 0xFFFFFFFF))]
     if not mine:
         return None
-    a = max(mine, key=lambda x: x["at"])
-    line = selfprotect.incident_line(a["id"])
-    ok = bool(line) and selfprotect.stop_digest(line["head"], selfprotect._boot_id()) == a["digest"]
-    return {**a, "line": ok}
+    boot = selfprotect._boot_id()
+    every = []
+    for a in sorted(mine, key=lambda x: x["at"]):
+        line = selfprotect.incident_line(a["id"])
+        every.append({**a, "line": bool(line) and selfprotect.stop_digest(line["head"], boot) == a["digest"]})
+    # si varias discrepan (otro número u otra huella), se dicen todas: ninguna gana por ser la más reciente
+    distinct = {(a["id"], a["digest"]) for a in every}
+    return {**every[-1], "all": every if len(distinct) > 1 else [every[-1]]}
 
 
 def _anchor_stop(info) -> None:

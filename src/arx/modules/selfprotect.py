@@ -1167,6 +1167,39 @@ def incident_line(seq: int, tail: int = 8 * 1024 * 1024) -> dict | None:
     return None
 
 
+def last_stop_seq() -> int | None:
+    """El número de la línea sellada de la última parada de Arx en el registro de incidentes (None si no hay)."""
+    from arx.modules import logchain, service
+    last = service._last_stop_record()
+    chain = (last or {}).get(logchain.FIELD) if isinstance(last, dict) else None
+    seq = chain.get("seq") if isinstance(chain, dict) else None
+    return seq if isinstance(seq, int) and not isinstance(seq, bool) else None
+
+
+def anchor_sets(state: dict | None = None) -> set[str] | None:
+    """Los conjuntos de los que se creen las anclas: el que tiene ahora el gate (secrets_state) y aquellos donde este
+    proceso está registrado y que se comportan como un conjunto de Arx (set_not_arx). Un directorio con el prefijo que
+    no es ninguno de esos no cuenta. None si no se puede saber (sin respuesta del gate y sin ninguno registrado)."""
+    from arx.modules import bpflsm
+    st = state if isinstance(state, dict) else ask_gate({"op": "secrets_state"}, timeout=3.0)
+    out: set[str] = set()
+    if isinstance(st, dict) and isinstance(st.get("set"), str) and _set_name_ok(st["set"]):
+        out.add(os.path.realpath(st["set"]))
+    try:
+        sets = bpflsm.secret_sets()
+    except OSError:
+        sets = []
+    for path in sets:
+        if os.path.realpath(path) in out:
+            continue
+        with contextlib.suppress(Exception):
+            if _guard_registered(path) and set_not_arx(path, registered=True) is None:
+                out.add(os.path.realpath(path))
+    if not out and not isinstance(st, dict):
+        return None
+    return out
+
+
 def _stop_post_of_guard(pid) -> bool:
     """¿Ese pid es lo que systemd está ejecutando ahora para arx.service (su ControlPID: el ExecStopPost de una parada),
     dentro del cgroup de la unidad? Preguntado a systemd en el momento, no a la caché."""
@@ -5343,7 +5376,9 @@ class Keeper:
         except (TypeError, ValueError):
             return {"ok": False, "why": "bad"}
         line = incident_line(seq)
-        if line is None or line.get("head") != head or line.get("stop") != "shutdown":
+        if line is None or line.get("head") != head or line.get("stop") != "shutdown" or \
+                line.get("boot") != _boot_id() or last_stop_seq() != seq:
+            # solo la última parada del registro, por apagado y de este arranque
             return {"ok": False, "why": "line"}
         from arx import sdbus
         from arx.modules import bpflsm
@@ -6942,7 +6977,7 @@ def gate_places() -> None:
         _remember_doc(doc)
     else:
         paths = config.place_paths()
-        config.remember_places(None, active_mounts(paths), _quiet_to_come(paths))
+        config.remember_places(None, active_mounts(paths), _quiet_to_come(paths), fstab_inside(paths))
     config.publish_places(soft)
     config.set_places_judge(judge_places)
 
@@ -7019,9 +7054,31 @@ def mounts_to_come(paths: list[str]) -> list[str]:
 
 
 def fstab_declared(m: dict) -> bool:
-    """¿Es ese montaje (de mountinfo) lo que /etc/fstab declara en su punto (fstab_matches)?"""
-    entry = _fstab_entry(str(m.get("point") or ""))
+    """¿Es ese montaje (de mountinfo) lo que /etc/fstab declaraba en su punto al arrancar (fstab_matches)? Las líneas
+    son las que se recordaron al arrancar (config.places_inner): una añadida después no cuenta."""
+    point = os.path.normpath(str(m.get("point") or "/"))
+    entry = next((e for e in config.places_inner() if os.path.normpath(e["point"]) == point), None)
     return bool(entry) and fstab_matches(entry, m)
+
+
+def fstab_inside(paths: list[str]) -> list[dict]:
+    """Las líneas de /etc/fstab (sin swap ni noauto) con su punto dentro de esos directorios: [{point, spec, type}]."""
+    def unescape(x: str) -> str:
+        return _MOUNTINFO_ESC.sub(lambda m: chr(int(m.group(1), 8)), x)
+    try:
+        with open(FSTAB, encoding="utf-8", errors="replace", newline="\n") as f:
+            table = [line.split() for line in f if line.strip() and not line.lstrip().startswith("#")]
+    except OSError:
+        return []
+    bases = [os.path.normpath("/" + str(p).lstrip("/")) for p in paths]
+    out: list[dict] = []
+    for fields in table:
+        if len(fields) < 3 or fields[2] == "swap" or "noauto" in (fields[3].split(",") if len(fields) > 3 else []):
+            continue
+        where = os.path.normpath(unescape(fields[1]))
+        if any(where.startswith(b.rstrip("/") + "/") for b in bases) and not any(e["point"] == where for e in out):
+            out.append({"point": where, "spec": unescape(fields[0]), "type": fields[2]})
+    return out
 
 
 def _fstab_entry(point: str) -> dict | None:
@@ -7171,7 +7228,9 @@ def _remember_doc(doc: dict, only: list[str] | None = None) -> None:
             places[path] = config._fs_id(path)
     if only is not None:
         places = {k: v for k, v in places.items() if k in only}
-    config.remember_places(places, doc["mounts"], doc.get("expected"))
+    inner = doc.get("inner")
+    config.remember_places(places, doc["mounts"], doc.get("expected"),
+                           inner if isinstance(inner, list) else fstab_inside(config.place_paths()))
 
 
 def service_places(only: list[str] | None = None) -> bool:
@@ -7186,7 +7245,7 @@ def service_places(only: list[str] | None = None) -> bool:
     else:
         paths = [p for p in config.place_paths() if only is None or p in only]
         config.remember_places({p: config._fs_id(p) for p in paths} if only is not None else None, None,
-                               _quiet_to_come(paths))
+                               _quiet_to_come(paths), fstab_inside(paths))
     config.set_places_judge(judge_places)
     return doc is not None
 

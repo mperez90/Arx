@@ -739,7 +739,7 @@ def rest_held() -> float | None:
 # del gestor: el guardián y el vigía usan esa, y un gate que vuelve a arrancar mientras el disco no ha vuelto, también
 # (si / o esa cuenta cambiaron, ya no vale: es otro arranque).
 PLACES_FILE = "disk-places.json"
-_places: dict = {"ref": None, "mounts": [], "judge": None, "covered": [], "stale": [], "expected": []}
+_places: dict = {"ref": None, "mounts": [], "judge": None, "covered": [], "stale": [], "expected": [], "inner": []}
 # mounts: las unidades de montaje que los cubrían, en marcha en ese arranque; judge: quien decide, de los que ya no están
 # en su sistema de ficheros, cuáles se desmontaron de verdad (una de esas unidades ya no está en marcha) y cuáles tienen
 # otro sistema de ficheros montado encima (las unidades siguen en marcha); covered: estos últimos, para avisar
@@ -801,11 +801,15 @@ def place_paths() -> list[str]:
     return out
 
 
-def remember_places(ref: dict | None = None, mounts: list | None = None, expected: list | None = None) -> dict:
+def remember_places(ref: dict | None = None, mounts: list | None = None, expected: list | None = None,
+                    inner: list | None = None) -> dict:
     """Los directorios donde escribe este proceso, tal como están ahora, o `ref` (los que dejó el gate); `mounts`, las
     unidades de montaje que los cubrían y estaban en marcha (las que el gate vuelve a pedir si se desmontan);
     `expected`, los montajes que /etc/fstab declaraba para ellos y aún no estaban (uno de red, uno con nofail): los
-    únicos que, si llegan, se siguen."""
+    únicos que, si llegan, se siguen; `inner`, las líneas de /etc/fstab con su punto dentro de ellos al arrancar
+    (lo de dentro que se acepta: una línea añadida después no cuenta)."""
+    _places["inner"] = [{k: str(m.get(k) or "") for k in ("point", "spec", "type")} for m in (inner or [])
+                        if isinstance(m, dict) and str(m.get("point") or "").startswith("/")]
     _places["ref"] = {k: dict(v) if isinstance(v, dict) else v for k, v in ref.items()} if ref else \
         {p: _fs_id(p) for p in place_paths()}
     _places["mounts"] = [str(u) for u in (mounts or [])]
@@ -966,6 +970,11 @@ def places_expected() -> list[dict]:
     """Los montajes esperados: [{point, spec, type}] (de /etc/fstab: ver selfprotect.fstab_to_come)."""
     return [dict(m) if isinstance(m, dict) else {"point": m} for m in (_places.get("expected") or [])
             if _point_of(m)]
+
+
+def places_inner() -> list[dict]:
+    """Las líneas de /etc/fstab con su punto dentro de los directorios de Arx, como estaban al arrancar."""
+    return [dict(m) for m in (_places.get("inner") or [])]
 
 
 def arrived(point: str) -> None:
@@ -1187,7 +1196,7 @@ def publish_places(soft: int | None = None) -> bool:
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump({"places": ref, "mounts": _places["mounts"], "expected": _places.get("expected") or [],
-                       "root": _root_id(), "soft": soft}, f)
+                       "inner": _places.get("inner") or [], "root": _root_id(), "soft": soft}, f)
         os.replace(tmp, d / PLACES_FILE)
         return True
     except OSError:
@@ -1244,7 +1253,10 @@ def published_doc(soft: int | None = None) -> dict | None:
     expected = got.get("expected")
     expected = [{k: str(m.get(k) or "") for k in ("point", "spec", "type")} if isinstance(m, dict) else {"point": m}
                 for m in expected if str(_point_of(m) or "").startswith("/")] if isinstance(expected, list) else []
-    return {"places": out, "mounts": mounts, "expected": expected}
+    inner = got.get("inner")
+    inner = [{k: str(m.get(k) or "") for k in ("point", "spec", "type")} for m in inner
+             if isinstance(m, dict) and str(m.get("point") or "").startswith("/")] if isinstance(inner, list) else None
+    return {"places": out, "mounts": mounts, "expected": expected, "inner": inner}
 
 
 def _rests(path) -> bool:

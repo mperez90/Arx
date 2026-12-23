@@ -759,7 +759,8 @@ class TheStopAnchor(t._Clean):
         self.assertNotEqual(selfprotect.stop_digest(head, "b1"), selfprotect.stop_digest(head, "b2"))
 
     def test_the_gate_anchors_only_the_stop_posts_own_line(self):
-        head = self.line(7)
+        old = self.line(6, boot="b1")
+        head = self.line(7, boot="b1")
         put = []
         k = selfprotect.Keeper.__new__(selfprotect.Keeper)
         k.sec = SimpleNamespace(anchor_put=lambda *a, **kw: put.append((a, kw)) or True)
@@ -768,11 +769,56 @@ class TheStopAnchor(t._Clean):
                 mock.patch.object(sdbus, "manager_property", lambda name, path=None: 3):
             self.assertEqual(k._stop_anchor({"seq": 7, "head": head}, 99)["why"], "peer")
             self.assertEqual(k._stop_anchor({"seq": 7, "head": "otra"}, 42)["why"], "line")
+            self.assertEqual(k._stop_anchor({"seq": 6, "head": old}, 42)["why"], "line")     # no es la última
             self.assertTrue(k._stop_anchor({"seq": 7, "head": head}, 42)["ok"])
+        with mock.patch.object(selfprotect, "_stop_post_of_guard", lambda pid: True), \
+                mock.patch.object(selfprotect, "_boot_id", lambda: "b2"):
+            self.assertEqual(k._stop_anchor({"seq": 7, "head": head}, 42)["why"], "line")     # de otro arranque
         (args, kw), = put
         self.assertEqual(args[:3], (1, 3, 7))
         self.assertEqual(args[4], selfprotect.stop_digest(head, "b1"))
         self.assertTrue(kw.get("only"))
+
+    def test_only_a_stop_for_a_shutdown(self):
+        head = self.line(7, boot="b1", stop="manual")
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.sec = SimpleNamespace(anchor_put=lambda *a, **kw: self.fail("no se ancla"))
+        with mock.patch.object(selfprotect, "_stop_post_of_guard", lambda pid: True), \
+                mock.patch.object(selfprotect, "_boot_id", lambda: "b1"):
+            self.assertEqual(k._stop_anchor({"seq": 7, "head": head}, 42)["why"], "line")
+
+    def test_seen_is_its_own_kind_and_only_from_the_guard(self):
+        from arx.modules import bpflsm
+        put = []
+        k = selfprotect.Keeper({"auth_word": config.hash_word("w")})
+        k.sec = SimpleNamespace(anchor_put=lambda *a, **kw: put.append(a) or True)
+        k.sec = None
+        with mock.patch.object(selfprotect, "is_service", lambda pid: pid == 500), \
+                mock.patch.object(k, "_stop_anchor_seen", lambda req: put.append(("seen", req)) or {"ok": True}):
+            k._dispatch("stop_anchor_seen", {"seq": 7, "aux": 0, "digest": "ab"}, 777)
+            self.assertEqual(put, [])                                               # de otro, nada
+            self.assertTrue(k._dispatch("stop_anchor_seen", {"seq": 7, "aux": 0, "digest": "ab"}, 500)["ok"])
+        self.assertEqual(len(put), 1)
+        put.clear()
+        k.sec = SimpleNamespace(anchor_put=lambda *a, **kw: put.append(a) or True)
+        self.assertTrue(k._stop_anchor_seen({"seq": 7, "aux": 0, "digest": "ab"})["ok"])
+        self.assertEqual(put[0][:3], (bpflsm.ANCHOR_STOP_SEEN, 0, 7))
+
+    def test_the_stop_post_asks_to_anchor_its_line(self):
+        from arx.modules import response, witness
+        anchored = []
+        with mock.patch.object(response, "record", lambda ev, **k: {"seq": 9, "head": "h9"}), \
+                mock.patch.object(service, "_anchor_stop", lambda info: anchored.append(info)), \
+                mock.patch.object(service, "_mark_shutdown_stop", lambda why: None), \
+                mock.patch.object(service, "_final_beat", lambda why: None), \
+                mock.patch.object(service, "_restart_job", lambda: False), \
+                mock.patch.object(service, "PLANNED_STOP", os.path.join(self.d, "no")), \
+                mock.patch.object(witness, "pause_info", lambda: None), \
+                mock.patch.object(service.runcmd, "run", lambda argv, **kw: mock.Mock(
+                    stdout="stopping\n" if argv[:2] == ["systemctl", "is-system-running"] else "", returncode=0)):
+            self.assertEqual(service.stopped(env={"SERVICE_RESULT": "success", "EXIT_CODE": "exited",
+                                                  "EXIT_STATUS": "0"}), 0)
+        self.assertEqual(anchored, [{"seq": 9, "head": "h9"}])
 
     def test_the_stop_post_asks_again_while_the_socket_is_busy(self):
         answers = iter([None, None, {"ok": True}])
@@ -783,26 +829,151 @@ class TheStopAnchor(t._Clean):
         self.assertEqual(len(asked), 3)
         self.assertEqual(asked[0], {"op": "stop_anchor", "seq": 7, "head": "h"})
 
-    def test_said_once_it_is_marked_as_seen(self):
+    SET, OTHER = "/sys/fs/bpf/arx/arx-sec-100", "/sys/fs/bpf/arx/arx-sec-999"
+
+    def anchor(self, aid, head, boot="b1", kind=None, aux=0, at=None, where=None):
+        from arx.modules import bpflsm
+        return {"kind": bpflsm.ANCHOR_STOP_SHUTDOWN if kind is None else kind, "aux": aux, "id": aid,
+                "at": time.time() if at is None else at, "digest": selfprotect.stop_digest(head, boot) if head else None,
+                "set": where or self.SET}
+
+    def check(self, anchors, mark=True, registered=()):
         from arx.modules import bpflsm, response
-        head = self.line(7, boot="b1")
-        anchors = [{"kind": bpflsm.ANCHOR_STOP_SHUTDOWN, "aux": 0, "id": 7, "at": time.time(),
-                    "digest": selfprotect.stop_digest(head, "b1")}]
-        asked, recorded = [], []
+        self.asked, self.recorded = [], []
         os.makedirs(os.path.join(self.d, "run"), exist_ok=True)
-        config.write_json(service._stop_mark(), {"boot": "b1", "soft": 0, "at": time.time()})
+        if mark:
+            config.write_json(service._stop_mark(), {"boot": "b1", "soft": 0, "at": time.time()})
+
+        def ask(req, timeout=3.0):
+            self.asked.append(req)
+            return {"set": self.SET} if req.get("op") == "secrets_state" else {"ok": True}
         with mock.patch.object(bpflsm, "anchor_entries", lambda root=None: list(anchors)), \
+                mock.patch.object(bpflsm, "secret_sets", lambda root=None: [self.SET, self.OTHER]), \
+                mock.patch.object(selfprotect, "_guard_registered", lambda path: path in registered), \
+                mock.patch.object(selfprotect, "set_not_arx", lambda path, registered: None), \
                 mock.patch.object(selfprotect, "_boot_id", lambda: "b1"), \
-                mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=3.0: asked.append(req) or {"ok": True}), \
+                mock.patch.object(selfprotect, "ask_gate", ask), \
                 mock.patch.object(sdbus, "manager_property", lambda name, path=None:
                                   {"SoftRebootsCount": 0, "SystemState": "running"}.get(name)), \
                 mock.patch.object(sdbus, "show", lambda unit, props, path=None: {"ActiveState": "active"}), \
                 mock.patch.object(service, "_notify_and_record", lambda *a, **k: None), \
-                mock.patch.object(response, "record", lambda ev, **k: recorded.append(ev) or {}):
-            self.assertEqual(service.shutdown_stop_check(at_start=True), 1)
-        self.assertEqual([e["kind"] for e in recorded], ["self_stopped"])      # la línea está: sin más avisos
-        self.assertEqual(asked[-1]["op"], "stop_anchor_seen")
-        self.assertEqual((asked[-1]["seq"], asked[-1]["aux"]), (7, 0))
+                mock.patch.object(response, "record", lambda ev, **k: self.recorded.append(ev) or {}):
+            return service.shutdown_stop_check(at_start=True)
+
+    def test_said_once_it_is_marked_as_seen(self):
+        head = self.line(7, boot="b1")
+        self.assertEqual(self.check([self.anchor(7, head)]), 1)
+        self.assertEqual([e["kind"] for e in self.recorded], ["self_stopped"])      # la línea está: sin más avisos
+        self.assertEqual(self.asked[-1]["op"], "stop_anchor_seen")
+        self.assertEqual((self.asked[-1]["seq"], self.asked[-1]["aux"]), (7, 0))
+
+    def test_without_mark_or_line_the_anchor_says_both(self):
+        self.assertEqual(self.check([self.anchor(7, "cabeza que ya no está")], mark=False), 1)
+        self.assertEqual([(e["kind"], e["sev"]) for e in self.recorded], [("self_stopped", "crit"),
+                                                                             ("self_tamper", "crit")])
+
+    def test_a_line_with_that_number_but_another_head_is_cut(self):
+        self.line(7, boot="b1")
+        self.assertEqual(self.check([self.anchor(7, "otra cabeza")], mark=False), 1)
+        self.assertEqual([e["kind"] for e in self.recorded], ["self_stopped", "self_tamper"])
+
+    def test_seen_means_nothing_is_said_again(self):
+        from arx.modules import bpflsm
+        head = "cabeza de una línea que ya se dijo"
+        seen = self.anchor(7, head, kind=bpflsm.ANCHOR_STOP_SEEN)
+        self.assertEqual(self.check([self.anchor(7, head), seen], mark=False), 0)
+        self.assertEqual(self.recorded, [])
+
+    def test_another_soft_reboot_is_another_boot(self):
+        self.assertEqual(self.check([self.anchor(7, "x", aux=5)], mark=False), 0)
+        self.assertEqual(self.recorded, [])
+
+    def test_a_seen_from_another_directory_does_not_count(self):
+        from arx.modules import bpflsm
+        head = "cabeza de la parada"
+        fake_seen = self.anchor(7, head, kind=bpflsm.ANCHOR_STOP_SEEN, where=self.OTHER)
+        self.assertEqual(self.check([self.anchor(7, head), fake_seen], mark=False), 1)
+        fake = self.anchor(8, None, at=time.time() + 60, where=self.OTHER)       # ni una de tipo 1 de fuera
+        self.recorded.clear()
+        self.assertEqual(self.check([fake], mark=False), 0)
+        self.assertEqual(self.recorded, [])
+
+    def test_one_where_the_guard_is_registered_counts(self):
+        self.assertEqual(self.check([self.anchor(8, "x", where=self.OTHER)], mark=False, registered=(self.OTHER,)), 1)
+
+    def test_several_that_disagree_are_all_said(self):
+        head = self.line(7, boot="b1")
+        older = self.anchor(5, "cabeza recortada", at=time.time() - 60)
+        self.assertEqual(self.check([self.anchor(7, head), older], mark=False), 1)
+        self.assertEqual([e["kind"] for e in self.recorded], ["self_stopped", "self_tamper"])
+        self.assertEqual(sorted(a["seq"] for a in self.asked if a.get("op") == "stop_anchor_seen"), [5, 7])
+
+    def test_the_newest_is_the_stop_that_is_said(self):
+        head = "la misma parada, anclada dos veces"
+        got = []
+        with mock.patch.object(service, "_when", lambda at: got.append(at) or "t"):
+            self.check([self.anchor(7, head, at=2_000_000_000.0), self.anchor(7, head, at=1_000_000_000.0)],
+                       mark=False)
+        self.assertEqual(got[0], 2_000_000_000.0)
+
+    def test_a_map_that_cannot_be_read_is_not_an_empty_one(self):
+        import errno
+        from arx.modules import bpflsm
+
+        def denied(path, flags=0):
+            raise OSError(errno.EPERM, "no")
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [self.SET]), \
+                mock.patch.object(bpflsm, "obj_get", denied):
+            self.assertIsNone(bpflsm.anchor_entries())
+
+        def missing(path, flags=0):
+            raise OSError(errno.ENOENT, "no")
+        with mock.patch.object(bpflsm, "secret_sets", lambda root=None: [self.SET]), \
+                mock.patch.object(bpflsm, "obj_get", missing):
+            self.assertEqual(bpflsm.anchor_entries(), [])
+
+
+class WhatFstabSaidAtStart(t._Clean):
+    """Lo de dentro de los directorios de Arx que se acepta es lo que /etc/fstab declaraba al arrancar (como la raíz):
+    sus líneas se recuerdan entonces y van con lo que el gate deja en /run."""
+
+    def fstab(self, rows):
+        path = os.path.join(self.d, "fstab")
+        with open(path, "w") as f:
+            f.write("\n".join(rows) + "\n")
+        return mock.patch.object(selfprotect, "FSTAB", path)
+
+    def test_the_lines_inside_are_remembered(self):
+        with self.fstab(["/dev/sdb1 /var/lib/arx/vault ext4 defaults 0 2", "UUID=1 /var/lib/arx ext4 defaults 0 2",
+                         "/dev/sdc1 /srv ext4 defaults 0 2", "/dev/sdd1 /var/lib/arx/x swap sw 0 0",
+                         "/dev/sde1 /var/lib/arx/y ext4 noauto 0 0"]):
+            got = selfprotect.fstab_inside(["/var/lib/arx"])
+        self.assertEqual(got, [{"point": "/var/lib/arx/vault", "spec": "/dev/sdb1", "type": "ext4"}])
+
+    def test_only_what_was_remembered_counts(self):
+        m = {"point": "/var/lib/arx/vault", "source": "/dev/sdb1", "fstype": "ext4"}
+        old = config._places.get("inner")
+        self.addCleanup(config._places.__setitem__, "inner", old)
+        config._places["inner"] = []
+        with mock.patch.object(selfprotect, "fstab_matches", lambda entry, mount: True):
+            self.assertFalse(selfprotect.fstab_declared(m))
+            config._places["inner"] = [{"point": "/var/lib/arx/vault", "spec": "/dev/sdb1", "type": "ext4"}]
+            self.assertTrue(selfprotect.fstab_declared(m))
+
+    def test_they_travel_with_the_places_in_run(self):
+        p = mock.patch.dict(os.environ, {"ARX_RUN_DIR": os.path.join(self.d, "run")})
+        p.start()
+        self.addCleanup(p.stop)
+        old = dict(config._places)
+        self.addCleanup(config._places.update, old)
+        config.remember_places({"/var/lib/arx": {"dev": 1, "fsid": 2}}, [], [],
+                               [{"point": "/var/lib/arx/vault", "spec": "/dev/sdb1", "type": "ext4"}])
+        self.assertEqual(config.places_inner(), [{"point": "/var/lib/arx/vault", "spec": "/dev/sdb1",
+                                                  "type": "ext4"}])
+        with mock.patch.object(config, "_root_id", lambda: {"dev": 1}):
+            self.assertTrue(config.publish_places(0))
+            doc = config.published_doc(0)
+        self.assertEqual(doc["inner"], config.places_inner())
 
 
 class TheWitnessScannerThread(unittest.TestCase):
