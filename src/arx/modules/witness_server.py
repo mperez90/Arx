@@ -159,6 +159,13 @@ SOON_S = 10                 # con la pantalla abierta, cada cuánto vuelve el se
 SCREEN_ACTIVE_S = 120       # la pantalla refresca cada 15 s: dos minutos sin nada es que nadie mira
 
 
+def _checked(gate: dict) -> bool:
+    """¿El gate de ese latido ya comprobó su estado? (uno que arranca sin poder hacerlo aún, «unavailable», lo dice
+    después: el TPM que vuelve, o el conjunto fijado que recibe)"""
+    auth = gate.get("auth") if isinstance(gate, dict) else None
+    return not (isinstance(auth, dict) and auth.get("state") == "unavailable")
+
+
 def _auth_went_back(old, new) -> bool:
     """¿El resumen del verificador del gate bajó de un arranque al siguiente?"""
     if not (isinstance(old, dict) and isinstance(new, dict)):
@@ -585,6 +592,11 @@ class Witness:
         old, new = (a.get("last") or {}).get("gate"), p.get("gate")
         if not (isinstance(old, dict) and isinstance(new, dict)):
             return
+        pending = a.get("gate_pending")
+        if isinstance(pending, dict) and _checked(new) and new.get("started") == old.get("started"):
+            # el gate que volvió sin poder comprobar su estado ya lo comprobó: se juzga frente a lo de antes de reiniciarse
+            a.pop("gate_pending", None)
+            self._auth_transition(a, pending.get("auth") or {}, new.get("auth") or {})
         if not (old.get("started") and new.get("started") and old.get("started") != new.get("started")):
             return
         if old.get("accounts") != new.get("accounts"):
@@ -595,9 +607,27 @@ class Witness:
             self.alert(a, "crit", None, tr("its gate was restarted and came back with its record of used codes set back "
                                            "(or without the mark that the server is governed by Arx accounts): someone "
                                            "with root edited it while the gate was stopped"))
+        if _checked(new):
+            a.pop("gate_pending", None)
+            self._auth_transition(a, old.get("auth") or {}, new.get("auth") or {})
+        else:
+            a["gate_pending"] = {"auth": old.get("auth") if isinstance(old.get("auth"), dict) else {}}
         if old.get("files") and new.get("files") and old.get("files") != new.get("files"):
             self.alert(a, "high", None, tr("its gate was restarted and now trusts a different configuration, mode or "
                                            "pause than before: they may have been written while it was stopped"))
+
+    def _auth_transition(self, a: dict, oa, na) -> None:
+        """Lo sellado del gate de antes de reiniciarse frente a cómo encontró su estado el de ahora."""
+        if isinstance(oa, dict) and isinstance(na, dict):
+            if oa.get("sealed") and na.get("missing"):
+                self.alert(a, "crit", None, tr("its gate was restarted without the sealed state it had: someone with "
+                                               "root may have deleted it while the gate was stopped"))
+            elif oa.get("tpm") is True and na.get("tpm") is False and na.get("state") != "key_lost":
+                self.alert(a, "crit", None, tr("its gate was restarted and its state no longer carries the TPM seal: "
+                                               "someone with root may have rewritten it while the gate was stopped"))
+            elif oa.get("sealed") and na.get("sealed_start") and oa.get("sealed") != na.get("sealed_start"):
+                self.alert(a, "high", None, tr("its gate was restarted and found a sealed record different from the one "
+                                               "it had: it may have been changed while the gate was stopped"))
 
     def _transitions(self, a: dict, p: dict, now: float, was_silent: bool, gone_for: float) -> list[str]:
         last = a.get("last") or {}

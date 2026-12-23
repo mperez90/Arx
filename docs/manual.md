@@ -1407,7 +1407,9 @@ right permission, its security key and a fresh code from its authenticator app.
     console and each `arx remote` device have their own count, so wrong tries on one never lock the others. Three
     free tries, then a wait that doubles each time (30 s, 1, 2, 4 min… up to 15). A remote channel that reaches 100
     failures in 30 days closes for that account until `sudo arx account reopen <name> <channel>`; the terminal never
-    closes. Arx tells you when a wait starts and when a channel closes.
+    closes. Arx tells you when a wait starts and when a channel closes. The gate decides the channel by the process that
+    asks: Telegram and the console, the guardian; `arx remote`, the command of a device enrolled for that account. What
+    says it comes from elsewhere is counted apart, with the same limit, and closes none of your channels.
 - **Keys (recommended).** For what is critical, a **key** is stronger than the code: an SSH key or, best, a FIDO2
   hardware key, whose secret never reaches the server. `sudo arx account key add` asks for the public half (the line of
   your `.pub` file) and for a signature that proves you hold it. From then on, what is critical for that account
@@ -1503,8 +1505,10 @@ code. To go back to a version before 0.1.2 (`arx authorize-upgrade --to …`), y
 secret in `/etc/arx/secrets.json` right before the downgrade, and stores its key so that version can check it: with it
 you sign in to that version, and from there you enroll the other accounts again. If `/etc` is kept in a repository
 (etckeeper), exclude `arx/secrets.json`. A backup or antivirus tool that walks `/var/lib` (restic, borg, rsync,
-clamscan, AIDE…) runs into that file: Arx alerts once per tool (high, not critical), and excluding it is enough;
-backups do not carry those secrets, and after restoring on another server the accounts enroll their code again.
+clamscan, AIDE…) runs into that file: Arx alerts once a day, and excluding it is enough. The alert is high if its
+executable is the one of a signed package, unchanged; if it is not, or if the tool is a Python or Perl program (borg, for
+example: what runs is the interpreter), it is critical and says how to exclude it too. Backups do not carry those
+secrets, and after restoring on another server the accounts enroll their code again.
 
 What the gate gives back for a good credential is a one-time pass, held only in its memory: good for 120 seconds, for
 that one process and for that one action (with a key, the action that was signed). The gate does not leave while
@@ -3484,8 +3488,16 @@ sudo arx protect adopt           # make yours what was changed by hand in Arx's 
 sudo arx protect trust           # vouch for the gate after it came back with other accounts (an account with accounts from before)
 sudo arx protect reseal          # before a firmware or Secure Boot change: the gate state's TPM key is renewed without a critical alert
 sudo arx protect tpm-sync        # (dpkg runs it after each operation) waits until the gate has the TPM users of now
+sudo arx protect limits          # the memory and task limits of Arx's units: as they declare them, accepted, and now
+sudo arx protect limits arx-gate MemoryMax=768M   # other limits for a unit (an account with configure); --default: back
 sudo arx protect off             # turn it off (account)
 ```
+
+With self-protection on, the limits of Arx's units (MemoryHigh, MemoryMax, MemorySwapMax, TasksMax) are the ones
+they declare, or the ones an account accepted with `arx protect limits`: systemd only applies other values with the
+window of an account, a drop-in Arx did not put is removed, and a limit on the slice above (system.slice) lower than
+what Arx needs is put back. Each of these is a critical alert. Accepting other limits needs Arx accounts, and each unit
+has a floor below which they are not accepted (what it needs to do its work, and never below what it uses now).
 
 An intruder with root stops the guard first. With self-protection on, three walls stand in the way:
 

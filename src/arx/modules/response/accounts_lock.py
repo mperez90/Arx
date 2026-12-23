@@ -12,7 +12,7 @@ from datetime import datetime, timedelta
 
 from arx import config, runcmd, statefile
 from arx.i18n import tr
-from arx.modules import admins, procsig, selfnet, vitals
+from arx.modules import admins, procsig, selfnet, statsig, vitals
 from arx.redact import printable
 from arx.modules.response import _base, actuators, blocking, confinement, findings_store, identity, intents, nft, policy, tier1, tier2
 from arx.textio import textlines
@@ -245,12 +245,10 @@ def _admin_signature() -> tuple:
     out = []
     for p in _ADMIN_SOURCES:
         try:
-            st = os.stat(p)
-            out.append((p, st.st_ino, st.st_mtime_ns, st.st_size))
+            out.append((p, statsig.settling(os.stat(p))))
             if os.path.isdir(p):
                 for e in sorted(os.scandir(p), key=lambda e: e.name):
-                    est = e.stat(follow_symlinks=False)
-                    out.append((e.name, est.st_ino, est.st_mtime_ns, est.st_size))
+                    out.append((e.name, statsig.settling(e.stat(follow_symlinks=False))))
         except OSError:
             out.append((p, None))
     return tuple(out)
