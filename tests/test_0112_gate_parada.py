@@ -258,11 +258,16 @@ class TheGateStartsWithItsStopPolicy(_Env):
 
         def loop_once(g):
             g.stop.set()
+        watched = []
         r = tl._serve(loop_once, patches=[mock.patch.object(gate, "_stop_policy",
-                                                            lambda g, keeper: seen.append((g, keeper)))])
+                                                            lambda g, keeper: seen.append((g, keeper))),
+                                          mock.patch.object(gate, "_limits_watch",
+                                                            lambda keeper, stop: watched.append(stop))])
         self.assertIsNone(r["err"])
         self.assertEqual(len(seen), 1)
         self.assertIsNotNone(seen[0][1])
+        self.assertEqual(len(watched), 1)                     # y el hilo de sus topes, con su parada
+        self.assertTrue(watched[0].is_set())
 
 
 class TheUnitsAsArxDeclaresThem(_Env):
@@ -426,6 +431,24 @@ class TheLimitsItsUnitDeclares(unittest.TestCase):
                          (service.GUARD_LIMITS["memory.high"], service.GUARD_LIMITS["memory.max"],
                           service.GUARD_LIMITS["pids.max"], service.GUARD_LIMITS["memory.swap.max"]))
 
+    def test_its_own_thread_looks_often_and_stops_with_the_gate(self):
+        import threading
+        from arx.modules import gate
+        calls, stop = [], threading.Event()
+        with mock.patch.object(gate, "_keep_limits", lambda keeper: calls.append(keeper) or []), \
+                mock.patch.object(gate, "LIMITS_EVERY_S", 0.01):
+            t = gate._limits_watch("k", stop)
+            for _ in range(500):
+                if len(calls) >= 3:
+                    break
+                time.sleep(0.01)
+            stop.set()
+            t.join(5)
+        self.assertGreaterEqual(len(calls), 3)
+        self.assertFalse(t.is_alive())
+        self.assertEqual(t.name, "arx-gate-limits")
+        self.assertLessEqual(gate.LIMITS_EVERY_S, 1.0)
+
     def test_the_gate_does_it_with_protection_and_without_a_window_and_says_it(self):
         import threading
         from arx.modules import gate
@@ -563,6 +586,13 @@ class TheSameVersionAgain(_Env):
                 mock.patch.object(up, "snap_of", lambda p: None):
             self.assertEqual(pol._package_without_permit(), "no")
         self.assertEqual(calls, ["downgrade"])
+
+    def test_the_codes_secrets_stay_with_the_gate(self):
+        from arx import __version__
+        older = "0.1.0"
+        with mock.patch.object(selfprotect, "TOTP_IN_GATE_SINCE", "99.0"):
+            self.assertTrue(selfprotect.totp_back_for(older))
+            self.assertFalse(selfprotect.totp_back_for(__version__))
 
     def test_the_package_check_treats_it_like_going_back(self):
         from arx import __version__, accounts

@@ -2381,6 +2381,26 @@ def _keep_limits(keeper) -> list[str]:
     return restored
 
 
+LIMITS_EVERY_S = 0.5   # cada cuánto mira el gate sus topes y su OOM (un hilo propio: su bucle puede ir frenado)
+
+
+def _limits_watch(keeper, stop: threading.Event) -> threading.Thread | None:
+    """El hilo que mantiene los topes y el OOM de su unidad (arx-gate-limits), aparte del bucle: con un memory.high
+    rebajado el núcleo frena cada paso del bucle, y este hilo, que apenas pide memoria, los repone enseguida."""
+    def loop():
+        while not stop.wait(LIMITS_EVERY_S):
+            try:
+                _keep_limits(keeper)
+            except Exception as _err:  # noqa: BLE001 - mirar los topes nunca tumba al gate
+                vitals.swallowed("gate._limits_watch", _err)
+    t = threading.Thread(target=loop, name="arx-gate-limits", daemon=True)
+    try:
+        t.start()
+    except RuntimeError:
+        return None
+    return t
+
+
 def _stop_on_signals(g: Gate) -> None:
     """SIGTERM (systemd al parar o reiniciar) y SIGINT: el bucle termina en su vuelta y suelta los grupos en orden
     (Gate.release). Sin esto, la acción por defecto mataba el proceso a mitad y el núcleo soltaba los grupos al revés.
@@ -2532,6 +2552,8 @@ def _verifier_only(cfg: dict | None) -> int:
         return _gate_taken(keeper.taken_by)
     keeper.start_follow()
     keeper.sync()
+    limits_stop = threading.Event()
+    _limits_watch(keeper, limits_stop)
     _drop_stale_gate_pins(keeper)    # gatepin: sin bloqueo previo, nada del gate anterior sigue negando
     _sd_notify("READY=1")
     print(tr("▸ Arx gate: only the account checks and self-protection (the rest is off or unavailable here)"),
@@ -2540,7 +2562,6 @@ def _verifier_only(cfg: dict | None) -> int:
         while True:
             time.sleep(2.0)
             keeper.sync()
-            _keep_limits(keeper)
             _drop_stale_gate_pins(keeper)
             got = keeper.poll()
             if got:
@@ -2551,6 +2572,7 @@ def _verifier_only(cfg: dict | None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        limits_stop.set()
         keeper.close()
     return 0
 
@@ -2864,6 +2886,7 @@ def run_service(cfg: dict | None = None) -> int:
             return _gate_taken(other)
         keeper.start_follow()
         keeper.sync()
+        _limits_watch(keeper, g.stop)   # los topes y el OOM de su unidad, también si alguien los bajó
         # revisión Z2: el backend y el freno, con la autoprotección ya puesta: sus mapas nacen guardados (ver _creating)
         g.bpf_sync()
         g.brake_sync()
@@ -2927,10 +2950,6 @@ def run_service(cfg: dict | None = None) -> int:
                     g.brake_poll(force=True)
             if time.monotonic() - last_self >= 2.0:   # B4: quién es Arx (un guardián reiniciado tiene otro pid)
                 last_self = time.monotonic()
-                with sec("gate.2s.limits"):
-                    # lo primero: los topes y el OOM de su unidad, también si alguien los bajó (con la memoria por
-                    # encima de un memory.high rebajado, el núcleo frena cada paso que viene después)
-                    _keep_limits(keeper)
                 if _leave_if_final(g):
                     break
                 if getattr(keeper, "restart_needed", False):
