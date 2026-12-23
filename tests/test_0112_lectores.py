@@ -525,7 +525,7 @@ class WhatTheKernelSaw(_Server):
         self.assertTrue(f["item"].startswith("/root/copia.sh|"), f["item"])
         # la orden, donde está de verdad (Ubuntu enlaza /usr/bin/cp a la suya)
         self.links["/usr/bin/cp"] = "/usr/lib/cargo/bin/coreutils/cp"
-        self.packages["/usr/lib/cargo/bin/coreutils/cp"] = "coreutils"
+        self.packages["/usr/lib/cargo/bin/coreutils/cp"] = self.packages.pop("/usr/bin/cp")
         with mock.patch.object(kshield, "exe_key_of", lambda path, *a: key(self.links.get(path, path))):
             f = self.said({**self.ev("/usr/lib/cargo/bin/coreutils/cp", by=self.by("/root/copia.sh", BASH)), **gone})
         self.assertTrue(f["item"].startswith("/root/copia.sh|"), f)
