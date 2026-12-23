@@ -145,7 +145,8 @@ class OneVerifier(_Gate):
         self.assertTrue(accounts.bind_channel("telegram", "luis")[0])      # la cuenta dedicada del chat
         self.start()
         for _ in range(8):
-            why, name = accounts.channel_check("telegram", "decide", "000000")
+            with self.as_guardian():
+                why, name = accounts.channel_check("telegram", "decide", "000000")
             self.assertEqual((name, bool(why)), ("luis", True))
         self.assertIn("locked", [e.get("why") for e in self.k.events if e["action"] == "self_auth_refused"])
         self.assertEqual(self.login("luis", LKEY), "luis", "el canal en espera es Telegram; la terminal, no")

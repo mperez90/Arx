@@ -415,6 +415,13 @@ def _process_ok(pid: int, base: str, started: float | None, depth: int, path: st
     return False
 
 
+def user_session(pid: int) -> bool:
+    """Lo estricto de una sesión de sshd con la cuenta de un usuario, sea o no de un paquete su binario: sin depurador que no
+    sea de fiar y con todo lo ejecutable de fiar."""
+    st = _status(pid)
+    return st is not None and trusted_tracer(st) and _maps_check(pid, started_at(pid), strict=True)[0]
+
+
 def _note_modified(path: str, base: str) -> None:
     _note(path, base, "modified")
 

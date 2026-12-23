@@ -111,6 +111,16 @@ class TlsServer(socketserver.ThreadingTCPServer):
 inbox: "queue.Queue[dict]" = queue.Queue()
 sent: list = []
 next_id = [100]
+# la forma de la Bot API: en un chat privado, «from» es la persona del chat y «chat.type» es private
+BOT = {"id": 777000111, "is_bot": True, "first_name": "Arx", "username": "arx_lab_bot"}
+
+
+def _person(cid: int) -> dict:
+    return {"id": cid, "is_bot": False, "first_name": "Lab", "username": f"lab{cid}", "language_code": "es"}
+
+
+def _private(cid: int) -> dict:
+    return {"id": cid, "first_name": "Lab", "username": f"lab{cid}", "type": "private"}
 
 
 class Telegram(BaseHTTPRequestHandler):
@@ -134,13 +144,18 @@ class Telegram(BaseHTTPRequestHandler):
         method = self.path.rsplit("/", 1)[-1]
         if self.path == "/press":
             next_id[0] += 1
+            cid = int(data["chat"])
             inbox.put({"update_id": next_id[0], "callback_query": {
-                "id": f"cq{next_id[0]}", "from": {"id": data["chat"]}, "data": data["data"],
-                "message": {"message_id": data.get("message_id", 1), "chat": {"id": data["chat"], "type": "private"}}}})
+                "id": f"cq{next_id[0]}", "from": _person(cid), "chat_instance": f"ci{cid}", "data": data["data"],
+                "message": {"message_id": data.get("message_id", 1), "from": BOT, "chat": _private(cid),
+                            "date": int(time.time()), "text": "Arx"}}})
             return self._send({"ok": True})
         if self.path == "/say":
             next_id[0] += 1
-            inbox.put({"update_id": next_id[0], "message": {"chat": {"id": data["chat"]}, "text": data["text"]}})
+            cid = int(data["chat"])
+            inbox.put({"update_id": next_id[0], "message": {"message_id": next_id[0], "from": _person(cid),
+                                                            "chat": _private(cid), "date": int(time.time()),
+                                                            "text": data["text"]}})
             return self._send({"ok": True})
         if method == "getUpdates":
             try:
