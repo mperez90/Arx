@@ -37,6 +37,7 @@ Uso:  python3 scripts/run_tests.py [opciones de unittest, p. ej. -v]
 from __future__ import annotations
 
 import atexit
+import functools
 import json
 import os
 import shutil
@@ -83,10 +84,6 @@ def _trace(base: str) -> None:
             if not (isinstance(args[2], int) and args[2] & os.O_CREAT):
                 return
         elif event != "os.mkdir":
-            if event in ("_thread.start_new_thread", "_thread.start_joinable_thread"):
-                th = getattr(args[0], "__self__", None)
-                if isinstance(th, threading.Thread):
-                    th._born_in = _NOW["test"]
             return
         try:
             path = os.fsdecode(args[0])
@@ -107,6 +104,15 @@ def _trace(base: str) -> None:
         born = None if th is threading.main_thread() else getattr(th, "_born_in", "?")
         _CREATED[name] = (inside.rstrip(os.sep), th.name, born, _NOW["test"], frames)
     sys.addaudithook(hook)
+
+    # en qué prueba nace cada hilo: aquí y no en el gancho (Python 3.10 no audita el arranque de un hilo)
+    real_start = threading.Thread.start
+
+    @functools.wraps(real_start)
+    def start(self, *a, **k):
+        self._born_in = _NOW["test"]
+        return real_start(self, *a, **k)
+    threading.Thread.start = start
 
 
 def _who_created(name: str) -> str:
