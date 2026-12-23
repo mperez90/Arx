@@ -63,8 +63,14 @@ def register(sub) -> None:
 
 
 def _word(cfg: dict, perm: str = "configure", action: str = "gate") -> bool:
-    """rc14: una cuenta con el permiso, su clave y su código (sin cuentas todavía, la palabra de siempre)."""
+    """rc14: una cuenta con el permiso, su clave y su código (sin cuentas todavía, la palabra de siempre). En un servidor
+    en el que nunca ha habido cuentas ni palabra (accounts.never_governed), no hay a quién pedirlo: lo decide root, como
+    con la configuración del disco, que es la que el gate hace cumplir sin cuentas."""
     from arx import accounts
+    if accounts.never_governed(cfg):
+        print(tr("  (no Arx accounts here yet: root decides; to require an account for this, create one:  sudo arx "
+                 "setup)"))
+        return True
     return accounts.authorize(perm, action) is not None
 
 

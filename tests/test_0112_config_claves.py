@@ -10,7 +10,6 @@ os.environ["ARX_LANG"] = "es"
 import ast  # noqa: E402
 import glob  # noqa: E402
 import sys  # noqa: E402
-import time  # noqa: E402
 import unittest  # noqa: E402
 from datetime import datetime, timedelta, timezone  # noqa: E402
 
@@ -121,6 +120,96 @@ class TheKeysOfTheGate(unittest.TestCase):
         self.assertEqual(selfprotect.config_suspicious(old, {"gate": {**old["gate"], "mode": "prevent"}}), [])
         self.assertEqual(selfprotect.config_suspicious(old, {"gate": {**old["gate"], "allow": []}}), [])
         self.assertEqual(selfprotect.config_suspicious(old, {"gate": {**old["gate"], "mode": "off"}}), ["gate.mode"])
+
+
+sys.path.insert(0, os.path.dirname(__file__))
+from _cuentas_fake import _Gate  # noqa: E402
+
+
+class WhatTheGateCommandsLeaveWithTheGateStopped(_Gate):
+    """arx gate on|prevent escritos con el gate parado: al arrancar los toma (endurecen), sin aviso de estado tocado y
+    sin volver al modo de antes. Lo que afloja escrito a mano con él parado, no, y el aviso dice la orden para hacerlo
+    bien."""
+
+    def _stopped_then(self, change):
+        from arx import config
+        self.start()
+        self.k.close()
+        cfg = config.load_config() or {}
+        change(cfg.setdefault("gate", {}))
+        config.write_json(config.config_path(), cfg)          # a mano, con el gate parado
+        self.start()
+        tampered = [e for e in self.k.events if e["action"] == "self_state_tampered"]
+        return (self.k.config_in_force(config.load_config()).get("gate") or {}), tampered
+
+    def test_gate_on_and_prevent_are_taken(self):
+        now = datetime.now(timezone.utc)
+        got, tampered = self._stopped_then(lambda g: g.update(mode="observe", since=iso(now)))
+        self.assertEqual((got.get("mode"), tampered), ("observe", []))
+        got, tampered = self._stopped_then(lambda g: g.update(mode="prevent"))
+        self.assertEqual((got.get("mode"), tampered), ("prevent", []))
+
+    def test_going_down_by_hand_keeps_prevent_and_says_the_command(self):
+        now = datetime.now(timezone.utc)
+        self._stopped_then(lambda g: g.update(mode="prevent", since=iso(now)))
+        got, tampered = self._stopped_then(lambda g: g.update(mode="observe"))
+        self.assertEqual(got.get("mode"), "prevent")
+        found = selfprotect.findings(tampered)
+        self.assertTrue(found)
+        self.assertIn("sudo arx gate on|observe|prevent|off", found[0]["why"])
+
+    def test_what_widens_the_allowed_is_not_taken(self):
+        now = datetime.now(timezone.utc)
+        self._stopped_then(lambda g: g.update(mode="prevent", since=iso(now)))
+        got, tampered = self._stopped_then(lambda g: g.update(allow=[{"path": "/tmp/*"}]))
+        self.assertEqual(got.get("allow") or [], [])
+        self.assertTrue(tampered)
+
+
+class WithoutAccountsEverRootDecides(unittest.TestCase):
+    """Un servidor en el que nunca ha habido cuentas ni palabra: arx gate observe|off|allow no piden a nadie (lo decide
+    root, como con la configuración del disco). Uno que tuvo cuentas o un Arx anterior en su TPM, sí."""
+
+    def setUp(self):
+        import shutil
+        import tempfile
+        from unittest import mock
+        from arx import accounts
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        for k, sub in (("ARX_STATE_DIR", "s"), ("ARX_CONFIG_DIR", "c")):
+            os.makedirs(os.path.join(d, sub))
+            p = mock.patch.dict(os.environ, {k: os.path.join(d, sub)})
+            p.start()
+            self.addCleanup(p.stop)
+        accounts._forget_gate()
+        self.addCleanup(accounts._forget_gate)
+
+    def word(self):
+        from unittest import mock
+        from arx.modules import gate_cli
+        with mock.patch("builtins.print"):
+            return gate_cli._word({})
+
+    def test_never_governed_root_decides(self):
+        from unittest import mock
+        from arx import accounts, tpmseal
+        with mock.patch.object(tpmseal, "available", lambda: False), \
+                mock.patch.object(accounts, "authorize", lambda *a, **k: None):
+            self.assertTrue(self.word())
+
+    def test_once_governed_or_with_an_earlier_arx_in_the_tpm_it_asks(self):
+        from unittest import mock
+        from arx import accounts, config, tpmseal
+        with mock.patch.object(accounts, "authorize", lambda *a, **k: None):
+            with mock.patch.object(tpmseal, "available", lambda: True), mock.patch.object(tpmseal, "_nv_seen", lambda: 3):
+                self.assertFalse(self.word())
+            with mock.patch.object(tpmseal, "available", lambda: False):
+                config.write_json(config.state_dir() / accounts.GATE_STATE, {"governs": True})
+                self.assertFalse(self.word())
+                (config.state_dir() / accounts.GATE_STATE).unlink()
+                config.save_config({"accounts_since": "2026-01-01T00:00:00Z"})
+                self.assertFalse(self.word())
 
 
 if __name__ == "__main__":

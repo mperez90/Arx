@@ -10359,6 +10359,10 @@ ES = {
     "journalctl -u arx-gate":
         "algo impide al gate tomar los secretos de los códigos de las cuentas: mira  sudo arx protect status  y  "
         "journalctl -u arx-gate",
+    "The Arx command to change it (with an account for what asks for one): {cmds}":
+        "La orden de Arx para cambiarlo (con una cuenta lo que la pide): {cmds}",
+    "  (no Arx accounts here yet: root decides; to require an account for this, create one:  sudo arx setup)":
+        "  (aquí aún no hay cuentas de Arx: decide root; para que esto pida una cuenta, crea una:  sudo arx setup)",
     "Arx's gate does not have the code of {name} yet (it is still taking the accounts' secrets): nothing was counted "
     "against the account; try again in a few seconds. If it lasts:  sudo arx protect status":
         "el gate de Arx aún no tiene el código de {name} (todavía está tomando los secretos de las cuentas): no se contó "

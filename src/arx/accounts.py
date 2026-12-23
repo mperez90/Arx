@@ -776,6 +776,25 @@ def new_install(cfg: dict | None) -> bool:
     return not c.get("auth_word") and not c.get("accounts_since")
 
 
+def never_governed(cfg: dict | None = None) -> bool:
+    """¿Un servidor en el que no ha habido nunca cuentas ni palabra? Ni en la configuración (new_install), ni en el
+    estado del gate (su marca de que gobierna, su foto de cuentas), ni en el contador del TPM (una instalación anterior
+    de Arx). Ahí no hay a quién pedir permiso: lo decide root, como con la configuración en el disco."""
+    from arx import tpmseal
+    c = cfg if cfg is not None else (config.load_config() or {})
+    if exist() or not new_install(c) or governs_mark():
+        return False
+    d = config.read_json(config.state_dir() / GATE_STATE, {})
+    if isinstance(d, dict) and (d.get("accounts_photo") or (d.get("photos") or {}).get("accounts")):
+        return False
+    try:
+        if tpmseal.available() and (tpmseal._nv_seen() or 0) > 0:
+            return False
+    except Exception:  # noqa: BLE001 - sin poder mirarlo, como si hubiera habido
+        return False
+    return True
+
+
 def keyless() -> list[str]:
     """Las cuentas activas que pueden hacer algo crítico y no tienen llave: su segundo factor para eso es el TOTP,
     cuyo secreto está en el servidor."""

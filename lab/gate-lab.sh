@@ -44,13 +44,35 @@ cleanup() {
 }
 trap cleanup EXIT
 
-gate_cfg() {  # gate_cfg MODO [ALLOW_JSON]
-    py "
-import json; from arx import config
-config.write_json(config.config_dir() / 'config.json', {'gate': {'mode': '$1', 'since': '2000-01-01T00:00:00+00:00',
-                  'allow': json.loads('''${2:-[]}''')}})
-config.write_json(config.state_dir() / 'guard_mode.json', {'enforce': True})
-config.write_json(config.state_dir() / 'gate_state.json', {})"
+# con las órdenes de verdad, como lo hace quien administra: una cuenta (arx setup --answers), el guardián que ya corrió
+# con --enforce (lo pide arx gate prevent) y arx gate on|observe|prevent|off|allow, con la cuenta lo que la pide
+ACCT=labadmin
+KEY="una clave larga del laboratorio del gate"
+arx() { python3 -m arx.cli "$@"; }
+( umask 077; printf '{"lang": "en", "admin_name": "%s", "admin_key": "%s", "baseline_days": 1, "tier": "core", "min_sev": "high", "ip_response": "block", "require_key": false}\n' \
+    "$ACCT" "$KEY" > "$W/answers.json" )
+arx setup --answers "$W/answers.json" >"$W/setup.log" 2>&1 || { echo "  ✗ arx setup --answers"; tail -5 "$W/setup.log"; }
+rm -f "$W/answers.json"
+arx guard --once --enforce >/dev/null 2>&1
+code() {   # un código nuevo de la cuenta (uno por ventana de 30 s), con el secreto de su fichero de alta
+    local w; w=$(( $(date +%s) / 30 ))
+    if [ "$w" = "$(cat "$W/win" 2>/dev/null)" ]; then sleep $(( 30 - $(date +%s) % 30 + 1 )); w=$(( $(date +%s) / 30 )); fi
+    echo "$w" > "$W/win"
+    python3 -c "import base64, time, hmac, hashlib, struct, re
+s = re.search('secret=([A-Z2-7]+)', open('$ARX_CONFIG_DIR/enroll-$ACCT.txt').read()).group(1)
+h = hmac.new(base64.b32decode(s), struct.pack('>Q', int(time.time() // 30)), hashlib.sha1).digest(); o = h[-1] & 15
+print(str((struct.unpack('>I', h[o:o + 4])[0] & 0x7FFFFFFF) % 10 ** 6).zfill(6))"
+}
+acct() { local c; c=$(code); printf '%s\n%s\n' "$KEY" "$c" | ARX_ACCOUNT="$ACCT" python3 -m arx.cli "$@" 2>&1; }
+gate_mode() {  # gate_mode MODO [PATRÓN]: con el gate en marcha (lo que pide cuenta lo comprueba él)
+    local now; now=$(py "from arx.modules import gate; print(gate.settings()['mode'])")
+    case "$1" in
+        observe) if [ "$now" = off ]; then arx gate on; elif [ "$now" != observe ]; then acct gate observe; fi ;;
+        prevent) acct gate prevent --force ;;
+        off) [ "$now" = off ] || acct gate off ;;
+    esac | tail -1 | sed 's/^/    | /'
+    if [ -n "${2:-}" ]; then acct gate allow "$2" | tail -1 | sed 's/^/    | /'; fi
+    true
 }
 start_gate() {
     systemctl stop "$GATE_UNIT" 2>/dev/null; systemctl reset-failed "$GATE_UNIT" 2>/dev/null
@@ -69,7 +91,7 @@ has() { grep -qi -- "$1" <<<"$2"; }
 denied_not_ran() { grep -qiE "not permitted|permission denied" <<<"$1" && ! grep -q '^ran' <<<"$1"; }
 
 step "observar: lo que un servicio ejecuta desde zonas escribibles corre y queda anotado"
-gate_cfg observe
+gate_mode observe
 start_gate
 check "el gate arranca (Type=notify: marcó sus zonas)" bash -c "systemctl is-active -q $GATE_UNIT"
 journalctl -u "$GATE_UNIT" --no-pager -o cat | grep "Arx gate" | sed 's/^/    /'
@@ -81,7 +103,7 @@ sleep 6
 check "anotado como «habría denegado»" bash -c "grep -q would_deny '$ARX_STATE_DIR/gate_events.jsonl'"
 
 step "prevenir: el servicio ya no puede; tu sesión sí; lo permitido sí"
-gate_cfg prevent '[{"unit": null, "path": "/dev/shm/arxlab-allowed*"}]'
+gate_mode prevent "/dev/shm/arxlab-allowed*"
 start_gate
 # lanzado por una shell del sistema (que sí corre): el script es lo que el kernel deniega, y la shell lo cuenta
 OUT=$(as_service shm2 /bin/sh -c "$SCRIPT_SHM; echo rc=\$?"); echo "    servicio → $OUT"
@@ -143,7 +165,8 @@ echo "    gate muerto con un exec esperando: ${T_K}s → $OUT"
 check "nada se queda esperando a un gate muerto" python3 -c "import sys; sys.exit(0 if $T_K < 5 else 1)"
 
 step "avalancha: muchas denegaciones en un minuto"
-gate_cfg prevent
+start_gate
+gate_mode prevent
 start_gate
 sleep 1
 for i in $(seq 25); do as_service av$i "$SCRIPT_SHM" >/dev/null; done
@@ -155,7 +178,8 @@ check "estado tras la avalancha" py "
 import sys; from arx.modules import gate; sys.exit(0 if gate.effective_mode() == 'observe' else 1)"
 
 step "20 arranques y paradas con exec a la vez: ninguno se cuelga"
-gate_cfg prevent
+start_gate
+gate_mode prevent
 BAD=0
 for i in $(seq 20); do
     start_gate
@@ -175,7 +199,9 @@ step "parar o morir con una apertura retenida sin contestar: el gate nunca se cu
 # un hilo en D en fsnotify_destroy_group para siempre. Aquí, con el gate congelado (no contesta), un `cat /etc/shadow`
 # queda esperando; después, SIGTERM (systemctl stop, que manda también SIGCONT) o SIGKILL. Sale en segundos y la
 # apertura pasa. Si se colgara, el `timeout 30` del cat (su espera sí se puede matar) lo deshace.
-gate_cfg observe
+start_gate
+gate_mode observe
+systemctl stop "$GATE_UNIT"
 gone() { python3 -c "
 import os, sys
 try:
@@ -209,13 +235,24 @@ done
 check "10/10 (SIGTERM y SIGKILL): sale en menos de 5 s y la apertura pendiente pasa" test "$BAD" -eq 0
 
 step "ficheros sensibles: el gate captura quién abre /etc/shadow; un guardián congelado no retiene nada"
-gate_cfg off
+start_gate
+gate_mode off
 start_gate
 sleep 1
 as_service shadow /bin/cat /etc/shadow >/dev/null
 check "el gate anotó la lectura con su servicio" bash -c "sleep 6; grep -q 'arxlab-shadow' '$ARX_STATE_DIR/gate_files.jsonl' && grep -q '/etc/shadow' '$ARX_STATE_DIR/gate_files.jsonl'"
 python3 -m arx.cli learn >/dev/null 2>&1; python3 -m arx.cli learn >/dev/null 2>&1
 python3 -m arx.cli learn --seal >/dev/null 2>&1
+# el gate que arranca rechazando un cambio hecho a mano con él parado (afloja: amplía lo permitido) y con lo sellado:
+# sigue vivo y sigue siendo él quien captura las aperturas; el guardián que arranca entonces no abre grupo propio
+systemctl stop "$GATE_UNIT"
+py "
+from arx import config
+c = config.load_config() or {}
+c.setdefault('gate', {})['allow'] = list((c.get('gate') or {}).get('allow') or []) + [{'path': '/tmp/arxlab-a-mano*'}]
+config.write_json(config.config_path(), c)"
+start_gate
+check "el gate rechaza lo escrito a mano con él parado" bash -c "for _ in \$(seq 30); do grep -q self_state_tampered '$ARX_STATE_DIR/gate_events.jsonl' 2>/dev/null && exit 0; sleep 1; done; exit 1"
 python3 -m arx.cli guard --interval 10 > "$W/guard.txt" 2>&1 &
 GUARD=$!
 for _ in $(seq 30); do grep -q "sensitive files" "$W/guard.txt" && break; sleep 1; done

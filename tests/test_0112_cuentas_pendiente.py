@@ -14,7 +14,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx import accounts, config, totp  # noqa: E402
+from arx import accounts, config  # noqa: E402
 from arx.modules import selfprotect  # noqa: E402
 from _cuentas_fake import KEY, _Gate, code_at  # noqa: E402
 
