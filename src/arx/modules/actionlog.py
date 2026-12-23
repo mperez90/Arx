@@ -1814,12 +1814,14 @@ def retention_tick(cfg: dict | None = None, now: float | None = None, notify_sen
         append([], now)
         st = load_chain()
     stt = status(cfg, now)
-    _cap(stt, now)
-    if not stt["oldest"]:
-        return []
     own_state = cst is None
     cst = load_state() if own_state else cst
     r = cst.setdefault("retention", {})
+    if _cap(stt, now, cfg, notify_send, r) and own_state:
+        _save_state(cst)
+    stt = status(cfg, now)
+    if not stt["oldest"]:
+        return []
     due = now - float(r.get("reminded") or stt["oldest"]) >= REMIND_EVERY_S
     fresh_expiry = bool(stt["expired"]) and not r.get("expired_noticed")
     if not (due or fresh_expiry):
@@ -1839,20 +1841,54 @@ def retention_tick(cfg: dict | None = None, now: float | None = None, notify_sen
     return []
 
 
-def _cap(stt: dict, now: float) -> None:
-    """Past the size cap the oldest closed days go (recorded in the chain and in the incident log)."""
+CAP_WARN = 0.8       # at this share of the size cap, the administrator is told, with time to act
+CAP_REARM = 0.7      # below this, a later approach to the cap is told again
+
+
+def _cap(stt: dict, now: float, cfg: dict | None = None, notify_send=None, r: dict | None = None) -> bool:
+    """The size cap protects the disk, never silently: at CAP_WARN of it the administrator is told (what goes first
+    and how to avoid it), and when a day has to go, again, saying whether it had reached its retention. The days go
+    oldest first, recorded in the chain and in the incident log. True if the reminder state changed."""
+    r = {} if r is None else r
     total, cap = stt["bytes"], stt["max_bytes"]
-    if total <= cap:
-        return
+    changed = False
     st = load_chain()
+    segs = list(st.get("segs") or [])
+    if total >= CAP_WARN * cap and not r.get("cap_warned") and segs:
+        first = segs[0]
+        text = tr("Arx · account action log: it takes {mb} MiB of its cap of {cap} MiB ({pct} %). Past the cap, the "
+                  "oldest day goes first ({day}), even if it has not reached its retention. To keep everything: "
+                  "raise the cap (arx config set actions.max_mb N) or take out what expired (arx users expired).",
+                  mb=round(total / (1 << 20), 1), cap=cap >> 20, pct=int(100 * total / cap),
+                  day=_day(float(first.get("t0") or now)))
+        _send(text, cfg or {}, notify_send)
+        _rec({"kind": "actions_size_warning", "sev": "med", "detail": text,
+              "fp_key": f"actions_size_warning|{int(now // 86400)}", "bytes": total, "max_bytes": cap})
+        r["cap_warned"] = now
+        changed = True
+    elif total < CAP_REARM * cap and r.pop("cap_warned", None) is not None:
+        changed = True
+    if total <= cap:
+        return changed
     victims = []
-    for s in st.get("segs") or []:
+    for s in segs:
         if total <= cap:
             break
         victims.append(s)
         total -= int(s.get("bytes") or 0)
     if victims:
+        horizon = now - stt["days"] * 86400
+        early = [v for v in victims if float(v.get("t1") or now) >= horizon]
         remove(victims, "size_cap", by="arx", now=now)
+        text = tr("Arx · account action log: it reached its size cap of {cap} MiB and removed {n} day(s) ({a} to {b}); "
+                  "{e} of them had not reached the {d} days of retention. Which days they were stays in the chain. "
+                  "To avoid it: arx config set actions.max_mb N",
+                  cap=cap >> 20, n=len(victims), a=_day(float(victims[0].get("t0") or now)),
+                  b=_day(float(victims[-1].get("t1") or now)), e=len(early), d=stt["days"])
+        _send(text, cfg or {}, notify_send)
+        r.pop("cap_warned", None)
+        changed = True
+    return changed
 
 
 def remove(segs: list[dict], how: str, to: str | None = None, by: str = "root", now: float | None = None) -> dict:

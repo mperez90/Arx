@@ -13026,4 +13026,8 @@ ES = {
         "{name} no nombra el fichero anterior tal como está",
     "Arx did it, as its own response":
         "lo hizo Arx, como respuesta propia",
+    "Arx · account action log: it takes {mb} MiB of its cap of {cap} MiB ({pct} %). Past the cap, the oldest day goes first ({day}), even if it has not reached its retention. To keep everything: raise the cap (arx config set actions.max_mb N) or take out what expired (arx users expired).":
+        "Arx · registro de acciones por cuenta: ocupa {mb} MiB de su tope de {cap} MiB ({pct} %). Pasado el tope, se va primero el día más antiguo ({day}), aunque no haya llegado a su plazo. Para guardarlo todo: sube el tope (arx config set actions.max_mb N) o saca lo vencido (arx users expired).",
+    "Arx · account action log: it reached its size cap of {cap} MiB and removed {n} day(s) ({a} to {b}); {e} of them had not reached the {d} days of retention. Which days they were stays in the chain. To avoid it: arx config set actions.max_mb N":
+        "Arx · registro de acciones por cuenta: llegó a su tope de {cap} MiB y quitó {n} día(s) (del {a} al {b}); {e} de ellos no habían llegado a los {d} días del plazo. Qué días eran queda en la cadena. Para evitarlo: arx config set actions.max_mb N",
 }
