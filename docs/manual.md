@@ -1198,7 +1198,10 @@ critical incident's second opinion may. On top of that, at most `ai.serious_per_
 of one batch go to the operator (the most severe first; verdicts it can reuse do not count; the rest are alerted
 without it, with Arx's usual response, and the alert says which cap it was), at most `ai.steps_per_hour` (60) operator
 queries an hour (30% for low and medium) and three judgements per kind of critical incident and account per hour
-(the next ones go to you citing the earlier incident, without the model; the deterministic defense acts as usual). A
+(the next ones go to you citing the earlier incident, without the model; the deterministic defense acts as usual).
+What one single actor causes (an account, a service, a container, an address) uses at most a quarter of each cap, the
+reserve included, and a third of the operator's automatic actions; the questions and the alerts are put in order of
+severity and by turns, so the noise of one does not take the place of the others. A
 verdict is only reused for the same behavior, and the alert says so. With a cap reached, a verdict already given is
 still reused. When the 30% for low and medium is spent, a low-severity entry says so: serious and critical incidents
 still go to the model. Someone provoking alerts to spend your key meets these limits; the unusual-spend notice says so.
@@ -1759,7 +1762,8 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "Inside container … someone ran nsenter/mount/docker…" (high) | Alerted | An escape attempt unless the image does it by design (`arx accept <id>`) |
 | "A process of container … is outside it, in the host's mount namespace / root / cgroups" (critical with drift: something dropped in that container, a cgroup `release_agent`, or a process that moved itself out of the container's cgroup; high without it) | Critical: with `--enforce`, kept a copy and froze the whole container (Kubernetes: no network and the process suspended). High: alerted only, because storage and network drivers (Longhorn, OpenEBS, Cilium, NVIDIA) enter the host with what came in their image | Critical: treat the host as compromised. High and a driver of yours: `sudo arx accept <id>` (by image repository) |
 | "… in container … is talking to the host's docker.sock" (high) | Alerted | Not Portainer, Traefik or a tool of yours: stop that container |
-| "The web server wrote a new script …" with a webshell signature (critical) | Moved it to quarantine, also without `--enforce` | `sudo arx restore <id>` only if it was yours |
+| "The web server wrote a new script …" with a webshell signature (critical) | Moved it to quarantine, also without `--enforce`. With an account per site (a PHP-FPM pool each, cPanel, Plesk), what counts is that the web process wrote it; what you upload by SFTP or FTP with that same account does not | `sudo arx restore <id>` only if it was yours |
+| "A new script with the signature of a webshell appeared …" (high) | Alerted, nothing moved: it belongs to a site's account and it was not seen who wrote it | Not yours: take it out and change the site's passwords |
 | "The web server injected webshell code into an existing script" (critical) | Alerted; the quarantine waits for you (it would take that page down) | `sudo arx authorize <id>`, then restore the page from your deployment |
 | "The web server rewrote an existing script" (medium), or "rewrote N scripts (an update from the panel?)" (low) | Alerted | An update: `sudo arx accept <id>`. Otherwise compare the page with your deployment |
 | "… called …php: a script the web server itself wrote N min ago" (critical when that script carries a webshell signature; high otherwise, also in an upload directory: a plugin just installed from the panel looks the same. A `.user.ini` or `.htaccess` only has a signature when `auto_prepend_file` points into the uploads, a temporary directory or outside the web root, or when a handler turns `.jpg`, `.png`, `.txt`… into PHP or CGI; Wordfence, NinjaFirewall, cPanel MultiPHP and WordPress permalinks do not) | Critical: moved the script to quarantine and blocked the caller (temporary) when the answer was 2xx and the kernel saw that address really connect to the web ports (conntrack: an established connection, two when the access log can be written by the web account, as with nginx on Debian, Ubuntu or RHEL after logrotate; a forged SYN is not enough). Never an own, internal, cloud-metadata or CDN address, nor a proxy the web server trusts (`set_real_ip_from`, `RemoteIPTrustedProxy`) or listed in `web.trusted_proxies` in the configuration. An address that brings a large share of the traffic is only mentioned. The same rules decide whether an HTTP brute force is blocked | Critical: treat the site as compromised and find how the script got there. High: check that script; a plugin of yours: `sudo arx accept <id>` |
@@ -1827,8 +1831,10 @@ tool for creating bots is itself a bot called **@BotFather**.
    screenshots or tickets. Copy it: you will paste it into Arx in the next step.
 
 Use one bot per server, created only for Arx. Do not reuse a bot that another program already uses:
-two programs cannot read the same bot's messages (Arx would warn that "another program is reading this
-bot's messages" and keep Telegram for outgoing alerts only).
+two programs cannot read the same bot's messages. If another one reads them, someone else has the token: Arx raises a
+high alert on every channel (`another program is reading the messages of Arx's Telegram bot`), and `arx doctor` keeps
+saying it. **Renew the token:** in Telegram, open @BotFather, send `/revoke`, choose the bot and paste the new token into
+`sudo arx setup` (step 6). Until then, do not send codes in that chat.
 
 ### 9.3 Step 3: connect the bot to Arx
 
@@ -2301,15 +2307,25 @@ and closes that session. The account itself stays open.
   never the other sessions of the same account. A process an administrator started with `sudo -u <account>` keeps the
   administrator's login uid, so the administrator's address is never taken as the origin of that account's intrusion:
   Arx leaves the origin unknown rather than block whoever ran `sudo`.
-- The safety brake caps automatic actions per hour at three levels, and past the cap Arx only observes:
-  - per origin: at most 3 for the same unit, program or account (not for an attacker's IP: cutting it again
-    adds no risk, and every step of an attack from one IP is contained);
-  - per kind of action: 20 for the network (IPs, ports), 10 for processes, 6 for services, 6 for the rest;
-  - in total: 40.
+- The safety brake caps automatic actions per hour. Each actor (an account, a service, a container) has its own quota,
+  so what one spends the others do not pay:
+  - per actor and kind of action: 10 on processes, 20 on ports, 6 on services, 6 on the rest, and at most 3 of a kind
+    on the same unit or program;
+  - in total: 40 on the whole server, and one single actor never counts for more than 8 of them. Past the total, Arx
+    only observes;
+  - what comes from the network (blocking an address) has quotas of its own and never spends these.
 
-  Critical findings keep a small reserve at every level, and the brake re-arms by itself. Because each
-  kind has its own share, an attacker who makes noise from many IPs cannot use it up to blind the
-  containment of processes.
+  Critical findings keep a small reserve at every level, and the brake re-arms by itself.
+
+  **An actor that uses up its quota stays contained.** What it does next goes into one single containment of its own,
+  which grows with it and is undone at once (`arx undo <id>`): its flagged processes held or without network. If the
+  signs are unequivocal (a miner, a reverse shell, a memory-only program…), an ordinary account is also frozen whole
+  for 60 minutes: its sessions, what it has in cron, everything it runs. A Docker, Podman or nerdctl container is frozen
+  whole when whoever acts in it is the account that runs it. Never frozen whole: a service (only its flagged processes
+  stop; the service goes on), root, an account that administers the server or that has an administration session open,
+  a system account, the session Arx itself runs in, what you marked `out_of_bounds`, and whoever you already released.
+  Who the actor is comes from the kernel: an account's slice of cgroups, the container, the login session (it survives
+  `sudo` and `su`, and owns that account's cron jobs), the account of the process or its unit.
 - Slowing down a flood has its own hourly limit, so an attacker cannot use up the safety brake with
   cheap actions first.
 - An account cannot be locked if that would leave nobody able to administer the server.
@@ -3891,7 +3907,7 @@ hours and `/mute`, only critical ones.
 **The bot does not answer commands.** Control from the chat must be enabled (`arx setup`, step 6, "y"),
 Arx must be guarding (`systemctl status arx`), and you must write from the chat Arx detected. If the
 journal says "Another program is reading this bot's messages", another program uses the same bot
-token: create a bot only for Arx (section 9.2).
+token: renew it, and give Arx a bot of its own (section 9.2).
 
 **Every code is rejected.** Set your phone's clock to automatic, and the server's clock too
 (`timedatectl`). Each code works once: wait for the next one. After 3 wrong codes in a row, Arx makes you wait (30 s,
@@ -3913,8 +3929,9 @@ confined it. It keeps running. `sudo arx accept <id>` gives it back its network.
 **Something is blocked and I don't want to wait 60 minutes.** `sudo arx unblock <ip|id>`, then
 `sudo arx accept <id>` so it is not blocked again.
 
-**`⚠ SAFETY BRAKE active`.** 40 automatic actions in the last hour. Arx only alerts for now. Review
-`sudo arx status` and the incidents; it re-arms by itself.
+**`⚠ SAFETY BRAKE active`.** 40 automatic actions in the last hour, from several actors. Arx only alerts for now. Review
+`sudo arx status` and the incidents; it re-arms by itself. A line «hourly quota used up: actions on processes of account
+…» is different: that account alone used up its share, and it stays contained ([10.3](#103-guardrails)).
 
 **"Arx is losing events".** Something is flooding the server with new programs. The alert names
 who. If it is yours (a big build, a test), it is harmless; with `--enforce`, an unprivileged source

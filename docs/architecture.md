@@ -65,8 +65,9 @@ administrator's account with three classes including execution or impact, or an 
 never root or an unknown account. Containment: evidence copies from `/proc/<pid>/exe`; the account locked with its
 sessions closed and origin blocked (`contain_identity`), or, for a service account, its processes involved ended;
 persistence and privilege findings through the Tier 2 executor (quarantine, vault restore, setuid bit removed); the
-actor's pending decisions settled; one critical `intrusion` incident with the undo commands. At most 3 an hour
-(`intrusion_brake` after that). Then `decide_pending` executes what has waited more than `autonomy.decide_after_s`
+actor's pending decisions settled; one critical `intrusion` incident with the undo commands. At most 3 accounts an
+hour (the same one again counts once); the next one gets the reversible containment of its actor
+(`response/actors.py`) and an `intrusion_brake` incident. Then `decide_pending` executes what has waited more than `autonomy.decide_after_s`
 (60) for a normal or service account's process, persistence or setuid bit at high or critical. `autonomy.mode:
 assisted` turns both off.
 
@@ -101,8 +102,10 @@ again. Exceptions it learns need your explicit confirmation, are narrow and expi
 
 Guardrails that hold whoever decides: never your SSH port, PID 1, Arx itself, root, the last account that can
 administer the host, or an authenticated SSH session seen to persist. The safety brake counts what acts on the host
-itself by class (new ports, processes, services) and by origin (the same unit, program or account), with an overall
-ceiling and a reserve for critical findings. Blocking an attacker's address is counted apart, by the kind of proof:
+itself by class (new ports, processes, services) and by actor: the account, service or container that causes it, as the
+kernel tells it (its slice of cgroups, its container, its login uid, its uid, its unit). An overall ceiling, in which one
+actor counts for at most 8 of 40, and a reserve for critical findings complete it. Past its own quota an actor stays
+contained in one single record (`response/actors.py`), undone at once. Blocking an attacker's address is counted apart, by the kind of proof:
 failed logins that the system journal attributes to sshd, over a completed TCP connection, get a reversible /32 block
 with an expiry; what can be forged with SYN packets (a port scan, a connection flood) is counted on its own and never
 reaches an address the host trusts.

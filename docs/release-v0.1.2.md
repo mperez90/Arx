@@ -261,6 +261,12 @@ uninstall Arx. All three are fixed, together with how the channels authenticate.
   that file, and `sshd-session` or `python3.12` were not on the protected list. Arx now acts on the processes it saw
   (pid, birth and program); never a process of Arx; and a program in a system directory is left without network rather
   than suspended whole.
+- **The safety brake is per actor, and an actor that uses up its quota stays contained.** The hourly quotas belonged to
+  the whole server. Now each account, service or container has its own, and one alone never counts for more than 8 of the
+  40 of the server. What an actor does past its quota goes into one single containment of its own, undone at once; with
+  unequivocal signs, an ordinary account is frozen whole for an hour, and a container when whoever acts in it runs it.
+  Never a service, root, an account that administers the server or one with an administration session open. The cap of
+  three intrusions an hour counts accounts, not repetitions, and the next one is held in a reversible way meanwhile.
 - **Evidence no longer fills the disk.** One copy could be 1 GB, and the sweep after an intrusion could copy 4,000
   sparse files. A file taking more than 64 MB, or one that would take the vault over 2 GB, keeps only its hash and
   metadata in the vault. If it had to be removed, it now leaves its place without using one more byte of disk: into the
@@ -348,6 +354,9 @@ uninstall Arx. All three are fixed, together with how the channels authenticate.
   and a UUID used as a token. Addresses, paths, hashes, key fingerprints and ids are never hidden: on all the evidence
   of the field pilots, nothing that was not a secret changed. The data block sent to the model carries a random name per
   request, so nothing inside it can close it. Base64 is shown decoded and filtered.
+- **What one actor causes uses at most its share of the AI**: a quarter of each daily and hourly cap, the reserve
+  included, and a third of the automatic actions. Questions to the model, alerts and their buttons go by severity and by
+  turns.
 - **Pending ids no longer collide**: unique, matched by the full fingerprint, and the AI only runs the pending item of
   its own case. Items from before 0.1.2 whose short id was shared by two findings get their full fingerprint back from
   their own content, or from the sealed incident log.
@@ -457,6 +466,12 @@ every Arx.
   the page out is your call). A request to a recent script with a webshell signature is a webshell in use: the script
   goes to quarantine and the caller is blocked, only if the kernel saw that address really connect to the web ports;
   never a CDN, a trusted proxy (`web.trusted_proxies`), an internal or metadata address.
+- **Hosting with an account per site** (a PHP-FPM pool each, cPanel, Plesk, a service with its own user). The accounts of
+  the web and the roots it serves come from what runs and from the configuration it runs with, includes followed. In a
+  site's account, a script counts as written by the web server when a process of its unit wrote it; what you upload by
+  SFTP or FTP with that same account does not.
+- **Another program reading Arx's Telegram bot** (someone else has its token) is a high alert on every channel, with how
+  to renew it.
 - **A webshell can no longer get a visitor blocked.** The kernel tells which process wrote each part of the access log,
   also after rotation and through memory mappings: lines written by anything but root or the web server itself block
   nobody and raise `web_log_forged`.
