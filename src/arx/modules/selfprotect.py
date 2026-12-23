@@ -1626,7 +1626,9 @@ def _totp_ident() -> tuple[int, int] | None:
 
 def _drop_unlocked() -> None:
     """Los ficheros dejados aparte (gate-totp.json.locked-<conjunto>, y con él su llave de datos y tpm-auth.key: relevo)
-    cuyo conjunto ya no existe (tras reiniciar): su inodo ya no lo guarda nadie y se puede liberar."""
+    cuyo conjunto ya no existe (tras reiniciar): su inodo ya no lo guarda nadie y se puede liberar. rev-gatepin16 (V5):
+    antes de borrar un tpm-auth.key de antes, lo que aún esté sellado con él (el llavero de los cebos) se vuelve a sellar
+    con el de ahora."""
     from arx import tpmseal
     from arx.modules import bpflsm
     live = {os.path.basename(p) for p in bpflsm.secret_sets()}
@@ -1638,8 +1640,74 @@ def _drop_unlocked() -> None:
     for stem in (TOTP_FILE, TOTP_KEY_FILE, tpmseal.AUTH_FILE):
         for n in names:
             if n.startswith(f"{stem}.locked-") and n[len(f"{stem}.locked-"):] not in live:
+                if stem == tpmseal.AUTH_FILE and not _reseal_with_old_auth(base.with_name(n)):
+                    continue      # sin poder volver a sellarlo ahora (el TPM no contesta): otra vez, en otro arranque
                 with contextlib.suppress(OSError):
                     os.unlink(base.with_name(n))
+
+
+def _listing_set(path, sets) -> str | None:
+    """rev-gatepin16 (V4): el nombre del conjunto (de `sets`) que lista el inodo de esa ruta, o None."""
+    from arx.modules import bpflsm
+    ident = _path_ident(path)
+    if ident is None:
+        return None
+    for sp in sets:
+        try:
+            fd = bpflsm.obj_get(os.path.join(sp, "files"), bpflsm.BPF_F_RDONLY)
+        except OSError:
+            continue
+        try:
+            if bpflsm.file_listed(fd, ident[0], ident[1]):
+                return os.path.basename(sp)
+        except OSError:
+            pass
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    return None
+
+
+def _reseal_with_old_auth(old_path) -> bool:
+    """rev-gatepin16 (V5): lo sellado con el tpm-auth.key dejado aparte (el llavero de los cebos, que sella el gate para
+    el guardián), abierto con él y sellado otra vez con el de ahora. True si ya no queda nada que dependa de él (también
+    si no había nada, o si lo sellado no era con ese valor); False si el TPM no contesta y hay que volver a probar."""
+    from arx import tpmseal
+    from arx.modules import canaryecho
+    try:
+        old = Path(old_path).read_bytes()[:64]
+    except OSError:
+        return True
+    if len(old) != 32:
+        return True
+    ring = canaryecho._keys_path()
+    try:
+        blob = ring.read_bytes()
+    except OSError:
+        return True
+    if tpmseal.sealed_kind(blob) != "tpm2":
+        return True
+    try:
+        data = tpmseal.unseal(canaryecho.RING, blob, auth=old)
+    except tpmseal.SealUnavailable:
+        return False
+    except ValueError:
+        return True          # no era con ese valor (o ya se volvió a sellar): nada que hacer
+    try:
+        new = tpmseal.seal(canaryecho.RING, data, require_tpm=True)
+        tmp = ring.with_name(f".{ring.name}.{os.getpid()}.tmp")
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "wb") as f:
+            f.write(new)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, ring)
+    except tpmseal.SealUnavailable:
+        return False
+    except (OSError, ValueError) as e:
+        vitals.swallowed("selfprotect._reseal_with_old_auth", e)
+        return False
+    return True
 
 
 def _set_occupied(path: str) -> bool:
@@ -2396,10 +2464,14 @@ class Keeper:
         auth_aside = bool(stuck) and _auth_denied()
         key_aside = bool(stuck) and getattr(self, "_totp_key", None) is None   # la de ese fichero, que no abrió
         aside = [path] + ([_totp_key_path()] if key_aside else []) + ([tpmseal.auth_path()] if auth_aside else [])
+        sets = [p for p in bpflsm.secret_sets() if self.sec is None or p != self.sec.path]
         for p in aside if stuck else ():
             if p.exists():
+                # rev-gatepin16 (V4): con el nombre del conjunto que lista ese inodo (se borra cuando ESE ya no está); el
+                # primero ajeno podía ser uno vacante que se descarta enseguida, y el inodo, aún listado, se liberaba
+                owner = _listing_set(p, sets) or stuck[0]
                 with contextlib.suppress(OSError):
-                    os.rename(p, p.with_name(f"{p.name}.locked-{stuck[0]}"))
+                    os.rename(p, p.with_name(f"{p.name}.locked-{owner}"))
         if key_aside:
             self._totp_key = totp_data_key(create=True)   # y, con el valor de antes aparte, un tpm-auth.key nuevo
             self._totp_key_retry = False

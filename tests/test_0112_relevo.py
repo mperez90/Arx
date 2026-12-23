@@ -12,6 +12,7 @@ import os
 os.environ["ARX_LANG"] = "es"
 
 import sys  # noqa: E402
+import time  # noqa: E402
 import unittest  # noqa: E402
 from unittest import mock  # noqa: E402
 
@@ -116,6 +117,41 @@ class TheGateLeavesItsSetToTheLiveGuard(_Held):
         sec, slept = self._leave_seen_late("inactive")
         self.assertNotIn(NEW_GUARD, sec.who)
         self.assertEqual(slept, [])
+
+    def test_a_guard_just_started_is_resolved_again_not_taken_from_the_cache(self):
+        """Mutante r6: la respuesta «sin nadie» que el gate apuntó hace un momento se olvida al buscarlo otra vez."""
+        self.start()
+        sec = FakeSet()
+        sec.who = {OLD_GATE, OLD_GUARD}
+        self.k.sec = sec
+        with mock.patch.dict(selfprotect._unresolved, {"arx.service": time.monotonic()}, clear=True), \
+                mock.patch.dict(selfprotect._ambiguous, {}, clear=True), \
+                mock.patch.object(selfprotect, "_main_pid",
+                                  lambda unit, now=None: None if unit in selfprotect._unresolved else NEW_GUARD[0]), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, NEW_GUARD[2]) if pid == NEW_GUARD[0] else None), \
+                mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {"ActiveState": "activating"}), \
+                mock.patch.object(selfprotect, "refresh_soon", lambda: None), \
+                mock.patch.object(selfprotect.time, "sleep", lambda t: None):
+            self.k.leave_secrets(None)
+        self.assertIn(NEW_GUARD, sec.who)
+
+    def test_what_is_in_the_kernel_now_is_what_counts(self):
+        """Mutante r8: «who» se relee del núcleo antes de escribirlo: lo que ya no está (un relevo que se fue) no se
+        vuelve a poner."""
+        self.start()
+        from arx.modules import bpflsm as b
+        sec = FakeSet()
+        sec.who = {OLD_GATE, RELAY}
+        sec.fds = {"who": 77}
+        self.k.sec = sec
+        with mock.patch.object(b, "map_items", lambda fd, ks, vs, n=0: {b.who_key(*OLD_GATE): b"\1\0\0\0"}
+                               if fd == 77 else {}), \
+                mock.patch.object(selfprotect, "_main_pid", lambda unit, now=None: NEW_GUARD[0]), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: (1, NEW_GUARD[2]) if pid == NEW_GUARD[0] else None), \
+                mock.patch.dict(selfprotect._ambiguous, {}, clear=True):
+            self.k.leave_secrets(None)
+        self.assertIn(NEW_GUARD, sec.who)
+        self.assertNotIn(RELAY, sec.who, "el relevo que ya no estaba no vuelve")
 
     def test_the_round_registers_the_same_guard(self):
         """_sync_secrets y la salida usan el mismo criterio (_live_guard)."""
@@ -266,6 +302,69 @@ class TheWayOutWithTheTwelveWordsAlsoWithTheTpmKey(_Held):
             sets.clear()
             selfprotect._drop_unlocked()
         self.assertFalse(any(p.exists() for p in aside))
+
+
+class WhatIsSetAsideAndWhatDependedOnIt(_Held):
+    """rev-gatepin16: lo apartado lleva el nombre del conjunto que lista su inodo (V4), y lo sellado con el tpm-auth.key
+    apartado se vuelve a sellar con el nuevo antes de borrarlo (V5)."""
+
+    def test_named_after_the_set_that_lists_it(self):
+        self.held_and_scrubbed()
+        from arx.modules import bpflsm as b
+        d = config.state_dir()
+        sets = ["/sys/fs/bpf/arx-sec-1", "/sys/fs/bpf/arx-sec-2"]      # el primero, vacante; el segundo lo lista
+        ino = os.stat(d / selfprotect.TOTP_FILE).st_ino
+        with mock.patch.object(b, "secret_sets", lambda root=None: list(sets)), \
+                mock.patch.object(selfprotect.Keeper, "_secrets_expected", lambda k: False), \
+                mock.patch.object(selfprotect, "_auth_denied", lambda: False), \
+                mock.patch.object(selfprotect, "_path_ident", lambda p: (9, os.stat(p).st_ino)), \
+                mock.patch.object(b, "obj_get", lambda path, flags=0: 1 if "arx-sec-1" in path else 2), \
+                mock.patch.object(b, "file_listed", lambda fd, kdev, i: fd == 2 and i == ino), \
+                mock.patch.object(selfprotect.os, "close", lambda fd: None):
+            self.k.sec = None
+            self.k._totp_key = b"k" * 32
+            self.k.totp_wait, self.k.totp_wait_why = True, "kernel"
+            self.k._abandon_locked("mperez")
+        self.assertTrue((d / f"{selfprotect.TOTP_FILE}.locked-arx-sec-2").exists())
+        self.assertFalse((d / f"{selfprotect.TOTP_FILE}.locked-arx-sec-1").exists())
+
+    def _old_auth(self):
+        d = config.state_dir()
+        old = d / f"{tpmseal.AUTH_FILE}.locked-arx-sec-9"
+        old.write_bytes(b"o" * 32)
+        from arx.modules import canaryecho
+        ring = canaryecho._keys_path()
+        ring.parent.mkdir(parents=True, exist_ok=True)
+        ring.write_bytes(tpmseal.HEADER2 + b" tpm2\n{}")
+        return old, ring
+
+    def test_what_depended_on_the_old_value_is_sealed_again_before_it_goes(self):
+        self.start()
+        old, ring = self._old_auth()
+        opened = []
+
+        def unseal(name, blob, auth=None):
+            opened.append(auth)
+            return b"llavero"
+        with mock.patch.object(tpmseal, "unseal", unseal), \
+                mock.patch.object(tpmseal, "seal", lambda name, data, pcrs=None, require_tpm=False:
+                                  tpmseal.HEADER2 + b" tpm2\nnuevo:" + data), \
+                mock.patch.object(bpflsm, "secret_sets", lambda root=None: []):
+            selfprotect._drop_unlocked()
+        self.assertEqual(opened, [b"o" * 32], "con el valor de antes")
+        self.assertTrue(ring.read_bytes().endswith(b"nuevo:llavero"))
+        self.assertFalse(old.exists())
+
+    def test_with_the_tpm_not_answering_the_old_value_waits(self):
+        self.start()
+        old, ring = self._old_auth()
+        from arx.modules import bpflsm as b
+
+        def unseal(name, blob, auth=None):
+            raise tpmseal.SealUnavailable("ocupado")
+        with mock.patch.object(tpmseal, "unseal", unseal), mock.patch.object(b, "secret_sets", lambda root=None: []):
+            selfprotect._drop_unlocked()
+        self.assertTrue(old.exists(), "otra vez, en otro arranque")
 
 
 if __name__ == "__main__":
