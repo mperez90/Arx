@@ -89,7 +89,8 @@ class WhatAFileAsksFor(unittest.TestCase):
 
     def test_what_does_not_read_as_python(self):
         import warnings
-        for code in (b"print 'dos'\n", b"def (:\n", b"\x00", b"\xff\xfe", b"#coding: no-existe\nx=1", b"(" * 5000):
+        for code in (b"print 'dos'\n", b"def (:\n", b"\x00", b"\xff\xfe", b"#coding: no-existe\nx=1", b"(" * 5000,
+                     b"-" * 200_000 + b"1"):
             self.assertIsNone(pyimports.wanted(code), code[:20])
         self.assertEqual(pyimports.wanted("# -*- coding: latin-1 -*-\nimport a\nx = '\xe1'\n".encode("latin-1")).names, {"a"})
         with warnings.catch_warnings(record=True) as seen:
@@ -147,6 +148,8 @@ class WhatCounts(_Tree):
     def test_a_folder_without_init_is_imported_by_its_name(self):
         self.put("c/datos/x.py", "c/json/x.py")
         self.assertEqual(self.near("import datos.x\nimport json\n"), ["datos/x.py"])       # json, la de la biblioteca
+        self.put("c/hondo/mas/y.py")
+        self.assertEqual(self.near("import hondo.mas.y\n"), ["hondo/mas/y.py"], "sin nada suyo en el primer nivel")
 
     def test_what_is_called_like_a_library_whoever_imports_it(self):
         self.put("c/os.py", code="import resto\n")
@@ -160,7 +163,7 @@ class WhatCounts(_Tree):
 
     def test_everything_when_it_is_not_known(self):
         self.put("c/a.py", "c/ld.so", "c/b.pyc", "c/paq/__init__.py", "c/datos/x.py", "c/json/x.py", "c/vacio/nota.txt",
-                 "c/no-vale.py", "c/.oculto.py", "c/nota.txt", "c/hondo/mas/y.py")
+                 "c/no-vale.py", "c/.oculto.py", "c/nota.txt", "c/hondo/mas/y.py", "c/__pycache__/a.cpython-313.pyc")
         want = ["a.py", "b.pyc", "datos/x.py", "ld.so", "paq/__init__.py"]
         for name, code in (("dinámico", "exec(x)\n"), ("ilegible", "print 'dos'\n")):
             self.assertEqual(self.near(code), want, name)
@@ -220,6 +223,10 @@ class WhatCounts(_Tree):
         self.assertEqual(len(self.near("import m1, m2\n", limit=2)), 2)
         self.assertIsNone(self.near("import m1, m2, m3\n", limit=2))
         self.assertIsNone(self.near("import paq\n", limit=1))
+        self.put(*(f"c/ancho/d{i}/nota.txt" for i in range(30)), "c/ancho/__init__.py")
+        self.assertIsNone(self.near("import ancho\n", limit=20), "directorios sin nada que cargar: también son trabajo")
+        self.assertEqual(self.near("import ancho\n", limit=40), ["ancho/__init__.py"])
+        shutil.rmtree(os.path.join(self.d, "ancho"))
         self.assertIsNone(self.near("exec(x)\n", limit=41))
         self.assertEqual(len(self.near("exec(x)\n", limit=42)), 42)
 
@@ -244,6 +251,22 @@ class WhatCounts(_Tree):
             self.assertIn([os.path.join(self.d, "a.py"), None, None], self.whole)
         with mock.patch.object(fsworker, "_names", lambda p: None):
             self.assertIsNone(self.near())
+        names, sub = fsworker._names, os.path.join(self.d, "paq", "sub")
+        with mock.patch.object(fsworker, "_names", lambda p: None if p == sub else names(p)):       # se ve, y no se lista
+            self.near("import paq\n")
+        self.assertIn([sub, None, None], self.whole)
+
+    def test_what_is_too_long_to_be_read(self):
+        """No se analiza, y su resumen es el del fichero entero."""
+        self.put("c/a.py", code="import b\n" + "# largo\n" * 20)
+        self.put("c/b.py", "c/otro.py")
+        whole = hashlib.sha256(b"import b\n" + b"# largo\n" * 20).hexdigest()
+        self.assertEqual(self.near("import a\n"), ["a.py", "b.py"])
+        with mock.patch.object(fsworker, "SOURCE_CAP", 40):
+            self.assertEqual(self.near(), ["a.py", "b.py", "otro.py"])
+            self.assertEqual(self.whole[0][2], whole)
+            self.put("c/a.py", "c/copia.py", code="x = 1\n" + "# largo\n" * 20)
+            self.assertEqual(self.near(), ["a.py", "b.py", "otro.py"], "el propio guion")
 
 
 class TheFoldersOfADistribution(_Tree):

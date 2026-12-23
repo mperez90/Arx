@@ -340,7 +340,9 @@ class TheSessionManager(unittest.TestCase):
         self.cgroups[f"{self.UNIT}/init.scope"] = OWN_CG
         for name, kw in (("un programa de verdad", {"insns": 40}), ("vacío", {"insns": 1}), ("con un mapa", {"extra": {120: 9}}),
                          ("observada", {"enforce": False}), ("sin comprobar", {"nonadmin": False}),
-                         ("con otras cargas", {"before": load(insns=40)[1]})):
+                         ("con otras cargas", {"before": load(insns=40)[1]}),
+                         ("con otra pregunta, de otro padre", {"before": load(ppid=9)[1]}),
+                         ("con otra pregunta, con otras capacidades", {"before": load(caps=1 << 39)[1]})):
             got = self.drain(**kw)[0]
             self.assertNotIn("manager", got, name)
             self.assertNotIn("kinds", got, name)

@@ -786,10 +786,10 @@ class TheModulesNextToAScript(_Server):
         self.assertEqual(self.said(self.ev(PERL, "/usr/bin/rsnapshot"))["sev"], "high")
 
     def test_without_knowing_them_it_is_nobody(self):
+        self.content["/usr/bin/borg"] = "b"
         for unknown in (None, [["/usr/bin/otro.py", None, None]], [self.mod("/usr/bin/a.py"), ["/usr/bin/b", [1] * 5, None]]):
             self.near["/usr/bin/borg"] = unknown
             self.nobody(self.ev(PY, "/usr/bin/borg"), unknown)
-        self.content["/usr/bin/borg"] = "b"
         self.near["/usr/bin/borg"] = [self.mod("/usr/bin/a.py", at=int((T0 - 1) * 1e9))]
         self.assertIn("set", self.said(self.ev(PY, "/usr/bin/borg")))
         self.near["/usr/bin/borg"] = [self.mod("/usr/bin/a.py", at=int((T0 + 1) * 1e9))]
