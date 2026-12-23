@@ -305,6 +305,12 @@ def _print_verify(rep: dict) -> int:
     for p in (rep.get("problems") or [])[:30]:
         where = f"{p['file']}:" if p.get("file") else ""
         print(tr("  ✗ line {line}: {what}", line=f"{where}{p.get('line')}", what=printable(p.get("what"))))
+    for r in (rep.get("repaired") or [])[:30]:   # B3: dicho en claro, también con ✓
+        where = f"{r['file']}:" if r.get("file") else ""
+        print(tr("  ⓘ line {line}: its public seal certificate had left out {n} line(s) (seq {seqs}) that another "
+                 "version of Arx wrote; the certificate of line {by} names them, signed: certified from there",
+                 line=f"{where}{r.get('line')}", n=len(r.get("omitted") or []),
+                 seqs=", ".join(str(q) for q in (r.get("omitted") or [])[:12]), by=r.get("by_line")))
     if ok:
         print(tr("  ✓ the chain is intact") + ("" if rep.get("anchored") else
                                                 tr(" (with an anchor from off the server, the seals of every "
