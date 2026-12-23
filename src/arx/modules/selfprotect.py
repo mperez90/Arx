@@ -2759,6 +2759,7 @@ class Keeper:
         self.mg_why: str | None = None
         self.mod_unlocked_until = 0.0
         self.extra_fds = None                   # lo que el gate añade: los descriptores BPF del freno y del backend
+        self.fg = None                          # el gate: los interruptores del núcleo, puestos (ftguard.Guard)
         self.bt = None                          # rc11: quién hizo bind a cada puerto (bindtrace, B93)
         self.bt_why: str | None = None
         self.kc = None                          # 0.1.2 · cobertura-kernel: setuid, memoria, discos, agentes (kguard)
@@ -4504,6 +4505,14 @@ class Keeper:
         from arx.modules.selfprofile import section
         if cfg is not None:
             self.cfg = cfg
+        fg = getattr(self, "fg", None)
+        if fg is not None:                  # antes de cargar nada en esta vuelta
+            with section("keeper.switches"):
+                try:
+                    for e in fg.round(settings(self.cfg)["enabled"] or bool(self._arx_fds())):
+                        self._event("kernel_switch", **e)
+                except Exception as _err:  # noqa: BLE001 - los interruptores nunca tumban al gate
+                    vitals.swallowed("selfprotect.Keeper.sync", _err)
         with section("keeper.dns_watch"):
             try:
                 self._remember_dns_watch()
@@ -4571,6 +4580,9 @@ class Keeper:
             ok, why = bpflsm.available()
             if not ok:
                 self.why, self.why_code = why, "no_lsm"
+                return
+            if fg is not None and not fg.ok():
+                self.why, self.why_code = fg.why(), "switch"   # sin ellos no se carga nada; la vuelta siguiente, otra vez
                 return
             try:
                 with self.creating():
@@ -6081,6 +6093,7 @@ class Keeper:
                                 "keep": (getattr(self, "_cgview", None) or {}).get("since") is not None,
                                 "mounts": list(getattr(self.sg, "mounts_guarded", None) or []) if self.sg else []},
                      "slice_seal": getattr(self, "slice_seal", None),
+                     "switches": self.fg.status() if getattr(self, "fg", None) is not None else None,
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
@@ -11590,6 +11603,10 @@ def run(args) -> int:
         print(tr("  systemctl stop {v}", v=tr("refused (drop-in)") if st["dropin"] else tr("allowed")))
         print(tr("  kernel         {v}", v=tr("bpf-lsm: nobody outside Arx can kill or trace it") if st["kernel"] else
                  tr("not active: {why}", why=st["kernel_why"] or tr("the gate is not running"))))
+        from arx.modules import ftguard
+        gst = ask_gate({"op": "status"}) or {}
+        for line in ftguard.status_lines(gst):
+            print(line)
         if st["unlocked_until"]:
             print(tr("  window         open until {t} UTC", t=time.strftime("%H:%M", time.gmtime(st["unlocked_until"]))))
         from arx import accounts   # 0.1.2: quién comprueba las cuentas, y las que aún no tienen llave
@@ -11599,7 +11616,6 @@ def run(args) -> int:
                      "/etc/arx authorizes nothing", n=len(names)))
         elif accounts.exist():
             print(tr("  accounts       checked on this side, against the files (the gate is not running or holds none)"))
-        gst = ask_gate({"op": "status"}) or {}
         if gst.get("totp_held") or gst.get("totp_wait"):
             # verificación de 0c8abc4, puntos 2 y 4: lo que es verdad, también con la autoprotección apagada
             if not st["enabled"]:

@@ -372,6 +372,9 @@ def _sys(cmd: int, attr: bytes) -> int:
     nr = SYS_BPF.get(platform.machine())
     if nr is None:
         raise BpfError(0, f"bpf(2) number unknown for {platform.machine()}")
+    if cmd == BPF_PROG_LOAD:
+        from arx.modules import ftguard
+        ftguard.loadable(attr)     # los interruptores del núcleo que usa ese programa, puestos; si no, no se carga
     if _libc is None:
         _libc = ctypes.CDLL(None, use_errno=True)
         _libc.syscall.restype = ctypes.c_long

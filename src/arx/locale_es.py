@@ -11164,4 +11164,28 @@ ES = {
         "solo arx protect limits los escribe, y nunca los acepta tan bajos: mira quién escribió el estado del gate",
     " (done without an answer from the gate)":
         " (hecho sin respuesta del gate)",
+    # ftguard: los interruptores del núcleo que usan los programas de Arx
+    "/proc/sys is read-only here": "/proc/sys es de solo lectura aquí",
+    "the kernel refused the write": "el núcleo no admitió la escritura",
+    "this kernel no longer accepts it until the server restarts":
+        "este núcleo ya no lo admite hasta reiniciar el servidor",
+    "the value did not change": "el valor no cambió",
+    "restart the server": "reinicia el servidor",
+    "{key} is {value} and Arx could not set it to 1 ({why}): its kernel programs are not loaded":
+        "{key} está en {value} y Arx no pudo ponerlo en 1 ({why}): sus programas del núcleo no se cargan",
+    "{key} was {was}: Arx set it back to 1 (times: {n})": "{key} estaba en {was}: Arx lo volvió a poner en 1 (veces: {n})",
+    "Arx's kernel programs need it at 1; look at who changes it (sysctl, /etc/sysctl.d)":
+        "los programas de Arx en el núcleo lo necesitan en 1; mira quién lo cambia (sysctl, /etc/sysctl.d)",
+    "the gate goes on with fanotify; to load them again: {cmd}":
+        "el gate sigue con fanotify; para volver a cargarlos: {cmd}",
+    "⚠ gate: no kernel program is loaded ({why}): the gate goes on with fanotify":
+        "⚠ gate: no se carga ningún programa del núcleo ({why}): el gate sigue con fanotify",
+    "  kernel switch  ✗ {what}: {todo}": "  interruptor    ✗ {what}: {todo}",
+    "no kernel program of Arx is used here": "aquí Arx no usa ningún programa del núcleo",
+    "Arx keeps at 1 what its kernel programs need ({keys})":
+        "Arx mantiene en 1 lo que usan sus programas del núcleo ({keys})",
+    "log and alert outside the host; Arx sets it back to 1 by itself":
+        "registro y aviso fuera del equipo; Arx lo vuelve a poner en 1 por sí solo",
+    "Arx's kernel programs need it: whoever changes it is worth knowing":
+        "los programas de Arx en el núcleo lo usan: conviene saber quién lo cambia",
 }

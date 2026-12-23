@@ -302,6 +302,8 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
                         N_("an account's FUSE filesystem that root can enter may answer anything, or never answer")),
     "sensor_hung": (0, N_("log and alert"), True,
                     N_("Arx frees its own thread (or restarts itself); the filesystem's owner can mount it again")),
+    "kernel_switch": (0, N_("log and alert outside the host; Arx sets it back to 1 by itself"), True,
+                      N_("Arx's kernel programs need it: whoever changes it is worth knowing")),
     # decisión 0.1.2: con lockdown=integrity aprobado, lo que no cargaría tras reiniciar
     "boot_module_unsigned": (0, N_("log and alert"), True,
                              N_("signing the module or undoing the proposal before rebooting is your call")),

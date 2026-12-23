@@ -113,7 +113,7 @@ LEARNING_KINDS = frozenset({
     "disk_full", "disk_low", "sensor_down", "detector_failed", "state_corrupt", "log_flooded",
     "own_memory",   # su memoria cerca del tope
     # revisión de L1 (#7): el escudo del núcleo incompleto se avisa también al aprender
-    "kernel_shield_degraded",
+    "kernel_shield_degraded", "kernel_switch",
     # 0.1.2 · canarios (idea A): el eco externo de un cebo no depende de lo normal del servidor
     "canary_echo", "canary_echo_hijack", "canary_echo_stale", "canary_echo_key", "canary_echo_flooded",
     "canary_key_read"})
@@ -1609,8 +1609,8 @@ def _recovery_take() -> list[dict]:
 
 
 def _gate_findings() -> list[dict]:
-    from arx.modules import gate
-    return gate.findings() + gate.health_findings()
+    from arx.modules import ftguard, gate
+    return gate.findings() + gate.health_findings() + ftguard.local_findings()
 
 
 def sweep(base: dict, enforce: bool = False, include_suid: bool = True,

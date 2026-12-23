@@ -2473,6 +2473,11 @@ def _proc_start() -> int | None:
         return None
 
 
+def _switches_now(g: Gate) -> dict | None:
+    fg = getattr(getattr(g, "keeper", None), "fg", None)
+    return fg.status() if fg is not None else None
+
+
 def _save_status(g: Gate) -> None:
     """El estado (para `arx gate` y el guardián). Solo cuando cambia: la vida del gate la dice su pid y su arranque,
     no una escritura periódica (medido: 0,09 % de CPU en reposo con fsync cada 30 s). Con el disco en reposo (un
@@ -2485,7 +2490,7 @@ def _save_status(g: Gate) -> None:
            g.bpf is not None, g.bpf_why, len(g.kernel_cgroups()), getattr(g, "brake", None) is not None,
            getattr(g.bpf, "pinned", None), getattr(g, "bpf_pin_why", None), getattr(g, "bpf_beat_why", None),
            getattr(g, "brake_why", None), getattr(g, "brake_denied", 0),
-           g.apart.stamp() if getattr(g, "apart", None) is not None else None,
+           g.apart.stamp() if getattr(g, "apart", None) is not None else None, repr(_switches_now(g)),
            vitals.silenced_status(0)["total"].bit_length())   # 05-B R7: al doblarse lo apartado, no en cada uno
     if getattr(g, "_saved_sig", None) == sig:
         return
@@ -2510,6 +2515,7 @@ def _save_status(g: Gate) -> None:
             "no_processes": {"kernel": bool(_seccomp_state.get("on")), "why": _seccomp_state.get("why"),
                              "abi": _seccomp_state.get("abi"), "log": bool(_seccomp_state.get("log")),
                              "refused": sorted(_refused_where)[:20]},
+            "switches": _switches_now(g),
             "silenced": vitals.silenced_status(5)})
         if getattr(g, "apart", None) is not None:
             st["apart"] = g.apart.dump()
@@ -2538,7 +2544,7 @@ SESSION_EXEC_GAP_S = 30.0
 # Un exec de sesión desde un sitio escribible o una denegación despiertan al guardián al instante: lo decide arx-gate,
 # en otro proceso, y lo deja en gate_events.jsonl; aquí, un inotify sobre su directorio y una lectura de lo nuevo.
 WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"', b'"action": "pending"', b'"action": "bait"',
-                b'"action": "brake_denied"', b'"action": "kernel_code"')
+                b'"action": "brake_denied"', b'"action": "kernel_code"', b'"action": "kernel_switch"')
 _wake_state: dict = {"mode": "off", "wakes": 0}
 
 
@@ -2976,15 +2982,27 @@ def _gate_taken(pid: int) -> int:
     return GATE_TAKEN_EXIT
 
 
-def _verifier_only(cfg: dict | None) -> int:
+def _switches(cfg: dict | None):
+    """Los interruptores del núcleo que usan los programas de Arx, puestos antes de cargar ninguno (ftguard)."""
+    from arx.modules import ftguard, selfprotect
+    fg = ftguard.Guard()
+    if not fg.start(selfprotect.settings(cfg if cfg is not None else {})["enabled"]):
+        print(tr("⚠ gate: no kernel program is loaded ({why}): the gate goes on with fanotify", why=fg.why()),
+              flush=True)
+    return fg
+
+
+def _verifier_only(cfg: dict | None, fg=None) -> int:
     """Lo mínimo del gate cuando lo demás está apagado o no puede arrancar aquí: el socket de las cuentas y la
     autoprotección (si el núcleo la admite), con su vigía de systemd."""
     from arx.modules import selfprotect
     _barriers()                      # gatefix4, también aquí: ni la red de Python ni seccomp dejan crear un proceso
+    fg = fg if fg is not None else _switches(cfg)
     selfprotect.start_unit_cache()   # revisión de gatefix (9): systemd por D-Bus, en su hilo; el gate no lanza nada
     selfprotect.lock_memory()        # verificación de 0c8abc4: lo que guarda el gate (secretos, llaves) nunca al swap
     keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
                                 watch_path=str(config.state_dir() / "watch.json"))
+    keeper.fg = fg
     if not keeper.serve() and getattr(keeper, "taken_by", None) is not None:
         keeper.abandon()
         return _gate_taken(keeper.taken_by)
@@ -3272,6 +3290,7 @@ def run_service(cfg: dict | None = None) -> int:
         return 0
     sys.setswitchinterval(0.001)   # el bucle que contesta al kernel no espera 5 ms a que suelte el turno otro hilo
     _barriers()
+    fg = _switches(cfg)     # antes de los grupos de fanotify y de cualquier programa del núcleo
     g = Gate(cfg, mode)
     try:
         g.open()
@@ -3288,7 +3307,7 @@ def run_service(cfg: dict | None = None) -> int:
         except OSError as err:
             print(tr("⚠ gate: its state could not be written ({e})", e=err), flush=True)
         if keeps_verifier():
-            return _verifier_only(cfg)
+            return _verifier_only(cfg, fg)
         _sd_notify("READY=1")
         return 0
     keeper = None
@@ -3304,6 +3323,7 @@ def run_service(cfg: dict | None = None) -> int:
         keeper = selfprotect.Keeper(cfg if cfg is not None else selfprotect.gate_config(),
                                     watch_path=str(config.state_dir() / "watch.json"))
         g.keeper = keeper
+        keeper.fg = fg
         # los programas del freno y del backend también son de Arx: nadie fuera de Arx los pide por su id (modguard)
         keeper.writer_health = writer.health   # Q2: lo que el guardián tiene que saber del escritor, por el socket
         # (los enlaces del freno van aparte, en brake.links: se enganchan y se sueltan según haga falta)
@@ -4202,6 +4222,11 @@ def findings(events: list[dict] | None = None) -> list[dict]:
         if action == "kernel_code":   # rc10: el guardián de módulos (quién metió o intentó meter código en el kernel)
             from arx.modules import modguard
             for f in modguard.findings([e]):
+                groups[(f["fp_key"],)] = f
+            continue
+        if action == "kernel_switch":   # los interruptores del núcleo que usan los programas de Arx
+            from arx.modules import ftguard
+            for f in ftguard.findings([e]):
                 groups[(f["fp_key"],)] = f
             continue
         if action == "kcover":   # 0.1.2 · cobertura-kernel: setuid, memoria, discos montados, agentes (kguard)

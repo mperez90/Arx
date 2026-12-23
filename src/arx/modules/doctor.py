@@ -1161,6 +1161,21 @@ def check_kshield(c: dict) -> dict:
     return _check("kshield", OK, count)
 
 
+def check_kernel_switches(c: dict) -> dict:
+    """Los interruptores del núcleo que usan los programas de Arx (ftguard), según el gate."""
+    from arx.modules import ftguard, selfprotect
+    st = selfprotect.ask_gate({"op": "status"}) or {}
+    if not st:
+        return _check("switches", OK, tr("not checked: the gate does not answer (see the service check)"))
+    if st.get("switches") is None:
+        return _check("switches", OK, tr("no kernel program of Arx is used here"))
+    bad = ftguard.problems(st)
+    if bad:
+        return _check("switches", FAIL, "; ".join(t for t, _ in bad), bad[0][1])
+    return _check("switches", OK, tr("Arx keeps at 1 what its kernel programs need ({keys})",
+                                     keys=", ".join(sorted(st["switches"]))))
+
+
 def check_log_anchor(c: dict) -> dict:
     """0.1.2 · lim-confianza (L3-2): la pública del sello del registro está fuera del servidor desde el principio."""
     from arx.modules import extanchor
@@ -1307,7 +1322,7 @@ CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", c
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
-          ("tpm", check_tpm), ("kshield", check_kshield), ("dns_boot", check_dns_boot), ("samba", check_samba))
+          ("tpm", check_tpm), ("switches", check_kernel_switches), ("kshield", check_kshield), ("dns_boot", check_dns_boot), ("samba", check_samba))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

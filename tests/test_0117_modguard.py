@@ -188,6 +188,7 @@ class ProtectIdsCost(unittest.TestCase):
         self.mg.protect_ids([3, 4], now=1000.0)
         n = len(self.reads)
         with mock.patch.object(self.b, "_libc", mock.Mock(syscall=lambda *a: 7)), \
+                mock.patch("arx.modules.ftguard.loadable", lambda attr: None), \
                 mock.patch.dict(self.b.SYS_BPF, {self.b.platform.machine(): 321}):
             self.b._sys(self.b.BPF_PROG_LOAD, b"\0" * 8)      # un programa nuevo (otro objeto tras el mismo número)
         self.mg.protect_ids([3, 4], now=1002.0)
