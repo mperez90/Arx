@@ -2995,9 +2995,11 @@ class Keeper:
                     self._leave_to_guard(sec)
             if reason == "remove" and self._removed_with_permit():
                 # quitar Arx con el permiso ya usado y su paquete en marcha: el conjunto no guarda ya nada y queda
-                # vacante con el traspaso para el gate siguiente de este arranque (lo descarta ese gate al usarlo)
+                # vacante con el traspaso para el gate siguiente de este arranque (lo descarta ese gate al usarlo). El
+                # traspaso lleva el valor con que queda el contador: la época de la parada se cierra aquí, antes
                 from arx import tpmseal
                 from arx.modules import bpflsm
+                self._close_epoch()
                 nv = (tpmseal.nv_read() or 0) if tpmseal.available() else 0
                 try:
                     sec.set_files(set())
@@ -7073,16 +7075,7 @@ class Keeper:
         # sujetaba y el gate siguiente lo esperaba hasta reiniciar el servidor
         with contextlib.suppress(Exception):
             self.leave_secrets()             # verificación de 0c8abc4: según por qué se va (ver leave_secrets)
-        if getattr(self, "_auth_nv", None) is not None and not config.disk_resting():
-            # parada en orden: otra época del contador, así una copia del estado de esta vida ya no vale al volver
-            try:
-                from arx import tpmseal
-                self._auth_nv += 1
-                self._persist_auth()
-                tpmseal.state_commit({"tpm": {"nv": self._auth_nv}})
-            except Exception as _err:  # noqa: BLE001 - pararse nunca falla por esto
-                vitals.swallowed("selfprotect.Keeper.close", _err)
-                pass
+        self._close_epoch()
         if self.kc is not None:
             kc, self.kc = self.kc, None
             kc.close()
@@ -7106,6 +7099,21 @@ class Keeper:
                 self._server.close()
             except OSError:
                 pass
+
+    def _close_epoch(self) -> None:
+        """Parada en orden: otra época del contador, así una copia del estado de esta vida ya no vale al volver. Una
+        vez por parada (el traspaso de una retirada la cierra antes, para llevar el valor con que queda)."""
+        if getattr(self, "_epoch_closed", False) or getattr(self, "_auth_nv", None) is None or config.disk_resting():
+            return
+        self._epoch_closed = True
+        try:
+            from arx import tpmseal
+            self._auth_nv += 1
+            self._persist_auth()
+            tpmseal.state_commit({"tpm": {"nv": self._auth_nv}})
+        except Exception as _err:  # noqa: BLE001 - pararse nunca falla por esto
+            vitals.swallowed("selfprotect.Keeper.close", _err)
+
 
 def _user(uid) -> str | None:
     import pwd
