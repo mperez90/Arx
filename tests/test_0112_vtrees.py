@@ -33,7 +33,8 @@ OFF = {"d_inode": 48, "d_parent": 24, "i_ino": 64, "i_sb": 40, "s_dev": 16, "i_s
        "i_mode": 0, "f_mode": 20, "f_path": 16, "path_dentry": 8, "loginuid": 200, "task_sessionid": 204,
        "mkdir_dentry": 2, "mkdir_nargs": 4, "mkdir_ret_ptr": False, "vma_flags": 32, "vma_file": 136, "vmf_vma": 0,
        "d_flags": 4, "dcache_disconnected": 0x20, "f_inode": 40, "task_cred": 208, "cred_fsuid": 20,
-       "f_flags": 48, "bf_user_path": 72, "backing_file_tid": 4040, "kf_rdonly_cast": 5050}
+       "f_flags": 48, "bf_user_path": 72, "backing_file_tid": 4040, "kf_rdonly_cast": 5050,
+       "fmode_backing": 1 << 25}
 FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11,
        "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15, "vanc": 16, "vstop": 17, "vtbudget": 18}
 KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 16, 12: 8, 13: 24, 14: 8, 15: 4, 16: 16, 17: 8, 18: 4}
@@ -295,7 +296,7 @@ class Fs:
         """El fichero de respaldo que overlayfs pone en la proyección: f_path, el de su capa (`real`); user_path, el
         que se abrió (`user`)."""
         f = self.vm.alloc(128)
-        self.vm.put(f + OFF["f_mode"], 4, 0x3 | (kshield.FMODE_BACKING if backing else 0))
+        self.vm.put(f + OFF["f_mode"], 4, 0x3 | (OFF["fmode_backing"] if backing else 0) | 1 << 24)   # (otro bit)
         self.vm.put(f + OFF["f_path"] + OFF["path_dentry"], 8, real)
         self.vm.put(f + OFF["bf_user_path"] + OFF["path_dentry"], 8, user)
         v = self.vm.alloc(256)
@@ -686,7 +687,7 @@ class KernelConnection(unittest.TestCase):
              "bpf_lsm_file_open", "bpf_lsm_file_permission", "bpf_lsm_inode_unlink", "bpf_lsm_inode_rename",
              "bpf_lsm_inode_link", "bpf_lsm_path_truncate", "bpf_lsm_file_truncate", "bpf_rdonly_cast")
 
-    def btf(self, flags_enum=None):
+    def btf(self, flags_enum=None, fop_flags=False):
         import struct as st
         sys.path.insert(0, os.path.dirname(__file__))
         from test_060_bpflsm import BTFBuilder
@@ -701,6 +702,7 @@ class KernelConnection(unittest.TestCase):
         bb.struct_("cred", 200, [("uid", u64, 4 * 8), ("fsuid", u64, 20 * 8)])
         bb.struct_("path", 16, [("mnt", ptr, 0), ("dentry", ptr, 8 * 8)])
         self.bf_tid = bb.struct_("backing_file", 272, [("user_path", ptr, 256 * 8)])
+        bb.struct_("file_operations", 256, [("owner", ptr, 0)] + ([("fop_flags", u64, 8 * 8)] if fop_flags else []))
         if flags_enum is not None:
             bb.add("dentry_flags", 6, 1, 4, st.pack("<Ii", bb.s("DCACHE_DISCONNECTED"), flags_enum))
         proto = bb.add("", 13, 0, 0)
@@ -713,7 +715,8 @@ class KernelConnection(unittest.TestCase):
         off = kguard.offsets(self.btf())
         self.assertEqual((off["vma_flags"], off["vma_file"], off["vmf_vma"], off["d_flags"]), (32, 136, 0, 4))
         self.assertEqual(off["dcache_disconnected"], 0x20)    # sin el enum (hasta 6.12): el valor del núcleo
-        self.assertEqual(kshield.FMODE_BACKING, 1 << 25)      # include/linux/fs.h, de 6.6 a 6.12 (y EL9)
+        self.assertEqual(off["fmode_backing"], 1 << 25)       # include/linux/fs.h, de 6.6 a 6.11 (y EL9)
+        self.assertEqual(kguard.offsets(self.btf(fop_flags=True))["fmode_backing"], 1 << 24)   # desde 6.12
         self.assertEqual((off["f_flags"], off["task_cred"], off["cred_fsuid"]), (56, 1800, 20))
         self.assertEqual((off["bf_user_path"], off["backing_file_tid"]), (256, self.bf_tid))
         self.assertIsNotNone(off["kf_rdonly_cast"])

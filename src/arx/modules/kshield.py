@@ -187,6 +187,7 @@ def offsets(btf: b.BTF) -> dict:
            "vmf_vma": m("vm_fault", "vma"), "d_flags": m("dentry", "d_flags"), "f_flags": m("file", "f_flags"),
            "bf_user_path": m("backing_file", "user_path"), "backing_file_tid": btf.find(btf.KIND_STRUCT, "backing_file"),
            "kf_rdonly_cast": btf.find(btf.KIND_FUNC, "bpf_rdonly_cast"),
+           "fmode_backing": FMODE_BACKING_FOP if m("file_operations", "fop_flags") is not None else FMODE_BACKING_OLD,
            "dcache_disconnected": enum_values(btf, "dentry_flags").get("DCACHE_DISCONNECTED", DCACHE_DISCONNECTED),
            "s_magic": m("super_block", "s_magic"),
            "seals": m("shmem_inode_info", "seals"), "shmem_vfs": m("shmem_inode_info", "vfs_inode"),
@@ -856,7 +857,9 @@ VALUABLE_HOOKS = {"vt_unlink": ("bpf_lsm_inode_unlink", "dentry", 1), "vt_rename
                   "vt_ioctl": ("bpf_lsm_file_ioctl", "ioctl", 0),
                   "vt_link": ("bpf_lsm_inode_link", "link", 0)}
 VM_SHARED = 0x8
-FMODE_BACKING = 0x2000000         # f_mode: un fichero de respaldo (struct backing_file: overlayfs desde 6.6, y EL9)
+# f_mode: un fichero de respaldo (struct backing_file: overlayfs desde 6.6, y EL9). Desde 6.12, con fop_flags en
+# file_operations, los bits de f_mode se reordenaron: FMODE_BACKING pasó de 1 << 25 a 1 << 24.
+FMODE_BACKING_OLD, FMODE_BACKING_FOP = 1 << 25, 1 << 24
 # ioctl que cambian el contenido de un fichero sin pasar por file_permission, o borran un subvolumen entero:
 # (dirección | tipo | número, sin el tamaño). Sobre el propio fichero: como escribirlo. Los que intercambian o mueven
 # bloques entre dos ficheros (uno de ellos en sus argumentos): uno por llamada en un sistema de ficheros con árbol.
@@ -1105,7 +1108,8 @@ def _vt_record_created(off: dict, fds: dict, dirs: bool = False) -> list:
 
 
 def _vt_backing_ready(off: dict, fds: dict) -> bool:
-    return all(off.get(k) is not None for k in ("bf_user_path", "backing_file_tid", "kf_rdonly_cast", "f_mode")) \
+    return all(off.get(k) is not None for k in ("bf_user_path", "backing_file_tid", "kf_rdonly_cast", "f_mode",
+                                                 "fmode_backing")) \
         and fds.get("vsb") is not None
 
 
@@ -1117,7 +1121,7 @@ def _vt_mapped_dentry(off: dict, fds: dict) -> list:
     if not _vt_backing_ready(off, fds):
         return out
     return out + [
-        b.ldx_w(2, 1, off["f_mode"]), b.and_imm(2, FMODE_BACKING), ("jeq_imm", 2, 0, "bk_done"),
+        b.ldx_w(2, 1, off["f_mode"]), b.and_imm(2, off["fmode_backing"]), ("jeq_imm", 2, 0, "bk_done"),
         b.mov_imm(2, off["backing_file_tid"]), b.insn(0x85, 0, 2, 0, off["kf_rdonly_cast"]),   # (kfunc)
         ("jeq_imm", 0, 0, "bk_done"),
         b.ldx_dw(9, 0, off["bf_user_path"] + off["path_dentry"]), ("jeq_imm", 9, 0, "bk_done"),
