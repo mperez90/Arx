@@ -199,7 +199,10 @@ def _undo_text(a: dict) -> str | None:
                                 ver=printable(str(u.get("version")))),
         "install_version": lambda: tr("put the package {pkg} back to {ver}", pkg=printable(str(u.get("package"))),
                                       ver=printable(str(u.get("version")))),
-        "lock_account": lambda: tr("lock the account {name}", name=printable(str(u.get("account")))),
+        "lock_account": lambda: (tr("lock the account {name}: its password was changed and the one before cannot be "
+                                    "put back (give it a new one)", name=printable(str(u.get("account"))))
+                                 if u.get("password") else tr("lock the account {name}",
+                                                              name=printable(str(u.get("account"))))),
         "group_remove": lambda: tr("take {name} out of the group {group}", name=printable(str(u.get("account"))),
                                    group=printable(str(u.get("group")))),
         "group_add": lambda: tr("put {name} back in the group {group}", name=printable(str(u.get("account"))),
@@ -221,7 +224,15 @@ def plan(name: str, since: float | None = None, cfg: dict | None = None, now: fl
     if not NAME_RE.fullmatch(name or ""):
         out["refusal"] = tr("that is not an account name")
         return out
-    acts = [a for a in actionlog.read(name, since=since) if a.get("what") not in CONTEXT_ONLY and a.get("undo")]
+    acts = []
+    for a in actionlog.read(name, since=since):
+        if a.get("what") == "password_change" and not a.get("undo"):
+            # Arx never copies shadow: the password of before cannot be put back; the one of now is locked (the
+            # account needs a new one), and it is said
+            a = {**a, "undo": {"op": "lock_account", "account": (a.get("object") or {}).get("account"),
+                               "password": True}}
+        if a.get("what") not in CONTEXT_ONLY and a.get("undo"):
+            acts.append(a)
     every = actionlog.read(None, since=since)
     done = {x["id"] for x in (load().get(name) or {}).get("items") or [] if x.get("ok")}
     # by object: the first action of the account on it decides how it is put back; the others are its history
