@@ -8,29 +8,36 @@ dice de qué fichero, y de qué versión suya, es el resumen comprobado.
 De dónde sale el contenido comprobado, la primera vez que se ve cada versión de un fichero (al arrancar, en el barrido
 siguiente a una actualización o en su primera ejecución):
   · el resumen de su paquete (el `.md5sums` que selló pkgseal, o la cabecera firmada de rpm);
-  · si no casa o no es de ningún paquete, el disco, leído sin pasar por la caché (O_DIRECT).
+  · si no casa o no es de ningún paquete, el disco, leído sin pasar por la caché (O_DIRECT). Donde el sistema de
+    ficheros no lo admite (btrfs, ZFS), se saca el fichero de la caché y se lee otra vez.
 
 Los veredictos:
   · «ok»: es el comprobado.
   · «memory»: el sistema de ficheros no apuntó ningún cambio y el contenido es otro, o no es el que hay en el disco. Lo
     que corre no es el programa instalado: crítico. A quien no administra se le para el proceso y lo que lanzó (como a
-    una escalada sin razón, privwatch); a quien administra y a root, aviso.
-  · «package»: no es el de su paquete y el disco no se puede leer sin la caché (btrfs, ZFS, tmpfs). Crítico, aviso.
+    una escalada sin razón, privwatch); a quien administra y a root, aviso. Y el fichero se saca de la caché: la
+    ejecución siguiente lee el del disco. Si algún proceso lo tiene cargado y no sale, se reintenta en cada barrido.
+  · «package»: no es el de su paquete, y no se puede leer el disco sin la caché (tmpfs, o cargado por alguien donde no
+    hay O_DIRECT). Crítico, aviso.
   · «wait»: se está escribiendo o hay una transacción de paquetes a medias: se vuelve a mirar en el barrido siguiente.
   · «disk»: el disco tiene ese mismo contenido y no es el del paquete (un programa compilado aquí, uno cambiado): lo
     juzgan, como siempre, privwatch.verify_pending y el repaso de binarios críticos.
 
 De dónde salen las ejecuciones: el aviso de fanotify de cada exec (execfanwatch), que trae el fichero abierto aunque el
 proceso ya haya terminado, y el del conector cuando el proceso se hace root (privwatch), que llega con el programa ya
-cargado. En modo «prevent», además, el gate compara antes de que corra (Gate.handle_privileged) con lo comprobado aquí.
+cargado, y otra vez cuando pasa a serlo del todo (uid real 0). En modo «prevent», además, el gate compara antes de que
+corra (privgate) con lo comprobado aquí.
 
 Coste: un resumen por ejecución de esos programas, en un hilo propio: ni el exec ni los lectores del núcleo esperan. Las
 ejecuciones del mismo fichero que llegan mientras se resume otro comparten el resumen siguiente, que siempre empieza
-DESPUÉS de la última de ellas: no hay ningún intervalo sin comprobar.
+DESPUÉS de la última de ellas: no hay ningún intervalo sin comprobar. Cada cuenta tiene un cupo de lo que se resume por
+ella (Budget): pasado, sus ejecuciones de un programa de root esperan al resumen siguiente, que nunca se salta, y las de
+un set-uid suyo (que no da root) dejan de mirarse un rato, con un aviso. Lo comprobado de root va aparte de lo de los demás.
 """
 from __future__ import annotations
 
 import collections
+import ctypes
 import hashlib
 import mmap
 import os
@@ -48,8 +55,13 @@ MAX_BYTES = 1 << 30
 # retrase lo de root con ficheros propios
 OTHERS_MAX_BYTES = 16 << 20
 OTHERS_MAX = 32
-RUNS_MAX = 256             # ejecuciones de un mismo fichero esperando el mismo resumen (las demás se cuentan)
+RUNS_MAX = 4096            # ejecuciones de un mismo fichero esperando el mismo resumen: al llegar aquí ya no espera más
 KNOWN_MAX = 1024
+OTHERS_KNOWN_MAX = 64      # lo comprobado de otros dueños, en su propia lista: no saca a nada de root de la suya
+BUDGET_RATE = 32 << 20     # lo que se resume por cada cuenta, en bytes por segundo…
+BUDGET_BURST = 128 << 20   # …y de golpe
+BUDGET_MAX = 1024
+SKIPPED_TOLD_S = 86400.0   # de cada cuenta, un aviso al día
 CHANGING_S = 1800.0        # con una transacción de paquetes en curso, lo cambiado hace menos que esto espera
 CHANGED_S = 120.0          # y lo cambiado hace un instante, también sin ella (dpkg escribe su resumen al final)
 REFS_MAX = 256
@@ -59,12 +71,59 @@ RAN_S = 10.0               # lo que se recuerda qué ejecutó un proceso (el con
 _SHA_RE = re.compile(r"\A[0-9a-f]{64}\Z")
 
 _cond = threading.Condition()
-_queue: collections.OrderedDict = collections.OrderedDict()   # (dev, ino) → {fd, st, runs, more}
-_ran: collections.OrderedDict = collections.OrderedDict()     # pid → {birth, at, path, st} de su última ejecución
-_known: collections.OrderedDict = collections.OrderedDict()   # (dev, ino) → {stamp, sha256, path, how}
+_queue: collections.OrderedDict = collections.OrderedDict()   # (dev, ino) → {fd, st, runs}
+_later: collections.OrderedDict = collections.OrderedDict()   # lo mismo, de quien pasó su cupo; `due`: cuándo le toca
+_ran: collections.OrderedDict = collections.OrderedDict()     # pid → {birth, at, path, st, applies} de su última ejecución
+_known: collections.OrderedDict = collections.OrderedDict()   # (dev, ino) → {stamp, sha256, path, how}: lo que da root
+_theirs: collections.OrderedDict = collections.OrderedDict()  # lo mismo, de lo que da otra cuenta
+_stuck: dict = {}                                             # (dev, ino) → ruta: cambiado en memoria y no sale de ella
+_told: dict = {}                                              # cuenta → cuándo se dijo que se dejó de mirar lo suyo
 _thread: list = [None]
 _state = {"runs": 0, "digests": 0, "ok": 0, "memory": 0, "package": 0, "disk": 0, "wait": 0, "unread": 0, "dropped": 0,
-          "last_ms": None}
+          "cleaned": 0, "delayed": 0, "skipped": 0, "last_ms": None}
+
+
+class Budget:
+    """El cupo de cada cuenta: bytes que se pueden resumir por ella. Root no tiene."""
+    def __init__(self, rate: int = BUDGET_RATE, burst: int = BUDGET_BURST):
+        self.rate, self.burst = rate, burst
+        self.left: collections.OrderedDict = collections.OrderedDict()   # cuenta → (lo que le queda, cuándo)
+
+    def _now(self, account, now: float) -> float:
+        left, at = self.left.get(account, (self.burst, now))
+        return min(self.burst, left + max(0.0, now - at) * self.rate)
+
+    def wait(self, account: int | None, size: int, now: float) -> float:
+        """Los segundos que faltan para que a esa cuenta le quepa; 0.0 si ya le cabe."""
+        if account == 0:
+            return 0.0
+        return max(0.0, (min(size, self.burst) - self._now(account, now)) / self.rate)
+
+    def spend(self, account: int | None, size: float, now: float) -> None:
+        if account == 0:
+            return
+        self.left[account] = (max(0.0, self._now(account, now) - size), now)
+        self.left.move_to_end(account)
+        while len(self.left) > BUDGET_MAX:
+            self.left.popitem(last=False)
+
+    def share(self, accounts, size: int, now: float) -> None:
+        """Un resumen que sirve a varias cuentas, entre todas."""
+        for a in accounts:
+            self.spend(a, size / len(accounts), now)
+
+
+_budget = Budget()
+
+
+def account_of(pid: int, uid: int | None) -> int | None:
+    """A qué cuenta se le apunta lo que pide un proceso: la que inició la sesión (no la puede cambiar), aunque corra con
+    los números de otra (los de un contenedor suyo); sin sesión, su uid. Root, a nadie."""
+    if uid == 0:
+        return 0
+    from arx.modules import privwatch
+    login = privwatch._loginuid(pid, "/proc")
+    return login if login not in (None, 0) else uid
 
 
 # ── qué es un programa privilegiado ──────────────────────────────────────────
@@ -81,9 +140,9 @@ def privileged(st: os.stat_result, fd) -> bool:
 
 
 # ── leerlo ───────────────────────────────────────────────────────────────────
-def digest(fd: int, algos=("sha256",), limit: int = MAX_BYTES) -> dict[str, str] | None:
+def digest(fd: int, algos=("sha256",), limit: int = MAX_BYTES, tick=None) -> dict[str, str] | None:
     """{algoritmo: resumen} del fichero abierto, leído por la caché y de una sola pasada: todos son de los mismos bytes.
-    None si no se puede leer entero."""
+    None si no se puede leer entero. `tick`: se llama entre trozo y trozo (quien espera tiene un plazo)."""
     hs = {a: hashlib.new(a, usedforsecurity=False) for a in algos}
     off = 0
     try:
@@ -96,6 +155,8 @@ def digest(fd: int, algos=("sha256",), limit: int = MAX_BYTES) -> dict[str, str]
                 return None
             for h in hs.values():
                 h.update(data)
+            if tick is not None:
+                tick()
     except OSError:
         return None
     return {a: h.hexdigest() for a, h in hs.items()}
@@ -131,6 +192,70 @@ def disk_digest(fd: int, size: int) -> str | None:
         return None
     finally:
         os.close(dfd)
+
+
+def _resident(fd: int, size: int) -> int | None:
+    """Cuántas páginas del fichero hay en la caché del núcleo (mincore); None si no se puede saber."""
+    try:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.mmap.restype = ctypes.c_void_p
+        libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_long]
+        libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+        libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_void_p]
+        addr = libc.mmap(None, size, mmap.PROT_READ, mmap.MAP_SHARED, fd, 0)
+    except (OSError, AttributeError):
+        return None
+    if addr in (None, ctypes.c_void_p(-1).value):
+        return None
+    try:
+        vec = (ctypes.c_ubyte * ((size + mmap.PAGESIZE - 1) // mmap.PAGESIZE))()
+        return sum(v & 1 for v in vec) if libc.mincore(addr, size, vec) == 0 else None
+    finally:
+        libc.munmap(addr, size)
+
+
+def evict(fd: int, size: int) -> bool:
+    """Saca de la caché de páginas lo que haya de ese fichero: lo siguiente que se lea viene del disco. Lo que alguien
+    tiene cargado no sale. ¿Salió todo?"""
+    drop = getattr(os, "posix_fadvise", None)
+    if drop is None or not size:
+        return False
+    try:
+        drop(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+    except OSError:
+        return False
+    return _resident(fd, size) == 0
+
+
+def _unchanged(fd: int, st: os.stat_result) -> bool:
+    """¿Sigue siendo la misma versión de ese fichero? Se abre otra vez: en uno de red, eso pregunta al servidor en vez
+    de contestar con los atributos guardados."""
+    try:
+        again = os.open(f"/proc/self/fd/{fd}", os.O_RDONLY | getattr(os, "O_CLOEXEC", 0))
+    except OSError:
+        now = os.fstat(fd)
+    else:
+        try:
+            now = os.fstat(again)
+        finally:
+            os.close(again)
+    return (now.st_size, now.st_mtime_ns, now.st_ctime_ns) == (st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+
+
+def compare(fd: int, st: os.stat_result, sha: str, limit: int = MAX_BYTES, tick=None) -> tuple[str, str | None]:
+    """El contenido de ahora de un fichero abierto (`st`, su versión comprobada) contra su resumen. («ok», él); («clean»,
+    el que tenía): era otro, y fuera de la caché ya es el comprobado; («memory», el que tiene): sigue siendo otro;
+    («other», None): es otra versión del fichero, o no se puede leer."""
+    got = digest(fd, limit=limit, tick=tick)
+    if got is None:
+        return "other", None
+    if got["sha256"] == sha:
+        return "ok", sha
+    if not _unchanged(fd, st):
+        return "other", None   # lo reescribieron mientras se leía, o en el servidor
+    evict(fd, st.st_size)
+    again = digest(fd, limit=limit, tick=tick)
+    return ("clean" if again is not None and again["sha256"] == sha else "memory"), got["sha256"]
 
 
 def _path(fd: int) -> str:
@@ -174,58 +299,97 @@ def _changing(st: os.stat_result) -> bool:
     return bool(response._package_manager_running())
 
 
-def _remember(st: os.stat_result, stamp: str | None, sha: str, path: str, how: str) -> None:
+def _remember(st: os.stat_result, stamp: str | None, sha: str, path: str, how: str, applies: bool = True) -> None:
+    """`applies`: lo que da el fichero vale en su montaje (en uno nosuid, el de una imagen que montó una cuenta, no)."""
     if stamp is None:
         return   # recién cambiado: su firma aún no distingue dos versiones (statsig)
+    key, root = (st.st_dev, st.st_ino), st.st_uid == 0 and applies
+    book, cap = (_known, KNOWN_MAX) if root else (_theirs, OTHERS_KNOWN_MAX)
+    with _cond:
+        (_theirs if root else _known).pop(key, None)
+        book[key] = {"stamp": stamp, "sha256": sha, "path": path, "how": how, "root": root}
+        book.move_to_end(key)
+        while len(book) > cap:
+            book.popitem(last=False)
+
+
+def _checked(st: os.stat_result) -> dict | None:
+    """Lo comprobado de ese fichero, sea de quien sea."""
     key = (st.st_dev, st.st_ino)
     with _cond:
-        _known[key] = {"stamp": stamp, "sha256": sha, "path": path, "how": how, "root": st.st_uid == 0}
-        _known.move_to_end(key)
-        while len(_known) > KNOWN_MAX:
-            _known.popitem(last=False)
+        return _known.get(key) or _theirs.get(key)
 
 
 def judge(fd: int) -> dict:
     """{verdict, path, sha256, package, want} de lo que ese fichero abierto tiene ahora mismo."""
     st = os.fstat(fd)
     stamp = statsig.stamp(st)
-    with _cond:
-        known = _known.get((st.st_dev, st.st_ino))
-    same = known is not None and stamp is not None and known["stamp"] == stamp
-    got = digest(fd, ("sha256",) if same else ("sha256", "md5"), MAX_BYTES if st.st_uid == 0 else OTHERS_MAX_BYTES)
+    known = _checked(st)
+    limit = MAX_BYTES if st.st_uid == 0 else OTHERS_MAX_BYTES
     _state["digests"] += 1
+    if known is not None and stamp is not None and known["stamp"] == stamp:
+        how, sha = compare(fd, st, known["sha256"], limit)
+        out = {"path": known["path"], "sha256": sha}
+        if how == "ok":
+            return {**out, "verdict": "ok"}
+        if how == "other":
+            return {"path": _path(fd), "verdict": "wait"}
+        # el sistema de ficheros no apuntó ningún cambio desde que se comprobó, y el contenido es otro
+        return {**out, "verdict": "memory", "want": known["sha256"], "clean": how == "clean"}
+    got = digest(fd, ("sha256", "md5"), limit)
     if got is None:
         return {"verdict": "unread", "path": _path(fd)}
-    sha = got["sha256"]
-    if same and known["sha256"] == sha:
-        return {"verdict": "ok", "path": known["path"], "sha256": sha}
-    path = _path(fd)
+    sha, path = got["sha256"], _path(fd)
     out = {"path": path, "sha256": sha}
-    if same:
-        if statsig.stamp(os.fstat(fd)) != stamp:
-            return {**out, "verdict": "wait"}   # lo reescribieron mientras se leía: es otra versión
-        # el sistema de ficheros no apuntó ningún cambio desde que se comprobó, y el contenido es otro
-        return {**out, "verdict": "memory", "want": known["sha256"]}
+    from arx.modules import privwatch
+    applies = path.startswith(privwatch.SYSTEM_DIRS) or privwatch.suid_applies_fd(fd)
     pkg, want = _reference(path, st)
     out["package"] = pkg
     if want and any(got.get(algo) == value for algo, value in want):
-        _remember(st, stamp, sha, path, "package")
+        _remember(st, stamp, sha, path, "package", applies)
         return {**out, "verdict": "ok"}
     disk = disk_digest(fd, st.st_size)
     if disk is not None and disk != sha:
         # las dos lecturas no son del mismo instante: solo cuenta si nadie lo está escribiendo (O_DIRECT lleva antes al
         # disco lo que esté pendiente de escribir)
-        again, now = digest(fd), os.fstat(fd)
-        if again is None or again["sha256"] != sha or \
-                (now.st_size, now.st_mtime_ns, now.st_ctime_ns) != (st.st_size, st.st_mtime_ns, st.st_ctime_ns):
+        again = digest(fd)
+        if again is None or again["sha256"] != sha or not _unchanged(fd, st):
             return {**out, "verdict": "wait"}
-        return {**out, "verdict": "memory", "want": disk}
+        evict(fd, st.st_size)
+        return {**out, "verdict": "memory", "want": disk, "clean": (digest(fd) or {}).get("sha256") == disk}
     if want and _changing(st):
         return {**out, "verdict": "wait"}
+    if disk is None:   # sin O_DIRECT: fuera de la caché y otra lectura, que si no quedó nada en ella es la del disco
+        gone, again = evict(fd, st.st_size), digest(fd, limit=limit)
+        if again is None or not _unchanged(fd, st):
+            return {**out, "verdict": "wait"}
+        if again["sha256"] != sha:
+            return {**out, "verdict": "memory", "want": again["sha256"], "clean": True}
+        disk = sha if gone else None
     if want and disk is None:
         return {**out, "verdict": "package"}
-    _remember(st, stamp, sha, path, "disk" if disk is not None else "seen")
+    _remember(st, stamp, sha, path, "disk" if disk is not None else "seen", applies)
     return {**out, "verdict": "disk" if want else "ok"}
+
+
+def holders_of(path: str, limit: int = 5) -> list[int]:
+    """Los procesos que lo están ejecutando: mientras sigan, no sale de la caché."""
+    out = []
+    try:
+        st = os.stat(path)
+        pids = [int(x) for x in os.listdir("/proc") if x.isdigit()]
+    except OSError:
+        return []
+    for pid in sorted(pids):
+        try:
+            cur = os.stat(f"/proc/{pid}/exe")
+        except OSError:
+            continue
+        if (cur.st_dev, cur.st_ino) == (st.st_dev, st.st_ino):
+            out.append(pid)
+            if len(out) >= limit:
+                break
+    return out
 
 
 def finding(got: dict, who: str | None = None, denied: bool = False) -> dict:
@@ -235,17 +399,26 @@ def finding(got: dict, who: str | None = None, denied: bool = False) -> dict:
     if memory:
         detail = tr("{path} is not the program that was checked: the content the kernel runs changed and the file "
                     "system recorded no change", path=path)
+        if got.get("clean"):
+            detail += tr(" · Arx dropped it from memory and the kernel reads the one on the disk again")
+        elif got.get("clean") is False:
+            held = ", ".join(map(str, got.get("held") or [])) or "?"
+            detail += tr(" · it is still in memory because a process has it loaded (pid {pids})", pids=held)
         why = tr("this program gives root (or part of it) to whoever runs it, and nobody changes it that way for a "
-                 "good reason. Do not use it: update the kernel, reboot and compare it with its package")
+                 "good reason: only a kernel bug allows it. Update the kernel and reboot, and check the program with "
+                 "your package manager (reinstall it if it does not match)")
     else:
         detail = tr("{path} no longer matches what its package ({pkg}) installed", path=path, pkg=pkg)
         why = tr("this program gives root (or part of it) to whoever runs it; reinstall the package from your "
                  "distribution and find out who changed it")
     if denied:
-        detail += tr(" · Arx denied it to {who} before it ran", who=who or "?")
+        detail += tr(" · Arx denies it to every account, also to root, until it matches again: end the processes that "
+                     "have it loaded or reboot, and reinstall its package if it still does not match (first refused to "
+                     "{who})", who=who or "?")
     return {"kind": "system_binary_modified", "sev": "crit", "detail": detail, "why": why,
             "target": {"path": path, "package": pkg, "sha256": got.get("sha256"), "how": got["verdict"],
-                       **({"expected": got["want"]} if got.get("want") else {}), **({"denied": True} if denied else {})},
+                       **({"expected": got["want"]} if got.get("want") else {}), **({"denied": True} if denied else {}),
+                       **({"cleaned": bool(got["clean"])} if got.get("clean") is not None else {})},
             "fp_key": f"system_binary_modified|{path}" + ("|memory" if memory else "")}
 
 
@@ -295,8 +468,9 @@ def offer(fd: int, pid: int) -> bool:
     if born and pid in _ran:
         _ran[pid]["birth"] = born[1]
     _state["runs"] += 1
-    _submit(os.dup(fd), st, {"pid": pid, "birth": born[1] if born else None, "uid": status["uid"][0] if status else None,
-                             "ts": time.monotonic_ns()})
+    uid = status["uid"][0] if status else None
+    _submit(os.dup(fd), st, {"pid": pid, "birth": born[1] if born else None, "uid": uid, "ts": time.monotonic_ns(),
+                             "account": account_of(pid, uid)})
     return True
 
 
@@ -314,7 +488,7 @@ def _known_path(st: os.stat_result) -> str | None:
     """La ruta en la que se comprobó ese inodo: una actualización acaba de poner otro fichero en ella."""
     with _cond:
         known = _known.get((st.st_dev, st.st_ino))
-    return known["path"] if known and known["root"] else None
+    return known["path"] if known else None
 
 
 def ran(pid: int, birth: int, exe: str, wait: float = 0.1) -> os.stat_result | None:
@@ -349,21 +523,21 @@ def note(pid: int, birth: int, uid: int | None, ts: int, proc: str = "/proc") ->
     if not privileged(st, fd):   # ya ejecutó otra cosa: su aviso de exec trae el fichero
         os.close(fd)
         return False
-    return _submit(fd, st, {"pid": pid, "birth": birth, "uid": uid, "ts": ts or time.monotonic_ns()})
+    return _submit(fd, st, {"pid": pid, "birth": birth, "uid": uid, "ts": ts or time.monotonic_ns(),
+                            "account": account_of(pid, uid)})
 
 
 def prime(paths) -> int:
     """Desde el barrido: lo privilegiado que se conoce aquí, comprobado antes de que alguien lo ejecute. Solo se resume
-    la versión de un fichero que aún no se ha comprobado."""
+    la versión de un fichero que aún no se ha comprobado, y lo que se quedó cambiado en memoria."""
     n = 0
     for path in list(dict.fromkeys(paths))[:KNOWN_MAX]:
         try:
             st = os.lstat(path)
             if not privileged(st, path):
                 continue
-            with _cond:
-                known = _known.get((st.st_dev, st.st_ino))
-            if known is not None and known["stamp"] == statsig.stamp(st):
+            known = _checked(st)
+            if known is not None and known["stamp"] == statsig.stamp(st) and (st.st_dev, st.st_ino) not in _stuck:
                 continue
             fd = os.open(path, os.O_RDONLY | getattr(os, "O_CLOEXEC", 0) | getattr(os, "O_NOFOLLOW", 0)
                          | getattr(os, "O_NONBLOCK", 0))
@@ -377,7 +551,7 @@ def refs() -> list[list]:
     """[ruta, firma, sha256] de lo comprobado que es de root y está en su ruta del host: con esto el gate compara antes
     de que corra."""
     with _cond:
-        rows = [(k, dict(v)) for k, v in _known.items() if v["root"]]
+        rows = [(k, dict(v)) for k, v in _known.items()]
     out = []
     for (dev, ino), v in rows:
         try:
@@ -420,22 +594,112 @@ def _loop() -> None:
     while True:
         with _cond:
             while not _queue:
-                _cond.wait()
+                wait = min((j["due"] for j in _later.values()), default=None)
+                if wait is not None and wait <= time.monotonic():
+                    break
+                _cond.wait(None if wait is None else wait - time.monotonic())
         _drain()
+
+
+def _payers(job: dict) -> set:
+    return {r.get("account", r.get("uid")) for r in job["runs"]}
+
+
+def _over_budget(job: dict, now: float) -> float:
+    """Los segundos que faltan para que le quepa a alguna de las cuentas que lo ejecutaron; 0.0: se resume ahora, a cuenta
+    de las que tienen cupo. Lo del barrido y lo de root no esperan, ni una lista de ejecuciones ya llena."""
+    payers = _payers(job)
+    if not payers or 0 in payers or len(job["runs"]) >= RUNS_MAX:
+        return 0.0
+    size = min(job["st"].st_size, MAX_BYTES if job["st"].st_uid == 0 else OTHERS_MAX_BYTES)
+    waits = {a: _budget.wait(a, size, now) for a in payers}
+    ready = [a for a, w in waits.items() if not w]
+    if not ready:
+        return min(waits.values())
+    _budget.share(ready, size, now)
+    return 0.0
+
+
+def _put_off(job: dict, wait: float, now: float) -> bool:
+    """Quien pasó su cupo: lo de root espera a que le quepa (con todas sus ejecuciones, y las que lleguen); lo de otro
+    dueño no da root, y se deja. False: ya esperan demasiados ficheros, y este se resume ahora."""
+    key = (job["st"].st_dev, job["st"].st_ino)
+    if job["st"].st_uid == 0:
+        with _cond:
+            if len(_later) >= KNOWN_MAX:
+                return False
+            job["due"] = now + wait
+            _later[key] = job
+        _state["delayed"] += 1
+        return True
+    os.close(job["fd"])
+    _state["skipped"] += len(job["runs"])
+    for account in _payers(job):
+        if now - _told.get(account, -SKIPPED_TOLD_S) >= SKIPPED_TOLD_S:
+            if len(_told) >= BUDGET_MAX:
+                _told.clear()
+            _told[account] = now
+            from arx.modules import privwatch
+            privwatch._push(_skipped_finding(account, _path_of(job)))
+    return True
+
+
+def _path_of(job: dict) -> str:
+    known = _checked(job["st"])
+    return known["path"] if known else "?"
+
+
+def unchecked_finding(why: str | None, accounts: list[tuple[str, int]]) -> dict:
+    """Del gate: lo que contestó sin comparar porque no dio tiempo («load»), o que negó por cupo («quota»)."""
+    n, by = sum(k for _, k in accounts), ", ".join(f"{who} ({k})" for who, k in accounts[:5])
+    if why == "quota":
+        detail = tr("Arx denied {n} runs of programs that give root or part of it: the account asked for more than what "
+                    "can be read again for one account: {accounts}", n=n, accounts=by)
+        reason = tr("nothing legitimate runs them that fast: look at what that account is running")
+    else:
+        detail = tr("{n} runs of programs that give root or part of it went ahead before Arx could compare them, "
+                    "because the server was too busy: {accounts}", n=n, accounts=by)
+        reason = tr("Arx compares them just the same while they run. If it repeats, look at what is using the disk or "
+                    "the processor (arx doctor counts it)")
+    return {"kind": "privileged_unchecked", "sev": "med", "detail": detail, "why": reason,
+            "target": {"why": why, "n": n, "accounts": dict(accounts[:5])}, "fp_key": f"privileged_unchecked|{why}"}
+
+
+def _skipped_finding(account: int | None, path: str) -> dict:
+    from arx.modules import privwatch
+    who = privwatch._name(account) if account is not None else None
+    who = who or (str(account) if account is not None else "?")
+    return {"kind": "privileged_unchecked", "sev": "low",
+            "detail": tr("account {who} runs its own set-uid programs so often that Arx is not reading all of them again "
+                         "({path})", who=who, path=path),
+            "why": tr("those programs do not give root: they only give the powers of their owner"),
+            "target": {"account": who, "path": path}, "fp_key": f"privileged_unchecked|own|{who}"}
 
 
 def _drain() -> int:
     """Lo encolado hasta ahora. Lo que llegue mientras se resume, aunque sea el mismo fichero, es de la vuelta
     siguiente: su resumen empieza después de su ejecución."""
+    now = time.monotonic()
     with _cond:
+        for key, job in _queue.items():
+            late = _later.pop(key, None)
+            if late is not None:
+                job["runs"] = late["runs"] + job["runs"]
+                os.close(late["fd"])
         batch = list(_queue.values())
         _queue.clear()
+        for key in [k for k, j in _later.items() if j["due"] <= now]:
+            batch.append(_later.pop(key))
     # lo ejecutado antes que lo del barrido; lo de root primero, y de menor a mayor: un fichero enorme no retrasa a sudo
     batch.sort(key=lambda j: (not j["runs"], j["st"].st_uid != 0, j["st"].st_size))
     swept = [j for j in batch if not j["runs"]]
     for job in batch:
         if len(swept) > 1 and job is swept[0]:
             _ask_owners(swept)
+        now = time.monotonic()
+        wait = _over_budget(job, now)
+        if wait and _put_off(job, wait, now):
+            continue
         try:
             _check(job)
         except Exception as _err:  # noqa: BLE001 - uno que falle no deja sin comprobar los demás
@@ -457,9 +721,13 @@ def _ask_owners(jobs: list[dict]) -> None:
 def _check(job: dict) -> dict:
     start = time.monotonic_ns()
     got = judge(job["fd"])
-    verdict = got["verdict"]
+    verdict, key = got["verdict"], (job["st"].st_dev, job["st"].st_ino)
     _state[verdict] += 1
     _state["last_ms"] = round((time.monotonic_ns() - start) / 1e6, 3)
+    if verdict == "memory" and not got["clean"]:
+        _stuck[key] = got["path"]
+    elif verdict != "unread":
+        _stuck.pop(key, None)
     if verdict not in ("memory", "package"):
         return got
     from arx.modules import privwatch
@@ -469,22 +737,24 @@ def _check(job: dict) -> dict:
                 privwatch.content_elevation(run["pid"], run["birth"], got["path"], run["uid"], run["ts"])
             except Exception as _err:  # noqa: BLE001 - uno que falle no deja sin parar a los demás
                 vitals.swallowed("privcontent._check", _err)
+        _state["cleaned"] += got["clean"]
+        if not got["clean"]:
+            got["held"] = holders_of(got["path"])
     privwatch._push(finding(got))
     return got
 
 
 def status() -> dict:
     with _cond:
-        return {**_state, "known": len(_known), "waiting": len(_queue)}
+        return {**_state, "known": len(_known), "waiting": len(_queue) + len(_later), "stuck": sorted(_stuck.values())}
 
 
 def reset() -> None:
     """Para las pruebas: todo a cero."""
     with _cond:
-        for job in _queue.values():
+        for job in (*_queue.values(), *_later.values()):
             os.close(job["fd"])
-        _queue.clear()
-        _known.clear()
-        _ran.clear()
+        for kept in (_queue, _later, _known, _theirs, _ran, _stuck, _told, _budget.left):
+            kept.clear()
         for k in _state:
             _state[k] = None if k == "last_ms" else 0

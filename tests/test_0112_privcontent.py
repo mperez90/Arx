@@ -45,10 +45,12 @@ class Base(unittest.TestCase):
         self.addCleanup(pc.reset)
         self.pkg = {}            # ruta → {(algoritmo, resumen)}
         self.disk = lambda fd, size: None
+        self.evict = lambda fd, size: False      # lo que hace sacarlo de la caché; ¿no quedó nada en ella?
         self.busy = False
         for target, name, new in (
                 (pc, "_path", lambda fd: self.paths.get(os.fstat(fd).st_ino, "?")),
                 (pc, "disk_digest", lambda fd, size: self.disk(fd, size)),
+                (pc, "evict", lambda fd, size: self.evict(fd, size)),
                 (pc, "_start", lambda: None),
                 (provenance, "package_of", lambda p: "demo" if p in self.pkg else None),
                 (provenance, "expected_digests", lambda p, pkg: self.pkg.get(p)),
@@ -437,16 +439,15 @@ class Sweep(Base):
 
     def test_what_the_gate_receives(self):
         path = self.program()
-        real = os.stat
-        with mock.patch.object(pc, "_known", pc._known):
-            st = real(path)
-            pc._remember(st, statsig.stamp(st), "a" * 64, path, "package")
-            self.assertEqual(pc.refs(), [] if st.st_uid else [[path, statsig.stamp(st), "a" * 64]])
-            pc._known[(st.st_dev, st.st_ino)]["root"] = True
-            self.assertEqual(pc.refs(), [[path, statsig.stamp(st), "a" * 64]])
-            os.chmod(path, 0o4711)                      # otra versión: no va hasta que se compruebe
-            pc._known[(st.st_dev, st.st_ino)]["stamp"] = "old"
-            self.assertEqual(pc.refs(), [])
+        st = os.stat(path)
+        for uid, applies, sent in ((1000, True, False), (0, False, False), (0, True, True), (0, False, False),
+                                   (0, True, True)):     # lo que da otra cuenta, o en su montaje no da nada, no va
+            pc._remember(mock.Mock(st_dev=st.st_dev, st_ino=st.st_ino, st_uid=uid), statsig.stamp(st), "a" * 64, path,
+                         "package", applies)
+            self.assertEqual(pc.refs(), [[path, statsig.stamp(st), "a" * 64]] if sent else [], (uid, applies))
+            self.assertEqual(len(pc._known) + len(pc._theirs), 1)
+        pc._known[(st.st_dev, st.st_ino)]["stamp"] = "old"           # otra versión: no va hasta que se compruebe
+        self.assertEqual(pc.refs(), [])
         good = ["/usr/bin/su", "1:2:3:4:5", "b" * 64]
         self.assertEqual(pc.parse_refs([good, ["rel", "s", "b" * 64], ["/x", "s", "zz"], ["/y", 3, "b" * 64], "no"]),
                          {"/usr/bin/su": ("1:2:3:4:5", "b" * 64)})
@@ -559,23 +560,53 @@ class GateSide(Base):
         self.assertEqual(g.mark_privileged(), 1)
         self.assertEqual([c[0][1] for c in g.libc.fanotify_mark.call_args_list], [gate.FAN_MARK_ADD])
 
-    def test_the_checked_content_runs(self):
+    def held(self, g, path, uid=2000):
+        """Lo que se contesta al exec de `path`, por el hilo que lo compara."""
+        fd = os.open(path, os.O_RDONLY)
+        g._respond.reset_mock()
+        with mock.patch.object(gate, "_uid", return_value=uid), \
+                mock.patch.object(g.privcheck, "_alive", return_value=True):
+            self.assertIs(g.handle_privileged(fd, 4242), gate.HELD)
+        g._respond.assert_not_called()                                  # el bucle no espera a nada
+        self.assertTrue(g.privcheck._turn(0))
+        (got, allow), = [c[0] for c in g._respond.call_args_list]
+        self.assertEqual(got, fd)
+        with self.assertRaises(OSError):                                # contestado, y soltado
+            os.fstat(fd)
+        return allow
+
+    def test_the_checked_content_runs_and_another_does_not_whoever_runs_it(self):
+        path = self.program()
+        g = self.gate()
+        g.keeper.privileged = self.refs(path)
+        g.mark_privileged()
+        for uid in (2000, 1000, 0, None):       # root y quien administra, igual que los demás
+            self.assertTrue(self.held(g, path, uid), uid)
+        self.assertEqual(list(g.queue), [])
+        ref = g.privileged[(os.stat(path).st_dev, os.stat(path).st_ino)]
+        g.privileged = {k: (path, ref[1], "0" * 64) for k in g.privileged}
+        for uid in (2000, 1000, 0):
+            self.assertFalse(self.held(g, path, uid), uid)
+        plain = os.open(self.program("ls", mode=0o755), os.O_RDONLY)
+        self.addCleanup(os.close, plain)
+        self.assertFalse(g.handle_privileged(plain, 4242))              # lo decide `handle`, como siempre
+
+    def test_what_is_not_compared_is_answered_at_once(self):
         path = self.program()
         g = self.gate()
         g.keeper.privileged = self.refs(path)
         g.mark_privileged()
         fd = os.open(path, os.O_RDONLY)
         self.addCleanup(os.close, fd)
-        for uid, reads in ((2000, 1), (1000, 0), (0, 0), (None, 0)):   # quien administra y root, sin esperar
-            with mock.patch.object(gate, "_uid", return_value=uid), \
-                    mock.patch.object(pc, "digest", wraps=pc.digest) as digest:
-                self.assertTrue(g.handle_privileged(fd, 4242))
-            self.assertEqual(digest.call_count, reads, uid)
-        self.assertEqual([c[0][1] for c in g._respond.call_args_list], [True] * 4)
-        self.assertEqual(list(g.queue), [])
-        plain = os.open(self.program("ls", mode=0o755), os.O_RDONLY)
-        self.addCleanup(os.close, plain)
-        self.assertFalse(g.handle_privileged(plain, 4242))              # lo decide `handle`, como siempre
+        with mock.patch.object(gate, "_uid", side_effect=ValueError):
+            self.assertIs(g.handle_privileged(fd, 4242), True)
+        g.mode = "observe"
+        self.assertIs(g.handle_privileged(fd, 4242), True)
+        g.mode = "prevent"
+        g.privileged = {k: (path, "otra versión", "0" * 64) for k in g.privileged}
+        self.assertIs(g.handle_privileged(fd, 4242), True)
+        self.assertEqual([c[0] for c in g._respond.call_args_list], [(fd, True)] * 3)
+        self.assertEqual(self.gate().privcheck, None)                   # sin nada marcado, ni el hilo ni su módulo
 
     def test_the_loop_asks_it_before_the_zones(self):
         path, plain = self.program(), self.program("ls", mode=0o755)
@@ -590,36 +621,50 @@ class GateSide(Base):
             os.write(w, b"x")
             efd = os.open(p, os.O_RDONLY)
             with mock.patch.object(gate, "parse", return_value=[(gate.FAN_OPEN_EXEC_PERM, efd, 4242)]), \
-                    mock.patch.object(gate, "_uid", return_value=0), mock.patch.object(g, "handle") as handle:
+                    mock.patch.object(gate, "_uid", return_value=0), mock.patch.object(g, "handle") as handle, \
+                    mock.patch.object(g.privcheck, "_alive", return_value=True):
                 g.loop_once()
             self.assertEqual(handle.call_count, zones, p)
+            if zones:
+                with self.assertRaises(OSError):
+                    os.fstat(efd)
+            else:
+                os.fstat(efd)                                   # lo suelta quien contesta
+                g.privcheck._turn(0)
 
     def test_a_file_rewritten_while_it_is_read_is_allowed(self):
         path = self.program()
         g = self.gate()
         g.keeper.privileged = self.refs(path)
         g.mark_privileged()
-        fd = os.open(path, os.O_RDONLY)
-        self.addCleanup(os.close, fd)
 
-        def rewritten(efd, limit=0):
+        def rewritten(efd, **k):
             os.utime(path, ns=(1, 1))
             return {"sha256": "0" * 64}
-        with mock.patch.object(gate, "_uid", return_value=2000), mock.patch.object(pc, "digest", rewritten):
-            self.assertTrue(g.handle_privileged(fd, 4242))
-        g._respond.assert_called_with(fd, True)
+        with mock.patch.object(pc, "digest", rewritten):
+            self.assertTrue(self.held(g, path))
 
     def test_what_cannot_be_read_is_allowed(self):
         path = self.program()
         g = self.gate()
         g.keeper.privileged = self.refs(path)
         g.mark_privileged()
+        with mock.patch.object(pc, "digest", return_value=None):
+            self.assertTrue(self.held(g, path))
+
+    def test_on_leaving_it_is_answered_before_the_group_goes(self):
+        path = self.program()
+        g = self.gate()
+        g.keeper.privileged = self.refs(path)
+        g.mark_privileged()
+        g.fd, order = 77, []
+        g._respond = lambda efd, allow: order.append((g.fd, allow))
         fd = os.open(path, os.O_RDONLY)
-        self.addCleanup(os.close, fd)
-        for digest in (mock.Mock(return_value=None), mock.Mock(side_effect=ValueError)):
-            with mock.patch.object(gate, "_uid", return_value=2000), mock.patch.object(pc, "digest", digest):
-                self.assertTrue(g.handle_privileged(fd, 4242))
-            g._respond.assert_called_with(fd, True)
+        with mock.patch.object(gate, "_uid", return_value=5), mock.patch.object(g.privcheck, "_alive", return_value=True):
+            g.handle_privileged(fd, 4242)
+        with mock.patch.object(gate, "allow_pending", return_value=0), mock.patch.object(gate.os, "close"):
+            g.release()
+        self.assertEqual(order, [(77, True)])
 
 
 @unittest.skipUnless(sys.platform.startswith("linux"), "O_DIRECT y /proc de Linux")

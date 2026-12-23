@@ -129,7 +129,7 @@ AVALANCHE_UNITS = 3            # …de al menos tantos servicios o contenedores:
 AVALANCHE_S = 60               # rompió todo), no un atacante en un servicio repitiendo su exec (revisión de seguridad)
 AVALANCHE_EACH = 8             # lo que cuenta como mucho cada uno: algo general son varios con varias
 HASH_MAX_BYTES = 32 * 1024 * 1024
-PRIVILEGED_MAX_BYTES = 32 * 1024 * 1024   # más grande, lo comprueba solo el guardián (en paralelo): aquí se espera
+HELD = "held"                  # la respuesta la da otro hilo, y con ella suelta el descriptor (privgate)
 OBSERVE_DAYS = 7
 WEEK_S = OBSERVE_DAYS * 86400.0
 APART_EACH = 64                # programas distintos que se apuntan de cada servicio de otro slice en su semana…
@@ -966,6 +966,7 @@ class Gate:
         self.canaries: set[tuple[int, int]] = set()  # rc8: (dispositivo, inodo) de cada cebo marcado
         self.privileged: dict[tuple[int, int], tuple[str, str, str]] = {}  # (dev, ino) → (ruta, firma, sha256)
         self.privileged_from: tuple | None = None    # de qué lista y qué modo salieron esas marcas
+        self.privcheck = None                        # quien los compara y contesta (privgate.Checker), con alguno marcado
         self.brake = None                         # rc9 (3c): el freno en el núcleo (kbrake.Brake), si se puede
         self.brake_why: str | None = None
         self.brake_denied = 0
@@ -1287,13 +1288,20 @@ class Gate:
                 continue
             if (st.st_dev, st.st_ino) == key:
                 self.libc.fanotify_mark(self.fd, FAN_MARK_REMOVE, FAN_OPEN_EXEC_PERM, AT_FDCWD, path.encode())
+        if want and self.privcheck is None:
+            from arx.modules import privgate
+            self.privcheck = privgate.Checker(lambda efd, allow: self._respond(efd, allow), self._note)
         self.privileged = want
         return len(want)
 
-    def handle_privileged(self, efd: int, pid: int) -> bool:
-        """El exec de un programa que da poderes. Root y quien administra pasan sin más; para los demás se resume su
-        contenido (como lo va a leer el núcleo) y, si no es el comprobado, se niega. False si ese fichero no es uno de
-        esos: lo decide `handle`."""
+    def _note(self, row: dict) -> None:
+        self.queue.append(row)
+        self.written.set()
+
+    def handle_privileged(self, efd: int, pid: int):
+        """El exec de un programa que da poderes, lo ejecute quien lo ejecute: se resume su contenido (como lo va a leer
+        el núcleo) y, si no es el comprobado, se niega. Lo hace y lo contesta otro hilo (HELD: `efd` es ya suyo). False
+        si ese fichero no es uno de esos: lo decide `handle`. True: contestado."""
         try:
             st = os.fstat(efd)
         except OSError:
@@ -1301,30 +1309,17 @@ class Gate:
         ref = self.privileged.get((st.st_dev, st.st_ino))
         if ref is None:
             return False
-        self.pending_since = time.monotonic()
-        deny, uid, got = False, None, None
-        try:
-            uid = _uid(pid)
-            known = self.policy.admins
-            if self.mode == "prevent" and uid not in (None, 0) and (uid not in known if known is not None
-                                                                    else who(pid)["kind"] != "session"):
-                from arx.modules import privcontent
-                path, stamp, sha = ref
-                if statsig.stamp(st) == stamp:
-                    got = privcontent.digest(efd, limit=PRIVILEGED_MAX_BYTES)
-                    # reescrito mientras se leía es otra versión: la comprueba el guardián
-                    deny = got is not None and got["sha256"] != sha and statsig.stamp(os.fstat(efd)) == stamp
-        except Exception as _err:  # noqa: BLE001 - lo que no se puede saber, se permite (y lo mira el guardián)
-            vitals.swallowed("gate.Gate.handle_privileged", _err)
-            deny = False
-        self._respond(efd, not deny)
-        self.pending_since = 0.0
         self.counts["privileged"] += 1
-        if deny:
-            self.counts["denied"] += 1
-            self.queue.append({"at": time.time(), "action": "content_denied", "path": ref[0], "pid": pid, "uid": uid,
-                               "sha256": got["sha256"], "expected": ref[2]})
-            self.written.set()
+        # otra versión del fichero que la comprobada: la compara el guardián
+        if self.mode == "prevent" and self.privcheck is not None and statsig.stamp(st) == ref[1]:
+            try:
+                from arx.modules import privcontent
+                uid = _uid(pid)
+                self.privcheck.submit(efd, pid, uid, privcontent.account_of(pid, uid), ref, st)
+                return HELD
+            except Exception as _err:  # noqa: BLE001 - lo que no se puede saber, se permite (y lo mira el guardián)
+                vitals.swallowed("gate.Gate.handle_privileged", _err)
+        self._respond(efd, True)
         return True
 
     def observing(self) -> bool:
@@ -1903,6 +1898,8 @@ class Gate:
         soltarlo. Después los de notificación, que ya no tienen a nadie esperando un permiso nuestro con una marca suya
         fijada."""
         self.release_begun.set()
+        if self.privcheck is not None:
+            self.privcheck.close()     # lo que espera un resumen, contestado antes de soltar el grupo
         fd, self.fd = self.fd, -1
         self.releasing = fd     # para el vigía (run_service): si esto no acaba, lo suelta él
         if fd >= 0:
@@ -2088,13 +2085,16 @@ class Gate:
                             if self.authorship is not None:
                                 self.authorship.clear()   # B101: lo que no se vio no se sabe
                         continue
+                    held = False
                     try:
                         if pid == self.pid:
                             # lo que abre o ejecuta el propio gate no espera a nada ni se juzga (nunca a sí mismo)
                             if mask & PERM_EVENTS:
                                 self._respond(efd, True)
                         elif mask & FAN_OPEN_EXEC_PERM:
-                            if not (self.privileged and self.handle_privileged(efd, pid)):
+                            done = self.privileged and self.handle_privileged(efd, pid)
+                            held = done is HELD
+                            if not done:
                                 self.handle(efd, pid)
                         elif mask & FAN_OPEN_PERM and self.canaries and self._is_canary(efd):
                             self.handle_canary(efd, pid)
@@ -2105,7 +2105,8 @@ class Gate:
                         else:
                             self._respond(efd, True)   # cualquier otra cosa: permitir (nunca dejar a nadie esperando)
                     finally:
-                        os.close(efd)
+                        if not held:
+                            os.close(efd)
             finally:
                 if tracker is not None:
                     tracker.busy = False
@@ -2549,12 +2550,14 @@ def _save_status(g: Gate) -> None:
     no da esta firma por guardada: la vez siguiente lo vuelve a intentar."""
     if config.disk_resting():
         return
+    content = g.privcheck.status() if getattr(g, "privcheck", None) is not None else {}
     sig = (g.mode, len(g.file_marks), g.dir_marks, tuple(sorted(g.zones)), len(g.failed), tuple(sorted(g.counts.items())),
            bool(_seccomp_state.get("on")), len(_refused_where),
            g.bpf is not None, g.bpf_why, len(g.kernel_cgroups()), getattr(g, "brake", None) is not None,
            getattr(g.bpf, "pinned", None), getattr(g, "bpf_pin_why", None), getattr(g, "bpf_beat_why", None),
            getattr(g, "brake_why", None), getattr(g, "brake_denied", 0),
            g.apart.stamp() if getattr(g, "apart", None) is not None else None,
+           content.get("load_recent"), content.get("quota"), content.get("denied"), tuple(content.get("stuck") or ()),
            vitals.silenced_status(0)["total"].bit_length())   # 05-B R7: al doblarse lo apartado, no en cada uno
     if getattr(g, "_saved_sig", None) == sig:
         return
@@ -2565,7 +2568,7 @@ def _save_status(g: Gate) -> None:
         st["ran"] = True
         st.update({"at": time.time(), "pid": os.getpid(), "start": _proc_start(), "mode": g.mode, "zones": sorted(
             {z.get("name") for z in g.zones.values() if z.get("name")}), "dir_marks": g.dir_marks,
-            "failed": g.failed[:20], "counts": dict(g.counts),
+            "failed": g.failed[:20], "counts": dict(g.counts), "content": content,
             "backend": {"name": settings(g.cfg)["backend"], "kernel": g.bpf is not None, "why": g.bpf_why,
                         "protected": len({*g.bpf.protected.values()}) if g.bpf is not None else 0,
                         "denied": g.bpf_denied,
@@ -3425,6 +3428,11 @@ def run_service(cfg: dict | None = None) -> int:
                     fanfd.retire(g.fd)
                     os._exit(3)
                 try:
+                    if g.privcheck is not None:
+                        g.privcheck.overdue()     # por si su hilo está parado en una lectura del disco
+                except Exception as _err:  # noqa: BLE001 - ídem
+                    vitals.swallowed("gate.run_service.watchdog", _err)
+                try:
                     writer.check()
                 except Exception as _err:  # noqa: BLE001 - el vigía nunca muere por mirar al escritor
                     vitals.swallowed("gate.run_service.watchdog", _err)
@@ -3520,6 +3528,8 @@ def run_service(cfg: dict | None = None) -> int:
                     g.authorship.sync()           # B101: una ventana que caducó deja de marcar
                 with sec("gate.2s.mark_privileged"):
                     g.mark_privileged()
+                    if g.privcheck is not None:
+                        g.privcheck.flush()
                 with sec("gate.2s.keeper_poll"):
                     got = keeper.poll()
                 if got:
@@ -4275,10 +4285,18 @@ def findings(events: list[dict] | None = None) -> list[dict]:
             for f in modguard.findings([e]):
                 groups[(f["fp_key"],)] = f
             continue
-        if action == "content_denied":   # un programa que da poderes, con un contenido que no es el comprobado
+        if action == "content_changed":   # un programa que da poderes, con un contenido que no es el comprobado
             from arx.modules import privcontent
-            f = privcontent.finding({"verdict": "memory", "path": str(e.get("path") or "?"), "sha256": e.get("sha256"),
-                                     "want": e.get("expected")}, who=_account_name(e.get("uid")), denied=True)
+            path = str(e.get("path") or "?")
+            f = privcontent.finding({"verdict": "memory", "path": path, "sha256": e.get("sha256"),
+                                     "want": e.get("expected"), "clean": bool(e.get("clean")),
+                                     "held": [] if e.get("clean") else privcontent.holders_of(path)},
+                                    who=_account_name(e.get("uid")), denied=bool(e.get("denied")))
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "content_unchecked":   # lo que dio poderes sin compararse antes, o se negó por pedir demasiado
+            from arx.modules import privcontent
+            f = privcontent.unchecked_finding(e.get("why"), [(_account_name(a), n) for a, n in e.get("accounts") or []])
             groups[(f["fp_key"],)] = f
             continue
         if action == "kcover":   # 0.1.2 · cobertura-kernel: setuid, memoria, discos montados, agentes (kguard)

@@ -1161,6 +1161,29 @@ def check_kshield(c: dict) -> dict:
     return _check("kshield", OK, count)
 
 
+def check_privileged(c: dict) -> dict:
+    """0.1.2: los programas que dan poderes se comparan antes de que corran (gate en «prevent»). Avisa si alguno sigue con
+    otro contenido, o si el servidor no da para compararlos a tiempo y se repite."""
+    from arx.modules import gate
+    st = config.read_json(gate._state_path(), {}) or {}
+    content = st.get("content") or {}
+    if content.get("stuck"):
+        return _check("privileged", WARN, tr("nobody can run {paths} until its content is the checked one again",
+                                             paths=", ".join(map(str, content["stuck"][:5]))),
+                      tr("end the processes that have it loaded or reboot, and reinstall its package if it still does not "
+                         "match"))
+    if int(content.get("load_episodes") or 0) >= 2:
+        by = ", ".join(f"{gate._account_name(a)} ({n})" for a, n in content.get("load_accounts") or [])
+        return _check("privileged", WARN, tr("{n} runs of programs that give root or part of it went ahead before Arx "
+                                             "compared them, {times} times in a day, because the server was too busy: "
+                                             "{accounts}", n=content.get("load_recent"), times=content["load_episodes"],
+                                             accounts=by),
+                      tr("look at what is using the disk or the processor; Arx compares them just the same while they run"))
+    if st.get("mode") != "prevent" or not content:
+        return _check("privileged", OK, tr("programs that give root are compared on every run"))
+    return _check("privileged", OK, tr("programs that give root are compared before they run"))
+
+
 def check_log_anchor(c: dict) -> dict:
     """0.1.2 · lim-confianza (L3-2): la pública del sello del registro está fuera del servidor desde el principio."""
     from arx.modules import extanchor
@@ -1307,7 +1330,8 @@ CHECKS = (("version", check_version), ("service", check_service), ("gate_pin", c
           ("witness", check_witness), ("export", check_export), ("hardening", check_hardening),
           ("telemetry", check_telemetry), ("mac", check_mac), ("host", check_host), ("repo_keys", check_repo_keys),
           ("blocks", check_blocks), ("fuse", check_fuse), ("packages", check_packages), ("log_anchor", check_log_anchor),
-          ("tpm", check_tpm), ("kshield", check_kshield), ("dns_boot", check_dns_boot), ("samba", check_samba))
+          ("tpm", check_tpm), ("kshield", check_kshield), ("privileged", check_privileged), ("dns_boot", check_dns_boot),
+          ("samba", check_samba))
 
 
 # ── ejecución y salida ───────────────────────────────────────────────────────

@@ -8095,12 +8095,42 @@ ES = {
         "un programa que da poderes es una razón para tenerlos solo si es el que se instaló; quien lo ejecutó puede no ser quien lo cambió",
     "{path} is not the program that was checked: the content the kernel runs changed and the file system recorded no change":
         "{path} no es el programa que se comprobó: el contenido que ejecuta el núcleo cambió y el sistema de ficheros no apuntó ningún cambio",
-    "this program gives root (or part of it) to whoever runs it, and nobody changes it that way for a good reason. Do not use it: update the kernel, reboot and compare it with its package":
-        "este programa da root (o parte de sus poderes) a quien lo ejecuta, y nadie lo cambia así con un buen motivo. No lo uses: actualiza el núcleo, reinicia y compáralo con su paquete",
+    " · Arx dropped it from memory and the kernel reads the one on the disk again":
+        " · Arx lo sacó de la memoria y el núcleo vuelve a leer el del disco",
+    " · it is still in memory because a process has it loaded (pid {pids})":
+        " · sigue en memoria porque un proceso lo tiene cargado (pid {pids})",
+    "this program gives root (or part of it) to whoever runs it, and nobody changes it that way for a good reason: only a kernel bug allows it. Update the kernel and reboot, and check the program with your package manager (reinstall it if it does not match)":
+        "este programa da root (o parte de sus poderes) a quien lo ejecuta, y nadie lo cambia así con un buen motivo: solo un fallo del núcleo lo permite. Actualiza el núcleo y reinicia, y comprueba el programa con tu gestor de paquetes (reinstálalo si no casa)",
+    "account {who} runs its own set-uid programs so often that Arx is not reading all of them again ({path})":
+        "la cuenta {who} ejecuta sus propios programas set-uid tan seguido que Arx no los lee todos otra vez ({path})",
+    "those programs do not give root: they only give the powers of their owner":
+        "esos programas no dan root: solo dan los poderes de su dueño",
+    "Arx denied {n} runs of programs that give root or part of it: the account asked for more than what can be read again for one account: {accounts}":
+        "Arx negó {n} ejecuciones de programas que dan root o parte de sus poderes: la cuenta pidió más de lo que se puede volver a leer por una sola: {accounts}",
+    "nothing legitimate runs them that fast: look at what that account is running":
+        "nada legítimo los ejecuta tan deprisa: mira qué está corriendo esa cuenta",
+    "{n} runs of programs that give root or part of it went ahead before Arx could compare them, because the server was too busy: {accounts}":
+        "{n} ejecuciones de programas que dan root o parte de sus poderes siguieron antes de que Arx pudiera compararlos, porque el servidor estaba demasiado ocupado: {accounts}",
+    "Arx compares them just the same while they run. If it repeats, look at what is using the disk or the processor (arx doctor counts it)":
+        "Arx los compara igual mientras corren. Si se repite, mira qué está usando el disco o el procesador (arx doctor lo cuenta)",
+    "the account's processes keep running; look at what it runs so often, and at the load of the server":
+        "los procesos de la cuenta siguen corriendo; mira qué ejecuta tan seguido, y la carga del servidor",
+    "nobody can run {paths} until its content is the checked one again":
+        "nadie puede ejecutar {paths} hasta que su contenido vuelva a ser el comprobado",
+    "end the processes that have it loaded or reboot, and reinstall its package if it still does not match":
+        "termina los procesos que lo tienen cargado o reinicia, y reinstala su paquete si sigue sin casar",
+    "{n} runs of programs that give root or part of it went ahead before Arx compared them, {times} times in a day, because the server was too busy: {accounts}":
+        "{n} ejecuciones de programas que dan root o parte de sus poderes siguieron antes de que Arx los comparara, {times} veces en un día, porque el servidor estaba demasiado ocupado: {accounts}",
+    "look at what is using the disk or the processor; Arx compares them just the same while they run":
+        "mira qué está usando el disco o el procesador; Arx los compara igual mientras corren",
+    "programs that give root are compared on every run":
+        "los programas que dan root se comparan en cada ejecución",
+    "programs that give root are compared before they run":
+        "los programas que dan root se comparan antes de que corran",
     "this program gives root (or part of it) to whoever runs it; reinstall the package from your distribution and find out who changed it":
         "este programa da root (o parte de sus poderes) a quien lo ejecuta; reinstala el paquete desde tu distribución y averigua quién lo cambió",
-    " · Arx denied it to {who} before it ran":
-        " · Arx se lo negó a {who} antes de que corriera",
+    " · Arx denies it to every account, also to root, until it matches again: end the processes that have it loaded or reboot, and reinstall its package if it still does not match (first refused to {who})":
+        " · Arx se lo niega a todas las cuentas, root incluida, hasta que vuelva a casar: termina los procesos que lo tienen cargado o reinicia, y reinstala su paquete si sigue sin casar (el primero al que se lo negó: {who})",
     "a set-uid root program planted or changed is a backdoor that hands out root":
         "un programa set-uid de root plantado o cambiado es una puerta trasera que reparte root",
     "{path} gave root to an account and it is not the program its package installed":

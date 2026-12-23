@@ -953,6 +953,9 @@ def on_uid(tgid: int, ruid: int, euid: int, ts: int = 0, enforce=None, tid: int 
         return None
     if ruid == 0 and prev is not None and prev[0] not in (0, None) and _has0(prev):
         _auth_root(tgid)   # quien ya podía serlo pasa a uid real 0: ¿un su/doas/pkexec autenticado, o un sudo?
+        st = _stat(tgid)
+        if st:             # y lo que corre, ¿sigue siendo el programa comprobado?
+            _check_content(tgid, st[1], prev[0], ts, _state["proc"])
     if prev is not None and _has0(prev):
         return None   # vuelve a un 0 que ya tenía (smbd, squid, un set-uid que suelta y recupera)
     if prev is None and (ruid == 0 or raced):
