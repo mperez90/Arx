@@ -13,7 +13,7 @@ import subprocess
 import sys
 import time
 
-from arx import config, runcmd
+from arx import config, i18n, runcmd
 from arx.i18n import tr
 from arx.modules import procsig
 from arx.redact import printable
@@ -976,6 +976,11 @@ def forget_quarantined(qid: str) -> str | None:
     vault._usage["t"] = None
     _base.record({"kind": "quarantine_forgotten", "sev": "med", "detail": meta.get("quarantined_from"), "result": qid})
     return tr("{q} forgotten: it is no longer in the vault", q=qid)
+
+
+def restore_done(done) -> bool:
+    """¿Volvió a su sitio? Todo mensaje de una restauración hecha empieza por «restored» (en los dos idiomas)."""
+    return i18n.starts(done, "restored")
 
 
 def restore_quarantined(qid: str) -> str | None:
