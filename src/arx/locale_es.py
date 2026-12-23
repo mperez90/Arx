@@ -11590,4 +11590,80 @@ ES = {
         "Arx · registro de acciones por cuenta: ocupa {mb} MiB de su tope de {cap} MiB ({pct} %). Pasado el tope, se van primero los programas que cuentas sin privilegios ejecutaron desde donde cualquiera puede dejar uno (los de quien inunda antes que los de nadie) y luego los días que llegaron a su plazo; el resto se queda hasta su plazo. Para guardarlo todo: sube el tope (arx config set actions.max_mb N) o saca lo vencido (arx users expired).",
     "Arx · account action log: it reached its size cap of {cap} MiB. It took out {lines} line(s) of programs run without privileges from where anyone can drop one, and {n} day(s) that had reached their {d} days of retention; the rest stays. Which lines and days they were stays in the chain. To avoid it: arx config set actions.max_mb N":
         "Arx · registro de acciones por cuenta: llegó a su tope de {cap} MiB. Quitó {lines} línea(s) de programas ejecutados sin privilegios desde donde cualquiera puede dejar uno y {n} día(s) que habían llegado a sus {d} días de plazo; el resto se queda. Qué líneas y qué días eran queda en la cadena. Para evitarlo: arx config set actions.max_mb N",
+    "close its change window":
+        "cerrar su ventana de cambios",
+    "freeze its sessions":
+        "congelar sus sesiones",
+    "freeze units it set running as root":
+        "congelar unidades que puso en marcha como root",
+    "stop timers it made":
+        "parar temporizadores que creó",
+    "pause its containers":
+        "pausar sus contenedores",
+    "lock the account":
+        "bloquear la cuenta",
+    "its SSH keys to the vault":
+        "sus llaves SSH a la bóveda",
+    "out of groups with power":
+        "fuera de los grupos con poder",
+    "its sudo rules to the vault":
+        "sus reglas de sudo a la bóveda",
+    "cron tasks it made to the vault":
+        "tareas de cron que creó a la bóveda",
+    "forget its cached sudo":
+        "olvidar su sudo en caché",
+    "block where it logged in from":
+        "bloquear desde dónde entró",
+    "end its processes":
+        "terminar sus procesos",
+    "The details and how to undo it, on the server:  arx users contain {name} --undo":
+        "Los detalles y cómo deshacerlo, en el servidor:  arx users contain {name} --undo",
+    "sudo lets {name} run: {what}":
+        "sudo deja a {name} ejecutar: {what}",
+    "{path} has a rule for {name} that Arx does not edit: {rule}":
+        "{path} tiene una regla para {name} que Arx no edita: {rule}",
+    "its primary group {group} gives power; Arx does not change it (usermod -g)":
+        "su grupo principal {group} da poder; Arx no lo cambia (usermod -g)",
+    "freeze the unit {unit} it set running as root":
+        "congelar la unidad {unit} que puso en marcha como root",
+    "sudo still lets it run something: the lock keeps it from using it":
+        "sudo aún le deja ejecutar algo: el bloqueo le impide usarlo",
+    "stop the timer {unit} it created or enabled":
+        "parar el temporizador {unit} que creó o activó",
+    "move the cron task {path} it created to the vault":
+        "llevar a la bóveda la tarea de cron {path} que creó",
+    "sudo still lets {name} run: {what} (the lock keeps it from using it)":
+        "sudo aún deja a {name} ejecutar: {what} (el bloqueo le impide usarlo)",
+    "[x] is applied with  /contain {name} <code>  (the code of your authenticator). The details, choosing items and what could lock you out, only on the server:  arx users contain {name}":
+        "[x] se aplica con  /contener {name} <código>  (el código de tu autenticador). Los detalles, elegir elementos y lo que podría dejarte fuera, solo en el servidor:  arx users contain {name}",
+    "it changed {path}, which others use too: Arx does not move it; look at it (arx users actions {name})":
+        "cambió {path}, que también usan otros: Arx no lo mueve; míralo (arx users actions {name})",
+    "weak: only if you name it":
+        "débil: solo si lo nombras",
+    "a unit of a package: only if you name it":
+        "una unidad de un paquete: solo si la nombras",
+    "{path} would break sudo now: it stays in the vault":
+        "{path} rompería sudo ahora: se queda en la bóveda",
+    "{n} item(s) could not be undone and stay in the record":
+        "{n} elemento(s) no se pudieron deshacer y siguen en el registro",
+    "also used by {names}: only if you name it":
+        "también la usan {names}: solo si la nombras",
+    "not locked (name it with --accept-lockout)":
+        "no se bloquea (nómbralo con --accept-lockout)",
+    "it was already paused":
+        "ya estaba pausado",
+    "it was already frozen":
+        "ya estaba congelada",
+    "frozen":
+        "congelada",
+    "could not freeze {unit}":
+        "no se pudo congelar {unit}",
+    "stopped":
+        "parado",
+    "could not stop {unit}":
+        "no se pudo parar {unit}",
+    "{unit} thawed":
+        "{unit} descongelada",
+    "{unit} started again":
+        "{unit} arrancado otra vez",
 }

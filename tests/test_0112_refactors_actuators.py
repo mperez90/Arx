@@ -20,7 +20,7 @@ from arx.modules import response  # noqa: E402
 TOOLS = {"nft", "nft_ip", "nft_c2", "nft_c2u", "nft_c2s", "nft_c2u_peer", "nft_tarpit", "nft_flood", "nft_ctr_iso",
          "nft_net", "nft_scan", "nft_sshslow", "nft_sshslownet", "ufw", "ufw_ip", "ufw_limit", "nft_exfil", "cpuquota", "sigstop", "confine", "ctr_freeze",
          "pkg_rollback", "usermod",
-         "user_freeze", "gpasswd", "linger"}   # 0.1.3 (F3): containing an account
+         "user_freeze", "gpasswd", "linger", "unit_freeze", "unit_stop"}   # 0.1.3 (F3): containing an account
 
 
 class FakeActuator(response.Actuator):
