@@ -60,6 +60,7 @@ ENTROPY_MIN = 3.5       # bits por carácter de la parte de subdominio (hex ≈ 
 TXT_SHARE = 0.3
 NX_SHARE = 0.5
 PAIRS_MAX = 512         # (cuenta, dominio) en una ventana
+EVICT_TELL = 256        # pares echados de la ventana en una ventana: a partir de aquí se dice (rev-caza-012d, D1)
 NAMES_MAX = 2000        # subdominios distintos que se cuentan por par (más ya no cambia nada)
 PENDING_MAX = 4096      # consultas esperando su respuesta
 ASKED_MAX = 8192        # consultas de este host que esperan su respuesta (las que se adoptan como «resuelto»)
@@ -158,7 +159,8 @@ _pending: "collections.OrderedDict[tuple, tuple]" = collections.OrderedDict()  #
 # consulta que salió de este host (la misma conversación con el mismo servidor)
 _asked: "collections.OrderedDict[tuple, float]" = collections.OrderedDict()
 _resolved: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()   # ip → (dominio, cuándo)
-_state = {"queries": 0, "responses": 0, "listening": False, "since": None, "told": {}, "told_doh": {}}
+_state = {"queries": 0, "responses": 0, "listening": False, "since": None, "told": {}, "told_doh": {},
+          "evicted": [], "evicted_total": 0}
 _doh_nets: list = []
 
 
@@ -450,7 +452,14 @@ def note_query(uid, packet: bytes, now: float | None = None, quiet: bool = False
         p = _pairs.get(key)
         if p is None or now - p["start"] > WINDOW_S:
             if p is None and len(_pairs) >= PAIRS_MAX:
-                _pairs.popitem(last=False)
+                # rev-caza-012d (D1): fuera el par con MENOS nombres distintos (lo que menos dice), como en la memoria
+                # de 24 h; no el más viejo: 512 dominios de una vez echaban el del túnel y su cuenta empezaba de cero
+                victim = min(_pairs, key=lambda k: (len(_pairs[k]["names"]), _pairs[k]["n"]))
+                _pairs.pop(victim, None)
+                _state["evicted"].append(now)
+                _state["evicted_total"] += 1
+                if len(_state["evicted"]) > 4 * EVICT_TELL:
+                    del _state["evicted"][:-2 * EVICT_TELL]
             p = {"start": now, "n": 0, "names": set(), "len": 0, "ent": 0.0, "txt": 0, "nx": 0, "answered": 0,
                  "sample": [], "ex": set(), "quiet": quiet}
             _pairs[key] = p
@@ -1075,6 +1084,18 @@ def judge(learning: bool, known=(), now: float | None = None) -> tuple[list[dict
     more, more_learn = _judge_long(learning, known, now, told)   # 0.1.2 · lim-red (L2-2)
     out += more
     learn += more_learn
+    with _lock:   # D1: tantos pares echados de la ventana en tan poco es alguien vaciándola a propósito
+        _state["evicted"] = [t for t in _state["evicted"] if now - t <= WINDOW_S]
+        evicted = len(_state["evicted"])
+    if evicted >= EVICT_TELL and "dns_pairs_evicted" not in told:
+        told["dns_pairs_evicted"] = now
+        out.append({
+            "sev": "med", "kind": "dns_window_flushed",
+            "detail": tr("{n} account and domain pairs were pushed out of the DNS tunnel window in {m} min (the window "
+                         "holds {cap}): someone may be asking for many domains to make room", n=evicted,
+                         m=int(WINDOW_S // 60), cap=PAIRS_MAX),
+            "why": tr("the pairs that say least go first, so a tunnel keeps its count; so many at once is unusual"),
+            "target": {"evicted": evicted}, "fp_key": "dns_window_flushed"})
     if now - _state.get("long_saved", 0.0) >= LONG_SAVE_EVERY_S and (_long or _uidlong):
         try:
             save_long(now)

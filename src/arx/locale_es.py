@@ -10631,4 +10631,10 @@ ES = {
     "puts the new one in use":
         "un usuario del TPM es lo que instaló su paquete firmado, sin tocar; si actualizaste systemd, «systemctl "
         "daemon-reexec» pone en uso el nuevo",
+    '{n} account and domain pairs were pushed out of the DNS tunnel window in {m} min (the window holds {cap}): someone may be asking for many domains to make room':
+        '{n} pares de cuenta y dominio salieron de la ventana del detector de túneles DNS en {m} min (caben {cap}): alguien puede estar preguntando por muchos dominios para hacer sitio',
+    'the pairs that say least go first, so a tunnel keeps its count; so many at once is unusual':
+        'salen primero los pares que menos dicen, así que un túnel conserva su cuenta; tantos de golpe no es lo normal',
+    ' · it has been writing into it for {m} min: blocks from this log stay off while it does':
+        ' · lleva {m} min escribiendo en él: los bloqueos por este registro no actúan mientras siga',
 }
