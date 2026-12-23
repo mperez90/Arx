@@ -486,7 +486,7 @@ class TheLimitsItsUnitDeclares(unittest.TestCase):
         import threading
         from arx.modules import gate
         calls, stop = [], threading.Event()
-        with mock.patch.object(gate, "_keep_limits", lambda keeper: calls.append(keeper) or []), \
+        with mock.patch.object(gate, "_keep_limits", lambda keeper, held=None: calls.append((keeper, held)) or []), \
                 mock.patch.object(gate, "LIMITS_EVERY_S", 0.01):
             t = gate._limits_watch("k", stop)
             for _ in range(500):
@@ -496,6 +496,7 @@ class TheLimitsItsUnitDeclares(unittest.TestCase):
             stop.set()
             t.join(5)
         self.assertGreaterEqual(len(calls), 3)
+        self.assertIsInstance(calls[0][1], gate.HeldSliceLimits)        # los ficheros de encima, abiertos de antemano
         self.assertFalse(t.is_alive())
         self.assertEqual(t.name, "arx-gate-limits")
         self.assertLessEqual(gate.LIMITS_EVERY_S, 1.0)
@@ -849,6 +850,24 @@ class TheSlicesAbove(_Env):
         self.assertEqual(restored, ["system.slice/memory.high=8388608"])
         with open(os.path.join(sl, "memory.high")) as f:
             self.assertEqual(f.read().strip(), str(1 << 30))
+
+    def test_the_gate_keeps_the_files_open_and_puts_them_back(self):
+        from arx.modules import gate
+        root, sl, unit = self.cg()
+        for name, v in (("memory.high", "8388608"), ("memory.max", "max"), ("pids.max", "10")):
+            with open(os.path.join(sl, name), "w") as f:
+                f.write(v + "\n")
+        with mock.patch.object(selfprotect, "CGROUP_ROOT", root):
+            held = gate.HeldSliceLimits(sl)
+        self.addCleanup(held.close)
+        self.assertEqual(sorted(n for _s, n in held.fds), ["memory.high", "memory.max", "pids.max"])
+        floor = {"memory.high": 1 << 30, "memory.max": 1 << 30, "pids.max": 320}
+        self.assertEqual(sorted(held.keep(floor)), ["system.slice/memory.high=8388608", "system.slice/pids.max=10"])
+        with open(os.path.join(sl, "memory.high")) as f:
+            self.assertEqual(f.read().strip(), str(1 << 30))
+        self.assertEqual(held.keep(floor, skip={"memory.high"}), [])
+        held.close()
+        self.assertEqual(held.keep(floor), [])
 
     def test_what_kubelet_writes_is_left(self):
         root, sl, unit = self.cg()

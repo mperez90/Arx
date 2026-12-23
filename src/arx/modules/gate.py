@@ -2369,17 +2369,64 @@ def keep_own_limits(limits: dict | None = None, oom: int = GATE_OOM_SCORE, cgrou
     return out
 
 
-def _keep_limits(keeper) -> list[str]:
-    """Con la autoprotección puesta y sin ventana abierta: los topes y el OOM que declara su unidad (keep_own_limits), y
-    lo repuesto, a sus avisos."""
+class HeldSliceLimits:
+    """Los topes de los cgroups de encima (memory.high, memory.max, pids.max), con sus ficheros abiertos de antemano:
+    mirarlos y reponerlos no abre nada ni apenas pide memoria (con un memory.high rebajado encima, cada página nueva
+    le cuesta al gate un frenazo del núcleo)."""
+
+    NAMES = ("memory.high", "memory.max", "pids.max")
+
+    def __init__(self, root: str | None = None):
+        from arx.modules import selfprotect
+        self.fds: dict = {}
+        for d in selfprotect._slices_above(root or selfprotect.CGROUP):
+            for name in self.NAMES:
+                try:
+                    self.fds[(os.path.basename(d), name)] = os.open(os.path.join(d, name), os.O_RDWR | os.O_CLOEXEC)
+                except OSError:
+                    continue
+
+    def keep(self, floor: dict, skip=()) -> list[str]:
+        out = []
+        for (slice_, name), fd in self.fds.items():
+            want = floor.get(name)
+            if not want or name in skip:
+                continue
+            try:
+                cur = os.pread(fd, 32, 0).strip()
+            except OSError:
+                continue
+            if cur == b"max" or not cur.isdigit() or int(cur) >= want:
+                continue
+            try:
+                os.pwrite(fd, str(want).encode(), 0)
+            except OSError:
+                continue
+            out.append(f"{slice_}/{name}={cur.decode()}")
+        return out
+
+    def close(self) -> None:
+        for fd in self.fds.values():
+            with contextlib.suppress(OSError):
+                os.close(fd)
+        self.fds = {}
+
+
+def _keep_limits(keeper, held: HeldSliceLimits | None = None) -> list[str]:
+    """Con la autoprotección puesta y sin ventana abierta: los topes del slice de encima (lo primero: con los ficheros
+    ya abiertos, `held`) y los topes y el OOM que declara su unidad (keep_own_limits), y lo repuesto, a sus avisos."""
     from arx.modules import selfprotect
     if not selfprotect.settings(getattr(keeper, "cfg", None))["enabled"] or \
             getattr(keeper, "unlocked_until", 0.0) > time.time() or \
             selfprotect._proc_cgroup(os.getpid()) != selfprotect._unit_cgroup("arx-gate.service"):
         return []
     accepted = (getattr(keeper, "auth", None) or {}).get("unit_limits") or {}
+    if held is not None:
+        skip = {vitals._CAP_FILES[k] for k in vitals.SLICE_WRITER_KEYS} if vitals.slice_writer() else set()
+        above = held.keep(_floor(accepted), skip)
+    else:
+        above = selfprotect.keep_slices(_floor(accepted), control_roots=())[1]
     restored = keep_own_limits(selfprotect.declared_limits(GATE_LIMITS, accepted.get("arx-gate.service")))
-    above = selfprotect.keep_slices(_floor(accepted), control_roots=())[1]
     if restored or above:
         with keeper.lock:
             if restored:
@@ -2411,11 +2458,15 @@ def _limits_watch(keeper, stop: threading.Event) -> threading.Thread | None:
     """El hilo que mantiene los topes y el OOM de su unidad (arx-gate-limits), aparte del bucle: con un memory.high
     rebajado el núcleo frena cada paso del bucle, y este hilo, que apenas pide memoria, los repone enseguida."""
     def loop():
-        while not stop.wait(LIMITS_EVERY_S):
-            try:
-                _keep_limits(keeper)
-            except Exception as _err:  # noqa: BLE001 - mirar los topes nunca tumba al gate
-                vitals.swallowed("gate._limits_watch.loop", _err)
+        held = HeldSliceLimits()
+        try:
+            while not stop.wait(LIMITS_EVERY_S):
+                try:
+                    _keep_limits(keeper, held)
+                except Exception as _err:  # noqa: BLE001 - mirar los topes nunca tumba al gate
+                    vitals.swallowed("gate._limits_watch.loop", _err)
+        finally:
+            held.close()
     t = threading.Thread(target=loop, name="arx-gate-limits", daemon=True)
     try:
         t.start()
