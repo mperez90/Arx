@@ -1948,6 +1948,7 @@ class Keeper:
         guard = self._live_guard()
         if guard is not None:
             want.add(guard)
+            self._guard_known = guard          # relevo: el guardián que este gate ya registró
         try:
             self.sec.set_who(want)
         except OSError as e:
@@ -1978,13 +1979,27 @@ class Keeper:
         return (guard, bpflsm.ROLE_GUARD, st[1]) if st else None
 
     def _leave_to_guard(self, sec) -> None:
-        """Al irse sin quitar el conjunto: que no quede solo con titulares muertos. El guardián vivo comprobado, si aún
-        no está (arrancó después de la última vuelta de _sync_secrets: dos reinicios seguidos, como `arx protect on`
-        la primera vez), se registra; los demás registrados (el relevo de una actualización) se quedan."""
+        """Al irse sin quitar el conjunto: que no quede solo con titulares muertos. Un guardián NUEVO, vivo y
+        comprobado (arrancó después de la última vuelta de _sync_secrets: dos reinicios seguidos, como `arx protect on`
+        la primera vez), se registra; los demás registrados (el relevo de una actualización) se quedan. El que este gate
+        ya conocía no se vuelve a poner: si se quitó él al irse (la ventana), seguiría registrado ya muerto."""
         from arx.modules import bpflsm
         guard = self._live_guard()
-        if guard is None:
+        # lab de relevo: el guardián recién arrancado puede no verse aún (la caché de systemd del gate, o «sin nadie»
+        # apuntado hace un momento): con arx.service arrancando o en marcha, se pregunta otra vez, con tope
+        deadline = time.monotonic() + LEAVE_GUARD_WAIT_S
+        while guard is None and time.monotonic() < deadline and \
+                _systemd_show("arx.service", ("ActiveState",)).get("ActiveState") in ("activating", "active", "reloading"):
+            refresh_soon()
+            _unresolved.pop("arx.service", None)
+            time.sleep(0.25)
+            guard = self._live_guard()
+        if guard is None or guard == getattr(self, "_guard_known", None):
             return
+        fds = getattr(sec, "fds", None)
+        if isinstance(fds, dict) and fds.get("who") is not None:
+            with contextlib.suppress(OSError):   # lo que hay ahora en el núcleo (otro pudo quitarse ya)
+                sec.who = {struct.unpack("<IIQ", k) for k in bpflsm.map_items(fds["who"], 16, 4, bpflsm.MAX_WHO)}
         keep = {e for e in sec.who if e[1] != bpflsm.ROLE_GUARD}   # un guardián de antes, ya muerto, fuera
         sec.set_who(keep | {guard})
 
@@ -9665,6 +9680,7 @@ def start_secrets_relay() -> None:
 
 
 GUARD_REGISTER_WAIT_S = 20.0   # `arx protect on`: lo más que espera a que el gate registre al guardián nuevo
+LEAVE_GUARD_WAIT_S = 2.0       # el gate que se va: lo más que espera a ver al guardián recién arrancado
 
 
 def _guard_in_sets(pid: int, start: int) -> bool | None:

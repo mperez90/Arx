@@ -32,11 +32,12 @@ class TheGateLeavesItsSetToTheLiveGuard(_Held):
     """Al irse sin quitar el conjunto, el gate registra al guardián vivo comprobado si aún no está (el que arrancó
     después de su última vuelta)."""
 
-    def _leave(self, reason, guard=NEW_GUARD, ambiguous=False):
+    def _leave(self, reason, guard=NEW_GUARD, ambiguous=False, known=None):
         self.start()
         sec = FakeSet()
         sec.who = {OLD_GATE, OLD_GUARD, RELAY}
         self.k.sec = sec
+        self.k._guard_known = known
         amb = {"arx.service": [guard[0], 77]} if ambiguous else {}
         with mock.patch.object(selfprotect, "_main_pid",
                                lambda unit, now=None: guard[0] if unit == "arx.service" and guard else None), \
@@ -66,6 +67,23 @@ class TheGateLeavesItsSetToTheLiveGuard(_Held):
                 self.assertTrue(sec.unpinned)
                 self.assertNotIn(NEW_GUARD, sec.who)
 
+    def test_the_guard_it_already_knew_is_not_put_back(self):
+        """Lab de relevo: con la ventana, el guardián que se va se quita él; el gate que se va después no lo vuelve a
+        poner (seguiría registrado ya muerto)."""
+        sec = self._leave("window", known=NEW_GUARD)
+        self.assertNotIn(NEW_GUARD, sec.who)
+
+    def test_the_round_remembers_the_guard_it_registered(self):
+        self.start()
+        self.k.sec = FakeSet()
+        with mock.patch.object(selfprotect.Keeper, "_live_guard", staticmethod(lambda: NEW_GUARD)), \
+                mock.patch.object(self.k, "_establish_secrets", lambda force=False: None), \
+                mock.patch.object(self.k, "_kernel_record", lambda: None):
+            self.k.totp_wait, self.k.totp_inode = False, None
+            self.k._sync_secrets()
+        self.assertEqual(self.k._guard_known, NEW_GUARD)
+        self.assertIn(NEW_GUARD, self.k.sec.who)
+
     def test_a_guard_in_doubt_is_not_registered(self):
         sec = self._leave(None, ambiguous=True)
         self.assertNotIn(NEW_GUARD, sec.who)
@@ -73,6 +91,31 @@ class TheGateLeavesItsSetToTheLiveGuard(_Held):
     def test_without_a_live_guard_nothing_changes(self):
         sec = self._leave(None, guard=None)
         self.assertEqual(sec.who, {OLD_GATE, OLD_GUARD, RELAY})
+
+    def _leave_seen_late(self, state, misses=2):
+        self.start()
+        sec = FakeSet()
+        sec.who = {OLD_GATE, OLD_GUARD}
+        self.k.sec = sec
+        seen, slept = [None] * misses + [NEW_GUARD], []
+        with mock.patch.object(selfprotect.Keeper, "_live_guard", staticmethod(lambda: seen.pop(0) if seen else
+                                                                                NEW_GUARD)), \
+                mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {"ActiveState": state}), \
+                mock.patch.object(selfprotect, "refresh_soon", lambda: None), \
+                mock.patch.object(selfprotect.time, "sleep", lambda t: slept.append(t)):
+            self.k.leave_secrets(None)
+        return sec, slept
+
+    def test_a_guard_just_started_is_looked_for_again(self):
+        """Lab de relevo: la caché de systemd del gate aún no lo veía al irse; con arx.service arrancando, otra vez."""
+        sec, slept = self._leave_seen_late("activating")
+        self.assertIn(NEW_GUARD, sec.who)
+        self.assertEqual(len(slept), 2)
+
+    def test_with_the_guard_unit_stopped_it_does_not_wait(self):
+        sec, slept = self._leave_seen_late("inactive")
+        self.assertNotIn(NEW_GUARD, sec.who)
+        self.assertEqual(slept, [])
 
     def test_the_round_registers_the_same_guard(self):
         """_sync_secrets y la salida usan el mismo criterio (_live_guard)."""
