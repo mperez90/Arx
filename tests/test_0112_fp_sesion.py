@@ -623,6 +623,39 @@ class FromWhichNetwork(_Devices):
         self.sweep(self.login("198.51.100.7"), base={"sets": {"login_users": {"arx-admin@198.51.100.7": {}}}})
         self.assertEqual(self.sent, [])                                       # y un origen aceptado no es nuevo
 
+    def test_a_session_seen_before_its_line_in_the_log(self):
+        """Entró entre la lectura del registro y la de las sesiones: se mira qué apuntó sshd de ella."""
+        line = "Accepted {} for {} from {} port 5 ssh2{}"
+        key = line.format("publickey", "arx-admin", "198.51.100.7", ": ED25519 " + self.FP)
+        unit = {"_EXE": "/usr/sbin/sshd", "_COMM": "sshd", "_UID": "0", "_SYSTEMD_UNIT": "ssh.service"}
+        password = line.format("password", "arx-admin", "198.51.100.7", "")
+        for entries, kind in (([{**unit, "MESSAGE": key}], "login_known"),
+                              ([{**unit, "MESSAGE": key}, {**unit, "MESSAGE": password}], "login_users"),
+                              ([{**unit, "MESSAGE": key, "_UID": "1000"}], "login_users"),
+                              ([{**unit, "MESSAGE": key.replace("198.51.100.7", "198.51.100.8")}], "login_users"),
+                              ([{**unit, "MESSAGE": key.replace("arx-admin", "ana")}], "login_users"), ([], "login_users")):
+            text = "\n".join(json.dumps(e) for e in entries)
+            with mock.patch.object(sensors.runcmd, "tool", lambda name: "/usr/bin/" + name), \
+                    mock.patch.object(sensors, "JOURNAL_SOCKET", os.devnull), \
+                    mock.patch.object(sensors, "sshd_exes_filter", lambda: {"/usr/sbin/sshd"}), \
+                    mock.patch.dict(sensors._VOUCHED, clear=True), \
+                    mock.patch.object(sensors.recon, "_run", return_value=text) as asked:
+                (f,) = self.sweep(sensors.login_finding("arx-admin@198.51.100.7"))
+                self.assertEqual((f["kind"], asked.call_count), (kind, 1), entries)
+                if kind == "login_known":
+                    self.assertTrue(f["target"]["access"]["vouched"])
+                asked.reset_mock()                                             # con lo del registro, no se pregunta
+                self.sweep(self.login("198.51.100.7"), sensors.login_finding("arx-admin@198.51.100.7"))
+                asked.return_value = None                                      # no contesta: como siempre
+                self.assertEqual(asked.call_count, 0)
+                (f,) = self.sweep(sensors.login_finding("arx-admin@198.51.100.7"))
+                self.assertEqual(f["sev"], "high")
+        for tool, sock in ((None, os.devnull), ("/usr/bin/journalctl", "/no/esta")):
+            with mock.patch.object(sensors.runcmd, "tool", lambda name: tool), mock.patch.object(sensors, "JOURNAL_SOCKET", sock), \
+                    mock.patch.object(sensors.recon, "_run") as asked:
+                self.assertEqual(sensors.accesses_now("arx-admin@198.51.100.7"), [])
+            asked.assert_not_called()
+
     def test_until_it_is_delivered(self):
         self.result = {"webhook": "error: no"}
         self.sweep(self.login("198.51.100.7"))

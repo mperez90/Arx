@@ -18,6 +18,7 @@ análisis estático), `read` (hasta N bytes), `modules` (lo que Python puede car
 """
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import select
@@ -104,16 +105,21 @@ def _glob(pattern: str, limit: int) -> list[str]:
 
 _IMPORTS = (".py", ".pyc", ".so")
 _METADATA = (".dist-info", ".egg-info")
-SOURCE_CAP = 1 << 20     # un fichero de Python más grande no se compila: cuenta el bytecode que haya de él
+SOURCE_CAP = 256 << 10   # un fichero de Python más grande no se compila (cuesta memoria): cuenta el bytecode que haya de él
+CACHE_CAP = 2 << 20      # y el bytecode más grande no se lee: cuenta el resumen del fichero
 WALK_S = 10.0            # lo más que se tarda en mirar lo que hay junto a un guion
 NAMES_CAP = 50_000       # los nombres que se miran, entre todos los directorios, para saber qué puede cargar un guion
 
 
 def _names(folder: str) -> list[str] | None:
+    """Los nombres de un directorio (hasta NAMES_CAP + 1); None si no se deja listar."""
     from arx.modules import fusefence
     fd = fusefence.safe_open(folder, os.O_RDONLY | os.O_DIRECTORY)
     try:
-        return sorted(os.listdir(fd)) if fd is not None else None
+        if fd is None:
+            return None
+        with os.scandir(fd) as every:
+            return sorted(e.name for e in itertools.islice(every, NAMES_CAP + 1))
     except OSError:
         return None
     finally:
@@ -129,14 +135,15 @@ def _module(path: str) -> list:
 
 def _caches(folder: str, names: list[str], until: float) -> list | None:
     """El bytecode guardado (`folder`/__pycache__) de las fuentes de ese directorio que no es el que sale de compilarlas,
-    como lo de _module: Python lo carga en su lugar. Su resumen, sin la cabecera, que lleva la fecha de la fuente. El que sí
-    lo es no cuenta: Python lo escribe solo. None si se hace tarde (`until`)."""
-    import hashlib
+    como lo de _module: Python lo carga en su lugar. Su resumen es el de lo que lleva (pycache.digest), sin la fecha de la
+    fuente. El que sí lo es no cuenta: Python lo escribe solo. None si se hace tarde (`until`) o hay demasiado."""
     from arx.modules import pycache
     out, at, sources = [], os.path.join(folder, "__pycache__"), {n for n in names if n.endswith(".py")}
     inside = _names(at)
     if inside is None:
         return [] if _what(at) in (None, "file") else [[at, None, None]]
+    if len(inside) > NAMES_CAP:
+        return None
     for name in inside:
         source = name.split(".")[0] + ".py"
         if not name.endswith(".pyc") or source not in sources:
@@ -144,14 +151,14 @@ def _caches(folder: str, names: list[str], until: float) -> list | None:
         if time.monotonic() > until:
             return None
         path = os.path.join(at, name)
-        got, data = _do({"op": "read", "path": path, "limit": SOURCE_CAP + 1})
-        whole = bool(got) and len(data) == got["st"]["size"]
+        _got, data = _do({"op": "read", "path": path, "limit": CACHE_CAP})   # cortado o sin leer, no se entiende
         src, code = _do({"op": "read", "path": os.path.join(folder, source), "limit": SOURCE_CAP + 1})
         _beat()
-        if whole and src and len(code) <= SOURCE_CAP and pycache.compiled_from(code, data, name):
+        if src and len(code) <= SOURCE_CAP and pycache.compiled_from(code, data, name):
             continue
-        out.append([path, [got["st"][k] for k in ("dev", "ino", "size", "mtime_ns", "ctime_ns")] if got else None,
-                    hashlib.sha256(data[16:]).hexdigest() if whole else None])
+        mine = _module(path)               # se firma después de leerlo: uno que cambie entre medias no se reconoce
+        mine[2] = mine[2] and (pycache.digest(data) or mine[2])
+        out.append(mine)
     return out
 
 
@@ -193,6 +200,8 @@ def _modules(script: str, limit: int) -> list | bool | None:
                 out += kept
             elif root and (name.endswith(_METADATA) or name == "EGG-INFO"):
                 inside = _names(path)
+                if inside and len(inside) > NAMES_CAP:
+                    return False
                 if inside is None:
                     out.append(_module(path))         # un fichero, o no se deja listar
                 elif "entry_points.txt" in inside:

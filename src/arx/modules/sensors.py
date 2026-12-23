@@ -2233,6 +2233,16 @@ def accepted_logins(since: str = "-30d") -> set[str]:
     return {f"{m.group(1)}@{m.group(2)}" for line in _sshd_entries(text) if (m := AUTH_OK_RE.match(line))}
 
 
+def accesses_now(item: str) -> list[dict]:
+    """Los accesos de `cuenta@origen` que sshd acaba de apuntar, para una sesión que `who` ya ve y cuyo registro este
+    barrido leyó justo antes de que entrara. Solo lo que avala el journal (vouched): esto puede rebajar un aviso."""
+    if not (runcmd.tool("journalctl") and os.path.exists(JOURNAL_SOCKET)):
+        return []
+    text = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "--since", "-10min", *_SSHD_COMM], timeout=10)
+    return [{**access, "vouched": True} for line in _sshd_entries(text or "")
+            if vouched(line) and (access := parse_accepted(line)) and f"{access['user']}@{access['origin']}" == item]
+
+
 def detect_uid0_accounts(known=(), accounts: list | None = None) -> list[dict]:
     """Toda cuenta con uid 0 distinta de root es root con otro nombre: una puerta trasera
     clásica. No se aprende nunca sola: si ya estaba al instalar, también se avisa."""

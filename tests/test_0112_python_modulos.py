@@ -115,6 +115,19 @@ class WhatCounts(_Tree):
             self.assertIs(self.near(), False)
         with mock.patch.object(fsworker, "NAMES_CAP", 21):
             self.assertEqual(len(self.near()), 20)
+            self.put(*(f"c/__pycache__/x{i}.txt" for i in range(21)))
+            self.assertEqual(self.near(), False)                   # con él dentro son 22
+        with mock.patch.object(fsworker, "NAMES_CAP", 30):
+            self.assertEqual(len(self.near()), 20)
+            self.put(*(f"c/__pycache__/y{i}.txt" for i in range(9)))
+            self.assertEqual(len(self.near()), 20)
+            self.put("c/__pycache__/otro.txt")
+            self.assertIs(self.near(), False)
+            shutil.rmtree(os.path.join(self.d, "__pycache__"))
+            self.put(*(f"c/z.egg-info/{i}.txt" for i in range(30)))
+            self.assertEqual(len(self.near()), 20)
+            self.put("c/z.egg-info/otro.txt")
+            self.assertIs(self.near(), False)
 
     def test_how_long(self):
         self.put(*(f"c/m{i}.py" for i in range(20)))
@@ -144,8 +157,10 @@ class WhatCounts(_Tree):
         note = os.path.join(self.d, "nota.txt")
         with mock.patch.object(fusefence, "safe_stat", lambda p, follow=True: fusefence._no("risky") if p == note
                                else looked(p, follow=follow)):
+            self.assertNotIn("nota.txt", self.near())
+        with mock.patch.object(fsworker, "_module", lambda p: [p, None, None]):                    # ya no se deja leer
             self.near()
-        self.assertFalse([m for m in self.whole if m[2] is None])
+        self.assertEqual({m[2] for m in self.whole}, {None})
         path = os.path.join(self.d, "paq", "sub")
         with mock.patch.object(fsworker, "_names", lambda p: None if p == path else names(p)):     # se ve, y no se lista
             self.near()
@@ -185,11 +200,14 @@ class TheBytecodePythonKept(_Tree):
             f.write(marshal.dumps(code))
         self.assertEqual(self.near(), [at, "a.py"])
         digest = self.whole[0][2]
-        self.assertEqual(digest, hashlib.sha256(marshal.dumps(code)).hexdigest())
+        self.assertEqual(digest, pycache.digest(TheComparison.HEAD + marshal.dumps(code)))
         with open(os.path.join(self.d, at), "r+b") as f:
             f.write(head[:8] + b"\1\2\3\4" + head[12:])
         self.near()
         self.assertEqual(self.whole[0][2], digest, "la fecha de la cabecera no cambia lo que es")
+        with mock.patch.object(fsworker, "_module", lambda p: [p, None, None]):                    # se leyó, y ya no
+            self.near()
+        self.assertEqual(self.whole[0][1:], [None, None])
 
     def test_one_of_another_python_counts(self):
         cache = self.compile()
@@ -211,9 +229,17 @@ class TheBytecodePythonKept(_Tree):
 
     def test_one_too_long_is_not_compared(self):
         at = os.path.relpath(self.compile(), self.d)
-        with mock.patch.object(fsworker, "SOURCE_CAP", 300):       # menos que la fuente y que su bytecode
-            self.near()
-        self.assertEqual([m[2] for m in self.whole if m[0].endswith(at)], [None])
+        with open(os.path.join(self.d, at), "rb") as f:
+            data = f.read()
+        for cap in (len(data) - 1, len(data)):
+            with mock.patch.object(fsworker, "SOURCE_CAP", 10), mock.patch.object(fsworker, "CACHE_CAP", cap):
+                self.assertEqual(self.near(), [at, "a.py"])
+            # el que no cabe, por el fichero entero
+            self.assertEqual(self.whole[0][2], pycache.digest(data) if cap == len(data) else hashlib.sha256(data).hexdigest())
+        with open(os.path.join(self.d, at), "wb") as f:            # ni el que no se entiende
+            f.write(data[:-5])
+        self.near()
+        self.assertEqual(self.whole[0][2], hashlib.sha256(data[:-5]).hexdigest())
         self.put("c/a.py", code="x = 1\n" + "# largo\n" * 200)
         self.compile()
         with mock.patch.object(fsworker, "SOURCE_CAP", 1000):      # solo la fuente pasa
@@ -266,7 +292,8 @@ class TheComparison(unittest.TestCase):
             consts[inner] = f.replace(**kw)
             self.assertFalse(self.same(self.code.replace(co_consts=tuple(consts))), kw)
         for a, b in (("1", "True"), ("0.0", "-0.0"), ("'a'", "b'a'"), ("(1,)", "(1.0,)"), ("70000", "70001"), ("{1} == x", "{2} == x"),
-                     ("10 ** 20", "10 ** 20 + 1"), ("None", "...")):
+                     ("10 ** 20", "10 ** 20 + 1"), ("None", "..."), ("b'ab'", "b'ac'"), ("1.5", "2.5"), ("1.5j", "2.5j"),
+                     ("-10 ** 20", "10 ** 20"), ("'é'", "'Ã©'")):
             code = compile(f"x = {a}\n", "x", "exec", dont_inherit=True, optimize=0)
             self.assertTrue(self.same(code, source=f"x = {a}\n".encode()))
             self.assertFalse(self.same(code, source=f"x = {b}\n".encode()), (a, b))
@@ -279,19 +306,22 @@ class TheComparison(unittest.TestCase):
                                   f"compile({source!r}, 'x', 'exec', dont_inherit=True, optimize=0)))"],
                                  capture_output=True, env={**os.environ, "PYTHONHASHSEED": str(seed)}, timeout=60)
             self.assertTrue(self.same(got.stdout, source=source.encode()), seed)
+            self.assertEqual(pycache.digest(self.HEAD + got.stdout),
+                             pycache.digest(self.HEAD + marshal.dumps(compile(source, "y", "exec", dont_inherit=True, optimize=0))))
 
     def test_what_is_not_bytecode(self):
         good = marshal.dumps(self.code)
-        for bad in (b"", b"\0", b"N", b"c", b"x" * 99, good[:-9], good[:40], b"r" + struct.pack("<i", 5), b"\xa8r\0\0\0\0",
-                    b"s" + struct.pack("<i", -1), b"(" + struct.pack("<i", 2 ** 31 - 1), b"(" + struct.pack("<i", -4),
-                    b")\1" * 100_000, b"l" + struct.pack("<i", -2 ** 31), b"R\0"):
+        num = lambda n: struct.pack("<i", n)  # noqa: E731
+        for bad in (b"", b"\0", b"?", b"c", b"x" * 99, good[:-9], good[:40], b"r" + num(5), b")\2\xf3" + num(1) + b"ar" + num(-1), b"s" + num(-1),
+                    b"s" + num(5) + b"ab", b"(" + num(2 ** 31 - 1), b"(" + num(-4), b"<" + num(-1), b")\1" * 100_000,
+                    b"l" + num(-2 ** 31), b"R\0", b"{0", b"\xa9\1r" + num(0), b")\2\xcer" + num(0)):
+            self.assertIsNone(pycache.digest(self.HEAD + bad), bad[:12])
             self.assertFalse(self.same(bad), bad[:12])
-        # un conjunto de pares de pares…: lo que se recorre tiene un tope
-        nest = b"\xa9\x02" + b"z\1a" * 2
-        for i in range(60):
-            nest = b"\xa9\x02" + nest + b"r" + struct.pack("<i", 60 - i)
-        self.assertFalse(self.same(b"<" + struct.pack("<i", 1) + nest))
-        self.assertFalse(pycache.compiled_from(SOURCE, b"\0\0\r\n" + bytes(12) + good, "a.cpython-313.pyc"))
+        self.assertIsNone(pycache.digest(b"\1\2\r\n" + bytes(12) + good), "de una versión que no se conoce")
+        self.assertFalse(self.same(b"N"))
+        with mock.patch.object(pycache, "compile", create=True) as asked:      # de otra versión, ni se compila
+            self.assertFalse(pycache.compiled_from(SOURCE, b"\0\0\r\n" + bytes(12) + good, "a.cpython-313.pyc"))
+        asked.assert_not_called()
         for source in (b"print 'dos'\n", b"\xff\xfe", b"\0"):
             self.assertFalse(self.same(self.code, source=source))
 
@@ -304,6 +334,51 @@ class TheComparison(unittest.TestCase):
             del seen[:]
             self.assertTrue(self.same(code, source=source))
         self.assertEqual(seen, [])
+
+    def test_what_it_is_and_not_how_it_was_written(self):
+        num = lambda n: struct.pack("<i", n)  # noqa: E731
+        of = lambda raw: pycache.digest(self.HEAD + raw)  # noqa: E731
+        ab = b"(" + num(2) + b"s" + num(1) + b"a" + b"s" + num(1) + b"a"
+        for same in (b")\2" + b"s" + num(1) + b"a" + b"s" + num(1) + b"a", b")\2\xf3" + num(1) + b"a" + b"r" + num(0),
+                     b"\xa9\2\xf3" + num(1) + b"a" + b"r" + num(1), ab + b"cola"):
+            self.assertEqual(of(same), of(ab), same)
+        # a None y a los demás de los que solo hay uno Python no les guarda sitio
+        self.assertEqual(of(b")\3\xce\xf3" + num(1) + b"ar" + num(0)), of(b")\3Ns" + num(1) + b"as" + num(1) + b"a"))
+        for text in (b"t", b"u", b"a", b"A"):
+            self.assertEqual(of(text + num(2) + b"ab"), of(b"z\2ab"))
+        self.assertEqual(of(b"z\2\xc3\xa9"), of("u\4\0\0\0Ã©".encode()))        # letra a letra, no UTF-8
+        self.assertNotEqual(of(b"z\2\xc3\xa9"), of(b"u" + num(2) + b"\xc3\xa9"))
+        self.assertNotEqual(of(b"[" + num(1) + b"N"), of(b")\1N"))
+        self.assertNotEqual(of(b")\2NT"), of(b")\2TN"))
+        big = [of(b"l" + num(n) + d) for n, d in ((2, b"\1\0\2\0"), (2, b"\1\0\3\0"), (-2, b"\1\0\2\0"))]
+        self.assertEqual((len(set(big)), None in big), (3, False))
+        self.assertEqual(of(b"<" + num(2) + b"NT"), of(b"<" + num(2) + b"TN"))
+        self.assertNotEqual(of(b"<" + num(2) + b"NT"), of(b">" + num(2) + b"NT"))
+        self.assertNotEqual(of(b"N"), pycache.digest(b"\x61\x0d\r\n" + bytes(12) + b"N"), "la versión cuenta")
+        # algo que se dobla en cada paso cuesta lo que mide
+        nest = b"\xa9\2" * 60 + b"NN" + b"".join(b"r" + num(i) for i in range(59, 0, -1))
+        self.assertTrue(of(b"<" + num(1) + nest))
+
+    def test_the_versions_whose_bytecode_is_known(self):
+        """Lo que lleva un objeto de código cambió en 3.11; los de cada versión que se conoce."""
+        nums, objs = [struct.pack("<i", i) for i in range(6)], [b"z\1" + bytes([97 + i]) for i in range(10)]
+        old = b"c" + b"".join(nums) + b"".join(objs[:8]) + nums[1] + objs[9]
+        new = b"c" + b"".join(nums[:5]) + b"".join(objs[:8]) + nums[1] + b"".join(objs[8:])
+        for magic, good, bad in ((3413, old, new), (3425, old, new), (3439, old, new), (3495, new, old), (3531, new, old),
+                                 (3571, new, old), (3627, new, old)):
+            head = struct.pack("<H", magic) + b"\r\n" + bytes(12)
+            self.assertTrue(pycache.digest(head + good), magic)
+            self.assertIsNone(pycache.digest(head + bad), magic)
+            other = good.replace(objs[6 if magic < 3450 else 5], b"z\1!")
+            self.assertEqual(pycache.digest(head + good), pycache.digest(head + other), "la ruta no cuenta")
+            for part in (nums[1], objs[0], objs[7]):
+                self.assertNotEqual(pycache.digest(head + good), pycache.digest(head + good.replace(part, part[:-1] + b"!")), part)
+        for magic in (3379, 3399, 3650, 9999):
+            for code in (old, new):
+                self.assertIsNone(pycache.digest(struct.pack("<H", magic) + b"\r\n" + bytes(12) + code), magic)
+        self.assertTrue(self.same(self.code))
+        with mock.patch.object(pycache, "_CODE", ()):              # ni la de este Python: no se sabe si es el mismo
+            self.assertFalse(self.same(self.code))
 
     def test_with_real_modules(self):
         for mod in (json.decoder, textwrap, tempfile, glob, inspect):

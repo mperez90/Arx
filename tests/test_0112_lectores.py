@@ -195,6 +195,12 @@ class WhoWasIt(unittest.TestCase):
         # y la propia shell de un -c, que abre ella misma el fichero
         self.assertEqual(self.look(self.TREE, 95, above=(90,))["by"]["script"], "/usr/bin/rsnapshot")
 
+    def test_whether_python_looks_next_to_it(self):
+        for line, alone in (("python3 -I /root/copia.py", True), ("python3 /root/copia.py", None)):
+            self.assertEqual(self.look({100: (1000, PY, line)}, comm="copia.py").get("alone"), alone)
+            got = self.look({100: (1000, "/usr/bin/cp", "cp a b"), 95: (950, PY, line)}, above=(95,))
+            self.assertEqual((got["by"]["script"], got["by"].get("alone"), got.get("alone")), ("/root/copia.py", alone, None))
+
     def test_even_when_the_command_is_gone(self):
         tree = {k: v for k, v in self.TREE.items() if k != 100}
         got = self.look(tree, above=(95, 90), args=1000, comm="cp")
@@ -819,19 +825,22 @@ class TheModulesNextToAScript(_Server):
             self.assertEqual((got["script"], got.get("alone", False)), ("/root/copia.py", alone), opts)
         self.assertNotIn("alone", secretreads.parse(PY, ["python3", "/root/copia.py", "-I"]))
         self.assertNotIn("alone", secretreads.parse(PERL, ["perl", "-wT", "/root/copia.pl"]))
+        self.assertNotIn("alone", secretreads.parse(BASH, ["bash", "-P", "/root/copia.sh"]))
 
     def test_too_many_to_compare(self):
         self.content["/root/copia.py"] = "c"
         self.near["/root/copia.py"] = False
         f = self.nobody(self.ev(PY, "/root/copia.py"))
         self.assertIn("Dice que fue /root/copia.py, y a su lado hay más módulos de Python de los que Arx compara", f["why"])
+        self.near["/root/copia.py"] = None
+        self.assertNotIn("a su lado", self.nobody(self.ev(PY, "/root/copia.py"))["why"])
         self.near["/root/copia.py"] = [self.mod(f"/root/m{i}.py") for i in range(5)]
-        self.assertIn("item", self.said(self.ev(PY, "/root/copia.py")))
+        with mock.patch.object(pkgdb, "owners", return_value={}) as asked:
+            self.assertIn("item", self.said(self.ev(PY, "/root/copia.py")))
+        asked.assert_called_once_with([f"/root/m{i}.py" for i in range(5)])                         # todos de una vez
         clock = iter(range(0, 10 ** 6, 4))
         with mock.patch.object(secretreads.time, "monotonic", lambda: float(next(clock))):         # cuatro segundos cada uno
             self.assertIn("a su lado hay más módulos", self.nobody(self.ev(PY, "/root/copia.py"))["why"])
-        self.near["/root/copia.py"] = None
-        self.assertNotIn("a su lado", self.nobody(self.ev(PY, "/root/copia.py"))["why"])
 
     def test_the_script_that_ran_the_command(self):
         self.content["/root/copia.py"] = "c"
