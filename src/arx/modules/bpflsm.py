@@ -2871,21 +2871,43 @@ class SecretGuard:
         self.files = want
 
     def _held(self) -> dict:
-        """{clave: (dueño, (dispositivo, inodo) de su stat)}. Solo las suelta su dueño (keyfiles): ni el tiempo ni que el
-        fichero se quede sin nombre (mientras el gate lo tiene abierto, el conjunto lo guarda)."""
+        """{clave: [dueño, (dispositivo, inodo) de su stat, ya en su ruta]}. Ni el tiempo ni que el fichero se quede sin
+        nombre la sueltan (mientras el gate lo tiene abierto, el conjunto lo guarda): su dueño la suelta si no llegó a su
+        ruta (release_file), o la asienta (settle_file) y la suelta el primer repaso que la ve en su ruta."""
         return self.__dict__.setdefault("held", {})
 
-    def set_files(self, files) -> None:
-        """Exactamente esos ficheros: {(dispositivo del núcleo, inodo[, generación])} (sin generación, 0), más los que
-        se están escribiendo aparte (hold_file), que siguen hasta que su dueño los suelte. Si no caben en el conjunto, no
-        cambia nada y lanza (OSError ENOSPC): nunca se suelta uno para hacer sitio a otro."""
+    def generation(self) -> int:
+        """Cuántas veces entró algo en «files» (retenido, añadido, asentado) o salió por su dueño: quien calcula su lista
+        por ruta, fuera de este cerrojo, la lee ANTES y se la pasa a set_files."""
         with self._guard_lock():
-            self._apply(self._norm(files) | set(self._held()))
+            return int(self.__dict__.get("files_gen", 0))
+
+    def _bump(self) -> None:
+        self.__dict__["files_gen"] = int(self.__dict__.get("files_gen", 0)) + 1
+
+    def set_files(self, files, gen: int | None = None) -> bool:
+        """Esos ficheros: {(dispositivo del núcleo, inodo[, generación])} (sin generación, 0), más los que se están
+        escribiendo aparte (hold_file), que siguen hasta que su dueño los suelte o, ya asentados, hasta que esta lista
+        los incluya (vistos en su ruta). `gen`, la de generation() leída antes de calcular la lista: si desde entonces
+        entró o salió algo, la lista puede no verlo y aquí solo se añade (nada sale) y se devuelve False (que se calcule
+        otra vez ya). Si no caben en el conjunto, no cambia nada y lanza (OSError ENOSPC): nunca se suelta uno para hacer
+        sitio a otro. True si quedaron exactamente esos (y lo retenido)."""
+        with self._guard_lock():
+            asked = self._norm(files)
+            held = self._held()
+            if gen is not None and int(gen) != int(self.__dict__.get("files_gen", 0)):
+                self._apply(self.files | asked | set(held))
+                return False
+            self._apply(asked | set(held))
+            for key in [k for k in asked if k in held and held[k][2]]:
+                held.pop(key, None)     # asentado y visto en su ruta: desde ahora lo guarda quien lo pide
+            return True
 
     def add_file(self, kdev: int, ino: int, gen: int = 0) -> None:
         """Uno más; lo retenido por otros sigue retenido."""
         with self._guard_lock():
             self._apply(self.files | self._norm([(kdev, ino, gen)]))
+            self._bump()
 
     def hold_file(self, kdev: int, ino: int, gen: int = 0, owner: str = "", ident=None) -> None:
         """0.1.2 (gatesign): un fichero que se está escribiendo aparte (aún no en su ruta): se guarda ya y ningún
@@ -2894,16 +2916,18 @@ class SecretGuard:
         with self._guard_lock():
             key = next(iter(self._norm([(kdev, ino, gen)])))
             self._apply(self.files | {key})
-            self._held()[key] = (owner, tuple(ident) if ident is not None else None)
+            self._held()[key] = [owner, tuple(ident) if ident is not None else None, False]
+            self._bump()
 
     def settle_file(self, kdev: int, ino: int, owner: str = "") -> None:
-        """Lo retenido llegó a su ruta: deja de estar retenido y el conjunto lo sigue guardando (quien lo ve en su ruta
-        lo pide desde ahora). Uno retenido por otro dueño se queda como está."""
+        """Lo retenido llegó a su ruta: queda marcado así y sigue retenido hasta que un repaso con la generación de
+        ahora lo vea en su ruta (set_files); uno calculado antes no lo saca. Uno retenido por otro dueño, como está."""
         with self._guard_lock():
             held = self._held()
             for f in [f for f in held if (f[0], f[1]) == (int(kdev), int(ino))]:
                 if held[f][0] == owner:
-                    held.pop(f, None)
+                    held[f][2] = True
+            self._bump()
 
     def release_file(self, kdev: int, ino: int, owner: str = "") -> None:
         """Fuera del conjunto: uno sustituido o uno que no llegó a su sitio (con su descriptor ya cerrado: keyfiles).
@@ -2916,6 +2940,7 @@ class SecretGuard:
             for f in mine:
                 held.pop(f, None)
             self._apply(self.files - mine)
+            self._bump()
 
     def holds(self, dev: int, ino: int) -> bool:
         """¿Retiene este proceso ese fichero (dispositivo e inodo de su stat)?"""

@@ -657,7 +657,7 @@ class TheSetListsTheKeys(_Signed):
             self.assertEqual(len(got), len(gatesign.KEY_FILES))
             self.assertTrue(got <= self.k._extra_guard())
             calls = []
-            self.k.sec = mock.Mock(files=set(), set_files=lambda f: calls.append(set(f)))
+            self.k.sec = mock.Mock(files=set(), set_files=lambda f: calls.append(set(f)), generation=None)
             self.k.totp_inode = None
             with mock.patch.object(selfprotect.Keeper, "_registered", lambda s: True):
                 self.k._sync_extra()
@@ -743,6 +743,32 @@ class TheSetListsTheKeys(_Signed):
         self.k.sec_state = "off"                                # sin conjunto que esperar (protección apagada)
         self.assertTrue(self.ask({"op": "sign_keys"})["ok"])
         self.assertTrue(self.ask({"op": "lc_state"})["ok"])
+
+    def test_what_is_computed_by_path_goes_to_the_set_with_its_generation(self):
+        """Every update of the pinned set computed outside its lock (by path) carries the generation read before; only
+        the reviewed ones do not: the purge with a permit empties it (the gate's last act), a test set without
+        generation (keyfiles), and the registered processes (set_who: it only removes what it added itself)."""
+        import ast
+        src = Path(gatesign.__file__).resolve().parent.parent
+        reviewed = {("modules/selfprotect.py", "set_files", "set()"),
+                    ("modules/keyfiles.py", "set_files", "{f for f in sec.files if (f[0], f[1]) != (key[0], key[1])}"),
+                    ("modules/selfprotect.py", "set_who", "want"), ("modules/selfprotect.py", "set_who", "keep | {guard}")}
+        found = []
+        for p in sorted(src.rglob("*.py")):
+            rel = str(p.relative_to(src))
+            if rel == "modules/bpflsm.py":
+                continue
+            with open(p, encoding="utf-8", newline="\n") as f:
+                tree = ast.parse(f.read())
+            for n in ast.walk(tree):
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and \
+                        n.func.attr in ("set_files", "set_who") and n.args:
+                    if any(k.arg == "gen" for k in n.keywords):
+                        continue
+                    hit = (rel, n.func.attr, ast.unparse(n.args[0]))
+                    if hit not in reviewed and not (rel == "modules/selfprotect.py" and hit[2] == "compute()"):
+                        found.append(hit)
+        self.assertEqual(found, [])
 
     def test_only_keyfiles_lets_a_held_key_file_go(self):
         """A hold or a key file leaves the set only through keyfiles (identity, descriptor closed, then out): nowhere
@@ -1857,10 +1883,74 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
         self.assertEqual([what for what, i in events if i == new and what != "unlink"], ["close", "settle"])
         self.assertNotIn(new, [struct.unpack("<QII", k)[0] for k in self.deleted])   # nunca fuera del mapa
         self.assertIn(new, {i for _d, i, _g in self.g.files})
-        self.assertEqual(self.g.held, {})                    # ya no retenida: la guarda como fichero de la llave
+        self.assertEqual([v[2] for v in self.g.held.values()], [True])   # asentada: retenida hasta que la vean
+        self.sync()                                          # un repaso con la generación de ahora la ve en su ruta
+        self.assertEqual(self.g.held, {})
+        self.assertNotIn(new, [struct.unpack("<QII", k)[0] for k in self.deleted])
         self.assertEqual([what for what, i in events if i == old][-2:], ["close", "release"])   # la de antes: cerrada y fuera
         self.sync()
         self.assertIn(new, {i for _d, i, _g in self.g.files})
+
+    def stale_turn(self):
+        """A turn of the gate that computes its list by path before something else happens (and applies it after)."""
+        gen = self.g.generation()
+        want = {self.totp} | self.k._extra_guard()
+        return lambda: self.g.set_files(want, gen=gen)
+
+    def test_a_turn_computed_before_a_key_reached_its_path_does_not_take_it_out(self):
+        apply = self.stale_turn()                            # el repaso calcula con la llave de antes…
+        ep = logchain._read_key_file()[0]
+        self.assertTrue(logchain.gate_op("lc_rekey", {"ep": ep})["ok"])   # …la nueva llega y se asienta…
+        new = os.stat(self.state / "logchain.key").st_ino
+        self.assertFalse(apply())                            # …y lo calculado antes solo añade
+        self.assertIn(new, {i for _d, i, _g in self.g.files})
+        self.assertNotIn(new, [struct.unpack("<QII", k)[0] for k in self.deleted])
+        self.assertTrue(self.k._set_files(lambda: {self.totp} | self.k._extra_guard()))   # otra vez, ya: la ve
+        self.assertEqual(self.g.held, {})
+        self.assertIn(new, {i for _d, i, _g in self.g.files})
+
+    def test_a_turn_computed_after_the_key_reached_its_path_lets_the_hold_go(self):
+        ep = logchain._read_key_file()[0]
+        self.assertTrue(logchain.gate_op("lc_rekey", {"ep": ep})["ok"])
+        new = os.stat(self.state / "logchain.key").st_ino
+        self.assertTrue(self.stale_turn()())                 # calculado ya con la nueva en su ruta
+        self.assertEqual(self.g.held, {})
+        self.assertIn(new, {i for _d, i, _g in self.g.files})
+
+    def test_a_slow_turn_never_takes_out_what_entered_while_it_computed(self):
+        real = self.k._extra_guard
+
+        def slow():
+            out = real()
+            if not done:                                     # mientras calcula, la llave se repone y se asienta
+                done.append(1)
+                (self.state / "node.key").unlink()
+                self.sync()                                  # (su entrada de antes sale: deja sitio)
+                self.k.signer.tick()
+            return out
+        done = []
+        before = os.stat(self.state / "node.key").st_ino
+        self.assertTrue(self.k._set_files(lambda: {self.totp} | slow()))
+        new = os.stat(self.state / "node.key").st_ino
+        self.assertNotEqual(new, before)
+        self.assertIn(new, {i for _d, i, _g in self.g.files})
+        self.assertNotIn(new, [struct.unpack("<QII", k)[0] for k in self.deleted])
+
+    def test_a_thousand_put_backs_with_a_stale_turn_each_time(self):
+        files = len(self.g.files)
+        with mock.patch.object(logchain.os, "fsync", lambda fd: None), \
+                mock.patch.object(gatesign.os, "fsync", lambda fd: None):
+            for i in range(1000):
+                name = ("node.key", "witness.key")[i % 2]
+                (self.state / name).unlink()
+                self.sync()                                  # su entrada de antes sale
+                apply = self.stale_turn()                    # un repaso que calcula sin la nueva
+                self.k.signer.tick()                         # se repone y se asienta
+                new = os.stat(self.state / name).st_ino
+                apply()
+                self.assertIn(new, {x for _d, x, _g in self.g.files}, i)
+                self.sync()
+        self.assertEqual((len(self.g.files), self.g.held), (files, {}))
 
     def test_a_thousand_failures_in_a_row_leave_the_set_as_it_was(self):
         before, files = self._open_fds(), set(self.g.files)
