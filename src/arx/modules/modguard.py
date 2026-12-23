@@ -585,8 +585,10 @@ def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int, state_fd:
 # pidió. Nunca niega. No se apuntan los formatos de ejecutable (binfmt-*: cada fichero sin cabecera conocida que alguien
 # intenta ejecutar) ni, de root, los nombres de interfaz (netdev-*: cada consulta a una que no existe).
 REQ_KEY, REQ_NAME = 32, 56      # clave: tgid y el principio del alias; el alias entero (MODULE_NAME_LEN)
-REQ_VALUE = 40 + 16 + REQ_NAME  # n, ktime, uid_gid, loginuid, cgroup de 2º nivel, comm[16], alias[56]
+REQ_EXE = 40 + 16 + REQ_NAME    # n, ktime, uid_gid, loginuid, cgroup de 2º nivel, comm[16], alias[56]
+REQ_VALUE = REQ_EXE + 16        # y el fichero de su ejecutable: inodo, dispositivo y generación
 MAX_REQ = 512
+REQ_NAMES = 64                  # los alias que tienen su propio sitio
 REQ_AGAIN_S, REQ_BATCH, MAX_ASKED = 3600.0, 32, 4096
 MODPROBE_D = "/etc/modprobe.d"
 # los alias que no escribe quien pregunta: una familia de red, uno de sus protocolos o una clase de AF_ALG
@@ -595,10 +597,22 @@ PROTO_ALIAS = re.compile(r"net-pf-\d+(-proto-\d+(-type-\d+)?)?$|algif-(aead|hash
 _BINF, _NETD = struct.unpack("<II", b"binfnetd")
 
 
-def request_program(off: dict, reqs_fd: int, seq_fd: int) -> bytes:
-    """Apunta en `reqs` cada petición de módulo (kernel_module_request) y suma uno al contador que mira el gate."""
+def request_program(off: dict, reqs_fd: int, seq_fd: int, names_fd: int | None = None,
+                    doors_fd: int | None = None) -> bytes:
+    """Apunta en `reqs` cada petición de módulo (kernel_module_request) y suma uno al contador que mira el gate. Los
+    alias de `names` (los de kdoors) van a `doors`, un mapa para ellos solos: por muchos otros que se pidan a la vez, su
+    entrada no se pierde. De quien pide se apunta el fichero de su ejecutable, no solo el nombre que se da."""
     lu, rv, rk = off.get("loginuid"), -(REQ_VALUE + REQ_KEY), -REQ_KEY      # el valor, debajo de la clave
-    name = rv + 56
+    name, exe, at = rv + 56, rv + REQ_EXE, off.get("ident")
+
+    def note(fd: int, tag: str) -> list:
+        return [b.ld_map_fd(1, fd), b.mov_reg(2, 10), b.add_imm(2, rk), b.call(b.HELPER_MAP_LOOKUP),
+                b.mov_imm(1, 1), ("jeq_imm", 0, 0, "fresh" + tag),
+                b.ldx_dw(1, 0, 0), b.add_imm(1, 1),
+                "fresh" + tag,
+                b.stx_dw(10, 1, rv),
+                b.ld_map_fd(1, fd), b.mov_reg(2, 10), b.add_imm(2, rk),
+                b.mov_reg(3, 10), b.add_imm(3, rv), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE)]
     return b.assemble([
         b.ldx_dw(6, 1, 8 * off["arg"]["request"]),                # kmod_name (memoria del núcleo)
         ("jeq_imm", 6, 0, "allow"),
@@ -613,18 +627,26 @@ def request_program(off: dict, reqs_fd: int, seq_fd: int) -> bytes:
         b.mov_imm(1, -1), b.rsh_imm(1, 32), b.stx_dw(10, 1, rv + 24),
         *([] if lu is None else [b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "lu"),
                                  b.ldx_w(1, 0, lu), b.stx_dw(10, 1, rv + 24), "lu"]),
+        *([] if at is None else [
+            b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "exe"),
+            b.ldx_dw(1, 0, at["mm"]), ("jeq_imm", 1, 0, "exe"),
+            b.ldx_dw(1, 1, at["exe_file"]), ("jeq_imm", 1, 0, "exe"),
+            b.ldx_dw(1, 1, at["f_inode"]), ("jeq_imm", 1, 0, "exe"),
+            b.ldx_dw(2, 1, at["i_sb"]), ("jeq_imm", 2, 0, "exe"),
+            b.ldx_w(2, 2, at["s_dev"]), b.stx_w(10, 2, exe + 8),
+            b.ldx_dw(2, 1, at["i_ino"]), b.stx_dw(10, 2, exe),
+            *([] if at.get("i_generation") is None else [b.ldx_w(2, 1, at["i_generation"]), b.stx_w(10, 2, exe + 12)]),
+            "exe"]),
         b.call(b.HELPER_KTIME), b.stx_dw(10, 0, rv + 8),
         b.mov_imm(1, 2), b.call(b.HELPER_ANCESTOR_CGROUP), b.stx_dw(10, 0, rv + 32),
         b.mov_reg(1, 10), b.add_imm(1, rv + 40), b.mov_imm(2, 16), b.call(b.HELPER_COMM),
         b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, rk),
         *[x for i in range(0, REQ_KEY - 4, 4) for x in (b.ldx_w(1, 10, name + i), b.stx_w(10, 1, rk + 4 + i))],
-        b.ld_map_fd(1, reqs_fd), b.mov_reg(2, 10), b.add_imm(2, rk), b.call(b.HELPER_MAP_LOOKUP),
-        b.mov_imm(1, 1), ("jeq_imm", 0, 0, "fresh"),
-        b.ldx_dw(1, 0, 0), b.add_imm(1, 1),
-        "fresh",
-        b.stx_dw(10, 1, rv),
-        b.ld_map_fd(1, reqs_fd), b.mov_reg(2, 10), b.add_imm(2, rk),
-        b.mov_reg(3, 10), b.add_imm(3, rv), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+        *([] if names_fd is None or doors_fd is None else [
+            b.ld_map_fd(1, names_fd), b.mov_reg(2, 10), b.add_imm(2, rk + 4), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, "other"), *note(doors_fd, "door"), ("ja", "count"), "other"]),
+        *note(reqs_fd, ""),
+        "count",
         b.st_w(10, rk, 0),
         b.ld_map_fd(1, seq_fd), b.mov_reg(2, 10), b.add_imm(2, rk), b.call(b.HELPER_MAP_LOOKUP),
         ("jeq_imm", 0, 0, "allow"), b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0),
@@ -744,9 +766,13 @@ class ModGuard:
             self.requests_on = False
             if "request" in self.off["hooks"] and not self.frozen:
                 try:   # 0.1.2 (kdoors): quién pide cada módulo; solo apunta, y sin ello lo demás sigue
+                    from arx.modules import kdoors
                     self.reqs_fd = self._map(REQ_KEY, REQ_VALUE, MAX_REQ, b"arx_mod_reqs", BPF_MAP_TYPE_LRU_HASH)
-                    fd, _log = b.prog_load(request_program(self.off, self.reqs_fd, self.seq_fd),
-                                           self.off["hooks"]["request"], b"arx_mod_request")
+                    self.doors_fd = self._map(REQ_KEY, REQ_VALUE, MAX_REQ, b"arx_mod_doors", BPF_MAP_TYPE_LRU_HASH)
+                    names = self._map(REQ_KEY - 4, 4, REQ_NAMES, b"arx_mod_dnames", flags=b.BPF_F_RDONLY_PROG)
+                    for alias in sorted(kdoors.door_aliases())[:REQ_NAMES]:
+                        b.map_update(names, alias.encode().ljust(REQ_KEY - 4, b"\0"), struct.pack("<I", 1))
+                    fd = self._load_requests(names)
                     self.fds.append(fd)
                     self.links.append(b.attach(fd))
                     self.requests_on = True
@@ -767,6 +793,19 @@ class ModGuard:
         self.bpf_flags = 0
         self.last_seq = 0
         self.windows: dict[bytes, int] = {}
+
+    def _load_requests(self, names: int) -> int:
+        """El programa de las peticiones: con el ejecutable y la sesión de quien pide o, en un núcleo que no los deja leer
+        desde ahí, sin ellos."""
+        tries = [self.off, {**self.off, "ident": None}, {**self.off, "ident": None, "loginuid": None}]
+        for i, off in enumerate(tries):
+            try:
+                return b.prog_load(request_program(off, self.reqs_fd, self.seq_fd, names, self.doors_fd),
+                                   self.off["hooks"]["request"], b"arx_mod_request")[0]
+            except b.BpfError:
+                if i == len(tries) - 1:
+                    raise
+        raise AssertionError
 
     def _load_programs(self) -> list[int]:
         """Los programas de leer y de cargar código. Un núcleo que no deja leer los registros de la llamada desde ahí se
@@ -884,9 +923,12 @@ class ModGuard:
     def requests(self, now: float | None = None) -> list[dict]:
         """0.1.2 (kdoors): quién pidió qué módulo desde la última vez. La misma cuenta con el mismo alias, una vez cada
         REQ_AGAIN_S (un servicio que pregunta en bucle por algo que no hay); y de una cuenta, REQ_BATCH alias de cada
-        vez: los demás van juntos, contados (los alias de cifrado los escribe quien pregunta)."""
+        vez: los demás van juntos, contados (los alias de cifrado los escribe quien pregunta). Los de las puertas de
+        kdoors, siempre con su nombre."""
         if not self.requests_on:
             return []
+        from arx.modules import kdoors
+        doors = kdoors.door_aliases()
         now = time.monotonic() if now is None else now
         try:   # con otras reglas en modprobe.d, la misma petición acaba de otra manera: se vuelve a contar
             under = os.stat(MODPROBE_D).st_mtime_ns
@@ -895,31 +937,37 @@ class ModGuard:
         if under != self.asked_under:
             self.asked, self.asked_under = {}, under
         rows, extra = [], {}
-        for k, v in b.map_items(self.reqs_fd, REQ_KEY, REQ_VALUE, limit=MAX_REQ).items():
-            b.map_delete(self.reqs_fd, k)
-            n, _kt, ug, lu, cg = struct.unpack_from("<QQQQQ", v)
-            alias = v[56:56 + REQ_NAME].split(b"\0", 1)[0].decode("ascii", "replace")
-            rows.append((not PROTO_ALIAS.match(alias), alias, struct.unpack_from("<I", k)[0], int(n),
-                         int(ug & 0xFFFFFFFF), None if lu == 0xFFFFFFFF else int(lu), cg,
-                         v[40:56].split(b"\0", 1)[0].decode("utf-8", "replace")))
+        for fd in (self.doors_fd, self.reqs_fd):
+            for k, v in b.map_items(fd, REQ_KEY, REQ_VALUE, limit=MAX_REQ).items():
+                b.map_delete(fd, k)
+                n, _kt, ug, lu, cg = struct.unpack_from("<QQQQQ", v)
+                alias = v[56:56 + REQ_NAME].split(b"\0", 1)[0].decode("ascii", "replace")
+                rows.append((0 if alias in doors else 1 if PROTO_ALIAS.match(alias) else 2, alias,
+                             struct.unpack_from("<I", k)[0], int(n), int(ug & 0xFFFFFFFF),
+                             None if lu == 0xFFFFFFFF else int(lu), cg,
+                             v[40:56].split(b"\0", 1)[0].decode("utf-8", "replace"),
+                             struct.unpack_from("<QI", v, REQ_EXE)))
         self.asked = {k: at for k, at in self.asked.items() if 0 <= now - at < REQ_AGAIN_S}
         out, count = [], {}
-        for _late, alias, pid, n, uid, lu, cg, comm in sorted(rows, key=lambda r: r[:3]):   # los protocolos, primero
+        # las puertas y los protocolos, primero
+        for first, alias, pid, n, uid, lu, cg, comm, exe in sorted(rows, key=lambda r: r[:3]):
             if (uid, alias) in self.asked:
                 continue
-            count[uid] = count.get(uid, 0) + 1
-            if count[uid] > REQ_BATCH:
-                x = extra.setdefault(uid, {"pid": pid, "n": 0, "loginuid": lu, "comm": comm, "cg": cg})
+            if first:
+                count[uid] = count.get(uid, 0) + 1
+            if count.get(uid, 0) > REQ_BATCH:
+                x = extra.setdefault(uid, {"pid": pid, "n": 0, "loginuid": lu, "comm": comm, "cg": cg, "exe": exe})
                 x["n"] += 1
                 continue
-            if len(self.asked) < MAX_ASKED:
+            if not first or len(self.asked) < MAX_ASKED:
                 self.asked[(uid, alias)] = now
             out.append({"pid": pid, "n": n, "kind": "module_request", "decision": "observed", "alias": alias,
-                        "uid": uid, "loginuid": lu, "session_uid": session_uid(cg), "unit": unit_of(cg), "comm": comm})
+                        "uid": uid, "loginuid": lu, "session_uid": session_uid(cg), "unit": unit_of(cg), "comm": comm,
+                        "exe": running_exe(pid, *exe)})
         for uid, x in extra.items():
             out.append({"pid": x["pid"], "n": x["n"], "kind": "module_request", "decision": "observed", "alias": None,
                         "uid": uid, "loginuid": x["loginuid"], "session_uid": session_uid(x["cg"]),
-                        "unit": unit_of(x["cg"]), "comm": x["comm"]})
+                        "unit": unit_of(x["cg"]), "comm": x["comm"], "exe": running_exe(x["pid"], *x["exe"])})
         return out
 
     def protect(self, procs) -> None:
@@ -1043,6 +1091,26 @@ def unit_of(cg_id: int, root: str = b.CGROUP_ROOT) -> str | None:
         except OSError:
             continue
     return ""
+
+
+def running_exe(pid: int, ino: int, kdev: int, proc: str = "/proc") -> str | None:
+    """El ejecutable de ese pid, si es el fichero que apuntó el núcleo (inodo y dispositivo). None si el pid ya es de
+    otro, ejecuta otra cosa o acabó: entonces no se nombra a nadie."""
+    if not ino:
+        return None
+    try:
+        fd = os.open(f"{proc}/{int(pid)}/exe", getattr(os, "O_PATH", 0) | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if st.st_ino != ino or b.kernel_dev_of(fd, st.st_dev) != kdev:
+            return None
+        return os.readlink(f"{proc}/self/fd/{fd}")[:200]      # por el mismo descriptor: el pid ya no cuenta
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
 
 
 def session_uid(slice_id: int, root: str = b.CGROUP_ROOT) -> int | None:

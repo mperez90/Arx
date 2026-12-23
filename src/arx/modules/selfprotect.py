@@ -5580,7 +5580,7 @@ class Keeper:
                     self.events += [{"at": time.time(), "action": "kcover", **ev} for ev in got]
                     for a in loads:
                         who = a.get("loginuid") if a.get("loginuid") is not None else a.get("uid")
-                        self.events.append({"at": time.time(), "action": "kernel_code", **a, "exe": _exe(a["pid"]),
+                        self.events.append({"at": time.time(), "action": "kernel_code", **a, "exe": _asker_exe(a),
                                             "user": _user(who)})
 
     def _bind_owner(self, proto, port, any_age: bool = False) -> dict:
@@ -6003,7 +6003,7 @@ class Keeper:
                 who = a.get("session_uid") if a.get("session_uid") is not None else a.get("uid")
                 if a.get("kind") in ("kexec", "kdump", "kdump_unload", "module"):
                     a = {**a, **self._kexec_context(a)}
-                out.append({"at": time.time(), "action": "kernel_code", **a, "exe": _exe(a["pid"]),
+                out.append({"at": time.time(), "action": "kernel_code", **a, "exe": _asker_exe(a),
                             "comm": a.get("comm") or _comm(a["pid"]), "user": _user(who)})
         with self.lock:
             out += self.events
@@ -9029,6 +9029,11 @@ def _exe(pid) -> str | None:
         return os.readlink(f"/proc/{int(pid)}/exe")[:200]
     except (OSError, TypeError, ValueError):
         return None
+
+
+def _asker_exe(a: dict) -> str | None:
+    """El ejecutable de quien vio modguard: el que él mismo comprobó (kdoors), si lo trae, o el de ese pid ahora."""
+    return a["exe"] if "exe" in a else _exe(a["pid"])
 
 
 RESEAL_VALID_S = 14 * 86400

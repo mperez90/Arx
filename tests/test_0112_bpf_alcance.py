@@ -251,6 +251,8 @@ def sweep() -> tuple[list, list]:
         for hook in ("read", "load"):
             run(f"modguard {hook} loginuid={lu} kexec={kexec}", lambda h=hook, o=moff: modguard.load_program(h, o, 3, 4))
         run(f"modguard request loginuid={lu}", lambda o=moff: modguard.request_program(o, 3, 4))
+        run(f"modguard request con puertas loginuid={lu}",
+            lambda o={**moff, "arg": AnyOff(), "ident": AnyOff()}: modguard.request_program(o, 3, 4, 5, 6))
     run("modguard bpf", lambda: modguard.bpf_program(koff, 3, 4, 5))
     run("modguard bpf con cargas", lambda: modguard.bpf_program(koff, 3, 4, 5, 6, AnyFds(), 7, 8))
     run("bindtrace", lambda: bindtrace.program(koff, 3))

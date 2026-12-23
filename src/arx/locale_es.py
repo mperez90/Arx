@@ -3725,6 +3725,15 @@ ES = {
     "{m} has been loaded on this server before: something here uses it":
         "{m} ya se cargó antes en este servidor: algo de aquí lo usa",
     "{p} is installed here and may need it": "{p} está instalado aquí y puede necesitarlo",
+    "{p} has a TrueCrypt or BitLocker disk, which is opened with it":
+        "{p} tiene un disco de TrueCrypt o de BitLocker, que se abre con él",
+    "a TrueCrypt or BitLocker disk is open, and it is opened with it":
+        "hay abierto un disco de TrueCrypt o de BitLocker, que se abre con él",
+    "this server is in FIPS mode, which checks the kernel with it at every boot":
+        "este servidor está en modo FIPS, que comprueba con él el núcleo en cada arranque",
+    "systemd {v} uses it for the identifiers it derives (it stopped in 250)":
+        "systemd {v} lo usa para los identificadores que calcula (dejó de hacerlo en la 250)",
+    "the latest minor version of Rocky Linux {n}": "la última versión menor de Rocky Linux {n}",
     "{m} is built into this kernel, not a module: only the update closes it":
         "{m} va dentro de este núcleo, no es un módulo: solo lo cierra la actualización",
     "do not load {what} on demand ({m})": "no cargar a demanda {what} ({m})",
@@ -3754,7 +3763,12 @@ ES = {
     "asking the kernel to encrypt (AF_ALG, {t})": "al pedir al núcleo que cifre (AF_ALG, {t})",
     "asking for «{alias}»": "al pedir «{alias}»",
     "uid {uid}": "uid {uid}",
-    "{user}, with {comm} (pid {pid})": "{user}, con {comm} (pid {pid})",
+    "{user}, with {exe} (pid {pid})": "{user}, con {exe} (pid {pid})",
+    "{user}, with a program that calls itself «{comm}» (pid {pid})":
+        "{user}, con un programa que se hace llamar «{comm}» (pid {pid})",
+    "via {unit}": "vía {unit}",
+    ". {unit} does what an account asks it to; its log says which:  journalctl -u {unit}":
+        ". {unit} hace lo que le pide una cuenta; su registro dice cuál:  journalctl -u {unit}",
     "{who} asked the kernel for {n} more modules at once": "{who} pidió al núcleo {n} módulos más de golpe",
     "a program asks for the one it needs; going through a list is looking for what this kernel has":
         "un programa pide el que necesita; recorrer una lista es buscar qué tiene este núcleo",

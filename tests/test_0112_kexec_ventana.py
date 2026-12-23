@@ -27,7 +27,7 @@ from test_0112_cuentas_gate import _Gate  # noqa: E402
 M64 = (1 << 64) - 1
 UNSET = 0xFFFFFFFF                       # loginuid de lo que no nació de un inicio de sesión
 USER_CG, UNIT_CG = 1000, 2000            # el cgroup de primer nivel: user.slice, y otro
-STATE, LOG, REQS, SEQ, WIN, KDUMP, EXES = 3, 4, 5, 6, 7, 8, 9
+STATE, LOG, REQS, SEQ, WIN, KDUMP, EXES, NAMES, DOORS = 3, 4, 5, 6, 7, 8, 9, 10, 11
 REGS = {"nr": 0x40, "nr_size": 8, "load_nr": 246, "load_flags": 0x50, "load_segs": 0x60, "file_nr": 320,
         "file_flags": 0x58}
 IDENT = {"group_leader": 0x10, "mm": 0x18, "start": 0x20, "exe_file": 0x28, "f_inode": 0x30, "i_ino": 0x38,
@@ -48,9 +48,11 @@ class Run:
         self.mem, self.heap, self.now, self.cg, self.uid, self.comm = {}, 0x900000, now, cg, uid, comm
         self.tables = {STATE: {b"\0" * 4: struct.pack("<QQQQQ", *state)}, SEQ: {b"\0" * 4: b"\0" * 8},
                        WIN: {struct.pack("<II", *k): struct.pack("<Q", v) for k, v in (win or {}).items()},
-                       KDUMP: dict(kdump or {}), EXES: {b.file_key(KEXEC[1], KEXEC[0], KEXEC[2]): b"\1\0\0\0"}}
+                       KDUMP: dict(kdump or {}), EXES: {b.file_key(KEXEC[1], KEXEC[0], KEXEC[2]): b"\1\0\0\0"},
+                       NAMES: {a.encode().ljust(28, b"\0"): b"\1\0\0\0" for a in kdoors.door_aliases()}}
         self.sizes = {STATE: (4, m.STATE_VALUE), LOG: (4, m.LOG_VALUE), REQS: (m.REQ_KEY, m.REQ_VALUE), SEQ: (4, 8),
-                      WIN: (8, 8), KDUMP: (16, m.KDUMP_VALUE), EXES: (16, 4)}
+                      WIN: (8, 8), KDUMP: (16, m.KDUMP_VALUE), EXES: (16, 4), NAMES: (28, 4),
+                      DOORS: (m.REQ_KEY, m.REQ_VALUE)}
         self.where = {}
         self.put(self.TASK + 0x700, 4, loginuid)
         self.put(self.TASK + 0x704, 4, ses)
@@ -466,6 +468,30 @@ class Told(unittest.TestCase):
         return {"action": "kernel_code", "pid": 42, "uid": 0, "comm": "kexec", "exe": "/usr/sbin/kexec",
                 "decision": "denied", "kind": "kexec", **kw}
 
+    def from_the_kernel(self, open_until=0, **kw):
+        """Del programa del núcleo al aviso: lo que apuntó, leído por el gate."""
+        k = Run(state=state(), **kw).reading(KERNEL)
+        k.ask(m.READING_KEXEC_IMAGE, 1).run(m.load_program("read", OFF, STATE, LOG, WIN, KDUMP, EXES))
+        g = m.ModGuard.__new__(m.ModGuard)
+        g.bpf_loads, g.requests_on, g.log_fd, g.denied_fd, g.seen_denied, g.off = False, False, LOG, 0, {}, OFF
+        g.unlock_until_ns = open_until
+        with mock.patch.object(b, "map_items", lambda fd, *a, **kw: dict(k.tables[LOG])), \
+                mock.patch.object(b, "map_delete", lambda *a: None), \
+                mock.patch.object(b, "drain_counts", lambda *a: {}), \
+                mock.patch.object(m, "session_uid", lambda cg: None), \
+                mock.patch.object(m, "unit_of", lambda cg: "kexec-load.service" if cg == 555 else ""):
+            a, = g.attempts()
+        return a, m.findings([{"action": "kernel_code", **a}])[0]
+
+    def test_a_refused_service_is_named(self):
+        a, f = self.from_the_kernel()
+        self.assertEqual((a["kind"], a["decision"], a["unit"], a["typed"]), ("kexec", "denied", "kexec-load.service", True))
+        self.assertNotIn("window", a)
+        self.assertEqual(f["sev"], "crit")
+        self.assertIn("kexec-load.service", f["detail"])
+        a, _f = self.from_the_kernel(open_until=1 << 62)                    # había una ventana, y no era la suya
+        self.assertEqual(a["window"], "other")
+
     def test_who_from_where_and_how_to_do_it(self):
         f = m.findings([self.ev(unit="kexec-load.service", user="root")])[0]
         self.assertEqual((f["sev"], f["kind"]), ("crit", "kernel_code_denied"))
@@ -571,7 +597,7 @@ class Requests(unittest.TestCase):
 
     def ask(self, alias, **kw):
         k = Run(comm=b"python3", **kw).alias(alias)
-        self.assertEqual(k.run(m.request_program(OFF, REQS, SEQ)), 0)
+        self.assertEqual(k.run(m.request_program(OFF, REQS, SEQ, NAMES, DOORS)), 0)
         return k
 
     def test_who_asked_for_what(self):
@@ -582,6 +608,7 @@ class Requests(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<QQQQQ", val), (1, NOW, 33, UNSET, 555))
         self.assertEqual(val[40:56], b"python3".ljust(16, b"\0"))
         self.assertEqual(val[56:].split(b"\0")[0], b"net-pf-21")
+        self.assertEqual(struct.unpack_from("<QII", val, m.REQ_EXE), KEXEC)        # el fichero que ejecuta
         self.assertEqual(k.tables[SEQ][b"\0" * 4], struct.pack("<Q", 1))
 
     def test_what_is_not_recorded(self):
@@ -590,15 +617,73 @@ class Requests(unittest.TestCase):
             with self.subTest(alias=alias, uid=uid):
                 self.assertEqual(REQS in self.ask(alias, uid=uid).tables, there)
 
+    def test_the_doors_have_their_own_place(self):
+        """Los de kdoors no comparten mapa con lo que se pida a la vez: un mapa lleno de otros alias no los echa."""
+        for alias in ("net-pf-38", "algif-aead", "algif-skcipher", "net-pf-33", "xfrm-type-10-50", "ebt_snat", "esp4"):
+            k = self.ask(alias, uid=33)
+            self.assertNotIn(REQS, k.tables)
+            (key, val), = k.tables[DOORS].items()
+            self.assertEqual((key[4:].rstrip(b"\0"), struct.unpack_from("<Q", val)[0]), (alias.encode(), 1))
+            self.assertEqual(k.tables[SEQ][b"\0" * 4], struct.pack("<Q", 1))
+            k.run(m.request_program(OFF, REQS, SEQ, NAMES, DOORS))
+            self.assertEqual(struct.unpack_from("<Q", next(iter(k.tables[DOORS].values())))[0], 2)
+        for alias in ("net-pf-380", "algif-aead2", "algif-", "xfrm-type-2-51"):
+            self.assertNotIn(DOORS, self.ask(alias, uid=33).tables)
+
+    def test_every_door_fits(self):
+        names = kdoors.door_aliases()
+        self.assertLessEqual(len(names), m.REQ_NAMES)
+        self.assertLess(max(map(len, names)), m.REQ_KEY - 4)
+        for door in kdoors.DOORS.values():
+            self.assertTrue(set(door.modules) <= names)
+
+    def test_without_the_executable_or_the_session(self):
+        """En un núcleo que no los deja leer desde ahí, se apunta lo demás."""
+        tried = []
+
+        def load(prog, *a):
+            tried.append(prog)
+            if len(tried) < 3:
+                raise b.BpfError(13, "no")
+            return 40, ""
+        g = m.ModGuard.__new__(m.ModGuard)
+        g.off, g.reqs_fd, g.doors_fd, g.seq_fd = {**OFF, "hooks": {"request": 1}}, REQS, DOORS, SEQ
+        with mock.patch.object(b, "prog_load", load):
+            self.assertEqual(g._load_requests(NAMES), 40)
+        k = Run(uid=33, comm=b"x", loginuid=1000).alias("net-pf-21")
+        k.run(tried[2])
+        val, = k.tables[REQS].values()
+        self.assertEqual(struct.unpack_from("<QQQQQ", val), (1, NOW, 33, UNSET, 555))
+        self.assertEqual(struct.unpack_from("<QII", val, m.REQ_EXE), (0, 0, 0))
+        tried.clear()
+        with mock.patch.object(b, "prog_load", mock.Mock(side_effect=b.BpfError(13, "no"))), self.assertRaises(b.BpfError):
+            g._load_requests(NAMES)
+
+    def test_whose_executable(self):
+        with tempfile.TemporaryDirectory() as d:
+            os.makedirs(os.path.join(d, "77"))
+            os.makedirs(os.path.join(d, "self", "fd"))
+            real = os.path.join(d, "php")
+            Path(real).write_text("x")
+            os.symlink(real, os.path.join(d, "77", "exe"))
+            st = os.stat(real)
+            with mock.patch.object(b, "kernel_dev_of", lambda fd, dev=None: 5), \
+                    mock.patch.object(m.os, "readlink", lambda p: real):
+                self.assertEqual(m.running_exe(77, st.st_ino, 5, d), real)
+                for pid, ino, dev in ((77, st.st_ino + 1, 5), (77, st.st_ino, 6), (78, st.st_ino, 5), (77, 0, 5)):
+                    self.assertIsNone(m.running_exe(pid, ino, dev, d))
+
     def guard(self, rows):
         g = m.ModGuard.__new__(m.ModGuard)
-        g.requests_on, g.reqs_fd, g.asked, g.asked_under = True, REQS, {}, None
-        items = {}
+        g.requests_on, g.reqs_fd, g.doors_fd, g.asked, g.asked_under = True, REQS, DOORS, {}, None
+        items = {REQS: {}, DOORS: {}}
         for uid, alias in rows:
             k = Run(uid=uid, comm=b"x").alias(alias)
-            k.run(m.request_program(OFF, REQS, SEQ))
-            items.update(k.tables[REQS])
-        for p in (mock.patch.object(b, "map_items", lambda *a, **k: dict(items)),
+            k.run(m.request_program(OFF, REQS, SEQ, NAMES, DOORS))
+            for fd in items:
+                items[fd].update(k.tables.get(fd) or {})
+        for p in (mock.patch.object(b, "map_items", lambda fd, *a, **k: dict(items[fd])),
+                  mock.patch.object(m, "running_exe", lambda pid, ino, dev: f"/x/{pid}-{ino}-{dev}"),
                   mock.patch.object(b, "map_delete", lambda *a: None),
                   mock.patch.object(m, "session_uid", lambda cg: None),
                   mock.patch.object(m, "unit_of", lambda cg: "web.service")):
@@ -630,6 +715,14 @@ class Requests(unittest.TestCase):
         self.assertEqual(got[0]["alias"], "net-pf-21")
         self.assertEqual(len(got), m.REQ_BATCH + 1)
         self.assertEqual((got[-1]["alias"], got[-1]["n"]), (None, 21))
+        self.assertEqual({e["exe"] for e in got}, {f"/x/77-{KEXEC[0]}-{KEXEC[1]}"})
+
+    def test_many_at_once_do_not_hide_a_door(self):
+        g = self.guard([(33, f"net-pf-{i}") for i in range(100, 100 + m.REQ_BATCH + 9)] + [(33, "ebt_snat"), (33, "esp6")])
+        got = g.requests(now=0.0)
+        self.assertEqual([e["alias"] for e in got[:2]], ["ebt_snat", "esp6"])
+        self.assertEqual(len(got), 2 + m.REQ_BATCH + 1)                 # no gastan el cupo de lo demás
+        self.assertEqual((got[-1]["alias"], got[-1]["n"]), (None, 9))
 
 
 if __name__ == "__main__":

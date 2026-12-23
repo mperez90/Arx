@@ -2,7 +2,7 @@
 
 Lo escribe tools/kdoors/refresh.py con lo que publica cada distribución (sus parches retroportados); no se edita a
 mano. Debian, por rama del núcleo; Ubuntu, por núcleo base y variante; RHEL y Rocky («el») y AlmaLinux, por versión
-menor. Lo que no está aquí no se afirma.
+menor. UNAFFECTED: las ramas a las que su distribución dice que no afecta. Lo que no está aquí no se afirma.
 """
 DATE = "2026-12-23"
 FIXED: dict[str, dict] = {
@@ -197,5 +197,37 @@ FIXED: dict[str, dict] = {
             "8": {"10": "4.18.0-553.143.1"},
             "9": {"8": "5.14.0-687.23.1"},
         },
+    },
+}
+UNAFFECTED: dict[str, dict] = {
+    "CVE-2025-39964": {
+        "ubuntu": {"6.17.0": ("aws", "azure", "gcp", "generic", "oracle", "raspi",),
+            "7.0.0": ("aws", "azure", "gcp", "generic", "gke", "ibm", "oracle", "raspi",), "7.2.0": ("generic",)},
+        "el": {"6": ()},
+    },
+    "CVE-2026-31431": {
+        "ubuntu": {"3.13.0": ("generic",), "4.4.0": ("aws", "generic", "kvm",),
+            "7.0.0": ("aws", "azure", "gcp", "generic", "gke", "ibm", "oracle", "raspi",), "7.2.0": ("generic",)},
+        "el": {"6": (), "7": ()},
+    },
+    "CVE-2026-43284": {
+        "ubuntu": {"3.13.0": ("generic",), "4.4.0": ("aws", "generic", "kvm",), "7.0.0": ("gke",),
+            "7.2.0": ("aws", "azure", "gcp", "generic", "oracle",), "7.3.0": ("raspi",)},
+        "el": {"6": (), "7": ()},
+    },
+    "CVE-2026-43500": {
+        "ubuntu": {"3.13.0": ("generic",), "4.4.0": ("aws", "generic", "kvm",), "4.10.0": ("gcp",),
+            "4.11.0": ("azure",), "4.15.0": ("aws", "azure", "gcp", "generic", "kvm", "oracle",), "7.0.0": ("gke",),
+            "7.2.0": ("aws", "azure", "gcp", "generic", "oracle",), "7.3.0": ("raspi",)},
+        "el": {"6": (), "7": (), "8": (), "9": (), "10": ()},
+    },
+    "CVE-2026-46300": {
+        "ubuntu": {"7.0.0": ("gke",), "7.2.0": ("aws", "azure", "gcp", "generic", "oracle",), "7.3.0": ("raspi",)},
+        "el": {"6": (), "7": ()},
+    },
+    "CVE-2026-53266": {
+        "ubuntu": {"3.13.0": ("generic",), "4.4.0": ("aws", "generic", "kvm",), "4.10.0": ("gcp",),
+            "4.11.0": ("azure",), "4.15.0": ("aws", "azure", "gcp", "generic", "kvm", "oracle",),
+            "7.2.0": ("aws", "azure", "gcp", "generic", "oracle",), "7.3.0": ("raspi",)},
     },
 }
