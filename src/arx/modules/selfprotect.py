@@ -360,7 +360,8 @@ _handoff: dict = {"used": None}    # el traspaso de este arranque que tomó este
 def _safe_package_transaction() -> bool:
     try:
         return package_transaction()
-    except Exception:  # noqa: BLE001
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("selfprotect._safe_package_transaction", _err)
         return False
 
 
