@@ -852,7 +852,7 @@ class GateRescue(unittest.TestCase):
         self.assertEqual(pre.count("@ARX_GATE_RESCUE@\n"), 1)
         self.assertIn('dpkg --compare-versions "$2" lt 0.1.2', pre)
         self.assertIn("systemctl stop arx-gate.service", pre.split("@ARX_GATE_RESCUE@", 1)[1])
-        self.assertIn('packaging/gate-rescue.py"', deb)
+        self.assertIn('b64("gate-rescue.py")', deb)            # el preinst lo lleva en base64
         with open(os.path.join(root, "packaging", "build-rpm.sh")) as f:
             rpm = f.read()
         self.assertIn("$GATE_RESCUE_B64\nARXRESCUE\n", rpm)

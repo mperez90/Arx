@@ -23,7 +23,7 @@ arx_recovery_check() {
   arx_seen=$(arx_tpm_precheck | tail -n 1)
   [ "$arx_seen" = counter ] || return 0
   if arx_has_tty; then
-    { echo "$ARX_RECOVERY_WORDS."; echo "Go on with the upgrade? [y/N]"; } > /dev/tty
+    { echo "$ARX_RECOVERY_WORDS."; echo "Go on with the upgrade? [y/N]"; } >> /dev/tty
     arx_ans=""
     read -r arx_ans < /dev/tty || arx_ans=""
     case "$arx_ans" in y|Y|yes|Yes|YES|s|S|si|Si|SI) return 0 ;; esac

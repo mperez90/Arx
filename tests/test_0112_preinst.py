@@ -241,6 +241,13 @@ esac
 exit 0
 """
     DPKG = '#!/bin/sh\n[ "$1" = --compare-versions ] && [ "$3" = gt ] && exit 0\nexit 1\n'
+    PYTHON = r"""#!/bin/sh
+case "$*" in
+  *arx-tpm-precheck*) cat > /dev/null; cat "$FAKE/tpm" 2>/dev/null || echo none; exit 0 ;;
+  *notify.send*) for a in "$@"; do last=$a; done; echo "notify $last" >> "$FAKE/calls"; exit 0 ;;
+esac
+exec "$REAL_PY" "$@"
+"""
     HELP = "usage: arx authorize-upgrade [-h] [--to TO] [--remove] [--check {upgrade,remove,stop}]\n"
     PATHS = ("/run/", "/etc/", "/var/lib/", "/sys/fs/cgroup/")
 
@@ -260,7 +267,8 @@ exit 0
         for p in (self.dropin, self.gdropin):
             with open(p, "w") as f:
                 f.write("[Unit]\nRefuseManualStop=yes\n")
-        for name, text in (("systemctl", self.SYSTEMCTL), ("arx", self.ARX), ("dpkg", self.DPKG)):
+        for name, text in (("systemctl", self.SYSTEMCTL), ("arx", self.ARX), ("dpkg", self.DPKG),
+                           ("python3", self.PYTHON)):
             with open(os.path.join(self.bin, name), "w") as f:
                 f.write(text)
             os.chmod(os.path.join(self.bin, name), 0o755)
@@ -288,14 +296,21 @@ exit 0
             text = text.replace(prefix, self.d + prefix)
         return text
 
-    def run_script(self, text, *args):
+    def run_script(self, text, *args, env_extra=None, tty=None):
         path = os.path.join(self.d, "script")
+        text = self.localize(text)
+        if tty is not None:                       # lo que se contesta en la terminal
+            ttyf = os.path.join(self.d, "tty")
+            with open(ttyf, "w") as f:
+                f.write(tty)
+            text = text.replace("/dev/tty", ttyf)
         with open(path, "w") as f:
-            f.write(self.localize(text))
+            f.write(text)
         calls = os.path.join(self.fake, "calls")
         if os.path.exists(calls):
             os.unlink(calls)
-        env = {"PATH": f"{self.bin}:/usr/bin:/bin", "FAKE": self.fake}
+        env = {"PATH": f"{self.bin}:/usr/bin:/bin", "FAKE": self.fake, "REAL_PY": sys.executable,
+               **({"DEBIAN_FRONTEND": "noninteractive"} if tty is None else {}), **(env_extra or {})}
         r = subprocess.run(["/bin/sh", path, *args], env=env, capture_output=True, text=True, timeout=120)
         try:
             with open(calls) as f:
@@ -424,6 +439,130 @@ class TheDebUpgrade(_Scripts):
         r, calls = self.preinst()
         self.assertEqual(r.returncode, 1)
         self.assertNotIn("arx authorize-upgrade --check stop", calls)
+
+
+class TheTwelveWordsAreSaidBefore(_Scripts):
+    """From an Arx that does not seal its gate's state with the TPM yet, on a server with Arx accounts whose TPM already
+    had an NV counter: the accounts will need their 12 recovery words. Said before anything is touched."""
+
+    def preinst(self, **kw):
+        return self.run_script(deb_script("preinst"), "upgrade", "0.1.1.1", **kw)
+
+    def test_without_a_terminal_it_does_not_upgrade_and_says_it_on_arxs_channels(self):
+        self.governed()
+        self.put("tpm", "counter")
+        r, calls = self.preinst()
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("12 recovery words", r.stderr)
+        self.assertIn("sudo arx account recover", r.stderr)
+        self.assertIn("nothing was changed", r.stderr)
+        self.assertTrue([c for c in calls if c.startswith("notify Arx:") and "12 recovery words" in c], calls)
+        self.assertFalse([c for c in calls if c.startswith(("stop", "arx authorize-upgrade --check"))], calls)
+        self.assertTrue(os.path.exists(self.dropin))
+        self.assertFalse(self.exists("run/arx/package-transaction"))
+
+    def test_on_a_terminal_the_owner_chooses(self):
+        self.governed()
+        self.put("tpm", "counter")
+        r, calls = self.preinst(tty="n\n")
+        self.assertEqual(r.returncode, 1)
+        self.assertNotIn("stop arx.service", calls)
+        with open(os.path.join(self.d, "tty")) as f:
+            self.assertIn("Go on with the upgrade?", f.read())
+        self.setUp()
+        self.governed()
+        self.put("tpm", "counter")
+        r, calls = self.preinst(tty="y\n")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("stop arx.service", calls)
+
+    def test_said_and_accepted_beforehand_it_goes_on_without_a_terminal(self):
+        self.governed()
+        self.put("tpm", "counter")
+        r, calls = self.preinst(env_extra={"ARX_UPGRADE_RECOVER": "1"})
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("stop arx.service", calls)
+
+    def test_nothing_is_said_when_it_is_not_the_case(self):
+        for tpm in ("none", "sealed", "unknown"):
+            self.governed()
+            self.put("tpm", tpm)
+            r, calls = self.preinst()
+            self.assertEqual(r.returncode, 0, (tpm, r.stderr))
+            self.assertNotIn("12 recovery words", r.stderr)
+        self.setUp()
+        self.put("tpm", "counter")                           # sin cuentas no hay códigos que perder
+        r, _calls = self.preinst()
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_the_rpm_says_it_too(self):
+        self.governed()
+        self.put("tpm", "counter")
+        r, calls = self.run_script(rpm_scriptlet("pre", "post"), "2")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("12 recovery words", r.stderr)
+        self.assertFalse([c for c in calls if c.startswith("stop")], calls)
+
+
+class WhatTheTpmShows(unittest.TestCase):
+    """packaging/tpm-precheck.py: it only reads (GetCapability and NV_ReadPublic)."""
+
+    def setUp(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("tpm_precheck", os.path.join(ROOT, "packaging",
+                                                                                  "tpm-precheck.py"))
+        self.m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.m)
+        self.d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.d, True)
+        dev = os.path.join(self.d, "tpmrm0")
+        open(dev, "w").close()
+        self.m.DEVICES, self.m.STATE = (dev,), self.d
+        self.sent = []
+
+    def answer(self, indices):
+        import struct
+
+        def xfer(dev, cc, body):
+            self.sent.append(cc)
+            if cc == self.m.CC_GET_CAPABILITY:
+                return 0, bytes([0]) + struct.pack(">II", self.m.TPM_CAP_HANDLES, len(indices)) + \
+                    b"".join(struct.pack(">I", i) for i in indices)
+            idx = struct.unpack(">I", body)[0]
+            attrs = indices[idx]
+            return 0, struct.pack(">HIHI", 14, idx, 0x000B, attrs) + struct.pack(">HH", 0, 8)
+        self.m._xfer = xfer
+
+    def run_main(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            rc = self.m.main()
+        return rc, out.getvalue().strip()
+
+    def test_a_written_counter_is_seen(self):
+        self.answer({0x01400001: (1 << 4) | (1 << 29)})
+        self.assertEqual(self.run_main(), (0, "counter"))
+        self.assertEqual(set(self.sent), {self.m.CC_GET_CAPABILITY, self.m.CC_NV_READPUBLIC})
+
+    def test_an_ordinary_index_or_a_counter_never_written_is_not(self):
+        self.answer({0x01400001: (0 << 4) | (1 << 29), 0x01400002: 1 << 4})
+        self.assertEqual(self.run_main(), (0, "none"))
+
+    def test_a_machine_that_already_sealed_is_not_a_first_time(self):
+        open(os.path.join(self.d, self.m.GATE_SEAL_KEY), "w").close()
+        self.answer({0x01400001: (1 << 4) | (1 << 29)})
+        self.assertEqual(self.run_main(), (0, "sealed"))
+        self.assertEqual(self.sent, [])
+
+    def test_without_a_tpm_or_with_one_that_does_not_answer(self):
+        self.m.DEVICES = (os.path.join(self.d, "nada"),)
+        self.assertEqual(self.run_main(), (0, "none"))
+        self.m.DEVICES = (os.path.join(self.d, "tpmrm0"),)
+
+        def broken(dev, cc, body):
+            raise OSError(5, "EIO")
+        self.m._xfer = broken
+        self.assertEqual(self.run_main(), (2, "unknown"))
 
 
 class TheDebRemoval(_Scripts):
