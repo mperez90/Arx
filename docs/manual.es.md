@@ -1296,6 +1296,7 @@ caducando (una dirección cambia de manos), y crece si vuelve.
 ```bash
 sudo arx unblock               # bloqueos temporales en vigor y cuándo caducan
 sudo arx unblock <ip|id>       # levantar uno ya (pide tu cuenta)
+sudo arx unblock <red>         # levantar el freno de una red entera (como 2001:db8:1:2::/64)
 ```
 
 Los bloqueos Tier 1 (una IP, un puerto, el origen de una inundación frenado) se levantan solos a los 60 minutos, o a los
@@ -1306,6 +1307,17 @@ misma red (/24 en IPv4, /64 en IPv6) quedan bloqueadas en 24 horas, se bloquea l
 días después. Una red nunca se bloquea entera si es privada, contiene una dirección de este servidor o de tu sesión,
 está fuera de límites, o desde ella entró alguien que este servidor conoce. Úsalo con un falso positivo que no quieras
 esperar. Para que no vuelva, `arx accept <id>`.
+
+Consejo para quien administra desde una red con más equipos (una oficina, una casa con varios dispositivos): reutiliza
+tu conexión SSH con `ControlMaster` y `ControlPersist`. Las sesiones siguientes viajan por la conexión ya abierta y
+autenticada, y lo que hagan otros equipos de tu red no la corta. En `~/.ssh/config` del equipo desde el que entras:
+
+```
+Host mi-servidor
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%r@%h:%p
+    ControlPersist 4h
+```
 
 ### 7.6 `arx unlock`: cuentas bloqueadas
 
@@ -1649,7 +1661,7 @@ Las claves:
 | `pkgseal.snapshot` | true / false | false | comprobar las versiones de paquete que ya no guarda ningún índice firmado contra los archivos de la distribución (snapshot.debian.org, Launchpad, snapshot.ubuntu.com), que ven entonces qué versiones tiene este servidor |
 | `ports.bind_trace` | on / off | on | ver en el núcleo qué programa abre cada puerto en escucha |
 | `protect.tpm_strict` | true / false | false | el núcleo niega el TPM a lo que no es Arx ni un usuario conocido del TPM; apagado, se avisa (11.16) |
-| `protect.slice_writer` | auto / kubelet / none | auto (none sin paquete kubelet) | quién escribe `memory.max` y `pids.max` de `system.slice` fuera de systemd (kubelet con el driver cgroupfs): esos dos se avisan entonces en vez de reponerse y guardarse en el núcleo, con un aviso alto cuando aparece; `auto` solo reconoce el kubelet de su paquete, sin cambiar, que dice usar cgroupfs |
+| `protect.slice_writer` | auto / kubelet / none | auto (none sin paquete kubelet) | quién escribe `memory.max` y `pids.max` de `system.slice` fuera de systemd (kubelet con el driver cgroupfs): esos dos se avisan entonces en vez de reponerse y guardarse en el núcleo, con un aviso alto cuando aparece; `auto` solo reconoce el kubelet de su paquete, sin cambiar y verificado contra su repositorio firmado (con apt, cuando alguien con cuenta acepta la llave de pkgs.k8s.io; con dnf, cuando alguien con cuenta acepta la llave que dnf importó de pkgs.k8s.io), que dice usar cgroupfs |
 | `public_ports` | puerto, puerto… | — | puertos públicos: un escaneo nunca corta las conexiones nuevas hacia ellos (los que alcanzan muchas redes se descubren solos) |
 | `ransomware.canaries` | true / false | true | ficheros cebo que un cifrador encuentra primero |
 | `ransomware.canary_max_dirs` | 10–5000 | 500 | como mucho, cuántos directorios reciben un cebo |

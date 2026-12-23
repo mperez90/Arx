@@ -1280,6 +1280,7 @@ firewall does not give the channel back: Arx puts it back. Brute-force sources a
 ```bash
 sudo arx unblock               # temporary blocks in force and when they expire
 sudo arx unblock <ip|id>       # lift one now (asks for your account)
+sudo arx unblock <network>     # lift the brake on a whole network (such as 2001:db8:1:2::/64)
 ```
 
 Tier 1 blocks (an IP, a port, a flood source slowed down) lift on their own after 60 minutes, or 30 for a flood. A
@@ -1290,6 +1291,18 @@ in IPv4, /64 in IPv6) are blocked within 24 hours, the whole network is blocked:
 that. A network is never blocked whole if it is private, holds an address of this server or of your session, is out of
 bounds, or someone this server knows logged in from it. Use this for a false positive you do not want to wait for. To
 stop it coming back, `arx accept <id>`.
+
+A tip if you administer from a network with other devices (an office, a home with several devices): reuse your SSH
+connection with `ControlMaster` and `ControlPersist`. Later sessions travel over the connection that is already open
+and authenticated, and what other devices on your network do does not cut it. In `~/.ssh/config` on the machine you
+connect from:
+
+```
+Host my-server
+    ControlMaster auto
+    ControlPath ~/.ssh/cm-%r@%h:%p
+    ControlPersist 4h
+```
 
 ### 7.6 `arx unlock`: locked accounts
 
@@ -1629,7 +1642,7 @@ The keys:
 | `pkgseal.snapshot` | true / false | false | check package versions no signed index keeps any more against the distribution's archives (snapshot.debian.org, Launchpad, snapshot.ubuntu.com), which then see which versions this server runs |
 | `ports.bind_trace` | on / off | on | see in the kernel which program opens each listening port |
 | `protect.tpm_strict` | true / false | false | the kernel denies the TPM to whatever is neither Arx nor a known TPM user; off, it is alerted (11.16) |
-| `protect.slice_writer` | auto / kubelet / none | auto (none without a kubelet package) | who writes `memory.max` and `pids.max` of `system.slice` outside systemd (kubelet with the cgroupfs driver): those two are then warned about instead of put back and guarded in the kernel, with a high alert when it appears; `auto` only recognizes the kubelet of its package, unchanged, that says it uses cgroupfs |
+| `protect.slice_writer` | auto / kubelet / none | auto (none without a kubelet package) | who writes `memory.max` and `pids.max` of `system.slice` outside systemd (kubelet with the cgroupfs driver): those two are then warned about instead of put back and guarded in the kernel, with a high alert when it appears; `auto` only recognizes the kubelet of its package, unchanged and verified against its signed repository (on apt systems, once someone with an account accepts the pkgs.k8s.io key; on dnf systems, once someone with an account accepts the key dnf imported from pkgs.k8s.io), that says it uses cgroupfs |
 | `public_ports` | port, port… | — | public ports: a scan never cuts new connections to them (the ones many networks reach are found by themselves) |
 | `ransomware.canaries` | true / false | true | bait files an encryptor finds first |
 | `ransomware.canary_max_dirs` | 10–5000 | 500 | at most this many directories get a bait file |
