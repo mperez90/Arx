@@ -1417,6 +1417,11 @@ def _own_dropin(path: str) -> bool:
     manual); con cualquier otra cosa dentro, es de otro."""
     from arx.modules import selfprotect
     own = selfprotect.dropins()
+    if os.path.basename(path) == selfprotect.LIMITS_DROPIN_NAME:
+        # los topes que aceptó una cuenta (arx protect limits), con el contenido que guarda el gate
+        unit = os.path.basename(os.path.dirname(path))[:-2]
+        st = selfprotect.ask_gate({"op": "status"}) or {}
+        return selfprotect.own_limits_dropin(unit, selfprotect.clean_unit_limits(st.get("unit_limits")), path)
     if path not in own:
         return False
     try:
@@ -1532,6 +1537,11 @@ def uninstall() -> int:
         except OSError:
             pass
     _seal_extra([gate.UNIT_PATH, DNSEARLY_UNIT_PATH], add=False)
+    for unit in selfprotect.LIMITS_UNITS.values():   # los topes que aceptó una cuenta (arx protect limits)
+        try:
+            os.unlink(selfprotect.dropin_limits(unit))
+        except OSError:
+            pass
     for d in DROPIN_DIRS:   # sin sus drop-ins, sus directorios vacíos tampoco quedan
         try:
             os.rmdir(d)

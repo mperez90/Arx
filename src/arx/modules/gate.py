@@ -2320,7 +2320,7 @@ def wake_watch_start(wake) -> bool:
 
 
 RESTART_EXIT = 75  # salir para volver a empezar sin las marcas de zonas (systemd reinicia: Restart=on-failure)
-GATE_TAKEN_EXIT = 76   # otro gate vivo tiene el socket y contesta: este se va sin quitárselo (RestartPreventExitStatus)
+GATE_TAKEN_EXIT = 76   # otro gate de Arx vivo tiene el socket: este se va sin quitárselo (RestartPrevent/SuccessExitStatus)
 # lo que la unidad del gate declara de sus topes y de su puntuación para el OOM: lo que el gate repone en cada vuelta
 GATE_MEMORY_MAX_TEXT, GATE_MEMORY_MAX = "512M", 512 << 20
 GATE_TASKS_MAX = 64
@@ -2377,7 +2377,8 @@ def _keep_limits(keeper) -> list[str]:
             getattr(keeper, "unlocked_until", 0.0) > time.time() or \
             selfprotect._proc_cgroup(os.getpid()) != selfprotect._unit_cgroup("arx-gate.service"):
         return []
-    restored = keep_own_limits()
+    restored = keep_own_limits(selfprotect.declared_limits(
+        GATE_LIMITS, (getattr(keeper, "auth", None) or {}).get("unit_limits", {}).get("arx-gate.service")))
     if restored:
         with keeper.lock:
             keeper.events.append({"at": time.time(), "action": "self_limits_restored", "what": restored[:8]})
@@ -2405,19 +2406,27 @@ def _limits_watch(keeper, stop: threading.Event) -> threading.Thread | None:
 
 
 def throttle_mark(cgroup_root: str = "/sys/fs/cgroup", proc: str = "/proc/self") -> int | None:
-    """Cuántas veces ha frenado el núcleo al cgroup de este proceso por sus topes de memoria (memory.events: high y
-    max); None si no se sabe."""
+    """Cuántas veces ha frenado el núcleo a este proceso por topes de memoria: memory.events (high y max) de su cgroup
+    y de cada uno de encima (el frenado lo paga el proceso, pero lo cuenta el cgroup que tiene el tope: un
+    set-property sobre system.slice frena al gate desde arriba). None si no se sabe."""
     try:
         with open(f"{proc}/cgroup", encoding="ascii", errors="replace", newline="\n") as f:
             rel = next((line.split("::", 1)[1].strip() for line in f if line.startswith("0::")), None)
-        if not rel:
-            return None
-        with open(os.path.join(cgroup_root, rel.lstrip("/"), "memory.events"), encoding="ascii", errors="replace",
-                  newline="\n") as f:
-            ev = dict(line.split(None, 1) for line in f if " " in line)
-        return int(ev.get("high", 0)) + int(ev.get("max", 0))
-    except (OSError, ValueError):
+    except OSError:
         return None
+    if not rel:
+        return None
+    total, seen, parts = 0, False, [p for p in rel.strip("/").split("/") if p]
+    for i in range(len(parts), 0, -1):
+        try:
+            with open(os.path.join(cgroup_root, *parts[:i], "memory.events"), encoding="ascii", errors="replace",
+                      newline="\n") as f:
+                ev = dict(line.split(None, 1) for line in f if " " in line)
+            total += int(ev.get("high", 0)) + int(ev.get("max", 0))
+            seen = True
+        except (OSError, ValueError):
+            continue
+    return total if seen else None
 
 
 def _stuck(pending_s: float, throttled_s: float | None) -> bool:
@@ -2562,9 +2571,9 @@ def _drop_stale_gate_pins(keeper) -> None:
 
 
 def _gate_taken(pid: int) -> int:
-    """Otro gate de Arx sigue vivo y contesta en su socket: este se va sin quitárselo, y lo dice."""
-    print(tr("⚠ gate: another Arx gate (pid {pid}) is running and answering on its socket: this one leaves without "
-             "taking its place", pid=pid), flush=True)
+    """Otro gate de Arx sigue vivo con su socket: este se va sin quitárselo, y lo dice."""
+    print(tr("⚠ gate: another Arx gate (pid {pid}) is running and holds its socket: this one leaves without taking "
+             "its place", pid=pid), flush=True)
     return GATE_TAKEN_EXIT
 
 
@@ -3396,8 +3405,10 @@ ExecStart={exec_start} gate run
 UnsetEnvironment={_unset_env()}
 Restart=on-failure
 RestartSec=2
-# Another gate already holds the socket and answers on it (a start after a refused stop): it leaves without taking over.
+# Another Arx gate is running and holds the socket (a start after a refused stop): it leaves without taking over, and
+# the unit is left inactive, not failed (nothing starts it again every quarter of an hour).
 RestartPreventExitStatus={GATE_TAKEN_EXIT}
+SuccessExitStatus={GATE_TAKEN_EXIT}
 # It is ordered before ssh and logins: READY comes before the heavy kernel loads (they run in their own thread), and a
 # hung start never holds a login for more than half a minute.
 TimeoutStartSec=30
