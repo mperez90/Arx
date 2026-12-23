@@ -56,6 +56,13 @@ class WhoIsArx(Machine):
         self.stat[120] = (100, 40)                       # más viejo que quien lleva ahora el número de su padre
         self.assertFalse(selfprotect.is_arx(120))
 
+    def test_a_service_that_ended_while_looking_is_not_whoever_took_its_number(self):
+        seen = iter([(1, 50), (1, 900)])
+        self.stat.pop(100)
+        with mock.patch.object(selfprotect, "_stat",
+                               lambda pid: next(seen) if pid == 100 else self.stat.get(pid)):
+            self.assertFalse(selfprotect.is_arx(100))
+
     def test_a_long_chain_ends(self):
         for i in range(1000, 1000 + selfprotect.LINEAGE_DEPTH + 5):
             self.stat[i] = (i + 1, 5000 - i)
@@ -170,6 +177,10 @@ class TheGateKnowsArx(Machine):
         self.assertEqual(k._greet_guardian(100), {"ok": True, "arxid": True})
         self.assertEqual(self.shield.arxid, {(100, 50), (200, 60)})
         self.assertIn(("modules", [(100, 50), (200, 60)]), k.log)
+
+    def test_it_says_so_only_if_it_is_in_the_maps(self):
+        self.shield.set_arxid = lambda ids: None                   # el núcleo no lo admitió
+        self.assertEqual(self.keeper()._greet_guardian(100), {"ok": True, "arxid": False})
 
     def test_nobody_else_is_introduced(self):
         k = self.keeper()
@@ -330,6 +341,56 @@ class ObjectsOfTheGuardian(unittest.TestCase):
             self.assertEqual(mg.ids, {(modguard.OBJ_PROG, 3)})
 
 
+class WhatTheGateGuards(unittest.TestCase):
+    """Los programas de lo clavado del linaje y de los árboles valiosos, ejecutados: Arx es quien está en `arxid`."""
+    OFF = {"tgid": 8, "group_leader": 16, "start": 24, "start_boottime": 24, "i_ino": 8, "i_sb": 16, "s_dev": 4, "map_id": 12,
+           "d_inode": 8, "d_parent": 16, "i_size": 32}
+    CTX, INODE, SB, DENTRY, MAP, TASK = 0x1000, 0x2000, 0x3000, 0x4000, 0x5000, 0x6000
+    ARX = (900, 77)
+    DIR = struct.pack("<QQ", 1234, 9)
+    ONE = struct.pack("<Q", 1)
+
+    def vm(self, pid, ticks, maps, keys, vals, tables):
+        from test_0112_identidad_arx import IdentVM
+        vm = IdentVM(self.OFF, {**maps, "arxid": 40}, {**keys, "arxid": 16}, {**vals, "arxid": 4}, self.TASK)
+        vm.task(self.TASK, pid, ticks * bpflsm.NSEC_PER_TICK)
+        vm.tables = {**tables, "arxid": {bpflsm.ident_key(*self.ARX): struct.pack("<I", 1)}}
+        vm.put(self.INODE + 8, 8, 1234)
+        vm.put(self.INODE + 16, 8, self.SB)
+        vm.put(self.INODE + 32, 8, 500)
+        vm.put(self.SB + 4, 4, 9)
+        return vm
+
+    def pin(self, pid, ticks, dirs, ino=1234):
+        fds = {"pindir": 41, "pinids": 42, "pindeny": 43}
+        vm = self.vm(pid, ticks, fds, {"pindir": 16, "pinids": 4, "pindeny": 4}, {k: 8 for k in fds},
+                     {"pindir": {self.DIR: self.ONE}, "pinids": {struct.pack("<I", 70): self.ONE}, "pindeny": {}})
+        vm.put(self.INODE + 8, 8, ino)
+        vm.put(self.MAP + 12, 4, 70)
+        vm.put(self.CTX, 8, self.MAP if dirs is None else self.INODE)
+        got = vm.run(kshield.pin_guard_program(self.OFF, {**fds, "arxid": 40}, dirs), self.CTX)
+        return got == 0, vm.tables["pindeny"]
+
+    def test_the_pinned_lineage(self):
+        for dirs in ((0,), None):
+            self.assertEqual(self.pin(*self.ARX, dirs), (True, {}))
+            self.assertEqual(self.pin(900, 78, dirs), (False, {struct.pack("<I", 900): self.ONE}))
+        self.assertEqual(self.pin(900, 78, (0,), ino=5), (True, {}))         # otro directorio
+
+    def test_a_valuable_tree(self):
+        fds = {"vtrees": 41, "vstate": 42, "vcount": 43, "vbraked": 44}
+        state = {struct.pack("<I", i): struct.pack("<Q", v) for i, v in ((0, 1), (1, 10), (2, 10 ** 12))}
+        for who, want in ((self.ARX, True), ((900, 78), False)):
+            vm = self.vm(*who, fds, {"vtrees": 16, "vstate": 4, "vcount": 8, "vbraked": 8},
+                         {"vtrees": 4, "vstate": 8, "vcount": 16, "vbraked": 8},
+                         {"vtrees": {self.DIR: struct.pack("<I", 3)}, "vstate": state,
+                          "vcount": {struct.pack("<Q", 3): struct.pack("<QQ", 10 ** 15 - 5, 10)}, "vbraked": {}})
+            vm.put(self.DENTRY + 8, 8, self.INODE)
+            vm.put(self.CTX, 8, self.DENTRY)
+            got = vm.run(kshield.valuable_program(self.OFF, {**fds, "arxid": 40}, "dentry", 0), self.CTX)
+            self.assertEqual((got == 0, not vm.tables["vbraked"]), (want, want), who)
+
+
 class OwnMarkProgram(unittest.TestCase):
     """ownmark: lo marcado pasa solo si su socket está apuntado; lo demás, siempre."""
     SKB, SK, COOKIE = 0x1000, 0x3000, 0xC00C1E
@@ -348,7 +409,7 @@ class OwnMarkProgram(unittest.TestCase):
                 return super().helper(n, r)
         vm = VM({"tgid": 8}, {"grants": 5, "dropped": 6}, {"grants": 8, "dropped": 8}, {"grants": 4, "dropped": 8}, 0)
         vm.put(self.SKB + ownmark.SKB_SK, 8, sk)
-        vm.put(self.SK + ownmark.SOCK_MARK, 4, mark)
+        vm.put((self.SK if full else 0) + ownmark.SOCK_MARK, 4, mark)      # sin socket completo, nada que leer en r0
         vm.tables = {"grants": {struct.pack("<Q", c): b"\1\0\0\0" for c in granted}, "dropped": dict(dropped or {})}
         return vm.run(ownmark.program(selfnet.OWN_MARK, 5, 6), self.SKB), vm.tables["dropped"]
 

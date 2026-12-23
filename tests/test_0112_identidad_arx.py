@@ -79,6 +79,13 @@ class IdentVM:
             elif op in (0x15, 0x55):
                 if (r[dst] == (imm & M64)) == (op == 0x15):
                     pc += off
+            elif op in (0x1D, 0x5D, 0x2D):          # con otro registro: ==, !=, >
+                if {0x1D: r[dst] == r[src], 0x5D: r[dst] != r[src], 0x2D: r[dst] > r[src]}[op]:
+                    pc += off
+            elif op in (0x0F, 0x1F, 0x4F):
+                r[dst] = {0x0F: r[dst] + r[src], 0x1F: r[dst] - r[src], 0x4F: r[dst] | r[src]}[op] & M64
+            elif op == 0x67:
+                r[dst] = (r[dst] << imm) & M64
             elif op == 0x05:
                 pc += off
             elif op == 0x85:
@@ -103,6 +110,10 @@ class IdentVM:
             for i in range(r[2]):
                 self.mem[r[1] + i] = self.mem.get(r[3] + i, 0)
             return 0
+        if n == bpflsm.HELPER_UID_GID:
+            return 0
+        if n == bpflsm.HELPER_KTIME:
+            return 10 ** 15
         if n == bpflsm.HELPER_COMM:
             for i, ch in enumerate(b"intruso".ljust(r[2], b"\0")[:r[2]]):
                 self.mem[r[1] + i] = ch

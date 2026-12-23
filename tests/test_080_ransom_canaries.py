@@ -450,6 +450,7 @@ class TheGateDecides(Base):
     def test_arx_itself_reading_a_bait_is_not_an_event(self):
         from arx.modules import selfprotect
         g, looked = self.gate(), []
+        g._halt = lambda pid, birth=None: self.kills.append(pid) or True
         with mock.patch.object(gate, "who", lambda pid: {"kind": "service", "cgroup": "system.slice/arx.service"}), \
                 mock.patch.object(selfprotect, "is_arx", lambda pid: pid == 4242), \
                 mock.patch.object(selfprotect, "maybe_arx", lambda pid: pid == 4243), \

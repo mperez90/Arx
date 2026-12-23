@@ -1379,7 +1379,7 @@ class KernelCover:
 
     def retry_pin_guard(self) -> bool:
         """La guarda de lo clavado, si esperaba a que el gate estuviera comprobado y ya lo está. True si se puso ahora."""
-        if not getattr(self, "pin_waits", False) or self.shield is None or not self.shield.has_arx(os.getpid()):
+        if not getattr(self, "pin_waits", False):
             return False
         self._load_pin_guard()
         return not self.pin_waits
