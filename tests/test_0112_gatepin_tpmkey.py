@@ -133,7 +133,6 @@ class AGateThatCannotReadItYet(_Gate):
         la terminal a quien tuvo algún fallo; lo remoto espera hasta comprobarlo, y entonces deja de esperar."""
         from arx import throttle
         self.start()
-        now = time.time()
         self.k.auth.setdefault("fails", {})["mperez"] = {"local": {"streak": 0, "until": 0,
                                                                    "days": {time.strftime("%Y%m%d"): 2}}}
         self.assertTrue(self.k._persist_auth())
@@ -152,7 +151,6 @@ class AGateThatCannotReadItYet(_Gate):
     def test_a_state_that_is_not_good_still_makes_everyone_wait(self):
         from arx import throttle
         self.start()
-        now = time.time()
         self.k.auth.setdefault("fails", {})["mperez"] = {"local": {"streak": 0, "until": 0}}
         self.assertTrue(self.k._persist_auth())
         self.k.close()
