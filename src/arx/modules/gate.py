@@ -1070,7 +1070,8 @@ class Gate:
                 path, stamp, sha = ref
                 if statsig.stamp(st) == stamp:
                     got = privcontent.digest(efd, limit=PRIVILEGED_MAX_BYTES)
-                    deny = got is not None and got["sha256"] != sha
+                    # reescrito mientras se leía es otra versión: la comprueba el guardián
+                    deny = got is not None and got["sha256"] != sha and statsig.stamp(os.fstat(efd)) == stamp
         except Exception as _err:  # noqa: BLE001 - lo que no se puede saber, se permite (y lo mira el guardián)
             vitals.swallowed("gate.Gate.handle_privileged", _err)
             deny = False

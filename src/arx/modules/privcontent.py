@@ -199,6 +199,8 @@ def judge(fd: int) -> dict:
     path = _path(fd)
     out = {"path": path, "sha256": sha}
     if same:
+        if statsig.stamp(os.fstat(fd)) != stamp:
+            return {**out, "verdict": "wait"}   # lo reescribieron mientras se leía: es otra versión
         # el sistema de ficheros no apuntó ningún cambio desde que se comprobó, y el contenido es otro
         return {**out, "verdict": "memory", "want": known["sha256"]}
     pkg, want = _reference(path, st)
@@ -373,8 +375,12 @@ def _drain() -> int:
     with _cond:
         batch = list(_queue.values())
         _queue.clear()
-    # lo de root primero, y de menor a mayor: un fichero enorme no retrasa a sudo
-    for job in sorted(batch, key=lambda j: (j["st"].st_uid != 0, j["st"].st_size)):
+    # lo ejecutado antes que lo del barrido; lo de root primero, y de menor a mayor: un fichero enorme no retrasa a sudo
+    batch.sort(key=lambda j: (not j["runs"], j["st"].st_uid != 0, j["st"].st_size))
+    swept = [j for j in batch if not j["runs"]]
+    for job in batch:
+        if len(swept) > 1 and job is swept[0]:
+            _ask_owners(swept)
         try:
             _check(job)
         except Exception as _err:  # noqa: BLE001 - uno que falle no deja sin comprobar los demás
@@ -382,6 +388,15 @@ def _drain() -> int:
         finally:
             os.close(job["fd"])
     return len(batch)
+
+
+def _ask_owners(jobs: list[dict]) -> None:
+    """De qué paquete es cada uno, en una sola pregunta (pkgdb la guarda): al arrancar son decenas de ficheros."""
+    from arx.modules import pkgdb
+    try:
+        pkgdb.owners([_path(j["fd"]) for j in jobs])
+    except Exception as _err:  # noqa: BLE001 - sin respuesta ahora, cada uno preguntará por el suyo
+        vitals.swallowed("privcontent._ask_owners", _err)
 
 
 def _check(job: dict) -> dict:

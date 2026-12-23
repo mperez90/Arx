@@ -149,6 +149,20 @@ class Judge(Base):
         self.addCleanup(os.close, self.w)
         self.assertEqual(self.judge(path)["verdict"], "wait")
 
+    def test_a_file_rewritten_while_it_is_read_is_another_version(self):
+        path = self.program()
+        self.pkg[path] = {md5(b"A" * 5000)}
+        self.assertEqual(self.judge(path)["verdict"], "ok")
+        real = pc.digest
+
+        def rewritten(fd, *a, **k):
+            with open(path, "r+b") as f:
+                f.write(b"B" * 5000)
+            os.utime(path, ns=(1, 1))
+            return real(fd, *a, **k)
+        with mock.patch.object(pc, "digest", rewritten):
+            self.assertEqual(self.judge(path)["verdict"], "wait")
+
     def test_two_readings_that_differ_are_no_verdict(self):
         path = self.program(data=b"x" * 3000)
         self.disk = lambda fd, size: sha(b"other")
@@ -228,6 +242,19 @@ class Runs(Base):
             pc._drain()
         self.assertEqual(order[:2], [(0, 901), (0, 900)])
         self.assertEqual(len(order), pc.OTHERS_MAX + 2)
+
+    def test_the_sweep_asks_for_all_the_packages_at_once_and_after_what_was_run(self):
+        from arx.modules import pkgdb
+        order = []
+        swept = [self.program(n, data=n.encode() * 50) for n in ("a", "b", "c")]
+        ran = self.program("z", data=b"z" * 9000)
+        self.assertEqual(pc.prime(swept), 3)
+        pc._submit(os.open(ran, os.O_RDONLY), os.stat(ran), {"pid": 1, "birth": 1, "uid": 5, "ts": 0})
+        with mock.patch.object(pkgdb, "owners", side_effect=lambda ps: order.append(sorted(ps))), \
+                mock.patch.object(pc, "_check", lambda job: order.append(self.paths[job["st"].st_ino])):
+            self.assertEqual(pc._drain(), 4)
+        self.assertEqual(order[:2], [ran, sorted(swept)])
+        self.assertEqual(sorted(order[2:]), sorted(swept))
 
     def test_the_exec_notice_offers_the_open_file(self):
         fd = os.open(self.program(), os.O_RDONLY)
@@ -432,6 +459,21 @@ class GateSide(Base):
                     mock.patch.object(gate, "_uid", return_value=0), mock.patch.object(g, "handle") as handle:
                 g.loop_once()
             self.assertEqual(handle.call_count, zones, p)
+
+    def test_a_file_rewritten_while_it_is_read_is_allowed(self):
+        path = self.program()
+        g = self.gate()
+        g.keeper.privileged = self.refs(path)
+        g.mark_privileged()
+        fd = os.open(path, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+
+        def rewritten(efd, limit=0):
+            os.utime(path, ns=(1, 1))
+            return {"sha256": "0" * 64}
+        with mock.patch.object(gate, "_uid", return_value=2000), mock.patch.object(pc, "digest", rewritten):
+            self.assertTrue(g.handle_privileged(fd, 4242))
+        g._respond.assert_called_with(fd, True)
 
     def test_what_cannot_be_read_is_allowed(self):
         path = self.program()
