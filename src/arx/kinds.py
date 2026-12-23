@@ -362,7 +362,7 @@ _RUNTIME = ("services", "self_config_off_refused", "self_unlock_stale", "self_un
 _NO_PLAN = (
     "account_lock_orphan", "account_locked", "ai_hunt", "ai_pending", "ai_shadow", "audit_rules_missing", "auditd",
     "c2_contact", "clock_behind", "cobred_adopted", "confirm", "container_exec", "container_image", "export_test",
-    "falco", "flow_overflow", "gate_events_dropped", "gate_writer_stuck", "hot_stop", "incident", "incident_group",
+    "falco", "flow_overflow", "gate_dirs_capped", "gate_events_dropped", "gate_writer_stuck", "hot_stop", "incident", "incident_group",
     "integrity_watch_added", "intrusion",
     "kernel_code_denied", "kernel_code_load", "kernel_shield_degraded", "landlock_healed", "landlock_stale",
     "landlock_suspect", "local_auth_failure", "log_chain_restart", "log_compacted", "log_epoch",

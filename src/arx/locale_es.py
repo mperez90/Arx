@@ -4009,6 +4009,25 @@ ES = {
         '  zonas          {z}',
     '  directories    {n} marked one by one':
         '  directorios    {n} marcados uno a uno',
+    '  directories    {n} marked one by one (at most {cap})':
+        '  directorios    {n} marcados uno a uno (como mucho {cap})',
+    '  root zones     in the kernel, by their folder: {z}':
+        '  zonas raíz     en el núcleo, por su carpeta: {z}',
+    '  ⚠ unwatched    {seen} directories, past the limit: account {who} has {n}':
+        '  ⚠ sin vigilar  {seen} directorios, pasado el tope: la cuenta {who} tiene {n}',
+    '  proposal       make /tmp a tmpfs (sudo systemctl enable --now tmp.mount, then restart): Arx watches it whole':
+        '  propuesta      haz de /tmp un tmpfs (sudo systemctl enable --now tmp.mount y reinicia): Arx lo vigila entero',
+    'in the kernel, by their folder (bpf-lsm)':
+        'en el núcleo, por su carpeta (bpf-lsm)',
+    'by directory marks (fanotify): {n} of at most {cap}':
+        'por marcas de directorio (fanotify): {n} de como mucho {cap}',
+    '  root zones     {v}':
+        '  zonas raíz     {v}',
+    'the gate watches at most {cap} directories of {tops} one by one and there are {seen}: account {who} has {n} of them':
+        'el gate vigila como mucho {cap} directorios de {tops} uno a uno y hay {seen}: la cuenta {who} tiene {n}',
+    'thousands of directories of one account in a temporary folder is a signal by itself; look at what account {who} keeps there and what runs from it (arx gate log)':
+        'miles de directorios de una cuenta en una carpeta temporal ya son una señal; mira qué guarda ahí la cuenta {who} '
+        'y qué se ejecuta desde ahí (arx gate log)',
     '  not marked     {f}':
         '  sin marcar     {f}',
     "  learning       until {date}, the services outside system.slice: {n} learned, {p} waiting for you":
