@@ -543,7 +543,10 @@ class RpmAuditOps(unittest.TestCase):
         os.environ["ARX_STATE_DIR"] = os.path.join(d, "state")
         pkgtx.clear_cache()
         self.addCleanup(pkgtx.clear_cache)
-        for obj, name, value in ((pkgdb, "backend", lambda: "rpm"), (pkgtx, "DNF_LOGS", ())):
+        # las líneas de ROCKY_OPS son del 8-dic de 2026: la hora de la prueba, justo después (RPM_OPS_TTL_S las
+        # quitaba desde el 22-dic)
+        for obj, name, value in ((pkgdb, "backend", lambda: "rpm"), (pkgtx, "DNF_LOGS", ()),
+                                 (pkgtx.time, "time", lambda: 1796707200.0)):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
