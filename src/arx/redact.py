@@ -30,7 +30,9 @@ import base64
 import bisect
 import contextvars
 import functools
+import hmac
 import math
+import os
 import re
 import secrets
 import time
@@ -47,49 +49,55 @@ def redacted() -> str:
 # Prefijos de llave habituales, como red de seguridad ante secretos no registrados (02-H8: los de gitleaks con pocos
 # falsos positivos, por su prefijo y su longitud).
 _PREFIX_PATTERNS = [(m, re.compile(rx)) for m, rx in (
-    ("sk-", r"sk-ant-[A-Za-z0-9_\-]{12,}"),
-    ("sk-", r"sk-[A-Za-z0-9_\-]{16,}"),
-    ("polar_", r"polar_[A-Za-z0-9_\-]{12,}"),
+    ("sk-", r"sk-ant-[A-Za-z0-9_\-]{12,65536}"),
+    ("sk-", r"sk-[A-Za-z0-9_\-]{16,65536}"),
+    ("polar_", r"polar_[A-Za-z0-9_\-]{12,65536}"),
     ("", r"\b(?:A3T[A-Z0-9]|AKIA|ASIA|ABIA|ACCA)[A-Z2-7]{16}\b"),                       # AWS access key id
     ("_", r"\bgh[pousr]_[0-9A-Za-z]{36,255}\b"),                                         # GitHub
     ("github_pat_", r"\bgithub_pat_\w{82}\b"),
-    ("glpat-", r"\bglpat-[\w-]{20,}"),                                                    # GitLab
-    ("xox", r"\bxox[abposer]-[0-9A-Za-z-]{10,}"),                                         # Slack
-    ("xapp-", r"(?i)\bxapp-\d-[A-Z0-9]+-\d+-[a-z0-9]+"),                                    # Slack (app)
-    ("hooks.slack", r"hooks\.slack\.com/(?:services|workflows|triggers)/[A-Za-z0-9+/]{20,}"),
+    ("glpat-", r"\bglpat-[\w-]{20,65536}"),                                                    # GitLab
+    ("xox", r"\bxox[abposer]-[0-9A-Za-z-]{10,65536}"),                                         # Slack
+    ("xapp-", r"(?i)\bxapp-\d-[A-Z0-9]{1,64}-\d{1,32}-[a-z0-9]{1,65536}"),                                    # Slack (app)
+    ("hooks.slack", r"hooks\.slack\.com/(?:services|workflows|triggers)/[A-Za-z0-9+/]{20,65536}"),
     ("k_", r"\b[sr]k_(?:live|test|prod)_[0-9A-Za-z]{10,99}\b"),                           # Stripe
-    ("whsec_", r"\bwhsec_[A-Za-z0-9]{24,}"),                                               # Stripe (webhooks)
+    ("whsec_", r"\bwhsec_[A-Za-z0-9]{24,65536}"),                                               # Stripe (webhooks)
     ("AIza", r"\bAIza[\w-]{35}"),                                                          # Google
     ("npm_", r"\bnpm_[A-Za-z0-9]{36}\b"),
     ("hf_", r"\bhf_[A-Za-z]{34}\b"),                                                       # Hugging Face
     ("dop_v1_", r"\bdop_v1_[a-f0-9]{64}\b"),                                               # DigitalOcean
     ("SG.", r"\bSG\.[\w-]{22}\.[\w-]{43}\b"),                                              # SendGrid
-    ("hv", r"\bhv[sbr]\.[A-Za-z0-9_-]{20,}"),                                              # Vault (nuevos)
+    ("hv", r"\bhv[sbr]\.[A-Za-z0-9_-]{20,65536}"),                                              # Vault (nuevos)
     ("s.", r"\bs\.[A-Za-z0-9]{24}\b"),                                                    # Vault (de antes)
     (":A", r"(?<![0-9])\d{5,16}:A[A-Za-z0-9_-]{34}(?![A-Za-z0-9_-])"),                    # bot de Telegram
-    ("ey", r"\bey[A-Za-z0-9_-]{17,}\.ey[A-Za-z0-9_/\\-]{17,}\.[A-Za-z0-9_/\\-]{10,}"),    # JWT
+    ("ey", r"\bey[A-Za-z0-9_-]{17,1024}\.ey[A-Za-z0-9_/\\-]{17,16384}\.[A-Za-z0-9_/\\-]{10,65536}"),    # JWT
 )]
 _AWS = ("AKIA", "ASIA", "ABIA", "ACCA", "A3T")
 # el secreto de una llave de AWS, suelto: 40 de base64 con mayúsculas, minúsculas y cifras, muy disperso, que no es una
 # huella, una llave pública ni una ruta (`_aws_secret`)
-_AWS_SECRET = re.compile(r"(?<![A-Za-z0-9+/=_-])[A-Za-z0-9+/]{40}(?![A-Za-z0-9+/=_-])")
+_AWS_SECRET = re.compile(r"(?<![A-Za-z0-9+/_-])[A-Za-z0-9+/]{40}(?![A-Za-z0-9+/=_-])")
 # Un bloque de clave privada, entero o cortado (el expediente acota cada valor a 400 caracteres). Con su END más
 # próximo (≤ 16 KiB) o, si no lo hay, hasta donde siga el cuerpo en base64; en tiempo lineal: un texto con miles de
 # BEGIN sin END no puede volverlo cuadrático (`_private_keys`)
+# una línea de PEM suelta, sin su BEGIN (un trozo de una clave): entera, de 48 a 76 de base64, mezclada y dispersa
+_PEM_LINE = re.compile(r"(?m)^([ \t]{0,64})([A-Za-z0-9+/]{48,76}={0,2})([ \t]{0,64}\r?)$")
+# la cabecera de un bloque de YAML: «nombre: |» o «nombre: >» (con sus indicadores) al final de la línea
+_YAML_HEAD = re.compile(r"(?m)^([ \t]{0,256})(?:-[ \t]{1,8})?[\"']?([A-Za-z0-9_.-]{1,80})[\"']?[ \t]{0,64}:[ \t]{0,64}"
+                        r"[|>][-+0-9]{0,3}[ \t]{0,64}(?:#[^\n]{0,256})?\r?$")
+_YAML_TAIL = re.compile(r":[ \t]{0,64}[|>][-+0-9]{0,3}[ \t]{0,64}(?:#[^\n]{0,256})?\r?$")
 _PK_BEGIN = re.compile(r"-----BEGIN[ A-Z0-9_-]{0,40}PRIVATE KEY(?: BLOCK)?-----")
 _PK_END = re.compile(r"-----END[ A-Z0-9_-]{0,40}PRIVATE KEY(?: BLOCK)?-----")
-_PK_BODY = re.compile(r"[A-Za-z0-9+/=\s\\]*")
+_PK_BODY = re.compile(r"[A-Za-z0-9+/=\s\\]{0,65536}")
 # Lo que va entre el nombre y el valor: comillas (también escapadas, dentro de un JSON) y el separador
 _Q = r"\\?[\"']?"
 # Authorization: el nombre y el esquema se quedan; la credencial, no
-_AUTH_HEADER = re.compile(r"(?i)\b((?:proxy-)?authorization" + _Q + r"\s*[:=]\s*" + _Q + r"\s*"
-                          r"((?:bearer|basic|token|digest|negotiate|ntlm|apikey|sso-key|key)\s+)?)"
-                          r"([^\s\"'\\,;]{4,})")
+_AUTH_HEADER = re.compile(r"(?i)\b((?:proxy-)?authorization" + _Q + r"\s{0,64}[:=]\s{0,64}" + _Q + r"\s{0,64}"
+                          r"((?:bearer|basic|token|digest|negotiate|ntlm|apikey|sso-key|key)\s{1,64})?)"
+                          r"([^\s\"'\\,;]{4,65536})")
 # la cabecera Cookie (y Set-Cookie): la sesión es una credencial
-_COOKIE = re.compile(r"(?i)\b((?:set-)?cookie" + _Q + r"\s*:\s*)([^\r\n\"'\\]{6,})")
+_COOKIE = re.compile(r"(?i)\b((?:set-)?cookie" + _Q + r"\s{0,64}:\s{0,64})([^\r\n\"'\\]{6,65536})")
 # usuario:clave@ en una URL (y una llave sola como usuario: https://ghp_x@github.com)
-_URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{1,15}://)([^/\s:@'\"\\]*):([^/\s@'\"\\]+)@")
-_URL_TOKEN = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{1,15}://)([A-Za-z0-9_-]{20,})@")
+_URL_USERINFO = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{1,15}://)([^/\s:@'\"\\]{0,256}):([^/\s@'\"\\]{1,1024})@")
+_URL_TOKEN = re.compile(r"(?i)\b([a-z][a-z0-9+.-]{1,15}://)([A-Za-z0-9_-]{20,1024})@")
 # nombre=valor (o «nombre: valor») cuyo nombre dice que es un secreto. Los nombres cortos (`pass`, `pwd`) solo solos o
 # tras «_», «.» o «-» (DB_PASS, MYSQL_PWD): «bypass=» no es una clave; «PWD=/root» de sudo es una ruta y no se toca
 _LONG_NAME = (r"(?:passw(?:or)?d|passphrase|secret|token|api[_-]?key|apikey|access[_-]?key|secret[_-]?key|"
@@ -99,17 +107,17 @@ _SECRET_NAME = r"(?:[A-Za-z0-9_.-]{0,40}?" + _LONG_NAME + r"|(?:[A-Za-z0-9.-]{0,
 # URL), no dentro de la clave («Tr0ub4dor&3»)
 _BARE = r"(?:[^\s\"'\\&;,<>)\]}]|&(?![A-Za-z0-9_.\[\]-]+=)){1,200}"
 _ASSIGN = re.compile(r"(?i)(?<![A-Za-z0-9_.-])(" + _SECRET_NAME + r")(?![A-Za-z0-9_])(" + _Q +
-                     r"\s*(?::=|=>|=|:)\s*" + _Q + r")(\"[^\"\n]{1,200}\"|'[^'\n]{1,200}'|" + _BARE + r")")
+                     r"\s{0,64}(?::=|=>|=|:)\s{0,64}" + _Q + r")(\"[^\"\n]{1,200}\"|'[^'\n]{1,200}'|" + _BARE + r")")
 # --password X, --pass X, --token=X, --api-key X…
-_FLAG = re.compile(r"(?i)(?<![\w-])(--?(?:[a-z0-9]+-)*(?:passw(?:or)?d|pass|passphrase|secret|token|api-?key|"
-                   r"access-?key|auth-?token|client-secret)(?:=|\s+))(\"[^\"\n]{1,200}\"|'[^'\n]{1,200}'|"
+_FLAG = re.compile(r"(?i)(?<![\w-])(--?(?:[a-z0-9]{1,32}-){0,16}(?:passw(?:or)?d|pass|passphrase|secret|token|api-?key|"
+                   r"access-?key|auth-?token|client-secret)(?:=|\s{1,64}))(\"[^\"\n]{1,200}\"|'[^'\n]{1,200}'|"
                    r"[^\s\"'-][^\s\"']{0,199})")
-_USER_PCT = re.compile(r"((?<!\S)(?:-U|--user(?:name)?)(?:=|\s+)" + _Q + r"[^\s%'\"\\]{1,64}%)([^\s'\"\\]{1,200})")
-_CHPASSWD = re.compile(r"((?:echo|printf)\s+(?:-[en]+\s+)?[\"']?[A-Za-z0-9_.-]{1,32}:)([^\s\"'|]+)"
-                       r"([\"']?\s*\|\s*(?:sudo\s+)?chpasswd\b)")
+_USER_PCT = re.compile(r"((?<!\S)(?:-U|--user(?:name)?)(?:=|\s{1,64})" + _Q + r"[^\s%'\"\\]{1,64}%)([^\s'\"\\]{1,200})")
+_CHPASSWD = re.compile(r"((?:echo|printf)\s{1,64}(?:-[en]{1,8}\s{1,64})?[\"']?[A-Za-z0-9_.-]{1,32}:)([^\s\"'|]{1,1024})"
+                       r"([\"']?\s{0,64}\|\s{0,64}(?:sudo\s{1,64})?chpasswd\b)")
 # Un token URL-codificado: el trozo entero sin espacios ni comillas que lleva un «%XX». Se cortan los trozos en una
 # pasada y se mira cada uno una vez.
-_URLENC_RUN = re.compile(r"[^\s\"'<>]+")
+_URLENC_RUN = re.compile(r"[^\s\"'<>]{1,65536}")
 _PCT_HEX = re.compile(r"%[0-9A-Fa-f]{2}")
 # Lo barato primero (revisor de corrección: `scrub` iba 11 veces más lento en cada `record`): si en el texto, en
 # minúsculas, no aparece ninguna de estas subcadenas, no se pasa ninguna regla (`in` sobre str va en C)
@@ -124,7 +132,7 @@ _VAULT_OLD = re.compile(r"\bs\.[A-Za-z0-9]{24}\b")
 _KW = re.compile(r"(?i)passw|passphrase|secret|token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|auth[_-]?key|"
                  r"client[_-]?secret|credential|pass|pwd")
 _NAMECH = frozenset("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_.-")
-_NAME_RUN = re.compile(r"[A-Za-z0-9_.-]+")   # una tira seguida de esos caracteres (un nombre posible)
+_NAME_RUN = re.compile(r"[A-Za-z0-9_.-]{1,65536}")   # una tira seguida de esos caracteres (un nombre posible)
 # lo que, escrito como valor, no es un secreto (con «:» y sin comillas, un valor que solo tiene letras tampoco:
 # «passwd: password updated» de la propia herramienta)
 _NOT_SECRET = {"", "none", "null", "nil", "true", "false", "yes", "no", "on", "off", "required", "optional", "unset",
@@ -134,18 +142,18 @@ _WORDISH = re.compile(r"^[A-Za-z_.-]+$")
 _PATHISH = re.compile(r"^(?:/|~/|\./|\.\./)[\w.@+-]*(?:/[\w.@+-]*)*$")
 _SUDO_TAGS = re.compile(r"^(?:NO)?(?:PASSWD|SETENV|EXEC|LOG_INPUT|LOG_OUTPUT|MAIL|FOLLOW|INTERCEPT)$")
 # un blob de alta entropía (scrub_free)
-_BLOB = re.compile(r"(?<![A-Za-z0-9+/=_.-])[A-Za-z0-9+/_-]{32,}={0,2}(?![A-Za-z0-9+/=_.-])")
+_BLOB = re.compile(r"(?<![A-Za-z0-9+/=_.-])[A-Za-z0-9+/_-]{32,65536}={0,2}(?![A-Za-z0-9+/=_.-])")
 BLOB_MIN_ENTROPY = 4.2   # bits por carácter: un hex (un hash) no pasa de 4; una llave en base64, ~5
 # lo que va delante de un blob que es una huella o una llave pública (evidencia, no secreto): SHA256:… de una llave,
 # SRI (sha384-…), go.sum (h1:…), y el cuerpo de una llave pública SSH (empieza siempre por AAAA)
-_EVIDENCE_BEFORE = re.compile(r"(?i)(?:sha(?:1|256|384|512)[:-]|md5:|h1:|ssh-(?:rsa|ed25519|dss)\s+|"
-                              r"ecdsa-sha2-nistp\d+\s+|sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com\s+)$")
+_EVIDENCE_BEFORE = re.compile(r"(?i)(?:sha(?:1|256|384|512)[:-]|md5:|h1:|ssh-(?:rsa|ed25519|dss)\s{1,40}|"
+                              r"ecdsa-sha2-nistp\d{1,4}\s{1,40}|sk-(?:ssh-ed25519|ecdsa-sha2-nistp256)@openssh\.com\s{1,40})$")
 # un hash SRI («sha512-…» de un package-lock o de un <script integrity>): el blob lleva el prefijo dentro (C-5)
-_SRI = re.compile(r"(?i)^sha(?:1|256|384|512)-[A-Za-z0-9+/]{20,}={0,2}$")
+_SRI = re.compile(r"(?i)^sha(?:1|256|384|512)-[A-Za-z0-9+/]{20,65536}={0,2}$")
 # una cartera de Monero o de Bitcoin (base58): la del minero es evidencia
 _WALLET = re.compile(r"^(?:[48][1-9A-HJ-NP-Za-km-z]{94}(?:[1-9A-HJ-NP-Za-km-z]{11})?|[13][1-9A-HJ-NP-Za-km-z]{25,34})$")
 # los comandos cuyas opciones de clave son conocidas: el primero de cada trozo de una línea de órdenes
-_SEGMENT = re.compile(r"[^;|&\n]+")
+_SEGMENT = re.compile(r"[^;|&\n]{1,65536}")
 _MYSQL_TOOLS = {"mysql", "mysqldump", "mysqladmin", "mysqlimport", "mysqlcheck", "mysqlshow", "mysqlslap", "mariadb",
                 "mariadb-dump", "mariadb-admin", "mariadb-import", "mariadb-check", "mariadb-show", "mariadb-slap"}
 _MONGO_TOOLS = {"mongo", "mongosh", "mongodump", "mongorestore", "mongoexport", "mongoimport", "mongostat", "mongotop"}
@@ -161,7 +169,7 @@ _PATH_UTILS = {"find", "ls", "cd", "cat", "grep", "egrep", "rm", "cp", "mv", "ch
                "rsync", "scp", "less", "more", "tail", "head", "vi", "vim", "nano", "test", "file", "which", "whereis",
                "type", "systemctl", "service", "journalctl", "apt", "apt-get", "dnf", "yum", "rpm", "dpkg", "man",
                "mkdir", "touch", "ln", "readlink", "realpath", "sha256sum", "md5sum", "strings", "objdump", "ldd"}
-_TOKEN = re.compile(r"\S+")
+_TOKEN = re.compile(r"\S{1,65536}")
 _known_cache: dict = {"sig": None, "vals": [], "at": -1e9, "path": None}
 KNOWN_RECHECK_S = 1.0   # otro proceso (la CLI) que cambie los secretos se ve como mucho 1 s después; este, en el acto
 
@@ -317,7 +325,7 @@ def _segment(seg: str) -> str:
     out = {}   # índice del token (en toks) → texto nuevo
     if cmd == "expect":   # revisión L4 (M10): lo que un guion de expect «envía» (send clave\r) es la clave
         at = allt[start][1]
-        return seg[:at] + re.sub(r"(\bsend\s+)(?![\$\[])([^\s\\\"']+)", lambda mm: mm.group(1) + redacted(), seg[at:])
+        return seg[:at] + re.sub(r"(\bsend\s{1,64})(?![\$\[])([^\s\\\"']{1,1024})", lambda mm: mm.group(1) + redacted(), seg[at:])
 
     def nxt(k):
         if k + 1 < len(toks) and not toks[k + 1][2].startswith("-"):
@@ -444,7 +452,52 @@ def _triggered(text: str) -> bool:
     low = text.lower()
     return any(t in low for t in _TRIGGERS) or ("s." in text and bool(_VAULT_OLD.search(text))) or \
         any(t in low for t in _CTX_TRIGGERS) or any(m in text for m in _MORE_MARKERS) or \
-        bool(_AWS_SECRET.search(text))
+        bool(_AWS_SECRET.search(text)) or bool(_PEM_LINE.search(text))
+
+
+def _pem_line(m: re.Match) -> str:
+    v = m.group(2).rstrip("=")
+    if not (any(c.isupper() for c in v) and any(c.islower() for c in v) and any(c.isdigit() for c in v)) \
+            or entropy(v) < BLOB_MIN_ENTROPY or v.startswith("AAAA"):
+        return m.group(0)
+    return m.group(1) + redacted() + m.group(3)
+
+
+def _yaml_blocks(text: str) -> str:
+    """El valor de «password: |» (o «>»): las líneas que siguen, más sangradas que la de su nombre."""
+    out, pos = [], 0
+    for m in _YAML_HEAD.finditer(text):
+        _tick()
+        if m.start() < pos:
+            continue
+        name = m.group(2)
+        if not (re.fullmatch(_SECRET_NAME, name, re.I) or _ctx_strength(name.strip(".-")) == 2):
+            continue
+        indent, at, first = len(m.group(1)), m.end() + 1, m.end() + 1
+        parts = []
+        while at <= len(text):
+            end = text.find("\n", at)
+            end = len(text) if end < 0 else end
+            line = text[at:end]
+            body = line.lstrip(" \t")
+            if body.strip():
+                if len(line) - len(body) <= indent:
+                    break
+                tail = len(body) - len(body.rstrip("\r"))
+                parts.append(line[:len(line) - len(body)] + redacted() + body[len(body) - tail:] if tail else
+                             line[:len(line) - len(body)] + redacted())
+            else:
+                parts.append(line)
+            at = end + 1
+        if not parts or all(not x.strip() for x in parts):
+            continue
+        stop = min(at - 1, len(text))
+        out += [text[pos:first], "\n".join(parts)]
+        pos = stop
+    if not out:
+        return text
+    out.append(text[pos:])
+    return "".join(out)
 
 
 def _aws_secret(m: re.Match) -> str:
@@ -510,31 +563,31 @@ _TOOLS_HINT = ("mysql", "mariadb", "sshpass", "curl", "wget", "redis-cli", "dock
 # (DevelopDocs/coord/0.1.2-lim-varios-diseno.md, L4-1) está en el diseño.
 _MORE_PREFIXES = [(m, re.compile(rx)) for m, rx in (
     ("glptt-", r"\bglptt-[0-9a-f]{40}\b"),                                       # GitLab (disparador)
-    ("gldt-", r"\bgldt-[\w-]{20,}"),                                             # GitLab (despliegue)
-    ("glrt-", r"\bglrt-[\w-]{20,}"),                                             # GitLab (runner)
-    ("GR1348941", r"\bGR1348941[\w-]{20,}"),                                     # GitLab (registro de runner)
-    ("pypi-", r"\bpypi-AgEIcHlwaS5vcmc[\w-]{50,}"),                              # PyPI
-    ("dckr_pat_", r"\bdckr_pat_[\w-]{27,}"),                                     # Docker Hub
+    ("gldt-", r"\bgldt-[\w-]{20,65536}"),                                             # GitLab (despliegue)
+    ("glrt-", r"\bglrt-[\w-]{20,65536}"),                                             # GitLab (runner)
+    ("GR1348941", r"\bGR1348941[\w-]{20,65536}"),                                     # GitLab (registro de runner)
+    ("pypi-", r"\bpypi-AgEIcHlwaS5vcmc[\w-]{50,65536}"),                              # PyPI
+    ("dckr_pat_", r"\bdckr_pat_[\w-]{27,65536}"),                                     # Docker Hub
     ("shp", r"\bshp(?:at|ca|pa|ss)_[a-fA-F0-9]{32}\b"),                          # Shopify
     ("xkeysib-", r"\bxkeysib-[a-f0-9]{64}-[A-Za-z0-9]{16}\b"),                   # Brevo
     ("sq0", r"\bsq0(?:atp|csp)-[\w-]{22,43}"),                                   # Square
-    ("EAA", r"\bEAA[MC][A-Za-z0-9]{100,}"),                                      # Meta
+    ("EAA", r"\bEAA[MC][A-Za-z0-9]{100,65536}"),                                      # Meta
     ("lin_api_", r"\blin_api_[A-Za-z0-9]{40}\b"),                                # Linear
-    ("ntn_", r"\bntn_[A-Za-z0-9]{40,}"),                                         # Notion
+    ("ntn_", r"\bntn_[A-Za-z0-9]{40,65536}"),                                         # Notion
     ("figd_", r"\bfigd_[\w-]{40}\b"),                                            # Figma
-    ("glc_", r"\bglc_[A-Za-z0-9+/]{32,}={0,2}"),                                 # Grafana Cloud
+    ("glc_", r"\bglc_[A-Za-z0-9+/]{32,65536}={0,2}"),                                 # Grafana Cloud
     ("glsa_", r"\bglsa_[A-Za-z0-9]{32}_[A-Fa-f0-9]{8}\b"),                       # Grafana (cuenta de servicio)
     ("r8_", r"\br8_[A-Za-z0-9]{37}\b"),                                          # Replicate
-    ("ya29.", r"\bya29\.[\w-]{30,}"),                                            # Google OAuth (acceso)
-    ("1//0", r"(?<![\w/])1//0[\w-]{40,}"),                                       # Google OAuth (refresco)
+    ("ya29.", r"\bya29\.[\w-]{30,65536}"),                                            # Google OAuth (acceso)
+    ("1//0", r"(?<![\w/])1//0[\w-]{40,65536}"),                                       # Google OAuth (refresco)
     ("_v1_", r"\bdo[or]_v1_[a-f0-9]{64}\b"),                                     # DigitalOcean OAuth
     ("atlasv1", r"\b[a-zA-Z0-9]{14}\.atlasv1\.[\w=-]{60,70}"),                   # Terraform Cloud
     ("pscale_", r"\bpscale_(?:tkn|pw|oauth)_[\w.=-]{32,64}"),                    # PlanetScale
     ("pul-", r"\bpul-[a-f0-9]{40}\b"),                                           # Pulumi
     ("CFPAT-", r"\bCFPAT-[\w-]{43}\b"),                                          # Contentful
-    ("sntrys_", r"\bsntrys_[A-Za-z0-9+/=_-]{60,}"),                              # Sentry
+    ("sntrys_", r"\bsntrys_[A-Za-z0-9+/=_-]{60,65536}"),                              # Sentry
     ("AGE-SECRET-KEY-1", r"\bAGE-SECRET-KEY-1[QPZRY9X8GF2TVDW0S3JN54KHCE6MUA7L]{58}\b"),   # age
-    ("ATATT", r"\bATATT[\w=-]{100,}"),                                           # Atlassian
+    ("ATATT", r"\bATATT[\w=-]{100,65536}"),                                           # Atlassian
     ("oy2", r"\boy2[a-z0-9]{43}\b"),                                             # NuGet
     ("rubygems_", r"\brubygems_[a-f0-9]{48}\b"),                                 # RubyGems
     ("dapi", r"\bdapi[a-f0-9]{32}(?:-\d)?\b"),                                   # Databricks
@@ -575,7 +628,8 @@ _ID_PARTS = frozenset({"id", "ids", "file", "files", "path", "paths", "dir", "ur
                        "storage", "store", "list", "set", "table", "spec", "gpg", "pgp", "gnupg"})
 _HOST_KEY_EVIDENCE = ("ssh-", "ecdsa-", "sk-ssh-", "sk-ecdsa-", "AAAA", "SHA256:", "MD5:")
 _CTX_VALUE = re.compile(r"\"[^\"\n]{1,300}\"|'[^'\n]{1,300}'|[^\s\"'\\&;,<>()\[\]{}|]{1,300}")
-_CTX_SEP = re.compile(r"(\\?[\"']?\s*(?::=|=>|=|:)\s*\\?[\"']?)|([ \t]+)")
+# el blanco entre el nombre y el valor: también el duro (NBSP) y los demás de una línea
+_CTX_SEP = re.compile(r"(\\?[\"']?\s{0,64}(?::=|=>|=|:)\s{0,64}\\?[\"']?)|([^\S\n]{1,64})")
 _HAS_IP = re.compile(r"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])|(?:[0-9a-fA-F]{1,4}:){2,7}[0-9a-fA-F]{0,4}")
 _UUID = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _VERSIONISH = re.compile(r"^v?\d+(?:[.:_~+-]\d+)*(?:[.~+-][A-Za-z0-9]+)*$")
@@ -703,19 +757,21 @@ def _contextual(text: str) -> str:
 # Revisión L4: los argumentos van SEPARADOS por blancos (antes, «a{n}x» se podía repartir entre las 8 repeticiones de
 # todas las formas: retroceso exponencial); y más herramientas que leen una clave de la entrada (M10)
 _STDIN_ARG = r"(?:\"[^\"\n]{0,200}\"|'[^'\n]{0,200}'|[^\s|;&\"']{1,200})"
-_STDIN_READERS = (r"\bsudo\s+(?:-[A-Za-z]+\s+)*(?:-[A-Za-z]*S|--stdin)\b|--password-stdin|--passin\s+stdin|"
-                  r"-passin\s+stdin|--with-token|\bc?h?passwd\b|\bchpasswd\b|\bkinit\b|\bhtpasswd\s+-[A-Za-z]*i|"
-                  r"\bcryptsetup\b|\bsmbpasswd\s+-s\b|\bvault\s+login\s+-(?:\s|$)|\bldappasswd\b[^;&|\n]*-S\b|"
-                  r"\bwg\s+pubkey\b|\bopenssl\s+passwd\b[^;&|\n]*-stdin")
+_STDIN_READERS = (r"\bsudo\s{1,64}(?:-[A-Za-z]{1,32}\s{1,64}){0,16}(?:-[A-Za-z]{0,32}S|--stdin)\b|--password-stdin|"
+                  r"--passin\s{1,64}stdin|-passin\s{1,64}stdin|--with-token|\bc?h?passwd\b|\bchpasswd\b|\bkinit\b|"
+                  r"\bhtpasswd\s{1,64}-[A-Za-z]{0,32}i|\bcryptsetup\b|\bsmbpasswd\s{1,64}-s\b|"
+                  r"\bvault\s{1,64}login\s{1,64}-(?:\s|$)|\bldappasswd\b[^;&|\n]{0,200}-S\b|\bwg\s{1,64}pubkey\b|"
+                  r"\bopenssl\s{1,64}passwd\b[^;&|\n]{0,200}-stdin")
 _STDIN_SECRET = re.compile(
-    r"\b(echo|printf)\s+(?:-[enE]+\s+)?(" + _STDIN_ARG + r"(?:[ \t]+" + _STDIN_ARG + r"){0,7})[ \t]*\|\s*"
+    r"\b(echo|printf)\s{1,64}(?:-[enE]{1,8}\s{1,64})?(" + _STDIN_ARG + r"(?:[ \t]{1,64}" + _STDIN_ARG + r"){0,7})"
+    r"[ \t]{0,64}\|\s{0,64}"
     r"(?=[^;&|\n]{0,200}?(?:" + _STDIN_READERS + r"))")
 _HERESTR_SECRET = re.compile(
-    r"((?:" + _STDIN_READERS + r")[^;&|\n<]{0,200}<<<\s*)"
+    r"((?:" + _STDIN_READERS + r")[^;&|\n<]{0,200}<<<\s{0,64})"
     r"(\"[^\"\n]{1,200}\"|'[^'\n]{1,200}'|[^\s|;&\"']{1,200})")
 
 
-_ARG = re.compile(r"\"[^\"\n]*\"|'[^'\n]*'|[^\s\"']+")
+_ARG = re.compile(r"\"[^\"\n]{0,4096}\"|'[^'\n]{0,4096}'|[^\s\"']{1,4096}")
 
 
 def _stdin_secrets(text: str) -> str:
@@ -754,6 +810,8 @@ def _structural(text: str, decode_urls: bool = True) -> str:
     _tick()
     text = _AWS_SECRET.sub(_aws_secret, text)
     _tick()
+    text = _PEM_LINE.sub(_pem_line, text)
+    _tick()
     if "PRIVATE KEY" in text:
         text = _private_keys(text)
     if "authorization" in low:
@@ -784,6 +842,8 @@ def _structural(text: str, decode_urls: bool = True) -> str:
         text = _stdin_secrets(text)   # L4-1: lo que se le pasa por la entrada a quien lee de ahí una clave
     _tick()
     text = _contextual(text)          # L4-1: un nombre o una opción de secreto con un valor que parece una llave
+    if "|" in text or ">" in text:
+        text = _yaml_blocks(text)     # el valor de «password: |» en las líneas que siguen
     if decode_urls and "%" in text:   # una cabecera o un parámetro URL-codificados: se mira lo decodificado
         _tick()
         text = _URLENC_RUN.sub(lambda m: _urlenc(m) if _PCT_HEX.search(m.group(0)) else m.group(0), text)
@@ -795,11 +855,30 @@ def _urlenc(m: re.Match) -> str:
     (tercera ronda, revisor de seguridad: lo decodificado salía en el filtro final, después de escapar el bloque de
     datos, y un `</telemetry>` codificado dos veces cerraba el bloque desde dentro)."""
     raw = m.group(0)
-    try:
-        plain = urllib.parse.unquote_plus(raw)
-    except Exception:  # noqa: BLE001
-        return raw
-    return redacted() if _structural(plain, decode_urls=False) != plain else raw
+    for plain in _decodings(raw):
+        if _structural(plain, decode_urls=False) != plain:
+            return redacted()
+    return raw
+
+
+URL_DECODE_LEVELS = 3   # codificado una, dos o tres veces
+
+
+def _decodings(raw: str) -> list[str]:
+    """Lo URL-decodificado de `raw`, una vez y cada vez más mientras quede algún «%XX» (hasta URL_DECODE_LEVELS)."""
+    out, cur = [], raw
+    for _ in range(URL_DECODE_LEVELS):
+        try:
+            nxt = urllib.parse.unquote_plus(cur)
+        except Exception:  # noqa: BLE001 - lo que no se decodifica se queda como está (y el repaso lo mira igual)
+            break
+        if nxt == cur:
+            break
+        out.append(nxt)
+        cur = nxt
+        if "%" not in cur or not _PCT_HEX.search(cur):
+            break
+    return out
 
 
 def structural(text: str) -> str:
@@ -876,29 +955,32 @@ def _quick_lines(text: str, lines: list[str], starts: list[int]) -> bytearray:
     for marker, pat in _PREFIX_PATTERNS + _MORE_PREFIXES:   # los prefijos de llave, con su forma exacta
         if marker in text or (not marker and any(a in text for a in _AWS)):
             mark(pat)
-    for i, line in enumerate(lines):   # lo URL-codificado, decodificado (como `_urlenc`)
-        if not hit[i] and "%" in line and _PCT_HEX.search(line):
-            try:
-                plain = urllib.parse.unquote_plus(line)
-            except Exception:  # noqa: BLE001
-                hit[i] = 1
-                continue
-            if plain != line and _quick_any(plain):
-                hit[i] = 1
+    for i, line in enumerate(lines):   # lo URL-codificado, decodificado una vez o más (como `_urlenc`)
+        if not hit[i] and "%" in line and _PCT_HEX.search(line) and any(_quick_any(x) for x in _decodings(line)):
+            hit[i] = 1
     cover = bytearray(hit)
     for a, b in _private_key_spans(text):
         for i in range(bisect.bisect_right(starts, a) - 1, bisect.bisect_right(starts, max(a, b - 1))):
             cover[i] = 1
     n = len(lines)
+    ahead = yaml_to = 0   # Q1: hasta dónde llegó ya cada recorrido hacia delante (no se vuelve a pasar por ahí)
     for i in range(n):
         if not hit[i]:
             continue
-        j = i + 1   # adelante: los separadores y blancos, y la primera línea con algo
-        while j < n and _QUICK_GAP.fullmatch(lines[j]):
-            cover[j] = 1
-            j += 1
-        if j < n:
-            cover[j] = 1
+        if i >= ahead:   # adelante: los separadores y blancos, y la primera línea con algo
+            j = i + 1
+            while j < n and _QUICK_GAP.fullmatch(lines[j]):
+                cover[j] = 1
+                j += 1
+            if j < n:
+                cover[j] = 1
+            ahead = j
+        if i >= yaml_to and _YAML_TAIL.search(lines[i]):   # el bloque de YAML que abre esta línea, entero
+            indent, j = len(lines[i]) - len(lines[i].lstrip(" \t")), i + 1
+            while j < n and (not lines[j].strip() or len(lines[j]) - len(lines[j].lstrip(" \t")) > indent):
+                cover[j] = 1
+                j += 1
+            yaml_to = j
         j, piped = i - 1, lines[i].lstrip().startswith("|")   # atrás: el valor que va por «|» a esta línea
         while j >= 0 and _QUICK_PIPE_GAP.fullmatch(lines[j]):
             piped = piped or "|" in lines[j]
@@ -909,10 +991,45 @@ def _quick_lines(text: str, lines: list[str], starts: list[int]) -> bytearray:
     return cover
 
 
+EVIDENCE_KEY = "redact-evidence.key"
+
+
+def _evidence_key() -> bytes | None:
+    """La llave del HMAC del original (en el directorio de estado, 0600, se crea la primera vez); None sin ella."""
+    from arx.modules import vitals
+    path = config.state_dir() / EVIDENCE_KEY
+    for _ in range(2):
+        try:
+            fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+            try:
+                key = os.read(fd, 64)
+            finally:
+                os.close(fd)
+            return key if len(key) >= 32 else None
+        except FileNotFoundError:
+            pass
+        except OSError as e:
+            vitals.swallowed("redact._evidence_key", e)
+            return None
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        except FileExistsError:
+            continue   # la creó otro proceso a la vez: se lee la suya
+        except OSError as e:
+            vitals.swallowed("redact._evidence_key", e)
+            return None
+        try:
+            os.write(fd, secrets.token_bytes(32))
+        finally:
+            os.close(fd)
+    return None
+
+
 def covered(text: str) -> str:
     """S1: lo que sale de un texto que la redacción no pudo revisar entera a tiempo: las líneas sin nada que el completo
-    pudiera tapar, tal cual; cada una de las demás, tapada entera. Con la longitud y el sha256 del original, para que la
-    prueba no se pierda en el registro sellado."""
+    pudiera tapar, tal cual; cada una de las demás, tapada entera. Con la longitud del original y su HMAC con una llave
+    de este servidor (no su sha256: con la plantilla, una clave corta se probaría fuera), para que la prueba no se
+    pierda en el registro sellado."""
     import hashlib
     lines = text.split("\n")
     starts, at = [], 0
@@ -922,8 +1039,11 @@ def covered(text: str) -> str:
     cover = _quick_lines(text, lines, starts)
     red = redacted()
     rest = "\n".join(red if c else line for c, line in zip(cover, lines))
-    digest = hashlib.sha256(text.encode("utf-8", "surrogatepass")).hexdigest()
-    return rest + tr(" «checked quickly (out of time): {n} characters, sha256 {h}»", n=len(text), h=digest)
+    key = _evidence_key()
+    if key is None:
+        return rest + tr(" «checked quickly (out of time): {n} characters»", n=len(text))
+    digest = hmac.new(key, text.encode("utf-8", "surrogatepass"), hashlib.sha256).hexdigest()
+    return rest + tr(" «checked quickly (out of time): {n} characters, HMAC {h}»", n=len(text), h=digest)
 
 
 def scrub(text: str) -> str:

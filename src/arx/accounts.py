@@ -2391,11 +2391,12 @@ def is_telegram(channel: str) -> bool:
 
 
 def _telegram_window(box: dict, now: float) -> dict:
-    """Los fallos recientes de todos los canales de Telegram de una cuenta, sumados (los no reconocidos van aparte)."""
+    """Los canales de Telegram de una cuenta como uno solo: sus fallos recientes, sumados; la racha y la espera, las
+    mayores (los no reconocidos van aparte)."""
     total: dict = {}
     for c, e in box.items():
         if is_telegram(c) and isinstance(e, dict):
-            throttle.join(total, {"days": e.get("days")}, now)
+            throttle.join(total, e, now)
     return total
 
 
@@ -2479,6 +2480,8 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
             if a is None:
                 return "denied", {"wait": 0}
             box, e = entry(a)
+            if is_telegram(channel):   # M1: la racha de todos sus canales de Telegram, no la de este solo
+                e["streak"] = int(_telegram_window(box, now).get("streak") or 0)
             wait = throttle.fail(e, now)
             if channel != LOCAL and throttle.recent(e, now) == throttle.WINDOW_MAX:
                 return "denied", {"wait": wait, "closed_now": True}
@@ -2584,8 +2587,12 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
             counters[name] = counter
         factor = "totp"
     with lock:
-        _box, e = entry(a)
+        box, e = entry(a)
         throttle.ok(e)
+        if is_telegram(channel):   # M1: un acierto acaba la racha y la espera de todos sus canales de Telegram
+            for c, x in box.items():
+                if is_telegram(c) and isinstance(x, dict):
+                    throttle.ok(x)
     out = {"factor": factor, "pw": not code_only, "action": action, "prints": prints}
     if perm == "accounts" and factor == "totp" and require_key and action == FIRST_KEY_ACTION:
         out["first_key"] = True

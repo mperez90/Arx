@@ -205,12 +205,12 @@ TG_SUPERGROUP_BELOW = -10 ** 12
 
 def tg_supergroup(cid) -> bool:
     s = str(cid if cid is not None else "")
-    return s.startswith("-100") and s[1:].isdigit() and int(s) < TG_SUPERGROUP_BELOW
+    return s.startswith("-100") and s[1:].isascii() and s[1:].isdigit() and int(s) < TG_SUPERGROUP_BELOW
 
 
 def tg_basic_group(cid) -> bool:
     s = str(cid if cid is not None else "")
-    return s.startswith("-") and s[1:].isdigit() and TG_SUPERGROUP_BELOW < int(s) < 0
+    return s.startswith("-") and s[1:].isascii() and s[1:].isdigit() and TG_SUPERGROUP_BELOW < int(s) < 0
 
 
 def _migrated_to(e) -> str | None:

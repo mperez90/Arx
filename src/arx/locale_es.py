@@ -11035,8 +11035,10 @@ ES = {
         "  gate: la parada pasó por {parts}; estaba en {now}",
     "{p} is a Telegram service account (an anonymous administrator, a channel or Telegram itself), not a person: it never gives orders to Arx":
         "{p} es una cuenta de servicio de Telegram (un administrador anónimo, un canal o el propio Telegram), no una persona: nunca da órdenes a Arx",
-    " «checked quickly (out of time): {n} characters, sha256 {h}»":
-        " «revisado por encima (sin tiempo): {n} caracteres, sha256 {h}»",
+    " «checked quickly (out of time): {n} characters, HMAC {h}»":
+        " «revisado por encima (sin tiempo): {n} caracteres, HMAC {h}»",
+    " «checked quickly (out of time): {n} characters»":
+        " «revisado por encima (sin tiempo): {n} caracteres»",
     "{who} cannot give orders to Arx from this group yet: only the alerts come here. Whoever administers the server sees how to allow it in  arx status":
         "{who} aún no puede dar órdenes a Arx desde este grupo: aquí solo llegan los avisos. Quien administra el servidor ve cómo autorizarlo en  arx status",
     "Telegram: the alerts go to a group and nobody can give orders from it (after the update, a group needs each person allowed). To let someone, on the server:  {cmd}":

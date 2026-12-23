@@ -260,13 +260,14 @@ class AGroupThatBecomesASupergroup(TelegramBase):
         cfg = self.c.load_config()
         self.assertFalse(self.t.note_migration(cfg, -123, self.NEW))
         self.assertFalse(self.t.note_migration(cfg, self.GROUP, "abc"))
-        for elsewhere in (self.BOSS, -4444, "-100999", "-0", -1000000000000, "-2000000000000"):   # una persona, otro grupo…
+        for elsewhere in (self.BOSS, -4444, "-100999", "-0", -1000000000000, "-2000000000000",
+                          "-100" + "\u00b2" * 10):   # una persona, otro grupo, cifras que no son ASCII…
             self.assertFalse(self.t.note_migration(cfg, self.GROUP, elsewhere), elsewhere)
         self.assertEqual(self.t.chat_id(cfg), str(self.GROUP))
         self.assertTrue(self.t.note_migration(cfg, self.GROUP, self.NEW))
         self.c.save_config({"notify": {"telegram_chat_id": "777", "telegram_interactive": True}})
         self.assertEqual(self.t.chat_id(self.c.load_config()), "777")   # otra configuración: lo de antes no vale
-        for configured in ("777", str(self.ELSEWHERE), "-0"):   # solo un grupo básico pasa a supergrupo
+        for configured in ("777", str(self.ELSEWHERE), "-0", "-\u00b2\u00b2"):   # solo un grupo básico pasa a supergrupo
             cfg = {"notify": {"telegram_chat_id": configured}}
             self.assertFalse(self.t.note_migration(cfg, configured, self.NEW), configured)
 
@@ -388,6 +389,34 @@ class TheTelegramChannelsOfAnAccountShareOneCap(unittest.TestCase):
     def test_the_unknown_ones_do_not_count(self):
         st = self.state(telegram=50, unknown=99, console=99)
         self.assertEqual(self.ask(st, "telegram:4242")[0], "denied")
+
+    def test_the_wait_of_one_telegram_channel_holds_the_others(self):
+        st = {}
+        for _ in range(self.th.FREE + 1):   # el cuarto fallo seguido, por el chat privado, empieza una espera
+            self.ask(st, "telegram")
+        for channel in ("telegram:4242", "telegram:5151"):
+            self.assertEqual(self.ask(st, channel)[0], "locked", channel)
+        self.assertEqual(self.ask(st, "console")[0], "denied")   # la consola, aparte
+
+    def test_the_streak_is_of_all_its_telegram_channels(self):
+        st = {}
+        for channel in ("telegram", "telegram:4242", "telegram:5151"):   # tres fallos, uno por canal
+            self.ask(st, channel)
+        why, info = self.ask(st, "telegram:4242")   # el cuarto de la cuenta por Telegram ya espera
+        self.assertEqual(why, "denied")
+        self.assertGreater(info.get("wait") or 0, 0)
+
+    def test_a_right_code_ends_the_streak_of_all_of_them(self):
+        st = self.state(telegram=0)
+        for channel in ("telegram", "telegram:4242", "telegram:5151", "telegram"):
+            st["fails"]["ana-ops"].setdefault(channel, {}).update(streak=self.th.FREE)
+        from _cuentas_fake import code_at
+        code = code_at(self.snap["secrets"]["ana-ops"], self.NOW)
+        why, _info = self.a.verify_request(self.snap, st, {"account": "ana-ops", "perm": "read", "channel": "telegram:4242",
+                                                          "mode": "code", "code": code}, now=self.NOW)
+        self.assertIsNone(why)
+        for channel in ("telegram", "telegram:4242", "telegram:5151"):
+            self.assertFalse(st["fails"]["ana-ops"][channel].get("streak"), channel)
 
     def test_the_failure_that_reaches_the_cap_closes_it_now(self):
         st = self.state(telegram=60, telegram_4242=38)
@@ -516,6 +545,7 @@ class TheRedactionOutOfTimeKeepsTheEvidence(unittest.TestCase):
         """S1: pasado el tope, las líneas en que no hay nada que tapar se quedan; cada una de las demás sale tapada
         entera, y la siguiente también (el valor puede ir en ella); y queda la longitud y el sha256 del original."""
         import hashlib
+        import hmac
         from arx import redact
         text = ("orden de ana en el servidor web\ncurl -u ana:x https://h/ password=secreto123\n"
                 "aKz9Pq2LmN8xRt4VbW7yC1dE5fG3hJ6k\nla de detrás, por si lleva el valor\nfin de la línea")
@@ -528,8 +558,16 @@ class TheRedactionOutOfTimeKeepsTheEvidence(unittest.TestCase):
         self.assertEqual(lines[0], "orden de ana en el servidor web")
         self.assertEqual(lines[1:4], [redact.redacted()] * 3)
         self.assertTrue(lines[4].startswith("fin de la línea «"))
-        self.assertIn(hashlib.sha256(text.encode()).hexdigest(), out)
+        self.assertNotIn(hashlib.sha256(text.encode()).hexdigest(), out)   # nada que se pueda probar fuera
+        from arx import config
+        with open(config.state_dir() / redact.EVIDENCE_KEY, "rb") as f:
+            key = f.read()
+        self.assertIn(hmac.new(key, text.encode(), hashlib.sha256).hexdigest(), out)
         self.assertIn(str(len(text)), out)
+        with mock.patch.object(redact, "SCRUB_BUDGET_S", -1.0), mock.patch.object(redact, "_evidence_key", lambda: None):
+            out = redact.scrub(text)
+        self.assertIn(str(len(text)), out)
+        self.assertNotIn("HMAC", out)
 
 
 R = "\uE000"
@@ -637,13 +675,53 @@ class TheQuickPassNeverCoversLessThanTheFullOne(unittest.TestCase):
         self.assertEqual(self.shown_by_quick(text), text.split("\n"))
 
 
+class BothPassesCoverTheSameHardForms(unittest.TestCase):
+    """Un bloque de YAML, lo codificado dos veces en una URL, un espacio duro entre nombre y valor, una línea de clave
+    privada sin su BEGIN y un secreto de AWS tras «=»: los tapan los dos caminos."""
+    S = "hunter2Xq9"
+
+    def cases(self):
+        import urllib.parse
+        pem = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC7" + "Vq3kL9zX2mN7"
+        return [(f"password: >\n  {self.S}\n  y otra {self.S}\nfin: 1", self.S),
+                (f"db:\n  password: |-\n    {self.S}\n\n    {self.S}2\n  host: x", self.S),
+                ("q=" + urllib.parse.quote(urllib.parse.quote(f"password={self.S}")), self.S),
+                (f"password\u00a0{self.S}", self.S), (f"token\u00a0\u00a0{self.S}", self.S),
+                (f"inicio\n{pem}\nfin", pem[10:40]), ("x=" + AWS_DEMO, AWS_DEMO[:20]), ("NOMBRE=" + AWS_DEMO, AWS_DEMO[:20])]
+
+    def test_the_full_pass_covers_them(self):
+        from arx import redact
+        with mock.patch.object(redact, "known_secrets", lambda: []):
+            for text, secret in self.cases():
+                with self.subTest(text=text[:30]):
+                    self.assertNotIn(secret, redact.structural(text))
+
+    def test_the_quick_pass_covers_them(self):
+        from arx import redact
+        with mock.patch.object(redact, "known_secrets", lambda: []):
+            for text, secret in self.cases():
+                with self.subTest(text=text[:30]):
+                    self.assertNotIn(secret, redact.covered(text))
+
+    def test_what_follows_a_yaml_block_stays(self):
+        from arx import redact
+        with mock.patch.object(redact, "known_secrets", lambda: []):
+            out = redact.structural(f"password: |\n  {self.S}\nhost: db1\ncomment: >\n  hola")
+        self.assertIn("host: db1", out)
+        self.assertIn("hola", out)   # el bloque de un nombre que no es de secreto se queda
+        for line in ("Aa1" * 21, "AAAA" + "Bb3dE5f7Gh9jK1mN3pQ5rS7tU9vW1xY3zA5bC7dE9fG1hJ3kL5mN7pQ9r", "a" * 64,
+                     "0123456789abcdef" * 4):   # poco disperso, el cuerpo de una llave pública, sin mezcla, hex
+            with self.subTest(line=line[:12]), mock.patch.object(redact, "known_secrets", lambda: []):
+                self.assertEqual(redact.structural("x\n" + line + "\ny"), "x\n" + line + "\ny")
+
+
 class TheFullPassCoversLooseKeys(unittest.TestCase):
     def test_a_loose_aws_secret_and_a_bot_token_in_its_url(self):
         """Un secreto de AWS sin nombre delante, y el token de un bot también dentro de la URL de la API y acabado en
         «-», salen tapados; una huella, un hash de git y una ruta, no."""
         from arx import redact
         with mock.patch.object(redact, "known_secrets", lambda: []):
-            for text in (AWS_DEMO, "x " + AWS_DEMO + ".",
+            for text in (AWS_DEMO, "x " + AWS_DEMO + ".", "575yx8xm5MslfY5ubiheyEd7P4zDL" + "/ak6J0kGODK",
                          "https://api.telegram.org/bot123456789:" + "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1/getMe",
                          "123456789:" + "ABHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw1", "7712345678:" + "AAHOzNgwUZ9aoZPcKoPx_x-AbCdEfGhIjK-"):
                 with self.subTest(text=text[:30]):
