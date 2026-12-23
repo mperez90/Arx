@@ -3412,8 +3412,34 @@ class Keeper:
             with self.lock:
                 self.events += [{"at": time.time(), "action": "valuable_brake", **a, "user": _user(a["uid"])}
                                 for a in got]
-                self.events += [{"at": time.time(), "action": "valuable_dir", **a, "user": _user(a["uid"])}
-                                for a in dirs]
+                self.events += [self._valuable_dir_event(a) for a in dirs]
+
+    def _valuable_dir_event(self, a: dict, now: float | None = None) -> dict:
+        """Lo apuntado en vdir, para el aviso: la persona (la cuenta de Arx de una ventana suya, o quien entró), y si al
+        negarlo tenía una ventana abierta en otra sesión («elsewhere») o ya cerrada («closed»). Pasado el tope de
+        avisos por cuenta, árbol y hora, «capped»."""
+        from arx.modules import kshield
+        now = time.time() if now is None else now
+        ev = {"at": now, "action": "valuable_dir", **a, "user": _user(a["uid"])}
+        lu = a.get("loginuid")
+        mine = [w for w in list(getattr(self, "windows", []) or []) if lu is not None and w.get("loginuid") == lu]
+        open_ = [w for w in mine if float(w.get("until") or 0) > now]
+        if open_ or mine:
+            w = max(open_ or mine, key=lambda x: float(x.get("since") or 0))
+            ev["person"] = w.get("account") or _user(lu)
+            if a.get("refused"):
+                ev["window"], ev["window_since"] = ("elsewhere" if open_ else "closed"), int(float(w.get("since") or 0))
+        elif lu is not None:
+            ev["person"] = _user(lu)
+        if a.get("refused"):
+            told = self.__dict__.setdefault("_vdir_told", {})
+            k = (a["uid"], a.get("tree"), int(now) // 3600)
+            told[k] = told.get(k, 0) + 1
+            for old in [x for x in told if x[2] < int(now) // 3600 - 1]:
+                told.pop(old, None)
+            if told[k] > kshield.VT_DIR_ALERTS_MAX:
+                ev["capped"] = True
+        return ev
 
     def _valuable_windows(self, kc=None) -> None:
         """Las ventanas abiertas con una cuenta (su sesión: loginuid y sesión de auditoría), al freno de los árboles

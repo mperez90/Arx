@@ -870,6 +870,8 @@ VT_DV = -144                      # un valor de vdir: [-144, -128) (16 bytes)
 VT_WINDOWS_MAX = 16
 VT_OK = -176                      # la clave de vout: [-176, -152) (24 bytes)
 VT_QK, VT_QV = -184, -200         # la clave y un valor nuevo de vcquota
+VT_DK = -224                      # la clave de vdir: [-224, -208) (uid << 32 | árbol, loginuid, 0)
+VT_DIR_ALERTS_MAX = 6             # avisos distintos de carpetas negadas por cuenta, árbol y hora (más, se agrupan)
 DIR_REFUSED, DIR_MOVED = 0, 8     # los dos contadores de vdir
 S_IFMT, S_IFDIR, S_IFREG = 0o170000, 0o040000, 0o100000
 PROT_WRITE, MAP_SHARED = 0x2, 0x1
@@ -1092,14 +1094,20 @@ def _vt_window(off: dict, fds: dict, yes: str, no: str) -> list:
             b.call(b.HELPER_KTIME), ("jgt_reg", 8, 0, yes), ("ja", no)]
 
 
-def _vt_dir_note(fds: dict, field: int, tag: str) -> list:
-    """vdir[uid << 32 | árbol] (la clave en [r10-40]): +1 en el contador `field` (DIR_REFUSED o DIR_MOVED)."""
-    return [b.ld_map_fd(1, fds["vdir"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.call(b.HELPER_MAP_LOOKUP),
-            ("jeq_imm", 0, 0, f"{tag}_new"), b.mov_imm(1, 1), b.atomic_add_dw(0, 1, field), ("ja", f"{tag}_done"),
-            f"{tag}_new", b.st_dw(10, VT_DV, 0), b.st_dw(10, VT_DV + 8, 0), b.st_dw(10, VT_DV + field, 1),
-            b.ld_map_fd(1, fds["vdir"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.mov_reg(3, 10), b.add_imm(3, VT_DV),
-            b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
-            f"{tag}_done"]
+def _vt_dir_note(off: dict, fds: dict, field: int, tag: str) -> list:
+    """vdir[{uid << 32 | árbol, loginuid de quien llama}] (lo primero en [r10-40]): +1 en el contador `field`
+    (DIR_REFUSED o DIR_MOVED). Sin loginuid (o sin poder leerlo), 0xFFFFFFFF."""
+    out = [b.ldx_dw(2, 10, -40), b.stx_dw(10, 2, VT_DK), b.st_w(10, VT_DK + 8, -1), b.st_w(10, VT_DK + 12, 0)]
+    if off.get("loginuid") is not None:
+        out += [b.call(HELPER_CURRENT_TASK), b.mov_reg(2, 0), b.add_imm(2, off["loginuid"]),
+                *_probe(VT_DK + 8, 4, 2), ("jeq_imm", 0, 0, f"{tag}_lu"), b.st_w(10, VT_DK + 8, -1), f"{tag}_lu"]
+    return out + [
+        b.ld_map_fd(1, fds["vdir"]), b.mov_reg(2, 10), b.add_imm(2, VT_DK), b.call(b.HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, f"{tag}_new"), b.mov_imm(1, 1), b.atomic_add_dw(0, 1, field), ("ja", f"{tag}_done"),
+        f"{tag}_new", b.st_dw(10, VT_DV, 0), b.st_dw(10, VT_DV + 8, 0), b.st_dw(10, VT_DV + field, 1),
+        b.ld_map_fd(1, fds["vdir"]), b.mov_reg(2, 10), b.add_imm(2, VT_DK), b.mov_reg(3, 10), b.add_imm(3, VT_DV),
+        b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+        f"{tag}_done"]
 
 
 def _vt_dir_out(off: dict, fds: dict, src: int = 1, dst: int = 3, outside: str = "src", recent: str = "dst") -> list:
@@ -1223,7 +1231,7 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
             *exempt(off, fds, X_PKGMGR, "allow", "vp"),                         # un gestor de paquetes verificado
             b.call(b.HELPER_UID_GID), _lsh(0, 32), b.insn(0x4F, 0, 8), b.stx_dw(10, 0, -40),   # uid << 32 | árbol
             b.ldx_dw(1, 10, VT_DIROUT), ("jne_imm", 1, 1, "count"),             # un directorio que sale del árbol
-            *_vt_dir_note(fds, DIR_REFUSED, "dno"), ("ja", "deny"),
+            *_vt_dir_note(off, fds, DIR_REFUSED, "dno"), ("ja", "deny"),
             "count",
             b.call(b.HELPER_KTIME), b.mov_reg(9, 0),                             # r9 = ahora
             b.ld_map_fd(1, fds["vcount"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.call(b.HELPER_MAP_LOOKUP),
@@ -1243,7 +1251,7 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
             b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
             "counted",                                                           # con permiso: se apunta para el aviso
             b.ldx_dw(1, 10, VT_DIROUT), ("jne_imm", 1, 2, ok),
-            *_vt_dir_note(fds, DIR_MOVED, "dmv"), ("ja", ok),
+            *_vt_dir_note(off, fds, DIR_MOVED, "dmv"), ("ja", ok),
             "brake",
             b.ld_map_fd(1, fds["vbraked"]), b.mov_reg(2, 10), b.add_imm(2, -40), b.call(b.HELPER_MAP_LOOKUP),
             ("jeq_imm", 0, 0, "bfirst"), b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0), ("ja", "deny"),
@@ -1260,27 +1268,41 @@ def valuable_program(off: dict, fds: dict, kind: str, arg: int) -> bytes:
 
 
 def valuable_dir_findings(e: dict) -> list[dict]:
-    """Directorios de un árbol valioso: los que no salieron (medio, con cómo hacerlo) y los que salieron con la ventana
-    de una cuenta (bajo)."""
+    """Directorios (o enlaces) de un árbol valioso: los que no salieron (medio, con quién y cómo hacerlo) y los que
+    salieron con la ventana de una cuenta (bajo). La persona: la cuenta de Arx de su ventana, o quien entró (loginuid).
+    Lo negado se agrupa por persona, por la ventana (abierta en otra sesión, o cerrada) y por hora; pasado el tope de
+    VT_DIR_ALERTS_MAX por cuenta, árbol y hora («capped»), en uno."""
     tree, user = str(e.get("tree") or "?"), str(e.get("user") or e.get("uid"))
+    person = str(e.get("person") or user)
+    hour = int(float(e.get("at") or 0)) // 3600
     out = []
     if int(e.get("refused") or 0) > 0:
+        how = tr("a folder or a file of a valuable tree leaves it only with a window of an Arx account: open it with  "
+                 "sudo arx protect unlock  from that session and repeat it (it counts as one and is reported)")
+        if e.get("window") == "elsewhere":
+            how = tr("there is a window open from another session of {person}; it only applies to that one. ",
+                     person=person) + how
+        elif e.get("window") == "closed":
+            how = tr("the window of {person} is closed. ", person=person) + how
+        key = (f"valuable_dir_refused|{e.get('uid')}|{tree}|capped|{hour}" if e.get("capped") else
+               f"valuable_dir_refused|{e.get('uid')}|{tree}|{e.get('loginuid')}|{e.get('window')}|"
+               f"{e.get('window_since')}|{hour}")
         out.append({"sev": "med", "kind": "valuable_dir_refused", "set": "valuable_dir_refused",
                     "item": f"{user}|{tree}",
-                    "detail": tr("the kernel did not let account {user} move a folder or link a file out of the "
-                                 "valuable tree {tree} ({n} times)", user=user, tree=tree, n=e.get("refused")),
-                    "why": tr("a folder or a file of a valuable tree leaves it only with a window of an Arx account: "
-                              "open it with  sudo arx protect unlock  from that session and repeat it (it counts as "
-                              "one and is reported)"),
-                    "target": {"uid": e.get("uid"), "tree": tree},
-                    "fp_key": f"valuable_dir_refused|{e.get('uid')}|{tree}"})
+                    "detail": tr("the kernel did not let {person} (account {user}) move a folder or link a file out of "
+                                 "the valuable tree {tree} ({n} times)", person=person, user=user, tree=tree,
+                                 n=e.get("refused")),
+                    "why": how,
+                    "target": {"uid": e.get("uid"), "tree": tree, "loginuid": e.get("loginuid")},
+                    "fp_key": key})
     if int(e.get("moved") or 0) > 0:
         out.append({"sev": "low", "kind": "valuable_dir_moved", "set": "valuable_dir_moved", "item": f"{user}|{tree}",
-                    "detail": tr("account {user} moved or linked {n} folder(s) or file(s) out of the valuable tree "
-                                 "{tree} with an Arx window", user=user, tree=tree, n=e.get("moved")),
+                    "detail": tr("{person} (account {user}) moved or linked {n} folder(s) or file(s) out of the "
+                                 "valuable tree {tree} with an Arx window", person=person, user=user, tree=tree,
+                                 n=e.get("moved")),
                     "why": tr("for your records: a window opened with an Arx account allowed it"),
-                    "target": {"uid": e.get("uid"), "tree": tree},
-                    "fp_key": f"valuable_dir_moved|{e.get('uid')}|{tree}|{int(float(e.get('at') or 0)) // 3600}"})
+                    "target": {"uid": e.get("uid"), "tree": tree, "loginuid": e.get("loginuid")},
+                    "fp_key": f"valuable_dir_moved|{e.get('uid')}|{tree}|{hour}"})
     return out
 
 
@@ -1316,7 +1338,7 @@ class ValuableBrake:
             self.vbraked = self._map(8, 8, 1024, b"arx_vt_braked", 9)
             self.vcreated = self._map(16, 8, VT_CREATED_MAX, b"arx_vt_created", 9)   # LRU
             self.vwritten = self._map(16, 8, VT_WRITTEN_MAX, b"arx_vt_written", 9)   # LRU
-            self.vdir = self._map(8, 16, 1024, b"arx_vt_dir", 9)
+            self.vdir = self._map(16, 16, 1024, b"arx_vt_dir", 9)
             self.vwin = self._map(8, 8, VT_WINDOWS_MAX, b"arx_vt_win")
             self.vout = self._map(24, 8, VT_OUT_MAX, b"arx_vt_out", 9)              # LRU, aparte de lo contado
             self.vcquota = self._map(8, 16, 4096, b"arx_vt_cquota", 9)
@@ -1391,17 +1413,19 @@ class ValuableBrake:
         self.windows = want
 
     def dir_attempts(self) -> list[dict]:
-        """[{uid, tree, refused, moved}]: directorios que no salieron de un árbol y los que salieron con una ventana."""
+        """[{uid, tree, loginuid, refused, moved}]: directorios (o enlaces) que no salieron de un árbol y los que salieron
+        con una ventana, por cuenta, árbol y la persona que entró (loginuid; None sin él)."""
         names = {i: t for t, i in self.trees.items()}
         out = []
-        for k, v in b.map_items(self.vdir, 8, 16, limit=1024).items():
+        for k, v in b.map_items(self.vdir, 16, 16, limit=1024).items():
             refused, moved = struct.unpack("<QQ", v)
             old_r, old_m = self.dir_seen.get(k, (0, 0))
             if refused <= old_r and moved <= old_m:
                 continue
             self.dir_seen[k] = (refused, moved)
-            key = struct.unpack("<Q", k)[0]
+            key, lu, _pad = struct.unpack("<QII", k)
             out.append({"uid": key >> 32, "tree": names.get(key & 0xFFFFFFFF, "?"),
+                        "loginuid": None if lu == 0xFFFFFFFF else lu,
                         "refused": max(0, refused - old_r), "moved": max(0, moved - old_m)})
         return out
 

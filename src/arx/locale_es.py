@@ -9482,22 +9482,26 @@ ES = {
         "sin comprobar: el gate no contesta (mira la comprobación del servicio)",
     "kernel brake: this kernel's BTF does not name {args}; it uses their usual place":
         "freno del núcleo: el BTF de este núcleo no nombra {args}; usa su sitio de siempre",
-    "the kernel did not let account {user} move a folder or link a file out of the valuable tree {tree} ({n} times)":
-        "el núcleo no dejó a la cuenta {user} sacar una carpeta o enlazar un fichero fuera del árbol valioso {tree} "
-        "({n} veces)",
     "a folder or a file of a valuable tree leaves it only with a window of an Arx account: open it with  sudo arx "
     "protect unlock  from that session and repeat it (it counts as one and is reported)":
         "una carpeta o un fichero de un árbol valioso solo sale de él con una ventana de una cuenta de Arx: ábrela con  "
         "sudo arx protect unlock  desde esa sesión y repítelo (cuenta como uno y se avisa)",
-    "account {user} moved or linked {n} folder(s) or file(s) out of the valuable tree {tree} with an Arx window":
-        "la cuenta {user} sacó o enlazó fuera {n} carpeta(s) o fichero(s) del árbol valioso {tree} con una ventana de "
-        "Arx",
     "for your records: a window opened with an Arx account allowed it":
         "para que conste: lo permitió una ventana abierta con una cuenta de Arx",
     "without fexit on vfs_mkdir: new folders are not recorded as new and every folder counts as older":
         "sin fexit en vfs_mkdir: las carpetas nuevas no se apuntan como nuevas y toda carpeta cuenta como de antes",
     "without fentry on do_page_mkwrite: writing through a shared mapping made earlier counts only when it is made":
         "sin fentry en do_page_mkwrite: escribir por una proyección compartida hecha antes solo cuenta al hacerla",
+    "the kernel did not let {person} (account {user}) move a folder or link a file out of the valuable tree {tree} ({n} times)":
+        "el núcleo no dejó a {person} (cuenta {user}) sacar una carpeta o enlazar un fichero fuera del árbol valioso "
+        "{tree} ({n} veces)",
+    "{person} (account {user}) moved or linked {n} folder(s) or file(s) out of the valuable tree {tree} with an Arx window":
+        "{person} (cuenta {user}) sacó o enlazó fuera {n} carpeta(s) o fichero(s) del árbol valioso {tree} con una "
+        "ventana de Arx",
+    "there is a window open from another session of {person}; it only applies to that one. ":
+        "hay una ventana abierta desde otra sesión de {person}; solo vale para esa. ",
+    "the window of {person} is closed. ":
+        "la ventana de {person} está cerrada. ",
     "kernel shield not active: {why}":
         "escudo del núcleo sin activar: {why}",
     "the gate did not load it":

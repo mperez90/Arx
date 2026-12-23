@@ -35,7 +35,7 @@ OFF = {"d_inode": 48, "d_parent": 24, "i_ino": 64, "i_sb": 40, "s_dev": 16, "i_s
        "d_flags": 4, "dcache_disconnected": 0x20}
 FDS = {"vtrees": 3, "vstate": 4, "vcount": 5, "vbraked": 6, "arxcg": 7, "vcreated": 9, "vwritten": 10, "vdir": 11,
        "vwin": 12, "vout": 13, "vcquota": 14, "vsb": 15}
-KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 8, 12: 8, 13: 24, 14: 8, 15: 4}
+KEY = {3: 16, 4: 4, 5: 8, 6: 8, 7: 8, 9: 16, 10: 16, 11: 16, 12: 8, 13: 24, 14: 8, 15: 4}
 VALUE = {3: 4, 4: 8, 5: 16, 6: 8, 7: 8, 9: 8, 10: 8, 11: 16, 12: 8, 13: 8, 14: 16, 15: 4}
 TASK, LOGINUID, SES = 0x50000, 1000, 4242
 S_IFREG, S_IFDIR, S_IFLNK, S_IFBLK = 0o100000, 0o040000, 0o120000, 0o060000
@@ -201,8 +201,8 @@ class Fs:
     def window(self, until_s):
         self.vm.update(12, struct.pack("<II", LOGINUID, SES), struct.pack("<Q", self.vm.now + int(until_s * SEC)))
 
-    def dir_notes(self):
-        v = self.vm.value(11, struct.pack("<Q", (UID << 32) | 1))
+    def dir_notes(self, lu=LOGINUID):
+        v = self.vm.value(11, struct.pack("<QII", (UID << 32) | 1, lu, 0))
         return (0, 0) if v is None else struct.unpack("<QQ", v)
 
     def free(self, parent):
@@ -453,6 +453,16 @@ class Directories(unittest.TestCase):
         self.assertEqual(fs.dir_notes(), (1, 1))
         fs.vm.update(12, struct.pack("<II", LOGINUID, SES + 1), struct.pack("<Q", fs.vm.now + 300 * SEC))
         self.assertEqual(fs.rename(fs.dir(fs.tree), fs.free(fs.outside)), -bpflsm.EPERM)   # otra sesión: no
+
+    def test_the_refusal_is_noted_with_who_logged_in(self):
+        fs = Fs()
+        fs.rename(fs.dir(fs.tree), fs.free(fs.outside))
+        self.assertEqual(fs.dir_notes(LOGINUID), (1, 0))
+        fs2 = Fs()
+        fs2.code["vt_rename"] = kshield.valuable_program({k: v for k, v in OFF.items() if k != "loginuid"}, FDS,
+                                                         "rename", 1)
+        fs2.rename(fs2.dir(fs2.tree), fs2.free(fs2.outside))
+        self.assertEqual(fs2.dir_notes(0xFFFFFFFF), (1, 0))   # sin loginuid
 
     def test_without_the_session_fields_there_is_no_window(self):
         fs = Fs()
@@ -707,9 +717,57 @@ class TheGateAndItsWindows(unittest.TestCase):
                                            {"account": "ana", "loginuid": 1000, "ses": 6, "until": now - 1},
                                            {"account": "bob", "loginuid": None, "ses": None, "until": now + 300}])
         k._valuable_windows = types.MethodType(selfprotect.Keeper._valuable_windows, k)
+        k._valuable_dir_event = types.MethodType(selfprotect.Keeper._valuable_dir_event, k)
         selfprotect.Keeper._valuable_tick(k, kc)
         self.assertEqual(got, [[(1000, 7, now + 300)]])
         self.assertEqual([(e["action"], e["refused"], e["moved"]) for e in k.events], [("valuable_dir", 2, 1)])
+
+    def keeper(self, windows):
+        import threading
+        import types
+
+        from arx.modules import selfprotect
+        k = types.SimpleNamespace(windows=windows, lock=threading.Lock(), events=[])
+        k.event = types.MethodType(selfprotect.Keeper._valuable_dir_event, k)
+        return k
+
+    def test_the_refusal_says_who_and_which_window(self):
+        now = 10_000.0
+        k = self.keeper([{"account": "ana", "loginuid": 1000, "ses": 7, "since": now - 60, "until": now + 300},
+                         {"account": "bob", "loginuid": 1001, "ses": 3, "since": now - 900, "until": now - 600}])
+        a = {"uid": 0, "tree": "/srv/d", "refused": 1, "moved": 0}
+        e = k.event({**a, "loginuid": 1000}, now)
+        self.assertEqual((e["person"], e["window"], e["window_since"]), ("ana", "elsewhere", int(now - 60)))
+        e = k.event({**a, "loginuid": 1001}, now)
+        self.assertEqual((e["person"], e["window"]), ("bob", "closed"))
+        e = k.event({**a, "loginuid": 0}, now)
+        self.assertNotIn("window", e)
+        self.assertEqual(e["person"], "root")
+        e = k.event({**a, "loginuid": None}, now)
+        self.assertNotIn("person", e)
+
+    def test_past_the_cap_refusals_are_grouped(self):
+        k = self.keeper([])
+        evs = [k.event({"uid": 0, "tree": "/srv/d", "refused": 1, "moved": 0, "loginuid": 1000}, 7200.0)
+               for _ in range(kshield.VT_DIR_ALERTS_MAX + 2)]
+        self.assertEqual([bool(e.get("capped")) for e in evs], [False] * kshield.VT_DIR_ALERTS_MAX + [True, True])
+        e = k.event({"uid": 0, "tree": "/srv/d", "refused": 1, "moved": 0, "loginuid": 1000}, 7200.0 + 3600)
+        self.assertFalse(e.get("capped"))                     # otra hora
+
+    def test_the_alert_key_changes_with_the_window_and_the_hour(self):
+        base = {"uid": 0, "user": "root", "tree": "/srv/d", "refused": 1, "loginuid": 1000, "person": "ana",
+                "at": 7200.0}
+        keys = {kshield.valuable_dir_findings({**base, **extra})[0]["fp_key"]
+                for extra in ({}, {"window": "elsewhere", "window_since": 1}, {"window": "closed", "window_since": 1},
+                              {"at": 7200.0 + 3600})}
+        self.assertEqual(len(keys), 4)
+        capped = [kshield.valuable_dir_findings({**base, "capped": True, **extra})[0]["fp_key"]
+                  for extra in ({}, {"window": "closed", "window_since": 1})]
+        self.assertEqual(len(set(capped)), 1)
+        f = kshield.valuable_dir_findings({**base, "window": "elsewhere", "window_since": 1})[0]
+        self.assertIn("ana", f["detail"])
+        self.assertIn("otra sesión de ana", f["why"])
+        self.assertIn("cerrada", kshield.valuable_dir_findings({**base, "window": "closed"})[0]["why"])
 
     def test_the_gate_says_what_happened_and_how_to_do_it(self):
         from arx.modules import gate
