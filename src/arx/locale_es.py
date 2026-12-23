@@ -525,8 +525,6 @@ ES = {
         "No se pudo sincronizar: {reason}",
     "✓ License activated on this server. Tier: {tier} ({why})":
         "✓ Licencia activada en este servidor. Tier: {tier} ({why})",
-    "No license: Arx runs as Core (free). Activate with:  arx license activate <KEY>":
-        "Sin licencia — Arx opera en Core (gratis). Actívala con:  arx license activate <LLAVE>",
     "  last validated {last_validated_at}":
         "  últ. validación {last_validated_at}",
     "Arx: active and reactive defense":
@@ -637,8 +635,6 @@ ES = {
         "enrolar este host en la consola central",
     "URL of the fleet console":
         "URL de la consola de flota",
-    "enrollment token":
-        "token de enrolamiento",
     "enrollment status":
         "estado de enrolamiento",
     "send heartbeat + incidents to the console":
@@ -647,8 +643,6 @@ ES = {
         "activar / ver / liberar la licencia",
     "activate a Pro/Business license on this server":
         "activar una licencia Pro/Business en este servidor",
-    "the key you bought (Polar)":
-        "la llave que compraste (Polar)",
     "show status and effective tier":
         "ver estado y tier efectivo",
     "release the local activation (when reinstalling the server)":
@@ -3675,8 +3669,6 @@ ES = {
         'emparejar este servidor con un testigo (el código lo da `arx witness pair` allí)',
     'sha256 of the witness certificate':
         'sha256 del certificado del testigo',
-    'one-time pairing code':
-        'código de emparejamiento de un solo uso',
     'stop sending to a witness (asks for your word)':
         'dejar de enviar a un testigo (pide tu palabra)',
     'URL or name':
@@ -3831,8 +3823,6 @@ ES = {
         'Código de emparejamiento de un solo uso (15 minutos): {code}',
     'On the server to protect, run:':
         'En el servidor a proteger, ejecuta:',
-    '  (use the address at which that server reaches this one)':
-        '  (usa la dirección con la que ese servidor llega a este)',
     'Requires Linux + root with systemd.':
         'Requiere Linux + root con systemd.',
     'There is no witness here yet: arx witness install (or arx witness serve).':
@@ -11036,4 +11026,29 @@ ES = {
         "solo arx protect limits los escribe, y nunca los acepta tan bajos: mira quién escribió el estado del gate",
     " (done without an answer from the gate)":
         " (hecho sin respuesta del gate)",
+    # 0.1.2 (secmem): los secretos que escribe la persona, por la entrada estándar o sin eco
+    "read the one-time pairing code from standard input (without it, it is asked, not shown)":
+        "lee el código de emparejamiento de un solo uso de la entrada estándar (sin esto, se pide sin mostrarlo)",
+    "One-time pairing code (shown as ***): ":
+        "Código de emparejamiento de un solo uso (se ve como ***): ",
+    "No pairing code: run  arx witness pair  on the witness and type the code it prints.":
+        "Sin código de emparejamiento: ejecuta  arx witness pair  en el testigo y escribe el código que imprime.",
+    "read the enrollment token from standard input (without it, it is asked, not shown)":
+        "lee el token de enrolamiento de la entrada estándar (sin esto, se pide sin mostrarlo)",
+    "Enrollment token (shown as ***): ":
+        "Token de enrolamiento (se ve como ***): ",
+    "No enrollment token: copy it from the console and type it when asked.":
+        "Sin token de enrolamiento: cópialo de la consola y escríbelo cuando te lo pida.",
+    "read the key you bought (Polar) from standard input (without it, it is asked, not shown)":
+        "lee la llave que compraste (Polar) de la entrada estándar (sin esto, se pide sin mostrarla)",
+    "License key (shown as ***): ":
+        "Llave de licencia (se ve como ***): ",
+    "No license key: type the key you bought when asked.":
+        "Sin llave de licencia: escribe la llave que compraste cuando te la pida.",
+    "No license: Arx runs as Core (free). Activate with:  arx license activate  (it asks for the key)":
+        "Sin licencia — Arx opera en Core (gratis). Actívala con:  arx license activate  (te pide la llave)",
+    "  (it asks for the code; use the address at which that server reaches this one)":
+        "  (te pide el código; usa la dirección con la que ese servidor llega a este)",
+    "⚠ {who}: its memory could not be kept out of swap ({why}); the secrets it holds could reach the disk":
+        "⚠ {who}: su memoria no se pudo dejar fuera del swap ({why}); los secretos que guarda podrían llegar al disco",
 }

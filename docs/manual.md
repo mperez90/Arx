@@ -3052,7 +3052,7 @@ sudo arx witness verify <server>             # check its copy of that server's l
 On each server to protect:
 
 ```bash
-sudo arx witness add https://witness:8445 --pin <sha256> --code <code>   # pair (printed by `pair`)
+sudo arx witness add https://witness:8445 --pin <sha256>   # pair: asks for the code `pair` printed (or --code-stdin)
 sudo arx witness status                      # witnesses, last beat accepted, how much log was sent
 sudo arx witness test                        # a beat now
 sudo arx witness pause 30m --reason "kernel upgrade"   # you are going to stop Arx (account; at most 24 h)
@@ -3407,7 +3407,7 @@ sudo arx console passkey                     # a one-time code to add a passkey 
 sudo arx console password                    # the console key: with the 6-digit code, the other way in
 ```
 
-On each server: `sudo arx witness add https://console:8445 --pin <sha256> --code <code>` (it is recognised as a
+On each server: `sudo arx witness add https://console:8445 --pin <sha256>`, typing the code when asked (it is recognised as a
 console by itself). Then open the screen from your computer through an SSH tunnel:
 
 ```bash
@@ -3782,7 +3782,7 @@ Core is free and needs no key. Pro and Business open after Core's testing phase.
 
 ```bash
 sudo arx license status                # tier, key (redacted), expiry, last check
-sudo arx license activate <KEY>        # activate a Pro/Business key on this server
+sudo arx license activate              # activate a Pro/Business key on this server (asks for it; or --key-stdin)
 sudo arx license deactivate            # release the activation (before reinstalling the server)
 ```
 
@@ -3792,7 +3792,7 @@ and, at worst, falls back to Core: the defense never stops.
 **Fleet (Business):**
 
 ```bash
-sudo arx fleet enroll --console <URL> --token <TOKEN>
+sudo arx fleet enroll --console <URL>   # asks for the token (or --token-stdin)
 sudo arx fleet status
 sudo arx fleet sync            # heartbeat and incidents now
 ```
@@ -4002,9 +4002,9 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 | `arx doctor` | `--json`, `--model`, `--send-test`, `--network` | what fails and how to fix it |
 | `arx notify` | `test` | test the alert channels |
 | `arx telemetry` | `status`, `show`, `enable`, `disable`, `send`, `ask` | improvement program |
-| `arx license` | `activate <KEY>`, `status`, `deactivate` | license |
-| `arx fleet` | `enroll --console <URL> --token <TOKEN>`, `status`, `sync` | fleet console (Business) |
-| `arx witness` | `add <URL> --pin <sha256> --code <code> [--name N]`, `remove <url\|name>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PORT]`, `serve`, `isolate [--hetzner ID] [--keep CIDR] [--witness-ip IP] [--witness-port P] [--auto] [--token-stdin] [--now]`, `pair [--url <URL>]`, `agents`, `verify <server>` | external witness (section 11.9) |
+| `arx license` | `activate [--key-stdin]`, `status`, `deactivate` | license |
+| `arx fleet` | `enroll --console <URL> [--token-stdin]`, `status`, `sync` | fleet console (Business) |
+| `arx witness` | `add <URL> --pin <sha256> [--code-stdin] [--name N]`, `remove <url\|name>`, `status`, `test`, `deadman [<URL>] [--fail <URL>] [--off]`, `pause <30m\|2h> [--reason …] \| --end`, `install [--listen IP:PORT]`, `serve`, `isolate [--hetzner ID] [--keep CIDR] [--witness-ip IP] [--witness-port P] [--auto] [--token-stdin] [--now]`, `pair [--url <URL>]`, `agents`, `verify <server>` | external witness (section 11.9) |
 | `arx log` | `verify [--anchor <id:epoch:key>] [--file <path>]`, `anchor` | the sealed incident log (section 11.10) |
 | `arx vulns` | `list`, `on`, `off`, `update`, `review`, `apply`, `undo` | known vulnerabilities: exploited, exposed, installable; a security review with your model (section 11.17) |
 | `arx protect` | `status`, `on`, `off`, `unlock [--minutes N]`, `lock` | self-protection: nobody stops Arx without an account (section 11.16) |

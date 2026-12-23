@@ -2501,6 +2501,19 @@ def hash_word(word: str) -> dict:
     return {"algo": "scrypt", "n": 2**14, "r": 8, "p": 1, "salt": salt.hex(), "hash": h.hex()}
 
 
+def read_secret(prompt: str, from_stdin: bool = False) -> str:
+    """0.1.2: un secreto que escribe la persona (un código de emparejamiento, un token, una clave de licencia) nunca va
+    en la línea de órdenes, que ve cualquiera en /proc/<pid>/cmdline y que auditd guarda: la primera línea de la
+    entrada estándar (`from_stdin`, o sin terminal) o, en la terminal, escrito como «***»."""
+    import sys
+    if from_stdin and sys.stdin is not None:
+        try:
+            return sys.stdin.readline().strip()
+        except (EOFError, OSError):
+            return ""
+    return read_masked(prompt)
+
+
 def read_masked(prompt: str) -> str:
     """rc14: un secreto escrito o pegado se ve como «***» (un asterisco por carácter), nunca en claro. Sin terminal,
     la primera línea de la entrada estándar (scripts). Borrar con la tecla de retroceso funciona; Ctrl+C cancela."""
