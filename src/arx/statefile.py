@@ -224,7 +224,7 @@ _ENTRIES = (
     StateFile("network_peer.json", "peers"),
     StateFile("nft-migration.json", "response"),
     StateFile("node.key", "consensus", shape="bin", kernel_guarded=True),
-    StateFile("node.x25519", "peers", shape="bin"),
+    StateFile("node.x25519", "peers", shape="bin", kernel_guarded=True),
     StateFile("notify_mute.json", "notify"),
     StateFile("notify_status.json", "notify", run_overlay=True),
     StateFile("obstime.json", "obstime"),
@@ -341,11 +341,12 @@ _GUARDED = tuple(e for e in _ENTRIES if e.kernel_guarded)
 # Solo los nombres que escribe Arx (revisión B5): los dos ficheros, el apartado con el nombre de su conjunto fijado
 # (gate-totp.json.locked-arx-sec-<ns>: bpflsm.PIN_PREFIX) y sus escrituras a medio hacer, las del gate y tpmseal
 # (.<nombre>.<pid>.tmp y .old) y las de config.write_json (.<nombre>.<pid>.<8 hex>.tmp)
-# 0.1.2 (gatesign): y las llaves que firman (witness.key, node.key, logchain.key, logchain.sign) con sus escrituras a
-# medio hacer (.<nombre>.<pid>.tmp)
+# 0.1.2 (gatesign): y las llaves de Arx que tiene el gate (witness.key, node.key, node.x25519, logchain.key,
+# logchain.sign) con sus escrituras a medio hacer (.<nombre>.<pid>.tmp)
 _GUARDED_NAME = re.compile(r"^(?:gate-totp\.json(?:\.locked-arx-sec-\d+)?|tpm-auth\.key|witness\.key|node\.key|"
-                           r"logchain\.(?:key|sign)|"
-                           r"\.(?:gate-totp\.json|tpm-auth\.key|witness\.key|node\.key)\.\d+(?:\.[0-9a-f]{8})?"
+                           r"node\.x25519|logchain\.(?:key|sign)|"
+                           r"\.(?:gate-totp\.json|tpm-auth\.key|witness\.key|node\.key|node\.x25519)\.\d+"
+                           r"(?:\.[0-9a-f]{8})?"
                            r"\.(?:tmp|old))$")
 
 

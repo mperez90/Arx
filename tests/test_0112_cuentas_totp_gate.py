@@ -393,8 +393,8 @@ class V0c8_PinnedSecretsInTheGate(_Held):
         self.k._sync_totp()
         self.assertEqual(os.stat(path).st_ino, before)
         # su inodo, antes de nada; junto a él, las llaves que firman que haya ya (0.1.2, gatesign)
-        keys = {os.stat(p).st_ino for p in (config.state_dir() / n for n in ("witness.key", "node.key", "logchain.key",
-                                                                            "logchain.sign")) if p.exists()}
+        keys = {os.stat(p).st_ino for p in (config.state_dir() / n for n in ("witness.key", "node.key", "node.x25519",
+                                                                            "logchain.key", "logchain.sign")) if p.exists()}
         self.assertEqual({f for f in self.created[-1].files if f[1] not in keys}, {selfprotect._totp_ident()})
 
     def test_a_file_it_cannot_open_is_waited_for_never_overwritten(self):

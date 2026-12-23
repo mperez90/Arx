@@ -625,6 +625,8 @@ def _maybe_evolve(st: dict, k: tuple[int, bytes], now: float) -> tuple[int, byte
     at = float(st.get("ep_at") or 0)
     if config.unwritable().get("since") is not None:
         return k
+    if st.get("rekey_ep") == ep and 0 <= now - at < REKEY_HOLD_S and not _rekey_delivered(ep):
+        return k   # 0.1.2 (gatesign): la llave nueva no avanza hasta que la tengan los testigos (con ella verifican todo)
     fresh = int(st.get("seq", -1)) > max(int(st.get("ep_seq", st.get("seq", -1))), int(st.get("cert_seq", -1))) \
         or int(st.get("hot_seq", -1)) > int(st.get("cert_seq", -1))   # líneas nuevas, o algo grave sin certificar
     if now - at < (LINE_EPOCH_S if fresh else EPOCH_S):
@@ -653,6 +655,42 @@ def _evolve_key(k: tuple, kd2, head: str) -> tuple:
     key = step_key(key, ep, kd2, head)
     _write_key(ep + 1, key)
     return ep + 1, key
+
+
+def _rekey_wanted() -> bool:
+    """Does the gate hold a log key that was not made in it (lc_state «rekey»), and do all the witnesses know how to
+    follow a replaced key (caps «rekey»)? Until they do, the key stays: a witness that cannot follow would report every
+    new line as forged."""
+    if (_GATE_STATE.get("st") or {}).get("rekey") is not True:
+        return False
+    try:
+        from arx.modules import witness
+        return bool(witness.rekey_ready())
+    except Exception:  # noqa: BLE001 - sin poder saberlo, la de ahora sigue
+        return False
+
+
+REKEY_HOLD_S = 600.0   # lo que la llave nueva espera, como mucho, a que todos los testigos la tengan antes de avanzar
+
+
+def _rekey_delivered(ep: int) -> bool:
+    """¿Tienen ya todos los testigos la llave sustituida en la época `ep`? (lo dicen en su respuesta: rekey_ep)"""
+    try:
+        from arx.modules import witness
+        targets = witness.settings()["targets"]
+        return all(witness.tst_rekey(t["url"]) >= ep for t in targets)
+    except Exception:  # noqa: BLE001 - sin poder saberlo, avanza como siempre
+        return True
+
+
+def _rekey(k: tuple) -> tuple:
+    """The key of the next epoch is a new one the gate makes (not derived from this one)."""
+    from arx.modules import gatesign
+    r = gatesign.ask("lc_rekey", ep=int(k[0]))
+    _gate_changed()
+    if r.get("ep") != k[0] + 1:
+        raise gatesign.Unavailable("rekey")
+    return k[0] + 1, REMOTE
 
 
 def _fresh_keys() -> tuple[tuple, str]:
@@ -958,6 +996,19 @@ def append(path: Path, entry: dict | None, now: float | None = None) -> dict:
                 # sin líneas selladas propias por anotar (04-A1): si se acaban de adoptar, la llave avanzaría desde una
                 # cabeza que el estado del disco aún no tiene, y si el estado no cabe, la siguiente escritura las haría
                 # pasar por ajenas. Las sin sellar no cuentan (no llevan sello; las ata la siguiente sellada)
+                if clean and not tampers and k[1] is REMOTE and _rekey_wanted():
+                    # 0.1.2 (gatesign): una llave del registro que no nació en el gate (la escribió `arx setup` antes del
+                    # servicio, o un Arx anterior): la línea que lo dice va sellada con ella y, desde la época siguiente,
+                    # otra que solo ha tenido el gate. Los testigos la reciben por su canal fijado, en el latido
+                    out += _seal_all([(normalize({"at": _now_iso(), "kind": "log_rekey", "sev": "info",
+                                                  "from_ep": k[0] + 1, "fp_key": "log_rekey",
+                                                  "detail": tr("the incident log key is replaced from epoch {ep} on by "
+                                                               "one only Arx's gate has held; the witnesses receive "
+                                                               "it over their pinned channel", ep=k[0] + 1)}),
+                                       extra)], st, k)
+                    extra = None
+                    k = _rekey(k)
+                    st.update(ep_at=now, ep_seq=st["seq"], ep=k[0], rekey_ep=k[0])
                 ep_before = k[0]
                 k = _maybe_evolve(st, k, now)
                 if k[0] != ep_before and clean and not tampers:   # L3-2: cerrar la época activa con su certificado
@@ -1462,6 +1513,7 @@ KEY_STEPS_MAX = 20000
 # viejo (como antes). Así, quien genere 400 MB de incidentes leves no empuja fuera ni un incidente grave.
 COMPACT_KEEP_BYTES = 256 * 1024 * 1024
 COMPACT_KEEP_KINDS = frozenset({"log_chain_restart", "log_tamper", "log_epoch", "log_rotated", "log_compacted",
+                                "log_rekey",
                                 "witness_paired", "upgrade_permit", "upgrade_permit_used", "upgrade_refused",
                                 "pkg_manifest_sealed", "self_tamper", "gate_restart", "trusttime_mark"})
 _rot_backoff: dict = {"until": 0.0, "fails": 0}
@@ -2327,7 +2379,8 @@ def head() -> dict:
     else:
         k = _read_key_quiet()
         ep = k[0] if k else None
-    return {"id": st["id"], "seq": st["seq"], "head": st["head"], "ep": ep, "size": st.get("size")}
+    return {"id": st["id"], "seq": st["seq"], "head": st["head"], "ep": ep, "size": st.get("size"),
+            **({"rekey_ep": st["rekey_ep"]} if type(st.get("rekey_ep")) is int else {})}
 
 
 def _read_key_quiet() -> tuple[int, bytes] | None:
@@ -2446,6 +2499,13 @@ def gate_op(op: str, c: dict) -> dict:
                 return {"ok": False, "why": "ep", "ep": k[0] if k else None}
             _write_key(ep + 1, step_key(k[1], ep, kd2, str(c.get("head") or "")))
             return {"ok": True, "ep": ep + 1}
+        if op == "lc_rekey":
+            k = _read_key_file()
+            ep = c.get("ep")
+            if k is None or ep != k[0]:
+                return {"ok": False, "why": "ep", "ep": k[0] if k else None}
+            _write_key(ep + 1, secrets.token_bytes(32))
+            return {"ok": True, "ep": ep + 1}
         if op == "lc_genesis":
             k = (0, secrets.token_bytes(32))
             _write_key(*k)
@@ -2500,6 +2560,9 @@ class Verifier:
         # la llave conocida más antigua: desde ella se avanza por la propia cadena (cada evolución con su cabeza)
         self.kep = min(ks) if ks else None
         self.kkey = ks[self.kep] if ks else None
+        # 0.1.2 (gatesign): las llaves de después de una llave nueva (log_rekey): desde su época se sigue con ellas
+        self.later = sorted((e, k) for e, k in ks.items() if e != self.kep)
+        self.rekey_from: int | None = None   # una log_rekey comprobada: la llave de antes no llega más allá
         self.id, self.seq, self.head, self.ep = chain_id, seq, head, None
         self.partial = chain_id is not None   # empieza a media cadena (el testigo): no ve lo de antes del ancla
         self.problems: list[dict] = []
@@ -2551,6 +2614,10 @@ class Verifier:
         cadena justo antes de esta línea (la que había cuando Arx la hizo avanzar)."""
         if self.keys_for is not None and self.keys_for != self.id:
             return None
+        while self.later and self.later[0][0] <= ep:
+            self.kep, self.kkey = self.later.pop(0)          # una llave nueva conocida: desde su época
+        if self.rekey_from is not None and ep >= self.rekey_from and (self.kep is None or self.kep < self.rekey_from):
+            return None                                      # la de antes no deriva la nueva: sin comprobar
         if self.kkey is None or ep < self.kep or ep - self.kep > MAX_KEY_STEPS:
             return None
         while self.kep < ep:
@@ -2671,6 +2738,8 @@ class Verifier:
             self.mac_unknown += 1
         elif hmac.compare_digest(str(chain.get("mac") or ""), mac_of(key, obj)):
             self.mac_ok += 1
+            if obj.get("kind") == "log_rekey" and type(obj.get("from_ep")) is int and obj["from_ep"] > ep:
+                self.rekey_from = obj["from_ep"]             # sellada con la de antes: desde ahí, otra llave
         else:
             self._problem(n, seq, tr("the seal does not match: this line was forged or changed"))
         if obj.get("kind") in ("log_tamper", "log_chain_restart"):

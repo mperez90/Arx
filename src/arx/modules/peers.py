@@ -101,11 +101,24 @@ def x25519_secret() -> bytes:
 
 
 def identity() -> dict:
-    """The node's identity: its public key and its X25519 pair. 0.1.2 (gatesign): the node key itself is not read here
-    (the gate signs: consensus.node_seal); `secret` is None."""
+    """The node's identity: its public keys. 0.1.2 (gatesign): the node key is not read here (the gate signs:
+    consensus.node_seal), and with the keys in the gate neither is the X25519 one (it opens the wraps: _unwrap);
+    `secret` and, then, `x_secret` are None."""
+    from arx.modules import gatesign
+    if gatesign.held():
+        return {"secret": None, "node": consensus.node_public(), "x_secret": None,
+                "x25519": gatesign.pubs()[gatesign.X25519]}
     xs = x25519_secret()
     return {"secret": None, "node": consensus.node_public(), "x_secret": xs,
             "x25519": sealbox.x25519(xs, sealbox.BASE).hex()}
+
+
+def _unwrap(ident: dict, wrap: dict, net: str, case_id: str, sha: str) -> bytes:
+    """The content key of a sample wrapped for this node: here with its X25519 key, or by the gate that holds it."""
+    if ident.get("x_secret"):
+        return sealbox.unwrap_key(wrap, ident["x_secret"], net, case_id, sha, ident["node"])
+    from arx.modules import gatesign
+    return gatesign.unwrap_key(wrap, net, case_id, sha)
 
 
 # ── transporte ───────────────────────────────────────────────────────────────
@@ -477,7 +490,7 @@ def review(cfg: dict | None, panel: dict, ident: dict, post=None, now: float | N
         if sha not in announced or not isinstance(smp.get("wrap"), dict) or len(sandbox_out) >= jury.MAX_SAMPLES:
             continue
         try:
-            key = sealbox.unwrap_key(smp["wrap"], ident["x_secret"], s["net"], panel["case_id"], sha, ident["node"])
+            key = _unwrap(ident, smp["wrap"], s["net"], panel["case_id"], sha)
             data = sealbox.decrypt_sample(key, base64.b64decode(str(smp.get("blob")), validate=True), s["net"],
                                           panel["case_id"], sha)
         except ValueError:

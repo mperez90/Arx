@@ -1,9 +1,10 @@
 """Arx · gatesign: Arx's signing keys live with the gate (0.1.2)
 
-Four keys sign what Arx says about itself to the outside:
+Five keys speak for Arx to the outside:
 
   · witness.key: the heartbeats to the witnesses (witness.py) and the proof of a pairing;
   · node.key: what this node sends to the Arx network and its relay (peers, beacon, canaryecho, extanchor);
+  · node.x25519: what the network wraps for this node as a juror (the content key of a sample: sealbox.unwrap_key);
   · logchain.key and logchain.sign: the seals of the incident log (logchain.py: the evolving HMAC key and the public
     seal of each epoch).
 
@@ -36,14 +37,15 @@ import time
 
 from arx import config, ed25519
 
-WITNESS, NODE = "witness", "node"
-FILES = {WITNESS: "witness.key", NODE: "node.key"}
+WITNESS, NODE, X25519 = "witness", "node", "x25519"
+FILES = {WITNESS: "witness.key", NODE: "node.key", X25519: "node.x25519"}
 LOG_FILES = ("logchain.key", "logchain.sign")
-KEY_FILES = (FILES[WITNESS], FILES[NODE], *LOG_FILES)
+KEY_FILES = (FILES[WITNESS], FILES[NODE], FILES[X25519], *LOG_FILES)
 
 # what the gate answers (selfprotect.Keeper._answer hands these to the signer)
-OPS = ("sign_keys", "sign_beat", "sign_pair", "sign_node", "sign_obs", "sign_seen",
-       "lc_state", "lc_seal", "lc_check", "lc_evolve", "lc_genesis", "lc_sign_start", "lc_cert", "lc_promote",
+OPS = ("sign_keys", "sign_beat", "sign_pair", "sign_node", "sign_obs", "sign_seen", "sign_unwrap",
+       "lc_state", "lc_seal", "lc_check", "lc_evolve", "lc_rekey", "lc_genesis", "lc_sign_start", "lc_cert",
+       "lc_promote",
        "lc_discard", "lc_anchor")
 BODY_OPS = ("sign_beat", "sign_node", "lc_seal", "lc_check")
 SERVICE, STOP, CLI = "service", "stop", "cli"
@@ -165,15 +167,16 @@ def ask(op: str, body: dict | None = None, timeout: float = TIMEOUT_S, **fields)
 def pubs() -> dict:
     """The public keys of the witness and node keys: from the gate (held) or from the files (here)."""
     if not held():
-        from arx import consensus
-        from arx.modules import witness
-        return {WITNESS: witness.public_hex(), NODE: ed25519.public_key(consensus.node_secret()).hex()}
+        from arx import consensus, sealbox
+        from arx.modules import peers, witness
+        return {WITNESS: witness.public_hex(), NODE: ed25519.public_key(consensus.node_secret()).hex(),
+                X25519: sealbox.x25519(peers.x25519_secret(), sealbox.BASE).hex()}
     if not _PUBS:
         r = ask("sign_keys")
-        for k in (WITNESS, NODE):
+        for k in (WITNESS, NODE, X25519):
             if _hex(r.get(k), 64):
                 _PUBS[k] = r[k]
-    if not (_hex(_PUBS.get(WITNESS), 64) and _hex(_PUBS.get(NODE), 64)):
+    if not all(_hex(_PUBS.get(k), 64) for k in (WITNESS, NODE, X25519)):
         raise Unavailable("keys")
     return dict(_PUBS)
 
@@ -203,6 +206,22 @@ def seal_node(obj: dict) -> dict:
     r = ask("sign_node", body={"obj": sent})
     payload = consensus.canonical(sent)
     return {"payload": base64.b64encode(payload).decode(), "sig": str(r.get("sig") or "")}
+
+
+def unwrap_key(wrap: dict, net: str, case_id: str, sha: str) -> bytes:
+    """The content key of a sample wrapped for this node (sealbox.unwrap_key), opened by the gate with the node's X25519
+    key: the key of that sample, never the node's. ValueError if it is not for this node or the gate does not open it."""
+    try:
+        r = ask("sign_unwrap", wrap=wrap, net=net, case_id=case_id, sha=sha)
+    except Unavailable as e:
+        raise ValueError(f"not opened by the gate ({e.why})") from None
+    try:
+        key = bytes.fromhex(str(r.get("key") or ""))
+    except ValueError:
+        key = b""
+    if len(key) != 32:
+        raise ValueError("bad key")
+    return key
 
 
 def obs_salt(at: int) -> str:
@@ -296,7 +315,7 @@ def seen_statement(code: str, pub: str, pin: str, host: str, seen) -> bytes:
 
 
 class Signer:
-    """In the gate: the four keys, and what it signs for whom."""
+    """In the gate: the five keys, and what it signs (or opens) for whom."""
 
     def __init__(self, keeper=None):
         self.keeper = keeper
@@ -333,7 +352,7 @@ class Signer:
                 raise Waiting(name) from None
             self.waiting = None
             self.cache[name] = key
-        self._pubs[name] = (key, ed25519.public_key(key).hex())
+        self._pubs[name] = (key, _public(name, key))
         self._note(name, self._pubs[name][1], created)
         return key
 
@@ -369,16 +388,16 @@ class Signer:
         seed = self.seed(name)
         hit = self._pubs.get(name)
         if hit is None or hit[0] != seed:
-            hit = (seed, ed25519.public_key(seed).hex())
+            hit = (seed, _public(name, seed))
             self._pubs[name] = hit
         return hit[1]
 
     def pubs(self) -> dict:
-        return {n: self.pub(n) for n in (WITNESS, NODE)}
+        return {n: self.pub(n) for n in (WITNESS, NODE, X25519)}
 
     def note_held(self) -> None:
         """The gate starts: what is already there is now the gate's (its public halves recorded, nothing created)."""
-        for name in (WITNESS, NODE):
+        for name in (WITNESS, NODE, X25519):
             if os.path.exists(config.state_dir() / FILES[name]):
                 try:
                     self.seed(name)
@@ -450,7 +469,7 @@ class Signer:
         if op == "sign_keys":
             return {"ok": True, **self.pubs()}
         if op == "lc_state":
-            return {"ok": True, **logchain.gate_state()}
+            return {"ok": True, **logchain.gate_state(), "rekey": self.lc_rekey_wanted()}
         if op == "lc_check":
             return self._check(req, pid)
         if op == "sign_beat":
@@ -459,6 +478,10 @@ class Signer:
             return self._pair(req, pid)
         if op == "sign_seen":
             return self._seen(req, pid)
+        if op == "sign_unwrap":
+            if self.role(pid) != SERVICE and self._grant_ok(req, pid, "node") is None:
+                return {"ok": False, "why": "who"}
+            return self._unwrap(req)
         if op in ("sign_node", "sign_obs"):
             role = self.role(pid)
             if role != SERVICE and self._grant_ok(req, pid, "node") is None:
@@ -478,9 +501,12 @@ class Signer:
             return {"ok": bool(got), **(got or {})}
         if self.role(pid) is None:
             return {"ok": False, "why": "who"}
-        if op in ("lc_genesis", "lc_sign_start") and self.waiting_for_set():
+        if op in ("lc_genesis", "lc_rekey", "lc_sign_start") and self.waiting_for_set():
             return {"ok": False, "why": "waiting"}   # llaves nuevas del registro, solo con el conjunto que las guarda
-        return logchain.gate_op(op, _content(req))
+        out = logchain.gate_op(op, _content(req))
+        if op in ("lc_genesis", "lc_rekey") and out.get("ok"):
+            self._lc_own()
+        return out
 
     def _check(self, req: dict, pid) -> dict:
         from arx.modules import logchain
@@ -620,6 +646,53 @@ class Signer:
         from arx import consensus
         return {"ok": True, "sig": ed25519.sign(self.seed(NODE), consensus.canonical(obj)).hex()}
 
+    def _lc_ident(self) -> list | None:
+        try:
+            st = os.stat(config.state_dir() / LOG_FILES[0], follow_symlinks=False)
+        except OSError:
+            return None
+        return [st.st_dev, st.st_ino]
+
+    def _lc_own(self) -> None:
+        """The log key that is now there was made by this gate (genesis or rekey): its sealed state keeps which file."""
+        k = self.keeper
+        ident = self._lc_ident()
+        if k is None or ident is None or not isinstance(getattr(k, "auth", None), dict):
+            return
+        rec = k.auth.get("keys") if isinstance(k.auth.get("keys"), dict) else {}
+        k.auth["keys"] = {**rec, "held": True, "lc": ident}
+        try:
+            k._persist_auth()
+        except Exception:  # noqa: BLE001 - en memoria vale; se escribe con el cambio siguiente
+            pass
+
+    def lc_rekey_wanted(self) -> bool:
+        """Is the log key there one this gate (or an earlier gate) did not make? Then the guardian replaces it at the
+        next epoch (logchain._rekey). Not while the gate waits for its set: the new one would be outside it."""
+        k = self.keeper
+        ident = self._lc_ident()
+        if k is None or ident is None or self.waiting_for_set():
+            return False
+        rec = k.auth.get("keys") if isinstance(getattr(k, "auth", None), dict) and \
+            isinstance(k.auth.get("keys"), dict) else {}
+        return rec.get("lc") != ident
+
+    def _unwrap(self, req: dict) -> dict:
+        """The content key of a sample wrapped for this node: the gate opens the wrap with the node's X25519 key, for
+        this node's public key (the caller does not name the juror)."""
+        from arx import sealbox
+        wrap, net, case_id, sha = req.get("wrap"), req.get("net"), req.get("case_id"), req.get("sha")
+        if not (isinstance(wrap, dict) and _hex(wrap.get("eph"), 64) and _hex(wrap.get("key"), 96)
+                and isinstance(net, str) and 0 < len(net) <= 64 and isinstance(case_id, str) and 0 < len(case_id) <= 128
+                and _hex(sha, 64)):
+            return {"ok": False, "why": "form"}
+        try:
+            key = sealbox.unwrap_key({"eph": wrap["eph"], "key": wrap["key"]}, self.seed(X25519), net, case_id, sha,
+                                     self.pub(NODE))
+        except ValueError:
+            return {"ok": False, "why": "wrap"}
+        return {"ok": True, "key": key.hex()}
+
     def _seen(self, req: dict, pid) -> dict:
         """A witness that saw this host before answered a pairing with what it saw, signed with its own key. Only with
         the pairing's permission, its pin and its key; the gate checks the signature and what it says."""
@@ -654,6 +727,13 @@ def _content(req: dict) -> dict:
         if isinstance(req.get(k), dict):
             return req[k]
     return req
+
+
+def _public(name: str, seed: bytes) -> str:
+    if name == X25519:
+        from arx import sealbox
+        return sealbox.x25519(seed, sealbox.BASE).hex()
+    return ed25519.public_key(seed).hex()
 
 
 class _Nolock:

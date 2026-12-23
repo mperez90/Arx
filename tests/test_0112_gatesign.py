@@ -172,6 +172,29 @@ class TheGateSignsNodeMessages(_Signed):
         self.grant("configure", "network sync")
         self.assertTrue(self.node(self.obj(), pid=CLI)["ok"])
 
+    def test_the_gate_opens_what_was_wrapped_for_this_node(self):
+        from arx import sealbox
+        pubs = self.k.signer.pubs()
+        key = bytes(range(32))
+        sha = "ab" * 32
+        wrap = sealbox.wrap_key(key, "arx-net", "case-1", sha, pubs[gatesign.NODE], pubs[gatesign.X25519])
+        self.pid = GUARD
+        self.assertEqual(gatesign.unwrap_key(wrap, "arx-net", "case-1", sha), key)
+        ident = peers.identity()
+        self.assertIsNone(ident["x_secret"])
+        self.assertEqual(ident["x25519"], pubs[gatesign.X25519])
+        self.assertEqual(peers._unwrap(ident, wrap, "arx-net", "case-1", sha), key)
+        other = sealbox.wrap_key(key, "arx-net", "case-1", sha, "cd" * 32, pubs[gatesign.X25519])
+        with self.assertRaises(ValueError):
+            gatesign.unwrap_key(other, "arx-net", "case-1", sha)    # envuelta para otro jurado
+        with self.assertRaises(ValueError):
+            gatesign.unwrap_key(wrap, "arx-net", "case-2", sha)
+        self.pid = CLI
+        with self.assertRaises(ValueError):
+            gatesign.unwrap_key(wrap, "arx-net", "case-1", sha)    # sin papel
+        self.grant("configure", "network sync")
+        self.assertEqual(gatesign.unwrap_key(wrap, "arx-net", "case-1", sha), key)
+
     def test_through_consensus_the_seal_opens_with_the_node_key(self):
         self.pid = GUARD
         sealed = consensus.node_seal(self.obj())
@@ -275,6 +298,114 @@ class TheLogIsSealedByTheGate(_Signed):
         r = self.ask({"op": "lc_seal", "data": {"ep": ep + 1, "seq": st["seq"], "head": st["head"], "kd2": None,
                                                 "items": [[{"kind": "x"}, None]]}})
         self.assertEqual((r["ok"], r["why"]), (False, "ep"))
+
+
+class TheLogKeyMadeOutsideTheGateIsReplaced(_Signed):
+    def setUp(self):
+        super().setUp()
+        self.path = Path(os.environ["ARX_STATE_DIR"]) / "incidents.jsonl"
+        with mock.patch.object(gatesign, "_HELD", [False]):     # `arx setup`, antes del servicio y del gate
+            for i in range(3):
+                logchain.append(self.path, {"kind": "incident", "sev": "low", "n": i})
+            self.old = logchain.anchor_local()
+        self.pid = GUARD
+
+    def kinds(self):
+        return [json.loads(x).get("kind") for x in self.path.read_bytes().split(b"\n") if x]
+
+    def test_the_first_lines_of_the_guardian_replace_it_and_the_chain_still_verifies(self):
+        self.assertTrue(logchain._gate_state(fresh=True)["rekey"])
+        t = time.time()
+        with mock.patch.object(logchain.time, "time", lambda: t + 1):
+            logchain.append(self.path, {"kind": "incident", "sev": "low", "n": 3})
+        self.assertIn("log_rekey", self.kinds())
+        st = logchain._load_state()
+        self.assertEqual(st["rekey_ep"], self.old["ep"] + 1)
+        self.assertEqual(logchain.head()["rekey_ep"], self.old["ep"] + 1)
+        self.assertFalse(logchain._gate_state(fresh=True)["rekey"])
+        new = logchain.anchor_local()
+        derived = logchain.key_at(bytes.fromhex(self.old["key"]), self.old["ep"], new["ep"], st["head"], st.get("kd2"))
+        self.assertNotEqual(derived.hex(), new["key"])          # no sale de la de antes
+        with mock.patch.object(logchain.time, "time", lambda: t + 30):
+            logchain.append(self.path, {"kind": "incident", "sev": "low", "n": 4})
+        anchor = (self.old["id"], self.old["ep"], bytes.fromhex(self.old["key"]))
+        with mock.patch.object(gatesign, "_HELD", [False]):
+            rep = logchain.verify(self.path, anchor_key=anchor)
+            fresh = logchain.verify(self.path, anchor_key=(new["id"], new["ep"], bytes.fromhex(new["key"])))
+        self.assertTrue(rep["ok"], rep["problems"])
+        self.assertTrue(fresh["ok"], fresh["problems"])
+        self.assertGreater(fresh["mac_ok"], 0)
+        logchain.append(self.path, {"kind": "incident", "sev": "low", "n": 5})
+        self.assertEqual(self.kinds().count("log_rekey"), 1)   # una vez
+
+    def test_not_while_a_witness_cannot_follow(self):
+        config.save_config({"witness": {"targets": [{"url": "https://w.example:8445", "pin": "ab" * 32}]}})
+        logchain.append(self.path, {"kind": "incident", "sev": "low", "n": 3})
+        self.assertNotIn("log_rekey", self.kinds())
+        witness._update_target("https://w.example:8445", rekey=True)
+        logchain.append(self.path, {"kind": "incident", "sev": "low", "n": 4})
+        self.assertIn("log_rekey", self.kinds())
+
+    def test_a_rekey_line_that_does_not_carry_the_seal_moves_nothing(self):
+        with mock.patch.object(gatesign, "_HELD", [False]):
+            st = logchain._load_state()
+            k = logchain._read_key_file()
+            fake = {"kind": "log_rekey", "sev": "info", "from_ep": k[0] + 1,
+                    logchain.FIELD: {"seq": st["seq"] + 1, "ep": k[0], "prev": st["head"], "mac": "0" * 64}}
+            with open(self.path, "ab") as f:
+                f.write((json.dumps(fake) + "\n").encode())
+            rep = logchain.verify(self.path, local=False,
+                                  anchor_key=(self.old["id"], self.old["ep"], bytes.fromhex(self.old["key"])))
+        self.assertFalse(rep["ok"])
+
+    def test_the_witness_follows_the_new_key(self):
+        base = Path(self.tmp) / "w"
+        w = ws.Witness(base, notify_fn=lambda t: None, quiet=True)
+        pub = self.k.signer.pub(gatesign.WITNESS)
+        aid = witness.agent_id(pub)
+        w.agents[aid] = {"id": aid, "pub": pub, "host": "h", "chain": {
+            "id": self.old["id"], "seq": self.old["seq"], "head": self.old["head"], "ep": self.old["ep"],
+            "key": self.old["key"], "key_ep": self.old["ep"], "anchor": dict(self.old)}, "hseq": 0, "alerted": {},
+            "last": {}, "status": "ok", "copy_lines": 0}
+        url = "https://w.example:8445"
+        config.save_config({"witness": {"targets": [{"url": url, "pin": "ab" * 32}]}})
+        witness._update_target(url, rekey=True)
+        t = time.time()
+        with mock.patch.object(logchain.time, "time", lambda: t + 1):
+            logchain.append(self.path, {"kind": "incident", "sev": "low", "n": 3})
+        rekey_ep = logchain.head()["rekey_ep"]
+        with mock.patch.object(logchain.time, "time", lambda: t + 30):
+            logchain.append(self.path, {"kind": "incident", "sev": "low", "n": 4})
+        self.assertEqual(logchain.head()["ep"], rekey_ep)    # no avanza hasta que el testigo la tenga
+        lines = [x.decode() for x in self.path.read_bytes().split(b"\n")
+                 if x and json.loads(x).get(logchain.FIELD, {}).get("seq", -1) > self.old["seq"]]
+        sec = self.k.signer.seed(gatesign.WITNESS)
+        anc = {**logchain.anchor_local(), "rekey": True}
+        beat = {**self.beat(), "agent": aid, "hseq": 1, "entries": lines, "anchor": anc, "chain": logchain.head()}
+        status, out = w.beat({"agent": aid, "sealed": consensus.seal(beat, sec)})
+        self.assertEqual(status, 200, out)
+        self.assertEqual(out["ack"]["rekey_ep"], anc["ep"])
+        self.assertGreaterEqual(w.agents[aid]["chain"]["key_ep"], rekey_ep)   # sigue ya con la nueva
+        events = (base / "events.jsonl").read_bytes().decode()
+        self.assertNotIn('"crit"', events)
+        rep = w.verify_copy(aid)
+        self.assertTrue(rep["ok"], rep["problems"])
+        self.assertEqual(rep["mac_ok"], rep["sealed"])
+        witness._update_target(url, wrekey=out["ack"]["rekey_ep"])
+        with mock.patch.object(logchain.time, "time", lambda: t + 60):
+            logchain.append(self.path, {"kind": "incident", "sev": "low", "n": 5})
+        self.assertGreater(logchain.head()["ep"], rekey_ep)  # y en cuanto la tiene, sigue
+
+    def test_the_new_key_goes_to_each_witness_until_it_has_it(self):
+        url = "https://w.example:8445"
+        logchain.append(self.path, {"kind": "incident", "sev": "low", "n": 3})
+        head = logchain.head()
+        got = witness.rekey_anchor(url, head)
+        self.assertEqual((got["id"], got["rekey"]), (head["id"], True))
+        self.assertGreaterEqual(got["ep"], head["rekey_ep"])
+        witness._update_target(url, wrekey=head["rekey_ep"])
+        self.assertIsNone(witness.rekey_anchor(url, head))
+        self.assertIsNone(witness.rekey_anchor(url, {k: v for k, v in head.items() if k != "rekey_ep"}))
 
 
 class NotReadOutsideTheGate(unittest.TestCase):
@@ -419,7 +550,7 @@ class TheSetListsTheKeys(_Signed):
         with mock.patch("arx.modules.bpflsm.file_generation", lambda fd: 7), \
                 mock.patch("arx.modules.bpflsm.kernel_dev_of", lambda fd, dev: dev):
             got = self.k._keys_guard()
-            self.assertEqual(len(got), 4)
+            self.assertEqual(len(got), len(gatesign.KEY_FILES))
             self.assertTrue(got <= self.k._extra_guard())
             calls = []
             self.k.sec = mock.Mock(files=set(), set_files=lambda f: calls.append(set(f)))

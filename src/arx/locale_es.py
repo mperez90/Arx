@@ -10708,4 +10708,9 @@ ES = {
     "turn protect.tpm_strict off for them, or keep their programs on a filesystem that gives it (ext4, xfs, btrfs)":
         "quita protect.tpm_strict para ellos, o deja sus programas en un sistema de ficheros que la dé (ext4, xfs, "
         "btrfs)",
+    "the incident log key is replaced from epoch {ep} on by one only Arx's gate has held; the witnesses receive it over their pinned channel":
+        "la llave del registro de incidentes se sustituye desde la época {ep} por una que solo ha tenido el gate de Arx; "
+        "los testigos la reciben por su canal fijado",
+    "its incident log key was replaced from epoch {ep} on (by its gate)":
+        "su llave del registro de incidentes se sustituyó desde la época {ep} (su gate)",
 }

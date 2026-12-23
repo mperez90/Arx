@@ -2205,7 +2205,9 @@ class Keeper:
         if self.sec is None or self.totp_inode is not None or not self._registered():
             return
         want = self._extra_guard()
-        if want and want != set(getattr(self.sec, "files", None) or ()):
+        files = getattr(self.sec, "files", None)
+        listed = set(files) if isinstance(files, (set, frozenset, list, tuple)) else set()
+        if want and want != listed:
             self.sec.set_files(want)
 
     def _auth_guard(self) -> set:
@@ -4952,7 +4954,7 @@ class Keeper:
         # 0.1.2 (gatesign): que el gate tiene las llaves que firman, y sus públicas: solo endurece (los demás procesos no
         # vuelven a leerlas), así que vale también de un estado que no se puede comprobar
         if isinstance(d.get("keys"), dict) and d["keys"].get("held") is True:
-            self.auth["keys"] = {k: v for k, v in d["keys"].items() if k in ("held", "witness", "node")}
+            self.auth["keys"] = {k: v for k, v in d["keys"].items() if k in ("held", "witness", "node", "x25519", "lc")}
         rl = d.get("sk_relearn")
         if isinstance(rl, dict):
             ids = {k.get("id") for a in (self.accts.get("accounts") or {}).values() for k in accounts.keys_of(a)}
@@ -6413,8 +6415,10 @@ def reseal_cmd() -> int:
 RELAY_SOCK = "/run/arx/gate-relay.sock"
 # 0.1.2 (gatepin, revisión M5): sin gate que conteste, el relevo de una actualización atiende las cuentas con los secretos
 # que sujeta (el mismo verificador que el gate: selfprotect.Keeper, solo estas órdenes)
-_SIGN_OPS = frozenset(("sign_keys", "sign_beat", "sign_pair", "sign_node", "sign_obs", "sign_seen", "lc_state",
-                       "lc_seal", "lc_check", "lc_evolve", "lc_genesis", "lc_sign_start", "lc_cert", "lc_promote",
+_SIGN_OPS = frozenset(("sign_keys", "sign_beat", "sign_pair", "sign_node", "sign_obs", "sign_seen", "sign_unwrap",
+                       "lc_state",
+                       "lc_seal", "lc_check", "lc_evolve", "lc_rekey", "lc_genesis", "lc_sign_start", "lc_cert",
+                       "lc_promote",
                        "lc_discard", "lc_anchor"))   # gatesign.OPS
 RELAY_OPS = ("auth_begin", "authorize", "code", "unlock", "lock", "permit", "permit_check", "status", "names",
              "grant_check", "secrets_state")

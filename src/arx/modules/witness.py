@@ -183,6 +183,16 @@ def kd2_ready(cfg: dict | None = None) -> bool:
     return all((st.get(t["url"]) or {}).get("kd2") is True for t in targets)
 
 
+def rekey_ready(cfg: dict | None = None) -> bool:
+    """0.1.2 (gatesign): ¿todos los testigos de este servidor saben seguir una llave del registro sustituida (caps
+    «rekey»)? Sin testigos, sí."""
+    targets = settings(cfg)["targets"]
+    if not targets:
+        return True
+    st = _load().get("targets") or {}
+    return all((st.get(t["url"]) or {}).get("rekey") is True for t in targets)
+
+
 def _caps(resp: dict) -> set:
     c = resp.get("caps") if isinstance(resp, dict) else None
     return {x for x in c if isinstance(x, str)} if isinstance(c, list) else set()
@@ -472,6 +482,8 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
             extra["gap_ok"] = True   # lo que el testigo pidió ya no está aquí (recortado antes de salir): que lo anote
         if head.get("id") and head.get("id") != cur.get("id") and cur.get("id"):
             extra["anchor"] = logchain.anchor()   # la cadena empezó de nuevo aquí: el testigo lo avisa y sigue
+        elif (ra := rekey_anchor(url, head)) is not None:
+            extra["anchor"] = ra
         elif extra.get("gap_ok") and lines:
             rs = _resync(path, lines, _target_state(url).get("wkep"))
             if rs:
@@ -529,6 +541,9 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
             if isinstance(resp.get("skel_next"), int):
                 values["skel_next"] = resp["skel_next"]
             values["kd2"] = "kd2" in _caps(resp)   # T3: lo que sabe derivar este testigo
+            values["rekey"] = "rekey" in _caps(resp)   # gatesign: y si sigue una llave sustituida
+            if isinstance(ack.get("rekey_ep"), int):
+                values["wrekey"] = ack["rekey_ep"]
             if resp.get("_peer"):
                 values["peer"] = resp["_peer"]   # su escaneo desde fuera (rc10) no es un escaneo hostil
             if lines:
@@ -569,6 +584,23 @@ def _send(target: dict, sec: bytes, state: str, why: str | None, timeout: float)
         return _update_target(url, last_error=str(resp.get("error") or f"HTTP {resp.get('_status')}")[:200],
                               last_try=now)
     return _update_target(url, shipped=int(_target_state(url).get("shipped") or 0) + sent_lines)
+
+
+def rekey_anchor(url: str, head: dict) -> dict | None:
+    """0.1.2 (gatesign): la llave del registro se sustituyó (log_rekey): la nueva va en el latido, por el canal fijado,
+    hasta que ese testigo diga que la tiene. None si no toca."""
+    if type(head.get("rekey_ep")) is not int or tst_rekey(url) >= head["rekey_ep"]:
+        return None
+    anc = logchain.anchor()
+    if anc.get("id") == head.get("id") and type(anc.get("ep")) is int and anc["ep"] >= head["rekey_ep"]:
+        return {**anc, "rekey": True}
+    return None
+
+
+def tst_rekey(url: str) -> int:
+    """La época de la última llave del registro que ese testigo dice tener (-1 si ninguna)."""
+    v = _target_state(url).get("wrekey")
+    return v if type(v) is int else -1
 
 
 def _resync(path, lines: list[str], wkep) -> dict | None:
@@ -918,7 +950,8 @@ def pair(url: str, pin: str, code: str, name: str | None = None, wkey: str | Non
         size, ino = 0, None
     knows_kd2 = "kd2" in _caps(resp)
     _update_target(url, offset=size, seq=a.get("seq"), id=a.get("id"), ino=ino, last_error=None,
-                   skel_next=min(len(certs), SKELETON_PAGE), skel_total=len(certs), kd2=knows_kd2)
+                   skel_next=min(len(certs), SKELETON_PAGE), skel_total=len(certs), kd2=knows_kd2,
+                   rekey="rekey" in _caps(resp), wrekey=a.get("ep"))
     response.record({"kind": "witness_paired", "sev": "info",
                      "detail": tr("an external witness now watches this server: {url}", url=url)})
     out = {"ok": True, "agent": agent_id(pub), "witness": resp.get("witness")}

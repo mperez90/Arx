@@ -53,7 +53,7 @@ DEFAULT_PORT = 8445
 # Tercera revisión de L3 (T3): lo que este testigo sabe hacer y el servidor necesita saber. «kd2»: verificar la llave
 # del registro con la derivación v2 (0.1.2, sin la cabeza); un servidor no pasa a ella hasta que TODOS sus testigos la
 # anuncian (uno ≤ 0.1.1.1 no la anuncia y daría por falsificada cada línea)
-CAPS = ("kd2",)
+CAPS = ("kd2", "rekey")   # 0.1.2 (gatesign): «rekey», seguir una llave del registro sustituida (log_rekey)
 SILENT_FACTOR = 3
 MIN_SILENT_S = 150
 RESTART_GRACE_S = 180
@@ -758,11 +758,25 @@ class Witness:
             chain = a["chain"] = {"id": anc["id"], "seq": -1, "head": logchain.genesis_prev(anc["id"]),
                                   "ep": None, "key": anc["key"], "key_ep": anc["ep"],
                                   "anchor": dict(anc), "restarted": _iso(now)}
+        elif isinstance(anc, dict) and anc.get("rekey") is True and anc.get("id") == chain.get("id") \
+                and isinstance(anc.get("ep"), int) and _hex(anc.get("key"), 64) \
+                and anc["ep"] > int(chain.get("key_ep", chain.get("ep") or 0) or 0):
+            # 0.1.2 (gatesign): su llave del registro se sustituyó (log_rekey); la nueva llega en el latido firmado, por
+            # el canal fijado: desde su época se sigue con ella (lo de antes, con la de antes)
+            nxt = chain.setdefault("next_keys", {})
+            nxt[str(anc["ep"])] = anc["key"]
+            hist = chain.setdefault("rekeys", [])
+            if not any(r.get("ep") == anc["ep"] for r in hist if isinstance(r, dict)):
+                hist.append({"ep": anc["ep"], "key": anc["key"], "at": _iso(now)})
+                self.event(a, tr("its incident log key was replaced from epoch {ep} on (by its gate)", ep=anc["ep"]))
         if not chain.get("id"):
             return 200, {"ok": True, "ack": {}}
         keys = {}
         if _hex(chain.get("key"), 64):
             keys[int(chain.get("key_ep", chain.get("ep") or 0) or 0)] = bytes.fromhex(chain["key"])
+        for e, k in (chain.get("next_keys") or {}).items():
+            if str(e).isdigit() and _hex(k, 64):
+                keys.setdefault(int(e), bytes.fromhex(k))
         v = logchain.Verifier(keys, keys_for=chain["id"], chain_id=chain["id"], seq=chain.get("seq"),
                               head=chain.get("head"))
         v.ep = chain.get("ep")
@@ -820,6 +834,9 @@ class Witness:
                     self._check_removed(a, g, now)
             if v.kkey is not None:    # la llave avanza también aquí, por la misma cadena: el testigo guarda la de ahora
                 chain["key"], chain["key_ep"] = v.kkey.hex(), v.kep
+                if chain.get("next_keys"):   # gatesign: las nuevas ya alcanzadas no hacen falta más
+                    chain["next_keys"] = {e: k for e, k in chain["next_keys"].items()
+                                          if str(e).isdigit() and int(e) > v.kep}
             for prob in v.problems[:3]:
                 self.alert(a, "crit", f"chain:{prob.get('seq')}", tr("its incident log does not add up at line "
                                                                      "{seq}: {what}", seq=prob.get("seq"),
@@ -840,6 +857,9 @@ class Witness:
                           "are gone: skipped or removed before they were sent); the witness checks the chain again "
                           "from line {c}", a=gap_alert[0], b=gap_alert[1], c=gap_alert[1] + 1))
         ack = {"id": chain["id"], "seq": chain.get("seq"), "key_ep": chain.get("key_ep", chain.get("ep"))}
+        reks = [r.get("ep") for r in chain.get("rekeys") or [] if isinstance(r, dict) and isinstance(r.get("ep"), int)]
+        if reks:
+            ack["rekey_ep"] = max(reks)   # gatesign: la última llave sustituida que tiene este testigo
         if gap is not None:
             return 409, {"ok": False, "want_from": gap, "ack": ack}
         return 200, {"ok": True, "ack": ack}
@@ -1173,6 +1193,9 @@ class Witness:
             return {"ok": False, "problems": [{"what": tr("unknown server")}]}
         anc = (a.get("chain") or {}).get("anchor") or {}
         keys = {int(anc["ep"]): bytes.fromhex(anc["key"])} if _hex(anc.get("key"), 64) else {}
+        for r in (a.get("chain") or {}).get("rekeys") or []:   # gatesign: las llaves sustituidas, desde su época
+            if isinstance(r, dict) and isinstance(r.get("ep"), int) and _hex(r.get("key"), 64):
+                keys.setdefault(r["ep"], bytes.fromhex(r["key"]))
         v = logchain.Verifier(keys, keys_for=anc.get("id"), chain_id=anc.get("id"), seq=anc.get("seq"),
                               head=anc.get("head"))
         # 0.1.2 (gatesign): en un servidor cuyo gate firma, lo que escribió su CLI llega sin sellar y lo ata la siguiente
