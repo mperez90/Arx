@@ -2566,12 +2566,29 @@ unlock`): cuenta uno y se avisa; si no, el movimiento recibe EPERM y un aviso di
 mismo árbol cuenta uno, y una carpeta creada en los últimos 10 minutos (un archivo desempaquetado, por ejemplo) se mueve
 sin más. Solo cuenta lo que destruye:
 ficheros con datos que no se crearon en los últimos 10 minutos, también el que un renombre sustituye (los temporales y
-los nuevos no), y un gestor de paquetes verificado no cuenta. Un directorio del sistema (`/etc`,
-`/usr`, `/var/log`…) no se toma como árbol. Con `snapshots`, Arx hace una instantánea de solo lectura cada hora y al frenar, si el árbol es
+los nuevos no, tampoco los hechos con `O_TMPFILE`), y un gestor de paquetes verificado no cuenta. Un directorio del
+sistema (`/etc`, `/usr`, `/var/log`…) no se toma como árbol.
+
+Escribir por una proyección compartida en memoria también cuenta, aunque se hiciera antes. Esa escritura no se puede
+negar: pasado el presupuesto se detiene al proceso que escribe (SIGSTOP), salvo si su sesión tiene una ventana de Arx
+abierta; una alerta alta lo nombra y dice cómo reanudarlo (`kill -CONT <pid>`), y si se reanuda sin ventana, su página
+siguiente lo vuelve a detener. Las peticiones que intercambian o mueven bloques entre dos ficheros
+(`EXT4_IOC_MOVE_EXT`, `XFS_IOC_SWAPEXT`, `XFS_IOC_EXCHANGE_RANGE`, `F2FS_IOC_MOVE_RANGE`…) cuentan una cada una en un
+sistema de ficheros con árbol, y borrar ahí un subvolumen de btrfs o bcachefs pide una ventana. En un servidor NFS cada
+cliente cuenta aparte. La carpeta del árbol y las de encima tampoco se renombran sin ventana. Un árbol es la carpeta a
+la que llevaba su ruta: si la ruta deja de llevar a ella (renombrada, sustituida, algo montado encima), Arx sigue
+protegiendo las dos y un aviso medio lo dice; con una ventana abierta, o cuando ese disco ya no está montado, toma solo
+lo que hay en la ruta.
+
+Un servicio que toca muchos ficheros distintos cada minuto pasa de 200: un broker de Kafka (el registro de cada
+partición y sus dos índices), un checkpoint de PostgreSQL (uno por fichero de relación escrito), `rsync --delete`,
+`git gc` o `make clean` sobre cientos de ficheros. Dale a ese árbol su propio presupuesto, el doble de los ficheros que
+toca en una ventana, en vez de dejarlo fuera: `{"path": "/var/lib/kafka", "budget": 5000}` en `trees`. Con `snapshots`, Arx hace una instantánea de solo lectura cada hora y al frenar, si el árbol es
 un subvolumen de btrfs o un dataset de ZFS (guarda las 24 últimas; ext4 y XFS no tienen, y lo dice una vez).
 
 ```json
-"kernel": {"valuable": {"trees": ["/srv/compartida", "/var/backups"], "budget": 200, "window_s": 60, "snapshots": true}}
+"kernel": {"valuable": {"trees": ["/srv/compartida", "/var/backups", {"path": "/var/lib/postgresql", "budget": 5000}],
+            "budget": 200, "window_s": 60, "snapshots": true}}
 ```
 
 Un agente SSH se reconoce por quién escucha en su socket (un ssh-agent, gpg-agent o sshd verificado), sea cual sea su

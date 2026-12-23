@@ -524,9 +524,11 @@ every Arx.
   counted.
 - **Valuable folders (optional).** `kernel.valuable` brakes, in the kernel, whoever deletes, renames, truncates or
   writes more than a budget of files per minute in the folders you name (only files with data not created
-  in the last 10 minutes, also when a rename replaces them; a verified package manager does not count), keeps their
-  subfolders and hard links inside unless the session opened a window with an Arx account (new folders move freely), and takes btrfs
-  or ZFS snapshots every hour and when it brakes.
+  in the last 10 minutes, also when a rename replaces them; a verified package manager does not count); past the
+  budget, whoever writes through a shared memory mapping is stopped until resumed. It keeps their subfolders, hard
+  links, the folder itself and the folders above it in place unless the session opened a window with an Arx account
+  (new folders move freely), each NFS client counts on its own, a busy service can get its own budget per folder, and
+  it takes btrfs or ZFS snapshots every hour and when it brakes.
 - **Hidden in plain sight.** A mount over `/proc/<pid>` is critical; a new `hidepid=` is high; `touch -r/-d/-t` from a
   service, cron or a session that does not administer is medium. Each BPF program load is recorded at once; programs the
   kernel opens by id but its own list skips are critical; non-packaged programs using io_uring are reported. Every hour,

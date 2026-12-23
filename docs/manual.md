@@ -2533,13 +2533,29 @@ it only from the session
 that opened a window with an Arx account (`sudo arx protect unlock`): it counts as one and is reported; otherwise the
 move gets EPERM and an alert says how to do it. Moving a folder elsewhere inside the same tree counts as one, and a
 folder created in the last 10 minutes (an unpacked archive, for example) moves freely. Only what destroys counts: files with data not created in the last 10
-minutes, also the one a rename replaces (temporary and new files do not), and a verified package manager does not
-count. A system directory (`/etc`, `/usr`, `/var/log`…) is not taken as a tree. With
+minutes, also the one a rename replaces (temporary and new files do not, also those made with `O_TMPFILE`), and a
+verified package manager does not count. A system directory (`/etc`, `/usr`, `/var/log`…) is not taken as a tree.
+
+Writing through a shared memory mapping counts too, also one made earlier. Such a write cannot be refused, so past the
+budget the process that writes is stopped (SIGSTOP), unless its session has an Arx window open: a high alert names it
+and says how to resume it (`kill -CONT <pid>`); resumed without a window, its next page stops it again. Requests that
+swap or move blocks between two files (`EXT4_IOC_MOVE_EXT`, `XFS_IOC_SWAPEXT`, `XFS_IOC_EXCHANGE_RANGE`,
+`F2FS_IOC_MOVE_RANGE`…) count one each on a filesystem with a tree, and deleting a btrfs or bcachefs subvolume there
+needs a window. On an NFS server each client counts on its own. The tree's folder and the folders above it are not
+renamed without a window either. A tree is the folder its path led to: if the path stops leading to it (renamed,
+replaced, something mounted on top), Arx keeps protecting both and a medium alert says so; with a window open, or once
+that disk is unmounted, it takes only what is at the path.
+
+A service that touches many different files every minute goes past 200: a Kafka broker (each partition's log and its
+two indexes), a PostgreSQL checkpoint (one per relation file written), `rsync --delete`, `git gc` or `make clean` over
+hundreds of files. Give that tree its own budget, about twice the files it touches in a window, instead of leaving it
+out: `{"path": "/var/lib/kafka", "budget": 5000}` in `trees`. With
 `snapshots`, Arx takes a read-only snapshot every hour and when it brakes, if the tree is a btrfs subvolume or a ZFS
 dataset (it keeps its last 24; ext4 and XFS have none, and it says so once).
 
 ```json
-"kernel": {"valuable": {"trees": ["/srv/share", "/var/backups"], "budget": 200, "window_s": 60, "snapshots": true}}
+"kernel": {"valuable": {"trees": ["/srv/share", "/var/backups", {"path": "/var/lib/postgresql", "budget": 5000}],
+            "budget": 200, "window_s": 60, "snapshots": true}}
 ```
 
 An SSH agent is recognised by who listens on its socket (a verified ssh-agent, gpg-agent or sshd), whatever its path.
