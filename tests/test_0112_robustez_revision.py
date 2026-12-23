@@ -764,6 +764,10 @@ SOFT_CALLS = {
     "statefile.py:write", "statefile.py:_record",
     # 0.1.2 · lo ya visto en los directorios de Python; sin disco vale lo de memoria y, si se pierde, se vuelve a juzgar
     "modules/pymods.py:look",
+    # 0.1.3 (F2): el estado del colector del registro de acciones (cursores, la última vista de los ficheros, el índice
+    # por cuenta y lo recogido que aún no cupo en el registro): con el disco lleno sigue en memoria y se escribe al
+    # volver el sitio; perderlo en un corte con el disco lleno solo hace releer desde lo último guardado
+    "modules/actionlog.py:_save_state",
 }
 
 

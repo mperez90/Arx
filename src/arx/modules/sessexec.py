@@ -158,14 +158,15 @@ def identity(pid: int) -> dict | None:
             "euid": euid, "start": start, "pinned": pidfd >= 0}
 
 
-def _argv(pid: int, start: int | None, exe_ino: tuple | None) -> list[str] | None:
-    """The command line once the exec completed: /proc/<pid>/exe is the executed file (same device and inode) and the
-    process is the same one (same start). None if not yet, or gone."""
+def _argv(pid: int, start: int | None, exe: str | None) -> list[str] | None:
+    """The command line once the exec completed: /proc/<pid>/exe names the executed file (read as a link, never
+    followed: it can be a file of another mount namespace) and the process is the same one (same start). None if not
+    yet, or gone."""
     try:
-        st = os.stat(f"/proc/{pid}/exe")
+        now = os.readlink(f"/proc/{pid}/exe").removesuffix(" (deleted)")
     except OSError:
         return None
-    if exe_ino is not None and (st.st_dev, st.st_ino) != exe_ino:
+    if exe is not None and now != exe:
         return None
     raw = _read(f"/proc/{pid}/cmdline", ARGV_MAX)
     if start is not None and _start(pid) != start:
@@ -231,7 +232,7 @@ def _note(efd: int, pid: int, cgroup: str) -> None:
            "session": sess[1], "dev": fst.st_dev, "ino": fst.st_ino, "size": fst.st_size,
            "ctime_ns": fst.st_ctime_ns, "mtime_ns": fst.st_mtime_ns, "t": time.time(), "boot": _boot_now(),
            "_m": now_m}
-    argv = _argv(pid, ident["start"], (fst.st_dev, fst.st_ino))
+    argv = _argv(pid, ident["start"], exe)
     with _lock:
         if kind == "pkg":
             k = (pid, ident["start"])
@@ -267,7 +268,7 @@ def observe_exec(pid: int) -> None:
         rec = _argv_wait.get(pid)
     if rec is None:
         return
-    argv = _argv(pid, rec["start"], (rec["dev"], rec["ino"]))
+    argv = _argv(pid, rec["start"], rec["exe"])
     if argv is None:
         return
     with _lock:
