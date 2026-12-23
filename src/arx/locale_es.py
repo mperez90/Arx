@@ -10630,14 +10630,18 @@ ES = {
         'sin el LSM bpf activo, un cambio en smbd entre dos barridos no se ve ({why})',
     'its code in memory was rewritten ({path}, {kb} kB): restart smbd':
         'su código en memoria fue reescrito ({path}, {kb} kB): reinicia smbd',
-    '{comm} ({by}) opened it to read or change its memory (ptrace, process_vm_writev or /proc/<pid>/mem): nothing counts until smbd restarts':
-        '{comm} ({by}) lo abrió para leer o cambiar su memoria (ptrace, process_vm_writev o /proc/<pid>/mem): no cuenta nada hasta que se reinicie smbd',
-    '{comm} ({by}) opened it to read or change its memory (ptrace, process_vm_writev or /proc/<pid>/mem): its refusals do not count while it lives':
-        '{comm} ({by}) lo abrió para leer o cambiar su memoria (ptrace, process_vm_writev o /proc/<pid>/mem): sus rechazos no cuentan mientras viva',
+    '{who} opened it to read or change its memory (ptrace, process_vm_writev or /proc/<pid>/mem): nothing counts until smbd restarts':
+        '{who} lo abrió para leer o cambiar su memoria (ptrace, process_vm_writev o /proc/<pid>/mem): no cuenta nada hasta que se reinicie smbd',
+    '{who} opened it to read or change its memory (ptrace, process_vm_writev or /proc/<pid>/mem): its refusals do not count while it lives':
+        '{who} lo abrió para leer o cambiar su memoria (ptrace, process_vm_writev o /proc/<pid>/mem): sus rechazos no cuentan mientras viva',
+    '{comm} ({by}, {exe})':
+        '{comm} ({by}, {exe})',
+    'it already exited':
+        'ya salió',
     'the map of touched smbd processes was full and {n} marks were lost: nothing counts until smbd restarts':
         'el mapa de procesos smbd tocados se llenó y se perdieron {n} marcas: no cuenta nada hasta que se reinicie smbd',
-    '{n} more smbd processes were opened to read or change their memory in the last hour (besides {cap} already said)':
-        'otros {n} procesos smbd se abrieron para leer o cambiar su memoria en la última hora (además de los {cap} ya avisados)',
+    '{n} more child smbd processes were opened to read or change their memory in the last hour (besides {cap} already said): {pids}':
+        'otros {n} smbd hijos se abrieron para leer o cambiar su memoria en la última hora (además de los {cap} ya avisados): {pids}',
     'so many in an hour is not someone looking at one process: restart smbd':
         'tantos en una hora no es alguien mirando un proceso: reinicia smbd',
     'a child smbd ({pid}) was opened to read or change its memory: {why}':

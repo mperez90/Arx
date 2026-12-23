@@ -48,6 +48,7 @@ por lo actualizado en disco e informativo por lo que aún no está verificado.
 from __future__ import annotations
 
 import ctypes
+import hashlib
 import ipaddress
 import os
 import platform
@@ -70,7 +71,7 @@ HELPER_MAP_DELETE = 3
 HELPER_CURRENT_TASK, HELPER_PROBE_READ_KERNEL = 35, 113
 SMBD_COMM = 0x64626D73   # «smbd»: los 4 primeros bytes del nombre del hilo, en little endian
 MAX_EXES = 16
-TAINT_MAX = 1024
+TAINT_MAX = 4096   # rev-deteccion10 (4): se marca a todo destino de un ATTACH, no solo a smbd
 PTRACE_HOOK = "bpf_lsm_ptrace_access_check"
 PTRACE_MODE_ATTACH = 0x02   # ptrace attach/seize, process_vm_readv/writev y abrir /proc/<pid>/mem (mm_access)
 TRUST_ENV = (b"LD_PRELOAD", b"LD_LIBRARY_PATH", b"LD_AUDIT")
@@ -106,8 +107,8 @@ SYSTEM_DIRS = ("/usr/", "/lib/", "/lib64/", "/opt/")
 _live: dict = {"map": None, "prog": None, "perf": None, "peer": None, "ips": None, "eprog": None, "eperf": None,
                "exes": None, "exe_keys": set(), "mains": None, "main_keys": set(), "lineage": False,
                "trusted": None, "untrusted": {}, "trust_ms": None, "tainted": None, "ptrace_prog": None,
-               "ptrace_link": None, "touched": {}, "hook_why": None, "arxcg": None, "over": None, "over_seen": 0,
-               "overflowed": set(),
+               "ptrace_link": None, "touched": {}, "hook_why": None, "ident": None, "ident_keys": set(), "over": None,
+               "over_seen": 0, "overflowed": set(), "own_sites": set(), "by_exe": {},
                "lib": None, "ino": None, "at": -1e9, "retry": RETRY_S, "why": None, "mode": None, "known": False}
 _layout = {"ok": 0, "bad": 0}
 _last: dict[int, int] = {}          # tgid → lo ya leído de su contador (por proceso)
@@ -117,7 +118,10 @@ _libc = None
 # Por qué no se cuenta dentro de smbd, o cómo (lo anota el guardián; lo leen doctor y `arx status`). Del fichero de
 # estado solo salen el código y los datos: la plantilla es siempre un literal de aquí
 def _v(a: dict, k: str) -> str:
-    return str(a.get(k, "?"))[:160]
+    """Un dato del host en un texto: escapado (rev-deteccion10, 2: un nombre de proceso lo elige quien lo pone, también
+    con saltos de línea) y acotado."""
+    from arx.redact import printable
+    return printable(str(a.get(k, "?")))[:160]
 
 
 def _reason(a: dict) -> str:
@@ -625,68 +629,44 @@ def _lineage_ok(b, off: dict, mains_fd: int, kread: int) -> list:
     ]
 
 
-TAINT_VAL = 24   # quién (tgid), cómo (modo) y su nombre (comm, 16 bytes)
+TAINT_VAL = 32   # quién (tgid), cómo (modo), su arranque (ticks) y su nombre (comm, 16 bytes)
+OVER_ACK = 1     # over[0]: marcas que no cupieron (el núcleo); over[1]: las que el barrido ya tiene en cuenta
 
 
-def ptrace_program(off: dict, mains_fd: int, tainted_fd: int, exes_fd: int | None = None, arxcg_fd: int | None = None,
-                   over_fd: int | None = None) -> bytes:
-    """1c (sobre la octava revisión): el gancho LSM ptrace_access_check. Por él pasan ptrace attach/seize,
-    process_vm_readv/writev y la apertura de /proc/<pid>/mem. Si el destino, en modo ATTACH, es un smbd principal (su
-    tgid en `mains`), un hijo suyo o (novena revisión, 4) cualquier proceso con el ejecutable de smbd (`exes`: también
-    el principal nuevo antes de admitirlo), queda marcado en `tainted` en ese mismo instante, con clave (tgid, arranque
-    de su líder en ticks) y quién (tgid y nombre) y cómo: desde ahí sus rechazos y los de sus hijos no cuentan hasta
-    que muera. No niega nada: gdb y strace siguen funcionando, y se avisa.
+def ptrace_program(off: dict, tainted_fd: int, ident_fd: int | None = None, over_fd: int | None = None,
+                   task_btf: bool = False) -> bytes:
+    """1c: el gancho LSM ptrace_access_check. Por él pasan ptrace attach/seize, process_vm_readv/writev y la apertura
+    de /proc/<pid>/mem. Todo destino en modo ATTACH (rev-deteccion10, 4: cualquier proceso, sin depender de qué inodo
+    es smbd) queda marcado en `tainted` en ese mismo instante, con clave (tgid, arranque de su líder en ticks) y quién
+    (tgid, arranque y nombre) y cómo: si es o llega a ser un smbd, sus rechazos y los de sus hijos no cuentan hasta que
+    muera. No niega nada: gdb y strace siguen funcionando, y se avisa.
 
-    Novena revisión: (1) lo que hace Arx no marca: su gate lee /proc/<pid>/syscall y la memoria de quien abre un cebo
-    (modo ATTACH); quien está en el cgroup de una unidad de Arx (`arxcg`, que el LSM del gate no deja usurpar) no
-    deja marca. (3) Si el mapa está lleno y la marca no cabe, sube el contador de `over`."""
+    Lo que pide Arx no marca (rev-deteccion10, 1): quien accede está en `ident` por su identidad, el tgid y el arranque
+    del guardián y del gate verificados (selfprotect.arx_identity), nunca por su cgroup ni sus hijos. Si el mapa está
+    lleno y la marca no cabe, sube over[0]."""
     from arx.modules import bpflsm as b
     out = [
         b.mov_reg(6, 1),
         b.ldx_dw(7, 6, 0),                                     # el destino (task_struct)
         b.ldx_dw(2, 6, 8), b.and_imm(2, PTRACE_MODE_ATTACH),
         ("jeq_imm", 2, 0, "out"),                              # leer (ps, /proc/<pid>/maps): nada que marcar
+        *b.current_ident(off, -72, task_btf=task_btf),         # quien accede: [-72] tgid, [-64] su arranque
     ]
-    if arxcg_fd is not None:
-        for lvl in b.UNIT_LEVELS:                               # Arx (su gate con los cebos) no marca
-            out += [b.mov_imm(1, lvl), b.call(b.HELPER_ANCESTOR_CGROUP), b.stx_dw(10, 0, -80),
-                    b.ld_map_fd(1, arxcg_fd), b.mov_reg(2, 10), b.add_imm(2, -80),
-                    b.call(b.HELPER_MAP_LOOKUP), ("jne_imm", 0, 0, "out")]
+    if ident_fd is not None:
+        out += b.is_ident(ident_fd, -72, "out")                # Arx (el guardián o el gate, por identidad) no marca
     out += [
-        b.ldx_w(2, 7, off["tgid"]), b.stx_w(10, 2, -4),
-        b.ld_map_fd(1, mains_fd), b.mov_reg(2, 10), b.add_imm(2, -4),
-        b.call(b.HELPER_MAP_LOOKUP), ("jne_imm", 0, 0, "mark"),   # el principal
-        b.ldx_dw(3, 7, off["real_parent"]), ("jeq_imm", 3, 0, "exe"),
-        b.ldx_w(2, 3, off["tgid"]), b.stx_w(10, 2, -4),
-        b.ld_map_fd(1, mains_fd), b.mov_reg(2, 10), b.add_imm(2, -4),
-        b.call(b.HELPER_MAP_LOOKUP), ("jne_imm", 0, 0, "mark"),   # un hijo suyo
-        "exe",
-    ]
-    if exes_fd is not None:                                    # o el ejecutable de smbd, admitido o no
-        out += [
-            b.ldx_dw(1, 7, off["mm"]), ("jeq_imm", 1, 0, "out"),
-            b.ldx_dw(1, 1, off["exe_file"]), ("jeq_imm", 1, 0, "out"),
-            b.ldx_dw(1, 1, off["f_inode"]), ("jeq_imm", 1, 0, "out"),
-            b.ldx_dw(2, 1, off["i_ino"]), b.stx_dw(10, 2, -72),
-            b.ldx_dw(3, 1, off["i_sb"]), ("jeq_imm", 3, 0, "out"),
-            b.ldx_w(4, 3, off["s_dev"]), b.stx_w(10, 4, -64), b.st_w(10, -60, 0),
-            b.ld_map_fd(1, exes_fd), b.mov_reg(2, 10), b.add_imm(2, -72),
-            b.call(b.HELPER_MAP_LOOKUP), ("jne_imm", 0, 0, "mark"),
-        ]
-    out += [
-        ("ja", "out"),
-        "mark",
         b.ldx_w(2, 7, off["tgid"]), b.stx_w(10, 2, -24), b.st_w(10, -20, 0),
         b.ldx_dw(3, 7, off["group_leader"]), ("jeq_imm", 3, 0, "out"),
         b.ldx_dw(2, 3, off["start"]), b.div_imm(2, b.NSEC_PER_TICK), b.stx_dw(10, 2, -16),
-        b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, -56),
-        b.ldx_dw(2, 6, 8), b.stx_w(10, 2, -52),
-        b.mov_reg(1, 10), b.add_imm(1, -48), b.mov_imm(2, 16), b.call(b.HELPER_COMM),
+        b.ldx_w(2, 10, -72), b.stx_w(10, 2, -56),              # quién
+        b.ldx_dw(2, 6, 8), b.stx_w(10, 2, -52),                # cómo
+        b.ldx_dw(2, 10, -64), b.stx_dw(10, 2, -48),            # su arranque
+        b.mov_reg(1, 10), b.add_imm(1, -40), b.mov_imm(2, 16), b.call(b.HELPER_COMM),
         b.ld_map_fd(1, tainted_fd), b.mov_reg(2, 10), b.add_imm(2, -24),
         b.mov_reg(3, 10), b.add_imm(3, -56), b.mov_imm(4, b.BPF_ANY),
         b.call(b.HELPER_MAP_UPDATE),
     ]
-    if over_fd is not None:                                    # 3: la marca no cupo
+    if over_fd is not None:                                    # la marca no cupo
         out += [("jeq_imm", 0, 0, "out"),
                 b.st_w(10, -84, 0), b.ld_map_fd(1, over_fd), b.mov_reg(2, 10), b.add_imm(2, -84),
                 b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "out"),
@@ -694,9 +674,10 @@ def ptrace_program(off: dict, mains_fd: int, tainted_fd: int, exes_fd: int | Non
     return b.assemble(out + ["out", b.mov_imm(0, 0), b.exit_()])
 
 
-def _untainted(b, off: dict, tainted_fd: int, kread: int) -> list:
+def _untainted(b, off: dict, tainted_fd: int, kread: int, over_fd: int | None = None) -> list:
     """1c: sigue solo si ni quien llama ni su padre están marcados como tocados (ptrace, process_vm_writev,
-    /proc/<pid>/mem) desde que arrancaron. Usa r9 y la pila en [-152, -129)."""
+    /proc/<pid>/mem) desde que arrancaron y (rev-deteccion10, 3) si no hay marcas perdidas que el barrido aún no tiene en
+    cuenta (over[0] != over[1]): entre la pérdida y el barrido no cuenta nadie. Usa r7, r9 y la pila en [-152, -129)."""
     def rd(dst, size):
         return [b.mov_reg(1, 10), b.add_imm(1, dst), b.mov_imm(2, size), b.call(kread), ("jne_imm", 0, 0, "out")]
 
@@ -716,12 +697,18 @@ def _untainted(b, off: dict, tainted_fd: int, kread: int) -> list:
         b.ldx_dw(9, 10, -152), ("jeq_imm", 9, 0, "out"),
         b.mov_reg(3, 9), b.add_imm(3, off["tgid"]), *rd(-144, 4), b.st_w(10, -140, 0),
         b.stx_dw(10, 9, -152), *start_of(-152), *lookup(),                # y su padre
-    ]
+    ] + ([] if over_fd is None else [
+        b.st_w(10, -144, 0), b.ld_map_fd(1, over_fd), b.mov_reg(2, 10), b.add_imm(2, -144),
+        b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "out"), b.ldx_dw(7, 0, 0),
+        b.st_w(10, -144, OVER_ACK), b.ld_map_fd(1, over_fd), b.mov_reg(2, 10), b.add_imm(2, -144),
+        b.call(b.HELPER_MAP_LOOKUP), ("jeq_imm", 0, 0, "out"), b.ldx_dw(2, 0, 0),
+        ("jne_reg", 7, 2, "out"),                                         # marcas perdidas sin barrer
+    ])
 
 
 def _only_smbd(b, off: dict | None = None, exes_fd: int | None = None,
                kread: int = HELPER_PROBE_READ_KERNEL, mains_fd: int | None = None,
-               tainted_fd: int | None = None) -> list:
+               tainted_fd: int | None = None, over_fd: int | None = None) -> list:
     """T1: sigue solo un hilo con uid real 0 cuyo nombre empieza por «smbd» y, con BTF, cuyo ejecutable es el de smbd
     (B1). Otra cuenta que cargue la biblioteca y llame a la función no llega a los mapas, ni un root que solo se llame
     así; ni, con su linaje, lo que no nace del smbd principal o está bajo ptrace (hallazgo 2 de la séptima). Usa la
@@ -737,13 +724,13 @@ def _only_smbd(b, off: dict | None = None, exes_fd: int | None = None,
         if mains_fd is not None:
             out += _lineage_ok(b, off, mains_fd, kread)
         if tainted_fd is not None and "start" in off:
-            out += _untainted(b, off, tainted_fd, kread)
+            out += _untainted(b, off, tainted_fd, kread, over_fd)
     return out
 
 
 def entry_program(peer_fd: int, arg_off: int, helper: int = HELPER_PROBE_READ_USER, off: dict | None = None,
                   exes_fd: int | None = None, kread: int = HELPER_PROBE_READ_KERNEL,
-                  mains_fd: int | None = None, tainted_fd: int | None = None) -> bytes:
+                  mains_fd: int | None = None, tainted_fd: int | None = None, over_fd: int | None = None) -> bytes:
     """A la entrada: la dirección del cliente (user_info→remote_host→sockaddr) en peer[pid_tgid], como IPv6 (una IPv4,
     como ::ffff:a.b.c.d). Lo que no sea una sockaddr_in ni una sockaddr_in6 no se guarda."""
     from arx.modules import bpflsm as b
@@ -753,7 +740,7 @@ def entry_program(peer_fd: int, arg_off: int, helper: int = HELPER_PROBE_READ_US
                 b.call(helper), ("jne_imm", 0, 0, "out")]
     return b.assemble([
         b.mov_reg(6, 1),
-        *_only_smbd(b, off, exes_fd, kread, mains_fd, tainted_fd),
+        *_only_smbd(b, off, exes_fd, kread, mains_fd, tainted_fd, over_fd),
         b.ldx_dw(3, 6, arg_off),                       # user_info
         ("jeq_imm", 3, 0, "out"),
         *read(-8, 8, UI_REMOTE),                       # remote_host
@@ -784,7 +771,7 @@ def entry_program(peer_fd: int, arg_off: int, helper: int = HELPER_PROBE_READ_US
 
 def program(map_fd: int, rc_off: int, peer_fd: int | None = None, ips_fd: int | None = None,
             off: dict | None = None, exes_fd: int | None = None, kread: int = HELPER_PROBE_READ_KERNEL,
-            mains_fd: int | None = None, tainted_fd: int | None = None) -> bytes:
+            mains_fd: int | None = None, tainted_fd: int | None = None, over_fd: int | None = None) -> bytes:
     """A la vuelta: la dirección que guardó la entrada de este hilo sale del mapa (siempre: la llamada siguiente no la
     hereda). Si el NTSTATUS (32 bits bajos del registro de retorno) no es 0, +1 en ips[(tgid, dirección)] o, sin
     dirección, en map[tgid]."""
@@ -807,7 +794,7 @@ def program(map_fd: int, rc_off: int, peer_fd: int | None = None, ips_fd: int | 
             b.call(HELPER_MAP_DELETE),
             "nopeer",
         ]
-    parts += [*_only_smbd(b, off, exes_fd, kread, mains_fd, tainted_fd), b.ldx_dw(7, 6, rc_off),
+    parts += [*_only_smbd(b, off, exes_fd, kread, mains_fd, tainted_fd, over_fd), b.ldx_dw(7, 6, rc_off),
               ("jeq32_imm", 7, 0, "out")]
     if peer_fd is not None and ips_fd is not None:
         parts += [("jeq_imm", 8, 0, "bypid"), *_count(b, ips_fd, -32, "newip"), ("ja", "out"), "bypid"]
@@ -855,7 +842,7 @@ def _close_entry() -> None:
 
 def _close() -> None:
     _close_entry()
-    for k in ("ptrace_link", "ptrace_prog", "perf", "prog", "map", "peer", "ips", "exes", "mains", "tainted", "arxcg",
+    for k in ("ptrace_link", "ptrace_prog", "perf", "prog", "map", "peer", "ips", "exes", "mains", "tainted", "ident",
               "over"):
         fd = _live.get(k)
         if fd is not None:
@@ -865,7 +852,7 @@ def _close() -> None:
                 pass
         _live[k] = None
     _live.update(lib=None, ino=None, mode=None, exe_keys=set(), main_keys=set(), lineage=False, trusted=None,
-                 untrusted={}, touched={})
+                 untrusted={}, touched={}, ident_keys=set(), own_sites=set(), over_seen=0)
     _last.clear()
 
 
@@ -967,12 +954,13 @@ def _attach(pid: int, rc: int) -> bool:
             _fill_exes(pid)
         _fill_mains(pid)   # también sin BTF: lo que cuenta en espacio de usuario necesita un principal admitido
         exes, mains = _live["exes"], _live["mains"]
-        tainted = _hook_ptrace(exe_off, mains, exes) if exe_off is not None else None
+        tainted = _hook_ptrace(exe_off, mains) if exe_off is not None else None
+        over = _live.get("over") if tainted is not None else None
         arg = ARG2_OFF.get(platform.machine())
         if arg is not None:   # la dirección del cliente, al entrar: sin carrera con un proceso que ya salió
             try:
                 _live["eprog"] = load(lambda u, k: entry_program(_live["peer"], arg, u, exe_off, exes, k, mains,
-                                                                 tainted), b"arx_smb_peer")
+                                                                 tainted, over), b"arx_smb_peer")
                 _live["eperf"] = _perf_open(lib, off, ret=False)
                 hook(_live["eperf"], _live["eprog"])
             except Exception as e:  # noqa: BLE001 - sin ella, por proceso
@@ -981,9 +969,14 @@ def _attach(pid: int, rc: int) -> bool:
         with_peer = _live["eperf"] is not None
         _live["prog"] = load(lambda u, k: program(_live["map"], rc, _live["peer"] if with_peer else None,
                                                   _live["ips"] if with_peer else None, exe_off, exes, k, mains,
-                                                  tainted), b"arx_smb_fail")
+                                                  tainted, over), b"arx_smb_fail")
         _live["perf"] = _perf_open(lib, off)
         hook(_live["perf"], _live["prog"])
+        try:   # rev-deteccion10 (5): el int3 de la sonda propia, en su sitio (dispositivo, inodo, desplazamiento)
+            st_lib = os.stat(lib)
+            _live["own_sites"] = {(st_lib.st_dev, st_lib.st_ino, off)}
+        except OSError:
+            _live["own_sites"] = set()
     except Exception as e:  # noqa: BLE001 - sin la sonda, el contador de nftables y la auditoría
         _close()
         return _fail("attach", {"error": f"{type(e).__name__}: {str(e)[:120]}"})
@@ -1004,33 +997,29 @@ def _attach(pid: int, rc: int) -> bool:
     return True
 
 
-def _arx_cgroups() -> set[int]:
-    from arx.modules import kshield
+def _fill_ident() -> set[tuple[int, int]]:
+    """rev-deteccion10 (1): la identidad de Arx (el guardián y el gate verificados: tgid y arranque, nunca por cgroup ni
+    sus hijos), en el mapa del gancho. Se rehace en cada barrido: un gate reiniciado es otro proceso."""
+    from arx.modules import bpflsm, selfprotect, vitals
     try:
-        return set(kshield.arx_cgroups())
-    except Exception:  # noqa: BLE001
-        return set()
+        want = selfprotect.arx_identity()
+    except Exception as e:  # noqa: BLE001 - sin identidad, nadie queda exento
+        vitals.swallowed("smbprobe.ident", e)
+        want = set()
+    _live["ident_want"] = set(want)
+    fd = _live.get("ident")
+    if fd is not None:
+        _live["ident_keys"] = bpflsm.sync_ident(fd, want, _live.get("ident_keys") or set())
+    return set(want)
 
 
-def _fill_arxcg() -> None:
-    """Los cgroups de las unidades de Arx en el mapa del gancho: al reiniciarse una, systemd le da otro."""
-    from arx.modules import bpflsm
-    fd = _live.get("arxcg")
-    if fd is None:
-        return
-    want = _arx_cgroups()
-    have = set(_live.get("arxcg_keys") or set())
-    for k in have - want:
-        bpflsm.map_delete(fd, struct.pack("<Q", k))
-    for k in want - have:
-        try:
-            bpflsm.map_update(fd, struct.pack("<Q", k), struct.pack("<I", 1))
-        except Exception:  # noqa: BLE001
-            want.discard(k)
-    _live["arxcg_keys"] = want
+def _task_btf() -> bool:
+    """¿Puede el gancho leer current por su puntero BTF (bpf_get_current_task_btf, Linux 5.11+)? Así no necesita
+    probe_read_kernel, que el lockdown de confidencialidad quita."""
+    return _kernel() >= (5, 11)
 
 
-def _hook_ptrace(off: dict, mains_fd: int | None, exes_fd: int | None = None) -> int | None:
+def _hook_ptrace(off: dict, mains_fd: int | None) -> int | None:
     """1c: el gancho LSM de ptrace y su mapa de tocados (el fd del mapa), o None si este núcleo no lo deja (sin el
     LSM bpf activo, sin el gancho en su BTF): entonces se dice en status."""
     from arx.modules import bpflsm
@@ -1045,16 +1034,24 @@ def _hook_ptrace(off: dict, mains_fd: int | None, exes_fd: int | None = None) ->
         return None
     try:
         _live["tainted"] = bpflsm.map_create(16, TAINT_VAL, TAINT_MAX, b"arx_smb_taint")
-        _live["arxcg"] = bpflsm.map_create(8, 4, 16, b"arx_smb_arxcg")
-        _live["over"] = bpflsm.map_create(4, 8, 1, b"arx_smb_over", kind=2)   # BPF_MAP_TYPE_ARRAY
-        _live["arxcg_keys"] = set()
-        _fill_arxcg()
-        _live["ptrace_prog"], _ = bpflsm.prog_load(ptrace_program(off, mains_fd, _live["tainted"], exes_fd,
-                                                                  _live["arxcg"], _live["over"]),
-                                                   off["ptrace_hook"], b"arx_smb_ptrace")
+        _live["ident"] = bpflsm.map_create(16, 4, bpflsm.IDENT_MAX, b"arx_smb_ident")
+        _live["over"] = bpflsm.map_create(4, 8, 2, b"arx_smb_over", kind=2)   # BPF_MAP_TYPE_ARRAY: [perdidas, vistas]
+        _live["ident_keys"] = set()
+        _live["over_seen"] = 0          # rev-deteccion10 (3): un mapa nuevo empieza de cero
+        _fill_ident()
+        prog = None
+        for btf in ((True, False) if _task_btf() else (False,)):
+            try:
+                prog, _ = bpflsm.prog_load(ptrace_program(off, _live["tainted"], _live["ident"], _live["over"],
+                                                          task_btf=btf), off["ptrace_hook"], b"arx_smb_ptrace")
+                break
+            except bpflsm.BpfError:
+                if not btf:
+                    raise
+        _live["ptrace_prog"] = prog
         _live["ptrace_link"] = bpflsm.attach(_live["ptrace_prog"])
     except Exception as e:  # noqa: BLE001 - sin el gancho, como antes, y se dice
-        for k in ("ptrace_link", "ptrace_prog", "tainted", "arxcg", "over"):
+        for k in ("ptrace_link", "ptrace_prog", "tainted", "ident", "over"):
             if _live.get(k) is not None:
                 try:
                     os.close(_live[k])
@@ -1067,20 +1064,32 @@ def _hook_ptrace(off: dict, mains_fd: int | None, exes_fd: int | None = None) ->
     return _live["tainted"]
 
 
-def _is_arx(pid: int) -> bool:
-    """¿Es un proceso de una unidad de Arx (arx.service, arx-gate.service)? Por su cgroup."""
-    try:
-        with open(f"/proc/{pid}/cgroup", encoding="utf-8", errors="replace", newline="\n") as f:
-            text = f.read()
-    except OSError:
-        return False
-    return any(re.search(r"(^|/)arx(-gate)?\.service(/|$)", ln.split(":", 2)[-1]) for ln in text.split("\n") if ln)
+def _smbd_like(pid: int) -> bool:
+    """¿Es ahora un smbd (o el `samba` de un controlador de dominio)? Por su ejecutable, también sustituido en disco."""
+    exe = (_exe(pid) or "").removesuffix(" (deleted)")
+    return os.path.basename(exe) in ("smbd", "samba")
+
+
+def _accessor_exe(by: int, by_start: int) -> str | None:
+    """El ejecutable de quien accedió (rev-deteccion10, 2): el nombre lo elige él, el ejecutable no. Se lee mientras
+    vive (el mismo proceso: su arranque) y se recuerda; None si ya salió sin que se le viera."""
+    seen = _live.setdefault("by_exe", {})
+    k = (by, by_start)
+    if k not in seen and _start(by) == str(by_start):
+        exe = _exe(by)
+        if exe:
+            while len(seen) >= 256:
+                seen.pop(next(iter(seen)))
+            seen[k] = exe
+    return seen.get(k)
 
 
 def touched() -> dict[int, dict]:
-    """{tgid: {"by": quién, "comm": su nombre, "mode": cómo, "start": arranque}} de los smbd vivos que el gancho de
-    ptrace marcó. Sale del mapa lo de procesos que ya no existen (o cuyo pid es ahora otro proceso) y lo que hizo
-    Arx en el hueco de un reinicio de una de sus unidades (su cgroup aún no estaba en el mapa del gancho)."""
+    """{tgid: {"by", "by_start", "by_exe", "comm", "mode", "start"}} de los smbd vivos que el gancho de ptrace marcó.
+    Sale del mapa lo de procesos que ya no existen (o cuyo pid es ahora otro proceso) y lo que hizo Arx: quien accedió
+    es, por su tgid y su arranque, el guardián o el gate verificados (en el hueco de un reinicio del gate, aún no
+    estaba en el mapa del gancho). Las marcas de otros procesos vivos se quedan (si luego es un smbd, ya está marcado),
+    pero no se dicen."""
     from arx.modules import bpflsm
     out: dict[int, dict] = {}
     fd = _live.get("tainted")
@@ -1090,14 +1099,18 @@ def touched() -> dict[int, dict]:
         items = bpflsm.map_items(fd, 16, TAINT_VAL, limit=TAINT_MAX)
     except Exception:  # noqa: BLE001
         return out
+    ident = _live.get("ident_want") or set()
     for key, val in items.items():
         tgid, _pad, start = struct.unpack("<IIQ", key)
-        by, mode = struct.unpack_from("<II", val)
-        comm = val[8:24].split(b"\0", 1)[0].decode("utf-8", "replace")
-        if _start(tgid) != str(start) or _is_arx(by):
+        by, mode, by_start = struct.unpack_from("<IIQ", val)
+        if _start(tgid) != str(start) or (by, by_start) in ident:
             bpflsm.map_delete(fd, key)
             continue
-        out[tgid] = {"by": str(by), "comm": comm, "mode": str(mode), "start": str(start)}
+        if not _smbd_like(tgid):
+            continue
+        comm = val[16:32].split(b"\0", 1)[0].decode("utf-8", "replace")
+        out[tgid] = {"by": str(by), "by_start": str(by_start), "by_exe": _accessor_exe(by, by_start) or "",
+                     "comm": comm, "mode": str(mode), "start": str(start)}
     return out
 
 
@@ -1108,10 +1121,23 @@ def overflow() -> int:
     if fd is None:
         return 0
     try:
-        val = bpflsm.map_items(fd, 4, 8, limit=1).get(struct.pack("<I", 0))
+        val = bpflsm.map_items(fd, 4, 8, limit=2).get(struct.pack("<I", 0))
     except Exception:  # noqa: BLE001
         return 0
     return struct.unpack("<Q", val)[0] if val else 0
+
+
+def _ack_overflow(n: int) -> None:
+    """over[1] = n: las marcas perdidas que el barrido ya tiene en cuenta (sus principales, fuera). Hasta aquí, nada
+    cuenta en el núcleo (_untainted)."""
+    from arx.modules import bpflsm, vitals
+    fd = _live.get("over")
+    if fd is None:
+        return
+    try:
+        bpflsm.map_update(fd, struct.pack("<I", OVER_ACK), struct.pack("<Q", n))
+    except Exception as e:  # noqa: BLE001 - sin apuntarlo, el núcleo sigue sin contar: lo seguro
+        vitals.swallowed("smbprobe.over_ack", e)
 
 
 def exe_keys(pid: int | None) -> set[tuple[int, int]]:
@@ -1224,15 +1250,36 @@ def file_verdicts(paths: list[str], own: str | None = None) -> dict[str, str]:
                 _verdicts.pop(next(iter(_verdicts)))
             _verdicts[p] = (sig, v)
         if v == "ok" and sig is not None:
-            _remember_ok((sig[0], sig[1], sig[2], sig[3]))
+            _remember_ok(p, sig)
     return out
 
 
-# (dispositivo, inodo, tamaño, mtime) de lo que ya dio «ok» → cuándo se vio por última vez: sigue valiendo «(deleted)».
+# (dispositivo, inodo, tamaño, mtime) de lo que ya dio «ok» → {"t": cuándo se vio por última vez, "sha": su contenido
+# (SHA-256), "ctime": el ctime con el que se comprobó ese contenido}: sigue valiendo «(deleted)».
 # Novena revisión (6): con tamaño y mtime, un inodo liberado que el sistema de ficheros da a otro fichero no casa; y lo
-# que no se ve en OK_INODES_TTL_S, sale
-_ok_inodes: dict[tuple, float] = {}
+# que no se ve en OK_INODES_TTL_S, sale. rev-deteccion10 (6): atado al contenido: al dar «ok» se guarda su SHA-256; la
+# primera vez que se ve «(deleted)» se vuelve a calcular por lo que de verdad está cargado (map_files) y otra vez cada
+# vez que cambie su ctime (escribir en el inodo y reponer el mtime cambia el ctime)
+_ok_inodes: dict[tuple, dict] = {}
 OK_INODES_TTL_S = 30 * 86400
+
+
+def _sha256(path: str, sig: tuple | None = None) -> str | None:
+    """El SHA-256 del fichero, o None si no se puede leer o (con `sig`) si cambió mientras se leía."""
+    try:
+        with open(path, "rb", buffering=0) as f:
+            h = hashlib.sha256()
+            while True:
+                chunk = f.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+            st = os.fstat(f.fileno())
+    except OSError:
+        return None
+    if sig is not None and (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns) != tuple(sig[:5]):
+        return None
+    return h.hexdigest()
 
 
 def _ok_load() -> None:
@@ -1240,47 +1287,70 @@ def _ok_load() -> None:
         return
     now = time.time()
     for x in status().get("ok_inodes") or []:
-        if isinstance(x, list) and len(x) == 5 and all(isinstance(v, (int, float)) for v in x) and \
-                now - x[4] < OK_INODES_TTL_S:
-            _ok_inodes[tuple(int(v) for v in x[:4])] = float(x[4])
+        if isinstance(x, list) and len(x) == 7 and all(isinstance(v, (int, float)) for v in x[:5]) and \
+                isinstance(x[5], str) and len(x[5]) == 64 and isinstance(x[6], int) and now - x[4] < OK_INODES_TTL_S:
+            _ok_inodes[tuple(int(v) for v in x[:4])] = {"t": float(x[4]), "sha": x[5], "ctime": x[6]}
 
 
 def _ok_save() -> None:
     st = status()
-    st["ok_inodes"] = sorted([*k, int(t)] for k, t in _ok_inodes.items())
+    st["ok_inodes"] = sorted([*k, int(e["t"]), e["sha"], int(e["ctime"])] for k, e in _ok_inodes.items())
     try:
         config.write_json(config.state_dir() / STATE, st)
     except OSError:
         pass
 
 
-def _remember_ok(key: tuple) -> None:
-    """Hallazgo 2 (octava revisión): el inodo (con su tamaño y mtime) de un fichero que dio «ok». Si luego se sustituye
-    en disco (una actualización sin reiniciar smbd), lo que smbd sigue teniendo cargado es ese mismo fichero."""
+def _remember_ok(path: str, sig: tuple) -> None:
+    """Hallazgo 2 (octava revisión): el inodo (con su tamaño y mtime) de un fichero que dio «ok», y su contenido. Si
+    luego se sustituye en disco (una actualización sin reiniciar smbd), lo que smbd sigue teniendo cargado es ese mismo
+    fichero, con ese mismo contenido."""
     _ok_load()
     now = time.time()
-    known = key in _ok_inodes and now - _ok_inodes[key] < 86400
-    _ok_inodes[key] = now
-    for k in [k for k, t in _ok_inodes.items() if now - t >= OK_INODES_TTL_S]:
+    key = (sig[0], sig[1], sig[2], sig[3])
+    old = _ok_inodes.get(key)
+    if old and old["ctime"] == sig[4]:
+        known = now - old["t"] < 86400
+        old["t"] = now
+    else:
+        sha = _sha256(path, sig)
+        if sha is None:
+            return
+        _ok_inodes[key] = {"t": now, "sha": sha, "ctime": sig[4]}
+        known = False
+    for k in [k for k, e in _ok_inodes.items() if now - e["t"] >= OK_INODES_TTL_S]:
         del _ok_inodes[k]
     while len(_ok_inodes) > OK_INODES_MAX:
-        _ok_inodes.pop(min(_ok_inodes, key=_ok_inodes.get))
+        _ok_inodes.pop(min(_ok_inodes, key=lambda k: _ok_inodes[k]["t"]))
     if not known:   # se guarda al aprenderlo y, como mucho, una vez al día por fichero
         _ok_save()
 
 
 def _was_ok(path: str) -> bool:
-    """¿Es (por /proc/<pid>/map_files o /proc/<pid>/exe) un fichero que ya dio «ok»: el mismo inodo, tamaño y mtime?"""
+    """¿Es (por /proc/<pid>/map_files o /proc/<pid>/exe) un fichero que ya dio «ok»: el mismo inodo, tamaño y mtime, y
+    el mismo contenido (se vuelve a calcular si su ctime no es el de la última comprobación)?"""
     _ok_load()
     try:
         st = os.stat(path)
     except OSError:
         return False
     key = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
-    if key not in _ok_inodes:
+    e = _ok_inodes.get(key)
+    if e is None:
         return False
-    if time.time() - _ok_inodes[key] >= 86400:   # se sigue viendo: no caduca
-        _ok_inodes[key] = time.time()
+    if e["ctime"] != st.st_ctime_ns:
+        sha = _sha256(path)
+        try:
+            same = sha is not None and os.stat(path).st_ctime_ns == st.st_ctime_ns
+        except OSError:
+            same = False
+        if not same or sha != e["sha"]:
+            return False
+        e["ctime"] = st.st_ctime_ns
+        e["t"] = time.time()
+        _ok_save()
+    elif time.time() - e["t"] >= 86400:   # se sigue viendo: no caduca
+        e["t"] = time.time()
         _ok_save()
     return True
 
@@ -1289,14 +1359,32 @@ BREAKPOINT = {"x86_64": (1, b"\xcc"), "aarch64": (4, struct.pack("<I", 0xD42000A
               "arm64": (4, struct.pack("<I", 0xD42000A0))}   # int3, y el BRK de los uprobes de arm64
 
 
+def _site_ok(key: tuple[int, int] | None, at: int) -> bool:
+    """rev-deteccion10 (5): ¿hay un uprobe registrado en ese byte (desplazamiento en el fichero)? Los de Arx, primero;
+    después, los del sistema (uprobes.registered)."""
+    if key is None:
+        return False
+    if (*key, at) in (_live.get("own_sites") or set()):
+        return True
+    from arx.modules import uprobes
+    return uprobes.registered(key[0], key[1], at)
+
+
 def only_breakpoints(pid: int, rng: str, lo: int, size: int, off: int) -> bool:
     """Novena revisión (5): ¿las páginas propias (anónimas) de esa zona de código solo difieren del fichero en puntos
-    de ruptura de un uprobe (int3 en x86, el BRK de los uprobes en arm64)? Es lo que deja una sonda de BPF ajena (la
-    observabilidad o la seguridad con uprobes en libc o libssl), no código reescrito. Se mira con pagemap qué páginas
-    son anónimas y se compara cada una con la del fichero (por map_files: el inodo que de verdad está cargado)."""
+    de ruptura de un uprobe? Es lo que deja una sonda (la de Arx, o una de BPF ajena de observabilidad o seguridad en
+    libc o libssl), no código reescrito. Se mira con pagemap qué páginas son anónimas y se compara cada una con la del
+    fichero (por map_files: el inodo que de verdad está cargado). En x86 (rev-deteccion10, 5) un int3 solo vale donde
+    hay un uprobe registrado (el byte exacto: un 0xCC en medio de una instrucción cambia un salto o un operando sin
+    detenerse); en arm64, el BRK de los uprobes sustituye una instrucción entera y alineada."""
     unit, pat = BREAKPOINT.get(platform.machine(), (0, b""))
     if not unit:
         return False
+    try:
+        st = os.stat(f"{PROC}/{pid}/map_files/{rng}")
+        key = (st.st_dev, st.st_ino)
+    except OSError:
+        key = None
     page = os.sysconf("SC_PAGE_SIZE")
     try:
         with open(f"{PROC}/{pid}/pagemap", "rb") as f:
@@ -1319,7 +1407,9 @@ def only_breakpoints(pid: int, rng: str, lo: int, size: int, off: int) -> bool:
                 if len(m) != page or len(f_) != page:
                     return False
                 for i in range(0, page, unit):
-                    if m[i:i + unit] != f_[i:i + unit] and m[i:i + unit] != pat:
+                    if m[i:i + unit] == f_[i:i + unit]:
+                        continue
+                    if m[i:i + unit] != pat or (unit == 1 and not _site_ok(key, off + (addr - lo) + i)):
                         return False
     except OSError:
         return False
@@ -1361,8 +1451,6 @@ def proc_trust(pid: int, main: bool = True) -> list[tuple[str, dict]]:
     except OSError as e:
         return why + [("unreadable", {"what": "smaps", "error": e.strerror or type(e).__name__})]
     files: list[str] = []
-    page = _page_kb()
-    probe_ino, probe_off = _live.get("ino"), _live.get("off")
     vma = None
     for line in lines + [""]:
         part = line.split(None, 5)
@@ -1376,9 +1464,8 @@ def proc_trust(pid: int, main: bool = True) -> list[tuple[str, dict]]:
             if line:
                 continue
         if vma is not None and vma["file"] and vma["anon"]:   # el código de un fichero, con páginas propias
-            allow = page if (probe_ino is not None and vma["ino"] == probe_ino and probe_off is not None and
-                             vma["off"] <= probe_off < vma["off"] + vma["size"]) else 0
-            if vma["anon"] > allow and not only_breakpoints(pid, vma["rng"], vma["lo"], vma["size"], vma["off"]):
+            # rev-deteccion10 (5): también la página de la sonda de Arx: su int3, en su sitio, y nada más
+            if not only_breakpoints(pid, vma["rng"], vma["lo"], vma["size"], vma["off"]):
                 why.append(("rewritten", {"path": vma["path"], "kb": str(vma["anon"])}))
         vma = None
         if not is_head or "x" not in part[1]:
@@ -1444,7 +1531,7 @@ def _fill_mains(pid: int | None) -> None:
     from arx.modules import bpflsm
     t0 = time.monotonic()
     cand = set(list(mains(pid))[:MAX_EXES])
-    _fill_arxcg()
+    _fill_ident()
     _live["touched"] = touched()
     lost = overflow()
     if lost > _live.get("over_seen", 0):   # una marca se perdió: ningún principal de ahora es de fiar mientras viva
@@ -1469,6 +1556,8 @@ def _fill_mains(pid: int | None) -> None:
             _live["main_keys"].add(k)
         except Exception:  # noqa: BLE001
             continue
+    if lost:   # rev-deteccion10 (3): con los principales de entonces ya fuera, el núcleo vuelve a contar
+        _ack_overflow(_live["over_seen"])
 
 
 def _bucket(ms: float) -> float:
@@ -1503,23 +1592,26 @@ def _sev_of(code: str, a: dict) -> str:
     return "high"
 
 
-TOUCH_CAP = 10        # avisos distintos de «tocado» por hora; más, en uno solo
+TOUCH_CAP = 10        # avisos distintos de «tocado» de hijos por hora; más, en uno solo (con sus pids)
 _touch_seen: dict[str, float] = {}
+_touch_over: dict[str, tuple[float, int]] = {}   # fp → (cuándo, pid) de lo que pasó del tope en la última hora
 
 
 def _fp_part(c: str, pid: int, a: dict) -> str:
     """Lo que distingue un aviso de otro (novena revisión, 2): un «tocado» lleva el proceso (tgid y arranque), si es el
     principal o un hijo, y quién lo tocó."""
     if c == "touched":
-        return f"touched:{a.get('role') or 'child'}:{pid}:{a.get('start') or _start(pid) or ''}:{a.get('comm') or ''}"
+        return (f"touched:{a.get('role') or 'child'}:{pid}:{a.get('start') or _start(pid) or ''}:"
+                f"{a.get('by') or ''}:{a.get('by_start') or ''}")
     return f"{c}:{a.get('path') or a.get('var') or a.get('what') or ''}"
 
 
 def findings(now: float | None = None) -> list[dict]:
     """El aviso de un smbd (principal, o hijo vivo con rechazos) del que no se puede fiar: alto por lo inyectado o
     cambiado o tocado, medio si su /proc no se puede leer, bajo por una biblioteca actualizada en disco sin reiniciar
-    smbd (que sigue contando) e informativo por lo que aún no está verificado. Los «tocado» distintos, como mucho
-    TOUCH_CAP por hora; los demás, en un solo aviso."""
+    smbd (que sigue contando) e informativo por lo que aún no está verificado. Los hijos «tocados» sin otro motivo,
+    como mucho TOUCH_CAP por hora; los demás, en un solo aviso con sus pids. El principal, o un proceso con otros
+    motivos, siempre con su aviso (rev-deteccion10, 2)."""
     now = time.time() if now is None else now
     out = []
     every = {**(_live.get("untrusted") or {}), **(_live.get("untrusted_kids") or {})}
@@ -1528,20 +1620,23 @@ def findings(now: float | None = None) -> list[dict]:
             every[k] = [("touched", {**a, "role": a.get("role") or "child"})]
     for k in [k for k, t in _touch_seen.items() if now - t > 3600]:
         del _touch_seen[k]
-    many = 0
+    for k in [k for k, (t, _p) in _touch_over.items() if now - t > 3600]:
+        del _touch_over[k]
     for pid, why in sorted(every.items()):
         if not why:
             continue
         fp = "smbd_untrusted|" + "|".join(sorted({_fp_part(c, pid, a) for c, a in why}))
-        if any(c == "touched" for c, _a in why) and fp not in _touch_seen:
+        child = all(c == "touched" and (a.get("role") or "child") == "child" for c, a in why)
+        if child and fp not in _touch_seen:
             if len(_touch_seen) >= TOUCH_CAP:
-                many += 1
+                _touch_over.setdefault(fp, (now, pid))
+                while len(_touch_over) > 4096:
+                    _touch_over.pop(next(iter(_touch_over)))
                 continue
             _touch_seen[fp] = now
         sev = max((_sev_of(c, a) for c, a in why), key=_SEV.index)
         shown = sorted(why, key=lambda x: -_SEV.index(_sev_of(*x)))[:6]
         text = "; ".join(trust_text(c, a) for c, a in shown)
-        child = all(c == "touched" and (a.get("role") or "child") == "child" for c, a in why)
         if sev == "low":
             detail = tr("smbd ({pid}) still uses libraries that were updated on disk: {why}", pid=pid, why=text)
             why_t = tr("it keeps counting Samba's refusals inside smbd; restarting smbd loads the new version")
@@ -1564,12 +1659,16 @@ def findings(now: float | None = None) -> list[dict]:
                        "its packages could make its children count refusals for anyone; restart smbd")
         out.append({"sev": sev, "kind": "smbd_untrusted", "detail": detail, "why": why_t,
                     "target": {"pid": pid, "exe": _exe(pid), "service": "smb"}, "fp_key": fp})
-    if many:
+    if _touch_over:
+        pids = sorted({p for _t, p in _touch_over.values()})
+        listed = ", ".join(str(p) for p in pids[:24]) + (" …" if len(pids) > 24 else "")
         out.append({"sev": "high", "kind": "smbd_untrusted",
-                    "detail": tr("{n} more smbd processes were opened to read or change their memory in the last hour "
-                                 "(besides {cap} already said)", n=many, cap=TOUCH_CAP),
+                    "detail": tr("{n} more child smbd processes were opened to read or change their memory in the last "
+                                 "hour (besides {cap} already said): {pids}", n=len(_touch_over), cap=TOUCH_CAP,
+                                 pids=listed),
                     "why": tr("so many in an hour is not someone looking at one process: restart smbd"),
-                    "target": {"service": "smb"}, "fp_key": f"smbd_untrusted|touched-many|{int(now // 3600)}"})
+                    "target": {"service": "smb", "pids": pids[:64]},
+                    "fp_key": f"smbd_untrusted|touched-many|{int(now // 3600)}"})
     return out
 
 
@@ -1593,11 +1692,13 @@ def trust_text(code: str, a: dict) -> str:
         return tr("its code in memory was rewritten ({path}, {kb} kB): restart smbd", path=_v(a, "path"),
                   kb=_v(a, "kb"))
     if code == "touched":
+        who = tr("{comm} ({by}, {exe})", comm=_v(a, "comm"), by=_v(a, "by"),
+                 exe=_v(a, "by_exe") if a.get("by_exe") else tr("it already exited"))
         if (a.get("role") or "child") == "child":
-            return tr("{comm} ({by}) opened it to read or change its memory (ptrace, process_vm_writev or "
-                      "/proc/<pid>/mem): its refusals do not count while it lives", comm=_v(a, "comm"), by=_v(a, "by"))
-        return tr("{comm} ({by}) opened it to read or change its memory (ptrace, process_vm_writev or /proc/<pid>/mem): "
-                  "nothing counts until smbd restarts", comm=_v(a, "comm"), by=_v(a, "by"))
+            return tr("{who} opened it to read or change its memory (ptrace, process_vm_writev or /proc/<pid>/mem): "
+                      "its refusals do not count while it lives", who=who)
+        return tr("{who} opened it to read or change its memory (ptrace, process_vm_writev or /proc/<pid>/mem): "
+                  "nothing counts until smbd restarts", who=who)
     if code == "overflow":
         return tr("the map of touched smbd processes was full and {n} marks were lost: nothing counts until smbd "
                   "restarts", n=_v(a, "n"))

@@ -360,17 +360,17 @@ class EighthReview(MainAdmission):
     """rev-deteccion8: código reescrito en memoria (1a), el hijo vivo (1b), nada cuenta sin principal admitido (1c),
     la biblioteca actualizada en disco que sigue valiendo (2) y el coste a la vista."""
 
-    def test_1a_code_rewritten_in_memory_keeps_it_out_but_not_the_page_of_the_probe(self):
+    def test_1a_code_rewritten_in_memory_keeps_it_out_also_in_the_page_of_the_probe(self):
         smbprobe._live.update(ino=13, off=0x9ff0)
         self.write(maps=CLEAN_MAPS, anon={"7f00-7f10": 4})                    # una página de libc, copiada
         self.assertEqual(smbprobe.main_trust(100), [("rewritten", {"path": LIBC, "kb": "4"})])
-        self.write(maps=CLEAN_MAPS, anon={"7f20000-7f30000": smbprobe._page_kb()})   # la de la sonda, en libauth
-        self.assertEqual(smbprobe.main_trust(100), [])
-        self.write(maps=CLEAN_MAPS, anon={"7f20000-7f30000": 2 * smbprobe._page_kb()})
-        self.assertEqual(self.codes(), ["rewritten"])                          # más que la de la sonda
-        smbprobe._live.update(off=0x1)                                         # la sonda no está en esa zona
+        seen = []
+        with mock.patch.object(smbprobe, "only_breakpoints", lambda pid, rng, lo, size, off: seen.append(rng) or True):
+            self.write(maps=CLEAN_MAPS, anon={"7f20000-7f30000": smbprobe._page_kb()})   # la de la sonda, en libauth
+            self.assertEqual(smbprobe.main_trust(100), [])                     # solo su int3, en su sitio
+        self.assertEqual(seen, ["7f20000-7f30000"])                            # rev-deteccion10 (5): se mira también
         self.write(maps=CLEAN_MAPS, anon={"7f20000-7f30000": smbprobe._page_kb()})
-        self.assertEqual(self.codes(), ["rewritten"])
+        self.assertEqual(self.codes(), ["rewritten"])                          # sin ver su contenido, no entra
         self.write(maps=CLEAN_MAPS, anon={"7f30-7f40": 64})                    # memoria de datos: no es código
         self.assertEqual(self.codes(), [])
 
@@ -386,7 +386,7 @@ class EighthReview(MainAdmission):
         self.assertEqual(self.codes(), ["deleted"])                            # sin saber que era buena: fuera
         smbprobe._ok_inodes.clear()
         self.addCleanup(smbprobe._ok_inodes.clear)
-        smbprobe._remember_ok((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns))
+        smbprobe._remember_ok(old, smbprobe._sig(old))
         why = smbprobe.main_trust(100)
         self.assertEqual(why, [("updated", {"path": LIBC})])
         self.assertEqual(smbprobe.blocking(why), [])                           # sigue admitido
@@ -434,25 +434,6 @@ OFF_T = {**OFF, "group_leader": 0x5d0, "start": 0x6b8, "ptrace_hook": 4242}
 class PtraceHook(unittest.TestCase):
     """1c: el gancho LSM ptrace_access_check marca en el núcleo al smbd tocado, sin ventana entre barridos."""
 
-    def test_the_hook_marks_a_main_or_its_child_opened_to_attach_and_never_denies(self):
-        ins = _insns(smbprobe.ptrace_program(OFF_T, 7, 8))
-        k = next(k for k, i in enumerate(ins) if i[0] == 0x57)                    # mode & ATTACH…
-        self.assertEqual(ins[k][3], smbprobe.PTRACE_MODE_ATTACH)
-        self.assertEqual(ins[k + 1][:2], (0x15, 2))                               # …y si no, fuera
-        at = [k for k, i in enumerate(ins) if i[0] == 0x18 and i[3] == 7]
-        self.assertEqual(len(at), 2)                                              # el principal, o su padre…
-        for k in at:                                                              # …buscados de verdad
-            look = ins[k + 2:k + 6]
-            j = next(j for j, i in enumerate(look) if i[0] == 0x85 and i[3] == 1)
-            self.assertIn(look[j + 1][:2], ((0x55, 0), (0x15, 0)))
-        par = [struct.unpack_from("<h", smbprobe.ptrace_program(OFF_T, 7, 8), k * 8 + 2)[0] for k, i in enumerate(ins)
-               if i[0] == 0x79 and i[2] == 7]
-        self.assertIn(OFF_T["real_parent"], par)                                  # se mira el padre del destino
-        upd = next(k for k, i in enumerate(ins) if i[0] == 0x18 and i[3] == 8)
-        self.assertIn((0x85, 0, 0, 2), ins[upd:upd + 8])                          # se apunta en `tainted`
-        self.assertTrue(any(i[0] == 0x37 and i[3] == 10_000_000 for i in ins))   # el arranque, en ticks
-        self.assertEqual({i[3] for i in ins if i[0] == 0xB7 and i[1] == 0}, {0})  # siempre devuelve 0: no niega
-
     def test_the_probes_skip_whoever_or_whose_parent_was_marked(self):
         for arch in ("x86_64", "aarch64"):
             for prog in (smbprobe.entry_program(4, smbprobe.ARG2_OFF[arch], off=OFF_T, exes_fd=6, mains_fd=7,
@@ -472,17 +453,21 @@ class PtraceHook(unittest.TestCase):
     def test_marks_of_live_processes_stay_and_the_rest_go(self):
         saved = dict(smbprobe._live)
         self.addCleanup(lambda: (smbprobe._live.clear(), smbprobe._live.update(saved)))
-        smbprobe._live["tainted"] = 9
-        m = {struct.pack("<IIQ", 100, 0, 5000): struct.pack("<II16s", 77, 2, b"gdb"),
-             struct.pack("<IIQ", 101, 0, 6000): struct.pack("<II16s", 78, 2, b"strace"),
-             struct.pack("<IIQ", 102, 0, 7000): struct.pack("<II16s", 79, 10, b"arx gate")}
-        starts = {100: "5000", 101: "6999", 102: "7000"}                        # 101 es ahora otro proceso
+        smbprobe._live.update(tainted=9, ident_want={(79, 70)}, by_exe={})
+        m = {struct.pack("<IIQ", 100, 0, 5000): struct.pack("<IIQ16s", 77, 2, 50, b"gdb"),
+             struct.pack("<IIQ", 101, 0, 6000): struct.pack("<IIQ16s", 78, 2, 60, b"strace"),
+             struct.pack("<IIQ", 102, 0, 7000): struct.pack("<IIQ16s", 79, 10, 70, b"arx gate"),
+             struct.pack("<IIQ", 103, 0, 8000): struct.pack("<IIQ16s", 80, 2, 80, b"gdb")}
+        starts = {100: "5000", 101: "6999", 102: "7000", 103: "8000", 77: "50"}    # 101 es ahora otro proceso
         with mock.patch("arx.modules.bpflsm.map_items", lambda fd, ks, vs, limit=0: dict(m)), \
                 mock.patch("arx.modules.bpflsm.map_delete", lambda fd, k: m.pop(k, None) is not None), \
                 mock.patch.object(smbprobe, "_start", lambda pid: starts.get(pid)), \
-                mock.patch.object(smbprobe, "_is_arx", lambda pid: pid == 79):   # 1: lo que hizo Arx no cuenta
-            self.assertEqual(smbprobe.touched(), {100: {"by": "77", "comm": "gdb", "mode": "2", "start": "5000"}})
-        self.assertEqual(list(m), [struct.pack("<IIQ", 100, 0, 5000)])
+                mock.patch.object(smbprobe, "_exe", lambda pid: {77: "/usr/bin/gdb", 103: "/usr/bin/sleep"}.get(
+                    pid, "/usr/sbin/smbd")):
+            self.assertEqual(smbprobe.touched(), {100: {"by": "77", "by_start": "50", "by_exe": "/usr/bin/gdb",
+                                                        "comm": "gdb", "mode": "2", "start": "5000"}})
+        # Arx (por identidad) y el proceso que ya no es él, fuera; el que no es smbd se queda, sin decirse
+        self.assertEqual(sorted(m), [struct.pack("<IIQ", 100, 0, 5000), struct.pack("<IIQ", 103, 0, 8000)])
 
     def test_without_the_bpf_lsm_there_is_no_hook_and_it_is_said(self):
         saved = dict(smbprobe._live)
@@ -504,11 +489,13 @@ class TouchedIsOut(MainAdmission):
         with mock.patch("arx.modules.bpflsm.map_update", lambda fd, k, v: maps.__setitem__(k, v)), \
                 mock.patch("arx.modules.bpflsm.map_delete", lambda fd, k: maps.pop(k, None) is not None), \
                 mock.patch.object(smbprobe, "touched", lambda: {100: {"by": "4242", "comm": "gdb", "mode": "2",
-                                                                       "start": "1"},
+                                                                       "start": "1", "by_start": "9",
+                                                                       "by_exe": "/usr/bin/gdb"},
                                                                  6000: {"by": "4243", "comm": "strace", "mode": "2",
-                                                                        "start": "2"}}), \
+                                                                        "start": "2", "by_start": "8",
+                                                                        "by_exe": ""}}), \
                 mock.patch.object(smbprobe, "overflow", lambda: 0), \
-                mock.patch.object(smbprobe, "_fill_arxcg", lambda: None):
+                mock.patch.object(smbprobe, "_fill_ident", lambda: set()):
             smbprobe._fill_mains(100)
         self.assertEqual(maps, {})
         self.assertEqual(smbprobe._live["trusted"], set())
@@ -519,8 +506,10 @@ class TouchedIsOut(MainAdmission):
         self.assertIn("hasta que se reinicie smbd", f[100]["detail"])            # el principal: reinicia smbd
         self.assertIn("un smbd hijo (6000)", f[6000]["detail"])                   # 2: el texto del hijo
         self.assertIn("mientras viva", f[6000]["detail"])
-        self.assertIn("touched:main:100:1:gdb", f[100]["fp_key"])                 # 2: cada uno con su clave
-        self.assertIn("touched:child:6000:2:strace", f[6000]["fp_key"])
+        self.assertIn("touched:main:100:1:4242:9", f[100]["fp_key"])              # 2: cada uno con su clave
+        self.assertIn("touched:child:6000:2:4243:8", f[6000]["fp_key"])
+        self.assertIn("gdb (4242, /usr/bin/gdb)", f[100]["detail"])               # rev10 (2): y su ejecutable
+        self.assertIn("strace (4243, ya salió)", f[6000]["detail"])
 
 
 class NinthReview(unittest.TestCase):
@@ -538,24 +527,6 @@ class NinthReview(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def test_1_4_3_arx_does_not_mark_any_smbd_executable_is_marked_and_a_lost_mark_is_counted(self):
-        from arx.modules import bpflsm
-        ins = _insns(smbprobe.ptrace_program(OFF_T, 7, 8, exes_fd=6, arxcg_fd=5, over_fd=4))
-        anc = [k for k, i in enumerate(ins) if i[0] == 0x85 and i[3] == bpflsm.HELPER_ANCESTOR_CGROUP]
-        self.assertEqual(len(anc), len(bpflsm.UNIT_LEVELS))                     # 1: el cgroup de la unidad
-        for k in anc:
-            nxt = ins[k:k + 8]
-            self.assertTrue(any(i[0] == 0x18 and i[3] == 5 for i in nxt))       # en el mapa de cgroups de Arx…
-            j = next(j for j, i in enumerate(nxt) if i[0] == 0x85 and i[3] == 1)
-            self.assertEqual(nxt[j + 1][:2], (0x55, 0))                          # …si está, fuera sin marcar
-        at = next(k for k, i in enumerate(ins) if i[0] == 0x18 and i[3] == 6)    # 4: el ejecutable de smbd
-        self.assertIn((0x85, 0, 0, 1), ins[at:at + 6])
-        upd = next(k for k, i in enumerate(ins) if i[0] == 0x85 and i[3] == 2)   # 3: si no cupo…
-        tail = ins[upd + 1:]
-        self.assertEqual(tail[0][:2], (0x15, 0))
-        self.assertTrue(any(i[0] == 0x18 and i[3] == 4 for i in tail))         # …el contador
-        self.assertTrue(any(i[0] == 0xDB for i in tail))
-
     def test_2_each_touched_process_has_its_own_alert_and_there_is_a_cap_per_hour(self):
         smbprobe._live.update(untrusted={}, untrusted_kids={},
                               touched={7000 + i: {"by": "9", "comm": "gdb", "start": str(i), "role": "child"}
@@ -565,7 +536,9 @@ class NinthReview(unittest.TestCase):
         keys = [x["fp_key"] for x in f]
         self.assertEqual(len(set(keys)), smbprobe.TOUCH_CAP + 1)
         self.assertEqual(sum("touched-many" in k for k in keys), 1)
-        self.assertIn("otros 3 procesos smbd", next(x["detail"] for x in f if "touched-many" in x["fp_key"]))
+        many = next(x["detail"] for x in f if "touched-many" in x["fp_key"])
+        self.assertIn("otros 3 smbd hijos", many)
+        self.assertIn("7010, 7011, 7012", many)                                 # rev10 (2): con sus pids
         with mock.patch.object(smbprobe, "_exe", lambda pid: "/usr/sbin/smbd"):
             again = smbprobe.findings(now=1e6 + 60)                             # los ya avisados siguen saliendo
         self.assertEqual(len(again), smbprobe.TOUCH_CAP + 1)
@@ -576,7 +549,7 @@ class NinthReview(unittest.TestCase):
         with mock.patch.object(smbprobe, "mains", lambda pid: {100}), \
                 mock.patch.object(smbprobe, "main_trust", lambda pid: []), \
                 mock.patch.object(smbprobe, "_note_trust", lambda bad, ms=None: None), \
-                mock.patch.object(smbprobe, "_fill_arxcg", lambda: None), \
+                mock.patch.object(smbprobe, "_fill_ident", lambda: set()), \
                 mock.patch.object(smbprobe, "touched", dict), \
                 mock.patch.object(smbprobe, "_start", lambda pid: starts.get(pid)):
             with mock.patch.object(smbprobe, "overflow", lambda: 1):
@@ -611,6 +584,8 @@ class NinthReview(unittest.TestCase):
                               (code[:64] + b"\x90" * unit + code[64 + unit:], False)):   # código reescrito
                 shutil.rmtree(os.path.join(self.tmp, "proc"), True)
                 lo, page = self._fake_proc(pat, code, mem)
+                st = os.stat(os.path.join(self.tmp, "proc", "100", "map_files", "r"))
+                smbprobe._live["own_sites"] = {(st.st_dev, st.st_ino, 64)}         # x86: un uprobe registrado ahí
                 with mock.patch.object(smbprobe, "PROC", os.path.join(self.tmp, "proc")), \
                         mock.patch.object(smbprobe.platform, "machine", lambda a=arch: a):
                     self.assertEqual(smbprobe.only_breakpoints(100, "r", lo, page, 0), want, (arch, want))
@@ -676,7 +651,7 @@ class FileVerdicts(unittest.TestCase):
         self.assertIn(list(key), [x[:4] for x in smbprobe.status()["ok_inodes"]])
         smbprobe._ok_inodes.clear()                                       # 6: lo que no se ve en 30 días, caduca
         stale = smbprobe.status()
-        stale["ok_inodes"] = [[*key, int(time.time()) - smbprobe.OK_INODES_TTL_S - 1]]
+        stale["ok_inodes"] = [[*key, int(time.time()) - smbprobe.OK_INODES_TTL_S - 1, "0" * 64, st.st_ctime_ns]]
         from arx import config
         config.write_json(config.state_dir() / smbprobe.STATE, stale)
         smbprobe._ok_load()

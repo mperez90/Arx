@@ -156,6 +156,9 @@ def updated(ports: set, unit: str) -> None:
 
 def main() -> int:
     from arx.modules import bpflsm, smbprobe
+    from arx.modules import selfprotect
+    me = (os.getpid(), int(smbprobe._start(os.getpid()) or 0))
+    selfprotect.arx_identity = lambda: {me}   # el lab hace de guardián: sus lecturas de la memoria de smbd no marcan
     k = platform.release()
     pid, _other = smbprobe.main_smbd()
     st = smbprobe._status(pid) if pid else {}
