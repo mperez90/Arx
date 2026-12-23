@@ -149,6 +149,12 @@ class Judge(Base):
         self.addCleanup(os.close, self.w)
         self.assertEqual(self.judge(path)["verdict"], "wait")
 
+    def test_two_readings_that_differ_are_no_verdict(self):
+        path = self.program(data=b"x" * 3000)
+        self.disk = lambda fd, size: sha(b"other")
+        with mock.patch.object(pc, "digest", side_effect=[{"sha256": "1" * 64, "md5": "1"}, {"sha256": "2" * 64}]):
+            self.assertEqual(self.judge(path)["verdict"], "wait")
+
     def test_without_the_disk_nor_the_package_only_an_alert(self):
         path = self.program(data=b"q" * 4000)
         self.pkg[path] = {md5(b"p" * 4000)}
@@ -288,9 +294,42 @@ class Sweep(Base):
         privwatch._verify["/usr/bin/su"] = (1,)
         self.addCleanup(privwatch._verify.clear)
         self.busy = True
-        with mock.patch.object(provenance, "package_of", side_effect=AssertionError):
+        with mock.patch.object(provenance, "package_of", return_value=None) as asked:
             self.assertEqual(privwatch.verify_pending(), [])
+        asked.assert_not_called()
         self.assertIn("/usr/bin/su", privwatch._verify)
+
+    def test_the_sweep_checks_and_the_gate_is_told_when_it_changes(self):
+        path = self.program()
+        rows = [[path, "firma", "c" * 64]]
+        sent = []
+        from arx.modules import selfprotect, tpmusers
+        for k in ("sent", "sent_at"):
+            self.addCleanup(kcover._state.pop, k, None)
+            kcover._state.pop(k, None)
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, timeout=1.0: sent.append(req) or {"ok": True}), \
+                mock.patch.object(tpmusers, "origins", return_value={}), \
+                mock.patch.object(pc, "refs", lambda: [list(r) for r in rows]):
+            kcover._send_state(1000.0)
+            kcover._send_state(1001.0)                # lo mismo: no se repite
+            rows[0][2] = "d" * 64
+            kcover._send_state(1002.0)
+        self.assertEqual([q["privileged"][0][2][0] for q in sent], ["c", "d"])
+        with mock.patch.object(pc, "prime") as prime, mock.patch.object(kcover, "_admins", return_value=None), \
+                mock.patch.object(kcover, "_send_state"), mock.patch.object(kcover, "_due", return_value=False), \
+                mock.patch.object(kcover, "packaged_fcaps", return_value=[]):
+            kcover.sweep(None, {"suid_binaries": {path: 1}}, connector=False)
+        self.assertIn(path, prime.call_args[0][0])
+
+    def test_the_keeper_keeps_what_the_guardian_checked(self):
+        from arx.modules import selfprotect
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.privileged = {}
+        with mock.patch.object(k, "_session_maps", return_value=None):
+            k.set_kernel_state([], [], privileged=[["/usr/bin/su", "firma", "c" * 64], ["mal"]])
+            self.assertEqual(k.privileged, {"/usr/bin/su": ("firma", "c" * 64)})
+            k.set_kernel_state([], [])                 # un guardián de antes no lo manda: se queda lo que había
+        self.assertEqual(k.privileged, {"/usr/bin/su": ("firma", "c" * 64)})
 
 
 class Expected(unittest.TestCase):
@@ -376,6 +415,23 @@ class GateSide(Base):
         plain = os.open(self.program("ls", mode=0o755), os.O_RDONLY)
         self.addCleanup(os.close, plain)
         self.assertFalse(g.handle_privileged(plain, 4242))              # lo decide `handle`, como siempre
+
+    def test_the_loop_asks_it_before_the_zones(self):
+        path, plain = self.program(), self.program("ls", mode=0o755)
+        g = self.gate()
+        g.keeper.privileged = self.refs(path)
+        g.mark_privileged()
+        r, w = os.pipe()
+        self.addCleanup(os.close, r)
+        self.addCleanup(os.close, w)
+        g.fd = r
+        for p, zones in ((path, 0), (plain, 1)):
+            os.write(w, b"x")
+            efd = os.open(p, os.O_RDONLY)
+            with mock.patch.object(gate, "parse", return_value=[(gate.FAN_OPEN_EXEC_PERM, efd, 4242)]), \
+                    mock.patch.object(gate, "_uid", return_value=0), mock.patch.object(g, "handle") as handle:
+                g.loop_once()
+            self.assertEqual(handle.call_count, zones, p)
 
     def test_what_cannot_be_read_is_allowed(self):
         path = self.program()

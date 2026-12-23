@@ -1733,6 +1733,7 @@ Every alert names a finding id. The full guide is [docs/runbook.md](runbook.md).
 | "… went from account X to root with no reason the system gives" (critical) (since 0.1.2) | Froze that process at the instant the kernel reported the change (under a millisecond), what it launched and its scope, also without `--enforce`; the account's story counts it as X's (it does not become "root's"), so with one more sign X is contained | A local exploit: treat the server as compromised (`arx explain <id>`). `sudo arx undo <id>` releases it |
 | "… asked to become root with setuid()…" or "… took group shadow/disk/docker…" (critical) (since 0.1.2) | The kernel refused it (from a service or a session that does not administer) and Arx stopped the process. A program whose file capability was learned in the baseline (SSSD's `selinux_child`) is let through and only recorded | A program with a capability it should not have (`getcap -r /`): remove it with `setcap -r` |
 | "… ran sudo with --chroot (-R) without being an administrator" (critical) (since 0.1.2) | Froze that sudo and what it launched | The CVE-2025-32463 exploit: update sudo to 1.9.17p1 or later |
+| "… is not the program that was checked: the content the kernel runs changed…" (critical), and "account … ran …, and its content is not the one that was checked" (critical) (since 0.1.2) | The process of the account that ran it is stopped and frozen with what it launched; in `prevent` mode the gate refuses it before it runs. Root and administrators get the alert and are not stopped | Do not use that program: update the kernel, reboot and compare it with its package (`dpkg -V`, `rpm -V`). `sudo arx undo <id>` releases the process. Whoever ran it may not be who changed it |
 | "… gave root to an account and it is a set-uid program that no package installed …" (high) (since 0.1.2) | Alerted, nothing stopped: a set-uid root program outside the system folders (Oracle `oradism`, SAP `saposcol`, PBS `pbs_iff`) that only root can change is let through and checked against its package | Yours: `sudo arx accept <id>`. If you did not install it, someone with root planted a backdoor |
 | "… opened the memory of sshd/sudo/ssh-agent…" or "… attached to …" (critical from a service whose program is in no package or runs from a temp path; high from a packaged service or a session that does not administer; info from an administrator's session; medium from an account not yet checked) (since 0.1.2) | Critical: suspended the reader (ended it instead if it left its victim stopped, so sshd keeps serving). High (an EDR, KernelCare, CRIU): alert only. The kernel refuses it only with `kernel.strict: true` | Someone stealing passwords or keys from memory: find how they got root. A tool of yours: `sudo arx accept <id>` |
 | "… connected to the SSH agent of …" (high; critical from a service whose program is in no package or runs from a temp path; info from an administrator's session) (since 0.1.2) | Recorded; stopped if it was a service whose program is in no package or runs from /tmp or /dev/shm. With `kernel.strict: true` the kernel refuses it to a session that does not administer | Someone used a forwarded agent to reach your other servers: check where those keys are trusted |
@@ -2426,6 +2427,14 @@ story keeps it as the account it came from. A root process in the session of som
 kernel never reported (credentials written in memory) is found every minute. A set-uid root program outside the system
 folders (Oracle, SAP, PBS in /opt) that only root can change is a reason too, checked against its package afterwards:
 if no package installed it, you get a high alert and nothing is stopped.
+
+**A program that gives privileges is a reason only while it is the one that was checked.** Every time someone runs a
+set-uid or set-gid program, or one with file capabilities, learned or not, Arx reads its content the way the kernel
+does and compares it with the content it checked for that file: the one its package installed (the sealed manifest or
+the signed rpm header) or the one on the disk. The date and the size are never taken as proof. If it is another, the
+alert is critical and the process of an account that does not administer is stopped; with the gate in `prevent` mode it
+does not get to run. It costs the hash of a small file per run, in its own thread, and a package update is not an
+alert: the new version is checked against its package before it counts.
 
 **What the kernel refuses and what it only records.** With the bpf LSM (section 10.5) and `kernel.guard: enforce` (the
 default):

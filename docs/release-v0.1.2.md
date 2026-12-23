@@ -490,6 +490,11 @@ every Arx.
   included, also without `--enforce`; `arx undo` releases it. The intruder who became root is still the account it came
   from: with one more sign, that account is contained. `sudo -R` from someone who does not administer (CVE-2025-32463)
   is stopped the same way.
+- **The content of every program that gives privileges is checked on every run.** Set-uid and set-gid programs and
+  files with capabilities, learned or not, are read the way the kernel reads them and compared with what their package
+  installed or with the disk, never with a date. If it is another program, the alert is critical and the process of an
+  account that does not administer is stopped; in `prevent` mode the gate refuses it before it runs. A package update
+  is not an alert.
 - **With the bpf LSM, the kernel refuses** becoming root through an abused capability to sessions that do not
   administer and to services (a capability learned in the baseline or installed by a verified package is let through),
   and taking a sensitive group (disk, docker, shadow, sudo…) or loading a BPF program to sessions that do not

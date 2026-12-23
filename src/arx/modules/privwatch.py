@@ -1086,8 +1086,7 @@ def content_elevation(pid: int, birth: int | None, program: str, uid: int | None
     children = _born_from(pid, birth)
     st = _stat(pid)
     if st and st[1] == birth:
-        f = _elevation(pid, birth, st[0], _exe(pid) or program, uid, ts, enforce, "uid", via="content",
-                       program=program)
+        f = _elevation(pid, birth, st[0], program, uid, ts, enforce, "uid", via="content", program=program)
     else:
         f = elevation_finding(pid, birth, 0, program, uid, _name(uid), "uid", via="content", program=program)
         _push(f)

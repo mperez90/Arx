@@ -1748,6 +1748,7 @@ resumen:
 | «… pasó de la cuenta X a root sin ninguna razón del sistema» (crítico) (desde 0.1.2) | Congeló ese proceso en el instante en que el núcleo avisó del cambio (menos de un milisegundo), lo que lanzó y su scope, también sin `--enforce`; la historia de la cuenta lo cuenta como de X (no pasa a ser «de root»), así que con una señal más X queda contenida | Un exploit local: trata el servidor como comprometido (`arx explain <id>`). `sudo arx undo <id>` lo suelta |
 | «… pidió hacerse root con setuid()…» o «… tomó el grupo shadow/disk/docker…» (crítico) (desde 0.1.2) | El núcleo lo negó (a un servicio o a una sesión que no administra) y Arx paró el proceso. Un programa cuya capacidad de fichero se aprendió en la base (el `selinux_child` de SSSD) pasa y solo se apunta | Un programa con una capacidad que no debería tener (`getcap -r /`): quítasela con `setcap -r` |
 | «… lanzó sudo con --chroot (-R) sin administrar» (crítico) (desde 0.1.2) | Congeló ese sudo y lo que lanzó | El exploit de CVE-2025-32463: actualiza sudo a 1.9.17p1 o posterior |
+| «… no es el programa que se comprobó: el contenido que ejecuta el núcleo cambió…» (crítico), y «la cuenta … ejecutó …, y su contenido no es el comprobado» (crítico) (desde 0.1.2) | Para el proceso de la cuenta que lo ejecutó y lo congela con lo que lanzó; en modo `prevent`, el gate se lo niega antes de que corra. Root y quien administra reciben el aviso y no se les para | No uses ese programa: actualiza el núcleo, reinicia y compáralo con su paquete (`dpkg -V`, `rpm -V`). `sudo arx undo <id>` suelta el proceso. Quien lo ejecutó puede no ser quien lo cambió |
 | «… dio root a una cuenta y es un programa set-uid que no instaló ningún paquete …» (alto) (desde 0.1.2) | Avisó, sin parar nada: un set-uid de root fuera de las carpetas del sistema (Oracle `oradism`, SAP `saposcol`, PBS `pbs_iff`) que solo root puede cambiar pasa y se comprueba contra su paquete | Si es tuyo: `sudo arx accept <id>`. Si no lo instalaste, alguien con root plantó una puerta trasera |
 | «… abrió la memoria de sshd/sudo/ssh-agent…» o «… se enganchó a …» (crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; alto desde un servicio de paquete o una sesión que no administra; informativo desde la sesión de un administrador; medio desde una cuenta aún sin comprobar) (desde 0.1.2) | Crítico: suspendió al lector (o lo terminó, si dejó parada a su víctima: sshd sigue atendiendo). Alto (un EDR, KernelCare, CRIU): solo aviso. El núcleo solo lo niega con `kernel.strict: true` | Alguien robando contraseñas o llaves de la memoria: busca cómo consiguió root. Una herramienta tuya: `sudo arx accept <id>` |
 | «… se conectó al agente de SSH de …» (alto; crítico desde un servicio cuyo programa no es de ningún paquete o corre desde un sitio temporal; informativo desde la sesión de un administrador) (desde 0.1.2) | Se apunta; se para si fue un servicio cuyo programa no es de ningún paquete o corre desde /tmp o /dev/shm. Con `kernel.strict: true` el núcleo lo niega a una sesión que no administra | Alguien usó un agente reenviado para llegar a tus otros servidores: revisa dónde se confía en esas llaves |
@@ -2455,6 +2456,14 @@ intrusión lo sigue contando como la cuenta de la que vino. Un proceso root en l
 el núcleo nunca avisó (credenciales escritas en memoria) se encuentra cada minuto. Un set-uid de root fuera de las
 carpetas del sistema (Oracle, SAP, PBS en /opt) que solo root puede cambiar también es una razón, y se comprueba
 después contra su paquete: si no lo instaló ninguno, llega un aviso alto y no se para nada.
+
+**Un programa que da poderes es una razón solo mientras sea el que se comprobó.** Cada vez que alguien ejecuta un
+programa set-uid o set-gid, o uno con capacidades de fichero, aprendido o no, Arx lee su contenido como lo lee el
+núcleo y lo compara con el que comprobó de ese fichero: el que instaló su paquete (el manifiesto sellado o la cabecera
+firmada de rpm) o el que hay en el disco. La fecha y el tamaño nunca valen como prueba. Si es otro, el aviso es crítico
+y se para el proceso de la cuenta que no administra; con el gate en modo `prevent`, no llega a correr. Cuesta el resumen
+de un fichero pequeño por ejecución, en su propio hilo, y una actualización no es un aviso: la versión nueva se
+comprueba contra su paquete antes de contar.
 
 **Qué niega el núcleo y qué solo apunta.** Con el LSM bpf (sección 10.5) y `kernel.guard: enforce` (lo de fábrica):
 
