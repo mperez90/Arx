@@ -1685,8 +1685,10 @@ ES = {
         "   Clave API de {prov} (vacío = omitir)",
     "   Model for {prov}":
         "   Modelo de {prov}",
-    "   ⚠ No providers: Arx cannot reason until you configure at least one.":
-        "   ⚠ Sin proveedores: Arx no podrá razonar hasta que configures al menos uno.",
+    "   No providers: Arx defends exactly the same. What would need the model to judge waits for you, and findings come "
+    "without its explanation (add one later:  sudo arx setup).":
+        "   Sin proveedores: Arx defiende exactamente igual. Lo que tendría que juzgar el modelo te espera a ti, y los "
+        "hallazgos llegan sin su explicación (puedes añadir uno después:  sudo arx setup).",
     "\n2) Authorization word  (for irreversible actions · Tier 2)":
         "\n2) Palabra de autorización  (para acciones irreversibles · Tier 2)",
     "   Word":
@@ -1761,6 +1763,29 @@ ES = {
         "\n✓ Configuración guardada:",
     "\nNext step:  arx recon\n":
         "\nSiguiente paso:  arx recon\n",
+    "\nArx already guards this server. What you changed applies when the service restarts:  sudo systemctl restart arx  ·  "
+    "see it with:  sudo arx status  ·  sudo arx doctor\n":
+        "\nArx ya está de guardia en este servidor. Lo que cambiaste vale al reiniciar el servicio:  sudo systemctl restart "
+        "arx  ·  míralo con:  sudo arx status  ·  sudo arx doctor\n",
+    "\nNext step, to protect this server from now on:  sudo arx service install\n":
+        "\nSiguiente paso, para proteger este servidor desde ya:  sudo arx service install\n",
+    "One thing left: {name}'s first key. The configuration, the accounts and opening self-protection ask for its "
+    "signature, so enroll it now (a FIDO2 key, or a key file with a passphrase):  sudo arx account key add\n":
+        "Falta una cosa: la primera llave de {name}. La configuración, las cuentas y abrir la autoprotección piden su "
+        "firma, así que dala de alta ya (una llave FIDO2, o un fichero de llave con contraseña):  sudo arx account key "
+        "add\n",
+    "   ⚠ nftables is not installed and ufw is not active: Arx sees and warns, but cannot block an address or a port here. "
+    "Install it:  sudo apt install nftables  (or dnf)":
+        "   ⚠ nftables no está instalado y ufw no está activo: Arx ve y avisa, pero aquí no puede bloquear una dirección ni "
+        "un puerto. Instálalo:  sudo apt install nftables  (o dnf)",
+    "This needs root:  sudo arx block {ip}":
+        "Esto necesita root:  sudo arx block {ip}",
+    "  To lift it:  arx unblock {ip}":
+        "  Para levantarlo:  arx unblock {ip}",
+    "block an IP address now, with an expiry (no account needed: it hardens)":
+        "bloquear una dirección IP ya, con caducidad (sin pedir cuenta: endurece)",
+    "the IP address (never yours, this server's or one marked out-of-bounds)":
+        "la dirección IP (nunca la tuya, la de este servidor ni una marcada fuera de alcance)",
     "Arx is not configured yet. Run:  arx setup":
         "Arx no está configurado todavía. Ejecuta:  arx setup",
     "Arx · chat  (type 'exit' to finish)":
@@ -7031,8 +7056,8 @@ ES = {
         '  O este enlace: {u}',
     '\nYour 12 recovery words. Write them on paper NOW and keep them off this server (a safe). They are shown only once; with them and root on this server you can get back in if you lose your phone or your computer:':
         '\nTus 12 palabras de recuperación. Escríbelas en papel AHORA y guárdalas fuera de este servidor (una caja fuerte). Se muestran una sola vez; con ellas y root en este servidor puedes volver a entrar si pierdes el teléfono o el ordenador:',
-    'the Arx accounts: superadmin, admins and subadmins (rc14)':
-        'las cuentas de Arx: superadmin, admins y subadmins (rc14)',
+    'the Arx accounts: superadmin, admins and subadmins':
+        'las cuentas de Arx: superadmin, admins y subadmins',
     'the accounts, their roles and permissions':
         'las cuentas, sus roles y sus permisos',
     'create the superadmin (a new install, or moving on from the authorization word)':

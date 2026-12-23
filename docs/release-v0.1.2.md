@@ -410,7 +410,7 @@ every Arx.
 - **Severity**: from a secret scanner or from anywhere else, critical, unless you mark that source as yours with
   `arx canaries trust <AS|CIDR>` (no wider than a /16, or a /32 in IPv6); from this server itself, low right after a
   local read of that bait, high otherwise; a DNS lookup only, high. One alert per episode. If the address has a
-  connection open to your server, the alert says so and suggests `arx block`; Arx never blocks it on its own.
+  connection open to your server, the alert says so and suggests `arx block <ip>` (new: the alert's **Block the source** button, from the terminal); Arx never blocks it on its own.
 - **Arx tells you when the echo cannot work**: a stale channel, a missing or replaced key, a key kept on disk on a
   machine with a TPM, a flooded relay after a bait's first three uses (those always arrive), or a read of the key by
   anything but Arx: high the first time a program does it, then medium once per episode (a nightly backup is not a

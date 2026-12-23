@@ -391,6 +391,11 @@ main() {
   fi
   if command -v dpkg >/dev/null 2>&1 && command -v apt-get >/dev/null 2>&1; then
     KIND=deb ASSET=arx_all.deb LOCAL="${ARX_DEB_PATH:-}" URL="${ARX_DEB_URL:-}"
+    # Lo que pide el paquete (python3 >= 3.10), dicho antes de tocar nada y no como una dependencia que apt no resuelve
+    pyv=$(dpkg-query -W -f='${Version}' python3 2>/dev/null) || pyv=""
+    case "$pyv" in
+      2.*|3.[0-9]|3.[0-9][!0-9]*) die "Arx needs Python 3.10 or newer and this system has $pyv: use Debian 12, Ubuntu 22.04 or newer. Nothing was changed." ;;
+    esac
   elif command -v dnf >/dev/null 2>&1; then
     KIND=rpm ASSET=arx.noarch.rpm LOCAL="${ARX_RPM_PATH:-}" URL="${ARX_RPM_URL:-}"
   else
