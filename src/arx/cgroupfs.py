@@ -21,6 +21,7 @@ import ctypes
 import errno
 import os
 import struct
+import sys
 
 CGROUP2_SUPER_MAGIC = 0x63677270
 SYS_OPENAT2 = 437                 # el mismo número en x86_64 y aarch64 (la tabla unificada)
@@ -47,10 +48,13 @@ def _lib():
 
 
 def fstype(fd: int) -> int | None:
-    """El f_type de fstatfs (el primer campo de struct statfs en Linux), o None si no se pudo preguntar."""
+    """El f_type de fstatfs (el primer campo de struct statfs en Linux), o None si no se pudo preguntar. Solo en Linux:
+    otros sistemas tienen otra struct statfs (en macOS, de más de 2 KiB)."""
+    if not sys.platform.startswith("linux"):
+        return None
     try:
         lib = _lib()
-        buf = ctypes.create_string_buffer(256)
+        buf = ctypes.create_string_buffer(4096)   # struct statfs de Linux: 120 bytes en 64 bits; de sobra
         if lib.fstatfs(ctypes.c_int(fd), buf) != 0:
             return None
         return struct.unpack_from("<Q" if ctypes.sizeof(ctypes.c_long) == 8 else "<I", buf.raw, 0)[0] & 0xFFFFFFFF
@@ -59,7 +63,9 @@ def fstype(fd: int) -> int | None:
 
 
 def openat2(dirfd: int, path: str, flags: int, resolve: int = RESOLVE) -> int:
-    """openat2(2) por syscall; OSError con su errno (ENOSYS si no lo hay)."""
+    """openat2(2) por syscall; OSError con su errno (ENOSYS si no lo hay). Solo en Linux: el número es suyo."""
+    if not sys.platform.startswith("linux"):
+        raise OSError(errno.ENOSYS, "openat2")
     how = struct.pack("<QQQ", flags | O_CLOEXEC, 0, resolve)
     buf = ctypes.create_string_buffer(how, len(how))
     try:
