@@ -1213,6 +1213,56 @@ class AFullSetFromBeforeTheUpgrade(_Signed):
             gatesign._create_hex(self.state / "node.key", self.k.signer.guard_new, unguard=self.k.signer.released)
         self.assertEqual((len(self.g.files), self.g.held), (n, set()))
 
+    def test_a_file_held_by_a_gate_that_died_leaves_the_set_and_the_disk(self):
+        (self.state / "witness.key").unlink()                # una reposición a medias
+        self.sync()
+        tmp = self.state / f".witness.key.{'ab' * 8}.tmp"
+        fd = os.open(tmp, os.O_RDWR | os.O_CREAT | os.O_EXCL, 0o600)
+        self.k.signer.guard_new(fd)                          # retenido y escrito aparte; el gate se muere aquí
+        os.write(fd, b"llave a medias")
+        os.close(fd)
+        orphan = os.stat(tmp).st_ino
+        self.assertIn(orphan, {i for _d, i, _g in self.g.files})
+        g2 = bpflsm.SecretGuard.__new__(bpflsm.SecretGuard)  # el gate siguiente adopta el conjunto (sin lo retenido)
+        g2.path, g2.fds, g2.ids, g2.created, g2.files, g2.files_cap, g2.schema = None, {"files": 77}, {}, False, \
+            set(self.g.files), 8, bpflsm.SET_SCHEMA
+        self.k.sec = self.g = g2
+        self.k.signer.close()
+        self.k.signer = gatesign.Signer(self.k)
+        self.assertFalse(tmp.exists())
+        self.assertEqual(self.k.signer.orphans_gone, 1)
+        self.sync()
+        self.assertNotIn(orphan, {i for _d, i, _g in self.g.files})
+        self.assertEqual(len(self.g.files), 6)
+
+    def test_only_a_key_leaves_first_never_the_gates_other_files(self):
+        auth = tpmseal.auth_path()
+        before = auth.read_bytes()
+        key = self.state / "logchain.key"
+        key.unlink()
+        os.link(auth, key)                                   # su ruta, con el inodo de tpm-auth.key
+        self.sync()
+        ep = (0, None)
+        with mock.patch.object(logchain, "_read_key_file", lambda: (ep[0], b"k" * 32)):
+            self.assertTrue(logchain.gate_op("lc_rekey", {"ep": 0})["ok"])
+        self.assertEqual(auth.read_bytes(), before)          # ni sobrescrito
+        self.assertIn(os.stat(auth).st_ino, {i for _d, i, _g in self.g.files})   # ni fuera del conjunto
+        self.assertNotEqual(os.stat(key).st_ino, os.stat(auth).st_ino)
+        self.sync()
+        state = self.state / "gate-auth.json"
+        state.write_bytes(b"{}")
+        before = state.read_bytes()
+        key.unlink()
+        os.link(state, key)                                  # el estado sellado del gate en la ruta de la llave
+        self.sync()
+        with mock.patch.object(logchain, "_read_key_file", lambda: (ep[0], b"k" * 32)):
+            try:
+                logchain.gate_op("lc_rekey", {"ep": 0})
+            except OSError:
+                pass                                         # sin sitio (ocupa el de la llave): no se escribe nada
+        self.assertEqual(state.read_bytes(), before)
+        self.assertEqual(os.stat(state).st_nlink, 1 if os.stat(key).st_ino != os.stat(state).st_ino else 2)
+
     def test_what_did_not_fit_is_said_until_the_next_reboot(self):
         from arx.modules import doctor
         self.g.add_file(1, 990777, 0)                        # algo más en el conjunto: ya no hay sitio libre

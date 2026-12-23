@@ -274,6 +274,41 @@ def _read_hex(path) -> bytes:
     return key
 
 
+def _drop_orphans() -> int:
+    """At the start of a gate: the temporary key files a gate before it left behind (it ended between creating one and
+    putting it in its place): overwritten with zeros and removed. Only names that are Arx's own temporaries for its
+    keys (.<key>.<random>.tmp or .new), regular files, in the state directory. How many."""
+    import re
+    import stat as _stat
+    d = config.state_dir()
+    pat = re.compile(r"^\.(" + "|".join(re.escape(n) for n in KEY_FILES) + r")\.(?:[0-9a-f]{16}|[0-9]+)\.(?:tmp|new)$")
+    n = 0
+    try:
+        names = os.listdir(d)
+    except OSError:
+        return 0
+    for name in names:
+        if not pat.match(name):
+            continue
+        try:
+            fd = os.open(d / name, os.O_RDWR | NOFOLLOW | CLOEXEC)
+        except OSError:
+            continue
+        try:
+            st = os.fstat(fd)
+            if _stat.S_ISREG(st.st_mode) and st.st_nlink == 1:
+                if st.st_size:
+                    os.pwrite(fd, bytes(st.st_size), 0)
+                    os.fsync(fd)
+                os.unlink(d / name)
+                n += 1
+        except OSError:
+            pass
+        finally:
+            os.close(fd)
+    return n
+
+
 def _create_hex(path, guard=None, raw: bytes | None = None, unguard=None) -> bytes:
     """A new key (0600), unless another one appeared meanwhile (then that one). `guard(fd)`: the empty file goes to
     the pinned set before the key is written into it (as the secrets file: Keeper._write_totp). `raw`: the key (a key
@@ -365,6 +400,8 @@ class Signer:
         from arx.modules import logchain
         logchain._KEY_HOOKS.update(new=self.guard_new, written=self._log_written, listed=self.listed,
                                    released=self.released)
+        self.orphans_gone = _drop_orphans()
+
 
     def close(self) -> None:
         if _SIGNER[0] is self:
@@ -424,12 +461,38 @@ class Signer:
             sec.set_files({f for f in sec.files if (f[0], f[1]) != (d, i)})
 
     def listed(self, fd: int) -> bool:
-        """Is this one of the files the pinned set keeps? (only those are written in place)"""
+        """Is this one of the key files the pinned set keeps? (only those are written in place, and only those are
+        overwritten and released when a key replaces them). Never the gate's other files there (tpm-auth.key, the
+        accounts' secrets file, its sealed state), whatever path they are reached by."""
         sec = self._sec()
         if sec is None:
             return True
         d, i, _g = self._ident(fd)
-        return bool(sec.lists(d, i))
+        return bool(sec.lists(d, i)) and (d, i) not in self._others()
+
+    def _others(self) -> set:
+        """(device, inode) of what the gate keeps in the set or seals that is not a signing key."""
+        k = self.keeper
+        out: set = set()
+        if k is None:
+            return out
+        with contextlib.suppress(Exception):
+            out |= {(f[0], f[1]) for f in k._auth_guard()}
+        ino = getattr(k, "totp_inode", None)
+        if ino:
+            out.add((ino[0], ino[1]))
+        from arx import accounts
+        for path in (config.state_dir() / accounts.GATE_STATE,):
+            try:
+                fd = os.open(path, os.O_RDONLY | NOFOLLOW | CLOEXEC)
+            except OSError:
+                continue
+            try:
+                d, i, _g = self._ident(fd)
+                out.add((d, i))
+            finally:
+                os.close(fd)
+        return out
 
     def released(self, fd: int) -> None:
         """A key file just replaced (already overwritten), or one that did not reach its place: out of the pinned
