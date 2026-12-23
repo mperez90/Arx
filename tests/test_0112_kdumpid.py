@@ -1,0 +1,778 @@
+"""0.1.2 · el kernel de volcado del kdump de la distribución, reconocido por su identidad (kdumpid), y lo que deja una
+ventana de módulos al cerrarse.
+
+Corre con:  python -m unittest discover -s tests
+"""
+import os
+
+os.environ["ARX_LANG"] = "es"
+
+import contextlib  # noqa: E402
+import shutil  # noqa: E402
+import sys  # noqa: E402
+import tempfile  # noqa: E402
+import threading  # noqa: E402
+import time  # noqa: E402
+import unittest  # noqa: E402
+from pathlib import Path  # noqa: E402
+from unittest import mock  # noqa: E402
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(__file__))
+
+from arx.modules import bpflsm as b, kdumpid as kd, modguard as m, selfprotect  # noqa: E402
+
+RELEASE = "6.12.1-amd64"
+KERNEL, INITRD = f"/boot/vmlinuz-{RELEASE}", f"/var/lib/kdump/initrd.img-{RELEASE}"
+UNIT = "kdump-tools.service"
+FRAG = f"/usr/lib/systemd/system/{UNIT}"
+TOOL = "/usr/sbin/kdump-config"
+INIT = "/etc/init.d/kdump-tools"
+CMDLINE = "root=UUID=1 ro quiet systemd.unit=kdump-tools-dump.service nr_cpus=1"
+EXE = (8, 77)
+
+
+def link(pid, ppid, exe, argv, script=None, **kw):
+    return {"pid": pid, "ppid": ppid, "start": pid * 10, "exe": exe, "id": EXE if exe.endswith("kexec") else (8, pid),
+            "argv": argv, "script": script, "ns": 1, "ses": None, "env": None, "path": [], **kw}
+
+
+def boot_chain(**kexec):
+    argv = ["/sbin/kexec", "-p", f"--command-line={CMDLINE}", f"--initrd={INITRD}", KERNEL]
+    return [link(30, 20, "/usr/sbin/kexec", kexec.pop("argv", argv), **kexec),
+            link(20, 10, "/usr/bin/dash", ["/bin/sh", TOOL, "load"], TOOL),
+            link(10, 1, "/usr/bin/dash", ["/bin/sh", INIT, "start"], INIT)]
+
+
+class Gate:
+    """El gate de mentira: lo sellado, la vez del arranque, la ventana y lo que se le da al núcleo."""
+
+    def __init__(self, box=None, turn=True, window=None):
+        self.box, self.turn, self.window = {} if box is None else box, turn, window
+        self.events, self.granted, self.dropped, self.done = [], [], [], 0
+
+    def kdump_box(self):
+        return self.box
+
+    def kdump_save(self, box):
+        self.box = box
+
+    def kdump_turn(self):
+        return self.turn
+
+    def kdump_window(self):
+        return self.window
+
+    def kdump_grant(self, *a):
+        self.granted.append(a)
+
+    def kdump_drop(self, *a):
+        self.dropped.append(a)
+
+    def kdump_done(self):
+        self.done += 1
+
+    def kdump_event(self, action, **kw):
+        self.events.append({"action": action, **kw})
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.d, True)
+
+    def patch(self, target, name, value):
+        p = mock.patch.object(target, name, value)
+        p.start()
+        self.addCleanup(p.stop)
+        return p
+
+
+class Command(Case):
+    def test_what_it_loads(self):
+        self.assertEqual(kd.parse(["kexec", "-p", "-s", "--command-line=a b", "--initrd=/i", "/k"]),
+                         {"kernel": "/k", "initrd": "/i", "dtb": None, "cmdline": "a b"})
+        self.assertEqual(kd.parse(["kexec", "-ps", "--append", "x", "--ramdisk", "/i", "/k"])["cmdline"], "x")
+        self.assertEqual(kd.parse(["kexec", "--load-panic", "--dtb=/d", "--initrd=/i", "/k"])["dtb"], "/d")
+
+    def test_what_is_not_known_is_refused(self):
+        for argv in (["-l", "--initrd=/i", "/k"], ["-p", "/k"], ["-p", "--initrd=/i"], ["-p", "--initrd=/i", "k"],
+                     ["-p", "--initrd=/i", "/k", "/k2"], ["-p", "--initrd=/i", "--initrd=/j", "/k"],
+                     ["-p", "--initrd=/i", "--module=/x", "/k"], ["-p", "--initrd=/i", "-t", "elf", "/k"],
+                     ["-p", "/k", "--initrd"], ["--initrd=/i", "/k"]):
+            with self.subTest(argv=argv), self.assertRaises(kd.Refused) as r:
+                kd.parse(["kexec", *argv])
+            self.assertEqual(r.exception.code, "option")
+
+    def test_who_starts_in_the_crash_kernel(self):
+        said = 'KDUMP_CMDLINE_APPEND="reset_devices systemd.unit=kdump-tools-dump.service nr_cpus=1"\nroot=UUID=1 ro'
+        self.assertIsNone(kd.steering(CMDLINE, said))
+        self.assertIsNone(kd.steering("quiet irqpoll maxcpus=1 initcall_debug", ""))
+        for word in ("init=/bin/sh", "rdinit=/x", "systemd.unit=rescue.target", "rd.break", "root=/dev/sdb1",
+                     "module.sig_enforce=0"):
+            self.assertEqual(kd.steering(f"ro {word}", said), word)
+
+    def test_the_command_is_the_one_of_the_unit(self):
+        text = "[Service]\nType=oneshot\nExecStart=/usr/bin/kdumpctl start\nExecStop=/usr/bin/kdumpctl stop\n"
+        self.assertTrue(kd.exec_matches(["/bin/bash", "/usr/bin/kdumpctl", "start"], text))
+        self.assertTrue(kd.exec_matches(["/usr/bin/kdumpctl", "start"], text))
+        for argv in (["/bin/bash", "/usr/bin/kdumpctl", "stop"], ["/bin/bash", "/tmp/kdumpctl", "start"],
+                     ["/tmp/bash", "/usr/bin/kdumpctl", "start"], ["/usr/bin/kdumpctl"], ["start"],
+                     ["/bin/bash", "-c", "x", "/usr/bin/kdumpctl", "start"]):
+            self.assertFalse(kd.exec_matches(argv, text), argv)
+
+    def test_which_kernel(self):
+        self.assertEqual(kd.release_of(KERNEL), RELEASE)
+        self.assertEqual(kd.release_of(f"/usr/lib/modules/{RELEASE}/vmlinuz"), RELEASE)
+        for p in ("/boot/vmlinuz", "/tmp/vmlinuz-6.12", "/boot/x/vmlinuz-6.12", "/lib/modules/../x/vmlinuz"):
+            self.assertIsNone(kd.release_of(p))
+        with mock.patch.object(os, "uname", lambda: mock.Mock(release=RELEASE)):
+            self.assertTrue(kd.kernel_named(RELEASE, {}))
+            self.assertFalse(kd.kernel_named("5.10.0-1", {"/etc/sysconfig/kdump": "#KDUMP_KERNELVER=5.10.0-1\n"}))
+            self.assertTrue(kd.kernel_named("5.10.0-1", {"/etc/sysconfig/kdump": 'KDUMP_KERNELVER="5.10.0-1"\n'}))
+            self.assertTrue(kd.kernel_named("5.10.0-1", {"/etc/default/kdump-tools": "KDUMP_KERNEL=/boot/vmlinuz-5.10.0-1"}))
+
+    def test_a_copy_of_the_packaged_kernel(self):
+        """En la familia de Red Hat, el de /boot es una copia del de /lib/modules."""
+        copy, base = self.d / "copy", self.d / "modules" / RELEASE / "vmlinuz"
+        base.parent.mkdir(parents=True)
+        copy.write_bytes(b"k")
+        base.write_bytes(b"k")
+        self.patch(kd, "MODULES", str(self.d / "modules"))
+        self.patch(kd, "packaged", lambda paths: {p: p == str(base) for p in paths})
+        self.assertTrue(kd.kernel_intact(str(copy), RELEASE))
+        copy.write_bytes(b"other")
+        self.assertFalse(kd.kernel_intact(str(copy), RELEASE))
+        self.patch(kd, "packaged", lambda paths: dict.fromkeys(paths, False))
+        copy.write_bytes(b"k")
+        self.assertFalse(kd.kernel_intact(str(copy), RELEASE))
+
+    def test_the_script_of_an_interpreter(self):
+        for exe, argv, want in (("/usr/bin/dash", ["/bin/sh", "/etc/init.d/x", "start"], "/etc/init.d/x"),
+                                ("/usr/bin/bash", ["/bin/bash", "--norc", "/usr/bin/dracut", "-c"], "/usr/bin/dracut"),
+                                ("/usr/bin/bash", ["/bin/bash", "-ec", "cmd"], ""), ("/usr/bin/bash", ["bash"], ""),
+                                ("/usr/bin/bash", ["bash", "x/../y"], "/w/y"), ("/usr/bin/cp", ["cp", "a", "b"], None),
+                                ("/usr/bin/python3.12", ["python3", "-m", "x"], "")):
+            self.assertEqual(kd.script_of(exe, argv, "/w"), want, argv)
+
+
+class Judged(Case):
+    """Todo lo que tiene que cumplir el kexec que espera."""
+
+    def setUp(self):
+        super().setUp()
+        from arx import sdbus
+        self.kernel, self.initrd = self.d / "k", self.d / "i"
+        self.kernel.write_bytes(b"kernel")
+        self.initrd.write_bytes(b"initrd")
+        self.links, self.unpacked, self.traced = boot_chain(), set(), 0
+        self.changed, self.lease = {}, True
+        self.texts = {FRAG: f"[Service]\nExecStart={INIT} start\n", "/proc/cmdline": "root=UUID=1 ro quiet\n",
+                      "/etc/default/kdump-tools": 'X="systemd.unit=kdump-tools-dump.service nr_cpus=1"\n'}
+        self.units = {UNIT: {"LoadState": "loaded", "MainPID": 10, "ControlPID": 0, "FragmentPath": FRAG}}
+        self.gate = Gate({"v": 1, "known": {kd.digest(str(self.initrd)): {"at": 1}}, "conf": {}})
+        self.w = kd.Watch(self.gate)
+        self.w.exes = {EXE: b"key"}
+        real = os.open
+        paths = {KERNEL: str(self.kernel), INITRD: str(self.initrd)}
+        self.patch(kd.os, "open", lambda p, *a: real(paths.get(p, p), *a))
+        self.patch(kd.os.path, "realpath", lambda p: p)
+        self.patch(kd.os, "uname", lambda: mock.Mock(release=RELEASE))
+        self.patch(kd.os, "stat", lambda p, _s=os.stat, **k: mock.Mock(st_ino=1) if str(p) == "/proc/1/ns/mnt"
+                   else _s(p, **k))
+        self.patch(kd, "chain", lambda pid: self.links)
+        self.patch(kd, "_tracer", lambda pid: self.traced)
+        self.patch(kd, "_stat", lambda pid: (20, 300))
+        self.patch(kd, "_mapped", lambda pid: ["/usr/sbin/kexec", "/usr/lib/libc.so.6"])
+        self.patch(kd, "packaged", lambda paths: {p: p not in self.unpacked for p in paths})
+        self.patch(kd, "unproven", lambda paths: dict(self.changed))
+        self.patch(kd, "_walk", lambda paths: ["/etc/default/kdump-tools"])
+        self.patch(kd, "lease", lambda fd: self.lease)
+        self.patch(kd, "HOLD_S", 0.0)
+        self.patch(kd.Watch, "_text", staticmethod(lambda p: self.texts.get(p, "")))
+        self.patch(sdbus, "show", lambda unit, props, **k: self.units.get(unit))
+        self.patch(b, "kernel_dev_of", lambda fd, dev=None: 5)
+
+    def judge(self):
+        leases: list = []
+        try:
+            return self.w.judge(30, 300, leases)
+        finally:
+            for fd in leases:
+                os.close(fd)
+
+    def refused(self, code, what=None):
+        with self.assertRaises(kd.Refused) as r:
+            self.judge()
+        self.assertEqual(r.exception.code, code)
+        if what is not None:
+            self.assertIn(what, r.exception.what)
+
+    def test_the_distributions_kdump(self):
+        got = self.judge()
+        self.assertEqual((got["unit"], got["exe"], got["kernel"], got["initrd"], got["window"]),
+                         (UNIT, "/usr/sbin/kexec", KERNEL, INITRD, False))
+        self.assertEqual(got["ids"], [(self.kernel.stat().st_ino, 5), (self.initrd.stat().st_ino, 5)])
+
+    def test_once_in_a_boot(self):
+        self.gate.turn = False
+        self.refused("turn")
+        self.gate.window = ("ana", 1000, 7)
+        self.assertTrue(self.judge()["window"])
+
+    def test_who_runs_it(self):
+        self.traced = 99
+        self.refused("traced")
+        self.traced = 0
+        for path in ("/usr/lib/libc.so.6", "/usr/bin/dash"):
+            self.unpacked = {path}
+            self.refused("maps", path)
+        for path in (TOOL, INIT):
+            self.unpacked = {path}
+            self.refused("script", path)
+        self.unpacked = {FRAG}
+        self.refused("unitfile", FRAG)
+        self.unpacked = set()
+        self.links[1]["env"] = "BASH_ENV"
+        self.refused("env", "BASH_ENV")
+        self.links = boot_chain()
+        self.links[2]["ns"] = 2
+        self.refused("unit")
+        self.links = boot_chain()
+        self.links[1]["script"] = ""
+        self.refused("script")
+        self.links = boot_chain(start=301)
+        self.refused("gone")
+        self.links = []
+        self.refused("gone")
+
+    def test_only_under_the_kdump_unit(self):
+        self.units = {UNIT: {**self.units[UNIT], "MainPID": 11}}
+        self.refused("unit")
+        self.units[UNIT]["ControlPID"] = 10                                 # un ExecStartPre o un ExecReload suyo
+        self.judge()
+        self.units = {}
+        self.refused("unit")
+
+    def test_another_unit_with_a_window_open_loads_nothing(self):
+        """La ventana no abre otra cosa que el kdump de la distribución: la identidad se comprueba igual."""
+        self.gate.window = ("ana", 1000, 7)
+        self.units = {}
+        self.refused("unit")
+        self.units = {UNIT: {"LoadState": "loaded", "MainPID": 10, "ControlPID": 0, "FragmentPath": FRAG}}
+        self.gate.box["known"] = {}
+        self.refused("initrd")
+
+    def test_the_unit_says_that_command(self):
+        self.texts[FRAG] = "[Service]\nExecStart=/usr/bin/other start\n"
+        self.refused("unitfile")
+
+    def test_the_accepted_files(self):
+        self.initrd.write_bytes(b"changed")
+        self.refused("initrd", INITRD)
+        self.initrd.write_bytes(b"initrd")
+        self.changed = {"/etc/default/kdump-tools": "d1"}
+        self.refused("conf", "/etc/default/kdump-tools")
+        self.gate.box["conf"] = {"/etc/default/kdump-tools": "d1"}
+        self.judge()
+        self.unpacked = {"/etc/default/kdump-tools"}
+        self.judge()
+
+    def test_the_kernel(self):
+        self.unpacked = {KERNEL}
+        self.refused("kernel_changed", KERNEL)
+        self.unpacked = set()
+        self.patch(kd.os, "uname", lambda: mock.Mock(release="6.99"))
+        self.refused("kernel", KERNEL)
+        self.texts["/etc/default/kdump-tools"] += f"KDUMP_KERNEL={KERNEL}\n"
+        self.judge()
+
+    def test_the_command_line(self):
+        argv = list(self.links[0]["argv"])
+        argv[2] += " init=/bin/sh"
+        self.links = boot_chain(argv=argv)
+        self.refused("cmdline", "init=/bin/sh")
+        self.links = boot_chain(argv=[*boot_chain()[0]["argv"][:2], "--dtb=/x", *boot_chain()[0]["argv"][2:]])
+        self.refused("option", "--dtb")
+        self.texts["/etc/default/kdump-tools"] += "KDUMP_DTB=/x\n"
+        self.judge()
+
+    def test_nobody_is_writing_them(self):
+        self.lease = False
+        self.refused("writing", KERNEL)
+        self.lease = None                        # un sistema de ficheros sin leases: se comparan después de cargar
+        got = self.judge()
+        self.assertTrue(got["unleased"])
+        self.assertEqual(got["digests"], [kd.digest(str(self.kernel)), kd.digest(str(self.initrd))])
+
+    def test_the_sealed_state(self):
+        self.gate.box = False
+        self.refused("state")
+        self.gate.box = None
+        self.refused("state")
+        self.gate.box = {}
+        self.patch(kd.Watch, "accept", lambda w, how="account": w.gate.kdump_save(
+            {"v": 1, "known": {kd.digest(str(self.initrd)): {"at": 1}}, "conf": {}}))
+        self.judge()
+
+    def load(self, held=True):
+        key = (30, 300)
+        job = {"op": "load", "key": key, "fds": [], "at": time.monotonic()}
+        if held:
+            self.w.held[key] = job
+        self.patch(kd, "ALLOW_S", 0.0)
+        self.w._load(job)
+        return self.w.explain(30)
+
+    def test_what_the_kernel_is_told(self):
+        self.patch(m, "crash_kernel", lambda: (True, True))
+        got = self.load()
+        self.assertEqual((got["unit"], got["kernel"], got["initrd"]), (UNIT, KERNEL, INITRD))
+        (pid, ticks, until, kernel, initrd, window), = self.gate.granted
+        self.assertEqual((pid, ticks, kernel, initrd, window),
+                         (30, 300, (self.kernel.stat().st_ino, 5), (self.initrd.stat().st_ino, 5), False))
+        self.assertEqual((self.gate.dropped, self.gate.done), ([(30, 300)], 1))
+        self.assertNotIn((30, 300), self.w.held)
+
+    def test_what_did_not_load_does_not_spend_the_turn(self):
+        self.patch(m, "crash_kernel", lambda: (False, True))
+        self.load()
+        self.assertEqual((len(self.gate.granted), self.gate.done), (1, 0))
+
+    def test_past_its_time_it_gets_no_identity(self):
+        self.assertEqual(self.load(held=False), {})
+        self.assertEqual(self.gate.granted, [])
+
+    def test_why_it_was_not_recognized(self):
+        self.traced = 1
+        self.assertEqual(self.load(), {"why_not": "traced", "what": ""})
+        self.assertEqual(self.gate.granted, [])
+
+    def test_changed_while_loading_without_leases(self):
+        self.lease = None
+        self.patch(m, "crash_kernel", lambda: (True, True))
+        self.patch(self.w, "_until_done", lambda pid, start, plan, _f=self.w._until_done: (
+            self.initrd.write_bytes(b"another"), _f(pid, start, plan)))
+        self.load()
+        self.assertEqual([e["action"] for e in self.gate.events], ["self_kdump_swapped"])
+
+
+class Generated(Case):
+    """El initramfs que escribe la herramienta de la distribución, y lo que cambia con la ventana abierta."""
+
+    def setUp(self):
+        super().setUp()
+        self.unpacked, self.changed = set(), {}
+        self.gate = Gate({"v": 1, "known": {}, "conf": {}})
+        self.w = kd.Watch(self.gate)
+        self.patch(kd, "packaged", lambda paths: {p: p not in self.unpacked for p in paths})
+        self.patch(kd, "unproven", lambda paths: dict(self.changed))
+        self.patch(kd, "conf_files", lambda unit=None, generators=False: [])
+        self.patch(kd.os, "stat", lambda p, _s=os.stat, **k: mock.Mock(st_ino=1) if str(p) == "/proc/1/ns/mnt"
+                   else _s(p, **k))
+        self.patch(kd.Watch, "_unit_of", staticmethod(self.unit_of))
+
+    @staticmethod
+    def unit_of(links):
+        if links[-1]["exe"] != "/usr/bin/bash" or links[-1]["script"] != "/usr/bin/kdumpctl":
+            raise kd.Refused("unit", links[-1]["exe"])
+
+    def by_unit(self):
+        return [link(5, 4, "/usr/bin/cp", ["cp", "a", "b"]),
+                link(4, 3, "/usr/bin/bash", ["/bin/bash", "--norc", "/usr/bin/dracut"], "/usr/bin/dracut"),
+                link(3, 2, "/usr/bin/bash", ["/bin/bash", "/usr/sbin/mkdumprd"], "/usr/sbin/mkdumprd"),
+                link(2, 1, "/usr/bin/bash", ["/bin/bash", "/usr/bin/kdumpctl", "start"], "/usr/bin/kdumpctl")]
+
+    def by_dpkg(self, top="/usr/sbin/sshd"):
+        return [link(5, 4, "/usr/bin/gzip", ["gzip"]),
+                link(4, 3, "/usr/bin/dash", ["/bin/sh", "/usr/sbin/mkinitramfs"], "/usr/sbin/mkinitramfs"),
+                link(3, 2, "/usr/bin/dash", ["/bin/sh", "x"], "/etc/kernel/postinst.d/kdump-tools"),
+                link(2, 6, "/usr/bin/dash", ["/bin/sh", "x"], "/var/lib/dpkg/info/linux-image.postinst"),
+                link(6, 7, "/usr/bin/dpkg", ["dpkg"]), link(7, 1, top, ["x"])]
+
+    def by_hand(self, ses=(1000, 7)):
+        return [*self.by_unit(), link(8, 1, "/usr/sbin/sshd", ["sshd"])] if ses is None else \
+            [{**ln, "ses": ses} for ln in self.by_unit()] + [link(8, 1, "/usr/sbin/sshd", ["sshd"])]
+
+    def ok(self, links):
+        try:
+            self.w.generated(links, self.gate.box)
+            return True
+        except kd.Refused as r:
+            return r.code
+
+    def test_who_may_generate_it(self):
+        self.assertIs(self.ok(self.by_unit()), True)
+        self.assertIs(self.ok(self.by_dpkg()), True)
+        self.assertEqual(self.ok(self.by_hand()), "unit")                          # una sesión, sin ventana
+        self.gate.window = ("ana", 1000, 7)
+        self.assertIs(self.ok(self.by_hand()), True)
+        self.assertEqual(self.ok(self.by_hand(ses=(1000, 8))), "unit")             # otra sesión
+        self.gate.window = (None, None, None)
+        self.assertEqual(self.ok(self.by_hand(ses=None)), "unit")
+        self.assertEqual(self.ok([link(5, 1, "/usr/bin/cp", ["cp", "a", "b"])]), "script")
+
+    def test_with_nothing_changed(self):
+        for path in ("/usr/bin/cp", "/usr/bin/dracut", "/usr/sbin/mkdumprd"):
+            self.unpacked = {path}
+            self.assertEqual(self.ok(self.by_unit()), "script")
+        self.unpacked = {"/usr/bin/dpkg"}
+        self.assertEqual(self.ok(self.by_dpkg()), "unit")
+        self.unpacked = {"/var/lib/dpkg/info/linux-image.postinst"}                # lo de por encima no genera nada
+        self.assertIs(self.ok(self.by_dpkg()), True)
+        self.unpacked = set()
+        for bad in ({"env": "LD_PRELOAD"}, {"path": ["/tmp"]}, {"script": ""}, {"ns": 2}):
+            links = self.by_unit()
+            links[1].update(bad)
+            self.assertEqual(self.ok(links), "env")
+        self.changed = {"/usr/lib/dracut/modules.d/99x/run.sh": "d"}
+        self.assertEqual(self.ok(self.by_unit()), "conf")
+        self.gate.box["conf"] = dict(self.changed)
+        self.assertIs(self.ok(self.by_unit()), True)
+
+    def written(self, nth=1, links=None, lease=True):
+        p = self.d / "initrd.img-x"
+        p.write_bytes(b"new")
+        fd = os.open(p, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        real = os.open
+        self.patch(kd.os, "open", lambda q, *a: real(str(p) if str(q).startswith("/proc/self/fd/") else q, *a))
+        self.patch(kd.os, "readlink", lambda q: str(p))
+        self.patch(kd, "lease", lambda _fd: lease)
+        self.w.writes[(1, 2)] = 1
+        self.w._written({"fd": fd, "pid": 5, "chain": links or self.by_unit(), "ino": (1, 2), "nth": nth})
+        return kd.digest(str(p)) in self.gate.box["known"]
+
+    def test_its_digest_is_sealed(self):
+        self.assertTrue(self.written())
+
+    def test_not_if_someone_else_wrote_after(self):
+        self.assertFalse(self.written(nth=0))
+        self.assertFalse(self.written(lease=False))
+        self.assertFalse(self.written(links=self.by_hand()))
+
+    def test_what_changes_inside_the_window_is_accepted_and_named(self):
+        conf = "/etc/kdump.conf"
+        self.gate.box["conf"], self.changed = {conf: "old"}, {conf: "old"}
+        self.gate.window = ("ana", 1000, 7)
+        self.w.window_opened()
+        self.changed = {conf: "new"}
+        self.assertEqual(self.w._conf_ok(UNIT, self.gate.box, self.gate.window), {conf})
+        self.assertEqual(self.gate.box["conf"], {})                     # el fichero no existe aquí: no se guarda
+        self.assertEqual([(e["how"], e["files"]) for e in self.gate.events], [("window", [conf])])
+
+    def test_what_had_changed_before_the_window_is_not(self):
+        conf = str(self.d / "kdump.conf")
+        Path(conf).write_text("x")
+        self.gate.box["conf"], self.changed = {conf: "old"}, {conf: "before"}
+        self.gate.window = ("ana", 1000, 7)
+        self.w.window_opened()
+        with self.assertRaises(kd.Refused):
+            self.w._conf_ok(UNIT, self.gate.box, self.gate.window)
+        self.w.window_closed()
+        self.assertEqual(self.gate.box["conf"], {conf: "old"})
+        self.w.accept()                                                 # con --kdump, sí
+        self.assertEqual(self.gate.box["conf"], {conf: "before"})
+
+    def test_at_the_end_of_the_window(self):
+        conf = str(self.d / "kdump.conf")
+        Path(conf).write_text("x")
+        self.w.window_opened()
+        self.changed = {conf: "new"}
+        self.w.window_closed()
+        self.assertEqual(self.gate.box["conf"], {conf: "new"})
+        self.assertIsNone(self.w.snap)
+
+    def test_the_first_time(self):
+        self.patch(kd.Watch, "current_initrds", lambda w: {"sha": "/boot/i"})
+        self.gate.box = {}
+        self.w._adopt_first()
+        self.assertEqual(self.gate.box["known"]["sha"]["path"], "/boot/i")
+        self.assertEqual(self.gate.events[0]["how"], "first")
+        self.w._adopt_first()
+        self.assertEqual(len(self.gate.events), 1)
+        for box in (None, False):                                       # sin poder comprobar el estado, no se avala nada
+            self.gate.box = box
+            self.w._adopt_first()
+            self.assertIs(self.gate.box, box)
+
+
+class Reader(Case):
+    """El lector: contesta al momento a todos menos al kexec que se comprueba, y a ese, pasado su plazo."""
+
+    def setUp(self):
+        super().setUp()
+        self.w = kd.Watch(Gate({"v": 1}))
+        self.w.exes = {EXE: b"key"}
+        self.answered = []
+        self.patch(self.w, "_allow", lambda efd: self.answered.append(efd))
+        self.exe = {30: EXE, 40: (8, 40)}
+        self.patch(kd, "_exe_id", lambda pid: self.exe.get(pid))
+        self.patch(kd, "_stat", lambda pid: (1, 300))
+        self.patch(kd, "chain", lambda pid: [{"pid": pid}])
+        self.name = "vmlinuz"
+        self.patch(kd.Watch, "_is_initrd", staticmethod(lambda efd: "initr" in self.name))
+
+    def test_everybody_else_goes_on(self):
+        self.w._event(kd.FAN_OPEN_PERM, 5, 40)
+        self.w._event(kd.FAN_OPEN_PERM, 6, os.getpid())
+        self.assertEqual((self.answered, len(self.w.jobs)), ([5, 6], 0))
+
+    def test_the_packages_kexec_waits(self):
+        self.w._event(kd.FAN_OPEN_PERM, 5, 30)
+        self.w._event(kd.FAN_OPEN_PERM, 6, 30)
+        self.assertEqual((self.answered, len(self.w.jobs)), ([], 1))
+        self.w._settle((30, 300))
+        self.assertEqual(self.answered, [5, 6])
+        self.w._event(kd.FAN_OPEN_PERM, 7, 30)                           # ya tiene respuesta: lo demás, al momento
+        self.assertEqual(self.answered, [5, 6, 7])
+
+    def test_not_for_ever(self):
+        self.w._event(kd.FAN_OPEN_PERM, 5, 30)
+        self.w._overdue(time.monotonic() + kd.HOLD_S - 1)
+        self.assertEqual(self.answered, [])
+        self.w._overdue(time.monotonic() + kd.HOLD_S + 1)
+        self.assertEqual(self.answered, [5])
+        self.assertEqual(self.w.explain(30)["why_not"], "late")
+
+    def test_a_failure_holds_nobody(self):
+        self.patch(kd, "_exe_id", mock.Mock(side_effect=ValueError))
+        self.w._event(kd.FAN_OPEN_PERM, 5, 30)
+        self.assertEqual(self.answered, [5])
+
+    def test_who_wrote_an_initramfs(self):
+        self.name = "initrd.img-6.new"
+        self.w._event(kd.FAN_OPEN_PERM, 5, 40)
+        fds = []
+        for _ in range(3):
+            fds.append(os.open(self.d, os.O_RDONLY))
+            self.w._event(kd.FAN_CLOSE_WRITE, fds[-1], 40)
+        for fd in fds:
+            self.addCleanup(os.close, fd)
+        jobs = list(self.w.jobs)
+        self.assertEqual([j["nth"] for j in jobs], [1, 2, 3])
+        self.assertEqual(jobs[0]["chain"], [{"pid": 40}])
+        self.assertEqual(self.w.writes[jobs[0]["ino"]], 3)
+
+
+class Keeper(Case):
+    """Lo que el gate da a quien comprueba, y lo que hace al abrirse y cerrarse la ventana de módulos."""
+
+    def keeper(self, **kw):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lock, k.state_lock, k.events, k.auth = threading.Lock(), threading.RLock(), [], {}
+        k.mod_unlocked_until, k.sec, k.mg = 0.0, None, None
+        k.__dict__.update(kw)
+        return k
+
+    def secrets(self, anchors=True):
+        got: dict = {}
+        s = mock.Mock(fds={"anchors": 5 if anchors else None})
+        s.anchors = lambda: dict(got)
+        s.anchor_put = lambda kind, aux, aid, at, digest, only=False: got.update({(kind, aux, aid): (at, digest)})
+        return s
+
+    def test_the_turn_of_this_boot_outlives_the_gate(self):
+        sec = self.secrets()
+        k = self.keeper(sec=sec)
+        self.assertTrue(k.kdump_turn())
+        k.kdump_done()
+        self.assertFalse(k.kdump_turn())
+        self.assertFalse(self.keeper(sec=sec).kdump_turn())                        # el gate siguiente de este arranque
+        self.assertTrue(self.keeper(sec=self.secrets()).kdump_turn())              # otro arranque: otro conjunto
+        self.assertFalse(self.keeper().kdump_turn())                               # sin conjunto, con la ventana
+        for loaded, turn in ((False, True), (True, False), (None, False)):
+            with mock.patch.object(m, "crash_kernel", lambda loaded=loaded: (loaded, True)):
+                self.assertIs(self.keeper(sec=self.secrets(anchors=False)).kdump_turn(), turn)
+
+    def test_the_accepted_files_come_from_a_checked_state(self):
+        self.assertEqual(self.keeper().kdump_box(), {})
+        self.assertIsNone(self.keeper(_auth_recheck={}).kdump_box())
+        self.assertIs(self.keeper(_state_unverified=True).kdump_box(), False)
+        self.assertEqual(self.keeper(auth={"kdump": {"v": 1}}, _state_unverified=True).kdump_box(), {"v": 1})
+
+    def window(self, ident=(1000, 7), **req):
+        k = self.keeper()
+        self.addCleanup(lambda: None)
+        with mock.patch.object(selfprotect, "_session_of", lambda *a: ident), \
+                mock.patch.object(selfprotect, "_session_anchor", lambda *a: {"anchor": [5, 6]}), \
+                mock.patch.object(m, "_first_line", lambda p: "0"):
+            k.mod_unlocked_until = time.time() + 60
+            return k, k._window_opened(req, 9)
+
+    def test_whose_window_it_is(self):
+        k, out = self.window()
+        self.assertEqual(out, {"session": True})
+        self.assertEqual((k.mod_window["loginuid"], k.mod_window["ses"], k.mod_window["anchor"]), (1000, 7, [5, 6]))
+        self.assertEqual(k.kdump_window(), (None, 1000, 7))
+        k, out = self.window(ident=None)
+        self.assertEqual((out, k.mod_window, k.kdump_window()), ({"session": False}, None, (None, None, None)))
+        k.mod_unlocked_until = 0.0
+        self.assertIsNone(k.kdump_window())
+
+    def test_accepting_the_kdump_files(self):
+        asked = []
+        k = self.keeper(kd=mock.Mock(ask=asked.append))
+        with mock.patch.object(selfprotect, "_session_of", lambda *a: None):
+            self.assertTrue(k._window_opened({"kdump": True}, 9)["kdump"])
+            self.assertEqual(asked, ["opened", "accept"])
+            with mock.patch.object(kd, "present", lambda: False):
+                self.assertFalse(self.keeper()._window_opened({"kdump": True}, 9)["kdump"])
+
+    def closing(self, loaded="1", before=False, keep=False, down=False):
+        k = self.keeper(kexec_open=True, kexec_before=before, kexec_keep=keep)
+        with mock.patch.object(m, "_first_line", lambda p: loaded), \
+                mock.patch.object(selfprotect, "shutting_down", lambda: down):
+            k._window_kernel()
+        return k
+
+    def test_what_was_loaded_in_the_window(self):
+        self.assertEqual([(e["action"], e["keep"]) for e in self.closing().events], [("self_kexec_left", False)])
+        self.assertTrue(self.closing(keep=True).events[0]["keep"])
+        for kw in ({"loaded": "0"}, {"before": True}):
+            k = self.closing(**kw)
+            self.assertEqual((k.events, k.kexec_open), ([], False))
+        for down in (True, None):                                       # se reinicia con él: si se cancela, otra vez
+            k = self.closing(down=down)
+            self.assertEqual((k.events, k.kexec_open), ([], True))
+        k = self.keeper(kexec_open=True, mod_unlocked_until=time.time() + 60)
+        k._window_kernel()
+        self.assertTrue(k.kexec_open)
+
+    def left(self, unload=True, still="0", at=None, window=0, **kw):
+        ran = []
+        with mock.patch.object(kd, "unload_kexec", lambda: ran.append(1) or unload), \
+                mock.patch.object(m, "_first_line", lambda p: still), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req: {"mod_unlocked_until": window}):
+            f, = selfprotect.findings([{"action": "self_kexec_left", "at": at or time.time(), **kw}])
+        return f, bool(ran)
+
+    def test_the_guard_unloads_it(self):
+        f, ran = self.left()
+        self.assertEqual((ran, f["sev"], f["kind"]), (True, "med", "kernel_code_load"))
+        self.assertIn("--keep-kexec", f["why"])
+        f, ran = self.left(unload=False, still="1")
+        self.assertEqual((ran, f["sev"]), (True, "high"))
+        f, ran = self.left(keep=True, still="1")
+        self.assertEqual((ran, f["sev"]), (False, "med"))
+        self.assertFalse(self.left(at=time.time() - 9999, still="1")[1])            # de hace rato
+        self.assertFalse(self.left(window=time.time() + 60, still="1")[1])          # hay otra ventana abierta
+
+    def gone(self, states, down=False, told=False, window=0.0):
+        k = self.keeper(mod_unlocked_until=window)
+        clock = [100.0]
+        with mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]), \
+                mock.patch.object(selfprotect, "shutting_down", lambda: down):
+            for s in states:
+                with mock.patch.object(m, "crash_kernel", lambda s=s: (s, True)):
+                    k._crash_kernel_gone()
+                if told:
+                    k.crash_told = clock[0]
+                clock[0] += selfprotect.CRASH_GONE_S / 2
+        return k.events
+
+    def test_the_crash_kernel_is_gone(self):
+        e, = self.gone([True, False, False, False, False, False])
+        self.assertEqual((e["kind"], e["action"], e["pid"]), ("kdump_unload", "kernel_code", None))
+        self.assertNotIn("window", e)
+        self.assertEqual(self.gone([True, False, False, False], window=time.time() + 60)[0]["window"], "open")
+        self.assertEqual(self.gone([False] * 5), [])
+        self.assertEqual(self.gone([True, False, True, True, True]), [])            # se cargó otra vez
+        self.assertEqual(self.gone([True, None, None, None]), [])
+        self.assertEqual(self.gone([True, False, False, False], down=True), [])     # un apagado
+        self.assertEqual(self.gone([True, False, False, False], told=True), [])     # ya lo contó quien vio la llamada
+
+    def test_what_the_gate_adds_to_what_the_kernel_saw(self):
+        k = self.keeper(kd=mock.Mock(explain=lambda pid: {"why_not": "late", "what": ""} if pid == 5 else
+                                     {"unit": UNIT, "exe": "/x", "kernel": "/k", "initrd": "/i"}), mod_window=None)
+        self.assertEqual(k._kexec_context({"kind": "kdump", "pid": 5}), {"why_not": "late", "what": ""})
+        self.assertEqual(k._kexec_context({"kind": "kdump", "pid": 6}),
+                         {"kdump_unit": UNIT, "kdump_exe": "/x", "kernel": "/k", "initrd": "/i"})
+        self.assertEqual(k._kexec_context({"kind": "module", "pid": 6, "window": "other"}), {"window": "none"})
+        k.mod_window = {"ses": 7}
+        self.assertEqual(k._kexec_context({"kind": "module", "pid": 6, "window": "other"}), {})
+        with mock.patch.object(selfprotect, "shutting_down", lambda: True):
+            self.assertEqual(k._kexec_context({"kind": "kdump_unload", "pid": 6}), {"shutdown": True})
+        k.mod_unlocked_until = time.time() + 60
+        self.assertEqual(k._kexec_context({"kind": "kdump_unload", "pid": 6}), {"window": "open"})
+
+    def test_when_it_looks(self):
+        made = []
+
+        class Fake:
+            why, exes = None, {EXE: b"k"}
+
+            def __init__(self, gate):
+                made.append(self)
+                self.stop_ev, self.stopped = threading.Event(), False
+
+            def start(self):
+                return True
+
+            def stop(self):
+                self.stopped = True
+        mg = mock.Mock(kexec_all=True, kdump_ready=True, exe_keys=set())
+        k = self.keeper(mg=mg, retry={"kdump": selfprotect.Backoff()})
+        with mock.patch.object(kd, "Watch", Fake), mock.patch.object(kd, "present", lambda: here[0]), \
+                mock.patch.object(m, "crash_kernel", lambda: (False, True)):
+            here = [False]
+            k._sync_kdump("enforce")
+            self.assertEqual(made, [])
+            here[0] = True
+            k._sync_kdump("enforce")
+            k._sync_kdump("enforce")
+            self.assertEqual(len(made), 1)
+            mg.kexec_exe.assert_called_once_with({b"k"})
+            mg.kexec_all = False                                        # sin la autoprotección
+            k._sync_kdump("enforce")
+            self.assertTrue(made[0].stopped)
+            self.assertIsNone(k.kd)
+
+
+class Kernel(Case):
+    def test_giving_and_taking_the_identity(self):
+        g = m.ModGuard.__new__(m.ModGuard)
+        g.kdump_fd, g.kexe_fd = 8, 9
+        with mock.patch.object(b, "map_update") as up, mock.patch.object(b, "map_delete") as gone, \
+                mock.patch.object(b, "map_items", lambda *a: {b"old": b""}):
+            g.kdump_allow(30, 300, 5, (21, 5), (22, 6), True)
+            g.kdump_forget(30, 300)
+            g.kexec_exe([b"new"])
+        key = b.ident_key(30, 300)
+        self.assertEqual(up.call_args_list[0].args[:2], (8, key))
+        self.assertEqual(m.struct.unpack("<QQQQII", up.call_args_list[0].args[2]), (5, 1, 21, 22, 5, 6))
+        self.assertEqual([c.args for c in gone.call_args_list], [(8, key), (9, b"old")])
+
+    def test_here_or_not(self):
+        with mock.patch.object(m, "crash_kernel", lambda: (False, False)):
+            self.assertFalse(kd.present())
+        with mock.patch.object(m, "crash_kernel", lambda: (False, True)), \
+                mock.patch.object(kd, "UNIT_DIRS", (str(self.d),)):
+            self.assertFalse(kd.present())
+            (self.d / UNIT).write_text("")
+            self.assertTrue(kd.present())
+
+
+class Files(Case):
+    def test_digest(self):
+        p = self.d / "x"
+        p.write_bytes(b"abc")
+        want = kd.hashlib.sha256(b"abc").hexdigest()
+        self.assertEqual(kd.digest(str(p)), want)
+        with contextlib.closing(open(p, "rb")) as f:
+            self.assertEqual(kd.digest(f.fileno()), want)
+            os.fstat(f.fileno())                                        # sigue abierto
+        self.assertIsNone(kd.digest(str(self.d)))
+        self.assertIsNone(kd.digest(str(self.d / "no")))
+
+    def test_what_has_to_be_accepted(self):
+        a, c, ln = self.d / "a", self.d / "c", self.d / "l"
+        a.write_text("a")
+        c.write_text("c")
+        ln.symlink_to(a)
+        self.patch(kd, "packaged", lambda paths: {p: p == str(a) for p in paths})
+        self.assertEqual(kd.unproven([str(a), str(c), str(ln)]), {str(c): kd.digest(str(c)), str(ln): f"-> {a}"})
+
+
+if __name__ == "__main__":
+    unittest.main()

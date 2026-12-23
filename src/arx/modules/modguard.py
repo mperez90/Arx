@@ -15,8 +15,9 @@ Un rootkit de kernel entra como módulo (Diamorphine, Reptile, Singularity) o ca
      cada carga de un módulo o de un kernel para kexec: quién (proceso, cuenta, sesión) y qué se decidió. Desde una
      SESIÓN interactiva (user.slice: una shell, sudo dentro de ella) se niega salvo que abras una ventana con tu palabra
      (`arx protect modules unlock 10m`); un servicio (dockerd), las cargas que pide el propio kernel y el arranque, no.
-     Con la autoprotección puesta, un kernel para kexec pide esa ventana a todos, también a un servicio (0.1.2): lo
-     único que pasa sin ella es el kernel de volcado (kdump) que carga un servicio al arrancar, si aún no hay ninguno.
+     La ventana es de la sesión que la abrió: lo que carga otra se niega igual (0.1.2). Con la autoprotección puesta,
+     un kernel para kexec la pide a todos, también a un servicio: lo único que pasa sin ella, una vez por arranque, es
+     el kernel de volcado que carga el kdump de la distribución, comprobado por su identidad (kdumpid).
      Un tercer programa, en `kernel_module_request`, solo apunta: qué módulo se pidió al abrir una familia de red o un
      protocolo, y quién lo pidió (kdoors lo convierte en aviso si aquí no se había cargado nunca).
   3. **Los programas de Arx no se sueltan:** un tercero en el gancho `bpf` niega a todo lo que no es Arx pedir un
@@ -46,22 +47,30 @@ THIRD_PARTY_DIRS = ("updates", "extra", "misc", "dkms", "weak-updates")
 READING_MODULE, READING_KEXEC_IMAGE, READING_KEXEC_INITRAMFS = 2, 3, 4
 READING_MODULE_COMPRESSED = 7   # Linux 7: un .ko.xz o .ko.zst que descomprime el propio núcleo se lee con su clase
 KIND_MODULE, KIND_KEXEC, KIND_KDUMP = 1, 2, 3   # el 3, un kernel de volcado (se carga con KEXEC_ON_CRASH)
-KIND_NAME = {KIND_MODULE: "module", KIND_KEXEC: "kexec", KIND_KDUMP: "kdump"}
+KIND_UNLOAD, KIND_KEXEC_MEM = 4, 5              # descargar el de volcado; tocar la memoria del kexec que lo carga
+KIND_NAME = {KIND_MODULE: "module", KIND_KEXEC: "kexec", KIND_KDUMP: "kdump", KIND_UNLOAD: "kdump_unload",
+             KIND_KEXEC_MEM: "kexec_mem"}
 HOOKS = {"read": "bpf_lsm_kernel_read_file", "load": "bpf_lsm_kernel_load_data", "bpf": "bpf_lsm_bpf",
-         "request": "bpf_lsm_kernel_module_request"}
+         "request": "bpf_lsm_kernel_module_request", "ptrace": "bpf_lsm_ptrace_access_check"}
+HOOK_ARGS = {"read": ("id", "file"), "load": ("id",), "bpf": ("cmd", "attr"), "request": ("kmod_name",),
+             "ptrace": ("mode", "child")}
+PTRACE_MODE_ATTACH = 2
 BPF_PROG_GET_FD_BY_ID, BPF_MAP_GET_FD_BY_ID, BPF_LINK_GET_FD_BY_ID = 13, 14, 30
 OBJ_PROG, OBJ_MAP, OBJ_LINK = 1, 2, 3
 BPF_MAP_TYPE_LRU_HASH = 9
 HELPER_CURRENT_TASK_BTF = 158
 HELPER_PROBE_READ_KERNEL_STR = 115
-DECIDED = {0: "allowed", 1: "denied", 2: "observed", 3: "window"}
+DECIDED = {0: "allowed", 1: "denied", 2: "observed", 3: "window", 4: "verified"}
 MAX_LOG = 1024
 MAX_IDS = 512
+MAX_WINDOWS, MAX_KDUMP = 16, 8
+WINDOW_SLACK_NS = 500_000_000
 LOG_VALUE = 56          # n, kind|via<<8, decision, uid_gid, cgroup de 2º nivel (user-UID.slice), comm[16]
-STATE_VALUE = 40        # ventana (hasta), enforce, cgroup de user.slice, banderas, kdump del arranque (hasta)
+STATE_VALUE = 40        # ventana (hasta), enforce, cgroup de user.slice, banderas, ¿puede aún el kdump del arranque?
 UNLOCK_MAX_MIN = 60
-# 0.1.2: kdump carga su kernel al arrancar, y rehacer su initramfs la primera vez lleva minutos
-KDUMP_BOOT_S = 900
+# 0.1.2: el kexec que kdumpid comprobó: hasta cuándo, ¿con la ventana abierta?, y los inodos y dispositivos del kernel y
+# del initramfs que comprobó. Su clave, la identidad del proceso (bpflsm.ident_key)
+KDUMP_VALUE = 40
 KEXEC_SYS = ("/sys/kernel/kexec_crash_loaded", "/sys/kernel/kexec_crash_size")
 KEXEC_LOADED = "/sys/kernel/kexec_loaded"
 HELPER_TASK_PT_REGS = 175
@@ -184,19 +193,32 @@ def apply_signed(cfg: dict | None, path: str = SIG_PARAM, check=blockers) -> dic
 # ── los programas del núcleo ──────────────────────────────────────────────────
 def offsets(btf: b.BTF) -> dict | None:
     from arx.modules import kbrake
-    out = {"hooks": {}, "arg": {}, "loginuid": btf.member("task_struct", "loginuid")}
+    out = {"hooks": {}, "arg": {}, "loginuid": btf.member("task_struct", "loginuid"),
+           "sessionid": btf.member("task_struct", "sessionid")}
     for hook, func in HOOKS.items():
         tid = btf.find(btf.KIND_FUNC, func)
         params = kbrake.func_params(btf, func) or []
-        want = {"read": "id", "load": "id", "bpf": "cmd", "request": "kmod_name"}[hook]
-        if tid is None or want not in params or (hook == "bpf" and "attr" not in params):
+        want = HOOK_ARGS[hook]
+        if tid is None or not set(want) <= set(params):
             continue
         out["hooks"][hook] = tid
-        out["arg"][hook] = params.index(want)
-        if hook == "bpf":
-            out["arg"]["attr"] = params.index("attr")
+        out["arg"][hook] = params.index(want[0])
+        for extra in want[1:]:
+            out["arg"][extra] = params.index(extra)
     out["kexec"] = kexec_regs(btf)
+    out["ident"] = kdump_offsets(btf)
     return out if {"read", "load"} <= set(out["hooks"]) else None
+
+
+def kdump_offsets(btf: b.BTF) -> dict | None:
+    """Lo que hace falta para reconocer en el núcleo al kexec que kdumpid comprobó: quién es, qué ejecutable corre y qué
+    fichero lee. None si falta algo (entonces kdump, como todos, con la ventana)."""
+    out = {"group_leader": btf.member("task_struct", "group_leader"), "mm": btf.member("task_struct", "mm"),
+           "start": btf.member("task_struct", "start_boottime") or btf.member("task_struct", "real_start_time"),
+           "exe_file": btf.member("mm_struct", "exe_file"), "f_inode": btf.member("file", "f_inode"),
+           "i_ino": btf.member("inode", "i_ino"), "i_sb": btf.member("inode", "i_sb"),
+           "s_dev": btf.member("super_block", "s_dev")}
+    return None if None in out.values() else {**out, "i_generation": btf.member("inode", "i_generation")}
 
 
 def kexec_regs(btf: b.BTF, machine: str | None = None) -> dict | None:
@@ -221,7 +243,8 @@ def kexec_regs(btf: b.BTF, machine: str | None = None) -> dict | None:
 
 def _kexec_kind(off: dict) -> list:
     """Qué carga: r9 = KIND_KDUMP si las banderas de la propia llamada dicen que es el kernel de volcado. Descargar uno
-    (kexec_load sin segmentos) no mete código en el kernel: «allow», como con kexec_file_load, que no pasa por aquí."""
+    (kexec_load sin segmentos) no mete código en el kernel y pasa; el de volcado, con la autoprotección puesta, se
+    apunta (KIND_UNLOAD). Con kexec_file_load no pasa por aquí: lo ve el gate en /sys/kernel/kexec_crash_loaded."""
     k = off.get("kexec")
     if k is None:
         return []
@@ -229,8 +252,14 @@ def _kexec_kind(off: dict) -> list:
             b.mov_reg(1, 0), b.call(HELPER_TASK_PT_REGS), ("jeq_imm", 0, 0, "ktyped"),
             (b.ldx_w if k["nr_size"] == 4 else b.ldx_dw)(2, 0, k["nr"]),
             ("jeq_imm", 2, k["file_nr"], "kfile"), ("jne_imm", 2, k["load_nr"], "ktyped"),
-            b.ldx_dw(3, 0, k["load_segs"]), ("jeq_imm", 3, 0, "allow"),
-            b.ldx_dw(3, 0, k["load_flags"]), b.and_imm(3, KEXEC_ON_CRASH), ("jeq_imm", 3, 0, "ktyped"),
+            b.ldx_dw(2, 0, k["load_segs"]),
+            b.ldx_dw(3, 0, k["load_flags"]), b.and_imm(3, KEXEC_ON_CRASH),
+            ("jne_imm", 2, 0, "ksegs"),
+            ("jeq_imm", 3, 0, "allow"),
+            b.ldx_dw(2, 7, 24), b.and_imm(2, BPF_F_KEXEC), ("jeq_imm", 2, 0, "allow"),
+            b.mov_imm(9, KIND_UNLOAD), ("ja", "record"),
+            "ksegs",
+            ("jeq_imm", 3, 0, "ktyped"),
             b.mov_imm(9, KIND_KDUMP), ("ja", "ktyped"),
             "kfile",
             b.ldx_dw(3, 0, k["file_flags"]), b.and_imm(3, KEXEC_FILE_ON_CRASH), ("jeq_imm", 3, 0, "ktyped"),
@@ -238,33 +267,126 @@ def _kexec_kind(off: dict) -> list:
             "ktyped"]
 
 
-def _kexec_branch(off: dict, lu: int | None) -> list:
+def _own_window(off: dict, win_fd: int | None, at: int, state_reg: int, yes: str, no: str) -> list:
+    """A `yes` si hay una ventana de tu palabra abierta y quien corre es de la sesión que la abrió (su loginuid y su
+    sesión de auditoría, que pone el kernel al entrar: en `win`, hasta cuándo); si no, a `no`. Usa r0-r5 y [r10+at, +8).
+    Donde el kernel no tiene sesiones de auditoría, la ventana abierta vale para todas."""
+    if win_fd is None or off.get("loginuid") is None or off.get("sessionid") is None:
+        return [b.call(b.HELPER_KTIME), b.ldx_dw(3, state_reg, 0), ("jgt_reg", 3, 0, yes), ("ja", no)]
+    return [b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, no),
+            b.ldx_w(1, 0, off["loginuid"]), b.stx_w(10, 1, at),
+            b.ldx_w(1, 0, off["sessionid"]), b.stx_w(10, 1, at + 4),
+            b.ld_map_fd(1, win_fd), b.mov_reg(2, 10), b.add_imm(2, at), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, no),
+            b.ldx_dw(1, 0, 0), b.stx_dw(10, 1, at),
+            b.call(b.HELPER_KTIME), b.ldx_dw(3, 10, at), ("jgt_reg", 3, 0, yes), ("ja", no)]
+
+
+# la pila de load_program, por debajo de lo que se apunta: lo de bpflsm._exe_in en [-104, -88), quién corre, el contexto
+# y la clave de su ventana
+AT_IDENT, AT_CTX, AT_WIN = -128, -136, -144
+
+
+def _kdump_checked(hook: str, off: dict, kdump_fd: int, exes_fd: int) -> list:
+    """El kexec del kdump de la distribución que kdumpid comprobó (`kdump`: su tgid y su comienzo), mientras le dure, si
+    sigue corriendo el kexec del paquete (`exes`), le toca (la vez del arranque, [r7+32], o con la ventana abierta) y,
+    cuando el kernel lee los ficheros él mismo, son los comprobados. A «record» con r6 = 4, o a «kdeny». Con kexec_load
+    vale una vez; con kexec_file_load, hasta que acabe (kexec -a prueba esa y después la otra)."""
+    i = off["ident"]
+    same = [] if hook != "read" else [
+        b.ldx_dw(1, 10, AT_CTX), b.ldx_dw(5, 1, 8 * off["arg"]["read"]), b.ldx_dw(1, 1, 8 * off["arg"]["file"]),
+        ("jeq_imm", 1, 0, "kdeny"),
+        b.ldx_dw(1, 1, i["f_inode"]), ("jeq_imm", 1, 0, "kdeny"),
+        b.ldx_dw(2, 1, i["i_ino"]), b.ldx_dw(3, 1, i["i_sb"]), ("jeq_imm", 3, 0, "kdeny"),
+        b.ldx_w(3, 3, i["s_dev"]),
+        ("jeq_imm", 5, READING_KEXEC_INITRAMFS, "kinitrd"),
+        b.ldx_dw(4, 6, 16), ("jne_reg", 2, 4, "kdeny"), b.ldx_w(4, 6, 32), ("jne_reg", 3, 4, "kdeny"), ("ja", "kgood"),
+        "kinitrd",
+        b.ldx_dw(4, 6, 24), ("jne_reg", 2, 4, "kdeny"), b.ldx_w(4, 6, 36), ("jne_reg", 3, 4, "kdeny"),
+        "kgood"]
+    once = [] if hook == "read" else [
+        b.ld_map_fd(1, kdump_fd), b.mov_reg(2, 10), b.add_imm(2, AT_IDENT), b.call(b.HELPER_MAP_DELETE)]
+    return [*([("jne_imm", 9, KIND_KDUMP, "kdeny")] if off.get("kexec") is not None else []),
+            *b.current_ident(i, AT_IDENT, task_btf=True),
+            b.ld_map_fd(1, kdump_fd), b.mov_reg(2, 10), b.add_imm(2, AT_IDENT), b.call(b.HELPER_MAP_LOOKUP),
+            ("jeq_imm", 0, 0, "kdeny"),
+            b.mov_reg(6, 0),
+            b.call(b.HELPER_KTIME), b.ldx_dw(3, 6, 0), ("jgt_reg", 3, 0, "klive"), ("ja", "kdeny"),
+            "klive",
+            b.ldx_dw(2, 6, 8), ("jne_imm", 2, 0, "kturn"),
+            b.ldx_dw(2, 7, 32), ("jeq_imm", 2, 0, "kdeny"),
+            "kturn",
+            b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "kdeny"),
+            *b._exe_in(i, 0, exes_fd, "kdeny"),
+            *same, *once,
+            b.mov_imm(6, 4), ("ja", "record")]
+
+
+def _kexec_branch(hook: str, off: dict, win_fd: int | None, kdump_fd: int | None, exes_fd: int | None) -> list:
     """0.1.2: un kernel para kexec con la autoprotección puesta (BPF_F_KEXEC en el estado). Lo mismo para todos (una
-    sesión, un servicio, una unidad de systemd-run, un contenedor): negado sin la ventana de una cuenta. Pasa sin ella el
-    kernel de volcado que un servicio carga al arrancar mientras no haya otro ([r7+32]: hasta cuándo; 0, ya no). Donde
-    no se puede leer cuál es (_kexec_kind), vale lo del estado. Sigue en «record» con r6 = la decisión."""
-    k = off.get("kexec")
-    boot = [] if lu is None else [                                # el de volcado, al arrancar y de un servicio
-        *([("jne_imm", 9, KIND_KDUMP, "kdeny")] if k is not None else []),
-        b.call(b.HELPER_KTIME), b.ldx_dw(3, 7, 32), ("jgt_reg", 3, 0, "kboot"), ("ja", "kdeny"),
-        "kboot",
-        b.call(HELPER_CURRENT_TASK_BTF), ("jeq_imm", 0, 0, "kdeny"),
-        b.ldx_w(2, 0, lu), b.add_imm(2, 1), kbrake_lsh(2, 32), b.rsh_imm(2, 32), ("jne_imm", 2, 0, "kdeny"),
-        b.mov_imm(1, 1), b.call(b.HELPER_ANCESTOR_CGROUP), b.ldx_dw(3, 7, 16), ("jeq_reg", 0, 3, "kdeny"),
-        b.mov_imm(6, 0), ("ja", "record")]
+    sesión, un servicio, una unidad de systemd-run, un contenedor): negado salvo a la sesión que abrió la ventana de una
+    cuenta. Pasa sin ella el kernel de volcado del kdump de la distribución, por su identidad (_kdump_checked). Sigue en
+    «record» con r6 = la decisión."""
+    checked = kdump_fd is not None and exes_fd is not None and off.get("ident") is not None
     return ["kexec",
-            b.call(b.HELPER_KTIME), b.ldx_dw(3, 7, 0),
-            b.mov_imm(6, 3), ("jgt_reg", 3, 0, "record"),        # dentro de la ventana de tu palabra
-            *boot,
+            *_own_window(off, win_fd, AT_WIN, 7, "kwin", "kother"),
+            "kwin", b.mov_imm(6, 3), ("ja", "record"),
+            "kother",
+            *(_kdump_checked(hook, off, kdump_fd, exes_fd) if checked else []),
             "kdeny", b.mov_imm(6, 1), ("ja", "record")]
 
 
-def load_program(hook: str, off: dict, state_fd: int, log_fd: int) -> bytes:
+def _record(log_fd: int) -> list:
+    """Apunta en `log` (por tgid) lo que se decidió: r6 la decisión, r8 cómo, r9 qué. Usa la pila en [-72, -4)."""
+    return [
+        "record",
+        b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, -8),
+        b.ld_map_fd(1, log_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
+        b.mov_imm(1, 1),
+        ("jeq_imm", 0, 0, "fresh"),
+        b.ldx_dw(1, 0, 0), b.add_imm(1, 1),
+        "fresh",
+        b.stx_dw(10, 1, -72),
+        b.mov_reg(2, 8), kbrake_lsh(2, 8), b.mov_reg(3, 9), add_reg(2, 3), b.stx_dw(10, 2, -64),
+        b.stx_dw(10, 6, -56),
+        b.call(b.HELPER_UID_GID), b.stx_dw(10, 0, -48),
+        b.mov_imm(1, 2), b.call(b.HELPER_ANCESTOR_CGROUP), b.stx_dw(10, 0, -40),   # la sesión, o la unidad
+        b.mov_reg(1, 10), b.add_imm(1, -32), b.mov_imm(2, 16), b.call(b.HELPER_COMM),
+        b.ld_map_fd(1, log_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
+        b.mov_reg(3, 10), b.add_imm(3, -72), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE)]
+
+
+def kexec_mem_program(off: dict, state_fd: int, exes_fd: int, log_fd: int) -> bytes:
+    """Con la autoprotección puesta y sin ventana, nadie se engancha al kexec del paquete ni toca su memoria mientras
+    corre (kexec_load le pasa al kernel lo que tiene en ella). Leer su estado (ps) no es eso."""
+    i = off["ident"]
+    return b.assemble([
+        b.ldx_dw(2, 1, 8 * off["arg"]["ptrace"]), b.and_imm(2, PTRACE_MODE_ATTACH), ("jeq_imm", 2, 0, "allow"),
+        b.ldx_dw(7, 1, 8 * off["arg"]["child"]),
+        *b._exe_in(i, 7, exes_fd, "allow"),
+        b.st_w(10, -4, 0),
+        b.ld_map_fd(1, state_fd), b.mov_reg(2, 10), b.add_imm(2, -4), b.call(b.HELPER_MAP_LOOKUP),
+        ("jeq_imm", 0, 0, "allow"),
+        b.mov_reg(7, 0),
+        b.ldx_dw(2, 7, 24), b.and_imm(2, BPF_F_KEXEC), ("jeq_imm", 2, 0, "allow"),
+        b.call(b.HELPER_KTIME), b.ldx_dw(3, 7, 0), ("jgt_reg", 3, 0, "allow"),
+        b.mov_imm(6, 1), b.mov_imm(8, 0), b.mov_imm(9, KIND_KEXEC_MEM),
+        *_record(log_fd),
+        b.mov_imm(0, -b.EPERM),
+        b.exit_(),
+        "allow",
+        b.mov_imm(0, 0),
+        b.exit_()])
+
+
+def load_program(hook: str, off: dict, state_fd: int, log_fd: int, win_fd: int | None = None,
+                 kdump_fd: int | None = None, exes_fd: int | None = None) -> bytes:
     """r6 = decisión, r7 = estado, r8 = cómo (1 fichero, 2 memoria), r9 = qué (1 módulo, 2 kexec, 3 kexec de volcado).
     De una sesión es quien está en user.slice o quien nació de un inicio de sesión (loginuid puesto: lo hereda todo lo
     que sale de él aunque se mueva de cgroup, cron y at incluidos); un servicio que arranca systemd y lo que pide el
-    propio kernel no lo tienen. Se anota todo salvo lo que pide el kernel (sin cgroup de servicio ni sesión). Un kernel
-    para kexec, con BPF_F_KEXEC en el estado, va por su rama (_kexec_branch)."""
+    propio kernel no lo tienen. Se anota todo salvo lo que pide el kernel (sin cgroup de servicio ni sesión). La ventana
+    de tu palabra, solo para la sesión que la abrió (`win`). Un kernel para kexec, con BPF_F_KEXEC en el estado, va por
+    su rama (_kexec_branch)."""
     arg = 8 * off["arg"][hook]
     via = 1 if hook == "read" else 2
     lu = off.get("loginuid")
@@ -284,6 +406,7 @@ def load_program(hook: str, off: dict, state_fd: int, log_fd: int) -> bytes:
             ("jeq_imm", 2, READING_KEXEC_INITRAMFS, "kind"),
             ("ja", "allow"),
             "kind",
+            b.stx_dw(10, 1, AT_CTX),
             b.mov_imm(8, via),
             b.st_w(10, -4, 0),
             b.ld_map_fd(1, state_fd), b.mov_reg(2, 10), b.add_imm(2, -4), b.call(b.HELPER_MAP_LOOKUP),
@@ -307,27 +430,11 @@ def load_program(hook: str, off: dict, state_fd: int, log_fd: int) -> bytes:
             b.mov_imm(6, 2),
             b.ldx_dw(2, 7, 8),
             ("jeq_imm", 2, 0, "record"),                         # solo observar
-            b.call(b.HELPER_KTIME), b.ldx_dw(3, 7, 0),
-            b.mov_imm(6, 3),
-            ("jgt_reg", 3, 0, "record"),                         # dentro de la ventana de tu palabra
-            b.mov_imm(6, 1),                                     # negado
-            ("ja", "record"),
-            *_kexec_branch(off, lu),
-            "record",
-            b.call(b.HELPER_PID_TGID), b.rsh_imm(0, 32), b.stx_w(10, 0, -8),
-            b.ld_map_fd(1, log_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
-            b.mov_imm(1, 1),
-            ("jeq_imm", 0, 0, "fresh"),
-            b.ldx_dw(1, 0, 0), b.add_imm(1, 1),
-            "fresh",
-            b.stx_dw(10, 1, -72),
-            b.mov_reg(2, 8), kbrake_lsh(2, 8), b.mov_reg(3, 9), add_reg(2, 3), b.stx_dw(10, 2, -64),
-            b.stx_dw(10, 6, -56),
-            b.call(b.HELPER_UID_GID), b.stx_dw(10, 0, -48),
-            b.mov_imm(1, 2), b.call(b.HELPER_ANCESTOR_CGROUP), b.stx_dw(10, 0, -40),   # la sesión, o la unidad
-            b.mov_reg(1, 10), b.add_imm(1, -32), b.mov_imm(2, 16), b.call(b.HELPER_COMM),
-            b.ld_map_fd(1, log_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
-            b.mov_reg(3, 10), b.add_imm(3, -72), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+            *_own_window(off, win_fd, AT_WIN, 7, "mwin", "mdeny"),
+            "mwin", b.mov_imm(6, 3), ("ja", "record"),           # dentro de la ventana de tu palabra
+            "mdeny", b.mov_imm(6, 1), ("ja", "record"),          # negado
+            *_kexec_branch(hook, off, win_fd, kdump_fd, exes_fd),
+            *_record(log_fd),
             ("jne_imm", 6, 1, "allow"),
             b.mov_imm(0, -b.EPERM),
             b.exit_(),
@@ -350,7 +457,8 @@ BPF_F_ENFORCE, BPF_F_KEXEC = 2, 4      # del estado: las cargas de BPF se niegan
 LV = -216                # el valor del registro de una carga, en la pila: [LV, LV+72) (debajo de lo de kguard.classify)
 
 
-def _load_branch(off: dict, state_fd: int, maps: dict | None, loads_fd: int, seq_fd: int) -> list:
+def _load_branch(off: dict, state_fd: int, maps: dict | None, loads_fd: int, seq_fd: int,
+                 win_fd: int | None = None) -> list:
     """La rama de BPF_PROG_LOAD (r6 = ctx). Termina en «allow» o niega."""
     lu = off.get("loginuid")
     out = ["load", *[b.st_dw(10, LV + i, 0) for i in range(0, LOADS_VALUE, 8)], b.st_dw(10, -16, 0),
@@ -383,9 +491,9 @@ def _load_branch(off: dict, state_fd: int, maps: dict | None, loads_fd: int, seq
             ("jeq_imm", 0, 0, "lrec"),
             b.mov_reg(8, 0),
             b.ldx_dw(2, 8, 24), b.and_imm(2, BPF_F_ENFORCE), ("jeq_imm", 2, 0, "lrec"),
-            b.call(b.HELPER_KTIME), b.ldx_dw(3, 8, 0),
-            b.mov_imm(7, 3), ("jgt_reg", 3, 0, "lrec"),              # dentro de la ventana de tu palabra
-            b.mov_imm(7, 1)]                                         # negado
+            *_own_window(off, win_fd, LV - 8, 8, "lwin", "ldeny"),
+            "lwin", b.mov_imm(7, 3), ("ja", "lrec"),                 # dentro de la ventana de tu palabra
+            "ldeny", b.mov_imm(7, 1)]                                # negado
     out += ["lrec",
             b.stx_dw(10, 7, LV + 48),
             b.ld_map_fd(1, loads_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
@@ -426,7 +534,7 @@ def _hold_branch(ids_fd: int, procs_fd: int, hold_fd: int) -> list:
 
 def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int, state_fd: int | None = None,
                 maps: dict | None = None, loads_fd: int | None = None, seq_fd: int | None = None,
-                hold_fd: int | None = None) -> bytes:
+                hold_fd: int | None = None, win_fd: int | None = None) -> bytes:
     """Pedir por su id un descriptor de un programa, mapa o enlace de Arx: solo Arx. Con los mapas de cargas (0.1.2),
     también cada BPF_PROG_LOAD (`_load_branch`). Con `hold_fd`, también lo que Arx está creando (_hold_branch)."""
     loads = None not in (state_fd, maps, loads_fd, seq_fd)
@@ -463,7 +571,7 @@ def bpf_program(off: dict, ids_fd: int, procs_fd: int, denied_fd: int, state_fd:
         b.st_dw(10, -24, 1),
         b.ld_map_fd(1, denied_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
         b.mov_reg(3, 10), b.add_imm(3, -24), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
-        *([("ja", "deny"), *_load_branch(off, state_fd, maps, loads_fd, seq_fd)] if loads else []),
+        *([("ja", "deny"), *_load_branch(off, state_fd, maps, loads_fd, seq_fd, win_fd)] if loads else []),
         "deny",
         b.mov_imm(0, -b.EPERM),
         b.exit_(),
@@ -597,16 +705,12 @@ class ModGuard:
             self.seq_fd = self._map(4, 8, 1, b"arx_mod_seq", b.BPF_MAP_TYPE_ARRAY)
             # 0.1.2 (Z2): lo negado mientras Arx creaba sus objetos (tgid → id pedido, veces)
             self.hold_fd = self._map(4, 8, MAX_LOG, b"arx_mod_hold", BPF_MAP_TYPE_LRU_HASH)
-            for hook in ("read", "load"):
-                try:
-                    fd, _log = b.prog_load(load_program(hook, self.off, self.state_fd, self.log_fd),
-                                           self.off["hooks"][hook], f"arx_mod_{hook}".encode())
-                except b.BpfError:   # un núcleo que no deja leer los registros desde aquí: sin distinguir kdump
-                    if self.off.get("kexec") is None:
-                        raise
-                    self.off["kexec"] = None
-                    fd, _log = b.prog_load(load_program(hook, self.off, self.state_fd, self.log_fd),
-                                           self.off["hooks"][hook], f"arx_mod_{hook}".encode())
+            # 0.1.2: de qué sesión es la ventana abierta; el kexec del kdump que kdumpid comprobó, y qué ejecutable es
+            self.win_fd = self._map(8, 8, MAX_WINDOWS, b"arx_mod_win")
+            self.kdump_fd = self._map(16, KDUMP_VALUE, MAX_KDUMP, b"arx_mod_kdump")
+            self.kexe_fd = self._map(16, 4, MAX_KDUMP, b"arx_mod_kexe")
+            self.kdump_why: str | None = None if self.off.get("ident") else tr("this kernel's BTF lacks what it needs")
+            for fd in self._load_programs():
                 self.fds.append(fd)
                 self.links.append(b.attach(fd))
             self.bpf_hook = "bpf" in self.off["hooks"]
@@ -617,7 +721,7 @@ class ModGuard:
                         raise b.BpfError(0, "sin mapas de sesión")
                     fd, _log = b.prog_load(bpf_program(self.off, self.ids_fd, self.procs_fd, self.denied_fd,
                                                        self.state_fd, self.maps.fds_dict(), self.loads_fd,
-                                                       self.seq_fd, self.hold_fd),
+                                                       self.seq_fd, self.hold_fd, self.win_fd),
                                            self.off["hooks"]["bpf"], b"arx_mod_bpf")
                     self.bpf_loads = True
                 except b.BpfError:   # sin lo de las cargas (un núcleo sin bpf_get_current_task_btf): lo de siempre
@@ -626,6 +730,16 @@ class ModGuard:
                                            self.off["hooks"]["bpf"], b"arx_mod_bpf")
                 self.fds.append(fd)
                 self.links.append(b.attach(fd))
+            if self.kdump_ready and "ptrace" in self.off["hooks"] and not self.frozen:
+                try:
+                    fd, _log = b.prog_load(kexec_mem_program(self.off, self.state_fd, self.kexe_fd, self.log_fd),
+                                           self.off["hooks"]["ptrace"], b"arx_mod_kexmem")
+                    self.fds.append(fd)
+                    self.links.append(b.attach(fd))
+                except (b.BpfError, OSError) as e:   # sin él, lo que kexec tiene en memoria no se puede dar por bueno
+                    self.kdump_why = f"{type(e).__name__}: {str(e)[:200]}"
+            elif self.kdump_ready and not self.frozen:
+                self.kdump_why = tr("this kernel has no {h} hook", h="ptrace_access_check")
             self.requests_why: str | None = None
             self.requests_on = False
             if "request" in self.off["hooks"] and not self.frozen:
@@ -652,6 +766,57 @@ class ModGuard:
             self.ids: set = set()
         self.bpf_flags = 0
         self.last_seq = 0
+        self.windows: dict[bytes, int] = {}
+
+    def _load_programs(self) -> list[int]:
+        """Los programas de leer y de cargar código. Un núcleo que no deja leer los registros de la llamada desde ahí se
+        queda sin distinguir kdump; uno que no deja comprobar a su kexec, con la ventana para él, como para todos."""
+        regs, ident = self.off.get("kexec"), self.off.get("ident")
+        tries = [(regs, ident)] + ([(None, ident)] if regs else []) + ([(regs, None)] if ident else []) + \
+            ([(None, None)] if regs and ident else [])
+        for i, (kexec, who) in enumerate(tries):
+            self.off["kexec"], self.off["ident"] = kexec, who
+            fds: list[int] = []
+            try:
+                for hook in ("read", "load"):
+                    fd, _log = b.prog_load(load_program(hook, self.off, self.state_fd, self.log_fd, self.win_fd,
+                                                        self.kdump_fd, self.kexe_fd),
+                                           self.off["hooks"][hook], f"arx_mod_{hook}".encode())
+                    fds.append(fd)
+                break
+            except b.BpfError as e:
+                b.close_fds(fds)
+                if ident and who is not None:
+                    self.kdump_why = f"{type(e).__name__}: {str(e)[:200]}"
+                if i == len(tries) - 1:
+                    raise
+        if who is not None:
+            self.kdump_why = None
+        return fds
+
+    @property
+    def kdump_ready(self) -> bool:
+        """¿Puede el núcleo reconocer al kexec del kdump de la distribución? (si no, kdump pide la ventana)"""
+        return self.off.get("ident") is not None and self.kdump_why is None
+
+    def kexec_exe(self, keys) -> None:
+        """El kexec del paquete (bpflsm.file_key de su inodo), ya comprobado: solo él puede ser el del kdump, y nadie
+        toca su memoria sin ventana."""
+        want, have = set(list(keys)[:MAX_KDUMP]), set(b.map_items(self.kexe_fd, 16, 4, MAX_KDUMP))
+        for k in have - want:
+            b.map_delete(self.kexe_fd, k)
+        for k in want - have:
+            b.map_update(self.kexe_fd, k, struct.pack("<I", 1))
+
+    def kdump_allow(self, tgid: int, ticks: int, until_ns: int, kernel: tuple[int, int], initrd: tuple[int, int],
+                    window: bool = False) -> None:
+        """Ese proceso (tgid y comienzo) puede cargar el kernel de volcado hasta `until_ns` (reloj monótono), con ese
+        kernel y ese initramfs ((inodo, dispositivo del kernel)); con `window`, aunque ya no sea la vez del arranque."""
+        b.map_update(self.kdump_fd, b.ident_key(tgid, ticks),
+                     struct.pack("<QQQQII", int(until_ns), int(bool(window)), kernel[0], initrd[0], kernel[1], initrd[1]))
+
+    def kdump_forget(self, tgid: int, ticks: int) -> None:
+        b.map_delete(self.kdump_fd, b.ident_key(tgid, ticks))
 
     def _map(self, k: int, v: int, n: int, name: bytes, kind: int = b.BPF_MAP_TYPE_HASH, flags: int = 0) -> int:
         fd = b.map_create(k, v, n, name, kind, flags=flags)
@@ -662,22 +827,38 @@ class ModGuard:
         return list(self.fds)
 
     def set(self, enforce: bool, user_cg: int | None, unlock_until_ns: int | None = None,
-            now: float | None = None, kexec: bool = False, kdump_until_ns: int = 0) -> None:
-        """`kexec`: un kernel para kexec pide la ventana a todos (con la autoprotección puesta y `enforce`).
-        `kdump_until_ns`: hasta cuándo (reloj monótono) pasa el de volcado que carga un servicio (kdump_until)."""
+            now: float | None = None, kexec: bool = False, kdump: bool = False, session=None) -> None:
+        """`kexec`: un kernel para kexec pide la ventana a todos (con la autoprotección puesta y `enforce`). `kdump`:
+        ¿puede aún el kdump comprobado cargar el suyo sin ventana? (una vez por arranque). `session`: (loginuid, sesión
+        de auditoría) de quien abrió la ventana; sin ella, ninguna sesión carga nada con esa ventana."""
         self.enforce, self.user_cg = bool(enforce), int(user_cg or 0)
         if unlock_until_ns is not None:
             self.unlock_until_ns = max(0, int(unlock_until_ns))
         # sin user.slice conocido (0) nada casa con una sesión
         self.bpf_flags = (BPF_F_ENFORCE | (BPF_F_KEXEC if kexec else 0)) if self.enforce else 0
         value = struct.pack("<QQQQQ", self.unlock_until_ns, int(self.enforce), self.user_cg or 0xFFFFFFFFFFFFFFFF,
-                            self.bpf_flags, max(0, int(kdump_until_ns)))
+                            self.bpf_flags, int(bool(kdump)))
         now = time.monotonic() if now is None else now
+        self._set_window(session if self.unlock_until_ns else None)
         # rc12: el mismo estado no se reescribe en el núcleo cada 2 s; al cambiar, al momento; si no, cada STATE_EVERY_S
         if value == getattr(self, "_state_value", None) and 0 <= now - getattr(self, "_state_at", 0.0) < STATE_EVERY_S:
             return
         b.map_update(self.state_fd, struct.pack("<I", 0), value)
         self._state_value, self._state_at = value, now
+
+    def _set_window(self, session) -> None:
+        """La sesión de la ventana abierta, en el núcleo. Quien no entró por ninguna (sin loginuid) no es una sesión. El
+        gate da el plazo de nuevo en cada repaso: solo se escribe si cambia más de WINDOW_SLACK_NS."""
+        want = {}
+        if session and None not in session and 0xFFFFFFFF not in (session[0], session[1]):
+            want[struct.pack("<II", int(session[0]), int(session[1]))] = self.unlock_until_ns
+        for k in [k for k in self.windows if k not in want]:
+            b.map_delete(self.win_fd, k)
+            del self.windows[k]
+        for k, v in want.items():
+            if k not in self.windows or abs(self.windows[k] - v) > WINDOW_SLACK_NS:
+                b.map_update(self.win_fd, k, struct.pack("<Q", v))
+                self.windows[k] = v
 
     def seq(self) -> int:
         try:
@@ -810,6 +991,8 @@ class ModGuard:
                         "uid": int(ugid & 0xFFFFFFFF), "session_uid": session_uid(slice_id),
                         "unit": unit_of(slice_id) if d == "allowed" or (kv & 0xFF) != KIND_MODULE else None,
                         **({"typed": self.off.get("kexec") is not None} if (kv & 0xFF) != KIND_MODULE else {}),
+                        # negado con una ventana abierta: quien cargaba no era de su sesión
+                        **({"window": "other"} if d == "denied" and self.unlock_until_ns > time.monotonic_ns() else {}),
                         "comm": v[40:56].split(b"\0", 1)[0].decode("utf-8", "replace")})
         for tgid, new in b.drain_counts(self.denied_fd, self.seen_denied, MAX_LOG).items():
             out.append({"pid": tgid, "n": new, "kind": "arx_bpf", "decision": "denied", "uid": None, "comm": None})
@@ -822,27 +1005,11 @@ class ModGuard:
         self.fds, self.links = [], []
 
 
-def kdump_until(monotonic: float, paths=KEXEC_SYS, soft_reboot=None) -> int | None:
-    """Hasta cuándo (reloj monótono, en ns) puede un servicio cargar el kernel de volcado sin ventana: los primeros
-    KDUMP_BOOT_S del arranque, si hay memoria reservada para él (crashkernel=) y aún no hay ninguno cargado. 0: ya no.
-    Un soft-reboot vuelve a arrancar los servicios con el mismo núcleo: cuenta desde que empezó; None si systemd no
-    dice si lo hubo."""
+def crash_kernel(paths=KEXEC_SYS) -> tuple[bool | None, bool]:
+    """(¿hay un kernel de volcado cargado?, ¿hay memoria reservada para él (crashkernel=)?); lo primero, None si no se
+    sabe."""
     loaded, size = (_first_line(p) for p in paths)
-    if loaded != "0" or size in (None, "", "0"):
-        return 0
-    start = 0.0 if monotonic < KDUMP_BOOT_S else (soft_reboot or _soft_reboot_start)()
-    if start is None:
-        return None
-    return int((start + KDUMP_BOOT_S) * 1e9) if monotonic < start + KDUMP_BOOT_S else 0
-
-
-def _soft_reboot_start() -> float | None:
-    """Cuándo empezó el último soft-reboot (reloj monótono, en segundos), según systemd; 0 si no hubo; None si no se
-    sabe (no contesta, o es anterior a tenerlos)."""
-    from arx import sdbus
-    n = sdbus.manager_property("SoftRebootsCount")
-    at = sdbus.manager_property("ShutdownStartTimestampMonotonic") if n else 0
-    return at / 1e6 if n is not None and isinstance(at, int) else None
+    return None if loaded not in ("0", "1") else loaded == "1", size not in (None, "", "0")
 
 
 def _first_line(path: str) -> str | None:
@@ -858,15 +1025,23 @@ def user_slice_id() -> int | None:
 
 
 def unit_of(cg_id: int, root: str = b.CGROUP_ROOT) -> str | None:
-    """La unidad (system.slice/<unidad>) de un cgroup de segundo nivel; «» si ya no existe (una unidad efímera)."""
+    """La unidad de un cgroup de segundo nivel, en cualquier slice: su nombre (en system.slice), «slice/unidad» (en otro)
+    o None si es la sesión de alguien (user-UID.slice) o no hay ninguno. «» si ya no existe (una unidad efímera)."""
     if not cg_id:
         return None
     try:
-        for e in os.scandir(os.path.join(root, "system.slice")):
-            if e.inode() == cg_id:
-                return e.name
+        tops = sorted((e.name for e in os.scandir(root) if e.is_dir(follow_symlinks=False)),
+                      key=lambda n: (n != "system.slice", n))
     except OSError:
         return None
+    for top in tops:
+        try:
+            for e in os.scandir(os.path.join(root, top)):
+                if e.is_dir(follow_symlinks=False) and e.inode() == cg_id:
+                    return None if top == "user.slice" and re.fullmatch(r"user-\d+\.slice", e.name) else \
+                        e.name if top == "system.slice" else f"{top}/{e.name}"
+        except OSError:
+            continue
     return ""
 
 
@@ -905,9 +1080,12 @@ def findings(events: list[dict]) -> list[dict]:
         if e.get("kind") in ("kexec", "kdump") and d == "denied":
             out.append(_kexec_finding(e, who))
             continue
-        if d == "allowed" and e.get("unit") == "" and _was_kdump(e):
-            continue   # el servicio de kdump al arrancar: su cgroup desaparece en cuanto acaba (oneshot)
-        what = tr("a crash kernel (kdump)") if e.get("kind") == "kdump" else \
+        if e.get("kind") in ("kdump_unload", "kexec_mem") or d == "verified":
+            f = _kdump_finding(e, who)
+            if f:
+                out.append(f)
+            continue
+        what =tr("a crash kernel (kdump)") if e.get("kind") == "kdump" else \
             tr("a kernel for kexec") if e.get("kind") == "kexec" else tr("a kernel module")
         if e.get("kind") == "arx_pin":   # 0.1.2 · lim-kernel (revisión de L1, #11)
             out.append({"sev": "crit", "kind": "self_tamper",
@@ -931,7 +1109,7 @@ def findings(events: list[dict]) -> list[dict]:
                         "detail": tr("the kernel refused {who} loading {what} from an interactive session without "
                                      "your word", who=who, what=what),
                         "why": tr("loading code into the kernel from a shell is how kernel rootkits are installed; "
-                                  "for a legitimate driver: arx protect modules unlock 10m"),
+                                  "for a legitimate driver: arx protect modules unlock 10m") + _not_its_window(e),
                         "target": {"pid": e.get("pid"), "exe": e.get("exe"), "comm": e.get("comm"),
                                    "uid": e.get("uid"), "user": e.get("user")},
                         "fp_key": f"kernel_code_denied|{e.get('exe')}|{e.get('uid')}"})
@@ -943,16 +1121,17 @@ def findings(events: list[dict]) -> list[dict]:
                         "target": {"pid": e.get("pid"), "exe": e.get("exe"), "comm": e.get("comm"),
                                    "uid": e.get("uid"), "user": e.get("user")},
                         "fp_key": f"kernel_code_load|{e.get('exe')}|{e.get('uid')}"})
-        elif d == "allowed" and e.get("kind") == "kexec" and e.get("typed"):   # 0.1.2: no es kdump
-            unit = e.get("unit") or tr("a unit that no longer exists")
-            out.append({"sev": "high", "kind": "kernel_code_load",
+        elif d == "allowed" and e.get("kind") in ("kexec", "kdump"):   # sin la autoprotección: se dice igual
+            unit = _place(e)
+            boot = _was_kdump(e) and e.get("unit") in ("", "kdump.service", "kdump-tools.service")
+            out.append({"sev": "info" if boot else "high", "kind": "kernel_code_load",
                         "detail": tr("{who} loaded {what} from {unit}", who=who, what=what, unit=unit),
                         "why": tr("kexec swaps the running kernel for another one without going through the firmware; "
                                   "with self-protection on it needs a window:  arx protect on"),
                         "target": {"pid": e.get("pid"), "comm": e.get("comm"), "unit": e.get("unit")},
-                        "fp_key": f"kernel_code_unit|kexec|{e.get('comm')}|{e.get('unit')}"})
+                        "fp_key": f"kernel_code_unit|{e.get('kind')}|{e.get('comm')}|{e.get('unit')}"})
         elif d == "allowed" and e.get("unit") is not None and (e.get("unit") == "" or
-                                                              str(e.get("unit")).startswith("run-")):
+                                                              str(e["unit"]).rsplit("/", 1)[-1].startswith("run-")):
             # un servicio que ya no existe o una unidad de systemd-run: aviso propio
             unit = e.get("unit") or tr("a unit that no longer exists")
             out.append({"sev": "high", "kind": "kernel_code_load",
@@ -976,31 +1155,106 @@ def _was_kdump(e: dict) -> bool:
                                         and _first_line(KEXEC_LOADED) == "0")
 
 
+def _place(e: dict) -> str:
+    """Desde dónde: la sesión de alguien, o la unidad."""
+    if e.get("session_uid") is not None:
+        return tr("a session of {user}", user=e.get("user") or e["session_uid"])
+    return e.get("unit") or (tr("a unit that no longer exists") if e.get("unit") == "" else tr("outside any service"))
+
+
+def _not_its_window(e: dict) -> str:
+    """Negado con una ventana abierta: por qué esa no le servía."""
+    if e.get("window") == "none":
+        return tr(". The window that was open was not opened from a session of this server, so it lets no session load "
+                  "anything: open it from the session that loads")
+    if e.get("window") == "other":
+        return tr(". There was an open window, but it belongs to another session: only the one that opened it can load")
+    return ""
+
+
+def kdump_why(code: str | None, what: str = "") -> str | None:
+    """Por qué no se dio por bueno el kdump de la distribución (los códigos de kdumpid)."""
+    texts = {
+        "turn": tr("the crash kernel of this boot had already been loaded once; changing it takes a window"),
+        "late": tr("Arx could not finish checking it in time"),
+        "gone": tr("it ended before Arx finished checking it"),
+        "traced": tr("another process was attached to it"),
+        "maps": tr("it had code in memory that is not from an intact package: {what}", what=what),
+        "script": tr("this file is not as its package installed it: {what}", what=what),
+        "env": tr("its environment sets {what}", what=what),
+        "unit": tr("the kdump service did not launch it ({what})", what=what),
+        "unitfile": tr("the kdump unit does not say that: {what}", what=what),
+        "option": tr("Arx does not know this part of its command: {what}", what=what),
+        "cmdline": tr("the crash kernel's command line adds {what}, which neither this boot nor its accepted "
+                      "configuration has", what=what),
+        "kernel": tr("{what} is neither the running kernel nor the one kdump's configuration names", what=what),
+        "kernel_changed": tr("{what} is not as its package installed it", what=what),
+        "initrd": tr("the crash initramfs {what} is not one the distribution's tool made in Arx's sight", what=what),
+        "conf": tr("{what} changed outside a window", what=what),
+        "writing": tr("something had {what} open for writing", what=what),
+        "state": tr("Arx could not check its own sealed state")}
+    return texts.get(code or "")
+
+
+def _kdump_finding(e: dict, who: str) -> dict | None:
+    """0.1.2: el kernel de volcado que se cargó por su identidad, el que se descargó, y quien quiso entrar en el kexec."""
+    target = {"pid": e.get("pid"), "exe": e.get("exe"), "comm": e.get("comm"), "uid": e.get("uid"),
+              "unit": e.get("unit") if e.get("session_uid") is None else None}
+    if e.get("decision") == "verified":
+        unit = e.get("kdump_unit") or e.get("unit") or "kdump"
+        exe = e.get("kdump_exe") or e.get("exe") or "kexec"
+        return {"sev": "info", "kind": "kernel_code_load", "target": {**target, "unit": unit, "exe": exe},
+                "detail": tr("{unit} loaded the crash kernel with {exe}: {kernel} and {initrd}, both checked", unit=unit,
+                             exe=exe, kernel=e.get("kernel") or "?", initrd=e.get("initrd") or "?"),
+                "fp_key": f"kernel_code_kdump|{int(float(e.get('at') or 0))}"}
+    if e.get("kind") == "kexec_mem":
+        return {"sev": "crit", "kind": "kernel_code_denied", "target": target,
+                "detail": tr("the kernel stopped {who} attaching to the kexec program from {place} ({n} time(s))", who=who,
+                             place=_place(e), n=e.get("n") or 1),
+                "why": tr("what kexec has in memory is what it loads as the next kernel; with an open window it can be "
+                          "debugged:  arx protect modules unlock --minutes 10"),
+                "fp_key": f"kernel_code_denied|kexec_mem|{e.get('exe') or e.get('comm')}"}
+    if e.get("shutdown"):
+        return None
+    return {"sev": "info" if e.get("window") == "open" else "high", "kind": "kernel_code_load", "target": target,
+            "detail": tr("{who} unloaded the crash kernel (kdump) from {place}: if the server panics it will not save a "
+                         "dump", who=who, place=_place(e)) if e.get("pid") else
+            tr("the crash kernel (kdump) was unloaded: if the server panics it will not save a dump"),
+            "why": tr("the crash kernel is what runs if the server panics. To have it again:  arx protect modules unlock "
+                      "--minutes 10  and then systemctl restart kdump (kdump-tools on Debian and Ubuntu)"),
+            "fp_key": f"kernel_code_unload|{e.get('exe') or e.get('comm')}|{int(float(e.get('at') or 0)) // 3600}"}
+
+
 def _kexec_finding(e: dict, who: str) -> dict:
     """0.1.2: un kernel para kexec sin ventana, de quien sea (una sesión o un servicio): qué se paró y cómo se hace."""
     session = e.get("session_uid") is not None
-    place = tr("a session of {user}", user=e.get("user") or e["session_uid"]) if session else \
-        e.get("unit") or tr("a unit that no longer exists")
+    place = _place(e)
     target = {"pid": e.get("pid"), "exe": e.get("exe"), "comm": e.get("comm"), "uid": e.get("uid"),
               "unit": None if session else e.get("unit"), **({"user": e.get("user")} if session else {})}
     key = f"{e.get('exe') or e.get('comm')}|{e.get('uid') if session else e.get('unit')}"
+    why_not = kdump_why(e.get("why_not"), str(e.get("what") or ""))
     if e.get("kind") == "kdump":
         # quien reinicia kdump descarga primero el que había (eso no pasa por ningún gancho): se dice cómo quedó
         now = tr("the one that was loaded is still there") if _first_line(KEXEC_SYS[0]) == "1" else \
             tr("there is none loaded now: if the server panics it will not save a dump")
-        return {"sev": "high", "kind": "kernel_code_denied", "target": target,
-                "detail": tr("the kernel refused {who} loading a crash kernel (kdump) from {place} without an open "
-                             "window; {now}", who=who, place=place, now=now),
+        changed = e.get("why_not") in ("initrd", "kernel_changed")
+        accept = tr(". If that change is yours, add --kdump to accept the files there are now") \
+            if e.get("why_not") in ("initrd", "conf", "state") else ""
+        return {"sev": "crit" if changed else "high", "kind": "kernel_code_denied", "target": target,
+                "detail": tr("the kernel refused {who} loading a crash kernel (kdump) from {place}: {why}; {now}", who=who,
+                             place=place, why=why_not, now=now) if why_not else
+                tr("the kernel refused {who} loading a crash kernel (kdump) from {place} without an open "
+                   "window; {now}", who=who, place=place, now=now),
                 "why": tr("the crash kernel is what runs if the server panics. If it was you, or an update that "
                           "restarted kdump:  arx protect modules unlock --minutes 10  and then systemctl restart kdump "
-                          "(kdump-tools on Debian and Ubuntu)"),
-                "fp_key": f"kernel_code_denied|kdump|{key}"}
+                          "(kdump-tools on Debian and Ubuntu)") + accept + _not_its_window(e),
+                "fp_key": f"kernel_code_denied|kdump|{key}" + (f"|{e['why_not']}" if changed else "")}
     return {"sev": "crit", "kind": "kernel_code_denied", "target": target,
             "detail": tr("the kernel refused {who} loading a kernel for kexec from {place} without an open window",
                          who=who, place=place),
             "why": tr("kexec swaps the running kernel for another one without going through the firmware. If you "
                       "want to restart that way:  arx protect modules unlock --minutes 10  and then systemctl kexec; "
-                      "a normal reboot needs nothing"),
+                      "a normal reboot needs nothing") + _not_its_window(e),
             "fp_key": f"kernel_code_denied|kexec|{key}"}
 
 
@@ -1138,7 +1392,7 @@ def status(cfg: dict | None) -> dict:
     st = selfprotect.ask_gate({"op": "status"}) or {}
     return {"signed": sig_enforced(), "settings": settings(cfg), "guard": st.get("modguard"),
             "guard_why": st.get("modguard_why"), "window": st.get("mod_unlocked_until") or 0,
-            "kexec": st.get("modguard_kexec"), "requests": st.get("modguard_requests"),
+            "kexec": st.get("modguard_kexec"), "kdump": st.get("modguard_kdump"), "requests": st.get("modguard_requests"),
             "requests_why": st.get("modguard_requests_why"),
             "binds": st.get("bindtrace"), "binds_why": st.get("bindtrace_why"),
             "kcover": st.get("kcover"), "kcover_why": st.get("kcover_why"),

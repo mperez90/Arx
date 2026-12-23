@@ -1,0 +1,892 @@
+"""Arx · kdumpid: el kernel de volcado del kdump de la distribución, reconocido por su identidad (0.1.2, en arx-gate)
+
+Con la autoprotección puesta, un kernel para kexec pide la ventana de una cuenta a todos. El kernel de volcado que el
+kdump de la distribución carga al arrancar pasa sin ella, una vez por arranque, si Arx lo reconoce. Lo que se comprueba,
+con `kexec` esperando en su primera lectura (un grupo de fanotify de permiso propio, en su propio hilo):
+
+  · quién: el kexec de su paquete, intacto, sin nadie enganchado y sin nada en memoria que no sea de un paquete; bajo el
+    proceso que PID 1 lanzó para la unidad de kdump (MainPID o ControlPID), con cada eslabón de un paquete, la unidad de
+    su paquete (o avalada) y la orden que dice la unidad;
+  · qué: el kernel en marcha, o el que nombra la configuración de kdump, tal como lo instaló su paquete; el initramfs
+    que generó la herramienta de la distribución (su huella se sella al generarse); y la configuración avalada;
+  · cómo: argumentos que se conocen; y en la línea de órdenes del kernel de volcado, nada que cambie quién arranca en él
+    salvo lo que ya dicen la de este arranque, la configuración avalada o el propio programa de kdump.
+
+Mientras tanto nadie puede escribir en el kernel ni en el initramfs (una lease de lectura). Con todo, el gate le da al
+núcleo la identidad de ese proceso y los inodos de los dos ficheros, por unos segundos (modguard.kdump_allow). Si algo no
+cuadra, o si no dio tiempo, `kexec` sigue y el núcleo niega la carga, y el aviso dice por qué (`why`).
+
+El initramfs: cuando la herramienta de la distribución lo escribe (kdumpctl y dracut, o kdump-tools e
+initramfs-tools; desde la unidad, desde el gestor de paquetes o desde la sesión que abrió la ventana), con sus programas
+como los instaló su paquete, su huella queda en el estado sellado del gate. La configuración: lo que cambia con la ventana
+abierta queda avalado y se dice con su nombre; lo demás, con `arx protect modules unlock --kdump`.
+"""
+from __future__ import annotations
+
+import collections
+import ctypes
+import fcntl
+import hashlib
+import os
+import re
+import select
+import shlex
+import stat as stat_mod
+import struct
+import threading
+import time
+
+from arx.modules import bpflsm as b, fanfd, vitals
+
+UNITS = ("kdump.service", "kdump-tools.service")
+UNIT_DIRS = ("/usr/lib/systemd/system", "/lib/systemd/system", "/etc/systemd/system")
+KEXECS = ("/usr/sbin/kexec", "/sbin/kexec", "/usr/bin/kexec")
+WATCH_DIRS = ("/boot", "/var/lib/kdump")
+MODULES = "/lib/modules"
+# lo que escribe quien administra y decide qué se carga o cómo se genera el initramfs
+CONF = ("/etc/kdump.conf", "/etc/sysconfig/kdump", "/etc/default/kdump-tools", "/etc/kdump", "/etc/init.d/kdump-tools",
+        "/etc/kernel/postinst.d/kdump-tools", "/etc/dracut.conf", "/etc/dracut.conf.d", "/etc/initramfs-tools")
+LOAD_CONF = CONF[:6]
+GENERATORS = ("/usr/lib/dracut", "/usr/share/initramfs-tools", "/usr/lib/kdump")
+# el programa que genera el initramfs de volcado: uno de estos, en la cadena de quien lo escribe
+TOOLS = ("kdumpctl", "mkdumprd", "kdump-config", "kdump-tools")
+PACKAGERS = ("dpkg", "rpm", "dnf", "dnf-3", "dnf5", "yum")
+SHELLS = ("sh", "bash", "dash", "ksh", "zsh", "busybox")
+SYSTEM_PATH = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin", "/usr/lib/dracut")
+BAD_ENV = re.compile(r"^(LD_[A-Z_]+|BASH_ENV|ENV|BASH_FUNC_.*|SHELLOPTS|BASHOPTS|PERL5(LIB|OPT)|PYTHON[A-Z]+)=")
+# los argumentos de kexec que se conocen: los que van solos y los que llevan valor
+FLAGS = {"-p", "--load-panic", "-s", "--kexec-file-syscall", "-c", "--kexec-syscall", "-a", "--kexec-syscall-auto",
+         "-d", "--debug", "--args-linux", "--reuse-cmdline", "--elf32-core-headers", "--elf64-core-headers", "--noefi",
+         "--no-checks", "--hotplug", "--dt-no-old-root"}
+VALUED = {"--command-line", "--append", "--initrd", "--ramdisk", "--dtb"}
+# palabras de la línea de órdenes del kernel de volcado que cambian quién arranca en él
+STEERS = re.compile(r"^(init|rdinit|rd\.break|rd\.shell|systemd\.unit|rd\.systemd\.unit|systemd\.debug[-_]shell|"
+                    r"systemd\.wants|rd\.systemd\.wants|systemd\.run|root|rootflags|module\.sig_enforce|lsm|security)(=|$)")
+FAN_CLASS_CONTENT, FAN_CLOEXEC, FAN_NONBLOCK = 0x4, 0x1, 0x2
+FAN_MARK_ADD, FAN_MARK_REMOVE, FAN_MARK_ONLYDIR = 0x1, 0x2, 0x8
+FAN_OPEN_PERM, FAN_CLOSE_WRITE, FAN_EVENT_ON_CHILD = 0x00010000, 0x00000008, 0x08000000
+FAN_ALLOW = 0x01
+_META = struct.Struct("=IBBHQii")
+_RESPONSE = struct.Struct("=iI")
+F_SETSIG = 10
+SIGURG = 23                 # de una lease que alguien rompe: una señal que por defecto no hace nada
+HOLD_S = 20.0               # lo que espera, como mucho, el kexec que se comprueba
+ALLOW_S = 10.0              # lo que dura su identidad en el núcleo
+REFUSED_S = 120.0
+KNOWN_MAX, CONF_MAX, CHAIN_MAX, WRITERS_MAX = 32, 400, 24, 256
+HASH_MAX = 1 << 30
+INITRD_NAME = re.compile(r"initr(d|amfs)", re.I)
+
+
+class Refused(Exception):
+    """Por qué no se reconoció: un código (modguard.KDUMP_WHY lo pone en palabras) y de qué se trata."""
+
+    def __init__(self, code: str, what: str = ""):
+        super().__init__(f"{code}: {what}")
+        self.code, self.what = code, what
+
+
+# ── /proc ────────────────────────────────────────────────────────────────────
+def _raw(path: str, limit: int = 1 << 20) -> bytes:
+    with open(path, "rb") as f:
+        return f.read(limit)
+
+
+def _stat(pid: int) -> tuple[int, int] | None:
+    """(su padre, su comienzo en ticks), o None si ya no está."""
+    try:
+        f = _raw(f"/proc/{int(pid)}/stat", 4096).rsplit(b")", 1)[1].split()
+        return int(f[1]), int(f[19])
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def _exe_id(pid: int) -> tuple[int, int] | None:
+    try:
+        st = os.stat(f"/proc/{int(pid)}/exe")
+    except OSError:
+        return None
+    return st.st_dev, st.st_ino
+
+
+def script_of(exe: str, argv: list[str], cwd: str) -> str | None:
+    """El fichero que corre un intérprete, según su orden; «» si corre código que no es de un fichero, y None si `exe` no
+    es un intérprete. Solo texto: si ese fichero es lo que dice ser, lo comprueba quien pregunta."""
+    from arx.modules import provenance
+    name = os.path.basename(exe)
+    if not provenance._INTERPRETER_RE.match(name):
+        return None
+    for a in argv[1:]:
+        if a.startswith("-") and a != "-":
+            inline = "c" in a[1:] if name in SHELLS and not a.startswith("--") else \
+                a in ("-m", "-c", "-e", "-E", "--eval", "-r")
+            if inline:
+                return ""
+            continue
+        return os.path.normpath(os.path.join(cwd, a)) if a != "-" else ""
+    return ""
+
+
+def _link(pid: int) -> dict | None:
+    """Un eslabón: quién es, qué ejecuta, con qué orden, qué script, de qué sesión y si su entorno es el de siempre."""
+    from arx.modules import opwrites
+    st = _stat(pid)
+    if st is None:
+        return None
+    try:
+        exe, ident = os.readlink(f"/proc/{pid}/exe"), _exe_id(pid)
+        argv = _raw(f"/proc/{pid}/cmdline").decode("utf-8", "surrogateescape").split("\0")[:-1]
+        env = _raw(f"/proc/{pid}/environ").decode("utf-8", "surrogateescape").split("\0")
+        ns, cwd = os.stat(f"/proc/{pid}/ns/mnt").st_ino, os.readlink(f"/proc/{pid}/cwd")
+    except OSError:
+        return None
+    path = next((x[5:] for x in env if x.startswith("PATH=")), "")
+    return {"pid": pid, "ppid": st[0], "start": st[1], "exe": exe, "id": ident, "argv": argv, "ns": ns,
+            "script": script_of(exe, argv, cwd), "ses": opwrites.audit_ids(pid),
+            "env": next((x.split("=", 1)[0] for x in env if BAD_ENV.match(x)), None),
+            "path": [d for d in path.split(":") if d.rstrip("/") not in SYSTEM_PATH]}
+
+
+def chain(pid: int) -> list[dict]:
+    """Quien corre y sus antepasados, hasta el que lanzó PID 1 (este incluido). [] si alguno se fue mientras se leían."""
+    out, cur = [], pid
+    for _ in range(CHAIN_MAX):
+        link = _link(cur)
+        if link is None:
+            return []
+        out.append(link)
+        if link["ppid"] <= 1:
+            return out if link["ppid"] == 1 else []
+        cur = link["ppid"]
+    return []
+
+
+def _tracer(pid: int) -> int:
+    for line in _raw(f"/proc/{pid}/status", 65536).split(b"\n"):
+        if line.startswith(b"TracerPid:"):
+            return int(line.split()[1])
+    return -1
+
+
+def _mapped(pid: int) -> list[str]:
+    """Los ficheros que tiene en memoria como código. Refused con código que no es de un fichero."""
+    out = []
+    for line in _raw(f"/proc/{pid}/maps", 1 << 22).decode("utf-8", "surrogateescape").split("\n"):
+        f = line.split(None, 5)
+        if len(f) < 5 or "x" not in f[1]:
+            continue
+        name = f[5] if len(f) > 5 else ""
+        if name in ("[vdso]", "[vsyscall]", "[sigpage]", "[vectors]"):
+            continue
+        if not name.startswith("/") or name.endswith(" (deleted)"):
+            raise Refused("maps", name or "?")
+        out.append(name)
+    return list(dict.fromkeys(out))
+
+
+# ── ficheros ─────────────────────────────────────────────────────────────────
+def digest(path_or_fd) -> str | None:
+    """El sha256 de un fichero normal, por su ruta o por un descriptor abierto."""
+    fd = path_or_fd if isinstance(path_or_fd, int) else -1
+    try:
+        if fd < 0:
+            fd = os.open(path_or_fd, os.O_RDONLY | os.O_CLOEXEC | os.O_NONBLOCK)
+        if not stat_mod.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        h, off = hashlib.sha256(), 0
+        while off < HASH_MAX:
+            chunk = os.pread(fd, 1 << 20, off)
+            if not chunk:
+                return h.hexdigest()
+            h.update(chunk)
+            off += len(chunk)
+        return None
+    except OSError:
+        return None
+    finally:
+        if fd >= 0 and fd is not path_or_fd:
+            os.close(fd)
+
+
+def _walk(paths) -> list[str]:
+    """Los ficheros normales de esas rutas (de un directorio, todos los de dentro), hasta CONF_MAX por ruta."""
+    out = []
+    for p in paths:
+        if os.path.isdir(p):
+            got = []
+            for base, dirs, names in os.walk(p):
+                dirs.sort()
+                got += [os.path.join(base, n) for n in sorted(names)]
+                if len(got) >= 40 * CONF_MAX:
+                    break
+            out += got
+        elif os.path.lexists(p):
+            out.append(p)
+    return out
+
+
+def _conffile_ok(path: str, pkg: str) -> bool:
+    """¿Un fichero de configuración es el que trajo su paquete? Del estado de dpkg, si es el que Arx selló."""
+    from arx.modules import pkgdb, pkgseal, provenance
+    if pkgdb.backend() == "rpm" or pkgseal.conffiles_ok(pkg) is False:
+        return False
+    conf = (pkgseal._status_for(pkg) or {}).get("conffiles") or {}
+    want = next((conf[v] for v in provenance._variants(path) if v in conf), None)
+    want = want.split()[0] if isinstance(want, str) and want.split() else want
+    return bool(want) and provenance._md5_file(path) == want
+
+
+def packaged(paths) -> dict[str, bool]:
+    """{ruta: ¿es de un paquete y está como lo instaló?}, con una sola pregunta por todos los dueños."""
+    from arx.modules import pkgdb, provenance
+    paths = list(dict.fromkeys(paths))
+    try:
+        owners = pkgdb.owners(paths)
+    except provenance.NoAnswer:
+        return {p: False for p in paths}
+    out = {}
+    for p in paths:
+        pkg = owners.get(p)
+        out[p] = bool(pkg) and (provenance.intact(p, pkg) is True or _conffile_ok(p, pkg))
+    return out
+
+
+def conf_files(unit: str | None = None, generators: bool = False) -> list[str]:
+    """Lo que decide qué carga kdump y no trae su paquete tal cual: su configuración y lo que cambia su unidad; con
+    `generators`, también lo que entra en el initramfs que genera."""
+    paths = _walk(CONF if generators else LOAD_CONF)
+    for u in ([unit] if unit else UNITS):
+        paths += _walk([f"/etc/systemd/system/{u}", f"/etc/systemd/system/{u}.d", f"/run/systemd/system/{u}.d"])
+    if generators:
+        paths += _walk(GENERATORS)
+    return paths
+
+
+def unproven(paths) -> dict[str, str]:
+    """{ruta: huella} de lo que no está como lo instaló su paquete (lo que hay que avalar)."""
+    ok = packaged([p for p in paths if not os.path.islink(p)])
+    out = {}
+    for p in paths:
+        if os.path.islink(p):
+            try:
+                out[p] = "-> " + os.readlink(p)
+            except OSError:
+                continue
+        elif not ok.get(p):
+            out[p] = digest(p) or "?"
+    return dict(list(out.items())[:CONF_MAX])
+
+
+# ── la orden ─────────────────────────────────────────────────────────────────
+def parse(argv: list[str]) -> dict:
+    """{kernel, initrd, dtb, cmdline} de una orden de kexec que carga el kernel de volcado; Refused con lo que no se
+    conoce."""
+    out, panic, rest = {"kernel": None, "initrd": None, "dtb": None, "cmdline": ""}, False, list(argv[1:])
+    while rest:
+        a = rest.pop(0)
+        name, eq, value = a.partition("=")
+        if a in FLAGS:
+            panic = panic or a in ("-p", "--load-panic")
+        elif re.fullmatch(r"-[pscad]{2,}", a):      # cortas juntas: -ps
+            panic = panic or "p" in a
+        elif name in VALUED:
+            if not eq:
+                if not rest:
+                    raise Refused("option", a)
+                value = rest.pop(0)
+            key = {"--initrd": "initrd", "--ramdisk": "initrd", "--dtb": "dtb"}.get(name, "cmdline")
+            if out[key]:
+                raise Refused("option", name)
+            out[key] = value
+        elif a.startswith("-") or out["kernel"]:
+            raise Refused("option", a[:80])
+        else:
+            out["kernel"] = a
+    if not panic:
+        raise Refused("option", "--load")
+    for key in ("kernel", "initrd"):
+        if not str(out[key] or "").startswith("/"):
+            raise Refused("option", key)
+    return out
+
+
+def steering(cmdline: str, allowed: str) -> str | None:
+    """La primera palabra de la línea de órdenes del kernel de volcado que cambia quién arranca en él y que no está en
+    `allowed` (la de este arranque, la configuración avalada y los programas de kdump)."""
+    words = set(re.split(r"[\s\"']+", allowed))
+    return next((w for w in cmdline.split() if STEERS.match(w) and w.strip("\"'") not in words), None)
+
+
+def exec_matches(argv: list[str], text: str) -> bool:
+    """¿Es `argv` la orden de una línea Exec* de esa unidad? (con el intérprete del script delante)"""
+    for m in re.finditer(r"^Exec(?:Start|StartPre|StartPost|Reload)\s*=\s*[-@:+!]*(.+)$", text, re.M):
+        try:
+            want = shlex.split(m.group(1))
+        except ValueError:
+            continue
+        if not want:
+            continue
+        if argv == want or argv == [os.path.basename(want[0])] + want[1:]:
+            return True
+        lead = argv[:-len(want)]
+        if lead and len(lead) <= 2 and argv[-len(want):] == want and re.fullmatch(r"(/usr)?/bin/[a-z]+", lead[0]):
+            return True
+    return False
+
+
+def kernel_named(release: str, conf: dict[str, str]) -> bool:
+    """¿Ese kernel es el que está en marcha, o el que nombra la configuración avalada de kdump?"""
+    if release == os.uname().release:
+        return True
+    for path, text in conf.items():
+        for m in re.finditer(r"^\s*(KDUMP_KERNELVER|KDUMP_KERNEL)\s*=\s*[\"']?([^\"'\s#]+)", text, re.M):
+            if m.group(2) in (release, f"/boot/vmlinuz-{release}", f"{MODULES}/{release}/vmlinuz"):
+                return True
+    return False
+
+
+def release_of(path: str) -> str | None:
+    """La versión de un kernel por su sitio: /boot/vmlinuz-<versión> o /lib/modules/<versión>/vmlinuz."""
+    m = re.fullmatch(r"/boot/vmlinu[xz]-([\w.+~-]+)", path) or \
+        re.fullmatch(r"(?:/usr)?/lib/modules/([\w.+~-]+)/vmlinuz", path)
+    return m.group(1) if m else None
+
+
+def kernel_intact(path: str, release: str) -> bool:
+    """¿El kernel está como lo instaló su paquete? En la familia de Red Hat el de /boot es una copia del de /lib/modules:
+    vale si es igual a ese, y ese el del paquete."""
+    if packaged([path]).get(path):
+        return True
+    base = f"{MODULES}/{release}/vmlinuz"
+    return path != base and bool(packaged([base]).get(base)) and digest(path) is not None and digest(path) == digest(base)
+
+
+def _file_id(fd: int) -> tuple[int, int]:
+    st = os.fstat(fd)
+    return st.st_ino, b.kernel_dev_of(fd, st.st_dev)
+
+
+# ── quién lo mira ────────────────────────────────────────────────────────────
+class Watch:
+    """El grupo de fanotify, su hilo lector (contesta al momento a todos menos al kexec que se comprueba) y el que
+    comprueba. `gate` da: `kdump_box()` (lo sellado; None si aún no se sabe, False si no se puede comprobar),
+    `kdump_save(caja)`, `kdump_turn()` (¿queda la vez de este arranque?), `kdump_window()` ((cuenta, loginuid, sesión) de
+    la ventana de módulos abierta, o None), `kdump_grant(…)`, `kdump_drop(…)`, `kdump_done()` y `kdump_event(acción, …)`."""
+
+    def __init__(self, gate, dirs=WATCH_DIRS):
+        self.gate, self.dirs = gate, dirs
+        self.fd = -1
+        self.pid = os.getpid()
+        self.stop_ev = threading.Event()
+        self.lock = threading.Lock()
+        self.jobs: collections.deque = collections.deque()
+        self.wake = threading.Event()
+        self.held: dict[tuple[int, int], dict] = {}       # (pid, comienzo) → el trabajo con sus descriptores retenidos
+        self.settled: dict[tuple[int, int], float] = {}   # el que ya tiene respuesta: lo que abra después, al momento
+        self.refused: dict[int, tuple[str, str, float]] = {}
+        self.loaded: dict[int, dict] = {}
+        self.writers: collections.OrderedDict = collections.OrderedDict()     # quién abrió un initramfs, con su cadena
+        self.writes: collections.OrderedDict = collections.OrderedDict()      # cuántas veces se terminó de escribir cada uno
+        self.exes: dict[tuple[int, int], bytes] = {}      # el kexec del paquete: (dispositivo, inodo) → su clave en el núcleo
+        self.exe_sig = None
+        self.last_written: tuple[str, str] | None = None  # qué pasó con el último initramfs que se escribió
+        self.snap: dict | None = None                     # la configuración al abrirse la ventana
+        self.threads: list[threading.Thread] = []
+        self.why: str | None = None
+
+    # ── el grupo ──
+    def start(self) -> bool:
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.fanotify_init.argtypes = [ctypes.c_uint, ctypes.c_uint]
+        libc.fanotify_mark.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_uint64, ctypes.c_int, ctypes.c_char_p]
+        fd = libc.fanotify_init(FAN_CLASS_CONTENT | FAN_CLOEXEC | FAN_NONBLOCK,
+                                os.O_RDONLY | getattr(os, "O_LARGEFILE", 0) | getattr(os, "O_CLOEXEC", 0))
+        if fd < 0:
+            self.why = os.strerror(ctypes.get_errno())
+            return False
+        self.fd, self.libc = fd, libc
+        for t, name in ((self._read_loop, "arx-kdump-read"), (self._work_loop, "arx-kdump")):
+            th = threading.Thread(target=t, name=name, daemon=True)
+            self.threads.append(th)
+            th.start()
+        if not self._mark_all():
+            self.why = "/boot"
+            self.stop()
+            return False
+        return True
+
+    def _mark_all(self) -> bool:
+        """Las marcas (otra vez en cada vuelta: un /boot montado después es otro directorio)."""
+        marked = [d for d in self.dirs if self._mark(d, FAN_MARK_ONLYDIR, FAN_EVENT_ON_CHILD)]
+        self._mark(f"{MODULES}/{os.uname().release}/vmlinuz", 0, 0)
+        return bool(marked)
+
+    def _mark(self, path: str, how: int, extra: int) -> bool:
+        return self.libc.fanotify_mark(self.fd, FAN_MARK_ADD | how, FAN_OPEN_PERM | FAN_CLOSE_WRITE | extra, -100,
+                                       os.path.realpath(path).encode()) == 0
+
+    def stop(self) -> None:
+        self.stop_ev.set()
+        self.wake.set()
+        if self.fd >= 0:
+            fanfd.retire(self.fd)     # el núcleo contesta por él lo pendiente; el número lo libera su lector
+
+    def _allow(self, efd: int) -> None:
+        try:
+            os.write(self.fd, _RESPONSE.pack(efd, FAN_ALLOW))
+        except OSError as e:
+            vitals.swallowed("kdumpid.Watch._allow", e)
+        finally:
+            os.close(efd)
+
+    # ── el lector: nunca espera por nada ──
+    def _read_loop(self) -> None:
+        fd = self.fd
+        poll = select.poll()
+        poll.register(fd, select.POLLIN)
+        try:
+            while not self.stop_ev.is_set():
+                got = poll.poll(500)
+                self._overdue(time.monotonic())
+                if not got:
+                    continue
+                try:
+                    buf = os.read(fd, 65536)
+                except BlockingIOError:
+                    continue
+                if not buf:
+                    break
+                off = 0
+                while off + _META.size <= len(buf):
+                    n, _v, _r, _ml, mask, efd, pid = _META.unpack_from(buf, off)
+                    off += max(n, _META.size)
+                    if efd >= 0:
+                        self._event(mask, efd, pid)
+        except Exception as e:  # noqa: BLE001 - sin lector, el grupo se suelta y nadie se queda esperando
+            self.why = f"{type(e).__name__}: {e}"[:160]
+            vitals.swallowed("kdumpid.Watch._read_loop", e)
+        finally:
+            if not self.stop_ev.is_set():
+                self.stop_ev.set()
+                fanfd.retire(fd)
+            fanfd.release(fd)
+
+    def _event(self, mask: int, efd: int, pid: int) -> None:
+        if not mask & FAN_OPEN_PERM:
+            if mask & FAN_CLOSE_WRITE and pid != self.pid and self._is_initrd(efd):
+                st = os.fstat(efd)
+                ino = (st.st_dev, st.st_ino)
+                self.writes[ino] = self.writes.pop(ino, 0) + 1      # el último que escribió en él es el que cuenta
+                while len(self.writes) > WRITERS_MAX:
+                    self.writes.popitem(last=False)
+                self._queue({"op": "written", "fd": efd, "pid": pid, "chain": self.writers.get(pid), "ino": ino,
+                             "nth": self.writes[ino]})
+            else:
+                os.close(efd)
+            return
+        hold = False
+        try:
+            hold = pid != self.pid and self._opened(efd, pid)
+        except Exception as e:  # noqa: BLE001
+            vitals.swallowed("kdumpid.Watch._event", e)
+        if not hold:
+            self._allow(efd)
+
+    @staticmethod
+    def _is_initrd(efd: int) -> bool:
+        try:
+            return bool(INITRD_NAME.search(os.path.basename(os.readlink(f"/proc/self/fd/{efd}"))))
+        except OSError:
+            return False
+
+    def _opened(self, efd: int, pid: int) -> bool:
+        """True si la respuesta se queda para quien comprueba: lo abre el kexec del paquete y aún no tiene respuesta."""
+        if _exe_id(pid) not in self.exes:
+            if self._is_initrd(efd):     # puede ser para escribirlo: quién es, ahora que aún está
+                self.writers[pid] = chain(pid)
+                while len(self.writers) > WRITERS_MAX:
+                    self.writers.popitem(last=False)
+            return False
+        st = _stat(pid)
+        if st is None:
+            return False
+        key = (pid, st[1])
+        with self.lock:
+            if key in self.settled:
+                return False
+            job = self.held.get(key)
+            if job is None:
+                job = self.held[key] = {"op": "load", "key": key, "fds": [], "at": time.monotonic()}
+                self.jobs.append(job)
+                self.wake.set()
+            job["fds"].append(efd)
+        return True
+
+    def _queue(self, job: dict) -> None:
+        with self.lock:
+            if len(self.jobs) < WRITERS_MAX:
+                self.jobs.append(job)
+                self.wake.set()
+                return
+        if "fd" in job:
+            os.close(job["fd"])
+
+    def ask(self, op: str) -> None:
+        """Para quien comprueba, sin esperar: «opened» y «closed» (la ventana) o «accept» (avalar lo que hay ahora)."""
+        self._queue({"op": op})
+
+    def _overdue(self, now: float) -> None:
+        with self.lock:
+            late = [k for k, j in self.held.items() if now - j["at"] > HOLD_S]
+        for key in late:
+            self._refuse(key[0], "late", "")
+            self._settle(key)
+
+    def _settle(self, key: tuple[int, int]) -> bool:
+        """Suelta lo que espera ese kexec. False si ya se había soltado (se acabó el plazo)."""
+        now = time.monotonic()
+        with self.lock:
+            job = self.held.pop(key, None)
+            self.settled = {k: at for k, at in self.settled.items() if now - at < REFUSED_S}
+            self.settled[key] = now
+        for efd in (job or {}).get("fds", ()):
+            self._allow(efd)
+        return job is not None
+
+    def _refuse(self, pid: int, code: str, what: str) -> None:
+        now = time.time()
+        self.refused = {p: r for p, r in self.refused.items() if now - r[2] < REFUSED_S}
+        self.refused[pid] = (code, what, now)
+
+    def explain(self, pid: int) -> dict:
+        """Lo que se sabe de lo que hizo ese kexec, para el aviso."""
+        if pid in self.loaded:
+            return dict(self.loaded.pop(pid))
+        r = self.refused.get(pid)
+        return {"why_not": r[0], "what": r[1]} if r else {}
+
+    # ── el que comprueba ──
+    def _work_loop(self) -> None:
+        while not self.stop_ev.is_set():
+            try:
+                self._mark_all()
+                self.refresh_exes()
+                self._adopt_first()
+            except Exception as e:  # noqa: BLE001
+                vitals.swallowed("kdumpid.Watch._work_loop", e)
+            self.wake.wait(30.0)
+            self.wake.clear()
+            while not self.stop_ev.is_set():
+                with self.lock:
+                    job = self.jobs.popleft() if self.jobs else None
+                if job is None:
+                    break
+                try:
+                    {"load": self._load, "written": self._written, "accept": lambda _j: self.accept(),
+                     "opened": lambda _j: self.window_opened(), "closed": lambda _j: self.window_closed()}[job["op"]](job)
+                except Exception as e:  # noqa: BLE001
+                    vitals.swallowed("kdumpid.Watch._work_loop", e)
+                finally:
+                    if job["op"] == "load":
+                        self._settle(job["key"])
+                    elif "fd" in job:
+                        os.close(job["fd"])
+
+    def refresh_exes(self) -> None:
+        """El kexec del paquete, si está como lo instaló: solo ese puede ser el de kdump."""
+        paths = list(dict.fromkeys(os.path.realpath(p) for p in KEXECS if os.path.exists(p)))
+        sig = [(p, *(lambda s: (s.st_dev, s.st_ino, s.st_mtime_ns, s.st_ctime_ns))(os.stat(p))) for p in paths]
+        if sig == self.exe_sig and self.exes:
+            return
+        out = {}
+        for p in paths:
+            if not packaged([p]).get(p):
+                continue
+            fd = os.open(p, os.O_RDONLY | os.O_CLOEXEC)
+            try:
+                st = os.fstat(fd)
+                out[(st.st_dev, st.st_ino)] = b.file_key(b.kernel_dev_of(fd, st.st_dev), st.st_ino,
+                                                         b.file_generation(fd))
+            finally:
+                os.close(fd)
+        self.exes, self.exe_sig = out, sig
+
+    def _load(self, job: dict) -> None:
+        pid, start = job["key"]
+        leases: list[int] = []
+        try:
+            plan = self.judge(pid, start, leases)
+        except Refused as r:
+            self._refuse(pid, r.code, r.what)      # el aviso sale de lo que niega el núcleo, con este porqué
+            return
+        except OSError as e:
+            self._refuse(pid, "gone", e.strerror or "")
+            return
+        else:
+            until = time.monotonic_ns() + int(ALLOW_S * 1e9)
+            with self.lock:
+                if job["key"] not in self.held:
+                    return                 # se acabó el plazo: siguió sin identidad
+            self.loaded[pid] = {"unit": plan["unit"], "kernel": plan["kernel"], "initrd": plan["initrd"],
+                                "exe": plan["exe"]}
+            self.gate.kdump_grant(pid, start, until, plan["ids"][0], plan["ids"][1], plan["window"])
+            self._settle(job["key"])
+            try:
+                self._until_done(pid, start, plan)
+            finally:
+                self.gate.kdump_drop(pid, start)
+        finally:
+            for fd in leases:
+                os.close(fd)                 # y con él, su lease
+
+    def _until_done(self, pid: int, start: int, plan: dict) -> None:
+        end = time.monotonic() + ALLOW_S
+        while time.monotonic() < end and not self.stop_ev.is_set():
+            if (_stat(pid) or (0, None))[1] != start:
+                break
+            time.sleep(0.05)
+        from arx.modules import modguard
+        if modguard.crash_kernel()[0]:
+            self.gate.kdump_done()
+        if plan["unleased"] and [digest(fd) for fd in plan["fds"]] != plan["digests"]:
+            self.gate.kdump_event("self_kdump_swapped", unit=plan["unit"], kernel=plan["kernel"], initrd=plan["initrd"])
+
+    def judge(self, pid: int, start: int, leases: list[int]) -> dict:
+        """Todo lo que tiene que cumplir ese kexec. Refused con lo primero que falla."""
+        window = self.gate.kdump_window()
+        if not window and not self.gate.kdump_turn():
+            raise Refused("turn")
+        links = chain(pid)
+        if not links or links[0]["start"] != start or links[0]["id"] not in self.exes:
+            raise Refused("gone")
+        if _tracer(pid) != 0:
+            raise Refused("traced")
+        unit, frag = self._unit_of(links)
+        box = self._box(time.monotonic() + HOLD_S)
+        conf = self._conf_ok(unit, box, window)
+        ok = packaged(_mapped(pid) + [x for ln in links[1:] for x in (ln["exe"], ln["script"]) if x])
+        for path, good in ok.items():
+            if not good and path not in conf:
+                raise Refused("script" if path in [ln["script"] for ln in links] else "maps", path)
+        for ln in links:
+            if ln["env"]:
+                raise Refused("env", ln["env"])
+            if ln["script"] == "":
+                raise Refused("script", ln["exe"])
+            if ln["ns"] != os.stat("/proc/1/ns/mnt").st_ino:
+                raise Refused("unit", "mnt")
+        if not exec_matches(links[-1]["argv"], self._text(frag)):
+            raise Refused("unitfile", " ".join(links[-1]["argv"])[:120])
+        want = parse(links[0]["argv"])
+        texts = {p: self._text(p) for p in conf if os.path.isfile(p)}
+        texts.update({p: self._text(p) for p in _walk(LOAD_CONF)})
+        if want["dtb"] and want["dtb"] not in "\n".join(texts.values()):
+            raise Refused("option", "--dtb")
+        scripts = "\n".join(self._text(ln["script"]) for ln in links if ln["script"])
+        steer = steering(want["cmdline"], "\n".join([self._text("/proc/cmdline"), scripts, *texts.values()]))
+        if steer:
+            raise Refused("cmdline", steer[:80])
+        kernel, initrd = os.path.realpath(want["kernel"]), os.path.realpath(want["initrd"])
+        release = release_of(kernel)
+        if release is None or not kernel_named(release, texts):
+            raise Refused("kernel", kernel)
+        fds, unleased = [], False
+        for p in (kernel, initrd):
+            fd = os.open(p, os.O_RDONLY | os.O_CLOEXEC | os.O_NOFOLLOW)
+            leases.append(fd)
+            fds.append(fd)
+            got = lease(fd)
+            if got is False:
+                raise Refused("writing", p)
+            unleased = unleased or got is None
+        if not kernel_intact(kernel, release):
+            raise Refused("kernel_changed", kernel)
+        sha = digest(fds[1])
+        if sha is None or sha not in (box.get("known") or {}):
+            raise Refused("initrd", initrd)
+        if (_stat(pid) or (0, None))[1] != start or _tracer(pid) != 0:
+            raise Refused("traced")
+        return {"unit": unit, "exe": links[0]["exe"], "kernel": kernel, "initrd": initrd, "fds": fds,
+                "ids": [_file_id(fd) for fd in fds], "window": bool(window), "unleased": unleased,
+                "digests": [digest(fds[0]), sha] if unleased else []}
+
+    @staticmethod
+    def _text(path: str | None) -> str:
+        try:
+            return _raw(path, 1 << 20).decode("utf-8", "replace") if path else ""
+        except OSError:
+            return ""
+
+    @staticmethod
+    def _unit_of(links: list[dict]) -> tuple[str, str]:
+        """(unidad de kdump, su fichero) si el primero de la cadena es el proceso que PID 1 lanzó para ella."""
+        from arx import sdbus
+        for unit in UNITS:
+            got = sdbus.show(unit, ("LoadState", "MainPID", "ControlPID", "FragmentPath")) or {}
+            if got.get("LoadState") == "loaded" and str(links[-1]["pid"]) in (str(got.get("MainPID")),
+                                                                             str(got.get("ControlPID"))):
+                frag = str(got.get("FragmentPath") or "")
+                if not packaged([frag]).get(frag) and not frag.startswith("/etc/systemd/system/"):
+                    raise Refused("unitfile", frag)
+                return unit, frag
+        raise Refused("unit", os.path.basename(links[-1]["exe"]))
+
+    def _box(self, until: float) -> dict:
+        """Lo sellado, esperando a que se pueda comprobar (el TPM, al arrancar)."""
+        while True:
+            box = self.gate.kdump_box()
+            if box is False:
+                raise Refused("state")
+            if box == {}:
+                self.accept("first")
+                box = self.gate.kdump_box()
+            if box:
+                return box
+            if time.monotonic() >= until or self.stop_ev.wait(0.5):
+                raise Refused("state")
+
+    def _conf_ok(self, unit: str | None, box: dict, window, generators: bool = False) -> set[str]:
+        """Lo que no está como lo trajo su paquete, si está avalado (o cambió dentro de la ventana). Refused si no."""
+        sealed, found = box.get("conf") or {}, unproven(conf_files(unit, generators))
+        news = {p: d for p, d in found.items() if sealed.get(p) != d}
+        if news and window:
+            news = self._took_in_window(news, sealed)
+        if news:
+            raise Refused("conf", sorted(news)[0])
+        return set(found)
+
+    # ── lo avalado ──
+    def window_opened(self) -> None:
+        """La configuración como está al abrirse la ventana: lo que cambie en ella queda avalado, lo de antes no."""
+        self.snap = unproven(conf_files(None, True))
+
+    def window_closed(self) -> None:
+        box = self.gate.kdump_box()
+        if isinstance(box, dict) and self.snap is not None:
+            sealed, found = box.get("conf") or {}, unproven(conf_files(None, True))
+            self._took_in_window({p: d for p, d in found.items() if sealed.get(p) != d}, sealed)
+        self.snap = None
+
+    def _took_in_window(self, news: dict, sealed: dict) -> dict:
+        """Avala lo que cambió desde que se abrió la ventana; devuelve lo que ya estaba cambiado."""
+        snap = self.snap
+        if snap is None:
+            return news
+        mine = {p: d for p, d in news.items() if snap.get(p) == sealed.get(p)}
+        if mine:
+            self._seal(conf=mine, how="window")
+        return {p: d for p, d in news.items() if p not in mine}
+
+    def _seal(self, conf: dict | None = None, known: dict | None = None, how: str = "tool", tell: bool = True) -> None:
+        box = self.gate.kdump_box()
+        box = dict(box) if isinstance(box, dict) else {"v": 1}
+        now = int(time.time())
+        have = dict(box.get("known") or {})
+        for sha, path in (known or {}).items():
+            have[sha] = {"at": now, "how": how, "path": path}
+        box["known"] = dict(sorted(have.items(), key=lambda kv: kv[1]["at"])[-KNOWN_MAX:])
+        box["conf"] = {p: d for p, d in {**(box.get("conf") or {}), **(conf or {})}.items() if os.path.lexists(p)}
+        self.gate.kdump_save(box)
+        if tell:
+            self.gate.kdump_event("self_kdump_sealed", how=how, files=sorted([*(conf or {}), *(known or {}).values()])[:8])
+
+    def current_initrds(self) -> dict[str, str]:
+        """{huella: ruta} de los initramfs de kdump que hay ahora."""
+        out = {}
+        for d in self.dirs:
+            try:
+                names = sorted(os.listdir(d))
+            except OSError:
+                continue
+            for n in names:
+                p = os.path.join(d, n)
+                if INITRD_NAME.search(n) and (d != "/boot" or "kdump" in n) and not os.path.islink(p):
+                    sha = digest(p)
+                    if sha:
+                        out[sha] = p
+        return out
+
+    def _adopt_first(self) -> None:
+        """La primera vez en este servidor: lo que hay de kdump queda avalado, y se dice."""
+        if self.gate.kdump_box() == {}:
+            self.accept("first")
+
+    def accept(self, how: str = "account") -> list[str]:
+        """Avala el initramfs y la configuración de kdump que hay ahora."""
+        conf, known = unproven(conf_files(None, True)), self.current_initrds()
+        self._seal(conf, known, how)
+        return sorted([*conf, *known.values()])
+
+    def _written(self, job: dict) -> None:
+        """Alguien terminó de escribir un initramfs: si fue la herramienta de la distribución, su huella queda avalada."""
+        links = job.get("chain") or chain(job["pid"])
+        try:
+            self.generated(links, self._box(time.monotonic() + HOLD_S))
+        except Refused as r:
+            self.last_written = (r.code, r.what)
+            return
+        fd = os.open(f"/proc/self/fd/{job['fd']}", os.O_RDONLY | os.O_CLOEXEC)
+        try:
+            if lease(fd) is False:
+                return                  # alguien lo tiene abierto para escribir: cuenta lo que deje al terminar
+            sha = digest(fd)
+            if sha and self.writes.get(job["ino"]) == job["nth"]:
+                self._seal(known={sha: os.readlink(f"/proc/self/fd/{fd}")}, tell=False)
+                self.last_written = ("sealed", sha)
+        finally:
+            os.close(fd)
+
+    def generated(self, links: list[dict], box: dict) -> None:
+        """¿Lo escribió la herramienta de la distribución, sin nada cambiado, y lanzada por quien puede? Refused si no."""
+        at = next((i for i, ln in enumerate(links) if os.path.basename(ln["script"] or "") in TOOLS), None)
+        if at is None:
+            raise Refused("script")
+        window = self.gate.kdump_window()
+        conf = self._conf_ok(None, box, window, generators=True)
+        ours = links[:at + 1]
+        for path, good in packaged([x for ln in ours for x in (ln["exe"], ln["script"]) if x]).items():
+            if not good and path not in conf:
+                raise Refused("script", path)
+        for ln in ours:
+            if ln["env"] or ln["path"] or ln["script"] == "" or ln["ns"] != os.stat("/proc/1/ns/mnt").st_ino:
+                raise Refused("env", ln["env"] or ln["exe"])
+        for ln in links[at + 1:]:
+            files = [ln["exe"], ln["script"]] if ln["script"] else [ln["exe"]]
+            if ln["script"] != "" and os.path.basename(files[-1]) in PACKAGERS and all(packaged(files).values()):
+                return
+        if window and ours[-1]["ses"] is not None and ours[-1]["ses"] == tuple(window[1:3]):
+            return
+        self._unit_of(links)
+
+
+def lease(fd: int) -> bool | None:
+    """Una lease de lectura: mientras dure, quien lo abra para escribir espera. False si alguien lo tiene ya abierto para
+    escribir; None si este sistema de ficheros no las da."""
+    import errno
+    try:
+        fcntl.fcntl(fd, F_SETSIG, SIGURG)
+        fcntl.fcntl(fd, getattr(fcntl, "F_SETLEASE", 1024), fcntl.F_RDLCK)
+        return True
+    except OSError as e:
+        return False if e.errno in (errno.EAGAIN, errno.EWOULDBLOCK, errno.EACCES) else None
+
+
+def present(size_path: str | None = None) -> bool:
+    """¿Hay memoria reservada para un kernel de volcado y una unidad de kdump que lo cargue?"""
+    from arx.modules import modguard
+    reserved = modguard.crash_kernel()[1] if size_path is None else bool(size_path)
+    return reserved and any(os.path.exists(f"{d}/{u}") for d in UNIT_DIRS for u in UNITS)
+
+
+def unload_kexec() -> bool:
+    """En el guardián: descarga el kernel preparado para kexec (no el de volcado). True si ya no hay ninguno."""
+    from arx.modules import modguard
+    calls = modguard.KEXEC_CALLS.get(os.uname().machine)
+    if calls is None:
+        return False
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.syscall.restype = ctypes.c_long
+    zero = ctypes.c_long(0)
+    if libc.syscall(ctypes.c_long(calls[4]), ctypes.c_long(-1), ctypes.c_long(-1), zero, zero, ctypes.c_long(1)) != 0:
+        libc.syscall(ctypes.c_long(calls[1]), zero, zero, zero, zero)      # KEXEC_FILE_UNLOAD no está: sin segmentos
+    return modguard._first_line(modguard.KEXEC_LOADED) == "0"

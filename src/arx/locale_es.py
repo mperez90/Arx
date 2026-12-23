@@ -3573,13 +3573,116 @@ ES = {
     "recorded: who makes the kernel load each module": "apuntado: quién hace que el núcleo cargue cada módulo",
     "not recorded: {why}": "sin apuntar: {why}",
     "this kernel does not say": "este núcleo no lo dice",
-    "with an open window for everyone, services too (kdump loads at boot)":
-        "con una ventana abierta para todos, también los servicios (kdump se carga al arrancar)",
+    "with an open window for everyone, services too":
+        "con una ventana abierta para todos, también los servicios",
     "with an open window from a session": "con una ventana abierta desde una sesión",
-    "✓ For {m} min a session can load kernel modules (signed ones), and anyone with root a kernel for kexec "
-    "(systemctl kexec). It closes by itself; to close it now: arx protect modules lock":
-        "✓ Durante {m} min una sesión puede cargar módulos del núcleo (los firmados), y root, un núcleo para kexec "
-        "(systemctl kexec). Se cierra sola; para cerrarla ya: arx protect modules lock",
+    "✓ For {m} min this session can load kernel modules (signed ones) and a kernel for kexec (systemctl kexec); no other "
+    "session can. It closes by itself; to close it now: arx protect modules lock":
+        "✓ Durante {m} min esta sesión puede cargar módulos del núcleo (los firmados) y un núcleo para kexec (systemctl "
+        "kexec); ninguna otra. Se cierra sola; para cerrarla ya: arx protect modules lock",
+    # kdumpid: el núcleo de volcado de la distribución, por su identidad, y lo que deja una ventana al cerrarse
+    "⚠ This was not run from a session of this server: nothing can be loaded with this window except the distribution's "
+    "kdump. Open it from the session that loads.":
+        "⚠ Esto no se lanzó desde una sesión de este servidor: con esta ventana no se puede cargar nada salvo el kdump de "
+        "la distribución. Ábrela desde la sesión que va a cargar.",
+    "  A kernel loaded for kexec stays when the window closes (--keep-kexec).":
+        "  Un núcleo cargado para kexec se queda al cerrarse la ventana (--keep-kexec).",
+    "  A kernel loaded for kexec is unloaded when the window closes (--keep-kexec leaves it).":
+        "  Un núcleo cargado para kexec se descarga al cerrarse la ventana (--keep-kexec lo deja).",
+    "  The kdump files there are now are accepted.": "  Los ficheros de kdump que hay ahora quedan aceptados.",
+    "⚠ There is no kdump here to accept (no crashkernel= memory, or no kdump service).":
+        "⚠ Aquí no hay kdump que aceptar (sin memoria de crashkernel=, o sin servicio de kdump).",
+    "  kdump          {v}": "  kdump          {v}",
+    "needs a window: {why}": "pide una ventana: {why}",
+    "Arx is not looking at it yet": "Arx aún no lo está mirando",
+    "loaded in this boot; changing it takes a window": "cargado en este arranque; cambiarlo pide una ventana",
+    "loads at boot, once, when it is the distribution's":
+        "se carga al arrancar, una vez, si es el de la distribución",
+    "with unlock: accept the crash initramfs and the kdump configuration there are now":
+        "con unlock: aceptar el initramfs de volcado y la configuración de kdump que hay ahora",
+    "with unlock: a kernel loaded for kexec stays loaded when the window closes":
+        "con unlock: un núcleo cargado para kexec sigue cargado al cerrarse la ventana",
+    " (it was not opened from a session of this server: no session can load anything with it)":
+        " (no se abrió desde una sesión de este servidor: con ella ninguna sesión puede cargar nada)",
+    ". The window that was open was not opened from a session of this server, so it lets no session load anything: open it "
+    "from the session that loads":
+        ". La ventana que había no se abrió desde una sesión de este servidor, así que con ella ninguna sesión puede "
+        "cargar nada: ábrela desde la sesión que carga",
+    ". There was an open window, but it belongs to another session: only the one that opened it can load":
+        ". Había una ventana abierta, pero es de otra sesión: solo puede cargar la que la abrió",
+    "outside any service": "fuera de cualquier servicio",
+    "this kernel's BTF lacks what it needs": "al BTF de este núcleo le falta lo que necesita",
+    "the crash kernel of this boot had already been loaded once; changing it takes a window":
+        "el núcleo de volcado de este arranque ya se había cargado una vez; cambiarlo pide una ventana",
+    "Arx could not finish checking it in time": "a Arx no le dio tiempo a comprobarlo",
+    "it ended before Arx finished checking it": "terminó antes de que Arx acabara de comprobarlo",
+    "another process was attached to it": "otro proceso estaba enganchado a él",
+    "it had code in memory that is not from an intact package: {what}":
+        "tenía en memoria código que no es de un paquete intacto: {what}",
+    "this file is not as its package installed it: {what}": "este fichero no está como lo instaló su paquete: {what}",
+    "its environment sets {what}": "su entorno fija {what}",
+    "the kdump service did not launch it ({what})": "no lo lanzó el servicio de kdump ({what})",
+    "the kdump unit does not say that: {what}": "la unidad de kdump no dice eso: {what}",
+    "Arx does not know this part of its command: {what}": "Arx no conoce esta parte de su orden: {what}",
+    "the crash kernel's command line adds {what}, which neither this boot nor its accepted configuration has":
+        "la línea de órdenes del núcleo de volcado añade {what}, que no está ni en este arranque ni en la configuración "
+        "aceptada",
+    "{what} is neither the running kernel nor the one kdump's configuration names":
+        "{what} no es ni el núcleo en marcha ni el que nombra la configuración de kdump",
+    "{what} is not as its package installed it": "{what} no está como lo instaló su paquete",
+    "the crash initramfs {what} is not one the distribution's tool made in Arx's sight":
+        "el initramfs de volcado {what} no es uno que la herramienta de la distribución generara a la vista de Arx",
+    "{what} changed outside a window": "{what} cambió fuera de una ventana",
+    "something had {what} open for writing": "algo tenía {what} abierto para escribir",
+    "Arx could not check its own sealed state": "Arx no pudo comprobar su propio estado sellado",
+    "the kernel refused {who} loading a crash kernel (kdump) from {place}: {why}; {now}":
+        "el núcleo impidió a {who} cargar un núcleo de volcado (kdump) desde {place}: {why}; {now}",
+    ". If that change is yours, add --kdump to accept the files there are now":
+        ". Si el cambio es tuyo, añade --kdump para aceptar los ficheros que hay ahora",
+    "{unit} loaded the crash kernel with {exe}: {kernel} and {initrd}, both checked":
+        "{unit} cargó el núcleo de volcado con {exe}: {kernel} y {initrd}, los dos comprobados",
+    "the kernel stopped {who} attaching to the kexec program from {place} ({n} time(s))":
+        "el núcleo impidió a {who} engancharse al programa kexec desde {place} ({n} vez/veces)",
+    "what kexec has in memory is what it loads as the next kernel; with an open window it can be debugged:  arx protect "
+    "modules unlock --minutes 10":
+        "lo que kexec tiene en memoria es lo que carga como núcleo siguiente; con una ventana abierta se puede depurar:  "
+        "arx protect modules unlock --minutes 10",
+    "{who} unloaded the crash kernel (kdump) from {place}: if the server panics it will not save a dump":
+        "{who} descargó el núcleo de volcado (kdump) desde {place}: si el servidor se cae, no guardará el volcado",
+    "the crash kernel (kdump) was unloaded: if the server panics it will not save a dump":
+        "se descargó el núcleo de volcado (kdump): si el servidor se cae, no guardará el volcado",
+    "the crash kernel is what runs if the server panics. To have it again:  arx protect modules unlock --minutes 10  and "
+    "then systemctl restart kdump (kdump-tools on Debian and Ubuntu)":
+        "el núcleo de volcado es lo que corre si el servidor se cae. Para tenerlo otra vez:  arx protect modules unlock "
+        "--minutes 10  y después systemctl restart kdump (kdump-tools en Debian y Ubuntu)",
+    "the files of the distribution's kdump changed inside the window and are accepted now: {files}":
+        "los ficheros del kdump de la distribución cambiaron dentro de la ventana y quedan aceptados: {files}",
+    "Arx took the files of the distribution's kdump that there are now as the good ones: {files}":
+        "Arx dio por buenos los ficheros del kdump de la distribución que hay ahora: {files}",
+    "the crash kernel loads at boot only with these files; if you did not change them, look at who did":
+        "el núcleo de volcado solo se carga al arrancar con estos ficheros; si no los cambiaste tú, mira quién fue",
+    "the crash kernel loads at boot without a window when kdump loads it with these files":
+        "el núcleo de volcado se carga al arrancar sin ventana cuando kdump lo carga con estos ficheros",
+    "the crash kernel's files changed while {unit} was loading them: {kernel}, {initrd}":
+        "los ficheros del núcleo de volcado cambiaron mientras {unit} los cargaba: {kernel}, {initrd}",
+    "what runs if the server panics may not be what Arx checked. Load it again:  arx protect modules unlock --minutes 10  "
+    "and then systemctl restart kdump (kdump-tools on Debian and Ubuntu)":
+        "lo que corre si el servidor se cae puede no ser lo que Arx comprobó. Cárgalo otra vez:  arx protect modules "
+        "unlock --minutes 10  y después systemctl restart kdump (kdump-tools en Debian y Ubuntu)",
+    "the window closed and a kernel for kexec stays loaded, as you asked (--keep-kexec)":
+        "la ventana se cerró y un núcleo para kexec sigue cargado, como pediste (--keep-kexec)",
+    "systemctl kexec restarts the server with it; to drop it:  kexec -u":
+        "systemctl kexec reinicia el servidor con él; para descargarlo:  kexec -u",
+    "the window closed with a kernel for kexec still loaded: Arx unloaded it":
+        "la ventana se cerró con un núcleo para kexec aún cargado: Arx lo descargó",
+    "the window closed with a kernel for kexec still loaded, and Arx could not unload it":
+        "la ventana se cerró con un núcleo para kexec aún cargado, y Arx no pudo descargarlo",
+    "what is loaded in a window does not outlive it. To keep it until you restart:  arx protect modules unlock "
+    "--keep-kexec":
+        "lo que se carga en una ventana no dura más que ella. Para dejarlo hasta que reinicies:  arx protect modules "
+        "unlock --keep-kexec",
+    "systemctl kexec would restart the server with it; to drop it:  kexec -u":
+        "systemctl kexec reiniciaría el servidor con él; para descargarlo:  kexec -u",
     "no restart through kexec": "sin reinicio por kexec",
     "kexec swaps the running kernel for another without going through the firmware; nothing here uses it. Crash dumps "
     "(kdump) and normal reboots stay the same, and until the next reboot not even a window reopens it":

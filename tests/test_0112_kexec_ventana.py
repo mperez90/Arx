@@ -27,29 +27,55 @@ from test_0112_cuentas_gate import _Gate  # noqa: E402
 M64 = (1 << 64) - 1
 UNSET = 0xFFFFFFFF                       # loginuid de lo que no nació de un inicio de sesión
 USER_CG, UNIT_CG = 1000, 2000            # el cgroup de primer nivel: user.slice, y otro
-STATE, LOG, REQS, SEQ = 3, 4, 5, 6
+STATE, LOG, REQS, SEQ, WIN, KDUMP, EXES = 3, 4, 5, 6, 7, 8, 9
 REGS = {"nr": 0x40, "nr_size": 8, "load_nr": 246, "load_flags": 0x50, "load_segs": 0x60, "file_nr": 320,
         "file_flags": 0x58}
-OFF = {"arg": {"read": 1, "load": 0, "request": 0}, "loginuid": 0x700, "kexec": REGS}
+IDENT = {"group_leader": 0x10, "mm": 0x18, "start": 0x20, "exe_file": 0x28, "f_inode": 0x30, "i_ino": 0x38,
+         "i_sb": 0x40, "s_dev": 0x48, "i_generation": 0x50}
+OFF = {"arg": {"read": 1, "load": 0, "request": 0, "file": 0, "ptrace": 1, "child": 0}, "loginuid": 0x700,
+       "sessionid": 0x704, "kexec": REGS, "ident": IDENT}
 NOW = 100 * 10 ** 9
+START = 4200                             # el comienzo de quien corre, en ticks
+KEXEC, KERNEL, INITRD = (11, 5, 3), (21, 5, 0), (22, 5, 0)      # inodo, dispositivo y generación
 
 
 class Run:
     """Un núcleo de mentira: la memoria por bytes, los mapas y las funciones auxiliares que usan estos programas."""
-    CTX, TASK, PTREGS, NAME = 0x1000, 0x2000, 0x3000, 0x4000
+    CTX, TASK, PTREGS, NAME, MM = 0x1000, 0x2000, 0x3000, 0x4000, 0x5000
 
     def __init__(self, loginuid=UNSET, cg=UNIT_CG, nr=320, flags=0, uid=0, state=(0, 0, 0, 0, 0), now=NOW,
-                 comm=b"kexec", segs=4):
+                 comm=b"kexec", segs=4, ses=UNSET, win=None, exe=KEXEC, kdump=None, start=START):
         self.mem, self.heap, self.now, self.cg, self.uid, self.comm = {}, 0x900000, now, cg, uid, comm
-        self.tables = {STATE: {b"\0" * 4: struct.pack("<QQQQQ", *state)}, SEQ: {b"\0" * 4: b"\0" * 8}}
-        self.sizes = {STATE: (4, m.STATE_VALUE), LOG: (4, m.LOG_VALUE), REQS: (m.REQ_KEY, m.REQ_VALUE), SEQ: (4, 8)}
+        self.tables = {STATE: {b"\0" * 4: struct.pack("<QQQQQ", *state)}, SEQ: {b"\0" * 4: b"\0" * 8},
+                       WIN: {struct.pack("<II", *k): struct.pack("<Q", v) for k, v in (win or {}).items()},
+                       KDUMP: dict(kdump or {}), EXES: {b.file_key(KEXEC[1], KEXEC[0], KEXEC[2]): b"\1\0\0\0"}}
+        self.sizes = {STATE: (4, m.STATE_VALUE), LOG: (4, m.LOG_VALUE), REQS: (m.REQ_KEY, m.REQ_VALUE), SEQ: (4, 8),
+                      WIN: (8, 8), KDUMP: (16, m.KDUMP_VALUE), EXES: (16, 4)}
         self.where = {}
         self.put(self.TASK + 0x700, 4, loginuid)
+        self.put(self.TASK + 0x704, 4, ses)
+        self.put(self.TASK + IDENT["group_leader"], 8, self.TASK)
+        self.put(self.TASK + IDENT["start"], 8, start * 10_000_000 + 1234)
+        self.put(self.TASK + IDENT["mm"], 8, self.MM)
+        self.put(self.MM + IDENT["exe_file"], 8, self.file(0x6000, exe))
         self.put(self.PTREGS + REGS["nr"], 8, nr)
         self.put(self.PTREGS + REGS["load_segs"], 8, segs)
         for name in ("load_flags", "file_flags"):      # los de una llamada que no es ninguna de las dos, en los dos sitios
             if nr not in (246, 320) or (nr == 246) == (name == "load_flags"):
                 self.put(self.PTREGS + REGS[name], 8, flags)
+
+    def file(self, at, which):
+        """Un fichero abierto (struct file, su inodo y su superbloque) en `at`."""
+        for off, size, v in ((IDENT["f_inode"], 8, at + 0x100), (0x100 + IDENT["i_ino"], 8, which[0]),
+                             (0x100 + IDENT["i_sb"], 8, at + 0x200), (0x100 + IDENT["i_generation"], 4, which[2]),
+                             (0x200 + IDENT["s_dev"], 4, which[1])):
+            self.put(at + off, size, v)
+        return at
+
+    def reading(self, which):
+        """Lo que lee kernel_read_file: el fichero de su primer argumento."""
+        self.put(self.CTX, 8, self.file(0x7000, which))
+        return self
 
     def put(self, at, size, value):
         for i, x in enumerate((value & ((1 << 8 * size) - 1)).to_bytes(size, "little")):
@@ -85,6 +111,9 @@ class Run:
             k, v = self.sizes[r[1][1]]
             self.tables.setdefault(r[1][1], {})[self.raw(r[2], k)] = self.raw(r[3], v)
             return 0
+        if n == b.HELPER_MAP_DELETE:
+            self.tables[r[1][1]].pop(self.raw(r[2], self.sizes[r[1][1]][0]), None)
+            return 0
         if n == m.HELPER_PROBE_READ_KERNEL_STR:
             for i in range(r[2]):
                 self.mem[r[1] + i] = self.mem.get(r[3] + i, 0)
@@ -116,6 +145,8 @@ class Run:
                 r[d] = r[d] << imm & M64
             elif op == 0x77:
                 r[d] >>= imm
+            elif op == 0x37:
+                r[d] //= imm
             elif op in (0x79, 0x61):
                 r[d] = self.get(r[s] + off, 8 if op == 0x79 else 4)
             elif op in (0x7B, 0x63):
@@ -127,9 +158,10 @@ class Run:
                 self.tables[fd][key] = struct.pack("<Q", struct.unpack("<Q", self.tables[fd][key])[0] + r[s])
             elif op == 0x18:
                 r[d], pc = ("map", imm), pc + 1
-            elif op in (0x05, 0x15, 0x55, 0x1D, 0x2D):
+            elif op in (0x05, 0x15, 0x55, 0x1D, 0x5D, 0x2D):
                 pc += off if {0x05: lambda: True, 0x15: lambda: r[d] == imm & M64, 0x55: lambda: r[d] != imm & M64,
-                              0x1D: lambda: r[d] == r[s], 0x2D: lambda: r[d] > r[s]}[op]() else 0
+                              0x1D: lambda: r[d] == r[s], 0x5D: lambda: r[d] != r[s],
+                              0x2D: lambda: r[d] > r[s]}[op]() else 0
             elif op == 0x85:
                 r[0] = self.helper(imm, r)
             elif op == 0x95:
@@ -143,10 +175,16 @@ def state(enforce=1, window=0, flags=m.BPF_F_ENFORCE | m.BPF_F_KEXEC, kdump=0, u
     return window, enforce, user_cg, flags, kdump
 
 
-def decide(what=m.READING_KEXEC_IMAGE, hook="read", off=OFF, **kw):
-    """(¿negado?, decisión apuntada, clase apuntada) de una carga."""
-    k = Run(**kw).ask(what, off["arg"][hook])
-    rc = k.run(m.load_program(hook, off, STATE, LOG))
+def decide(what=m.READING_KEXEC_IMAGE, hook="read", off=OFF, file=KERNEL, twice=False, **kw):
+    """(¿negado?, decisión apuntada, clase apuntada) de una carga (con `twice`, de la segunda igual)."""
+    k = Run(**kw)
+    if hook == "read":
+        k.reading(file)
+    prog = m.load_program(hook, off, STATE, LOG, WIN, KDUMP, EXES)
+    rc = k.ask(what, off["arg"][hook]).run(prog)
+    if twice:
+        k.tables.pop(LOG, None)
+        rc = k.run(prog)
     got = k.tables.get(LOG) or {}
     if not got:
         return rc != 0, None, None
@@ -154,7 +192,8 @@ def decide(what=m.READING_KEXEC_IMAGE, hook="read", off=OFF, **kw):
     return rc != 0, m.DECIDED[dec], m.KIND_NAME[kind & 0xFF]
 
 
-SESSION = {"loginuid": 1000, "cg": USER_CG}
+SESSION = {"loginuid": 1000, "cg": USER_CG, "ses": 7}
+OPEN = {"state": state(window=NOW + 1), "win": {(1000, 7): NOW + 1}}      # la ventana que abrió la sesión 7 de 1000
 
 
 class Kexec(unittest.TestCase):
@@ -164,8 +203,27 @@ class Kexec(unittest.TestCase):
             for hook, nr in (("read", 320), ("load", 246)):
                 with self.subTest(who=who, hook=hook):
                     self.assertEqual(decide(hook=hook, nr=nr, state=state(), **who), (True, "denied", "kexec"))
-                    self.assertEqual(decide(hook=hook, nr=nr, state=state(window=NOW + 1), **who),
-                                     (False, "window", "kexec"))
+
+    def test_the_window_belongs_to_the_session_that_opened_it(self):
+        """También lo que esa sesión movió de cgroup; nadie más: ni otra sesión de la misma persona, ni un servicio."""
+        for hook, nr in (("read", 320), ("load", 246)):
+            for who in (SESSION, {**SESSION, "cg": 0}, {**SESSION, "cg": UNIT_CG}):
+                self.assertEqual(decide(hook=hook, nr=nr, **OPEN, **who), (False, "window", "kexec"))
+            for who in ({**SESSION, "ses": 8}, {**SESSION, "loginuid": 1001}, {"loginuid": 1000}, {}, {"cg": 0}):
+                with self.subTest(who=who, hook=hook):
+                    self.assertEqual(decide(hook=hook, nr=nr, **OPEN, **who), (True, "denied", "kexec"))
+        self.assertEqual(decide(state=state(window=NOW + 1), win={(1000, 7): NOW - 1}, **SESSION)[0], True)   # ya pasó
+        self.assertEqual(decide(state=state(window=NOW + 1), **SESSION)[0], True)           # abierta sin sesión
+
+    def test_a_module_too(self):
+        self.assertEqual(decide(m.READING_MODULE, **OPEN, **SESSION), (False, "window", "module"))
+        self.assertEqual(decide(m.READING_MODULE, **OPEN, **{**SESSION, "ses": 8}), (True, "denied", "module"))
+        self.assertEqual(decide(m.READING_MODULE, **OPEN), (False, "allowed", "module"))     # un servicio, como siempre
+
+    def test_a_kernel_without_audit_sessions(self):
+        off = {**OFF, "sessionid": None}
+        self.assertEqual(decide(off=off, state=state(window=NOW + 1), **SESSION), (False, "window", "kexec"))
+        self.assertEqual(decide(off=off, state=state(window=NOW), **SESSION), (True, "denied", "kexec"))
 
     def test_the_initramfs_of_kexec_too(self):
         self.assertEqual(decide(m.READING_KEXEC_INITRAMFS, state=state()), (True, "denied", "kexec"))
@@ -187,66 +245,112 @@ class Kexec(unittest.TestCase):
         self.assertEqual(decide(1, state=state(), **SESSION), (False, None, None))               # firmware
 
 
-class CrashKernel(unittest.TestCase):
-    BOOT = NOW + 10 ** 9
+def checked(until=NOW + 1, window=0, start=START, pid=77):
+    """Lo que el gate da al núcleo del kexec que comprobó."""
+    return {b.ident_key(pid, start): struct.pack("<QQQQII", until, window, KERNEL[0], INITRD[0], KERNEL[1], INITRD[1])}
 
-    def test_a_service_loads_it_at_boot(self):
-        for hook, nr, flag in (("read", 320, m.KEXEC_FILE_ON_CRASH), ("load", 246, m.KEXEC_ON_CRASH)):
-            with self.subTest(hook=hook):
-                kw = {"hook": hook, "nr": nr, "flags": flag}
-                self.assertEqual(decide(state=state(kdump=self.BOOT), **kw), (False, "allowed", "kdump"))
-                self.assertEqual(decide(state=state(kdump=0), **kw), (True, "denied", "kdump"))      # ya hay uno
-                self.assertEqual(decide(state=state(kdump=self.BOOT), **kw, **SESSION), (True, "denied", "kdump"))
-                self.assertEqual(decide(state=state(kdump=self.BOOT), **kw, cg=USER_CG), (True, "denied", "kdump"))
-                self.assertEqual(decide(state=state(kdump=self.BOOT), **kw, loginuid=1000), (True, "denied", "kdump"))
-                self.assertEqual(decide(state=state(window=NOW + 1), **kw, **SESSION), (False, "window", "kdump"))
+
+CALLS = ({"hook": "read", "nr": 320, "flags": m.KEXEC_FILE_ON_CRASH}, {"hook": "load", "nr": 246,
+                                                                      "flags": m.KEXEC_ON_CRASH})
+
+
+class CrashKernel(unittest.TestCase):
+    def test_the_one_that_was_checked_loads_it(self):
+        for kw in CALLS:
+            with self.subTest(hook=kw["hook"]):
+                self.assertEqual(decide(state=state(kdump=1), kdump=checked(), **kw), (False, "verified", "kdump"))
+                self.assertEqual(decide(state=state(kdump=1), **kw), (True, "denied", "kdump"))     # sin comprobar
+                for not_it in ({"start": START + 1}, {"pid": 78}, {"until": NOW}):
+                    self.assertEqual(decide(state=state(kdump=1), kdump=checked(**not_it), **kw),
+                                     (True, "denied", "kdump"))
+                self.assertEqual(decide(state=state(kdump=1), kdump=checked(), exe=(12, 5, 3), **kw),
+                                 (True, "denied", "kdump"))                    # ya corre otro ejecutable
+                self.assertEqual(decide(state=state(kdump=1), kdump=checked(), exe=(11, 5, 4), **kw),
+                                 (True, "denied", "kdump"))                    # el mismo inodo, reutilizado
+
+    def test_where_it_comes_from_is_not_enough(self):
+        """Ni el cgroup, ni no tener inicio de sesión, ni el momento: solo la identidad comprobada."""
+        for who in ({}, {"cg": 0}, SESSION, {"cg": USER_CG}, {"loginuid": 1000}):
+            for kw in CALLS:
+                self.assertEqual(decide(state=state(kdump=1), **kw, **who), (True, "denied", "kdump"))
+
+    def test_once_in_a_boot_unless_a_window_is_open(self):
+        for kw in CALLS:
+            self.assertEqual(decide(state=state(kdump=0), kdump=checked(), **kw), (True, "denied", "kdump"))
+            self.assertEqual(decide(state=state(kdump=0), kdump=checked(window=1), **kw), (False, "verified", "kdump"))
+            self.assertEqual(decide(**OPEN, **kw, **SESSION), (False, "window", "kdump"))      # quien abrió la ventana
+
+    def test_the_files_the_kernel_reads_are_the_checked_ones(self):
+        kw = {**CALLS[0], "state": state(kdump=1), "kdump": checked()}
+        initrd = m.READING_KEXEC_INITRAMFS
+        self.assertEqual(decide(initrd, file=INITRD, **kw), (False, "verified", "kdump"))
+        for what, file in ((m.READING_KEXEC_IMAGE, INITRD), (initrd, KERNEL), (initrd, (22, 6, 0)),
+                           (m.READING_KEXEC_IMAGE, (21, 6, 0))):
+            self.assertEqual(decide(what, file=file, **kw), (True, "denied", "kdump"))
+
+    def test_kexec_load_counts_once(self):
+        """Con los ficheros leídos por el kernel (kernel e initramfs, dos lecturas), mientras dure el proceso."""
+        kw = {"state": state(kdump=1), "twice": True}
+        self.assertEqual(decide(kdump=checked(), **CALLS[1], **kw), (True, "denied", "kdump"))
+        self.assertEqual(decide(kdump=checked(), **CALLS[0], **kw), (False, "verified", "kdump"))
 
     def test_only_the_crash_kernel(self):
         """Las banderas son las de la propia llamada: las de la otra, o una llamada que no es ninguna, no valen."""
         for hook, nr, flags in (("read", 320, 0), ("read", 320, m.KEXEC_ON_CRASH), ("load", 246, 0),
                                 ("load", 246, m.KEXEC_FILE_ON_CRASH), ("load", 283, 3), ("load", 528, 3)):
             with self.subTest(hook=hook, nr=nr, flags=flags):
-                self.assertEqual(decide(hook=hook, nr=nr, flags=flags, state=state(kdump=self.BOOT)),
+                self.assertEqual(decide(hook=hook, nr=nr, flags=flags, state=state(kdump=1), kdump=checked(window=1)),
                                  (True, "denied", "kexec"))
 
     def test_unloading_puts_no_code_in_the_kernel(self):
-        """kexec_load sin segmentos: kdump se para así al apagar."""
+        """kexec_load sin segmentos: pasa siempre; el de volcado se apunta, con la autoprotección puesta."""
         for who in ({}, SESSION):
-            for flags in (0, m.KEXEC_ON_CRASH):
-                self.assertEqual(decide(hook="load", nr=246, segs=0, flags=flags, state=state(), **who),
-                                 (False, None, None))
+            kw = {"hook": "load", "nr": 246, "segs": 0, **who}
+            self.assertEqual(decide(flags=0, state=state(), **kw), (False, None, None))
+            self.assertEqual(decide(flags=m.KEXEC_ON_CRASH, state=state(), **kw), (False, "allowed", "kdump_unload"))
+            self.assertEqual(decide(flags=m.KEXEC_ON_CRASH, state=state(flags=m.BPF_F_ENFORCE), **kw),
+                             (False, None, None))
         self.assertEqual(decide(hook="read", nr=320, segs=0, state=state())[0], True)      # la otra no tiene segmentos
 
     def test_a_kernel_that_does_not_say_which(self):
+        """Sin saber qué carga la llamada, solo la identidad comprobada."""
         off = {**OFF, "kexec": None}
-        self.assertEqual(decide(off=off, state=state(kdump=self.BOOT)), (False, "allowed", "kexec"))
-        self.assertEqual(decide(off=off, state=state()), (True, "denied", "kexec"))
+        self.assertEqual(decide(off=off, state=state(kdump=1), kdump=checked()), (False, "verified", "kexec"))
+        self.assertEqual(decide(off=off, state=state(kdump=1)), (True, "denied", "kexec"))
 
-    def test_the_boot_time_window(self):
+    def test_a_kernel_where_it_cannot_be_told(self):
+        off = {**OFF, "ident": None}
+        self.assertEqual(decide(off=off, state=state(kdump=1), kdump=checked(), **CALLS[0]), (True, "denied", "kdump"))
+        self.assertEqual(decide(off=off, **OPEN, **CALLS[0], **SESSION), (False, "window", "kdump"))
+
+    def test_what_the_kernel_says_of_the_crash_kernel(self):
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, True)
         paths = (str(d / "loaded"), str(d / "size"))
-
-        def until(now, loaded="0", size="268435456", soft=lambda: None):
+        self.assertEqual(m.crash_kernel(paths), (None, False))
+        for loaded, size, want in (("0", "0", (False, False)), ("0", "268435456", (False, True)),
+                                   ("1", "268435456", (True, True))):
             (d / "loaded").write_text(loaded + "\n")
             (d / "size").write_text(size + "\n")
-            return m.kdump_until(now, paths, soft)
-        self.assertEqual(until(20.0), m.KDUMP_BOOT_S * 10 ** 9)
-        self.assertEqual(until(20.0, loaded="1"), 0)                       # ya hay uno: cambiarlo pide la ventana
-        self.assertEqual(until(20.0, size="0"), 0)                         # sin crashkernel= no hay volcado que cargar
-        self.assertEqual(until(m.KDUMP_BOOT_S + 1.0, soft=lambda: 0.0), 0)      # no hubo soft-reboot
-        self.assertIsNone(until(m.KDUMP_BOOT_S + 1.0))                     # systemd no contesta
-        self.assertEqual(until(5000.0, soft=lambda: 4990.0), int(4990.0 + m.KDUMP_BOOT_S) * 10 ** 9)   # soft-reboot
-        self.assertEqual(until(9000.0, soft=lambda: 4990.0), 0)
-        self.assertEqual(m.kdump_until(20.0, (str(d / "no"), str(d / "size"))), 0)
+            self.assertEqual(m.crash_kernel(paths), want)
 
-    def test_when_the_last_soft_reboot_began(self):
-        from arx import sdbus
-        for props, want in (({}, None), ({"SoftRebootsCount": 0, "ShutdownStartTimestampMonotonic": 7}, 0.0),
-                            ({"SoftRebootsCount": 1}, None),
-                            ({"SoftRebootsCount": 2, "ShutdownStartTimestampMonotonic": 4_990_000_000}, 4990.0)):
-            with mock.patch.object(sdbus, "manager_property", props.get):
-                self.assertEqual(m._soft_reboot_start(), want)
+
+class KexecMemory(unittest.TestCase):
+    """Nadie se engancha al kexec del paquete sin ventana."""
+
+    def attach(self, mode=m.PTRACE_MODE_ATTACH, target=KEXEC, window=0, flags=m.BPF_F_ENFORCE | m.BPF_F_KEXEC):
+        k = Run(state=state(window=window, flags=flags), exe=target)
+        k.put(k.CTX, 8, k.TASK)
+        rc = k.ask(mode).run(m.kexec_mem_program(OFF, STATE, EXES, LOG))
+        got = k.tables.get(LOG)
+        return rc != 0, m.KIND_NAME[struct.unpack_from("<QQ", next(iter(got.values())))[1] & 0xFF] if got else None
+
+    def test_who_is_stopped(self):
+        self.assertEqual(self.attach(), (True, "kexec_mem"))
+        self.assertEqual(self.attach(mode=1), (False, None))                       # ps: leer su estado
+        self.assertEqual(self.attach(target=(99, 5, 0)), (False, None))            # otro programa cualquiera
+        self.assertEqual(self.attach(window=NOW + 1), (False, None))
+        self.assertEqual(self.attach(flags=m.BPF_F_ENFORCE), (False, None))        # sin la autoprotección
 
 
 class Regs(unittest.TestCase):
@@ -287,8 +391,7 @@ class Keeper(unittest.TestCase):
         with mock.patch.object(selfprotect, "arx_procs", lambda: {}), \
                 mock.patch.object(selfprotect, "_publish_ids", lambda ids: None), \
                 mock.patch.object(selfprotect, "settings", lambda cfg: {"enabled": cfg["protect"]["enabled"]}), \
-                mock.patch.object(m, "user_slice_id", lambda: USER_CG), \
-                mock.patch.object(m, "kdump_until", lambda now: 0):
+                mock.patch.object(m, "user_slice_id", lambda: USER_CG):
             k._sync_modules()
         return k, k.mg.set.call_args
 
@@ -300,24 +403,36 @@ class Keeper(unittest.TestCase):
         """Los programas de la autoprotección siguen puestos hasta que una cuenta la apaga: kexec, igual."""
         self.assertTrue(self.sync(False, sg=object())[1].kwargs["kexec"])
 
-    def test_the_crash_kernel_is_looked_at_until_it_is_there(self):
-        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
-        with mock.patch.object(m, "kdump_until", side_effect=[900, 900, 0]) as ku:
-            self.assertEqual([k._kdump_until() for _ in range(6)], [900, 900, 0, 0, 0, 0])
-        self.assertEqual(ku.call_count, 3)
-        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
-        with mock.patch.object(m, "kdump_until", return_value=None) as ku:          # systemd no contesta
-            self.assertEqual([k._kdump_until() for _ in range(9)], [0] * 9)
-        self.assertEqual(ku.call_count, 5)
+    def test_the_session_of_the_window_goes_to_the_kernel(self):
+        k, call = self.sync(True)
+        self.assertIsNone(call.kwargs["session"])
+        k.mod_window = {"loginuid": 1000, "ses": 7}
+        with mock.patch.object(selfprotect, "arx_procs", lambda: {}), \
+                mock.patch.object(selfprotect, "_publish_ids", lambda ids: None), \
+                mock.patch.object(selfprotect, "settings", lambda cfg: {"enabled": True}), \
+                mock.patch.object(m, "user_slice_id", lambda: USER_CG):
+            k._sync_modules()
+        self.assertEqual(k.mg.set.call_args.kwargs["session"], (1000, 7))
 
     def test_the_state_the_kernel_reads(self):
         g = m.ModGuard.__new__(m.ModGuard)
-        g.state_fd = STATE
+        g.state_fd, g.win_fd, g.windows = STATE, WIN, {}
+        with mock.patch.object(b, "map_update") as up, mock.patch.object(b, "map_delete") as gone:
+            g.set(True, USER_CG, 5, now=1.0, kexec=True, kdump=True, session=(1000, 7))
+            g.set(False, USER_CG, 0, now=2.0, kexec=True, session=(1000, 7))      # cerrada, y observando: nada se niega
+        self.assertEqual([struct.unpack("<QQQQQ", c.args[2]) for c in up.call_args_list if c.args[0] == STATE],
+                         [(5, 1, USER_CG, m.BPF_F_ENFORCE | m.BPF_F_KEXEC, 1), (0, 0, USER_CG, 0, 0)])
+        key = struct.pack("<II", 1000, 7)
+        self.assertEqual([c.args for c in up.call_args_list if c.args[0] == WIN], [(WIN, key, struct.pack("<Q", 5))])
+        gone.assert_called_once_with(WIN, key)
+
+    def test_a_window_without_a_session_lets_nobody_load(self):
+        g = m.ModGuard.__new__(m.ModGuard)
+        g.state_fd, g.win_fd, g.windows = STATE, WIN, {}
         with mock.patch.object(b, "map_update") as up:
-            g.set(True, USER_CG, 5, now=1.0, kexec=True, kdump_until_ns=9)
-            g.set(False, USER_CG, 0, now=2.0, kexec=True)                  # observando no se niega nada
-        self.assertEqual([struct.unpack("<QQQQQ", c.args[2]) for c in up.call_args_list],
-                         [(5, 1, USER_CG, m.BPF_F_ENFORCE | m.BPF_F_KEXEC, 9), (0, 0, USER_CG, 0, 0)])
+            for i, ses in enumerate((None, (None, None), (UNSET, 7), (1000, UNSET))):
+                g.set(True, USER_CG, 5 + i, now=1.0, kexec=True, session=ses)
+        self.assertEqual({c.args[0] for c in up.call_args_list}, {STATE})
 
 
 class Status(_Gate):
@@ -327,6 +442,7 @@ class Status(_Gate):
         self.start()
         g = m.ModGuard.__new__(m.ModGuard)
         g.state_fd, g.bpf_hook, g.requests_on, g.requests_why = STATE, True, requests, why
+        g.win_fd, g.windows, g.kdump_why = WIN, {}, None
         with mock.patch.object(b, "map_update"):
             g.set(True, USER_CG, 0, kexec=kexec)
         self.k.mg = g
@@ -368,25 +484,82 @@ class Told(unittest.TestCase):
             self.assertIn(words, f["detail"])
         self.assertEqual((f["sev"], f["kind"]), ("high", "kernel_code_denied"))
         self.assertIn("kdump-tools", f["why"])
-        self.assertEqual(m.findings([self.ev(kind="kdump", decision="allowed", unit="kdump-tools.service")]), [])
+
+    def test_the_crash_kernel_says_why_it_was_not_recognized(self):
+        def told(code, what=""):
+            return m.findings([self.ev(kind="kdump", unit="kdump.service", why_not=code, what=what)])[0]
+        for code, sev, word, accept in (("initrd", "crit", "/boot/i.img", True), ("conf", "high", "/etc/kdump.conf", True),
+                                        ("turn", "high", "una vez", False), ("cmdline", "high", "init=/x", False)):
+            f = told(code, word if "/" in word else "")
+            self.assertEqual(f["sev"], sev)
+            self.assertIn(word, f["detail"])
+            self.assertEqual("--kdump" in f["why"], accept)
+        for code in ("late", "gone", "traced", "maps", "script", "env", "unit", "unitfile", "option", "kernel",
+                     "kernel_changed", "writing", "state"):
+            self.assertIn(m.kdump_why(code, "XX"), told(code, "XX")["detail"])
+        self.assertIsNone(m.kdump_why(None))
+
+    def test_the_window_was_not_its_own(self):
+        for kind in ("kexec", "kdump", "module"):
+            f = m.findings([self.ev(kind=kind, unit="a.service", window="other")])[0]
+            self.assertIn("es de otra sesión", f["why"])
+            f = m.findings([self.ev(kind=kind, unit="a.service", window="none")])[0]
+            self.assertIn("no se abrió desde una sesión", f["why"])
+
+    def test_a_recognized_crash_kernel_is_always_told(self):
+        f = m.findings([self.ev(kind="kdump", decision="verified", unit="", kdump_unit="kdump.service",
+                                kdump_exe="/usr/sbin/kexec", kernel="/boot/vmlinuz-6", initrd="/boot/i.img")])[0]
+        self.assertEqual((f["sev"], f["kind"]), ("info", "kernel_code_load"))
+        for word in ("kdump.service", "/usr/sbin/kexec", "/boot/vmlinuz-6", "/boot/i.img"):
+            self.assertIn(word, f["detail"])
+
+    def test_unloading_the_crash_kernel(self):
+        def told(**kw):
+            return m.findings([self.ev(kind="kdump_unload", decision="allowed", unit="cron.service", **kw)])
+        self.assertEqual((told()[0]["sev"], told()[0]["kind"]), ("high", "kernel_code_load"))
+        self.assertIn("cron.service", told()[0]["detail"])
+        self.assertEqual(told(window="open")[0]["sev"], "info")
+        self.assertEqual(told(shutdown=True), [])
+        self.assertIn("se descargó", told(pid=None)[0]["detail"])
+
+    def test_attaching_to_kexec(self):
+        f = m.findings([self.ev(kind="kexec_mem", session_uid=1000, user="ana", n=2)])[0]
+        self.assertEqual((f["sev"], f["kind"]), ("crit", "kernel_code_denied"))
+        self.assertIn("una sesión de ana", f["detail"])
 
     def test_without_self_protection_it_is_told_anyway(self):
         f = m.findings([self.ev(decision="allowed", unit="web.service", typed=True)])[0]
         self.assertEqual((f["sev"], f["kind"]), ("high", "kernel_code_load"))
         self.assertIn("web.service", f["detail"])
-        self.assertEqual(m.findings([self.ev(decision="allowed", unit="kdump.service", typed=False)]), [])   # no se sabe
 
-    def test_kdump_at_boot_is_not_news(self):
-        """Su unidad (oneshot) ya no tiene cgroup cuando se lee: no es una unidad efímera de systemd-run."""
+    def test_kdump_without_self_protection(self):
+        """Se dice siempre: el de la unidad de kdump, sin alarma; su unidad (oneshot) puede no tener ya cgroup."""
         def told(loaded="0", **kw):
             with mock.patch.object(m, "_first_line", lambda path: loaded):
-                return len(m.findings([self.ev(decision="allowed", **kw)]))
-        self.assertEqual(told(kind="kdump", unit="", typed=True), 0)
-        self.assertEqual(told(kind="kdump", unit="run-u7.service", typed=True), 1)
-        self.assertEqual(told(kind="kexec", unit="", typed=False), 0)
-        self.assertEqual(told(kind="kexec", unit="", typed=False, loaded="1"), 1)      # quedó uno para reiniciar
-        self.assertEqual(told(kind="kexec", unit="", typed=True), 1)
-        self.assertEqual(told(kind="module", unit=""), 1)
+                return [f["sev"] for f in m.findings([self.ev(decision="allowed", **kw)])]
+        self.assertEqual(told(kind="kdump", unit="kdump-tools.service", typed=True), ["info"])
+        self.assertEqual(told(kind="kdump", unit="", typed=True), ["info"])
+        self.assertEqual(told(kind="kdump", unit="run-u7.service", typed=True), ["high"])
+        self.assertEqual(told(kind="kexec", unit="", typed=False), ["info"])
+        self.assertEqual(told(kind="kexec", unit="", typed=False, loaded="1"), ["high"])      # quedó uno para reiniciar
+        self.assertEqual(told(kind="kexec", unit="", typed=True), ["high"])
+        self.assertEqual(told(kind="module", unit=""), ["high"])
+
+    def test_the_unit_in_any_slice(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        ids = {}
+        for rel in ("system.slice/web.service", "machine.slice/vm.scope", "docker/abc", "user.slice/user-1000.slice"):
+            (d / rel).mkdir(parents=True)
+            ids[rel] = (d / rel).stat().st_ino
+        self.assertEqual(m.unit_of(ids["system.slice/web.service"], str(d)), "web.service")
+        self.assertEqual(m.unit_of(ids["machine.slice/vm.scope"], str(d)), "machine.slice/vm.scope")
+        self.assertEqual(m.unit_of(ids["docker/abc"], str(d)), "docker/abc")
+        self.assertIsNone(m.unit_of(ids["user.slice/user-1000.slice"], str(d)))
+        self.assertEqual(m.unit_of(1, str(d)), "")                         # ya no existe
+        self.assertIsNone(m.unit_of(0, str(d)))
+        f = m.findings([self.ev(kind="module", decision="allowed", unit="machine.slice/run-u3.service")])
+        self.assertEqual(f[0]["sev"], "high")
 
     def test_two_units_are_two_alerts(self):
         fps = {m.findings([self.ev(unit=u)])[0]["fp_key"] for u in ("a.service", "b.service")}
