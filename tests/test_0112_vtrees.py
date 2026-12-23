@@ -161,6 +161,8 @@ class VM:
         if n == bpflsm.HELPER_MAP_LOOKUP:
             return self.maps[fd].get(key, 0)
         if n == bpflsm.HELPER_MAP_UPDATE:
+            if r[4] == 1 and key in self.maps[fd]:            # BPF_NOEXIST
+                return (-17) & M64
             self.update(fd, key, self.read(r[3], VALUE[fd]))
             return 0
         raise AssertionError(n)
@@ -629,6 +631,47 @@ class Links(unittest.TestCase):
         fs = Fs()
         new = fs.mkdir(fs.tree)
         fs.link(fs.dentry(fs.tree), fs.free(new))
+        self.assertEqual(fs.rename(new, fs.free(fs.outside)), -bpflsm.EPERM)
+
+
+class TheTreeRootAndDepth(unittest.TestCase):
+    def reparent(self, fs, d, parent):
+        """Lo que haría el núcleo tras un renombre: el dentry de `d` cuelga ahora de `parent`."""
+        fs.vm.put(d + OFF["d_parent"], 8, parent)
+
+    def test_a_new_folder_above_the_tree_root_does_not_make_its_content_new(self):
+        fs = Fs()
+        files = [fs.dentry(fs.dir(fs.tree)) for _ in range(3)]
+        above = fs.mkdir(fs.tree)                             # una carpeta nueva del propio árbol…
+        self.reparent(fs, above, fs.root)                     # …que salió (gratis)…
+        self.reparent(fs, fs.tree, above)                     # …y el árbol dentro de ella
+        for f in files:
+            fs.unlink(f)
+        self.assertEqual(fs.spent(), 3)
+
+    def test_below_the_deepest_level_a_tree_filesystem_still_counts(self):
+        fs = Fs()
+        d = fs.tree
+        for _ in range(kshield.VT_DEPTH + 2):
+            d = fs.dir(d)
+        fs.unlink(fs.dentry(d))
+        fs.write(fs.dentry(d))
+        self.assertEqual(fs.spent(), 2)
+
+    def test_what_was_marked_older_before_being_recorded_stays_older(self):
+        for boot in (1000, 100):                              # también en los primeros minutos tras arrancar
+            self.marked_older(boot)
+
+    def marked_older(self, boot):
+        fs = Fs()
+        fs.vm.now = boot * SEC
+        new = fs.dir(fs.tree)                                 # mkdir hecho, su fexit aún no ha corrido…
+        old = fs.dir(fs.tree)
+        dst = fs.free(new)
+        fs.rename(old, dst)                                   # …y dentro, algo de antes (lo marca como de antes)
+        fs.call("vt_mkdir", 0, 0, new, 0o755, 0)              # el fexit llega tarde: no lo vuelve nuevo
+        self.reparent(fs, old, new)
+        fs.vm.put(dst + OFF["d_inode"], 8, fs.vm.get(old + OFF["d_inode"], 8))
         self.assertEqual(fs.rename(new, fs.free(fs.outside)), -bpflsm.EPERM)
 
 

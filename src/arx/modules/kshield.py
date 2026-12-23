@@ -868,6 +868,7 @@ VT_SRC_TREE, VT_DIROUT = -72, -80  # el árbol de un directorio que se mueve; 1:
 VT_WIN = -128                     # (loginuid, sesión) de quien llama: [-128, -120)
 VT_DV = -144                      # un valor de vdir: [-144, -128) (16 bytes)
 VT_WINDOWS_MAX = 16
+BPF_NOEXIST = 1                   # map_update: solo si no estaba (lo marcado como de antes no vuelve a ser nuevo)
 VT_OK = -176                      # la clave de vout: [-176, -152) (24 bytes)
 VT_QK, VT_QV = -184, -200         # la clave y un valor nuevo de vcquota
 VT_DK = -224                      # la clave de vdir: [-224, -208) (uid << 32 | árbol, loginuid, 0)
@@ -924,13 +925,14 @@ def _vt_walk(off: dict, fds: dict, p: str, hit: str, miss: str) -> list:
                 f"{p}up{i}", b.ldx_dw(2, 7, off["d_parent"]), ("jeq_imm", 2, 0, miss),
                 ("jeq_reg", 2, 7, f"{p}root" if _vt_loose(off, fds) else miss),
                 b.mov_reg(7, 2)]
-    out += [("ja", miss)]
+    out += [("ja", f"{p}deep" if _vt_loose(off, fds) else miss)]
     if _vt_loose(off, fds):
         # la raíz de lo que se subió: un dentry suelto (DCACHE_DISCONNECTED) de un sistema de ficheros que tiene un
         # árbol valioso cuenta como de ese árbol (no se sabe dónde está)
         out += [f"{p}root", b.ldx_w(2, 7, off["d_flags"]), b.and_imm(2, off["dcache_disconnected"]),
                 ("jeq_imm", 2, 0, miss),
-                b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, miss), b.ldx_dw(2, 1, off["i_sb"]),
+                # (y agotados los VT_DEPTH niveles sin llegar a nada: en un sistema de ficheros con árbol, cuenta)
+                f"{p}deep", b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, miss), b.ldx_dw(2, 1, off["i_sb"]),
                 ("jeq_imm", 2, 0, miss), b.ldx_w(2, 2, off["s_dev"]), b.stx_w(10, 2, -16),
                 b.ld_map_fd(1, fds["vsb"]), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
                 ("jne_imm", 0, 0, hit), ("ja", miss)]
@@ -949,7 +951,13 @@ def _vt_fresh(off: dict, fds: dict, yes: str, no: str, p: str) -> list:
     for i in range(VT_DEPTH + 1):
         out += [b.ldx_dw(1, 9, off["d_inode"]), ("jeq_imm", 1, 0, f"{p}n{i}"),
                 *_vt_recent(off, fds, yes, f"{p}n{i}"),
-                f"{p}n{i}", b.ldx_dw(2, 9, off["d_parent"]), ("jeq_imm", 2, 0, no), ("jeq_reg", 2, 9, no),
+                # la raíz de un árbol corta la herencia: lo de encima no lo hace reciente
+                f"{p}n{i}", b.ldx_dw(1, 9, off["d_inode"]), ("jeq_imm", 1, 0, f"{p}m{i}"),
+                b.ldx_dw(2, 1, off["i_ino"]), b.stx_dw(10, 2, -24), b.ldx_dw(2, 1, off["i_sb"]),
+                ("jeq_imm", 2, 0, f"{p}m{i}"), b.ldx_w(2, 2, off["s_dev"]), b.stx_dw(10, 2, -16),
+                b.ld_map_fd(1, fds["vtrees"]), b.mov_reg(2, 10), b.add_imm(2, -24), b.call(b.HELPER_MAP_LOOKUP),
+                ("jne_imm", 0, 0, no),
+                f"{p}m{i}", b.ldx_dw(2, 9, off["d_parent"]), ("jeq_imm", 2, 0, no), ("jeq_reg", 2, 9, no),
                 b.mov_reg(9, 2)]
     return out + [("ja", no)]
 
@@ -1018,7 +1026,7 @@ def _vt_record_created(off: dict, fds: dict, dirs: bool = False) -> list:
                 "qok"]
     return out + [b.call(b.HELPER_KTIME), b.stx_dw(10, 0, -56),
                   b.ld_map_fd(1, fds["vcreated"]), b.mov_reg(2, 10), b.add_imm(2, -48), b.mov_reg(3, 10),
-                  b.add_imm(3, -56), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE), ("ja", "allow")]
+                  b.add_imm(3, -56), b.mov_imm(4, BPF_NOEXIST), b.call(b.HELPER_MAP_UPDATE), ("ja", "allow")]
 
 
 def _vt_write_candidate(off: dict, fds: dict) -> list:
@@ -1056,7 +1064,7 @@ def _vt_recent(off: dict, fds: dict, yes: str, no: str) -> list:
     """r1 = un inodo: a `yes` si está en vcreated desde hace menos de VT_RECENT_S; si no, a `no`. Usa [r10-48..-33]."""
     return [*_vt_created_key(off, no),
             b.ld_map_fd(1, fds["vcreated"]), b.mov_reg(2, 10), b.add_imm(2, -48), b.call(b.HELPER_MAP_LOOKUP),
-            ("jeq_imm", 0, 0, no), b.ldx_dw(8, 0, 0),
+            ("jeq_imm", 0, 0, no), b.ldx_dw(8, 0, 0), ("jeq_imm", 8, 0, no),   # 0: marcado como de antes
             b.call(b.HELPER_KTIME), b.insn(0x1F, 0, 8), b.insn(0x37, 0, 0, 0, 1_000_000_000),
             ("jgt_imm", 0, VT_RECENT_S, no), ("ja", yes)]
 
@@ -1068,7 +1076,8 @@ def _vt_unrecent(off: dict, fds: dict) -> list:
     for i in range(VT_DEPTH):
         out += [b.ldx_dw(1, 7, off["d_inode"]), ("jeq_imm", 1, 0, f"un{i}"),
                 *_vt_created_key(off, f"un{i}"),
-                b.ld_map_fd(1, fds["vcreated"]), b.mov_reg(2, 10), b.add_imm(2, -48), b.call(b.HELPER_MAP_DELETE),
+                b.st_dw(10, -56, 0), b.ld_map_fd(1, fds["vcreated"]), b.mov_reg(2, 10), b.add_imm(2, -48),
+                b.mov_reg(3, 10), b.add_imm(3, -56), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
                 b.ldx_dw(2, 10, -48), b.stx_dw(10, 2, -24), b.ldx_w(2, 10, -40), b.stx_dw(10, 2, -16),
                 b.ld_map_fd(1, fds["vtrees"]), b.mov_reg(2, 10), b.add_imm(2, -24), b.call(b.HELPER_MAP_LOOKUP),
                 ("jne_imm", 0, 0, "dirin_done"),
