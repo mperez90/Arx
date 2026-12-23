@@ -10568,6 +10568,10 @@ ES = {
     "puts the new one in use":
         "un usuario del TPM es lo que instaló su paquete firmado, sin tocar; si actualizaste systemd, «systemctl "
         "daemon-reexec» pone en uso el nuevo",
-    "too many addresses of its network {net} attack at once, and someone this server knows logs in from it: new SSH connections from the whole network are slowed down in the kernel, with one limit ({d}); the exact addresses of the administration sessions and of the baseline get in as always":
-        "demasiadas direcciones de su red {net} atacan a la vez, y desde ella entra alguien que este servidor conoce: las conexiones SSH nuevas de toda la red se frenan en el núcleo, con un solo límite ({d}); las direcciones exactas de las sesiones de administración y de la base entran como siempre",
+    "its network {net} is the one {who} logs in from, and too many of its addresses attack at once: most likely a machine inside that network is compromised. New SSH connections from the whole network are slowed down in the kernel, with one limit, for {d}; the exact addresses of the baseline and of the administration sessions and logins get in as always · to lift it: «Undo», or  arx unblock {net}":
+        "su red {net} es desde la que entra {who}, y demasiadas de sus direcciones atacan a la vez: lo más probable es que haya una máquina comprometida dentro de esa red. Las conexiones SSH nuevas de toda la red se frenan en el núcleo, con un solo límite, durante {d}; las direcciones exactas de la base y de las sesiones y accesos de administración entran como siempre · para levantarlo: «Deshacer», o  arx unblock {net}",
+    "someone who administers this server":
+        "alguien que administra este servidor",
+    "its network {net} was already slowed down: one more of its addresses attacked, so the brake lasts {d} more":
+        "su red {net} ya estaba frenada: atacó otra de sus direcciones, así que el freno dura {d} más",
 }

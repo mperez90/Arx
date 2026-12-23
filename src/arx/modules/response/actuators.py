@@ -327,6 +327,9 @@ _UFW_NUM_RE = re.compile(r"^\[\s*(\d+)\]\s+(.+?)\s{2,}(ALLOW|DENY|REJECT|LIMIT)(
                          r"\s*(?:#\s*(.*?))?\s*$")
 
 
+_UFW_LOG_RE = re.compile(r"\s*\(log(?:-all)?\)\s*$")
+
+
 def ufw_rules() -> list[dict] | None:
     """[{n, to, action, from, comment, v6}] de `ufw status numbered`, o None si no se puede preguntar."""
     if not runcmd.tool("ufw"):
@@ -339,7 +342,8 @@ def ufw_rules() -> list[dict] | None:
     for line in textlines(out):
         m = _UFW_NUM_RE.match(line.strip())
         if m:
-            to, frm = m.group(2).strip(), m.group(5).strip()
+            # Z2: «(log)» / «(log-all)» (la regla registra lo que casa) no cambia lo que la regla deja pasar
+            to, frm = m.group(2).strip(), _UFW_LOG_RE.sub("", m.group(5)).strip()
             rules.append({"n": int(m.group(1)), "to": to.replace(" (v6)", ""), "action": m.group(3),
                           "dir": m.group(4) or "IN", "from": frm.replace(" (v6)", ""),
                           "comment": (m.group(6) or "").strip() or None, "v6": "(v6)" in to or "(v6)" in frm})

@@ -18,6 +18,7 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import ipaddress  # noqa: E402
 import json  # noqa: E402
 import pwd  # noqa: E402
 import shutil  # noqa: E402
@@ -437,7 +438,7 @@ class TheBrakeAgainstADistributedCampaign(Isolated):
         self.assertEqual(tools[:cap], ["nft_sshslow"] * cap)
         self.assertEqual(tools[cap], "nft_sshslownet", outs[cap]["status"])
         self.assertIn("las direcciones exactas", outs[cap]["status"])
-        self.assertTrue(all("ya frenada" in o["status"] for o in outs[cap + 1:]))
+        self.assertTrue(all("ya estaba frenada" in o["status"] for o in outs[cap + 1:]))   # Z1: cada nueva lo renueva
         self.assertFalse([c for c in self.nft_adds() if "block_net" in c])
         self.assertEqual(sum(1 for b in response._load_blocks()
                              if (b.get("revert") or {}).get("tool") == "nft_sshslow"), cap)
@@ -465,7 +466,7 @@ class TheBrakeAgainstADistributedCampaign(Isolated):
         cap = response.NET64_ADDR_MAX
         self.assertEqual([o["revert"]["tool"] for o in outs[:cap]], ["nft_ip"] * cap)
         self.assertEqual(outs[cap]["revert"]["tool"], "nft_sshslownet", outs[cap]["status"])
-        self.assertTrue(all("ya frenada" in o["status"] for o in outs[cap + 1:]))
+        self.assertTrue(all("ya estaba frenada" in o["status"] for o in outs[cap + 1:]))   # Z1: cada nueva lo renueva
         self.assertEqual(sum(1 for b in response._load_blocks() if (b.get("revert") or {}).get("tool") == "nft_ip"), cap)
 
     def test_another_service_inside_a_legitimate_64_keeps_its_block_and_spends_quota_per_address(self):
@@ -516,6 +517,122 @@ class TheBrakeAgainstADistributedCampaign(Isolated):
         for i in range(3):
             out = response.handle(brute(f"77.239.127.{20 + i}"), enforce=True, cfg={}, now=now)
         self.assertIn("77.239.127.0/24", out["status"])
+
+    def legit_brake(self):
+        """Un /64 legítimo (ana entra desde 2a01:4f8:aa:2::99) con ocho direcciones del atacante ya bloqueadas: la
+        novena pone el freno del /64 entero. Devuelve lo que contestó."""
+        self.patch(response, "_nft_setup_sshslow", lambda: True)
+        self.patch(response, "_nft_setup_sshslow_net", lambda: True)
+        self.patch(response, "_nft_setup_net", lambda: True)
+        self.legit64()
+        self.patch(response, "_baseline_pairs", lambda: {"2a01:4f8:aa:2::99": {"ana"}})
+        self.patch(response, "_compromised_accounts", lambda: set())
+        self.patch(response, "_recent_admin_logins", lambda bad=None: {})
+        self.t0 = datetime.now(timezone.utc)
+        outs = [response.handle(brute(f"2a01:4f8:aa:2::{i:x}"), enforce=True, cfg={}, now=self.t0)
+                for i in range(1, response.NET64_ADDR_MAX + 2)]
+        return outs[-1]
+
+    def net64_record(self):
+        return next(b for b in response._load_blocks() if (b.get("revert") or {}).get("tool") == "nft_sshslownet")
+
+    def test_the_brake_of_a_legitimate_64_is_short_and_says_who_and_how_to_lift_it(self):
+        """Z1: el freno del /64 legítimo dura LEGIT64_TTL_MIN (no las 6 h del freno por dirección), y su aviso (alto)
+        nombra la red, dice que es desde la que entra ana, que lo probable es una máquina comprometida dentro, y cómo
+        levantarlo."""
+        out = self.legit_brake()
+        self.assertEqual(out["revert"]["tool"], "nft_sshslownet", out["status"])
+        self.assertEqual(out["finding"]["sev"] if "finding" in out else "high", "high")
+        for text in ("2a01:4f8:aa:2::/64", "ana", "comprometida", "«Deshacer»", "arx unblock 2a01:4f8:aa:2::/64"):
+            self.assertIn(text, out["status"])
+        b = self.net64_record()
+        span = response._base._parse_dt(b["expires_at"]) - response._base._parse_dt(b["applied_at"])
+        self.assertEqual(span, timedelta(minutes=response.LEGIT64_TTL_MIN))
+        self.assertLess(response.LEGIT64_TTL_MIN, response.SSHSLOW_TTL_MIN)
+        self.assertEqual(b["ips"], ["2a01:4f8:aa:2::9"])
+
+    def test_only_a_new_address_with_failures_renews_it(self):
+        """Z1: con el freno puesto, una dirección que ya tiene el suyo (aunque sus fallos sigan subiendo) no lo renueva;
+        un escaneo (solo SYN) tampoco; una dirección nueva de la red con fallos verificados, sí: LEGIT64_TTL_MIN desde
+        ahora."""
+        self.legit_brake()
+        first = self.net64_record()["expires_at"]
+        later = self.t0 + timedelta(minutes=10)
+        response.handle(brute("2a01:4f8:aa:2::1", fails=40), enforce=True, cfg={}, now=later)
+        response.handle(brute("2a01:4f8:aa:2::9", fails=30), enforce=True, cfg={}, now=later)   # la que lo puso
+        response.handle(scan("2a01:4f8:aa:2::51"), enforce=True, cfg={}, now=later)
+        self.assertEqual(self.net64_record()["expires_at"], first)
+        self.assertEqual(self.net64_record()["ips"], ["2a01:4f8:aa:2::9"])
+        out = response.handle(brute("2a01:4f8:aa:2::52"), enforce=True, cfg={}, now=later)
+        self.assertIn("ya estaba frenada", out["status"])
+        b = self.net64_record()
+        self.assertAlmostEqual(response._base._parse_dt(b["expires_at"]).timestamp(),
+                               (later + timedelta(minutes=response.LEGIT64_TTL_MIN)).timestamp(), delta=1)
+        self.assertEqual(b["ips"], ["2a01:4f8:aa:2::52", "2a01:4f8:aa:2::9"])
+
+    def test_an_address_with_its_own_brake_does_not_renew_it(self):
+        """Z1: con el techo lleno, las ocho primeras tienen su freno por dirección; sus fallos siguientes no renuevan el
+        del /64."""
+        self.full()
+        self.legit64()
+        self.patch(response, "_recent_admin_logins", lambda bad=None: {})
+        outs = self.rotate("2a01:4f8:aa:2::", n=response.NET64_ADDR_MAX + 1)
+        self.assertEqual(outs[-1]["revert"]["tool"], "nft_sshslownet", outs[-1]["status"])
+        first = self.net64_record()["expires_at"]
+        response.handle(brute("2a01:4f8:aa:2::1", fails=40), enforce=True, cfg={},
+                        now=datetime.now(timezone.utc) + timedelta(minutes=10))
+        self.assertEqual(self.net64_record()["expires_at"], first)
+        self.assertEqual(self.net64_record()["ips"], [f"2a01:4f8:aa:2::{response.NET64_ADDR_MAX + 1:x}"])
+
+    def test_lifting_it_by_hand_is_not_undone_by_the_failures_of_before(self):
+        """Z1: «arx unblock <red>» lo levanta; lo que lo puso no lo vuelve a poner (ni la misma huella, ni más fallos de
+        esa dirección). Una dirección nueva de la red con fallos verificados, sí."""
+        self.legit_brake()
+        response.handle(brute("2a01:4f8:aa:2::52"), enforce=True, cfg={}, now=self.t0)   # una nueva lo renovó
+        ok, msg = response.unblock("2a01:4f8:aa:2::/64", now=self.t0)
+        self.assertTrue(ok, msg)
+        self.assertFalse([b for b in response._load_blocks() if (b.get("revert") or {}).get("tool") == "nft_sshslownet"])
+        later = self.t0 + timedelta(minutes=5)
+        for f in (brute(f"2a01:4f8:aa:2::{response.NET64_ADDR_MAX + 1:x}"),
+                  brute(f"2a01:4f8:aa:2::{response.NET64_ADDR_MAX + 1:x}", fails=30),
+                  brute("2a01:4f8:aa:2::52", fails=30)):
+            out = response.handle(f, enforce=True, cfg={}, now=later)
+            self.assertNotEqual((out.get("revert") or {}).get("tool"), "nft_sshslownet", out["status"])
+        out = response.handle(brute("2a01:4f8:aa:2::53"), enforce=True, cfg={}, now=later)
+        self.assertEqual(out["revert"]["tool"], "nft_sshslownet", out["status"])
+
+    def test_a_brake_put_again_before_the_old_record_is_collected_is_lifted_whole(self):
+        """Z1 (visto en el lab): el freno caduca en el núcleo, su registro aún no se ha recogido y otra dirección lo
+        vuelve a poner. La renovación solo toca el vigente, y «arx unblock <red>» los levanta todos (son un solo
+        elemento), sin pedir que se concrete."""
+        self.legit_brake()
+        later = self.t0 + timedelta(minutes=response.LEGIT64_TTL_MIN + 5)
+        out = response.handle(brute("2a01:4f8:aa:2::54"), enforce=True, cfg={}, now=later)
+        self.assertEqual(out["revert"]["tool"], "nft_sshslownet", out["status"])
+        recs = [b for b in response._load_blocks() if (b.get("revert") or {}).get("tool") == "nft_sshslownet"]
+        self.assertEqual(sorted(tuple(b["ips"]) for b in recs), [("2a01:4f8:aa:2::54",), ("2a01:4f8:aa:2::9",)])
+        ok, msg = response.unblock("2a01:4f8:aa:2::/64", now=later)
+        self.assertTrue(ok, msg)
+        self.assertFalse([b for b in response._load_blocks() if (b.get("revert") or {}).get("tool") == "nft_sshslownet"])
+
+    def test_admin_logins_of_the_last_day_are_spared_by_their_exact_address(self):
+        """Z1: un acceso de administración con éxito (con llave, verificado) de las últimas 24 h exime su dirección
+        exacta: la temporal de ayer del portátil entra hoy aunque su /64 esté frenado. No los de más de un día, ni los
+        de una cuenta comprometida, ni los de una cuenta que no administra."""
+        from arx.modules import sensors
+        t = response._now().timestamp()
+        slow_mem = {"2a01:4f8:aa:2::77": {"ok": t - 3600, "oku": ["ana"]},
+                    "2a01:4f8:aa:2::78": {"ok": t - 2 * 86400, "oku": ["ana"]},
+                    "2a01:4f8:aa:2::79": {"ok": t - 60, "oku": ["eve"]},
+                    "2a01:4f8:aa:2::80": {"ok": t - 60, "oku": ["web"]},
+                    "2a01:4f8:aa:2::81": {"ok": t - 60}}
+        self.patch(sensors, "_win_read", lambda name, default=None: slow_mem if name == "auth_slow" else default)
+        self.patch(response.accounts_lock, "_admin_accounts", lambda: {"ana", "eve"})
+        self.patch(response, "_compromised_accounts", lambda: {"eve"})
+        self.patch(response, "_baseline_pairs", lambda: {})
+        self.assertEqual(response._legit_origins(), {"2a01:4f8:aa:2::77"})
+        self.assertEqual(response.nft._sshslow_ok6(), ["2a01:4f8:aa:2::77"])
+        self.assertEqual(response._legit_people(ipaddress.ip_network("2a01:4f8:aa:2::/64")), ["ana"])
 
     def test_the_brakes_per_address_have_their_own_ceiling(self):
         """V1: llenos los frenos por dirección, en IPv6 se frena el /64 de la nueva; en IPv4 queda vigilada."""
@@ -945,6 +1062,20 @@ class KnownOrigins(Isolated):
         self.assertEqual(self.where([eth0], incoming="allow"), 1)
         self.assertIsNone(self.where([eth0, ("Anywhere", "DENY IN", "203.0.113.80"), ("22/tcp", "ALLOW IN", "Anywhere")],
                                      incoming="allow"))
+
+    def test_a_rule_that_logs_is_read_like_the_same_rule(self):
+        """Z2: «(log)» y «(log-all)» solo dicen que ufw registra lo que casa: la regla se entiende igual."""
+        from arx.modules.response import actuators
+        self.ufw([])
+        listing = ("Status: active\n\n     To                         Action      From\n"
+                   "[ 1] 22/tcp                     ALLOW IN    Anywhere                   (log)\n"
+                   "[ 2] 2222/tcp                   ALLOW IN    Anywhere                   (log-all) # admin\n")
+        self.patch(runcmd, "run", lambda argv, *, timeout, **kw: type("R", (), {"stdout": listing, "stderr": "",
+                                                                               "returncode": 0})())
+        rules = actuators.ufw_rules()
+        self.assertEqual([(r["from"], r["comment"]) for r in rules], [("Anywhere", None), ("Anywhere", "admin")])
+        self.assertEqual(actuators.ufw_limit_where("203.0.113.82", 22, rules, "deny"), 1)
+        self.assertEqual(actuators.ufw_limit_where("203.0.113.82", 2222, rules, "deny"), 2)
 
     def test_with_a_rule_arx_does_not_understand_it_does_not_say_it_slows(self):
         """Y3: un perfil que ufw no conoce, por medio: no se pone el limit ni se dice que ufw frena; queda el bloqueo

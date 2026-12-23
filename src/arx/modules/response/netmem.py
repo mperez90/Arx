@@ -8,7 +8,7 @@ import time
 from arx import config, runcmd, statefile
 from arx.i18n import tr
 from arx.modules import recon, selfnet, vitals
-from arx.modules.response import _base, actuators, blocking, intents, nft, policy, tier1
+from arx.modules.response import _base, accounts_lock, actuators, blocking, intents, nft, policy, tier1
 
 
 # ── reincidencia de orígenes de red y redes que atacan desde varias direcciones ──────────────────────────────────
@@ -61,9 +61,42 @@ def _strike(ip: str, now) -> dict:
         e = ips.pop(str(ip), None) or {"n": 0}
         ips[str(ip)] = {"n": int(e.get("n") or 0) + 1, "last": t,   # al final: lo más antiguo es lo que se poda
                         **({"lo": m} if (m := blocking._obs_for(t)) else {})}
-        st = {"ip": dict(list(ips.items())[-5000:]), "net": _fresh(st.get("net"), t, _base.REPEAT_MEMORY_S)}
+        st = {"ip": dict(list(ips.items())[-5000:]), "net": _fresh(st.get("net"), t, _base.REPEAT_MEMORY_S),
+              **({"lifted64": lifted} if (lifted := _fresh_lifted(st.get("lifted64"), t)) else {})}
         STRIKES_FILE.write(st, soft=True)
     return st
+
+
+LIFTED64_MEMORY_S = 24 * 3600
+
+
+def _fresh_lifted(d, t: float) -> dict:
+    """Z1: los frenos de /64 que levantó una persona en las últimas 24 h ({red: {"at", "ips"}})."""
+    out = {}
+    for net, e in (d.items() if isinstance(d, dict) else ()):
+        try:
+            if t - float(e.get("at") or 0) < LIFTED64_MEMORY_S:
+                out[str(net)] = {"at": float(e["at"]), "ips": [str(x) for x in (e.get("ips") or [])][:64]}
+        except (AttributeError, KeyError, TypeError, ValueError):
+            continue
+    return out
+
+
+def note_lifted64(net: str, ips, now=None) -> None:
+    """Z1: una persona levantó el freno del /64 `net`: las direcciones que lo pusieron o renovaron (`ips`) ya no lo
+    vuelven a poner con sus fallos de antes; solo una dirección nueva de esa red con fallos verificados."""
+    t = (now or _base._now()).timestamp()
+    with config.locked():
+        st = STRIKES_FILE.read({}) or {}
+        lifted = _fresh_lifted(st.get("lifted64"), t)
+        prev = (lifted.get(str(net)) or {}).get("ips") or []
+        lifted[str(net)] = {"at": t, "ips": sorted({*prev, *(str(x) for x in ips or ())})[:64]}
+        STRIKES_FILE.write({**st, "lifted64": lifted}, soft=True)
+
+
+def _lifted_ips(net64, now) -> set[str]:
+    st = STRIKES_FILE.read({}) or {}
+    return set((_fresh_lifted(st.get("lifted64"), now.timestamp()).get(str(net64)) or {}).get("ips") or [])
 
 
 def _known_origins() -> set:
@@ -458,6 +491,7 @@ def _legit_origins() -> set[str]:
     ≥2 decisiones en los últimos 15 min). Canónicas."""
     bad = policy._compromised_accounts()
     out = set() if "*" in bad else {ip for ip, users in _baseline_pairs().items() if users - bad}
+    out |= set(_recent_admin_logins(bad))   # Z1
     t = _base._now().timestamp()
     peers = config.read_json(config.state_dir() / "ssh-peers.json", {}) or {}
     for ip, p in (peers.items() if isinstance(peers, dict) else ()):
@@ -467,6 +501,49 @@ def _legit_origins() -> set[str]:
         except (AttributeError, TypeError, ValueError):
             continue
     return out
+
+
+ADMIN_LOGIN_S = 24 * 3600
+
+
+def _recent_admin_logins(bad: set | None = None) -> dict[str, set[str]]:
+    """Z1: {dirección exacta: cuentas} de los accesos de administración con éxito de las últimas 24 h: los que el
+    sensor de sshd guarda con llave y verificados en el journal (su memoria de 24 h, «oku»), de cuentas que administran
+    y que siguen dando crédito (sin las de policy._compromised_accounts; sin saberlo, ninguna). Las direcciones
+    temporales de un portátil siguen valiendo varios días: la que entró ayer entra hoy aunque su /64 esté frenado."""
+    from arx.modules import sensors
+    t = _base._now().timestamp()
+    seen: dict[str, set[str]] = {}
+    slow = sensors._win_read("auth_slow", {}) or {}
+    for ip, e in (slow.items() if isinstance(slow, dict) else ()):
+        try:
+            if isinstance(e, dict) and e.get("oku") and t - float(e.get("ok") or 0) < ADMIN_LOGIN_S:
+                seen[selfnet.canon(ip) or str(ip)] = {str(u) for u in e["oku"]}
+        except (TypeError, ValueError):
+            continue
+    if not seen:
+        return {}
+    bad = policy._compromised_accounts() if bad is None else bad
+    if "*" in bad:
+        return {}
+    try:
+        admins = set(accounts_lock._admin_accounts())
+    except Exception as _err:  # noqa: BLE001 - sin saber quién administra, nadie
+        vitals.swallowed("response._recent_admin_logins", _err)
+        return {}
+    return {ip: users for ip, u in seen.items() if (users := (u & admins) - set(bad))}
+
+
+def _legit_people(net64) -> list[str]:
+    """Z1: las cuentas que entran desde esta red: las de la base y las de los accesos de administración recientes."""
+    bad = policy._compromised_accounts()
+    if "*" in bad:
+        return []
+    who: set[str] = set()
+    for ip, users in [*_baseline_pairs().items(), *_recent_admin_logins(bad).items()]:
+        if _in(ip, net64):
+            who |= set(users) - set(bad)
+    return sorted(who)[:4]
 
 
 def _legit_in(net) -> bool:
@@ -609,14 +686,14 @@ def _slowed(a, now) -> tuple[str, dict] | None:
     return None
 
 
-def _slow_ssh(finding: dict, a, now, net=None) -> dict | None:
+def _slow_ssh(finding: dict, a, now, net=None, ttl_min: int | None = None) -> dict | None:
     """El freno de SSH de una dirección (R1), o de su /64 entero (V1: `net`), con su plazo corto y fijo (S5: nunca el
-    de la escalera de reincidencia). La reversión, o None si no se pudo poner."""
+    de la escalera de reincidencia; Z1: el de un /64 legítimo, más corto). La reversión, o None si no se pudo poner."""
     ok = nft._nft_available() and (nft._nft_setup_sshslow_net() if net is not None else nft._nft_setup_sshslow())
     if not ok:
         return None
     rv = {"tool": "nft_sshslownet", "net": str(net)} if net is not None else {"tool": "nft_sshslow", "ip": str(a)}
-    with intents._write_ahead(finding, rv, _base.SSHSLOW_TTL_MIN) as w:
+    with intents._write_ahead(finding, rv, ttl_min or _base.SSHSLOW_TTL_MIN) as w:
         r = nft._nft_put_rv(rv, w.ttl_min)
         if r.returncode == 0:
             w.commit(now=now)
@@ -691,22 +768,18 @@ def _when_full(finding: dict, ip: str, cfg: dict | None, now, ttl_min: int | Non
 def _slow_one(finding: dict, a, now) -> tuple[str, dict | None]:
     """El freno de su /64 entero o el de su dirección.
       · Un /64 sin nada legítimo dentro se frena entero con varias frenadas en él o los frenos por dirección llenos.
-      · X2/Y1: en un /64 con algo legítimo dentro (un origen de la base, una sesión de administración), por
-        dirección, porque las direcciones temporales de quien administra rotan dentro de él; pero solo hasta
-        NET64_ADDR_MAX direcciones con su bloqueo o freno (o los frenos llenos): pasado eso, el /64 entero, menos las
-        direcciones exactas de lo legítimo (sshslow_ok6n). Quien rota direcciones ya no llena los techos ni ataca sin
-        límite."""
+      · X2/Y1/Z1: en un /64 con algo legítimo dentro (un origen de la base, una sesión o un acceso de administración),
+        por dirección, porque las direcciones temporales de quien administra rotan dentro de él; pero solo hasta
+        NET64_ADDR_MAX direcciones con su bloqueo o freno (o los frenos llenos): pasado eso, _legit64_brake."""
     slows = _active_slows(now)
     per_ip = [rv for rv in slows if rv.get("tool") == "nft_sshslow"]
     net64 = ipaddress.ip_network(f"{a}/64", strict=False) if a.version == 6 else None
     same = sum(1 for rv in per_ip if net64 is not None and _in(rv.get("ip"), net64))
     full = len(per_ip) >= _base.SSHSLOW_ACTIVE_MAX
-    legit = net64 is not None and _legit_in(net64)
-    wide = net64 is not None and (full or (_addr_actions_in(net64, now) >= NET64_ADDR_MAX if legit
-                                           else same >= _base.NET_AGG_MIN - 1))
-    if wide and (rv := _slow_ssh(finding, a, now, net64)):
-        if legit:
-            return _net64_slowed_text(net64), rv
+    if net64 is not None and _legit_in(net64):
+        if (full or _addr_actions_in(net64, now) >= NET64_ADDR_MAX) and (done := _legit64_brake(finding, a, net64, now)):
+            return done
+    elif net64 is not None and (full or same >= _base.NET_AGG_MIN - 1) and (rv := _slow_ssh(finding, a, now, net64)):
         return tr("automatic blocks are at their ceiling with stronger evidence: new SSH connections from its network "
                   "{net} are slowed down in the kernel, with one limit for the whole network ({d})", net=str(net64),
                   d=_span_text(_base.SSHSLOW_TTL_MIN)), rv
@@ -716,18 +789,81 @@ def _slow_one(finding: dict, a, now) -> tuple[str, dict | None]:
     return tr("automatic blocks are at their ceiling with stronger evidence: this address is watched, not blocked yet"), None
 
 
-def _net64_slowed_text(net64) -> str:
-    return tr("too many addresses of its network {net} attack at once, and someone this server knows logs in from it: "
-              "new SSH connections from the whole network are slowed down in the kernel, with one limit ({d}); the "
-              "exact addresses of the administration sessions and of the baseline get in as always", net=str(net64),
-              d=_span_text(_base.SSHSLOW_TTL_MIN))
+# Z1: el freno de un /64 con algo legítimo dentro dura poco, y solo lo renueva una dirección nueva de esa red con fallos
+# de autenticación verificados (no un SYN, no las que ya tienen su bloqueo o freno, no las de un freno que levantó una
+# persona): para tenerlo puesto, quien ataca desde dentro tiene que seguir quemando direcciones, y lo legítimo que
+# estrena dirección vuelve a entrar en cuanto deja de hacerlo.
+LEGIT64_TTL_MIN = 30
+
+
+def _net64_slowed_text(net64, who: list[str]) -> str:
+    people = ", ".join(who) if who else tr("someone who administers this server")
+    return tr("its network {net} is the one {who} logs in from, and too many of its addresses attack at once: most "
+              "likely a machine inside that network is compromised. New SSH connections from the whole network are "
+              "slowed down in the kernel, with one limit, for {d}; the exact addresses of the baseline and of the "
+              "administration sessions and logins get in as always · to lift it: «Undo», or  arx unblock {net}",
+              net=str(net64), who=people, d=_span_text(LEGIT64_TTL_MIN))
+
+
+def _net64_block(net64, now) -> dict | None:
+    """El registro vigente del freno de este /64, o None."""
+    for b in blocking._blocks_for_reading():
+        rv = b.get("revert") if isinstance(b.get("revert"), dict) else {}
+        exp = _base._parse_dt(b.get("expires_at"))
+        if rv.get("tool") == "nft_sshslownet" and str(rv.get("net")) == str(net64) and (exp is None or exp > now):
+            return b
+    return None
+
+
+def _touch_net64(net64, ip: str, now, renew: bool) -> None:
+    """Z1: apunta en el registro del freno de este /64 la dirección que lo puso o lo renovó y, con `renew`, alarga su
+    plazo a LEGIT64_TTL_MIN desde ahora (en el núcleo y en el registro)."""
+    rv = {"tool": "nft_sshslownet", "net": str(net64)}
+    if renew and nft._nft_put_rv(rv, LEGIT64_TTL_MIN).returncode != 0:
+        renew = False
+    fresh = blocking._block_record({}, rv, LEGIT64_TTL_MIN, now, None, None) if renew else {}
+    with config.locked():
+        blocks = blocking._load_blocks()
+        for b in blocks:   # el vigente (uno vencido que aún no se recogió no se toca)
+            exp = _base._parse_dt(b.get("expires_at"))
+            if isinstance(b.get("revert"), dict) and b["revert"].get("tool") == "nft_sshslownet" \
+                    and str(b["revert"].get("net")) == str(net64) and (exp is None or exp > now):
+                b["ips"] = sorted({*(b.get("ips") or []), str(ip)})[:64]
+                for k in ("expires_at", "exp_o", "native_until", "nat_o"):
+                    if k in fresh:
+                        b[k] = fresh[k]
+        blocking._save_blocks(blocks)
+
+
+def _legit64_brake(finding: dict, a, net64, now) -> tuple[str, dict] | None:
+    """Y1/Z1: un /64 con algo legítimo dentro y ya NET64_ADDR_MAX direcciones con su bloqueo o freno.
+      · Una dirección que ya tiene el suyo, o que puso o renovó un freno de este /64 que levantó una persona, no lo
+        pone ni lo renueva (None: sigue con lo suyo).
+      · Con el freno puesto, una dirección nueva lo renueva LEGIT64_TTL_MIN.
+      · Si no, se pone, por LEGIT64_TTL_MIN, con un aviso que dice desde dónde entra quién, lo probable (una máquina
+        comprometida dentro de esa red) y cómo levantarlo."""
+    ip = str(a)
+    if any(isinstance(b.get("revert"), dict) and b["revert"].get("tool") in ("nft_ip", "ufw_ip", "nft_sshslow")
+           and str(b["revert"].get("ip")) == ip for b in blocking._blocks_for_reading()) or ip in _lifted_ips(net64, now):
+        return None
+    if (cur := _net64_block(net64, now)) is not None:
+        if ip not in (cur.get("ips") or []):
+            _touch_net64(net64, ip, now, renew=True)
+            return tr("its network {net} was already slowed down: one more of its addresses attacked, so the brake "
+                      "lasts {d} more", net=str(net64), d=_span_text(LEGIT64_TTL_MIN)), \
+                {**cur["revert"], "existing": True}
+        return tr("already slowed down in the kernel"), {**cur["revert"], "existing": True}
+    if (rv := _slow_ssh(finding, a, now, net64, ttl_min=LEGIT64_TTL_MIN)):
+        _touch_net64(net64, ip, now, renew=False)
+        return _net64_slowed_text(net64, _legit_people(net64)), rv
+    return None
 
 
 def _crowded_legit64(finding: dict, ip: str, now) -> tuple[str, dict] | None:
     """Y1: un bloqueo verificado más en un /64 con algo legítimo dentro (no se bloquea entero) que ya tiene
     NET64_ADDR_MAX direcciones con su bloqueo o freno. Contra SSH, en vez de otro bloqueo por dirección (cada
-    dirección nueva traería sus intentos gratis), el freno del /64 entero menos lo legítimo; lo de otro servicio
-    sigue con su bloqueo (y cada dirección gasta su cupo). None si no toca."""
+    dirección nueva traería sus intentos gratis), _legit64_brake; lo de otro servicio sigue con su bloqueo (y cada
+    dirección gasta su cupo). None si no toca."""
     try:
         a = ipaddress.ip_address(ip)
     except ValueError:
@@ -737,11 +873,7 @@ def _crowded_legit64(finding: dict, ip: str, now) -> tuple[str, dict] | None:
     net64 = ipaddress.ip_network(f"{a}/64", strict=False)
     if not _legit_in(net64) or _addr_actions_in(net64, now) < NET64_ADDR_MAX:
         return None
-    if (done := _slowed(a, now)):
-        return done
-    if (rv := _slow_ssh(finding, a, now, net64)):
-        return _net64_slowed_text(net64), rv
-    return None
+    return _legit64_brake(finding, a, net64, now)
 
 
 def _in(ip, net) -> bool:
