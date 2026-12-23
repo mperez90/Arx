@@ -355,14 +355,14 @@ class FromExecs(Isolated):
 
     def test_a_dropped_program_is_strong_with_its_hash(self):
         with mock.patch.object(actionlog, "_sha_of", return_value=("ab" * 32, True)):
-            out, _ = self.run_execs([self.rec(argv=["/tmp/m", "--pass=hunter2"])])
+            out, _ = self.run_execs([self.rec(argv=["/tmp/m", "--password=hunter2xyz"])])
         a = out[0]
         self.assertEqual(a["what"], "exec_file")
         self.assertEqual(a["certainty"], "strong")
         self.assertEqual(a["why"], ["kernel_session", "inode"])
         self.assertEqual(a["object"]["sha256"], "ab" * 32)
         self.assertEqual(a["undo"]["op"], "quarantine")
-        self.assertNotIn("hunter2", json.dumps(a))
+        self.assertNotIn("hunter2xyz", json.dumps(a))
 
     def test_unpinned_is_weak_and_a_replaced_file_has_no_hash(self):
         with mock.patch.object(actionlog, "_sha_of", return_value=("cd" * 32, False)):
@@ -375,6 +375,26 @@ class FromExecs(Isolated):
         with mock.patch.object(actionlog, "_packaged", return_value=True):
             out, _ = self.run_execs([self.rec(exe="/opt/vendor/bin/x")])
         self.assertEqual(out, [])
+
+    def test_package_files_anywhere_are_not_recorded_and_tmp_is_never_asked(self):
+        asked = []
+        with mock.patch.object(actionlog, "_packaged", side_effect=lambda p: asked.append(p) or True):
+            out, _ = self.run_execs([self.rec(exe="/etc/update-motd.d/10-uname"), self.rec(exe="/tmp/m", ino=3)])
+        self.assertEqual(asked, ["/etc/update-motd.d/10-uname"])
+        self.assertEqual([a["object"]["path"] for a in out], ["/tmp/m"])
+        self.assertIsNone(sessexec.classify("/var/lib/dpkg/info/man-db.postinst", lambda: 0))
+
+    def test_the_exec_watcher_and_auditd_seeing_the_same_run_is_one_line(self):
+        from arx.modules import sensors
+        st = {}
+        with mock.patch.object(actionlog, "_sha_of", return_value=("ab" * 32, True)):
+            out, st = self.run_execs([self.rec(ino=2)], st)
+        rec = {"type": "EXEC", "t": T0, "path": "/tmp/m", "inode": "2", "auid": "1000", "ses": "3", "uid": "0",
+               "euid": "0", "pid": "9", "exe": "/tmp/m", "args": ["/tmp/m"]}
+        with mock.patch.object(sensors, "poll_writers"), mock.patch.object(sensors, "take_action_records",
+                                                                           return_value=[rec]):
+            actionlog._from_audit(st, T0 + 2, out)
+        self.assertEqual(len(out), 1)
 
     def test_systemctl_start_is_an_action_and_enable_waits_for_its_effect(self):
         out, st = self.run_execs([self.rec(kind="svc", exe="/usr/bin/systemctl",
@@ -461,6 +481,43 @@ class AuditRecords(Isolated):
         self.assertIn(["-w", "/var/lib/dpkg/lock", "-p", "w", "-k", "arx_pkg"],
                       [r for r in sensors._wanted_rules() if "/var/lib/dpkg/lock" in r] or
                       [["-w", "/var/lib/dpkg/lock", "-p", "w", "-k", "arx_pkg"]])
+
+    def test_an_exec_from_tmp_however_brief(self):
+        from arx.modules import sensors
+        ev = [f"type=SYSCALL msg=audit({T0:.3f}:400): arch=c00000b7 syscall=221 success=yes exit=0 ppid=80 pid=81 "
+              "auid=1000 uid=0 gid=0 euid=0 ses=3 comm=\"x\" exe=\"/tmp/.x/x\" key=\"arx_exec\"",
+              f"type=EXECVE msg=audit({T0:.3f}:400): argc=3 a0=\"/tmp/.x/x\" a1=\"--password\" a2=48696464656E5333637233745F78",
+              f"type=CWD msg=audit({T0:.3f}:400): cwd=\"/root\"",
+              f"type=PATH msg=audit({T0:.3f}:400): item=0 name=\"/tmp/.x/x\" inode=77 dev=fd:01 nametype=NORMAL",
+              f"type=PATH msg=audit({T0:.3f}:400): item=1 name=\"/lib/ld-linux-aarch64.so.1\" inode=5 nametype=NORMAL"]
+        r = sensors._exec_record(ev)
+        self.assertEqual((r["path"], r["inode"], r["auid"], r["ses"]), ("/tmp/.x/x", "77", "1000", "3"))
+        self.assertEqual(r["args"], ["/tmp/.x/x", "--password", "HiddenS3cr3t_x"])
+        st, out = {}, []
+        with mock.patch.object(sensors, "poll_writers"), mock.patch.object(sensors, "take_action_records",
+                                                                           return_value=[r]), \
+                mock.patch.object(actionlog, "_sha_of", return_value=(None, False)):
+            actionlog._from_audit(st, T0 + 1, out)
+        a = out[0]
+        self.assertEqual((a["what"], a["certainty"], a["why"]), ("exec_file", "strong", ["kernel_audit"]))
+        self.assertIsNone(a["object"]["sha256"])      # gone already: only what the kernel recorded
+        self.assertNotIn("HiddenS3cr3t_x", json.dumps(a))
+
+    def test_the_exec_rules_and_how_auditctl_lists_them(self):
+        from arx.modules import sensors
+        real = os.path.isdir
+        with mock.patch("os.path.isdir", side_effect=lambda p: p in sensors.EXEC_DIRS or real(p)), \
+                mock.patch("arx.modules.kcover.audit_rules", return_value=[]), \
+                mock.patch("arx.modules.filewatch.sensitive_files", return_value=[]):
+            rules = [r for r in sensors._wanted_rules() if r[-1] == sensors.EXEC_KEY]
+        self.assertIn(["-a", "always,exit", "-F", "arch=b64", "-S", "execve", "-F", "dir=/tmp", "-F",
+                       "auid!=4294967295", "-k", "arx_exec"], rules)
+        listed = "-a always,exit -F arch=b64 -S execve -F dir=/tmp -F auid!=-1 -F key=arx_exec\n"
+        pick = lambda d, sc="execve", arch="arch=b64": next(r for r in rules if f"dir={d}" in r and sc in r  # noqa
+                                                            and arch in r)
+        self.assertTrue(sensors._rule_present(pick("/tmp"), listed))
+        self.assertFalse(sensors._rule_present(pick("/var/tmp"), listed))
+        self.assertFalse(sensors._rule_present(pick("/tmp", arch="arch=b32"), listed))
 
     def test_from_audit_makes_the_actions(self):
         from arx.modules import sensors
