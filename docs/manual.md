@@ -640,7 +640,8 @@ One thing left: ana's first key. The configuration, the accounts and opening sel
 ```
 
 If you answered no to step 10, it says how to install the service instead (`sudo arx service install`). If the service was
-already on guard, it says that what you changed applies when it restarts.
+already on guard, it says that what you changed applies when it restarts, with the order to do it (with self-protection
+on, `sudo arx protect unlock` goes first).
 
 Show the current configuration, with secrets redacted:
 

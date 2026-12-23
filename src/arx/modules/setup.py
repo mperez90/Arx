@@ -615,8 +615,8 @@ def _next_step(can_start: bool) -> str:
     """Lo que toca al acabar: si el servicio ya está de guardia, nada que lanzar encima de él; si no, instalarlo."""
     from arx.modules import service
     if service.guarding():
-        return tr("\nArx already guards this server. What you changed applies when the service restarts:  sudo "
-                  "systemctl restart arx  ·  see it with:  sudo arx status  ·  sudo arx doctor\n")
+        return tr("\nArx already guards this server. What you changed applies when the service restarts:  {cmd}  ·  see it "
+                  "with:  sudo arx status  ·  sudo arx doctor\n", cmd=service.restart_order())
     if can_start:
         return tr("\nNext step, to protect this server from now on:  sudo arx service install\n")
     return tr("\nNext step:  arx recon\n")

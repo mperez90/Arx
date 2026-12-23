@@ -141,5 +141,38 @@ class WhatTheDocsTellYouToRunExists(unittest.TestCase):
                 self.assertEqual(used - set(sub.choices), set())
 
 
+class TheOrderThatRestartsArx(unittest.TestCase):
+    """Con la autoprotección en el núcleo, systemctl solo no para el servicio: el consejo trae la orden que sí vale."""
+
+    def order(self, **st):
+        from arx.modules import selfprotect
+        with mock.patch.object(selfprotect, "status", lambda cfg: {"kernel": False, "unlocked_until": 0, **st}):
+            return service.restart_order()
+
+    def test_protected_it_opens_the_window_first(self):
+        self.assertEqual(self.order(kernel=True), "sudo arx protect unlock && sudo systemctl restart arx")
+
+    def test_without_it_or_with_the_window_open_it_just_restarts(self):
+        self.assertEqual(self.order(), "sudo systemctl restart arx")
+        self.assertEqual(self.order(kernel=True, unlocked_until=1.0), "sudo systemctl restart arx")
+
+    def test_not_knowing_never_breaks_the_advice(self):
+        from arx.modules import selfprotect
+        with mock.patch.object(selfprotect, "status", mock.Mock(side_effect=OSError("gate"))):
+            self.assertEqual(service.restart_order(), "sudo systemctl restart arx")
+
+    def test_no_advice_writes_the_bare_order(self):
+        """Quien aconseje reiniciar el guardián lo pide a restart_order: una orden suelta se negaría."""
+        import glob
+        bare = re.compile(r"systemctl restart arx(?![-\w])")
+        found = []
+        for path in glob.glob(os.path.join(ROOT, "src", "arx", "**", "*.py"), recursive=True):
+            with open(path, encoding="utf-8") as f:
+                for n, line in enumerate(f, 1):
+                    if bare.search(line) and "protect unlock" not in line and "restart_order" not in line:
+                        found.append(f"{os.path.basename(path)}:{n}")
+        self.assertEqual(sorted(x.split(":")[0] for x in found), ["config_cli.py", "locale_es.py", "service.py"], found)
+
+
 if __name__ == "__main__":
     unittest.main()

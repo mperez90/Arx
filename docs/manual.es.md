@@ -649,7 +649,8 @@ Falta una cosa: la primera llave de ana. La configuración, las cuentas y abrir 
 ```
 
 Si contestaste que no en el paso 10, te dice cómo instalar el servicio (`sudo arx service install`). Si el servicio ya
-estaba de guardia, te dice que lo que cambiaste vale al reiniciarlo.
+estaba de guardia, te dice que lo que cambiaste vale al reiniciarlo, con la orden para hacerlo (con la autoprotección
+encendida, antes va `sudo arx protect unlock`).
 
 Ver la configuración actual, con los secretos tapados:
 
