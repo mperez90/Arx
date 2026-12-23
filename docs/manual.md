@@ -3471,6 +3471,7 @@ sudo arx protect lock            # close the window now
 sudo arx protect adopt           # make yours what was changed by hand in Arx's files (an account with configure)
 sudo arx protect trust           # vouch for the gate after it came back with other accounts (an account with accounts from before)
 sudo arx protect reseal          # before a firmware or Secure Boot change: the gate state's TPM key is renewed without a critical alert
+sudo arx protect tpm-sync        # (dpkg runs it after each operation) waits until the gate has the TPM users of now
 sudo arx protect off             # turn it off (account)
 ```
 
@@ -4000,7 +4001,9 @@ admin can remove and re-invite you, or two admins can claim the superadmin role.
 
 **Internal:** `witness serve` and `console serve` (foreground) are started by their systemd units; `remote serve` is
 the forced command of `arx remote`. `service stopped`, `service down`, `service shutdown-check` and
-`service refresh-maintenance` are run by the systemd units and the package upgrade. Not for manual use.
+`service refresh-maintenance` are run by the systemd units and the package upgrade. `gate relay` is started by the
+guardian during a package upgrade: it keeps the gate's protection in the kernel and hands it to the new gate. Not for
+manual use.
 
 **Telegram commands** (section 9.7; `<code>` = 6-digit one-time code; with Arx accounts, what loosens is a request confirmed from somewhere else):
 

@@ -3527,6 +3527,7 @@ sudo arx protect lock            # cerrar la ventana ya
 sudo arx protect adopt           # hacer tuyo lo que se cambió a mano en los ficheros de Arx (una cuenta con configure)
 sudo arx protect trust           # responder del gate cuando volvió con otras cuentas (una cuenta con accounts de antes)
 sudo arx protect reseal          # antes de cambiar el firmware o Secure Boot: la llave del TPM del estado del gate se renueva sin aviso crítico
+sudo arx protect tpm-sync        # (lo ejecuta dpkg al terminar cada operación) espera a que el gate tenga los usuarios del TPM de ahora
 sudo arx protect off             # apagarla (cuenta)
 ```
 
@@ -4064,8 +4065,9 @@ superadmin. En un servidor todavía sin cuentas, `sudo arx setup` pone una palab
 
 **Internos:** `witness serve` y `console serve` (primer plano) los arrancan sus unidades de systemd; `remote serve` es
 la orden forzada de `arx remote`. `service stopped`, `service down`, `service shutdown-check` y
-`service refresh-maintenance` los ejecutan las unidades de systemd y la actualización del paquete. No son para uso
-manual.
+`service refresh-maintenance` los ejecutan las unidades de systemd y la actualización del paquete. `gate relay` lo lanza
+el guardián durante una actualización del paquete: mantiene la protección del gate en el núcleo y se la pasa al gate
+nuevo. No son para uso manual.
 
 **Comandos de Telegram** (sección 9.7; `<código>` = código de un solo uso de 6 dígitos; con cuentas de Arx, lo que afloja es una petición que se confirma desde otro sitio):
 
