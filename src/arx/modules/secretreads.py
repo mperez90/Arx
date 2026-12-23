@@ -53,8 +53,10 @@ MAX_SCRIPT = 300
 MAX_FILES = 16                     # ficheros que se miran de la línea de órdenes de un guion
 MAX_VALUE = 200
 MAX_ENV = 4 << 20                  # lo que se lee del entorno de un proceso
-MAX_MODULES = 512                  # módulos junto a un guion de Python
+MAX_MODULES = 2048                 # lo que Python puede cargar del directorio de un guion
 PER_MINUTE = 60                    # programas que se reconocen por minuto
+SPEND_S = 20.0                     # y lo que se tarda en ello, también por minuto
+NEAR_S = 10.0                      # lo que se tarda en comprobar lo que hay junto a un guion
 HASH_LIMIT = 1024 * 1024 * 1024
 MARKS = (253, 251)                 # bpflsm.SECRET_MARK y ARXFILE_MARK
 
@@ -203,6 +205,8 @@ def parse(exe: str, argv: list, cwd: str | None = None) -> dict:
             return {**out, "inline": True}
         elif re.fullmatch(_PLAIN.get(lang, r"(?!)"), a):
             i += 1
+            if lang == "python" and re.search("[IP]", a):
+                out["alone"] = True        # no busca módulos en el directorio del guion
         else:
             return out
     script = _abs(args[i], cwd) if i < len(args) else None
@@ -421,7 +425,7 @@ def look(rec: dict, scripts=None) -> dict:
         out["exe"] = here[0]
         if not _named(pid, rec["comm"], (here[0], here[1][0] if here[1] else None, me.get("script"))):
             out["odd"] = True
-        out.update({k: me[k] for k in ("lang", "script", "inline", "code", "jars", "main", "told") if k in me})
+        out.update({k: me[k] for k in ("lang", "script", "inline", "code", "jars", "main", "alone", "told") if k in me})
         if env:
             out["env"] = env
             out["cwd"] = here[2]
@@ -448,7 +452,7 @@ def _launcher(above: list, exe: str | None, scripts=None) -> dict | None:
         if p.get("script") and not _told_what(p["script"]):
             got = {"exe": line[0], "exe_id": selfprotect._exe_ident(pid, line[0]), "env": _env(pid, p["lang"]),
                    "cwd": line[2],
-                   **{k: p[k] for k in ("lang", "script", "code", "files", "jars", "main", "told") if k in p}}
+                   **{k: p[k] for k in ("lang", "script", "code", "files", "jars", "main", "alone", "told") if k in p}}
             if p["lang"] == "python" and line[1][0].startswith("/"):
                 got["argv0"] = line[1][0][:MAX_SCRIPT]
             return got if _image(pid) == args else None
@@ -474,13 +478,24 @@ def _started_by(rec: dict, line: tuple | None, scripts) -> dict | None:
 
 # ── en el guardián: de qué paquete es, y si hay algo que decir ───────────────────────────────────────────────────────
 def _signed(path: str) -> str | None:
-    """El paquete (de un repositorio firmado) que instaló ese fichero, si sigue como lo instaló; si no, None. NoAnswer si
-    el gestor de paquetes no contesta."""
-    from arx.modules import provenance
+    """El paquete (de un repositorio firmado) que instaló ese fichero, si sigue como lo instaló; si no, None. De un enlace el
+    gestor de paquetes no guarda resumen: vale si lo puso un paquete así y lo que hay al final es de otro (el de ese final es
+    el que se dice), también un fichero de configuración sin cambiar. NoAnswer si el gestor de paquetes no contesta."""
+    from arx.modules import fsworker, provenance
     if not provenance.available():
         return None
     pkg = provenance.package_of(path)
-    return pkg if pkg and provenance.intact(path, pkg) and provenance.signed_origin(pkg)[0] else None
+    if not pkg or not provenance.signed_origin(pkg)[0]:
+        return None
+    ok = provenance.intact(path, pkg)
+    if ok is not None:
+        return pkg if ok else None
+    real = fsworker.realpath(path)
+    of = provenance.package_of(real) if real else None
+    if not of or not provenance.signed_origin(of)[0]:
+        return None
+    ok = provenance.intact(real, of) if real != path else None
+    return of if (provenance.conffile_intact(real, of) if ok is None else ok) else None
 
 
 def _sig(path: str) -> list | None:
@@ -524,23 +539,29 @@ def _command(comm: str, key: str) -> str | None:
     return None
 
 
-def _site_code(exe: str, argv0: str | None, uid) -> list[str]:
-    """Los ficheros que ese Python ejecuta al arrancar sin que nadie se los nombre: sitecustomize.py, usercustomize.py y
-    los .pth con una línea «import»."""
-    from arx.modules import fsworker
+def _lib_dirs(exe: str, argv0: str | None, uid) -> list[str]:
+    """Dónde tiene ese Python su biblioteca estándar y los paquetes instalados (con `python3*` si no se sabe la versión)."""
     m = re.search(r"([0-9]+\.[0-9]+)$", os.path.basename(exe))
     py = f"python{m.group(1) if m else '3*'}"
     dirs = ["/usr/lib/python3/dist-packages"]
     prefixes = {"/usr", "/usr/local"} | {os.path.dirname(os.path.dirname(p)) for p in (exe, argv0) if p}
     for prefix in sorted({p.rstrip("/") for p in prefixes}):
-        dirs += [f"{prefix}/{lib}/{py}{sub}" for lib in ("lib", "lib64") for sub in ("", "/site-packages", "/dist-packages")]
+        dirs += [f"{prefix}/{lib}/{py}{sub}" for lib in ("lib", "lib64")
+                 for sub in ("", "/lib-dynload", "/site-packages", "/dist-packages")]
     try:
         import pwd
         dirs.append(f"{pwd.getpwuid(int(uid)).pw_dir}/.local/lib/{py}/site-packages")
     except (KeyError, ValueError, TypeError, OverflowError):
         pass
+    return dirs
+
+
+def _site_code(exe: str, argv0: str | None, uid) -> list[str]:
+    """Los ficheros que ese Python ejecuta al arrancar sin que nadie se los nombre: sitecustomize.py, usercustomize.py y
+    los .pth con una línea «import»."""
+    from arx.modules import fsworker
     out = []
-    for d in dirs:
+    for d in _lib_dirs(exe, argv0, uid):
         out += fsworker.glob(f"{d}/[su][is][te][er]customize.py") or []
         for path in fsworker.glob(f"{d}/*.pth") or []:
             got = fsworker.read(path, 1 << 16)
@@ -635,17 +656,17 @@ def identify(e: dict) -> dict:
     told = prog.get("told") if isinstance(prog.get("told"), dict) else None
     now = kshield.exe_key_of(path) if told else None
     renewed = told is not None and (now is None or now.hex() != told.get("key"))   # ya no es el fichero que se ejecutó
-    near: list = []                        # los módulos que hay junto a cada guion de Python: [[ruta, firma, resumen]…]
-    for s in sorted({s for s, ln in ((script, prog.get("lang")), (own, lang)) if s and ln == "python"}):
+    near: list = []                        # lo que Python puede cargar de junto a cada guion: [[ruta, firma, resumen]…]
+    for s in sorted({s for s, ln, x in ((own, lang, e), (script, prog.get("lang"), prog))
+                     if s and ln == "python" and not x.get("alone")}):
         got = fsworker.modules(s, MAX_MODULES)
-        if got is None:
-            return _nobody()
+        if not got and got != []:
+            return {**_nobody(), **({"crowd": s} if got is False else {})}
         near += got
     # todo se lee después: si algo cambió desde el intento (o, de lo que solo dice la línea de órdenes, desde que el
     # proceso empezó), lo que hay ya no es lo que corría. Del guion atestiguado, si es el mismo fichero (`renewed`)
     since = [(p, tried) for p in parts[1 if told else 0:]] + [(p, min(tried, _num(e.get("born")))) for p in commands[1:]]
-    if any(s is None or s[4] / 1e9 > at for s, at in [*((_sig(p), at) for p, at in since),
-                                                     *((m[1], tried) for m in near if m[1])]):
+    if any(s is None or s[4] / 1e9 > at for s, at in ((_sig(p), at) for p, at in since)):
         return _nobody()
     code = _values({**(prog.get("code") or {}), **(prog.get("env") or {}), **(e.get("env") or {}), **(e.get("code") or {})},
                    prog.get("cwd"))
@@ -664,10 +685,18 @@ def identify(e: dict) -> dict:
     around = hashlib.sha256(repr([[_sig(p) for p in (*parts, *runs, *site)], near]).encode()).hexdigest()[:32]
     out = {"path": path, "tool": tool, "tail": tail, "around": around}
     try:
+        pkgdb.owners([m[0] for m in near])                         # de una vez: _signed los pregunta de uno en uno
+        began, others = time.monotonic(), []
+        for m in near:                                             # lo que puso un paquete, y sigue como lo puso, no cuenta
+            if time.monotonic() - began > NEAR_S:
+                return {**_nobody(), "crowd": path}
+            if not _signed(m[0]):
+                others.append(m)
+        near = others
         loose = [p for p in (*runs, *site) if not _signed(p)]
         owners = {_signed(p) for p in parts} if not loose and not code else {None}
         pkg = next(iter(owners)) if len(owners) == 1 else None
-        strange = [p for p, _s, h in near if not h or not _signed(p)] if pkg else []
+        strange = [m[0] for m in near] if pkg else []
         pkg = None if strange else pkg
         ver = pkgdb.version_of(pkg) if pkg else None
         if renewed and not (pkg and exeid.changed_since(pkg, _num(told.get("at")))):
@@ -678,6 +707,8 @@ def identify(e: dict) -> dict:
             if r.get("around") == around and r.get("path") == path and r.get("tail") == tail and item.endswith(end):
                 return {**out, "pkg": r.get("pkg"), "id": item}
         return _nobody()
+    if any(m[2] is None or m[1][4] / 1e9 > tried for m in near):
+        return _nobody()                   # no se deja leer, o cambió desde el intento: no se puede decir que es el mismo
     if pkg:
         return {**out, "pkg": pkg, "id": f"{path}|{pkg}={ver or '?'}{tail}{end}"}
     sums = [_sum(p) for p in (*parts, *loose)]
@@ -777,24 +808,27 @@ def _called_like_a_tool(e: dict) -> str | None:
     return None
 
 
-_asked: dict = {"at": 0.0, "n": 0}
+_asked: dict = {"at": 0.0, "n": 0, "spent": 0.0}
 
 
 def _in_time(now: float | None = None) -> bool:
-    """Reconocer a uno lee ficheros y pregunta al gestor de paquetes: hasta PER_MINUTE por minuto. Los que pasen de ahí van
-    como los que no se reconocen."""
+    """Reconocer a uno lee ficheros y pregunta al gestor de paquetes: hasta PER_MINUTE por minuto, y SPEND_S en total. Los que
+    pasen de ahí van como los que no se reconocen."""
     now = time.monotonic() if now is None else now
     if not 0 <= now - _asked["at"] < 60.0:
-        _asked.update(at=now, n=0)
+        _asked.update(at=now, n=0, spent=0.0)
     _asked["n"] += 1
-    return _asked["n"] <= PER_MINUTE
+    return _asked["n"] <= PER_MINUTE and _asked["spent"] <= SPEND_S
 
 
 def finding(e: dict) -> dict | None:
     """El aviso de un intento de leer lo que solo lee el gate; None si alguien con cuenta aceptó ese programa."""
     if "codes" not in e:                   # de un gate anterior: la marca dice de qué clase es el fichero
         e = {**e, "codes": e.get("sig") == MARKS[0]}
-    who = identify(e) if _in_time() else _nobody()
+    who, began = _nobody(), time.monotonic()
+    if _in_time():
+        who = identify(e)
+        _asked["spent"] += time.monotonic() - began
     at, n = _num(e.get("at")), int(_num(e.get("n"), 1.0)) or 1
     codes = bool(e["codes"])
     when = _note(who, at, n) if who["id"] else ""
@@ -863,7 +897,12 @@ def finding(e: dict) -> dict | None:
         if who.get("with"):
             out["why"] += "  · " + tr("It runs with code of others: {what}", what=", ".join(who["with"])[:300])
         if who.get("near") and codes:
-            out["why"] += "  · " + tr("The Python modules next to it ({n}) count as part of it", n=who["near"])
+            out["why"] += "  · " + tr("The Python modules next to it ({n}) count as part of it: a change in any of them "
+                                       "is told again. If it does not use them, put it in a directory of its own",
+                                       n=who["near"])
+    elif who.get("crowd"):
+        out["why"] += ". " + tr("It says it was {path}, and next to it there are more Python modules than Arx compares: "
+                                "put it in a directory of its own and you will be able to accept it", path=who["crowd"])
     elif named := _called_like_a_tool({**e, "exe": who.get("loose") or e.get("exe")}):
         if os.path.basename(who.get("loose") or "").lower() == named:
             out["why"] += ". " + tr("{tool} reads whatever it is told, and nothing says whose copy this is. If it is "

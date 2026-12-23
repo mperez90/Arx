@@ -115,6 +115,11 @@ class BTF:
         tid = self.find(self.KIND_STRUCT, struct_name)
         return None if tid is None else self._member_in(tid, field, 0, 0)
 
+    def size(self, name: str) -> int | None:
+        """Lo que ocupa, en bytes, un struct o un union."""
+        tid = self.find(self.KIND_STRUCT, name) or self.find(self.KIND_UNION, name)
+        return self.types[tid][3] if tid else None
+
     def _member_in(self, tid: int, field: str, base_bits: int, depth: int) -> int | None:
         if depth > 6:
             return None
@@ -203,6 +208,10 @@ def lsh_imm(dst, imm):
 
 def or_reg(dst, src):
     return insn(0x4F, dst, src)
+
+
+def lsh_reg(dst, src):
+    return insn(0x6F, dst, src)
 
 
 def rsh_imm(dst, imm):

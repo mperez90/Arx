@@ -178,6 +178,7 @@ class _FakeCover:
         self.lineage = lineage
         self.loaded = {"setuid": True, **({"credexec": True} if lineage is not None else {})}
         self.why = {} if lineage is not None else {"credexec": tr("needs the lineage tracepoints")}
+        self.wants_lineage = set() if lineage is not None else {"credexec"}
         self.modes, self.closed = {}, False
         _FakeCover.built.append(self)
 
@@ -244,6 +245,7 @@ class CredexecOrder(unittest.TestCase):
         self.lineage_ok[0] = False
         self.k._sync_kcover()
         self.k.kc.why["credexec"] = "loaded without the login session on this kernel"
+        self.k.kc.wants_lineage = set()   # lo que pone kguard cuando no fue por el linaje
         self.k.lin = object()
         self.assertFalse(self.k.kc_wants_lineage(self.k.kc))
 

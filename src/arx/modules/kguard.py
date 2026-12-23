@@ -1057,6 +1057,7 @@ class KernelCover:
         self.extra_flags = 0                     # F_STRICT_SVC / F_DEVMEM_SVC (set_shield_flags)
         self.loaded: dict[str, bool] = {}
         self.why: dict[str, str] = {}
+        self.wants_lineage: set = set()
         self.modes: dict[str, str] = {}          # gancho → «full» o «nolu» (sin loginuid: solo apunta)
         # revisión de kshieldfix (T1): los ganchos que cargaron en un reintento porque el verificador rechazó la
         # variante completa ({gancho: motivo}). Los caminos previstos (setgroups por fentry sin task_fix_setgroups, la
@@ -1117,6 +1118,8 @@ class KernelCover:
                            tr("needs the lineage tracepoints") if hook == "credexec" and lineage is None else None)
                     if why:
                         self.why[hook] = why
+                        if hook == "credexec" and lineage is None and self.task_btf and self.shield is not None:
+                            self.wants_lineage = {"credexec"}   # lo que decide, sin depender del texto traducido
                         continue
                     self._load_shield(hook, fds)
                     continue

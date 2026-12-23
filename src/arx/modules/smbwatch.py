@@ -47,6 +47,7 @@ import time
 from arx import config, runcmd
 from arx.i18n import N_, tr
 from arx.textio import textlines
+from arx.statelock import serialized
 
 PORTS = (139, 445)
 CHAIN = "smb_in"
@@ -452,6 +453,7 @@ def monitor_nets() -> list:
     return out
 
 
+@serialized("smbwatch_monitors")
 def _note_candidate(ip: str, now: float) -> None:
     """Una IP que se dijo solo por sus conexiones (sin un rechazo de Samba): si es un monitor, se puede declarar."""
     st = config.read_json(_monitors_path(), {}) or {}
@@ -948,6 +950,7 @@ def _reload(run=None) -> bool:
     return False
 
 
+@serialized("smbwatch_monitors")
 def _monitor_apply(pid: str, add: bool) -> str:
     from arx.modules import response
     raw = str(pid)[len(MONITOR_PREFIX):]
@@ -1002,6 +1005,7 @@ def apply(pid: str = PID, conf: str = SMB_CONF, run=None) -> str:
         ("" if reloaded else tr(". Note: could not reload Samba, do it by hand"))
 
 
+@serialized("smbwatch")
 def revert(pid: str = PID, conf: str = SMB_CONF, run=None) -> str:
     from arx.modules import response
     if str(pid).startswith(MONITOR_PREFIX):

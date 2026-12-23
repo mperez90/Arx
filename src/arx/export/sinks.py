@@ -18,6 +18,7 @@ import json
 import re
 import time
 
+from arx import redact
 from arx import config
 from arx.export import formats, schema
 from arx.export.transports import JsonFile, Permanent, Syslog, post, send_mail, signature
@@ -177,9 +178,9 @@ class SyslogSink(Sink):
                 slim = {k: v for k, v in event.items() if k not in ("why", "target", "mitre", "evidence")}
                 body = formats.cef(slim)
                 while len(body) > room and slim.get("detail"):
-                    slim["detail"] = str(slim["detail"])[: len(str(slim["detail"])) // 2]
+                    slim["detail"] = redact.cut(slim["detail"], len(str(slim["detail"])) // 2)
                     body = formats.cef(slim)
-            return frame(body[:room])
+            return frame(redact.cut(body, room))
         return frame(formats._shrink(event, room))
 
     def deliver(self, events):
@@ -305,7 +306,7 @@ class CrowdsecSink(Sink):
             decisions = [{"duration": str(self.spec.get("ban_duration") or "4h"), "origin": "crowdsec",
                           "scenario": scenario, "scope": "Ip", "value": str(ip), "type": "ban", "simulated": False}]
         return {"decisions": decisions, "scenario": scenario, "scenario_hash": hashlib.sha256(scenario.encode()).hexdigest(),
-                "scenario_version": "1", "message": str(e.get("detail") or scenario)[:512], "events_count": 1,
+                "scenario_version": "1", "message": redact.cut(e.get("detail") or scenario, 512), "events_count": 1,
                 "start_at": at, "stop_at": at, "capacity": 0, "leakspeed": "0", "simulated": False,
                 "source": {"scope": "Ip", "value": str(ip)},
                 "events": [{"timestamp": at, "meta": [{"key": "source_ip", "value": str(ip)},

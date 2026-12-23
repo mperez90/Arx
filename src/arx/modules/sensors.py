@@ -33,6 +33,7 @@ from arx import config, redact, runcmd
 from arx.i18n import tr
 from arx.modules import nftnl, recon, statsig, vitals
 from arx.textio import textlines, textread
+from arx.statelock import serialized
 
 FALCO_LOG = "/var/log/falco/events.json"
 MAX_EVENTS = 20  # por sensor y barrido: una avalancha se resume, no se vuelca entera
@@ -169,6 +170,7 @@ def _rotated_copy(path: str, off: int, proof: str | None, n: int, since: float |
     return None
 
 
+@serialized("sensors_cursor", soft=True)
 def _tail_new(path: str, name: str) -> tuple[list[str], bool]:
     """(Líneas añadidas a `path` desde la última lectura, hubo_truncado).
 
@@ -2231,6 +2233,16 @@ def accepted_logins(since: str = "-30d") -> set[str]:
     return {f"{m.group(1)}@{m.group(2)}" for line in _sshd_entries(text) if (m := AUTH_OK_RE.match(line))}
 
 
+def accesses_now(item: str) -> list[dict]:
+    """Los accesos de `cuenta@origen` que sshd acaba de apuntar, para una sesión que `who` ya ve y cuyo registro este
+    barrido leyó justo antes de que entrara. Solo lo que avala el journal (vouched): esto puede rebajar un aviso."""
+    if not (runcmd.tool("journalctl") and os.path.exists(JOURNAL_SOCKET)):
+        return []
+    text = recon._run(["journalctl", "--no-pager", "-q", "-o", "json", "--since", "-10min", *_SSHD_COMM], timeout=10)
+    return [{**access, "vouched": True} for line in _sshd_entries(text or "")
+            if vouched(line) and (access := parse_accepted(line)) and f"{access['user']}@{access['origin']}" == item]
+
+
 def detect_uid0_accounts(known=(), accounts: list | None = None) -> list[dict]:
     """Toda cuenta con uid 0 distinta de root es root con otro nombre: una puerta trasera
     clásica. No se aprende nunca sola: si ya estaba al instalar, también se avisa."""
@@ -2247,6 +2259,7 @@ def detect_uid0_accounts(known=(), accounts: list | None = None) -> list[dict]:
             for name, uid in accounts if uid == 0 and name != "root" and name not in known]
 
 
+@serialized("sensors_cursor", soft=True)
 def _log_vanished(path: str | None) -> dict | None:
     """El log que se venía leyendo ya no está. Un rotado crea otro al instante; que no haya
     ninguno es que lo borraron. Se avisa una vez: el cursor se olvida para no repetirlo."""
