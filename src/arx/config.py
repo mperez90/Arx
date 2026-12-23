@@ -890,7 +890,11 @@ def rest_held() -> float | None:
 # del gestor: el guardián y el vigía usan esa, y un gate que vuelve a arrancar mientras el disco no ha vuelto, también
 # (si / o esa cuenta cambiaron, ya no vale: es otro arranque).
 PLACES_FILE = "disk-places.json"
-_places: dict = {"ref": None, "mounts": [], "judge": None, "covered": [], "stale": [], "expected": [], "inner": []}
+# P7 de rev-pinancla: el documento lleva su esquema; con el de ahora, sus líneas de /etc/fstab (inner) siempre van, y
+# el gate ancla en el núcleo la huella de lo que escribió (selfprotect.places_verdict)
+PLACES_SCHEMA = 2
+_places: dict = {"ref": None, "mounts": [], "judge": None, "covered": [], "stale": [], "expected": [], "inner": [],
+                 "written": None}
 # mounts: las unidades de montaje que los cubrían, en marcha en ese arranque; judge: quien decide, de los que ya no están
 # en su sistema de ficheros, cuáles se desmontaron de verdad (una de esas unidades ya no está en marcha) y cuáles tienen
 # otro sistema de ficheros montado encima (las unidades siguen en marcha); covered: estos últimos, para avisar
@@ -959,15 +963,31 @@ def remember_places(ref: dict | None = None, mounts: list | None = None, expecte
     `expected`, los montajes que /etc/fstab declaraba para ellos y aún no estaban (uno de red, uno con nofail): los
     únicos que, si llegan, se siguen; `inner`, las líneas de /etc/fstab con su punto dentro de ellos al arrancar
     (lo de dentro que se acepta: una línea añadida después no cuenta)."""
-    _places["inner"] = [{k: str(m.get(k) or "") for k in ("point", "spec", "type")} for m in (inner or [])
-                        if isinstance(m, dict) and str(m.get("point") or "").startswith("/")]
+    _places["inner"] = [x for x in (fstab_line(m) for m in (inner or [])) if x is not None]
     _places["ref"] = {k: dict(v) if isinstance(v, dict) else v for k, v in ref.items()} if ref else \
         {p: _fs_id(p) for p in place_paths()}
     _places["mounts"] = [str(u) for u in (mounts or [])]
-    _places["expected"] = [dict(m) if isinstance(m, dict) else {"point": str(m)} for m in (expected or [])
-                           if _point_of(m)]
+    _places["expected"] = [(fstab_line(m) or {"point": str(m.get("point"))}) if isinstance(m, dict)
+                           else {"point": str(m)} for m in (expected or []) if _point_of(m)]
     _places["stale"] = []
     return dict(_places["ref"])
+
+
+FSTAB_LINE_KEYS = ("point", "spec", "type", "opts")
+
+
+def fstab_line(m, depth: int = 0) -> dict | None:
+    """Una línea de /etc/fstab tal como se recuerda: {point, spec, type, opts} en texto y, la de un bind, `cover`: la
+    línea (o {"point": "/"}, la raíz) del sistema de ficheros donde está su origen, igual. None si no lo es."""
+    if not isinstance(m, dict) or not str(m.get("point") or "").startswith("/"):
+        return None
+    out = {k: str(m.get(k) or "") for k in FSTAB_LINE_KEYS if k != "opts" or m.get("opts")}
+    cover = m.get("cover")
+    if depth < 4 and isinstance(cover, dict):
+        got = fstab_line(cover, depth + 1)
+        if got is not None:
+            out["cover"] = got
+    return out
 
 
 MOUNTINFO = "/proc/self/mountinfo"
@@ -980,7 +1000,8 @@ def _unescape(x: str) -> str:
 
 
 def parse_mountinfo(text: str) -> list[dict]:
-    """Las líneas de un mountinfo: {id, parent, dev, root, point, fstype, source}."""
+    """Las líneas de un mountinfo: {id, parent, dev, root, point, fstype, source, super} (super: las opciones del
+    sistema de ficheros, en texto)."""
     out = []
     for line in textlines(text):
         parts = line.split()
@@ -995,7 +1016,8 @@ def parse_mountinfo(text: str) -> list[dict]:
             continue
         rest = parts[sep + 1:]
         out.append({"id": mid, "parent": parent, "dev": dev, "root": _unescape(parts[3]), "point": _unescape(parts[4]),
-                    "fstype": rest[0] if rest else "", "source": _unescape(rest[1]) if len(rest) > 1 else ""})
+                    "fstype": rest[0] if rest else "", "source": _unescape(rest[1]) if len(rest) > 1 else "",
+                    "super": rest[2] if len(rest) > 2 else ""})
     return out
 
 
@@ -1334,21 +1356,31 @@ def _root_id() -> dict | None:
     return None if got is None else {"dev": got["dev"], "fsid": got["fsid"]}
 
 
-def publish_places(soft: int | None = None) -> bool:
+def publish_places(soft: int | None = None, before=None) -> bool:
     """En el gate: deja en /run la identidad de los directorios de este arranque, con la de / y la cuenta de soft-reboots
-    del gestor (de root, sin acceso para nadie más)."""
+    del gestor (de root, sin acceso para nadie más). Lo mismo que ya está no se reescribe. `before(huella)`, antes de
+    escribirlo (el gate la ancla en el núcleo: places_written)."""
     d = run_dir()
     ref = _places["ref"]
     if d is None or not ref:
         return False
+    raw = json.dumps({"places": ref, "mounts": _places["mounts"], "expected": _places.get("expected") or [],
+                      "inner": _places.get("inner") or [], "root": _root_id(), "soft": soft,
+                      "schema": PLACES_SCHEMA}).encode("utf-8")
+    digest = hashlib.sha256(raw).digest()
+    if places_file_digest() == digest:
+        _places["written"] = digest
+        return True
+    if before is not None:
+        before(digest)
     tmp = d / f".{PLACES_FILE}.{os.getpid()}.{secrets.token_hex(4)}"
     try:
         d.mkdir(mode=0o700, parents=True, exist_ok=True)
         fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump({"places": ref, "mounts": _places["mounts"], "expected": _places.get("expected") or [],
-                       "inner": _places.get("inner") or [], "root": _root_id(), "soft": soft}, f)
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
         os.replace(tmp, d / PLACES_FILE)
+        _places["written"] = digest
         return True
     except OSError:
         with contextlib.suppress(OSError):
@@ -1356,15 +1388,14 @@ def publish_places(soft: int | None = None) -> bool:
         return False
 
 
-def published_places(soft: int | None = None) -> dict | None:
-    """La identidad que dejó el gate en /run, si es un fichero normal del mismo dueño (root), tiene la forma de siempre y
-    es de este arranque: el mismo sistema de ficheros en / y, si se sabe, la misma cuenta de soft-reboots."""
-    doc = published_doc(soft)
-    return None if doc is None else doc["places"]
+def places_written() -> bytes | None:
+    """La huella (sha256) de lo último que este gate dejó en /run (publish_places)."""
+    got = _places.get("written")
+    return got if isinstance(got, bytes) else None
 
 
-def published_doc(soft: int | None = None) -> dict | None:
-    """{"places", "mounts"} de lo que dejó el gate en /run (ver published_places)."""
+def _places_raw() -> bytes | None:
+    """Lo que hay en /run (PLACES_FILE), si es un fichero normal del mismo dueño sin escritura para nadie más."""
     d = run_dir()
     if d is None:
         return None
@@ -1377,11 +1408,36 @@ def published_doc(soft: int | None = None) -> dict | None:
         if st.st_mode & 0o170000 != 0o100000 or st.st_size > 65536 or \
                 (hasattr(os, "geteuid") and st.st_uid != os.geteuid()) or st.st_mode & 0o022:
             return None
-        got = json.loads(os.read(fd, 65536).decode("utf-8", "replace"))
-    except (OSError, ValueError):
+        return os.read(fd, 65536)
+    except OSError:
         return None
     finally:
         os.close(fd)
+
+
+def places_file_digest() -> bytes | None:
+    """La huella de lo que hay ahora en /run (None si no hay nada que valga)."""
+    raw = _places_raw()
+    return None if raw is None else hashlib.sha256(raw).digest()
+
+
+def published_places(soft: int | None = None) -> dict | None:
+    """La identidad que dejó el gate en /run, si es un fichero normal del mismo dueño (root), tiene la forma de siempre y
+    es de este arranque: el mismo sistema de ficheros en / y, si se sabe, la misma cuenta de soft-reboots."""
+    doc = published_doc(soft)
+    return None if doc is None else doc["places"]
+
+
+def published_doc(soft: int | None = None) -> dict | None:
+    """{"places", "mounts", "expected", "inner", "schema", "digest"} de lo que dejó el gate en /run (ver
+    published_places). `inner` es None en uno de antes (sin esquema); `digest`, la huella de lo leído."""
+    raw = _places_raw()
+    if raw is None:
+        return None
+    try:
+        got = json.loads(raw.decode("utf-8", "replace"))
+    except ValueError:
+        return None
     if not isinstance(got, dict):
         return None
     if got.get("root") is not None and not _same_fs(_root_id(), got.get("root")):
@@ -1402,12 +1458,14 @@ def published_doc(soft: int | None = None) -> dict | None:
     mounts = got.get("mounts")
     mounts = [m for m in mounts if isinstance(m, str) and m.endswith(".mount")] if isinstance(mounts, list) else []
     expected = got.get("expected")
-    expected = [{k: str(m.get(k) or "") for k in ("point", "spec", "type")} if isinstance(m, dict) else {"point": m}
+    expected = [fstab_line(m) if isinstance(m, dict) else {"point": m}
                 for m in expected if str(_point_of(m) or "").startswith("/")] if isinstance(expected, list) else []
     inner = got.get("inner")
-    inner = [{k: str(m.get(k) or "") for k in ("point", "spec", "type")} for m in inner
-             if isinstance(m, dict) and str(m.get("point") or "").startswith("/")] if isinstance(inner, list) else None
-    return {"places": out, "mounts": mounts, "expected": expected, "inner": inner}
+    inner = [x for x in (fstab_line(m) for m in inner) if x is not None] if isinstance(inner, list) else None
+    schema = got.get("schema") if isinstance(got.get("schema"), int) and not isinstance(got.get("schema"), bool) \
+        else None
+    return {"places": out, "mounts": mounts, "expected": expected, "inner": inner, "schema": schema,
+            "digest": hashlib.sha256(raw).digest()}
 
 
 def _rests(path) -> bool:

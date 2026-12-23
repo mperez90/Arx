@@ -1357,9 +1357,11 @@ def _stop_anchor_now(soft) -> dict | None:
     if not anchors or not arx:
         return None
     anchors = [a for a in anchors if os.path.realpath(str(a.get("set") or "")) in arx]
-    seen = {(a["id"], a["aux"]) for a in anchors if a["kind"] == bpflsm.ANCHOR_STOP_SEEN
+    # P6b de rev-pinancla: «ya vista» es de ESA parada (número, soft-reboots y huella): con la numeración vuelta a
+    # empezar, otra parada con el mismo número no queda callada
+    seen = {_anchor_key(a) for a in anchors if a["kind"] == bpflsm.ANCHOR_STOP_SEEN
             and os.path.realpath(str(a.get("set") or "")) in own}
-    mine = [a for a in anchors if a["kind"] == bpflsm.ANCHOR_STOP_SHUTDOWN and (a["id"], a["aux"]) not in seen
+    mine = [a for a in anchors if a["kind"] == bpflsm.ANCHOR_STOP_SHUTDOWN and _anchor_key(a) not in seen
             and (soft is None or a["aux"] == (int(soft) & 0xFFFFFFFF))]
     if not mine:
         return None
@@ -1373,21 +1375,37 @@ def _stop_anchor_now(soft) -> dict | None:
     return {**every[-1], "all": every if len(distinct) > 1 else [every[-1]]}
 
 
-def _anchor_stop(info) -> None:
-    """ExecStopPost: la línea de la parada por apagado, anclada por el gate hasta reiniciar. El socket del gate puede
-    estar ocupado un instante (el guardián acaba de irse): se reintenta un poco."""
+def _anchor_key(a: dict) -> tuple:
+    """La clave de un ancla de parada: número de su línea, cuenta de soft-reboots y huella."""
+    d = a.get("digest")
+    return a.get("id"), a.get("aux"), bytes(d) if isinstance(d, (bytes, bytearray)) else str(d or "")
+
+
+ANCHOR_STOP_TRIES = 3
+
+
+def _anchor_stop(info) -> bool:
+    """ExecStopPost: la línea de la parada por apagado, anclada por el gate hasta reiniciar. Solo cuenta un «sí» del
+    gate: sin respuesta (el socket ocupado un instante: el guardián acaba de irse) o con un «no» (sin conjunto, la línea,
+    quién lo pide, el mapa) se reintenta, y lo que quede sin anclar se dice en el diario con su motivo. True si quedó."""
     if not isinstance(info, dict) or "seq" not in info or not info.get("head"):
-        return
+        return False
     from arx.modules import selfprotect
-    for _ in range(3):
+    why = "no answer"
+    for _ in range(ANCHOR_STOP_TRIES):
         try:
-            if selfprotect.ask_gate({"op": "stop_anchor", "seq": info["seq"], "head": info["head"]},
-                                    timeout=2.0) is not None:
-                return
+            r = selfprotect.ask_gate({"op": "stop_anchor", "seq": info["seq"], "head": info["head"]}, timeout=2.0)
+            if isinstance(r, dict) and r.get("ok") is True:
+                return True
+            if isinstance(r, dict):
+                why = str(r.get("why") or "no")[:40]
         except Exception as _err:  # noqa: BLE001 - la parada sigue
             from arx.modules import vitals
             vitals.swallowed("service._anchor_stop", _err)
         time.sleep(0.3)
+    print(tr("⚠ the gate did not anchor this stop of Arx in the kernel ({why}): the next start compares it only with "
+             "the incident log", why=why), flush=True)
+    return False
 
 
 def _drop(path: Path | None) -> None:

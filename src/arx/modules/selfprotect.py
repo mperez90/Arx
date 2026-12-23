@@ -2884,6 +2884,10 @@ class Keeper:
         self.settle: dict | None = None        # tras una cancelación tardía: cuándo se repite el «replace»
         self.watch_path = watch_path
         self.events: list[dict] = list(getattr(self, "_early_events", []))   # lo que vio _load_auth al arrancar
+        if _places_said.get("why"):            # lo que vio gate_places en lo que dejó el gate anterior en /run
+            self.events.append({"at": _places_said.get("at") or time.time(), "action": "self_places_record",
+                                "why": _places_said["why"]})
+            _places_said.clear()
         self.lock = threading.Lock()
         if self._tidy_fails():                  # los contadores de antes, por los canales de ahora (la lista de equipos ya está)
             self._persist_auth()
@@ -3246,6 +3250,30 @@ class Keeper:
         _drop_unlocked()
         self._load_held()
         self._record_set()
+        self._anchor_places()
+
+    def _anchor_places(self, digest: bytes | None = None) -> None:
+        """P7 de rev-pinancla: la huella de lo que este gate deja en /run de sus directorios, anclada en su conjunto (la
+        de antes y la nueva, que se ancla antes de escribirla): el gate que venga después en este arranque sabe si lo de
+        /run sigue siendo eso (places_verdict). Las de otra cuenta de soft-reboots se quitan."""
+        from arx.modules import bpflsm
+        digest = digest or config.places_written()
+        sec = self.sec
+        if sec is None or not digest or getattr(sec, "anchor_put", None) is None:
+            return
+        soft = _soft_count()
+        try:
+            have = {k: v for k, v in sec.anchors().items() if k[0] == bpflsm.ANCHOR_PLACES}
+            for k in [k for k in have if k[1] != soft]:
+                sec.anchor_drop(*k)
+            have = {k: v for k, v in have.items() if k[1] == soft}
+            if any(v[1] == digest for v in have.values()):
+                return
+            newest = max(have, key=lambda k: have[k][0]) if have else None
+            slot = 1 - int(newest[2]) if newest is not None and newest[2] in (0, 1) else 0
+            sec.anchor_put(bpflsm.ANCHOR_PLACES, soft, slot, _boot_clock(), digest)
+        except Exception as _err:  # noqa: BLE001 - sin el ancla, el gate siguiente lo toma como el primero
+            vitals.swallowed("selfprotect.Keeper._anchor_places", _err)
 
     def _waitable(self, occupied: list) -> list:
         """pinroot (N3): de los conjuntos ocupados que no son el suyo, los que se esperan: de Arx (set_foreign_why) y
@@ -4363,7 +4391,14 @@ class Keeper:
         if covered:
             self._event("self_place_covered", paths=covered)
         if (config.places_ref(), config.places_expected()) != before:
-            republish_places()
+            republish_places(self._anchor_places)
+        written = config.places_written()
+        if written is not None:
+            now = config.places_file_digest()
+            if now != written:
+                # lo de /run, quitado o cambiado con el gate en marcha: lo escribe otra vez de lo que recuerda
+                republish_places(self._anchor_places)
+                self._event("self_places_record", why="gone" if now is None else "changed", live=True)
         self._watch_own_view()
 
     def _timer_back(self) -> None:
@@ -9441,6 +9476,15 @@ def gate_places() -> None:
     # los de este arranque, si ya los dejó un gate anterior (en /run, que es de este arranque): uno que vuelve a
     # arrancar no toma por suyo lo que alguien haya montado encima entre tanto
     doc = config.published_doc(soft)
+    # P7 de rev-pinancla: lo declarado es lo del arranque. Lo que ancló en el núcleo el gate de este arranque y ya no
+    # está en /run (o no es eso) no se rehace con lo de ahora: ni lo que /etc/fstab declara dentro ni lo que espera
+    verdict = places_verdict(doc, soft)
+    _places_said.clear()
+    if verdict:
+        _places_said.update(why=verdict, at=time.time())
+    tampered = verdict in ("gone", "changed")
+    if tampered:
+        doc = None
     if mark and doc is None:
         mark = False                    # de otro arranque (otra raíz o un soft-reboot): no vale
         with contextlib.suppress(OSError):
@@ -9451,9 +9495,46 @@ def gate_places() -> None:
         _remember_doc(doc)
     else:
         paths = config.place_paths()
-        config.remember_places(None, active_mounts(paths), _quiet_to_come(paths), fstab_inside(paths))
+        config.remember_places(None, active_mounts(paths), [] if tampered else _quiet_to_come(paths),
+                               [] if tampered else fstab_inside(paths))
     config.publish_places(soft)
     config.set_places_judge(judge_places)
+
+
+_places_said: dict = {}     # lo que vio gate_places en /run: el Keeper lo dice (self_places_record)
+
+
+def places_anchors(soft) -> list[bytes] | None:
+    """P7 de rev-pinancla: las huellas de lo que el gate de este arranque dejó en /run (ANCHOR_PLACES de los conjuntos
+    de Arx, con esta cuenta de soft-reboots): las dos últimas. [] sin ninguna; None sin poder leerlas."""
+    from arx.modules import bpflsm
+    try:
+        anchors = bpflsm.anchor_entries()
+        if not anchors:
+            return anchors
+        arx = {os.path.realpath(p) for p in _arx_sets(bpflsm.secret_sets())}
+    except Exception as _err:  # noqa: BLE001 - sin bpffs ni conjunto: sin anclas
+        vitals.swallowed("selfprotect.places_anchors", _err)
+        return None
+    aux = (soft if isinstance(soft, int) and not isinstance(soft, bool) else 0) & 0xFFFFFFFF
+    mine = sorted((a for a in anchors if a["kind"] == bpflsm.ANCHOR_PLACES and a["aux"] == aux
+                   and os.path.realpath(str(a.get("set") or "")) in arx), key=lambda a: a["at"], reverse=True)
+    return [bytes(a["digest"]) for a in mine[:2]]
+
+
+def places_verdict(doc: dict | None, soft) -> str | None:
+    """Lo que dejó el gate en /run (config.published_doc), frente a lo que ancló: None si vale o no hay con qué
+    compararlo (el primer gate del arranque); "old", de un Arx de antes, sin las líneas de /etc/fstab (se toman las de
+    ahora: se completa al reiniciar el equipo); "gone"/"changed", lo que ancló el gate de este arranque ya no está o
+    no es eso (uno de este esquema sin sus líneas, tampoco)."""
+    anchors = places_anchors(soft)
+    if anchors:
+        if doc is None:
+            return "gone"
+        return None if doc.get("digest") in anchors else "changed"
+    if doc is not None and doc.get("inner") is None:
+        return "old" if doc.get("schema") is None else "changed"
+    return None
 
 
 def mount_unit_name(path: str) -> str:
@@ -9494,31 +9575,113 @@ def active_mounts(paths: list[str]) -> list[str]:
 
 FSTAB = "/etc/fstab"
 MOUNTINFO = "/proc/self/mountinfo"
+AUTOMOUNT = "x-systemd.automount"
+# los que comparten un sistema de ficheros entre montajes del mismo servidor: la raíz del montaje (mountinfo) es la de
+# su ruta en él, y el origen (servidor:/ruta) ya dice cuál es
+SHARED_ROOT_FS = ("nfs", "nfs4", "cifs", "smb3", "ceph")
+
+
+def _unescape(x: str) -> str:
+    return _MOUNTINFO_ESC.sub(lambda m: chr(int(m.group(1), 8)), x)
+
+
+def _tag_spec(spec: str) -> str:
+    """UUID="…" o LABEL='…' como los lee systemd-fstab-generator: el valor, sin sus comillas."""
+    key, eq, val = spec.partition("=")
+    if eq and key in _BY and len(val) >= 2 and val[0] == val[-1] and val[0] in "\"'":
+        return f"{key}={val[1:-1]}"
+    return spec
+
+
+def _chase(path: str) -> str:
+    """El punto como lo pone el núcleo en mountinfo: resuelto a través de los enlaces (systemd-fstab-generator también
+    lo resuelve, aunque falte la parte final)."""
+    return os.path.realpath(os.path.normpath(path))
+
+
+def _fstab_rows() -> list[dict] | None:
+    """Las líneas de /etc/fstab: [{point, spec, type, opts}], con el punto resuelto (_chase) y el origen sin comillas
+    (_tag_spec); el de un bind, resuelto también. None si no se puede leer."""
+    try:
+        with open(FSTAB, encoding="utf-8", errors="replace", newline="\n") as f:
+            table = [line.split() for line in f if line.strip() and not line.lstrip().startswith("#")]
+    except OSError:
+        return None
+    out = []
+    for fields in table:
+        if len(fields) < 3:
+            continue
+        where, opts = _unescape(fields[1]), _unescape(fields[3]) if len(fields) > 3 else "defaults"
+        if not where.startswith("/"):
+            continue
+        spec = _tag_spec(_unescape(fields[0]))
+        if _is_bind(opts) and spec.startswith("/"):
+            spec = _chase(spec)
+        out.append({"point": _chase(where), "spec": spec, "type": fields[2], "opts": opts})
+    return out
+
+
+def _opts(entry: dict) -> list[str]:
+    return [o.strip() for o in str(entry.get("opts") or "").split(",") if o.strip()]
+
+
+def _opt(opts: list[str], name: str) -> str | None:
+    return next((o.partition("=")[2] for o in opts if o.partition("=")[0] == name and "=" in o), None)
+
+
+def _is_bind(opts) -> bool:
+    items = opts if isinstance(opts, list) else [o.strip() for o in str(opts or "").split(",")]
+    return "bind" in items or "rbind" in items
+
+
+def _mounted_at_boot(row: dict) -> bool:
+    """¿La monta el arranque? Ni swap ni noauto; noauto con x-systemd.automount sí (systemd la monta al primer acceso)."""
+    opts = _opts(row)
+    return row.get("type") != "swap" and ("noauto" not in opts or AUTOMOUNT in opts)
+
+
+def _line(row: dict) -> dict:
+    return {k: row[k] for k in ("point", "spec", "type", "opts") if row.get(k)}
+
+
+def _bind_cover(rows: list[dict], spec: str, depth: int = 0) -> dict:
+    """De un bind, la línea de /etc/fstab del sistema de ficheros donde está su origen (la de punto más largo que lo
+    cubre); sin ninguna, {"point": "/"}: la raíz. Si esa también es un bind, con la suya."""
+    spec = os.path.normpath(spec)
+    near = [r for r in rows if r.get("type") != "swap" and
+            (spec == r["point"] or r["point"] == "/" or spec.startswith(r["point"].rstrip("/") + "/"))]
+    if not near:
+        return {"point": "/"}
+    row = max(near, key=lambda r: len(r["point"]))
+    out = _line(row)
+    if depth < 3 and _is_bind(row.get("opts")) and str(row.get("spec") or "").startswith("/") and \
+            os.path.normpath(row["spec"]) != spec:
+        out["cover"] = _bind_cover([r for r in rows if r is not row], row["spec"], depth + 1)
+    return out
 
 
 def fstab_to_come(paths: list[str]) -> list[dict]:
     """De los montajes que /etc/fstab declara para esas rutas o sus antecesores (salvo / y los noauto), los que aún no
-    están montados: uno de red, que llega con la red, o uno con nofail. [{point, spec, type}]. Hasta que lleguen, lo
-    que hay en su lugar no es lo de este arranque. Sin poder leerlos, ninguno."""
-    def unescape(x: str) -> str:
-        return _MOUNTINFO_ESC.sub(lambda m: chr(int(m.group(1), 8)), x)
+    están montados: uno de red, que llega con la red, o uno con nofail. [{point, spec, type, opts}]. Hasta que lleguen,
+    lo que hay en su lugar no es lo de este arranque. Sin poder leerlos, ninguno."""
     try:
         with open(MOUNTINFO, encoding="utf-8", errors="replace", newline="\n") as f:
-            mounted = {unescape(line.split()[4]) for line in f if len(line.split()) > 4}
-        with open(FSTAB, encoding="utf-8", errors="replace", newline="\n") as f:
-            table = [line.split() for line in f if line.strip() and not line.lstrip().startswith("#")]
+            mounted = {_unescape(line.split()[4]) for line in f if len(line.split()) > 4}
     except OSError:
         return []
-    wanted = [os.path.normpath("/" + str(p).lstrip("/")) for p in paths]
+    rows = _fstab_rows()
+    if rows is None:
+        return []
+    wanted = [_chase("/" + str(p).lstrip("/")) for p in paths]
     out: list[dict] = []
-    for fields in table:
-        if len(fields) < 3 or fields[2] == "swap" or "noauto" in (fields[3].split(",") if len(fields) > 3 else []):
+    for row in rows:
+        if row["type"] == "swap" or "noauto" in _opts(row):
             continue
-        where = os.path.normpath(unescape(fields[1]))
+        where = row["point"]
         if where == "/" or where in mounted or any(e["point"] == where for e in out):
             continue
         if any(w == where or w.startswith(where.rstrip("/") + "/") for w in wanted):
-            out.append({"point": where, "spec": unescape(fields[0]), "type": fields[2]})
+            out.append(_line(row))
     return out
 
 
@@ -9527,80 +9690,231 @@ def mounts_to_come(paths: list[str]) -> list[str]:
     return [e["point"] for e in fstab_to_come(paths)]
 
 
-def fstab_declared(m: dict) -> bool:
+def fstab_declared(m: dict, table: list[dict] | None = None, host: bool = False) -> bool:
     """¿Es ese montaje (de mountinfo) lo que /etc/fstab declaraba en su punto al arrancar (fstab_matches)? Las líneas
-    son las que se recordaron al arrancar (config.places_inner): una añadida después no cuenta."""
+    son las que se recordaron al arrancar (config.places_inner): una añadida después no cuenta. `table`/`host`: la
+    tabla de donde sale (la de PID 1, en host_covered)."""
     point = os.path.normpath(str(m.get("point") or "/"))
     entry = next((e for e in config.places_inner() if os.path.normpath(e["point"]) == point), None)
-    return bool(entry) and fstab_matches(entry, m)
+    return bool(entry) and fstab_matches(entry, m, table, host)
 
 
 def fstab_inside(paths: list[str]) -> list[dict]:
-    """Las líneas de /etc/fstab (sin swap ni noauto) con su punto dentro de esos directorios: [{point, spec, type}]."""
-    def unescape(x: str) -> str:
-        return _MOUNTINFO_ESC.sub(lambda m: chr(int(m.group(1), 8)), x)
-    try:
-        with open(FSTAB, encoding="utf-8", errors="replace", newline="\n") as f:
-            table = [line.split() for line in f if line.strip() and not line.lstrip().startswith("#")]
-    except OSError:
+    """Las líneas de /etc/fstab que monta el arranque (_mounted_at_boot) con su punto dentro de esos directorios:
+    [{point, spec, type, opts}], y la de un bind con la del sistema de ficheros de su origen (`cover`)."""
+    rows = _fstab_rows()
+    if rows is None:
         return []
-    bases = [os.path.normpath("/" + str(p).lstrip("/")) for p in paths]
+    bases = [_chase("/" + str(p).lstrip("/")) for p in paths]
     out: list[dict] = []
-    for fields in table:
-        if len(fields) < 3 or fields[2] == "swap" or "noauto" in (fields[3].split(",") if len(fields) > 3 else []):
+    for row in rows:
+        if not _mounted_at_boot(row):
             continue
-        where = os.path.normpath(unescape(fields[1]))
+        where = row["point"]
         if any(where.startswith(b.rstrip("/") + "/") for b in bases) and not any(e["point"] == where for e in out):
-            out.append({"point": where, "spec": unescape(fields[0]), "type": fields[2]})
+            line = _line(row)
+            if _is_bind(row.get("opts")) and str(row.get("spec") or "").startswith("/"):
+                line["cover"] = _bind_cover([r for r in rows if r is not row], row["spec"])
+            out.append(line)
     return out
 
 
 def _fstab_entry(point: str) -> dict | None:
-    """La línea de /etc/fstab de ese punto de montaje: {point, spec, type}. None si no la hay o no se puede leer."""
-    try:
-        with open(FSTAB, encoding="utf-8", errors="replace", newline="\n") as f:
-            table = [line.split() for line in f if line.strip() and not line.lstrip().startswith("#")]
-    except OSError:
-        return None
-    for fields in table:
-        if len(fields) >= 3 and os.path.normpath(_MOUNTINFO_ESC.sub(lambda m: chr(int(m.group(1), 8)), fields[1])) \
-                == os.path.normpath(point or "/"):
-            return {"point": point, "spec": _MOUNTINFO_ESC.sub(lambda m: chr(int(m.group(1), 8)), fields[0]),
-                    "type": fields[2]}
+    """La línea de /etc/fstab de ese punto de montaje: {point, spec, type, opts}. None si no la hay o no se puede
+    leer."""
+    rows = _fstab_rows() or []
+    want = _chase(point or "/")
+    for row in rows:
+        if row["point"] == want:
+            line = dict(_line(row), point=point)
+            if _is_bind(row.get("opts")) and str(row.get("spec") or "").startswith("/"):
+                line["cover"] = _bind_cover([r for r in rows if r is not row], row["spec"])
+            return line
     return None
 
 
 _BY = {"UUID": "by-uuid", "LABEL": "by-label", "PARTUUID": "by-partuuid", "PARTLABEL": "by-partlabel"}
 
 
-def fstab_matches(entry: dict, mount: dict) -> bool:
+def _super(mount: dict) -> dict:
+    """Las opciones del sistema de ficheros de un montaje (mountinfo): {nombre: valor} (las sin valor, con "")."""
+    out = {}
+    for o in str(mount.get("super") or "").split(","):
+        k, _, v = o.partition("=")
+        if k:
+            out[k] = v
+    return out
+
+
+def _source_matches(spec: str, source: str) -> tuple[bool, bool]:
+    """¿Es `source` (mountinfo) el origen que dice `spec`? (sí/no, si es local: un dispositivo o una imagen)."""
+    key, _, val = spec.partition("=")
+    if key in _BY and val:
+        return os.path.realpath(f"/dev/disk/{_BY[key]}/{val}") == os.path.realpath(source), True
+    if spec.startswith("/dev/"):
+        return os.path.realpath(spec) == os.path.realpath(source), True
+    if os.path.isfile(spec):
+        loop = os.path.basename(source)
+        if not loop.startswith("loop"):
+            return False, True
+        with open(f"/sys/block/{loop}/loop/backing_file", encoding="utf-8", errors="replace", newline="\n") as f:
+            return os.path.realpath(f.read().strip()) == os.path.realpath(spec), True
+    return spec == source, False
+
+
+def fstab_matches(entry: dict, mount: dict, table: list[dict] | None = None, host: bool = False) -> bool:
     """¿Es `mount` (de mountinfo) lo que esa línea de /etc/fstab monta? El tipo (salvo «auto») y el origen: el
     dispositivo (también por UUID=, LABEL=…), el fichero de una imagen (loop) o, si no es nada de eso, el mismo texto
-    (un servidor:/ruta de red). Sin poder comprobarlo, no."""
+    (un servidor:/ruta de red); y de ese origen, su raíz: la del sistema de ficheros, o el subvolumen que dice (btrfs:
+    subvol=, subvolid= o, sin ellos, el de por defecto). Un bind, el directorio que dice (_bind_matches); el autofs de
+    x-systemd.automount, el de systemd (_systemd_autofs). Sin poder comprobarlo, no."""
     if not entry.get("spec"):
         entry = _fstab_entry(str(entry.get("point") or "")) or {}
         if not entry.get("spec"):
             return False
-    want_type = str(entry.get("type") or "auto")
+    opts = _opts(entry)
     got_type = str(mount.get("fstype") or "")
-    if want_type not in ("auto", got_type) and not (want_type == "nfs" and got_type.startswith("nfs")):
-        return False
-    spec, source = str(entry.get("spec") or ""), str(mount.get("source") or "")
     try:
-        key, _, val = spec.partition("=")
-        if key in _BY and val:
-            return os.path.realpath(f"/dev/disk/{_BY[key]}/{val}") == os.path.realpath(source)
-        if spec.startswith("/dev/"):
-            return os.path.realpath(spec) == os.path.realpath(source)
-        if os.path.isfile(spec):
-            loop = os.path.basename(source)
-            if not loop.startswith("loop"):
-                return False
-            with open(f"/sys/block/{loop}/loop/backing_file", encoding="utf-8", errors="replace", newline="\n") as f:
-                return os.path.realpath(f.read().strip()) == os.path.realpath(spec)
-        return spec == source
+        if got_type == "autofs":
+            return AUTOMOUNT in opts and _systemd_autofs(mount)
+        if _is_bind(opts):
+            return _bind_matches(entry, mount, table, host)
+        want_type = str(entry.get("type") or "auto")
+        if want_type not in ("auto", got_type) and not (want_type == "nfs" and got_type.startswith("nfs")):
+            return False
+        same, local = _source_matches(_tag_spec(str(entry.get("spec") or "")), str(mount.get("source") or ""))
+        if not same:
+            return False
+        root = os.path.normpath(str(mount.get("root") or "/"))
+        if got_type == "btrfs":
+            return _btrfs_root_ok(opts, mount, root)
+        if not local and (got_type in SHARED_ROOT_FS or got_type.startswith("nfs")):
+            return True
+        return root == "/"
     except OSError:
         return False
+
+
+def _btrfs_root_ok(opts: list[str], mount: dict, root: str) -> bool:
+    """La raíz de un montaje btrfs: la de un subvolumen (no un directorio dentro de él), y el que dice la línea."""
+    sup = _super(mount)
+    have = sup.get("subvol")
+    if have is None or os.path.normpath("/" + have.lstrip("/")) != root:
+        return False
+    want_path, want_id = _opt(opts, "subvol"), _opt(opts, "subvolid")
+    if want_id is not None and sup.get("subvolid") != want_id.strip():
+        return False
+    if want_path is not None:
+        return root == os.path.normpath("/" + want_path.strip("/"))
+    if want_id is not None:
+        return True
+    default = _btrfs_default_id(mount)
+    return default is not None and sup.get("subvolid") == str(default)
+
+
+BTRFS_IOC_TREE_SEARCH = 0xD0009411
+_BTRFS_KEY = struct.Struct("<QQQQQQQIII4x32x")        # btrfs_ioctl_search_key: 104 bytes
+_BTRFS_HDR = struct.Struct("<QQQII")                  # btrfs_ioctl_search_header: 32 bytes
+
+
+def _btrfs_default_id(mount: dict) -> int | None:
+    """El subvolumen por defecto del sistema de ficheros de ese montaje (el que monta una línea sin subvol=): su
+    entrada «default» del árbol de raíces (BTRFS_IOC_TREE_SEARCH), por un directorio de este proceso en ese mismo
+    sistema de ficheros (el mnt_id de su descriptor lo dice). None si no se puede saber."""
+    import fcntl
+    dev = mount.get("dev")
+    table = config.mount_table() or []
+    for cand in [m for m in table if m.get("dev") == dev and m.get("fstype") == "btrfs"]:
+        try:
+            fd = os.open(cand["point"], os.O_RDONLY | os.O_DIRECTORY | getattr(os, "O_CLOEXEC", 0))
+        except OSError:
+            continue
+        try:
+            mid = _fd_mount_id(fd)
+            if not any(m.get("id") == mid and m.get("dev") == dev for m in table):
+                continue
+            buf = bytearray(4096)
+            _BTRFS_KEY.pack_into(buf, 0, 1, 6, 6, 0, 2 ** 64 - 1, 0, 2 ** 64 - 1, 84, 84, 16)
+            fcntl.ioctl(fd, BTRFS_IOC_TREE_SEARCH, buf, True)
+            n = struct.unpack_from("<I", buf, 64)[0]
+            off = _BTRFS_KEY.size
+            for _ in range(n):
+                _tid, _oid, _off, typ, ln = _BTRFS_HDR.unpack_from(buf, off)
+                item = bytes(buf[off + _BTRFS_HDR.size: off + _BTRFS_HDR.size + ln])
+                off += _BTRFS_HDR.size + ln
+                if typ != 84 or len(item) < 30:
+                    continue
+                name_len = struct.unpack_from("<H", item, 27)[0]
+                if item[30:30 + name_len] == b"default":
+                    sid = struct.unpack_from("<Q", item, 0)[0]
+                    return sid or 5
+            return 5            # sin «default» apuntado: el de arriba (5)
+        except (OSError, struct.error):
+            continue
+        finally:
+            os.close(fd)
+    return None
+
+
+def _fd_mount_id(fd: int) -> int | None:
+    try:
+        with open(f"/proc/self/fdinfo/{fd}", encoding="utf-8", errors="replace", newline="\n") as f:
+            for line in f:
+                if line.startswith("mnt_id:"):
+                    return int(line.split()[1])
+    except (OSError, ValueError, IndexError):
+        return None
+    return None
+
+
+_AUTOFS_SEEN: dict = {}
+
+
+def _systemd_autofs(mount: dict) -> bool:
+    """¿Es el autofs de una unidad .automount de systemd? El suyo («systemd-1», directo) y su tubería la tiene PID 1
+    (pipe_ino: la que lee el gestor). Sin poder verlo, no."""
+    sup = _super(mount)
+    ino = sup.get("pipe_ino")
+    if mount.get("source") != "systemd-1" or "direct" not in sup or not str(ino or "").isdigit():
+        return False
+    key = (mount.get("id"), ino)
+    if key in _AUTOFS_SEEN:
+        return True
+    want = f"pipe:[{ino}]"
+    try:
+        names = os.listdir("/proc/1/fd")
+    except OSError:
+        return False
+    for n in names:
+        with contextlib.suppress(OSError):
+            if os.readlink(f"/proc/1/fd/{n}") == want:
+                if len(_AUTOFS_SEEN) > 64:
+                    _AUTOFS_SEEN.clear()
+                _AUTOFS_SEEN[key] = True
+                return True
+    return False
+
+
+def _bind_matches(entry: dict, mount: dict, table: list[dict] | None, host: bool) -> bool:
+    """Un bind de /etc/fstab: el directorio que dice, en el sistema de ficheros que lo tiene (el de su línea, `cover`,
+    o la raíz) y la raíz del montaje, la de ese directorio en él."""
+    spec = os.path.normpath(str(entry.get("spec") or ""))
+    if not spec.startswith("/"):
+        return False
+    if table is None:
+        table = config.mount_table(HOST_MOUNTINFO) if host else config.mount_table()
+    cover = config.top_mount(spec, table, host=host)
+    if cover is None or cover is mount or cover.get("id") == mount.get("id"):
+        return False
+    want = entry.get("cover") if isinstance(entry.get("cover"), dict) else {"point": "/"}
+    if os.path.normpath(str(want.get("point") or "/")) != cover.get("point"):
+        return False
+    if want.get("spec") and not fstab_matches(want, cover, table, host):
+        return False
+    rel = os.path.relpath(spec, cover["point"])
+    base = os.path.normpath(str(cover.get("root") or "/"))
+    root = base if rel == "." else os.path.normpath(os.path.join(base, rel))
+    return mount.get("dev") == cover.get("dev") and os.path.normpath(str(mount.get("root") or "/")) == root
 
 
 def local_fs_ready() -> bool:
@@ -9713,13 +10027,17 @@ def service_places(only: list[str] | None = None) -> bool:
     escribe). True si son los del gate."""
     from arx import sdbus
     soft = sdbus.manager_property("SoftRebootsCount")
-    doc = config.published_doc(soft if isinstance(soft, int) and not isinstance(soft, bool) else None)
+    soft = soft if isinstance(soft, int) and not isinstance(soft, bool) else None
+    doc = config.published_doc(soft)
+    tampered = places_verdict(doc, soft) in ("gone", "changed")     # lo dice el gate (self_places_record)
+    if tampered:
+        doc = None
     if doc is not None:
         _remember_doc(doc, only)
     else:
         paths = [p for p in config.place_paths() if only is None or p in only]
         config.remember_places({p: config._fs_id(p) for p in paths} if only is not None else None, None,
-                               _quiet_to_come(paths), fstab_inside(paths))
+                               [] if tampered else _quiet_to_come(paths), [] if tampered else fstab_inside(paths))
     config.set_places_judge(judge_places)
     return doc is not None
 
@@ -9869,12 +10187,13 @@ def _remount_rw(path: str) -> bool:
         return False
 
 
-def republish_places() -> None:
-    """El gate: lo que deja en /run para el guardián y el vigía, al día (un montaje esperado que ya llegó)."""
+def republish_places(before=None) -> None:
+    """El gate: lo que deja en /run para el guardián y el vigía, al día (un montaje esperado que ya llegó). `before`: el
+    que ancla su huella antes de escribirlo (Keeper._anchor_places)."""
     from arx import sdbus
     try:
         soft = sdbus.manager_property("SoftRebootsCount")
-        config.publish_places(soft if isinstance(soft, int) and not isinstance(soft, bool) else None)
+        config.publish_places(soft if isinstance(soft, int) and not isinstance(soft, bool) else None, before)
     except Exception as _err:  # noqa: BLE001 - lo de /run se rehace en la vuelta siguiente
         vitals.swallowed("selfprotect.republish_places", _err)
 
@@ -9902,8 +10221,8 @@ def host_covered() -> list[str]:
             continue
         dev = host_dev(path)
         src = config.place_src(path, host=True, info=HOST_MOUNTINFO) if want.get("src") else None
-        inner = [m for m in config.inner_foreign(path, config.mount_table(HOST_MOUNTINFO), own=False)
-                 if not fstab_declared(m)]
+        table = config.mount_table(HOST_MOUNTINFO)
+        inner = [m for m in config.inner_foreign(path, table, own=False) if not fstab_declared(m, table, host=True)]
         if (dev is not None and dev != want.get("dev")) or (src is not None and src != want.get("src")) or inner:
             out.append(path)
     return out
@@ -11258,6 +11577,25 @@ def findings(events: list[dict]) -> list[dict]:
                                      "it", why=e.get("why") or "?"),
                         "why": tr("only Arx creates those sets; look at who made it:  ls -l /sys/fs/bpf"),
                         "fp_key": f"self_tamper|set_not_arx|{e.get('path')}"})
+        elif a == "self_places_record" and e.get("why") == "old":   # P7 de rev-pinancla
+            out.append({"sev": "info", "kind": "self_tamper",
+                        "detail": tr("the record of this boot's directories that Arx's gate keeps in /run comes from a "
+                                     "previous version of Arx: what /etc/fstab declares inside them is taken as it is "
+                                     "now"),
+                        "why": tr("it is completed when the server restarts"),
+                        "fp_key": f"self_tamper|places_record|old|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "self_places_record" and e.get("why") in ("gone", "changed"):   # P7 de rev-pinancla
+            what = tr("the record of this boot's directories that Arx's gate keeps in /run was removed") \
+                if e.get("why") == "gone" else \
+                tr("the record of this boot's directories that Arx's gate keeps in /run is not the one the gate "
+                   "anchored in the kernel")
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": (what + ": " + tr("the gate wrote it again from what it remembers of this boot"))
+                        if e.get("live") else
+                        (what + ": " + tr("Arx does not take it, nor what /etc/fstab declares now inside its "
+                                          "directories, until the server restarts")),
+                        "why": tr("only Arx's gate writes it; look at who touched /run/arx"),
+                        "fp_key": f"self_tamper|places_record|{e.get('why')}|{int(float(e.get('at') or 0)) // 3600}"})
         elif a == "self_set_orphan":   # lab14 / rev-gatepin8 (G3): lo que dejó un Arx anterior sin fichero de secretos
             out.append({"sev": "info", "kind": "self_tamper",
                         "detail": tr("a set left by a previous Arx whose processes are gone ({sets}): there is no secrets "

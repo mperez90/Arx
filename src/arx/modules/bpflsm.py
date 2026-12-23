@@ -2323,6 +2323,7 @@ EPISODE_OPEN, EPISODE_SEEN = 1, 2
 # retirada con permiso (3, y 4 ya usado)
 ANCHOR_STOP_SHUTDOWN, ANCHOR_STOP_SEEN, ANCHOR_PURGE_HANDOFF, ANCHOR_PURGE_SEEN = 1, 2, 3, 4
 ANCHOR_GATE_LEFT = 5      # el gate que deja su registro al irse: (pid, comienzo en ticks), para no contarse como ajeno
+ANCHOR_PLACES = 6         # la huella de lo que el gate deja en /run de sus directorios: aux, la cuenta de soft-reboots
 
 
 def pin_root() -> str:
@@ -3225,6 +3226,11 @@ class SecretGuard:
                     map_delete(fd, k)
         map_update(fd, anchor_key(kind, aux, aid), anchor_value(at, digest))
         return True
+
+    def anchor_drop(self, kind: int, aux: int, aid: int) -> None:
+        fd = self.fds.get("anchors")
+        if fd is not None:
+            map_delete(fd, anchor_key(kind, aux, aid))
 
     def anchors(self) -> dict:
         """Las de este conjunto: {(tipo, aux, id): (at, digest)}."""

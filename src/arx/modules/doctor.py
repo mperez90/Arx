@@ -9,6 +9,7 @@ comprobar», no como un ✓ y no como un traceback. Lo que doctor no pudo ver no
 """
 from __future__ import annotations
 
+import contextlib
 import errno
 import json
 import os
@@ -1075,9 +1076,29 @@ def check_tpm(c: dict) -> dict:
                                 "monotonic counter") + extra)
 
 
+def _places_note() -> str:
+    """P7 de rev-pinancla: lo que el gate dejó en /run de sus directorios, de un Arx de antes (sin las líneas de
+    /etc/fstab de este arranque)."""
+    with contextlib.suppress(Exception):
+        doc = config.published_doc()
+        if doc is not None and doc.get("inner") is None and doc.get("schema") is None:
+            return tr("the record of this boot's directories comes from a previous version of Arx: it is completed "
+                      "when the server restarts")
+    return ""
+
+
 def check_gate_pin(c: dict) -> dict:
     """0.1.2 (gatepin): con el backend bpf-lsm en el núcleo y la autoprotección, el backend queda fijado en su conjunto
-    (el núcleo mantiene la protección mientras el gate vuelve) y el gate escribe su latido. Si no, se dice."""
+    (el núcleo mantiene la protección mientras el gate vuelve) y el gate escribe su latido. Si no, se dice. Y lo que
+    el gate dejó en /run, si es de un Arx de antes (_places_note)."""
+    got = _gate_pin(c)
+    note = _places_note()
+    if note:
+        got = dict(got, detail=f"{got['detail']}; {note}")
+    return got
+
+
+def _gate_pin(c: dict) -> dict:
     from arx.modules import gate
     st = config.read_json(gate._state_path(), {}) or {}
     b = st.get("backend") or {}

@@ -216,6 +216,32 @@ ES = {
         "el núcleo hasta el próximo arranque): se recortó o se cambió después de que Arx se parara",
     "nothing legitimate removes lines of Arx's incident log: look at who had root while Arx was stopped":
         "nada legítimo quita líneas del registro de incidentes de Arx: mira quién tenía root mientras Arx estaba parado",
+    "⚠ the gate did not anchor this stop of Arx in the kernel ({why}): the next start compares it only with the "
+    "incident log":
+        "⚠ el gate no ancló esta parada de Arx en el núcleo ({why}): el próximo arranque la compara solo con el "
+        "registro de incidentes",
+    "the record of this boot's directories that Arx's gate keeps in /run comes from a previous version of Arx: what "
+    "/etc/fstab declares inside them is taken as it is now":
+        "lo que el gate de Arx guarda en /run de los directorios de este arranque viene de una versión anterior de "
+        "Arx: lo que /etc/fstab declara dentro de ellos se toma como está ahora",
+    "it is completed when the server restarts":
+        "se completa al reiniciar el equipo",
+    "the record of this boot's directories that Arx's gate keeps in /run was removed":
+        "lo que el gate de Arx guarda en /run de los directorios de este arranque se borró",
+    "the record of this boot's directories that Arx's gate keeps in /run is not the one the gate anchored in the "
+    "kernel":
+        "lo que el gate de Arx guarda en /run de los directorios de este arranque no es lo que el gate ancló en el "
+        "núcleo",
+    "the gate wrote it again from what it remembers of this boot":
+        "el gate lo volvió a escribir con lo que recuerda de este arranque",
+    "Arx does not take it, nor what /etc/fstab declares now inside its directories, until the server restarts":
+        "Arx no lo toma, ni lo que /etc/fstab declara ahora dentro de sus directorios, hasta reiniciar el equipo",
+    "only Arx's gate writes it; look at who touched /run/arx":
+        "solo lo escribe el gate de Arx; mira quién tocó /run/arx",
+    "the record of this boot's directories comes from a previous version of Arx: it is completed when the server "
+    "restarts":
+        "lo que el gate guarda de los directorios de este arranque viene de una versión anterior de Arx: se completa "
+        "al reiniciar el equipo",
     "someone tried to stop Arx's gate without an Arx account (SIGTERM from systemd: systemctl stop, restart or kill): "
     "it keeps guarding":
         "alguien intentó parar el gate de Arx sin una cuenta de Arx (SIGTERM de systemd: systemctl stop, restart o "
