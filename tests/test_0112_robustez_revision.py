@@ -77,7 +77,7 @@ class StrictByDefault(Base):
 
         def post(url, payload, timeout=15):
             if url.endswith("/getUpdates"):
-                return {"result": [{"update_id": 7, "message": {"chat": {"id": 42}, "text": "/status"}}]}
+                return {"result": [{"update_id": 7, "message": {"chat": {"id": 42, "type": "private"}, "text": "/status"}}]}
             answered.append(payload)
             return {"ok": True}
         with mock.patch.object(telegram, "handle_text", side_effect=lambda *a, **k: answered.append("orden") or "ok"):

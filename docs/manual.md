@@ -1893,8 +1893,14 @@ Go through the steps (Enter keeps what you already have) until **6) Alerts**:
 
 If no message arrives in 90 seconds (or the server could not reach Telegram), Arx says `No message
 arrived: type the chat_id by hand.` You can run `sudo arx setup` again and repeat step 3, which is
-the simplest. Always send that first message **from a private chat with your bot**, not from a group:
-whoever is in a group could use the bot.
+the simplest. That first message can come from a private chat with your bot or from a group: Arx shows who wrote
+it and sends that chat a code you type in the terminal. In a group, Arx only takes orders from the people you allow
+(below, «A group»); when you upgrade from an earlier version with the chat in a group, Arx warns once that nobody can
+give orders from it yet, and `arx status` and `arx doctor` give the command to allow each person. If the group becomes
+a supergroup, Telegram changes its id: Arx follows the new one, says so, and `sudo arx setup` keeps it in the
+configuration. It only follows that step, from your group to its supergroup: what comes from another group does not
+take the alerts. If `notify.telegram_api` points to an `http://` address (a proxy), `arx doctor` warns: the bot token
+and every alert would travel unencrypted.
 
 If Arx says `⚠ Could not check that token now (is it right? is there a connection?). Saving it
 anyway.`, the token was mistyped or the server cannot reach `api.telegram.org` (port 443 outbound).
@@ -1946,6 +1952,25 @@ shows a new key, and the old one stops working.
 the dedicated subadmin account you link to it (`sudo arx account channel telegram <account>`, section 7.12), and
 the `<code>` is the code that account's authenticator shows. Until you link one, the chat only reads and hardens.
 The key described above is only for servers that still use the authorization word.
+
+**The chat that is kept.** When the message arrives, `arx setup` shows who wrote it (their name, user name and
+Telegram id) and in which chat, and sends that chat a 6-digit code to type in the terminal. If it does not match, the
+chat is not saved and you type it by hand.
+
+**A group.** Alerts can go to a group: every member gets them. Orders and buttons, though, Arx only takes from someone
+who is allowed:
+
+- Without Arx accounts: the Telegram ids in `channels.telegram_people`. By default, whoever wrote the message during
+  `arx setup`; to add someone, `sudo arx config set channels.telegram_people <id>,<id>` (asks for your word).
+- With accounts: each person with their own subadmin account, linked to their Telegram id:
+  `sudo arx account channel telegram <account> --person <id>`. Their codes are their account's, and what they do is
+  logged under their name. `--remove` undoes the link.
+
+To someone who writes in the group without being allowed, Arx replies (once a day) that whoever administers the server
+can allow them, without giving any id, and does nothing else; `arx status` shows who it was and the exact command to
+allow them. Forwarded messages, messages from a bot, from an anonymous administrator and what a channel posts are
+nobody's orders, and Arx does not let you allow those accounts. In a private chat nothing changes: that chat is in
+charge.
 
 Then come the webhook and the severity questions (section 5.1). Finish `arx setup`.
 
@@ -3485,7 +3510,9 @@ confirm <id>`, `arx remote`, `/confirm` in Telegram). What the server noted is w
 says. The other way round, **Confirm** in the console confirms a request made from Telegram and does carry a 6-digit
 code: that of the console's account on that server, which the server checks once, with that account's permission for
 the action. A stolen or compromised console can ask, but cannot make anything that loosens happen on its own. Blocking
-an IP hardens and needs no code. With `channels.loosen code`, Undo, Authorize, Lift and Mute carry the code of the
+an IP hardens and needs no code; each block asked from the console is also told through that server's channels,
+and a console that asks for too many in an hour can no longer do it until the hour has passed. With
+`channels.loosen code`, Undo, Authorize, Lift and Mute carry the code of the
 console's account instead and act at once. On a server without accounts they carry that server's 6-digit code
 (`actions on` creates it if the server has none), checked by the server with its own secret, once. A request nobody
 picked up in 10 minutes expires. A code typed in the console reaches the server with its next beat: while the screen
