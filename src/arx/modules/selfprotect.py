@@ -8672,6 +8672,19 @@ def _unit_procs(unit: str) -> bool:
     return False
 
 
+def unit_gone(unit: str) -> bool:
+    """0.1.2: ¿se paró de verdad? `systemctl stop` sale con 0 también cuando un proceso negó la parada y sigue: systemd se
+    rinde y da la unidad por parada. Parada es sin estado en marcha, sin proceso principal y sin nadie en su cgroup ni
+    en los de dentro; lo que no se puede leer no cuenta como parado."""
+    from arx import sdbus
+    got = sdbus.show(unit, ("ActiveState", "MainPID"))
+    if not got or got.get("ActiveState") in (None, "active", "activating", "reloading", "deactivating"):
+        return False
+    if str(got.get("MainPID") or "0").strip() not in ("", "0"):
+        return False
+    return not _cgroup_members(unit) and not _unit_procs(unit)
+
+
 def units_down(units: list[str]) -> list[str]:
     """De esas unidades, las que no están en marcha (ni en systemd ni con procesos en su cgroup)."""
     return [u for u in units if _unit_state(u) not in ("active", "activating", "reloading", "deactivating")
@@ -9506,21 +9519,38 @@ class StopPolicy:
             if self.why_refused is None:
                 return "package"
             # sin permiso: solo la ventana de una cuenta (arx protect unlock), que ya deja parar Arx, la deja pasar
+        return "unlocked" if self._window() else None
+
+    def _window(self) -> bool:
+        """¿Está abierta la ventana de una cuenta (arx protect unlock), la del gate que este proceso sigue?"""
         st = self._ask()({"op": "status"})
         if st and st.get("unlocked_until") and float(st["unlocked_until"]) > time.time():
             if st.get("accounts"):
                 # revisión 0.1.2 (S3): la ventana vale si la abrió el gate que el guardián ha seguido, no si coincide
                 # con lo que hay ahora en disco (root lo escribe, reinicia el gate y abre con su propia cuenta)
-                if gate_trusted(st):
-                    return "unlocked"
-            elif st.get("word") and st.get("word") in {w for w in self._words() if w}:
-                return "unlocked"   # antes: `None in {None}` daba por buena cualquier ventana de un gate con cuentas
-        return None
+                return gate_trusted(st)
+            # antes: `None in {None}` daba por buena cualquier ventana de un gate con cuentas
+            return bool(st.get("word") and st.get("word") in {w for w in self._words() if w})
+        return False
+
+    def package_verdict(self, background: bool = False) -> str | None:
+        """0.1.2: lo que decidiría el guardián si ahora le pidiera parar el paquete de Arx que se está instalando: None
+        si se iría, o por qué no (con la orden que lo permite). El preinst (y el %pre de rpm) lo pregunta ANTES de
+        parar nada: lo que el guardián va a negar no se le pide, y nada se toca."""
+        if not settings(self.cfg)["enabled"]:
+            return None
+        if package_transaction():
+            why = self._package_without_permit(background=background)
+            if why is None:
+                return None
+        else:
+            why = tr("no transaction of the Arx package is running")
+        return None if self._window() else why
 
     def _ask(self):
         return self.ask or ask_gate
 
-    def _package_without_permit(self) -> str | None:
+    def _package_without_permit(self, background: bool = False) -> str | None:
         """Por qué no se deja parar para esta transacción (una versión menor, o quitar Arx, sin permiso), o None.
         Revisión rc14 (pista D, B4): lo que no se puede leer falla CERRADO; la salida es la ventana de una cuenta (arx
         protect unlock). Revisión 0.1.2 (01-H3): una transacción de paquetes que no instala ninguna versión de Arx lo
@@ -9530,20 +9560,20 @@ class StopPolicy:
             from arx.modules import upgrade_permit as up
             targets = up.transaction_packages(strict=True)
             if not targets:
-                ok, why = up.check("remove", ask=self._ask())
+                ok, why = up.check("remove", ask=self._ask(), background=background)
                 if not ok:
                     return why
             from arx import __version__
             for path, v in targets:
                 if up.is_downgrade(v) or up.same_version(v, __version__):
                     # la misma versión que la instalada, como una bajada: con el permiso de una cuenta (o la ventana)
-                    ok, why = up.check("downgrade", v, ask=self._ask())
+                    ok, why = up.check("downgrade", v, ask=self._ask(), background=background)
                 else:
                     # 0.1.2 · lim-confianza (L3-5): una versión mayor solo aparta al guardián si es un paquete que
                     # firmó el mantenedor (relsig); un paquete fabricado con una versión alta ya no basta. Revisión
                     # gatepin N4: `path` es la copia de una sola lectura del paquete (la misma de la que sale el
                     # resumen del programa que el relevo espera)
-                    ok, why = up.check("upgrade", v, path=path, ask=self._ask())
+                    ok, why = up.check("upgrade", v, path=path, ask=self._ask(), background=background)
                 if not ok:
                     return why
         except Exception as e:  # noqa: BLE001

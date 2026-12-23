@@ -239,6 +239,23 @@ def cmd_authorize_upgrade(args: argparse.Namespace) -> int:
     if not _is_root():
         print(tr("This needs root:  sudo arx authorize-upgrade …"))
         return 1
+    if args.check == "stop":
+        # 0.1.2: lo que decidiría el guardián en marcha si el paquete que se instala ahora le pidiera parar (el preinst
+        # y el %pre lo preguntan antes de parar nada). 3 = lo negaría; 1 = no se pudo saber (el paquete sigue y el
+        # guardián decide al pararlo)
+        import sys
+        from arx import config
+        from arx.modules import selfprotect
+        try:
+            why = selfprotect.StopPolicy(config.load_config()).package_verdict(background=True)
+        except Exception as e:  # noqa: BLE001
+            print(tr("arx: could not ask whether Arx would let this package stop it ({name})", name=type(e).__name__),
+                  file=sys.stderr)
+            return 1
+        if why:
+            print(why, file=sys.stderr)
+            return 3
+        return 0
     if args.check:
         import sys
         ok, msg = up.check(args.check, args.to, background=True,   # S-H3: decide antes de avisar
@@ -1150,7 +1167,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_aup.add_argument("--to", default=None, help=tr("the exact older version to go back to, or the installed one to "
                                                       "install it again"))
     p_aup.add_argument("--remove", action="store_true", help=tr("allow removing Arx"))
-    p_aup.add_argument("--check", choices=["upgrade", "remove"], default=None,
+    p_aup.add_argument("--check", choices=["upgrade", "remove", "stop"], default=None,
                        help=tr("for the package scripts: exit 0 if it is allowed"))
     p_aup.add_argument("--file", default=None, help=argparse.SUPPRESS)   # L3-5: el paquete que se va a instalar
     from arx.modules import witness_cli  # 0.1.0 (fase 3): testigo externo y registro sellado
