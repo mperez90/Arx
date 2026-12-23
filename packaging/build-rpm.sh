@@ -108,7 +108,9 @@ install -D -m 0644 $TOP/stage/50-arx.conf %{buildroot}/etc/needrestart/conf.d/50
 /usr/lib/arx/keys/retired-fingerprints
 /usr/lib/arx/keys/maintainers
 /usr/lib/arx/keys/maintainers.sig
-/etc/needrestart/conf.d/50-arx.conf
+%config(noreplace) /etc/needrestart/conf.d/50-arx.conf
+%dir /etc/needrestart
+%dir /etc/needrestart/conf.d
 %dir /usr/lib/arx
 %dir /usr/lib/arx/keys
 

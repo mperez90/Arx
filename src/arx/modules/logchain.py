@@ -439,20 +439,32 @@ def _key_file_new(path: Path, data: bytes) -> tuple[int, int]:
         raise
     os.close(fd)
     _key_file_written(path, data, ident)    # K1c: en cuanto está en su ruta, lo que el gate repondría es esto
-    try:
-        config._fsync_dir(d)
-    except OSError as err:
-        from arx.modules import vitals
-        vitals.counted("logchain._key_file_new", err)
     if old is not None:
-        _retire(old)
+        _retire(old, d)
     return ident
 
 
-def _retire(old: int) -> None:
-    """El fichero que una llave acaba de sustituir: a ceros y fuera del conjunto. Lo que falle no deshace la llave nueva
-    (ya en su sitio): se cuenta y el gate lo reintenta en su repaso, con el mismo descriptor; sin gate, se suelta."""
+def _dir_sync(d: Path) -> None:
+    """El nombre nuevo, en disco (fsync del directorio). Lanza si no se pudo: tras un corte, la ruta podría volver al
+    fichero de antes. Un sistema de ficheros que no lo admite (EINVAL) no cuenta como fallo."""
+    fd = os.open(d, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | CLOEXEC)
     try:
+        os.fsync(fd)
+    except OSError as e:
+        if e.errno != errno.EINVAL:
+            raise
+    finally:
+        os.close(fd)
+
+
+def _retire(old: int, d: Path | None = None) -> None:
+    """El fichero que una llave acaba de sustituir: a ceros y fuera del conjunto, cuando el nombre nuevo ya está en disco
+    (`d`, su directorio: si no se pudo asegurar, aún no: la ruta podría volver a él tras un corte). Lo que falle no
+    deshace la llave nueva (ya en su sitio): se cuenta y el gate lo reintenta en su repaso, con el mismo descriptor; sin
+    gate, se suelta."""
+    try:
+        if d is not None:
+            _dir_sync(d)
         n = os.fstat(old).st_size
         if n:
             os.pwrite(old, bytes(n), 0)
@@ -463,7 +475,7 @@ def _retire(old: int) -> None:
         from arx.modules import vitals
         vitals.counted("logchain._retire", err)
         if _KEY_HOOKS["retire_later"] is not None:
-            _KEY_HOOKS["retire_later"](old)
+            _KEY_HOOKS["retire_later"](old, d)
             return
     os.close(old)
 
@@ -492,10 +504,9 @@ def _write_key(ep: int, key: bytes, fresh: bool = False) -> None:
         os.pwrite(fd, data, 0)
         os.ftruncate(fd, KEY_LEN)
         os.fsync(fd)
-        st = os.fstat(fd)
     finally:
         os.close(fd)
-    _key_file_written(_key_path(), data, (st.st_dev, st.st_ino))
+    _key_file_written(_key_path(), data)     # en su sitio: el fichero ya estaba (no es uno que haya hecho el gate)
 
 
 # ── el sello público (L3-2) ──────────────────────────────────────────────────
@@ -561,8 +572,7 @@ def _write_sign(ep: int, seed: bytes, nxt: bytes | None = None, fresh: bool = Fa
     try:
         os.fchmod(fd, 0o600)
         os.pwrite(fd, buf, 0)
-        st = os.fstat(fd)
-        _key_file_written(_sign_path(), bytes(buf), (st.st_dev, st.st_ino))
+        _key_file_written(_sign_path(), bytes(buf))
         _wipe(buf)
         os.ftruncate(fd, SIGN_LEN)
         os.fsync(fd)

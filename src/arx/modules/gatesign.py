@@ -288,7 +288,8 @@ def _drop_orphans(now: float | None = None) -> int:
     import stat as _stat
     now = time.time() if now is None else now
     d = config.state_dir()
-    pat = re.compile(r"^\.(" + "|".join(re.escape(n) for n in KEY_FILES) + r")\.(?:[0-9a-f]{16}|[0-9]+)\.(?:tmp|new)$")
+    pat = re.compile(r"^(?:\.(" + "|".join(re.escape(n) for n in KEY_FILES) + r")\.(?:[0-9a-f]{16}|[0-9]+)\.(?:tmp|new)"
+                     r"|\.arx-orphan\.[0-9a-f]{16})$")      # N2: uno ya reclamado que no se pudo quitar, otra vez
     n = 0
     try:
         names = os.listdir(d)
@@ -301,7 +302,8 @@ def _drop_orphans(now: float | None = None) -> int:
             st = os.stat(d / name, follow_symlinks=False)
         except OSError:
             continue
-        if not _stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or now - st.st_mtime < ORPHAN_AGE_S:
+        claimed = name.startswith(".arx-orphan.")       # N2: ya reclamado (y comprobado) antes: sin esperar más
+        if not _stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or (not claimed and now - st.st_mtime < ORPHAN_AGE_S):
             continue
         claim = d / f".arx-orphan.{secrets.token_hex(8)}"
         try:
@@ -418,12 +420,12 @@ class Signer:
         self._failed: set[str] = set()                     # las que no se pudieron reponer (dicho una vez)
         self.full: dict | None = None                      # el conjunto sin sitio para una llave (hasta reiniciar)
         self.log_ident: dict[str, tuple[int, int]] = {}    # el fichero (dispositivo, inodo) que escribió (M1b)
-        self._retiring: list[int] = []                     # los sustituidos que falta poner a ceros o soltar (K1c)
+        self._retiring: list[tuple] = []                   # los sustituidos que falta poner a ceros o soltar (K1c)
         self.orphans_gone: int | None = None               # los temporales de un gate de antes, ya quitados (O1)
         _SIGNER[0] = self
         from arx.modules import logchain
         logchain._KEY_HOOKS.update(new=self.guard_new, written=self._log_written, listed=self.listed,
-                                   released=self.released, retire_later=self._retiring.append)
+                                   released=self.released, retire_later=self._retire_later)
 
 
     def close(self) -> None:
@@ -431,9 +433,9 @@ class Signer:
             _SIGNER[0] = None
             from arx.modules import logchain
             logchain._KEY_HOOKS.update(new=None, written=None, listed=None, released=None, retire_later=None)
-        for fd in self._retiring:
+        for entry in self._retiring:
             with contextlib.suppress(OSError):
-                os.close(fd)
+                os.close(entry[0])
         self._retiring.clear()
         self.cache.clear()
         self.log_copy.clear()
@@ -536,6 +538,9 @@ class Signer:
         if ident is not None:
             self.log_ident[name] = (int(ident[0]), int(ident[1]))
 
+    def _retire_later(self, fd: int, d=None) -> None:
+        self._retiring.append((fd, d))
+
     def _other_gate(self) -> bool:
         """Is another gate registered in the pinned set (the one before, in a handover)?"""
         from arx.modules import bpflsm
@@ -548,12 +553,11 @@ class Signer:
                 continue
             if role != getattr(bpflsm, "ROLE_GATE", -1) or tgid == me:
                 continue
-            try:
-                os.kill(tgid, 0)
-            except ProcessLookupError:
-                continue
-            except OSError:
-                pass             # vivo (de otro usuario: no se le puede mandar nada)
+            from arx.modules import selfprotect
+            st = selfprotect._stat(tgid)
+            born = entry[2] if len(entry) > 2 else None
+            if st is None or (born is not None and int(born) != st[1]):
+                continue         # ya no vive, o su número es ahora de otro proceso
             return True
         return False
 
@@ -562,9 +566,8 @@ class Signer:
         as a new one), and it is said; what a replaced key file still needs (zeros, out of the set) is tried again; and
         the temporaries a gate before left behind go (O1), once no other gate is registered."""
         from arx.modules import logchain
-        pending, self._retiring[:] = list(self._retiring), []
-        for fd in pending:
-            logchain._retire(fd)
+        for _ in range(len(self._retiring)):   # los de ahora (otro hilo puede añadir uno: va a la vuelta siguiente)
+            logchain._retire(*self._retiring.pop(0))
         if not self._other_gate():   # O1: en cada vuelta (uno reciente se mira otra vez cuando ya no lo es)
             self.orphans_gone = (self.orphans_gone or 0) + _drop_orphans()
         for name in (WITNESS, NODE, X25519):
@@ -1046,7 +1049,9 @@ class Signer:
         if k is None or ident is None or self.waiting_for_set():
             return False
         if getattr(k, "_auth_recheck", None) is not None:
-            return False         # M1a: con el estado del gate aún por comprobar, no se sabe si es suya: se espera
+            # con el estado del gate aún por comprobar no se sabe qué apuntó: se sustituye si no la escribió este gate
+            # (una vez por arranque: la que escribe queda apuntada en log_ident)
+            return tuple(ident) != tuple(self.log_ident.get(LOG_FILES[0]) or ())
         rec = k.auth.get("keys") if isinstance(getattr(k, "auth", None), dict) and \
             isinstance(k.auth.get("keys"), dict) else {}
         return rec.get("lc") != ident
