@@ -449,6 +449,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     from arx.modules import pkgseal as _pkgseal   # rev-pkgtofu2: una llave que espera a su paquete, al momento
     for line in _quiet_lines(_pkgseal.waiting_lines):
         print("  " + line)
+    from arx.modules import telegram as _tg   # T1-b, T1-e: un grupo desde el que no manda nadie, y quién pidió mandar
+    for line in _quiet_lines(lambda: _tg.status_lines(cfg)):
+        print("  ⚠ " + line)
     print(tr("  T1 blocks      {n} active", n=len(response._load_blocks()))
           + (tr("   ⚠ SAFETY BRAKE active") if response.breaker_tripped() else ""))
     if (mig := response.migration_problem()):   # R3: los sets de bloqueo de antes, sin su techo
@@ -758,8 +761,9 @@ def cmd_restore(args: argparse.Namespace) -> int:
         print(("✓ " if done else "⚠ ") + str(done))
         return 0 if done else 1
     done = response.restore_quarantined(args.qid)
-    print(("✓ " if done and done.startswith(tr("restored")) else "⚠ ") + str(done))
-    return 0 if done and done.startswith(tr("restored")) else 1
+    ok = response.restore_done(done)
+    print(("✓ " if ok else "⚠ ") + str(done))
+    return 0 if ok else 1
 
 
 def cmd_undo(args: argparse.Namespace) -> int:

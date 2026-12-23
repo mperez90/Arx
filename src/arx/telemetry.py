@@ -34,6 +34,7 @@ from pathlib import Path
 from arx import __version__, config
 from arx.i18n import lang, tr
 from arx.textio import textlines, textread
+from arx.statelock import serialized
 
 ENDPOINT = "https://telemetry.adsyslabs.com/v1/report"
 SCHEMA = 1
@@ -274,6 +275,7 @@ def sanitize(obj, depth: int = 0, hosts: set[str] | None = None):
 
 
 # ── el envío ─────────────────────────────────────────────────────────────────
+@serialized("telemetry", soft=True)
 def due(now: float | None = None, cfg: dict | None = None) -> bool:
     if not enabled(cfg):
         return False
@@ -305,6 +307,7 @@ def _post(url: str, body: dict) -> dict:
     return reply if isinstance(reply, dict) else {}
 
 
+@serialized("telemetry", soft=True)
 def send(cfg: dict | None = None, now: float | None = None, post=None) -> str:
     """Envía un informe. Nunca lanza: devuelve «ok», «disabled», «busy» o «error: <tipo>»."""
     if not enabled(cfg):

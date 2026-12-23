@@ -590,6 +590,17 @@ def check_alerts(c: dict) -> dict:
             status = WARN
             parts.append(tr("{ch}: last delivery FAILED {age} ago ({why})", ch=ch, age=age, why=r.get("error", "?")))
             fixes.append(tr("check the {ch} settings and run  arx notify test", ch=ch))
+    from arx.modules import telegram
+    api = str((c["cfg"].get("notify") or {}).get("telegram_api") or "")
+    if "telegram" in channels and api[:7].lower() == "http://":
+        status = WARN
+        parts.append(tr("telegram: the bot API address is http://: the bot token and every alert travel unencrypted"))
+        fixes.append(tr("give notify.telegram_api an https:// address in the Arx configuration, or remove it to use "
+                        "api.telegram.org"))
+    if "telegram" in channels and telegram.nobody_commands(c["cfg"]):   # T1-b
+        status = WARN
+        parts.append(tr("telegram: the alerts go to a group and nobody can give orders from it"))
+        fixes.append(telegram.allow_command("<id>", c["cfg"]))
     if c["opts"].get("send_test"):
         results = notify.send(tr("Arx doctor: test message. If you can read this, alerts reach you. ✓"), c["cfg"])
         bad = {ch: r for ch, r in results.items() if r != "ok"}
@@ -1099,6 +1110,13 @@ def check_gate_secrets(c: dict) -> dict:
     if state in ("", "off"):
         return _check("gate_secrets", OK, tr("the accounts' code secrets are not guarded in the kernel here "
                                              "(self-protection off or no bpf LSM)"))
+    left = int(st.get("left_gate_tries") or 0)
+    if state == "kernel" and left:
+        # rev-integra2 (G1): el gate anterior, ya sin registro al irse, intentó abrirlos y el núcleo se lo negó
+        return _check("gate_secrets", WARN, tr("the accounts' code secrets are guarded in the kernel; the previous gate, "
+                                               "already out of its set as it left, tried to open them {n} time(s) and "
+                                               "the kernel refused it", n=left),
+                      tr("if it repeats, look at  journalctl -u arx-gate  around the last restart"))
     if state == "kernel":
         return _check("gate_secrets", OK, tr("the accounts' code secrets are guarded in the kernel, also with the gate "
                                              "stopped (pinned set)") if st.get("secrets_pinned") else

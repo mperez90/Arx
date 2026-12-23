@@ -48,7 +48,9 @@ import time
 
 from arx import config
 from arx.i18n import tr
+from arx.modules import statsig
 from arx.textio import textlines
+from arx.statelock import serialized
 
 WINDOW_S = 600
 READ_MAX = 4 * 1024 * 1024
@@ -631,13 +633,7 @@ def web_users(configs=WEB_CONFIGS) -> set[str] | None:
             f = m.group(1).strip("\"'")
             found.append(f if f.startswith("/") else os.path.join(base, f))
     files = sorted(set(found))[:WEB_FILES_MAX]
-    sig = []
-    for p in cfgs + files:
-        try:
-            st = os.stat(p)
-            sig.append((p, st.st_ino, st.st_size, st.st_mtime_ns))
-        except OSError:
-            sig.append((p, None))
+    sig = [(p, statsig.settling_at(p)) for p in cfgs + files]
     if _web_users_mem["sig"] == sig:
         return _web_users_mem["users"]
     users: set[str] | None = None
@@ -694,6 +690,7 @@ def _internal(ip: str, own: set[str]) -> bool:
     return a.version == 6 and any(a in n for n in smbwatch.own_nets(own))
 
 
+@serialized("authsvc", soft=True)
 def scan(now: float | None = None, sources: dict | None = None, learning: bool | None = None,
          known: set | None = None) -> list[dict]:
     """Fuerza bruta y accesos con éxito desde orígenes nuevos. `learning`: la base aún madura (se aprende sin avisar);
