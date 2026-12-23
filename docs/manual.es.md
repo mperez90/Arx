@@ -899,18 +899,19 @@ testigo. Cada cadena nueva también va allí, así que un registro borrado enter
 un día que falta solo cuenta como quitado si lo dicen la cadena y el registro de incidentes. `arx users actions
 --verify` lo comprueba todo. Nada del registro sale del servidor salvo que lo exportes.
 
-Lo que cambia el sistema (cuentas, sudo y su, paquetes, tareas, servicios y llaves de root, ficheros sensibles) se
-escribe siempre. Lo que hace una cuenta sin privilegios tiene un cupo diario: 200 programas ejecutados desde donde
-cualquiera puede dejar uno, y 1000 cambios en lo suyo (su crontab, sus llaves, sus unidades de usuario); pasado, Arx
-cuenta el resto en una línea por hora y te avisa una vez al día, así que ninguna cuenta puede echar fuera las líneas de
-otra. Una ráfaga del mismo tipo en una carpeta es una sola línea que dice cuántas fueron. Lo que una fuente no pudo
+Todo lo hecho como root (también con sudo) y lo que da acceso o se queda (cuentas, paquetes, llaves, tareas, servicios
+y unidades, puertos, contenedores, ficheros sensibles) se escribe siempre, cada línea. Solo un tipo de línea tiene cupo
+diario: los programas que una cuenta sin privilegios ejecuta desde donde cualquiera puede dejar uno (200 al día);
+pasado, Arx cuenta el resto en una línea por hora, con sus rutas y SHA-256 distintos, y te avisa una vez al día, así que
+ninguna cuenta puede echar fuera las líneas de otra ni esconder algo de valor bajo una inundación. Una ráfaga de ellos en
+una carpeta es una sola línea que dice cuántas fueron y sus rutas. Lo que una fuente no pudo
 guardar, y dónde estuvo parado el guardián o apagado el registro, es una línea sellada en la cadena, con cuántas fueron
 y la cuenta cuando se sabe.
 
 **Plazo.** 90 días por defecto (`actions.retention_days`, de 7 a 3650), con un tope de tamaño que protege el disco
 (`actions.max_mb`, 256 MiB): al 80 % Arx te avisa, para que lo subas o saques lo vencido. Pasado, se van primero los
-programas ejecutados, los puertos y las órdenes de contenedores, los de quien pasó de su cupo antes que los de nadie, y
-luego los días que llegaron a su plazo; lo de alto valor se queda hasta su plazo, y Arx te avisa si el registro pasa del
+programas que cuentas sin privilegios ejecutaron desde donde cualquiera puede dejar uno, los de quien pasó de su cupo
+antes que los de nadie, y luego los días que llegaron a su plazo; el resto se queda hasta su plazo, y Arx te avisa si el registro pasa del
 tope solo con eso. Cada paso queda en la cadena y en el registro de incidentes. El tope no se puede poner por debajo de
 lo que ocupa el registro: lo que se va se elige con `arx users expired`. Cada 8 días Arx te recuerda por tus canales que lo más antiguo se borrará, para que puedas
 guardarlo más tiempo con `arx users retention --days N`. Cuando un día llega al plazo, Arx no borra nada por su cuenta:
