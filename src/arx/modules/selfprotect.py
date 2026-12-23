@@ -6271,7 +6271,7 @@ class Keeper:
         """El pase vivo de ESE proceso. Con `use`: tiene que ser de esa clase de operación y no estar gastado (se gasta
         aquí)."""
         g = self.grants.get(token) if isinstance(token, str) else None
-        if not g or g["exp"] <= time.time() or g["pid"] != pid or pid is None:
+        if not g or g["exp"] <= time.time() or g["pid"] != pid or pid is None or not _same_start(g, pid):
             return None
         if use is not None:
             if g.get("spent") or not any(g["op"].startswith(p) for p in USES[use]):
@@ -13054,6 +13054,14 @@ def accepted_pyz_digest() -> tuple[str, str] | str:
         return f"package: {type(e).__name__}: {str(e)[:80]}"
 
 
+def _same_start(g: dict, pid) -> bool:
+    """¿Es `pid` el mismo proceso que recibió el pase `g` (el arranque que se anotó con él)? Un número de proceso se
+    reutiliza: solo el pid no basta. El arranque de ahora tiene que ser el anotado: un proceso vivo que pregunta por el
+    socket tiene siempre el suyo en /proc, así que un pase anotado sin arranque no vale para ninguno (solo donde no hay
+    tabla de procesos que leer, como en las pruebas fuera de Linux, los dos son desconocidos)."""
+    return (_stat(pid) or (None, None))[1] == g.get("start")
+
+
 def _start_relay(relay: dict) -> str | None:
     """Lanza el relevo (systemd-run: su unidad, fuera del cgroup del guardián, que systemd está parando), espera a que
     conteste READY con todo cargado, lo comprueba (el proceso principal de su unidad, el programa de Arx con «relay»,
@@ -13080,6 +13088,8 @@ def _start_relay(relay: dict) -> str | None:
                         # como el gate: fuera de la transacción del apagado (revisión M4)
                         "-p", "DefaultDependencies=no", "-p", "After=local-fs.target sysinit.target",
                         "-p", "CPUWeight=10000", "-p", "Nice=-10",
+                        # como el gate: sin volcado de memoria y con toda su memoria fuera del swap (los secretos)
+                        "-p", "LimitCORE=0", "-p", "LimitMEMLOCK=infinity",
                         "--description=Arx gate relay (package update)", "--",
                         *shlex.split(cmd), "gate", "relay", *sets, "--pyz-digest", spec,
                         *(["--probe-pids", ",".join(str(x) for x in _probe_pids)] if _probe_pids else [])],

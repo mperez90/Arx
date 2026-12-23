@@ -719,6 +719,7 @@ def run(paths, pyz_digest: str | None = None, probes: list | None = None) -> int
     from arx import config
     from arx.i18n import tr
     from arx.modules import bpflsm, gate, selfprotect
+    gate.secure_memory(UNIT)   # antes de cargar nada: la llave de datos y los secretos que sirve (serve_accounts)
     paths = [paths] if isinstance(paths, str) else list(paths)
     cfg = config.load_config() or {}
     preload(cfg)
