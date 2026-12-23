@@ -99,6 +99,22 @@ class _Base(unittest.TestCase):
             self.addCleanup(p.stop)
 
 
+class TheProgramItRuns(_Base):
+    def test_python_updated_while_it_ran(self):
+        """Vale el que ya estaba comprobado: está en algún conjunto del núcleo, o no hay ninguno donde mirar."""
+        self.f.why[600] = arxprog.REPLACED
+        for registered, sets, ok in ((True, True, True), (False, True, False), (False, False, True)):
+            with mock.patch.object(selfprotect, "_registered", return_value=registered), \
+                    mock.patch.object(selfprotect, "_kernel_sets", return_value=sets):
+                self.assertIs(selfprotect._refusal(600, "arx-gate.service") is None, ok, (registered, sets))
+
+    def test_the_main_process_that_now_runs_something_else(self):
+        """El mismo proceso, otro programa: lo que se recordaba de él ya no vale."""
+        self.assertEqual(selfprotect._main_pid("arx-gate.service"), 600)
+        self.f.procs[600] = (1, 4000, "/usr/bin/bash", ["bash"])
+        self.assertNotEqual(selfprotect._main_pid("arx-gate.service"), 600)
+
+
 class TheServiceIsItsMainPidAndItsChildren(_Base):
     def test_the_guardian_and_what_it_launched(self):
         self.assertEqual(sorted(selfprotect._procs_of("arx.service")), [500, 501])

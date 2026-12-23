@@ -3018,7 +3018,7 @@ sudo arx doctor --network      # also checks that the improvement collector is r
 
 It checks the version, the 24/7 service and the age of its last sweep, the process and
 sensitive-file watchers, auditd and its rules, the isolation of helpers, the baseline, that Arx itself
-was not changed, the model, the alert channels, the improvement program, SELinux and AppArmor (`mac`: the
+was not changed, whether Arx's own connections go ahead of its blocks (`own_sockets`), the model, the alert channels, the improvement program, SELinux and AppArmor (`mac`: the
 mode, any domain made permissive, how many profiles enforce, and whether the policy denied Arx anything) and
 the host (clock, disk, nftables, cgroup v2, and each program Arx uses that is only outside the system folders,
 such as a docker from snap or a zfs built by hand, with what Arx does not do because of it; a file the system proxy
@@ -3566,11 +3566,18 @@ Measured on a cloud server (Debian 13, as root): `kill -9`, `kill -STOP` and `pk
 `/proc/<pid>/mem` all failed, the guard kept its pid and every attempt reached the incident log.
 
 **Who is Arx.** For the gate, Arx is the process systemd started with the unit (a child of PID 1, born when the unit
-started, running Arx's program); if systemd names another main process, that is a critical alert and the real guard
-keeps its protection. If two processes could be it, Arx protects both, gives neither the guard's rights and raises a
-critical alert until one is left. Processes that are not Arx inside its cgroups are stopped by the gate within two
-seconds, and a command or drop-in added to Arx's units (`ExecReload=`, `TimeoutSec=infinity`, other resource settings)
-is an alert.
+started) that runs Arx's program and nothing else: the system's Python, the file Arx's package installed, the unit's
+exact command, and code from the system's folders. If systemd names another main process, that is a critical alert and
+the real guard keeps its protection. If two processes could be it, Arx protects both, gives neither the guard's rights
+and raises a critical alert until one is left. Processes that are not Arx inside its cgroups are stopped by the gate
+within two seconds, and a command or drop-in added to Arx's units (`ExecReload=`, `TimeoutSec=infinity`, other resource
+settings) is an alert.
+
+A setting that does not change what the unit runs (limits, priorities, order, restarts, more isolation, or a proxy:
+`Environment=HTTPS_PROXY=…`, and the same for `HTTP_PROXY`, `ALL_PROXY` and `NO_PROXY`) is that alert and nothing more:
+the process is still Arx. With any other setting or variable, the gate does not take that process as Arx, and the
+alert names the setting and its file. An interpreter registered with the kernel (binfmt_misc) for a program that starts
+Arx is a high alert, with the command that removes it.
 
 Without the `bpf` LSM, `arx protect` says so and how to turn it on; the first two walls and the alerts remain.
 

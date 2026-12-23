@@ -319,16 +319,16 @@ def Popen(argv: list[str], cwd: str | None = None, env: dict | None = None,
                 raise MaintenanceUnavailable(f"could not create {scope}: {exc}") from exc
         raise
     if isolated:
-        _tell(raw.pid, scope)
+        _tell(raw, scope)
     return MaintenanceProcess(raw, list(argv), scope=scope, serialized=isolated, lock=lock)
 
 
-def _tell(pid: int, scope: str) -> None:
+def _tell(raw: subprocess.Popen, scope: str) -> None:
     """Es de Arx y lo sigue siendo si el guardián se reinicia con él en marcha (systemd-run --scope se convierte en la
     orden: mismo pid, mismo comienzo)."""
     try:
         from arx.modules import selfprotect
-        selfprotect.tell_launched(pid, scope)
+        selfprotect.tell_launched(raw.pid, scope)
     except Exception as _err:  # noqa: BLE001 - apuntarlo nunca impide usarlo
         from arx.modules import vitals
         vitals.swallowed("maintenance._tell", _err)
