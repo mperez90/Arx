@@ -2733,7 +2733,7 @@ def pin_root_covered(root: str | None = None, mountinfo: str = "/proc/self/mount
     root = os.path.normpath(root or pin_root())
     try:
         with open(mountinfo, encoding="utf-8", errors="replace", newline="\n") as f:
-            lines = f.read().splitlines()
+            lines = f.read().split("\n")
     except OSError:
         return False
     bpf_seen = False
