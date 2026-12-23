@@ -220,7 +220,7 @@ class WithoutAnAnswerFromTheGate(_Env):
                 mock.patch.object(selfprotect, "dropin_limits", self.at), \
                 mock.patch.object(selfprotect, "_dropin_dirs", lambda unit: [os.path.dirname(self.at(unit))]), \
                 mock.patch.object(selfprotect, "unit_foreign", lambda unit, acc=None: ([], [])), \
-                mock.patch.object(selfprotect, "keep_slices", lambda floor, **k: ([], [])), \
+                mock.patch.object(selfprotect, "keep_slices", lambda *a, **k: []), \
                 mock.patch.object(selfprotect, "_keep_unit_files", lambda: ([], [])), \
                 mock.patch.object(selfprotect, "_daemon_reload", lambda: True), \
                 mock.patch.object(gate, "keep_own_limits", lambda limits, *a, **k: kept.append(limits) or []):

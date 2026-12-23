@@ -756,11 +756,10 @@ class TheLimitsItsUnitDeclares(unittest.TestCase):
         g = gate.unit_text("/usr/bin/arx").splitlines()
         for line in (f"MemoryMax={gate.GATE_MEMORY_MAX_TEXT}", f"TasksMax={gate.GATE_TASKS_MAX}",
                      f"OOMScoreAdjust={gate.GATE_OOM_SCORE}", f"RestartPreventExitStatus={gate.GATE_TAKEN_EXIT}",
-                     f"SuccessExitStatus={gate.GATE_TAKEN_EXIT}",
-                     "ReadWritePaths=-/sys/fs/cgroup/arx.slice/arx-gate.service",
-                     "ReadWritePaths=-/sys/fs/cgroup/arx.slice/memory.high -/sys/fs/cgroup/arx.slice/memory.max",
-                     "ReadWritePaths=-/sys/fs/cgroup/arx.slice/memory.swap.max -/sys/fs/cgroup/arx.slice/pids.max"):
+                     f"SuccessExitStatus={gate.GATE_TAKEN_EXIT}"):
             self.assertIn(line, g)
+        # los escribe por su copia del árbol de cgroups: nada montado debajo de /sys/fs/cgroup en su espacio de montajes
+        self.assertFalse([x for x in g if x.startswith("ReadWritePaths=") and "/sys/fs/cgroup" in x])
         self.assertIn("CAP_SYS_RESOURCE", [x for x in g if x.startswith("CapabilityBoundingSet=")][0])
         self.assertEqual(gate.GATE_MEMORY_MAX, vitals._size(gate.GATE_MEMORY_MAX_TEXT))
         self.assertFalse([x for x in g if x.startswith(("MemoryHigh=", "MemorySwapMax="))])
@@ -1258,6 +1257,7 @@ class TheLimitsAnAccountAccepts(_Env):
         k = SimpleNamespace(cfg={"protect": {"enabled": True}}, unlocked_until=0.0, lock=threading.Lock(), events=[],
                             auth={"unit_limits": {"arx-gate.service": {"MemoryMax": "1G"}}})
         with mock.patch.object(gate, "keep_own_limits", lambda limits=None, *a, **kw: got.append(limits) or []), \
+                mock.patch.dict(gate._limit_files, {"files": object()}), \
                 mock.patch.object(selfprotect, "keep_slices", lambda *a, **kw: ["arx.slice/memory.high=8388608"]), \
                 mock.patch.object(selfprotect, "_proc_cgroup", lambda pid: "/arx.slice/arx-gate.service"):
             gate._keep_limits(k)

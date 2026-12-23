@@ -974,7 +974,9 @@ def _cg_root():
     why = None
     for path in (CGROUP_ROOT, os.path.join(CGROUP_ROOT, "unified")):
         try:
-            r = cgroupfs.Root(path)
+            # H1 de rev-clase7: una copia separada del montaje (lo montado debajo en este espacio de montajes no tapa
+            # nada de lo que se mira); sin poder hacerla, la ruta
+            r = cgroupfs.Root(path, clone=True)
         except OSError as e:
             why = why or f"{path}: {e}"
             continue

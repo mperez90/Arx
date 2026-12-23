@@ -2486,7 +2486,8 @@ def _save_status(g: Gate) -> None:
            getattr(g.bpf, "pinned", None), getattr(g, "bpf_pin_why", None), getattr(g, "bpf_beat_why", None),
            getattr(g, "brake_why", None), getattr(g, "brake_denied", 0),
            g.apart.stamp() if getattr(g, "apart", None) is not None else None,
-           vitals.silenced_status(0)["total"].bit_length())   # 05-B R7: al doblarse lo apartado, no en cada uno
+           vitals.silenced_status(0)["total"].bit_length(),   # 05-B R7: al doblarse lo apartado, no en cada uno
+           _limit_files.get("why"))
     if getattr(g, "_saved_sig", None) == sig:
         return
     def fill(st: dict) -> None:
@@ -2503,6 +2504,8 @@ def _save_status(g: Gate) -> None:
                         # gatepin: fijado en el conjunto de la autoprotección (sigue negando si el gate muere)
                         "pinned": bool(getattr(g.bpf, "pinned", None)), "pin_why": getattr(g, "bpf_pin_why", None),
                         "beat_why": getattr(g, "bpf_beat_why", None)},
+            # H1 de rev-clase7: sin su copia de escritura del árbol de cgroups, los topes no se reponen
+            "limits": {"why": _limit_files.get("why")},
             "brake": {"on": getattr(g, "brake", None) is not None, "why": getattr(g, "brake_why", None),
                       "hooks": list(getattr(getattr(g, "brake", None), "hooks", []) or []),
                       "denied": getattr(g, "brake_denied", 0)},
@@ -2615,32 +2618,82 @@ GATE_OOM_SCORE = -1000
 GATE_LIMITS = {"memory.max": GATE_MEMORY_MAX, "memory.high": None, "memory.swap.max": None, "pids.max": GATE_TASKS_MAX}
 
 
-def keep_own_limits(limits: dict | None = None, oom: int = GATE_OOM_SCORE, cgroup_root: str = "/sys/fs/cgroup",
-                    proc: str = "/proc/self") -> list[str]:
-    """Los topes del cgroup de este proceso y su puntuación para el OOM, como los declara su unidad (los del gate, si no
-    se dicen otros; None: sin tope): lo que esté por debajo (un set-property, un drop-in) se vuelve a escribir. Lo que
-    repuso: ["memory.high=8388608", "oom_score_adj=500"…]."""
-    limits = GATE_LIMITS if limits is None else limits
-    out = []
+# H1 de rev-clase7: la copia de escritura del árbol de cgroups (cgroupfs.LimitFiles), abierta una vez al arrancar: solo
+# la usan HeldSliceLimits y keep_own_limits, y solo para los topes del gate y del slice de Arx. La unidad del gate no
+# lleva ReadWritePaths= de cgroups: en su espacio de montajes no hay nada montado debajo de /sys/fs/cgroup
+_limit_files: dict = {"files": None, "why": None}
+
+
+def _own_cgroup_rel(proc: str = "/proc/self") -> str | None:
     try:
         with open(f"{proc}/cgroup", encoding="ascii", errors="replace", newline="\n") as f:
             rel = next((line.split("::", 1)[1].strip() for line in f if line.startswith("0::")), None)
     except OSError:
-        rel = None
+        return None
+    return rel.strip("/") or None if rel else None
+
+
+def open_limit_files() -> None:
+    """Al arrancar el gate, una vez: la copia de escritura de los topes de su cgroup y del slice de Arx. Sin ella (sin
+    open_tree o mount_setattr en el núcleo, o fuera de su unidad) esos topes no se reponen, y lo dice su estado
+    (`limits`, que muestra arx doctor)."""
+    from arx import cgroupfs
+    from arx.modules import selfprotect
+    if _limit_files["files"] is not None:
+        return
+    rel = _own_cgroup_rel()
+    if not rel or not selfprotect.in_unit_cgroup("/" + rel, "arx-gate.service"):
+        _limit_files["why"] = "not in its own unit's cgroup (cgroup v2)"
+        return
+    dirs = [rel]
+    slice_rel = os.path.relpath(selfprotect.CGROUP, selfprotect.CGROUP_ROOT)
+    if rel.rpartition("/")[0] == slice_rel:
+        dirs.append(slice_rel)
+    why = None
+    for path in (selfprotect.CGROUP_ROOT, os.path.join(selfprotect.CGROUP_ROOT, "unified")):
+        try:
+            _limit_files.update(files=cgroupfs.LimitFiles(path, dirs), why=None)
+            return
+        except OSError as e:
+            why = why or f"{type(e).__name__}: {e.strerror or e}"[:160]
+    _limit_files.update(files=None, why=why)
+
+
+def keep_own_limits(limits: dict | None = None, oom: int = GATE_OOM_SCORE, cgroup_root: str = "/sys/fs/cgroup",
+                    proc: str = "/proc/self", files=None) -> list[str]:
+    """Los topes del cgroup de este proceso y su puntuación para el OOM, como los declara su unidad (los del gate, si no
+    se dicen otros; None: sin tope): lo que esté por debajo (un set-property, un drop-in) se vuelve a escribir. Lo que
+    repuso: ["memory.high=8388608", "oom_score_adj=500"…]. Con `files` (el gate: su LimitFiles), de ahí y no de la
+    ruta."""
+    limits = GATE_LIMITS if limits is None else limits
+    out = []
+    rel = _own_cgroup_rel(proc)
     if rel:
+        def opened(name: str, flags: int) -> int:
+            if files is not None:
+                return files.open(rel, name, flags)
+            return os.open(os.path.join(cgroup_root, rel, name), flags | os.O_CLOEXEC)
+
         for name, want in limits.items():
-            path = os.path.join(cgroup_root, rel.lstrip("/"), name)
             try:
-                with open(path, encoding="ascii", errors="replace", newline="\n") as f:
-                    cur = f.read().strip()
+                fd = opened(name, os.O_RDWR)
             except OSError:
                 continue
+            try:
+                cur = os.pread(fd, 64, 0).decode("ascii", "replace").strip()
+            except OSError:
+                continue
+            finally:
+                os.close(fd)
             have = float("inf") if cur == "max" else (int(cur) if cur.isdigit() else None)
             if have is None or have >= (float("inf") if want is None else want):
                 continue
             try:
-                with open(path, "w", encoding="ascii") as f:
-                    f.write("max" if want is None else str(want))
+                fd = opened(name, os.O_WRONLY | os.O_TRUNC)
+                try:
+                    os.write(fd, b"max" if want is None else str(want).encode())
+                finally:
+                    os.close(fd)
                 out.append(f"{name}={cur}")
             except OSError:
                 continue
@@ -2664,13 +2717,24 @@ class HeldSliceLimits:
 
     NAMES = ("memory.high", "memory.max", "memory.swap.max", "pids.max")
 
-    def __init__(self, root: str | None = None):
+    def __init__(self, root: str | None = None, files=None):
+        """`files`: la copia de escritura del gate (LimitFiles); `root`, un árbol de prueba (por la ruta)."""
         from arx.modules import selfprotect
         self.fds: dict = {}
         # si este proceso está en su unidad (recorre /proc) se calcula aparte, después de reponer: nunca antes de
         # escribir
         self.in_unit: bool | None = None
-        for d in selfprotect._slices_above(root or selfprotect.CGROUP)[:1]:   # el de Arx; encima, la raíz
+        if files is not None:
+            rel = os.path.relpath(selfprotect.CGROUP, selfprotect.CGROUP_ROOT)
+            for name in self.NAMES:
+                try:
+                    self.fds[(os.path.basename(rel), name)] = files.open(rel, name)
+                except OSError:
+                    continue
+            return
+        if root is None:
+            return
+        for d in selfprotect._slices_above(root)[:1]:   # el de Arx; encima, la raíz
             for name in self.NAMES:
                 try:
                     self.fds[(os.path.basename(d), name)] = os.open(os.path.join(d, name), os.O_RDWR | os.O_CLOEXEC)
@@ -2724,7 +2788,10 @@ def _keep_limits(keeper, held: HeldSliceLimits | None = None) -> list[str]:
         if not selfprotect.in_unit_cgroup(selfprotect._proc_cgroup(os.getpid()), "arx-gate.service"):
             return []
         above = selfprotect.keep_slices()
-    restored = keep_own_limits(selfprotect.declared_limits(GATE_LIMITS, accepted.get("arx-gate.service")))
+    files = _limit_files["files"]
+    # sin su copia de escritura no repone sus topes (lo dice su estado: `limits`); su OOM, sí
+    restored = keep_own_limits(selfprotect.declared_limits(GATE_LIMITS, accepted.get("arx-gate.service")),
+                               files=files) if files is not None else keep_own_limits({})
     if restored or above:
         with keeper.lock:
             if restored:
@@ -2741,7 +2808,7 @@ def _limits_watch(keeper, stop: threading.Event) -> threading.Thread | None:
     """El hilo que mantiene los topes y el OOM de su unidad (arx-gate-limits), aparte del bucle: con un memory.high
     rebajado el núcleo frena cada paso del bucle, y este hilo, que apenas pide memoria, los repone enseguida."""
     def loop():
-        held = HeldSliceLimits()
+        held = HeldSliceLimits(files=_limit_files["files"])
         with contextlib.suppress(Exception):
             held.refresh()
         try:
@@ -3222,6 +3289,7 @@ def run_service(cfg: dict | None = None) -> int:
     other = selfprotect.other_gate()
     if other is not None:   # antes de abrir nada: el que ya está sigue con todo lo suyo
         return _gate_taken(other)
+    open_limit_files()          # H1 de rev-clase7: la copia de escritura de sus topes, una vez y antes de nada más
     selfprotect.gate_places()   # antes de escribir nada: el reposo de un apagado que sigue, y los directorios de Arx
     # cada escritura en sus directorios, antes, mira que sigan siendo los de este arranque (y con el disco en reposo,
     # nada se escribe en ellos por ningún camino): config.enforce_rest
@@ -3907,10 +3975,8 @@ MemoryMin=32M
 MemoryMax={GATE_MEMORY_MAX_TEXT}
 TasksMax={GATE_TASKS_MAX}
 # The limits of its own cgroup, and those of Arx's slice, kept: lowered from outside (set-property, a drop-in), it puts
-# back what Arx needs each round and says so.
-ReadWritePaths=-/sys/fs/cgroup/arx.slice/arx-gate.service
-ReadWritePaths=-/sys/fs/cgroup/arx.slice/memory.high -/sys/fs/cgroup/arx.slice/memory.max
-ReadWritePaths=-/sys/fs/cgroup/arx.slice/memory.swap.max -/sys/fs/cgroup/arx.slice/pids.max
+# back what Arx needs each round and says so. It writes them through its own copy of the cgroup tree, taken once at
+# start (open_tree, mount_setattr): nothing is mounted under /sys/fs/cgroup in its mount namespace.
 # It reads /proc and the marked places and writes its state; nothing else. In bpffs it pins its process lineage, so
 # that a restart or an update of the gate leaves no gap, and the guard of the accounts' code secrets, which stays in the
 # kernel when the gate stops. What ProtectKernelTunables=true does, written out: with it, /sys stays read-only even under
@@ -3948,6 +4014,9 @@ RestrictRealtime=true
 RestrictSUIDSGID=true
 LockPersonality=true
 SystemCallArchitectures=native
+# Of the mount calls, only what it does in its own mount namespace (umount2, a remount) and its copy of the cgroup tree.
+SystemCallFilter=~fsopen fsconfig fsmount fspick move_mount pivot_root
+SystemCallErrorNumber=EPERM
 CapabilityBoundingSet=CAP_SYS_ADMIN CAP_DAC_READ_SEARCH CAP_DAC_OVERRIDE CAP_SYS_PTRACE CAP_KILL CAP_LEASE CAP_SYS_RESOURCE
 # Revisión B3 (L3): sin volcados de memoria (el estado del gate y los secretos que maneja)
 LimitCORE=0
