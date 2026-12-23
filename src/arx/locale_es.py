@@ -10679,4 +10679,6 @@ ES = {
         "{account} cambió los topes de {unit}: {limits}",
     "an Arx account with configure accepted them (arx protect limits)":
         "una cuenta de Arx con configure los aceptó (arx protect limits)",
+    "⚠ systemd did not apply them while the window was open: they apply the next time {unit} starts.":
+        "⚠ systemd no los aplicó con la ventana abierta: se aplican la próxima vez que arranque {unit}.",
 }

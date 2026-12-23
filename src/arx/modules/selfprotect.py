@@ -8512,6 +8512,47 @@ def _cgroup_limits(unit: str) -> dict:
     return out
 
 
+LIMITS_APPLY_S = 15.0
+
+
+def expected_limits(unit: str, props: dict) -> dict:
+    """Los topes que tiene que acabar teniendo el cgroup de esa unidad: los de su fichero de unidad, con lo aceptado."""
+    try:
+        base = unit_caps(textread(Path("/etc/systemd/system") / unit))
+    except OSError:
+        base = {}
+    return declared_limits(base, props)
+
+
+def _wait_limits(unit: str, props: dict, timeout: float = LIMITS_APPLY_S) -> bool:
+    """¿Los aplicó systemd al cgroup de la unidad (con la ventana abierta)? Se espera hasta `timeout`: el daemon-reload
+    vuelve antes de que pid 1 escriba los ficheros."""
+    want = {k: v for k, v in expected_limits(unit, props).items() if k in ("memory.high", "memory.max", "pids.max")}
+    end = time.monotonic() + timeout
+    while True:
+        now = {}
+        for name in want:
+            try:
+                with open(os.path.join(CGROUP, unit, name), encoding="ascii", newline="\n") as f:
+                    now[name] = f.read().strip()
+            except OSError:
+                now[name] = None
+        if all(_same_limit(now[k], v) for k, v in want.items()):
+            return True
+        if time.monotonic() >= end:
+            return False
+        time.sleep(0.25)
+
+
+def _same_limit(text, want) -> bool:
+    """El valor del cgroup («max», o bytes redondeados a la página) frente al declarado (None: sin tope)."""
+    if text is None:
+        return True          # sin ese fichero (otro controlador): nada que esperar
+    if want is None:
+        return text == "max"
+    return text.isdigit() and abs(int(text) - int(want)) < 65536
+
+
 def limits_cmd(args) -> int:
     """`arx protect limits`: sin unidad, los topes de las unidades de Arx (los de su unidad, los que aceptó una cuenta y
     los de ahora); con unidad y PROP=VALOR (o --default), una cuenta con «configure» los acepta, el gate los guarda y
@@ -8570,7 +8611,11 @@ def limits_cmd(args) -> int:
         print(tr("⚠ The gate took the limits, but their drop-in could not be written ({e}).", e=e))
         return 1
     ok = _daemon_reload()        # con la ventana abierta, pid 1 los aplica al cgroup
+    applied = ok and _wait_limits(unit, props)
     ask_relaying({"op": "lock"})
+    if ok and not applied:
+        print(tr("⚠ systemd did not apply them while the window was open: they apply the next time {unit} starts.",
+                 unit=unit))
     print(tr("✓ Limits of {unit}: {v}.", unit=unit,
              v=" ".join(f"{k}={x}" for k, x in sorted(props.items())) if props else tr("as its unit declares them"))
           if ok else tr("⚠ The limits were accepted, but systemd did not reload its units: systemctl daemon-reload"))

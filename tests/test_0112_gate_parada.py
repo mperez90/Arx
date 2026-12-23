@@ -964,6 +964,23 @@ class TheLimitsAnAccountAccepts(_Env):
         f = selfprotect.findings(k.events)
         self.assertEqual([(x["sev"], x["kind"]) for x in f], [("crit", "self_tamper")])
 
+    def test_it_waits_until_systemd_wrote_them(self):
+        self.assertTrue(selfprotect._same_limit("max", None))
+        self.assertTrue(selfprotect._same_limit(str((768 << 20) - 4096), 768 << 20))   # en páginas
+        self.assertFalse(selfprotect._same_limit(str(512 << 20), 768 << 20))
+        self.assertEqual(selfprotect.unit_caps("[Service]\nMemoryMax=512M\nTasksMax=64\n")["memory.max"], 512 << 20)
+        unit = os.path.join(self.d, "cg", "arx-gate.service")
+        os.makedirs(unit)
+        with open(os.path.join(unit, "memory.max"), "w") as f:
+            f.write(str(512 << 20))
+        want = {"memory.max": 768 << 20, "memory.high": None, "pids.max": 64}
+        with mock.patch.object(selfprotect, "CGROUP", os.path.dirname(unit)), \
+                mock.patch.object(selfprotect, "expected_limits", lambda u, p: want):
+            self.assertFalse(selfprotect._wait_limits("arx-gate.service", {}, timeout=0.3))
+            with open(os.path.join(unit, "memory.max"), "w") as f:
+                f.write(str(768 << 20))
+            self.assertTrue(selfprotect._wait_limits("arx-gate.service", {}, timeout=0.3))
+
     def test_the_command_says_what_is_wrong_before_asking(self):
         from types import SimpleNamespace as NS
         from arx import accounts
