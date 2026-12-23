@@ -63,6 +63,7 @@ from arx.ai import GUESTS_RULE, tools, usage
 from arx.ai import verdict as ver
 from arx.i18n import lang, tr
 from arx.textio import textlines
+from arx.statelock import serialized
 
 EVERY_S = 1800
 AFTER_H = 6
@@ -771,6 +772,7 @@ def _integrity_snapshot(path: str) -> dict:
     return snap
 
 
+@serialized("state")
 def _integrity_restore(path: str, snap: dict) -> None:
     from arx.modules import baseline, response
     with config.locked("baseline"):

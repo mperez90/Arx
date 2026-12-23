@@ -23,6 +23,7 @@ from datetime import datetime, timezone
 
 from arx import __version__, config, redact
 from arx.i18n import tr
+from arx.statelock import serialized
 
 SEV_RANK = {"crit": 0, "high": 1, "med": 2, "low": 3, "info": 4}
 _ICON = {"crit": "🔴", "high": "🟠", "med": "🟡", "low": "⚪", "info": "⚪"}
@@ -193,6 +194,7 @@ def _status_path():
     return config.state_dir() / "notify_status.json"
 
 
+@serialized("notify_status", soft=True)
 def _record_results(results: dict, failed_with: dict) -> None:
     """Qué pasó en la última entrega de cada canal, para `arx doctor`: ok o el TIPO del error, nunca su texto (puede
     llevar la URL con el token). Escribir esto nunca puede romper un aviso."""
@@ -249,6 +251,7 @@ def _deferred_path():
     return config.state_dir() / "deferred-alerts.json"
 
 
+@serialized("notify_deferred", soft=True)
 def defer_findings(items: list) -> None:
     """HZ#M7-1: guarda lo que no se avisa por las horas de silencio, para enviarlo al terminar la ventana y
     contarlo en el resumen. Acotado a 200."""
@@ -259,6 +262,7 @@ def defer_findings(items: list) -> None:
     config.write_json(_deferred_path(), cur[-200:], soft=True)
 
 
+@serialized("notify_deferred", soft=True)
 def take_deferred() -> list:
     """Devuelve y VACÍA lo diferido (al terminar las horas de silencio)."""
     cur = config.read_json(_deferred_path(), []) or []

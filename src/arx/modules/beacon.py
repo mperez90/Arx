@@ -51,6 +51,7 @@ from array import array
 from arx import runcmd
 from arx.modules import nftnl
 from arx.textio import textlines
+from arx.statelock import serialized
 
 SETS_OUT = ("beacon4", "beacon6")
 SETS_FWD = ("beaconf4", "beaconf6")
@@ -759,6 +760,7 @@ def _salt(secret: bytes | None, at: int) -> str:
     return beaconstats.obs_salt(secret, at) if secret else consensus.node_obs_salt(at)
 
 
+@serialized("beacon")
 def obs_commit(secret: bytes | None, at: int) -> str | None:
     """La raíz del compromiso de este latido de red: las series periódicas que ve el host ahora, cada una en una hoja
     con sal (beaconstats). Se guarda lo necesario para abrir una hoja después. None si no hay ninguna."""

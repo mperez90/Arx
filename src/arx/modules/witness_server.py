@@ -1133,9 +1133,10 @@ class Witness:
                                                     "arx witness isolate {host} --now", what=what, host=host),
                        throttle=6 * 3600)
             return
-        if a.get("isolating"):
-            return
-        a["isolating"] = True
+        with self.lock:                  # comprobar y marcar, juntos: dos avisos a la vez no lanzan dos aislamientos
+            if a.get("isolating"):
+                return
+            a["isolating"] = True
 
         def run():
             try:

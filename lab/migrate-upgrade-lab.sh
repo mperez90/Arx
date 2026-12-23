@@ -101,7 +101,8 @@ for spec in "${VMS[@]}"; do
     vb "cp /tmp/arxnew/lab/migrate-upgrade/upgrade.sh /var/tmp/arxlab-mig/"
     # tres fases, cada una en un arranque de la VM (lo que depende del arranque: los conjuntos fijados de bpffs se van
     # al reiniciar; el TPM simulado conserva su estado)
-    # ARX_MIG_PHASES: las fases (por omisión las tres; «protect-loop»: arx protect off/on repetido, con la CPU ocupada)
+    # ARX_MIG_PHASES: las fases (por omisión las tres; «protect-loop»: arx protect off/on repetido, con la CPU ocupada;
+    # «protect-loop-es»: lo mismo con el servidor en español)
     for phase in ${ARX_MIG_PHASES:-main rest after-boot}; do
         if [ "$phase" != main ]; then
             echo "  ▸ otro arranque de $VM"

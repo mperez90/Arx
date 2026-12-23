@@ -9,10 +9,11 @@ import threading
 import time
 from datetime import datetime, timedelta, timezone
 
-from arx import config, obstime, runcmd, statefile
+from arx import config, i18n, obstime, runcmd, statefile
 from arx.i18n import N_, tr
 from arx.modules import vitals
 from arx.modules.response import _base, accounts_lock, actuators, confinement, decide, findings_store, freezer, intents, netmem, nft, policy, quarantine, tier2
+from arx.statelock import serialized
 
 
 # ── bloqueos activos con auto-expiración (Tier 1 reversible) ──────────────────
@@ -731,6 +732,7 @@ def lift_blocks(ref: str, by: str, now=None) -> tuple[bool, str]:
     return ok_all, " · ".join(msgs)
 
 
+@serialized("block_decisions", soft=True)
 def remind_decisions(cfg: dict | None = None, now=None) -> dict | None:
     """Una vez por semana, mientras haya bloqueos sin plazo esperando: un aviso con lo que espera y sus botones."""
     pend = pending_decisions()
@@ -901,7 +903,7 @@ def undo(ref: str, now=None) -> tuple[bool, str]:
     it = hits[0]
     if it["kind"] == "quarantine":
         done = quarantine.restore_quarantined(it["id"])
-        ok = bool(done) and done.startswith(tr("restored"))
+        ok = quarantine.restore_done(done)
         return ok, str(done)
     if it["kind"] == "account":
         done = accounts_lock.unlock_account(it["user"])
@@ -1141,5 +1143,5 @@ def undecide_blocks(ref: str) -> tuple[bool, str]:
 
 
 def revert_failed(done: str | None) -> bool:
-    """¿El revert dice que no pudo? Todo mensaje de ese fallo empieza por este texto."""
-    return bool(done) and done.startswith(tr("could not"))
+    """¿El revert dice que no pudo? Todo mensaje de ese fallo empieza por este texto (en los dos idiomas)."""
+    return i18n.starts(done, "could not")
