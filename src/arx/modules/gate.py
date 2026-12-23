@@ -3321,7 +3321,7 @@ def _leave_secrets_before_exit(g) -> None:
         try:
             keeper.leave_secrets()
         except Exception as _err:  # noqa: BLE001 - el vigía sale igual
-            vitals.swallowed("gate._leave_secrets_before_exit", _err)
+            vitals.swallowed("gate._leave_secrets_before_exit.leave", _err)
     t = threading.Thread(target=leave, name="arx-gate-leave", daemon=True)
     t.start()
     t.join(budget)
