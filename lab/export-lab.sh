@@ -131,7 +131,10 @@ out=$(add "smtp mail --host host.lima.internal --port 28465 --security tls --fro
 check "SMTP TLS: evento de prueba entregado" delivered
 out=$(add "prometheus prom")
 check "prometheus: fichero escrito" delivered
-check "la URL del webhook no está en config.json" vm "! grep -q 'host.lima.internal:28443' /etc/arx/config.json"
+# testigo: config.json se lee y tiene el destino «hook» que se acaba de dar de alta (su URL va aparte, en secrets)
+check "la URL del webhook no está en config.json" vm "python3 -c \"import json, sys; c = json.load(open('/etc/arx/config.json')); \
+sys.exit(0 if any(s.get('name') == 'hook' for s in (c.get('export') or {}).get('sinks') or []) else 1)\" \
+    && ! grep -q 'host.lima.internal:28443' /etc/arx/config.json"
 # un lab repetible: lo que una pasada anterior decidió sobre el atacante (lo deshiciste → E5 no vuelve a actuar solo;
 # bloqueado antes → la reaparición te pregunta) se olvida, como si fuera la primera vez
 vm "systemctl stop arx; python3 - <<'PY'

@@ -15,7 +15,9 @@ fail() { echo "[FAIL] $1"; FAILED=1; }
 v() { limactl shell "$VM" sudo "$@"; }
 check() { local d="$1"; shift; if "$@"; then pass "$d"; else fail "$d"; fi; }
 wait_for() { local n="$1"; shift; local i; for i in $(seq "$n"); do "$@" && return 0; sleep 1; done; return 1; }
-no_scopes() { local out; out=$(v systemctl list-units --type=scope --all --plain --no-legend 2>/dev/null); ! grep -q '^arx-maint-.*\.scope' <<<"$out"; }
+# testigo: systemctl contestó y su lista trae init.scope (siempre está): una lista que no llegó no es «sin scopes»
+no_scopes() { local out; out=$(v systemctl list-units --type=scope --all --plain --no-legend 2>/dev/null) || return 1
+  grep -q '^init\.scope' <<<"$out" && ! grep -q '^arx-maint-.*\.scope' <<<"$out"; }
 valid_scope() {
   v python3 -c 'import json, sys
 for name in sys.argv[1:]:
