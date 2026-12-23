@@ -207,7 +207,8 @@ def _undo_text(a: dict) -> str | None:
         "set_account": lambda: tr("put the account {name} back as it was (uid, group, home, shell)",
                                   name=printable(str(u.get("account")))),
         "restore_account": lambda: tr("create the account {name} again, locked", name=printable(str(u.get("account")))),
-        "stop_and_block": lambda: tr("stop what listens on port {port} (its program to the vault first)", port=u.get("port")),
+        "stop_and_block": lambda: tr("stop what listens on port {port} (its program to the vault first) and block the "
+                                     "port", port=u.get("port")),
         "stop_container": lambda: tr("stop the container {id}, keeping its image", id=str(u.get("id"))[:12]),
     }.get(op, lambda: None)()
 
@@ -480,8 +481,13 @@ def _apply_one(name: str, item: dict, stamp: str, by: str) -> dict:
         rv = {"tool": "port_stop", "port": u.get("port"), "proto": u.get("proto"), "pid": u.get("pid"),
               "start": u.get("start")}
         ok = actuators.REGISTRY["port_stop"].apply(rv)
-        res.update(ok=ok, undo=[_register(name, item, stamp, by, rv)] if ok else [],
-                   done=tr("what listened is stopped, its program in the vault") if ok else tr("not done"))
+        undo = [_register(name, item, stamp, by, rv)] if ok else []
+        blocked = _block_port(name, item, stamp, u)
+        if blocked:
+            undo.append(blocked)
+        res.update(ok=ok or bool(blocked), undo=undo,
+                   done=(tr("what listened is stopped, its program in the vault") if ok else tr("nothing listened")) +
+                   ("; " + tr("the port is blocked in the kernel (with expiry)") if blocked else ""))
     elif op == "stop_container":
         rv = {"tool": "ctr_state", "id": u.get("id")}
         ok = actuators.REGISTRY["ctr_state"].apply(rv)
@@ -490,6 +496,26 @@ def _apply_one(name: str, item: dict, stamp: str, by: str) -> dict:
     if res["ok"]:
         actionlog.note_arx(path) if path else None
     return res
+
+
+def _block_port(name: str, item: dict, stamp: str, u: dict) -> str | None:
+    """The port it opened, blocked in the kernel like any other (nftables or ufw, with expiry); in arx undo."""
+    from arx.modules.response import _base, blocking, policy, tier1
+    port, proto = u.get("port"), u.get("proto") or "tcp"
+    if type(port) is not int or proto not in ("tcp", "udp"):
+        return None
+    f = {"kind": "account_reverted", "sev": "high", "target": {"port": port, "proto": proto},
+         "fp_key": f"revert|{name}|{stamp}|{item['id']}|port",
+         "detail": tr("port {port}/{proto} opened by {name}, blocked when reverting", port=port, proto=proto,
+                      name=name)}
+    try:
+        _status, rv = tier1._respond_port(f, f["target"], None, _base.DEFAULT_TTL_MIN)
+    except Exception:  # noqa: BLE001
+        return None
+    if not rv:
+        return None
+    blocking.register_block(f, rv, ttl_min=_base.DEFAULT_TTL_MIN)
+    return policy.fingerprint(f)
 
 
 def _key_line(u: dict) -> str | None:
