@@ -62,8 +62,19 @@ DROPIN_GATE_TEXT = ("# Arx self-protection (B4): `systemctl stop|restart arx-gat
 LIMITS_UNITS = {"arx": "arx.service", "arx-gate": "arx-gate.service", "arx-dnsearly": "arx-dnsearly.service"}
 LIMIT_PROPS = {"MemoryHigh": "memory.high", "MemoryMax": "memory.max", "MemorySwapMax": "memory.swap.max",
                "TasksMax": "pids.max"}
-LIMIT_MIN = {"MemoryHigh": 64 << 20, "MemoryMax": 64 << 20, "MemorySwapMax": 0, "TasksMax": 32}
-LIMITS_WINDOW_S = 120     # lo que se abre para que systemd aplique los topes aceptados
+# lo menos que se acepta para cada unidad: con menos no hace su trabajo. El gate tiene que poder comprobar una
+# credencial (scrypt 2^17: BASE_MIB + BODY_MIB + WATCH_MIB + SCRYPT_MIB, con margen) y atender con sus hilos fijos y
+# los clientes mínimos; el guardián, su MemoryHigh de fábrica como suelo de MemoryMax; el vigía del DNS, lo que ocupa
+LIMIT_MIN_DEFAULT = {"MemoryHigh": 64 << 20, "MemoryMax": 64 << 20, "MemorySwapMax": 0, "TasksMax": 32}
+GATE_MEMORY_MIN = (96 + 64 + 64 + 144 + 32) << 20          # = BASE_MIB + BODY_MIB + WATCH_MIB + SCRYPT_MIB + margen
+LIMIT_MIN = {
+    "arx-gate.service": {"MemoryHigh": GATE_MEMORY_MIN, "MemoryMax": GATE_MEMORY_MIN, "MemorySwapMax": 0,
+                         "TasksMax": 40},
+    "arx.service": {"MemoryHigh": 256 << 20, "MemoryMax": 384 << 20, "MemorySwapMax": 0, "TasksMax": 128},
+    "arx-dnsearly.service": {"MemoryHigh": 96 << 20, "MemoryMax": 96 << 20, "MemorySwapMax": 0, "TasksMax": 8},
+}
+LIMITS_USE_MARGIN = 1.25  # un tope nunca por debajo de lo que la unidad ocupa ahora, con este margen
+LIMITS_WINDOW_S = 30      # lo que dura, como mucho, la ventana para que systemd aplique los topes aceptados
 LIMITS_DROPIN_NAME = "60-arx-limits.conf"
 
 
@@ -81,24 +92,50 @@ def limit_value(prop: str, text) -> int | None | bool:
     return int(m.group(1)) << {"": 0, "K": 10, "M": 20, "G": 30, "T": 40}[m.group(2)]
 
 
-def limits_why(props) -> str | None:
-    """Por qué no valen esos topes; None si valen."""
+def limits_why(props, unit: str | None = None) -> str | None:
+    """Por qué no valen esos topes para esa unidad (LIMIT_MIN); None si valen."""
     if not isinstance(props, dict) or len(props) > len(LIMIT_PROPS):
         return "limits"
+    mins = LIMIT_MIN.get(unit or "", LIMIT_MIN_DEFAULT)
     for k, v in props.items():
         if k not in LIMIT_PROPS:
             return f"unknown: {str(k)[:20]}"
         n = limit_value(k, v)
         if n is False:
             return f"value: {k}"
-        if n is not None and n < LIMIT_MIN[k]:
+        if n is not None and n < mins[k]:
             return f"too low: {k}"
     return None
 
 
+def limits_in_use_why(unit: str, props: dict, root: str | None = None) -> str | None:
+    """¿Bajan de lo que la unidad ocupa ahora (memory.current, pids.current, con LIMITS_USE_MARGIN)? Por qué; None si
+    no (o si no se puede leer)."""
+    base = os.path.join(root or CGROUP, unit)
+    for prop, current in (("MemoryHigh", "memory.current"), ("MemoryMax", "memory.current"),
+                          ("TasksMax", "pids.current")):
+        n = limit_value(prop, props.get(prop)) if prop in props else None
+        if not isinstance(n, int) or isinstance(n, bool):
+            continue
+        try:
+            with open(os.path.join(base, current), encoding="ascii", newline="\n") as f:
+                used = int(f.read().strip())
+        except (OSError, ValueError):
+            continue
+        if n < used * LIMITS_USE_MARGIN:
+            return f"below what it uses now: {prop}"
+    return None
+
+
 def clean_unit_limits(d) -> dict:
+    """Los topes aceptados que valen (por unidad, con su mínimo): lo demás se ignora (unit_limits_dropped dice qué)."""
     return {u: {k: str(v) for k, v in p.items()} for u, p in (d or {}).items()
-            if u in LIMITS_UNITS.values() and isinstance(p, dict) and p and not limits_why(p)}
+            if u in LIMITS_UNITS.values() and isinstance(p, dict) and p and not limits_why(p, u)}
+
+
+def unit_limits_dropped(d) -> list[str]:
+    """Las unidades cuyos topes guardados no valen (por debajo de su mínimo, o con otra forma)."""
+    return sorted(str(u) for u in (d or {}) if str(u) not in clean_unit_limits(d))
 
 
 def limits_action(unit: str, props: dict) -> str:
@@ -1499,10 +1536,39 @@ def _procs_of(unit: str, root: str = CGROUP, now: float | None = None) -> list[i
 GATE_PROBE_S = 2.0   # lo que se espera a que conteste el gate que ya tiene el socket
 
 
+def registered_gate(pid) -> bool:
+    """¿Está ese proceso registrado como gate en algún conjunto fijado («who» lo puede leer cualquiera)? Es lo que no
+    se pone uno mismo: los argumentos y el cgroup, sí."""
+    from arx.modules import bpflsm
+    st = _stat(pid) if pid else None
+    if not st:
+        return False
+    key = bpflsm.who_key(pid, bpflsm.ROLE_GATE, st[1])
+    try:
+        sets = bpflsm.secret_sets()
+    except OSError:
+        return False
+    for path in sets:
+        try:
+            fd = bpflsm.obj_get(os.path.join(path, "who"), bpflsm.BPF_F_RDONLY)
+        except OSError:
+            continue
+        try:
+            bpflsm._elem(bpflsm.BPF_MAP_LOOKUP_ELEM, fd, key, b"\0" * 4)
+            return True
+        except OSError:
+            continue
+        finally:
+            with contextlib.suppress(OSError):
+                os.close(fd)
+    return False
+
+
 def other_gate(path: str = SOCK, timeout: float = GATE_PROBE_S) -> int | None:
-    """El pid de otro gate de Arx que escucha en ese socket: vivo, con el programa de Arx y «gate run», en el cgroup de
-    arx-gate.service. Conteste o no (uno frenado tarda: si está colgado de verdad, su vigía o el de systemd lo paran),
-    se le pregunta su estado para que lo diga. None si no lo hay (nadie escucha, un socket plantado por otro programa)."""
+    """El pid de otro gate de Arx que escucha en ese socket: vivo, en el cgroup de arx-gate.service y registrado como
+    gate en un conjunto fijado (registered_gate: sin conjunto no hay protección del núcleo que le impida a systemd
+    pararlo, y no queda ninguno vivo al arrancar otro). Conteste o no (uno frenado tarda), se le pregunta su estado para
+    que lo diga. None si no lo hay (nadie escucha, un socket plantado por otro programa, uno que no es el gate)."""
     if not os.path.exists(path):
         return None
     try:
@@ -1511,7 +1577,7 @@ def other_gate(path: str = SOCK, timeout: float = GATE_PROBE_S) -> int | None:
             s.connect(path)
             peer = _peer_pid(s)
             if not peer or peer == os.getpid() or not _looks_like_arx(peer, "arx-gate.service") \
-                    or _proc_cgroup(peer) != _unit_cgroup("arx-gate.service"):
+                    or _proc_cgroup(peer) != _unit_cgroup("arx-gate.service") or not registered_gate(peer):
                 return None
             with contextlib.suppress(OSError, ValueError):
                 exchange(s, {"op": "status", "from_gate": True})
@@ -5861,7 +5927,7 @@ class Keeper:
             # U1: las huellas del fichero de los secretos que escribió el gate (solo de un estado que se comprueba)
             self.auth["totp_prints"] = [p for p in d["totp_prints"] if isinstance(p, dict)][-2:]
         if not unverifiable and isinstance(d.get("unit_limits"), dict):
-            self.auth["unit_limits"] = clean_unit_limits(d["unit_limits"])   # arx protect limits
+            self._take_unit_limits(d["unit_limits"])   # arx protect limits
         # tmpleak4: las llaves que aún tienen que reaprender su contador (de un arranque que no pudo recuperarlo); solo
         # endurece, así que vale también de un estado que no se puede comprobar
         rl = d.get("sk_relearn")
@@ -6048,6 +6114,8 @@ class Keeper:
                 self.auth["set"] = d["set"]   # N5: comprobado ahora
             if isinstance(d.get("tpm_origins"), dict) and not isinstance(self.auth.get("tpm_origins"), dict):
                 self.auth["tpm_origins"] = d["tpm_origins"]
+            if isinstance(d.get("unit_limits"), dict) and not self.auth.get("unit_limits"):
+                self._take_unit_limits(d["unit_limits"])   # los topes aceptados, comprobados ahora
             # A1: lo del disco frente a lo sellado ya comprobado (las cuentas incluidas); después, los secretos de
             # esas cuentas frente a las huellas (U1: _totp_check y, abajo, _totp_settle)
             self._after_waiting(verdict, d, now)
@@ -7469,6 +7537,20 @@ class Keeper:
         self._event("self_accounts_adopted", peer=pid, accounts=sorted(new.get("accounts") or {}), by=name)
         return {"ok": True}
 
+    def _take_unit_limits(self, d: dict) -> None:
+        """Los topes aceptados del estado comprobado: los que no valen (por debajo del mínimo de su unidad, escritos a
+        mano) se ignoran y se dice."""
+        self.auth["unit_limits"] = clean_unit_limits(d)
+        dropped = unit_limits_dropped(d)
+        if not dropped:
+            return
+        ev = {"at": time.time(), "action": "self_unit_limits_ignored", "units": dropped}
+        if hasattr(self, "lock") and hasattr(self, "events"):
+            with self.lock:
+                self.events.append(ev)
+        else:   # al arrancar aún no hay self.events (_load_auth va antes)
+            self.__dict__.setdefault("_early_events", []).append(ev)
+
     def _unit_limits(self, req: dict, pid) -> dict:
         """`arx protect limits`: los topes de una unidad de Arx que una cuenta con «configure» acepta (o vuelve a los
         de su unidad, sin `set`). Se guardan en el estado del gate y se abre una ventana corta para que systemd los
@@ -7476,8 +7558,10 @@ class Keeper:
         from arx import accounts
         unit = str(req.get("unit") or "")
         props = req.get("set") if isinstance(req.get("set"), dict) else {}
-        if unit not in LIMITS_UNITS.values() or limits_why(props):
+        if unit not in LIMITS_UNITS.values() or limits_why(props, unit):
             return {"ok": False, "why": "limits"}
+        if limits_in_use_why(unit, props):
+            return {"ok": False, "why": "in use"}
         g = self._grant(req.get("grant"), pid, use="limits")
         if not g or not g["full"] or g["perm"] != "configure" or g["op"] != accounts._slug(limits_action(unit, props)):
             self._event("self_auth_refused", peer=pid, comm=_comm(pid) if pid else None,
@@ -7492,8 +7576,12 @@ class Keeper:
             self.auth["unit_limits"] = box
         self._persist_auth(now=True)
         self._event("self_unit_limits", account=g["account"], unit=unit, limits=props)
+        # la ventana, solo si no había otra abierta (una que ya estuviera, ni se alarga ni se acorta), y corta: la CLI
+        # la cierra en cuanto systemd los aplica (opened le dice que es suya)
+        if self.unlocked_until > time.time():
+            return {"ok": True, "until": self.unlocked_until, "opened": False, "unit_limits": box}
         out = self._unlock_until(time.time() + LIMITS_WINDOW_S, pid, "limits", account=g["account"])
-        return {**out, "unit_limits": box}
+        return {**out, "opened": bool(out.get("ok", True)), "unit_limits": box}
 
     def _unlock_account(self, req: dict, pid) -> dict:
         """rc14: la ventana (o la de módulos) con una cuenta. 0.1.2: con el pase que el gate ya le dio («maintain» o
@@ -9828,6 +9916,14 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("a lower limit on the slice above (systemctl set-property system.slice) slows Arx "
                                   "down as much as one on its own unit: look at who changed it"),
                         "fp_key": f"self_tamper|slice_limits|{int(float(e.get('at') or 0)) // 3600}"})
+        elif a == "self_unit_limits_ignored":   # topes guardados por debajo del mínimo de su unidad: no se toman
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("the gate did not take the limits kept for {units}: they are below what those "
+                                     "units need; they keep the ones their unit declares",
+                                     units=", ".join(str(u) for u in e.get("units") or [])),
+                        "why": tr("only arx protect limits writes them, and it never accepts them that low: look at who "
+                                  "wrote the gate's state"),
+                        "fp_key": f"self_tamper|unit_limits_ignored|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_unit_limits":   # arx protect limits: una cuenta cambió los topes de una unidad de Arx
             lim = e.get("limits") if isinstance(e.get("limits"), dict) else {}
             out.append({"sev": "med", "kind": "self_unlocked",
@@ -10351,9 +10447,12 @@ def limits_cmd(args) -> int:
     if bool(props) == bool(args.default):
         print(tr("Say the limits to accept (PROP=VALUE …) or --default."))
         return 1
-    why = limits_why(props)
+    why = limits_why(props, unit) or limits_in_use_why(unit, props)
     if why:
-        print(tr("Those limits are not valid ({why}); memory at least 64M and tasks at least 32.", why=why))
+        mins = LIMIT_MIN.get(unit, LIMIT_MIN_DEFAULT)
+        print(tr("Those limits are not valid for {unit} ({why}): memory at least {mem}M, tasks at least {tasks}, and "
+                 "never below what it uses now.", unit=unit, why=why, mem=mins["MemoryMax"] >> 20,
+                 tasks=mins["TasksMax"]))
         return 1
     if not accounts.governed():
         print(tr("Changing the limits of Arx's units needs Arx accounts (arx account init <name>)."))
@@ -10367,20 +10466,23 @@ def limits_cmd(args) -> int:
         return 1
     path = dropin_limits(unit)
     try:
-        if props:
-            from arx.modules import safepath
-            os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
-            if safepath.replace_file(path, limits_text(props).encode(), 0o644) != "ok":
-                raise OSError(path)
-        else:
-            with contextlib.suppress(FileNotFoundError):
-                os.unlink(path)
-    except OSError as e:
-        print(tr("⚠ The gate took the limits, but their drop-in could not be written ({e}).", e=e))
-        return 1
-    ok = _daemon_reload()        # con la ventana abierta, pid 1 los aplica al cgroup
-    applied = ok and _wait_limits(unit, props)
-    ask_relaying({"op": "lock"})
+        try:
+            if props:
+                from arx.modules import safepath
+                os.makedirs(os.path.dirname(path), mode=0o755, exist_ok=True)
+                if safepath.replace_file(path, limits_text(props).encode(), 0o644) != "ok":
+                    raise OSError(path)
+            else:
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(path)
+        except OSError as e:
+            print(tr("⚠ The gate took the limits, but their drop-in could not be written ({e}).", e=e))
+            return 1
+        ok = _daemon_reload()        # con la ventana abierta, pid 1 los aplica al cgroup
+        applied = ok and _wait_limits(unit, props)
+    finally:
+        if r.get("opened"):          # la ventana que abrió esta orden se cierra siempre; una que ya estaba, no
+            ask_relaying({"op": "lock"})
     if ok and not applied:
         print(tr("⚠ systemd did not apply them while the window was open: they apply the next time {unit} starts.",
                  unit=unit))
@@ -12594,13 +12696,32 @@ def keep_dropin(cfg_at_start: dict | None) -> list[dict]:
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("selfprotect.keep_dropin", _err)
         pass
+    wait = _window_unknown(st)   # una vez por barrido: si el gate vivo calla, se le espera como mucho dos
     try:     # las unidades de Arx, como Arx las declara: sin drop-ins ajenos, habilitadas y sin máscara
-        extra += keep_units(cfg_at_start, st)
+        extra += keep_units(cfg_at_start, st, wait=wait)
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("selfprotect.keep_dropin", _err)
     from arx import accounts
     extra += accounts.untaken_findings()   # revisión S2: lo que el gate lleva rato sin tomar
-    return extra + _keep_dropin(cfg_at_start)
+    return extra + _keep_dropin(cfg_at_start, st, wait=wait)
+
+
+GATE_QUIET_SWEEPS = 2    # barridos que se espera a un gate vivo que no contesta antes de seguir como sin ventana
+_gate_quiet: dict = {"n": 0}
+
+
+def _window_unknown(st) -> bool:
+    """¿No se puede saber si hay una ventana abierta? Solo con el gate vivo y callado menos de GATE_QUIET_SWEEPS
+    barridos seguidos: la ventana vive en la memoria del gate, y un gate que no corre no tiene ninguna."""
+    if isinstance(st, dict):
+        _gate_quiet["n"] = 0
+        return False
+    _gate_quiet["n"] += 1
+    try:
+        alive = _main_pid("arx-gate.service") is not None
+    except Exception:  # noqa: BLE001
+        alive = False
+    return alive and _gate_quiet["n"] < GATE_QUIET_SWEEPS
 
 
 # donde systemd lee los drop-ins de una unidad del sistema (los de set-property, en system.control)
@@ -12772,15 +12893,21 @@ def _in_guard_unit() -> bool:
     return _proc_cgroup(os.getpid()) == _unit_cgroup("arx.service")
 
 
-def keep_units(cfg_at_start: dict | None, st: dict | None = None) -> list[dict]:
+def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | None = None) -> list[dict]:
     """Con la protección puesta y sin ventana abierta, las unidades de Arx son las que Arx declara: un drop-in que Arx no
     puso (systemctl set-property, systemctl edit, un fichero en su .d) se quita y systemd vuelve a leerlas; una unidad
-    enmascarada o deshabilitada se vuelve a habilitar. Cada cosa, con un crítico."""
+    enmascarada o deshabilitada se vuelve a habilitar. Cada cosa, con un crítico. Sin respuesta del gate: con él vivo
+    se le espera (`wait`, _window_unknown); si no corre o lleva callado GATE_QUIET_SWEEPS barridos, como sin ventana
+    (todo esto solo endurece), y se dice que se hizo sin poder preguntarle."""
     if not settings(cfg_at_start)["enabled"] or not _in_guard_unit():
         return []
-    st = st if isinstance(st, dict) else ask_gate({"op": "status"})
     if not isinstance(st, dict):
-        return []   # sin respuesta del gate no se sabe si hay una ventana abierta: el barrido siguiente
+        st = ask_gate({"op": "status"})
+        wait = _window_unknown(st) if wait is None else wait
+    if not isinstance(st, dict) and wait:
+        return []   # el gate vivo no contesta: puede haber una ventana abierta; el barrido siguiente
+    blind = not isinstance(st, dict)
+    st = st if isinstance(st, dict) else {}
     if st.get("unlocked_until") and float(st["unlocked_until"]) > time.time():
         return []   # la ventana de una cuenta: lo que se cambie ahora es a propósito
     accepted = clean_unit_limits(st.get("unit_limits"))
@@ -12836,15 +12963,21 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None) -> list[dict]:
                     "why": tr("a disabled or masked unit does not start at the next boot: the server would come up "
                               "without Arx"),
                     "fp_key": f"self_tamper|unit_files|{hour}"})
+    if blind:   # el gate no contestó: se hizo sin poder preguntarle si había una ventana
+        for f in out:
+            f["detail"] += tr(" (done without an answer from the gate)")
     return out
 
 
-def _keep_dropin(cfg_at_start: dict | None) -> list[dict]:
+def _keep_dropin(cfg_at_start: dict | None, st: dict | None = None, wait: bool | None = None) -> list[dict]:
     if not settings(cfg_at_start)["enabled"] or all(os.path.exists(p) for p in _dropins_wanted()):
         return []
-    st = ask_gate({"op": "status"})
     if not isinstance(st, dict):
-        return []   # sin respuesta del gate no se sabe si hay una ventana abierta: el barrido siguiente
+        st = ask_gate({"op": "status"})
+        wait = _window_unknown(st) if wait is None else wait
+    if not isinstance(st, dict) and wait:
+        return []   # el gate vivo no contesta: puede haber una ventana abierta; el barrido siguiente
+    st = st if isinstance(st, dict) else {}
     if st.get("unlocked_until") and float(st["unlocked_until"]) > time.time():
         return []   # la ventana de tu palabra: se vuelve a poner al cerrarse
     ok = write_dropin()

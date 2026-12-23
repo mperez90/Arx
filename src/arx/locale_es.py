@@ -10938,4 +10938,16 @@ ES = {
         "una cuenta de Arx con configure los aceptó (arx protect limits)",
     "⚠ systemd did not apply them while the window was open: they apply the next time {unit} starts.":
         "⚠ systemd no los aplicó con la ventana abierta: se aplican la próxima vez que arranque {unit}.",
+    "Those limits are not valid for {unit} ({why}): memory at least {mem}M, tasks at least {tasks}, and never below "
+    "what it uses now.":
+        "Esos topes no valen para {unit} ({why}): la memoria, al menos {mem}M, las tareas, al menos {tasks}, y nunca por "
+        "debajo de lo que ocupa ahora.",
+    "the gate did not take the limits kept for {units}: they are below what those units need; they keep the ones "
+    "their unit declares":
+        "el gate no tomó los topes guardados para {units}: están por debajo de lo que necesitan esas unidades; se quedan "
+        "con los que declara su unidad",
+    "only arx protect limits writes them, and it never accepts them that low: look at who wrote the gate's state":
+        "solo arx protect limits los escribe, y nunca los acepta tan bajos: mira quién escribió el estado del gate",
+    " (done without an answer from the gate)":
+        " (hecho sin respuesta del gate)",
 }
