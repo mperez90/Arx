@@ -679,5 +679,59 @@ class TheGateWithATPM(_WithTPM, _Gate):
         self.assertFalse(selfprotect.settings(self.k.cfg)["enabled"])            # y es lo que aplica (W4)
 
 
+class TheFirstSaveCarriesTheLock(_WithTPM, _Gate):
+    """rev-integra3 (W1): sin referencia, «locked» va ya en el primer guardado del arranque. Si de ese arranque solo entra
+    ese guardado y el gate se corta, el arranque siguiente tampoco toma el fichero."""
+    OTHER = "JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP"
+
+    def setUp(self):
+        super().setUp()
+        made = []
+
+        def key(name, create):
+            if create:
+                made.append(1)
+            return (b"k" * 32, "tpm2") if made else (None, "plain")
+        p = mock.patch.object(tpmseal, "_state_key", key)
+        p.start()
+        self.addCleanup(p.stop)
+
+    def _restart(self):
+        self.k = selfprotect.Keeper(selfprotect.gate_config())
+        return self.k
+
+    def test_only_the_first_save_gets_in_and_the_file_stays_out(self):
+        self.counter.ensure()
+        self.counter.increment()                                   # un contador de antes: sin referencia
+        (config.state_dir() / selfprotect.TOTP_FILE).write_text(json.dumps({"v": 1, "secrets": {"mperez": self.OTHER}}))
+        real, n = selfprotect.Keeper._persist_auth, []
+
+        def first_only(k, now=False):
+            n.append(1)
+            return real(k, now) if len(n) == 1 else False
+        with mock.patch.object(selfprotect.Keeper, "_persist_auth", first_only):
+            self._restart()
+        self.assertEqual(self.k.totp_wait_why, "unverified")
+        self._restart()                                            # sin close: el gate se cortó
+        self.assertNotEqual(self.k.accts["secrets"].get("mperez"), self.OTHER)
+        self.assertTrue(self.k.totp_wait)
+
+    def test_a_counter_born_above_one_seals_the_lock_in_its_own_save(self):
+        """_first_counter: el contador recién creado nace por encima de 1 (hubo otro en este TPM): «locked» va en su
+        propio guardado, no en uno después."""
+        self.tpm.highest = 5
+        (config.state_dir() / selfprotect.TOTP_FILE).write_text(json.dumps({"v": 1, "secrets": {"mperez": self.OTHER}}))
+        real, n = selfprotect.Keeper._persist_auth, []
+
+        def two_only(k, now=False):
+            n.append(1)
+            return real(k, now) if len(n) <= 2 else False
+        with mock.patch.object(selfprotect.Keeper, "_persist_auth", two_only):
+            self._restart()
+        self.assertEqual(self.k.auth_seal, "previous")
+        self._restart()                                            # sin close
+        self.assertNotEqual(self.k.accts["secrets"].get("mperez"), self.OTHER)
+
+
 if __name__ == "__main__":
     unittest.main()

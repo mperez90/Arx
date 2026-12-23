@@ -73,6 +73,8 @@ CONSOLE_RESULTS_MAX = 50
 CONSOLE_ACTION_TTL_S = 600      # lo que un host no recogió en 10 min caduca (el código ya no valdría)
 PAIR_TTL_S = 900
 PAIR_FAILS = 10                 # códigos equivocados por IP en 10 minutos
+PAIR_FAIL_WINDOW_S = 600
+PAIR_FAIL_IPS_MAX = 4096        # W1: direcciones con fallos recordadas a la vez
 SKELETON_PAGE_MAX = 2000        # revisión C1: certificados por página del esqueleto (sin tope en total)
 MAX_CONCURRENT = 32
 CONN_TIMEOUT_S = 15
@@ -265,9 +267,21 @@ class Witness:
             out["caps"] = list(CAPS)
         return status, out
 
+    def _fail(self, ip: str, fails: list[float], now: float) -> None:
+        """W1: un fallo de emparejamiento más de `ip`. Lo de más de PAIR_FAIL_WINDOW_S se poda y, con más de
+        PAIR_FAIL_IPS_MAX direcciones, se olvidan las que llevan más tiempo sin fallar."""
+        with self.lock:
+            self._fails.pop(ip, None)
+            self._fails[ip] = (fails + [now])[-PAIR_FAILS:]   # al final: el orden es el de su último fallo
+            if len(self._fails) > PAIR_FAIL_IPS_MAX:
+                for k in [k for k, v in self._fails.items() if not v or now - v[-1] >= PAIR_FAIL_WINDOW_S]:
+                    del self._fails[k]
+                while len(self._fails) > PAIR_FAIL_IPS_MAX:
+                    del self._fails[next(iter(self._fails))]
+
     def _pair(self, body: dict, ip: str = "?") -> tuple[int, dict]:
         now = self.now()
-        fails = [t for t in self._fails.get(ip, []) if now - t < 600]
+        fails = [t for t in self._fails.get(ip, []) if now - t < PAIR_FAIL_WINDOW_S]
         if len(fails) >= PAIR_FAILS:
             return 429, {"ok": False, "error": "too many attempts"}
         pub, host, anchor = body.get("pub"), body.get("host"), body.get("anchor") or {}
@@ -285,7 +299,7 @@ class Witness:
         except (ValueError, TypeError):
             proved = False
         if not proved:
-            self._fails[ip] = fails + [now]
+            self._fail(ip, fails, now)
             return 403, {"ok": False, "error": "no proof of key"}
         node = body.get("node")
         if node is not None:
@@ -300,10 +314,10 @@ class Witness:
             except (ValueError, TypeError):
                 node_ok = False
             if not node_ok:
-                self._fails[ip] = fails + [now]
+                self._fail(ip, fails, now)
                 return 403, {"ok": False, "error": "no proof of node key"}
         if not _take_code(self.base, str(body.get("code") or ""), now):
-            self._fails[ip] = fails + [now]
+            self._fail(ip, fails, now)
             return 403, {"ok": False, "error": tr("unknown or expired pairing code")}
         aid = hashlib.sha256(bytes.fromhex(pub)).hexdigest()[:32]
         if self.console is not None and (self.agents.get(aid) or {}).get("status") in (None, "removed", "uninstalled"):
@@ -1133,9 +1147,10 @@ class Witness:
                                                     "arx witness isolate {host} --now", what=what, host=host),
                        throttle=6 * 3600)
             return
-        if a.get("isolating"):
-            return
-        a["isolating"] = True
+        with self.lock:                  # comprobar y marcar, juntos: dos avisos a la vez no lanzan dos aislamientos
+            if a.get("isolating"):
+                return
+            a["isolating"] = True
 
         def run():
             try:

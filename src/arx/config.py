@@ -2326,16 +2326,19 @@ def _lock_path(sdir: Path, name: str) -> Path:
 
 
 @contextlib.contextmanager
-def locked(name: str = "state", timeout: float | None = None):
+def locked(name: str = "state", timeout: float | None = None, where: Path | str | None = None, soft: bool = False):
     """Bloqueo exclusivo entre procesos y entre hilos sobre un fichero de estado (`flock`), reentrante en el mismo hilo
     y con espera máxima (`timeout`, por defecto LOCK_WAIT_S; al vencer, `LockTimeout`). rc12: abierto solo para leer
     (`flock` no necesita más): abierto para escribir, cada cierre era un «cerrado tras escribir» que despertaba al gate,
-    que vigila los discos de datos contra ransomware (la mitad de lo que Arx escribía en reposo)."""
+    que vigila los discos de datos contra ransomware (la mitad de lo que Arx escribía en reposo). `where`: el directorio
+    de otro estado (el del testigo) en vez del de Arx; el mismo para todos los procesos que escriben ese estado. `soft`:
+    para lo que se escribe con soft=True, si ni el fichero del cerrojo se puede crear (sin sitio, solo lectura), sigue
+    sin él: la escritura de después tampoco podrá hacerse."""
     if fcntl is None:
         yield
         return
     held = _held_locks()
-    sdir = state_dir()
+    sdir = Path(where) if where is not None else state_dir()
     key = (str(sdir), name)
     entry = held.get(key)
     if entry is not None:   # ya es de este hilo: solo se anida
@@ -2345,7 +2348,13 @@ def locked(name: str = "state", timeout: float | None = None):
         finally:
             entry[1] -= 1
         return
-    fd = os.open(_lock_path(sdir, name), os.O_RDONLY | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+    try:
+        fd = os.open(_lock_path(sdir, name), os.O_RDONLY | os.O_CREAT | getattr(os, "O_CLOEXEC", 0), 0o600)
+    except OSError:
+        if not soft:
+            raise
+        yield
+        return
     try:
         _acquire(fd, LOCK_WAIT_S if timeout is None else timeout, name)
     except BaseException:

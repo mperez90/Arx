@@ -36,6 +36,7 @@ def _keeper(secrets=None, prints=None, saved=None, unverified=False, unchecked=F
     k._state_unverified = unverified
     k._auth_recheck = {} if unchecked else None
     k.auth_seal = "ok"
+    k._persist_auth = lambda now=False: True        # nada al disco desde estas pruebas
     return k
 
 
@@ -138,6 +139,7 @@ class AFileThatIsGone(unittest.TestCase):
 class VerdictBeforeSeal(unittest.TestCase):
     def _k(self, after_check=None, handover=False):
         k = _keeper(unchecked=True)
+        del k._persist_auth                              # el de verdad (aquí no llega a escribir: se prueba eso)
         k._auth_recheck = {"counters": {}}
         k._auth_handover = handover
         k._auth_loaded = "same"
@@ -419,6 +421,165 @@ class TheGateLoopAndTheTPM(unittest.TestCase):
             self.assertEqual(calls, [], "dentro del plazo, no")
             k._recheck_auth(now=1000.0 + selfprotect.AUTH_RECHECK_S + 0.1)
         self.assertEqual(calls, [1])
+
+
+class TheRefusalIsSealedWhenItIsDecided(unittest.TestCase):
+    """P1 (rev-integra2): lo que no se toma por no tener referencia se sella al decidirlo, no solo en la memoria del gate:
+    el arranque siguiente, con el estado ya «ok», tampoco lo toma (hasta las 12 palabras)."""
+
+    def _k(self, persist_ok=True, **kw):
+        k = _keeper(**kw)
+        k.saved = []
+
+        def persist(now=False):
+            k.saved.append(json_copy(k.auth.get("totp_prints")))
+            return persist_ok
+        k._persist_auth = persist
+        return k
+
+    def test_every_enrolled_account_gets_the_locked_print_and_it_is_saved(self):
+        k = self._k(prints=[{"ana": "aa"}])
+        k._seal_locked()
+        locked = selfprotect.TOTP_PRINT_LOCKED
+        self.assertEqual(k.auth["totp_prints"][-1], {"ana": locked, "luis": locked})
+        self.assertEqual(k.saved, [k.auth["totp_prints"]])
+        k._seal_locked()
+        self.assertEqual(len(k.saved), 1, "ya sellado: nada más que guardar")
+
+    def test_without_accounts_there_is_nothing_to_seal(self):
+        k = self._k(accounts=())
+        k._seal_locked()
+        self.assertEqual((k.auth["totp_prints"], k.saved), ([], []))
+
+    def test_refusing_without_reference_seals_it(self):
+        k = self._k(saved={"ana": A})
+        k._revoke_with = lambda names: {}
+        with mock.patch("arx.accounts.snapshot", lambda **kw: {"accounts": {}, "secrets": {}, "doc": {}}):
+            k._totp_refuse({"ana"}, why="unverified")
+        self.assertTrue(k.saved)
+        self.assertEqual(set(k.auth["totp_prints"][-1].values()), {selfprotect.TOTP_PRINT_LOCKED})
+
+    def test_replaced_keeps_the_prints_it_has(self):
+        p = selfprotect._totp_prints({"ana": A})
+        k = self._k(prints=[p], saved={"ana": B})
+        k._revoke_with = lambda names: {}
+        with mock.patch("arx.accounts.snapshot", lambda **kw: {"accounts": {}, "secrets": {}, "doc": {}}):
+            k._totp_refuse({"ana"})
+        self.assertEqual(k.auth["totp_prints"], [p], "con referencia, las huellas que hay ya lo dicen")
+
+    def test_without_any_seed_in_sight_it_is_sealed_too(self):
+        k = self._k(unverified=True)
+        k._unverified_why = None
+        k._vouch_seeds()
+        self.assertEqual(set(k.auth["totp_prints"][-1]), {"ana", "luis"})
+
+    def test_not_before_the_verdict(self):
+        k = self._k(unverified=True, unchecked=True)
+        k._vouch_seeds()
+        self.assertEqual(k.saved, [])
+
+    def test_a_counter_born_above_one_seals_it_in_the_same_decision(self):
+        k = self._k()
+        k._auth_nv = 1
+        k._relearn_keys = lambda: None
+        k.sealed = {"verdict": "empty"}
+        with mock.patch("arx.tpmseal._nv_seen", lambda: 6):
+            k._first_counter([])
+        self.assertEqual(set(k.auth["totp_prints"][-1].values()), {selfprotect.TOTP_PRINT_LOCKED})
+
+    def test_if_it_cannot_be_saved_now_the_next_save_carries_it(self):
+        k = self._k(persist_ok=False)
+        k._seal_locked()
+        self.assertEqual(set(k.auth["totp_prints"][-1].values()), {selfprotect.TOTP_PRINT_LOCKED},
+                         "en memoria, para el guardado siguiente (en el disco sigue el estado que no se podía creer)")
+
+
+class EachPlaceAppliesTheRule(unittest.TestCase):
+    """j11-j13 (rev-integra2): la regla de las semillas en cada sitio donde el gate vuelve a mirar secrets.json: al
+    rechazar el fichero, al aplazarlo y al tomarlo tras comprobar el estado."""
+
+    def _disk(self, **sec):
+        return lambda **kw: {"accounts": {"ana": {}, "luis": {}}, "secrets": dict(sec), "doc": {}}
+
+    def test_refusing_the_file(self):
+        p = selfprotect._totp_prints({"ana": A, "luis": A})
+        k = _keeper({}, prints=[p])
+        k._revoke_with = lambda names: {}
+        with mock.patch("arx.accounts.snapshot", self._disk(ana=B, luis=A)):
+            k._totp_refuse({"ana"})
+        self.assertEqual(k.accts["secrets"], {"luis": A}, "la que casa, sí; la otra, no")
+
+    def test_deferring_the_file(self):
+        k = _keeper({}, unchecked=True)
+        with mock.patch("arx.accounts.snapshot", self._disk(ana=B)):
+            k._totp_defer({"luis": A})
+        self.assertEqual(k.accts["secrets"], {}, "sin veredicto, ninguna de secrets.json")
+
+    def test_taking_it_once_checked(self):
+        p = selfprotect._totp_prints({"ana": A, "luis": A})
+        k = _keeper({}, prints=[p])
+        k._held_pending = {"ana": A}
+        k.totp_wait, k.totp_wait_why = True, "unchecked"
+        k._totp_check = lambda held: True
+        with mock.patch("arx.accounts.snapshot", self._disk(ana=A, luis=B)), \
+                mock.patch.object(selfprotect, "_totp_ident", lambda: None):
+            k._totp_settle()
+        self.assertEqual(k.accts["secrets"], {"ana": A}, "la del fichero; la de luis no casa con su huella")
+
+
+from test_0112_cuentas_tpm_espera import _Waiting  # noqa: E402
+
+
+class AtStartAndWhenTheFileIsWritten(_Waiting):
+    """j10, j19, j15 (rev-integra2): al arrancar, una semilla de secrets.json para una cuenta con huella sellada solo
+    vale si casa con ella, y un fichero que falta habiendo huellas se dice; al escribir el fichero, la huella de una
+    cuenta que no va en él se conserva."""
+
+    def _written(self):
+        import json as _json
+        from arx import config, tpmseal
+        self.start()
+        self.k._sync_totp()
+        self.k.close()
+        tpmseal._keys.clear()
+        self.file = config.state_dir() / selfprotect.TOTP_FILE
+        self.assertTrue(_json.loads((config.state_dir() / "gate-auth.json").read_text()).get("totp_prints"))
+
+    def _secrets_json(self, name, seed):
+        from arx import config
+        s = config.load_secrets() or {}
+        s["accounts_totp"] = {**(s.get("accounts_totp") or {}), name: seed}
+        config.save_secrets(s)
+
+    def test_a_seed_that_does_not_match_its_print_is_not_taken_at_start(self):
+        self._written()
+        os.unlink(self.file)                     # sin el fichero, lo de secrets.json es lo único que hay para ella
+        self._secrets_json("mperez", A)
+        self.start()
+        self.assertEqual(self.k.auth_seal, "ok")
+        self.assertNotEqual(self.k.accts["secrets"].get("mperez"), A)
+
+    def test_a_file_that_is_gone_with_prints_sealed_is_said_at_start(self):
+        self._written()
+        os.unlink(self.file)
+        self.start()
+        self.assertIn("self_secrets_missing", [e["action"] for e in self.k.events])
+
+    def test_writing_the_file_keeps_the_print_of_an_account_that_is_not_in_it(self):
+        import json as _json
+        from arx import config
+        self.start()
+        self.k._sync_totp()
+        before = selfprotect._totp_prints({"luis": self.k.accts["secrets"]["luis"]})["luis"]
+        self.k.accts["secrets"].pop("luis")
+        self.k._sync_totp()
+        prints = _json.loads((config.state_dir() / "gate-auth.json").read_text())["totp_prints"]
+        self.assertEqual(prints[-1].get("luis"), before)
+
+
+def json_copy(x):
+    import json
+    return json.loads(json.dumps(x))
 
 
 if __name__ == "__main__":

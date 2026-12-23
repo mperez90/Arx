@@ -22,6 +22,7 @@ import subprocess
 
 from arx import config, runcmd
 from arx.i18n import tr
+from arx.modules import statsig
 from arx.textio import textlines
 
 MAX_RULES_BYTES = 2 * 1024 * 1024
@@ -450,7 +451,7 @@ _cache: dict = {"sig": None, "rules": []}
 
 def load_rules() -> list[Rule]:
     fs = files()
-    sig = [(f, os.stat(f).st_mtime_ns) for f in fs]
+    sig = [(f, statsig.settling_at(f)) for f in fs]
     if sig != _cache["sig"]:
         out = []
         for f in fs:

@@ -1894,8 +1894,14 @@ Recorre los pasos (Enter conserva lo que ya tienes) hasta **6) Alertas**:
 
 Si no llega ningún mensaje en 90 segundos (o el servidor no pudo llegar a Telegram), Arx dice `No llegó
 ningún mensaje: escribe el chat_id a mano.` Lo más sencillo es volver a ejecutar `sudo arx setup` y
-repetir el paso 3. Envía siempre ese primer mensaje **desde un chat privado con tu bot**, no desde un
-grupo: cualquiera del grupo podría usar el bot.
+repetir el paso 3. Ese primer mensaje puede salir de un chat privado con tu bot o de un grupo: Arx enseña quién lo
+escribió y manda a ese chat un código que tecleas en la terminal. En un grupo, las órdenes solo las atiende de quien
+autorices (más abajo, «Un grupo»); al actualizar desde una versión anterior con el chat en un grupo, Arx avisa una vez
+de que desde él aún no manda nadie y `arx status` y `arx doctor` dan la orden para autorizar a cada persona. Si el grupo
+pasa a supergrupo, Telegram le cambia el id: Arx sigue en el nuevo, lo dice, y `sudo arx setup` lo deja en la
+configuración. Solo sigue ese paso, de tu grupo a su supergrupo: lo que llegue de otro grupo no se lleva los avisos. Si
+`notify.telegram_api` apunta a una dirección `http://` (un proxy), `arx doctor` avisa: el token del bot y cada aviso
+irían sin cifrar.
 
 Si Arx dice `⚠ No pude comprobar ese token ahora (¿es correcto? ¿hay conexión?). Se guarda
 igualmente.`, el token está mal copiado o el servidor no llega a `api.telegram.org` (puerto 443 de
@@ -1950,6 +1956,24 @@ una clave nueva, y la anterior deja de valer.
 cuenta de subadmin dedicada que le ligues (`sudo arx account channel telegram <cuenta>`, sección 7.12), y el
 `<código>` es el que muestra el autenticador de esa cuenta. Mientras no ligues ninguna, el chat solo lee y endurece.
 La clave que se describe arriba es solo para los servidores que todavía usan la palabra de autorización.
+
+**El chat que se queda.** Cuando llega el mensaje, `arx setup` enseña quién lo escribió (su nombre, su usuario y su
+id de Telegram) y en qué chat, y manda a ese chat un código de 6 dígitos que hay que teclear en la terminal. Si no
+coincide, el chat no se guarda y se escribe a mano.
+
+**Un grupo.** Las alertas pueden ir a un grupo: llegan a todos sus miembros. Las órdenes y los botones, en cambio, solo
+los atiende Arx de quien esté autorizado:
+
+- Sin cuentas de Arx: los ids de Telegram de `channels.telegram_people`. Por omisión, quien escribió el mensaje en
+  `arx setup`; para añadir a alguien, `sudo arx config set channels.telegram_people <id>,<id>` (pide tu palabra).
+- Con cuentas: cada persona con su propia cuenta de subadmin, ligada a su id de Telegram:
+  `sudo arx account channel telegram <cuenta> --person <id>`. Sus códigos son los de su cuenta, y lo que hace queda a
+  su nombre. `--remove` deshace la ligadura.
+
+A quien escribe en el grupo sin estar autorizado, Arx le contesta (una vez al día) que lo puede autorizar quien
+administra el servidor, sin dar ningún id, y no hace nada más; `arx status` enseña quién fue y la orden exacta para
+autorizarlo. Los mensajes reenviados, los de un bot, los de un administrador anónimo y lo que publica un canal no son
+órdenes de nadie, y Arx no deja autorizar esas cuentas. En un chat privado no cambia nada: manda ese chat.
 
 Después vienen las preguntas del webhook y de la severidad (sección 5.1). Termina `arx setup`.
 
@@ -3269,7 +3293,16 @@ contenedor cuya imagen marcaste como inmutable, **lo que no traía la imagen**; 
 cualquier sitio vigilado. Una cuenta sin administración es la que no es root, no está en `sudo`, `wheel` ni `admin` y
 no recibe nada de sudoers: la de un empleado, la cuenta con shell de una aplicación, la cuenta cuya contraseña adivinó
 un bot. Lo calcula el guardián (grupos y sudoers, también las cuentas de LDAP o SSSD en cuanto entran) y el gate solo
-lee el resultado. **Las sesiones de administración (root, sudo,
+lee el resultado. Un servicio lo es esté en `system.slice`, en el slice de su plantilla o en uno propio
+(`Slice=web.slice`), y también cuenta para quién abre los ficheros sensibles, más abajo. Los de un slice propio tienen
+su semana de aprendizaje desde 0.1.2, si el gate ya impedía: 7 días del servidor encendido, diga lo que diga su reloj,
+en los que corre lo que ejecuten desde un sitio escribible. Lo que solo root pudo dejar ahí (el fichero y todos los
+directorios de encima son de root y nadie más puede escribir en ellos) se aprende y sigue corriendo. Lo demás, como un
+programa de `/tmp` o de un directorio donde escribe el servicio, es un hallazgo alto y espera por ti: acéptalo con
+`sudo arx accept <id>`, o con la línea `arx gate allow` que `sudo arx gate` enseña junto a la fecha. Al acabar la
+semana, lo que nadie aceptó se deniega. Un hash malicioso se deniega siempre. En `--unit`, un nombre es la unidad de
+este servidor; la de un sistema que corre dentro (LXC, nspawn) se escribe con la ruta de su cgroup, por ejemplo
+`--unit lxc.payload.web/system.slice/app.service`. **Las sesiones de administración (root, sudo,
 wheel) nunca estorban.** Una denegación es un hallazgo alto («bloqueado antes de correr»), con el servicio o la cuenta
 que lo intentó; en modo observar, uno bajo («el gate habría bloqueado»). En una cuenta es además un paso de su
 historia (sección 10.1): justo después de entrar desde un sitio nuevo, con una llave recién puesta, confirma una
@@ -3525,7 +3558,9 @@ mandan código**: en el servidor se convierten en una petición (sección 7.12) 
 lo que diga la consola. Al revés, **Confirmar** en la consola confirma una petición hecha desde Telegram y sí lleva un
 código de 6 dígitos: el de la cuenta de la consola en ese servidor, que el servidor comprueba una vez, con el permiso
 de esa cuenta para la acción. Una consola robada o comprometida puede pedir, pero no puede hacer que pase por sí sola
-nada que afloje. Bloquear una IP endurece y no pide código. Con `channels.loosen code`, Deshacer, Autorizar, Levantar y
+nada que afloje. Bloquear una IP endurece y no pide código; cada bloqueo pedido desde la consola se avisa también
+por los canales de ese servidor, y una consola que pide demasiados en una hora deja de poder hacerlo hasta que pase.
+Con `channels.loosen code`, Deshacer, Autorizar, Levantar y
 Silenciar llevan en su lugar el código de la cuenta de la consola y actúan en el acto. En un servidor sin cuentas
 llevan el código de 6 dígitos de ese servidor (`actions on` lo crea si no tiene), que el servidor comprueba con su
 propio secreto, una vez. Una petición que nadie recoge en 10 minutos caduca. Un código tecleado en la consola llega
