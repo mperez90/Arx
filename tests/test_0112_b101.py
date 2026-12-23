@@ -27,6 +27,10 @@ from arx.modules import execwatch, gate, opwrites, profile, selfprotect  # noqa:
 from _cuentas_fake import KEY, _Gate  # noqa: E402
 
 OPERATOR, OTHER_SESSION, SERVICE, CHILD = 4242, 5151, 6161, 7070
+# Los plazos del gate se miden con el reloj de verdad. Las pruebas de quién escribe les dan margen (en una máquina muy
+# cargada, leer el /proc de mentira ya puede pasar de 50 ms); las de los plazos usan los del producto.
+OPEN_BUDGET_S = opwrites.OPEN_BUDGET_S
+UNHURRIED_S = 30.0
 
 
 def fake_proc(root: str, pid: int, loginuid, sessionid, cgroup: str | None = None) -> None:
@@ -75,7 +79,8 @@ class _Tracked(unittest.TestCase):
                 (opwrites, "open_mode", lambda pid, key, proc="/proc": self.modes.get(pid, "replace")),
                 (opwrites, "_pidfd", lambda pid: -1),
                 (opwrites, "plainly_reading", lambda pid, proc="/proc": self.modes.get(pid, "replace") == "read"),
-                (opwrites, "_lease", lambda fd, on: not (on and self.writer_open))):
+                (opwrites, "_lease", lambda fd, on: not (on and self.writer_open)),
+                (opwrites, "OPEN_BUDGET_S", UNHURRIED_S)):
             p = mock.patch.object(obj, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -272,9 +277,10 @@ class TheGateSeesWhoWrites(_Tracked):
 
     def test_holding_an_open_never_goes_past_its_budget(self):
         def slow(pid, key, proc="/proc"):
-            time.sleep(opwrites.OPEN_BUDGET_S * 2)
+            time.sleep(OPEN_BUDGET_S * 2)
             return "write"
-        with mock.patch.object(opwrites, "open_mode", slow):
+        with mock.patch.object(opwrites, "OPEN_BUDGET_S", OPEN_BUDGET_S), \
+                mock.patch.object(opwrites, "open_mode", slow):
             self.opens(OPERATOR)
         self.assertEqual(self.t.pending, {})
 
@@ -396,11 +402,13 @@ class OpenMode(unittest.TestCase):
             seen.append(path)
             return opwrites.RUNNING if len(seen) == 1 else real(path)
         with mock.patch.object(opwrites, "_syscall", first_running):
-            self.assertEqual(self.mode(), "write")
+            # se vuelve a mirar: con margen, porque en una máquina cargada la primera lectura ya puede pasar de SETTLE_S
+            self.assertEqual(opwrites.open_mode(4242, self.key, self.proc, calls=self.CALLS, settle_s=UNHURRIED_S),
+                             "write")
         self.assertGreaterEqual(len(seen), 2)
         with mock.patch.object(opwrites, "_syscall", lambda path: opwrites.RUNNING):
             t = time.monotonic()
-            self.assertIsNone(self.mode())        # nunca dormido: no se sabe, y no se espera más de unos ms
+            self.assertIsNone(self.mode())        # nunca dormido: no se sabe, y no se espera más de unos ms (SETTLE_S)
             self.assertLess(time.monotonic() - t, 0.5)
 
     def test_a_thread_that_is_not_the_first_one_counts(self):
