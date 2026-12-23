@@ -187,12 +187,17 @@ jobs:
             fi
             grep -E "^(Ran |OK|✓ pruebas privadas: |✗ pruebas privadas: |▸ pública |✗ pública )" /tmp/suite.log
             echo "▸ el .rpm"
-            cd /home/t/arx && bash packaging/build-rpm.sh >/dev/null
+            cd /home/t/arx
+            bash packaging/build-rpm.sh >/dev/null
             dnf -y -q install dist/arx.noarch.rpm >/dev/null
-            rpm -q arx && arx --version && arx status >/dev/null && arx service status
+            rpm -q arx
+            arx --version
+            arx status >/dev/null
+            arx service status
             arx doctor > /tmp/doctor.txt || true   # sin servicio ni base: avisos, no es lo que se prueba
             grep -q "package (rpm)" /tmp/doctor.txt
-            dnf -y -q remove arx >/dev/null && ! rpm -q arx >/dev/null'
+            dnf -y -q remove arx >/dev/null
+            if rpm -q arx >/dev/null; then echo "✗ arx sigue instalado tras quitarlo"; exit 1; fi'
       - name: Seal the private log
         id: seal
         if: always() && env.ARX_PRIVATE_LOGS != ''
