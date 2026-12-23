@@ -251,6 +251,13 @@ def _inherited(efd: int, pid: int, root: str) -> dict | None:
     return {**hit[1], "exe": exe, "inherited": True, "_captured_ns": time.monotonic_ns()}
 
 
+def recent(pid: int) -> dict | None:
+    """La identidad del último exec de ese proceso, si hace un instante que lo hizo y era de un servicio (`unit`: la ruta de su
+    cgroup): vale también si ya terminó."""
+    hit = _identities.get(pid)
+    return dict(hit[1]) if hit and time.monotonic() - hit[0] <= IDENTITY_TTL_S else None
+
+
 LOADER_PREFIXES = ("ld-linux", "ld-musl", "ld.so", "ld64.so")
 
 

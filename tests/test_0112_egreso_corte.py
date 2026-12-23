@@ -18,7 +18,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 from _nft_kernel import Kernel  # noqa: E402
 
 from arx.ai import decisions  # noqa: E402
-from arx.modules import cutchain, guard, intrusion, nftnl, nftrules, profile, provenance, tablewatch  # noqa: E402
+from arx.modules import cutchain, execfanwatch, guard, intrusion, nftnl, nftrules, profile, provenance, tablewatch  # noqa: E402
 from arx.modules.response import confinement, nft  # noqa: E402
 
 WEB, DB = "system.slice/nginx.service", "system.slice/db.service"
@@ -480,12 +480,22 @@ class Repairs(unittest.TestCase):
             self.assertEqual(self.told([{**unit, "cgroup": cg}])["sev"], "high", cg)
 
     def test_which_unit_ran_it_according_to_systemd(self):
-        out = ("Id=firewalld.service\nExecStart={ path=/usr/sbin/firewalld ; pid=0 ; code=(null) }\n\n"
-               "Id=nftables.service\nExecStart={ path=/usr/sbin/nft ; pid=812 ; code=exited }\nExecReload={ path=/usr/sbin/nft ; pid=0 }\n")
-        with mock.patch.object(tablewatch.runcmd, "run", lambda *a, **k: mock.Mock(stdout=out)):
-            self.assertEqual(tablewatch._ran_by({812}), "nftables.service")
-            self.assertIsNone(tablewatch._ran_by({5}))
-            self.assertIsNone(tablewatch._ran_by({0}))
+        fw = ["Id=firewalld.service", "ExecStart={ path=/usr/sbin/firewalld ; pid=77 ; code=(null) }"]
+        nf = ["Id=nftables.service", "ExecStart={ path=/usr/sbin/nft ; pid=812 ; code=exited }", "ExecReload={ path=/usr/sbin/nft ; pid=0 }"]
+        for turn in (1, -1):   # systemd da `Id` lo primero o lo último, según la versión
+            out = "\n".join(["Id=ufw.service", "", *fw[::turn], "", *nf[::turn]])
+            with mock.patch.object(tablewatch.runcmd, "run", lambda *a, out=out, **k: mock.Mock(stdout=out)):
+                self.assertEqual(tablewatch._ran_by({812}), "nftables.service")
+                self.assertEqual(tablewatch._ran_by({5, 77}), "firewalld.service")
+                self.assertIsNone(tablewatch._ran_by({5}))
+                self.assertIsNone(tablewatch._ran_by({0}))
+
+    def test_who_already_ended_has_the_unit_of_its_exec(self):
+        ident = {"unit": "system.slice/nftables.service", "uid": 0, "start": 5}
+        with mock.patch.dict(execfanwatch._identities, {77: (time.monotonic(), ident), 78: (time.monotonic() - 9, ident)}, clear=True):
+            self.assertEqual(tablewatch.author(77, "nft", "/no-esta"), {"pid": 77, "name": "nft", "cgroup": "system.slice/nftables.service",
+                                                                        "unit": "nftables.service"})
+            self.assertEqual(tablewatch.author(78, "nft", "/no-esta"), {"pid": 78, "name": "nft"})     # el pid ya puede ser de otro
 
     def test_the_thread_repairs_on_the_notice_and_wakes_the_guard(self):
         ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)

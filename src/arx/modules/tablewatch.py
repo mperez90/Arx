@@ -24,7 +24,7 @@ import threading
 import time
 
 from arx import runcmd
-from arx.modules import cutchain, vitals
+from arx.modules import cutchain, execfanwatch, vitals
 from arx.textio import textlines
 
 POLL_S = 5.0
@@ -101,6 +101,8 @@ def author(pid: int, name: str, proc: str = "/proc") -> dict:
     except OSError:   # ya terminó
         pass
     cg = next((ln[3:].strip("/") for ln in textlines(read("cgroup")) if ln.startswith("0::")), "")
+    if not cg:   # ya terminó: el de su exec, si era de un servicio
+        cg = (execfanwatch.recent(pid) or {}).get("unit") or ""
     if cg:
         out["cgroup"] = cg
         m = re.search(r"([^/]+\.(?:service|scope))(?:/|$)", cg)
@@ -283,12 +285,14 @@ def _ran_by(pids: set[int]) -> str | None:
                        capture_output=True, text=True, timeout=10)
     except (OSError, subprocess.TimeoutExpired):
         return None
-    unit = None
-    for line in textlines(r.stdout or ""):
+    unit, mine = None, False   # un bloque por unidad, separados por una línea vacía; dentro, el orden lo elige systemd
+    for line in (*textlines(r.stdout or ""), ""):
         name, _, value = line.partition("=")
         if name == "Id":
             unit = value.strip()
-        elif any(int(p) in pids for p in re.findall(r"\bpid=(\d+)", value) if int(p)):
+        elif name:
+            mine = mine or any(int(p) in pids for p in re.findall(r"\bpid=(\d+)", value) if int(p))
+        elif mine:
             return unit
     return None
 
