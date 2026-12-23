@@ -845,6 +845,22 @@ class TheGateVouchesForTheReason(_Signed):
         with mock.patch.object(selfprotect, "systemd_jobs", lambda run=None: [("arx.service", "restart")]):
             self.assertIs(self.stop("restart")["add"]["vouched"], True)
 
+    def test_an_upgrade_is_the_one_the_guardian_announced(self):
+        with mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": True):
+            self.k.cfg = {"protect": {"enabled": False}}
+            self.assertIs(self.stop("upgrade")["add"]["vouched"], True)
+            self.k.cfg = {"protect": {"enabled": True}}
+            self.assertIs(self.stop("upgrade")["add"]["vouched"], False)
+            self.k.unlocked_until = time.time() + 300
+            self.assertIs(self.stop("upgrade")["add"]["vouched"], True)
+            self.k.unlocked_until = 0
+            self.k.package_stop_until = time.monotonic() + 60
+            self.assertIs(self.stop("upgrade")["add"]["vouched"], True)
+        with mock.patch.object(selfprotect, "package_transaction", lambda proc="/proc": False):
+            self.k.package_stop_until = 0.0
+            self.k.cfg = {"protect": {"enabled": False}}
+            self.assertIs(self.stop("upgrade")["add"]["vouched"], False)
+
     def test_a_pause_another_command_carried_is_not_vouched_for(self):
         pause = {"since": time.time() - 5, "until": time.time() + 600, "reason": "x"}
         self.pid = CLI

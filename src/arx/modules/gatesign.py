@@ -679,8 +679,7 @@ class Signer:
             if why == "uninstall":
                 return "removed" in add
             if why == "upgrade":
-                return k is not None and (time.monotonic() < float(getattr(k, "package_stop_until", 0.0) or 0.0)
-                                          or bool(selfprotect.package_transaction()))
+                return k is not None and self._upgrade_stop(k)
             if why == "memory":
                 m = getattr(k, "mem_restart", None) or {}
                 seen = float(getattr(k, "mem_confirmed_at", 0.0) or 0.0)
@@ -697,6 +696,18 @@ class Signer:
         except Exception:  # noqa: BLE001 - lo que no se puede comprobar no se avala
             return False
         return False
+
+    @staticmethod
+    def _upgrade_stop(k) -> bool:
+        """A stop for the package of Arx: the one the guardian announced when it left for it (package_stop). Without
+        self-protection, or with the window an account opened, the guardian leaves without announcing it: then a
+        transaction of the package of Arx in progress is enough."""
+        from arx.modules import selfprotect
+        if time.monotonic() < float(getattr(k, "package_stop_until", 0.0) or 0.0):
+            return True
+        free = not selfprotect.settings(getattr(k, "cfg", None))["enabled"] or \
+            float(getattr(k, "unlocked_until", 0) or 0) > time.time()
+        return free and bool(selfprotect.package_transaction())
 
     def _remember_pause(self, pause: dict) -> None:
         self.pause = pause
