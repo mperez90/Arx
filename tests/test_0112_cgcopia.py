@@ -248,6 +248,68 @@ class TheGatesUnit(_Tree):
         self.assertIn("SystemCallErrorNumber=EPERM", lines)
 
 
+MOUNT_CALLS = {"mount", "umount", "umount2", "fsopen", "fsconfig", "fsmount", "fspick", "move_mount", "pivot_root",
+               "open_tree", "mount_setattr"}
+UNIFIED = {428: "open_tree", 429: "move_mount", 430: "fsopen", 431: "fsconfig", 432: "fsmount", 433: "fspick",
+           442: "mount_setattr"}
+BY_ARCH = {"x86_64": {155: "pivot_root", 165: "mount", 166: "umount2", **UNIFIED},
+           "aarch64": {41: "pivot_root", 40: "mount", 39: "umount2", **UNIFIED}}
+
+
+def _mount_calls_in_code() -> dict[str, set]:
+    """De todo el código de Arx, las llamadas de montaje que hace: por su nombre (libc.mount, libc.umount2…), por su
+    número en syscall() (una constante del módulo) y por su número en una tabla por arquitectura."""
+    used: dict[str, set] = {}
+    for path in sorted(SRC.rglob("*.py")):
+        if path.name.startswith("locale_"):
+            continue
+        tree = ast.parse(path.read_text(encoding="utf-8"))
+        consts = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign):
+                targets = node.targets[0].elts if isinstance(node.targets[0], ast.Tuple) else node.targets
+                values = node.value.elts if isinstance(node.value, ast.Tuple) else [node.value]
+                for t, v in zip(targets, values):
+                    if isinstance(t, ast.Name) and isinstance(v, ast.Constant) and type(v.value) is int:
+                        consts[t.id] = v.value
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Call):
+                f = node.func
+                name = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else None
+                if name in MOUNT_CALLS:
+                    used.setdefault(name, set()).add(path.name)
+                if name == "syscall" and node.args:
+                    a = node.args[0]
+                    if isinstance(a, ast.Call) and a.args:
+                        a = a.args[0]
+                    nr = a.value if isinstance(a, ast.Constant) else consts.get(a.id) if isinstance(a, ast.Name) else None
+                    if type(nr) is int and nr in UNIFIED:
+                        used.setdefault(UNIFIED[nr], set()).add(path.name)
+            if isinstance(node, ast.Dict):
+                for k, v in zip(node.keys, node.values):
+                    arch = k.value if isinstance(k, ast.Constant) else None
+                    if arch not in BY_ARCH:
+                        continue
+                    for c in ast.walk(v):
+                        if isinstance(c, ast.Constant) and type(c.value) is int and c.value in BY_ARCH[arch]:
+                            used.setdefault(BY_ARCH[arch][c.value], set()).add(path.name)
+    return used
+
+
+class TheMountCallsTheCodeMakes(unittest.TestCase):
+    """El filtro de la unidad del gate no se queda corto ni sobra: las llamadas de montaje del código son exactamente
+    estas, y ninguna de las que la unidad niega."""
+
+    def test_exactly_these_and_none_denied(self):
+        used = _mount_calls_in_code()
+        self.assertEqual(set(used), {"mount", "umount2", "open_tree", "mount_setattr"}, used)
+        self.assertEqual(used["open_tree"] | used["mount_setattr"], {"cgroupfs.py"})
+        lines = _service_lines(gate.unit_text("/usr/bin/arx"))
+        denied = set(next(x for x in lines if x.startswith("SystemCallFilter=~")).split("~", 1)[1].split())
+        self.assertFalse(denied & set(used), denied & set(used))
+        self.assertEqual(denied, MOUNT_CALLS - set(used) - {"umount"})   # umount: en estas arquitecturas no hay
+
+
 class WhoTouchesTheWritableCopy(unittest.TestCase):
     """Guardiana: la copia de escritura solo la abre open_limit_files, y solo la usan _keep_limits y el hilo de los
     topes (que la pasan a keep_own_limits y HeldSliceLimits). Ningún otro módulo la nombra."""
