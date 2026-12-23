@@ -60,6 +60,7 @@ class FakeNft:
         self.loaded: list = []             # texto de cada `nft -f`
         self.declared_sets: list = []      # lo que Arx ha ido creando: el listado de la tabla lo refleja
         self.chains: dict = {}
+        self.hooks: dict = {}              # la primera línea de una cadena base, como la lista nft
         self.fail_lists = False
         self.after_list: dict = {}         # set → elementos que el kernel anota justo después de listarlo
         self.fail_batch_delete = False
@@ -70,7 +71,7 @@ class FakeNft:
         out += [f"\tset {name} {{\n\t}}" for name in self.declared_sets]
         for name, rules in self.chains.items():
             out.append(f"\tchain {name} {{")
-            out += [f"\t\t{rule}" for rule in rules]
+            out += [f"\t\t{rule}" for rule in (*self.hooks.get(name, ()), *rules)]
             out.append("\t}")
         return "\n".join(out) + "\n}\n"
 
@@ -127,6 +128,8 @@ class FakeNft:
                 parts = line.split()
                 if parts[:2] == ["flush", "chain"] or parts[:2] == ["add", "chain"]:
                     self.chains[parts[4]] = [] if parts[0] == "flush" else self.chains.get(parts[4], [])
+                    if "{" in parts:
+                        self.hooks[parts[4]] = [line.partition("{")[2].rpartition("}")[0].strip()]
                 if parts[1:2] == ["rule"] and parts[0] in ("insert", "add") and len(parts) > 5:
                     chain = self.chains.setdefault(parts[4], [])
                     chain.insert(0 if parts[0] == "insert" else len(chain), " ".join(parts[5:]))

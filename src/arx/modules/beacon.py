@@ -43,6 +43,7 @@ import collections
 import ipaddress
 import math
 import os
+import re
 import socket
 import struct
 import threading
@@ -58,7 +59,8 @@ SETS_FWD = ("beaconf4", "beaconf6")
 SETS_WATCH = ("beaconw4", "beaconw6")
 SETS_BYTES = ("beaconb4", "beaconb6")
 SETS_KUBE = ("beaconk4", "beaconk6")   # ronda 3 (O13): los pods con hostNetwork, con el nivel 3 del cgroup (su pod)
-RULES_TAG = "arx-beacon-3"     # las reglas de ahora se reconocen por su comentario; las de antes se cambian
+NESTED = "nested2"   # los slices de nivel 2 con los servicios un nivel más abajo (`cgnames.nests`)
+RULES_TAG = "arx-beacon-4"     # las reglas de ahora se reconocen por su comentario; las de antes se cambian
 SET_TIMEOUT = "20m"
 SET_SIZE = 16384
 SKIP_PORTS = frozenset({53, 67, 68, 123, 137, 138, 853, 1900, 5353, 5355})
@@ -621,7 +623,7 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
         return [], [], []
     _state["analyzed"] = now
     now_min = int(now // 60)
-    known = set(known or ())
+    known = Known(known or ())
     told = _state["told"]
     for k in [k for k, t in told.items() if now - t > TELL_EVERY_S]:
         told.pop(k, None)
@@ -681,7 +683,7 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
         r = results[key]
         if not r["timing"]:
             continue
-        if key[0] == "out" and r["cv"] is None and _item(who, dst, port) not in known:
+        if key[0] == "out" and r["cv"] is None and not known.has(who, user, dst, port):
             # pasó la prueba de tiempo: el tamaño se mide de cerca (lo de un servicio, sin quitarles el sitio a las cuentas)
             (watch_units if who.startswith("unit:") else watch).append((key[1], dst, port))
         if r["passed"] < 2:
@@ -868,11 +870,32 @@ def _item(who: str, dst: str, port: int) -> str:
     return f"{who}|{_dest_name(dst) if dst != '*' else '*'}|{port}"
 
 
+_INSTANCE = re.compile(r"^(unit:[^|@]+@)[^|]+(\.service\|)")
+
+
+class Known(frozenset):
+    """Lo aprendido y lo aceptado. Lo de una instancia de una plantilla vale para las demás: es el mismo programa, y una nueva
+    no es noticia por hacer lo que hacen todas."""
+
+    def __new__(cls, items=()):
+        got = super().__new__(cls, items)
+        got.kin = {t for i in got if (t := _INSTANCE.sub(r"\1\2", str(i))) != i}
+        return got
+
+    def like(self, item: str) -> bool:
+        return item in self or _INSTANCE.sub(r"\1\2", item) in self.kin
+
+    def has(self, who: str, user: str | None, dst: str, port) -> bool:
+        # antes las instancias se contaban juntas, a nombre de su cuenta: lo que se aprendió o aceptó así sigue valiendo
+        return self.like(_item(who, dst, port)) or \
+            bool(_INSTANCE.match(f"{who}|")) and _item(f"uid:{user}", dst, port) in self
+
+
 def _finding(learning, known, told, now, key, who, label, user, dst, port, r, eyes: _Eyes | None = None,
              path: str | None = None):
     from arx.i18n import tr
     item = _item(who, dst, port)
-    if item in known:
+    if known.has(who, user, dst, port):
         return None
     rotating = r.get("rotating")
     group = r.get("group")
@@ -885,7 +908,7 @@ def _finding(learning, known, told, now, key, who, label, user, dst, port, r, ey
         # de que Arx empezara a mirarlo, se aprende mientras se aprende (la base, o los primeros días del servicio)
         ip = r.get("ip") or (rotating[0] if rotating else dst)
         named = not r.get("literal") and not rotating and not _bad_reputation(ip)
-        if named and (f"{who}|{ANY}|{port}" in known or
+        if named and (known.like(f"{who}|{ANY}|{port}") or
                       sum(k.startswith(f"{who}|") and k.endswith(f"|{port}") for k in known) >= MANY_KNOWN):
             return None   # un proxy o un monitor (aceptado como tal, o por lo que se le aprendió): uno más no es noticia
         if egressbook.said(item, now):
@@ -1076,14 +1099,19 @@ def rules_text(present: str, cgroup_key: bool = True, kube: str | None = None) -
     from arx.modules.netcover import rule_handles
     lines = []
     cg = " . socket cgroupv2 level 2" if cgroup_key else ""
+    # (a quién toca cada regla, con qué cgroup lo cuenta): el nivel 2; y en los slices de las instancias, el 3
+    ways = [(f"socket cgroupv2 level 2 != @{NESTED} ", cg), (f"socket cgroupv2 level 2 @{NESTED} ", " . socket cgroupv2 level 3")] \
+        if cgroup_key else [("", "")]
     tag = f'comment "{RULES_TAG}{"c" if cgroup_key else "n"}"'
     counting = [(c, h, t) for c, h, t in rule_handles(present, lambda t: any(f"@{n} " in t for n in (*SETS_OUT, *SETS_FWD)))
                 if c in ("output", "forward")]
-    ok = sum(tag in t for _c, _h, t in counting) == len(counting) == 16 and \
+    ok = sum(tag in t for _c, _h, t in counting) == len(counting) == 8 + 8 * len(ways) and \
         all(sensorcap.present(present, n) for n in ("beacon", "beaconf4", "beaconf6"))
     if not ok:
         lines += [f"delete rule inet arx {c} handle {h}" for c, h, _t in counting]
     count_out, count_fwd = [], {"4": [], "6": []}   # lo que anota cada cadena con límites, detrás de ellos
+    if cgroup_key and f"set {NESTED} " not in present:
+        lines.append(f"add set inet arx {NESTED} {{ typeof socket cgroupv2 level 2; }}")
     for fam, ng, nets in (("ip", NG_SETS[0], NONGLOBAL4), ("ip6", NG_SETS[1], NONGLOBAL6)):
         if f"set {ng} " not in present:
             lines.append(f"add set inet arx {ng} {{ type {'ipv4_addr' if fam == 'ip' else 'ipv6_addr'}; flags interval; "
@@ -1105,13 +1133,13 @@ def rules_text(present: str, cgroup_key: bool = True, kube: str | None = None) -
             nf = f"meta nfproto ipv{v} meta l4proto"
             for proto, extra in (("tcp", ""), ("udp", "udp dport 443 ")):
                 head = f"ct state new meta l4proto {proto} {fam} daddr != @{ng} {extra}"
-                out_key = f"meta skuid{cg} . {fam} daddr . {proto} dport"
                 fwd_key = f"{fam} saddr . {fam} daddr . {proto} dport"
-                for chain, key, cset, cap in (("output", out_key, out_set, "cap_beacon"),
-                                              ("forward", fwd_key, fwd_set, f"cap_beaconf{v}")):
-                    lines.append(f"add rule inet arx {chain} {head}{key} @{cset} update @{cset} {{ {key} counter }} {tag}")
-                    lines.append(f"add rule inet arx {chain} {head}{key} != @{cset} jump {cap} {tag}")
-                count_out.append(f"{nf} {proto} update @{out_set} {{ {out_key} counter }}")
+                out_keys = [(whose, f"meta skuid{at} . {fam} daddr . {proto} dport") for whose, at in ways]
+                for chain, whose, key, cset, cap in (*(("output", w, k, out_set, "cap_beacon") for w, k in out_keys),
+                                                     ("forward", "", fwd_key, fwd_set, f"cap_beaconf{v}")):
+                    lines.append(f"add rule inet arx {chain} {head}{whose}{key} @{cset} update @{cset} {{ {key} counter }} {tag}")
+                    lines.append(f"add rule inet arx {chain} {head}{whose}{key} != @{cset} jump {cap} {tag}")
+                count_out += [f"{nf} {proto} {whose}update @{out_set} {{ {key} counter }}" for whose, key in out_keys]
                 count_fwd[v].append(f"{nf} {proto} update @{fwd_set} {{ {fwd_key} counter }}")
         k_set = SETS_KUBE[fam == "ip6"]
         if kube and cgroup_key and f"set {k_set} " not in present:

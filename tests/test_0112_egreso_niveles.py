@@ -62,12 +62,14 @@ class Rules(unittest.TestCase):
                 self.assertIn(needle, text)
             self.assertNotIn(" drop ", text)
             for fam in ("4", "6"):                                             # y el corte, en su cadena y su propia regla
-                note, count, cut = cutchain.deny(level, fam)
-                self.assertIn(f"add @denied{fam} {{", note)
-                self.assertIn("limit rate 20/minute", note)
-                self.assertIn('counter name "cap_denied"', count)
-                self.assertEqual(cut, f"socket cgroupv2 level {level} @watched2 {cutchain.key(level, fam)} != @ok{fam} drop")
-                self.assertTrue({note, count, cut} <= set(cutchain.rules()))
+                three = cutchain.deny(level, fam)
+                for (note, count, cut), mine in ((three[:3], f"!= @ok{fam}"), (three[3:], f"@barred{fam}")):   # fuera, o quitado
+                    self.assertIn(f"add @denied{fam} {{", note)
+                    self.assertIn("limit rate 20/minute", note)
+                    self.assertIn('counter name "cap_denied"', count)
+                    self.assertEqual(cut, f"socket cgroupv2 level {level} @watched2 {cutchain.key(level, fam)} {mine} drop")
+                    self.assertTrue(all(f"{mine} " in r for r in (note, count)))
+                self.assertTrue(set(three) <= set(cutchain.rules()))
 
     def test_another_slice_at_level_two_only_needs_what_it_learns(self):
         rules = profile._level_rules(2)
@@ -80,7 +82,7 @@ class Rules(unittest.TestCase):
         loaded = []
         with mock.patch.object(profile, "_nft_script", lambda text: loaded.append(text) or True):
             self.assertTrue(profile._egress_push_rules(out, ["ct", "state", "new"]))
-        self.assertEqual(sum(t.count("@watched2") for t in loaded if "arxegr" in t), 2)
+        self.assertEqual(sum(t.count("@watched2") for t in loaded if "arxegr" in t), 4)
 
     def test_dns_and_volume_look_at_the_level_of_each_service(self):
         text = dnswatch.rules_text([WEB, PG15])
@@ -121,6 +123,23 @@ class Kinds(unittest.TestCase):
         self.assertFalse(self.same("w@1.service", "w@2.service", args="/usr/bin/x -c /etc/x/{i}.conf"))
         self.assertFalse(self.same("w@1.service", "w@2.service", user=("u1", "u2")))
         self.assertFalse(self.same("w@1.service", "w@2.service", args=("/usr/bin/x", "/usr/bin/y")))
+
+    def test_the_same_command_from_another_package_is_another_kind(self):
+        a, b, c = (f"system.slice/system-w.slice/w@{i}.service" for i in (1, 2, 3))
+        subjects = {a: {"package": "w"}, b: {"package": "w"}}
+        with mock.patch.object(profile, "_kinds", lambda paths: dict.fromkeys(paths, "ExecStart=/usr/bin/w")):
+            self.assertEqual(profile._alike([a, b], subjects), [[a, b]])
+            for other in ("otro", None):
+                self.assertEqual(profile._alike([a, b], {**subjects, b: {"package": other}}), [[a], [b]], other)
+            self.assertEqual(profile._alike([a, b, c], subjects, {c: {"package": "otro"}}), [[a, b], [c]])   # y la que aún no es sujeto
+            self.assertEqual(profile._alike([a, b, c], subjects, {c: {"package": "w"}}), [[a, b, c]])
+
+    def test_common_is_what_two_do_or_a_person_accepted(self):
+        for key in profile._SHARED_LISTS:
+            kin = [{key: ["/a", "/b", "/b"]}, {key: ["/a", "/c"]}, {key: ["/d"], "accepted": {key: ["/d"]}}, {}]
+            self.assertEqual(sorted(profile._common(kin)[key]), ["/a", "/d"], key)               # «/b» dos veces es de una sola
+        for key in profile._SHARED_OPEN:
+            self.assertEqual([profile._common([{key: True}, {key: x}])[key] for x in (True, False)], [True, False], key)
 
     def test_an_escaped_name_is_the_same_name(self):
         self.assertTrue(self.same("vpn@my\\x2dvpn.service", "vpn@otra.service", args=("/usr/sbin/vpn my-vpn", "/usr/sbin/vpn otra")))
@@ -186,6 +205,26 @@ class Sweeping(_Sweeps):
         self.sweep(10 * 86400 + STEP)
         self.assertIn(PG15, self.pinned)
         self.assertIn(APP, self.pinned)
+
+    def test_now_and_then_the_kernel_keeps_only_what_is_in_its_lists(self):
+        looked = []
+        with mock.patch.object(self.p, "_drop_leftover", lambda path, s: looked.append(path) or 0):
+            for self.enforce in (False, True):
+                self.p._save({})
+                self.running = [WEB, PG15, APP]
+                self.sweep(0)
+                self.sweep(10 * 86400 + STEP)
+                self.cgroup_ids["system.slice/nuevo.service"] = "400"                          # y uno que aún se observa
+                self.running = [WEB, PG15, APP, "system.slice/nuevo.service"]
+                self.sweep(10 * 86400 + 2 * STEP)
+                looked.clear()
+                at = 10 * 86400 + 3 * STEP
+                times = []
+                for i in range(2 * self.p.HOUSEKEEPING_EVERY_S // STEP):
+                    before = len(looked)
+                    self.sweep(at + i * STEP)
+                    times.append(set(looked[before:]))
+                self.assertEqual([t for t in times if t], [{WEB, PG15, APP}] * 2 if self.enforce else [])
 
     def test_the_rules_of_a_level_are_loaded_once(self):
         for i in range(20):
@@ -457,13 +496,22 @@ class Accepting(unittest.TestCase):
         gone = []
         raws = {n: [{"key": (201).to_bytes(8, sys.byteorder), "key_end": None}, {"key": (200).to_bytes(8, sys.byteorder),
                                                                                  "key_end": None}]
-                for n in ("watched2", "watched_obs", "seen_ports", "deep")}
+                for n in ("watched2", "watched_obs", "seen_ports", "deep", "nested2")}
+        listed = {n: [{"key": (i).to_bytes(8, "big") + b"\0" * (12 if n.endswith("4") else 24), "key_end": None} for i in (201, 200)]
+                  for n in ("ok4", "ok6", "barred4", "barred6")}
+        raws.update(listed)
         with mock.patch.object(profile, "_nl_elements", lambda n: raws.get(n, [])), \
                 mock.patch.object(profile, "_live_cgroups", lambda fresh=False: live), \
                 mock.patch.object(nftnl, "delete_elements", lambda n, keys: gone.append((n, keys)) or []):
             profile._cleanup_dead()
         self.assertEqual({n for n, _k in gone}, set(raws))
-        self.assertTrue(all(k == [(201).to_bytes(8, sys.byteorder)] for _n, k in gone))
+        self.assertTrue(all([x[:8] for x in k] == [(201).to_bytes(8, "big" if n in listed else sys.byteorder)] for n, k in gone))
+        asked = []                                                                             # sin netlink: solo por lo que suele tener algo
+        with mock.patch.object(profile, "_nl_elements", lambda n: None), mock.patch.object(profile, "_live_cgroups", lambda fresh=False: live), \
+                mock.patch.object(profile, "_elements", lambda n: asked.append(n) or []), \
+                mock.patch.object(profile, "_nft_out", lambda *a: asked.append(a[-1]) or ""):
+            profile._cleanup_dead()
+        self.assertEqual(asked, ["ok4", "ok6", "watched2", "watched_obs", "seen_ports", "deep"])
 
 
 if __name__ == "__main__":

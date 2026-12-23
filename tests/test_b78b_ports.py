@@ -274,7 +274,7 @@ class OldRuleReplacementTests(_Ports):
         self.sweep(0)
         self.assertIn("tcp dport 9999 accept # una regla ajena en la misma cadena", self.fake.chains["output"])
         self.assertEqual([r for r in self.fake.chains["output"] if "@watched2" in r and "prefix" not in r], [])
-        self.assertEqual(sum(" drop " in r for r in self.fake.chains["cut"]), 2 * len(cutchain.LEVELS))
+        self.assertEqual(sum(" drop " in r for r in self.fake.chains["cut"]), 4 * len(cutchain.LEVELS))
 
     def test_it_is_idempotent_nothing_more_happens_in_later_sweeps(self):
         self.sweep(0)

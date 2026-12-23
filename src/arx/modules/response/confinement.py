@@ -639,9 +639,9 @@ def boot_restore() -> str:
         vitals.swallowed("response.boot_restore", _err)
         confined = broken
     try:   # 0.1.2 · egreso: la cadena que corta a los servicios vigilados, antes de que arranque el primero
-        from arx.modules import cutchain, profile
+        from arx.modules import cutchain
         if os.path.exists(cutchain.path()):
-            profile._nft_script(cutchain.text())
+            cutchain.lay()
     except Exception as _err:  # noqa: BLE001 - cada servicio la vuelve a poner al arrancar
         vitals.swallowed("response.boot_restore", _err)
     msg = tr("containment back in the kernel: {blocks} · confinements: {confined}", blocks=blocks, confined=confined)

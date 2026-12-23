@@ -235,13 +235,19 @@ class Findings(unittest.TestCase):
         key, key6 = "meta skuid . socket cgroupv2 level 2 . ip daddr . tcp dport", "ip6 saddr . ip6 daddr . tcp dport"
         head, head6 = "ct state new meta l4proto tcp ip daddr != @beacon_ng4", "ct state new meta l4proto tcp ip6 daddr != @beacon_ng6"
         # lo ya anotado se cuenta siempre; un destino nuevo pasa por los límites de su cuenta y entonces se anota
-        self.assertIn(f"output {head} {key} @beacon4 update @beacon4 {{ {key} counter }}", text)
-        self.assertIn(f"output {head} {key} != @beacon4 jump cap_beacon", text)
-        self.assertIn(f"cap_beacon_n meta nfproto ipv4 meta l4proto tcp update @beacon4 {{ {key} counter }}", text)
+        # y las instancias de una plantilla, que comparten el nivel 2, por el 3
+        inst = "meta skuid . socket cgroupv2 level 3 . ip daddr . tcp dport"
+        for whose, k in (("socket cgroupv2 level 2 != @nested2", key), ("socket cgroupv2 level 2 @nested2", inst)):
+            self.assertIn(f"output {head} {whose} {k} @beacon4 update @beacon4 {{ {k} counter }}", text)
+            self.assertIn(f"output {head} {whose} {k} != @beacon4 jump cap_beacon", text)
+            self.assertIn(f"cap_beacon_n meta nfproto ipv4 meta l4proto tcp {whose} update @beacon4 {{ {k} counter }}", text)
+        self.assertIn("add set inet arx nested2 { typeof socket cgroupv2 level 2; }", text)
+        self.assertNotIn("nested2", beacon.rules_text("", False))
         self.assertIn(f"forward {head6} {key6} != @beaconf6 jump cap_beaconf6", text)
         self.assertIn(f"cap_beaconf6_n meta nfproto ipv6 meta l4proto tcp update @beaconf6 {{ {key6} counter }}", text)
         # S11 (QUIC/UDP); ronda 3 (O-N6): solo al 443, para que TURN, WebRTC o BitTorrent no llenen el set
-        self.assertIn("meta l4proto udp ip daddr != @beacon_ng4 udp dport 443 meta skuid", text)
+        self.assertIn("meta l4proto udp ip daddr != @beacon_ng4 udp dport 443 socket cgroupv2 level 2 != @nested2 meta skuid", text)
+        self.assertIn("meta l4proto udp ip daddr != @beacon_ng4 udp dport 443 meta skuid", beacon.rules_text("", False))
         self.assertIn("delete rule inet arx output handle", beacon.rules_text(listing(beacon.rules_text("", False))))
         self.assertIn("add set inet arx beacon_ng4 { type ipv4_addr; flags interval; elements = { 0.0.0.0/8, "
                       "10.0.0.0/8,", text)
@@ -353,7 +359,7 @@ class Findings(unittest.TestCase):
         self.assertFalse(any(f["target"].get("rotating") for f in found))
         # y un latido de contenedor nunca es «una IP que nadie resolvió» (su DNS va por FORWARD): no sale alto
         r = beacon.tests({"m": list(range(0, 300, 5)), "c": [1] * 60, "b": [500.0] * 10}, int(NOW // 60))
-        f = beacon._finding(False, set(), {}, NOW, ("fwd", "172.17.0.6", C2, 443), "image:acme/api", "x", None, C2,
+        f = beacon._finding(False, beacon.Known(), {}, NOW, ("fwd", "172.17.0.6", C2, 443), "image:acme/api", "x", None, C2,
                             443, r)
         self.assertEqual((f["sev"], f["target"]["literal_ip"]), ("med", False))
 

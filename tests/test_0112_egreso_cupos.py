@@ -131,7 +131,7 @@ class Limits(unittest.TestCase):
     def test_every_sensor_jumps_to_its_chain_only_for_what_is_not_noted_yet(self):
         text = beacon.rules_text("") + netnew.rules_text("") + flowwatch.rules_text("")
         jumps = [ln for ln in text.split("\n") if " jump cap_" in ln]
-        self.assertEqual(len(jumps), 8 + 2 + 2)
+        self.assertEqual(len(jumps), 12 + 2 + 2)
         for ln in jumps:
             self.assertRegex(ln, r"!= @(beacon|beaconf|seen_new|quicp)[46] jump cap_")
         order = text.split("\n")

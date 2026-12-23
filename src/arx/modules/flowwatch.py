@@ -33,11 +33,12 @@ from array import array
 from arx.modules import vitals
 from arx.textio import textlines
 
-NETLINK_SOCK_DIAG, SOCK_DIAG_BY_FAMILY = 4, 20
-NLM_F_REQUEST, NLM_F_DUMP = 0x1, 0x300
+NETLINK_SOCK_DIAG, SOCK_DIAG_BY_FAMILY, SOCK_DESTROY = 4, 20, 21
+NLM_F_REQUEST, NLM_F_ACK, NLM_F_DUMP = 0x1, 0x4, 0x300
 NLMSG_ERROR, NLMSG_DONE = 2, 3
 INET_DIAG_INFO, INET_DIAG_MARK, INET_DIAG_CGROUP_ID = 2, 15, 21
 TCP_ESTABLISHED = 1
+TCP_OPEN = 1 << 1 | 1 << 2 | 1 << 4 | 1 << 5 | 1 << 8   # abriéndose, abierta o cerrándose con datos por salir
 _MSG = struct.Struct("=BBBB2s2s16s16sI8sIIIII")   # inet_diag_msg (72 bytes)
 FLOWS_MAX = 2048
 BEATS_MAX = 400
@@ -97,9 +98,10 @@ def bytecode_not(ports) -> bytes:
     return out
 
 
-def _request(family: int, ports: tuple[int, int] | None = None, not_ports=None, states: int | None = None) -> bytes:
+def _request(family: int, ports: tuple[int, int] | None = None, not_ports=None, states: int | None = None,
+             proto: int = socket.IPPROTO_TCP) -> bytes:
     states = 1 << TCP_ESTABLISHED if states is None else states
-    req = struct.pack("=BBBBI", family, socket.IPPROTO_TCP, 1 << (INET_DIAG_INFO - 1), 0, states) + b"\0" * 48
+    req = struct.pack("=BBBBI", family, proto, 1 << (INET_DIAG_INFO - 1), 0, states) + b"\0" * 48
     bc = bytecode_not(not_ports) if not_ports else (bytecode(*ports) if ports else b"")
     if bc:
         req += struct.pack("=HH", 4 + len(bc), INET_DIAG_REQ_BYTECODE) + bc
@@ -144,14 +146,14 @@ def parse_dump(data: bytes) -> tuple[list[dict], bool]:
             break
         if typ != SOCK_DIAG_BY_FAMILY or len(body) < _MSG.size:
             continue
-        fam, state, _t, _r, sport, dport, src, dst, _if, cookie, _e, _rq, _wq, uid, inode = _MSG.unpack_from(body)
+        fam, state, _t, _r, sport, dport, src, dst, dev, cookie, _e, _rq, _wq, uid, inode = _MSG.unpack_from(body)
         if fam not in (socket.AF_INET, socket.AF_INET6):
             continue
         # la cookie como número (única en el host mientras el socket vive): así se guarda entre reinicios de Arx y se
         # compara con la que vio el vigía del DNS desde el arranque
         sock = {"family": fam, "state": state, "sport": struct.unpack("!H", sport)[0],
                 "dport": struct.unpack("!H", dport)[0], "src": _addr(fam, src), "dst": _addr(fam, dst),
-                "cookie": int.from_bytes(cookie, "little"), "uid": uid, "inode": inode, "mark": None}
+                "cookie": int.from_bytes(cookie, "little"), "uid": uid, "inode": inode, "mark": None, "dev": dev}
         a = _MSG.size
         while a + 4 <= len(body):
             alen, atype = struct.unpack_from("=HH", body, a)
@@ -215,6 +217,53 @@ def dump_tcp(timeout: float = 3.0, outbound_only: bool = False, sport: int | Non
     finally:
         s.close()
     return out
+
+
+def dump_out(timeout: float = 3.0) -> list[dict]:
+    """Las conexiones que este host tiene abiertas hacia fuera, TCP y UDP (de UDP, los sockets con un destino fijo), con su
+    protocolo en `proto`. Lo que no se pueda leer, falta."""
+    out = [{**k, "proto": "tcp"} for k in dump_tcp(timeout, outbound_only=True, states=TCP_OPEN) or ()]
+    try:
+        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG) as s:
+            s.settimeout(timeout)
+            for fam in (socket.AF_INET, socket.AF_INET6):
+                s.send(_request(fam, proto=socket.IPPROTO_UDP))
+                done = False
+                while not done:
+                    got, done = parse_dump(s.recv(1 << 17))
+                    out += [{**k, "proto": "udp"} for k in got]
+    except (OSError, AttributeError):   # sin él, lo que haya de TCP
+        _state["errors"] += 1
+    return out
+
+
+def _destroy(k: dict) -> bytes:
+    """La orden de cerrar ESE socket: por sus direcciones y por su cookie, que no se repite."""
+    def raw(ip: str) -> bytes:
+        return socket.inet_pton(k["family"], ip).ljust(16, b"\0")
+    body = struct.pack("=BBBBI", k["family"], socket.IPPROTO_TCP if k["proto"] == "tcp" else socket.IPPROTO_UDP, 0, 0, 0xFFFFFFFF) + \
+        struct.pack("!HH", k["sport"], k["dport"]) + raw(k["src"]) + raw(k["dst"]) + struct.pack("=I", k.get("dev") or 0) + \
+        k["cookie"].to_bytes(8, "little")
+    return struct.pack("=IHHII", 16 + len(body), SOCK_DESTROY, NLM_F_REQUEST | NLM_F_ACK, 1, 0) + body
+
+
+def close(socks: list[dict], timeout: float = 3.0) -> int:
+    """Cierra esas conexiones (de `dump_out`) en el núcleo: el programa ve su conexión abortada. Cuántas se cerraron; un núcleo
+    sin INET_DIAG_DESTROY no cierra ninguna."""
+    cut = 0
+    if not socks:
+        return cut
+    try:
+        with socket.socket(socket.AF_NETLINK, socket.SOCK_RAW, NETLINK_SOCK_DIAG) as s:
+            s.settimeout(timeout)
+            for k in socks:
+                s.send(_destroy(k))
+                data = s.recv(1 << 16)
+                if len(data) >= 20 and struct.unpack_from("=H", data, 4)[0] == NLMSG_ERROR:
+                    cut += struct.unpack_from("=i", data, 16)[0] == 0
+    except (OSError, AttributeError, ValueError):
+        _state["errors"] += 1
+    return cut
 
 
 # ── la serie de cada flujo ───────────────────────────────────────────────────
@@ -723,7 +772,7 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
         return [], []
     _state["analyzed"] = now
     now_min = int(now // 60)
-    known = set(known or ())
+    known = beacon.Known(known or ())
     told = _state["told"]
     for k in [k for k, t in told.items() if now - t > beacon.TELL_EVERY_S]:
         told.pop(k, None)
@@ -743,7 +792,7 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
             continue
         who, label, user, pid = (owner or (lambda fl: _who(fl, cgroup_path, image_of)))(f)
         path = f.get("path") or _flow_path(f, pid)
-        if eyes.skip(who, path, _opened(f)) or beacon._item(who, f["dst"], f["port"]) in known:
+        if eyes.skip(who, path, _opened(f)) or known.has(who, user, f["dst"], f["port"]):
             continue
         beating.append((key, f, r, who, label, user, pid, path))
     _offer_lasting(long, own, eyes, cgroup_path, image_of, owner, now, {b[0] for b in beating})

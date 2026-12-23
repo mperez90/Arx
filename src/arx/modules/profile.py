@@ -331,10 +331,11 @@ def _setup_structure(response) -> bool:
                 cmds.append(["add", "rule", "inet", "arx", "output", *seen_rule])
             if not have_ports:
                 cmds.append(["add", "rule", "inet", "arx", "output", *ports_rule])
-        if not any(f"add @novel{fam}" in r and "arx-level-" not in r for r in textlines(output)):
-            cmds.append(["add", "rule", "inet", "arx", "output", *new, "socket", "cgroupv2", "level",
-                         "2", "@watched_obs", *_KEY, addr, "daddr", ".", "th", "dport", "!=", f"@ok{fam}",
-                         "add", f"@novel{fam}", *key])
+        for outside in (["!=", f"@ok{fam}"], [f"@barred{fam}"]):   # fuera de lo permitido, o quitado de ello
+            if not any(f"add @novel{fam}" in r and "arx-level-" not in r and outside[-1] in r for r in textlines(output)):
+                cmds.append(["add", "rule", "inet", "arx", "output", *new, "socket", "cgroupv2", "level",
+                             "2", "@watched_obs", *_KEY, addr, "daddr", ".", "th", "dport", *outside,
+                             "add", f"@novel{fam}", *key])
     ok = all(_nft(*c) for c in cmds) and ok
     _egress["push"] = _egress_push_rules(output, new)
     return _replace_seen_rules(migrate) if ok and migrate else ok
@@ -348,15 +349,20 @@ def _new_conn(level: int, fam: str) -> tuple[str, str]:
 def _cut_rules(listing: str, output: str) -> bool:
     """La cadena del corte (`cutchain`), si falta o es de otra versión. Las reglas que cortaban dentro de `output` se quitan en
     la misma transacción que pone las de ahora: en ningún momento deja de cortarse."""
+    from arx.modules import tablewatch
     cutchain.write()   # lo que carga cada servicio antes de arrancar
     old = [r for r in textlines(output) if _old_cut(r)]
-    if not old and cutchain.in_listing(listing):
-        return True
+    if not old:
+        there = cutchain.state()
+        if there == "changed" and tablewatch.repair():   # la cambió alguien: se repone, y se cuenta
+            there = cutchain.state()
+        if there == "whole" or there is None and cutchain.in_listing(listing):
+            return True
     gone = []
     if old:
         handled = _nft_raw("-a", "list", "chain", "inet", "arx", "output") or ""
         gone = [m.group(1) for r in textlines(handled) if _old_cut(r) and (m := re.search(r"# handle (\d+)", r))]
-    return _nft_script(cutchain.text() + "".join(f"delete rule inet arx output handle {h}\n" for h in gone))
+    return cutchain.lay("".join(f"delete rule inet arx output handle {h}\n" for h in gone))
 
 
 def _old_cut(rule: str) -> bool:
@@ -373,11 +379,11 @@ def _egress_push_rules(output: str, new: list) -> bool:
     rules = textlines(output)
     lines = []
     for fam, addr in (("4", "ip"), ("6", "ip6")):
-        for wset in ("watched2", "watched_obs"):
-            if any(f'prefix "{netnew.EGRESS_PREFIX}"' in r and f"level 2 @{wset} " in r and f"@ok{fam}" in r for r in rules):
+        for wset, outside in ((w, o) for w in ("watched2", "watched_obs") for o in (["!=", f"@ok{fam}"], [f"@barred{fam}"])):
+            if any(f'prefix "{netnew.EGRESS_PREFIX}"' in r and f"level 2 @{wset} " in r and outside[-1] in r for r in rules):
                 continue
             lines.append(" ".join(["insert", "rule", "inet", "arx", "output", *new, "socket", "cgroupv2", "level", "2",
-                                   f"@{wset}", *_KEY, addr, "daddr", ".", "th", "dport", "!=", f"@ok{fam}",
+                                   f"@{wset}", *_KEY, addr, "daddr", ".", "th", "dport", *outside,
                                    "limit", "rate", netnew.EGRESS_RATE, "log", "prefix", f'"{netnew.EGRESS_PREFIX}"',
                                    "group", str(netnew.GROUP)]))
     if not lines:
@@ -486,9 +492,10 @@ def _level_rules(level: int) -> list[str]:
                 f"{SEEN_TIMEOUT} }} {tag}"]
         if level == 2:
             continue
-        out += [f"{conn} {cg} @{wset} {key} != @ok{fam} limit rate {netnew.EGRESS_RATE} log prefix \"{netnew.EGRESS_PREFIX}\" "
-                f"group {netnew.GROUP} {tag}" for wset in ("watched2", "watched_obs")]
-        out.append(f"{conn} {cg} @watched_obs {key} != @ok{fam} add @novel{fam} {{ {key} }} {tag}")
+        for outside in (f"!= @ok{fam}", f"@barred{fam}"):
+            out += [f"{conn} {cg} @{wset} {key} {outside} limit rate {netnew.EGRESS_RATE} log prefix \"{netnew.EGRESS_PREFIX}\" "
+                    f"group {netnew.GROUP} {tag}" for wset in ("watched2", "watched_obs")]
+            out.append(f"{conn} {cg} @watched_obs {key} {outside} add @novel{fam} {{ {key} }} {tag}")
     return out
 
 
@@ -765,7 +772,8 @@ def _observe_pin(items: list) -> None:
         f.write("".join(nft_text(path, s, "watched_obs") for path, s, _ in items))
     if _nft("-f", file):
         for path, s, cid in items:
-            _obs_pinned[path] = (cid, _allowed(s))
+            _obs_pinned[path] = (cid, _lists(s))
+            _drop_leftover(path, s)
 
 
 def _element_key(cg: str, proto: str, ip: str, port: int) -> str:
@@ -1294,8 +1302,7 @@ def _doc_ask(s: dict, cfg: dict) -> dict | None:
 def _doc_apply(path: str, s: dict, verdicts: dict) -> list[dict]:
     """Lo que dijo el modelo, aplicado: solo puede QUITAR de la lista permitida."""
     suspicious = sorted(k for k, (v, _) in verdicts.items() if v == "suspicious")
-    if s.get("mode") != "ports":  # por puertos no se puede excluir una red concreta: solo se avisa
-        s["excluded"] = sorted(set(s.get("excluded") or []) | set(suspicious))
+    s["excluded"] = sorted(set(s.get("excluded") or []) | set(suspicious))
     s["doc_review"] = {"suspicious": suspicious,
                        "unexplained": sorted(k for k, (v, _) in verdicts.items() if v == "unexplained")}
     findings = []
@@ -1683,16 +1690,67 @@ def _allowed(s: dict) -> list[tuple[str, str, int]]:
     return sorted(out)
 
 
+def _barred(s: dict) -> list[tuple[str, str, int]]:
+    """(protocolo, red, puerto) que se le quitaron de lo permitido. Manda sobre ello: también en un perfil por puertos, que
+    permite un puerto hacia cualquier dirección."""
+    out = set()
+    for k in s.get("excluded") or []:
+        try:
+            proto, net, port = str(k).split("|")
+            ipaddress.ip_network(net)
+            out.add((proto, net, int(port)))
+        except ValueError:
+            continue
+    return sorted(k for k in out if k[0] in ("tcp", "udp"))
+
+
+def _lists(s: dict) -> dict[str, list[tuple[str, str, int]]]:
+    """{conjunto: lo suyo} de lo que un servicio carga en el núcleo."""
+    return {f"{name}{fam}": [k for k in rows if (":" in k[1]) == (fam == "6")]
+            for name, rows in (("ok", _allowed(s)), ("barred", _barred(s))) for fam in ("4", "6")}
+
+
 def nft_text(path: str, s: dict, watched: str = "watched2") -> str:
     """Lo que el `ExecStartPre` del servicio carga antes de arrancar, y Arx al pasar a vigilarlo. `watched` es el
     conjunto de servicios: `watched2` corta lo que no está permitido; `watched_obs` solo lo anota."""
     lines = [f'add element inet arx {watched} {{ "{path}" }}']
-    for fam in ("4", "6"):
-        elems = [f'"{path}" . {proto} . {net} . {port}' for proto, net, port in _allowed(s)
-                 if (":" in net) == (fam == "6")]
-        if elems:
-            lines.append(f"add element inet arx ok{fam} {{ {', '.join(elems)} }}")
+    for name, rows in _lists(s).items():
+        if rows:
+            mine = ", ".join(f'"{path}" . {proto} . {net} . {port}' for proto, net, port in rows)
+            lines.append(f"add element inet arx {name} {{ {mine} }}")
     return "\n".join(lines) + "\n"
+
+
+def _drop_leftover(path: str, s: dict) -> int:
+    """Quita del núcleo lo que el servicio tiene cargado y ya no está en sus listas: cargarlas solo añade. Cuántos eran."""
+    cid, gone = _cgroup_id(path), 0
+    for name, rows in _lists(s).items() if cid else ():
+        extra = cutchain.leftover(name, int(cid), rows)
+        if extra:
+            nftnl.delete_elements(name, extra)
+            sweepcache.forget(("nft",))
+            gone += len(extra)
+    return gone
+
+
+def _cut_open(path: str, s: dict) -> int:
+    """Corta lo que el servicio tenga abierto hacia lo que se le quitó: la cadena juzga lo que se abre, y esto ya lo estaba.
+    Cuántas conexiones eran."""
+    from arx.modules import egress, flowwatch, response
+    nets = [(proto, ipaddress.ip_network(net), port) for proto, net, port in _barred(s)]
+    if not nets:
+        return 0
+    mine = []
+    for k in flowwatch.dump_out():
+        dst = ipaddress.ip_address(str(k["dst"]).removeprefix("::ffff:"))
+        if any(k["proto"] == proto and k["dport"] == port and dst.version == net.version and dst in net for proto, net, port in nets) \
+                and egress.place(flowwatch._cgroup_path(k.get("cgroup"))).path == path:
+            mine.append(k)
+    cut = flowwatch.close(mine)
+    if cut:
+        response.record({"kind": "profile_cut_open", "detail": s["unit"], "result": cut,
+                         "target": sorted({f"{k['dst']}:{k['dport']}/{k['proto']}" for k in mine})[:16]})
+    return cut
 
 
 def dropin_text(file: str) -> str:
@@ -1720,7 +1778,11 @@ def _pin(path: str, s: dict) -> bool:
         f.write(text)
     from arx.modules import integrity
     integrity.register_own(os.path.join(d, DROPIN), text)  # B73: lo escribió Arx, no es un intruso
-    return _nft("-f", file)
+    loaded = _nft("-f", file)
+    if loaded:   # primero lo permitido y luego fuera lo que sobra: lo que sigue valiendo no se corta ni un instante
+        _drop_leftover(path, s)
+        _cut_open(path, s)
+    return loaded
 
 
 def _unpin(unit: str) -> None:
@@ -1741,6 +1803,7 @@ def enforced_now(subjects: dict | None = None) -> dict[str, dict]:
     for path, s in subjects.items():
         if isinstance(s, dict) and s.get("enforced") and s.get("status") == "watching" and (cid := _cgroup_id(path)):
             out[path] = {"id": int(cid), "fams": {"6" if ":" in net else "4" for _proto, net, _port in _allowed(s)},
+                         "barred": {"6" if ":" in net else "4" for _proto, net, _port in _barred(s)},
                          "text": nft_text(path, s), "known": cid in (s.get("ids") or [])}
     return out
 
@@ -1816,13 +1879,15 @@ def _finding_denied(path: str, proto: str, ip: str, port: int, enforced: bool) -
 
 
 def _covered(s: dict, proto: str, ip: str, port: int) -> bool:
-    for p, net, pt in _allowed(s):
-        try:
-            if p == proto and pt == port and ipaddress.ip_address(ip) in ipaddress.ip_network(net):
-                return True
-        except ValueError:
-            continue
-    return False
+    def among(rows) -> bool:
+        for p, net, pt in rows:
+            try:
+                if p == proto and pt == port and ipaddress.ip_address(ip) in ipaddress.ip_network(net):
+                    return True
+            except ValueError:
+                continue
+        return False
+    return among(_allowed(s)) and not among(_barred(s))
 
 
 # ── el barrido ───────────────────────────────────────────────────────────────
@@ -1976,6 +2041,9 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
         _sync_levels(subjects, response)
         _sync_seen_ports(subjects, response)
         housekeeping = _due("housekeeping", HOUSEKEEPING_EVERY_S, now)
+        if housekeeping:   # en el núcleo, lo de sus listas y nada más
+            for path in [p for p, s in subjects.items() if s.get("enforced")]:
+                _drop_leftover(path, subjects[path])
         members = None  # los servicios fijados siguen cargados: una lectura de watched2, no un `get` por servicio
         if enforce and any(x.get("enforced") for x in subjects.values()):
             epoch = response.tracking_epoch()
@@ -1996,7 +2064,7 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
                 if enforce and s.get("enforced"):
                     started.append((path, s, cid))
             if not enforce and not s.get("enforced") and cid and _cgroup_exists(path) \
-                    and _obs_pinned.get(path) != (cid, _allowed(s)):
+                    and _obs_pinned.get(path) != (cid, _lists(s)):
                 # nuevo, reiniciado con otro cgroup, o con lo permitido cambiado: un `arx accept` corre en la CLI,
                 # otro proceso, y lo aprendido llega del disco (HZ#12)
                 obs.append((path, s, cid))
@@ -2788,11 +2856,12 @@ def _cleanup_dead() -> None:
     usar `nft`, un fallo basta para dejarlo: los demás fallarían igual (un proceso por elemento y por pasada, sin borrar nada)."""
     # Los sets se leen ANTES de mirar qué cgroups existen, y el mapa es de ahora, no el del principio del barrido: lo anotado
     # o fijado después (un servicio recién reiniciado) no está en lo leído, y nada vivo puede parecer muerto.
-    raws = {name: _nl_elements(name) for name in ("ok4", "ok6", "watched2", "watched_obs", "seen_ports", "deep")}
+    few = (*cutchain.BARRED, "nested2")   # casi vacíos: si el núcleo no contesta por netlink, no merecen un `nft` cada uno
+    raws = {name: _nl_elements(name) for name in ("ok4", "ok6", "watched2", "watched_obs", "seen_ports", "deep", *few)}
     live = _live_cgroups(fresh=True)
-    for name in ("ok4", "ok6"):
+    for name in ("ok4", "ok6", *cutchain.BARRED):
         dead = _dead_ok(raws[name], live)
-        if dead is not None:
+        if dead is not None or name in few:
             if dead:
                 nftnl.delete_elements(name, dead)
                 sweepcache.forget(("nft",))
@@ -2800,9 +2869,9 @@ def _cleanup_dead() -> None:
         for cg, proto, net, port in _elements(name):
             if cg.isdigit() and not _nft("delete", "element", "inet", "arx", name, f"{{ {cg} . {proto} . {net} . {port} }}"):
                 break
-    for name in ("watched2", "watched_obs", "seen_ports", "deep"):
+    for name in ("watched2", "watched_obs", "seen_ports", "deep", "nested2"):
         dead = _dead_members(raws[name], live)
-        if dead is not None:  # por netlink: lo que ya no existe en cgroupfs es un cgroup muerto
+        if dead is not None or name in few:  # por netlink: lo que ya no existe en cgroupfs es un cgroup muerto
             if dead:
                 nftnl.delete_elements(name, dead)
                 sweepcache.forget(("nft",))

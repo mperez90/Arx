@@ -77,7 +77,7 @@ def judge(known=(), accepted=(), since: float | None = None, now: float | None =
     from arx.modules import beacon, dnswatch, egress, egressbook
     now = time.time() if now is None else now
     cands, _state["cands"] = _state["cands"], []
-    known, accepted = set(known or ()), set(accepted or ())
+    known, accepted = beacon.Known(known or ()), beacon.Known(accepted or ())
     out, learn, inodes = [], [], {}
     for k, c in _merge(cands).items():
         first = egressbook.use(c["who"], c["dest"], c["port"], now)
@@ -101,7 +101,7 @@ def judge(known=(), accepted=(), since: float | None = None, now: float | None =
         got = passed[WINDOWS[-1]]
         # lo que ya estaba cuando se empezó a apuntar no es de ahora
         c["knew"] = bool(c.get("knew")) or first <= (since or 0) + 3600
-        quiet = k in known or k in accepted or f"{c['who']}|{beacon.ANY}|{c['port']}" in accepted or c.get("beaconing")
+        quiet = known.like(k) or accepted.like(k) or accepted.like(f"{c['who']}|{beacon.ANY}|{c['port']}") or c.get("beaconing")
         named = not c.get("literal") or c["knew"]
         learns = c["learns"] and named and not {"reputation", "generated"} & set(reasons)
         verdict = "known" if quiet else "short" if not got else "learned" if learns else "told" if reasons else "usual"

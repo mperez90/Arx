@@ -1,15 +1,16 @@
 """Arx · tablewatch — la tabla de Arx en nftables, vigilada al momento (0.1.2).
 
 Recargar el firewall del host (`systemctl restart nftables`, un `nft flush ruleset`) se lleva también la tabla de Arx. El
-núcleo avisa de cada cambio al grupo NFNLGRP_NFTABLES con quién lo confirmó: un hilo escucha, y si lo quitado es de Arx mira
-qué falta y repone en ese momento lo que corta a los servicios vigilados (`cutchain`, con la lista de cada uno). Después
-despierta al guardián, que repone lo demás (bloqueos, lo que se anota) y lo cuenta:
+núcleo avisa de cada cambio al grupo NFNLGRP_NFTABLES con quién lo confirmó: un hilo escucha, y si toca lo que corta a los
+servicios vigilados (`cutchain`, con la lista de cada uno) lo compara con lo que tiene que haber y lo repone en ese momento.
+Después despierta al guardián, que repone lo demás (bloqueos, lo que se anota) y lo cuenta:
 
-  · una recarga de quien gestiona el firewall (nftables.service, firewalld, ufw) es informativa;
+  · una recarga de quien gestiona el firewall (nftables.service, firewalld, ufw, con su unidad y su programa tal como los puso
+    su paquete) es informativa;
   · cualquier otra cosa es un aviso alto, con quién fue si se pudo saber.
 
-Los avisos del núcleo pueden perderse o no estar: cada POLL_S se pregunta además si la tabla sigue ahí, y sin avisos, si la
-cadena sigue entera. En reposo es una petición netlink de unas decenas de microsegundos.
+Los avisos del núcleo pueden perderse o no estar: cada POLL_S se pregunta además si la tabla y la cadena siguen como estaban.
+Mientras no cambie la generación de nftables, es una petición netlink de unas decenas de microsegundos.
 """
 from __future__ import annotations
 
@@ -33,12 +34,16 @@ STALE_S = 60.0
 CAUSE_S = 60.0
 RELOADS = 6                    # cambios de una recarga normal del firewall en un barrido (`restart` para y arranca: dos)
 _SUBSYS, _INET = 10, 1
-# lo que se quita: la tabla, una cadena, una regla (de la cadena del corte), un set, un elemento (de lo que carga un servicio)
-_REMOVES: dict = {2: None, 5: None, 8: (cutchain.CHAIN,), 11: None, 14: cutchain.LOADED}
+# lo que se toca: la tabla (0 es también apagarla), una cadena, una regla de la cadena del corte, y lo que se quita: un set, un
+# elemento (de lo que carga un servicio)
+_TOUCHES: dict = {0: None, 2: None, 3: (cutchain.CHAIN,), 5: None, 6: (cutchain.CHAIN,), 8: (cutchain.CHAIN,), 11: None,
+                  14: (*cutchain.LOADED, *cutchain.BARRED)}
+_CHAINS = (3, 5)               # en los avisos de cadenas el nombre es el tercer atributo (el segundo es su handle)
 # quien gestiona el firewall del host: su recarga vacía las tablas de todos
 FIREWALL_UNITS = frozenset({"nftables.service", "firewalld.service", "ufw.service", "netfilter-persistent.service",
                             "iptables.service", "ip6tables.service", "shorewall.service", "ferm.service"})
 _state: dict = {"mode": "off", "beat": None, "error": None, "count": 0}
+_seen: list = [None]           # la marca con la que se vio entera la cadena, si alguien la usa: si luego no está, la quitaron
 _events: collections.deque = collections.deque(maxlen=64)
 _told: list = [None, 0.0]      # el servicio del firewall que fue la última vez, y cuándo se contó
 _thread: list = [None]
@@ -48,38 +53,39 @@ _lock = threading.Lock()
 
 
 # ── los avisos del núcleo ────────────────────────────────────────────────────
-def _names(data: bytes, off: int, end: int) -> dict[int, bytes]:
-    """Los dos primeros atributos de texto de un aviso (la tabla, y la cadena o el set)."""
+def _names(data: bytes, off: int, end: int, second: int) -> tuple[bytes, bytes]:
+    """(la tabla, la cadena o el set) de un aviso: los atributos 1 y `second`."""
     out: dict[int, bytes] = {}
     while off + 4 <= end and len(out) < 2:
         alen, atype = struct.unpack_from("=HH", data, off)
         if alen < 4:
             break
-        if atype & 0x3FFF in (1, 2):
+        if atype & 0x3FFF in (1, second):
             out[atype & 0x3FFF] = data[off + 4:off + alen].split(b"\0", 1)[0]
         off += (alen + 3) & ~3
-    return out
+    return out.get(1, b""), out.get(second, b"")
 
 
-def removed(data: bytes) -> bool:
-    """¿Quita este bloque de avisos algo de la tabla de Arx que haga falta para cortar: la tabla, una cadena, un set, una
-    regla de la cadena del corte o la lista de un servicio?"""
+def touched(data: bytes) -> bool:
+    """¿Toca este bloque de avisos algo de la tabla de Arx que haga falta para cortar: la tabla, la cadena del corte o sus
+    reglas; o quita una cadena, un set o algo de la lista de un servicio?"""
     off = 0
     while off + 20 <= len(data):
         ln, mtype = struct.unpack_from("=IH", data, off)
         if ln < 16 or off + ln > len(data):
             return True   # un bloque que no se entiende: se mira
-        if mtype >> 8 == _SUBSYS and mtype & 0xFF in _REMOVES and data[off + 16] == _INET:
-            got, only = _names(data, off + 20, off + ln), _REMOVES[mtype & 0xFF]
-            if got.get(1) == b"arx" and (only is None or got.get(2, b"").decode("ascii", "replace") in only):
+        what = mtype & 0xFF
+        if mtype >> 8 == _SUBSYS and what in _TOUCHES and data[off + 16] == _INET:
+            table, name = _names(data, off + 20, off + ln, 3 if what in _CHAINS else 2)
+            if table == b"arx" and (_TOUCHES[what] is None or name.decode("ascii", "replace") in _TOUCHES[what]):
                 return True
         off += (ln + 3) & ~3
     return False
 
 
 def author(pid: int, name: str, proc: str = "/proc") -> dict:
-    """Quién confirmó un cambio, leído en cuanto llega su aviso (un `nft` dura milisegundos): su programa, su unidad o su
-    sesión, la cuenta con la que se entró y quién lo lanzó."""
+    """Quién confirmó un cambio, leído en cuanto llega su aviso (un `nft` dura milisegundos): su nombre, su programa, su unidad
+    o su sesión, la cuenta con la que se entró y quién lo lanzó."""
     out: dict = {"pid": pid, "name": name}
     if not pid:
         return out
@@ -90,6 +96,10 @@ def author(pid: int, name: str, proc: str = "/proc") -> dict:
                 return f.read(4096).decode("utf-8", "replace")
         except OSError:   # ya terminó
             return ""
+    try:
+        out["exe"] = os.readlink(f"{proc}/{pid}/exe")
+    except OSError:   # ya terminó
+        pass
     cg = next((ln[3:].strip("/") for ln in textlines(read("cgroup")) if ln.startswith("0::")), "")
     if cg:
         out["cgroup"] = cg
@@ -110,7 +120,7 @@ def author(pid: int, name: str, proc: str = "/proc") -> dict:
 
 def _drain(sock) -> tuple[bool, list[dict]]:
     """(¿hay que mirar?, quién confirmó cada cambio) de los avisos que esperan."""
-    from arx.modules import tamper
+    from arx.modules import egress, tamper
     look, who = False, []
     while True:
         try:
@@ -122,33 +132,40 @@ def _drain(sock) -> tuple[bool, list[dict]]:
             continue
         if not data:
             return look, who
-        look = removed(data) or look
-        if look:   # el aviso de quién va el último de cada cambio
-            who += [author(pid, name) for _g, pid, name in tamper.parse_newgen(data) if pid != os.getpid()]
+        look = touched(data) or look
+        if look:   # el aviso de quién va el último de cada cambio; los `nft` de Arx no cuentan
+            who += [w for _g, pid, name in tamper.parse_newgen(data) if pid != os.getpid() and
+                    not egress.own((w := author(pid, name)).get("cgroup"))]
 
 
 # ── reponer ──────────────────────────────────────────────────────────────────
 def repair(who=()) -> dict | None:
-    """Mira si en el núcleo falta la tabla, la cadena del corte o la lista de algún servicio, y lo repone. Lo que hizo, o None
-    si no faltaba nada (o no se pudo saber: queda el barrido)."""
+    """Mira si en el núcleo falta la tabla o la lista de algún servicio, o si la cadena del corte no está como se escribió, y lo
+    repone. Lo que hizo, o None si no hay nada que contar (o no se pudo saber: queda el barrido): la cadena de otra versión, o
+    la que aún no se había visto puesta, se escribe sin más."""
     from arx.modules import profile, response
     with _lock:
         t0 = time.monotonic()
         here = response._table_by_netlink()
         want = profile.enforced_now()
-        whole = cutchain.intact() if want else True
-        loose = cutchain.unloaded(want) if want and whole is not None else []
-        if here is None or whole is None or loose is None or (here and whole and not loose):
+        chain, mark = cutchain.state() if want else "whole", cutchain.tag()
+        if not want or chain == "whole":
+            _seen[0] = mark if want else None
+        loose = cutchain.unloaded(want) if want and chain is not None else []
+        if here is None or chain is None or loose is None or (here and chain == "whole" and not loose):
             return None
-        emptied = not here or not whole
+        emptied = not here or chain != "whole"
+        news = not here or chain == "changed" or chain == "other" and _seen[0] == mark
         # un servicio que acaba de arrancar aún está cargando su lista: se carga igual, pero no es noticia
         gone = [p for p in loose if want[p]["known"]] if loose else []
         back = cutchain.put_back(want if emptied else {p: want[p] for p in loose}) if want else None
         left = (cutchain.unloaded(want) or []) if want and not back else []
         left = [p for p in left if profile._cgroup_exists(p)]   # uno que paró entre medias no cuenta
-        if not emptied and not gone:
+        if back and emptied:
+            _seen[0] = cutchain.tag()
+        if not news and not gone:
             return None
-        event = {"at": time.time(), "table": not here, "who": list(who)[:4], "services": sorted(want) if emptied else gone,
+        event = {"at": time.time(), "table": not here, "who": list(who)[:4], "services": sorted(want) if news else gone,
                  "left": left, "ms": round((time.monotonic() - t0) * 1000)}
         _events.append(event)
         _state["count"] += 1
@@ -165,12 +182,12 @@ def _check(sock, wait: float) -> tuple[bool, list[dict]]:
     from arx.modules import response
     if sock is None:
         _stop.wait(wait)
-        return response._table_by_netlink() is False or cutchain.intact() is False, []
-    poll = select.poll()
-    poll.register(sock, select.POLLIN)
-    if poll.poll(wait * 1000):
-        return _drain(sock)
-    return response._table_by_netlink() is False, []
+    else:
+        poll = select.poll()
+        poll.register(sock, select.POLLIN)
+        if poll.poll(wait * 1000):
+            return _drain(sock)
+    return response._table_by_netlink() is False or _seen[0] is not None and cutchain.intact() is False, []
 
 
 def _loop(wake, gen: int, sock) -> None:
@@ -237,6 +254,27 @@ def status() -> dict:
 
 
 # ── lo que se cuenta ─────────────────────────────────────────────────────────
+def _packaged(path: str) -> bool:
+    """¿Es ese fichero de un paquete, y está como él lo puso?"""
+    from arx.modules import provenance
+    pkg = provenance.package_of(path)
+    return bool(pkg) and provenance.intact(path, pkg) is True
+
+
+def _as_installed(unit: str, exes: set[str]) -> bool:
+    """¿Es de verdad quien gestiona el firewall del host? Su unidad, la que puso su paquete, sin cambiar y sin nada encima que
+    cambie lo que ejecuta; y los programas suyos que tocaron nftables (los que se alcanzaron a ver), igual. El nombre solo no
+    dice nada: cualquiera con root escribe una unidad."""
+    from arx.modules import provenance
+    try:
+        fragment, dropins = provenance._unit_files(unit)
+        return bool(fragment) and _packaged(os.path.realpath(fragment)) and not provenance._risky_dropins(dropins) and \
+            all(_packaged(os.path.realpath(e)) for e in exes)
+    except Exception as err:  # noqa: BLE001 - lo que no se puede comprobar no se da por bueno
+        vitals.swallowed("tablewatch._as_installed", err)
+        return False
+
+
 def _ran_by(pids: set[int]) -> str | None:
     """El servicio del firewall que lanzó alguno de esos procesos, según systemd (guarda el pid de cada orden de una unidad
     aunque ya haya terminado)."""
@@ -258,12 +296,10 @@ def _ran_by(pids: set[int]) -> str | None:
 def _culprits(events: list[dict], ran_by=None) -> tuple[list[str], str | None]:
     """(quiénes, el servicio del firewall si fue él) de lo que pasó."""
     who = [w for e in events for w in e["who"] if w.get("name")]
-    for w in who:
-        if w.get("unit") in FIREWALL_UNITS and str(w.get("cgroup") or "").startswith("system.slice/"):
-            return [w["unit"]], w["unit"]
+    unit = next((w["unit"] for w in who if w.get("cgroup") == f"system.slice/{w.get('unit')}" and w["unit"] in FIREWALL_UNITS), None)
     blind = {w["pid"] for w in who if not w.get("cgroup")}
-    unit = (ran_by or _ran_by)(blind) if blind else None
-    if unit:
+    unit = unit or ((ran_by or _ran_by)(blind) if blind else None)
+    if unit and _as_installed(unit, {w["exe"] for w in who if w.get("exe") and w.get("unit") == unit}):
         return [unit], unit
     out = []
     for w in who:
@@ -297,16 +333,16 @@ def findings(ran_by=None) -> list[dict]:
     by = ", ".join(who[:4]) or tr("someone with root (it could not be seen who)")
     names = ", ".join(p.rsplit("/", 1)[-1] for p in (left or services)[:6]) + ("…" if len(left or services) > 6 else "")
     if left:
-        detail = tr("{who} removed Arx's nftables rules and the cut of {units} could not be put back yet", who=by, units=names)
+        detail = tr("{who} removed or changed Arx's nftables rules and the cut of {units} could not be put back yet", who=by, units=names)
     elif services:
-        detail = tr("{who} removed Arx's nftables rules; the cut of the watched services ({units}) was back in {ms} ms",
+        detail = tr("{who} removed or changed Arx's nftables rules; the cut of the watched services ({units}) was back in {ms} ms",
                     who=by, units=names, ms=max(e["ms"] for e in events))
     else:
         detail = tr("{who} removed Arx's nftables table: the guard puts it back", who=by)
     calm = unit and len(events) <= RELOADS   # recargarlo es normal; sin parar, no
     out = [{"sev": "info" if calm and not left else "high", "kind": "table_emptied", "detail": detail,
             "why": tr("reloading the host firewall empties every table, also Arx's: nothing to do") if calm else
-            tr("removing Arx's rules needs root and leaves the watched services without their cut; if it was not you or your "
+            tr("touching Arx's rules needs root and leaves the watched services without their cut; if it was not you or your "
                "firewall tool, look at that session"),
             "target": {"by": who[:4], "times": len(events), "services": services[:32], "left": left[:32],
                        **({"unit": unit} if calm else {})},

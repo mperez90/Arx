@@ -76,36 +76,36 @@ class EgressWatch(unittest.TestCase):
             self.assertFalse(profile._egress_push_rules("", ["ct", "state", "new"]))
         self.assertEqual(len(calls), 1)   # una transacción, un proceso
         lines = calls[0].splitlines()
-        self.assertEqual(len(lines), 4)   # IPv4/IPv6 × servicio cortado/observado
+        self.assertEqual(len(lines), 8)   # IPv4/IPv6 × servicio cortado/observado × fuera de lo permitido/quitado de ello
         self.assertTrue(all(r.startswith("insert rule inet arx output ") and 'log prefix "arxegr:" group 8' in r
                             and "limit rate 5/second" in r for r in lines))
 
     # Una regla del aviso como la imprime nft: con `meta`, sin él, y con las expresiones en otro orden.
     LISTED = ('\t\tmeta oifname != "lo" ct state new ct direction original meta l4proto {{ tcp, udp }} socket cgroupv2 level 2 '
-              '@{w} socket cgroupv2 level 2 . meta l4proto . {a} daddr . th dport != @ok{f} limit rate 5/second burst 10 packets '
+              '@{w} socket cgroupv2 level 2 . meta l4proto . {a} daddr . th dport {s} limit rate 5/second burst 10 packets '
               'log prefix "arxegr:" group 8',
               '\t\toifname != "lo" ct state new ct direction original meta l4proto {{ 6, 17 }} socket cgroupv2 level 2 @{w} '
-              'socket cgroupv2 level 2 . meta l4proto . {a} daddr . th dport != @ok{f} limit rate 5/second burst 10 packets '
+              'socket cgroupv2 level 2 . meta l4proto . {a} daddr . th dport {s} limit rate 5/second burst 10 packets '
               'log prefix "arxegr:" group 8 # handle 41',
-              '\t\tct direction original ct state new socket cgroupv2 level 2 . meta l4proto . {a} daddr . th dport != @ok{f} '
+              '\t\tct direction original ct state new socket cgroupv2 level 2 . meta l4proto . {a} daddr . th dport {s} '
               'socket cgroupv2 level 2 @{w} meta l4proto {{ tcp, udp }} oifname != "lo" log prefix "arxegr:" group 8 snaplen 0 '
               'limit rate 5/second burst 10 packets')
 
     def test_a_notice_rule_that_is_there_is_not_added_again(self):
         """Se reconoce por lo que mira y por su prefijo, la imprima como la imprima cada versión de nft; si falta una, solo esa."""
-        which = [(w, a, f) for a, f in (("ip", "4"), ("ip6", "6")) for w in ("watched2", "watched_obs")]
+        which = [(w, a, s + f) for a, f in (("ip", "4"), ("ip6", "6")) for s in ("!= @ok", "@barred") for w in ("watched2", "watched_obs")]
         for form in self.LISTED:
-            listed = [form.format(w=w, a=a, f=f) for w, a, f in which]
+            listed = [form.format(w=w, a=a, s=s) for w, a, s in which]
             calls = []
             with mock.patch.object(profile, "_nft_script", lambda text, calls=calls: calls.append(text) or True):
                 self.assertTrue(profile._egress_push_rules("\n".join(listed), ["ct", "state", "new"]))
                 self.assertEqual(calls, [])
-                for i, (w, _, f) in enumerate(which):
+                for i, (w, _, s) in enumerate(which):
                     calls.clear()
                     self.assertTrue(profile._egress_push_rules("\n".join(listed[:i] + listed[i + 1:]), ["ct", "state", "new"]))
                     self.assertEqual(calls[0].count("insert rule"), 1)
                     self.assertIn(f"level 2 @{w} ", calls[0])
-                    self.assertIn(f"!= @ok{f} ", calls[0])
+                    self.assertIn(f" th dport {s} ", calls[0])
 
     def test_without_netlink_it_does_not_start(self):
         self.sets["denied4"] = None

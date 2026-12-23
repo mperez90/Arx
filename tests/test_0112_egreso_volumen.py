@@ -139,38 +139,32 @@ class Days(unittest.TestCase):
         self.assertEqual({f["target"]["destination"] for f in found}, {volume.ALL})
         self.assertIn("todos sus destinos", found[0]["detail"])
 
-    def test_the_full_copy_of_every_week_or_month_is_said_once(self):
-        """Tras la semana en que se aprende la copia de cada día, la completa: la primera se dice, las siguientes no."""
-        for every in (7, 14, 30):
-            with self.subTest(every):
-                egressbook.part("days").clear()
-                volume._state.update(waiting={})
-                daily, full = {(0, 8, S3): (5 * GB, range(2, 4))}, {(0, 8, S3): (200 * GB, range(1, 9))}
-                self.week(daily)
-                said = [d for d in range(9, 9 + 4 * every) if self.day(d, full if (d - 9) % every == 0 else daily)]
-                self.assertEqual(said, [9])
+    FULL, DAILY = {(0, 8, S3): (200 * GB, range(1, 9))}, {(0, 8, S3): (5 * GB, range(2, 4))}
 
-    def test_a_peak_out_of_its_cycle_or_much_bigger_is_said(self):
-        daily = {(0, 8, S3): (5 * GB, range(2, 4))}
-        self.week(daily)
-        self.assertEqual(len(self.day(9, {(0, 8, S3): (100 * GB, range(2, 4))})), 1)
-        for d in range(10, 39):
-            self.assertEqual(self.day(d, daily), [], d)
-        self.assertEqual(len(self.day(39, {(0, 8, S3): (900 * GB, range(2, 4))})), 1)        # al mes, nueve veces más
-        e = {"peaks": [[NOW, NOW + DAY, 100 * GB]]}
-        got = [d for d in range(0, 100) if volume.cycle(e, NOW + d * DAY)]
-        self.assertEqual(got, [6, 7, 8, 9, 10, *range(13, 18), *range(27, 35), *range(88, 97)])
-        e["peaks"][0][1] = NOW + 5 * DAY                                                    # un nivel, no un pico
-        self.assertEqual([d for d in range(0, 100) if volume.cycle(e, NOW + d * DAY)], [])
+    def test_the_full_copy_seen_while_learning_is_the_reference(self):
+        self.assertEqual([f for d in range(8) for f in self.day(d, self.FULL if d == 3 else self.DAILY, learning=True)], [])
+        for d in range(9, 100):
+            self.assertEqual(self.day(d, self.FULL if d % 7 == 3 else self.DAILY), [], d)
 
-    def test_the_peaks_kept_are_bounded_and_readable(self):
-        e = {"peaks": ["x", [1, 2], [1, "a", 3]]}
-        self.assertEqual(volume.cycle(e, NOW), 0)
-        for d in range(0, 200, 2):
-            volume.note_peak(e, d, NOW + d * DAY)
-        self.assertLessEqual(len(e["peaks"]), volume.PEAKS_MAX)
-        volume.note_peak(e, 999, NOW + 198 * DAY + 3600)                                   # el mismo pico, que sigue
-        self.assertEqual(e["peaks"][-1], [NOW + 198 * DAY, NOW + 198 * DAY + 3600, 999])
+    def test_the_full_copy_accepted_is_the_reference(self):
+        self.week(self.DAILY)
+        (f,) = self.day(9, self.FULL)
+        self.known = {f["item"]: {}}
+        for d in range(10, 100):
+            self.assertEqual(self.day(d, self.FULL if d % 30 == 9 else self.DAILY), [], d)
+
+    def test_what_was_accepted_counts_in_the_sum_of_its_actor(self):
+        """Aceptar un destino no deja un segundo aviso por la suma de quien lo manda."""
+        got = volume.accepted_max(["unit:a|x.com|30G", "unit:a|x.com|20G", "unit:a|y.com|5G", "unit:b|z.com|7G", "unit:b|*|50G", "nada", "x|3M"])
+        self.assertEqual({k: v // GB for k, v in got.items()}, {"unit:a|x.com": 30, "unit:a|y.com": 5, "unit:a|*": 35,
+                                                                "unit:b|z.com": 7, "unit:b|*": 50})
+
+    def test_a_big_day_that_was_only_said_is_not_the_reference(self):
+        """Avisado y sin aceptar, vuelve a decirse cuando vuelve pasado el mes; dentro de él, si es el doble."""
+        self.week(self.DAILY)
+        said = [d for d in range(9, 100) if self.day(d, self.FULL if d % 7 == 2 else self.DAILY)]
+        self.assertEqual(said, [9, 44, 79])
+        self.assertEqual(len(self.day(100, {(0, 8, S3): (450 * GB, range(1, 9))})), 1)
 
     def test_the_session_of_who_administers_has_a_higher_floor(self):
         out = {}

@@ -424,10 +424,19 @@ def _known() -> str:
     raise OSError("nft list table")
 
 
+def _nested(slices: list[str]) -> None:
+    """Los slices con los servicios un nivel más abajo (las instancias de una plantilla): lo suyo se cuenta por el nivel 3."""
+    from arx.modules import beacon
+    lines = [f'add element inet arx {beacon.NESTED} {{ "{p}" }}\n' for p in slices]
+    if lines and not _nft_text("".join(lines)) and len(lines) > 1:   # uno que acaba de terminar no deja sin poner los demás
+        for line in lines:
+            _nft_text(line)
+
+
 def install() -> dict:
     """Las reglas de las tres partes, cada una por su cuenta (una que el kernel no admita no tumba a las otras). Con
     `socket cgroupv2` si se puede; si no, sin él."""
-    from arx.modules import beacon, dnstunnel, imds, response
+    from arx.modules import beacon, cgnames, dnstunnel, imds, response
     if not response._nft_setup():
         return {"imds": False, "dns": False, "beacon": False, "cgroup": False}
     got = {}
@@ -453,6 +462,8 @@ def install() -> dict:
     if not ok and cg:
         ok = _nft_text(beacon.rules_text(_known(), cgroup_key=False))
     beacon._state["kube"] = bool(ok and kube)
+    if ok and cg:
+        _quiet(lambda: _nested(cgnames.nested()), None)
     got["beacon"] = ok
     from arx.modules import flowwatch   # 0.1.2 · lim-red (L2-1): QUIC, aparte (si no carga, lo demás sigue)
     got["quic"] = _nft_text(flowwatch.rules_text(_known(), cgroup_key=cg)) or \
@@ -491,7 +502,7 @@ def start(wake=None) -> str:
     _stop.clear()
     from arx.modules import cgnames   # 0.1.2 · egreso: de qué servicio es cada cgroup, aunque ya haya terminado
     if got["cgroup"]:
-        _quiet(cgnames.start, False)
+        _quiet(lambda: cgnames.start(_nested), False)
     threading.Thread(target=_listen, args=(sock,), name="arx-netcover", daemon=True).start()
     from arx.modules import webrce
     web = _quiet(webrce.start, False)   # los scripts que escribe el servidor web (fanotify)

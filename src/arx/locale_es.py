@@ -11100,14 +11100,14 @@ ES = {
         "{unit} abrió {ip}:{port}/{proto}, fuera de su comportamiento habitual, mientras su corte no estaba puesto, y la conexión sigue abierta",
     "{unit} started without the cut of its outbound connections: until now it could open any":
         "{unit} arrancó sin el corte de sus conexiones de salida: hasta ahora podía abrir cualquiera",
-    "removing Arx's rules needs root and leaves the watched services without their cut; if it was not you or your firewall tool, look at that session":
-        "quitar las reglas de Arx requiere root y deja a los servicios vigilados sin su corte; si no fuiste tú ni la herramienta de tu firewall, mira esa sesión",
+    "touching Arx's rules needs root and leaves the watched services without their cut; if it was not you or your firewall tool, look at that session":
+        "tocar las reglas de Arx requiere root y deja a los servicios vigilados sin su corte; si no fuiste tú ni la herramienta de tu firewall, mira esa sesión",
     "someone with root (it could not be seen who)":
         "alguien con root (no se pudo ver quién)",
-    "{who} removed Arx's nftables rules and the cut of {units} could not be put back yet":
-        "{who} quitó las reglas de nftables de Arx y el corte de {units} aún no se pudo reponer",
-    "{who} removed Arx's nftables rules; the cut of the watched services ({units}) was back in {ms} ms":
-        "{who} quitó las reglas de nftables de Arx; el corte de los servicios vigilados ({units}) volvió en {ms} ms",
+    "{who} removed or changed Arx's nftables rules and the cut of {units} could not be put back yet":
+        "{who} quitó o cambió las reglas de nftables de Arx y el corte de {units} aún no se pudo reponer",
+    "{who} removed or changed Arx's nftables rules; the cut of the watched services ({units}) was back in {ms} ms":
+        "{who} quitó o cambió las reglas de nftables de Arx; el corte de los servicios vigilados ({units}) volvió en {ms} ms",
     "{who} removed Arx's nftables table: the guard puts it back":
         "{who} quitó la tabla de nftables de Arx: el guardián la repone",
     "{who} was already talking to {ip}:{port} when Arx learned it, and that address is in the vaccine {vid}":

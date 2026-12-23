@@ -1,4 +1,5 @@
 """0.1.2 · egreso: la cadena que corta (`cutchain`), quién la pone y qué se cuenta cuando se repone (`tablewatch`)."""
+import errno
 import os
 import shutil
 import socket
@@ -14,12 +15,14 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
+from _nft_kernel import Kernel  # noqa: E402
+
 from arx.ai import decisions  # noqa: E402
-from arx.modules import cutchain, dnsearly, guard, intrusion, nftnl, profile, tablewatch  # noqa: E402
+from arx.modules import cutchain, guard, intrusion, nftnl, nftrules, profile, provenance, tablewatch  # noqa: E402
 from arx.modules.response import confinement, nft  # noqa: E402
 
 WEB, DB = "system.slice/nginx.service", "system.slice/db.service"
-NEWGEN, DELTABLE, DELCHAIN, DELRULE, DELSET, DELELEM = 15, 2, 5, 8, 11, 14
+NEWTABLE, DELTABLE, NEWCHAIN, DELCHAIN, NEWRULE, DELRULE, NEWSET, DELSET, NEWELEM, DELELEM, NEWGEN = 0, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15
 
 
 def attr(kind: int, body: bytes) -> bytes:
@@ -31,8 +34,13 @@ def message(kind: int, *attrs: bytes, family: int = 1) -> bytes:
     return struct.pack("=IHHII", 16 + len(body), (10 << 8) | kind, 0, 0, 0) + body
 
 
-def names(table: str, other: str | None = None) -> list[bytes]:
-    return [attr(1, table.encode() + b"\0")] + ([attr(2, other.encode() + b"\0")] if other else [])
+def names(table: str, other: str | None = None, at: int = 2) -> list[bytes]:
+    return [attr(1, table.encode() + b"\0")] + ([attr(at, other.encode() + b"\0")] if other else [])
+
+
+def chain(table: str, name: str) -> list[bytes]:
+    """Como los da el núcleo: la tabla, el handle y el nombre."""
+    return [attr(1, table.encode() + b"\0"), attr(2, struct.pack("!Q", 7)), attr(3, name.encode() + b"\0")]
 
 
 def commit(pid: int, name: str) -> bytes:
@@ -62,20 +70,26 @@ class Chain(Files):
         self.assertEqual(named - made, set())
         self.assertFalse([ln for ln in lines if ln.startswith(("delete", "create", "destroy"))])
 
-    def test_only_new_outbound_connections_reach_the_cut(self):
-        first = cutchain.rules()[:3]
-        self.assertEqual(first, ["ct state != new accept", "meta oifname lo accept", "meta l4proto != { tcp, udp } accept"])
+    def test_only_what_opens_a_connection_reaches_the_cut(self):
+        self.assertEqual(cutchain.rules()[:5], [
+            "ct state established,related accept", "meta oifname lo accept", "meta l4proto != tcp meta l4proto != udp accept",
+            "tcp flags & (syn | ack) != syn accept", "ct state invalid,untracked udp sport < 32768 accept"])
+        self.assertFalse([r for r in cutchain.rules()[5:] if "accept" in r])
         cuts = [r for r in cutchain.rules() if r.endswith(" drop")]
-        self.assertEqual(len(cuts), 2 * len(cutchain.LEVELS))
-        self.assertTrue(all("@watched2 " in r and "!= @ok" in r for r in cuts))
+        self.assertEqual(len(cuts), 4 * len(cutchain.LEVELS))
+        self.assertTrue(all("@watched2 " in r and ("!= @ok" in r or " @barred" in r) for r in cuts))
 
     def test_the_listing_says_if_it_is_whole_and_of_this_version(self):
-        def listing(rules):
-            return "table inet arx {\n\tchain cut {\n" + "".join(f"\t\t{r}\n" for r in rules) + "\t}\n}\n"
+        def listing(rules, hook="type filter hook output priority filter + 10; policy accept;"):
+            return "table inet arx {\n\tchain cut {\n" + "".join(f"\t\t{r}\n" for r in [hook, *rules]) + "\t}\n}\n"
         mine = [f'{r} comment "{cutchain.tag()}"' for r in cutchain.rules()]
         self.assertTrue(cutchain.in_listing(listing(mine)))
-        self.assertFalse(cutchain.in_listing(listing(mine[:-1])))
-        self.assertFalse(cutchain.in_listing(listing([m.replace(cutchain.tag(), "arx-cut-00000000") for m in mine])))
+        self.assertTrue(cutchain.in_listing(listing(mine, "type filter hook output priority 10; policy accept;")))
+        for other in (mine[:-1], [*mine, mine[0]], [*mine, "accept"], ["accept", *mine[1:]],
+                      [m.replace(cutchain.tag(), "arx-cut-00000000") for m in mine]):
+            self.assertFalse(cutchain.in_listing(listing(other)))
+        for hook in ("type filter hook output priority 300; policy accept;", "type filter hook input priority 10; policy accept;"):
+            self.assertFalse(cutchain.in_listing(listing(mine, hook)))
         self.assertFalse(cutchain.in_listing("table inet arx {\n}\n"))
 
     def test_another_text_has_another_mark(self):
@@ -95,15 +109,111 @@ class Chain(Files):
             self.assertEqual(f.read(), cutchain.text())
         self.assertEqual(os.listdir(self.dir), [cutchain.FILE])
 
-    def test_the_kernel_is_asked_for_the_rules_of_the_chain(self):
-        mark = cutchain.tag().encode()
-        whole = [(dnsearly.NFT_MSG_NEWRULE, b".." + mark + b"..")] * len(cutchain.rules())
-        for got, want in ((whole, True), (whole[1:], False), ([(dnsearly.NFT_MSG_NEWRULE, b"otra")] * len(whole), False),
-                          (2, False), (1, None)):
-            with mock.patch.object(dnsearly, "_nft_request", lambda *a, got=got, **k: got):
-                self.assertIs(cutchain.intact(), want)
-        with mock.patch.object(dnsearly, "_nft_request", side_effect=OSError):
+
+class InTheKernel(unittest.TestCase):
+    """La cadena, comparada con lo que hace el texto con el que se escribió."""
+
+    def setUp(self):
+        self.k = Kernel(self)
+        for box in (cutchain._last, cutchain._nft):
+            box[0] = None
+            self.addCleanup(box.__setitem__, 0, None)
+        self.assertEqual(cutchain.state(), "other")                                            # aún no está
+        self.assertTrue(cutchain.lay())
+        self.assertEqual(cutchain.state(), "whole")
+        self.mark = cutchain.tag()
+
+    def said(self) -> str:
+        self.k.touched()
+        got = cutchain.state()
+        self.assertIs(cutchain.intact(), got == "whole")
+        return got
+
+    def test_the_rules_that_are_there_are_the_ones_written(self):
+        rules = self.k.rules("cut")
+        whole = list(rules)
+        h, does, mark = whole[3]
+        for changed in (whole[1:], whole[:-1], [(900, "accept", ""), *whole], [(900, "accept", self.mark), *whole],
+                        [*whole, whole[0]], [*whole[:3], (h, "tcp flags & (syn | ack) != fin accept", mark), *whole[4:]],
+                        [whole[1], whole[0], *whole[2:]], [(h, does, "") for h, does, _m in whole[:9]] + whole[9:]):
+            rules[:] = changed
+            self.assertEqual(self.said(), "changed", len(changed))
+            self.assertTrue(cutchain.lay())
+            self.assertEqual(cutchain.state(), "whole")
+            rules = self.k.rules("cut")
+        self.assertEqual([r[1:] for r in rules], [r[1:] for r in whole])
+
+    def test_the_chain_cuts_from_where_it_has_to(self):
+        for other in (None, ("filter", 3, 300, 1), ("filter", 1, 10, 1), ("route", 3, 10, 1), ("filter", 3, 10, 0)):
+            self.k.tables["arx"]["chains"]["cut"]["base"] = other
+            self.assertEqual(self.said(), "changed", other)
+            loads = len(self.k.loads)
+            self.assertTrue(cutchain.lay())
+            self.assertEqual(cutchain.state(), "whole", other)
+            self.assertIn("delete chain inet arx cut\n" + cutchain.text(), self.k.loads[loads + 1])   # se quita y se pone de una vez
+        self.k.tables["arx"]["flags"] = 1                                                      # la tabla, apagada
+        self.assertEqual(self.said(), "changed")
+        self.assertTrue(cutchain.lay())
+        self.assertEqual((cutchain.state(), self.k.tables["arx"]["flags"]), ("whole", 0))
+
+    def test_without_the_chain_or_with_another_version_it_is_another_one(self):
+        rules = self.k.rules("cut")
+        rules[:] = [(h, does, "arx-cut-00000000") for h, does, _m in rules]
+        self.assertEqual(self.said(), "other")
+        rules.clear()
+        self.assertEqual(self.said(), "other")
+        del self.k.tables["arx"]["chains"]["cut"]
+        self.assertEqual(self.said(), "other")
+        self.k.tables.clear()
+        self.assertEqual(self.said(), "other")
+
+    def test_after_an_update_of_nft_it_is_written_again_and_is_no_change(self):
+        self.k.nft = "nft-2"                                                                   # escribe otra cosa con el mismo texto
+        rules = self.k.rules("cut")
+        rules[2] = (rules[2][0], "lo mismo, dicho de otra manera", rules[2][2])
+        self.assertEqual(self.said(), "other")
+        self.assertNotEqual(cutchain.tag(), self.mark)
+        self.assertTrue(cutchain.lay())
+        self.assertEqual(cutchain.state(), "whole")
+        self.k.nft = "nft-3"                                                                   # visto al escribir el fichero, sin tocar el núcleo
+        cutchain.text()
+        self.assertEqual(cutchain.state(), "other")
+
+    def test_while_nothing_changes_it_is_not_read_again(self):
+        with mock.patch.object(nftrules, "read", side_effect=AssertionError("no ha cambiado nada")):
+            self.assertEqual(cutchain.state(), "whole")
+        self.k.rules("cut").pop()
+        self.k.touched()
+        self.assertEqual(cutchain.state(), "changed")
+        with mock.patch.object(nftrules, "read", side_effect=AssertionError("tampoco si sigue sin arreglar")):
+            self.assertEqual(cutchain.state(), "changed")
+
+    def test_without_an_answer_nothing_is_said(self):
+        self.k.answers = False
+        cutchain._last[0] = None
+        with mock.patch.object(nftrules, "expected", side_effect=AssertionError("sin respuesta no se carga nada")):
+            self.assertIsNone(cutchain.state())
             self.assertIsNone(cutchain.intact())
+        self.k.answers = True
+        for what in ("read", "base", "dormant"):
+            with mock.patch.object(nftrules, what, lambda *a: None):
+                self.assertIsNone(cutchain.state(), what)
+        self.assertEqual(cutchain.state(), "whole")
+
+    def test_without_the_reference_the_number_and_the_mark_count(self):
+        with mock.patch.object(nftrules, "expected", lambda *a: None):
+            self.k.touched()
+            self.assertEqual(cutchain.state(), "whole")
+            self.k.rules("cut").pop()
+            self.assertEqual(self.said(), "changed")
+
+    def test_the_reference_is_a_table_apart_that_is_not_hooked_and_goes(self):
+        self.assertEqual(list(self.k.tables), ["arx"])
+        (ref,) = [x for x in self.k.loads if "arx_ref_" in x and "add rule" in x]
+        self.assertFalse([ln for ln in ref.splitlines() if " inet arx " in ln or " hook " in ln])
+        loads = len(self.k.loads)
+        self.k.touched()
+        self.assertEqual((cutchain.state(), len(self.k.loads)), ("whole", loads))               # una vez por proceso
 
 
 class Loaded(unittest.TestCase):
@@ -111,7 +221,8 @@ class Loaded(unittest.TestCase):
         def dest(cid, order):
             return {"key": int(cid).to_bytes(8, order) + b"\6\0\0\0" + b"\1\2\3\4" + b"\0\0\0\0"}
         self.sets = {"watched2": [{"key": struct.pack("=Q", i)} for i in (100, 200)],
-                     "ok4": [dest(100, "big"), dest(200, "little")], "ok6": nftnl.ABSENT}
+                     "ok4": [dest(100, "big"), dest(200, "little")], "ok6": nftnl.ABSENT, "barred4": [dest(200, "big")],
+                     "barred6": nftnl.ABSENT}
         p = mock.patch.object(nftnl, "set_elements", lambda name: self.sets[name])
         p.start()
         self.addCleanup(p.stop)
@@ -121,6 +232,8 @@ class Loaded(unittest.TestCase):
         self.assertEqual(cutchain.unloaded(want), [])
         self.assertEqual(cutchain.unloaded({**want, "c": {"id": 300, "fams": set()}}), ["c"])
         self.assertEqual(cutchain.unloaded({WEB: {"id": 100, "fams": {"4", "6"}}}), [WEB])      # le falta la lista de IPv6
+        both = {p: {**w, "barred": {"4"}} for p, w in want.items()}
+        self.assertEqual(cutchain.unloaded(both), [WEB])                                       # y a este, lo que se le quitó
         self.sets["ok4"] = None                                                                # no se pudo leer
         self.assertIsNone(cutchain.unloaded(want))
 
@@ -135,20 +248,48 @@ class Loaded(unittest.TestCase):
             self.assertFalse(cutchain.put_back(want))
         self.assertEqual(loads[1:], [cutchain.text(), "web\n", "db\n"])
 
+    def test_what_is_loaded_and_no_longer_in_the_list(self):
+        def element(cid, net, port=443, order="big", end=True):
+            a, b = cutchain.span("tcp", net, port)
+            return {"key": int(cid).to_bytes(8, order) + a, "key_end": int(cid).to_bytes(8, order) + b if end else None}
+        keep, old = element(100, "203.0.113.0/24"), element(100, "198.51.100.0/24")
+        self.sets["ok4"] = [keep, old, element(200, "198.51.100.0/24"), element(100, "203.0.113.0/24", 80, "little")]
+        rows = [("tcp", "203.0.113.0/24", 443)]
+        other = self.sets["ok4"][3]
+        self.assertEqual(cutchain.leftover("ok4", 100, rows), [(e["key"], e["key_end"]) for e in (old, other)])
+        self.assertEqual(cutchain.leftover("ok4", 100, []), [(e["key"], e["key_end"]) for e in (keep, old, other)])
+        self.assertEqual(cutchain.leftover("ok4", 300, []), [])
+        self.assertEqual(cutchain.leftover("ok6", 100, []), [])                                # el set no existe
+        self.assertEqual(cutchain.owners(old["key"][:8]), set())                               # no es una clave de estos conjuntos
+        # lo que tiene que estar no se reconoce: no se sabe leer, y no se quita nada
+        self.assertIsNone(cutchain.leftover("ok4", 100, [*rows, ("udp", "203.0.113.0/24", 443)]))
+        self.sets["ok4"] = None
+        self.assertIsNone(cutchain.leftover("ok4", 100, rows))
+        one = element(100, "203.0.113.7/32", end=False)
+        self.sets["ok4"] = [one]
+        self.assertEqual(cutchain.leftover("ok4", 100, []), [one["key"]])
+        self.assertEqual(cutchain.span("udp", "0.0.0.0/0", 53), (b"\x11\0\0\0" + b"\0" * 4 + b"\0\x35\0\0", b"\x11\0\0\0" + b"\xff" * 4 + b"\0\x35\0\0"))
+
 
 class Notices(unittest.TestCase):
     def test_only_what_the_cut_needs_is_looked_at(self):
         for data, want in ((message(DELTABLE, *names("arx")), True), (message(DELTABLE, *names("filter")), False),
+                           (message(NEWTABLE, *names("arx")), True), (message(NEWTABLE, *names("arx_ref_1")), False),
                            (message(DELTABLE, *names("arx"), family=2), False),                # otra familia: no es la suya
-                           (message(DELCHAIN, *names("arx", "cut")), True), (message(DELSET, *names("arx", "ok4")), True),
+                           (message(NEWCHAIN, *chain("arx", "cut")), True), (message(NEWCHAIN, *chain("arx", "output")), False),
+                           (message(DELCHAIN, *chain("arx", "cut")), True), (message(DELCHAIN, *chain("arx", "output")), True),
+                           (message(NEWCHAIN, *chain("arx_ref_1", "cut")), False), (message(DELSET, *names("arx", "ok4")), True),
+                           (message(NEWSET, *names("arx", "ok4")), False), (message(NEWELEM, *names("arx", "ok4")), False),
+                           (message(NEWRULE, *names("arx", "cut")), True), (message(NEWRULE, *names("arx", "output")), False),
                            (message(DELRULE, *names("arx", "cut")), True), (message(DELRULE, *names("arx", "output")), False),
                            (message(DELELEM, *names("arx", "ok6")), True), (message(DELELEM, *names("arx", "seen4")), False),
-                           (message(DELELEM, *names("otra", "ok6")), False), (commit(9, "nft"), False),
+                           (message(DELELEM, *names("arx", "barred4")), True), (message(DELELEM, *names("otra", "ok6")), False),
+                           (commit(9, "nft"), False),
                            (message(DELTABLE, *names("filter")) + message(DELTABLE, *names("arx")) + commit(9, "nft"), True)):
-            self.assertIs(tablewatch.removed(data), want, data)
+            self.assertIs(tablewatch.touched(data), want, data)
 
     def test_a_block_that_cannot_be_read_is_looked_at(self):
-        self.assertTrue(tablewatch.removed(struct.pack("=IHHII", 9000, 0, 0, 0, 0) + b"\0" * 8))
+        self.assertTrue(tablewatch.touched(struct.pack("=IHHII", 9000, 0, 0, 0, 0) + b"\0" * 8))
 
     def test_who_confirmed_it(self):
         proc = tempfile.mkdtemp()
@@ -165,23 +306,40 @@ class Notices(unittest.TestCase):
                              "cgroup": "user.slice/user-1000.slice/session-3.scope", "parent": "bash"})
             self.assertEqual(tablewatch.author(41, "nft", proc), {"pid": 41, "name": "nft"})
             self.assertEqual(tablewatch.author(77, "nft", proc), {"pid": 77, "name": "nft"})    # ya terminó
+            os.symlink("/usr/sbin/nft", f"{proc}/41/exe")
+            self.assertEqual(tablewatch.author(41, "nft", proc)["exe"], "/usr/sbin/nft")
+
+    def test_what_arx_changes_itself_has_no_author(self):
+        """Lo que confirma Arx, él o un `nft` suyo, no es de nadie más; lo que viene en el mismo bloque, sí."""
+        sock = mock.Mock(recv=mock.Mock(side_effect=[message(DELRULE, *names("arx", "cut")) + commit(os.getpid(), "python3") + commit(50, "nft"),
+                                                     commit(51, "nft"), OSError(errno.ENOBUFS, ""), commit(52, "nft"), BlockingIOError]))
+        cgroups = {50: "system.slice/arx.service", 51: "system.slice/arx-gate.service", 52: "user.slice/user-0.slice/session-1.scope"}
+        with mock.patch.object(tablewatch, "author", lambda pid, name: {"pid": pid, "name": name, "cgroup": cgroups[pid]}):
+            look, who = tablewatch._drain(sock)
+        self.assertEqual((look, [w["pid"] for w in who]), (True, [52]))
+        sock = mock.Mock(recv=mock.Mock(side_effect=[message(DELRULE, *names("otra", "cut")) + commit(52, "nft"), BlockingIOError]))
+        with mock.patch.object(tablewatch, "author", side_effect=AssertionError("no toca lo de Arx")):
+            self.assertEqual(tablewatch._drain(sock), (False, []))
 
 
 class Repairs(unittest.TestCase):
     def setUp(self):
-        self.here, self.whole, self.loose, self.back = True, True, [], True
+        self.here, self.chain, self.loose, self.back, self.mark = True, "whole", [], True, "v1"
         self.put = []
         self.want = {WEB: {"id": 1, "fams": {"4"}, "text": "web", "known": True},
                      DB: {"id": 2, "fams": {"4"}, "text": "db", "known": True}}
         tablewatch._events.clear()
         tablewatch._told[:] = [None, 0.0]
+        tablewatch._seen[0] = None
+        self.addCleanup(tablewatch._seen.__setitem__, 0, None)
         self.addCleanup(tablewatch._events.clear)
         self.addCleanup(tablewatch._told.__setitem__, slice(None), [None, 0.0])
         for p in (mock.patch("arx.modules.response._table_by_netlink", lambda: self.here),
                   mock.patch.object(profile, "enforced_now", lambda *a: self.want),
                   mock.patch.object(profile, "_cgroup_exists", lambda path: path != "gone"),
                   mock.patch.object(profile, "opened_outside", lambda paths, *a: []),
-                  mock.patch.object(cutchain, "intact", lambda: self.whole),
+                  mock.patch.object(cutchain, "state", lambda: self.chain), mock.patch.object(cutchain, "tag", lambda: self.mark),
+                  mock.patch.object(tablewatch, "_as_installed", lambda unit, exes: True),
                   mock.patch.object(cutchain, "unloaded", lambda want: None if self.loose is None else
                                     [p for p in self.loose if p in want]),
                   mock.patch.object(cutchain, "put_back", lambda want: self.put.append(sorted(want)) or self.back)):
@@ -189,7 +347,7 @@ class Repairs(unittest.TestCase):
             self.addCleanup(p.stop)
 
     def test_an_emptied_table_is_put_back_with_every_service(self):
-        self.here, self.whole = False, False
+        self.here, self.chain = False, "other"
         event = tablewatch.repair([{"pid": 9, "name": "nft"}])
         self.assertEqual(self.put, [sorted([WEB, DB])])
         self.assertEqual((event["services"], event["table"], event["left"]), (sorted([WEB, DB]), True, []))
@@ -198,11 +356,55 @@ class Repairs(unittest.TestCase):
         self.assertIsNone(tablewatch.repair())
         self.here = None
         self.assertIsNone(tablewatch.repair())
-        self.here, self.whole = True, None
+        self.here, self.chain = True, None
         self.assertIsNone(tablewatch.repair())
-        self.whole, self.loose = True, None
+        self.chain, self.loose = "whole", None
         self.assertIsNone(tablewatch.repair())
         self.assertEqual((self.put, list(tablewatch._events)), ([], []))
+
+    def test_a_chain_that_is_not_as_written_is_put_back_and_told(self):
+        self.chain = "changed"
+        event = tablewatch.repair([{"pid": 9, "name": "nft"}])
+        self.assertEqual((self.put, event["services"], event["table"]), ([sorted([WEB, DB])], sorted([WEB, DB]), False))
+        (f,) = tablewatch.findings(lambda pids: None)
+        self.assertEqual((f["sev"], f["kind"]), ("high", "table_emptied"))
+        self.assertIn("quitó o cambió", f["detail"])
+
+    def test_a_chain_never_seen_or_of_another_version_is_written_and_is_no_news(self):
+        self.chain = "other"
+        self.assertIsNone(tablewatch.repair())                                                 # Arx acaba de arrancar
+        self.assertEqual((self.put, list(tablewatch._events)), ([sorted([WEB, DB])], []))
+        self.assertEqual(tablewatch.repair()["services"], sorted([WEB, DB]))                   # estaba puesta, y ya no
+        self.chain = "whole"
+        self.assertIsNone(tablewatch.repair())
+        self.chain, self.mark = "other", "v2"                                                  # se actualizó nft: se escribe otra
+        self.assertIsNone(tablewatch.repair())
+        self.chain = "whole"
+        self.assertIsNone(tablewatch.repair())
+        self.chain = "other"                                                                   # y sin la tabla en medio, también
+        self.assertFalse(tablewatch.repair()["table"])
+
+    def test_it_is_looked_at_again_when_no_notice_comes(self):
+        ours, theirs = socket.socketpair(socket.AF_UNIX, socket.SOCK_DGRAM)
+        self.addCleanup(ours.close)
+        self.addCleanup(theirs.close)
+        with mock.patch.object(tablewatch._stop, "wait", lambda s: None):
+            for sock in (ours, None):
+                for here, whole, want in ((True, True, False), (False, True, True), (True, False, True), (None, None, False)):
+                    self.here = here
+                    with mock.patch.object(cutchain, "intact", lambda whole=whole: whole), \
+                            mock.patch.object(tablewatch, "_seen", ["una"]):
+                        self.assertEqual(tablewatch._check(sock, 0.01), (want, []), (here, whole))
+            with mock.patch.object(cutchain, "intact", side_effect=AssertionError("nadie la usa")), \
+                    mock.patch.object(tablewatch, "_seen", [None]):
+                self.here = True
+                self.assertEqual(tablewatch._check(None, 0.01), (False, []))
+
+    def test_without_watched_services_the_chain_is_not_looked_at(self):
+        tablewatch._seen[0] = "una"
+        self.want.clear()
+        self.assertIsNone(tablewatch.repair())
+        self.assertIsNone(tablewatch._seen[0])
 
     def test_a_service_without_its_list_gets_it_back_alone(self):
         self.loose = [DB]
@@ -215,7 +417,7 @@ class Repairs(unittest.TestCase):
         self.assertEqual((self.put, list(tablewatch._events)), ([[DB]], []))
 
     def test_without_watched_services_only_the_table_counts(self):
-        self.want, self.whole = {}, False
+        self.want, self.chain = {}, "changed"
         self.assertIsNone(tablewatch.repair())
         self.here = False
         self.assertEqual(tablewatch.repair()["services"], [])
@@ -265,6 +467,18 @@ class Repairs(unittest.TestCase):
         self.told([{"pid": 9, "name": "nft", "user": "ana", "cgroup": "x"}])
         self.assertEqual(nft._restore_found(True, 3, 3)["sev"], "high")
 
+    def test_a_unit_that_is_not_as_its_package_left_it_is_anyone_else(self):
+        unit = {"pid": 9, "name": "nft", "unit": "nftables.service", "cgroup": "system.slice/nftables.service", "exe": "/usr/sbin/nft"}
+        asked = []
+        for as_installed, sev in ((True, "info"), (False, "high")):
+            with mock.patch.object(tablewatch, "_as_installed", lambda u, exes, ok=as_installed: asked.append((u, exes)) or ok):
+                f = self.told([unit, {"pid": 8, "name": "x", "unit": "x.service", "cgroup": "system.slice/x.service", "exe": "/opt/x"}])
+            self.assertEqual(f["sev"], sev)
+        self.assertEqual(asked, [("nftables.service", {"/usr/sbin/nft"})] * 2)
+        self.assertIn("nft (pid 9, nftables.service)", f["detail"])
+        for cg in ("system.slice/x.service/nftables.service", "system.slice/system-x.slice/nftables.service"):
+            self.assertEqual(self.told([{**unit, "cgroup": cg}])["sev"], "high", cg)
+
     def test_which_unit_ran_it_according_to_systemd(self):
         out = ("Id=firewalld.service\nExecStart={ path=/usr/sbin/firewalld ; pid=0 ; code=(null) }\n\n"
                "Id=nftables.service\nExecStart={ path=/usr/sbin/nft ; pid=812 ; code=exited }\nExecReload={ path=/usr/sbin/nft ; pid=0 }\n")
@@ -307,6 +521,33 @@ class Repairs(unittest.TestCase):
         tablewatch._state["mode"] = "off"
 
 
+class AsInstalled(unittest.TestCase):
+    """¿Es quien gestiona el firewall del host, tal como lo puso su paquete?"""
+    FRAGMENT, NFT = "/usr/lib/systemd/system/nftables.service", "/usr/sbin/nft"
+
+    def ask(self, exes=(), fragment=FRAGMENT, dropins=(), risky=(), owners=None, whole=None):
+        owners = {self.FRAGMENT: "nftables", self.NFT: "nftables", **(owners or {})}
+        with mock.patch.object(provenance, "_unit_files", lambda u: (fragment, list(dropins))), \
+                mock.patch.object(provenance, "_risky_dropins", lambda d: list(risky)), \
+                mock.patch.object(provenance, "package_of", owners.get), \
+                mock.patch.object(tablewatch.os.path, "realpath", lambda p: p), \
+                mock.patch.object(provenance, "intact", lambda p, pkg: {**dict.fromkeys(owners, True), **(whole or {})}[p]):
+            return tablewatch._as_installed("nftables.service", set(exes))
+
+    def test_its_unit_and_its_program_come_from_its_package_unchanged(self):
+        self.assertTrue(self.ask())
+        self.assertTrue(self.ask([self.NFT], dropins=["/etc/systemd/system/nftables.service.d/limits.conf"]))
+        for why, given in (("sin unidad", {"fragment": None}), ("de nadie", {"fragment": "/etc/systemd/system/nftables.service"}),
+                           ("cambiada", {"whole": {self.FRAGMENT: False}}), ("no se sabe", {"whole": {self.FRAGMENT: None}}),
+                           ("con otra orden encima", {"risky": ["x.conf"]}), ("otro programa", {"exes": ["/opt/nft"]}),
+                           ("su programa, cambiado", {"exes": [self.NFT], "whole": {self.NFT: False}})):
+            self.assertFalse(self.ask(**given), why)
+
+    def test_what_cannot_be_checked_is_not_taken_as_good(self):
+        with mock.patch.object(provenance, "_unit_files", side_effect=provenance.NoAnswer("dpkg")):
+            self.assertFalse(tablewatch._as_installed("nftables.service", set()))
+
+
 class Services(Files):
     def setUp(self):
         super().setUp()
@@ -329,7 +570,7 @@ class Services(Files):
     def test_who_is_cut_now(self):
         got = profile.enforced_now({WEB: self.s, DB: {**self.s}, "x": {**self.s, "enforced": False}})
         self.assertEqual(list(got), [WEB])                                                     # DB no está en marcha
-        self.assertEqual((got[WEB]["id"], got[WEB]["fams"], got[WEB]["known"]), (101, {"4"}, False))
+        self.assertEqual((got[WEB]["id"], got[WEB]["fams"], got[WEB]["barred"], got[WEB]["known"]), (101, {"4"}, set(), False))
         self.s["ids"].append("101")
         self.assertTrue(profile.enforced_now({WEB: self.s})[WEB]["known"])
 

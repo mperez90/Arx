@@ -5,6 +5,11 @@ cada arranque: un trabajo de temporizador tiene uno por vuelta, y al leer lo ano
 nombre de cada cgroup al nacer (inotify en los slices: un aviso por cgroup nuevo, nada en reposo) y se recuerda después.
 `same` da a todos los cgroups de una misma ruta el id del primero: sus conexiones son las de un solo servicio.
 
+Las instancias de una plantilla (`x@1.service`, `x@2.service`) comparten el nivel 2, el slice que systemd les pone
+(`system.slice/system-x.slice`). De esos slices (`nests`) se guarda también lo que tienen dentro, y se avisa a quien monta las
+reglas para que cuenten por el nivel 3: cada instancia, lo suyo. Salvo las de una plantilla que estrena nombre en cada vuelta
+(una por conexión): cada una habla una vez y termina, y solo juntas dicen algo. `same` les da a todas el id de su slice.
+
 Sin inotify, los nombres se leen al preguntar por uno que no se conoce, cada RESCAN_S como mucho.
 """
 from __future__ import annotations
@@ -24,8 +29,13 @@ WAIT_MS = 5000
 _EVENT = struct.Struct("iIII")
 _names: dict[int, str] = {}
 _first: dict[str, int] = {}
+ONE_SHOTS = 12              # instancias de una plantilla que ya terminaron, cada una con su nombre: es de las de una por conexión
+_inside: dict[str, int] = {}    # instancias distintas que se han visto en cada slice de `nests`
+_together: dict[str, int] = {}  # {slice: su id} de las plantillas de una por conexión
 _lock = threading.Lock()
-_state: dict = {"at": None, "thread": None}
+_state: dict = {"at": None, "thread": None, "tell": None}
+# los que no cuelgan servicios de una plantilla: las cuentas y sus sesiones, y los pods (que ya tienen su nivel 3 en `beacon`)
+_NOT_NESTS = frozenset({"user.slice", "kubepods.slice"})
 _stop = threading.Event()
 
 
@@ -34,10 +44,15 @@ def note(path: str, ino: int) -> None:
     with _lock:
         if ino in _names:
             return
+        new = path not in _first
         _names[ino] = path
         _first.setdefault(path, ino)
         if len(_names) > KEEP:
             _prune()
+    if new and nests(up := path.rpartition("/")[0]) and up not in _together:
+        _inside[up] = _inside.get(up, 0) + 1
+        if _inside[up] % ONE_SHOTS == 0 and _inside[up] - len(_dirs(up)) >= ONE_SHOTS and up in _first:
+            _together[up] = _first[up]
 
 
 def _prune() -> None:
@@ -60,16 +75,29 @@ def _dirs(rel: str) -> list[tuple[str, int]]:
         return []
 
 
+def nests(rel: str) -> bool:
+    """¿Es un slice de nivel 2, con los servicios un nivel más abajo?"""
+    top, _, name = rel.partition("/")
+    return name.endswith(".slice") and "/" not in name and top not in _NOT_NESTS
+
+
+def nested() -> list[str]:
+    """Los slices de `nests` que hay ahora."""
+    return [p for top, _ino in _dirs("") for p, _i in _dirs(top) if nests(p)]
+
+
 def scan(now: float | None = None) -> None:
-    """Todos los de nivel 2 que hay ahora."""
+    """Todos los de nivel 2 que hay ahora, y lo que hay dentro de los de `nests`."""
     _state["at"] = time.monotonic() if now is None else now
     for top, _ino in _dirs(""):
         for path, ino in _dirs(top):
             note(path, ino)
+            for inner, i in _dirs(path) if nests(path) else ():
+                note(inner, i)
 
 
 def path(cg_id: int | None, now: float | None = None) -> str | None:
-    """La ruta (nivel 2) de un id de cgroup v2, exista aún o no. None si nunca se supo."""
+    """La ruta de un id de cgroup v2 (de nivel 2, o de una instancia), exista aún o no. None si nunca se supo."""
     if cg_id is None:
         return None
     hit = _names.get(cg_id)
@@ -83,14 +111,17 @@ def path(cg_id: int | None, now: float | None = None) -> str | None:
 
 
 def same(cg_id: int | None, now: float | None = None) -> int | None:
-    """El id con el que se cuenta lo de ese cgroup: el del primero que tuvo su misma ruta."""
+    """El id con el que se cuenta lo de ese cgroup: el del primero que tuvo su misma ruta, o el de su slice si es de una
+    plantilla de una instancia por conexión."""
     got = path(cg_id, now)
-    return _first.get(got, cg_id) if got else cg_id
+    if not got:
+        return cg_id
+    return _together.get(got.rpartition("/")[0]) or _first.get(got, cg_id)
 
 
 # ── el aviso de cada cgroup nuevo ────────────────────────────────────────────
 class _Watch:
-    """Un inotify en la raíz de los cgroups y en cada slice de primer nivel."""
+    """Un inotify en la raíz de los cgroups, en cada slice de primer nivel y en los de `nests`."""
 
     def __init__(self, libc):
         self.libc, self.dirs = libc, {}
@@ -109,7 +140,11 @@ class _Watch:
         ok = self.add("")
         for top, _ino in _dirs(""):
             self.add(top)
+        inside = nested()
+        for rel in inside:
+            self.add(rel)
         scan()
+        _tell(inside)
         return ok
 
     def handle(self, data: bytes) -> None:
@@ -127,15 +162,26 @@ class _Watch:
                 self.born(self.dirs[wd], name)
 
     def born(self, parent: str, name: str) -> None:
-        if not parent:   # un slice nuevo de primer nivel: se vigila, y lo que ya tenga dentro
-            if self.add(name):
-                for path_, ino in _dirs(name):
-                    note(path_, ino)
+        rel = f"{parent}/{name}" if parent else name
+        if parent:
+            try:
+                note(rel, os.stat(f"{ROOT}/{rel}").st_ino)
+            except OSError:
+                return   # terminó antes de poder mirarlo
+        if parent and not nests(rel) or not self.add(rel):
             return
-        try:
-            note(f"{parent}/{name}", os.stat(f"{ROOT}/{parent}/{name}").st_ino)
-        except OSError:
-            return   # terminó antes de poder mirarlo
+        if parent:
+            _tell([rel])
+        for path_, _ino in _dirs(rel):   # un slice nuevo: se vigila, y lo que ya tenga dentro
+            self.born(rel, path_.rsplit("/", 1)[-1])
+
+
+def _tell(slices: list[str]) -> None:
+    try:
+        if slices and _state["tell"]:
+            _state["tell"](slices)
+    except Exception as err:  # noqa: BLE001 - los nombres siguen valiendo; lo de ese slice se cuenta junto hasta montar las reglas
+        vitals.swallowed("cgnames._tell", err)
 
 
 def _loop(watch: _Watch) -> None:
@@ -152,14 +198,16 @@ def _loop(watch: _Watch) -> None:
         _state["thread"] = None
 
 
-def start() -> bool:
-    """Desde netcover, una vez. False si no hay inotify."""
+def start(tell=None) -> bool:
+    """Desde netcover, una vez. `tell`: a quién se le dicen los slices de `nests`, los que hay y cada uno que nace. False si no hay
+    inotify."""
     from arx.modules import events
     if _state["thread"] is not None:
         return True
     libc = events._libc()
     if libc is None:
         return False
+    _state["tell"] = tell
     watch = _Watch(libc)
     if watch.fd < 0:
         return False

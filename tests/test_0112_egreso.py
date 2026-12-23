@@ -212,8 +212,10 @@ class LongConnections(unittest.TestCase):
         with mock.patch.object(flowwatch, "_owner_pids", lambda inodes, proc="/proc": asked.append(set(inodes)) or {}):
             self.look(WEB, known=("unit:nginx.service|" + C2 + "|443",))
             reset(self)
+            self.assertEqual(self.look(PG, known=("unit:postgresql@14-main.service|" + C2 + "|443",))[0], [])     # de otra instancia
+            reset(self)
             self.look(WEB)
-        self.assertEqual(asked, [set(), {777}])
+        self.assertEqual(asked, [set(), set(), {777}])
 
 
 class Services(unittest.TestCase):
@@ -376,7 +378,9 @@ class CgroupNames(unittest.TestCase):
         reset(self)
         self.root = tempfile.mkdtemp(prefix="cg-")
         self.addCleanup(shutil.rmtree, self.root, True)
-        for name, value in (("ROOT", self.root), ("_names", {}), ("_first", {}), ("_state", {"at": None, "thread": None})):
+        self.told = []
+        for name, value in (("ROOT", self.root), ("_names", {}), ("_first", {}), ("_inside", {}), ("_together", {}),
+                            ("_state", {"at": None, "thread": None, "tell": self.told.append})):
             p = mock.patch.object(cgnames, name, value)
             p.start()
             self.addCleanup(p.stop)
@@ -439,6 +443,68 @@ class CgroupNames(unittest.TestCase):
         w.handle(self.event(-1, events.IN_Q_OVERFLOW))                 # se perdieron avisos: se vuelve a mirar todo
         self.assertEqual(cgnames._names[ino], "system.slice/perdido.service")
 
+    SLICE = "system.slice/system-uwsgi.slice"
+
+    def test_the_slice_of_a_template_has_its_services_one_level_down(self):
+        for rel, want in ((self.SLICE, True), ("web.slice/web-a.slice", True), (WEB, False), ("system.slice", False),
+                          (f"{self.SLICE}/a.slice", False), ("user.slice/user-1000.slice", False),
+                          ("kubepods.slice/kubepods-burstable.slice", False)):
+            self.assertIs(cgnames.nests(rel), want, rel)
+
+    def test_each_instance_has_its_name_and_its_slice_is_told(self):
+        one = self.born(f"{self.SLICE}/uwsgi@1.service")
+        wds = iter(range(1, 50))
+        w = cgnames._Watch(mock.Mock(inotify_init1=lambda flags: 77, inotify_add_watch=lambda fd, path, mask: next(wds)))
+        w.arm()
+        self.assertEqual((sorted(w.dirs.values()), self.told), (["", "system.slice", self.SLICE], [[self.SLICE]]))
+        self.assertEqual((cgnames.nested(), cgnames.path(one)), ([self.SLICE], f"{self.SLICE}/uwsgi@1.service"))
+        two = self.born(f"{self.SLICE}/uwsgi@2.service")
+        w.handle(self.event(next(k for k, v in w.dirs.items() if v == self.SLICE), events.IN_CREATE, "uwsgi@2.service"))
+        self.assertEqual((cgnames.path(two), len(self.told)), (f"{self.SLICE}/uwsgi@2.service", 1))
+        self.assertEqual((cgnames.same(one), cgnames.same(two)), (one, two))
+        three = self.born("system.slice/system-celery.slice/celery@1.service")                # nace el slice, con uno dentro
+        w.handle(self.event(2, events.IN_CREATE, "system-celery.slice"))
+        self.assertEqual((cgnames._names[three], self.told[1:]), ("system.slice/system-celery.slice/celery@1.service",
+                                                                  [["system.slice/system-celery.slice"]]))
+        self.assertIn("system.slice/system-celery.slice", w.dirs.values())
+        self.born("a.slice/a-b.slice/x.service")                                                # un slice de primer nivel, con todo dentro
+        w.handle(self.event(1, events.IN_CREATE, "a.slice"))
+        self.assertEqual(self.told[-1], ["a.slice/a-b.slice"])
+        with mock.patch.dict(cgnames._state, tell=mock.Mock(side_effect=ValueError("x"))):       # se cuenta y se sigue
+            self.born("b.slice/b-c.slice/x.service")
+            w.handle(self.event(1, events.IN_CREATE, "b.slice"))
+        self.assertIn("b.slice/b-c.slice/x.service", cgnames._names.values())
+
+    def test_one_instance_per_connection_counts_as_one(self):
+        """Cada una estrena nombre, habla una vez y termina: solo juntas dicen algo."""
+        up = self.born(self.SLICE)
+        cgnames.note(self.SLICE, up)
+        ids = []
+        for i in range(2 * cgnames.ONE_SHOTS):
+            ids.append(10 ** 6 + i)
+            cgnames.note(f"{self.SLICE}/uwsgi@{i}-10.0.0.5:4{i:03}.service", ids[-1])
+        self.assertEqual({cgnames.same(i) for i in ids}, {up})
+        self.assertEqual(cgnames.same(up), up)
+
+    def test_many_instances_that_last_are_each_its_own(self):
+        cgnames.note(self.SLICE, self.born(self.SLICE))
+        ids = []
+        for i in range(3 * cgnames.ONE_SHOTS):
+            ids.append(self.born(f"{self.SLICE}/uwsgi@{i}.service"))
+            cgnames.note(f"{self.SLICE}/uwsgi@{i}.service", ids[-1])
+        self.assertEqual([cgnames.same(i) for i in ids], ids)
+        for i in range(3 * cgnames.ONE_SHOTS):                                                 # reiniciadas: las mismas
+            cgnames.note(f"{self.SLICE}/uwsgi@{i}.service", 10 ** 6 + i)
+        self.assertEqual([cgnames.same(10 ** 6 + i) for i in range(3 * cgnames.ONE_SHOTS)], ids)
+
+    def test_two_instances_that_beat_apart_are_not_one_beat(self):
+        """Cada una llama a su ritmo; juntas parecían otro."""
+        for i, ino in ((1, 71), (2, 72)):
+            cgnames.note(f"{self.SLICE}/uwsgi@{i}.service", ino)
+        beacon.ingest([(("out", 33, 71, C2, 443), 1), (("out", 33, 72, C2, 443), 1)], NOW - 60)
+        self.assertEqual(sorted(k[2] for k in beacon._series), [71, 72])
+        self.assertEqual(beacon.principal(("out", 33, 71, C2, 443), netcover.cgroup_path)[0], "unit:uwsgi@1.service")
+
     @unittest.skipUnless(sys.platform.startswith("linux"), "inotify")
     def test_with_the_real_inotify(self):
         self.addCleanup(cgnames.stop)
@@ -480,6 +546,34 @@ class CgroupNames(unittest.TestCase):
         self.assertEqual(beacon.ingest([(a, 3)], NOW + 60), 0)
         self.assertEqual(beacon.ingest([(a, 3), (b, 3)], NOW + 120), 1)
         self.assertEqual(list(beacon._series[a]["c"]), [3, 3])
+
+
+class Kin(unittest.TestCase):
+    """Lo aprendido de una instancia vale para las de su plantilla."""
+
+    def test_what_one_instance_does_is_no_news_in_another(self):
+        known = beacon.Known([f"unit:uwsgi@1.service|{C2}|443", f"unit:web.service|{C2}|80", f"uid:www-data|{C2}|8443", 7])
+        for who, port, want in (("unit:uwsgi@1.service", 443, True), ("unit:uwsgi@tienda.service", 443, True),
+                                ("unit:uwsgi@2.service", 80, False), ("unit:celery@1.service", 443, False), ("unit:web.service", 80, True),
+                                ("unit:otro.service", 443, False), ("unit:otro.service", 8443, False), ("session:ana", 8443, False),
+                                ("unit:uwsgi@2.service", 8443, True)):                         # aprendido a nombre de su cuenta
+            self.assertIs(known.has(who, "www-data", C2, port), want, (who, port))
+        self.assertTrue(known.like(f"unit:uwsgi@9.service|{C2}|443"))
+        self.assertFalse(known.like(f"unit:uwsgi@9.service|{C2}|8443"))
+        self.assertIn(f"unit:web.service|{C2}|80", known)
+
+    def test_the_instances_that_are_there_are_told_to_the_kernel(self):
+        loads = []
+        with mock.patch.object(netcover, "_nft_text", lambda t: loads.append(t) or len(t.splitlines()) == 1 and "ya-no" not in t):
+            netcover._nested([])
+            netcover._nested(["system.slice/system-a.slice"])
+            self.assertEqual(loads, ['add element inet arx nested2 { "system.slice/system-a.slice" }\n'])
+            loads.clear()
+            netcover._nested(["system.slice/system-a.slice", "system.slice/ya-no.slice"])     # uno terminó: el otro se pone
+            self.assertEqual([len(t.splitlines()) for t in loads], [2, 1, 1])
+            loads.clear()
+            netcover._nested(["system.slice/ya-no.slice"])                                     # sola, no se intenta dos veces
+            self.assertEqual(len(loads), 1)
 
 
 class ShortIntervals(unittest.TestCase):
