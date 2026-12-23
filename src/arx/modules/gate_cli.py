@@ -65,9 +65,16 @@ def register(sub) -> None:
 
 
 def _word(cfg: dict, perm: str = "configure", action: str = "gate") -> bool:
-    """rc14: una cuenta con el permiso, su clave y su código (sin cuentas todavía, la palabra de siempre)."""
+    """rc14: una cuenta con el permiso, su clave y su código (sin cuentas todavía, la palabra de siempre; sin ninguna
+    de las dos, lo dice y la orden para crear la cuenta)."""
     from arx import accounts
     return accounts.authorize(perm, action) is not None
+
+
+def _hardening_free() -> bool:
+    """Sin ninguna cuenta todavía (ni palabra), lo que solo endurece no pide a nadie: arx gate on y subir a prevent."""
+    from arx import accounts
+    return not accounts.exist() and not (config.load_config() or {}).get("auth_word")
 
 
 def _set(**values) -> dict:
@@ -167,13 +174,16 @@ def run(args: argparse.Namespace) -> int:
             for (unit, sh), n in sorted(habits.items(), key=lambda kv: -kv[1])[:20]:
                 print(f"  {n:5}×  {printable(unitpath.label(unit) if unit else '—')}  {printable(sh)}")
             return 1
-        if not _word(cfg):
+        if not _hardening_free() and not _word(cfg):
             return 1
         _set(mode="prevent")
-        st = config.read_json(gate._state_path(), {}) or {}
-        st.pop("avalanche", None)
-        st["avalanche_cleared"] = time.time()
-        config.write_json(gate._state_path(), st)
+        def cleared(st: dict) -> None:
+            st.pop("avalanche", None)
+            st["avalanche_cleared"] = time.time()
+        if not gate._update_state(cleared, wait=config.LOCK_WAIT_S):
+            print(tr("⚠ The gate is in prevent mode in the configuration, but its state could not be updated (another "
+                     "Arx process holds it): the avalanche mark stays. Run  arx gate prevent  again in a moment."))
+            return 1
         _restart_gate()
         print(tr("✓ Gate in prevent mode: services, containers and accounts without administration can no longer run "
                  "files from writable places (what you allowed still runs; root and administrators, always)."))

@@ -15,6 +15,7 @@ import os
 import threading
 from datetime import datetime, timedelta, timezone
 
+from arx import redact
 from arx import config
 from arx.textio import textlines, textread
 
@@ -42,9 +43,7 @@ def record(entry: dict, now: datetime | None = None) -> None:
     line = json.dumps(e, ensure_ascii=False, default=str)
     path = _dir() / f"{now:%Y-%m}.jsonl"
     with _lock:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
-        with os.fdopen(fd, "a", encoding="utf-8") as f:
-            f.write(line + "\n")
+        config.append_line(path, line)
 
 
 def entries(days: int = 90, now: datetime | None = None) -> list[dict]:
@@ -98,7 +97,7 @@ def label_by_behavior(bfp: str, value: str, by: str) -> int:
 
 def verdicts_for(bfp: str, limit: int = 5) -> list[dict]:
     lab = labels()
-    out = [{"at": e.get("at", "")[:16], "verdict": e.get("verdict"), "certainty": e.get("certainty"),
+    out = [{"at": redact.cut(e.get("at", ""), 16), "verdict": e.get("verdict"), "certainty": e.get("certainty"),
             "action": e.get("decided"), "label": (lab.get(e.get("id")) or {}).get("label")}
            for e in entries(90) if e.get("bfp") == bfp]
     return out[-limit:]

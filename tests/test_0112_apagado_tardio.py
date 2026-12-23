@@ -1150,12 +1150,13 @@ class WhatIsWrittenThroughADirectoryDescriptor(t._Clean):
     def test_the_common_writers_look_before_opening(self):
         from arx.modules import recovery, safepath
         target = os.path.join(self.root, "f")
-        self.assertFalse(safepath.write_file(target, b"x", 0o600))
+        with self.assertRaises(OSError):
+            safepath.create(target, b"x", 0o600)
         self.assertEqual(safepath.replace_file(target, b"x", 0o600), "error")
         self.assertFalse(recovery._restore_one(os.path.join(self.d, "src"), None, target))
         self.assertEqual(os.listdir(self.root), [])
         config.disk_rest(False)
-        self.assertTrue(safepath.write_file(target, b"x", 0o600))   # con el disco de vuelta, como siempre
+        safepath.create(target, b"x", 0o600)   # con el disco de vuelta, como siempre
 
 
 class SshWhileTheDiskRests(t._Clean):

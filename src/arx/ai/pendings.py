@@ -63,6 +63,7 @@ from arx.ai import GUESTS_RULE, tools, usage
 from arx.ai import verdict as ver
 from arx.i18n import lang, tr
 from arx.textio import textlines
+from arx.statelock import serialized
 
 EVERY_S = 1800
 AFTER_H = 6
@@ -213,7 +214,7 @@ def collect(cfg: dict | None, now: datetime | None = None, every: bool = False) 
                     "gone_at": e.get("gone_at")})
     for g in response.pending_decisions():
         out.append({"cid": f"blk:{g['group']}", "source": "blocks", "ref": g["group"], "since": g.get("since"),
-                    "sev": "high", "kind": "block_decisions", "detail": "; ".join(g.get("details") or [])[:600],
+                    "sev": "high", "kind": "block_decisions", "detail": redact.cut("; ".join(g.get("details") or []), 600),
                     "target": {"group": g["group"], "blocks": g.get("n")}})
     for a in response.locked_accounts():
         if a.get("kept_by"):
@@ -267,7 +268,7 @@ def options_for(c: dict, now: datetime | None = None) -> tuple[list[dict], list[
             human.append({**accept, "cls": "human", "label": tr("Accept it as normal (only you, with your code)")})
         hardens = c.get("kind") in actions.AUTHORIZE_HARDENS
         ai.append({"id": "authorize", "cls": "harden" if hardens else "amputate",
-                   "label": tr("Carry out the pending action: {what}", what=str(c.get("remediation") or "?")[:160]),
+                   "label": tr("Carry out the pending action: {what}", what=redact.cut(c.get("remediation") or "?", 160)),
                    "effect": tr("it hardens the server and can be undone") if hardens else
                    tr("it can affect the server: only against a serious attack in progress")})
         if _gone(c, now):   # el barrido ya no lo ve (el fichero se fue, el SUID se quitó): el pendiente no tiene objeto
@@ -462,8 +463,8 @@ def clean(obj, ids: list[str]) -> dict | None:
     if not isinstance(ev, list) or not all(isinstance(e, str) for e in ev):
         return None
     lim = {"pending_plain": 400, "analysis": 900, "reason": 500}
-    text = {k: redact.printable(str(obj.get(k) or ""))[:n] for k, n in lim.items()}
-    return {"verdict": v, "confidence": c, "option": o, "evidence_used": [e[:8] for e in ev[:40]], **text}
+    text = {k: redact.cut(obj.get(k) or "", n, show=True) for k, n in lim.items()}
+    return {"verdict": v, "confidence": c, "option": o, "evidence_used": [redact.cut(e, 8) for e in ev[:40]], **text}
 
 
 def _dossier(c: dict, opts: list[dict], human: list[dict], base: dict | None, prov: dict | None,
@@ -495,9 +496,9 @@ def _dossier(c: dict, opts: list[dict], human: list[dict], base: dict | None, pr
         if actor:
             d.add("intrusion.account", user, "arx")
             d.add("intrusion.contained_at", actor.get("contained_at"), "arx")
-            d.add("intrusion.signals", [str(s.get("kind") or s.get("fp") or "")[:40]
+            d.add("intrusion.signals", [redact.cut(s.get("kind") or s.get("fp") or "", 40)
                                         for s in (actor.get("signals") or [])[:12]], "arx")
-            d.add("intrusion.signals_before_containment", [str(s.get("kind") or s.get("fp") or "")[:40]
+            d.add("intrusion.signals_before_containment", [redact.cut(s.get("kind") or s.get("fp") or "", 40)
                                                            for s in (actor.get("history") or [])[-12:]], "arx")
             try:   # 02-H3: lo que prueba (y lo dice el código): la historia confirma una intrusión
                 d.add("intrusion.confirmed", bool(actor.get("contained_at")) or intrusion.confirmed(
@@ -545,7 +546,7 @@ def investigate(c: dict, cfg: dict, base: dict | None, eng_factory=None, now: da
         # menudo) para llegar a lo mismo; el informe dice por qué la decisión es solo del dueño
         why = _owner_only_reason(c) or tr("the AI cannot do anything here but leave it for you")
         v = {"verdict": "unknown", "confidence": 0, "option": "leave", "evidence_used": [],
-             "pending_plain": redact.printable(str(c.get("detail") or ""))[:400],
+             "pending_plain": redact.cut(c.get("detail") or "", 400, show=True),
              "analysis": tr("Not sent to the model: {why}", why=why), "reason": why}
         return {"cid": c["cid"], "case": c, "verdict": v, "certainty": 0, "certainty_parts": {}, "options": opts,
                 "human_options": human, "decision": "leave", "recommended": "leave", "why_not": why,
@@ -572,7 +573,7 @@ def investigate(c: dict, cfg: dict, base: dict | None, eng_factory=None, now: da
             facts = tools.run(obj["tool"], anon.restore(obj.get("args") or {}), {"bfp": c["cid"]})
             ids_new = [fid for n, val, t in facts if (fid := d.add(n, val, t))]
             shown = [d.by_id[x] for x in ids_new]
-            messages += [{"role": "assistant", "content": json.dumps(obj, ensure_ascii=False)[:4000]},
+            messages += [{"role": "assistant", "content": redact.cut(json.dumps(obj, ensure_ascii=False), 4000)},
                          {"role": "user", "content": redact.untrusted(
                              "telemetry", anon.text(json.dumps({"facts": shown}, ensure_ascii=False)), fence) + "\n"
                              + (f"Steps left: {STEPS - i - 1}." if STEPS - i - 1 > 1 else
@@ -771,6 +772,7 @@ def _integrity_snapshot(path: str) -> dict:
     return snap
 
 
+@serialized("state")
 def _integrity_restore(path: str, snap: dict) -> None:
     from arx.modules import baseline, response
     with config.locked("baseline"):
@@ -794,9 +796,7 @@ def _integrity_restore(path: str, snap: dict) -> None:
     else:
         manifest[path] = snap["vault_entry"]
         if snap.get("vault_b64"):
-            fd = os.open(q, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-            with os.fdopen(fd, "wb") as f:
-                f.write(base64.b64decode(snap["vault_b64"]))
+            config.write_file(q, base64.b64decode(snap["vault_b64"]))
     config.write_json(response._vault_manifest_path(), manifest)
 
 
@@ -866,7 +866,7 @@ def _undo_record(rec: dict) -> tuple[bool, str]:
         _integrity_restore(u["path"], u["snap"] or {})
         return True, tr("the change is no longer accepted: on the next sweep Arx shows it again and offers to revert it")
     if u["kind"] == "authorize":
-        return response.undo(str(u.get("fp") or "")[:10])
+        return response.undo(redact.cut(u.get("fp") or "", 10))
     if u["kind"] == "dismiss":
         return response.restore_pending(u.get("item") or {}), tr("it is pending again")
     if u["kind"] == "undecide":
@@ -895,11 +895,11 @@ def undo(rid: str, by: str) -> tuple[bool, str]:
     with _Locked():
         st = _load()
         rec = st["records"][rid]
-        rec.update(undone=True, undone_by=str(by)[:40], undone_at=_iso(_now()))
+        rec.update(undone=True, undone_by=redact.cut(by, 40), undone_at=_iso(_now()))
         st["seen"].setdefault(rec["cid"], {}).update(undone=True)
         _save(st)
-    response.record({"kind": "ai_pending_undone", "sev": "info", "id": rid, "by": str(by)[:40],
-                     "detail": tr("AI decision {rid} undone by {by}: {msg}", rid=rid, by=str(by)[:40], msg=msg)[:400]})
+    response.record({"kind": "ai_pending_undone", "sev": "info", "id": rid, "by": redact.cut(by, 40),
+                     "detail": redact.cut(tr("AI decision {rid} undone by {by}: {msg}", rid=rid, by=redact.cut(by, 40), msg=msg), 400)})
     return True, msg
 
 
@@ -921,11 +921,11 @@ def choose(rid: str, opt: str, by: str) -> tuple[bool, str]:
     ok, msg, _u = _apply_option(opt, rec["case"], by)
     with _Locked():
         st = _load()
-        st["records"][rid].update(chosen=opt, chosen_by=str(by)[:40], chosen_at=_iso(_now()))
+        st["records"][rid].update(chosen=opt, chosen_by=redact.cut(by, 40), chosen_at=_iso(_now()))
         _save(st)
-    response.record({"kind": "ai_pending_choice", "sev": "info", "id": rid, "by": str(by)[:40], "option": opt,
-                     "detail": tr("for AI decision {rid}, {by} chose «{opt}»: {msg}", rid=rid, by=str(by)[:40],
-                                  opt=opt, msg=msg)[:400]})
+    response.record({"kind": "ai_pending_choice", "sev": "info", "id": rid, "by": redact.cut(by, 40), "option": opt,
+                     "detail": redact.cut(tr("for AI decision {rid}, {by} chose «{opt}»: {msg}", rid=rid, by=redact.cut(by, 40),
+                                  opt=opt, msg=msg), 400)})
     return ok, msg
 
 
@@ -935,7 +935,7 @@ def author_facts(prov: dict | None) -> dict:
     out = {}
     for name, val in ((prov or {}).get("facts") or {}).items():
         if str(name).startswith("author.") and isinstance(val, (list, tuple)) and val:
-            out[str(name)[7:]] = redact.printable(str(val[0]))[:120]
+            out[str(name)[7:]] = redact.cut(val[0], 120, show=True)
     return out
 
 
@@ -975,7 +975,7 @@ def report_text(rec: dict) -> str:
     if rec.get("shadow"):
         head += "\n" + tr("(shadow: this is what it would have done; nothing was changed)")
     lines = [head + (f"  ·  {rec.get('model')}" if rec.get("model") else ""), "",
-             tr("What was pending"), v.get("pending_plain") or str(rec["case"].get("detail") or "")[:300], ""]
+             tr("What was pending"), v.get("pending_plain") or redact.cut(rec["case"].get("detail") or "", 300), ""]
     if rec.get("author"):   # 02-H5: quién lo hizo, según auditd y sshd (no según el modelo)
         lines += [tr("Who made the change (checked by Arx)"), _author_text(rec["author"]), ""]
     if (only := _owner_only_reason(rec["case"])):
@@ -1002,7 +1002,7 @@ def report_text(rec: dict) -> str:
         lines.append(v["reason"])
     lines += ["", tr("What changes"), chosen.get("effect", "—")]
     if rec.get("result") and dec != "leave":
-        lines.append(str(rec["result"])[:300])
+        lines.append(redact.cut(rec["result"], 300))
     lines += ["", tr("To undo it or choose another option: the buttons, or"),
               f"  arx ai pending undo {rec['rid']}   ·   arx ai pending choose {rec['rid']} <n>"]
     return "\n".join(lines)
@@ -1010,7 +1010,7 @@ def report_text(rec: dict) -> str:
 
 def _offers(rec: dict) -> list[dict]:
     ctx = {"fp": f"ai-pending:{rec['rid']}", "sev": rec["case"].get("sev"), "kind": "ai_pending",
-           "detail": str(rec["case"].get("detail") or "")[:200], "ttl_s": UNDO_TTL_S}
+           "detail": redact.cut(rec["case"].get("detail") or "", 200), "ttl_s": UNDO_TTL_S}
     out = []
     if rec.get("decision") != "leave" and rec.get("applied"):
         out.append({"action": "pending_undo", "ref": rec["rid"], "code": needs_code(rec["rid"]), **ctx})
@@ -1018,10 +1018,10 @@ def _offers(rec: dict) -> list[dict]:
     for i, o in enumerate(opts, 1):
         if o["id"] in (rec.get("decision"), "leave"):
             continue
-        out.append({"action": "pending_choose", "ref": f"{rec['rid']}:{o['id']}", "text": f"{i}. {o['label']}"[:60],
+        out.append({"action": "pending_choose", "ref": f"{rec['rid']}:{o['id']}", "text": redact.cut(f"{i}. {o['label']}", 60),
                     "code": needs_code(rec["rid"], o["id"]), **ctx})
     for o in rec.get("human_options") or []:
-        out.append({"action": "pending_choose", "ref": f"{rec['rid']}:{o['id']}", "text": o["label"][:60],
+        out.append({"action": "pending_choose", "ref": f"{rec['rid']}:{o['id']}", "text": redact.cut(o["label"], 60),
                     "code": needs_code(rec["rid"], o["id"]), **ctx})
     return out[:6]
 
@@ -1139,7 +1139,7 @@ def _finish(r: dict, cfg: dict, enforce: bool, notify_send=None) -> dict | None:
     response.record({"kind": "ai_pending_resolved", "sev": "info", "id": rec["rid"], "decision": r["decision"],
                      "recommended": r["recommended"], "shadow": rec["shadow"], "applied": rec["applied"],
                      "certainty": r["certainty"], "model": r.get("model"),
-                     "detail": tr("AI on pending {cid}: {d}", cid=r["cid"], d=rec.get("result") or r["decision"])[:400]})
+                     "detail": redact.cut(tr("AI on pending {cid}: {d}", cid=r["cid"], d=rec.get("result") or r["decision"]), 400)})
     try:
         (notify_send or notify.send)(report_text(rec), cfg, actions=_offers(rec))
     except Exception:  # noqa: BLE001 - el aviso no deshace la decisión

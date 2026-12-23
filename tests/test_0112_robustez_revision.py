@@ -77,7 +77,7 @@ class StrictByDefault(Base):
 
         def post(url, payload, timeout=15):
             if url.endswith("/getUpdates"):
-                return {"result": [{"update_id": 7, "message": {"chat": {"id": 42}, "text": "/status"}}]}
+                return {"result": [{"update_id": 7, "message": {"chat": {"id": 42, "type": "private"}, "text": "/status"}}]}
             answered.append(payload)
             return {"ok": True}
         with mock.patch.object(telegram, "handle_text", side_effect=lambda *a, **k: answered.append("orden") or "ok"):
@@ -184,7 +184,7 @@ class Retention(LogBase):
                 self.add(f"cosa {i:03d}", T0 + 1200 * (i + 1))
         rep = logchain.verify(self.log, anchor_key=anchor, history=True)
         self.assertFalse(rep["ok"])
-        self.assertIn("no se pudo aplicar el ancla", rep["anchor_note"])
+        self.assertIn("el ancla no se pudo aplicar", rep["anchor_note"])
         self.assertFalse(rep["anchored"])
         self.assertFalse([p for p in rep["problems"] if "falsific" in p["what"]])
         self.assertEqual(rep["missing"]["from"], 0)

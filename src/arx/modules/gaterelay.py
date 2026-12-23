@@ -76,13 +76,10 @@ def read_state(path: str = STATE) -> dict:
 
 
 def write_state(st: dict, path: str = STATE) -> None:
+    from arx import config
     with contextlib.suppress(OSError):
         os.makedirs(os.path.dirname(path), exist_ok=True)
-        tmp = f"{path}.{os.getpid()}"
-        with open(tmp, "w", encoding="utf-8") as f:
-            json.dump(st, f)
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
+        config.write_file(path, json.dumps(st))
 
 
 def preload(cfg: dict | None = None) -> None:

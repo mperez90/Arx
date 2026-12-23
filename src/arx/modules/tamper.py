@@ -23,17 +23,16 @@ Coste en reposo: una petición netlink, ~15 lecturas de /proc/sys y ~8 `stat` po
 from __future__ import annotations
 
 import glob
-import json
 import os
 import re
 import socket
 import struct
-import subprocess
 import time
 
 from arx import runcmd
 from arx.i18n import tr
 from arx.textio import textlines
+from arx.statelock import serialized
 
 # ── el cortafuegos del host ──────────────────────────────────────────────────
 NFNLGRP_NFTABLES = 7
@@ -216,14 +215,8 @@ def weakenings(before: dict, after: dict) -> list[dict]:
 
 
 def _list_ruleset() -> dict | None:
-    if not runcmd.tool("nft"):
-        return None
-    try:
-        r = runcmd.run(["nft", "-j", "list", "ruleset"], capture_output=True, text=True, timeout=LIST_TIMEOUT_S,
-                           env={"LC_ALL": "C"})
-        return json.loads(r.stdout) if r.returncode == 0 and r.stdout.strip() else None
-    except (OSError, subprocess.TimeoutExpired, ValueError):
-        return None
+    from arx.modules import nftrules
+    return nftrules.host_listing(as_json=True, timeout=LIST_TIMEOUT_S) if runcmd.tool("nft") else None
 
 
 def firewall(now: float | None = None, generation=None, lister=None) -> list[dict]:
@@ -523,6 +516,7 @@ def _journald_storage(paths=JOURNALD_CONF) -> str:
     return value
 
 
+@serialized("tamper_journald", soft=True)
 def journald_storage(paths=JOURNALD_CONF) -> list[dict]:
     """journald deja de guardar en disco (Storage=none o volatile): lo de antes de un reinicio se pierde, y el intruso
     lo sabe. Lo que había al sellar (o en el primer barrido) es la referencia; endurecer no se avisa."""

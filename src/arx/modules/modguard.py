@@ -34,6 +34,7 @@ import time
 
 from arx import config, runcmd
 from arx.i18n import tr
+from arx.textio import kernel_set
 from arx.modules import bpflsm as b
 
 SIG_PARAM = "/sys/module/module/parameters/sig_enforce"
@@ -156,8 +157,7 @@ def apply_signed(cfg: dict | None, path: str = SIG_PARAM, check=blockers) -> dic
             return {"state": "off", "why": "; ".join(found[:3]) + ("…" if len(found) > 3 else ""), "changed": False,
                     "blockers": found}
     try:
-        with open(path, "w") as f:
-            f.write("1")
+        kernel_set(path, 1)
     except OSError as e:
         return {"state": "off", "why": f"{type(e).__name__}: {e}", "changed": False}
     return {"state": "on" if sig_enforced(path) else "off", "why": None, "changed": True}

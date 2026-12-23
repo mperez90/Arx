@@ -43,6 +43,7 @@ from arx.modules import (authsvc, baseline, burst, canaries, cnsilence, containe
                          telegram, vaccines, vitals, webroots)
 from arx.modules import fusefence, hangguard
 from arx.textio import textlines   # 0.1.2 · límites (L4-7, L4-8)
+from arx.statelock import serialized
 
 SYSTEM_PROMPT = (
     "You are Arx, the defensive guardian of this server. Answer briefly and action-first, in "
@@ -1688,7 +1689,7 @@ def sweep(base: dict, enforce: bool = False, include_suid: bool = True,
     _quietly(lambda: _gate_admins(None), None)   # B2: quién administra (el modo del gate, del disco: cambia en marcha)
     if time.monotonic() - _self_checked[0] >= SELF_CHECK_EVERY_S:  # ¿alguien ha tocado a Arx? (DoD-6)
         _self_checked[0] = time.monotonic()
-        findings += _quietly(lambda: service.self_check(), [])
+        findings += _quietly(service.mended_findings, []) + _quietly(lambda: service.self_check(), [])
     if reset:
         findings.append(reset)
     if remind:
@@ -2045,6 +2046,7 @@ def _budget_left(cfg: dict) -> int:
 _budget_lock = threading.Lock()  # el hilo del modelo y los demás gastan del mismo presupuesto
 
 
+@serialized("ai_day", soft=True)
 def _spend_budget() -> None:
     today = datetime.now(timezone.utc).date().isoformat()
     with _budget_lock:
@@ -2426,6 +2428,7 @@ AI_DOWN_MIN_S = 600   # B106: lo transitorio solo se avisa tras 10 min seguidos 
 _ai_checked = [-AI_NOTICES_EVERY_S]
 
 
+@serialized("ai_notices", soft=True)
 def _ai_notices(cfg: dict, now: float | None = None) -> list[str]:
     """Lo que el operador IA te dice por su cuenta, como mucho una vez: un día de gasto anómalo (alguien provocando
     alertas para gastar tokens) y que ya tiene historia para salir de la sombra. Sin canales, nada."""
@@ -2469,6 +2472,7 @@ def _ai_notices(cfg: dict, now: float | None = None) -> list[str]:
     return sent
 
 
+@serialized("ai_notices", soft=True)
 def _ai_health_notices(cfg: dict, now: float | None = None) -> str | None:
     """B106: cuando NINGÚN proveedor del modelo contesta, se dice una vez (incidente alto en el registro, y por los
     canales si los hay) y otra cuando vuelven. Servidor de pruebas: Kimi suspendida por saldo 36 h sin que nada lo
@@ -2510,6 +2514,7 @@ def _ai_health_notices(cfg: dict, now: float | None = None) -> str | None:
     return None
 
 
+@serialized("daily_report", soft=True)
 def _daily_report(cfg: dict, now: float | None = None) -> bool:
     """Una vez al día, lo que espera tu decisión y cómo va el ruido. Sin canales, nada."""
     if not notify.channels(cfg) or (cfg.get("notify") or {}).get("daily_report") is False:

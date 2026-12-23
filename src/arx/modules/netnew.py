@@ -537,35 +537,19 @@ def destinations_at(uid: int, since: float) -> list[tuple[str, int, float]]:
         return [(k[0], k[1], t) for k, t in (_recent.get(uid) or {}).items() if t >= cut]
 
 
-def seed_from_kernel(listing: dict | None = None, now: float | None = None) -> int:
+def seed_from_kernel(read=None, now: float | None = None) -> int:
     """Lo que el núcleo aún recuerda (los conjuntos `seen_new`, 10 min) al arrancar: tras una actualización, la memoria
-    de «cuenta → destino» no empieza vacía. Devuelve cuántos."""
-    import json
+    de «cuenta → destino» no empieza vacía. Devuelve cuántos. `read`: quien lee un conjunto (por netlink)."""
+    from arx.modules import nftnl
     now = time.time() if now is None else now
     n = 0
     for sset in ("seen_new4", "seen_new6"):
-        data = listing
-        if data is None:
-            try:
-                r = runcmd.run(["nft", "-j", "list", "set", "inet", "arx", sset], capture_output=True, text=True,
-                                   timeout=10)
-                data = json.loads(r.stdout or "{}") if r.returncode == 0 else {}
-            except (OSError, subprocess.TimeoutExpired, ValueError):
-                data = {}
-        for obj in (data or {}).get("nftables") or []:
-            for e in ((obj.get("set") or {}).get("elem") or []) if isinstance(obj, dict) else []:
-                elem = e.get("elem") if isinstance(e, dict) and "elem" in e else {"val": e}
-                val = elem.get("val") if isinstance(elem, dict) else None
-                parts = (val or {}).get("concat") if isinstance(val, dict) else None
-                if not (isinstance(parts, list) and len(parts) == 3):
-                    continue
-                uid, daddr, port = parts
-                if isinstance(uid, int) and isinstance(daddr, str) and isinstance(port, int):
-                    left = elem.get("expires") if isinstance(elem.get("expires"), (int, float)) else 0
-                    remember(uid, daddr, port, now - max(0, 600 - left))
-                    n += 1
-        if listing is not None:
-            break
+        elems = (read or nftnl.set_elements)(sset)
+        for e in elems if isinstance(elems, list) else ():
+            k = nftnl.account_key(e["key"], sset.endswith("6"))
+            if k:
+                remember(*k, now - max(0, 600 - (e.get("expires_ms") or 0) / 1000))
+                n += 1
     return n
 
 

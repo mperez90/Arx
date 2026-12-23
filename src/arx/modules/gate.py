@@ -60,8 +60,9 @@ import time
 
 from arx import config, obstime, runcmd, tpmseal
 from arx.i18n import tr
-from arx.modules import procid, statsig, unitpath, vitals
-from arx.textio import textlines, textread
+from arx.modules import fanfd, procid, statsig, unitpath, vitals
+from arx.textio import kernel_set, textlines, textread
+from arx.statelock import serialized
 
 FAN_CLASS_CONTENT, FAN_CLOEXEC = 0x4, 0x1
 FAN_CLASS_NOTIF, FAN_NONBLOCK = 0x0, 0x2
@@ -160,6 +161,24 @@ def settings(cfg: dict | None = None) -> dict:
 
 def _state_path():
     return config.state_dir() / "gate_state.json"
+
+
+STATE_LOCK = "gate_state"     # el de gate_state.json: lo escriben el gate y `arx gate prevent`
+STATE_LOCK_WAIT_S = 2.0       # el gate no espera más (lo reintenta en su vuelta siguiente); el hilo que contesta a
+                              # fanotify nunca lo toma
+
+
+def _update_state(change, wait: float = STATE_LOCK_WAIT_S) -> bool:
+    """Cambia gate_state.json releyéndolo bajo su cerrojo. Con el cerrojo ocupado más de `wait`: False, sin escribir.
+    Sin poder escribir, OSError (como write_json)."""
+    try:
+        with config.locked(STATE_LOCK, timeout=wait):
+            st = config.read_json(_state_path(), {}) or {}
+            change(st)
+            config.write_json(_state_path(), st)
+            return True
+    except config.LockTimeout:
+        return False
 
 
 def admins_path():
@@ -795,7 +814,7 @@ def allow_pending(fd: int, limit: int = 100000, budget_s: float = 2.0) -> int:
     done, until = 0, time.monotonic() + budget_s
     while done < limit and time.monotonic() < until:
         try:
-            data = os.read(fd, 64 * 1024)
+            data, _emptied = fanfd.read(fd)
         except OSError:
             break   # EAGAIN: nada más en cola
         if not data:
@@ -1987,12 +2006,12 @@ class Gate:
                 tracker.busy = True   # B101: eventos leídos sin atender (opwrites.Tracker.settled)
             try:   # R3: `busy` se quita aunque algo se escape del lote
                 try:
-                    data = os.read(self.fd, 64 * 1024)
+                    data, emptied = fanfd.read(self.fd)
                 except OSError as e:
                     if e.errno in (errno.EAGAIN, errno.EINTR):
                         return
                     raise
-                if len(data) < 60 * 1024:   # no llenó el búfer: la cola quedó vacía en esa lectura
+                if emptied:
                     drained_at = read_at
                 for mask, efd, pid in parse(data):
                     if efd < 0:
@@ -2030,7 +2049,7 @@ class Gate:
                 self.authorship.drained(before=drained_at)
         if self.bait_fd >= 0 and self.bait_fd in r:
             try:
-                data = os.read(self.bait_fd, 64 * 1024)
+                data, _emptied = fanfd.read(self.bait_fd)
             except OSError:
                 data = b""
             for mask, efd, pid in parse(data):
@@ -2470,31 +2489,33 @@ def _save_status(g: Gate) -> None:
            vitals.silenced_status(0)["total"].bit_length())   # 05-B R7: al doblarse lo apartado, no en cada uno
     if getattr(g, "_saved_sig", None) == sig:
         return
-    st = config.read_json(_state_path(), {}) or {}
-    st.update({"files": {"mode": ("partial" if g.file_failed else "full") if g.file_marks else "off",
-                         "marks": len(g.file_marks), "failed": g.file_failed[:10]}})
-    st.pop("unavailable", None)
-    st["ran"] = True
-    st.update({"at": time.time(), "pid": os.getpid(), "start": _proc_start(), "mode": g.mode, "zones": sorted(
-        {z.get("name") for z in g.zones.values() if z.get("name")}), "dir_marks": g.dir_marks,
-        "failed": g.failed[:20], "counts": dict(g.counts),
-        "backend": {"name": settings(g.cfg)["backend"], "kernel": g.bpf is not None, "why": g.bpf_why,
-                    "protected": len({*g.bpf.protected.values()}) if g.bpf is not None else 0,
-                    "denied": g.bpf_denied,
-                    # gatepin: fijado en el conjunto de la autoprotección (sigue negando si el gate muere)
-                    "pinned": bool(getattr(g.bpf, "pinned", None)), "pin_why": getattr(g, "bpf_pin_why", None),
-                    "beat_why": getattr(g, "bpf_beat_why", None)},
-        "brake": {"on": getattr(g, "brake", None) is not None, "why": getattr(g, "brake_why", None),
-                  "hooks": list(getattr(getattr(g, "brake", None), "hooks", []) or []),
-                  "denied": getattr(g, "brake_denied", 0)},
-        # gatefix4: la barrera del núcleo contra procesos nuevos (seccomp) y los intentos que vio la de Python
-        "no_processes": {"kernel": bool(_seccomp_state.get("on")), "why": _seccomp_state.get("why"),
-                         "abi": _seccomp_state.get("abi"), "log": bool(_seccomp_state.get("log")),
-                         "refused": sorted(_refused_where)[:20]},
-        "silenced": vitals.silenced_status(5)})
-    if getattr(g, "apart", None) is not None:
-        st["apart"] = g.apart.dump()
-    config.write_json(_state_path(), st)
+    def fill(st: dict) -> None:
+        st.update({"files": {"mode": ("partial" if g.file_failed else "full") if g.file_marks else "off",
+                             "marks": len(g.file_marks), "failed": g.file_failed[:10]}})
+        st.pop("unavailable", None)
+        st["ran"] = True
+        st.update({"at": time.time(), "pid": os.getpid(), "start": _proc_start(), "mode": g.mode, "zones": sorted(
+            {z.get("name") for z in g.zones.values() if z.get("name")}), "dir_marks": g.dir_marks,
+            "failed": g.failed[:20], "counts": dict(g.counts),
+            "backend": {"name": settings(g.cfg)["backend"], "kernel": g.bpf is not None, "why": g.bpf_why,
+                        "protected": len({*g.bpf.protected.values()}) if g.bpf is not None else 0,
+                        "denied": g.bpf_denied,
+                        # gatepin: fijado en el conjunto de la autoprotección (sigue negando si el gate muere)
+                        "pinned": bool(getattr(g.bpf, "pinned", None)), "pin_why": getattr(g, "bpf_pin_why", None),
+                        "beat_why": getattr(g, "bpf_beat_why", None)},
+            "brake": {"on": getattr(g, "brake", None) is not None, "why": getattr(g, "brake_why", None),
+                      "hooks": list(getattr(getattr(g, "brake", None), "hooks", []) or []),
+                      "denied": getattr(g, "brake_denied", 0)},
+            # gatefix4: la barrera del núcleo contra procesos nuevos (seccomp) y los intentos que vio la de Python
+            "no_processes": {"kernel": bool(_seccomp_state.get("on")), "why": _seccomp_state.get("why"),
+                             "abi": _seccomp_state.get("abi"), "log": bool(_seccomp_state.get("log")),
+                             "refused": sorted(_refused_where)[:20]},
+            "silenced": vitals.silenced_status(5)})
+        if getattr(g, "apart", None) is not None:
+            st["apart"] = g.apart.dump()
+
+    if not _update_state(fill):
+        return       # el cerrojo, ocupado: la vez siguiente (la firma no queda guardada)
     g._saved_sig = sig   # solo ya escrito: un estado que no cupo se reintenta (P4)
 
 
@@ -2504,10 +2525,8 @@ def _begin_week(g: Gate) -> None:
     if not g.apart.begins or config.disk_resting():
         return
     try:
-        st = config.read_json(_state_path(), {}) or {}
-        st["apart"] = g.apart.dump()
-        config.write_json(_state_path(), st)
-        g.apart.begins = False
+        if _update_state(lambda st: st.__setitem__("apart", g.apart.dump())):
+            g.apart.begins = False
     except OSError as e:
         vitals.swallowed("gate._begin_week", e)
 
@@ -2620,8 +2639,7 @@ def keep_own_limits(limits: dict | None = None, oom: int = GATE_OOM_SCORE, cgrou
             if have is None or have >= (float("inf") if want is None else want):
                 continue
             try:
-                with open(path, "w", encoding="ascii") as f:
-                    f.write("max" if want is None else str(want))
+                kernel_set(path, "max" if want is None else want)
                 out.append(f"{name}={cur}")
             except OSError:
                 continue
@@ -2629,8 +2647,7 @@ def keep_own_limits(limits: dict | None = None, oom: int = GATE_OOM_SCORE, cgrou
         with open(f"{proc}/oom_score_adj", encoding="ascii", errors="replace", newline="\n") as f:
             cur = f.read().strip()
         if cur != str(oom):
-            with open(f"{proc}/oom_score_adj", "w", encoding="ascii") as f:
-                f.write(str(oom))
+            kernel_set(f"{proc}/oom_score_adj", oom)
             out.append(f"oom_score_adj={cur}")
     except OSError:
         pass
@@ -3179,10 +3196,9 @@ class _Writer:
             if reads:
                 _append_events(reads, fpath)
             if self.avalanche is not None and not config.disk_resting():
-                st = config.read_json(_state_path(), {}) or {}
-                st["avalanche"] = self.avalanche
-                config.write_json(_state_path(), st)
-                self.avalanche = None
+                seen = self.avalanche
+                if _update_state(lambda st: st.__setitem__("avalanche", seen)):
+                    self.avalanche = None
             if final or time.monotonic() >= self.status_at:
                 _save_status(g)   # solo escribe si algo cambió
                 saved = not config.disk_resting()
@@ -3263,9 +3279,10 @@ def run_service(cfg: dict | None = None) -> int:
         # por caído
         print(tr("The gate cannot start here: {e}", e=e), flush=True)
         try:   # sin sitio para decirlo: se dice aquí y no un bucle de reinicios
-            st = config.read_json(_state_path(), {}) or {}
-            st.update(unavailable={"at": time.time(), "why": str(e)[:200]}, files={"mode": "unavailable"})
-            config.write_json(_state_path(), st)
+            why = str(e)[:200]
+            if not _update_state(lambda st: st.update(unavailable={"at": time.time(), "why": why},
+                                                      files={"mode": "unavailable"}), wait=config.LOCK_WAIT_S):
+                print(tr("⚠ gate: its state could not be written (another Arx process holds it)"), flush=True)
         except OSError as err:
             print(tr("⚠ gate: its state could not be written ({e})", e=err), flush=True)
         if keeps_verifier():
@@ -3978,9 +3995,11 @@ def install_unit(exec_start: str | None = None) -> bool:
     except OSError:
         current = None
     if current != text:
-        Path(UNIT_PATH).write_text(text)
-        os.chmod(UNIT_PATH, 0o644)
-        service._seal_extra([UNIT_PATH], add=True)
+        done, failed = service.place_units({UNIT_PATH: text})
+        if failed:
+            service.say_not_written(failed)
+            return False
+        service._seal_extra(done, add=True)
     return True
 
 
@@ -4007,6 +4026,7 @@ def _cursor_path():
     return config.state_dir() / "gate_cursor.json"
 
 
+@serialized("gate_cursor")
 def read_events(limit_bytes: int = 1 << 20) -> list[dict]:
     """Lo nuevo de gate_events.jsonl desde el último cursor (solo líneas completas; una rotación vuelve a empezar)."""
     path = events_path()

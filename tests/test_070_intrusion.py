@@ -684,15 +684,22 @@ class C2FromItsOwnScripts(unittest.TestCase):
 
 class SeedFromKernel(unittest.TestCase):
     def test_after_an_upgrade_the_last_ten_minutes_are_known(self):
-        from arx.modules import netnew
+        import socket
+        import struct
+        from arx.modules import netnew, nftnl
         netnew._recent.clear()
         netnew._first.clear()
         self.addCleanup(netnew._recent.clear)
-        listing = {"nftables": [{"metainfo": {}}, {"set": {"name": "seen_new4", "elem": [
-            {"elem": {"val": {"concat": [1013, "195.24.237.240", 80]}, "timeout": 600, "expires": 420}},
-            {"elem": {"val": {"concat": ["x", "1.1.1.1", 80]}}}]}}]}
-        self.assertEqual(netnew.seed_from_kernel(listing, now=__import__("time").time()), 1)
-        self.assertEqual(netnew.destinations(1013, 0), [("195.24.237.240", 80)])
+        now = __import__("time").time()
+        v4 = struct.pack("=I", 1013) + socket.inet_aton("195.24.237.240") + b"\0\x50\0\0"
+        v6 = struct.pack("=I", 1014) + socket.inet_pton(socket.AF_INET6, "2001:db8::7") + b"\x01\xbb\0\0"
+        sets = {"seen_new4": [{"key": v4, "timeout_ms": 600_000, "expires_ms": 420_000}, {"key": b"otra cosa"}],
+                "seen_new6": [{"key": v6, "expires_ms": 600_000}]}
+        self.assertEqual(netnew.seed_from_kernel(sets.get, now=now), 2)
+        self.assertEqual(netnew.destinations_at(1013, 0), [("195.24.237.240", 80, now - 180)])
+        self.assertEqual(netnew.destinations_at(1014, 0), [("2001:db8::7", 443, now)])
+        for empty in (None, nftnl.ABSENT):
+            self.assertEqual(netnew.seed_from_kernel(lambda _name, got=empty: got, now=now), 0)
 
 
 class NflogDestinations(unittest.TestCase):

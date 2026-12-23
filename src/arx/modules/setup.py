@@ -69,6 +69,20 @@ def _role_models(prev: dict | None, providers: dict, prev_providers: dict | None
 # estable; lo que falte toma el valor por defecto, como en el asistente.
 _ANSWERS: dict | None = None
 _MIGRATION_WORD: str | None = None   # rc14: la palabra ya comprobada, para que el gate adopte las cuentas
+_HAND_OVER = False   # se creó la primera cuenta: se le entrega al gate en marcha al final, con todo escrito
+
+
+def _hand_over() -> None:
+    """La primera cuenta, al gate en marcha: después de escribir la configuración entera, así el gate avala todo lo que
+    se contestó (en cualquier orden de gate on · la cuenta · protect on). Si setup se corta antes, no se entrega nada:
+    el gate la toma al arrancar, con lo que haya entonces."""
+    global _HAND_OVER
+    if not _HAND_OVER:
+        return
+    _HAND_OVER = False
+    from arx.modules import selfprotect
+    if (warn := selfprotect.adopt_accounts(_MIGRATION_WORD)):   # migración con el gate en marcha
+        print("   " + warn)
 SECRET_KEYS = ("openai_key", "anthropic_key", "kimi_key", "word", "license_key", "telegram_token", "admin_key")
 
 
@@ -139,6 +153,11 @@ def _ask(prompt: str, default: str | None = None, key: str | None = None) -> str
         return default or ""
 
 
+def _acc_exist() -> bool:
+    from arx import accounts
+    return accounts.exist()
+
+
 def _ask_secret(prompt: str, key: str | None = None) -> str:
     if _ANSWERS is not None:
         v = _from_answers(key, "")
@@ -187,7 +206,7 @@ def show() -> int:
 
 
 def run(show_only: bool = False, answers: str | None = None, key_stdin: bool = False, word_stdin: bool = False) -> int:
-    global _ANSWERS
+    global _ANSWERS, _HAND_OVER
     if show_only:
         return show()
     _ANSWERS = load_answers(answers, key_stdin or word_stdin) if answers else None
@@ -195,6 +214,7 @@ def run(show_only: bool = False, answers: str | None = None, key_stdin: bool = F
         return _run()
     finally:
         _ANSWERS = None
+        _HAND_OVER = False
 
 
 def _superadmin_step(cfg: dict):
@@ -233,9 +253,8 @@ def _superadmin_step(cfg: dict):
         return False
     if accounts.require_key():
         print("   " + accounts.first_key_text(name))
-    from arx.modules import selfprotect
-    if (warn := selfprotect.adopt_accounts(_MIGRATION_WORD)):   # migración con el gate en marcha
-        print("   " + warn)
+    global _HAND_OVER
+    _HAND_OVER = True   # al gate en marcha, al final: con la configuración entera ya escrita (_hand_over)
     if _ANSWERS is None:
         accounts_cli._finish_enrollment(name, secret, seed)
     else:
@@ -252,9 +271,7 @@ def _write_enrollment(name: str, secret: str, seed: list) -> None:
                "paper off the server, then DELETE this file.", name=name) + "\n\n"
             + tr("Authenticator key: {k}", k=secret) + "\n" + totp.uri(secret, f"{name}@{socket.gethostname()}")
             + "\n\n" + tr("Recovery words: {w}", w=" ".join(seed)) + "\n")
-    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
+    config.write_file(path, text)
     print(tr("   ✓ Superadmin {name} created. Their authenticator key and recovery words are in {path} (0600): hand it "
              "over and delete it.", name=name, path=path))
 
@@ -381,14 +398,35 @@ def _run() -> int:
         store["telegram_bot_token"] = tg_token
     elif tg_token:
         store["telegram_bot_token"] = tg_token
-        name = telegram.bot_name(tg_token)
+        api = (notify_cfg.get("telegram_api") or telegram.API)   # la API de la configuración (un proxy), o la de siempre
+        name = telegram.bot_name(tg_token, base=api)
         if name:
             print(tr("   ✓ Bot @{name}. Send it any message from your phone now (waiting 90 s)…",
                      name=name))
-            chat = telegram.detect_chat_id(tg_token)
+            who: dict = {}
+            chat = telegram.detect_chat_id(tg_token, base=api, info=who)
             if chat:
-                notify_cfg["telegram_chat_id"] = chat
-                print(tr("   ✓ Your chat is {chat}. Only this chat can talk to Arx.", chat=chat))
+                # T2: quién escribió, y un código a ese chat que hay que teclear aquí: el chat que se queda es el de
+                # quien está en esta terminal, no el de quien escribió al bot a la vez
+                print(tr("   A message came from {who}.", who=telegram.who_text(who)))
+                sent = telegram.send_setup_code(tg_token, chat, base=api)
+                sent_at = time.monotonic()
+                typed = _ask(tr("   Type the code Arx has just sent to that chat"), "", key="telegram_code") \
+                    if sent else ""
+                why = telegram.setup_code_problem(sent, typed, time.monotonic() - sent_at)
+                if why:
+                    print(why)
+                if not why:
+                    notify_cfg["telegram_chat_id"] = chat
+                    print(tr("   ✓ Your chat is {chat}. Only this chat can talk to Arx.", chat=chat))
+                    if who.get("type") != "private" and who.get("from_id", "").isdigit() and not _acc_exist():
+                        # T1: en un grupo manda una persona; por omisión, quien escribió aquí
+                        cfg.setdefault("channels", {})["telegram_people"] = [who["from_id"]]
+                        print(tr("   It is a group: only {who} gives orders from it (more people:  sudo arx config "
+                                 "set channels.telegram_people <ids>); the alerts go to everyone in it.",
+                                 who=who.get("name") or who["from_id"]))
+                else:
+                    print(tr("   That chat is not kept: type the chat_id by hand."))
             else:
                 print(tr("   No message arrived: type the chat_id by hand."))
         else:
@@ -524,6 +562,7 @@ def _run() -> int:
     # licencia parecía manipulada y Pro/Business quedaban negados hasta la validación siguiente). Se relee lo que hay en
     # disco y se le aplica solo lo que el asistente cambió (y lo que quitó).
     config.save_secrets(_merge_secrets(config.load_secrets(), start_secrets, store))
+    _hand_over()
 
     print(tr("\n✓ Configuration saved:"))
     print(f"    {config.config_path()}  (0600)")

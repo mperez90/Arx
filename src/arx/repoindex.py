@@ -15,6 +15,7 @@ import re
 import time
 
 from arx import config, openpgp
+from arx.statelock import serialized
 
 BASE_URL = "https://mperez90.github.io/Arx/"
 INRELEASE_URL = BASE_URL + "apt/dists/stable/InRelease"
@@ -104,6 +105,7 @@ def parse(raw: bytes, now: float | None = None) -> tuple[set[str] | None, float 
     return {v for v in fields[FIELD].split() if v}, date
 
 
+@serialized("repoindex")
 def releases(fetch: bool = True, raw: bytes | None = None, now: float | None = None) -> set[str] | None:
     """Las versiones que el índice firmado dice publicadas, o None si no se puede saber. Un índice más viejo que el
     último que se vio no vale (una copia vieja servida a propósito, dentro de su Valid-Until)."""
@@ -231,10 +233,8 @@ def release_sums(version: str, fetch: bool = True, get=None) -> dict[str, str] |
     try:
         import os
         os.makedirs(d, mode=0o700, exist_ok=True)
-        with open(p, "wb") as f:
-            f.write(data)
-        with open(ps, "wb") as f:
-            f.write(sig)
+        config.write_file(p, data)
+        config.write_file(ps, sig)
     except OSError:
         pass
     return parse_sums(data.decode("utf-8", "replace"))

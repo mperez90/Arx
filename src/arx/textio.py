@@ -9,6 +9,8 @@ como lo cortan quienes lo escriben: solo en «\\n» (y sin el «\\r» de un «\\
 """
 from __future__ import annotations
 
+import os
+
 
 def textlines(text, keepends: bool = False) -> list:
     """Como `text.splitlines(keepends)`, para str o bytes, pero solo en «\\n»: el resto de separadores y un «\\r» suelto
@@ -35,3 +37,13 @@ def textread(path, encoding: str | None = None, errors: str | None = None) -> st
     """`Path(path).read_text(encoding, errors)` sin convertir un «\\r» suelto en «\\n» (lo que hace el modo texto al leer)."""
     with open(path, encoding=encoding, errors=errors, newline="\n") as f:
         return f.read()
+
+
+def kernel_set(path, value) -> None:
+    """Un valor en un fichero del núcleo (/proc, /sys, un cgroup): de una sola escritura y sin crearlo si no está. Lanza el
+    OSError de lo que el núcleo no aceptó. Ahí no hay contenido a medias que cuidar: el núcleo lo toma entero o lo niega."""
+    fd = os.open(path, os.O_WRONLY | os.O_TRUNC | getattr(os, "O_CLOEXEC", 0))
+    try:
+        os.write(fd, str(value).encode("ascii"))
+    finally:
+        os.close(fd)

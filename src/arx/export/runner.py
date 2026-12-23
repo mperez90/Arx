@@ -14,6 +14,7 @@ import os
 import threading
 import time
 
+from arx import redact
 from arx import config
 from arx.export import schema, sinks
 from arx.export.transports import Permanent, Transient
@@ -148,13 +149,13 @@ class Worker(threading.Thread):
             try:
                 self.sink = sinks.build(self.spec)
             except Permanent as e:
-                update_state(self.name_, last_error=str(e)[:200], last_try=time.time(), broken=True)
+                update_state(self.name_, last_error=redact.cut(e, 200), last_try=time.time(), broken=True)
                 self.next_try = now + BACKOFF[-1]
                 return False
         try:
             self.sink.tick(now)
         except (Transient, Permanent) as e:
-            update_state(self.name_, last_error=str(e)[:200], last_try=time.time())
+            update_state(self.name_, last_error=redact.cut(e, 200), last_try=time.time())
         path = _log_path()
         with config.locked("logchain"):
             cur = self._cursor()
@@ -178,7 +179,7 @@ class Worker(threading.Thread):
             self.failures += 1
             wait = err.retry_after if err.retry_after is not None else BACKOFF[min(self.failures, len(BACKOFF)) - 1]
             self.next_try = now + wait
-            update_state(self.name_, last_error=str(err)[:200], last_try=time.time(), failures=self.failures)
+            update_state(self.name_, last_error=redact.cut(err, 200), last_try=time.time(), failures=self.failures)
             return False
         self.failures = 0
         self.last_send = now
@@ -187,7 +188,7 @@ class Worker(threading.Thread):
             values["last_ok"] = time.time()
             values["last_error"] = None
         if err is not None:
-            values["last_error"] = str(err)[:200]
+            values["last_error"] = redact.cut(err, 200)
         update_state(self.name_, **values)
         self._advance(cur, new_off, last_seq, lines, sent=sent, dropped=dropped,
                       skipped=len(lines) - bad - len(events), unreadable=bad)
@@ -228,7 +229,7 @@ class Worker(threading.Thread):
             except Exception as e:   # el destino se queda, el guardián sigue
                 more = False
                 try:
-                    update_state(self.name_, last_error=f"{type(e).__name__}: {e}"[:200], last_try=time.time())
+                    update_state(self.name_, last_error=redact.cut(f"{type(e).__name__}: {e}", 200), last_try=time.time())
                 except Exception:
                     pass
                 self.next_try = time.monotonic() + BACKOFF[-1]
