@@ -105,6 +105,35 @@ class ChainStarts(Isolated):
         with mock.patch.object(actionlog, "_incident_view", return_value=({}, *inc[1:])):
             self.assertFalse(actionlog.verify()["ok"])      # the witness does not have it
 
+    def test_a_removal_passed_off_as_the_size_cap_is_seen(self):
+        for d in range(3):
+            actionlog.append([self.act(t=T0 + d * DAY)], now=T0 + d * DAY)
+        segs = actionlog.load_chain()["segs"]
+        actionlog.remove(segs[:1], "size_cap", by="arx", now=T0 + 3 * DAY)    # the log is far under its cap
+        line = [x for p in actionlog.files() for x in actionlog._lines(p) if x.get("kind") == "actions_removed"][0]
+        self.assertLess(line["total"], line["cap"])
+        r = actionlog.verify()
+        self.assertFalse(r["ok"])
+        self.assertTrue(any("tope de tamaño" in p for p in r["problems"]), r["problems"])
+
+    def test_deleting_without_an_authorization_the_gate_checked_is_high(self):
+        for d in range(3):
+            actionlog.append([self.act(t=T0 + d * DAY)], now=T0 + d * DAY)
+        segs = actionlog.load_chain()["segs"]
+        actionlog.remove(segs[:1], "delete", by="ana", now=T0 + 3 * DAY)
+        rec = [r for r in self.recorded if r["kind"] == "actions_removed"][-1]
+        self.assertEqual(rec["sev"], "high")
+        self.assertIn("gate", rec["detail"])
+        asked = []
+        with mock.patch("arx.modules.selfprotect.ask_gate",
+                        side_effect=lambda r: asked.append(r) or {"ok": True, "account": "ana"}):
+            actionlog.remove(segs[1:2], "delete", by="ana", now=T0 + 3 * DAY, grant="g1")
+        self.assertEqual(asked, [{"op": "grant_check", "grant": "g1", "perm": "configure"}])
+        self.assertEqual([r for r in self.recorded if r["kind"] == "actions_removed"][-1]["sev"], "info")
+        with mock.patch("arx.modules.selfprotect.ask_gate", return_value={"ok": True, "account": "otro"}):
+            self.assertFalse(actionlog._grant_checked("g1", "ana"))       # a pass of another account
+        self.assertTrue(actionlog.verify()["ok"])
+
     def test_a_day_deleted_by_hand_is_a_cut(self):
         for d in range(3):
             actionlog.append([self.act(t=T0 + d * DAY)], now=T0 + d * DAY)
@@ -217,22 +246,39 @@ class Rationing(Isolated):
         many = [a for a in out if a["what"] == "many"]
         self.assertEqual([(m["who"]["user"], m["object"]["why"], m["object"]["n"]) for m in many],
                          [("bob", "quota", 300 - actionlog.LOW_DAY_MAX)])
+        self.assertEqual(len(many[0]["object"]["paths"]), actionlog.MANY_KEEP)   # distinct, bounded
         self.assertEqual(self.sweep([], T0 + 30 * 30 + 3700)[0], [])     # said once
 
-    def test_what_an_account_does_to_its_own_things_has_its_own_quota(self):
-        def key_add(i, t):
-            return actionlog.action("ssh_key_add", actionlog.who_session(1001, 9, euid=1001),
-                                    {"path": "/home/bob/.ssh/authorized_keys", "fingerprint": f"fp{i}"}, t,
-                                    "strong", ["kernel_audit"], None, src="test", now=t)
-        out, flooded = self.sweep([key_add(i, T0) for i in range(actionlog.OWN_DAY_MAX + 50)], T0)
-        self.assertEqual(sum(1 for a in out if a["what"] == "ssh_key_add"), actionlog.OWN_DAY_MAX)
-        self.assertEqual(flooded, ["bob"])
-        root = actionlog.action("ssh_key_add", actionlog.who_session(1001, 9, euid=0),
-                                {"path": "/root/.ssh/authorized_keys", "fingerprint": "r"}, T0, "strong",
-                                ["kernel_audit"], None, src="test", now=T0)
-        sudo = self.act("sudo", user="alice", t=T0)
-        out, _ = self.sweep([root, sudo], T0 + 1)
-        self.assertEqual([a["what"] for a in out], ["ssh_key_add", "sudo"])      # with privileges: always
+    def test_what_gives_access_or_runs_as_root_is_never_rationed(self):
+        """Root's own runs (also from sudo, from any folder), a new key, tasks, units, ports and containers: each line,
+        whatever the account spent before."""
+        for i in range(actionlog.LOW_DAY_MAX):
+            self.sweep([run_of(1001, 9, f"/tmp/q{i}/x", T0)], T0)          # its quota, spent
+        t = T0 + 60
+        root_runs = [run_of(1001, 9, f"/root/tools/decoy{i}", t, euid=0) for i in range(25)] + \
+            [run_of(1001, 9, "/tmp/f/backdoor", t, euid=0)]
+        valuable = [actionlog.action(w, actionlog.who_session(1001, 9, euid=1001), o, t, "strong", ["kernel_audit"],
+                                     None, src="test", now=t)
+                    for w, o in (("ssh_key_add", {"path": "/home/bob/.ssh/authorized_keys", "fingerprint": "f"}),
+                                 ("task_change", {"path": "/var/spool/cron/crontabs/bob"}),
+                                 ("service_create", {"path": "/home/bob/.config/systemd/user/x.service"}),
+                                 ("port_open", {"port": 4444}),
+                                 ("container_cmd", {"tool": "docker", "verb": "run"}))]
+        own_bin = [run_of(1001, 9, f"/home/bob/bin/x{i}", t) for i in range(25)]   # not where anyone drops one
+        out, _ = self.sweep(root_runs + valuable + own_bin, t)
+        self.assertEqual(sum(1 for a in out if a["what"] == "exec_file"), 51)
+        self.assertEqual({a["what"] for a in out} - {"exec_file"},
+                         {"ssh_key_add", "task_change", "service_create", "port_open", "container_cmd"})
+        self.assertNotIn("many", [a["what"] for a in out])
+
+    def test_a_many_line_keeps_the_distinct_paths_and_hashes(self):
+        acts = [actionlog.action("exec_file", actionlog.who_session(1001, 9, euid=1001),
+                                 {"path": f"/tmp/f/x{i % 3}", "sha256": f"{i % 3}" * 64}, T0, "strong",
+                                 ["kernel_session"], None, src="test", now=T0) for i in range(30)]
+        out, _ = self.sweep(acts, T0)
+        many = [a for a in out if a["what"] == "many"][0]["object"]
+        self.assertEqual((many["n"], sorted(many["paths"]), len(many["sha256"])),
+                         (10, ["/tmp/f/x0", "/tmp/f/x1", "/tmp/f/x2"], 3))
 
     def test_the_quota_is_per_day(self):
         for i in range(actionlog.LOW_DAY_MAX):
@@ -319,6 +365,13 @@ class ReadingPrograms(Isolated):
         sha, same, ident, why = actionlog._sha_of(str(q))
         self.assertEqual((sha, why), (None, "hash_budget"))
         self.assertEqual(ident, (q.stat().st_dev, q.stat().st_ino))
+
+    def test_programs_of_accounts_cannot_spend_what_is_kept_for_root(self):
+        big = Path(self.dir) / "big"
+        big.write_bytes(b"z" * 4000)
+        actionlog._hash_user_left[0] = 1000
+        self.assertEqual(actionlog._sha_of(str(big), root=False)[3], "hash_budget")
+        self.assertIsNotNone(actionlog._sha_of(str(big), root=True)[0])
 
     def test_a_folder_swapped_for_a_link_never_opens_what_is_not_a_regular_file(self):
         target = Path(self.dir) / "dev"
@@ -453,29 +506,45 @@ class WhoReally(Isolated):
                                        argv=["systemd-run", "--uid=alice", "--unit=job1", "/tmp/x"])])
         self.assertEqual(out[0]["what"], "service_run")
         self.assertEqual((out[0]["object"]["unit"], out[0]["object"]["runs_as"]), ("job1", "alice"))
-        w = {"at": T0 + 3, "auid": "4294967295", "uid": "1000", "pid": "77", "exe": "/usr/bin/tee"}
-        with mock.patch.object(actionlog, "_cgroup_of", return_value="/system.slice/job1.service"):
-            who, sure, why, _t = actionlog._no_login_who(st, "/etc/x", w, T0, T0 + 10, T0 + 3)
+        w = {"at": T0 + 3, "auid": "4294967295", "uid": "1000", "pid": "77", "exe": "/usr/bin/tee",
+             "cg": "/system.slice/job1.service"}
+        who, sure, why, _t = actionlog._no_login_who(st, "/etc/x", w, T0, T0 + 10, T0 + 3)
         self.assertEqual((who["user"], sure), ("alice", "weak"))
         self.assertEqual(why, ["names_object", "via_service"])
-        with mock.patch.object(actionlog, "_cgroup_of", return_value="/system.slice/nginx.service"):
-            who, sure, why, _t = actionlog._no_login_who(st, "/etc/x", w, T0, T0 + 10, T0 + 3)
+        who, sure, why, _t = actionlog._no_login_who(st, "/etc/x", {**w, "cg": "/system.slice/nginx.service"}, T0,
+                                                     T0 + 10, T0 + 3)
         self.assertEqual((who["user"], who["unit"], why), ("service:nginx.service", "nginx.service",
                                                           ["kernel_service", "no_login"]))
         self.assertEqual(who["runs_as"], "alice")
+        # without the cgroup read as the record came (the pid had gone, or runs another program): the service
+        who, _s, why, _t = actionlog._no_login_who(st, "/etc/x", {k: v for k, v in w.items() if k != "cg"}, T0,
+                                                   T0 + 10, T0 + 3)
+        self.assertEqual(why, ["kernel_service", "no_login"])
+
+    def test_the_writer_s_cgroup_is_read_with_the_record_and_only_for_the_same_program(self):
+        from arx.modules import sensors
+        real_open = open
+
+        def fake_open(path, *a, **k):
+            if str(path) == "/proc/77/cgroup":
+                return io.BytesIO(b"0::/system.slice/job1.service\n")
+            return real_open(path, *a, **k)
+        with mock.patch("os.readlink", return_value="/usr/bin/tee"), mock.patch("builtins.open", side_effect=fake_open):
+            self.assertEqual(sensors._writer_cgroup("77", "/usr/bin/tee"), "/system.slice/job1.service")
+            self.assertIsNone(sensors._writer_cgroup("77", "/usr/bin/other"))     # the pid runs another program now
+        self.assertIsNone(sensors._writer_cgroup("x", "/usr/bin/tee"))
 
     def test_a_container_write_goes_under_the_command_that_bound_the_folder(self):
         out, st = self.execs([self.rec(kind="ctr", exe="/usr/bin/docker",
                                        argv=["docker", "run", "-v", "/etc:/h", "alpine", "sh"])])
         w = {"at": T0 + 3, "auid": "4294967295", "uid": "0", "pid": "88", "exe": "/bin/sh"}
-        with mock.patch.object(actionlog, "_cgroup_of", return_value=None):
-            who, sure, why, _t = actionlog._no_login_who(st, "/etc/sudoers.d/x", w, T0, T0 + 10, T0 + 3)
-            self.assertEqual((who["user"], sure, why), ("alice", "weak", ["names_object", "via_container"]))
-            # a service writing elsewhere while someone used docker: the service, not the docker user
-            who, _s, why, _t = actionlog._no_login_who(st, "/var/lib/x", w, T0, T0 + 10, T0 + 3)
-            self.assertTrue(who["service"])
-        with mock.patch.object(actionlog, "_cgroup_of", return_value="/system.slice/docker-ab12.scope"):
-            who, _s, why, _t = actionlog._no_login_who(st, "/var/lib/x", w, T0, T0 + 10, T0 + 3)
+        who, sure, why, _t = actionlog._no_login_who(st, "/etc/sudoers.d/x", w, T0, T0 + 10, T0 + 3)
+        self.assertEqual((who["user"], sure, why), ("alice", "weak", ["names_object", "via_container"]))
+        # a service writing elsewhere while someone used docker: the service, not the docker user
+        who, _s, why, _t = actionlog._no_login_who(st, "/var/lib/x", w, T0, T0 + 10, T0 + 3)
+        self.assertTrue(who["service"])
+        who, _s, why, _t = actionlog._no_login_who(st, "/var/lib/x", {**w, "cg": "/system.slice/docker-ab12.scope"},
+                                                   T0, T0 + 10, T0 + 3)
         self.assertEqual((who["user"], why), ("alice", ["near_command", "via_container"]))
         self.assertEqual(actionlog._ctr_mounts(["docker", "run", "--mount", "type=bind,source=/srv/a,target=/a",
                                                 "--volume=/b/:/b", "-v", "named:/c"]), ["/srv/a", "/b"])

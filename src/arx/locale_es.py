@@ -11415,8 +11415,6 @@ ES = {
         "⚠ El servidor de correo de Arx está configurado sin cifrado (security none): Arx entrega el registro en claro al relé de este servidor y no puede saber si el relé lo reenvía con TLS.",
     "the incident log anchored line {n}, but the log ends at {m}: lines are missing":
         "el registro de incidentes ancló la línea {n}, pero el registro acaba en la {m}: faltan líneas",
-    "account {user} went past its daily quota in the action log ({n} program runs, or {m} changes to its own things): Arx keeps counting the rest, in one line per hour; what others do is never pushed out":
-        "la cuenta {user} pasó de su cupo diario en el registro de acciones ({n} programas ejecutados, o {m} cambios en lo suyo): Arx sigue contando el resto, en una línea por hora; lo que hacen las demás nunca se expulsa",
     "a flood of small actions is how someone tries to push the record of an intrusion out":
         "una inundación de acciones pequeñas es como alguien intenta echar fuera el registro de una intrusión",
     "Nothing was sent or removed.":
@@ -11441,4 +11439,10 @@ ES = {
         "escrito por una unidad que systemd-run lanzó para esa sesión",
     "ran with systemd-run (unit {unit}, as {user}): {command}":
         "ejecutó con systemd-run (unidad {unit}, como {user}): {command}",
+    "{name} was taken out «by the size cap» while the log was under its cap":
+        "{name} se quitó «por el tope de tamaño» con el registro por debajo de su tope",
+    "without an authorization of an Arx account checked by the gate":
+        "sin una autorización de una cuenta de Arx comprobada por el gate",
+    "account {user} went past its daily quota in the action log ({n} programs run from where anyone can drop one): Arx keeps counting the rest, with their paths, in one line per hour; what others do is never pushed out":
+        "la cuenta {user} pasó de su cupo diario en el registro de acciones ({n} programas ejecutados desde donde cualquiera puede dejar uno): Arx sigue contando el resto, con sus rutas, en una línea por hora; lo que hacen las demás nunca se expulsa",
 }

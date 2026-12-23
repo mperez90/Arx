@@ -63,6 +63,7 @@ class Isolated(unittest.TestCase):
         actionlog._exec_seen_d.clear()
         actionlog._hash_cache.clear()
         actionlog._hash_left[0] = actionlog.HASH_BUDGET
+        actionlog._hash_user_left[0] = int(actionlog.HASH_BUDGET * (1 - actionlog.HASH_ROOT_SHARE))
         actionlog._secret_left[0] = actionlog.SECRET_SCAN_S
         actionlog._arx_did.clear()
         actionlog._process_started[0] = False
@@ -1327,8 +1328,8 @@ class Retention(Isolated):
         mk = lambda uid, ses, i: actionlog.action("exec_file", actionlog.who_session(uid, ses, euid=uid),  # noqa: E731
                                                   {"path": f"/tmp/f/x{i}", "args": "y" * 200}, t, "strong",
                                                   ["kernel_session"], None, src="test", now=t)
-        flood = actionlog._many("bob", actionlog.who_session(1001, 9), "exec_file", "/tmp/f", 5000,
-                                mk(1001, 9, 0), t, "quota")
+        flood = actionlog._many("bob", actionlog.who_session(1001, 9), "exec_file", "/tmp/f", [mk(1001, 9, 0)], t,
+                                "quota", n=5000)
         actionlog.append([mk(1000, 3, i) for i in range(20)] + [mk(1001, 9, i) for i in range(40)] + [flood], now=t)
         actionlog.append([self.act(t=T0 + DAY)], now=T0 + DAY)
         size = actionlog.status({}, now=T0 + DAY)["bytes"]
