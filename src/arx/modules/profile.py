@@ -329,17 +329,67 @@ def _setup_structure(response) -> bool:
                 cmds.append(["add", "rule", "inet", "arx", "output", *seen_rule])
             if not have_ports:
                 cmds.append(["add", "rule", "inet", "arx", "output", *ports_rule])
-        if f"@ok{fam}" not in output:
-            cmds.append(["add", "rule", "inet", "arx", "output", *new, "socket", "cgroupv2", "level",
-                         "2", "@watched2", *_KEY, addr, "daddr", ".", "th", "dport", "!=", f"@ok{fam}",
-                         "add", f"@denied{fam}", *key, "drop"])
         if f"@novel{fam}" not in output:  # detrás de la que corta: con --enforce el corte va primero
             cmds.append(["add", "rule", "inet", "arx", "output", *new, "socket", "cgroupv2", "level",
                          "2", "@watched_obs", *_KEY, addr, "daddr", ".", "th", "dport", "!=", f"@ok{fam}",
                          "add", f"@novel{fam}", *key])
     ok = all(_nft(*c) for c in cmds)
+    ok = _deny_rules(output) and ok
     _egress["push"] = _egress_push_rules(output, new)
     return _replace_seen_rules(migrate) if ok and migrate else ok
+
+
+# Lo que se anota de lo cortado: hasta DENIED_BURST destinos distintos de una vez por servicio y luego DENIED_RATE. Uno que
+# insiste contra miles no llena el conjunto de todos ni el aviso. El corte va en su propia regla, para todo.
+DENIED_RATE, DENIED_BURST, DENIED_SIZE = "20/minute", 200, 65535
+CAP_DENIED = "cap_denied"
+
+
+def _new_conn(level: int, fam: str) -> tuple[str, str]:
+    """(la conexión nueva de salida que se mira, la clave con la que se anota) para los servicios de ese nivel de cgroup."""
+    addr = "ip" if fam == "4" else "ip6"
+    return ("meta oifname != lo ct state new ct direction original meta l4proto { tcp, udp }",
+            f"socket cgroupv2 level {level} . meta l4proto . {addr} daddr . th dport")
+
+
+def _deny_text(level: int, fam: str) -> list[str]:
+    """Las tres reglas de lo que un servicio vigilado abre fuera de lo permitido, cada cosa en la suya: se anota (con un
+    límite por servicio), se cuenta lo que pasa del límite, y se corta."""
+    conn, key = _new_conn(level, fam)
+    head = f"{conn} socket cgroupv2 level {level} @watched2 {key} != @ok{fam}"
+    return [f"{head} {key} != @denied{fam} update @{CAP_DENIED} {{ socket cgroupv2 level {level} limit rate {DENIED_RATE} "
+            f"burst {DENIED_BURST} packets }} add @denied{fam} {{ {key} }}",
+            f'{head} {key} != @denied{fam} counter name "{CAP_DENIED}" update @{CAP_DENIED}_o {{ meta skuid counter }}',
+            f"{head} drop"]
+
+
+def _deny_rules(output: str) -> bool:
+    """Las reglas del corte, si faltan; la de antes (anotar y cortar en una) se cambia por ellas en su sitio y en una sola
+    transacción: en ningún momento deja de cortarse."""
+    rules = [r for r in textlines(output) if "@watched2" in r and "prefix" not in r]
+    lines = []
+    for fam in ("4", "6"):
+        mine = [r for r in rules if f"@ok{fam}" in r]
+        old = [r for r in mine if f"add @denied{fam}" in r and re.search(r"\bdrop\b", r)]
+        if not old and any(re.search(r"\bdrop\b", r) for r in mine):
+            continue
+        anchor, gone = "", []
+        if old:
+            listing = _nft_raw("-a", "list", "chain", "inet", "arx", "output") or ""
+            gone = [m.group(1) for r in textlines(listing) if f"add @denied{fam}" in r and "@watched2" in r
+                    and re.search(r"\bdrop\b", r) and (m := re.search(r"# handle (\d+)", r))]
+            if not gone:
+                continue   # está la de antes y no se pudo leer cuál es: sigue ella hasta el repaso siguiente
+            anchor = f"position {gone[0]} "
+        verb = "insert" if anchor else "add"
+        lines += [f"{verb} rule inet arx output {anchor}{r}" for r in _deny_text(2, fam)]
+        lines += [f"delete rule inet arx output handle {h}" for h in gone]
+    if not lines:
+        return True
+    head = [f"add counter inet arx {CAP_DENIED}",
+            f"add set inet arx {CAP_DENIED} {{ typeof socket cgroupv2 level 2; flags dynamic,timeout; timeout 2h; size 4096; }}",
+            f"add set inet arx {CAP_DENIED}_o {{ type uid; flags dynamic,timeout; timeout 1h; size 1024; }}"]
+    return _nft_script("\n".join(head + lines) + "\n")
 
 
 def _egress_push_rules(output: str, new: list) -> bool:
@@ -1481,7 +1531,7 @@ def _covered(s: dict, proto: str, ip: str, port: int) -> bool:
 # ── el barrido ───────────────────────────────────────────────────────────────
 def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None = None) -> list[dict]:
     """Aprende, decide si alargar o empezar a vigilar, y avisa de lo cortado. Devuelve hallazgos."""
-    from arx.modules import provenance, response, vaccines
+    from arx.modules import provenance, response, sensorcap, vaccines
     if not (response._is_linux_root() and response._nft_available()):
         return []
     if provenance.system_root():
@@ -1544,6 +1594,7 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
             seen = _elements(f"seen{fam}", strict=True)
             if seen is None:
                 unread, seen = True, []
+            sensorcap.note_size("seen", len(seen), 65535)
             by_id = {i: p for p, x in subjects.items() for i in x.get("ids") or []}
             for item in seen:
                 cg, proto, ip, port = item
@@ -1659,7 +1710,9 @@ def sweep(enforce: bool = False, cfg: dict | None = None, now: datetime | None =
             by_id = {i: p for p, s in subjects.items() for i in s.get("ids") or []}
             alive = set()
             for fam in ("4", "6"):
-                for cg, proto, ip, port in _elements(f"denied{fam}"):
+                cuts = _elements(f"denied{fam}")
+                sensorcap.note_size("denied", len(cuts), DENIED_SIZE)
+                for cg, proto, ip, port in cuts:
                     path = cg if cg in subjects else by_id.get(cg) or (cg if cg.isdigit() else None)
                     if not path:
                         continue

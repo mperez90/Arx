@@ -190,3 +190,54 @@ def grouped(found: list[dict]) -> list[dict]:
                                "destinations": dests[:32], "count": len(fs)},
                     "fp_key": f"{key}|{hashlib.sha256(SEP.join(items).encode()).hexdigest()[:16]}"})
     return out
+
+
+# ── de qué cuenta es un uid ──────────────────────────────────────────────────
+_subids: dict = {"sig": None, "ranges": []}
+SUBUID = "/etc/subuid"
+
+
+def owner_uid(uid: int, path: str = SUBUID) -> int:
+    """La cuenta detrás de un uid subordinado (/etc/subuid): los contenedores sin root de una cuenta usan 65.536 uid suyos.
+    Lo que gastan lo gasta ella. Los demás, tal cual."""
+    if uid < 65536 or uid == 0xFFFFFFFF:
+        return uid
+    from arx.modules import statsig
+    from arx.textio import textlines
+    try:
+        sig = (path, statsig.sig(os.stat(path)))
+    except OSError:
+        return uid
+    if _subids["sig"] != sig:
+        import pwd
+        ranges = []
+        try:
+            with open(path, encoding="utf-8", errors="replace", newline="\n") as f:
+                lines = textlines(f.read(1 << 20))
+        except OSError:
+            return uid
+        for line in lines:
+            who, _, rest = line.strip().partition(":")
+            first, _, count = rest.partition(":")
+            if not (first.isdigit() and count.isdigit()):
+                continue
+            try:
+                owner = int(who) if who.isdigit() else pwd.getpwnam(who).pw_uid
+            except KeyError:
+                continue
+            ranges.append((int(first), int(first) + int(count), owner))
+        _subids.update(sig=sig, ranges=ranges)
+    for lo, hi, owner in _subids["ranges"]:
+        if lo <= uid < hi:
+            return owner
+    return uid
+
+
+def account(uid: int) -> str:
+    """El nombre de la cuenta de un uid (la suya, si es subordinado)."""
+    import pwd
+    uid = owner_uid(uid)
+    try:
+        return pwd.getpwuid(uid).pw_name
+    except (KeyError, OverflowError):
+        return str(uid)

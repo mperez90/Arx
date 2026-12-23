@@ -234,7 +234,7 @@ def _listening_ports() -> set[int]:
 def note(socks: list[dict], now: float | None = None, listening: set | None = None, quic=None) -> int:
     """Un muestreo: cada socket de salida hacia Internet que mandó datos este minuto suma un latido a su flujo.
     `quic`: [(uid, destino, puerto, paquetes acumulados)] del set de QUIC. Devuelve cuántos flujos latieron."""
-    from arx.modules import selfnet
+    from arx.modules import egress, selfnet
     now = time.time() if now is None else now
     minute = int(now // 60)
     listening = _listening_ports() if listening is None else set(listening)
@@ -267,11 +267,15 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
                 # revisión #8 (ronda 2): el flujo es (cuenta, destino): mil conexiones de relleno hacia un mismo sitio
                 # son UN flujo y no echan a nadie. Lleno el cupo (cuenta o total), no entra lo nuevo, nunca se desaloja
                 # lo que ya se sigue; el desborde es un aviso (flow_overflow)
-                mine = _per_uid.get(uid, 0)
-                if mine >= UID_FLOWS_MAX or len(_flows) >= FLOWS_MAX:
-                    _overflow[uid] = _overflow.get(uid, 0) + 1
+                payer = egress.owner_uid(uid)   # los uid subordinados de una cuenta gastan de ella
+                mine = _per_uid.get(payer, 0)
+                if mine >= UID_FLOWS_MAX:
+                    _overflow[payer] = _overflow.get(payer, 0) + 1
                     continue
-                _per_uid[uid] = mine + 1
+                if len(_flows) >= FLOWS_MAX and not _make_room(payer, mine):
+                    _overflow[payer] = _overflow.get(payer, 0) + 1
+                    continue
+                _per_uid[payer] = mine + 1
                 f = _flows[key] = {"uid": uid, "dst": dst, "port": port, "inode": inode, "first": now, "seen": now,
                                    "c": {}, "m": array("I"), "b": array("f"), "_bytes": 0.0}
             seen.add(key)
@@ -309,6 +313,8 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
                 if nbytes is not None and prev[1] is not None and nbytes >= prev[1]:
                     f["_bytes"] += float(nbytes - prev[1])
             prev[0], prev[1] = segs, nbytes
+        minute_hit &= _flows.keys()   # alguno pudo dejar su sitio a otra cuenta en este mismo muestreo
+        seen &= _flows.keys()
         for key in minute_hit:   # los bytes de ese latido, sumados entre las conexiones del flujo
             f = _flows[key]
             f["b"].append(f["_bytes"])
@@ -320,12 +326,32 @@ def note(socks: list[dict], now: float | None = None, listening: set | None = No
                 conns.pop(c, None)
         for k in [k for k, f in _flows.items() if k not in seen and now - f["seen"] > 180]:
             f = _flows.pop(k, None)   # cerrado (se le da un margen por si un muestreo falla)
-            if f is not None and _per_uid.get(f["uid"]):
-                _per_uid[f["uid"]] -= 1
+            payer = egress.owner_uid(f["uid"]) if f is not None else None
+            if payer is not None and _per_uid.get(payer):
+                _per_uid[payer] -= 1
     _state["samples"] += 1
     _state["last_round"] = now
     _persist_openings(now)
     return hits
+
+
+def _make_room(payer: int, mine: int) -> bool:
+    """Lleno el cupo de todo el servidor, una cuenta con menos flujos que la que más tiene ocupa el sitio de uno de esta: el
+    que menos ha latido, de los más nuevos. False si quien llega es quien más tiene. Con _lock tomado."""
+    from arx.modules import egress
+    if not _per_uid:
+        return False
+    top = max(_per_uid, key=lambda u: _per_uid[u])
+    if _per_uid[top] <= mine + 1:
+        return False
+    keys = [k for k, f in _flows.items() if egress.owner_uid(f["uid"]) == top]
+    if not keys:
+        return False
+    out = min(keys, key=lambda k: (len(_flows[k]["m"]), -_flows[k]["first"]))
+    _flows.pop(out)
+    _per_uid[top] -= 1
+    _overflow[top] = _overflow.get(top, 0) + 1
+    return True
 
 
 # Cuándo se abrió cada conexión, entre reinicios de Arx (revisión de flakes5, punto 1): el muestreo guarda, por conexión
@@ -716,17 +742,26 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
 
 
 # ── QUIC: el set de nftables ─────────────────────────────────────────────────
-def rules_text(present: str) -> str:
-    """El set y la regla de QUIC si faltan (idempotente)."""
-    lines = []
+def rules_text(present: str, cgroup_key: bool = True) -> str:
+    """El set y las reglas de QUIC si faltan (idempotente): lo anotado se cuenta; un destino nuevo pasa antes por los
+    límites de su cuenta (sensorcap)."""
+    from arx.modules import sensorcap
+    from arx.modules.netcover import rule_handles
+    old = [(c, h, t) for c, h, t in rule_handles(present, lambda t: any(f"@{s} " in t for s in QUIC_SETS))
+           if c == "output"]
+    ok = sensorcap.present(present, "quic") and len(old) == 4 and sum("jump cap_quic" in t for _c, _h, t in old) == 2
+    lines = [] if ok else [f"delete rule inet arx {c} handle {h}" for c, h, _t in old]
+    rules, final = [], []
     for fam, sset in (("ip", QUIC_SETS[0]), ("ip6", QUIC_SETS[1])):
+        nf, key = f"meta nfproto {'ipv4' if fam == 'ip' else 'ipv6'}", f"meta skuid . {fam} daddr . udp dport"
         if f"set {sset} " not in present:
             lines.append(f"add set inet arx {sset} {{ typeof meta skuid . {fam} daddr . udp dport; "
                          f"flags dynamic, timeout; timeout {QUIC_TIMEOUT}; size {QUIC_SIZE}; }}")
-        if f"@{sset} " not in present:
-            lines.append(f"add rule inet arx output meta l4proto udp udp dport 443 ct direction original "
-                         f"meta nfproto {'ipv4' if fam == 'ip' else 'ipv6'} "
-                         f"update @{sset} {{ meta skuid . {fam} daddr . udp dport counter }}")
+        head = f"add rule inet arx output meta l4proto udp udp dport 443 ct direction original {nf} {key}"
+        rules += [f"{head} @{sset} update @{sset} {{ {key} counter }}", f"{head} != @{sset} jump cap_quic"]
+        final.append(f"{nf} update @{sset} {{ {key} counter }}")
+    if not ok:
+        lines += sensorcap.chain("quic", final, cgroup_key) + rules
     return "\n".join(lines) + ("\n" if lines else "")
 
 

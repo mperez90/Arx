@@ -266,6 +266,10 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     "dns_tunnel": (0, N_("log and alert; the account's story decides the containment"), True,
                    N_("a DNS tunnel cannot be cut without cutting DNS: the account's story decides")),
     "dns_over_https": (0, N_("log and alert"), True, N_("hidden DNS is a weak signal on its own")),
+    # 0.1.2 · egreso: una cuenta que abre más destinos de los que se anotan por cuenta
+    "sensor_flooded": (0, N_("log and alert"), True,
+                       N_("each account has its own room in what Arx notes: the others keep theirs; look at what opens so "
+                          "many connections")),
     "ssh_lateral": (0, N_("log and alert; the account's story decides the containment"), True,
                     N_("an SSH jump is one step: with an unknown login or a dropped program, the account is contained")),
     "container_risky": (0, N_("log and alert"), True,

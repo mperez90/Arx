@@ -438,7 +438,8 @@ def install() -> dict:
     beacon._state["kube"] = bool(ok and kube)
     got["beacon"] = ok
     from arx.modules import flowwatch   # 0.1.2 · lim-red (L2-1): QUIC, aparte (si no carga, lo demás sigue)
-    got["quic"] = _nft_text(flowwatch.rules_text(_present() or ""))
+    got["quic"] = _nft_text(flowwatch.rules_text(_present() or "", cgroup_key=cg)) or \
+        (cg and _nft_text(flowwatch.rules_text(_present() or "", cgroup_key=False)))
     # 0.1.2 · lim-red (L2-5): el cliente SSH por el cable; sin `@ih` (núcleos antiguos), por desplazamiento TCP
     got["sshwire"] = _nft_text(sshwire_rules_text(_present() or "")) or \
         _nft_text(sshwire_rules_text(_present() or "", ih=False))
@@ -837,6 +838,12 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     found, learn = _quiet(lambda: dnstunnel.doh(learning, sets.get("doh_clients") or (), now=now), ([], []))
     out += found
     _quiet(lambda: _learn("doh_clients", learn), None)
+    # 0.1.2 · egreso: quién abre más destinos de los que se anotan por cuenta
+    from arx.modules import sensorcap
+    found, learn = _quiet(lambda: sensorcap.findings(learning or fresh_eyes, sets.get(sensorcap.SET_KEY) or (), now),
+                          ([], []))
+    out += found
+    _quiet(lambda: _learn(sensorcap.SET_KEY, learn), None)
     # H12 · SSH saliente
     found, learn_out, learn_lat = _quiet(lambda: netnew.ssh_lateral(learning, sets.get("ssh_out") or (),
                                                                     sets.get("ssh_lateral") or (), now,

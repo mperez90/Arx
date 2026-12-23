@@ -6,8 +6,8 @@ avisa en 2 s); esto cubre todo lo demás (sesiones, contenedores, procesos suelt
 
   · una regla en la cadena de salida de Arx registra por NFLOG (grupo 8, prefijo `arxnew:`) la PRIMERA conexión
     nueva de cada USUARIO a cada destino (usuario . dirección . puerto) en 10 minutos: el kernel deduplica con el
-    conjunto `seen_new` (con caducidad) y limita la tasa (como mucho 20 por segundo, ráfaga de 50), así que una
-    tormenta de conexiones a sitios conocidos no cuesta nada. Con el usuario en la clave (lab de red: con solo el
+    conjunto `seen_new` (con caducidad) y limita la tasa de cada cuenta (sensorcap: 20 por segundo, ráfaga de 50), así
+    que una tormenta de conexiones a sitios conocidos no cuesta nada y la de una cuenta no calla a las demás. Con el usuario en la clave (lab de red: con solo el
     destino y una hora, una segunda reverse shell al mismo C2 esperaba al barrido), un webshell de www-data hacia un
     destino que root ya había contactado despierta igual;
   · un hilo lee esos avisos y despierta el barrido (`wake("conn")`), que mira entonces las conexiones con su dueño
@@ -30,12 +30,10 @@ import time
 from collections import OrderedDict
 
 from arx import runcmd
-from arx.modules import dnswatch
-from arx.textio import textlines
+from arx.modules import dnswatch, egress
 
 GROUP = 8
 PREFIX = "arxnew:"
-RATE = "20/second burst 50 packets"
 # el aviso de un corte de salida (profile.py: un servicio vigilado sale fuera de lo permitido). Lo deja una regla sin
 # veredicto delante de la que corta; aquí solo despierta al vigía de salida, que lee entonces sus conjuntos (antes
 # los leía cada 2 s: un 0,1 % de CPU en reposo)
@@ -109,7 +107,7 @@ def _dest(payload: bytes | None) -> tuple[str | None, int | None]:
 def scan(data: bytes) -> tuple[list[tuple[int | None, str | None, int | None]], int]:
     """De un datagrama de NFLOG: (uid, destino, puerto) de cada aviso de conexión nueva, y cuántos avisos de corte de
     salida trae."""
-    out, egress, off = [], 0, 0
+    out, cuts, off = [], 0, 0
     while off + 16 <= len(data):
         length, mtype = struct.unpack_from("=IH", data, off)
         if length < 16 or off + length > len(data):
@@ -125,7 +123,7 @@ def scan(data: bytes) -> tuple[list[tuple[int | None, str | None, int | None]], 
                 if t == dnswatch.NFULA_PREFIX and body.startswith(PREFIX.encode()):
                     ours = True
                 elif t == dnswatch.NFULA_PREFIX and body.startswith(EGRESS_PREFIX.encode()):
-                    egress += 1
+                    cuts += 1
                 elif t == NFULA_UID and len(body) >= 4:
                     uid = struct.unpack("!I", body[:4])[0]
                 elif t == dnswatch.NFULA_PAYLOAD:
@@ -134,7 +132,7 @@ def scan(data: bytes) -> tuple[list[tuple[int | None, str | None, int | None]], 
             if ours and _pure_syn(payload) is not False:
                 out.append((uid, *_dest(payload)))
         off += (length + 3) & ~3
-    return out, egress
+    return out, cuts
 
 
 def events(data: bytes) -> list[tuple[int | None, str | None, int | None]]:
@@ -577,45 +575,41 @@ def shared(daddr: str, port: int, uid: int, since: float) -> bool:
         return any(u != uid and per.get((daddr, port), 0) >= since for u, per in _recent.items())
 
 
-def rules_text(present: str) -> str:
+def rules_text(present: str, cgroup_key: bool = True) -> str:
     """Lo que falta en la tabla de Arx para el registro de conexiones nuevas (idempotente). `present`: la tabla con
-    handles (`nft -a list table inet arx`): las reglas y conjuntos de antes (solo destino) se retiran."""
-    import re
+    handles (`nft -a list table inet arx`): las reglas y conjuntos de antes (solo destino, sin el SYN, con un límite de
+    todo el servidor) se retiran por su handle."""
+    from arx.modules import sensorcap
+    from arx.modules.netcover import rule_handles
     lines = []
-    current = set()   # los conjuntos que ya tienen su regla con el SYN
-    for line in textlines(present):
-        if f'prefix "{PREFIX}"' not in line:
-            continue
-        m = re.search(r"# handle (\d+)", line)
-        if any(f"@{o}" in line for o in OLD_SETS):
-            if m:
-                lines.append(f"delete rule inet arx output handle {m.group(1)}")
-            continue
-        for sset in ("seen_new4", "seen_new6"):
-            if f"@{sset} " not in line:
-                continue
-            if "tcp flags" in line:
-                current.add(sset)
-            elif m:   # H7: la regla de antes, sin el SYN: se cambia por la de ahora
-                lines.append(f"delete rule inet arx output handle {m.group(1)}")
+    logs = rule_handles(present, lambda t: f'prefix "{PREFIX}"' in t or "jump cap_new" in t)
+    ok = sensorcap.present(present, "new") and sum(c == "output" and "jump cap_new" in t and "tcp flags" in t
+                                                   for c, _h, t in logs) == 2 \
+        and sum(c == "cap_new" for c, _h, _t in logs) == 2
+    if not ok:
+        lines += [f"delete rule inet arx {c} handle {h}" for c, h, _t in logs if c == "output"]
     for old in OLD_SETS:
         if f"set {old} " in present:
             lines.append(f"delete set inet arx {old}")
+    final = []
     for fam, sset in (("ip", "seen_new4"), ("ip6", "seen_new6")):
         if f"set {sset} " not in present:
             lines.append(f"add set inet arx {sset} {{ typeof meta skuid . {fam} daddr . tcp dport; "
-                         f"flags timeout, dynamic; timeout {SEEN_TTL}; size 65536; }}")
-        if sset not in current:
-            # el límite ANTES de anotar el destino: lo que llega en plena tormenta no queda como «visto» sin
-            # haberse registrado (se registrará cuando baje). H7 (campo de rc3): solo el SYN de una conexión que ABRE
-            # este host. Con `ct state new` solo, tras un bloqueo de Arx conntrack perdía el flujo de una conexión
-            # ENTRANTE y la retransmisión de sshd (root, hacia el puerto efímero del atacante) entraba a mitad de
-            # camino como «nueva» (nf_conntrack_tcp_loose): la caza con IA la contó como un C2 de root
-            lines.append(
-                f"add rule inet arx output ct state new meta l4proto tcp {SYN_ONLY} meta skuid . {fam} daddr . "
-                f"tcp dport != @{sset} limit rate {RATE} update @{sset} {{ meta skuid . {fam} daddr . tcp dport }} "
-                f'log prefix "{PREFIX}" group {GROUP}')
-    return "\n".join(lines) + ("\n" if lines else "")
+                         f"flags timeout, dynamic; timeout {SEEN_TTL}; size {sensorcap.CAPS['new'].size}; }}")
+        final.append(f"meta nfproto {'ipv4' if fam == 'ip' else 'ipv6'} update @{sset} "
+                     f"{{ meta skuid . {fam} daddr . tcp dport }} log prefix \"{PREFIX}\" group {GROUP}")
+    if ok:
+        return "\n".join(lines) + ("\n" if lines else "")
+    # los límites ANTES de anotar el destino: lo que llega en plena tormenta no queda como «visto» sin haberse registrado
+    # (se registrará cuando baje). H7 (campo de rc3): solo el SYN de una conexión que ABRE este host. Con `ct state new`
+    # solo, tras un bloqueo de Arx conntrack perdía el flujo de una conexión ENTRANTE y la retransmisión de sshd (root,
+    # hacia el puerto efímero del atacante) entraba a mitad de camino como «nueva» (nf_conntrack_tcp_loose): la caza con
+    # IA la contó como un C2 de root
+    lines += sensorcap.chain("new", final, cgroup_key)
+    for fam, sset in (("ip", "seen_new4"), ("ip6", "seen_new6")):
+        lines.append(f"add rule inet arx output ct state new meta l4proto tcp {SYN_ONLY} meta skuid . {fam} daddr . "
+                     f"tcp dport != @{sset} jump cap_new")
+    return "\n".join(lines) + "\n"
 
 
 def parse(data: bytes) -> int:
@@ -651,17 +645,20 @@ def install() -> bool:
                                  timeout=15).stdout
     except (OSError, subprocess.TimeoutExpired):
         return False
-    text = rules_text(present)
+    from arx.modules import netcover
+    cgroups = netcover.unified_cgroups()
+    text = rules_text(present, cgroups)
     adds_syn = SYN_ONLY in text
     if not adds_syn and _syn["since"] is None:
         _syn["since"] = 0.0   # la regla con el SYN ya estaba
     if not text:
         return True
 
-    def run():
-        return runcmd.run(["nft", "-f", "-"], input=text, capture_output=True, text=True, timeout=15)
+    def load(what: str) -> bool:
+        return response.own_change(lambda: runcmd.run(["nft", "-f", "-"], input=what, capture_output=True, text=True,
+                                                      timeout=15)).returncode == 0
     try:
-        ok = response.own_change(run).returncode == 0
+        ok = load(text) or (cgroups and load(rules_text(present, False)))   # sin `socket cgroupv2` (antes de 5.13)
     except (OSError, subprocess.TimeoutExpired):
         return False
     if ok and adds_syn and not _syn["since"]:
@@ -727,8 +724,8 @@ def _listen(sock: socket.socket, wake, gen: int | None = None) -> None:
             if (sock is None or fails % RECREATE_AFTER == 0) and _gen[0] == gen:
                 sock = _resubscribe(sock, gen)
             continue
-        evs, egress = scan(data)
-        if egress:
+        evs, cuts = scan(data)
+        if cuts:
             for cb in list(_egress_listeners):
                 try:
                     cb()
@@ -738,7 +735,7 @@ def _listen(sock: socket.socket, wake, gen: int | None = None) -> None:
         if not n:
             continue
         for uid, daddr, port in evs:
-            remember(uid, daddr, port)
+            remember(egress.owner_uid(uid) if uid is not None else None, daddr, port)
         _state["events"] += n
         _state["last"] = time.time()
         now = time.monotonic()

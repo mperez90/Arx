@@ -85,7 +85,12 @@ class PortsFakeNft(FakeNft):
                 parts = line.split()
                 if parts[1:2] == ["rule"] and parts[0] in ("insert", "add") and len(parts) > 5 and parts[4] == "output":
                     first = self.handles[0] if parts[0] == "insert" and self.handles else None
+                    if parts[5] == "position":
+                        first, parts = int(parts[6]), parts[:5] + parts[7:]
                     self.add_rule(" ".join(parts[5:]), before=first)
+                elif parts[:2] == ["delete", "rule"] and parts[4] == "output":
+                    i = self.handles.index(int(parts[6]))
+                    del self.chains["output"][i], self.handles[i]
             return _R(0, "")
         if args[:4] == ["-a", "list", "chain", "inet"]:
             self.calls.append(argv)
@@ -221,11 +226,38 @@ class OldRuleReplacementTests(_Ports):
             for r in self.fake.seen_rules(fam) + self.fake.ports_rules(fam):
                 self.assertLess(out.index(r), deny)  # antes del corte de su familia, como la regla de antes
 
+    def test_the_cut_does_not_share_a_rule_with_what_notes_it(self):
+        """Se anota con un límite por servicio; se corta siempre."""
+        def check():
+            out = self.fake.chains["output"]
+            for fam in ("4", "6"):
+                mine = [r for r in out if "@watched2" in r and f"@ok{fam}" in r and "prefix" not in r]
+                self.assertEqual([r.endswith("drop") for r in mine], [False, False, True], mine)
+                self.assertIn(f"add @denied{fam}", mine[0])
+                self.assertIn("limit rate 20/minute burst 200 packets", mine[0])
+                self.assertIn('counter name "cap_denied"', mine[1])
+                self.assertNotIn("@denied", mine[2])
+                self.assertNotIn("limit", mine[2])
+        self.sweep(0)              # una instalación de antes, con las dos cosas en una regla
+        check()
+        self.sweep(self.p.SETUP_EVERY_S + STEP)
+        check()
+
+    def test_the_cut_never_stops_while_its_rules_change(self):
+        scripts = []
+        run = self.fake.run
+        self.p.subprocess.run = lambda argv, **kw: scripts.append(kw.get("input") or "") or run(argv, **kw)
+        self.sweep(0)
+        (text,) = [t for t in scripts if "delete rule inet arx output handle" in t]     # todo en una transacción
+        self.assertEqual(text.count("delete rule"), 2)
+        for block in ("4", "6"):
+            self.assertLess(text.index(f"!= @ok{block} drop"), text.index("delete rule") if block == "4" else len(text))
+
     def test_only_arx_s_own_rule_is_deleted(self):
         self.fake.add_rule("tcp dport 9999 accept # una regla ajena en la misma cadena")
         self.sweep(0)
         self.assertIn("tcp dport 9999 accept # una regla ajena en la misma cadena", self.fake.chains["output"])
-        self.assertEqual(sum(1 for r in self.fake.chains["output"] if "@denied" in r), 2)  # las de corte siguen
+        self.assertEqual(sum(1 for r in self.fake.chains["output"] if "@watched2" in r and r.endswith("drop")), 2)
 
     def test_it_is_idempotent_nothing_more_happens_in_later_sweeps(self):
         self.sweep(0)

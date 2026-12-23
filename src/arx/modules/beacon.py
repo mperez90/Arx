@@ -58,6 +58,7 @@ SETS_FWD = ("beaconf4", "beaconf6")
 SETS_WATCH = ("beaconw4", "beaconw6")
 SETS_BYTES = ("beaconb4", "beaconb6")
 SETS_KUBE = ("beaconk4", "beaconk6")   # ronda 3 (O13): los pods con hostNetwork, con el nivel 3 del cgroup (su pod)
+RULES_TAG = "arx-beacon-3"     # las reglas de ahora se reconocen por su comentario; las de antes se cambian
 SET_TIMEOUT = "20m"
 SET_SIZE = 16384
 SKIP_PORTS = frozenset({53, 67, 68, 123, 137, 138, 853, 1900, 5353, 5355})
@@ -93,6 +94,7 @@ _lock = threading.Lock()
 _series: dict[tuple, dict] = {}      # clave → {"m": array('I'), "c": array('H'), "last": paquetes, "b": array('f')}
 _watched: dict[tuple, float] = {}    # claves vigiladas de cerca → desde cuándo
 _bytes_last: dict[tuple, int] = {}
+_packets: dict[tuple, int] = {}      # lo que contaba el kernel de cada clave en la lectura anterior, se siga o no su serie
 _state = {"reads": 0, "mode": "off", "cgroup": False, "analyzed": 0.0, "told": {}, "errors": 0}
 
 
@@ -164,22 +166,26 @@ def ingest(elements: list[tuple[tuple, int]], now: float | None = None) -> int:
     paquetes)]. Devuelve cuántas claves tuvieron conexiones en este minuto."""
     now = time.time() if now is None else now
     minute = int(now // 60)
-    present, hits = set(), 0
+    present, hits = {}, 0
     fresh: list = []
     with _lock:
         for key, packets in elements:
             if key is None or _skip(key[-2], key[-1]):
                 continue
-            present.add(key)
+            present[key] = packets
             s = _series.get(key)
+            # un elemento nace con su primera conexión: nuevo, todo lo contado es de ahora; uno que caducó y volvió a nacer,
+            # también. Lo contado se recuerda aparte de la serie: una que se dejó de seguir por falta de sitio no late
+            # sola al volver a entrar
+            prev = s["last"] if s is not None else _packets.get(key, 0)
+            delta = packets - prev if packets >= prev else packets
             if s is None:
+                if delta <= 0:
+                    continue
                 if len(_series) >= KEYS_MAX:
                     _evict(minute)
                 s = _series[key] = {"m": array("I"), "c": array("H"), "last": 0, "b": array("f")}
                 fresh.append(key[-2])
-                delta = packets   # nuevo: todo lo contado es de ahora (un elemento nace con su primera conexión)
-            else:
-                delta = packets - s["last"] if packets >= s["last"] else packets   # caducó y volvió a nacer
             s["last"] = packets
             if delta <= 0:
                 continue
@@ -193,6 +199,8 @@ def ingest(elements: list[tuple[tuple, int]], now: float | None = None) -> int:
         # lo que el kernel ya no tiene (caducó tras SET_TIMEOUT sin conexiones): su cuenta vuelve a empezar de cero
         for key in [k for k in _series if k not in present]:
             _series[key]["last"] = 0
+        _packets.clear()
+        _packets.update(present)
     _state["reads"] += 1
     _keep_names({k[-2] for k in present}, fresh, now)
     return hits
@@ -237,12 +245,25 @@ def _trim(s: dict, minute: int) -> None:
 
 def _evict(minute: int) -> None:
     """Revisión O10: una tanda fuera, primero lo suelto (pocos latidos: una conexión de una vez) y lo más viejo; un latido
-    lento (cada 30 min) tiene su último latido lejos pero muchos latidos: ya no lo desaloja la rotación de lo demás."""
+    lento (cada 30 min) tiene su último latido lejos pero muchos latidos: ya no lo desaloja la rotación de lo demás.
+    0.1.2 · egreso: y sale de quien más series tiene (la cuenta, o el contenedor), no de las demás."""
+    from arx.modules import egress
+
     def rank(k):
         m = _series[k]["m"]
         return (len(m) >= 3, m[-1] if m else -1)
-    for k in sorted(_series, key=rank)[:EVICT_BATCH]:
-        _series.pop(k, None)
+    by: dict = {}
+    for k in _series:
+        by.setdefault((k[0], egress.owner_uid(k[1]) if k[0] == "out" else k[1]), []).append(k)
+    left = EVICT_BATCH
+    for keys in sorted(by.values(), key=len, reverse=True):
+        # como mucho, hasta dejar a quien más tiene con su parte: con uno solo ocupándolo casi todo, todo sale de él
+        spare = max(1, len(keys) - KEYS_MAX // max(2, len(by)))
+        for k in sorted(keys, key=rank)[:min(left, spare)]:
+            _series.pop(k, None)
+            left -= 1
+        if left <= 0:
+            break
 
 
 # ── las pruebas ──────────────────────────────────────────────────────────────
@@ -956,15 +977,18 @@ def rules_text(present: str, cgroup_key: bool = True, kube: str | None = None) -
     socket (Linux 5.13+). Revisión 0.1.2 (O10, S11): solo destinos de Internet (lo local, y en FORWARD el DNAT entrante a
     un contenedor publicado, llenaba el set y dejaba de verse la salida), y también UDP (QUIC) menos DNS, NTP y los
     descubrimientos de la red local. Las reglas de conteo de antes se quitan por su handle y se ponen enteras."""
+    from arx.modules import sensorcap
     from arx.modules.netcover import rule_handles
     lines = []
     cg = " . socket cgroupv2 level 2" if cgroup_key else ""
-    counting = rule_handles(present, lambda t: any(f"@{n} " in t for n in (*SETS_OUT, *SETS_FWD)))
-    ok = len(counting) == 8 and all("@beacon_ng" in t for _c, _h, t in counting) and \
-        sum((" level 2 " in t) for _c, _h, t in counting if "update @beaconf" not in t) == (4 if cgroup_key else 0) and \
-        all("udp dport 443 " in t for _c, _h, t in counting if "udp dport" in t)
+    tag = f'comment "{RULES_TAG}{"c" if cgroup_key else "n"}"'
+    counting = [(c, h, t) for c, h, t in rule_handles(present, lambda t: any(f"@{n} " in t for n in (*SETS_OUT, *SETS_FWD)))
+                if c in ("output", "forward")]
+    ok = sum(tag in t for _c, _h, t in counting) == len(counting) == 16 and \
+        all(sensorcap.present(present, n) for n in ("beacon", "beaconf4", "beaconf6"))
     if not ok:
         lines += [f"delete rule inet arx {c} handle {h}" for c, h, _t in counting]
+    count_out, count_fwd = [], {"4": [], "6": []}   # lo que anota cada cadena con límites, detrás de ellos
     for fam, ng, nets in (("ip", NG_SETS[0], NONGLOBAL4), ("ip6", NG_SETS[1], NONGLOBAL6)):
         if f"set {ng} " not in present:
             lines.append(f"add set inet arx {ng} {{ type {'ipv4_addr' if fam == 'ip' else 'ipv6_addr'}; flags interval; "
@@ -980,11 +1004,20 @@ def rules_text(present: str, cgroup_key: bool = True, kube: str | None = None) -
                          f"flags dynamic, timeout; timeout {SET_TIMEOUT}; size {SET_SIZE}; }}")
         if not ok:
             # ronda 3 (O-N6): de UDP solo QUIC (443): TURN, WebRTC o BitTorrent llenaban el set con flujos nuevos
+            # 0.1.2 · egreso: lo que ya está anotado se cuenta siempre; un destino nuevo pasa antes por los límites de su
+            # cuenta (sensorcap), para que una sola no ocupe el set de todas
+            v = "6" if fam == "ip6" else "4"
+            nf = f"meta nfproto ipv{v} meta l4proto"
             for proto, extra in (("tcp", ""), ("udp", "udp dport 443 ")):
-                lines.append(f"add rule inet arx output ct state new meta l4proto {proto} {fam} daddr != @{ng} {extra}"
-                             f"update @{out_set} {{ meta skuid{cg} . {fam} daddr . {proto} dport counter }}")
-                lines.append(f"add rule inet arx forward ct state new meta l4proto {proto} {fam} daddr != @{ng} "
-                             f"{extra}update @{fwd_set} {{ {fam} saddr . {fam} daddr . {proto} dport counter }}")
+                head = f"ct state new meta l4proto {proto} {fam} daddr != @{ng} {extra}"
+                out_key = f"meta skuid{cg} . {fam} daddr . {proto} dport"
+                fwd_key = f"{fam} saddr . {fam} daddr . {proto} dport"
+                for chain, key, cset, cap in (("output", out_key, out_set, "cap_beacon"),
+                                              ("forward", fwd_key, fwd_set, f"cap_beaconf{v}")):
+                    lines.append(f"add rule inet arx {chain} {head}{key} @{cset} update @{cset} {{ {key} counter }} {tag}")
+                    lines.append(f"add rule inet arx {chain} {head}{key} != @{cset} jump {cap} {tag}")
+                count_out.append(f"{nf} {proto} update @{out_set} {{ {out_key} counter }}")
+                count_fwd[v].append(f"{nf} {proto} update @{fwd_set} {{ {fwd_key} counter }}")
         k_set = SETS_KUBE[fam == "ip6"]
         if kube and cgroup_key and f"set {k_set} " not in present:
             lines.append(f"add set inet arx {k_set} {{ typeof meta skuid . socket cgroupv2 level 3 . {fam} daddr . "
@@ -1005,18 +1038,30 @@ def rules_text(present: str, cgroup_key: bool = True, kube: str | None = None) -
             lines.append(f"add rule inet arx output meta l4proto tcp ct direction original "
                          f"meta skuid . {fam} daddr . tcp dport @{w_set} "
                          f"update @{b_set} {{ meta skuid . {fam} daddr . tcp dport counter }}")
+    if not ok:   # las cadenas, delante de las reglas que saltan a ellas y detrás de los sets que usan
+        at = next(i for i, ln in enumerate(lines) if " jump cap_" in ln)
+        at = min([at] + [i for i, ln in enumerate(lines) if ln.startswith("add rule ")])
+        sets = [ln for ln in lines[at:] if ln.startswith("add set ")]
+        rest = [ln for ln in lines[at:] if not ln.startswith("add set ")]
+        chains = sensorcap.chain("beacon", count_out, cgroup_key) + \
+            sensorcap.chain("beaconf4", count_fwd["4"], cgroup_key, "ip saddr") + \
+            sensorcap.chain("beaconf6", count_fwd["6"], cgroup_key, "ip6 saddr")
+        lines = lines[:at] + sets + chains + rest
     return "\n".join(lines) + ("\n" if lines else "")
 
 
 def read_kernel(now: float | None = None) -> bool:
     """Una lectura de los sets (por netlink). False si no se pudo."""
+    from arx.modules import sensorcap
     got_any, found = False, []
     for name in (*SETS_OUT, *SETS_FWD, *SETS_KUBE):
         elems = nftnl.set_elements(name)
         if elems is None or elems is nftnl.ABSENT:
             continue
         got_any = True
-        found += [(decode(name, e["key"]), (e.get("counter") or (0, 0))[1]) for e in elems if e.get("counter")]
+        keys = [(decode(name, e["key"]), (e.get("counter") or (0, 0))[1]) for e in elems if e.get("counter")]
+        sensorcap.note_size("beacon", len(elems), SET_SIZE, lambda keys=keys: _heaviest(keys))
+        found += keys
     if got_any:   # una sola vez con todo: lo que no está en NINGÚN set es lo que caducó
         ingest(found, now)
     for name in SETS_BYTES:
@@ -1033,6 +1078,16 @@ def read_kernel(now: float | None = None) -> bool:
     if not got_any:
         _state["errors"] += 1
     return got_any
+
+
+def _heaviest(keys: list) -> str | None:
+    """Quién tiene más elementos de un set (su cuenta, o la dirección de su contenedor)."""
+    from arx.modules import egress
+    n = collections.Counter((k[0], k[1]) for k, _p in keys if k)
+    if not n:
+        return None
+    (way, who), _c = n.most_common(1)[0]
+    return egress.account(who) if way == "out" else f"container:{who}"
 
 
 def watch_keys(keys: list[tuple], run=None) -> int:

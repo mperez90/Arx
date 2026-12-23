@@ -15,6 +15,7 @@ from unittest import mock  # noqa: E402
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 
 from arx.modules import dnswatch, netnew  # noqa: E402
+from _nft_listing import listing  # noqa: E402
 
 
 def nflog(prefix: bytes) -> bytes:
@@ -33,24 +34,25 @@ class Rules(unittest.TestCase):
         self.assertIn("add set inet arx seen_new4 { typeof meta skuid . ip daddr . tcp dport; flags timeout, dynamic;",
                       text)
         self.assertIn("add set inet arx seen_new6 { typeof meta skuid . ip6 daddr", text)
-        rule4 = next(line for line in text.splitlines() if "@seen_new4 limit" in line)
-        # el límite antes de anotar: lo que no se registra no queda como visto
-        self.assertLess(rule4.index("limit rate"), rule4.index("update @seen_new4"))
+        lines = text.splitlines()
+        rule4 = next(line for line in lines if "!= @seen_new4 jump cap_new" in line)
         self.assertIn("meta skuid . ip daddr . tcp dport", rule4)            # el usuario en la clave
-        self.assertIn('log prefix "arxnew:" group 8', rule4)
         self.assertIn("ct state new", rule4)
         self.assertIn("tcp flags & (fin | syn | rst | ack) == syn", rule4)   # H7: solo el SYN que abre
-        present = ("set seen_new4 {\n set seen_new6 {\n"
-                   'tcp flags & (fin | syn | rst | ack) == syn meta skuid . ip daddr . tcp dport != @seen_new4 limit '
-                   'rate 20/second log prefix "arxnew:" group 8\n'
-                   'tcp flags syn / fin,syn,rst,ack meta skuid . ip6 daddr . tcp dport != @seen_new6 limit rate '
-                   '20/second log prefix "arxnew:" group 8\n')
-        self.assertEqual(netnew.rules_text(present), "")
+        # los límites antes de anotar: lo que no se registra no queda como visto
+        note = next(i for i, line in enumerate(lines) if "update @seen_new4" in line)
+        self.assertIn('log prefix "arxnew:" group 8', lines[note])
+        limits = [i for i, line in enumerate(lines) if "limit rate over" in line]
+        self.assertEqual(len(limits), 3)                                     # por cuenta, por cgroup y de todo el servidor
+        self.assertLess(max(limits), note)
+        for nft in (listing(text), listing(text).replace("tcp flags & (fin | syn | rst | ack) == syn",
+                                                         "tcp flags syn / fin,syn,rst,ack")):   # como lo escribe otro nft
+            self.assertEqual(netnew.rules_text(nft), "")
 
     def test_the_old_destination_only_rules_are_retired(self):
         """Lab de red: con solo el destino en la clave y una hora, una segunda reverse shell al mismo C2 (de otro
         proceso u otro usuario) no despertaba a Arx: esperaba al barrido (23 s)."""
-        old = ("set seen_out4 { # handle 30\n set seen_out6 { # handle 31\n"
+        old = ("set seen_out4 { # handle 30\n set seen_out6 { # handle 31\n chain output {\n"
                'ip daddr . tcp dport != @seen_out4 limit rate 20/second update @seen_out4 { ip daddr . tcp dport } '
                'log prefix "arxnew:" group 8 # handle 40\n'
                'ip6 daddr . tcp dport != @seen_out6 limit rate 20/second update @seen_out6 { ip6 daddr . tcp dport } '

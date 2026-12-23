@@ -21,6 +21,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(HERE, "..", "src"))
 
 from arx.modules import beacon, dnsearly, dnstunnel, flowwatch, selfnet  # noqa: E402
+from _nft_listing import listing  # noqa: E402
 
 NOW = 1_765_400_000.0
 C2 = "45.9.148.99"
@@ -30,6 +31,7 @@ def reset(test):
     beacon._series.clear()
     beacon._watched.clear()
     beacon._bytes_last.clear()
+    beacon._packets.clear()
     beacon._state.update(analyzed=0.0, told={})
     flowwatch._flows.clear()
     for m in (flowwatch._per_uid, flowwatch._overflow, flowwatch._cg_of):
@@ -336,8 +338,12 @@ class PersistentFlows(unittest.TestCase):
         text = flowwatch.rules_text("")
         self.assertIn("udp dport 443 ct direction original", text)
         self.assertIn("update @quicp4 { meta skuid . ip daddr . udp dport counter }", text)
-        self.assertEqual(flowwatch.rules_text(text.replace("add set inet arx ", "set ").replace("add rule", "")
-                                              + " @quicp4 @quicp6 "), "")
+        self.assertIn("ip daddr . udp dport != @quicp4 jump cap_quic", text)
+        self.assertEqual(flowwatch.rules_text(listing(text)), "")
+        old = listing("add set inet arx quicp4 {\nadd set inet arx quicp6 {\nadd rule inet arx output meta l4proto udp udp "
+                      "dport 443 ct direction original meta nfproto ipv4 update @quicp4 { meta skuid . ip daddr . udp dport "
+                      "counter }", first=31)
+        self.assertIn("delete rule inet arx output handle 31", flowwatch.rules_text(old))
         start = NOW - 8 * 3600
         pk = 0
         for minute in range(8 * 60 + 1):

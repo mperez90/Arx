@@ -1109,7 +1109,7 @@ def _nflog_tcp(sport, dport, flags, uid=0, src="10.0.0.2", dst="103.214.74.137")
 
 class OnlyTheSynOfAnOutgoingConnection(unittest.TestCase):
     def test_the_rule_asks_for_the_syn_and_replaces_the_one_without_it(self):
-        old = ("set seen_new4 { # handle 30\n set seen_new6 { # handle 31\n"
+        old = ("set seen_new4 { # handle 30\n set seen_new6 { # handle 31\n chain output { # handle 1\n"
                'ct state new meta l4proto tcp meta skuid . ip daddr . tcp dport != @seen_new4 limit rate 20/second '
                'update @seen_new4 { meta skuid . ip daddr . tcp dport } log prefix "arxnew:" group 8 # handle 40\n'
                'ct state new meta l4proto tcp meta skuid . ip6 daddr . tcp dport != @seen_new6 limit rate 20/second '
@@ -1117,9 +1117,10 @@ class OnlyTheSynOfAnOutgoingConnection(unittest.TestCase):
         lines = netnew.rules_text(old).splitlines()
         self.assertEqual(lines[:2], ["delete rule inet arx output handle 40", "delete rule inet arx output handle 41"])
         self.assertEqual(len([x for x in lines if x.startswith("add rule") and netnew.SYN_ONLY in x]), 2)
-        self.assertFalse([x for x in lines if x.startswith("add set")])   # los conjuntos se quedan
+        self.assertFalse([x for x in lines if x.startswith("add set inet arx seen")])   # los conjuntos se quedan
+        # y las que ya lo pedían, con un límite de todo el servidor, por las de ahora (un límite por cuenta)
         new = old.replace("meta l4proto tcp meta skuid", f"meta l4proto tcp {netnew.SYN_ONLY} meta skuid")
-        self.assertEqual(netnew.rules_text(new), "")
+        self.assertEqual(netnew.rules_text(new).splitlines()[:2], lines[:2])
 
     def test_the_reader_keeps_the_syn_and_drops_a_retransmission(self):
         """La retransmisión de sshd a quien Arx acababa de bloquear (desde el 22, hacia su puerto efímero) no es una

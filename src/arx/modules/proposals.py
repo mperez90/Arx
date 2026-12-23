@@ -139,7 +139,7 @@ _NEVER_NORMALIZE = ("login_users", "login_known", "uid0_account", "suid_new", "i
 # otras máquinas, túneles, balizas, DNS por túnel…): «aceptar como normal: www-data» haciendo barridos no se propone
 _BEHAVIOR_SETS = ("outbound_sweepers", "ssh_out", "ssh_lateral", "ssh_tunnels", "beacons", "dns_tunnel", "doh_clients",
                   "imds_access", "container_escape", "ctr_runtime_socket", "web_script_modified", "webshell_invoked",
-                  "root_unexplained", "remote_agents", "cpu_heavy", "bulk_writers")
+                  "root_unexplained", "remote_agents", "cpu_heavy", "bulk_writers", "sensor_busy")
 _MALWARE_PLACES = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/", "/run/shm/", "/run/lock/", "/var/crash/",
                    "/dev/mqueue/", "/var/lib/php/sessions/")
 _USER_UNIT_RE = re.compile(r"^user(?:-runtime-dir)?@(\d+)\.service$")
