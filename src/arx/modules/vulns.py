@@ -39,6 +39,7 @@ import zipfile
 from arx import config, runcmd
 from arx.i18n import tr
 from arx.textio import textlines
+from arx.statelock import serialized
 
 OSV = "https://osv-vulnerabilities.storage.googleapis.com"
 UBUNTU_OVAL = "https://security-metadata.canonical.com/oval"
@@ -571,6 +572,7 @@ def exposed_sources(inventory=None) -> dict[str, list[str]]:
     return out
 
 
+@serialized("vulns")
 def update(cfg: dict | None = None, now: float | None = None, force: bool = False) -> dict:
     """Descarga lo que cambió, rehace el índice si hace falta, coteja y deja el informe. {ok, why, n, …}"""
     now = time.time() if now is None else now

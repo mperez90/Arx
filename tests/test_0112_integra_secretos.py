@@ -494,6 +494,89 @@ class TheRefusalIsSealedWhenItIsDecided(unittest.TestCase):
                          "en memoria, para el guardado siguiente (en el disco sigue el estado que no se podía creer)")
 
 
+class EachPlaceAppliesTheRule(unittest.TestCase):
+    """j11-j13 (rev-integra2): la regla de las semillas en cada sitio donde el gate vuelve a mirar secrets.json: al
+    rechazar el fichero, al aplazarlo y al tomarlo tras comprobar el estado."""
+
+    def _disk(self, **sec):
+        return lambda **kw: {"accounts": {"ana": {}, "luis": {}}, "secrets": dict(sec), "doc": {}}
+
+    def test_refusing_the_file(self):
+        p = selfprotect._totp_prints({"ana": A, "luis": A})
+        k = _keeper({}, prints=[p])
+        k._revoke_with = lambda names: {}
+        with mock.patch("arx.accounts.snapshot", self._disk(ana=B, luis=A)):
+            k._totp_refuse({"ana"})
+        self.assertEqual(k.accts["secrets"], {"luis": A}, "la que casa, sí; la otra, no")
+
+    def test_deferring_the_file(self):
+        k = _keeper({}, unchecked=True)
+        with mock.patch("arx.accounts.snapshot", self._disk(ana=B)):
+            k._totp_defer({"luis": A})
+        self.assertEqual(k.accts["secrets"], {}, "sin veredicto, ninguna de secrets.json")
+
+    def test_taking_it_once_checked(self):
+        p = selfprotect._totp_prints({"ana": A, "luis": A})
+        k = _keeper({}, prints=[p])
+        k._held_pending = {"ana": A}
+        k.totp_wait, k.totp_wait_why = True, "unchecked"
+        k._totp_check = lambda held: True
+        with mock.patch("arx.accounts.snapshot", self._disk(ana=A, luis=B)), \
+                mock.patch.object(selfprotect, "_totp_ident", lambda: None):
+            k._totp_settle()
+        self.assertEqual(k.accts["secrets"], {"ana": A}, "la del fichero; la de luis no casa con su huella")
+
+
+from test_0112_cuentas_tpm_espera import _Waiting  # noqa: E402
+
+
+class AtStartAndWhenTheFileIsWritten(_Waiting):
+    """j10, j19, j15 (rev-integra2): al arrancar, una semilla de secrets.json para una cuenta con huella sellada solo
+    vale si casa con ella, y un fichero que falta habiendo huellas se dice; al escribir el fichero, la huella de una
+    cuenta que no va en él se conserva."""
+
+    def _written(self):
+        import json as _json
+        from arx import config, tpmseal
+        self.start()
+        self.k._sync_totp()
+        self.k.close()
+        tpmseal._keys.clear()
+        self.file = config.state_dir() / selfprotect.TOTP_FILE
+        self.assertTrue(_json.loads((config.state_dir() / "gate-auth.json").read_text()).get("totp_prints"))
+
+    def _secrets_json(self, name, seed):
+        from arx import config
+        s = config.load_secrets() or {}
+        s["accounts_totp"] = {**(s.get("accounts_totp") or {}), name: seed}
+        config.save_secrets(s)
+
+    def test_a_seed_that_does_not_match_its_print_is_not_taken_at_start(self):
+        self._written()
+        os.unlink(self.file)                     # sin el fichero, lo de secrets.json es lo único que hay para ella
+        self._secrets_json("mperez", A)
+        self.start()
+        self.assertEqual(self.k.auth_seal, "ok")
+        self.assertNotEqual(self.k.accts["secrets"].get("mperez"), A)
+
+    def test_a_file_that_is_gone_with_prints_sealed_is_said_at_start(self):
+        self._written()
+        os.unlink(self.file)
+        self.start()
+        self.assertIn("self_secrets_missing", [e["action"] for e in self.k.events])
+
+    def test_writing_the_file_keeps_the_print_of_an_account_that_is_not_in_it(self):
+        import json as _json
+        from arx import config
+        self.start()
+        self.k._sync_totp()
+        before = selfprotect._totp_prints({"luis": self.k.accts["secrets"]["luis"]})["luis"]
+        self.k.accts["secrets"].pop("luis")
+        self.k._sync_totp()
+        prints = _json.loads((config.state_dir() / "gate-auth.json").read_text())["totp_prints"]
+        self.assertEqual(prints[-1].get("luis"), before)
+
+
 def json_copy(x):
     import json
     return json.loads(json.dumps(x))

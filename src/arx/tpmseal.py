@@ -27,6 +27,7 @@ API compartida: available(), seal(name, data[, pcrs]), unseal(name, blob). Solo 
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import hmac
 import json
@@ -790,6 +791,41 @@ def _key_path(name: str):
 
 
 _keys: dict = {}
+_fresh: dict = {}          # rev-integra3 (U5): la llave recién creada, aún «sin estrenar» (<name>.tpmkey.new)
+
+
+def _new_key_path(name: str):
+    """rev-integra3 (U5): donde nace la llave del estado. Pasa a <name>.tpmkey (y a contar como rastro de que este
+    gate tuvo su estado) solo cuando el estado ya está escrito (state_key_commit): una llave sin su estado, por un disco
+    lleno o un corte entre las dos escrituras, no es un rastro y el arranque siguiente es otra primera vez."""
+    from arx import config
+    return config.state_dir() / f"{name}.tpmkey.new"
+
+
+def _fsync_path(path, directory: bool = False) -> None:
+    fd = os.open(path, os.O_RDONLY | (getattr(os, "O_DIRECTORY", 0) if directory else 0))
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def state_key_commit(name: str) -> None:
+    """El estado ya está escrito (con su fsync): la llave recién creada pasa a ser la suya. Sin llave nueva, nada; y
+    solo la que creó este proceso, o una que no tiene a quién sustituir (la de un estado escrito con el corte antes de
+    pasarla: state_open)."""
+    if not _fresh.get(name) and _key_path(name).exists():
+        return
+    new = _new_key_path(name)
+    try:
+        _fsync_path(new)
+    except FileNotFoundError:
+        _fresh.pop(name, None)
+        return
+    os.replace(new, _key_path(name))
+    with contextlib.suppress(OSError):
+        _fsync_path(_key_path(name).parent, directory=True)
+    _fresh.pop(name, None)
 
 
 def _state_key(name: str, create: bool) -> tuple[bytes | None, str]:
@@ -828,11 +864,18 @@ def _state_key(name: str, create: bool) -> tuple[bytes | None, str]:
         blob = seal(name, key, pcrs=DEFAULT_PCRS if available() else None, require_tpm=old_kind == "tpm2")
     except SealUnavailable:
         return None, "unavailable"
-    tmp = p.with_suffix(".tmp")
+    # U5: una llave nueva nace «sin estrenar» (state_key_commit la pasa a la suya al escribirse el estado); la que
+    # sustituye a una que ya no abre (lost), en su sitio: la de antes ya era un rastro
+    dest = p if lost else _new_key_path(name)
+    tmp = dest.with_name(dest.name + ".tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "wb") as f:
         f.write(blob)
-    os.replace(tmp, p)
+        f.flush()
+        os.fsync(f.fileno())
+    os.replace(tmp, dest)
+    if not lost:
+        _fresh[name] = True
     got = (key, sealed_kind(blob) or "plain")
     _keys[name] = got
     return (got[0], "lost") if lost else got
@@ -938,6 +981,11 @@ def state_open(name: str, obj: dict) -> tuple[str, dict]:
     delante: un estado viejo restaurado), «key_lost» (la llave no abre: otro arranque medido o el TPM borrado) o
     «unavailable» (A1: el TPM no contesta ahora; se vuelve a mirar)."""
     body = dict(obj or {})
+    # U5: un estado escrito cuya llave se quedó «sin estrenar» (un corte entre escribir el estado y pasarla a la suya):
+    # es la suya. Quien pudiera dejarla ahí podría escribir igual la otra, así que no abre nada nuevo
+    if not _key_path(name).exists() and _new_key_path(name).exists():
+        with contextlib.suppress(OSError):
+            state_key_commit(name)
     seal_ = body.pop("tpm", None)
     if not isinstance(seal_, dict):
         if not available():
