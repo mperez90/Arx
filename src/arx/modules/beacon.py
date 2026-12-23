@@ -93,7 +93,7 @@ ANY = "any"                   # «este servicio habla con muchos por ese puerto�
 MANY_KNOWN = 8                # y con tantos ya aprendidos o aceptados en ese puerto, lo es
 
 _lock = threading.Lock()
-_series: dict[tuple, dict] = {}      # clave → {"m": array('I'), "c": array('H'), "last": paquetes, "b": array('f')}
+_series: dict[tuple, dict] = {}      # clave → {"m": array('I'), "c": array('H'), "b": array('f')}
 _watched: dict[tuple, float] = {}    # claves vigiladas de cerca → desde cuándo
 _bytes_last: dict[tuple, int] = {}
 _packets: dict[tuple, int] = {}      # lo que contaba el kernel de cada clave en la lectura anterior, se siga o no su serie
@@ -168,27 +168,29 @@ def ingest(elements: list[tuple[tuple, int]], now: float | None = None) -> int:
     paquetes)]. Devuelve cuántas claves tuvieron conexiones en este minuto."""
     now = time.time() if now is None else now
     minute = int(now // 60)
+    from arx.modules import cgnames
     present, hits = {}, 0
     fresh: list = []
     with _lock:
-        for key, packets in elements:
-            if key is None or _skip(key[-2], key[-1]):
+        for raw, packets in elements:
+            if raw is None or _skip(raw[-2], raw[-1]):
                 continue
-            present[key] = packets
+            present[raw] = packets
+            # la serie es del servicio, no de cada uno de sus cgroups: un trabajo de temporizador estrena uno por vuelta
+            key = raw if raw[0] != "out" or raw[2] is None else (raw[0], raw[1], cgnames.same(raw[2]), *raw[3:])
             s = _series.get(key)
             # un elemento nace con su primera conexión: nuevo, todo lo contado es de ahora; uno que caducó y volvió a nacer,
             # también. Lo contado se recuerda aparte de la serie: una que se dejó de seguir por falta de sitio no late
             # sola al volver a entrar
-            prev = s["last"] if s is not None else _packets.get(key, 0)
+            prev = _packets.get(raw, 0)
             delta = packets - prev if packets >= prev else packets
             if s is None:
                 if delta <= 0:
                     continue
                 if len(_series) >= KEYS_MAX:
                     _evict(minute)
-                s = _series[key] = {"m": array("I"), "c": array("H"), "last": 0, "b": array("f")}
+                s = _series[key] = {"m": array("I"), "c": array("H"), "b": array("f")}
                 fresh.append(key[-2])
-            s["last"] = packets
             if delta <= 0:
                 continue
             hits += 1
@@ -202,9 +204,7 @@ def ingest(elements: list[tuple[tuple, int]], now: float | None = None) -> int:
                 s["m"].append(minute)
                 s["c"].append(min(65535, delta))
             _trim(s, minute)
-        # lo que el kernel ya no tiene (caducó tras SET_TIMEOUT sin conexiones): su cuenta vuelve a empezar de cero
-        for key in [k for k in _series if k not in present]:
-            _series[key]["last"] = 0
+        # lo que el kernel ya no tiene (caducó tras SET_TIMEOUT sin conexiones) no está: su cuenta vuelve a empezar de cero
         _packets.clear()
         _packets.update(present)
     _state["reads"] += 1

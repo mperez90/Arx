@@ -35,7 +35,6 @@ READ_EVERY_S = 60.0
 _stop = threading.Event()
 _state = {"mode": "off", "error": None, "epoch": None, "cgroup": None, "events": 0, "last_read": float("-inf"),
           "wake": None, "imds": False, "dns": False, "beacon": False}
-_cg_cache: dict = {"at": 0.0, "map": {}}
 
 
 # ── NFLOG ────────────────────────────────────────────────────────────────────
@@ -490,6 +489,9 @@ def start(wake=None) -> str:
     dnstunnel.set_listening(bool(got["dns"]))
     beacon._state["mode"] = "on" if got["beacon"] else "unavailable"
     _stop.clear()
+    from arx.modules import cgnames   # 0.1.2 · egreso: de qué servicio es cada cgroup, aunque ya haya terminado
+    if got["cgroup"]:
+        _quiet(cgnames.start, False)
     threading.Thread(target=_listen, args=(sock,), name="arx-netcover", daemon=True).start()
     from arx.modules import webrce
     web = _quiet(webrce.start, False)   # los scripts que escribe el servidor web (fanotify)
@@ -517,34 +519,10 @@ def _recheck_rules() -> None:
 
 
 # ── de un cgroup y una IP a quién ────────────────────────────────────────────
-CG_ROOT = "/sys/fs/cgroup"
-
-
 def cgroup_path(cg_id: int | None, now: float | None = None) -> str | None:
-    """La ruta (nivel 2) de un id de cgroup v2 (el inodo de su directorio). Se rehace al fallar, cada 30 s como mucho."""
-    if cg_id is None:
-        return None
-    now = time.monotonic() if now is None else now
-    hit = _cg_cache["map"].get(cg_id)
-    if hit or now - _cg_cache["at"] < 30:
-        return hit
-    out: dict[int, str] = {}
-    try:
-        with os.scandir(CG_ROOT) as top:
-            for a in top:
-                if not a.is_dir(follow_symlinks=False):
-                    continue
-                try:
-                    with os.scandir(a.path) as sub:
-                        for b in sub:
-                            if b.is_dir(follow_symlinks=False):
-                                out[b.inode()] = f"{a.name}/{b.name}"
-                except OSError:
-                    continue
-    except OSError:
-        pass
-    _cg_cache.update(at=now, map=out)
-    return out.get(cg_id)
+    """La ruta (nivel 2) de un id de cgroup v2, exista aún o no (`cgnames`)."""
+    from arx.modules import cgnames
+    return cgnames.path(cg_id, now)
 
 
 def _imds_cgroups(elems=None, elems3=None) -> dict:

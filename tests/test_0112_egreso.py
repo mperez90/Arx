@@ -19,7 +19,8 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import baseline, beacon, dnstunnel, egress, egressbook, flowwatch, imds, intrusion, netcover, nftnl, profile  # noqa: E402
+from arx.modules import baseline, beacon, cgnames, dnstunnel, egress, egressbook, events, flowwatch, imds  # noqa: E402
+from arx.modules import intrusion, netcover, nftnl, profile  # noqa: E402
 from test_0112_limred_beacon import C2, NOW, feed, jittered, reset  # noqa: E402
 
 DAY = 86400
@@ -364,6 +365,111 @@ class Services(unittest.TestCase):
         self.assertIsNone(beacon.report_entry(f))
         f["target"]["principal"] = "user-unit:bob/x.service"
         self.assertIsNotNone(beacon.report_entry(f))
+
+
+class CgroupNames(unittest.TestCase):
+    """De qué servicio es cada cgroup, aunque ya haya terminado; y todos los de un servicio cuentan como uno."""
+
+    def setUp(self):
+        reset(self)
+        self.root = tempfile.mkdtemp(prefix="cg-")
+        self.addCleanup(shutil.rmtree, self.root, True)
+        for name, value in (("ROOT", self.root), ("_names", {}), ("_first", {}), ("_state", {"at": None, "thread": None})):
+            p = mock.patch.object(cgnames, name, value)
+            p.start()
+            self.addCleanup(p.stop)
+        os.makedirs(f"{self.root}/system.slice/nginx.service")
+
+    def born(self, path: str) -> int:
+        os.makedirs(f"{self.root}/{path}")
+        return os.stat(f"{self.root}/{path}").st_ino
+
+    def test_a_finished_one_keeps_its_name(self):
+        ino = self.born("system.slice/copia.service")
+        self.assertEqual(cgnames.path(ino, 100.0), "system.slice/copia.service")
+        os.rmdir(f"{self.root}/system.slice/copia.service")
+        self.assertEqual(cgnames.path(ino, 900.0), "system.slice/copia.service")
+        self.assertIsNone(cgnames.path(None))
+        self.assertEqual(netcover.cgroup_path(ino), "system.slice/copia.service")
+
+    def test_an_unknown_one_is_looked_up_every_so_often(self):
+        cgnames.path(1, 100.0)
+        ino = self.born("system.slice/tarde.service")
+        self.assertIsNone(cgnames.path(ino, 100.0 + cgnames.RESCAN_S - 1))
+        self.assertEqual(cgnames.path(ino, 100.0 + cgnames.RESCAN_S), "system.slice/tarde.service")
+
+    def test_every_run_of_a_service_is_the_same_one(self):
+        for ino in (11, 12, 13):
+            cgnames.note("system.slice/copia.service", ino)
+        cgnames.note(WEB, 14)
+        self.assertEqual([cgnames.same(i, 100.0) for i in (11, 12, 13, 14, 99, None)], [11, 11, 11, 14, 99, None])
+
+    def test_the_running_ones_are_not_forgotten(self):
+        web = os.stat(f"{self.root}/{WEB}").st_ino
+        cgnames.note(WEB, web)
+        with mock.patch.object(cgnames, "KEEP", 20):
+            for i in range(60):
+                cgnames.note(f"system.slice/run-u{i}.service", 10 ** 12 + i)
+        self.assertLessEqual(len(cgnames._names), 21)
+        self.assertEqual(cgnames._names[web], WEB)
+        self.assertEqual(cgnames._names[10 ** 12 + 59], "system.slice/run-u59.service")
+        self.assertTrue(set(cgnames._first.values()) <= set(cgnames._names))
+
+    def event(self, wd: int, mask: int, name: str = "") -> bytes:
+        raw = name.encode() + b"\0" * (16 - len(name) % 16) if name else b""
+        return cgnames._EVENT.pack(wd, mask, 0, len(raw)) + raw
+
+    def test_each_new_one_is_noted_as_it_is_born(self):
+        wds = iter(range(1, 50))
+        libc = mock.Mock(inotify_init1=lambda flags: 77, inotify_add_watch=lambda fd, path, mask: next(wds))
+        w = cgnames._Watch(libc)
+        self.assertTrue(w.arm())
+        self.assertEqual(w.dirs, {1: "", 2: "system.slice"})
+        ino = self.born("system.slice/copia.service")
+        w.handle(self.event(2, events.IN_CREATE, "copia.service") + self.event(2, events.IN_CREATE, "ya-no.service"))
+        self.assertEqual(cgnames._names[ino], "system.slice/copia.service")
+        ino = self.born("web.slice/app.service")                       # un slice nuevo, con lo que ya tiene dentro
+        w.handle(self.event(1, events.IN_CREATE, "web.slice"))
+        self.assertEqual((w.dirs[3], cgnames._names[ino]), ("web.slice", "web.slice/app.service"))
+        w.handle(self.event(3, events.IN_IGNORED))
+        self.assertNotIn(3, w.dirs)
+        ino = self.born("system.slice/perdido.service")
+        w.handle(self.event(-1, events.IN_Q_OVERFLOW))                 # se perdieron avisos: se vuelve a mirar todo
+        self.assertEqual(cgnames._names[ino], "system.slice/perdido.service")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "inotify")
+    def test_with_the_real_inotify(self):
+        self.addCleanup(cgnames.stop)
+        self.assertTrue(cgnames.start())
+        ino = self.born("system.slice/copia.service")
+        limit = time.monotonic() + 10
+        while ino not in cgnames._names and time.monotonic() < limit:
+            time.sleep(0.02)
+        self.assertEqual(cgnames._names.get(ino), "system.slice/copia.service")
+
+    def test_a_timer_job_that_calls_every_five_minutes_is_one_service(self):
+        """Cada vuelta estrena cgroup y termina en un segundo: al leer lo anotado ya no está."""
+        start, live = NOW - 7 * 3600, {}
+        for i in range(0, 7 * 60):
+            now = start + i * 60
+            if i % 5 == 0:
+                cgnames.note("system.slice/informe.service", 1000 + i)
+                live[("out", 0, 1000 + i, C2, 443)] = i
+            live = {k: at for k, at in live.items() if i - at < 20}    # como caducan en el núcleo
+            beacon.ingest([(k, 1) for k in live], now)
+        self.assertEqual([k[2] for k in beacon._series], [1000])
+        self.assertEqual(len(beacon._series[("out", 0, 1000, C2, 443)]["m"]), 84)
+        found = beacon.analyze(False, (), cgroup_path=netcover.cgroup_path, now=NOW, force=True, eyes=eyes(start=NOW - 60))[0]
+        self.assertEqual([f["target"]["principal"] for f in found], ["unit:informe.service"])
+
+    def test_two_runs_with_the_same_count_are_two_beats(self):
+        cgnames.note("system.slice/informe.service", 5)
+        cgnames.note("system.slice/informe.service", 6)
+        a, b = ("out", 0, 5, C2, 443), ("out", 0, 6, C2, 443)
+        beacon.ingest([(a, 3)], NOW)
+        self.assertEqual(beacon.ingest([(a, 3)], NOW + 60), 0)
+        self.assertEqual(beacon.ingest([(a, 3), (b, 3)], NOW + 120), 1)
+        self.assertEqual(list(beacon._series[a]["c"]), [3, 3])
 
 
 class ShortIntervals(unittest.TestCase):
