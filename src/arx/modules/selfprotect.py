@@ -3355,6 +3355,8 @@ class Keeper:
             try:   # protect.slice_writer, de la configuración buena: lo usa el núcleo y lo lee el guardián (estado)
                 _cgfiles_mode[0] = self._slice_writer_mode()
                 self.slice_who = vitals.slice_writer(mode=_cgfiles_mode[0])
+                # el sello con que lo miró (solo en «auto»): el guardián no se queda con lo de un sello de antes
+                self.slice_seal = vitals._slice_writer.get("seal") if _cgfiles_mode[0] == "auto" else None
             except Exception as _err:  # noqa: BLE001
                 vitals.swallowed("selfprotect.Keeper.sync", _err)
         with section("keeper.arx_procs"):
@@ -4800,6 +4802,7 @@ class Keeper:
                                 "why": getattr(_cgroot.get("root"), "why", None) or _cgroot.get("why"),
                                 "keep": (getattr(self, "_cgview", None) or {}).get("since") is not None,
                                 "mounts": list(getattr(self.sg, "mounts_guarded", None) or []) if self.sg else []},
+                     "slice_seal": getattr(self, "slice_seal", None),
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
@@ -7036,6 +7039,12 @@ def mounts_to_come(paths: list[str]) -> list[str]:
     return [e["point"] for e in fstab_to_come(paths)]
 
 
+def fstab_declared(m: dict) -> bool:
+    """¿Es ese montaje (de mountinfo) lo que /etc/fstab declara en su punto (fstab_matches)?"""
+    entry = _fstab_entry(str(m.get("point") or ""))
+    return bool(entry) and fstab_matches(entry, m)
+
+
 def _fstab_entry(point: str) -> dict | None:
     """La línea de /etc/fstab de ese punto de montaje: {point, spec, type}. None si no la hay o no se puede leer."""
     try:
@@ -7219,6 +7228,8 @@ def judge_places(paths: list[str]) -> tuple[list[str], list[str], list[str]]:
         nofail): es el directorio de este arranque desde ahora;
       · si el sistema (PID 1) lo ve en su sistema de ficheros de este arranque y este proceso no, es la vista de este
         proceso la que es de antes: fuera, hasta volver a arrancar (places_stale);
+      · con el directorio como era, algo montado dentro (config.inner_foreign): lo que /etc/fstab declara en ese
+        punto, de este arranque; lo demás, como lo de encima;
       · cualquier otro sistema de ficheros encima no es de Arx: se dice (con otro encima) y no se toma nunca. Este
         proceso se lo quita de delante en su propio espacio de montajes (el del sistema no se toca) y sigue con su
         directorio; si no puede, fuera: nada se lee ni se escribe ahí."""
@@ -7234,6 +7245,19 @@ def judge_places(paths: list[str]) -> tuple[list[str], list[str], list[str]]:
             away.append(path)
             continue
         want = ref.get(path)
+        if isinstance(want, dict) and config._same_place(config._fs_id(path), want):
+            # el directorio es el suyo y lo que no está como era es algo montado dentro (inner_foreign). Lo que
+            # /etc/fstab declara en ese punto (su origen y su tipo) es de este arranque, como un montaje esperado en la
+            # raíz; lo demás no se toma: se quita de delante como lo de encima
+            for m in config.inner_foreign(path):
+                if fstab_declared(m):
+                    config.accept_inner(m)
+            if not config.inner_foreign(path):
+                continue
+            covered.append(path)
+            if not detach_over(path, want):
+                away.append(path)
+            continue
         top = config.top_mount(path, config.mount_table())
         entry = next((e for e in expected if top is not None and e.get("point") == top["point"]), None)
         if entry is not None and fstab_matches(entry, top):
@@ -7287,10 +7311,16 @@ def detach_over(path: str, want: dict, tries: int = 8) -> bool:
         return False
 
     def mine() -> bool:
-        return config._same_place(config._fs_id(path), want)
+        return config._same_place(config._fs_id(path), want) and not config.inner_foreign(path)
     for _ in range(tries):
         if mine():
             break
+        if config._same_place(config._fs_id(path), want):
+            # el suyo, con algo montado dentro que no es de este proceso: fuera, del de arriba al de abajo
+            inner = config.inner_foreign(path)
+            if not inner or not all(_umount_detach(m["point"]) for m in inner):
+                return False
+            continue
         top = config.top_mount(path, config.mount_table())
         point = top["point"] if top is not None else None
         if point is None or point == "/" or not _umount_detach(point):
@@ -7350,8 +7380,8 @@ def host_sees_own(path: str, want: dict) -> bool:
 
 def host_covered() -> list[str]:
     """De los directorios recordados que este proceso ve en su sistema de ficheros de este arranque, los que el sistema
-    (PID 1) ve con otro encima (otro sistema de ficheros, u otro directorio del mismo): lo de encima sigue ahí (este
-    proceso se lo quitó de delante en su espacio de montajes)."""
+    (PID 1) ve con otro encima (otro sistema de ficheros, u otro directorio del mismo) o con algo montado dentro: lo de
+    encima sigue ahí (este proceso se lo quitó de delante en su espacio de montajes)."""
     out = []
     for path, want in config.places_ref().items():
         if not isinstance(want, dict) or want.get("dev") is None:
@@ -7360,7 +7390,9 @@ def host_covered() -> list[str]:
             continue
         dev = host_dev(path)
         src = config.place_src(path, host=True, info=HOST_MOUNTINFO) if want.get("src") else None
-        if (dev is not None and dev != want.get("dev")) or (src is not None and src != want.get("src")):
+        inner = [m for m in config.inner_foreign(path, config.mount_table(HOST_MOUNTINFO), own=False)
+                 if not fstab_declared(m)]
+        if (dev is not None and dev != want.get("dev")) or (src is not None and src != want.get("src")) or inner:
             out.append(path)
     return out
 
@@ -8152,10 +8184,10 @@ def findings(events: list[dict]) -> list[dict]:
         elif a == "self_place_covered":   # 0.1.2 · apagado: algo montado sobre un directorio de Arx
             paths = ", ".join(str(x) for x in (e.get("paths") or []))
             out.append({"sev": "crit", "kind": "self_tamper",
-                        "detail": tr("there is something mounted over {paths} (another filesystem, or another "
-                                     "directory of the same one), where Arx keeps its state: it was not expected, and "
-                                     "Arx neither takes it nor reads or writes in it; it goes on with its own "
-                                     "directory", paths=paths),
+                        "detail": tr("there is something mounted over {paths} (another filesystem, another directory "
+                                     "of the same one, or something mounted inside it), where Arx keeps its state: it "
+                                     "was not expected, and Arx neither takes it nor reads or writes in it; it goes on "
+                                     "with its own directory", paths=paths),
                         "why": tr("nothing legitimate mounts something over Arx's directories while it runs: look "
                                   "at who mounted it and what is in it"),
                         "fp_key": f"self_tamper|place_covered|{paths}|{int(float(e.get('at') or 0)) // 3600}"})
@@ -9605,31 +9637,48 @@ TPM_OWNERS_EVERY_S = 300.0  # y qué paquetes son cada esto (y en cuanto cambia 
 TPM_SETTLE_S = 2.0          # con sus listas quietas esto, los orígenes otra vez: lo que dejó la transacción
 TPM_SEAL_WAIT_S = 300.0     # el sello del refresco espera esto a la pasada de pkgseal que vaya
 TPM_BUSY_MAX_S = 1800.0     # y a que dpkg termine (H6: no se sella a mitad de una transacción), como mucho esto
+# fuera del TPM, los paquetes cuyo veredicto (pkgseal.origin) Arx usa en cuanto cambian: kubelet (protect.slice_writer:
+# el kubelet de una versión nueva cuenta cuando pkgseal la verifica, y el vigía no la deja esperando al barrido)
+WATCH_PKGS = ("kubelet",)
 
 
-def guardian_tpm_watch(stop=None, sleep=time.sleep) -> None:
+def pkg_watch_mode() -> str | None:
+    """Con qué vigila el guardián lo que dpkg cambia: «tpm» (hay TPM: los paquetes de sus ejecutables y los de
+    WATCH_PKGS), «pkgs» (sin TPM, en dpkg: los de WATCH_PKGS) o None."""
+    from arx.modules import pkgdb, tpmusers
+    if any(os.path.exists(d) for d in tpmusers.DEVICES):
+        return "tpm"
+    return "pkgs" if pkgdb.backend() == "dpkg" else None
+
+
+def guardian_tpm_watch(stop=None, sleep=time.sleep, tpm: bool = True) -> None:
     """En el guardián (hilo arx-tpm-watch): en cuanto cambia la lista de dpkg de uno de los paquetes de los ejecutables
     que pasan por el TPM (una actualización) o aparece uno nuevo (los dueños se recalculan en cuanto cambia uno de esos
     ejecutables o la base de dpkg), el gate recibe lo que diría apt de ellos y rehace su lista (tpm_refresh), sin esperar
     al barrido ni a pkgseal; con las listas quietas TPM_SETTLE_S, otra vez (lo que dejó la transacción). pkgseal lo sella
     después, en su hilo, cuando dpkg termina. Lo espera `arx protect tpm-sync`, que corre al terminar cada operación de
-    dpkg."""
+    dpkg. Lo mismo con los de WATCH_PKGS que hay instalados: su versión nueva, sellada en cuanto dpkg termina. `tpm`:
+    sin TPM, solo eso (nada que decir al gate)."""
     from arx.modules import pkgdb, provenance, tpmusers
     last, pkgs, pkgs_at, seen, settle, sealer, gate = None, [], -1e9, None, None, None, None
     while not (stop is not None and stop.is_set()):
         try:
-            now_seen = (tpmusers.exe_stats(), pkgdb.generation())
+            now_seen = (tpmusers.exe_stats() if tpm else None, pkgdb.generation())
             if now_seen != seen or time.monotonic() - pkgs_at >= TPM_OWNERS_EVERY_S:
-                pkgs, pkgs_at, seen = tpmusers.owner_pkgs(), time.monotonic(), now_seen
+                owners = tpmusers.owner_pkgs() if tpm else []
+                pkgs = owners + [p for p in WATCH_PKGS if p not in owners and provenance._pkg_mark(p) is not None]
+                pkgs_at, seen = time.monotonic(), now_seen
             marks = {p: provenance._pkg_mark(p) for p in pkgs}
-            now_gate = _sock_print()
-            if now_gate != gate:      # al arrancar y con un gate nuevo (reiniciado): lo de ahora, sin esperar al barrido
+            now_gate = _sock_print() if tpm else None
+            if tpm and now_gate != gate:   # al arrancar y con un gate nuevo (reiniciado): lo de ahora, sin esperar
                 gate = now_gate if guardian_tpm_tell() is not None else None
             if last is not None and marks != last:
-                guardian_tpm_tell()
-                settle = time.monotonic()
+                if tpm:
+                    guardian_tpm_tell()
+                    settle = time.monotonic()
                 if sealer is None or not sealer.is_alive():
-                    sealer = threading.Thread(target=guardian_tpm_seal, name="arx-tpm-seal", daemon=True)
+                    sealer = threading.Thread(target=guardian_tpm_seal, name="arx-tpm-seal", daemon=True,
+                                              **({} if tpm else {"kwargs": {"tell": False}}))
                     sealer.start()
             elif settle is not None and time.monotonic() - settle >= TPM_SETTLE_S:
                 settle = None
@@ -9656,16 +9705,16 @@ def guardian_tpm_tell() -> dict | None:
     return ask_gate({"op": "tpm_refresh", "tpm_origins": tpmusers.origins()}, timeout=10.0)
 
 
-def guardian_tpm_seal(sleep=time.sleep) -> dict | None:
+def guardian_tpm_seal(sleep=time.sleep, tell: bool = True) -> dict | None:
     """En su hilo (arx-tpm-seal): cuando dpkg termina (como mucho TPM_BUSY_MAX_S), pkgseal sobre lo nuevo (si ya va una
     pasada, espera a que acabe y hace la suya con lo de ahora: TPM_SEAL_WAIT_S) y los orígenes otra vez al gate, que
-    juzga con ese sello. La respuesta del gate, o None."""
+    juzga con ese sello (`tell`; sin TPM, nada que decirle). La respuesta del gate, o None."""
     from arx.modules import pkgseal
     end = time.monotonic() + TPM_BUSY_MAX_S
     while pkgseal.dpkg_busy() and time.monotonic() < end:
         sleep(1.0)
     pkgseal.update_safely(wait=TPM_SEAL_WAIT_S)
-    return guardian_tpm_tell()
+    return guardian_tpm_tell() if tell else None
 
 
 def guardian_tpm_refresh(sleep=time.sleep) -> dict | None:
