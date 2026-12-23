@@ -127,6 +127,12 @@ class TheKeysOfTheGate(unittest.TestCase):
         self.assertTrue(selfprotect.config_suspicious(good, {**good, "gate": {"mode": "prevent", "x.y": 1}}))
         self.assertIs(selfprotect.without_loosening(bad)["protect"]["enabled"], True)
 
+    def test_two_different_keys_never_get_the_same_flat_name(self):
+        d = selfprotect.DOTTED
+        written = {"gate.mode": 1, f"gate{d}1mode": 2, f"gate{d}{d}mode": 3, f"gate{d}mode": 4}
+        self.assertEqual(len(selfprotect._flat(written)), 4)
+        self.assertEqual(len(selfprotect.config_suspicious({}, written)), 4)
+
     def test_suspicious_sees_the_same(self):
         old = {"gate": {"mode": "observe", "since": iso(datetime.now(timezone.utc) - timedelta(days=8)),
                         "allow": [{"path": "/tmp/a"}]}}

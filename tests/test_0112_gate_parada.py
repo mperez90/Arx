@@ -481,6 +481,20 @@ class ProtectOn(_Env):
             self.assertIsNotNone(self._in_force(lambda n: off, lsm=False)[0], lang)
             self.assertIn("adopt", self._in_force(lambda n: off)[0], lang)
 
+    def test_the_code_wins_over_the_text(self):
+        off = {"loaded": False, "why": "something else", "why_code": "off", "accounts": "x"}
+        self.assertIsNotNone(self._in_force(lambda n: off, lsm=False)[0])
+        on = {"loaded": False, "why": "off (arx protect on)", "why_code": None, "accounts": "x"}
+        self.assertIsNone(self._in_force(lambda n: on, lsm=False)[0])
+
+    def test_while_it_waits_it_says_so_once(self):
+        out = []
+        replies = lambda n: {"loaded": n >= 4, "why": None, "why_code": None, "accounts": "x"}  # noqa: E731
+        with mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            self.assertIsNone(self._in_force(replies)[0])
+        self.assertEqual([line for line in out if "esperando a que el gate" in line], [
+            "  esperando a que el gate de Arx la ponga…"])
+
     def test_a_gate_that_does_not_give_its_code_yet_is_read_in_either_language(self):
         """Durante una actualización, el gate de antes aún no da why_code: su texto vale en inglés y en español, lo
         escriba en el idioma que lo escriba y lo lea quien lo lea."""

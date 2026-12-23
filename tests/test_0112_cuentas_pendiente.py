@@ -58,8 +58,9 @@ class WhatTheCheckerDoesNotHaveYet(_Gate):
             clock[0] += selfprotect.PENDING_MAX_S - 1
             self.assertEqual(ask()["why"], "pending")
             clock[0] += 2
-            self.assertEqual(ask()["why"], "secret_missing")
-            self.assertEqual(ask()["why"], "secret_missing")
+            self.assertEqual(ask(), {"ok": False, "why": "secret_missing", "wait": 0})
+            self.assertEqual(ask(), {"ok": False, "why": "secret_missing", "wait": 0})
+        self.assertNotIn("self_auth_refused", [e["action"] for e in self.k.events])   # ni contado ni dicho como fallo
         said = [e for e in self.k.events if e["action"] == "self_secret_untaken"]
         self.assertEqual(len(said), 1)
         self.assertEqual(selfprotect.findings(said)[0]["sev"], "crit")

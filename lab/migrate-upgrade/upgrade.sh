@@ -138,8 +138,9 @@ earlier_alert() {   # el aviso crítico de una instalación anterior, sin el del
 }
 gone_said() { grep -q "the gate's state disappeared while the gate was not running" /var/lib/arx/incidents.jsonl 2>/dev/null; }
 pinned() { gate_q "r.get('loaded') and r.get('secrets_pinned')"; }
-# la autoprotección, apagada en el gate: por su código (el texto va en el idioma del servidor); un gate de antes sin él
-OFF="(r.get('why_code') == 'off' if 'why_code' in r else str(r.get('why') or '').startswith('off'))"
+# la autoprotección, apagada en el gate: por su código (el texto va en el idioma del servidor); un gate de antes sin él,
+# por su texto en cualquiera de los dos idiomas
+OFF="(r.get('why_code') == 'off' if 'why_code' in r else str(r.get('why') or '').startswith(('off (arx protect on)', 'apagada (arx protect on)')))"
 
 PHASE=${5:-main}   # main: hasta la purga · rest: lo demás, en un arranque nuevo · after-boot: el último arranque
 if [ "${PHASE#protect-loop}" != "$PHASE" ]; then
