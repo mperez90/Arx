@@ -237,6 +237,14 @@ def _put(entry: dict, other: dict, now: Moment, days: dict[int, int], streak_max
     entry.update(until=max(_until(entry, now), _until(other, now)), streak=streak, days=_keys(days), e=now.e)
 
 
+def fresh(now, streak: int, wait: float) -> dict:
+    """Una entrada con esa racha, de hoy, y a la que le queda esa espera (entre 0 y CAP_S)."""
+    now = _when(now)
+    wait = min(wait, CAP_S)
+    return {"e": now.e, "streak": streak, "until": now.o + wait if wait > 0 else 0,
+            "days": {_day(now.o): streak} if streak else {}}
+
+
 def hold(entry: dict, now) -> None:
     """Esa entrada espera lo máximo desde ahora (la modifica)."""
     now = _when(now)

@@ -539,21 +539,21 @@ def _blocked_text(name: str, channel: str, block: tuple[str, int]) -> str:
               "from a known device is not waiting)", name=name, t=_wait_text(left))
 
 
-def _old_fails(a: dict) -> dict | None:
+def _old_fails(a: dict, seen) -> dict | None:
     """Los fallos de una cuenta de la 0.1.1.1 (uno para todos los canales: `fails` seguidos y `locked_until`), como una
-    entrada de ahora, o None si no lleva."""
-    n = a.get("fails")
+    entrada de ahora, o None si no lleva. `locked_until` es una hora de pared: lo que falte para ella, y como mucho CAP_S,
+    es lo que se espera en el tiempo de `seen`; la que ya pasó (la 0.1.1.1 la dejaba escrita) no espera."""
+    n, until = a.get("fails"), a.get("locked_until")
     n = min(n, throttle.WINDOW_MAX) if isinstance(n, int) and not isinstance(n, bool) and n > 0 else 0
-    if not n and not a.get("locked_until"):
-        return None
-    return {"e": throttle.NOWHERE, "streak": n, "until": a.get("locked_until"), "days": {"0": n}}
+    left = until - _now() if isinstance(until, (int, float)) else 0
+    return throttle.fresh(seen, streak=n, wait=left) if n or left > 0 else None
 
 
 def _settle(a: dict, seen) -> bool:
     """Los contadores de una cuenta, en el tiempo de ahora: lo que llevara de la 0.1.1.1 pasa a la terminal (la vía por la
     que se entra al servidor) y sale del fichero; lo de otra época, throttle.rebase. True si cambió algo: hay que
     guardarlo."""
-    old = _old_fails(a)
+    old = _old_fails(a, seen)
     changed = any([a.pop(k, None) is not None for k in ("fails", "locked_until")])
     if old:
         throttle.join(_entry(a, LOCAL), old, seen)

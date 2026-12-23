@@ -148,6 +148,21 @@ class AGateThatCannotReadItYet(_Gate):
         self.k._recheck_auth(now=time.time() + 3600)
         self.assertNotIn("prudent", self.k.auth, "comprobado: ya no")
 
+    def test_the_counter_of_a_key_never_goes_back(self):
+        """Lo que una llave firmó mientras se esperaba y lo que decía el estado: de cada una, el mayor."""
+        self.start()
+        self.k.auth["sk_counters"] = {"a": 10, "b": 5}
+        self.assertTrue(self.k._persist_auth())
+        self.k.close()
+        with mock.patch.object(tpmseal, "state_open", lambda name, d: ("unavailable", dict(d))), \
+                mock.patch.object(selfprotect, "_auth_denied", lambda: True):
+            self.start()
+        self.assertFalse(self.k.auth.get("sk_counters"), "sin comprobar, no se toman")
+        self.k.auth["sk_counters"] = {"a": 12, "b": 4, "c": 1}
+        self.k._auth_recheck_at = 0.0
+        self.k._recheck_auth(now=time.time() + 3600)
+        self.assertEqual(self.k.auth["sk_counters"], {"a": 12, "b": 5, "c": 1})
+
     def test_a_state_that_is_not_good_still_makes_everyone_wait(self):
         from arx import throttle
         self.start()

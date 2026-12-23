@@ -1363,8 +1363,8 @@ def _in_remote_session(pid) -> bool:
     """¿Cuelga ese proceso de una sesión SSH de la cuenta de `arx remote`? Sube por sus padres (cada uno empezó antes que lo
     que lanzó) hasta el primer sshd: tiene que correr con esa cuenta, con todo lo ejecutable de fiar y sin depurador
     (procid.user_session), y ser el del sistema, él o los sshd de root de los que cuelga sin nada en medio
-    (procid.protected: el fichero que corre es el de su ruta, que solo escribe root, y el de su paquete, intacto; sin
-    paquete, el de su unidad). El nombre solo dice qué procesos mirar."""
+    (procid.protected: el fichero que corre es el de su ruta, que solo escribe root). Sin preguntar al gestor de paquetes,
+    que puede tener la base ocupada: esto lo pide el gate al autorizar. El nombre solo dice qué procesos mirar."""
     from arx.modules import procid, remote
     import pwd
     try:
@@ -1388,7 +1388,7 @@ def _in_remote_session(pid) -> bool:
                 or not (session or procid.user_session(pid)):
             return False
         session = True
-        if procid.protected(None, pid) in procid.SSHD_FAMILY:
+        if procid.protected(None, pid, verify_package=False) in procid.SSHD_FAMILY:
             return True
     return False
 
@@ -6639,9 +6639,10 @@ class Keeper:
                 self.auth["prudent"] = throttle.pause(self._seen_now(), verdict)
             self._relearn_keys()          # tmpleak5: sin los contadores de las llaves de ese estado
         elif verdict not in NO_REFERENCE:
-            v = d.get("sk_counters")
-            if isinstance(v, dict):
-                self.auth.setdefault("sk_counters", {}).update(v)
+            v, mine = d.get("sk_counters"), self.auth.setdefault("sk_counters", {})
+            for kid, n in v.items() if isinstance(v, dict) else ():
+                if isinstance(n, int):         # el mayor: la llave pudo firmar mientras se esperaba
+                    mine[kid] = max(mine.get(kid, n), n)
             if isinstance(d.get("set"), dict) and not isinstance(self.auth.get("set"), dict):
                 self.auth["set"] = d["set"]   # N5: comprobado ahora
             if isinstance(d.get("tpm_origins"), dict) and not isinstance(self.auth.get("tpm_origins"), dict):

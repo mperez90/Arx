@@ -227,7 +227,7 @@ class TheSessionOfADevice(unittest.TestCase):
         """`procs`: {pid: (padre, ejecutable, cuenta o (real, efectiva))}; `good`: los que son el sshd del sistema;
         `start`: cuándo empezó cada uno (si no se dice, todos a la vez); `strict`: procid.user_session."""
         def protected(exe, p, **kw):
-            self.assertEqual((exe, kw), (None, {}), "el proceso, con la prueba de su paquete")
+            self.assertEqual((exe, kw), (None, {"verify_package": False}), "el proceso, sin preguntar por su paquete")
             return os.path.basename(procs[p][1].removesuffix(" (deleted)")) if p in good else None
 
         def account(name):

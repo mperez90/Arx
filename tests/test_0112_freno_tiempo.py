@@ -43,6 +43,12 @@ class TheBrake(unittest.TestCase):
         self.assertFalse(throttle.rebase(e, later))
         self.assertEqual(throttle.recent(e, later), 9)
 
+    def test_one_made_from_what_is_left(self):
+        for wait, until in ((40.5, 45.5), (1e12, 5 + throttle.CAP_S), (float("inf"), 5 + throttle.CAP_S), (0, 0), (-3, 0),
+                            (float("nan"), 0)):
+            self.assertEqual(throttle.fresh(("a", 5.0), 2, wait), {"e": "a", "streak": 2, "until": until, "days": {"0": 2}}, wait)
+        self.assertEqual(throttle.fresh(("a", 5.0), 0, 9), {"e": "a", "streak": 0, "until": 14.0, "days": {}})
+
     def test_nothing_waits_more_than_the_longest(self):
         e = {"e": "a", "until": 1e12, "days": {"9999": 3, "7": 2}}
         self.assertEqual(throttle.blocked(e, ("a", 0.0)), ("wait", throttle.CAP_S + 1))
@@ -214,9 +220,66 @@ class WithoutTheGate(_Accounts):
         a = config.read_json(accounts._path(), {})["accounts"]["mperez"]
         self.assertFalse({"fails", "locked_until"} & set(a))
         self.assertEqual(a["throttle"]["local"]["streak"], 2)
-        for odd in ({"fails": True}, {"fails": "4"}, {"fails": -3}, {"fails": 0, "locked_until": None}):
-            self.assertIsNone(accounts._old_fails(odd), odd)
-        self.assertEqual(accounts._old_fails({"fails": 10 ** 9})["streak"], throttle.WINDOW_MAX)
+        for odd in ({"fails": True}, {"fails": "4"}, {"fails": -3}, {"fails": 0, "locked_until": None}, {"locked_until": True},
+                    {"locked_until": "9e9"}, {"locked_until": [1]}, {"locked_until": float("nan")}, {"locked_until": 5}):
+            self.assertIsNone(accounts._old_fails(odd, ("a", 5.0)), odd)
+        self.assertEqual(accounts._old_fails({"fails": 10 ** 9}, ("a", 5.0))["streak"], throttle.WINDOW_MAX)
+
+    def old_file(self, which, past=0.0):
+        """El accounts.json que escribió la 0.1.1.1 con una cuenta activa, con la hora de pared puesta `past` segundos
+        después de los fallos: «three», tras tres códigos malos; «locked», tras seis; «after», tras entrar al día
+        siguiente."""
+        with open(os.path.join(os.path.dirname(os.path.abspath(__file__)), "data", "accounts-0111.json"),
+                  encoding="utf-8", newline="\n") as f:
+            d = json.load(f)[which]
+        self.assertEqual((d["accounts"]["marta"]["status"], d["accounts"]["marta"]["fails"],
+                          d["accounts"]["marta"].get("locked_until")),
+                         ("active", 3, None) if which == "three" else ("active", 0, 1_797_180_000 + 900))
+        self.wall = 1_797_180_000.0 + past
+        config.write_json(accounts._path(), d)
+
+    def tried(self):
+        n = len(self.records)
+        accounts.authenticate("marta", "otra", "000000", channel="local")
+        return "account_auth_failed" in self.records[n:]
+
+    def test_a_wait_of_the_hour_that_is_over_does_not_wait(self):
+        for which, past in (("after", throttle.DAY_S), ("after", YEAR), ("locked", 900), ("locked", 901)):
+            self.old_file(which, past)
+            self.assertTrue(self.tried(), (which, past))
+            e = accounts.load()["accounts"]["marta"]["throttle"]["local"]
+            self.assertEqual((e["streak"], e["until"], sum(e["days"].values())), (1, 0, 1), "solo el de ahora")
+
+    def test_the_failures_in_a_row_go_on(self):
+        self.old_file("three", YEAR)
+        self.assertTrue(self.tried())
+        e = accounts.load()["accounts"]["marta"]["throttle"]["local"]
+        self.assertEqual((e["streak"], sum(e["days"].values())), (4, 4))
+        self.assertFalse(self.tried(), "el cuarto seguido ya espera")
+
+    def test_one_that_goes_on_waits_what_is_left_and_no_more_than_the_longest(self):
+        for past, left in ((900 - 120, 120), (0, 900), (-60, 900), (-YEAR, 900)):
+            self.old_file("locked", past)
+            self.assertFalse(self.tried(), past)
+            a = accounts.load()["accounts"]["marta"]
+            self.assertFalse({"fails", "locked_until"} & set(a))
+            for w in WALLS:                                       # comparada una vez: la hora ya no cuenta
+                self.wall = 1_797_180_000.0 + past + w
+                self.assertFalse(self.tried(), (past, w))
+            self.boot += left - 1
+            self.assertFalse(self.tried(), past)
+            self.boot += 2
+            self.assertTrue(self.tried(), past)
+
+    def test_without_knowing_the_time_it_waits_from_when_it_is_known(self):
+        self.old_file("locked", 900 - 120)
+        a = accounts.load()["accounts"]["marta"]
+        accounts._settle(a, None)
+        self.assertEqual(throttle.blocked(a["throttle"]["local"], ("a", 7.0), hard=False), ("wait", throttle.CAP_S + 1))
+        self.old_file("after", YEAR)
+        a = accounts.load()["accounts"]["marta"]
+        accounts._settle(a, None)
+        self.assertNotIn("throttle", a)
 
     def test_a_wait_of_before_is_the_longest_and_once(self):
         d = accounts.load()
@@ -392,8 +455,10 @@ class TheGate(_Gate):
         self.assertEqual(self.bad("local"), "locked")
         self.assertEqual(self.k.auth["fails"]["mperez"]["local"]["streak"], 4)
         self.assertEqual(set(self.k.auth["fails"]), {"mperez"}, "solo lo que llevaba algo")
-        self.now += throttle.CAP_S + 1
-        self.assertEqual(self.login("mperez", KEY), "mperez")
+        self.now += 590
+        self.assertEqual(self.bad("local"), "locked")
+        self.now += 11
+        self.assertEqual(self.login("mperez", KEY), "mperez", "lo que le quedaba")
 
     def test_with_failures_noted_its_clock_is_kept_every_hour(self):
         saved = lambda: config.read_json(config.state_dir() / accounts.GATE_STATE, {})["clock"]["o"]  # noqa: E731
