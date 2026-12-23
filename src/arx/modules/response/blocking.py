@@ -13,6 +13,7 @@ from arx import config, obstime, runcmd, statefile
 from arx.i18n import N_, tr
 from arx.modules import vitals
 from arx.modules.response import _base, accounts_lock, actuators, confinement, decide, findings_store, freezer, intents, netmem, nft, policy, quarantine, tier2
+from arx.statelock import serialized
 
 
 # ── bloqueos activos con auto-expiración (Tier 1 reversible) ──────────────────
@@ -731,6 +732,7 @@ def lift_blocks(ref: str, by: str, now=None) -> tuple[bool, str]:
     return ok_all, " · ".join(msgs)
 
 
+@serialized("block_decisions", soft=True)
 def remind_decisions(cfg: dict | None = None, now=None) -> dict | None:
     """Una vez por semana, mientras haya bloqueos sin plazo esperando: un aviso con lo que espera y sus botones."""
     pend = pending_decisions()

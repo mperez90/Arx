@@ -27,6 +27,7 @@ from arx.ai import GUESTS_RULE, autonomy, corpus, decisions, dossier, fingerprin
 from arx.ai import privacy as priv
 from arx.ai import verdict as ver
 from arx.i18n import lang, tr
+from arx.statelock import serialized
 
 STEPS = {"crit": 8, "high": 8, "med": 6, "low": 4, "info": 2}
 REUSE_S = 24 * 3600
@@ -252,6 +253,7 @@ def _cached(bfp: str, key: str, now: float):
     return None
 
 
+@serialized("ai_operator")
 def _remember(bfp: str, key: str, v: dict, now: float, incident: str | None = None) -> None:
     data = config.read_json(_cache_path(), {}) or {}
     data[bfp] = {"key": key, "t": now, "verdict": v, **({"id": incident} if incident else {})}

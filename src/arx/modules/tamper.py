@@ -34,6 +34,7 @@ import time
 from arx import runcmd
 from arx.i18n import tr
 from arx.textio import textlines
+from arx.statelock import serialized
 
 # ── el cortafuegos del host ──────────────────────────────────────────────────
 NFNLGRP_NFTABLES = 7
@@ -523,6 +524,7 @@ def _journald_storage(paths=JOURNALD_CONF) -> str:
     return value
 
 
+@serialized("tamper_journald", soft=True)
 def journald_storage(paths=JOURNALD_CONF) -> list[dict]:
     """journald deja de guardar en disco (Storage=none o volatile): lo de antes de un reinicio se pierde, y el intruso
     lo sabe. Lo que había al sellar (o en el primer barrido) es la referencia; endurecer no se avisa."""
