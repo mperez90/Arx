@@ -11760,8 +11760,6 @@ ES = {
         "poner la cuenta {name} como estaba (uid, grupo, home, shell)",
     "create the account {name} again, locked":
         "volver a crear la cuenta {name}, bloqueada",
-    "stop what listens on port {port} (its program to the vault first)":
-        "parar lo que escucha en el puerto {port} (antes, su programa a la bóveda)",
     "stop the container {id}, keeping its image":
         "parar el contenedor {id}, conservando su imagen",
     "{path} is as it was before":
@@ -11806,4 +11804,12 @@ ES = {
         "cuenta {user} quitada otra vez",
     "removing a package or creating an account again, when reverting what an account did, needs a second Arx account to approve it":
         "quitar un paquete o volver a crear una cuenta, al revertir lo que hizo una cuenta, necesita que lo apruebe una segunda cuenta de Arx",
+    "nothing listened":
+        "no escuchaba nada",
+    "the port is blocked in the kernel (with expiry)":
+        "el puerto queda bloqueado en el núcleo (con caducidad)",
+    "port {port}/{proto} opened by {name}, blocked when reverting":
+        "puerto {port}/{proto} abierto por {name}, bloqueado al revertir",
+    "stop what listens on port {port} (its program to the vault first) and block the port":
+        "parar lo que escucha en el puerto {port} (antes, su programa a la bóveda) y bloquear el puerto",
 }
