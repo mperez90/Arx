@@ -1955,8 +1955,6 @@ class Keeper:
                 self.files[key] = read_watched(key)
             except Exception:  # noqa: BLE001
                 self.files[key] = None
-        if self._tidy_fails():
-            self._persist_auth()
         self.watch: dict = {}
         self.expect: dict = {}       # fichero de SERVICE_ONLY → {huella: monotonic} que el guardián anunció antes de escribir
         self.sg = None
@@ -1995,6 +1993,8 @@ class Keeper:
         self.watch_path = watch_path
         self.events: list[dict] = list(getattr(self, "_early_events", []))   # lo que vio _load_auth al arrancar
         self.lock = threading.Lock()
+        if self._tidy_fails():                  # los contadores de antes, por los canales de ahora (la lista de equipos ya está)
+            self._persist_auth()
         self._server: socket.socket | None = None
         self.mg = None                          # rc10: el guardián de módulos (modguard), con su propia ventana
         self.mg_why: str | None = None
@@ -5796,22 +5796,31 @@ class Keeper:
         if p and what == "downgrade" and not (to and p.get("to") and up.same_version(p["to"], str(to))):
             p = None
         out = {"ok": True, "accounts": bool(self.accts.get("accounts")), "permit": dict(p) if p else None}
-        if p and not p.get("used_at"):
-            by = {"pid": pid, "comm": _comm(pid) if pid else None}
-            if pid is not None and (pid == os.getpid() or is_service(pid)):
-                by["via"] = "arx"
-            elif (via := up.asking_manager(pid)) is not None:
-                by["via"], by["via_pid"] = via
-            out["permit"]["counted"] = "via" in by
-            if "via" in by:
-                p["used_at"], p["used_by"] = now, by   # un aviso, no uno por cada comprobación del paquete
-                self._event("self_permit_used", account=p.get("by"), what=what, to=p.get("to"), peer=pid,
-                            comm=by["comm"], via=by["via"], via_pid=by.get("via_pid"))
-            elif not p.get("asked"):
-                p["asked"] = True
-                self._event("self_permit_asked", account=p.get("by"), what=what, to=p.get("to"), peer=pid,
-                            comm=by["comm"])
+        if p and not p.get("used_at") and self._permit_counts(p, pid, out["permit"]):
+            p["used_at"] = now          # quien pregunta primero lo apunta y avisa: un aviso, no cuatro
         return out
+
+    def _permit_counts(self, p: dict, pid, reply: dict) -> bool:
+        """¿Quien pregunta por ese permiso es quien lo usa? Lo es un hijo de un gestor de paquetes de verdad, el guardián
+        y este proceso: queda anotado y avisado con quién. De otro (alguien que mira a mano) se anota la primera vez que
+        preguntó, y el permiso sigue sin usar."""
+        from arx.modules import upgrade_permit as up
+        by = {"pid": pid, "comm": _comm(pid) if pid else None}
+        if pid is not None and (pid == os.getpid() or is_service(pid)):
+            by["via"] = "arx"
+        elif (via := up.asking_manager(pid)) is not None:
+            by["via"], by["via_pid"] = via
+        reply["counted"] = "via" in by
+        if "via" in by:
+            p["used_by"] = by
+            self._event("self_permit_used", account=p.get("by"), what=p.get("what"), to=p.get("to"), peer=pid,
+                        comm=by["comm"], via=by["via"], via_pid=by.get("via_pid"))
+            return True
+        if not p.get("asked"):
+            p["asked"] = True
+            self._event("self_permit_asked", account=p.get("by"), what=p.get("what"), to=p.get("to"), peer=pid,
+                        comm=by["comm"])
+        return False
 
     def _trust(self, req: dict, pid) -> dict:
         """Verificación O-N3: una cuenta con el permiso «accounts» (su clave, y su firma si tiene llave) responde de este
@@ -8121,10 +8130,11 @@ def findings(events: list[dict]) -> list[dict]:
                         "target": {"pid": ((e.get("holders") or [{}])[0]).get("pid")},
                         "fp_key": f"self_tamper|tpm_held|{names}"})
             continue
-        if a == "self_denied" and e.get("sig") == 253 and (tool := _backup_tool(e)):
+        if a == "self_denied" and e.get("sig") == 253 and _backup_tool(e):
             # verificación de 0c8abc4, punto 3: una copia de seguridad o un antivirus que recorre /var/lib tropieza con el
             # fichero de los secretos. El núcleo lo niega igual; el aviso es alto (no crítico), uno por herramienta, y
             # dice cómo dejar de verlo. Las copias nunca llevan esos secretos (están solo con el gate)
+            tool = _backup_tool(e)
             out.append({"sev": "high", "kind": "self_secrets_read",
                         "detail": tr("the kernel did not let {comm} (pid {pid}) read {path}, the secrets of the Arx "
                                      "accounts' codes ({n} time(s))", comm=e.get("comm") or tool, pid=e.get("sender"),
@@ -8159,11 +8169,6 @@ def findings(events: list[dict]) -> list[dict]:
                 else tr("only Arx and the known TPM users of this server use it") if e.get("sig") in (251, 252) \
                 else tr("Arx reads its cgroup tree from its root; nothing legitimate is mounted over it") \
                 if e.get("sig") == 248 else tr("nobody legitimate kills or traces the guard without the word")
-            named = _called_like_a_tool(e) if e.get("sig") == 253 else None
-            if named:
-                why += ". " + tr("It is called {tool}, like a backup or antivirus tool, but its executable is not the one "
-                                 "of a signed package, or it could not be checked: if it is yours, exclude {path} from it",
-                                 tool=named, path=str(_totp_path()))
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {comm} (pid {pid}, uid {uid}) when it tried to {what} "
                                      "({n} time(s))", comm=e.get("comm") or "?", pid=e.get("sender"),
@@ -8172,6 +8177,10 @@ def findings(events: list[dict]) -> list[dict]:
                         "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
                         "fp_key": f"self_tamper|kernel|{e.get('exe')}|{e.get('sig')}"
                                   + (f"|{int(float(e.get('at') or 0)) // 86400}" if e.get("sig") == 253 else "")})
+            if e.get("sig") == 253 and (named := _called_like_a_tool(e)):
+                out[-1]["why"] += ". " + tr("It is called {tool}, like a backup or antivirus tool, but its executable is "
+                                            "not the one of a signed package, or it could not be checked: if it is yours, "
+                                            "exclude {path} from it", tool=named, path=str(_totp_path()))
         elif a == "self_tries_full":
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {n} more attempt(s) against Arx than its record holds between two "

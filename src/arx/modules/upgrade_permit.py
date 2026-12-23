@@ -315,13 +315,16 @@ def _check(what: str, to: str | None, now: float | None, background: bool = Fals
     if what not in WHATS:
         return False, tr("unknown permit {w}", w=what)
     p = permitted(what, to, now, ask) if ask is not None else permitted(what, to, now)
+    # el uso lo anota y lo avisa el gate, con quién preguntó. «counted»: esta pregunta es ese uso (la del paquete), y se
+    # avisa además desde aquí, porque quitar Arx para al guardián enseguida y lo del gate podría no llegar a salir. La de
+    # quien mira a mano no lo es: el permiso está, y no hay uso que decir
+    if p and p.get("counted") is False:
+        return True, ""
+
     if p is not None:
-        # con cuentas: el uso, apuntado y avisado UNA vez. Con el gate lo anota y lo avisa él, con quién preguntó; se avisa
-        # además desde aquí si esta pregunta es ese uso («counted»: la del paquete, no la de quien mira a mano), porque
-        # quitar Arx para al guardián enseguida y lo del gate podría no llegar a salir
-        if p and not p.get("used_at") and p.get("counted") is not False:
-            used = (tr("Arx is being removed with the permit of {by}", by=p.get("by")) if what == "remove" else
-                    tr("Arx is going back to {to} with the permit of {by}", to=to, by=p.get("by")))
+        if p and not p.get("used_at"):   # con cuentas: el uso, apuntado y avisado UNA vez (un permiso falsificado no
+            used = (tr("Arx is being removed with the permit of {by}", by=p.get("by")) if what == "remove" else  # pasa
+                    tr("Arx is going back to {to} with the permit of {by}", to=to, by=p.get("by")))  # en silencio)
             _record("upgrade_permit_used", "high", used, what=what, to=to, by=p.get("by"))
             _say("⚠ Arx: " + used + ".", background)
             try:   # el prerm, el preinst, el gancho de dpkg y el guardián lo comprueban: un aviso, no cuatro
