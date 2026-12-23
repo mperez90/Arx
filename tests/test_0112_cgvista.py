@@ -199,7 +199,7 @@ class AMountOfItsOwn(_Tree):
     def test_it_is_tried_first_for_the_real_tree(self):
         mounted = []
 
-        def detached(path="/sys/fs/cgroup"):
+        def detached(path="/sys/fs/cgroup", fsmount_only=False):
             mounted.append(1)
             return os.open(self.d, os.O_RDONLY), "fsmount"
         with mock.patch.object(cgroupfs, "detached_cgroup2", detached), \
@@ -210,7 +210,7 @@ class AMountOfItsOwn(_Tree):
         self.assertEqual(r.read("system.slice/arx.service/cgroup.procs"), b"10\n")   # desde el montaje, no la ruta
 
     def test_without_it_by_its_path(self):
-        def refused(path="/sys/fs/cgroup"):
+        def refused(path="/sys/fs/cgroup", fsmount_only=False):
             raise OSError(1, "open_tree: Operation not permitted; fsmount: Operation not permitted")
         with mock.patch.object(cgroupfs, "detached_cgroup2", refused), \
                 mock.patch.object(cgroupfs.Root, "_probe", lambda self: True):
@@ -227,7 +227,8 @@ class AMountOfItsOwn(_Tree):
 
     def test_the_root_of_a_cgroup_namespace_is_not_taken(self):
         open(os.path.join(self.d, "cgroup.events"), "w").close()
-        with mock.patch.object(cgroupfs, "detached_cgroup2", lambda path="": (os.open(self.d, os.O_RDONLY), "open_tree")), \
+        with mock.patch.object(cgroupfs, "detached_cgroup2", lambda path="", fsmount_only=False: (os.open(self.d, os.O_RDONLY),
+                                                                                    "fsmount" if fsmount_only else "open_tree")), \
                 mock.patch.object(cgroupfs, "fstype", lambda fd: cgroupfs.CGROUP2_SUPER_MAGIC):
             with self.assertRaises(cgroupfs.ViewError):
                 cgroupfs.Root("/sys/fs/cgroup")
@@ -318,6 +319,25 @@ class AMountOfItsOwn(_Tree):
         f = selfprotect.findings(ev)[0]
         self.assertEqual(f["sev"], "high")
         self.assertIn("las ha repuesto", f["detail"])
+
+    def test_a_covered_path_falls_back_to_fsmount(self):
+        """Lo que open_tree clona de la ruta no es cgroup2 (algo montado encima de /sys/fs/cgroup): el respaldo, fsmount,
+        da la raíz de verdad."""
+        cover = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, cover, True)
+        real_ino = os.stat(self.d).st_ino
+        asked = []
+
+        def detached(path="/sys/fs/cgroup", fsmount_only=False):
+            asked.append(fsmount_only)
+            return os.open(self.d if fsmount_only else cover, os.O_RDONLY), "fsmount" if fsmount_only else "open_tree"
+        with mock.patch.object(cgroupfs, "detached_cgroup2", detached), \
+                mock.patch.object(cgroupfs, "fstype",
+                                  lambda fd: cgroupfs.CGROUP2_SUPER_MAGIC if os.fstat(fd).st_ino == real_ino else 0):
+            r = cgroupfs.Root("/sys/fs/cgroup")
+            self.addCleanup(r.close)
+        self.assertEqual((asked, r.how), ([False, True], "fsmount"))
+        self.assertEqual(r.read("system.slice/arx.service/cgroup.procs"), b"10\n")
 
     def test_no_cgroup2_no_mount(self):
         """cgroup v1 sin la jerarquía unificada: no se monta cgroup2 (lo haría visible a todos)."""

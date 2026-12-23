@@ -39,6 +39,7 @@ FSPICK_CLOEXEC = 0x01
 CG2_GLOBAL = ("nsdelegate", "favordynmods", "memory_localevents", "memory_recursiveprot", "memory_hugetlb_accounting",
               "pids_localevents")
 MOUNTINFOS = ("/proc/self/mountinfo", "/proc/1/mountinfo")
+INIT_CGROUP_NS = 0xEFFFFFFB    # el inodo del espacio de cgroups inicial (include/linux/proc_ns.h)
 _restored: list = []   # lo que el respaldo con fsmount tuvo que reponer de las opciones de cgroup2 (para decirlo)
 MOUNT_ATTR_RDONLY, MOUNT_ATTR_NOSUID, MOUNT_ATTR_NODEV, MOUNT_ATTR_NOEXEC = 0x01, 0x02, 0x04, 0x08
 OPEN_TREE_CLONE = 0x01
@@ -125,21 +126,29 @@ def _restore_options(want: list[str], path: str = "/sys/fs/cgroup") -> None:
         os.close(fd)
 
 
-def detached_cgroup2(path: str = "/sys/fs/cgroup") -> tuple[int, str]:
+def detached_cgroup2(path: str = "/sys/fs/cgroup", fsmount_only: bool = False) -> tuple[int, str]:
     """(descriptor, cómo) de la raíz de cgroup2 en un montaje propio sin colgar, de solo lectura.
     Primero open_tree(OPEN_TREE_CLONE) de `path` sin AT_RECURSIVE: el montaje de esa ruta sin nada de lo que tiene
     debajo, sin tocar las opciones de cgroup2. Si no se puede, fsmount de cgroup2 con las opciones de todo el sistema que
     están puestas (sin ellas, montar las quitaría a todos: nsdelegate, memory_recursiveprot…); después se comprueba que
     siguen igual y, si no, se reponen (y queda en _restored para decirlo). Sin ningún cgroup2 montado (cgroup v1), no
-    se monta nada. OSError si el núcleo (o su seccomp, o sus capacidades) no lo deja."""
-    try:
-        return _syscall(SYS_OPEN_TREE, ctypes.c_int(-100), ctypes.c_char_p(path.encode()),
-                        ctypes.c_uint(OPEN_TREE_CLONE | O_CLOEXEC)), "open_tree"
-    except OSError as e:
-        first = e
+    se monta nada. `fsmount_only`: lo que hay en la ruta no es la raíz de cgroup2 (algo montado encima): directamente el
+    respaldo. OSError si el núcleo (o su seccomp, o sus capacidades) no lo deja."""
+    first = OSError(errno.EXDEV, "not the cgroup2 root")
+    if not fsmount_only:
+        try:
+            return _syscall(SYS_OPEN_TREE, ctypes.c_int(-100), ctypes.c_char_p(path.encode()),
+                            ctypes.c_uint(OPEN_TREE_CLONE | O_CLOEXEC)), "open_tree"
+        except OSError as e:
+            first = e
     before = cgroup2_options()
     if before is None:
         raise OSError(errno.ENOENT, f"open_tree: {first.strerror}; no cgroup2 mounted")
+    try:   # en un espacio de cgroups (un contenedor), fsmount daría la raíz de ese espacio: no se monta
+        if sys.platform.startswith("linux") and os.stat("/proc/self/ns/cgroup").st_ino != INIT_CGROUP_NS:
+            raise OSError(errno.EXDEV, f"open_tree: {first.strerror}; in a cgroup namespace")
+    except FileNotFoundError:
+        pass
     attrs = MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC
     try:
         fsfd = _syscall(SYS_FSOPEN, ctypes.c_char_p(b"cgroup2"), ctypes.c_uint(FSOPEN_CLOEXEC))
@@ -231,19 +240,33 @@ class Root:
         self.detached = False
         if detached is None:
             detached = magic is not None and self.path in ("/sys/fs/cgroup", "/sys/fs/cgroup/unified")
-        mfd = None
         if detached:
-            try:
-                mfd, self.how = detached_cgroup2(self.path)
-                self.detached = True
+            try:   # open_tree; si lo de la ruta no es la raíz de cgroup2 (algo montado encima), el respaldo con fsmount
+                self._open_detached(magic, False)
+                return
+            except ViewError as e:
+                try:
+                    self._open_detached(magic, True)
+                    return
+                except OSError as e2:   # por la ruta se vería lo mismo que no vale
+                    raise ViewError(errno.EXDEV, f"{e.strerror}; fsmount: {e2.strerror or e2}", path) from e2
             except OSError as e:
-                self.why = str(e)
+                self.why = str(e)   # ni open_tree ni fsmount: por la ruta
+            self.how, self.detached = "path", False
+        self.fd = os.open(path, os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+        self._settle(magic)
+
+    def _open_detached(self, magic: int | None, fsmount_only: bool) -> None:
+        mfd, self.how = detached_cgroup2(self.path, fsmount_only)
         try:
-            self.fd = os.open(".", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC, dir_fd=mfd) if mfd is not None else \
-                os.open(path, os.O_RDONLY | O_DIRECTORY | O_CLOEXEC)
+            self.fd = os.open(".", os.O_RDONLY | O_DIRECTORY | O_CLOEXEC, dir_fd=mfd)
         finally:
-            if mfd is not None:
-                os.close(mfd)
+            os.close(mfd)
+        self.detached = True
+        self._settle(magic)
+
+    def _settle(self, magic: int | None) -> None:
+        path = self.path
         try:
             self.dev = os.fstat(self.fd).st_dev
             self.openat2 = False if self.detached else self._probe()

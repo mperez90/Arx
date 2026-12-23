@@ -434,7 +434,7 @@ def _descendants(d: str) -> int | None:
 _cgroot: dict = {"root": None, "why": None, "kind": None, "at": None}
 CGROOT_RETRY_S = 30.0          # rev-cgvista2 (2): sin montaje propio, se vuelve a intentar cada esto
 OWN_MOUNT = ("open_tree", "fsmount")
-INIT_CGROUP_NS = 0xEFFFFFFB    # el inodo del espacio de cgroups inicial (include/linux/proc_ns.h)
+INIT_CGROUP_NS = 0xEFFFFFFB    # el inodo del espacio de cgroups inicial (cgroupfs.INIT_CGROUP_NS)
 
 
 def cg_kind() -> str | None:
