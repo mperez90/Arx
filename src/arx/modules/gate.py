@@ -3105,11 +3105,12 @@ def run_service(cfg: dict | None = None) -> int:
                     return
             _sd_notify("READY=1")
             ready["sent"] = True
-        ready_tick()
         # A1: ya en el bucle, un comando del TPM espera como mucho LOOP_TPM_BUDGET_S (menos que WatchdogSec), en el bucle
         # y en los hilos que atienden peticiones (sellan con el cerrojo del estado cogido, que el bucle también necesita):
-        # un TPM sin sesiones libres deja su estado por comprobar, no al gate sin latir
+        # un TPM sin sesiones libres deja su estado por comprobar, no al gate sin latir. N1 de rev-integra: antes del
+        # primer ready_tick (su keeper.sync también puede esperar al TPM)
         tpmseal.set_budget(LOOP_TPM_BUDGET_S, everywhere=True)   # N1: también los hilos que atienden peticiones
+        ready_tick()
         last_mark = last_ping = last_files = last_self = time.monotonic()
         cfg_sig = _cfg_sig()
         sec = selfprofile.section   # rc12: `arx profile --gate` mide cada tramo (nada fuera de un perfilado)
