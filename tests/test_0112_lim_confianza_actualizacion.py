@@ -153,7 +153,7 @@ class Hook(unittest.TestCase):
     def test_a_timed_out_check_of_an_unsigned_higher_version_is_refused(self):
         text = open(os.path.join(os.path.dirname(HERE), "packaging", "dpkg-guard")).read()
         self.assertIn('--file "$1"', text)
-        self.assertIn('if governed || [ "$higher" = 1 ]; then', text)
+        self.assertIn('{ [ "$higher" = 1 ] && enforced; }', text)
         self.assertIn("/var/lib/arx/gate-auth.json", text)   # «gobernado» también por la marca del gate
         self.assertIn("/usr/lib/arx/keys/maintainers", text)
 

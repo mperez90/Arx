@@ -355,7 +355,7 @@ class WhatTheGateProtects(_Tree):
         got = selfprotect._arx_cgfiles(self.sl)
         self.assertEqual(got[self.ino("system.slice", "arx.service")], bpflsm.ROLE_GUARD)
         self.assertEqual(got[self.ino("system.slice", "arx.service", "cgroup.kill")], bpflsm.ROLE_GUARD)
-        self.assertEqual(got[self.ino("system.slice", "arx.service", "memory.max")], bpflsm.ROLE_GATE)
+        self.assertEqual(got[self.ino("system.slice", "arx.service", "memory.max")], bpflsm.ROLE_LIMITS)
         self.assertNotIn(self.ino("system.slice", "arx.service", "cgroup.procs"), got)
         self.assertEqual(selfprotect._cgfiles_view["units"], ("arx.service", "arx-gate.service"))
 
@@ -484,7 +484,7 @@ class WhatIsWatchedForMounts(_Tree):
         """rev-cgvista v24: sobre qué no se monta: la raíz de cgroup2 y system.slice."""
         with mock.patch.object(selfprotect, "CGROUP", self.sl):
             got = selfprotect.cg_mount_points()
-        self.assertEqual(got, {self.ino(): bpflsm.ROLE_GATE, self.ino("system.slice"): bpflsm.ROLE_GATE})
+        self.assertEqual(got, {self.ino(): bpflsm.ROLE_SLICE_LIMITS, self.ino("system.slice"): bpflsm.ROLE_SLICE_LIMITS})
 
     def test_from_pid_1_and_arx(self):
         """rev-cgvista v25: desde dónde se mira: el espacio de montajes de pid 1 y los de Arx."""
@@ -731,7 +731,7 @@ class TheMountProgram(unittest.TestCase):
                ro=False):
         tables = {"protect": {struct.pack("<I", GUARD): struct.pack("<I", bpflsm.ROLE_GUARD)},
                   "files": {struct.pack("<Q", UNIT_DIR): struct.pack("<I", bpflsm.ROLE_GUARD)},
-                  "mnts": {struct.pack("<Q", ROOT_DIR): struct.pack("<I", bpflsm.ROLE_GATE)},
+                  "mnts": {struct.pack("<Q", ROOT_DIR): struct.pack("<I", bpflsm.ROLE_SLICE_LIMITS)},
                   "mntns": {struct.pack("<I", HOST_NS): struct.pack("<I", 1)},
                   "state": {struct.pack("<I", 0): struct.pack("<QQ", 0, 0)}}
         task, nsp, mntns = 0x6000, 0x6100, 0x6200
@@ -761,7 +761,7 @@ class TheMountProgram(unittest.TestCase):
     def test_root_cannot_mount_over_the_unit_or_the_tree(self):
         self.assertEqual(self.kernel(ROOT)[0], "deny")
         self.assertEqual(self.kernel(ROOT, ino=ROOT_DIR)[0], "deny")
-        self.assertIn(struct.pack("<I", ROOT), self.kernel(ROOT)[1].get("tries", {}))
+        self.assertIn(bpflsm.try_key(ROOT, bpflsm.MOUNT_MARK), self.kernel(ROOT)[1].get("tries", {}))
 
     def test_it_is_said_as_a_mount(self):
         """Lo que se anota es un montaje (MOUNT_MARK), no un fichero de control (CG_MARK)."""

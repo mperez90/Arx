@@ -597,7 +597,15 @@ def check_state() -> None:
             continue
         _corrupt_reported.add(aside)
         closed = bool(ev.get("fail_closed"))
-        if closed:
+        if ev.get("kept"):
+            path, bak = str(ev.get("path")), str(ev.get("path")) + ".bak"
+            detail = tr("{name} is damaged or not written the way Arx reads it: Arx left it where it is and authorizes "
+                        "nothing with it until it is right. To rebuild it from what self-protection holds:  sudo arx "
+                        "protect revert  ·  or, if the copy is right:  sudo cp {bak} {path}", name=name, bak=bak,
+                        path=path)
+            if name == "accounts.json":
+                detail += " " + _bak_diff_text(ev.get("bak_diff") or config.accounts_bak_diff(Path(path)))
+        elif closed:
             path, bak = str(ev.get("path")), str(ev.get("path")) + ".bak"
             detail = tr("{name} was damaged: Arx did NOT go back to its previous copy on its own (it could bring back "
                         "a removed account or a revoked key) and authorizes nothing until it is fixed. If the copy is "
@@ -1124,12 +1132,12 @@ def kubelet_package_file(exe: str, status_path: str | None = None, info_dir: str
     cabecera instalada verificada con las llaves fijadas (la que dnf importó de pkgs.k8s.io, cuando alguien con cuenta
     la acepta) y el resumen de `exe` el de esa cabecera. Sin procesos. En caché mientras no cambien el fichero ni el
     sello."""
-    from arx.modules import pkgseal
+    from arx.modules import pkgseal, statsig
     try:
         st = os.stat(exe)
     except OSError:
         return False
-    sig = (exe, st.st_ino, st.st_size, st.st_mtime_ns, seal_stamp())
+    sig = (exe, statsig.settling(st), seal_stamp())
     if _kubelet_pkg["sig"] == sig:
         return _kubelet_pkg["ok"]
     ok = False

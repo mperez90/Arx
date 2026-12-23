@@ -56,7 +56,7 @@ class Programs(unittest.TestCase):
     def test_the_kill_program_lets_harmless_signals_and_systemd_sigterm_through(self):
         code = bpflsm.kill_program({"kill": 1, "ptrace": 2, "tgid": 100}, 3, 4, 5)
         imms = {struct.unpack_from("<i", code, i + 4)[0] for i in range(0, len(code), 8) if code[i] == 0x15}
-        self.assertTrue({0, 17, 18, 23, 28, bpflsm.SIGTERM, bpflsm.ROLE_GATE} <= imms)
+        self.assertTrue({0, 17, 18, 23, 28, bpflsm.SIGTERM, bpflsm.ROLE_SLICE_LIMITS} <= imms)
 
 
 class StopPolicyTests(Base):

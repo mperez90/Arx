@@ -60,6 +60,10 @@ def run_prog(code: bytes, ctx: int, vm) -> str:
                 r[dst] >>= imm
             elif op == 0x57:   # and con inmediato (las banderas de sb_mount, rev-cgvista2)
                 r[dst] &= imm & M64
+            elif op == 0x67:
+                r[dst] = (r[dst] << imm) & M64
+            elif op == 0x4F:
+                r[dst] |= r[src]
             elif op in (0x79, 0x61):
                 r[dst] = self.get(r[src] + off, 8 if op == 0x79 else 4)
             elif op in (0x7B, 0x63):
@@ -91,7 +95,7 @@ def run_prog(code: bytes, ctx: int, vm) -> str:
 OFF = {"d_inode": 48, "i_sb": 40, "s_magic": 96, "i_ino": 64, "setattr_dentry": 1}
 MAPS = {"protect": 3, "state": 4, "tries": 5, "files": 6}
 KEYS = {"protect": 4, "state": 4, "tries": 4, "files": 8}
-UNIT_DIR, GATE_FILE, OTHER = 7001, 7002, 9999
+UNIT_DIR, SLICE_FILE, LIMIT_FILE, OTHER = 7001, 7002, 7003, 9999
 GUARD, ROOT = 500, 4242
 
 
@@ -99,7 +103,8 @@ class TheSetattrProgram(unittest.TestCase):
     def kernel(self, pid, ino=UNIT_DIR, magic=bpflsm.CGROUP2_MAGIC, arg=1, unlocked_until=0, systemd_may=0):
         tables = {"protect": {struct.pack("<I", GUARD): struct.pack("<I", bpflsm.ROLE_GUARD)},
                   "files": {struct.pack("<Q", UNIT_DIR): struct.pack("<I", bpflsm.ROLE_GUARD),
-                            struct.pack("<Q", GATE_FILE): struct.pack("<I", bpflsm.ROLE_GATE)},
+                            struct.pack("<Q", SLICE_FILE): struct.pack("<I", bpflsm.ROLE_SLICE_LIMITS),
+                            struct.pack("<Q", LIMIT_FILE): struct.pack("<I", bpflsm.ROLE_LIMITS)},
                   "state": {struct.pack("<I", 0): struct.pack("<QQ", unlocked_until, systemd_may)}}
         vm = ByteVM(MAPS, tables, KEYS, pid)
         vm.helper = (lambda h: (lambda n, r: NOW_NS if n == bpflsm.HELPER_KTIME else h(n, r)))(vm.helper)
@@ -116,7 +121,7 @@ class TheSetattrProgram(unittest.TestCase):
     def test_root_cannot_touch_the_unit_directory(self):
         got, tables = self.kernel(ROOT)
         self.assertEqual(got, "deny")
-        self.assertIn(struct.pack("<I", ROOT), tables.get("tries", {}))        # y queda anotado
+        self.assertIn(bpflsm.try_key(ROOT, bpflsm.CG_MARK), tables.get("tries", {}))        # y queda anotado
 
     def test_in_both_argument_positions(self):
         """5.14: (dentry, attr); 6.3 en adelante: (idmap, dentry, attr)."""
@@ -131,7 +136,9 @@ class TheSetattrProgram(unittest.TestCase):
 
     def test_systemd_only_where_it_may(self):
         self.assertEqual(self.kernel(1)[0], "deny")                              # el directorio del guardián
-        self.assertEqual(self.kernel(1, ino=GATE_FILE)[0], "allow")              # un tope: systemd lo vuelve a poner
+        self.assertEqual(self.kernel(1, ino=SLICE_FILE)[0], "allow")             # un tope de encima: systemd lo pone
+        self.assertEqual(self.kernel(1, ino=LIMIT_FILE)[0], "deny")              # uno de las unidades de Arx, no…
+        self.assertEqual(self.kernel(1, ino=LIMIT_FILE, systemd_may=1)[0], "allow")   # …salvo cuando puede con Arx
         self.assertEqual(self.kernel(1, systemd_may=1)[0], "allow")              # un apagado
 
     def test_everything_else_is_left_alone(self):

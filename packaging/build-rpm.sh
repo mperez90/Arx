@@ -106,6 +106,9 @@ install -D -m 0644 $TOP/stage/maintainers.sig %{buildroot}/usr/lib/arx/keys/main
 %dir /usr/lib/arx/keys
 
 %pre
+# 0.1.2 (W3): la instalación de este paquete, para el paso de lo vigilado a la forma estricta (arx migrate-state): esta
+# versión, ahora. La quita el %post
+mkdir -p /run/arx 2>/dev/null && printf '%s\n' "$VERSION" > /run/arx/package-transaction 2>/dev/null || :
 # \$1 = 1 instalación, ≥ 2 actualización. Antes de sustituir el archive (zipimport lo reabre en cada import perezoso,
 # B63): el gate se para y el guardián se para con una parada planeada y una marca para volver a arrancarlo, como el
 # preinst del .deb. También en una instalación (\$1 = 1) que sustituye a un Arx instalado a mano que ya corre.
@@ -144,15 +147,7 @@ if [ -d /run/systemd/system ] && { [ "\$1" -ge 2 ] || [ -f /etc/systemd/system/a
   # 0.1.2 (gatefix): un arx-gate anterior a 0.1.2 podía quedarse colgado al pararlo (D en fsnotify_destroy_group) si
   # alguien esperaba su respuesta a una apertura: desde esas versiones lo para packaging/gate-rescue.py (en base64), como
   # el preinst del .deb
-  TR=""; command -v timeout >/dev/null 2>&1 && TR="timeout -k 5 200"
-  if [ -n "\$OLDGATE" ] && command -v python3 >/dev/null 2>&1 \\
-     && \$TR python3 -c 'import base64,sys;exec(compile(base64.b64decode(sys.stdin.read()),"arx-gate-rescue","exec"))' <<'ARXRESCUE'
-$GATE_RESCUE_B64
-ARXRESCUE
-  then :
-  else
-    systemctl stop arx-gate.service 2>/dev/null || true
-  fi
+  guard_left=0
   state=\$(systemctl show -p ActiveState --value arx.service 2>/dev/null) || state=""
   case "\$state" in
     inactive|failed) ;;  # parado; una marca superviviente es de una operación que no llegó a arrancarlo
@@ -175,8 +170,29 @@ ARXRESCUE
         exit 1
       fi
       rm -f /run/arx/planned-stop
+      guard_left=1
       ;;
   esac
+  # el gate, después del guardián (que se lo dice al irse por esta transacción); con la autoprotección puesta y sin
+  # eso, solo con la ventana (arx protect unlock): como el preinst del .deb
+  GD=/etc/systemd/system/arx-gate.service.d/50-arx-protect.conf
+  if [ -f "\$GD" ]; then
+    if [ "\$guard_left" != 1 ] && [ "\$(systemctl show -p ActiveState --value arx-gate.service 2>/dev/null)" = active ]; then
+      echo "arx: Arx's gate is under self-protection; open the window first:  sudo arx protect unlock" >&2
+      exit 1
+    fi
+    rm -f "\$GD"
+    systemctl daemon-reload 2>/dev/null || true
+  fi
+  TR=""; command -v timeout >/dev/null 2>&1 && TR="timeout -k 5 200"
+  if [ -n "\$OLDGATE" ] && command -v python3 >/dev/null 2>&1 \\
+     && \$TR python3 -c 'import base64,sys;exec(compile(base64.b64decode(sys.stdin.read()),"arx-gate-rescue","exec"))' <<'ARXRESCUE'
+$GATE_RESCUE_B64
+ARXRESCUE
+  then :
+  else
+    systemctl stop arx-gate.service 2>/dev/null || true
+  fi
 fi
 exit 0
 
@@ -212,6 +228,11 @@ if [ -n "\$CHANGED" ]; then
   done
 fi
 MARK=/run/arx/package-upgrade-active
+# 0.1.2 (U1): los ficheros que vigila el gate, a la forma que lee el cargador estricto, ANTES de cualquier otra orden
+# de la versión nueva (refresh-maintenance ya lee config.json). Lo que no se pueda pasar se dice aquí.
+if [ -d /etc/arx ]; then
+  /usr/bin/arx migrate-state || true
+fi
 if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
   /usr/bin/arx service refresh-maintenance >/dev/null 2>&1 || true
   if [ -f "\$MARK" ]; then
@@ -220,6 +241,7 @@ if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
     fi
   fi
 fi
+rm -f /run/arx/package-transaction
 if [ "\$1" -eq 1 ]; then
   cat <<'MSG'
 
@@ -261,7 +283,10 @@ if [ "\$1" -eq 0 ] && [ -d /run/systemd/system ]; then
       /etc/systemd/system/arx-revive.timer /etc/systemd/system/arx-maintenance.slice \\
       /etc/systemd/system/arx-gate.service /etc/systemd/system/arx-dnsearly.service \\
       /etc/audit/rules.d/50-arx.rules
-    rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d 2>/dev/null || true
+    rm -f /etc/systemd/system/arx-gate.service.d/50-arx-protect.conf
+    rm -f /etc/systemd/system/arx.service.d/60-arx-limits.conf /etc/systemd/system/arx-gate.service.d/60-arx-limits.conf \\
+      /etc/systemd/system/arx-dnsearly.service.d/60-arx-limits.conf
+    rmdir /etc/systemd/system/arx.service.d /etc/systemd/system/arx-dnsearly.service.d /etc/systemd/system/arx-gate.service.d 2>/dev/null || true
     rm -f /var/lib/arx/dns_early.json
     systemctl daemon-reload 2>/dev/null || true
   fi
