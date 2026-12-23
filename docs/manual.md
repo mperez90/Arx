@@ -889,13 +889,17 @@ item with what it touches:
 - the change window of an Arx account opened from one of its sessions is closed (only that one);
 - its sessions and its user services are frozen as they are (also what runs in them as root through sudo), so they can
   be analysed; what it started outside them is stopped;
+- what it set running as root outside its sessions, as the action log says: the units it launched with `systemd-run`
+  or created or enabled are frozen, its timers stopped, the cron tasks it created go to the vault (what the log only
+  gives it by closeness, and a unit of a package, only if you name it; a shared crontab it changed is said);
 - its password is locked and the account expired (no entry by password or by SSH key);
 - its SSH keys go to the vault, never deleted (through a link, only to a file of the account in its home; any
   other link is said);
 - it leaves each group with power (sudo, wheel, docker…), and a sudoers drop-in whose rules are all its own goes to the
   vault (`visudo -c` must still pass); a file whose rules also name others is said, not edited;
 - its cached sudo credentials are forgotten;
-- the addresses it logged in from lately are blocked (reversible, with expiry), never yours or a network you trust;
+- the addresses it logged in from lately are blocked (reversible, with expiry), never the one of your session or a
+  network you trust; an address other accounts used too (an office, a VPN) only if you name it;
 - its containers are paused, keeping the image: Docker, Podman (with or without root) and containerd through
   nerdctl, each one by what proves it is the account's (its own user slice, the login identity of its processes, or
   the action log);
@@ -903,14 +907,21 @@ item with what it touches:
 - ending its processes is listed apart and never done by default: first the analysis.
 
 What could lock you out is never in the plan by default, and the plan says it in plain words: the last account that can
-administer the server, your own account, or the session you run it from. You can still choose it by name, with
+administer the server and still get in (as sshd is really set: who it lets in, root logins, passwords and keys; checked
+again when it is applied), your own account, or the session you run it from. You can still choose it by name, with
 `--accept-lockout`. Root and the accounts that services run as are not contained (the plan says which service to look at
 instead), and neither are system accounts that cannot log in. In Arx's test mode (`observe_only`) nothing is applied.
 
-Every item goes to `arx undo` on its own, and `--undo` puts back all that is still in force. Each step stays in the
-incident log with who ordered it. From Telegram, `/contain deploy` shows the plan and `/contain deploy <code>` applies
-the default items, with the code of the Arx account bound to the chat; choosing items, and what could lock you out, is
-only done on the server.
+The plan also says what sudo lets the account run (as `sudo -l` says it, whatever names it: an alias, its uid, a group,
+an include) and the rules Arx does not edit; after applying it, sudo is asked again, and the report never says it is
+gone while sudo still allows it.
+
+Every item goes to `arx undo` on its own, and `--undo` puts back all that is still in force: a sudoers file only if sudo
+still parses with it, and what could not be undone stays for another `--undo`. Containing again adds to what was
+contained; what was already stopped or paused stays so. Each step stays in the
+incident log with who ordered it. From Telegram, `/contain deploy` shows what kind of items the plan has (never addresses, keys or paths) and
+`/contain deploy <code>` applies the default items, with the code of the Arx account bound to the chat; the details,
+choosing items and what could lock you out are only on the server.
 
 ### 5.2 `arx recon`: map the server
 
