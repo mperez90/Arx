@@ -90,6 +90,7 @@ NAMES = {
     "T1609": "Container Administration Command",
     "T1610": "Deploy Container",
     "T1620": "Reflective Code Loading",
+    "T1528": "Steal Application Access Token",
     "T1685": "Disable or Modify Tools",
     "T1685.004": "Disable or Modify Tools: Disable or Modify Linux Audit System Log",
     "T1685.006": "Disable or Modify Tools: Clear Linux or Mac System Logs",
