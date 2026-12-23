@@ -16,7 +16,7 @@ import signal
 import subprocess
 from datetime import datetime, timedelta, timezone
 
-from arx import runcmd
+from arx import i18n, runcmd
 from arx.i18n import N_, tr
 from arx.modules import procsig, response
 from arx.redact import printable
@@ -539,4 +539,4 @@ def run(action: str = "list", pid: str | None = None) -> int:
     else:
         msg = response.accept(str(pid), by=who) or tr("no proposal with id {pid}", pid=printable(pid))
     print(msg)
-    return 0 if msg.startswith((tr("done"), tr("undone"), "✓")) else 1
+    return 0 if i18n.starts(msg, "done") or i18n.starts(msg, "undone") or msg.startswith("✓") else 1
