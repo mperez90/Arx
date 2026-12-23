@@ -543,6 +543,47 @@ def verify() -> dict:
             "problems": problems[:50], "id": st.get("id")}
 
 
+SEG_CHECK_S = 86400.0
+
+
+def quick_check(now: float | None = None) -> list[dict]:
+    """Before each anchor: the live file follows from its first line to the head Arx wrote (an edit in the middle
+    keeps the size and the last line: only the chain shows it), and once a day the closed days keep their SHA-256.
+    What is wrong goes in as a sealed tamper line (and an incident, by the caller)."""
+    now = time.time() if now is None else now
+    st = load_chain()
+    if not st.get("id"):
+        return []
+    found: list[dict] = []
+    head = None
+    seq = None
+    for obj in _lines(live_path()):
+        ch = obj.get(FIELD) or {}
+        s = ch.get("seq")
+        if head is not None and (ch.get("prev") != head or s != (seq or 0) + 1):
+            found.append({"what": "edited", "seq": s})
+            break
+        head, seq = logchain.head_of(obj), s
+    else:
+        if head is not None and head != st.get("head"):
+            found.append({"what": "edited", "seq": seq})
+    cst = load_state()
+    if now - float(cst.get("seg_checked") or 0) >= SEG_CHECK_S:
+        for seg in st.get("segs") or []:
+            got = _file_sha(config.state_dir() / seg["name"])
+            if got is None or got[0] != seg.get("sha256"):
+                found.append({"what": "segment", "name": seg["name"], "missing": got is None})
+        cst["seg_checked"] = now
+    reported = set(cst.get("tamper_seen") or [])
+    fresh = [f for f in found if json.dumps(f, sort_keys=True) not in reported]
+    if fresh:
+        cst["tamper_seen"] = sorted(reported | {json.dumps(f, sort_keys=True) for f in fresh})[-50:]
+        append([{"kind": "actions_log_tamper", "when": when(now), **f} for f in fresh], now)
+        _last_tamper.extend(fresh)
+    _save_state(cst)
+    return fresh
+
+
 def anchor_tick(now: float | None = None) -> dict | None:
     """The head of the chain into the incident log (sequence and hash only), at most every ANCHOR_EVERY_S."""
     now = time.time() if now is None else now
@@ -1587,10 +1628,21 @@ def collect(cfg: dict | None = None, now: float | None = None, notify_send=None)
         findings.append(_tamper_finding(t))
     retention_tick(cfg, now, notify_send=notify_send, cst=st)
     _save_state(st)
+    if _anchor_due(now):
+        quick_check(now)
+        for t in take_tamper():
+            findings.append(_tamper_finding(t))
     anchor = anchor_tick(now)
     if anchor:
         _rec(anchor)
     return findings
+
+
+def _anchor_due(now: float) -> bool:
+    st = load_chain()
+    a = st.get("anchored") or {}
+    return bool(st.get("id")) and int(st.get("seq") or 0) > int(a.get("seq") or 0) and \
+        not (now - float(a.get("at") or 0) < ANCHOR_EVERY_S and now >= float(a.get("at") or 0))
 
 
 def _tamper_finding(t: dict) -> dict:

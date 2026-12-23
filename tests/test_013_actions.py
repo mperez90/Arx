@@ -140,6 +140,28 @@ class Chain(Isolated):
                 f = actionlog._tamper_finding(tam[0])
                 self.assertEqual(f["sev"], "crit")
 
+    def test_an_edit_in_the_middle_is_found_before_the_next_anchor(self):
+        actionlog.append([self.act(), self.act(command="ls"), self.act(command="w")], now=T0)
+        self.assertEqual(actionlog.quick_check(T0 + 1), [])
+        raw = actionlog.live_path().read_bytes().replace(b'"ls"', b'"xx"', 1)
+        actionlog.live_path().write_bytes(raw)
+        got = actionlog.quick_check(T0 + 2)
+        self.assertEqual(got[0]["what"], "edited")
+        self.assertEqual(self.lines()[-1]["kind"], "actions_log_tamper")
+        self.assertEqual(actionlog.quick_check(T0 + 3), [])        # said once
+        seg_ok = actionlog.quick_check(T0 + 2 * DAY)
+        self.assertEqual(seg_ok, [])
+
+    def test_a_closed_day_changed_is_found_once_a_day(self):
+        actionlog.append([self.act(t=T0)], now=T0)
+        actionlog.append([self.act(t=T0 + DAY)], now=T0 + DAY)
+        seg = config.state_dir() / actionlog.load_chain()["segs"][0]["name"]
+        seg.write_bytes(seg.read_bytes() + b"\n")
+        got = actionlog.quick_check(T0 + DAY + 1)
+        self.assertEqual([g["what"] for g in got], ["segment"])
+        f = actionlog._tamper_finding(got[0])
+        self.assertIn("día cerrado", f["detail"])
+
     def test_a_clean_file_notes_nothing(self):
         actionlog.append([self.act()], now=T0)
         actionlog.append([self.act()], now=T0 + 1)
