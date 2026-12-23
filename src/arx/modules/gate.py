@@ -2538,7 +2538,7 @@ SESSION_EXEC_GAP_S = 30.0
 # Un exec de sesión desde un sitio escribible o una denegación despiertan al guardián al instante: lo decide arx-gate,
 # en otro proceso, y lo deja en gate_events.jsonl; aquí, un inotify sobre su directorio y una lectura de lo nuevo.
 WAKE_ACTIONS = (b'"action": "session_exec"', b'"action": "denied"', b'"action": "pending"', b'"action": "bait"',
-                b'"action": "brake_denied"', b'"action": "kernel_code"')
+                b'"action": "brake_denied"', b'"action": "kernel_code"', b'"action": "secrets_wait"')
 _wake_state: dict = {"mode": "off", "wakes": 0}
 
 
