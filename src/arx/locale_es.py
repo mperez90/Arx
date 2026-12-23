@@ -13467,4 +13467,6 @@ ES = {
         "parar lo que escucha en el puerto {port} (antes, su programa a la bóveda) y bloquear el puerto",
     "lock the account {name}: its password was changed and the one before cannot be put back (give it a new one)":
         "bloquear la cuenta {name}: le cambiaron la contraseña y la de antes no se puede poner (dale una nueva)",
+    "it has no session now: nothing to freeze":
+        "no tiene ninguna sesión ahora: nada que congelar",
 }
