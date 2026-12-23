@@ -2285,21 +2285,28 @@ def ident_key(tgid: int, ticks: int) -> bytes:
     return struct.pack("<IIQ", int(tgid), 0, int(ticks))
 
 
-def current_ident(off: dict, at: int) -> list:
-    """Deja en [r10+at, +16) la clave de quien corre (ident_key): su tgid y el comienzo de su group_leader en ticks. Lee
-    con probe_read_kernel (vale en todo programa de traza o LSM, sin puntero BTF de current). Usa r0-r3 y solo esos 16
-    bytes (el puntero al líder pasa por [at+8]); si una lectura falla, el comienzo queda en 0 y no casa con nadie."""
-    return [
-        call(HELPER_PID_TGID), rsh_imm(0, 32), stx_w(10, 0, at), st_w(10, at + 4, 0),
-        call(HELPER_CURRENT_TASK),
-        mov_reg(3, 0), add_imm(3, off["group_leader"]),
-        mov_reg(1, 10), add_imm(1, at + 8), mov_imm(2, 8),
-        call(HELPER_PROBE_READ_KERNEL),                # [at+8] = task->group_leader
-        ldx_dw(3, 10, at + 8), add_imm(3, off["start"]),
-        mov_reg(1, 10), add_imm(1, at + 8), mov_imm(2, 8),
-        call(HELPER_PROBE_READ_KERNEL),                # [at+8] = su comienzo, en ns
-        ldx_dw(1, 10, at + 8), div_imm(1, NSEC_PER_TICK), stx_dw(10, 1, at + 8),
-    ]
+def current_ident(off: dict, at: int, task_btf: bool = False) -> list:
+    """Deja en [r10+at, +16) la clave de quien corre (ident_key): su tgid y el comienzo de su group_leader en ticks. Usa
+    r0-r3 y solo esos 16 bytes; si una lectura falla, el comienzo queda en 0 y no casa con nadie.
+
+    Con `task_btf` (bpf_get_current_task_btf, Linux 5.11+), las lecturas son cargas directas: el programa no pide
+    probe_read_kernel y carga igual en un núcleo que se lo niega a todos. Sin él, con probe_read_kernel (vale en todo
+    programa de traza o LSM; el puntero al líder pasa por [at+8])."""
+    out = [call(HELPER_PID_TGID), rsh_imm(0, 32), stx_w(10, 0, at), st_w(10, at + 4, 0)]
+    if task_btf:
+        out += [call(HELPER_CURRENT_TASK_BTF),
+                ldx_dw(1, 0, off["group_leader"]),
+                ldx_dw(1, 1, off["start"])]            # su comienzo, en ns
+    else:
+        out += [call(HELPER_CURRENT_TASK),
+                mov_reg(3, 0), add_imm(3, off["group_leader"]),
+                mov_reg(1, 10), add_imm(1, at + 8), mov_imm(2, 8),
+                call(HELPER_PROBE_READ_KERNEL),        # [at+8] = task->group_leader
+                ldx_dw(3, 10, at + 8), add_imm(3, off["start"]),
+                mov_reg(1, 10), add_imm(1, at + 8), mov_imm(2, 8),
+                call(HELPER_PROBE_READ_KERNEL),        # [at+8] = su comienzo, en ns
+                ldx_dw(1, 10, at + 8)]
+    return [*out, div_imm(1, NSEC_PER_TICK), stx_dw(10, 1, at + 8)]
 
 
 def is_ident(fd: int, at: int, yes: str) -> list:

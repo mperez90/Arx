@@ -28,6 +28,7 @@ class IdentVM:
         self.off, self.maps, self.keysize, self.valsize, self.current = off, maps, keysize, valsize, current
         self.tables: dict[str, dict] = {}
         self.full = set(full)
+        self.calls: list[int] = []
         self.heap = 0x900000
 
     def put(self, addr, size, value):
@@ -95,7 +96,8 @@ class IdentVM:
         if n == bpflsm.HELPER_PID_TGID:
             tgid = self.get(self.current + self.off["tgid"], 4)
             return (tgid << 32) | (tgid + 1)
-        if n == bpflsm.HELPER_CURRENT_TASK:
+        self.calls.append(n)
+        if n in (bpflsm.HELPER_CURRENT_TASK, bpflsm.HELPER_CURRENT_TASK_BTF):
             return self.current
         if n == bpflsm.HELPER_PROBE_READ_KERNEL:
             for i in range(r[2]):
@@ -131,8 +133,8 @@ class CurrentIdent(unittest.TestCase):
     """El ayudante del núcleo: la clave de quien corre es su tgid y el comienzo de su LÍDER (un hilo cualquiera da la
     misma), y salta solo si está en el mapa."""
 
-    def program(self, fd=5):
-        out = [*bpflsm.current_ident(OFF, -40), *bpflsm.is_ident(fd, -40, "arx"),
+    def program(self, fd=5, task_btf=False):
+        out = [*bpflsm.current_ident(OFF, -40, task_btf), *bpflsm.is_ident(fd, -40, "arx"),
                bpflsm.mov_imm(0, 0), bpflsm.exit_(), "arx", bpflsm.mov_imm(0, 1), bpflsm.exit_()]
         return bpflsm.assemble(out)
 
@@ -156,14 +158,28 @@ class CurrentIdent(unittest.TestCase):
                                           (4242, 124, False, 0),                            # su número, otro arranque
                                           (4243, 123, False, 0)):                           # otro proceso
             vm = self.vm(tgid, ticks * bpflsm.NSEC_PER_TICK, thread)
-            vm.tables["ident"] = {bpflsm.ident_key(4242, 123): struct.pack("<I", 1)}
-            self.assertEqual(vm.run(self.program(), 0), want, (tgid, ticks, thread))
+            for task_btf in (False, True):
+                vm.tables["ident"] = {bpflsm.ident_key(4242, 123): struct.pack("<I", 1)}
+                self.assertEqual(vm.run(self.program(task_btf=task_btf), 0), want, (tgid, ticks, thread, task_btf))
 
     def test_it_uses_only_its_16_bytes_of_stack(self):
-        vm = self.vm(4242, 123 * bpflsm.NSEC_PER_TICK)
-        vm.run(bpflsm.assemble([*bpflsm.current_ident(OFF, -40), bpflsm.mov_imm(0, 0), bpflsm.exit_()]), 0)
-        used = {a - 0x7FFF0000 for a in vm.mem if 0x7FFF0000 - 512 <= a < 0x7FFF0000}
-        self.assertTrue(used and min(used) >= -40 and max(used) < -24, sorted(used))
+        for task_btf in (False, True):
+            vm = self.vm(4242, 123 * bpflsm.NSEC_PER_TICK)
+            vm.run(bpflsm.assemble([*bpflsm.current_ident(OFF, -40, task_btf), bpflsm.mov_imm(0, 0), bpflsm.exit_()]), 0)
+            used = {a - 0x7FFF0000 for a in vm.mem if 0x7FFF0000 - 512 <= a < 0x7FFF0000}
+            self.assertTrue(used and min(used) >= -40 and max(used) < -24, sorted(used))
+
+    def test_both_ways_of_reading_give_the_same_key_and_the_direct_one_asks_for_no_kernel_read(self):
+        """Con el puntero BTF de la tarea actual, cargas directas: el programa no pide probe_read_kernel."""
+        got = {}
+        for task_btf in (False, True):
+            vm = self.vm(4242, 987 * bpflsm.NSEC_PER_TICK + 9_999_999, thread=True)
+            vm.run(bpflsm.assemble([*bpflsm.current_ident(OFF, -40, task_btf), bpflsm.mov_imm(0, 0), bpflsm.exit_()]), 0)
+            got[task_btf] = bytes(vm.mem.get(0x7FFF0000 - 40 + i, 0) for i in range(16))
+            self.assertEqual(bpflsm.HELPER_PROBE_READ_KERNEL in vm.calls, not task_btf)
+            self.assertEqual(bpflsm.HELPER_CURRENT_TASK_BTF in vm.calls, task_btf)
+        self.assertEqual(got[True], bpflsm.ident_key(4242, 987))
+        self.assertEqual(got[True], got[False])
 
 
 class SyncIdent(unittest.TestCase):
