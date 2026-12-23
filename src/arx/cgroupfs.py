@@ -4,10 +4,10 @@ raíz, no por ruta.
 El gate decide qué inodos protege (los directorios de las unidades de Arx y sus ficheros de control) y el ancla del
 lanzamiento lee las horas del directorio de cada unidad: los dos leen el árbol de cgroups de verdad, no lo que haya en
 la ruta. Para eso:
-  · la raíz sale de un montaje propio sin colgar: fsopen("cgroup2") + fsmount() (núcleo 5.2) o, si no se puede,
-    open_tree(OPEN_TREE_CLONE) de /sys/fs/cgroup sin recursión: un montaje que no está en ningún espacio de montajes y
-    no tiene nada debajo, así que nada montado en ninguno lo tapa (ni encima ni más arriba), y lo de debajo se resuelve
-    con openat normal, componente a componente;
+  · la raíz sale de un montaje propio sin colgar: open_tree(OPEN_TREE_CLONE) de /sys/fs/cgroup sin AT_RECURSIVE (núcleo
+    5.2) o, si no se puede, fsmount de cgroup2 con las opciones de todo el sistema que estén puestas (comprobadas
+    después): un montaje que no está en ningún espacio de montajes y no tiene nada debajo, así que nada montado en
+    ninguno lo tapa (ni encima ni más arriba), y lo de debajo se resuelve con openat normal, componente a componente;
   · tiene que ser cgroup2 (fstatfs: CGROUP2_SUPER_MAGIC) y la raíz de verdad, no la de un espacio de nombres de cgroups
     (la raíz de verdad no tiene cgroup.events);
   · si el núcleo no lo deja, la raíz se abre por su ruta, y lo de debajo con openat2(RESOLVE_BENEATH | RESOLVE_NO_XDEV
@@ -28,11 +28,18 @@ import sys
 
 CGROUP2_SUPER_MAGIC = 0x63677270
 # la tabla unificada de llamadas (424 en adelante): el mismo número en x86_64 y aarch64
-SYS_OPEN_TREE, SYS_FSOPEN, SYS_FSCONFIG, SYS_FSMOUNT, SYS_OPENAT2 = 428, 430, 431, 432, 437
+SYS_OPEN_TREE, SYS_FSOPEN, SYS_FSCONFIG, SYS_FSMOUNT, SYS_FSPICK, SYS_OPENAT2 = 428, 430, 431, 432, 433, 437
 SYS_STATX = {"x86_64": 332, "aarch64": 291}
 RESOLVE_NO_XDEV, RESOLVE_NO_MAGICLINKS, RESOLVE_NO_SYMLINKS, RESOLVE_BENEATH = 0x01, 0x02, 0x04, 0x08
 RESOLVE = RESOLVE_BENEATH | RESOLVE_NO_XDEV | RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS
-FSOPEN_CLOEXEC, FSCONFIG_CMD_CREATE, FSMOUNT_CLOEXEC = 0x01, 6, 0x01
+FSOPEN_CLOEXEC, FSCONFIG_SET_FLAG, FSCONFIG_CMD_CREATE, FSCONFIG_CMD_RECONFIGURE, FSMOUNT_CLOEXEC = 0x01, 0, 6, 7, 0x01
+FSPICK_CLOEXEC = 0x01
+# las opciones de cgroup2 que son de todo el sistema (kernel/cgroup/cgroup.c, apply_cgroup_root_flags): montar cgroup2
+# sin ellas las QUITA a todos; con fsmount se pasan las activas
+CG2_GLOBAL = ("nsdelegate", "favordynmods", "memory_localevents", "memory_recursiveprot", "memory_hugetlb_accounting",
+              "pids_localevents")
+MOUNTINFOS = ("/proc/self/mountinfo", "/proc/1/mountinfo")
+_restored: list = []   # lo que el respaldo con fsmount tuvo que reponer de las opciones de cgroup2 (para decirlo)
 MOUNT_ATTR_RDONLY, MOUNT_ATTR_NOSUID, MOUNT_ATTR_NODEV, MOUNT_ATTR_NOEXEC = 0x01, 0x02, 0x04, 0x08
 OPEN_TREE_CLONE = 0x01
 AT_EMPTY_PATH, AT_SYMLINK_NOFOLLOW = 0x1000, 0x100
@@ -85,27 +92,74 @@ def _syscall(nr: int, *args) -> int:
     return int(r)
 
 
-def detached_cgroup2() -> tuple[int, str]:
-    """(descriptor, cómo) de la raíz de cgroup2 en un montaje propio sin colgar, de solo lectura: fsopen + fsmount o,
-    si no, open_tree(OPEN_TREE_CLONE) de /sys/fs/cgroup sin AT_RECURSIVE (el montaje de esa ruta, sin nada de lo que
-    tiene debajo). OSError si el núcleo (o su seccomp, o sus capacidades) no lo deja."""
+def cgroup2_options(paths=None) -> list[str] | None:
+    """Las opciones de todo el sistema de cgroup2 que están puestas (las de su superbloque, en mountinfo: son las mismas
+    en todos sus montajes), o None si no hay ningún cgroup2 montado (cgroup v1 sin la jerarquía unificada)."""
+    for p in MOUNTINFOS if paths is None else paths:
+        try:
+            with open(p, "rb") as f:
+                raw = f.read(1 << 22)
+        except OSError:
+            continue
+        for line in raw.decode("utf-8", "replace").split("\n"):
+            _left, sep, right = line.partition(" - ")
+            parts = right.split(" ")
+            if sep and len(parts) >= 3 and parts[0] == "cgroup2":
+                return [o for o in parts[2].split(",") if o in CG2_GLOBAL]
+    return None
+
+
+def _set_flags(fsfd: int, flags) -> None:
+    for o in flags:
+        _syscall(SYS_FSCONFIG, ctypes.c_int(fsfd), ctypes.c_uint(FSCONFIG_SET_FLAG), ctypes.c_char_p(o.encode()), None,
+                 ctypes.c_int(0))
+
+
+def _restore_options(want: list[str], path: str = "/sys/fs/cgroup") -> None:
+    """Vuelve a poner en cgroup2 exactamente las opciones `want` (fspick + RECONFIGURE: las de todo el sistema)."""
+    fd = _syscall(SYS_FSPICK, ctypes.c_int(-100), ctypes.c_char_p(path.encode()), ctypes.c_uint(FSPICK_CLOEXEC))
+    try:
+        _set_flags(fd, want)
+        _syscall(SYS_FSCONFIG, ctypes.c_int(fd), ctypes.c_uint(FSCONFIG_CMD_RECONFIGURE), None, None, ctypes.c_int(0))
+    finally:
+        os.close(fd)
+
+
+def detached_cgroup2(path: str = "/sys/fs/cgroup") -> tuple[int, str]:
+    """(descriptor, cómo) de la raíz de cgroup2 en un montaje propio sin colgar, de solo lectura.
+    Primero open_tree(OPEN_TREE_CLONE) de `path` sin AT_RECURSIVE: el montaje de esa ruta sin nada de lo que tiene
+    debajo, sin tocar las opciones de cgroup2. Si no se puede, fsmount de cgroup2 con las opciones de todo el sistema que
+    están puestas (sin ellas, montar las quitaría a todos: nsdelegate, memory_recursiveprot…); después se comprueba que
+    siguen igual y, si no, se reponen (y queda en _restored para decirlo). Sin ningún cgroup2 montado (cgroup v1), no
+    se monta nada. OSError si el núcleo (o su seccomp, o sus capacidades) no lo deja."""
+    try:
+        return _syscall(SYS_OPEN_TREE, ctypes.c_int(-100), ctypes.c_char_p(path.encode()),
+                        ctypes.c_uint(OPEN_TREE_CLONE | O_CLOEXEC)), "open_tree"
+    except OSError as e:
+        first = e
+    before = cgroup2_options()
+    if before is None:
+        raise OSError(errno.ENOENT, f"open_tree: {first.strerror}; no cgroup2 mounted")
     attrs = MOUNT_ATTR_RDONLY | MOUNT_ATTR_NOSUID | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOEXEC
-    first = None
     try:
         fsfd = _syscall(SYS_FSOPEN, ctypes.c_char_p(b"cgroup2"), ctypes.c_uint(FSOPEN_CLOEXEC))
         try:
+            _set_flags(fsfd, before)
             _syscall(SYS_FSCONFIG, ctypes.c_int(fsfd), ctypes.c_uint(FSCONFIG_CMD_CREATE), None, None, ctypes.c_int(0))
-            return _syscall(SYS_FSMOUNT, ctypes.c_int(fsfd), ctypes.c_uint(FSMOUNT_CLOEXEC), ctypes.c_uint(attrs)), \
-                "fsmount"
+            mfd = _syscall(SYS_FSMOUNT, ctypes.c_int(fsfd), ctypes.c_uint(FSMOUNT_CLOEXEC), ctypes.c_uint(attrs))
         finally:
             os.close(fsfd)
     except OSError as e:
-        first = e
-    try:
-        return _syscall(SYS_OPEN_TREE, ctypes.c_int(-100), ctypes.c_char_p(b"/sys/fs/cgroup"),
-                        ctypes.c_uint(OPEN_TREE_CLONE | O_CLOEXEC)), "open_tree"
-    except OSError as e:
-        raise OSError(e.errno, f"fsmount: {first.strerror if first else '?'}; open_tree: {e.strerror}") from e
+        raise OSError(e.errno, f"open_tree: {first.strerror}; fsmount: {e.strerror}") from e
+    after = cgroup2_options()
+    if after is not None and set(after) != set(before):
+        try:
+            _restore_options(before, path)
+            _restored[:] = [{"was": sorted(before), "found": sorted(after), "restored": True}]
+        except OSError as e:
+            _restored[:] = [{"was": sorted(before), "found": sorted(after), "restored": False,
+                             "why": e.strerror or str(e)}]
+    return mfd, "fsmount"
 
 
 def mnt_id(fd: int) -> int | None:
@@ -176,11 +230,11 @@ class Root:
         self.how = "path"
         self.detached = False
         if detached is None:
-            detached = magic is not None and self.path == "/sys/fs/cgroup"
+            detached = magic is not None and self.path in ("/sys/fs/cgroup", "/sys/fs/cgroup/unified")
         mfd = None
         if detached:
             try:
-                mfd, self.how = detached_cgroup2()
+                mfd, self.how = detached_cgroup2(self.path)
                 self.detached = True
             except OSError as e:
                 self.why = str(e)

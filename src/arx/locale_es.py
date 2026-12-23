@@ -9801,6 +9801,28 @@ ES = {
     "over the tree or a changed tree. Look at:  findmnt -R /sys/fs/cgroup":
         "el gate lee su propio cgroup y el del guardián desde la raíz de cgroup2, y están en marcha. Algo montado encima "
         "del árbol, o un árbol cambiado. Mira:  findmnt -R /sys/fs/cgroup",
+    "Arx's gate started without being able to check that what it reads under /sys/fs/cgroup is the cgroup tree (no "
+    "mount of its own, no openat2 and no mount id of its descriptors): {why}":
+        "el gate de Arx arrancó sin poder comprobar que lo que lee en /sys/fs/cgroup es el árbol de cgroups (sin montaje "
+        "propio, sin openat2 y sin el montaje de sus descriptores): {why}",
+    "the gate opens the cgroup tree with a mount of its own; something stops it (a drop-in with SystemCallFilter=, a "
+    "security policy). Look at:  systemctl cat arx-gate":
+        "el gate abre el árbol de cgroups con un montaje propio; algo se lo impide (un drop-in con SystemCallFilter=, "
+        "una política de seguridad). Mira:  systemctl cat arx-gate",
+    "the system's cgroup2 options changed when Arx's gate opened the cgroup tree ({found} instead of {was}): it put "
+    "them back":
+        "las opciones de cgroup2 del sistema cambiaron al abrir el gate de Arx el árbol de cgroups ({found} en vez de "
+        "{was}): las ha repuesto",
+    "the system's cgroup2 options changed when Arx's gate opened the cgroup tree ({found} instead of {was}) and it "
+    "could not put them back: {err}":
+        "las opciones de cgroup2 del sistema cambiaron al abrir el gate de Arx el árbol de cgroups ({found} en vez de "
+        "{was}) y no ha podido reponerlas: {err}",
+    "those options are the whole system's (nsdelegate, memory_recursiveprot…). Look at:  findmnt -no OPTIONS "
+    "/sys/fs/cgroup":
+        "esas opciones son de todo el sistema (nsdelegate, memory_recursiveprot…). Mira:  findmnt -no OPTIONS "
+        "/sys/fs/cgroup",
+    "in a cgroup namespace (a container): Arx's own cgroup view does not apply":
+        "en un espacio de cgroups (un contenedor): la vista de los cgroups de Arx no aplica",
     "nothing guards them in the kernel now":
         "el núcleo no los guarda ahora",
     "only the gate holds those secrets. If nobody stopped it on purpose, start it and look at:  journalctl -u "

@@ -199,7 +199,7 @@ class AMountOfItsOwn(_Tree):
     def test_it_is_tried_first_for_the_real_tree(self):
         mounted = []
 
-        def detached():
+        def detached(path="/sys/fs/cgroup"):
             mounted.append(1)
             return os.open(self.d, os.O_RDONLY), "fsmount"
         with mock.patch.object(cgroupfs, "detached_cgroup2", detached), \
@@ -210,8 +210,8 @@ class AMountOfItsOwn(_Tree):
         self.assertEqual(r.read("system.slice/arx.service/cgroup.procs"), b"10\n")   # desde el montaje, no la ruta
 
     def test_without_it_by_its_path(self):
-        def refused():
-            raise OSError(1, "fsmount: Operation not permitted; open_tree: Operation not permitted")
+        def refused(path="/sys/fs/cgroup"):
+            raise OSError(1, "open_tree: Operation not permitted; fsmount: Operation not permitted")
         with mock.patch.object(cgroupfs, "detached_cgroup2", refused), \
                 mock.patch.object(cgroupfs.Root, "_probe", lambda self: True):
             r = cgroupfs.Root(self.d, magic=None, detached=True)
@@ -227,35 +227,107 @@ class AMountOfItsOwn(_Tree):
 
     def test_the_root_of_a_cgroup_namespace_is_not_taken(self):
         open(os.path.join(self.d, "cgroup.events"), "w").close()
-        with mock.patch.object(cgroupfs, "detached_cgroup2", lambda: (os.open(self.d, os.O_RDONLY), "fsmount")), \
+        with mock.patch.object(cgroupfs, "detached_cgroup2", lambda path="": (os.open(self.d, os.O_RDONLY), "open_tree")), \
                 mock.patch.object(cgroupfs, "fstype", lambda fd: cgroupfs.CGROUP2_SUPER_MAGIC):
             with self.assertRaises(cgroupfs.ViewError):
                 cgroupfs.Root("/sys/fs/cgroup")
 
-    def test_the_calls_it_makes(self):
+    def test_open_tree_first_without_touching_the_options(self):
+        """rev-cgvista2 (1): open_tree(OPEN_TREE_CLONE) de la ruta, sin AT_RECURSIVE; no pasa por montar cgroup2."""
         calls = []
 
         def sc(nr, *args):
             calls.append(nr)
-            if nr == cgroupfs.SYS_FSOPEN:
-                return 40
-            if nr == cgroupfs.SYS_FSMOUNT:
-                self.assertEqual(args[2].value & 0x0F, 0x0F, "de solo lectura, nosuid, nodev, noexec")
-                return 41
-            return 0
-        with mock.patch.object(cgroupfs, "_syscall", sc), mock.patch.object(cgroupfs.os, "close", lambda fd: None):
-            self.assertEqual(cgroupfs.detached_cgroup2(), (41, "fsmount"))
-        self.assertEqual(calls, [cgroupfs.SYS_FSOPEN, cgroupfs.SYS_FSCONFIG, cgroupfs.SYS_FSMOUNT])
-
-        def no_fsopen(nr, *args):
-            if nr == cgroupfs.SYS_FSOPEN:
-                raise OSError(38, "Function not implemented")
             self.assertEqual(nr, cgroupfs.SYS_OPEN_TREE)
             self.assertEqual(args[1].value, b"/sys/fs/cgroup")
             self.assertEqual(args[2].value & 0x8001, 0x0001, "OPEN_TREE_CLONE sin AT_RECURSIVE")
             return 42
-        with mock.patch.object(cgroupfs, "_syscall", no_fsopen):
+        with mock.patch.object(cgroupfs, "_syscall", sc):
             self.assertEqual(cgroupfs.detached_cgroup2(), (42, "open_tree"))
+        self.assertEqual(calls, [cgroupfs.SYS_OPEN_TREE])
+
+    def mountinfo(self, opts):
+        info = os.path.join(self.d, "mountinfo")
+        with open(info, "w") as f:
+            f.write("25 1 0:23 / /sys rw,nosuid - sysfs sysfs rw\n")
+            if opts is not None:
+                f.write(f"30 25 0:27 / /sys/fs/cgroup rw,nosuid - cgroup2 cgroup2 {opts}\n")
+        return mock.patch.object(cgroupfs, "MOUNTINFOS", (info,))
+
+    def test_the_global_options(self):
+        with self.mountinfo("rw,nsdelegate,memory_recursiveprot,seclabel"):
+            self.assertEqual(cgroupfs.cgroup2_options(), ["nsdelegate", "memory_recursiveprot"])
+        with self.mountinfo(None):
+            self.assertIsNone(cgroupfs.cgroup2_options())
+
+    def test_fsmount_only_as_a_fallback_and_with_the_options_set(self):
+        flags, calls = [], []
+
+        def sc(nr, *args):
+            calls.append(nr)
+            if nr == cgroupfs.SYS_OPEN_TREE:
+                raise OSError(1, "Operation not permitted")
+            if nr == cgroupfs.SYS_FSOPEN:
+                return 40
+            if nr == cgroupfs.SYS_FSCONFIG and args[1].value == cgroupfs.FSCONFIG_SET_FLAG:
+                flags.append(args[2].value.decode())
+            if nr == cgroupfs.SYS_FSMOUNT:
+                self.assertEqual(args[2].value & 0x0F, 0x0F, "de solo lectura, nosuid, nodev, noexec")
+                return 41
+            return 0
+        cgroupfs._restored.clear()
+        with self.mountinfo("rw,nsdelegate,memory_recursiveprot"), mock.patch.object(cgroupfs, "_syscall", sc), \
+                mock.patch.object(cgroupfs.os, "close", lambda fd: None):
+            self.assertEqual(cgroupfs.detached_cgroup2(), (41, "fsmount"))
+        self.assertEqual(flags, ["nsdelegate", "memory_recursiveprot"], "las opciones activas, antes de crear")
+        self.assertLess(calls.index(cgroupfs.SYS_FSCONFIG), calls.index(cgroupfs.SYS_FSMOUNT))
+        self.assertEqual(cgroupfs._restored, [], "no cambiaron: nada que reponer")
+
+    def test_if_they_changed_they_are_put_back_and_said(self):
+        seen = iter(["rw,nsdelegate,memory_recursiveprot", "rw"])   # antes y después
+        reconf = []
+
+        def sc(nr, *args):
+            if nr == cgroupfs.SYS_OPEN_TREE:
+                raise OSError(1, "Operation not permitted")
+            if nr in (cgroupfs.SYS_FSOPEN, cgroupfs.SYS_FSPICK):
+                return 40 if nr == cgroupfs.SYS_FSOPEN else 43
+            if nr == cgroupfs.SYS_FSCONFIG and args[0].value == 43:
+                reconf.append(args[1].value if args[1].value != cgroupfs.FSCONFIG_SET_FLAG
+                              else args[2].value.decode())
+            return 41 if nr == cgroupfs.SYS_FSMOUNT else 0
+        cgroupfs._restored.clear()
+        self.addCleanup(cgroupfs._restored.clear)
+
+        def opts(paths=None):
+            return [o for o in next(seen).split(",") if o in cgroupfs.CG2_GLOBAL]
+        with mock.patch.object(cgroupfs, "cgroup2_options", opts), mock.patch.object(cgroupfs, "_syscall", sc), \
+                mock.patch.object(cgroupfs.os, "close", lambda fd: None):
+            cgroupfs.detached_cgroup2()
+        self.assertEqual(reconf, ["nsdelegate", "memory_recursiveprot", cgroupfs.FSCONFIG_CMD_RECONFIGURE])
+        self.assertEqual(cgroupfs._restored, [{"was": ["memory_recursiveprot", "nsdelegate"], "found": [],
+                                                "restored": True}])
+        k = selfprotect.Keeper({})
+        selfprotect._cgfiles_view.update(units=("arx-gate.service",), verified=True, real=True, why=None)
+        self.addCleanup(selfprotect._cgfiles_view.update, {"units": (), "verified": False, "real": False})
+        with mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {}):
+            k._cgview_blind()
+            k._cgview_blind()
+        ev = [e for e in k.events if e["action"] == "self_cgroup_options"]
+        self.assertEqual(len(ev), 1, "una vez")
+        f = selfprotect.findings(ev)[0]
+        self.assertEqual(f["sev"], "high")
+        self.assertIn("las ha repuesto", f["detail"])
+
+    def test_no_cgroup2_no_mount(self):
+        """cgroup v1 sin la jerarquía unificada: no se monta cgroup2 (lo haría visible a todos)."""
+        def sc(nr, *args):
+            if nr == cgroupfs.SYS_OPEN_TREE:
+                raise OSError(1, "Operation not permitted")
+            raise AssertionError("montó cgroup2")
+        with self.mountinfo(None), mock.patch.object(cgroupfs, "_syscall", sc):
+            with self.assertRaises(OSError):
+                cgroupfs.detached_cgroup2()
 
 
 class WhatTheGateProtects(_Tree):
@@ -298,7 +370,7 @@ class WhatTheGateProtects(_Tree):
         class R:
             def __init__(self, path, magic=cgroupfs.CGROUP2_SUPER_MAGIC):
                 opened.append(path)
-                self.path, self.fd = path, 3
+                self.path, self.fd, self.how = path, 3, "open_tree"
         selfprotect._cgroot.update(root=None, why=None)
         self.addCleanup(selfprotect._cgroot.update, {"root": None, "why": None})
         with mock.patch.object(cgroupfs, "Root", R):
@@ -309,11 +381,82 @@ class WhatTheGateProtects(_Tree):
         def root(path, magic=cgroupfs.CGROUP2_SUPER_MAGIC):
             if not path.endswith("unified"):
                 raise cgroupfs.ViewError(18, "not cgroup2", path)
-            return mock.Mock(path=path, fd=3)
+            return mock.Mock(path=path, fd=3, how="open_tree")
         selfprotect._cgroot.update(root=None, why=None)
         self.addCleanup(selfprotect._cgroot.update, {"root": None, "why": None})
         with mock.patch.object(cgroupfs, "Root", root):
             self.assertTrue(selfprotect._cg_root().path.endswith("/unified"))
+
+
+class TheRootIsOpenedAgain(unittest.TestCase):
+    """rev-cgvista2 (2): sin montaje propio, se vuelve a intentar cada CGROOT_RETRY_S; con él, no."""
+
+    def setUp(self):
+        selfprotect._cgroot.update(root=None, why=None, kind=None, at=None)
+        self.addCleanup(selfprotect._cgroot.update, {"root": None, "why": None, "kind": None, "at": None})
+        self.made = []
+
+    def root(self, hows):
+        it = iter(hows)
+
+        def make(path, magic=cgroupfs.CGROUP2_SUPER_MAGIC):
+            r = mock.Mock(path=path, fd=3, how=next(it))
+            self.made.append(r)
+            return r
+        return mock.patch.object(cgroupfs, "Root", make)
+
+    def test_until_it_has_its_own_mount(self):
+        t = [100.0]
+        with self.root(["path", "open_tree"]), mock.patch.object(selfprotect.time, "monotonic", lambda: t[0]):
+            first = selfprotect._cg_root()
+            self.assertEqual(first.how, "path")
+            t[0] += selfprotect.CGROOT_RETRY_S - 1
+            self.assertIs(selfprotect._cg_root(), first)          # aún no
+            t[0] += 2
+            second = selfprotect._cg_root()
+        self.assertEqual(second.how, "open_tree")
+        first.close.assert_called()
+
+    def test_not_with_its_own_mount(self):
+        t = [100.0]
+        with self.root(["open_tree"]), mock.patch.object(selfprotect.time, "monotonic", lambda: t[0]):
+            r = selfprotect._cg_root()
+            t[0] += 10 * selfprotect.CGROOT_RETRY_S
+            self.assertIs(selfprotect._cg_root(), r)
+        self.assertEqual(len(self.made), 1)
+
+    def test_where_it_does_not_apply(self):
+        def none(path, magic=cgroupfs.CGROUP2_SUPER_MAGIC):
+            raise cgroupfs.ViewError(18, "not cgroup2", path)
+        with mock.patch.object(cgroupfs, "Root", none), mock.patch.object(selfprotect, "cg_kind", lambda: "v1"):
+            self.assertIsNone(selfprotect._cg_root())
+        self.assertEqual(selfprotect._cgroot["kind"], "v1")
+
+    def test_the_kinds(self):
+        real = os.stat
+
+        def ns(ino):
+            def stat(path, *a, **k):
+                if path == "/proc/self/ns/cgroup":
+                    return os.stat_result((0, ino, 0, 0, 0, 0, 0, 0, 0, 0))
+                return real(path, *a, **k)
+            return mock.patch.object(selfprotect.os, "stat", stat)
+        with ns(4026532111):
+            self.assertEqual(selfprotect.cg_kind(), "ns")
+        with ns(selfprotect.INIT_CGROUP_NS), mock.patch.object(selfprotect.sys, "platform", "linux"), \
+                mock.patch.object(cgroupfs, "cgroup2_options", lambda paths=None: None):
+            self.assertEqual(selfprotect.cg_kind(), "v1")
+        with ns(selfprotect.INIT_CGROUP_NS), mock.patch.object(selfprotect.sys, "platform", "linux"), \
+                mock.patch.object(cgroupfs, "cgroup2_options", lambda paths=None: ["nsdelegate"]):
+            self.assertIsNone(selfprotect.cg_kind())
+
+    def test_doctor_says_it_in_a_container(self):
+        from arx.modules import doctor
+        with mock.patch.object(selfprotect, "cg_kind", lambda: "ns"), \
+                mock.patch.object(doctor, "_baseline_sealed", return_value=False), \
+                mock.patch.object(doctor, "_run", lambda argv, *a, **k: (0, "yes\n")):
+            got = doctor.check_host({"now": None, "cfg": {}})
+        self.assertIn("en un espacio de cgroups", got["detail"])
 
 
 class WhatIsWatchedForMounts(_Tree):
@@ -457,13 +600,64 @@ class NothingIsRemovedWithAViewThatCannotBeChecked(_Tree):
 
     def blind(self, view, active, rounds=1):
         k = selfprotect.Keeper({})
-        selfprotect._cgfiles_view.update(view)
-        self.addCleanup(selfprotect._cgfiles_view.update, {"units": (), "verified": False, "real": False, "why": None})
+        selfprotect._cgfiles_view.update({"members": {}, "how": None, "kind": None, **view})
+        self.addCleanup(selfprotect._cgfiles_view.update, {"units": (), "verified": False, "real": False, "why": None,
+                                                           "members": {}, "how": None, "kind": None})
         with mock.patch.object(selfprotect, "_systemd_show",
                                lambda unit, props: {"ActiveState": "active" if unit in active else "inactive"}):
             for i in range(rounds):
                 k._cgview_event(True, now=100.0 + i)
         return [e for e in k.events if e["action"] == "self_cgroup_blind"]
+
+    def test_no_critical_where_it_does_not_apply(self):
+        """rev-cgvista2 (3): cgroup v1 sin la jerarquía unificada, o dentro de un espacio de cgroups (un contenedor)."""
+        both = ("arx.service", "arx-gate.service")
+        for kind in ("v1", "ns"):
+            self.assertEqual(self.blind({"units": (), "verified": False, "real": True, "why": "x", "kind": kind},
+                                        both, rounds=3), [], kind)
+        self.assertEqual(len(self.blind({"units": (), "verified": False, "real": True, "why": "x"}, both)), 1)
+
+    def test_a_gate_that_starts_unable_to_check_its_view(self):
+        """rev-cgvista2 (2): sin montaje propio, openat2 ni mnt_id: crítico en el primer repaso, una vez."""
+        k = selfprotect.Keeper({})
+        selfprotect._cgfiles_view.update(units=("arx.service", "arx-gate.service"), verified=False, real=True,
+                                         why=None, how="path", members={}, kind=None)
+        self.addCleanup(selfprotect._cgfiles_view.update, {"units": (), "verified": False, "real": False, "how": None})
+        with mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {"ActiveState": "active"}):
+            for _ in range(3):
+                k._cgview_blind()
+        ev = [e for e in k.events if e["action"] == "self_cgroup_unverified"]
+        self.assertEqual(len(ev), 1)
+        f = selfprotect.findings(ev)[0]
+        self.assertEqual(f["sev"], "crit")
+        self.assertIn("sin poder comprobar", f["detail"])
+        k2 = selfprotect.Keeper({})
+        selfprotect._cgfiles_view.update(how="open_tree")
+        with mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: {"ActiveState": "active"}):
+            k2._cgview_blind()
+        self.assertEqual([e for e in k2.events if e["action"] == "self_cgroup_unverified"], [])
+
+    def test_a_unit_directory_its_process_is_not_in(self):
+        """rev-cgvista2 (2): el cgroup que se ve como el de la unidad tiene que tener dentro su proceso principal (el
+        núcleo escribe cgroup.procs: otro cgroup montado encima no lo trae)."""
+        both = ("arx.service", "arx-gate.service")
+        me = os.getpid()
+        show = {"arx.service": {"ActiveState": "active", "MainPID": "500"},
+                "arx-gate.service": {"ActiveState": "active", "MainPID": str(me)}}
+
+        def blind(members, rounds=1):
+            k = selfprotect.Keeper({})
+            selfprotect._cgfiles_view.update(units=both, verified=True, real=True, why=None, how="open_tree",
+                                             members=members, kind=None)
+            self.addCleanup(selfprotect._cgfiles_view.update, {"units": (), "members": {}, "real": False})
+            with mock.patch.object(selfprotect, "_systemd_show", lambda unit, props: show.get(unit, {})):
+                for _ in range(rounds):
+                    k._cgview_blind()
+            return [e["missing"] for e in k.events if e["action"] == "self_cgroup_blind"]
+        self.assertEqual(blind({"arx-gate.service": (me,), "arx.service": (500,)}), [])
+        self.assertEqual(blind({"arx-gate.service": (4242,), "arx.service": (500,)}), [["arx-gate.service"]])
+        self.assertEqual(blind({"arx-gate.service": (me,), "arx.service": (600,)}, rounds=1), [])
+        self.assertEqual(blind({"arx-gate.service": (me,), "arx.service": (600,)}, rounds=2), [["arx.service"]])
 
     def test_without_its_own_cgroup_critical_at_once(self):
         """rev-cgvista C3: el gate sin su propio cgroup (o sin la raíz de cgroup2), en crítico y en el primer repaso."""
@@ -505,7 +699,7 @@ class NothingIsRemovedWithAViewThatCannotBeChecked(_Tree):
 
 
 OFF = {"p_dentry": 8, "d_inode": 48, "nsproxy": 100, "mnt_ns": 16, "mntns_inum": 8, "i_sb": 40, "s_magic": 96,
-       "i_ino": 64}
+       "i_ino": 64, "p_mnt": 0, "mnt_flags": 16}
 MAPS = {"protect": 3, "state": 4, "tries": 5, "files": 6, "mnts": 7, "mntns": 8}
 KEYS = {"protect": 4, "state": 4, "tries": 4, "files": 8, "mnts": 8, "mntns": 4}
 UNIT_DIR, ROOT_DIR, OTHER, HOST_NS, UNIT_NS = 7001, 7100, 9999, 4026531841, 4026532999
@@ -513,7 +707,8 @@ GUARD, ROOT = 500, 4242
 
 
 class TheMountProgram(unittest.TestCase):
-    def kernel(self, pid, ino=UNIT_DIR, magic=bpflsm.CGROUP2_MAGIC, ns=HOST_NS, arg=1, nsproxy=True):
+    def kernel(self, pid, ino=UNIT_DIR, magic=bpflsm.CGROUP2_MAGIC, ns=HOST_NS, arg=1, nsproxy=True, flags=None,
+               ro=False):
         tables = {"protect": {struct.pack("<I", GUARD): struct.pack("<I", bpflsm.ROLE_GUARD)},
                   "files": {struct.pack("<Q", UNIT_DIR): struct.pack("<I", bpflsm.ROLE_GUARD)},
                   "mnts": {struct.pack("<Q", ROOT_DIR): struct.pack("<I", bpflsm.ROLE_GATE)},
@@ -534,8 +729,13 @@ class TheMountProgram(unittest.TestCase):
         vm.put(inode + OFF["i_sb"], 8, sb)
         vm.put(inode + OFF["i_ino"], 8, ino)
         vm.put(sb + OFF["s_magic"], 8, magic)
+        mnt = 0x5000
+        vm.put(path + OFF["p_mnt"], 8, mnt)
+        vm.put(mnt + OFF["mnt_flags"], 4, bpflsm.MNT_READONLY if ro else 0)
+        if flags is not None:
+            vm.put(ctx + 8 * 3, 8, flags)
         code = bpflsm.mount_program(OFF, *(MAPS[k] for k in ("protect", "state", "tries", "files", "mnts", "mntns")),
-                                    arg)
+                                    arg, 3 if flags is not None else None)
         return run_prog(code, ctx, vm), tables
 
     def test_root_cannot_mount_over_the_unit_or_the_tree(self):
@@ -553,6 +753,27 @@ class TheMountProgram(unittest.TestCase):
                                    "sig": bpflsm.MOUNT_MARK, "n": 1, "target": UNIT_DIR}])
         self.assertIn("montar algo encima del árbol de cgroups de Arx", f[0]["detail"])
         self.assertEqual(f[0]["sev"], "crit")
+
+    def test_what_puts_nothing_on_top_goes_through(self):
+        """rev-cgvista2 (4): un cambio de propagación y un remontaje de las banderas de un montaje (lo que hace systemd
+        al poner de solo lectura lo que cuelga de /sys) no ponen nada encima."""
+        B = bpflsm
+        self.assertEqual(self.kernel(ROOT, flags=1 << 18)[0], "allow")                       # MS_PRIVATE
+        self.assertEqual(self.kernel(ROOT, flags=(1 << 20) | (1 << 14))[0], "allow")         # MS_SHARED|MS_REC
+        self.assertEqual(self.kernel(ROOT, flags=B.MS_REMOUNT | B.MS_BIND | B.MS_RDONLY, ro=True)[0], "allow")
+        self.assertEqual(self.kernel(ROOT, flags=B.MS_REMOUNT | B.MS_BIND | B.MS_RDONLY)[0], "allow")
+        self.assertEqual(self.kernel(ROOT, flags=B.MS_REMOUNT | B.MS_BIND)[0], "allow")       # sigue rw
+        self.assertEqual(self.kernel(ROOT, ino=ROOT_DIR, flags=1 << 18)[0], "allow")
+
+    def test_what_still_does_not(self):
+        B = bpflsm
+        self.assertEqual(self.kernel(ROOT, flags=B.MS_REMOUNT | B.MS_BIND, ro=True)[0], "deny")   # quitar el solo lectura
+        self.assertEqual(self.kernel(ROOT, ino=ROOT_DIR, flags=B.MS_REMOUNT)[0], "deny")   # las opciones de cgroup2
+        self.assertEqual(self.kernel(ROOT, flags=B.MS_BIND)[0], "deny")
+        self.assertEqual(self.kernel(ROOT, flags=B.MS_BIND | (1 << 18))[0], "deny")         # bind (y propagación)
+        self.assertEqual(self.kernel(ROOT, flags=0)[0], "deny")                            # uno nuevo
+        self.assertEqual(self.kernel(ROOT, flags=0x2000)[0], "deny")                       # MS_MOVE
+        self.assertEqual(self.kernel(1, ino=ROOT_DIR, flags=B.MS_REMOUNT)[0], "allow")     # pid 1, como siempre
 
     def test_both_hooks_by_the_position_of_the_target(self):
         for arg in (0, 1):
@@ -637,6 +858,7 @@ class WhereTheTargetIs(unittest.TestCase):
     def test_from_the_names_of_the_btf(self):
         off = bpflsm.self_offsets(self.btf(["dev_name", "path", "type", "flags", "data"], ["from_path", "to_path"]))
         self.assertEqual((off["mount_arg"], off["move_mount_arg"]), (1, 1))
+        self.assertEqual((off["mount_flags_arg"], off["move_mount_flags_arg"]), (3, None))
         self.assertEqual((off["p_dentry"], off["nsproxy"], off["mnt_ns"], off["mntns_inum"]), (8, 1500, 24, 16))
         off = bpflsm.self_offsets(self.btf(["path", "dev_name"], ["to_path", "from_path"]))
         self.assertEqual((off["mount_arg"], off["move_mount_arg"]), (0, 0))

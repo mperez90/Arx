@@ -58,6 +58,8 @@ def run_prog(code: bytes, ctx: int, vm) -> str:
                 r[dst] = (r[dst] + imm) & M64
             elif op == 0x77:
                 r[dst] >>= imm
+            elif op == 0x57:   # and con inmediato (las banderas de sb_mount, rev-cgvista2)
+                r[dst] &= imm & M64
             elif op in (0x79, 0x61):
                 r[dst] = self.get(r[src] + off, 8 if op == 0x79 else 4)
             elif op in (0x7B, 0x63):

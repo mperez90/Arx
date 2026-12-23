@@ -431,27 +431,57 @@ def _descendants(d: str) -> int | None:
 # ancla del lanzamiento y quién hay en cada cgroup se leen desde la raíz de cgroup2 abierta una vez (arx.cgroupfs.Root:
 # cgroup2 de verdad, y la raíz, no la de un espacio de nombres), con openat2 sin cruzar montajes. Un árbol que no es el
 # de /sys/fs/cgroup (las pruebas) se abre donde está.
-_cgroot: dict = {"root": None, "why": None}
+_cgroot: dict = {"root": None, "why": None, "kind": None, "at": None}
+CGROOT_RETRY_S = 30.0          # rev-cgvista2 (2): sin montaje propio, se vuelve a intentar cada esto
+OWN_MOUNT = ("open_tree", "fsmount")
+INIT_CGROUP_NS = 0xEFFFFFFB    # el inodo del espacio de cgroups inicial (include/linux/proc_ns.h)
+
+
+def cg_kind() -> str | None:
+    """rev-cgvista2 (3): «v1» si no hay ningún cgroup2 montado (cgroup v1 sin la jerarquía unificada), «ns» si este
+    proceso está en un espacio de cgroups que no es el inicial (un contenedor); None si nada de eso. En los dos casos la
+    vista de los cgroups de Arx no aplica: lo dice doctor, sin aviso."""
+    from arx import cgroupfs
+    try:
+        if os.stat("/proc/self/ns/cgroup").st_ino != INIT_CGROUP_NS:
+            return "ns"
+    except OSError:
+        pass
+    return "v1" if sys.platform.startswith("linux") and cgroupfs.cgroup2_options() is None else None
+
+
+def _open_cg_root():
+    from arx import cgroupfs
+    why = None
+    for path in (CGROUP_ROOT, os.path.join(CGROUP_ROOT, "unified")):
+        try:
+            return cgroupfs.Root(path), None
+        except OSError as e:
+            why = why or f"{path}: {e}"
+    return None, why
 
 
 def _cg_root():
     """La raíz de verdad (cgroup2): CGROUP_ROOT o, en un árbol híbrido, su unified/. None si no hay (y por qué, en
-    _cgroot["why"])."""
-    from arx import cgroupfs
+    _cgroot["why"]; y si es que no aplica, en _cgroot["kind"]). Sin montaje propio (open_tree o fsmount), se vuelve a
+    intentar cada CGROOT_RETRY_S (un fallo de un momento no deja el peor modo para siempre)."""
     r = _cgroot["root"]
+    now = time.monotonic()
     if r is not None and r.fd >= 0:
+        if r.how in OWN_MOUNT or (_cgroot.get("at") is not None and now - _cgroot["at"] < CGROOT_RETRY_S):
+            return r
+        better, _why = _open_cg_root()
+        _cgroot["at"] = now
+        if better is not None and better.how in OWN_MOUNT:
+            r.close()
+            _cgroot.update(root=better, why=None)
+            return better
+        if better is not None:
+            better.close()
         return r
-    why = None
-    for path in (CGROUP_ROOT, os.path.join(CGROUP_ROOT, "unified")):
-        try:
-            r = cgroupfs.Root(path)
-        except OSError as e:
-            why = why or f"{path}: {e}"
-            continue
-        _cgroot.update(root=r, why=None)
-        return r
-    _cgroot.update(root=None, why=why)
-    return None
+    r, why = _open_cg_root()
+    _cgroot.update(root=r, why=why, at=now, kind=None if r is not None else cg_kind())
+    return r
 
 
 @contextlib.contextmanager
@@ -1291,10 +1321,11 @@ def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
     out: dict[int, int] = {}
     seen: list[str] = []
     core: set[int] = set()   # rev-cgvista N1: lo de cada unidad (no lo de sus cgroups de dentro), lo primero que se guarda
+    members: dict = {}       # rev-cgvista2 (2): quién está en el cgroup de cada unidad, según el núcleo (cgroup.procs)
     with _cg_view(root) as (r, base, real):
         if r is None:
             _cgfiles_view.update(units=(), verified=False, real=real, why=_cgroot.get("why") or "no cgroup2 root",
-                                 core=())
+                                 core=(), members={}, how=None, kind=_cgroot.get("kind"))
             return out
         for unit, role in PROTECTED_UNITS:
             for dirpath, files in r.walk(_rel(base, unit)):
@@ -1307,6 +1338,7 @@ def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
                 if top:
                     seen.append(unit)
                     core.add(ino)
+                    members[unit] = tuple(_cg_pids(r, dirpath, "cgroup.procs") or ())
                 for name in bpflsm.CG_FILES:
                     if name in files:
                         try:   # los topes, con el rol que pid 1 puede tocar: systemd los vuelve a aplicar (bpflsm)
@@ -1326,7 +1358,8 @@ def _arx_cgfiles(root: str, writer_mode: str | None = None) -> dict[int, int]:
         before = set(out)
         _cg_caps_above(r, base, out, writer_mode)
         core |= set(out) - before
-        _cgfiles_view.update(units=tuple(seen), verified=r.checkable(), real=real, why=None, core=tuple(core))
+        _cgfiles_view.update(units=tuple(seen), verified=r.checkable(), real=real, why=None, core=tuple(core),
+                             members=members, how=getattr(r, "how", None))
     return out
 
 
@@ -2618,16 +2651,34 @@ class Keeper:
                                 "verified": bool(v.get("verified")), "why": v.get("why")})
 
     def _cgview_blind(self) -> None:
+        from arx import cgroupfs
         v = _cgfiles_view
-        st = self.__dict__.setdefault("_cgblind", {"n": {}, "told": None})
+        st = self.__dict__.setdefault("_cgblind", {"n": {}, "told": None, "first": True, "restored": None})
         if not v.get("real"):
             return
+        if cgroupfs._restored and st["restored"] != cgroupfs._restored[0]:   # rev-cgvista2 (1): lo que tuvo que reponer
+            st["restored"] = cgroupfs._restored[0]
+            with self.lock:
+                self.events.append({"at": time.time(), "action": "self_cgroup_options", **cgroupfs._restored[0]})
+        first, st["first"] = st["first"], False
         units = set(v.get("units") or ())
         rootless = v.get("why") is not None and not units
+        if rootless and v.get("kind") in ("v1", "ns"):
+            return   # rev-cgvista2 (3): cgroup v1 o un espacio de cgroups: no aplica (lo dice doctor)
+        if first and not rootless and v.get("how") == "path":
+            with self.lock:   # rev-cgvista2 (2): un gate recién arrancado que no puede comprobar su vista
+                self.events.append({"at": time.time(), "action": "self_cgroup_unverified",
+                                    "why": getattr(_cgroot.get("root"), "why", None)})
         expected = set(_cg_expected())
         blind = [] if not rootless else ["cgroup2"]
+        main = {CGVIEW_OWN[0]: os.getpid(), CGVIEW_OWN[1]: _int((_systemd_show(CGVIEW_OWN[1], ("MainPID",)) or {})
+                                                                  .get("MainPID"))}
+        members = v.get("members") or {}
         for unit in CGVIEW_OWN:
-            if unit in expected and unit not in units:
+            # el cgroup que se ve es el de verdad si su proceso principal está en él (cgroup.procs lo escribe el núcleo:
+            # el de otro cgroup montado encima no lo trae)
+            stranger = unit in units and unit in members and main.get(unit) and main[unit] not in members[unit]
+            if unit in expected and (unit not in units or stranger):
                 st["n"][unit] = st["n"].get(unit, 0) + 1
                 if unit == CGVIEW_OWN[0] or st["n"][unit] >= CGVIEW_BLIND_N:
                     blind.append(unit)
@@ -8222,6 +8273,27 @@ def findings(events: list[dict]) -> list[dict]:
                                   "are running. Something mounted over the tree or a changed tree. Look at:  "
                                   "findmnt -R /sys/fs/cgroup"),
                         "fp_key": f"self_tamper|cgblind|{what}"})
+        elif a == "self_cgroup_unverified":   # rev-cgvista2 (2)
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("Arx's gate started without being able to check that what it reads under "
+                                     "/sys/fs/cgroup is the cgroup tree (no mount of its own, no openat2 and no mount "
+                                     "id of its descriptors): {why}", why=e.get("why") or "?"),
+                        "why": tr("the gate opens the cgroup tree with a mount of its own; something stops it (a "
+                                  "drop-in with SystemCallFilter=, a security policy). Look at:  systemctl cat "
+                                  "arx-gate"),
+                        "fp_key": "self_tamper|cgunverified"})
+        elif a == "self_cgroup_options":   # rev-cgvista2 (1)
+            out.append({"sev": "high" if e.get("restored") else "crit", "kind": "self_tamper",
+                        "detail": (tr("the system's cgroup2 options changed when Arx's gate opened the cgroup tree "
+                                      "({found} instead of {was}): it put them back", found=",".join(e.get("found") or [])
+                                      or "—", was=",".join(e.get("was") or []) or "—") if e.get("restored") else
+                                   tr("the system's cgroup2 options changed when Arx's gate opened the cgroup tree "
+                                      "({found} instead of {was}) and it could not put them back: {err}",
+                                      found=",".join(e.get("found") or []) or "—",
+                                      was=",".join(e.get("was") or []) or "—", err=e.get("why") or "?")),
+                        "why": tr("those options are the whole system's (nsdelegate, memory_recursiveprot…). Look "
+                                  "at:  findmnt -no OPTIONS /sys/fs/cgroup"),
+                        "fp_key": "self_tamper|cgoptions"})
         elif a == "self_cgroup_view":   # cgvista (M1)
             what = ", ".join(e.get("missing") or []) or (tr("the view cannot be checked without crossing mounts")
                                                          if not e.get("verified") else "—")

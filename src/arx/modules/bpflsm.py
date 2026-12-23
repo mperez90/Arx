@@ -778,6 +778,10 @@ def self_offsets(btf: BTF) -> dict | None:
         names = kbrake.func_params(btf, hook) or []
         out[key] = btf.find(BTF.KIND_FUNC, hook)
         out[key + "_arg"] = names.index(arg) if arg in names else None
+        # rev-cgvista2 (4): las banderas de sb_mount (un remontaje o un cambio de propagación no pone nada encima)
+        out[key + "_flags_arg"] = names.index("flags") if "flags" in names else None
+    out["p_mnt"] = btf.member("path", "mnt")
+    out["mnt_flags"] = btf.member("vfsmount", "mnt_flags")
     # revisión de L3 (R6): opcionales, para negar el TPM a quien no es Arx
     out["i_rdev"] = btf.member("inode", "i_rdev")
     out["real_parent"] = btf.member("task_struct", "real_parent")
@@ -1228,15 +1232,52 @@ MAX_MNTNS = 16
 MOUNT_KEYS = ("p_dentry", "d_inode", "nsproxy", "mnt_ns", "mntns_inum")
 
 
+MS_RDONLY, MS_REMOUNT, MS_BIND = 0x1, 0x20, 0x1000
+MS_PROPAGATION = (1 << 17) | (1 << 18) | (1 << 19) | (1 << 20)   # MS_UNBINDABLE, MS_PRIVATE, MS_SLAVE, MS_SHARED
+MNT_READONLY = 0x40
+
+
+def _mount_flags(off: dict, arg: int, flags_arg: int | None) -> list:
+    """rev-cgvista2 (4): lo que no pone nada encima pasa: un cambio de propagación, y un remontaje de las banderas de
+    un montaje (MS_REMOUNT|MS_BIND) salvo si quita el solo lectura a uno que lo tiene. El remontaje del superbloque
+    (MS_REMOUNT solo: las opciones de todo el sistema de cgroup2) y lo demás, a las reglas de siempre (mnt_check)."""
+    if flags_arg is None or off.get("p_mnt") is None or off.get("mnt_flags") is None:
+        return []
+    return [
+        ldx_dw(4, 6, 8 * flags_arg),
+        mov_reg(5, 4), and_imm(5, MS_REMOUNT),
+        ("jeq_imm", 5, 0, "mnt_noremount"),
+        mov_reg(5, 4), and_imm(5, MS_BIND),
+        ("jeq_imm", 5, 0, "mnt_check"),        # el superbloque: como siempre
+        mov_reg(5, 4), and_imm(5, MS_RDONLY),
+        ("jne_imm", 5, 0, "allow"),            # se queda (o se pone) de solo lectura
+        ldx_dw(2, 6, 8 * arg),
+        ("jeq_imm", 2, 0, "mnt_check"),
+        ldx_dw(2, 2, off["p_mnt"]),
+        ("jeq_imm", 2, 0, "mnt_check"),
+        ldx_w(3, 2, off["mnt_flags"]),
+        and_imm(3, MNT_READONLY),
+        ("jeq_imm", 3, 0, "allow"),            # no era de solo lectura: nada que quitar
+        ("ja", "mnt_check"),                   # le quitaría el solo lectura
+        "mnt_noremount",
+        mov_reg(5, 4), and_imm(5, MS_BIND),
+        ("jne_imm", 5, 0, "mnt_check"),        # un bind: pone algo encima
+        mov_reg(5, 4), and_imm(5, MS_PROPAGATION),
+        ("jne_imm", 5, 0, "allow"),            # solo la propagación
+        "mnt_check",
+    ]
+
+
 def mount_program(off: dict, protect_fd: int, state_fd: int, tries_fd: int, files_fd: int, mnts_fd: int,
-                  mntns_fd: int, arg: int) -> bytes:
+                  mntns_fd: int, arg: int, flags_arg: int | None = None) -> bytes:
     """sb_mount(dev, path, …) o move_mount(from, to): el destino (`arg`: la posición del struct path) es un inodo de
     `files` (el directorio de una unidad de Arx o sus ficheros de control: desde cualquier espacio de montajes, que un
     montaje en otro le llega por propagación) o de `mnts` (la raíz de cgroup2 y system.slice: solo desde un espacio de
     montajes de `mntns`; systemd los vuelve a montar al preparar una unidad con ProtectControlGroups=, en uno nuevo).
-    r8 = el inodo, r7 = MOUNT_MARK."""
+    r8 = el inodo, r7 = MOUNT_MARK. `flags_arg`: la posición de las banderas de sb_mount (rev-cgvista2, 4)."""
     return assemble([
         mov_reg(6, 1),
+        *_mount_flags(off, arg, flags_arg),
         ldx_dw(2, 6, 8 * arg),                 # struct path * del destino
         ("jeq_imm", 2, 0, "allow"),
         ldx_dw(2, 2, off["p_dentry"]),
@@ -1661,7 +1702,8 @@ class SelfGuard:
                             self.fds.append(self.mntns_fd)
                         fd, _log = prog_load(mount_program(self.off, self.protect_fd, self.state_fd, self.tries_fd,
                                                            self.files_fd, self.mnts_fd, self.mntns_fd,
-                                                           self.off[key + "_arg"]), self.off[key],
+                                                           self.off[key + "_arg"], self.off.get(key + "_flags_arg")),
+                                             self.off[key],
                                              b"arx_self_" + key.encode()[:6])
                         self.fds.append(fd)
                         self.fds.append(attach(fd))
