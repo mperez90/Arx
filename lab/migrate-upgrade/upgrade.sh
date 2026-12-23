@@ -425,38 +425,30 @@ check "el arranque no toma el disco: sigue sin avalar la autoprotección apagada
 check "y lo dice («el Arx instalado es el mismo»)" waitfor 120 \
     grep -q "the installed Arx is the same one" /var/lib/arx/incidents.jsonl
 
-echo "▸ el estado del gate borrado con el gate parado"
+# con la autoprotección puesta, el gate solo se para con la ventana de una cuenta; con su estado borrado, después no hay
+# códigos que la abran (lo que no se puede creer no se toma): el estado, su llave y la marca van en una sola parada
+# con TPM (ARX_MIG_TPM=1: uno simulado con swtpm), un estado que falta en una máquina que ya selló es «forged»
+GONE=gone; gate_q "(r.get('auth') or {}).get('tpm') or (r.get('auth') or {}).get('state') == 'forged'" && GONE=forged
+echo "▸ el estado del gate y su llave borrados a mano con el gate parado, y una marca de «primera vez» puesta a mano (Y1)"
 gone_alerts() { grep -c "the gate's state disappeared while the gate was not running" /var/lib/arx/incidents.jsonl \
     2>/dev/null || true; }
 BEFORE_GONE=$(gone_alerts)
-window_open 5 || bad "la ventana, con la cuenta"
-systemctl stop arx-gate
-rm -f /var/lib/arx/gate-auth.json
-systemctl start arx-gate
-window_close
-sleep 3
-check "arx-gate vuelve a arrancar sin su estado" systemctl is-active --quiet arx-gate
-gone_more() { [ "$(gone_alerts)" -gt "$BEFORE_GONE" ]; }
-check "aviso crítico de «el estado del gate desapareció»" waitfor 90 gone_more
-check "sigue sin avalar la autoprotección apagada en el disco" attest_same False
-if [ "$KERNEL" = 1 ]; then
-    check "sigue con la autoprotección en el núcleo" waitfor 20 gate_q "r.get('loaded')"
-else
-    check "sigue con la autoprotección puesta" waitfor 20 gate_q "not str(r.get('why') or '').startswith('off')"
-fi
-
-# con TPM (ARX_MIG_TPM=1: uno simulado con swtpm), un estado que falta en una máquina que ya selló es «forged»
-GONE=gone; gate_q "(r.get('auth') or {}).get('tpm') or (r.get('auth') or {}).get('state') == 'forged'" && GONE=forged
-echo "▸ el estado y su llave borrados a mano con el gate parado, y una marca de «primera vez» puesta a mano (Y1)"
 window_open 5 || bad "la ventana, con la cuenta"
 systemctl stop arx-gate
 rm -f /var/lib/arx/gate-auth.json /var/lib/arx/arx-gate-auth.tpmkey   # el estado y su llave, a mano
 printf '0.1.2\n' > /var/lib/arx/.gate-first
 systemctl start arx-gate
 window_close
-check "arx-gate arranca" waitfor 30 systemctl is-active --quiet arx-gate
+check "arx-gate vuelve a arrancar sin su estado" waitfor 30 systemctl is-active --quiet arx-gate
+gone_more() { [ "$(gone_alerts)" -gt "$BEFORE_GONE" ]; }
+check "aviso crítico de «el estado del gate desapareció»" waitfor 90 gone_more
 check "la marca no decide nada: el estado es «$GONE»" waitfor 30 gate_state "$GONE"
-check "y sigue sin avalar la autoprotección apagada en el disco" attest_same False
+check "sigue sin avalar la autoprotección apagada en el disco" attest_same False
+if [ "$KERNEL" = 1 ]; then
+    check "sigue con la autoprotección en el núcleo" waitfor 20 gate_q "r.get('loaded')"
+else
+    check "sigue con la autoprotección puesta" waitfor 20 gate_q "not str(r.get('why') or '').startswith('off')"
+fi
 rm -f /var/lib/arx/.gate-first
 
 remove_arx
