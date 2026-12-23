@@ -235,7 +235,7 @@ jobs:
           sudo apt-get install -y -q btrfs-progs e2fsprogs libcap2-bin >/dev/null
           sudo python3 lab/lim-varios/dns_lab.py "$PWD"
           sudo python3 lab/lim-varios/unit_lab.py "$PWD"
-          sudo apt-get update -qq && sudo apt-get install -y -q samba smbclient python3-impacket strace gcc gdb >/dev/null
+          sudo apt-get update -qq && sudo apt-get install -y -q samba smbclient python3-impacket >/dev/null
           sudo python3 lab/lim-varios/smbprobe_lab.py "$PWD"
       - name: Seal the private log
         id: seal

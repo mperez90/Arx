@@ -10584,8 +10584,6 @@ ES = {
         'la biblioteca {path}: {state}',
     'nothing counts while the main smbd is not trusted: {why}':
         'no cuenta nada mientras el smbd principal no sea de fiar: {why}',
-    'a main smbd started with an injected library, traced, or running code that is not from its packages could make its children count refusals for anyone':
-        'un smbd principal arrancado con una biblioteca inyectada, trazado o con código que no es de sus paquetes podría hacer que sus hijos contasen rechazos para cualquiera',
     "wait until the gate has the TPM users of now (dpkg runs it after each operation)":
         "espera a que el gate tenga los usuarios del TPM de ahora (lo ejecuta dpkg al terminar cada operación)",
     "arx: the gate did not confirm the TPM users of now in time; it keeps checking":
@@ -10614,8 +10612,6 @@ ES = {
         'usa un fichero sustituido en disco que Arx no había verificado ({path})',
     'library updated on disk, restart smbd ({path})':
         'biblioteca actualizada en disco, reinicia smbd ({path})',
-    'its code in memory was rewritten ({path}, {kb} kB)':
-        'su código en memoria fue reescrito ({path}, {kb} kB)',
     'smbd ({pid}) still uses libraries that were updated on disk: {why}':
         'smbd ({pid}) sigue usando bibliotecas que se actualizaron en disco: {why}',
     "it keeps counting Samba's refusals inside smbd; restarting smbd loads the new version":
@@ -10630,8 +10626,24 @@ ES = {
         'los rechazos de Samba no se cuentan dentro de smbd: Arx no puede leer lo que carga smbd ({pid}): {why}',
     'a security profile (such as AppArmor) for smbd that does not let root read its /proc':
         'un perfil de seguridad (como AppArmor) para smbd que no deja a root leer su /proc',
-    'process {by} opened it to read or change its memory (ptrace, process_vm_writev or /proc/<pid>/mem): nothing from it counts until smbd restarts':
-        'el proceso {by} lo abrió para leer o cambiar su memoria (ptrace, process_vm_writev o /proc/<pid>/mem): nada de él cuenta hasta que se reinicie smbd',
     'without the bpf LSM active, a change to smbd between two sweeps is not seen ({why})':
         'sin el LSM bpf activo, un cambio en smbd entre dos barridos no se ve ({why})',
+    'its code in memory was rewritten ({path}, {kb} kB): restart smbd':
+        'su código en memoria fue reescrito ({path}, {kb} kB): reinicia smbd',
+    '{comm} ({by}) opened it to read or change its memory (ptrace, process_vm_writev or /proc/<pid>/mem): nothing counts until smbd restarts':
+        '{comm} ({by}) lo abrió para leer o cambiar su memoria (ptrace, process_vm_writev o /proc/<pid>/mem): no cuenta nada hasta que se reinicie smbd',
+    '{comm} ({by}) opened it to read or change its memory (ptrace, process_vm_writev or /proc/<pid>/mem): its refusals do not count while it lives':
+        '{comm} ({by}) lo abrió para leer o cambiar su memoria (ptrace, process_vm_writev o /proc/<pid>/mem): sus rechazos no cuentan mientras viva',
+    'the map of touched smbd processes was full and {n} marks were lost: nothing counts until smbd restarts':
+        'el mapa de procesos smbd tocados se llenó y se perdieron {n} marcas: no cuenta nada hasta que se reinicie smbd',
+    '{n} more smbd processes were opened to read or change their memory in the last hour (besides {cap} already said)':
+        'otros {n} procesos smbd se abrieron para leer o cambiar su memoria en la última hora (además de los {cap} ya avisados)',
+    'so many in an hour is not someone looking at one process: restart smbd':
+        'tantos en una hora no es alguien mirando un proceso: reinicia smbd',
+    'a child smbd ({pid}) was opened to read or change its memory: {why}':
+        'un smbd hijo ({pid}) se abrió para leer o cambiar su memoria: {why}',
+    'code injected into the smbd that serves a connection could count refusals for anyone; its refusals do not count while it lives':
+        'código inyectado en el smbd que atiende una conexión podría contar rechazos para cualquiera; sus rechazos no cuentan mientras viva',
+    'a main smbd started with an injected library, traced, or running code that is not from its packages could make its children count refusals for anyone; restart smbd':
+        'un smbd principal arrancado con una biblioteca inyectada, trazado o con código que no es de sus paquetes podría hacer que sus hijos contasen rechazos para cualquiera; reinicia smbd',
 }
