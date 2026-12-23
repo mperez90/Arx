@@ -431,6 +431,23 @@ class TheLimitsItsUnitDeclares(unittest.TestCase):
                          (service.GUARD_LIMITS["memory.high"], service.GUARD_LIMITS["memory.max"],
                           service.GUARD_LIMITS["pids.max"], service.GUARD_LIMITS["memory.swap.max"]))
 
+    def test_slowed_down_by_the_kernel_is_not_hung(self):
+        from arx.modules import gate
+        self.assertFalse(gate._stuck(gate.STALL_S - 0.1, None))
+        self.assertTrue(gate._stuck(gate.STALL_S + 0.1, None))
+        self.assertFalse(gate._stuck(gate.STALL_S + 1.0, 1.0))           # frenado hace 1 s por sus topes de memoria
+        self.assertTrue(gate._stuck(gate.STALL_THROTTLED_S + 0.1, 1.0))
+        self.assertTrue(gate._stuck(gate.STALL_S + 1.0, gate.STALL_THROTTLED_S + 1))   # de hace rato: como siempre
+        self.assertLess(gate.STALL_THROTTLED_S, bpflsm.GATE_STALE_NS / 1e9)
+
+    def test_the_kernels_count_of_memory_throttling(self):
+        from arx.modules import gate
+        root, proc, cg = self.tree({})
+        self.assertIsNone(gate.throttle_mark(root, proc))
+        with open(os.path.join(cg, "memory.events"), "w") as f:
+            f.write("low 0\nhigh 7\nmax 2\noom 0\noom_kill 0\n")
+        self.assertEqual(gate.throttle_mark(root, proc), 9)
+
     def test_its_own_thread_looks_often_and_stops_with_the_gate(self):
         import threading
         from arx.modules import gate
