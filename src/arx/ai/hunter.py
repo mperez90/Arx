@@ -27,6 +27,7 @@ from arx import config, redact
 from arx.ai import dossier as dos
 from arx.i18n import lang, tr
 from arx.textio import textlines, textread
+from arx.statelock import serialized
 
 HUNT_EVERY_S = 6 * 3600
 HISTORY_DAYS = 3
@@ -261,6 +262,7 @@ def _signal_findings(h: dict, v: dict) -> list[dict]:
              "fp_key": f"ai_hunt|{user}|{key}"} for user in v["accounts"]]
 
 
+@serialized("ai_hunter")
 def hunt(cfg: dict | None, eng_factory=None, events=None, now: float | None = None) -> list[dict]:
     """Una caza. Devuelve los registros de lo que propuso el modelo y lo que se hizo con cada hipótesis."""
     from arx import engine

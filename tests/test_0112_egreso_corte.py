@@ -486,7 +486,10 @@ class Repairs(unittest.TestCase):
     def test_the_cause_is_known_although_the_sweep_put_it_back_first_or_asks_too_soon(self):
         unit = {"pid": 9, "name": "nft", "unit": "ufw.service", "cgroup": "system.slice/ufw.service"}
         tablewatch._lately.append((time.time() - tablewatch.CAUSE_S - 5, [unit]))
-        self.assertIsNone(tablewatch.cause())                                                 # de hace mucho
+        with mock.patch.object(tablewatch, "CAUSE_WAIT_S", 3.0):
+            t = time.monotonic()
+            self.assertIsNone(tablewatch.cause())                                             # de hace mucho
+            self.assertLess(time.monotonic() - t, 1)                                          # sin vigía no hay a quién esperar
         tablewatch._lately.append((time.time() - 1, [unit]))
         self.assertEqual(tablewatch.cause(), "ufw.service")
         tablewatch._lately.append((time.time(), [{"pid": 8, "name": "x", "cgroup": "user.slice/x"}]))
@@ -607,6 +610,10 @@ class Repairs(unittest.TestCase):
             self.assertLess(time.monotonic() - t, 1)
             theirs.send(message(DELTABLE, *names("arx")))
             self.assertEqual(tablewatch._late(ours), (True, []))
+            theirs.send(commit(9, "nft"))
+            theirs.send(message(DELTABLE, *names("arx")))                                      # el siguiente, aún sin quién
+            with mock.patch.object(tablewatch, "author", lambda pid, name: {"pid": pid, "name": name}):
+                self.assertEqual(tablewatch._late(ours), (True, [{"pid": 9, "name": "nft"}]))
 
     def test_without_root_or_netlink_it_stays_with_the_sweep(self):
         with mock.patch.object(tablewatch.os, "geteuid", lambda: 1000):

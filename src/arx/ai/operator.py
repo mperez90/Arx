@@ -22,11 +22,12 @@ import signal
 import threading
 import time
 
-from arx import config, kinds, redact
+from arx import config, i18n, kinds, redact
 from arx.ai import GUESTS_RULE, autonomy, corpus, decisions, dossier, fingerprint, tools, usage
 from arx.ai import privacy as priv
 from arx.ai import verdict as ver
 from arx.i18n import lang, tr
+from arx.statelock import serialized
 
 STEPS = {"crit": 8, "high": 8, "med": 6, "low": 4, "info": 2}
 REUSE_S = 24 * 3600
@@ -252,6 +253,7 @@ def _cached(bfp: str, key: str, now: float):
     return None
 
 
+@serialized("ai_operator")
 def _remember(bfp: str, key: str, v: dict, now: float, incident: str | None = None) -> None:
     data = config.read_json(_cache_path(), {}) or {}
     data[bfp] = {"key": key, "t": now, "verdict": v, **({"id": incident} if incident else {})}
@@ -607,8 +609,7 @@ def _act(a: str, j: dict, finding: dict, fp: str, cfg: dict) -> tuple[bool, str]
         return _block_ip(t.get("ip") or str(t.get("user") or "").partition("@")[2], finding, cfg)
     if a == "quarantine" and finding.get("kind") == "webshell_file":
         done, _ = response._quarantine_webshell({**(finding.get("target") or {}), "bfp": j.get("bfp")})
-        moved = tr("script moved to quarantine: {q} (arx restore puts it back)", q="\0").split("\0")[0]
-        return done.startswith(moved), done
+        return i18n.starts(done, "script moved to quarantine: {q} (arx restore puts it back)"), done
     if a == "restore":
         done = response._execute_tier2(finding)
         return not response.revert_failed(done), done

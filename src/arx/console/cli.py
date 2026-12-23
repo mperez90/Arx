@@ -63,22 +63,34 @@ def run(args: argparse.Namespace) -> int:
 
 
 # ── el host de la consola ────────────────────────────────────────────────────
+LOCK = "console-auth"   # el fichero .console-auth.lock del directorio de la consola: el mismo que toma su servidor (auth)
+
+
+def _mark_shown(base: Path) -> None:
+    """El código ya se enseñó: apuntado sobre lo que haya ahora en console.json, bajo su cerrojo."""
+    with config.locked(LOCK, where=base):
+        c = config.read_json(base / "console.json", {}) or {}
+        c["shown"] = time.time()
+        config.write_json(base / "console.json", c)
+
+
 def ensure(base: Path, hosts: list[str] | None = None, behind_tls: bool | None = None) -> tuple[dict, bool]:
     """console.json en el directorio del testigo (0600). Lo crea con un secreto TOTP nuevo si no está. Devuelve
     (config, si se acaba de crear)."""
     path = base / "console.json"
-    c = config.read_json(path, {}) or {}
-    created = not c.get("totp")
-    if created:
-        c = {"enabled": True, "totp": totp.new_secret(), "created": time.time(), "hosts": [], "behind_tls": False}
-    if hosts:
-        c["hosts"] = sorted({*c.get("hosts", []), *[h.strip() for h in hosts if h.strip()]})
-    if behind_tls is not None and behind_tls:
-        c["behind_tls"] = True
-    c["enabled"] = True
     base.mkdir(parents=True, exist_ok=True)
-    config.write_json(path, c)
-    os.chmod(path, 0o600)
+    with config.locked(LOCK, where=base):   # la consola y `arx console …`: el mismo cerrojo, en su directorio
+        c = config.read_json(path, {}) or {}
+        created = not c.get("totp")
+        if created:
+            c = {"enabled": True, "totp": totp.new_secret(), "created": time.time(), "hosts": [], "behind_tls": False}
+        if hosts:
+            c["hosts"] = sorted({*c.get("hosts", []), *[h.strip() for h in hosts if h.strip()]})
+        if behind_tls is not None and behind_tls:
+            c["behind_tls"] = True
+        c["enabled"] = True
+        config.write_json(path, c)
+        os.chmod(path, 0o600)
     return c, created
 
 
@@ -100,8 +112,7 @@ def serve(listen: str | None = None, ui: str | None = None, base: Path | None = 
     c, created = ensure(base)
     if created and sys.stdout.isatty():   # bajo systemd, nunca: el secreto acabaría en el journal
         show_code(c)
-        c["shown"] = time.time()
-        config.write_json(base / "console.json", c)
+        _mark_shown(base)
     elif created:
         print(tr("▸ console created: see its login code with  arx console init  (or a new one: arx console code "
                  "--reset)"), flush=True)
@@ -145,8 +156,7 @@ def _init(args) -> int:
     c, _created = ensure(base, args.host, args.behind_tls)
     if not c.get("shown"):
         show_code(c)
-        c["shown"] = time.time()
-        config.write_json(base / "console.json", c)
+        _mark_shown(base)
     else:
         print(tr("The login code was already shown. A new one:  arx console code --reset"))
     print(tr("  screen: http://{ui}  (only on this host: ssh -L 8446:127.0.0.1:8446 <this host>)",
@@ -239,12 +249,13 @@ def _code(args) -> int:
         return 0
     ws.drop_privileges()
     base = ws.base_dir()
-    c = config.read_json(base / "console.json", {}) or {}
-    if not c.get("enabled"):
-        print(tr("There is no console here: arx console init"))
-        return 1
-    c["totp"], c["shown"] = totp.new_secret(), time.time()
-    config.write_json(base / "console.json", c)
+    with config.locked(LOCK, where=base):
+        c = config.read_json(base / "console.json", {}) or {}
+        if not c.get("enabled"):
+            print(tr("There is no console here: arx console init"))
+            return 1
+        c["totp"], c["shown"] = totp.new_secret(), time.time()
+        config.write_json(base / "console.json", c)
     _auth().revoke(None)
     show_code(c)
     return 0

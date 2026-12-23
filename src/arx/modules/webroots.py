@@ -26,6 +26,7 @@ from arx import config
 from arx.i18n import tr
 from arx.modules import statsig
 from arx.textio import textlines
+from arx.statelock import serialized
 
 ROOTS_MAX = 16
 DIRS_MAX = 20000          # directorios por raíz que se siguen; más (un sitio enorme) se dice y se recorta
@@ -256,6 +257,7 @@ def _walk(root: str, dirs: dict, budget: list) -> list[str]:
     return changed
 
 
+@serialized("webroots", soft=True)
 def scan(web_roots: list[str] | None = None, uids: set[int] | None = None) -> list[dict]:
     """Hallazgos de scripts nuevos escritos por el servidor web. El primer recorrido de cada raíz solo siembra."""
     web_roots = roots() if web_roots is None else web_roots

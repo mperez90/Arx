@@ -27,6 +27,7 @@ from datetime import datetime
 
 from arx import config, runcmd
 from arx.i18n import tr
+from arx.statelock import serialized
 
 CHAIN = "exfil"
 WINDOW_S = 300
@@ -251,6 +252,7 @@ def step(services: dict[str, dict], counters: dict[str, int], st: dict, now: flo
     return findings
 
 
+@serialized("exfil", soft=True)
 def sweep(now: float | None = None) -> list[dict]:
     """Desde el barrido del guardián: como mucho una lectura por minuto."""
     from arx.modules import noexec, profile, response

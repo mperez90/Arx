@@ -434,9 +434,93 @@ class ProtectOn(_Env):
         ran = []
         with mock.patch.object(selfprotect.runcmd, "run", lambda argv, **kw: ran.append(argv) or
                                mock.Mock(returncode=0, stdout="")), \
-                mock.patch.object(selfprotect, "write_dropin", lambda: True), mock.patch("sys.stdout"):
+                mock.patch.object(selfprotect, "write_dropin", lambda: True), \
+                mock.patch.object(selfprotect, "_protect_in_force", lambda *a, **k: None), mock.patch("sys.stdout"):
             selfprotect.run(SimpleNamespace(protect_cmd="on", minutes=5))
         return ran
+
+    def _in_force(self, replies, lsm=True, accounts_exist=True):
+        from arx import accounts
+        asked = []
+
+        def ask(req, timeout=None):
+            asked.append(1)
+            return replies(len(asked))
+        with mock.patch.object(selfprotect, "ask_gate", ask), \
+                mock.patch.object(bpflsm, "available", lambda: (lsm, "")), \
+                mock.patch.object(accounts, "exist", lambda: accounts_exist), \
+                mock.patch.object(accounts, "gate_fix", lambda: "sudo systemctl start arx-gate"):
+            return selfprotect._protect_in_force(timeout=0.3, sleep=lambda s: None), len(asked)
+
+    def test_it_is_only_on_once_the_gate_has_it_and_the_accounts(self):
+        """Nunca un ✓ sin que el gate diga que la tiene puesta en el núcleo y, con cuentas, que ya tiene sus cuentas y
+        los secretos de sus códigos."""
+        good = {"loaded": True, "accounts": "x", "totp_wait": False}
+        self.assertEqual(self._in_force(lambda n: good if n >= 3 else {**good, "totp_wait": True}), (None, 3))
+        self.assertEqual(self._in_force(lambda n: good if n >= 2 else {**good, "loaded": False}), (None, 2))
+
+    def test_what_it_says_when_it_is_not(self):
+        why, _ = self._in_force(lambda n: {})
+        self.assertIn("no contesta", why)
+        why, _ = self._in_force(lambda n: {"loaded": False, "why": "off (arx protect on)", "why_code": "off",
+                                           "accounts": "x"})
+        self.assertIn("arx protect adopt", why)
+        why, _ = self._in_force(lambda n: {"loaded": False, "why": "OSError: no bpf", "accounts": "x"})
+        self.assertIn("no la puso en el núcleo", why)
+        why, _ = self._in_force(lambda n: {"loaded": True, "accounts": "x", "totp_wait": True, "totp_wait_why": "kernel"})
+        self.assertIn("aún está tomando", why)
+
+    def test_it_is_decided_by_the_gates_state_not_by_its_text(self):
+        """El texto del gate va en su idioma: «apagada (arx protect on)» en español. Lo decide el campo why_code, en los
+        dos idiomas."""
+        from arx import i18n
+        self.addCleanup(i18n.set_lang, None)
+        for lang in ("en", "es"):
+            i18n.set_lang(lang)
+            off = {"loaded": False, "why": i18n.tr("off (arx protect on)"), "why_code": "off", "accounts": "x"}
+            self.assertIsNotNone(self._in_force(lambda n: off, lsm=False)[0], lang)
+            self.assertIn("adopt", self._in_force(lambda n: off)[0], lang)
+
+    def test_the_code_wins_over_the_text(self):
+        off = {"loaded": False, "why": "something else", "why_code": "off", "accounts": "x"}
+        self.assertIsNotNone(self._in_force(lambda n: off, lsm=False)[0])
+        on = {"loaded": False, "why": "off (arx protect on)", "why_code": None, "accounts": "x"}
+        self.assertIsNone(self._in_force(lambda n: on, lsm=False)[0])
+
+    def test_while_it_waits_it_says_so_once(self):
+        out = []
+        replies = lambda n: {"loaded": n >= 4, "why": None, "why_code": None, "accounts": "x"}  # noqa: E731
+        with mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            self.assertIsNone(self._in_force(replies)[0])
+        self.assertEqual([line for line in out if "esperando a que el gate" in line], [
+            "  esperando a que el gate de Arx la ponga…"])
+
+    def test_a_gate_that_does_not_give_its_code_yet_is_read_in_either_language(self):
+        """Durante una actualización, el gate de antes aún no da why_code: su texto vale en inglés y en español, lo
+        escriba en el idioma que lo escriba y lo lea quien lo lea."""
+        from arx import i18n
+        self.addCleanup(i18n.set_lang, None)
+        for written in ("en", "es"):
+            i18n.set_lang(written)
+            off = {"loaded": False, "why": i18n.tr("off (arx protect on)"), "accounts": "x"}
+            for read in ("en", "es"):
+                i18n.set_lang(read)
+                self.assertIsNotNone(self._in_force(lambda n: off, lsm=False)[0], (written, read))
+        self.assertIsNone(self._in_force(lambda n: {"loaded": False, "why": None, "accounts": "x"}, lsm=False)[0])
+
+    def test_without_the_bpf_lsm_the_drop_in_level_is_enough(self):
+        self.assertEqual(self._in_force(lambda n: {"loaded": False, "why": None, "accounts": "x"}, lsm=False)[0], None)
+
+    def test_a_failed_check_is_not_a_tick(self):
+        config.write_json(config.config_path(), {})
+        out = []
+        with mock.patch.object(selfprotect.runcmd, "run", lambda argv, **kw: mock.Mock(returncode=0, stdout="")), \
+                mock.patch.object(selfprotect, "write_dropin", lambda: True), \
+                mock.patch.object(selfprotect, "_protect_in_force", lambda *a, **k: "⚠ no"), \
+                mock.patch("builtins.print", lambda *a, **k: out.append(" ".join(map(str, a)))):
+            rc = selfprotect.run(SimpleNamespace(protect_cmd="on", minutes=5))
+        self.assertEqual((rc, out[-1]), (1, "⚠ no"))
+        self.assertFalse(any(line.startswith("✓") for line in out))
 
     def test_turning_it_on_restarts_them_before_the_drop_in(self):
         ran = self.run_on({})

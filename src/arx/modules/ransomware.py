@@ -35,6 +35,7 @@ import time
 from arx.i18n import tr
 from arx.modules import fanfd, statsig
 from arx.textio import textlines
+from arx.statelock import serialized
 
 FAN_CLASS_NOTIF, FAN_CLOEXEC, FAN_NONBLOCK = 0x0, 0x1, 0x2
 FAN_CLOSE_WRITE = 0x00000008
@@ -1176,6 +1177,7 @@ def note_touched(key: str, path: str) -> None:
         e["paths"].append(path)
 
 
+@serialized("ransomware_touched", soft=True)
 def flush_touched() -> None:
     from arx import config
     with _lock:
