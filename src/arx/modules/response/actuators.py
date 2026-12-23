@@ -323,8 +323,11 @@ def _ufw_has_rule(rv: dict) -> bool | None:
 # W2/W3 (revisión de la pista de respuesta): las reglas de ufw tal como las numera (`ufw status numbered`), para no adoptar
 # una regla igual del administrador (ufw le cambia el comentario a «arx», «Rule updated», y al caducar Arx la borraría)
 # y para poner un `limit` (que también acepta) justo antes de la primera ALLOW de SSH, nunca por delante de un deny suyo
-_UFW_NUM_RE = re.compile(r"^\[\s*(\d+)\]\s+(.+?)\s{2,}(ALLOW|DENY|REJECT|LIMIT)(?:\s+(?:IN|OUT|FWD))?\s{2,}(.+?)"
+_UFW_NUM_RE = re.compile(r"^\[\s*(\d+)\]\s+(.+?)\s{2,}(ALLOW|DENY|REJECT|LIMIT)(?:\s+(IN|OUT|FWD))?\s{2,}(.+?)"
                          r"\s*(?:#\s*(.*?))?\s*$")
+
+
+_UFW_LOG_RE = re.compile(r"\s*\(log(?:-all)?\)\s*$")
 
 
 def ufw_rules() -> list[dict] | None:
@@ -339,10 +342,11 @@ def ufw_rules() -> list[dict] | None:
     for line in textlines(out):
         m = _UFW_NUM_RE.match(line.strip())
         if m:
-            to, frm = m.group(2).strip(), m.group(4).strip()
+            # Z2: «(log)» / «(log-all)» (la regla registra lo que casa) no cambia lo que la regla deja pasar
+            to, frm = m.group(2).strip(), _UFW_LOG_RE.sub("", m.group(5)).strip()
             rules.append({"n": int(m.group(1)), "to": to.replace(" (v6)", ""), "action": m.group(3),
-                          "from": frm.replace(" (v6)", ""), "comment": (m.group(5) or "").strip() or None,
-                          "v6": "(v6)" in to or "(v6)" in frm})
+                          "dir": m.group(4) or "IN", "from": frm.replace(" (v6)", ""),
+                          "comment": (m.group(6) or "").strip() or None, "v6": "(v6)" in to or "(v6)" in frm})
     return rules
 
 
@@ -355,28 +359,157 @@ def ufw_foreign_same(ip: str, port: int | None = None, rules: list | None = None
     return any(r["to"] == want_to and r["from"] == ip and r["comment"] != UFW_COMMENT for r in rules or ())
 
 
-def ufw_limit_position(ip: str, port: int, rules: list | None = None) -> int | None:
-    """W3: dónde va el `limit` de esta dirección: en el sitio de la primera ALLOW que dejaría entrar a esa dirección por
-    ese puerto (lo de antes, también un deny del administrador, sigue mandando). None si no hay ninguna: entonces SSH no
-    está abierto por ufw para ella, y un `limit` (que también acepta) lo abriría."""
+_UFW_PORTS_RE = re.compile(r"^(\d{1,5}(?::\d{1,5})?(?:,\d{1,5}(?::\d{1,5})?)*)(?:/(tcp|udp))?$")
+
+
+def _ufw_ports_hit(spec: str, port: int) -> bool | None:
+    """Y3: ¿abre `spec` («22», «22/tcp», «22,2222/tcp», «2000:3000/tcp», «53/udp») el puerto tcp `port`? None si no es
+    una lista de puertos."""
+    m = _UFW_PORTS_RE.match(spec)
+    if not m:
+        return None
+    if m.group(2) == "udp":
+        return False
+    for part in m.group(1).split(","):
+        lo, _, hi = part.partition(":")
+        if int(lo) <= port <= int(hi or lo):
+            return True
+    return False
+
+
+def _ufw_app_ports(name: str, apps: dict) -> list[str] | None:
+    """Y3: los puertos de un perfil de aplicación de ufw (`ufw app info`), o None si ufw no lo conoce."""
+    if name not in apps:
+        apps[name] = None
+        try:
+            r = runcmd.run(["ufw", "app", "info", name], capture_output=True, text=True, timeout=15)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if r.returncode == 0:
+            ports, inside = [], False
+            for line in textlines(r.stdout or ""):
+                if re.match(r"^Ports?:\s*$", line.strip()):
+                    inside = True
+                elif inside and _UFW_PORTS_RE.match(line.strip()):
+                    ports.append(line.strip())
+                elif inside and line.strip():
+                    inside = False
+            apps[name] = ports or None
+    return apps[name]
+
+
+def _ufw_net_covers(text: str, a) -> bool | None:
+    """¿Es `text` «Anywhere», una dirección o una red que contiene a `a`? None si no es ninguna de esas."""
+    if text == "Anywhere":
+        return True
+    try:
+        return a in ipaddress.ip_network(text, strict=False)
+    except ValueError:
+        return None
+
+
+def _ufw_is_net(text: str) -> bool:
+    try:
+        ipaddress.ip_network(text, strict=False)
+    except ValueError:
+        return False
+    return True
+
+
+def _ufw_app_hit(name: str, port: int, apps: dict) -> bool | None:
+    ports = _ufw_app_ports(name, apps)
+    return None if ports is None else any(_ufw_ports_hit(p, port) for p in ports)
+
+
+def _ufw_reach(rule: dict, a, port: int, apps: dict) -> str:
+    """Y3: a qué parte de las conexiones tcp de `a` a `port` llega la regla: «none», «full» (a todas), «part» (a
+    algunas: solo por una interfaz, hacia una dirección del host, desde un puerto de origen) o «unknown» (Arx no la
+    entiende)."""
+    to, frm, part = rule.get("to") or "", rule.get("from") or "", False
+    if " on " in to:
+        to, part = to.partition(" on ")[0].strip(), True
+    if " on " in frm:
+        frm, part = frm.partition(" on ")[0].strip(), True
+    # el origen: «Anywhere» o una red, quizá con su puerto de origen
+    head, _, rest = frm.partition(" ")
+    covers = _ufw_net_covers(head, a)
+    if covers is None:
+        return "unknown"
+    if not covers:
+        return "none"
+    if rest:
+        if not _UFW_PORTS_RE.match(rest.strip()):
+            return "unknown"
+        part = True
+    # el destino: «Anywhere», sus puertos, una dirección del host (con sus puertos o su perfil) o un perfil
+    if to == "Anywhere":
+        hit = True
+    elif (hit := _ufw_ports_hit(to, port)) is None:
+        head, _, rest = to.partition(" ")
+        if _ufw_is_net(head):
+            part, rest = True, rest.strip()   # solo lo que va a esa dirección del host
+            hit = True if not rest else _ufw_ports_hit(rest, port)
+            if hit is None:
+                hit = _ufw_app_hit(rest, port, apps)
+        else:
+            hit = _ufw_app_hit(to, port, apps)
+        if hit is None:
+            return "unknown"
+    if not hit:
+        return "none"
+    return "part" if part else "full"
+
+
+def ufw_limit_where(ip: str, port: int, rules: list | None = None, incoming: str | None = None,
+                    apps: dict | None = None) -> int | str | None:
+    """W3/X1/Y3: dónde va el `limit` de esta dirección y puerto tcp (un `limit` también acepta: nunca debe dejar entrar
+    lo que antes no entraba, ni quedar detrás de algo que acepte sin límite):
+      · en el sitio de la primera regla que abre ese puerto a esa dirección (ALLOW o LIMIT, también una lista, un rango,
+        una interfaz o un perfil de aplicación); lo de antes, también un deny del administrador, sigue mandando;
+      · y solo si todo lo que llega ahí acabaría aceptado: una regla que la abre entera, o la política de entrada en
+        allow, antes de cualquier deny o reject que la alcance;
+      · sin ninguna regla que la abra, con la política en allow, «end»: al final, detrás de todo lo del administrador.
+    None si no se cumple o hay una regla que Arx no entiende por medio: entonces no se pone y no se dice que frena."""
     try:
         a = ipaddress.ip_address(ip)
     except ValueError:
         return None
-    to_ok = {str(port), f"{port}/tcp", "Anywhere"} | ({"OpenSSH", "ssh", "SSH"} if port == 22 else set())
-    for r in ufw_rules() if rules is None else rules or ():
-        if r["action"] != "ALLOW" or r["v6"] != (a.version == 6):
+    rules = ufw_rules() if rules is None else rules
+    if rules is None:
+        return None
+    apps = {} if apps is None else apps
+    allow = (ufw_default_incoming() if incoming is None else incoming) == "allow"
+    mine = [r for r in rules if r.get("dir", "IN") == "IN" and r.get("v6") == (a.version == 6)]
+    reach = [(r, _ufw_reach(r, a, port, apps)) for r in mine]
+    start = next((i for i, (r, how) in enumerate(reach) if how != "none" and r["action"] in ("ALLOW", "LIMIT")), None)
+    if start is None:
+        return "end" if allow else None
+    for r, how in reach[start:]:
+        if how == "none":
             continue
-        if r["to"] not in to_ok:   # el perfil OpenSSH es el 22: no abre otro puerto
-            continue
-        frm = r["from"]
-        try:
-            covers = frm == "Anywhere" or a in ipaddress.ip_network(frm, strict=False)
-        except ValueError:
-            covers = False
-        if covers:
-            return r["n"]
-    return None
+        if how == "unknown" or r["action"] in ("DENY", "REJECT"):
+            return None
+        if how == "full":
+            return reach[start][0]["n"]
+    return reach[start][0]["n"] if allow else None
+
+
+def ufw_limit_position(ip: str, port: int, rules: list | None = None) -> int | None:
+    """La posición de ufw_limit_where sin mirar la política (como con la de entrada en deny)."""
+    where = ufw_limit_where(ip, port, rules, incoming="deny")
+    return where if isinstance(where, int) else None
+
+
+def ufw_default_incoming() -> str | None:
+    """X1: la política de entrada de ufw («allow», «deny», «reject»), de `ufw status verbose`; None si no se sabe."""
+    if not runcmd.tool("ufw"):
+        return None
+    try:
+        out = runcmd.run(["ufw", "status", "verbose"], capture_output=True, text=True, timeout=15).stdout or ""
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    m = re.search(r"^Default:\s*(allow|deny|reject)\s*\(incoming\)", out, re.M | re.I)
+    return m.group(1).lower() if m else None
 
 
 def ufw_added(r, rv: dict) -> bool:
