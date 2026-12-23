@@ -74,7 +74,10 @@ jobs:
           fi
       - name: Unit tests
         # un TMPDIR propio que se borra al terminar; falla si alguna prueba deja temporales (scripts/run_tests.py);
-        # con ARX_PRIVATE_LOG (lo pone prepare), la pública a la vista y lo privado aparte, sellado
+        # con ARX_PRIVATE_LOG (lo pone prepare), la pública a la vista y lo privado aparte, sellado; y si se salta
+        # alguna prueba pública que no está en la lista, con su porqué
+        env:
+          ARX_TESTS_SKIPS: .github/skips/test.txt
         run: python scripts/run_tests.py -v
       - name: Seal the private log
         id: seal
@@ -178,10 +181,13 @@ jobs:
             cp -r /src /home/t/arx && chown -R t /home/t/arx
             P=off; L=; [ -d /priv/tests ] && P=/priv && L=/privlogs/tests-el.log
             echo "▸ suite como usuario normal con $($PY --version)"
-            if ! su t -c "cd /home/t/arx && ARX_PRIVATE_TESTS=$P ARX_PRIVATE_LOG=$L $PY scripts/run_tests.py" > /tmp/suite.log 2>&1; then
-              # lo publico, siempre: sus FAIL/ERROR si los hay y la cola del registro aunque no haya ninguno (sin el
-              # || true, pipefail cortaba aqui cuando grep no encontraba nada); lo privado no esta: va a /privlogs
+            S=.github/skips/test.txt
+            if ! su t -c "cd /home/t/arx && ARX_PRIVATE_TESTS=$P ARX_PRIVATE_LOG=$L ARX_TESTS_SKIPS=$S $PY scripts/run_tests.py" > /tmp/suite.log 2>&1; then
+              # lo publico, siempre: sus FAIL/ERROR si los hay, lo que se salta sin estar en la lista y la cola del
+              # registro aunque no haya nada de eso (sin el || true, pipefail cortaba aqui cuando grep no encontraba
+              # nada); lo privado no esta: va a /privlogs
               grep -A30 -E "^(FAIL|ERROR):" /tmp/suite.log | head -400 || true
+              grep -A200 "se saltan sin estar en" /tmp/suite.log | grep -E "se saltan sin estar en|^    " || true
               tail -25 /tmp/suite.log
               exit 1
             fi
@@ -209,6 +215,46 @@ jobs:
           name: private-log-test-el-${{ matrix.image }}
           path: ${{ runner.temp }}/private-log.gpg
           retention-days: 7
+
+  # Lo que solo se prueba como root, contra el núcleo de verdad: lo que .github/skips/test.txt dice que «corre en el
+  # trabajo root». Como root en el runner, lo que no necesita el LSM bpf (nft, NFLOG, el congelador de cgroups,
+  # fanotify, la unidad del gate); lo que sí, en una VM Debian 13 con KVM (scripts/ci-root-vm.sh): el núcleo de Ubuntu
+  # no trae bpf en lsm= y el runner no se reinicia. Con /usr/bin/python3 (de root, en un directorio del sistema), no el
+  # de setup-python. Si se salta algo que no está en .github/skips/root.txt, falla.
+  root:
+    needs: test
+    if: github.event_name == 'workflow_dispatch' || !startsWith(github.ref_name, 'dev/')
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+      - name: Packages
+        id: packages
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -q nftables libcap2-bin util-linux openssh-client qemu-system-x86 qemu-utils \
+            cloud-image-utils >/dev/null
+          sudo useradd -m arxlimk
+          sudo useradd -m arxcobk
+      - name: As root on the runner
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
+        run: |
+          mapfile -t ids < <(sed -n 's/^\([^ #]*\)  # corre en el trabajo root$/\1/p' .github/skips/test.txt)
+          [ "${#ids[@]}" -gt 0 ]   # testigo: la lista dice qué corre aquí
+          k=()
+          for i in "${ids[@]}"; do k+=(-k "$i"); done
+          cat /sys/kernel/security/lsm
+          echo
+          sudo env ARX_TEST_REAL_NFT=1 ARX_PRIVATE_TESTS=off ARX_TESTS_SKIPS=.github/skips/root.txt \
+            /usr/bin/python3 scripts/run_tests.py -v "${k[@]}"
+      - name: As root in a Debian 13 VM (bpf in lsm=)
+        if: ${{ !cancelled() && steps.packages.outcome == 'success' }}
+        run: |
+          mapfile -t ids < <(sed -n 's/^\([^ #]*\)  # corre en el trabajo root, en su VM con bpf en lsm=$/\1/p' .github/skips/test.txt)
+          [ "${#ids[@]}" -gt 0 ]   # testigo: la lista dice qué corre aquí
+          k=()
+          for i in "${ids[@]}"; do k+=(-k "$i"); done
+          bash scripts/ci-root-vm.sh "$RUNNER_TEMP/root-vm" -v "${k[@]}"
 
   # Labs en contenedores desechables y en el runner, con lo que se instala de verdad. Solo donde importa: tardan más
   # que toda la suite.
@@ -352,7 +398,7 @@ jobs:
     # firma (SHA256SUMS.asc, 05-A1), comprobada aquí otra vez contra el llavero publicado; una candidata, sin firma
     # (la firmó una llave desechable). install.sh va como fichero de la release, con su procedencia.
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [build-package, test-el, lab, reproducible, chain, repos]
+    needs: [build-package, test-el, root, lab, reproducible, chain, repos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -528,14 +574,14 @@ jobs:
     # SHA256SUMS y el .rpm de la release (05-A1); con una RC o lanzado a mano (workflow_dispatch) se construyen, se
     # firman con una llave desechable y se verifican: un artefacto, nada público, y la llave de release nunca firma
     # código sin publicar.
-    # 05-A3: solo con la suite RHEL, el lab, la reproducibilidad y el lab de la cadena en verde. El lab solo corre en
+    # 05-A3: solo con la suite RHEL, las pruebas como root, el lab, la reproducibilidad y el lab de la cadena en verde. El lab solo corre en
     # tags y ramas feat/release: lanzado a mano en otra rama, que se haya saltado no bloquea la comprobación (nunca en
     # un tag).
-    needs: [build-package, test-el, lab, reproducible, chain]
+    needs: [build-package, test-el, root, lab, reproducible, chain]
     if: >-
       ${{ !cancelled()
       && (startsWith(github.ref, 'refs/tags/v') || github.event_name == 'workflow_dispatch')
-      && needs.build-package.result == 'success' && needs.test-el.result == 'success'
+      && needs.build-package.result == 'success' && needs.test-el.result == 'success' && needs.root.result == 'success'
       && needs.reproducible.result == 'success' && needs.chain.result == 'success'
       && (needs.lab.result == 'success' || (github.event_name == 'workflow_dispatch' && needs.lab.result == 'skipped')) }}
     runs-on: ubuntu-latest

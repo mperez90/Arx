@@ -50,7 +50,7 @@ def job_permissions(block):
 
 
 class ReleaseGates(unittest.TestCase):
-    """05-A3: nada se publica sin la suite RHEL, el lab, la reproducibilidad y el lab de la cadena."""
+    """05-A3: nada se publica sin la suite RHEL, las pruebas como root, el lab, la reproducibilidad y el lab de la cadena."""
 
     def setUp(self):
         self.ci = read(".github/workflows/ci.yml")
@@ -58,14 +58,14 @@ class ReleaseGates(unittest.TestCase):
 
     def test_release_and_repos_need_the_labs(self):
         for job in ("release", "repos"):
-            for gate in ("build-package", "test-el", "lab", "reproducible", "chain"):
+            for gate in ("build-package", "test-el", "root", "lab", "reproducible", "chain"):
                 self.assertIn(gate, needs(self.jobs[job]), (job, gate))
         self.assertIn("repos", needs(self.jobs["release"]))             # la release, después de firmar
 
     def test_the_lab_runs_on_every_tag_so_a_tag_is_never_stuck(self):
         self.assertIn("github.ref_type == 'tag'", self.jobs["lab"])
         self.assertIn('    tags: ["v*"]\n', self.ci)
-        for job in ("test-el", "reproducible", "chain", "build-package"):    # corren siempre salvo en un push a una rama dev/
+        for job in ("test-el", "root", "reproducible", "chain", "build-package"):   # siempre salvo en un push a una rama dev/
             cond = re.findall(r"(?m)^    if: (.+)$", self.jobs[job])
             self.assertIn(cond, ([], ["github.event_name == 'workflow_dispatch' || !startsWith(github.ref_name, 'dev/')"]), job)
 
@@ -87,7 +87,7 @@ class ReleaseGates(unittest.TestCase):
         self.assertIn("!cancelled()", cond)                                 # sin él, un «skipped» saltaría el job entero
         self.assertIn("needs.lab.result == 'success'", cond)
         self.assertIn("github.event_name == 'workflow_dispatch' && needs.lab.result == 'skipped'", cond)
-        for gate in ("build-package", "test-el", "reproducible", "chain"):
+        for gate in ("build-package", "test-el", "root", "reproducible", "chain"):
             self.assertIn(f"needs.{gate}.result == 'success'", cond)
 
     def test_a_stable_tag_needs_the_key_ceremony_first(self):
