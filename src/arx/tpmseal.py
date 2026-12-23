@@ -230,6 +230,18 @@ RC_WARN_TRANSIENT = frozenset({0x901, 0x902, 0x903, 0x904, 0x905, 0x906, 0x908, 
 # BAD_AUTH, 0x9A2)
 RC_FMT1_DEFINITIVE = frozenset({0x09D, 0x09F, 0x08B, 0x08E, 0x0A2})
 RETRY_BUDGET_S = 10.0      # un TPM en autoprueba (TESTING) tarda unos segundos al arrancar
+_budget = threading.local()
+
+
+def set_budget(seconds: float | None) -> None:
+    """Lo que espera, como mucho, un comando del TPM en este hilo (None: RETRY_BUDGET_S). El bucle del gate pone menos
+    que su WatchdogSec: un TPM que no contesta no lo deja sin latir."""
+    _budget.s = seconds
+
+
+def retry_budget() -> float:
+    own = getattr(_budget, "s", None)
+    return min(own, RETRY_BUDGET_S) if own is not None else RETRY_BUDGET_S
 RETRY_FIRST_S = 0.05
 
 
@@ -383,7 +395,7 @@ class _Tpm:
                 self.fd = os.open(self.device, os.O_RDWR | getattr(os, "O_CLOEXEC", 0))
                 return self
             except OSError as e:   # A1: /dev/tpm0 es exclusivo: ocupado un momento no es «no hay TPM»
-                if e.errno != errno.EBUSY or waited >= RETRY_BUDGET_S:
+                if e.errno != errno.EBUSY or waited >= retry_budget():
                     raise
             _time.sleep(delay)
             waited += delay
@@ -425,7 +437,7 @@ class _Tpm:
             try:
                 return self._run_once(cc, handles, params, names, session, attrs, pw, out_handles)
             except TPMError as e:
-                if not e.transient or waited >= RETRY_BUDGET_S:
+                if not e.transient or waited >= retry_budget():
                     raise
             _time.sleep(delay)
             waited += delay
@@ -682,7 +694,7 @@ class NVCounter:
             if len(resp) < 10:
                 raise TPMError(-1, "short response")
             _tag, size, rc = struct.unpack(">HII", resp[:10])
-            if rc_warning(rc) not in RC_WARN_TRANSIENT or waited >= RETRY_BUDGET_S:
+            if rc_warning(rc) not in RC_WARN_TRANSIENT or waited >= retry_budget():
                 return rc, resp[10:size]
             _time.sleep(delay)
             waited += delay

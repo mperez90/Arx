@@ -57,7 +57,7 @@ import sys
 import threading
 import time
 
-from arx import config, runcmd
+from arx import config, runcmd, tpmseal
 from arx.i18n import tr
 from arx.modules import procid, statsig, vitals
 from arx.textio import textlines, textread
@@ -105,6 +105,7 @@ RELEASE_BUDGET_S = 2.0         # …y lo que puede tardar en soltarlos; si no, e
 BRAKE_IDLE_S = 60.0           # rc12: sin nada frenado, el repaso completo del freno, una vez por minuto
 POLL_MS = 2000                 # los eventos despiertan al instante; esto solo marca el paso del vigía de systemd
 WATCHDOG_PING_S = 2.0          # WatchdogSec=10s: cinco avisos de margen
+LOOP_TPM_BUDGET_S = 2.0        # lo que espera al TPM cada comando en el bucle (los fallos, BUSY_TTL_S sin preguntar)
 STOP_TOTAL_S = 4.0             # pedido parar, el gate se ha ido en esto (la unidad lo promete; TimeoutStopSec=5s)
 WRITER_STOP_S = 1.0            # al parar, lo que se espera al escritor tras soltar los grupos (una vuelta: milisegundos)…
 FINAL_WRITES_S = 0.5           # …dejando esto, dentro de STOP_TOTAL_S, a lo último que escribe el hilo principal
@@ -2812,6 +2813,9 @@ def run_service(cfg: dict | None = None) -> int:
             # guarda en cuanto se pueda (la firma no quedó como guardada)
             writer.failed(e)
         _sd_notify("READY=1")
+        # A1: en el bucle, un comando del TPM espera como mucho LOOP_TPM_BUDGET_S (menos que WatchdogSec): un TPM sin
+        # sesiones libres deja su estado por comprobar, no al gate sin latir
+        tpmseal.set_budget(LOOP_TPM_BUDGET_S)
         last_mark = last_ping = last_files = last_self = time.monotonic()
         cfg_sig = _cfg_sig()
         sec = selfprofile.section   # rc12: `arx profile --gate` mide cada tramo (nada fuera de un perfilado)

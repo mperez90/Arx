@@ -133,6 +133,19 @@ class TheGateWaitingForTheTPM(_Waiting):
         self.k._recheck_auth(now=10 ** 10)
         self.assertEqual(self.k.auth_seal, "ok")        # pasado el plazo, sí
 
+    def test_a_thread_can_wait_less_for_the_tpm_than_the_others(self):
+        import threading
+        with mock.patch.object(T, "RETRY_BUDGET_S", 10.0):
+            T.set_budget(2.0)
+            self.addCleanup(T.set_budget, None)
+            got = []
+            t = threading.Thread(target=lambda: got.append(T.retry_budget()))
+            t.start()
+            t.join()
+            self.assertEqual((T.retry_budget(), got), (2.0, [10.0]))   # el del bucle del gate, solo en su hilo
+            T.set_budget(30.0)
+            self.assertEqual(T.retry_budget(), 10.0)                     # nunca más que el de siempre
+
     def test_the_watcher_waits_for_the_check_before_telling(self):
         self._restart_silent()
         t0 = time.monotonic()
