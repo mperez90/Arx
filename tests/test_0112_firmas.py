@@ -5,6 +5,8 @@
 - RSA con SHA-3 (RFC 9580, tabla 24) se comprueba con su codificación.
 - kubelet actualizado: el vigía del guardián lo sella en cuanto dpkg termina, y el gate y el guardián lo vuelven a mirar
   en cuanto cambia el sello, sin esperar a sus cachés.
+- Las llaves oficiales fijadas por el SHA-256 de su material (las de Ubuntu Pro) se cargan aunque su autofirma sea SHA-1;
+  sus subllaves, solo las fijadas igual; una firma de datos con SHA-1 no vale nunca.
 Corre con:  python -m unittest discover -s tests
 """
 import os
@@ -25,14 +27,14 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from test_0112_pkgseal_rpm_v3 import D, N, KeyRSA, _mpi, _pkt  # noqa: E402
 
-from arx import openpgp  # noqa: E402
+from arx import archivekeys, openpgp  # noqa: E402
 
 # RFC 9580, tabla 24: el DigestInfo de cada resumen con EMSA-PKCS1-v1_5
 INFOS = {"sha224": "302d300d06096086480165030402040500041c", "sha256": "3031300d060960864801650304020105000420",
          "sha384": "3041300d060960864801650304020205000430", "sha512": "3051300d060960864801650304020305000440",
          "sha3_256": "3031300d060960864801650304020805000420",
-         "sha3_512": "3051300d060960864801650304020a05000440"}
-HALGO = {"sha224": 11, "sha256": 8, "sha384": 9, "sha512": 10, "sha3_256": 12, "sha3_512": 14}
+         "sha3_512": "3051300d060960864801650304020a05000440", "sha1": "3021300906052b0e03021a05000414"}
+HALGO = {"sha224": 11, "sha256": 8, "sha384": 9, "sha512": 10, "sha3_256": 12, "sha3_512": 14, "sha1": 2}
 WHEN = 1_700_000_000
 
 
@@ -133,7 +135,7 @@ class V3OnlySha2(_Key):
             self.assertTrue(self.ok(v4(self.key, self.data, h)[0]), h)
 
     def test_a_forged_rsa_sha3_signature_is_just_invalid(self):
-        """Antes: KeyError (sin DigestInfo de SHA-3) desde verify_bytes. Ahora, una firma que no vale."""
+        """Una firma RSA con SHA-3 que no casa: no vale, sin excepción."""
         for h in ("sha3_256", "sha3_512"):
             self.assertIsNone(openpgp.verify_bytes(v4(self.key, self.data, h, forge=True)[0], self.data, self.certs))
 
@@ -146,8 +148,170 @@ class V3OnlySha2(_Key):
 
     def test_every_hash_has_its_encoding(self):
         self.assertLessEqual(set(openpgp.HASHES.values()), set(openpgp._DIGESTINFO))
-        for name, info in INFOS.items():
-            self.assertEqual(openpgp._DIGESTINFO[name].hex(), info, name)
+        for name in openpgp.HASHES.values():
+            self.assertEqual(openpgp._DIGESTINFO[name].hex(), INFOS[name], name)
+
+
+def _sub(t, v):
+    return bytes([len(v) + 1, t]) + v
+
+
+class LegacyKey:
+    """Una llave RSA de prueba con autofirmas SHA-1 (como las de Ubuntu Pro) y, si se pide, una subllave."""
+
+    def __init__(self, created=1_600_000_000, sub=None, self_hash="sha1"):
+        self.created, self.self_hash = created, self_hash
+        self.body = b"\x04" + struct.pack(">I", created) + b"\x01" + _mpi(N) + _mpi(openpgp_E())
+        self.blob = b"\x99" + struct.pack(">H", len(self.body)) + self.body
+        self.fpr = hashlib.sha1(self.blob).hexdigest().upper()
+        self.sub = sub   # (creada, capacidades, resumen de la unión, resumen de la firma cruzada)
+        if sub:
+            self.sub_body = b"\x04" + struct.pack(">I", sub[0]) + b"\x01" + _mpi(N) + _mpi(openpgp_E())
+            self.sub_blob = b"\x99" + struct.pack(">H", len(self.sub_body)) + self.sub_body
+            self.sub_fpr = hashlib.sha1(self.sub_blob).hexdigest().upper()
+
+    def _sig(self, hname, data, stype, extra=b"", unhashed=b"", fpr=None, created=None):
+        hashed = _sub(2, struct.pack(">I", created or self.created + 1)) + \
+            _sub(33, b"\x04" + bytes.fromhex(fpr or self.fpr)) + extra
+        head = bytes([4, stype, 1, HALGO[hname]]) + struct.pack(">H", len(hashed)) + hashed
+        digest = hashlib.new(hname, data + head + b"\x04\xff" + struct.pack(">I", len(head))).digest()
+        return head + struct.pack(">H", len(unhashed)) + unhashed + digest[:2] + _mpi(_rsa(hname, digest))
+
+    def keyring(self, revoke=False):
+        uid = b"Prueba de autofirma SHA-1 <p@test.invalid>"
+        out = _pkt(6, self.body)
+        if revoke:
+            out += _pkt(2, self._sig(self.self_hash, self.blob, 0x20, _sub(29, b"\x00")))
+        out += _pkt(13, uid) + _pkt(2, self._sig(self.self_hash, self.blob + b"\xb4" + struct.pack(">I", len(uid)) + uid,
+                                                 0x13, _sub(27, b"\x03")))
+        if self.sub:
+            created, flags, bind_hash, back_hash = self.sub
+            both = self.blob + self.sub_blob
+            unhashed = b""
+            if back_hash:
+                back = self._sig(back_hash, both, 0x19, fpr=self.sub_fpr, created=created + 1)
+                unhashed = bytes([255]) + struct.pack(">I", len(back) + 1) + bytes([32]) + back
+            out += _pkt(14, self.sub_body) + _pkt(2, self._sig(bind_hash, both, 0x18, _sub(27, bytes([flags])), unhashed,
+                                                               created=created + 1))
+        return out
+
+    def pin(self, sub=True, wrong=False):
+        prim = hashlib.sha256(self.blob).hexdigest().upper()
+        if wrong:
+            prim = ("0" if prim[0] != "0" else "1") + prim[1:]
+        subs = (hashlib.sha256(self.sub_blob).hexdigest().upper(),) if self.sub and sub else ()
+        return mock.patch.dict(archivekeys.MATERIAL_SHA256, {self.fpr: (prim, subs)})
+
+
+def openpgp_E():
+    from test_0112_pkgseal_rpm_v3 import E
+    return E
+
+
+class LegacySelfSigned(unittest.TestCase):
+    """Una oficial fijada por el SHA-256 de su material se carga aunque su autofirma sea SHA-1; sin ese dato, no."""
+
+    def setUp(self):
+        self.data = b"un indice firmado"
+
+    def test_not_pinned_it_does_not_load(self):
+        self.assertEqual(openpgp.read_keyring(LegacyKey().keyring()), [])
+
+    def test_pinned_it_loads_and_signs_with_sha2(self):
+        k = LegacyKey()
+        with k.pin():
+            certs = openpgp.read_keyring(k.keyring())
+        self.assertEqual([c.fpr for c in certs], [k.fpr])
+        self.assertTrue(certs[0].flags & openpgp.FLAG_SIGN)
+        self.assertIsNotNone(openpgp.verify_bytes(v4(k, self.data)[0], self.data, certs))
+
+    def test_a_data_signature_with_sha1_never(self):
+        k = LegacyKey()
+        with k.pin():
+            certs = openpgp.read_keyring(k.keyring())
+            self.assertIsNone(openpgp.verify_bytes(v4(k, self.data, "sha1")[0], self.data, certs))
+            body = next(b for t, b in openpgp.packets(v4(k, self.data, "sha1")[0]) if t == 2)
+            self.assertFalse(openpgp._check_math(openpgp.parse_signature(body), certs[0].key, self.data))
+
+    def test_another_material_with_that_fingerprint_does_not(self):
+        k = LegacyKey()
+        with k.pin(wrong=True):
+            self.assertEqual(openpgp.read_keyring(k.keyring()), [])
+
+    def test_a_sha2_self_signature_needs_no_pin(self):
+        self.assertEqual(len(openpgp.read_keyring(LegacyKey(self_hash="sha256").keyring())), 1)
+
+    def test_its_sha1_revocation_counts(self):
+        k = LegacyKey()
+        with k.pin():
+            certs = openpgp.read_keyring(k.keyring(revoke=True))
+        self.assertEqual(len(certs), 1)
+        self.assertIsNotNone(certs[0].revoked_at)
+        self.assertIsNone(openpgp.verify_bytes(v4(k, self.data, created=WHEN)[0], self.data, certs))
+
+    def test_a_subkey_counts_only_pinned_too(self):
+        k = LegacyKey(sub=(1_600_000_100, 0x0C, "sha1", None))
+        with k.pin(sub=True):
+            self.assertEqual([s.key.fpr for s in openpgp.read_keyring(k.keyring())[0].subkeys], [k.sub_fpr])
+        with k.pin(sub=False):
+            self.assertEqual(openpgp.read_keyring(k.keyring())[0].subkeys, [])
+
+    def test_a_signing_subkey_keeps_its_sha1_cross_signature_only_pinned(self):
+        k = LegacyKey(sub=(1_600_000_100, 0x02, "sha1", "sha1"))
+        with k.pin(sub=True):
+            subs = openpgp.read_keyring(k.keyring())[0].subkeys
+        self.assertTrue(subs and subs[0].flags & openpgp.FLAG_SIGN)
+        k2 = LegacyKey(sub=(1_600_000_100, 0x02, "sha256", "sha1"))   # la unión con SHA-2, la cruzada con SHA-1
+        with k2.pin(sub=False):
+            subs = openpgp.read_keyring(k2.keyring())[0].subkeys
+        self.assertEqual(len(subs), 1)
+        self.assertFalse(subs[0].flags & openpgp.FLAG_SIGN, "sin fijar, su firma cruzada SHA-1 no vale")
+        with k2.pin(sub=True):
+            subs = openpgp.read_keyring(k2.keyring())[0].subkeys
+        self.assertTrue(subs[0].flags & openpgp.FLAG_SIGN)
+
+
+VEC = os.path.join(os.path.dirname(__file__), "vectors", "ubuntu-pro")
+
+
+class UbuntuPro(unittest.TestCase):
+    """Las llaves de Ubuntu Pro (ubuntu-pro-client: autofirmas SHA-1) se cargan con sus SHA-256 de archivekeys, y los
+    InRelease de ESM que firman se verifican."""
+
+    def keys(self, name):
+        with open(os.path.join(VEC, name), "rb") as f:
+            return openpgp.read_keyring(f.read())
+
+    def test_every_pro_key_loads(self):
+        names = sorted(n for n in os.listdir(VEC) if n.endswith(".gpg"))
+        self.assertEqual(len(names), 9)
+        seen = set()
+        for n in names:
+            certs = self.keys(n)
+            self.assertEqual(len(certs), 1, n)
+            self.assertIn(certs[0].fpr, archivekeys.OFFICIAL["ubuntu"], n)
+            self.assertTrue(certs[0].flags & openpgp.FLAG_SIGN, n)
+            pin = archivekeys.MATERIAL_SHA256[certs[0].fpr]
+            self.assertEqual(sorted(openpgp.material_sha256(s.key) for s in certs[0].subkeys), sorted(pin[1]), n)
+            seen.add(certs[0].fpr)
+        self.assertEqual(seen, set(archivekeys.MATERIAL_SHA256))
+
+    def test_without_its_pin_it_does_not(self):
+        with mock.patch.dict(archivekeys.MATERIAL_SHA256, clear=True):
+            self.assertEqual(self.keys("ubuntu-pro-esm-apps.gpg"), [])
+
+    def test_esm_indexes_verify(self):
+        certs = [c for n in sorted(os.listdir(VEC)) if n.endswith(".gpg") for c in self.keys(n)]
+        for name, signer in (("esm-apps-noble-apps-security.InRelease", "E8A443CE358113D187BEE0E6AB01A101DB53907B"),
+                             ("esm-infra-noble-infra-security.InRelease", "56F7650A24C9E9ECF87C4D8D4067E40313CB4B13"),
+                             ("realtime-noble.InRelease", "08FE5643EC69FE8117B13990F6D1E58F4DCD9F91")):
+            with open(os.path.join(VEC, name), "rb") as f:
+                raw = f.read()
+            got = openpgp.verify_cleartext(raw, certs, now=1_798_100_000)
+            self.assertIsNotNone(got, name)
+            self.assertEqual(got[1].primary, signer)
+            self.assertIsNone(openpgp.verify_cleartext(raw.replace(b"Components: main", b"Components: mainx"), certs,
+                                                       now=1_798_100_000), name)
 
 
 class _SyncThread:
