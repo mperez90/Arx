@@ -10649,4 +10649,6 @@ ES = {
         "solo el gate de Arx abre las llaves con las que firma Arx (los latidos, la red, el registro de incidentes)",
     "  ⚠ the witness says it watched an earlier Arx of this server, but the gate did not accept its signature ({why})":
         "  ⚠ el testigo dice que vigiló un Arx anterior de este servidor, pero el gate no aceptó su firma ({why})",
+    "  ⓘ {n} line(s) at the end, written by other Arx commands, wait for the guardian to seal them (within a minute)":
+        "  ⓘ {n} línea(s) del final, escritas por otras órdenes de Arx, esperan a que las selle el guardián (en un minuto)",
 }

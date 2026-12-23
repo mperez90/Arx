@@ -2528,6 +2528,9 @@ class Verifier:
         self.certs_ok = 0
         self.kd2: int | None = None          # R3: la primera época con derivación v2 (la dice el sello de cada línea)
         self.remote_ep: int | None = None    # 0.1.2 (gatesign): la época cuya llave tiene el gate (verify, en local)
+        self.pending_ok = False              # y lo sin sellar del final espera al guardián (verify, en local)
+        self.waiting = 0
+        self.pending_bytes = 0               # lo que miden esas líneas sin sellar desde la última sellada
         self.remote: list = []               # sus líneas, que comprueba el gate (check_remote)
 
     def _problem(self, n: int, seq, what: str) -> None:
@@ -2616,6 +2619,7 @@ class Verifier:
             self.unsealed += 1
             self._pending += 1
             self._pending_hash.update(raw + b"\n")
+            self.pending_bytes += len(raw) + 1
             self._consume(raw)
             return
         seq, ep = chain.get("seq"), chain.get("ep")
@@ -2631,7 +2635,7 @@ class Verifier:
                                                             or chain.get("legacy_bytes") != self._all_bytes):
                 self._problem(n, seq, tr("the lines before this chain began were edited after it started"))
             self.id, self.seq, self.head, self.ep = chain["id"], -1, genesis_prev(chain["id"]), None
-            self._pending, self._pending_hash = 0, hashlib.sha256()
+            self._pending, self._pending_hash, self.pending_bytes = 0, hashlib.sha256(), 0
             self.keep = keep_genesis(chain["id"])
             if isinstance(chain.get("pk"), str):
                 if self.pk is not None and self.first_pk is not None:
@@ -2656,7 +2660,7 @@ class Verifier:
             if bound.get("n") != self._pending or bound.get("sha256") != self._pending_hash.hexdigest():
                 self._problem(n, seq, tr("{c} unsealed line(s) before this one were added, removed or changed",
                                          c=self._pending))
-            self._pending, self._pending_hash = 0, hashlib.sha256()
+            self._pending, self._pending_hash, self.pending_bytes = 0, hashlib.sha256(), 0
         if isinstance(chain.get("kd2"), int) and (self.kd2 is None or chain["kd2"] <= self.kd2):
             self.kd2 = chain["kd2"]
         key = self._key(ep)
@@ -2728,6 +2732,11 @@ class Verifier:
                 self.mac_unknown += 1
 
     def finish(self) -> None:
+        if self._pending and self.pending_ok:
+            # 0.1.2 (gatesign): con las llaves en el gate, lo que escriben otras órdenes de Arx (la CLI) va sin sellar y
+            # lo ata la siguiente línea del guardián (en el repaso de cada minuto): aún no es un problema
+            self.waiting = self._pending
+            return
         if self._pending:
             self._problem(self.lines, None, tr("{c} unsealed line(s) at the end (Arx could not seal them yet)",
                                                c=self._pending))
@@ -2738,7 +2747,8 @@ class Verifier:
                                                        "certified_to": self.certified_to, "after": self.cert_after,
                                                        "restarts": self.restarts, "certs_ok": self.certs_ok},
                 "sealed": self.sealed, "unsealed": self.unsealed, "mac_ok": self.mac_ok,
-                "mac_unverifiable": self.mac_unknown, "id": self.id, "seq": self.seq, "head": self.head,
+                "mac_unverifiable": self.mac_unknown, "waiting": self.waiting, "id": self.id, "seq": self.seq,
+                "head": self.head,
                 "ep": self.ep, "problems": self.problems, "tampers": self.tampers}
 
 
@@ -2889,6 +2899,7 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, hist
                 keys.setdefault(k[0], k[1])
         v = Verifier(keys, keys_for=keys_for)
         v.remote_ep = remote_ep
+        v.pending_ok = remote_ep is not None
         v.key_steps = sorted(steps)
         prev = None
         prev_compacted = False
@@ -2936,7 +2947,9 @@ def verify(path: Path, anchor_key: tuple | None = None, local: bool = True, hist
             rep["problems"].append({"line": rep["lines"], "seq": rep["seq"],
                                     "what": tr("the log does not end where Arx left it (seq {a}): lines were "
                                                "removed or replaced at the end", a=st.get("seq"))})
-        elif limit is not None and (ino != st.get("ino") or limit != st.get("size")):
+        elif limit is not None and (ino != st.get("ino") or limit != st.get("size") + (
+                v.pending_bytes if v.waiting else 0)):
+            # 0.1.2 (gatesign): lo que espera al guardián (sin sellar, tras lo que Arx anotó) es lo único de más
             rep["problems"].append({"line": rep["lines"], "seq": rep["seq"],
                                     "what": tr("the log file is not the one Arx left (size or inode)")})
     rep["ok"] = not rep["problems"] and not rep["tampers"] and anchor_note is None

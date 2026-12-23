@@ -319,6 +319,9 @@ def _print_verify(rep: dict) -> int:
     files = rep.get("files") or []
     if len(files) > 1:
         print(tr("  files {n}: {first} … {last}", n=len(files), first=files[0], last=files[-1]))
+    if rep.get("waiting"):
+        print(tr("  ⓘ {n} line(s) at the end, written by other Arx commands, wait for the guardian to seal them (within "
+                 "a minute)", n=rep["waiting"]))
     if rep.get("anchor_note"):
         print("  ✗ " + printable(rep["anchor_note"]))
     if rep.get("continued_from"):

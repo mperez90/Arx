@@ -213,6 +213,21 @@ class TheLogIsSealedByTheGate(_Signed):
         rep = logchain.verify(self.path)
         self.assertFalse(rep["ok"])
 
+    def test_lines_other_commands_wrote_wait_for_the_guardian(self):
+        logchain.append(self.path, {"kind": "incident", "sev": "low"})
+        logchain.append_unsealed(self.path, {"kind": "account_authorized", "sev": "info"}, "cli")
+        rep = logchain.verify(self.path)
+        self.assertTrue(rep["ok"], rep["problems"])
+        self.assertEqual(rep["waiting"], 1)
+        with mock.patch.object(config, "_degrade", [True]):
+            logchain.tick(path=self.path)          # el repaso del guardián las ata
+        rep = logchain.verify(self.path)
+        self.assertEqual((rep["ok"], rep["waiting"]), (True, 0))
+        self.assertIn(b"log_unsealed_bound", self.path.read_bytes())
+        with mock.patch.object(gatesign, "_HELD", [False]):
+            logchain.append_unsealed(self.path, {"kind": "account_authorized", "sev": "info"}, "cli")
+            self.assertFalse(logchain.verify(self.path)["ok"])   # con la llave aquí, como siempre
+
     def test_only_the_guardian_or_the_stop_of_its_unit_move_the_keys(self):
         logchain.append(self.path, {"kind": "incident", "sev": "low"})
         ep = logchain._gate_state(fresh=True)["ep"]

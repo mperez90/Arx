@@ -3077,9 +3077,9 @@ sudo arx witness verify <servidor>           # comprobar su copia del registro d
 En cada servidor a proteger:
 
 ```bash
-sudo arx witness add https://testigo:8445 --pin <sha256> --code <código>   # emparejar (lo imprime `pair`)
+sudo arx witness add https://testigo:8445 --pin <sha256> --code <código> --key <llave>   # emparejar (cuenta; lo imprime `pair`)
 sudo arx witness status                      # testigos, último latido aceptado, cuánto registro se envió
-sudo arx witness test                        # un latido ahora
+sudo arx witness test                        # un latido ahora (cuenta)
 sudo arx witness pause 30m --reason "actualizar el kernel"   # vas a parar Arx (cuenta; como mucho 24 h)
 sudo arx witness pause --end
 sudo arx witness deadman https://hc-ping.com/<uuid>          # opcional: una URL dead-man en cada latido sano
@@ -3091,6 +3091,14 @@ número que solo crece (nada se puede reenviar), el id de arranque, cuándo barr
 sensores y su modo, y la cabeza del registro de incidentes sellado. **Las líneas nuevas del registro viajan con
 él**, y lo alto o crítico sale en segundos, no al minuto siguiente. Cuando Arx se para, su último latido dice por
 qué: un reinicio, un apagado, la pausa que declaraste, su desinstalación o una parada que nadie anunció.
+
+Las llaves con las que firma Arx (el latido, la red de Arx y el registro de incidentes sellado) las tiene **el gate
+de Arx** (`arx-gate.service`): con la autoprotección puesta, el núcleo solo le deja abrirlas a él, y el gate firma
+lo que le piden el guardián, el último latido de una parada y las órdenes de arriba, cada una con el permiso de su
+cuenta. Cuando quitas Arx con el permiso de retirada (`arx authorize-upgrade --remove`), el último latido lleva ese
+permiso, firmado por el gate: el testigo avisa de la desinstalación con la cuenta que la permitió, y de una sin
+permiso en crítico. El testigo tiene su propia llave (`--key`, la imprime `arx witness pair`): si el mismo servidor
+se instala de nuevo y se empareja con él, el testigo le dice, firmado, lo que vio del Arx anterior.
 
 El testigo avisa por sus propios canales de Arx (Telegram o webhook de ese host; siempre en su journal) cuando un
 servidor **se calla** 3 minutos (parado, congelado, sin red, caído), cuando **Arx se para** sin ser un reinicio, un
