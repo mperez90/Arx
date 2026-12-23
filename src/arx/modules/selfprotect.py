@@ -497,9 +497,10 @@ def _missing_verdict() -> str:
     if verdict in ("previous", "empty"):
         nv = (tpmseal._nv_seen() or 0) if tpmseal.available() else 0
         matched, sets = _purge_handoff(nv)
-        if matched:
+        hidden = _out_of_sight_now()            # P3: uno que no se ve también cuenta como «había»
+        if matched and not hidden:
             return "empty"
-        if sets:
+        if sets or hidden:
             return "forged" if tpmseal.available() else "gone"
     elif verdict == "unavailable":
         _handoff["snapshot"] = _anchors_now()   # A1-c: lo de bpffs al arrancar, para cuando se pueda leer el contador
@@ -515,10 +516,10 @@ def _anchors_now() -> tuple:
         sets = bpflsm.secret_sets()
         entries = bpflsm.anchor_entries() if sets else []
         arx, doubt = _arx_sets_settled(sets)
-        return sets, entries, arx, _left_alone(arx + doubt)
+        return sets, entries, arx, _left_alone(arx + doubt), _out_of_sight_now()
     except Exception as _err:  # noqa: BLE001
         vitals.swallowed("selfprotect._anchors_now", _err)
-        return ["?"], None, [], []
+        return ["?"], None, [], [], False
 
 
 _handoff: dict = {"used": None}    # el traspaso de este arranque que tomó este gate (se da por usado en su conjunto)
@@ -552,6 +553,8 @@ def _purge_handoff(nv: int, seen_then: tuple | None = None) -> tuple[bool, bool]
         sets, entries = seen_then[0], seen_then[1]
         if len(seen_then) >= 4:
             arx, alone = list(seen_then[2]), list(seen_then[3])
+        if len(seen_then) >= 5 and seen_then[4]:
+            return False, True       # P3: al arrancar había uno que no se veía: ni primera vez ni traspaso
     else:
         try:
             sets = bpflsm.secret_sets()
@@ -584,6 +587,53 @@ def _arx_sets(sets) -> list:
     """pinroot (H1, A1): de los conjuntos fijados, los de Arx (_set_shape_why: sus programas, por tag, gancho y mapas).
     Un directorio con mapas sueltos, o con programas que no son los de Arx, no aporta anclas."""
     return [p for p in sets if _set_shape_why(p) is None]
+
+
+def sets_out_of_sight(sets=None, own_ids=(), tries: int = 4) -> list[list[int]]:
+    """P3 (rev-pinancla): conjuntos de los secretos que siguen en el núcleo sin directorio a la vista (sus programas
+    cargados y sus mapas, que no son los de ningún conjunto que se ve ni los de `own_ids`): lo que deja un bpffs tapado
+    por otro montaje o desmontado en vacío. Un conjunto recién quitado puede seguir cargado unos segundos (quien aún
+    tenga su descriptor): solo cuenta lo que sigue ahí tras volver a mirar con espera creciente. [ids de sus mapas]."""
+    from arx.modules import bpflsm
+    wait = 0.5
+    hidden: list[list[int]] = []
+    for i in range(max(1, tries)):
+        try:
+            loaded = bpflsm.sec_programs_loaded()
+        except OSError:
+            loaded = None
+        if not loaded:
+            return []
+        known = set(int(x) for x in own_ids)
+        for p in (bpflsm.secret_sets() if sets is None else sets):
+            with contextlib.suppress(OSError):
+                known |= {int(v) for v in set_ids(p).values()}
+        hidden = [ids for ids in loaded if ids and not set(ids) & known]
+        if not hidden or i == tries - 1:
+            return hidden
+        time.sleep(wait)
+        wait *= 2
+    return hidden
+
+
+def _out_of_sight_now() -> bool:
+    """Al arrancar, sin estado: ¿hay un conjunto que no se ve (P3), o un bpffs tapado? Entonces «había uno»."""
+    from arx.modules import bpflsm
+    try:
+        covered = bpflsm.pin_root_covered()
+    except Exception as _err:  # noqa: BLE001
+        vitals.swallowed("selfprotect._out_of_sight_now", _err)
+        covered = False
+    if covered:
+        _sight_told["start"] = "covered"
+        return True
+    if sets_out_of_sight():
+        _sight_told["start"] = "hidden"
+        return True
+    return False
+
+
+_sight_told: dict = {"start": None}
 
 
 def _arx_sets_settled(sets, tries: int = 3) -> tuple[list, list]:
@@ -3042,6 +3092,7 @@ class Keeper:
         drop = getattr(self.sec, "not_gone", None)
         if callable(drop):
             drop(bpflsm.who_key(me[0], bpflsm.ROLE_GATE, me[1]))   # P2: vivo, fuera de `gone`
+        self._sight_check()
         guard = self._live_guard()
         if guard is not None:
             want.add(guard)
@@ -3063,6 +3114,41 @@ class Keeper:
         self._kernel_record()                  # tmpleak5: un episodio de antes de tener conjunto
         if getattr(self, "_kernel_due", False):
             self._kernel_settle()
+
+    def _sight_check(self) -> None:
+        """P3 (rev-pinancla): cada SIGHT_EVERY_S, si lo que hay en /sys/fs/bpf es lo que hay en el núcleo. Un bpffs
+        tapado por otro montaje, o un conjunto cargado sin directorio a la vista (desmontado en vacío) que sigue ahí en
+        dos vueltas seguidas (uno recién quitado tarda unos segundos en irse), se dice en crítico, una vez por lo visto;
+        que donde se fijan no hay un bpffs, también (sin él, el conjunto vive solo con el gate)."""
+        from arx.modules import bpflsm
+        now = time.monotonic()
+        if now < getattr(self, "_sight_next", 0.0):
+            return
+        self._sight_next = now + SIGHT_EVERY_S
+        told = self.__dict__.setdefault("_sight_said", {})
+        try:
+            covered = bpflsm.pin_root_covered()
+            root_ok = bpflsm.pin_root_ok()
+        except Exception as _err:  # noqa: BLE001 - mirarlo nunca tumba al gate
+            vitals.swallowed("selfprotect.Keeper._sight_check", _err)
+            return
+        if covered:
+            if told.get("covered") is None:
+                told["covered"] = True
+                self._event("self_sets_out_of_sight", why="covered")
+        elif root_ok is False and os.path.isdir(bpflsm.pin_root()) and told.get("root") is None:
+            told["root"] = True
+            self._event("self_pin_root_not_bpffs", path=bpflsm.pin_root())
+        ids = getattr(self.sec, "ids", None) if self.sec is not None else None
+        own = {v for v in ids.values() if isinstance(v, int)} if isinstance(ids, dict) else set()
+        hidden = sets_out_of_sight(own_ids=own, tries=1)
+        seen = {tuple(sorted(ids)) for ids in hidden}
+        again = seen & set(getattr(self, "_sight_last", set()))
+        self._sight_last = seen
+        new = again - set(told.get("hidden") or ())
+        if new:
+            told["hidden"] = set(told.get("hidden") or ()) | new
+            self._event("self_sets_out_of_sight", why="hidden", n=len(again))
 
     def _repin(self) -> None:
         """pinroot (lab): sin fijar porque otro guardaba el sitio al crearlo (un conjunto con su «lead» vivo) o sin bpffs,
@@ -6576,6 +6662,10 @@ class Keeper:
             # W5: el estado desapareció con el gate parado (con TPM, en una máquina que ya selló: «forged»)
             early.append({"at": time.time(), "action": "self_state_gone", "file": "gate-auth.json",
                           "tpm": verdict == "forged", "while_stopped": True})
+        if _sight_told.get("start"):
+            # P3: un conjunto que sigue en el núcleo sin directorio a la vista (o un bpffs tapado por otro montaje)
+            early.append({"at": time.time(), "action": "self_sets_out_of_sight", "why": _sight_told["start"]})
+            _sight_told["start"] = None
         prepared = False
         if verdict == "key_lost":
             prepared = _reseal_prepared()
@@ -11169,6 +11259,24 @@ def findings(events: list[dict]) -> list[dict]:
                         "why": tr("it happens after removing Arx while part of it could not leave in order; the kernel "
                                   "keeps that set until the server restarts, and it denies nothing to new files"),
                         "fp_key": f"self_tamper|set_orphan|{','.join(e.get('sets') or [])}"})
+        elif a == "self_sets_out_of_sight":   # P3 (rev-pinancla)
+            covered = e.get("why") == "covered"
+            out.append({"sev": "crit", "kind": "self_tamper",
+                        "detail": tr("something is mounted over the bpffs where Arx pins the sets that guard the "
+                                     "secrets of the accounts' codes: what is below is not seen") if covered else
+                        tr("a set that guards secrets of Arx's codes is still in the kernel without its directory in "
+                           "sight (the bpffs where it was pinned was unmounted or covered)"),
+                        "why": tr("nobody does it in normal use: look at  findmnt /sys/fs/bpf  and who mounted there. "
+                                  "Arx does not take a set it cannot see, nor a first time while one is there; the way "
+                                  "out is to restart the server"),
+                        "fp_key": f"self_tamper|sets_out_of_sight|{e.get('why')}|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "self_pin_root_not_bpffs":
+            out.append({"sev": "high", "kind": "self_tamper",
+                        "detail": tr("there is no bpffs at {path}: Arx's gate keeps the secrets of the accounts' codes "
+                                     "guarded in the kernel only while it runs", path=e.get("path") or "/sys/fs/bpf"),
+                        "why": tr("mount it there (systemd does it at boot:  mount -t bpf bpf /sys/fs/bpf ); the gate "
+                                  "pins its set by itself as soon as it is there"),
+                        "fp_key": f"self_tamper|pin_root|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_totp_key_pending":   # lab de pinroot: con TPM, nunca en claro
             denied = e.get("why") == "denied"
             out.append({"sev": "high", "kind": "self_tamper",
@@ -12861,6 +12969,7 @@ LEAVE_GUARD_WAIT_S = 1.0       # el gate que se va: lo más que espera a ver al 
 REPIN_FIRST_S, REPIN_MAX_S = 30.0, 600.0   # pinroot: volver a intentar fijar el conjunto (el doble cada vez, con tope)
 TOTP_KEY_RETRY_S, TOTP_KEY_RETRY_MAX_S = 2.0, 60.0   # la llave de datos con TPM: otra vez, el doble cada vez, con tope
 RECORD_RETRY_S = 10.0          # P1: anotar el conjunto en el estado del disco, otra vez si no quedó
+SIGHT_EVERY_S = 60.0           # P3: lo que hay en /sys/fs/bpf frente a lo que hay en el núcleo
 
 
 def _guard_in_sets(pid: int, start: int) -> bool | None:

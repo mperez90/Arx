@@ -1147,9 +1147,13 @@ class TheHandoffAsItWasAtStart(unittest.TestCase):
                 mock.patch.object(bpflsm, "anchor_entries", lambda root=None: []), \
                 mock.patch.object(selfprotect, "_set_shape_why", lambda p, who_ino=None: None), \
                 mock.patch.object(selfprotect, "_set_occupied", lambda p: p == self.O), \
-                mock.patch.object(selfprotect, "_set_holder", lambda p: "none"):
-            sets, entries, arx, alone = selfprotect._anchors_now()
-        self.assertEqual((sets, entries, arx, alone), ([self.H, self.O], [], [self.H, self.O], [self.O]))
+                mock.patch.object(selfprotect, "_set_holder", lambda p: "none"), \
+                mock.patch.object(selfprotect, "_out_of_sight_now", lambda: False):
+            sets, entries, arx, alone, hidden = selfprotect._anchors_now()
+        self.assertEqual((sets, entries, arx, alone, hidden), ([self.H, self.O], [], [self.H, self.O], [self.O], False))
+
+    def test_one_out_of_sight_at_start_is_neither_a_first_time_nor_a_handoff(self):
+        self.assertEqual(self.purge(([self.H], [self.entry()], [self.H], [], True)), (False, True))
 
     def purge(self, snapshot):
         nv = 3
@@ -1171,6 +1175,124 @@ class TheHandoffAsItWasAtStart(unittest.TestCase):
 
     def test_an_old_snapshot_without_them_looks_now(self):
         self.assertEqual(self.purge(([self.H], [self.entry()])), (False, True), "sin la foto, lo de ahora")
+
+
+class WhatIsInTheKernelAndNotInSight(unittest.TestCase):
+    """P3 (rev-pinancla): un bpffs tapado por otro montaje, o un conjunto que sigue cargado sin directorio a la vista,
+    cuenta como «había uno» al arrancar y se dice en crítico. No se arregla negando montajes."""
+
+    def mountinfo(self, *mounts):
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(__import__("shutil").rmtree, tmp, True)
+        path = os.path.join(tmp, "mountinfo")
+        with open(path, "w") as f:
+            for i, (point, fstype) in enumerate(mounts):
+                f.write(f"{20 + i} 1 0:{i} / {point} rw,relatime shared:{i} - {fstype} {fstype} rw\n")
+        return path
+
+    def test_a_bpffs_covered_by_a_later_mount(self):
+        cov = bpflsm.pin_root_covered
+        self.assertFalse(cov("/sys/fs/bpf", self.mountinfo(("/sys", "sysfs"), ("/sys/fs/bpf", "bpf"))))
+        self.assertTrue(cov("/sys/fs/bpf", self.mountinfo(("/sys/fs/bpf", "bpf"), ("/sys/fs/bpf", "tmpfs"))))
+        self.assertTrue(cov("/sys/fs/bpf", self.mountinfo(("/sys/fs/bpf", "bpf"), ("/sys/fs", "tmpfs"))), "un padre")
+        self.assertFalse(cov("/sys/fs/bpf", self.mountinfo(("/sys/fs", "tmpfs"), ("/sys/fs/bpf", "bpf"))),
+                         "lo de debajo era otra cosa: el bpffs va encima")
+        self.assertFalse(cov("/sys/fs/bpf", self.mountinfo(("/sys/fs/bpf", "bpf"), ("/sys/fs/bpfx", "tmpfs"))))
+        self.assertFalse(cov("/sys/fs/bpf", "/nonexistent/mountinfo"))
+
+    def test_the_programs_of_the_sets_loaded_in_the_kernel(self):
+        progs = {5: (b"arx_sec_open", [11, 12]), 6: (b"arx_sec_kill", [11]), 9: (b"arx_sec_open", [21, 22])}
+        ids = sorted(progs)
+
+        def next_id(cmd, cur):
+            later = [i for i in ids if i > cur]
+            return later[0] if later else None
+
+        def info(fd, size=88):
+            buf = bytearray(size)
+            buf[64:64 + len(progs[fd][0])] = progs[fd][0]
+            return bytes(buf)
+        with mock.patch.object(bpflsm, "next_id", next_id), \
+                mock.patch.object(bpflsm, "_sys", lambda cmd, attr: struct.unpack_from("<I", attr, 0)[0]), \
+                mock.patch.object(bpflsm, "obj_info", info), \
+                mock.patch.object(bpflsm, "prog_map_ids", lambda fd, limit=16: progs[fd][1]), \
+                mock.patch.object(bpflsm.os, "close", lambda fd: None):
+            self.assertEqual(bpflsm.sec_programs_loaded(), [[11, 12], [21, 22]])
+        with mock.patch.object(bpflsm, "next_id", mock.Mock(side_effect=bpflsm.BpfError(22, "EINVAL"))):
+            self.assertIsNone(bpflsm.sec_programs_loaded(), "un núcleo que no enumera")
+
+    def out_of_sight(self, loaded, visible, own=(), tries=4):
+        answers = list(loaded)
+        with mock.patch.object(bpflsm, "sec_programs_loaded", lambda: answers.pop(0) if len(answers) > 1 else answers[0]), \
+                mock.patch.object(bpflsm, "secret_sets", lambda root=None: list(visible)), \
+                mock.patch.object(selfprotect, "set_ids", lambda p: visible[p]), \
+                mock.patch.object(selfprotect.time, "sleep", lambda s: None):
+            return selfprotect.sets_out_of_sight(own_ids=own, tries=tries)
+
+    def test_a_set_with_no_directory_in_sight(self):
+        vis = {"/sys/fs/bpf/arx-sec-1": {"who": 11, "files": 12}}
+        self.assertEqual(self.out_of_sight([[[11, 12], [21, 22]]], vis), [[21, 22]])
+        self.assertEqual(self.out_of_sight([[[11, 12], [21, 22]]], vis, own=(21,)), [], "el propio, sin fijar")
+        self.assertEqual(self.out_of_sight([[[11, 12]]], vis), [])
+        self.assertEqual(self.out_of_sight([None], vis), [])
+
+    def test_one_just_taken_away_is_not_counted(self):
+        vis = {"/sys/fs/bpf/arx-sec-1": {"who": 11}}
+        self.assertEqual(self.out_of_sight([[[11], [21]], [[11], [21]], [[11]]], vis), [],
+                         "seguía cargado unos segundos y se fue")
+        self.assertEqual(self.out_of_sight([[[11], [21]]] * 4, vis), [[21]])
+
+    def test_at_start_it_is_not_a_first_time(self):
+        from arx import tpmseal
+        for hidden, want in ((False, "empty"), (True, "gone")):
+            told = dict(selfprotect._sight_told)
+            self.addCleanup(selfprotect._sight_told.update, told)
+            with mock.patch.object(tpmseal, "state_missing", lambda name: "empty"), \
+                    mock.patch.object(tpmseal, "available", lambda: False), \
+                    mock.patch.object(selfprotect, "_state_traces", lambda: False), \
+                    mock.patch.object(selfprotect, "_purge_handoff", lambda nv, seen_then=None: (False, False)), \
+                    mock.patch.object(bpflsm, "pin_root_covered", lambda root=None: False), \
+                    mock.patch.object(selfprotect, "sets_out_of_sight", lambda **kw: [[21]] if hidden else []):
+                self.assertEqual(selfprotect._missing_verdict(), want, hidden)
+            self.assertEqual(selfprotect._sight_told["start"], "hidden" if hidden else None)
+            selfprotect._sight_told["start"] = None
+
+    def keeper(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lock, k.events = __import__("threading").Lock(), []
+        k.sec = mock.Mock(ids={"who": 11})
+        return k
+
+    def sight(self, k, clock, hidden, covered=False, root_ok=True):
+        with mock.patch.object(selfprotect.time, "monotonic", lambda: clock), \
+                mock.patch.object(bpflsm, "pin_root_covered", lambda root=None: covered), \
+                mock.patch.object(bpflsm, "pin_root_ok", lambda root=None: root_ok), \
+                mock.patch.object(selfprotect.os.path, "isdir", lambda p: True), \
+                mock.patch.object(selfprotect, "sets_out_of_sight", lambda own_ids=(), tries=4: hidden):
+            k._sight_check()
+
+    def test_the_gate_says_it_when_it_stays_two_passes(self):
+        k = self.keeper()
+        self.sight(k, 1000.0, [[21]])
+        self.assertEqual(k.events, [], "una vez: puede ser uno recién quitado")
+        self.sight(k, 1010.0, [[21]])
+        self.assertEqual(k.events, [], "antes de SIGHT_EVERY_S no se mira")
+        self.sight(k, 1000.0 + selfprotect.SIGHT_EVERY_S + 1, [[21]])
+        self.assertEqual([(e["action"], e["why"]) for e in k.events], [("self_sets_out_of_sight", "hidden")])
+        self.sight(k, 1000.0 + 3 * selfprotect.SIGHT_EVERY_S, [[21]])
+        self.assertEqual(len(k.events), 1, "una vez por lo visto")
+        got = selfprotect.findings([dict(k.events[0], at=1.0)])
+        self.assertEqual(got[0]["sev"], "crit")
+        self.assertIn("findmnt /sys/fs/bpf", got[0]["why"])
+
+    def test_a_covered_bpffs_and_a_missing_one_are_said(self):
+        k = self.keeper()
+        self.sight(k, 1000.0, [], covered=True)
+        self.assertEqual(k.events[0]["why"], "covered")
+        k = self.keeper()
+        self.sight(k, 1000.0, [], root_ok=False)
+        self.assertEqual(k.events[0]["action"], "self_pin_root_not_bpffs")
+        self.assertEqual(selfprotect.findings([dict(k.events[0], at=1.0)])[0]["sev"], "high")
 
 
 class TheGateTriesToPinItAgain(unittest.TestCase):

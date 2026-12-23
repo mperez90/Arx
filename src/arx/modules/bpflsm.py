@@ -2693,6 +2693,62 @@ def link_program(lfd: int) -> tuple[int, bytes, bytes]:
 PROG_INFO_SIZE = 232     # bpf_prog_info hasta attach_btf_id (offset 224)
 
 
+BPF_PROG_GET_NEXT_ID = 11
+SEC_OPEN_NAME = b"arx_sec_open"     # el programa que lleva todo conjunto de los secretos, de cualquier versión
+
+
+def sec_programs_loaded(limit: int = 8192) -> list[list[int]] | None:
+    """P3 (rev-pinancla): de los programas del núcleo, los «arx_sec_open» (uno por conjunto de los secretos, esté o no
+    su directorio a la vista): los ids de los mapas de cada uno. None si este núcleo no enumera (o no deja mirarlos)."""
+    out: list[list[int]] = []
+    cur = 0
+    for _ in range(limit):
+        try:
+            nxt = next_id(BPF_PROG_GET_NEXT_ID, cur)
+        except BpfError:
+            return None
+        if nxt is None:
+            return out
+        cur = nxt
+        try:
+            pfd = _sys(BPF_PROG_GET_FD_BY_ID, _attr([(0, "I", nxt)]))
+        except BpfError:
+            continue                  # ya no está, o no es de mirar: no es uno de Arx que se pueda decir
+        try:
+            info = obj_info(pfd, PROG_INFO_SIZE)
+            if bytes(info[64:80]).split(b"\0")[0] == SEC_OPEN_NAME:
+                out.append(prog_map_ids(pfd))
+        except BpfError:
+            continue
+        finally:
+            os.close(pfd)
+    return out
+
+
+def pin_root_covered(root: str | None = None, mountinfo: str = "/proc/self/mountinfo") -> bool:
+    """P3: ¿hay un bpffs montado en `root` que otra cosa tapa (montada después en ese sitio o en uno de sus padres)? Lo
+    de debajo no se ve: un conjunto puede seguir ahí sin directorio a la vista."""
+    root = os.path.normpath(root or pin_root())
+    try:
+        with open(mountinfo, encoding="utf-8", errors="replace", newline="\n") as f:
+            lines = f.read().splitlines()
+    except OSError:
+        return False
+    bpf_seen = False
+    for line in lines:
+        left, _, right = line.partition(" - ")
+        parts, rparts = left.split(), right.split()
+        if len(parts) < 5 or not rparts:
+            continue
+        point = parts[4].replace("\\040", " ")
+        if point == root and rparts[0] == "bpf":
+            bpf_seen = True
+            continue
+        if bpf_seen and (point == root or root.startswith(point.rstrip("/") + "/")):
+            return True               # montado después, en ese sitio o encima de un padre
+    return False
+
+
 def prog_tag(pinfo: bytes) -> bytes:
     """bpf_prog_info.tag: el resumen de las instrucciones que calcula el núcleo (con las referencias a mapas puestas a
     cero: el mismo programa con otros mapas da el mismo)."""

@@ -10015,6 +10015,16 @@ ES = {
         "al gate de Arx le pasaron un conjunto que no es el anotado en su estado sellado para este arranque ({path}: {why}): lo soltó y guarda los secretos de los códigos en el suyo",
     "only the set the gate made in this boot is handed over; look at who made that one:  ls -l /sys/fs/bpf":
         "solo se pasa el conjunto que hizo el gate en este arranque; mira quién hizo ese:  ls -l /sys/fs/bpf",
+    "something is mounted over the bpffs where Arx pins the sets that guard the secrets of the accounts' codes: what is below is not seen":
+        "hay algo montado encima del bpffs donde Arx fija los conjuntos que guardan los secretos de los códigos de las cuentas: lo de debajo no se ve",
+    "a set that guards secrets of Arx's codes is still in the kernel without its directory in sight (the bpffs where it was pinned was unmounted or covered)":
+        "un conjunto que guarda secretos de los códigos de Arx sigue en el núcleo sin su directorio a la vista (el bpffs donde se fijó se desmontó o se tapó)",
+    "nobody does it in normal use: look at  findmnt /sys/fs/bpf  and who mounted there. Arx does not take a set it cannot see, nor a first time while one is there; the way out is to restart the server":
+        "nadie lo hace en uso normal: mira  findmnt /sys/fs/bpf  y quién montó ahí. Arx no toma un conjunto que no ve, ni una primera vez mientras haya uno; la salida es reiniciar el servidor",
+    "there is no bpffs at {path}: Arx's gate keeps the secrets of the accounts' codes guarded in the kernel only while it runs":
+        "no hay un bpffs en {path}: el gate de Arx guarda en el núcleo los secretos de los códigos de las cuentas solo mientras funciona",
+    "mount it there (systemd does it at boot:  mount -t bpf bpf /sys/fs/bpf ); the gate pins its set by itself as soon as it is there":
+        "móntalo ahí (systemd lo hace al arrancar:  mount -t bpf bpf /sys/fs/bpf ); el gate fija su conjunto solo en cuanto esté",
     "▸ gate: the key of the code secrets is sealed with the TPM: their file is written encrypted":
         "▸ gate: la llave de los secretos de los códigos está sellada con el TPM: su fichero se escribe cifrado",
     "Arx's gate does not write the secrets of the accounts' codes until the TPM seals their key: {why}; they are never written unencrypted":
