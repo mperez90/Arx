@@ -329,7 +329,7 @@ def header_verified(h, certs: list | None = None):
     v = None
     if not stored or stored == digest:   # el resumen que guardó rpm, si lo hay, tiene que ser el de esta región
         for sig in sigs:
-            v = openpgp.verify_bytes(sig, region, certs)
+            v = openpgp.verify_bytes(sig, region, certs, v3=True)   # rpm acepta las v3 RSA (pkgs.k8s.io)
             if v is not None:
                 break
     if len(_verified_cache) >= VERIFIED_CACHE_MAX:
