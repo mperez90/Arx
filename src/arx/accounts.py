@@ -49,6 +49,8 @@ PW_MIN, PW_MAX = 12, 128
 DISPLAY_MAX = 64
 TOTP_FAILS_MAX = 5   # intentos de un código de alta antes de anular la invitación
 LOCAL = "local"      # el canal de la terminal del servidor (root): su propio contador, sin tope duro
+UNKNOWN = "unknown"  # todo canal que el gate no reconoce: un solo contador para todos, con el tope de los remotos
+FAILS_MAX = 64       # canales con contador propio por cuenta; los que pasen de ahí, al de los no reconocidos
 SEED_WORDS = 12
 TRANSFER_TTL_S = 24 * 3600
 EMERGENCY_WAIT_S = 72 * 3600
@@ -594,6 +596,10 @@ def check_code(name: str, code: str, now: float | None = None, channel: str = LO
         block = throttle.blocked(e, now, hard=channel != LOCAL) or _mem_blocked(name, channel, now)
         if block:
             return _blocked_text(name, channel, block)
+        if not _secret_of(name):
+            # sin el secreto de su código aquí (lo tiene el gate, que no contesta como verificador): nada que comprobar
+            # ni que contar como fallo; se dice qué falta y la orden que lo arregla
+            return _gate_why(name, channel, {"ok": False, "why": "secret_absent"})
         counter = totp.counter_for(str(code or "").strip(), _secret_of(name), now)
         if counter is not None and counter <= max(int(a.get("totp_counter", -1)), _mem_used(name), _boot_counter(now)):
             # revisión O7: dos órdenes en la misma ventana de 30 s; no es un fallo. Revisión B1: tampoco vale un código
@@ -881,6 +887,29 @@ def warning(cfg: dict | None = None) -> str | None:
 
 # ── canales: Telegram y la consola hablan como UNA cuenta ────────────────────
 CHANNELS = ("telegram", "console")
+# T1: en un grupo de Telegram manda cada persona con SU cuenta: el canal «telegram:<su id de Telegram>», ligado como los
+# otros a un subadmin activo (y en la foto del gate). El chat privado sigue siendo «telegram».
+TG_PERSON = re.compile(r"telegram:[1-9][0-9]{0,19}")
+TG_SERVICE_IDS = frozenset({"1087968824", "136817688", "777000"})   # el administrador anónimo, un canal, Telegram
+
+
+def is_channel(channel: str) -> bool:
+    """¿Es un canal que se liga a una cuenta (Telegram, la consola, o una persona de Telegram)?"""
+    return channel in CHANNELS or bool(TG_PERSON.fullmatch(str(channel)))
+
+
+def person_channels(doc: dict, name: str) -> set[str]:
+    """Los canales de persona de Telegram («telegram:<id>») ligados a esa cuenta en un documento de cuentas."""
+    return {str(c) for c, n in ((doc or {}).get("channels") or {}).items() if n == name and TG_PERSON.fullmatch(str(c))}
+
+
+def telegram_people() -> dict[str, str]:
+    """T1: {id de Telegram: cuenta} de las personas ligadas a su propia cuenta (subadmin activo)."""
+    out = {}
+    for ch in ((load().get("channels") or {}) if exist() else {}):
+        if TG_PERSON.fullmatch(str(ch)) and (name := channel_account(ch)):
+            out[ch.partition(":")[2]] = name
+    return out
 
 
 def channel_account(channel: str) -> str | None:
@@ -908,8 +937,11 @@ def channel_hint(channel: str) -> str:
 def bind_channel(channel: str, name: str) -> tuple[bool, str]:
     """Liga el canal a una cuenta activa. Quien lo pide ya pasó `authorize("configure", …)`. 0.1.2 (01-M2): solo a un
     subadmin (una cuenta dedicada al canal, con los permisos justos), nunca al superadmin ni a un admin."""
-    if channel not in CHANNELS:
+    if not is_channel(channel):
         return False, tr("unknown channel {c} (telegram or console)", c=channel)
+    if TG_PERSON.fullmatch(channel) and channel.partition(":")[2] in TG_SERVICE_IDS:
+        return False, tr("{p} is a Telegram service account (an anonymous administrator, a channel or Telegram "
+                         "itself), not a person: it never gives orders to Arx", p=channel.partition(":")[2])
     with config.locked("accounts"):
         d = load()
         a = d["accounts"].get(name)
@@ -925,6 +957,22 @@ def bind_channel(channel: str, name: str) -> tuple[bool, str]:
     _record("account_channel", "med", tr("{c} now acts as the account {name}", c=channel, name=name),
             account=name, channel=channel)
     return True, tr("{c} now acts as the account {name}: its codes and its permissions.", c=channel, name=name)
+
+
+def unbind_channel(channel: str) -> tuple[bool, str]:
+    """T1: deshace la ligadura de un canal (lo que quita no pide más que quien lo pide ya pasó «configure»)."""
+    if not is_channel(channel):
+        return False, tr("unknown channel {c} (telegram or console)", c=channel)
+    with config.locked("accounts"):
+        d = load()
+        if channel not in (d.get("channels") or {}):
+            return True, tr("{c} was not linked to any account", c=channel)
+        name = d["channels"].pop(channel)
+        _save(d)
+        announce("accounts", [])
+    _record("account_channel", "med", tr("{c} no longer acts as the account {name}", c=channel, name=name),
+            account=name, channel=channel)
+    return True, tr("{c} no longer acts as the account {name}.", c=channel, name=name)
 
 
 def channel_check(channel: str, perm: str, code: str | None = None, now: float | None = None) -> tuple[str | None, str | None]:
@@ -1827,8 +1875,12 @@ def _gate_why(name: str, channel: str, r: dict | None) -> str:
         return tr("Arx's gate did not answer: nothing was authorized (is arx-gate running?  systemctl status arx-gate)")
     why = r.get("why")
     if why in ("locked", "closed"):
-        return _blocked_text(name, _channel_kind(channel), ("closed" if why == "closed" else "wait",
-                                                              int(r.get("wait") or 1)))
+        return _blocked_text(name, _channel_kind(r.get("channel") or channel),
+                             ("closed" if why == "closed" else "wait", int(r.get("wait") or 1)))
+    if why == "channel":
+        return tr("Arx's gate does not see this request come from {channel}, so it did not check the code. If Arx has "
+                  "just started, try again in a few seconds; for arx remote, check on the server that the device is "
+                  "enrolled, active and of this account:  sudo arx remote status", channel=_channel_kind(channel))
     if why == "account":
         return tr("unknown or disabled account, or it has no permission for this")
     if why == "used":
@@ -1843,6 +1895,17 @@ def _gate_why(name: str, channel: str, r: dict | None) -> str:
                   "again and sign the new challenge")
     if why == "shutting_down":
         return tr("a shutdown is in progress: Arx's gate takes codes again when it ends or is cancelled")
+    if why == "pending":
+        return tr("Arx's gate does not have the code of {name} yet (it is still taking the accounts' secrets): nothing "
+                  "was counted against the account; try again in a few seconds. If it lasts:  sudo arx protect status",
+                  name=name)
+    if why == "secret_missing":
+        return tr("Arx's gate does not have the code secret of {name} and something keeps it from taking it: nothing "
+                  "was counted against the account. Look at  sudo arx protect status  and  journalctl -u arx-gate",
+                  name=name)
+    if why == "secret_absent":
+        return tr("the code secret of {name} is not here (Arx's gate keeps it and it does not answer): {fix}  ·  if it "
+                  "is lost:  sudo arx account recover {name}", name=name, fix=gate_fix())
     if why == "disk_away":
         return tr("Arx's state directory is not mounted: Arx's gate takes codes again as soon as it is mounted (for "
                   "example:  sudo mount -a)")
@@ -2095,7 +2158,7 @@ def authorize(perm: str, action: str, *, ask=None, ask_secret=None, name: str | 
     if not exist():
         cfg = config.load_config()
         if not cfg.get("auth_word"):
-            print(tr("No authorization word configured. Run:  arx setup"))
+            print(tr("⛔ This needs an Arx account and there is none yet: create it first:  sudo arx setup"))
             return None
         if not config.verify_word(ask_secret(tr("Authorization word: ")), cfg.get("auth_word", {})):
             print(tr("Wrong word. Nothing was done."))
@@ -2329,8 +2392,62 @@ CODE_ONLY_REMOTE = ("read", "operate")
 _REMOTE_CHANNEL = re.compile(r"remote:[0-9a-f]{8}")
 
 
+def channel_of(said) -> str:
+    """El canal que nombra una petición, con la forma de uno de los que hay (la terminal, Telegram, una persona de
+    Telegram «telegram:<id>», la consola o un equipo de `arx remote`); lo demás, UNKNOWN. Quién puede decir cada uno lo
+    decide el gate (selfprotect.Keeper._channel)."""
+    c = str(said or LOCAL)[:40]
+    return c if c in (LOCAL, *CHANNELS) or _REMOTE_CHANNEL.fullmatch(c) or TG_PERSON.fullmatch(c) else UNKNOWN
+
+
+def is_telegram(channel: str) -> bool:
+    """¿Es un canal de Telegram (el chat privado o una persona de un grupo)?"""
+    return channel == "telegram" or bool(TG_PERSON.fullmatch(str(channel)))
+
+
+def _telegram_window(box: dict, now: float) -> dict:
+    """Los canales de Telegram de una cuenta como uno solo: sus fallos recientes, sumados; la racha y la espera, las
+    mayores (los no reconocidos van aparte)."""
+    total: dict = {}
+    for c, e in box.items():
+        if is_telegram(c) and isinstance(e, dict):
+            throttle.join(total, e, now)
+    return total
+
+
+def _fails_entry(box: dict, channel: str, now: float) -> dict:
+    """El contador de ese canal en los de una cuenta (`box`), nuevo si no lo había. Con FAILS_MAX, sobran primero los que
+    no llevan ningún fallo reciente ni una espera; si aun así no cabe, el de los no reconocidos."""
+    if channel not in box and len(box) >= FAILS_MAX:
+        for c in [c for c, e in box.items() if not isinstance(e, dict)
+                  or not (throttle.recent(e, now) or throttle.blocked(e, now))]:
+            box.pop(c, None)
+        if len(box) >= FAILS_MAX:
+            channel = UNKNOWN
+    e = box.get(channel) if isinstance(box.get(channel), dict) else {}
+    box[channel] = e
+    return e
+
+
+def tidy_fails(state: dict, known, now: float | None = None) -> bool:
+    """Los contadores de canales que no son de los de esa cuenta (`known(cuenta)`: sus canales) pasan al de los no
+    reconocidos: los días, sumados (hasta el tope); la racha y la espera, la mayor. Los de sus canales no se tocan.
+    True si cambió algo."""
+    now = _now() if now is None else now
+    changed = False
+    for name, box in (state.get("fails") or {}).items():
+        if not isinstance(box, dict):
+            continue
+        keep = set(known(name)) | {LOCAL, UNKNOWN}
+        for c in [c for c in box if c not in keep]:
+            e, changed = box.pop(c), True
+            if isinstance(e, dict):
+                throttle.join(box.setdefault(UNKNOWN, {}), e, now)
+    return changed
+
+
 def _code_only_allowed(snap: dict, a: dict, name: str, perm: str, channel: str) -> bool:
-    if channel in CHANNELS:
+    if is_channel(channel):
         return ((snap.get("doc") or {}).get("channels") or {}).get(channel) == name and a.get("role") == "subadmin" \
             and a.get("status") == "active" and perm in perms_of(a) and not needs_key(a, perm)
     if _REMOTE_CHANNEL.fullmatch(channel):
@@ -2345,7 +2462,10 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
     """La comprobación de una credencial contra la foto. `req`: account, perm, channel, action y lo escrito (key +
     code, o key + sig + nonce; con mode «code», solo el código; con perm «self», el código de alta o la semilla).
     Devuelve (None, {factor, pw, action, …}) si vale; si no, («account» | «denied» | «used» | «challenge» | «locked» |
-    «closed», {wait}).
+    «closed» | «channel», {wait}).
+
+    El canal es el que decidió el gate (Keeper._channel). Por uno que no reconoce (UNKNOWN), un código solo no se
+    comprueba («channel») y cuenta como fallo, en el contador que comparten todos ellos.
 
     Lo que haya en disco en ese momento no cuenta, ni para dar ni para quitar. Hasta la 0.1.1 «el disco solo quitaba»:
     una cuenta borrada de accounts.json dejaba de valer en el acto. Eso servía para que un cambio de clave llegara al
@@ -2361,32 +2481,38 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
     now = _now() if now is None else now
     name = str(req.get("account") or "")[:32]
     perm = str(req.get("perm") or "")[:16]
-    channel = str(req.get("channel") or LOCAL)[:40]
+    channel = channel_of(req.get("channel"))
     code_only = req.get("mode") == "code"
     action = _slug(str(req.get("action"))) if req.get("action") else ""
 
     def entry(a) -> tuple[dict, dict]:
         box = state.setdefault("fails", {}).setdefault(name, {})
-        e = box.get(channel) if isinstance(box.get(channel), dict) else {}
-        box[channel] = e
-        return box, e
+        return box, _fails_entry(box, channel, now)
 
     def fail(a) -> tuple[str, dict]:
         """Apunta el fallo (bajo el cerrojo)."""
         with lock:
             if a is None:
                 return "denied", {"wait": 0}
-            _box, e = entry(a)
+            box, e = entry(a)
+            if is_telegram(channel):   # M1: la racha de todos sus canales de Telegram, no la de este solo
+                e["streak"] = int(_telegram_window(box, now).get("streak") or 0)
             wait = throttle.fail(e, now)
             if channel != LOCAL and throttle.recent(e, now) == throttle.WINDOW_MAX:
                 return "denied", {"wait": wait, "closed_now": True}
+            if is_telegram(channel) and throttle.recent(_telegram_window(box, now), now) == throttle.WINDOW_MAX:
+                return "denied", {"wait": wait, "closed_now": True}   # M1: el tope de todo Telegram, alcanzado ahora
             return "denied", {"wait": wait}
 
     with lock:
         a = (snap.get("accounts") or {}).get(name)
         if a is not None:
-            _box, e = entry(a)
+            box, e = entry(a)
             block = throttle.blocked(e, now, hard=channel != LOCAL)
+            if not block and is_telegram(channel):
+                # M1: los canales de Telegram de una cuenta (su chat privado y cada persona ligada) comparten un tope:
+                # ligar más ids no da más intentos
+                block = throttle.blocked(_telegram_window(box, now), now)
             prudent = float((state.get("prudent") or {}).get("until") or 0) if channel != LOCAL else 0.0
             if not block and now < prudent:
                 # tercera revisión de L3 (T9): el gate arrancó con un estado que no se pudo comprobar (reescrito, de
@@ -2394,6 +2520,9 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
                 block = ("wait", int(prudent - now) + 1)
             if block:
                 return ("closed" if block[0] == "closed" else "locked"), {"wait": block[1]}
+    if code_only and channel == UNKNOWN and a is not None:
+        return "channel", fail(a)[1]
+    with lock:
         if perm != "self":
             if not a or a.get("status") not in ("active", "pending") \
                     or (perm not in ("accounts", "activate") and perm not in perms_of(a)):
@@ -2432,6 +2561,12 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
             return (None, {"factor": "seed", "pw": False, "action": action}) if ok else fail(a)
         return "account", {}
     key = str(req.get("key") or "")
+    if ch is None and not secret:
+        # quien comprueba no tiene el secreto del código de esta cuenta (el gate lo está tomando): no se puede
+        # comprobar nada y nunca se cuenta como un fallo; antes de mirar la clave, para no decir si era buena. Una
+        # cuenta que no existe contesta como siempre («account», arriba). Pasado su tope (`no_pending`), «secret_missing»
+        # (quien comprueba lo dice en crítico)
+        return ("secret_missing" if req.get("no_pending") else "pending"), {}
     if not code_only and not verify_pw(key, stored):
         return fail(a)
     prints = [] if code_only else [_pw_print(stored)]     # lo que demostró (verificación final N2)
@@ -2473,8 +2608,12 @@ def verify_request(snap: dict, state: dict, req: dict, now: float | None = None,
             counters[name] = counter
         factor = "totp"
     with lock:
-        _box, e = entry(a)
+        box, e = entry(a)
         throttle.ok(e)
+        if is_telegram(channel):   # M1: un acierto acaba la racha y la espera de todos sus canales de Telegram
+            for c, x in box.items():
+                if is_telegram(c) and isinstance(x, dict):
+                    throttle.ok(x)
     out = {"factor": factor, "pw": not code_only, "action": action, "prints": prints}
     if perm == "accounts" and factor == "totp" and require_key and action == FIRST_KEY_ACTION:
         out["first_key"] = True
@@ -2660,6 +2799,9 @@ def authorize_creds(perm: str, action: str, ask=None, ask_secret=None) -> Creds 
     if state == "silent":
         print("⛔ " + gate_silent_text())
         return None
+    if _PRE and state == "rules":   # una sesión de `arx remote` ya autenticada: su pase, como en `authorize`
+        who = authorize(perm, action)
+        return Creds(who, None, None, {"grant": _PRE[-1][1]}) if who else None
     if state == "rules":
         name = os.environ.get("ARX_ACCOUNT") or ask(tr("Arx account: ")).strip()
         why, r = _gate_auth(name, perm, action, ask, ask_secret)
@@ -2675,7 +2817,7 @@ def authorize_creds(perm: str, action: str, ask=None, ask_secret=None) -> Creds 
     if not exist():
         cfg = config.load_config()
         if not cfg.get("auth_word"):
-            print(tr("No authorization word configured. Run:  arx setup"))
+            print(tr("⛔ This needs an Arx account and there is none yet: create it first:  sudo arx setup"))
             return None
         w = ask_secret(tr("Authorization word: "))
         if not config.verify_word(w, cfg.get("auth_word", {})):

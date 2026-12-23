@@ -1418,7 +1418,7 @@ class TheRunnerSaysWhatIsInside(unittest.TestCase):
             lines = run_tests._say_leftovers(base)
         by = {line.split(": ", 1)[0].rsplit(" ", 1)[-1]: line for line in lines}
         self.assertEqual(sorted(by), ["tmplate0002", "tmpleft0001"])
-        self.assertTrue(by["tmpleft0001"].endswith("T.test_b_leaves"))
+        self.assertIn("T.test_b_leaves", by["tmpleft0001"])
         self.assertIn("apareció durante ninguna prueba", by["tmplate0002"])
         self.assertIn("tmpleft0001", err.getvalue())
 
@@ -1431,7 +1431,53 @@ class TheRunnerSaysWhatIsInside(unittest.TestCase):
         os.makedirs(os.path.join(base, run_tests.DEFAULT))
         open(os.path.join(base, "tmpsolo1234"), "w").close()
         self.assertEqual(run_tests._left(base, (run_tests.DEFAULT,)),
-                         ["tmpabcdefgh (state, state/obstime.json)", "tmpsolo1234"])
+                         ["tmpabcdefgh (state/, state/obstime.json)", "tmpsolo1234"])
+
+    LATE = '''import os, shutil, tempfile, threading, unittest
+go, done = threading.Event(), threading.Event()
+where = []
+
+def late():
+    go.wait(20)
+    os.makedirs(os.path.join(where[0], "state"))
+    done.set()
+
+class T(unittest.TestCase):
+    def test_a_leaves_a_thread(self):
+        threading.Thread(target=late, name="late-one", daemon=True).start()
+
+    def test_b_is_clean(self):
+        where.append(tempfile.mkdtemp())
+        shutil.rmtree(where[0])
+        go.set()
+        self.assertTrue(done.wait(20))
+
+    def test_c_forgets_its_own(self):
+        tempfile.mkdtemp(prefix="olvidado-")
+'''
+
+    def test_a_late_thread_is_named_with_the_test_that_left_it(self):
+        """El resto aparece durante test_b, que lo borró todo: quien lo volvió a crear es un hilo que dejó test_a."""
+        import run_tests
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        os.makedirs(os.path.join(d, "t"))
+        os.makedirs(os.path.join(d, "tmp"))
+        with open(os.path.join(d, "t", "test_tardio.py"), "w", encoding="utf-8") as f:
+            f.write(self.LATE)
+        tmp = os.path.join(d, "tmp")
+        r = subprocess.run([sys.executable, run_tests.__file__, "--inner", "--start", os.path.join(d, "t")],
+                           env={**os.environ, "TMPDIR": tmp, "TEMP": tmp, "TMP": tmp}, stdin=subprocess.DEVNULL,
+                           capture_output=True, text=True, encoding="utf-8", timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        lines = [line for line in r.stderr.splitlines() if line.startswith("▸ en el temporal queda ")]
+        self.assertEqual(len(lines), 2, r.stderr)
+        mine, late = sorted(lines, key=lambda line: "olvidado-" not in line)
+        self.assertIn("lo último creado: ella misma, por el hilo principal, en: test_tardio.T.test_c_forgets", mine)
+        self.assertIn("apareció durante test_tardio.T.test_b_is_clean", late)
+        self.assertIn("lo último creado: state, por el hilo late-one (nacido en: "
+                      "test_tardio.T.test_a_leaves_a_thread)", late)
+        self.assertIn("test_tardio.py:7 late", late)
 
 
 if __name__ == "__main__":

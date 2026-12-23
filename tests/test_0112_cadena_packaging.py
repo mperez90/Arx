@@ -169,15 +169,33 @@ class DpkgGuardTimeout(unittest.TestCase):
                            executable="/bin/bash", capture_output=True, text=True, env=env, timeout=60)
         return r, time.monotonic() - start
 
-    def test_a_newer_arx_goes_through_without_asking_even_if_arx_hangs(self):
+    def test_a_newer_arx_goes_through_even_if_arx_hangs(self):
         """O-N1: el permiso solo cuenta para bajar de versión. Con cuentas y un Arx colgado, una versión MAYOR (la que
-        lo arregla) se instala igual, sin consultar a Arx."""
+        lo arregla) se instala igual."""
         with open(os.path.join(self.etc, "config.json"), "w") as f:
             f.write('{"accounts_since": 1797000000}')
         r, took = self.run_dpkg("slow", self.build("new", "0.1.0"))
         self.assertIn("GUARD=0", r.stdout, r.stderr)
-        self.assertNotIn("did not answer", r.stderr)
-        self.assertLess(took, 5)
+        self.assertIn("not blocking", r.stderr)
+        self.assertLess(took, 15)
+
+    def test_arx_is_asked_about_a_newer_one_too(self):
+        """Si se exige la firma del mantenedor lo dice Arx, no el gancho."""
+        new = self.build("new", "0.1.0")
+        r, _ = self.run_dpkg("deny", new)
+        self.assertIn("GUARD=1", r.stdout, r.stderr)
+        r, _ = self.run_dpkg("ok", new)
+        self.assertIn("GUARD=0", r.stdout, r.stderr)
+
+    def test_with_maintainer_keys_a_newer_one_waits_for_the_answer(self):
+        with open(self.guard, newline="\n") as f:
+            text = f.read()
+        self.assertEqual(text.count("\nMAINTAINER_KEYS=0\n"), 1)
+        with open(self.guard, "w") as f:
+            f.write(text.replace("\nMAINTAINER_KEYS=0\n", "\nMAINTAINER_KEYS=1\n"))
+        r, _ = self.run_dpkg("slow", self.build("new", "0.1.0"))
+        self.assertIn("GUARD=1", r.stdout, r.stderr)
+        self.assertIn("refused", r.stderr)
 
     def test_an_arx_that_does_not_answer_does_not_hang_dpkg(self):
         r, took = self.run_dpkg("slow")
@@ -202,6 +220,43 @@ class DpkgGuardTimeout(unittest.TestCase):
     def test_a_permit_lets_it_through(self):
         r, _ = self.run_dpkg("ok")
         self.assertIn("GUARD=0", r.stdout, r.stderr)
+
+
+class TheHookCarriesWhetherThereAreKeys(unittest.TestCase):
+    """build-deb.sh escribe en el gancho si el paquete trae llaves de mantenedor: el trozo de verdad, en un directorio."""
+
+    def built(self, keys):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        root, pkg = os.path.join(d, "root"), os.path.join(d, "pkg")
+        os.makedirs(os.path.join(root, "packaging"))
+        os.makedirs(os.path.join(pkg, "usr/lib/arx"))
+        shutil.copy(os.path.join(ROOT, "packaging", "dpkg-guard"), os.path.join(root, "packaging"))
+        with open(os.path.join(root, "packaging", "maintainers.allowed"), "w") as f:
+            f.write(keys)
+        text = read("packaging/build-deb.sh")
+        part = text[text.index("KEYS=0\n"):text.index('chmod 0755 "$PKG/usr/lib/arx/dpkg-guard"\n')]
+        subprocess.run(["bash", "-c", "set -euo pipefail\n" + part + 'chmod 0755 "$PKG/usr/lib/arx/dpkg-guard"\n'],
+                       check=True, env={**os.environ, "ROOT": root, "PKG": pkg})
+        path = os.path.join(pkg, "usr/lib/arx/dpkg-guard")
+        self.assertTrue(os.access(path, os.X_OK))
+        subprocess.run(["sh", "-n", path], check=True)
+        with open(path, newline="\n") as f:
+            return f.read()
+
+    def enforced(self, guard):
+        part = guard[guard.index("MAINTAINER_KEYS="):guard.index("# la línea de órdenes del dpkg")]
+        part = part.replace("/usr/lib/arx/keys/maintainers", "/nonexistent/a").replace("/var/lib/arx/", "/nonexistent/")
+        return subprocess.run(["sh", "-c", part + "\nenforced"]).returncode == 0
+
+    def test_with_and_without(self):
+        plain = read("packaging/dpkg-guard")
+        with_keys = self.built("# comentario\n  sk-ssh-ed25519@openssh.com AAAA una\n")
+        without = self.built("# sk-ssh-ed25519@openssh.com AAAA en un comentario\n")
+        self.assertEqual(without, plain)
+        self.assertEqual(with_keys, plain.replace("\nMAINTAINER_KEYS=0\n", "\nMAINTAINER_KEYS=1\n"))
+        self.assertTrue(self.enforced(with_keys), "sin mirar ningún otro fichero")
+        self.assertFalse(self.enforced(without))
 
 
 CALLS_STUB = """#!/bin/sh

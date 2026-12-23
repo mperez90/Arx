@@ -17,6 +17,7 @@ from arx.i18n import tr
 from arx.modules import selfnet, vitals
 from arx.modules.response import _base, actuators, blocking, confinement, decide, identity, intents, netmem, policy
 from arx.textio import textlines
+from arx.statelock import serialized
 
 
 # ── ejecución Tier 1 ─────────────────────────────────────────────────────────
@@ -1102,6 +1103,7 @@ def _migration_state():
     return config.state_dir() / "nft-migration.json"
 
 
+@serialized("nft_migration")
 def _migration_failed(err: str) -> None:
     """R3: un rechazo se dice en `arx status` y en `arx doctor`, con lo que contestó nft (y se reintenta cada hora)."""
     vitals.swallowed("response.migrate_block_sets", RuntimeError(err[:200]))

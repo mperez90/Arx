@@ -30,7 +30,9 @@ import time
 
 from arx import config, runcmd
 from arx.i18n import tr
+from arx.modules import statsig
 from arx.textio import textlines
+from arx.statelock import serialized
 
 PID = "boot:lockdown-integrity"
 PARAM = "lockdown=integrity"
@@ -268,6 +270,7 @@ def _grubby_off() -> bool:
         not _grubby_default_has()
 
 
+@serialized("hardening")
 def _save(entry: dict) -> None:
     st = config.read_json(_state_path(), {}) or {}
     st["lockdown"] = entry
@@ -477,7 +480,7 @@ def module_signed(path: str) -> bool | None:
         st = os.stat(path)
     except OSError:
         return None
-    key = (path, st.st_ino, st.st_size, st.st_mtime_ns)
+    key = (path, statsig.settling(st))
     if key in _sig_cache:
         return _sig_cache[key]
     try:

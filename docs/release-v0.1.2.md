@@ -105,7 +105,8 @@ Most servers upgrade with nothing to do. Read this list first; some steps change
     `canary.keys` from it, or mark the backup program with `sudo arx canaries known-reader <program>`.
 13. **Backups and antivirus**: the accounts' code secrets move from `/etc/arx/secrets.json` to
     `/var/lib/arx/gate-totp.json`, which only the gate opens. A tool that walks `/var/lib` (restic, borg, rsync,
-    clamscan, AIDE…) raises one high alert per tool: exclude that file. Backups do not need it; after restoring on
+    clamscan, AIDE…) raises one alert a day (high for a program of a signed package, critical for any other, a Python
+    tool such as borg included): exclude that file. Backups do not need it; after restoring on
     another server, the accounts enroll their code again. If `/etc` is kept in a repository (etckeeper), exclude
     `arx/secrets.json`.
 14. **Witnesses before servers** (manual, 14.1): update the witnesses first. A server switches to the new derivation
@@ -115,6 +116,10 @@ Most servers upgrade with nothing to do. Read this list first; some steps change
     `sudo arx protect reseal`. Another program that opens the TPM, besides systemd, `crypttab` volumes, tpm2-abrmd and
     the like, is a high alert; `arx doctor` and `sudo arx service install` list them, and
     `sudo arx config set protect.tpm_strict true` makes the kernel deny them.
+16. **Services in a slice of their own** (`Slice=web.slice`), with the gate in prevent mode: they have 7 days in which
+    what they run from a writable place runs. What only root could have put there is learned; the rest is a high finding
+    that waits for you. `sudo arx gate` lists it with the command that keeps each one. If an `arx gate allow --unit`
+    was for a service of an nspawn system, write the path of its cgroup instead of its name (manual, 11.11).
 
 The upgrade itself is the usual one: `sudo apt upgrade` / `sudo dnf upgrade` from the signed repository, or
 `sudo sh install.sh`. It needs no permit.
@@ -168,7 +173,8 @@ uninstall Arx. All three are fixed, together with how the channels authenticate.
 - **Wrong codes on one channel no longer lock the account everywhere.** Failures count per account and per channel
   (per device for `arx remote`), with exponential backoff: three free tries, then 30 s, 1, 2, 4… up to 15 minutes. At
   most 100 failures in 30 days per remote channel; then that channel closes for that account and
-  `sudo arx account reopen <name> <channel>` reopens it. The server's own terminal never closes.
+  `sudo arx account reopen <name> <channel>` reopens it. The server's own terminal never closes. The gate decides which
+  channel an attempt belongs to, by the process that asks.
 - **A channel no longer acts as the superadmin.** A Telegram chat or a console with no account of its own only reads
   and hardens; what loosens, asked from a channel, is a request held in the gate's memory, shown to every channel and
   done when someone with that permission confirms it from somewhere else, within 10 minutes. The console no longer
