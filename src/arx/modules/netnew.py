@@ -640,12 +640,10 @@ def install() -> bool:
     from arx.modules import response
     if not response._nft_setup():
         return False
-    try:
-        present = runcmd.run(["nft", "-a", "list", "table", "inet", "arx"], capture_output=True, text=True,
-                                 timeout=15).stdout
-    except (OSError, subprocess.TimeoutExpired):
-        return False
     from arx.modules import netcover
+    present = netcover._present()
+    if present is None:   # sin saber qué hay, nada: quedaría todo dos veces
+        return False
     cgroups = netcover.unified_cgroups()
     text = rules_text(present, cgroups)
     adds_syn = SYN_ONLY in text

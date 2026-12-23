@@ -69,6 +69,8 @@ CGROUP_ROOT = "/sys/fs/cgroup"
 # una regla de contador por servicio, con el inodo del cgroup para el que se creó en su comentario
 _RULE_RE = re.compile(r'counter name "?(tx_[0-9a-f]{12})"?(?: comment "arx-tx (\d+)")? # handle (\d+)')
 
+_JUMP_RE = re.compile(rf"^\s*jump {CHAIN} # handle (\d+)", re.MULTILINE)
+
 
 def cgroup_ino(path: str) -> int | None:
     """El inodo (= id) del cgroup del servicio ahora; None si no está en marcha."""
@@ -79,7 +81,7 @@ def cgroup_ino(path: str) -> int | None:
 
 
 def rules_plan(paths: list[str], present: str, ino_of=cgroup_ino) -> tuple[list[str], list[str]]:
-    """(lo común, una orden por servicio) que falta o hay que rehacer. `present`: `nft -a list table inet arx`.
+    """(lo común, una orden por servicio) que falta o hay que rehacer. `present`: `nft -a -t list table inet arx`.
 
     `socket cgroupv2` resuelve la ruta al id del cgroup al AÑADIR la regla: un servicio que no está en marcha no
     se puede contar (y en una sola transacción tumbaba las de todos), y uno que se reinició tiene otro cgroup, así
@@ -90,6 +92,8 @@ def rules_plan(paths: list[str], present: str, ino_of=cgroup_ino) -> tuple[list[
         common.append(f"add chain inet arx {CHAIN}")
     if f"jump {CHAIN}" not in present:
         common.append(f"add rule inet arx output jump {CHAIN}")
+    # una regla repetida cuenta dos veces: queda la primera
+    common += [f"delete rule inet arx output handle {h}" for h in _JUMP_RE.findall(present)[1:]]
     have: dict[str, list[tuple[int | None, int]]] = {}
     for m in _RULE_RE.finditer(present):
         have.setdefault(m.group(1), []).append((int(m.group(2)) if m.group(2) else None, int(m.group(3))))
@@ -100,8 +104,9 @@ def rules_plan(paths: list[str], present: str, ino_of=cgroup_ino) -> tuple[list[
             continue
         name = counter_name(p)
         rules = have.get(name, [])
-        ops = [f"delete rule inet arx {CHAIN} handle {h}" for i, h in rules if i != ino]
-        if not any(i == ino for i, _h in rules):
+        good = next((h for i, h in rules if i == ino), None)
+        ops = [f"delete rule inet arx {CHAIN} handle {h}" for _i, h in rules if h != good]
+        if good is None:
             if f"counter {name} " not in present:
                 ops.append(f"add counter inet arx {name}")
             ops.append(f'add rule inet arx {CHAIN} socket cgroupv2 level {level_of(p)} "{p}" counter name "{name}" '
@@ -259,7 +264,7 @@ def sweep(now: float | None = None) -> list[dict]:
                 if _PATH_RE.match(p) and s.get("status") in ("observing", "watching")}
     if not subjects or not response._nft_setup():
         return []
-    # Las reglas solo se repasan (`nft -a list table`, un proceso más) si algo pudo cambiar: otro cgroup (un servicio
+    # Las reglas solo se repasan (`nft -a -t list table`, un proceso más) si algo pudo cambiar: otro cgroup (un servicio
     # reiniciado o nuevo), un contador que falta (la tabla se vació) o cada RULES_EVERY_S. En reposo, un solo `nft`
     # por minuto (rc3 en Rocky 9: dos, parte de los 0,70 % de CPU en reposo).
     paths = sorted(subjects)[:MAX_SERVICES]
@@ -270,10 +275,9 @@ def sweep(now: float | None = None) -> list[dict]:
     stale = (st.get("inos") != {p: i for p, i in inos.items()} or now - float(st.get("rules_at") or 0) >= RULES_EVERY_S
              or any(counter_name(p) not in counters for p in inos))
     if stale:
-        try:
-            present = runcmd.run(["nft", "-a", "list", "table", "inet", "arx"], capture_output=True, text=True,
-                                     timeout=15).stdout
-        except (OSError, subprocess.TimeoutExpired):
+        from arx.modules import netcover
+        present = netcover._present()
+        if present is None:   # sin saber qué hay, nada: las reglas quedarían dos veces y contarían doble
             return []
         st["unapplied"] = apply_rules(sorted(subjects), present)
         st["inos"], st["rules_at"] = inos, now

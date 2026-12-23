@@ -404,12 +404,25 @@ def _dns_quiet_sync(force: bool = False) -> None:
 
 
 def _present() -> str | None:
+    """La estructura de la tabla con sus handles, sin elementos: con ellos, `nft` busca el nombre del cgroup de cada uno (20 s
+    de CPU con 4000). None si `nft` no contesta o falla."""
     try:
         r = runcmd.run(["nft", "-a", "-t", "list", "table", "inet", "arx"], capture_output=True, text=True,
                            timeout=15)   # con handles: hay reglas de antes que quitar (imds)
     except (OSError, subprocess.TimeoutExpired):
         return None
     return r.stdout if r.returncode == 0 else None
+
+
+def _known() -> str:
+    """Lo que ya hay en la tabla, para añadir solo lo que falta. Sin esa lista no se añade nada (cada regla quedaría dos veces
+    y contaría doble): OSError, y quien llama lo repite más tarde."""
+    for wait in (0, 0.5, 1.0):
+        time.sleep(wait)
+        got = _present()
+        if got is not None:
+            return got
+    raise OSError("nft list table")
 
 
 def install() -> dict:
@@ -420,40 +433,40 @@ def install() -> dict:
         return {"imds": False, "dns": False, "beacon": False, "cgroup": False}
     got = {}
     cg = _state["cgroup"] if _state["cgroup"] is not None else unified_cgroups()
-    present = _present() or ""
+    present = _known()
     ok = _nft_text(imds.rules_text(present, GROUP, cgroup_key=cg))
     if not ok and cg:   # un kernel sin `socket cgroupv2` (antes de 5.13): sin el cgroup
         cg = False
-        ok = _nft_text(imds.rules_text(_present() or "", GROUP, cgroup_key=False))
+        ok = _nft_text(imds.rules_text(_known(), GROUP, cgroup_key=False))
     got["imds"] = ok
     quiet = dnstunnel.quiet_uids()
-    ok = _nft_text(dnstunnel.rules_text(_present() or "", GROUP, cgroup_key=cg, quiet=quiet))
+    ok = _nft_text(dnstunnel.rules_text(_known(), GROUP, cgroup_key=cg, quiet=quiet))
     if not ok and cg:
-        ok = _nft_text(dnstunnel.rules_text(_present() or "", GROUP, cgroup_key=False, quiet=quiet))
+        ok = _nft_text(dnstunnel.rules_text(_known(), GROUP, cgroup_key=False, quiet=quiet))
     got["dns"] = ok
     if ok:
         _quiet(lambda: _dns_quiet_sync(force=True), None)
     kube = beacon.kube_root() if cg else None
-    ok = _nft_text(beacon.rules_text(_present() or "", cgroup_key=cg, kube=kube))
+    ok = _nft_text(beacon.rules_text(_known(), cgroup_key=cg, kube=kube))
     if not ok and kube:   # la regla del nivel 3 de los pods, si no carga, no tumba lo demás
         kube = None
-        ok = _nft_text(beacon.rules_text(_present() or "", cgroup_key=cg))
+        ok = _nft_text(beacon.rules_text(_known(), cgroup_key=cg))
     if not ok and cg:
-        ok = _nft_text(beacon.rules_text(_present() or "", cgroup_key=False))
+        ok = _nft_text(beacon.rules_text(_known(), cgroup_key=False))
     beacon._state["kube"] = bool(ok and kube)
     got["beacon"] = ok
     from arx.modules import flowwatch   # 0.1.2 · lim-red (L2-1): QUIC, aparte (si no carga, lo demás sigue)
-    got["quic"] = _nft_text(flowwatch.rules_text(_present() or "", cgroup_key=cg)) or \
-        (cg and _nft_text(flowwatch.rules_text(_present() or "", cgroup_key=False)))
+    got["quic"] = _nft_text(flowwatch.rules_text(_known(), cgroup_key=cg)) or \
+        (cg and _nft_text(flowwatch.rules_text(_known(), cgroup_key=False)))
     from arx.modules import volume   # 0.1.2 · egreso: cuánto manda cada actor a cada destino (usa los sets de beacon)
-    got["volume"] = _nft_text(volume.rules_text(_present() or "", cgroup_key=cg)) or \
-        (cg and _nft_text(volume.rules_text(_present() or "", cgroup_key=False)))
+    got["volume"] = _nft_text(volume.rules_text(_known(), cgroup_key=cg)) or \
+        (cg and _nft_text(volume.rules_text(_known(), cgroup_key=False)))
     # 0.1.2 · lim-red (L2-5): el cliente SSH por el cable; sin `@ih` (núcleos antiguos), por desplazamiento TCP
-    got["sshwire"] = _nft_text(sshwire_rules_text(_present() or "")) or \
-        _nft_text(sshwire_rules_text(_present() or "", ih=False))
+    got["sshwire"] = _nft_text(sshwire_rules_text(_known())) or \
+        _nft_text(sshwire_rules_text(_known(), ih=False))
     from arx.modules import dnsearly   # 0.1.2: la regla del vigía del DNS desde el arranque (si la tabla se rehízo)
-    got["dnsearly"] = _nft_text(dnsearly.rules_text(_present() or "", cgroup_key=cg)) or \
-        (cg and _nft_text(dnsearly.rules_text(_present() or "", cgroup_key=False)))
+    got["dnsearly"] = _nft_text(dnsearly.rules_text(_known(), cgroup_key=cg)) or \
+        (cg and _nft_text(dnsearly.rules_text(_known(), cgroup_key=False)))
     got["cgroup"] = cg
     _state["cgroup"] = cg
     beacon._state["cgroup"] = cg
@@ -499,8 +512,8 @@ def _recheck_rules() -> None:
         data = dnsearly.store()
         if data and data["same_boot"] and data["bound"] and not data["rule"]:
             cg = bool(_state["cgroup"])
-            _nft_text(dnsearly.rules_text(_present() or "", cgroup_key=cg)) or \
-                (cg and _nft_text(dnsearly.rules_text(_present() or "", cgroup_key=False)))
+            _nft_text(dnsearly.rules_text(_known(), cgroup_key=cg)) or \
+                (cg and _nft_text(dnsearly.rules_text(_known(), cgroup_key=False)))
 
 
 # ── de un cgroup y una IP a quién ────────────────────────────────────────────

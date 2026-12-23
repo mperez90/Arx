@@ -17,10 +17,53 @@ os.environ["ARX_LANG"] = "es"
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
 sys.path.insert(0, os.path.dirname(__file__))
 
-from arx.modules import baseline, beacon, egress, flowwatch, netnew, sensorcap  # noqa: E402
+from arx.modules import baseline, beacon, egress, flowwatch, netcover, netnew, sensorcap  # noqa: E402
 from test_0112_limred_beacon import C2, NOW, reset  # noqa: E402
 
 ME = pwd.getpwuid(os.getuid()).pw_name
+
+
+class Listing(unittest.TestCase):
+    """Lo que falta se decide con la lista de lo que hay. Sin ella no se añade nada; y se pide sin los elementos."""
+
+    def run_with(self, answers, act):
+        from arx.modules import response
+        asked, put = [], []
+
+        def run(argv, **kw):
+            if argv[1:3] == ["-f", "-"]:
+                put.append(kw["input"])
+                return mock.Mock(returncode=0, stdout="", stderr="")
+            asked.append(argv)
+            code = answers[min(len(asked), len(answers)) - 1]
+            return mock.Mock(returncode=code, stdout="" if code else "table inet arx {\n}\n", stderr="")
+        with mock.patch.object(netcover.runcmd, "run", run), mock.patch.object(netcover.time, "sleep", lambda s: None), \
+                mock.patch.object(response, "_nft_setup", lambda: True), \
+                mock.patch.object(response, "own_change", lambda f: f()):
+            try:
+                got = act()
+            except OSError as e:
+                got = e
+        return got, asked, put
+
+    def test_without_the_list_nothing_is_added(self):
+        for act in (netcover.install, netnew.install):
+            with self.subTest(act.__module__):
+                got, asked, put = self.run_with([1], act)
+                self.assertTrue(got is False or isinstance(got, OSError))
+                self.assertEqual(put, [])
+                self.assertTrue(asked and all("-t" in a for a in asked), asked)
+
+    def test_one_failure_is_asked_again(self):
+        got, asked, put = self.run_with([1, 0], netcover._known)
+        self.assertEqual((got[:14], len(asked)), ("table inet arx", 2))
+
+    def test_the_new_connections_are_installed_once_listed(self):
+        from arx.modules import crowdsec
+        got, asked, put = self.run_with([0], netnew.install)
+        self.assertTrue(got and put and asked == [["nft", "-a", "-t", "list", "table", "inet", "arx"]])
+        got, asked, put = self.run_with([1], crowdsec.ensure_sets)
+        self.assertEqual((got, put), (False, []))
 
 
 class Limits(unittest.TestCase):
