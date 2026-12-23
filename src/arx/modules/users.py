@@ -198,19 +198,40 @@ def _live(root: str) -> bool:
 
 
 # ── leer ficheros ────────────────────────────────────────────────────────────
+_KERNEL_FILES = ("/proc/", "/sys/")
+
+
+def _open_regular(path: str, follow: bool = False) -> int | None:
+    """A read descriptor of a REGULAR file at `path`, or None. Out of /proc and /sys, through safepath: the path is
+    held first without opening it and only a regular file is reopened, so a directory on the way that an account
+    swaps for a link never makes Arx open a device as root (opening some already acts: a watchdog arms). With
+    `follow`, a link at the end is followed only if it is root's in a directory of root's."""
+    if path.startswith(_KERNEL_FILES):
+        flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0) | getattr(os, "O_NOFOLLOW", 0)
+        try:
+            fd = os.open(path, flags)
+        except OSError:
+            return None
+        try:
+            if stat.S_ISREG(os.fstat(fd).st_mode):
+                return fd
+        except OSError:
+            pass
+        os.close(fd)
+        return None
+    from arx.modules import safepath
+    got = safepath.open_regular(path, strict=False, trusted_link=follow)
+    return got[0] if got is not None else None
+
+
 def read_text(path: str, follow: bool = False, cap: int | None = None) -> tuple[str | None, bool]:
     """(texto, ¿pasaba de `cap`?) de un fichero regular, leído entero por bloques (sin `cap`, entero de verdad). Sin
-    seguir un enlace en el último tramo salvo `follow` y sin colgarse en un FIFO."""
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
-    if not follow:
-        flags |= getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError:
+    seguir un enlace en el último tramo salvo `follow`, sin colgarse en un FIFO y sin abrir nunca otra cosa
+    (_open_regular)."""
+    fd = _open_regular(path, follow)
+    if fd is None:
         return None, False
     try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            return None, False
         parts, size = [], 0
         while cap is None or size <= cap:
             chunk = os.read(fd, 1 << 20 if cap is None else min(1 << 20, cap + 1 - size))
@@ -248,19 +269,8 @@ def _open_lines(path: str, follow: bool = False, wanted: set | None = None):
     FIFO. Una línea de más de ROOT_MAX_LINE no se junta: sale como LongLine, con su principio y su final, y con `wanted`
     (nombres de cuenta) también los de en medio que lo sean (los miembros de un grupo); se anota en LONG_LINES. None si
     no se puede abrir; si no, un iterador que cierra el fichero al acabar."""
-    flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
-    if not follow:
-        flags |= getattr(os, "O_NOFOLLOW", 0)
-    try:
-        fd = os.open(path, flags)
-    except OSError:
-        return None
-    try:
-        if not stat.S_ISREG(os.fstat(fd).st_mode):
-            os.close(fd)
-            return None
-    except OSError:
-        os.close(fd)
+    fd = _open_regular(path, follow)
+    if fd is None:
         return None
 
     def start_long(pieces: list[bytes]) -> dict:

@@ -282,8 +282,10 @@ def status() -> dict | None:
             data = s.recv(1 << 16)
             ln, typ = struct.unpack_from("=IH", data, 0)
             if typ == AUDIT_GET and len(data) >= 16 + _STATUS.size:
-                mask, enabled, failure, pid, *_rest = _STATUS.unpack_from(data, 16)
-                return {"enabled": enabled, "pid": pid, "failure": failure}
+                mask, enabled, failure, pid, _rate, backlog_limit, lost, backlog = _STATUS.unpack_from(data, 16)
+                # 0.1.3 (F2): what the kernel could not deliver (lost) and its queue, for the action log's gaps
+                return {"enabled": enabled, "pid": pid, "failure": failure, "lost": lost, "backlog": backlog,
+                        "backlog_limit": backlog_limit}
             if typ == NLMSG_ERROR:
                 return None
     except OSError:

@@ -860,7 +860,7 @@ And it says **how sure** Arx is, and why:
 | Certainty | What it rests on |
 |---|---|
 | strong | the identity the kernel stamped at that instant (its audit record, or the process read while it ran) and the exact object (its inode and SHA-256, or the package run that held the lock) |
-| weak | the file owner, its dates, or being close in time to a command of that account |
+| weak | the file owner, its dates, or being close in time to a command of that account; also what has no login session (a service, a scheduled job, a unit launched with `systemd-run`, a container), a session whose login identity root changed, and a `systemctl` whose result is not known |
 
 A weak line is shown with its reason and is never undone on its own. What happened before Arx was installed appears
 apart, as **Before Arx**, with what the system's own records say (the packages apt says the account asked for, the
@@ -878,19 +878,34 @@ The log (`/var/lib/arx/actions.jsonl`) is chained like the incident log (11.10):
 before it and a seal with a key that moves forward, so removing, reordering or editing a line breaks the chain. Each day
 is a file of its own, and the first line of each file names the one before it with its size and SHA-256. Every quarter
 of an hour with new lines, the head of the chain (only its line number and hash) goes into the incident log, which your
-witness keeps. `arx users actions --verify` checks all of it. Nothing of the log leaves the server unless you export
-it.
+witness keeps. Each new chain goes there too, so a log deleted whole is a chain the witness did not have; and a day
+that is gone counts as removed only if the chain and the incident log both say Arx removed it. `arx users actions
+--verify` checks all of it. Nothing of the log leaves the server unless you export it.
+
+What changes the system (accounts, sudo and su, packages, root's tasks, services and keys, sensitive files) is always
+written. What an account does without privileges has a daily quota: 200 programs run from where anyone can drop one,
+and 1000 changes to its own things (its crontab, its keys, its user units); past it Arx counts the rest in one line an
+hour and tells you once a day, so no account can push another's lines out. A burst of the same program runs in one
+folder is one line with its count. What a source could not keep, and where the guard was stopped or the log turned off,
+is a sealed line in the chain, with its count and the account when known.
 
 **Retention.** 90 days by default (`actions.retention_days`, from 7 to 3650), with a size cap that protects the disk
-(`actions.max_mb`, 256 MiB): at 80 % of it Arx tells you which day would go first, so you can raise it or take out what
-expired, and if a day has to go it tells you again, saying whether it had reached its retention. Every 8 days Arx reminds you on your channels that what is older will be deleted, so you
+(`actions.max_mb`, 256 MiB): at 80 % of it Arx tells you, so you can raise it or take out what expired. Past it, the
+program runs, ports and container commands go first, those of whoever went past its quota before anyone else's, then
+the days that reached their retention; what has high value stays until its retention, and Arx tells you if the log
+is over the cap with only that. Each step stays in the chain and in the incident log. The cap cannot be set below what
+the log takes: what goes is chosen with `arx users expired`. Every 8 days Arx reminds you on your channels that what is older will be deleted, so you
 can keep it longer with `arx users retention --days N`. When a day reaches the retention, Arx deletes nothing on its
 own: it tells you, and `arx users expired` asks what to do with it:
 
 - **delete** it;
 - **export** it to a file (gzip, one JSON line per action, never over an existing file), and it leaves the log;
 - **mail** it: Arx asks for the address and sends it, compressed and in parts of at most 10 MiB, through the mail
-  server you set up for Arx (`arx export add smtp …`, 11.12); once sent, it leaves the log.
+  server you set up for Arx (`arx export add smtp …`, 11.12); once sent, it leaves the log. With a mail server set
+  without encryption, Arx says so and asks before sending.
+
+The export is on the disk before the days leave the log. A watched file that holds a password or a token is kept by its
+hash only, never as a copy.
 
 Each choice asks for your account and stays in the chain and in the incident log: which days, their lines, their
 SHA-256, how and who.
@@ -1543,7 +1558,7 @@ The keys:
 | Key | Values | Default | What it does |
 |---|---|---|---|
 | `actions.enabled` | true / false | true | record what each account does on the server (5.1.4) |
-| `actions.max_mb` | 16–65536 | 256 | size cap of the account action log, in MiB: Arx tells you at 80 %; past it, the oldest day goes, Arx tells you again and that is recorded |
+| `actions.max_mb` | 16–65536 | 256 | size cap of the account action log, in MiB: Arx tells you at 80 %; past it, the low-value lines go first, then what reached its retention; never below what the log takes |
 | `actions.retention_days` | 7–3650 | 90 | days the account action log keeps; Arx reminds you every 8 days and asks before deleting (5.1.4) |
 | `accounts.require_key` | true / false | false (true in a new install) | what is critical asks every account for a key's signature; an account without a key does nothing critical until it enrolls one (7.12) |
 | `ai.anonymize` | true / false | false | account names, host name and internal IPs go to the model as tokens |

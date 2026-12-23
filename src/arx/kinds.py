@@ -341,6 +341,10 @@ _PLANS: dict[str, tuple[int, str, bool, str]] = {
     "actions_log_tamper": (0, N_("log and alert"), True,
                            N_("whoever hides what an account did edits its record: compare with the anchors "
                               "(arx users actions --verify)")),
+    # 0.1.3 (F2 review): an account went past its daily quota in the action log (a flood pushes nobody out)
+    "actions_flood": (0, N_("log and alert"), True,
+                      N_("a flood of small actions is how someone tries to bury an intrusion: look at what that "
+                         "account did (arx users actions)")),
     "account_level_changed": (0, N_("log and alert"), True,
                               N_("more or less power may be the change you made: look at it (arx users explain) and "
                                  "decide")),
@@ -424,9 +428,9 @@ _NO_PLAN = (
 EVENT_KINDS: frozenset[str] = frozenset({
     "accepted", "account_kept_locked",
     # 0.1.3 (F2): the per-account action log (its own lines and what it leaves in the incident log)
-    "action", "actions_anchor", "actions_chain_cont", "actions_chain_start", "actions_expired", "actions_overflow",
-    "actions_removed", "actions_retention", "actions_size_warning", "adopted_while_maturing", "ai_action",
-    "ai_budget_exhausted", "arx_uninstalled",
+    "action", "actions_anchor", "actions_chain_cont", "actions_chain_start", "actions_compacted", "actions_expired",
+    "actions_gap", "actions_lost", "actions_removed", "actions_retention", "actions_size_warning",
+    "adopted_while_maturing", "ai_action", "ai_budget_exhausted", "arx_uninstalled",
     "account_released",   # 0.1.3 (F3): a containment undone
     "ai_hunt_error", "ai_local_url_refused", "ai_pending_choice", "ai_pending_error", "ai_pending_resolved",
     "ai_pending_undone", "ai_provider_back", "ai_provider_down", "ai_shadow_left", "ai_shadow_returned",

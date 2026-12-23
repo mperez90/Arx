@@ -230,7 +230,24 @@ def parse_all(data: bytes) -> list[tuple[int, int, int]]:
     return out
 
 
-def _observe(what: int, pid: int) -> None:
+def parse_exit_codes(data: bytes) -> dict[int, int]:
+    """{tgid: exit_code} of the process exits in a datagram (exit_proc_event: pid, tgid, exit_code, exit_signal)."""
+    out, off = {}, 0
+    while off + 16 <= len(data):
+        length = struct.unpack_from("=I", data, off)[0]
+        if length < 16 or off + length > len(data):
+            break
+        body = data[off + 16:off + length]
+        if len(body) >= 52 and struct.unpack_from("=I", body, 0)[0] == CN_IDX_PROC:
+            what = struct.unpack_from("=I", body, 20)[0]
+            tid, tgid, code = struct.unpack_from("=III", body, 36)
+            if what == PROC_EVENT_EXIT and tid == tgid:
+                out[tgid] = code
+        off += (length + 3) & ~3
+    return out
+
+
+def _observe(what: int, pid: int, code: int | None = None) -> None:
     """Lo que el anillo de scripts de mantenimiento necesita de cada evento, antes del trabajo lento: lo que se lanza vive
     milisegundos. Un fallo aquí no para el bucle."""
     try:
@@ -242,7 +259,7 @@ def _observe(what: int, pid: int) -> None:
         elif what == PROC_EVENT_EXIT:
             procring.observe_exit(pid)
             weblog.observe_exit(pid)
-            sessexec.observe_exit(pid)   # 0.1.3 (F2): when a package run of a session ended
+            sessexec.observe_exit(pid, code)   # 0.1.3 (F2): when a run of a session tool ended, and how
     except Exception as _err:
         vitals.swallowed("execwatch._observe", _err)
         pass
@@ -1385,8 +1402,9 @@ def _listen(sock: socket.socket, root: str, enforce, gen: int | None = None) -> 
         # si privwatch no tiene su propio lector (lo normal: no espera detrás de los exec)
         if not privwatch.has_reader():
             privwatch.feed(data, enforce)
+        codes = parse_exit_codes(data) if sessexec.tracking() else {}
         for what, pid, ts in parse_all(data):
-            _observe(what, pid)
+            _observe(what, pid, codes.get(pid))
             if what != PROC_EVENT_EXEC:
                 continue
             try:

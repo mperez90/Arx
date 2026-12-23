@@ -821,7 +821,7 @@ def _audit_poll(now: float | None = None) -> None:
         elif text.startswith(_ACTION_PREFIXES):   # 0.1.3 (F2): sudo, su, the account tools and rpm
             rec = _user_record(text)
             if rec is not None:
-                _action_pending.append(rec)
+                _queue_action(rec)
     if logins:
         for text in lines:
             e = _AUDIT_EVENT.search(text) if text.startswith("type=SYSCALL") else None
@@ -830,6 +830,10 @@ def _audit_poll(now: float | None = None) -> None:
         queue = _audit_pending.setdefault("arx_login", [])
         queue.extend(logins.values())
         del queue[:-AUDIT_QUEUE_MAX]
+        for ev in logins.values():   # 0.1.3 (F2): a loginuid changed by root, and the sessions of cron and atd
+            rec = _login_record(ev)
+            if rec is not None:
+                _queue_action(rec)
     if keyed:
         grouped: dict[str, list[str]] = {}
         for text in lines:
@@ -841,7 +845,7 @@ def _audit_poll(now: float | None = None) -> None:
             if keyed[event_id] in (PKG_KEY, EXEC_KEY):   # 0.1.3 (F2): only for the action log, never a finding
                 rec = _pkglock_record(records) if keyed[event_id] == PKG_KEY else _exec_record(records)
                 if rec is not None:
-                    _action_pending.append(rec)
+                    _queue_action(rec)
                 continue
             if keyed[event_id] in _WRITER_KEYS:
                 changed |= _note_writer(records)
@@ -977,8 +981,61 @@ def poll_writers() -> None:
 _ACTION_TYPES = ("USER_CMD", "USER_START", "ADD_USER", "DEL_USER", "USER_MGMT", "ADD_GROUP", "DEL_GROUP", "GRP_MGMT",
                  "USER_CHAUTHTOK", "CHUSER_ID", "CHGRP_ID", "ACCT_LOCK", "ACCT_UNLOCK", "SOFTWARE_UPDATE")
 _ACTION_PREFIXES = tuple(f"type={t} " for t in _ACTION_TYPES)
-ACTION_QUEUE_MAX = 4000
-_action_pending: collections.deque = collections.deque(maxlen=ACTION_QUEUE_MAX)
+# The user records (sudo, accounts, rpm, the dpkg lock, a changed loginuid) are few and are never thrown away: up to
+# ACTION_KEEP_MAX between two sweeps, and past it they are counted. The execs from the drop folders can flood: their
+# queue is bounded and what it drops is counted too. The counters go to the action log as a sealed line.
+ACTION_KEEP_MAX = 200000
+EXEC_QUEUE_MAX = 4000
+_action_pending: collections.deque = collections.deque()
+_exec_pending: collections.deque = collections.deque()
+_action_lost: collections.Counter = collections.Counter()    # (kind, auid) → n
+
+
+def _queue_action(rec: dict) -> None:
+    if rec.get("type") == "EXEC":
+        if len(_exec_pending) >= EXEC_QUEUE_MAX:
+            _action_lost[("exec", rec.get("auid"))] += 1
+            return
+        _exec_pending.append(rec)
+        return
+    if len(_action_pending) >= ACTION_KEEP_MAX:
+        _action_lost[("user", rec.get("auid"))] += 1
+        return
+    _action_pending.append(rec)
+
+
+_LOGIN_KV = re.compile(r"([\w-]+)=(\"[^\"]*\"|\S+)")
+SCHEDULERS = ("cron", "crond", "atd", "anacron")
+
+
+def _login_record(ev: list[str]) -> dict | None:
+    """A LOGIN record (with the SYSCALL of its event) the action log needs: a loginuid that was already set and is
+    changed (only root can, and what that process does next is no longer the account's), or the session cron or atd
+    opens for a job."""
+    login = next((ln for ln in ev if ln.startswith("type=LOGIN ")), None)
+    e = _AUDIT_EVENT.search(login or "")
+    if not login or not e:
+        return None
+    f = {k: v.strip('"') for k, v in _LOGIN_KV.findall(login)}
+    sc = next((ln for ln in ev if ln.startswith("type=SYSCALL")), "")
+    exe = {k: _audit_value(k, v) for k, v in _AUDIT_FIELD.findall(sc)}.get("exe", "") if sc else ""
+    old = f.get("old-auid", "4294967295")
+    changed = old not in ("4294967295", "-1", "unset") and old != f.get("auid")
+    scheduled = os.path.basename(exe) in SCHEDULERS
+    if not (changed or scheduled) or f.get("res", "1") not in ("1", "success"):
+        return None
+    return {"type": "LOGIN", "t": float(e.group(1)), "serial": e.group(2), "pid": f.get("pid"), "uid": f.get("uid"),
+            "old_auid": old, "auid": f.get("auid"), "old_ses": f.get("old-ses"), "ses": f.get("ses"), "exe": exe,
+            "changed": changed, "scheduled": scheduled}
+
+
+def take_action_lost() -> dict:
+    """{(kind, auid): n} of what the queues dropped since the last call."""
+    out = dict(_action_lost)
+    _action_lost.clear()
+    return out
+
+
 _USER_KV = re.compile(r"""(\w+)=("(?:[^"\\]|\\.)*"|[^\s']+)""")
 _USER_FIELDS = ("pid", "uid", "auid", "ses", "op", "acct", "id", "grp", "exe", "res", "cmd", "cwd", "terminal", "sw",
                 "sw_type", "root_dir")
@@ -1058,9 +1115,10 @@ def _exec_record(records: list[str]) -> dict | None:
 
 
 def take_action_records() -> list[dict]:
-    """What the action log has not read yet (after `poll_writers`)."""
-    out = list(_action_pending)
+    """What the action log has not read yet (after `poll_writers`): the user records first, then the execs."""
+    out = list(_action_pending) + list(_exec_pending)
     _action_pending.clear()
+    _exec_pending.clear()
     return out
 
 

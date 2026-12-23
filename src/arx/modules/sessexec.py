@@ -41,7 +41,7 @@ RUN_KEEP_S = 3600.0        # an exited package run is kept this long for the pac
 SESSION_RE = re.compile(r"(?:^|/)user\.slice/user-(\d+)\.slice/(?:[^/]+\.slice/)*session-([A-Za-z0-9_.-]+)\.scope"
                         r"(?:/|$)")
 TOOLS = {"dpkg": "pkg", "rpm": "pkg", "systemctl": "svc", "docker": "ctr", "podman": "ctr", "nerdctl": "ctr",
-         "crontab": "cron"}
+         "crontab": "cron", "systemd-run": "run"}
 TOOL_DIRS = ("/usr/bin/", "/usr/sbin/", "/bin/", "/sbin/", "/usr/local/bin/")
 # where anyone can drop a program: run from here by any account, it is recorded
 DROP_ZONES = ("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/", "/run/shm/")
@@ -53,11 +53,17 @@ PACKAGE_TREES = ("/usr/bin/", "/usr/sbin/", "/usr/lib/", "/usr/lib32/", "/usr/li
 
 ENABLED = [True]           # actions.enabled: off, the readers' hooks return at once
 _lock = threading.Lock()
+# programs run from where anyone drops them can flood; the tools (systemctl, docker, crontab, package managers) are few
+# and say on whose behalf something else wrote: two queues, so a flood of the first never pushes out the second. What
+# a full queue drops is counted per account (the action log writes it as a sealed line)
 _done: collections.deque = collections.deque(maxlen=CANDIDATES_MAX)
+_done_tools: collections.deque = collections.deque(maxlen=CANDIDATES_MAX)
+_dropped_by: collections.Counter = collections.Counter()
 _argv_wait: collections.OrderedDict = collections.OrderedDict()   # pid → candidate waiting for its command line
 _repeats: collections.OrderedDict = collections.OrderedDict()     # (dev, ino, ctime, loginuid, ses) → [first, n]
 _runs: collections.OrderedDict = collections.OrderedDict()        # (pid, start) → package run
 _runs_by_pid: dict[int, tuple] = {}
+_tool_runs: collections.OrderedDict = collections.OrderedDict()   # (pid, start) → {"exit"}
 _stats = {"seen": 0, "kept": 0, "repeats": 0, "dropped": 0, "unpinned": 0, "gone": 0}
 
 
@@ -184,6 +190,7 @@ def note(efd: int, pid: int, cgroup: str) -> None:
         _note(efd, pid, cgroup)
     except Exception:  # noqa: BLE001 - the exec watcher never stops for this
         _stats["dropped"] += 1
+        _dropped_by[None] += 1
 
 
 def _note(efd: int, pid: int, cgroup: str) -> None:
@@ -234,6 +241,10 @@ def _note(efd: int, pid: int, cgroup: str) -> None:
            "_m": now_m}
     argv = _argv(pid, ident["start"], exe)
     with _lock:
+        if kind != "file":   # every tool: its exit (the result decides whether its effect is its own)
+            _tool_runs[(pid, ident["start"])] = {"exit": None, "_m": now_m}
+            while len(_tool_runs) > RUNS_MAX * 4:
+                _tool_runs.popitem(last=False)
         if kind == "pkg":
             k = (pid, ident["start"])
             _runs.pop(k, None)
@@ -255,9 +266,19 @@ def _note(efd: int, pid: int, cgroup: str) -> None:
 
 
 def _push(rec: dict) -> None:
-    if len(_done) == _done.maxlen:
+    q = _done if rec.get("kind") == "file" else _done_tools
+    if len(q) == q.maxlen:
         _stats["dropped"] += 1
-    _done.append(rec)
+        _dropped_by[q[0].get("loginuid")] += 1
+    q.append(rec)
+
+
+def take_dropped() -> dict:
+    """{loginuid: n} of what the queues dropped since the last call."""
+    with _lock:
+        out = dict(_dropped_by)
+        _dropped_by.clear()
+    return out
 
 
 def observe_exec(pid: int) -> None:
@@ -281,8 +302,11 @@ def observe_exec(pid: int) -> None:
             _push(rec)
 
 
-def observe_exit(pid: int) -> None:
-    """From the netlink reader, on every process exit: when a package run ended."""
+def observe_exit(pid: int, code: int | None = None) -> None:
+    """From the netlink reader, on every process exit: when a package run ended, and how each tool ended."""
+    if _tool_runs:
+        for key in [k for k in _tool_runs if k[0] == pid and _tool_runs[k]["exit"] is None][-1:]:
+            _tool_runs[key]["exit"] = code if code is not None else -1
     k = _runs_by_pid.get(pid)
     if k is None:
         return
@@ -298,14 +322,27 @@ def observe_exit(pid: int) -> None:
             _push(rec)
 
 
+def tracking() -> bool:
+    """Is there a tool or package run whose exit matters? (the netlink reader parses exit codes only then)"""
+    return bool(_runs_by_pid) or any(r["exit"] is None for r in list(_tool_runs.values())[-64:])
+
+
+def exit_of(pid, start) -> int | None:
+    """How a tool run ended (0 is well), or None if not known (still running, or its exit was not seen)."""
+    r = _tool_runs.get((pid, start))
+    code = (r or {}).get("exit")
+    return None if code is None or code == -1 else int(code)
+
+
 def take(now_m: float | None = None) -> list[dict]:
     """What was captured since the last call (the collector of the action log, each sweep)."""
     now_m = time.monotonic() if now_m is None else now_m
     with _lock:
         for pid in [p for p, r in _argv_wait.items() if now_m - r["_m"] >= ARGV_WAIT_S]:
             _push(_argv_wait.pop(pid))
-        out = list(_done)
+        out = sorted([*_done, *_done_tools], key=lambda r: r["_m"])
         _done.clear()
+        _done_tools.clear()
     return [{k: v for k, v in r.items() if k != "_m"} for r in out]
 
 
@@ -337,9 +374,12 @@ def stats() -> dict:
 def clear() -> None:
     with _lock:
         _done.clear()
+        _done_tools.clear()
+        _dropped_by.clear()
         _argv_wait.clear()
         _repeats.clear()
         _runs.clear()
         _runs_by_pid.clear()
+        _tool_runs.clear()
         for k in _stats:
             _stats[k] = 0

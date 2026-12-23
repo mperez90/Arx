@@ -204,7 +204,8 @@ def _schema() -> dict[str, dict]:
                                    "doc": tr("days the account action log keeps; Arx reminds you every 8 days and "
                                              "asks before deleting")},
         "actions.max_mb": {"type": "int", "min": 16, "max": 65536, "default": _d("actionlog", "MAX_MB", 256),
-                           "doc": tr("size cap of the account action log (MiB): past it, the oldest day goes")},
+                           "doc": tr("size cap of the account action log (MiB): past it, the low-value lines go "
+                                     "first, then what reached its retention")},
         "vault.quota_mb": {"type": "int", "min": 64, "max": 1 << 20, "default": _d("response", "VAULT_QUOTA_MB", 2048),
                            "doc": tr("space Arx's vault may use for evidence, in MB (the backups of watched files "
                                      "do not count)")},
@@ -393,6 +394,16 @@ def change(key: str, raw: str | None, by: str = "cli", word_ok=None) -> tuple[bo
             # verificación O-N2: activarlo con cuentas críticas sin llave las dejaba fuera de lo crítico
             return False, tr("accounts.require_key cannot be turned on while {names} have no key: each of them first:  "
                              "sudo arx account key add", names=", ".join(names))
+    if key == "actions.max_mb" and isinstance(new, int):
+        # 0.1.3 (F2 review): lowering the cap below what the log takes would take lines out at once, with no choice:
+        # what goes is chosen apart (arx users expired), never by a setting
+        from arx.modules import actionlog
+        used = actionlog.used_bytes()
+        if (new << 20) < used:
+            return False, tr("actions.max_mb {n} is less than what the account action log takes now ({mb} MiB): it "
+                             "would take lines out at once. First choose what goes with  arx users expired  (what "
+                             "reached its retention), or set at least {least}", n=new, mb=round(used / (1 << 20), 1),
+                             least=-(-used // (1 << 20)))
     if not _hardens(spec, new) and not (word_ok or (lambda: _word_ok(cfg, key, new)))():
         return False, tr("nothing was changed")
     cfg = config.load_config_disk()   # tras la palabra: otro pudo cambiarla mientras tanto
