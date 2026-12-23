@@ -404,6 +404,34 @@ def _intent_applied(b: dict, view=None) -> tuple[bool | None, dict]:
     return act.applied(b, rv, view) if act is not None else (None, rv)
 
 
+def _beyond(rv: dict, registered: list) -> dict | None:
+    """Lo que esta reversión hizo y ningún bloqueo registrado lleva ya; None si nada. Arx pudo caer justo entre apuntar
+    lo hecho en su bloqueo y retirar la nota: adoptarla entera dejaría la misma contención en dos bloqueos, y levantar
+    uno la quitaría de debajo del otro."""
+    if rv in registered:
+        return None
+    mine = [r for r in registered if isinstance(r, dict) and r.get("tool") == rv.get("tool")]
+    stopped = {p for r in registered for p in _stopped_of(r)}
+    if rv.get("tool") == "sigstop":
+        had, kept = list(_stopped_of(rv)), [p for p in rv.get("pids") or [] if p not in stopped]
+        return None if had and not kept else {**rv, "pids": kept} if had else rv
+    if rv.get("tool") != "confine":
+        return rv
+
+    def paths(entries) -> set:
+        return {str(e.get("path")) for e in entries or [] if isinstance(e, dict)}
+    cells = {str(c) for r in mine for c in r.get("frozen_cgroups") or []}
+    known = {str(p) for r in mine for p in paths(r.get("units")) | paths(r.get("scopes"))}
+    parts = {k: [e for e in rv.get(k) or [] if isinstance(e, dict) and str(e.get("path")) not in known]
+             for k in ("units", "scopes")}
+    parts["stopped"] = [p for p in rv.get("stopped") or [] if p not in stopped]
+    parts["frozen_cgroups"] = [c for c in rv.get("frozen_cgroups") or [] if str(c) not in cells]
+    had = any(rv.get(k) for k in parts)
+    if had and not any(parts.values()):
+        return None
+    return {**rv, **{k: v for k, v in parts.items() if k in rv}} if had else rv
+
+
 def reconcile_intents(now=None) -> list[dict]:
     """03-H8: las intenciones de procesos que ya no existen (otro arranque, otro pid, o más viejas que
     INTENT_STALE_S). Lo que el sistema confirma se registra (con lo que de verdad está); lo que no está se retira; lo
@@ -417,13 +445,14 @@ def reconcile_intents(now=None) -> list[dict]:
     view = nft._NftView()
     out = []
     registered = [x.get("revert") for x in blocking._load_blocks() if isinstance(x, dict)]
-    covered = {p for rv0 in registered for p in _stopped_of(rv0)}
     for b in stale:
         applied, rv = _intent_applied(b, view)
         nb = {k: v for k, v in b.items() if k not in ("intent", "intent_pid", "intent_birth", "intent_boot")}
-        if rv in registered or (_stopped_of(rv) and set(_stopped_of(rv)) <= covered):
+        left = _beyond(rv, registered)
+        if left is None:
             _drop_intent(b["intent"])   # ya está registrado (el barrido llegó antes): nada que adoptar ni que decir
             continue
+        rv = left
         if applied is False:
             _drop_intent(b["intent"])
             out.append({"what": "dropped", "block": nb})
@@ -441,6 +470,7 @@ def reconcile_intents(now=None) -> list[dict]:
             blocks = blocking._load_blocks()
             blocks.append(nb)
             blocking._save_blocks(blocks)
+        registered.append(rv)   # otra nota de lo mismo (dos caídas seguidas) tampoco lo adopta dos veces
         _drop_intent(b["intent"])
         if hot:
             try:

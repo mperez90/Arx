@@ -347,6 +347,8 @@ ES = {
         "requiere Linux + root con nftables",
     "containment back in the kernel: {blocks} · confinements: {confined}":
         "contención repuesta en el kernel: {blocks} · confinamientos: {confined}",
+    "the block was lifted while new processes of {exe} were being contained: undone ({done})":
+        "el bloqueo se levantó mientras se contenían procesos nuevos de {exe}: deshecho ({done})",
     "nothing was missing":
         "no faltaba nada",
     "put Arx's containment back in the kernel (runs at boot)":
