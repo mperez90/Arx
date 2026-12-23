@@ -9983,6 +9983,27 @@ ES = {
     "{path} ({n} time(s), last {at})": "{path} ({n} vez/veces, la última el {at})",
     "refused without an alert, to the programs you accepted: {who}":
         "negado sin aviso, a los programas que aceptaste: {who}",
+    "Until it is excluded, a reminder a week: a key of Arx is not accepted for any program. If {tool} is not yours, treat "
+    "it as an attempt":
+        "Hasta que lo excluyas, un recordatorio por semana: una llave de Arx no se acepta para ningún programa. Si {tool} no "
+        "es tuyo, trátalo como un intento",
+    "It was {path}, which is not as a signed package installed it. If it is yours, exclude from it:  {line}":
+        "Fue {path}, que no está como lo instaló un paquete firmado. Si es tuyo, exclúyele:  {line}",
+    "It runs with code of others: {what}": "Corre con código de otros: {what}",
+    "{tool} reads whatever it is told, and nothing says whose copy this is. If it is yours, exclude the files from it:  "
+    "{line}  · Run from a script of yours, the script is what Arx recognises (and what you can accept)":
+        "{tool} lee lo que se le diga, y nada dice de quién es esta copia. Si es tuya, excluye los ficheros:  {line}  · "
+        "Lanzado desde un guion tuyo, lo que Arx reconoce (y lo que puedes aceptar) es el guion",
+    "The device {name} ({id}) of arx remote came in for the first time from the network {net} (address {ip}, {at} UTC). If "
+    "you do not recognise it, remove it on the server:  sudo arx remote remove {id}":
+        "El equipo {name} ({id}) de arx remote entró por primera vez desde la red {net} (dirección {ip}, {at} UTC). Si no lo "
+        "reconoces, retíralo en el servidor:  sudo arx remote remove {id}",
+    "⚠ gate: the kernel does not tell who opens the files only the gate reads ({e})":
+        "⚠ gate: el núcleo no dice quién abre los ficheros que solo lee el gate ({e})",
+    "this kernel's BTF lacks what telling who opens a file needs":
+        "al BTF de este núcleo le falta lo necesario para decir quién abre un fichero",
+    "this kernel's BTF lacks the fields that tell who did it":
+        "al BTF de este núcleo le faltan los campos que dicen quién lo hizo",
     "only Arx's gate reads the secrets of the accounts' codes":
         "solo el gate de Arx lee los secretos de los códigos de las cuentas",
     # verificación de 0c8abc4, punto 2: el conjunto fijado de los secretos

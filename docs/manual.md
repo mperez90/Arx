@@ -1511,10 +1511,14 @@ Python, Perl or shell program is its script and the package that installed it, n
 - **From a signed package, unchanged**: one high alert the first time, with the exact line that excludes Arx's files
   from that tool (`--exclude …` in restic or borg, `exclude` in `rsnapshot.conf`…). Until you exclude it or accept it,
   one reminder a week.
-- **From no package, or changed** (a script of yours, for example): critical once, and again only if the program changes.
-- **Accepted** (`sudo arx accept <id>`): the kernel keeps refusing it and Arx stops telling you while the program and its
-  package do not change. `arx doctor` counts the attempts.
-- **A bare command** (`cat`, `cp`…) that no script ran: critical each day, and it cannot be accepted.
+- **From no package, or changed** (a script of yours, a Java agent by its `.jar`…): critical once, and again only if the
+  program changes.
+- **A command that copies or reads whatever it is told** (`cat`, `cp`, `rsync`, `tar`, `rclone`…): what counts is the
+  script that runs it, with that command. Bare, with no script behind it, it is critical each day and cannot be accepted:
+  put it in a script owned by root.
+- **Accepted** (`sudo arx accept <id>`): the kernel keeps refusing it and Arx stops telling you while the program, its
+  package and what it loads do not change. `arx doctor` counts the attempts. What can be accepted are the attempts on the
+  secrets of the codes; the key of what Arx seals in the TPM (`tpm-auth.key`), never: exclude it.
 
 Backups do not carry those secrets, and after restoring on another server the accounts enroll their code again.
 
@@ -3691,8 +3695,8 @@ opening a shell on it. What you send is never run by a shell: it is only compare
 
 - `sudo arx remote init` creates a system account, `arx-admin`, with no password and no usable shell. Its
   `authorized_keys` belongs to root, so the account cannot change its own keys.
-- The first time an enrolled device connects from a new place is recorded with its name, without an alert: its key is the
-  one in the list Arx keeps.
+- The first time an enrolled device connects from a network, Arx tells you once through your channels, with its name, the
+  network and the command that removes it (`sudo arx remote remove <id>`).
 - Each enrolled device gets one line there with `restrict` (no port forwarding, agent, X11 or user rc) and a **forced
   command**. Whatever the device asks, SSH runs `sudo -n /usr/bin/arx remote serve --device <id>`, and Arx reads the
   request (`SSH_ORIGINAL_COMMAND`) as data, split into words.

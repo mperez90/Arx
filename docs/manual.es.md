@@ -1522,10 +1522,13 @@ qué programa es, y un programa de Python, Perl o shell es su guion y el paquete
 - **De un paquete firmado y sin cambios**: un aviso alto la primera vez, con la línea exacta para excluir los ficheros de
   Arx de esa herramienta (`--exclude …` en restic o borg, `exclude` en `rsnapshot.conf`…). Mientras no lo excluyas ni lo
   aceptes, un recordatorio por semana.
-- **De ningún paquete, o cambiado** (un guion tuyo, por ejemplo): crítico una vez, y otra solo si el programa cambia.
-- **Aceptado** (`sudo arx accept <id>`): el núcleo lo sigue negando y Arx deja de avisar mientras el programa y su
-  paquete no cambien. `arx doctor` cuenta los intentos.
-- **Una orden suelta** (`cat`, `cp`…) que nadie lanzó desde un guion: crítico cada día, y no se puede aceptar.
+- **De ningún paquete, o cambiado** (un guion tuyo, un agente en Java por su `.jar`…): crítico una vez, y otra solo si el
+  programa cambia.
+- **Una orden que copia o lee lo que se le diga** (`cat`, `cp`, `rsync`, `tar`, `rclone`…): cuenta el guion que la lanza,
+  con esa orden. Suelta, sin un guion detrás, es crítica cada día y no se puede aceptar: ponla en un guion de root.
+- **Aceptado** (`sudo arx accept <id>`): el núcleo lo sigue negando y Arx deja de avisar mientras el programa, su paquete y
+  lo que carga no cambien. `arx doctor` cuenta los intentos. Se aceptan los intentos sobre los secretos de los códigos; la
+  llave de lo que Arx sella en el TPM (`tpm-auth.key`), nunca: exclúyela.
 
 Las copias no llevan esos secretos, y al restaurar en otro servidor las cuentas vuelven a dar de alta su código.
 
@@ -3750,8 +3753,8 @@ comandos de Arx.
 
 - `sudo arx remote init` crea una cuenta de sistema, `arx-admin`, sin contraseña y sin una shell que sirva. Su
   `authorized_keys` es de root, así que la cuenta no puede cambiar sus propias llaves.
-- La primera vez que un equipo dado de alta entra desde un sitio nuevo queda apuntada con su nombre, sin alerta: su llave
-  es la de la lista que guarda Arx.
+- Cuando un equipo dado de alta entra por primera vez desde una red, Arx te lo dice una vez por tus canales, con su
+  nombre, la red y la orden que lo retira (`sudo arx remote remove <id>`).
 - Cada equipo dado de alta tiene ahí una línea con `restrict` (sin reenvío de puertos, agente, X11 ni rc de usuario) y
   una **orden forzada**. Pida lo que pida el equipo, SSH ejecuta `sudo -n /usr/bin/arx remote serve --device <id>`, y
   Arx lee la petición (`SSH_ORIGINAL_COMMAND`) como datos, partida en palabras.

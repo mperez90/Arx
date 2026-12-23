@@ -2322,16 +2322,6 @@ def seed_tries(fd: int) -> bool:
         return False
 
 
-def peek_tries(fd: int) -> list[tuple[int, int]]:
-    """[(pid, qué intentó)] de un mapa de intentos, sin sacar nada."""
-    out = []
-    for k, v in map_items(fd, 4, TRIES_VALUE).items():
-        key = struct.unpack("<I", k)[0]
-        if key != TRIES_LOST:
-            out.append((key & TRY_PID_MASK, int(struct.unpack_from("<Q", v, 8)[0])))
-    return out
-
-
 def drain_tries(fd: int, seen: dict) -> tuple[list[dict], int | None]:
     """Lo anotado en un mapa de intentos, leído y borrado (leído: fuera; un mapa lleno no anota los siguientes):
     ([{sender, n, sig, target, uid, comm}], cuántos no cupieron). `seen`: lo ya contado de lo que no se pudo borrar.
@@ -2552,6 +2542,7 @@ def set_dir_fd(path: str) -> int | None:
 
 class SecretGuard:
     """Los secretos TOTP del gate en el núcleo: un conjunto fijado en bpffs que sobrevive a la parada del gate."""
+    on_files = None                          # a quién se le dice que los ficheros guardados cambiaron (Keeper)
 
     def __init__(self, path: str | None, fds: dict, ids: dict, created: bool):
         self.path, self.fds, self.ids, self.created = path, fds, ids, created
@@ -2862,6 +2853,8 @@ class SecretGuard:
         for d, i, g in self.files - want:
             map_delete(self.fds["files"], file_key(d, i, g))
         self.files = want
+        if self.on_files is not None:
+            self.on_files()
 
     def add_file(self, kdev: int, ino: int, gen: int = 0) -> None:
         self.set_files(self.files | {(int(kdev), int(ino), int(gen))})

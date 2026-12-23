@@ -226,17 +226,17 @@ class _Isolated(unittest.TestCase):
 
 
 class V0c8_BackupToolsAreHighNotCritical(_Isolated):
-    """Verificación de 0c8abc4, punto 3: restic, borg, rsync, clamscan o AIDE recorren /var/lib y tropiezan con el
-    fichero de los secretos: el núcleo lo niega igual, pero el aviso es alto, uno por herramienta y con qué hacer (quién es
-    y cada cuánto se dice, en test_0112_lectores)."""
+    """Verificación de 0c8abc4, punto 3: restic, borg, clamscan o AIDE recorren /var/lib y tropiezan con el fichero de
+    los secretos: el núcleo lo niega igual, pero el aviso es alto, uno por herramienta y con qué hacer (quién es y cada
+    cuánto se dice, en test_0112_lectores)."""
 
     def ev(self, comm, exe, sig=bpflsm.SECRET_MARK):
         return {"action": "self_denied", "sender": 4242, "comm": comm, "exe": exe, "uid": 0, "sig": sig, "n": 3,
-                "target": 99, "at": 1000.0}
+                "target": 99, "at": 1000.0, "kexe": (exe or "?").encode().hex()}
 
     def packaged(self, ok=True, same=True, signed=True):
-        """El ejecutable de un paquete: sin cambios, el mismo que corre y de un repositorio firmado (o no)."""
-        from arx.modules import provenance
+        """El ejecutable de un paquete: sin cambios, el mismo que vio el núcleo y de un repositorio firmado (o no)."""
+        from arx.modules import kshield, provenance, secretreads
         st = contextlib.ExitStack()
         self.addCleanup(st.close)
         for p in (mock.patch.object(provenance, "available", lambda: True),
@@ -244,13 +244,14 @@ class V0c8_BackupToolsAreHighNotCritical(_Isolated):
                                     else None),
                   mock.patch.object(provenance, "intact", lambda path, pkg: ok),
                   mock.patch.object(provenance, "signed_origin", lambda pkg, installed_only=False: (signed, "x")),
-                  mock.patch.object(selfprotect, "_same_exe", lambda path, ident: same)):
+                  mock.patch.object(kshield, "exe_key_of", lambda path, *a: path.encode() if same else b"otro"),
+                  mock.patch.object(secretreads, "_sig", lambda path: [1, 2, 3, 4, 5])):
             st.enter_context(p)
         return st
 
     def test_a_backup_is_high_and_says_what_to_exclude(self):
         self.packaged()
-        for comm, exe in (("restic", "/usr/bin/restic"), ("otro", "/usr/bin/rsync"),
+        for comm, exe in (("restic", "/usr/bin/restic"), ("otro", "/usr/bin/borg"),
                           ("clamscan", "/usr/bin/clamscan"), ("aide", "/usr/bin/aide")):
             f = selfprotect.findings([self.ev(comm, exe)])[0]
             self.assertEqual(f["sev"], "high", comm)
@@ -259,21 +260,26 @@ class V0c8_BackupToolsAreHighNotCritical(_Isolated):
             self.assertIn("Para excluirlos:", f["why"])
             self.assertTrue(f["fp_key"].startswith(f"self_secrets_read|{exe}|paquete="), f["fp_key"])
 
-    def test_each_week_and_each_executable_is_told(self):
+    def test_each_executable_is_told_and_what_is_not_known_every_day(self):
         self.packaged()
         keys = [selfprotect.findings([{**self.ev("rsync", exe), "at": at}])[0]["fp_key"]
-                for exe, at in (("/usr/bin/rsync", 1000.0), ("/usr/bin/rsync", 90_000.0), ("/usr/bin/rsync", 700_000.0),
-                                ("/usr/bin/tar", 1000.0))]
+                for exe, at in (("/usr/bin/restic", 1000.0), ("/usr/bin/restic", 90_000.0), ("/usr/bin/borg", 1000.0))]
         self.assertEqual(keys[0], keys[1])
-        self.assertEqual(len(set(keys)), 3)
+        self.assertEqual(len(set(keys)), 2)
         crit = [selfprotect.findings([{**self.ev("x", "/usr/bin/cat"), "at": at}])[0]["fp_key"]
                 for at in (1000.0, 90_000.0)]
         self.assertNotEqual(crit[0], crit[1])
 
+    def test_a_general_copier_on_its_own_is_critical(self):
+        self.packaged()
+        for exe in ("/usr/bin/rsync", "/usr/bin/tar", "/usr/bin/cp"):
+            f = selfprotect.findings([self.ev(os.path.basename(exe), exe)])[0]
+            self.assertEqual((f["sev"], f["kind"]), ("crit", "self_tamper"), exe)
+
     def test_the_name_alone_leaves_it_critical_with_the_hint(self):
         self.packaged()
         for comm, exe in (("rsync", "/usr/bin/cat"), ("borg", "/usr/bin/python3.11"), ("rsync", None),
-                          ("rsync", "/opt/rsync"), ("rsync", "/usr/bin/rsync (deleted)")):
+                          ("restic", "/opt/restic"), ("restic", "/usr/bin/restic (deleted)")):
             f = selfprotect.findings([self.ev(comm, exe)])[0]
             self.assertEqual((f["sev"], f["kind"]), ("crit", "self_tamper"), (comm, exe))
             self.assertIn(f"Se llama {comm}", f["why"])
@@ -282,14 +288,14 @@ class V0c8_BackupToolsAreHighNotCritical(_Isolated):
     def test_its_executable_has_to_be_the_one_of_the_package(self):
         for kw in ({"ok": False}, {"ok": None}, {"same": False}, {"signed": False}):
             st = self.packaged(**kw)
-            self.assertEqual(selfprotect.findings([self.ev("rsync", "/usr/bin/rsync")])[0]["sev"], "crit", kw)
+            self.assertEqual(selfprotect.findings([self.ev("restic", "/usr/bin/restic")])[0]["sev"], "crit", kw)
             st.close()
         from arx.modules import provenance
         self.packaged()
         with mock.patch.object(provenance, "package_of", mock.Mock(side_effect=provenance.NoAnswer("dpkg"))):
-            self.assertEqual(selfprotect.findings([self.ev("rsync", "/usr/bin/rsync")])[0]["sev"], "crit")
+            self.assertEqual(selfprotect.findings([self.ev("restic", "/usr/bin/restic")])[0]["sev"], "crit")
         with mock.patch.object(provenance, "available", lambda: False):
-            self.assertEqual(selfprotect.findings([self.ev("rsync", "/usr/bin/rsync")])[0]["sev"], "crit")
+            self.assertEqual(selfprotect.findings([self.ev("restic", "/usr/bin/restic")])[0]["sev"], "crit")
 
     def test_the_same_file(self):
         import tempfile

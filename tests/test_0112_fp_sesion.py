@@ -9,12 +9,12 @@ import os
 import struct
 import sys
 import tempfile
-import threading
 import unittest
 from unittest import mock
 
 os.environ["ARX_LANG"] = "es"
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path[:0] = [os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"),
+                os.path.dirname(os.path.abspath(__file__))]
 
 from test_0112_gaterelay import ByteVM  # noqa: E402
 
@@ -24,7 +24,8 @@ from arx.modules import sensors  # noqa: E402
 UID = 1003
 EXE = struct.pack("<QII", 777, 0xfe00001, 4242) + struct.pack("<Q", 1_700_000_000)
 WHO = {"mm": 8, "exe_file": 16, "f_inode": 24, "i_ino": 32, "i_sb": 40, "s_dev": 48, "ctime_sec": 56, "ctime_nsec": 64,
-       "ctime_nsec_w": 4, "task_cred": 72, "cap_effective": 80, "real_parent": 88, "tgid": 96}
+       "ctime_nsec_w": 4, "task_cred": 72, "cap_effective": 80, "real_parent": 88, "tgid": 96, "group_leader": 112,
+       "start_boottime": 120}
 OFF = {"arg": {"bpf": 0, "attr": 1}, "loginuid": 104, "who": WHO}
 SESSION, OWN_CG = 5001, 9009
 MAPS = {"ids": 3, "procs": 4, "denied": 5, "state": 6, "loads": 7, "seq": 8, "marked": 9, "sessions": 10,
@@ -34,11 +35,20 @@ KEYS = {"ids": 8, "sessions": 8, **dict.fromkeys(("procs", "denied", "state", "l
 FDS = {k: MAPS[k] for k in ("marked", "sessions", "nonadmins", "admins", "slices")}
 
 
+BIRTH = 7_000_000_123
+
+
 class LoadVM(ByteVM):
-    """Con la tarea por BTF, los cgroups y el registro de cargas entero."""
-    caps, ppid, exe = 0, 1, EXE
+    """Con la tarea por BTF, los cgroups y el registro de cargas entero: lo que se encuentra en él se cambia en su sitio."""
 
     def helper(self, n, r):
+        if n == bpflsm.HELPER_MAP_LOOKUP and self._name(r[1]) == "loads":
+            got = super().helper(n, r)
+            self.heap += modguard.LOADS_VALUE                      # el valor es mayor que el hueco de los demás mapas
+            if got:
+                key = bytes(self.mem.get(r[2] + i, 0) for i in range(4))
+                self.__dict__.setdefault("held", []).append((got, key))
+            return got
         if n == bpflsm.HELPER_CURRENT_TASK_BTF:
             return self.task[0]
         if n == bpflsm.HELPER_KTIME:
@@ -51,6 +61,8 @@ class LoadVM(ByteVM):
             return UID << 32 | UID
         if n == bpflsm.HELPER_MAP_UPDATE and self._name(r[1]) == "loads":
             key = bytes(self.mem.get(r[2] + i, 0) for i in range(4))
+            if r[4] == 1 and key in self.tables["loads"]:
+                return -17 & self.M64                              # BPF_NOEXIST: ya está
             self.tables["loads"][key] = bytes(self.mem.get(r[3] + i, 0) for i in range(modguard.LOADS_VALUE))
             return 0
         return super().helper(n, r)
@@ -61,13 +73,18 @@ class LoadVM(ByteVM):
         for i in range(0, len(out), 8):
             if out[i] == 0x0F:
                 out[i] = 0x4F
-        return super().run(bytes(out), ctx)
+        got = super().run(bytes(out), ctx)
+        for at, key in self.__dict__.get("held", ()):
+            self.tables["loads"][key] = bytes(self.mem.get(at + i, 0) for i in range(modguard.LOADS_VALUE))
+        return got
 
 
-def load(off=OFF, enforce=True, nonadmin=True, **who):
-    """(lo que dice el programa, lo que queda en el registro) de una carga de un proceso de la cuenta UID."""
+def load(off=OFF, enforce=True, nonadmin=True, before=None, **who):
+    """(lo que dice el programa, lo que queda en el registro) de una carga de un proceso de la cuenta UID. `before`: lo que
+    ya había apuntado de ese proceso."""
     task, mm, f, inode, sb, cred, parent = (0x6000 + 0x100 * i for i in range(7))
-    tables = {"loads": {}, "nonadmins": {struct.pack("<I", UID): b"\1\0\0\0"} if nonadmin else {},
+    lead = 0x7000
+    tables = {"loads": {struct.pack("<I", 4242): before} if before else {}, "nonadmins": {struct.pack("<I", UID): b"\1\0\0\0"} if nonadmin else {},
               "slices": {struct.pack("<I", UID): struct.pack("<Q", SESSION)},
               "state": {struct.pack("<I", 0): struct.pack("<QQQQ", 0, 0, 0, modguard.BPF_F_ENFORCE if enforce else 0)}}
     vm = LoadVM(MAPS, tables, KEYS, 4242, task=[task])
@@ -77,13 +94,14 @@ def load(off=OFF, enforce=True, nonadmin=True, **who):
                         (sb + WHO["s_dev"], 4, dev), (inode + WHO["ctime_sec"], 8, sec),
                         (inode + WHO["ctime_nsec"], 4, nsec), (task + WHO["task_cred"], 8, cred),
                         (cred + WHO["cap_effective"], 8, who.get("caps", 0)), (task + WHO["real_parent"], 8, parent),
-                        (parent + WHO["tgid"], 4, who.get("ppid", 1)), (task + OFF["loginuid"], 4, UID)):
+                        (parent + WHO["tgid"], 4, who.get("ppid", 1)), (task + OFF["loginuid"], 4, UID),
+                        (task + WHO["group_leader"], 8, lead), (lead + WHO["start_boottime"], 8, BIRTH)):
         vm.put(at, size, v)
     ctx, attr = 0x1000, 0x2000
     vm.put(ctx, 8, modguard.BPF_PROG_LOAD)
     vm.put(ctx + 8, 8, attr)
-    vm.put(attr, 4, 8)          # cgroup_skb
-    vm.put(attr + 4, 4, 2)      # dos instrucciones
+    vm.put(attr, 4, who.get("type_", 8))          # cgroup_skb
+    vm.put(attr + 4, 4, who.get("insns", 2))
     code = modguard.bpf_program(off, 3, 4, 5, 6, FDS, 7, 8)
     return vm.run(code, ctx), tables["loads"][struct.pack("<I", 4242)]
 
@@ -99,6 +117,27 @@ class WhoLoadsAProgram(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<QQQ", v, modguard.L_CAPS), (1 << 35, 1, OWN_CG))
         n, _kt, ug, lu, cg, ti, dec = struct.unpack_from("<QQQQQQQ", v)
         self.assertEqual((n, ug & 0xFFFFFFFF, lu, cg, ti, dec), (1, UID, UID, SESSION, 8 | 2 << 32, 1))
+        self.assertEqual(struct.unpack_from("<QQ", v, modguard.L_BIRTH), (BIRTH, 0))
+
+    def test_the_same_load_again_is_counted(self):
+        first = load()[1]
+        got, v = load(before=first)
+        self.assertEqual(got, "deny")
+        self.assertEqual((v[:8], v[8:]), (struct.pack("<Q", 2), first[8:]))
+
+    def test_a_different_one_of_the_same_process_is_told_apart(self):
+        first = load()[1]
+        other = struct.pack("<QII", 778, 0xfe00001, 4242) + struct.pack("<Q", 1_700_000_000)
+        for name, kw in (("otro tipo", {"type_": 2}), ("otro tamaño", {"insns": 40}), ("otro padre", {"ppid": 9}),
+                         ("otras capacidades", {"caps": 1 << 39}), ("decidida de otra manera", {"enforce": False})):
+            v = load(before=first, **kw)[1]
+            self.assertEqual(struct.unpack_from("<Q", v)[0], 2, name)
+            self.assertEqual(struct.unpack_from("<Q", v, modguard.L_MIXED)[0], 1, name)
+            again = load(before=v)[1]                                  # y la de antes después: sigue dicho
+            self.assertEqual(struct.unpack_from("<Q", again, modguard.L_MIXED)[0], 1, name)
+        v = load(before=first[:modguard.L_EXE] + other + first[modguard.L_EXE + 24:])[1]
+        self.assertEqual(struct.unpack_from("<Q", v, modguard.L_MIXED)[0], 1, "otro ejecutable")
+        self.assertEqual(v[modguard.L_EXE:modguard.L_EXE + 24], EXE)   # se ve la última
 
     def test_what_could_not_be_read_whole_leaves_no_cgroup(self):
         got, v = load(mm=0)
@@ -123,27 +162,38 @@ class WhoLoadsAProgram(unittest.TestCase):
             def member(self, struct_, name):
                 return None if name in self.missing else 8
         self.assertEqual(set(modguard._who_fields(Btf())), set(WHO))
-        for name in ("cap_effective", "real_parent", "exe_file"):
+        for name in ("cap_effective", "real_parent", "exe_file", "group_leader"):
             self.assertIsNone(modguard._who_fields(Btf((name,))), name)
 
     def test_a_kernel_that_does_not_accept_them_loads_without_them(self):
+        mg, tried = self.loaded(refused=1)
+        self.assertTrue(mg.bpf_loads)
+        self.assertIsNone(mg.off["who"])
+        self.assertIn("no", mg.who_why)                              # y se dice (arx doctor)
+        self.assertEqual(tried.count(b"arx_mod_bpf"), 2)
+
+    def test_a_kernel_without_the_fields_says_so(self):
+        mg, tried = self.loaded(refused=0, who=None)
+        self.assertTrue(mg.bpf_loads)
+        self.assertIn("BTF", mg.who_why)
+        self.assertEqual(tried.count(b"arx_mod_bpf"), 1)
+        self.assertIsNone(self.loaded(refused=0)[0].who_why)
+
+    def loaded(self, refused, **o):
         tried = []
 
         def prog_load(code, hook, name):
             tried.append(name)
-            if tried.count(b"arx_mod_bpf") == 1 and name == b"arx_mod_bpf":
+            if name == b"arx_mod_bpf" and tried.count(name) <= refused:
                 raise bpflsm.BpfError(13, "no")
             return 40 + len(tried), ""
-        off = {**OFF, "hooks": {"read": 1, "load": 2, "bpf": 3}, "arg": {**OFF["arg"], "read": 1, "load": 0}}
+        off = {**OFF, **o, "hooks": {"read": 1, "load": 2, "bpf": 3}, "arg": {**OFF["arg"], "read": 1, "load": 0}}
         with mock.patch.object(modguard, "offsets", lambda btf: dict(off)), \
                 mock.patch.object(modguard.b, "BTF", mock.Mock()), \
                 mock.patch.object(modguard.b, "map_create", mock.Mock(side_effect=range(20, 40))), \
                 mock.patch.object(modguard.b, "attach", lambda fd: 90), \
                 mock.patch.object(modguard.b, "prog_load", prog_load):
-            mg = modguard.ModGuard(maps=mock.Mock(fds_dict=lambda: FDS), btf_path=os.devnull)
-        self.assertTrue(mg.bpf_loads)
-        self.assertIsNone(mg.off["who"])
-        self.assertEqual(tried.count(b"arx_mod_bpf"), 2)
+            return modguard.ModGuard(maps=mock.Mock(fds_dict=lambda: FDS), btf_path=os.devnull), tried
 
 
 class TheSessionManager(unittest.TestCase):
@@ -170,6 +220,10 @@ class TheSessionManager(unittest.TestCase):
         self.assertEqual(self.manager(cg=72), "/usr/lib/systemd/systemd")
         self.assertEqual(self.manager(caps=1 << 35), "/usr/lib/systemd/systemd")     # cap_wake_alarm no carga nada
 
+    def test_only_the_manager_itself(self):
+        """Lo que el gestor lanza (systemd-executor) no es el gestor."""
+        self.assertEqual({os.path.basename(p) for p in modguard.SESSION_MANAGERS}, {"systemd"})
+
     def test_each_condition_counts(self):
         for name, kw in (("otro ejecutable", {"exe": b"y" * 24}), ("lanzado por otro", {"ppid": 900}),
                          ("un servicio suyo", {"cg": 73}), ("una sesión de consola", {"cg": 74}),
@@ -192,14 +246,29 @@ class TheSessionManager(unittest.TestCase):
         mg.loads_fd, mg.seq_fd = 7, None
         store = {struct.pack("<I", 4242): v}
         with mock.patch.object(modguard.b, "map_items", lambda fd, ks, vs, limit=0: dict(store)), \
-                mock.patch.object(modguard.b, "map_delete", lambda fd, k: store.pop(k, None)):
-            return mg.loads()
+                mock.patch.object(modguard.b, "map_take", lambda fd, k, vs: store.pop(k)):
+            out = mg.loads()
+        self.assertEqual(store, {})
+        return out
 
     def test_the_record_says_so(self):
         self.cgroups[f"{self.UNIT}/init.scope"] = OWN_CG
-        self.assertEqual(self.drain()[0]["manager"], "/usr/lib/systemd/systemd")
+        got = self.drain()[0]
+        self.assertEqual((got["manager"], got["birth"]), ("/usr/lib/systemd/systemd", BIRTH))
         self.assertNotIn("manager", self.drain(ppid=50)[0])
         self.assertEqual(self.drain(ppid=50)[0]["decision"], "denied")
+
+    def test_only_what_the_manager_asks(self):
+        """La pregunta es un programa de red por cgroup de unas instrucciones, y se niega: otra cosa no es la pregunta."""
+        self.cgroups[f"{self.UNIT}/init.scope"] = OWN_CG
+        for name, kw in (("otro tipo", {"type_": 2}), ("un programa de verdad", {"insns": 40}), ("vacío", {"insns": 1}),
+                         ("observada", {"enforce": False}), ("con otras cargas", {"before": load(insns=40)[1]})):
+            self.assertNotIn("manager", self.drain(**kw)[0], name)
+        self.assertIn("manager", self.drain(before=load()[1])[0])        # la misma, dos veces
+        for insns, yes in ((1, False), (2, True), (4, True), (5, False)):
+            self.assertEqual(modguard.is_probe(8, insns, "denied"), yes, insns)
+        for decision in ("observed", "allowed", "window", "?"):
+            self.assertFalse(modguard.is_probe(8, 2, decision), decision)
 
 
 class WhatIsSaidOfIt(unittest.TestCase):
@@ -211,13 +280,40 @@ class WhatIsSaidOfIt(unittest.TestCase):
         p.start()
         self.addCleanup(p.stop)
 
-    def said(self, state, **e):
-        with mock.patch.object(procid, "package_state", lambda path: state):
-            return modguard.findings([{**self.EV, **e}])
+    def said(self, state, main=None, stat=(1, 700), **e):
+        with mock.patch.object(procid, "package_state", lambda path: state), \
+                mock.patch.object(selfprotect, "_stat", lambda pid: stat), \
+                mock.patch.object(modguard.os, "sysconf", lambda name: 100), \
+                mock.patch.object(selfprotect, "_systemd_main",
+                                  lambda unit: main if unit == f"user@{UID}.service" else None):
+            return modguard.findings([{**self.EV, "birth": BIRTH, "born": True, **e}])
 
     def test_nothing_of_the_session_manager(self):
         for state in ("intact", None):
             self.assertEqual(self.said(state, manager="/usr/lib/systemd/systemd"), [], state)
+
+    def test_it_has_to_be_the_one_systemd_started(self):
+        """El padre de ahora no basta: lo dice el linaje del núcleo (`born`) o, si no lo sabe, systemd por su unidad."""
+        m = {"manager": "/usr/lib/systemd/systemd", "born": False}
+        self.assertEqual(self.said("intact", main=9, **m), [])
+        for name, kw in (("otro es el principal", {"main": 10}), ("no contesta", {"main": None}),
+                         ("otro proceso con su pid", {"main": 9, "stat": (1, 900)}),
+                         ("ya no está", {"main": 9, "stat": None}), ("sin nacimiento", {"main": 9, "birth": None})):
+            self.assertEqual([f["sev"] for f in self.said("intact", **{**m, **kw})], ["crit"], name)
+
+    def test_only_what_was_refused(self):
+        got = self.said("intact", manager="/usr/lib/systemd/systemd", decision="observed")
+        self.assertEqual([f["sev"] for f in got], ["high"])
+
+    def test_the_gate_asks_the_lineage(self):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.lin = mock.Mock(born_of_init=lambda pid, birth: True if (pid, birth) == (9, BIRTH) else None)
+        loads = [{"manager": "x", "pid": 9, "birth": BIRTH}, {"manager": "x", "pid": 9, "birth": 5}, {"pid": 9}]
+        k._own_managers(loads)
+        self.assertEqual([a.get("born") for a in loads], [True, False, None])
+        k.lin = None
+        k._own_managers(loads)
+        self.assertFalse(loads[0]["born"])
 
     def test_one_that_is_not_as_its_package_left_it_is_told(self):
         for state in ("modified", "foreign"):
@@ -237,8 +333,8 @@ class WhatIsSaidOfIt(unittest.TestCase):
         self.assertIn("systemd-executor", kcover.PAM_PROGRAMS)
 
 
-class TheKeysOfTheEnrolledDevices(unittest.TestCase):
-    """La cuenta de `arx remote` la llevan las llaves de los equipos dados de alta: entrar con una es lo suyo."""
+class _Devices(unittest.TestCase):
+    """La cuenta de `arx remote`, con un equipo activo y otro desactivado."""
     FP, OTHER = "SHA256:" + "a" * 43, "SHA256:" + "b" * 43
 
     def setUp(self):
@@ -282,6 +378,10 @@ class TheKeysOfTheEnrolledDevices(unittest.TestCase):
         with open(remote._registry_path(), "w", encoding="utf-8", newline="\n") as f:
             json.dump(self.reg, f)
 
+
+class TheKeysOfTheEnrolledDevices(_Devices):
+    """La cuenta de `arx remote` la llevan las llaves de los equipos dados de alta: entrar con una es lo suyo."""
+
     def test_the_active_ones(self):
         self.assertEqual(remote.vouched_keys(), {self.FP: "portatil"})
         self.assertEqual((self.asked[0]["op"], self.asked[0]["file"]), ("base", "remote"))
@@ -305,10 +405,17 @@ class TheKeysOfTheEnrolledDevices(unittest.TestCase):
         self.assertEqual(integrity.ssh_identities("arx-admin", {}), ({self.FP}, set()))
         with mock.patch.object(remote, "AUTH_KEYS", "/otro/authorized_keys"):
             self.assertEqual(integrity.ssh_identities("arx-admin", {}), (set(), set()))
+        # lo que haya sellado de ese fichero no cuenta: solo la lista de los equipos
+        sealed = {self.keys: {"g": "authorized_keys_users"}}
+        with mock.patch.object(integrity, "_ssh_entries", lambda s: {("SHA256:otra", False)}), \
+                mock.patch.object(integrity, "state", lambda path, g: {}):
+            self.assertEqual(integrity.ssh_identities("arx-admin", sealed), ({self.FP}, set()))
+            with mock.patch.object(remote, "AUTH_KEYS", "/otro/authorized_keys"):
+                self.assertEqual(integrity.ssh_identities("arx-admin", sealed), ({"SHA256:otra"}, set()))
 
     def test_the_login_says_which_device(self):
         access = {"method": "publickey", "fingerprint": self.FP}
-        self.assertEqual(guard._remote_device("arx-admin", access), "portatil")
+        self.assertEqual(guard._remote_device("arx-admin", access), ("d1", "portatil"))
         self.assertIsNone(guard._remote_device("arx-admin", {"method": "publickey", "fingerprint": self.OTHER}))
         self.assertIsNone(guard._remote_device("arx-admin", None))
         with mock.patch.object(remote, "HOME", "/otra"):
@@ -319,32 +426,125 @@ class TheKeysOfTheEnrolledDevices(unittest.TestCase):
         self.assertIn("arx remote", f["why"])
         plain = sensors.known_login_finding("ana@10.0.0.7", access, None)
         self.assertNotIn("arx remote", plain["detail"] + plain["why"])
+        self.assertIsNone(guard._remote_device("arx-admin", {**access, "cert": {"id": "x"}}))
 
 
-class TheKeeperReads(unittest.TestCase):
-    def test_who_tried_is_looked_at_while_it_is_there(self):
-        from arx.modules import secretreads
-        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
-        k.lock = threading.Lock()
-        k.sec = mock.Mock(fds={"tries": 5})
-        looked = []
-        with mock.patch.object(bpflsm, "peek_tries", lambda fd: [(70, 253), (71, 9), (72, 251)]), \
-                mock.patch.object(selfprotect, "_exe", lambda pid: f"/usr/bin/p{pid}"), \
-                mock.patch.object(secretreads, "describe", lambda pid, exe: looked.append(pid) or {"exe_id": [1, pid]}):
-            k._peek_readers()
-            k._peek_readers()
-            self.assertEqual(looked, [70, 72])                   # una vez cada uno, y solo los de estos ficheros
-        with mock.patch.object(selfprotect, "_exe", lambda pid: None):   # ya terminó: lo que se vio al momento
-            self.assertEqual(k._reader(70), {"exe": "/usr/bin/p70", "exe_id": [1, 70]})
-            self.assertEqual(k._reader(80)["exe"], None)
+class FromWhichNetwork(_Devices):
+    """Un equipo dado de alta que entra por primera vez desde una red: se dice por los canales, una vez."""
+    BASE = {"sets": {"login_users": {}}}
 
-    def test_peeking_takes_nothing_out(self):
-        store = {struct.pack("<I", 253 << 24 & 0xFFFFFFFF | 70): struct.pack("<QQQQ", 2, 253, 9, 0) + b"\0" * 16,
-                 struct.pack("<I", bpflsm.TRIES_LOST): b"\0" * 48}
-        with mock.patch.object(bpflsm, "map_items", lambda fd, ks, vs, limit=0: dict(store)):
-            got = bpflsm.peek_tries(5)
-        self.assertEqual([sig for _pid, sig in got], [253])
-        self.assertEqual(len(store), 2)
+    def setUp(self):
+        super().setUp()
+        from arx import notify
+        self.reg["devices"]["d3"] = {"id": "d3", "name": "fijo", "fp": "SHA256:" + "c" * 43, "key": "x", "added": 1}
+        self.write()
+        self.sent, self.result, self.channels, self.quiet, self.muted = [], {"webhook": "ok"}, ["webhook"], False, False
+        del remote._arrivals[:]
+        self.addCleanup(remote._arrivals.clear)
+        for p in (mock.patch.object(notify, "send", lambda text, *a, **k: self.sent.append(text) or self.result),
+                  mock.patch.object(notify, "channels", lambda cfg=None: self.channels),
+                  mock.patch.object(notify, "in_quiet_hours", lambda cfg=None: self.quiet),
+                  mock.patch.object(notify, "muted", lambda: self.muted),
+                  mock.patch.object(guard.response, "load_findings", lambda: {}),
+                  mock.patch.object(sensors, "login_session", lambda user, origin: None)):
+            p.start()
+            self.addCleanup(p.stop)
+
+    def login(self, ip, fp=None, method="publickey"):
+        access = {"user": "arx-admin", "origin": ip, "port": 1, "method": method, "key_type": "ED25519",
+                  "fingerprint": fp or self.FP, "cert": None}
+        return sensors.login_finding(f"arx-admin@{ip}", access)
+
+    def sweep(self, *logins, base=None):
+        out = guard._new_logins_only(list(logins), base or self.BASE)
+        remote.tell_new_networks({})
+        return out
+
+    def test_once_for_each_network(self):
+        (f,) = self.sweep(self.login("198.51.100.7"))
+        self.assertEqual((f["kind"], f["sev"]), ("login_known", "low"))     # el hallazgo no puntúa: el aviso va aparte
+        self.assertEqual(len(self.sent), 1)
+        for part in ("portatil", "d1", "198.51.100.0/24", "198.51.100.7", "sudo arx remote remove d1"):
+            self.assertIn(part, self.sent[0])
+        self.sweep(self.login("198.51.100.7"), self.login("198.51.100.200"))
+        self.assertEqual(len(self.sent), 1)
+        self.sweep(self.login("203.0.113.9"))
+        self.assertEqual(len(self.sent), 2)
+        self.sweep()
+        self.assertEqual(len(self.sent), 2)
+
+    def test_each_device_has_its_own(self):
+        fijo = self.reg["devices"]["d3"]["fp"]
+        self.sweep(self.login("198.51.100.7"), self.login("198.51.100.7", fijo))   # los dos, desde la misma dirección
+        self.assertEqual(len(self.sent), 1)
+        self.assertIn("remove d1", self.sent[0])
+        self.assertIn("remove d3", self.sent[0])
+
+    def test_only_enrolled_devices(self):
+        self.sweep(self.login("198.51.100.7", self.OTHER))                    # desactivado
+        self.sweep(self.login("198.51.100.7", method="password"))
+        self.sweep(self.login("198.51.100.7"), base={"sets": {"login_users": {"arx-admin@198.51.100.7": {}}}})
+        self.assertEqual(self.sent, [])                                       # y un origen aceptado no es nuevo
+
+    def test_until_it_is_delivered(self):
+        self.result = {"webhook": "error: no"}
+        self.sweep(self.login("198.51.100.7"))
+        self.sweep()
+        self.assertEqual(len(self.sent), 2)
+        self.result = {"webhook": "ok", "telegram": "error: no"}
+        self.sweep()
+        self.sweep()
+        self.assertEqual(len(self.sent), 3)
+
+    def test_in_quiet_hours_it_waits(self):
+        for name in ("quiet", "muted"):
+            setattr(self, name, True)
+            n = len(self.sent)
+            self.sweep(self.login("198.51.100.7" if name == "quiet" else "203.0.113.7"))
+            self.assertEqual(len(self.sent), n, name)
+            setattr(self, name, False)
+            self.sweep()
+            self.assertEqual(len(self.sent), n + 1, name)
+
+    def test_without_channels_nothing_waits(self):
+        self.channels = []
+        self.sweep(self.login("198.51.100.7"))
+        self.channels = ["webhook"]
+        self.sweep()
+        self.assertEqual(self.sent, [])
+
+    def test_the_network_of_an_address(self):
+        for ip, net in (("198.51.100.7", "198.51.100.0/24"), ("2001:db8:1:2::3", "2001:db8:1::/48"),
+                        ("::ffff:198.51.100.7", "198.51.100.0/24"), ("fe80::1%eth0", "fe80::/48"), ("nada", None)):
+            self.assertEqual(remote.origin_net(ip), net, ip)
+
+    def test_what_is_remembered(self):
+        with mock.patch.object(remote, "NETS_MAX", 2):
+            for i, ip in enumerate(("198.51.100.7", "203.0.113.7", "192.0.2.7")):
+                with mock.patch.object(remote.time, "time", lambda i=i: 1000.0 + i):
+                    self.sweep(self.login(ip))
+        from arx import config
+        path = config.state_dir() / remote.ORIGINS
+        kept = config.read_json(path, {})["devices"]["d1"]
+        self.assertEqual(sorted(kept), ["192.0.2.0/24", "203.0.113.0/24"])
+        del self.reg["devices"]["d1"]                                          # retirado: se olvida
+        self.write()
+        self.sweep(self.login("192.0.2.7", self.reg["devices"]["d3"]["fp"]))
+        self.assertEqual(set(config.read_json(path, {})["devices"]), {"d3"})
+        for text in ("[]", '{"devices": 3}', '{"devices": {"d3": 1}}', "no"):
+            with open(path, "w", encoding="utf-8", newline="\n") as f:
+                f.write(text)
+            self.sweep()
+
+    def test_if_it_cannot_be_written_it_is_kept_for_later(self):
+        from arx import config
+        with mock.patch.object(config, "write_json", mock.Mock(side_effect=OSError)):
+            guard._new_logins_only([self.login("198.51.100.7")], self.BASE)
+            with self.assertRaises(OSError):
+                remote.tell_new_networks({})
+        self.assertEqual(self.sent, [])
+        self.sweep()
+        self.assertEqual(len(self.sent), 1)
 
 
 if __name__ == "__main__":

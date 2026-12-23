@@ -188,7 +188,9 @@ def _who_fields(btf: b.BTF) -> dict | None:
     out = {"mm": m("task_struct", "mm"), "exe_file": m("mm_struct", "exe_file"), "f_inode": m("file", "f_inode"),
            "i_ino": m("inode", "i_ino"), "i_sb": m("inode", "i_sb"), "s_dev": m("super_block", "s_dev"),
            "task_cred": m("task_struct", "cred"), "cap_effective": m("cred", "cap_effective"),
-           "real_parent": m("task_struct", "real_parent"), "tgid": m("task_struct", "tgid"), **kshield._ctime(btf)}
+           "real_parent": m("task_struct", "real_parent"), "tgid": m("task_struct", "tgid"),
+           "group_leader": m("task_struct", "group_leader"), "start_boottime": m("task_struct", "start_boottime"),
+           **kshield._ctime(btf)}
     return None if any(v is None for v in out.values()) else out
 
 
@@ -269,22 +271,24 @@ def load_program(hook: str, off: dict, state_fd: int, log_fd: int) -> bytes:
 # (rootcheck.check_bpf: necesita /proc/kallsyms con direcciones, que el gate no tiene).
 BPF_PROG_LOAD = 5
 # n, ktime, uid_gid, loginuid, cgroup de 2º nivel, tipo|instrucciones<<32, decisión, comm[16]; y quién fue, visto por el
-# núcleo en ese instante (_who_loads): la clave de su ejecutable (24), sus capacidades efectivas, su padre y su cgroup
-LOADS_VALUE = 120
-L_EXE, L_CAPS, L_PPID, L_CG = 72, 96, 104, 112
+# núcleo en ese instante (_who_loads): la clave de su ejecutable (24), sus capacidades efectivas, su padre, su cgroup y
+# cuándo nació (su líder, en ns desde el arranque). El último campo: varias cargas del mismo proceso, y no todas iguales
+LOADS_VALUE = 136
+L_EXE, L_CAPS, L_PPID, L_CG, L_BIRTH, L_MIXED = 72, 96, 104, 112, 120, 128
 LOAD_DECIDED = {0: "allowed", 1: "denied", 2: "observed", 3: "window", 4: "admin", 5: "unknown"}
 BPF_F_ENFORCE = 2
-LV = -264                # el valor del registro de una carga, en la pila: [LV, LV+120) (debajo de lo de kguard.classify)
+LV = -280                # el valor del registro de una carga, en la pila: [LV, LV+136) (debajo de lo de kguard.classify)
 # Lo que hace falta para cargar un programa que haga algo (cap_sys_admin, cap_bpf, cap_perfmon) o para engancharlo a la red
 # (cap_net_admin). Sin ninguna, el núcleo solo contesta si esa clase de programa existe
 BPF_CAPS = 1 << 12 | 1 << 21 | 1 << 38 | 1 << 39
-SESSION_MANAGERS = ("/usr/lib/systemd/systemd", "/usr/lib/systemd/systemd-executor", "/lib/systemd/systemd",
-                    "/lib/systemd/systemd-executor")
+SESSION_MANAGERS = ("/usr/lib/systemd/systemd", "/lib/systemd/systemd")
+CGROUP_SKB = 8           # BPF_PROG_TYPE_CGROUP_SKB: los topes de red de una unidad
+PROBE_INSNS = (2, 4)     # lo que mide la pregunta «¿hay programas de esta clase?»: devolver un número y poco más
 
 
 def _who_loads(off: dict) -> list:
-    """[LV+72, LV+120) = quién hace la carga: la clave de su ejecutable, sus capacidades efectivas, su padre y su cgroup.
-    El cgroup va el último: a cero, lo demás no se pudo leer entero y no vale. Usa r0-r2."""
+    """[LV+72, LV+128) = quién hace la carga: la clave de su ejecutable, sus capacidades efectivas, su padre, cuándo nació
+    y su cgroup. El cgroup se escribe el último: a cero, lo demás no se pudo leer entero y no vale. Usa r0-r2."""
     f = off.get("who")
     if not f:
         return []
@@ -294,16 +298,24 @@ def _who_loads(off: dict) -> list:
             b.ldx_dw(1, 1, f["cap_effective"]), b.stx_dw(10, 1, LV + L_CAPS),
             b.ldx_dw(1, 0, f["real_parent"]), ("jeq_imm", 1, 0, "who"),
             b.ldx_w(1, 1, f["tgid"]), b.stx_dw(10, 1, LV + L_PPID),
+            b.ldx_dw(1, 0, f["group_leader"]), ("jeq_imm", 1, 0, "who"),
+            b.ldx_dw(1, 1, f["start_boottime"]), b.stx_dw(10, 1, LV + L_BIRTH),
             b.call(b.HELPER_CGROUP_ID), b.stx_dw(10, 0, LV + L_CG),
             "who"]
 
 
+def is_probe(prog_type: int, insns: int, decision: str) -> bool:
+    """¿Es la pregunta de si el núcleo tiene programas de red por cgroup, y se negó? Un programa de unas instrucciones,
+    que no hace nada. Una carga que se dejó pasar (el guardián de módulos observando, una ventana) no lo es nunca."""
+    return decision == "denied" and prog_type == CGROUP_SKB and PROBE_INSNS[0] <= insns <= PROBE_INSNS[1]
+
+
 def session_manager(uid, loginuid, caps: int, ppid: int, cg: int, exe_key: bytes) -> str | None:
-    """La ruta de systemd si quien hizo la carga es el gestor de la sesión de esa cuenta (`systemd --user`), por lo que
-    apuntó el núcleo al hacerla: el propio programa de systemd (el mismo fichero: inodo, dispositivo y ctime), lanzado
-    por el PID 1 en su sitio (user@<uid>.service, él mismo o su init.scope), con la cuenta y la sesión de esa unidad y
-    sin capacidades para cargar nada. Al arrancar pregunta al núcleo qué clases de programa hay (cgroup_skb, para los
-    topes de red de sus unidades). Lo que él lanza no es él: va en otro cgroup o tiene otro padre. None si no lo es."""
+    """La ruta de systemd si quien hizo la carga parece el gestor de la sesión de esa cuenta (`systemd --user`), por lo que
+    apuntó el núcleo al hacerla: el propio programa de systemd (el mismo fichero: inodo, dispositivo y ctime), con el
+    PID 1 por padre, en su sitio (user@<uid>.service, él mismo o su init.scope), con la cuenta y la sesión de esa unidad
+    y sin capacidades para cargar nada. Al arrancar pregunta al núcleo si hay programas de red por cgroup (is_probe).
+    Quién lo lanzó lo dicen el linaje o systemd (Keeper._own_managers, unit_main), no esto. None si no lo parece."""
     from arx.modules import kshield, procid
     if ppid != 1 or uid is None or uid != loginuid or caps & BPF_CAPS:
         return None
@@ -353,15 +365,23 @@ def _load_branch(off: dict, state_fd: int, maps: dict | None, loads_fd: int, seq
             b.call(b.HELPER_KTIME), b.ldx_dw(3, 8, 0),
             b.mov_imm(7, 3), ("jgt_reg", 3, 0, "lrec"),              # dentro de la ventana de tu palabra
             b.mov_imm(7, 1)]                                         # negado
+    # una entrada por proceso: la primera carga la crea; las demás suman y, si alguna es distinta (otra clase de programa,
+    # otro tamaño, otro ejecutable tras un exec…), queda dicho y se ve la última
+    same = [x for i in (40, 48, *range(L_EXE, L_MIXED, 8))
+            for x in (b.ldx_dw(1, 0, i), b.ldx_dw(2, 10, LV + i), ("jne_reg", 1, 2, "lmixed"))]
+    look = [b.ld_map_fd(1, loads_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP)]
     out += ["lrec",
-            b.stx_dw(10, 7, LV + 48),
-            b.ld_map_fd(1, loads_fd), b.mov_reg(2, 10), b.add_imm(2, -8), b.call(b.HELPER_MAP_LOOKUP),
-            b.mov_imm(1, 1), ("jeq_imm", 0, 0, "lfresh"),
-            b.ldx_dw(1, 0, 0), b.add_imm(1, 1),
-            "lfresh",
-            b.stx_dw(10, 1, LV),
+            b.stx_dw(10, 7, LV + 48), b.st_dw(10, LV, 1),
+            *look, ("jne_imm", 0, 0, "lmore"),
             b.ld_map_fd(1, loads_fd), b.mov_reg(2, 10), b.add_imm(2, -8),
-            b.mov_reg(3, 10), b.add_imm(3, LV), b.mov_imm(4, b.BPF_ANY), b.call(b.HELPER_MAP_UPDATE),
+            b.mov_reg(3, 10), b.add_imm(3, LV), b.mov_imm(4, 1), b.call(b.HELPER_MAP_UPDATE),   # BPF_NOEXIST
+            ("jeq_imm", 0, 0, "ltell"),
+            *look, ("jeq_imm", 0, 0, "ltell"),                       # otro hilo la creó a la vez
+            "lmore", b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0),
+            *same, ("ja", "ltell"),
+            "lmixed", b.st_dw(0, L_MIXED, 1),
+            *[x for i in range(8, L_MIXED, 8) for x in (b.ldx_dw(1, 10, LV + i), b.stx_dw(0, 1, i))],
+            "ltell",
             b.st_w(10, -16, 0),
             b.ld_map_fd(1, seq_fd), b.mov_reg(2, 10), b.add_imm(2, -16), b.call(b.HELPER_MAP_LOOKUP),
             ("jeq_imm", 0, 0, "lseq"), b.mov_imm(1, 1), b.atomic_add_dw(0, 1, 0),
@@ -518,6 +538,8 @@ class ModGuard:
                 self.links.append(b.attach(fd))
             self.bpf_hook = "bpf" in self.off["hooks"]
             self.bpf_loads = False
+            # por qué no se apunta quién hace cada carga (vacío: se apunta); lo dicen el estado del gate y arx doctor
+            self.who_why = None if self.off.get("who") else tr("this kernel's BTF lacks the fields that tell who did it")
             if self.bpf_hook:
                 try:
                     if self.maps is None:
@@ -526,10 +548,11 @@ class ModGuard:
                             self.loads_fd, self.seq_fd, self.hold_fd)
                     try:
                         fd, _log = b.prog_load(bpf_program(self.off, *args), self.off["hooks"]["bpf"], b"arx_mod_bpf")
-                    except b.BpfError:
+                    except b.BpfError as e:
                         if not self.off.get("who"):
                             raise
                         self.off = {**self.off, "who": None}   # este núcleo no deja leer quién fue: sin ello
+                        self.who_why = str(e)[:200]
                         fd, _log = b.prog_load(bpf_program(self.off, *args), self.off["hooks"]["bpf"], b"arx_mod_bpf")
                     self.bpf_loads = True
                 except b.BpfError:   # sin lo de las cargas (un núcleo sin bpf_get_current_task_btf): lo de siempre
@@ -585,13 +608,18 @@ class ModGuard:
     def loads(self) -> list[dict]:
         """0.1.2 (H11): las cargas de programas BPF apuntadas desde la última vez (y fuera del mapa)."""
         out = []
-        for k, v in b.map_items(self.loads_fd, 4, LOADS_VALUE, limit=MAX_LOG).items():
-            b.map_delete(self.loads_fd, k)
+        for k in b.map_items(self.loads_fd, 4, LOADS_VALUE, limit=MAX_LOG):
+            try:
+                v = b.map_take(self.loads_fd, k, LOADS_VALUE)
+            except OSError:
+                continue
             n, kt, ug, lu, cg, ti, dec = struct.unpack_from("<QQQQQQQ", v)
-            caps, ppid, own_cg = struct.unpack_from("<QQQ", v, L_CAPS)
-            manager = session_manager(int(ug & 0xFFFFFFFF), int(lu), caps, ppid, own_cg, v[L_EXE:L_EXE + 24])
+            caps, ppid, own_cg, birth, mixed = struct.unpack_from("<QQQQQ", v, L_CAPS)
+            manager = session_manager(int(ug & 0xFFFFFFFF), int(lu), caps, ppid, own_cg, v[L_EXE:L_EXE + 24]) \
+                if not mixed and is_probe(int(ti & 0xFFFFFFFF), int(ti >> 32), LOAD_DECIDED.get(int(dec), "?")) \
+                else None
             out.append({"pid": struct.unpack("<I", k)[0], "n": int(n), "kind": "bpf_load",
-                        **({"manager": manager} if manager else {}),
+                        **({"manager": manager, "birth": birth} if manager else {}),
                         "class": {1: "nonadmin", 2: "nonadmin", 3: "nonadmin", 4: "admin", 5: "unknown"}.get(
                             int(dec), "service"),
                         "decision": LOAD_DECIDED.get(int(dec), "?"), "uid": int(ug & 0xFFFFFFFF),
@@ -780,6 +808,18 @@ def manager_intact(path: str) -> bool:
     return procid.package_state(path) not in ("modified", "foreign")
 
 
+def unit_main(e: dict) -> bool:
+    """¿Es ese proceso (el que nació cuando dijo el núcleo, no otro con su pid) el principal de user@<uid>.service, según
+    systemd?"""
+    from arx.modules import selfprotect
+    pid, uid, birth = e.get("pid"), e.get("uid"), e.get("birth")
+    if not all(isinstance(x, int) for x in (pid, uid, birth)) or pid <= 1:
+        return False
+    st = selfprotect._stat(pid)
+    return st is not None and abs(st[1] - birth // (10**9 // os.sysconf("SC_CLK_TCK"))) <= 1 \
+        and selfprotect._systemd_main(f"user@{uid}.service") == pid
+
+
 def _bpf_load_finding(e: dict, who: str) -> dict | None:
     """0.1.2 (H11): una carga de programa BPF. Lo que hace el programa (sus helpers) lo mira el guardián al momento
     (`kcover.inspect_bpf_soon`); aquí, solo desde dónde se cargó."""
@@ -788,7 +828,8 @@ def _bpf_load_finding(e: dict, who: str) -> dict | None:
         kcover.inspect_bpf_soon()
     except Exception:  # noqa: BLE001
         pass
-    if e.get("manager") and manager_intact(str(e["manager"])):
+    if e.get("manager") and e.get("decision") == "denied" and (e.get("born") or unit_main(e)) \
+            and manager_intact(str(e["manager"])):
         return None   # el gestor de la sesión, con lo suyo de cada arranque: el gate lo cuenta (session_probes)
     from arx.modules import rootcheck
     d = e.get("decision")

@@ -260,6 +260,7 @@ _ENTRIES = (
     StateFile("recovery-mnt", "recovery", shape="dir"),
     StateFile("recovery.json", "recovery"),
     StateFile("release-statements", "relsig", shape="dir"),
+    StateFile("remote-origins.json", "remote"),
     StateFile("remote-queue.json", "remote"),
     StateFile("retro.json", "intrusion"),
     StateFile("review-applied.json", "review"),

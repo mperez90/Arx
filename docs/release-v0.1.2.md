@@ -107,7 +107,8 @@ Most servers upgrade with nothing to do. Read this list first; some steps change
     `/var/lib/arx/gate-totp.json`, which only the gate opens. A tool that walks `/var/lib` (restic, borg, rsnapshot,
     clamscan, AIDE…) raises a high alert the first time, with the exact line that excludes that file from it: exclude
     it, or accept the program with `arx accept` (until then, one reminder a week). A program of no package is critical
-    once, and again only if it changes. Backups do not need the file; after restoring on another server, the accounts
+    once, and again only if it changes. For `rsync`, `tar`, `cp` and the like, what counts is the script that runs them;
+    bare, they are critical each day. Backups do not need the file; after restoring on another server, the accounts
     enroll their code again. If `/etc` is kept in a repository (etckeeper), exclude
     `arx/secrets.json`.
 14. **Witnesses before servers** (manual, 14.1): update the witnesses first. A server switches to the new derivation
@@ -497,9 +498,7 @@ every Arx.
 - **With the bpf LSM, the kernel refuses** becoming root through an abused capability to sessions that do not
   administer and to services (a capability learned in the baseline or installed by a verified package is let through),
   and taking a sensitive group (disk, docker, shadow, sudo…) or loading a BPF program to sessions that do not
-  administer. What systemd does by itself when a session opens (its per-user manager asks the kernel which kinds of BPF
-  program it has) raises no alert: it is recognised by its executable, its package and its unit, never by a name.
-  Containers with their own user namespace are never touched. Reading the memory of sshd, sudo or key
+  administer. Containers with their own user namespace are never touched. Reading the memory of sshd, sudo or key
   agents, writing a mounted disk and using another person's SSH agent are recorded; `kernel.strict: true` refuses them
   too. An SSH agent is recognised by who listens on its socket, whatever its path. Loosening any of it needs the window
   of an Arx account.
@@ -686,8 +685,8 @@ every Arx.
 - `arx recon` reports the effective `PasswordAuthentication` and `PermitRootLogin`; root with a key only (the OpenSSH
   default) is low, not high.
 - The snap takes its version from the code.
-- A device enrolled with `arx remote` that connects from a new place is recorded with its name, not alerted: its key is
-  the one in the list Arx keeps.
+- A device enrolled with `arx remote` that connects from a network for the first time: Arx tells you once, with its name
+  and the command that removes it.
 
 ## Breaking changes
 

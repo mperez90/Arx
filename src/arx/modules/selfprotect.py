@@ -2665,7 +2665,10 @@ class Keeper:
         self.kc_why: str | None = None
         self.kc_failed = False                  # se intentó cargar y no pudo (no es «apagado» ni «sin LSM bpf»)
         self.kc_thread = None
-        self.retry = {"bindtrace": Backoff(), "modguard": Backoff(), "kcover": Backoff(), "lineage": Backoff()}
+        self.retry = {"bindtrace": Backoff(), "modguard": Backoff(), "kcover": Backoff(), "lineage": Backoff(),
+                      "readers": Backoff()}
+        self.rl = None                          # 0.1.2: quién abre lo que solo lee el gate (readerlog)
+        self.rl_why: str | None = None
         self.kc_sync_lock = threading.Lock()
         self.lin = None                         # 0.1.2 · lim-kernel: el linaje (marcas que el núcleo hereda en fork)
         self.lin_why: str | None = None
@@ -4499,6 +4502,75 @@ class Keeper:
                 self._sync_secrets()
             except Exception as e:  # noqa: BLE001 - el conjunto nunca tumba al gate
                 self.sec_state = f"error: {type(e).__name__}: {str(e)[:120]}"
+            self._sync_readers()
+
+    def _sync_readers(self) -> None:
+        """Quién abre lo guardado, apuntado por el núcleo (readerlog), delante de los programas que lo niegan: con los
+        ficheros de ahora, y enganchado otra vez si esos programas cambiaron. Si este núcleo no lo acepta, se dice
+        (kernel_reads): lo negado sigue negado, y cada aviso va como de alguien que no se pudo reconocer."""
+        from arx.modules import bpflsm, readerlog
+        if self.rl is not None and self.rl_of is not self.sg:
+            old, self.rl = self.rl, None
+            old.close()
+        if self.rl is None:
+            if not self.retry["readers"].ready():
+                return
+            try:
+                with self.creating():
+                    self.rl = readerlog.ReaderLog(self.sg.protect_fd)
+                self.rl_of, self.rl_why = self.sg, None
+                self.retry["readers"].ok()
+            except (OSError, ValueError) as e:
+                self.retry["readers"].failed()
+                self.rl_why = f"{type(e).__name__}: {str(e)[:300]}"
+                print(tr("⚠ gate: the kernel does not tell who opens the files only the gate reads ({e})", e=self.rl_why),
+                      flush=True)
+                return
+        fds = getattr(self.sec, "fds", None) or {}
+        try:
+            self._tell_readers()
+            self.rl.attach((id(self.sg), id(self.sec), *(fds.get(k) for k in bpflsm.SEC_LINKS)))
+            self.rl_why = None
+        except OSError as e:
+            self.rl_why = f"{type(e).__name__}: {str(e)[:200]}"
+        if getattr(self, "rl_thread", None) is None and self.rl.ring_fd is not None:
+            self.rl_thread = threading.Thread(target=self._readers_loop, name="arx-readers", daemon=True)
+            self.rl_thread.start()
+
+    def _tell_readers(self) -> None:
+        """Los ficheros guardados ahora, y de qué clase es cada uno: los códigos de las cuentas o una llave de Arx."""
+        from arx.modules import readerlog
+        if self.sec is not None:
+            self.sec.on_files = self._files_changed
+        codes = tuple(self.totp_inode or ())
+        files = {(f[0], f[1]): readerlog.CODES if (f[0], f[1]) == codes else readerlog.OWN_KEY
+                 for f in getattr(self.sec, "files", None) or ()}
+        for f in getattr(self.sg, "arxfiles", None) or ():
+            files.setdefault((f[0], f[1]), readerlog.OWN_KEY)
+        self.rl.set_files(files)
+
+    def _files_changed(self) -> None:
+        """El conjunto cambió de ficheros (el de los códigos se reescribe con otro inodo): se apunta ya el de ahora."""
+        if getattr(self, "rl", None) is None:
+            return
+        try:
+            self._tell_readers()
+        except OSError as _err:
+            vitals.swallowed("selfprotect.Keeper._files_changed", _err)
+
+    def _readers_loop(self) -> None:
+        """Quién lo intentó se mira al momento: su línea de órdenes y su entorno, mientras el proceso sigue ahí."""
+        while True:
+            rl = self.rl
+            try:
+                if rl is None:
+                    time.sleep(1.0)
+                elif rl.wait(1.0):
+                    self._peek_readers()
+            except Exception as _err:  # noqa: BLE001 - lo mira también el repaso de cada 200 ms (arx-kcover)
+                if rl is self.rl:          # si no, se cerró mientras se esperaba: lo sustituyó otro
+                    vitals.swallowed("selfprotect.Keeper._readers_loop", _err)
+                time.sleep(0.2)
 
     def _tpm_status(self) -> dict:
         """Para arx doctor (T1): lo del TPM visto desde el gate (que puede abrirlo sin avisarse a sí mismo)."""
@@ -5216,6 +5288,7 @@ class Keeper:
             if unknown and getattr(self, "accounts", None) is not None:
                 self.accounts.seen |= unknown   # se comprueban en la vuelta siguiente: lo que venga después ya se sabe
             if got or loads:
+                self._own_managers(loads)
                 with self.lock:
                     self.events += [{"at": time.time(), "action": "kcover", **ev} for ev in got]
                     self._count_session_probes(loads)
@@ -5224,29 +5297,75 @@ class Keeper:
                         self.events.append({"at": time.time(), "action": "kernel_code", **a, "exe": _exe(a["pid"]),
                                             "user": _user(who)})
 
-    def _reader(self, pid: int) -> dict:
-        """Qué programa intentó leer lo que solo lee el gate: lo que se vio al momento (_peek_readers) o, si no, ahora."""
-        from arx.modules import secretreads
-        seen = (getattr(self, "_readers", None) or {}).get(pid)
-        if seen is None:
-            exe = _exe(pid)
-            seen = {"exe": exe, **secretreads.describe(pid, exe)}
-        return seen
-
     def _peek_readers(self) -> None:
-        """Los intentos se leen cada 2 s, y una copia pequeña acaba antes: quién es se mira aquí, varias veces por
-        segundo, sin sacar nada del mapa."""
-        from arx.modules import bpflsm, secretreads
-        fds = getattr(self.sec, "fds", None)
-        if not isinstance(fds, dict) or "tries" not in fds:
+        """Lo que el núcleo apuntó y aún no se ha mirado: qué programa es, sin sacar nada del mapa. Lo ya visto se queda
+        como se vio."""
+        from arx.modules import secretreads
+        rl = getattr(self, "rl", None)
+        if rl is None:
             return
         try:
-            tried = bpflsm.peek_tries(fds["tries"])
+            there = rl.peek()
         except OSError:
             return
-        for pid, sig in tried[:READERS_MAX]:
-            if sig in secretreads.MARKS:           # el ya visto se queda como se vio
-                self.__dict__.setdefault("_readers", {})[pid] = self._reader(pid)
+        known = self.__dict__.setdefault("_readers", {})
+        for k in [k for k in there if k not in known][:READERS_MAX]:
+            known.setdefault(k, (time.monotonic(), secretreads.look(there[k])))
+
+    def _who_tried(self, tried: list[dict]) -> list[dict]:
+        """Los intentos de abrir lo guardado, cada uno con quien lo hizo según el núcleo (readerlog). Un proceso que hizo
+        exec entre dos intentos son dos programas: un evento por cada uno. Lo que el núcleo no apuntó va sin decir de
+        quién es, aunque el proceso siga ahí."""
+        from arx.modules import readerlog, secretreads
+        now, wall = time.monotonic(), time.time()
+        try:
+            got = self.rl.take() if getattr(self, "rl", None) is not None else {}
+        except OSError:
+            got = {}
+        # se apunta antes de negar: puede quedar algo cuyo intento sale en el repaso siguiente
+        left = list(getattr(self, "_reads_left", None) or ()) + [(now, k, r) for k, r in got.items()]
+        known = self.__dict__.setdefault("_readers", {})
+        codes = tuple(getattr(self, "totp_inode", None) or ())[1:]
+        out = []
+        for a in tried:
+            base = {"at": wall, "action": "self_denied", "sender": a["sender"], "uid": a.get("uid"), "sig": a["sig"]}
+            n = a["n"]
+            for _at, k, r in left:
+                if r["pid"] != a["sender"] or not r["n"] or not n:
+                    continue
+                part = min(n, r["n"])
+                n, r["n"] = n - part, r["n"] - part
+                if k not in known:
+                    known[k] = (now, secretreads.look(r))
+                out.append({**base, "comm": r["comm"], "exe": None, **known[k][1], "n": part, "target": r["ino"],
+                            "codes": r["class"] == readerlog.CODES,
+                            "tried": wall - max(0.0, now - r["ktime"] / 1e9)})
+            if n:
+                out.append({**base, "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "n": n,
+                            "target": a["target"], "codes": (a["target"],) == codes})
+        self._reads_left = [x for x in left if x[2]["n"] and now - x[0] < READS_KEEP_S]
+        held = {k for _at, k, _r in self._reads_left}
+        self._readers = {k: v for k, v in sorted(known.items(), key=lambda kv: -kv[1][0])[:readerlog.KEEP]
+                         if k in held or now - v[0] < READS_KEEP_S}
+        return out
+
+    def _unread(self) -> dict[str, str]:
+        """Lo que este núcleo no deja apuntar de quién hizo algo, con su porqué (kernel_shield_degraded y arx doctor)."""
+        out = {}
+        if getattr(getattr(self, "mg", None), "who_why", None):
+            out["bpf_load_who"] = str(self.mg.who_why)
+        if getattr(self, "rl_why", None) and self.sg is not None:
+            out["secret_reader_who"] = str(self.rl_why)
+        return out
+
+    def _own_managers(self, loads: list[dict]) -> None:
+        """De las preguntas que parecen del gestor de una sesión (modguard.session_manager), cuáles hizo un proceso que
+        lanzó el PID 1 (el linaje: quién hizo el fork, no quién es su padre ahora) → `born`. Las demás las mira el
+        guardián con systemd (modguard.unit_main)."""
+        lin = getattr(self, "lin", None)
+        for a in loads:
+            if a.get("manager"):
+                a["born"] = bool(lin is not None and lin.born_of_init(a["pid"], a.get("birth") or 0))
 
     def _count_session_probes(self, loads: list[dict]) -> None:
         """Las preguntas al núcleo de los gestores de sesión (modguard.session_manager): sin aviso, y contadas aquí."""
@@ -5366,6 +5485,7 @@ class Keeper:
             + (self.bt.own_fds() if self.bt is not None else []) + \
             (self.kc.own_fds() if self.kc is not None else []) + \
             (list(self.lin.fds) if getattr(self, "lin", None) is not None else []) + \
+            (self.rl.own_fds() if getattr(self, "rl", None) is not None else []) + \
             (list(self.maps.fds) if getattr(self, "maps", None) is not None else []) + \
             ([fd for fd in self.sec.fds.values() if isinstance(fd, int) and fd >= 0]
              if getattr(self, "sec", None) is not None else [])
@@ -5443,7 +5563,7 @@ class Keeper:
     def poll(self) -> list[dict]:
         """Los intentos nuevos, como eventos del gate (con el nombre de quien lo intentó, leído ahora)."""
         from arx.modules import bpflsm, secretreads
-        out = []
+        out, tried = [], []
         if self.sg is not None:
             try:
                 got = self.sg.attempts()
@@ -5451,6 +5571,9 @@ class Keeper:
                 got = []
             soft = not getattr(self.sg, "tpm_strict", True)
             for a in got:
+                if a["sig"] in secretreads.MARKS:
+                    tried.append(a)
+                    continue
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"],
@@ -5490,12 +5613,14 @@ class Keeper:
                         quiet[who] = quiet.get(who, 0) + n
                         self.left_gate_tries = int(getattr(self, "left_gate_tries", 0) or 0) + n
                         continue
+                if a["sig"] in secretreads.MARKS:
+                    tried.append(a)
+                    continue
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": _exe(a["sender"]), "uid": a.get("uid"),
-                            "sig": a["sig"], "n": a["n"], "target": a["target"],
-                            **(self._reader(a["sender"]) if a["sig"] in secretreads.MARKS else {})})
-            self._readers = {}
+                            "sig": a["sig"], "n": a["n"], "target": a["target"]})
             out += _tries_full(self.sec)
+        out += self._who_tried(tried)
         if self.mg is not None or self.kc is not None:
             try:
                 got = self.mg.attempts() if self.mg is not None else []
@@ -5507,6 +5632,7 @@ class Keeper:
                 pass
             with self.lock:   # Z2: un mapa de Arx pedido por su id mientras se creaba
                 got, self.held_attempts = got + list(getattr(self, "held_attempts", None) or []), []
+            self._own_managers(got)
             self._count_session_probes(got)
             for a in got:
                 who = a.get("session_uid") if a.get("session_uid") is not None else a.get("uid")
@@ -6015,6 +6141,7 @@ class Keeper:
                      "slice_seal": getattr(self, "slice_seal", None),
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
+                     "kernel_reads": self._unread(),
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
                      "kcover": sorted(self.kc.loaded) if self.kc is not None else None, "kcover_why": self.kc_why,
                      "kcover_failed": bool(self.kc_failed and self.kc is None),
@@ -10141,6 +10268,7 @@ UNCHECKED_EVERY_S = 3600.0  # y otra vez cada hora mientras dure
 
 
 READERS_MAX = 32               # cuántos de una vez se miran al momento (_peek_readers)
+READS_KEEP_S = 60.0            # lo apuntado cuyo intento aún no ha salido, y lo que se vio de cada proceso
 
 
 def _exe_ident(pid, exe: str | None) -> list | None:
@@ -10348,7 +10476,9 @@ def findings(events: list[dict]) -> list[dict]:
                                      uid=e.get("uid") if e.get("uid") is not None else "?", what=what, n=e.get("n")),
                         "why": why,
                         "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
-                        "fp_key": f"self_tamper|kernel|{e.get('exe')}|{e.get('sig')}"})
+                        # si el proceso ya no está no hay ruta: por su nombre y su cuenta, que dos programas distintos no
+                        # sean el mismo aviso
+                        "fp_key": f"self_tamper|kernel|{e.get('exe') or (e.get('comm'), e.get('uid'))}|{e.get('sig')}"})
         elif a == "self_tries_full":
             out.append({"sev": "crit", "kind": "self_tamper",
                         "detail": tr("the kernel stopped {n} more attempt(s) against Arx than its record holds between two "

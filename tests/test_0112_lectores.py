@@ -1,9 +1,12 @@
 """Qué programa tropieza con lo que solo lee el gate, y cuándo se dice (0.1.2): una copia de seguridad se reconoce por su
-guion y su paquete, no por el intérprete que la corre; quien la aceptó no vuelve a oír de ella mientras no cambie.
+guion, su paquete y lo que carga, no por el intérprete que la corre; quien la aceptó no vuelve a oír de ella mientras no
+cambie.
 
-Los procesos y los paquetes son de mentira; nada de esto lee ningún secreto.
+Los procesos, los ficheros y los paquetes son de mentira; nada de esto lee ningún secreto.
 """
 import contextlib
+import hashlib
+import io
 import os
 import sys
 import tempfile
@@ -11,84 +14,242 @@ import unittest
 from unittest import mock
 
 os.environ["ARX_LANG"] = "es"
-sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "src"))
 
-from arx import config  # noqa: E402
-from arx.modules import baseline, execwatch, fsworker, pkgdb, provenance, secretreads, selfprotect  # noqa: E402
+from arx import config, obstime  # noqa: E402
+from arx.modules import baseline, fsworker, fusefence, kshield, pkgdb, provenance, secretreads, selfprotect  # noqa: E402
 
 DAY = 86400.0
+T0 = 1_000_000.0
 PY, PERL, SH, BASH = "/usr/bin/python3.13", "/usr/bin/perl", "/usr/bin/dash", "/usr/bin/bash"
+JAVA = "/usr/lib/jvm/java-21/bin/java"
+CONF = "/etc/rsnapshot.conf"
+
+
+def key(path):
+    return hashlib.sha256(path.encode()).digest()[:24]
+
+
+class TheCommandLine(unittest.TestCase):
+    """Qué corre un proceso, por su línea de órdenes."""
+
+    def p(self, line, exe=PY, cwd="/srv"):
+        return secretreads.parse(exe, line.split(" "), cwd)
+
+    def test_a_script_is_its_file(self):
+        for exe, line in ((PY, "python3 /usr/bin/borg create r::x /var"), (PERL, "perl -w /usr/bin/borg daily"),
+                          (PERL, "perl -wT -CSDA /usr/bin/borg"), (SH, "sh /usr/bin/borg"),
+                          (SH, "sh -eu -o pipefail /usr/bin/borg"), (BASH, "bash -l -- /usr/bin/borg"),
+                          ("/usr/libexec/platform-python3.9", "platform-python -s -E /usr/bin/borg"),
+                          ("/usr/bin/ruby3.3", "ruby -W0 /usr/bin/borg"), ("/usr/bin/node", "node /usr/bin/borg"),
+                          ("/usr/bin/php8.3", "php -f /usr/bin/borg"), ("/usr/bin/lua5.4", "lua /usr/bin/borg")):
+            got = self.p(line, exe)
+            self.assertEqual(got.get("script"), "/usr/bin/borg", line)
+            self.assertNotIn("code", got, line)
+        self.assertEqual(self.p("mono --debug /opt/d/Duplicati.exe", "/usr/bin/mono-sgen")["script"],
+                         "/opt/d/Duplicati.exe")
+        for line in ("dotnet /opt/d/Duplicati.dll", "dotnet exec /opt/d/Duplicati.dll"):
+            self.assertEqual(self.p(line, "/usr/share/dotnet/dotnet").get("script"), "/opt/d/Duplicati.dll", line)
+
+    def test_a_program_is_itself(self):
+        self.assertEqual(self.p("restic backup /", "/usr/bin/restic"), {})
+
+    def test_a_relative_script_is_taken_from_where_it_runs(self):
+        self.assertEqual(self.p("bash ./diaria.sh", BASH, "/srv/copias")["script"], "/srv/copias/diaria.sh")
+        self.assertNotIn("script", self.p("bash ./diaria.sh", BASH, None))
+        for path in ("/dev/fd/63", "/proc/self/fd/3", "-", "/x/../dev/stdin", "/" + "a" * 400):
+            self.assertNotIn("script", self.p("bash " + path, BASH), path)
+
+    def test_code_on_the_command_line_is_no_script(self):
+        for exe, line in ((PY, "python3 -c x /usr/bin/borg"), (PY, "python3 -Im borg"), (PY, "python3 -cx"),
+                          (PERL, "perl -ne x /usr/bin/borg"), (PERL, "perl -E x"), (BASH, "bash -ec x /usr/bin/borg"),
+                          ("/usr/bin/ruby", "ruby -ne x"), ("/usr/bin/node", "node -e x"),
+                          ("/usr/bin/node", "node --eval=x"), ("/usr/bin/php", "php -r x"),
+                          ("/usr/bin/lua5.4", "lua -e x")):
+            got = self.p(line, exe)
+            self.assertTrue(got.get("inline"), line)
+            self.assertNotIn("script", got, line)
+
+    def test_what_is_not_known_is_not_guessed(self):
+        for exe, line in ((PY, "python3"), (PY, "python3 --nueva /usr/bin/borg"), (BASH, "-bash"),
+                          (BASH, "bash --rcfile /x /usr/bin/borg"), ("/usr/bin/perl", "perl -x/tmp /usr/bin/borg"),
+                          ("/usr/bin/dotnet", "dotnet run"), ("/usr/bin/mono", "mono /opt/guion")):
+            got = self.p(line, exe)
+            self.assertFalse(got.get("script") or got.get("inline"), line)
+
+    def test_options_that_load_code_of_others(self):
+        for exe, line, code in (
+                (PERL, "perl -I /opt/l /usr/bin/borg", {"-I": "/opt/l"}), (PERL, "perl -I/opt/l /usr/bin/borg",
+                                                                          {"-I": "/opt/l"}),
+                (PERL, "perl -MFoo -MBar /usr/bin/borg", {"-M": "Foo,Bar"}), (PERL, "perl -mFoo /usr/bin/borg",
+                                                                              {"-m": "Foo"}),
+                (PY, "python3 -W ignore::a.B /usr/bin/borg", {"-W": "ignore::a.B"}),
+                (PY, "python3 -X presite=a /usr/bin/borg", {"-X": "presite=a"}),
+                ("/usr/bin/ruby", "ruby -r foo /usr/bin/borg", {"-r": "foo"}),
+                ("/usr/bin/node", "node --require /opt/x.js /usr/bin/borg", {"--require": "/opt/x.js"}),
+                ("/usr/bin/node", "node --import=/opt/x.js /usr/bin/borg", {"--import": "/opt/x.js"}),
+                ("/usr/bin/php", "php -d auto_prepend_file=/x /usr/bin/borg", {"-d": "auto_prepend_file=/x"}),
+                ("/usr/bin/lua5.4", "lua -l foo /usr/bin/borg", {"-l": "foo"})):
+            got = self.p(line, exe)
+            self.assertEqual((got.get("script"), got.get("code")), ("/usr/bin/borg", code), line)
+        for line in ("python3 -W ignore /usr/bin/borg", "python3 -W ignore::DeprecationWarning /usr/bin/borg",
+                     "python3 -X utf8 -X dev /usr/bin/borg"):
+            self.assertNotIn("code", self.p(line), line)
+
+    def test_programs_that_run_anything(self):
+        for exe in ("/usr/lib64/ld-linux-x86-64.so.2", "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1",
+                    "/usr/bin/mawk", "/usr/bin/gawk", "/usr/bin/gdb", "/usr/bin/expect", "/usr/bin/qemu-aarch64-static"):
+            self.assertEqual(self.p("x /usr/bin/borg", exe), {"lang": "any"}, exe)
+
+    def test_java_is_its_jar(self):
+        got = self.p("java -Xmx512m -Dlog=/tmp/x -jar /opt/a/agent.jar -v", JAVA)
+        self.assertEqual((got["script"], "code" in got, "main" in got), ("/opt/a/agent.jar", False, False))
+        got = self.p("java -cp /opt/a/a.jar:/opt/a/b.jar com.x.Main", JAVA)
+        self.assertEqual((got["script"], got["jars"], got["main"]), ("/opt/a/a.jar", ["/opt/a/b.jar"], "com.x.Main"))
+        got = self.p("java -Djava.library.path=/opt/n -jar /opt/a/agent.jar", JAVA)
+        self.assertEqual(got["code"], {"-Djava.library.path": "/opt/n"})
+        for line in ("java -version", "java -javaagent:/tmp/x.jar -jar /opt/a.jar", "java -cp /opt/a.jar",
+                     "java Main", "java @/tmp/args", "java -XX:OnError=x -jar /opt/a.jar", "java -jar"):
+            self.assertNotIn("script", self.p(line, JAVA), line)
+
+    def test_the_files_it_is_given(self):
+        got = self.p("perl /usr/bin/rsnapshot -c my.conf --config=/etc/a.conf --x=/etc/b -f/etc/c /var/lib -v alpha", PERL,
+                     "/srv")["files"]
+        self.assertEqual(got, [["c", "/srv/my.conf"], ["c", "/etc/a.conf"], ["p", "/etc/b"], ["c", "/etc/c"],
+                               ["p", "/var/lib"]])
+        self.assertEqual(self.p("sh /usr/bin/borg -c 5", SH)["files"], [["p", "/srv/5"]])     # un número no es un fichero
 
 
 class Processes:
-    """Un árbol de procesos: pid → (padre, ejecutable, argumentos)."""
+    """Un árbol de procesos: pid → (arg_start, ejecutable, argumentos, entorno)."""
 
-    def __init__(self, test, tree, env=None):
-        self.tree, self.env = tree, env or {}
+    def __init__(self, test, tree):
+        self.tree = tree
         st = contextlib.ExitStack()
         test.addCleanup(st.close)
-        for p in (mock.patch.object(selfprotect, "_exe_argv", lambda pid: tree[pid][1:] if pid in tree else None),
-                  mock.patch.object(selfprotect, "_stat", lambda pid: (tree[pid][0], 1) if pid in tree else None),
-                  mock.patch.object(selfprotect, "_exe_ident", lambda pid, exe: [1, exe]),
-                  mock.patch.object(execwatch, "_injected_env", lambda pid, start=None: list(self.env.get(pid, ())))):
+        for p in (mock.patch.object(secretreads, "_image", lambda pid: tree[pid][0] if pid in tree else None),
+                  mock.patch.object(secretreads, "_fixed", lambda pid, args: False),
+                  mock.patch.object(secretreads, "_env", lambda pid: dict(tree[pid][3]) if len(tree[pid]) > 3 else {}),
+                  mock.patch.object(secretreads.os, "readlink", lambda p: "/srv"),
+                  mock.patch.object(secretreads.os, "listdir", mock.Mock(side_effect=OSError)),
+                  mock.patch.object(selfprotect, "_exe_argv",
+                                    lambda pid: (tree[pid][1], tree[pid][2].split(" ")) if pid in tree else None),
+                  mock.patch.object(selfprotect, "_exe_ident", lambda pid, exe: [1, exe])):
             st.enter_context(p)
 
 
-class WhoIsIt(unittest.TestCase):
-    def who(self, tree, pid=100, env=None):
-        Processes(self, tree, env)
-        return secretreads.describe(pid, tree[pid][1] if pid in tree else None)
+class WhoWasIt(unittest.TestCase):
+    """Lo que se mira de un proceso, a partir de lo que apuntó el núcleo."""
 
-    def test_a_script_is_its_file_not_its_interpreter(self):
-        for exe, argv in ((PY, ["/usr/bin/python3", "/usr/bin/borg", "create", "repo::x", "/var"]),
-                          (PERL, ["/usr/bin/perl", "-w", "/usr/bin/borg", "daily"]),
-                          (SH, ["/bin/sh", "/usr/bin/borg"]),
-                          ("/usr/libexec/platform-python3.9", ["platform-python", "-s", "/usr/bin/borg"])):
-            got = self.who({100: (1, exe, argv)})
-            self.assertEqual(got.get("script"), "/usr/bin/borg", exe)
-            self.assertNotIn("by", got)
+    def look(self, tree, pid=100, above=(), args=None, comm=None):
+        Processes(self, tree)
+        exe = tree[pid][1] if pid in tree else "/usr/bin/x"
+        return secretreads.look({"pid": pid, "exe": key(exe), "args": args if args is not None else pid * 10,
+                                 "comm": comm or os.path.basename(exe)[:15],
+                                 "above": [(p, p * 10) for p in above]})
 
-    def test_a_program_is_its_executable(self):
-        self.assertEqual(self.who({100: (1, "/usr/bin/restic", ["restic", "backup", "/"])}),
-                         {"exe_id": [1, "/usr/bin/restic"]})
+    def test_the_program_and_its_script(self):
+        got = self.look({100: (1000, PY, "/usr/bin/python3 /usr/bin/borg create", {"PYTHONPATH": "/x"})}, comm="borg")
+        self.assertEqual((got["exe"], got["script"], got["env"], got["argv0"], got["cwd"]),
+                         (PY, "/usr/bin/borg", {"PYTHONPATH": "/x"}, "/usr/bin/python3", "/srv"))
+        self.assertEqual(got["kexe"], key(PY).hex())
+        self.assertFalse({"by", "odd", "gone"} & set(got))
 
-    def test_a_relative_script_is_taken_from_where_it_runs(self):
-        with mock.patch.object(secretreads.os, "readlink", lambda p: "/srv/copias"):
-            self.assertEqual(self.who({100: (1, BASH, ["bash", "./diaria.sh"])})["script"], "/srv/copias/diaria.sh")
-        with mock.patch.object(secretreads.os, "readlink", mock.Mock(side_effect=OSError)):
-            self.assertNotIn("script", self.who({100: (1, BASH, ["bash", "./diaria.sh"])}))
+    def test_another_image_is_not_looked_at(self):
+        """Con otros argumentos en otro sitio, el proceso hizo exec después: lo que se ve no es quien lo intentó."""
+        for tree in ({}, {100: (2000, "/usr/bin/restic", "restic backup")}):
+            got = self.look(tree, args=1000)
+            self.assertEqual((got.get("gone"), got.get("exe")), (True, None))
 
-    def test_code_on_the_command_line_is_no_script(self):
-        for argv in (["python3", "-c", "import x", "/usr/bin/borg"], ["python3"], ["python3", "-m", "borg"]):
-            self.assertNotIn("script", self.who({100: (1, PY, argv)}), argv)
+    def test_one_that_changes_while_it_is_looked_at(self):
+        tree = {100: (1000, "/usr/bin/restic", "restic backup")}
+        Processes(self, tree)
+        seen = iter([1000, 2000, 2000, 2000])
+        with mock.patch.object(secretreads, "_image", lambda pid: next(seen)):
+            got = secretreads.look({"pid": 100, "exe": key("/usr/bin/cat"), "args": 1000, "comm": "cat", "above": []})
+        self.assertTrue(got["gone"])
+        self.assertNotIn("exe", got)
+
+    def test_a_name_that_does_not_match_is_said(self):
+        self.assertTrue(self.look({100: (1000, "/usr/bin/restic", "restic backup")}, comm="otro")["odd"])
+        self.assertNotIn("odd", self.look({100: (1000, "/usr/bin/restic", "/usr/bin/r backup")}, comm="r"))
+
+    def test_the_name_of_one_of_its_threads(self):
+        with mock.patch.object(secretreads.os, "listdir", lambda p: ["100", "101"]), \
+                mock.patch("builtins.open", lambda p, *a, **k: io.BytesIO(b"hilo\n" if "/101/" in p else b"x\n")):
+            self.assertTrue(secretreads._named(100, "hilo", ("restic",)))
+            self.assertFalse(secretreads._named(100, "nadie", ("restic",)))
+
+    TREE = {90: (900, PERL, "perl /usr/bin/rsnapshot daily"), 95: (950, SH, "sh -c x"),
+            100: (1000, "/usr/bin/cp", "cp -al a b")}
 
     def test_a_command_belongs_to_the_script_that_runs_it(self):
-        tree = {90: (1, PERL, ["perl", "/usr/bin/rsnapshot", "daily"]), 95: (90, SH, ["sh", "-c", "cp -al a b"]),
-                100: (95, "/usr/bin/cp", ["cp", "-al", "a", "b"])}
-        self.assertEqual(self.who(tree)["by"],
-                         {"exe": PERL, "exe_id": [1, PERL], "script": "/usr/bin/rsnapshot"})
+        got = self.look(self.TREE, above=(95, 90))
+        self.assertEqual((got["by"]["script"], got["by"]["exe"], got["by"]["exe_id"]),
+                         ("/usr/bin/rsnapshot", PERL, [1, PERL]))
         # y la propia shell de un -c, que abre ella misma el fichero
-        self.assertEqual(self.who(tree, 95)["by"]["script"], "/usr/bin/rsnapshot")
+        self.assertEqual(self.look(self.TREE, 95, above=(90,))["by"]["script"], "/usr/bin/rsnapshot")
 
-    def test_what_is_typed_in_a_console_belongs_to_no_script(self):
-        tree = {80: (1, BASH, ["bash", "/usr/local/bin/sesion.sh"]), 90: (80, BASH, ["-bash"]),
-                100: (90, "/usr/bin/cat", ["cat", "x"])}
-        self.assertNotIn("by", self.who(tree))
-        self.assertNotIn("by", self.who(tree, 90))
+    def test_even_when_the_command_is_gone(self):
+        tree = {k: v for k, v in self.TREE.items() if k != 100}
+        got = self.look(tree, above=(95, 90), args=1000, comm="cp")
+        self.assertEqual((got["gone"], got["by"]["script"]), (True, "/usr/bin/rsnapshot"))
 
-    def test_only_a_few_parents_are_looked_at(self):
-        tree = {50: (1, SH, ["sh", "/root/copia.sh"]), 100: (99, "/usr/bin/cp", ["cp"])}
-        tree.update({p: (p - 1, "/usr/bin/timeout", ["timeout"]) for p in range(60, 100)})
-        tree[60] = (50, "/usr/bin/timeout", ["timeout"])
-        self.assertNotIn("by", self.who(tree))
+    def test_through_what_only_runs_another(self):
+        for exe, line in (("/usr/bin/nice", "nice cp"), ("/usr/bin/timeout", "timeout 5 cp"), ("/usr/bin/cp", "cp x"),
+                          ("/usr/bin/sudo", "sudo cp"), (BASH, "bash /usr/bin/zgrep x")):
+            got = self.look({**self.TREE, 95: (950, exe, line)}, above=(95, 90))
+            self.assertEqual(got.get("by", {}).get("script"), "/usr/bin/rsnapshot", line)
 
-    def test_code_of_others_in_its_environment(self):
-        got = self.who({100: (1, "/usr/bin/restic", ["restic"])}, env={100: ["LD_PRELOAD", "PATH"]})
-        self.assertEqual(got["injected"], ["LD_PRELOAD"])
+    def test_what_cuts_the_way(self):
+        for name, there in (("una consola", (950, BASH, "-bash")), ("un programa cualquiera", (950, "/usr/bin/mc", "mc")),
+                            ("código en la línea", (950, PY, "python3 -c x")), ("ya es otro", (7, SH, "sh -c x")),
+                            ("uno que se llama igual en otro sitio", (950, "/tmp/nice", "nice cp"))):
+            self.assertNotIn("by", self.look({**self.TREE, 95: there}, above=(95, 90)), name)
+        # un Python que espera órdenes y lanza otro: quien está delante es quien escribe, no el guion de más arriba
+        self.assertNotIn("by", self.look({**self.TREE, 95: (950, PY, "python3"), 100: (1000, PY, "python3 -c x")},
+                                         above=(95, 90)))
+        self.assertNotIn("by", self.look(self.TREE, above=(0, 90)))
 
-    def test_a_process_that_is_gone(self):
-        self.assertEqual(self.who({}), {"exe_id": [1, None]})
-        self.assertEqual(set(secretreads.describe("x", "/usr/bin/cat")), {"exe_id"})
+    def test_with_fixed_addresses_nobody_is_named(self):
+        Processes(self, self.TREE)
+        with mock.patch.object(secretreads, "_fixed", lambda pid, args: pid == 95):
+            self.assertNotIn("by", secretreads.look({"pid": 100, "exe": key("/usr/bin/cp"), "args": 1000, "comm": "cp",
+                                                     "above": [(95, 950), (90, 900)]}))
+        with mock.patch.object(secretreads, "_fixed", lambda pid, args: pid == 100):
+            got = secretreads.look({"pid": 100, "exe": key("/usr/bin/cp"), "args": 1000, "comm": "cp", "above": []})
+        self.assertEqual((got.get("gone"), got.get("exe")), (True, None))
+
+    def test_only_what_reads_what_it_is_told_belongs_to_another(self):
+        got = self.look({**self.TREE, 100: (1000, PERL, "perl /root/copia.pl")}, above=(95, 90), comm="copia.pl")
+        self.assertNotIn("by", got)
+        got = self.look({**self.TREE, 100: (1000, SH, "sh /usr/bin/zgrep x")}, above=(95, 90), comm="zgrep")
+        self.assertEqual(got["by"]["script"], "/usr/bin/rsnapshot")
+
+    def test_where_the_arguments_start(self):
+        stat = b"100 (a b) c) S 1 " + b" ".join(str(i).encode() for i in range(5, 53)) + b"\n"
+        with mock.patch("builtins.open", lambda p, *a, **k: io.BytesIO(stat)):
+            self.assertEqual(secretreads._image(100), 48)         # el campo 48 de stat
+        with mock.patch("builtins.open", mock.Mock(side_effect=OSError)):
+            self.assertIsNone(secretreads._image(100))
+
+    def test_with_fixed_addresses_it_proves_nothing(self):
+        def there(aslr, pers):
+            def op(p, *a, **k):
+                if p.endswith("personality") and pers is None:
+                    raise PermissionError
+                return io.BytesIO(aslr if "randomize" in p else pers)
+            return op
+        for aslr, pers, args, fixed in ((b"2\n", b"00000000\n", 5, False), (b"0\n", b"00000000\n", 5, True),
+                                        (b"2\n", b"00040000\n", 5, True), (b"2\n", None, 0x7FFFFFFFE000, True),
+                                        (b"2\n", None, 0x7FFC00000000, False)):
+            with mock.patch("builtins.open", there(aslr, pers)):
+                self.assertEqual(secretreads._fixed(100, args), fixed, (aslr, pers, args))
+
+    def test_the_environment_that_loads_code(self):
+        raw = b"PATH=/x\0LD_PRELOAD=/a.so\0TAR_OPTIONS=--to-command=x\0BASH_FUNC_ls%%=() { x; }\0PYTHONPATH=\0"
+        with mock.patch("builtins.open", lambda p, *a, **k: io.BytesIO(raw)):
+            self.assertEqual(sorted(secretreads._env(100)), ["BASH_FUNC_ls%%", "LD_PRELOAD", "TAR_OPTIONS"])
 
 
 class _Server(unittest.TestCase):
@@ -100,47 +261,79 @@ class _Server(unittest.TestCase):
         self.addCleanup(shutil.rmtree, d, True)
         self.packages = {"/usr/bin/borg": "borgbackup", "/usr/bin/rsnapshot": "rsnapshot", "/usr/bin/restic": "restic",
                          "/usr/bin/rsync": "rsync", "/usr/bin/cat": "coreutils", "/usr/bin/cp": "coreutils",
-                         "/usr/bin/lynis": "lynis", PY: "python3.13", PERL: "perl-base", SH: "dash", BASH: "bash"}
+                         "/usr/bin/tar": "tar", "/usr/bin/lynis": "lynis", PY: "python3.13", PERL: "perl-base",
+                         SH: "dash", BASH: "bash", JAVA: "openjdk", "/opt/pkg/agent.jar": "agent",
+                         "/usr/bin/zgrep": "gzip"}
         self.versions, self.content = dict.fromkeys(self.packages.values(), "1.0"), {}
-        self.intact, self.signed, self.same, self.answers = True, True, True, True
-        self.sets = {}
-        self.stat = {}
+        self.broken, self.signed, self.same, self.answers = set(), True, True, True
+        self.sets, self.stat, self.others, self.sites = {}, {}, set(), []
+        self.now = ("e", 0.0)
 
         def package_of(path):
             if not self.answers:
                 raise provenance.NoAnswer("dpkg")
             return self.packages.get(path)
+
+        def stat(path, **k):
+            if path in self.stat:
+                got = self.stat[path]
+                return got and {"dev": 1, "ino": 5, "size": 1, "mtime_ns": 1, "ctime_ns": 1, "mode": 0o100644, **got}
+            return {"dev": 1, "ino": 5, "size": 1, "mtime_ns": 1, "ctime_ns": 1,
+                    "mode": 0o040755 if path.endswith("/") or "." not in os.path.basename(path) and path not in
+                    self.packages and path not in self.content else 0o100644}
+
+        def chain(path):
+            uid = 1000 if any(path == o or path.startswith(o + "/") for o in self.others) else 0
+            return [("/", {"uid": 0, "mode": 0o040755}, None), (path, {"uid": uid, "mode": 0o100644}, None)]
         st = contextlib.ExitStack()
         self.addCleanup(st.close)
         for p in (mock.patch.dict(os.environ, {"ARX_STATE_DIR": os.path.join(d, "s"),
                                                "ARX_CONFIG_DIR": os.path.join(d, "c")}),
                   mock.patch.object(provenance, "available", lambda: True),
                   mock.patch.object(provenance, "package_of", package_of),
-                  mock.patch.object(provenance, "intact", lambda path, pkg: self.intact),
+                  mock.patch.object(provenance, "intact", lambda path, pkg: path not in self.broken),
                   mock.patch.object(provenance, "signed_origin", lambda pkg, installed_only=False: (self.signed, "x")),
                   mock.patch.object(pkgdb, "version_of", lambda pkg: self.versions.get(pkg)),
                   mock.patch.object(selfprotect, "_same_exe", lambda path, ident: self.same),
-                  mock.patch.object(fsworker, "stat", lambda path, **k: {
-                      "dev": 1, "ino": self.stat.get(path, 5), "size": 1, "mtime_ns": 1, "ctime_ns": 1}),
+                  mock.patch.object(kshield, "exe_key_of", lambda path, *a: key(path) if path not in self.others
+                                    and self.stat.get(path, 1) is not None else None),
+                  mock.patch.object(fusefence, "risky", lambda path: None),
+                  mock.patch.object(obstime, "now", lambda *a: self.now),
+                  mock.patch.object(secretreads, "_asked", {"at": 0.0, "n": -10_000_000}),
+                  mock.patch.object(secretreads.time, "monotonic", lambda: 1.0),
+                  mock.patch.object(secretreads, "_site_code", lambda *a: list(self.sites)),
+                  mock.patch.object(fsworker, "stat", stat), mock.patch.object(fsworker, "chain", chain),
                   mock.patch.object(fsworker, "file_hash", lambda path, *a, **k: {
                       "hex": self.content[path] * 64} if path in self.content else None),
                   mock.patch.object(baseline, "load", lambda *a, **k: {"sets": self.sets})):
             st.enter_context(p)
         os.makedirs(config.state_dir(), exist_ok=True)
 
-    def ev(self, exe, script=None, at=1000.0, sig=253, **k):
+    def ev(self, exe, script=None, at=T0, sig=253, **k):
         return {"action": "self_denied", "sender": 4242, "comm": os.path.basename(script or exe)[:15], "exe": exe,
-                "exe_id": [1, 2], "uid": 0, "sig": sig, "n": 3, "target": 99, "at": at,
+                "kexe": key(exe).hex() if exe else None, "uid": 0, "sig": sig, "n": 3, "target": 99, "at": at,
+                "tried": at, "codes": sig == 253, **({"lang": secretreads._lang(exe)} if exe else {}),
                 **({"script": script} if script else {}), **k}
+
+    def by(self, script="/usr/bin/rsnapshot", exe=PERL, **k):
+        return {"exe": exe, "exe_id": [1, 2], "script": script, "lang": secretreads._lang(exe), "cwd": "/srv", **k}
 
     def said(self, e):
         got = selfprotect.findings([e])
         self.assertLessEqual(len(got), 1)
         return got[0] if got else None
 
+    def later(self, days):
+        self.now = ("e", days * DAY)
+
     def accept(self, f):
         self.sets.setdefault(f["set"], {})[f["item"]] = {}
         return True
+
+    def nobody(self, e, name=None):
+        f = self.said(e)
+        self.assertEqual((f["sev"], f["kind"], "set" in f), ("crit", "self_tamper", False), name)
+        return f
 
 
 class APackagedTool(_Server):
@@ -148,27 +341,37 @@ class APackagedTool(_Server):
         for exe, script, pkg, line in (
                 (PY, "/usr/bin/borg", "borgbackup", "--exclude {}"),
                 (PERL, "/usr/bin/rsnapshot", "rsnapshot", "exclude\tgate-totp.json"),
-                ("/usr/bin/restic", None, "restic", "--exclude {}"),
-                ("/usr/bin/rsync", None, "rsync", "--exclude=gate-totp.json")):
+                ("/usr/bin/restic", None, "restic", "--exclude {}")):
             f = self.said(self.ev(exe, script))
             self.assertEqual((f["sev"], f["kind"], f["set"]), ("high", "self_secrets_read", "secret_readers"), exe)
-            self.assertEqual(f["item"], f"{script or exe}|{pkg}=1.0")
+            self.assertEqual(f["item"], f"{script or exe}|{pkg}=1.0|gate-totp.json")
             self.assertIn(line.format(config.state_dir() / "gate-totp.json"), f["why"])
             self.assertIn("arx accept", f["why"])
             self.assertEqual(f["target"]["package"], pkg)
 
-    def test_a_weekly_reminder_counted_from_the_first_time(self):
-        keys = [self.said(self.ev(PY, "/usr/bin/borg", at=1000.0 + d * DAY))["fp_key"] for d in (0, 1, 6, 7, 13, 14)]
+    def test_a_weekly_reminder_by_the_time_arx_has_seen(self):
+        keys = []
+        for d in (0, 1, 6, 7, 13, 14):
+            self.later(d)
+            keys.append(self.said(self.ev(PY, "/usr/bin/borg", at=T0 + 900 * d * DAY))["fp_key"])   # la pared, loca
         self.assertEqual(keys[0], keys[1])
         self.assertEqual(keys[0], keys[2])
         self.assertEqual(keys[3], keys[4])
         self.assertEqual(len(set(keys)), 3)
+        self.now = ("otra", 5.0)                                   # otra cuenta del tiempo: se empieza de nuevo
+        self.assertNotIn(self.said(self.ev(PY, "/usr/bin/borg"))["fp_key"], keys)
+
+    def test_without_a_time_of_its_own_it_is_told(self):
+        self.now = None
+        with mock.patch.object(secretreads.time, "time", lambda: 50 * DAY):
+            self.assertIn("self_secrets_read", self.said(self.ev(PY, "/usr/bin/borg"))["fp_key"])
 
     def test_accepted_it_is_only_counted(self):
-        f = self.said(self.ev(PY, "/usr/bin/borg"))
+        f = self.said(self.ev(PY, "/usr/bin/borg", at=1000.0))
         self.accept(f)
         for d in range(1, 30):
-            self.assertIsNone(self.said(self.ev(PY, "/usr/bin/borg", at=1000.0 + d * DAY)))
+            self.later(d)
+            self.assertIsNone(self.said(self.ev(PY, "/usr/bin/borg", at=1000.0 + d * DAY)), d)
         self.assertEqual(secretreads.summary(), [{"path": "/usr/bin/borg", "n": 90, "last": 1000.0 + 29 * DAY}])
         self.assertIn("/usr/bin/borg (90 vez/veces, la última el 1970-01-30)", secretreads.summary_line())
         self.assertIsNotNone(self.said(self.ev(PERL, "/usr/bin/rsnapshot")))        # solo ese programa
@@ -181,54 +384,250 @@ class APackagedTool(_Server):
     def test_a_new_version_is_told_again(self):
         self.accept(self.said(self.ev(PY, "/usr/bin/borg")))
         self.versions["borgbackup"] = "1.1"
-        f = self.said(self.ev(PY, "/usr/bin/borg", at=2000.0))
-        self.assertEqual((f["sev"], f["item"]), ("high", "/usr/bin/borg|borgbackup=1.1"))
+        f = self.said(self.ev(PY, "/usr/bin/borg"))
+        self.assertEqual((f["sev"], f["item"]), ("high", "/usr/bin/borg|borgbackup=1.1|gate-totp.json"))
 
     def test_not_as_its_package_left_it_is_critical(self):
         self.accept(self.said(self.ev(PY, "/usr/bin/borg")))
-        self.content["/usr/bin/borg"] = "a"
-        for name in ("intact", "signed"):
-            setattr(self, name, False)
-            f = self.said(self.ev(PY, "/usr/bin/borg", at=2000.0))
+        self.content.update({"/usr/bin/borg": "a", PY: "b"})
+        for name, broken, signed in (("el guion", "/usr/bin/borg", True), ("su intérprete", PY, True), ("nadie", "", False)):
+            self.broken, self.signed = {broken}, signed
+            f = self.said(self.ev(PY, "/usr/bin/borg"))
             self.assertEqual((f["sev"], f["kind"]), ("crit", "self_tamper"), name)
-            setattr(self, name, True)
+        self.broken, self.signed = set(), True
         self.packages.pop(PY)                                     # su intérprete, sin paquete
-        self.assertEqual(self.said(self.ev(PY, "/usr/bin/borg"))["sev"], "crit")
-
-    def test_with_code_of_others_in_its_environment_it_is_not_that_tool(self):
-        self.accept(self.said(self.ev(PY, "/usr/bin/borg")))
-        self.content["/usr/bin/borg"] = "a"
-        f = self.said(self.ev(PY, "/usr/bin/borg", injected=["PYTHONPATH"]))
+        f = self.said(self.ev(PY, "/usr/bin/borg"))
         self.assertEqual(f["sev"], "crit")
-        self.assertTrue(f["item"].endswith("|PYTHONPATH"), f["item"])
-
-    def test_the_command_a_tool_runs_is_that_tool(self):
-        by = {"exe": PERL, "exe_id": [1, 2], "script": "/usr/bin/rsnapshot"}
-        f = self.said(self.ev("/usr/bin/cp", by=by))
-        self.assertEqual((f["sev"], f["item"]), ("high", "/usr/bin/rsnapshot|rsnapshot=1.0|cp"))
-        f = self.said(self.ev("/usr/bin/rsync", by=by))
-        self.assertEqual((f["sev"], f["item"]), ("high", "/usr/bin/rsnapshot|rsnapshot=1.0|rsync"))
-        self.assertIn("/etc/rsnapshot.conf", f["why"])
-        f = self.said(self.ev("/usr/bin/rsync", by={**by, "exe": BASH, "script": "/root/copia.sh"}))
-        self.assertEqual((f["sev"], f["item"]), ("high", "/usr/bin/rsync|rsync=1.0"))
+        self.assertIn(f"|{PY}#{'b' * 16}|", f["item"])            # y su resumen va en el elemento
 
     def test_any_other_packaged_program_is_high_with_the_files(self):
-        f = self.said(self.ev(SH, "/usr/bin/lynis"))
-        self.assertEqual((f["sev"], f["item"]), ("high", "/usr/bin/lynis|lynis=1.0"))
+        self.packages["/usr/libexec/copias"] = "copias"
+        self.versions["copias"] = "2"
+        f = self.said(self.ev("/usr/libexec/copias"))
+        self.assertEqual((f["sev"], f["item"]), ("high", "/usr/libexec/copias|copias=2|gate-totp.json"))
         self.assertIn(str(config.state_dir() / "gate-totp.json"), f["why"])
-        self.assertIn("lynis", f["detail"])
+        self.assertIn("copias", f["detail"])
 
     def test_while_the_package_manager_does_not_answer(self):
+        """Lo ya comprobado vale mientras nada de ello cambie; lo demás va como quien no se reconoce."""
         self.accept(self.said(self.ev(PY, "/usr/bin/borg")))
+        kept = secretreads._load()["/usr/bin/borg|borgbackup=1.0|gate-totp.json"]
+        self.assertEqual(kept["pkg"], "borgbackup")
         self.answers = False
-        self.assertIsNone(self.said(self.ev(PY, "/usr/bin/borg", at=2000.0)))      # el mismo fichero, ya comprobado
-        self.stat["/usr/bin/borg"] = 6                                             # otro
-        self.assertEqual(self.said(self.ev(PY, "/usr/bin/borg", at=2000.0))["sev"], "crit")
-        self.stat.clear()
-        self.assertEqual(self.said(self.ev(PY, "/usr/bin/borg", at=2000.0, injected=["LD_PRELOAD"]))["sev"], "crit")
-        self.assertEqual(self.said(self.ev(PERL, "/usr/bin/rsnapshot"))["sev"], "crit")   # nunca visto
-        by = {"exe": PY, "exe_id": [1, 2], "script": "/usr/bin/borg"}
-        self.assertEqual(self.said(self.ev("/usr/bin/cp", by=by))["sev"], "crit")         # ni una orden suya
+        self.assertIsNone(self.said(self.ev(PY, "/usr/bin/borg")))
+        self.sets.clear()                                                          # sin aceptar: con su paquete
+        f = self.said(self.ev(PY, "/usr/bin/borg"))
+        self.assertEqual((f["sev"], f["target"]["package"]), ("high", "borgbackup"))
+        self.nobody(self.ev(PY, "/usr/bin/borg", sig=251), "el otro fichero no se vio")
+        for path in ("/usr/bin/borg", PY):
+            self.stat[path] = {"ino": 6}                                           # otro
+            self.nobody(self.ev(PY, "/usr/bin/borg"), path)
+            self.stat.clear()
+        self.nobody(self.ev(PY, "/usr/bin/borg", env={"PYTHONPATH": "/opt/l"}))
+        self.nobody(self.ev(PERL, "/usr/bin/rsnapshot"), "nunca visto")
+        self.nobody(self.ev("/usr/bin/cp", by=self.by("/usr/bin/borg", PY)), "ni una orden suya")
+
+
+class WhatTheKernelSaw(_Server):
+    """Quién es lo dice la clave que apuntó el núcleo; sin ella, o si no cuadra, no se reconoce a nadie."""
+
+    def test_the_executable_is_the_one_the_kernel_saw(self):
+        self.accept(self.said(self.ev("/usr/bin/restic")))
+        self.nobody(self.ev("/usr/bin/restic", kexe=key("/tmp/x").hex()))
+        self.nobody(self.ev("/usr/bin/restic", kexe=None))
+        self.nobody(self.ev("/usr/bin/restic", odd=True))
+        with mock.patch.object(fusefence, "risky", lambda path: "fuse"):
+            self.nobody(self.ev("/usr/bin/restic"))
+
+    def test_one_that_is_gone(self):
+        """De un proceso que ya no está se sabe el ejecutable (por su clave, si es el de una orden), no su guion."""
+        gone = {"exe": None, "gone": True, "lang": None}
+        f = self.nobody({**self.ev("/usr/bin/restic"), **gone})
+        self.assertEqual(f["sev"], "crit")
+        f = self.said({**self.ev("/usr/bin/cp", by=self.by("/root/copia.sh", BASH)), **gone})
+        self.assertNotIn("set", f)                                 # sin contenido que resumir
+        self.content["/root/copia.sh"] = "c"
+        f = self.said({**self.ev("/usr/bin/cp", by=self.by("/root/copia.sh", BASH)), **gone})
+        self.assertTrue(f["item"].startswith("/root/copia.sh|"), f["item"])
+        self.nobody({**self.ev(PY), **gone})
+
+    def test_a_script_that_changed_after_the_attempt(self):
+        self.stat["/usr/bin/borg"] = {"ctime_ns": int((T0 + 1) * 1e9)}
+        self.nobody(self.ev(PY, "/usr/bin/borg"))
+        self.stat["/usr/bin/borg"] = {"ctime_ns": int((T0 - 1) * 1e9)}
+        self.assertEqual(self.said(self.ev(PY, "/usr/bin/borg"))["sev"], "high")
+
+    def test_two_unknown_programs_are_two_alerts(self):
+        a, b, c = (self.nobody({**self.ev(x), "exe": None, "gone": True, "lang": None})
+                   for x in ("/usr/bin/cat", "/tmp/x", "/usr/bin/cat"))
+        self.assertNotEqual(a["fp_key"], b["fp_key"])
+        self.assertEqual(a["fp_key"], c["fp_key"])
+        same = [self.nobody({**self.ev(""), "exe": None, "comm": n}) for n in ("uno", "dos")]
+        self.assertNotEqual(same[0]["fp_key"], same[1]["fp_key"])
+
+    def test_only_so_many_are_recognised_in_a_minute(self):
+        with mock.patch.object(secretreads, "_asked", {"at": 0.0, "n": 0}):
+            got = [secretreads._in_time(1.0) for _ in range(secretreads.PER_MINUTE + 5)]
+            self.assertEqual(got.count(True), secretreads.PER_MINUTE)
+            self.assertTrue(secretreads._in_time(61.5))
+            secretreads._asked.update(at=1.0, n=secretreads.PER_MINUTE)
+            self.nobody(self.ev("/usr/bin/restic"))                # de más: como quien no se reconoce, nunca callado
+
+
+class WhatReadsWhateverItIsTold(_Server):
+    """cat, cp, rsync, tar…: cuenta el guion que lo lanza, con esa orden."""
+
+    def test_alone_it_is_critical_each_day_and_cannot_be_accepted(self):
+        for exe in ("/usr/bin/cat", "/usr/bin/rsync", "/usr/bin/tar", "/bin/cat", "/usr/lib/git-core/git",
+                    "/usr/libexec/openssh/sftp-server"):
+            self.packages.setdefault(exe, "x")
+            with mock.patch.object(secretreads.os.path, "lexists", lambda p: p == "/usr/bin/git"):
+                a, b, c = (self.nobody(self.ev(exe, at=at), exe) for at in (T0, T0 + 9000, T0 + DAY))
+            self.assertEqual(a["fp_key"], b["fp_key"])
+            self.assertNotEqual(a["fp_key"], c["fp_key"])
+        self.assertIn("--exclude=gate-totp.json", self.said(self.ev("/usr/bin/tar"))["why"])
+        self.assertIn("guion", self.said(self.ev("/usr/bin/tar"))["why"])
+
+    def test_with_its_script_it_is_the_script_and_the_command(self):
+        for cmd in ("cp", "rsync"):
+            f = self.said(self.ev(f"/usr/bin/{cmd}", by=self.by()))
+            self.assertEqual((f["sev"], f["item"]), ("high", f"/usr/bin/rsnapshot|rsnapshot=1.0|{cmd}|gate-totp.json"))
+            self.assertIn(CONF, f["why"])
+
+    def test_accepting_one_accepts_no_other(self):
+        self.content.update({"/root/copia.sh": "c", "/root/otra.sh": "d"})
+        f = self.said(self.ev("/usr/bin/rsync", by=self.by("/root/copia.sh", BASH)))
+        self.assertEqual((f["sev"], f["item"]), ("crit", f"/root/copia.sh|sha256:{'c' * 32}|rsync|gate-totp.json"))
+        self.accept(f)
+        self.assertIsNone(self.said(self.ev("/usr/bin/rsync", by=self.by("/root/copia.sh", BASH))))
+        self.nobody(self.ev("/usr/bin/rsync"), "a mano")
+        for e in (self.ev("/usr/bin/rsync", by=self.by("/root/otra.sh", BASH)),
+                  self.ev("/usr/bin/cp", by=self.by("/root/copia.sh", BASH)),
+                  self.ev("/usr/bin/rsync", sig=251, by=self.by("/root/copia.sh", BASH))):
+            self.assertIsNotNone(self.said(e))
+        self.content["/root/copia.sh"] = "e"
+        self.assertEqual(self.said(self.ev("/usr/bin/rsync", by=self.by("/root/copia.sh", BASH)))["sev"], "crit")
+
+    def test_the_interpreter_of_the_script_has_to_be_that_one(self):
+        self.same = False
+        self.nobody(self.ev("/usr/bin/cp", by=self.by()))
+
+    def test_a_script_of_the_system_that_reads_what_it_is_told(self):
+        self.nobody(self.ev(SH, "/usr/bin/zgrep"))
+        f = self.said(self.ev(SH, "/usr/bin/zgrep", by=self.by()))
+        self.assertEqual(f["item"], "/usr/bin/rsnapshot|rsnapshot=1.0|zgrep|gate-totp.json")
+
+    def test_the_configuration_has_to_be_of_root(self):
+        """Lo que lanza un guion lo manda su configuración: si es de otro, no es cosa del guion."""
+        def run(files):
+            return self.said(self.ev("/usr/bin/rsync", by=self.by(files=files)))
+        f = run([["c", "/root/mi.conf"]])
+        self.assertEqual(f["item"], "/usr/bin/rsnapshot|rsnapshot=1.0|rsync|/root/mi.conf|gate-totp.json")
+        self.accept(f)
+        self.assertIsNone(run([["c", "/root/mi.conf"]]))
+        self.assertIsNotNone(run([["c", "/root/otra.conf"]]))
+        self.others = {"/home/ana"}
+        self.assertNotIn("set", run([["c", "/home/ana/r.conf"]]))
+        self.assertNotIn("set", run([["p", "/home/ana/lista.txt"]]))
+        self.assertIn("set", run([["p", "/home/ana"]]))             # el directorio que copia, no lo que le manda
+        self.others = {CONF}
+        self.assertNotIn("set", run([]))                            # la de siempre, aunque no se la nombren
+        self.others = set()
+        self.assertNotIn("set", run([["c", None]]))
+        self.assertNotIn("set", run([["p", f"/etc/{i}.x"] for i in range(secretreads.MAX_FILES + 1)]))
+        self.stat["/root/mi.conf"] = {"ctime_ns": int((T0 + 1) * 1e9)}
+        self.assertNotIn("set", run([["c", "/root/mi.conf"]]))      # cambió después
+        self.stat["/root/mi.conf"] = None
+        self.assertNotIn("set", run([["c", "/root/mi.conf"]]))      # ya no está
+        # el guion que lo abre él mismo es el guion, copie lo que copie
+        self.assertEqual(self.said(self.ev(PERL, "/usr/bin/rsnapshot", files=[["c", "/home/ana/r.conf"]]))["sev"], "high")
+
+
+class CodeOfOthers(_Server):
+    """Lo que carga código de otro forma parte de quién es: nunca pasa por su paquete, y solo se acepta si es de root."""
+
+    def test_it_is_not_that_tool(self):
+        self.accept(self.said(self.ev(PY, "/usr/bin/borg")))
+        self.content.update({"/usr/bin/borg": "a", "/opt/l.so": "f"})
+        for kw, tail in (({"env": {"LD_PRELOAD": "/opt/l.so"}}, f"|LD_PRELOAD=/opt/l.so#{'f' * 16}|"),
+                         ({"env": {"PYTHONPATH": "/opt/mod"}}, "|PYTHONPATH=/opt/mod"),
+                         ({"code": {"-W": "ignore::a.B"}}, "|-W=ignore::a.B|")):
+            f = self.said(self.ev(PY, "/usr/bin/borg", **kw))
+            self.assertEqual(f["sev"], "crit", kw)
+            self.assertIn(tail, f["item"])
+            self.assertIn("Corre con código de otros", f["why"])
+
+    def test_what_someone_else_can_change_is_nobody(self):
+        self.content.update({"/usr/bin/borg": "a", "/opt/l.so": "f"})
+        self.others = {"/tmp"}
+        for code in ({"PYTHONPATH": "/tmp/x"}, {"PYTHONPATH": "/opt/a:/tmp/x"}, {"PYTHONPATH": "rel"},
+                     {"LD_PRELOAD": "/tmp/l.so"}, {"PERL5OPT": "-I/tmp/x"}, {"JAVA_TOOL_OPTIONS": "-javaagent:/tmp/a.jar"},
+                     {"PYTHONPATH": "/opt/" + "a" * 300}, {"LD_PRELOAD": ":".join(["/opt/l.so"] * 25)},
+                     {"LD_PRELOAD": "/opt/sin-resumen.so"}):
+            for cwd in (None, "/srv"):
+                if cwd is None or "rel" not in code.values():
+                    self.nobody(self.ev(PY, "/usr/bin/borg", env=code, cwd=cwd), code)
+        self.others = {"/srv"}
+        self.nobody(self.ev(PY, "/usr/bin/borg", env={"PYTHONPATH": "rel"}, cwd="/srv"))
+        self.nobody(self.ev(PY, "/usr/bin/borg", env={"PYTHONPATH": "/opt/a:"}, cwd="/srv"), "vacío: donde está")
+
+    def test_the_one_of_the_script_that_ran_the_command(self):
+        self.content["/usr/bin/rsnapshot"] = "r"
+        f = self.said(self.ev("/usr/bin/rsync", by=self.by(env={"PERL5LIB": "/opt/p"})))
+        self.assertEqual(f["sev"], "crit")
+        self.assertIn("PERL5LIB=/opt/p", f["item"])
+        f = self.said(self.ev("/usr/bin/rsync", env={"LD_LIBRARY_PATH": "/opt/p"}, by=self.by()))
+        self.assertIn("LD_LIBRARY_PATH=/opt/p", f["item"])
+
+    def test_what_python_runs_at_start_without_being_told(self):
+        self.content.update({"/usr/bin/borg": "a", "/usr/lib/python3/dist-packages/a.pth": "p"})
+        self.sites = ["/usr/lib/python3/dist-packages/a.pth"]
+        f = self.said(self.ev(PY, "/usr/bin/borg"))
+        self.assertEqual(f["sev"], "crit")
+        self.assertIn("a.pth", f["item"])
+        self.assertIn("a.pth", f["why"])
+        self.packages[self.sites[0]] = "borgbackup"                # el de un paquete firmado, sin cambios
+        self.assertEqual(self.said(self.ev(PY, "/usr/bin/borg"))["sev"], "high")
+
+    def test_where_python_looks(self):
+        tree = {"/usr/lib/python3/dist-packages/x.pth": b"import otro\n", "/usr/lib/python3.13/sitecustomize.py": b"",
+                "/usr/lib/python3/dist-packages/y.pth": b"/opt/otra\n", "/home/ana/.local/lib/python3.13/site-packages/z.pth":
+                b"\timport\tz\n", "/opt/venv/lib/python3.13/site-packages/v.pth": b"import v\n"}
+        import fnmatch
+        real = secretreads._site_code
+        self.assertIsNotNone(real)
+        import importlib
+        fresh = importlib.util.spec_from_file_location("sr_fresh", secretreads.__file__)
+        mod = importlib.util.module_from_spec(fresh)
+        fresh.loader.exec_module(mod)
+        pw = mock.Mock(pw_dir="/home/ana")
+        with mock.patch.object(fsworker, "glob", lambda pat: [p for p in sorted(tree) if fnmatch.fnmatch(p, pat)
+                                                              and p.count("/") == pat.count("/")]), \
+                mock.patch.object(fsworker, "read", lambda p, n: (None, tree[p])), mock.patch("pwd.getpwuid", lambda u: pw):
+            got = mod._site_code(PY, "/opt/venv/bin/python3", 1003)
+        self.assertEqual(got, sorted(p for p in tree if not p.endswith("y.pth")))
+
+
+class AnInterpreterElsewhere(_Server):
+    """El cargador dinámico no es nadie; un agente en Java es su .jar."""
+
+    def test_the_loader_is_nobody(self):
+        ld = "/usr/lib/aarch64-linux-gnu/ld-linux-aarch64.so.1"
+        self.packages[ld] = "libc6"
+        self.nobody(self.ev(ld))
+        self.content["/root/copia.sh"] = "c"
+        f = self.said(self.ev(ld, by=self.by("/root/copia.sh", BASH)))
+        self.assertIn("/root/copia.sh|", f["item"])
+
+    def test_java_is_its_jar_and_its_package(self):
+        self.nobody(self.ev(JAVA))
+        f = self.said(self.ev(JAVA, "/opt/pkg/agent.jar"))
+        self.assertEqual((f["sev"], f["item"]), ("high", "/opt/pkg/agent.jar|agent=1.0|gate-totp.json"))
+        self.content.update({"/opt/pkg/agent.jar": "a", "/opt/otro/b.jar": "b"})
+        f = self.said(self.ev(JAVA, "/opt/pkg/agent.jar", jars=["/opt/otro/b.jar"], main="com.x.Main"))
+        self.assertEqual(f["sev"], "crit")                         # uno de sus .jar no es de ese paquete
+        self.assertIn("|com.x.Main|", f["item"])
+        self.assertIn(f"/opt/otro/b.jar#{'b' * 16}", f["item"])
 
 
 class WithoutAPackage(_Server):
@@ -237,7 +636,10 @@ class WithoutAPackage(_Server):
         self.content["/opt/copias/borg"] = "a"
 
     def test_critical_once_and_again_only_if_it_changes(self):
-        got = [self.said(self.ev(PY, "/opt/copias/borg", at=1000.0 + d * DAY)) for d in (0, 1, 8, 90)]
+        got = []
+        for d in (0, 1, 8, 90):
+            self.later(d)
+            got.append(self.said(self.ev(PY, "/opt/copias/borg", at=T0 + d * DAY)))
         self.assertEqual({(f["sev"], f["kind"]) for f in got}, {("crit", "self_tamper")})
         self.assertEqual(len({f["fp_key"] for f in got}), 1)
         self.assertIn("/opt/copias/borg", got[0]["why"])
@@ -247,50 +649,47 @@ class WithoutAPackage(_Server):
 
     def test_accepted_until_it_changes(self):
         self.accept(self.said(self.ev(PY, "/opt/copias/borg")))
-        self.assertIsNone(self.said(self.ev(PY, "/opt/copias/borg", at=9 * DAY)))
+        self.assertIsNone(self.said(self.ev(PY, "/opt/copias/borg")))
         self.content["/opt/copias/borg"] = "b"
-        self.assertEqual(self.said(self.ev(PY, "/opt/copias/borg", at=9 * DAY))["sev"], "crit")
+        self.assertEqual(self.said(self.ev(PY, "/opt/copias/borg"))["sev"], "crit")
 
-    def test_a_home_made_script_and_the_command_it_runs(self):
-        self.content["/root/copia.sh"] = "c"
-        by = {"exe": BASH, "exe_id": [1, 2], "script": "/root/copia.sh"}
-        f = self.said(self.ev("/usr/bin/cp", by=by))
-        self.assertEqual((f["sev"], f["item"]), ("crit", f"/root/copia.sh|sha256:{'c' * 32}|cp"))
-        self.accept(f)
-        self.assertIsNone(self.said(self.ev("/usr/bin/cp", by=by)))
-        self.assertIsNotNone(self.said(self.ev("/usr/bin/cat", by=by)))             # otra orden, otro aviso
-
-    def test_what_cannot_be_recognised_is_critical_each_day_and_cannot_be_accepted(self):
+    def test_what_cannot_be_recognised_cannot_be_accepted(self):
         self.content["/opt/venv/bin/python3"] = "d"
-        for e in (self.ev("/usr/bin/cat"), self.ev(PY), self.ev(BASH), self.ev("/opt/venv/bin/python3"),
-                  self.ev("/root/no-esta"), self.ev("")):
-            a, b, c = (self.said({**e, "at": at}) for at in (1000.0, 80_000.0, 90_000.0))
-            self.assertEqual((a["sev"], a["kind"]), ("crit", "self_tamper"), e["exe"])
-            self.assertNotIn("set", a)
-            self.assertEqual(a["fp_key"], b["fp_key"])
-            self.assertNotEqual(a["fp_key"], c["fp_key"])
+        for e in (self.ev(PY), self.ev(BASH), self.ev("/opt/venv/bin/python3"), self.ev("/root/no-esta"),
+                  self.ev(PY, inline=True), self.ev("")):
+            self.nobody(e, e["exe"])
 
-    def test_the_executable_has_to_be_the_one_that_runs(self):
-        self.same = False
-        f = self.said(self.ev(PY, "/usr/bin/borg"))
-        self.assertEqual(f["sev"], "crit")
-        self.assertNotIn("set", f)
 
-    def test_the_key_of_the_tpm_too(self):
+class TheKeysOfArx(_Server):
+    """Se acepta para los secretos de los códigos; una llave propia de Arx, para nadie."""
+
+    def test_nobody_is_accepted_for_them(self):
         for name in ("gate-totp.json", "tpm-auth.key"):
             open(config.state_dir() / name, "w").close()
-        self.assertIn("gate-totp.json", self.said(self.ev("/usr/bin/restic"))["detail"])
+        f = self.said(self.ev("/usr/bin/restic"))
+        self.assertIn("gate-totp.json", f["detail"])
+        self.accept(f)
+        self.assertIsNone(self.said(self.ev("/usr/bin/restic")))
         f = self.said(self.ev("/usr/bin/restic", sig=251))
-        self.assertEqual(f["sev"], "high")
+        self.assertEqual((f["sev"], "set" in f, "item" in f), ("high", False, False))
         self.assertIn("tpm-auth.key", f["detail"])
+        self.assertNotIn("arx accept", f["why"])
+        self.assertIn("--exclude", f["why"])
+        self.sets["secret_readers"]["/usr/bin/restic|restic=1.0|tpm-auth.key"] = {}   # ni aunque esté en la lista
+        self.assertIsNotNone(self.said(self.ev("/usr/bin/restic", sig=251)))
         self.assertIn("TPM", self.said(self.ev("/usr/bin/cat", sig=251))["detail"])
+        self.content["/opt/x"] = "a"
+        self.assertNotIn("arx accept", self.said(self.ev("/opt/x", sig=251))["why"])
+        self.assertEqual([x["path"] for x in secretreads.summary()], ["/usr/bin/restic", "/usr/bin/restic"])
 
 
 class AcceptingIt(_Server):
     def test_accept_forgets_the_reminders_of_that_program_only(self):
         from arx.modules import response
         from arx.modules.response import tier2
-        own, week = (self.said(self.ev(PY, "/usr/bin/borg", at=at)) for at in (1000.0, 1000.0 + 8 * DAY))
+        own = self.said(self.ev(PY, "/usr/bin/borg"))
+        self.later(8)
+        week = self.said(self.ev(PY, "/usr/bin/borg"))
         other = self.said(self.ev("/usr/bin/restic"))
         store = {"f1": {**own}, "f2": {**week}, "f3": {**other}}
         forgotten = []
@@ -301,15 +700,16 @@ class AcceptingIt(_Server):
             out = response.accept("f1")
         self.assertIsNotNone(out)
         self.assertEqual(sorted(set(forgotten)), ["f1", "f2"])
-        self.assertIsNone(self.said(self.ev(PY, "/usr/bin/borg", at=20 * DAY)))
+        self.later(20)
+        self.assertIsNone(self.said(self.ev(PY, "/usr/bin/borg")))
         self.assertIsNotNone(self.said(self.ev("/usr/bin/restic")))
 
     def test_the_set_is_one_a_person_can_accept(self):
         saved = {}
         with mock.patch.object(baseline, "load", lambda *a, **k: {"sets": {}, "meta": {}}), \
                 mock.patch.object(baseline, "save", lambda b, *a, **k: saved.update(b) or True):
-            self.assertTrue(baseline.accept(secretreads.SET, "/usr/bin/borg|borgbackup=1.0"))
-        self.assertIn("/usr/bin/borg|borgbackup=1.0", saved["sets"][secretreads.SET])
+            self.assertTrue(baseline.accept(secretreads.SET, "/usr/bin/borg|borgbackup=1.0|gate-totp.json"))
+        self.assertIn("/usr/bin/borg|borgbackup=1.0|gate-totp.json", saved["sets"][secretreads.SET])
 
 
 class TheExclusionLines(unittest.TestCase):
@@ -333,16 +733,38 @@ class TheExclusionLines(unittest.TestCase):
     def test_every_line_is_of_a_known_tool(self):
         self.assertEqual((set(secretreads._ARGS) | set(secretreads._LINES)) - secretreads.TOOLS, set())
         self.assertFalse(set(secretreads._ARGS) & set(secretreads._LINES))
+        self.assertEqual(secretreads.COPIERS - secretreads.TOOLS, set())
 
 
 class WhatIsRemembered(_Server):
-    def test_only_so_many_programs(self):
-        for i in range(secretreads.KEEP + 5):
+    def fill(self, n, at=T0):
+        for i in range(n):
             self.content[f"/opt/p{i}"] = "a"
-            self.said(self.ev(f"/opt/p{i}", at=1000.0 + i))
+            self.said(self.ev(f"/opt/p{i}", at=at + i))
+
+    def test_the_ones_that_tried_last(self):
+        self.fill(secretreads.KEEP + 5)
         got = secretreads._load()
         self.assertEqual(len(got), secretreads.KEEP)
-        self.assertFalse([k for k in got if k.startswith("/opt/p0|")])
+        self.assertEqual({k.split("|")[0] for k in got}, {f"/opt/p{i}" for i in range(5, secretreads.KEEP + 5)})
+        self.said(self.ev("/opt/p5", at=T0 + 500))                  # vuelve: ya no es el que hace más tiempo
+        self.said(self.ev("/usr/bin/restic", at=T0 + 501))
+        paths = {k.split("|")[0] for k in secretreads._load()}
+        self.assertIn("/opt/p5", paths)
+        self.assertNotIn("/opt/p6", paths)
+
+    def test_what_was_accepted_goes_last(self):
+        self.accept(self.said(self.ev("/usr/bin/restic", at=T0 - 9)))
+        self.fill(secretreads.KEEP + 5)
+        self.assertIn("/usr/bin/restic", {k.split("|")[0] for k in secretreads._load()})
+
+    def test_one_that_was_forgotten_is_told_again(self):
+        first = self.said(self.ev(PY, "/usr/bin/borg"))["fp_key"]
+        self.later(3)
+        self.fill(secretreads.KEEP, at=T0 + 10)
+        self.assertNotIn("/usr/bin/borg", {k.split("|")[0] for k in secretreads._load()})
+        self.later(8)
+        self.assertNotEqual(self.said(self.ev(PY, "/usr/bin/borg", at=T0 + 900))["fp_key"], first)
 
     def test_a_broken_record_starts_again(self):
         for text in ("[]", '{"readers": 3}', '{"readers": {"x": 1}}', "no"):

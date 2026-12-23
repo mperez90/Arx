@@ -94,6 +94,9 @@ class ByteVM:
             elif op == 0x1D:
                 if r[dst] == r[src]:
                     pc += off
+            elif op == 0x5D:
+                if r[dst] != r[src]:
+                    pc += off
             elif op == 0x2D:
                 if r[dst] > r[src]:
                     pc += off
