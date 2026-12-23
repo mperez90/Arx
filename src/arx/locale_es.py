@@ -10724,6 +10724,7 @@ ES = {
     "you released this on {at}, together with other things of {who}: only watching it until {until} UTC. Anything new is contained as always":
         "soltaste esto el {at}, junto con otras cosas de {who}: solo se vigila hasta el {until} UTC. Lo nuevo se contiene como siempre",
     "released: {detail}": "soltado: {detail}",
+    "intrusion confirmed on {user}": "intrusión confirmada en {user}",
     "noted: {detail}. Its processes are also part of something else, and stay contained":
         "apuntado: {detail}. Sus procesos son también parte de otra cosa, y siguen contenidos",
     " · {who} stays frozen whole because of something else: arx undo {fp} releases it":

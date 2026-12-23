@@ -72,11 +72,11 @@ def actor_spender(finding: dict) -> str:
     ip = (finding.get("target") or {}).get("ip") if isinstance(finding.get("target"), dict) else None
     k = ACTOR_UNKNOWN if ip and finding.get("kind") in _base.NET_ORIGIN_KINDS else actor_key(finding)
     if unknown(k):   # lo desconocido, junto: nadie reparte su gasto entre muchos nombres
-        return f"ip:{_net_of(ip)}" if ip else ACTOR_UNKNOWN
+        return f"ip:{_origin_net(ip)}" if ip else ACTOR_UNKNOWN
     return k
 
 
-def _net_of(ip) -> str:
+def _origin_net(ip) -> str:
     try:
         a = ipaddress.ip_address(str(ip))
     except ValueError:
@@ -357,7 +357,7 @@ def released_by_you(finding: dict, a: dict | None = None) -> dict | None:
         return decisions.released(a["key"], blocking._bfp(finding), finding.get("sev"), _procs_of(finding, a),
                                   exact=clear_harm(finding))
     except Exception as _err:  # noqa: BLE001 - sin memoria legible se actúa como siempre
-        vitals.swallowed("response.actors.released", _err)
+        vitals.swallowed("response.released_by_you", _err)
         return None
 
 
@@ -894,7 +894,7 @@ def hold_account(user: str, findings: list[dict], cfg: dict | None = None, now=N
             done.append(got[0])
     causes = [f for f in findings[:16] if f.get("kind")] or [
         {"kind": "intrusion", "sev": "crit", "detail": tr("intrusion confirmed on {user}", user=user),
-         "target": {"user": user}}]
+         "fp_key": f"intrusion|{user}", "target": {"user": user}}]
     if (w := _freeze_actor(a, causes, cfg, now)):
         done.append(w)
     return " · ".join(dict.fromkeys(done))[:1200]
