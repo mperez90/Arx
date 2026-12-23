@@ -236,7 +236,8 @@ class PersistentFlows(unittest.TestCase):
 
     def test_a_service_is_left_to_its_profile(self):
         self._drive(jittered(4, 0.6, 8, random.Random(43)), 8)
-        found, _l = flowwatch.analyze(False, now=NOW, force=True,
+        watched = beacon._Eyes(False, None, NOW, guards=lambda path, opened=None: True, subjects={})
+        found, _l = flowwatch.analyze(False, now=NOW, force=True, eyes=watched,
                                       owner=lambda f: ("unit:nginx.service", "nginx", "www-data", None))
         self.assertEqual(found, [])
 

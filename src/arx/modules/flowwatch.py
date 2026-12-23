@@ -12,8 +12,8 @@ QUIC) abre una y la mantiene días, y no deja serie que mirar. Lo que sí hace e
   · QUIC (UDP/443): un set de nftables con contador por (cuenta . destino . puerto) que solo cuentan los paquetes de
     salida en sentido original de UDP/443 (en un servidor casi no hay QUIC saliente); cada minuto, los que crecieron.
 
-Por flujo vivo ≥ LONG_MIN de una cuenta (lo de una unidad lo mira su perfil), los minutos con datos salientes forman la
-serie y pasan las mismas pruebas que un latido (periodo, dispersión, CV acotado del jitter alto, persistencia,
+Por flujo vivo ≥ LONG_MIN (menos los de un servicio cuya salida ya compara el kernel con su perfil: profile.guard_view),
+los minutos con datos salientes forman la serie y pasan las mismas pruebas que un latido (periodo, dispersión, CV acotado del jitter alto, persistencia,
 tamaño). Nunca contiene sola: es la misma señal `beacon` (mando y control en la historia de la cuenta). Un cliente SSH
 (lo que de verdad es un ssh, también por el cable) no cuenta: sus túneles los juzga la cobertura de SSH. Acotado:
 FLOWS_MAX flujos, BEATS_MAX minutos cada uno.
@@ -537,8 +537,20 @@ def _owner_pid(inode, proc: str = "/proc") -> int | None:
     return None
 
 
+def _flow_path(f: dict, pid: int | None = None, proc: str = "/proc") -> str | None:
+    """La ruta del cgroup del flujo: la del socket (5.7+) o la del proceso que lo tiene."""
+    path = _cgroup_path(f.get("cgroup")) if f.get("cgroup") else None
+    if path is None and pid:
+        try:
+            with open(f"{proc}/{pid}/cgroup", encoding="utf-8", errors="replace", newline="\n") as fh:
+                path = textlines(fh.read(4096))[-1].split("::", 1)[-1].strip("/")
+        except (OSError, IndexError):
+            path = None
+    return path
+
+
 def _who(f: dict, cgroup_path=None, image_of=None, proc: str = "/proc") -> tuple[str, str, str | None, int | None]:
-    """(principal, descripción, cuenta, pid) del dueño del flujo."""
+    """(principal, descripción, cuenta, pid) del dueño del flujo. Deja en `f["path"]` la ruta de su cgroup."""
     import pwd
 
     from arx.modules import imds
@@ -561,6 +573,7 @@ def _who(f: dict, cgroup_path=None, image_of=None, proc: str = "/proc") -> tuple
         except (OSError, IndexError, ValueError):
             path = None
     who, label = imds.principal({"uid": f["uid"], "via": "host"}, path, image_of)
+    f["path"] = path
     return who, label, user, pid
 
 
@@ -596,6 +609,29 @@ def _cgroup_path(cg_id, root: str = "/sys/fs/cgroup", depth: int = 7) -> str | N
     return None
 
 
+def _owner_pids(inodes: set, proc: str = "/proc") -> dict[int, int]:
+    """{inodo de socket: pid} de varios sockets, de una pasada por /proc."""
+    want = {f"socket:[{i}]": i for i in inodes if i}
+    out: dict[int, int] = {}
+    try:
+        names = os.listdir(proc) if want else []
+    except OSError:
+        return out
+    for name in names:
+        if not name.isdigit():
+            continue
+        try:
+            for fd in os.listdir(f"{proc}/{name}/fd"):
+                hit = want.get(os.readlink(f"{proc}/{name}/fd/{fd}"))
+                if hit is not None:
+                    out.setdefault(hit, int(name))
+        except OSError:
+            continue
+        if len(out) == len(want):
+            break
+    return out
+
+
 def _ssh_client(pid) -> bool:
     if not pid:
         return False
@@ -616,11 +652,17 @@ def _ssh_client(pid) -> bool:
         return False
 
 
+def _opened(f: dict) -> float:
+    """Desde cuándo se conoce la conexión viva más antigua del flujo (también antes de reiniciar Arx)."""
+    seen = [v[2] for v in (f.get("c") or {}).values() if isinstance(v[2], (int, float))]
+    return min(seen) if seen else f["first"]
+
+
 def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: float | None = None,
-            force: bool = False, owner=None) -> tuple[list[dict], list[str]]:
+            force: bool = False, owner=None, eyes=None) -> tuple[list[dict], list[str]]:
     """(hallazgos, lo que se aprende) de los flujos largos con latido. `owner(flow) -> (who, label, user, pid)` para
-    las pruebas."""
-    from arx.modules import beacon
+    las pruebas; `eyes`: cómo se miran los servicios (beacon._Eyes)."""
+    from arx.modules import beacon, egress
     now = time.time() if now is None else now
     if not force and now - _state["analyzed"] < ANALYZE_EVERY_S:
         return [], []
@@ -634,7 +676,9 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
         cand = [(k, dict(f, m=array("I", f["m"]), b=array("f", f["b"]))) for k, f in _flows.items()
                 if now - f["first"] >= LONG_MIN * 60 and len(f["m"]) >= beacon.MIN_BEATS]
     own = beacon._own_destinations()
+    eyes = eyes or beacon._Eyes(learning, None, now)
     out, learn = foreign_mark_findings(now) + _overflow_findings(now), []
+    beating = []
     for key, f in cand:
         if f["dst"] in own:
             continue
@@ -642,15 +686,25 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
         if not r["timing"] or r["passed"] < 2:
             continue
         who, label, user, pid = (owner or (lambda fl: _who(fl, cgroup_path, image_of)))(f)
-        if who.startswith("unit:") or _ssh_client(pid):
+        path = f.get("path") or _flow_path(f, pid)
+        if eyes.skip(who, path, _opened(f)) or beacon._item(who, f["dst"], f["port"]) in known:
+            continue
+        beating.append((key, f, r, who, label, user, pid, path))
+    # el programa que tiene la conexión, de una pasada por /proc y solo de lo que se va a decir: un cliente SSH no cuenta
+    pids = _owner_pids({x[1].get("inode") for x in beating if x[6] is None}) if owner is None else {}
+    for key, f, r, who, label, user, pid, path in beating:
+        pid = pid or pids.get(f.get("inode"))
+        if _ssh_client(pid):
             continue
         # en un contenedor con su red, su DNS va por FORWARD: «nadie la resolvió» se mide en el host
         literal = not f.get("netns") and beacon._resolved(f["dst"]) is False and _dns_saw_opening(f.get("c"), now)
+        if literal and who.startswith("unit:"):   # y de un servicio, desde que arrancó el programa que la usa
+            literal = eyes.bare(path, f["dst"], _opened(f), _readlink(f"/proc/{pid}/exe") if pid else None)
         r = {**r, "group": "flow", "ip": f["dst"], "literal": literal,
              "shown": f"{f['dst']} ({'QUIC' if key[0] == 'udp' else 'TCP'}, "
                       f"{int((now - f['first']) // 60)} min{', container' if f.get('netns') else ''})"}
         res = beacon._finding(learning, known, told, now, ("out", f["uid"], None, f["dst"], f["port"]), who, label,
-                              user, f["dst"], f["port"], r)
+                              user, f["dst"], f["port"], r, eyes, path)
         if res == "learn":
             learn.append(beacon._item(who, f["dst"], f["port"]))
         elif res:
@@ -658,7 +712,7 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
             res["target"]["flow_minutes"] = int((now - f["first"]) // 60)
             res["fp_key"] = res["fp_key"] + "|flow"
             out.append(res)
-    return out, sorted(set(learn))
+    return egress.grouped(out), sorted(set(learn))
 
 
 # ── QUIC: el set de nftables ─────────────────────────────────────────────────
@@ -760,6 +814,11 @@ def sample(now: float | None = None) -> int:
         quic = []
     if socks is None and not quic:
         return 0
+    try:   # el nombre de lo que sigue abierto no caduca: una conexión de días se resolvió una vez
+        from arx.modules import dnstunnel
+        dnstunnel.keep({s["dst"] for s in socks or []}, now)
+    except Exception as _err:  # noqa: BLE001 - sin nombres, la dirección
+        vitals.swallowed("flowwatch.sample", _err)
     return note(socks or [], now, quic=quic)
 
 

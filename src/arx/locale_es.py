@@ -9713,6 +9713,8 @@ ES = {
         "solo el servicio de Arx marca sus sockets para que sus canales sobrevivan a sus propios bloqueos; que otro lo haga es intentar colarse (no sirve: la exención exige además el cgroup de Arx)",
     "a process outside Arx sets Arx's own socket mark: it gains nothing, but it tried":
         "un proceso fuera de Arx pone la marca de sockets de Arx: no gana nada, pero lo intentó",
+    "{who} makes regular connections to {n} destinations: {dests}":
+        "{who} se conecta con regularidad a {n} destinos: {dests}",
     "account {user} keeps more long outbound connections than Arx follows per account ({max}): new ones only take the place of silent ones":
         "la cuenta {user} mantiene más conexiones largas de salida de las que Arx sigue por cuenta ({max}): las nuevas solo ocupan el sitio de las que callan",
     "thousands of live connections can be cover for one that calls home: look at what keeps them open":

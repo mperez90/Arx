@@ -25,9 +25,10 @@ repeticiones) y de RITA (dispersión de los intervalos, prevalencia entre máqui
     acceso desconocido, un ejecutable soltado o un webshell en la misma historia, la intrusión se confirma y sus
     destinos se cortan.
 
-Falsos positivos, por construcción: los servicios no se miran aquí (su salida la vigila su perfil de red, profile.py);
-fuera quedan DNS, NTP y DNS sobre TLS, las redes privadas, los destinos del propio Arx y los que comparten tres o más
-cuentas (infraestructura común, la «prevalencia» de RITA). Lo que latió mientras la base aprendía es lo normal
+Falsos positivos, por construcción: un servicio cuya salida ya compara el kernel con su perfil de red (profile.guard_view)
+no se mira aquí; uno que aún se observa, que vale por puertos o que solo se observa, sí, con sus propias reglas (sus
+destinos con nombre se aprenden en su primera semana, y lo que se avisa va en un aviso por servicio); fuera quedan DNS,
+NTP y DNS sobre TLS, las redes privadas, los destinos del propio Arx y los que comparten tres o más cuentas (infraestructura común, la «prevalencia» de RITA). Lo que latió mientras la base aprendía es lo normal
 (conjunto `beacons`, por quién y puerto) y lo demás se acepta con `arx accept`.
 
 Idea C (jurado de latidos): un latido con dos pruebas o más y destino sin DNS se puede llevar a la red de Arx como
@@ -49,7 +50,7 @@ import time
 from array import array
 
 from arx import runcmd
-from arx.modules import nftnl
+from arx.modules import nftnl, vitals
 from arx.textio import textlines
 
 SETS_OUT = ("beacon4", "beacon6")
@@ -86,6 +87,7 @@ SHARED_PRINCIPALS = 3         # tantos «quién» distintos al mismo destino: in
 ANALYZE_EVERY_S = 600
 TELL_EVERY_S = 24 * 3600
 SET_KEY = "beacons"
+ANY = "any"                   # «este servicio habla con muchos por ese puerto» (un proxy, un monitor)
 
 _lock = threading.Lock()
 _series: dict[tuple, dict] = {}      # clave → {"m": array('I'), "c": array('H'), "last": paquetes, "b": array('f')}
@@ -163,6 +165,7 @@ def ingest(elements: list[tuple[tuple, int]], now: float | None = None) -> int:
     now = time.time() if now is None else now
     minute = int(now // 60)
     present, hits = set(), 0
+    fresh: list = []
     with _lock:
         for key, packets in elements:
             if key is None or _skip(key[-2], key[-1]):
@@ -173,6 +176,7 @@ def ingest(elements: list[tuple[tuple, int]], now: float | None = None) -> int:
                 if len(_series) >= KEYS_MAX:
                     _evict(minute)
                 s = _series[key] = {"m": array("I"), "c": array("H"), "last": 0, "b": array("f")}
+                fresh.append(key[-2])
                 delta = packets   # nuevo: todo lo contado es de ahora (un elemento nace con su primera conexión)
             else:
                 delta = packets - s["last"] if packets >= s["last"] else packets   # caducó y volvió a nacer
@@ -190,7 +194,20 @@ def ingest(elements: list[tuple[tuple, int]], now: float | None = None) -> int:
         for key in [k for k in _series if k not in present]:
             _series[key]["last"] = 0
     _state["reads"] += 1
+    _keep_names({k[-2] for k in present}, fresh, now)
     return hits
+
+
+def _keep_names(ips, fresh, now: float) -> None:
+    """El nombre de lo que se sigue usando no caduca (dnstunnel.keep); el de lo nuevo se busca también en lo que vio el
+    vigía del DNS desde el arranque."""
+    try:
+        from arx.modules import dnstunnel
+        for ip in fresh:
+            dnstunnel.adopt(ip, now)
+        dnstunnel.keep(ips, now)
+    except Exception as _err:  # noqa: BLE001 - sin nombres, la dirección
+        vitals.swallowed("beacon._keep_names", _err)
 
 
 def ingest_bytes(elements: list[tuple[tuple, int]]) -> None:
@@ -365,7 +382,8 @@ def tests(s: dict, now_min: int) -> dict:
 
 # ── quién ────────────────────────────────────────────────────────────────────
 def principal(key: tuple, cgroup_path=None, image_of=None) -> tuple[str, str, str | None]:
-    """(principal, descripción, cuenta) de una clave. Los servicios devuelven «unit:…» (los vigila su perfil)."""
+    """(principal, descripción, cuenta) de una clave. Un servicio del sistema es «unit:…»; una unidad de usuario,
+    «user-unit:<cuenta>/…»."""
     import pwd
 
     from arx.modules import imds
@@ -419,6 +437,71 @@ def _own_destinations() -> set[str]:
     return out
 
 
+class _Eyes:
+    """Lo que hace falta para mirar los servicios que ningún perfil vigila ahora: quién los vigila (`guards`), su perfil, si
+    aún aprenden y si se puede decir que nadie resolvió una dirección. Se rehace en cada pasada y lee el perfil y el kernel
+    una vez, cuando hace falta. `since`: desde cuándo se miran (lo de antes ya lo hacían)."""
+
+    def __init__(self, learning: bool, since: float | None, now: float, guards=None, subjects=None, start=None):
+        self.learning, self.since, self.now = learning, since, now
+        self._guards, self._subjects, self._start = guards, subjects, start
+        self._starts: dict = {}
+
+    @property
+    def subjects(self) -> dict:
+        if self._subjects is None:
+            from arx.modules import profile
+            self._subjects = {}
+            try:
+                self._subjects = (profile.load() or {}).get("subjects") or {}
+            except Exception as _err:  # noqa: BLE001 - sin perfiles, se mira todo
+                vitals.swallowed("beacon._Eyes.subjects", _err)
+        return self._subjects
+
+    @property
+    def guards(self):
+        if self._guards is None:
+            from arx.modules import profile
+            try:
+                self._guards = profile.guard_view(self.subjects)
+            except Exception as _err:  # noqa: BLE001 - sin saber quién vigila, se mira todo
+                vitals.swallowed("beacon._Eyes.guards", _err)
+                self._guards = _nobody
+        return self._guards
+
+    def skip(self, who: str, path: str | None, opened: float | None = None) -> bool:
+        """¿Lo vigila ya su perfil (o es de Arx)?"""
+        from arx.modules import egress
+        return who.startswith("unit:") and (egress.own(path) or self.guards(path, opened))
+
+    def subject(self, path: str | None) -> dict | None:
+        from arx.modules import egress
+        s = self.subjects.get(egress.place(path).path)
+        return s if isinstance(s, dict) else None
+
+    def learns(self, path: str | None) -> bool:
+        from arx.modules import egress
+        return self.learning or egress.settling(self.subject(path), self.now)
+
+    def knew(self, path: str | None, dst: str, port) -> bool:
+        from arx.modules import egress
+        return isinstance(port, int) and egress.used_before(self.subject(path), dst, port, self.since)
+
+    def bare(self, path: str | None, dst: str, first: float, exe: str | None = None) -> bool:
+        """¿Una dirección que nadie resolvió, dicho de un servicio?"""
+        from arx.modules import egress
+
+        def start(p, e):
+            if (p, e) not in self._starts:
+                self._starts[(p, e)] = (self._start or egress.oldest_start)(p, e)
+            return self._starts[(p, e)]
+        return egress.unresolved(dst, egress.place(path).path, first, self.now, exe, start)
+
+
+def _nobody(_path, _opened=None) -> bool:
+    return False
+
+
 def _account(key: tuple, who: str, user: str | None) -> str:
     """La cuenta (o la imagen) detrás de una clave: lo que cuenta para «lo comparten varios» (revisión S11: los «quién»
     de una misma cuenta, sesión, cron y uid, los fabrica quien está en ella)."""
@@ -463,8 +546,9 @@ def _dest_name(dst: str) -> str:
 
 
 def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: float | None = None,
-            force: bool = False) -> tuple[list[dict], list[str], list[tuple]]:
-    """(hallazgos, lo que se aprende, claves a vigilar de cerca). Cada ANALYZE_EVERY_S (o `force`)."""
+            force: bool = False, eyes: _Eyes | None = None) -> tuple[list[dict], list[str], list[tuple]]:
+    """(hallazgos, lo que se aprende, claves a vigilar de cerca). Cada ANALYZE_EVERY_S (o `force`). `eyes`: cómo se miran
+    los servicios."""
     now = time.time() if now is None else now
     if not force and now - _state["analyzed"] < ANALYZE_EVERY_S:
         return [], [], []
@@ -481,8 +565,12 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
                     for k, s in _series.items() if len(s["m"]) >= 3 or (len(s["m"]) and s["c"][-1] > 1)}
     results = {k: tests(s, now_min) for k, s in snapshot.items()}
     owners = _owner_cgroups([k for k, r in results.items() if r["timing"]])
+    eyes = eyes or _Eyes(learning, None, now)
     by_dest: dict[tuple, set] = {}
+    by_dest_units: dict[tuple, set] = {}
     names: dict[tuple, tuple] = {}
+    paths: dict[tuple, str | None] = {}
+    skipped: set = set()
     for key in snapshot:
         own_cg = owners.get((key[1], key[-2], key[-1])) if key[0] == "out" and key[2] is None else None
         if own_cg is not None:
@@ -492,26 +580,48 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
         else:
             who = principal(key, cgroup_path, image_of)
         names[key] = who
+        paths[key] = own_cg if own_cg is not None else \
+            cgroup_path(key[2]) if key[0] == "out" and key[2] is not None and cgroup_path else None
+        if eyes.skip(who[0], paths[key]):
+            skipped.add(key)
+            continue
         if who[0].startswith("pod:qos:") and _state.get("kube"):
             continue   # ronda 3 (O13): con el nivel 3, el pod; el nivel 2 de su clase sería un duplicado sin dueño
-        if not who[0].startswith("unit:"):   # S11: una unidad no cuenta para «lo comparten varios» (se descarta antes)
+        if not who[0].startswith("unit:"):   # S11: una unidad no cuenta para «lo comparten varios» de una cuenta
             by_dest.setdefault((key[-2], key[-1]), set()).add(_account(key, who[0], who[2]))
+        by_dest_units.setdefault((key[-2], key[-1]), set()).add(_account(key, who[0], who[2]))   # de un servicio, sí
     own = _own_destinations()
+
+    def shared(key) -> bool:
+        table = by_dest_units if names[key][0].startswith("unit:") else by_dest
+        return len(table.get((key[-2], key[-1]), ())) >= SHARED_PRINCIPALS
+    bares: dict = {}
+
+    def bare(key) -> bool:
+        """¿Nadie resolvió esa dirección? (de un servicio, solo si se puede afirmar)"""
+        if not names[key][0].startswith("unit:"):
+            return _resolved(key[-2]) is False and not _boxed(key, names[key][0])
+        if key not in bares:
+            bares[key] = eyes.bare(paths[key], key[-2], snapshot[key]["m"][0] * 60.0)
+        return bares[key]
     out, learn, watch = [], [], []
+    watch_units: list[tuple] = []
     for key, s in snapshot.items():
         who, label, user = names[key]
         dst, port = key[-2], key[-1]
-        if who.startswith("unit:") or dst in own or len(by_dest.get((dst, port), ())) >= SHARED_PRINCIPALS or \
-                (who.startswith("pod:qos:") and _state.get("kube")):
+        if key in skipped or dst in own or shared(key) or (who.startswith("pod:qos:") and _state.get("kube")):
             continue
         r = results[key]
         if not r["timing"]:
             continue
-        if key[0] == "out" and r["cv"] is None:
-            watch.append((key[1], dst, port))   # pasó la prueba de tiempo: el tamaño se mide de cerca
+        if key[0] == "out" and r["cv"] is None and _item(who, dst, port) not in known:
+            # pasó la prueba de tiempo: el tamaño se mide de cerca (lo de un servicio, sin quitarles el sitio a las cuentas)
+            (watch_units if who.startswith("unit:") else watch).append((key[1], dst, port))
         if r["passed"] < 2:
             continue
-        f = _finding(learning, known, told, now, key, who, label, user, dst, port, r)
+        if who.startswith("unit:"):
+            r = {**r, "literal": bare(key)}
+        f = _finding(learning, known, told, now, key, who, label, user, dst, port, r, eyes, paths[key])
         if f == "learn":
             learn.append(_item(who, dst, port))
         elif f:
@@ -521,7 +631,8 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
     # rota de puerto en la misma IP, entre las IP de un mismo dominio (lo que contestó el DNS: una CDN incluida, porque
     # lo que se agrupa es el nombre) o entre las IP de una misma red. Una serie por separado no es regular; juntas, sí.
     consumed: set = set()
-    for kind, gkeys in _logical_groups(snapshot, names, own, by_dest, cdn):
+    for kind, gkeys in _logical_groups([k for k in snapshot if k not in skipped and k[-2] not in own and not shared(k)],
+                                       names, cdn):
         if any(k in consumed or results[k]["passed"] >= 2 for k in gkeys):
             continue
         minutes = sorted({m for k in gkeys for m in snapshot[k]["m"]})
@@ -539,19 +650,19 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
             per_minute = collections.Counter(m for k in gkeys for m in snapshot[k]["m"])
             one_at_a_time = sum(1 for c in per_minute.values() if c == 1) >= ROTATE_SINGLE_SHARE * len(per_minute)
             dst, port, bonus = ips[0], "*", int(one_at_a_time and not set(ports) & FTP_PORTS)
-            literal = _resolved(ips[0]) is False and not boxed
+            literal = bare(key) and not boxed
         elif kind == "domain":
             dst, port, bonus, literal = _dest_name(ips[0]), (ports[0] if len(ports) == 1 else "*"), 0, False
         else:                  # la misma red, sin CDN
             dst = _prefix(ips[0])
             port, bonus = (ports[0] if len(ports) == 1 else "*"), 0
-            literal = not boxed and all(_resolved(ip) is False for ip in ips)
+            literal = not boxed and all(bare(k) for k in gkeys)
         r = {**r, "passed": r["passed"] + bonus, "group": kind, "literal": literal, "ip": ips[0],
              "shown": f"{dst} ({', '.join(ips[:4])}{'…' if len(ips) > 4 else ''}"
                       f"{'; ports ' + ', '.join(map(str, ports[:6])) if kind == 'ports' else ''})"}
         if r["passed"] < 2:
             continue
-        f = _finding(learning, known, told, now, key, who, label, user, dst, port, r)
+        f = _finding(learning, known, told, now, key, who, label, user, dst, port, r, eyes, paths[key])
         consumed.update(gkeys)
         if f == "learn":
             learn.append(_item(who, dst, port))
@@ -564,8 +675,7 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
             continue
         who = names[key][0]
         # ronda 3 (O8, S11): ni IP de CDN ni contenedores (su DNS sale por FORWARD: todo parecería «sin DNS»)
-        if who.startswith("unit:") or key[-2] in own or _resolved(key[-2]) is not False or cdn.is_cdn(key[-2]) or \
-                _boxed(key, who) or len(by_dest.get((key[-2], key[-1]), ())) >= SHARED_PRINCIPALS:
+        if key in skipped or key[-2] in own or not bare(key) or cdn.is_cdn(key[-2]) or _boxed(key, who) or shared(key):
             continue
         groups.setdefault((who, key[-1]), []).append(key)
     for (who, port), keys in groups.items():
@@ -577,12 +687,30 @@ def analyze(learning: bool, known=(), cgroup_path=None, image_of=None, now: floa
             continue
         r = {**r, "passed": r["passed"] + 1, "rotating": sorted({k[-2] for k in keys})[:8]}   # rotar entre IP sin DNS
         key = keys[0]
-        f = _finding(learning, known, told, now, key, who, names[key][1], names[key][2], "*", port, r)
+        f = _finding(learning, known, told, now, key, who, names[key][1], names[key][2], "*", port, r, eyes, paths[key])
         if f == "learn":
             learn.append(_item(who, "*", port))
         elif f:
             out.append(f)
-    return out, sorted(set(learn)), watch[:WATCH_MAX]
+    from arx.modules import egress
+    return egress.grouped(_many(out, egress)), sorted(set(learn)), (watch + watch_units[:WATCH_MAX // 2])[:WATCH_MAX]
+
+
+def _many(found: list[dict], egress) -> list[dict]:
+    """Un servicio con ritmo hacia MANY_DESTS destinos con nombre o más en el mismo puerto es un proxy, un monitor o un
+    rastreador: un solo aviso, y lo que se acepta es «este servicio habla con muchos por ese puerto»."""
+    by: dict[tuple, list] = {}
+    for f in found:
+        t = f.get("target") or {}
+        if f.get("sev") == "med" and str(t.get("principal") or "").startswith("unit:") and not t.get("literal_ip"):
+            by.setdefault((t["principal"], t.get("port")), []).append(f)
+    for (who, port), fs in by.items():
+        if len(fs) < egress.MANY_DESTS:
+            continue
+        found = [f for f in found if f not in fs]
+        merged, = egress.grouped(fs)
+        found.append({**merged, "item": f"{who}|{ANY}|{port}", "fp_key": f"beacon|{who}|{ANY}:{port}"})
+    return found
 
 
 def _prefix(ip: str) -> str:
@@ -594,16 +722,14 @@ ROTATE_SINGLE_SHARE = 0.8
 FTP_PORTS = frozenset({20, 21, 989, 990})
 
 
-def _logical_groups(snapshot: dict, names: dict, own: set, by_dest: dict, cdn) -> list[tuple[str, list]]:
+def _logical_groups(keys: list, names: dict, cdn) -> list[tuple[str, list]]:
     """[(tipo, claves)] de los destinos lógicos con dos claves o más del mismo «quién»: misma IP y varios puertos,
-    mismo dominio resuelto y varias IP, misma red (sin CDN) y varias IP. Sin unidades, sin lo propio de Arx, sin lo que
-    comparten varias cuentas."""
+    mismo dominio resuelto y varias IP, misma red (sin CDN) y varias IP. Quien llama quita antes lo que vigila un perfil,
+    lo propio de Arx y lo que comparten varias cuentas."""
     by: dict[tuple, list] = {}
-    for key in snapshot:
+    for key in keys:
         who = names[key][0]
-        dst, port = key[-2], key[-1]
-        if who.startswith("unit:") or dst in own or len(by_dest.get((dst, port), ())) >= SHARED_PRINCIPALS:
-            continue
+        dst = key[-2]
         by.setdefault(("ports", who, dst), []).append(key)
         dom = None
         try:
@@ -635,15 +761,28 @@ def _item(who: str, dst: str, port: int) -> str:
     return f"{who}|{_dest_name(dst) if dst != '*' else '*'}|{port}"
 
 
-def _finding(learning, known, told, now, key, who, label, user, dst, port, r):
+def _finding(learning, known, told, now, key, who, label, user, dst, port, r, eyes: _Eyes | None = None,
+             path: str | None = None):
     from arx.i18n import tr
     item = _item(who, dst, port)
     if item in known:
         return None
     rotating = r.get("rotating")
     group = r.get("group")
+    unit = who.startswith("unit:")
+    if unit:
+        # un servicio que nadie más vigila: habla con regularidad por diseño. Lo que tiene nombre, y lo que ya usaba antes
+        # de que Arx empezara a mirarlo, se aprende mientras se aprende (la base, o los primeros días del servicio)
+        ip = r.get("ip") or (rotating[0] if rotating else dst)
+        named = not r.get("literal") and not rotating and not _bad_reputation(ip)
+        if named and f"{who}|{ANY}|{port}" in known:
+            return None   # un proxy o un monitor, aceptado como tal: solo importa lo que no tiene nombre
+        if (eyes.learns(path) if eyes else learning) and not _bad_reputation(ip) and \
+                (named or (eyes is not None and eyes.knew(path, ip, port))):
+            return "learn"
+        learning = learning or bool(eyes and eyes.learning)
     # ronda 3 (S-N3): un latido a una IP que nadie resolvió por DNS (o que rota entre varias) no se aprende en silencio
-    if learning and not rotating and not r.get("literal") and \
+    elif learning and not rotating and not r.get("literal") and \
             (group or _resolved(dst) is not False or _boxed(key, who)):
         return "learn"
     fp = f"beacon|{who}|{dst}:{port}"
@@ -655,7 +794,7 @@ def _finding(learning, known, told, now, key, who, label, user, dst, port, r):
     literal = r["literal"] if "literal" in r else \
         (True if rotating else (_resolved(ip) is False and not _boxed(key, who)))
     bad = _bad_reputation(ip)
-    strong = literal or bad
+    strong = bad or (literal and not (unit and learning))
     period = r["period"]
     shown = r.get("shown") or (", ".join(rotating) if rotating else dst)
     return {
@@ -677,6 +816,7 @@ def _finding(learning, known, told, now, key, who, label, user, dst, port, r):
         "target": {"principal": who, **({"user": user} if not who.startswith(("image:", "container:")) else
                                         {"container": who}),
                    **({"uid": key[1]} if key[0] == "out" else {"src": key[1]}),
+                   **({"label": label, "shown": f"{_dest_name(dst) if dst != '*' else shown}:{port}"} if unit else {}),
                    "ip": ip, "port": port, "period_s": period, "beats": r["beats"], "tests": min(3, r["passed"]),
                    "literal_ip": literal, **({"reputation": True} if bad else {}),
                    **({"rotating": rotating} if rotating else {}),
@@ -717,7 +857,7 @@ def seen_here(ip: str, port: int, period: int, tolerance: float = 0.25, known=No
             continue
         who = principal(key, cgroup_path, image_of)[0]
         if who.startswith("unit:"):
-            continue
+            continue   # un agente de serie hace lo mismo en muchos servidores: no confirma nada
         if _item(who, ip, port) in known:
             return "accepted", None
         if found is None:
@@ -947,8 +1087,8 @@ def report_entry(finding: dict) -> dict | None:
         return None
     # revisión 0.1.2 (O8): las DNS de un contenedor con su red salen por FORWARD, así que todo destino suyo
     # parecería «sin DNS»: tres hosts con la misma imagen popular llevarían a la red una IP legítima. No se informa.
-    if t.get("container") or str(t.get("principal") or "").startswith(("image:", "container:")) or t.get("src"):
-        return None
+    if t.get("container") or str(t.get("principal") or "").startswith(("image:", "container:", "unit:")) or t.get("src"):
+        return None   # y lo de un servicio: el agente de un proveedor llama a la misma dirección en muchos servidores
     from arx import jury
     from arx.modules import cdn
     if cdn.is_cdn(str(t.get("ip") or "")):

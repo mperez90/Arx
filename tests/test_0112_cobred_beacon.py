@@ -173,7 +173,9 @@ class Findings(unittest.TestCase):
         reset()
         svc = ("out", 33, 7, C2, 443)
         self._beacon(svc)
-        found, _l, _w = beacon.analyze(False, cgroup_path=lambda cg: "system.slice/nginx.service", now=NOW, force=True)
+        watched = beacon._Eyes(False, None, NOW, guards=lambda path, opened=None: True, subjects={})
+        found, _l, _w = beacon.analyze(False, cgroup_path=lambda cg: "system.slice/nginx.service", now=NOW, force=True,
+                                       eyes=watched)
         self.assertEqual(found, [])
 
     def test_a_beacon_to_a_bare_ip_is_never_learned_in_silence(self):
@@ -299,7 +301,8 @@ class Findings(unittest.TestCase):
             self._beacon(("out", 1001, cg, C2, 443))
         for cg in (3, 4):
             self._beacon(("out", 33, cg, C2, 443))   # dos servicios (SSRF): no suman «quiénes»
-        found, _l, _w = beacon.analyze(False, cgroup_path=lambda cg: paths.get(cg), now=NOW, force=True)
+        watched = beacon._Eyes(False, None, NOW, guards=lambda path, opened=None: True, subjects={})
+        found, _l, _w = beacon.analyze(False, cgroup_path=lambda cg: paths.get(cg), now=NOW, force=True, eyes=watched)
         # antes: cuatro «quiénes» (sesión, cron y dos unidades) bastaban para darlo por infraestructura común
         self.assertGreaterEqual(len(found), 1)
         self.assertTrue(all(f["target"]["principal"].startswith(("session:", "cron:")) for f in found))
@@ -371,7 +374,10 @@ class Findings(unittest.TestCase):
         beacon._owner_cgroups = lambda keys: got
         self.addCleanup(setattr, beacon, "_owner_cgroups", real)
         self._beacon(("out", 0, None, C2, 443))
-        self.assertEqual(beacon.analyze(False, now=NOW, force=True)[0], [])   # una unidad: la mira su perfil
+        asked = []
+        watched = beacon._Eyes(False, None, NOW, guards=lambda path, opened=None: asked.append(path) or True, subjects={})
+        self.assertEqual(beacon.analyze(False, now=NOW, force=True, eyes=watched)[0], [])   # una unidad: la mira su perfil
+        self.assertEqual(asked, ["system.slice/backup.service"])
 
 
 def _seal(secret_byte: int, body: dict) -> dict:

@@ -756,6 +756,42 @@ def _watched_members() -> set[str] | None:
     return set(re.findall(r'"([^"]+)"', listing)) if listing else None
 
 
+def _loaded_paths() -> set[str] | None:
+    """Los cgroups cuya salida compara ahora el kernel con su perfil (`watched2`, con corte; `watched_obs`, anotando), leídos
+    del propio kernel. None si no se pudo leer."""
+    names, out = _live_cgroups(), set()
+    for name in ("watched2", "watched_obs"):
+        raw = _nl_elements(name)
+        if raw is None:
+            return None
+        if raw is not nftnl.ABSENT:
+            out |= {names[i] for i in (nftnl.cgroup_key(e["key"]) for e in raw) if i in names}
+    return out
+
+
+def guard_view(subjects: dict | None = None):
+    """`vigila(ruta, abierta=None) -> bool`: ¿compara el kernel la salida de ese cgroup con el perfil de su servicio? Solo si
+    el servicio ya se vigila (no mientras se observa), por destinos (no por puertos: ahí vale cualquier dirección), no es de
+    los que solo se observan y está cargado en el kernel. `abierta`: cuándo se abrió la conexión; el perfil juzga las que se
+    abren mientras vigila, no las de antes. Lo que esto no cubre lo miran `beacon` y `flowwatch`."""
+    from arx.modules import egress
+    if subjects is None:
+        subjects = (load() or {}).get("subjects") or {}
+    loaded = _loaded_paths()
+    if loaded is None:   # sin poder leer el kernel, lo que este proceso cargó
+        loaded = {p for p, s in subjects.items() if isinstance(s, dict) and s.get("enforced")} | set(_obs_pinned)
+
+    def guards(path: str | None, opened: float | None = None) -> bool:
+        at = egress.place(path)
+        s = subjects.get(at.path) if at.kind == "unit" else None
+        if not isinstance(s, dict) or s.get("status") != "watching" or s.get("mode") == "ports" or \
+                _OBSERVE_ONLY.match(at.unit) or at.path not in loaded:
+            return False
+        since = _parse(s.get("watching_since"))
+        return opened is None or since is None or opened >= since.timestamp()
+    return guards
+
+
 def _by_ports(s: dict) -> bool:
     """¿Su perfil ya es por puertos? En aprendizaje, el mismo criterio que `_mode` (≥ OPEN_DIVERSITY redes) y ninguno otro;
     ya vigilado, el modo con el que se pasó a vigilar. Sus IPs no sirven de nada: lo aprendido son sus puertos."""

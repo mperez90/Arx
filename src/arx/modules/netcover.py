@@ -692,6 +692,8 @@ def _learn(key: str, items) -> None:
         return
     if _state.get("window"):
         _quiet(lambda: _note_adopted(key, items), None)
+    elif _state.get("egress_window"):
+        _quiet(lambda: _note_adopted(key, items, "egress"), None)
     b = baseline.load() or {}
     if key in (b.get("sets") or {}):
         baseline.update_items(key, add=items)
@@ -702,14 +704,14 @@ def _learn(key: str, items) -> None:
 ADOPTED_MAX = 200
 
 
-def _note_adopted(key: str, items) -> None:
+def _note_adopted(key: str, items, which: str = "cobred") -> None:
     from arx import config
     from arx.modules import baseline
     with config.locked("baseline"):
         b = baseline.load()
         if not b:
             return
-        adopted = b["meta"].setdefault("cobred_adopted", {})
+        adopted = b["meta"].setdefault(f"{which}_adopted", {})
         cur = adopted.setdefault(key, [])
         for i in items:
             if i not in cur and len(cur) < ADOPTED_MAX:
@@ -717,19 +719,27 @@ def _note_adopted(key: str, items) -> None:
         baseline.save(b)
 
 
-def _window_closed(base: dict, window: bool) -> list[dict]:
-    """Al cerrar la ventana de 7 días tras actualizar, una vez: lo que se aprendió en ella, por conjunto (ronda 3)."""
+def _stamp(text, now: float | None) -> float:
+    """Una fecha de la base en segundos; si aún no la hay, ahora."""
+    from arx.modules import baseline
+    at = baseline._parse(text)
+    return at.timestamp() if at else (time.time() if now is None else now)
+
+
+def _window_closed(base: dict, window: bool, which: str = "cobred") -> list[dict]:
+    """Al cerrar la ventana de 7 días tras actualizar, una vez: lo que se aprendió en ella, por conjunto (ronda 3).
+    `which`: la de la cobertura de 0.1.2 («cobred») o la de los servicios y unidades de usuario («egress»)."""
     from arx import config
     from arx.i18n import tr
     from arx.modules import baseline
     meta = base.get("meta") or {}
-    if window or not meta.get("cobred_since") or meta.get("cobred_listed") or not meta.get("sealed"):
+    if window or not meta.get(f"{which}_since") or meta.get(f"{which}_listed") or not meta.get("sealed"):
         return []
-    adopted = meta.get("cobred_adopted") or {}
+    adopted = meta.get(f"{which}_adopted") or {}
     with config.locked("baseline"):
         b = baseline.load()
         if b:
-            b["meta"]["cobred_listed"] = baseline._now()
+            b["meta"][f"{which}_listed"] = baseline._now()
             baseline.save(b)
     if not adopted:
         return []
@@ -740,7 +750,7 @@ def _window_closed(base: dict, window: bool) -> list[dict]:
                           items="; ".join(parts)),
              "why": tr("what this host already did when it was upgraded is taken as normal; review it once with  arx "
                        "status (each one can be removed from the baseline). From now on, what is new alerts"),
-             "target": {"adopted": {k: v[:50] for k, v in adopted.items()}}, "fp_key": "cobred_adopted"}]
+             "target": {"adopted": {k: v[:50] for k, v in adopted.items()}}, "fp_key": f"{which}_adopted"}]
 
 
 def _admins() -> set:
@@ -769,8 +779,15 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
     window = bool(meta.get("sealed")) and not baseline.in_maturation(base) and baseline.cobred_learning(base)
     learning = not meta.get("sealed") or baseline.in_maturation(base) or window
     _state["window"] = window
+    # los servicios y las unidades de usuario se miran desde esta versión: su propia ventana (`egress_since`)
+    if not meta.get("egress_since"):
+        _quiet(lambda: baseline.mark_cobred_since("egress_since"), None)
+    fresh_eyes = bool(meta.get("sealed")) and not learning and baseline.egress_learning(base)
+    _state["egress_window"] = fresh_eyes
+    eyes = beacon._Eyes(learning or fresh_eyes, _stamp(meta.get("egress_since"), now), time.time() if now is None else now)
     out: list[dict] = []
     out += _quiet(lambda: _window_closed(base, window), [])
+    out += _quiet(lambda: _window_closed(base, fresh_eyes or learning, "egress"), [])
     _quiet(_recheck_rules, None)
     admins = None
 
@@ -794,7 +811,7 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
             if f.get("item") not in set(sets.get("imds_posture") or ())]
     # H4 · latidos
     found, learn, watch = _quiet(lambda: beacon.analyze(learning, sets.get(beacon.SET_KEY) or (),
-                                                        cgroup_path=cgroup_path, image_of=image_of, now=now),
+                                                        cgroup_path=cgroup_path, image_of=image_of, now=now, eyes=eyes),
                                  ([], [], []))
     out += found
     _quiet(lambda: _learn(beacon.SET_KEY, learn), None)
@@ -802,7 +819,7 @@ def sweep(base: dict, sets: dict | None = None, now: float | None = None) -> lis
         _quiet(lambda: beacon.watch_keys(watch), 0)
     from arx.modules import flowwatch   # 0.1.2 · lim-red (L2-1): un C2 por una sola conexión persistente
     more, learn = _quiet(lambda: flowwatch.analyze(learning, sets.get(beacon.SET_KEY) or (), cgroup_path=cgroup_path,
-                                                   image_of=image_of, now=now), ([], []))
+                                                   image_of=image_of, now=now, eyes=eyes), ([], []))
     out += more
     found = found + more
     _quiet(lambda: _learn(beacon.SET_KEY, learn), None)
