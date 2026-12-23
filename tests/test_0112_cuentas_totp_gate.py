@@ -338,7 +338,8 @@ class V0c8_ThePinnedSetAssembles(unittest.TestCase):
                  "umount": bpflsm.PIN_MARK, "map": bpflsm.MAPW_MARK, "kill": -bpflsm.EPERM,
                  "ptrace": bpflsm.PTRACE_MARK,
                  # rev-gatepin7: ioctl y bloqueos con la misma regla (y la misma marca) que abrir los secretos
-                 "ioctl": bpflsm.SECRET_MARK, "lock": bpflsm.SECRET_MARK}
+                 "ioctl": bpflsm.SECRET_MARK, "lock": bpflsm.SECRET_MARK,
+                 "ioctl32": bpflsm.SECRET_MARK}   # (los ioctl de 32 bits, con la regla de file_ioctl)
         for hook, _link, build, _name in bpflsm.SEC_PROGRAMS:
             code = build(self.OFF, self.MAPS)
             n = len(code) // 8

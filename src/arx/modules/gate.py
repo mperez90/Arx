@@ -2505,6 +2505,7 @@ def _save_status(g: Gate) -> None:
                         "beat_why": getattr(g, "bpf_beat_why", None)},
             "brake": {"on": getattr(g, "brake", None) is not None, "why": getattr(g, "brake_why", None),
                       "hooks": list(getattr(getattr(g, "brake", None), "hooks", []) or []),
+                      "assumed": list((getattr(getattr(g, "brake", None), "off", None) or {}).get("assumed") or []),
                       "denied": getattr(g, "brake_denied", 0)},
             # gatefix4: la barrera del núcleo contra procesos nuevos (seccomp) y los intentos que vio la de Python
             "no_processes": {"kernel": bool(_seccomp_state.get("on")), "why": _seccomp_state.get("why"),
@@ -4218,6 +4219,62 @@ def findings(events: list[dict] | None = None) -> list[dict]:
             from arx.modules import kcover, kshield
             f = kshield.valuable_finding({**e, "snapshot": kcover.valuable_snapshot(e.get("tree"))})
             groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_budget_sealed":   # lo aprendido de los árboles valiosos, al registro encadenado
+            from arx.modules import response, vbudget
+            state = e.get("state") if isinstance(e.get("state"), dict) else {}
+            if state and e.get("root") == vbudget.root(vbudget._clean(state)):
+                response.record({"kind": vbudget.KIND, "sev": "info", "state": vbudget._clean(state),
+                                 "root": e.get("root"), "fp_key": vbudget.KIND,
+                                 "detail": tr("valuable trees' budgets sealed: {n} tree(s)",
+                                              n=len(state.get("trees") or {}))})
+            continue
+        if action == "valuable_resumed":   # el gate reanudó lo que el freno había detenido: su aviso ya salió
+            continue
+        if action == "valuable_tree_released":   # la carpeta de antes de un árbol, soltada por la orden de una cuenta
+            from arx.modules import kshield
+            f = kshield.valuable_released_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_learning_peak":
+            from arx.modules import kshield
+            f = kshield.valuable_learning_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_budget_fixed":
+            from arx.modules import kshield
+            f = kshield.valuable_fixed_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_window_used":
+            from arx.modules import kshield
+            f = kshield.valuable_window_used_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_stopped":   # detenido por escribir por memoria pasado el presupuesto
+            from arx.modules import kcover, kshield
+            f = kshield.valuable_stopped_finding({**e, "snapshot": kcover.valuable_snapshot(e.get("tree"))})
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_tree_moved":   # la ruta de un árbol valioso ya no lleva a su carpeta
+            from arx.modules import kshield
+            f = kshield.valuable_tree_moved_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_tree_unresolved":   # una carpeta de antes, en btrfs y sin su subvolumen: no se carga
+            from arx.modules import kshield
+            f = kshield.valuable_unresolved_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_btrfs_blind":   # sin el BTF de btrfs: el freno no distingue los subvolúmenes
+            from arx.modules import kshield
+            f = kshield.valuable_btrfs_blind_finding(e)
+            groups[(f["fp_key"],)] = f
+            continue
+        if action == "valuable_dir":     # un directorio que no salió de un árbol valioso, o salió con una ventana
+            from arx.modules import kshield
+            for f in kshield.valuable_dir_findings(e):
+                groups[(f["fp_key"],)] = f
             continue
         if action == "root_unexplained":   # 0.1.2 · lim-kernel (revisión de L1, punto 5b): root de antes de armar
             from arx.modules import baseline, kshield

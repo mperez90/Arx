@@ -711,7 +711,7 @@ def sb_dev(path: str, mountinfo: str | None = None) -> int | None:
         if len(parts) < 5 or ":" not in parts[2]:
             continue
         mp = parts[4].replace("\\040", " ")
-        if (path == mp or path.startswith(mp.rstrip("/") + "/")) and len(mp) > best:
+        if (path == mp or path.startswith(mp.rstrip("/") + "/")) and len(mp) >= best:   # (el de encima, el último)
             try:
                 ma, mi = (int(x) for x in parts[2].split(":"))
             except ValueError:
@@ -1368,7 +1368,8 @@ class KernelCover:
             except b.BpfError as e:
                 self.why[name] = str(e)[:300]
 
-    def set_valuable(self, trees, budget: int, window_s: int) -> dict:
+    def set_valuable(self, trees, budget: int, window_s: int, accept=False, budgets: dict | None = None,
+                     actor_budgets: dict | None = None, names: dict | None = None, roots: dict | None = None) -> dict:
         """Revisión de L1 (punto 5c): el freno de árboles valiosos, cargado la primera vez que hay árboles; sin árboles se
         suelta. {árbol: id}."""
         vb = getattr(self, "valuable", None)
@@ -1389,11 +1390,65 @@ class KernelCover:
                 self.valuable = None
                 return {}
             self.why.update(vb.why)
-        return vb.set(trees, budget, window_s)
+        return vb.set(trees, budget, window_s, accept=accept, budgets=budgets, actor_budgets=actor_budgets, names=names,
+                      roots=roots)
 
     def valuable_attempts(self) -> list[dict]:
         vb = getattr(self, "valuable", None)
         return vb.attempts() if vb is not None else []
+
+    def valuable_windows_done(self) -> dict:
+        vb = getattr(self, "valuable", None)
+        return vb.windows_done() if vb is not None else {"actor": [], "total": [], "now": {}}
+
+    def valuable_window_used(self, loginuid: int, ses: int) -> dict:
+        vb = getattr(self, "valuable", None)
+        return vb.window_used(loginuid, ses) if vb is not None else {}
+
+    def valuable_set_self(self, tgid: int, start_ticks: int) -> None:
+        vb = getattr(self, "valuable", None)
+        if vb is not None and hasattr(vb, "set_self"):
+            vb.set_self(tgid, start_ticks)
+
+    def valuable_released(self) -> list:
+        """[(árbol, clave en hex)] que soltó la última puesta (aceptado con la orden de una cuenta)."""
+        vb = getattr(self, "valuable", None)
+        return [(t, k.hex()) for t, k in (getattr(vb, "released", None) or [])]
+
+    def valuable_tree_keys(self) -> dict:
+        """{nombre del árbol: las claves de las carpetas que el freno protege por él ahora, en hex: (ino, s_dev) y su
+        subvolumen de btrfs (0: no es btrfs), 24 bytes}."""
+        vb = getattr(self, "valuable", None)
+        return {t: sorted(k.hex() for k in keys) for t, keys in (getattr(vb, "roots", None) or {}).items()}
+
+    def valuable_unresolved(self) -> list:
+        """[(árbol, clave en hex)]: carpetas de antes, en btrfs y sin su subvolumen, que la última puesta no cargó."""
+        vb = getattr(self, "valuable", None)
+        return [(t, k.hex()) for t, k in (getattr(vb, "unresolved", None) or [])]
+
+    def valuable_btrfs_blind(self) -> list:
+        """Los árboles en btrfs cuyo subvolumen el freno no distingue (sin el BTF de btrfs)."""
+        vb = getattr(self, "valuable", None)
+        return list(getattr(vb, "btrfs_blind", None) or [])
+
+    def valuable_set_cgdeep(self, levels: dict) -> None:
+        vb = getattr(self, "valuable", None)
+        if vb is not None and hasattr(vb, "set_cgdeep"):
+            vb.set_cgdeep(levels)
+
+    def valuable_stops(self) -> list[dict]:
+        vb = getattr(self, "valuable", None)
+        return vb.stops() if vb is not None else []
+
+    def valuable_dir_attempts(self) -> list[dict]:
+        vb = getattr(self, "valuable", None)
+        return vb.dir_attempts() if vb is not None else []
+
+    def set_valuable_windows(self, windows) -> None:
+        """Las ventanas de Arx abiertas con una cuenta, para que su sesión pueda sacar un directorio de un árbol."""
+        vb = getattr(self, "valuable", None)
+        if vb is not None:
+            vb.set_windows(windows)
 
     def pin_attempts(self) -> list[dict]:
         """Quién intentó tocar lo clavado del linaje (y el núcleo se lo negó): como los intentos de pedir por su id un
