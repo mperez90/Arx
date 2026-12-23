@@ -237,6 +237,7 @@ case "$*" in
   "authorize-upgrade --check stop") [ -f "$FAKE/verdict.msg" ] && cat "$FAKE/verdict.msg" >&2
     exit "$(cat "$FAKE/verdict.rc" 2>/dev/null || echo 0)" ;;
   "service uninstall") exit "$(cat "$FAKE/uninstall.rc" 2>/dev/null || echo 0)" ;;
+  "authorize-upgrade --check upgrade"*) exit "$(cat "$FAKE/arx.check.rc" 2>/dev/null || echo 0)" ;;
 esac
 exit 0
 """
@@ -566,6 +567,16 @@ class WhatTheTpmShows(unittest.TestCase):
 
 
 class TheDebRemoval(_Scripts):
+    def test_a_failed_upgrade_of_the_installed_prerm_is_not_a_way_around(self):
+        """dpkg llama a «new-prerm failed-upgrade» si el prerm del instalado falló: lo que se instala es esta versión."""
+        self.put("arx.check.rc", "3")
+        dpkg = '#!/bin/sh\n[ "$1" = --compare-versions ] && [ "$3" = gt ] && [ "$2" = 9.9 ] && exit 0\nexit 1\n'
+        with open(os.path.join(self.bin, "dpkg"), "w") as f:
+            f.write(dpkg)
+        r, calls = self.run_script(deb_script("prerm"), "failed-upgrade", "0.1.3")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("arx authorize-upgrade --check upgrade --to 0.1.3", calls)
+
     def test_a_guardian_that_keeps_running_is_not_removed(self):
         self.put("uninstall.rc", "4")
         r, _calls = self.run_script(deb_script("prerm"), "remove")

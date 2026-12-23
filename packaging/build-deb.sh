@@ -316,6 +316,13 @@ if [ "$1" = "upgrade" ] && [ -n "$2" ] && ! dpkg --compare-versions "$2" gt "@AR
   { [ "$rc" = 124 ] || [ "$rc" = 137 ]; } && late && rc=3
   [ "$rc" = 3 ] && exit 1
 fi
+# 0.1.2: «failed-upgrade» (el prerm del instalado falló y dpkg pregunta al de este paquete): lo que se instala es esta
+# versión; si no es mayor que la instalada, pide lo mismo que pedía aquel (la negativa no se salta por esta vía)
+if [ "$1" = "failed-upgrade" ] && [ -n "$2" ] && ! dpkg --compare-versions "@ARX_DEB_VERSION@" gt "$2" 2>/dev/null; then
+  rc=0; $T arx authorize-upgrade --check upgrade --to "@ARX_DEB_VERSION@" || rc=$?
+  { [ "$rc" = 124 ] || [ "$rc" = 137 ]; } && late && rc=3
+  [ "$rc" = 3 ] && exit 1
+fi
 if [ "$1" = "remove" ] || [ "$1" = "purge" ]; then
   rc=0; $T arx authorize-upgrade --check remove || rc=$?
   { [ "$rc" = 124 ] || [ "$rc" = 137 ]; } && late && rc=3
