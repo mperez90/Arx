@@ -5,6 +5,8 @@
   · solo de un estado que se comprueba se toman;
   · su drop-in es de Arx solo con lo que aceptó el gate: lo ven así el guardián al barrer y el sello de las unidades;
   · el guardián mantiene sus propios topes con lo aceptado;
+  · sin respuesta del gate, el guardián juzga con lo último que le dijo; sin nada recordado, el drop-in de topes con la
+    forma de Arx y que vale para su unidad se juzga cuando el gate conteste;
   · el hilo de topes del gate respeta lo que escribe otro y solo actúa dentro de su unidad;
   · la orden espera a que systemd los aplique antes de cerrar la ventana."""
 import os
@@ -179,6 +181,95 @@ class TheGuardKeepsWhatWasAccepted(_Env):
         self.assertFalse(os.path.exists(path))
         self.assertEqual([f["fp_key"].split("|")[1] for f in out], ["unit_dropins"])
         self.assertEqual(kept[0]["memory.max"], service.GUARD_LIMITS["memory.max"])
+
+
+class WithoutAnAnswerFromTheGate(_Env):
+    """Un barrido que coincide con un reinicio del gate (no corre, o lleva GATE_QUIET_SWEEPS barridos callado)."""
+
+    def setUp(self):
+        super().setUp()
+        old = selfprotect._accepted_seen["limits"]
+        selfprotect._accepted_seen["limits"] = None          # el guardián recién arrancado: nada recordado
+        self.addCleanup(selfprotect._accepted_seen.__setitem__, "limits", old)
+
+    def sweep(self, st, wait=False):
+        kept = []
+        with mock.patch.object(selfprotect, "_in_guard_unit", lambda: True), \
+                mock.patch.object(selfprotect, "ask_gate", lambda req, **k: st), \
+                mock.patch.object(selfprotect, "_identity_units", lambda: (GATE, GUARD)), \
+                mock.patch.object(selfprotect, "dropin_limits", self.at), \
+                mock.patch.object(selfprotect, "_dropin_dirs", lambda unit: [os.path.dirname(self.at(unit))]), \
+                mock.patch.object(selfprotect, "unit_foreign", lambda unit, acc=None: ([], [])), \
+                mock.patch.object(selfprotect, "keep_slices", lambda floor, **k: ([], [])), \
+                mock.patch.object(selfprotect, "_keep_unit_files", lambda: ([], [])), \
+                mock.patch.object(selfprotect, "_daemon_reload", lambda: True), \
+                mock.patch.object(gate, "keep_own_limits", lambda limits, *a, **k: kept.append(limits) or []):
+            out = selfprotect.keep_units({"protect": {"enabled": True}}, st, wait=wait)
+        return out, kept
+
+    def test_it_judges_with_what_the_gate_said_last(self):
+        props = {"MemoryMax": "768M"}
+        path = self.dropin(GUARD, selfprotect.limits_text(props))
+        out, kept = self.sweep({"ok": True, "unit_limits": {GUARD: props}})
+        self.assertEqual(out, [])
+        out, kept = self.sweep(None)                                   # el gate se está reiniciando
+        self.assertEqual(out, [])
+        self.assertTrue(os.path.exists(path))
+        self.assertEqual(kept[0]["memory.max"], 768 << 20)
+
+    def test_what_the_gate_said_last_still_counts_against_another_drop_in(self):
+        self.sweep({"ok": True, "unit_limits": {}})                    # el gate dijo: nada aceptado
+        path = self.dropin(GUARD, selfprotect.limits_text({"MemoryMax": "768M"}))
+        out, kept = self.sweep(None)
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual([(f["sev"], f["fp_key"].split("|")[1]) for f in out], [("crit", "unit_dropins")])
+        self.assertIn("sin respuesta del gate", out[0]["detail"])
+        self.assertEqual(kept[0]["memory.max"], service.GUARD_LIMITS["memory.max"])
+
+    def test_with_nothing_remembered_one_in_arxs_form_waits_for_the_gate(self):
+        props = {"MemoryMax": "768M"}
+        path = self.dropin(GUARD, selfprotect.limits_text(props))
+        out, kept = self.sweep(None)
+        self.assertEqual(out, [])
+        self.assertTrue(os.path.exists(path))
+        self.assertEqual(kept[0]["memory.max"], 768 << 20)             # ni rebaja con él los topes del guardián
+        # el gate vuelve y no lo aceptó: entonces se dice y se quita
+        out, kept = self.sweep({"ok": True})
+        self.assertFalse(os.path.exists(path))
+        self.assertEqual([(f["sev"], f["fp_key"].split("|")[1]) for f in out], [("crit", "unit_dropins")])
+        self.assertNotIn("sin respuesta del gate", out[0]["detail"])
+
+    def test_with_nothing_remembered_one_that_is_not_in_arxs_form_goes(self):
+        for text in (selfprotect.limits_text({"MemoryMax": "8M"}),                          # por debajo del suelo
+                     selfprotect.limits_text({"MemoryMax": "768M"}) + "ExecStartPre=/bin/true\n",   # algo más
+                     "[Service]\nMemoryMax=768M\n",                                       # otra forma
+                     selfprotect.limits_text({"CPUQuota": "1%"})):
+            with self.subTest(text=text):
+                path = self.dropin(GUARD, text)
+                out, kept = self.sweep(None)
+                self.assertFalse(os.path.exists(path))
+                self.assertEqual([f["fp_key"].split("|")[1] for f in out], ["unit_dropins"])
+                self.assertEqual(kept[0]["memory.max"], service.GUARD_LIMITS["memory.max"])
+
+    def test_a_refusal_from_the_gate_is_not_an_answer(self):
+        self.sweep({"ok": True, "unit_limits": {GUARD: {"MemoryMax": "768M"}}})
+        self.assertEqual(selfprotect.accepted_limits({"ok": False, "why": "stuck"}), {GUARD: {"MemoryMax": "768M"}})
+        self.assertEqual(selfprotect.accepted_limits(None), {GUARD: {"MemoryMax": "768M"}})
+
+    def test_the_units_seal_waits_for_the_gate_too(self):
+        props = {"MemoryMax": "768M"}
+        path = self.dropin(GATE, selfprotect.limits_text(props))
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None):
+            self.assertTrue(service._own_dropin(path))                 # nada recordado: se juzga cuando conteste
+            selfprotect._accepted_seen["limits"] = {}
+            self.assertFalse(service._own_dropin(path))                # el gate dijo: nada aceptado
+            selfprotect._accepted_seen["limits"] = {GATE: props}
+            self.assertTrue(service._own_dropin(path))
+        selfprotect._accepted_seen["limits"] = None
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("MemoryHigh=8M\n")
+        with mock.patch.object(selfprotect, "ask_gate", lambda req, **k: None):
+            self.assertFalse(service._own_dropin(path))
 
 
 class TheGatesLimitsThread(_Env):
