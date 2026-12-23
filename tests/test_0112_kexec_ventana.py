@@ -8,6 +8,8 @@ import os
 
 os.environ["ARX_LANG"] = "es"
 
+import contextlib  # noqa: E402
+import io  # noqa: E402
 import shutil  # noqa: E402
 import struct  # noqa: E402
 import sys  # noqa: E402
@@ -17,8 +19,10 @@ from pathlib import Path  # noqa: E402
 from unittest import mock  # noqa: E402
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "src"))
+sys.path.insert(0, os.path.dirname(__file__))
 
 from arx.modules import bpflsm as b, intrusion, modguard as m, selfprotect  # noqa: E402
+from test_0112_cuentas_gate import _Gate  # noqa: E402
 
 M64 = (1 << 64) - 1
 UNSET = 0xFFFFFFFF                       # loginuid de lo que no nació de un inicio de sesión
@@ -314,6 +318,31 @@ class Keeper(unittest.TestCase):
             g.set(False, USER_CG, 0, now=2.0, kexec=True)                  # observando no se niega nada
         self.assertEqual([struct.unpack("<QQQQQ", c.args[2]) for c in up.call_args_list],
                          [(5, 1, USER_CG, m.BPF_F_ENFORCE | m.BPF_F_KEXEC, 9), (0, 0, USER_CG, 0, 0)])
+
+
+class Status(_Gate):
+    """Lo que contesta el gate y enseña `arx protect modules`."""
+
+    def shown(self, kexec=True, requests=True, why=None):
+        self.start()
+        g = m.ModGuard.__new__(m.ModGuard)
+        g.state_fd, g.bpf_hook, g.requests_on, g.requests_why = STATE, True, requests, why
+        with mock.patch.object(b, "map_update"):
+            g.set(True, USER_CG, 0, kexec=kexec)
+        self.k.mg = g
+        self.addCleanup(setattr, self.k, "mg", None)
+        out = io.StringIO()
+        with mock.patch.object(selfprotect, "ask_gate", self.ask), contextlib.redirect_stdout(out):
+            self.assertEqual(selfprotect.modules_cmd({}, mock.Mock(action="status", value=None)), 0)
+        return out.getvalue()
+
+    def test_who_needs_the_window_for_kexec(self):
+        self.assertIn("con una ventana abierta para todos", self.shown())
+        self.assertIn("con una ventana abierta desde una sesión", self.shown(kexec=False))
+
+    def test_whether_the_requests_are_recorded(self):
+        self.assertIn("quién hace que el núcleo cargue cada módulo", self.shown())
+        self.assertIn("sin apuntar: BpfError: no", self.shown(requests=False, why="BpfError: no"))
 
 
 class Told(unittest.TestCase):

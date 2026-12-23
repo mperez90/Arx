@@ -781,6 +781,11 @@ class ModGuard:
         return out
 
     @property
+    def kexec_all(self) -> bool:
+        """¿Pide un kernel para kexec la ventana a todos? (lo que hay ahora en el estado que lee el núcleo)"""
+        return bool(self.bpf_flags & BPF_F_KEXEC)
+
+    @property
     def prog_ids(self) -> set[int]:
         return {i for cls, i in self.ids if cls == OBJ_PROG}
 

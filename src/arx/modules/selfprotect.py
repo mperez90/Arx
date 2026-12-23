@@ -4722,7 +4722,7 @@ class Keeper:
                                 "mounts": list(getattr(self.sg, "mounts_guarded", None) or []) if self.sg else []},
                      "modguard": self.mg is not None, "modguard_why": self.mg_why,
                      "modguard_bpf_hook": bool(self.mg is not None and self.mg.bpf_hook),
-                     "modguard_kexec": bool(self.mg is not None and self.mg.bpf_flags & modguard.BPF_F_KEXEC),
+                     "modguard_kexec": bool(self.mg is not None and self.mg.kexec_all),
                      "modguard_requests": bool(self.mg is not None and self.mg.requests_on),
                      "modguard_requests_why": self.mg.requests_why if self.mg is not None else self.mg_why,
                      "bindtrace": self.bt is not None, "bindtrace_why": self.bt_why,
