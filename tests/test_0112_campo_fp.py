@@ -508,7 +508,8 @@ class B111b_ArxDoesNotOpenWhatTheKernelGuardsForTheGate(unittest.TestCase):
     def test_the_registry_marks_them(self):
         from arx import statefile
         self.assertEqual(sorted(e.name for e in statefile._ENTRIES if e.kernel_guarded),
-                         ["gate-totp.json", "gate-totp.json.locked-{}", "tpm-auth.key"])
+                         ["gate-totp.json", "gate-totp.json.locked-{}", "logchain.key", "logchain.sign", "node.key",
+                          "tpm-auth.key", "witness.key"])   # 0.1.2 (gatesign): las llaves que firman, del gate
         for name in ("gate-totp.json", "tpm-auth.key", "gate-totp.json.locked-arx-sec-7"):
             self.assertTrue(self.guarded(self.files[name]), name)
         self.assertFalse(self.guarded(self.files["pkgseal.json"]))
