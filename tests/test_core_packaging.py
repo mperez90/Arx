@@ -616,8 +616,9 @@ exit 0
         r = self.run_script("preinst", "upgrade", "0.1.0~rc1")
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("stop arx-gate.service", self.calls())
-        self.assertLess(self.calls().index("stop arx-gate.service"),
-                        self.calls().index("show -p ActiveState --value arx.service"))
+        # el gate después del guardián (que se lo dice al irse por esta transacción)
+        self.assertLess(self.calls().index("show -p ActiveState --value arx.service"),
+                        self.calls().index("stop arx-gate.service"))
 
     def test_a_stopped_guard_stays_stopped(self):
         for state in ("inactive", "failed"):

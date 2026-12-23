@@ -12,8 +12,10 @@ commit etiquetado y firma lo que él mismo calculó: no lo que le enseñe GitHub
   · la CI no publica una versión cuya declaración no verifique con las llaves del mantenedor de la versión ANTERIOR
     (cambiar las llaves en el mismo tag no autoriza nada) ni cuyos resúmenes no sean los de lo que ella construyó;
   · cada Arx instalado lleva las llaves del mantenedor (`/usr/lib/arx/keys/maintainers`) y no deja instalar sobre sí un
-    Arx cuya declaración no verifique (dpkg-guard antes de desempaquetar; el guardián antes de apartarse): ni con la
-    cuenta de GitHub, ni con la subclave de la CI, ni con un .deb fabricado a mano;
+    Arx cuya declaración no verifique: ni con la cuenta de GitHub, ni con la subclave de la CI, ni con un .deb fabricado
+    a mano. Lo decide el guardián antes de apartarse, con su propia copia del paquete (upgrade_permit.snapshot), y de esa
+    copia sale el programa que espera el relevo; dpkg-guard hace la misma pregunta antes de desempaquetar, para decirlo
+    cuanto antes: nada cuenta con que haya corrido;
   · cambiar las llaves del mantenedor exige una declaración de rotación firmada por una llave vigente (como la raíz de
     TUF): el fichero nuevo de llaves solo cuenta si lo firma una de las de antes.
 

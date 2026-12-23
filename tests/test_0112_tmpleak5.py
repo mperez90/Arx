@@ -120,6 +120,80 @@ class TheTpmCounterRemembersTheEpisode(_Unsaved):
         self.assertEqual(self.opened(config.read_json(self.disk(), {})), "ok")
         self.assertEqual(self.opened(mark), "rolled_back")     # una copia de una marca de ese episodio ya no vale
 
+    def test_the_state_taken_away_during_the_episode_does_not_skip_it(self):
+        """El contador sube al empezar el episodio aunque en ese momento no esté el estado en el disco: quien lo quite un
+        instante y luego reponga su copia (y quite las marcas) no consigue un «ok» por un estado atrasado."""
+        self.start()
+        self.save()
+        copy = self.disk().read_bytes()
+        c0 = self.counter.read()
+        self.disk().unlink()
+        self.fail(times=2)
+        self.assertEqual(self.counter.read(), c0 + 1)
+        for p in self.marks():
+            os.unlink(p)
+        self.disk().write_bytes(copy)
+        self.restart()
+        self.assertEqual(self.k.auth_seal, "rolled_back")
+
+    def test_a_state_missing_at_the_start_with_a_counter_does_not_skip_it(self):
+        """Sin el estado al arrancar pero con el contador ya en uso («previous» o «forged»): un guardado que falla sube el
+        contador igual, y una copia repuesta después sigue por detrás."""
+        self.start()
+        self.save()
+        copy = self.disk().read_bytes()
+        self.k.close()
+        self.disk().unlink()
+        self.restart()
+        self.assertIn(self.k.auth_seal, ("previous", "forged", "gone"))
+        c0 = self.counter.read()
+        self.fail()
+        self.assertEqual(self.counter.read(), c0 + 1)
+        for p in self.marks():
+            os.unlink(p)
+        self.disk().write_bytes(copy)
+        self.restart()
+        self.assertNotIn(self.k.auth_seal, selfprotect.SEALED_GOOD)
+
+    def _start_full(self):
+        with self.full(), contextlib.redirect_stdout(io.StringIO()):
+            self.start()
+
+    def test_a_state_read_goes_up_even_if_the_counter_reads_as_new(self):
+        self.start()
+        self.save()
+        with mock.patch.object(tpmseal, "_nv_seen", lambda: 0):
+            self.fail()
+        self.assertTrue(self.k._nv_episode)
+
+    def test_with_the_counter_in_use_and_no_state_read_it_goes_up(self):
+        self.start()
+        self.save()
+        self.k.close()
+        self.disk().unlink()
+        c0 = self.counter.read()
+        self._start_full()                                      # sin estado y con el disco lleno desde el arranque
+        self.assertTrue(self.k._nv_episode)
+        self.assertGreater(self.counter.read(), c0)
+
+    def test_a_state_read_at_the_start_goes_up_with_the_disk_full_from_the_start(self):
+        """El estado leído al arrancar cuenta aunque ningún guardado de ese gate entre y el contador se lea como nuevo."""
+        self.start()
+        self.save()
+        self.k.close()
+        with mock.patch.object(tpmseal, "_nv_seen", lambda: 0):
+            self._start_full()
+        self.assertTrue(self.k._nv_episode)
+
+    def test_with_the_tpm_silent_it_goes_up(self):
+        self.start()
+        self.save()
+        self.k.close()
+        self.disk().unlink()
+        with mock.patch.object(tpmseal, "_nv_seen", lambda: None):
+            self._start_full()
+        self.assertTrue(self.k._nv_episode)
+
     def test_both_marks_deleted_with_the_gate_stopped_do_not_skip_it(self):
         kid = self.with_key()
         self.k.auth.setdefault("sk_counters", {})[kid] = 5

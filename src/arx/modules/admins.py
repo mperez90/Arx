@@ -41,6 +41,7 @@ import threading
 import time
 
 from arx import runcmd
+from arx.modules import statsig
 from arx.textio import textlines
 
 ADMIN_GROUPS = ("sudo", "wheel", "admin")
@@ -68,11 +69,8 @@ _pending: set[str] = set()               # cuentas que se están preguntando en 
 
 
 def _stat_sig(path: str):
-    try:
-        st = os.stat(path)
-    except OSError:
-        return None
-    return (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    """Lo guardado con ella se decide otra vez cuando el fichero se asienta (statsig.settling)."""
+    return statsig.settling_at(path)
 
 
 _INCLUDE_RE = re.compile(r"^\s*[#@](include|includedir)\s+(\S+)")

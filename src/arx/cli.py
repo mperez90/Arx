@@ -449,6 +449,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     from arx.modules import pkgseal as _pkgseal   # rev-pkgtofu2: una llave que espera a su paquete, al momento
     for line in _quiet_lines(_pkgseal.waiting_lines):
         print("  " + line)
+    from arx.modules import telegram as _tg   # T1-b, T1-e: un grupo desde el que no manda nadie, y quién pidió mandar
+    for line in _quiet_lines(lambda: _tg.status_lines(cfg)):
+        print("  ⚠ " + line)
     print(tr("  T1 blocks      {n} active", n=len(response._load_blocks()))
           + (tr("   ⚠ SAFETY BRAKE active") if response.breaker_tripped() else ""))
     if (mig := response.migration_problem()):   # R3: los sets de bloqueo de antes, sin su techo
@@ -758,8 +761,9 @@ def cmd_restore(args: argparse.Namespace) -> int:
         print(("✓ " if done else "⚠ ") + str(done))
         return 0 if done else 1
     done = response.restore_quarantined(args.qid)
-    print(("✓ " if done and done.startswith(tr("restored")) else "⚠ ") + str(done))
-    return 0 if done and done.startswith(tr("restored")) else 1
+    ok = response.restore_done(done)
+    print(("✓ " if ok else "⚠ ") + str(done))
+    return 0 if ok else 1
 
 
 def cmd_undo(args: argparse.Namespace) -> int:
@@ -1147,7 +1151,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_conf.add_argument("--discard", action="store_true", help=tr("discard it instead (asks for nothing)"))
     p_aup = sub.add_parser("authorize-upgrade", help=tr("allow going back to an older Arx or removing it, for 15 min "
                                                         "(an account with «configure»; upgrading needs nothing)"))
-    p_aup.add_argument("--to", default=None, help=tr("the exact older version to go back to"))
+    p_aup.add_argument("--to", default=None, help=tr("the exact older version to go back to, or the installed one to "
+                                                      "install it again"))
     p_aup.add_argument("--remove", action="store_true", help=tr("allow removing Arx"))
     p_aup.add_argument("--check", choices=["upgrade", "remove"], default=None,
                        help=tr("for the package scripts: exit 0 if it is allowed"))
@@ -1387,12 +1392,21 @@ def main(argv: list[str] | None = None) -> int:
             return _arsenal_cli.run(args) or 0
         p.print_help()
         return 1
-    return handlers[args.cmd](args) or 0
+    from arx import config
+    try:
+        return handlers[args.cmd](args) or 0
+    except config.LockTimeout as e:   # Y1: otro proceso de Arx tiene el cerrojo de lo que esta orden escribe
+        print("⛔ " + str(e))
+        return 1
 
 
 def entry() -> None:
     """Punto de entrada del zipapp: su __main__ ignora lo que devuelve la función llamada, y
     `arx` terminaría siempre en 0 (un informe alterado "pasaría" para cualquier script)."""
+    from arx import state_migrate
+    if sys.argv[1:2] == ["migrate-state"]:   # el postinst, antes de cualquier otra orden (U1)
+        raise SystemExit(state_migrate.command())
+    state_migrate.ensure()                   # y cualquier proceso como root, una vez por versión, antes de leer nada
     raise SystemExit(main())
 
 
