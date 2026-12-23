@@ -24,6 +24,9 @@ def line(ip, url, status=200):
 
 class Base(unittest.TestCase):
     def setUp(self):
+        _arx_env = mock.patch.dict(os.environ)  # lo que esta prueba cambie del entorno se devuelve al acabar
+        _arx_env.start()
+        self.addCleanup(_arx_env.stop)
         self.tmp = tempfile.mkdtemp()
         os.environ["ARX_STATE_DIR"] = self.tmp
         os.environ["ARX_CONFIG_DIR"] = self.tmp
