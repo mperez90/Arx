@@ -39,7 +39,7 @@ from pathlib import Path
 
 from arx import config, runcmd
 from arx.i18n import tr
-from arx.modules import vitals
+from arx.modules import statsig, vitals
 from arx.textio import textlines, textread
 
 DROPIN = "/etc/systemd/system/arx.service.d/50-arx-protect.conf"
@@ -137,16 +137,10 @@ def _watched_path(key: str):
 
 
 def _watch_sig(key: str) -> tuple:
-    """Una firma barata (stat) de lo que hay en disco: solo si cambia se vuelve a leer."""
+    """Una firma barata (stat, con ctime: no se puede reponer) de lo que hay en disco: solo si cambia se vuelve a leer,
+    y una vez más cuando el cambio se asienta (statsig.settling)."""
     paths = [config.config_dir() / "accounts.json", config.secrets_path()] if key == "accounts" else [_watched_path(key)]
-    out = []
-    for path in paths:
-        try:
-            st = os.stat(path)
-            out.append((st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns))   # ctime: no se puede reponer
-        except OSError:
-            out.append(None)
-    return tuple(out)
+    return tuple(statsig.settling_at(path) for path in paths)
 
 
 def read_watched(key: str) -> dict | None:
@@ -244,11 +238,11 @@ def _read_raw_sig(path) -> tuple[bytes | None, tuple | None]:
     except OSError:
         return None, None
     try:
-        st = os.fstat(fd)
+        sig = statsig.settling(os.fstat(fd))
         chunks = []
         while chunk := os.read(fd, 1 << 20):
             chunks.append(chunk)
-        return b"".join(chunks), (st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        return b"".join(chunks), sig
     except OSError:
         return None, None
     finally:

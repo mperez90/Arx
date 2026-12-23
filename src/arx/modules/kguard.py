@@ -44,6 +44,7 @@ import time
 from arx import runcmd
 from arx.i18n import tr
 from arx.modules import bpflsm as b
+from arx.modules import statsig
 from arx.textio import textlines
 
 HOOKS = {"setuid": "bpf_lsm_task_fix_setuid", "ptrace": "bpf_lsm_ptrace_access_check", "blk": "bpf_lsm_file_open",
@@ -892,14 +893,8 @@ class Accounts:
         return True
 
     def _signature(self) -> tuple:
-        out = []
-        for p in self.SOURCES:
-            try:
-                st = os.stat(p)
-                out.append((p, st.st_mtime_ns, st.st_size, st.st_ino))
-            except OSError:
-                out.append((p, None))
-        return tuple(out)
+        """La de statsig.settling: al cambiar uno se decide, y otra vez cuando se asienta (nada caduca aquí por tiempo)."""
+        return tuple((p, statsig.settling_at(p)) for p in self.SOURCES)
 
     def slices(self) -> dict[int, int]:
         """{uid: id del cgroup de su user-<uid>.slice} de las sesiones de ahora."""

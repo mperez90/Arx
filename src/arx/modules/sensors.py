@@ -3654,7 +3654,7 @@ def ssh_identity(exe: str) -> str | None:
         st = os.stat(exe)
     except OSError:
         return None
-    key = (exe, st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns)
+    key = (exe, statsig.settling(st))
     if key in _ssh_ids:
         return _ssh_ids[key]
     found = None
