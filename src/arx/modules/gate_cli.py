@@ -177,10 +177,13 @@ def run(args: argparse.Namespace) -> int:
         if not _hardening_free() and not _word(cfg):
             return 1
         _set(mode="prevent")
-        st = config.read_json(gate._state_path(), {}) or {}
-        st.pop("avalanche", None)
-        st["avalanche_cleared"] = time.time()
-        config.write_json(gate._state_path(), st)
+        def cleared(st: dict) -> None:
+            st.pop("avalanche", None)
+            st["avalanche_cleared"] = time.time()
+        if not gate._update_state(cleared, wait=config.LOCK_WAIT_S):
+            print(tr("⚠ The gate is in prevent mode in the configuration, but its state could not be updated (another "
+                     "Arx process holds it): the avalanche mark stays. Run  arx gate prevent  again in a moment."))
+            return 1
         _restart_gate()
         print(tr("✓ Gate in prevent mode: services, containers and accounts without administration can no longer run "
                  "files from writable places (what you allowed still runs; root and administrators, always)."))
