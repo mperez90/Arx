@@ -321,10 +321,12 @@ class SelfProtectionTests(unittest.TestCase):
             p.start()
             self.addCleanup(p.stop)
         # ni la unidad del gate del host que corre las pruebas (en una VM con Arx instalado existe)
-        from arx.modules import gate
-        p = mock.patch.object(gate, "UNIT_PATH", os.path.join(self.d, "arx-gate.service"))
-        p.start()
-        self.addCleanup(p.stop)
+        from arx.modules import dnsearly, gate
+        for mod, name in ((gate, "arx-gate.service"), (dnsearly, "arx-dnsearly.service")):
+            p = mock.patch.object(mod, "UNIT_PATH", os.path.join(self.d, name))
+            p.start()
+            self.addCleanup(p.stop)
+        open(dnsearly.UNIT_PATH, "w").write(dnsearly.unit_text("/usr/bin/arx"))
         open(self.unit, "w").write(service.unit_text("/usr/bin/arx", enforce=True))
         open(self.early, "w").write(service.early_unit_text("/usr/bin/arx"))
         open(service.MAINTENANCE_SLICE_PATH, "w").write(service.maintenance_slice_text())

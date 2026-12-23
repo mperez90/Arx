@@ -703,11 +703,9 @@ def download(urls: list[str], filename: str, want_sha: str, want_size: int, dest
         url = base.rstrip("/") + "/" + filename.lstrip("/")
         if not url.startswith(("http://", "https://")):
             continue
-        tmp = dest + ".part"
         try:
             req = urllib.request.Request(url, headers={"User-Agent": "Arx"})
-            with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT_S) as r, \
-                    open(tmp, "wb", opener=lambda p, f: os.open(p, f, 0o600)) as out:
+            with urllib.request.urlopen(req, timeout=DOWNLOAD_TIMEOUT_S) as r, config.writing(dest) as out:
                 h, n = hashlib.sha256(), 0
                 while chunk := r.read(1 << 20):
                     n += len(chunk)
@@ -715,17 +713,13 @@ def download(urls: list[str], filename: str, want_sha: str, want_size: int, dest
                         raise ValueError("bigger than signed")
                     h.update(chunk)
                     out.write(chunk)
-            if budget is not None:
-                budget[0] -= n
-            if n == want_size and h.hexdigest() == want_sha:
-                os.replace(tmp, dest)
-                return dest
+                if budget is not None:
+                    budget[0] -= n
+                if n != want_size or h.hexdigest() != want_sha:
+                    raise ValueError("not the signed one")
+            return dest
         except (OSError, ValueError, TimeoutError):
-            pass
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+            continue
     return None
 
 

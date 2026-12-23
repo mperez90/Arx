@@ -240,7 +240,11 @@ fi
 # Actualiza el slice. Si el guardián corría, preinst ya lo detuvo antes de reemplazar
 # el zipapp; aquí vuelve a arrancar con un único archive coherente.
 if [ -d /run/systemd/system ] && [ -f /etc/systemd/system/arx.service ]; then
-  arx service refresh-maintenance >/dev/null 2>&1 || true
+  # lo que no se pudo dejar al día se dice (una unidad que no cabe sigue como estaba) y no para la actualización
+  if ! REFRESH="$(arx service refresh-maintenance 2>&1)"; then
+    printf '%s\n' "$REFRESH" >&2
+    echo "arx: its systemd units are not up to date; when that is solved, run: sudo arx service refresh-maintenance" >&2
+  fi
   if [ -f "$MARK" ]; then
     # Si no arranca, la marca se queda: `dpkg --configure -a` (o la siguiente actualización) lo reintenta.
     if ! systemctl start arx.service; then

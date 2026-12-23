@@ -18,7 +18,7 @@ import time
 
 from arx import config, runcmd
 from arx.i18n import tr
-from arx.textio import textlines
+from arx.textio import kernel_set, textlines
 
 SYSCTL_DROPIN = "/etc/sysctl.d/90-arx-hardening.conf"
 PROC_SYS = "/proc/sys"
@@ -378,21 +378,17 @@ def sysctl_applied() -> list[str]:
 
 def _write_sysctl(key: str, value: str) -> bool:
     try:
-        with open(_sysctl_path(key), "w") as f:
-            f.write(value)
+        kernel_set(_sysctl_path(key), value)
         return sysctl(key) == value
     except OSError:
         return False
 
 
 def _save_dropin(applied: dict) -> None:
-    from arx.modules import integrity, safepath
+    from arx.modules import integrity
     if applied:
-        text = _dropin_text(applied)
         owner = (0, 0) if hasattr(os, "geteuid") and os.geteuid() == 0 else None
-        if safepath.replace_file(SYSCTL_DROPIN, text.encode(), 0o644, owner=owner) != "ok":
-            raise OSError("could not write " + SYSCTL_DROPIN)
-        integrity.register_own(SYSCTL_DROPIN, text)
+        integrity.place_own(SYSCTL_DROPIN, _dropin_text(applied), 0o644, owner)
     else:
         integrity.retire_own(SYSCTL_DROPIN)   # antes de borrar: su desaparición no es un aviso
         try:

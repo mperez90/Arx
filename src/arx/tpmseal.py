@@ -574,18 +574,8 @@ def _auth_value(create: bool) -> bytes | None:
             return None
     except OSError as e:   # el LSM lo niega (no somos Arx todavía para el gate) o no se puede leer: pasajero
         raise SealUnavailable(f"cannot read the TPM authorization value ({e})"[:200]) from None
-    v = secrets.token_bytes(32)
-    tmp = p.with_name(f".{AUTH_FILE}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(v)
-    try:
-        os.link(tmp, p)        # sin pisar uno que otro proceso acabe de crear
-    except FileExistsError:
-        os.unlink(tmp)
-        return _auth_value(create=False)
-    os.unlink(tmp)
-    return v
+    from arx import config
+    return config.secret_once(p, text=False)   # sin pisar uno que otro proceso acabe de crear
 
 
 def _stream(key: bytes, n: int) -> bytes:
@@ -866,14 +856,8 @@ def _state_key(name: str, create: bool) -> tuple[bytes | None, str]:
         return None, "unavailable"
     # U5: una llave nueva nace «sin estrenar» (state_key_commit la pasa a la suya al escribirse el estado); la que
     # sustituye a una que ya no abre (lost), en su sitio: la de antes ya era un rastro
-    dest = p if lost else _new_key_path(name)
-    tmp = dest.with_name(dest.name + ".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(blob)
-        f.flush()
-        os.fsync(f.fileno())
-    os.replace(tmp, dest)
+    from arx import config
+    config.write_file(p if lost else _new_key_path(name), blob)
     if not lost:
         _fresh[name] = True
     got = (key, sealed_kind(blob) or "plain")

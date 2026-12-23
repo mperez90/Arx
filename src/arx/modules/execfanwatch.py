@@ -82,9 +82,6 @@ _identities: collections.OrderedDict = collections.OrderedDict()  # pid → (cu�
 # antes de que se mire, y /proc ya no dice que fue una shell
 SHELLS_MAX = 2048
 SHELL_TTL_S = 10.0
-READ_MAX = 65536
-# una lectura que deja sitio para otro aviso vació la cola: lo encolado antes de empezarla ya está apuntado al acabarla
-READ_SLACK = 4096
 BEHIND_S = 1.0     # tras una espera entera al lector, lo que dura mirar lo apuntado sin esperar
 _shells: collections.OrderedDict = collections.OrderedDict()  # pid → (cuándo, shell, inicio, padre, uid)
 _progress = threading.Condition()   # el lector avisa al acabar cada tanda (caught_up espera aquí)
@@ -696,7 +693,7 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
             read_at = time.monotonic()
             try:
                 try:
-                    data = os.read(fd, READ_MAX)
+                    data, emptied = fanfd.read(fd)
                 except BlockingIOError:
                     continue  # poll puede quedar desactualizado al drenar o cerrar desde otro hilo
                 except OSError:
@@ -719,7 +716,7 @@ def _listen(libc, fd: int, root: str, ready: threading.Event) -> None:
                             os.close(efd)
                         except OSError:
                             pass
-                if len(data) <= READ_MAX - READ_SLACK:
+                if emptied:   # lo encolado antes de empezar la lectura ya está apuntado
                     _state["drained_at"] = read_at
             finally:
                 _state["busy"] = False

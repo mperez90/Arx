@@ -60,8 +60,8 @@ import time
 
 from arx import config, obstime, runcmd, tpmseal
 from arx.i18n import tr
-from arx.modules import procid, statsig, unitpath, vitals
-from arx.textio import textlines, textread
+from arx.modules import fanfd, procid, statsig, unitpath, vitals
+from arx.textio import kernel_set, textlines, textread
 from arx.statelock import serialized
 
 FAN_CLASS_CONTENT, FAN_CLOEXEC = 0x4, 0x1
@@ -814,7 +814,7 @@ def allow_pending(fd: int, limit: int = 100000, budget_s: float = 2.0) -> int:
     done, until = 0, time.monotonic() + budget_s
     while done < limit and time.monotonic() < until:
         try:
-            data = os.read(fd, 64 * 1024)
+            data, _emptied = fanfd.read(fd)
         except OSError:
             break   # EAGAIN: nada más en cola
         if not data:
@@ -2006,12 +2006,12 @@ class Gate:
                 tracker.busy = True   # B101: eventos leídos sin atender (opwrites.Tracker.settled)
             try:   # R3: `busy` se quita aunque algo se escape del lote
                 try:
-                    data = os.read(self.fd, 64 * 1024)
+                    data, emptied = fanfd.read(self.fd)
                 except OSError as e:
                     if e.errno in (errno.EAGAIN, errno.EINTR):
                         return
                     raise
-                if len(data) < 60 * 1024:   # no llenó el búfer: la cola quedó vacía en esa lectura
+                if emptied:
                     drained_at = read_at
                 for mask, efd, pid in parse(data):
                     if efd < 0:
@@ -2049,7 +2049,7 @@ class Gate:
                 self.authorship.drained(before=drained_at)
         if self.bait_fd >= 0 and self.bait_fd in r:
             try:
-                data = os.read(self.bait_fd, 64 * 1024)
+                data, _emptied = fanfd.read(self.bait_fd)
             except OSError:
                 data = b""
             for mask, efd, pid in parse(data):
@@ -2639,8 +2639,7 @@ def keep_own_limits(limits: dict | None = None, oom: int = GATE_OOM_SCORE, cgrou
             if have is None or have >= (float("inf") if want is None else want):
                 continue
             try:
-                with open(path, "w", encoding="ascii") as f:
-                    f.write("max" if want is None else str(want))
+                kernel_set(path, "max" if want is None else want)
                 out.append(f"{name}={cur}")
             except OSError:
                 continue
@@ -2648,8 +2647,7 @@ def keep_own_limits(limits: dict | None = None, oom: int = GATE_OOM_SCORE, cgrou
         with open(f"{proc}/oom_score_adj", encoding="ascii", errors="replace", newline="\n") as f:
             cur = f.read().strip()
         if cur != str(oom):
-            with open(f"{proc}/oom_score_adj", "w", encoding="ascii") as f:
-                f.write(str(oom))
+            kernel_set(f"{proc}/oom_score_adj", oom)
             out.append(f"oom_score_adj={cur}")
     except OSError:
         pass
@@ -3997,9 +3995,11 @@ def install_unit(exec_start: str | None = None) -> bool:
     except OSError:
         current = None
     if current != text:
-        Path(UNIT_PATH).write_text(text)
-        os.chmod(UNIT_PATH, 0o644)
-        service._seal_extra([UNIT_PATH], add=True)
+        done, failed = service.place_units({UNIT_PATH: text})
+        if failed:
+            service.say_not_written(failed)
+            return False
+        service._seal_extra(done, add=True)
     return True
 
 

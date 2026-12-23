@@ -45,7 +45,7 @@ from pathlib import Path
 from arx import config, i18n, runcmd
 from arx.i18n import tr
 from arx.modules import statsig, vitals
-from arx.textio import textlines, textread
+from arx.textio import kernel_set, textlines, textread
 
 DROPIN = "/etc/systemd/system/arx.service.d/50-arx-protect.conf"
 DROPIN_TEXT = ("# Arx self-protection (B4): `systemctl stop|restart arx` is refused. To lift it:  arx protect off\n"
@@ -2248,8 +2248,7 @@ def _kill(pid: int) -> None:
 def _cgroup_kill(d: str) -> bool:
     """Mata de golpe todo lo de un cgroup (cgroup.kill, núcleo ≥ 5.14; una bomba de fork no se escapa)."""
     try:
-        with open(os.path.join(d, "cgroup.kill"), "w") as f:
-            f.write("1")
+        kernel_set(os.path.join(d, "cgroup.kill"), 1)
         return True
     except OSError:
         return False
@@ -2418,14 +2417,7 @@ def totp_data_key(create: bool = False) -> bytes | None:
     if tpm.sealed_kind(sealed) != "tpm2":
         return None
     try:
-        tmp = path.with_name(f".{TOTP_KEY_FILE}.{os.getpid()}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        try:
-            os.write(fd, sealed)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.replace(tmp, path)
+        config.write_file(path, sealed)
     except OSError:
         return None
     return key
@@ -2610,13 +2602,7 @@ def _reseal_with_old_auth(old_path) -> bool:
         return True          # no era con ese valor (o ya se volvió a sellar): nada que hacer
     try:
         new = tpmseal.seal(canaryecho.RING, data, require_tpm=True)
-        tmp = ring.with_name(f".{ring.name}.{os.getpid()}.tmp")
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(new)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, ring)
+        config.write_file(ring, new)
     except tpmseal.SealUnavailable:
         return False
     except (OSError, ValueError) as e:
@@ -2905,7 +2891,7 @@ class Keeper:
                 gen = bpflsm.file_generation(fd)     # lab de gatepin: con su generación (un inodo reutilizado no es él)
                 if self.sec is not None:
                     self.sec.add_file(*ino, gen)     # si esto falla, no se escribe nada (lo coge el except)
-                os.write(fd, json.dumps(doc, sort_keys=True).encode())
+                config.write_all(fd, json.dumps(doc, sort_keys=True).encode())
                 os.fsync(fd)
             finally:
                 os.close(fd)
@@ -2922,6 +2908,10 @@ class Keeper:
             with contextlib.suppress(OSError):
                 os.unlink(tmp)
             return False
+        try:
+            config._fsync_dir(path.parent)
+        except OSError as e:   # ya es el nuevo, y con él se sigue: se dice que un corte podría devolver el de antes
+            config.say_unwritten(path, e)
         self.totp_inode = ino
         self.totp_gen = (ino, gen)
         dropped = self.sec is None
@@ -4253,8 +4243,7 @@ class Keeper:
             return
         with contextlib.suppress(OSError):
             os.makedirs(os.path.dirname(stamp), mode=0o700, exist_ok=True)
-            with open(stamp, "w", encoding="ascii") as f:
-                f.write(str(int(time.time())))
+            config.write_file(stamp, str(int(time.time())))
         if said:
             self._event("self_state_view", path=path)
             print("  ⚠ " + tr("Arx's gate: {path} was deleted while it ran; it starts again", path=path), flush=True)
@@ -4450,9 +4439,7 @@ class Keeper:
         lo usa para la huella de su aviso (ver stuck_key)."""
         try:
             os.makedirs(os.path.dirname(SHUTDOWN_MARK), mode=0o700, exist_ok=True)
-            fd = os.open(SHUTDOWN_MARK, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump({"mono": mono, "boot": _boot_id(), "mounts": list(mounts or [])}, f)
+            config.write_file(SHUTDOWN_MARK, json.dumps({"mono": mono, "boot": _boot_id(), "mounts": list(mounts or [])}))
         except OSError as _err:
             vitals.swallowed("selfprotect.Keeper._mark", _err)
 
@@ -7080,7 +7067,11 @@ class Keeper:
                 ending = nv is not None and getattr(self, "_nv_episode", False)
                 d = tpmseal.state_seal(GATE_SEAL, d, nv=nv + 1 if ending else nv)
                 path = config.state_dir() / accounts.GATE_STATE
-                config.write_json(path, d, despite_rest=now)
+                try:
+                    config.write_json(path, d, despite_rest=now)
+                except config.NotDurable:   # no está guardado, pero el fichero ya es este: su huella, o el repaso lo tomaría por ajeno
+                    self._auth_sig = hashlib.sha256(path.read_bytes()).hexdigest()
+                    raise
                 self._state_known = True
                 # rev-integra3 (U5): con el estado ya escrito, la llave recién creada pasa a ser la suya
                 tpmseal.state_key_commit(GATE_SEAL)
@@ -13469,23 +13460,13 @@ def _unsaved_mark(info: dict) -> bool:
     run, state = _unsaved_paths()
     done = False
     if run is not None:
-        tmp = f"{run}.{os.getpid()}.tmp"
         try:
             os.makedirs(os.path.dirname(run), mode=0o700, exist_ok=True)
-            fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0)
-                         | getattr(os, "O_CLOEXEC", 0), 0o600)
-            try:
-                body = json.dumps(info, default=str).encode()
-                if os.write(fd, body) != len(body):
-                    raise OSError("short write")
-            finally:
-                os.close(fd)
-            os.replace(tmp, run)
+            config.write_file(run, json.dumps(info, default=str))
             done = True
         except OSError:
-            for p in (tmp, run):
-                with contextlib.suppress(OSError):
-                    os.unlink(p)
+            with contextlib.suppress(OSError):
+                os.unlink(run)
     if state is not None:
         try:
             fd = os.open(state, os.O_WRONLY | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0),
@@ -13847,8 +13828,7 @@ def keep_slices(floor: dict, root: str = CGROUP, control_roots=SLICE_CONTROL_ROO
             if cur == "max" or not cur.isdigit() or int(cur) >= want:
                 continue
             try:
-                with open(path, "w", encoding="ascii") as fh:
-                    fh.write(str(want))
+                kernel_set(path, want)
                 restored.append(f"{name}/{fname}={cur}")
             except OSError:
                 continue
@@ -13916,12 +13896,13 @@ def keep_units(cfg_at_start: dict | None, st: dict | None = None, wait: bool | N
             with contextlib.suppress(OSError):
                 os.rmdir(d)          # solo si quedó vacío
         _daemon_reload()
-    fixed, failed = _keep_unit_files()
     from arx.modules import gate, service
+    mended = service.mended_findings()   # antes: systemd toma una unidad vacía por enmascarada, y `unmask` la borraría
+    fixed, failed = _keep_unit_files()
     limits = gate.keep_own_limits(declared_limits(service.GUARD_LIMITS, accepted.get("arx.service")),
                                   service.GUARD_OOM_SCORE)
     hour = int(time.time()) // 3600
-    out = []
+    out = [*mended]
     if limits:
         out.append({"sev": "crit", "kind": "self_tamper",
                     "detail": tr("someone lowered the limits of Arx's guard or raised its OOM score ({what}): put back "

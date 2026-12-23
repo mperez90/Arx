@@ -18,6 +18,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 from _nft_kernel import Kernel  # noqa: E402
 
+from arx import config  # noqa: E402
 from arx.ai import decisions  # noqa: E402
 from arx.modules import cutchain, execfanwatch, guard, intrusion, nftnl, nftrules, profile, provenance, tablewatch  # noqa: E402
 from arx.modules.response import confinement, nft  # noqa: E402
@@ -102,7 +103,7 @@ class Chain(Files):
         self.assertTrue(cutchain.write())
         with open(cutchain.path(), encoding="utf-8") as f:
             self.assertEqual(f.read(), cutchain.text())
-        with mock.patch.object(cutchain, "replace", side_effect=AssertionError("igual: no se escribe")):
+        with mock.patch.object(config, "write_file", side_effect=AssertionError("igual: no se escribe")):
             self.assertTrue(cutchain.write())
         with mock.patch.object(cutchain, "text", lambda: "otro\n"), mock.patch.object(cutchain.os, "replace", side_effect=OSError(28, "")):
             self.assertFalse(cutchain.write())

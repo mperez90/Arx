@@ -453,11 +453,7 @@ def _run_spend(name: str, counter: int) -> bool:
         d[key] = max(int(d.get(key, -1)), int(counter))
         while len(d) > RUN_USED_MAX:
             d.pop(next(iter(d)))
-        tmp = path + f".{os.getpid()}"
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(d, f)
-        os.replace(tmp, path)
+        config.write_file(path, json.dumps(d))
         return True
     except (OSError, ValueError, TypeError):
         return False

@@ -334,7 +334,7 @@ TasksMax=64
 """
 
 
-def revive_unit_text() -> str:
+def revive_unit_text(exec_start: str | None = None) -> str:
     """Solo si quedó en fallo (el guardián o el gate): una parada hecha a mano no se deshace. H19 (campo rc3): cada 15 min, con Arx sano, systemd
     escribía tres líneas («Starting…», «Skipped due to 'exec-condition'», «Condition check resulted in…»: 312 al día).
     `LogLevelMax=notice` las calla (systemd aplica el nivel también a lo que él mismo escribe de la unidad); lo que
@@ -356,6 +356,8 @@ SyslogLevel=warning
 # The guard and the gate (the gate may not be installed: its lines may fail without stopping the rest). A second gate
 # leaves by itself, as a success, if one that refused its stop still holds the socket.
 ExecCondition={systemctl} is-failed -q arx.service arx-gate.service
+# A unit of Arx left empty or cut short (the disk filled up while it was written) does not start: it is written again.
+ExecStartPre=-{exec_start or _default_exec()} service mend
 ExecStart=-{systemctl} reset-failed arx-gate.service
 ExecStart={systemctl} reset-failed arx.service
 ExecStart=-{systemctl} start arx-gate.service
@@ -402,11 +404,61 @@ def _auto_texts() -> tuple[str, str]:
     return svc, tmr
 
 
+NEXT_SEALS = "self-next.json"
+
+
+def write_unit(path: str, text: str) -> None:
+    """Una unidad o un drop-in, siempre entero: el nuevo en su sitio de golpe y ya en el disco, o el que había tal como estaba
+    y el OSError que dice por qué."""
+    from arx.modules import safepath
+    safepath.put(str(path), text, 0o644)
+
+
+def sealed_units() -> dict:
+    """{unidad: su huella} de lo que Arx escribió. Con lo que dejó apuntado `place_units` si se cortó entre escribir una unidad
+    y sellarla: si en su sitio está ya la nueva, esa es la suya."""
+    sealed = config.read_json(config.state_dir() / "self.json", {}) or {}
+    coming = config.read_json(config.state_dir() / NEXT_SEALS, {}) or {}
+    return {**sealed, **{p: sha for p, sha in coming.items() if sha and _sha(p) == sha}} if coming else sealed
+
+
+@serialized("self_seal")
+def place_units(texts: dict[str, str]) -> tuple[list[str], list[tuple[str, OSError]]]:
+    """Escribe unidades de Arx y las sella: (las que quedaron, las que no y por qué). Que una no quepa no impide las demás. La
+    huella de lo que se va a escribir se apunta antes: un corte (o un disco lleno) entre la unidad y su sello no hace que Arx
+    tome lo suyo por ajeno, y la vez siguiente se completa."""
+    path, coming = config.state_dir() / "self.json", config.state_dir() / NEXT_SEALS
+    sealed = sealed_units()
+    try:
+        config.write_json(coming, {p: hashlib.sha256(t.encode("utf-8")).hexdigest() for p, t in texts.items()})
+    except OSError as e:
+        return [], [(str(coming), e)]
+    done, failed = [], []
+    for unit, text in texts.items():
+        try:
+            write_unit(unit, text)
+            done.append(unit)
+        except OSError as e:
+            failed.append((unit, e))
+    try:
+        config.write_json(path, {**sealed, **{p: _sha(p) for p in done}})
+        coming.unlink()
+    except OSError as e:
+        failed.append((str(path), e))
+    return done, failed
+
+
+def say_not_written(failed: list[tuple[str, OSError]]) -> None:
+    for path, err in failed:
+        print(tr("✗ {path} could not be written ({err}): what was there stays as it was. When that is solved, run the same "
+                 "order again", path=path, err=err.strerror or type(err).__name__))
+
+
 @serialized("self_seal")
 def _seal_extra(paths: list[str], add: bool) -> None:
     """Sella (o desella) unidades propias extra en self.json y en el manifiesto B77 (own-artifacts)."""
     from arx.modules import integrity
-    sealed = config.read_json(config.state_dir() / "self.json", {}) or {}
+    sealed = sealed_units()
     for p in paths:
         if add:
             sealed[p] = _sha(p)
@@ -424,9 +476,11 @@ def install_auto_timer() -> bool:
     if not (_systemd_available() and _is_root()):
         return False
     svc, tmr = _auto_texts()
-    Path(AUTO_SERVICE_PATH).write_text(svc)
-    Path(AUTO_TIMER_PATH).write_text(tmr)
-    _seal_extra([AUTO_SERVICE_PATH, AUTO_TIMER_PATH], add=True)  # pieza propia: no se acusa a sí misma (B73)
+    done, failed = place_units({AUTO_SERVICE_PATH: svc, AUTO_TIMER_PATH: tmr})
+    if failed:
+        say_not_written(failed)
+        return False
+    _seal_extra(done, add=True)  # pieza propia: no se acusa a sí misma (B73)
     systemctl("daemon-reload", check=False)
     return systemctl("enable", "--now", "arx-learn.timer", check=False).returncode == 0
 
@@ -463,8 +517,11 @@ def _refresh_auto_timer() -> bool:
         print(tr("  ⚠ {path} is not as Arx wrote it: not updated (run  arx learn --auto  to rewrite it)",
                  path=AUTO_TIMER_PATH))
         return False
-    Path(AUTO_TIMER_PATH).write_text(tmr)
-    _seal_extra([AUTO_TIMER_PATH], add=True)
+    done, failed = place_units({AUTO_TIMER_PATH: tmr})
+    if failed:
+        say_not_written(failed)
+        return False
+    _seal_extra(done, add=True)
     try:
         runcmd.run(["systemctl", "daemon-reload"], check=False, timeout=20)
         runcmd.run(["systemctl", "restart", "arx-learn.timer"], check=False, timeout=20)
@@ -573,27 +630,31 @@ def install(exec_start: str | None = None, enforce: bool = False) -> int:
         pass
     if not (_systemd_available() and _is_root()):
         dest = config.state_dir() / "arx.service"
-        dest.write_text(text)
-        (config.state_dir() / "arx-maintenance.slice").write_text(maintenance_slice_text())
+        try:
+            config.write_file(dest, text, 0o644)
+            config.write_file(dest.with_name("arx-maintenance.slice"), maintenance_slice_text(), 0o644)
+        except OSError as e:
+            say_not_written([(str(e.filename or dest), e)])
+            return 1
         _manual_instructions(dest)
         return 0
     _say_tpm_users()
-    Path(UNIT_PATH).write_text(text)
-    Path(EARLY_UNIT_PATH).write_text(early_unit_text(exec_start or _default_exec()))
-    Path(DOWN_UNIT_PATH).write_text(down_unit_text(exec_start or _default_exec()))
-    Path(REVIVE_UNIT_PATH).write_text(revive_unit_text())
-    Path(REVIVE_TIMER_PATH).write_text(revive_timer_text())
-    Path(MAINTENANCE_SLICE_PATH).write_text(maintenance_slice_text())
+    exe = exec_start or _default_exec()
+    _done, failed = place_units({UNIT_PATH: text, EARLY_UNIT_PATH: early_unit_text(exe), DOWN_UNIT_PATH: down_unit_text(exe),
+                                 REVIVE_UNIT_PATH: revive_unit_text(exe), REVIVE_TIMER_PATH: revive_timer_text(),
+                                 MAINTENANCE_SLICE_PATH: maintenance_slice_text()})
     # Ya en marcha, `enable --now` no hace nada: seguiría con el modo anterior hasta un reinicio a mano (HZ#11).
     was_active = systemctl("is-active", "--quiet", "arx", check=False).returncode == 0
-    _seal_units()
-    _install_gate(exec_start or _default_exec(), start=False)
+    if failed:   # nada se rearranca a medias: lo que esté en marcha sigue con lo que tenía
+        say_not_written(failed)
+        return 1
+    _install_gate(exe, start=False)
     _persist_audit_rules()
     systemctl("daemon-reload", check=False)
     systemctl("enable", "arx-firewall", check=False)
     systemctl("enable", "--now", "arx-revive.timer", check=False)
     # 0.1.2: las respuestas DNS desde el arranque, en su proceso propio (antes que la red y que el guardián)
-    _install_dnsearly(exec_start or _default_exec())
+    _install_dnsearly(exe)
     # W5/W8: el proceso de permisos (identidad de quien abre shadow/sudoers/llaves; bloqueo previo si lo activas).
     # Va antes que el guardián: así el guardián nunca abre un grupo de permiso propio.
     systemctl("enable", "--now", "arx-gate", check=False)
@@ -686,26 +747,25 @@ def refresh_maintenance() -> int:
     _refresh_auto_timer()  # B80: también si el servicio aún espera al sellado
     if not os.path.exists(UNIT_PATH):
         return 0
-    Path(MAINTENANCE_SLICE_PATH).write_text(maintenance_slice_text())
-    sealed = config.read_json(config.state_dir() / "self.json", {}) or {}
-    sealed[MAINTENANCE_SLICE_PATH] = _sha(MAINTENANCE_SLICE_PATH)
-    _refresh_own_units(sealed)
-    config.write_json(config.state_dir() / "self.json", sealed)
+    _done, failed = place_units({MAINTENANCE_SLICE_PATH: maintenance_slice_text(), **_units_to_refresh(sealed_units())})
+    say_not_written(failed)   # lo que no cupo sigue como estaba: lo demás se hace igual y la orden acaba con error
+    whole = not failed
     _persist_audit_rules()  # 0.1.0: las instalaciones anteriores lo reciben con la actualización
     from arx.modules import dnsearly
     if not os.path.exists(dnsearly.UNIT_PATH):   # 0.1.2: el vigía del DNS desde el arranque llega con la actualización
         m = _EXEC_RE.search(textread(Path(UNIT_PATH)))
         if m:
-            _install_dnsearly(isolated(m.group(1)))
+            whole = _install_dnsearly(isolated(m.group(1))) and whole
     # si ya estaba, sigue: con el código nuevo se reinicia él solo cuando el guardián mira el DNS (sin un tramo a ciegas)
     from arx.modules import selfprotect
-    if selfprotect.settings(config.load_config())["enabled"]:   # B4: el preinst lo quitó para parar; vuelve
-        selfprotect.write_dropin()
+    if selfprotect.settings(config.load_config())["enabled"] and not selfprotect.write_dropin():   # B4: el preinst lo quitó para parar; vuelve
+        print(tr("⚠ Self-protection on, but the systemd drop-in could not be written."))
+        whole = False
     from arx.modules import gate
     if not os.path.exists(gate.UNIT_PATH):  # 0.1.0: el proceso de permisos llega con la actualización
         m = _EXEC_RE.search(textread(Path(UNIT_PATH)))
         if m:
-            _install_gate(isolated(m.group(1)))
+            whole = _install_gate(isolated(m.group(1))) and whole
     else:  # el preinst lo paró antes de sustituir el zipapp: vuelve con el código nuevo (arrancarlo no lo niega nada)
         try:
             runcmd.run(["systemctl", "daemon-reload"], check=False, timeout=20)
@@ -717,7 +777,7 @@ def refresh_maintenance() -> int:
     except subprocess.TimeoutExpired:
         # Un refresco opcional no puede retener dpkg para siempre si D-Bus/systemd no responde.
         return 1
-    return 0
+    return 0 if whole else 1
 
 
 def isolated(exec_start: str) -> str:
@@ -737,38 +797,119 @@ def isolated(exec_start: str) -> str:
 _EXEC_RE = re.compile(r"^ExecStart=(\S.*?) guard( --enforce)?$", re.M)
 
 
-def _refresh_own_units(sealed: dict) -> list[str]:
-    """Una actualización trae unidades nuevas (0.0.9.1: Arx blindado dentro de su techo ante la saturación), pero
-    `service install` solo corre la primera vez. Se reescribe cada unidad de Arx que siga EXACTAMENTE como Arx la
-    selló, con su misma ruta y su mismo modo (--enforce); la que alguien tocó no se toca, y se dice."""
+_SIDE_EXEC_RE = re.compile(r"^ExecStart=(\S.*?) (?:gate run|service (?:restore|down|dns-watch))$", re.M)
+
+
+def cut_short(path: str, text: str) -> bool:
+    """¿Lo que hay en `path` está vacío o es solo el principio de `text`? Así queda un fichero que se escribía cuando se llenó el
+    disco o se fue la luz. (systemd toma uno vacío por enmascarado, y uno cortado no lo carga.)"""
+    raw = text.encode("utf-8")
+    try:
+        with open(path, "rb") as f:
+            now = f.read(len(raw) + 1)
+    except OSError:
+        return False
+    return len(now) < len(raw) and raw.startswith(now)
+
+
+def _own_command(sealed: dict) -> tuple[str, bool] | None:
+    """(con qué se lanza Arx, ¿--enforce?), de la unidad del guardián. Si está cortada antes de decirlo: con qué, de otra unidad
+    suya que siga como se selló (o como se lanza ahora mismo); y el modo, el de la última vez que corrió. None si no lo dice y
+    no está cortada: es otra cosa."""
+    from arx.modules import dnsearly, gate
     try:
         current = textread(Path(UNIT_PATH))
     except OSError:
-        return []
-    m = _EXEC_RE.search(current)
-    if not m:
+        return None
+    m = _EXEC_RE.search(current[:current.rfind("\n") + 1])   # la última línea, si está a medias, no dice nada
+    if m:
+        return isolated(m.group(1)), bool(m.group(2))
+    exe = None
+    for path in (gate.UNIT_PATH, EARLY_UNIT_PATH, DOWN_UNIT_PATH, dnsearly.UNIT_PATH):
+        if exe is None and sealed.get(path) and _sha(path) == sealed[path]:
+            m = _SIDE_EXEC_RE.search(textread(Path(path)))
+            exe = m.group(1) if m else None
+    exe = isolated(exe or _default_exec())
+    if not (cut_short(UNIT_PATH, unit_text(exe, True)) or cut_short(UNIT_PATH, unit_text(exe, False))):
+        return None
+    from arx.modules import guard
+    mode = guard.mode_seen()
+    return exe, bool((config.read_json(_pending_path(), {}) or {}).get("enforce") if mode is None else mode)
+
+
+def _unit_texts(exec_start: str, enforce: bool) -> dict[str, str]:
+    from arx.modules import dnsearly, gate
+    return {UNIT_PATH: unit_text(exec_start, enforce), EARLY_UNIT_PATH: early_unit_text(exec_start),
+            DOWN_UNIT_PATH: down_unit_text(exec_start), REVIVE_UNIT_PATH: revive_unit_text(exec_start),
+            REVIVE_TIMER_PATH: revive_timer_text(), gate.UNIT_PATH: gate.unit_text(exec_start),
+            dnsearly.UNIT_PATH: dnsearly.unit_text(exec_start)}
+
+
+def _say_mended(path: str) -> None:
+    print(tr("  ⚠ {path} was empty or cut short: written again, whole", path=path))
+
+
+def _units_to_refresh(sealed: dict) -> dict[str, str]:
+    """Una actualización trae unidades nuevas (0.0.9.1: Arx blindado dentro de su techo ante la saturación), pero
+    `service install` solo corre la primera vez. Se reescribe cada unidad de Arx que siga EXACTAMENTE como Arx la
+    selló, con su misma ruta y su mismo modo (--enforce), y la que quedó vacía o a medias; la que alguien tocó no se
+    toca, y se dice."""
+    if not os.path.exists(UNIT_PATH):
+        return {}
+    command = _own_command(sealed)
+    if command is None:
         print(tr("  ⚠ {path} is not as Arx wrote it: not updated (run  arx service install  to rewrite it)",
                  path=UNIT_PATH))
-        return []
-    exec_start, enforce = isolated(m.group(1)), bool(m.group(2))
-    from arx.modules import dnsearly, gate
-    wanted = {UNIT_PATH: unit_text(exec_start, enforce), EARLY_UNIT_PATH: early_unit_text(exec_start),
-              DOWN_UNIT_PATH: down_unit_text(exec_start), REVIVE_UNIT_PATH: revive_unit_text(),
-              REVIVE_TIMER_PATH: revive_timer_text(), gate.UNIT_PATH: gate.unit_text(exec_start),
-              dnsearly.UNIT_PATH: dnsearly.unit_text(exec_start)}
-    done = []
-    for path, text in wanted.items():
+        return {}
+    out = {}
+    for path, text in _unit_texts(*command).items():
         now = _sha(path)
         if now is None or now == hashlib.sha256(text.encode()).hexdigest():
             continue  # no está, o ya es la de esta versión
-        if sealed.get(path) != now:  # alguien la cambió después del sellado: es suya
+        if cut_short(path, text):
+            _say_mended(path)
+        elif sealed.get(path) != now:  # alguien la cambió después del sellado: es suya
             print(tr("  ⚠ {path} is not as Arx wrote it: not updated (run  arx service install  to rewrite it)",
                      path=path))
             continue
-        Path(path).write_text(text)
-        sealed[path] = _sha(path)
-        done.append(path)
+        out[path] = text
+    return out
+
+
+@serialized("self_seal")
+def mend_units() -> list[str]:
+    """Las unidades de Arx vacías o a medias, enteras otra vez, y systemd las vuelve a leer. Lo hacen el guardián en marcha, el
+    arranque del servidor (`service restore`) y el temporizador que rearranca a Arx: ninguna espera a una persona. Devuelve
+    las repuestas; lo que no está sellado por Arx, o es otra cosa, no se toca (lo dice `self_check`)."""
+    if not (_systemd_available() and _is_root()):
+        return []
+    sealed = sealed_units()
+    command = _own_command(sealed) if UNIT_PATH in sealed else None
+    if command is None:
+        return []
+    texts = {**_unit_texts(*command), MAINTENANCE_SLICE_PATH: maintenance_slice_text(),
+             **dict(zip((AUTO_SERVICE_PATH, AUTO_TIMER_PATH), _auto_texts()))}
+    cut = {p: t for p, t in texts.items() if p in sealed and cut_short(p, t)}
+    if not cut:
+        return []
+    done, failed = place_units(cut)
+    for path in done:
+        _say_mended(path)
+    say_not_written(failed)
+    if done:
+        systemctl("daemon-reload", check=False, timeout=20)
     return done
+
+
+def mend_at_boot() -> None:
+    """En el arranque, antes de que nadie más pueda: si la unidad del guardián estaba vacía o a medias, systemd no la tuvo en
+    cuenta al decidir qué arrancar. Se repone y, si estaba habilitada, se le pide que la arranque (cuando le toque)."""
+    from arx.modules import selfprotect
+    state = config.existing_state_dir()
+    if state is None or selfprotect.mounts_to_come([str(state)]):
+        return   # sin el estado de este arranque no se sabe qué selló Arx
+    if UNIT_PATH in mend_units() and os.path.lexists(f"{os.path.dirname(UNIT_PATH)}/multi-user.target.wants/arx.service"):
+        systemctl("start", "--no-block", "arx.service", check=False, timeout=10)
 
 
 # ── autoprotección (DoD-6): parar o tocar a Arx se avisa fuera del host ───────
@@ -787,11 +928,7 @@ def mark_memory_restart(nonce: str, env=None) -> bool:
     body = json.dumps({"invocation": env.get("INVOCATION_ID") or "", "nonce": nonce, "at": time.time()})
     try:
         os.makedirs(os.path.dirname(MEMORY_RESTART), mode=0o755, exist_ok=True)
-        fd = os.open(MEMORY_RESTART, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        try:
-            os.write(fd, body.encode())
-        finally:
-            os.close(fd)
+        config.write_file(MEMORY_RESTART, body)
         return True
     except OSError:
         return False
@@ -903,10 +1040,18 @@ def _seal_units() -> None:
     config.write_json(path, {**{p: s for p, s in sealed.items() if p not in ours}, **{p: _sha(p) for p in ours}})
 
 
+def mended_findings() -> list[dict]:
+    """En el guardián, antes de comprobar lo demás: las unidades de Arx que alguien (o un disco lleno) dejó vacías o a medias."""
+    return [{**_tamper(tr("Arx's unit {path} was empty or cut short: written again, whole", path=path), f"unit|{path}|cut"),
+             "sev": "high", "why": tr("a disk that filled up or a power cut while it was being written leaves it like that; if "
+                                      "neither happened, someone with root emptied it: Arx would not have started at the next boot")}
+            for path in mend_units()]
+
+
 def self_check(dropin_dirs=DROPIN_DIRS) -> list[dict]:
     """Arx comprueba que nadie lo ha tocado: sus units, sus drop-ins y sus ficheros (contra dpkg)."""
     findings = []
-    sealed = config.read_json(config.state_dir() / "self.json", {}) or {}
+    sealed = sealed_units()
     for path in _units():
         if sealed and path not in sealed:
             findings.append(_tamper(tr("Arx's unit {path} was changed or removed", path=path),
@@ -1596,6 +1741,14 @@ def run(action: str, exec_start: str | None = None, enforce: bool = False) -> in
     if action == "restore":
         from arx.modules import response
         print(response.boot_restore())
+        try:
+            mend_at_boot()
+        except Exception as _err:  # noqa: BLE001 - la contención ya está puesta: de esto se ocupa después el guardián
+            from arx.modules import vitals
+            vitals.swallowed("service.mend_at_boot", _err)
+        return 0
+    if action == "mend":
+        mend_units()
         return 0
     if action in ("stopped", "down"):
         _rest_if_away()

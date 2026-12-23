@@ -272,6 +272,7 @@ _ENTRIES = (
     StateFile("review.json", "review"),
     StateFile("rootcheck.json", "rootcheck", run_overlay=True, lock="rootcheck"),
     StateFile("rpm-ops.json", "pkgtx", run_overlay=True),
+    StateFile("self-next.json", "service", lock="self_seal"),
     StateFile("self.json", "service", lock="self_seal"),
     StateFile("selfnet.json", "selfnet"),
     StateFile("sensor-window-authsvc.json", "authsvc", lock="authsvc"),

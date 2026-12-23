@@ -768,8 +768,7 @@ def _observe_pin(items: list) -> None:
         return
     os.makedirs(_files_dir(), mode=0o700, exist_ok=True)
     file = str(_files_dir() / "observe.nft")
-    with open(file, "w", encoding="utf-8") as f:
-        f.write("".join(nft_text(path, s, "watched_obs") for path, s, _ in items))
+    config.write_file(file, "".join(nft_text(path, s, "watched_obs") for path, s, _ in items))
     if _nft("-f", file):
         for path, s, cid in items:
             _obs_pinned[path] = (cid, _lists(s))
@@ -975,22 +974,7 @@ def _warm_unit_owners(units: list[str]) -> None:
 def _host_seed() -> bytes:
     """Secreto propio de este host (0600): con el código a la vista, la ventana de cada servicio sigue
     sin poder calcularse desde fuera, y no cambia aunque se borre el estado para volver a sortearla."""
-    path = config.state_dir() / "profile.seed"
-    try:
-        with open(path, "rb") as f:
-            seed = f.read(64)
-        if len(seed) == 32:
-            return seed
-    except FileNotFoundError:
-        pass
-    seed = os.urandom(32)
-    try:
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    except FileExistsError:
-        return _host_seed()
-    with os.fdopen(fd, "wb") as f:
-        f.write(seed)
-    return seed
+    return config.secret_once(config.state_dir() / "profile.seed", text=False)
 
 
 def _share(unit: str, what: str) -> float:
@@ -1770,14 +1754,12 @@ def _pin(path: str, s: dict) -> bool:
     os.makedirs(_files_dir(), mode=0o700, exist_ok=True)
     file = str(_files_dir() / f"{unit}.nft")
     cutchain.write()
-    cutchain.replace(file, nft_text(path, s))
+    config.write_file(file, nft_text(path, s))
     d = os.path.join(SYSTEMD_DIR, f"{unit}.d")
     os.makedirs(d, exist_ok=True)
     text = dropin_text(file)
-    with open(os.path.join(d, DROPIN), "w", encoding="utf-8") as f:
-        f.write(text)
     from arx.modules import integrity
-    integrity.register_own(os.path.join(d, DROPIN), text)  # B73: lo escribió Arx, no es un intruso
+    integrity.place_own(os.path.join(d, DROPIN), text)  # B73: lo escribió Arx, no es un intruso
     loaded = _nft("-f", file)
     if loaded:   # primero lo permitido y luego fuera lo que sobra: lo que sigue valiendo no se corta ni un instante
         _drop_leftover(path, s)

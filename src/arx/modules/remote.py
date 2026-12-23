@@ -226,14 +226,10 @@ def _level_text(dev: dict) -> str:
 
 
 def _write_keys(d: dict) -> None:
-    from arx.modules import integrity
     if not os.path.isdir(os.path.dirname(AUTH_KEYS)):
         return   # sin `arx remote init`: el registro queda listo para cuando se inicie
     text = render_keys(d, _arx_path())
-    fd = os.open(AUTH_KEYS, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o644)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-    integrity.register_own(AUTH_KEYS, text)
+    _write_root_file(AUTH_KEYS, text, 0o644)
     _write_sudoers(d)   # 01-L5: la regla de sudo nombra a cada equipo; cambia con ellos
 
 
@@ -834,9 +830,7 @@ def _write_sudoers(d: dict, run=runcmd.run) -> bool:
     text = sudoers_text(_arx_path(), d)
     tmp = "/etc/sudoers.d/.arx-remote-check"
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o440)
-        with os.fdopen(fd, "w") as f:
-            f.write(text)
+        config.write_file(tmp, text, 0o440)
         ok = runcmd.tool("visudo") is None or \
             run(["visudo", "-cf", tmp], capture_output=True, timeout=VISUDO_TIMEOUT_S).returncode == 0
     except (OSError, subprocess.TimeoutExpired):
@@ -861,13 +855,7 @@ def sshd_text() -> str:
 
 def _write_root_file(path: str, text: str, mode: int) -> None:
     from arx.modules import integrity
-    tmp = f"{path}.arx-tmp"
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
-    integrity.register_own(path, text)
+    integrity.place_own(path, text, mode)
 
 
 def init(cfg: dict, run=runcmd.run) -> tuple[bool, list[str]]:
@@ -921,8 +909,7 @@ def init(cfg: dict, run=runcmd.run) -> tuple[bool, list[str]]:
     # 2) sudoers: solo la pasarela, y solo para los equipos dados de alta
     text = sudoers_text(arx_path, load())
     tmp = "/etc/sudoers.d/.arx-remote-check"
-    with open(tmp, "w") as f:
-        f.write(text)
+    config.write_file(tmp, text, 0o440)
     try:
         ok = runcmd.tool("visudo") is None or \
             run(["visudo", "-cf", tmp], capture_output=True, timeout=VISUDO_TIMEOUT_S).returncode == 0
