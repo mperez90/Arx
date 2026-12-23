@@ -64,7 +64,9 @@ class SystemYara(unittest.TestCase):
 
     def test_y1_yara_judges_the_bytes_arx_read_by_descriptor_in_one_run_without_privileges(self):
         out = SimpleNamespace(returncode=0, stdout="n1:r /proc/self/fd/9\n")
-        hits, seen = self.run_with(out)
+        with mock.patch.object(yara, "_LIBC", []):
+            hits, seen = self.run_with(out)
+            self.assertTrue(yara._LIBC)                                         # la libc, cargada en el padre
         argv, kw = seen["argv"], seen["kw"]
         target = self.made[-1]
         self.assertEqual(target[:2], ("arx-yara-target", b"lo que leyo Arx"))   # los bytes que leyó Arx…
@@ -102,11 +104,34 @@ class SystemYara(unittest.TestCase):
         self.assertIn("YARA       el motor propio de Arx (el programa yara falló)", buf.getvalue())
 
     def test_y1_the_unprivileged_child_runs_nothing_if_it_cannot_leave_root(self):
-        with mock.patch("ctypes.CDLL") as cdll, mock.patch.object(yara.os, "_exit", side_effect=SystemExit) as ex:
-            cdll.return_value.unshare.return_value = -1                         # sin espacio de red propio
-            with self.assertRaises(SystemExit):
-                yara._unprivileged()
-        ex.assert_called_with(97)
+        libc = mock.Mock()
+        libc.unshare.return_value = -1                                          # sin espacio de red propio
+        for loaded in ([libc], []):                                             # o sin la libc del padre
+            with mock.patch.object(yara, "_LIBC", loaded), mock.patch("ctypes.CDLL", side_effect=AssertionError), \
+                    mock.patch.object(yara.os, "_exit", side_effect=SystemExit) as ex:
+                with self.assertRaises(SystemExit):
+                    yara._unprivileged()                                        # el hijo no carga nada
+            ex.assert_called_with(97)
+
+    def test_y1_the_child_limits_cpu_memory_and_files_but_not_the_processes_of_a_shared_uid(self):
+        libc = mock.Mock()
+        libc.unshare.return_value = 0
+        libc.prctl.return_value = 0
+        set_ = []
+        with mock.patch.object(yara, "_LIBC", [libc]), \
+                mock.patch.object(yara.resource, "setrlimit", lambda lim, v: set_.append(lim)), \
+                mock.patch.object(yara.os, "setgroups", lambda g: None), \
+                mock.patch.object(yara.os, "setresgid", lambda *a: None, create=True), \
+                mock.patch.object(yara.os, "setresuid", lambda *a: None, create=True), \
+                mock.patch.object(yara.os, "geteuid", lambda: yara.NOBODY), \
+                mock.patch.object(yara.os, "getuid", lambda: yara.NOBODY), \
+                mock.patch.object(yara.os, "_exit", side_effect=AssertionError):
+            yara._unprivileged()
+        import resource
+        self.assertEqual(set(set_), {resource.RLIMIT_CPU, resource.RLIMIT_AS, resource.RLIMIT_FSIZE,
+                                     resource.RLIMIT_CORE})
+        self.assertNotIn(resource.RLIMIT_NPROC, set_)                          # cuenta los de nobody de todo el sistema
+        libc.prctl.assert_called_with(38, 1, 0, 0, 0)
 
 
 class SameWait(_Auth):

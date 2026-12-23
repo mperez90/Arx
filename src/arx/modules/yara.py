@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import os
 import re
+import resource
 import struct
 import subprocess
 
@@ -490,16 +491,27 @@ def _memfd(name: str, data: bytes) -> int:
     return fd
 
 
+_LIBC: list = []   # la libc, cargada en el padre: el hijo, entre fork y exec, solo llama
+
+
+def _libc():
+    if not _LIBC:
+        import ctypes
+        _LIBC.append(ctypes.CDLL(None, use_errno=True))
+    return _LIBC[0]
+
+
 def _unprivileged() -> None:
     """El hijo, antes de ejecutar yara: sin red (un espacio de red propio, vacío), con límites de CPU, memoria y
-    ficheros, sin poder ganar privilegios, y como nobody. Si algo de esto falla, el hijo no ejecuta nada."""
-    import ctypes
-    import resource
-    libc = ctypes.CDLL(None, use_errno=True)
-    if libc.unshare(0x40000000) != 0:   # CLONE_NEWNET
+    ficheros, sin poder ganar privilegios, y como nobody. Si algo de esto falla, el hijo no ejecuta nada. Entre fork y
+    exec no carga nada (la libc y `resource` ya están en el padre). Los procesos que pueda crear los acota el cgroup de
+    quien lo lanza (TasksMax): un tope por uid (RLIMIT_NPROC) cuenta todos los procesos de nobody del sistema, y con
+    uno solo de otro servicio el exec fallaría."""
+    libc = _LIBC[0] if _LIBC else None
+    if libc is None or libc.unshare(0x40000000) != 0:   # CLONE_NEWNET
         os._exit(97)
     for lim, val in ((resource.RLIMIT_CPU, YARA_CPU_S), (resource.RLIMIT_AS, YARA_MEM_MB * 1024 * 1024),
-                     (resource.RLIMIT_FSIZE, 0), (resource.RLIMIT_CORE, 0), (resource.RLIMIT_NPROC, 0)):
+                     (resource.RLIMIT_FSIZE, 0), (resource.RLIMIT_CORE, 0)):
         resource.setrlimit(lim, (val, val))
     if libc.prctl(38, 1, 0, 0, 0) != 0:   # PR_SET_NO_NEW_PRIVS
         os._exit(97)
@@ -525,6 +537,7 @@ def _system_yara(data: bytes) -> list[dict] | None:
         return None
     fds: list[int] = []
     try:
+        _libc()   # en el padre, antes del fork
         for f in fs:
             with open(f, "rb") as fh:
                 fds.append(_memfd("arx-yara-rules", fh.read(MAX_RULES_BYTES + 1)[:MAX_RULES_BYTES]))
