@@ -114,19 +114,40 @@ def _groups_of(name: str, primary_gid: int) -> list[str]:
     return sorted(out)
 
 
-def _key_files(acc: dict) -> list[dict]:
-    from arx.modules import users
-    out = []
+def _key_files(acc: dict, notes: list | None = None) -> list[dict]:
+    """The files sshd would take this account's keys from, as they are on the disk: [{path, fingerprints, link}].
+    Read like users does (safepath, beneath its home, only a regular file of its own or root's). A link (sshd follows
+    it) is resolved step by step without opening anything: if it ends in a regular file of the account inside its home,
+    that file is the one taken (with `link`: what the link says); if it goes elsewhere or to someone else's file, it is
+    not touched and it is said in `notes` (the lock keeps the account out anyway: an expired account does not get in
+    with a key either)."""
+    from arx.modules import cfgsem, safepath, users
     try:
         sshd = users.sshd_settings()
     except Exception:  # noqa: BLE001
         sshd = None
-    from arx.modules import cfgsem, safepath
+    uid = acc.get("uid")
+    home = (acc.get("home") or "").rstrip("/")
+    own = (lambda st, a: st.st_uid in (uid, 0)) if isinstance(uid, int) else None
+    out = []
     for path in users.key_files(acc, sshd):
-        # the account's own folder: held before it is opened, and only a regular file (safepath), never a link
-        got = safepath.open_regular(path, strict=False)
+        got, link, real = users.open_account_file("", path, acc, own), None, path
         if got is None:
-            continue
+            rp, target = users._link_target("", path, acc)
+            if target is None:
+                continue          # nothing there that sshd would use
+            if rp is not None and home:
+                got = safepath.open_regular(rp, beneath=home)
+                if got is not None and got[1].st_uid != uid:
+                    os.close(got[0])
+                    got = None
+            if got is None:
+                if notes is not None:
+                    notes.append(tr("{path} is a link to {target}, which is not a file of the account in its home: Arx "
+                                    "does not move it (the lock keeps the account out)", path=printable(path),
+                                    target=printable(str(target))))
+                continue
+            link, real = target, rp
         fd, st = got
         try:
             if st.st_size == 0:
@@ -137,7 +158,7 @@ def _key_files(acc: dict) -> list[dict]:
         finally:
             os.close(fd)
         fps = [e[2] for e in (cfgsem.authorized_keys(text).canon or ()) if len(e) >= 4 and e[0] == "key"]
-        out.append({"path": path, "fingerprints": fps[:20]})
+        out.append({"path": real, "fingerprints": fps[:20], **({"link": path, "target": link} if link else {})})
     return out
 
 
@@ -305,12 +326,13 @@ def plan(name: str, cfg: dict | None = None, me: dict | None = None, now: float 
     elif last_admin or myself:
         it.update(danger="last_admin" if last_admin else "self", default=False)
     items.append(it)
-    for k in _key_files(acc):
+    for k in _key_files(acc, out["notes"]):
         fps = ", ".join(k["fingerprints"][:3]) + (" …" if len(k["fingerprints"]) > 3 else "")
-        it = _item("keys", f"keys:{k['path']}", tr("take its SSH keys out of {path} to the vault ({n}: {fps})",
-                                                    path=printable(k["path"]), n=len(k["fingerprints"]),
-                                                    fps=printable(fps) or "—"), path=k["path"],
-                   fingerprints=k["fingerprints"])
+        text = tr("take its SSH keys out of {path} to the vault ({n}: {fps})", path=printable(k["path"]),
+                  n=len(k["fingerprints"]), fps=printable(fps) or "—")
+        if k.get("link"):
+            text += " " + tr("(where the link {link} leads)", link=printable(k["link"]))
+        it = _item("keys", f"keys:{k['path']}", text, path=k["path"], fingerprints=k["fingerprints"])
         if myself or last_admin:
             it.update(danger="self" if myself else "last_admin", default=False)
         items.append(it)
