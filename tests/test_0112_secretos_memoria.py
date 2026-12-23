@@ -72,6 +72,42 @@ class NoSecretOnACommandLine(unittest.TestCase):
                         found.append(f"{p.relative_to(base)}:{n.lineno}: env={ast.unparse(kw.value)[:60]}")
         self.assertEqual(found, [])
 
+    def test_what_goes_into_a_unit_environment_is_not_a_secret(self):
+        """--setenv of systemd-run, Environment= (a unit or -p) and EnvironmentFile=: the environment of a unit is
+        readable through systemd by any user, and systemd-run's argv by anyone. Only what is listed here, and why."""
+        listed = {
+            ("modules/maintenance.py", "--setenv={key}={value}"): "only _ENV_KEYS and LC_* (the maintenance test)",
+            ("modules/witness_server.py", "Environment=ARX_CONFIG_DIR=%d"): "a directory (LoadCredential)",
+            ("modules/witness_server.py", "Environment=ARX_WITNESS_DIR={STATE} ARX_STATE_DIR={STATE}/state"):
+                "two directories",
+        }
+        pat = re.compile(r"(?<![A-Za-z])Environment(?:File)?=[^\n]*|--setenv=[^\n'\"]*")
+        found = []
+        for base, p, tree in _sources():
+            rel = str(p.relative_to(base))
+            parts = {id(v) for n in ast.walk(tree) if isinstance(n, ast.JoinedStr) for v in n.values}
+            for n in ast.walk(tree):
+                if id(n) in parts:
+                    continue                    # un trozo de un f-string: se mira con él entero
+                if isinstance(n, ast.JoinedStr):
+                    text = "".join(v.value if isinstance(v, ast.Constant) else "{" + ast.unparse(v.value) + "}"
+                                   for v in n.values)
+                elif isinstance(n, ast.Constant) and isinstance(n.value, str):
+                    text = n.value
+                else:
+                    continue
+                for m in pat.finditer(text):
+                    hit = m.group(0).strip()
+                    if (rel, hit) not in listed:
+                        found.append(f"{rel}:{n.lineno}: {hit[:80]}")
+        for p in sorted(PACKAGING.rglob("*")):
+            if p.is_file() and p.suffix in ("", ".sh", ".service", ".conf", ".timer", ".spec"):
+                with open(p, encoding="utf-8", errors="replace", newline="\n") as f:
+                    for i, line in enumerate(f, 1):
+                        for m in pat.finditer(line):
+                            found.append(f"packaging/{p.relative_to(PACKAGING)}:{i}: {m.group(0).strip()[:80]}")
+        self.assertEqual(sorted(set(found)), [])
+
     def test_no_option_takes_a_secret_as_its_value(self):
         found = []
         for base, p, tree in _sources():
@@ -148,6 +184,18 @@ class NoSecretOnACommandLine(unittest.TestCase):
         self.assertEqual(got, ["123456"])
         self.assertTrue(p.parse_args(["fleet", "enroll", "--console", "https://c", "--token-stdin"]).token_stdin)
         self.assertTrue(p.parse_args(["license", "activate", "--key-stdin"]).key_stdin)
+
+
+    def test_from_standard_input_also_at_a_terminal(self):
+        from arx import config
+
+        class _Tty(io.StringIO):
+            def isatty(self):
+                return True
+        with mock.patch("sys.stdin", _Tty("t0k3n\n")), \
+                mock.patch.object(config, "read_masked", lambda prompt: "lo escrito en la terminal"):
+            self.assertEqual(config.read_secret("? ", from_stdin=True), "t0k3n")
+            self.assertEqual(config.read_secret("? "), "lo escrito en la terminal")
 
 
 class MemoryBeforeSecrets(unittest.TestCase):
