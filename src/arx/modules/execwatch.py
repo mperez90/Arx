@@ -1398,7 +1398,11 @@ def _listen(sock: socket.socket, root: str, enforce, gen: int | None = None) -> 
             privwatch.feed(data, enforce)
         codes = parse_exit_codes(data) if sessexec.tracking() else {}
         for what, pid, ts in parse_all(data):
-            _observe(what, pid, codes.get(pid))
+            code = codes.get(pid)
+            if code is None:
+                _observe(what, pid)
+            else:
+                _observe(what, pid, code)
             if what != PROC_EVENT_EXEC:
                 continue
             try:
