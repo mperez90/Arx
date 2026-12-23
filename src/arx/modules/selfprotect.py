@@ -5374,10 +5374,24 @@ class Keeper:
                 a["born"] = bool(lin is not None and lin.born_of_init(a["pid"], a.get("birth") or 0))
 
     def _count_session_probes(self, loads: list[dict]) -> None:
-        """Las preguntas al núcleo de los gestores de sesión (modguard.session_manager): sin aviso, y contadas aquí."""
-        n = sum(int(a.get("n") or 1) for a in loads if a.get("manager"))
-        if n:
-            self.session_probes = int(getattr(self, "session_probes", 0) or 0) + n
+        """Las preguntas al núcleo de los gestores de sesión (modguard.session_manager): sin aviso, y contadas aquí. Las de
+        uno que pregunta más de lo que toca (modguard.PROBES_MAX por hora) llevan `many`, y se dicen."""
+        from arx.modules import modguard
+        now, seen = time.monotonic(), self.__dict__.setdefault("_probes", {})      # (pid, nacimiento) → [desde, cuántas]
+        for a in loads:
+            if not a.get("manager"):
+                continue
+            k, n = (a.get("pid"), a.get("birth")), int(a.get("n") or 1)
+            r = seen.pop(k, None)
+            if r is None or not 0 <= now - r[0] < modguard.PROBES_WINDOW_S:
+                r = [now, 0]
+            seen[k] = r = [r[0], r[1] + n]
+            if r[1] > modguard.PROBES_MAX:
+                a["many"] = True
+            else:
+                self.session_probes = int(getattr(self, "session_probes", 0) or 0) + n
+        while len(seen) > 256:
+            seen.pop(next(iter(seen)))
 
     def _bind_owner(self, proto, port, any_age: bool = False) -> dict:
         from arx.modules import bindtrace

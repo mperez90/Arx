@@ -25,7 +25,7 @@ UID = 1003
 EXE = struct.pack("<QII", 777, 0xfe00001, 4242) + struct.pack("<Q", 1_700_000_000)
 WHO = {"mm": 8, "exe_file": 16, "f_inode": 24, "i_ino": 32, "i_sb": 40, "s_dev": 48, "ctime_sec": 56, "ctime_nsec": 64,
        "ctime_nsec_w": 4, "task_cred": 72, "cap_effective": 80, "real_parent": 88, "tgid": 96, "group_leader": 112,
-       "start_boottime": 120}
+       "start_boottime": 120, "attr_size": 152}
 OFF = {"arg": {"bpf": 0, "attr": 1}, "loginuid": 104, "who": WHO}
 SESSION, OWN_CG = 5001, 9009
 MAPS = {"ids": 3, "procs": 4, "denied": 5, "state": 6, "loads": 7, "seq": 8, "marked": 9, "sessions": 10,
@@ -36,6 +36,20 @@ FDS = {k: MAPS[k] for k in ("marked", "sessions", "nonadmins", "admins", "slices
 
 
 BIRTH = 7_000_000_123
+
+
+def _insn(code, imm=0, regs=0):
+    return struct.pack("<BBhi", code, regs, 0, imm)
+
+
+ONE, ZERO, EXIT = _insn(0xB7, 1), _insn(0xB7, 0), _insn(0x95)
+KTIME_COARSE = _insn(0x85, 160)
+# Lo que `systemd --user` pregunta al arrancar, en su orden: (clase, instrucciones, lo demás de la petición que no es cero).
+# 257 (Debian 13) y 252 (Rocky 9), grabado con strace; 255 (Ubuntu 24.04) y 249 (Ubuntu 22.04), de su fuente y la de libbpf
+FIREWALL, MEMCG = (8, ONE + EXIT, {}), (1, KTIME_COARSE + EXIT, {})
+BIND, IFACES = (18, ZERO + EXIT, {68: 10}), (8, ZERO + EXIT, {})      # 68: expected_attach_type = cgroup/connect4
+ASKED = {"257": [FIREWALL, MEMCG, BIND, IFACES], "255": [FIREWALL, MEMCG, BIND, IFACES],
+         "252": [FIREWALL], "249": [FIREWALL, BIND]}
 
 
 class LoadVM(ByteVM):
@@ -53,6 +67,14 @@ class LoadVM(ByteVM):
             return self.task[0]
         if n == bpflsm.HELPER_KTIME:
             return 100
+        if n == modguard.HELPER_PROBE_READ_USER:
+            if r[3] not in self.user:
+                return -14 & self.M64
+            for i, byte in enumerate(self.user[r[3]][:r[2]]):
+                self.mem[r[1] + i] = byte
+            return 0
+        if n == modguard.HELPER_PROBE_READ_KERNEL and r[3] in self.__dict__.get("unread", ()):
+            return -14 & self.M64
         if n == bpflsm.HELPER_CGROUP_ID:
             return OWN_CG
         if n == bpflsm.HELPER_ANCESTOR_CGROUP:
@@ -100,8 +122,16 @@ def load(off=OFF, enforce=True, nonadmin=True, before=None, **who):
     ctx, attr = 0x1000, 0x2000
     vm.put(ctx, 8, modguard.BPF_PROG_LOAD)
     vm.put(ctx + 8, 8, attr)
+    prog = who.get("prog", ONE + EXIT)
     vm.put(attr, 4, who.get("type_", 8))          # cgroup_skb
-    vm.put(attr + 4, 4, who.get("insns", 2))
+    vm.put(attr + 4, 4, who.get("insns", len(prog) // 8))
+    vm.put(attr + 8, 8, 0xAAAA0000)
+    vm.put(attr + 16, 8, 0xAAAA1000)              # la licencia, el registro del verificador, el nombre
+    vm.put(attr + 48, 8, int.from_bytes(b"sd_nombre"[:8], "little"))
+    for at, value in who.get("extra", {}).items():
+        vm.put(attr + at, 4, value)
+    vm.user = {0xAAAA0000: prog} if who.get("mapped", True) else {}
+    vm.unread = {attr + at for at in who.get("unread", ())}
     code = modguard.bpf_program(off, 3, 4, 5, 6, FDS, 7, 8)
     return vm.run(code, ctx), tables["loads"][struct.pack("<I", 4242)]
 
@@ -117,7 +147,7 @@ class WhoLoadsAProgram(unittest.TestCase):
         self.assertEqual(struct.unpack_from("<QQQ", v, modguard.L_CAPS), (1 << 35, 1, OWN_CG))
         n, _kt, ug, lu, cg, ti, dec = struct.unpack_from("<QQQQQQQ", v)
         self.assertEqual((n, ug & 0xFFFFFFFF, lu, cg, ti, dec), (1, UID, UID, SESSION, 8 | 2 << 32, 1))
-        self.assertEqual(struct.unpack_from("<QQ", v, modguard.L_BIRTH), (BIRTH, 0))
+        self.assertEqual(struct.unpack_from("<QQQQ", v, modguard.L_BIRTH), (BIRTH, 0, 1 << 8, 1))
 
     def test_the_same_load_again_is_counted(self):
         first = load()[1]
@@ -128,7 +158,7 @@ class WhoLoadsAProgram(unittest.TestCase):
     def test_a_different_one_of_the_same_process_is_told_apart(self):
         first = load()[1]
         other = struct.pack("<QII", 778, 0xfe00001, 4242) + struct.pack("<Q", 1_700_000_000)
-        for name, kw in (("otro tipo", {"type_": 2}), ("otro tamaño", {"insns": 40}), ("otro padre", {"ppid": 9}),
+        for name, kw in (("otra petición", {"extra": {108: 7}}), ("otro tamaño", {"insns": 40}), ("otro padre", {"ppid": 9}),
                          ("otras capacidades", {"caps": 1 << 39}), ("decidida de otra manera", {"enforce": False})):
             v = load(before=first, **kw)[1]
             self.assertEqual(struct.unpack_from("<Q", v)[0], 2, name)
@@ -138,6 +168,50 @@ class WhoLoadsAProgram(unittest.TestCase):
         v = load(before=first[:modguard.L_EXE] + other + first[modguard.L_EXE + 24:])[1]
         self.assertEqual(struct.unpack_from("<Q", v, modguard.L_MIXED)[0], 1, "otro ejecutable")
         self.assertEqual(v[modguard.L_EXE:modguard.L_EXE + 24], EXE)   # se ve la última
+
+    def form(self, **kw):
+        return struct.unpack_from("<QQ", load(**kw)[1], modguard.L_KINDS)
+
+    def test_a_question_is_told_by_its_form(self):
+        """Una clase cualquiera, de 2 a 4 instrucciones, sin mapas y sin nada más en la petición."""
+        for kind in (1, 8, 15, 18, 33, 63):
+            self.assertEqual(self.form(type_=kind), (1 << kind, 1), kind)
+        self.assertEqual(self.form(type_=64), (0, 0))
+        for n, yes in ((0, 0), (1, 0), (2, 1), (3, 1), (4, 1), (5, 0), (40, 0)):
+            self.assertEqual(self.form(prog=ONE * max(0, n - 1) + EXIT, insns=n)[1], yes, n)
+        for at in (64, 68, *range(72, 152, 4)):                      # 68: el tipo de enganche, que libbpf rellena
+            self.assertEqual(self.form(extra={at: 1})[1], int(at == 68), at)
+        ld_map = _insn(0x18, 5, 0x11) + _insn(0)
+        self.assertEqual(self.form(prog=ld_map + EXIT)[1], 0)
+        self.assertEqual(self.form(prog=ONE + ld_map + EXIT)[1], 0)
+        self.assertEqual(self.form(prog=ONE + _insn(0x18, 5, 0x11), insns=2)[1], 0)
+
+    def test_what_cannot_be_read_is_not_a_question(self):
+        self.assertEqual(self.form(mapped=False), (0, 0))
+        for at in (8, 64, 72, 144):
+            self.assertEqual(self.form(unread=(at,)), (0, 0), at)
+
+    def test_the_questions_of_each_systemd(self):
+        """La secuencia de cada versión, entera: una sola cosa, con todas sus clases apuntadas."""
+        for version, asked in ASKED.items():
+            v = None
+            for n, (kind, prog, extra) in enumerate(asked, 1):
+                got, v = load(before=v, type_=kind, prog=prog, extra=extra)
+                self.assertEqual((got, struct.unpack_from("<Q", v)[0]), ("deny", n), version)
+            kinds = sum({1 << kind for kind, _p, _e in asked})
+            self.assertEqual(struct.unpack_from("<QQQ", v, modguard.L_MIXED), (0, kinds, 1), version)
+
+    def test_a_load_among_questions_is_the_one_seen(self):
+        """Lo que no es una pregunta se dice, y es lo que queda a la vista, antes o después de ellas."""
+        first = load()[1]
+        for kw in ({"type_": 2, "insns": 40}, {"type_": 18, "extra": {120: 9}}, {"insns": 1}):
+            seen = (kw.get("type_", 8), kw.get("insns", 2))
+            after = load(before=first, **kw)[1]
+            before = load(before=load(**kw)[1])[1]
+            for name, v in (("después", after), ("antes", before), ("entre dos", load(before=after)[1])):
+                self.assertEqual(struct.unpack_from("<Q", v, modguard.L_MIXED)[0], 1, (name, kw))
+                self.assertEqual(struct.unpack_from("<Q", v, modguard.L_FORM)[0], 0, (name, kw))
+                self.assertEqual(struct.unpack_from("<II", v, 40), seen, (name, kw))
 
     def test_what_could_not_be_read_whole_leaves_no_cgroup(self):
         got, v = load(mm=0)
@@ -161,8 +235,11 @@ class WhoLoadsAProgram(unittest.TestCase):
 
             def member(self, struct_, name):
                 return None if name in self.missing else 8
+
+            def size(self, name):
+                return None if name in self.missing else 152
         self.assertEqual(set(modguard._who_fields(Btf())), set(WHO))
-        for name in ("cap_effective", "real_parent", "exe_file", "group_leader"):
+        for name in ("cap_effective", "real_parent", "exe_file", "group_leader", "bpf_attr"):
             self.assertIsNone(modguard._who_fields(Btf((name,))), name)
 
     def test_a_kernel_that_does_not_accept_them_loads_without_them(self):
@@ -259,16 +336,31 @@ class TheSessionManager(unittest.TestCase):
         self.assertEqual(self.drain(ppid=50)[0]["decision"], "denied")
 
     def test_only_what_the_manager_asks(self):
-        """La pregunta es un programa de red por cgroup de unas instrucciones, y se niega: otra cosa no es la pregunta."""
+        """La pregunta es un programa de unas instrucciones y nada más, y se niega: otra cosa no es la pregunta."""
         self.cgroups[f"{self.UNIT}/init.scope"] = OWN_CG
-        for name, kw in (("otro tipo", {"type_": 2}), ("un programa de verdad", {"insns": 40}), ("vacío", {"insns": 1}),
-                         ("observada", {"enforce": False}), ("con otras cargas", {"before": load(insns=40)[1]})):
-            self.assertNotIn("manager", self.drain(**kw)[0], name)
-        self.assertIn("manager", self.drain(before=load()[1])[0])        # la misma, dos veces
-        for insns, yes in ((1, False), (2, True), (4, True), (5, False)):
-            self.assertEqual(modguard.is_probe(8, insns, "denied"), yes, insns)
-        for decision in ("observed", "allowed", "window", "?"):
-            self.assertFalse(modguard.is_probe(8, 2, decision), decision)
+        for name, kw in (("un programa de verdad", {"insns": 40}), ("vacío", {"insns": 1}), ("con un mapa", {"extra": {120: 9}}),
+                         ("observada", {"enforce": False}), ("sin comprobar", {"nonadmin": False}),
+                         ("con otras cargas", {"before": load(insns=40)[1]})):
+            got = self.drain(**kw)[0]
+            self.assertNotIn("manager", got, name)
+            self.assertNotIn("kinds", got, name)
+        for version, asked in ASKED.items():
+            v = None
+            for kind, prog, extra in asked[:-1]:
+                v = load(before=v, type_=kind, prog=prog, extra=extra)[1]
+            kind, prog, extra = asked[-1]
+            got = self.drain(before=v, type_=kind, prog=prog, extra=extra)[0]
+            self.assertEqual((got["manager"], got["n"]), ("/usr/lib/systemd/systemd", len(asked)), version)
+            self.assertEqual(got["kinds"], sorted({k for k, _p, _e in asked}), version)
+            self.assertLessEqual(set(got["kinds"]), set(modguard.PROBE_TYPES), version)
+        for dec in (0, 2, 3, 4, 5, 9):
+            v = bytearray(load()[1])
+            struct.pack_into("<Q", v, 48, dec)
+            mg = modguard.ModGuard.__new__(modguard.ModGuard)
+            mg.loads_fd = 7
+            with mock.patch.object(modguard.b, "map_items", lambda fd, ks, vs, limit=0: {b"\1\0\0\0": bytes(v)}), \
+                    mock.patch.object(modguard.b, "map_take", lambda fd, k, vs: bytes(v)):
+                self.assertNotIn("manager", mg.loads()[0], dec)
 
 
 class WhatIsSaidOfIt(unittest.TestCase):
@@ -291,6 +383,26 @@ class WhatIsSaidOfIt(unittest.TestCase):
     def test_nothing_of_the_session_manager(self):
         for state in ("intact", None):
             self.assertEqual(self.said(state, manager="/usr/lib/systemd/systemd"), [], state)
+
+    def test_a_class_not_seen_before_is_said_without_alarm(self):
+        """Una vez por clase y por versión de systemd (la clave del aviso), y nunca como un ataque."""
+        from arx.modules import pkgdb, provenance
+        m = {"manager": "/usr/lib/systemd/systemd", "n": 5}
+        with mock.patch.object(provenance, "package_of", lambda p: "systemd" if p == m["manager"] else None), \
+                mock.patch.object(pkgdb, "version_of", lambda p: {"systemd": "259.1-1"}.get(p)):
+            got = self.said("intact", **m, kinds=[1, 8, 18, 9, 40])
+            self.assertEqual([(f["sev"], f["kind"], f["fp_key"]) for f in got],
+                             [("info", "bpf_load", "bpf_load|asked|cgroup_sock|259.1-1"),
+                              ("info", "bpf_load", "bpf_load|asked|40|259.1-1")])
+            self.assertIn("cgroup_sock", got[0]["detail"])
+            self.assertIn("ana", got[0]["detail"])
+            self.assertIn("259.1-1", got[0]["why"])
+            self.assertEqual(self.said("intact", **m, kinds=[1, 8, 18]), [])
+            self.assertEqual([f["sev"] for f in self.said("modified", **m, kinds=[8, 9])], ["crit"])
+            self.assertEqual([f["sev"] for f in self.said("intact", **m, kinds=[8, 9], many=True)], ["crit"])
+            self.assertEqual([f["sev"] for f in self.said("intact", **{**m, "born": False}, kinds=[8, 9])], ["crit"])
+        with mock.patch.object(provenance, "package_of", mock.Mock(side_effect=pkgdb.NoAnswer("ocupado"))):
+            self.assertEqual([f["fp_key"] for f in self.said("intact", **m, kinds=[9])], ["bpf_load|asked|cgroup_sock|?"])
 
     def test_it_has_to_be_the_one_systemd_started(self):
         """El padre de ahora no basta: lo dice el linaje del núcleo (`born`) o, si no lo sabe, systemd por su unidad."""
@@ -328,6 +440,29 @@ class WhatIsSaidOfIt(unittest.TestCase):
         k._count_session_probes([{"manager": "/usr/lib/systemd/systemd", "n": 3}, {"n": 5}])
         k._count_session_probes([{"manager": "/usr/lib/systemd/systemd", "n": 1}])
         self.assertEqual(k.session_probes, 4)
+
+    def test_one_that_asks_too_much_is_told(self):
+        """Hasta PROBES_MAX por hora de un mismo proceso se cuentan; lo que pase de ahí se dice."""
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        clock = [1000.0]
+
+        def ask(n, pid=9, birth=1):
+            a = {"manager": "/usr/lib/systemd/systemd", "pid": pid, "birth": birth, "n": n}
+            k._count_session_probes([a])
+            return a.get("many", False)
+        with mock.patch.object(selfprotect.time, "monotonic", lambda: clock[0]):
+            self.assertEqual([ask(4) for _ in range(9)], [False] * 8 + [True])       # 32, y la que pasa
+            self.assertEqual(k.session_probes, 32)
+            self.assertEqual((ask(4, pid=10), ask(4, birth=2)), (False, False))      # otro proceso, otra cuenta
+            clock[0] += modguard.PROBES_WINDOW_S - 1
+            self.assertTrue(ask(1))
+            clock[0] += 1
+            self.assertFalse(ask(4))                                                 # systemd se relanza al actualizarse
+            self.assertTrue(ask(40, pid=11))
+            for pid in range(100, 600):
+                ask(1, pid=pid)
+            self.assertLessEqual(len(k._probes), 256)
+        self.assertEqual([f["sev"] for f in self.said("intact", manager="/usr/lib/systemd/systemd", many=True)], ["crit"])
 
     def test_systemd_executor_opens_sessions(self):
         self.assertIn("systemd-executor", kcover.PAM_PROGRAMS)

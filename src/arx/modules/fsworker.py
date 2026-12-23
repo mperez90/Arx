@@ -14,7 +14,7 @@ FUSE que no es de fiar): lo normal es que ni siquiera haga falta matarlo.
 
 Operaciones (todas devuelven un dict o None): `stat`, `chain` (stat de la ruta y de todos sus antecesores, para «¿lo
 puede reescribir otro?»), `hash` (sha256 o md5 del contenido, con tope), `sample` (cabeza, cola y sha256 entero, para el
-análisis estático), `read` (hasta N bytes), `modules` (lo que un guion de Python puede importar de su directorio).
+análisis estático), `read` (hasta N bytes), `modules` (lo que un guion de Python carga de su directorio).
 """
 from __future__ import annotations
 
@@ -102,56 +102,153 @@ def _glob(pattern: str, limit: int) -> list[str]:
     return [p for p in found if fusefence.safe_stat(p, follow=False) is not None][:limit]
 
 
-def _modules(script: str, limit: int) -> list | None:
-    """Lo que un guion de Python puede importar de su propio directorio, que es donde Python busca primero: los .py, .pyc
-    y .so con nombre de módulo, y los paquetes enteros. [[ruta, [dev, ino, tamaño, mtime, ctime], sha256]…] (sin firma ni
-    resumen, lo que no se deja leer); None si no se pudo mirar o son más de `limit`."""
-    from arx.modules import fusefence
-    real = _real(script, True)
-    if real is None:
-        return None
-    out, todo, looked = [], [os.path.dirname(real)], 0
-    while todo:
-        folder = todo.pop()
-        top, looked = not looked, looked + 1
-        fd = fusefence.safe_open(folder, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            names = sorted(os.listdir(fd)) if fd is not None else None
-        except OSError:
-            names = None
-        finally:
-            if fd is not None:
-                os.close(fd)
-        if names is None:
-            if top:
-                return None
-            out.append([folder, None, None])
-            continue
-        if not top and not any(n.startswith("__init__.") and n.endswith(_IMPORTS) for n in names):
-            continue                       # un directorio cualquiera, no un paquete
-        for name in names:
-            path = os.path.join(folder, name)
-            if not name.split(".")[0].isidentifier() or path == real:
-                continue
-            if name.endswith(_IMPORTS):
-                st, digest = _digest(path)
-                out.append([path, [st[k] for k in ("dev", "ino", "size", "mtime_ns", "ctime_ns")] if st else None, digest])
-            elif "." not in name and _is_dir(path):
-                todo.append(path)
-            _beat()
-        if len(out) > limit or len(todo) + looked > limit * 4:
-            return None
-    return sorted(out, key=lambda m: m[0])
-
-
 _IMPORTS = (".py", ".pyc", ".so")
+_METADATA = (".dist-info", ".egg-info", ".egg", ".egg-link")
+SOURCE_CAP = 4 << 20   # un fichero de Python más grande no se analiza: cuenta todo lo que haya junto a él
 
 
-def _is_dir(path: str) -> bool:
+def _names(folder: str) -> list[str] | None:
+    from arx.modules import fusefence
+    fd = fusefence.safe_open(folder, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        return sorted(os.listdir(fd)) if fd is not None else None
+    except OSError:
+        return None
+    finally:
+        if fd is not None:
+            os.close(fd)
+
+
+def _module(path: str) -> tuple[list, bytes | None]:
+    """([ruta, [dev, ino, tamaño, mtime, ctime], sha256], su código si es un .py): los dos, de lo mismo que se leyó."""
+    import hashlib
+    code = None
+    if path.endswith(".py"):
+        got, data = _do({"op": "read", "path": path, "limit": SOURCE_CAP + 1})
+        if got and len(data) == got["st"]["size"] <= SOURCE_CAP:
+            code = data
+    st, digest = (got["st"], hashlib.sha256(code).hexdigest()) if code is not None else _digest(path)
+    return [path, [st[k] for k in ("dev", "ino", "size", "mtime_ns", "ctime_ns")] if st else None, digest], code
+
+
+def _package(folder: str, limit: int, seen: set) -> list[str] | None:
+    """Los ficheros que se pueden importar de un paquete, con sus subpaquetes (también los que no tienen __init__); None si
+    son demasiados. Lo que no se deja listar va con su propio nombre. `seen`: los directorios que no hay que repetir."""
+    from arx.modules import fusefence
+    out, todo = [], [folder]
+    while todo:
+        at = todo.pop()
+        st = fusefence.safe_stat(at, follow=True)
+        key = (st.st_dev, st.st_ino) if st else at
+        if key in seen:
+            continue
+        seen.add(key)
+        names = _names(at)
+        if names is None:
+            out.append(at)
+            continue
+        for name in names:
+            path = os.path.join(at, name)
+            if not name.split(".")[0].isidentifier() or name == "__pycache__":
+                continue
+            if not name.endswith(_IMPORTS) and "." in name:
+                continue
+            what = _what(path)
+            if what == "dir" and "." not in name:
+                todo.append(path)
+            elif what == "?" or (what == "file" and name.endswith(_IMPORTS)):
+                out.append(path)
+            _beat()
+        if len(out) > limit or len(todo) + len(seen) > limit:
+            return None
+    return out
+
+
+def _modules(script: str, libs: list, limit: int) -> list | None:
+    """Lo que un guion de Python carga de su propio directorio, que es donde Python busca primero (pyimports): lo que
+    importa, él u otro de los que importa; lo que se llama como un módulo de `libs` (los directorios de su biblioteca
+    estándar y de los paquetes instalados), lo importe quien lo importe; y todo, si no se sabe qué importa. Si carga puntos
+    de entrada, también los metadatos que haya ahí. [[ruta, [dev, ino, tamaño, mtime, ctime], sha256]…] (sin firma ni
+    resumen, lo que no se deja leer); None si no se pudo mirar o si son más de `limit`."""
+    from arx.modules import fusefence, pyimports
+    real = _real(script, True)
+    folder = os.path.dirname(real or "")
+    names = _names(folder) if real else None
+    if names is None:
+        return None
+    units: dict[str, list[str]] = {}       # el nombre con el que se importa → lo que hay con él
+    for name in names:
+        stem, path = name.split(".")[0], os.path.join(folder, name)
+        if stem.isidentifier() and name != "__pycache__" and path != real and (name.endswith(_IMPORTS) or "." not in name):
+            units.setdefault(stem, []).append(path)
+
+    def which(path: str) -> tuple | None:
+        st = fusefence.safe_stat(path, follow=True)
+        return (st.st_dev, st.st_ino) if st else None
+    top = {which(folder)}
+    shelves = [d for pat in libs for d in (_glob(pat, 64) if "*" in pat else [pat]) if which(d)]
+    known = {n.split(".")[0] for d in shelves if which(d) not in top for n in _names(d) or ()
+             if n.endswith(_IMPORTS) or "." not in n}
+
+    def files(stem: str) -> list[str] | None:
+        """Los ficheros de ese nombre. Un directorio sin __init__ solo se carga si ninguna biblioteca se llama así."""
+        got = []
+        for path in units[stem]:
+            _beat()
+            what = _what(path)
+            if what == "?" or (what == "file" and path.endswith(_IMPORTS)):
+                got.append(path)
+            elif what == "dir" and not path.endswith(_IMPORTS):
+                inside = [n for n in _names(path) or () if n.endswith(_IMPORTS)]
+                if any(n.startswith("__init__.") for n in inside) or (stem not in known and (inside or stem in asked)):
+                    more = _package(path, limit, set(top))
+                    if more is None:
+                        return None
+                    got += more
+        return got
+    # sin encontrar su biblioteca no se sabe qué nombres se tapan: cuenta todo
+    out, taken, asked, every, entry = [], set(), set(), not shelves, False
+    learn: list = [_code(real)]            # código por analizar; None, el que no se puede leer
+    while True:
+        for code in learn:
+            got = pyimports.wanted(code) if code is not None else None
+            every, entry = every or got is None or got.dynamic, entry or bool(got and got.entry)
+            asked |= got.names if got else set()
+        learn = []
+        if entry and not every:            # los metadatos de aquí dicen qué cargar: con ellos no se sabe qué importa
+            for path in [os.path.join(folder, n) for n in names if n.endswith(_METADATA)]:
+                every, inside = True, None if path.endswith(".egg") or _what(path) != "dir" else _names(path)
+                out += [_module(p)[0] for p in ([path] if inside is None else
+                                                [os.path.join(path, n) for n in inside if n == "entry_points.txt"])]
+        new = sorted((set(units) if every else set(units) & (known | asked)) - taken)
+        if not new:
+            return sorted(out, key=lambda m: m[0])
+        for stem in new:
+            taken.add(stem)
+            got = files(stem)
+            if got is None or len(out) + len(got) > limit:
+                return None
+            for path in got:
+                mod, code = _module(path)
+                out.append(mod)
+                if not (path.endswith(".pyc") and path[:-1] in got):      # el .pyc junto a su .py no se usa
+                    learn.append(code)
+                _beat()
+
+
+def _code(path: str) -> bytes | None:
+    got, data = _do({"op": "read", "path": path, "limit": SOURCE_CAP + 1})
+    return data if got and len(data) <= SOURCE_CAP else None
+
+
+def _what(path: str) -> str | None:
+    """"dir", "file", None si no hay nada (tampoco al final de un enlace) o "?" si no se deja mirar."""
     import stat as _stat
     from arx.modules import fusefence
     st = fusefence.safe_stat(path, follow=True)
-    return st is not None and _stat.S_ISDIR(st.st_mode)
+    if st is None:
+        return None if fusefence.last_why() == "missing" else "?"
+    return "dir" if _stat.S_ISDIR(st.st_mode) else "file"
 
 
 def _digest(path: str) -> tuple[dict | None, str | None]:
@@ -208,7 +305,7 @@ def _do(req: dict) -> tuple[dict | None, bytes]:
     if op == "glob":
         return {"hits": _glob(path, int(req.get("limit") or 256))}, b""
     if op == "modules":
-        return {"modules": _modules(path, int(req.get("limit") or 256))}, b""
+        return {"modules": _modules(path, list(req.get("libs") or ()), int(req.get("limit") or 256))}, b""
     if op == "fqdn":
         import socket
         return {"fqdn": socket.getfqdn(path or "")}, b""
@@ -569,7 +666,7 @@ def glob(pattern: str, limit: int = 256) -> list[str] | None:
     return (got[0] or {}).get("hits") if got and got[0] else None
 
 
-def modules(script: str, limit: int = 256) -> list | None:
-    """Los módulos que ese guion de Python puede importar de su directorio (ver _modules), o None si no se sabe."""
-    got = call({"op": "modules", "path": script, "limit": limit})
+def modules(script: str, libs: list[str], limit: int = 256) -> list | None:
+    """Los módulos que ese guion de Python carga de su directorio (ver _modules), o None si no se sabe."""
+    got = call({"op": "modules", "path": script, "libs": libs, "limit": limit})
     return (got[0] or {}).get("modules") if got and got[0] else None

@@ -50,7 +50,7 @@ MAX_SCRIPT = 300
 MAX_FILES = 16                     # ficheros que se miran de la línea de órdenes de un guion
 MAX_VALUE = 200
 MAX_ENV = 4 << 20                  # lo que se lee del entorno de un proceso
-MAX_MODULES = 512                  # módulos junto a un guion de Python
+MAX_MODULES = 8192                 # módulos que carga un guion de Python de su directorio (no los que haya en él)
 PER_MINUTE = 60                    # programas que se reconocen por minuto
 HASH_LIMIT = 1024 * 1024 * 1024
 MARKS = (253, 251)                 # bpflsm.SECRET_MARK y ARXFILE_MARK
@@ -407,13 +407,21 @@ def _launcher(above: list, exe: str | None) -> dict | None:
 
 # ── en el guardián: de qué paquete es, y si hay algo que decir ───────────────────────────────────────────────────────
 def _signed(path: str) -> str | None:
-    """El paquete (de un repositorio firmado) que instaló ese fichero, si sigue como lo instaló; si no, None. NoAnswer si
-    el gestor de paquetes no contesta."""
-    from arx.modules import provenance
+    """El paquete (de un repositorio firmado) que instaló ese fichero, si sigue como lo instaló; si no, None. De un enlace el
+    gestor de paquetes no guarda resumen: vale si lo puso un paquete así y lo que hay al final es de otro (el de ese final es
+    el que se dice). NoAnswer si el gestor de paquetes no contesta."""
+    from arx.modules import fsworker, provenance
     if not provenance.available():
         return None
     pkg = provenance.package_of(path)
-    return pkg if pkg and provenance.intact(path, pkg) and provenance.signed_origin(pkg)[0] else None
+    if not pkg or not provenance.signed_origin(pkg)[0]:
+        return None
+    ok = provenance.intact(path, pkg)
+    if ok is not None:
+        return pkg if ok else None
+    real = fsworker.realpath(path)
+    of = provenance.package_of(real) if real and real != path else None
+    return of if of and provenance.intact(real, of) and provenance.signed_origin(of)[0] else None
 
 
 def _sig(path: str) -> list | None:
@@ -457,23 +465,29 @@ def _command(comm: str, key: str) -> str | None:
     return None
 
 
-def _site_code(exe: str, argv0: str | None, uid) -> list[str]:
-    """Los ficheros que ese Python ejecuta al arrancar sin que nadie se los nombre: sitecustomize.py, usercustomize.py y
-    los .pth con una línea «import»."""
-    from arx.modules import fsworker
+def _lib_dirs(exe: str, argv0: str | None, uid) -> list[str]:
+    """Dónde tiene ese Python su biblioteca estándar y los paquetes instalados (con `python3*` si no se sabe la versión)."""
     m = re.search(r"([0-9]+\.[0-9]+)$", os.path.basename(exe))
     py = f"python{m.group(1) if m else '3*'}"
     dirs = ["/usr/lib/python3/dist-packages"]
     prefixes = {"/usr", "/usr/local"} | {os.path.dirname(os.path.dirname(p)) for p in (exe, argv0) if p}
     for prefix in sorted({p.rstrip("/") for p in prefixes}):
-        dirs += [f"{prefix}/{lib}/{py}{sub}" for lib in ("lib", "lib64") for sub in ("", "/site-packages", "/dist-packages")]
+        dirs += [f"{prefix}/{lib}/{py}{sub}" for lib in ("lib", "lib64")
+                 for sub in ("", "/lib-dynload", "/site-packages", "/dist-packages")]
     try:
         import pwd
         dirs.append(f"{pwd.getpwuid(int(uid)).pw_dir}/.local/lib/{py}/site-packages")
     except (KeyError, ValueError, TypeError, OverflowError):
         pass
+    return dirs
+
+
+def _site_code(exe: str, argv0: str | None, uid) -> list[str]:
+    """Los ficheros que ese Python ejecuta al arrancar sin que nadie se los nombre: sitecustomize.py, usercustomize.py y
+    los .pth con una línea «import»."""
+    from arx.modules import fsworker
     out = []
-    for d in dirs:
+    for d in _lib_dirs(exe, argv0, uid):
         out += fsworker.glob(f"{d}/[su][is][te][er]customize.py") or []
         for path in fsworker.glob(f"{d}/*.pth") or []:
             got = fsworker.read(path, 1 << 16)
@@ -564,11 +578,12 @@ def identify(e: dict) -> dict:
     tried = _num(e.get("tried"), _num(e.get("at")))
     path = script or runner
     parts = [path, *(prog.get("jars") or [])]
-    near: list = []                        # los módulos que hay junto a cada guion de Python: [[ruta, firma, resumen]…]
-    for s in sorted({s for s, ln in ((script, prog.get("lang")), (own, lang)) if s and ln == "python"}):
-        got = fsworker.modules(s, MAX_MODULES)
-        if got is None:
-            return _nobody()
+    near: list = []                        # lo que cada guion de Python carga de su directorio: [[ruta, firma, resumen]…]
+    for s, by_exe in sorted({s: x for s, ln, x in ((own, lang, exe), (script, prog.get("lang"), runner))
+                             if s and ln == "python"}.items()):
+        got = fsworker.modules(s, _lib_dirs(by_exe, prog.get("argv0"), e.get("uid")), MAX_MODULES)
+        if got is None or not all(m[2] for m in got):
+            return _nobody()               # no se sabe qué carga, o no se deja leer: no se puede decir que es el mismo
         near += got
     # todo se lee después: si algo cambió desde el intento, lo que hay ya no es lo que corría
     if any(s is None or s[4] / 1e9 > tried for s in [*map(_sig, parts + commands[1:]), *(m[1] for m in near if m[1])]):
@@ -591,7 +606,7 @@ def identify(e: dict) -> dict:
         loose = [p for p in (*runs, *site) if not _signed(p)]
         owners = {_signed(p) for p in parts} if not loose and not code else {None}
         pkg = next(iter(owners)) if len(owners) == 1 else None
-        strange = [p for p, _s, h in near if not h or not _signed(p)] if pkg else []
+        strange = [p for p, _s, _h in near if not _signed(p)] if pkg else []
         pkg = None if strange else pkg
         ver = pkgdb.version_of(pkg) if pkg else None
     except Exception as _err:  # noqa: BLE001 - el gestor no contesta (una actualización en marcha): lo ya comprobado
