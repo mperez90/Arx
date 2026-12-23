@@ -10663,6 +10663,20 @@ ES = {
         "registrar y avisar: no se vio quién lo escribió, así que no se mueve",
     "the account of the site also uploads its pages":
         "la cuenta del sitio también sube sus páginas",
+    "log and alert: the web server did not write it, so it is not moved":
+        "registrar y avisar: no lo escribió el servidor web, así que no se mueve",
+    "a scheduled task or a deployment of that account does the same":
+        "una tarea programada o un despliegue de esa cuenta hacen lo mismo",
+    "a script that was already in {root} now carries the signature of a webshell: {path}":
+        "un script que ya estaba en {root} lleva ahora la firma de un webshell: {path}",
+    "another program wrote it (a scheduled task, a deployment), not the web server nor someone who logged in: nothing is moved. If it is not yours, take it out and look at what that account has scheduled (crontab, at, timers)":
+        "lo escribió otro programa (una tarea programada, un despliegue), no el servidor web ni alguien que entró: no se mueve nada. Si no es tuyo, quítalo y mira qué tiene programado esa cuenta (crontab, at, temporizadores)",
+    "a new script appeared in {root}, and it was not seen who wrote it: {path}":
+        "apareció un script nuevo en {root} y no se vio quién lo escribió: {path}",
+    "it belongs to the account that serves that site; a deployment looks the same. If it is not yours, take it out":
+        "es de la cuenta que sirve ese sitio; un despliegue se ve igual. Si no es tuyo, quítalo",
+    "  web roots      {root}: going through all of it takes {h} h":
+        "  raíces web     {root}: recorrerla entera lleva {h} h",
     "log and alert on every channel; renew the bot's token":
         "registrar y avisar por todos los canales; renueva el token del bot",
     "only you can give the bot a new token; until then, whoever has it reads the chat":

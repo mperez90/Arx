@@ -315,7 +315,7 @@ def _status_data() -> dict:
     from arx import config, notify, telemetry
     from arx import license as lic
     from arx.modules import (baseline, canaries, guard, profile, proposals, ransomcanary, response, service,
-                             vaccines)
+                             vaccines, webroots)
 
     cfg = config.load_config()
     base = baseline.load()
@@ -337,7 +337,7 @@ def _status_data() -> dict:
             "locked_accounts": response.locked_accounts(), "quarantine": len(response.list_quarantine()),
             "observation": profile.summary(), "watch": guard.watch_status(),
             "telemetry": telemetry.consent(cfg), "pause": _pause_info(), "accounts": _accounts_info(cfg),
-            "samba": _samba_info(), "pkg_keys_waiting": _waiting_keys()}
+            "samba": _samba_info(), "pkg_keys_waiting": _waiting_keys(), "web_laps": dict(webroots.slow_laps())}
 
 
 def _samba_info() -> dict | None:
@@ -452,6 +452,9 @@ def cmd_status(args: argparse.Namespace) -> int:
     from arx.modules import telegram as _tg   # T1-b, T1-e: un grupo desde el que no manda nadie, y quién pidió mandar
     for line in _quiet_lines(lambda: _tg.status_lines(cfg)):
         print("  ⚠ " + line)
+    from arx.modules import webroots as _webroots
+    for root, took in _webroots.slow_laps():
+        print(tr("  web roots      {root}: going through all of it takes {h} h", root=root, h=f"{took / 3600:.1f}"))
     print(tr("  T1 blocks      {n} active", n=len(response._load_blocks()))
           + (tr("   ⚠ SAFETY BRAKE active") if response.breaker_tripped() else ""))
     if (mig := response.migration_problem()):   # R3: los sets de bloqueo de antes, sin su techo

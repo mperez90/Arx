@@ -332,8 +332,8 @@ def signal_of(finding: dict) -> tuple[str, int] | None:
         if not finding.get("harm"):
             return None
         return EXEC, (sev if _strong_harm(finding) else min(sev, 2))
-    if kind == "webshell_file" and t.get("writer") == "unknown":
-        return None   # no se vio quién lo escribió: puede ser quien sube su web
+    if kind == "webshell_file" and t.get("writer") in ("unknown", "other"):
+        return None   # quien sube su web, o una tarea suya que la despliega: se avisa, y no sostiene una intrusión
     if kind in ("fileless_exec", "reverse_shell", "unexpected_exec", "webshell_file", "attack_tool"):
         return EXEC, sev
     if kind == "ai_hunt":   # rc10 + 02-H4 (ia): lo que verificó el cazador con IA tiene su clase propia, nunca más que grave

@@ -15,7 +15,9 @@ recién soltado ya se está llamando. Dos piezas:
         existía (código inyectado en un fichero de la web), `web_script_modified` crítico y la cuarentena queda como
         propuesta: quitar `index.php` tumbaría la web, y eso lo decides tú;
       - sin firma, un script que ya existía y que el servidor web reescribe: medio (un plugin que se actualiza desde el
-        panel hace lo mismo; muchos a la vez se dicen en un solo aviso);
+        panel hace lo mismo; muchos a la vez se dicen en un solo aviso).
+    Si a un script de la cuenta de un sitio le pone la firma otro programa (una tarea programada, un despliegue) o no se vio
+    quién: alto, sin mover nada, y una vez por cada línea que no la llevaba antes;
   · el registro de acceso (las mismas líneas que ya lee authsvc, sin releerlas):
       - una petición con éxito a un script que el servidor web escribió hace menos de 24 h es `webshell_invoked`
         (crítico): el script a la cuarentena y la IP que lo llama, bloqueada (salvo una IP propia o interna: detrás de
@@ -49,7 +51,9 @@ _EVENT = struct.Struct("=IBBHQii")
 FANOTIFY_METADATA_VERSION = 3
 MARKS_MAX = 50000
 MARKS_EACH = 20000            # y de ellos, como mucho, los de una raíz: la de un sitio no deja sin vigilar las demás
-INSIDE_MAX = 2000             # lo que se mira dentro de un directorio recién llegado; lo demás, el barrido
+INSIDE_MAX = 2000             # lo que se mira dentro de un directorio recién creado; lo demás, el barrido
+MARK_NOW_MAX = 2000           # directorios de dentro de uno que llegó hecho que se vigilan en el momento…
+LOOK_NOW_MAX = 50000          # …y entradas que se miran para encontrarlos
 EVENTS_MAX = 1024
 FRESH_TTL_S = 24 * 3600
 FRESH_MAX = 1024
@@ -222,10 +226,8 @@ def _libc():
 
 def _web_dirs() -> dict[str, str | None]:
     """{directorio: «dispositivo:inodo»} de las raíces web, según el último barrido (None: cambió hace un momento)."""
-    from arx import config
-    st = config.read_json(webroots._state_path(), {}) or {}
     out: dict[str, str | None] = {}
-    for root, s in st.items():
+    for root, s in webroots.state().items():
         for d, sig in list((s.get("dirs") or {}).items())[:MARKS_EACH]:
             out[d] = ":".join(sig.split(":", 2)[:2]) if isinstance(sig, str) else None
         out.setdefault(root, None)
@@ -311,12 +313,19 @@ def _forget(d: str) -> None:
             _by_handle.pop(key, None)
 
 
-def _new_dir(d: str, pid: int, libc) -> None:
-    """Un directorio que acaba de aparecer en una raíz web (un plugin, un `git clone`, un `rsync`): se vigila desde ya. Lo
-    que tenga dentro llegó antes que la marca: es de quien creó o trajo el directorio."""
-    who, todo, left = webworkers.writer(pid), [d], INSIDE_MAX
-    while todo and left > 0:
+def _new_dir(d: str, pid: int, libc, came: bool = False) -> None:
+    """Un directorio que acaba de aparecer en una raíz web: se vigila desde ya, con los de dentro. Si llegó hecho (`came`: un
+    despliegue que lo prepara fuera y lo cambia de sitio), lo que trae es de quien lo trajo, tenga lo que tenga
+    (webworkers.arrived). Si se creó ahí (un `git clone`, un `rsync`), lo que ya haya dentro es de quien lo creó."""
+    who, todo = webworkers.writer(pid), [d]
+    try:
+        came = came and webworkers.arrived(os.lstat(d), who, pid)
+    except OSError:
+        return
+    left, marks = (LOOK_NOW_MAX if came else INSIDE_MAX), MARK_NOW_MAX
+    while todo and left > 0 and marks > 0:
         d = todo.pop()
+        marks -= 1
         if not _mark(d, libc):
             webworkers.missed()   # lo que se escriba ahí no se verá hasta el barrido
             continue
@@ -328,7 +337,7 @@ def _new_dir(d: str, pid: int, libc) -> None:
                         break
                     if e.is_dir(follow_symlinks=False):
                         todo.append(e.path)
-                    elif e.is_file(follow_symlinks=False):
+                    elif not came and e.is_file(follow_symlinks=False):
                         st = e.stat(follow_symlinks=False)
                         if webworkers.writer_of(st) != "web":
                             webworkers.note(st, who, pid, webroots.SCRIPT_EXT.search(e.name) is not None)
@@ -355,7 +364,7 @@ def _dir_events(data: bytes, libc) -> int:
         for parent in list(_by_handle.get(key[8:], ())):   # el identificador, sin el del sistema de ficheros
             d = os.path.join(parent, os.fsdecode(name))
             if os.path.isdir(d) and not os.path.islink(d):
-                _new_dir(d, pid, libc)
+                _new_dir(d, pid, libc, came=bool(mask & FAN_MOVED_TO))
                 n += 1
     return n
 
@@ -381,16 +390,17 @@ def _writer(pid: int) -> tuple[int | None, str | None]:
 def handle(fd: int, pid: int, roots: list[str], web_uids: set[int], now: float | None = None,
            path: str | None = None) -> dict | None:
     """Un aviso de fanotify (su descriptor lo cierra quien llama): el evento si es un script de una raíz web escrito por
-    el servidor web: con una de sus cuentas propias (`web_uids`) o desde uno de sus trabajadores. La ruta, la del propio
-    descriptor (no la que se pudiera pasar después por un cambio de nombre)."""
+    el servidor web: con una de sus cuentas propias (`web_uids`) o desde uno de sus trabajadores. También si le puso una
+    firma de webshell otro programa y es de la cuenta de un sitio (`who`). La ruta, la del propio descriptor (no la que se
+    pudiera pasar después por un cambio de nombre)."""
     now = time.time() if now is None else now
     if path is None:
         try:
             path = os.readlink(f"/proc/self/fd/{fd}")
         except OSError:
             return None
-    script = webroots.SCRIPT_EXT.search(path) is not None
-    if not script and not (webworkers.site_uids() - set(web_uids)):
+    script, sites = webroots.SCRIPT_EXT.search(path) is not None, webworkers.site_uids() - set(web_uids)
+    if not script and not sites:
         return None
     root = next((r for r in roots if path.startswith(r.rstrip("/") + "/")), None)
     if root is None:
@@ -409,16 +419,22 @@ def handle(fd: int, pid: int, roots: list[str], web_uids: set[int], now: float |
     uid, exe = _writer(pid)
     if uid is None:
         uid = st.st_uid   # ya terminó: el dueño del fichero (lo que crea el servidor web es suyo)
-    later = who is None and uid not in web_uids   # terminó antes de que se leyera de quién era: lo dirá el barrido
-    if uid not in web_uids and who != "web" and not (later and webworkers.tracking()):
+    by_web = uid in web_uids or who == "web"
+    later = who is None and not by_web and webworkers.tracking()   # aún no se sabe de quién era: lo dirá el barrido
+    if not by_web and not later and not (who == "other" and st.st_uid in sites):
+        webroots.forget(path)   # quien lo gestiona lo dejó así: si la firma vuelve a aparecer, es noticia
         return None
     try:
         data = os.pread(fd, webroots.READ_MAX, 0)
     except OSError:
         data = b""
-    sig = webroots.has_signature(path, data, root)
-    ev = {"path": path, "root": root, "uid": uid, "exe": exe, "pid": pid, "signature": sig, "at": now,
-          "size": st.st_size}
+    lines = webroots.signed_lines(path, data, root)
+    if not lines:
+        webroots.forget(path)
+        if not by_web and not later:
+            return None
+    ev = {"path": path, "root": root, "uid": uid, "exe": exe, "pid": pid, "signature": bool(lines), "at": now,
+          "size": st.st_size, "lines": lines, **({} if by_web else {"who": who or "unknown", "site": st.st_uid in sites})}
     if later:
         _doubt.append((ev, pid, at))
         return None
@@ -427,15 +443,20 @@ def handle(fd: int, pid: int, roots: list[str], web_uids: set[int], now: float |
 
 
 def _settled() -> list[dict]:
-    """Los avisos que esperaban a saber de quién era el proceso: los que resultaron del servidor web."""
+    """Los avisos que esperaban a saber de quién era el proceso: los del servidor web y, con firma en un script de la cuenta
+    de un sitio, los de otro programa suyo y los que se quedan sin autor."""
     out = []
     for _ in range(len(_doubt)):
         ev, pid, at = _doubt.popleft()
         who = webworkers.who_was(pid, at)
-        if who == "web":
-            out.append(ev)
-        elif who is None and time.monotonic_ns() - at < DOUBT_NS:
+        if who is None and time.monotonic_ns() - at < DOUBT_NS:
             _doubt.append((ev, pid, at))
+        elif who == "web":
+            out.append({k: v for k, v in ev.items() if k != "who"})
+        elif who == "session":
+            webroots.forget(ev["path"])
+        elif ev["signature"] and ev.get("site"):
+            out.append({**ev, "who": who or "unknown"})
     return out
 
 
@@ -772,8 +793,15 @@ def _user_of(uid) -> str | None:
         return None
 
 
+def _news(ev: dict) -> bool:
+    """¿Alguna línea con firma que ese script no llevaba? Si ya se quitó, no queda apuntada: volver a ponerla es noticia."""
+    new = webroots.news(ev["path"], ev["root"], ev.get("lines") or ())
+    if not webroots.signed_at(ev["path"], ev["root"]):
+        webroots.forget(ev["path"])
+    return new
+
+
 def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
-    from arx import config
     from arx.i18n import tr
     now = time.time() if now is None else now
     if _state["mode"] == "on":
@@ -789,31 +817,27 @@ def sweep(learning: bool, sets: dict, now: float | None = None) -> list[dict]:
     evs = _settled()
     while _events:
         evs.append(_events.popleft())
-    known_files: set = set()
-    if evs:
-        st = config.read_json(webroots._state_path(), {}) or {}
-        for s in st.values():
-            known_files |= set((s.get("files") or {}).keys()) if isinstance(s, dict) else set()
     plain: dict[str, list[dict]] = {}
     for ev in evs:
         user = _user_of(ev["uid"])
         rel = ev["path"][len(ev["root"]):]
-        existed = ev["path"] in known_files and fresh(ev["path"], now) is None
+        existed = webroots.known(ev["path"])
+        if ev.get("who"):   # no fue el servidor web; uno nuevo lo dice el barrido de las raíces
+            if existed and _news(ev):
+                out.append(webroots._unseen(ev["path"], ev["root"], ev["who"], changed=True))
+            continue
+        existed = existed and fresh(ev["path"], now) is None
         if not existed:   # nuevo: si alguien lo llama por HTTP en 24 h, es un webshell en uso
             note_fresh(ev["path"], user, now, risky=ev["signature"])   # sin firma de webshell no se actúa (S5)
         if ev["signature"]:
-            kind = "web_script_modified" if existed else "webshell_file"
-            out.append({
-                "sev": "crit", "kind": kind,
-                "detail": (tr("the web server injected webshell code into an existing script: {path}", path=ev["path"])
-                           if existed else tr("the web server wrote a new script in {root}: {path}", root=ev["root"],
-                                              path=ev["path"])),
-                "why": tr("it carries the signature of a webshell (code that runs what the request sends)") +
-                (" · " + tr("an existing page of the site: moving it to quarantine would take that page down, so that "
-                            "is your call (arx authorize)") if existed else ""),
-                "target": {"path": ev["path"], "root": ev["root"], "signature": True, "user": user,
-                           "writer": ev.get("exe"), "pid": ev.get("pid"), **({"modified": True} if existed else {})},
-                "fp_key": f"{kind}|{ev['path']}"})
+            _news(ev)
+            more = {"user": user, "writer": ev.get("exe"), "pid": ev.get("pid")}
+            out.append(webroots.injected(ev["path"], ev["root"], ev["uid"], **more) if existed else {
+                "sev": "crit", "kind": "webshell_file",
+                "detail": tr("the web server wrote a new script in {root}: {path}", root=ev["root"], path=ev["path"]),
+                "why": tr("it carries the signature of a webshell (code that runs what the request sends)"),
+                "target": {"path": ev["path"], "root": ev["root"], "signature": True, **more},
+                "fp_key": f"webshell_file|{ev['path']}"})
             continue
         if existed and not webroots.CACHE_DIRS.search(rel) and not webroots.CONFIG_NAMES.search(ev["path"]):
             plain.setdefault(ev["root"], []).append(ev)   # ronda 3: un .htaccess reescrito sin nada peligroso, nada

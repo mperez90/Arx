@@ -17,28 +17,37 @@ Lo que se mira, en las raíces que declara la configuración con la que corren n
   · en las cachés de los frameworks (que el servidor web regenera con PHP) solo cuenta la firma;
   · cualquier otro script nuevo del servidor web (un plugin instalado desde el panel) → low.
 
-Coste: los directorios se recorren con su mtime (un fichero nuevo cambia el de su directorio) y solo se listan los
-que cambiaron; con tope de directorios y de lectura por fichero. Con muchos sitios, por turnos: cada barrido recorre
-SWEEP_DIRS directorios y el siguiente sigue por donde iba. El primer recorrido solo siembra el estado. Un script que ya
-existía y cambia (código inyectado en index.php) lo ve `webrce` cuando se escribe.
+Coste: los directorios se recorren con su ctime (un fichero nuevo cambia el de su directorio) y solo se listan los que
+cambiaron. Cada barrido gasta SWEEP_LOOKS como mucho, repartido entre las raíces, y el siguiente sigue por donde iba hasta
+completar la vuelta (webwalk). La primera vuelta solo siembra el estado. Un script que ya existía y cambia (código
+inyectado en index.php) lo ve `webrce` cuando se escribe; si el núcleo tiró avisos, la vuelta en curso y la siguiente miran
+también los que cambiaron sin que se viera quién.
 """
 from __future__ import annotations
 
 import glob
+import hashlib
 import os
 import re
 import stat
+import threading
+import time
 
 from arx import config
 from arx.i18n import tr
-from arx.modules import safepath, statsig, webworkers
+from arx.modules import safepath, statsig, webwalk, webworkers
 from arx.textio import textlines
 from arx.statelock import serialized
 
 ROOTS_MAX = 512
-DIRS_MAX = 20000          # directorios por raíz que se siguen; más (un sitio enorme) se dice y se recorta
+DIRS_MAX = 20000          # directorios por raíz de los que se guarda la firma; los demás se listan en cada vuelta
 DIRS_ALL = 320000         # y entre todas las raíces
-SWEEP_DIRS = 40000        # directorios que se miran por barrido (un lstat cada uno); el siguiente sigue por donde iba
+FILES_LOOSE = 100000      # scripts que se recuerdan de los directorios sin firma guardada, entre todas las raíces
+SWEEP_LOOKS = 40000       # lo que se mira por barrido (webwalk); el siguiente sigue por donde iba
+SHARE_MIN = 64            # y de ello, como poco, para cada raíz
+LAP_SAY_S = 3600          # una vuelta que tarda más se dice en `arx status`
+SIGNED_MAX, SIGNED_EACH = 5000, 1000    # scripts con firma de los que se recuerda qué líneas la llevaban, y por raíz
+SIGNED_LINES = 32
 ROOTS_TTL_S = 120.0       # cada cuánto se vuelve a leer la configuración de los servidores
 READ_MAX = 256 * 1024     # lo que se lee de un script para buscar firmas
 NEW_PER_SWEEP_MAX = 50    # hallazgos sin firma por barrido como mucho (una restauración masiva no inunda); con firma, todos
@@ -136,6 +145,31 @@ def has_signature(path: str, data: bytes, root: str | None = None) -> bool:
     if CONFIG_NAMES.search(path or ""):
         return config_signature(path, data, root)
     return any(rx.search(data) for rx in SIGNATURES)
+
+
+def signed_lines(path: str, data: bytes, root: str | None = None) -> tuple[str, ...]:
+    """Un resumen de cada línea que lleva la firma (vacío si no la lleva): lo que distingue código añadido de un fichero que
+    ya la llevaba y se vuelve a escribir."""
+    if not has_signature(path, data, root):
+        return ()
+    if CONFIG_NAMES.search(path or ""):
+        text = data.decode("utf-8", "replace")
+        found = [m.group(0).strip().encode() for rx in (_PREPEND, _HANDLER, _FILESMATCH) for m in rx.finditer(text)]
+        return (_digest(b"\n".join(found)),)
+    out = set()
+    for rx in SIGNATURES:
+        for m in rx.finditer(data):
+            a = max(data.rfind(b"\n", 0, m.start()) + 1, m.start() - 2048)
+            b = data.find(b"\n", m.end())
+            out.add(_digest(data[a:min(len(data) if b < 0 else b, m.end() + 2048)].strip()))
+    lines = sorted(out)
+    return tuple(lines if len(lines) <= SIGNED_LINES else [*lines[:SIGNED_LINES], _digest("".join(lines).encode())])
+
+
+def _digest(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()[:16]
+
+
 _CONF_GLOBS = {
     "nginx": ("/etc/nginx/nginx.conf", "/etc/nginx/conf.d/*.conf", "/etc/nginx/sites-enabled/*"),
     "apache": ("/etc/apache2/sites-enabled/*", "/etc/apache2/apache2.conf", "/etc/httpd/conf/httpd.conf",
@@ -198,9 +232,9 @@ def _web_uids(now: float | None = None) -> set[int]:
 
 
 def named_uids(now: float | None = None) -> set[int]:
-    """Las cuentas que son solo del servidor web (WEB_USERS): lo suyo lo escribió él. rc12: getpwnam de cada una en cada barrido costaba ~10 ms en Debian 13 (las que
-    no existen llegan hasta systemd-userdb): se guardan mientras /etc/passwd no cambie (firma con ctime, statsig) y
-    como mucho UIDS_TTL_S (una cuenta de otra fuente, LDAP o userdb, se ve igual a los 10 min)."""
+    """Las cuentas que son solo del servidor web (WEB_USERS): lo suyo lo escribió él. rc12: getpwnam de cada una en cada
+    barrido costaba ~10 ms en Debian 13 (las que no existen llegan hasta systemd-userdb): se guardan mientras /etc/passwd no
+    cambie (firma con ctime, statsig) y como mucho UIDS_TTL_S (una de otra fuente, LDAP o userdb, se ve a los 10 min)."""
     import pwd
     import time
     now = time.monotonic() if now is None else now
@@ -222,62 +256,117 @@ def named_uids(now: float | None = None) -> set[int]:
 
 
 def signature(path: str, root: str | None = None) -> bool:
+    return bool(signed_at(path, root))
+
+
+def signed_at(path: str, root: str | None = None) -> tuple[str, ...]:
+    """`signed_lines` de lo que hay ahora en ese fichero."""
     # W2: se sujeta primero sin abrirlo (safepath) y, con su raíz web, sin seguir ningún enlace dentro de ella; solo
     # un fichero regular se reabre para leerlo
     got = safepath.open_regular(path, beneath=root) if root else safepath.open_regular(path)
     if got is None:
-        return False
+        return ()
     fd = got[0]
     try:
         data = os.read(fd, READ_MAX)
     except OSError:
-        return False
+        return ()
     finally:
         os.close(fd)
-    return has_signature(path, data, root)
+    return signed_lines(path, data, root)
 
 
-def _walk(root: str, dirs: dict, budget: list) -> list[str]:
-    """Recorre `root` sin seguir enlaces. `dirs`: ruta → firma (se actualiza). Solo se LISTA un directorio cuya firma
-    cambió (o nuevo); de los demás bastan sus subdirectorios ya conocidos: un lstat por directorio y barrido.
-    La firma lleva el ctime (statsig): www-data es dueño de estos directorios y con `touch -d` devolvería el mtime tras
-    dejar un script; y lo recién cambiado no se da por visto (dos cambios en el mismo tic del reloj del kernel).
-    Devuelve los directorios que cambiaron."""
-    children: dict[str, list[str]] = {}
-    for d in dirs:
-        children.setdefault(os.path.dirname(d), []).append(d)
-    changed, seen, stack = [], set(), [root]
-    while stack and budget[0] > 0:
-        d = stack.pop()
-        budget[0] -= 1
-        try:
-            st = os.lstat(d)
-        except OSError:
-            continue
-        if not stat.S_ISDIR(st.st_mode):
-            continue
-        seen.add(d)
-        cur = statsig.stamp(st)
-        if cur is not None and dirs.get(d) == cur:
-            stack.extend(children.get(d, ()))
-            continue
-        dirs[d] = cur  # None mientras sea reciente: el barrido siguiente lo vuelve a listar
-        changed.append(d)
-        try:
-            with os.scandir(d) as it:
-                stack.extend(e.path for e in it if e.is_dir(follow_symlinks=False))
-        except OSError:
-            continue
-    if not stack:  # recorrido completo: lo que no se vio ya no existe
-        for d in [d for d in dirs if d not in seen]:
-            dirs.pop(d, None)
-    return changed
+# ── los scripts con firma que ya se conocen ──────────────────────────────────
+_signed = webworkers.Shares(SIGNED_MAX, SIGNED_EACH)   # ruta → resumen de sus líneas con firma, repartido por raíz
+_signed_lock = threading.Lock()
+_signed_file: dict = {"path": None, "dirty": False}
+
+
+def _signed_load() -> None:
+    path = config.state_dir() / "webroots-signed.json"
+    if _signed_file["path"] == path:
+        return
+    _signed.clear()
+    for root, files in (config.read_json(path, {}) or {}).items():
+        for p, lines in (files.items() if isinstance(files, dict) else ()):
+            _signed.put(p, tuple(map(str, lines or ())), root)
+    _signed_file.update(path=path, dirty=False)
+
+
+def news(path: str, root: str, lines) -> bool:
+    """¿Lleva ese script alguna línea con firma que no se le conocía? Queda apuntado con las que lleva."""
+    with _signed_lock:
+        _signed_load()
+        old = _signed.get(path) or ()
+        if tuple(lines) != tuple(old):
+            _signed.put(path, tuple(lines), root)
+            _signed_file["dirty"] = True
+    return not set(lines) <= set(old)
+
+
+def forget(path: str) -> None:
+    """Ya no la lleva, o la puso quien lo gestiona: si vuelve a aparecer, es noticia."""
+    with _signed_lock:
+        _signed_load()
+        if _signed.pop(path) is not None:
+            _signed_file["dirty"] = True
+
+
+def _signed_save() -> None:
+    with _signed_lock:
+        _signed_load()
+        if not _signed_file["dirty"]:
+            return
+        out = {str(root): {p: list(v) for p, v in mine.items()} for root, mine in _signed._by.items()}
+        _signed_file["dirty"] = False
+    config.write_json(_signed_file["path"], out, soft=True)
+
+
+# ── el estado ────────────────────────────────────────────────────────────────
+def state() -> dict:
+    """Lo que se sabe de cada raíz: {raíz: {dirs, files, seeded}}. Solo para leer; se vuelve a leer del disco si cambió."""
+    path = _state_path()
+    k = (str(path), config._file_sig(path))
+    if k[1] is None or _kept["sig"] != k:
+        _kept.update(sig=k, state=config.read_json(path, {}) or {})
+    return _kept["state"]
+
+
+def known(path: str) -> bool:
+    """¿Estaba ya ese script en el último barrido?"""
+    return any(path in (s.get("files") or ()) for s in state().values() if isinstance(s, dict))
+
+
+def _laps_path():
+    return config.state_dir() / "webroots-lap.json"
+
+
+def _laps_now() -> dict:
+    path = _laps_path()
+    if _laps["path"] != path:
+        _laps.update(path=path, laps=config.read_json(path, {}) or {})
+    return _laps["laps"]
+
+
+def slow_laps(now: float | None = None) -> list[tuple[str, int]]:
+    """[(raíz, segundos)] de las raíces en las que una vuelta completa tarda más de LAP_SAY_S."""
+    now = time.time() if now is None else now
+    out = []
+    for root, lap in (config.read_json(_laps_path(), {}) or {}).items():
+        if isinstance(lap, dict):
+            running = now - lap["start"] / 1e9 if lap.get("top") is not None and lap.get("start") else 0
+            took = int(max(running, lap.get("took") or 0))
+            if took > LAP_SAY_S:
+                out.append((root, took))
+    return out
 
 
 _roots_seen: dict = {"at": None, "roots": []}
 _turn = [""]              # la raíz por la que empieza el barrido siguiente
-_misses_seen: dict[str, int] = {}   # raíz → avisos perdidos que se contaban en su último barrido
-_waiting: dict[str, int] = {}   # scripts con firma de los que aún no se sabe quién los escribió → inodo
+_lost: dict[str, list] = {}   # raíz → avisos perdidos que se contaban al empezar la vuelta anterior y esta
+_kept: dict = {"sig": None, "state": None}   # lo último que se leyó o se guardó del estado
+_laps: dict = {"path": None, "laps": {}}     # raíz → por dónde va su vuelta y cuándo empezaron esta y la anterior
+_waiting: dict[str, tuple] = {}   # script con firma del que no se sabe aún quién lo escribió → (inodo, raíz, ¿nuevo?, ¿el mismo?)
 
 
 def _roots_now() -> list[str]:
@@ -293,13 +382,13 @@ def _by_turns(web_roots: list[str]) -> list[str]:
     return web_roots[i:] + web_roots[:i]
 
 
-def _author(st: os.stat_result, uids: set[int], sites) -> str | None:
+def _author(st: os.stat_result, uids: set[int], sites, path: str | None = None, root: str | None = None) -> str | None:
     """«web» si lo escribió el servidor web; de la cuenta de un sitio, «other» si fue otro programa suyo (una tarea
     programada, un despliegue) y «unknown» si no se vio quién; None si no toca mirarlo (lo subió una persona que entró, o
     es de otra cuenta)."""
     if st.st_uid in uids:
         return "web"
-    who = webworkers.writer_of(st)
+    who = webworkers.writer_of(st, path, root)
     if who == "web":
         return "web"
     if st.st_uid not in sites or who == "session":
@@ -307,98 +396,242 @@ def _author(st: os.stat_result, uids: set[int], sites) -> str | None:
     return who or "unknown"
 
 
+class _Site:
+    """Una raíz en este barrido: lo que se sabe de ella y su vuelta."""
+
+    def __init__(self, root: str, prev: dict, lap: dict, room: int, loose: int):
+        self.root, self.lap, self.loose_max, self._loose = root, lap, loose, None
+        self.dirs, self.files = prev.get("dirs") or {}, prev.get("files") or {}
+        # la primera vuelta siembra: lo que ya estaba no es noticia. Un estado de antes que se quedó corto no la terminó
+        self.seeded = bool(prev.get("seeded", self.dirs and not prev.get("truncated")))
+        self.dirty, self.done = "seeded" not in prev, False
+        self._by_dir: dict[str, set] | None = None
+        self._moved: dict[str, bool] = {}
+        lost = webworkers.misses()
+        if lap.get("top") is None:
+            lap.update(prev=lap.get("start"), start=time.time_ns())
+            _lost[root] = [_lost.get(root, [lost, lost])[1], lost]
+        self.lost = _lost.setdefault(root, [lost, lost])[0]
+        self.since = lap.get("prev") or lap["start"]
+        self.walk = webwalk.Walk(root, self.dirs, lap, room, SCRIPT_EXT.search, deep=self.blind())
+
+    def blind(self) -> bool:
+        """¿Se perdieron avisos desde que empezó la vuelta anterior? Entonces no saber quién escribió algo no es lo normal."""
+        return webworkers.misses() > self.lost
+
+    def of_dir(self, d: str) -> set:
+        if self._by_dir is None:
+            self._by_dir = {}
+            for p in self.files:
+                self._by_dir.setdefault(p.rpartition("/")[0], set()).add(p)
+        return self._by_dir.get(d) or set()
+
+    def _fits(self) -> bool:
+        """¿Cabe otro script de un directorio sin firma guardada?"""
+        if self._loose is None:
+            self.of_dir("")
+            self._loose = sum(len(v) for d, v in self._by_dir.items() if d not in self.dirs)
+        self._loose += 1
+        return self._loose <= self.loose_max
+
+    def remember(self, path: str, st: os.stat_result, loose: bool = False) -> None:
+        now, d = [st.st_uid, st.st_ino], path.rpartition("/")[0]
+        if self.files.get(path) == now:
+            return
+        mine = self.of_dir(d)
+        if path not in self.files:
+            if loose and not self._fits():
+                return
+            self._by_dir.setdefault(d, mine).add(path)
+        self.files[path], self.dirty = now, True
+
+    def drop(self, path: str) -> None:
+        self.of_dir(path.rpartition("/")[0]).discard(path)
+        self.dirty |= self.files.pop(path, None) is not None
+        forget(path)
+
+    def drop_dir(self, d: str) -> None:
+        for p in list(self.of_dir(d)):
+            self.drop(p)
+
+    def came_since(self, st: os.stat_result, d: str) -> bool:
+        """¿Cambió o llegó después de empezar la vuelta anterior, él o un directorio en el que vino? Para lo que no cupo en
+        la memoria. Con el reloj atrasado no se puede decir: sí."""
+        if st.st_ctime_ns >= self.since or time.time_ns() < self.since:
+            return True
+        chain = []
+        while d not in self._moved and len(d) > len(self.root):
+            chain.append(d)
+            d = d.rpartition("/")[0]
+        moved = self._moved.get(d, False)
+        for x in reversed(chain):
+            try:
+                up = os.lstat(x)
+                moved = moved or (up.st_ctime_ns >= self.since and up.st_ctime_ns > up.st_mtime_ns)
+            except OSError:
+                moved = True
+            self._moved[x] = moved
+        return moved
+
+    def finish(self) -> None:
+        """La vuelta ha terminado."""
+        self.done = True
+        self.lap["took"] = max(0, (time.time_ns() - self.lap["start"]) // 10**9)
+        self.dirty |= not self.seeded
+        self.seeded = True
+        if self.walk.room > 0:
+            return
+        self.of_dir("")
+        for d in [d for d in self._by_dir if d not in self.dirs and not os.path.isdir(d)]:
+            self.drop_dir(d)
+
+
+class _Sweep:
+    """Un barrido: las cuentas de la web, lo que se va encontrando y su tope."""
+
+    def __init__(self, uids: set[int], sites):
+        self.uids, self.sites, self.out, self.low = uids, sites, [], 0
+
+    def waited(self, by_root: dict) -> None:
+        """Lo que en el barrido anterior podía estar subiéndose todavía."""
+        for path, (ino, root, new, same) in list(_waiting.items()):
+            _waiting.pop(path)
+            site = by_root.get(root)
+            try:
+                st = os.lstat(path)
+            except OSError:
+                continue
+            if site is None or not stat.S_ISREG(st.st_mode):
+                continue
+            if st.st_ino != ino:
+                _waiting[path] = (st.st_ino, root, new, False)
+                continue
+            self.script(site, path, st, new, same, path.rpartition("/")[0] not in site.dirs, waited=True)
+
+    def look(self, site: _Site, d: str, entries: list, fresh: bool) -> None:
+        """Los scripts de un directorio que se acaba de listar."""
+        loose, present = d not in site.dirs, set()
+        for e in entries:
+            try:
+                st = e.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            present.add(e.path)
+            had = site.files.get(e.path)
+            if e.path in _waiting:
+                continue
+            if had is None:
+                if (st.st_ctime_ns <= site.lap["start"] if not site.seeded and fresh else
+                        site.seeded and loose and not site.came_since(st, d)):
+                    site.remember(e.path, st, loose)   # la siembra, o uno que ya estaba y no cupo en la memoria
+                    continue
+            # renombrar encima (index.txt → index.php: otro inodo en la misma ruta) es escribir un script nuevo (S7). Con
+            # avisos perdidos, también el que cambió sin que se sepa quién
+            elif (not isinstance(had, list) or len(had) < 2 or had[1] == st.st_ino) and \
+                    not (site.blind() and st.st_ctime_ns >= site.since):
+                site.remember(e.path, st, loose)
+                continue
+            same = isinstance(had, list) and len(had) > 1 and had[1] == st.st_ino
+            self.script(site, e.path, st, new=had is None, same=same, loose=loose)
+        for gone in site.of_dir(d) - present:   # si vuelve, es nuevo otra vez
+            site.drop(gone)
+
+    def script(self, site: _Site, path: str, st: os.stat_result, new: bool, same: bool = False, loose: bool = False,
+               waited: bool = False) -> None:
+        """Un script nuevo (`new`), otro fichero en la misma ruta, o el mismo (`same`) cambiado sin que se viera quién."""
+        root, author = site.root, _author(st, self.uids, self.sites, path, site.root)
+        if author is None:
+            site.remember(path, st, loose)
+            return
+        lines = signed_at(path, root)
+        if author in ("unknown", "other"):
+            if lines and not waited:
+                # puede estar subiéndose todavía (el aviso llega al cerrarlo): se decide en el barrido siguiente
+                _waiting[path] = (st.st_ino, root, new, same)
+                if (d := path.rpartition("/")[0]) in site.dirs:
+                    site.dirs[d], site.walk.changed = None, True
+                return
+            site.remember(path, st, loose)
+            if lines:
+                if news(path, root, lines) or new:
+                    self.out.append(_unseen(path, root, author, changed=not new))
+            elif new and author == "unknown" and (site.blind() or (loose and _watching())) and \
+                    self.low < NEW_PER_SWEEP_MAX and (f := _blind(path, root)):
+                self.low += 1
+                self.out.append(f)
+            return
+        site.remember(path, st, loose)
+        if same:   # su aviso se perdió
+            if lines and news(path, root, lines):
+                self.out.append(injected(path, root, st.st_uid))
+            return
+        _fresh(path, bool(lines))   # 0.1.2 · cobertura-red (06-H10): si se llama por HTTP en 24 h; sin firma no se actúa (S5)
+        if lines:
+            news(path, root, lines)
+        elif self.low >= NEW_PER_SWEEP_MAX:
+            return
+        if (f := _finding(path, root, bool(lines))) is not None:
+            self.low += not lines
+            self.out.append(f)
+
+    def advance(self, site: _Site, share: int) -> int:
+        """Avanza la vuelta de una raíz; lo que gastó."""
+        budget = [share]
+        for d, entries, fresh in site.walk.run(budget):
+            self.look(site, d, entries, fresh)
+        for d in site.walk.gone:
+            site.drop_dir(d)
+        site.walk.gone.clear()
+        if site.lap["top"] is None:
+            site.finish()
+        return share - budget[0]
+
+
 @serialized("webroots", soft=True)
 def scan(web_roots: list[str] | None = None, uids: set[int] | None = None, sites=None) -> list[dict]:
-    """Hallazgos de scripts nuevos escritos por el servidor web. El primer recorrido de cada raíz solo siembra."""
+    """Hallazgos de scripts nuevos escritos por el servidor web. La primera vuelta de cada raíz solo siembra."""
     if web_roots is None:
         webworkers.refresh()
         web_roots = _roots_now()
     if uids is None:
         uids = named_uids()
         sites = webworkers.site_uids() if sites is None else sites
-    sites = frozenset(sites or ()) - set(uids)
-    state = config.read_json(_state_path(), {}) or {}
-    out: list[dict] = []
-    new_state: dict = {}
-    dirty = set(state) != set(web_roots)
-    total = sum(len(s.get("dirs") or {}) for s in state.values() if isinstance(s, dict))
-    looked, low, turn = 0, 0, ""
+    was, laps = state(), _laps_now()
+    _kept.update(sig=None, state=None)   # lo que sigue lo cambia: si algo falla, se vuelve a leer del disco
+    sweep = _Sweep(set(uids), frozenset(sites or ()) - set(uids))
+    total, all_sites = sum(len(s.get("dirs") or {}) for s in was.values() if isinstance(s, dict)), []
     for root in _by_turns(web_roots):
-        if looked >= SWEEP_DIRS:   # el resto, en el barrido siguiente
-            turn = turn or root
-            if root in state:
-                new_state[root] = state[root]
-            continue
-        prev = state.get(root) or {}
-        seeded = bool(prev.get("dirs"))
-        lost = webworkers.misses()   # avisos perdidos hasta aquí: si son más que en su barrido anterior, no se vio todo
-        blind, _misses_seen[root] = lost > _misses_seen.get(root, lost), lost
-        dirs: dict = dict(prev.get("dirs") or {})
-        files: dict = dict(prev.get("files") or {})
-        room = max(0, min(DIRS_MAX, len(dirs) + DIRS_ALL - total))
-        budget = [room]
-        changed = _walk(root, dirs, budget)
-        looked += room - budget[0]
-        total += len(dirs) - len(prev.get("dirs") or {})
-        for d in changed:
-            try:
-                with os.scandir(d) as it:
-                    entries = [e for e in it if SCRIPT_EXT.search(e.name)]
-            except OSError:
-                continue
-            present = set()
-            for e in entries:
-                try:
-                    st = e.stat(follow_symlinks=False)
-                except OSError:
-                    continue
-                if not stat.S_ISREG(st.st_mode):
-                    continue
-                present.add(e.path)
-                known = files.get(e.path)
-                author = _author(st, uids, sites)
-                if known is not None:
-                    # renombrar encima (index.txt → index.php: otro inodo en la misma ruta) es escribir un script nuevo
-                    # (S7); antes, una ruta conocida no se miraba más
-                    if not isinstance(known, list) or len(known) < 2 or known[1] == st.st_ino or author is None:
-                        files[e.path] = [st.st_uid, st.st_ino]
-                        continue
-                doubt = author in ("unknown", "other")
-                if seeded and doubt and signature(e.path, root) and _waiting.get(e.path) != st.st_ino:
-                    # puede estar subiéndose todavía (el aviso llega al cerrarlo): se decide en el barrido siguiente
-                    _waiting[e.path] = st.st_ino
-                    dirs[d] = None
-                    continue
-                files[e.path] = [st.st_uid, st.st_ino]
-                waited = _waiting.pop(e.path, None) is not None
-                if not seeded or author is None:
-                    continue
-                if doubt:
-                    if waited:
-                        out.append(_unseen(e.path, root, author))
-                    elif author == "unknown" and blind and low < NEW_PER_SWEEP_MAX and (f := _blind(e.path, root)):
-                        low += 1
-                        out.append(f)
-                    continue
-                sig = signature(e.path, root)
-                _fresh(e.path, sig)   # 0.1.2 · cobertura-red (06-H10): si se llama por HTTP en 24 h; sin firma no se actúa (S5)
-                if not sig and low >= NEW_PER_SWEEP_MAX:
-                    continue
-                if (f := _finding(e.path, root, sig)) is not None:
-                    low += not sig
-                    out.append(f)
-            # lo que se borró de este directorio sale del estado (si vuelve, es nuevo otra vez)
-            for gone in [f for f in files if os.path.dirname(f) == d and f not in present]:
-                files.pop(gone, None)
-        files = {f: u for f, u in files.items() if os.path.dirname(f) in dirs}
-        new_state[root] = {"dirs": dirs, "files": files, "truncated": budget[0] <= 0}
-        dirty = dirty or bool(changed) or len(dirs) != len(prev.get("dirs") or {})
-    _turn[0] = turn
-    for path in [p for p in _waiting if not os.path.lexists(p)]:
-        _waiting.pop(path, None)
-    if dirty:
-        config.write_json(_state_path(), new_state, soft=True)
-    return out
+        prev = was.get(root) if isinstance(was.get(root), dict) else {}
+        lap = laps.get(root) if isinstance(laps.get(root), dict) else {}
+        n = len(prev.get("dirs") or {})
+        all_sites.append(_Site(root, prev, dict(lap), min(DIRS_MAX, n + DIRS_ALL - total) - n,
+                               max(1000, FILES_LOOSE // len(web_roots))))
+    sweep.waited({s.root: s for s in all_sites})
+    left, todo = SWEEP_LOOKS, list(all_sites)
+    while todo and left > 0:
+        for i, site in enumerate(todo):
+            left -= sweep.advance(site, max(SHARE_MIN, left // (len(todo) - i)))
+        todo = [s for s in todo if not s.done]
+    _turn[0] = todo[0].root if todo else ""
+    if set(was) != set(web_roots) or any(s.dirty or s.walk.changed for s in all_sites):
+        now = {s.root: {"dirs": s.dirs, "files": s.files, "seeded": s.seeded} for s in all_sites}
+        config.write_json(_state_path(), now, soft=True)
+        was = now
+    path = _state_path()
+    _kept.update(sig=(str(path), config._file_sig(path)), state=was)
+    _laps["laps"] = {s.root: s.lap for s in all_sites}
+    # en el disco, solo si alguna no cabe en un barrido: por dónde va, para seguir ahí tras un reinicio
+    if todo or any(isinstance(v, dict) and v.get("top") is not None for v in laps.values()):
+        config.write_json(_laps["path"], _laps["laps"], soft=True)
+    _signed_save()
+    return sweep.out
+
+
+def _watching() -> bool:
+    from arx.modules import webrce
+    return webrce._state["mode"] == "on"
 
 
 def _fresh(path: str, risky: bool) -> None:
@@ -410,31 +643,32 @@ def _fresh(path: str, risky: bool) -> None:
 
 
 def _blind(path: str, root: str) -> dict | None:
-    """Un script nuevo sin firma, cuando se perdieron avisos de lo que se escribía: no saber de quién es ya no es lo
-    normal, y se dice."""
+    """Un script nuevo sin firma, cuando se perdieron avisos de lo que se escribía o su directorio no se vigila: no saber de
+    quién es ya no es lo normal, y se dice."""
     f = _finding(path, root, False)
     if f is None:
         return None
     if f["sev"] == "low":
         f["why"] = tr("it belongs to the account that serves that site; a deployment looks the same. If it is not yours, "
                       "take it out")
-    return {**f, "detail": tr("a new script appeared in {root} while the kernel was dropping notices, and it was not seen "
-                              "who wrote it: {path}", root=root, path=path),
+    return {**f, "detail": tr("a new script appeared in {root}, and it was not seen who wrote it: {path}", root=root, path=path),
             "target": {**f["target"], "writer": "unknown"}}
 
 
-def _unseen(path: str, root: str, author: str = "unknown") -> dict:
+def _unseen(path: str, root: str, author: str = "unknown", changed: bool = False) -> dict:
     """Un script con firma de la cuenta de un sitio que no escribió su servidor web, o que no se vio quién lo escribió: se
-    avisa y no se mueve."""
+    avisa y no se mueve. `changed`: ya estaba, y la firma no."""
     return {"sev": "high", "kind": "webshell_file",
-            "detail": tr("a new script with the signature of a webshell appeared in {root}: {path}", root=root, path=path),
-            "why": tr("another program of the account that serves that site wrote it (a scheduled task, a deployment), "
-                      "not someone who logged in: nothing is moved. If it is not yours, take it out and look at what that "
-                      "account has scheduled (crontab, at, timers)") if author == "other" else
+            "detail": tr("a script that was already in {root} now carries the signature of a webshell: {path}", root=root,
+                         path=path) if changed else
+            tr("a new script with the signature of a webshell appeared in {root}: {path}", root=root, path=path),
+            "why": tr("another program wrote it (a scheduled task, a deployment), not the web server nor someone who logged "
+                      "in: nothing is moved. If it is not yours, take it out and look at what that account has scheduled "
+                      "(crontab, at, timers)") if author == "other" else
             tr("it belongs to the account that serves that site, and it was not seen who wrote it: an upload by "
                "SFTP or FTP looks the same, so nothing is moved. If it is not yours, take it out and change the "
                "passwords of the site"),
-            "target": {"path": path, "root": root, "signature": True, "writer": author},
+            "target": {"path": path, "root": root, "signature": True, "writer": author, **({"modified": True} if changed else {})},
             "fp_key": f"webshell_file|{path}"}
 
 
@@ -454,3 +688,15 @@ def _finding(path: str, root: str, sig: bool | None = None) -> dict | None:
             "detail": tr("the web server wrote a new script in {root}: {path}", root=root, path=path),
             "why": why, "target": {"path": path, "root": root, "signature": sig},
             "fp_key": f"webshell_file|{path}"}
+
+
+def injected(path: str, root: str, uid: int, **more) -> dict:
+    """Código de un webshell metido por el servidor web en un script que ya estaba."""
+    from arx.modules import webrce
+    return {"sev": "crit", "kind": "web_script_modified",
+            "detail": tr("the web server injected webshell code into an existing script: {path}", path=path),
+            "why": tr("it carries the signature of a webshell (code that runs what the request sends)") + " · " +
+            tr("an existing page of the site: moving it to quarantine would take that page down, so that is your call "
+               "(arx authorize)"),
+            "target": {"path": path, "root": root, "signature": True, "user": webrce._user_of(uid), **more, "modified": True},
+            "fp_key": f"web_script_modified|{path}"}
