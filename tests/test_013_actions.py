@@ -63,6 +63,7 @@ class Isolated(unittest.TestCase):
         actionlog._exec_seen_d.clear()
         actionlog._hash_cache.clear()
         actionlog._hash_left[0] = actionlog.HASH_BUDGET
+        actionlog._secret_left[0] = actionlog.SECRET_SCAN_S
         actionlog._arx_did.clear()
         actionlog._process_started[0] = False
         actionlog._gate_seen.update(at=float("-inf"), ok=False)
