@@ -1124,12 +1124,12 @@ def kubelet_package_file(exe: str, status_path: str | None = None, info_dir: str
     cabecera instalada verificada con las llaves fijadas (la que dnf importó de pkgs.k8s.io, cuando alguien con cuenta
     la acepta) y el resumen de `exe` el de esa cabecera. Sin procesos. En caché mientras no cambien el fichero ni el
     sello."""
-    from arx.modules import pkgseal
+    from arx.modules import pkgseal, statsig
     try:
         st = os.stat(exe)
     except OSError:
         return False
-    sig = (exe, st.st_ino, st.st_size, st.st_mtime_ns, seal_stamp())
+    sig = (exe, statsig.settling(st), seal_stamp())
     if _kubelet_pkg["sig"] == sig:
         return _kubelet_pkg["ok"]
     ok = False

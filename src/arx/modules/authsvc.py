@@ -48,6 +48,7 @@ import time
 
 from arx import config
 from arx.i18n import tr
+from arx.modules import statsig
 from arx.textio import textlines
 
 WINDOW_S = 600
@@ -631,13 +632,7 @@ def web_users(configs=WEB_CONFIGS) -> set[str] | None:
             f = m.group(1).strip("\"'")
             found.append(f if f.startswith("/") else os.path.join(base, f))
     files = sorted(set(found))[:WEB_FILES_MAX]
-    sig = []
-    for p in cfgs + files:
-        try:
-            st = os.stat(p)
-            sig.append((p, st.st_ino, st.st_size, st.st_mtime_ns))
-        except OSError:
-            sig.append((p, None))
+    sig = [(p, statsig.settling_at(p)) for p in cfgs + files]
     if _web_users_mem["sig"] == sig:
         return _web_users_mem["users"]
     users: set[str] | None = None
