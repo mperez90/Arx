@@ -898,7 +898,7 @@ class C0d_TheGateMustNotCarryForeignCode(unittest.TestCase):
         from arx.modules import gate
         text = gate.unit_text("/usr/bin/python3 -I -S /usr/lib/arx/arx.pyz")
         for line in ("RuntimeDirectory=arx", "RuntimeDirectoryPreserve=yes", "ReadWritePaths=/var/lib/arx -/sys/fs/bpf",
-                     "TimeoutStopSec=5s", "WatchdogSignal=SIGKILL", "LimitMEMLOCK=infinity"):
+                     "TimeoutStopSec=15s", "WatchdogSignal=SIGKILL", "LimitMEMLOCK=infinity"):
             self.assertIn(line, text)
         self.assertNotIn("\nBindPaths=", text)
         self.assertNotIn("\nProtectKernelTunables=", text)

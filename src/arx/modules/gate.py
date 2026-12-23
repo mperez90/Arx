@@ -109,7 +109,7 @@ BRAKE_IDLE_S = 60.0           # rc12: sin nada frenado, el repaso completo del f
 POLL_MS = 2000                 # los eventos despiertan al instante; esto solo marca el paso del vigía de systemd
 WATCHDOG_PING_S = 2.0          # WatchdogSec=10s: cinco avisos de margen
 LOOP_TPM_BUDGET_S = 2.0        # lo que espera al TPM cada comando en el bucle (los fallos, BUSY_TTL_S sin preguntar)
-STOP_TOTAL_S = 4.0             # pedido parar, el gate se ha ido en esto (la unidad lo promete; TimeoutStopSec=5s)
+STOP_TOTAL_S = 12.0            # pedido parar, el gate se ha ido en esto (la unidad lo promete; TimeoutStopSec=15s)
 WRITER_STOP_S = 1.0            # al parar, lo que se espera al escritor tras soltar los grupos (una vuelta: milisegundos)…
 FINAL_WRITES_S = 0.5           # …dejando esto, dentro de STOP_TOTAL_S, a lo último que escribe el hilo principal
 WRITER_RETRY_S = 5.0           # el estado que no se pudo guardar, otra vez como pronto a los 5 s (no en cada evento)
@@ -3349,7 +3349,7 @@ def _watch_stop(g: Gate, exit_=os._exit) -> bool:
     RELEASE_BUDGET_S y lo que viene después (esperar al escritor, lo último que se escribe) terminó dentro de los
     STOP_TOTAL_S de la parada. Si no suelta los grupos, los suelta él (el de permiso: nada queda pendiente) y sale; si
     lo último se cuelga, sale sin ello (los grupos ya están sueltos): así systemd nunca llega a su SIGKILL
-    (TimeoutStopSec=5s). Sale con 0 si la parada la pidió una señal (systemctl stop no ve un fallo), con 4 si no."""
+    (TimeoutStopSec=15s). Sale con 0 si la parada la pidió una señal (systemctl stop no ve un fallo), con 4 si no."""
     if g.release_begun.wait(STOP_BUDGET_S) and g.released.wait(RELEASE_BUDGET_S):
         finished = getattr(g, "finished", None)
         if finished is None:
@@ -3377,7 +3377,7 @@ def _watch_stop(g: Gate, exit_=os._exit) -> bool:
 
 
 LEAVE_RESERVE_S = 1.2          # con el conjunto aún sin dejar, lo que el vigía guarda de STOP_TOTAL_S para dejarlo…
-LEAVE_GRACE_S = 0.5            # …y lo que puede pasar de STOP_TOTAL_S haciéndolo (TimeoutStopSec=5s: queda margen)
+LEAVE_GRACE_S = 0.5            # …y lo que puede pasar de STOP_TOTAL_S haciéndolo (TimeoutStopSec=15s: queda margen)
 
 
 def _leave_secrets_before_exit(g) -> None:
@@ -3676,8 +3676,8 @@ TimeoutStartSec=30
 # Frozen or hung, systemd restarts it within 10 s.
 WatchdogSec=10s
 # SIGTERM: it answers everything pending and lets go of its groups in a safe order, in well under a second; its own
-# watchdog makes sure it is gone within 4 s, and any other way of ending is just as clean (the permission group first).
-TimeoutStopSec=5s
+# watchdog makes sure it is gone within 12 s, and any other way of ending is just as clean (the permission group first).
+TimeoutStopSec=15s
 WatchdogSignal=SIGKILL
 # A pending exec waits for this process: no CPU cap, the highest weight, never the OOM killer's pick.
 CPUWeight=10000
