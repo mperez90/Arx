@@ -136,7 +136,8 @@ class Chain(Isolated):
                 kinds = [x.get("kind") for x in self.lines()]
                 self.assertIn("actions_log_tamper", kinds)
                 tam = actionlog.take_tamper()
-                self.assertEqual([t["what"] for t in tam], [what])
+                # a file deleted and created again can get the same inode number (ext4, tmpfs): then it is «cut»
+                self.assertIn([t["what"] for t in tam], [[what]] + ([["cut"]] if what == "replaced" else []))
                 f = actionlog._tamper_finding(tam[0])
                 self.assertEqual(f["sev"], "crit")
 
