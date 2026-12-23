@@ -68,6 +68,14 @@ class WhenItIsClear(Base):
         self.assertFalse(telegram.note_poll("conflict", 30))
         self.assertEqual(telegram._read_by_other["clean"], [])
 
+    def test_those_of_the_first_minutes_do_not_count_later(self):
+        telegram.note_poll("ok", 0)
+        got = [telegram.note_poll("conflict", 10)]           # la conexión de antes de reiniciar
+        for t in (5000, 10000):
+            telegram.note_poll("ok", t)
+            got.append(telegram.note_poll("conflict", t + 50))
+        self.assertEqual(got, [False, False, False])
+
     def test_a_webhook_at_once(self):
         self.assertTrue(telegram.note_poll("conflict", 10, webhook=True))
 

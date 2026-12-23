@@ -27,6 +27,11 @@ SESSION = "user.slice/user-1001.slice/session-7.scope"
 CID = "b" * 64
 
 
+def webrce_id(d):
+    st = os.stat(d)
+    return f"{st.st_dev}:{st.st_ino}"
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         env = mock.patch.dict(os.environ)
@@ -35,7 +40,8 @@ class Base(unittest.TestCase):
         self.d = os.path.realpath(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.d, True)
         os.environ["ARX_STATE_DIR"], os.environ["ARX_CONFIG_DIR"] = self.d + "/s", self.d + "/c"
-        for m in (webworkers.reset, webroots._waiting.clear, webrce._events.clear, webrce._doubt.clear, webrce._fresh.clear,
+        webrce._state.update(fd=-1, dirfd=-1, marked={}, followed={}, nofollow=False)
+        for m in (webworkers.reset, webrce._by_handle.clear, webroots._waiting.clear, webrce._events.clear, webrce._doubt.clear, webrce._fresh.clear,
                   webrce._state["told"].clear):
             m()
             self.addCleanup(m)
@@ -142,6 +148,9 @@ class WhatIsConfigured(Base):
         self.conf("/etc/nginx/nginx.conf", "include /etc/nginx/*.conf;\ninclude /etc/nginx/tubo;\n")
         os.mkfifo(self.d + "/etc/nginx/tubo")
         self.assertEqual(webroots.roots(self.d), [])
+        both = os.open(self.d + "/etc/nginx/tubo", os.O_RDWR | os.O_NONBLOCK)
+        self.addCleanup(os.close, both)
+        os.write(both, b"root /srv;\n")
         self.assertEqual(webworkers.read_conf(self.d + "/etc/nginx/tubo"), "")
 
     def test_each_site_of_a_shared_directory_is_its_own_root(self):
@@ -161,6 +170,10 @@ class WhatIsConfigured(Base):
         self.conf("/etc/php-fpm.d/r.conf", "[r]\nuser = root\n[n]\nuser = 4242\n")
         self.conf("/etc/apache2/apache2.conf", "<VirtualHost *:80>\n SuexecUserGroup sitio3 sitio3\n</VirtualHost>\n")
         self.assertEqual(webworkers.declared_accounts(self.d), {1001, 1002, 1003, 4242})
+        self.patch(webworkers, "scan", lambda: webworkers._EMPTY)      # ningún trabajador ahora
+        self.patch(webworkers, "declared_accounts", lambda: frozenset({1001}))
+        webworkers.refresh(force=True)
+        self.assertEqual(webworkers.site_uids(), {1001})
 
     def test_the_configuration_a_server_was_started_with(self):
         self.conf("/www/server/nginx/conf/nginx.conf", "")
@@ -394,6 +407,83 @@ class ASiteWithItsOwnAccount(Base):
         self.assertEqual(webworkers.who_was(70), "session")   # antes, los que ya terminaron
         self.assertEqual(webworkers.who_was(1399), "session")
 
+    def appears(self, path, pid, who, name=None, mask=webrce.FAN_CREATE | webrce.FAN_ONDIR):
+        """El aviso del núcleo de un directorio nuevo: el identificador de su padre y su nombre."""
+        parent, key = os.path.dirname(path), struct.pack("=Ii", 8, 1) + b"padre-01"
+        webrce._by_handle.clear()
+        webrce._by_handle[key] = {parent, "/otro/disco"}
+        info = b"\1" * 8 + key + os.fsencode(name or os.path.basename(path)) + b"\0"
+        info = struct.pack("=BBH", 2, 0, 4 + len(info)) + info
+        ev = struct.pack("=IBBHQii", 24 + len(info), 3, 0, 24, mask, -1, pid) + info
+        with mock.patch.object(webworkers, "_writer_now", lambda p: who), \
+                mock.patch.object(webrce, "_mark", lambda d, libc: self.marked.append(d) or True):
+            return webrce._dir_events(ev, None)
+
+    def test_what_a_new_directory_brings_is_of_who_created_it(self):
+        self.marked = []
+        self.write("repo/sub/x.php"), self.write("wp-content/plugins/mal/m.php")
+        self.assertEqual(self.appears(self.root + "/repo", 50, "session"), 1)
+        self.assertEqual(self.marked, [self.root + "/repo", self.root + "/repo/sub"])     # vigilados desde ya
+        self.assertEqual(self.appears(self.root + "/wp-content/plugins/mal", 60, "web"), 1)
+        self.assertEqual([x["target"]["path"] for x in self.scan() + self.scan()],
+                         [self.root + "/wp-content/plugins/mal/m.php"])
+        self.appears(self.root + "/wp-content/plugins/mal", 50, "session")     # moverlo después no lo blanquea
+        self.assertEqual(webworkers.writer_of(os.stat(self.root + "/wp-content/plugins/mal/m.php")), "web")
+
+    def test_a_file_or_a_link_is_not_a_new_directory(self):
+        self.marked = []
+        self.assertEqual(self.appears(self.write("a.txt"), 50, "session", mask=webrce.FAN_CREATE), 0)
+        os.symlink("/etc", self.root + "/enlace")
+        self.assertEqual(self.appears(self.root + "/enlace", 50, "session"), 0)
+        self.assertEqual(self.appears(self.root + "/no-esta", 50, "session"), 0)
+        self.assertEqual(self.marked, [])
+
+    def test_a_directory_created_again_is_watched_again(self):
+        calls = []
+
+        class Libc:
+            def fanotify_mark(self, fd, flags, mask, at, path):
+                calls.append((fd, os.fsdecode(path)))
+                return 0
+
+            def name_to_handle_at(self, at, path, buf, mount, flags):
+                struct.pack_into("=Ii8s", buf, 0, 8, 1, struct.pack("=Q", os.stat(path).st_ino))
+                return 0
+        webrce._state.update(fd=7, dirfd=8)
+        d = self.root + "/wp-content"
+        self.patch(webrce, "_web_dirs", lambda: {d: webrce_id(d)})
+        self.assertEqual(webrce.mark_new(Libc()), 1)
+        self.assertEqual(calls, [(7, d), (8, d)])
+        self.assertEqual(webrce.mark_new(Libc()), 0)
+        os.rename(d, d + "-viejo")
+        os.makedirs(d)
+        self.assertEqual(webrce.mark_new(Libc()), 1)
+        self.assertEqual([len(v) for v in webrce._by_handle.values()], [1])     # el de antes, olvidado
+        shutil.rmtree(d)
+        self.patch(webrce, "_web_dirs", lambda: {})
+        webrce.mark_new(Libc())
+        self.assertEqual((webrce._state["marked"], webrce._state["followed"], webrce._by_handle), ({}, {}, {}))
+
+    @unittest.skipUnless(sys.platform == "linux", "fanotify")
+    def test_the_kernel_names_the_new_directory(self):
+        libc = webrce._libc()
+        fds = [libc.fanotify_init(webrce.FAN_CLASS_NOTIF | webrce.FAN_CLOEXEC | webrce.FAN_NONBLOCK | how, os.O_RDONLY)
+               for how in (webrce.FAN_REPORT_DFID_NAME, webrce.FAN_REPORT_DFID_NAME)]
+        self.addCleanup(lambda: [os.close(f) for f in fds if f >= 0])
+        real = libc.fanotify_mark
+
+        class Libc:   # el grupo de lo que se escribe pide ser root: aquí basta con el de directorios
+            name_to_handle_at = libc.name_to_handle_at
+
+            def fanotify_mark(self, fd, flags, mask, at, path):
+                return 0 if fd == 10 ** 6 else real(fd, flags, mask, at, path)
+        webrce._state.update(fd=10 ** 6, dirfd=fds[1])
+        if fds[1] < 0 or not webrce._mark(self.root, Libc()) or self.root not in webrce._state["followed"]:
+            self.skipTest("este núcleo o este sistema de ficheros no los nombra")
+        os.makedirs(self.root + "/nuevo/dentro")
+        self.assertEqual(webrce._dir_events(os.read(fds[1], 65536), Libc()), 1)
+        self.assertIn(self.root + "/nuevo/dentro", webrce._state["followed"])
+
     def test_a_shell_from_the_web_unit_with_the_account_of_a_site(self):
         ev = {"exe": "/usr/bin/dash", "parent_exe": "/usr/sbin/php-fpm8.4", "parent_user": "sitio1", "unit": FPM}
         self.assertTrue(execwatch.webshell(ev))
@@ -427,6 +517,9 @@ class ManySites(Base):
         got = webroots.scan([self.root], {ME})
         self.assertIn(path, [f["target"]["path"] for f in got])
         self.assertEqual(len(got), webroots.NEW_PER_SWEEP_MAX + 1)
+        self.patch(webroots, "NEW_PER_SWEEP_MAX", 0)
+        path = self.write("wp-content/uploads/y.php")
+        self.assertEqual([f["target"]["path"] for f in webroots.scan([self.root], {ME})], [path])
 
 
 if __name__ == "__main__":

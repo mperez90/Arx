@@ -43,10 +43,12 @@ from arx.modules import webroots, webworkers
 FAN_CLASS_NOTIF, FAN_CLOEXEC, FAN_NONBLOCK, FAN_UNLIMITED_MARKS = 0x0, 0x1, 0x2, 0x20
 FAN_CLOSE_WRITE, FAN_EVENT_ON_CHILD, FAN_Q_OVERFLOW = 0x8, 0x08000000, 0x4000
 FAN_MARK_ADD, FAN_MARK_DONT_FOLLOW, FAN_MARK_ONLYDIR = 0x1, 0x4, 0x8
+FAN_MOVED_TO, FAN_CREATE, FAN_ONDIR, FAN_REPORT_DFID_NAME = 0x80, 0x100, 0x40000000, 0xC00
 AT_FDCWD = -100
 _EVENT = struct.Struct("=IBBHQii")
 FANOTIFY_METADATA_VERSION = 3
 MARKS_MAX = 50000
+INSIDE_MAX = 20000            # lo que se mira dentro de un directorio recién llegado
 EVENTS_MAX = 1024
 FRESH_TTL_S = 24 * 3600
 FRESH_MAX = 1024
@@ -68,8 +70,11 @@ DOUBT_NS = 5_000_000_000
 _fresh: "collections.OrderedDict[str, tuple]" = collections.OrderedDict()  # ruta → (cuándo, cuenta, ¿sospechoso?)
 _ips: "collections.OrderedDict[str, dict]" = collections.OrderedDict()
 _hits: collections.deque = collections.deque(maxlen=256)
+_by_handle: dict[bytes, set] = {}   # identificador del núcleo → los directorios que lo tienen (dos discos pueden repetirlo)
 _lock = threading.Lock()
-_state = {"mode": "off", "fd": -1, "marked": set(), "overflow": 0, "told": {}, "errors": 0}
+# marked: directorio → «dispositivo:inodo» (uno borrado y vuelto a crear con el mismo nombre es otro); followed: los que
+# además avisan de sus directorios nuevos, por el identificador que da el núcleo
+_state = {"mode": "off", "fd": -1, "dirfd": -1, "marked": {}, "followed": {}, "overflow": 0, "told": {}, "errors": 0}
 
 ATTACK_PATTERNS = (
     ("log4shell", re.compile(r"\$\{(?:jndi|\$\{[^}]{0,20}\}|lower|upper|env|sys)[:}]", re.I)),
@@ -209,18 +214,56 @@ def _libc():
     libc = ctypes.CDLL(None, use_errno=True)
     libc.fanotify_init.argtypes = [ctypes.c_uint, ctypes.c_uint]
     libc.fanotify_mark.argtypes = [ctypes.c_int, ctypes.c_uint, ctypes.c_uint64, ctypes.c_int, ctypes.c_char_p]
+    if hasattr(libc, "name_to_handle_at"):
+        libc.name_to_handle_at.argtypes = [ctypes.c_int, ctypes.c_char_p, ctypes.c_char_p,
+                                           ctypes.POINTER(ctypes.c_int), ctypes.c_int]
     return libc
 
 
-def _web_dirs() -> list[str]:
+def _web_dirs() -> dict[str, str | None]:
+    """{directorio: «dispositivo:inodo»} de las raíces web, según el último barrido (None: cambió hace un momento)."""
     from arx import config
     st = config.read_json(webroots._state_path(), {}) or {}
-    out = []
+    out: dict[str, str | None] = {}
     for root, s in st.items():
-        out += [d for d in (s.get("dirs") or {}) if isinstance(d, str)]
-        if isinstance(root, str) and root not in out:
-            out.append(root)
-    return out[:MARKS_MAX]
+        for d, sig in (s.get("dirs") or {}).items():
+            out[d] = ":".join(sig.split(":", 2)[:2]) if isinstance(sig, str) else None
+        out.setdefault(root, None)
+        if len(out) >= MARKS_MAX:
+            break
+    return out
+
+
+def _handle_of(d: str, libc) -> bytes | None:
+    """El identificador con el que el núcleo nombra ese directorio en sus avisos."""
+    buf, mount = ctypes.create_string_buffer(8 + 128), ctypes.c_int()
+    struct.pack_into("=I", buf, 0, 128)
+    try:
+        if libc.name_to_handle_at(AT_FDCWD, os.fsencode(d), buf, ctypes.byref(mount), 0) != 0:
+            return None
+    except AttributeError:
+        return None
+    return buf.raw[:8 + struct.unpack_from("=I", buf, 0)[0]]
+
+
+def _mark(d: str, libc) -> bool:
+    """Vigila un directorio: lo que se escribe en él y, si hay sitios con su propia cuenta, los directorios que aparecen."""
+    if d not in _state["marked"] and len(_state["marked"]) >= MARKS_MAX:
+        return False
+    try:
+        st = os.lstat(d)
+    except OSError:
+        return False
+    flags = FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW | FAN_MARK_ONLYDIR
+    if libc.fanotify_mark(_state["fd"], flags, FAN_CLOSE_WRITE | FAN_EVENT_ON_CHILD, AT_FDCWD, os.fsencode(d)) != 0:
+        return False
+    _state["marked"][d] = f"{st.st_dev}:{st.st_ino}"
+    _forget(d)
+    if _state["dirfd"] >= 0 and webworkers.tracking() and (key := _handle_of(d, libc)):
+        if libc.fanotify_mark(_state["dirfd"], flags, FAN_CREATE | FAN_MOVED_TO | FAN_ONDIR, AT_FDCWD, os.fsencode(d)) == 0:
+            _state["followed"][d] = key
+            _by_handle.setdefault(key, set()).add(d)
+    return True
 
 
 def mark_new(libc=None) -> int:
@@ -230,14 +273,66 @@ def mark_new(libc=None) -> int:
         return 0
     libc = libc or _libc()
     n = 0
-    for d in _web_dirs():
-        if d in _state["marked"] or len(_state["marked"]) >= MARKS_MAX:
+    now, follow = _web_dirs(), _state["dirfd"] >= 0 and webworkers.tracking() and not _state.get("nofollow")
+    for d in [d for d in list(_state["marked"]) if d not in now and not os.path.isdir(d)]:
+        _state["marked"].pop(d, None)
+        _forget(d)
+    for d, ino in now.items():
+        have = _state["marked"].get(d)
+        if have is not None and ino in (None, have) and (not follow or d in _state["followed"]):
             continue
-        rc = libc.fanotify_mark(fd, FAN_MARK_ADD | FAN_MARK_DONT_FOLLOW | FAN_MARK_ONLYDIR,
-                                FAN_CLOSE_WRITE | FAN_EVENT_ON_CHILD, AT_FDCWD, d.encode())
-        if rc == 0:
-            _state["marked"].add(d)
-            n += 1
+        n += _mark(d, libc)
+    if follow and now and not _state["followed"]:
+        _state["nofollow"] = True   # ni uno (el sistema de ficheros no da identificadores): no se intenta en cada barrido
+    return n
+
+
+def _forget(d: str) -> None:
+    key = _state["followed"].pop(d, None)
+    if key is not None and (same := _by_handle.get(key)):
+        same.discard(d)
+        if not same:
+            _by_handle.pop(key, None)
+
+
+def _new_dir(d: str, pid: int, libc) -> None:
+    """Un directorio que acaba de aparecer en una raíz web (un plugin, un `git clone`, un `rsync`): se vigila desde ya. Lo
+    que tenga dentro llegó antes que la marca: es de quien creó o trajo el directorio."""
+    who, todo, left = webworkers.writer(pid), [d], INSIDE_MAX
+    while todo and left > 0:
+        d = todo.pop()
+        if not _mark(d, libc):
+            continue
+        try:
+            with os.scandir(d) as it:
+                for e in it:
+                    left -= 1
+                    if left <= 0:
+                        break
+                    if e.is_dir(follow_symlinks=False):
+                        todo.append(e.path)
+                    elif e.is_file(follow_symlinks=False):
+                        st = e.stat(follow_symlinks=False)
+                        if webworkers.writer_of(st) != "web":
+                            webworkers.note(st, who, pid)
+        except OSError:
+            continue
+
+
+def _dir_events(data: bytes, libc) -> int:
+    """Los avisos del grupo de directorios: cuántos aparecieron."""
+    from arx.modules import ransomware
+    n = 0
+    for mask, pid, key, name in ransomware.parse_fid(data):
+        if mask & FAN_Q_OVERFLOW:
+            _state["overflow"] += 1
+        if not (mask & FAN_ONDIR and mask & (FAN_CREATE | FAN_MOVED_TO) and key and name):
+            continue
+        for parent in list(_by_handle.get(key[8:], ())):   # el identificador, sin el del sistema de ficheros
+            d = os.path.join(parent, os.fsdecode(name))
+            if os.path.isdir(d) and not os.path.islink(d):
+                _new_dir(d, pid, libc)
+                n += 1
     return n
 
 
@@ -323,12 +418,22 @@ def _settled() -> list[dict]:
 def _listen(fd: int, libc) -> None:
     poller = select.poll()
     poller.register(fd, select.POLLIN)
+    dirfd = _state["dirfd"]
+    if dirfd >= 0:
+        poller.register(dirfd, select.POLLIN)
     while _state["fd"] == fd:
         try:
             ready = poller.poll(1000)
         except OSError:
             continue
-        if not ready:
+        if any(f == dirfd for f, _ev in ready):   # primero: lo que se escriba en uno nuevo se ve si ya está vigilado
+            try:
+                _dir_events(os.read(dirfd, 64 * 1024), libc)
+            except BlockingIOError:
+                pass
+            except Exception:  # noqa: BLE001 - un aviso raro no para la escucha
+                _state["errors"] += 1
+        if not any(f == fd for f, _ev in ready):
             continue
         try:
             data = os.read(fd, 64 * 1024)
@@ -375,7 +480,10 @@ def start() -> bool:
     if fd < 0:
         _state["mode"] = "unavailable"
         return False
-    _state.update(fd=fd, mode="on", marked=set())
+    dirfd = libc.fanotify_init(FAN_CLASS_NOTIF | FAN_CLOEXEC | FAN_NONBLOCK | FAN_UNLIMITED_MARKS | FAN_REPORT_DFID_NAME,
+                               os.O_RDONLY | os.O_CLOEXEC)   # núcleo ≥ 5.9; sin él, los directorios nuevos, en el barrido
+    _state.update(fd=fd, dirfd=dirfd, mode="on", marked={}, followed={}, nofollow=False)
+    _by_handle.clear()
     webworkers.refresh()   # quién sirve la web, antes del primer aviso
     mark_new(libc)
     threading.Thread(target=_listen, args=(fd, libc), name="arx-webwrite", daemon=True).start()

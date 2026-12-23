@@ -58,7 +58,7 @@ class TheModel(Base):
             self.assertIn("la cuenta bob", str(c.exception))
         self.ask("user:alice")
         self.ask(None)
-        self.assertEqual(usage.day()["by_actor"]["user:bob"]["calls"], share)
+        self.assertEqual(usage.day()["by_actor"]["user:bob"], {"calls": share, "tokens": share * 15, "usd": mock.ANY})
         said = [r for r in self.records if r["kind"] == "ai_budget_exhausted"]
         self.assertEqual([r["sev"] for r in said], ["med"])        # una vez al día, y no es el tope de todos
 
@@ -121,6 +121,12 @@ class TheModel(Base):
             self.assertEqual(pendings._decided_today(now), 7)
             self.assertEqual(pendings._decided_today(now, "user:bob"), 7)
             self.assertEqual(pendings._decided_today(now, "user:alice"), 0)
+            opts = [{"id": "cerrar", "cls": "harden", "label": "x", "effect": "y"}]
+            v = {"verdict": "threat", "option": "cerrar", "confidence": 99, "evidence_used": ["F1"]}
+            for user, option in (("bob", "leave"), ("alice", "cerrar")):
+                c = {"source": "alert", "kind": "listen_ports", "sev": "high", "target": {"user": user}}
+                out = pendings.decide(c, v, {"value": 99}, opts, {"ai": {}}, {"ok": True}, now)
+                self.assertEqual(out["option"], option, out)
 
 
 class Turns(Base):
