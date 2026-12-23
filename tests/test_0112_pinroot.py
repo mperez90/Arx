@@ -668,6 +668,43 @@ class TheRelayKeepsThePlaceToo(unittest.TestCase):
         self.assertIn("_put_lead(path, bpflsm.LEAD_RELAY, key)", src)
 
 
+class WhatTheRelayCgroupGets(unittest.TestCase):
+    """Lo negado sobre un fichero del cgroup del relevo (lo pone en «files» mientras sujeta el conjunto) es tocar su
+    cgroup, no leer los secretos; de pid 1 (systemd aplicando otra vez lo de su unidad), informativo."""
+
+    def test_the_gate_remembers_them_when_it_adopts(self):
+        with mock.patch.object(selfprotect.os, "stat", lambda p: os.stat_result((0, 0, 77) + (0,) * 7)), \
+                mock.patch.object(bpflsm, "kernel_dev", lambda d: d * 10):
+            self.assertEqual(selfprotect._cgroup_inodes({(770, 5, 0), (770, 6, 1), (9, 7, 0)}), {5, 6})
+
+    def poll(self, target, sender=1):
+        k = selfprotect.Keeper.__new__(selfprotect.Keeper)
+        k.sg, k.mg, k.kc = None, None, None
+        k.lock, k.events = __import__("threading").Lock(), []
+        k._relay_cg = {5}
+        k.sec = mock.Mock(lost=0)
+        k.sec.attempts = lambda: [{"sender": sender, "sig": bpflsm.SECRET_MARK, "n": 2, "target": target,
+                                   "comm": "systemd", "uid": 0}]
+        with mock.patch.object(selfprotect, "_main_pid", lambda u, now=None: None), \
+                mock.patch.object(selfprotect, "_exe", lambda pid: "/usr/lib/systemd/systemd"), \
+                mock.patch.object(selfprotect, "_exe_ident", lambda pid, exe: None):
+            got = [e for e in k.poll() if e["action"] == "self_denied"]
+        return got[0]
+
+    def test_on_its_cgroup_it_is_the_cgroup(self):
+        e = self.poll(5)
+        self.assertEqual((e["sig"], e.get("relay_cg")), (bpflsm.CG_MARK, True))
+        got = selfprotect.findings([dict(e, at=1.0)])
+        self.assertEqual(got[0]["sev"], "info")
+        e = self.poll(5, sender=4444)
+        self.assertEqual(selfprotect.findings([dict(e, at=1.0)])[0]["sev"], "crit", "otro que no es pid 1")
+
+    def test_the_secrets_file_is_still_the_secrets(self):
+        e = self.poll(6)
+        self.assertEqual(e["sig"], bpflsm.SECRET_MARK)
+        self.assertNotIn("relay_cg", e)
+
+
 class WhatTheKernelStoppedIsSaid(unittest.TestCase):
     def test_a_name_of_the_sets(self):
         got = selfprotect.findings([{"at": 1.0, "action": "self_denied", "sender": 66, "comm": "mkdir", "exe": "/x",

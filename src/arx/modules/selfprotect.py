@@ -2897,6 +2897,7 @@ class Keeper:
                 if not name.startswith(bpflsm.PIN_PREFIX) or not name[len(bpflsm.PIN_PREFIX):].isdigit():
                     raise ValueError(name)
                 self.sec = bpflsm.SecretGuard.adopt(os.path.join(bpflsm.pin_root(), name), ho.get("ids") or {})
+                self._relay_cg = _cgroup_inodes(getattr(self.sec, "files", None) or ())
                 self.sec_state = "kernel"
                 if getattr(self, "_auth_recheck", None) is not None:
                     # registrado ya: lee tpm-auth.key y comprueba su estado ahora, antes de leer el fichero de los
@@ -5409,10 +5410,15 @@ class Keeper:
                     # cuenta en el estado sin avisar
                     self.left_gate_tries = int(getattr(self, "left_gate_tries", 0) or 0) + int(a.get("n") or 1)
                     continue
+                if a["sig"] == bpflsm.SECRET_MARK and a.get("target") in (getattr(self, "_relay_cg", None) or ()):
+                    # lab de canales: lo negado mientras el relevo sujetaba el conjunto, sobre un fichero de su cgroup
+                    # (gaterelay.guard_cgroup los pone en «files»): no es leer los secretos sino tocar su cgroup
+                    a = {**a, "sig": bpflsm.CG_MARK, "relay_cg": True}
                 exe = _exe(a["sender"])
                 out.append({"at": time.time(), "action": "self_denied", "sender": a["sender"],
                             "comm": a.get("comm") or _comm(a["sender"]), "exe": exe, "uid": a.get("uid"),
                             "sig": a["sig"], "n": a["n"], "target": a["target"],
+                            **({"relay_cg": True} if a.get("relay_cg") else {}),
                             **({"exe_id": _exe_ident(a["sender"], exe)} if a["sig"] == bpflsm.SECRET_MARK else {})})
             out += _tries_full(self.sec)
         if self.mg is not None or self.kc is not None:
@@ -10121,6 +10127,17 @@ def _unit_limit(target, root: str | None = None) -> str | None:
     return None
 
 
+def _cgroup_inodes(files) -> set:
+    """Los inodos de cgroup2 entre las claves de «files» de un conjunto ({(dispositivo del núcleo, inodo, gen)}): los
+    del cgroup del relevo (gaterelay.guard_cgroup), que el gate recuerda al adoptarlo."""
+    from arx.modules import bpflsm
+    try:
+        dev = bpflsm.kernel_dev(os.stat("/sys/fs/cgroup").st_dev)
+    except OSError:
+        return set()
+    return {int(e[1]) for e in files if len(e) >= 2 and int(e[0]) == dev}
+
+
 def _slice_thaw(target, root: str = CGROUP) -> str | None:
     """¿Ese inodo es el cgroup.freeze de un slice de encima de Arx (system.slice…) y systemd no lo está congelando
     (FreezerState «running»)? Entonces lo que pid 1 escribía era el descongelado de cada arranque de un servicio: el
@@ -10244,6 +10261,14 @@ def findings(events: list[dict]) -> list[dict]:
                                   "treat it as an attempt", tool=tool),
                         "target": {"pid": e.get("sender"), "exe": e.get("exe"), "comm": e.get("comm")},
                         "fp_key": f"self_secrets_read|{e.get('exe')}|{int(float(e.get('at') or 0)) // 86400}"})
+        elif a == "self_denied" and e.get("sig") == 254 and e.get("sender") == 1 and e.get("relay_cg") and \
+                not _slice_thaw(e.get("target")):
+            # lab de canales: systemd vuelve a aplicar lo de la unidad del relevo (daemon-reload en una actualización)
+            # mientras sujeta el conjunto; el núcleo se lo niega y el relevo sigue con lo que pidió al nacer
+            out.append({"sev": "info", "kind": "self_tamper",
+                        "detail": tr("systemd touched the cgroup of Arx's gate relay while it held the secrets during an "
+                                     "update ({n} time(s)); the kernel held it, as it holds anyone else", n=e.get("n")),
+                        "fp_key": f"self_tamper|relay_cg|{int(float(e.get('at') or 0)) // 86400}"})
         elif a == "self_denied" and e.get("sig") == 254 and e.get("sender") == 1 and _slice_thaw(e.get("target")):
             # systemd (desde la 25x) descongela el slice de encima cada vez que arranca un servicio: escribe 0 en su
             # cgroup.freeze. El núcleo se lo niega (ese fichero lo guarda: congelar system.slice congela a Arx) y systemd

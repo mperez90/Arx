@@ -11042,4 +11042,8 @@ ES = {
     "only Arx creates those sets, and only its guardian or its relay hands one over; look at who made it:  ls -l "
     "/sys/fs/bpf":
         "solo Arx crea esos conjuntos, y solo su guardián o su relevo pasan uno; mira quién lo creó:  ls -l /sys/fs/bpf",
+    "systemd touched the cgroup of Arx's gate relay while it held the secrets during an update ({n} time(s)); the "
+    "kernel held it, as it holds anyone else":
+        "systemd tocó el cgroup del relevo del gate de Arx mientras sujetaba los secretos en una actualización ({n} "
+        "vez/veces); el núcleo se lo negó, como a cualquiera",
 }
