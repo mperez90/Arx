@@ -13457,4 +13457,6 @@ ES = {
         "contenedor {id} arrancado otra vez",
     "account {user} removed again":
         "cuenta {user} quitada otra vez",
+    "removing a package or creating an account again, when reverting what an account did, needs a second Arx account to approve it":
+        "quitar un paquete o volver a crear una cuenta, al revertir lo que hizo una cuenta, necesita que lo apruebe una segunda cuenta de Arx",
 }

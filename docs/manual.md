@@ -1697,6 +1697,7 @@ The keys:
 | `recovery.enabled` | true / false | true | hourly versions of the data folders, to recover what ransomware encrypted |
 | `remote.breakglass_delay_min` | 5–240 | 15 | minutes a sensitive change requested from outside waits, so you can cancel it |
 | `remote.local_nets` | CIDR, CIDR… | — | networks that count as inside the server's network for arx remote (besides its own) |
+| `revert.double_approval` | true / false | false | removing a package or creating an account again, when reverting what an account did, needs a second Arx account (5.1.6) |
 | `vault.max_file_mb` | 1–1024 | 64 | largest file (by the space it really takes) Arx copies to the vault, in MB; above it, it is not copied: what had to be removed is moved without copying (same filesystem) or, if that cannot be done, neutralized in place |
 | `vault.quota_mb` | 64–1048576 | 2048 | space Arx's vault may use for evidence, in MB (the backups of watched files do not count) |
 

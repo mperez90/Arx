@@ -1716,6 +1716,7 @@ Las claves:
 | `recovery.enabled` | true / false | true | versiones cada hora de las carpetas de datos, para recuperar lo que cifre un ransomware |
 | `remote.breakglass_delay_min` | 5–240 | 15 | minutos que espera un cambio sensible pedido desde fuera, para que puedas cancelarlo |
 | `remote.local_nets` | CIDR, CIDR… | — | redes que cuentan como dentro de la red del servidor para arx remote (además de las suyas) |
+| `revert.double_approval` | true / false | false | quitar un paquete o volver a crear una cuenta, al revertir lo que hizo una cuenta, necesita una segunda cuenta de Arx (5.1.6) |
 | `vault.max_file_mb` | 1–1024 | 64 | fichero más grande (por lo que ocupa de verdad) que Arx copia al vault, en MB; por encima, no se copia: lo que había que retirar se mueve sin copiar (mismo sistema de ficheros) o, si no se puede, se neutraliza en su sitio |
 | `vault.quota_mb` | 64–1048576 | 2048 | espacio que puede usar el vault de Arx para evidencias, en MB (las copias de los ficheros vigilados no cuentan) |
 
