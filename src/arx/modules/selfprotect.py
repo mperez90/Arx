@@ -3422,8 +3422,12 @@ class Keeper:
                 from arx import tpmseal
                 from arx.modules import bpflsm
                 self._close_epoch()
-                nv = (tpmseal.nv_read() or 0) if tpmseal.available() else 0
                 try:
+                    # rev-integra (N2): sin el valor del contador (el TPM no contesta ahora) no hay traspaso que valga;
+                    # con 0 el gate siguiente lo daría por «forged» tras una retirada con permiso
+                    nv = tpmseal.nv_read() if tpmseal.available() else 0
+                    if nv is None:
+                        raise OSError("no counter")
                     sec.set_files(set())
                     if not sec.anchor_put(bpflsm.ANCHOR_PURGE_HANDOFF, _soft_count(), nv, time.time(),
                                           _purge_digest("remove", _boot_id(), nv), only=True):
