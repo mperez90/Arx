@@ -60,7 +60,7 @@ _LINES = {"borgmatic": ("- {path}", "exclude_patterns"), "duply": ("- {path}", "
           "rsnapshot": ("exclude\t{name}", "/etc/rsnapshot.conf"),
           "bacula-fd": ("File = {path}", "FileSet → Exclude"), "bareos-fd": ("File = {path}", "FileSet → Exclude"),
           "clamd": ("ExcludePath ^{re}$", "clamd.conf"), "clamdscan": ("ExcludePath ^{re}$", "clamd.conf"),
-          "clamonacc": ("OnAccessExcludePath {path}", "clamd.conf"), "aide": ("!{re}$", "aide.conf"),
+          "aide": ("!{re}$", "aide.conf"),
           "tripwire": ("!{path} ;", "twpol.txt"), "samhain": ("file = {path}", "samhainrc → [IgnoreAll]"),
           "wazuh-syscheckd": ("<ignore>{path}</ignore>", "ossec.conf → <syscheck>"),
           "ossec-syscheckd": ("<ignore>{path}</ignore>", "ossec.conf → <syscheck>")}
